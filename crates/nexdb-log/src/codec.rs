@@ -1,0 +1,581 @@
+//! Deterministic little-endian binary encoding (Phase 1 spec, "Records and codec").
+//!
+//! Decoding is total: malformed input returns an error, never panics, and never allocates more
+//! than the input length allows.
+
+use std::sync::Arc;
+
+use nexdb_core::{
+    CatalogVersion, ColumnDef, ColumnId, DataType, F64, Json, PartitionId, Row, RowId, TableDef,
+    TableId, Timestamp, TxnId, Value,
+};
+
+use crate::record::{CatalogChange, CatalogRecord, CommitRecord, MutationOp, Record, RowMutation};
+
+/// Record payload format version.
+pub const FORMAT_VERSION: u8 = 1;
+/// Record kind tag of a commit record.
+pub const KIND_COMMIT: u8 = 1;
+/// Record kind tag of a catalog record.
+pub const KIND_CATALOG: u8 = 2;
+
+/// A decoding failure, with a short reason.
+pub type DecodeResult<T> = Result<T, String>;
+
+/// Appends encoded values to a buffer.
+#[derive(Default, Debug)]
+pub struct Writer {
+    buf: Vec<u8>,
+}
+
+impl Writer {
+    /// An empty writer.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The encoded bytes.
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.buf
+    }
+
+    /// Writes a byte.
+    pub fn u8(&mut self, v: u8) {
+        self.buf.push(v);
+    }
+    /// Writes a `u16`.
+    pub fn u16(&mut self, v: u16) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+    /// Writes a `u32`.
+    pub fn u32(&mut self, v: u32) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+    /// Writes a `u64`.
+    pub fn u64(&mut self, v: u64) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+    /// Writes an `i64`.
+    pub fn i64(&mut self, v: i64) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+    /// Writes a length or count.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `n` exceeds `u32::MAX`; records are bounded far below that.
+    pub fn len(&mut self, n: usize) {
+        self.u32(u32::try_from(n).expect("length fits in u32"));
+    }
+    /// Writes a string.
+    pub fn str(&mut self, s: &str) {
+        self.len(s.len());
+        self.buf.extend_from_slice(s.as_bytes());
+    }
+}
+
+/// Reads encoded values from a byte slice.
+#[derive(Debug)]
+pub struct Reader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    /// Reads `data` from the start.
+    pub fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+
+    /// Bytes not read yet.
+    pub fn remaining(&self) -> usize {
+        self.data.len() - self.pos
+    }
+
+    /// Fails unless every byte was read.
+    pub fn finish(&self) -> DecodeResult<()> {
+        if self.remaining() == 0 {
+            Ok(())
+        } else {
+            Err(format!("{} trailing bytes", self.remaining()))
+        }
+    }
+
+    /// Reads `n` raw bytes.
+    pub fn bytes(&mut self, n: usize) -> DecodeResult<&'a [u8]> {
+        if n > self.remaining() {
+            return Err("unexpected end of input".to_owned());
+        }
+        let out = &self.data[self.pos..self.pos + n];
+        self.pos += n;
+        Ok(out)
+    }
+
+    fn array<const N: usize>(&mut self) -> DecodeResult<[u8; N]> {
+        let mut out = [0; N];
+        out.copy_from_slice(self.bytes(N)?);
+        Ok(out)
+    }
+
+    /// Reads a byte.
+    pub fn u8(&mut self) -> DecodeResult<u8> {
+        Ok(self.array::<1>()?[0])
+    }
+    /// Reads a `u16`.
+    pub fn u16(&mut self) -> DecodeResult<u16> {
+        Ok(u16::from_le_bytes(self.array()?))
+    }
+    /// Reads a `u32`.
+    pub fn u32(&mut self) -> DecodeResult<u32> {
+        Ok(u32::from_le_bytes(self.array()?))
+    }
+    /// Reads a `u64`.
+    pub fn u64(&mut self) -> DecodeResult<u64> {
+        Ok(u64::from_le_bytes(self.array()?))
+    }
+    /// Reads an `i64`.
+    pub fn i64(&mut self) -> DecodeResult<i64> {
+        Ok(i64::from_le_bytes(self.array()?))
+    }
+    /// Reads a count of items that each occupy at least `min_size` bytes, rejecting counts the
+    /// remaining input cannot hold.
+    pub fn count(&mut self, min_size: usize) -> DecodeResult<usize> {
+        let n = self.u32()? as usize;
+        if n.saturating_mul(min_size.max(1)) > self.remaining() {
+            return Err(format!("count {n} exceeds remaining input"));
+        }
+        Ok(n)
+    }
+    /// Reads a string.
+    pub fn str(&mut self) -> DecodeResult<String> {
+        let n = self.count(1)?;
+        String::from_utf8(self.bytes(n)?.to_vec()).map_err(|_| "invalid UTF-8".to_owned())
+    }
+    /// Reads a boolean byte.
+    pub fn bool(&mut self) -> DecodeResult<bool> {
+        match self.u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            b => Err(format!("invalid bool {b}")),
+        }
+    }
+}
+
+/// Encodes a value.
+pub fn put_value(w: &mut Writer, v: &Value) {
+    match v {
+        Value::Null => w.u8(0),
+        Value::Bool(b) => {
+            w.u8(1);
+            w.u8(u8::from(*b));
+        }
+        Value::Int64(n) => {
+            w.u8(2);
+            w.i64(*n);
+        }
+        Value::Float64(f) => {
+            w.u8(3);
+            w.u64(f.get().to_bits());
+        }
+        Value::Text(s) => {
+            w.u8(4);
+            w.str(s);
+        }
+        Value::Json(j) => {
+            w.u8(5);
+            w.str(j.as_str());
+        }
+    }
+}
+
+/// Decodes a value.
+pub fn get_value(r: &mut Reader<'_>) -> DecodeResult<Value> {
+    Ok(match r.u8()? {
+        0 => Value::Null,
+        1 => Value::Bool(r.bool()?),
+        2 => Value::Int64(r.i64()?),
+        3 => {
+            let bits = r.u64()?;
+            let f = F64::new(f64::from_bits(bits));
+            if f.get().to_bits() != bits {
+                return Err("non-canonical float".to_owned());
+            }
+            Value::Float64(f)
+        }
+        4 => Value::Text(Arc::from(r.str()?)),
+        5 => {
+            let text = r.str()?;
+            let json = Json::parse(&text).map_err(|e| e.to_string())?;
+            if json.as_str() != text {
+                return Err("non-normalized JSON".to_owned());
+            }
+            Value::Json(json)
+        }
+        t => return Err(format!("invalid value tag {t}")),
+    })
+}
+
+/// Encodes a row.
+pub fn put_row(w: &mut Writer, row: &Row) {
+    w.len(row.values().len());
+    for v in row.values() {
+        put_value(w, v);
+    }
+}
+
+/// Decodes a row.
+pub fn get_row(r: &mut Reader<'_>) -> DecodeResult<Row> {
+    let n = r.count(1)?;
+    let values = (0..n)
+        .map(|_| get_value(r))
+        .collect::<DecodeResult<Vec<_>>>()?;
+    Ok(Row::new(values))
+}
+
+/// Encodes a row id.
+pub fn put_row_id(w: &mut Writer, id: RowId) {
+    w.u32(id.partition_id.get());
+    w.u64(id.sequence);
+}
+
+/// Decodes a row id.
+pub fn get_row_id(r: &mut Reader<'_>) -> DecodeResult<RowId> {
+    Ok(RowId::new(PartitionId::new(r.u32()?), r.u64()?))
+}
+
+fn data_type_tag(t: DataType) -> u8 {
+    match t {
+        DataType::Int64 => 0,
+        DataType::Float64 => 1,
+        DataType::Bool => 2,
+        DataType::Text => 3,
+        DataType::Json => 4,
+    }
+}
+
+/// Encodes a table definition.
+pub fn put_table_def(w: &mut Writer, def: &TableDef) {
+    w.u32(def.id.get());
+    w.str(&def.name);
+    w.len(def.columns.len());
+    for c in &def.columns {
+        w.str(&c.name);
+        w.u8(data_type_tag(c.data_type));
+        w.u8(u8::from(c.nullable));
+    }
+    w.u16(def.primary_key.get());
+}
+
+/// Decodes a table definition (structure only; validation is the caller's).
+pub fn get_table_def(r: &mut Reader<'_>) -> DecodeResult<TableDef> {
+    let id = TableId::new(r.u32()?);
+    let name = r.str()?;
+    let n = r.count(6)?;
+    let mut columns = Vec::with_capacity(n);
+    for _ in 0..n {
+        let name = r.str()?;
+        let data_type = match r.u8()? {
+            0 => DataType::Int64,
+            1 => DataType::Float64,
+            2 => DataType::Bool,
+            3 => DataType::Text,
+            4 => DataType::Json,
+            t => return Err(format!("invalid data type tag {t}")),
+        };
+        columns.push(ColumnDef {
+            name,
+            data_type,
+            nullable: r.bool()?,
+        });
+    }
+    Ok(TableDef {
+        id,
+        name,
+        columns,
+        primary_key: ColumnId::new(r.u16()?),
+    })
+}
+
+/// Encodes a record payload (without framing).
+pub fn encode_record(record: &Record) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.u8(FORMAT_VERSION);
+    match record {
+        Record::Commit(c) => {
+            w.u8(KIND_COMMIT);
+            w.u64(c.commit_ts.get());
+            w.u64(c.txn_id.get());
+            w.u64(c.catalog_version.get());
+            w.len(c.mutations.len());
+            for m in &c.mutations {
+                w.u32(m.table.get());
+                put_row_id(&mut w, m.row_id);
+                match &m.op {
+                    MutationOp::Put(row) => {
+                        w.u8(0);
+                        put_row(&mut w, row);
+                    }
+                    MutationOp::Delete => w.u8(1),
+                }
+            }
+        }
+        Record::Catalog(c) => {
+            w.u8(KIND_CATALOG);
+            w.u64(c.commit_ts.get());
+            w.u64(c.catalog_version.get());
+            match &c.change {
+                CatalogChange::CreateTable(def) => {
+                    w.u8(0);
+                    put_table_def(&mut w, def);
+                }
+            }
+        }
+    }
+    w.into_bytes()
+}
+
+/// Decodes a record payload; the whole input must be consumed.
+pub fn decode_record(data: &[u8]) -> DecodeResult<Record> {
+    let mut r = Reader::new(data);
+    let version = r.u8()?;
+    if version != FORMAT_VERSION {
+        return Err(format!("unknown format version {version}"));
+    }
+    let record = match r.u8()? {
+        KIND_COMMIT => {
+            let commit_ts = Timestamp::new(r.u64()?);
+            let txn_id = TxnId::new(r.u64()?);
+            let catalog_version = CatalogVersion::new(r.u64()?);
+            let n = r.count(17)?;
+            let mut mutations = Vec::with_capacity(n);
+            for _ in 0..n {
+                let table = TableId::new(r.u32()?);
+                let row_id = get_row_id(&mut r)?;
+                let op = match r.u8()? {
+                    0 => MutationOp::Put(get_row(&mut r)?),
+                    1 => MutationOp::Delete,
+                    t => return Err(format!("invalid mutation tag {t}")),
+                };
+                mutations.push(RowMutation { table, row_id, op });
+            }
+            Record::Commit(CommitRecord {
+                commit_ts,
+                txn_id,
+                catalog_version,
+                mutations,
+            })
+        }
+        KIND_CATALOG => {
+            let commit_ts = Timestamp::new(r.u64()?);
+            let catalog_version = CatalogVersion::new(r.u64()?);
+            let change = match r.u8()? {
+                0 => CatalogChange::CreateTable(get_table_def(&mut r)?),
+                t => return Err(format!("invalid catalog change tag {t}")),
+            };
+            Record::Catalog(CatalogRecord {
+                commit_ts,
+                catalog_version,
+                change,
+            })
+        }
+        k => return Err(format!("unknown record kind {k}")),
+    };
+    r.finish()?;
+    Ok(record)
+}
+
+#[cfg(test)]
+pub(crate) mod strategies {
+    //! Proptest strategies shared by the crate's tests.
+
+    use super::*;
+    use proptest::prelude::*;
+
+    pub fn value() -> impl Strategy<Value = Value> {
+        prop_oneof![
+            Just(Value::Null),
+            any::<bool>().prop_map(Value::Bool),
+            any::<i64>().prop_map(Value::Int64),
+            prop_oneof![
+                any::<f64>(),
+                Just(f64::NAN),
+                Just(-0.0),
+                Just(f64::INFINITY)
+            ]
+            .prop_map(Value::float),
+            ".{0,6}".prop_map(|s| Value::text(&s)),
+            prop_oneof![Just("{\"b\":[1,2],\"a\":null}"), Just("\"x\""), Just("3.5")]
+                .prop_map(|t| Value::Json(Json::parse(t).unwrap())),
+        ]
+    }
+
+    pub fn row() -> impl Strategy<Value = Row> {
+        prop::collection::vec(value(), 0..5).prop_map(Row::new)
+    }
+
+    pub fn table_def() -> impl Strategy<Value = TableDef> {
+        let column =
+            ("[a-z]{0,4}", 0u8..5, any::<bool>()).prop_map(|(name, t, nullable)| ColumnDef {
+                name,
+                data_type: [
+                    DataType::Int64,
+                    DataType::Float64,
+                    DataType::Bool,
+                    DataType::Text,
+                    DataType::Json,
+                ][t as usize],
+                nullable,
+            });
+        (
+            any::<u32>(),
+            "[a-z]{0,6}",
+            prop::collection::vec(column, 0..4),
+            any::<u16>(),
+        )
+            .prop_map(|(id, name, columns, pk)| TableDef {
+                id: TableId::new(id),
+                name,
+                columns,
+                primary_key: ColumnId::new(pk),
+            })
+    }
+
+    pub fn record() -> impl Strategy<Value = Record> {
+        let mutation = (
+            any::<u32>(),
+            any::<u32>(),
+            any::<u64>(),
+            prop::option::of(row()),
+        )
+            .prop_map(|(table, partition, sequence, row)| RowMutation {
+                table: TableId::new(table),
+                row_id: RowId::new(PartitionId::new(partition), sequence),
+                op: row.map_or(MutationOp::Delete, MutationOp::Put),
+            });
+        prop_oneof![
+            (
+                any::<u64>(),
+                any::<u64>(),
+                any::<u64>(),
+                prop::collection::vec(mutation, 0..4)
+            )
+                .prop_map(|(ts, txn, cv, mutations)| Record::Commit(CommitRecord {
+                    commit_ts: Timestamp::new(ts),
+                    txn_id: TxnId::new(txn),
+                    catalog_version: CatalogVersion::new(cv),
+                    mutations,
+                })),
+            (any::<u64>(), any::<u64>(), table_def()).prop_map(|(ts, cv, def)| Record::Catalog(
+                CatalogRecord {
+                    commit_ts: Timestamp::new(ts),
+                    catalog_version: CatalogVersion::new(cv),
+                    change: CatalogChange::CreateTable(def),
+                }
+            )),
+        ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strategies::*;
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(nexdb_model::seed::proptest_config())]
+
+        #[test]
+        fn value_round_trip(v in value()) {
+            let mut w = Writer::new();
+            put_value(&mut w, &v);
+            let bytes = w.into_bytes();
+            let mut r = Reader::new(&bytes);
+            prop_assert_eq!(get_value(&mut r).unwrap(), v);
+            prop_assert!(r.finish().is_ok());
+        }
+
+        #[test]
+        fn table_def_round_trip(def in table_def()) {
+            let mut w = Writer::new();
+            put_table_def(&mut w, &def);
+            let bytes = w.into_bytes();
+            let mut r = Reader::new(&bytes);
+            prop_assert_eq!(get_table_def(&mut r).unwrap(), def);
+            prop_assert!(r.finish().is_ok());
+        }
+
+        #[test]
+        fn record_round_trip_and_determinism(rec in record()) {
+            let bytes = encode_record(&rec);
+            prop_assert_eq!(&bytes, &encode_record(&rec.clone()));
+            prop_assert_eq!(decode_record(&bytes).unwrap(), rec);
+        }
+
+        #[test]
+        fn decoding_arbitrary_bytes_never_panics(bytes in prop::collection::vec(any::<u8>(), 0..200)) {
+            let _ = decode_record(&bytes);
+            let _ = get_table_def(&mut Reader::new(&bytes));
+        }
+
+        #[test]
+        fn decoding_mutated_records_never_panics(rec in record(), pos in any::<usize>(), byte in any::<u8>()) {
+            let mut bytes = encode_record(&rec);
+            if !bytes.is_empty() {
+                let i = pos % bytes.len();
+                bytes[i] = byte;
+                let _ = decode_record(&bytes);
+                bytes.truncate(i);
+                let _ = decode_record(&bytes);
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_non_canonical_values() {
+        let mut w = Writer::new();
+        w.u8(3);
+        w.u64((-0.0f64).to_bits());
+        assert!(get_value(&mut Reader::new(&w.into_bytes())).is_err());
+        let mut w = Writer::new();
+        w.u8(5);
+        w.str("{ \"a\": 1 }");
+        assert_eq!(
+            get_value(&mut Reader::new(&w.into_bytes())),
+            Err("non-normalized JSON".to_owned())
+        );
+    }
+
+    #[test]
+    fn rejects_huge_counts_without_allocating() {
+        let mut w = Writer::new();
+        w.u8(FORMAT_VERSION);
+        w.u8(KIND_COMMIT);
+        w.u64(1);
+        w.u64(1);
+        w.u64(1);
+        w.u32(u32::MAX);
+        assert!(
+            decode_record(&w.into_bytes())
+                .unwrap_err()
+                .contains("exceeds")
+        );
+    }
+
+    #[test]
+    fn rejects_trailing_bytes() {
+        let rec = Record::Catalog(CatalogRecord {
+            commit_ts: Timestamp::new(1),
+            catalog_version: CatalogVersion::new(1),
+            change: CatalogChange::CreateTable(TableDef {
+                id: TableId::ZERO,
+                name: "t".to_owned(),
+                columns: vec![],
+                primary_key: ColumnId::ZERO,
+            }),
+        });
+        let mut bytes = encode_record(&rec);
+        bytes.push(0);
+        assert!(decode_record(&bytes).unwrap_err().contains("trailing"));
+    }
+}
