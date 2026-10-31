@@ -1,0 +1,581 @@
+//! A deterministic in-memory file system that models crashes (ADR 0011).
+//!
+//! Rules (Phase 1 spec, "SimVfs"):
+//! 1. Directory entries map names to file objects. `create`, `remove` and `rename` change the
+//!    current entries; `sync_dir` makes them durable.
+//! 2. `append` changes a file's current content; `sync` makes it durable.
+//! 3. A failed `sync` marks the unsynced bytes *lost*: readable, never durable, zero after a
+//!    crash. A failed `sync_dir` leaves pending entries non-durable.
+//! 4. [`SimVfs::crash`] keeps a random subset of pending directory operations and, per file, a
+//!    length between the durable and current length (at sector boundaries) with each differing
+//!    512-byte sector taken from either version. Everything that survives is durable.
+//! 5. Faults: [`SimVfs::fail_writes`], [`SimVfs::fail_syncs`].
+//! 6. [`SimVfs::halt_after`] stops all operations after a number of calls.
+
+use std::collections::{BTreeMap, HashMap};
+use std::ops::Range;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use nexdb_core::{Error, Result};
+use rand::{Rng, SeedableRng};
+use rand_chacha::ChaCha8Rng;
+
+use crate::vfs::{Vfs, VfsFile};
+
+/// Sector size used for torn writes.
+pub const SECTOR: usize = 512;
+
+type FileId = u64;
+
+#[derive(Clone, Debug, Default)]
+struct FileObj {
+    current: Vec<u8>,
+    durable: Vec<u8>,
+    /// Byte ranges of `current` that a failed sync made un-persistable.
+    lost: Vec<Range<usize>>,
+}
+
+impl FileObj {
+    /// Current content with lost bytes zeroed: what a sync could ever persist.
+    fn persistable(&self) -> Vec<u8> {
+        let mut data = self.current.clone();
+        for r in &self.lost {
+            data[r.clone()].fill(0);
+        }
+        data
+    }
+}
+
+#[derive(Clone, Debug)]
+enum DirOp {
+    Create { name: String, id: FileId },
+    Remove { name: String },
+    Rename { from: String, to: String },
+}
+
+fn apply_dir_op(entries: &mut BTreeMap<String, FileId>, op: &DirOp) {
+    match op {
+        DirOp::Create { name, id } => {
+            entries.insert(name.clone(), *id);
+        }
+        DirOp::Remove { name } => {
+            entries.remove(name);
+        }
+        DirOp::Rename { from, to } => {
+            if let Some(id) = entries.remove(from) {
+                entries.insert(to.clone(), id);
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Inner {
+    files: HashMap<FileId, FileObj>,
+    next_id: FileId,
+    current: BTreeMap<String, FileId>,
+    durable: BTreeMap<String, FileId>,
+    pending: Vec<DirOp>,
+    rng: ChaCha8Rng,
+    fail_writes: f64,
+    fail_syncs: f64,
+    ops: u64,
+    halt_after: Option<u64>,
+}
+
+/// Simulated file system. Clones share the same state.
+#[derive(Clone, Debug)]
+pub struct SimVfs {
+    inner: Arc<Mutex<Inner>>,
+}
+
+impl SimVfs {
+    /// An empty file system whose random choices derive from `seed`.
+    pub fn new(seed: u64) -> Self {
+        Self::from_inner(Inner {
+            files: HashMap::new(),
+            next_id: 0,
+            current: BTreeMap::new(),
+            durable: BTreeMap::new(),
+            pending: Vec::new(),
+            rng: ChaCha8Rng::seed_from_u64(seed),
+            fail_writes: 0.0,
+            fail_syncs: 0.0,
+            ops: 0,
+            halt_after: None,
+        })
+    }
+
+    fn from_inner(inner: Inner) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(inner)),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Makes `append` fail with probability `p` (after writing a random prefix).
+    pub fn fail_writes(&self, p: f64) {
+        self.lock().fail_writes = p;
+    }
+
+    /// Makes `sync` and `sync_dir` fail with probability `p`.
+    pub fn fail_syncs(&self, p: f64) {
+        self.lock().fail_syncs = p;
+    }
+
+    /// Number of `Vfs`/`VfsFile` calls so far.
+    pub fn ops(&self) -> u64 {
+        self.lock().ops
+    }
+
+    /// Lets `n` more calls succeed (counted from now); every later call fails as halted.
+    pub fn halt_after(&self, n: u64) {
+        let mut inner = self.lock();
+        inner.halt_after = Some(inner.ops + n);
+    }
+
+    /// Whether a halt has been reached.
+    pub fn halted(&self) -> bool {
+        let inner = self.lock();
+        inner.halt_after.is_some_and(|h| inner.ops >= h)
+    }
+
+    /// The file system that might exist after a crash now. Everything in it is durable, and it
+    /// has no faults or halt configured.
+    pub fn crash(&self, seed: u64) -> SimVfs {
+        let inner = self.lock();
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        let mut entries = inner.durable.clone();
+        for op in &inner.pending {
+            if rng.random_bool(0.5) {
+                apply_dir_op(&mut entries, op);
+            }
+        }
+        let mut files = HashMap::new();
+        for id in entries.values() {
+            if files.contains_key(id) {
+                continue;
+            }
+            let file = &inner.files[id];
+            let content = crash_content(&file.durable, &file.persistable(), &mut rng);
+            files.insert(
+                *id,
+                FileObj {
+                    current: content.clone(),
+                    durable: content,
+                    lost: Vec::new(),
+                },
+            );
+        }
+        Self::from_inner(Inner {
+            files,
+            next_id: inner.next_id,
+            current: entries.clone(),
+            durable: entries,
+            pending: Vec::new(),
+            rng: ChaCha8Rng::seed_from_u64(rng.random()),
+            fail_writes: 0.0,
+            fail_syncs: 0.0,
+            ops: 0,
+            halt_after: None,
+        })
+    }
+
+    /// Durable content of `name` (test helper); `None` if the name is not durable.
+    pub fn durable_content(&self, name: &str) -> Option<Vec<u8>> {
+        let inner = self.lock();
+        inner
+            .durable
+            .get(name)
+            .map(|id| inner.files[id].durable.clone())
+    }
+
+    /// Replaces the content of an existing file, current and durable (test helper for
+    /// corruption tests).
+    pub fn overwrite(&self, name: &str, data: Vec<u8>) {
+        let mut inner = self.lock();
+        let id = inner.current[name];
+        let file = inner.files.get_mut(&id).expect("file exists");
+        file.current = data.clone();
+        file.durable = data;
+        file.lost.clear();
+    }
+
+    /// Counts a call and fails if halted.
+    fn begin(inner: &mut Inner, op: &'static str, file: &str) -> Result<()> {
+        inner.ops += 1;
+        if inner.halt_after.is_some_and(|h| inner.ops > h) {
+            return Err(Error::Io {
+                op,
+                file: file.to_owned(),
+                message: "halted".to_owned(),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Content after a crash: a length among the durable length, the current length and the sector
+/// boundaries between them; each differing sector from either version; absent bytes zero.
+fn crash_content(durable: &[u8], current: &[u8], rng: &mut ChaCha8Rng) -> Vec<u8> {
+    if durable == current {
+        return durable.to_vec();
+    }
+    let (lo, hi) = (
+        durable.len().min(current.len()),
+        durable.len().max(current.len()),
+    );
+    let mut lengths = vec![lo];
+    let mut b = lo / SECTOR * SECTOR + SECTOR;
+    while b < hi {
+        lengths.push(b);
+        b += SECTOR;
+    }
+    lengths.push(hi);
+    let len = lengths[rng.random_range(0..lengths.len())];
+    let byte = |v: &[u8], i: usize| v.get(i).copied().unwrap_or(0);
+    let mut out = vec![0; len];
+    for start in (0..len).step_by(SECTOR) {
+        let end = (start + SECTOR).min(len);
+        let same = (start..end).all(|i| byte(durable, i) == byte(current, i));
+        let source = if same || rng.random_bool(0.5) {
+            durable
+        } else {
+            current
+        };
+        for (i, slot) in out[start..end].iter_mut().enumerate() {
+            *slot = byte(source, start + i);
+        }
+    }
+    out
+}
+
+impl Vfs for SimVfs {
+    fn create(&self, name: &str) -> Result<Box<dyn VfsFile>> {
+        let mut inner = self.lock();
+        Self::begin(&mut inner, "create", name)?;
+        if inner.current.contains_key(name) {
+            return Err(Error::Io {
+                op: "create",
+                file: name.to_owned(),
+                message: "exists".to_owned(),
+            });
+        }
+        let id = inner.next_id;
+        inner.next_id += 1;
+        inner.files.insert(id, FileObj::default());
+        inner.current.insert(name.to_owned(), id);
+        inner.pending.push(DirOp::Create {
+            name: name.to_owned(),
+            id,
+        });
+        Ok(Box::new(SimFile {
+            vfs: self.clone(),
+            name: name.to_owned(),
+            id,
+        }))
+    }
+
+    fn open(&self, name: &str) -> Result<Box<dyn VfsFile>> {
+        let mut inner = self.lock();
+        Self::begin(&mut inner, "open", name)?;
+        let id = *inner.current.get(name).ok_or_else(|| Error::Io {
+            op: "open",
+            file: name.to_owned(),
+            message: "not found".to_owned(),
+        })?;
+        Ok(Box::new(SimFile {
+            vfs: self.clone(),
+            name: name.to_owned(),
+            id,
+        }))
+    }
+
+    fn list(&self) -> Result<Vec<String>> {
+        let mut inner = self.lock();
+        Self::begin(&mut inner, "list", "")?;
+        Ok(inner.current.keys().cloned().collect())
+    }
+
+    fn rename(&self, from: &str, to: &str) -> Result<()> {
+        let mut inner = self.lock();
+        Self::begin(&mut inner, "rename", from)?;
+        let id = inner.current.remove(from).ok_or_else(|| Error::Io {
+            op: "rename",
+            file: from.to_owned(),
+            message: "not found".to_owned(),
+        })?;
+        inner.current.insert(to.to_owned(), id);
+        inner.pending.push(DirOp::Rename {
+            from: from.to_owned(),
+            to: to.to_owned(),
+        });
+        Ok(())
+    }
+
+    fn remove(&self, name: &str) -> Result<()> {
+        let mut inner = self.lock();
+        Self::begin(&mut inner, "remove", name)?;
+        if inner.current.remove(name).is_none() {
+            return Err(Error::Io {
+                op: "remove",
+                file: name.to_owned(),
+                message: "not found".to_owned(),
+            });
+        }
+        inner.pending.push(DirOp::Remove {
+            name: name.to_owned(),
+        });
+        Ok(())
+    }
+
+    fn sync_dir(&self) -> Result<()> {
+        let mut inner = self.lock();
+        Self::begin(&mut inner, "sync_dir", "")?;
+        let p = inner.fail_syncs;
+        if p > 0.0 && inner.rng.random_bool(p) {
+            return Err(Error::Io {
+                op: "sync_dir",
+                file: String::new(),
+                message: "injected".to_owned(),
+            });
+        }
+        inner.durable = inner.current.clone();
+        inner.pending.clear();
+        Ok(())
+    }
+}
+
+struct SimFile {
+    vfs: SimVfs,
+    name: String,
+    id: FileId,
+}
+
+impl VfsFile for SimFile {
+    fn len(&self) -> Result<u64> {
+        let mut inner = self.vfs.lock();
+        SimVfs::begin(&mut inner, "len", &self.name)?;
+        Ok(inner.files[&self.id].current.len() as u64)
+    }
+
+    fn read_all(&self) -> Result<Vec<u8>> {
+        let mut inner = self.vfs.lock();
+        SimVfs::begin(&mut inner, "read", &self.name)?;
+        Ok(inner.files[&self.id].current.clone())
+    }
+
+    fn append(&mut self, data: &[u8]) -> Result<()> {
+        let mut inner = self.vfs.lock();
+        SimVfs::begin(&mut inner, "append", &self.name)?;
+        let p = inner.fail_writes;
+        let written = if p > 0.0 && inner.rng.random_bool(p) {
+            Some(inner.rng.random_range(0..=data.len()))
+        } else {
+            None
+        };
+        let file = inner.files.get_mut(&self.id).expect("open file exists");
+        match written {
+            Some(n) => {
+                file.current.extend_from_slice(&data[..n]);
+                Err(Error::Io {
+                    op: "append",
+                    file: self.name.clone(),
+                    message: "injected".to_owned(),
+                })
+            }
+            None => {
+                file.current.extend_from_slice(data);
+                Ok(())
+            }
+        }
+    }
+
+    fn sync(&mut self) -> Result<()> {
+        let mut inner = self.vfs.lock();
+        SimVfs::begin(&mut inner, "sync", &self.name)?;
+        let p = inner.fail_syncs;
+        let fail = p > 0.0 && inner.rng.random_bool(p);
+        let file = inner.files.get_mut(&self.id).expect("open file exists");
+        if fail {
+            let start = file.durable.len().min(file.current.len());
+            if start < file.current.len() {
+                file.lost.push(start..file.current.len());
+            }
+            // The lost bytes now count as "durable" zeros for later syncs.
+            file.durable = file.persistable();
+            return Err(Error::Io {
+                op: "sync",
+                file: self.name.clone(),
+                message: "injected".to_owned(),
+            });
+        }
+        file.durable = file.persistable();
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(vfs: &SimVfs, name: &str, data: &[u8], sync: bool) {
+        let mut f = vfs.create(name).unwrap();
+        f.append(data).unwrap();
+        if sync {
+            f.sync().unwrap();
+        }
+    }
+
+    #[test]
+    fn synced_data_and_entries_survive_every_crash() {
+        let vfs = SimVfs::new(1);
+        write(&vfs, "a", &[7; 1500], true);
+        vfs.sync_dir().unwrap();
+        for seed in 0..50 {
+            let after = vfs.crash(seed);
+            assert_eq!(after.list().unwrap(), vec!["a"]);
+            assert_eq!(after.open("a").unwrap().read_all().unwrap(), vec![7; 1500]);
+        }
+    }
+
+    #[test]
+    fn unsynced_appends_may_vanish_or_tear_by_sector() {
+        let vfs = SimVfs::new(1);
+        let mut f = vfs.create("a").unwrap();
+        f.append(&[1; 512]).unwrap();
+        f.sync().unwrap();
+        vfs.sync_dir().unwrap();
+        f.append(&[2; 1024]).unwrap();
+        let mut lengths = std::collections::BTreeSet::new();
+        for seed in 0..200 {
+            let data = vfs.crash(seed).open("a").unwrap().read_all().unwrap();
+            assert!(data[..512].iter().all(|b| *b == 1), "synced prefix intact");
+            lengths.insert(data.len());
+            for sector in data[512..].chunks(SECTOR) {
+                assert!(sector.iter().all(|b| *b == 2) || sector.iter().all(|b| *b == 0));
+            }
+        }
+        assert_eq!(lengths, [512, 1024, 1536].into_iter().collect());
+    }
+
+    #[test]
+    fn unsynced_directory_ops_may_vanish() {
+        let vfs = SimVfs::new(1);
+        write(&vfs, "a", b"x", true);
+        let outcomes: std::collections::BTreeSet<Vec<String>> =
+            (0..100).map(|s| vfs.crash(s).list().unwrap()).collect();
+        assert_eq!(
+            outcomes,
+            [vec![], vec!["a".to_owned()]].into_iter().collect()
+        );
+    }
+
+    #[test]
+    fn rename_without_sync_dir_may_revert_and_keeps_old_content_reachable() {
+        let vfs = SimVfs::new(1);
+        write(&vfs, "a", b"old", true);
+        write(&vfs, "b.tmp", b"new", true);
+        vfs.sync_dir().unwrap();
+        vfs.rename("b.tmp", "a").unwrap();
+        let mut seen = std::collections::BTreeSet::new();
+        for seed in 0..100 {
+            let after = vfs.crash(seed);
+            seen.insert(after.open("a").unwrap().read_all().unwrap());
+        }
+        assert_eq!(
+            seen,
+            [b"new".to_vec(), b"old".to_vec()].into_iter().collect()
+        );
+    }
+
+    #[test]
+    fn failed_sync_makes_bytes_lost_but_readable() {
+        let vfs = SimVfs::new(3);
+        let mut f = vfs.create("a").unwrap();
+        vfs.sync_dir().unwrap();
+        f.append(b"lost").unwrap();
+        vfs.fail_syncs(1.0);
+        assert!(f.sync().is_err());
+        vfs.fail_syncs(0.0);
+        assert_eq!(f.read_all().unwrap(), b"lost", "still readable");
+        f.append(b"kept").unwrap();
+        f.sync().unwrap();
+        for seed in 0..50 {
+            let data = vfs.crash(seed).open("a").unwrap().read_all().unwrap();
+            assert_eq!(
+                data, b"\0\0\0\0kept",
+                "lost bytes zero in place, later bytes do not move"
+            );
+        }
+    }
+
+    #[test]
+    fn failed_sync_dir_keeps_entries_pending() {
+        let vfs = SimVfs::new(5);
+        write(&vfs, "a", b"x", true);
+        vfs.fail_syncs(1.0);
+        assert!(vfs.sync_dir().is_err());
+        vfs.fail_syncs(0.0);
+        assert!(vfs.durable_content("a").is_none());
+        vfs.sync_dir().unwrap();
+        assert_eq!(vfs.durable_content("a").unwrap(), b"x");
+    }
+
+    #[test]
+    fn failed_append_writes_a_prefix() {
+        let vfs = SimVfs::new(9);
+        let mut f = vfs.create("a").unwrap();
+        vfs.fail_writes(1.0);
+        assert!(f.append(&[1; 100]).is_err());
+        let len = f.read_all().unwrap().len();
+        assert!(len <= 100);
+    }
+
+    #[test]
+    fn create_over_durable_name_makes_a_new_file() {
+        let vfs = SimVfs::new(2);
+        write(&vfs, "a", b"first", true);
+        vfs.sync_dir().unwrap();
+        vfs.remove("a").unwrap();
+        write(&vfs, "a", b"second", true);
+        let seen: std::collections::BTreeSet<Option<Vec<u8>>> = (0..100)
+            .map(|s| vfs.crash(s).open("a").ok().map(|f| f.read_all().unwrap()))
+            .collect();
+        assert!(seen.contains(&Some(b"first".to_vec())));
+        assert!(seen.contains(&Some(b"second".to_vec())));
+        assert!(seen.iter().all(|c| c.is_none()
+            || c == &Some(b"first".to_vec())
+            || c == &Some(b"second".to_vec())));
+    }
+
+    #[test]
+    fn halt_stops_every_later_call() {
+        let vfs = SimVfs::new(1);
+        let mut f = vfs.create("a").unwrap();
+        vfs.halt_after(1);
+        f.append(b"ok").unwrap();
+        assert!(vfs.halted());
+        assert!(matches!(f.sync(), Err(Error::Io { message, .. }) if message == "halted"));
+        assert!(vfs.list().is_err());
+        assert_eq!(vfs.ops(), 4);
+    }
+
+    #[test]
+    fn crash_result_is_fully_durable() {
+        let vfs = SimVfs::new(1);
+        write(&vfs, "a", &[3; 700], false);
+        let after = vfs.crash(4);
+        let again: Vec<_> = (0..20).map(|s| after.crash(s).list().unwrap()).collect();
+        assert!(again.windows(2).all(|w| w[0] == w[1]));
+        if let Ok(f) = after.open("a") {
+            let data = f.read_all().unwrap();
+            assert!((0..20).all(|s| after.crash(s).open("a").unwrap().read_all().unwrap() == data));
+        }
+    }
+}

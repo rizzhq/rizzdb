@@ -1,0 +1,20 @@
+[package]
+name = "nexdb-log"
+version = "0.0.0"
+description = "Durability for NexDB: Vfs, simulated file system, WAL, checkpoints and recovery."
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+nexdb-core.workspace = true
+crc32c.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
+
+[dev-dependencies]
+nexdb-model.workspace = true
+proptest.workspace = true
+
+[lints]
+workspace = true

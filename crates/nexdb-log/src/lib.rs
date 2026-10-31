@@ -1,0 +1,8 @@
+//! Durability for NexDB (ADR 0002, 0011, 0012): the `Vfs` I/O seam, a simulated file system,
+//! the logical WAL, checkpoints, manifests and recovery.
+
+pub mod sim;
+pub mod vfs;
+
+pub use sim::SimVfs;
+pub use vfs::{StdVfs, Vfs, VfsFile};
