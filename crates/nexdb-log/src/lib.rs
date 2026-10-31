@@ -2,10 +2,13 @@
 //! the logical WAL, checkpoints, manifests and recovery.
 
 pub mod codec;
+pub mod probe;
 pub mod record;
 pub mod sim;
 pub mod vfs;
+pub mod wal;
 
+pub use probe::{Phase, PhaseProbe};
 pub use record::{CatalogChange, CatalogRecord, CommitRecord, MutationOp, Record, RowMutation};
 pub use sim::SimVfs;
 pub use vfs::{StdVfs, Vfs, VfsFile};
