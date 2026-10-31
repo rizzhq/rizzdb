@@ -25,6 +25,45 @@ P0 covers README milestones **M1–M5** fully and a **minimal slice of M6**.
 | Rust query builder: scan/filter/project/aggregate | Cost-based memo optimizer, joins |
 | Reference model, property tests, crash tests, simulation | Distributed anything (M8) |
 
+### 1.1 What P0 validates and what it does not
+
+P0 validates that the design is **correct**. It does not validate that the design is
+**worth it**. Results must not be read as evidence for claims P0 cannot support.
+
+**Validated by P0:**
+
+1. **Snapshot equivalence** (invariant 1): row, column and index access paths return the
+   same result at the same snapshot under concurrent updates, compaction and index rebuilds.
+2. **The coverage contract** (invariant 5): a projection or index never serves stale data;
+   it returns `NotCovered` instead. "Transactions commit logical changes, representations
+   materialize them" is implementable without gaps.
+3. **Column delta merge by `RowId`**, including compaction and historical snapshots.
+4. **Atomic publication and safe reclamation** (invariants 2 and 6) with one GC horizon for
+   all representations.
+5. **Durable recovery from a logical WAL** (invariant 3) at every simulated crash point.
+6. **Deterministic index lifecycle** (invariant 7), including consumer disconnect and rebuild.
+7. **The verification method**: a reference model plus deterministic simulation finds real
+   bugs. Every later phase depends on this.
+8. **Relative overheads and the value hypotheses** in Phase 7, in memory only.
+
+**Not validated by P0:**
+
+| Area | Why not | Risk if wrong |
+| --- | --- | --- |
+| Competitive performance against PostgreSQL, DuckDB, ClickHouse | In memory, no optimizer, no SQL; numbers are not comparable | High: this is the value thesis |
+| Larger-than-memory data, pages, buffer pool, B+tree vs LSM | Deferred by ADR 0001 | High: most real MVCC complexity lives here |
+| Persisted secondary representations and their reconciliation at recovery | P0 rebuilds them after every restart (ADR 0012) | High: part of invariant 5 stays untested; rebuild does not scale |
+| Schema evolution vs column segments (README open question 4) | No `alter table` in P0 | Medium |
+| Commit throughput, OLTP vs analytics interference with real I/O | Single sequencer, fsync per commit, no disk I/O on reads | Medium |
+| Cost-based access-path selection | Rules only | Medium |
+| Approximate access paths (HNSW, filtered ANN with exact visibility) | Out of scope | Medium |
+| SQL semantics, PostgreSQL compatibility, serializable, extensions, multiple partitions, distribution | Milestones M7–M8 and later | Low for P0 |
+
+The three high-risk deferred areas are the first candidates for P1 (see section 7).
+
+**Open decision:** whether to add persisted column segments with recovery reconciliation to
+P0 as a stretch goal (after Phase 7), or to make it the first item of P1.
+
 ## 2. Design decisions for P0
 
 Each decision is recorded in full as an ADR: D*n* corresponds to
@@ -240,10 +279,21 @@ executions in the suite must be covered, so the criterion cannot pass vacuously.
 - Crash loop: run under `SimVfs`, crash at random points, recover, continue, compare.
 - Measurements (not claims): write amplification, delta backlog, snapshot pin duration,
   compaction throughput, memory per row, p50/p95/p99 for point read/update/scan.
-- Short findings write-up feeding the storage-engine RFC.
+- **Value hypotheses.** Each is falsifiable and measured in memory on the 1M-row table. The
+  thresholds are initial guesses and are fixed in the Phase 7 spec before measuring.
+  A falsified hypothesis is a valid result, not a failed phase.
 
-*Exit:* a multi-hour run with zero divergences and zero recovery failures; measurements recorded
-in `docs/`.
+  | # | Hypothesis | Measurement |
+  | --- | --- | --- |
+  | V1 | A column scan with up to 5 % of rows in the delta store is at least 5× faster than a row-store scan | `SUM(value) GROUP BY category`, forced column vs forced row path, delta fraction 0 %, 1 %, 5 %, 20 % |
+  | V2 | Projections and indexes keep up with writes: p99 lag of `complete_through` behind `visible_ts` is at most 100 ms at 10k updated rows/s | Lag sampled during the workload |
+  | V3 | A facet filter of at most 1 % selectivity is at least 10× faster through the bitmap index with recheck than through a column scan | Forced index vs forced column path, varying selectivity |
+  | V4 | Total memory with one projection and one index is at most 2× the row store alone | Memory with and without secondary representations |
+
+- Short findings write-up feeding the storage-engine RFC, including the verdict on V1–V4.
+
+*Exit:* a multi-hour run with zero divergences and zero recovery failures; measurements and
+V1–V4 results recorded in `docs/`.
 
 **Total:** roughly 15 engineer-weeks for one person, with Phase 4 being the main schedule risk.
 
@@ -279,6 +329,10 @@ Every failing random test must print its seed and be reproducible with
 - Storage-engine RFC (`docs/rfcs/0001-storage-engine.md`) updated with what P0 learned:
   version encoding, WAL/checkpoint formats, `read(snapshot)`, `commit()`, `compact()` and
   recovery state machines.
+- Input for the P1 plan. It starts from the high-risk areas P0 does not validate
+  (section 1.1): a paged authoritative store (B+tree vs LSM), persisted secondary
+  representations with recovery reconciliation, and schema evolution against column segments.
+  The V1–V4 results decide how much P1 invests in the hybrid design.
 
 ## 8. Immediate next steps
 
@@ -288,5 +342,5 @@ design spec + ADRs → agent implementation per work item → review → phase c
 1. ~~Convert D1–D11 into ADRs with status `Proposed` (`docs/adr/`).~~ Done: ADR 0001–0011, plus ADR 0012 from the first agent review.
 2. Phase 0 design: write `docs/specs/phase-0-foundations.md`, resolve its open questions, and
    accept the ADRs it relies on.
-3. Phase 0 implementation: workspace skeleton, `CLAUDE.md`, CI and the reference model.
+3. Phase 0 implementation: workspace skeleton, build commands in `AGENTS.md`, CI and the reference model.
 4. Draft RFC 0001 in parallel with Phase 1, since the WAL/checkpoint formats are its core.
