@@ -38,10 +38,13 @@ missing from the original set and came up in the first agent review.
 - The manifest names exactly one checkpoint: its file name, `checkpoint_ts`, length and
   CRC32C. It does not list WAL segments (ADR 0002).
 - **Bootstrap:** creating a database durably writes `MANIFEST-1` with an empty checkpoint at
-  `checkpoint_ts = 0` before any write is accepted. A directory with WAL files or checkpoints
-  but no valid manifest is an error, not an empty database.
-- Manifests are written as new files `MANIFEST-<n>` with a strictly increasing `n`, each
-  fsynced, then the directory fsynced. Recovery uses the highest `n` whose file is valid
+  `checkpoint_ts = 0` before any write is accepted. A directory with no valid manifest but a
+  WAL segment holding a valid frame is an error (`ManifestMissing`). Without such a frame,
+  nothing was ever acknowledged: the files are leftovers of an interrupted bootstrap, which
+  `open` reports as `NotADatabase` and `create` removes.
+- Manifests are written as new files `MANIFEST-<n>`, each fsynced, then the directory
+  fsynced. `n` is one more than the highest number among all `MANIFEST-*` names, valid or
+  not, so leftover files never block a later checkpoint. Recovery uses the highest `n` whose file is valid
   (checksummed).
 - **Single writer:** only the checkpointer writes manifests, and it is the only component that
   deletes checkpoints and WAL segments. Other components send it requests.
@@ -52,7 +55,10 @@ missing from the original set and came up in the first agent review.
 - **Orphan cleanup** at recovery deletes only:
   - temporary files,
   - checkpoint and manifest files **older** than the chosen manifest,
-  - WAL segments whose records are all `<= checkpoint_ts` (ADR 0002).
+  - WAL segments whose successor segment starts at or below `checkpoint_ts + 1` (so all their
+    records are `<= checkpoint_ts`; the last segment is never deleted by this rule).
+- Before cleanup, recovery re-persists replayed records with a new checkpoint and a fresh WAL
+  segment (ADR 0002).
 - If the newest manifest is invalid (for example torn by a crash during step 2), recovery uses
   the highest valid one. This is safe, because step 3 deletes nothing before the new manifest
   is durable. Files **newer** than the chosen manifest (the invalid manifest and the checkpoint
