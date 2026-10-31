@@ -9,6 +9,9 @@ publish = false
 
 [workspace.dependencies]
 nexdb-core = { path = "crates/nexdb-core" }
+nexdb-log = { path = "crates/nexdb-log" }
+nexdb-model = { path = "tests/model" }
+crc32c = "0.6"
 thiserror = "2"
 serde_json = "1"
 rand = "0.9"

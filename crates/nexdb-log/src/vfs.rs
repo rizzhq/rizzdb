@@ -1,0 +1,192 @@
+//! The file system seam (ADR 0011). A [`Vfs`] is one flat directory; names are file names.
+
+// StdVfs is the only engine code allowed to touch std::fs (ADR 0011).
+#![allow(clippy::disallowed_methods)]
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+
+use nexdb_core::{Error, Result};
+
+/// A directory of files.
+pub trait Vfs: Send + Sync {
+    /// Creates a new empty file. Fails if the name exists.
+    fn create(&self, name: &str) -> Result<Box<dyn VfsFile>>;
+    /// Opens an existing file for reading and appending.
+    fn open(&self, name: &str) -> Result<Box<dyn VfsFile>>;
+    /// Lists file names, sorted.
+    fn list(&self) -> Result<Vec<String>>;
+    /// Renames a file, replacing `to` if it exists.
+    fn rename(&self, from: &str, to: &str) -> Result<()>;
+    /// Removes a file.
+    fn remove(&self, name: &str) -> Result<()>;
+    /// Makes directory changes (create, remove, rename) durable.
+    fn sync_dir(&self) -> Result<()>;
+}
+
+/// An open file. Writes only append.
+pub trait VfsFile: Send {
+    /// Current length.
+    fn len(&self) -> Result<u64>;
+    /// Whether the file is empty.
+    fn is_empty(&self) -> Result<bool> {
+        Ok(self.len()? == 0)
+    }
+    /// Reads the whole file.
+    fn read_all(&self) -> Result<Vec<u8>>;
+    /// Appends bytes.
+    fn append(&mut self, data: &[u8]) -> Result<()>;
+    /// Makes the file's content durable.
+    fn sync(&mut self) -> Result<()>;
+}
+
+pub(crate) fn io_error(op: &'static str, file: &str, e: impl std::fmt::Display) -> Error {
+    Error::Io {
+        op,
+        file: file.to_owned(),
+        message: e.to_string(),
+    }
+}
+
+/// A [`Vfs`] over a real directory.
+#[derive(Clone, Debug)]
+pub struct StdVfs {
+    dir: PathBuf,
+}
+
+impl StdVfs {
+    /// Uses `dir`, creating it if it does not exist.
+    pub fn new(dir: impl AsRef<Path>) -> Result<Self> {
+        let dir = dir.as_ref().to_path_buf();
+        fs::create_dir_all(&dir)
+            .map_err(|e| io_error("create_dir", &dir.display().to_string(), e))?;
+        Ok(Self { dir })
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.join(name)
+    }
+}
+
+impl Vfs for StdVfs {
+    fn create(&self, name: &str) -> Result<Box<dyn VfsFile>> {
+        let file = OpenOptions::new()
+            .read(true)
+            .append(true)
+            .create_new(true)
+            .open(self.path(name))
+            .map_err(|e| io_error("create", name, e))?;
+        Ok(Box::new(StdFile {
+            name: name.to_owned(),
+            file,
+        }))
+    }
+
+    fn open(&self, name: &str) -> Result<Box<dyn VfsFile>> {
+        let file = OpenOptions::new()
+            .read(true)
+            .append(true)
+            .open(self.path(name))
+            .map_err(|e| io_error("open", name, e))?;
+        Ok(Box::new(StdFile {
+            name: name.to_owned(),
+            file,
+        }))
+    }
+
+    fn list(&self) -> Result<Vec<String>> {
+        let mut names = Vec::new();
+        for entry in fs::read_dir(&self.dir).map_err(|e| io_error("list", "", e))? {
+            let entry = entry.map_err(|e| io_error("list", "", e))?;
+            if entry
+                .file_type()
+                .map_err(|e| io_error("list", "", e))?
+                .is_file()
+            {
+                names.push(entry.file_name().to_string_lossy().into_owned());
+            }
+        }
+        names.sort();
+        Ok(names)
+    }
+
+    fn rename(&self, from: &str, to: &str) -> Result<()> {
+        fs::rename(self.path(from), self.path(to)).map_err(|e| io_error("rename", from, e))
+    }
+
+    fn remove(&self, name: &str) -> Result<()> {
+        fs::remove_file(self.path(name)).map_err(|e| io_error("remove", name, e))
+    }
+
+    fn sync_dir(&self) -> Result<()> {
+        File::open(&self.dir)
+            .and_then(|d| d.sync_all())
+            .map_err(|e| io_error("sync_dir", "", e))
+    }
+}
+
+struct StdFile {
+    name: String,
+    file: File,
+}
+
+impl VfsFile for StdFile {
+    fn len(&self) -> Result<u64> {
+        Ok(self
+            .file
+            .metadata()
+            .map_err(|e| io_error("len", &self.name, e))?
+            .len())
+    }
+
+    fn read_all(&self) -> Result<Vec<u8>> {
+        let mut file = &self.file;
+        let mut data = Vec::new();
+        file.seek(SeekFrom::Start(0))
+            .and_then(|_| file.read_to_end(&mut data))
+            .map_err(|e| io_error("read", &self.name, e))?;
+        Ok(data)
+    }
+
+    fn append(&mut self, data: &[u8]) -> Result<()> {
+        self.file
+            .write_all(data)
+            .map_err(|e| io_error("append", &self.name, e))
+    }
+
+    fn sync(&mut self) -> Result<()> {
+        self.file
+            .sync_all()
+            .map_err(|e| io_error("sync", &self.name, e))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn std_vfs_smoke() {
+        let dir = std::env::temp_dir().join(format!("nexdb-stdvfs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let vfs = StdVfs::new(&dir).unwrap();
+        let mut f = vfs.create("a").unwrap();
+        assert!(vfs.create("a").is_err());
+        f.append(b"hello ").unwrap();
+        f.append(b"world").unwrap();
+        f.sync().unwrap();
+        assert_eq!(f.read_all().unwrap(), b"hello world");
+        assert_eq!(f.len().unwrap(), 11);
+        vfs.rename("a", "b").unwrap();
+        vfs.sync_dir().unwrap();
+        assert_eq!(vfs.list().unwrap(), vec!["b".to_owned()]);
+        let mut g = vfs.open("b").unwrap();
+        g.append(b"!").unwrap();
+        assert_eq!(g.read_all().unwrap(), b"hello world!");
+        vfs.remove("b").unwrap();
+        assert!(vfs.list().unwrap().is_empty());
+        assert!(matches!(vfs.open("b"), Err(Error::Io { op: "open", .. })));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}

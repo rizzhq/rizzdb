@@ -89,6 +89,61 @@ pub enum Error {
         /// What is wrong.
         message: String,
     },
+    /// The WAL write or fsync failed; the commit may or may not be durable (ADR 0003).
+    #[error("commit outcome unknown")]
+    CommitOutcomeUnknown,
+    /// A previous `CommitOutcomeUnknown` poisoned the database; restart required.
+    #[error("database poisoned by an earlier I/O failure; restart required")]
+    Poisoned,
+    /// The encoded record exceeds the 16 MiB limit (ADR 0002).
+    #[error("transaction too large: {size} bytes")]
+    TransactionTooLarge {
+        /// Encoded size in bytes.
+        size: usize,
+    },
+    /// A record passed to the durable layer violates the state rules.
+    #[error("invalid record: {reason}")]
+    InvalidRecord {
+        /// Which rule failed.
+        reason: String,
+    },
+    /// A file system operation failed.
+    #[error("I/O error in {op} on {file:?}: {message}")]
+    Io {
+        /// Operation name.
+        op: &'static str,
+        /// File name (empty for directory operations).
+        file: String,
+        /// Underlying error.
+        message: String,
+    },
+    /// The WAL is corrupt beyond a torn tail.
+    #[error("WAL corrupted in {file} at offset {offset}: {reason}")]
+    WalCorrupted {
+        /// Segment file.
+        file: String,
+        /// Byte offset of the problem.
+        offset: u64,
+        /// What is wrong.
+        reason: String,
+    },
+    /// A checkpoint file is corrupt.
+    #[error("checkpoint {file} corrupted: {reason}")]
+    CheckpointCorrupted {
+        /// Checkpoint file.
+        file: String,
+        /// What is wrong.
+        reason: String,
+    },
+    /// WAL segments with valid frames exist, but no valid manifest.
+    #[error("no valid manifest, but the WAL holds records")]
+    ManifestMissing,
+    /// The directory holds no database.
+    #[error("not a database")]
+    NotADatabase,
+    /// The directory already holds a database.
+    #[error("database already exists")]
+    DatabaseExists,
 }
 
 /// What a [`Error::WriteConflict`] conflicted on.
