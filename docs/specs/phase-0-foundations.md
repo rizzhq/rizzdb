@@ -437,7 +437,7 @@ pub fn execute(model: &mut Model, ops: &[Op]) -> Vec<OpResult>;
 | --- | --- |
 | 2 | **`F64`**: canonicalization (including the NaN bit pattern); `Ord` total and consistent with `Eq` and `Hash`. **`Value`**: for same-type pairs, `sql_eq` returns `None` iff a side is NULL, and `sql_cmp` agrees with `Ord` on non-NULL values. **`Json`**: generate `serde_json::Value` trees, serialize with random key order and whitespace; all variants parse to the same `Json`, and `Json::parse(j.as_str()) == j`. A fixed test pins sorted key order. **Schema**: unit tests for every `validate` and `check_row` rule. |
 | 3, 4 | **Anomaly catalogue**, one test each. Isolation: dirty read prevented; dirty write → `WriteConflict`; fuzzy read prevented; lost update → second committer `WriteConflict`; phantom prevented (`scan` stable at snapshot); read skew prevented; **write skew allowed** (both commit). Own writes: read-your-writes for `get`, `get_by_pk` and `scan`; update or delete after own delete → `RowNotFound`; insert → delete → re-insert of one key in one transaction gives a new `RowId` and commits one row; insert + delete in one transaction is read-only at commit. Commit: aborted writes invisible; atomic multi-row visibility; read-only commit returns `None` and never conflicts; a failed write followed by commit commits only the successful writes. Keys: concurrent insert of one key → second committer `WriteConflict(Key)`; insert of a visible key → `DuplicateKey`; key inserted and deleted by others after `read_ts`, then inserted here → `WriteConflict(Key)`; delete + re-insert of `k` here while another transaction updates the old row and commits first → `WriteConflict(Row)`; PK change → `PrimaryKeyChanged`; own insert + delete of `k` while another transaction commits `k` → commits as read-only, no conflict. DDL: a table created after the snapshot is `UnknownTableName` by name and `UnknownTable` by id, for reads and writes. Sequences: not reused after aborts. |
-| 5 | Over ≥10 000 histories, the test re-derives every expected result from the `Op`/`OpResult` log **without using model internals**: it keeps a list of committed write sets (by key, built from the ops of committed transactions) and per-transaction pending writes. (a) Every `Row`/`Rows` result equals the shadow view: commits with `commit_ts <= read_ts` replayed in order, then the transaction's successful writes in order. (b) Every `Failed`/`KeyNotVisible` is justified by the shadow view, and every successful write would be allowed by it. (c) Every `CommitFailed(WriteConflict)` is justified by a commit after `read_ts` that touched a key in this transaction's net write set (writes that cancelled out do not count), and every successful commit has no such commit. (d) Commit timestamps are dense, and the reported conflict target is the first one by the commit-step order. (e) `check_invariants` passes after every commit. (f) Every `Begun` snapshot has `read_ts` equal to the latest commit timestamp (DDL included) before it in op order, and the matching catalog version. (g) Successful `Inserted` sequences increase by exactly 1 across all transactions, aborted ones included. (h) `Committed(None)` occurs exactly when the shadow's net write set is empty. **Coverage minimums** over 10 000 histories with default config (initial values; work item 6 sets them to about 25 % of the observed counts and records those in Implementation notes): writing commits 40 000; `KeyNotVisible` 50 000; `DuplicateKey` 15 000; aborts 10 000; transactions chosen read-only 20 000; `WriteConflict(Row)` 2 000; `WriteConflict(Key)` 1 000; write sets that cancel out completely 500; delete followed by re-insert of one key in one transaction 200. |
+| 5 | Over ≥10 000 histories, the test re-derives every expected result from the `Op`/`OpResult` log **without using model internals**: it keeps a list of committed write sets (by key, built from the ops of committed transactions) and per-transaction pending writes. (a) Every `Row`/`Rows` result equals the shadow view: commits with `commit_ts <= read_ts` replayed in order, then the transaction's successful writes in order. (b) Every `Failed`/`KeyNotVisible` is justified by the shadow view, and every successful write would be allowed by it. (c) Every `CommitFailed(WriteConflict)` is justified by a commit after `read_ts` that touched a key in this transaction's net write set (writes that cancelled out do not count), and every successful commit has no such commit. (d) Commit timestamps are dense, and the reported conflict target is the first one by the commit-step order. (e) `check_invariants` passes after every commit and abort. (f) Every `Begun` snapshot has `read_ts` equal to the latest commit timestamp (DDL included) before it in op order, and the matching catalog version. (g) Successful `Inserted` sequences increase by exactly 1 across all transactions, aborted ones included. (h) `Committed(None)` occurs exactly when the shadow's net write set is empty. **Coverage minimums** over 10 000 histories with default config (initial values; work item 6 sets them to about 25 % of the observed counts and records those in Implementation notes): writing commits 40 000; `KeyNotVisible` 50 000; `DuplicateKey` 15 000; aborts 10 000; transactions chosen read-only 20 000; `WriteConflict(Row)` 2 000; `WriteConflict(Key)` 1 000; write sets that cancel out completely 500; delete followed by re-insert of one key in one transaction 200. |
 | 1, 6 | CI run on the commit that closes the phase. |
 
 Net write set at key level: an insert of a key that was **absent** from the transaction's
@@ -460,19 +460,48 @@ None. Resolved on 2026-10-31:
 ## Work items
 
 Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `Work-Item: phase-0/<#>`.
+"Implemented, agent-reviewed" means the agent review round is done and its findings are fixed;
+`Reviewed` follows the human review.
 
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
-| 1 | Workspace with `nexdb-core` (one smoke test), toolchain, lints, `clippy.toml`, fixture check, CI, `AGENTS.md` commands | CI green; `scripts/check-disallowed.sh` passes because the fixture fails clippy | — | Pending | |
-| 2 | `nexdb-core` identifiers, `Snapshot`, `Error` | Types as specified; unit tests for `Timestamp` ordering and increment | 1 | Pending | |
-| 3 | Schema, `Value`, `F64`, `Json`, `Row`, validation | Exit criterion 2 tests pass | 2 | Pending | |
-| 4 | Reference model: catalog, write set, reads, writes, commit/abort, invariants | Semantics section implemented; a unit test for each write-set transition and commit step | 3 | Pending | |
-| 5 | Anomaly catalogue | Every case in the test plan has a passing test | 4 | Pending | |
-| 6 | History generator, executor, seed helper, independent shadow checks, coverage minimums | Exit criterion 5 | 4 | Pending | |
+| 1 | Workspace with `nexdb-core` (one smoke test), toolchain, lints, `clippy.toml`, fixture check, CI, `AGENTS.md` commands | CI green; `scripts/check-disallowed.sh` passes because the fixture fails clippy | — | Implemented, agent-reviewed | cbbb833, 681b77b |
+| 2 | `nexdb-core` identifiers, `Snapshot`, `Error` | Types as specified; unit tests for `Timestamp` ordering and increment | 1 | Implemented, agent-reviewed | 2a65c68 |
+| 3 | Schema, `Value`, `F64`, `Json`, `Row`, validation | Exit criterion 2 tests pass | 2 | Implemented, agent-reviewed | d919163, 957d9fb |
+| 4 | Reference model: catalog, write set, reads, writes, commit/abort, invariants | Semantics section implemented; a unit test for each write-set transition and commit step | 3 | Implemented, agent-reviewed | a456d27, 504cc57 |
+| 5 | Anomaly catalogue | Every case in the test plan has a passing test | 4 | Implemented, agent-reviewed | b6c65f5, b41ca6b |
+| 6 | History generator, executor, seed helper, independent shadow checks, coverage minimums | Exit criterion 5 | 4 | Implemented, agent-reviewed | b5b96ab, dad09d9 |
 
 ## Implementation notes
 
 Clarifications made during implementation (added by implementation commits).
+
+- **Coverage minimums (item 6).** Observed over 10 000 default histories on 2026-10-31:
+  writing commits ≈ 207 500, `KeyNotVisible` ≈ 276 000, `DuplicateKey` ≈ 153 000,
+  aborts ≈ 50 000, no-write transactions ≈ 134 000, `WriteConflict(Row)` ≈ 16 500,
+  `WriteConflict(Key)` ≈ 13 100, cancelled write sets ≈ 1 030, delete then re-insert ≈ 1 850.
+  The test's minimums are about 25 % of these (52 000, 69 000, 38 000, 12 500, 33 000, 4 100,
+  3 200, 250, 450). "Cancelled write sets" is 250, below the spec's initial 500, because 25 %
+  of the observed count is what the rule prescribes.
+- **No-write transactions (item 6).** The coverage counter counts transactions without write
+  ops (chosen read-only, or writing ones that drew only reads), so it cannot detect a broken
+  read-only choice on its own. A statistical unit test of the generator
+  (`history::tests::generator_distributions`) checks the op mix, the no-write share
+  (0.2 + 0.8 × mean(0.3ⁿ, n = 1..5)), the abort ratio, ops per transaction and the `RowSpec`
+  NULL/special/payload ratios to within 1 percentage point.
+- **Finite floats (item 6).** Drawn from random bit patterns (non-finite rejected), so all
+  magnitudes and subnormals occur. The special-value set is `NaN, -0.0, +0.0, +inf, -inf`.
+- **Invariant hook (item 6).** `check_invariants` runs after every commit (successful, read-only
+  or failed) and every abort. The history test takes about 45 s in a debug build.
+- **Seeding proptests (item 3).** `nexdb-core` has a test-only dev-dependency on
+  `nexdb-model` for `seed::proptest_config()`. Cargo allows this cycle; the test build
+  contains two copies of the core types, which is harmless because only the proptest
+  `Config` crosses the boundary.
+- **`create_table` order (item 4).** Validation runs before the duplicate-name check, so an
+  invalid definition with an existing name returns `InvalidSchema`.
+- **Unwrap in test code.** `nexdb-model` and the integration test files allow
+  `clippy::unwrap_used` at crate level, because `allow-unwrap-in-tests` does not cover helper
+  functions outside `#[test]`.
 
 ## Review log
 
@@ -510,6 +539,20 @@ the work item becomes `Reviewed`.
 | spec | agent round 2 | L2 CI skips doctests | `cargo test --doc` added to CI |
 | spec | agent round 2 | L3 key-level net write set underspecified | Cancellation rule stated |
 | spec | agent round 2 | L4 `scan_at` catalog, conflict target unchecked, no DDL in histories | `scan_at` uses the catalog at `ts`; target checked in (d); DDL in histories left out of P0 histories (covered by the catalogue) |
+| 1–4 | agent code review | M1 commit step 4 not tested directly | `commit_step_4_applies_and_publishes` (504cc57) |
+| 1–4 | agent code review | M2 `check_invariants` never shown to fire | `should_panic` test per invariant (504cc57) |
+| 1–4 | agent code review | L1 typo in `clippy.toml` passes CI; script passes if any one method is flagged | Fixture calls all 17 methods; script requires 17 flags and fails on unresolvable paths (681b77b) |
+| 1–4 | agent code review | L2 `create_table` checks name before validating | Validate first (504cc57); recorded in Implementation notes |
+| 1–4 | agent code review | L3 `Json` missing from the same-type `Value` property | Added (957d9fb) |
+| 1–4 | agent code review | L4 no positive Text/Bool PK test; none→update/delete transitions not asserted | Added (957d9fb, 504cc57) |
+| 1–4 | agent code review | L5 proptests not seeded from `NEXDB_SEED` | Seeded via `nexdb_model::seed::proptest_config()` (957d9fb) |
+| 5–6 | agent code review | M1 read-only minimum counts no-write transactions; broken read-only choice undetected | Counter renamed; statistical generator test added (dad09d9) |
+| 5–6 | agent code review | M2 minimums and observed counts not recorded; work-item table stale | Recorded in Implementation notes; table updated |
+| 5–6 | agent code review | L1 invariant hook only after writing commits | Hook after every commit and abort (dad09d9) |
+| 5–6 | agent code review | L2 generator distributions untested | `generator_distributions` (dad09d9) |
+| 5–6 | agent code review | L3 finite floats only in ±1e9; extra `-NaN` special value | Random bit patterns; special set per spec (dad09d9) |
+| 5–6 | agent code review | L4 DDL and read-your-writes cases partly covered | Assertions added (b41ca6b) |
+| 5–6 | agent code review | Nit: failure message prints a placeholder test name | Prints the current test name (dad09d9) |
 
 ## Retro
 
