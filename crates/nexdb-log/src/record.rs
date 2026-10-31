@@ -1,0 +1,74 @@
+//! WAL record types (ADR 0002, 0012).
+
+use nexdb_core::{CatalogVersion, Row, RowId, TableDef, TableId, Timestamp, TxnId};
+
+/// One WAL record: a committed transaction or a DDL statement.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Record {
+    /// Row mutations of one transaction.
+    Commit(CommitRecord),
+    /// One DDL statement.
+    Catalog(CatalogRecord),
+}
+
+impl Record {
+    /// The record's commit timestamp.
+    pub fn commit_ts(&self) -> Timestamp {
+        match self {
+            Record::Commit(c) => c.commit_ts,
+            Record::Catalog(c) => c.commit_ts,
+        }
+    }
+}
+
+/// A committed transaction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitRecord {
+    /// Commit timestamp.
+    pub commit_ts: Timestamp,
+    /// Transaction id.
+    pub txn_id: TxnId,
+    /// Catalog version current at `commit_ts`.
+    pub catalog_version: CatalogVersion,
+    /// Non-empty, sorted by `(table, row_id)`, at most one per row.
+    pub mutations: Vec<RowMutation>,
+}
+
+/// The net effect of a transaction on one row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RowMutation {
+    /// Table of the row.
+    pub table: TableId,
+    /// The row.
+    pub row_id: RowId,
+    /// Full after-image or delete.
+    pub op: MutationOp,
+}
+
+/// What happened to a row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MutationOp {
+    /// Insert or update: the full after-image.
+    Put(Row),
+    /// Delete.
+    Delete,
+}
+
+/// A DDL statement.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CatalogRecord {
+    /// Commit timestamp.
+    pub commit_ts: Timestamp,
+    /// The catalog version this change produces.
+    pub catalog_version: CatalogVersion,
+    /// The change.
+    pub change: CatalogChange,
+}
+
+/// A catalog change. Index DDL is added in Phases 4–5.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CatalogChange {
+    /// Create a table.
+    CreateTable(TableDef),
+}
