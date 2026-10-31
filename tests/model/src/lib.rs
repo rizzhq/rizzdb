@@ -7,6 +7,8 @@
 // Test infrastructure: a panic here is an assertion failure, not an engine bug.
 #![allow(clippy::unwrap_used)]
 
+pub mod history;
 mod model;
+pub mod seed;
 
 pub use model::{Model, ModelTxn, TableDefInput};

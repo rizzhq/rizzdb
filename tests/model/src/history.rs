@@ -1,0 +1,417 @@
+//! Random transaction histories and their execution against the model.
+//!
+//! A history is one fully deterministic interleaving of transactions on the `items` table.
+//! Phase 2 replays the same [`Op`]s against the engine and compares [`OpResult`]s.
+
+use std::collections::HashMap;
+use std::ops::Range;
+use std::sync::Arc;
+
+use nexdb_core::{
+    ColumnDef, ColumnId, DataType, Error, Json, Row, RowId, Snapshot, TableId, Timestamp, Value,
+};
+use rand::{Rng, SeedableRng};
+use rand_chacha::ChaCha8Rng;
+
+use crate::{Model, ModelTxn, TableDefInput};
+
+/// Generator settings.
+#[derive(Clone, Debug)]
+pub struct HistoryConfig {
+    /// Number of transactions in the history.
+    pub transactions: usize,
+    /// Maximum number of concurrently open transactions.
+    pub max_open: usize,
+    /// Number of data ops per transaction (before its commit or abort).
+    pub ops_per_txn: Range<usize>,
+    /// Keys are drawn uniformly from `0..key_space`.
+    pub key_space: i64,
+    /// Probability that a transaction ends with abort instead of commit.
+    pub abort_ratio: f64,
+    /// Probability that a transaction is read-only.
+    pub read_only_ratio: f64,
+}
+
+impl Default for HistoryConfig {
+    fn default() -> Self {
+        Self {
+            transactions: 50,
+            max_open: 4,
+            ops_per_txn: 1..6,
+            key_space: 16,
+            abort_ratio: 0.1,
+            read_only_ratio: 0.2,
+        }
+    }
+}
+
+/// Non-key column values of an `items` row. Equality compares `value` by bits, so NaN equals
+/// itself and generated histories can be compared.
+#[derive(Clone, Debug)]
+pub struct RowSpec {
+    /// `category` (NOT NULL).
+    pub category: Arc<str>,
+    /// `value`, `None` = NULL.
+    pub value: Option<f64>,
+    /// `payload` JSON text, `None` = NULL.
+    pub payload: Option<String>,
+}
+
+impl PartialEq for RowSpec {
+    fn eq(&self, other: &Self) -> bool {
+        self.category == other.category
+            && self.value.map(f64::to_bits) == other.value.map(f64::to_bits)
+            && self.payload == other.payload
+    }
+}
+
+impl RowSpec {
+    /// The `items` row for `key`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `payload` is not valid JSON.
+    pub fn to_row(&self, key: i64) -> Row {
+        Row::new(vec![
+            Value::Int64(key),
+            Value::Text(self.category.clone()),
+            self.value.map_or(Value::Null, Value::float),
+            self.payload
+                .as_deref()
+                .map_or(Value::Null, |p| Value::Json(Json::parse(p).unwrap())),
+        ])
+    }
+}
+
+/// One step of a history. `txn` numbers transactions in begin order; `key` is the `id`
+/// primary key.
+#[allow(missing_docs)]
+#[derive(Clone, Debug, PartialEq)]
+pub enum Op {
+    /// Begin transaction `txn`.
+    Begin { txn: u32 },
+    /// Insert the row with `key`.
+    Insert { txn: u32, key: i64, row: RowSpec },
+    /// Update the row with `key`, if visible.
+    Update { txn: u32, key: i64, row: RowSpec },
+    /// Delete the row with `key`, if visible.
+    Delete { txn: u32, key: i64 },
+    /// Read the row with `key`.
+    GetByPk { txn: u32, key: i64 },
+    /// Read the whole table.
+    Scan { txn: u32 },
+    /// Commit.
+    Commit { txn: u32 },
+    /// Abort.
+    Abort { txn: u32 },
+}
+
+impl Op {
+    /// The transaction this op belongs to.
+    pub fn txn(&self) -> u32 {
+        match self {
+            Op::Begin { txn }
+            | Op::Insert { txn, .. }
+            | Op::Update { txn, .. }
+            | Op::Delete { txn, .. }
+            | Op::GetByPk { txn, .. }
+            | Op::Scan { txn }
+            | Op::Commit { txn }
+            | Op::Abort { txn } => *txn,
+        }
+    }
+}
+
+/// Outcome of one [`Op`].
+#[allow(missing_docs)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OpResult {
+    /// `Begin` succeeded.
+    Begun { snapshot: Snapshot },
+    /// `Insert` succeeded.
+    Inserted(RowId),
+    /// `Update` or `Delete` succeeded.
+    Done,
+    /// `Update` or `Delete` of a key the transaction cannot see.
+    KeyNotVisible,
+    /// A write failed (for example `DuplicateKey`).
+    Failed(Error),
+    /// `GetByPk` result.
+    Row(Option<(RowId, Row)>),
+    /// `Scan` result, in `RowId` order.
+    Rows(Vec<(RowId, Row)>),
+    /// `Commit` succeeded; `None` for a read-only commit.
+    Committed(Option<Timestamp>),
+    /// `Commit` failed.
+    CommitFailed(Error),
+    /// `Abort` done.
+    Aborted,
+}
+
+/// Name of the table every history runs against.
+pub const ITEMS: &str = "items";
+
+/// `items(id Int64 PK, category Text NOT NULL, value Float64 NULL, payload Json NULL)`.
+pub fn items_table() -> TableDefInput {
+    let col = |name: &str, data_type, nullable| ColumnDef {
+        name: name.to_owned(),
+        data_type,
+        nullable,
+    };
+    TableDefInput {
+        name: ITEMS.to_owned(),
+        columns: vec![
+            col("id", DataType::Int64, false),
+            col("category", DataType::Text, false),
+            col("value", DataType::Float64, true),
+            col("payload", DataType::Json, true),
+        ],
+        primary_key: ColumnId::ZERO,
+    }
+}
+
+const CATEGORIES: [&str; 6] = ["books", "toys", "café", "日本", "ünïcödé", "α β"];
+const SPECIAL_FLOATS: [f64; 6] = [
+    f64::NAN,
+    -0.0,
+    0.0,
+    f64::INFINITY,
+    f64::NEG_INFINITY,
+    -f64::NAN,
+];
+
+fn gen_row(rng: &mut ChaCha8Rng) -> RowSpec {
+    let category = Arc::from(CATEGORIES[rng.random_range(0..CATEGORIES.len())]);
+    let value = match rng.random_range(0..10) {
+        0 => None,
+        1 => Some(SPECIAL_FLOATS[rng.random_range(0..SPECIAL_FLOATS.len())]),
+        _ => Some(rng.random_range(-1e9..1e9)),
+    };
+    let payload = if rng.random_bool(0.3) {
+        None
+    } else {
+        Some(gen_json(rng))
+    };
+    RowSpec {
+        category,
+        value,
+        payload,
+    }
+}
+
+/// A small JSON object with up to 3 keys in random order and random whitespace.
+fn gen_json(rng: &mut ChaCha8Rng) -> String {
+    let mut keys = ["a", "b", "c"];
+    let n = rng.random_range(0..=3);
+    for i in 0..keys.len() {
+        let j = rng.random_range(i..keys.len());
+        keys.swap(i, j);
+    }
+    let ws = |rng: &mut ChaCha8Rng| [" ", "", "\n"][rng.random_range(0..3)];
+    let mut out = String::from("{");
+    for (i, key) in keys[..n].iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let value = match rng.random_range(0..3) {
+            0 => rng.random_range(-100..100).to_string(),
+            1 => format!("\"s{}\"", rng.random_range(0..10)),
+            _ => rng.random_bool(0.5).to_string(),
+        };
+        out.push_str(&format!("{}\"{key}\":{}{value}", ws(rng), ws(rng)));
+    }
+    out.push('}');
+    out
+}
+
+struct OpenTxn {
+    txn: u32,
+    read_only: bool,
+    remaining: usize,
+}
+
+/// Generates a history from `seed`.
+pub fn generate(seed: u64, cfg: &HistoryConfig) -> Vec<Op> {
+    let mut rng = ChaCha8Rng::seed_from_u64(seed);
+    let mut ops = Vec::new();
+    let mut open: Vec<OpenTxn> = Vec::new();
+    let mut begun = 0usize;
+    loop {
+        let can_begin = begun < cfg.transactions && open.len() < cfg.max_open;
+        if !can_begin && open.is_empty() {
+            break;
+        }
+        if can_begin && (open.is_empty() || rng.random_bool(0.3)) {
+            let txn = u32::try_from(begun).unwrap();
+            begun += 1;
+            open.push(OpenTxn {
+                txn,
+                read_only: rng.random_bool(cfg.read_only_ratio),
+                remaining: rng.random_range(cfg.ops_per_txn.clone()),
+            });
+            ops.push(Op::Begin { txn });
+            continue;
+        }
+        let i = rng.random_range(0..open.len());
+        let t = &mut open[i];
+        let txn = t.txn;
+        if t.remaining == 0 {
+            open.swap_remove(i);
+            let abort = rng.random_bool(cfg.abort_ratio);
+            ops.push(if abort {
+                Op::Abort { txn }
+            } else {
+                Op::Commit { txn }
+            });
+            continue;
+        }
+        t.remaining -= 1;
+        let key = rng.random_range(0..cfg.key_space);
+        let op = if t.read_only {
+            if rng.random_range(0..100) < 70 {
+                Op::GetByPk { txn, key }
+            } else {
+                Op::Scan { txn }
+            }
+        } else {
+            match rng.random_range(0..100) {
+                0..30 => Op::Insert {
+                    txn,
+                    key,
+                    row: gen_row(&mut rng),
+                },
+                30..55 => Op::Update {
+                    txn,
+                    key,
+                    row: gen_row(&mut rng),
+                },
+                55..70 => Op::Delete { txn, key },
+                70..90 => Op::GetByPk { txn, key },
+                _ => Op::Scan { txn },
+            }
+        };
+        ops.push(op);
+    }
+    ops
+}
+
+/// Executes a history on a fresh `items` table in `model`.
+pub fn execute(model: &mut Model, ops: &[Op]) -> Vec<OpResult> {
+    execute_with(model, ops, |_| {})
+}
+
+/// Like [`execute`], calling `after_commit` after every successful writing commit.
+///
+/// # Panics
+///
+/// Panics if the history is malformed (an op for a transaction that is not open).
+pub fn execute_with(
+    model: &mut Model,
+    ops: &[Op],
+    mut after_commit: impl FnMut(&Model),
+) -> Vec<OpResult> {
+    let (table, _) = model.create_table(items_table()).unwrap();
+    let mut open: HashMap<u32, ModelTxn> = HashMap::new();
+    let lookup = |txn: &ModelTxn, model: &Model, table: TableId, key: i64| {
+        txn.get_by_pk(model, table, &Value::Int64(key))
+            .unwrap()
+            .map(|(id, _)| id)
+    };
+    ops.iter()
+        .map(|op| {
+            let id = op.txn();
+            match op {
+                Op::Begin { .. } => {
+                    let txn = model.begin();
+                    let snapshot = txn.snapshot();
+                    assert!(open.insert(id, txn).is_none(), "txn {id} begun twice");
+                    OpResult::Begun { snapshot }
+                }
+                Op::Insert { key, row, .. } => {
+                    let txn = open.get_mut(&id).unwrap();
+                    match txn.insert(model, table, row.to_row(*key)) {
+                        Ok(row_id) => OpResult::Inserted(row_id),
+                        Err(e) => OpResult::Failed(e),
+                    }
+                }
+                Op::Update { key, row, .. } => {
+                    let txn = open.get_mut(&id).unwrap();
+                    match lookup(txn, model, table, *key) {
+                        None => OpResult::KeyNotVisible,
+                        Some(row_id) => match txn.update(model, table, row_id, row.to_row(*key)) {
+                            Ok(()) => OpResult::Done,
+                            Err(e) => OpResult::Failed(e),
+                        },
+                    }
+                }
+                Op::Delete { key, .. } => {
+                    let txn = open.get_mut(&id).unwrap();
+                    match lookup(txn, model, table, *key) {
+                        None => OpResult::KeyNotVisible,
+                        Some(row_id) => match txn.delete(model, table, row_id) {
+                            Ok(()) => OpResult::Done,
+                            Err(e) => OpResult::Failed(e),
+                        },
+                    }
+                }
+                Op::GetByPk { key, .. } => OpResult::Row(
+                    open[&id]
+                        .get_by_pk(model, table, &Value::Int64(*key))
+                        .unwrap(),
+                ),
+                Op::Scan { .. } => OpResult::Rows(open[&id].scan(model, table).unwrap()),
+                Op::Commit { .. } => {
+                    let txn = open.remove(&id).unwrap();
+                    match model.commit(txn) {
+                        Ok(ts) => {
+                            if ts.is_some() {
+                                after_commit(model);
+                            }
+                            OpResult::Committed(ts)
+                        }
+                        Err(e) => OpResult::CommitFailed(e),
+                    }
+                }
+                Op::Abort { .. } => {
+                    model.abort(open.remove(&id).unwrap());
+                    OpResult::Aborted
+                }
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generation_is_deterministic_and_well_formed() {
+        let cfg = HistoryConfig::default();
+        let ops = generate(7, &cfg);
+        assert_eq!(ops, generate(7, &cfg));
+        assert_ne!(ops, generate(8, &cfg));
+        let begins = ops.iter().filter(|o| matches!(o, Op::Begin { .. })).count();
+        let ends = ops
+            .iter()
+            .filter(|o| matches!(o, Op::Commit { .. } | Op::Abort { .. }))
+            .count();
+        assert_eq!((begins, ends), (cfg.transactions, cfg.transactions));
+    }
+
+    #[test]
+    fn execution_produces_one_result_per_op() {
+        let ops = generate(1, &HistoryConfig::default());
+        let results = execute(&mut Model::new(), &ops);
+        assert_eq!(results.len(), ops.len());
+    }
+
+    #[test]
+    fn generated_json_is_valid() {
+        let mut rng = ChaCha8Rng::seed_from_u64(3);
+        for _ in 0..200 {
+            let text = gen_json(&mut rng);
+            assert!(Json::parse(&text).is_ok(), "{text}");
+        }
+    }
+}
