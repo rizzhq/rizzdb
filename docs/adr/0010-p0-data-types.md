@@ -39,8 +39,10 @@ results must be identical across access paths.
 
 - `SUM(Int64)` accumulates in `i128` and fails with `NumericOverflow` if the result does not
   fit in `i64`. `AVG(Int64)` returns `Float64` computed from the exact `i128` sum.
-- `SUM`/`AVG(Float64)` are not order-independent. Differential tests compare float aggregates
-  with a relative tolerance of `1e-9`. Everything else is compared exactly.
+- `SUM`/`AVG(Float64)` are not order-independent. Differential tests compare a float sum `a`
+  with the expected `b` as `|a - b| <= 1e-9 * Σ|x| + 1e-12`, where `Σ|x|` is the sum of
+  absolute input values (computed by the model). This stays valid under cancellation.
+  Everything else is compared exactly.
 - The Phase 7 experiment column `value` is `Int64`, so its aggregates are compared exactly.
 
 ### Casts

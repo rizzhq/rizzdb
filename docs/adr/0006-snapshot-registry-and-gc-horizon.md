@@ -38,9 +38,16 @@ For a row, the **retained versions** at horizon `H` are:
   tombstone, and
 - every version with `commit_ts > H`.
 
-Everything else may be removed. A row whose version visible at `H` is a tombstone, with no
-newer versions, may be removed completely. Column compaction (ADR 0007) and bitmap pruning
-(ADR 0008) use the same definition.
+Everything else may be removed. In the **row store**, a row whose version visible at `H` is a
+tombstone, with no newer versions, may be removed completely. Bitmap pruning (ADR 0008) uses the
+same definition of retained versions.
+
+**Delta stores are different** (ADR 0007): a delta version, including a tombstone, also hides
+the row's older value in the base segment. Removing it would make the segment value visible
+again. Delta stores therefore follow their own rule in ADR 0007.
+
+Any reclamation of a representation runs under that representation's apply lock, so it cannot
+interleave with the application of a new commit.
 
 ### Lifetime
 

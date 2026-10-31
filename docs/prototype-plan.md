@@ -155,8 +155,8 @@ allowed, read-your-writes, aborted writes invisible).
 *Exit:* property test — for random histories and a crash at any I/O step, the recovered state
 equals the model state after commit `k` for some `k` with `last_acknowledged <= k <=
 last_written`. Commits that returned `CommitOutcomeUnknown` may be present or absent.
-`RowId` and `TxnId` are never reused across restarts. Replay is idempotent (recovering twice
-is a no-op).
+No `RowId` or `TxnId` that appears in a durable record is reused after a restart.
+Replay is idempotent (recovering twice is a no-op).
 
 ### Phase 2 — M2: MVCC transactions (≈2 weeks)
 
@@ -221,12 +221,13 @@ before `READY` or outside its coverage interval.
 - Access-path selection: simple rules first (coverage → index if selective → column for wide
   scans → row for point lookups), with a `force_access_path` override used by tests. A forced
 path that is not covered fails with `NotCovered` instead of falling back, and tests report how
-often that happens.
+often that happens. Forced-path tests use `wait_for_coverage` (ADR 0008).
 - `EXPLAIN`-style plan printing.
 
 *Exit:* every query in the differential suite returns identical results (float aggregates
 within tolerance, ADR 0010) under every covered forced access path at the same snapshot,
-inside read-only and read-write transactions.
+inside read-only and read-write transactions. At least 90 % of forced column and index
+executions in the suite must be covered, so the criterion cannot pass vacuously.
 
 ### Phase 7 — First end-to-end experiment (≈2 weeks)
 

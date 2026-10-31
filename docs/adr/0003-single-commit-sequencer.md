@@ -41,16 +41,17 @@ publication rule over commit throughput.
 
 ### Commit stream
 
-- The commit stream is an in-memory broadcast of published commits, delivered in
-  `commit_ts` order from step 5.
+- The commit stream is an in-memory broadcast of **every** published record, row commits and
+  DDL alike, delivered in `commit_ts` order from step 5. Consumers advance `complete_through`
+  past records that do not concern them, so the stream stays dense.
 - A consumer attaches with `subscribe_at_current()`. Under the commit-section lock it returns
   `Tb = visible_ts`, a snapshot pin at `Tb` (ADR 0006) and a receiver whose first message is
   commit `Tb + 1`. No commit can be published between choosing `Tb` and subscribing.
 - Every consumer asserts that received `commit_ts` values are dense (`prev + 1`). A gap is a
   bug and fails the representation.
 - Each receiver has a bounded queue. A consumer that falls behind by more than the bound is
-  disconnected and its representation becomes not covered until it is rebuilt. The committer
-  never blocks on a slow consumer.
+  disconnected. Its representation goes back to `REGISTERED` and is rebuilt automatically
+  (ADR 0008). The committer never blocks on a slow consumer.
 
 ## Alternatives considered
 
