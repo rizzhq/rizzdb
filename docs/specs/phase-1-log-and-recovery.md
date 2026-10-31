@@ -1,6 +1,6 @@
 # Phase 1 — Logical log and recovery (M1)
 
-- **Status:** Draft
+- **Status:** Approved (2026-10-31)
 - **Plan section:** [`docs/prototype-plan.md` → Phase 1](../prototype-plan.md#phase-1--m1-logical-log-and-recovery-2-weeks)
 - **ADRs accepted with this spec:** 0001 (in-memory authoritative state), 0002 (logical WAL,
   checkpoints), 0011 (Vfs and simulation; the `Executor` part is implemented in Phase 2),
@@ -48,7 +48,7 @@ Exit criteria:
    or CRC does not match, or a record that violates the state rules makes recovery fail with a
    corruption error. No input bytes make the decoders panic. (A lost **last** segment is not
    detectable from the files alone; this is an accepted limitation, see Implementation notes.)
-6. Codec round-trip property tests pass; CI runs a scheduled long simulation job.
+6. Codec round-trip property tests pass.
 
 ## Scope
 
@@ -429,19 +429,17 @@ pub fn versions_at(&self, table: TableId, ts: Timestamp) -> Result<Vec<(RowId, T
 | 2 | Fault injection: `fail_writes` or `fail_syncs` enabled for exactly one randomly chosen commit or checkpoint and disabled again before the restart. A failed commit returns `CommitOutcomeUnknown`, later `commit` and `checkpoint` return `Poisoned`; a failed checkpoint returns `Io` and the database stays usable. Then **restart without a crash** (`open` on the same `SimVfs`), commit more records, crash, `open`: the state equals the model after `k - 1` or `k` for a failed commit `k`, plus all records acknowledged after the restart; for a failed checkpoint, the state includes every acknowledged commit. This exercises the re-persist step against lost-but-readable bytes. Unit test: `TransactionTooLarge` writes nothing and does not poison. |
 | 4 | After each successful recovery in the crash harness: `open` again on the same `SimVfs`; state, file names and file contents are unchanged. |
 | 5 | Corruption tests: flip one byte in a frame of a non-last segment that must be replayed → `WalCorrupted`; flip a byte in the last segment before a valid frame → `WalCorrupted`; zero-filled and truncated tails → torn, recovered; remove a middle segment → `WalCorrupted`; corrupt the checkpoint → `CheckpointCorrupted`; a record with a wrong `catalog_version` → `WalCorrupted`; newest manifest torn → previous manifest used, newer files reported and later checkpoints still work; only WAL files with frames, no manifest → `ManifestMissing`; empty directory → `NotADatabase`; bootstrap leftovers → `open` is `NotADatabase`, `create` succeeds. Decoder fuzz property: arbitrary bytes and single-byte mutations of valid encodings never panic. |
-| 6 | Proptest round trip for every codec type (values incl. NaN/-0.0/JSON, rows, table defs, both record kinds, `DurableState`), plus determinism (encode twice → equal bytes). `SimVfs` unit tests for each of its rules 1–6. WAL unit tests: rollover, oversized frame in an empty segment, skipping pre-checkpoint segments without reading them. Scheduled CI workflow (nightly) runs the crash harness for 30 minutes with random seeds. |
+| 6 | Proptest round trip for every codec type (values incl. NaN/-0.0/JSON, rows, table defs, both record kinds, `DurableState`), plus determinism (encode twice → equal bytes). `SimVfs` unit tests for each of its rules 1–6. WAL unit tests: rollover, oversized frame in an empty segment, skipping pre-checkpoint segments without reading them. |
 
 ## Open questions
 
-1. **Codec.** Recommendation: the hand-written binary codec above (small, stable, no `serde`
-   in the format). Alternative: `serde` derives with `postcard`.
-2. **Segment size.** Recommendation: 64 MiB default; tests use 1 KiB and 4 KiB so histories of
-   about 7 KB of WAL roll over several times.
-3. **Nightly simulation job.** Recommendation: a scheduled GitHub Actions workflow that runs the
-   crash harness for 30 minutes each night; a failed run is visible in Actions (no automatic
-   issue).
-4. **PK map in checkpoints.** Recommendation: not stored; rebuilt from rows on load. ADR 0002 is
-   edited accordingly before acceptance.
+None. Resolved on 2026-10-31:
+
+1. **Codec:** the hand-written binary codec described above.
+2. **Segment size:** 64 MiB default; tests use 1 KiB and 4 KiB.
+3. **Nightly simulation job:** not now. The crash harness runs only in the regular CI test
+   suite; a scheduled long run can be added later.
+4. **PK map in checkpoints:** not stored; rebuilt from rows on load (ADR 0002 edited).
 
 ## Work items
 
@@ -454,7 +452,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 | 3 | WAL writer and reader | Rollover with dir sync; oversized frames; frame validation; skipping; tail and contiguity rules; poisoning | 2 | Pending | |
 | 4 | `DurableState`, checkpoint and manifest formats, checkpointer, bootstrap | Validate/apply rules tested; checkpoint ordering, numbering and no-op tested on `SimVfs` | 3 | Pending | |
 | 5 | Recovery (incl. re-persist and orphan cleanup), `Durable` facade, model accessors | Corruption tests (criterion 5); idempotency | 4 | Pending | |
-| 6 | Crash harness, fault-injection test, nightly workflow | Exit criteria 1–4 with coverage minimums | 5 | Pending | |
+| 6 | Crash harness, fault-injection test | Exit criteria 1–4 with coverage minimums | 5 | Pending | |
 
 ## Implementation notes
 

@@ -1,6 +1,6 @@
 # 0012. Catalog durability, DDL and the manifest
 
-- **Status:** Proposed
+- **Status:** Accepted (2026-10-31, with the Phase 1 spec)
 - **Date:** 2026-10-31
 - **Phase / spec:** phase-1
 - **Related:** ADR 0002, ADR 0003, ADR 0004, ADR 0007, ADR 0008, ADR 0011, README invariants 3 and 7

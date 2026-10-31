@@ -1,6 +1,6 @@
 # 0011. Deterministic I/O seam and simulation testing
 
-- **Status:** Proposed
+- **Status:** Accepted (2026-10-31, with the Phase 1 spec)
 - **Date:** 2026-10-31
 - **Phase / spec:** phase-1 (Vfs), phase-2 (scheduler)
 - **Related:** ADR 0002, ADR 0003, ADR 0012, README "Correctness and testing strategy"

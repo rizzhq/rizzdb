@@ -1,6 +1,6 @@
 # 0002. Logical-only WAL with checksummed commit records
 
-- **Status:** Proposed
+- **Status:** Accepted (2026-10-31, with the Phase 1 spec)
 - **Date:** 2026-10-31
 - **Phase / spec:** phase-1
 - **Related:** ADR 0001, ADR 0003, ADR 0004, ADR 0011, ADR 0012, README invariants 2 and 3, README open question 2
