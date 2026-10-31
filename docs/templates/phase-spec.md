@@ -41,13 +41,24 @@ Numbered. Must be empty before the status becomes `Approved`.
 
 ## Work items
 
-| # | Item | Acceptance criteria | Depends on |
-| --- | --- | --- | --- |
-| 1 | | | |
+Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `Work-Item: phase-N/<#>`.
+
+| # | Item | Acceptance criteria | Depends on | Status | Commits |
+| --- | --- | --- | --- | --- | --- |
+| 1 | | | | Pending | |
 
 ## Implementation notes
 
-Clarifications made during implementation (added by implementation PRs).
+Clarifications made during implementation (added by implementation commits).
+
+## Review log
+
+One row per finding from `/code-review` or human review. Every row needs a resolution before
+the work item becomes `Reviewed`.
+
+| Item | Source | Finding (file:line) | Resolution |
+| --- | --- | --- | --- |
+| | | | |
 
 ## Retro
 

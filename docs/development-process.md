@@ -1,6 +1,6 @@
 # Development Process
 
-How NexDB moves from a roadmap phase to merged, reviewed code. Most implementation work is done
+How NexDB moves from a roadmap phase to reviewed code on `main`. Most implementation work is done
 by coding agents, so we make the specs explicit enough to implement from without guessing,
 and we review against those specs.
 
@@ -37,33 +37,47 @@ Every phase in `docs/prototype-plan.md` goes through the same four steps.
   every open question explicitly.
 - We resolve the questions together. Each resolved architectural question becomes an ADR or
   updates an existing `Proposed` ADR to `Accepted`.
-- The spec ends with **work items**: PR-sized slices (usually up to about 500 changed lines),
+- The spec ends with **work items**: review-sized slices (usually up to about 500 changed lines),
   each with acceptance criteria and the tests that prove them.
 - **Gate:** the spec has status `Approved`, has no open questions, and every ADR it relies on
-  is `Accepted`. Merge the spec as its own PR before implementation starts.
+  is `Accepted`. The approved spec is committed to `main` before implementation starts.
 
 ### 2. Implementation (agent)
 
-- One branch and one PR per work item: `phase-N/<item-slug>` → `main`.
-- Write the tests first for the item's acceptance criteria, then implement until they and CI pass.
+All work is committed and pushed **directly to `main`**. There are no feature branches or PRs.
+Review happens after the commits land (step 3).
+
+- One work item at a time. Its commits carry the trailer `Work-Item: phase-N/<#>` so that the
+  item's commit range can be found with `git log --grep`.
+- Write the tests first for the item's acceptance criteria, then implement until they pass.
+- Run the full definition-of-done checks **locally before every push**. `main` must stay
+  green. If CI on `main` fails anyway, fixing it is the next commit, before anything else.
 - The agent follows the spec and does not invent architecture. If the spec is wrong,
   ambiguous or incomplete, the agent stops and raises the question. It does not decide
-  silently. Small clarifications go into the spec in the same PR, under `Implementation
-  notes`. Anything architectural goes back to step 1.
-- The PR description links the spec section, lists acceptance criteria as a checklist, and
-  calls out any deviation from the spec.
+  silently. Small clarifications go into the spec under `Implementation notes` in the same
+  commit. Anything architectural goes back to step 1.
+- When the item is done, the agent sets its status in the spec's work-item table to
+  `Implemented` and records the commit range (`<first>..<last>`).
 
-### 3. Review
+### 3. Review (commits on `main`)
 
-- **Automated first:** run `/code-review` on the PR (at least `high`; use `ultra` for
-  correctness-critical items such as WAL, recovery, MVCC visibility and compaction swap).
-  The implementing agent addresses the findings before human review.
-- **Human review:** check against the spec and invariants, not style. Leave comments on the
-  PR.
-- **Addressing comments:** the agent fixes each comment in new commits (no force-push
-  during review) and replies on each thread with what changed, or why not. The reviewer
-  resolves the threads.
-- **Merge gate:** CI green, all threads resolved, acceptance criteria ticked. Squash-merge.
+Each work item is reviewed as its commit range on `main`, after it lands and before the next
+work item starts.
+
+- **Automated first:** run `/code-review` on the item's commit range (at least `high`; use
+  `ultra` for correctness-critical items such as WAL, recovery, MVCC visibility and compaction
+  swap). The agent fixes the findings in follow-up commits with the same `Work-Item` trailer.
+- **Human review:** check the same range against the spec and invariants, not style.
+  Comments go to the agent in the conversation (or as commit comments on GitHub), each
+  referencing a file and line.
+- **Review log:** every finding, automated or human, gets a row in the spec's `Review log`:
+  source, finding, resolution (fixing commit or reason for not fixing). This replaces PR
+  threads as the record of the review.
+- **Done gate:** CI green on `main`, every review-log row resolved, acceptance criteria
+  ticked. The agent sets the work item's status to `Reviewed`. The next work item starts only
+  after that.
+- Never rewrite history on `main` (no force-push, no amend of pushed commits). Fixes are
+  always new commits.
 
 ### 4. Phase close
 
@@ -75,14 +89,14 @@ Every phase in `docs/prototype-plan.md` goes through the same four steps.
 - Write a short retro (a few bullets at the end of the spec) on what to change in this
   process.
 
-## Definition of done (every PR)
+## Definition of done (every push to `main`)
 
 - `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo nextest run` pass.
 - New behavior is covered by tests. Randomized tests print their seed and are reproducible
   with `NEXDB_SEED`.
 - Public items have doc comments stating which invariants they uphold (the README's
   "Non-negotiable invariants" are referenced by number, for example `// Invariant 2`).
-- No `unsafe` without an ADR. No new dependency without a note in the PR description.
+- No `unsafe` without an ADR. No new dependency without a note in the commit message.
 - Spec and ADRs are in sync with the code.
 
 ## Conventions
