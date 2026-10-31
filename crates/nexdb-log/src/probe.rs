@@ -1,0 +1,58 @@
+//! Test instrumentation: which protocol step the durable layer is in.
+
+use std::sync::{Arc, Mutex};
+
+/// A protocol step, recorded at step boundaries so a test can tell which step a halt interrupted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Phase {
+    /// No operation in progress.
+    #[default]
+    Idle,
+    /// `Durable::create`.
+    Create,
+    /// Appending and syncing a frame to the current segment.
+    Append,
+    /// Creating a new segment.
+    Rollover,
+    /// Checkpoint step 1: writing the checkpoint file.
+    CheckpointWrite,
+    /// Checkpoint step 2: writing the manifest.
+    ManifestWrite,
+    /// Checkpoint step 3: deleting obsolete files.
+    CheckpointCleanup,
+    /// Recovery steps 1–3: reading manifest, checkpoint and WAL.
+    RecoveryRead,
+    /// Recovery step 4: re-persisting.
+    RecoveryRepersist,
+    /// Recovery step 5: cleanup.
+    RecoveryCleanup,
+}
+
+/// Shared cell updated by the durable layer; `None` in production.
+#[derive(Clone, Debug, Default)]
+pub struct PhaseProbe(Arc<Mutex<Phase>>);
+
+impl PhaseProbe {
+    /// The last recorded phase.
+    pub fn get(&self) -> Phase {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Records a phase.
+    pub fn set(&self, phase: Phase) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = phase;
+    }
+}
+
+/// Records `phase` if a probe is configured.
+pub(crate) fn mark(probe: Option<&PhaseProbe>, phase: Phase) {
+    if let Some(p) = probe {
+        p.set(phase);
+    }
+}
