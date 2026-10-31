@@ -16,8 +16,9 @@ reproducible.
 
 ### Vfs
 
-- All file I/O goes through a `Vfs` trait (open, create, read, write, truncate, fsync, rename,
-  delete, directory fsync, list). Production uses `StdVfs`.
+- All file I/O goes through a `Vfs` trait (open, create, read, append, fsync, rename, delete,
+  directory fsync, list). P0 needs no truncate: torn WAL tails are never truncated in place
+  (ADR 0002). Production uses `StdVfs`.
 - `SimVfs` keeps files in memory and models durability like a conservative POSIX filesystem:
   - file contents are durable only after fsync of that file,
   - **create, delete and rename** of a directory entry are durable only after fsync of the

@@ -190,7 +190,8 @@ allowed, read-your-writes, aborted writes invisible).
 - Checkpoint: the full latest-committed state at a `checkpoint_ts` with original commit
   timestamps, the catalog and the ID high-water marks.
 - Recovery: load newest valid manifest → checkpoint → replay WAL records with
-  `commit_ts > checkpoint_ts`, checking contiguity → truncate torn tail → set `visible_ts`.
+  `commit_ts > checkpoint_ts`, checking contiguity → re-persist with a checkpoint and a fresh
+  segment (torn tails are never truncated in place) → set `visible_ts`.
 
 *Exit:* property test — for random histories and a crash at any I/O step, the recovered state
 equals the model state after commit `k` for some `k` with `last_acknowledged <= k <=
