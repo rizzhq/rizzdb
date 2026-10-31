@@ -19,8 +19,9 @@ publication rule over commit throughput.
 
 - Transactions execute concurrently and buffer private write sets.
 - `commit()` enters a **single serialized commit section** (one mutex) that performs, in order:
-  1. conflict validation (ADR 0005), and preparation of everything step 4 needs (allocation,
-     encoded record), so that step 4 cannot fail,
+  1. conflict validation (ADR 0005), and preparation of everything step 4 needs (memory for
+     the new versions, the encoded record), so that step 4 cannot fail. `RowId`s are not
+     allocated here; they are allocated at insert time (ADR 0004),
   2. assignment of `commit_ts = last_commit_ts + 1`,
   3. WAL append and fsync (ADR 0002),
   4. application to the row store and the PK map,
