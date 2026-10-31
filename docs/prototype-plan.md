@@ -61,8 +61,9 @@ P0 validates that the design is **correct**. It does not validate that the desig
 
 The three high-risk deferred areas are the first candidates for P1 (see section 7).
 
-**Open decision:** whether to add persisted column segments with recovery reconciliation to
-P0 as a stretch goal (after Phase 7), or to make it the first item of P1.
+**Decided (2026-10-31):** persisted column segments with recovery reconciliation are **not** a
+P0 stretch goal. They are the **first item of P1**, designed together with the paged
+authoritative store, because both change the WAL retention rules.
 
 ## 2. Design decisions for P0
 
@@ -330,8 +331,9 @@ Every failing random test must print its seed and be reproducible with
   version encoding, WAL/checkpoint formats, `read(snapshot)`, `commit()`, `compact()` and
   recovery state machines.
 - Input for the P1 plan. It starts from the high-risk areas P0 does not validate
-  (section 1.1): a paged authoritative store (B+tree vs LSM), persisted secondary
-  representations with recovery reconciliation, and schema evolution against column segments.
+  (section 1.1). First item: persisted secondary representations with recovery
+  reconciliation, designed together with a paged authoritative store (B+tree vs LSM). Then
+  schema evolution against column segments.
   The V1–V4 results decide how much P1 invests in the hybrid design.
 
 ## 8. Immediate next steps
