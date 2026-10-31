@@ -11,6 +11,8 @@ serde_json.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+# Test-only cycle (allowed by Cargo): nexdb-model provides the NEXDB_SEED proptest config.
+nexdb-model = { path = "../../tests/model" }
 proptest.workspace = true
 
 [lints]

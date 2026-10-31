@@ -176,6 +176,11 @@ mod tests {
     #[test]
     fn valid_table() {
         assert_eq!(items().validate(), Ok(()));
+        for data_type in [DataType::Text, DataType::Bool] {
+            let mut d = items();
+            d.columns[0].data_type = data_type;
+            assert_eq!(d.validate(), Ok(()), "{data_type:?} primary key");
+        }
     }
 
     #[test]
