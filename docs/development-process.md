@@ -1,0 +1,93 @@
+# Development Process
+
+How NexDB moves from a roadmap phase to merged, reviewed code. Most implementation work is done
+by coding agents, so we make the specs explicit enough to implement from without guessing,
+and we review against those specs.
+
+## Documents
+
+| Kind | Location | Purpose | Lifetime |
+| --- | --- | --- | --- |
+| Roadmap / plan | `docs/prototype-plan.md` | Phases, scope, exit criteria | Updated at the end of each phase |
+| Phase spec | `docs/specs/phase-N-<slug>.md` | Detailed design for one phase: interfaces, invariants, formats, test plan, work items | Draft → Approved → Implemented |
+| ADR | `docs/adr/NNNN-<slug>.md` | One architectural decision with context, alternatives and consequences | Immutable once Accepted; replaced by a new ADR, never edited |
+| RFC (later) | `docs/rfcs/NNNN-<slug>.md` | Cross-cutting designs spanning several phases (for example the storage-engine RFC) | Written when a design outgrows one phase spec |
+
+Specs say *what we are building now*. ADRs say *why we chose it* and outlive the spec. If a
+decision would be painful to reverse, or someone could reasonably ask "why did we do it this
+way?" in six months, it gets an ADR. Local implementation choices stay in the spec or the code.
+
+The P0 design decisions D1–D11 in the prototype plan are recorded as ADR 0001–0011 (status
+`Proposed`). Each one is accepted in the design step of the phase that first depends on it.
+
+## Phase cycle
+
+Every phase in `docs/prototype-plan.md` goes through the same four steps.
+
+```text
+1. Design ──► 2. Implement ──► 3. Review ──► 4. Close
+   (human + agent)  (agent, per work item)  (agent + human)   (update plan)
+      ▲                    │
+      └── spec gap found ──┘
+```
+
+### 1. Design and clarification
+
+- The agent drafts `docs/specs/phase-N-<slug>.md` from `docs/templates/phase-spec.md` and lists
+  every open question explicitly.
+- We resolve the questions together. Each resolved architectural question becomes an ADR or
+  updates an existing `Proposed` ADR to `Accepted`.
+- The spec ends with **work items**: PR-sized slices (usually up to about 500 changed lines),
+  each with acceptance criteria and the tests that prove them.
+- **Gate:** the spec has status `Approved`, has no open questions, and every ADR it relies on
+  is `Accepted`. Merge the spec as its own PR before implementation starts.
+
+### 2. Implementation (agent)
+
+- One branch and one PR per work item: `phase-N/<item-slug>` → `main`.
+- Write the tests first for the item's acceptance criteria, then implement until they and CI pass.
+- The agent follows the spec and does not invent architecture. If the spec is wrong,
+  ambiguous or incomplete, the agent stops and raises the question. It does not decide
+  silently. Small clarifications go into the spec in the same PR, under `Implementation
+  notes`. Anything architectural goes back to step 1.
+- The PR description links the spec section, lists acceptance criteria as a checklist, and
+  calls out any deviation from the spec.
+
+### 3. Review
+
+- **Automated first:** run `/code-review` on the PR (at least `high`; use `ultra` for
+  correctness-critical items such as WAL, recovery, MVCC visibility and compaction swap).
+  The implementing agent addresses the findings before human review.
+- **Human review:** check against the spec and invariants, not style. Leave comments on the
+  PR.
+- **Addressing comments:** the agent fixes each comment in new commits (no force-push
+  during review) and replies on each thread with what changed, or why not. The reviewer
+  resolves the threads.
+- **Merge gate:** CI green, all threads resolved, acceptance criteria ticked. Squash-merge.
+
+### 4. Phase close
+
+- Verify the phase **exit criteria** from the plan, including long-running randomized and
+  crash tests.
+- Set the spec status to `Implemented` and record what differed from the design.
+- Tick the milestone in `README.md`. Update `docs/prototype-plan.md` if later phases are
+  affected (scope, estimates, new risks).
+- Write a short retro (a few bullets at the end of the spec) on what to change in this
+  process.
+
+## Definition of done (every PR)
+
+- `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo nextest run` pass.
+- New behavior is covered by tests. Randomized tests print their seed and are reproducible
+  with `NEXDB_SEED`.
+- Public items have doc comments stating which invariants they uphold (the README's
+  "Non-negotiable invariants" are referenced by number, for example `// Invariant 2`).
+- No `unsafe` without an ADR. No new dependency without a note in the PR description.
+- Spec and ADRs are in sync with the code.
+
+## Conventions
+
+- Commits: Conventional Commits (`feat(log): …`, `fix(txn): …`, `docs(adr): …`).
+- Documentation language: English. Discussion may happen in Czech.
+- `CLAUDE.md` at the repo root holds the agent-facing summary of this process and the build
+  and test commands. It is created in Phase 0.

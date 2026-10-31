@@ -1,0 +1,24 @@
+# Architecture Decision Records
+
+One file per decision: `NNNN-short-slug.md`, numbered sequentially, created from
+[`template.md`](template.md). See [the development process](../development-process.md) for when
+to write one.
+
+Statuses: `Proposed` → `Accepted` → (`Superseded by NNNN` | `Deprecated`). An accepted ADR is
+never rewritten. To change a decision, write a new ADR and mark the old one as superseded.
+
+## Index
+
+| # | Title | Status |
+| --- | --- | --- |
+| [0001](0001-in-memory-authoritative-row-store.md) | In-memory authoritative row store for P0 | Proposed |
+| [0002](0002-logical-only-wal.md) | Logical-only WAL with checksummed commit records | Proposed |
+| [0003](0003-single-commit-sequencer.md) | Single commit sequencer and contiguous publication | Proposed |
+| [0004](0004-timestamps-and-identifiers.md) | Timestamps and identifiers | Proposed |
+| [0005](0005-snapshot-isolation-first-committer-wins.md) | Snapshot isolation with first-committer-wins | Proposed |
+| [0006](0006-snapshot-registry-and-gc-horizon.md) | Snapshot registry and GC horizon | Proposed |
+| [0007](0007-column-segments-with-delta-merge.md) | Column segments at T0 with delta merge by RowId | Proposed |
+| [0008](0008-bitmap-index-candidate-superset.md) | Bitmap index as candidate superset with recheck | Proposed |
+| [0009](0009-own-batch-type-arrow-later.md) | Own lightweight batch type; Arrow and DataFusion later | Proposed |
+| [0010](0010-p0-data-types.md) | Data types for P0 | Proposed |
+| [0011](0011-deterministic-io-and-simulation.md) | Deterministic I/O seam and simulation testing | Proposed |

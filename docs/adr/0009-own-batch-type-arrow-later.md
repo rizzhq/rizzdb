@@ -1,0 +1,36 @@
+# 0009. Own lightweight batch type; Arrow and DataFusion later
+
+- **Status:** Proposed
+- **Date:** 2026-10-31
+- **Phase / spec:** phase-0 (type), phase-6 (operators)
+- **Related:** ADR 0010, README "Query engine", README open question 9
+
+## Context
+
+Operators and representations exchange data in batches. Apache Arrow is the obvious
+interchange format and DataFusion is worth evaluating, but both are large dependencies with
+their own memory model, and P0 needs only a handful of operators.
+
+## Decision
+
+- `nexdb-core` defines `Batch { row_ids: Vec<RowId>, columns: Vec<ColumnVec> }`, where
+  `ColumnVec` is an enum of typed vectors (`Int64(Vec<i64>)`, `Float64`, `Bool`, `Text`,
+  `Json`) with a separate validity bitmap.
+- Every batch carries `row_ids` so that recheck (ADR 0008) and delta merge (ADR 0007) work on
+  any batch.
+- Batches are immutable once produced. Selection vectors are used for filtering instead of
+  copying.
+- No Arrow or DataFusion dependency in P0. Evaluating them is a P1 item with an explicit
+  question: can they be adopted without constraining the storage model?
+
+## Alternatives considered
+
+- **Arrow `RecordBatch` from the start:** good ecosystem fit, but heavier compile times and
+  API surface, and `row_ids` would have to be modeled as a regular column.
+- **DataFusion as the query engine:** fast route to SQL, but its scan and pushdown
+  interfaces would shape the representation contracts before we understand them.
+
+## Consequences
+
+- Conversion to Arrow later is mechanical, since the layouts are similar.
+- We write our own simple operators in Phase 6, which is a small amount of code at P0 scope.
