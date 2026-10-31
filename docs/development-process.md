@@ -128,5 +128,5 @@ work item starts.
 
 - Commits: Conventional Commits (`feat(log): …`, `fix(txn): …`, `docs(adr): …`).
 - Documentation language: English. Discussion may happen in Czech.
-- `CLAUDE.md` at the repo root holds the agent-facing summary of this process and the build
-  and test commands. It is created in Phase 0.
+- `AGENTS.md` at the repo root is the agent entry point: a short index of where things are.
+  `CLAUDE.md` only imports it. Build and test commands are added to it in Phase 0.
