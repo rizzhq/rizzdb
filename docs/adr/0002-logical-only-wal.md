@@ -55,9 +55,13 @@ of when a commit is durable, how a torn write is detected, and what a checkpoint
    (`WalCorrupted`).
 4. **Tail:** at the first invalid frame, scan the rest of the *last* segment. If it contains
    only zero bytes or no further valid frame (checked at every following byte offset), the
-   tail is torn: truncate the file at the start of the invalid frame and fsync the truncation
-   before any new append. If any valid frame follows, or an invalid frame occurs in a
-   non-last segment, recovery fails with `WalCorrupted`.
+   tail is torn. If any valid frame follows, or an invalid frame occurs in a non-last segment,
+   recovery fails with `WalCorrupted`.
+5. **Re-persist:** if any record was replayed or the tail was torn, recovery writes a
+   checkpoint at the recovered `visible_ts` and starts a new segment before accepting commits.
+   Replayed bytes may be readable without being durable (a failed fsync before a restart), and
+   no frame is ever appended after a torn tail. Torn tails are therefore never truncated in
+   place; the old segments are deleted once the checkpoint covers them.
 
 ### Checkpoints
 
@@ -65,10 +69,10 @@ of when a commit is durable, how a torn write is detected, and what a checkpoint
   `checkpoint_ts = visible_ts`, a pin at it, a copy of the catalog at that point, and the
   values of `next_sequence` and `next_txn_id`. Row versions are then read through the pin
   outside the lock. This ties every part of the checkpoint to the same `checkpoint_ts`.
-- A checkpoint is the full latest committed state at `checkpoint_ts`:
+- A checkpoint is the full latest committed state at `checkpoint_ts` (the primary-key map is
+  not stored; it is rebuilt from the rows on load):
   - per table, every live row's latest version **with its original `commit_ts`** (deleted
     rows are omitted),
-  - the primary-key map,
   - the full catalog at the checkpoint's `catalog_version`,
   - the high-water marks `next_sequence` per partition and `next_txn_id` (ADR 0004).
 - The checkpoint file is written and fsynced, and the directory fsynced, **before** a

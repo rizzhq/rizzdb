@@ -4,13 +4,17 @@
 - **Plan section:** [`docs/prototype-plan.md` → Phase 1](../prototype-plan.md#phase-1--m1-logical-log-and-recovery-2-weeks)
 - **ADRs accepted with this spec:** 0001 (in-memory authoritative state), 0002 (logical WAL,
   checkpoints), 0011 (Vfs and simulation; the `Executor` part is implemented in Phase 2),
-  0012 (catalog, DDL, manifest).
+  0012 (catalog, DDL, manifest). ADR 0002 and 0012 are edited to match this spec before
+  acceptance (no PK map in checkpoints; recovery re-persists replayed records instead of
+  truncating).
 - **Rules relied on from ADRs accepted in later phases** (quoted; if they change, this spec is
   revisited):
   - ADR 0003: commits are serialized; `commit_ts = last_commit_ts + 1`; a commit is published
     only after its WAL record is durable; if the WAL write or fsync fails, the call returns
     `CommitOutcomeUnknown` and the engine enters a read-only poisoned state that only a restart
     clears.
+  - ADR 0004: `RowId` sequences per `(table, partition)`; high-water marks are recovered as the
+    maximum of the checkpoint value, replayed records + 1 and the highest live sequence + 1.
   - ADR 0006: after recovery, the GC horizon equals `visible_ts`; no older snapshots exist.
 
 ## Goal and exit criteria
@@ -22,29 +26,35 @@ commits in order.
 
 Exit criteria:
 
-1. **Crash safety.** For random histories and a crash at a random I/O step (including torn
-   writes, lost unsynced data and lost directory operations), recovery succeeds and the
+1. **Crash safety.** For random histories and a halt at a random I/O step (during bootstrap,
+   commits, rollovers, checkpoints or recovery itself), followed by a simulated crash
+   (torn writes, lost unsynced data, lost directory operations), recovery succeeds and the
    recovered state equals the reference model's state after commit `k`, for some `k` with
-   `last_acknowledged <= k <= last_written`. Checked for at least 5 000 seeded runs in CI.
+   `last_acknowledged <= k <= last_written`. A halt before `create` returned is expected to
+   leave a directory that `open` reports as `NotADatabase` and `create` accepts. Checked for at
+   least 5 000 seeded runs in CI, with coverage minimums per crash-point category.
 2. **Failure semantics.** An injected write or fsync error makes `commit` return
-   `CommitOutcomeUnknown` and poisons the database; later commits fail with `Poisoned`; after
-   recovery the commit is either fully present or fully absent.
+   `CommitOutcomeUnknown` and poisons the database; later commits and checkpoints fail with
+   `Poisoned`. After crash and recovery, the state equals the model after commit `k - 1` or `k`
+   (where `k` is the failed commit), and commits acknowledged after a later restart survive a
+   further crash.
 3. **Identity.** No `RowId` sequence or `TxnId` that appears in a durable record is reused
    after any number of crash/recover cycles.
-4. **Idempotent recovery.** Recovering a recovered database without new commits yields the same
-   state and the same files.
-5. **Corruption is detected, never silently skipped.** A flipped byte in a non-tail WAL record,
-   a missing WAL segment, a checkpoint whose CRC does not match, or a record referencing an
-   unknown catalog version makes recovery fail with a corruption error. No input bytes make the
-   decoders panic.
+4. **Idempotent recovery.** Opening a recovered database again without new commits yields the
+   same state, the same file names and the same file contents.
+5. **Corruption is detected, never silently skipped.** A flipped byte in a non-tail WAL frame
+   that recovery must replay, a missing first or middle WAL segment, a checkpoint whose length
+   or CRC does not match, or a record that violates the state rules makes recovery fail with a
+   corruption error. No input bytes make the decoders panic. (A lost **last** segment is not
+   detectable from the files alone; this is an accepted limitation, see Implementation notes.)
 6. Codec round-trip property tests pass; CI runs a scheduled long simulation job.
 
 ## Scope
 
 **In scope:** new crate `nexdb-log` with `Vfs`, `StdVfs`, `SimVfs`, record types and codec,
 WAL writer and reader, durable state, checkpoints, manifests, bootstrap, recovery and orphan
-cleanup; the `Durable` facade that later phases build on; the crash-recovery test harness
-driven by the Phase 0 model.
+cleanup; the `Durable` facade that later phases build on; two read-only accessors on the
+Phase 0 model; the crash-recovery test harness.
 
 **Out of scope:** transactions, conflict detection, snapshots and pins (Phase 2); the
 commit stream to secondary representations (Phase 4); group commit; DDL other than
@@ -59,11 +69,12 @@ called explicitly); the `Executor` trait (Phase 2).
 - `refs/leveldb/db/version_set.cc`, `db_impl.cc` (`RemoveObsoleteFiles`): manifest as the
   single list of live files; obsolete files deleted only after the new manifest is durable.
 - `refs/sqlite/src/wal.c`: a per-file header and salt values reject frames left over from an
-  earlier generation of the file. NexDB never reuses a segment file, but each segment gets a
-  header with its `first_commit_ts`, which serves the same purpose and is checked against the
-  file name.
+  earlier generation of the file. NexDB never reuses a segment file, but each segment has a
+  header with its `first_commit_ts`, checked against the file name.
 - `refs/sqlite/src/test_vfs.c`, `refs/tigerbeetle/src/testing/storage.zig`: fault-injecting
   storage; TigerBeetle's per-sector fault model informed `SimVfs` crash behavior.
+- The "fsyncgate" behavior of Linux (a failed fsync can drop dirty pages while they stay
+  readable) motivates recovery re-persisting everything it replays.
 
 ## Design
 
@@ -74,11 +85,11 @@ crates/nexdb-log/src/
 ├── lib.rs          # re-exports, Durable facade
 ├── vfs.rs          # Vfs, VfsFile traits; StdVfs
 ├── sim.rs          # SimVfs (public: later phases' tests use it)
-├── codec.rs        # binary encoding of values, rows, schema, records
+├── codec.rs        # binary encoding of values, rows, schema, records, state
 ├── record.rs       # CommitRecord, CatalogRecord, RowMutation, CatalogChange
 ├── wal.rs          # segment writer and reader
-├── state.rs        # DurableState: catalog + latest rows + counters
-├── checkpoint.rs   # checkpoint file format, manifest format, checkpointer
+├── state.rs        # DurableState
+├── checkpoint.rs   # checkpoint and manifest formats, checkpointer
 └── recovery.rs     # recovery and orphan cleanup
 ```
 
@@ -88,14 +99,15 @@ Dependencies: `nexdb-core`, `crc32c`, `thiserror`, `rand`, `rand_chacha` (for `S
 
 ```rust
 CommitOutcomeUnknown,                  // WAL write or fsync failed; the commit may or may not be durable
-Poisoned,                              // a previous CommitOutcomeUnknown; restart required
+Poisoned,                              // after CommitOutcomeUnknown; restart required
 TransactionTooLarge { size: usize },   // encoded record > 16 MiB
+InvalidRecord { reason: String },      // Durable::commit got a record that violates the state rules
 Io { op: &'static str, file: String, message: String },
 WalCorrupted { file: String, offset: u64, reason: String },
 CheckpointCorrupted { file: String, reason: String },
-ManifestMissing,                       // directory has WAL or checkpoint files but no valid manifest
-NotADatabase,                          // open() on an empty directory
-DatabaseExists,                        // create() on a non-empty directory
+ManifestMissing,                       // WAL segments with valid frames exist, but no valid manifest
+NotADatabase,                          // open() on a directory without a database
+DatabaseExists,                        // create() on a directory that holds a database
 ```
 
 ### Vfs
@@ -114,46 +126,48 @@ pub trait Vfs: Send + Sync {
 
 pub trait VfsFile: Send {
     fn len(&self) -> Result<u64>;
-    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize>;
     fn read_all(&self) -> Result<Vec<u8>>;
     fn append(&mut self, data: &[u8]) -> Result<()>;
-    fn truncate(&mut self, len: u64) -> Result<()>;
     fn sync(&mut self) -> Result<()>;
 }
 ```
 
 - `StdVfs` wraps a real directory. It is the only code allowed to use `std::fs`, with a
-  file-level `#[allow(clippy::disallowed_methods)]` and a comment citing ADR 0011.
+  module-level `#[allow(clippy::disallowed_methods)]` and a comment citing ADR 0011.
   `sync_dir` opens the directory and calls `sync_all`.
 - Errors map to `Error::Io`.
 
 ### SimVfs
 
 In-memory, deterministic (seeded), shareable (`Clone` = same underlying state). Models a
-conservative POSIX filesystem (ADR 0011):
+conservative POSIX filesystem (ADR 0011). The rules:
 
-- Each file has **current** content and **durable** content. `sync()` on a file makes its
-  current content durable. Content changes (`append`, `truncate`) are never durable without it.
-- The directory has **current** entries and **durable** entries. `create`, `remove` and
-  `rename` change current entries; `sync_dir()` makes the current entries durable. A file's
-  content can be durable while its directory entry is not.
-- **Crash** (`crash(&self, seed) -> SimVfs`) returns a new filesystem built from what might
-  have survived:
-  - Pending directory operations since the last `sync_dir` survive independently with
-    probability 1/2 each, applied in their original order; an operation whose source no longer
-    exists is skipped.
-  - For each surviving file, its length is chosen uniformly from {durable length, current
-    length}. Each 512-byte sector where durable and current content differ takes the durable
-    or the current version with probability 1/2 each; bytes beyond the durable content that
-    come from neither are zero. This models torn writes, lost unsynced appends and zero-filled
-    tails.
-- **Fault injection:** `SimVfs::fail_writes(p)` and `fail_syncs(p)` make `append` and `sync`
-  return `Error::Io` with probability `p` (seeded). A failed `append` may have written a random
-  prefix of the data to current content.
-- **Halt:** `halt()` makes every later operation on this instance return
-  `Error::Io { message: "halted" }`; used to stop a workload at a chosen step before `crash`.
-- **Operation counter:** `ops()` returns the number of I/O operations so far, so a test can
-  halt at step `n` (`halt_after(n)`).
+1. **Inodes.** Directory entries map names to file objects. There are **current** entries and
+   **durable** entries. `create`, `remove` and `rename` change current entries only;
+   `sync_dir()` copies current entries to durable entries. A file removed or replaced only in
+   current entries stays reachable, with its content, through its durable entry.
+2. **Content.** Each file object has **current** content and **durable** content. `append`
+   changes current content; `sync()` copies current content to durable content.
+3. **Failed sync.** If `sync()` fails (injected), the file's unsynced bytes become *lost*: they
+   stay readable in current content but never become durable, even after a later successful
+   `sync()` (which only persists bytes appended after the failure). A crash drops lost bytes.
+   A failed `sync_dir()` leaves pending entries non-durable; a later successful `sync_dir()`
+   persists them.
+4. **Crash** (`crash(&self, seed) -> SimVfs`) returns a new filesystem in which **everything is
+   both current and durable**:
+   - Each directory operation since the last successful `sync_dir` survives independently with
+     probability 1/2, applied in original order to the durable entries; an operation whose
+     source no longer exists is skipped.
+   - Each surviving file's length is chosen uniformly from {durable length, current length
+     without lost bytes}. Within that length, each 512-byte sector where durable and current
+     content differ takes the durable or the current version with probability 1/2 each; bytes
+     present in neither are zero.
+5. **Faults.** `fail_writes(p)` makes `append` fail with probability `p`, after writing a
+   random prefix of the data to current content. `fail_syncs(p)` makes `sync` and `sync_dir`
+   fail with probability `p`.
+6. **Halt.** `ops()` counts every `Vfs` and `VfsFile` call, reads included. `halt_after(n)`
+   makes call `n + 1` and every later call return `Error::Io { message: "halted" }`.
+   `last_op()` names the call that was halted (used for coverage categories).
 
 ### Records and codec
 
@@ -164,7 +178,7 @@ pub struct CommitRecord {
     pub commit_ts: Timestamp,
     pub txn_id: TxnId,
     pub catalog_version: CatalogVersion,   // current at commit_ts (ADR 0002)
-    pub mutations: Vec<RowMutation>,       // sorted by (table, row_id), at most one per row
+    pub mutations: Vec<RowMutation>,       // non-empty, sorted by (table, row_id), one per row
 }
 
 pub struct RowMutation { pub table: TableId, pub row_id: RowId, pub op: MutationOp }
@@ -180,50 +194,62 @@ pub struct CatalogRecord {
 pub enum CatalogChange { CreateTable(TableDef) }   // index DDL added in Phases 4–5
 ```
 
-The codec is hand-written (Q1), little-endian, with no padding:
+Read-only commits produce no record, so `mutations` is never empty.
 
-- Integers: fixed width (`u8`, `u32`, `u64`, `i64`); `f64` as its bits; lengths as `u32`.
-- Strings and JSON: `u32` byte length + UTF-8 bytes (JSON stored as its normalized text and
-  re-parsed on decode, which must reproduce the same text).
-- `Value`: one tag byte (`0` Null, `1` Bool, `2` Int64, `3` Float64, `4` Text, `5` Json) +
-  payload.
-- `Row`: `u32` count + values. `TableDef`: id, name, column count, columns
-  (name, type tag, nullable), primary key.
-- Record payload: `format_version: u8` (= 1), `kind: u8` (1 Commit, 2 Catalog), fields in
-  declaration order.
-- Decoding is total: every malformed input returns an error (truncation, bad tag, invalid
-  UTF-8, invalid JSON, trailing bytes, counts larger than the remaining input). It never panics
-  and never allocates more than the input length allows.
+The codec is hand-written (Q1), little-endian, without padding, and **deterministic** (equal
+values always encode to equal bytes):
+
+- Integers fixed width (`u8`, `u16`, `u32`, `u64`, `i64`); lengths and counts as `u32`.
+- Strings: `u32` byte length + UTF-8 bytes. JSON: its normalized text as a string; decoding
+  re-parses it and rejects text that does not normalize to itself.
+- `f64`: its bits. Decoding rejects non-canonical bits (any NaN other than the canonical one,
+  and `-0.0`), so encoded data always round-trips through `F64`.
+- `Value` tag byte: `0` Null, `1` Bool (+ `u8` 0/1), `2` Int64, `3` Float64, `4` Text, `5` Json.
+- `DataType` tag byte: `0` Int64, `1` Float64, `2` Bool, `3` Text, `4` Json.
+- `MutationOp` tag byte: `0` Put (+ row), `1` Delete.
+- `RowId`: `partition_id: u32`, `sequence: u64`. `Row`: `u32` count + values.
+- `TableDef`: `id: u32`, name, `u32` column count, columns (name, type tag, nullable `u8`),
+  `primary_key: u16`.
+- Record payload: `format_version: u8` (= 1), `kind: u8` (`1` Commit, `2` Catalog), fields in
+  declaration order. `CatalogChange` tag: `0` CreateTable.
+- Decoding is total: malformed input (truncation, bad tag, invalid UTF-8, invalid JSON,
+  trailing bytes, a count larger than the remaining input allows) returns an error. It never
+  panics and never allocates more than the input length allows.
 
 ### WAL
 
-- **Segment file** `wal-{first_commit_ts:020}.log` (zero-padded so names sort numerically).
-  Header (16 bytes): magic `NXWAL\0\0\x01` (8 bytes, last byte = segment format version) +
-  `first_commit_ts: u64`. The header must match the name.
+- **Segment file** `wal-{first_commit_ts:020}.log`. Header (16 bytes): magic `NXWAL\0\0\x01`
+  (the last byte is the segment format version) + `first_commit_ts: u64`. The header must match
+  the name.
 - **Frame:** `len: u32 | crc32c: u32 | payload`, CRC over the 4 `len` bytes then the payload
   (ADR 0002). A frame is invalid if `len == 0`, `len > 16 MiB`, it extends past the end of the
   file, the CRC does not match, or the payload does not decode.
 - **Writer** (`WalWriter`):
-  - `append(&Record) -> Result<()>`: encode; reject > 16 MiB with `TransactionTooLarge`
-    (nothing written, not poisoned); if the current segment would exceed `segment_size`
-    (Q2) after this frame, roll over first; append the frame; `sync()`; return `Ok` only after
-    the sync succeeded.
-  - **Rollover:** `create` the new segment, append and sync its header, then `sync_dir()`,
-    before appending the first frame to it.
+  - `append(&Record) -> Result<()>`: encode; if larger than 16 MiB return
+    `TransactionTooLarge` (nothing written, not poisoned). If the current segment already holds
+    at least one frame and would exceed `segment_size` (Q2) with this frame, roll over first.
+    A segment that holds no frames is never rolled over, so an oversized frame goes alone into
+    an empty segment. Append the frame, `sync()`, and return `Ok` only after the sync succeeded.
+  - **Rollover:** `create` the new segment `wal-{commit_ts}`, append and sync its header, then
+    `sync_dir()`, before appending the frame.
   - Any I/O error inside `append` (including rollover) poisons the writer and returns
     `CommitOutcomeUnknown`. A poisoned writer returns `Poisoned` for every call.
-- **Reader** (`read_wal(vfs, after: Timestamp) -> Result<WalScan>`): lists `wal-*.log` in name
-  order, checks each header, and yields records with `commit_ts > after`.
-  - **Contiguity:** the first yielded record has `commit_ts == after + 1` and each next one
-    `prev + 1`, across segments. A segment whose header `first_commit_ts` is not exactly
-    `prev + 1` of the previous segment's last record (or `<= after + 1` for the first segment
-    that contains yielded records) is `WalCorrupted`.
-  - **Tail:** at the first invalid frame in the **last** segment: if every following byte offset
-    holds no valid frame (zero bytes included), the tail is torn: `WalScan` reports
-    `truncate_at = (segment, offset)`. Otherwise, or if the invalid frame is in a non-last
-    segment, the result is `WalCorrupted`.
-  - A last segment whose header itself is torn (file shorter than 16 bytes or header invalid
-    and no valid frames after it) is treated as an empty torn segment: recovery removes it.
+- **Reader** (`read_wal(vfs, after: Timestamp) -> Result<WalScan>`):
+  - Lists `wal-*.log` in name order. A segment whose **successor's** `first_commit_ts` (from
+    its file name) is `<= after + 1` holds only records `<= after`; it is skipped without
+    reading. The remaining segments are read in order and their headers checked.
+  - **Contiguity:** yielded records have `commit_ts > after`; the first is `after + 1` and each
+    next one `prev + 1`, across segments. Records `<= after` at the start of the first read
+    segment are skipped after validation. Each read segment's header `first_commit_ts` must be
+    exactly the next expected timestamp at that point. Any gap is `WalCorrupted`.
+  - **Tail:** at the first invalid frame in the **last** segment, the reader checks whether a
+    valid frame starts at any later offset. Candidate offsets are pre-filtered cheaply (a
+    plausible `len`, then `format_version == 1`, a known `kind`, and the expected next
+    `commit_ts` at its fixed payload position) before the CRC is computed. If none is valid,
+    the tail is torn and `WalScan.torn_tail = true`. Otherwise, or if the invalid frame is in a
+    non-last segment, the result is `WalCorrupted`.
+  - A last segment shorter than its header, or with an invalid header and no valid frame after
+    it, counts as a torn empty segment.
 
 ### Durable state
 
@@ -240,84 +266,108 @@ pub struct DurableState {
 pub struct TableState {
     pub def: TableDef,
     pub created_at: Timestamp,
-    pub next_sequence: u64,                                // partition 0
-    pub rows: BTreeMap<RowId, (Timestamp, Row)>,           // latest version with its commit_ts
+    pub next_sequence: u64,                                // partition 0 only
+    pub rows: BTreeMap<RowId, (Timestamp, Row)>,           // latest version and its commit_ts
+    pk: BTreeMap<Value, RowId>,                            // derived, never persisted (Q4)
 }
 impl DurableState {
-    pub fn apply(&mut self, record: &Record) -> Result<()>;
+    pub fn validate(&self, record: &Record) -> Result<(), String>;
+    pub fn apply(&mut self, record: &Record);              // after validate succeeded
 }
 ```
 
-`apply` checks, and returns `WalCorrupted` (during recovery) on violation: `commit_ts ==
-visible_ts + 1`; for a commit, `catalog_version` equals the current one; every table exists;
-every `Put` row passes `check_row`; a `Put` to an existing row keeps its primary key; a
-`Put` that creates a row does not create a duplicate primary key; a `Delete` targets an
-existing row; mutations are sorted by `(table, row_id)` with at most one per row; a
-`CatalogRecord` has `catalog_version == current + 1` and a new table id and name. Sequences of
-new rows are not checked against `next_sequence`, because aborted inserts leave gaps. It advances
-`next_sequence` to `max(next_sequence, sequence + 1)` and `next_txn_id` to
-`max(next_txn_id, txn_id + 1)`.
+`validate` checks, against the state before the record:
 
-The primary-key map is **not** stored in checkpoints (Q4): it is derived from `rows` when
-needed. Phase 1 does not need it.
+- `commit_ts == visible_ts + 1`.
+- Commit records: `catalog_version` equals the current one; `mutations` is non-empty, sorted by
+  `(table, row_id)`, at most one per row; every table exists; every `row_id` has
+  `partition_id == 0`; every `Put` passes `check_row`; a `Put` to an existing row keeps its
+  primary key; a `Delete` targets an existing row; after applying **all** mutations, primary
+  keys are unique (checked with the PK map, so a delete and a re-insert of the same key in one
+  record are fine). Sequences of new rows are not checked against `next_sequence`, because
+  aborted inserts leave gaps.
+- Catalog records: `catalog_version == current + 1`; the table id is the next one and the name
+  is new; the definition validates.
+
+`apply` advances `visible_ts`, the catalog version, `next_sequence` to
+`max(next_sequence, sequence + 1)`, and `next_txn_id` to `max(next_txn_id, txn_id + 1)`.
+`Durable::commit` maps a validation failure to `InvalidRecord { reason }`; recovery maps it to
+`WalCorrupted { file, offset, reason }`.
 
 ### Checkpoints and manifest
 
 - **Checkpoint file** `checkpoint-{checkpoint_ts:020}.ckpt`: magic `NXCKP\0\0\x01`, then the
-  encoded `DurableState` (catalog with each table's `created_at`, `catalog_version`,
-  `visible_ts` = `checkpoint_ts`, `next_txn_id`, per table `next_sequence` and rows with their
-  original `commit_ts`).
-- **Manifest** `MANIFEST-{n:020}`: magic `NXMAN\0\0\x01`, `n: u64`, checkpoint file name,
-  `checkpoint_ts`, checkpoint length, checkpoint CRC32C, then a CRC32C of everything before it.
-- **Checkpointer** (`checkpoint(&mut self, state: &DurableState)`), synchronous, called by
-  `Durable::checkpoint()` between commits (so the state is exactly `visible_ts`; ADR 0002's
-  "capture under the commit-section lock" is trivially satisfied):
-  1. write the checkpoint file as `….ckpt.tmp`, `sync()`, `rename` to the final name,
-     `sync_dir()`;
-  2. write `MANIFEST-{n+1}` (`create`, append, `sync()`), then `sync_dir()`;
-  3. delete older manifests, older checkpoints, and WAL segments whose records are all
-     `<= checkpoint_ts` (the next segment's `first_commit_ts <= checkpoint_ts + 1`), then
-     `sync_dir()`.
-  An error in steps 1–2 returns `Error::Io` and leaves the database usable (the old manifest
-  is still valid); an error in step 3 is ignored (cleanup is retried at the next checkpoint or
-  recovery).
-- **Bootstrap** (`Durable::create(vfs)`): fails with `DatabaseExists` if the directory is not
-  empty; writes `checkpoint-…0.ckpt` (empty state, `visible_ts = 0`) and `MANIFEST-…1` with
-  the same steps, then creates the first WAL segment `wal-…1.log` with header and
-  `sync_dir()`.
+  encoded `DurableState` (`visible_ts` = `checkpoint_ts`, catalog version, `next_txn_id`, and per
+  table: definition, `created_at`, `next_sequence`, rows with their original `commit_ts`). The
+  PK map is not stored (Q4); it is rebuilt on load. On load, each `next_sequence` is raised to
+  at least the highest live sequence + 1 (ADR 0004 defensive check).
+- **Manifest** `MANIFEST-{n:020}`: magic `NXMAN\0\0\x01`, `n: u64` (must equal the name),
+  checkpoint file name (string), `checkpoint_ts`, checkpoint length, checkpoint CRC32C, then a
+  CRC32C of everything before it.
+- **Checkpointer** (`checkpoint(&mut self, state: &DurableState)`): synchronous, called between
+  commits, so the state is exactly at `visible_ts` (ADR 0002's "capture under the commit-section
+  lock" is trivially satisfied). A no-op if `visible_ts` equals the current manifest's
+  `checkpoint_ts`.
+  1. Remove a stale `….ckpt.tmp` if present; write the checkpoint as `….ckpt.tmp`, `sync()`,
+     `rename` to the final name, `sync_dir()`.
+  2. `n` = the highest number among **all** `MANIFEST-*` names (valid or not) + 1. Write
+     `MANIFEST-{n}` (`create`, append, `sync()`), then `sync_dir()`.
+  3. Delete older manifests, older checkpoints, and every WAL segment whose successor's
+     `first_commit_ts <= checkpoint_ts + 1`; then `sync_dir()`. The last segment is never
+     deleted here.
+
+  An error in steps 1–2 returns `Error::Io` and leaves the database usable; the old manifest
+  stays valid and leftovers are handled by the rules above. Errors in step 3 are ignored;
+  cleanup repeats at the next checkpoint or recovery.
+- **Poisoned:** `checkpoint()` returns `Poisoned` once the WAL writer is poisoned.
+
+### Bootstrap
+
+`Durable::create(vfs)`:
+
+- If the directory contains a valid manifest or any WAL segment with a valid frame:
+  `DatabaseExists`. Otherwise any files present are leftovers of an interrupted `create`
+  (checkpoint `0`, temporary files, header-only segments, torn manifests); they are removed.
+- Write `checkpoint-…0.ckpt` (empty state, `visible_ts = 0`) and `MANIFEST-…1` with checkpoint
+  steps 1–2, then create `wal-…1.log`, append and sync its header, and `sync_dir()`.
 
 ### Recovery
 
 `Durable::open(vfs) -> Result<Durable>`:
 
-1. List files. If there are no files: `NotADatabase`. Choose the highest-numbered manifest
-   whose file is valid. If none is valid but WAL, checkpoint or manifest files exist:
-   `ManifestMissing`.
+1. List files. Choose the highest-numbered manifest whose file is valid. If none is valid: if a
+   WAL segment holds a valid frame, `ManifestMissing`; otherwise `NotADatabase`.
 2. Read its checkpoint; verify length and CRC (`CheckpointCorrupted` on mismatch); decode.
-3. `read_wal(after = checkpoint_ts)`; apply each record to the state (`WalCorrupted` on any
-   `apply` violation, citing the record's segment and offset).
-4. If the scan reported a torn tail: `truncate` that segment at the offset and `sync()` it; if
-   the torn segment has no valid frames at all, `remove` it and `sync_dir()`.
-5. **Orphan cleanup** (ADR 0012): delete `*.tmp` files, manifests and checkpoints numbered
-   lower than the chosen ones, and WAL segments whose records are all `<= checkpoint_ts`;
+3. `read_wal(after = checkpoint_ts)`; validate and apply each record (`WalCorrupted` on a
+   violation, citing segment and offset).
+4. **Re-persist.** If any record was replayed, or the scan found a torn tail: write a checkpoint
+   at the recovered `visible_ts` (checkpointer steps 1–2), then create a new segment
+   `wal-{visible_ts + 1}` with its header, `sync()` and `sync_dir()`. Replayed WAL bytes may be
+   readable without being durable (a failed fsync before the restart); the checkpoint makes
+   them durable, and the fresh segment means no new frame is ever appended after a torn or
+   non-durable tail. A leftover segment with the same name (from an interrupted earlier
+   recovery) holds no valid frames, so it is removed first.
+5. **Orphan cleanup** (ADR 0012): delete `*.tmp` files, manifests and checkpoints older than
+   the chosen ones, and WAL segments whose successor's `first_commit_ts <= checkpoint_ts + 1`;
    then `sync_dir()`. Files **newer** than the chosen manifest (a torn newer manifest or the
-   checkpoint it named) are left in place and reported in `Durable::recovery_report()`.
-6. Open a `WalWriter` that appends to the last segment, or creates a new segment
-   `wal-{visible_ts+1}` if there is none.
+   checkpoint it named) are left in place and listed in `Durable::recovery_report()`; they do
+   not block later checkpoints (manifest numbering uses all names).
+6. Open a `WalWriter` that appends to the last segment.
 
-Recovery is idempotent: steps 4–5 only remove or shorten data that step 1–3 already ignored.
+Idempotency: a second `open` without commits replays nothing and finds no torn tail, so step 4
+does nothing, and step 5 finds nothing to delete.
 
 ### Durable facade
 
 ```rust
-pub struct Durable { /* vfs, state, wal writer, checkpointer, config */ }
+pub struct Durable { /* vfs, state, wal writer, checkpointer, report */ }
 pub struct DurableConfig { pub segment_size: u64 }   // default 64 MiB (Q2)
 
 impl Durable {
     pub fn create(vfs: Arc<dyn Vfs>, config: DurableConfig) -> Result<Durable>;
     pub fn open(vfs: Arc<dyn Vfs>, config: DurableConfig) -> Result<Durable>;
     pub fn state(&self) -> &DurableState;
-    /// Validates the record against the state, appends it durably, then applies it.
+    /// Validates the record, appends it durably, then applies it.
     /// The caller assigns `commit_ts = state().visible_ts + 1`.
     pub fn commit(&mut self, record: Record) -> Result<()>;
     pub fn checkpoint(&mut self) -> Result<()>;
@@ -325,30 +375,41 @@ impl Durable {
 }
 ```
 
-`commit` validates first (the same checks as `apply`; a violation is a caller bug and returns
-the error without writing), then `WalWriter::append`, then `apply`. Validation before append
-keeps step 4 of ADR 0003 infallible.
+`commit` validates first (`InvalidRecord` without writing anything), then appends, then
+applies; validation before the append keeps step 4 of ADR 0003 infallible.
+
+### Model accessors (Phase 0 crate, read-only)
+
+The crash harness needs facts the Phase 0 model has but does not expose. Two read-only methods
+are added to `Model`; they do not change its semantics:
+
+```rust
+/// Versions committed exactly at `ts`, in (TableId, RowId) order; `None` = tombstone.
+pub fn writes_at(&self, ts: Timestamp) -> Vec<(TableId, RowId, Option<Row>)>;
+/// Each live row at `ts` with the commit_ts of its visible version.
+pub fn versions_at(&self, table: TableId, ts: Timestamp) -> Result<Vec<(RowId, Timestamp, Row)>>;
+```
 
 ## Test plan
 
 | Exit criterion | Tests |
 | --- | --- |
-| 1, 3 | **Crash harness** (`crates/nexdb-log/tests/crash.rs`). Per seed: generate a Phase 0 history, run it through the model; convert each successful writing commit into a `CommitRecord` by diffing `scan_at(ts - 1)` and `scan_at(ts)` (a changed or new row → `Put`, a vanished row → `Delete`), plus the `CatalogRecord` for `items` at ts 1. Feed the records to `Durable` on a `SimVfs` with a small `segment_size` (4 KiB) and a checkpoint every 1–10 commits (seeded). Halt at a random I/O step, `crash`, `open`. Check: recovered rows (with commit timestamps) equal `scan_at(k)` of the model for some `k` in `[last_acknowledged, last_written]` (`last_written` = last record whose `append` started); `visible_ts == k`; catalog matches; `next_sequence` is greater than every sequence in records `<= k`, and `next_txn_id` likewise. Then continue: append the remaining records from `k + 1`, crash again (2–3 cycles per seed), and re-check. ≥ 5 000 seeds in CI; seeds via `nexdb_model::seed`. |
-| 2 | Fault injection: `fail_writes`/`fail_syncs` at random steps; the failing `commit` returns `CommitOutcomeUnknown`, later calls return `Poisoned`; after `crash` + `open`, the record is present iff its complete frame survived. Unit test for `TransactionTooLarge` (nothing written, not poisoned). |
-| 4 | After each recovery in the crash harness, `open` again without commits: same state, same file list and file contents. |
-| 5 | Corruption tests: flip one byte in a non-last segment record → `WalCorrupted`; flip a byte in the last segment followed by a valid frame → `WalCorrupted`; zero-filled and truncated tails → torn, recovered; delete a middle segment → `WalCorrupted`; corrupt the checkpoint → `CheckpointCorrupted`; a commit with a wrong `catalog_version` → `WalCorrupted`; newest manifest torn → previous manifest used, newer files left in place; only WAL files, no manifest → `ManifestMissing`; empty directory → `NotADatabase`. Decoder fuzz property: arbitrary bytes and single-byte mutations of valid encodings never panic. |
-| 6 | Proptest round trip for every codec type (values incl. NaN/-0.0/JSON, rows, table defs, both record kinds). `SimVfs` unit tests: unsynced appends may vanish, synced ones never do; unsynced `create` may vanish; `rename` without `sync_dir` may revert; sector tearing produces only durable/current/zero sectors. Scheduled CI workflow (nightly) runs the crash harness for 30 minutes with random seeds. |
+| 1, 3 | **Crash harness** (`crates/nexdb-log/tests/crash.rs`). Per seed: generate a Phase 0 history and execute it on the model. Build the record list: a `CatalogRecord` for `items` at ts 1, then for each `Commit` op that returned `Committed(Some(ts))`, a `CommitRecord` with `txn_id = TxnId(txn + 1)` (the op's transaction number, so aborted and read-only transactions leave gaps) and mutations from `writes_at(ts)`. Run on a `SimVfs` with `segment_size` 4 KiB (half the seeds) or 64 KiB, a checkpoint every 1–10 commits (seeded), and a halt at a random step. Halts cover `create`, commits, rollovers, checkpoints and, in cycles after the first, `open` itself. After `crash`, `open` (or, if the halt was before `create` returned, expect `NotADatabase` and re-run `create`). Check: `visible_ts == k` with `last_acknowledged <= k <= last_written`; every table's rows with commit timestamps equal `versions_at(table, k)`; the catalog matches; `next_sequence` exceeds every sequence in records `<= k`; `next_txn_id` exceeds every `txn_id` in records `<= k`. Continue from record `k + 1`; 2–3 crash cycles per seed. **Coverage minimums** across 5 000 seeds per halt category (`create`, plain append, rollover, checkpoint step 1, 2, 3, recovery step 4, 5): initial values set to about 25 % of observed counts and recorded in Implementation notes. A second table is created mid-history in half of the seeds (a `CatalogRecord` inserted between two commits, shifting later timestamps by one), so catalog replay across checkpoints is exercised. |
+| 2 | Fault injection: `fail_writes` or `fail_syncs` at a random commit; that commit returns `CommitOutcomeUnknown`, later `commit` and `checkpoint` return `Poisoned`. Then **restart without a crash** (`open` on the same `SimVfs`), commit more records, crash, `open`: the state equals the model after `k - 1` or `k` for the failed commit `k` plus all records acknowledged after the restart. This exercises the re-persist step against lost-but-readable bytes. Unit test: `TransactionTooLarge` writes nothing and does not poison. |
+| 4 | After each successful recovery in the crash harness: `open` again on the same `SimVfs`; state, file names and file contents are unchanged. |
+| 5 | Corruption tests: flip one byte in a frame of a non-last segment that must be replayed → `WalCorrupted`; flip a byte in the last segment before a valid frame → `WalCorrupted`; zero-filled and truncated tails → torn, recovered; remove a middle segment → `WalCorrupted`; corrupt the checkpoint → `CheckpointCorrupted`; a record with a wrong `catalog_version` → `WalCorrupted`; newest manifest torn → previous manifest used, newer files reported and later checkpoints still work; only WAL files with frames, no manifest → `ManifestMissing`; empty directory → `NotADatabase`; bootstrap leftovers → `open` is `NotADatabase`, `create` succeeds. Decoder fuzz property: arbitrary bytes and single-byte mutations of valid encodings never panic. |
+| 6 | Proptest round trip for every codec type (values incl. NaN/-0.0/JSON, rows, table defs, both record kinds, `DurableState`), plus determinism (encode twice → equal bytes). `SimVfs` unit tests for each of its rules 1–6. WAL unit tests: rollover, oversized frame in an empty segment, skipping pre-checkpoint segments without reading them. Scheduled CI workflow (nightly) runs the crash harness for 30 minutes with random seeds. |
 
 ## Open questions
 
 1. **Codec.** Recommendation: the hand-written binary codec above (small, stable, no `serde`
    in the format). Alternative: `serde` derives with `postcard`.
-2. **Segment size.** Recommendation: 64 MiB default; tests use 4 KiB to exercise rollover.
-3. **Nightly simulation job.** Recommendation: a scheduled GitHub Actions workflow running the
-   crash harness for 30 minutes each night, opening an issue on failure is out of scope (the
-   failed run is visible in Actions).
-4. **PK map in checkpoints.** Recommendation: not stored; derived from rows. This changes ADR
-   0002's checkpoint contents list before it is accepted.
+2. **Segment size.** Recommendation: 64 MiB default; tests use 4 KiB and 64 KiB.
+3. **Nightly simulation job.** Recommendation: a scheduled GitHub Actions workflow that runs the
+   crash harness for 30 minutes each night; a failed run is visible in Actions (no automatic
+   issue).
+4. **PK map in checkpoints.** Recommendation: not stored; rebuilt from rows on load. ADR 0002 is
+   edited accordingly before acceptance.
 
 ## Work items
 
@@ -356,22 +417,40 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
-| 1 | `nexdb-log` crate, new errors, `Vfs`, `StdVfs`, `SimVfs` (crash, faults, halt) | `SimVfs` unit tests from the test plan; `StdVfs` smoke test in a temp dir | — | Pending | |
-| 2 | Records and codec | Round-trip proptests; decoder never panics on arbitrary or mutated input | 1 | Pending | |
-| 3 | WAL writer and reader | Rollover with dir sync; frame validation; tail and contiguity rules; poisoning; unit tests | 2 | Pending | |
-| 4 | `DurableState`, checkpoint and manifest formats, checkpointer, bootstrap | Apply rules tested; checkpoint ordering tested on `SimVfs` | 3 | Pending | |
-| 5 | Recovery, orphan cleanup, `Durable` facade | Corruption tests (criterion 5); idempotency | 4 | Pending | |
-| 6 | Crash harness, fault-injection test, nightly workflow | Exit criteria 1–4 | 5 | Pending | |
+| 1 | `nexdb-log` crate, new errors, `Vfs`, `StdVfs`, `SimVfs` | `SimVfs` unit tests for rules 1–6; `StdVfs` smoke test in a temp dir | — | Pending | |
+| 2 | Records and codec | Round-trip and determinism proptests; decoder never panics on arbitrary or mutated input | 1 | Pending | |
+| 3 | WAL writer and reader | Rollover with dir sync; oversized frames; frame validation; skipping; tail and contiguity rules; poisoning | 2 | Pending | |
+| 4 | `DurableState`, checkpoint and manifest formats, checkpointer, bootstrap | Validate/apply rules tested; checkpoint ordering, numbering and no-op tested on `SimVfs` | 3 | Pending | |
+| 5 | Recovery (incl. re-persist and orphan cleanup), `Durable` facade, model accessors | Corruption tests (criterion 5); idempotency | 4 | Pending | |
+| 6 | Crash harness, fault-injection test, nightly workflow | Exit criteria 1–4 with coverage minimums | 5 | Pending | |
 
 ## Implementation notes
 
-Clarifications made during implementation (added by implementation commits).
+- **Lost last segment (criterion 5).** If the newest WAL segment disappears entirely (for
+  example deleted by an operator), recovery cannot tell, because nothing records the last
+  durable `commit_ts`. Accepted for P0: the protocol itself never loses a segment whose records
+  were acknowledged, since a segment's directory entry is synced before any frame in it is
+  acknowledged.
 
 ## Review log
 
 | Item | Source | Finding | Resolution |
 | --- | --- | --- | --- |
-| | | | |
+| spec | agent round 1 | H1 recovery builds on readable-but-not-durable bytes after a failed fsync; later acknowledged commits can be lost | SimVfs rule 3 (lost bytes); recovery re-persists replayed records with a checkpoint and a fresh segment; criterion 2 test restarts without a crash |
+| spec | agent round 1 | H2 oracle cannot see commit timestamps; value diff misses identical updates; no `TxnId` source | Model accessors `writes_at`/`versions_at`; non-empty mutations; `TxnId` from the op's transaction number |
+| spec | agent round 1 | M1 leftover files block later checkpoints; checkpoint without commits overwrites the live file | Manifest numbering over all names; stale `.tmp` removed; no-op checkpoint; deterministic codec |
+| spec | agent round 1 | M2 oversized frame in an empty segment poisons forever | Empty segments are never rolled over; unit test |
+| spec | agent round 1 | M3 crash during bootstrap leaves an unusable directory | `create` removes bootstrap leftovers; `open` reports `NotADatabase` unless a valid frame exists; harness rule |
+| spec | agent round 1 | M4 SimVfs model underspecified | Six explicit rules (inodes, content, failed sync, crash, faults, halt) with unit tests |
+| spec | agent round 1 | M5 crash points not guaranteed to be covered | Halt categories with coverage minimums; halts during `open`; second table mid-history |
+| spec | agent round 1 | M6 inconsistent WAL deletion rule; reader validates segments it will delete | One successor-header rule everywhere; reader skips covered segments without reading; truncation removed |
+| spec | agent round 1 | M7 PK uniqueness needs an index; check order and error unspecified | Derived PK map; uniqueness after the whole record; `InvalidRecord` |
+| spec | agent round 1 | L1 checkpoint while poisoned | Returns `Poisoned` |
+| spec | agent round 1 | L2 missing last segment undetectable | Criterion reworded; limitation recorded in Implementation notes |
+| spec | agent round 1 | L3 tail scan cost | Cheap pre-filter before CRC |
+| spec | agent round 1 | L4 encodings unspecified | Tags, manifest strings and `n`, canonical floats pinned |
+| spec | agent round 1 | L5 ADR 0004 drift | `partition_id == 0` checked; defensive high-water rule on load |
+| spec | agent round 1 | L6 criterion 2 oracle circular | Model state after `k - 1` or `k` |
 
 ## Retro
 
