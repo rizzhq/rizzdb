@@ -171,21 +171,14 @@ pub fn items_table() -> TableDefInput {
 }
 
 const CATEGORIES: [&str; 6] = ["books", "toys", "café", "日本", "ünïcödé", "α β"];
-const SPECIAL_FLOATS: [f64; 6] = [
-    f64::NAN,
-    -0.0,
-    0.0,
-    f64::INFINITY,
-    f64::NEG_INFINITY,
-    -f64::NAN,
-];
+const SPECIAL_FLOATS: [f64; 5] = [f64::NAN, -0.0, 0.0, f64::INFINITY, f64::NEG_INFINITY];
 
 fn gen_row(rng: &mut ChaCha8Rng) -> RowSpec {
     let category = Arc::from(CATEGORIES[rng.random_range(0..CATEGORIES.len())]);
     let value = match rng.random_range(0..10) {
         0 => None,
         1 => Some(SPECIAL_FLOATS[rng.random_range(0..SPECIAL_FLOATS.len())]),
-        _ => Some(rng.random_range(-1e9..1e9)),
+        _ => Some(random_finite(rng)),
     };
     let payload = if rng.random_bool(0.3) {
         None
@@ -196,6 +189,16 @@ fn gen_row(rng: &mut ChaCha8Rng) -> RowSpec {
         category,
         value,
         payload,
+    }
+}
+
+/// A finite `f64` from random bits, so magnitudes and subnormals of every size occur.
+fn random_finite(rng: &mut ChaCha8Rng) -> f64 {
+    loop {
+        let v = f64::from_bits(rng.random());
+        if v.is_finite() {
+            return v;
+        }
     }
 }
 
@@ -300,7 +303,7 @@ pub fn execute(model: &mut Model, ops: &[Op]) -> Vec<OpResult> {
     execute_with(model, ops, |_| {})
 }
 
-/// Like [`execute`], calling `after_commit` after every successful writing commit.
+/// Like [`execute`], calling `after_end` after every commit (successful or not) and abort.
 ///
 /// # Panics
 ///
@@ -308,7 +311,7 @@ pub fn execute(model: &mut Model, ops: &[Op]) -> Vec<OpResult> {
 pub fn execute_with(
     model: &mut Model,
     ops: &[Op],
-    mut after_commit: impl FnMut(&Model),
+    mut after_end: impl FnMut(&Model),
 ) -> Vec<OpResult> {
     let (table, _) = model.create_table(items_table()).unwrap();
     let mut open: HashMap<u32, ModelTxn> = HashMap::new();
@@ -362,18 +365,16 @@ pub fn execute_with(
                 Op::Scan { .. } => OpResult::Rows(open[&id].scan(model, table).unwrap()),
                 Op::Commit { .. } => {
                     let txn = open.remove(&id).unwrap();
-                    match model.commit(txn) {
-                        Ok(ts) => {
-                            if ts.is_some() {
-                                after_commit(model);
-                            }
-                            OpResult::Committed(ts)
-                        }
+                    let result = match model.commit(txn) {
+                        Ok(ts) => OpResult::Committed(ts),
                         Err(e) => OpResult::CommitFailed(e),
-                    }
+                    };
+                    after_end(model);
+                    result
                 }
                 Op::Abort { .. } => {
                     model.abort(open.remove(&id).unwrap());
+                    after_end(model);
                     OpResult::Aborted
                 }
             }
@@ -413,5 +414,73 @@ mod tests {
             let text = gen_json(&mut rng);
             assert!(Json::parse(&text).is_ok(), "{text}");
         }
+    }
+
+    /// Statistical check of the generator's distributions over many histories.
+    #[test]
+    fn generator_distributions() {
+        let cfg = HistoryConfig::default();
+        let (mut data_ops, mut kinds) = (0f64, [0f64; 5]);
+        let (mut txns, mut no_write_txns, mut aborts) = (0f64, 0f64, 0f64);
+        let (mut rows, mut null_values, mut special_values, mut null_payloads) =
+            (0f64, 0f64, 0f64, 0f64);
+        let indicator = |b: bool| f64::from(u8::from(b));
+        for seed in 0..2_000 {
+            let mut writes: HashMap<u32, bool> = HashMap::new();
+            for op in &generate(seed, &cfg) {
+                let kind = match op {
+                    Op::Begin { txn } => {
+                        writes.insert(*txn, false);
+                        continue;
+                    }
+                    Op::Commit { txn } | Op::Abort { txn } => {
+                        txns += 1.0;
+                        aborts += indicator(matches!(op, Op::Abort { .. }));
+                        no_write_txns += indicator(!writes[txn]);
+                        continue;
+                    }
+                    Op::Insert { .. } => 0,
+                    Op::Update { .. } => 1,
+                    Op::Delete { .. } => 2,
+                    Op::GetByPk { .. } => 3,
+                    Op::Scan { .. } => 4,
+                };
+                data_ops += 1.0;
+                kinds[kind] += 1.0;
+                if kind < 3 {
+                    writes.insert(op.txn(), true);
+                }
+                if let Op::Insert { row, .. } | Op::Update { row, .. } = op {
+                    rows += 1.0;
+                    null_values += indicator(row.value.is_none());
+                    special_values +=
+                        indicator(row.value.is_some_and(|v| !v.is_finite() || v == 0.0));
+                    null_payloads += indicator(row.payload.is_none());
+                }
+            }
+        }
+        let close = |name: &str, actual: f64, expected: f64| {
+            assert!(
+                (actual - expected).abs() < 0.01,
+                "{name}: {actual:.4}, expected {expected:.4}"
+            );
+        };
+        // Data ops: 80 % from writing transactions (30/25/15/20/10), 20 % read-only (70/30).
+        for (i, expected) in [0.24, 0.20, 0.12, 0.30, 0.14].into_iter().enumerate() {
+            close(&format!("op kind {i}"), kinds[i] / data_ops, expected);
+        }
+        // Read-only 20 %, plus writing transactions (1..=5 ops) that drew only reads:
+        // 0.8 * mean(0.3^n for n in 1..=5).
+        let only_reads = (1..=5).map(|n| 0.3f64.powi(n)).sum::<f64>() / 5.0;
+        close(
+            "no-write transactions",
+            no_write_txns / txns,
+            0.2 + 0.8 * only_reads,
+        );
+        close("aborts", aborts / txns, 0.1);
+        close("mean data ops per txn / 10", data_ops / txns / 10.0, 0.3);
+        close("NULL value", null_values / rows, 0.1);
+        close("special value", special_values / rows, 0.1);
+        close("NULL payload", null_payloads / rows, 0.3);
     }
 }

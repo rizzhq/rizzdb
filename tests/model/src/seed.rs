@@ -47,7 +47,8 @@ pub fn history_seeds(count: usize) -> Vec<u64> {
 pub fn for_each_seed(count: usize, mut f: impl FnMut(u64)) {
     for seed in history_seeds(count) {
         if let Err(panic) = catch_unwind(AssertUnwindSafe(|| f(seed))) {
-            eprintln!("failing seed={seed} reproduce: {SEED_VAR}={seed} cargo nextest run <test>");
+            let test = std::thread::current().name().unwrap_or("<test>").to_owned();
+            eprintln!("failing seed={seed} reproduce: {SEED_VAR}={seed} cargo nextest run {test}");
             resume_unwind(panic);
         }
     }
