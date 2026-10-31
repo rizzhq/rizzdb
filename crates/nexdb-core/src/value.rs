@@ -250,6 +250,16 @@ mod tests {
         ]
     }
 
+    fn json_value() -> impl Strategy<Value = Value> {
+        prop_oneof![
+            any::<i64>().prop_map(|n| n.to_string()),
+            "[a-c]{0,3}".prop_map(|s| format!(r#"{{"{s}":[1,"{s}"]}}"#)),
+            Just("null".to_owned()),
+            Just("[true,false]".to_owned()),
+        ]
+        .prop_map(|text| Value::Json(Json::parse(&text).unwrap()))
+    }
+
     /// A pair of values of one type (or NULL on either side).
     fn same_type_pair() -> impl Strategy<Value = (Value, Value)> {
         let nullable =
@@ -271,10 +281,16 @@ mod tests {
                 nullable(".{0,4}".prop_map(|s| Value::text(&s)).boxed()),
                 nullable(".{0,4}".prop_map(|s| Value::text(&s)).boxed())
             ),
+            (
+                nullable(json_value().boxed()),
+                nullable(json_value().boxed())
+            ),
         ]
     }
 
     proptest! {
+        #![proptest_config(nexdb_model::seed::proptest_config())]
+
         #[test]
         fn f64_order_consistent_with_eq_and_hash(a in any_f64(), b in any_f64()) {
             let (x, y) = (F64::new(a), F64::new(b));
@@ -359,6 +375,8 @@ mod tests {
     }
 
     proptest! {
+        #![proptest_config(nexdb_model::seed::proptest_config())]
+
         #[test]
         fn json_normalization_ignores_key_order_and_whitespace(
             tree in json_tree(), s1 in any::<u64>(), s2 in any::<u64>()
