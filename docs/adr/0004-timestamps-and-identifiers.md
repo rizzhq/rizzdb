@@ -1,6 +1,6 @@
 # 0004. Timestamps and identifiers
 
-- **Status:** Proposed
+- **Status:** Accepted (2026-10-31, with the Phase 0 spec)
 - **Date:** 2026-10-31
 - **Phase / spec:** phase-0
 - **Related:** ADR 0002, ADR 0003, README invariant 4, README "Logical identity and MVCC"

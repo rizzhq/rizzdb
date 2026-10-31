@@ -1,6 +1,6 @@
 # 0005. Snapshot isolation with first-committer-wins
 
-- **Status:** Proposed
+- **Status:** Accepted (2026-10-31, with the Phase 0 spec)
 - **Date:** 2026-10-31
 - **Phase / spec:** phase-0 (reference model), phase-2 (engine), phase-6 (overlay in the executor)
 - **Related:** ADR 0003, ADR 0006, ADR 0007, ADR 0008, README open question 7
