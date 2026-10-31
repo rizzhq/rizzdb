@@ -20,6 +20,24 @@ way?" in six months, it gets an ADR. Local implementation choices stay in the sp
 The P0 design decisions D1–D11 in the prototype plan are recorded as ADR 0001–0011 (status
 `Proposed`). Each one is accepted in the design step of the phase that first depends on it.
 
+## Review rounds
+
+Everything that goes to human review (a spec, ADRs, or a work item's code) first goes through
+**one agent review round**:
+
+1. An independent review agent reviews it. "Independent" means a fresh agent that is given
+   the artifact, the spec, the relevant ADRs and the README invariants, but not the author's
+   reasoning or conclusions. For code, this is `/code-review` on the commit range. For specs
+   and ADRs, it is a review agent asked to find gaps, contradictions with ADRs or invariants,
+   ambiguities an implementer would have to guess at, and untestable exit criteria.
+2. The author agent addresses every finding: it fixes the finding, or records why it does not
+   (in the spec's `Review log`, or in the ADR's `Consequences` for ADR-level points).
+3. Only then is the artifact handed to the human reviewer, with a short summary of what the
+   agent round found and changed.
+
+One round is the rule. A second agent round is run only if the fixes were substantial
+(for example, a redesigned section or a new algorithm).
+
 ## Phase cycle
 
 Every phase in `docs/prototype-plan.md` goes through the same four steps.
@@ -39,6 +57,9 @@ Every phase in `docs/prototype-plan.md` goes through the same four steps.
   updates an existing `Proposed` ADR to `Accepted`.
 - The spec ends with **work items**: review-sized slices (usually up to about 500 changed lines),
   each with acceptance criteria and the tests that prove them.
+- When the draft is ready, it goes through an agent review round (see
+  [Review rounds](#review-rounds)), then human review. Open questions found by either reviewer
+  are added to the spec and resolved like the others.
 - **Gate:** the spec has status `Approved`, has no open questions, and every ADR it relies on
   is `Accepted`. The approved spec is committed to `main` before implementation starts.
 
@@ -64,9 +85,10 @@ Review happens after the commits land (step 3).
 Each work item is reviewed as its commit range on `main`, after it lands and before the next
 work item starts.
 
-- **Automated first:** run `/code-review` on the item's commit range (at least `high`; use
-  `ultra` for correctness-critical items such as WAL, recovery, MVCC visibility and compaction
-  swap). The agent fixes the findings in follow-up commits with the same `Work-Item` trailer.
+- **Agent round first** (see [Review rounds](#review-rounds)): run `/code-review` on the
+  item's commit range (at least `high`; use `ultra` for correctness-critical items such as WAL,
+  recovery, MVCC visibility and compaction swap). The agent fixes the findings in follow-up
+  commits with the same `Work-Item` trailer, then asks for human review.
 - **Human review:** check the same range against the spec and invariants, not style.
   Comments go to the agent in the conversation (or as commit comments on GitHub), each
   referencing a file and line.
