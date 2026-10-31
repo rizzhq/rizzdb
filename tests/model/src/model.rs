@@ -1,0 +1,668 @@
+//! The model state, transactions and their semantics.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use nexdb_core::{
+    CatalogVersion, ColumnDef, ColumnId, ConflictTarget, Error, PartitionId, Result, Row, RowId,
+    Snapshot, TableDef, TableId, Timestamp, Value,
+};
+
+/// A table definition without its identifier, which the model assigns.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TableDefInput {
+    /// Table name.
+    pub name: String,
+    /// Columns in order.
+    pub columns: Vec<ColumnDef>,
+    /// Primary key column.
+    pub primary_key: ColumnId,
+}
+
+#[derive(Clone, Debug)]
+struct CatalogEntry {
+    commit_ts: Timestamp,
+    version: CatalogVersion,
+    def: TableDef,
+}
+
+#[derive(Clone, Debug)]
+struct Version {
+    commit_ts: Timestamp,
+    /// `None` is a tombstone.
+    row: Option<Row>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct TableState {
+    next_sequence: u64,
+    /// Version chains with strictly ascending `commit_ts`.
+    rows: BTreeMap<RowId, Vec<Version>>,
+}
+
+/// The reference model.
+#[derive(Clone, Debug, Default)]
+pub struct Model {
+    visible_ts: Timestamp,
+    /// Append-only DDL history; entry `i` produced catalog version `i + 1`.
+    catalog: Vec<CatalogEntry>,
+    tables: BTreeMap<TableId, TableState>,
+}
+
+/// Net effect of a transaction's writes to one row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum WriteOp {
+    Insert(Row),
+    Update(Row),
+    Delete,
+}
+
+/// An open transaction. Owned by the caller; many can be open and interleaved.
+#[derive(Clone, Debug)]
+pub struct ModelTxn {
+    snapshot: Snapshot,
+    writes: BTreeMap<(TableId, RowId), WriteOp>,
+}
+
+impl Model {
+    /// Creates an empty model.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Latest commit timestamp.
+    pub fn visible_ts(&self) -> Timestamp {
+        self.visible_ts
+    }
+
+    fn catalog_version_at(&self, ts: Timestamp) -> CatalogVersion {
+        self.catalog
+            .iter()
+            .take_while(|e| e.commit_ts <= ts)
+            .last()
+            .map_or(CatalogVersion::ZERO, |e| e.version)
+    }
+
+    fn catalog_entries(&self, version: CatalogVersion) -> impl Iterator<Item = &CatalogEntry> {
+        self.catalog
+            .iter()
+            .take_while(move |e| e.version <= version)
+    }
+
+    fn table_def(&self, version: CatalogVersion, table: TableId) -> Result<&TableDef> {
+        self.catalog_entries(version)
+            .map(|e| &e.def)
+            .find(|d| d.id == table)
+            .ok_or(Error::UnknownTable { table })
+    }
+
+    /// Committed rows of a table at `ts`, ignoring the catalog.
+    fn committed_at(&self, table: TableId, ts: Timestamp) -> BTreeMap<RowId, Row> {
+        let Some(state) = self.tables.get(&table) else {
+            return BTreeMap::new();
+        };
+        state
+            .rows
+            .iter()
+            .filter_map(|(id, chain)| {
+                let visible = chain.iter().rev().find(|v| v.commit_ts <= ts)?;
+                visible.row.clone().map(|row| (*id, row))
+            })
+            .collect()
+    }
+
+    /// Creates a table (auto-commit DDL). Consumes a commit timestamp.
+    pub fn create_table(&mut self, input: TableDefInput) -> Result<(TableId, Timestamp)> {
+        if self.catalog.iter().any(|e| e.def.name == input.name) {
+            return Err(Error::TableExists { name: input.name });
+        }
+        let id = TableId::new(u32::try_from(self.catalog.len()).unwrap());
+        let def = TableDef {
+            id,
+            name: input.name,
+            columns: input.columns,
+            primary_key: input.primary_key,
+        };
+        def.validate()?;
+        let commit_ts = self.visible_ts.next();
+        let version = self
+            .catalog
+            .last()
+            .map_or(CatalogVersion::ZERO, |e| e.version)
+            .next();
+        self.catalog.push(CatalogEntry {
+            commit_ts,
+            version,
+            def,
+        });
+        self.tables.insert(id, TableState::default());
+        self.visible_ts = commit_ts;
+        Ok((id, commit_ts))
+    }
+
+    /// Begins a transaction at the current `visible_ts`.
+    pub fn begin(&self) -> ModelTxn {
+        ModelTxn {
+            snapshot: Snapshot {
+                read_ts: self.visible_ts,
+                catalog_version: self.catalog_version_at(self.visible_ts),
+            },
+            writes: BTreeMap::new(),
+        }
+    }
+
+    /// Committed state of a table at `ts`, checked against the catalog at `ts`.
+    pub fn scan_at(&self, table: TableId, ts: Timestamp) -> Result<Vec<(RowId, Row)>> {
+        self.table_def(self.catalog_version_at(ts), table)?;
+        Ok(self.committed_at(table, ts).into_iter().collect())
+    }
+
+    /// Discards a transaction.
+    pub fn abort(&mut self, txn: ModelTxn) {
+        drop(txn);
+    }
+
+    /// Commits a transaction. Returns `Ok(None)` for a transaction with an empty write set.
+    pub fn commit(&mut self, txn: ModelTxn) -> Result<Option<Timestamp>> {
+        if txn.writes.is_empty() {
+            return Ok(None);
+        }
+        let read_ts = txn.snapshot.read_ts;
+        let newer_than_read = |table: TableId, id: RowId| {
+            self.tables[&table]
+                .rows
+                .get(&id)
+                .is_some_and(|chain| chain.iter().any(|v| v.commit_ts > read_ts))
+        };
+
+        // Step 2: row conflicts, in (TableId, RowId) order.
+        for ((table, id), op) in &txn.writes {
+            if matches!(op, WriteOp::Update(_) | WriteOp::Delete) && newer_than_read(*table, *id) {
+                return Err(Error::WriteConflict {
+                    table: *table,
+                    target: ConflictTarget::Row(*id),
+                });
+            }
+        }
+
+        // Step 3: key conflicts, in (TableId, key) order.
+        let mut inserted_keys = BTreeSet::new();
+        for ((table, _), op) in &txn.writes {
+            if let WriteOp::Insert(row) = op {
+                let def = self.table_def(txn.snapshot.catalog_version, *table)?;
+                inserted_keys.insert((*table, def.key_of(row).clone()));
+            }
+        }
+        for (table, key) in inserted_keys {
+            let def = self.table_def(txn.snapshot.catalog_version, table)?;
+            let conflict = self.tables[&table].rows.iter().any(|(id, chain)| {
+                self.key_of_row(def, table, *id) == &key
+                    && chain.iter().any(|v| v.commit_ts > read_ts)
+            });
+            if conflict {
+                return Err(Error::WriteConflict {
+                    table,
+                    target: ConflictTarget::Key(key),
+                });
+            }
+        }
+
+        // Step 4: apply.
+        let commit_ts = self.visible_ts.next();
+        for ((table, id), op) in txn.writes {
+            let row = match op {
+                WriteOp::Insert(row) | WriteOp::Update(row) => Some(row),
+                WriteOp::Delete => None,
+            };
+            let state = self.tables.get_mut(&table).unwrap();
+            state
+                .rows
+                .entry(id)
+                .or_default()
+                .push(Version { commit_ts, row });
+        }
+        self.visible_ts = commit_ts;
+        Ok(Some(commit_ts))
+    }
+
+    /// The fixed key of a committed row: the key of its first version, which is an insert.
+    fn key_of_row<'a>(&'a self, def: &TableDef, table: TableId, id: RowId) -> &'a Value {
+        let first = &self.tables[&table].rows[&id][0];
+        def.key_of(first.row.as_ref().unwrap())
+    }
+
+    /// Checks the model's structural invariants. Panics on violation.
+    pub fn check_invariants(&self) {
+        let last = self
+            .catalog
+            .last()
+            .map_or(CatalogVersion::ZERO, |e| e.version);
+        for (table, state) in &self.tables {
+            let entry = self.catalog.iter().find(|e| e.def.id == *table).unwrap();
+            let def = self.table_def(last, *table).unwrap();
+            for (id, chain) in &state.rows {
+                assert!(!chain.is_empty(), "{id:?}: empty version chain");
+                assert!(
+                    chain[0].row.is_some(),
+                    "{id:?}: first version is a tombstone"
+                );
+                assert!(
+                    id.sequence < state.next_sequence,
+                    "{id:?}: sequence not allocated"
+                );
+                assert!(
+                    chain[0].commit_ts > entry.commit_ts,
+                    "{id:?}: version predates its table"
+                );
+                assert!(
+                    chain.windows(2).all(|w| w[0].commit_ts < w[1].commit_ts),
+                    "{id:?}: versions not ascending"
+                );
+                assert!(
+                    chain.last().unwrap().commit_ts <= self.visible_ts,
+                    "{id:?}: version after visible_ts"
+                );
+                let key = self.key_of_row(def, *table, *id);
+                for v in chain {
+                    if let Some(row) = &v.row {
+                        assert_eq!(def.key_of(row), key, "{id:?}: key changed");
+                    }
+                }
+            }
+            let mut ts = Timestamp::ZERO;
+            while ts <= self.visible_ts {
+                let live = self.committed_at(*table, ts);
+                let keys: BTreeSet<&Value> = live.values().map(|r| def.key_of(r)).collect();
+                assert_eq!(
+                    keys.len(),
+                    live.len(),
+                    "table {table}: duplicate key at {ts}"
+                );
+                ts = ts.next();
+            }
+        }
+    }
+}
+
+impl ModelTxn {
+    /// The transaction's snapshot.
+    pub fn snapshot(&self) -> Snapshot {
+        self.snapshot
+    }
+
+    /// Resolves a table name in the snapshot's catalog.
+    pub fn table(&self, m: &Model, name: &str) -> Result<TableId> {
+        m.catalog_entries(self.snapshot.catalog_version)
+            .find(|e| e.def.name == name)
+            .map(|e| e.def.id)
+            .ok_or_else(|| Error::UnknownTableName {
+                name: name.to_owned(),
+            })
+    }
+
+    /// The overlaid view of a table: committed state at `read_ts` plus this transaction's writes.
+    pub fn scan(&self, m: &Model, table: TableId) -> Result<Vec<(RowId, Row)>> {
+        m.table_def(self.snapshot.catalog_version, table)?;
+        let mut rows = m.committed_at(table, self.snapshot.read_ts);
+        for ((t, id), op) in &self.writes {
+            if *t != table {
+                continue;
+            }
+            match op {
+                WriteOp::Insert(row) | WriteOp::Update(row) => {
+                    rows.insert(*id, row.clone());
+                }
+                WriteOp::Delete => {
+                    rows.remove(id);
+                }
+            }
+        }
+        Ok(rows.into_iter().collect())
+    }
+
+    /// The row with this id in the overlaid view.
+    pub fn get(&self, m: &Model, table: TableId, id: RowId) -> Result<Option<Row>> {
+        Ok(self
+            .scan(m, table)?
+            .into_iter()
+            .find(|(r, _)| *r == id)
+            .map(|(_, row)| row))
+    }
+
+    /// The row with this primary key in the overlaid view.
+    pub fn get_by_pk(
+        &self,
+        m: &Model,
+        table: TableId,
+        key: &Value,
+    ) -> Result<Option<(RowId, Row)>> {
+        let def = m.table_def(self.snapshot.catalog_version, table)?;
+        Ok(self
+            .scan(m, table)?
+            .into_iter()
+            .find(|(_, row)| def.key_of(row) == key))
+    }
+
+    /// Inserts a row, allocating a new `RowId`. A failed insert has no effect.
+    pub fn insert(&mut self, m: &mut Model, table: TableId, row: Row) -> Result<RowId> {
+        let def = m.table_def(self.snapshot.catalog_version, table)?;
+        def.check_row(&row)?;
+        if self.get_by_pk(m, table, def.key_of(&row))?.is_some() {
+            return Err(Error::DuplicateKey { table });
+        }
+        let state = m.tables.get_mut(&table).unwrap();
+        let id = RowId::new(PartitionId::ZERO, state.next_sequence);
+        state.next_sequence += 1;
+        self.writes.insert((table, id), WriteOp::Insert(row));
+        Ok(id)
+    }
+
+    /// Replaces a visible row. The primary key must not change. A failed update has no effect.
+    pub fn update(&mut self, m: &Model, table: TableId, id: RowId, row: Row) -> Result<()> {
+        let def = m.table_def(self.snapshot.catalog_version, table)?;
+        let Some(current) = self.get(m, table, id)? else {
+            return Err(Error::RowNotFound { table, row: id });
+        };
+        def.check_row(&row)?;
+        if def.key_of(&row) != def.key_of(&current) {
+            return Err(Error::PrimaryKeyChanged { table, row: id });
+        }
+        let op = match self.writes.get(&(table, id)) {
+            Some(WriteOp::Insert(_)) => WriteOp::Insert(row),
+            _ => WriteOp::Update(row),
+        };
+        self.writes.insert((table, id), op);
+        Ok(())
+    }
+
+    /// Deletes a visible row. A failed delete has no effect.
+    pub fn delete(&mut self, m: &Model, table: TableId, id: RowId) -> Result<()> {
+        if self.get(m, table, id)?.is_none() {
+            return Err(Error::RowNotFound { table, row: id });
+        }
+        if let Some(WriteOp::Insert(_)) = self.writes.get(&(table, id)) {
+            self.writes.remove(&(table, id));
+        } else {
+            self.writes.insert((table, id), WriteOp::Delete);
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn write_op(&self, table: TableId, id: RowId) -> Option<&WriteOp> {
+        self.writes.get(&(table, id))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nexdb_core::DataType;
+
+    fn kv() -> TableDefInput {
+        TableDefInput {
+            name: "kv".to_owned(),
+            columns: vec![
+                ColumnDef {
+                    name: "k".to_owned(),
+                    data_type: DataType::Int64,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "v".to_owned(),
+                    data_type: DataType::Int64,
+                    nullable: true,
+                },
+            ],
+            primary_key: ColumnId::ZERO,
+        }
+    }
+
+    fn row(k: i64, v: i64) -> Row {
+        Row::new(vec![Value::Int64(k), Value::Int64(v)])
+    }
+
+    fn setup() -> (Model, TableId) {
+        let mut m = Model::new();
+        let (t, ts) = m.create_table(kv()).unwrap();
+        assert_eq!(ts, Timestamp::new(1));
+        (m, t)
+    }
+
+    /// Commits one row with key `k` and returns its id.
+    fn seed_row(m: &mut Model, t: TableId, k: i64) -> RowId {
+        let mut tx = m.begin();
+        let id = tx.insert(m, t, row(k, 0)).unwrap();
+        m.commit(tx).unwrap();
+        id
+    }
+
+    #[test]
+    fn create_table_rules() {
+        let (mut m, t) = setup();
+        assert_eq!(t, TableId::ZERO);
+        assert_eq!(
+            m.create_table(kv()),
+            Err(Error::TableExists {
+                name: "kv".to_owned()
+            })
+        );
+        let mut bad = kv();
+        bad.name = "bad".to_owned();
+        bad.primary_key = ColumnId::new(1);
+        assert!(matches!(
+            m.create_table(bad),
+            Err(Error::InvalidSchema { .. })
+        ));
+        assert_eq!(m.visible_ts(), Timestamp::new(1));
+        m.check_invariants();
+    }
+
+    #[test]
+    fn begin_snapshot() {
+        let m = Model::new();
+        assert_eq!(m.begin().snapshot().read_ts, Timestamp::ZERO);
+        assert_eq!(m.begin().snapshot().catalog_version, CatalogVersion::ZERO);
+        let (m, _) = setup();
+        let s = m.begin().snapshot();
+        assert_eq!(
+            (s.read_ts, s.catalog_version),
+            (Timestamp::new(1), CatalogVersion::new(1))
+        );
+    }
+
+    #[test]
+    fn transition_insert_then_update_stays_insert() {
+        let (mut m, t) = setup();
+        let mut tx = m.begin();
+        let id = tx.insert(&mut m, t, row(1, 1)).unwrap();
+        tx.update(&m, t, id, row(1, 2)).unwrap();
+        assert_eq!(tx.write_op(t, id), Some(&WriteOp::Insert(row(1, 2))));
+    }
+
+    #[test]
+    fn transition_insert_then_delete_cancels() {
+        let (mut m, t) = setup();
+        let mut tx = m.begin();
+        let id = tx.insert(&mut m, t, row(1, 1)).unwrap();
+        tx.delete(&m, t, id).unwrap();
+        assert_eq!(tx.write_op(t, id), None);
+        assert_eq!(m.commit(tx), Ok(None));
+        let mut tx = m.begin();
+        assert_eq!(
+            tx.insert(&mut m, t, row(1, 1)).unwrap().sequence,
+            1,
+            "sequence stays consumed"
+        );
+    }
+
+    #[test]
+    fn transition_update_update_and_update_delete() {
+        let (mut m, t) = setup();
+        let id = seed_row(&mut m, t, 1);
+        let mut tx = m.begin();
+        tx.update(&m, t, id, row(1, 5)).unwrap();
+        tx.update(&m, t, id, row(1, 6)).unwrap();
+        assert_eq!(tx.write_op(t, id), Some(&WriteOp::Update(row(1, 6))));
+        tx.delete(&m, t, id).unwrap();
+        assert_eq!(tx.write_op(t, id), Some(&WriteOp::Delete));
+        assert_eq!(
+            tx.update(&m, t, id, row(1, 7)),
+            Err(Error::RowNotFound { table: t, row: id })
+        );
+        assert_eq!(
+            tx.delete(&m, t, id),
+            Err(Error::RowNotFound { table: t, row: id })
+        );
+        assert_eq!(
+            tx.write_op(t, id),
+            Some(&WriteOp::Delete),
+            "failed writes have no effect"
+        );
+    }
+
+    #[test]
+    fn write_validation() {
+        let (mut m, t) = setup();
+        let id = seed_row(&mut m, t, 1);
+        let mut tx = m.begin();
+        assert_eq!(
+            tx.insert(&mut m, t, row(1, 9)),
+            Err(Error::DuplicateKey { table: t })
+        );
+        assert_eq!(
+            tx.update(&m, t, id, row(2, 0)),
+            Err(Error::PrimaryKeyChanged { table: t, row: id })
+        );
+        assert!(matches!(
+            tx.insert(&mut m, t, Row::new(vec![Value::Null, Value::Null])),
+            Err(Error::NullViolation { .. })
+        ));
+        let missing = RowId::new(PartitionId::ZERO, 99);
+        assert_eq!(
+            tx.delete(&m, t, missing),
+            Err(Error::RowNotFound {
+                table: t,
+                row: missing
+            })
+        );
+        assert_eq!(m.commit(tx), Ok(None), "only failed writes: read-only");
+    }
+
+    #[test]
+    fn delete_then_reinsert_gets_new_row_id() {
+        let (mut m, t) = setup();
+        let id = seed_row(&mut m, t, 1);
+        let mut tx = m.begin();
+        tx.delete(&m, t, id).unwrap();
+        let id2 = tx.insert(&mut m, t, row(1, 2)).unwrap();
+        assert_ne!(id, id2);
+        assert_eq!(
+            tx.get_by_pk(&m, t, &Value::Int64(1)).unwrap(),
+            Some((id2, row(1, 2)))
+        );
+        assert!(m.commit(tx).unwrap().is_some());
+        m.check_invariants();
+    }
+
+    #[test]
+    fn commit_row_conflict() {
+        let (mut m, t) = setup();
+        let id = seed_row(&mut m, t, 1);
+        let mut a = m.begin();
+        let mut b = m.begin();
+        a.update(&m, t, id, row(1, 1)).unwrap();
+        b.delete(&m, t, id).unwrap();
+        assert!(m.commit(a).unwrap().is_some());
+        assert_eq!(
+            m.commit(b),
+            Err(Error::WriteConflict {
+                table: t,
+                target: ConflictTarget::Row(id)
+            })
+        );
+    }
+
+    #[test]
+    fn commit_key_conflict() {
+        let (mut m, t) = setup();
+        let mut a = m.begin();
+        let mut b = m.begin();
+        a.insert(&mut m, t, row(7, 0)).unwrap();
+        b.insert(&mut m, t, row(7, 1)).unwrap();
+        assert!(m.commit(a).unwrap().is_some());
+        assert_eq!(
+            m.commit(b),
+            Err(Error::WriteConflict {
+                table: t,
+                target: ConflictTarget::Key(Value::Int64(7))
+            })
+        );
+    }
+
+    #[test]
+    fn row_conflict_reported_before_key_conflict_and_lowest_first() {
+        let (mut m, t) = setup();
+        let r1 = seed_row(&mut m, t, 1);
+        let r2 = seed_row(&mut m, t, 2);
+        let mut a = m.begin();
+        a.update(&m, t, r2, row(2, 1)).unwrap();
+        a.update(&m, t, r1, row(1, 1)).unwrap();
+        a.insert(&mut m, t, row(9, 0)).unwrap();
+        let mut b = m.begin();
+        b.update(&m, t, r1, row(1, 2)).unwrap();
+        b.update(&m, t, r2, row(2, 2)).unwrap();
+        b.insert(&mut m, t, row(9, 1)).unwrap();
+        m.commit(a).unwrap();
+        assert_eq!(
+            m.commit(b),
+            Err(Error::WriteConflict {
+                table: t,
+                target: ConflictTarget::Row(r1)
+            })
+        );
+    }
+
+    #[test]
+    fn failed_commit_leaves_state_unchanged() {
+        let (mut m, t) = setup();
+        let id = seed_row(&mut m, t, 1);
+        let mut a = m.begin();
+        let mut b = m.begin();
+        a.update(&m, t, id, row(1, 1)).unwrap();
+        b.update(&m, t, id, row(1, 2)).unwrap();
+        b.insert(&mut m, t, row(5, 5)).unwrap();
+        m.commit(a).unwrap();
+        let before = m.scan_at(t, m.visible_ts()).unwrap();
+        let ts = m.visible_ts();
+        assert!(m.commit(b).is_err());
+        assert_eq!(m.visible_ts(), ts);
+        assert_eq!(m.scan_at(t, ts).unwrap(), before);
+    }
+
+    #[test]
+    fn unknown_tables() {
+        let (mut m, t) = setup();
+        let old = m.begin();
+        let mut def = kv();
+        def.name = "later".to_owned();
+        let (t2, _) = m.create_table(def).unwrap();
+        let mut old = old;
+        assert_eq!(
+            old.table(&m, "later"),
+            Err(Error::UnknownTableName {
+                name: "later".to_owned()
+            })
+        );
+        assert_eq!(old.table(&m, "kv"), Ok(t));
+        assert_eq!(old.scan(&m, t2), Err(Error::UnknownTable { table: t2 }));
+        assert_eq!(
+            old.insert(&mut m, t2, row(1, 1)),
+            Err(Error::UnknownTable { table: t2 })
+        );
+        assert_eq!(
+            m.scan_at(t2, Timestamp::new(1)),
+            Err(Error::UnknownTable { table: t2 })
+        );
+        assert_eq!(m.scan_at(t2, m.visible_ts()), Ok(vec![]));
+    }
+}
