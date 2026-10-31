@@ -28,8 +28,8 @@ P0 covers README milestones **M1–M5** fully and a **minimal slice of M6**.
 ## 2. Design decisions for P0
 
 Each decision is recorded in full as an ADR: D*n* corresponds to
-[`docs/adr/000n-…`](adr/README.md) (D10 = ADR 0010, D11 = ADR 0011). The ADRs are
-authoritative; this section is a summary.
+[`docs/adr/000n-…`](adr/README.md) (D10 = ADR 0010, D11 = ADR 0011, D12 = ADR 0012). The ADRs are
+authoritative; this section is a short summary and the ADRs contain the exact rules.
 
 **[D1] Authoritative state = in-memory version chains + logical WAL + checkpoints.**
 Answers open questions 1 and 2 *for P0*: no on-disk B+tree or LSM yet. The row store is an
@@ -38,53 +38,67 @@ commit log plus periodic full checkpoints. This keeps P0 focused on visibility, 
 recovery semantics. The `RowRepresentation` trait stays narrow enough that a paged B+tree can
 replace it in P1.
 
-**[D2] Logical-only WAL.** One record per committed transaction:
-`CommitRecord { commit_ts, txn_id, catalog_version, mutations: Vec<RowMutation>, crc }`,
-length-prefixed, CRC32C-checked, in segment files. A torn tail record is truncated at recovery.
-No separate "commit marker": the fully written, checksummed record *is* the commit decision.
+**[D2] Logical-only WAL.** One record per committed transaction or DDL statement
+(`CommitRecord`, `CatalogRecord`), framed as `len | crc32c | payload`, in segment files.
+No separate "commit marker": the fully written, valid record *is* the commit decision.
+Recovery checks that `commit_ts` values are contiguous and truncates only a genuinely torn tail.
+Checkpoints keep original commit timestamps and the ID high-water marks.
 
 **[D3] Single commit sequencer, many readers.** Transactions run concurrently and buffer private
 write sets; `commit()` enters one serialized section that validates conflicts, assigns
 `commit_ts`, appends to WAL, fsyncs (group commit is a later optimization), applies to the row
 store, then advances `visible_ts`. Readers only see `commit_ts <= visible_ts`.
-This gives a trivially contiguous publication prefix (question 3).
+This gives a trivially contiguous publication prefix (question 3). A failed fsync returns
+`CommitOutcomeUnknown` and poisons the engine. Secondary representations attach to an
+in-memory commit stream without a gap between snapshot and subscription.
 
 **[D4] Timestamps.** Hybrid-free monotonic `u64` counter; `TxnId` is a separate counter and
-never reused as a timestamp. `Snapshot { read_ts, catalog_version }` as in the README.
+never reused as a timestamp. `RowId` sequences are never reused; high-water marks are
+checkpointed. `Snapshot { read_ts, catalog_version }` as in the README.
 
 **[D5] Conflict rule.** Snapshot isolation, first-committer-wins: abort if any key in the write
 set has a committed version with `commit_ts > txn.read_ts`. Write skew is allowed and tested
-as *expected* behavior.
+as *expected* behavior. Read-your-writes is one executor-level overlay applied on every access
+path. A PK change is delete plus insert with a new `RowId`.
 
 **[D6] Snapshot retention.** A `SnapshotRegistry` tracks pinned `read_ts` values (open
-transactions, explicit pins, index builds, checkpoints in progress). `gc_horizon = min(pinned)`.
-Version GC and compaction may only drop versions strictly shadowed below the horizon (question 6).
+transactions, explicit pins, index builds, checkpoints in progress). `gc_horizon = min(pinned)`,
+with pinning and horizon computation under one lock. GC keeps the version visible at the
+horizon plus all newer versions (question 6).
 
-**[D7] Column representation = segment at `T0` + delete vector + deltas `(T0, T]`.**
+**[D7] Column representation = segment at `T0` + deltas `(T0, T]`, merged by `RowId`.**
 A segment is built from a consistent snapshot `T0` of a partition and stores, per row, its
 `RowId`. Reads at `T >= T0` merge: segment rows, minus rows whose newer version or tombstone
 committed in `(T0, T]`, plus those newer versions. Reads at `T < T0` are **not covered** and
 fall back to the row store. Coverage = `[T0, complete_through]`, where `complete_through` is the
-contiguous applied prefix of the commit stream (question 5).
+contiguous applied prefix of the commit stream (question 5). Segments are in memory only in
+P0 and rebuilt after recovery.
 
 **[D8] Bitmap index = candidate superset + recheck.** Per distinct value a roaring bitmap of
 row ordinals (a per-partition `RowId.sequence` fits in a `RoaringTreemap`). Bitmaps are
-maintained as *superset since horizon*: insert on any version with that value, delete only
-during compaction below the GC horizon. Query = bitmap candidates, then visibility + value
-recheck against the row store or column scan. Correctness never depends on bitmap exactness;
-exactness is an optimization measured later.
+a *superset* of the rows whose visible version has that value at any covered snapshot.
+Coverage has a lower bound `max(build_ts, last_prune_horizon)`, so `READY` alone does not allow
+use. Query = bitmap candidates, then visibility + value recheck against the row store or column
+scan. False positives cost only performance; exactness is an optimization measured later.
 
 **[D9] Own lightweight batch type, Arrow later.** `Batch { row_ids, columns: Vec<ColumnVec> }`
 with typed vectors and validity bitmaps. Keeps dependencies small; an Arrow conversion layer
 and a DataFusion evaluation are P1 items (question 9).
 
 **[D10] Data types:** `Int64`, `Float64`, `Bool`, `Text`, `Json` (stored as validated text +
-parsed on demand), all nullable.
+parsed on demand), all nullable. Floats are canonicalized (`-0.0`, NaN), `SUM(Int64)` errors on
+overflow, and float aggregates are compared with a tolerance.
 
 **[D11] Deterministic I/O seam.** All file access goes through a `Vfs` trait with a real
 implementation and a simulated one that can lose unsynced data, tear writes and fail fsync.
-Concurrency in the simulation runs on a seeded scheduler so every failure is reproducible
-from a seed.
+Directory entries are durable only after a directory fsync. All concurrency in simulation
+tests, including transaction drivers, runs on a seeded scheduler so every failure is
+reproducible from a seed.
+
+**[D12] Catalog, DDL and manifest.** DDL is a WAL record through the commit section. A single
+checkpointer writes versioned `MANIFEST-<n>` files and deletes unreferenced files at recovery.
+Column projections and indexes keep only their definitions durable and are rebuilt after
+recovery.
 
 ## 3. Workspace layout (start small)
 
@@ -130,25 +144,28 @@ allowed, read-your-writes, aborted writes invisible).
 ### Phase 1 — M1: logical log and recovery (≈2 weeks)
 
 - `Vfs` trait + `StdVfs` + `SimVfs` (unsynced-data loss, torn writes, fsync errors).
-- WAL segment writer/reader, `CommitRecord` codec with version byte and CRC32C.
-- Checkpoint: serialize the full latest-committed state at a `checkpoint_ts`, plus a small
-  manifest written via write-temp + fsync + rename + dir fsync.
+- WAL segment writer/reader, `CommitRecord` and `CatalogRecord` codecs with format version
+  and CRC32C (ADR 0002).
+- Catalog and DDL records, versioned manifests, orphan cleanup (ADR 0012).
+- Checkpoint: the full latest-committed state at a `checkpoint_ts` with original commit
+  timestamps, the catalog and the ID high-water marks.
 - Recovery: load newest valid manifest → checkpoint → replay WAL records with
-  `commit_ts > checkpoint_ts` → truncate torn tail → set `visible_ts`.
-- `RowId` allocation persisted (next sequence per partition derived from replay).
+  `commit_ts > checkpoint_ts`, checking contiguity → truncate torn tail → set `visible_ts`.
 
-*Exit:* property test — for random histories and a crash at any I/O step, recovered state equals
-the model state at the last commit whose fsync returned success, and never contains a commit
-that was not acknowledged *and* whose record is incomplete. Replay is idempotent (recovering
-twice is a no-op).
+*Exit:* property test — for random histories and a crash at any I/O step, the recovered state
+equals the model state after commit `k` for some `k` with `last_acknowledged <= k <=
+last_written`. Commits that returned `CommitOutcomeUnknown` may be present or absent.
+`RowId` and `TxnId` are never reused across restarts. Replay is idempotent (recovering twice
+is a no-op).
 
 ### Phase 2 — M2: MVCC transactions (≈2 weeks)
 
 - `Txn` with private write set and read-your-writes overlay.
 - Commit sequencer per [D3]; abort path; `visible_ts` publication.
 - `SnapshotRegistry` and version GC per [D6].
-- Concurrency tests: N threads with random histories; record the actual commit order and
-  replay the same order through the model.
+- Concurrency tests on the deterministic executor: record for each transaction its
+  `read_ts`, reads and results, write set, outcome and `commit_ts`. The model recomputes the
+  expected outcome of every commit and the expected result of every read (ADR 0005).
 
 *Exit:* differential test (engine vs model) over ≥10k random concurrent histories; atomic
 publication check (a reader never observes a partial transaction); GC never removes a version
@@ -162,7 +179,8 @@ visible to a pinned snapshot.
   lookups and uniqueness checks at commit.
 
 *Exit:* point lookups and ordered range scans match the model for arbitrary historical snapshots
-above the GC horizon; duplicate PK insert is a conflict.
+above the GC horizon; PK rules of ADR 0005 hold (`DuplicateKey` for a visible key,
+`WriteConflict` for a concurrently committed one).
 
 ### Phase 4 — M4: column representation (≈3 weeks, largest risk)
 
@@ -173,8 +191,8 @@ above the GC horizon; duplicate PK insert is a conflict.
 - Snapshot-correct merge-on-read per [D7]; uncovered snapshots report "not covered".
 - Background compaction: build a new segment at `T0' > T0`, catch up, swap atomically in the
   representation catalog, release the old segment only after no reader references it.
-- Persist segments + their `T0` in the manifest so recovery does not have to rebuild them
-  (or, acceptable for P0: rebuild after recovery and mark not-ready until done).
+- Segments are in memory only. After recovery, projections are rebuilt and report
+  "not covered" until done (ADR 0012).
 
 *Exit:* differential tests — column scan == row scan == model for every snapshot in coverage,
 including during and across compaction; deliberately lagging delta application never yields
@@ -183,15 +201,16 @@ stale results (it yields "not covered" instead).
 ### Phase 5 — M5: index framework + bitmap/facet index (≈2 weeks)
 
 - Representation catalog with lifecycle `REGISTERED → BUILDING → CATCHING_UP → READY`
-  (and `FAILED`, `DROPPED`), persisted in the manifest.
+  (and `FAILED`, `DROPPED`). Definitions are durable in the catalog; state is in memory and
+  restarts at `REGISTERED` after recovery (ADR 0012).
 - Generic builder: pin snapshot, backfill, consume commits after it, publish when
   `complete_through >= visible_ts` at a publication point.
 - Bitmap index per [D8]; facet counts (`value → count`) computed via recheck.
-- Interrupted build (crash in any state) resumes or restarts deterministically.
+- Interrupted build (crash in any state) restarts deterministically.
 
 *Exit:* index-assisted filter/facet results == model for all covered snapshots; a crash
 injected in every lifecycle state recovers to a valid state; the index is never used by a query
-before `READY`.
+before `READY` or outside its coverage interval.
 
 ### Phase 6 — M6 slice: query core (≈2 weeks)
 
@@ -200,18 +219,22 @@ before `READY`.
 - Operators over `Batch`: scan (row | column | index-assisted), filter, project, hash
   aggregate (count/sum/min/max/avg), limit, order-by on small results.
 - Access-path selection: simple rules first (coverage → index if selective → column for wide
-  scans → row for point lookups), with a `force_access_path` override used by tests.
+  scans → row for point lookups), with a `force_access_path` override used by tests. A forced
+path that is not covered fails with `NotCovered` instead of falling back, and tests report how
+often that happens.
 - `EXPLAIN`-style plan printing.
 
-*Exit:* every query in the differential suite returns identical results under every forced access
-path at the same snapshot.
+*Exit:* every query in the differential suite returns identical results (float aggregates
+within tolerance, ADR 0010) under every covered forced access path at the same snapshot,
+inside read-only and read-write transactions.
 
 ### Phase 7 — First end-to-end experiment (≈2 weeks)
 
-- Generator: ≥1M rows with `id`, `category` (Zipf-distributed), `value`, `payload` (JSON).
+- Generator: ≥1M rows with `id`, `category` (Zipf-distributed), `value` (`Int64`), `payload`
+  (JSON), loaded in batched commits through the normal commit path.
 - Workload driver: concurrent random updates/deletes/inserts, historical snapshot reads,
   aggregates, facet filters, background compaction and index rebuilds.
-- Oracle: the model runs in lock-step on the recorded commit order; every query result is
+- Oracle: the model checks the recorded transaction history (ADR 0005); every query result is
   compared at its snapshot.
 - Crash loop: run under `SimVfs`, crash at random points, recover, continue, compare.
 - Measurements (not claims): write amplification, delta backlog, snapshot pin duration,
@@ -261,7 +284,7 @@ Every failing random test must print its seed and be reproducible with
 Each phase follows the cycle in [development-process.md](development-process.md):
 design spec + ADRs → agent implementation per work item → review → phase close.
 
-1. ~~Convert D1–D11 into ADRs with status `Proposed` (`docs/adr/`).~~ Done: ADR 0001–0011.
+1. ~~Convert D1–D11 into ADRs with status `Proposed` (`docs/adr/`).~~ Done: ADR 0001–0011, plus ADR 0012 from the first agent review.
 2. Phase 0 design: write `docs/specs/phase-0-foundations.md`, resolve its open questions, and
    accept the ADRs it relies on.
 3. Phase 0 implementation: workspace skeleton, `CLAUDE.md`, CI and the reference model.

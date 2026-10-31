@@ -17,7 +17,7 @@ Specs say *what we are building now*. ADRs say *why we chose it* and outlive the
 decision would be painful to reverse, or someone could reasonably ask "why did we do it this
 way?" in six months, it gets an ADR. Local implementation choices stay in the spec or the code.
 
-The P0 design decisions D1–D11 in the prototype plan are recorded as ADR 0001–0011 (status
+The P0 design decisions D1–D12 in the prototype plan are recorded as ADR 0001–0012 (status
 `Proposed`). Each one is accepted in the design step of the phase that first depends on it.
 
 ## Review rounds
@@ -31,7 +31,8 @@ Everything that goes to human review (a spec, ADRs, or a work item's code) first
    and ADRs, it is a review agent asked to find gaps, contradictions with ADRs or invariants,
    ambiguities an implementer would have to guess at, and untestable exit criteria.
 2. The author agent addresses every finding: it fixes the finding, or records why it does not
-   (in the spec's `Review log`, or in the ADR's `Consequences` for ADR-level points).
+   (in the spec's `Review log`, or for ADRs reviewed on their own in
+   `docs/adr/reviews/`).
 3. Only then is the artifact handed to the human reviewer, with a short summary of what the
    agent round found and changed.
 
