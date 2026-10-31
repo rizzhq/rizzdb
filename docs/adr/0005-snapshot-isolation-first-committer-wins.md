@@ -2,26 +2,55 @@
 
 - **Status:** Proposed
 - **Date:** 2026-10-31
-- **Phase / spec:** phase-0 (reference model), phase-2 (engine)
-- **Related:** ADR 0003, README open question 7
+- **Phase / spec:** phase-0 (reference model), phase-2 (engine), phase-6 (overlay in the executor)
+- **Related:** ADR 0003, ADR 0006, ADR 0007, ADR 0008, README open question 7
 
 ## Context
 
 The README names snapshot isolation as the initial target and serializable as a later
 milestone. The reference model and the engine must implement exactly the same rule, so it
-must be precise.
+must be precise. That includes primary keys and how a transaction sees its own writes on
+every access path.
 
 ## Decision
 
-- Each transaction reads from `Snapshot.read_ts` taken at `begin`, plus its own uncommitted
-  writes (read-your-writes).
+### Visibility and conflicts
+
+- Each transaction reads from `Snapshot.read_ts`, pinned at `begin` (ADR 0006), plus its own
+  uncommitted writes (read-your-writes).
 - At commit, the transaction **aborts with `WriteConflict`** if any `RowId` in its write set has
-  a committed version with `commit_ts > read_ts`. Primary-key uniqueness is validated the
-  same way on the PK → `RowId` map.
+  a committed version with `commit_ts > read_ts`.
 - Read-only transactions never abort and do not enter the commit section.
 - Write skew is **allowed** and covered by tests that assert it can happen, so a later change
   to serializable is visible as a deliberate semantic change.
 - Aborts are final. The engine does not retry automatically. Callers retry.
+
+### Primary keys
+
+- The PK map `key -> RowId` is versioned like row data.
+- An insert whose key is visible at `read_ts` (or present in the transaction's own write set)
+  fails immediately with `DuplicateKey`.
+- An insert whose key was committed by another transaction after `read_ts` fails at commit
+  with `WriteConflict` (two concurrent inserts of the same key: the first committer wins).
+- Changing a row's primary key is a delete plus an insert with a **new `RowId`**.
+- Delete followed by re-insert of the same key in one transaction produces a new `RowId`
+  as well.
+
+### Read-your-writes on every access path
+
+- Representations (row store, column projection, bitmap index) contain only committed data.
+- The executor applies one **write-set overlay** on top of any access path: rows whose
+  `RowId` is in the transaction's write set are removed from the access path's output, and
+  the write set's current versions (excluding deletes) are evaluated against the predicate
+  and added.
+- The overlay is the same code for all access paths, so forced-path differential tests also
+  hold inside read-write transactions.
+
+### Testability
+
+- Concurrent tests record for each transaction its `read_ts`, reads and results, write set,
+  outcome (commit, abort reason) and `commit_ts`. The reference model recomputes the expected
+  outcome of every commit and the expected result of every read from that record.
 
 ## Alternatives considered
 
@@ -30,9 +59,11 @@ must be precise.
 - **Serializable (SSI):** requires read-set and predicate tracking. Deferred.
 - **Read committed:** easy to add later as a per-statement snapshot. Not needed for the
   experiment.
+- **Reusing the `RowId` on delete plus re-insert:** saves IDs, but makes "same row" ambiguous
+  for conflict detection and secondary representations.
 
 ## Consequences
 
-- Validation needs only the write set and the newest committed timestamp per row.
+- Validation needs only the write set and the newest committed timestamp per row and per key.
 - Long transactions with many writes have a higher abort rate under contention, which is
   measured in Phase 7.

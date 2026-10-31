@@ -22,3 +22,10 @@ never rewritten. To change a decision, write a new ADR and mark the old one as s
 | [0009](0009-own-batch-type-arrow-later.md) | Own lightweight batch type; Arrow and DataFusion later | Proposed |
 | [0010](0010-p0-data-types.md) | Data types for P0 | Proposed |
 | [0011](0011-deterministic-io-and-simulation.md) | Deterministic I/O seam and simulation testing | Proposed |
+| [0012](0012-catalog-ddl-and-manifest.md) | Catalog durability, DDL and the manifest | Proposed |
+
+## Reviews
+
+Review logs for ADRs that are not covered by a phase spec live in [`reviews/`](reviews/):
+
+- [2026-10-31: agent review of ADR 0001–0011](reviews/2026-10-31-agent-review-0001-0011.md)

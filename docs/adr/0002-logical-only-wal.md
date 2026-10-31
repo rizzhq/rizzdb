@@ -3,33 +3,68 @@
 - **Status:** Proposed
 - **Date:** 2026-10-31
 - **Phase / spec:** phase-1
-- **Related:** ADR 0001, ADR 0003, ADR 0011, README invariants 2 and 3, README open question 2
+- **Related:** ADR 0001, ADR 0003, ADR 0004, ADR 0011, ADR 0012, README invariants 2 and 3, README open question 2
 
 ## Context
 
 The README asks whether to log only logical commits or to combine them with physical
 page/manifest logging. With an in-memory authoritative store (ADR 0001) there are no pages
 to protect, so physical logging has nothing to do in P0. We still need an exact definition
-of when a commit is durable and how a torn write is detected.
+of when a commit is durable, how a torn write is detected, and what a checkpoint contains.
 
 ## Decision
 
-- The WAL contains **one record per committed transaction**:
-  `CommitRecord { format_version, commit_ts, txn_id, catalog_version, mutations: Vec<RowMutation> }`,
-  framed as `len: u32 | crc32c: u32 | payload`.
+### Records
+
+- The WAL contains **one record per committed transaction or DDL statement**, each with a
+  unique, dense `commit_ts` (ADR 0003):
+  - `CommitRecord { format_version, commit_ts, txn_id, catalog_version, mutations: Vec<RowMutation> }`
+  - `CatalogRecord { format_version, commit_ts, catalog_version, change }` (ADR 0012).
 - WAL records are only written for transactions that passed validation. There are no
   begin, abort or prepare records.
-- **A fully written record with a valid CRC is the commit decision.** There is no separate
-  commit marker. A commit is durable once the fsync covering its record returns success.
+- Maximum encoded record size: 16 MiB. Larger commits are rejected with `TransactionTooLarge`.
+  Bulk loaders (including the Phase 7 generator) commit in batches through the normal path.
+
+### Framing
+
+- Frame: `len: u32 LE | crc32c: u32 LE | payload`, where the CRC covers `len` and `payload`.
+- A frame is **invalid** if `len == 0`, `len` exceeds the maximum, the frame extends past the
+  end of the file, the CRC does not match, or the payload does not decode.
+- **A fully written, valid record is the commit decision.** There is no separate commit
+  marker. A commit is *acknowledged* only after the fsync covering its record returns success.
+
+### Segments
+
 - WAL files are segments `wal-<first_commit_ts>.log`, rolled by size.
-- Recovery reads records in order and stops at the first record that is short or fails its
-  checksum. That tail is truncated. Any valid record after an invalid one is treated as
-  corruption (hard error), not a torn tail.
-- Checkpoints contain the full latest committed state at `checkpoint_ts`, published through a
-  manifest written with write-temp, fsync, rename, then directory fsync. WAL segments entirely
-  below the oldest retained checkpoint can be deleted.
-- Structural metadata (segment/index lifecycle, representation catalog) is recorded in the
-  manifest, not in the WAL.
+- On rollover the new file is created, then the **directory is fsynced before any record in
+  the new segment is acknowledged**.
+
+### Recovery
+
+1. Load the newest valid manifest and its checkpoint (ADR 0012).
+2. Replay records with `commit_ts > checkpoint_ts` in segment order.
+3. **Contiguity:** the first replayed record must have `commit_ts == checkpoint_ts + 1`, and
+   each next one `prev + 1`, including across segment boundaries. A gap is a hard error
+   (`WalCorrupted`).
+4. **Tail:** at the first invalid frame, scan the rest of the *last* segment. If it contains
+   only zero bytes or no further valid frame (checked at every following byte offset), the
+   tail is torn: truncate the file at the start of the invalid frame and fsync the truncation
+   before any new append. If any valid frame follows, or an invalid frame occurs in a
+   non-last segment, recovery fails with `WalCorrupted`.
+
+### Checkpoints
+
+- A checkpoint is the full latest committed state at `checkpoint_ts`:
+  - per table, every live row's latest version **with its original `commit_ts`** (deleted
+    rows are omitted),
+  - the primary-key map,
+  - the full catalog at the checkpoint's `catalog_version`,
+  - the high-water marks `next_sequence` per partition and `next_txn_id` (ADR 0004).
+- The checkpoint file is written and fsynced, and the directory fsynced, **before** a
+  manifest that references it is published (ADR 0012).
+- WAL segments whose records are all `<= checkpoint_ts` of the oldest checkpoint still
+  referenced by the manifest may be deleted. Secondary representations do not hold back WAL
+  deletion, because in P0 they are rebuilt after recovery (ADR 0012).
 
 ## Alternatives considered
 
@@ -38,11 +73,14 @@ of when a commit is durable and how a torn write is detected.
   no benefit when the whole record is checksummed.
 - **Logging every statement or intent before commit:** useful for long transactions and
   distributed 2PC, but unnecessary single-node.
+- **Treating any invalid frame as a torn tail:** silently drops valid later commits after
+  bit rot in the middle of the log.
 
 ## Consequences
 
-- Recovery is a simple prefix replay, which makes it easy to test exhaustively.
-- Large transactions produce one large record. P0 sets a maximum record size and rejects
-  commits above it.
+- Recovery is a simple prefix replay with explicit gap and corruption detection, which makes
+  it easy to test exhaustively.
+- A record that was written but whose fsync did not return success may or may not survive
+  a crash. The caller gets `CommitOutcomeUnknown` (ADR 0003), and tests accept either outcome.
 - A paged store or distributed 2PC will require new record kinds. `format_version` in each
   record allows that without breaking existing logs.

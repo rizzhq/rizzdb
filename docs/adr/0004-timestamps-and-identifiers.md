@@ -3,7 +3,7 @@
 - **Status:** Proposed
 - **Date:** 2026-10-31
 - **Phase / spec:** phase-0
-- **Related:** ADR 0003, README invariant 4, README "Logical identity and MVCC"
+- **Related:** ADR 0002, ADR 0003, README invariant 4, README "Logical identity and MVCC"
 
 ## Context
 
@@ -15,12 +15,16 @@ in Phase 0.
 ## Decision
 
 - `Timestamp(u64)`: a single-node monotonic logical counter. `0` means "before any commit".
-  Only the commit sequencer (ADR 0003) produces new commit timestamps.
+  Only the commit sequencer (ADR 0003) produces new commit timestamps, and they are dense.
 - `TxnId(u64)`: a separate monotonic counter, never used or compared as a timestamp, and
-  never reused within one database lifetime (restored from the WAL and checkpoint at recovery).
+  never reused within one database's lifetime.
 - `RowId { partition_id: u32, sequence: u64 }`: `sequence` is allocated per partition at
-  insert time and never reused, even after deletion. The next value is recovered as
-  `max(seen) + 1`.
+  insert time and **never reused, even after deletion and GC**.
+- **High-water marks:** `next_sequence` per partition and `next_txn_id` are stored in every
+  checkpoint (ADR 0002). Recovery sets each to
+  `max(checkpoint value, highest value seen in replayed WAL records + 1)`. They are never
+  derived from the live rows alone, because the row with the highest sequence may have been
+  deleted and garbage-collected.
 - `Snapshot { read_ts: Timestamp, catalog_version: u64 }`.
 - `CatalogVersion(u64)`: incremented by DDL. It is a separate concept from timestamps.
 - All IDs are newtypes. No raw `u64` crosses a crate boundary.
@@ -33,9 +37,12 @@ in Phase 0.
   for P0. A newtype makes a later change local.
 - **Using `TxnId` as the commit order:** conflates start order with commit order and breaks
   SI reasoning.
+- **Recovering counters as `max(live) + 1`:** reuses IDs after delete and GC, which violates
+  invariant 4.
 
 ## Consequences
 
 - P0 runs a single partition per table (`partition_id = 0`), but the type is ready for more.
 - Changing to HLC timestamps later changes how timestamps are produced, not the visibility
   rule.
+- Allocated but never committed sequences (aborted inserts) leave gaps. That is fine.

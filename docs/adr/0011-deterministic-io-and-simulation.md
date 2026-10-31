@@ -3,7 +3,7 @@
 - **Status:** Proposed
 - **Date:** 2026-10-31
 - **Phase / spec:** phase-1 (Vfs), phase-2 (scheduler)
-- **Related:** ADR 0002, ADR 0003, README "Correctness and testing strategy"
+- **Related:** ADR 0002, ADR 0003, ADR 0012, README "Correctness and testing strategy"
 
 ## Context
 
@@ -14,18 +14,29 @@ reproducible.
 
 ## Decision
 
-- All file I/O goes through a `Vfs` trait (open, read, write, fsync, rename, delete,
-  directory fsync, list). Production uses `StdVfs`.
-- `SimVfs` keeps files in memory and models durability: data is durable only after fsync,
-  and rename is durable only after directory fsync. On a simulated crash it keeps a random,
-  seed-determined subset of unsynced writes, including torn writes at sector granularity. It
-  can also inject `fsync` and `write` errors.
-- Background work (compaction, index build, checkpoints) runs through an `Executor` trait.
-  Tests use a seeded deterministic executor, which makes interleavings reproducible.
+### Vfs
+
+- All file I/O goes through a `Vfs` trait (open, create, read, write, truncate, fsync, rename,
+  delete, directory fsync, list). Production uses `StdVfs`.
+- `SimVfs` keeps files in memory and models durability like a conservative POSIX filesystem:
+  - file contents are durable only after fsync of that file,
+  - **create, delete and rename** of a directory entry are durable only after fsync of the
+    directory,
+  - on a simulated crash it keeps a random, seed-determined subset of non-durable changes,
+    including torn writes at 512-byte sector granularity and zero-filled tails.
+- `SimVfs` can inject `write` and `fsync` errors.
+
+### Scheduling
+
+- All concurrency in simulation tests runs on a seeded deterministic executor, through an
+  `Executor` trait:
+  - background work (compaction, index builds, checkpoints, commit-stream consumers),
+  - **the test's transaction drivers**.
+- Real OS threads are used only in `loom` tests and in separate non-deterministic stress tests.
 - All randomness in tests comes from a seed, printed on failure and overridable with
   `NEXDB_SEED`.
-- `loom` is used for the commit-section and publication core (ADR 0003), where real atomics
-  are involved.
+- `loom` is used for the commit-section, publication and snapshot-registry core (ADR 0003,
+  ADR 0006), where real atomics and locks are involved.
 
 ## Alternatives considered
 
@@ -37,5 +48,7 @@ reproducible.
 
 - Engine code must not call `std::fs` or spawn threads directly. Reviews check this, and a
   clippy `disallowed_methods` lint enforces it.
+- Engine code that blocks (locks, waiting on a queue) must be usable from the deterministic
+  executor. The Phase 2 spec defines how blocking maps onto it.
 - `SimVfs` is a meaningful amount of code. It is built minimally in Phase 1 and extended only
   when a phase needs it.

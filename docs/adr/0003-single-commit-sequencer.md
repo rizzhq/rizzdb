@@ -3,7 +3,7 @@
 - **Status:** Proposed
 - **Date:** 2026-10-31
 - **Phase / spec:** phase-2
-- **Related:** ADR 0002, ADR 0004, ADR 0005, README invariant 2, README open question 3
+- **Related:** ADR 0002, ADR 0004, ADR 0005, ADR 0006, README invariant 2, README open question 3
 
 ## Context
 
@@ -15,19 +15,42 @@ publication rule over commit throughput.
 
 ## Decision
 
+### Commit section
+
 - Transactions execute concurrently and buffer private write sets.
 - `commit()` enters a **single serialized commit section** (one mutex) that performs, in order:
-  1. conflict validation (ADR 0005),
+  1. conflict validation (ADR 0005), and preparation of everything step 4 needs (allocation,
+     encoded record), so that step 4 cannot fail,
   2. assignment of `commit_ts = last_commit_ts + 1`,
   3. WAL append and fsync (ADR 0002),
-  4. application to the row store,
-  5. `visible_ts.store(commit_ts, Release)`.
-- Readers take `read_ts = visible_ts.load(Acquire)` and see only versions with
-  `commit_ts <= read_ts`.
-- If the WAL write or fsync fails, the engine enters a **read-only poisoned state**. It does
-  not attempt to retry the commit, because whether the record is durable is unknown.
-- Secondary representations consume the commit stream after publication and track their own
-  `complete_through`.
+  4. application to the row store and the PK map,
+  5. publication: `visible_ts.store(commit_ts, Release)` and delivery of the commit to the
+     commit stream.
+- DDL goes through the same section and consumes a `commit_ts` (ADR 0012), so `commit_ts`
+  values are dense.
+- Readers obtain `read_ts` only through the `SnapshotRegistry` (ADR 0006) and see only
+  versions with `commit_ts <= read_ts`.
+
+### Failure handling
+
+- If the WAL write or fsync fails, the call returns `CommitOutcomeUnknown` and the engine
+  enters a **read-only poisoned state**. It does not retry, because whether the record is
+  durable is unknown. Only a restart (recovery) clears the state.
+- Any panic inside the commit section after step 3 has started also poisons the engine
+  (a drop guard sets the flag on unwind). Committers check the flag on entry.
+
+### Commit stream
+
+- The commit stream is an in-memory broadcast of published commits, delivered in
+  `commit_ts` order from step 5.
+- A consumer attaches with `subscribe_at_current()`. Under the commit-section lock it returns
+  `Tb = visible_ts`, a snapshot pin at `Tb` (ADR 0006) and a receiver whose first message is
+  commit `Tb + 1`. No commit can be published between choosing `Tb` and subscribing.
+- Every consumer asserts that received `commit_ts` values are dense (`prev + 1`). A gap is a
+  bug and fails the representation.
+- Each receiver has a bounded queue. A consumer that falls behind by more than the bound is
+  disconnected and its representation becomes not covered until it is rebuilt. The committer
+  never blocks on a slow consumer.
 
 ## Alternatives considered
 
@@ -37,6 +60,8 @@ publication rule over commit throughput.
   validated transactions per fsync). Deferred, not excluded.
 - **Publish before fsync (asynchronous durability):** violates "durable before visible",
   which P0 tests explicitly.
+- **Consumers re-reading the WAL:** survives restarts, but ties WAL retention to consumer
+  progress. Not needed while secondary representations are rebuilt on recovery (ADR 0012).
 
 ## Consequences
 
