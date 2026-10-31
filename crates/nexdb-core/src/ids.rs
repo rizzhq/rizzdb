@@ -1,0 +1,176 @@
+//! Identifier newtypes (ADR 0004).
+//!
+//! Every identifier is a distinct type so that, for example, a [`TxnId`] can never be compared
+//! with or used as a [`Timestamp`]. Raw integers appear only as fields inside these types.
+
+use std::fmt;
+
+macro_rules! id_newtype {
+    ($(#[$doc:meta])* $name:ident($inner:ty)) => {
+        $(#[$doc])*
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+        pub struct $name($inner);
+
+        impl $name {
+            /// The zero value.
+            pub const ZERO: Self = Self(0);
+
+            /// Creates the identifier from its raw value.
+            pub const fn new(raw: $inner) -> Self {
+                Self(raw)
+            }
+
+            /// Returns the raw value.
+            pub const fn get(self) -> $inner {
+                self.0
+            }
+        }
+
+        impl fmt::Debug for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "{}({})", stringify!($name), self.0)
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                fmt::Display::fmt(&self.0, f)
+            }
+        }
+    };
+}
+
+id_newtype! {
+    /// Logical commit timestamp. [`Timestamp::ZERO`] means "before any commit"; the first
+    /// commit has timestamp 1. Commit timestamps are dense (ADR 0003).
+    Timestamp(u64)
+}
+
+id_newtype! {
+    /// Transaction identifier. Never used or compared as a timestamp.
+    TxnId(u64)
+}
+
+id_newtype! {
+    /// Version of the catalog. [`CatalogVersion::ZERO`] is the empty catalog; each DDL
+    /// statement increments it.
+    CatalogVersion(u64)
+}
+
+id_newtype! {
+    /// Partition of a table. P0 uses only [`PartitionId::ZERO`].
+    PartitionId(u32)
+}
+
+id_newtype! {
+    /// Table identifier, assigned sequentially from 0.
+    TableId(u32)
+}
+
+id_newtype! {
+    /// Column identifier: the index of the column in its table definition.
+    ColumnId(u16)
+}
+
+impl Timestamp {
+    /// Returns the next timestamp.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the timestamp space is exhausted.
+    #[must_use]
+    pub fn next(self) -> Self {
+        Self(self.0.checked_add(1).expect("timestamp overflow"))
+    }
+}
+
+impl CatalogVersion {
+    /// Returns the next catalog version.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the version space is exhausted.
+    #[must_use]
+    pub fn next(self) -> Self {
+        Self(self.0.checked_add(1).expect("catalog version overflow"))
+    }
+}
+
+impl ColumnId {
+    /// Returns the column's index into its table's column list.
+    pub fn index(self) -> usize {
+        usize::from(self.0)
+    }
+}
+
+/// Stable logical identity of a row (README invariant 4).
+///
+/// Independent of physical location. `sequence` is allocated per `(table, partition)` at insert
+/// time, starting at 0, and a sequence that appears in any durable record is never reused.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RowId {
+    /// Partition that owns the row.
+    pub partition_id: PartitionId,
+    /// Sequence number within the `(table, partition)`.
+    pub sequence: u64,
+}
+
+impl RowId {
+    /// Creates a row identifier.
+    pub const fn new(partition_id: PartitionId, sequence: u64) -> Self {
+        Self {
+            partition_id,
+            sequence,
+        }
+    }
+}
+
+impl fmt::Debug for RowId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "RowId({}:{})", self.partition_id.get(), self.sequence)
+    }
+}
+
+/// A consistent read point: everything committed at or before `read_ts`, with the catalog as of
+/// that timestamp.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Snapshot {
+    /// Versions with `commit_ts <= read_ts` are visible.
+    pub read_ts: Timestamp,
+    /// Catalog version current at `read_ts`.
+    pub catalog_version: CatalogVersion,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timestamp_next_and_order() {
+        let t = Timestamp::ZERO;
+        assert_eq!(t.next(), Timestamp::new(1));
+        assert!(t < t.next());
+        assert_eq!(Timestamp::new(41).next().get(), 42);
+    }
+
+    #[test]
+    #[should_panic(expected = "timestamp overflow")]
+    fn timestamp_overflow_panics() {
+        let _ = Timestamp::new(u64::MAX).next();
+    }
+
+    #[test]
+    fn row_id_orders_by_partition_then_sequence() {
+        let a = RowId::new(PartitionId::ZERO, 5);
+        let b = RowId::new(PartitionId::ZERO, 6);
+        let c = RowId::new(PartitionId::new(1), 0);
+        assert!(a < b && b < c);
+        assert_eq!(format!("{a:?}"), "RowId(0:5)");
+    }
+
+    #[test]
+    fn debug_names_the_type() {
+        assert_eq!(format!("{:?}", TxnId::new(3)), "TxnId(3)");
+        assert_eq!(ColumnId::new(2).index(), 2);
+    }
+}
