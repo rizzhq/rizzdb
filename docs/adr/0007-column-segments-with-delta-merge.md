@@ -18,13 +18,16 @@ be a contiguous applied prefix. We need an exact merge rule and an exact coverag
 - A **segment** is built from a consistent snapshot `T0` of one partition. The builder
   attaches with `subscribe_at_current()` (ADR 0003), which gives `T0`, a pin at `T0` and the
   commit stream from `T0 + 1`. The segment stores the projected columns, plus a `RowId`
-  column, for every row visible at `T0`.
+  column, for every row visible at `T0`. The build pin is released when the segment is
+  complete; the delta store keeps everything needed after `T0`.
 - A **delta store** per projection consumes the commit stream and records, per `RowId`, the
   versions committed after `T0`. Its `complete_through` is the highest `ts` such that all
   commits `<= ts` have been applied.
 
 ### Reads
 
+- A reader captures `(segment, delta store, complete_through)` atomically (one `Arc` swap or
+  under the apply lock), so it never claims coverage for commits it cannot see.
 - A **scan at snapshot `T`** is allowed only if `T0 <= T <= complete_through`. The result is:
   - segment rows whose `RowId` has no delta version in `(T0, T]`,
   - plus, for each `RowId` with delta versions in `(T0, T]`, its newest such version unless
@@ -48,7 +51,11 @@ be a contiguous applied prefix. We need an exact merge rule and an exact coverag
    `new.complete_through == old.complete_through`, and swap the `(segment, delta)` pointer.
 4. Readers holding the old version keep it alive through reference counting.
 
-- Versions are dropped only according to the retention rule of ADR 0006.
+- **Delta retention:** a delta version of a row may be dropped only if a newer delta version of
+  the same row has `commit_ts <= H` (ADR 0006). The newest delta version visible at `H`,
+  tombstones included, is kept until compaction replaces the segment with one built at
+  `T0' >= ` its `commit_ts`. This prevents a deleted row from reappearing from the old segment.
+  Delta GC runs under the apply lock.
 - Snapshots in `[T0, T0')` are no longer covered after the swap. In P0 they fall back to the
   row store.
 

@@ -22,17 +22,21 @@ by recheck. So the superset rule and the coverage rule must be precise.
 - Bits are added when a version with value `v` is applied (backfill or commit stream).
 - **Pruning** at horizon `H` (ADR 0006): a row's bit for `v` may be removed only if none of the
   row's *retained versions* at `H` (the version visible at `H` plus all newer versions) has
-  value `v`.
+  value `v`. Pruning runs under the index's apply lock, so a concurrently applied commit
+  cannot set a bit that pruning then clears.
 
 ### Coverage
 
 - The index is built through `subscribe_at_current()` (ADR 0003): backfill at `Tb`, then the
   commit stream from `Tb + 1`.
-- Coverage is `[lower, complete_through]` with `lower = max(Tb, H_last_prune)`, where
-  `H_last_prune` is the horizon used by the last pruning pass.
+- The backfill pin at `Tb` is released when backfill completes.
+- Coverage is `[Tb, complete_through]`. Pruning never needs to raise the lower bound: every
+  query holds a pin, so any prune horizon is `<= T` for every admitted query. Implementations
+  assert `T >= H_last_prune` in debug builds.
+- A reader captures `(bitmaps, complete_through)` atomically, as in ADR 0007.
 - A query at `T` may use the index only if the index is `READY` **and** `T` is in coverage.
   `READY` alone is not sufficient. Otherwise the planner falls back, or a forced access path
-  fails with `NotCovered`.
+  fails with `NotCovered` (or first waits, see `wait_for_coverage` below).
 
 ### Queries
 
@@ -45,6 +49,14 @@ by recheck. So the superset rule and the coverage rule must be precise.
 
 - `REGISTERED → BUILDING → CATCHING_UP → READY`, plus `FAILED` and `DROPPED`.
 - `CATCHING_UP → READY` happens when `complete_through >= visible_ts` observed at that moment.
+- `BUILDING | CATCHING_UP | READY → REGISTERED` when the consumer is disconnected (ADR 0003)
+  or on an explicit `rebuild_index`. The index is then rebuilt in place, and queries fall back
+  meanwhile. A build that fails with an error goes to `FAILED`.
+- Any state `→ DROPPED` when a `drop_index` record arrives on the commit stream.
+- Column projections (ADR 0007) use the same lifecycle.
+- `wait_for_coverage(T, timeout)` blocks until `complete_through >= T` or the timeout passes.
+  Forced-path tests use it so that column and index paths are actually exercised at fresh
+  snapshots.
 - The index **definition** is durable in the catalog (ADR 0012). Bitmaps and lifecycle state
   are in memory only. After recovery every index restarts at `REGISTERED` and is rebuilt.
 

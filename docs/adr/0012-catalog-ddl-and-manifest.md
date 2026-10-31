@@ -17,20 +17,29 @@ missing from the original set and came up in the first agent review.
 
 ### DDL
 
-- DDL (`create_table`, `create_index`, `drop_index`, …) is written to the WAL as a
+- P0 supports exactly `create_table`, `create_index`, `drop_index` and `rebuild_index`.
+  There is no `alter_table` or `drop_table` in P0, so a DDL statement never invalidates an open
+  transaction's write set.
+- DDL is written to the WAL as a
   `CatalogRecord` (ADR 0002) through the commit section (ADR 0003). It consumes a `commit_ts`
   and increments `catalog_version`.
 - DDL is auto-commit in P0: it cannot be mixed with row mutations in one transaction.
 - A DDL statement is durable and visible under the same rules as a row commit.
-- Recovery fails with `WalCorrupted` if a `CommitRecord` references a `catalog_version` that
-  no earlier `CatalogRecord` or the checkpoint defines.
+- A transaction binds tables against its snapshot's catalog. A table created after its
+  snapshot is not visible to it.
+- A `CommitRecord` carries the catalog version current at its `commit_ts` (ADR 0002). Recovery
+  fails with `WalCorrupted` if that version is not the one produced by the checkpoint and the
+  `CatalogRecord`s replayed before it.
 - The catalog holds **definitions** only: tables, columns, primary keys, projections, indexes.
   It holds no representation contents or lifecycle state.
 
 ### Manifest
 
-- The manifest names the current durable state: the checkpoint file and its
-  `checkpoint_ts`, and the list of live WAL segments.
+- The manifest names exactly one checkpoint: its file name, `checkpoint_ts`, length and
+  CRC32C. It does not list WAL segments (ADR 0002).
+- **Bootstrap:** creating a database durably writes `MANIFEST-1` with an empty checkpoint at
+  `checkpoint_ts = 0` before any write is accepted. A directory with WAL files or checkpoints
+  but no valid manifest is an error, not an empty database.
 - Manifests are written as new files `MANIFEST-<n>` with a strictly increasing `n`, each
   fsynced, then the directory fsynced. Recovery uses the highest `n` whose file is valid
   (checksummed).
@@ -40,8 +49,15 @@ missing from the original set and came up in the first agent review.
   1. write and fsync the checkpoint file and fsync the directory,
   2. write the new manifest,
   3. only then delete older manifests, checkpoints and WAL segments.
-- **Orphan cleanup:** at recovery, files in the database directory that the chosen manifest
-  does not reference (temporary files, half-written checkpoints, old segments) are deleted.
+- **Orphan cleanup** at recovery deletes only:
+  - temporary files,
+  - checkpoint and manifest files **older** than the chosen manifest,
+  - WAL segments whose records are all `<= checkpoint_ts` (ADR 0002).
+- If the newest manifest is invalid (for example torn by a crash during step 2), recovery uses
+  the highest valid one. This is safe, because step 3 deletes nothing before the new manifest
+  is durable. Files **newer** than the chosen manifest (the invalid manifest and the checkpoint
+  it would have named) are never deleted automatically; recovery logs them and leaves them in
+  place for inspection.
 
 ### Secondary representations after recovery
 

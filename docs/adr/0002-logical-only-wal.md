@@ -20,6 +20,11 @@ of when a commit is durable, how a torn write is detected, and what a checkpoint
   unique, dense `commit_ts` (ADR 0003):
   - `CommitRecord { format_version, commit_ts, txn_id, catalog_version, mutations: Vec<RowMutation> }`
   - `CatalogRecord { format_version, commit_ts, catalog_version, change }` (ADR 0012).
+- `catalog_version` in a record is the catalog version **current at its `commit_ts`**, not the
+  transaction's snapshot version.
+- `RowMutation` carries the **full after-image** of the row for insert and update (all
+  columns), and only the `RowId` for delete (tombstone). Column diffs are a later
+  optimization.
 - WAL records are only written for transactions that passed validation. There are no
   begin, abort or prepare records.
 - Maximum encoded record size: 16 MiB. Larger commits are rejected with `TransactionTooLarge`.
@@ -35,13 +40,15 @@ of when a commit is durable, how a torn write is detected, and what a checkpoint
 
 ### Segments
 
-- WAL files are segments `wal-<first_commit_ts>.log`, rolled by size.
+- WAL files are segments `wal-<first_commit_ts>.log`, rolled by size. Segments are **not**
+  listed in the manifest. Recovery finds them by listing `wal-*.log` in the directory.
 - On rollover the new file is created, then the **directory is fsynced before any record in
   the new segment is acknowledged**.
 
 ### Recovery
 
-1. Load the newest valid manifest and its checkpoint (ADR 0012).
+1. Load the newest valid manifest and its checkpoint, verifying the checkpoint's length and
+   CRC recorded in the manifest (ADR 0012).
 2. Replay records with `commit_ts > checkpoint_ts` in segment order.
 3. **Contiguity:** the first replayed record must have `commit_ts == checkpoint_ts + 1`, and
    each next one `prev + 1`, including across segment boundaries. A gap is a hard error
@@ -54,6 +61,10 @@ of when a commit is durable, how a torn write is detected, and what a checkpoint
 
 ### Checkpoints
 
+- The checkpointer takes, **in one step under the commit-section lock** (ADR 0003),
+  `checkpoint_ts = visible_ts`, a pin at it, a copy of the catalog at that point, and the
+  values of `next_sequence` and `next_txn_id`. Row versions are then read through the pin
+  outside the lock. This ties every part of the checkpoint to the same `checkpoint_ts`.
 - A checkpoint is the full latest committed state at `checkpoint_ts`:
   - per table, every live row's latest version **with its original `commit_ts`** (deleted
     rows are omitted),
@@ -62,9 +73,10 @@ of when a commit is durable, how a torn write is detected, and what a checkpoint
   - the high-water marks `next_sequence` per partition and `next_txn_id` (ADR 0004).
 - The checkpoint file is written and fsynced, and the directory fsynced, **before** a
   manifest that references it is published (ADR 0012).
-- WAL segments whose records are all `<= checkpoint_ts` of the oldest checkpoint still
-  referenced by the manifest may be deleted. Secondary representations do not hold back WAL
-  deletion, because in P0 they are rebuilt after recovery (ADR 0012).
+- The manifest references exactly one checkpoint. A WAL segment may be deleted only if all of
+  its records are `<= checkpoint_ts` of that checkpoint, which is the case when the next
+  segment's `first_commit_ts <= checkpoint_ts + 1`. Secondary representations do not hold back
+  WAL deletion, because in P0 they are rebuilt after recovery (ADR 0012).
 
 ## Alternatives considered
 

@@ -17,15 +17,21 @@ in Phase 0.
 - `Timestamp(u64)`: a single-node monotonic logical counter. `0` means "before any commit".
   Only the commit sequencer (ADR 0003) produces new commit timestamps, and they are dense.
 - `TxnId(u64)`: a separate monotonic counter, never used or compared as a timestamp, and
-  never reused within one database's lifetime.
+  never reused by any durable record.
 - `RowId { partition_id: u32, sequence: u64 }`: `sequence` is allocated per partition at
-  insert time and **never reused, even after deletion and GC**.
+  insert time. A sequence that appears in any durable record (WAL or checkpoint) is **never
+  reused, even after deletion and GC**. Values allocated by transactions that never committed
+  durably (aborts, crashes) may be handed out again after a restart. That is safe, because
+  nothing durable refers to them.
 - **High-water marks:** `next_sequence` per partition and `next_txn_id` are stored in every
-  checkpoint (ADR 0002). Recovery sets each to
-  `max(checkpoint value, highest value seen in replayed WAL records + 1)`. They are never
-  derived from the live rows alone, because the row with the highest sequence may have been
-  deleted and garbage-collected.
-- `Snapshot { read_ts: Timestamp, catalog_version: u64 }`.
+  checkpoint, captured together with `checkpoint_ts` under the commit-section lock (ADR 0002).
+  Recovery sets each to the maximum of the checkpoint value, the highest value seen in replayed
+  WAL records + 1, and (as a defensive check) the highest live sequence + 1. The live rows alone
+  are not enough, because the row with the highest sequence may have been deleted and
+  garbage-collected.
+- `Snapshot { read_ts: Timestamp, catalog_version: u64 }`. Because DDL consumes a
+  `commit_ts` (ADR 0012), `catalog_version` is determined by `read_ts`. Both are captured
+  together when the snapshot is pinned (ADR 0006).
 - `CatalogVersion(u64)`: incremented by DDL. It is a separate concept from timestamps.
 - All IDs are newtypes. No raw `u64` crosses a crate boundary.
 - Representation-local positions (segment ordinal, bitmap bit) are separate types that map
