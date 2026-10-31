@@ -1,16 +1,23 @@
 #!/usr/bin/env bash
-# Succeeds only if clippy rejects the fixture with `disallowed_methods`, proving that the
-# ADR 0011 lint configuration in clippy.toml is active.
+# Succeeds only if clippy flags every disallowed method in clippy.toml on the fixture, proving
+# that the ADR 0011 lint configuration is active and has no unresolvable paths.
 set -uo pipefail
 
-cd "$(dirname "$0")/../tests/fixtures/disallowed"
-if output=$(cargo clippy --quiet -- -D warnings 2>&1); then
-  echo "check-disallowed: clippy accepted the fixture; clippy.toml is not applied" >&2
+root="$(cd "$(dirname "$0")/.." && pwd)"
+expected=$(grep -c 'path = ' "$root/clippy.toml")
+cd "$root/tests/fixtures/disallowed"
+output=$(cargo clippy --quiet -- -D warnings 2>&1)
+status=$?
+
+if grep -q "does not refer to a reachable function" <<<"$output"; then
+  echo "check-disallowed: clippy.toml lists a path that does not exist:" >&2
+  grep "does not refer to a reachable function" <<<"$output" >&2
   exit 1
 fi
-if ! grep -q "disallowed_methods" <<<"$output"; then
-  echo "check-disallowed: clippy failed for another reason:" >&2
+flagged=$(grep -c "use of a disallowed method" <<<"$output")
+if [ "$status" -eq 0 ] || [ "$flagged" -ne "$expected" ]; then
+  echo "check-disallowed: expected $expected disallowed-method errors, got $flagged (clippy exit $status)" >&2
   echo "$output" >&2
   exit 1
 fi
-echo "check-disallowed: ok"
+echo "check-disallowed: ok ($flagged/$expected methods flagged)"
