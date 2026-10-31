@@ -1,0 +1,8 @@
+# Not part of the workspace: scripts/check-disallowed.sh expects clippy to reject this crate.
+[package]
+name = "disallowed-fixture"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]

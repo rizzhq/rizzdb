@@ -7,3 +7,20 @@
 - Phase specs: `docs/specs/` — template in [docs/templates/phase-spec.md](docs/templates/phase-spec.md)
 - Reference databases: [docs/references.md](docs/references.md), sources in `refs/` (`./scripts/fetch-refs.sh`)
 - Commit and push directly to `main`. Docs are in English.
+
+## Commands
+
+Setup (once): `cargo install cargo-nextest --locked`. The toolchain is pinned in `rust-toolchain.toml`.
+
+Before every push (definition of done):
+
+```bash
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+scripts/check-disallowed.sh
+cargo nextest run --workspace
+cargo test --doc --workspace
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+```
+
+Reproduce a randomized failure: `NEXDB_SEED=<seed> cargo nextest run <test>`.
