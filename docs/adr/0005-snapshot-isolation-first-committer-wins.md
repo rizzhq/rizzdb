@@ -31,8 +31,9 @@ every access path.
 - An insert whose key is visible in the transaction's **overlaid view** (the committed state at
   `read_ts` plus its own write set) fails immediately with `DuplicateKey`. A key the
   transaction itself deleted is not visible, so it can be inserted again.
-- An insert whose key was committed by another transaction after `read_ts` fails at commit
-  with `WriteConflict` (two concurrent inserts of the same key: the first committer wins).
+- An insert fails at commit with `WriteConflict` if any row holding that key has a version
+  committed after `read_ts` (insert, update or delete). Two concurrent inserts of the same key:
+  the first committer wins.
 - Storage-level `update` never changes a primary key; it fails with `PrimaryKeyChanged`.
   Changing a key is a delete plus an insert performed by the caller (later the SQL layer),
   which gives a **new `RowId`**.
