@@ -9,6 +9,9 @@
   - ADR 0003: `commit_ts` is assigned at commit as `last_commit_ts + 1`; timestamps are dense;
     DDL consumes a `commit_ts`.
   - ADR 0006: a transaction's `read_ts` is the `visible_ts` at `begin`.
+  - ADR 0004: a `RowId` sequence is allocated at insert time, before the commit section, and is
+    consumed even if the transaction aborts. (ADR 0003's commit step 1 prepares buffers and
+    the encoded record; it does not allocate `RowId`s.)
   - ADR 0011: randomized tests take their seed from `NEXDB_SEED`; engine code must not use
     `std::fs` or spawn threads (enforced by clippy).
   - ADR 0012: DDL is auto-commit; P0 has no `alter_table` or `drop_table`; a transaction binds
@@ -65,7 +68,7 @@ crate; history generator and executor; anomaly catalogue; value property tests.
 ```text
 nexdb/
 ├── Cargo.toml              # [workspace], members, [workspace.lints], [workspace.dependencies]
-├── rust-toolchain.toml     # pinned toolchain (Q1)
+├── rust-toolchain.toml     # channel = "1.99.1", components = ["rustfmt", "clippy"]
 ├── clippy.toml             # disallowed-methods (ADR 0011)
 ├── .github/workflows/ci.yml
 ├── scripts/check-disallowed.sh
@@ -79,7 +82,8 @@ nexdb/
 Only the crates Phase 0 needs are created. The other crates from the plan are added by the
 phase that first needs them.
 
-- Edition 2024. `publish = false` on every crate (no license chosen yet).
+- Edition 2024, `workspace.resolver = "3"`. `publish = false` on every crate (no license
+  chosen yet).
 - Workspace lints: `unsafe_code = "forbid"`, `missing_docs = "warn"`, `clippy::all = "deny"`,
   `clippy::dbg_macro`, `clippy::todo`, `clippy::unwrap_used` (all deny).
   `clippy.toml` sets `allow-unwrap-in-tests = true`. `nexdb-model` is test infrastructure
@@ -91,17 +95,20 @@ phase that first needs them.
   `std::fs::remove_file`, `std::fs::remove_dir_all`, `std::fs::create_dir`,
   `std::fs::create_dir_all`, `std::fs::read_dir`, `std::fs::metadata`, `std::fs::copy`,
   `std::thread::spawn`, `std::thread::Builder::spawn`, `std::thread::scope`.
-- `scripts/check-disallowed.sh` runs clippy on `tests/fixtures/disallowed/` (which uses
-  `std::fs::read_to_string` and `std::thread::spawn` and points at the workspace
-  `clippy.toml`) and succeeds only if clippy **fails** with `disallowed_methods`. CI runs it,
-  so the lint setup keeps being checked.
+- `scripts/check-disallowed.sh` runs `cargo clippy -- -D warnings` on
+  `tests/fixtures/disallowed/` and succeeds only if clippy **fails** and its output mentions
+  `disallowed_methods`. The fixture uses `std::fs::read_to_string` and `std::thread::spawn`.
+  Its manifest has an empty `[workspace]` table so it is not part of the main workspace, and
+  clippy picks up the root `clippy.toml` from the parent directory. Its `target/` and
+  `Cargo.lock` are gitignored. CI runs the script, so the lint setup keeps being checked.
 - Dependencies (workspace-level, versions locked in `Cargo.lock`): `thiserror`, `serde_json`
   (default features; see `Json`), `rand`, `rand_chacha`, `proptest` (dev).
 - Tooling: `cargo-nextest`. Installed locally with `cargo install cargo-nextest --locked`,
   in CI with `taiki-e/install-action`. `AGENTS.md` lists both.
-- CI (GitHub Actions, Q3), on push to `main`: `cargo fmt --check`,
+- CI (GitHub Actions), on push to `main`: `cargo fmt --check`,
   `cargo clippy --workspace --all-targets -- -D warnings`, `scripts/check-disallowed.sh`,
-  `cargo nextest run --workspace`, `cargo doc --workspace --no-deps` with
+  `cargo nextest run --workspace`, `cargo test --doc --workspace` (nextest skips doctests),
+  `cargo doc --workspace --no-deps` with
   `RUSTDOCFLAGS=-D warnings`. Cache with `Swatinem/rust-cache`.
 
 ### Types and interfaces (`nexdb-core`)
@@ -135,7 +142,7 @@ pub struct TableDef {
     pub id: TableId,
     pub name: String,
     pub columns: Vec<ColumnDef>,
-    pub primary_key: ColumnId,      // single column (Q2)
+    pub primary_key: ColumnId,      // single column
 }
 ```
 
@@ -176,7 +183,8 @@ impl Json { pub fn parse(s: &str) -> Result<Json, Error>; pub fn as_str(&self) -
     because P0 has no implicit casts. `Text` and `Json` compare by bytes (C collation).
   - `Value::sql_eq(&self, &Value) -> Option<bool>` and `sql_cmp(...) -> Option<Ordering>`
     implement SQL three-valued logic: `None` if either side is `Null`. Comparing two non-NULL
-    values of different types is a programming error (`debug_assert!`, `None` in release).
+    values of different types is a programming error and always panics; the query builder
+    rejects mismatched types before execution (ADR 0010).
 
 Rows:
 
@@ -254,7 +262,7 @@ impl Model {
     pub fn commit(&mut self, txn: ModelTxn) -> Result<Option<Timestamp>, Error>; // None = read-only
     pub fn abort(&mut self, txn: ModelTxn);
     pub fn visible_ts(&self) -> Timestamp;
-    pub fn scan_at(&self, table: TableId, ts: Timestamp) -> Result<Vec<(RowId, Row)>, Error>;
+    pub fn scan_at(&self, table: TableId, ts: Timestamp) -> Result<Vec<(RowId, Row)>, Error>; // catalog at ts
     pub fn check_invariants(&self);              // panics on violation
 }
 
@@ -317,7 +325,9 @@ Writes never return `WriteConflict`; conflicts are detected only at commit.
   Otherwise allocate `RowId { partition_id: 0, sequence: next_sequence }`, increment
   `next_sequence` (even if the transaction later aborts), and record `Insert(row)`.
 - `update(id, row)`: if `get(id)` is `None` → `RowNotFound`. `check_row`. If `key_of(row)`
-  differs from the current row's key → `PrimaryKeyChanged`. Otherwise record per the table.
+  differs from the current row's key → `PrimaryKeyChanged`: storage-level `update` never
+  changes a key. A caller that wants to change a key performs delete plus insert, which gives
+  a new `RowId` (ADR 0005). Otherwise record per the table.
 - `delete(id)`: if `get(id)` is `None` → `RowNotFound`. Otherwise record per the table.
 - Delete followed by insert of the same key creates a **new** `RowId`.
 
@@ -403,17 +413,23 @@ pub fn execute(model: &mut Model, ops: &[Op]) -> Vec<OpResult>;
   `value` NULL 10 %, then special values (`NaN`, `-0.0`, `+0.0`, `±inf`) 10 %, otherwise a
   random finite `f64`; `payload` NULL 30 %, otherwise a small random JSON object (up to 3
   keys, random key order and whitespace).
-- Interleaving is generated, not scheduled: the generator picks the next open transaction at
-  random, so a history is one fully deterministic sequence. Each transaction ends with
-  `Commit` or `Abort`.
+- **Op mix.** Each transaction is chosen up front as read-only (`read_only_ratio`) or
+  writing. A writing transaction draws its ops with weights Insert 30, Update 25, Delete 15,
+  GetByPk 20, Scan 10; a read-only one with GetByPk 70, Scan 30. Keys are uniform over
+  `0..key_space`. It ends with `Abort` with probability `abort_ratio`, otherwise `Commit`.
+- **Interleaving.** At each step, if fewer than `max_open` transactions are open and not all
+  `transactions` have begun, the generator emits `Begin` with probability 0.3 (always if none
+  is open). Otherwise it emits the next op of a uniformly chosen open transaction. A history is
+  one fully deterministic sequence.
 - `OpResult` is fully comparable, including `RowId`s. Phase 2 runs the same `Op`s through the
   engine on the deterministic executor in the same order, so allocation order is identical.
-- **Seeds:** a test run has a master seed (`NEXDB_SEED` if set, else random). History `i` uses
-  seed `splitmix64(master ^ i)`. On failure the test prints the failing history's seed. If
-  `NEXDB_SEED` is set, the test runs only the history with exactly that seed. The helper lives
-  in `nexdb_model::seed` and is reused by later phases.
-- Property tests use proptest. Their reproduction mechanism is proptest's own regression files
-  (`proptest-regressions/`, committed), not `NEXDB_SEED`.
+- **Seeds.** `NEXDB_SEED` is always the seed of **one** history. Without it, the run picks a
+  random master seed and history `i` uses `splitmix64(master ^ i)`. On failure the test
+  prints the failing history's seed. With `NEXDB_SEED` set, the test runs exactly that one
+  history. The helper lives in `nexdb_model::seed` and is reused by later phases.
+- Property tests use proptest. The same helper builds their `Config` with
+  `rng_seed = RngSeed::Fixed(NEXDB_SEED)` when it is set. proptest's regression files
+  (`proptest-regressions/`, committed) are kept as well.
 
 ## Test plan
 
@@ -421,8 +437,12 @@ pub fn execute(model: &mut Model, ops: &[Op]) -> Vec<OpResult>;
 | --- | --- |
 | 2 | **`F64`**: canonicalization (including the NaN bit pattern); `Ord` total and consistent with `Eq` and `Hash`. **`Value`**: for same-type pairs, `sql_eq` returns `None` iff a side is NULL, and `sql_cmp` agrees with `Ord` on non-NULL values. **`Json`**: generate `serde_json::Value` trees, serialize with random key order and whitespace; all variants parse to the same `Json`, and `Json::parse(j.as_str()) == j`. A fixed test pins sorted key order. **Schema**: unit tests for every `validate` and `check_row` rule. |
 | 3, 4 | **Anomaly catalogue**, one test each. Isolation: dirty read prevented; dirty write → `WriteConflict`; fuzzy read prevented; lost update → second committer `WriteConflict`; phantom prevented (`scan` stable at snapshot); read skew prevented; **write skew allowed** (both commit). Own writes: read-your-writes for `get`, `get_by_pk` and `scan`; update or delete after own delete → `RowNotFound`; insert → delete → re-insert of one key in one transaction gives a new `RowId` and commits one row; insert + delete in one transaction is read-only at commit. Commit: aborted writes invisible; atomic multi-row visibility; read-only commit returns `None` and never conflicts; a failed write followed by commit commits only the successful writes. Keys: concurrent insert of one key → second committer `WriteConflict(Key)`; insert of a visible key → `DuplicateKey`; key inserted and deleted by others after `read_ts`, then inserted here → `WriteConflict(Key)`; delete + re-insert of `k` here while another transaction updates the old row and commits first → `WriteConflict(Row)`; PK change → `PrimaryKeyChanged`; own insert + delete of `k` while another transaction commits `k` → commits as read-only, no conflict. DDL: a table created after the snapshot is `UnknownTableName` by name and `UnknownTable` by id, for reads and writes. Sequences: not reused after aborts. |
-| 5 | Over ≥10 000 histories, the test re-derives every expected result from the `Op`/`OpResult` log **without using model internals**: it keeps a list of committed write sets (by key, built from the ops of committed transactions) and per-transaction pending writes. (a) Every `Row`/`Rows` result equals the shadow view: commits with `commit_ts <= read_ts` replayed in order, then the transaction's successful writes in order. (b) Every `Failed`/`KeyNotVisible` is justified by the shadow view, and every successful write would be allowed by it. (c) Every `CommitFailed(WriteConflict)` is justified by a commit after `read_ts` that touched a key in this transaction's net write set (writes that cancelled out do not count), and every successful commit has no such commit. (d) Commit timestamps are dense. (e) `check_invariants` passes after every commit. **Coverage minimums** over the run: at least 1 000 each of successful writing commits, `WriteConflict`s, `DuplicateKey`s, `KeyNotVisible`s, read-only commits and aborts. |
+| 5 | Over ≥10 000 histories, the test re-derives every expected result from the `Op`/`OpResult` log **without using model internals**: it keeps a list of committed write sets (by key, built from the ops of committed transactions) and per-transaction pending writes. (a) Every `Row`/`Rows` result equals the shadow view: commits with `commit_ts <= read_ts` replayed in order, then the transaction's successful writes in order. (b) Every `Failed`/`KeyNotVisible` is justified by the shadow view, and every successful write would be allowed by it. (c) Every `CommitFailed(WriteConflict)` is justified by a commit after `read_ts` that touched a key in this transaction's net write set (writes that cancelled out do not count), and every successful commit has no such commit. (d) Commit timestamps are dense, and the reported conflict target is the first one by the commit-step order. (e) `check_invariants` passes after every commit. (f) Every `Begun` snapshot has `read_ts` equal to the latest commit timestamp (DDL included) before it in op order, and the matching catalog version. (g) Successful `Inserted` sequences increase by exactly 1 across all transactions, aborted ones included. (h) `Committed(None)` occurs exactly when the shadow's net write set is empty. **Coverage minimums** over 10 000 histories with default config (initial values; work item 6 sets them to about 25 % of the observed counts and records those in Implementation notes): writing commits 40 000; `KeyNotVisible` 50 000; `DuplicateKey` 15 000; aborts 10 000; transactions chosen read-only 20 000; `WriteConflict(Row)` 2 000; `WriteConflict(Key)` 1 000; write sets that cancel out completely 500; delete followed by re-insert of one key in one transaction 200. |
 | 1, 6 | CI run on the commit that closes the phase. |
+
+Net write set at key level: an insert of a key that was **absent** from the transaction's
+snapshot, later deleted again, cancels out. A key that was present at the snapshot and is
+deleted, re-inserted and deleted again still nets to a delete.
 
 Check (c) works at key level. That is equivalent to the model's row-level rule, because a row's
 key never changes: if a key this transaction updated or deleted was touched after `read_ts`,
@@ -430,13 +450,12 @@ then the row that held it at `read_ts` has a newer version.
 
 ## Open questions
 
-1. **Toolchain pinning.** Recommendation: pin the exact current stable (`1.99.1`) in
-   `rust-toolchain.toml` and bump deliberately. Alternative: `channel = "stable"`.
-2. **Primary key shape.** Recommendation: a single NOT NULL column of type `Int64`, `Text` or
-   `Bool` for P0. Composite keys are deferred. Is that acceptable for the experiment and for
-   later SQL work?
-3. **CI provider.** Recommendation: GitHub Actions on push to `main` (the repo is on GitHub).
-   Any constraint on minutes or on running CI for a private repository?
+None. Resolved on 2026-10-31:
+
+1. **Toolchain:** pin the exact stable `1.99.1` in `rust-toolchain.toml`; bump deliberately.
+2. **Primary key:** a single NOT NULL column of type `Int64`, `Text` or `Bool` in P0.
+   Composite keys are deferred.
+3. **CI:** GitHub Actions on push to `main`.
 
 ## Work items
 
@@ -481,6 +500,16 @@ the work item becomes `Reviewed`.
 | spec | agent round 1 | L3 JSON relies on serde_json features | Test pins sorted keys; number limits documented |
 | spec | agent round 1 | L4 NaN bits, mixed-type property, text order | Bits named; property limited to same-type pairs; byte order stated |
 | spec | agent round 1 | L5 `TxnId`, `insert_as` not needed in Phase 0 | `TxnId` type only; `insert_as` moved to Phase 2 |
+| spec | agent round 2 | H1 PK rules contradict ADR 0005 wording (PK change, `DuplicateKey` after own delete) | ADR 0005 reworded: `DuplicateKey` uses the overlaid view; storage `update` rejects key changes, callers do delete plus insert |
+| spec | agent round 2 | M1 shadow checks trust the model's snapshots, `RowId`s and read-only detection | Checks (f), (g), (h) added; (d) also checks the conflict target |
+| spec | agent round 2 | M2 seed rules contradictory; proptest not seeded from `NEXDB_SEED` | `NEXDB_SEED` is a per-history seed; proptest seeded from it when set |
+| spec | agent round 2 | M3 `RowId` allocation timing ambiguous between ADR 0003 and 0004 | Rule quoted (allocated at insert time); ADR 0003 step 1 reworded |
+| spec | agent round 2 | M4 op mix unspecified; minimums too low and missing for rare paths | Op weights, key distribution and interleaving specified; minimums raised and added for key conflicts, cancellations and delete-then-reinsert |
+| spec | agent round 2 | M5 fixture crate, `-D warnings`, resolver, toolchain components | Settings stated in the workspace section (verified by the reviewer with clippy 1.99.1) |
+| spec | agent round 2 | L1 `sql_eq` mismatched types differ between debug and release | Always panics; the query builder rejects mismatches earlier |
+| spec | agent round 2 | L2 CI skips doctests | `cargo test --doc` added to CI |
+| spec | agent round 2 | L3 key-level net write set underspecified | Cancellation rule stated |
+| spec | agent round 2 | L4 `scan_at` catalog, conflict target unchecked, no DDL in histories | `scan_at` uses the catalog at `ts`; target checked in (d); DDL in histories left out of P0 histories (covered by the catalogue) |
 
 ## Retro
 

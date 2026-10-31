@@ -28,11 +28,14 @@ every access path.
 ### Primary keys
 
 - The PK map `key -> RowId` is versioned like row data.
-- An insert whose key is visible at `read_ts` (or present in the transaction's own write set)
-  fails immediately with `DuplicateKey`.
+- An insert whose key is visible in the transaction's **overlaid view** (the committed state at
+  `read_ts` plus its own write set) fails immediately with `DuplicateKey`. A key the
+  transaction itself deleted is not visible, so it can be inserted again.
 - An insert whose key was committed by another transaction after `read_ts` fails at commit
   with `WriteConflict` (two concurrent inserts of the same key: the first committer wins).
-- Changing a row's primary key is a delete plus an insert with a **new `RowId`**.
+- Storage-level `update` never changes a primary key; it fails with `PrimaryKeyChanged`.
+  Changing a key is a delete plus an insert performed by the caller (later the SQL layer),
+  which gives a **new `RowId`**.
 - Delete followed by re-insert of the same key in one transaction produces a new `RowId`
   as well.
 
