@@ -63,8 +63,10 @@ Every phase in `docs/prototype-plan.md` goes through the same four steps.
 - When the draft is ready, it goes through an agent review round (see
   [Review rounds](#review-rounds)), then human review. Open questions found by either reviewer
   are added to the spec and resolved like the others.
-- **Gate:** the spec has status `Approved`, has no open questions, and every ADR it relies on
-  is `Accepted`. The approved spec is committed to `main` before implementation starts.
+- **Gate:** the spec has status `Approved`, has no open questions, and every ADR whose
+  decisions the phase implements is `Accepted`. A spec may rely on individual rules of ADRs
+  that are accepted in later phases; it quotes those rules, and if such an ADR changes, the
+  spec is revisited. The approved spec is committed to `main` before implementation starts.
 
 ### 2. Implementation (agent)
 
