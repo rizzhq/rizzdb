@@ -1,0 +1,12 @@
+[package]
+name = "nexdb-core"
+version = "0.0.0"
+description = "Shared identifiers, schema, values and errors for NexDB."
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

@@ -1,0 +1,22 @@
+allow-unwrap-in-tests = true
+
+# ADR 0011: engine code does I/O only through Vfs and runs concurrency only through Executor.
+disallowed-methods = [
+  { path = "std::fs::File::open", reason = "use Vfs (ADR 0011)" },
+  { path = "std::fs::File::create", reason = "use Vfs (ADR 0011)" },
+  { path = "std::fs::OpenOptions::open", reason = "use Vfs (ADR 0011)" },
+  { path = "std::fs::read", reason = "use Vfs (ADR 0011)" },
+  { path = "std::fs::read_to_string", reason = "use Vfs (ADR 0011)" },
+  { path = "std::fs::write", reason = "use Vfs (ADR 0011)" },
+  { path = "std::fs::rename", reason = "use Vfs (ADR 0011)" },
+  { path = "std::fs::remove_file", reason = "use Vfs (ADR 0011)" },
+  { path = "std::fs::remove_dir_all", reason = "use Vfs (ADR 0011)" },
+  { path = "std::fs::create_dir", reason = "use Vfs (ADR 0011)" },
+  { path = "std::fs::create_dir_all", reason = "use Vfs (ADR 0011)" },
+  { path = "std::fs::read_dir", reason = "use Vfs (ADR 0011)" },
+  { path = "std::fs::metadata", reason = "use Vfs (ADR 0011)" },
+  { path = "std::fs::copy", reason = "use Vfs (ADR 0011)" },
+  { path = "std::thread::spawn", reason = "use Executor (ADR 0011)" },
+  { path = "std::thread::Builder::spawn", reason = "use Executor (ADR 0011)" },
+  { path = "std::thread::scope", reason = "use Executor (ADR 0011)" },
+]
