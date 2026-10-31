@@ -42,7 +42,7 @@ struct Counts {
     key_not_visible: u64,
     duplicate_key: u64,
     aborts: u64,
-    read_only_txns: u64,
+    no_write_txns: u64,
     row_conflicts: u64,
     key_conflicts: u64,
     cancelled_write_sets: u64,
@@ -174,7 +174,7 @@ impl Shadow {
                 assert_eq!(result, &OpResult::Aborted);
                 counts.aborts += 1;
                 if !txn.has_write_ops {
-                    counts.read_only_txns += 1;
+                    counts.no_write_txns += 1;
                 }
             }
         }
@@ -182,7 +182,7 @@ impl Shadow {
 
     fn check_commit(&mut self, op: &Op, txn: &Txn, result: &OpResult, counts: &mut Counts) {
         if !txn.has_write_ops {
-            counts.read_only_txns += 1;
+            counts.no_write_txns += 1;
         }
         // Net write set at key level: an insert of a key absent from the snapshot that is gone
         // again at the end cancels out.
@@ -258,7 +258,7 @@ impl Shadow {
 fn check_history(seed: u64, counts: &mut Counts) {
     let ops = generate(seed, &HistoryConfig::default());
     let mut model = Model::new();
-    // (e) structural invariants after every commit.
+    // (e) structural invariants after every commit and abort.
     let results = execute_with(&mut model, &ops, Model::check_invariants);
     assert_eq!(results.len(), ops.len());
     let mut shadow = Shadow::new();
@@ -281,7 +281,7 @@ fn random_histories_match_shadow() {
         ("KeyNotVisible", counts.key_not_visible, 69_000),
         ("DuplicateKey", counts.duplicate_key, 38_000),
         ("aborts", counts.aborts, 12_500),
-        ("read-only transactions", counts.read_only_txns, 33_000),
+        ("no-write transactions", counts.no_write_txns, 33_000),
         ("WriteConflict(Row)", counts.row_conflicts, 4_100),
         ("WriteConflict(Key)", counts.key_conflicts, 3_200),
         ("cancelled write sets", counts.cancelled_write_sets, 250),
