@@ -1,6 +1,6 @@
 # Phase 0 — Foundations and the reference model
 
-- **Status:** Draft
+- **Status:** Approved (2026-10-31)
 - **Plan section:** [`docs/prototype-plan.md` → Phase 0](../prototype-plan.md#phase-0--foundations-and-the-reference-model-1-week)
 - **ADRs accepted with this spec:** 0004 (identifiers), 0005 (SI and PK rules), 0010 (data
   types).
