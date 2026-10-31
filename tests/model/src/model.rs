@@ -112,9 +112,6 @@ impl Model {
 
     /// Creates a table (auto-commit DDL). Consumes a commit timestamp.
     pub fn create_table(&mut self, input: TableDefInput) -> Result<(TableId, Timestamp)> {
-        if self.catalog.iter().any(|e| e.def.name == input.name) {
-            return Err(Error::TableExists { name: input.name });
-        }
         let id = TableId::new(u32::try_from(self.catalog.len()).unwrap());
         let def = TableDef {
             id,
@@ -123,6 +120,9 @@ impl Model {
             primary_key: input.primary_key,
         };
         def.validate()?;
+        if self.catalog.iter().any(|e| e.def.name == def.name) {
+            return Err(Error::TableExists { name: def.name });
+        }
         let commit_ts = self.visible_ts.next();
         let version = self
             .catalog
@@ -664,5 +664,110 @@ mod tests {
             Err(Error::UnknownTable { table: t2 })
         );
         assert_eq!(m.scan_at(t2, m.visible_ts()), Ok(vec![]));
+    }
+
+    #[test]
+    fn commit_step_4_applies_and_publishes() {
+        let (mut m, t) = setup();
+        let mut tx = m.begin();
+        let a = tx.insert(&mut m, t, row(1, 0)).unwrap();
+        let b = tx.insert(&mut m, t, row(2, 0)).unwrap();
+        assert_eq!(m.commit(tx), Ok(Some(Timestamp::new(2))));
+        let mut tx = m.begin();
+        tx.update(&m, t, a, row(1, 9)).unwrap();
+        tx.delete(&m, t, b).unwrap();
+        assert_eq!(m.commit(tx), Ok(Some(Timestamp::new(3))));
+        assert_eq!(m.visible_ts(), Timestamp::new(3));
+        assert_eq!(
+            m.scan_at(t, Timestamp::new(2)).unwrap(),
+            vec![(a, row(1, 0)), (b, row(2, 0))]
+        );
+        assert_eq!(
+            m.scan_at(t, Timestamp::new(3)).unwrap(),
+            vec![(a, row(1, 9))]
+        );
+        assert_eq!(m.begin().snapshot().read_ts, Timestamp::new(3));
+        m.check_invariants();
+    }
+
+    #[test]
+    fn transitions_from_empty_entry() {
+        let (mut m, t) = setup();
+        let a = seed_row(&mut m, t, 1);
+        let b = seed_row(&mut m, t, 2);
+        let mut tx = m.begin();
+        tx.update(&m, t, a, row(1, 5)).unwrap();
+        tx.delete(&m, t, b).unwrap();
+        assert_eq!(tx.write_op(t, a), Some(&WriteOp::Update(row(1, 5))));
+        assert_eq!(tx.write_op(t, b), Some(&WriteOp::Delete));
+    }
+
+    #[test]
+    fn create_table_validates_before_name_check() {
+        let (mut m, _) = setup();
+        let mut bad = kv();
+        bad.primary_key = ColumnId::new(1);
+        assert!(matches!(
+            m.create_table(bad),
+            Err(Error::InvalidSchema { .. })
+        ));
+    }
+
+    /// A model with one committed row (key 1, at ts 2) for the invariant tests to corrupt.
+    fn corruptible() -> (Model, TableId, RowId) {
+        let (mut m, t) = setup();
+        let id = seed_row(&mut m, t, 1);
+        (m, t, id)
+    }
+
+    fn chain(m: &mut Model, t: TableId, id: RowId) -> &mut Vec<Version> {
+        m.tables.get_mut(&t).unwrap().rows.get_mut(&id).unwrap()
+    }
+
+    #[test]
+    #[should_panic(expected = "duplicate key")]
+    fn invariant_duplicate_live_key() {
+        let (mut m, t, _) = corruptible();
+        let state = m.tables.get_mut(&t).unwrap();
+        state.next_sequence = 2;
+        let version = Version {
+            commit_ts: Timestamp::new(2),
+            row: Some(row(1, 7)),
+        };
+        state
+            .rows
+            .insert(RowId::new(PartitionId::ZERO, 1), vec![version]);
+        m.check_invariants();
+    }
+
+    #[test]
+    #[should_panic(expected = "after visible_ts")]
+    fn invariant_version_after_visible_ts() {
+        let (mut m, t, id) = corruptible();
+        chain(&mut m, t, id).push(Version {
+            commit_ts: Timestamp::new(9),
+            row: None,
+        });
+        m.check_invariants();
+    }
+
+    #[test]
+    #[should_panic(expected = "key changed")]
+    fn invariant_key_change_in_chain() {
+        let (mut m, t, id) = corruptible();
+        chain(&mut m, t, id).push(Version {
+            commit_ts: Timestamp::new(3),
+            row: Some(row(5, 0)),
+        });
+        m.visible_ts = Timestamp::new(3);
+        m.check_invariants();
+    }
+
+    #[test]
+    #[should_panic(expected = "predates its table")]
+    fn invariant_version_predates_table() {
+        let (mut m, t, id) = corruptible();
+        chain(&mut m, t, id)[0].commit_ts = Timestamp::new(1);
+        m.check_invariants();
     }
 }
