@@ -1,0 +1,50 @@
+# Reference implementations
+
+Open-source databases we study when designing a phase. They are shallow clones in `refs/`
+(gitignored), fetched or updated with:
+
+```bash
+./scripts/fetch-refs.sh
+```
+
+**Study, don't copy.** NexDB has no license yet. Read these for ideas and for failure modes we
+need to handle. Do not paste their code. If a design is adapted closely, cite the source file in
+the spec or ADR.
+
+## What to read, by NexDB topic
+
+| Topic (ADR / phase) | Where to look |
+| --- | --- |
+| WAL record framing, torn tails, checksums (ADR 0002, phase 1) | `leveldb/doc/log_format.md`, `leveldb/db/log_reader.cc`; `sqlite/src/wal.c` (frame checksums, salt values, recovery); `postgres/src/backend/access/transam/xlog.c` |
+| Versioned manifests, file lifecycle, orphan cleanup (ADR 0012) | `leveldb/doc/impl.md` (MANIFEST/CURRENT), `leveldb/db/version_set.cc`, `leveldb/db/db_impl.cc` (`RemoveObsoleteFiles`); `tigerbeetle/src/vsr/superblock.zig` (redundant superblock copies) |
+| Checkpoints (ADR 0002, 0012) | `duckdb/src/storage/checkpoint_manager.cpp`, `duckdb/src/storage/write_ahead_log.cpp`; `postgres/src/backend/access/transam/README` |
+| MVCC visibility and snapshots (ADR 0003, 0005, 0006) | `toydb/src/storage/mvcc.rs` (small, well-commented MVCC over a KV store); `postgres/src/backend/access/heap/heapam_visibility.c`, `postgres/src/backend/utils/time/snapmgr.c` |
+| Version GC and pruning (ADR 0006) | `postgres/src/backend/access/heap/pruneheap.c` (horizon-based pruning); `duckdb/src/transaction/duck_transaction_manager.cpp` (cleanup of old versions) |
+| Conflicts, SI anomalies, later SSI (ADR 0005) | `postgres/src/backend/access/heap/README.tuplock`; `postgres/src/backend/storage/lmgr/README-SSI` (for the serializable milestone) |
+| Column storage with MVCC and updates (ADR 0007, phase 4) | `duckdb/src/storage/table/row_group.cpp`, `row_version_manager.cpp`, `update_segment.cpp`, `column_data.cpp` |
+| Column encodings and zone maps (ADR 0007) | `duckdb/src/storage/compression/` (RLE, bit-packing, dictionary); `postgres/src/backend/access/brin/README` (block range summaries) |
+| Bitmap index (ADR 0008, phase 5) | `roaring-rs/roaring/src/treemap/` |
+| Batches, operators, aggregation (ADR 0009, phase 6) | `datafusion/datafusion/physical-plan/src/aggregates/`; `datafusion/datafusion/catalog/src/table.rs` (scan/pushdown contract); `toydb/src/sql/execution/` (simple executor) |
+| Access-path selection and optimizer (phase 6, later) | `datafusion/datafusion/physical-optimizer/` |
+| SQL test corpus (M7, later) | `datafusion/datafusion/sqllogictest/`; SQLite's `test/` directory |
+| Deterministic simulation and fault injection (ADR 0011) | `tigerbeetle/docs/internals/vopr.md`, `testing.md`, `tigerbeetle/src/vopr.zig`, `tigerbeetle/src/testing/storage.zig` (simulated faulty disk); `sqlite/src/test_vfs.c` (fault-injecting VFS) |
+| Rust storage engine structure, crash safety (ADR 0001, P1 paged store) | `redb/docs/design.md`, `redb/src/tree_store/`; `sqlite/src/pager.c` |
+| Overall architecture of a small Rust SQL database | `toydb/docs/architecture.md`, `toydb/docs/architecture/` |
+
+## Repositories
+
+| Name | Upstream | Language | License | Why |
+| --- | --- | --- | --- | --- |
+| postgres | github.com/postgres/postgres | C | PostgreSQL | MVCC, WAL, pruning, SSI; the semantic target for SQL behavior |
+| sqlite | github.com/sqlite/sqlite | C | Public domain | WAL mode, pager, VFS abstraction and fault-injection testing |
+| datafusion | github.com/apache/datafusion | Rust | Apache-2.0 | Vectorized operators, planner, table provider contract (ADR 0009 evaluation) |
+| duckdb | github.com/duckdb/duckdb | C++ | MIT | Closest analogue: columnar storage with MVCC and updates |
+| leveldb | github.com/google/leveldb | C++ | BSD-3-Clause | Small, clear log format and versioned manifest |
+| toydb | github.com/erikgrinaker/toydb | Rust | Apache-2.0 | Educational Rust SQL database with MVCC; readable end to end |
+| redb | github.com/cberner/redb | Rust | MIT / Apache-2.0 | Rust embedded store, crash-safe commits, design doc |
+| tigerbeetle | github.com/tigerbeetle/tigerbeetle | Zig | Apache-2.0 | Deterministic simulation (VOPR), storage fault model |
+| roaring-rs | github.com/RoaringBitmap/roaring-rs | Rust | MIT / Apache-2.0 | The bitmap library planned for ADR 0008 |
+
+Candidates for later, not cloned yet: RocksDB (LSM, if the B+tree versus LSM question comes
+back), FoundationDB (simulation testing at scale), TiKV and CockroachDB (distributed MVCC,
+M8), Lance (versioned columnar format).

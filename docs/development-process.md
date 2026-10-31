@@ -54,6 +54,8 @@ Every phase in `docs/prototype-plan.md` goes through the same four steps.
 
 - The agent drafts `docs/specs/phase-N-<slug>.md` from `docs/templates/phase-spec.md` and lists
   every open question explicitly.
+- Before designing, the agent studies the relevant reference implementations listed in
+  [references.md](references.md) and cites what it used in the spec.
 - We resolve the questions together. Each resolved architectural question becomes an ADR or
   updates an existing `Proposed` ADR to `Accepted`.
 - The spec ends with **work items**: review-sized slices (usually up to about 500 changed lines),
