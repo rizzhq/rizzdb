@@ -205,8 +205,14 @@ fn read_your_writes() {
         tx.scan(&m, t).unwrap(),
         vec![(a, row(1, 3)), (b, row(2, 4))]
     );
+    assert_eq!(
+        tx.get_by_pk(&m, t, &Value::Int64(1)).unwrap(),
+        Some((a, row(1, 3)))
+    );
     tx.delete(&m, t, a).unwrap();
     assert_eq!(tx.scan(&m, t).unwrap(), vec![(b, row(2, 4))]);
+    assert_eq!(tx.get(&m, t, a).unwrap(), None);
+    assert_eq!(tx.get_by_pk(&m, t, &Value::Int64(1)).unwrap(), None);
 }
 
 #[test]
@@ -419,6 +425,21 @@ fn table_created_after_snapshot_is_invisible() {
     );
     assert_eq!(
         old.insert(&mut m, later, row(1, 1)),
+        Err(Error::UnknownTable { table: later })
+    );
+    let mut writer = m.begin();
+    let id = writer.insert(&mut m, later, row(2, 2)).unwrap();
+    m.commit(writer).unwrap();
+    assert_eq!(
+        old.get(&m, later, id),
+        Err(Error::UnknownTable { table: later })
+    );
+    assert_eq!(
+        old.update(&m, later, id, row(2, 3)),
+        Err(Error::UnknownTable { table: later })
+    );
+    assert_eq!(
+        old.delete(&m, later, id),
         Err(Error::UnknownTable { table: later })
     );
     let mut new = m.begin();
