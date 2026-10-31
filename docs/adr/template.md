@@ -1,0 +1,24 @@
+# NNNN. Title of the decision
+
+- **Status:** Proposed | Accepted | Superseded by NNNN | Deprecated
+- **Date:** YYYY-MM-DD
+- **Phase / spec:** phase-N-<slug>
+- **Related:** ADR NNNN, README invariant N
+
+## Context
+
+What problem forces a decision now? Which constraints, invariants and requirements apply?
+
+## Decision
+
+The decision, stated so that an implementer can follow it without further interpretation.
+
+## Alternatives considered
+
+- **Option A:** why not.
+- **Option B:** why not.
+
+## Consequences
+
+What becomes easier, what becomes harder, what we must revisit and when (for example
+"revisit before larger-than-memory data in P1").
