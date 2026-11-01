@@ -221,11 +221,29 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
-| 1 | Columnar delta store and `fetch` | Exit criteria 1, 5; `nexdb-column`, `nexdb-txn` projection tests | — | Pending | |
-| 2 | Dirty set, exact candidates, `index_scan`, cardinality facets | Exit criteria 2–5; index, loom, query tests | 1 | Pending | |
+| 1 | Columnar delta store and `fetch` | Exit criteria 1, 5; `nexdb-column`, `nexdb-txn` projection tests | — | Reviewed | 425f1f9 |
+| 2 | Dirty set, exact candidates, `index_scan`, cardinality facets | Exit criteria 2–5; index, loom, query tests | 1 | Reviewed | 02985a1, `git log --grep phase-7c/2` |
 | 3 | Re-runs and documents | Exit criterion 6 | 2 | Pending | |
 
 ## Implementation notes
+
+- Deviations found while measuring V3 (before the code review), recorded here as scope
+  changes:
+  - **Residual filter** (`nexdb-query::plan`): an exact index scan answers its `=` conjunct, so
+    the plan drops that one conjunct from the filter evaluated after the scan and computes the
+    needed columns from the rest (`Plan::residual`); only for `Int64`, `Text`, `Bool` columns,
+    where `Value` equality is SQL equality. `on_rows` restores the full filter. `COUNT(*)` with
+    only the indexed conjunct then reads no column; `explain` prints the residual. Without it,
+    the executor re-fetched and re-compared the indexed column for every result row.
+  - **Interpolation probe** in `Segment::insertion_point`: one probe at
+    `from + (id.sequence − row_ids[from].sequence)` before galloping, returning only on exact
+    equality (same partition). Positions cost about 45 ns per row before (cache misses of the
+    galloping search over the 8 MB `row_ids`), about 12 ns after.
+  - `index_scan` with no columns returns the exact ids without any fetch.
+- Phase 7c review fix 6 not taken: a clean index row that is not visible in the row store is an
+  invariant violation; `index_lookup` and the store fetch panic (`expect`) rather than return a
+  result that silently differs from the store. The projection fetch counts and falls back
+  because there the row store, which is authoritative, can still answer.
 
 ## Review log
 
@@ -238,3 +256,13 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 | spec | agent review 1 | 5 `fetch` tombstone, silent fallback, lock scope, projection choice, catalog | Specified; `fetch_fallbacks` asserted 0 |
 | spec | agent review 1 | 6 two store locks, row clones, own-row merge | One store pass; no clones; two-way merge specified |
 | spec | agent review 1 | 7 test plan gaps | Pinned snapshots; delete-only, reclaimed-row and finding-1 tests; one-bitmap check |
+| 1–2 | code review | 1 projection fetch path barely tested | Stress test with a projection, compactions and `index_scan` checks, `fetch_fallbacks == 0` and ≥ 50 projection fetches; differential tests check `index_scan` |
+| 1–2 | code review | 2 loom prune model does not check the dirty set | Model run at horizons 2 and 3; asserts row 0 dirty or exact |
+| 1–2 | code review | 3 ADR 0008 amendment missing | Written |
+| 1–2 | code review | 4 residual filter and interpolation probe not in the spec, untested | Implementation notes; residual and insertion-point tests |
+| 1–2 | code review | 5 explain shows the full filter | Prints the residual |
+| 1–2 | code review | 6 invariant violation panics in release | Not taken: fail loudly rather than answer differently from the store (implementation notes) |
+| 1–2 | code review | 7 `merge_batch` decodes committed text | Output keeps `Dict` columns |
+| 1–2 | code review | 8 two store passes | Coverage checked first; one pass when no projection covers |
+| 1–2 | code review | 9 bookkeeping | Updated |
+

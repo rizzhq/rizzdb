@@ -88,3 +88,18 @@ by recheck. So the superset rule and the coverage rule must be precise.
   `applied_through`), then apply under the index write lock only if nothing newer was applied
   and no reset happened. The store lock and an index lock are never held together.
 - Indexed columns are `NOT NULL` in P0.
+
+## Amendments (Phase 7c spec, 2026-11-01)
+
+- The bitmaps stay a candidate superset, but the index also keeps a **dirty set** D: rows
+  touched by a pumped commit since the last prune that settled them. Invariant: for every
+  snapshot in the index's coverage and every row outside D, a bit is set iff the row's visible
+  version has that value. Only candidates in D are rechecked against the row store; the others
+  are answered from the bitmap alone.
+- A prune at horizon `H` removes a row from D only if its last pumped commit is at or below
+  `H` and it is reclaimed or has a single retained version, visible at `H` (a row with newer
+  versions, pumped or not, stays dirty: their values keep old bits alive).
+- D is captured with the bitmaps under one read lock (atomic capture, unchanged).
+- Facet counts use bitmap cardinalities for rows outside D, rechecks for rows in D, then the
+  write-set overlay; "never from raw bitmap cardinality" above is superseded for rows outside
+  D.

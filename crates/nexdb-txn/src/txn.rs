@@ -178,9 +178,17 @@ fn merge_batch(
         return committed;
     }
     let n = committed.len() + own.len();
+    // Dictionary columns stay dictionary columns, so committed codes are copied.
     let mut out: Vec<nexdb_core::Column> = columns
         .iter()
-        .map(|c| nexdb_core::Column::with_capacity(table.columns[c.index()].data_type, n))
+        .zip(&committed.columns)
+        .map(|(c, src)| match &src.data {
+            nexdb_core::ColumnVec::Dict(d) => nexdb_core::Column {
+                data: nexdb_core::ColumnVec::Dict(nexdb_core::Dict::new(d.dict.clone())),
+                validity: Vec::with_capacity(n),
+            },
+            _ => nexdb_core::Column::with_capacity(table.columns[c.index()].data_type, n),
+        })
         .collect();
     let mut row_ids = Vec::with_capacity(n);
     let mut own = own.iter().peekable();
@@ -658,11 +666,20 @@ impl<'e> Txn<'e> {
             .into_iter()
             .filter(|p| columns.iter().all(|c| p.columns.contains(c)))
             .collect();
+        // A projection that covers the snapshot now (checked under its lock, released): if
+        // there is none, the store pass that rechecks also fetches the values.
+        let covering = projections.iter().any(|p| {
+            self.engine.projection_state(p.id).is_some_and(|state| {
+                let s = read(&state);
+                s.coverage()
+                    .is_some_and(|c| c.contains(self.snapshot.read_ts))
+            })
+        });
         let (ids, from_store) = {
             let store = read(&self.engine.store);
             let ids = self.committed_matches(&def, &captured, value, &store);
             // No columns: the exact ids are the answer.
-            let batch = (projections.is_empty() || columns.is_empty())
+            let batch = (!covering || columns.is_empty())
                 .then(|| self.fetch_from_store(&store, &table, &ids, columns));
             (ids, batch)
         };
