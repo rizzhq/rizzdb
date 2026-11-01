@@ -158,6 +158,21 @@ fn assert_index_answers(engine: &Engine, model: &Model, k: nexdb_core::Timestamp
             .cloned()
             .collect();
         assert_eq!(tx.index_lookup(i, &v).unwrap(), expected, "{cat} at {k}");
+        let all = [
+            ColumnId::ZERO,
+            ColumnId::new(1),
+            ColumnId::new(2),
+            ColumnId::new(3),
+        ];
+        let projected: Vec<_> = expected
+            .iter()
+            .map(|(id, r)| (*id, r.values().to_vec()))
+            .collect();
+        assert_eq!(
+            tx.index_scan(i, &v, &all).unwrap().rows(),
+            projected,
+            "{cat} at {k}"
+        );
     }
     let mut facets: std::collections::BTreeMap<Value, usize> = Default::default();
     for (_, row) in &rows {

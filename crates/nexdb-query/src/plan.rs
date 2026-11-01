@@ -363,7 +363,8 @@ impl fmt::Display for Plan {
             let cols: Vec<&str> = q.output.iter().map(|(n, _)| n.as_str()).collect();
             lines.push(format!("Project [{}]", cols.join(", ")));
         }
-        if let Some(filter) = &q.filter {
+        // The filter that runs after the scan (an exact index scan answers its conjunct).
+        if let Some(filter) = &self.residual {
             lines.push(format!("Filter {}", self.expr(filter)));
         }
         let table = &self.def.name;

@@ -158,7 +158,22 @@ impl<'e> HistoryTarget for EngineTarget<'e> {
         category: &Value,
     ) -> Result<Vec<(RowId, Row)>, Error> {
         if self.index_covers(txn.snapshot().read_ts) {
-            txn.index_lookup(ITEMS_INDEX, category)
+            let rows = txn.index_lookup(ITEMS_INDEX, category)?;
+            // The batch form agrees (Phase 7c): all four columns, from a covering projection
+            // of all of them if there is one, else the row store.
+            let all = [
+                ColumnId::ZERO,
+                ColumnId::new(1),
+                ColumnId::new(2),
+                ColumnId::new(3),
+            ];
+            let batch = txn.index_scan(ITEMS_INDEX, category, &all)?;
+            let expected: Vec<_> = rows
+                .iter()
+                .map(|(id, r)| (*id, r.values().to_vec()))
+                .collect();
+            assert_eq!(batch.rows(), expected, "index_scan");
+            Ok(rows)
         } else {
             txn.lookup_by_scan(ITEMS_INDEX, category)
         }

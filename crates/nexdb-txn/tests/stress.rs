@@ -555,6 +555,7 @@ fn index_queries_under_concurrency() {
     const CATS: [&str; 4] = ["a", "b", "c", "d"];
     let (mut answered, mut not_covered) = (0usize, 0usize);
     let (mut skipped, mut discarded, mut pruned, mut resets) = (0usize, 0usize, 0usize, 0usize);
+    let mut projection_fetches = 0usize;
     for seed in 0..20u64 {
         let executor = ThreadExecutor::new();
         let config = EngineConfig {
@@ -565,6 +566,16 @@ fn index_queries_under_concurrency() {
         let engine = Engine::create(Arc::new(SimVfs::new(seed)), config).unwrap();
         engine.create_table(items_table()).unwrap();
         let (i, _) = engine.create_index("i", ITEMS, ColumnId::new(1)).unwrap();
+        // A projection holding the scanned columns: index_scan fetches from it when it covers
+        // (Phase 7c), while maintenance pumps, prunes and compacts it concurrently.
+        let (p, _) = engine
+            .create_projection(
+                "p",
+                ITEMS,
+                vec![ColumnId::ZERO, ColumnId::new(1), ColumnId::new(2)],
+            )
+            .unwrap();
+        let scanned = [ColumnId::new(2), ColumnId::ZERO, ColumnId::new(1)];
         let done = AtomicBool::new(false);
         let (a, n) = std::thread::scope(|scope| {
             let _stop = StopOnDrop(&done);
@@ -600,6 +611,9 @@ fn index_queries_under_concurrency() {
                     if round % 10 == 0 {
                         engine.rebuild_index(i);
                     }
+                    if round % 7 == 0 {
+                        engine.compact(p);
+                    }
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
             });
@@ -618,8 +632,22 @@ fn index_queries_under_concurrency() {
                             }
                             let result = if rng.random_bool(0.5) {
                                 let v = Value::text(CATS[rng.random_range(0..CATS.len())]);
-                                txn.index_lookup(i, &v).map(|rows| {
-                                    assert_eq!(rows, txn.lookup_by_scan(i, &v).unwrap(), "at {ts}")
+                                txn.index_lookup(i, &v).and_then(|rows| {
+                                    let expected = txn.lookup_by_scan(i, &v).unwrap();
+                                    assert_eq!(rows, expected, "at {ts}");
+                                    let batch = txn.index_scan(i, &v, &scanned)?;
+                                    let projected: Vec<_> = expected
+                                        .iter()
+                                        .map(|(id, r)| {
+                                            let v: Vec<Value> = scanned
+                                                .iter()
+                                                .map(|c| r.values()[c.index()].clone())
+                                                .collect();
+                                            (*id, v)
+                                        })
+                                        .collect();
+                                    assert_eq!(batch.rows(), projected, "index_scan at {ts}");
+                                    Ok(())
                                 })
                             } else {
                                 txn.facet_counts(i).map(|f| {
@@ -650,6 +678,12 @@ fn index_queries_under_concurrency() {
         discarded += st.discarded_builds.load(Ordering::Relaxed);
         pruned += st.bits_pruned.load(Ordering::Relaxed);
         resets += st.resets.load(Ordering::Relaxed);
+        projection_fetches += st.projection_fetches.load(Ordering::Relaxed);
+        assert_eq!(
+            st.fetch_fallbacks.load(Ordering::Relaxed),
+            0,
+            "index and projection agree"
+        );
         drop(engine);
         assert!(
             executor.panics().is_empty(),
@@ -663,6 +697,11 @@ fn index_queries_under_concurrency() {
     // About 25 % of observed; prunes skipped and discarded builds depend on timing and are only
     // reported.
     assert!(pruned >= 250, "bits pruned under concurrency: {pruned}");
+    eprintln!("index scans fetched from the projection: {projection_fetches}");
+    assert!(
+        projection_fetches >= 50,
+        "projection fetches: {projection_fetches}"
+    );
     assert!(
         resets >= 20,
         "resets of a built index under concurrency: {resets}"

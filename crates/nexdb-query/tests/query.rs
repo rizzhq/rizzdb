@@ -113,7 +113,8 @@ fn selection_rules_and_explain() {
                 .filter(col("category").eq(lit("books")))
                 .select(["id"])
         ),
-        "Project [id]\n  Filter (category = 'books')\n    IndexLookup items_category value='books'\n"
+        "Project [id]\n  IndexLookup items_category value='books'\n",
+        "the exact index scan answers the conjunct (Phase 7c)"
     );
     // Rule 3: projection with every needed column, pushdown from a range conjunct.
     assert_eq!(
@@ -470,4 +471,68 @@ fn typed_grouping_over_dictionary_extras() {
     for q in &queries {
         check_all_paths(&view, q);
     }
+}
+
+/// Residual filters (Phase 7c): an exact index scan answers one `=` conjunct on its column,
+/// the rest still runs; duplicates and contradictions stay correct; the row fallback restores
+/// the full filter and columns.
+#[test]
+fn index_scans_drop_only_the_answered_conjunct() {
+    use nexdb_query::plan;
+    let e = engine();
+    let tx = e.begin();
+    let queries = [
+        Query::table("items")
+            .filter(
+                col("category")
+                    .eq(lit("books"))
+                    .and(col("category").eq(lit("toys"))),
+            )
+            .agg(count_star()),
+        Query::table("items")
+            .filter(
+                col("category")
+                    .eq(lit("books"))
+                    .and(col("category").eq(lit("books"))),
+            )
+            .select(["id"]),
+        Query::table("items")
+            .filter(
+                col("category")
+                    .eq(lit("books"))
+                    .and(col("value").gt(lit(4.0))),
+            )
+            .group_by(["category"])
+            .agg(count_star()),
+        Query::table("items")
+            .filter(lit("toys").eq(col("category")))
+            .select(["category", "value"]),
+    ];
+    for q in &queries {
+        assert!(check_all_paths(&tx, q) >= 2, "{q:?}");
+    }
+    let q = queries[2].clone().force_access_path(AccessPath::Index);
+    let p = plan(&tx, &q).unwrap();
+    let residual = p.residual.as_ref().expect("value > 4 remains");
+    assert!(residual.conjuncts().len() == 1, "{residual:?}");
+    assert!(
+        !plan_text(&e, &q).contains("category = 'books'"),
+        "{}",
+        plan_text(&e, &q)
+    );
+    let rows = p.on_rows();
+    assert_eq!(
+        rows.residual, rows.query.filter,
+        "the row fallback runs the whole filter"
+    );
+    assert_eq!(rows.needed, rows.query.needed_columns());
+    let count = Query::table("items")
+        .filter(col("category").eq(lit("books")))
+        .agg(count_star())
+        .force_access_path(AccessPath::Index);
+    let p = plan(&tx, &count).unwrap();
+    assert!(
+        p.residual.is_none() && p.needed.is_empty(),
+        "COUNT(*) reads no column"
+    );
 }

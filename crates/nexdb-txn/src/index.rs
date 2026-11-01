@@ -704,9 +704,17 @@ mod loom_tests {
     /// a prune whose keep-sets were computed before the commit.
     #[test]
     fn loom_prune_never_removes_a_bit_set_by_a_newer_pump() {
+        for horizon in [2, 3] {
+            prune_model(horizon);
+        }
+    }
+
+    /// Prune at `horizon` ∥ commit ∥ pump; afterwards the bit of the newer value exists and row
+    /// 0 is either dirty or exact (Phase 7c spec, "Dirty set").
+    fn prune_model(horizon: u64) {
         let mut builder = loom::model::Builder::new();
         builder.preemption_bound = Some(3);
-        builder.check(|| {
+        builder.check(move || {
             let (store, state, sub) = setup();
             let store = Arc::new(RwLock::new(store));
             let state = Arc::new(RwLock::new(state));
@@ -733,7 +741,7 @@ mod loom_tests {
                 let s = read(&state);
                 (s.def.clone(), s.epoch)
             };
-            let keep = KeepSets::compute(&read(&store), &def, Timestamp::new(2), epoch);
+            let keep = KeepSets::compute(&read(&store), &def, Timestamp::new(horizon), epoch);
             write(&state).apply_prune(&keep, &stats);
             writer.join().unwrap();
             pumper.join().unwrap();
@@ -745,6 +753,18 @@ mod loom_tests {
                     .get(&Value::text("b"))
                     .is_some_and(|b| b.contains(0)),
                 "the bit for the newer value was pruned"
+            );
+            let a = s
+                .bitmaps
+                .get(&Value::text("a"))
+                .is_some_and(|b| b.contains(0));
+            let b = s
+                .bitmaps
+                .get(&Value::text("b"))
+                .is_some_and(|b| b.contains(0));
+            assert!(
+                s.dirty.contains(0) || (!a && b),
+                "row 0 is clean but its bits are inexact (a {a}, b {b})"
             );
         });
     }

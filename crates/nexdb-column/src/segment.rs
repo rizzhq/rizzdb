@@ -606,6 +606,39 @@ mod tests {
         }
     }
 
+    /// `insertion_point` (Phase 7c: interpolation probe, then galloping) equals a plain
+    /// partition point for every id and every lower bound `from`, across gaps, partitions and
+    /// ids past either end.
+    #[test]
+    fn insertion_points_match_partition_points() {
+        let ids: Vec<RowId> = [0u64, 1, 2, 5, 6, 9, 10, 11, 40]
+            .iter()
+            .map(|s| RowId::new(PartitionId::ZERO, *s))
+            .chain(
+                [0u64, 3, 4]
+                    .iter()
+                    .map(|s| RowId::new(PartitionId::new(1), *s)),
+            )
+            .collect();
+        let rows: Vec<_> = ids.iter().map(|id| (*id, vec![Value::Int64(1)])).collect();
+        let seg = Segment::build(Timestamp::new(1), &[DataType::Int64], 4, rows);
+        let probes: Vec<RowId> = (0..45u64)
+            .map(|s| RowId::new(PartitionId::ZERO, s))
+            .chain((0..6u64).map(|s| RowId::new(PartitionId::new(1), s)))
+            .chain([RowId::new(PartitionId::new(2), 0)])
+            .collect();
+        for id in probes {
+            let expected = ids.partition_point(|x| *x < id);
+            for from in 0..=expected {
+                assert_eq!(
+                    seg.insertion_point(id, from),
+                    expected,
+                    "{id:?} from {from}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn packing_edges() {
         for values in [
