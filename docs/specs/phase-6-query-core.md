@@ -189,12 +189,21 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
 | 1 | Logical query types, binding, errors; reference evaluator and `matches` | ADR 0010 unit tests | — | Implemented | |
-| 2 | `nexdb-query`: `Reader`, conjunct extraction, scans, typed kernels, operators, planner, forced paths, `explain` | Planner, conjunct and kernel tests | 1 | Pending | |
+| 2 | `nexdb-query`: `Reader`, conjunct extraction, scans, typed kernels, operators, planner, forced paths, `explain` | Planner, conjunct and kernel tests | 1 | Implemented | |
 | 3 | History `Query` op and differential | Exit criteria 1–2 | 2 | Pending | |
 
 ## Implementation notes
 
 Clarifications made during implementation (added by implementation commits).
+
+- Item 2: kernels are tested through the cross-path tests in `crates/nexdb-query/tests/query.rs`
+  (every applicable forced path and auto against the reference evaluator on hand-made data,
+  with own writes and through a read-only view) instead of separate batch-level tests.
+- Item 2: groups are collected in a hash map and emitted sorted by key; float sums accumulate in
+  `RowId` order on every path, like the reference, so in practice they agree bit for bit — the
+  tolerance is kept for robustness, not relied upon.
+- Item 2: `explain` prints the plan without executing; the automatic fallback is reported by
+  `execute_traced` (`Trace { path, fallback }`) rather than an `explain_analyze` form.
 
 ## Review log
 

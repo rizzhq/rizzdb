@@ -1,0 +1,291 @@
+//! Planner, forced paths, `explain` and cross-path results (Phase 6 spec, exit criteria 3–4).
+
+#![allow(clippy::unwrap_used)]
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use nexdb_core::query::{
+    AccessPath, Order, Query, avg, col, count, count_star, lit, max, min, sum,
+};
+use nexdb_core::{ColumnId, Error, Row, TableId, Value};
+use nexdb_log::SimVfs;
+use nexdb_model::history::items_table;
+use nexdb_model::query::{evaluate, matches};
+use nexdb_query::{Reader, execute, execute_traced, explain};
+use nexdb_txn::{Engine, EngineConfig};
+
+const T: TableId = TableId::ZERO;
+const WAIT: Duration = Duration::from_secs(1);
+
+fn row(id: i64, cat: &str, value: Option<f64>) -> Row {
+    Row::new(vec![
+        Value::Int64(id),
+        Value::text(cat),
+        value.map_or(Value::Null, Value::float),
+        Value::Null,
+    ])
+}
+
+/// `items` with the `(id, category, value)` projection and the `category` index, both covered.
+fn engine() -> Engine {
+    let e = Engine::create(Arc::new(SimVfs::new(1)), EngineConfig::default()).unwrap();
+    e.create_table(items_table()).unwrap();
+    e.create_projection(
+        "items_p",
+        T,
+        vec![ColumnId::ZERO, ColumnId::new(1), ColumnId::new(2)],
+    )
+    .unwrap();
+    e.create_index("items_category", T, ColumnId::new(1))
+        .unwrap();
+    let mut tx = e.begin();
+    for (id, cat, v) in [
+        (1, "books", Some(10.0)),
+        (2, "toys", None),
+        (3, "books", Some(f64::NAN)),
+        (4, "toys", Some(-0.0)),
+        (5, "café", Some(30.0)),
+        (6, "books", Some(5.0)),
+    ] {
+        tx.insert(T, row(id, cat, v)).unwrap();
+    }
+    tx.commit().unwrap();
+    catch_up(&e);
+    e
+}
+
+fn catch_up(e: &Engine) {
+    let ts = e.visible_ts();
+    assert!(e.wait_for_coverage(nexdb_core::ProjectionId::ZERO, ts, WAIT));
+    assert!(e.wait_for_index(nexdb_core::IndexId::ZERO, ts, WAIT));
+}
+
+/// The query under every applicable path (and auto) equals the reference evaluator.
+fn check_all_paths(reader: &impl Reader, q: &Query) -> usize {
+    let def = reader.table_def(T).unwrap();
+    let expected = evaluate(&q.bind(&def).unwrap(), reader.scan(T).unwrap());
+    let mut answered = 0;
+    for force in [
+        None,
+        Some(AccessPath::Row),
+        Some(AccessPath::Column),
+        Some(AccessPath::Index),
+    ] {
+        let mut q = q.clone();
+        q.force = force;
+        match (&expected, execute(reader, &q)) {
+            (_, Err(Error::AccessPathUnavailable { .. })) => {}
+            (Ok(e), Ok(actual)) => {
+                matches(e, &actual).unwrap_or_else(|m| panic!("{force:?} {q:?}: {m}"));
+                answered += 1;
+            }
+            (Err(e), Err(a)) => assert_eq!(e, &a),
+            (e, a) => panic!("{force:?}: expected {e:?}, got {a:?}"),
+        }
+    }
+    answered
+}
+
+fn plan_text(e: &Engine, q: &Query) -> String {
+    explain(&e.begin(), q).unwrap().to_string()
+}
+
+#[test]
+fn selection_rules_and_explain() {
+    let e = engine();
+    let q = Query::table("items");
+    // Rule 1: pk equality → point lookup, even with an index conjunct.
+    assert_eq!(
+        plan_text(
+            &e,
+            &q.clone()
+                .filter(col("category").eq(lit("books")))
+                .filter(col("id").eq(lit(3)))
+        ),
+        "Project [id, category, value, payload]\n  Filter ((category = 'books') AND (id = 3))\n    RowPointLookup items key=3\n"
+    );
+    // Rule 2: index equality.
+    assert_eq!(
+        plan_text(
+            &e,
+            &q.clone()
+                .filter(col("category").eq(lit("books")))
+                .select(["id"])
+        ),
+        "Project [id]\n  Filter (category = 'books')\n    IndexLookup items_category value='books'\n"
+    );
+    // Rule 3: projection with every needed column, pushdown from a range conjunct.
+    assert_eq!(
+        plan_text(
+            &e,
+            &q.clone()
+                .filter(col("value").gt(lit(1.0)))
+                .group_by(["category"])
+                .agg(sum("value"))
+                .order_by("sum(value)", Order::Desc)
+                .limit(2)
+        ),
+        "Limit 2\n  Sort [sum(value) desc]\n    HashAggregate group=[category] aggs=[sum(value)]\n      Filter (value > 1.0)\n        ColumnScan items_p pushdown=value in (1.0, +∞)\n"
+    );
+    // Rule 4: payload is not projected → row store; pk range intersected.
+    assert_eq!(
+        plan_text(
+            &e,
+            &q.clone()
+                .filter(col("id").ge(lit(2)).and(lit(5).gt(col("id"))))
+        ),
+        "Project [id, category, value, payload]\n  Filter ((id >= 2) AND (5 > id))\n    RowRangeScan items range=[2, 5)\n"
+    );
+    assert_eq!(
+        plan_text(&e, &q.clone().force_access_path(AccessPath::Row)),
+        "Project [id, category, value, payload]\n  RowScan items (forced)\n"
+    );
+}
+
+#[test]
+fn only_top_level_usable_conjuncts_narrow() {
+    let e = engine();
+    let tx = e.begin();
+    let base = Query::table("items").select(["id", "category"]);
+    for (filter, scan) in [
+        (!col("category").eq(lit("books")), "ColumnScan items_p\n"),
+        (
+            col("category").eq(lit("books")).or(col("id").eq(lit(2))),
+            "ColumnScan items_p\n",
+        ),
+        (col("id").eq(lit(Value::Null)), "ColumnScan items_p\n"),
+        (col("id").ne(lit(5)), "ColumnScan items_p\n"),
+        (
+            lit(5).lt(col("id")),
+            "ColumnScan items_p pushdown=id in (5, +∞)\n",
+        ),
+    ] {
+        let q = base.clone().filter(filter);
+        let text = explain(&tx, &q).unwrap().to_string();
+        assert!(text.ends_with(scan), "{text}");
+        let mut row = q.clone();
+        row.force = Some(AccessPath::Row);
+        let row_text = explain(&tx, &row).unwrap().to_string();
+        if text.contains("(5, +∞)") {
+            assert!(
+                row_text.contains("RowRangeScan items range=(5, +∞)"),
+                "{row_text}"
+            );
+        } else {
+            assert!(row_text.contains("RowScan items (forced)"), "{row_text}");
+        }
+        assert!(check_all_paths(&tx, &q) >= 2);
+    }
+    // An empty pk intersection returns no rows on every path.
+    let q = base.filter(col("id").gt(lit(4)).and(col("id").lt(lit(3))));
+    assert!(explain(&tx, &q).unwrap().to_string().contains("ColumnScan"));
+    let mut row = q.clone();
+    row.force = Some(AccessPath::Row);
+    assert!(execute(&tx, &row).unwrap().rows.is_empty());
+    check_all_paths(&tx, &q);
+}
+
+#[test]
+fn forced_paths_fail_instead_of_falling_back() {
+    let e = engine();
+    let tx = e.begin();
+    let q = Query::table("items").select(["payload"]);
+    assert_eq!(
+        execute(&tx, &q.clone().force_access_path(AccessPath::Column)),
+        Err(Error::AccessPathUnavailable {
+            path: AccessPath::Column
+        })
+    );
+    assert_eq!(
+        execute(&tx, &q.force_access_path(AccessPath::Index)),
+        Err(Error::AccessPathUnavailable {
+            path: AccessPath::Index
+        })
+    );
+    drop(tx);
+    // A lagging projection and index: forced paths say NotCovered, auto falls back.
+    let mut tx = e.begin();
+    tx.insert(T, row(7, "books", Some(1.0))).unwrap();
+    tx.commit().unwrap();
+    let tx = e.begin();
+    let q = Query::table("items")
+        .filter(col("category").eq(lit("books")))
+        .agg(count_star());
+    for path in [AccessPath::Column, AccessPath::Index] {
+        assert!(matches!(
+            execute(&tx, &q.clone().force_access_path(path)),
+            Err(Error::NotCovered { .. })
+        ));
+    }
+    let (result, trace) = execute_traced(&tx, &q).unwrap();
+    assert!(trace.fallback);
+    assert_eq!(trace.path, AccessPath::Row);
+    assert_eq!(result.rows, vec![vec![Value::Int64(4)]]);
+    drop(tx);
+    catch_up(&e);
+    let (_, trace) = execute_traced(&e.begin(), &q).unwrap();
+    assert_eq!((trace.path, trace.fallback), (AccessPath::Index, false));
+}
+
+#[test]
+fn every_path_agrees_with_own_writes() {
+    let e = engine();
+    let mut tx = e.begin();
+    let (r1, _) = tx.get_by_pk(T, &Value::Int64(1)).unwrap().unwrap();
+    tx.update(T, r1, row(1, "toys", Some(7.0))).unwrap();
+    tx.insert(T, row(9, "books", Some(2.0))).unwrap();
+    let (r6, _) = tx.get_by_pk(T, &Value::Int64(6)).unwrap().unwrap();
+    tx.delete(T, r6).unwrap();
+    let queries = [
+        Query::table("items")
+            .filter(col("category").eq(lit("books")))
+            .select(["id", "value"]),
+        Query::table("items")
+            .filter(col("category").eq(lit("toys")))
+            .agg(count_star())
+            .agg(count("value"))
+            .agg(sum("value"))
+            .agg(min("value"))
+            .agg(max("value"))
+            .agg(avg("id")),
+        Query::table("items")
+            .group_by(["category", "value"])
+            .agg(count_star())
+            .order_by("count(*)", Order::Desc),
+        Query::table("items")
+            .filter(col("value").ge(lit(5.0)).or(col("value").is_null()))
+            .select(["id"])
+            .order_by("id", Order::Desc)
+            .limit(3),
+        Query::table("items")
+            .filter(col("id").lt(lit(4)))
+            .agg(sum("id")),
+    ];
+    for q in &queries {
+        assert!(check_all_paths(&tx, q) >= 2, "{q:?}");
+    }
+    // And through a read-only view.
+    let view = e.read_at(e.visible_ts()).unwrap();
+    for q in &queries {
+        check_all_paths(&view, q);
+    }
+}
+
+#[test]
+fn int64_sum_overflow_is_an_error_on_every_path() {
+    let e = engine();
+    let mut tx = e.begin();
+    tx.insert(T, row(i64::MAX, "books", None)).unwrap();
+    tx.commit().unwrap();
+    catch_up(&e);
+    let q = Query::table("items")
+        .filter(col("category").eq(lit("books")))
+        .agg(sum("id"));
+    for path in [AccessPath::Row, AccessPath::Column, AccessPath::Index] {
+        assert_eq!(
+            execute(&e.begin(), &q.clone().force_access_path(path)),
+            Err(Error::NumericOverflow)
+        );
+    }
+}

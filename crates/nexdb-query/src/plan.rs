@@ -1,0 +1,360 @@
+//! Access-path selection and plans (Phase 6 spec, "Conjunct extraction", "Selection rules",
+//! "Forced path", "Explain").
+
+use std::fmt;
+use std::ops::Bound;
+
+use nexdb_core::query::{AccessPath, BoundExpr, BoundQuery, CmpOp, Order, Query};
+use nexdb_core::{
+    ColumnId, DataType, Error, IndexDef, KeyRange, ProjectionDef, Result, TableDef, TableId, Value,
+    ValueRange,
+};
+
+use crate::reader::Reader;
+
+/// How rows are read.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Scan {
+    /// Primary-key point lookup.
+    RowPoint {
+        /// The key.
+        key: Value,
+    },
+    /// Primary-key range scan.
+    RowRange {
+        /// Intersected bounds; may be empty.
+        range: KeyRange,
+    },
+    /// Full row-store scan.
+    RowFull,
+    /// Projection scan with an optional one-column pushdown.
+    Column {
+        /// The projection.
+        projection: ProjectionDef,
+        /// Pushed-down range.
+        pushdown: Option<ValueRange>,
+    },
+    /// Bitmap index lookup.
+    Index {
+        /// The index.
+        index: IndexDef,
+        /// The looked-up value.
+        value: Value,
+    },
+}
+
+impl Scan {
+    /// The access path.
+    pub fn path(&self) -> AccessPath {
+        match self {
+            Self::RowPoint { .. } | Self::RowRange { .. } | Self::RowFull => AccessPath::Row,
+            Self::Column { .. } => AccessPath::Column,
+            Self::Index { .. } => AccessPath::Index,
+        }
+    }
+}
+
+/// A planned query.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Plan {
+    /// The table.
+    pub table: TableId,
+    /// Its definition at the snapshot.
+    pub def: TableDef,
+    /// The bound query.
+    pub query: BoundQuery,
+    /// Columns the operators read, in batch order.
+    pub needed: Vec<ColumnId>,
+    /// The scan.
+    pub scan: Scan,
+    /// Whether the path was forced (no fallback).
+    pub forced: bool,
+}
+
+/// A usable conjunct: `column op literal` with `op` not `<>` and a non-NULL literal, from the
+/// top-level `AND` only.
+fn usable_conjuncts(filter: Option<&BoundExpr>) -> Vec<(ColumnId, CmpOp, Value)> {
+    filter
+        .map(BoundExpr::conjuncts)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(BoundExpr::as_column_cmp)
+        .filter(|(_, op, _)| *op != CmpOp::Ne)
+        .map(|(c, op, v)| (c, op, v.clone()))
+        .collect()
+}
+
+/// The tighter of two lower (`lower = true`) or upper bounds.
+fn tighter(a: Bound<Value>, b: Bound<Value>, lower: bool) -> Bound<Value> {
+    use Bound::{Excluded, Included, Unbounded};
+    match (a, b) {
+        (Unbounded, x) | (x, Unbounded) => x,
+        (a, b) => {
+            let (av, bv) = match (&a, &b) {
+                (Included(x) | Excluded(x), Included(y) | Excluded(y)) => (x.clone(), y.clone()),
+                _ => unreachable!("bounded"),
+            };
+            match av.cmp(&bv) {
+                std::cmp::Ordering::Equal => {
+                    if matches!(a, Excluded(_)) {
+                        a
+                    } else {
+                        b
+                    }
+                }
+                std::cmp::Ordering::Greater => {
+                    if lower {
+                        a
+                    } else {
+                        b
+                    }
+                }
+                std::cmp::Ordering::Less => {
+                    if lower {
+                        b
+                    } else {
+                        a
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The intersected range of the primary-key conjuncts, if there are any.
+fn pk_range(def: &TableDef, conjuncts: &[(ColumnId, CmpOp, Value)]) -> Option<KeyRange> {
+    let mut range = KeyRange::all();
+    let mut any = false;
+    for (_, op, v) in conjuncts.iter().filter(|(c, _, _)| *c == def.primary_key) {
+        any = true;
+        let (lower, upper) = match op {
+            CmpOp::Eq => (Bound::Included(v.clone()), Bound::Included(v.clone())),
+            CmpOp::Gt => (Bound::Excluded(v.clone()), Bound::Unbounded),
+            CmpOp::Ge => (Bound::Included(v.clone()), Bound::Unbounded),
+            CmpOp::Lt => (Bound::Unbounded, Bound::Excluded(v.clone())),
+            CmpOp::Le => (Bound::Unbounded, Bound::Included(v.clone())),
+            CmpOp::Ne => unreachable!("filtered"),
+        };
+        range.lower = tighter(range.lower, lower, true);
+        range.upper = tighter(range.upper, upper, false);
+    }
+    any.then_some(range)
+}
+
+fn row_scan(def: &TableDef, conjuncts: &[(ColumnId, CmpOp, Value)]) -> Scan {
+    if let Some((_, _, key)) = conjuncts
+        .iter()
+        .find(|(c, op, _)| *c == def.primary_key && *op == CmpOp::Eq)
+    {
+        return Scan::RowPoint { key: key.clone() };
+    }
+    match pk_range(def, conjuncts) {
+        Some(range) => Scan::RowRange { range },
+        None => Scan::RowFull,
+    }
+}
+
+fn index_scan(indexes: &[IndexDef], conjuncts: &[(ColumnId, CmpOp, Value)]) -> Option<Scan> {
+    indexes.iter().find_map(|index| {
+        conjuncts
+            .iter()
+            .find(|(c, op, _)| *c == index.column && *op == CmpOp::Eq)
+            .map(|(_, _, v)| Scan::Index {
+                index: index.clone(),
+                value: v.clone(),
+            })
+    })
+}
+
+fn column_scan(
+    def: &TableDef,
+    projections: &[ProjectionDef],
+    needed: &[ColumnId],
+    conjuncts: &[(ColumnId, CmpOp, Value)],
+) -> Option<Scan> {
+    let projection = projections
+        .iter()
+        .find(|p| needed.iter().all(|c| p.columns.contains(c)))?;
+    let pushdown = conjuncts
+        .iter()
+        .find(|(c, _, _)| {
+            projection.columns.contains(c) && def.columns[c.index()].data_type != DataType::Json
+        })
+        .map(|(c, op, v)| {
+            let (lower, upper) = match op {
+                CmpOp::Eq => (Bound::Included(v.clone()), Bound::Included(v.clone())),
+                CmpOp::Gt => (Bound::Excluded(v.clone()), Bound::Unbounded),
+                CmpOp::Ge => (Bound::Included(v.clone()), Bound::Unbounded),
+                CmpOp::Lt => (Bound::Unbounded, Bound::Excluded(v.clone())),
+                CmpOp::Le => (Bound::Unbounded, Bound::Included(v.clone())),
+                CmpOp::Ne => unreachable!("filtered"),
+            };
+            ValueRange {
+                column: *c,
+                lower,
+                upper,
+            }
+        });
+    Some(Scan::Column {
+        projection: projection.clone(),
+        pushdown,
+    })
+}
+
+/// Plans a query by the rules, or by its forced path.
+pub fn plan(reader: &impl Reader, query: &Query) -> Result<Plan> {
+    let table = reader.table_id(&query.table)?;
+    let def = reader.table_def(table)?;
+    let bound = query.bind(&def)?;
+    let needed = bound.needed_columns();
+    let conjuncts = usable_conjuncts(bound.filter.as_ref());
+    let projections = reader.projections_of(table);
+    let indexes = reader.indexes_of(table);
+    let unavailable = |path| Error::AccessPathUnavailable { path };
+    let scan = match query.force {
+        Some(AccessPath::Row) => row_scan(&def, &conjuncts),
+        Some(AccessPath::Index) => {
+            index_scan(&indexes, &conjuncts).ok_or_else(|| unavailable(AccessPath::Index))?
+        }
+        Some(AccessPath::Column) => column_scan(&def, &projections, &needed, &conjuncts)
+            .ok_or_else(|| unavailable(AccessPath::Column))?,
+        None => match row_scan(&def, &conjuncts) {
+            point @ Scan::RowPoint { .. } => point,
+            row => index_scan(&indexes, &conjuncts)
+                .or_else(|| column_scan(&def, &projections, &needed, &conjuncts))
+                .unwrap_or(row),
+        },
+    };
+    Ok(Plan {
+        table,
+        def,
+        query: bound,
+        needed,
+        scan,
+        forced: query.force.is_some(),
+    })
+}
+
+impl Plan {
+    /// The same plan on the row store (the automatic fallback).
+    pub fn on_rows(&self) -> Self {
+        let conjuncts = usable_conjuncts(self.query.filter.as_ref());
+        Self {
+            scan: row_scan(&self.def, &conjuncts),
+            ..self.clone()
+        }
+    }
+
+    fn column_name(&self, c: ColumnId) -> &str {
+        &self.def.columns[c.index()].name
+    }
+
+    fn expr(&self, e: &BoundExpr) -> String {
+        match e {
+            BoundExpr::Column(c, _) => self.column_name(*c).to_owned(),
+            BoundExpr::Literal(v) => literal(v),
+            BoundExpr::Cmp(op, a, b) => {
+                format!("({} {} {})", self.expr(a), op.symbol(), self.expr(b))
+            }
+            BoundExpr::And(a, b) => format!("({} AND {})", self.expr(a), self.expr(b)),
+            BoundExpr::Or(a, b) => format!("({} OR {})", self.expr(a), self.expr(b)),
+            BoundExpr::Not(a) => format!("(NOT {})", self.expr(a)),
+            BoundExpr::IsNull(a) => format!("({} IS NULL)", self.expr(a)),
+        }
+    }
+
+    fn bound(b: &Bound<Value>, lower: bool) -> String {
+        match (b, lower) {
+            (Bound::Unbounded, true) => "(-∞".to_owned(),
+            (Bound::Unbounded, false) => "+∞)".to_owned(),
+            (Bound::Included(v), true) => format!("[{}", literal(v)),
+            (Bound::Excluded(v), true) => format!("({}", literal(v)),
+            (Bound::Included(v), false) => format!("{}]", literal(v)),
+            (Bound::Excluded(v), false) => format!("{})", literal(v)),
+        }
+    }
+}
+
+fn literal(v: &Value) -> String {
+    match v {
+        Value::Null => "NULL".to_owned(),
+        Value::Bool(b) => b.to_string(),
+        Value::Int64(i) => i.to_string(),
+        Value::Float64(f) => format!("{:?}", f.get()),
+        Value::Text(s) => format!("'{s}'"),
+        Value::Json(j) => format!("json'{}'", j.as_str()),
+    }
+}
+
+impl fmt::Display for Plan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut lines = Vec::new();
+        let q = &self.query;
+        if let Some(n) = q.limit {
+            lines.push(format!("Limit {n}"));
+        }
+        if !q.order_by.is_empty() {
+            let keys: Vec<String> = q
+                .order_by
+                .iter()
+                .map(|(i, o)| {
+                    let dir = if *o == Order::Desc { "desc" } else { "asc" };
+                    format!("{} {dir}", q.output[*i].0)
+                })
+                .collect();
+            lines.push(format!("Sort [{}]", keys.join(", ")));
+        }
+        if q.is_aggregate() {
+            let groups: Vec<&str> = q.group_by.iter().map(|c| self.column_name(*c)).collect();
+            let aggs: Vec<&str> = q.output[q.group_by.len()..]
+                .iter()
+                .map(|(n, _)| n.as_str())
+                .collect();
+            lines.push(format!(
+                "HashAggregate group=[{}] aggs=[{}]",
+                groups.join(", "),
+                aggs.join(", ")
+            ));
+        } else {
+            let cols: Vec<&str> = q.output.iter().map(|(n, _)| n.as_str()).collect();
+            lines.push(format!("Project [{}]", cols.join(", ")));
+        }
+        if let Some(filter) = &q.filter {
+            lines.push(format!("Filter {}", self.expr(filter)));
+        }
+        let table = &self.def.name;
+        lines.push(match &self.scan {
+            Scan::RowPoint { key } => format!("RowPointLookup {table} key={}", literal(key)),
+            Scan::RowRange { range } => format!(
+                "RowRangeScan {table} range={}, {}",
+                Self::bound(&range.lower, true),
+                Self::bound(&range.upper, false)
+            ),
+            Scan::RowFull => format!("RowScan {table}"),
+            Scan::Column {
+                projection,
+                pushdown,
+            } => match pushdown {
+                None => format!("ColumnScan {}", projection.name),
+                Some(r) => format!(
+                    "ColumnScan {} pushdown={} in {}, {}",
+                    projection.name,
+                    self.column_name(r.column),
+                    Self::bound(&r.lower, true),
+                    Self::bound(&r.upper, false)
+                ),
+            },
+            Scan::Index { index, value } => {
+                format!("IndexLookup {} value={}", index.name, literal(value))
+            }
+        });
+        if self.forced {
+            let last = lines.len() - 1;
+            lines[last].push_str(" (forced)");
+        }
+        for (depth, line) in lines.iter().enumerate() {
+            writeln!(f, "{}{line}", "  ".repeat(depth))?;
+        }
+        Ok(())
+    }
+}
