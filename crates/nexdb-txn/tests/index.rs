@@ -110,3 +110,220 @@ fn index_ddl_counts_in_catalog_versions_and_survives_recovery() {
     insert(&e, &[(4, "d")]);
     assert_eq!(e.create_index("k", T, CAT).unwrap().0, IndexId::new(2));
 }
+
+fn engine(capacity: usize) -> Engine {
+    let config = EngineConfig {
+        stream_capacity: capacity,
+        ..EngineConfig::default()
+    };
+    let e = Engine::create(Arc::new(SimVfs::new(1)), config).unwrap();
+    e.create_table(table()).unwrap();
+    e.create_index("i", T, CAT).unwrap();
+    e
+}
+
+fn set_cat(e: &Engine, id: i64, cat: &str) -> Timestamp {
+    let mut tx = e.begin();
+    let (rid, _) = tx.get_by_pk(T, &Value::Int64(id)).unwrap().unwrap();
+    tx.update(T, rid, row(id, cat)).unwrap();
+    tx.commit().unwrap().unwrap()
+}
+
+fn delete(e: &Engine, id: i64) -> Timestamp {
+    let mut tx = e.begin();
+    let (rid, _) = tx.get_by_pk(T, &Value::Int64(id)).unwrap().unwrap();
+    tx.delete(T, rid).unwrap();
+    tx.commit().unwrap().unwrap()
+}
+
+/// Index path equals scan path at this snapshot, for every category and the facets.
+fn assert_same(e: &Engine, ts: Timestamp) {
+    let view = e.read_at(ts).unwrap();
+    for cat in ["a", "b", "c", "x"] {
+        let v = Value::text(cat);
+        assert_eq!(
+            view.index_lookup(I, &v).unwrap(),
+            view.lookup_by_scan(I, &v).unwrap(),
+            "{cat} at {ts}"
+        );
+    }
+    assert_eq!(
+        view.facet_counts(I).unwrap(),
+        view.facets_by_scan(I).unwrap()
+    );
+}
+
+fn stat(
+    e: &Engine,
+    f: impl Fn(&nexdb_txn::IndexStats) -> &std::sync::atomic::AtomicUsize,
+) -> usize {
+    f(e.index_stats()).load(std::sync::atomic::Ordering::Relaxed)
+}
+
+const WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+#[test]
+fn lookup_and_facets_with_recheck_and_overlay() {
+    let e = engine(1_000);
+    insert(&e, &[(1, "a"), (2, "a"), (3, "b"), (4, "c")]);
+    assert_eq!(e.index_lifecycle(I), Some(nexdb_txn::Lifecycle::Registered));
+    assert!(e.wait_for_index(I, e.visible_ts(), WAIT));
+    set_cat(&e, 1, "b"); // stale bit 1 under "a"
+    delete(&e, 4); // stale bit 4 under "c"
+    assert!(e.wait_for_index(I, e.visible_ts(), WAIT));
+    let ts = e.visible_ts();
+    assert_same(&e, ts);
+    let tx = e.begin();
+    assert_eq!(
+        tx.facet_counts(I).unwrap(),
+        vec![(Value::text("a"), 1), (Value::text("b"), 2)],
+        "zeros dropped; counts after recheck"
+    );
+    assert!(stat(&e, |s| &s.false_positives) >= 2);
+    drop(tx);
+
+    let mut tx = e.begin();
+    let (r2, _) = tx.get_by_pk(T, &Value::Int64(2)).unwrap().unwrap();
+    tx.update(T, r2, row(2, "b")).unwrap(); // own update a → b
+    tx.insert(T, row(5, "x")).unwrap(); // own insert, value no committed row has
+    let (r3, _) = tx.get_by_pk(T, &Value::Int64(3)).unwrap().unwrap();
+    tx.delete(T, r3).unwrap(); // own delete
+    assert_eq!(tx.facet_counts(I).unwrap(), tx.facets_by_scan(I).unwrap());
+    assert_eq!(
+        tx.facet_counts(I).unwrap(),
+        vec![(Value::text("b"), 2), (Value::text("x"), 1)]
+    );
+    for cat in ["a", "b", "x"] {
+        let v = Value::text(cat);
+        assert_eq!(
+            tx.index_lookup(I, &v).unwrap(),
+            tx.lookup_by_scan(I, &v).unwrap()
+        );
+    }
+    // Error order: unknown index, then type (Null is a mismatch), then coverage.
+    assert_eq!(
+        tx.index_lookup(IndexId::new(9), &Value::Null),
+        Err(Error::UnknownIndex {
+            index: IndexId::new(9)
+        })
+    );
+    for v in [Value::Null, Value::Int64(1)] {
+        assert_eq!(
+            tx.index_lookup(I, &v),
+            Err(Error::TypeMismatch { column: CAT })
+        );
+        assert_eq!(
+            tx.lookup_by_scan(I, &v),
+            Err(Error::TypeMismatch { column: CAT })
+        );
+    }
+}
+
+#[test]
+fn lagging_index_is_not_covered_and_the_scan_path_answers() {
+    let e = engine(1_000);
+    insert(&e, &[(1, "a")]);
+    let tx = e.begin();
+    assert!(matches!(
+        tx.index_lookup(I, &Value::text("a")),
+        Err(Error::NotCovered { coverage: None, .. })
+    ));
+    assert_eq!(tx.lookup_by_scan(I, &Value::text("a")).unwrap().len(), 1);
+    drop(tx);
+    assert!(e.wait_for_index(I, e.visible_ts(), WAIT));
+    insert(&e, &[(2, "a")]);
+    let tx = e.begin();
+    assert!(matches!(
+        tx.index_lookup(I, &Value::text("a")),
+        Err(Error::NotCovered {
+            coverage: Some(_),
+            ..
+        })
+    ));
+    drop(tx);
+    assert!(e.wait_for_index(I, e.visible_ts(), WAIT));
+    assert_eq!(e.index_lifecycle(I), Some(nexdb_txn::Lifecycle::Ready));
+    assert_same(&e, e.visible_ts());
+}
+
+#[test]
+fn rebuild_cancels_the_subscription_and_rebuilds() {
+    let e = engine(1_000);
+    insert(&e, &[(1, "a"), (2, "b")]);
+    assert!(e.wait_for_index(I, e.visible_ts(), WAIT));
+    let old = e.read_at(e.visible_ts()).unwrap();
+    assert_eq!(e.subscription_count(), 1);
+    e.rebuild_index(I);
+    assert_eq!(e.index_lifecycle(I), Some(nexdb_txn::Lifecycle::Registered));
+    insert(&e, &[(3, "a")]);
+    assert_eq!(
+        e.subscription_count(),
+        0,
+        "the cancelled subscription is dropped"
+    );
+    assert!(e.wait_for_index(I, e.visible_ts(), WAIT));
+    assert_eq!(e.subscription_count(), 1);
+    assert!(
+        !e.wait_for_index(I, old.snapshot().read_ts, WAIT),
+        "below the rebuilt Tb: permanent"
+    );
+    assert!(matches!(
+        old.index_lookup(I, &Value::text("a")),
+        Err(Error::NotCovered { .. })
+    ));
+    assert_same(&e, e.visible_ts());
+    assert_eq!(stat(&e, |s| &s.rebuilds), 1);
+    assert_eq!(stat(&e, |s| &s.builds), 2);
+}
+
+#[test]
+fn disconnect_resets_and_rebuilds() {
+    let e = engine(2);
+    insert(&e, &[(1, "a")]);
+    assert!(e.wait_for_index(I, e.visible_ts(), WAIT));
+    for k in 2..6 {
+        insert(&e, &[(k, "b")]);
+    }
+    e.maintain();
+    assert_eq!(stat(&e, |s| &s.resets), 1);
+    assert!(e.wait_for_index(I, e.visible_ts(), WAIT));
+    assert_same(&e, e.visible_ts());
+}
+
+#[test]
+fn gc_prunes_bits_but_keeps_those_a_retained_version_needs() {
+    let e = engine(1_000);
+    insert(&e, &[(1, "a"), (2, "a"), (3, "b")]);
+    assert!(e.wait_for_index(I, e.visible_ts(), WAIT));
+    let pin = e.read_at(e.visible_ts()).unwrap();
+    set_cat(&e, 1, "b");
+    delete(&e, 3);
+    assert!(e.wait_for_index(I, e.visible_ts(), WAIT));
+    e.gc();
+    assert_eq!(
+        stat(&e, |s| &s.bits_pruned),
+        0,
+        "the pin still sees 1 = a and 3 = b"
+    );
+    assert!(stat(&e, |s| &s.bits_kept_for_older) >= 2);
+    assert_same(&e, pin.snapshot().read_ts);
+    drop(pin);
+    e.gc();
+    assert_eq!(stat(&e, |s| &s.bits_pruned), 2, "1 under a, 3 under b");
+    assert_same(&e, e.visible_ts());
+    assert_eq!(e.index_coverage(I).unwrap().lower, e.horizon());
+}
+
+#[test]
+fn indexes_survive_recovery_as_definitions() {
+    let vfs = SimVfs::new(3);
+    let e = Engine::create(Arc::new(vfs.clone()), EngineConfig::default()).unwrap();
+    e.create_table(table()).unwrap();
+    e.create_index("i", T, CAT).unwrap();
+    insert(&e, &[(1, "a"), (2, "b")]);
+    drop(e);
+    let e = Engine::open(Arc::new(vfs.crash(1)), EngineConfig::default()).unwrap();
+    assert_eq!(e.index_lifecycle(I), Some(nexdb_txn::Lifecycle::Registered));
+    assert!(e.wait_for_index(I, e.visible_ts(), WAIT));
+    assert_same(&e, e.visible_ts());
+}

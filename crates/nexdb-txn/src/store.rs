@@ -116,7 +116,6 @@ impl VersionStore {
         t.max(p).max(i).unwrap_or(CatalogVersion::ZERO)
     }
 
-    #[allow(dead_code)] // used by index queries (phase-5/2)
     pub fn index_def(&self, version: CatalogVersion, index: IndexId) -> Result<&IndexDef> {
         self.indexes
             .iter()
@@ -210,6 +209,27 @@ impl VersionStore {
             .iter()
             .filter_map(|(id, chain)| visible_in(chain, ts).map(|r| (*id, r.clone())))
             .collect()
+    }
+
+    /// Each row's retained versions at `horizon` (the version visible at `horizon`, then all
+    /// newer ones, ADR 0006), oldest first; `None` is a tombstone. Rows without any are skipped.
+    pub fn retained_at(
+        &self,
+        table: TableId,
+        horizon: Timestamp,
+    ) -> impl Iterator<Item = (RowId, Vec<Option<&Row>>)> {
+        self.table(table)
+            .rows
+            .iter()
+            .filter_map(move |(id, chain)| {
+                let start = chain
+                    .iter()
+                    .rposition(|v| v.commit_ts <= horizon)
+                    .unwrap_or(0);
+                let versions: Vec<Option<&Row>> =
+                    chain[start..].iter().map(|v| v.row.as_ref()).collect();
+                (!versions.is_empty()).then_some((*id, versions))
+            })
     }
 
     /// The committed row visible at `ts`.

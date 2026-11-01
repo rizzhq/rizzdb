@@ -204,7 +204,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
 | 1 | Index DDL end to end (core types, record, codec, state, checkpoint, recovery, engine catalog versions, model alignment) | Codec/state/recovery tests; catalog-version test | — | Implemented | |
-| 2 | Index state, lifecycle, pump, prune, cancel, queries, engine API | Unit tests; property test; loom models | 1 | Pending | |
+| 2 | Index state, lifecycle, pump, prune, cancel, queries, engine API | Unit tests; property test; loom models | 1 | Implemented | |
 | 3 | History ops, differentials A and B, crash harness, stress | Exit criteria 1, 3, 4, 5 | 2 | Pending | |
 
 ## Implementation notes
@@ -214,6 +214,19 @@ Clarifications made during implementation (added by implementation commits).
 - Item 1: model alignment for index DDL moves to item 3, where histories first create an index.
   `create_index` publishes the DDL record on the commit stream like other DDL; index state is
   attached in item 2.
+- Item 2: prune is split into `KeepSets::compute` (store read lock) and
+  `IndexState::apply_prune` (index write lock), and the coverage check plus `Arc` clone is
+  `IndexState::capture`, so the loom models run the engine's own code. Both models were checked
+  against mutants (no `complete_through > applied` skip; capture ignoring coverage) and fail on
+  them. Bitmaps are copy-on-write (`Arc::make_mut` in pump): a pump while a query holds the
+  bitmaps clones them, which is acceptable at P0 sizes and is measured in Phase 7.
+- Item 2: `Subscription::push` refuses a cancelled subscription, so `publish`'s `retain` drops it
+  on the next commit; `Engine::subscription_count` exposes this to tests.
+- Item 2: a build that sees a reset (epoch change) on install cancels its subscription and stays
+  `Registered` (`discarded_builds`).
+- Item 2: property test (200 seeds × 80 steps, stream capacity 8, rebuilds): observed 19 786
+  covered checks, 1 220 pruned bits, 2 394 bits kept only for an older retained version;
+  minimums 5 000 / 300 / 600.
 
 ## Review log
 

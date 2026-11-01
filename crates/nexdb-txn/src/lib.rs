@@ -2,9 +2,11 @@
 //! commit section on top of the durable layer, snapshot pins and version GC.
 //!
 //! Locks (Phase 2 spec, "Locks"): `commit` → `store`; the registry lock is a leaf. Every public
-//! operation takes the store lock at most once.
+//! operation takes the store lock at most once, except index queries (Phase 5 spec, "Locks"),
+//! which take it twice with the index lock in between; the pin keeps `read_ts` readable.
 
 mod executor;
+mod index;
 mod projection;
 pub mod registry;
 pub mod repr;
@@ -14,6 +16,7 @@ mod sync;
 mod txn;
 
 pub use executor::{Executor, Step, ThreadExecutor};
+pub use index::IndexStats;
 pub use projection::{Lifecycle, ProjectionStats};
 pub use registry::{SnapshotPin, SnapshotRegistry};
 pub use repr::Representation;
@@ -154,6 +157,10 @@ pub struct EngineInner {
     pub(crate) projections: projection::Projections,
     /// Run-wide projection counters.
     pub(crate) projection_stats: ProjectionStats,
+    /// Bitmap index states (map lock is a leaf).
+    pub(crate) indexes: index::Indexes,
+    /// Run-wide index counters.
+    pub(crate) index_stats: IndexStats,
     /// Whether a background executor runs maintenance.
     background: AtomicBool,
     /// The commit section; a plain std mutex (not modelled by loom).
@@ -235,12 +242,22 @@ impl EngineInner {
                 ))),
             );
         }
+        let indexes = state
+            .indexes
+            .values()
+            .map(|(def, _)| {
+                let state = index::IndexState::new(def.clone());
+                (def.id, Arc::new(RwLock::new(state)))
+            })
+            .collect();
         let background = AtomicBool::new(config.executor.is_some());
         Self {
             config,
             maintenance: std::sync::Mutex::new(()),
             projections: RwLock::new(projections),
             projection_stats: ProjectionStats::default(),
+            indexes: RwLock::new(indexes),
+            index_stats: IndexStats::default(),
             background,
             commit: std::sync::Mutex::new(CommitSection {
                 durable,
@@ -269,8 +286,8 @@ impl EngineInner {
         Ok((pin.ts(), pin, sub))
     }
 
-    /// One maintenance step: advances every projection (Phase 4). The only code that changes a
-    /// projection's structure.
+    /// One maintenance step: advances every projection (Phase 4) and index (Phase 5). The only
+    /// code that changes a projection's structure or sets index bits.
     pub fn maintain(&self) -> Step {
         let Ok(_guard) = self.maintenance.try_lock() else {
             return Step::Idle; // another caller is maintaining
@@ -278,6 +295,9 @@ impl EngineInner {
         let mut progress = false;
         for state in self.projection_states() {
             progress |= self.maintain_projection(&state);
+        }
+        for state in self.index_states() {
+            progress |= self.maintain_index(&state);
         }
         if progress { Step::Progress } else { Step::Idle }
     }
@@ -299,6 +319,28 @@ impl EngineInner {
         &self.projection_stats
     }
 
+    /// An index's current coverage (`None` while not built).
+    pub fn index_coverage(&self, i: IndexId) -> Option<nexdb_core::SnapshotInterval> {
+        let state = self.index_state(i)?;
+        read(&state).coverage()
+    }
+
+    /// An index's lifecycle state.
+    pub fn index_lifecycle(&self, i: IndexId) -> Option<Lifecycle> {
+        let state = self.index_state(i)?;
+        Some(read(&state).lifecycle)
+    }
+
+    /// Run-wide index counters.
+    pub fn index_stats(&self) -> &IndexStats {
+        &self.index_stats
+    }
+
+    /// Resets an index (cancelling its subscription); maintenance rebuilds it. Not DDL.
+    pub fn rebuild_index(&self, i: IndexId) {
+        self.request_rebuild(i);
+    }
+
     /// Requests a compaction of a projection; maintenance performs it in two steps.
     pub fn compact(&self, p: ProjectionId) {
         self.request_compaction(p);
@@ -318,13 +360,49 @@ impl EngineInner {
         ts: Timestamp,
         timeout: std::time::Duration,
     ) -> bool {
+        self.wait_until_covered(
+            || {
+                self.projection_state(p)
+                    .map(|state| read(&state).coverage())
+            },
+            ts,
+            timeout,
+            &format!("projection {p}"),
+        )
+    }
+
+    /// [`EngineInner::wait_for_coverage`] for index `i`.
+    ///
+    /// # Panics
+    ///
+    /// As [`EngineInner::wait_for_coverage`].
+    pub fn wait_for_index(&self, i: IndexId, ts: Timestamp, timeout: std::time::Duration) -> bool {
+        self.wait_until_covered(
+            || self.index_state(i).map(|state| read(&state).coverage()),
+            ts,
+            timeout,
+            &format!("index {i}"),
+        )
+    }
+
+    /// `coverage` returns `None` for an unknown representation, else its coverage.
+    fn wait_until_covered(
+        &self,
+        coverage: impl Fn() -> Option<Option<nexdb_core::SnapshotInterval>>,
+        ts: Timestamp,
+        timeout: std::time::Duration,
+        what: &str,
+    ) -> bool {
         let deadline = std::time::Instant::now() + timeout;
         let mut idle = 0;
         loop {
-            if self.poisoned() || self.projection_state(p).is_none() {
+            if self.poisoned() {
                 return false;
             }
-            match self.projection_coverage(p) {
+            let Some(coverage) = coverage() else {
+                return false;
+            };
+            match coverage {
                 Some(c) if c.contains(ts) => return true,
                 Some(c) if ts < c.lower => return false,
                 _ => {}
@@ -341,7 +419,7 @@ impl EngineInner {
                     idle += 1;
                     assert!(
                         idle < 3,
-                        "projection {p} cannot cover {ts} although maintenance is idle"
+                        "{what} cannot cover {ts} although maintenance is idle"
                     );
                 }
                 _ => idle = 0,
@@ -380,6 +458,12 @@ impl EngineInner {
     /// The row store's coverage for a table.
     pub fn coverage(&self, table: TableId) -> Option<nexdb_core::SnapshotInterval> {
         Representation::coverage(&*read(&self.store), table)
+    }
+
+    /// Number of live commit-stream subscriptions (tests: cancelled ones are dropped on the next
+    /// publish).
+    pub fn subscription_count(&self) -> usize {
+        self.commit.lock().map_or(0, |s| s.subscriptions.len())
     }
 
     /// Number of pinned snapshots.
@@ -589,6 +673,7 @@ impl EngineInner {
             Err(e) => panic!("engine bug: durable layer rejected a validated create_index: {e}"),
         }
         let id = def.id;
+        let state = index::IndexState::new(def.clone());
         apply_and_publish(
             &self.store,
             &self.visible_ts,
@@ -600,7 +685,11 @@ impl EngineInner {
                     def,
                 })
             },
-            || section.publish(&record),
+            || {
+                // Inserted before publication, so a snapshot that sees the index finds it.
+                write(&self.indexes).insert(id, Arc::new(RwLock::new(state)));
+                section.publish(&record);
+            },
         );
         Ok((id, commit_ts))
     }
@@ -610,6 +699,7 @@ impl EngineInner {
         let horizon = self.registry.horizon(&self.visible_ts);
         let stats = write(&self.store).gc(horizon);
         self.prune_projections(horizon);
+        self.prune_indexes(horizon);
         stats
     }
 
