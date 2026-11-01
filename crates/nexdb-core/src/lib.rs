@@ -3,6 +3,7 @@
 pub mod batch;
 pub mod error;
 pub mod ids;
+pub mod query;
 pub mod range;
 pub mod schema;
 pub mod value;

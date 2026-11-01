@@ -71,3 +71,11 @@ every access path.
 - Validation needs only the write set and the newest committed timestamp per row and per key.
 - Long transactions with many writes have a higher abort rate under contention, which is
   measured in Phase 7.
+
+## Amendments (Phase 6 spec, 2026-11-01)
+
+- The write-set overlay lives in the transaction's access methods (row scan, range scan, point
+  lookup, projection scan, index lookup). Each uses the path's narrowing predicate as the
+  overlay's `keep`, and the query executor always re-evaluates the full filter on their output.
+  This replaces "the executor applies one overlay". The forced-path differential (Phase 6)
+  checks that every path agrees with the transaction's own writes.

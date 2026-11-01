@@ -9,6 +9,7 @@
 
 pub mod history;
 mod model;
+pub mod query;
 pub mod seed;
 
 pub use model::{Model, ModelTxn};
