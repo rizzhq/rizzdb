@@ -88,8 +88,12 @@ limitation, a torn frame embedding a valid frame).
 4. **Row-store memory** (F7): 747 B/row, including the durable mirror decision.
 5. **Run length**: one hour instead of multi-hour; RSS growth is allocator retention, but a
    longer run would also exercise rarer interleavings.
-6. **RFC 0001 not drafted**: the next document to write, from the Phase 7 findings and the ADRs.
-7. **Review depth**: Phases 2–7 had agent reviews only; the human review should sample the
+6. **Column-primary partitions** (raised at the review, 2026-11-01): the README allows a
+   future column-primary partition; P0 made the row store the only authority (ADR 0001). The
+   RFC must say what a column-authoritative partition needs: conflict checks by key without a
+   row store, durable segments and delta with crash-safe compaction, and point reads.
+7. **RFC 0001 not drafted**: the next document to write, from the Phase 7 findings and the ADRs.
+8. **Review depth**: Phases 2–7 had agent reviews only; the human review should sample the
    riskiest code — snapshot coverage and delta merge (`nexdb-txn/src/projection.rs`,
    `nexdb-column/src/delta.rs`), the index prune and dirty set (`nexdb-txn/src/index.rs`; the
    Phase 7c spec review found a real exactness bug in the first design) and recovery
