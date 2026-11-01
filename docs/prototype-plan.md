@@ -1,6 +1,8 @@
 # NexDB Prototype P0 — Implementation Plan
 
-> **Status: proposal.** This plan scopes the first runnable prototype described in the README
+> **Status: P0 implemented (2026-11-01)**; results in
+> [experiments/phase-7-results.md](experiments/phase-7-results.md), review brief in
+> [p0-review.md](p0-review.md). Originally a proposal. This plan scopes the first runnable prototype described in the README
 > ("storage correctness experiment"). Decisions marked **[D]** are recommendations that settle
 > an open design question for P0 only; they are meant to be revisited, not frozen.
 
@@ -292,6 +294,9 @@ executions in the suite must be covered, so the criterion cannot pass vacuously.
   | V4 | Total memory with one projection and one index is at most 2× the row store alone | Memory with and without secondary representations |
 
 - Short findings write-up feeding the storage-engine RFC, including the verdict on V1–V4.
+- *Outcome (2026-11-01):* V1 falsified (column path 0.61–0.67× the row path, caused by row
+  materialization in the query path), V2–V4 confirmed; one-hour run instead of multi-hour.
+  See [phase-7-findings.md](experiments/phase-7-findings.md).
 
 *Exit:* a multi-hour run with zero divergences and zero recovery failures; measurements and
 V1–V4 results recorded in `docs/`.

@@ -1,0 +1,152 @@
+# Phase 7 findings
+
+What the first end-to-end experiment taught, as input for the storage-engine RFC
+(`docs/rfcs/0001-storage-engine.md`, not yet drafted) and the P1 plan. Numbers are in
+[phase-7-results.md](phase-7-results.md); this page interprets them. Findings marked
+*inferred* are explained from the code but were not isolated by a dedicated measurement.
+
+## Summary
+
+- **Correctness held.** One hour at 1M rows under concurrent writes, historical reads,
+  compaction every 5 s, index rebuilds every minute and checkpoints: 17 719 results equal to the
+  shadow oracle, every forced and automatic path equal to the row path, no maintenance panic.
+  The crash loop recovered to `A` or `A + 1` in 20 of 20 cycles with representations rebuilt
+  correctly. The snapshot-correctness design (coverage intervals, delta merge, candidate
+  superset with recheck, `NotCovered` fallback) is sound at this scale.
+- **The index pays off; the column projection does not yet.** V3 (bitmap index ≥ 10× at ≤ 1 %
+  selectivity) and V4 (1.09× memory) are confirmed with a wide margin; V2 (maintenance lag) is
+  confirmed without compaction and sits at the threshold with it. V1 is falsified: the column
+  path is *slower* than the row path (0.61–0.67×), because of how the query path consumes the
+  segment, not because of the column representation itself (F1).
+- **Every long-run failure was in the harness**, not in the engine (oracle memory, unbalanced
+  workload, a watermark race); see the Phase 7 implementation notes.
+
+## F1: the column path materializes rows
+
+The column scan (`Txn::scan_projection` → `DeltaStore::merge_scan`) produces
+`Vec<(RowId, Vec<Value>)>` (one heap-allocated `Vec` of three `Value`s per row), applies the
+write-set overlay row by row, and `Batch::from_rows` transposes it back into columns. From
+there both paths share the same aggregation, which builds a `Vec<Value>` group key per row and
+hashes it. The typed kernels never see the segment's encoded columns.
+
+- Evidence: decoding the segment value by value and summing per group takes 75 ms; the column
+  path takes 226 ms at 0 % delta; the row path, which clones `Arc`-backed rows without
+  decoding, takes 152 ms. The delta fraction barely matters (0.67× at 0 %, 0.63× at 20 %), so
+  the cost is in the fixed per-row work.
+- `nexdb-column` exposes only `Segment::value(column, i) -> Value`; there is no access to
+  dictionary codes or typed blocks, so even the micro-measurement materializes a `Value` per
+  cell. 75 ms is a lower bound for the current API, not for the representation.
+
+**Recommendation (RFC, P1):** make the segment's encoded columns the unit of execution: typed
+block iterators (`&[i64]`, dictionary codes plus dictionary), delta merge as a per-block
+visibility bitmap plus a small override list instead of a row stream, and grouping on
+dictionary codes. Re-run V1 unchanged after that; V1 is the hypothesis that decides how much P1
+invests in the hybrid design, and today it measures the query path, not the representation.
+
+## F2: index wins are bounded by row materialization
+
+V3 shows 20–150× at ≤ 1 % selectivity, but only 5× at 5 %, and the index lookup and the index
+`COUNT(*)` cost about the same (26.5 vs 27.6 ms at 5 %). Both recheck every candidate against
+the row store and materialize the row; the count does not use the bitmap's cardinality.
+
+**Recommendation:** answer `COUNT(*)` and facet counts from bitmap cardinalities when coverage
+and the write-set overlay allow it (recheck only rows changed after the index's
+`complete_through`); fetch only the needed columns. The false-positive rate is low
+(0.33–0.49 %), so the recheck mostly confirms rows rather than rejecting them.
+
+## F3: long readers and maintenance stall commits (*inferred*)
+
+Single-row write transactions, timed from their intended start at 1 000 commits/s, have p50
+0.76 ms but p95 155 ms and p99 208 ms. Three things hold an engine-wide lock for work
+proportional to the table or the result, all visible in the code:
+
+- `Engine::gc` walks every row chain under the row store's **write** lock, every 100 ms in the
+  latency run (a comparable read-only walk, the version count, takes 23 ms).
+- The index recheck holds one row-store **read** lock across all candidates: up to hundreds of
+  milliseconds for the most frequent categories (Zipf top category ≈ 18 % of rows). Commits
+  wait for the write lock to apply.
+- `Engine::checkpoint` holds the commit mutex while it encodes the full 1M-row state (76 ms
+  every 10 s).
+
+Their shares were not separated. Moving the version count from every 100 ms to once a second
+did not change the write p95 (154.3 → 154.7 ms).
+
+**Recommendation:** in the RFC, require that no read path or maintenance step holds an
+engine-wide lock for more than a bounded batch: incremental GC (a dirty-chain list instead of a
+full walk), rechecks in bounded chunks or against an immutable snapshot of the chains, and
+checkpoints from a frozen state outside the commit section (the durable mirror already exists).
+Add per-lock hold-time histograms to the engine before P1 performance work, so a run like L1
+attributes the tail.
+
+## F4: one maintenance round serializes representations
+
+`maintain_round` maintains every projection, then every index, on one task. A compaction build
+(about 0.5 s mean at 1M rows) therefore delays the index pump: with compaction every 10 s, the
+index lag p99 equals the projection's (99.2 ms, max 188 ms) instead of 1.9 ms. V2 is confirmed
+for the specified pump-only window; with compaction it sits at the 100 ms threshold.
+
+**Recommendation:** one maintenance task per representation (the `Executor` already supports
+several), and compaction builds that yield between blocks. This was a deliberate P0
+simplification (Phase 4 decision 3); Phase 7 prices it.
+
+## F5: fresh snapshots are rarely covered
+
+In the latency run, 93 % of forced column and 96 % of forced index attempts at a fresh
+snapshot were refused with `NotCovered` (a refusal takes microseconds and the reader retries,
+so these are attempt counts). The automatic path in the correctness run fell back to the row
+store in 7.2 % of queries, and there readers first run the slow row path, which gives
+maintenance time to catch up. Coverage trails `visible_ts` by the pump interval, so a query that
+starts right after a commit almost always asks for a snapshot the representation has not
+reached.
+
+**Recommendation:** decide in the RFC between (a) a short bounded wait for coverage, (b) reading
+the gap `(complete_through, read_ts]` from the commit stream or row store as an overlay, the way
+the write-set overlay works, or (c) serving latest reads at `complete_through` where the API
+allows bounded staleness. Option (b) keeps snapshot semantics and makes the representations
+useful for the most common read.
+
+## F6: full checkpoints scale with the database, not with change
+
+WAL-only write amplification is 2.3 (frame headers, row encoding, commit records). With a full
+1M-row checkpoint every 10 s at 1 000 commits/s, it is 134: every checkpoint rewrites about
+70 MB for about 0.5 MB of logical change. Recovery is fast at this size (open 0.84 s, rebuild of
+both representations 0.59 s), and both grow linearly with rows.
+
+**Recommendation:** incremental checkpoints or a paged authoritative store (already the first P1
+item), and persisted representations so recovery does not rebuild them from scratch; checkpoint
+frequency should follow WAL volume, not wall time.
+
+## F7: the row store dominates memory
+
+The row store costs 747 B per row for about 45 B of logical data (`id`, a short category,
+`value`, a small JSON payload half the time). Contributors: per-version `Vec` and `Option<Row>`
+chains in a `BTreeMap<RowId, _>`, the primary-key `BTreeMap<Value, BTreeSet<RowId>>`, enum
+`Value` cells with `Arc<str>` text, and the `DurableState` latest-state mirror (Phase 2 decision
+1), which holds every row a second time. The projection (65 B/row) and the index (3.2 B/row)
+are small next to it, which is why V4 passes so easily.
+
+**Recommendation:** V4 says secondary representations are cheap; the row store is the memory
+problem. A compact row encoding and dropping the durable mirror (checkpoint from the version
+store) are the obvious levers; the paged store in P1 replaces most of this anyway.
+
+## F8: measurement practice
+
+- RSS grew from 2.7 to 8.9 GB in the one-hour run while live heap stayed flat (1.2–1.8 GB): the
+  system allocator retains freed memory under many threads. Long runs need a counting allocator
+  (or a heap profiler) to tell leaks from retention; consider evaluating jemalloc or mimalloc in
+  P1.
+- The streaming shadow oracle checks 1M-row runs in bounded memory; its watermark protocol
+  (gate, per-thread markers, history pin) is reusable for longer and distributed runs.
+- The agent code review found methodology errors that would have changed reported numbers (lag
+  understated after a failed window, refusals dropped from latencies, a one-off checkpoint in
+  write amplification). Review measurement code before measuring, not after.
+
+## Open questions for the RFC
+
+1. Execution over encoded columns (F1): own block format, or adopt Arrow arrays now
+   (ADR 0009 deferred Arrow)?
+2. Gap overlay for fresh snapshots (F5): which source — commit stream, row store, or both?
+3. Lock discipline (F3): bounded critical sections as an invariant, enforced by hold-time
+   metrics in CI?
+4. Checkpoint model (F6): incremental checkpoints on the in-memory store, or go straight to the
+   paged store?

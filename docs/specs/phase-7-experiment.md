@@ -1,6 +1,6 @@
 # Phase 7 — First end-to-end experiment
 
-- **Status:** Approved (2026-11-01, agent judgment; decisions delegated by the user)
+- **Status:** Implemented (2026-11-01; approved 2026-11-01, agent judgment; decisions delegated by the user)
 - **Plan section:** [`docs/prototype-plan.md` → Phase 7](../prototype-plan.md#phase-7--first-end-to-end-experiment-2-weeks)
 - **ADRs:** 0003, 0006, 0007, 0008, 0010, 0011 (amended below)
 
@@ -163,10 +163,10 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
-| 0 | `SimVfs` fixes and counters; engine accessors | Unit tests | — | Implemented | |
-| 1 | `nexdb-bench`: data, loader, workload driver, shadow oracle, correctness run | CI correctness test | 0 | Implemented | |
-| 2 | Crash loop and 1M recovery | Exit criterion 3 | 1 | Implemented | |
-| 3 | V1–V4 and measurement runs; results and findings | Exit criteria 1, 4, 5 | 2 | Pending | |
+| 0 | `SimVfs` fixes and counters; engine accessors | Unit tests | — | Reviewed | |
+| 1 | `nexdb-bench`: data, loader, workload driver, shadow oracle, correctness run | CI correctness test | 0 | Reviewed | |
+| 2 | Crash loop and 1M recovery | Exit criterion 3 | 1 | Reviewed | |
+| 3 | V1–V4 and measurement runs; results and findings | Exit criteria 1, 4, 5 | 2 | Reviewed | |
 
 ## Implementation notes
 
@@ -241,7 +241,24 @@ Clarifications made during implementation (added by implementation commits).
 | spec | agent review 1 | 15 release drops debug assertions | Checked profile for the correctness run |
 | spec | agent review 1 | 16 Zipf top share wrong | Corrected; V3 categories by measured counts |
 | spec | agent review 1 | 17 threads and `/proc` in the binary | ADR 0011 amended; RSS replaced by the allocator |
+| 3 | code review | 1 latency readers drop `NotCovered` silently | Fixed in a7a3da8: counted per operation and reported |
+| 3 | code review | 2 version count under the store lock every 100 ms inflates writer latency | Fixed in a7a3da8: sampled once a second, lock hold reported |
+| 3 | code review | 3 WAL + checkpoint amplification from one post-window checkpoint; manifest excluded | Fixed in a7a3da8: checkpoint every 10 s, manifest included |
+| 3 | code review | 4 V2 windows reuse a backlog; lag understated | Fixed in a7a3da8: drain before each window |
+| 3 | code review | 5 V2 growth heuristic too weak, unrecorded | Fixed in a7a3da8: least-squares growth ≤ 10 ms; recorded in notes |
+| 3 | code review | 6 automatic path never checked in the correctness run | Fixed in a7a3da8; 10-minute run with it recorded (the one-hour run predates it) |
+| 3 | code review | 7 crash loop checks counts only | Fixed in a7a3da8: SUM per category and lookup key sets |
+| 3 | code review | 8 V4 subtracts `SimVfs` length, not capacity | Fixed in a7a3da8: `heap_bytes()` |
+| 3 | code review | 9 recovery bytes double-counted | Fixed in a7a3da8: `durable_bytes()` |
+| 3 | code review | 10 V1 delta fraction not verified at scale | Fixed in a7a3da8: asserted |
+| 3 | code review | 11 V1 micro still materializes values | Not fixed: the column API has no code-level access; recorded as a finding |
+| 3 | code review | 12 a panicking thread freezes the watermark until the run ends | Fixed in a7a3da8: `StopOnPanic` ends the run |
+| 3 | code review | 13 unrecorded deviations (durations, facet vs lookup, V4 checkpoint, stale section reference, page size) | Recorded in notes; page size read from `/proc/self/smaps` in a7a3da8 |
+| 3 | code review | 14 test gaps (incremental oracle, A+1 coverage, percentile, sustained) | Tests added in a7a3da8; an injected wrong observation is covered by the oracle unit tests, not by a workload test |
 
 ## Retro
 
-Filled in at phase close.
+- Every long-run failure was in the harness (oracle memory, unbalanced workload, watermark race), none in the engine. Run a 10-minute soak with memory sampling before every multi-hour run, and design oracles as streaming from the start.
+- Fixing thresholds and methods before measuring made the falsified V1 an unambiguous result instead of a debate.
+- The code review found measurement-method errors that would have changed reported numbers; review measurement code before the first full measurement, not after.
+- RSS sampling alone cannot separate leaks from allocator behavior; a counting allocator should be part of every long run.
