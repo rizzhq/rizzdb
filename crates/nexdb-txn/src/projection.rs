@@ -74,6 +74,10 @@ pub struct ProjectionStats {
     pub pruned_scans: AtomicUsize,
     /// Segment rows hidden by delta tombstones, summed over scans.
     pub hidden_by_tombstone: AtomicUsize,
+    /// Rows written into segments by builds and compactions (Phase 7).
+    pub rows_built: AtomicUsize,
+    /// Time spent building segments, in nanoseconds (Phase 7).
+    pub build_nanos: std::sync::atomic::AtomicU64,
 }
 
 impl ProjectionState {
@@ -184,13 +188,22 @@ impl EngineInner {
         types: &[DataType],
         ts: Timestamp,
     ) -> Arc<Segment> {
+        let started = std::time::Instant::now();
         let rows: Vec<(RowId, Vec<Value>)> = read(&self.store)
             .committed_at(def.table, ts)
             .into_iter()
             .map(|(id, row)| (id, project(&def.columns, &row)))
             .collect();
-        self.projection_stats.builds.fetch_add(1, Ordering::Relaxed);
-        Arc::new(Segment::build(ts, types, self.config.block_rows, rows))
+        let n = rows.len();
+        let segment = Arc::new(Segment::build(ts, types, self.config.block_rows, rows));
+        let stats = &self.projection_stats;
+        stats.builds.fetch_add(1, Ordering::Relaxed);
+        stats.rows_built.fetch_add(n, Ordering::Relaxed);
+        stats.build_nanos.fetch_add(
+            u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+        segment
     }
 
     /// One maintenance step for one projection; returns whether it made progress.

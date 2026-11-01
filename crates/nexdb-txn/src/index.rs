@@ -57,6 +57,8 @@ pub struct IndexStats {
     pub bits_kept_for_older: AtomicUsize,
     /// Prune rounds in which at least one bit was kept only for an older version.
     pub prune_rounds_kept_for_older: AtomicUsize,
+    /// Pumps that had to copy the bitmaps because a query held them (copy-on-write).
+    pub bitmap_clones: AtomicUsize,
     /// Prune rounds skipped because the index moved past the computed keep-sets.
     pub prunes_skipped: AtomicUsize,
 }
@@ -239,6 +241,9 @@ impl IndexState {
                 for m in c.mutations.iter().filter(|m| m.table == self.def.table) {
                     if let MutationOp::Put(row) = &m.op {
                         debug_assert_eq!(m.row_id.partition_id, PartitionId::ZERO);
+                        if std::sync::Arc::strong_count(&self.bitmaps) > 1 {
+                            stats.bitmap_clones.fetch_add(1, Ordering::Relaxed);
+                        }
                         std::sync::Arc::make_mut(&mut self.bitmaps)
                             .entry(row.values()[column].clone())
                             .or_default()
