@@ -3,13 +3,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use nexdb_core::{
-    CatalogVersion, PartitionId, ProjectionDef, ProjectionId, Row, RowId, TableDef, TableId,
-    Timestamp, TxnId, Value,
+    CatalogVersion, IndexDef, IndexId, PartitionId, ProjectionDef, ProjectionId, Row, RowId,
+    TableDef, TableId, Timestamp, TxnId, Value,
 };
 
 use crate::codec::{
-    DecodeResult, Reader, Writer, get_projection_def, get_row, get_row_id, get_table_def,
-    put_projection_def, put_row, put_row_id, put_table_def,
+    DecodeResult, Reader, Writer, get_index_def, get_projection_def, get_row, get_row_id,
+    get_table_def, put_index_def, put_projection_def, put_row, put_row_id, put_table_def,
 };
 use crate::record::{CatalogChange, MutationOp, Record};
 
@@ -58,6 +58,8 @@ pub struct DurableState {
     pub next_txn_id: TxnId,
     /// Projection definitions with their creation timestamps (contents are never persisted).
     pub projections: BTreeMap<ProjectionId, (ProjectionDef, Timestamp)>,
+    /// Index definitions with their creation timestamps (bitmaps are never persisted).
+    pub indexes: BTreeMap<IndexId, (IndexDef, Timestamp)>,
 }
 
 impl DurableState {
@@ -156,6 +158,7 @@ impl DurableState {
                         def.validate().map_err(|e| e.to_string())
                     }
                     CatalogChange::CreateProjection(def) => self.validate_projection(def, None),
+                    CatalogChange::CreateIndex(def) => self.validate_index(def, None),
                 }
             }
         }
@@ -182,6 +185,26 @@ impl DurableState {
             .ok_or_else(|| format!("unknown table {}", def.table))?;
         if created_at.is_some_and(|ts| ts <= table.created_at) {
             return Err(format!("projection {} created before its table", def.id));
+        }
+        def.validate(&table.def).map_err(|e| e.to_string())
+    }
+
+    /// Checks an index definition against the state (same rules as projections).
+    fn validate_index(&self, def: &IndexDef, created_at: Option<Timestamp>) -> Result<(), String> {
+        let next_id =
+            u32::try_from(self.indexes.len()).map_err(|_| "too many indexes".to_owned())?;
+        if def.id != IndexId::new(next_id) {
+            return Err(format!("index id {}, expected {next_id}", def.id));
+        }
+        if self.indexes.values().any(|(i, _)| i.name == def.name) {
+            return Err(format!("index {:?} exists", def.name));
+        }
+        let table = self
+            .tables
+            .get(&def.table)
+            .ok_or_else(|| format!("unknown table {}", def.table))?;
+        if created_at.is_some_and(|ts| ts <= table.created_at) {
+            return Err(format!("index {} created before its table", def.id));
         }
         def.validate(&table.def).map_err(|e| e.to_string())
     }
@@ -226,6 +249,9 @@ impl DurableState {
                     CatalogChange::CreateProjection(def) => {
                         self.projections.insert(def.id, (def.clone(), ts));
                     }
+                    CatalogChange::CreateIndex(def) => {
+                        self.indexes.insert(def.id, (def.clone(), ts));
+                    }
                 }
             }
         }
@@ -259,6 +285,11 @@ impl DurableState {
         w.len(self.projections.len());
         for (def, created_at) in self.projections.values() {
             put_projection_def(w, def);
+            w.u64(created_at.get());
+        }
+        w.len(self.indexes.len());
+        for (def, created_at) in self.indexes.values() {
+            put_index_def(w, def);
             w.u64(created_at.get());
         }
     }
@@ -324,6 +355,7 @@ impl DurableState {
             tables,
             next_txn_id,
             projections: BTreeMap::new(),
+            indexes: BTreeMap::new(),
         };
         let n = r.count(15)?;
         for _ in 0..n {
@@ -338,7 +370,17 @@ impl DurableState {
             state.validate_projection(&def, Some(created_at))?;
             state.projections.insert(def.id, (def, created_at));
         }
-        let ddl = state.tables.len() + state.projections.len();
+        let n = r.count(15)?;
+        for _ in 0..n {
+            let def = get_index_def(r)?;
+            let created_at = Timestamp::new(r.u64()?);
+            if created_at > visible_ts {
+                return Err(format!("index {} created after the checkpoint", def.id));
+            }
+            state.validate_index(&def, Some(created_at))?;
+            state.indexes.insert(def.id, (def, created_at));
+        }
+        let ddl = state.tables.len() + state.projections.len() + state.indexes.len();
         if state.catalog_version.get() != ddl as u64 {
             return Err(format!(
                 "catalog version {} but {ddl} DDL statements",
@@ -347,6 +389,7 @@ impl DurableState {
         }
         let mut created: Vec<Timestamp> = state.tables.values().map(|t| t.created_at).collect();
         created.extend(state.projections.values().map(|(_, ts)| *ts));
+        created.extend(state.indexes.values().map(|(_, ts)| *ts));
         created.sort();
         if created.windows(2).any(|w| w[0] == w[1]) {
             return Err("two DDL statements share a commit timestamp".to_owned());
@@ -359,7 +402,9 @@ impl DurableState {
 mod tests {
     use super::*;
     use crate::record::{CatalogRecord, CommitRecord, RowMutation};
-    use nexdb_core::{ColumnDef, ColumnId, DataType, ProjectionDef, ProjectionId};
+    use nexdb_core::{
+        ColumnDef, ColumnId, DataType, IndexDef, IndexId, ProjectionDef, ProjectionId,
+    };
 
     fn create(ts: u64, id: u32, name: &str) -> Record {
         create_at_version(ts, id, u64::from(id) + 1, name)
@@ -577,6 +622,43 @@ mod tests {
             DurableState::decode(&mut Reader::new(&w.into_bytes()))
                 .unwrap_err()
                 .contains("DDL statements")
+        );
+    }
+
+    #[test]
+    fn indexes_are_validated_and_checkpointed() {
+        let mut s = base();
+        let index = |id: u32, name: &str, column: u16| {
+            Record::Catalog(CatalogRecord {
+                commit_ts: Timestamp::new(3),
+                catalog_version: CatalogVersion::new(2),
+                change: CatalogChange::CreateIndex(IndexDef {
+                    id: IndexId::new(id),
+                    name: name.to_owned(),
+                    table: TableId::ZERO,
+                    column: ColumnId::new(column),
+                }),
+            })
+        };
+        let err = |r: Record| s.validate(&r).unwrap_err();
+        assert!(err(index(1, "i", 0)).contains("index id"));
+        assert!(err(index(0, "", 0)).contains("empty"));
+        assert!(err(index(0, "i", 1)).contains("NOT NULL"));
+        assert!(err(index(0, "i", 7)).contains("out of range"));
+        s.validate_and_apply(&index(0, "i", 0)).unwrap();
+        assert_eq!(s.catalog_version, CatalogVersion::new(2));
+        let mut w = Writer::new();
+        s.encode(&mut w);
+        let decoded = DurableState::decode(&mut Reader::new(&w.into_bytes())).unwrap();
+        assert_eq!(decoded, s);
+        let mut bad = s.clone();
+        bad.indexes.get_mut(&IndexId::ZERO).unwrap().1 = Timestamp::new(1);
+        let mut w = Writer::new();
+        bad.encode(&mut w);
+        assert!(
+            DurableState::decode(&mut Reader::new(&w.into_bytes()))
+                .unwrap_err()
+                .contains("before its table")
         );
     }
 

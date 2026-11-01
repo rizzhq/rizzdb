@@ -10,9 +10,9 @@ pub mod value;
 pub use batch::{Batch, Column, ColumnVec, ValueRange};
 pub use error::{ConflictTarget, Error, Result};
 pub use ids::{
-    CatalogVersion, ColumnId, PartitionId, ProjectionId, RowId, Snapshot, SnapshotInterval,
-    TableId, Timestamp, TxnId,
+    CatalogVersion, ColumnId, IndexId, PartitionId, ProjectionId, RowId, Snapshot,
+    SnapshotInterval, TableId, Timestamp, TxnId,
 };
 pub use range::KeyRange;
-pub use schema::{ColumnDef, DataType, ProjectionDef, Row, TableDef, TableDefInput};
+pub use schema::{ColumnDef, DataType, IndexDef, ProjectionDef, Row, TableDef, TableDefInput};
 pub use value::{F64, Json, Value};

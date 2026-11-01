@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use crate::error::{Error, Result};
-use crate::ids::{ColumnId, ProjectionId, TableId};
+use crate::ids::{ColumnId, IndexId, ProjectionId, TableId};
 use crate::value::Value;
 
 /// Column data types (ADR 0010).
@@ -166,6 +166,46 @@ impl ProjectionDef {
             if !seen.insert(*c) {
                 return invalid("duplicate projection column");
             }
+        }
+        Ok(())
+    }
+}
+
+/// A bitmap index on one column of a table (ADR 0008).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndexDef {
+    /// Index identifier.
+    pub id: IndexId,
+    /// Name, unique among indexes.
+    pub name: String,
+    /// Indexed table.
+    pub table: TableId,
+    /// Indexed column: `NOT NULL`, of type `Int64`, `Text` or `Bool`.
+    pub column: ColumnId,
+}
+
+impl IndexDef {
+    /// Checks the index against its table.
+    pub fn validate(&self, table: &TableDef) -> Result<()> {
+        let invalid = |message: &str| {
+            Err(Error::InvalidSchema {
+                message: message.to_owned(),
+            })
+        };
+        if self.name.is_empty() {
+            return invalid("empty index name");
+        }
+        let Some(col) = table.columns.get(self.column.index()) else {
+            return invalid("index column out of range");
+        };
+        if col.nullable {
+            return invalid("indexed column must be NOT NULL");
+        }
+        if !matches!(
+            col.data_type,
+            DataType::Int64 | DataType::Text | DataType::Bool
+        ) {
+            return invalid("indexed column must be Int64, Text or Bool");
         }
         Ok(())
     }

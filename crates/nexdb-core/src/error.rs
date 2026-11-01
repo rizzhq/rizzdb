@@ -1,6 +1,6 @@
 //! Error type shared by all NexDB crates.
 
-use crate::ids::{ColumnId, ProjectionId, RowId, SnapshotInterval, TableId, Timestamp};
+use crate::ids::{ColumnId, IndexId, ProjectionId, RowId, SnapshotInterval, TableId, Timestamp};
 use crate::value::Value;
 
 /// Errors returned by NexDB operations.
@@ -56,6 +56,12 @@ pub enum Error {
     UnknownProjection {
         /// Requested projection.
         projection: ProjectionId,
+    },
+    /// The index does not exist in the snapshot's catalog.
+    #[error("unknown index {index}")]
+    UnknownIndex {
+        /// Requested index.
+        index: IndexId,
     },
     /// A table with this name already exists.
     #[error("table {name:?} already exists")]

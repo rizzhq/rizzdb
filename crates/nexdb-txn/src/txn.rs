@@ -129,6 +129,11 @@ impl<'e> Txn<'e> {
         read(&self.engine.store).projection_by_name(self.snapshot.catalog_version, name)
     }
 
+    /// Resolves an index name in the snapshot's catalog.
+    pub fn index(&self, name: &str) -> Option<nexdb_core::IndexId> {
+        read(&self.engine.store).index_by_name(self.snapshot.catalog_version, name)
+    }
+
     /// Resolves a table name in the snapshot's catalog.
     pub fn table(&self, name: &str) -> Result<TableId> {
         read(&self.engine.store).table_by_name(self.snapshot.catalog_version, name)

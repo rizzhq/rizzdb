@@ -203,13 +203,17 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
-| 1 | Index DDL end to end (core types, record, codec, state, checkpoint, recovery, engine catalog versions, model alignment) | Codec/state/recovery tests; catalog-version test | — | Pending | |
+| 1 | Index DDL end to end (core types, record, codec, state, checkpoint, recovery, engine catalog versions, model alignment) | Codec/state/recovery tests; catalog-version test | — | Implemented | |
 | 2 | Index state, lifecycle, pump, prune, cancel, queries, engine API | Unit tests; property test; loom models | 1 | Pending | |
 | 3 | History ops, differentials A and B, crash harness, stress | Exit criteria 1, 3, 4, 5 | 2 | Pending | |
 
 ## Implementation notes
 
 Clarifications made during implementation (added by implementation commits).
+
+- Item 1: model alignment for index DDL moves to item 3, where histories first create an index.
+  `create_index` publishes the DDL record on the commit stream like other DDL; index state is
+  attached in item 2.
 
 ## Review log
 

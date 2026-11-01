@@ -1,6 +1,8 @@
 //! WAL record types (ADR 0002, 0012).
 
-use nexdb_core::{CatalogVersion, ProjectionDef, Row, RowId, TableDef, TableId, Timestamp, TxnId};
+use nexdb_core::{
+    CatalogVersion, IndexDef, ProjectionDef, Row, RowId, TableDef, TableId, Timestamp, TxnId,
+};
 
 /// One WAL record: a committed transaction or a DDL statement.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,7 +67,7 @@ pub struct CatalogRecord {
     pub change: CatalogChange,
 }
 
-/// A catalog change. Index DDL is added in Phases 4–5.
+/// A catalog change.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CatalogChange {
@@ -73,4 +75,6 @@ pub enum CatalogChange {
     CreateTable(TableDef),
     /// Create a column projection (ADR 0007).
     CreateProjection(ProjectionDef),
+    /// Create a bitmap index (ADR 0008).
+    CreateIndex(IndexDef),
 }
