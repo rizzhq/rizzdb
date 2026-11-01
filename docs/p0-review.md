@@ -92,8 +92,17 @@ limitation, a torn frame embedding a valid frame).
    future column-primary partition; P0 made the row store the only authority (ADR 0001). The
    RFC must say what a column-authoritative partition needs: conflict checks by key without a
    row store, durable segments and delta with crash-safe compaction, and point reads.
-7. **RFC 0001 not drafted**: the next document to write, from the Phase 7 findings and the ADRs.
-8. **Review depth**: Phases 2–7 had agent reviews only; the human review should sample the
+7. **Reference and optimized implementations (for discussion, not a rule)** (raised at the
+   review, 2026-11-01): should each semantic boundary (transaction core, each representation,
+   query engine, recovery) have a fixed logical interface with two implementations, a naive
+   reference that states the intent and an optimized one, both tested through the interface
+   and against each other? P0 already does this informally (`nexdb-model`, `scan_projected`,
+   `lookup_by_scan`, the reference query evaluator, the shadow oracle). Open points: keep
+   interfaces logical rather than physical, compare only answered queries (`NotCovered`), the
+   reference must not share logic with the optimized path, maintenance cost, and where a
+   second implementation is not worth it (codecs, sync primitives).
+8. **RFC 0001 not drafted**: the next document to write, from the Phase 7 findings and the ADRs.
+9. **Review depth**: Phases 2–7 had agent reviews only; the human review should sample the
    riskiest code — snapshot coverage and delta merge (`nexdb-txn/src/projection.rs`,
    `nexdb-column/src/delta.rs`), the index prune and dirty set (`nexdb-txn/src/index.rs`; the
    Phase 7c spec review found a real exactness bug in the first design) and recovery
