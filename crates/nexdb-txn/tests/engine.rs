@@ -222,3 +222,93 @@ fn histories_match_the_model() {
         }
     }
 }
+
+#[test]
+fn gc_without_pins_keeps_one_version_per_live_row() {
+    let vfs = SimVfs::new(1);
+    let (e, t) = engine(&vfs);
+    let mut tx = e.begin();
+    let a = tx.insert(t, row(1, "a")).unwrap();
+    let b = tx.insert(t, row(2, "b")).unwrap();
+    tx.commit().unwrap();
+    for v in ["x", "y", "z"] {
+        let mut tx = e.begin();
+        tx.update(t, a, row(1, v)).unwrap();
+        tx.commit().unwrap();
+    }
+    let mut tx = e.begin();
+    tx.delete(t, b).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(e.version_count(t), 6);
+    let stats = e.gc();
+    assert_eq!((stats.versions_removed, stats.rows_removed), (5, 1));
+    assert_eq!(e.version_count(t), 1);
+    // The deleted row is gone from the key index: its key can be inserted again without
+    // a stale row interfering.
+    let mut tx = e.begin();
+    let b2 = tx.insert(t, row(2, "again")).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(
+        e.begin().get_by_pk(t, &Value::Int64(2)).unwrap(),
+        Some((b2, row(2, "again")))
+    );
+}
+
+#[test]
+fn pinned_snapshots_survive_gc_and_later_commits() {
+    let vfs = SimVfs::new(1);
+    let (e, t) = engine(&vfs);
+    let mut tx = e.begin();
+    let a = tx.insert(t, row(1, "v1")).unwrap();
+    tx.commit().unwrap();
+    let old = e.read_at(e.visible_ts()).unwrap();
+    let before = old.scan(t).unwrap();
+    for v in ["v2", "v3"] {
+        let mut tx = e.begin();
+        tx.update(t, a, row(1, v)).unwrap();
+        tx.commit().unwrap();
+        e.gc();
+        assert_eq!(old.scan(t).unwrap(), before, "pinned snapshot unchanged");
+    }
+    assert_eq!(
+        e.version_count(t),
+        3,
+        "versions newer than the pin are kept"
+    );
+    let pinned_ts = old.snapshot().read_ts;
+    drop(old);
+    e.gc();
+    assert_eq!(e.version_count(t), 1);
+    assert_eq!(
+        e.read_at(pinned_ts).unwrap_err(),
+        Error::SnapshotTooOld {
+            requested: pinned_ts,
+            horizon: e.visible_ts()
+        }
+    );
+    assert!(matches!(
+        e.read_at(Timestamp::new(99)),
+        Err(Error::SnapshotInFuture { .. })
+    ));
+}
+
+#[test]
+fn open_transaction_pins_the_horizon() {
+    let vfs = SimVfs::new(1);
+    let (e, t) = engine(&vfs);
+    let mut tx = e.begin();
+    let a = tx.insert(t, row(1, "v1")).unwrap();
+    tx.commit().unwrap();
+    let reader = e.begin();
+    let mut tx = e.begin();
+    tx.delete(t, a).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(
+        e.gc().rows_removed,
+        0,
+        "an open transaction still sees the row"
+    );
+    assert_eq!(reader.get(t, a).unwrap(), Some(row(1, "v1")));
+    drop(reader);
+    assert_eq!(e.gc().rows_removed, 1);
+}
