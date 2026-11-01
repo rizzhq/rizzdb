@@ -421,3 +421,114 @@ fn readers_never_see_a_partial_transfer() {
         "some transfers committed"
     );
 }
+
+/// Phase 4, exit criterion 6: with a real maintenance thread, concurrent writers and compaction
+/// requests, every answered column-path scan equals the row path at the same snapshot (the row
+/// path is itself verified against the model by `concurrent_transactions_match_the_model`).
+#[test]
+fn projection_scans_under_concurrency() {
+    use nexdb_core::ColumnId;
+    use nexdb_txn::ThreadExecutor;
+    let (mut answered, mut not_covered, mut compactions) = (0usize, 0usize, 0usize);
+    for seed in 0..20u64 {
+        let executor = ThreadExecutor::new();
+        let config = EngineConfig {
+            stream_capacity: 64,
+            block_rows: 8,
+            executor: Some(executor.clone()),
+            ..config()
+        };
+        let engine = Engine::create(Arc::new(SimVfs::new(seed)), config).unwrap();
+        engine.create_table(items_table()).unwrap();
+        let (p, _) = engine
+            .create_projection("p", ITEMS, vec![ColumnId::ZERO, ColumnId::new(2)])
+            .unwrap();
+        let done = AtomicBool::new(false);
+        let (a, n) = std::thread::scope(|scope| {
+            for w in 0..4u64 {
+                let e = &engine;
+                scope.spawn(move || {
+                    let mut rng = ChaCha8Rng::seed_from_u64(seed * 31 + w);
+                    for _ in 0..150 {
+                        let mut txn = e.begin();
+                        let key = rng.random_range(0..32);
+                        let row = spec(&mut rng).to_row(key);
+                        match txn.get_by_pk(ITEMS, &Value::Int64(key)).unwrap() {
+                            Some((id, _)) if rng.random_bool(0.3) => txn.delete(ITEMS, id).unwrap(),
+                            Some((id, _)) => txn.update(ITEMS, id, row).unwrap(),
+                            None => {
+                                txn.insert(ITEMS, row).unwrap();
+                            }
+                        }
+                        let _ = txn.commit();
+                    }
+                });
+            }
+            scope.spawn(|| {
+                while !done.load(Ordering::Acquire) {
+                    engine.compact(p);
+                    engine.gc();
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            });
+            let readers: Vec<_> = (0..3)
+                .map(|_| {
+                    let e = &engine;
+                    scope.spawn(move || {
+                        let (mut answered, mut not_covered) = (0, 0);
+                        for _ in 0..100 {
+                            let txn = e.begin();
+                            let ts = txn.snapshot().read_ts;
+                            if e.wait_for_coverage(p, ts, std::time::Duration::from_millis(200)) {
+                                match txn.scan_projection(p, None) {
+                                    Ok(batch) => {
+                                        assert_eq!(
+                                            batch,
+                                            txn.scan_projected(p, None).unwrap(),
+                                            "at {ts}"
+                                        );
+                                        answered += 1;
+                                    }
+                                    Err(nexdb_core::Error::NotCovered { .. }) => not_covered += 1,
+                                    Err(e) => panic!("{e:?}"),
+                                }
+                            } else {
+                                not_covered += 1;
+                            }
+                        }
+                        (answered, not_covered)
+                    })
+                })
+                .collect();
+            let totals = readers
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .fold((0, 0), |(a, n), (x, y)| (a + x, n + y));
+            done.store(true, Ordering::Release);
+            totals
+        });
+        answered += a;
+        not_covered += n;
+        compactions += engine
+            .projection_stats()
+            .compactions
+            .load(Ordering::Relaxed);
+        drop(engine);
+        assert!(
+            executor.panics().is_empty(),
+            "maintenance panicked: {:?}",
+            executor.panics()
+        );
+    }
+    eprintln!(
+        "answered {answered}, not covered or timed out {not_covered}, compactions {compactions}"
+    );
+    assert!(
+        compactions >= 20,
+        "compactions ran under concurrency: {compactions}"
+    );
+    assert!(
+        answered >= 1_000,
+        "most concurrent scans are answered: {answered}"
+    );
+}

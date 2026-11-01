@@ -352,3 +352,55 @@ fn projection_scans_match_model_on_10k_histories() {
         );
     }
 }
+
+/// Phase 4, exit criterion 5: projection DDL is durable; after a crash the projection is rebuilt
+/// and answers exactly the model's state at the recovered timestamp.
+#[test]
+fn projections_rebuild_after_crash() {
+    let mut checked = 0;
+    seed::for_each_seed(300, |s| {
+        let mut rng = ChaCha8Rng::seed_from_u64(s);
+        let cfg = HistoryConfig {
+            projection_ratio: 0.3,
+            ..HistoryConfig::default()
+        };
+        let ops = generate(s, &cfg);
+        let mut model = Model::new();
+        execute(&mut model, &ops);
+        let vfs = SimVfs::new(rng.random());
+        let config = EngineConfig {
+            stream_capacity: 3,
+            block_rows: 4,
+            ..config()
+        };
+        let engine = Engine::create(Arc::new(vfs.clone()), config.clone()).unwrap();
+        vfs.halt_after(rng.random_range(20..200));
+        execute(&mut common::EngineTarget::new(&engine), &ops);
+        drop(engine);
+        let recovered = Engine::open(Arc::new(vfs.crash(rng.random())), config).unwrap();
+        let k = recovered.visible_ts();
+        let p = common::ITEMS_PROJECTION;
+        if recovered.begin().projection("items_p").is_none() {
+            return; // the halt came before the projection DDL was durable
+        }
+        assert!(recovered.wait_for_coverage(p, k, std::time::Duration::from_secs(1)));
+        let expected: Vec<_> = model
+            .scan_at(ITEMS, k)
+            .unwrap()
+            .into_iter()
+            .map(|(id, row)| (id, row.values()[..3].to_vec()))
+            .collect();
+        assert_eq!(
+            recovered.begin().scan_projection(p, None).unwrap().rows(),
+            expected,
+            "at {k}"
+        );
+        checked += 1;
+    });
+    if seed::env_seed().is_none() {
+        assert!(
+            checked >= 200,
+            "most crashes leave a durable projection to rebuild: {checked}"
+        );
+    }
+}
