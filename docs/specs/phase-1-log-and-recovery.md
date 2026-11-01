@@ -472,7 +472,9 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
   nothing acknowledged is damaged. Random data hits this with negligible probability; crafted
   `Text` can trigger it on purpose. Test:
   `wal::tests::embedded_frame_in_torn_tail_is_reported_as_corruption`. Masking payloads with a
-  per-database keystream would close it; open decision for the human review.
+  per-database keystream would close it. **Decided 2026-11-01: accepted for P0**; payload
+  masking is a P1 item, designed together with persisted representations (both change the WAL
+  format).
 - **`halt_after(n)`** is relative: it lets `n` more calls succeed from the moment it is called.
 - **Decoder allocation** is linear in the input but amplified (about 24 bytes of `Value` per
   1-byte NULL), so a 16 MiB payload can allocate a few hundred MiB. Accepted for P0.
@@ -520,7 +522,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 | spec | agent round 2 | L first-segment header rule; checkpoint load validation; `next_txn_id` start; fault toggling; segment sizes; deleted `RowId`s | All stated in the spec |
 | spec | agent round 2 | L plan and ADR 0011 still mention truncation | Plan Phase 1 bullet and ADR 0011 updated |
 | 1–3 | agent code review | M1 torn last header skipped the contiguity check, hiding a missing segment | Name contiguity checked before accepting a torn header; unit test |
-| 1–3 | agent code review | M2 torn frame embedding a valid frame makes the database unopenable | Recorded as known limitation with a deterministic test; decision pending |
+| 1–3 | agent code review | M2 torn frame embedding a valid frame makes the database unopenable | Accepted for P0 (2026-11-01) with a deterministic test; payload masking moved to P1 |
 | 1–3 | agent code review | M3 per-sector mixing untested | Test that a zero sector precedes a data sector for some seed |
 | 1–3 | agent code review | L1 underflow on segment 0 | Segment 0 is corruption; saturating arithmetic |
 | 1–3 | agent code review | L2 `Writer::len` could panic | Saturates; oversized records rejected before writing |

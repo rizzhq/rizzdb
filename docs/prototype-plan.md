@@ -334,7 +334,8 @@ Every failing random test must print its seed and be reproducible with
 - Input for the P1 plan. It starts from the high-risk areas P0 does not validate
   (section 1.1). First item: persisted secondary representations with recovery
   reconciliation, designed together with a paged authoritative store (B+tree vs LSM). Then
-  schema evolution against column segments.
+  schema evolution against column segments. The WAL payload masking deferred from Phase 1
+  (a torn frame embedding a valid frame) belongs to the same WAL format change.
   The V1–V4 results decide how much P1 invests in the hybrid design.
 
 ## 8. Immediate next steps
