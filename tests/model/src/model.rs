@@ -3,20 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use nexdb_core::{
-    CatalogVersion, ColumnDef, ColumnId, ConflictTarget, Error, PartitionId, Result, Row, RowId,
-    Snapshot, TableDef, TableId, Timestamp, Value,
+    CatalogVersion, ConflictTarget, Error, PartitionId, Result, Row, RowId, Snapshot, TableDef,
+    TableDefInput, TableId, Timestamp, Value,
 };
-
-/// A table definition without its identifier, which the model assigns.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TableDefInput {
-    /// Table name.
-    pub name: String,
-    /// Columns in order.
-    pub columns: Vec<ColumnDef>,
-    /// Primary key column.
-    pub primary_key: ColumnId,
-}
 
 #[derive(Clone, Debug)]
 struct CatalogEntry {
@@ -453,7 +442,7 @@ impl ModelTxn {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nexdb_core::DataType;
+    use nexdb_core::{ColumnDef, ColumnId, DataType};
 
     fn kv() -> TableDefInput {
         TableDefInput {

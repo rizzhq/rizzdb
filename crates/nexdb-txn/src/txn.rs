@@ -1,0 +1,311 @@
+//! Transactions: net-effect write sets, overlaid reads, writes and commit (Phase 0 semantics,
+//! Phase 2 spec "Transactions", "Commit section").
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use nexdb_core::{
+    ConflictTarget, Error, PartitionId, Result, Row, RowId, Snapshot, TableId, Timestamp, TxnId,
+    Value,
+};
+use nexdb_log::{CommitRecord, MutationOp, Record, RowMutation};
+
+use crate::Engine;
+use crate::registry::SnapshotPin;
+use crate::store::{VersionStore, apply_and_publish};
+use crate::sync::{Ordering, read};
+
+/// Net effect of a transaction's writes to one row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum WriteOp {
+    Insert(Row),
+    Update(Row),
+    Delete,
+}
+
+/// A read-write transaction. Dropping it without committing aborts it.
+#[derive(Debug)]
+pub struct Txn<'e> {
+    engine: &'e Engine,
+    pin: SnapshotPin,
+    snapshot: Snapshot,
+    txn_id: TxnId,
+    writes: BTreeMap<(TableId, RowId), WriteOp>,
+}
+
+/// A read-only view at a historical timestamp.
+#[derive(Debug)]
+pub struct ReadTxn<'e>(Txn<'e>);
+
+impl<'e> ReadTxn<'e> {
+    pub(crate) fn new(txn: Txn<'e>) -> Self {
+        Self(txn)
+    }
+    /// The snapshot.
+    pub fn snapshot(&self) -> Snapshot {
+        self.0.snapshot()
+    }
+    /// Resolves a table name in the snapshot's catalog.
+    pub fn table(&self, name: &str) -> Result<TableId> {
+        self.0.table(name)
+    }
+    /// The row with this id.
+    pub fn get(&self, t: TableId, id: RowId) -> Result<Option<Row>> {
+        self.0.get(t, id)
+    }
+    /// The row with this primary key.
+    pub fn get_by_pk(&self, t: TableId, key: &Value) -> Result<Option<(RowId, Row)>> {
+        self.0.get_by_pk(t, key)
+    }
+    /// All rows, in `RowId` order.
+    pub fn scan(&self, t: TableId) -> Result<Vec<(RowId, Row)>> {
+        self.0.scan(t)
+    }
+}
+
+impl<'e> Txn<'e> {
+    pub(crate) fn new(engine: &'e Engine, pin: SnapshotPin, txn_id: TxnId) -> Self {
+        let read_ts = pin.ts();
+        let catalog_version = read(&engine.store).catalog_version_at(read_ts);
+        Self {
+            engine,
+            pin,
+            snapshot: Snapshot {
+                read_ts,
+                catalog_version,
+            },
+            txn_id,
+            writes: BTreeMap::new(),
+        }
+    }
+
+    /// The transaction's snapshot.
+    pub fn snapshot(&self) -> Snapshot {
+        self.snapshot
+    }
+
+    /// Resolves a table name in the snapshot's catalog.
+    pub fn table(&self, name: &str) -> Result<TableId> {
+        read(&self.engine.store).table_by_name(self.snapshot.catalog_version, name)
+    }
+
+    /// The overlaid row with this id.
+    fn overlaid(&self, store: &VersionStore, t: TableId, id: RowId) -> Option<Row> {
+        match self.writes.get(&(t, id)) {
+            Some(WriteOp::Insert(row) | WriteOp::Update(row)) => Some(row.clone()),
+            Some(WriteOp::Delete) => None,
+            None => store.visible(t, id, self.snapshot.read_ts).cloned(),
+        }
+    }
+
+    fn get_in(&self, store: &VersionStore, t: TableId, id: RowId) -> Result<Option<Row>> {
+        store.table_def(self.snapshot.catalog_version, t)?;
+        Ok(self.overlaid(store, t, id))
+    }
+
+    fn get_by_pk_in(
+        &self,
+        store: &VersionStore,
+        t: TableId,
+        key: &Value,
+    ) -> Result<Option<(RowId, Row)>> {
+        let def = store.table_def(self.snapshot.catalog_version, t)?;
+        let own = self
+            .writes
+            .iter()
+            .filter(|((wt, _), _)| *wt == t)
+            .map(|((_, id), _)| *id);
+        let candidates: BTreeSet<RowId> = store.key_rows(t, key).chain(own).collect();
+        Ok(candidates.into_iter().find_map(|id| {
+            let row = self.overlaid(store, t, id)?;
+            (def.key_of(&row) == key).then_some((id, row))
+        }))
+    }
+
+    /// The overlaid row with this id.
+    pub fn get(&self, t: TableId, id: RowId) -> Result<Option<Row>> {
+        self.get_in(&read(&self.engine.store), t, id)
+    }
+
+    /// The overlaid row with this primary key.
+    pub fn get_by_pk(&self, t: TableId, key: &Value) -> Result<Option<(RowId, Row)>> {
+        self.get_by_pk_in(&read(&self.engine.store), t, key)
+    }
+
+    /// The overlaid view of a table, in `RowId` order.
+    pub fn scan(&self, t: TableId) -> Result<Vec<(RowId, Row)>> {
+        let store = read(&self.engine.store);
+        store.table_def(self.snapshot.catalog_version, t)?;
+        let mut rows = store.committed_at(t, self.snapshot.read_ts);
+        for ((wt, id), op) in &self.writes {
+            if *wt != t {
+                continue;
+            }
+            match op {
+                WriteOp::Insert(row) | WriteOp::Update(row) => {
+                    rows.insert(*id, row.clone());
+                }
+                WriteOp::Delete => {
+                    rows.remove(id);
+                }
+            }
+        }
+        Ok(rows.into_iter().collect())
+    }
+
+    /// Inserts a row, allocating a new `RowId` once every check passed.
+    pub fn insert(&mut self, t: TableId, row: Row) -> Result<RowId> {
+        let id = {
+            let store = read(&self.engine.store);
+            let def = store.table_def(self.snapshot.catalog_version, t)?;
+            def.check_row(&row)?;
+            if self.get_by_pk_in(&store, t, def.key_of(&row))?.is_some() {
+                return Err(Error::DuplicateKey { table: t });
+            }
+            let sequence = store.table(t).next_sequence.fetch_add(1, Ordering::Relaxed);
+            RowId::new(PartitionId::ZERO, sequence)
+        };
+        self.writes.insert((t, id), WriteOp::Insert(row));
+        Ok(id)
+    }
+
+    /// Replaces a visible row; the primary key must not change.
+    pub fn update(&mut self, t: TableId, id: RowId, row: Row) -> Result<()> {
+        {
+            let store = read(&self.engine.store);
+            let def = store.table_def(self.snapshot.catalog_version, t)?;
+            let Some(current) = self.get_in(&store, t, id)? else {
+                return Err(Error::RowNotFound { table: t, row: id });
+            };
+            def.check_row(&row)?;
+            if def.key_of(&row) != def.key_of(&current) {
+                return Err(Error::PrimaryKeyChanged { table: t, row: id });
+            }
+        }
+        let op = match self.writes.get(&(t, id)) {
+            Some(WriteOp::Insert(_)) => WriteOp::Insert(row),
+            _ => WriteOp::Update(row),
+        };
+        self.writes.insert((t, id), op);
+        Ok(())
+    }
+
+    /// Deletes a visible row.
+    pub fn delete(&mut self, t: TableId, id: RowId) -> Result<()> {
+        if self.get_in(&read(&self.engine.store), t, id)?.is_none() {
+            return Err(Error::RowNotFound { table: t, row: id });
+        }
+        if let Some(WriteOp::Insert(_)) = self.writes.get(&(t, id)) {
+            self.writes.remove(&(t, id));
+        } else {
+            self.writes.insert((t, id), WriteOp::Delete);
+        }
+        Ok(())
+    }
+
+    /// Aborts the transaction.
+    pub fn abort(self) {}
+
+    /// Commits. `Ok(None)` for a transaction whose net write set is empty.
+    pub fn commit(self) -> Result<Option<Timestamp>> {
+        self.commit_traced().0
+    }
+
+    /// Like [`Txn::commit`], also returning the `visible_ts` the commit was validated against
+    /// (`None` if no validation happened). Test instrumentation for the stress test.
+    pub fn commit_traced(self) -> (Result<Option<Timestamp>>, Option<Timestamp>) {
+        if self.writes.is_empty() {
+            return (Ok(None), None);
+        }
+        let engine = self.engine;
+        let Ok(mut section) = engine.commit.lock() else {
+            return (Err(Error::Poisoned), None);
+        };
+        if engine.poisoned.load(Ordering::Acquire) {
+            return (Err(Error::Poisoned), None);
+        }
+        let decided = Timestamp::new(engine.visible_ts.load(Ordering::Acquire));
+        let read_ts = self.snapshot.read_ts;
+
+        // Step 3: validation, row conflicts first, then key conflicts.
+        let (catalog_version, mutations) = {
+            let store = read(&engine.store);
+            for ((t, id), op) in &self.writes {
+                if matches!(op, WriteOp::Update(_) | WriteOp::Delete)
+                    && store.changed_after(*t, *id, read_ts)
+                {
+                    return (
+                        Err(Error::WriteConflict {
+                            table: *t,
+                            target: ConflictTarget::Row(*id),
+                        }),
+                        Some(decided),
+                    );
+                }
+            }
+            let mut inserted = BTreeSet::new();
+            for ((t, _), op) in &self.writes {
+                if let WriteOp::Insert(row) = op {
+                    let def = store
+                        .table_def(self.snapshot.catalog_version, *t)
+                        .expect("validated table");
+                    inserted.insert((*t, def.key_of(row).clone()));
+                }
+            }
+            for (t, key) in inserted {
+                if store.key_changed_after(t, &key, read_ts) {
+                    return (
+                        Err(Error::WriteConflict {
+                            table: t,
+                            target: ConflictTarget::Key(key),
+                        }),
+                        Some(decided),
+                    );
+                }
+            }
+            let mutations: Vec<RowMutation> = self
+                .writes
+                .iter()
+                .map(|((t, id), op)| RowMutation {
+                    table: *t,
+                    row_id: *id,
+                    op: match op {
+                        WriteOp::Insert(row) | WriteOp::Update(row) => MutationOp::Put(row.clone()),
+                        WriteOp::Delete => MutationOp::Delete,
+                    },
+                })
+                .collect();
+            (store.latest_catalog_version(), mutations)
+        };
+
+        // Step 4: durable append.
+        let commit_ts = section.durable.state().visible_ts.next();
+        assert_eq!(
+            commit_ts,
+            decided.next(),
+            "durable and published timestamps agree"
+        );
+        let record = CommitRecord {
+            commit_ts,
+            txn_id: self.txn_id,
+            catalog_version,
+            mutations,
+        };
+        match section.durable.commit(Record::Commit(record.clone())) {
+            Ok(()) => {}
+            Err(Error::CommitOutcomeUnknown) => {
+                engine.poisoned.store(true, Ordering::Release);
+                return (Err(Error::CommitOutcomeUnknown), Some(decided));
+            }
+            Err(e @ Error::TransactionTooLarge { .. }) => return (Err(e), Some(decided)),
+            Err(e) => panic!("engine bug: durable layer rejected a validated commit: {e}"),
+        }
+
+        // Steps 5–6: apply, publish.
+        apply_and_publish(&engine.store, &engine.visible_ts, commit_ts, |store| {
+            store.apply_commit(&record)
+        });
+        drop(section);
+        drop(self.pin);
+        (Ok(Some(commit_ts)), Some(decided))
+    }
+}

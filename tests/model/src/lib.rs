@@ -11,4 +11,5 @@ pub mod history;
 mod model;
 pub mod seed;
 
-pub use model::{Model, ModelTxn, TableDefInput};
+pub use model::{Model, ModelTxn};
+pub use nexdb_core::TableDefInput;
