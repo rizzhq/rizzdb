@@ -1,6 +1,6 @@
 # Phase 6 — Query core (M6 slice)
 
-- **Status:** Approved (2026-11-01, agent judgment; decisions delegated by the user)
+- **Status:** Implemented (2026-11-01; approved 2026-11-01, agent judgment; decisions delegated by the user)
 - **Plan section:** [`docs/prototype-plan.md` → Phase 6](../prototype-plan.md#phase-6--m6-slice-query-core-2-weeks)
 - **ADRs:** 0005 (read path and overlay, amended below), 0007, 0008, 0009 (own batch type),
   0010 (types and aggregate semantics)
@@ -246,4 +246,6 @@ Clarifications made during implementation (added by implementation commits).
 
 ## Retro
 
-Filled in at phase close.
+- Forced access paths plus a reference evaluator made the planner's correctness testable independently of plan choice; the coverage share of forced paths (93-95 %) should be tracked as a minimum.
+- Float aggregate tolerance needed a careful definition (exact integral sums, exact specials, unchecked beyond MAX/2); decide numeric semantics in the spec before writing the differential test.
+- Removing an unreachable minimum (query errors) was the right call; minimums must be reachable by construction.

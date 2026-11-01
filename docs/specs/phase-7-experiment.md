@@ -186,6 +186,13 @@ Clarifications made during implementation (added by implementation commits).
   inserts / 15 % deletes / 70 % updates (deviation from the 20 / 10 / 70 in "Workload
   driver"). A 10-minute run before the gate fix found a watermark race (a historical read below
   an advanced watermark), reported as "arrived below the watermark", not a divergence.
+- Item 1: the one-hour correctness run (2026-11-01, `release-checked`, 1M rows, 2 000
+  commits/s) ran 3 602 s: 6 774 552 commits, 25 199 444 rows written, 17 719 observations (3 520
+  historical) checked by the shadow oracle, 0 divergences; 58 index rebuilds, 550 compactions,
+  111 checkpoints, no maintenance panics. RSS grew from 2.7 GB to 8.9 GB peak. A 10-minute
+  diagnostic with the counting allocator (`nexdb-memory --workload 600`) showed live heap flat
+  at 1.2–1.8 GB (oscillating with the compaction cycle) and `SimVfs` flat at about 155 MiB, so
+  the RSS growth is allocator retention (glibc arenas under many threads), not an engine leak.
 - Item 2: the crash loop's "model" is the key → content map the shadow oracle uses (the full
   MVCC model adds nothing for a single driver). 20 iterations at 20 000 rows (release, seed 1):
   18 recoveries at `A`, 2 at `A + 1`, 10 321 acknowledged commits, 32 checkpoints before halts,

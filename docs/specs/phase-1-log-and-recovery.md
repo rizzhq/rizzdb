@@ -1,6 +1,6 @@
 # Phase 1 — Logical log and recovery (M1)
 
-- **Status:** Approved (2026-10-31)
+- **Status:** Implemented (2026-11-01; approved 2026-10-31)
 - **Plan section:** [`docs/prototype-plan.md` → Phase 1](../prototype-plan.md#phase-1--m1-logical-log-and-recovery-2-weeks)
 - **ADRs accepted with this spec:** 0001 (in-memory authoritative state), 0002 (logical WAL,
   checkpoints), 0011 (Vfs and simulation; the `Executor` part is implemented in Phase 2),
@@ -539,4 +539,6 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 
 ## Retro
 
-Filled in at phase close.
+- The phase probe (which step a halt landed in) made crash coverage measurable; every later crash harness reused it. Build observability into simulation harnesses from the start.
+- The embedded-frame limitation was found by reasoning, not by the harness. Known-limitation tests (asserting today's behavior) kept it visible; payload masking stays a P1 item.
+- Fault injection with targeted helpers (`fail_syncs_matching`) found more than uniform random faults; prefer targeted faults for every new file type.

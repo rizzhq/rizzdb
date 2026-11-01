@@ -1,6 +1,6 @@
 # Phase 5 — Index framework and bitmap index (M5)
 
-- **Status:** Approved (2026-11-01, agent judgment; decisions delegated by the user)
+- **Status:** Implemented (2026-11-01; approved 2026-11-01, agent judgment; decisions delegated by the user)
 - **Plan section:** [`docs/prototype-plan.md` → Phase 5](../prototype-plan.md#phase-5--m5-index-framework--bitmapfacet-index-2-weeks)
 - **ADRs accepted with this spec:** 0008 (bitmap index as candidate superset with recheck),
   amended as below; ADR 0012 amended. Relies on 0003, 0006, 0007, 0011 (accepted).
@@ -282,4 +282,6 @@ Clarifications made during implementation (added by implementation commits).
 
 ## Retro
 
-Filled in at phase close.
+- A timing-dependent concurrency test let a mutant survive; a deterministic in-crate test that holds the lock replaced it. Prefer deterministic interleavings (or loom) over sleeps for every liveness or ordering property.
+- Separate locks with a strict "never held together" rule (store vs index) kept the prune design reviewable; loom models covered the two-step prune.
+- Statistics counters (false positives, kept-for-older bits, skipped prunes) were added for tests and later made Phase 7 measurements almost free.

@@ -1,6 +1,6 @@
 # Phase 0 — Foundations and the reference model
 
-- **Status:** Approved (2026-10-31)
+- **Status:** Implemented (2026-11-01; approved 2026-10-31)
 - **Plan section:** [`docs/prototype-plan.md` → Phase 0](../prototype-plan.md#phase-0--foundations-and-the-reference-model-1-week)
 - **ADRs accepted with this spec:** 0004 (identifiers), 0005 (SI and PK rules), 0010 (data
   types).
@@ -556,4 +556,6 @@ the work item becomes `Reviewed`.
 
 ## Retro
 
-Filled in at phase close.
+- Two spec review rounds (29 findings) paid off: the code review found no design-level issue, only test and API gaps.
+- Coverage counters alone cannot prove a generator branch works (no-write transactions); pair them with a statistical unit test of the generator. Keep that pattern for every new generator knob.
+- The "minimum = about 25 % of observed" rule is simple and held up through Phase 7; keep it, and record the observed counts with a date in the spec.

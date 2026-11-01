@@ -1,6 +1,6 @@
 # Phase 2 — MVCC transactions (M2)
 
-- **Status:** Approved (2026-11-01, by agent judgment; decisions delegated by the user)
+- **Status:** Implemented (2026-11-01; approved 2026-11-01, by agent judgment; decisions delegated by the user)
 - **Plan section:** [`docs/prototype-plan.md` → Phase 2](../prototype-plan.md#phase-2--m2-mvcc-transactions-2-weeks)
 - **ADRs accepted with this spec:** 0003 (single commit sequencer, publication, commit stream —
   the commit stream part is implemented in Phase 4), 0006 (snapshot registry and GC horizon).
@@ -374,4 +374,6 @@ The changes were moderate (no redesign of the protocol), so no second agent roun
 
 ## Retro
 
-Filled in at phase close.
+- One spec round was enough for a moderate change; the rule "second round only for redesigns" saved time without missing issues in code review.
+- Mutation-checking loom tests (swap apply and publish, see it fail) is cheap and proves the model tests something; it became standard in Phases 4 and 5.
+- Untestable paths (mutex poisoning after the panic fix) should be argued in the spec instead of chasing an artificial trigger.

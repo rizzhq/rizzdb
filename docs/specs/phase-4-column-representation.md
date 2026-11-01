@@ -1,6 +1,6 @@
 # Phase 4 — Column representation (M4)
 
-- **Status:** Approved (2026-11-01, by agent judgment after two agent review rounds; decisions delegated by the user)
+- **Status:** Implemented (2026-11-01; approved 2026-11-01, by agent judgment after two agent review rounds; decisions delegated by the user)
 - **Plan section:** [`docs/prototype-plan.md` → Phase 4](../prototype-plan.md#phase-4--m4-column-representation-3-weeks-largest-risk)
 - **ADRs accepted with this spec:** 0007 (column segments with delta merge), 0009 (own batch
   type). Implemented here and already accepted: the commit-stream part of 0003, the `Executor`
@@ -413,4 +413,6 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 
 ## Retro
 
-Filled in at phase close.
+- The planned schedule risk was real: the largest spec (33 spec findings over two rounds) and the most review rows. Two rounds were justified for the snapshot-correctness design.
+- Two-step compaction (build outside the lock, install with an epoch check) became the template for the index prune in Phase 5.
+- Mid-implementation design changes (build reaching Ready, T0 assertion) were recorded as amendments promptly; keep amending the spec in the same commit as the code.

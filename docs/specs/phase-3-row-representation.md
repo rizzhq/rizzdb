@@ -1,6 +1,6 @@
 # Phase 3 — Row representation (M3)
 
-- **Status:** Approved (2026-11-01, by agent judgment; decisions delegated by the user)
+- **Status:** Implemented (2026-11-01; approved 2026-11-01, by agent judgment; decisions delegated by the user)
 - **Plan section:** [`docs/prototype-plan.md` → Phase 3](../prototype-plan.md#phase-3--m3-row-representation-1-week)
 - **ADRs:** none new. Relies on 0001, 0005, 0006 (accepted); prepares the shared contract that
   0007 (column projection) and 0008 (bitmap index) implement.
@@ -217,4 +217,5 @@ small phase, and the Phase 3 code review checks the result against them.
 
 ## Retro
 
-Filled in at phase close.
+- A small phase with one spec round and a short code review worked; merging items 1 and 2 into one commit was fine but should be planned in the spec.
+- A golden hash of generator output protects old seeds when the generator grows; reused in Phases 5 and 6.
