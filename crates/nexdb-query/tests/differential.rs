@@ -40,6 +40,8 @@ struct Stats {
     column: PathCounts,
     index: PathCounts,
     auto_fallbacks: usize,
+    /// Queries also run through a read-only view (`ReadTxn`) at the same snapshot.
+    read_views: usize,
     auto_paths: [usize; 3],
     merged_scans: usize,
     post_compaction_scans: usize,
@@ -115,6 +117,12 @@ fn run_query(engine: &Engine, txn: &Txn<'_>, query: &Query, stats: &mut Stats) -
             stats.auto_paths[trace.path as usize] += 1;
         }
         Err(e) => assert_eq!(row.as_ref().err(), Some(&e), "auto at {ts}: {query:?}"),
+    }
+    if !txn.has_writes() {
+        let view = engine.read_at(ts).unwrap();
+        let viewed = execute_traced(&view, query).map(|(r, _)| r);
+        assert_eq!(viewed, row, "read view at {ts}: {query:?}");
+        stats.read_views += 1;
     }
     OpResult::Query(row)
 }
@@ -197,6 +205,17 @@ fn queries_match_the_reference_on_every_path() {
             750,
         ),
         ("auto fallbacks", st.auto_fallbacks, 340),
+        (
+            "auto on the column path",
+            st.auto_paths[AccessPath::Column as usize],
+            2_900,
+        ),
+        (
+            "auto on the index path",
+            st.auto_paths[AccessPath::Index as usize],
+            3_200,
+        ),
+        ("queries through a read view", st.read_views, 6_300),
         ("merged column scans", st.merged_scans, 3_500),
         (
             "post-compaction column scans",

@@ -188,9 +188,9 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
-| 1 | Logical query types, binding, errors; reference evaluator and `matches` | ADR 0010 unit tests | — | Implemented | |
-| 2 | `nexdb-query`: `Reader`, conjunct extraction, scans, typed kernels, operators, planner, forced paths, `explain` | Planner, conjunct and kernel tests | 1 | Implemented | |
-| 3 | History `Query` op and differential | Exit criteria 1–2 | 2 | Implemented | |
+| 1 | Logical query types, binding, errors; reference evaluator and `matches` | ADR 0010 unit tests | — | Reviewed | |
+| 2 | `nexdb-query`: `Reader`, conjunct extraction, scans, typed kernels, operators, planner, forced paths, `explain` | Planner, conjunct and kernel tests | 1 | Reviewed | |
+| 3 | History `Query` op and differential | Exit criteria 1–2 | 2 | Reviewed | |
 
 ## Implementation notes
 
@@ -236,6 +236,13 @@ Clarifications made during implementation (added by implementation commits).
 | spec | agent review 1 | M7 Phase 7 schema reuse; index rule vs "selective" | Reference takes the bound query; rule documented |
 | spec | agent review 1 | L1–L4 binding gaps, NaN equality, overflow with LIMIT, near-MAX sums | Defined in Binding/Semantics/Reference |
 | spec | agent review 1 | Cuts: coverage accessors, operator property test, duplicate accessors | Taken: `Reader` trait, no accessors, no separate property test |
+| 2 | code review | Bool-column, Text-range and compound IS NULL kernel branches untested (mutants survived) | Multi-type table test on every path; generator adds `category` ranges and `(value cmp v) IS NULL` |
+| 2 | code review | Index narrowing to `=` unenforced by any test (mutant survived) | Forced index on a `name` range is `AccessPathUnavailable`; generated `category` ranges |
+| 1 | code review | Reference shares `Query::bind` with the engine | Hand-computed output shapes in the reference tests (default select, ORDER BY aggregate then Desc group, output types) |
+| 3 | code review | Differential never sees an error; `ReadTxn` not in the differential | Grouped overflow with LIMIT on every path; queries in write-free transactions also run through `read_at` at the same snapshot |
+| 3 | code review | Other paths compared with the row path, not the reference | Accepted: the row path is compared with the reference; exact cross-path equality is stricter while summation order is shared (noted) |
+| 3 | code review | `answered_own_writes` counts any buffered write; auto paths not asserted | Auto column/index minimums added; own-write label kept with this caveat |
+| 2 | code review | Grouping cloned the key per row | Lookup before insert |
 
 ## Retro
 
