@@ -77,6 +77,11 @@ fn frame_at(data: &[u8], pos: usize) -> Option<(Record, usize)> {
     decode_record(payload).ok().map(|r| (r, FRAME_HEADER + len))
 }
 
+/// Whether a segment's bytes contain any valid frame (header ignored).
+pub(crate) fn has_valid_frame(data: &[u8]) -> bool {
+    valid_frame_after(data, 0, Timestamp::ZERO)
+}
+
 /// Whether any valid frame starts after `from`, considering only frames whose record could
 /// follow `last_ts` (cheap pre-filter before the CRC).
 fn valid_frame_after(data: &[u8], from: usize, last_ts: Timestamp) -> bool {
