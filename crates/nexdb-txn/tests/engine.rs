@@ -312,3 +312,121 @@ fn open_transaction_pins_the_horizon() {
     drop(reader);
     assert_eq!(e.gc().rows_removed, 1);
 }
+
+#[test]
+fn scan_range_edges_and_overlay() {
+    use nexdb_core::KeyRange;
+    use std::ops::Bound::{Excluded, Included, Unbounded};
+    let vfs = SimVfs::new(1);
+    let (e, t) = engine(&vfs);
+    let mut tx = e.begin();
+    let ids: Vec<_> = [5, 1, 3, 7]
+        .iter()
+        .map(|k| tx.insert(t, row(*k, "c")).unwrap())
+        .collect();
+    tx.commit().unwrap();
+    let r = |l: std::ops::Bound<i64>, u: std::ops::Bound<i64>| KeyRange {
+        lower: l.map(Value::Int64),
+        upper: u.map(Value::Int64),
+    };
+    let keys = |rows: Vec<(nexdb_core::RowId, Row)>| {
+        rows.iter()
+            .map(|(_, r)| r.values()[0].clone())
+            .collect::<Vec<_>>()
+    };
+    let mut tx = e.begin();
+    tx.delete(t, ids[2]).unwrap(); // key 3
+    let four = tx.insert(t, row(4, "new")).unwrap();
+    tx.update(t, ids[0], row(5, "upd")).unwrap();
+    let got = tx.scan_range(t, &r(Excluded(1), Included(5))).unwrap();
+    assert_eq!(
+        keys(got.clone()),
+        vec![Value::Int64(4), Value::Int64(5)],
+        "own delete removed, own insert added, key order"
+    );
+    assert_eq!(got[0].0, four);
+    assert_eq!(got[1].1, row(5, "upd"));
+    for (l, u) in [
+        (Included(5), Excluded(5)),
+        (Excluded(5), Included(5)),
+        (Excluded(5), Excluded(5)),
+        (Included(7), Included(3)),
+    ] {
+        assert_eq!(tx.scan_range(t, &r(l, u)).unwrap(), vec![], "{l:?}..{u:?}");
+    }
+    assert_eq!(
+        keys(tx.scan_range(t, &r(Included(5), Included(5))).unwrap()),
+        vec![Value::Int64(5)]
+    );
+    assert_eq!(
+        keys(tx.scan_range(t, &r(Unbounded, Excluded(-1))).unwrap()),
+        Vec::<Value>::new()
+    );
+    assert_eq!(
+        tx.scan_range(t, &r(Included(-100), Unbounded))
+            .unwrap()
+            .len(),
+        4
+    );
+    let null = KeyRange {
+        lower: Included(Value::Null),
+        upper: Unbounded,
+    };
+    assert_eq!(
+        tx.scan_range(t, &null),
+        Err(Error::TypeMismatch {
+            column: ColumnId::ZERO
+        })
+    );
+    let missing = TableId::new(7);
+    assert_eq!(
+        tx.scan_range(missing, &null),
+        Err(Error::UnknownTable { table: missing })
+    );
+}
+
+#[test]
+fn coverage_is_tracked_from_what_the_store_did() {
+    use nexdb_core::SnapshotInterval;
+    let vfs = SimVfs::new(1);
+    let (e, t) = engine(&vfs);
+    let interval = |l, u| {
+        Some(SnapshotInterval {
+            lower: Timestamp::new(l),
+            upper: Timestamp::new(u),
+        })
+    };
+    assert_eq!(e.coverage(t), interval(1, 1), "from creation");
+    let mut pin = None;
+    for k in 0..3 {
+        let mut tx = e.begin();
+        tx.insert(t, row(k, "x")).unwrap();
+        tx.commit().unwrap();
+        if k == 0 {
+            pin = Some(e.read_at(Timestamp::new(2)).unwrap());
+        }
+    }
+    let _ = e.begin().scan(t).unwrap();
+    assert_eq!(
+        e.coverage(t),
+        interval(1, 4),
+        "reads change nothing; upper follows commits"
+    );
+    assert_eq!(e.gc().horizon, Timestamp::new(2));
+    assert_eq!(
+        e.coverage(t),
+        interval(2, 4),
+        "lower is exactly the horizon GC used"
+    );
+    drop(pin);
+    e.gc();
+    assert_eq!(e.coverage(t), interval(4, 4));
+    assert_eq!(e.coverage(TableId::new(5)), None);
+    drop(e);
+    let e = Engine::open(Arc::new(vfs.crash(1)), config()).unwrap();
+    assert_eq!(
+        e.coverage(t),
+        interval(4, 4),
+        "after recovery only the latest versions exist"
+    );
+}

@@ -4,11 +4,12 @@
 //! Phase 2 replays the same [`Op`]s against the engine and compares [`OpResult`]s.
 
 use std::collections::HashMap;
-use std::ops::Range;
+use std::ops::{Bound, Range};
 use std::sync::Arc;
 
 use nexdb_core::{
-    ColumnDef, ColumnId, DataType, Error, Json, Row, RowId, Snapshot, TableId, Timestamp, Value,
+    ColumnDef, ColumnId, DataType, Error, Json, KeyRange, Row, RowId, Snapshot, TableId, Timestamp,
+    Value,
 };
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -33,6 +34,9 @@ pub struct HistoryConfig {
     /// Probability of an [`Op::Gc`] at each step. With 0 the generator draws no extra random
     /// numbers, so histories are identical to those generated before `Op::Gc` existed.
     pub gc_ratio: f64,
+    /// Probability that a generated `Scan` becomes an [`Op::ScanRange`]. With 0 no extra random
+    /// number is drawn.
+    pub range_ratio: f64,
 }
 
 impl Default for HistoryConfig {
@@ -45,6 +49,7 @@ impl Default for HistoryConfig {
             abort_ratio: 0.1,
             read_only_ratio: 0.2,
             gc_ratio: 0.0,
+            range_ratio: 0.0,
         }
     }
 }
@@ -104,6 +109,12 @@ pub enum Op {
     GetByPk { txn: u32, key: i64 },
     /// Read the whole table.
     Scan { txn: u32 },
+    /// Read a primary-key range; results in key order.
+    ScanRange {
+        txn: u32,
+        lower: Bound<i64>,
+        upper: Bound<i64>,
+    },
     /// Commit.
     Commit { txn: u32 },
     /// Abort.
@@ -122,6 +133,7 @@ impl Op {
             | Op::Delete { txn, .. }
             | Op::GetByPk { txn, .. }
             | Op::Scan { txn }
+            | Op::ScanRange { txn, .. }
             | Op::Commit { txn }
             | Op::Abort { txn } => *txn,
             Op::Gc => return None,
@@ -145,7 +157,7 @@ pub enum OpResult {
     Failed(Error),
     /// `GetByPk` result.
     Row(Option<(RowId, Row)>),
-    /// `Scan` result, in `RowId` order.
+    /// `Scan` result in `RowId` order, or `ScanRange` result in key order.
     Rows(Vec<(RowId, Row)>),
     /// `Commit` succeeded; `None` for a read-only commit.
     Committed(Option<Timestamp>),
@@ -236,6 +248,44 @@ fn gen_json(rng: &mut ChaCha8Rng) -> String {
     out
 }
 
+/// A `Scan`, or with probability `range_ratio` a `ScanRange` (no draw when it is 0).
+fn scan_op(rng: &mut ChaCha8Rng, cfg: &HistoryConfig, txn: u32) -> Op {
+    if cfg.range_ratio > 0.0 && rng.random_bool(cfg.range_ratio) {
+        let (lower, upper) = gen_range(rng, cfg.key_space);
+        Op::ScanRange { txn, lower, upper }
+    } else {
+        Op::Scan { txn }
+    }
+}
+
+/// Range bounds: each side Unbounded 15 %, Included 45 %, Excluded 40 %, values in
+/// `-1..=key_space`; about 10 % single-key and 10 % empty among bounded pairs.
+pub fn gen_range(rng: &mut ChaCha8Rng, key_space: i64) -> (Bound<i64>, Bound<i64>) {
+    let mut a = rng.random_range(-1..=key_space);
+    let mut b = rng.random_range(-1..=key_space);
+    let shape = rng.random_range(0..100);
+    if shape < 10 {
+        return (Bound::Included(a), Bound::Included(a));
+    }
+    if (a > b) != (shape < 20) {
+        std::mem::swap(&mut a, &mut b); // ascending, except ~10 % deliberately descending
+    }
+    let side = |rng: &mut ChaCha8Rng, v: i64| match rng.random_range(0..100) {
+        0..15 => Bound::Unbounded,
+        15..60 => Bound::Included(v),
+        _ => Bound::Excluded(v),
+    };
+    (side(rng, a), side(rng, b))
+}
+
+/// The `KeyRange` of an `i64` key range.
+pub fn key_range(lower: Bound<i64>, upper: Bound<i64>) -> KeyRange {
+    KeyRange {
+        lower: lower.map(Value::Int64),
+        upper: upper.map(Value::Int64),
+    }
+}
+
 struct OpenTxn {
     txn: u32,
     read_only: bool,
@@ -287,7 +337,7 @@ pub fn generate(seed: u64, cfg: &HistoryConfig) -> Vec<Op> {
             if rng.random_range(0..100) < 70 {
                 Op::GetByPk { txn, key }
             } else {
-                Op::Scan { txn }
+                scan_op(&mut rng, cfg, txn)
             }
         } else {
             match rng.random_range(0..100) {
@@ -303,7 +353,7 @@ pub fn generate(seed: u64, cfg: &HistoryConfig) -> Vec<Op> {
                 },
                 55..70 => Op::Delete { txn, key },
                 70..90 => Op::GetByPk { txn, key },
-                _ => Op::Scan { txn },
+                _ => scan_op(&mut rng, cfg, txn),
             }
         };
         ops.push(op);
@@ -344,6 +394,13 @@ pub trait HistoryTarget {
     ) -> Result<Option<(RowId, Row)>, Error>;
     /// Reads the whole table.
     fn scan(&self, txn: &Self::Txn, table: TableId) -> Result<Vec<(RowId, Row)>, Error>;
+    /// Reads a key range, in key order.
+    fn scan_range(
+        &self,
+        txn: &Self::Txn,
+        table: TableId,
+        range: &KeyRange,
+    ) -> Result<Vec<(RowId, Row)>, Error>;
     /// Commits.
     fn commit(&mut self, txn: Self::Txn) -> Result<Option<Timestamp>, Error>;
     /// Aborts.
@@ -389,6 +446,14 @@ impl HistoryTarget for Model {
     fn scan(&self, txn: &ModelTxn, table: TableId) -> Result<Vec<(RowId, Row)>, Error> {
         txn.scan(self, table)
     }
+    fn scan_range(
+        &self,
+        txn: &ModelTxn,
+        table: TableId,
+        range: &KeyRange,
+    ) -> Result<Vec<(RowId, Row)>, Error> {
+        txn.scan_range(self, table, range)
+    }
     fn commit(&mut self, txn: ModelTxn) -> Result<Option<Timestamp>, Error> {
         Model::commit(self, txn)
     }
@@ -404,14 +469,27 @@ pub fn execute<T: HistoryTarget>(target: &mut T, ops: &[Op]) -> Vec<OpResult> {
 }
 
 /// Like [`execute`], calling `after_end` after every commit (successful or not) and abort.
-///
-/// # Panics
-///
-/// Panics if the history is malformed (an op for a transaction that is not open).
 pub fn execute_with<T: HistoryTarget>(
     target: &mut T,
     ops: &[Op],
     mut after_end: impl FnMut(&T),
+) -> Vec<OpResult> {
+    execute_steps(target, ops, |target, i| {
+        if matches!(ops[i], Op::Commit { .. } | Op::Abort { .. }) {
+            after_end(target);
+        }
+    })
+}
+
+/// Like [`execute`], calling `after_op(target, i)` after op `i`.
+///
+/// # Panics
+///
+/// Panics if the history is malformed (an op for a transaction that is not open).
+pub fn execute_steps<T: HistoryTarget>(
+    target: &mut T,
+    ops: &[Op],
+    mut after_op: impl FnMut(&T, usize),
 ) -> Vec<OpResult> {
     let (table, _) = target.create_table(items_table()).unwrap();
     let mut open: HashMap<u32, T::Txn> = HashMap::new();
@@ -420,6 +498,7 @@ pub fn execute_with<T: HistoryTarget>(
         let Some(id) = op.txn() else {
             target.gc();
             results.push(OpResult::Collected);
+            after_op(target, results.len() - 1);
             continue;
         };
         let result = match op {
@@ -464,23 +543,26 @@ pub fn execute_with<T: HistoryTarget>(
                     .unwrap(),
             ),
             Op::Scan { .. } => OpResult::Rows(target.scan(&open[&id], table).unwrap()),
+            Op::ScanRange { lower, upper, .. } => OpResult::Rows(
+                target
+                    .scan_range(&open[&id], table, &key_range(*lower, *upper))
+                    .unwrap(),
+            ),
             Op::Commit { .. } => {
                 let txn = open.remove(&id).unwrap();
-                let result = match target.commit(txn) {
+                match target.commit(txn) {
                     Ok(ts) => OpResult::Committed(ts),
                     Err(e) => OpResult::CommitFailed(e),
-                };
-                after_end(target);
-                result
+                }
             }
             Op::Abort { .. } => {
                 target.abort(open.remove(&id).unwrap());
-                after_end(target);
                 OpResult::Aborted
             }
             Op::Gc => unreachable!("handled above"),
         };
         results.push(result);
+        after_op(target, results.len() - 1);
     }
     results
 }
@@ -531,6 +613,67 @@ mod tests {
     }
 
     #[test]
+    fn range_ratio_zero_keeps_existing_histories() {
+        // FNV-1a over the Debug form of 20 histories, recorded before `Op::ScanRange` existed.
+        for (gc_ratio, expected) in [
+            (0.0, 0xede6_ca43_8dfa_4358u64),
+            (0.05, 0xa00f_bd0f_6592_c41d),
+        ] {
+            let cfg = HistoryConfig {
+                gc_ratio,
+                ..HistoryConfig::default()
+            };
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            for seed in 0..20 {
+                for b in format!("{:?}", generate(seed, &cfg)).bytes() {
+                    h ^= u64::from(b);
+                    h = h.wrapping_mul(0x0100_0000_01b3);
+                }
+            }
+            assert_eq!(h, expected, "gc_ratio {gc_ratio}");
+        }
+    }
+
+    #[test]
+    fn range_bound_distribution() {
+        let mut rng = ChaCha8Rng::seed_from_u64(1);
+        let n = 20_000;
+        let (mut unbounded, mut included, mut excluded, mut single, mut empty, mut outside) =
+            (0, 0, 0, 0, 0, 0);
+        for _ in 0..n {
+            let (l, u) = gen_range(&mut rng, 16);
+            for side in [&l, &u] {
+                match side {
+                    Bound::Unbounded => unbounded += 1,
+                    Bound::Included(v) => {
+                        included += 1;
+                        outside += i32::from(*v == -1 || *v == 16);
+                    }
+                    Bound::Excluded(v) => {
+                        excluded += 1;
+                        outside += i32::from(*v == -1 || *v == 16);
+                    }
+                }
+            }
+            single +=
+                i32::from(matches!((l, u), (Bound::Included(a), Bound::Included(b)) if a == b));
+            empty += i32::from(key_range(l, u).is_empty());
+        }
+        let share = |c: i32, total: i32| f64::from(c) / f64::from(total);
+        assert!(share(single, n) > 0.09, "single-key ranges {single}");
+        assert!(
+            (0.05..0.25).contains(&share(empty, n)),
+            "empty ranges {empty}"
+        );
+        assert!(
+            share(unbounded, 2 * n) > 0.10
+                && share(excluded, 2 * n) > 0.25
+                && share(included, 2 * n) > 0.4
+        );
+        assert!(outside > 1_000, "bounds outside the key space occur");
+    }
+
+    #[test]
     fn generated_json_is_valid() {
         let mut rng = ChaCha8Rng::seed_from_u64(3);
         for _ in 0..200 {
@@ -556,7 +699,7 @@ mod tests {
                         writes.insert(*txn, false);
                         continue;
                     }
-                    Op::Gc => continue,
+                    Op::Gc | Op::ScanRange { .. } => continue,
                     Op::Commit { txn } | Op::Abort { txn } => {
                         txns += 1.0;
                         aborts += indicator(matches!(op, Op::Abort { .. }));

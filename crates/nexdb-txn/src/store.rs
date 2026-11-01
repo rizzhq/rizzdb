@@ -3,8 +3,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use nexdb_core::{CatalogVersion, Error, Result, Row, RowId, TableDef, TableId, Timestamp, Value};
-use nexdb_log::{CommitRecord, MutationOp};
+use nexdb_core::{
+    CatalogVersion, Error, KeyRange, Result, Row, RowId, SnapshotInterval, TableDef, TableId,
+    Timestamp, Value,
+};
+use nexdb_log::{CatalogChange, CommitRecord, MutationOp, Record};
 
 use crate::sync::{AtomicU64, Ordering, RwLock, write};
 
@@ -48,6 +51,10 @@ pub struct GcStats {
 #[derive(Debug, Default)]
 pub(crate) struct VersionStore {
     pub catalog: Vec<CatalogEntry>,
+    /// Coverage lower bound: the highest horizon GC applied (or `visible_ts` after recovery).
+    pub lower: Timestamp,
+    /// Coverage upper bound: the last applied commit.
+    pub applied_through: Timestamp,
     pub tables: BTreeMap<TableId, TableVersions>,
 }
 
@@ -95,8 +102,19 @@ impl VersionStore {
         &self.tables[&table]
     }
 
+    /// Asserts (debug builds) that a read at `ts` is inside coverage (Phase 3 contract).
+    fn check_covered(&self, ts: Timestamp) {
+        debug_assert!(
+            self.lower <= ts && ts <= self.applied_through,
+            "read at {ts} outside coverage [{}, {}]",
+            self.lower,
+            self.applied_through
+        );
+    }
+
     /// Committed live rows at `ts`.
     pub fn committed_at(&self, table: TableId, ts: Timestamp) -> BTreeMap<RowId, Row> {
+        self.check_covered(ts);
         self.table(table)
             .rows
             .iter()
@@ -106,7 +124,26 @@ impl VersionStore {
 
     /// The committed row visible at `ts`.
     pub fn visible(&self, table: TableId, id: RowId, ts: Timestamp) -> Option<&Row> {
+        self.check_covered(ts);
         visible_in(self.table(table).rows.get(&id)?, ts)
+    }
+
+    /// Committed rows visible at `ts` with key in a non-empty `range`, in key order.
+    pub fn scan_key_range(
+        &self,
+        table: TableId,
+        range: &KeyRange,
+        ts: Timestamp,
+    ) -> Vec<(RowId, Row)> {
+        self.check_covered(ts);
+        let t = self.table(table);
+        t.keys
+            .range::<Value, _>(range.bounds())
+            .filter_map(|(_, ids)| {
+                ids.iter()
+                    .find_map(|id| visible_in(&t.rows[id], ts).map(|row| (*id, row.clone())))
+            })
+            .collect()
     }
 
     /// Rows that ever held `key` (not reclaimed).
@@ -135,6 +172,7 @@ impl VersionStore {
 
     /// Adds a table created at `commit_ts`.
     pub fn add_table(&mut self, entry: CatalogEntry, next_sequence: u64) {
+        self.applied_through = self.applied_through.max(entry.commit_ts);
         self.tables.insert(
             entry.def.id,
             TableVersions {
@@ -172,6 +210,7 @@ impl VersionStore {
 
     /// Appends one version per mutation (commit step 5).
     pub fn apply_commit(&mut self, record: &CommitRecord) {
+        self.applied_through = record.commit_ts;
         for m in &record.mutations {
             let key = match &m.op {
                 MutationOp::Put(row) => Some(self.table_key(m.table, row)),
@@ -194,6 +233,7 @@ impl VersionStore {
 
     /// Reclaims versions no snapshot at or above `horizon` can see (ADR 0006).
     pub fn gc(&mut self, horizon: Timestamp) -> GcStats {
+        self.lower = self.lower.max(horizon);
         let mut stats = GcStats {
             horizon,
             ..GcStats::default()
@@ -244,6 +284,37 @@ impl VersionStore {
     }
 }
 
+impl crate::repr::Representation for VersionStore {
+    fn coverage(&self, table: TableId) -> Option<SnapshotInterval> {
+        let created = self.catalog.iter().find(|e| e.def.id == table)?.commit_ts;
+        Some(SnapshotInterval {
+            lower: self.lower.max(created),
+            upper: self.applied_through,
+        })
+    }
+
+    fn apply(&mut self, record: &Record) {
+        match record {
+            Record::Commit(c) => self.apply_commit(c),
+            Record::Catalog(c) => match &c.change {
+                CatalogChange::CreateTable(def) => self.add_table(
+                    CatalogEntry {
+                        commit_ts: c.commit_ts,
+                        version: c.catalog_version,
+                        def: def.clone(),
+                    },
+                    0,
+                ),
+                _ => unreachable!("only create_table exists in P0"),
+            },
+        }
+    }
+
+    fn prune(&mut self, horizon: Timestamp) {
+        self.gc(horizon);
+    }
+}
+
 /// Commit steps 5–6: apply under the store's write lock, then publish `visible_ts`. Readers only
 /// see versions with `commit_ts <= visible_ts`, so they never observe part of a transaction.
 pub(crate) fn apply_and_publish(
@@ -254,6 +325,25 @@ pub(crate) fn apply_and_publish(
 ) {
     apply(&mut write(store));
     visible.store(commit_ts.get(), Ordering::Release);
+}
+
+#[cfg(all(test, not(loom)))]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "outside coverage")]
+    fn reads_outside_coverage_panic_in_debug_builds() {
+        let mut store = VersionStore::default();
+        store.gc(Timestamp::new(5));
+        store.applied_through = Timestamp::new(9);
+        let _ = store.visible(
+            TableId::ZERO,
+            RowId::new(nexdb_core::PartitionId::ZERO, 0),
+            Timestamp::new(3),
+        );
+    }
 }
 
 #[cfg(all(test, loom))]

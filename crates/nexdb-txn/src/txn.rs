@@ -4,8 +4,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use nexdb_core::{
-    ConflictTarget, Error, PartitionId, Result, Row, RowId, Snapshot, TableId, Timestamp, TxnId,
-    Value,
+    ConflictTarget, Error, KeyRange, PartitionId, Result, Row, RowId, Snapshot, TableId, Timestamp,
+    TxnId, Value,
 };
 use nexdb_log::{CommitRecord, MutationOp, Record, RowMutation};
 
@@ -60,6 +60,34 @@ impl<'e> ReadTxn<'e> {
     pub fn scan(&self, t: TableId) -> Result<Vec<(RowId, Row)>> {
         self.0.scan(t)
     }
+    /// Rows with key in `range`, in key order.
+    pub fn scan_range(&self, t: TableId, range: &KeyRange) -> Result<Vec<(RowId, Row)>> {
+        self.0.scan_range(t, range)
+    }
+}
+
+/// The one write-set overlay every access path uses (ADR 0005, Phase 3 spec): removes committed
+/// rows the transaction updated or deleted, adds its inserted and updated rows for which `keep`
+/// holds, and returns rows in `RowId` order.
+fn overlay(
+    committed: Vec<(RowId, Row)>,
+    writes: &BTreeMap<(TableId, RowId), WriteOp>,
+    table: TableId,
+    keep: impl Fn(&Row) -> bool,
+) -> Vec<(RowId, Row)> {
+    let mut rows: BTreeMap<RowId, Row> = committed.into_iter().collect();
+    for ((t, id), op) in writes.range((table, RowId::new(PartitionId::ZERO, 0))..) {
+        if *t != table {
+            break;
+        }
+        rows.remove(id);
+        if let WriteOp::Insert(row) | WriteOp::Update(row) = op
+            && keep(row)
+        {
+            rows.insert(*id, row.clone());
+        }
+    }
+    rows.into_iter().collect()
 }
 
 impl<'e> Txn<'e> {
@@ -135,21 +163,28 @@ impl<'e> Txn<'e> {
     pub fn scan(&self, t: TableId) -> Result<Vec<(RowId, Row)>> {
         let store = read(&self.engine.store);
         store.table_def(self.snapshot.catalog_version, t)?;
-        let mut rows = store.committed_at(t, self.snapshot.read_ts);
-        for ((wt, id), op) in &self.writes {
-            if *wt != t {
-                continue;
-            }
-            match op {
-                WriteOp::Insert(row) | WriteOp::Update(row) => {
-                    rows.insert(*id, row.clone());
-                }
-                WriteOp::Delete => {
-                    rows.remove(id);
-                }
-            }
+        let committed = store
+            .committed_at(t, self.snapshot.read_ts)
+            .into_iter()
+            .collect();
+        Ok(overlay(committed, &self.writes, t, |_| true))
+    }
+
+    /// The overlaid rows with key in `range`, in key order (Phase 3): catalog check, bound types,
+    /// then an empty range returns no rows.
+    pub fn scan_range(&self, t: TableId, range: &KeyRange) -> Result<Vec<(RowId, Row)>> {
+        let store = read(&self.engine.store);
+        let def = store.table_def(self.snapshot.catalog_version, t)?;
+        range.validate(def)?;
+        if range.is_empty() {
+            return Ok(Vec::new());
         }
-        Ok(rows.into_iter().collect())
+        let committed = store.scan_key_range(t, range, self.snapshot.read_ts);
+        let mut rows = overlay(committed, &self.writes, t, |row| {
+            range.contains(def.key_of(row))
+        });
+        rows.sort_by(|a, b| def.key_of(&a.1).cmp(def.key_of(&b.1)));
+        Ok(rows)
     }
 
     /// Inserts a row, allocating a new `RowId` once every check passed.

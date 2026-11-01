@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use nexdb_core::{
-    CatalogVersion, ConflictTarget, Error, PartitionId, Result, Row, RowId, Snapshot, TableDef,
-    TableDefInput, TableId, Timestamp, Value,
+    CatalogVersion, ConflictTarget, Error, KeyRange, PartitionId, Result, Row, RowId, Snapshot,
+    TableDef, TableDefInput, TableId, Timestamp, Value,
 };
 
 #[derive(Clone, Debug)]
@@ -179,6 +179,18 @@ impl Model {
             .collect())
     }
 
+    /// Committed rows at `ts` with key in `range`, ordered by key (Phase 3 semantics).
+    pub fn scan_range_at(
+        &self,
+        table: TableId,
+        ts: Timestamp,
+        range: &KeyRange,
+    ) -> Result<Vec<(RowId, Row)>> {
+        let def = self.table_def(self.catalog_version_at(ts), table)?;
+        range.validate(def)?;
+        Ok(in_key_order(def, self.scan_at(table, ts)?, range))
+    }
+
     /// Discards a transaction.
     pub fn abort(&mut self, txn: ModelTxn) {
         drop(txn);
@@ -342,6 +354,19 @@ impl ModelTxn {
         Ok(rows.into_iter().collect())
     }
 
+    /// The overlaid rows with key in `range`, ordered by key (Phase 3 semantics): catalog
+    /// check, then bound types, then an empty range returns no rows.
+    pub fn scan_range(
+        &self,
+        m: &Model,
+        table: TableId,
+        range: &KeyRange,
+    ) -> Result<Vec<(RowId, Row)>> {
+        let def = m.table_def(self.snapshot.catalog_version, table)?;
+        range.validate(def)?;
+        Ok(in_key_order(def, self.scan(m, table)?, range))
+    }
+
     /// The row with this id in the overlaid view.
     pub fn get(&self, m: &Model, table: TableId, id: RowId) -> Result<Option<Row>> {
         Ok(self
@@ -437,6 +462,19 @@ impl ModelTxn {
     fn write_op(&self, table: TableId, id: RowId) -> Option<&WriteOp> {
         self.writes.get(&(table, id))
     }
+}
+
+/// The rows with key in `range`, ordered by key.
+fn in_key_order(def: &TableDef, rows: Vec<(RowId, Row)>, range: &KeyRange) -> Vec<(RowId, Row)> {
+    if range.is_empty() {
+        return Vec::new();
+    }
+    let mut rows: Vec<_> = rows
+        .into_iter()
+        .filter(|(_, row)| range.contains(def.key_of(row)))
+        .collect();
+    rows.sort_by(|a, b| def.key_of(&a.1).cmp(def.key_of(&b.1)));
+    rows
 }
 
 #[cfg(test)]
@@ -725,6 +763,61 @@ mod tests {
         assert_eq!(tx.insert(&mut m, t, row(2, 2)).unwrap().sequence, 8);
         m.commit(tx).unwrap();
         m.check_invariants();
+    }
+
+    #[test]
+    fn scan_range_semantics() {
+        use std::ops::Bound::{Excluded, Included, Unbounded};
+        let (mut m, t) = setup();
+        let ids: Vec<RowId> = [5, 1, 3].iter().map(|k| seed_row(&mut m, t, *k)).collect();
+        let mut tx = m.begin();
+        tx.update(&m, t, ids[2], row(3, 9)).unwrap();
+        tx.delete(&m, t, ids[1]).unwrap();
+        let four = tx.insert(&mut m, t, row(4, 0)).unwrap();
+        let range = |l, u| KeyRange { lower: l, upper: u };
+        let all = tx.scan_range(&m, t, &range(Unbounded, Unbounded)).unwrap();
+        assert_eq!(
+            all,
+            vec![(ids[2], row(3, 9)), (four, row(4, 0)), (ids[0], row(5, 0))],
+            "key order with overlay"
+        );
+        let mid = tx
+            .scan_range(
+                &m,
+                t,
+                &range(Excluded(Value::Int64(3)), Included(Value::Int64(5))),
+            )
+            .unwrap();
+        assert_eq!(mid, vec![(four, row(4, 0)), (ids[0], row(5, 0))]);
+        let empty = range(Excluded(Value::Int64(4)), Excluded(Value::Int64(4)));
+        assert_eq!(tx.scan_range(&m, t, &empty).unwrap(), vec![]);
+        let bad = range(Included(Value::text("x")), Unbounded);
+        assert_eq!(
+            tx.scan_range(&m, t, &bad),
+            Err(Error::TypeMismatch {
+                column: ColumnId::ZERO
+            })
+        );
+        let null = range(Unbounded, Included(Value::Null));
+        assert_eq!(
+            tx.scan_range(&m, t, &null),
+            Err(Error::TypeMismatch {
+                column: ColumnId::ZERO
+            })
+        );
+        let missing = TableId::new(9);
+        assert_eq!(
+            tx.scan_range(&m, missing, &bad),
+            Err(Error::UnknownTable { table: missing }),
+            "catalog check first"
+        );
+        let committed = m
+            .scan_range_at(t, m.visible_ts(), &range(Unbounded, Unbounded))
+            .unwrap();
+        assert_eq!(
+            committed.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            vec![ids[1], ids[2], ids[0]]
+        );
     }
 
     #[test]

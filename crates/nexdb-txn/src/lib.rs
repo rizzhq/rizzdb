@@ -5,11 +5,13 @@
 //! operation takes the store lock at most once.
 
 pub mod registry;
+pub mod repr;
 mod store;
 mod sync;
 mod txn;
 
 pub use registry::{SnapshotPin, SnapshotRegistry};
+pub use repr::Representation;
 pub use store::GcStats;
 pub use txn::{ReadTxn, Txn};
 
@@ -70,6 +72,9 @@ impl Engine {
             }
         }
         let visible = state.visible_ts.get();
+        // Only the latest versions exist after recovery (ADR 0006).
+        store.lower = state.visible_ts;
+        store.applied_through = state.visible_ts;
         let next_txn = state.next_txn_id.get();
         Self {
             commit: std::sync::Mutex::new(CommitSection { durable }),
@@ -112,6 +117,16 @@ impl Engine {
     pub fn read_at(&self, ts: Timestamp) -> Result<ReadTxn<'_>> {
         let pin = SnapshotRegistry::pin_at(&self.registry, ts, &self.visible_ts)?;
         Ok(ReadTxn::new(Txn::new(self, pin, TxnId::ZERO)))
+    }
+
+    /// The current GC horizon (lowest pin, or `visible_ts`).
+    pub fn horizon(&self) -> Timestamp {
+        self.registry.horizon(&self.visible_ts)
+    }
+
+    /// The row store's coverage for a table.
+    pub fn coverage(&self, table: TableId) -> Option<nexdb_core::SnapshotInterval> {
+        Representation::coverage(&*read(&self.store), table)
     }
 
     /// Number of pinned snapshots.
