@@ -3,8 +3,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use nexdb_column::Overlay;
 use nexdb_core::{
-    Batch, ConflictTarget, DataType, Error, IndexDef, IndexId, KeyRange, PartitionId,
+    Batch, ColumnId, ConflictTarget, DataType, Error, IndexDef, IndexId, KeyRange, PartitionId,
     ProjectionDef, ProjectionId, Result, Row, RowId, Snapshot, TableId, Timestamp, TxnId, Value,
     ValueRange,
 };
@@ -76,6 +77,15 @@ impl<'e> ReadTxn<'e> {
     /// Projection scan through the column path.
     pub fn scan_projection(&self, p: ProjectionId, filter: Option<&ValueRange>) -> Result<Batch> {
         self.0.scan_projection(p, filter)
+    }
+    /// Projection scan of some projected columns through the column path.
+    pub fn scan_projection_columns(
+        &self,
+        p: ProjectionId,
+        columns: &[ColumnId],
+        filter: Option<&ValueRange>,
+    ) -> Result<Batch> {
+        self.0.scan_projection_columns(p, columns, filter)
     }
     /// The same result computed from the row store.
     pub fn scan_projected(&self, p: ProjectionId, filter: Option<&ValueRange>) -> Result<Batch> {
@@ -340,52 +350,98 @@ impl<'e> Txn<'e> {
         out.into_iter().collect()
     }
 
+    /// The transaction's own writes to the projection's table, projected (Phase 7b spec).
+    fn projected_overlay(&self, def: &ProjectionDef) -> Overlay {
+        self.writes
+            .range((def.table, RowId::new(PartitionId::ZERO, 0))..)
+            .take_while(|((t, _), _)| *t == def.table)
+            .map(|((_, id), op)| {
+                let values = match op {
+                    WriteOp::Insert(row) | WriteOp::Update(row) => {
+                        Some(crate::projection::project(&def.columns, row))
+                    }
+                    WriteOp::Delete => None,
+                };
+                (*id, values)
+            })
+            .collect()
+    }
+
     /// Projection scan through the column path (ADR 0007); `NotCovered` if the projection cannot
     /// answer this snapshot. Rows in `RowId` order, with the write-set overlay.
     pub fn scan_projection(&self, p: ProjectionId, filter: Option<&ValueRange>) -> Result<Batch> {
-        let (def, types, position) = self.projection_query(p, filter)?;
+        let (def, _, position) = self.projection_query(p, filter)?;
+        let all: Vec<usize> = (0..def.columns.len()).collect();
+        self.scan_positions(p, &def, &all, position.zip(filter))
+    }
+
+    /// [`Txn::scan_projection`] returning only `columns` (projected columns, in this order;
+    /// Phase 7b spec, "Transaction API"); only they are decoded.
+    pub fn scan_projection_columns(
+        &self,
+        p: ProjectionId,
+        columns: &[ColumnId],
+        filter: Option<&ValueRange>,
+    ) -> Result<Batch> {
+        let (def, _, position) = self.projection_query(p, filter)?;
+        let positions = columns
+            .iter()
+            .map(|c| {
+                def.columns
+                    .iter()
+                    .position(|x| x == c)
+                    .ok_or_else(|| Error::InvalidSchema {
+                        message: "column is not in the projection".to_owned(),
+                    })
+            })
+            .collect::<Result<Vec<usize>>>()?;
+        self.scan_positions(p, &def, &positions, position.zip(filter))
+    }
+
+    fn scan_positions(
+        &self,
+        p: ProjectionId,
+        def: &ProjectionDef,
+        positions: &[usize],
+        filter: Option<(usize, &ValueRange)>,
+    ) -> Result<Batch> {
+        let overlay = self.projected_overlay(def);
         let state = self
             .engine
             .projection_state(p)
             .ok_or(Error::UnknownProjection { projection: p })?;
         let ts = self.snapshot.read_ts;
-        let rows = {
-            let s = read(&state);
-            let coverage = s.coverage();
-            let Some(segment) = s
-                .segment
-                .as_ref()
-                .filter(|_| coverage.is_some_and(|c| c.contains(ts)))
-            else {
-                return Err(Error::NotCovered {
-                    table: def.table,
-                    requested: ts,
-                    coverage,
-                });
-            };
-            let (rows, stats) = s.delta.merge_scan(segment, ts, position.zip(filter));
-            let counters = &self.engine.projection_stats;
-            counters.column_scans.fetch_add(1, Ordering::Relaxed);
-            if !segment.is_empty() && stats.delta_rows > 0 {
-                counters.merged_scans.fetch_add(1, Ordering::Relaxed);
-            }
-            if s.from_compaction && ts > segment.t0() {
-                counters
-                    .post_compaction_scans
-                    .fetch_add(1, Ordering::Relaxed);
-            }
-            if stats.pruned_blocks > 0 {
-                counters.pruned_scans.fetch_add(1, Ordering::Relaxed);
-            }
-            counters
-                .hidden_by_tombstone
-                .fetch_add(stats.hidden_by_tombstone, Ordering::Relaxed);
-            rows
+        let s = read(&state);
+        let coverage = s.coverage();
+        let Some(segment) = s
+            .segment
+            .as_ref()
+            .filter(|_| coverage.is_some_and(|c| c.contains(ts)))
+        else {
+            return Err(Error::NotCovered {
+                table: def.table,
+                requested: ts,
+                coverage,
+            });
         };
-        Ok(Batch::from_rows(
-            &types,
-            self.overlay_projected(&def, rows, position.zip(filter)),
-        ))
+        let (batch, stats) = s.delta.merge_scan(segment, ts, positions, filter, &overlay);
+        let counters = &self.engine.projection_stats;
+        counters.column_scans.fetch_add(1, Ordering::Relaxed);
+        if !segment.is_empty() && stats.delta_rows > 0 {
+            counters.merged_scans.fetch_add(1, Ordering::Relaxed);
+        }
+        if s.from_compaction && ts > segment.t0() {
+            counters
+                .post_compaction_scans
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        if stats.pruned_blocks > 0 {
+            counters.pruned_scans.fetch_add(1, Ordering::Relaxed);
+        }
+        counters
+            .hidden_by_tombstone
+            .fetch_add(stats.hidden_by_tombstone, Ordering::Relaxed);
+        Ok(batch)
     }
 
     /// The projection scan computed from the row store: the reference and fallback path.

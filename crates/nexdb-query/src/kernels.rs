@@ -4,6 +4,9 @@
 use std::cmp::Ordering;
 
 use nexdb_core::query::{BoundExpr, CmpOp};
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hash, Hasher};
+
 use nexdb_core::{Batch, Column, ColumnId, ColumnVec, Value};
 
 /// Three-valued truth: `None` is SQL NULL.
@@ -33,6 +36,28 @@ fn cmp_typed(col: &Column, op: CmpOp, lit: &Value) -> Option<Vec<Tri>> {
         (ColumnVec::Float64(v), Value::Float64(x)) => map(v, &col.validity, |a| a.cmp(x), op),
         (ColumnVec::Text(v), Value::Text(x)) => {
             map(v, &col.validity, |a| a.as_ref().cmp(x.as_ref()), op)
+        }
+        (ColumnVec::Dict(d), Value::Text(x)) => {
+            // Once per code: the sorted dictionary by two binary searches, `extra` one by one.
+            let lo = d.dict.partition_point(|s| s.as_ref() < x.as_ref());
+            let hi = d.dict.partition_point(|s| s.as_ref() <= x.as_ref());
+            let by_code: Vec<bool> = (0..d.dict.len())
+                .map(|k| {
+                    op.holds(if k < lo {
+                        Ordering::Less
+                    } else if k < hi {
+                        Ordering::Equal
+                    } else {
+                        Ordering::Greater
+                    })
+                })
+                .chain(d.extra.iter().map(|s| op.holds(s.as_ref().cmp(x.as_ref()))))
+                .collect();
+            d.codes
+                .iter()
+                .zip(&col.validity)
+                .map(|(c, ok)| ok.then(|| by_code[*c as usize]))
+                .collect()
         }
         _ => return None,
     })
@@ -150,30 +175,238 @@ pub(crate) struct Sums {
 }
 
 /// Accumulates `col` into `sums[group[k]]` for every selected row `rows[k]`, in row order.
-pub(crate) fn accumulate(col: &Column, rows: &[usize], group: &[usize], sums: &mut [Sums]) {
+pub(crate) fn accumulate(col: &Column, rows: &[usize], group: &[u32], sums: &mut [Sums]) {
     match &col.data {
         ColumnVec::Int64(v) => {
             for (&r, &g) in rows.iter().zip(group) {
                 if col.validity[r] {
-                    sums[g].non_null += 1;
-                    sums[g].int += i128::from(v[r]);
+                    sums[g as usize].non_null += 1;
+                    sums[g as usize].int += i128::from(v[r]);
                 }
             }
         }
         ColumnVec::Float64(v) => {
             for (&r, &g) in rows.iter().zip(group) {
                 if col.validity[r] {
-                    sums[g].non_null += 1;
-                    sums[g].float += v[r].get();
+                    sums[g as usize].non_null += 1;
+                    sums[g as usize].float += v[r].get();
                 }
             }
         }
         _ => {
             for (&r, &g) in rows.iter().zip(group) {
                 if col.validity[r] {
-                    sums[g].non_null += 1;
+                    sums[g as usize].non_null += 1;
                 }
             }
         }
+    }
+}
+
+/// A fast non-cryptographic hasher for group keys (FxHash-style multiply-rotate).
+#[derive(Default)]
+pub(crate) struct FxHasher(u64);
+
+impl Hasher for FxHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut word = [0u8; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.write_u64(u64::from_le_bytes(word));
+        }
+    }
+    fn write_u64(&mut self, n: u64) {
+        self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+}
+
+type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
+
+/// Group keys (one `Vec<Value>` per group, in first-seen order) and the group of each
+/// selected row. A single `Dict`, `Int64` or `Text` column groups typed (Phase 7b spec).
+pub(crate) fn group(columns: &[&Column], rows: &[usize]) -> (Vec<Vec<Value>>, Vec<u32>) {
+    match columns {
+        [col] => match &col.data {
+            ColumnVec::Dict(d) if d.code_count() <= 2 * rows.len() + 64 => {
+                let mut slots = vec![u32::MAX; d.code_count()];
+                group_by(
+                    col,
+                    rows,
+                    |r| d.codes[r],
+                    |code, next| {
+                        let slot = &mut slots[code as usize];
+                        if *slot == u32::MAX {
+                            *slot = next;
+                        }
+                        *slot
+                    },
+                )
+            }
+            ColumnVec::Dict(d) => group_hashed(col, rows, |r| d.codes[r]),
+            ColumnVec::Int64(v) => group_hashed(col, rows, |r| v[r]),
+            ColumnVec::Text(v) => group_hashed(col, rows, |r| v[r].as_ref()),
+            _ => group_values(columns, rows),
+        },
+        _ => group_values(columns, rows),
+    }
+}
+
+fn group_hashed<K: Eq + Hash>(
+    col: &Column,
+    rows: &[usize],
+    key: impl Fn(usize) -> K,
+) -> (Vec<Vec<Value>>, Vec<u32>) {
+    let mut map: FxMap<K, u32> = FxMap::default();
+    group_by(col, rows, key, |k, next| *map.entry(k).or_insert(next))
+}
+
+/// Assigns groups for one column: `slot(key, next)` returns the key's group, `next` if new.
+/// NULL is one group of its own.
+fn group_by<K>(
+    col: &Column,
+    rows: &[usize],
+    key: impl Fn(usize) -> K,
+    mut slot: impl FnMut(K, u32) -> u32,
+) -> (Vec<Vec<Value>>, Vec<u32>) {
+    let mut keys: Vec<Vec<Value>> = Vec::new();
+    let mut null = None;
+    let mut group_of = Vec::with_capacity(rows.len());
+    for &r in rows {
+        let next = u32::try_from(keys.len()).expect("groups fit in u32");
+        let g = if col.validity[r] {
+            slot(key(r), next)
+        } else {
+            *null.get_or_insert(next)
+        };
+        if g == next {
+            keys.push(vec![col.get(r)]);
+        }
+        group_of.push(g);
+    }
+    (keys, group_of)
+}
+
+/// Any columns: one `Vec<Value>` key per row.
+fn group_values(columns: &[&Column], rows: &[usize]) -> (Vec<Vec<Value>>, Vec<u32>) {
+    let mut index: FxMap<Vec<Value>, u32> = FxMap::default();
+    let mut keys = Vec::new();
+    let mut group_of = Vec::with_capacity(rows.len());
+    for &r in rows {
+        let key: Vec<Value> = columns.iter().map(|c| c.get(r)).collect();
+        let g = match index.get(&key) {
+            Some(g) => *g,
+            None => {
+                let g = u32::try_from(keys.len()).expect("groups fit in u32");
+                index.insert(key.clone(), g);
+                keys.push(key);
+                g
+            }
+        };
+        group_of.push(g);
+    }
+    (keys, group_of)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nexdb_core::{DataType, Dict};
+    use std::sync::Arc;
+
+    fn dict_column(values: &[Option<&str>]) -> Column {
+        let dict: Arc<[Arc<str>]> = vec![Arc::from("b"), Arc::from("d")].into();
+        let mut col = Column {
+            data: ColumnVec::Dict(Dict::new(dict)),
+            validity: Vec::new(),
+        };
+        for v in values {
+            col.push(&v.map_or(Value::Null, Value::text));
+        }
+        col
+    }
+
+    fn text_column(values: &[Option<&str>]) -> Column {
+        let mut col = Column::empty(DataType::Text);
+        for v in values {
+            col.push(&v.map_or(Value::Null, Value::text));
+        }
+        col
+    }
+
+    #[test]
+    fn grouping_is_the_same_for_every_representation() {
+        let values = [
+            Some("d"),
+            None,
+            Some("a"),
+            Some("b"),
+            Some("a"),
+            None,
+            Some("d"),
+        ];
+        let rows: Vec<usize> = (0..values.len()).collect();
+        let expected = (
+            vec![
+                vec![Value::text("d")],
+                vec![Value::Null],
+                vec![Value::text("a")],
+                vec![Value::text("b")],
+            ],
+            vec![0, 1, 2, 3, 2, 1, 0],
+        );
+        let dict = dict_column(&values);
+        assert_eq!(group(&[&dict], &rows), expected, "dense");
+        assert_eq!(group(&[&dict], &rows[..1]).0, vec![vec![Value::text("d")]]);
+        assert_eq!(group(&[&text_column(&values)], &rows), expected, "text");
+        let generic = group_values(&[&dict], &rows);
+        assert_eq!(generic, expected, "generic");
+        // Hashed dictionary path: more codes than selected rows.
+        let sparse = group(&[&dict], &[2, 4]);
+        assert_eq!(sparse, (vec![vec![Value::text("a")]], vec![0, 0]));
+        let mut ints = Column::empty(DataType::Int64);
+        for v in [Some(5), None, Some(5), Some(-1)] {
+            ints.push(&v.map_or(Value::Null, Value::Int64));
+        }
+        assert_eq!(
+            group(&[&ints], &[0, 1, 2, 3]),
+            (
+                vec![
+                    vec![Value::Int64(5)],
+                    vec![Value::Null],
+                    vec![Value::Int64(-1)]
+                ],
+                vec![0, 1, 0, 2]
+            )
+        );
+    }
+
+    #[test]
+    fn dictionary_comparisons_match_text_comparisons() {
+        let values = [Some("d"), None, Some("a"), Some("b"), Some("e"), Some("c")];
+        for lit in ["a", "b", "c", "d", "e", "f", ""] {
+            for op in [
+                CmpOp::Eq,
+                CmpOp::Ne,
+                CmpOp::Lt,
+                CmpOp::Le,
+                CmpOp::Gt,
+                CmpOp::Ge,
+            ] {
+                let lit = Value::text(lit);
+                assert_eq!(
+                    cmp_typed(&dict_column(&values), op, &lit),
+                    cmp_typed(&text_column(&values), op, &lit),
+                    "{op:?} {lit:?}"
+                );
+            }
+        }
+        let empty = dict_column(&[None, None]);
+        assert_eq!(
+            cmp_typed(&empty, CmpOp::Eq, &Value::text("x")),
+            Some(vec![None, None])
+        );
     }
 }

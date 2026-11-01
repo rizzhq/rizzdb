@@ -423,3 +423,51 @@ fn grouped_overflow_with_limit_is_an_error_on_every_path() {
     let expected = evaluate(&q.bind(&def).unwrap(), e.begin().scan(T).unwrap());
     assert_eq!(expected.err(), Some(Error::NumericOverflow));
 }
+
+/// Typed grouping and dictionary kernels (Phase 7b spec): strings added after the segment
+/// (delta and own writes) group and compare with the segment's dictionary strings.
+#[test]
+fn typed_grouping_over_dictionary_extras() {
+    let e = engine();
+    let mut tx = e.begin();
+    tx.insert(T, row(7, "zebra", Some(1.0))).unwrap();
+    tx.insert(T, row(8, "books", Some(4.0))).unwrap();
+    tx.commit().unwrap();
+    catch_up(&e);
+    let mut tx = e.begin();
+    tx.insert(T, row(9, "aardvark", Some(2.0))).unwrap();
+    tx.insert(T, row(10, "zebra", None)).unwrap();
+    let (r2, _) = tx.get_by_pk(T, &Value::Int64(2)).unwrap().unwrap();
+    tx.update(T, r2, row(2, "aardvark", Some(3.0))).unwrap();
+    let queries = [
+        Query::table("items")
+            .group_by(["category"])
+            .agg(count_star())
+            .agg(sum("value"))
+            .agg(min("value"))
+            .agg(max("id")),
+        Query::table("items").group_by(["id"]).agg(count("value")),
+        Query::table("items").group_by(["value"]).agg(count_star()),
+        Query::table("items")
+            .filter(col("category").gt(lit("books")))
+            .group_by(["category"])
+            .agg(count_star()),
+        Query::table("items")
+            .filter(
+                col("category")
+                    .le(lit("café"))
+                    .and(col("category").ne(lit("zebra"))),
+            )
+            .select(["id", "category"]),
+        Query::table("items")
+            .filter(col("category").eq(lit("zebra")))
+            .agg(sum("id")),
+    ];
+    for q in &queries {
+        assert!(check_all_paths(&tx, q) >= 2, "{q:?}");
+    }
+    let view = e.read_at(e.visible_ts()).unwrap();
+    for q in &queries {
+        check_all_paths(&view, q);
+    }
+}

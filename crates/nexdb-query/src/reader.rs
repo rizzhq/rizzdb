@@ -2,8 +2,8 @@
 //! access paths of a transaction, each with the transaction's write-set overlay applied.
 
 use nexdb_core::{
-    Batch, IndexDef, IndexId, KeyRange, ProjectionDef, ProjectionId, Result, Row, RowId, TableDef,
-    TableId, Value, ValueRange,
+    Batch, ColumnId, IndexDef, IndexId, KeyRange, ProjectionDef, ProjectionId, Result, Row, RowId,
+    TableDef, TableId, Value, ValueRange,
 };
 use nexdb_txn::{ReadTxn, Txn};
 
@@ -25,6 +25,13 @@ pub trait Reader {
     fn scan_range(&self, t: TableId, range: &KeyRange) -> Result<Vec<(RowId, Row)>>;
     /// A projection scan through the column path.
     fn scan_projection(&self, p: ProjectionId, filter: Option<&ValueRange>) -> Result<Batch>;
+    /// A projection scan of some projected columns, in this order (Phase 7b spec).
+    fn scan_projection_columns(
+        &self,
+        p: ProjectionId,
+        columns: &[ColumnId],
+        filter: Option<&ValueRange>,
+    ) -> Result<Batch>;
     /// An index lookup.
     fn index_lookup(&self, i: IndexId, value: &Value) -> Result<Vec<(RowId, Row)>>;
 }
@@ -59,6 +66,14 @@ macro_rules! impl_reader {
                 filter: Option<&ValueRange>,
             ) -> Result<Batch> {
                 <$t>::scan_projection(self, p, filter)
+            }
+            fn scan_projection_columns(
+                &self,
+                p: ProjectionId,
+                columns: &[ColumnId],
+                filter: Option<&ValueRange>,
+            ) -> Result<Batch> {
+                <$t>::scan_projection_columns(self, p, columns, filter)
             }
             fn index_lookup(&self, i: IndexId, value: &Value) -> Result<Vec<(RowId, Row)>> {
                 <$t>::index_lookup(self, i, value)
