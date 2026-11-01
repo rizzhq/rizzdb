@@ -532,3 +532,122 @@ fn projection_scans_under_concurrency() {
         "most concurrent scans are answered: {answered}"
     );
 }
+
+/// Phase 5, exit criterion 4: with a real maintenance thread, concurrent writers, GC and rebuild
+/// requests, every answered index lookup and facet count equals the scan path at the same
+/// snapshot.
+#[test]
+fn index_queries_under_concurrency() {
+    use nexdb_core::ColumnId;
+    use nexdb_txn::ThreadExecutor;
+    const CATS: [&str; 4] = ["a", "b", "c", "d"];
+    let (mut answered, mut not_covered) = (0usize, 0usize);
+    let (mut skipped, mut discarded, mut pruned) = (0usize, 0usize, 0usize);
+    for seed in 0..20u64 {
+        let executor = ThreadExecutor::new();
+        let config = EngineConfig {
+            stream_capacity: 64,
+            executor: Some(executor.clone()),
+            ..config()
+        };
+        let engine = Engine::create(Arc::new(SimVfs::new(seed)), config).unwrap();
+        engine.create_table(items_table()).unwrap();
+        let (i, _) = engine.create_index("i", ITEMS, ColumnId::new(1)).unwrap();
+        let done = AtomicBool::new(false);
+        let (a, n) = std::thread::scope(|scope| {
+            for w in 0..4u64 {
+                let e = &engine;
+                scope.spawn(move || {
+                    let mut rng = ChaCha8Rng::seed_from_u64(seed * 31 + w);
+                    for _ in 0..150 {
+                        let mut txn = e.begin();
+                        let key = rng.random_range(0..32);
+                        let row = RowSpec {
+                            category: Arc::from(CATS[rng.random_range(0..CATS.len())]),
+                            value: None,
+                            payload: None,
+                        }
+                        .to_row(key);
+                        match txn.get_by_pk(ITEMS, &Value::Int64(key)).unwrap() {
+                            Some((id, _)) if rng.random_bool(0.3) => txn.delete(ITEMS, id).unwrap(),
+                            Some((id, _)) => txn.update(ITEMS, id, row).unwrap(),
+                            None => {
+                                txn.insert(ITEMS, row).unwrap();
+                            }
+                        }
+                        let _ = txn.commit();
+                    }
+                });
+            }
+            scope.spawn(|| {
+                let mut round = 0;
+                while !done.load(Ordering::Acquire) {
+                    engine.gc();
+                    round += 1;
+                    if round % 10 == 0 {
+                        engine.rebuild_index(i);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            });
+            let readers: Vec<_> = (0..3u64)
+                .map(|r| {
+                    let e = &engine;
+                    scope.spawn(move || {
+                        let mut rng = ChaCha8Rng::seed_from_u64(seed * 7 + r);
+                        let (mut answered, mut not_covered) = (0, 0);
+                        for _ in 0..100 {
+                            let txn = e.begin();
+                            let ts = txn.snapshot().read_ts;
+                            if !e.wait_for_index(i, ts, std::time::Duration::from_millis(200)) {
+                                not_covered += 1;
+                                continue;
+                            }
+                            let result = if rng.random_bool(0.5) {
+                                let v = Value::text(CATS[rng.random_range(0..CATS.len())]);
+                                txn.index_lookup(i, &v).map(|rows| {
+                                    assert_eq!(rows, txn.lookup_by_scan(i, &v).unwrap(), "at {ts}")
+                                })
+                            } else {
+                                txn.facet_counts(i).map(|f| {
+                                    assert_eq!(f, txn.facets_by_scan(i).unwrap(), "at {ts}")
+                                })
+                            };
+                            match result {
+                                Ok(()) => answered += 1,
+                                Err(nexdb_core::Error::NotCovered { .. }) => not_covered += 1,
+                                Err(e) => panic!("{e:?}"),
+                            }
+                        }
+                        (answered, not_covered)
+                    })
+                })
+                .collect();
+            let totals = readers
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .fold((0, 0), |(a, n), (x, y)| (a + x, n + y));
+            done.store(true, Ordering::Release);
+            totals
+        });
+        answered += a;
+        not_covered += n;
+        let st = engine.index_stats();
+        skipped += st.prunes_skipped.load(Ordering::Relaxed);
+        discarded += st.discarded_builds.load(Ordering::Relaxed);
+        pruned += st.bits_pruned.load(Ordering::Relaxed);
+        drop(engine);
+        assert!(
+            executor.panics().is_empty(),
+            "maintenance panicked: {:?}",
+            executor.panics()
+        );
+    }
+    eprintln!(
+        "answered {answered}, not covered or timed out {not_covered}, prunes skipped {skipped}, builds discarded {discarded}, bits pruned {pruned}"
+    );
+    assert!(
+        answered >= 1_000,
+        "most concurrent index queries are answered: {answered}"
+    );
+}

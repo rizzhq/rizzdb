@@ -37,8 +37,10 @@ pub(crate) struct IndexState {
 pub struct IndexStats {
     /// Bitmap builds (initial, after a reset).
     pub builds: AtomicUsize,
-    /// Resets (disconnects and rebuild requests).
+    /// Resets of a built index (disconnects and rebuild requests).
     pub resets: AtomicUsize,
+    /// Resets caused by a disconnected subscription.
+    pub disconnects: AtomicUsize,
     /// Rebuild requests.
     pub rebuilds: AtomicUsize,
     /// Builds discarded because a reset happened meanwhile.
@@ -171,13 +173,15 @@ impl IndexState {
         if let Some(sub) = self.subscription.take() {
             sub.cancel();
         }
+        if self.lifecycle != Lifecycle::Registered {
+            stats.resets.fetch_add(1, Ordering::Relaxed);
+        }
         self.lifecycle = Lifecycle::Registered;
         self.bitmaps = std::sync::Arc::default();
         self.built_at = Timestamp::ZERO;
         self.complete_through = Timestamp::ZERO;
         self.pruned = Timestamp::ZERO;
-        self.epoch += 1;
-        stats.resets.fetch_add(1, Ordering::Relaxed);
+        self.epoch += 1; // also for an unbuilt index: a build in flight must not install
     }
 
     /// Applies queued records; returns whether any were received. Disconnect → reset.
@@ -186,6 +190,7 @@ impl IndexState {
             return false;
         };
         if sub.disconnected() {
+            stats.disconnects.fetch_add(1, Ordering::Relaxed);
             self.reset(stats);
             return true;
         }

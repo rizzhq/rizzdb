@@ -40,6 +40,10 @@ pub struct HistoryConfig {
     /// Probability that a generated `Scan` becomes an [`Op::ScanProjection`]; also drives
     /// `Pump` and `Compact` ops. With 0 no extra random number is drawn and no projection exists.
     pub projection_ratio: f64,
+    /// Probability that a generated `Scan` becomes an [`Op::IndexLookup`] or [`Op::Facets`] on
+    /// `items.category`; also drives `RebuildIndex` (and `Pump` without projections). With 0 no
+    /// extra random number is drawn and no index exists.
+    pub index_ratio: f64,
 }
 
 impl Default for HistoryConfig {
@@ -54,6 +58,7 @@ impl Default for HistoryConfig {
             gc_ratio: 0.0,
             range_ratio: 0.0,
             projection_ratio: 0.0,
+            index_ratio: 0.0,
         }
     }
 }
@@ -124,7 +129,13 @@ pub enum Op {
         txn: u32,
         filter: Option<(Bound<f64>, Bound<f64>)>,
     },
-    /// Run projection maintenance steps (a no-op for the model).
+    /// Rows with this category, through the `items.category` index; results in `RowId` order.
+    IndexLookup { txn: u32, category: u8 },
+    /// Row counts per category, through the index.
+    Facets { txn: u32 },
+    /// Reset and rebuild the index (a no-op for the model).
+    RebuildIndex,
+    /// Run maintenance steps (a no-op for the model).
     Pump { steps: u32 },
     /// Request a projection compaction (a no-op for the model).
     Compact,
@@ -148,9 +159,11 @@ impl Op {
             | Op::Scan { txn }
             | Op::ScanRange { txn, .. }
             | Op::ScanProjection { txn, .. }
+            | Op::IndexLookup { txn, .. }
+            | Op::Facets { txn }
             | Op::Commit { txn }
             | Op::Abort { txn } => *txn,
-            Op::Gc | Op::Pump { .. } | Op::Compact => return None,
+            Op::Gc | Op::Pump { .. } | Op::Compact | Op::RebuildIndex => return None,
         })
     }
 }
@@ -179,10 +192,12 @@ pub enum OpResult {
     CommitFailed(Error),
     /// `Abort` done.
     Aborted,
-    /// `Gc`, `Pump` or `Compact` done.
+    /// `Gc`, `Pump`, `Compact` or `RebuildIndex` done.
     Collected,
     /// `ScanProjection` result: projected rows in `RowId` order.
     Projected(Vec<(RowId, Vec<Value>)>),
+    /// `Facets` result: count per category, in value order, no zeros.
+    Facets(Vec<(Value, usize)>),
 }
 
 /// Name of the table every history runs against.
@@ -207,7 +222,8 @@ pub fn items_table() -> TableDefInput {
     }
 }
 
-const CATEGORIES: [&str; 6] = ["books", "toys", "café", "日本", "ünïcödé", "α β"];
+/// The categories rows are generated with.
+pub const CATEGORIES: [&str; 6] = ["books", "toys", "café", "日本", "ünïcödé", "α β"];
 const SPECIAL_FLOATS: [f64; 5] = [f64::NAN, -0.0, 0.0, f64::INFINITY, f64::NEG_INFINITY];
 
 fn gen_row(rng: &mut ChaCha8Rng) -> RowSpec {
@@ -264,8 +280,16 @@ fn gen_json(rng: &mut ChaCha8Rng) -> String {
     out
 }
 
-/// A `Scan`, or with probability `range_ratio` a `ScanRange` (no draw when it is 0).
+/// A `Scan`, or one of the other read ops by their ratios (no draw when a ratio is 0).
 fn scan_op(rng: &mut ChaCha8Rng, cfg: &HistoryConfig, txn: u32) -> Op {
+    if cfg.index_ratio > 0.0 && rng.random_bool(cfg.index_ratio) {
+        return if rng.random_bool(0.6) {
+            let category = u8::try_from(rng.random_range(0..CATEGORIES.len())).unwrap();
+            Op::IndexLookup { txn, category }
+        } else {
+            Op::Facets { txn }
+        };
+    }
     if cfg.projection_ratio > 0.0 && rng.random_bool(cfg.projection_ratio) {
         let filter = rng.random_bool(0.5).then(|| {
             let bound = |rng: &mut ChaCha8Rng| match gen_row(rng).value {
@@ -340,6 +364,21 @@ pub fn generate(seed: u64, cfg: &HistoryConfig) -> Vec<Op> {
                 }
                 15..18 => {
                     ops.push(Op::Compact);
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if cfg.index_ratio > 0.0 {
+            match rng.random_range(0..100) {
+                0..15 if cfg.projection_ratio == 0.0 => {
+                    ops.push(Op::Pump {
+                        steps: rng.random_range(1..=3),
+                    });
+                    continue;
+                }
+                15 => {
+                    ops.push(Op::RebuildIndex);
                     continue;
                 }
                 _ => {}
@@ -451,6 +490,18 @@ pub trait HistoryTarget {
         txn: &Self::Txn,
         filter: Option<&ValueRange>,
     ) -> Result<Vec<(RowId, Vec<Value>)>, Error>;
+    /// Creates the index on `items.category` (DDL).
+    fn create_items_index(&mut self);
+    /// Rows whose category is `category`, in `RowId` order.
+    fn index_lookup(
+        &mut self,
+        txn: &Self::Txn,
+        category: &Value,
+    ) -> Result<Vec<(RowId, Row)>, Error>;
+    /// Row counts per category, in value order, no zeros.
+    fn facet_counts(&mut self, txn: &Self::Txn) -> Result<Vec<(Value, usize)>, Error>;
+    /// Resets and rebuilds the index.
+    fn rebuild_index(&mut self);
     /// Runs maintenance steps.
     fn pump(&mut self, steps: u32);
     /// Requests a projection compaction.
@@ -530,6 +581,28 @@ impl HistoryTarget for Model {
             .filter(|(_, v)| filter.is_none_or(|f| f.matches(&v[2])))
             .collect())
     }
+    fn create_items_index(&mut self) {
+        self.record_other_ddl();
+    }
+    fn index_lookup(
+        &mut self,
+        txn: &ModelTxn,
+        category: &Value,
+    ) -> Result<Vec<(RowId, Row)>, Error> {
+        let rows = txn.scan(self, TableId::ZERO)?;
+        Ok(rows
+            .into_iter()
+            .filter(|(_, row)| row.values()[1] == *category)
+            .collect())
+    }
+    fn facet_counts(&mut self, txn: &ModelTxn) -> Result<Vec<(Value, usize)>, Error> {
+        let mut counts: std::collections::BTreeMap<Value, usize> = Default::default();
+        for (_, row) in txn.scan(self, TableId::ZERO)? {
+            *counts.entry(row.values()[1].clone()).or_default() += 1;
+        }
+        Ok(counts.into_iter().collect())
+    }
+    fn rebuild_index(&mut self) {}
     fn pump(&mut self, _steps: u32) {}
     fn compact(&mut self) {}
 }
@@ -572,13 +645,23 @@ pub fn execute_steps<T: HistoryTarget>(
     mut after_op: impl FnMut(&T, usize),
 ) -> Vec<OpResult> {
     let (table, _) = target.create_table(items_table()).unwrap();
-    if ops.iter().any(|op| {
+    // Each representation exists only if the history uses it; `Pump` alone creates the
+    // projection (Phase 4 histories), unless the history uses the index.
+    let uses_index = ops.iter().any(|op| {
         matches!(
             op,
-            Op::ScanProjection { .. } | Op::Pump { .. } | Op::Compact
+            Op::IndexLookup { .. } | Op::Facets { .. } | Op::RebuildIndex
         )
+    });
+    if ops.iter().any(|op| match op {
+        Op::ScanProjection { .. } | Op::Compact => true,
+        Op::Pump { .. } => !uses_index,
+        _ => false,
     }) {
         target.create_items_projection();
+    }
+    if uses_index {
+        target.create_items_index();
     }
     let mut open: HashMap<u32, T::Txn> = HashMap::new();
     let mut results = Vec::with_capacity(ops.len());
@@ -587,6 +670,7 @@ pub fn execute_steps<T: HistoryTarget>(
             match op {
                 Op::Pump { steps } => target.pump(*steps),
                 Op::Compact => target.compact(),
+                Op::RebuildIndex => target.rebuild_index(),
                 _ => target.gc(),
             }
             results.push(OpResult::Collected);
@@ -639,6 +723,11 @@ pub fn execute_steps<T: HistoryTarget>(
                 let filter = filter.map(|(l, u)| value_filter(l, u));
                 OpResult::Projected(target.scan_projection(&open[&id], filter.as_ref()).unwrap())
             }
+            Op::IndexLookup { category, .. } => {
+                let category = Value::text(CATEGORIES[usize::from(*category)]);
+                OpResult::Rows(target.index_lookup(&open[&id], &category).unwrap())
+            }
+            Op::Facets { .. } => OpResult::Facets(target.facet_counts(&open[&id]).unwrap()),
             Op::ScanRange { lower, upper, .. } => OpResult::Rows(
                 target
                     .scan_range(&open[&id], table, &key_range(*lower, *upper))
@@ -655,7 +744,9 @@ pub fn execute_steps<T: HistoryTarget>(
                 target.abort(open.remove(&id).unwrap());
                 OpResult::Aborted
             }
-            Op::Gc | Op::Pump { .. } | Op::Compact => unreachable!("handled above"),
+            Op::Gc | Op::Pump { .. } | Op::Compact | Op::RebuildIndex => {
+                unreachable!("handled above")
+            }
         };
         results.push(result);
         after_op(target, results.len() - 1);
@@ -811,6 +902,9 @@ mod tests {
                     Op::Gc
                     | Op::ScanRange { .. }
                     | Op::ScanProjection { .. }
+                    | Op::IndexLookup { .. }
+                    | Op::Facets { .. }
+                    | Op::RebuildIndex
                     | Op::Pump { .. }
                     | Op::Compact => continue,
                     Op::Commit { txn } | Op::Abort { txn } => {
