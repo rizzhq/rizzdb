@@ -2,11 +2,12 @@
 
 #![allow(dead_code, clippy::unwrap_used)]
 
+use nexdb_core::query::Query;
 use nexdb_core::{
     ColumnId, Error, IndexId, KeyRange, ProjectionId, Row, RowId, Snapshot, TableDefInput, TableId,
     Timestamp, Value, ValueRange,
 };
-use nexdb_model::history::HistoryTarget;
+use nexdb_model::history::{HistoryTarget, OpResult};
 use nexdb_txn::{Engine, Txn};
 
 /// Drives an engine with Phase 0 histories.
@@ -20,7 +21,12 @@ pub struct EngineTarget<'e> {
     pub index_scans: usize,
     /// Index queries whose snapshot was permanently below coverage (scan fallback).
     pub index_fallbacks: usize,
+    /// Runs `Op::Query` (set by the query crate's tests, which can depend on `nexdb-query`).
+    pub query_hook: Option<QueryHook<'e>>,
 }
+
+/// Runs a logical query in a transaction.
+pub type QueryHook<'e> = Box<dyn FnMut(&Txn<'e>, &Query) -> OpResult + 'e>;
 
 impl<'e> EngineTarget<'e> {
     pub fn new(engine: &'e Engine) -> Self {
@@ -30,6 +36,7 @@ impl<'e> EngineTarget<'e> {
             fallback_scans: 0,
             index_scans: 0,
             index_fallbacks: 0,
+            query_hook: None,
         }
     }
 
@@ -162,6 +169,13 @@ impl<'e> HistoryTarget for EngineTarget<'e> {
         } else {
             txn.facets_by_scan(ITEMS_INDEX)
         }
+    }
+    fn query(&mut self, txn: &Txn<'e>, query: &Query) -> OpResult {
+        let hook = self
+            .query_hook
+            .as_mut()
+            .expect("Op::Query needs a query hook (nexdb-query tests)");
+        hook(txn, query)
     }
     fn rebuild_index(&mut self) {
         self.engine.rebuild_index(ITEMS_INDEX);

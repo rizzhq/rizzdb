@@ -14,7 +14,11 @@ use nexdb_core::{
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
+use crate::query::{Expected, evaluate, matches};
 use crate::{Model, ModelTxn, TableDefInput};
+use nexdb_core::query::{
+    Agg, Expr, Order, Query, ResultSet, avg, col, count, count_star, lit, max, min, sum,
+};
 
 /// Generator settings.
 #[derive(Clone, Debug)]
@@ -44,6 +48,9 @@ pub struct HistoryConfig {
     /// `items.category`; also drives `RebuildIndex` (and `Pump` without projections). With 0 no
     /// extra random number is drawn and no index exists.
     pub index_ratio: f64,
+    /// Probability that a generated `Scan` becomes an [`Op::Query`] (Phase 6); also makes most
+    /// generated values small integers. With 0 no extra random number is drawn.
+    pub query_ratio: f64,
 }
 
 impl Default for HistoryConfig {
@@ -59,6 +66,7 @@ impl Default for HistoryConfig {
             range_ratio: 0.0,
             projection_ratio: 0.0,
             index_ratio: 0.0,
+            query_ratio: 0.0,
         }
     }
 }
@@ -135,6 +143,8 @@ pub enum Op {
     Facets { txn: u32 },
     /// Reset and rebuild the index (a no-op for the model).
     RebuildIndex,
+    /// A logical query on `items` (Phase 6).
+    Query { txn: u32, query: Box<Query> },
     /// Run maintenance steps (a no-op for the model).
     Pump { steps: u32 },
     /// Request a projection compaction (a no-op for the model).
@@ -161,6 +171,7 @@ impl Op {
             | Op::ScanProjection { txn, .. }
             | Op::IndexLookup { txn, .. }
             | Op::Facets { txn }
+            | Op::Query { txn, .. }
             | Op::Commit { txn }
             | Op::Abort { txn } => *txn,
             Op::Gc | Op::Pump { .. } | Op::Compact | Op::RebuildIndex => return None,
@@ -170,7 +181,7 @@ impl Op {
 
 /// Outcome of one [`Op`].
 #[allow(missing_docs)]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum OpResult {
     /// `Begin` succeeded.
     Begun { snapshot: Snapshot },
@@ -198,6 +209,21 @@ pub enum OpResult {
     Projected(Vec<(RowId, Vec<Value>)>),
     /// `Facets` result: count per category, in value order, no zeros.
     Facets(Vec<(Value, usize)>),
+    /// `Query` result of an engine.
+    Query(Result<ResultSet, Error>),
+    /// `Query` result of the reference evaluator, with tolerances.
+    Expected(Result<Expected, Error>),
+}
+
+/// Whether an engine result matches the expected one: [`crate::query::matches`] for queries, equality
+/// otherwise.
+pub fn result_matches(expected: &OpResult, actual: &OpResult) -> Result<(), String> {
+    match (expected, actual) {
+        (OpResult::Expected(Ok(e)), OpResult::Query(Ok(a))) => matches(e, a),
+        (OpResult::Expected(Err(e)), OpResult::Query(Err(a))) if e == a => Ok(()),
+        (e, a) if e == a => Ok(()),
+        (e, a) => Err(format!("expected {e:?}, got {a:?}")),
+    }
 }
 
 /// Name of the table every history runs against.
@@ -226,11 +252,16 @@ pub fn items_table() -> TableDefInput {
 pub const CATEGORIES: [&str; 6] = ["books", "toys", "café", "日本", "ünïcödé", "α β"];
 const SPECIAL_FLOATS: [f64; 5] = [f64::NAN, -0.0, 0.0, f64::INFINITY, f64::NEG_INFINITY];
 
-fn gen_row(rng: &mut ChaCha8Rng) -> RowSpec {
+/// A row; with `small_values` most values are small integers, so float sums over them are
+/// exact in any order (Phase 6 spec, "History changes"). No extra draw without it.
+fn gen_row(rng: &mut ChaCha8Rng, small_values: bool) -> RowSpec {
     let category = Arc::from(CATEGORIES[rng.random_range(0..CATEGORIES.len())]);
     let value = match rng.random_range(0..10) {
         0 => None,
         1 => Some(SPECIAL_FLOATS[rng.random_range(0..SPECIAL_FLOATS.len())]),
+        _ if small_values && rng.random_bool(0.875) => {
+            Some(f64::from(rng.random_range(-1000..1000)))
+        }
         _ => Some(random_finite(rng)),
     };
     let payload = if rng.random_bool(0.3) {
@@ -282,6 +313,12 @@ fn gen_json(rng: &mut ChaCha8Rng) -> String {
 
 /// A `Scan`, or one of the other read ops by their ratios (no draw when a ratio is 0).
 fn scan_op(rng: &mut ChaCha8Rng, cfg: &HistoryConfig, txn: u32) -> Op {
+    if cfg.query_ratio > 0.0 && rng.random_bool(cfg.query_ratio) {
+        return Op::Query {
+            txn,
+            query: Box::new(gen_query(rng)),
+        };
+    }
     if cfg.index_ratio > 0.0 && rng.random_bool(cfg.index_ratio) {
         return if rng.random_bool(0.6) {
             let category = u8::try_from(rng.random_range(0..CATEGORIES.len())).unwrap();
@@ -292,7 +329,7 @@ fn scan_op(rng: &mut ChaCha8Rng, cfg: &HistoryConfig, txn: u32) -> Op {
     }
     if cfg.projection_ratio > 0.0 && rng.random_bool(cfg.projection_ratio) {
         let filter = rng.random_bool(0.5).then(|| {
-            let bound = |rng: &mut ChaCha8Rng| match gen_row(rng).value {
+            let bound = |rng: &mut ChaCha8Rng| match gen_row(rng, cfg.query_ratio > 0.0).value {
                 None => Bound::Unbounded,
                 Some(v) if rng.random_bool(0.5) => Bound::Included(v),
                 Some(v) => Bound::Excluded(v),
@@ -306,6 +343,169 @@ fn scan_op(rng: &mut ChaCha8Rng, cfg: &HistoryConfig, txn: u32) -> Op {
         Op::ScanRange { txn, lower, upper }
     } else {
         Op::Scan { txn }
+    }
+}
+
+/// A value for query predicates: mostly small integers, sometimes special or NULL.
+fn gen_query_value(rng: &mut ChaCha8Rng) -> Value {
+    match rng.random_range(0..20) {
+        0 => Value::Null,
+        1..=2 => Value::float(SPECIAL_FLOATS[rng.random_range(0..SPECIAL_FLOATS.len())]),
+        _ => Value::float(f64::from(rng.random_range(-1000..1000))),
+    }
+}
+
+/// One predicate on `items` (recursive through `NOT` and `OR`, depth-limited).
+fn gen_predicate(rng: &mut ChaCha8Rng, depth: u32) -> Expr {
+    let cmp = |rng: &mut ChaCha8Rng, a: Expr, b: Expr| match rng.random_range(0..6) {
+        0 => a.eq(b),
+        1 => a.ne(b),
+        2 => a.lt(b),
+        3 => a.le(b),
+        4 => a.gt(b),
+        _ => a.ge(b),
+    };
+    match rng.random_range(0..if depth == 0 { 6 } else { 4 }) {
+        0 => {
+            let v = gen_query_value(rng);
+            if rng.random_bool(0.2) {
+                cmp(rng, lit(v), col("value"))
+            } else {
+                cmp(rng, col("value"), lit(v))
+            }
+        }
+        1 => col("id").eq(lit(rng.random_range(-1..17_i64))),
+        2 => {
+            let k = rng.random_range(-1..17_i64);
+            let other = rng.random_range(-1..17_i64);
+            cmp(rng, col("id"), lit(k)).and(cmp(rng, col("id"), lit(other)))
+        }
+        3 => {
+            let c = CATEGORIES[rng.random_range(0..CATEGORIES.len())];
+            if rng.random_bool(0.5) {
+                col("value").is_null()
+            } else {
+                col("category").ne(lit(c))
+            }
+        }
+        4 => !gen_predicate(rng, depth + 1),
+        _ => gen_predicate(rng, depth + 1).or(gen_predicate(rng, depth + 1)),
+    }
+}
+
+/// A generated query on `items` (Phase 6 spec, "History changes").
+pub fn gen_query(rng: &mut ChaCha8Rng) -> Query {
+    let mut q = Query::table(ITEMS);
+    if rng.random_bool(0.5) {
+        let c = CATEGORIES[rng.random_range(0..CATEGORIES.len())];
+        q = q.filter(col("category").eq(lit(c)));
+    }
+    if rng.random_bool(0.7) {
+        q = q.filter(gen_predicate(rng, 0));
+    }
+    if rng.random_bool(0.05) {
+        q = q.filter(col("id").eq(lit(Value::Null)).or(lit(true)));
+    }
+    let limit = rng.random_bool(0.3).then(|| rng.random_range(0..5usize));
+    // Output columns that may be sorted on (never float SUM/AVG: their order is tolerant).
+    let mut sortable: Vec<String> = Vec::new();
+    if rng.random_bool(0.5) {
+        let mut select: Vec<&str> = ["id", "category", "value"]
+            .into_iter()
+            .filter(|_| rng.random_bool(0.6))
+            .collect();
+        if rng.random_bool(0.1) {
+            select.push("payload");
+        }
+        if select.is_empty() {
+            select.push("id");
+        }
+        sortable.extend(
+            select
+                .iter()
+                .filter(|c| **c != "payload")
+                .map(|c| (*c).to_owned()),
+        );
+        q = q.select(select);
+    } else {
+        let groups: &[&str] = match rng.random_range(0..4) {
+            0 => &[],
+            1 => &["category"],
+            2 => &["value"],
+            _ => &["category", "value"],
+        };
+        q = q.group_by(groups.iter().copied());
+        sortable.extend(groups.iter().map(|c| (*c).to_owned()));
+        let mut aggs: Vec<(Agg, bool)> = Vec::new();
+        let push = |agg: Agg, sortable: bool, aggs: &mut Vec<(Agg, bool)>| {
+            if !aggs.iter().any(|(a, _)| *a == agg) {
+                aggs.push((agg, sortable));
+            }
+        };
+        if rng.random_bool(0.7) {
+            push(count_star(), true, &mut aggs);
+        }
+        if rng.random_bool(0.5) {
+            push(sum("value"), false, &mut aggs);
+            push(count("value"), true, &mut aggs);
+        }
+        if rng.random_bool(0.3) {
+            push(avg("value"), false, &mut aggs);
+            push(count("value"), true, &mut aggs);
+        }
+        for (agg, p) in [
+            (min("value"), 0.3),
+            (max("value"), 0.3),
+            (sum("id"), 0.3),
+            (avg("id"), 0.2),
+            (min("id"), 0.2),
+            (max("id"), 0.2),
+        ] {
+            if rng.random_bool(p) {
+                push(agg, true, &mut aggs);
+            }
+        }
+        if aggs.is_empty() && groups.is_empty() {
+            push(count_star(), true, &mut aggs);
+        }
+        for (agg, s) in aggs {
+            if s {
+                let name = match &agg.column {
+                    None => "count(*)".to_owned(),
+                    Some(c) => format!("{}({c})", agg_name(&agg)),
+                };
+                sortable.push(name);
+            }
+            q = q.agg(agg);
+        }
+    }
+    if !sortable.is_empty() && rng.random_bool(0.4) {
+        for _ in 0..rng.random_range(1..=2) {
+            let key = sortable[rng.random_range(0..sortable.len())].clone();
+            if q.order_by.iter().all(|(k, _)| *k != key) {
+                let order = if rng.random_bool(0.5) {
+                    Order::Asc
+                } else {
+                    Order::Desc
+                };
+                q = q.order_by(&key, order);
+            }
+        }
+    }
+    if let Some(n) = limit {
+        q = q.limit(n);
+    }
+    q
+}
+
+fn agg_name(agg: &Agg) -> &'static str {
+    use nexdb_core::query::AggFunc;
+    match agg.func {
+        AggFunc::Count => "count",
+        AggFunc::Sum => "sum",
+        AggFunc::Min => "min",
+        AggFunc::Max => "max",
+        AggFunc::Avg => "avg",
     }
 }
 
@@ -425,12 +625,12 @@ pub fn generate(seed: u64, cfg: &HistoryConfig) -> Vec<Op> {
                 0..30 => Op::Insert {
                     txn,
                     key,
-                    row: gen_row(&mut rng),
+                    row: gen_row(&mut rng, cfg.query_ratio > 0.0),
                 },
                 30..55 => Op::Update {
                     txn,
                     key,
-                    row: gen_row(&mut rng),
+                    row: gen_row(&mut rng, cfg.query_ratio > 0.0),
                 },
                 55..70 => Op::Delete { txn, key },
                 70..90 => Op::GetByPk { txn, key },
@@ -502,6 +702,9 @@ pub trait HistoryTarget {
     fn facet_counts(&mut self, txn: &Self::Txn) -> Result<Vec<(Value, usize)>, Error>;
     /// Resets and rebuilds the index.
     fn rebuild_index(&mut self);
+    /// Runs a logical query; the model returns [`OpResult::Expected`], engines
+    /// [`OpResult::Query`].
+    fn query(&mut self, txn: &Self::Txn, query: &Query) -> OpResult;
     /// Runs maintenance steps.
     fn pump(&mut self, steps: u32);
     /// Requests a projection compaction.
@@ -603,6 +806,17 @@ impl HistoryTarget for Model {
         Ok(counts.into_iter().collect())
     }
     fn rebuild_index(&mut self) {}
+    fn query(&mut self, txn: &ModelTxn, query: &Query) -> OpResult {
+        let input = items_table();
+        let def = nexdb_core::TableDef {
+            id: TableId::ZERO,
+            name: input.name,
+            columns: input.columns,
+            primary_key: input.primary_key,
+        };
+        let bound = query.bind(&def).expect("generated queries bind");
+        OpResult::Expected(evaluate(&bound, txn.scan(self, TableId::ZERO).unwrap()))
+    }
     fn pump(&mut self, _steps: u32) {}
     fn compact(&mut self) {}
 }
@@ -647,14 +861,16 @@ pub fn execute_steps<T: HistoryTarget>(
     let (table, _) = target.create_table(items_table()).unwrap();
     // Each representation exists only if the history uses it; `Pump` alone creates the
     // projection (Phase 4 histories), unless the history uses the index.
-    let uses_index = ops.iter().any(|op| {
-        matches!(
-            op,
-            Op::IndexLookup { .. } | Op::Facets { .. } | Op::RebuildIndex
-        )
-    });
+    let uses_query = ops.iter().any(|op| matches!(op, Op::Query { .. }));
+    let uses_index = uses_query
+        || ops.iter().any(|op| {
+            matches!(
+                op,
+                Op::IndexLookup { .. } | Op::Facets { .. } | Op::RebuildIndex
+            )
+        });
     if ops.iter().any(|op| match op {
-        Op::ScanProjection { .. } | Op::Compact => true,
+        Op::ScanProjection { .. } | Op::Compact | Op::Query { .. } => true,
         Op::Pump { .. } => !uses_index,
         _ => false,
     }) {
@@ -728,6 +944,7 @@ pub fn execute_steps<T: HistoryTarget>(
                 OpResult::Rows(target.index_lookup(&open[&id], &category).unwrap())
             }
             Op::Facets { .. } => OpResult::Facets(target.facet_counts(&open[&id]).unwrap()),
+            Op::Query { query, .. } => target.query(&open[&id], query),
             Op::ScanRange { lower, upper, .. } => OpResult::Rows(
                 target
                     .scan_range(&open[&id], table, &key_range(*lower, *upper))
@@ -904,6 +1121,7 @@ mod tests {
                     | Op::ScanProjection { .. }
                     | Op::IndexLookup { .. }
                     | Op::Facets { .. }
+                    | Op::Query { .. }
                     | Op::RebuildIndex
                     | Op::Pump { .. }
                     | Op::Compact => continue,

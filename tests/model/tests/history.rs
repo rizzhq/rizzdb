@@ -176,7 +176,8 @@ impl Shadow {
             Op::ScanRange { .. }
             | Op::ScanProjection { .. }
             | Op::IndexLookup { .. }
-            | Op::Facets { .. } => {
+            | Op::Facets { .. }
+            | Op::Query { .. } => {
                 unreachable!("the Phase 0 shadow runs without these")
             }
             Op::Pump { .. } | Op::Compact | Op::RebuildIndex => unreachable!("handled above"),
