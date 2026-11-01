@@ -20,6 +20,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 scripts/check-disallowed.sh
 cargo nextest run --workspace
 cargo test --doc --workspace
+RUSTFLAGS="--cfg loom" CARGO_TARGET_DIR=target/loom cargo test -p nexdb-txn --release --lib loom
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 ```
 
