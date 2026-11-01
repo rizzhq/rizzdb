@@ -246,6 +246,13 @@ impl WalWriter {
         })
     }
 
+    /// Replaces the phase probe.
+    #[must_use]
+    pub fn with_probe(mut self, probe: Option<PhaseProbe>) -> Self {
+        self.probe = probe;
+        self
+    }
+
     /// Whether an earlier failure poisoned the writer.
     pub fn poisoned(&self) -> bool {
         self.poisoned
