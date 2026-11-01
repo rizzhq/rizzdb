@@ -446,6 +446,21 @@ mod tests {
                 .unwrap_err()
                 .contains("lifetime")
         );
+
+        let decode_err = |s: &DurableState| {
+            let mut w = Writer::new();
+            s.encode(&mut w);
+            DurableState::decode(&mut Reader::new(&w.into_bytes())).unwrap_err()
+        };
+        let mut s = base();
+        let mut table = s.tables.remove(&TableId::ZERO).unwrap();
+        table.def.id = TableId::new(3);
+        s.tables.insert(TableId::new(3), table);
+        assert!(decode_err(&s).contains("table id"));
+
+        let mut s = base();
+        s.tables.get_mut(&TableId::ZERO).unwrap().created_at = Timestamp::new(5);
+        assert!(decode_err(&s).contains("created after"));
     }
 
     #[test]
