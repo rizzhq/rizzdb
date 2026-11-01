@@ -81,7 +81,10 @@ impl Shadow {
     }
 
     fn check(&mut self, op: &Op, result: &OpResult, counts: &mut Counts) {
-        let id = op.txn();
+        let Some(id) = op.txn() else {
+            assert_eq!(result, &OpResult::Collected);
+            return;
+        };
         match op {
             Op::Begin { .. } => {
                 let OpResult::Begun { snapshot } = result else {
@@ -169,6 +172,7 @@ impl Shadow {
                 let txn = self.txns.remove(&id).unwrap();
                 self.check_commit(op, &txn, result, counts);
             }
+            Op::Gc => unreachable!("handled above"),
             Op::Abort { .. } => {
                 let txn = self.txns.remove(&id).unwrap();
                 assert_eq!(result, &OpResult::Aborted);

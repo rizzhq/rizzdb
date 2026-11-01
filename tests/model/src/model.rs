@@ -390,6 +390,29 @@ impl ModelTxn {
         Ok(id)
     }
 
+    /// Like [`ModelTxn::insert`], but with a caller-given `RowId` (to mirror engine-assigned ids
+    /// when replaying a concurrent history). The id must be unused in the table; the table's
+    /// sequence counter advances past it.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the id was already used.
+    pub fn insert_as(&mut self, m: &mut Model, table: TableId, id: RowId, row: Row) -> Result<()> {
+        let def = m.table_def(self.snapshot.catalog_version, table)?;
+        def.check_row(&row)?;
+        if self.get_by_pk(m, table, def.key_of(&row))?.is_some() {
+            return Err(Error::DuplicateKey { table });
+        }
+        let state = m.tables.get_mut(&table).unwrap();
+        assert!(
+            !state.rows.contains_key(&id) && !self.writes.contains_key(&(table, id)),
+            "{id:?} reused"
+        );
+        state.next_sequence = state.next_sequence.max(id.sequence + 1);
+        self.writes.insert((table, id), WriteOp::Insert(row));
+        Ok(())
+    }
+
     /// Replaces a visible row. The primary key must not change. A failed update has no effect.
     pub fn update(&mut self, m: &Model, table: TableId, id: RowId, row: Row) -> Result<()> {
         let def = m.table_def(self.snapshot.catalog_version, table)?;
@@ -698,6 +721,21 @@ mod tests {
             vec![(b, Timestamp::new(3), row(2, 0))]
         );
         assert!(m.versions_at(t, Timestamp::ZERO).is_err());
+    }
+
+    #[test]
+    fn insert_as_mirrors_given_ids() {
+        let (mut m, t) = setup();
+        let mut tx = m.begin();
+        let id = RowId::new(PartitionId::ZERO, 7);
+        tx.insert_as(&mut m, t, id, row(1, 1)).unwrap();
+        assert_eq!(
+            tx.insert_as(&mut m, t, RowId::new(PartitionId::ZERO, 8), row(1, 2)),
+            Err(Error::DuplicateKey { table: t })
+        );
+        assert_eq!(tx.insert(&mut m, t, row(2, 2)).unwrap().sequence, 8);
+        m.commit(tx).unwrap();
+        m.check_invariants();
     }
 
     #[test]
