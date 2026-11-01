@@ -15,7 +15,7 @@ use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
 use crate::data::{ITEMS, Zipf, gen_row};
-use crate::shadow::{Commit, Observation, change_of};
+use crate::shadow::{Commit, Observation, Shadow, change_of};
 
 /// The projection and index the experiment creates.
 pub const PROJECTION: ProjectionId = ProjectionId::ZERO;
@@ -46,6 +46,8 @@ pub struct WorkloadConfig {
     pub commit_rate: Option<f64>,
     /// Rows per write transaction (inclusive range).
     pub rows_per_txn: (usize, usize),
+    /// Streaming shadow-oracle round period.
+    pub oracle_every: Duration,
     /// Seed.
     pub seed: u64,
 }
@@ -63,6 +65,7 @@ impl Default for WorkloadConfig {
             cross_check: true,
             commit_rate: None,
             rows_per_txn: (1, 10),
+            oracle_every: Duration::from_secs(5),
             seed: 1,
         }
     }
@@ -102,15 +105,28 @@ pub struct Counters {
 /// What a run produced.
 #[derive(Debug)]
 pub struct Report {
-    /// Committed write sets (for the shadow oracle).
-    pub commits: Vec<Commit>,
-    /// Reader observations.
-    pub observations: Vec<Observation>,
+    /// Observations checked by the shadow oracle.
+    pub checked: usize,
+    /// The first divergence, if any.
+    pub divergence: Option<String>,
+    /// `(seconds, resident bytes, oracle items pending)` sampled at each oracle round.
+    pub memory: Vec<(u64, u64, usize)>,
     /// Counters.
     pub counters: Counters,
     /// Wall time.
     pub elapsed: Duration,
 }
+
+/// Process resident set size in bytes (Linux), 0 if unavailable.
+pub fn resident_bytes() -> u64 {
+    std::fs::read_to_string("/proc/self/statm")
+        .ok()
+        .and_then(|s| s.split_whitespace().nth(1)?.parse::<u64>().ok())
+        .map_or(0, |pages| pages * 16_384)
+}
+
+/// No operation in flight.
+const IDLE: u64 = u64::MAX;
 
 fn aggregate_query() -> Query {
     Query::table("items")
@@ -230,24 +246,39 @@ fn observe(
     }
 }
 
-/// Runs the workload on a loaded engine whose ids are `0..rows`.
+/// Runs the workload on a loaded engine whose ids are `0..rows`, checking every observation
+/// with the streaming shadow oracle seeded with the load's `initial` commits.
+///
+/// The oracle's watermark: every writer and reader publishes, before it starts, a timestamp at
+/// or below anything it will report (`visible_ts` for writers and current snapshots, the
+/// history pin for historical reads); `IDLE` otherwise. Reading `visible_ts` first and then the
+/// markers gives a watermark below which nothing more can arrive.
 ///
 /// # Panics
 ///
 /// On any divergence between access paths, or an unexpected engine error.
-pub fn run(engine: &Engine, rows: i64, cfg: &WorkloadConfig) -> Report {
+#[allow(clippy::too_many_lines)]
+pub fn run(engine: &Engine, rows: i64, cfg: &WorkloadConfig, initial: Vec<Commit>) -> Report {
     let zipf = Zipf::default();
     let next_id = AtomicI64::new(rows);
     let done = AtomicBool::new(false);
-    let commits = Mutex::new(Vec::new());
-    let observations = Mutex::new(Vec::new());
+    let shadow = Mutex::new(Shadow::default());
+    for c in initial {
+        shadow.lock().expect("shadow").commit(c);
+    }
+    let markers: Vec<AtomicU64> = (0..cfg.writers + cfg.readers)
+        .map(|_| AtomicU64::new(IDLE))
+        .collect();
+    let divergence: Mutex<Option<String>> = Mutex::new(None);
+    let gate = std::sync::RwLock::new(());
+    let memory = Mutex::new(Vec::new());
     let counters = Counters::default();
     let pin_ts = AtomicU64::new(engine.visible_ts().get());
     let started = Instant::now();
     std::thread::scope(|scope| {
-        for w in 0..cfg.writers {
-            let (zipf, next_id, done, commits, counters) =
-                (&zipf, &next_id, &done, &commits, &counters);
+        for (w, marker) in markers[..cfg.writers].iter().enumerate() {
+            let (zipf, next_id, done, shadow, counters) =
+                (&zipf, &next_id, &done, &shadow, &counters);
             scope.spawn(move || {
                 let mut rng = ChaCha8Rng::seed_from_u64(cfg.seed * 1000 + w as u64);
                 #[allow(clippy::cast_precision_loss)]
@@ -262,12 +293,13 @@ pub fn run(engine: &Engine, rows: i64, cfg: &WorkloadConfig) -> Report {
                             std::thread::sleep(wait);
                         }
                     }
+                    marker.store(engine.visible_ts().get(), Ordering::SeqCst);
                     let mut tx = engine.begin();
                     let mut changes = Vec::new();
                     let mut failed = false;
                     for _ in 0..rng.random_range(cfg.rows_per_txn.0..=cfg.rows_per_txn.1) {
                         let roll = rng.random_range(0..100);
-                        let result = if roll < 20 {
+                        let result = if roll < 15 {
                             let id = next_id.fetch_add(1, Ordering::Relaxed);
                             let row = gen_row(&mut rng, zipf, id);
                             changes.push(change_of(&row));
@@ -306,6 +338,7 @@ pub fn run(engine: &Engine, rows: i64, cfg: &WorkloadConfig) -> Report {
                         counters
                             .conflicts
                             .fetch_add(usize::from(failed), Ordering::Relaxed);
+                        marker.store(IDLE, Ordering::SeqCst);
                         continue;
                     }
                     match tx.commit() {
@@ -314,10 +347,10 @@ pub fn run(engine: &Engine, rows: i64, cfg: &WorkloadConfig) -> Report {
                             counters
                                 .rows_written
                                 .fetch_add(changes.len(), Ordering::Relaxed);
-                            commits
+                            shadow
                                 .lock()
-                                .expect("commits")
-                                .push(Commit { ts, changes });
+                                .expect("shadow")
+                                .commit(Commit { ts, changes });
                         }
                         Ok(None) => {}
                         Err(Error::WriteConflict { .. }) => {
@@ -325,19 +358,32 @@ pub fn run(engine: &Engine, rows: i64, cfg: &WorkloadConfig) -> Report {
                         }
                         Err(e) => panic!("commit: {e:?}"),
                     }
+                    marker.store(IDLE, Ordering::SeqCst);
                 }
             });
         }
         for r in 0..cfg.readers {
-            let (zipf, next_id, done, observations, counters, pin_ts) =
-                (&zipf, &next_id, &done, &observations, &counters, &pin_ts);
+            let (zipf, next_id, done, shadow, counters, pin_ts, gate) =
+                (&zipf, &next_id, &done, &shadow, &counters, &pin_ts, &gate);
+            let marker = &markers[cfg.writers + r];
             scope.spawn(move || {
                 let mut rng = ChaCha8Rng::seed_from_u64(cfg.seed * 1000 + 500 + r as u64);
-                let mut local = Vec::new();
                 while !done.load(Ordering::Acquire) {
                     let max_key = next_id.load(Ordering::Relaxed);
-                    let obs = if rng.random_bool(0.2) {
-                        let lo = pin_ts.load(Ordering::Acquire);
+                    let historical = rng.random_bool(0.2);
+                    // Under the gate, so the oracle never computes a watermark between loading
+                    // the lower bound and publishing it.
+                    let lo = {
+                        let _gate = gate.read().expect("gate");
+                        let lo = if historical {
+                            pin_ts.load(Ordering::SeqCst)
+                        } else {
+                            engine.visible_ts().get()
+                        };
+                        marker.store(lo, Ordering::SeqCst);
+                        lo
+                    };
+                    let obs = if historical {
                         let hi = engine.visible_ts().get();
                         let ts = Timestamp::new(rng.random_range(lo..=hi.max(lo)));
                         counters.historical.fetch_add(1, Ordering::Relaxed);
@@ -345,6 +391,7 @@ pub fn run(engine: &Engine, rows: i64, cfg: &WorkloadConfig) -> Report {
                             Ok(view) => observe(&view, ts, &mut rng, zipf, max_key, cfg, counters),
                             Err(Error::SnapshotTooOld { .. }) => {
                                 counters.too_old.fetch_add(1, Ordering::Relaxed);
+                                marker.store(IDLE, Ordering::SeqCst);
                                 continue;
                             }
                             Err(e) => panic!("read_at: {e:?}"),
@@ -354,12 +401,10 @@ pub fn run(engine: &Engine, rows: i64, cfg: &WorkloadConfig) -> Report {
                         let ts = tx.snapshot().read_ts;
                         observe(&tx, ts, &mut rng, zipf, max_key, cfg, counters)
                     };
-                    local.push(obs);
+                    shadow.lock().expect("shadow").observe(obs);
+                    counters.observations.fetch_add(1, Ordering::Relaxed);
+                    marker.store(IDLE, Ordering::SeqCst);
                 }
-                counters
-                    .observations
-                    .fetch_add(local.len(), Ordering::Relaxed);
-                observations.lock().expect("observations").extend(local);
             });
         }
         // Control thread: GC, compaction, rebuilds, checkpoints, rolling history pin.
@@ -371,8 +416,33 @@ pub fn run(engine: &Engine, rows: i64, cfg: &WorkloadConfig) -> Report {
                 Instant::now(),
                 Instant::now(),
             );
+            let mut last_oracle = Instant::now();
+            let oracle_round = |shadow: &Mutex<Shadow>| {
+                let watermark = {
+                    let _gate = gate.write().expect("gate");
+                    // Historical reads start at or above the history pin.
+                    let visible = engine.visible_ts().get().min(pin_ts.load(Ordering::SeqCst));
+                    markers
+                        .iter()
+                        .map(|m| m.load(Ordering::SeqCst))
+                        .fold(visible, u64::min)
+                };
+                let mut s = shadow.lock().expect("shadow");
+                if let Err(e) = s.advance(Timestamp::new(watermark)) {
+                    divergence.lock().expect("divergence").get_or_insert(e);
+                }
+                memory.lock().expect("memory").push((
+                    started.elapsed().as_secs(),
+                    resident_bytes(),
+                    s.pending(),
+                ));
+            };
             while started.elapsed() < cfg.duration {
                 std::thread::sleep(cfg.gc_every);
+                if last_oracle.elapsed() >= cfg.oracle_every {
+                    oracle_round(&shadow);
+                    last_oracle = Instant::now();
+                }
                 if last_pin.elapsed() >= Duration::from_secs(1) {
                     let fresh = engine.read_at(engine.visible_ts()).expect("pin");
                     pin_ts.store(fresh.snapshot().read_ts.get(), Ordering::Release);
@@ -411,9 +481,17 @@ pub fn run(engine: &Engine, rows: i64, cfg: &WorkloadConfig) -> Report {
             done.store(true, Ordering::Release);
         });
     });
+    let mut shadow = shadow.into_inner().expect("shadow");
+    let mut divergence = divergence.into_inner().expect("divergence");
+    if divergence.is_none()
+        && let Err(e) = shadow.advance(Timestamp::new(u64::MAX))
+    {
+        divergence = Some(e);
+    }
     Report {
-        commits: commits.into_inner().expect("commits"),
-        observations: observations.into_inner().expect("observations"),
+        checked: shadow.checked(),
+        divergence,
+        memory: memory.into_inner().expect("memory"),
         counters,
         elapsed: started.elapsed(),
     }

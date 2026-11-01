@@ -7,7 +7,6 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use nexdb_bench::shadow::verify;
 use nexdb_bench::workload::{WorkloadConfig, engine_config, run, setup};
 use nexdb_log::SimVfs;
 use nexdb_txn::{Engine, ThreadExecutor};
@@ -30,7 +29,7 @@ fn correctness() {
     )
     .expect("create");
     let t = Instant::now();
-    let mut commits = setup(&engine, rows, arg("--seed", 1));
+    let commits = setup(&engine, rows, arg("--seed", 1));
     println!(
         "setup: {rows} rows loaded and representations built in {:?}",
         t.elapsed()
@@ -42,16 +41,19 @@ fn correctness() {
         commit_rate: Some(arg("--commit-rate", 2_000) as f64).filter(|r| *r > 0.0),
         ..WorkloadConfig::default()
     };
-    let report = run(&engine, rows, &cfg);
+    let report = run(&engine, rows, &cfg, commits);
     println!("run: {:?}\n{:#?}", report.elapsed, report.counters);
-    commits.extend(report.commits);
-    let t = Instant::now();
-    match verify(commits, report.observations) {
-        Ok(n) => println!(
-            "shadow oracle: {n} observations checked, 0 divergences ({:?})",
-            t.elapsed()
+    for (secs, rss, pending) in &report.memory {
+        if secs % 60 < 5 {
+            println!("t={secs}s rss={} MiB oracle-pending={pending}", rss >> 20);
+        }
+    }
+    match &report.divergence {
+        None => println!(
+            "shadow oracle: {} observations checked, 0 divergences",
+            report.checked
         ),
-        Err(e) => {
+        Some(e) => {
             eprintln!("shadow oracle: {e}");
             std::process::exit(1);
         }
