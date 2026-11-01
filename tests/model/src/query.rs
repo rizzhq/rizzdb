@@ -1,0 +1,470 @@
+//! The reference query evaluator (Phase 6 spec, "Reference evaluator"): row at a time over a
+//! snapshot's rows, with the ADR 0010 semantics, written independently of the engine's batch
+//! operators. Also the result comparison with the float tolerance.
+
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
+
+use nexdb_core::query::{AggFunc, BoundAgg, BoundExpr, BoundQuery, Order, ResultSet};
+use nexdb_core::{DataType, Error, Row, RowId, Value};
+
+/// A reference result: the result set and, per cell, the allowed absolute error (`0` = exact,
+/// infinite = unchecked).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Expected {
+    /// The result.
+    pub result: ResultSet,
+    /// Tolerance per cell, same shape as `result.rows`.
+    pub tolerance: Vec<Vec<f64>>,
+}
+
+/// Three-valued evaluation: `Bool` or `Null` for predicates, the value for columns/literals.
+fn eval(e: &BoundExpr, row: &Row) -> Value {
+    match e {
+        BoundExpr::Column(c, _) => row.values()[c.index()].clone(),
+        BoundExpr::Literal(v) => v.clone(),
+        BoundExpr::Cmp(op, a, b) => match eval(a, row).sql_cmp(&eval(b, row)) {
+            None => Value::Null,
+            Some(ordering) => Value::Bool(op.holds(ordering)),
+        },
+        BoundExpr::And(a, b) => match (eval(a, row), eval(b, row)) {
+            (Value::Bool(false), _) | (_, Value::Bool(false)) => Value::Bool(false),
+            (Value::Bool(true), Value::Bool(true)) => Value::Bool(true),
+            _ => Value::Null,
+        },
+        BoundExpr::Or(a, b) => match (eval(a, row), eval(b, row)) {
+            (Value::Bool(true), _) | (_, Value::Bool(true)) => Value::Bool(true),
+            (Value::Bool(false), Value::Bool(false)) => Value::Bool(false),
+            _ => Value::Null,
+        },
+        BoundExpr::Not(a) => match eval(a, row) {
+            Value::Bool(b) => Value::Bool(!b),
+            _ => Value::Null,
+        },
+        BoundExpr::IsNull(a) => Value::Bool(eval(a, row) == Value::Null),
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Acc {
+    rows: i64,
+    non_null: i64,
+    int_sum: i128,
+    float_sum: f64,
+    /// `Σ|x|` over finite inputs.
+    abs_sum: f64,
+    /// An infinite or NaN input was seen.
+    special: bool,
+    /// Every finite input was integral.
+    integral: bool,
+    min: Option<Value>,
+    max: Option<Value>,
+}
+
+impl Acc {
+    fn new() -> Self {
+        Self {
+            rows: 0,
+            non_null: 0,
+            int_sum: 0,
+            float_sum: 0.0,
+            abs_sum: 0.0,
+            special: false,
+            integral: true,
+            min: None,
+            max: None,
+        }
+    }
+
+    fn add(&mut self, v: Option<&Value>) {
+        self.rows += 1;
+        let Some(v) = v.filter(|v| **v != Value::Null) else {
+            return;
+        };
+        self.non_null += 1;
+        match v {
+            Value::Int64(x) => self.int_sum += i128::from(*x),
+            Value::Float64(x) => {
+                self.float_sum += x.get();
+                if x.get().is_finite() {
+                    self.abs_sum += x.get().abs();
+                    self.integral &= x.get().fract() == 0.0;
+                } else {
+                    self.special = true;
+                }
+            }
+            _ => {}
+        }
+        if self.min.as_ref().is_none_or(|m| v < m) {
+            self.min = Some(v.clone());
+        }
+        if self.max.as_ref().is_none_or(|m| v > m) {
+            self.max = Some(v.clone());
+        }
+    }
+
+    /// The aggregate's value and tolerance.
+    fn finish(&self, agg: &BoundAgg) -> Result<(Value, f64), Error> {
+        // Phase 6 spec, "Reference evaluator": a finite part that can overflow makes any order's
+        // result legitimate (unchecked); integral inputs below 2^53 and infinite/NaN outcomes are
+        // order-independent (exact); otherwise the ADR 0010 relative bound.
+        let tol = |abs: f64| {
+            if abs > f64::MAX / 2.0 {
+                f64::INFINITY
+            } else if self.special || (self.integral && abs < 9_007_199_254_740_992.0) {
+                0.0
+            } else {
+                1e-9 * abs + 1e-12
+            }
+        };
+        let none = self.non_null == 0;
+        Ok(match agg.func {
+            AggFunc::Count if agg.column.is_none() => (Value::Int64(self.rows), 0.0),
+            AggFunc::Count => (Value::Int64(self.non_null), 0.0),
+            _ if none => (Value::Null, 0.0),
+            AggFunc::Sum if agg.input == DataType::Int64 => (
+                Value::Int64(i64::try_from(self.int_sum).map_err(|_| Error::NumericOverflow)?),
+                0.0,
+            ),
+            AggFunc::Sum => (Value::float(self.float_sum), tol(self.abs_sum)),
+            AggFunc::Avg if agg.input == DataType::Int64 => {
+                // Exact sum, one rounding: i128 → f64 then divide.
+                #[allow(clippy::cast_precision_loss)]
+                let avg = self.int_sum as f64 / self.non_null as f64;
+                (Value::float(avg), 0.0)
+            }
+            AggFunc::Avg => {
+                #[allow(clippy::cast_precision_loss)]
+                let n = self.non_null as f64;
+                let t = tol(self.abs_sum);
+                // An exact sum divided once is exact across paths too.
+                (
+                    Value::float(self.float_sum / n),
+                    if t == 0.0 { 0.0 } else { t / n },
+                )
+            }
+            AggFunc::Min => (self.min.clone().unwrap_or(Value::Null), 0.0),
+            AggFunc::Max => (self.max.clone().unwrap_or(Value::Null), 0.0),
+        })
+    }
+}
+
+/// Compares two output rows by the sort keys.
+fn compare(a: &[Value], b: &[Value], keys: &[(usize, Order)]) -> Ordering {
+    for (i, order) in keys {
+        let o = a[*i].cmp(&b[*i]);
+        let o = if *order == Order::Desc {
+            o.reverse()
+        } else {
+            o
+        };
+        if o != Ordering::Equal {
+            return o;
+        }
+    }
+    Ordering::Equal
+}
+
+/// Evaluates a bound query over the rows visible to the transaction, in `RowId` order.
+pub fn evaluate(q: &BoundQuery, mut rows: Vec<(RowId, Row)>) -> Result<Expected, Error> {
+    rows.sort_by_key(|(id, _)| *id);
+    let kept = rows
+        .into_iter()
+        .filter(|(_, row)| {
+            q.filter
+                .as_ref()
+                .is_none_or(|f| eval(f, row) == Value::Bool(true))
+        })
+        .map(|(_, row)| row);
+    let mut out: Vec<(Vec<Value>, Vec<f64>)> = if q.is_aggregate() {
+        let mut groups: BTreeMap<Vec<Value>, Vec<Acc>> = BTreeMap::new();
+        if q.group_by.is_empty() {
+            groups.insert(Vec::new(), vec![Acc::new(); q.aggs.len()]);
+        }
+        for row in kept {
+            let key = q
+                .group_by
+                .iter()
+                .map(|c| row.values()[c.index()].clone())
+                .collect();
+            let accs = groups
+                .entry(key)
+                .or_insert_with(|| vec![Acc::new(); q.aggs.len()]);
+            for (acc, agg) in accs.iter_mut().zip(&q.aggs) {
+                acc.add(agg.column.map(|c| &row.values()[c.index()]));
+            }
+        }
+        let mut out = Vec::new();
+        for (key, accs) in groups {
+            let mut tolerance = vec![0.0; key.len()];
+            let mut values = key;
+            for (acc, agg) in accs.iter().zip(&q.aggs) {
+                let (v, t) = acc.finish(agg)?;
+                values.push(v);
+                tolerance.push(t);
+            }
+            out.push((values, tolerance));
+        }
+        out
+    } else {
+        kept.map(|row| {
+            let values: Vec<Value> = q
+                .select
+                .iter()
+                .map(|c| row.values()[c.index()].clone())
+                .collect();
+            let n = values.len();
+            (values, vec![0.0; n])
+        })
+        .collect()
+    };
+    // Stable: ties keep RowId or group-key order.
+    out.sort_by(|a, b| compare(&a.0, &b.0, &q.order_by));
+    if let Some(n) = q.limit {
+        out.truncate(n);
+    }
+    let (rows, tolerance) = out.into_iter().unzip();
+    Ok(Expected {
+        result: ResultSet {
+            columns: q.output.clone(),
+            rows,
+        },
+        tolerance,
+    })
+}
+
+/// Whether `actual` matches the reference: same columns and row count; cells equal, or within
+/// the tolerance for floats (`0` = exact, infinite = any float).
+pub fn matches(expected: &Expected, actual: &ResultSet) -> Result<(), String> {
+    let e = &expected.result;
+    if e.columns != actual.columns || e.rows.len() != actual.rows.len() {
+        return Err(format!(
+            "shape: expected {} rows of {:?}, got {} rows of {:?}",
+            e.rows.len(),
+            e.columns,
+            actual.rows.len(),
+            actual.columns
+        ));
+    }
+    for (r, (er, ar)) in e.rows.iter().zip(&actual.rows).enumerate() {
+        for (c, (ev, av)) in er.iter().zip(ar).enumerate() {
+            let tol = expected.tolerance[r][c];
+            let ok = match (ev, av) {
+                _ if tol == 0.0 => ev == av,
+                (Value::Float64(_), Value::Float64(_)) if tol.is_infinite() => true,
+                (Value::Float64(x), Value::Float64(y)) => {
+                    x.get().is_finite() && (x.get() - y.get()).abs() <= tol
+                }
+                _ => ev == av,
+            };
+            if !ok {
+                return Err(format!(
+                    "row {r} column {c}: expected {ev:?} (±{tol}), got {av:?}"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nexdb_core::query::{Query, avg, col, count, count_star, lit, max, min, sum};
+    use nexdb_core::{ColumnDef, ColumnId, PartitionId, TableDef, TableId};
+
+    fn table() -> TableDef {
+        let c = |name: &str, data_type, nullable| ColumnDef {
+            name: name.to_owned(),
+            data_type,
+            nullable,
+        };
+        TableDef {
+            id: TableId::ZERO,
+            name: "t".to_owned(),
+            columns: vec![
+                c("id", DataType::Int64, false),
+                c("cat", DataType::Text, true),
+                c("f", DataType::Float64, true),
+            ],
+            primary_key: ColumnId::ZERO,
+        }
+    }
+
+    fn rows(data: &[(i64, Option<&str>, Option<f64>)]) -> Vec<(RowId, Row)> {
+        data.iter()
+            .enumerate()
+            .map(|(i, (id, cat, f))| {
+                (
+                    RowId::new(PartitionId::ZERO, i as u64),
+                    Row::new(vec![
+                        Value::Int64(*id),
+                        cat.map_or(Value::Null, Value::text),
+                        f.map_or(Value::Null, Value::float),
+                    ]),
+                )
+            })
+            .collect()
+    }
+
+    fn run(q: Query, data: &[(i64, Option<&str>, Option<f64>)]) -> Result<Vec<Vec<Value>>, Error> {
+        evaluate(&q.bind(&table()).unwrap(), rows(data)).map(|e| e.result.rows)
+    }
+
+    const DATA: &[(i64, Option<&str>, Option<f64>)] = &[
+        (1, Some("a"), Some(1.0)),
+        (2, None, None),
+        (3, Some("a"), Some(f64::NAN)),
+        (4, Some("b"), Some(-0.0)),
+        (5, None, Some(2.0)),
+    ];
+
+    #[test]
+    fn three_valued_filters() {
+        let ids = |q: Query| -> Vec<Value> {
+            run(q.select(["id"]), DATA)
+                .unwrap()
+                .into_iter()
+                .map(|r| r[0].clone())
+                .collect()
+        };
+        let t = Query::table("t");
+        // NULL never matches a comparison, also under NOT.
+        assert_eq!(ids(t.clone().filter(col("cat").eq(lit("a")))).len(), 2);
+        assert_eq!(ids(t.clone().filter(!col("cat").eq(lit("a")))).len(), 1);
+        assert_eq!(ids(t.clone().filter(col("cat").is_null())).len(), 2);
+        // NULL OR TRUE is TRUE; NULL AND TRUE is NULL.
+        let or = col("cat").eq(lit("a")).or(col("id").eq(lit(2)));
+        assert_eq!(ids(t.clone().filter(or)).len(), 3);
+        // NaN sorts after every number; -0.0 equals 0.0.
+        assert_eq!(
+            ids(t.clone().filter(col("f").gt(lit(1e300)))),
+            vec![Value::Int64(3)]
+        );
+        assert_eq!(
+            ids(t.clone().filter(col("f").eq(lit(0.0)))),
+            vec![Value::Int64(4)]
+        );
+        assert_eq!(ids(t.filter(lit(Value::Null).eq(col("id")))).len(), 0);
+    }
+
+    #[test]
+    fn aggregates_and_groups() {
+        let q = Query::table("t")
+            .group_by(["cat"])
+            .agg(count_star())
+            .agg(count("f"))
+            .agg(min("f"))
+            .agg(max("f"))
+            .agg(sum("id"));
+        assert_eq!(
+            run(q, DATA).unwrap(),
+            vec![
+                // The NULL group sorts first.
+                vec![
+                    Value::Null,
+                    Value::Int64(2),
+                    Value::Int64(1),
+                    Value::float(2.0),
+                    Value::float(2.0),
+                    Value::Int64(7)
+                ],
+                vec![
+                    Value::text("a"),
+                    Value::Int64(2),
+                    Value::Int64(2),
+                    Value::float(1.0),
+                    Value::float(f64::NAN),
+                    Value::Int64(4)
+                ],
+                vec![
+                    Value::text("b"),
+                    Value::Int64(1),
+                    Value::Int64(1),
+                    Value::float(0.0),
+                    Value::float(0.0),
+                    Value::Int64(4)
+                ],
+            ]
+        );
+        // No GROUP BY: one row, also over no input; SUM/AVG/MIN of nothing are NULL.
+        let q = Query::table("t")
+            .filter(col("id").gt(lit(99)))
+            .agg(count_star())
+            .agg(sum("f"))
+            .agg(avg("id"))
+            .agg(min("cat"));
+        assert_eq!(
+            run(q, DATA).unwrap(),
+            vec![vec![Value::Int64(0), Value::Null, Value::Null, Value::Null]]
+        );
+        // GROUP BY over no input: no rows.
+        let q = Query::table("t")
+            .filter(col("id").gt(lit(99)))
+            .group_by(["cat"])
+            .agg(count_star());
+        assert!(run(q, DATA).unwrap().is_empty());
+    }
+
+    #[test]
+    fn int_sum_overflow_and_exact_avg() {
+        let big = &[(i64::MAX, None, None), (1, None, None)];
+        assert_eq!(
+            run(Query::table("t").agg(sum("id")), big),
+            Err(Error::NumericOverflow)
+        );
+        // AVG from the exact i128 sum: (MAX + 1) / 2 without overflow.
+        assert_eq!(
+            run(Query::table("t").agg(avg("id")), big).unwrap(),
+            vec![vec![Value::float((i64::MAX as f64 + 1.0) / 2.0)]]
+        );
+    }
+
+    #[test]
+    fn order_and_limit() {
+        let q = Query::table("t")
+            .select(["id", "cat"])
+            .order_by("cat", Order::Desc)
+            .limit(3);
+        // Desc reverses the total order (NULL last); ties keep RowId order.
+        assert_eq!(
+            run(q, DATA)
+                .unwrap()
+                .into_iter()
+                .map(|r| r[0].clone())
+                .collect::<Vec<_>>(),
+            vec![Value::Int64(4), Value::Int64(1), Value::Int64(3)]
+        );
+    }
+
+    #[test]
+    fn float_tolerance() {
+        let q = Query::table("t").agg(sum("f")).agg(avg("f"));
+        // Integral inputs: exact.
+        let data = &[(1, None, Some(3.0)), (2, None, Some(-1.0))];
+        let e = evaluate(&q.bind(&table()).unwrap(), rows(data)).unwrap();
+        assert_eq!(e.tolerance, vec![vec![0.0, 0.0]]);
+        // Huge inputs: unchecked.
+        let data = &[(1, None, Some(f64::MAX)), (2, None, Some(-f64::MAX))];
+        let e = evaluate(&q.bind(&table()).unwrap(), rows(data)).unwrap();
+        assert!(e.tolerance[0][0].is_infinite());
+        let data = &[
+            (1, None, Some(0.1)),
+            (2, None, Some(0.2)),
+            (3, None, Some(0.3)),
+        ];
+        let e = evaluate(&q.bind(&table()).unwrap(), rows(data)).unwrap();
+        let mut actual = e.result.clone();
+        actual.rows[0][0] = Value::float(0.6 + 1e-12);
+        assert!(matches(&e, &actual).is_ok());
+        actual.rows[0][0] = Value::float(0.61);
+        assert!(matches(&e, &actual).is_err());
+        // A non-finite expected sum must match exactly.
+        let data = &[(1, None, Some(f64::INFINITY)), (2, None, Some(1.0))];
+        let e = evaluate(&q.bind(&table()).unwrap(), rows(data)).unwrap();
+        let mut actual = e.result.clone();
+        assert!(matches(&e, &actual).is_ok());
+        actual.rows[0][0] = Value::float(1e308);
+        assert!(matches(&e, &actual).is_err());
+    }
+}

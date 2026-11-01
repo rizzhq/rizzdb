@@ -63,6 +63,27 @@ pub enum Error {
         /// Requested index.
         index: IndexId,
     },
+    /// No column with this name in the queried table or output.
+    #[error("unknown column {name:?}")]
+    UnknownColumnName {
+        /// Requested name.
+        name: String,
+    },
+    /// The query is ill-typed or ill-formed (ADR 0010).
+    #[error("invalid query: {message}")]
+    InvalidQuery {
+        /// What is wrong.
+        message: String,
+    },
+    /// An `Int64` aggregate left the `i64` range (ADR 0010).
+    #[error("numeric overflow")]
+    NumericOverflow,
+    /// A forced access path cannot answer the query (no applicable projection or index).
+    #[error("access path {path:?} is not applicable")]
+    AccessPathUnavailable {
+        /// The forced path.
+        path: crate::query::AccessPath,
+    },
     /// A table with this name already exists.
     #[error("table {name:?} already exists")]
     TableExists {
