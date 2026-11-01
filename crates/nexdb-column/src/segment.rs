@@ -346,11 +346,23 @@ impl Segment {
         part: std::ops::Range<usize>,
         out: &mut Column,
     ) {
+        assert_eq!(keep.len(), self.block(b).len(), "keep covers the block");
+        self.decode_where(c, b, part, |j| keep[j], out);
+    }
+
+    fn decode_where(
+        &self,
+        c: usize,
+        b: usize,
+        part: std::ops::Range<usize>,
+        keep: impl Fn(usize) -> bool,
+        out: &mut Column,
+    ) {
         let range = self.block(b);
-        assert_eq!(keep.len(), range.len(), "keep covers the block");
+        assert!(part.end <= range.len(), "part within the block");
         let col = &self.columns[c];
         let validity = &col.validity[range.clone()];
-        let kept = || part.clone().filter(|j| keep[*j]);
+        let kept = || part.clone().filter(|j| keep(*j));
         match (&col.data, &mut out.data) {
             (Encoded::Int64(blocks), ColumnVec::Int64(v)) => {
                 let (base, packed) = &blocks[b];
@@ -382,6 +394,13 @@ impl Segment {
             (_, data) => panic!("column {c} does not decode into {data:?}"),
         }
         out.validity.extend(kept().map(|j| validity[j]));
+    }
+
+    /// Appends the value of column `c` at position `i`, typed (no `Value` except for `Json`).
+    pub fn copy_slot(&self, c: usize, i: usize, out: &mut Column) {
+        let b = i / self.block_rows;
+        let j = i - self.block(b).start;
+        self.decode_where(c, b, j..j + 1, |_| true, out);
     }
 
     /// Prepares `range` on column `c` for [`Segment::filter_block`] (the range has the
