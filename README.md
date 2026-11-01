@@ -298,12 +298,12 @@ Once correctness holds, compare selected workloads against PostgreSQL, DuckDB, C
 
 ## Prototype milestones
 
-- [ ] **M1 — Logical log and recovery:** stable row identity, commit records, atomic durable replay.
-- [ ] **M2 — MVCC transactions:** snapshots, write sets, conflict detection, version retention.
-- [ ] **M3 — Row representation:** basic point lookup, mutation, and ordered scans.
-- [ ] **M4 — Column representation:** immutable segments, delta merge, snapshot-correct scans.
-- [ ] **M5 — Index framework:** lifecycle, bitmap/facet index, snapshot verification.
-- [ ] **M6 — Query core:** vectorized batches, filtering, aggregates, early cost-based planning.
+- [x] **M1 — Logical log and recovery:** stable row identity, commit records, atomic durable replay.
+- [x] **M2 — MVCC transactions:** snapshots, write sets, conflict detection, version retention.
+- [x] **M3 — Row representation:** basic point lookup, mutation, and ordered scans.
+- [x] **M4 — Column representation:** immutable segments, delta merge, snapshot-correct scans.
+- [x] **M5 — Index framework:** lifecycle, bitmap/facet index, snapshot verification.
+- [ ] **M6 — Query core:** vectorized batches, filtering, aggregates, early cost-based planning. (P0 slice done: typed kernels, filtering, aggregates, rule-based planning; cost-based planning open)
 - [ ] **M7 — SQL frontend and single-node server:** minimal usable SQL subset, network protocol.
 - [ ] **M8 — Distributed prototype:** sharding, durable replication, fault injection, consistent reads.
 

@@ -1,17 +1,23 @@
 //! `nexdb-memory [--rows N]`: V4 (Phase 7 spec, "Memory (V4)"). Live heap bytes from a counting
 //! global allocator, minus the simulated file system's bytes, after each stage.
+//!
+//! `nexdb-memory --workload S [--rows N]`: runs the correctness workload for `S` seconds and
+//! samples live heap, simulated file system bytes and the projection delta every 30 s, to tell
+//! heap growth from allocator fragmentation in long runs.
 
 #![allow(clippy::print_stdout)]
+// The harness drives its own threads (as the library does); the engine runs on its Executor.
+#![allow(clippy::disallowed_methods)]
 
 use std::alloc::System;
 use std::sync::Arc;
 use std::time::Duration;
 
 use nexdb_bench::data::{ITEMS, Zipf, items_table, load};
-use nexdb_bench::workload::{INDEX, PROJECTION, engine_config};
+use nexdb_bench::workload::{INDEX, PROJECTION, WorkloadConfig, engine_config, setup};
 use nexdb_core::ColumnId;
 use nexdb_log::SimVfs;
-use nexdb_txn::Engine;
+use nexdb_txn::{Engine, ThreadExecutor};
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 use stats_alloc::{INSTRUMENTED_SYSTEM, StatsAlloc};
@@ -26,13 +32,60 @@ fn live() -> i128 {
         - i128::try_from(s.bytes_deallocated).expect("fits")
 }
 
+fn workload(rows: i64, seconds: u64) {
+    let base = live();
+    let vfs = Arc::new(SimVfs::new(1));
+    let executor = ThreadExecutor::new();
+    let engine =
+        Engine::create(vfs.clone(), engine_config(Some(executor.clone()))).expect("create");
+    let commits = setup(&engine, rows, 1);
+    let cfg = WorkloadConfig {
+        duration: Duration::from_secs(seconds),
+        commit_rate: Some(2_000.0),
+        ..WorkloadConfig::default()
+    };
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let sampler = s.spawn(|| {
+            let start = std::time::Instant::now();
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                println!(
+                    "t={}s live={} MiB vfs={} MiB delta_rows={:?}",
+                    start.elapsed().as_secs(),
+                    (live() - base) >> 20,
+                    vfs.resident_bytes() >> 20,
+                    engine.projection_delta_len(PROJECTION)
+                );
+                for _ in 0..30 {
+                    if done.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+            }
+        });
+        let report = nexdb_bench::workload::run(&engine, rows, &cfg, commits);
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        sampler.join().expect("sampler");
+        println!(
+            "checked {} divergence {:?}",
+            report.checked, report.divergence
+        );
+    });
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let rows: i64 = args
-        .iter()
-        .position(|a| a == "--rows")
-        .and_then(|i| args.get(i + 1))
-        .map_or(1_000_000, |v| v.parse().expect("rows"));
+    let flag = |name: &str| {
+        args.iter()
+            .position(|a| a == name)
+            .and_then(|i| args.get(i + 1))
+    };
+    let rows: i64 = flag("--rows").map_or(1_000_000, |v| v.parse().expect("rows"));
+    if let Some(seconds) = flag("--workload") {
+        workload(rows, seconds.parse().expect("seconds"));
+        return;
+    }
     let base = live();
     let vfs = Arc::new(SimVfs::new(1));
     let engine = Engine::create(vfs.clone(), engine_config(None)).expect("create");
