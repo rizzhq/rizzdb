@@ -6,9 +6,21 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 
-use nexdb_bench::workload::{WorkloadConfig, engine_config, run, setup};
+use nexdb_bench::workload::{Counters, WorkloadConfig, engine_config, run, setup};
 use nexdb_log::SimVfs;
 use nexdb_txn::{Engine, ThreadExecutor};
+
+/// The coverage a run must reach. The run lasts until it does (capped), because how much a
+/// 3 s debug run gets done depends on the machine and on the tests running beside it.
+fn covered(c: &Counters) -> bool {
+    c.commits.load(Relaxed) >= 100
+        && c.observations.load(Relaxed) >= 150
+        && c.column_answered.load(Relaxed) >= 10
+        && c.index_answered.load(Relaxed) >= 10
+        && c.historical.load(Relaxed) >= 10
+        && c.checkpoints.load(Relaxed) >= 1
+        && c.oracle_rounds.load(Relaxed) >= 5
+}
 
 #[test]
 fn workload_matches_the_shadow_oracle() {
@@ -21,6 +33,8 @@ fn workload_matches_the_shadow_oracle() {
     let commits = setup(&engine, 20_000, 7);
     let cfg = WorkloadConfig {
         duration: std::time::Duration::from_secs(3),
+        until: Some(covered),
+        max_duration: std::time::Duration::from_secs(60),
         compact_every: Some(std::time::Duration::from_millis(500)),
         rebuild_every: Some(std::time::Duration::from_millis(1_000)),
         checkpoint_every: Some(std::time::Duration::from_millis(1_000)),
@@ -35,11 +49,11 @@ fn workload_matches_the_shadow_oracle() {
     eprintln!("checked {checked} observations");
     drop(engine);
     assert!(executor.panics().is_empty(), "{:?}", executor.panics());
-    assert!(c.commits.load(Relaxed) >= 100);
-    assert!(checked >= 150, "observations checked in a 3 s debug run");
+    assert!(covered(c), "coverage reached within {:?}", report.elapsed);
+    assert_eq!(
+        checked,
+        c.observations.load(Relaxed),
+        "the oracle checked every observation"
+    );
     assert!(report.memory.len() >= 5, "streaming oracle rounds ran");
-    assert!(c.column_answered.load(Relaxed) >= 10);
-    assert!(c.index_answered.load(Relaxed) >= 10);
-    assert!(c.historical.load(Relaxed) >= 10);
-    assert!(c.checkpoints.load(Relaxed) >= 1);
 }

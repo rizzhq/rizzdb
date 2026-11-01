@@ -31,6 +31,12 @@ pub struct WorkloadConfig {
     pub readers: usize,
     /// Run time.
     pub duration: Duration,
+    /// Counts the run must reach before it stops: it runs at least `duration` and until this
+    /// holds, so a slow machine does not end a run before it covered anything. `None` stops
+    /// at `duration`.
+    pub until: Option<fn(&Counters) -> bool>,
+    /// Hard stop, even if `until` does not hold yet.
+    pub max_duration: Duration,
     /// GC period.
     pub gc_every: Duration,
     /// Compaction request period.
@@ -58,6 +64,8 @@ impl Default for WorkloadConfig {
             writers: 4,
             readers: 4,
             duration: Duration::from_secs(3),
+            until: None,
+            max_duration: Duration::MAX,
             gc_every: Duration::from_millis(100),
             compact_every: Some(Duration::from_secs(5)),
             rebuild_every: Some(Duration::from_secs(60)),
@@ -104,6 +112,8 @@ pub struct Counters {
     pub rebuilds_requested: AtomicUsize,
     /// Checkpoints written.
     pub checkpoints: AtomicUsize,
+    /// Streaming shadow-oracle rounds.
+    pub oracle_rounds: AtomicUsize,
 }
 
 /// What a run produced.
@@ -472,13 +482,19 @@ pub fn run(engine: &Engine, rows: i64, cfg: &WorkloadConfig, initial: Vec<Commit
                 if let Err(e) = s.advance(Timestamp::new(watermark)) {
                     divergence.lock().expect("divergence").get_or_insert(e);
                 }
+                counters.oracle_rounds.fetch_add(1, Ordering::Relaxed);
                 memory.lock().expect("memory").push((
                     started.elapsed().as_secs(),
                     resident_bytes(),
                     s.pending(),
                 ));
             };
-            while started.elapsed() < cfg.duration && !done.load(Ordering::Acquire) {
+            let finished = || {
+                let elapsed = started.elapsed();
+                elapsed >= cfg.max_duration
+                    || (elapsed >= cfg.duration && cfg.until.is_none_or(|until| until(&counters)))
+            };
+            while !finished() && !done.load(Ordering::Acquire) {
                 std::thread::sleep(cfg.gc_every);
                 if last_oracle.elapsed() >= cfg.oracle_every {
                     oracle_round(&shadow);
