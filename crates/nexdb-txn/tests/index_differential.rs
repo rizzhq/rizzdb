@@ -40,6 +40,7 @@ struct Totals {
     false_positives: usize,
     bits_pruned: usize,
     kept_for_older: usize,
+    rounds_kept_for_older: usize,
     prunes_skipped: usize,
 }
 
@@ -65,6 +66,7 @@ fn run(histories: usize, cfg: &HistoryConfig, capacity: usize) -> Totals {
         t.false_positives += st.false_positives.load(Relaxed);
         t.bits_pruned += st.bits_pruned.load(Relaxed);
         t.kept_for_older += st.bits_kept_for_older.load(Relaxed);
+        t.rounds_kept_for_older += st.prune_rounds_kept_for_older.load(Relaxed);
         t.prunes_skipped += st.prunes_skipped.load(Relaxed);
     });
     eprintln!("{t:?}");
@@ -134,6 +136,11 @@ fn index_queries_match_model_with_long_lived_bitmaps() {
             t.kept_for_older,
             18_500,
         ),
+        (
+            "prune rounds keeping such bits",
+            t.rounds_kept_for_older,
+            11_000,
+        ),
     ]);
 }
 
@@ -152,7 +159,14 @@ fn assert_index_answers(engine: &Engine, model: &Model, k: nexdb_core::Timestamp
             .collect();
         assert_eq!(tx.index_lookup(i, &v).unwrap(), expected, "{cat} at {k}");
     }
-    assert_eq!(tx.facet_counts(i).unwrap(), tx.facets_by_scan(i).unwrap());
+    let mut facets: std::collections::BTreeMap<Value, usize> = Default::default();
+    for (_, row) in &rows {
+        *facets.entry(row.values()[1].clone()).or_default() += 1;
+    }
+    assert_eq!(
+        tx.facet_counts(i).unwrap(),
+        facets.into_iter().collect::<Vec<_>>()
+    );
 }
 
 /// Exit criterion 3: index DDL is durable; after a crash in a history the index is rebuilt and
@@ -193,7 +207,7 @@ fn indexes_rebuild_after_crash() {
 /// indexes; whatever recovery finds, an index query answers correctly.
 #[test]
 fn crashes_around_index_ddl_and_checkpoints() {
-    let (mut with_index, mut without, mut unknown) = (0, 0, 0);
+    let (mut with_index, mut without, mut unknown, mut from_checkpoint) = (0, 0, 0, 0);
     for s in 0..200u64 {
         let mut rng = ChaCha8Rng::seed_from_u64(s);
         let vfs = SimVfs::new(rng.random());
@@ -216,7 +230,7 @@ fn crashes_around_index_ddl_and_checkpoints() {
             mtx.insert(&mut model, TableId::ZERO, row).unwrap();
             model.commit(mtx).unwrap();
         }
-        vfs.halt_after(rng.random_range(0..12));
+        vfs.halt_after(rng.random_range(0..40));
         if checkpoint_first {
             let _ = engine.checkpoint();
         }
@@ -225,7 +239,8 @@ fn crashes_around_index_ddl_and_checkpoints() {
             Err(nexdb_core::Error::CommitOutcomeUnknown) => unknown += 1,
             Err(e) => panic!("{e:?}"),
         }
-        let _ = engine.checkpoint();
+        let checkpointed =
+            engine.checkpoint().is_ok() && engine.begin().index("items_category").is_some();
         drop(engine);
         let recovered = Engine::open(Arc::new(vfs.crash(rng.random())), config(65_536)).unwrap();
         if recovered.begin().index("items_category").is_none() {
@@ -234,7 +249,10 @@ fn crashes_around_index_ddl_and_checkpoints() {
         }
         assert_index_answers(&recovered, &model, recovered.visible_ts());
         with_index += 1;
+        from_checkpoint += usize::from(checkpointed);
     }
-    eprintln!("with index {with_index}, without {without}, outcome unknown {unknown}");
-    assert!(with_index >= 20 && without >= 20 && unknown >= 20);
+    eprintln!(
+        "with index {with_index}, without {without}, outcome unknown {unknown}, from a checkpoint holding the index {from_checkpoint}"
+    );
+    assert!(with_index >= 20 && without >= 20 && unknown >= 20 && from_checkpoint >= 20);
 }
