@@ -5,13 +5,13 @@ use std::sync::Arc;
 use nexdb_core::{Error, Result};
 
 use crate::checkpoint::{
-    Checkpointer, load_checkpoint, newest_valid_manifest, parse_checkpoint_name,
+    Checkpointer, holds_data, load_checkpoint, newest_valid_manifest, parse_checkpoint_name,
     parse_manifest_name,
 };
 use crate::probe::{Phase, PhaseProbe, mark};
 use crate::state::DurableState;
 use crate::vfs::Vfs;
-use crate::wal::{WalWriter, has_valid_frame, list_segments, read_wal, segment_name};
+use crate::wal::{WalWriter, read_wal, segment_name};
 
 /// What recovery found and did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -45,10 +45,8 @@ pub(crate) fn recover(
     // 1. Choose the manifest.
     let names = vfs.list()?;
     let Some(manifest) = newest_valid_manifest(vfs.as_ref(), &names)? else {
-        for (_, segment) in list_segments(vfs.as_ref())? {
-            if has_valid_frame(&vfs.open(&segment)?.read_all()?) {
-                return Err(Error::ManifestMissing);
-            }
+        if holds_data(vfs.as_ref(), &names)? {
+            return Err(Error::ManifestMissing);
         }
         return Err(Error::NotADatabase);
     };

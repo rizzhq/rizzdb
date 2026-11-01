@@ -293,3 +293,126 @@ fn invalid_record_writes_nothing() {
     assert_eq!(snapshot(&vfs), files);
     db.commit(insert(3)).unwrap();
 }
+
+#[test]
+fn recovery_does_not_clean_up_after_an_unsynced_manifest() {
+    // Directory A: commits up to 8, no checkpoint (MANIFEST-1, checkpoint 0, wal-1).
+    let vfs = SimVfs::new(1);
+    drop(database(&vfs, 1 << 20, 8));
+    // A twin database provides a valid checkpoint at 8 and a manifest naming it.
+    let twin = SimVfs::new(2);
+    let mut db = database(&twin, 1 << 20, 8);
+    db.checkpoint().unwrap();
+    drop(db);
+    let checkpoint = checkpoint_name(Timestamp::new(8));
+    let mut f = vfs.create(&checkpoint).unwrap();
+    f.append(&twin.open(&checkpoint).unwrap().read_all().unwrap())
+        .unwrap();
+    f.sync().unwrap();
+    vfs.sync_dir().unwrap();
+    // MANIFEST-2 is readable and valid but neither synced nor in a synced directory.
+    let manifest = twin.open(&manifest_name(2)).unwrap().read_all().unwrap();
+    vfs.create(&manifest_name(2))
+        .unwrap()
+        .append(&manifest)
+        .unwrap();
+    let db = open(&vfs).unwrap();
+    assert_eq!(db.state().visible_ts, Timestamp::new(8));
+    assert!(
+        !db.recovery_report().checkpointed,
+        "nothing replayed: no-op checkpoint"
+    );
+    drop(db);
+    // The fallback (MANIFEST-1, checkpoint 0, wal-1) must still exist after any crash.
+    for seed in 0..30 {
+        assert_eq!(
+            open(&vfs.crash(seed)).unwrap().state().visible_ts,
+            Timestamp::new(8)
+        );
+    }
+}
+
+#[test]
+fn checkpoint_crc_catches_corruption_that_decodes() {
+    for damage in ["flip text byte", "truncate"] {
+        let vfs = SimVfs::new(1);
+        let mut db = database(&vfs, 256, 5);
+        db.checkpoint().unwrap();
+        drop(db);
+        let name = checkpoint_name(Timestamp::new(5));
+        let mut data = vfs.open(&name).unwrap().read_all().unwrap();
+        match damage {
+            "flip text byte" => {
+                let i = data.iter().rposition(|b| *b == b'x').unwrap();
+                data[i] = b'y';
+            }
+            _ => data.truncate(data.len() - 3),
+        }
+        vfs.overwrite(&name, data);
+        assert!(
+            matches!(open(&vfs), Err(Error::CheckpointCorrupted { .. })),
+            "{damage}"
+        );
+    }
+}
+
+#[test]
+fn create_refuses_a_directory_with_data() {
+    let vfs = SimVfs::new(1);
+    drop(database(&vfs, 256, 4));
+    assert!(matches!(
+        Durable::create(Arc::new(vfs.clone()), config(256)),
+        Err(Error::DatabaseExists)
+    ));
+    // Without manifests, WAL frames still mark the directory as a database.
+    for name in vfs.list().unwrap() {
+        if name.starts_with("MANIFEST-") {
+            vfs.remove(&name).unwrap();
+        }
+    }
+    let files = snapshot(&vfs);
+    assert!(matches!(
+        Durable::create(Arc::new(vfs.clone()), config(256)),
+        Err(Error::DatabaseExists)
+    ));
+    assert_eq!(snapshot(&vfs), files, "nothing was deleted");
+}
+
+#[test]
+fn checkpoint_above_zero_without_manifest_is_manifest_missing() {
+    let vfs = SimVfs::new(1);
+    let mut db = database(&vfs, 1 << 20, 4);
+    db.checkpoint().unwrap();
+    drop(db);
+    // Recovery re-persists into a header-only segment; remove manifests and the WAL frames.
+    for name in vfs.list().unwrap() {
+        if name.starts_with("MANIFEST-") || name.starts_with("wal-") {
+            vfs.remove(&name).unwrap();
+        }
+    }
+    assert!(matches!(open(&vfs), Err(Error::ManifestMissing)));
+    assert!(matches!(
+        Durable::create(Arc::new(vfs.clone()), config(256)),
+        Err(Error::DatabaseExists)
+    ));
+}
+
+#[test]
+fn missing_first_segment_is_detected() {
+    let vfs = SimVfs::new(1);
+    drop(database(&vfs, 256, 10));
+    let segments = list_segments(&vfs).unwrap();
+    vfs.remove(&segments[0].1).unwrap();
+    assert!(matches!(open(&vfs), Err(Error::WalCorrupted { .. })));
+}
+
+#[test]
+fn recovery_cleanup_removes_temporary_files() {
+    let vfs = SimVfs::new(1);
+    drop(database(&vfs, 256, 4));
+    vfs.create("checkpoint-00000000000000000099.ckpt.tmp")
+        .unwrap();
+    let db = open(&vfs).unwrap();
+    assert!(db.recovery_report().checkpointed);
+    assert!(!vfs.list().unwrap().iter().any(|n| n.ends_with(".tmp")));
+}
