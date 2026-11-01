@@ -146,13 +146,11 @@ pub fn read_wal(vfs: &dyn Vfs, after: Timestamp) -> Result<WalScan> {
         let header_ok = data.len() >= HEADER_LEN
             && data[..8] == SEGMENT_MAGIC
             && data[8..16] == name_ts.get().to_le_bytes();
-        if !header_ok {
-            if last && !valid_frame_after(&data, 0, Timestamp::ZERO) {
-                scan.torn_tail = true;
-                break;
-            }
-            return Err(corrupted(name, 0, "invalid segment header"));
+        if *name_ts == Timestamp::ZERO {
+            return Err(corrupted(name, 0, "segments start at timestamp 1"));
         }
+        // Contiguity by name is checked before a torn header is accepted, so a missing segment
+        // cannot hide behind a torn last segment.
         if first_read {
             if *name_ts > expected {
                 return Err(corrupted(
@@ -167,6 +165,13 @@ pub fn read_wal(vfs: &dyn Vfs, after: Timestamp) -> Result<WalScan> {
                 0,
                 format!("segment starts at {name_ts}, expected {expected}"),
             ));
+        }
+        if !header_ok {
+            if last && !valid_frame_after(&data, 0, Timestamp::ZERO) {
+                scan.torn_tail = true;
+                break;
+            }
+            return Err(corrupted(name, 0, "invalid segment header"));
         }
         first_read = false;
         let mut seg_next = *name_ts;
@@ -194,7 +199,7 @@ pub fn read_wal(vfs: &dyn Vfs, after: Timestamp) -> Result<WalScan> {
                     pos += len;
                 }
                 None => {
-                    let last_ts = Timestamp::new(seg_next.get() - 1);
+                    let last_ts = Timestamp::new(seg_next.get().saturating_sub(1));
                     if last && !valid_frame_after(&data, pos + 1, last_ts) {
                         scan.torn_tail = true;
                         break;
@@ -506,5 +511,138 @@ mod tests {
         f.append(&SEGMENT_MAGIC[..5]).unwrap();
         let scan = read_wal(&vfs, Timestamp::ZERO).unwrap();
         assert_eq!((timestamps(&scan), scan.torn_tail), (vec![1], true));
+    }
+
+    #[test]
+    fn torn_last_header_does_not_hide_a_missing_segment() {
+        let (vfs, _) = setup(400, 10);
+        let segments = list_segments(&vfs).unwrap();
+        let n = segments.len();
+        vfs.remove(&segments[n - 2].1).unwrap();
+        vfs.overwrite(&segments[n - 1].1, SEGMENT_MAGIC[..3].to_vec());
+        assert!(matches!(
+            read_wal(&vfs, Timestamp::ZERO),
+            Err(Error::WalCorrupted { .. })
+        ));
+    }
+
+    #[test]
+    fn missing_first_segment_is_an_error() {
+        let (vfs, _) = setup(400, 10);
+        let segments = list_segments(&vfs).unwrap();
+        vfs.remove(&segments[0].1).unwrap();
+        assert!(matches!(
+            read_wal(&vfs, Timestamp::ZERO),
+            Err(Error::WalCorrupted { .. })
+        ));
+    }
+
+    #[test]
+    fn records_must_be_dense_within_a_segment() {
+        let vfs = SimVfs::new(1);
+        let mut w =
+            WalWriter::create(Arc::new(vfs.clone()), Timestamp::new(1), 1 << 20, None).unwrap();
+        w.append(&rec(1, 10)).unwrap();
+        w.append(&rec(1, 10)).unwrap(); // duplicate timestamp
+        assert!(
+            matches!(read_wal(&vfs, Timestamp::ZERO), Err(Error::WalCorrupted { reason, .. }) if reason.contains("expected"))
+        );
+        let vfs = SimVfs::new(1);
+        let mut w =
+            WalWriter::create(Arc::new(vfs.clone()), Timestamp::new(1), 1 << 20, None).unwrap();
+        w.append(&rec(1, 10)).unwrap();
+        w.append(&rec(3, 10)).unwrap(); // gap
+        assert!(read_wal(&vfs, Timestamp::ZERO).is_err());
+        // Records <= after are still checked for density.
+        assert!(read_wal(&vfs, Timestamp::new(5)).is_err());
+    }
+
+    #[test]
+    fn garbage_then_next_frame_in_last_segment_is_corruption() {
+        let (vfs, _) = setup(1 << 20, 2);
+        let (name, mut data) = last_segment(&vfs);
+        data.extend_from_slice(&[0xab; 37]);
+        data.extend_from_slice(&frame(&encode_record(&rec(3, 10))));
+        vfs.overwrite(&name, data);
+        assert!(matches!(
+            read_wal(&vfs, Timestamp::ZERO),
+            Err(Error::WalCorrupted { .. })
+        ));
+    }
+
+    #[test]
+    fn invalid_frames() {
+        let payload = encode_record(&rec(1, 10));
+        let good = frame(&payload);
+        assert!(frame_at(&good, 0).is_some());
+        let mut zero_len = good.clone();
+        zero_len[..4].copy_from_slice(&0u32.to_le_bytes());
+        assert!(frame_at(&zero_len, 0).is_none());
+        let mut huge = good.clone();
+        huge[..4].copy_from_slice(&(MAX_RECORD as u32 + 1).to_le_bytes());
+        assert!(frame_at(&huge, 0).is_none());
+        let undecodable = frame(&[9, 9, 9]); // valid CRC, unknown format version
+        assert!(frame_at(&undecodable, 0).is_none());
+        assert!(frame_at(&good[..good.len() - 1], 0).is_none());
+    }
+
+    #[test]
+    fn write_and_rollover_failures_poison() {
+        let (vfs, mut w) = setup(1 << 20, 1);
+        vfs.fail_writes(1.0);
+        assert_eq!(w.append(&rec(2, 10)), Err(Error::CommitOutcomeUnknown));
+        vfs.clear_faults();
+        assert_eq!(w.append(&rec(2, 10)), Err(Error::Poisoned));
+
+        let (vfs, mut w) = setup(200, 1);
+        vfs.halt_after(0); // the rollover's create fails
+        assert_eq!(w.append(&rec(2, 100)), Err(Error::CommitOutcomeUnknown));
+        assert!(w.poisoned());
+    }
+
+    #[test]
+    fn segment_zero_is_corruption_not_a_panic() {
+        let vfs = SimVfs::new(1);
+        let mut f = vfs.create(&segment_name(Timestamp::ZERO)).unwrap();
+        f.append(&segment_header(Timestamp::ZERO)).unwrap();
+        f.append(&[1, 2, 3]).unwrap();
+        assert!(matches!(
+            read_wal(&vfs, Timestamp::ZERO),
+            Err(Error::WalCorrupted { .. })
+        ));
+    }
+
+    /// Known limitation (spec Implementation notes): a torn in-flight frame whose payload embeds
+    /// a valid frame for the same timestamp is reported as corruption, not as a torn tail.
+    #[test]
+    fn embedded_frame_in_torn_tail_is_reported_as_corruption() {
+        let (vfs, _) = setup(1 << 20, 1);
+        // Find an inner frame for timestamp 2 made only of ASCII bytes, so it fits in a Text.
+        let inner = (0u64..)
+            .map(|txn| {
+                let mut r = rec(2, 1);
+                if let Record::Commit(c) = &mut r {
+                    c.txn_id = TxnId::new(txn);
+                }
+                frame(&encode_record(&r))
+            })
+            .find(|f| f.iter().all(u8::is_ascii))
+            .unwrap();
+        let text: String = inner.iter().map(|b| char::from(*b)).collect();
+        let mut outer = rec(2, 0);
+        if let Record::Commit(c) = &mut outer
+            && let MutationOp::Put(row) = &mut c.mutations[0].op
+        {
+            *row = Row::new(vec![Value::text(&text)]);
+        }
+        let (name, mut data) = last_segment(&vfs);
+        let mut torn = frame(&encode_record(&outer));
+        torn[..8].fill(0); // the sector holding the outer frame's header was lost
+        data.extend_from_slice(&torn);
+        vfs.overwrite(&name, data);
+        assert!(matches!(
+            read_wal(&vfs, Timestamp::ZERO),
+            Err(Error::WalCorrupted { .. })
+        ));
     }
 }
