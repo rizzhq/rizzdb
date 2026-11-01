@@ -301,6 +301,10 @@ executions in the suite must be covered, so the criterion cannot pass vacuously.
   path executing on encoded segments, V1 reaches 7.6× / 6.4× / 4.6× at 0 / 1 / 5 % delta
   (still falsified at 5 %, by the row-shaped delta), and V3 flips to falsified at 0.5–1 %
   selectivity (2.5× / 1.4×): the index path now materializes rows against a fast column scan.
+- *Phase 7c re-run (2026-11-01, [spec](specs/phase-7c-columnar-delta-and-exact-index.md)):*
+  columnar delta and exact index answers: V1 confirmed (7.8× / 6.6× / 5.6×), V3 lookups 8.2× /
+  12.2× / 55.4× at 1 / 0.5 / 0.1 % (falsified narrowly at 1 %; counts 51–214×), V2 and V4
+  confirmed (V4 1.07).
 
 *Exit:* a multi-hour run with zero divergences and zero recovery failures; measurements and
 V1–V4 results recorded in `docs/`.

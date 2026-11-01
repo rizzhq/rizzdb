@@ -1,6 +1,6 @@
 # Phase 7c — Columnar delta and exact index answers
 
-- **Status:** Approved (2026-11-01, agent judgment; fix requested by the user)
+- **Status:** Implemented (2026-11-01; approved 2026-11-01, agent judgment; fix requested by the user)
 - **Plan section:** `docs/prototype-plan.md` (P0 addendum after Phase 7b; requested at the P0
   review, 2026-11-01)
 - **ADRs:** 0007 (column projection, delta merge), 0008 (bitmap index, candidate superset with
@@ -223,7 +223,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 | --- | --- | --- | --- | --- | --- |
 | 1 | Columnar delta store and `fetch` | Exit criteria 1, 5; `nexdb-column`, `nexdb-txn` projection tests | — | Reviewed | 425f1f9 |
 | 2 | Dirty set, exact candidates, `index_scan`, cardinality facets | Exit criteria 2–5; index, loom, query tests | 1 | Reviewed | 02985a1, `git log --grep phase-7c/2` |
-| 3 | Re-runs and documents | Exit criterion 6 | 2 | Pending | |
+| 3 | Re-runs and documents | Exit criterion 6 | 2 | Implemented | `git log --grep phase-7c/3` |
 
 ## Implementation notes
 
@@ -240,6 +240,11 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
     equality (same partition). Positions cost about 45 ns per row before (cache misses of the
     galloping search over the 8 MB `row_ids`), about 12 ns after.
   - `index_scan` with no columns returns the exact ids without any fetch.
+- Item 3 results ([phase-7-results.md](../experiments/phase-7-results.md#phase-7c-re-run)):
+  V1 7.80× / 6.60× / 5.56× (**confirmed**); V3 lookups 8.2× / 12.2× / 55.4×, counts 51× /
+  89× / 214× (**falsified narrowly** at 0.97 % for lookups); V2 confirmed (p99 6.6 / 4.6 ms);
+  V4 1.069; C2 7 560 observations, 0 divergences, 1.5 % of candidates rechecked. The V3
+  harness change (recheck statistics and the dirty variant) had no separate code review.
 - Phase 7c review fix 6 not taken: a clean index row that is not visible in the row store is an
   invariant violation; `index_lookup` and the store fetch panic (`expect`) rather than return a
   result that silently differs from the store. The projection fetch counts and falls back
@@ -265,4 +270,17 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 | 1–2 | code review | 7 `merge_batch` decodes committed text | Output keeps `Dict` columns |
 | 1–2 | code review | 8 two store passes | Coverage checked first; one pass when no projection covers |
 | 1–2 | code review | 9 bookkeeping | Updated |
+
+## Retro
+
+- The spec review found a real exactness bug in the first dirty-set design (a prune between
+  the store applying a commit and the pump). The deterministic test written for it fails with
+  the buggy rule, as does the randomized superset test. Reviewing invariants before code paid
+  off more here than anywhere in P0.
+- Two of the largest wins (the residual filter and the interpolation probe) came from
+  profiling after the planned design was in; both were recorded as scope changes. Profiling
+  before the spec would have put them in the design.
+- V3's remaining gap is result materialization that both paths share; whether the threshold
+  should be judged on lookups returning ~10 000 rows is a question for the human review, not
+  something to tune toward.
 

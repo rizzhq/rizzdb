@@ -24,6 +24,11 @@ What the first end-to-end experiment taught, as input for the storage-engine RFC
   because the delta store is row-shaped (F9), and V3 flipped to falsified: against a fast
   column scan the index path's row materialization dominates (F2). Neither secondary
   representation reaches its hypothesis yet; both now fail for one identifiable reason each.
+- **Phase 7c update.** F9 and F2 were addressed (columnar delta; exact index answers with a
+  dirty set, values from the projection). V1 is now confirmed (7.8× / 6.6× / 5.6×); V3 misses
+  10× only for lookups at 0.97 % (8.2×; counts 51–214×). The remaining gaps are result
+  materialization (both paths), delta lookups by `BTreeMap` (V3 with a large delta: 4×), and
+  compaction lag (F4).
 - **Every long-run failure was in the harness**, not in the engine (oracle memory, unbalanced
   workload, a watermark race); see the Phase 7 implementation notes.
 
@@ -55,6 +60,12 @@ dictionary codes. Re-run V1 unchanged after that; V1 is the hypothesis that deci
 invests in the hybrid design, and today it measures the query path, not the representation.
 
 ## F2: index wins are bounded by row materialization
+
+*Phase 7c update:* resolved for clean rows: the index keeps a dirty set (rows touched since the
+last settling prune) and answers other candidates from the bitmap alone; values come from a
+covering projection; counts use cardinalities. In C2, 1.5 % of candidates were rechecked.
+Lookups at 1 % reach 8.2× (counts 51×). With a large delta (5 % of rows updated), the
+projection fetch's per-row `BTreeMap` lookups bring the lookup to 4×.
 
 *Phase 7b update:* this is now the reason V3 is falsified. After F1 was fixed, a full column
 scan with a code-interval filter takes 4–7 ms at 1M rows, while the index path takes 2.6 ms
@@ -159,6 +170,10 @@ store) are the obvious levers; the paged store in P1 replaces most of this anywa
   write amplification). Review measurement code before measuring, not after.
 
 ## F9: the delta store is row-shaped
+
+*Resolved in Phase 7c*: typed delta columns; a changed row now costs about 115 ns (was 170 ns),
+V1 is 5.6× at 5 % delta. What remains per changed row is the delta's `BTreeMap` walk and the
+insertion-point search; a delta sorted by `RowId` in blocks would remove the former.
 
 (Phase 7b.) Each changed row costs about 170 ns on the column path at 1M rows, so V1 falls
 from 7.6× at 0 % delta to 4.6× at 5 % and 2.7× at 20 %. The delta store keeps every projected

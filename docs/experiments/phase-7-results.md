@@ -11,16 +11,19 @@ correctness run used 1251b82, before the review added the automatic-path check (
 
 ## Verdicts
 
-| # | Hypothesis | Threshold (fixed before measuring) | Phase 7 result | Phase 7b re-run | Verdict |
-| --- | --- | --- | --- | --- | --- |
-| V1 | Column scan ≥ 5× row scan with ≤ 5 % delta | ≥ 5× at 0 %, 1 %, 5 % | 0.67×, 0.61×, 0.62× | 7.57×, 6.43×, 4.62× | **Falsified** (at 5 % only, after 7b) |
-| V2 | p99 lag ≤ 100 ms at 10 000 updated rows/s | projection and index, sustained | 8.3 ms / 1.9 ms, sustained | not re-run (maintenance unchanged) | **Confirmed** |
-| V3 | Index ≥ 10× column at ≤ 1 % selectivity | every category ≤ 1 % | 20.5×, 37.6×, 150.7× (lookup) | 1.4×, 2.5×, 20.1× (lookup) | **Falsified** (after 7b; was confirmed against the slow column path) |
-| V4 | Projection + index memory ≤ 2× row store | ≤ 2.0 | 1.091 | not re-run (layout unchanged) | **Confirmed** |
+| # | Hypothesis | Threshold (fixed before measuring) | Phase 7 result | Phase 7b re-run | Phase 7c re-run | Verdict (current) |
+| --- | --- | --- | --- | --- | --- | --- |
+| V1 | Column scan ≥ 5× row scan with ≤ 5 % delta | ≥ 5× at 0 %, 1 %, 5 % | 0.67×, 0.61×, 0.62× | 7.57×, 6.43×, 4.62× | 7.80×, 6.60×, 5.56× | **Confirmed** (after 7c) |
+| V2 | p99 lag ≤ 100 ms at 10 000 updated rows/s | projection and index, sustained | 8.3 ms / 1.9 ms, sustained | not re-run | 6.6 ms / 4.6 ms, sustained | **Confirmed** |
+| V3 | Index ≥ 10× column at ≤ 1 % selectivity | every category ≤ 1 % | 20.5×, 37.6×, 150.7× (lookup) | 1.4×, 2.5×, 20.1× (lookup) | 8.2×, 12.2×, 55.4× (lookup); 51×, 89×, 214× (count) | **Falsified narrowly** (lookup at 0.97 %; count confirmed) |
+| V4 | Projection + index memory ≤ 2× row store | ≤ 2.0 | 1.091 | not re-run | 1.069 | **Confirmed** |
 
 The Phase 7b re-run ([spec](../specs/phase-7b-column-execution.md), commits a719b96, c3879d8)
-changed the column path and the shared grouping, nothing else; its figures are in
-[Phase 7b re-run](#phase-7b-re-run). The Phase 7 sections below are kept as measured.
+changed the column path and the shared grouping; the Phase 7c re-run
+([spec](../specs/phase-7c-columnar-delta-and-exact-index.md), commits 425f1f9, 02985a1,
+846e95f) made the delta columnar and index answers exact. Their figures are in
+[Phase 7b re-run](#phase-7b-re-run) and [Phase 7c re-run](#phase-7c-re-run). The Phase 7
+sections below are kept as measured.
 
 ## Correctness (exit criteria 1–3)
 
@@ -221,4 +224,71 @@ c3879d8 change hashing, equality and visibility of `Dict::extra`, not results): 
 commits, **6 806 observations checked, 0 divergences** (more than Phase 7's 4 210, as column
 and automatic-path queries are faster), forced column / index not covered 10.9 % / 12.5 %,
 automatic path fell back to the row store in 256 of 2 821 executions (9.1 %), peak RSS 3.4 GB.
+
+## Phase 7c re-run
+
+Same machine and methods, harness commit 846e95f, `release` profile. Changes: the delta store
+keeps values in typed columns (text as codes over the segment's dictionary); the index keeps
+a dirty set and answers clean candidates without the row store; index scans return a batch
+fetched from a covering projection; facet counts use cardinalities; the planner drops the
+`=` conjunct an exact index scan answered; segment insertion points try an interpolation
+probe first.
+
+### V1 (7c)
+
+| Delta | Delta rows | Row path | Column path | Speedup |
+| --- | --- | --- | --- | --- |
+| 0 % | 0 | 92.4 ms | 11.8 ms | 7.80× |
+| 1 % | 10 000 | 91.0 ms | 13.8 ms | 6.60× |
+| 5 % | 50 000 | 97.5 ms | 17.5 ms | **5.56×** |
+| 20 % (reported only) | 200 000 | 107.2 ms | 23.7 ms | 4.52× |
+
+Each changed row now costs about 115 ns ((17.5 − 11.8) ms / 50 000; 170 ns in 7b).
+Micro-measurements: 76.9 ms (values), 8.0 ms (typed). **Verdict: confirmed.**
+
+### V3 (7c)
+
+| Category | Selectivity | Lookup: index / column | Speedup | Count: index / column | Speedup |
+| --- | --- | --- | --- | --- | --- |
+| c0002 | 5.357 % | 4.29 / 10.41 ms | 2.4× | 0.36 / 5.11 ms | 14.2× |
+| c0013 | 0.972 % | 0.82 / 6.73 ms | **8.2×** | 0.081 / 4.13 ms | 51.2× |
+| c0025 | 0.504 % | 0.52 / 6.37 ms | 12.2× | 0.043 / 3.83 ms | 88.7× |
+| c0116 | 0.100 % | 0.10 / 5.74 ms | 55.4× | 0.018 / 3.78 ms | 214.1× |
+
+1 664 016 candidates, 0 rechecked (the table is quiescent and collected, so the dirty set is
+empty: the best case); all 48 lookups fetched from the projection. The count reads no column
+(the index answers its only conjunct). The lookup at 1 % spends most of its 0.82 ms
+fetching and materializing 9 700 result rows of three values, which the column path pays
+too.
+
+**Verdict: falsified narrowly** under the Phase 7 rule (lookup ≥ 10× at every category ≤ 1 %):
+8.2× at 0.97 %; confirmed at 0.5 % and 0.1 %, and for every count.
+
+Reported only, the ~1 % category after 5 % of rows were updated and pumped:
+
+| State | Index / column | Speedup | Rechecked / candidates |
+| --- | --- | --- | --- |
+| dirty set non-empty | 2.66 / 11.33 ms | 4.3× | 5 203 / 106 898 |
+| after GC (dirty set empty) | 3.13 / 12.41 ms | 4.0× | 0 / 106 898 |
+
+With 50 000 delta rows, the projection fetch looks up each result row in the delta's
+`BTreeMap`, and the column scan merges the delta; both slow down, the index more.
+
+### V2 and V4 (7c)
+
+| Run | Result |
+| --- | --- |
+| V2 pump only | 10 000 rows/s achieved; projection p99 6.6 ms, index p99 4.6 ms; sustained: **confirmed** |
+| V2 + compaction every 10 s (reported only) | p99 122–146 ms projection, 144–178 ms index over three runs (Phase 7: 94–150 ms over two); above 100 ms as before ([F4](phase-7-findings.md#f4-one-maintenance-round-serializes-representations)) |
+| V4 | row store 747 B/row, projection 48 B/row (65 before: segment dictionaries now shared), index 3.2 B/row; **1.069**: **confirmed** (the dirty set is empty here; it costs a `BTreeMap` entry and a bitmap bit per dirty row) |
+
+### C2 (7c)
+
+Commit 02985a1 (before the code review fixes, which add tests, explain and a merge
+optimization), `release-checked`, ten minutes: 1 167 221 commits, **7 560 observations, 0
+divergences**; index candidates 234 044 960, of which 3 561 193 (1.5 %) were dirty and
+rechecked; 2 prunes skipped; 1 181 dirty-set copies; `fetch_fallbacks` 0 (asserted). The
+harness queries the index through `index_lookup` and `facet_counts`, not `index_scan`, so the
+projection fetch under concurrency is covered by the stress test (≥ 50 projection fetches with
+compactions, asserted with `fetch_fallbacks == 0`), not by C2.
 

@@ -13,14 +13,18 @@ details live in the specs, ADRs and experiment documents it links.
   [phase-7-findings.md](experiments/phase-7-findings.md).
 - Correctness: one hour at 1M rows with 0 divergences (17 719 checked results); a 10-minute run
   adds the automatic path, 0 divergences; crash loop 20 / 20.
-- Value hypotheses (after the Phase 7b re-run): **V1 falsified narrowly** (column path 7.6× /
-  6.4× / 4.6× the row path at 0 / 1 / 5 % delta; the row-shaped delta store, F9), **V2
-  confirmed** (p99 lag 8.3 ms at 10 000 rows/s; 99 ms with compaction), **V3 falsified**
-  (index 1.4× / 2.5× the now-fast column scan at 1 % / 0.5 %, 20× at 0.1 %; the index path
-  materializes rows, F2), **V4 confirmed** (1.09× memory). In Phase 7, before the column path
-  was fixed, V1 was 0.61–0.67× and V3 looked confirmed (20–150×).
-- [Phase 7b](specs/phase-7b-column-execution.md), added at the review's request: the column
-  path executes on encoded segments; 10-minute correctness re-run with 0 divergences.
+- Value hypotheses (after the Phase 7c re-run): **V1 confirmed** (column path 7.8× / 6.6× /
+  5.6× the row path at 0 / 1 / 5 % delta), **V2 confirmed** (p99 lag 6.6 / 4.6 ms at 10 000
+  rows/s; 122–146 ms with compaction, reported only), **V3 falsified narrowly** (lookup 8.2×
+  at 0.97 %, 12× at 0.5 %, 55× at 0.1 %; counts 51–214×), **V4 confirmed** (1.07× memory).
+  History: Phase 7 had V1 at 0.61–0.67× and V3 apparently confirmed against a slow column
+  path; Phase 7b fixed the column path (V1 4.6× at 5 %, V3 1.4×); Phase 7c made the delta
+  columnar and index answers exact.
+- [Phase 7b](specs/phase-7b-column-execution.md) and
+  [Phase 7c](specs/phase-7c-columnar-delta-and-exact-index.md), added at the review's request:
+  the column path executes on encoded segments; the delta store is columnar; the index keeps
+  a dirty set and answers clean candidates without the row store (ADR 0008 amended).
+  10-minute correctness re-runs with 0 divergences after each.
 
 ## Phases
 
@@ -35,6 +39,7 @@ details live in the specs, ADRs and experiment documents it links.
 | [6 Query core](specs/phase-6-query-core.md) | 1 round (15) | 7 | Logical query, rule-based planner, typed kernels, differential test |
 | [7 Experiment](specs/phase-7-experiment.md) | 1 round (17) | 14 | 1M-row workload, shadow oracle, crash loop, V1–V4 |
 | [7b Column execution](specs/phase-7b-column-execution.md) | 1 round (14) | 9 | Typed block decode, `Dict` batches, one-pass merge; V1 12 → 7.6×, V3 flips |
+| [7c Columnar delta, exact index](specs/phase-7c-columnar-delta-and-exact-index.md) | 1 round (7, one high) | 9 | Typed delta, dirty set, index scans from projections; V1 confirmed, V3 8.2× at 1 % |
 
 ## Decisions taken by agent judgment
 
@@ -70,11 +75,11 @@ limitation, a torn frame embedding a valid frame).
 
 ## Open risks and questions for the review
 
-1. **V1, V3 and the hybrid bet.** With F1 fixed, both secondary representations miss their
-   threshold for one identifiable reason each: the row-shaped delta store (F9; V1 4.6× at 5 %
-   delta) and row materialization in the index path (F2; V3 1.4× at 1 %). Should P1 make the
-   delta columnar and the index answer without the row store, and re-run V1/V3, before
-   investing further in the hybrid design?
+1. **The hybrid bet.** After Phases 7b and 7c, V1 holds (5.6× at 5 % delta) and V3 misses
+   only for 1 % lookups (8.2×; result materialization is the floor both paths share). Is
+   8.2× at 1 % acceptable for the bet, or should V3's threshold be revisited for lookups that
+   return thousands of rows? Remaining costs: delta `BTreeMap` lookups (V3 with a large delta:
+   4×) and compaction lag (F4).
 2. **Commit tail latency** (F3): p95 155 ms for single-row writes at 1 000 commits/s, from
    engine-wide locks held for table-sized work (GC walk, index recheck, checkpoint); not
    attributed per lock yet.
@@ -86,5 +91,6 @@ limitation, a torn frame embedding a valid frame).
 6. **RFC 0001 not drafted**: the next document to write, from the Phase 7 findings and the ADRs.
 7. **Review depth**: Phases 2–7 had agent reviews only; the human review should sample the
    riskiest code — snapshot coverage and delta merge (`nexdb-txn/src/projection.rs`,
-   `nexdb-column/src/delta.rs`), the index prune (`nexdb-txn/src/index.rs`) and recovery
+   `nexdb-column/src/delta.rs`), the index prune and dirty set (`nexdb-txn/src/index.rs`; the
+   Phase 7c spec review found a real exactness bug in the first design) and recovery
    (`nexdb-log`).
