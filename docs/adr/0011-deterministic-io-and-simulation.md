@@ -47,7 +47,8 @@ reproducible.
 
 ## Consequences
 
-- Engine code must not call `std::fs` or spawn threads directly. Reviews check this, and a
+- Engine code must not call `std::fs` or spawn threads directly; the only exception is the
+  `ThreadExecutor` in `nexdb-txn` (amended 2026-11-01 with the Phase 4 spec). Reviews check this, and a
   clippy `disallowed_methods` lint enforces it.
 - Engine code that blocks (locks, waiting on a queue) must be usable from the deterministic
   executor. The Phase 2 spec defines how blocking maps onto it.
