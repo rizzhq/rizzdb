@@ -2,7 +2,8 @@
 
 use std::sync::{Arc, Mutex};
 
-/// A protocol step, recorded at step boundaries so a test can tell which step a halt interrupted.
+/// A protocol step, recorded when the step starts and kept until the next step starts, so a test
+/// that checks for a halt after each call can tell which step the halt interrupted.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Phase {
     /// No operation in progress.

@@ -226,7 +226,6 @@ impl Checkpointer {
             return Err(e);
         }
         self.current = Some(manifest);
-        mark(self.probe.as_ref(), Phase::Idle);
         Ok(true)
     }
 
@@ -237,7 +236,6 @@ impl Checkpointer {
         let Some(current) = &self.current else { return };
         mark(self.probe.as_ref(), Phase::CheckpointCleanup);
         let _ = self.try_cleanup(current);
-        mark(self.probe.as_ref(), Phase::Idle);
     }
 
     fn try_cleanup(&self, current: &Manifest) -> Result<()> {

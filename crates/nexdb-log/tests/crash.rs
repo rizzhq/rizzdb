@@ -1,0 +1,411 @@
+//! Crash-recovery harness (Phase 1 spec, exit criteria 1–4).
+//!
+//! Records come from Phase 0 model histories. Each seed runs 2–3 cycles of "open or create,
+//! commit and checkpoint until a random halt, crash", then checks that recovery lands on a
+//! model state between the last acknowledged and the last written commit.
+
+// Helpers outside #[test] functions are not covered by allow-unwrap-in-tests.
+#![allow(clippy::unwrap_used)]
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use nexdb_core::{
+    CatalogVersion, ColumnDef, ColumnId, DataType, Error, Row, RowId, TableDef, TableId, Timestamp,
+    TxnId,
+};
+use nexdb_log::{
+    CatalogChange, CatalogRecord, CommitRecord, Durable, DurableConfig, MutationOp, Phase,
+    PhaseProbe, Record, RowMutation, SimVfs,
+};
+use nexdb_model::history::{HistoryConfig, Op, OpResult, execute, generate, items_table};
+use nexdb_model::{Model, seed};
+use rand::{Rng, SeedableRng};
+use rand_chacha::ChaCha8Rng;
+
+const SEEDS: usize = 5_000;
+const ITEMS: TableId = TableId::ZERO;
+const EXTRA: TableId = TableId::new(1);
+
+/// A history turned into durable records, with the model as the oracle.
+struct Workload {
+    model: Model,
+    /// `records[i]` has `commit_ts == i + 1`.
+    records: Vec<Record>,
+    /// Durable timestamp of the `extra` table's creation, if any.
+    extra_at: Option<u64>,
+}
+
+impl Workload {
+    fn new(seed: u64, rng: &mut ChaCha8Rng) -> Self {
+        let ops = generate(seed, &HistoryConfig::default());
+        let mut model = Model::new();
+        let results = execute(&mut model, &ops);
+        let commits: Vec<(u64, u32)> = ops
+            .iter()
+            .zip(&results)
+            .filter_map(|(op, r)| match (op, r) {
+                (Op::Commit { txn }, OpResult::Committed(Some(ts))) => Some((ts.get(), *txn)),
+                _ => None,
+            })
+            .collect();
+        let last_model_ts = model.visible_ts().get();
+        let extra_at = rng
+            .random_bool(0.5)
+            .then(|| rng.random_range(2..=last_model_ts + 1));
+        let mut w = Workload {
+            model,
+            records: Vec::new(),
+            extra_at,
+        };
+        let items = items_table();
+        w.records.push(Record::Catalog(CatalogRecord {
+            commit_ts: Timestamp::new(1),
+            catalog_version: CatalogVersion::new(1),
+            change: CatalogChange::CreateTable(TableDef {
+                id: ITEMS,
+                name: items.name,
+                columns: items.columns,
+                primary_key: items.primary_key,
+            }),
+        }));
+        for (m, txn) in commits {
+            let d = w.durable_ts(m);
+            if w.extra_at == Some(d - 1) {
+                w.push_extra();
+            }
+            let mutations = w
+                .model
+                .writes_at(Timestamp::new(m))
+                .into_iter()
+                .map(|(table, row_id, row)| RowMutation {
+                    table,
+                    row_id,
+                    op: row.map_or(MutationOp::Delete, MutationOp::Put),
+                })
+                .collect();
+            let catalog_version = CatalogVersion::new(if w.extra_at.is_some_and(|j| d > j) {
+                2
+            } else {
+                1
+            });
+            w.records.push(Record::Commit(CommitRecord {
+                commit_ts: Timestamp::new(d),
+                txn_id: TxnId::new(u64::from(txn) + 1),
+                catalog_version,
+                mutations,
+            }));
+        }
+        if w.extra_at == Some(w.records.len() as u64 + 1) {
+            w.push_extra();
+        }
+        assert!(w.extra_at.is_none_or(|j| j <= w.records.len() as u64));
+        w
+    }
+
+    fn push_extra(&mut self) {
+        let ts = self.records.len() as u64 + 1;
+        assert_eq!(Some(ts), self.extra_at);
+        self.records.push(Record::Catalog(CatalogRecord {
+            commit_ts: Timestamp::new(ts),
+            catalog_version: CatalogVersion::new(2),
+            change: CatalogChange::CreateTable(TableDef {
+                id: EXTRA,
+                name: "extra".to_owned(),
+                columns: vec![ColumnDef {
+                    name: "id".to_owned(),
+                    data_type: DataType::Int64,
+                    nullable: false,
+                }],
+                primary_key: ColumnId::ZERO,
+            }),
+        }));
+    }
+
+    /// Durable timestamp of model timestamp `m`.
+    fn durable_ts(&self, m: u64) -> u64 {
+        m + u64::from(self.extra_at.is_some_and(|j| m >= j))
+    }
+
+    /// Model timestamp whose state durable timestamp `d` must equal.
+    fn model_ts(&self, d: u64) -> u64 {
+        d - u64::from(self.extra_at.is_some_and(|j| d >= j))
+    }
+
+    /// Checks the recovered state at `k`.
+    fn check(&self, db: &Durable) {
+        let state = db.state();
+        let k = state.visible_ts.get();
+        let tables = u64::from(k >= 1) + u64::from(self.extra_at.is_some_and(|j| k >= j));
+        assert_eq!(
+            state.catalog_version,
+            CatalogVersion::new(tables),
+            "catalog at {k}"
+        );
+        assert_eq!(state.tables.len() as u64, tables);
+        if k == 0 {
+            return;
+        }
+        let items = &state.tables[&ITEMS];
+        assert_eq!(items.created_at, Timestamp::new(1));
+        let expected: Vec<(RowId, (Timestamp, Row))> = self
+            .model
+            .versions_at(ITEMS, Timestamp::new(self.model_ts(k)))
+            .unwrap()
+            .into_iter()
+            .map(|(id, m, row)| (id, (Timestamp::new(self.durable_ts(m.get())), row)))
+            .collect();
+        let actual: Vec<_> = items.rows.iter().map(|(id, v)| (*id, v.clone())).collect();
+        assert_eq!(actual, expected, "items rows at {k}");
+        if let Some(extra) = state.tables.get(&EXTRA) {
+            assert_eq!(Some(extra.created_at.get()), self.extra_at);
+            assert!(extra.rows.is_empty());
+        }
+        // High-water marks exceed every id in a durable record.
+        for record in &self.records[..k as usize] {
+            if let Record::Commit(c) = record {
+                assert!(state.next_txn_id > c.txn_id, "next_txn_id at {k}");
+                for m in &c.mutations {
+                    assert!(
+                        state.tables[&m.table].next_sequence > m.row_id.sequence,
+                        "next_sequence at {k}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn config(segment_size: u64, probe: Option<PhaseProbe>) -> DurableConfig {
+    DurableConfig {
+        segment_size,
+        phase_probe: probe,
+    }
+}
+
+/// Opens a crashed directory, or re-creates it if bootstrap never completed.
+fn reopen(vfs: &SimVfs, segment_size: u64, created: bool) -> Durable {
+    match Durable::open(Arc::new(vfs.clone()), config(segment_size, None)) {
+        Ok(db) => db,
+        Err(Error::NotADatabase) if !created => {
+            Durable::create(Arc::new(vfs.clone()), config(segment_size, None)).unwrap()
+        }
+        Err(e) => panic!("recovery failed: {e:?}"),
+    }
+}
+
+fn run_seed(seed: u64, coverage: &mut BTreeMap<Phase, u64>) {
+    let mut rng = ChaCha8Rng::seed_from_u64(seed);
+    let w = Workload::new(seed, &mut rng);
+    let segment_size = if rng.random_bool(0.5) { 1024 } else { 4096 };
+    let mut vfs = SimVfs::new(rng.random());
+    let mut created = false;
+    // Every acknowledged commit must survive; nothing beyond the last written one may appear.
+    let (mut acked, mut written) = (0usize, 0usize);
+    let mut next = 0usize; // index of the next record to commit
+    let verify = |db: &Durable, acked: usize, written: usize| -> usize {
+        let k = db.state().visible_ts.get() as usize;
+        assert!(
+            acked <= k && k <= written,
+            "recovered {k}, acknowledged {acked}, written {written}"
+        );
+        w.check(db);
+        k
+    };
+    for _cycle in 0..rng.random_range(2..=4) {
+        let probe = PhaseProbe::default();
+        let budget = 60 + 40 * (w.records.len() - next) as u64;
+        vfs.halt_after(rng.random_range(0..budget));
+        let mut halted_in: Option<Phase> = None;
+        let mut note_halt = |vfs: &SimVfs| {
+            if vfs.halted() && halted_in.is_none() {
+                halted_in = Some(probe.get());
+            }
+        };
+        // Open directly on the crashed directory, so halts also hit recovery steps 4 and 5.
+        let opened = if created {
+            Durable::open(
+                Arc::new(vfs.clone()),
+                config(segment_size, Some(probe.clone())),
+            )
+        } else {
+            Durable::create(
+                Arc::new(vfs.clone()),
+                config(segment_size, Some(probe.clone())),
+            )
+        };
+        note_halt(&vfs);
+        if let Ok(mut db) = opened {
+            // A completed open or create re-persisted everything it recovered.
+            let k = if created {
+                verify(&db, acked, written)
+            } else {
+                0
+            };
+            created = true;
+            (acked, written, next) = (k, k, k);
+            let mut until_checkpoint = rng.random_range(1..=10);
+            while next < w.records.len() {
+                written = written.max(next + 1);
+                let committed = db.commit(w.records[next].clone());
+                note_halt(&vfs);
+                if committed.is_err() {
+                    break;
+                }
+                next += 1;
+                acked = next;
+                until_checkpoint -= 1;
+                if until_checkpoint == 0 {
+                    until_checkpoint = rng.random_range(1..=10);
+                    let checkpointed = db.checkpoint();
+                    note_halt(&vfs);
+                    if checkpointed.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(phase) = halted_in {
+            *coverage.entry(phase).or_default() += 1;
+        }
+        vfs = vfs.crash(rng.random());
+        if !created {
+            // Bootstrap never completed: the directory is not a database or an empty one.
+            match Durable::open(Arc::new(vfs.clone()), config(segment_size, None)) {
+                Err(Error::NotADatabase) => {}
+                Ok(db) => {
+                    assert_eq!(db.state().visible_ts, Timestamp::ZERO);
+                    created = true;
+                }
+                Err(e) => panic!("after interrupted create: {e:?}"),
+            }
+        }
+    }
+    let db = reopen(&vfs, segment_size, created);
+    let k = verify(&db, acked, written);
+    // Idempotent recovery: opening again changes nothing.
+    let files = vfs_files(&vfs);
+    drop(db);
+    let again = Durable::open(Arc::new(vfs.clone()), config(segment_size, None)).unwrap();
+    assert_eq!(again.state().visible_ts.get() as usize, k);
+    assert_eq!(vfs_files(&vfs), files, "second open changed files");
+}
+
+fn vfs_files(vfs: &SimVfs) -> Vec<(String, Vec<u8>)> {
+    use nexdb_log::Vfs;
+    vfs.list()
+        .unwrap()
+        .into_iter()
+        .map(|n| (n.clone(), vfs.open(&n).unwrap().read_all().unwrap()))
+        .collect()
+}
+
+#[test]
+fn crash_recovery_matches_model() {
+    let mut coverage = BTreeMap::new();
+    seed::for_each_seed(SEEDS, |s| run_seed(s, &mut coverage));
+    eprintln!("halt coverage: {coverage:#?}");
+    if seed::env_seed().is_some() {
+        return;
+    }
+    // About 25 % of the counts observed on 2026-11-01 (see the spec's Implementation notes).
+    let minimums = [
+        (Phase::Create, 9),
+        (Phase::Append, 67),
+        (Phase::Rollover, 4),
+        (Phase::CheckpointWrite, 33),
+        (Phase::ManifestWrite, 29),
+        (Phase::CheckpointCleanup, 36),
+        (Phase::RecoveryRepersist, 450),
+        (Phase::RecoveryCleanup, 138),
+    ];
+    for (phase, minimum) in minimums {
+        let actual = coverage.get(&phase).copied().unwrap_or(0);
+        assert!(
+            actual >= minimum,
+            "coverage: {phase:?} = {actual}, expected at least {minimum}"
+        );
+    }
+}
+
+/// Exit criterion 2: one injected write or sync failure, a restart without a crash, more
+/// commits, then a crash.
+fn run_fault_seed(seed: u64) {
+    let mut rng = ChaCha8Rng::seed_from_u64(seed);
+    let w = Workload::new(seed, &mut rng);
+    let vfs = SimVfs::new(rng.random());
+    let mut db = Durable::create(Arc::new(vfs.clone()), config(1024, None)).unwrap();
+    let fault_at = rng.random_range(0..w.records.len());
+    let fault_in_checkpoint = rng.random_bool(0.3);
+    let mut next = 0;
+    while next < fault_at {
+        db.commit(w.records[next].clone()).unwrap();
+        next += 1;
+    }
+    match rng.random_range(0..3) {
+        0 => vfs.fail_writes(1.0),
+        1 => vfs.fail_syncs(1.0),
+        _ => vfs.fail_syncs_matching("MANIFEST-"),
+    }
+    let (acked, written) = if fault_in_checkpoint {
+        let result = db.checkpoint();
+        vfs.clear_faults();
+        if fault_at == 0 {
+            assert_eq!(result, Ok(()), "nothing to checkpoint: no-op");
+        } else {
+            assert!(matches!(result, Err(Error::Io { .. })), "{result:?}");
+        }
+        // The database stays usable after a failed checkpoint.
+        if next < w.records.len() {
+            db.commit(w.records[next].clone()).unwrap();
+            next += 1;
+        }
+        (next, next)
+    } else {
+        let result = db.commit(w.records[next].clone());
+        vfs.clear_faults();
+        if result.is_ok() {
+            // Only the manifest-sync fault was armed; commits do not sync manifests.
+            next += 1;
+            (next, next)
+        } else {
+            assert_eq!(result, Err(Error::CommitOutcomeUnknown));
+            assert_eq!(db.commit(w.records[next].clone()), Err(Error::Poisoned));
+            assert_eq!(db.checkpoint(), Err(Error::Poisoned));
+            (next, next + 1)
+        }
+    };
+    drop(db);
+    // Restart without an OS crash: readable but lost bytes may be replayed and re-persisted.
+    let mut db = Durable::open(Arc::new(vfs.clone()), config(1024, None)).unwrap();
+    let k = db.state().visible_ts.get() as usize;
+    assert!(
+        acked <= k && k <= written,
+        "restart at {k}, acknowledged {acked}, written {written}"
+    );
+    w.check(&db);
+    let mut next = k;
+    for _ in 0..rng.random_range(1..=5) {
+        if next == w.records.len() {
+            break;
+        }
+        db.commit(w.records[next].clone()).unwrap();
+        next += 1;
+    }
+    drop(db);
+    for crash_seed in 0..3 {
+        let after = vfs.crash(rng.random::<u64>() ^ crash_seed);
+        let db = Durable::open(Arc::new(after), config(1024, None)).unwrap();
+        assert_eq!(
+            db.state().visible_ts.get() as usize,
+            next,
+            "commits acknowledged after the restart survive"
+        );
+        w.check(&db);
+    }
+}
+
+#[test]
+fn injected_failures_then_restart_and_crash() {
+    seed::for_each_seed(1_000, run_fault_seed);
+}
