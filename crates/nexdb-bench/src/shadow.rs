@@ -282,4 +282,45 @@ mod tests {
         }];
         assert!(verify(commits, wrong).is_err());
     }
+
+    #[test]
+    fn advance_is_incremental_and_rejects_late_arrivals() {
+        let a: Arc<str> = Arc::from("a");
+        let put = |key, v| (key, Some((a.clone(), Some(v))));
+        let facet = |ts, count| Observation::Facet {
+            ts: Timestamp::new(ts),
+            category: a.clone(),
+            count,
+        };
+        let mut s = Shadow::default();
+        // Arrival out of order; a commit and an observation at the same ts: the commit first.
+        s.observe(facet(2, 2));
+        s.commit(Commit {
+            ts: Timestamp::new(2),
+            changes: vec![put(2, 1)],
+        });
+        s.commit(Commit {
+            ts: Timestamp::new(1),
+            changes: vec![put(1, 1)],
+        });
+        s.commit(Commit {
+            ts: Timestamp::new(3),
+            changes: vec![(1, None)],
+        });
+        s.advance(Timestamp::new(2)).expect("consistent");
+        assert_eq!((s.checked(), s.pending()), (1, 1), "ts 3 stays queued");
+        s.observe(facet(3, 1));
+        s.advance(Timestamp::new(3)).expect("consistent");
+        assert_eq!((s.checked(), s.pending()), (2, 0));
+        // Anything at or below an advanced watermark is a protocol violation, not skipped.
+        s.observe(facet(2, 2));
+        assert!(s.advance(Timestamp::new(4)).is_err());
+        let mut s = Shadow::default();
+        s.advance(Timestamp::new(5)).expect("empty");
+        s.commit(Commit {
+            ts: Timestamp::new(5),
+            changes: vec![put(1, 1)],
+        });
+        assert!(s.advance(Timestamp::new(6)).is_err(), "late commit");
+    }
 }

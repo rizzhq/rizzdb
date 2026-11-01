@@ -111,7 +111,7 @@ fn main() {
         );
     }
     #[allow(clippy::cast_possible_wrap)]
-    let heap = |vfs: &SimVfs| live() - base - vfs.resident_bytes() as i128;
+    let heap = |vfs: &SimVfs| live() - base - vfs.heap_bytes() as i128;
     let row_store = heap(&vfs);
     let wait = Duration::from_secs(600);
     engine
@@ -159,7 +159,11 @@ fn main() {
         with_index - with_projection,
         per_row(with_index - with_projection)
     );
-    println!("  simulated file system: {} B", vfs.resident_bytes());
+    println!(
+        "  simulated file system: {} B ({} B heap incl. slack, subtracted)",
+        vfs.resident_bytes(),
+        vfs.heap_bytes()
+    );
     #[allow(clippy::cast_precision_loss)]
     let ratio = with_index as f64 / row_store as f64;
     println!(

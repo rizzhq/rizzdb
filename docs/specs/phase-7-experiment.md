@@ -183,8 +183,8 @@ Clarifications made during implementation (added by implementation commits).
   and the writers' 20 % inserts against 10 % deletes grew the table by about 1 100 rows/s.
   Fixes: a streaming oracle that processes everything below a watermark (minimum of
   `visible_ts`, the history pin and per-thread markers published under a gate), and 15 %
-  inserts / 15 % deletes / 70 % updates (deviation from the 20 / 10 / 70 in "Workload
-  driver"). A 10-minute run before the gate fix found a watermark race (a historical read below
+  inserts / 15 % deletes / 70 % updates (the spec left the mix open; the first attempt used
+  20 / 10 / 70). A 10-minute run before the gate fix found a watermark race (a historical read below
   an advanced watermark), reported as "arrived below the watermark", not a divergence.
 - Item 1: the one-hour correctness run (2026-11-01, `release-checked`, 1M rows, 2 000
   commits/s) ran 3 602 s: 6 774 552 commits, 25 199 444 rows written, 17 719 observations (3 520
@@ -193,6 +193,27 @@ Clarifications made during implementation (added by implementation commits).
   diagnostic with the counting allocator (`nexdb-memory --workload 600`) showed live heap flat
   at 1.2–1.8 GB (oscillating with the compaction cycle) and `SimVfs` flat at about 155 MiB, so
   the RSS growth is allocator retention (glibc arenas under many threads), not an engine leak.
+- Item 3, code review fixes and method decisions (2026-11-01):
+  - The one-hour run checked row and forced paths only; the unforced (automatic) path the
+    "Runs" table asks for was added after it (compared with the row path; fallbacks counted),
+    and a 10-minute 1M-row run with it is recorded in the results.
+  - V2 "lag does not grow" is decided by a least-squares fit of lag against time: growth over
+    the window ≤ 10 ms for projection and index. Each V2 window starts after the previous
+    window's backlog drained (coverage at `visible_ts`, then 1 s idle).
+  - Latency run: forced-path refusals (`NotCovered`) are counted per operation and reported
+    beside the latencies, which cover answered executions only. The row-store version count
+    walks the store under its read lock, so it is sampled once a second (not every 100 ms) and
+    its lock hold time is reported. A checkpoint runs every 10 s so the WAL + checkpoint write
+    amplification is a steady-state figure; it includes `MANIFEST-*` bytes. The index readers
+    use facet counts (`COUNT(*) WHERE category = c` on the index path) rather than lookups
+    returning rows. Compaction duration is reported as the mean build duration; index
+    rebuild duration comes from `recovery-1m`.
+  - V4 subtracts the `SimVfs` buffers' heap capacity (growth slack included), not their length;
+    the V4 run checkpoints after the load so the loaded WAL is not counted. `recovery-1m`
+    reports durable bytes.
+  - The V1 micro-measurement still materializes a `Value` per cell: `nexdb-column` exposes
+    values only (no dictionary codes or typed blocks), so it is a lower bound for the current
+    API, not for the representation.
 - Item 2: the crash loop's "model" is the key → content map the shadow oracle uses (the full
   MVCC model adds nothing for a single driver). 20 iterations at 20 000 rows (release, seed 1):
   18 recoveries at `A`, 2 at `A + 1`, 10 321 acknowledged commits, 32 checkpoints before halts,
