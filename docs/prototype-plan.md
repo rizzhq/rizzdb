@@ -216,8 +216,7 @@ visible to a pinned snapshot.
 
 - Formalize `RowRepresentation`: `get(row_id, snapshot)`, ordered `scan(range, snapshot)`,
   `apply(CommitRecord)`.
-- Primary-key → `RowId` map (unique, versioned like any other data) to support `id`
-  lookups and uniqueness checks at commit.
+- (The primary-key → `RowId` index moved to Phase 2, where SI key conflicts need it.)
 
 *Exit:* point lookups and ordered range scans match the model for arbitrary historical snapshots
 above the GC horizon; PK rules of ADR 0005 hold (`DuplicateKey` for a visible key,

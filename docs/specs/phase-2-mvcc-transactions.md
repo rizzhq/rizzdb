@@ -1,6 +1,6 @@
 # Phase 2 — MVCC transactions (M2)
 
-- **Status:** Draft
+- **Status:** Approved (2026-11-01, by agent judgment; decisions delegated by the user)
 - **Plan section:** [`docs/prototype-plan.md` → Phase 2](../prototype-plan.md#phase-2--m2-mvcc-transactions-2-weeks)
 - **ADRs accepted with this spec:** 0003 (single commit sequencer, publication, commit stream —
   the commit stream part is implemented in Phase 4), 0006 (snapshot registry and GC horizon).
@@ -31,7 +31,7 @@ Exit criteria:
    rows whose latest version is a tombstone.
 5. **Durability carried over.** After a simulated crash, the engine recovers to the model state
    at some `k` in `[last_acknowledged, last_written]` (engine-level variant of the Phase 1
-   harness, at least 1 000 seeds); a commit after `CommitOutcomeUnknown` returns `Poisoned` while
+   harness, at least 300 seeds); a commit after `CommitOutcomeUnknown` returns `Poisoned` while
    reads keep working.
 6. `loom` tests of the snapshot registry and publication protocol pass.
 
@@ -46,9 +46,14 @@ commit section, `SnapshotRegistry`, `SnapshotPin`, historical reads, GC; integra
 and ordered range scans (Phase 3); background or automatic GC and checkpointing (explicit
 calls only); group commit; pin expiry; serializable isolation.
 
-**Plan change (Q2):** the primary-key index moves from Phase 3 to this phase, because SI key
-conflicts (ADR 0005) and `get_by_pk` need it. Phase 3 keeps the `RowRepresentation` trait and
-ordered range scans.
+**Plan changes:**
+- The primary-key index moves from Phase 3 to this phase (Q2), because SI key conflicts
+  (ADR 0005) and `get_by_pk` need it. Phase 3 keeps the `RowRepresentation` trait and ordered
+  range scans.
+- The `Executor` trait is deferred to Phase 4 (Q4). In Phase 2 a generated history *is* the
+  deterministic schedule, at operation granularity: run single-threaded, no operation blocks,
+  because every lock is uncontended, so no mapping of blocking onto an executor is needed yet.
+  The real-thread stress test is the non-deterministic test ADR 0011 allows.
 
 ## References studied
 
@@ -89,13 +94,14 @@ SnapshotTooOld { requested: Timestamp, horizon: Timestamp },   // pin_at below t
 ```rust
 pub struct Engine {
     commit: Mutex<CommitSection>,          // the single commit section (ADR 0003)
+    poisoned: AtomicBool,                  // set by the commit section; checked by every write path
     visible_ts: AtomicU64,                 // published prefix; Release on store, Acquire on load
-    store: RwLock<VersionStore>,
-    catalog: RwLock<CatalogHistory>,
-    registry: SnapshotRegistry,
+    store: RwLock<VersionStore>,           // version chains, key index, catalog history, sequences
+    registry: Arc<SnapshotRegistry>,
     next_txn_id: AtomicU64,
-    sequences: RwLock<BTreeMap<TableId, AtomicU64>>,   // next RowId sequence per table
 }
+
+pub struct EngineConfig { pub durable: DurableConfig }
 
 struct CommitSection {
     durable: Durable,                      // WAL, DurableState, checkpoints (Phase 1)
@@ -111,9 +117,11 @@ memory cost (latest rows held twice) is accepted for P0.
 
 ```rust
 struct VersionStore {
+    catalog: CatalogHistory,
     tables: BTreeMap<TableId, TableVersions>,
 }
 struct TableVersions {
+    next_sequence: AtomicU64,                      // next RowId sequence (fetch_add under a read lock)
     rows: BTreeMap<RowId, Vec<Version>>,           // strictly ascending commit_ts
     keys: BTreeMap<Value, BTreeSet<RowId>>,        // every row that ever held the key and is not yet reclaimed
 }
@@ -128,12 +136,38 @@ struct Version { commit_ts: Timestamp, row: Option<Row> }   // None = tombstone
 - **Apply** (commit step 4) appends one version per mutation with the commit's timestamp and
   inserts new rows into `keys`.
 
+### Locks
+
+There are three locks: the `commit` mutex, the `store` RwLock and the registry mutex.
+
+- **Order:** `commit` → `store`. The registry mutex is a leaf: it is never held while another
+  lock is taken, and no other lock is held while it is taken (pinning happens before any store
+  access).
+- Each public `Txn` or `Engine` operation takes the `store` lock **at most once**; internal
+  helpers take `&VersionStore` and never lock again (std's RwLock blocks new readers while a
+  writer waits, so a recursive read could deadlock against a waiting commit).
+- Store lock poisoning (a panic while a writer held it) is ignored with
+  `unwrap_or_else(PoisonError::into_inner)`: a panic can only happen in an apply whose versions
+  have `commit_ts > visible_ts`, which is never published, so readers cannot see them.
+
 ### Catalog history
 
 The engine keeps the catalog as an append-only list of `(commit_ts, CatalogVersion, TableDef)`,
-like the model. `Snapshot.catalog_version` is the version current at `read_ts`; every table
-lookup goes through the snapshot's catalog (`UnknownTable` / `UnknownTableName` otherwise).
-`create_table` goes through the commit section as a `CatalogRecord`.
+like the model, inside the version store. `Snapshot.catalog_version` is the version current at
+`read_ts`; every table lookup goes through the snapshot's catalog (`UnknownTable` /
+`UnknownTableName` otherwise).
+
+`create_table`, under the commit lock:
+1. If poisoned: `Poisoned`. `TableDef::validate` → `InvalidSchema`; a name already in the latest
+   catalog → `TableExists`. Neither consumes a timestamp (the model's order: validate first).
+2. `TableId` = number of tables; `commit_ts = visible_ts + 1`; build the `CatalogRecord` and call
+   `durable.commit`.
+3. Under the store write lock: append the catalog entry and add the table's `TableVersions`
+   (sequence 0).
+4. Publish `visible_ts`.
+
+Recovery maps catalog version `i + 1` to table `i`; that holds while `create_table` is the only
+DDL and must be revisited when index DDL arrives (Phase 4–5).
 
 ### Snapshot registry (ADR 0006)
 
@@ -192,7 +226,9 @@ drop. Dropping an uncommitted `Txn` aborts it.
   overlaid `scan`, and `get`/`get_by_pk` defined through the overlay. Failed writes have no
   effect; writes never return `WriteConflict`.
 - **RowId allocation:** at insert time, `fetch_add` on the table's sequence counter, outside the
-  commit section (ADR 0004). Recovered from `DurableState.next_sequence`.
+  commit section (ADR 0004), **after** the table lookup, `check_row` and the `DuplicateKey`
+  check passed (the model's error order; otherwise differential `RowId`s diverge). Recovered
+  from `DurableState.next_sequence`.
 - **TxnId:** allocated at `begin` from `next_txn_id`, recovered from `DurableState`.
 
 ### Commit section (ADR 0003)
@@ -200,25 +236,28 @@ drop. Dropping an uncommitted `Txn` aborts it.
 `Txn::commit`:
 
 1. Empty net write set → release the pin, return `Ok(None)`. No lock taken, no timestamp.
-2. Lock `commit`. If `poisoned`: `Poisoned`.
+2. Lock `commit` (a std-poisoned mutex counts as poisoned). If poisoned: `Poisoned`.
 3. **Validate** under a read lock of the store, exactly as the model's steps 2–3: row conflicts
    in `(TableId, RowId)` order, then key conflicts in `(TableId, key)` order, using
    `keys[k]` to find every row that held the key.
-4. Build the `CommitRecord` (`commit_ts = visible_ts + 1`, the txn's `TxnId`, the catalog
-   version current at `commit_ts`, mutations sorted, full after-images) and call
-   `durable.commit(record)`. On `CommitOutcomeUnknown` set `poisoned` and return it. A
-   `InvalidRecord` here is an engine bug: it panics (the drop guard poisons).
+4. Build the `CommitRecord` (`commit_ts = durable.state().visible_ts + 1`, asserted equal to the
+   engine's `visible_ts + 1`; the txn's `TxnId`; the catalog version current at `commit_ts`;
+   mutations sorted, full after-images) and call `durable.commit(record)`.
+   - `CommitOutcomeUnknown`: set `poisoned`, return it.
+   - `TransactionTooLarge`: return it as is; not poisoned, no timestamp consumed, nothing applied.
+   - `InvalidRecord`: an engine bug (validation in step 3 makes it impossible); panic.
 5. **Apply** to the store under its write lock.
 6. **Publish:** `visible_ts.store(commit_ts, Release)`.
 7. Unlock, release the pin, return `Ok(Some(commit_ts))`.
 
-A drop guard sets `poisoned` if a panic unwinds between steps 4 and 6. `create_table` uses the
-same section with a `CatalogRecord`. Reads, `begin`, `read_at` and `gc` keep working when
-poisoned; `checkpoint` returns `Poisoned` (Phase 1).
+A panic between steps 4 and 6 std-poisons the commit mutex, which counts as poisoned. Reads,
+`begin`, `read_at` and `gc` keep working when poisoned; `Engine::checkpoint` checks the engine's
+poisoned state itself and returns `Poisoned`.
 
 For the stress test, `commit` can report its **decision point**: the `visible_ts` it validated
-against (`decided_at`), for successes and failures. This is test instrumentation exposed as
-`Txn::commit_traced(self) -> (Result<Option<Timestamp>>, Timestamp)`.
+against (`decided_at`). This is test instrumentation exposed as
+`Txn::commit_traced(self) -> (Result<Option<Timestamp>>, Option<Timestamp>)`; `decided_at` is
+`None` for read-only commits and for `Poisoned` (no validation happened).
 
 ### Garbage collection (ADR 0006)
 
@@ -247,8 +286,9 @@ history before `visible_ts` exists (ADR 0006).
   implemented for the model; `history::execute` becomes generic over it. The engine
   implements it in its tests. Behavior and `OpResult`s are unchanged for the model.
 - `Op::Gc` (no-op for the model, `Engine::gc` for the engine), generated with probability
-  `gc_ratio` (default 0.05) at each step. Existing seeds keep generating the same histories
-  when `gc_ratio = 0`.
+  `gc_ratio` at each step (default 0; the differential test uses 0.05). With 0 no random number
+  is drawn, so existing seeds generate the same histories. `HistoryTarget` includes `gc`, and
+  `Op::txn()` returns `Option<u32>` (`None` for `Gc`).
 - `ModelTxn::insert_as(m, t, id, row)`: like `insert` with a caller-given `RowId` (unused,
   `next_sequence` set to `max(next_sequence, id.sequence + 1)`), for the stress-test replay.
 
@@ -257,23 +297,21 @@ history before `visible_ts` exists (ADR 0006).
 | Exit criterion | Tests |
 | --- | --- |
 | 1 | **Differential.** 10 000 seeded histories (`gc_ratio` 0.05) run on the model and on an engine over `SimVfs`; every `OpResult` must be equal. A test that `gc_ratio = 0` reproduces the Phase 0 histories exactly. |
-| 2, 3 | **Stress.** 200 seeds, each with 4–8 threads (real threads, file-level `#[allow(clippy::disallowed_methods)]` citing ADR 0011) running random transactions on a small key space against one engine; each records `read_ts`, every op with its result (assigned `RowId`s included), `decided_at`, outcome and `commit_ts`. Verification builds one sequential model history: successful commits ordered by `commit_ts`; each failed commit right after the commit at its `decided_at`; each `Begin` right after the commit at its `read_ts`; each transaction's other ops between its `Begin` and its commit, in their original order; inserts replayed with `insert_as` and the engine's `RowId`. The model must reproduce every recorded result. **Multi-row invariant test:** writers move value between two rows keeping their sum constant; concurrent readers' scans must always see the constant sum. |
+| 2, 3 | **Stress.** 200 seeds, each with 4–8 transaction threads plus one thread calling `gc()` and `read_at` in a loop and an occasional `checkpoint()` (real threads, file-level `#[allow(clippy::disallowed_methods)]` citing ADR 0011) running random transactions on a small key space against one engine; each records `read_ts`, every op with its result (assigned `RowId`s included), `decided_at`, outcome and `commit_ts`. Verification builds one sequential model history: successful commits ordered by `commit_ts`; each failed commit right after the commit at its `decided_at`; each `Begin` right after the commit at its `read_ts`; each transaction's other ops between its `Begin` and its commit, in their original order; inserts replayed with `insert_as` and the engine's `RowId`. At one position the order is: all `Begin`s, then those transactions' other ops, then failed or read-only commits and aborts, then the next successful commit. The model must reproduce every recorded result. Engine-reported facts are checked too: successful `commit_ts` values are dense and equal `decided_at + 1`; each thread's next `begin` has `read_ts` at least its own last `commit_ts`. **Multi-row invariant test:** writers move value between two rows keeping their sum constant; concurrent readers' scans must always see the constant sum. |
 | 4 | Included in criterion 1 (GC ops interleaved with open transactions). Unit tests: after GC with no pins, each live row has exactly one version and tombstoned rows are gone (also from `keys`); `read_at(ts)` below the horizon is `SnapshotTooOld`; a pinned `read_at` keeps returning the same scan across GCs and later commits. |
-| 5 | **Engine crash harness:** 1 000 seeds of the Phase 1 harness pattern driving the engine (histories via `HistoryTarget`, random halt, crash, `Engine::open`), checking `k` bounds and model equality via `versions_at`. **Poisoning:** `fail_syncs` on one commit → `CommitOutcomeUnknown`, later commits `Poisoned`, `begin`/reads/`gc` still work. |
-| 6 | `loom` (`RUSTFLAGS="--cfg loom" cargo test -p nexdb-txn --release loom`): (a) a pinner and a publisher: the pinned `read_ts` is never below a horizon GC already used; (b) two pinners and GC: horizon monotonic; (c) apply-then-publish: a reader that pinned `T` never observes a version with `commit_ts > T`. Run in CI as a separate step. |
+| 5 | **Engine crash harness:** 300 seeds of the Phase 1 harness pattern driving the engine (histories via `HistoryTarget`, random halt, crash, `Engine::open`), checking `k` bounds and model equality via `versions_at`. **Poisoning:** `fail_syncs` on one commit → `CommitOutcomeUnknown`, later commits `Poisoned`, `begin`/reads/`gc` still work. |
+| 6 | `loom` (`RUSTFLAGS="--cfg loom" cargo test -p nexdb-txn --release loom`): (a) a pinner and a publisher: the pinned `read_ts` is never below a horizon GC already used; (b) two pinners and GC: horizon monotonic; (c) apply-then-publish on the engine's own `apply_and_publish` and `VersionStore` code (using the shimmed `RwLock` and `AtomicU64`): a reader that pinned `T` never observes a version with `commit_ts > T`. Run in CI as a separate step. **Unit tests:** `create_table` rules (mirroring the model's), `TransactionTooLarge` not poisoning. |
 
 ## Open questions
 
-1. **Durable mirror.** Recommendation: keep `DurableState` as the durable latest-state mirror and
-   checkpoint source (latest rows held twice in memory). Alternative: derive checkpoints from
-   the version store and drop the mirror's rows (less memory, more code now).
-2. **Primary-key index in Phase 2.** Recommendation: yes (needed for SI key conflicts and
-   `get_by_pk`); Phase 3 keeps the trait and ordered range scans. The plan is updated.
-3. **`loom` scope.** Recommendation: only the registry and the publication protocol, through a
-   small `sync` shim; the whole engine is covered by the stress test.
-4. **`Executor` trait.** Recommendation: defer to Phase 4, where the first background task
-   (commit-stream consumers) appears. Phase 2 has no background work: GC and checkpoints are
-   explicit calls, and deterministic interleaving comes from the generated histories.
+None. Resolved on 2026-11-01 by agent judgment (decisions delegated by the user):
+
+1. **Durable mirror:** keep `DurableState` as the durable latest-state mirror and checkpoint
+   source; latest rows are held twice in memory, accepted for P0.
+2. **Primary-key index:** in Phase 2; Phase 3 keeps the trait and ordered range scans.
+3. **`loom` scope:** the registry and the engine's own apply-and-publish code through a `sync`
+   shim.
+4. **`Executor` trait:** deferred to Phase 4 (see Plan changes).
 
 ## Work items
 
@@ -296,7 +334,20 @@ Clarifications made during implementation (added by implementation commits).
 
 | Item | Source | Finding | Resolution |
 | --- | --- | --- | --- |
-| | | | |
+| spec | agent round 1 | 1 lock order and recursive read locks unspecified (DDL vs reader deadlock) | Catalog and sequences moved into the store; three locks with a fixed order; one store lock per operation |
+| spec | agent round 1 | 2 `create_table` error handling unspecified | Steps spelled out (validate, `TableExists` before any timestamp); unit test |
+| spec | agent round 1 | 3 panic poisoning breaks reads; checkpoint not poisoned | Store lock poisoning ignored (unpublished versions); mutex poisoning counts as poisoned; engine checks before checkpoint |
+| spec | agent round 1 | 4 no concurrent GC, `read_at` or checkpoint in the stress test | GC/`read_at` thread and occasional checkpoints added |
+| spec | agent round 1 | 5 Executor deferral not recorded against ADR 0011 and the plan | Plan change note |
+| spec | agent round 1 | 6 replay trusts engine-reported `read_ts` and `decided_at` | Density, `decided_at + 1`, per-thread monotonic `read_ts` checks |
+| spec | agent round 1 | 7 tie-break order in the sequential history | Order stated |
+| spec | agent round 1 | 8 `TransactionTooLarge` path; `commit_ts` source | Stated; assertion against `Durable` |
+| spec | agent round 1 | 9 `gc_ratio` default contradicts implementation | Default 0; differential uses 0.05 |
+| spec | agent round 1 | 10 loom (c) would test a re-implementation | Runs on the engine's own code via the shim |
+| spec | agent round 1 | 11 small ambiguities (`EngineConfig`, `decided_at` for read-only, `Arc` registry, allocation order, catalog mapping) | All stated |
+| spec | agent round 1 | 12 over-engineering (extra locks, harness size) | Locks reduced; crash harness 300 seeds |
+
+The changes were moderate (no redesign of the protocol), so no second agent round was run.
 
 ## Retro
 
