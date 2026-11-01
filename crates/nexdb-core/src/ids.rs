@@ -141,6 +141,22 @@ pub struct Snapshot {
     pub catalog_version: CatalogVersion,
 }
 
+/// Inclusive interval of snapshots a representation can answer (Phase 3 spec).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SnapshotInterval {
+    /// Lowest answerable read timestamp.
+    pub lower: Timestamp,
+    /// Highest answerable read timestamp (the last applied commit).
+    pub upper: Timestamp,
+}
+
+impl SnapshotInterval {
+    /// Whether `ts` is inside the interval.
+    pub fn contains(&self, ts: Timestamp) -> bool {
+        self.lower <= ts && ts <= self.upper
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

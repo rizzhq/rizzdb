@@ -2,7 +2,7 @@
 
 #![allow(dead_code, clippy::unwrap_used)]
 
-use nexdb_core::{Error, Row, RowId, Snapshot, TableDefInput, TableId, Timestamp, Value};
+use nexdb_core::{Error, KeyRange, Row, RowId, Snapshot, TableDefInput, TableId, Timestamp, Value};
 use nexdb_model::history::HistoryTarget;
 use nexdb_txn::{Engine, Txn};
 
@@ -47,6 +47,14 @@ impl<'e> HistoryTarget for EngineTarget<'e> {
     }
     fn scan(&self, txn: &Txn<'e>, table: TableId) -> Result<Vec<(RowId, Row)>, Error> {
         txn.scan(table)
+    }
+    fn scan_range(
+        &self,
+        txn: &Txn<'e>,
+        table: TableId,
+        range: &KeyRange,
+    ) -> Result<Vec<(RowId, Row)>, Error> {
+        txn.scan_range(table, range)
     }
     fn commit(&mut self, txn: Txn<'e>) -> Result<Option<Timestamp>, Error> {
         txn.commit()

@@ -173,6 +173,7 @@ impl Shadow {
                 self.check_commit(op, &txn, result, counts);
             }
             Op::Gc => unreachable!("handled above"),
+            Op::ScanRange { .. } => unreachable!("the Phase 0 shadow runs without range scans"),
             Op::Abort { .. } => {
                 let txn = self.txns.remove(&id).unwrap();
                 assert_eq!(result, &OpResult::Aborted);

@@ -1,6 +1,6 @@
 //! Error type shared by all NexDB crates.
 
-use crate::ids::{ColumnId, RowId, TableId, Timestamp};
+use crate::ids::{ColumnId, RowId, SnapshotInterval, TableId, Timestamp};
 use crate::value::Value;
 
 /// Errors returned by NexDB operations.
@@ -156,6 +156,16 @@ pub enum Error {
         requested: Timestamp,
         /// Last published commit.
         visible: Timestamp,
+    },
+    /// A representation cannot answer a read at this snapshot (README invariant 5).
+    #[error("table {table} not covered at {requested} (coverage {coverage:?})")]
+    NotCovered {
+        /// Table.
+        table: TableId,
+        /// Requested read timestamp.
+        requested: Timestamp,
+        /// What the representation covers, if it holds the table at all.
+        coverage: Option<SnapshotInterval>,
     },
     /// The directory already holds a database.
     #[error("database already exists")]
