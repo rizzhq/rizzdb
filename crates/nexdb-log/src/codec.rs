@@ -59,13 +59,10 @@ impl Writer {
     pub fn i64(&mut self, v: i64) {
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
-    /// Writes a length or count.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `n` exceeds `u32::MAX`; records are bounded far below that.
+    /// Writes a length or count. A length above `u32::MAX` is written as `u32::MAX`; such a
+    /// buffer is far above the 16 MiB record limit and is rejected before it is written.
     pub fn len(&mut self, n: usize) {
-        self.u32(u32::try_from(n).expect("length fits in u32"));
+        self.u32(u32::try_from(n).unwrap_or(u32::MAX));
     }
     /// Writes a string.
     pub fn str(&mut self, s: &str) {
@@ -577,5 +574,94 @@ mod tests {
         let mut bytes = encode_record(&rec);
         bytes.push(0);
         assert!(decode_record(&bytes).unwrap_err().contains("trailing"));
+    }
+
+    #[test]
+    fn golden_bytes_pin_the_format() {
+        let mut w = Writer::new();
+        for v in [
+            Value::Null,
+            Value::Bool(true),
+            Value::Int64(-2),
+            Value::float(1.5),
+            Value::text("é"),
+        ] {
+            put_value(&mut w, &v);
+        }
+        put_value(&mut w, &Value::Json(Json::parse("[1]").unwrap()));
+        let mut expected = vec![0, 1, 1, 2];
+        expected.extend_from_slice(&(-2i64).to_le_bytes());
+        expected.push(3);
+        expected.extend_from_slice(&1.5f64.to_bits().to_le_bytes());
+        expected.extend_from_slice(&[4, 2, 0, 0, 0, 0xc3, 0xa9, 5, 3, 0, 0, 0, b'[', b'1', b']']);
+        assert_eq!(w.into_bytes(), expected);
+
+        let commit = Record::Commit(CommitRecord {
+            commit_ts: Timestamp::new(7),
+            txn_id: TxnId::new(8),
+            catalog_version: CatalogVersion::new(1),
+            mutations: vec![RowMutation {
+                table: TableId::new(2),
+                row_id: RowId::new(PartitionId::ZERO, 3),
+                op: MutationOp::Delete,
+            }],
+        });
+        let mut expected = vec![1, 1];
+        for n in [7u64, 8, 1] {
+            expected.extend_from_slice(&n.to_le_bytes());
+        }
+        expected.extend_from_slice(&1u32.to_le_bytes());
+        expected.extend_from_slice(&2u32.to_le_bytes());
+        expected.extend_from_slice(&0u32.to_le_bytes());
+        expected.extend_from_slice(&3u64.to_le_bytes());
+        expected.push(1);
+        assert_eq!(encode_record(&commit), expected);
+
+        let catalog = Record::Catalog(CatalogRecord {
+            commit_ts: Timestamp::new(1),
+            catalog_version: CatalogVersion::new(1),
+            change: CatalogChange::CreateTable(TableDef {
+                id: TableId::ZERO,
+                name: "t".to_owned(),
+                columns: vec![ColumnDef {
+                    name: "k".to_owned(),
+                    data_type: DataType::Json,
+                    nullable: true,
+                }],
+                primary_key: ColumnId::ZERO,
+            }),
+        });
+        let mut expected = vec![1, 2];
+        expected.extend_from_slice(&1u64.to_le_bytes());
+        expected.extend_from_slice(&1u64.to_le_bytes());
+        expected.push(0);
+        expected.extend_from_slice(&[
+            0, 0, 0, 0, 1, 0, 0, 0, b't', 1, 0, 0, 0, 1, 0, 0, 0, b'k', 4, 1, 0, 0,
+        ]);
+        assert_eq!(encode_record(&catalog), expected);
+    }
+
+    #[test]
+    fn rejects_non_canonical_nan() {
+        let mut w = Writer::new();
+        w.u8(3);
+        w.u64(0x7ff8_0000_0000_0001);
+        assert_eq!(
+            get_value(&mut Reader::new(&w.into_bytes())),
+            Err("non-canonical float".to_owned())
+        );
+    }
+
+    proptest! {
+        #![proptest_config(nexdb_model::seed::proptest_config())]
+
+        #[test]
+        fn decoding_bytes_after_a_valid_prefix_never_panics(
+            kind in 1u8..=2, tail in prop::collection::vec(any::<u8>(), 0..300)
+        ) {
+            let mut bytes = vec![FORMAT_VERSION, kind];
+            bytes.extend_from_slice(&tail);
+            let _ = decode_record(&bytes);
+        }
     }
 }
