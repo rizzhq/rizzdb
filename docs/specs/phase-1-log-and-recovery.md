@@ -447,14 +447,27 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
-| 1 | `nexdb-log` crate, new errors, `Vfs`, `StdVfs`, `SimVfs` | `SimVfs` unit tests for rules 1–6; `StdVfs` smoke test in a temp dir | — | Pending | |
-| 2 | Records and codec | Round-trip and determinism proptests; decoder never panics on arbitrary or mutated input | 1 | Pending | |
-| 3 | WAL writer and reader | Rollover with dir sync; oversized frames; frame validation; skipping; tail and contiguity rules; poisoning | 2 | Pending | |
-| 4 | `DurableState`, checkpoint and manifest formats, checkpointer, bootstrap | Validate/apply rules tested; checkpoint ordering, numbering and no-op tested on `SimVfs` | 3 | Pending | |
-| 5 | Recovery (incl. re-persist and orphan cleanup), `Durable` facade, model accessors | Corruption tests (criterion 5); idempotency | 4 | Pending | |
-| 6 | Crash harness, fault-injection test | Exit criteria 1–4 with coverage minimums | 5 | Pending | |
+| 1 | `nexdb-log` crate, new errors, `Vfs`, `StdVfs`, `SimVfs` | `SimVfs` unit tests for rules 1–6; `StdVfs` smoke test in a temp dir | — | Implemented | 675cea2 |
+| 2 | Records and codec | Round-trip and determinism proptests; decoder never panics on arbitrary or mutated input | 1 | Implemented | da1c9a0 |
+| 3 | WAL writer and reader | Rollover with dir sync; oversized frames; frame validation; skipping; tail and contiguity rules; poisoning | 2 | Implemented | 093d355 |
+| 4 | `DurableState`, checkpoint and manifest formats, checkpointer, bootstrap | Validate/apply rules tested; checkpoint ordering, numbering and no-op tested on `SimVfs` | 3 | Implemented | 5658753 |
+| 5 | Recovery (incl. re-persist and orphan cleanup), `Durable` facade, model accessors | Corruption tests (criterion 5); idempotency | 4 | Implemented | 6db687d |
+| 6 | Crash harness, fault-injection test | Exit criteria 1–4 with coverage minimums | 5 | Implemented | 835f540 |
 
 ## Implementation notes
+
+- **Crash-harness coverage (item 6).** Halts observed over 5 000 seeds on 2026-11-01, by the
+  phase the probe reported: `Create` 37, `Append` 271, `Rollover` 18, `CheckpointWrite` 135,
+  `ManifestWrite` 118, `CheckpointCleanup` 146, `RecoveryRead` 1 270, `RecoveryRepersist`
+  1 811, `RecoveryCleanup` 553. The minimums are about 25 % of these. Each cycle opens the
+  crashed directory directly (with the halt armed), so halts also land in recovery steps 4–5;
+  a completed open is verified immediately and a final clean open is verified and checked for
+  idempotency. The harness runs in about 9 s in a debug build.
+- **Phase probe.** A phase is recorded when its step starts and kept until the next step
+  starts; the harness reads the probe right after the call in which the halt first occurred.
+- **Fault injection (item 6).** 1 000 seeds; the fault is one of `fail_writes(1.0)`,
+  `fail_syncs(1.0)` or `fail_syncs_matching("MANIFEST-")` (a `SimVfs` test helper), armed for
+  one commit or checkpoint and cleared with `clear_faults()` before the restart.
 
 - **Lost last segment (criterion 5).** If the newest WAL segment disappears entirely (for
   example deleted by an operator), recovery cannot tell, because nothing records the last
