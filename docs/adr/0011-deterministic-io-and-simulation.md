@@ -54,3 +54,8 @@ reproducible.
   executor. The Phase 2 spec defines how blocking maps onto it.
 - `SimVfs` is a meaningful amount of code. It is built minimally in Phase 1 and extended only
   when a phase needs it.
+
+## Amendments (Phase 7 spec, 2026-11-01)
+
+- The experiment binary `nexdb-experiment` (crate `nexdb-bench`) may spawn threads. It is a test
+  harness, not engine code; its crate-level `allow` names this amendment.
