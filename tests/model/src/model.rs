@@ -156,6 +156,40 @@ impl Model {
         Ok(self.committed_at(table, ts).into_iter().collect())
     }
 
+    /// Versions committed exactly at `ts`, in `(TableId, RowId)` order; `None` is a tombstone.
+    pub fn writes_at(&self, ts: Timestamp) -> Vec<(TableId, RowId, Option<Row>)> {
+        let mut out = Vec::new();
+        for (table, state) in &self.tables {
+            for (id, chain) in &state.rows {
+                if let Some(v) = chain.iter().find(|v| v.commit_ts == ts) {
+                    out.push((*table, *id, v.row.clone()));
+                }
+            }
+        }
+        out
+    }
+
+    /// Each live row at `ts` with the commit timestamp of its visible version, checked against
+    /// the catalog at `ts`.
+    pub fn versions_at(
+        &self,
+        table: TableId,
+        ts: Timestamp,
+    ) -> Result<Vec<(RowId, Timestamp, Row)>> {
+        self.table_def(self.catalog_version_at(ts), table)?;
+        let Some(state) = self.tables.get(&table) else {
+            return Ok(Vec::new());
+        };
+        Ok(state
+            .rows
+            .iter()
+            .filter_map(|(id, chain)| {
+                let v = chain.iter().rev().find(|v| v.commit_ts <= ts)?;
+                v.row.clone().map(|row| (*id, v.commit_ts, row))
+            })
+            .collect())
+    }
+
     /// Discards a transaction.
     pub fn abort(&mut self, txn: ModelTxn) {
         drop(txn);
@@ -637,6 +671,33 @@ mod tests {
         assert!(m.commit(b).is_err());
         assert_eq!(m.visible_ts(), ts);
         assert_eq!(m.scan_at(t, ts).unwrap(), before);
+    }
+
+    #[test]
+    fn accessors_expose_versions() {
+        let (mut m, t) = setup();
+        let a = seed_row(&mut m, t, 1);
+        let mut tx = m.begin();
+        tx.delete(&m, t, a).unwrap();
+        let b = tx.insert(&mut m, t, row(2, 0)).unwrap();
+        m.commit(tx).unwrap();
+        assert_eq!(
+            m.writes_at(Timestamp::new(2)),
+            vec![(t, a, Some(row(1, 0)))]
+        );
+        assert_eq!(
+            m.writes_at(Timestamp::new(3)),
+            vec![(t, a, None), (t, b, Some(row(2, 0)))]
+        );
+        assert_eq!(
+            m.versions_at(t, Timestamp::new(2)).unwrap(),
+            vec![(a, Timestamp::new(2), row(1, 0))]
+        );
+        assert_eq!(
+            m.versions_at(t, Timestamp::new(3)).unwrap(),
+            vec![(b, Timestamp::new(3), row(2, 0))]
+        );
+        assert!(m.versions_at(t, Timestamp::ZERO).is_err());
     }
 
     #[test]

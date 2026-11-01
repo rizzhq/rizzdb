@@ -157,6 +157,11 @@ impl Checkpointer {
         }
     }
 
+    /// Replaces the phase probe (recovery reports its own phases while it checkpoints).
+    pub fn set_probe(&mut self, probe: Option<PhaseProbe>) {
+        self.probe = probe;
+    }
+
     /// The current manifest.
     pub fn manifest(&self) -> Option<&Manifest> {
         self.current.as_ref()
