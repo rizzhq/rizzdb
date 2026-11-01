@@ -32,8 +32,10 @@ struct TableState {
 #[derive(Clone, Debug, Default)]
 pub struct Model {
     visible_ts: Timestamp,
-    /// Append-only DDL history; entry `i` produced catalog version `i + 1`.
+    /// Append-only table DDL history, ascending catalog version.
     catalog: Vec<CatalogEntry>,
+    /// Other DDL (projections): commit timestamp and the catalog version it produced.
+    other_ddl: Vec<(Timestamp, CatalogVersion)>,
     tables: BTreeMap<TableId, TableState>,
 }
 
@@ -64,11 +66,31 @@ impl Model {
     }
 
     fn catalog_version_at(&self, ts: Timestamp) -> CatalogVersion {
-        self.catalog
+        let tables = self
+            .catalog
             .iter()
             .take_while(|e| e.commit_ts <= ts)
-            .last()
-            .map_or(CatalogVersion::ZERO, |e| e.version)
+            .map(|e| e.version);
+        let other = self
+            .other_ddl
+            .iter()
+            .take_while(|(t, _)| *t <= ts)
+            .map(|(_, v)| *v);
+        tables.chain(other).max().unwrap_or(CatalogVersion::ZERO)
+    }
+
+    fn latest_catalog_version(&self) -> CatalogVersion {
+        self.catalog_version_at(self.visible_ts)
+    }
+
+    /// Records a DDL statement that the model does not interpret (a projection): it consumes a
+    /// commit timestamp and a catalog version, so snapshots stay aligned with the engine.
+    pub fn record_other_ddl(&mut self) -> Timestamp {
+        let commit_ts = self.visible_ts.next();
+        let version = self.latest_catalog_version().next();
+        self.other_ddl.push((commit_ts, version));
+        self.visible_ts = commit_ts;
+        commit_ts
     }
 
     fn catalog_entries(&self, version: CatalogVersion) -> impl Iterator<Item = &CatalogEntry> {
@@ -113,11 +135,7 @@ impl Model {
             return Err(Error::TableExists { name: def.name });
         }
         let commit_ts = self.visible_ts.next();
-        let version = self
-            .catalog
-            .last()
-            .map_or(CatalogVersion::ZERO, |e| e.version)
-            .next();
+        let version = self.latest_catalog_version().next();
         self.catalog.push(CatalogEntry {
             commit_ts,
             version,
@@ -797,6 +815,14 @@ mod tests {
             Err(Error::TypeMismatch {
                 column: ColumnId::ZERO
             })
+        );
+        let empty_text = range(Included(Value::text("a")), Excluded(Value::text("a")));
+        assert_eq!(
+            tx.scan_range(&m, t, &empty_text),
+            Err(Error::TypeMismatch {
+                column: ColumnId::ZERO
+            }),
+            "types before emptiness"
         );
         let null = range(Unbounded, Included(Value::Null));
         assert_eq!(

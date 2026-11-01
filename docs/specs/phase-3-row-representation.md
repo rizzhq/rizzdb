@@ -142,9 +142,10 @@ impl Engine { pub fn horizon(&self) -> Timestamp; pub fn coverage(&self, t: Tabl
 - `Op::ScanRange { txn, lower: Bound<i64>, upper: Bound<i64> }`. When a `Scan` would be generated,
   it becomes a `ScanRange` with probability `range_ratio` (default 0; the draw happens only if
   `range_ratio > 0`, so existing seeds are unchanged).
-- Bound distribution: each side Unbounded 15 %, Included 45 %, Excluded 40 %; values from
-  `-1..=key_space` (so out-of-key-space bounds occur). The pair is drawn so that about 10 % of
-  bounded ranges are empty and about 10 % select a single key (`lower == upper`, both included).
+- Bound distribution: 10 % of pairs select a single key (`lower == upper`, both included); the
+  others draw each side as Unbounded 15 %, Included 45 %, Excluded 40 % (overall about 13.5 /
+  50 / 36 %), with values from `-1..=key_space` (so out-of-key-space bounds occur) and about 10 %
+  deliberately descending (empty).
 - `OpResult::Rows` carries `ScanRange` results in key order. `HistoryTarget` gains `scan_range`.
 - `history::execute_steps(target, ops, after_op: FnMut(&mut T, usize))` calls back after every
   op; `execute_with` is built on it.
@@ -202,6 +203,14 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 | spec | agent round 1 | 8 no `Engine::horizon`, no per-op hook | `Engine::horizon`, `execute_steps` |
 | spec | agent round 1 | 9 trait would be dead code; overlay duplicated | All `Txn` reads use row-store methods; one `overlay` function |
 | spec | agent round 1 | 10 doc tests on private types; PK rules; "byte order" | Unit tests instead; PK rules noted as covered by Phase 2; wording fixed |
+| 1–3 | agent code review | 1 historical-read threshold left at 20 % in code (flaky) | Lowered to 10 % as documented |
+| 1–3 | agent code review | 2 `Representation::apply`/`prune` never exercised | Unit test drives a `VersionStore` only through the trait |
+| 1–3 | agent code review | 3 type-before-emptiness order untested | Engine and model tests with empty wrong-type and `Null` ranges |
+| 1–3 | agent code review | 4 coverage assert store-wide | Asserts against per-table `coverage(table)`; commits assert ascending timestamps |
+| 1–3 | agent code review | 5–7 per-table `created_at`, `Engine::horizon`, monotonic `lower` untested | Tests added |
+| 1–3 | agent code review | 8 `execute_steps` hook after `Gc` untested | Callback-count test |
+| 1–3 | agent code review | 9 bound distribution drifted from spec | Spec text updated to the implemented distribution |
+| 1–3 | agent code review | 10 row-store method names differ (`visible`, `committed_at`) | Recorded; the contract is the shared trait, names of row-store helpers are internal |
 
 The revision adopts the reviewer's own recommendations; no second spec round was run for this
 small phase, and the Phase 3 code review checks the result against them.

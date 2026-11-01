@@ -150,18 +150,19 @@ impl VersionStore {
     }
 
     /// Asserts (debug builds) that a read at `ts` is inside coverage (Phase 3 contract).
-    fn check_covered(&self, ts: Timestamp) {
-        debug_assert!(
-            self.lower <= ts && ts <= self.applied_through,
-            "read at {ts} outside coverage [{}, {}]",
-            self.lower,
-            self.applied_through
-        );
+    fn check_covered(&self, table: TableId, ts: Timestamp) {
+        if cfg!(debug_assertions) {
+            let coverage = crate::repr::Representation::coverage(self, table);
+            assert!(
+                coverage.is_some_and(|c| c.contains(ts)),
+                "read of table {table} at {ts} outside coverage {coverage:?}"
+            );
+        }
     }
 
     /// Committed live rows at `ts`.
     pub fn committed_at(&self, table: TableId, ts: Timestamp) -> BTreeMap<RowId, Row> {
-        self.check_covered(ts);
+        self.check_covered(table, ts);
         self.table(table)
             .rows
             .iter()
@@ -171,7 +172,7 @@ impl VersionStore {
 
     /// The committed row visible at `ts`.
     pub fn visible(&self, table: TableId, id: RowId, ts: Timestamp) -> Option<&Row> {
-        self.check_covered(ts);
+        self.check_covered(table, ts);
         visible_in(self.table(table).rows.get(&id)?, ts)
     }
 
@@ -182,7 +183,7 @@ impl VersionStore {
         range: &KeyRange,
         ts: Timestamp,
     ) -> Vec<(RowId, Row)> {
-        self.check_covered(ts);
+        self.check_covered(table, ts);
         let t = self.table(table);
         t.keys
             .range::<Value, _>(range.bounds())
@@ -257,6 +258,10 @@ impl VersionStore {
 
     /// Appends one version per mutation (commit step 5).
     pub fn apply_commit(&mut self, record: &CommitRecord) {
+        debug_assert!(
+            record.commit_ts > self.applied_through,
+            "commits apply in order"
+        );
         self.applied_through = record.commit_ts;
         for m in &record.mutations {
             let key = match &m.op {
