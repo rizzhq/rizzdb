@@ -212,12 +212,13 @@ impl VersionStore {
     }
 
     /// Each row's retained versions at `horizon` (the version visible at `horizon`, then all
-    /// newer ones, ADR 0006), oldest first; `None` is a tombstone. Rows without any are skipped.
+    /// newer ones, ADR 0006), oldest first, with commit timestamps; `None` is a tombstone. Rows
+    /// without any are skipped.
     pub fn retained_at(
         &self,
         table: TableId,
         horizon: Timestamp,
-    ) -> impl Iterator<Item = (RowId, Vec<Option<&Row>>)> {
+    ) -> impl Iterator<Item = (RowId, Vec<(Timestamp, Option<&Row>)>)> {
         self.table(table)
             .rows
             .iter()
@@ -226,8 +227,10 @@ impl VersionStore {
                     .iter()
                     .rposition(|v| v.commit_ts <= horizon)
                     .unwrap_or(0);
-                let versions: Vec<Option<&Row>> =
-                    chain[start..].iter().map(|v| v.row.as_ref()).collect();
+                let versions: Vec<(Timestamp, Option<&Row>)> = chain[start..]
+                    .iter()
+                    .map(|v| (v.commit_ts, v.row.as_ref()))
+                    .collect();
                 (!versions.is_empty()).then_some((*id, versions))
             })
     }

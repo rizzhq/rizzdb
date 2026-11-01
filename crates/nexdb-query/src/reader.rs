@@ -34,6 +34,8 @@ pub trait Reader {
     ) -> Result<Batch>;
     /// An index lookup.
     fn index_lookup(&self, i: IndexId, value: &Value) -> Result<Vec<(RowId, Row)>>;
+    /// An index lookup as a batch of some table columns, in this order (Phase 7c spec).
+    fn index_scan(&self, i: IndexId, value: &Value, columns: &[ColumnId]) -> Result<Batch>;
 }
 
 macro_rules! impl_reader {
@@ -77,6 +79,9 @@ macro_rules! impl_reader {
             }
             fn index_lookup(&self, i: IndexId, value: &Value) -> Result<Vec<(RowId, Row)>> {
                 <$t>::index_lookup(self, i, value)
+            }
+            fn index_scan(&self, i: IndexId, value: &Value, columns: &[ColumnId]) -> Result<Batch> {
+                <$t>::index_scan(self, i, value, columns)
             }
         }
     };

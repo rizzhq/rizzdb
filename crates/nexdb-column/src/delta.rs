@@ -135,9 +135,7 @@ impl DeltaStore {
     }
 
     /// Every version with its values, per row (tests and compaction).
-    pub fn versions(
-        &self,
-    ) -> impl Iterator<Item = (RowId, Vec<DeltaVersion>)> + '_ {
+    pub fn versions(&self) -> impl Iterator<Item = (RowId, Vec<DeltaVersion>)> + '_ {
         self.versions.iter().map(|(id, chain)| {
             let chain = chain
                 .iter()

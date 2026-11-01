@@ -60,6 +60,14 @@ fn correctness() {
     }
     println!("index stats: {:#?}", engine.index_stats());
     println!("projection stats: {:#?}", engine.projection_stats());
+    assert_eq!(
+        engine
+            .index_stats()
+            .fetch_fallbacks
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0,
+        "index and projection disagreed on a row (Phase 7c spec)"
+    );
     drop(engine);
     assert!(
         executor.panics().is_empty(),

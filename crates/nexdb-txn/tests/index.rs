@@ -146,6 +146,11 @@ fn assert_same(e: &Engine, ts: Timestamp) {
             view.lookup_by_scan(I, &v).unwrap(),
             "{cat} at {ts}"
         );
+        assert_eq!(
+            view.index_scan(I, &v, &COLUMNS).unwrap().rows(),
+            projected(view.lookup_by_scan(I, &v).unwrap()),
+            "index_scan {cat} at {ts}"
+        );
     }
     assert_eq!(
         view.facet_counts(I).unwrap(),
@@ -161,6 +166,67 @@ fn stat(
 }
 
 const WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The columns `index_scan` is asked for (out of table order, one twice).
+const COLUMNS: [ColumnId; 4] = [ColumnId::new(2), ColumnId::ZERO, CAT, ColumnId::ZERO];
+
+fn projected(rows: Vec<(nexdb_core::RowId, Row)>) -> Vec<(nexdb_core::RowId, Vec<Value>)> {
+    rows.into_iter()
+        .map(|(id, r)| {
+            (
+                id,
+                COLUMNS
+                    .iter()
+                    .map(|c| r.values()[c.index()].clone())
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
+/// `index_scan` (Phase 7c spec): exact rows from the index, values from a covering projection
+/// (or the row store when none covers), own writes merged by `RowId`.
+#[test]
+fn index_scan_fetches_from_a_projection_or_the_store() {
+    let e = engine(1_000);
+    insert(&e, &[(1, "a"), (2, "a"), (3, "b"), (4, "a"), (5, "c")]);
+    assert!(e.wait_for_index(I, e.visible_ts(), WAIT));
+    let check = |tx: &nexdb_txn::Txn<'_>| {
+        for cat in ["a", "b", "c", "x"] {
+            let v = Value::text(cat);
+            assert_eq!(
+                tx.index_scan(I, &v, &COLUMNS).unwrap().rows(),
+                projected(tx.lookup_by_scan(I, &v).unwrap()),
+                "{cat}"
+            );
+            let ids = tx.index_scan(I, &v, &[]).unwrap();
+            assert!(ids.columns.is_empty());
+            assert_eq!(ids.len(), tx.lookup_by_scan(I, &v).unwrap().len());
+        }
+    };
+    check(&e.begin());
+    assert!(stat(&e, |s| &s.store_fetches) > 0, "no projection yet");
+    e.create_projection("p", T, vec![ColumnId::ZERO, CAT, ColumnId::new(2)])
+        .unwrap();
+    assert!(e.wait_for_coverage(nexdb_core::ProjectionId::ZERO, e.visible_ts(), WAIT));
+    set_cat(&e, 1, "b"); // dirty, and in the projection's delta
+    insert(&e, &[(6, "a")]);
+    delete(&e, 4);
+    assert!(e.wait_for_index(I, e.visible_ts(), WAIT));
+    assert!(e.wait_for_coverage(nexdb_core::ProjectionId::ZERO, e.visible_ts(), WAIT));
+    let mut tx = e.begin();
+    check(&tx);
+    assert!(stat(&e, |s| &s.projection_fetches) > 0);
+    assert!(stat(&e, |s| &s.rechecked) > 0, "dirty rows were rechecked");
+    let (r2, _) = tx.get_by_pk(T, &Value::Int64(2)).unwrap().unwrap();
+    tx.update(T, r2, row(2, "c")).unwrap();
+    tx.insert(T, row(7, "a")).unwrap();
+    let (r6, _) = tx.get_by_pk(T, &Value::Int64(6)).unwrap().unwrap();
+    tx.delete(T, r6).unwrap();
+    check(&tx);
+    drop(tx);
+    assert_eq!(stat(&e, |s| &s.fetch_fallbacks), 0);
+}
 
 #[test]
 fn lookup_and_facets_with_recheck_and_overlay() {
