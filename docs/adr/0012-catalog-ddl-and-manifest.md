@@ -85,3 +85,8 @@ missing from the original set and came up in the first agent review.
 - Restart time includes rebuilding projections and indexes, which is measured in Phase 7.
 - Persisting representations in P1 will add manifest entries and a WAL retention rule tied to
   representation coverage.
+
+## Amendments (Phase 5 spec, 2026-11-01)
+
+- P0 DDL is `create_table`, `create_projection` (Phase 4) and `create_index`. `drop_index` is not
+  in P0; `rebuild_index` is an engine operation (an in-memory reset), not DDL.
