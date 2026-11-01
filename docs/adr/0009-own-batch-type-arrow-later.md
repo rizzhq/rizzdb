@@ -1,6 +1,6 @@
 # 0009. Own lightweight batch type; Arrow and DataFusion later
 
-- **Status:** Proposed
+- **Status:** Accepted (2026-11-01, with the Phase 4 spec)
 - **Date:** 2026-10-31
 - **Phase / spec:** phase-0 (type), phase-6 (operators)
 - **Related:** ADR 0010, README "Query engine", README open question 9

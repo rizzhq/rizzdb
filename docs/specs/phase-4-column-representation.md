@@ -77,8 +77,11 @@ built.
 
 ### Commit stream (ADR 0003)
 
-- The engine keeps a list of subscriptions. After step 6 of the commit section (and after DDL
-  publication) it pushes `Arc<Record>` to every subscription, in commit order.
+- The engine keeps a list of subscriptions. **Inside the commit section**, right after
+  `visible_ts.store` and before the section guard is released, it pushes `Arc<Record>` to every
+  subscription (row commits and DDL alike), so pushes are in commit order and
+  `subscribe_at_current` can never see a published record twice or miss one. DDL that creates a
+  projection also inserts its `Registered` state there, before the guard is released.
 - `Engine::subscribe_at_current() -> (Timestamp, SnapshotPin, Subscription)` takes the commit lock,
   so no record can be published between choosing `Tb = visible_ts`, pinning it and registering.
 - Each subscription has a bounded queue (`EngineConfig::stream_capacity`, default 65 536; tests
@@ -86,22 +89,22 @@ built.
   dropped from the list; the committer never blocks.
 - A consumer asserts that received timestamps are dense (`prev + 1`).
 
-### Executor (ADR 0011)
+### Engine shape and executor (ADR 0011)
 
-```rust
-pub enum Step { Progress, Idle }
-pub trait Task: Send { fn step(&mut self) -> Step; }
-pub trait Executor: Send + Sync { fn spawn(&self, task: Box<dyn Task>); }
-```
-
-- `ManualExecutor` stores tasks; tests call `run_step()` (one `step` of each task) and
-  `run_until_idle()`. Fully deterministic.
-- `ThreadExecutor` runs each task on its own thread, looping `step()` and sleeping 1 ms after
-  `Idle`; it is the only engine code allowed to spawn threads (module-level allow citing
-  ADR 0011). Dropping it stops the threads.
-- The engine spawns one **maintenance task** at `create`/`open` (from `EngineConfig::executor`,
-  default a `ThreadExecutor`): each step advances every projection by one lifecycle step or by up
-  to `pump_batch` (default 1 024) records.
+- `Engine` becomes a handle around `Arc<EngineInner>` (it derefs to the inner state, so existing
+  code is unchanged); background tasks hold a `Weak<EngineInner>` and stop when it is gone.
+- **The maintenance step** `Engine::maintain() -> Step` (`Progress` or `Idle`) advances every
+  projection by one lifecycle step (below) or by up to `pump_batch` (default 1 024) records. It
+  is the **only** code that changes a projection's structure (segment, `T0`, delta reset).
+- Deterministic tests call `maintain()` themselves; no thread exists unless asked for.
+- `pub trait Executor { fn spawn(&self, task: Box<dyn FnMut() -> Step + Send>); }` with one
+  implementation, `ThreadExecutor`, which loops the task on a thread, sleeps 1 ms after `Idle`,
+  catches a panic in the task and keeps it (`ThreadExecutor::panics()`), and stops on drop. It is
+  the only engine code allowed to spawn threads (module-level allow citing ADR 0011).
+  `EngineConfig::executor: Option<Arc<dyn Executor>>` (default `None`); if set, the engine spawns
+  one maintenance task calling `maintain()`.
+- A density violation (gap in the stream) is a bug: `maintain` panics. Under `ThreadExecutor`
+  the panic is recorded and the stress test fails on it.
 
 ### Projection DDL (ADR 0012)
 
@@ -119,13 +122,19 @@ CatalogChange::CreateProjection(ProjectionDef)     // codec tag 1
   encode them (the checkpoint encoding changes; no compatibility with Phase 1 files is kept in
   P0). The catalog version counts all DDL; recovery rebuilds the catalog history by sorting all
   DDL by `created_at` (replacing Phase 2's "version `i + 1` is table `i`").
-- A projection is visible in a snapshot's catalog like a table. Projection contents are never
-  persisted: after recovery every projection starts `Registered` (ADR 0012).
+- A projection is visible in a snapshot's catalog like a table; a projection id not in the
+  snapshot's catalog is `UnknownProjection { projection }` (new error). Projection contents are
+  never persisted: after recovery every projection starts `Registered` (ADR 0012).
+- Validation (DDL, `DurableState`, checkpoint load): projection ids dense from 0; names unique;
+  table exists and was created earlier; columns non-empty, in range, distinct; all DDL
+  `created_at` distinct and `<= visible_ts`; `catalog_version == tables + projections`. The engine's
+  catalog history becomes a list of `Table` / `Projection` entries sorted by version.
 
 ### Segments (`nexdb-column`)
 
 A segment holds, for one projection, the projected columns of every row visible at `T0`, in
-`RowId` order, split into **blocks** of 1 024 rows.
+`RowId` order, split into **blocks** of `block_rows` rows (`EngineConfig::block_rows`, default
+1 024; the differential and crash tests use 4 so block boundaries and pruning actually occur).
 
 - `row_ids: Vec<RowId>`; per projected column an `EncodedColumn`:
   - `Int64`: frame of reference (block minimum) + bit-packing of `value - min` with the minimal
@@ -133,7 +142,7 @@ A segment holds, for one projection, the projected columns of every row visible 
   - `Text`: a sorted dictionary per segment + bit-packed codes.
   - `Float64`, `Bool`, `Json`: plain.
   - Validity: one bit per row.
-- **Zone map** per block and column: `min`, `max` (by `Value`'s order, over non-NULL values) and
+- **Zone map** per block for `Int64`, `Float64` and `Text` columns: `min`, `max` (by `Value`'s order, over non-NULL values) and
   `null_count`.
 - `Segment::decode(block, column) -> Column` and `Segment::rows(…)`; encodings are pure functions
   with round-trip property tests.
@@ -145,9 +154,26 @@ pub struct ValueRange { pub column: ColumnId, pub lower: Bound<Value>, pub upper
 ```
 
 Keeps rows whose value in `column` is non-NULL, of the column's type, and inside the bounds (SQL
-three-valued logic: NULL never matches). Type checks like `KeyRange` (`TypeMismatch`). A block is
+three-valued logic: NULL never matches). Values order by `Value`'s total order: NaN is greatest,
+`-0.0` equals `0.0`, so NaN matches `> x` (as PostgreSQL orders it). `column` must be one of the
+projection's columns (`InvalidSchema` otherwise). Error order, identical for both scans:
+projection in the snapshot's catalog, then filter column and type, then coverage. Type checks like `KeyRange` (`TypeMismatch`). A block is
 skipped if its zone map shows no non-NULL value could be in range. Zone maps prune **segment
 rows only**; delta versions are always evaluated (ADR 0007).
+
+### Locks
+
+Locks: the commit mutex, the store `RwLock`, one `RwLock` per projection state, the projection
+map's `RwLock`, and the registry mutex.
+
+- The store lock and a projection lock are **never held together**. A projection scan does the
+  snapshot-catalog check under a store read lock, releases it, then takes the projection read
+  lock. GC prunes the row store under the store write lock, releases it, then prunes each
+  projection under its own write lock.
+- The registry mutex is a leaf; it may be taken while the commit mutex is held
+  (`subscribe_at_current`), never while a store or projection lock is held.
+- Segment builds read the row store under one store read lock for the whole table, which stalls
+  commits for the duration of a build; accepted for P0 (measured in Phase 7).
 
 ### Delta store and merge
 
@@ -168,7 +194,8 @@ struct ProjectionState {
   density check): for every mutation on the projection's table, append
   `(commit_ts, Some(projected values))` or `(commit_ts, None)`; set `complete_through =
   commit_ts`. Records for other tables or DDL only advance `complete_through`.
-- **Coverage** = `[T0, complete_through]` while `CatchingUp` or `Ready`; none otherwise.
+- **Coverage** = `[max(T0, pruned), complete_through]` while `CatchingUp` or `Ready`, where
+  `pruned` is the highest horizon passed to `prune`; none otherwise.
 - **Scan at `T`** (only if covered, else `NotCovered`): segment rows whose `RowId` has no delta
   version in `(T0, T]` and pass the filter (with zone-map block skipping), plus for each `RowId`
   with delta versions in `(T0, T]` its newest such version unless it is a tombstone, if it passes
@@ -176,13 +203,16 @@ struct ProjectionState {
 
 ### Lifecycle (shared with Phase 5)
 
-- `Registered → Building`: the maintenance step calls `subscribe_at_current()`, reads the row
-  store at `Tb` (under its pin) to build the segment with `T0 = Tb`, sets `complete_through = Tb`,
-  releases the pin, and moves to `CatchingUp`.
-- `CatchingUp → Ready` when `complete_through >= visible_ts` observed after a pump.
-- Any state `→ Registered` when the subscription is found disconnected; the next step rebuilds.
-- Reads use the projection in `CatchingUp` or `Ready` if `T` is covered (coverage is what
-  matters; `Ready` is informational for Phase 6's planner).
+Every transition happens inside `maintain()`:
+
+- `Registered`: subscribe (`subscribe_at_current` → `Tb`, pin, subscription), build the segment
+  from the row store at `Tb` with `T0 = Tb`, set `complete_through = last_received = Tb`, release
+  the pin, bump the projection's **epoch**, move to `CatchingUp`.
+- `CatchingUp` / `Ready`: apply up to `pump_batch` queued records; `CatchingUp → Ready` when
+  `complete_through >= visible_ts` observed after applying.
+- Disconnected subscription (found at any step) → reset to `Registered`: segment, delta,
+  `complete_through`, `last_received`, pending compaction all cleared; epoch bumped.
+- Reads use the projection whenever `T` is covered, in `CatchingUp` or `Ready`.
 
 ### Delta retention (ADR 0007)
 
@@ -193,20 +223,23 @@ stays `T0` (compaction raises it).
 
 ### Compaction
 
-`Engine::compact(projection)` (and a maintenance step when the delta exceeds
-`compact_threshold` rows, default 4 096):
+Compaction is two maintenance steps, so commits, pumps, GC, disconnects and rebuilds can happen
+in between:
 
-1. Pin the current snapshot: `T0' = visible_ts` (`pin_current`).
-2. Build a new segment from the row store at `T0'` (no projection lock held).
-3. Take the apply lock: new delta = old delta's versions with `commit_ts > T0'`;
-   `complete_through = max(complete_through, T0')`; swap segment and delta. Release the pin.
+1. **Begin** (a step taken when a compaction was requested and none is pending): pin
+   `T0' = visible_ts` (`pin_current`), build a new segment from the row store at `T0'`, keep it as
+   `pending = (segment, T0', pin, epoch)`.
+2. **Finish** (the next step for that projection): under the apply lock, if the epoch is unchanged
+   and `T0' >= T0`: new delta = the current delta's versions with `commit_ts > T0'`;
+   `complete_through = max(complete_through, T0')`; swap segment and delta; bump the epoch.
+   Otherwise discard `pending`. Release the pin either way.
 
-The consumer tracks the last received timestamp separately (for the density check) and skips
-records with `commit_ts <= complete_through`: if it lagged behind `T0'`, the records in
-`(old complete_through, T0']` are already in the new segment.
+The consumer tracks `last_received` separately (density check) and skips records with
+`commit_ts <= complete_through`: if it lagged behind `T0'`, those records are already in the new
+segment. `Engine::compact(p)` only sets the request flag; with `EngineConfig::compact_threshold`
+(default `None`, no automatic compaction in P0) maintenance would request it itself.
 
-Readers that captured the old state under the read lock finished before the swap. Snapshots in
-`[T0, T0')` are `NotCovered` afterwards.
+Snapshots below the new `T0'` are `NotCovered` afterwards (the coverage lower bound only grows).
 
 ### Engine API
 
@@ -228,31 +261,36 @@ impl Engine {
 
 - Both scans apply the transaction's write-set overlay (own rows of that table are removed, then
   re-added projected and filtered); results are equal by construction when covered.
-- `wait_for_coverage` with a `ManualExecutor` runs maintenance steps itself until covered or
-  until no progress is possible.
+- `wait_for_coverage(p, ts, timeout)`: if `ts` is below the coverage lower bound it returns
+  `false` at once (permanent); otherwise, without an executor it runs `maintain()` until covered
+  (it must succeed: failing to cover a `ts` above `complete_through` without progress is a bug and
+  panics); with an executor it waits up to `timeout`.
 
 ### History changes
 
-- `Op::ScanProjection { txn, filter: Option<(Bound<i64>, Bound<i64>)> }` on the projection of
-  `items(category, value)`, filter on `value`; `Op::Pump { steps }`; `Op::Compact`. Behind
-  `HistoryConfig::projection_ratio` (default 0; draws only when > 0).
+- The projection is `items(id, category, value)` (so `Int64` bit-packing and `Text` dictionaries
+  run), created right after `items`, before any transaction.
+- `Op::ScanProjection { txn, filter: Option<(Bound<f64>, Bound<f64>)> }` with the filter on
+  `value` (`Float64`), bounds drawn from the row-value distribution including NaN, ±inf, -0.0;
+  `Op::Pump { steps }`; `Op::Compact`. Behind `HistoryConfig::projection_ratio` (default 0; draws
+  only when > 0).
 - Result: `OpResult::Projected(Vec<(RowId, Vec<Value>)>)`. The model computes it from its overlaid
-  scan. The engine target answers through the column path, waiting for coverage; if the snapshot
-  can never be covered (below `T0'` after a compaction) it falls back to `scan_projected` and
-  counts the fallback.
-- The engine target runs with a `ManualExecutor`; `Pump` runs maintenance steps; the engine's
-  stream capacity is small (8), so disconnects and rebuilds happen.
+  scan. The engine target answers through the column path after `wait_for_coverage`; only if the
+  snapshot is below the coverage lower bound (permanent) does it fall back to `scan_projected`,
+  and it counts the fallback.
+- The engine target calls `maintain()` for `Pump`; the stream capacity is small (8), so
+  disconnects and rebuilds happen.
 
 ## Test plan
 
 | Exit criterion | Tests |
 | --- | --- |
-| 1 | Differential: 10 000 histories (`projection_ratio` 0.3, `gc_ratio` 0.05), every `OpResult` equal to the model; run-wide: ≥ 90 % column-path answers, ≥ 1 000 disconnect-rebuilds, ≥ 1 000 compactions. |
-| 2 | Property test: build a projection, stop pumping, commit more; every scan above `complete_through` is `NotCovered`; every covered scan equals the model; after pumping it covers again. |
+| 1 | Differential: 10 000 histories (`projection_ratio` 0.3, `gc_ratio` 0.05, `block_rows` 4), every `OpResult` equal to the model. Run-wide minimums (set to about 25 % of observed counts in Implementation notes): column-path share (target 90 %; if unreachable with the disconnect rate, the observed value and the reason are recorded), disconnect-rebuilds, finished compactions, discarded compactions (epoch changed), merged scans (non-empty segment and delta), post-compaction scans with `T > T0'`, scans with at least one pruned block, tombstones hiding segment rows. |
+| 2 | Property test with a stream capacity larger than the commits it makes (so the projection lags but stays connected): build, stop pumping, commit more; every scan above `complete_through` is `NotCovered`; every covered scan equals the model; after pumping it covers again. |
 | 3 | Unit tests: scan at `T0 ≤ T` before compaction, during (a reader holding the read lock while compaction builds), after; coverage after swap; fallback for `T < T0'`. Included in criterion 1 via `Op::Compact`. |
 | 4 | Proptests: each encoding round-trips (incl. NULLs, NaN, -0.0, empty and full blocks, `i64::MIN/MAX`); zone maps never exclude a block with a matching row for random `ValueRange`s. |
 | 5 | Crash harness (300 seeds): histories with `create_projection` after `items`; halt, crash, open; projections rebuilt; projection scans equal the model at `k`. Codec and `DurableState` tests for the new record kind. |
-| 6 | Stress (100 seeds): writers, a `ThreadExecutor` maintenance thread, a thread compacting, readers recording `(ts, scan_projection result)`; replay through the model; every recorded result equals the model at its `ts`. |
+| 6 | Stress (20 long seeds): writers, a `ThreadExecutor` maintenance task, a thread requesting compactions, readers recording `(ts, scan_projection result)` or `NotCovered` / timeout separately; replay through the model; every answered scan equals the model at its `ts`; a minimum number of answered scans; no recorded task panic. |
 
 ## Open questions
 
@@ -262,8 +300,9 @@ None. Resolved on 2026-11-01 by agent judgment (decisions delegated by the user)
    `nexdb-column` can implement it without depending on `nexdb-txn`; `nexdb-txn` re-exports it.
 2. **Projection name collisions** reuse `TableExists { name }`; a dedicated error is not worth it
    in P0.
-3. **Maintenance granularity:** one task for all projections; building a segment is one step
-   (large tables block maintenance during the build, acceptable for P0).
+3. **Maintenance granularity:** one maintenance entry point for all projections and the only
+   structural writer; building a segment is one step (large tables block maintenance and commits
+   during the build, acceptable for P0); compaction is two steps.
 
 ## Work items
 
@@ -271,12 +310,14 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
-| 1 | `Batch`, `ColumnVec`, `ProjectionId`, `ProjectionDef`, `ValueRange` in core | Unit tests | — | Pending | |
-| 2 | Projection DDL: record, codec, `DurableState`, checkpoint, recovery ordering; engine catalog | Codec/state tests; recovery test | 1 | Pending | |
-| 3 | Commit stream, `Executor`, `ManualExecutor`, `ThreadExecutor`; maintenance task | Unit tests incl. disconnect and density | 2 | Pending | |
-| 4 | `nexdb-column`: segments, encodings, zone maps | Exit criterion 4 | 1 | Pending | |
-| 5 | Delta store, merge, coverage, lifecycle, retention, compaction; engine scans and `wait_for_coverage` | Exit criteria 2–3 | 3, 4 | Pending | |
-| 6 | History ops, differential, crash harness, stress | Exit criteria 1, 5, 6 | 5 | Pending | |
+| 1 | `Batch`, `ColumnVec`, `ProjectionId`, `ProjectionDef`, `ValueRange` in core | Unit tests | — | Implemented | aba9d87 |
+| 2 | Projection DDL: record, codec, `DurableState`, checkpoint, recovery ordering; engine catalog; `UnknownProjection` | Codec/state tests; recovery test | 1 | Pending | |
+| 3 | Engine handle (`Arc`/`Weak`), commit stream under the commit lock, `Executor`/`ThreadExecutor`, `maintain()` skeleton | Unit tests incl. disconnect, density, panic capture | 2 | Pending | |
+| 4 | `nexdb-column`: segments, encodings, zone maps (configurable block size) | Exit criterion 4 | 1 | Implemented | 3a9de14 |
+| 5 | Delta store, merge-on-read, coverage, lifecycle, engine projection scans, `wait_for_coverage` | Exit criterion 2 | 3, 4 | Pending | |
+| 6 | Retention and two-step compaction with epoch check | Exit criterion 3 | 5 | Pending | |
+| 7 | History ops and differential | Exit criterion 1 | 6 | Pending | |
+| 8 | Crash harness and stress test | Exit criteria 5–6 | 6 | Pending | |
 
 ## Implementation notes
 
@@ -286,7 +327,23 @@ Clarifications made during implementation (added by implementation commits).
 
 | Item | Source | Finding | Resolution |
 | --- | --- | --- | --- |
-| | | | |
+| spec | agent round 1 | H1 compaction swap had no generation check (rebuild or second compaction in between gives stale reads) | Maintenance is the only structural writer; two-step compaction with an epoch check and `T0' >= T0` |
+| spec | agent round 1 | H2 the deterministic test could not reach the compaction window | Compaction split into Begin/Finish maintenance steps interleaved with history ops |
+| spec | agent round 1 | H3 integer filter on a `Float64` column; no `Int64` in the projection | Float bounds incl. special values; projection `(id, category, value)` |
+| spec | agent round 1 | M1 stream push location ambiguous | Push and projection-state insertion inside the commit section |
+| spec | agent round 1 | M2 lock order unspecified; store/projection deadlock | Locks section: never both; registry a leaf allowed under the commit lock |
+| spec | agent round 1 | M3 fallback and 90 % target unsound | Fallback only below the lower bound; `wait_for_coverage` must succeed otherwise; extra run-wide minimums |
+| spec | agent round 1 | M4 zone maps vacuous with 16 rows | Configurable block size, 4 in tests |
+| spec | agent round 1 | M5 executor does not fit `Engine`; default thread; silent panics | `Arc`/`Weak` handle; no executor by default; panics captured |
+| spec | agent round 1 | M6 builds stall commits | Accepted for P0, stated, measured in Phase 7 |
+| spec | agent round 1 | L1 ADR 0007 compaction text differs | ADR 0007 amended before acceptance |
+| spec | agent round 1 | L2 coverage lower bound after prune | `max(T0, pruned)` |
+| spec | agent round 1 | L3 rebuild must reset state | Stated |
+| spec | agent round 1 | L4 DDL and recovery validation | Listed; catalog entries become an enum |
+| spec | agent round 1 | L5 unknown projection, filter column, error order, ordering of NaN | `UnknownProjection`; `InvalidSchema` for a non-projected filter column; order and NaN stated. Mid-history projection creation not done: the model has no projections in its catalog, so the projection is created before any transaction |
+| spec | agent round 1 | L6 lag test could pass via disconnect | Larger capacity in that test |
+| spec | agent round 1 | L7 stress test could pass vacuously | NotCovered/timeouts recorded separately; minimum answered scans |
+| spec | agent round 1 | L8 item 1 committed before approval; items too large | Items 1 and 4 are pure data types not affected by the review; items 5–6 split into 5–8 |
 
 ## Retro
 
