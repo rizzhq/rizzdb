@@ -11,12 +11,16 @@ correctness run used 1251b82, before the review added the automatic-path check (
 
 ## Verdicts
 
-| # | Hypothesis | Threshold (fixed before measuring) | Result | Verdict |
-| --- | --- | --- | --- | --- |
-| V1 | Column scan ≥ 5× row scan with ≤ 5 % delta | ≥ 5× at 0 %, 1 %, 5 % | 0.67×, 0.61×, 0.62× | **Falsified** |
-| V2 | p99 lag ≤ 100 ms at 10 000 updated rows/s | projection and index, sustained | 8.3 ms / 1.9 ms, sustained | **Confirmed** |
-| V3 | Index ≥ 10× column at ≤ 1 % selectivity | every category ≤ 1 % | 20.5×, 37.6×, 150.7× (lookup) | **Confirmed** |
-| V4 | Projection + index memory ≤ 2× row store | ≤ 2.0 | 1.091 | **Confirmed** |
+| # | Hypothesis | Threshold (fixed before measuring) | Phase 7 result | Phase 7b re-run | Verdict |
+| --- | --- | --- | --- | --- | --- |
+| V1 | Column scan ≥ 5× row scan with ≤ 5 % delta | ≥ 5× at 0 %, 1 %, 5 % | 0.67×, 0.61×, 0.62× | 7.57×, 6.43×, 4.62× | **Falsified** (at 5 % only, after 7b) |
+| V2 | p99 lag ≤ 100 ms at 10 000 updated rows/s | projection and index, sustained | 8.3 ms / 1.9 ms, sustained | not re-run (maintenance unchanged) | **Confirmed** |
+| V3 | Index ≥ 10× column at ≤ 1 % selectivity | every category ≤ 1 % | 20.5×, 37.6×, 150.7× (lookup) | 1.4×, 2.5×, 20.1× (lookup) | **Falsified** (after 7b; was confirmed against the slow column path) |
+| V4 | Projection + index memory ≤ 2× row store | ≤ 2.0 | 1.091 | not re-run (layout unchanged) | **Confirmed** |
+
+The Phase 7b re-run ([spec](../specs/phase-7b-column-execution.md), commits a719b96, c3879d8)
+changed the column path and the shared grouping, nothing else; its figures are in
+[Phase 7b re-run](#phase-7b-re-run). The Phase 7 sections below are kept as measured.
 
 ## Correctness (exit criteria 1–3)
 
@@ -169,3 +173,52 @@ four writers competing).
 
 Live heap is flat while RSS grows, so the growth is allocator retention (glibc arenas under
 eight worker threads plus maintenance), not an engine leak.
+
+## Phase 7b re-run
+
+Same machine and methods, harness commit c3879d8, `release` profile. The column path now
+decodes encoded segment blocks into typed batch columns (text as dictionary codes), merges
+delta and own-write rows in one pass, decodes only the needed columns, and groups on typed
+keys; the row path shares the new grouping and batch construction, so both sides changed.
+
+### V1 (re-run)
+
+| Delta | Delta rows | Row path (Phase 7) | Row path | Column path | Speedup (same build) |
+| --- | --- | --- | --- | --- | --- |
+| 0 % | 0 | 151.5 ms | 91.0 ms | 12.0 ms | 7.57× |
+| 1 % | 10 000 | 156.5 ms | 91.7 ms | 14.3 ms | 6.43× |
+| 5 % | 50 000 | 167.2 ms | 95.6 ms | 20.7 ms | **4.62×** |
+| 20 % (reported only) | 200 000 | 195.1 ms | 108.6 ms | 40.7 ms | 2.66× |
+
+Micro-measurements (reported only): the Phase 7 method (a `Value` per cell) 73.4 ms; the typed
+method (decode blocks, sum per dictionary code) 8.0 ms. The column path at 0 % delta is 1.5×
+the typed micro-measurement (exit criterion 1's proxy: ≤ 2×). Each changed row costs about
+170 ns on the column path ((20.7 − 12.0) ms / 50 000): the delta store keeps versions as
+`Vec<Value>`, so those rows are merged value by value
+([F9](phase-7-findings.md#f9-the-delta-store-is-row-shaped)).
+
+**Verdict: falsified**, narrowly: ≥ 5× holds at 0 % and 1 % but not at 5 %. Against the Phase 7
+row path (the path as it was), the column path is 12.6× / 11.0× / 8.1× faster.
+
+### V3 (re-run)
+
+| Category | Selectivity | Lookup: index / column | Speedup | Count: index / column | Speedup |
+| --- | --- | --- | --- | --- | --- |
+| c0002 | 5.357 % | 24.0 / 10.2 ms | 0.4× | 20.7 / 5.5 ms | 0.3× |
+| c0013 | 0.972 % | 5.31 / 7.26 ms | 1.4× | 5.44 / 4.83 ms | 0.9× |
+| c0025 | 0.504 % | 2.62 / 6.57 ms | 2.5× | 1.94 / 3.96 ms | 2.0× |
+| c0116 | 0.100 % | 0.29 / 5.72 ms | 20.1× | 0.23 / 3.65 ms | 15.9× |
+
+**Verdict: falsified** at 0.5 % and 1 %. The column scan with a code-interval filter now reads
+1M rows in 4–7 ms, while the index path still rechecks every candidate against the row store
+and materializes it ([F2](phase-7-findings.md#f2-index-wins-are-bounded-by-row-materialization)).
+The Phase 7 confirmation measured the index against the slow column path.
+
+### C2 (re-run)
+
+Ten minutes, the C2 configuration, `release-checked`, commit a719b96 (the review fixes in
+c3879d8 change hashing, equality and visibility of `Dict::extra`, not results): 1 167 576
+commits, **6 806 observations checked, 0 divergences** (more than Phase 7's 4 210, as column
+and automatic-path queries are faster), forced column / index not covered 10.9 % / 12.5 %,
+automatic path fell back to the row store in 256 of 2 821 executions (9.1 %), peak RSS 3.4 GB.
+

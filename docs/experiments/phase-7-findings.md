@@ -18,10 +18,21 @@ What the first end-to-end experiment taught, as input for the storage-engine RFC
   confirmed without compaction and sits at the threshold with it. V1 is falsified: the column
   path is *slower* than the row path (0.61–0.67×), because of how the query path consumes the
   segment, not because of the column representation itself (F1).
+- **Phase 7b update.** F1 was fixed (the column path now executes on encoded segments) and V1
+  and V3 were re-run ([results](phase-7-results.md#phase-7b-re-run)). The column path became
+  7.6× faster than the row path at 0 % delta, but V1 still misses 5× at 5 % delta (4.6×)
+  because the delta store is row-shaped (F9), and V3 flipped to falsified: against a fast
+  column scan the index path's row materialization dominates (F2). Neither secondary
+  representation reaches its hypothesis yet; both now fail for one identifiable reason each.
 - **Every long-run failure was in the harness**, not in the engine (oracle memory, unbalanced
   workload, a watermark race); see the Phase 7 implementation notes.
 
 ## F1: the column path materializes rows
+
+*Resolved in Phase 7b* ([spec](../specs/phase-7b-column-execution.md)): typed block decoding,
+dictionary codes in batches, a one-pass merge with the overlay folded in, column subsets and
+typed grouping. Column path at 0 % delta: 226 ms → 12.0 ms (row path 152 → 91 ms, as it shares
+the grouping); typed micro-measurement 8.0 ms. The text below is the Phase 7 analysis.
 
 The column scan (`Txn::scan_projection` → `DeltaStore::merge_scan`) produces
 `Vec<(RowId, Vec<Value>)>` (one heap-allocated `Vec` of three `Value`s per row), applies the
@@ -45,7 +56,13 @@ invests in the hybrid design, and today it measures the query path, not the repr
 
 ## F2: index wins are bounded by row materialization
 
-V3 shows 20–150× at ≤ 1 % selectivity, but only 5× at 5 %, and the index lookup and the index
+*Phase 7b update:* this is now the reason V3 is falsified. After F1 was fixed, a full column
+scan with a code-interval filter takes 4–7 ms at 1M rows, while the index path takes 2.6 ms
+at 0.5 % and 5.3 ms at 1 % selectivity, about 0.5 µs per candidate, almost all of it recheck
+and row materialization: 1.4–2.5× instead of ≥ 10×. Only at 0.1 % does the index still win
+by 20×. The recommendation below becomes a prerequisite for V3, not an optimization.
+
+Phase 7: V3 shows 20–150× at ≤ 1 % selectivity, but only 5× at 5 %, and the index lookup and the index
 `COUNT(*)` cost about the same (26.5 vs 27.6 ms at 5 %). Both recheck every candidate against
 the row store and materialize the row; the count does not use the bitmap's cardinality.
 
@@ -141,10 +158,26 @@ store) are the obvious levers; the paged store in P1 replaces most of this anywa
   understated after a failed window, refusals dropped from latencies, a one-off checkpoint in
   write amplification). Review measurement code before measuring, not after.
 
+## F9: the delta store is row-shaped
+
+(Phase 7b.) Each changed row costs about 170 ns on the column path at 1M rows, so V1 falls
+from 7.6× at 0 % delta to 4.6× at 5 % and 2.7× at 20 %. The delta store keeps every projected
+version as a `Vec<Value>` in a `BTreeMap<RowId, Vec<_>>`: the merge walks the map, finds each
+row's segment position, and pushes its values one by one (text through a dictionary lookup).
+The segment part costs about 12 ns per row.
+
+**Recommendation:** a columnar delta (typed per-column append buffers with a `RowId` index and
+a visibility bitmap over the segment, rebuilt or extended by the pump), so the merge appends
+typed slices instead of values; or compaction triggered by the delta fraction, which bounds
+the cost instead of removing it. V1 should be re-run after either.
+
 ## Open questions for the RFC
 
-1. Execution over encoded columns (F1): own block format, or adopt Arrow arrays now
-   (ADR 0009 deferred Arrow)?
+1. Execution over encoded columns (F1, done in Phase 7b with an own `Dict` variant): keep the
+   own batch type, or adopt Arrow arrays now (ADR 0009 deferred Arrow)? A columnar delta
+   (F9) is the next step either way.
+5. Index answers without row materialization (F2): bitmap-cardinality counts and column
+   fetches from the projection instead of the row store, so V3 can be re-run.
 2. Gap overlay for fresh snapshots (F5): which source — commit stream, row store, or both?
 3. Lock discipline (F3): bounded critical sections as an invariant, enforced by hold-time
    metrics in CI?

@@ -13,9 +13,14 @@ details live in the specs, ADRs and experiment documents it links.
   [phase-7-findings.md](experiments/phase-7-findings.md).
 - Correctness: one hour at 1M rows with 0 divergences (17 719 checked results); a 10-minute run
   adds the automatic path, 0 divergences; crash loop 20 / 20.
-- Value hypotheses: **V1 falsified** (column path 0.61–0.67× the row path; the query path
-  materializes rows, F1), **V2 confirmed** (p99 lag 8.3 ms at 10 000 rows/s; 99 ms with
-  compaction), **V3 confirmed** (index 20–150× at ≤ 1 %), **V4 confirmed** (1.09× memory).
+- Value hypotheses (after the Phase 7b re-run): **V1 falsified narrowly** (column path 7.6× /
+  6.4× / 4.6× the row path at 0 / 1 / 5 % delta; the row-shaped delta store, F9), **V2
+  confirmed** (p99 lag 8.3 ms at 10 000 rows/s; 99 ms with compaction), **V3 falsified**
+  (index 1.4× / 2.5× the now-fast column scan at 1 % / 0.5 %, 20× at 0.1 %; the index path
+  materializes rows, F2), **V4 confirmed** (1.09× memory). In Phase 7, before the column path
+  was fixed, V1 was 0.61–0.67× and V3 looked confirmed (20–150×).
+- [Phase 7b](specs/phase-7b-column-execution.md), added at the review's request: the column
+  path executes on encoded segments; 10-minute correctness re-run with 0 divergences.
 
 ## Phases
 
@@ -29,6 +34,7 @@ details live in the specs, ADRs and experiment documents it links.
 | [5 Bitmap index](specs/phase-5-bitmap-index.md) | 1 round (12) | 10 | Roaring candidate superset with recheck, decoupled pruning |
 | [6 Query core](specs/phase-6-query-core.md) | 1 round (15) | 7 | Logical query, rule-based planner, typed kernels, differential test |
 | [7 Experiment](specs/phase-7-experiment.md) | 1 round (17) | 14 | 1M-row workload, shadow oracle, crash loop, V1–V4 |
+| [7b Column execution](specs/phase-7b-column-execution.md) | 1 round (14) | 9 | Typed block decode, `Dict` batches, one-pass merge; V1 12 → 7.6×, V3 flips |
 
 ## Decisions taken by agent judgment
 
@@ -64,9 +70,11 @@ limitation, a torn frame embedding a valid frame).
 
 ## Open risks and questions for the review
 
-1. **V1 and the hybrid bet.** V1 failed for a fixable reason (F1), so it says nothing yet about
-   the column representation itself. Should P1 fix the column execution path first and re-run
-   V1 before investing further in the hybrid design?
+1. **V1, V3 and the hybrid bet.** With F1 fixed, both secondary representations miss their
+   threshold for one identifiable reason each: the row-shaped delta store (F9; V1 4.6× at 5 %
+   delta) and row materialization in the index path (F2; V3 1.4× at 1 %). Should P1 make the
+   delta columnar and the index answer without the row store, and re-run V1/V3, before
+   investing further in the hybrid design?
 2. **Commit tail latency** (F3): p95 155 ms for single-row writes at 1 000 commits/s, from
    engine-wide locks held for table-sized work (GC walk, index recheck, checkpoint); not
    attributed per lock yet.

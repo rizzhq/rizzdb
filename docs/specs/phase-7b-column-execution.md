@@ -1,6 +1,6 @@
 # Phase 7b — Column execution over encoded segments
 
-- **Status:** Approved (2026-11-01, agent judgment; fix requested by the user at the P0 review)
+- **Status:** Implemented (2026-11-01; approved 2026-11-01, agent judgment; fix requested by the user at the P0 review)
 - **Plan section:** `docs/prototype-plan.md` (P0 addendum after Phase 7; requested at the P0
   review, 2026-11-01)
 - **ADRs:** 0007 (column projection, delta merge), 0009 (batches; extended here, see "ADR 0009
@@ -221,7 +221,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 | --- | --- | --- | --- | --- | --- |
 | 1 | `Dict` batch column, segment block decoding, block-wise merge scan with overlay and column subsets, txn and reader API | Exit criteria 1, 2, 4; `nexdb-core`, `nexdb-column`, `nexdb-txn` tests | — | Reviewed | a719b96 |
 | 2 | Typed grouping and row-path batch construction | Exit criteria 3, 4; `nexdb-query` tests | 1 | Reviewed | a719b96 |
-| 3 | V1 / V3 / C2 re-runs, results and findings update | Exit criterion 5 | 2 | Pending | |
+| 3 | V1 / V3 / C2 re-runs, results and findings update | Exit criterion 5 | 2 | Implemented | `git log --grep phase-7b/3` |
 
 ## Implementation notes
 
@@ -232,6 +232,14 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
   (spec "Merge scan", as now written) brought it to 20 ms. Not tuned further: the remaining
   cost per changed row is the row-shaped delta store (`Vec<Value>` per version), which this
   phase leaves as is.
+- Item 3 results ([phase-7-results.md](../experiments/phase-7-results.md#phase-7b-re-run)):
+  V1 7.57× / 6.43× / 4.62× / 2.66× at 0 / 1 / 5 / 20 % delta: **falsified** at 5 % (rule
+  unchanged); row path 151.5 → 91.0 ms at 0 %; micro-measurements 73.4 ms (values) and 8.0 ms
+  (typed), so the column path at 0 % (12.0 ms) is 1.5× the typed bound (proxy ≤ 2× met). V3
+  flips to **falsified** at 0.5 % and 1 % (2.5× / 1.4×; 20.1× at 0.1 %). C2 re-run: 6 806
+  observations, 0 divergences.
+- Item 3 had no separate code review: its code is the typed micro-measurement in
+  `experiments::v1` (reviewed in this commit's diff by the author only) and documents.
 
 ## Review log
 
@@ -260,3 +268,16 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 | 1–2 | code review | 7 duplicate column ids untested in `nexdb-txn` | Fixed: test added |
 | 1–2 | code review | 8 dense/hashed boundary and hasher untested | Fixed: randomized `group` vs `group_values` test plus the exact boundary |
 | 1–2 | code review | 9 spec names `empty_column(c)` | Fixed: `empty_column(c, capacity)` |
+
+## Retro
+
+- The Phase 6 spec stated the right requirement ("no per-row `Value`"), but no test or
+  measurement checked it until V1. A structural criterion naming the functions, plus a
+  measurable proxy against a typed micro-measurement, made this phase's criterion checkable.
+- Fixing one path changed another hypothesis: V3's Phase 7 confirmation depended on the slow
+  column path. Hypotheses that compare two representations should be re-run whenever either
+  side changes.
+- Measuring before the code review exposed a merge design flaw (a second pass and three
+  binary searches per changed row) that the tests could not see; the fix went into the spec
+  before review.
+

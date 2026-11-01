@@ -297,6 +297,10 @@ executions in the suite must be covered, so the criterion cannot pass vacuously.
 - *Outcome (2026-11-01):* V1 falsified (column path 0.61–0.67× the row path, caused by row
   materialization in the query path), V2–V4 confirmed; one-hour run instead of multi-hour.
   See [phase-7-findings.md](experiments/phase-7-findings.md).
+- *Phase 7b re-run (2026-11-01, [spec](specs/phase-7b-column-execution.md)):* with the column
+  path executing on encoded segments, V1 reaches 7.6× / 6.4× / 4.6× at 0 / 1 / 5 % delta
+  (still falsified at 5 %, by the row-shaped delta), and V3 flips to falsified at 0.5–1 %
+  selectivity (2.5× / 1.4×): the index path now materializes rows against a fast column scan.
 
 *Exit:* a multi-hour run with zero divergences and zero recovery failures; measurements and
 V1–V4 results recorded in `docs/`.
