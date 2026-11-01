@@ -255,3 +255,66 @@ pub(crate) fn apply_and_publish(
     apply(&mut write(store));
     visible.store(commit_ts.get(), Ordering::Release);
 }
+
+#[cfg(all(test, loom))]
+mod loom_tests {
+    use super::*;
+    use crate::sync::{Arc, read};
+    use nexdb_core::{ColumnDef, ColumnId, DataType, PartitionId, TxnId};
+    use nexdb_log::RowMutation;
+
+    /// (c) A reader that pinned `T` (loaded `visible_ts`) never observes a version with
+    /// `commit_ts > T`, using the engine's own apply-and-publish code.
+    #[test]
+    fn loom_reader_never_sees_unpublished_versions() {
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = Some(3);
+        builder.check(|| {
+            let def = TableDef {
+                id: TableId::ZERO,
+                name: "t".to_owned(),
+                columns: vec![ColumnDef {
+                    name: "k".to_owned(),
+                    data_type: DataType::Int64,
+                    nullable: false,
+                }],
+                primary_key: ColumnId::ZERO,
+            };
+            let mut store = VersionStore::default();
+            store.add_table(
+                CatalogEntry {
+                    commit_ts: Timestamp::new(1),
+                    version: CatalogVersion::new(1),
+                    def,
+                },
+                0,
+            );
+            let store = Arc::new(RwLock::new(store));
+            let visible = Arc::new(AtomicU64::new(1));
+            let (s1, v1) = (store.clone(), visible.clone());
+            let writer = loom::thread::spawn(move || {
+                let record = CommitRecord {
+                    commit_ts: Timestamp::new(2),
+                    txn_id: TxnId::new(1),
+                    catalog_version: CatalogVersion::new(1),
+                    mutations: (0..2)
+                        .map(|i| RowMutation {
+                            table: TableId::ZERO,
+                            row_id: RowId::new(PartitionId::ZERO, i),
+                            op: MutationOp::Put(Row::new(vec![Value::Int64(i as i64)])),
+                        })
+                        .collect(),
+                };
+                apply_and_publish(&s1, &v1, Timestamp::new(2), |s| s.apply_commit(&record));
+            });
+            let read_ts = Timestamp::new(visible.load(Ordering::Acquire));
+            let rows = read(&store).committed_at(TableId::ZERO, read_ts).len();
+            let expected = if read_ts == Timestamp::new(2) { 2 } else { 0 };
+            assert_eq!(
+                rows, expected,
+                "snapshot {read_ts} must see exactly the commits <= it"
+            );
+            writer.join().unwrap();
+        });
+    }
+}

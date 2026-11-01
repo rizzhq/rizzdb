@@ -19,7 +19,7 @@ use nexdb_core::{
 use nexdb_log::{CatalogChange, CatalogRecord, Durable, DurableConfig, Record, Vfs};
 
 use crate::store::{CatalogEntry, VersionStore, apply_and_publish};
-use crate::sync::{Arc, AtomicBool, AtomicU64, Mutex, Ordering, RwLock, read, write};
+use crate::sync::{Arc, AtomicBool, AtomicU64, Ordering, RwLock, read, write};
 
 /// Engine configuration.
 #[derive(Clone, Debug, Default)]
@@ -34,7 +34,8 @@ pub(crate) struct CommitSection {
 
 /// The transactional engine.
 pub struct Engine {
-    pub(crate) commit: Mutex<CommitSection>,
+    /// The commit section; a plain std mutex (not modelled by loom).
+    pub(crate) commit: std::sync::Mutex<CommitSection>,
     pub(crate) poisoned: AtomicBool,
     pub(crate) visible_ts: AtomicU64,
     pub(crate) store: RwLock<VersionStore>,
@@ -71,7 +72,7 @@ impl Engine {
         let visible = state.visible_ts.get();
         let next_txn = state.next_txn_id.get();
         Self {
-            commit: Mutex::new(CommitSection { durable }),
+            commit: std::sync::Mutex::new(CommitSection { durable }),
             poisoned: AtomicBool::new(false),
             visible_ts: AtomicU64::new(visible),
             store: RwLock::new(store),
