@@ -16,11 +16,12 @@ pub use store::GcStats;
 pub use txn::{ReadTxn, Txn};
 
 use nexdb_core::{
-    CatalogVersion, Error, Result, TableDef, TableDefInput, TableId, Timestamp, TxnId,
+    CatalogVersion, ColumnId, Error, ProjectionDef, ProjectionId, Result, TableDef, TableDefInput,
+    TableId, Timestamp, TxnId,
 };
 use nexdb_log::{CatalogChange, CatalogRecord, Durable, DurableConfig, Record, Vfs};
 
-use crate::store::{CatalogEntry, VersionStore, apply_and_publish};
+use crate::store::{CatalogEntry, ProjectionEntry, VersionStore, apply_and_publish};
 use crate::sync::{Arc, AtomicBool, AtomicU64, Ordering, RwLock, read, write};
 
 /// Engine configuration.
@@ -57,8 +58,36 @@ impl Engine {
     fn from_durable(durable: Durable) -> Self {
         let state = durable.state();
         let mut store = VersionStore::default();
-        for (i, table) in state.tables.values().enumerate() {
-            let version = CatalogVersion::new(i as u64 + 1);
+        // Catalog versions follow DDL order: sort all DDL by commit timestamp.
+        let mut ddl: Vec<(Timestamp, Option<TableId>, Option<ProjectionId>)> = state
+            .tables
+            .values()
+            .map(|t| (t.created_at, Some(t.def.id), None))
+            .collect();
+        ddl.extend(
+            state
+                .projections
+                .values()
+                .map(|(p, ts)| (*ts, None, Some(p.id))),
+        );
+        ddl.sort();
+        let version_of = |ts: Timestamp| {
+            CatalogVersion::new(
+                ddl.iter()
+                    .position(|(t, _, _)| *t == ts)
+                    .expect("DDL timestamp") as u64
+                    + 1,
+            )
+        };
+        for (def, created_at) in state.projections.values() {
+            store.add_projection(ProjectionEntry {
+                commit_ts: *created_at,
+                version: version_of(*created_at),
+                def: def.clone(),
+            });
+        }
+        for table in state.tables.values() {
+            let version = version_of(table.created_at);
             store.add_table(
                 CatalogEntry {
                     commit_ts: table.created_at,
@@ -74,8 +103,8 @@ impl Engine {
         let visible = state.visible_ts.get();
         debug_assert_eq!(
             state.catalog_version,
-            CatalogVersion::new(state.tables.len() as u64),
-            "P0 catalog versions count create_table records"
+            CatalogVersion::new(ddl.len() as u64),
+            "P0 catalog versions count DDL records"
         );
         // Only the latest versions exist after recovery (ADR 0006).
         store.lower = state.visible_ts;
@@ -192,6 +221,68 @@ impl Engine {
                 },
                 0,
             );
+        });
+        Ok((id, commit_ts))
+    }
+
+    /// Creates a column projection of a table (auto-commit DDL, ADR 0007/0012).
+    pub fn create_projection(
+        &self,
+        name: &str,
+        table: TableId,
+        columns: Vec<ColumnId>,
+    ) -> Result<(ProjectionId, Timestamp)> {
+        let Ok(mut section) = self.commit.lock() else {
+            return Err(Error::Poisoned);
+        };
+        if self.poisoned.load(Ordering::Acquire) {
+            return Err(Error::Poisoned);
+        }
+        let (def, version) = {
+            let store = read(&self.store);
+            let latest = store.latest_catalog_version();
+            let table_def = store.table_def(latest, table)?;
+            let id = ProjectionId::new(u32::try_from(store.projections.len()).map_err(|_| {
+                Error::InvalidSchema {
+                    message: "too many projections".to_owned(),
+                }
+            })?);
+            let def = ProjectionDef {
+                id,
+                name: name.to_owned(),
+                table,
+                columns,
+            };
+            def.validate(table_def)?;
+            if store.projections.iter().any(|e| e.def.name == def.name) {
+                return Err(Error::TableExists { name: def.name });
+            }
+            (def, latest.next())
+        };
+        let commit_ts = section.durable.state().visible_ts.next();
+        let record = CatalogRecord {
+            commit_ts,
+            catalog_version: version,
+            change: CatalogChange::CreateProjection(def.clone()),
+        };
+        match section.durable.commit(Record::Catalog(record)) {
+            Ok(()) => {}
+            Err(Error::CommitOutcomeUnknown) => {
+                self.poisoned.store(true, Ordering::Release);
+                return Err(Error::CommitOutcomeUnknown);
+            }
+            Err(e @ Error::TransactionTooLarge { .. }) => return Err(e),
+            Err(e) => {
+                panic!("engine bug: durable layer rejected a validated create_projection: {e}")
+            }
+        }
+        let id = def.id;
+        apply_and_publish(&self.store, &self.visible_ts, commit_ts, |store| {
+            store.add_projection(ProjectionEntry {
+                commit_ts,
+                version,
+                def,
+            });
         });
         Ok((id, commit_ts))
     }

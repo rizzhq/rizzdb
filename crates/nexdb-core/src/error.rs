@@ -1,6 +1,6 @@
 //! Error type shared by all NexDB crates.
 
-use crate::ids::{ColumnId, RowId, SnapshotInterval, TableId, Timestamp};
+use crate::ids::{ColumnId, ProjectionId, RowId, SnapshotInterval, TableId, Timestamp};
 use crate::value::Value;
 
 /// Errors returned by NexDB operations.
@@ -50,6 +50,12 @@ pub enum Error {
     UnknownTable {
         /// Requested table.
         table: TableId,
+    },
+    /// The projection does not exist in the snapshot's catalog.
+    #[error("unknown projection {projection}")]
+    UnknownProjection {
+        /// Requested projection.
+        projection: ProjectionId,
     },
     /// A table with this name already exists.
     #[error("table {name:?} already exists")]

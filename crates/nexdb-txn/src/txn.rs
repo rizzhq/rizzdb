@@ -116,6 +116,11 @@ impl<'e> Txn<'e> {
         self.txn_id
     }
 
+    /// Resolves a projection name in the snapshot's catalog.
+    pub fn projection(&self, name: &str) -> Option<nexdb_core::ProjectionId> {
+        read(&self.engine.store).projection_by_name(self.snapshot.catalog_version, name)
+    }
+
     /// Resolves a table name in the snapshot's catalog.
     pub fn table(&self, name: &str) -> Result<TableId> {
         read(&self.engine.store).table_by_name(self.snapshot.catalog_version, name)

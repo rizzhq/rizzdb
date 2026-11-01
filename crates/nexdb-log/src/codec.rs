@@ -6,8 +6,8 @@
 use std::sync::Arc;
 
 use nexdb_core::{
-    CatalogVersion, ColumnDef, ColumnId, DataType, F64, Json, PartitionId, Row, RowId, TableDef,
-    TableId, Timestamp, TxnId, Value,
+    CatalogVersion, ColumnDef, ColumnId, DataType, F64, Json, PartitionId, ProjectionDef,
+    ProjectionId, Row, RowId, TableDef, TableId, Timestamp, TxnId, Value,
 };
 
 use crate::record::{CatalogChange, CatalogRecord, CommitRecord, MutationOp, Record, RowMutation};
@@ -293,6 +293,34 @@ pub fn get_table_def(r: &mut Reader<'_>) -> DecodeResult<TableDef> {
     })
 }
 
+/// Encodes a projection definition.
+pub fn put_projection_def(w: &mut Writer, def: &ProjectionDef) {
+    w.u32(def.id.get());
+    w.str(&def.name);
+    w.u32(def.table.get());
+    w.len(def.columns.len());
+    for c in &def.columns {
+        w.u16(c.get());
+    }
+}
+
+/// Decodes a projection definition (structure only).
+pub fn get_projection_def(r: &mut Reader<'_>) -> DecodeResult<ProjectionDef> {
+    let id = ProjectionId::new(r.u32()?);
+    let name = r.str()?;
+    let table = TableId::new(r.u32()?);
+    let n = r.count(2)?;
+    let columns = (0..n)
+        .map(|_| r.u16().map(ColumnId::new))
+        .collect::<DecodeResult<Vec<_>>>()?;
+    Ok(ProjectionDef {
+        id,
+        name,
+        table,
+        columns,
+    })
+}
+
 /// Encodes a record payload (without framing).
 pub fn encode_record(record: &Record) -> Vec<u8> {
     let mut w = Writer::new();
@@ -324,6 +352,10 @@ pub fn encode_record(record: &Record) -> Vec<u8> {
                 CatalogChange::CreateTable(def) => {
                     w.u8(0);
                     put_table_def(&mut w, def);
+                }
+                CatalogChange::CreateProjection(def) => {
+                    w.u8(1);
+                    put_projection_def(&mut w, def);
                 }
             }
         }
@@ -367,6 +399,7 @@ pub fn decode_record(data: &[u8]) -> DecodeResult<Record> {
             let catalog_version = CatalogVersion::new(r.u64()?);
             let change = match r.u8()? {
                 0 => CatalogChange::CreateTable(get_table_def(&mut r)?),
+                1 => CatalogChange::CreateProjection(get_projection_def(&mut r)?),
                 t => return Err(format!("invalid catalog change tag {t}")),
             };
             Record::Catalog(CatalogRecord {
@@ -462,6 +495,26 @@ pub(crate) mod strategies {
                     catalog_version: CatalogVersion::new(cv),
                     mutations,
                 })),
+            (
+                any::<u64>(),
+                any::<u64>(),
+                any::<u32>(),
+                "[a-z]{0,4}",
+                any::<u32>(),
+                prop::collection::vec(any::<u16>(), 0..4)
+            )
+                .prop_map(|(ts, cv, id, name, table, cols)| Record::Catalog(
+                    CatalogRecord {
+                        commit_ts: Timestamp::new(ts),
+                        catalog_version: CatalogVersion::new(cv),
+                        change: CatalogChange::CreateProjection(ProjectionDef {
+                            id: ProjectionId::new(id),
+                            name,
+                            table: TableId::new(table),
+                            columns: cols.into_iter().map(ColumnId::new).collect(),
+                        }),
+                    }
+                )),
             (any::<u64>(), any::<u64>(), table_def()).prop_map(|(ts, cv, def)| Record::Catalog(
                 CatalogRecord {
                     commit_ts: Timestamp::new(ts),

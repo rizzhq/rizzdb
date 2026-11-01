@@ -3,12 +3,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use nexdb_core::{
-    CatalogVersion, PartitionId, Row, RowId, TableDef, TableId, Timestamp, TxnId, Value,
+    CatalogVersion, PartitionId, ProjectionDef, ProjectionId, Row, RowId, TableDef, TableId,
+    Timestamp, TxnId, Value,
 };
 
 use crate::codec::{
-    DecodeResult, Reader, Writer, get_row, get_row_id, get_table_def, put_row, put_row_id,
-    put_table_def,
+    DecodeResult, Reader, Writer, get_projection_def, get_row, get_row_id, get_table_def,
+    put_projection_def, put_row, put_row_id, put_table_def,
 };
 use crate::record::{CatalogChange, MutationOp, Record};
 
@@ -55,6 +56,8 @@ pub struct DurableState {
     pub tables: BTreeMap<TableId, TableState>,
     /// Next transaction id; 0 in the empty state.
     pub next_txn_id: TxnId,
+    /// Projection definitions with their creation timestamps (contents are never persisted).
+    pub projections: BTreeMap<ProjectionId, (ProjectionDef, Timestamp)>,
 }
 
 impl DurableState {
@@ -152,9 +155,35 @@ impl DurableState {
                         }
                         def.validate().map_err(|e| e.to_string())
                     }
+                    CatalogChange::CreateProjection(def) => self.validate_projection(def, None),
                 }
             }
         }
+    }
+
+    /// Checks a projection definition against the state (ids dense, names unique, table exists
+    /// and was created before `created_at` if given).
+    fn validate_projection(
+        &self,
+        def: &ProjectionDef,
+        created_at: Option<Timestamp>,
+    ) -> Result<(), String> {
+        let next_id =
+            u32::try_from(self.projections.len()).map_err(|_| "too many projections".to_owned())?;
+        if def.id != ProjectionId::new(next_id) {
+            return Err(format!("projection id {}, expected {next_id}", def.id));
+        }
+        if self.projections.values().any(|(p, _)| p.name == def.name) {
+            return Err(format!("projection {:?} exists", def.name));
+        }
+        let table = self
+            .tables
+            .get(&def.table)
+            .ok_or_else(|| format!("unknown table {}", def.table))?;
+        if created_at.is_some_and(|ts| ts <= table.created_at) {
+            return Err(format!("projection {} created before its table", def.id));
+        }
+        def.validate(&table.def).map_err(|e| e.to_string())
     }
 
     /// Applies a record that passed [`DurableState::validate`].
@@ -194,6 +223,9 @@ impl DurableState {
                     CatalogChange::CreateTable(def) => {
                         self.tables.insert(def.id, TableState::new(def.clone(), ts));
                     }
+                    CatalogChange::CreateProjection(def) => {
+                        self.projections.insert(def.id, (def.clone(), ts));
+                    }
                 }
             }
         }
@@ -223,6 +255,11 @@ impl DurableState {
                 w.u64(ts.get());
                 put_row(w, row);
             }
+        }
+        w.len(self.projections.len());
+        for (def, created_at) in self.projections.values() {
+            put_projection_def(w, def);
+            w.u64(created_at.get());
         }
     }
 
@@ -281,12 +318,40 @@ impl DurableState {
             }
             tables.insert(table.def.id, table);
         }
-        Ok(Self {
+        let mut state = Self {
             visible_ts,
             catalog_version,
             tables,
             next_txn_id,
-        })
+            projections: BTreeMap::new(),
+        };
+        let n = r.count(15)?;
+        for _ in 0..n {
+            let def = get_projection_def(r)?;
+            let created_at = Timestamp::new(r.u64()?);
+            if created_at > visible_ts {
+                return Err(format!(
+                    "projection {} created after the checkpoint",
+                    def.id
+                ));
+            }
+            state.validate_projection(&def, Some(created_at))?;
+            state.projections.insert(def.id, (def, created_at));
+        }
+        let ddl = state.tables.len() + state.projections.len();
+        if state.catalog_version.get() != ddl as u64 {
+            return Err(format!(
+                "catalog version {} but {ddl} DDL statements",
+                state.catalog_version
+            ));
+        }
+        let mut created: Vec<Timestamp> = state.tables.values().map(|t| t.created_at).collect();
+        created.extend(state.projections.values().map(|(_, ts)| *ts));
+        created.sort();
+        if created.windows(2).any(|w| w[0] == w[1]) {
+            return Err("two DDL statements share a commit timestamp".to_owned());
+        }
+        Ok(state)
     }
 }
 
@@ -294,7 +359,7 @@ impl DurableState {
 mod tests {
     use super::*;
     use crate::record::{CatalogRecord, CommitRecord, RowMutation};
-    use nexdb_core::{ColumnDef, ColumnId, DataType};
+    use nexdb_core::{ColumnDef, ColumnId, DataType, ProjectionDef, ProjectionId};
 
     fn create(ts: u64, id: u32, name: &str) -> Record {
         create_at_version(ts, id, u64::from(id) + 1, name)
@@ -461,6 +526,58 @@ mod tests {
         let mut s = base();
         s.tables.get_mut(&TableId::ZERO).unwrap().created_at = Timestamp::new(5);
         assert!(decode_err(&s).contains("created after"));
+    }
+
+    #[test]
+    fn projections_are_validated_and_checkpointed() {
+        let mut s = base();
+        let proj = |id: u32, name: &str, cols: Vec<u16>| {
+            Record::Catalog(CatalogRecord {
+                commit_ts: Timestamp::new(3),
+                catalog_version: CatalogVersion::new(2),
+                change: CatalogChange::CreateProjection(ProjectionDef {
+                    id: ProjectionId::new(id),
+                    name: name.to_owned(),
+                    table: TableId::ZERO,
+                    columns: cols.into_iter().map(ColumnId::new).collect(),
+                }),
+            })
+        };
+        assert!(
+            s.validate(&proj(1, "p", vec![1]))
+                .unwrap_err()
+                .contains("projection id")
+        );
+        assert!(
+            s.validate(&proj(0, "p", vec![]))
+                .unwrap_err()
+                .contains("no columns")
+        );
+        assert!(
+            s.validate(&proj(0, "p", vec![1, 1]))
+                .unwrap_err()
+                .contains("duplicate")
+        );
+        assert!(
+            s.validate(&proj(0, "p", vec![7]))
+                .unwrap_err()
+                .contains("out of range")
+        );
+        s.validate_and_apply(&proj(0, "p", vec![1, 0])).unwrap();
+        assert_eq!(s.catalog_version, CatalogVersion::new(2));
+        let mut w = Writer::new();
+        s.encode(&mut w);
+        let decoded = DurableState::decode(&mut Reader::new(&w.into_bytes())).unwrap();
+        assert_eq!(decoded, s);
+        let mut bad = s.clone();
+        bad.catalog_version = CatalogVersion::new(5);
+        let mut w = Writer::new();
+        bad.encode(&mut w);
+        assert!(
+            DurableState::decode(&mut Reader::new(&w.into_bytes()))
+                .unwrap_err()
+                .contains("DDL statements")
+        );
     }
 
     #[test]

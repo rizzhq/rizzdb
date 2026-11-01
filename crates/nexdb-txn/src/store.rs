@@ -4,8 +4,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use nexdb_core::{
-    CatalogVersion, Error, KeyRange, Result, Row, RowId, SnapshotInterval, TableDef, TableId,
-    Timestamp, Value,
+    CatalogVersion, Error, KeyRange, ProjectionDef, ProjectionId, Result, Row, RowId,
+    SnapshotInterval, TableDef, TableId, Timestamp, Value,
 };
 use nexdb_log::{CatalogChange, CommitRecord, MutationOp, Record};
 
@@ -17,6 +17,14 @@ pub(crate) struct CatalogEntry {
     pub commit_ts: Timestamp,
     pub version: CatalogVersion,
     pub def: TableDef,
+}
+
+/// One `create_projection` step.
+#[derive(Clone, Debug)]
+pub(crate) struct ProjectionEntry {
+    pub commit_ts: Timestamp,
+    pub version: CatalogVersion,
+    pub def: ProjectionDef,
 }
 
 #[derive(Clone, Debug)]
@@ -50,7 +58,10 @@ pub struct GcStats {
 /// Version chains, key index and catalog history.
 #[derive(Debug, Default)]
 pub(crate) struct VersionStore {
+    /// Table DDL, ascending catalog version (versions are shared with `projections`).
     pub catalog: Vec<CatalogEntry>,
+    /// Projection DDL, ascending catalog version.
+    pub projections: Vec<ProjectionEntry>,
     /// Coverage lower bound: the highest horizon GC applied (or `visible_ts` after recovery).
     pub lower: Timestamp,
     /// Coverage upper bound: the last applied commit.
@@ -65,17 +76,54 @@ fn visible_in(chain: &[Version], ts: Timestamp) -> Option<&Row> {
 
 impl VersionStore {
     pub fn catalog_version_at(&self, ts: Timestamp) -> CatalogVersion {
-        self.catalog
+        let tables = self
+            .catalog
             .iter()
             .take_while(|e| e.commit_ts <= ts)
-            .last()
-            .map_or(CatalogVersion::ZERO, |e| e.version)
+            .map(|e| e.version);
+        let projections = self
+            .projections
+            .iter()
+            .take_while(|e| e.commit_ts <= ts)
+            .map(|e| e.version);
+        tables
+            .chain(projections)
+            .max()
+            .unwrap_or(CatalogVersion::ZERO)
     }
 
     pub fn latest_catalog_version(&self) -> CatalogVersion {
-        self.catalog
-            .last()
-            .map_or(CatalogVersion::ZERO, |e| e.version)
+        let t = self.catalog.last().map(|e| e.version);
+        let p = self.projections.last().map(|e| e.version);
+        t.max(p).unwrap_or(CatalogVersion::ZERO)
+    }
+
+    #[allow(dead_code)] // used by projection scans (Phase 4, work item 5)
+    pub fn projection_def(
+        &self,
+        version: CatalogVersion,
+        projection: ProjectionId,
+    ) -> Result<&ProjectionDef> {
+        self.projections
+            .iter()
+            .take_while(|e| e.version <= version)
+            .map(|e| &e.def)
+            .find(|d| d.id == projection)
+            .ok_or(Error::UnknownProjection { projection })
+    }
+
+    pub fn projection_by_name(&self, version: CatalogVersion, name: &str) -> Option<ProjectionId> {
+        self.projections
+            .iter()
+            .take_while(|e| e.version <= version)
+            .find(|e| e.def.name == name)
+            .map(|e| e.def.id)
+    }
+
+    /// Adds a projection definition created at `commit_ts`.
+    pub fn add_projection(&mut self, entry: ProjectionEntry) {
+        self.applied_through = self.applied_through.max(entry.commit_ts);
+        self.projections.push(entry);
     }
 
     pub fn table_def(&self, version: CatalogVersion, table: TableId) -> Result<&TableDef> {
@@ -305,7 +353,12 @@ impl crate::repr::Representation for VersionStore {
                     },
                     0,
                 ),
-                _ => unreachable!("only create_table exists in P0"),
+                CatalogChange::CreateProjection(def) => self.add_projection(ProjectionEntry {
+                    commit_ts: c.commit_ts,
+                    version: c.catalog_version,
+                    def: def.clone(),
+                }),
+                _ => unreachable!("no other DDL exists in P0"),
             },
         }
     }
