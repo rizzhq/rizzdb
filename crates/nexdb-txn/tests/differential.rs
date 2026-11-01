@@ -23,6 +23,7 @@ fn config() -> EngineConfig {
             segment_size: 4096,
             phase_probe: None,
         },
+        ..EngineConfig::default()
     }
 }
 

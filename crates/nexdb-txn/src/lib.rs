@@ -4,15 +4,19 @@
 //! Locks (Phase 2 spec, "Locks"): `commit` → `store`; the registry lock is a leaf. Every public
 //! operation takes the store lock at most once.
 
+mod executor;
 pub mod registry;
 pub mod repr;
 mod store;
+mod stream;
 mod sync;
 mod txn;
 
+pub use executor::{Executor, Step, ThreadExecutor};
 pub use registry::{SnapshotPin, SnapshotRegistry};
 pub use repr::Representation;
 pub use store::GcStats;
+pub use stream::Subscription;
 pub use txn::{ReadTxn, Txn};
 
 use nexdb_core::{
@@ -25,18 +29,125 @@ use crate::store::{CatalogEntry, ProjectionEntry, VersionStore, apply_and_publis
 use crate::sync::{Arc, AtomicBool, AtomicU64, Ordering, RwLock, read, write};
 
 /// Engine configuration.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone)]
 pub struct EngineConfig {
     /// Durable layer configuration.
     pub durable: DurableConfig,
+    /// Queue capacity of each commit-stream subscription (ADR 0003).
+    pub stream_capacity: usize,
+    /// Rows per column segment block (Phase 4).
+    pub block_rows: usize,
+    /// Records a maintenance step applies per projection.
+    pub pump_batch: usize,
+    /// Runs the maintenance task in the background; `None` means callers run `maintain()`.
+    pub executor: Option<std::sync::Arc<dyn Executor>>,
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        Self {
+            durable: DurableConfig::default(),
+            stream_capacity: 65_536,
+            block_rows: 1_024,
+            pump_batch: 1_024,
+            executor: None,
+        }
+    }
+}
+
+impl std::fmt::Debug for EngineConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EngineConfig")
+            .field("durable", &self.durable)
+            .field("stream_capacity", &self.stream_capacity)
+            .field("block_rows", &self.block_rows)
+            .field("pump_batch", &self.pump_batch)
+            .field("executor", &self.executor.is_some())
+            .finish()
+    }
 }
 
 pub(crate) struct CommitSection {
     pub durable: Durable,
+    /// Commit-stream subscriptions; pushed to inside the commit section (Phase 4, ADR 0003).
+    pub subscriptions: Vec<std::sync::Arc<Subscription>>,
 }
 
-/// The transactional engine.
+impl CommitSection {
+    /// Pushes a published record to every subscription; a full queue disconnects it.
+    pub fn publish(&mut self, record: &Record) {
+        if self.subscriptions.is_empty() {
+            return;
+        }
+        let record = std::sync::Arc::new(record.clone());
+        self.subscriptions.retain(|s| s.push(record.clone()));
+    }
+}
+
+/// A handle to the transactional engine. Background tasks hold a weak reference to the shared
+/// state and stop when the last handle is dropped.
 pub struct Engine {
+    inner: std::sync::Arc<EngineInner>,
+    /// Owned here (not by the inner state) so it is stopped before the inner state is released.
+    executor: Option<std::sync::Arc<dyn Executor>>,
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        if let Some(executor) = &self.executor {
+            executor.shutdown();
+        }
+    }
+}
+
+impl std::ops::Deref for Engine {
+    type Target = EngineInner;
+    fn deref(&self) -> &EngineInner {
+        &self.inner
+    }
+}
+
+impl std::fmt::Debug for Engine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.inner.fmt(f)
+    }
+}
+
+impl Engine {
+    fn start(mut inner: EngineInner) -> Self {
+        let executor = inner.config.executor.take();
+        let engine = Self {
+            inner: std::sync::Arc::new(inner),
+            executor: executor.clone(),
+        };
+        if let Some(executor) = executor {
+            let weak = std::sync::Arc::downgrade(&engine.inner);
+            executor.spawn(Box::new(move || match weak.upgrade() {
+                Some(inner) => inner.maintain(),
+                None => Step::Done,
+            }));
+        }
+        engine
+    }
+
+    /// Creates a database in an empty directory.
+    pub fn create(vfs: std::sync::Arc<dyn Vfs>, config: EngineConfig) -> Result<Self> {
+        let durable = Durable::create(vfs, config.durable.clone())?;
+        Ok(Self::start(EngineInner::from_durable(durable, config)))
+    }
+
+    /// Opens and recovers a database.
+    pub fn open(vfs: std::sync::Arc<dyn Vfs>, config: EngineConfig) -> Result<Self> {
+        let durable = Durable::open(vfs, config.durable.clone())?;
+        Ok(Self::start(EngineInner::from_durable(durable, config)))
+    }
+}
+
+/// The engine's shared state; reached through [`Engine`].
+pub struct EngineInner {
+    config: EngineConfig,
+    /// Serializes `maintain()`: it is the only structural writer of projections.
+    maintenance: std::sync::Mutex<()>,
     /// The commit section; a plain std mutex (not modelled by loom).
     pub(crate) commit: std::sync::Mutex<CommitSection>,
     pub(crate) poisoned: AtomicBool,
@@ -46,7 +157,7 @@ pub struct Engine {
     next_txn_id: AtomicU64,
 }
 
-impl std::fmt::Debug for Engine {
+impl std::fmt::Debug for EngineInner {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Engine")
             .field("visible_ts", &self.visible_ts())
@@ -54,8 +165,8 @@ impl std::fmt::Debug for Engine {
     }
 }
 
-impl Engine {
-    fn from_durable(durable: Durable) -> Self {
+impl EngineInner {
+    fn from_durable(durable: Durable, config: EngineConfig) -> Self {
         let state = durable.state();
         let mut store = VersionStore::default();
         // Catalog versions follow DDL order: sort all DDL by commit timestamp.
@@ -111,7 +222,12 @@ impl Engine {
         store.applied_through = state.visible_ts;
         let next_txn = state.next_txn_id.get();
         Self {
-            commit: std::sync::Mutex::new(CommitSection { durable }),
+            config,
+            maintenance: std::sync::Mutex::new(()),
+            commit: std::sync::Mutex::new(CommitSection {
+                durable,
+                subscriptions: Vec::new(),
+            }),
             poisoned: AtomicBool::new(false),
             visible_ts: AtomicU64::new(visible),
             store: RwLock::new(store),
@@ -120,14 +236,28 @@ impl Engine {
         }
     }
 
-    /// Creates a database in an empty directory.
-    pub fn create(vfs: std::sync::Arc<dyn Vfs>, config: EngineConfig) -> Result<Self> {
-        Ok(Self::from_durable(Durable::create(vfs, config.durable)?))
+    /// Subscribes to the commit stream at the current snapshot: returns `Tb = visible_ts`, a pin
+    /// at `Tb`, and a subscription whose first record is `Tb + 1`. Taken under the commit lock,
+    /// so no record is published between choosing `Tb` and registering (ADR 0003).
+    pub fn subscribe_at_current(
+        &self,
+    ) -> Result<(Timestamp, SnapshotPin, std::sync::Arc<Subscription>)> {
+        let Ok(mut section) = self.commit.lock() else {
+            return Err(Error::Poisoned);
+        };
+        let pin = SnapshotRegistry::pin_current(&self.registry, &self.visible_ts);
+        let sub = std::sync::Arc::new(Subscription::new(self.config.stream_capacity));
+        section.subscriptions.push(sub.clone());
+        Ok((pin.ts(), pin, sub))
     }
 
-    /// Opens and recovers a database.
-    pub fn open(vfs: std::sync::Arc<dyn Vfs>, config: EngineConfig) -> Result<Self> {
-        Ok(Self::from_durable(Durable::open(vfs, config.durable)?))
+    /// One maintenance step: advances every projection (Phase 4). The only code that changes a
+    /// projection's structure.
+    pub fn maintain(&self) -> Step {
+        let Ok(_guard) = self.maintenance.try_lock() else {
+            return Step::Idle; // another caller is maintaining
+        };
+        Step::Idle
     }
 
     /// The last published commit timestamp.
@@ -212,16 +342,27 @@ impl Engine {
             Err(e @ Error::TransactionTooLarge { .. }) => return Err(e),
             Err(e) => panic!("engine bug: durable layer rejected a validated create_table: {e}"),
         }
-        apply_and_publish(&self.store, &self.visible_ts, commit_ts, |store| {
-            store.add_table(
-                CatalogEntry {
-                    commit_ts,
-                    version,
-                    def,
-                },
-                0,
-            );
+        let published = Record::Catalog(CatalogRecord {
+            commit_ts,
+            catalog_version: version,
+            change: CatalogChange::CreateTable(def.clone()),
         });
+        apply_and_publish(
+            &self.store,
+            &self.visible_ts,
+            commit_ts,
+            |store| {
+                store.add_table(
+                    CatalogEntry {
+                        commit_ts,
+                        version,
+                        def,
+                    },
+                    0,
+                );
+            },
+            || section.publish(&published),
+        );
         Ok((id, commit_ts))
     }
 
@@ -277,13 +418,24 @@ impl Engine {
             }
         }
         let id = def.id;
-        apply_and_publish(&self.store, &self.visible_ts, commit_ts, |store| {
-            store.add_projection(ProjectionEntry {
-                commit_ts,
-                version,
-                def,
-            });
+        let published = Record::Catalog(CatalogRecord {
+            commit_ts,
+            catalog_version: version,
+            change: CatalogChange::CreateProjection(def.clone()),
         });
+        apply_and_publish(
+            &self.store,
+            &self.visible_ts,
+            commit_ts,
+            |store| {
+                store.add_projection(ProjectionEntry {
+                    commit_ts,
+                    version,
+                    def,
+                })
+            },
+            || section.publish(&published),
+        );
         Ok((id, commit_ts))
     }
 

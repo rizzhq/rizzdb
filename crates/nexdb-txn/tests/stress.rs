@@ -26,6 +26,7 @@ fn config() -> EngineConfig {
             segment_size: 1 << 16,
             phase_probe: None,
         },
+        ..EngineConfig::default()
     }
 }
 

@@ -368,15 +368,19 @@ impl crate::repr::Representation for VersionStore {
     }
 }
 
-/// Commit steps 5–6: apply under the store's write lock, then publish `visible_ts`. Readers only
-/// see versions with `commit_ts <= visible_ts`, so they never observe part of a transaction.
+/// Commit steps 5–6: apply under the store's write lock, run `before_publish` (the commit-stream
+/// push, Phase 4), then publish `visible_ts`. Readers only see versions with
+/// `commit_ts <= visible_ts`, so they never observe part of a transaction, and any snapshot that
+/// can observe the commit finds its record already queued.
 pub(crate) fn apply_and_publish(
     store: &RwLock<VersionStore>,
     visible: &AtomicU64,
     commit_ts: Timestamp,
     apply: impl FnOnce(&mut VersionStore),
+    before_publish: impl FnOnce(),
 ) {
     apply(&mut write(store));
+    before_publish();
     visible.store(commit_ts.get(), Ordering::Release);
 }
 
@@ -448,7 +452,13 @@ mod loom_tests {
                         })
                         .collect(),
                 };
-                apply_and_publish(&s1, &v1, Timestamp::new(2), |s| s.apply_commit(&record));
+                apply_and_publish(
+                    &s1,
+                    &v1,
+                    Timestamp::new(2),
+                    |s| s.apply_commit(&record),
+                    || (),
+                );
             });
             let read_ts = Timestamp::new(visible.load(Ordering::Acquire));
             let rows = read(&store).committed_at(TableId::ZERO, read_ts).len();
