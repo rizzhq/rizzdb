@@ -118,6 +118,9 @@ pub fn load_checkpoint(vfs: &dyn Vfs, m: &Manifest) -> Result<DurableState> {
         file: m.checkpoint.clone(),
         reason,
     };
+    if !vfs.list()?.contains(&m.checkpoint) {
+        return Err(corrupted("checkpoint file missing".to_owned()));
+    }
     let data = vfs.open(&m.checkpoint)?.read_all()?;
     if data.len() as u64 != m.checkpoint_len || crc32c::crc32c(&data) != m.checkpoint_crc {
         return Err(corrupted(
@@ -262,6 +265,24 @@ impl Checkpointer {
     }
 }
 
+/// Whether a directory without a valid manifest still holds data the protocol could have
+/// acknowledged: a WAL segment with a valid frame, or a checkpoint above timestamp 0 (which only
+/// a completed bootstrap followed by a checkpoint can write).
+pub fn holds_data(vfs: &dyn Vfs, names: &[String]) -> Result<bool> {
+    if names
+        .iter()
+        .any(|n| parse_checkpoint_name(n).is_some_and(|ts| ts > Timestamp::ZERO))
+    {
+        return Ok(true);
+    }
+    for (_, segment) in list_segments(vfs)? {
+        if has_valid_frame(&vfs.open(&segment)?.read_all()?) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Bootstrap (ADR 0012): refuses a directory that holds a database, removes leftovers of an
 /// interrupted bootstrap, and durably writes the empty checkpoint and `MANIFEST-1`.
 pub fn bootstrap(vfs: Arc<dyn Vfs>, probe: Option<PhaseProbe>) -> Result<Checkpointer> {
@@ -270,10 +291,8 @@ pub fn bootstrap(vfs: Arc<dyn Vfs>, probe: Option<PhaseProbe>) -> Result<Checkpo
     if newest_valid_manifest(vfs.as_ref(), &names)?.is_some() {
         return Err(Error::DatabaseExists);
     }
-    for (_, segment) in list_segments(vfs.as_ref())? {
-        if has_valid_frame(&vfs.open(&segment)?.read_all()?) {
-            return Err(Error::DatabaseExists);
-        }
+    if holds_data(vfs.as_ref(), &names)? {
+        return Err(Error::DatabaseExists);
     }
     for name in &names {
         vfs.remove(name)?;
@@ -281,9 +300,10 @@ pub fn bootstrap(vfs: Arc<dyn Vfs>, probe: Option<PhaseProbe>) -> Result<Checkpo
     if !names.is_empty() {
         vfs.sync_dir()?;
     }
-    let mut checkpointer = Checkpointer::new(vfs, None, probe.clone());
+    // The bootstrap checkpoint is reported as `Create`, not as a regular checkpoint.
+    let mut checkpointer = Checkpointer::new(vfs, None, None);
     checkpointer.write(&DurableState::default())?;
-    mark(probe.as_ref(), Phase::Create);
+    checkpointer.set_probe(probe);
     Ok(checkpointer)
 }
 
@@ -405,6 +425,22 @@ mod tests {
             load_checkpoint(&vfs, &m),
             Err(Error::CheckpointCorrupted { .. })
         ));
+    }
+
+    #[test]
+    fn checkpoint_state_must_match_manifest_timestamp() {
+        let vfs = SimVfs::new(1);
+        let mut c = bootstrap(Arc::new(vfs.clone()), None).unwrap();
+        c.write(&state_at(2)).unwrap();
+        let mut m = c.manifest().unwrap().clone();
+        m.checkpoint_ts = Timestamp::new(3);
+        assert!(
+            matches!(load_checkpoint(&vfs, &m), Err(Error::CheckpointCorrupted { reason, .. }) if reason.contains("manifest says"))
+        );
+        m.checkpoint = checkpoint_name(Timestamp::new(9));
+        assert!(
+            matches!(load_checkpoint(&vfs, &m), Err(Error::CheckpointCorrupted { reason, .. }) if reason.contains("missing"))
+        );
     }
 
     #[test]
