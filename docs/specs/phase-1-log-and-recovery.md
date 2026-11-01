@@ -447,22 +447,37 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
-| 1 | `nexdb-log` crate, new errors, `Vfs`, `StdVfs`, `SimVfs` | `SimVfs` unit tests for rules 1–6; `StdVfs` smoke test in a temp dir | — | Implemented | 675cea2 |
-| 2 | Records and codec | Round-trip and determinism proptests; decoder never panics on arbitrary or mutated input | 1 | Implemented | da1c9a0 |
-| 3 | WAL writer and reader | Rollover with dir sync; oversized frames; frame validation; skipping; tail and contiguity rules; poisoning | 2 | Implemented | 093d355 |
-| 4 | `DurableState`, checkpoint and manifest formats, checkpointer, bootstrap | Validate/apply rules tested; checkpoint ordering, numbering and no-op tested on `SimVfs` | 3 | Implemented | 5658753 |
-| 5 | Recovery (incl. re-persist and orphan cleanup), `Durable` facade, model accessors | Corruption tests (criterion 5); idempotency | 4 | Implemented | 6db687d |
-| 6 | Crash harness, fault-injection test | Exit criteria 1–4 with coverage minimums | 5 | Implemented | 835f540 |
+| 1 | `nexdb-log` crate, new errors, `Vfs`, `StdVfs`, `SimVfs` | `SimVfs` unit tests for rules 1–6; `StdVfs` smoke test in a temp dir | — | Implemented, agent-reviewed | 675cea2 |
+| 2 | Records and codec | Round-trip and determinism proptests; decoder never panics on arbitrary or mutated input | 1 | Implemented, agent-reviewed | da1c9a0 |
+| 3 | WAL writer and reader | Rollover with dir sync; oversized frames; frame validation; skipping; tail and contiguity rules; poisoning | 2 | Implemented, agent-reviewed | 093d355 |
+| 4 | `DurableState`, checkpoint and manifest formats, checkpointer, bootstrap | Validate/apply rules tested; checkpoint ordering, numbering and no-op tested on `SimVfs` | 3 | Implemented, agent-reviewed | 5658753 |
+| 5 | Recovery (incl. re-persist and orphan cleanup), `Durable` facade, model accessors | Corruption tests (criterion 5); idempotency | 4 | Implemented, agent-reviewed | 6db687d |
+| 6 | Crash harness, fault-injection test | Exit criteria 1–4 with coverage minimums | 5 | Implemented, agent-reviewed | 835f540 |
 
 ## Implementation notes
 
 - **Crash-harness coverage (item 6).** Halts observed over 5 000 seeds on 2026-11-01, by the
-  phase the probe reported: `Create` 37, `Append` 271, `Rollover` 18, `CheckpointWrite` 135,
-  `ManifestWrite` 118, `CheckpointCleanup` 146, `RecoveryRead` 1 270, `RecoveryRepersist`
-  1 811, `RecoveryCleanup` 553. The minimums are about 25 % of these. Each cycle opens the
-  crashed directory directly (with the halt armed), so halts also land in recovery steps 4–5;
-  a completed open is verified immediately and a final clean open is verified and checked for
-  idempotency. The harness runs in about 9 s in a debug build.
+  phase the probe reported: `Create` 96 (bootstrap's own checkpoint counts as `Create`),
+  `Append` 267, `Rollover` 16, `CheckpointWrite` 105, `ManifestWrite` 74, `CheckpointCleanup`
+  134, `RecoveryRead` 1 043, `RecoveryRepersist` 1 396, `RecoveryCleanup` 543. The minimums are
+  about 25 % of these. Each cycle opens the crashed directory directly (with the halt armed),
+  so halts also land in recovery steps 4–5. After each crash, an identical crash copy is
+  recovered cleanly and checked for bounds, model equality and idempotency (full state and
+  file contents). Any failure that is not the armed halt fails the test. The harness runs in
+  about 10 s in a debug build.
+- **Embedded frame in a torn tail (known limitation).** The in-flight frame's payload carries
+  user data. If a crash destroys that frame's header and its payload happens to contain a
+  complete valid frame for the same timestamp (CRC included), the reader sees "a valid frame
+  after an invalid one" and reports `WalCorrupted`, so the database does not open although
+  nothing acknowledged is damaged. Random data hits this with negligible probability; crafted
+  `Text` can trigger it on purpose. Test:
+  `wal::tests::embedded_frame_in_torn_tail_is_reported_as_corruption`. Masking payloads with a
+  per-database keystream would close it; open decision for the human review.
+- **`halt_after(n)`** is relative: it lets `n` more calls succeed from the moment it is called.
+- **Decoder allocation** is linear in the input but amplified (about 24 bytes of `Value` per
+  1-byte NULL), so a 16 MiB payload can allocate a few hundred MiB. Accepted for P0.
+- **Rollover header `sync()`** is kept as specified, although the following frame's `sync()`
+  would also persist it.
 - **Phase probe.** A phase is recorded when its step starts and kept until the next step
   starts; the harness reads the probe right after the call in which the halt first occurred.
 - **Fault injection (item 6).** 1 000 seeds; the fault is one of `fail_writes(1.0)`,
@@ -504,6 +519,21 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 | spec | agent round 2 | L coverage categories ill-defined | `PhaseProbe` set by the implementation at step boundaries |
 | spec | agent round 2 | L first-segment header rule; checkpoint load validation; `next_txn_id` start; fault toggling; segment sizes; deleted `RowId`s | All stated in the spec |
 | spec | agent round 2 | L plan and ADR 0011 still mention truncation | Plan Phase 1 bullet and ADR 0011 updated |
+| 1–3 | agent code review | M1 torn last header skipped the contiguity check, hiding a missing segment | Name contiguity checked before accepting a torn header; unit test |
+| 1–3 | agent code review | M2 torn frame embedding a valid frame makes the database unopenable | Recorded as known limitation with a deterministic test; decision pending |
+| 1–3 | agent code review | M3 per-sector mixing untested | Test that a zero sector precedes a data sector for some seed |
+| 1–3 | agent code review | L1 underflow on segment 0 | Segment 0 is corruption; saturating arithmetic |
+| 1–3 | agent code review | L2 `Writer::len` could panic | Saturates; oversized records rejected before writing |
+| 1–3 | agent code review | L3 rename replayed by name | Rename moves only the renamed file object; test |
+| 1–3 | agent code review | L4–L6 halt semantics, allocation bound, header sync | Recorded in Implementation notes |
+| 1–3 | agent code review | Survivors M16/17, M19, M20, M30, M38 and missing tests (golden bytes, NaN, frame validation, write/rollover poisoning) | Tests added for each |
+| 4–6 | agent code review | 1 harness accepted errors not caused by the halt | Every failure must be the halt (`Io` / `CommitOutcomeUnknown`); a cycle without a halt must commit everything |
+| 4–6 | agent code review | 2 no test for "cleanup only after own synced manifest" | `recovery_does_not_clean_up_after_an_unsynced_manifest` |
+| 4–6 | agent code review | 3 checkpoint CRC untested for corruption that decodes | Text-byte flip and truncation tests |
+| 4–6 | agent code review | 4 bootstrap `DatabaseExists` on WAL frames untested | `create_refuses_a_directory_with_data` |
+| 4–6 | agent code review | 5–7 load rules, in-segment density, `.tmp` cleanup untested | Tests added |
+| 4–6 | agent code review | 8 bootstrap would erase a checkpoint above 0; missing checkpoint gave `Io` | Such a checkpoint marks the directory as a database (`DatabaseExists` / `ManifestMissing`); missing checkpoint is `CheckpointCorrupted` |
+| 4–6 | agent code review | 9 oracle and fault-test gaps | Table definitions compared; idempotency after every recovery with full state; fault test also crashes without a restart; 2–3 cycles; bootstrap phases counted as `Create` |
 
 ## Retro
 
