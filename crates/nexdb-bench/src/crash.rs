@@ -4,7 +4,7 @@
 //! flight had an unknown outcome; contents are compared by key (RowIds of lost inserts may
 //! differ), and the rebuilt projection and index must answer like the row store.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -70,18 +70,23 @@ fn check_representations(engine: &Engine, expected: &Contents) {
         "projection rebuilt"
     );
     assert!(engine.wait_for_index(INDEX, ts, wait), "index rebuilt");
-    let mut per_category: BTreeMap<Arc<str>, (i64, i128)> = BTreeMap::new();
-    for (cat, value) in expected.values() {
+    // Per category: count, SUM(value) (`None` if all values are NULL), keys.
+    let mut per_category: BTreeMap<Arc<str>, (i64, Option<i64>, BTreeSet<i64>)> = BTreeMap::new();
+    for (key, (cat, value)) in expected {
         let e = per_category.entry(cat.clone()).or_default();
         e.0 += 1;
-        e.1 += i128::from(value.unwrap_or(0));
+        if let Some(v) = value {
+            e.1 = Some(e.1.unwrap_or(0) + v);
+        }
+        e.2.insert(*key);
     }
     let tx = engine.begin();
     let q = Query::table("items")
         .group_by(["category"])
         .agg(nexdb_core::query::count_star())
+        .agg(nexdb_core::query::sum("value"))
         .force_access_path(AccessPath::Column);
-    let counts: BTreeMap<Arc<str>, i64> = execute(&tx, &q)
+    let aggregates: BTreeMap<Arc<str>, (i64, Option<i64>)> = execute(&tx, &q)
         .expect("column aggregate")
         .rows
         .into_iter()
@@ -89,23 +94,29 @@ fn check_representations(engine: &Engine, expected: &Contents) {
             let (Value::Text(c), Value::Int64(n)) = (&r[0], &r[1]) else {
                 panic!("shape")
             };
-            (c.clone(), *n)
+            let sum = match r[2] {
+                Value::Int64(s) => Some(s),
+                _ => None,
+            };
+            (c.clone(), (*n, sum))
         })
         .collect();
-    let expected_counts: BTreeMap<Arc<str>, i64> = per_category
+    let expected_aggregates: BTreeMap<Arc<str>, (i64, Option<i64>)> = per_category
         .iter()
-        .map(|(c, (n, _))| (c.clone(), *n))
+        .map(|(c, (n, s, _))| (c.clone(), (*n, *s)))
         .collect();
-    assert_eq!(counts, expected_counts, "column-path counts after recovery");
-    for (cat, (n, _)) in &per_category {
-        let rows = tx
+    assert_eq!(
+        aggregates, expected_aggregates,
+        "column-path COUNT and SUM after recovery"
+    );
+    for (cat, (_, _, keys)) in &per_category {
+        let found: BTreeSet<i64> = tx
             .index_lookup(INDEX, &Value::Text(cat.clone()))
-            .expect("index lookup");
-        assert_eq!(
-            rows.len() as i64,
-            *n,
-            "index lookup of {cat} after recovery"
-        );
+            .expect("index lookup")
+            .iter()
+            .map(|(_, row)| change_of(row).0)
+            .collect();
+        assert_eq!(&found, keys, "index lookup of {cat} after recovery");
     }
 }
 
@@ -227,7 +238,7 @@ pub struct RecoveryTimes {
     pub rows: i64,
     /// Writing the checkpoint before the crash.
     pub checkpoint: Duration,
-    /// Checkpoint and WAL bytes on the file system before the crash.
+    /// Durable checkpoint, manifest and WAL bytes on the file system before the crash.
     pub bytes: usize,
     /// `Engine::open` (checkpoint load, WAL replay, re-persist).
     pub open: Duration,
@@ -261,7 +272,7 @@ pub fn recovery_times(rows: i64, tail: usize, seed: u64) -> RecoveryTimes {
         tx.commit().expect("commit");
     }
     drop(engine);
-    let bytes = vfs.resident_bytes();
+    let bytes = vfs.durable_bytes();
     let crashed = vfs.crash(seed);
     let t = Instant::now();
     let engine = Engine::open(Arc::new(crashed), engine_config(None)).expect("recover");

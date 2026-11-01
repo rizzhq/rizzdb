@@ -264,6 +264,28 @@ impl SimVfs {
             .sum()
     }
 
+    /// Bytes of all durable names' durable contents (test helper): what a crash right now
+    /// would keep at most.
+    pub fn durable_bytes(&self) -> usize {
+        let inner = self.lock();
+        inner
+            .durable
+            .values()
+            .map(|id| inner.files[id].durable.len())
+            .sum()
+    }
+
+    /// Heap bytes the file objects' buffers hold, including growth slack (test helper; for
+    /// subtracting the simulated file system from heap measurements).
+    pub fn heap_bytes(&self) -> usize {
+        let inner = self.lock();
+        inner
+            .files
+            .values()
+            .map(|f| f.current.capacity() + f.durable.capacity())
+            .sum()
+    }
+
     /// Number of file objects held (test helper).
     pub fn file_objects(&self) -> usize {
         self.lock().files.len()
@@ -565,6 +587,8 @@ mod tests {
         drop(handle);
         assert_eq!(vfs.file_objects(), 1);
         assert_eq!(vfs.resident_bytes(), 20);
+        assert_eq!(vfs.durable_bytes(), 10);
+        assert!(vfs.heap_bytes() >= 20);
         // A removal not yet durable keeps the object (a crash may restore the entry).
         vfs.remove("b").unwrap();
         assert_eq!(vfs.file_objects(), 1);
@@ -574,6 +598,12 @@ mod tests {
         assert_eq!(vfs.file_objects(), 0);
         assert_eq!(vfs.appended_bytes(""), 4106);
         assert_eq!(vfs.appended_bytes("a"), 4096);
+        write(&vfs, "c", &[3; 7], false);
+        assert_eq!(
+            vfs.durable_bytes(),
+            0,
+            "unsynced data and names are not durable"
+        );
     }
 
     #[test]

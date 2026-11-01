@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use nexdb_core::query::{AccessPath, Query, col, count_star, lit, sum};
 use nexdb_core::{Error, IndexId, ProjectionId, Timestamp, Value};
-use nexdb_query::{Reader, execute};
+use nexdb_query::{Reader, execute, execute_traced};
 use nexdb_txn::Engine;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -94,6 +94,10 @@ pub struct Counters {
     pub index_answered: AtomicUsize,
     /// Forced index executions not covered.
     pub index_not_covered: AtomicUsize,
+    /// Unforced (automatically planned) executions, checked against the row path.
+    pub auto_answered: AtomicUsize,
+    /// Unforced executions that fell back to the row store after `NotCovered`.
+    pub auto_fallbacks: AtomicUsize,
     /// Compaction requests, rebuild requests, checkpoints.
     pub compactions_requested: AtomicUsize,
     /// Index rebuild requests.
@@ -117,12 +121,37 @@ pub struct Report {
     pub elapsed: Duration,
 }
 
+/// The page size `/proc/self/statm` counts in: from the kernel's `KernelPageSize` of the first
+/// mapping in `/proc/self/smaps`, 4 KiB if unavailable.
+fn page_size() -> u64 {
+    std::fs::read_to_string("/proc/self/smaps")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("KernelPageSize:"))
+                .and_then(|v| v.trim().trim_end_matches("kB").trim().parse::<u64>().ok())
+        })
+        .map_or(4_096, |kb| kb * 1_024)
+}
+
 /// Process resident set size in bytes (Linux), 0 if unavailable.
 pub fn resident_bytes() -> u64 {
     std::fs::read_to_string("/proc/self/statm")
         .ok()
         .and_then(|s| s.split_whitespace().nth(1)?.parse::<u64>().ok())
-        .map_or(0, |pages| pages * 16_384)
+        .map_or(0, |pages| pages * page_size())
+}
+
+/// Ends the run when the owning thread panics, so a failed assertion is reported at once
+/// instead of freezing the oracle's watermark (the thread's marker stays set) until the end.
+struct StopOnPanic<'a>(&'a AtomicBool);
+
+impl Drop for StopOnPanic<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.store(true, Ordering::Release);
+        }
+    }
 }
 
 /// No operation in flight.
@@ -141,8 +170,8 @@ fn facet_query(category: &Arc<str>) -> Query {
         .agg(count_star())
 }
 
-/// Runs `q` on the row path and, with `cross_check`, on `paths`; the forced results must equal
-/// the row result.
+/// Runs `q` on the row path and, with `cross_check`, on `paths` and unforced; the forced and
+/// automatically planned results must equal the row result.
 fn run_checked(
     reader: &impl Reader,
     q: &Query,
@@ -171,6 +200,15 @@ fn run_checked(
                 }
                 Err(e) => panic!("{path:?}: {e:?}"),
             }
+        }
+        let (auto, trace) = execute_traced(reader, q).expect("automatic path");
+        assert_eq!(
+            auto, row,
+            "automatic path {trace:?} diverges from the row path: {q:?}"
+        );
+        counters.auto_answered.fetch_add(1, Ordering::Relaxed);
+        if trace.fallback {
+            counters.auto_fallbacks.fetch_add(1, Ordering::Relaxed);
         }
     }
     row
@@ -280,6 +318,7 @@ pub fn run(engine: &Engine, rows: i64, cfg: &WorkloadConfig, initial: Vec<Commit
             let (zipf, next_id, done, shadow, counters) =
                 (&zipf, &next_id, &done, &shadow, &counters);
             scope.spawn(move || {
+                let _stop = StopOnPanic(done);
                 let mut rng = ChaCha8Rng::seed_from_u64(cfg.seed * 1000 + w as u64);
                 #[allow(clippy::cast_precision_loss)]
                 let interval = cfg
@@ -367,6 +406,7 @@ pub fn run(engine: &Engine, rows: i64, cfg: &WorkloadConfig, initial: Vec<Commit
                 (&zipf, &next_id, &done, &shadow, &counters, &pin_ts, &gate);
             let marker = &markers[cfg.writers + r];
             scope.spawn(move || {
+                let _stop = StopOnPanic(done);
                 let mut rng = ChaCha8Rng::seed_from_u64(cfg.seed * 1000 + 500 + r as u64);
                 while !done.load(Ordering::Acquire) {
                     let max_key = next_id.load(Ordering::Relaxed);
@@ -409,6 +449,7 @@ pub fn run(engine: &Engine, rows: i64, cfg: &WorkloadConfig, initial: Vec<Commit
         }
         // Control thread: GC, compaction, rebuilds, checkpoints, rolling history pin.
         scope.spawn(|| {
+            let _stop = StopOnPanic(&done);
             let mut history = engine.read_at(engine.visible_ts()).expect("pin");
             let (mut last_pin, mut last_compact, mut last_rebuild, mut last_ckpt) = (
                 Instant::now(),
@@ -437,7 +478,7 @@ pub fn run(engine: &Engine, rows: i64, cfg: &WorkloadConfig, initial: Vec<Commit
                     s.pending(),
                 ));
             };
-            while started.elapsed() < cfg.duration {
+            while started.elapsed() < cfg.duration && !done.load(Ordering::Acquire) {
                 std::thread::sleep(cfg.gc_every);
                 if last_oracle.elapsed() >= cfg.oracle_every {
                     oracle_round(&shadow);

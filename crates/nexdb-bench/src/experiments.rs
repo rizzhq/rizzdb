@@ -139,6 +139,7 @@ pub fn v1(rows: i64, seed: u64) -> (Vec<V1Point>, Duration) {
         ));
         engine.gc();
         let delta_rows = engine.projection_delta_len(PROJECTION).expect("projection");
+        assert_eq!(delta_rows, n, "achieved delta fraction");
         let view = engine.read_at(engine.visible_ts()).expect("pin");
         let rq = q.clone().force_access_path(AccessPath::Row);
         let cq = q.clone().force_access_path(AccessPath::Column);
@@ -164,7 +165,9 @@ pub fn v1(rows: i64, seed: u64) -> (Vec<V1Point>, Duration) {
         );
         points.push(point);
     }
-    // Reported only: segment decode + aggregate directly on the column API.
+    // Reported only: segment decode + aggregate directly on the column API. The API exposes
+    // values only (no dictionary codes or typed blocks), so this still materializes a `Value`
+    // per cell: it is a lower bound for the current API, not for the representation.
     let tx = engine.begin();
     let projected: Vec<_> = tx
         .scan(ITEMS)
@@ -294,6 +297,25 @@ pub fn v3(rows: i64, seed: u64) -> Vec<V3Point> {
     points
 }
 
+/// Growth of `lag` over `window`: the least-squares slope of lag (s) against `at` (s), times
+/// the window. Zero for fewer than two samples.
+pub fn growth(at: &[Duration], lag: &[Duration], window: Duration) -> f64 {
+    #[allow(clippy::cast_precision_loss)]
+    let n = at.len() as f64;
+    if at.len() < 2 {
+        return 0.0;
+    }
+    let x: Vec<f64> = at.iter().map(Duration::as_secs_f64).collect();
+    let y: Vec<f64> = lag.iter().map(Duration::as_secs_f64).collect();
+    let (mx, my) = (x.iter().sum::<f64>() / n, y.iter().sum::<f64>() / n);
+    let sxy: f64 = x.iter().zip(&y).map(|(a, b)| (a - mx) * (b - my)).sum();
+    let sxx: f64 = x.iter().map(|a| (a - mx) * (a - mx)).sum();
+    if sxx == 0.0 {
+        return 0.0;
+    }
+    sxy / sxx * window.as_secs_f64()
+}
+
 /// V2 outcome at one rate.
 #[derive(Debug, Clone)]
 pub struct V2Result {
@@ -305,8 +327,11 @@ pub struct V2Result {
     pub projection_lag: [Duration; 3],
     /// p50 / p99 / max index lag.
     pub index_lag: [Duration; 3],
-    /// Mean lag in the first and last third of the window (projection, index), for growth.
+    /// Mean lag in the first and last third of the window (projection, index), reported only.
     pub thirds: [[Duration; 2]; 2],
+    /// Lag growth over the window from a least-squares fit of lag against time, in seconds
+    /// (projection, index).
+    pub growth: [f64; 2],
     /// Disconnect resets during the window.
     pub disconnects: usize,
     /// Whether compaction ran every 10 s during the window.
@@ -314,14 +339,12 @@ pub struct V2Result {
 }
 
 impl V2Result {
-    /// Sustained: ≥ 95 % of the target, no disconnect, lag not growing (last third at most
-    /// twice the first third plus 10 ms).
+    /// Sustained: ≥ 95 % of the target, no disconnect, and lag not growing: the fitted growth
+    /// over the window is at most 10 ms for both the projection and the index.
     pub fn sustained(&self) -> bool {
-        let grows = |t: [Duration; 2]| t[1] > t[0] * 2 + Duration::from_millis(10);
         self.achieved_rows_per_s >= 0.95 * self.target_rows_per_s
             && self.disconnects == 0
-            && !grows(self.thirds[0])
-            && !grows(self.thirds[1])
+            && self.growth.iter().all(|g| *g <= 0.010)
     }
 }
 
@@ -335,12 +358,17 @@ pub fn v2(
     with_compaction: bool,
     seed: u64,
 ) -> V2Result {
+    // Drain the backlog of a previous run, so lag is measured from this window's commits only.
+    let drain = Duration::from_secs(600);
+    assert!(engine.wait_for_coverage(PROJECTION, engine.visible_ts(), drain));
+    assert!(engine.wait_for_index(INDEX, engine.visible_ts(), drain));
+    std::thread::sleep(Duration::from_secs(1));
     let published: Mutex<VecDeque<(Timestamp, Instant)>> = Mutex::new(VecDeque::new());
     let done = AtomicBool::new(false);
     let committed_rows = AtomicUsize::new(0);
     let disconnects_before = engine.index_stats().disconnects.load(Ordering::Relaxed)
         + engine.projection_stats().resets.load(Ordering::Relaxed);
-    let samples: Mutex<Vec<(Duration, Duration)>> = Mutex::new(Vec::new());
+    let samples: Mutex<Vec<(Duration, Duration, Duration)>> = Mutex::new(Vec::new());
     let started = Instant::now();
     std::thread::scope(|scope| {
         scope.spawn(|| {
@@ -403,12 +431,17 @@ pub fn v2(
                 };
                 let pl = lag(engine.projection_coverage(PROJECTION).map(|c| c.upper));
                 let il = lag(engine.index_coverage(INDEX).map(|c| c.upper));
-                samples.lock().expect("samples").push((pl, il));
+                samples
+                    .lock()
+                    .expect("samples")
+                    .push((now - started, pl, il));
             }
         });
     });
     let samples = samples.into_inner().expect("samples");
-    let (p, i): (Vec<Duration>, Vec<Duration>) = samples.iter().copied().unzip();
+    let at: Vec<Duration> = samples.iter().map(|s| s.0).collect();
+    let p: Vec<Duration> = samples.iter().map(|s| s.1).collect();
+    let i: Vec<Duration> = samples.iter().map(|s| s.2).collect();
     let stats = |v: &[Duration]| {
         [
             percentile(v, 50.0),
@@ -435,13 +468,14 @@ pub fn v2(
             [third(&p, false), third(&p, true)],
             [third(&i, false), third(&i, true)],
         ],
+        growth: [growth(&at, &p, window), growth(&at, &i, window)],
         disconnects: engine.index_stats().disconnects.load(Ordering::Relaxed)
             + engine.projection_stats().resets.load(Ordering::Relaxed)
             - disconnects_before,
         with_compaction,
     };
     println!(
-        "V2 target {rate} rows/s{}: achieved {achieved:.0}, projection lag p50/p99/max {:?}, index lag {:?}, thirds {:?}, disconnects {}, sustained {}",
+        "V2 target {rate} rows/s{}: achieved {achieved:.0}, projection lag p50/p99/max {:?}, index lag {:?}, thirds {:?}, growth {:?} s, disconnects {}, sustained {}",
         if with_compaction {
             " (+compaction)"
         } else {
@@ -450,6 +484,7 @@ pub fn v2(
         r.projection_lag,
         r.index_lag,
         r.thirds,
+        r.growth,
         r.disconnects,
         r.sustained()
     );
@@ -471,16 +506,21 @@ pub fn background_engine(rows: i64, seed: u64) -> (Engine, Arc<ThreadExecutor>, 
 pub struct Latencies {
     /// Per operation: p50, p95, p99, count.
     pub ops: BTreeMap<&'static str, ([Duration; 3], usize)>,
+    /// Per forced-path operation: executions refused with `NotCovered` (not in `ops`).
+    pub not_covered: BTreeMap<&'static str, usize>,
     /// Reader snapshot lifetimes p50 / p99.
     pub pins: [Duration; 2],
     /// Projection delta rows: max and p99 of samples.
     pub delta_backlog: [usize; 2],
     /// Row-store versions: max and p99 of samples.
     pub version_backlog: [usize; 2],
-    /// WAL bytes / logical bytes, and (WAL + checkpoint) / logical bytes.
+    /// WAL bytes / logical bytes, and (WAL + checkpoint + manifest) / logical bytes, with a
+    /// checkpoint every 10 s.
     pub write_amplification: [f64; 2],
     /// Segment rows built per second during the run.
     pub compaction_rows_per_s: f64,
+    /// Mean duration of a segment build (compaction) during the run.
+    pub compaction_mean: Duration,
     /// Committed transactions per second.
     pub commits_per_s: f64,
 }
@@ -504,7 +544,9 @@ pub fn latency(rows: i64, window: Duration, commit_rate: f64, seed: u64) -> Late
     let zipf = Zipf::default();
     let wal0 = vfs.appended_bytes("wal-");
     let ckpt0 = vfs.appended_bytes("checkpoint-");
+    let manifest0 = vfs.appended_bytes("MANIFEST-");
     let built0 = (
+        engine.projection_stats().builds.load(Ordering::Relaxed),
         engine.projection_stats().rows_built.load(Ordering::Relaxed),
         engine
             .projection_stats()
@@ -515,6 +557,7 @@ pub fn latency(rows: i64, window: Duration, commit_rate: f64, seed: u64) -> Late
     let logical = AtomicUsize::new(0);
     let commits = AtomicUsize::new(0);
     let samples: Mutex<BTreeMap<&'static str, Vec<Duration>>> = Mutex::new(BTreeMap::new());
+    let not_covered: Mutex<BTreeMap<&'static str, usize>> = Mutex::new(BTreeMap::new());
     let pins: Mutex<Vec<Duration>> = Mutex::new(Vec::new());
     let backlogs: Mutex<(Vec<usize>, Vec<usize>)> = Mutex::new((Vec::new(), Vec::new()));
     let next_id = std::sync::atomic::AtomicI64::new(rows);
@@ -573,6 +616,19 @@ pub fn latency(rows: i64, window: Duration, commit_rate: f64, seed: u64) -> Late
         }
         for r in 0..2u64 {
             let (record, done, zipf, pins, next_id) = (&record, &done, &zipf, &pins, &next_id);
+            let not_covered = &not_covered;
+            let timed =
+                move |name: &'static str, t: Instant, result: nexdb_core::Result<_>| match result {
+                    Ok(_) => record(name, t.elapsed()),
+                    Err(nexdb_core::Error::NotCovered { .. }) => {
+                        *not_covered
+                            .lock()
+                            .expect("not covered")
+                            .entry(name)
+                            .or_default() += 1;
+                    }
+                    Err(e) => panic!("{name}: {e:?}"),
+                };
             let engine = &engine;
             scope.spawn(move || {
                 let mut rng = ChaCha8Rng::seed_from_u64(seed * 10 + 5 + r);
@@ -591,18 +647,18 @@ pub fn latency(rows: i64, window: Duration, commit_rate: f64, seed: u64) -> Late
                             let q = Query::table("items")
                                 .filter(col("category").eq(lit(Value::Text(c))))
                                 .agg(count_star());
-                            if execute(&tx, &q.force_access_path(AccessPath::Index)).is_ok() {
-                                record("index facet count (Zipf category)", t.elapsed());
-                            }
+                            timed(
+                                "index facet count (Zipf category)",
+                                t,
+                                execute(&tx, &q.force_access_path(AccessPath::Index)),
+                            );
                         }
                         _ => {
                             let q = Query::table("items")
                                 .group_by(["category"])
                                 .agg(sum("value"))
                                 .force_access_path(AccessPath::Column);
-                            if execute(&tx, &q).is_ok() {
-                                record("column aggregate scan", t.elapsed());
-                            }
+                            timed("column aggregate scan", t, execute(&tx, &q));
                         }
                     }
                     drop(tx);
@@ -611,27 +667,45 @@ pub fn latency(rows: i64, window: Duration, commit_rate: f64, seed: u64) -> Late
             });
         }
         scope.spawn(|| {
-            let (mut last_compact, mut last_sample) = (Instant::now(), Instant::now());
+            let now = Instant::now();
+            let (mut last_compact, mut last_sample, mut last_versions, mut last_ckpt) =
+                (now, now, now, now);
             while started.elapsed() < window {
                 std::thread::sleep(Duration::from_millis(10));
                 if last_sample.elapsed() >= Duration::from_millis(100) {
                     engine.gc();
-                    let mut b = backlogs.lock().expect("backlogs");
-                    b.0.push(engine.projection_delta_len(PROJECTION).unwrap_or(0));
-                    b.1.push(engine.version_count(ITEMS));
+                    let delta = engine.projection_delta_len(PROJECTION).unwrap_or(0);
+                    backlogs.lock().expect("backlogs").0.push(delta);
                     last_sample = Instant::now();
+                }
+                // Counting versions walks the row store under its read lock, which delays
+                // commits; sample it once a second and report how long it holds the lock.
+                if last_versions.elapsed() >= Duration::from_secs(1) {
+                    let t = Instant::now();
+                    let versions = engine.version_count(ITEMS);
+                    record("version count sample (store read lock)", t.elapsed());
+                    backlogs.lock().expect("backlogs").1.push(versions);
+                    last_versions = Instant::now();
                 }
                 if last_compact.elapsed() >= Duration::from_secs(10) {
                     engine.compact(PROJECTION);
                     last_compact = Instant::now();
+                }
+                if last_ckpt.elapsed() >= Duration::from_secs(10) {
+                    let t = Instant::now();
+                    engine.checkpoint().expect("checkpoint");
+                    record("checkpoint", t.elapsed());
+                    last_ckpt = Instant::now();
                 }
             }
             done.store(true, Ordering::Release);
         });
     });
     let elapsed = started.elapsed().as_secs_f64();
-    engine.checkpoint().expect("checkpoint");
-    let mut out = Latencies::default();
+    let mut out = Latencies {
+        not_covered: not_covered.into_inner().expect("not covered"),
+        ..Latencies::default()
+    };
     for (name, v) in samples.into_inner().expect("samples") {
         out.ops.insert(
             name,
@@ -669,18 +743,66 @@ pub fn latency(rows: i64, window: Duration, commit_rate: f64, seed: u64) -> Late
         let logical = logical.load(Ordering::Relaxed).max(1) as f64;
         let wal = (vfs.appended_bytes("wal-") - wal0) as f64;
         let ckpt = (vfs.appended_bytes("checkpoint-") - ckpt0) as f64;
-        out.write_amplification = [wal / logical, (wal + ckpt) / logical];
-        let rows_built = engine.projection_stats().rows_built.load(Ordering::Relaxed) - built0.0;
-        let nanos = engine
-            .projection_stats()
-            .build_nanos
-            .load(Ordering::Relaxed)
-            - built0.1;
+        let manifest = (vfs.appended_bytes("MANIFEST-") - manifest0) as f64;
+        out.write_amplification = [wal / logical, (wal + ckpt + manifest) / logical];
+        let stats = engine.projection_stats();
+        let builds = stats.builds.load(Ordering::Relaxed) - built0.0;
+        let rows_built = stats.rows_built.load(Ordering::Relaxed) - built0.1;
+        let nanos = stats.build_nanos.load(Ordering::Relaxed) - built0.2;
         out.compaction_rows_per_s = rows_built as f64 / (nanos.max(1) as f64 / 1e9);
+        out.compaction_mean =
+            Duration::from_nanos(nanos / u64::try_from(builds.max(1)).expect("fits"));
         out.commits_per_s = commits.load(Ordering::Relaxed) as f64 / elapsed;
     }
     drop(engine);
     assert!(executor.panics().is_empty(), "{:?}", executor.panics());
     println!("latency run: {out:#?}");
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ms(v: u64) -> Duration {
+        Duration::from_millis(v)
+    }
+
+    #[test]
+    fn percentile_is_nearest_rank() {
+        let v: Vec<Duration> = (1..=9).rev().map(ms).collect();
+        assert_eq!(percentile(&v, 50.0), ms(5));
+        assert_eq!(percentile(&v, 0.0), ms(1));
+        assert_eq!(percentile(&v, 100.0), ms(9));
+        assert_eq!(percentile(&[], 99.0), Duration::ZERO);
+    }
+
+    #[test]
+    fn growth_fits_a_slope_and_sustained_uses_it() {
+        let at: Vec<Duration> = (0..100).map(|i| ms(i * 100)).collect();
+        let flat: Vec<Duration> = (0..100)
+            .map(|i| ms(if i % 10 == 0 { 50 } else { 0 }))
+            .collect();
+        let rising: Vec<Duration> = (0..100).map(|i| ms(50 + i * 40 / 100)).collect();
+        let window = Duration::from_secs(10);
+        assert!(growth(&at, &flat, window).abs() < 0.005);
+        let g = growth(&at, &rising, window);
+        assert!((g - 0.040).abs() < 0.002, "{g}");
+        let mut r = V2Result {
+            target_rows_per_s: 10_000.0,
+            achieved_rows_per_s: 9_600.0,
+            projection_lag: [Duration::ZERO; 3],
+            index_lag: [Duration::ZERO; 3],
+            thirds: [[Duration::ZERO; 2]; 2],
+            growth: [0.0, 0.0],
+            disconnects: 0,
+            with_compaction: false,
+        };
+        assert!(r.sustained());
+        r.growth[1] = g;
+        assert!(!r.sustained(), "a backlog rising 40 ms is not sustained");
+        r.growth[1] = 0.0;
+        r.achieved_rows_per_s = 9_000.0;
+        assert!(!r.sustained());
+    }
 }
