@@ -55,6 +55,8 @@ pub struct IndexStats {
     pub bits_pruned: AtomicUsize,
     /// Bits kept by pruning only because a retained older version still has the value.
     pub bits_kept_for_older: AtomicUsize,
+    /// Prune rounds in which at least one bit was kept only for an older version.
+    pub prune_rounds_kept_for_older: AtomicUsize,
     /// Prune rounds skipped because the index moved past the computed keep-sets.
     pub prunes_skipped: AtomicUsize,
 }
@@ -121,15 +123,39 @@ impl IndexState {
         if !coverage.is_some_and(|c| c.contains(ts)) {
             return Err(coverage);
         }
-        debug_assert!(
-            ts >= self.pruned,
-            "a query below a prune horizon was admitted"
-        );
         Ok(self.bitmaps.clone())
     }
 
+    /// Installs a build made at `tb` for `epoch`. If a reset intervened (the epoch moved), the
+    /// build is discarded and its subscription cancelled; the index stays `Registered` and the
+    /// next maintenance step builds again. Returns whether it installed.
+    fn install(
+        &mut self,
+        epoch: u64,
+        tb: Timestamp,
+        bitmaps: Bitmaps,
+        sub: std::sync::Arc<Subscription>,
+        stats: &IndexStats,
+    ) -> bool {
+        if self.epoch != epoch {
+            sub.cancel();
+            stats.discarded_builds.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        self.bitmaps = std::sync::Arc::new(bitmaps);
+        self.built_at = tb;
+        self.complete_through = tb;
+        self.pruned = Timestamp::ZERO;
+        self.subscription = Some(sub);
+        self.lifecycle = Lifecycle::CatchingUp;
+        stats.builds.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
     /// Prune step 2: filters the bitmaps by `keep` unless a reset or a newer record intervened
-    /// (then the round is skipped). Returns whether it applied.
+    /// (then the round is skipped). Returns whether it applied. The epoch check is defence in
+    /// depth: after a reset and rebuild, `complete_through <= applied` alone already implies that
+    /// every bit comes from versions the keep-sets saw (Phase 5 code review).
     fn apply_prune(&mut self, keep: &KeepSets, stats: &IndexStats) -> bool {
         if self.lifecycle == Lifecycle::Registered
             || self.epoch != keep.epoch
@@ -165,6 +191,11 @@ impl IndexState {
         stats
             .bits_kept_for_older
             .fetch_add(kept_for_older, Ordering::Relaxed);
+        if kept_for_older > 0 {
+            stats
+                .prune_rounds_kept_for_older
+                .fetch_add(1, Ordering::Relaxed);
+        }
         true
     }
 
@@ -221,6 +252,15 @@ impl IndexState {
     }
 }
 
+/// Coverage check and `Arc` clone under one read-lock acquisition (ADR 0008: atomic capture).
+/// Queries and the loom model both go through this function.
+pub(crate) fn capture(
+    state: &RwLock<IndexState>,
+    ts: Timestamp,
+) -> Result<std::sync::Arc<Bitmaps>, Option<SnapshotInterval>> {
+    read(state).capture(ts)
+}
+
 /// The index map: a leaf lock; callers clone the `Arc`s they need and release it.
 pub(crate) type Indexes = RwLock<BTreeMap<IndexId, Arc<RwLock<IndexState>>>>;
 
@@ -245,22 +285,9 @@ impl EngineInner {
                     .insert(id.sequence);
             }
             drop(pin);
-            let mut s = write(state);
-            if s.epoch != epoch {
-                // A rebuild request arrived during the build: discard it and build again.
-                sub.cancel();
-                self.index_stats
-                    .discarded_builds
-                    .fetch_add(1, Ordering::Relaxed);
-                return true;
+            if !write(state).install(epoch, tb, bitmaps, sub, &self.index_stats) {
+                return true; // a rebuild request arrived during the build
             }
-            s.bitmaps = std::sync::Arc::new(bitmaps);
-            s.built_at = tb;
-            s.complete_through = tb;
-            s.pruned = Timestamp::ZERO;
-            s.subscription = Some(sub);
-            s.lifecycle = Lifecycle::CatchingUp;
-            self.index_stats.builds.fetch_add(1, Ordering::Relaxed);
             true
         } else {
             write(state).pump(self.config.pump_batch, &self.index_stats)
@@ -364,6 +391,41 @@ mod tests {
     }
 
     #[test]
+    fn a_build_that_sees_a_reset_is_discarded() {
+        let def = IndexDef {
+            id: I,
+            name: "i".to_owned(),
+            table: T,
+            column: ColumnId::new(1),
+        };
+        let stats = IndexStats::default();
+        let mut state = IndexState::new(def);
+        let epoch = state.epoch;
+        state.reset(&stats); // a rebuild request while the build ran
+        let sub = std::sync::Arc::new(Subscription::new(4));
+        assert!(!state.install(
+            epoch,
+            Timestamp::new(5),
+            Bitmaps::new(),
+            sub.clone(),
+            &stats
+        ));
+        assert!(sub.disconnected(), "the build's subscription is cancelled");
+        assert_eq!(state.lifecycle, Lifecycle::Registered);
+        assert!(state.subscription.is_none());
+        assert_eq!(stats.discarded_builds.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            stats.resets.load(Ordering::Relaxed),
+            0,
+            "the index was never built"
+        );
+        let sub = std::sync::Arc::new(Subscription::new(4));
+        assert!(state.install(state.epoch, Timestamp::new(6), Bitmaps::new(), sub, &stats));
+        assert_eq!(state.coverage().unwrap().lower, Timestamp::new(6));
+        assert_eq!(stats.builds.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
     fn superset_invariant_holds_through_commits_pumps_and_prunes() {
         let (mut checked, mut pruned, mut kept_for_older) = (0, 0, 0);
         for seed in 0..200 {
@@ -416,7 +478,7 @@ mod tests {
         assert!(checked > 5_000, "covered checks: {checked}");
         assert!(pruned > 300, "bits pruned: {pruned}");
         assert!(
-            kept_for_older > 100,
+            kept_for_older > 600,
             "bits kept for an older version: {kept_for_older}"
         );
     }
@@ -554,7 +616,7 @@ mod loom_tests {
             let stats = std::sync::Arc::new(IndexStats::default());
             let ix = state.clone();
             let resetter = loom::thread::spawn(move || write(&ix).reset(&stats));
-            if let Ok(bitmaps) = read(&state).capture(Timestamp::new(2)) {
+            if let Ok(bitmaps) = capture(&state, Timestamp::new(2)) {
                 assert!(
                     bitmaps
                         .get(&Value::text("a"))

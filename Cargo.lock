@@ -330,6 +330,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "nexdb-query"
+version = "0.0.0"
+dependencies = [
+ "nexdb-core",
+ "nexdb-log",
+ "nexdb-model",
+ "nexdb-txn",
+ "rand 0.9.5",
+ "rand_chacha",
+]
+
+[[package]]
 name = "nexdb-txn"
 version = "0.0.0"
 dependencies = [

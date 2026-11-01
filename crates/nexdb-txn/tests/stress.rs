@@ -18,6 +18,16 @@ use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
 const ITEMS: TableId = TableId::ZERO;
+
+/// Sets the flag when dropped, so background loops stop even when an assertion in the scope
+/// panics (otherwise `thread::scope` would wait on them forever).
+struct StopOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
 const KEYS: i64 = 8;
 
 fn config() -> EngineConfig {
@@ -283,6 +293,7 @@ fn concurrent_transactions_match_the_model() {
         let done = AtomicBool::new(false);
         let (records, historical): (Vec<TxnRecord>, Vec<(Timestamp, Vec<_>)>) =
             std::thread::scope(|scope| {
+                let _stop = StopOnDrop(&done);
                 let maintenance = scope.spawn(|| {
                     let mut seen = Vec::new();
                     let mut n = 0u64;
@@ -445,6 +456,7 @@ fn projection_scans_under_concurrency() {
             .unwrap();
         let done = AtomicBool::new(false);
         let (a, n) = std::thread::scope(|scope| {
+            let _stop = StopOnDrop(&done);
             for w in 0..4u64 {
                 let e = &engine;
                 scope.spawn(move || {
@@ -542,7 +554,7 @@ fn index_queries_under_concurrency() {
     use nexdb_txn::ThreadExecutor;
     const CATS: [&str; 4] = ["a", "b", "c", "d"];
     let (mut answered, mut not_covered) = (0usize, 0usize);
-    let (mut skipped, mut discarded, mut pruned) = (0usize, 0usize, 0usize);
+    let (mut skipped, mut discarded, mut pruned, mut resets) = (0usize, 0usize, 0usize, 0usize);
     for seed in 0..20u64 {
         let executor = ThreadExecutor::new();
         let config = EngineConfig {
@@ -555,6 +567,7 @@ fn index_queries_under_concurrency() {
         let (i, _) = engine.create_index("i", ITEMS, ColumnId::new(1)).unwrap();
         let done = AtomicBool::new(false);
         let (a, n) = std::thread::scope(|scope| {
+            let _stop = StopOnDrop(&done);
             for w in 0..4u64 {
                 let e = &engine;
                 scope.spawn(move || {
@@ -636,6 +649,7 @@ fn index_queries_under_concurrency() {
         skipped += st.prunes_skipped.load(Ordering::Relaxed);
         discarded += st.discarded_builds.load(Ordering::Relaxed);
         pruned += st.bits_pruned.load(Ordering::Relaxed);
+        resets += st.resets.load(Ordering::Relaxed);
         drop(engine);
         assert!(
             executor.panics().is_empty(),
@@ -644,7 +658,14 @@ fn index_queries_under_concurrency() {
         );
     }
     eprintln!(
-        "answered {answered}, not covered or timed out {not_covered}, prunes skipped {skipped}, builds discarded {discarded}, bits pruned {pruned}"
+        "answered {answered}, not covered or timed out {not_covered}, prunes skipped {skipped}, builds discarded {discarded}, bits pruned {pruned}, resets {resets}"
+    );
+    // About 25 % of observed; prunes skipped and discarded builds depend on timing and are only
+    // reported.
+    assert!(pruned >= 250, "bits pruned under concurrency: {pruned}");
+    assert!(
+        resets >= 20,
+        "resets of a built index under concurrency: {resets}"
     );
     assert!(
         answered >= 1_000,

@@ -49,6 +49,18 @@ impl<'e> ReadTxn<'e> {
     pub fn table(&self, name: &str) -> Result<TableId> {
         self.0.table(name)
     }
+    /// The table's definition in the snapshot's catalog.
+    pub fn table_def(&self, t: TableId) -> Result<nexdb_core::TableDef> {
+        self.0.table_def(t)
+    }
+    /// The table's projections in the snapshot's catalog.
+    pub fn projections_of(&self, t: TableId) -> Vec<ProjectionDef> {
+        self.0.projections_of(t)
+    }
+    /// The table's indexes in the snapshot's catalog.
+    pub fn indexes_of(&self, t: TableId) -> Vec<IndexDef> {
+        self.0.indexes_of(t)
+    }
     /// The row with this id.
     pub fn get(&self, t: TableId, id: RowId) -> Result<Option<Row>> {
         self.0.get(t, id)
@@ -158,6 +170,35 @@ impl<'e> Txn<'e> {
     /// Resolves an index name in the snapshot's catalog.
     pub fn index(&self, name: &str) -> Option<nexdb_core::IndexId> {
         read(&self.engine.store).index_by_name(self.snapshot.catalog_version, name)
+    }
+
+    /// The table's definition in the snapshot's catalog.
+    pub fn table_def(&self, t: TableId) -> Result<nexdb_core::TableDef> {
+        read(&self.engine.store)
+            .table_def(self.snapshot.catalog_version, t)
+            .cloned()
+    }
+
+    /// The table's projections in the snapshot's catalog, in id order.
+    pub fn projections_of(&self, t: TableId) -> Vec<ProjectionDef> {
+        let version = self.snapshot.catalog_version;
+        read(&self.engine.store)
+            .projections
+            .iter()
+            .filter(|e| e.version <= version && e.def.table == t)
+            .map(|e| e.def.clone())
+            .collect()
+    }
+
+    /// The table's indexes in the snapshot's catalog, in id order.
+    pub fn indexes_of(&self, t: TableId) -> Vec<IndexDef> {
+        let version = self.snapshot.catalog_version;
+        read(&self.engine.store)
+            .indexes
+            .iter()
+            .filter(|e| e.version <= version && e.def.table == t)
+            .map(|e| e.def.clone())
+            .collect()
     }
 
     /// Resolves a table name in the snapshot's catalog.
@@ -383,13 +424,11 @@ impl<'e> Txn<'e> {
             .index_state(def.id)
             .ok_or(Error::UnknownIndex { index: def.id })?;
         let ts = self.snapshot.read_ts;
-        read(&state)
-            .capture(ts)
-            .map_err(|coverage| Error::NotCovered {
-                table: def.table,
-                requested: ts,
-                coverage,
-            })
+        crate::index::capture(&state, ts).map_err(|coverage| Error::NotCovered {
+            table: def.table,
+            requested: ts,
+            coverage,
+        })
     }
 
     /// Rechecks candidates under one store read lock: the committed row visible at `read_ts`

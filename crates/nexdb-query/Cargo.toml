@@ -1,0 +1,20 @@
+[package]
+name = "nexdb-query"
+version = "0.0.0"
+description = "Query core for NexDB: access-path selection, batch operators and plans (Phase 6)."
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+nexdb-core.workspace = true
+nexdb-txn.workspace = true
+
+[dev-dependencies]
+nexdb-log.workspace = true
+nexdb-model.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
+
+[lints]
+workspace = true

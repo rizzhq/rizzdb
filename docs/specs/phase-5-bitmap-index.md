@@ -203,9 +203,9 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
-| 1 | Index DDL end to end (core types, record, codec, state, checkpoint, recovery, engine catalog versions, model alignment) | Codec/state/recovery tests; catalog-version test | — | Implemented | |
-| 2 | Index state, lifecycle, pump, prune, cancel, queries, engine API | Unit tests; property test; loom models | 1 | Implemented | |
-| 3 | History ops, differentials A and B, crash harness, stress | Exit criteria 1, 3, 4, 5 | 2 | Implemented | |
+| 1 | Index DDL end to end (core types, record, codec, state, checkpoint, recovery, engine catalog versions, model alignment) | Codec/state/recovery tests; catalog-version test | — | Reviewed | |
+| 2 | Index state, lifecycle, pump, prune, cancel, queries, engine API | Unit tests; property test; loom models | 1 | Reviewed | |
+| 3 | History ops, differentials A and B, crash harness, stress | Exit criteria 1, 3, 4, 5 | 2 | Reviewed | |
 
 ## Implementation notes
 
@@ -248,8 +248,10 @@ Clarifications made during implementation (added by implementation commits).
     and checkpoints): 92 seeds with the index, 108 without, 108 `CommitOutcomeUnknown`.
   - Stress (20 seeds): 5 762 answered, 238 not covered or timed out, 5 prunes skipped, 0 builds
     discarded, 2 096 pruned bits. Skipped prunes occur only under concurrency; no discarded build
-    was observed (the race window is a single build), so that branch of `maintain_index` is not
-    exercised by any test (open for the code review).
+    was observed (the race window is a single build); the branch is `IndexState::install`, unit
+    tested after a reset (code review).
+- Liveness (code review): rebuild requests arriving faster than a build takes would discard
+  every build and keep the index `Registered`; irrelevant at P0 sizes, noted for P1.
 
 ## Review log
 
@@ -267,6 +269,16 @@ Clarifications made during implementation (added by implementation commits).
 | spec | agent review 1 | Scan references must share error order; partition assumption | Fixed: stated; `debug_assert` |
 | spec | agent review 1 | ADR 0012 and ADR 0008 lifecycle not amended | Fixed: amendments listed |
 | spec | agent review 1 | Cut `last_received` and the dead skip | Fixed: removed |
+| 3 | code review | Stress tests hung instead of failing when a reader assertion fired (`done` set after joins) | `StopOnDrop` guard in all three stress scopes |
+| 2 | code review | Discarded-build branch and both epoch checks untestable (mutant survived) | Build split into `install`, unit-tested after a reset; prune epoch check documented as defence in depth |
+| 2 | code review | Loom capture model bypassed `index_capture` | Shared `index::capture` used by queries and the model |
+| 2 | code review | `debug_assert!(ts >= pruned)` in capture could never fire | Removed (coverage already includes it; `check_covered` guards the store) |
+| 2 | code review | Property-test minimum for kept bits (100) below the noted 600 | Raised to 600 |
+| 3 | code review | Kept-for-older counter is cumulative per prune round | `prune_rounds_kept_for_older` added with a minimum |
+| 3 | code review | DDL crash sweep never recovered from a checkpoint holding the index; facets compared only with the scan path | Wider halt range; seeds recovering from such a checkpoint counted (≥ 20); facets compared with the model |
+| 3 | code review | History crash harness cannot halt before the index DDL; `create_items_index` unwraps | Accepted: halts start at 20 VFS operations; DDL halts are the separate sweep |
+| 3 | code review | Stress asserted only answered queries | Minimums for pruned bits and resets of a built index |
+| 2 | code review | Liveness under rapid rebuild requests | Noted (Implementation notes) |
 
 ## Retro
 

@@ -12,6 +12,7 @@ nexdb-core = { path = "crates/nexdb-core" }
 nexdb-column = { path = "crates/nexdb-column" }
 nexdb-log = { path = "crates/nexdb-log" }
 nexdb-txn = { path = "crates/nexdb-txn" }
+nexdb-query = { path = "crates/nexdb-query" }
 nexdb-model = { path = "tests/model" }
 crc32c = "0.6"
 thiserror = "2"
