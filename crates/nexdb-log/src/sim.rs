@@ -48,9 +48,18 @@ impl FileObj {
 
 #[derive(Clone, Debug)]
 enum DirOp {
-    Create { name: String, id: FileId },
-    Remove { name: String },
-    Rename { from: String, to: String },
+    Create {
+        name: String,
+        id: FileId,
+    },
+    Remove {
+        name: String,
+    },
+    Rename {
+        from: String,
+        to: String,
+        id: FileId,
+    },
 }
 
 fn apply_dir_op(entries: &mut BTreeMap<String, FileId>, op: &DirOp) {
@@ -61,9 +70,12 @@ fn apply_dir_op(entries: &mut BTreeMap<String, FileId>, op: &DirOp) {
         DirOp::Remove { name } => {
             entries.remove(name);
         }
-        DirOp::Rename { from, to } => {
-            if let Some(id) = entries.remove(from) {
-                entries.insert(to.clone(), id);
+        DirOp::Rename { from, to, id } => {
+            // Only the file object that was renamed moves; a different object under `from`
+            // (because earlier operations were lost) stays where it is.
+            if entries.get(from) == Some(id) {
+                entries.remove(from);
+                entries.insert(to.clone(), *id);
             }
         }
     }
@@ -330,6 +342,7 @@ impl Vfs for SimVfs {
         inner.pending.push(DirOp::Rename {
             from: from.to_owned(),
             to: to.to_owned(),
+            id,
         });
         Ok(())
     }
@@ -597,5 +610,91 @@ mod tests {
             let data = f.read_all().unwrap();
             assert!((0..20).all(|s| after.crash(s).open("a").unwrap().read_all().unwrap() == data));
         }
+    }
+
+    #[test]
+    fn crash_mixes_sectors_leaving_holes_before_data() {
+        let vfs = SimVfs::new(1);
+        let mut f = vfs.create("a").unwrap();
+        vfs.sync_dir().unwrap();
+        f.append(&[2; 2048]).unwrap();
+        let hole_then_data = (0..200).any(|seed| {
+            let data = vfs.crash(seed).open("a").unwrap().read_all().unwrap();
+            let sectors: Vec<bool> = data
+                .chunks(SECTOR)
+                .map(|c| c.iter().all(|b| *b == 2))
+                .collect();
+            sectors.windows(2).any(|w| !w[0] && w[1])
+        });
+        assert!(
+            hole_then_data,
+            "per-sector mixing produces a zero sector before a data sector"
+        );
+    }
+
+    #[test]
+    fn failed_append_writes_a_strict_prefix_for_some_seed() {
+        let lengths: std::collections::BTreeSet<usize> = (0..50)
+            .map(|seed| {
+                let vfs = SimVfs::new(seed);
+                let mut f = vfs.create("a").unwrap();
+                vfs.fail_writes(1.0);
+                assert!(f.append(&[1; 100]).is_err());
+                f.read_all().unwrap().len()
+            })
+            .collect();
+        assert!(lengths.iter().all(|n| *n <= 100));
+        assert!(lengths.iter().any(|n| (1..100).contains(n)), "{lengths:?}");
+    }
+
+    #[test]
+    fn rename_moves_only_the_renamed_file_object() {
+        let vfs = SimVfs::new(1);
+        write(&vfs, "x.tmp", b"A", true);
+        vfs.sync_dir().unwrap();
+        vfs.remove("x.tmp").unwrap();
+        write(&vfs, "x.tmp", b"B", true);
+        vfs.rename("x.tmp", "x").unwrap();
+        for seed in 0..100 {
+            let after = vfs.crash(seed);
+            if let Ok(f) = after.open("x") {
+                assert_eq!(
+                    f.read_all().unwrap(),
+                    b"B",
+                    "x only ever names the renamed object"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn reads_count_as_operations_and_halt_has_no_side_effects() {
+        let vfs = SimVfs::new(1);
+        let mut f = vfs.create("a").unwrap();
+        let before = vfs.ops();
+        f.read_all().unwrap();
+        f.len().unwrap();
+        assert_eq!(vfs.ops(), before + 2);
+        vfs.halt_after(0);
+        assert!(f.append(b"x").is_err());
+        vfs.halt_after(1);
+        assert!(
+            f.read_all().unwrap().is_empty(),
+            "halted append wrote nothing"
+        );
+    }
+
+    #[test]
+    fn same_seed_same_crash() {
+        let vfs = SimVfs::new(1);
+        let mut f = vfs.create("a").unwrap();
+        f.append(&[5; 3000]).unwrap();
+        let a: Vec<_> = (0..10)
+            .map(|s| vfs.crash(s).open("a").map(|f| f.read_all().unwrap()).ok())
+            .collect();
+        let b: Vec<_> = (0..10)
+            .map(|s| vfs.crash(s).open("a").map(|f| f.read_all().unwrap()).ok())
+            .collect();
+        assert_eq!(a, b);
     }
 }
