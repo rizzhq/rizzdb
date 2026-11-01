@@ -23,6 +23,11 @@ jobs:
       - run: scripts/check-disallowed.sh
       - run: cargo nextest run --workspace
       - run: cargo test --doc --workspace
+      - name: loom
+        run: cargo test -p nexdb-txn --release --lib loom
+        env:
+          RUSTFLAGS: --cfg loom
+          CARGO_TARGET_DIR: target/loom
       - run: cargo doc --workspace --no-deps
         env:
           RUSTDOCFLAGS: -D warnings

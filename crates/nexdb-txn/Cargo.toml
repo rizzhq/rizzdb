@@ -1,0 +1,23 @@
+[package]
+name = "nexdb-txn"
+version = "0.0.0"
+description = "Transactions for NexDB: MVCC version store, commit sequencer, snapshot registry and GC."
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+nexdb-core.workspace = true
+nexdb-log.workspace = true
+
+[dev-dependencies]
+nexdb-model.workspace = true
+proptest.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
+
+[target.'cfg(loom)'.dev-dependencies]
+loom.workspace = true
+
+[lints]
+workspace = true

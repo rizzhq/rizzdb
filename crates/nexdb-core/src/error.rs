@@ -1,6 +1,6 @@
 //! Error type shared by all NexDB crates.
 
-use crate::ids::{ColumnId, RowId, TableId};
+use crate::ids::{ColumnId, RowId, TableId, Timestamp};
 use crate::value::Value;
 
 /// Errors returned by NexDB operations.
@@ -141,6 +141,22 @@ pub enum Error {
     /// The directory holds no database.
     #[error("not a database")]
     NotADatabase,
+    /// A historical read below the GC horizon (ADR 0006).
+    #[error("snapshot {requested} is older than the GC horizon {horizon}")]
+    SnapshotTooOld {
+        /// Requested read timestamp.
+        requested: Timestamp,
+        /// Current horizon.
+        horizon: Timestamp,
+    },
+    /// A historical read above the last published commit.
+    #[error("snapshot {requested} is newer than the last commit {visible}")]
+    SnapshotInFuture {
+        /// Requested read timestamp.
+        requested: Timestamp,
+        /// Last published commit.
+        visible: Timestamp,
+    },
     /// The directory already holds a database.
     #[error("database already exists")]
     DatabaseExists,
