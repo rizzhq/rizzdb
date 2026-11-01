@@ -5,9 +5,12 @@
 //! `Text` a sorted dictionary with bit-packed codes, the other types are plain. Each block has a
 //! zone map per column.
 
+use std::ops::Bound;
 use std::sync::Arc;
 
-use nexdb_core::{Column, ColumnVec, DataType, F64, Json, RowId, Timestamp, Value};
+use nexdb_core::{
+    Column, ColumnVec, DataType, Dict, F64, Json, RowId, Timestamp, Value, ValueRange,
+};
 
 /// Default rows per block.
 pub const BLOCK_ROWS: usize = 1024;
@@ -67,7 +70,7 @@ enum Encoded {
     Int64(Vec<(i64, Packed)>),
     /// Sorted dictionary and per-block codes.
     Text {
-        dict: Vec<Arc<str>>,
+        dict: Arc<[Arc<str>]>,
         codes: Vec<Packed>,
     },
     Float64(Vec<F64>),
@@ -139,6 +142,10 @@ fn encode(column: &Column, data_type: DataType, block_rows: usize) -> Encoded {
                 .collect();
             dict.sort();
             dict.dedup();
+            assert!(
+                u32::try_from(dict.len()).is_ok(),
+                "dictionary codes fit in u32"
+            );
             let code = |s: &Arc<str>| dict.binary_search(s).map_or(0, |c| c as u64);
             let codes = block_ranges(n, block_rows)
                 .map(|r| {
@@ -148,7 +155,10 @@ fn encode(column: &Column, data_type: DataType, block_rows: usize) -> Encoded {
                     )
                 })
                 .collect();
-            Encoded::Text { dict, codes }
+            Encoded::Text {
+                dict: dict.into(),
+                codes,
+            }
         }
         ColumnVec::Float64(v) => Encoded::Float64(v.clone()),
         ColumnVec::Bool(v) => Encoded::Bool(v.clone()),
@@ -156,6 +166,7 @@ fn encode(column: &Column, data_type: DataType, block_rows: usize) -> Encoded {
             debug_assert_eq!(data_type, DataType::Json);
             Encoded::Json(v.clone())
         }
+        ColumnVec::Dict(_) => unreachable!("Segment::build pushes text as ColumnVec::Text"),
     }
 }
 
@@ -279,6 +290,200 @@ impl Segment {
     pub fn types(&self) -> &[DataType] {
         &self.types
     }
+
+    /// Position of a row, if the segment holds it.
+    pub fn position(&self, id: RowId) -> Option<usize> {
+        self.row_ids.binary_search(&id).ok()
+    }
+
+    /// Number of rows with a smaller `RowId` (where a row with `id` sorts in), searching
+    /// forward from `from` (a lower bound of the answer) by galloping, so ascending ids cost
+    /// about the log of the gap each.
+    pub fn insertion_point(&self, id: RowId, from: usize) -> usize {
+        let ids = &self.row_ids;
+        let mut lo = from.min(ids.len());
+        let mut step = 1;
+        while lo + step <= ids.len() && ids[lo + step - 1] < id {
+            lo += step;
+            step *= 2;
+        }
+        let hi = (lo + step).min(ids.len());
+        lo + ids[lo..hi].partition_point(|x| *x < id)
+    }
+
+    /// An empty batch column for column `c`; `Text` becomes a [`Dict`] over the segment's
+    /// dictionary, so [`Segment::decode`] copies codes.
+    pub fn empty_column(&self, c: usize, capacity: usize) -> Column {
+        match &self.columns[c].data {
+            Encoded::Text { dict, .. } => Column {
+                data: ColumnVec::Dict(Dict::new(dict.clone())),
+                validity: Vec::with_capacity(capacity),
+            },
+            _ => Column::with_capacity(self.types[c], capacity),
+        }
+    }
+
+    /// Appends the values of column `c` at the positions of block `b` where `keep` holds,
+    /// typed (no `Value` except for `Json`). `out` comes from [`Segment::empty_column`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if `keep` does not cover the block or `out` has another type.
+    pub fn decode(&self, c: usize, b: usize, keep: &[bool], out: &mut Column) {
+        self.decode_part(c, b, keep, 0..keep.len(), out);
+    }
+
+    /// [`Segment::decode`] restricted to the block offsets `part`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `keep` does not cover the block, `part` exceeds it, or `out` has another type.
+    pub fn decode_part(
+        &self,
+        c: usize,
+        b: usize,
+        keep: &[bool],
+        part: std::ops::Range<usize>,
+        out: &mut Column,
+    ) {
+        let range = self.block(b);
+        assert_eq!(keep.len(), range.len(), "keep covers the block");
+        let col = &self.columns[c];
+        let validity = &col.validity[range.clone()];
+        let kept = || part.clone().filter(|j| keep[*j]);
+        match (&col.data, &mut out.data) {
+            (Encoded::Int64(blocks), ColumnVec::Int64(v)) => {
+                let (base, packed) = &blocks[b];
+                // base + offset fits in i64; two's complement wrapping gives it exactly.
+                #[allow(clippy::cast_possible_wrap)]
+                v.extend(kept().map(|j| {
+                    if validity[j] {
+                        base.wrapping_add(packed.get(j) as i64)
+                    } else {
+                        0
+                    }
+                }));
+            }
+            (Encoded::Text { dict, codes }, ColumnVec::Dict(d)) => {
+                assert!(Arc::ptr_eq(dict, &d.dict), "column from empty_column");
+                let packed = &codes[b];
+                #[allow(clippy::cast_possible_truncation)] // codes < dict.len() <= u32::MAX
+                d.codes.extend(kept().map(|j| packed.get(j) as u32));
+            }
+            (Encoded::Float64(s), ColumnVec::Float64(v)) => {
+                v.extend(kept().map(|j| s[range.start + j]));
+            }
+            (Encoded::Bool(s), ColumnVec::Bool(v)) => {
+                v.extend(kept().map(|j| s[range.start + j]));
+            }
+            (Encoded::Json(s), ColumnVec::Json(v)) => {
+                v.extend(kept().map(|j| s[range.start + j].clone()));
+            }
+            (_, data) => panic!("column {c} does not decode into {data:?}"),
+        }
+        out.validity.extend(kept().map(|j| validity[j]));
+    }
+
+    /// Prepares `range` on column `c` for [`Segment::filter_block`] (the range has the
+    /// column's type).
+    pub fn prepare_filter<'a>(&self, c: usize, range: &'a ValueRange) -> BlockFilter<'a> {
+        let kind = match &self.columns[c].data {
+            Encoded::Int64(_) => int_bounds(range)
+                .map_or(FilterKind::Values, |(lo, hi)| FilterKind::Int64 { lo, hi }),
+            Encoded::Text { dict, .. } => text_codes(dict, range),
+            _ => FilterKind::Values,
+        };
+        BlockFilter {
+            column: c,
+            range,
+            kind,
+        }
+    }
+
+    /// Clears `keep[j]` for the rows of block `b` that do not match the filter (NULL never
+    /// matches).
+    pub fn filter_block(&self, f: &BlockFilter<'_>, b: usize, keep: &mut [bool]) {
+        let range = self.block(b);
+        let col = &self.columns[f.column];
+        for (j, k) in keep.iter_mut().enumerate() {
+            if !*k {
+                continue;
+            }
+            let i = range.start + j;
+            *k = col.validity[i]
+                && match (&f.kind, &col.data) {
+                    (FilterKind::Int64 { lo, hi }, Encoded::Int64(blocks)) => {
+                        let (base, packed) = &blocks[b];
+                        let v = i128::from(*base) + i128::from(packed.get(j));
+                        *lo <= v && v <= *hi
+                    }
+                    (FilterKind::Codes { lo, hi }, Encoded::Text { codes, .. }) => {
+                        (*lo..*hi).contains(&codes[b].get(j))
+                    }
+                    _ => f.range.matches(&self.value(f.column, i)),
+                };
+        }
+    }
+}
+
+/// Inclusive `i128` bounds of an `Int64` range (`None` if a bound has another type).
+fn int_bounds(range: &ValueRange) -> Option<(i128, i128)> {
+    let lo = match &range.lower {
+        Bound::Unbounded => i128::MIN,
+        Bound::Included(Value::Int64(x)) => i128::from(*x),
+        Bound::Excluded(Value::Int64(x)) => i128::from(*x) + 1,
+        _ => return None,
+    };
+    let hi = match &range.upper {
+        Bound::Unbounded => i128::MAX,
+        Bound::Included(Value::Int64(x)) => i128::from(*x),
+        Bound::Excluded(Value::Int64(x)) => i128::from(*x) - 1,
+        _ => return None,
+    };
+    Some((lo, hi))
+}
+
+/// The code interval of a `Text` range over a sorted dictionary.
+fn text_codes(dict: &[Arc<str>], range: &ValueRange) -> FilterKind {
+    let text = |b: &Bound<Value>| match b {
+        Bound::Included(Value::Text(s)) | Bound::Excluded(Value::Text(s)) => Some(s.clone()),
+        _ => None,
+    };
+    let lo = match &range.lower {
+        Bound::Unbounded => Some(0),
+        Bound::Included(_) => text(&range.lower).map(|l| dict.partition_point(|s| *s < l)),
+        Bound::Excluded(_) => text(&range.lower).map(|l| dict.partition_point(|s| *s <= l)),
+    };
+    let hi = match &range.upper {
+        Bound::Unbounded => Some(dict.len()),
+        Bound::Included(_) => text(&range.upper).map(|u| dict.partition_point(|s| *s <= u)),
+        Bound::Excluded(_) => text(&range.upper).map(|u| dict.partition_point(|s| *s < u)),
+    };
+    match (lo, hi) {
+        (Some(lo), Some(hi)) => FilterKind::Codes {
+            lo: lo as u64,
+            hi: (hi.max(lo)) as u64,
+        },
+        _ => FilterKind::Values,
+    }
+}
+
+/// A [`ValueRange`] prepared for one segment column.
+#[derive(Clone, Debug)]
+pub struct BlockFilter<'a> {
+    column: usize,
+    range: &'a ValueRange,
+    kind: FilterKind,
+}
+
+#[derive(Clone, Debug)]
+enum FilterKind {
+    /// Inclusive bounds.
+    Int64 { lo: i128, hi: i128 },
+    /// Matching codes `lo..hi` (the dictionary is sorted).
+    Codes { lo: u64, hi: u64 },
+    /// Through `Value`.
+    Values,
 }
 
 #[cfg(test)]

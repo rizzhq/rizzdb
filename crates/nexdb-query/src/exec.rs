@@ -2,12 +2,11 @@
 //! to a selection vector, aggregate or project, sort, limit.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
 
 use nexdb_core::query::{AccessPath, AggFunc, Order, Query, ResultSet};
-use nexdb_core::{Batch, DataType, Error, Result, Row, RowId, Value};
+use nexdb_core::{Batch, Column, DataType, Error, Result, Row, RowId, Value};
 
-use crate::kernels::{Layout, Sums, accumulate, select};
+use crate::kernels::{Layout, Sums, accumulate, group, select};
 use crate::plan::{Plan, Scan, plan};
 use crate::reader::Reader;
 
@@ -21,24 +20,21 @@ pub struct Trace {
 }
 
 fn rows_to_batch(plan: &Plan, mut rows: Vec<(RowId, Row)>) -> Batch {
+    // Sorted by RowId: scan_range returns key order, and float sums depend on row order.
     rows.sort_by_key(|(id, _)| *id);
-    let types: Vec<DataType> = plan
+    let mut columns: Vec<Column> = plan
         .needed
         .iter()
-        .map(|c| plan.def.columns[c.index()].data_type)
+        .map(|c| Column::with_capacity(plan.def.columns[c.index()].data_type, rows.len()))
         .collect();
-    let rows = rows
-        .into_iter()
-        .map(|(id, row)| {
-            let values = plan
-                .needed
-                .iter()
-                .map(|c| row.values()[c.index()].clone())
-                .collect();
-            (id, values)
-        })
-        .collect();
-    Batch::from_rows(&types, rows)
+    let mut row_ids = Vec::with_capacity(rows.len());
+    for (id, row) in &rows {
+        row_ids.push(*id);
+        for (col, c) in columns.iter_mut().zip(&plan.needed) {
+            col.push(&row.values()[c.index()]);
+        }
+    }
+    Batch { row_ids, columns }
 }
 
 /// Runs the plan's scan: rows of the needed columns in `RowId` order, overlay applied.
@@ -55,89 +51,56 @@ fn scan(reader: &impl Reader, plan: &Plan) -> Result<Batch> {
         Scan::Column {
             projection,
             pushdown,
-        } => {
-            let batch = reader.scan_projection(projection.id, pushdown.as_ref())?;
-            let columns = plan
-                .needed
-                .iter()
-                .map(|c| {
-                    let i = projection
-                        .columns
-                        .iter()
-                        .position(|x| x == c)
-                        .expect("projection contains every needed column");
-                    batch.columns[i].clone()
-                })
-                .collect();
-            Batch {
-                row_ids: batch.row_ids,
-                columns,
-            }
-        }
+        } => reader.scan_projection_columns(projection.id, &plan.needed, pushdown.as_ref())?,
     })
-}
-
-#[derive(Clone, Debug)]
-struct Group {
-    key: Vec<Value>,
-    rows: Vec<usize>,
 }
 
 /// Aggregates the selected rows; groups in key order, one row without `GROUP BY`.
 fn aggregate(plan: &Plan, batch: &Batch, rows: &[usize]) -> Result<Vec<Vec<Value>>> {
     let q = &plan.query;
     let layout = Layout(&plan.needed);
-    let mut index: HashMap<Vec<Value>, usize> = HashMap::new();
-    let mut groups: Vec<Group> = Vec::new();
-    if q.group_by.is_empty() {
-        groups.push(Group {
-            key: Vec::new(),
-            rows: Vec::new(),
-        });
+    let (keys, group_of) = if q.group_by.is_empty() {
+        (vec![Vec::new()], vec![0; rows.len()])
+    } else {
+        let columns: Vec<&Column> = q
+            .group_by
+            .iter()
+            .map(|c| layout.column(batch, *c))
+            .collect();
+        group(&columns, rows)
+    };
+    let mut counts = vec![0usize; keys.len()];
+    for g in &group_of {
+        counts[*g as usize] += 1;
     }
-    let mut group_of = Vec::with_capacity(rows.len());
-    for &r in rows {
-        let g = if q.group_by.is_empty() {
-            0
-        } else {
-            let key: Vec<Value> = q
-                .group_by
-                .iter()
-                .map(|c| layout.column(batch, *c).get(r))
-                .collect();
-            match index.get(&key) {
-                Some(g) => *g,
-                None => {
-                    index.insert(key.clone(), groups.len());
-                    groups.push(Group {
-                        key,
-                        rows: Vec::new(),
-                    });
-                    groups.len() - 1
-                }
-            }
-        };
-        groups[g].rows.push(r);
-        group_of.push(g);
-    }
+    // Per-group row lists only for MIN/MAX.
+    let members: Vec<Vec<usize>> = if q
+        .aggs
+        .iter()
+        .any(|a| matches!(a.func, AggFunc::Min | AggFunc::Max))
+    {
+        let mut m = vec![Vec::new(); keys.len()];
+        for (&r, &g) in rows.iter().zip(&group_of) {
+            m[g as usize].push(r);
+        }
+        m
+    } else {
+        Vec::new()
+    };
     // Per aggregate, typed sums over all groups in one pass; MIN/MAX through values.
     let mut columns: Vec<Vec<Value>> = Vec::with_capacity(q.aggs.len());
     for agg in &q.aggs {
-        let mut out = Vec::with_capacity(groups.len());
+        let mut out = Vec::with_capacity(keys.len());
         match (agg.func, agg.column) {
             (AggFunc::Count, None) => {
-                for g in &groups {
-                    out.push(Value::Int64(i64::try_from(g.rows.len()).expect("fits")));
+                for n in &counts {
+                    out.push(Value::Int64(i64::try_from(*n).expect("fits")));
                 }
             }
             (AggFunc::Min | AggFunc::Max, Some(c)) => {
                 let col = layout.column(batch, c);
-                for g in &groups {
-                    let values = g
-                        .rows
-                        .iter()
-                        .map(|&r| col.get(r))
-                        .filter(|v| *v != Value::Null);
+                for g in &members {
+                    let values = g.iter().map(|&r| col.get(r)).filter(|v| *v != Value::Null);
                     let v = if agg.func == AggFunc::Min {
                         values.min()
                     } else {
@@ -147,7 +110,7 @@ fn aggregate(plan: &Plan, batch: &Batch, rows: &[usize]) -> Result<Vec<Vec<Value
                 }
             }
             (func, Some(c)) => {
-                let mut sums = vec![Sums::default(); groups.len()];
+                let mut sums = vec![Sums::default(); keys.len()];
                 accumulate(layout.column(batch, c), rows, &group_of, &mut sums);
                 for s in &sums {
                     out.push(match func {
@@ -171,11 +134,10 @@ fn aggregate(plan: &Plan, batch: &Batch, rows: &[usize]) -> Result<Vec<Vec<Value
         }
         columns.push(out);
     }
-    let mut out: Vec<Vec<Value>> = groups
+    let mut out: Vec<Vec<Value>> = keys
         .into_iter()
         .enumerate()
-        .map(|(g, group)| {
-            let mut row = group.key;
+        .map(|(g, mut row)| {
             row.extend(columns.iter().map(|c| c[g].clone()));
             row
         })

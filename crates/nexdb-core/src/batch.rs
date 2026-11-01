@@ -1,5 +1,6 @@
 //! Column batches (ADR 0009) and single-column filters (Phase 4 spec).
 
+use std::collections::HashMap;
 use std::ops::Bound;
 use std::sync::Arc;
 
@@ -9,7 +10,7 @@ use crate::schema::DataType;
 use crate::value::{F64, Json, Value};
 
 /// Typed column values. NULL slots hold a type default; [`Column::validity`] says which.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub enum ColumnVec {
     /// `Int64` values.
     Int64(Vec<i64>),
@@ -21,10 +22,74 @@ pub enum ColumnVec {
     Text(Vec<Arc<str>>),
     /// `Json` values.
     Json(Vec<Json>),
+    /// `Text` values as dictionary codes (Phase 7b spec, "ADR 0009 extension").
+    Dict(Dict),
 }
 
-/// One column of a batch.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Dictionary-encoded text: codes below `dict.len()` index `dict`, the others index `extra`.
+///
+/// Invariant: equal codes if and only if equal strings (`extra` holds no string of `dict` and
+/// no duplicates). Codes into `dict` keep string order when `dict` is sorted.
+#[derive(Clone, Debug)]
+pub struct Dict {
+    /// Shared dictionary (a segment's, sorted and distinct).
+    pub dict: Arc<[Arc<str>]>,
+    /// Strings not in `dict`, distinct, in first-use order.
+    pub extra: Vec<Arc<str>>,
+    /// One code per slot; NULL slots hold 0.
+    pub codes: Vec<u32>,
+    /// Code of each `extra` string.
+    extra_codes: HashMap<Arc<str>, u32>,
+}
+
+impl Dict {
+    /// An empty column over a shared dictionary.
+    pub fn new(dict: Arc<[Arc<str>]>) -> Self {
+        Self {
+            dict,
+            extra: Vec::new(),
+            codes: Vec::new(),
+            extra_codes: HashMap::new(),
+        }
+    }
+
+    /// Number of distinct codes (`dict` and `extra`).
+    pub fn code_count(&self) -> usize {
+        self.dict.len() + self.extra.len()
+    }
+
+    /// The string of a code.
+    pub fn string(&self, code: u32) -> &Arc<str> {
+        let code = code as usize;
+        match code.checked_sub(self.dict.len()) {
+            None => &self.dict[code],
+            Some(e) => &self.extra[e],
+        }
+    }
+
+    /// The code of a string, adding it to `extra` if it is new. `dict` must be sorted.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the code space (`u32`) is exhausted.
+    pub fn code_of(&mut self, s: &Arc<str>) -> u32 {
+        if let Ok(c) = self.dict.binary_search(s) {
+            return u32::try_from(c).expect("dictionary codes fit in u32");
+        }
+        if let Some(c) = self.extra_codes.get(s) {
+            return *c;
+        }
+        let code =
+            u32::try_from(self.dict.len() + self.extra.len()).expect("dictionary codes fit in u32");
+        self.extra.push(s.clone());
+        self.extra_codes.insert(s.clone(), code);
+        code
+    }
+}
+
+/// One column of a batch. Equality is logical: same length, validity and values (a
+/// [`ColumnVec::Dict`] column equals a [`ColumnVec::Text`] column with the same strings).
+#[derive(Clone, Debug)]
 pub struct Column {
     /// Values.
     pub data: ColumnVec,
@@ -45,6 +110,21 @@ impl Column {
         Self {
             data,
             validity: Vec::new(),
+        }
+    }
+
+    /// An empty column of a type with room for `n` values.
+    pub fn with_capacity(data_type: DataType, n: usize) -> Self {
+        let data = match data_type {
+            DataType::Int64 => ColumnVec::Int64(Vec::with_capacity(n)),
+            DataType::Float64 => ColumnVec::Float64(Vec::with_capacity(n)),
+            DataType::Bool => ColumnVec::Bool(Vec::with_capacity(n)),
+            DataType::Text => ColumnVec::Text(Vec::with_capacity(n)),
+            DataType::Json => ColumnVec::Json(Vec::with_capacity(n)),
+        };
+        Self {
+            data,
+            validity: Vec::with_capacity(n),
         }
     }
 
@@ -74,6 +154,11 @@ impl Column {
             (ColumnVec::Bool(v), Value::Null) => v.push(false),
             (ColumnVec::Text(v), Value::Text(x)) => v.push(x.clone()),
             (ColumnVec::Text(v), Value::Null) => v.push(Arc::from("")),
+            (ColumnVec::Dict(d), Value::Text(x)) => {
+                let code = d.code_of(x);
+                d.codes.push(code);
+            }
+            (ColumnVec::Dict(d), Value::Null) => d.codes.push(0),
             (ColumnVec::Json(v), Value::Json(x)) => v.push(x.clone()),
             (ColumnVec::Json(v), Value::Null) => v.push(Json::parse("null").expect("valid JSON")),
             (data, value) => panic!("{value:?} does not fit column {data:?}"),
@@ -91,9 +176,59 @@ impl Column {
             ColumnVec::Bool(v) => Value::Bool(v[i]),
             ColumnVec::Text(v) => Value::Text(v[i].clone()),
             ColumnVec::Json(v) => Value::Json(v[i].clone()),
+            ColumnVec::Dict(d) => Value::Text(d.string(d.codes[i]).clone()),
+        }
+    }
+
+    /// Appends slot `i` of `src` (same type), copying typed data without building a `Value`
+    /// where the variants match (for `Dict`, when both share the same `dict`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the types differ.
+    pub fn push_from(&mut self, src: &Column, i: usize) {
+        let ok = src.validity[i];
+        match (&mut self.data, &src.data) {
+            (ColumnVec::Int64(v), ColumnVec::Int64(s)) => v.push(s[i]),
+            (ColumnVec::Float64(v), ColumnVec::Float64(s)) => v.push(s[i]),
+            (ColumnVec::Bool(v), ColumnVec::Bool(s)) => v.push(s[i]),
+            (ColumnVec::Text(v), ColumnVec::Text(s)) => v.push(s[i].clone()),
+            (ColumnVec::Dict(d), ColumnVec::Dict(s))
+                if Arc::ptr_eq(&d.dict, &s.dict) && s.codes[i] < d.dict.len() as u32 =>
+            {
+                d.codes.push(s.codes[i]);
+            }
+            _ => {
+                self.push(&src.get(i));
+                return;
+            }
+        }
+        self.validity.push(ok);
+    }
+}
+
+impl PartialEq for Column {
+    fn eq(&self, other: &Self) -> bool {
+        // NULL slots may hold any value; compare the valid ones.
+        fn valid_eq<T: PartialEq>(a: &[T], b: &[T], valid: &[bool]) -> bool {
+            valid.iter().enumerate().all(|(i, ok)| !ok || a[i] == b[i])
+        }
+        if self.validity != other.validity {
+            return false;
+        }
+        let v = &self.validity;
+        match (&self.data, &other.data) {
+            (ColumnVec::Int64(a), ColumnVec::Int64(b)) => valid_eq(a, b, v),
+            (ColumnVec::Float64(a), ColumnVec::Float64(b)) => valid_eq(a, b, v),
+            (ColumnVec::Bool(a), ColumnVec::Bool(b)) => valid_eq(a, b, v),
+            (ColumnVec::Text(a), ColumnVec::Text(b)) => valid_eq(a, b, v),
+            (ColumnVec::Json(a), ColumnVec::Json(b)) => valid_eq(a, b, v),
+            _ => (0..self.len()).all(|i| self.get(i) == other.get(i)),
         }
     }
 }
+
+impl Eq for Column {}
 
 /// Rows in `RowId` order, stored by column.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -223,6 +358,55 @@ mod tests {
         let b = Batch::from_rows(&[DataType::Text, DataType::Float64], rows.clone());
         assert_eq!(b.len(), 2);
         assert_eq!(b.rows(), rows);
+    }
+
+    #[test]
+    fn dictionary_columns_push_get_and_compare_logically() {
+        let dict: Arc<[Arc<str>]> = vec![Arc::from("a"), Arc::from("c")].into();
+        let values = ["c", "", "b", "a", "b", "z"];
+        let mut d = Column {
+            data: ColumnVec::Dict(Dict::new(dict.clone())),
+            validity: Vec::new(),
+        };
+        let mut t = Column::empty(DataType::Text);
+        for v in values {
+            let v = if v.is_empty() {
+                Value::Null
+            } else {
+                Value::text(v)
+            };
+            d.push(&v);
+            t.push(&v);
+        }
+        let ColumnVec::Dict(inner) = &d.data else {
+            unreachable!()
+        };
+        assert_eq!(inner.codes[0], 1);
+        assert_eq!(inner.codes[3], 0);
+        assert_eq!(inner.codes[2], inner.codes[4], "equal strings, equal codes");
+        assert_eq!(inner.extra.len(), 2, "b and z once each");
+        assert_eq!(d, t, "logical equality across representations");
+        // Copies: codes into the shared dictionary stay codes; extras go through values.
+        let mut copy = Column {
+            data: ColumnVec::Dict(Dict::new(dict)),
+            validity: Vec::new(),
+        };
+        for i in [5, 0, 1, 2] {
+            copy.push_from(&d, i);
+        }
+        let expected: Vec<Value> = [5, 0, 1, 2].iter().map(|i| t.get(*i)).collect();
+        assert_eq!((0..4).map(|i| copy.get(i)).collect::<Vec<_>>(), expected);
+        let mut other = Column::empty(DataType::Text);
+        other.push_from(&d, 2);
+        assert_eq!(other.get(0), Value::text("b"));
+        // NULL slots may hold anything.
+        let mut a = Column::empty(DataType::Int64);
+        a.push(&Value::Null);
+        let b = Column {
+            data: ColumnVec::Int64(vec![7]),
+            validity: vec![false],
+        };
+        assert_eq!(a, b);
     }
 
     #[test]

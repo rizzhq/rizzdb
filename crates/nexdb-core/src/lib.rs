@@ -8,7 +8,7 @@ pub mod range;
 pub mod schema;
 pub mod value;
 
-pub use batch::{Batch, Column, ColumnVec, ValueRange};
+pub use batch::{Batch, Column, ColumnVec, Dict, ValueRange};
 pub use error::{ConflictTarget, Error, Result};
 pub use ids::{
     CatalogVersion, ColumnId, IndexId, PartitionId, ProjectionId, RowId, Snapshot,

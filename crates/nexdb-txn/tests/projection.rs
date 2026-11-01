@@ -491,3 +491,65 @@ fn partial_pumps_are_never_stale() {
         "{answered} / {not_covered}"
     );
 }
+
+/// `scan_projection_columns` (Phase 7b spec): a subset in the requested order, a text column
+/// as dictionary codes with strings added by the delta and by own writes, equal to the row
+/// store; columns outside the projection are rejected; no columns gives row ids only.
+#[test]
+fn scan_projection_columns_subsets() {
+    let e = engine(1_000);
+    e.create_projection(
+        "p2",
+        T,
+        vec![ColumnId::ZERO, ColumnId::new(1), ColumnId::new(2)],
+    )
+    .unwrap();
+    let p2 = ProjectionId::new(1);
+    insert(&e, &[(1, Some(1.0)), (2, None), (3, Some(3.0))]);
+    assert!(e.wait_for_coverage(p2, e.visible_ts(), WAIT));
+    let mut tx = e.begin();
+    tx.insert(T, row(4, "new", Some(4.0))).unwrap();
+    tx.commit().unwrap();
+    assert!(e.wait_for_coverage(p2, e.visible_ts(), WAIT));
+    let mut tx = e.begin();
+    tx.insert(T, row(5, "own", None)).unwrap();
+    let (r1, _) = tx.get_by_pk(T, &Value::Int64(1)).unwrap().unwrap();
+    tx.update(T, r1, row(1, "new", Some(1.5))).unwrap();
+    let (r3, _) = tx.get_by_pk(T, &Value::Int64(3)).unwrap().unwrap();
+    tx.delete(T, r3).unwrap();
+    let wanted = [ColumnId::new(2), ColumnId::new(1)];
+    let subset = tx.scan_projection_columns(p2, &wanted, None).unwrap();
+    let full = tx.scan_projected(p2, None).unwrap();
+    assert_eq!(subset.row_ids, full.row_ids);
+    assert_eq!(
+        subset.columns,
+        vec![full.columns[2].clone(), full.columns[1].clone()]
+    );
+    let cats: Vec<Value> = (0..subset.len())
+        .map(|i| subset.columns[1].get(i))
+        .collect();
+    assert_eq!(
+        cats,
+        ["new", "c", "new", "own"].map(Value::text).to_vec(),
+        "rows 1, 2, 4, 5"
+    );
+    let gt1 = range(Bound::Excluded(1.0), Bound::Unbounded);
+    let filtered = tx
+        .scan_projection_columns(p2, &[ColumnId::ZERO], Some(&gt1))
+        .unwrap();
+    assert_eq!(
+        filtered
+            .rows()
+            .into_iter()
+            .map(|(_, v)| v[0].clone())
+            .collect::<Vec<_>>(),
+        vec![Value::Int64(1), Value::Int64(4)]
+    );
+    let none = tx.scan_projection_columns(p2, &[], None).unwrap();
+    assert!(none.columns.is_empty());
+    assert_eq!(none.row_ids, full.row_ids);
+    assert!(matches!(
+        tx.scan_projection_columns(P, &[ColumnId::new(1)], None),
+        Err(Error::InvalidSchema { .. })
+    ));
+}
