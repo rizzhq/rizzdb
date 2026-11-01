@@ -30,6 +30,9 @@ pub struct HistoryConfig {
     pub abort_ratio: f64,
     /// Probability that a transaction is read-only.
     pub read_only_ratio: f64,
+    /// Probability of an [`Op::Gc`] at each step. With 0 the generator draws no extra random
+    /// numbers, so histories are identical to those generated before `Op::Gc` existed.
+    pub gc_ratio: f64,
 }
 
 impl Default for HistoryConfig {
@@ -41,6 +44,7 @@ impl Default for HistoryConfig {
             key_space: 16,
             abort_ratio: 0.1,
             read_only_ratio: 0.2,
+            gc_ratio: 0.0,
         }
     }
 }
@@ -104,12 +108,14 @@ pub enum Op {
     Commit { txn: u32 },
     /// Abort.
     Abort { txn: u32 },
+    /// Garbage-collect old versions (a no-op for the model).
+    Gc,
 }
 
 impl Op {
-    /// The transaction this op belongs to.
-    pub fn txn(&self) -> u32 {
-        match self {
+    /// The transaction this op belongs to (`None` for [`Op::Gc`]).
+    pub fn txn(&self) -> Option<u32> {
+        Some(match self {
             Op::Begin { txn }
             | Op::Insert { txn, .. }
             | Op::Update { txn, .. }
@@ -118,7 +124,8 @@ impl Op {
             | Op::Scan { txn }
             | Op::Commit { txn }
             | Op::Abort { txn } => *txn,
-        }
+            Op::Gc => return None,
+        })
     }
 }
 
@@ -146,6 +153,8 @@ pub enum OpResult {
     CommitFailed(Error),
     /// `Abort` done.
     Aborted,
+    /// `Gc` done.
+    Collected,
 }
 
 /// Name of the table every history runs against.
@@ -240,6 +249,10 @@ pub fn generate(seed: u64, cfg: &HistoryConfig) -> Vec<Op> {
     let mut open: Vec<OpenTxn> = Vec::new();
     let mut begun = 0usize;
     loop {
+        if cfg.gc_ratio > 0.0 && rng.random_bool(cfg.gc_ratio) {
+            ops.push(Op::Gc);
+            continue;
+        }
         let can_begin = begun < cfg.transactions && open.len() < cfg.max_open;
         if !can_begin && open.is_empty() {
             break;
@@ -298,9 +311,96 @@ pub fn generate(seed: u64, cfg: &HistoryConfig) -> Vec<Op> {
     ops
 }
 
-/// Executes a history on a fresh `items` table in `model`.
-pub fn execute(model: &mut Model, ops: &[Op]) -> Vec<OpResult> {
-    execute_with(model, ops, |_| {})
+/// Something a history can run against: the model, or (in later phases) the engine.
+///
+/// Every method has the semantics of the Phase 0 model (`docs/specs/phase-0-foundations.md`).
+pub trait HistoryTarget {
+    /// An open transaction.
+    type Txn;
+    /// Creates a table (auto-commit DDL).
+    fn create_table(&mut self, def: TableDefInput) -> Result<(TableId, Timestamp), Error>;
+    /// Begins a transaction.
+    fn begin(&mut self) -> Self::Txn;
+    /// The transaction's snapshot.
+    fn snapshot(&self, txn: &Self::Txn) -> Snapshot;
+    /// Inserts a row.
+    fn insert(&mut self, txn: &mut Self::Txn, table: TableId, row: Row) -> Result<RowId, Error>;
+    /// Updates a row.
+    fn update(
+        &mut self,
+        txn: &mut Self::Txn,
+        table: TableId,
+        id: RowId,
+        row: Row,
+    ) -> Result<(), Error>;
+    /// Deletes a row.
+    fn delete(&mut self, txn: &mut Self::Txn, table: TableId, id: RowId) -> Result<(), Error>;
+    /// Reads the row with a primary key.
+    fn get_by_pk(
+        &self,
+        txn: &Self::Txn,
+        table: TableId,
+        key: &Value,
+    ) -> Result<Option<(RowId, Row)>, Error>;
+    /// Reads the whole table.
+    fn scan(&self, txn: &Self::Txn, table: TableId) -> Result<Vec<(RowId, Row)>, Error>;
+    /// Commits.
+    fn commit(&mut self, txn: Self::Txn) -> Result<Option<Timestamp>, Error>;
+    /// Aborts.
+    fn abort(&mut self, txn: Self::Txn);
+    /// Garbage-collects old versions; must not change any result.
+    fn gc(&mut self);
+}
+
+impl HistoryTarget for Model {
+    type Txn = ModelTxn;
+    fn create_table(&mut self, def: TableDefInput) -> Result<(TableId, Timestamp), Error> {
+        Model::create_table(self, def)
+    }
+    fn begin(&mut self) -> ModelTxn {
+        Model::begin(self)
+    }
+    fn snapshot(&self, txn: &ModelTxn) -> Snapshot {
+        txn.snapshot()
+    }
+    fn insert(&mut self, txn: &mut ModelTxn, table: TableId, row: Row) -> Result<RowId, Error> {
+        txn.insert(self, table, row)
+    }
+    fn update(
+        &mut self,
+        txn: &mut ModelTxn,
+        table: TableId,
+        id: RowId,
+        row: Row,
+    ) -> Result<(), Error> {
+        txn.update(self, table, id, row)
+    }
+    fn delete(&mut self, txn: &mut ModelTxn, table: TableId, id: RowId) -> Result<(), Error> {
+        txn.delete(self, table, id)
+    }
+    fn get_by_pk(
+        &self,
+        txn: &ModelTxn,
+        table: TableId,
+        key: &Value,
+    ) -> Result<Option<(RowId, Row)>, Error> {
+        txn.get_by_pk(self, table, key)
+    }
+    fn scan(&self, txn: &ModelTxn, table: TableId) -> Result<Vec<(RowId, Row)>, Error> {
+        txn.scan(self, table)
+    }
+    fn commit(&mut self, txn: ModelTxn) -> Result<Option<Timestamp>, Error> {
+        Model::commit(self, txn)
+    }
+    fn abort(&mut self, txn: ModelTxn) {
+        Model::abort(self, txn);
+    }
+    fn gc(&mut self) {}
+}
+
+/// Executes a history on a fresh `items` table.
+pub fn execute<T: HistoryTarget>(target: &mut T, ops: &[Op]) -> Vec<OpResult> {
+    execute_with(target, ops, |_| {})
 }
 
 /// Like [`execute`], calling `after_end` after every commit (successful or not) and abort.
@@ -308,78 +408,81 @@ pub fn execute(model: &mut Model, ops: &[Op]) -> Vec<OpResult> {
 /// # Panics
 ///
 /// Panics if the history is malformed (an op for a transaction that is not open).
-pub fn execute_with(
-    model: &mut Model,
+pub fn execute_with<T: HistoryTarget>(
+    target: &mut T,
     ops: &[Op],
-    mut after_end: impl FnMut(&Model),
+    mut after_end: impl FnMut(&T),
 ) -> Vec<OpResult> {
-    let (table, _) = model.create_table(items_table()).unwrap();
-    let mut open: HashMap<u32, ModelTxn> = HashMap::new();
-    let lookup = |txn: &ModelTxn, model: &Model, table: TableId, key: i64| {
-        txn.get_by_pk(model, table, &Value::Int64(key))
-            .unwrap()
-            .map(|(id, _)| id)
-    };
-    ops.iter()
-        .map(|op| {
-            let id = op.txn();
-            match op {
-                Op::Begin { .. } => {
-                    let txn = model.begin();
-                    let snapshot = txn.snapshot();
-                    assert!(open.insert(id, txn).is_none(), "txn {id} begun twice");
-                    OpResult::Begun { snapshot }
-                }
-                Op::Insert { key, row, .. } => {
-                    let txn = open.get_mut(&id).unwrap();
-                    match txn.insert(model, table, row.to_row(*key)) {
-                        Ok(row_id) => OpResult::Inserted(row_id),
-                        Err(e) => OpResult::Failed(e),
-                    }
-                }
-                Op::Update { key, row, .. } => {
-                    let txn = open.get_mut(&id).unwrap();
-                    match lookup(txn, model, table, *key) {
-                        None => OpResult::KeyNotVisible,
-                        Some(row_id) => match txn.update(model, table, row_id, row.to_row(*key)) {
-                            Ok(()) => OpResult::Done,
-                            Err(e) => OpResult::Failed(e),
-                        },
-                    }
-                }
-                Op::Delete { key, .. } => {
-                    let txn = open.get_mut(&id).unwrap();
-                    match lookup(txn, model, table, *key) {
-                        None => OpResult::KeyNotVisible,
-                        Some(row_id) => match txn.delete(model, table, row_id) {
-                            Ok(()) => OpResult::Done,
-                            Err(e) => OpResult::Failed(e),
-                        },
-                    }
-                }
-                Op::GetByPk { key, .. } => OpResult::Row(
-                    open[&id]
-                        .get_by_pk(model, table, &Value::Int64(*key))
-                        .unwrap(),
-                ),
-                Op::Scan { .. } => OpResult::Rows(open[&id].scan(model, table).unwrap()),
-                Op::Commit { .. } => {
-                    let txn = open.remove(&id).unwrap();
-                    let result = match model.commit(txn) {
-                        Ok(ts) => OpResult::Committed(ts),
-                        Err(e) => OpResult::CommitFailed(e),
-                    };
-                    after_end(model);
-                    result
-                }
-                Op::Abort { .. } => {
-                    model.abort(open.remove(&id).unwrap());
-                    after_end(model);
-                    OpResult::Aborted
+    let (table, _) = target.create_table(items_table()).unwrap();
+    let mut open: HashMap<u32, T::Txn> = HashMap::new();
+    let mut results = Vec::with_capacity(ops.len());
+    for op in ops {
+        let Some(id) = op.txn() else {
+            target.gc();
+            results.push(OpResult::Collected);
+            continue;
+        };
+        let result = match op {
+            Op::Begin { .. } => {
+                let txn = target.begin();
+                let snapshot = target.snapshot(&txn);
+                assert!(open.insert(id, txn).is_none(), "txn {id} begun twice");
+                OpResult::Begun { snapshot }
+            }
+            Op::Insert { key, row, .. } => {
+                let txn = open.get_mut(&id).unwrap();
+                match target.insert(txn, table, row.to_row(*key)) {
+                    Ok(row_id) => OpResult::Inserted(row_id),
+                    Err(e) => OpResult::Failed(e),
                 }
             }
-        })
-        .collect()
+            Op::Update { key, row, .. } => {
+                let txn = open.get_mut(&id).unwrap();
+                match target.get_by_pk(txn, table, &Value::Int64(*key)).unwrap() {
+                    None => OpResult::KeyNotVisible,
+                    Some((row_id, _)) => {
+                        match target.update(txn, table, row_id, row.to_row(*key)) {
+                            Ok(()) => OpResult::Done,
+                            Err(e) => OpResult::Failed(e),
+                        }
+                    }
+                }
+            }
+            Op::Delete { key, .. } => {
+                let txn = open.get_mut(&id).unwrap();
+                match target.get_by_pk(txn, table, &Value::Int64(*key)).unwrap() {
+                    None => OpResult::KeyNotVisible,
+                    Some((row_id, _)) => match target.delete(txn, table, row_id) {
+                        Ok(()) => OpResult::Done,
+                        Err(e) => OpResult::Failed(e),
+                    },
+                }
+            }
+            Op::GetByPk { key, .. } => OpResult::Row(
+                target
+                    .get_by_pk(&open[&id], table, &Value::Int64(*key))
+                    .unwrap(),
+            ),
+            Op::Scan { .. } => OpResult::Rows(target.scan(&open[&id], table).unwrap()),
+            Op::Commit { .. } => {
+                let txn = open.remove(&id).unwrap();
+                let result = match target.commit(txn) {
+                    Ok(ts) => OpResult::Committed(ts),
+                    Err(e) => OpResult::CommitFailed(e),
+                };
+                after_end(target);
+                result
+            }
+            Op::Abort { .. } => {
+                target.abort(open.remove(&id).unwrap());
+                after_end(target);
+                OpResult::Aborted
+            }
+            Op::Gc => unreachable!("handled above"),
+        };
+        results.push(result);
+    }
+    results
 }
 
 #[cfg(test)]
@@ -408,6 +511,26 @@ mod tests {
     }
 
     #[test]
+    fn gc_ops_are_generated_only_when_enabled() {
+        let cfg = HistoryConfig::default();
+        assert!(!generate(3, &cfg).contains(&Op::Gc));
+        let with_gc = HistoryConfig {
+            gc_ratio: 0.05,
+            ..cfg
+        };
+        let ops = generate(3, &with_gc);
+        assert!(ops.contains(&Op::Gc));
+        let results = execute(&mut Model::new(), &ops);
+        assert_eq!(
+            results
+                .iter()
+                .filter(|r| **r == OpResult::Collected)
+                .count(),
+            ops.iter().filter(|o| **o == Op::Gc).count()
+        );
+    }
+
+    #[test]
     fn generated_json_is_valid() {
         let mut rng = ChaCha8Rng::seed_from_u64(3);
         for _ in 0..200 {
@@ -433,6 +556,7 @@ mod tests {
                         writes.insert(*txn, false);
                         continue;
                     }
+                    Op::Gc => continue,
                     Op::Commit { txn } | Op::Abort { txn } => {
                         txns += 1.0;
                         aborts += indicator(matches!(op, Op::Abort { .. }));
@@ -448,7 +572,7 @@ mod tests {
                 data_ops += 1.0;
                 kinds[kind] += 1.0;
                 if kind < 3 {
-                    writes.insert(op.txn(), true);
+                    writes.insert(op.txn().unwrap(), true);
                 }
                 if let Op::Insert { row, .. } | Op::Update { row, .. } = op {
                     rows += 1.0;
