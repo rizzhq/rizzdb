@@ -319,16 +319,25 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
-| 1 | `HistoryTarget`, `Op::Gc`, `insert_as` in the model crate | Phase 0 tests unchanged and green; `gc_ratio = 0` reproduces existing histories | — | Pending | |
-| 2 | `nexdb-txn` crate: `sync` shim, `SnapshotRegistry`, `loom` tests | Registry unit tests; loom tests (a)–(c) | — | Pending | |
-| 3 | Version store, catalog history, `Txn` reads/writes, commit section on `Durable`, recovery | Unit tests per commit step; poisoning | 1, 2 | Pending | |
-| 4 | GC and historical reads | GC unit tests; `SnapshotTooOld` | 3 | Pending | |
-| 5 | Differential test and engine crash harness | Exit criteria 1, 4, 5 | 3, 4 | Pending | |
-| 6 | Stress test and multi-row invariant test | Exit criteria 2, 3 | 3 | Pending | |
+| 1 | `HistoryTarget`, `Op::Gc`, `insert_as` in the model crate | Phase 0 tests unchanged and green; `gc_ratio = 0` reproduces existing histories | — | Implemented | 90b0d78 |
+| 2 | `nexdb-txn` crate: `sync` shim, `SnapshotRegistry`, `loom` tests | Registry unit tests; loom tests (a)–(c) | — | Implemented | 32beab9 |
+| 3 | Version store, catalog history, `Txn` reads/writes, commit section on `Durable`, recovery | Unit tests per commit step; poisoning | 1, 2 | Implemented | d5b39bb |
+| 4 | GC and historical reads | GC unit tests; `SnapshotTooOld` | 3 | Implemented | 3ae0427 |
+| 5 | Differential test and engine crash harness | Exit criteria 1, 4, 5 | 3, 4 | Implemented | 6425c23 |
+| 6 | Stress test and multi-row invariant test | Exit criteria 2, 3 | 3 | Implemented | 7a92823 |
 
 ## Implementation notes
 
-Clarifications made during implementation (added by implementation commits).
+- **`TableDefInput`** moved from the model crate to `nexdb-core`, so the engine does not depend on
+  test infrastructure.
+- **Commit mutex** is a plain `std::sync::Mutex` outside the loom shim; loom models the registry,
+  `visible_ts` and the version store's `RwLock`.
+- **loom test (c)** was mutation-checked: swapping apply and publish makes it fail.
+- **Stress test interleaving** (2026-11-01): over 200 seeds, 12 780 transactions had a commit land
+  between their snapshot and their decision point, and 7 107 ended in a write conflict; the test
+  asserts at least 1 000 and 100. It runs in about 1.3 s.
+- **Timings (debug build):** differential 10 000 histories about 19 s; engine crash harness
+  300 seeds under 1 s.
 
 ## Review log
 
