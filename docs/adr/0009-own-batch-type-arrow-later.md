@@ -34,3 +34,12 @@ their own memory model, and P0 needs only a handful of operators.
 
 - Conversion to Arrow later is mechanical, since the layouts are similar.
 - We write our own simple operators in Phase 6, which is a small amount of code at P0 scope.
+
+## Amendments (Phase 7b spec, 2026-11-01)
+
+- `ColumnVec` gains `Dict`: text as `u32` codes into a shared sorted dictionary (a segment's)
+  plus batch-local extra strings, so the column path can hand encoded text to kernels
+  without materializing strings (Arrow's dictionary arrays; the mapping stays mechanical).
+  `Text` therefore has two physical forms.
+- `Column` equality is logical (same validity, equal values in valid slots), so a `Dict`
+  column equals a `Text` column with the same strings.
