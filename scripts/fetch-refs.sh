@@ -16,6 +16,8 @@ repos=(
   "redb          https://github.com/cberner/redb.git"
   "tigerbeetle   https://github.com/tigerbeetle/tigerbeetle.git"
   "roaring-rs    https://github.com/RoaringBitmap/roaring-rs.git"
+  "tikv          https://github.com/tikv/tikv.git"
+  "tiflash       https://github.com/pingcap/tiflash.git"
 )
 
 for entry in "${repos[@]}"; do

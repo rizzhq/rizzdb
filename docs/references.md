@@ -29,6 +29,11 @@ the spec or ADR.
 | SQL test corpus (M7, later) | `datafusion/datafusion/sqllogictest/`; SQLite's `test/` directory |
 | Deterministic simulation and fault injection (ADR 0011) | `tigerbeetle/docs/internals/vopr.md`, `testing.md`, `tigerbeetle/src/vopr.zig`, `tigerbeetle/src/testing/storage.zig` (simulated faulty disk); `sqlite/src/test_vfs.c` (fault-injecting VFS) |
 | Rust storage engine structure, crash safety (ADR 0001, P1 paged store) | `redb/docs/design.md`, `redb/src/tree_store/`; `sqlite/src/pager.c` |
+| Columnar replica of a row store, delta + stable layers (ADR 0007, Phase 7c) | `tiflash/dbms/src/Storages/DeltaMerge/` (`Segment.cpp`, `Delta/`, `DeltaIndex/`, `DMVersionFilterBlockInputStream.cpp`); `tiflash/docs/design/2022-12-08-support-MVCC-bitmap-filter.md`, `2023-08-31-reduce-wait-index-in-random-write.md` |
+| Fresh-snapshot coverage, waiting for a replica to catch up (F5) | `tiflash/dbms/src/Storages/KVStore/Read/LearnerRead.h`, `LearnerReadWorker.h`; `tiflash/docs/design/2023-02-21-tiflash-supports-stale-read.md` |
+| Per-segment background maintenance (F4) | `tiflash/dbms/src/Storages/DeltaMerge/DeltaMergeStore_InternalBg.cpp`, `DeltaMergeStore_InternalSegment.cpp` |
+| Distributed MVCC, Percolator 2PC, timestamps (M8) | `tikv/src/storage/txn/actions/` (`prewrite.rs`, `commit.rs`, `check_txn_status.rs`), `tikv/components/txn_types/src/`, `tikv/components/concurrency_manager/src/`; `tiflash/docs/design/0000-00-00-architecture-of-distributed-storage-and-transaction.md` |
+| Distributed version GC with a safe point (ADR 0006, M8) | `tikv/src/server/gc_worker/` (`gc_manager.rs`, `compaction_filter.rs`) |
 | Overall architecture of a small Rust SQL database | `toydb/docs/architecture.md`, `toydb/docs/architecture/` |
 
 ## Repositories
@@ -44,7 +49,9 @@ the spec or ADR.
 | redb | github.com/cberner/redb | Rust | MIT / Apache-2.0 | Rust embedded store, crash-safe commits, design doc |
 | tigerbeetle | github.com/tigerbeetle/tigerbeetle | Zig | Apache-2.0 | Deterministic simulation (VOPR), storage fault model |
 | roaring-rs | github.com/RoaringBitmap/roaring-rs | Rust | MIT / Apache-2.0 | The bitmap library planned for ADR 0008 |
+| tikv | github.com/tikv/tikv | Rust | Apache-2.0 | Distributed transactional KV under TiDB: Percolator transactions, Raft, GC safe point (M8) |
+| tiflash | github.com/pingcap/tiflash | C++ | Apache-2.0 | TiDB's columnar replica: delta merge over a row store's change stream, learner reads; the closest analogue to NexDB's hybrid bet |
 
 Candidates for later, not cloned yet: RocksDB (LSM, if the B+tree versus LSM question comes
-back), FoundationDB (simulation testing at scale), TiKV and CockroachDB (distributed MVCC,
-M8), Lance (versioned columnar format).
+back), FoundationDB (simulation testing at scale), CockroachDB (distributed MVCC, M8),
+Lance (versioned columnar format).
