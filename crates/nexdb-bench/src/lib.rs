@@ -5,6 +5,7 @@
 
 #![allow(clippy::disallowed_methods)]
 
+pub mod crash;
 pub mod data;
 pub mod shadow;
 pub mod workload;

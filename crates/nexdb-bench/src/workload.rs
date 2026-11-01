@@ -41,6 +41,11 @@ pub struct WorkloadConfig {
     pub checkpoint_every: Option<Duration>,
     /// Run every reader query also through the applicable forced paths.
     pub cross_check: bool,
+    /// Total commit attempts per second across writers (paced from intended start times);
+    /// `None` is unpaced.
+    pub commit_rate: Option<f64>,
+    /// Rows per write transaction (inclusive range).
+    pub rows_per_txn: (usize, usize),
     /// Seed.
     pub seed: u64,
 }
@@ -56,6 +61,8 @@ impl Default for WorkloadConfig {
             rebuild_every: Some(Duration::from_secs(60)),
             checkpoint_every: Some(Duration::from_secs(30)),
             cross_check: true,
+            commit_rate: None,
+            rows_per_txn: (1, 10),
             seed: 1,
         }
     }
@@ -243,11 +250,22 @@ pub fn run(engine: &Engine, rows: i64, cfg: &WorkloadConfig) -> Report {
                 (&zipf, &next_id, &done, &commits, &counters);
             scope.spawn(move || {
                 let mut rng = ChaCha8Rng::seed_from_u64(cfg.seed * 1000 + w as u64);
+                #[allow(clippy::cast_precision_loss)]
+                let interval = cfg
+                    .commit_rate
+                    .map(|r| Duration::from_secs_f64(cfg.writers as f64 / r));
+                let mut intended = Instant::now();
                 while !done.load(Ordering::Acquire) {
+                    if let Some(interval) = interval {
+                        intended += interval;
+                        if let Some(wait) = intended.checked_duration_since(Instant::now()) {
+                            std::thread::sleep(wait);
+                        }
+                    }
                     let mut tx = engine.begin();
                     let mut changes = Vec::new();
                     let mut failed = false;
-                    for _ in 0..rng.random_range(1..=10) {
+                    for _ in 0..rng.random_range(cfg.rows_per_txn.0..=cfg.rows_per_txn.1) {
                         let roll = rng.random_range(0..100);
                         let result = if roll < 20 {
                             let id = next_id.fetch_add(1, Ordering::Relaxed);
