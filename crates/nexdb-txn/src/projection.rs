@@ -147,6 +147,10 @@ impl ProjectionState {
             if ts <= self.complete_through {
                 continue; // already in a segment built after a lagging consumer
             }
+            debug_assert!(
+                self.segment.as_ref().is_none_or(|s| ts > s.t0()),
+                "a record at or below the segment's T0 reached the delta"
+            );
             if let Record::Commit(c) = record.as_ref() {
                 for m in c.mutations.iter().filter(|m| m.table == self.def.table) {
                     let values = match &m.op {
@@ -209,7 +213,12 @@ impl EngineInner {
             s.subscription = Some(sub);
             s.epoch += 1;
             s.from_compaction = false;
-            s.lifecycle = Lifecycle::CatchingUp;
+            let visible = Timestamp::new(self.visible_ts.load(Ordering::Acquire));
+            s.lifecycle = if tb >= visible {
+                Lifecycle::Ready
+            } else {
+                Lifecycle::CatchingUp
+            };
             return true;
         }
         let mut progress = write(state).pump(self.config.pump_batch, &self.projection_stats);
@@ -290,5 +299,47 @@ impl EngineInner {
 
     pub(crate) fn projection_state(&self, p: ProjectionId) -> Option<Arc<RwLock<ProjectionState>>> {
         read(&self.projections).get(&p).cloned()
+    }
+}
+
+#[cfg(all(test, not(loom)))]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use nexdb_core::{ColumnDef, TableId};
+    use nexdb_log::CommitRecord;
+
+    #[test]
+    #[should_panic(expected = "commit stream gap")]
+    fn a_gap_in_the_stream_panics() {
+        let table = TableDef {
+            id: TableId::ZERO,
+            name: "t".to_owned(),
+            columns: vec![ColumnDef {
+                name: "k".to_owned(),
+                data_type: DataType::Int64,
+                nullable: false,
+            }],
+            primary_key: ColumnId::ZERO,
+        };
+        let def = ProjectionDef {
+            id: ProjectionId::ZERO,
+            name: "p".to_owned(),
+            table: TableId::ZERO,
+            columns: vec![ColumnId::ZERO],
+        };
+        let mut state = ProjectionState::new(def, &table);
+        let sub = std::sync::Arc::new(Subscription::new(8));
+        state.subscription = Some(sub.clone());
+        state.lifecycle = Lifecycle::CatchingUp;
+        state.last_received = Timestamp::new(2);
+        state.complete_through = Timestamp::new(2);
+        sub.push(std::sync::Arc::new(Record::Commit(CommitRecord {
+            commit_ts: Timestamp::new(4),
+            txn_id: nexdb_core::TxnId::new(1),
+            catalog_version: nexdb_core::CatalogVersion::new(1),
+            mutations: Vec::new(),
+        })));
+        state.pump(8, &ProjectionStats::default());
     }
 }

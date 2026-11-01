@@ -332,14 +332,14 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
-| 1 | `Batch`, `ColumnVec`, `ProjectionId`, `ProjectionDef`, `ValueRange` in core | Unit tests | — | Implemented | aba9d87 |
-| 2 | Projection DDL: record, codec, `DurableState`, checkpoint, recovery ordering; engine catalog; `UnknownProjection` | Codec/state tests; recovery test | 1 | Implemented | d98e9b5 |
-| 3 | Engine handle (`Arc`/`Weak`, executor ownership), commit stream pushed before publication, `Executor`/`ThreadExecutor`, `maintain()` skeleton (projection states and their insertion at DDL time arrive in item 5) | Unit tests incl. disconnect, density, panic capture | 2 | Implemented | 145a6b6 |
-| 4 | `nexdb-column`: segments, encodings, zone maps (configurable block size) | Exit criterion 4 | 1 | Implemented | 3a9de14 (block size parameter added with item 3) |
-| 5 | Delta store, merge-on-read, coverage, lifecycle, engine projection scans, `wait_for_coverage` | Exit criterion 2 | 3, 4 | Implemented | 54934ff |
-| 6 | Retention and two-step compaction with epoch check | Exit criterion 3 | 5 | Implemented | 54934ff |
-| 7 | History ops and differential | Exit criterion 1 | 6 | Implemented | 760ad3d |
-| 8 | Crash harness and stress test | Exit criteria 5–6 | 6 | Implemented | HEAD |
+| 1 | `Batch`, `ColumnVec`, `ProjectionId`, `ProjectionDef`, `ValueRange` in core | Unit tests | — | Reviewed | aba9d87 |
+| 2 | Projection DDL: record, codec, `DurableState`, checkpoint, recovery ordering; engine catalog; `UnknownProjection` | Codec/state tests; recovery test | 1 | Reviewed | d98e9b5 |
+| 3 | Engine handle (`Arc`/`Weak`, executor ownership), commit stream pushed before publication, `Executor`/`ThreadExecutor`, `maintain()` skeleton (projection states and their insertion at DDL time arrive in item 5) | Unit tests incl. disconnect, density, panic capture | 2 | Reviewed | 145a6b6 |
+| 4 | `nexdb-column`: segments, encodings, zone maps (configurable block size) | Exit criterion 4 | 1 | Reviewed | 3a9de14 (block size parameter added with item 3) |
+| 5 | Delta store, merge-on-read, coverage, lifecycle, engine projection scans, `wait_for_coverage` | Exit criterion 2 | 3, 4 | Reviewed | 54934ff |
+| 6 | Retention and two-step compaction with epoch check | Exit criterion 3 | 5 | Reviewed | 54934ff |
+| 7 | History ops and differential | Exit criterion 1 | 6 | Reviewed | 760ad3d |
+| 8 | Crash harness and stress test | Exit criteria 5–6 | 6 | Reviewed | HEAD |
 
 ## Implementation notes
 
@@ -392,6 +392,18 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 | spec | agent round 2 | M8 crate dependency cycle | Data structures in `nexdb-column`, lifecycle in `nexdb-txn` |
 | spec | agent round 2 | L1 contradictory coverage text; empty interval | `max(T0, H)` only; empty interval is legal |
 | spec | agent round 2 | L2 registry-leaf rule | Registry may be taken under any lock |
+| 3, 5 | code review | `wait_for_coverage` panicked when another thread held the maintenance mutex (`try_lock` → `Idle` counted as idle) | Waiters use a blocking `maintain` round; `Idle` now means a genuine round. Deterministic in-crate test holding the mutex; fails on the old code |
+| 3 | code review | Dropping one engine stopped a shared `ThreadExecutor` for good (one global stop flag) | `Executor::spawn` returns a `TaskHandle`; the engine stops only its own task. Test: reopen with the same executor |
+| 5 | code review | `wait_for_coverage` with `ts > visible_ts` panicked or waited out the timeout | Returns `false` at once |
+| 3 | code review | A panic in maintenance poisoned the maintenance mutex and silently disabled it | Poison is recovered (`into_inner`), as for the other locks |
+| 5 | code review | Skip-at-or-below-`complete_through` and compaction delta rules masked by the merge filter (equivalent mutants) | `debug_assert!` that a delta record is above the segment's `T0` |
+| 5 | code review | Density assert never exercised | Unit test with a gap (`should_panic`) |
+| 5 | code review | Commits to other tables advancing coverage untested (surviving mutant) | Two-table test |
+| 3 | code review | Push-before-publish not modelled (loom test passed `|| ()`) | Loom model with a subscription; fails on the swapped order |
+| 5 | code review | Exit criterion 2 was one deterministic case and pumped everything | Property test with `pump_batch = 1`, pins, GC and compactions (100 seeds) |
+| 8 | code review | Crash harness never recovered projection DDL from a checkpoint | `projections_survive_recovery_as_definitions` checkpoints first |
+| 8 | code review | Stress oracle is the row path; no filtered scans or write sets under concurrency | Accepted for P0 (recorded deviation); the row path is model-checked separately |
+| 3 | code review | Build left `CatchingUp` until the next round although caught up (found by the two-table test) | Build sets `Ready` when `Tb >= visible_ts` |
 | spec | agent round 2 | L3 poisoned engine in `wait_for_coverage` | Returns `false` |
 | spec | agent round 2 | L4 compaction request semantics | Begin only when connected; flag cleared at Finish; steps also pump |
 | spec | agent round 2 | L5 test 3 "during compaction" | Scans between Begin and Finish |
