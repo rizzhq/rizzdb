@@ -44,6 +44,7 @@ fn config() -> EngineConfig {
             segment_size: 4096,
             phase_probe: None,
         },
+        ..EngineConfig::default()
     }
 }
 
@@ -539,4 +540,64 @@ fn create_projection_rules_and_recovery() {
         tx.commit().unwrap().is_some(),
         "catalog version after recovery matches the durable state"
     );
+}
+
+#[test]
+fn commit_stream_delivers_dense_records_and_disconnects_when_full() {
+    let vfs = SimVfs::new(1);
+    let e = Engine::create(
+        Arc::new(vfs.clone()),
+        EngineConfig {
+            stream_capacity: 3,
+            ..config()
+        },
+    )
+    .unwrap();
+    let (t, _) = e.create_table(kv("kv")).unwrap();
+    let (tb, pin, sub) = e.subscribe_at_current().unwrap();
+    assert_eq!(tb, Timestamp::new(1));
+    assert_eq!(pin.ts(), tb);
+    for k in 0..2 {
+        let mut tx = e.begin();
+        tx.insert(t, row(k, "a")).unwrap();
+        tx.commit().unwrap();
+    }
+    e.create_projection("p", t, vec![ColumnId::ZERO]).unwrap();
+    let got: Vec<u64> = sub.take(10).iter().map(|r| r.commit_ts().get()).collect();
+    assert_eq!(got, vec![2, 3, 4], "commits and DDL, dense from Tb + 1");
+    for k in 10..14 {
+        let mut tx = e.begin();
+        tx.insert(t, row(k, "a")).unwrap();
+        tx.commit().unwrap();
+    }
+    assert!(
+        sub.disconnected(),
+        "a full queue disconnects instead of blocking the committer"
+    );
+    assert!(sub.take(10).is_empty());
+    let mut tx = e.begin();
+    tx.insert(t, row(99, "a")).unwrap();
+    assert!(
+        tx.commit().unwrap().is_some(),
+        "commits continue after the disconnect"
+    );
+}
+
+#[test]
+fn engine_with_thread_executor_shuts_down_cleanly() {
+    use nexdb_txn::ThreadExecutor;
+    let executor = ThreadExecutor::new();
+    let vfs = SimVfs::new(1);
+    let e = Engine::create(
+        Arc::new(vfs),
+        EngineConfig {
+            executor: Some(executor.clone()),
+            ..config()
+        },
+    )
+    .unwrap();
+    e.create_table(kv("kv")).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    drop(e);
+    assert!(executor.panics().is_empty());
 }

@@ -9,7 +9,7 @@ use nexdb_core::{
 };
 use nexdb_log::{CommitRecord, MutationOp, Record, RowMutation};
 
-use crate::Engine;
+use crate::EngineInner;
 use crate::registry::SnapshotPin;
 use crate::store::{VersionStore, apply_and_publish};
 use crate::sync::{Ordering, read};
@@ -25,7 +25,7 @@ enum WriteOp {
 /// A read-write transaction. Dropping it without committing aborts it.
 #[derive(Debug)]
 pub struct Txn<'e> {
-    engine: &'e Engine,
+    engine: &'e EngineInner,
     pin: SnapshotPin,
     snapshot: Snapshot,
     txn_id: TxnId,
@@ -91,7 +91,7 @@ fn overlay(
 }
 
 impl<'e> Txn<'e> {
-    pub(crate) fn new(engine: &'e Engine, pin: SnapshotPin, txn_id: TxnId) -> Self {
+    pub(crate) fn new(engine: &'e EngineInner, pin: SnapshotPin, txn_id: TxnId) -> Self {
         let read_ts = pin.ts();
         let catalog_version = read(&engine.store).catalog_version_at(read_ts);
         Self {
@@ -351,9 +351,13 @@ impl<'e> Txn<'e> {
         }
 
         // Steps 5–6: apply, publish.
-        apply_and_publish(&engine.store, &engine.visible_ts, commit_ts, |store| {
-            store.apply_commit(&record)
-        });
+        apply_and_publish(
+            &engine.store,
+            &engine.visible_ts,
+            commit_ts,
+            |store| store.apply_commit(&record),
+            || section.publish(&Record::Commit(record.clone())),
+        );
         drop(section);
         drop(self.pin);
         (Ok(Some(commit_ts)), Some(decided))

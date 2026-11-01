@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use nexdb_core::{Column, ColumnVec, DataType, F64, Json, RowId, Timestamp, Value};
 
-/// Rows per block.
+/// Default rows per block.
 pub const BLOCK_ROWS: usize = 1024;
 
 /// Bit-packed unsigned offsets from a base.
@@ -96,6 +96,7 @@ struct EncodedColumn {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Segment {
     t0: Timestamp,
+    block_rows: usize,
     types: Vec<DataType>,
     row_ids: Vec<RowId>,
     columns: Vec<EncodedColumn>,
@@ -103,15 +104,15 @@ pub struct Segment {
     zones: Vec<Vec<ZoneMap>>,
 }
 
-fn block_ranges(n: usize) -> impl Iterator<Item = std::ops::Range<usize>> {
-    (0..n.div_ceil(BLOCK_ROWS)).map(move |b| b * BLOCK_ROWS..((b + 1) * BLOCK_ROWS).min(n))
+fn block_ranges(n: usize, rows: usize) -> impl Iterator<Item = std::ops::Range<usize>> {
+    (0..n.div_ceil(rows)).map(move |b| b * rows..((b + 1) * rows).min(n))
 }
 
-fn encode(column: &Column, data_type: DataType) -> Encoded {
+fn encode(column: &Column, data_type: DataType, block_rows: usize) -> Encoded {
     let n = column.len();
     match &column.data {
         ColumnVec::Int64(v) => Encoded::Int64(
-            block_ranges(n)
+            block_ranges(n, block_rows)
                 .map(|r| {
                     let live = || r.clone().filter(|i| column.validity[*i]).map(|i| v[i]);
                     let base = live().min().unwrap_or(0);
@@ -139,7 +140,7 @@ fn encode(column: &Column, data_type: DataType) -> Encoded {
             dict.sort();
             dict.dedup();
             let code = |s: &Arc<str>| dict.binary_search(s).map_or(0, |c| c as u64);
-            let codes = block_ranges(n)
+            let codes = block_ranges(n, block_rows)
                 .map(|r| {
                     Packed::pack(
                         &r.map(|i| if column.validity[i] { code(&v[i]) } else { 0 })
@@ -164,7 +165,13 @@ impl Segment {
     /// # Panics
     ///
     /// Panics if a value does not match its column type.
-    pub fn build(t0: Timestamp, types: &[DataType], mut rows: Vec<(RowId, Vec<Value>)>) -> Self {
+    pub fn build(
+        t0: Timestamp,
+        types: &[DataType],
+        block_rows: usize,
+        mut rows: Vec<(RowId, Vec<Value>)>,
+    ) -> Self {
+        assert!(block_rows > 0, "blocks hold at least one row");
         rows.sort_by_key(|(id, _)| *id);
         let mut columns: Vec<Column> = types.iter().map(|t| Column::empty(*t)).collect();
         for (_, values) in &rows {
@@ -172,7 +179,7 @@ impl Segment {
                 c.push(v);
             }
         }
-        let zones = block_ranges(rows.len())
+        let zones = block_ranges(rows.len(), block_rows)
             .map(|r| {
                 columns
                     .iter()
@@ -195,12 +202,13 @@ impl Segment {
             .iter()
             .zip(types)
             .map(|(c, t)| EncodedColumn {
-                data: encode(c, *t),
+                data: encode(c, *t, block_rows),
                 validity: c.validity.clone(),
             })
             .collect();
         Self {
             t0,
+            block_rows,
             types: types.to_vec(),
             row_ids: rows.into_iter().map(|(id, _)| id).collect(),
             columns: encoded,
@@ -230,7 +238,7 @@ impl Segment {
 
     /// Row positions of block `b`.
     pub fn block(&self, b: usize) -> std::ops::Range<usize> {
-        b * BLOCK_ROWS..((b + 1) * BLOCK_ROWS).min(self.len())
+        b * self.block_rows..((b + 1) * self.block_rows).min(self.len())
     }
 
     /// Zone map of column `c` in block `b`.
@@ -249,7 +257,7 @@ impl Segment {
         if !col.validity[i] {
             return Value::Null;
         }
-        let (b, j) = (i / BLOCK_ROWS, i % BLOCK_ROWS);
+        let (b, j) = (i / self.block_rows, i % self.block_rows);
         match &col.data {
             Encoded::Int64(blocks) => {
                 let (base, packed) = &blocks[b];
@@ -328,8 +336,8 @@ mod tests {
         #![proptest_config(ProptestConfig { cases: 24, ..nexdb_model::seed::proptest_config() })]
 
         #[test]
-        fn segments_round_trip(rows in rows()) {
-            let seg = Segment::build(Timestamp::new(3), &TYPES, rows.clone());
+        fn segments_round_trip(rows in rows(), block in prop_oneof![Just(1usize), Just(4), Just(1024)]) {
+            let seg = Segment::build(Timestamp::new(3), &TYPES, block, rows.clone());
             let mut sorted = rows;
             sorted.sort_by_key(|(id, _)| *id);
             prop_assert_eq!(seg.len(), sorted.len());
@@ -340,8 +348,8 @@ mod tests {
         }
 
         #[test]
-        fn zone_maps_never_exclude_a_match(rows in rows(), c in 0usize..5, a in value_of(DataType::Int64), b in value_of(DataType::Int64), f in value_of(DataType::Float64)) {
-            let seg = Segment::build(Timestamp::new(1), &TYPES, rows);
+        fn zone_maps_never_exclude_a_match(rows in rows(), block in prop_oneof![Just(3usize), Just(1024)], c in 0usize..5, a in value_of(DataType::Int64), b in value_of(DataType::Int64), f in value_of(DataType::Float64)) {
+            let seg = Segment::build(Timestamp::new(1), &TYPES, block, rows);
             // Filters on the Int64 column (c == 0) or the Float64 column.
             let (col, lo, hi) = if c % 2 == 0 { (0, a, b) } else { (2, f.clone(), f) };
             let bound = |v: Value, inc: bool| if v == Value::Null { Bound::Unbounded } else if inc { Bound::Included(v) } else { Bound::Excluded(v) };
@@ -383,7 +391,12 @@ mod tests {
             ),
             (RowId::new(PartitionId::ZERO, 2), vec![Value::Null]),
         ];
-        let seg = Segment::build(Timestamp::ZERO, &[DataType::Int64], extremes.clone());
+        let seg = Segment::build(
+            Timestamp::ZERO,
+            &[DataType::Int64],
+            BLOCK_ROWS,
+            extremes.clone(),
+        );
         assert_eq!(
             (0..3).map(|i| seg.row(i)).collect::<Vec<_>>(),
             extremes.into_iter().map(|(_, v)| v).collect::<Vec<_>>()
