@@ -1,0 +1,393 @@
+//! Immutable column segments (Phase 4 spec, "Segments").
+//!
+//! A segment holds the projected columns of every row visible at `T0`, in `RowId` order, split
+//! into blocks of [`BLOCK_ROWS`] rows. `Int64` uses frame-of-reference bit-packing per block,
+//! `Text` a sorted dictionary with bit-packed codes, the other types are plain. Each block has a
+//! zone map per column.
+
+use std::sync::Arc;
+
+use nexdb_core::{Column, ColumnVec, DataType, F64, Json, RowId, Timestamp, Value};
+
+/// Rows per block.
+pub const BLOCK_ROWS: usize = 1024;
+
+/// Bit-packed unsigned offsets from a base.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Packed {
+    width: u32,
+    len: usize,
+    words: Vec<u64>,
+}
+
+impl Packed {
+    fn pack(values: &[u64]) -> Self {
+        let max = values.iter().copied().max().unwrap_or(0);
+        let width = 64 - max.leading_zeros();
+        let mut words = vec![0u64; (values.len() * width as usize).div_ceil(64)];
+        if width > 0 {
+            for (i, v) in values.iter().enumerate() {
+                let bit = i * width as usize;
+                let (w, off) = (bit / 64, bit % 64);
+                words[w] |= v << off;
+                if off + width as usize > 64 {
+                    words[w + 1] |= v >> (64 - off);
+                }
+            }
+        }
+        Self {
+            width,
+            len: values.len(),
+            words,
+        }
+    }
+
+    fn get(&self, i: usize) -> u64 {
+        if self.width == 0 {
+            return 0;
+        }
+        let width = self.width as usize;
+        let bit = i * width;
+        let (w, off) = (bit / 64, bit % 64);
+        let mut v = self.words[w] >> off;
+        if off + width > 64 {
+            v |= self.words[w + 1] << (64 - off);
+        }
+        if width < 64 {
+            v & ((1u64 << width) - 1)
+        } else {
+            v
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Encoded {
+    /// Per block: minimum and offsets from it.
+    Int64(Vec<(i64, Packed)>),
+    /// Sorted dictionary and per-block codes.
+    Text {
+        dict: Vec<Arc<str>>,
+        codes: Vec<Packed>,
+    },
+    Float64(Vec<F64>),
+    Bool(Vec<bool>),
+    Json(Vec<Json>),
+}
+
+/// Min/max over the non-NULL values of one column in one block, and its NULL count.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ZoneMap {
+    /// Smallest non-NULL value (`None` if all are NULL).
+    pub min: Option<Value>,
+    /// Largest non-NULL value.
+    pub max: Option<Value>,
+    /// Number of NULLs.
+    pub null_count: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct EncodedColumn {
+    data: Encoded,
+    validity: Vec<bool>,
+}
+
+/// An immutable segment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Segment {
+    t0: Timestamp,
+    types: Vec<DataType>,
+    row_ids: Vec<RowId>,
+    columns: Vec<EncodedColumn>,
+    /// `zones[block][column]`.
+    zones: Vec<Vec<ZoneMap>>,
+}
+
+fn block_ranges(n: usize) -> impl Iterator<Item = std::ops::Range<usize>> {
+    (0..n.div_ceil(BLOCK_ROWS)).map(move |b| b * BLOCK_ROWS..((b + 1) * BLOCK_ROWS).min(n))
+}
+
+fn encode(column: &Column, data_type: DataType) -> Encoded {
+    let n = column.len();
+    match &column.data {
+        ColumnVec::Int64(v) => Encoded::Int64(
+            block_ranges(n)
+                .map(|r| {
+                    let live = || r.clone().filter(|i| column.validity[*i]).map(|i| v[i]);
+                    let base = live().min().unwrap_or(0);
+                    let offsets: Vec<u64> = r
+                        .clone()
+                        .map(|i| {
+                            if column.validity[i] {
+                                (i128::from(v[i]) - i128::from(base)) as u64
+                            } else {
+                                0
+                            }
+                        })
+                        .collect();
+                    (base, Packed::pack(&offsets))
+                })
+                .collect(),
+        ),
+        ColumnVec::Text(v) => {
+            let mut dict: Vec<Arc<str>> = v
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| column.validity[*i])
+                .map(|(_, s)| s.clone())
+                .collect();
+            dict.sort();
+            dict.dedup();
+            let code = |s: &Arc<str>| dict.binary_search(s).map_or(0, |c| c as u64);
+            let codes = block_ranges(n)
+                .map(|r| {
+                    Packed::pack(
+                        &r.map(|i| if column.validity[i] { code(&v[i]) } else { 0 })
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .collect();
+            Encoded::Text { dict, codes }
+        }
+        ColumnVec::Float64(v) => Encoded::Float64(v.clone()),
+        ColumnVec::Bool(v) => Encoded::Bool(v.clone()),
+        ColumnVec::Json(v) => {
+            debug_assert_eq!(data_type, DataType::Json);
+            Encoded::Json(v.clone())
+        }
+    }
+}
+
+impl Segment {
+    /// Builds a segment from rows (values in projection column order), sorting them by `RowId`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a value does not match its column type.
+    pub fn build(t0: Timestamp, types: &[DataType], mut rows: Vec<(RowId, Vec<Value>)>) -> Self {
+        rows.sort_by_key(|(id, _)| *id);
+        let mut columns: Vec<Column> = types.iter().map(|t| Column::empty(*t)).collect();
+        for (_, values) in &rows {
+            for (c, v) in columns.iter_mut().zip(values) {
+                c.push(v);
+            }
+        }
+        let zones = block_ranges(rows.len())
+            .map(|r| {
+                columns
+                    .iter()
+                    .map(|c| {
+                        let live: Vec<Value> = r
+                            .clone()
+                            .filter(|i| c.validity[*i])
+                            .map(|i| c.get(i))
+                            .collect();
+                        ZoneMap {
+                            min: live.iter().min().cloned(),
+                            max: live.iter().max().cloned(),
+                            null_count: r.len() - live.len(),
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        let encoded = columns
+            .iter()
+            .zip(types)
+            .map(|(c, t)| EncodedColumn {
+                data: encode(c, *t),
+                validity: c.validity.clone(),
+            })
+            .collect();
+        Self {
+            t0,
+            types: types.to_vec(),
+            row_ids: rows.into_iter().map(|(id, _)| id).collect(),
+            columns: encoded,
+            zones,
+        }
+    }
+
+    /// The snapshot the segment was built at.
+    pub fn t0(&self) -> Timestamp {
+        self.t0
+    }
+
+    /// Number of rows.
+    pub fn len(&self) -> usize {
+        self.row_ids.len()
+    }
+
+    /// Whether the segment has no rows.
+    pub fn is_empty(&self) -> bool {
+        self.row_ids.is_empty()
+    }
+
+    /// Number of blocks.
+    pub fn block_count(&self) -> usize {
+        self.zones.len()
+    }
+
+    /// Row positions of block `b`.
+    pub fn block(&self, b: usize) -> std::ops::Range<usize> {
+        b * BLOCK_ROWS..((b + 1) * BLOCK_ROWS).min(self.len())
+    }
+
+    /// Zone map of column `c` in block `b`.
+    pub fn zone(&self, b: usize, c: usize) -> &ZoneMap {
+        &self.zones[b][c]
+    }
+
+    /// `RowId` at position `i`.
+    pub fn row_id(&self, i: usize) -> RowId {
+        self.row_ids[i]
+    }
+
+    /// Value of column `c` at position `i`.
+    pub fn value(&self, c: usize, i: usize) -> Value {
+        let col = &self.columns[c];
+        if !col.validity[i] {
+            return Value::Null;
+        }
+        let (b, j) = (i / BLOCK_ROWS, i % BLOCK_ROWS);
+        match &col.data {
+            Encoded::Int64(blocks) => {
+                let (base, packed) = &blocks[b];
+                Value::Int64((i128::from(*base) + i128::from(packed.get(j))) as i64)
+            }
+            Encoded::Text { dict, codes } => Value::Text(dict[codes[b].get(j) as usize].clone()),
+            Encoded::Float64(v) => Value::Float64(v[i]),
+            Encoded::Bool(v) => Value::Bool(v[i]),
+            Encoded::Json(v) => Value::Json(v[i].clone()),
+        }
+    }
+
+    /// All values of the row at position `i`.
+    pub fn row(&self, i: usize) -> Vec<Value> {
+        (0..self.types.len()).map(|c| self.value(c, i)).collect()
+    }
+
+    /// Column types.
+    pub fn types(&self) -> &[DataType] {
+        &self.types
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nexdb_core::{ColumnId, PartitionId, ValueRange};
+    use proptest::prelude::*;
+    use std::ops::Bound;
+
+    const TYPES: [DataType; 5] = [
+        DataType::Int64,
+        DataType::Text,
+        DataType::Float64,
+        DataType::Bool,
+        DataType::Json,
+    ];
+
+    fn value_of(t: DataType) -> BoxedStrategy<Value> {
+        let v = match t {
+            DataType::Int64 => prop_oneof![any::<i64>(), Just(i64::MIN), Just(i64::MAX), -5i64..5]
+                .prop_map(Value::Int64)
+                .boxed(),
+            DataType::Text => "[a-c]{0,3}".prop_map(|s| Value::text(&s)).boxed(),
+            DataType::Float64 => prop_oneof![any::<f64>(), Just(f64::NAN), Just(-0.0)]
+                .prop_map(Value::float)
+                .boxed(),
+            DataType::Bool => any::<bool>().prop_map(Value::Bool).boxed(),
+            DataType::Json => prop_oneof![Just("1"), Just("[true]"), Just("{\"a\":null}")]
+                .prop_map(|j| Value::Json(Json::parse(j).unwrap()))
+                .boxed(),
+        };
+        prop_oneof![1 => Just(Value::Null), 5 => v].boxed()
+    }
+
+    fn rows() -> impl Strategy<Value = Vec<(RowId, Vec<Value>)>> {
+        let row = TYPES.iter().map(|t| value_of(*t)).collect::<Vec<_>>();
+        (prop::collection::vec(row, 0..2_500), any::<u64>()).prop_map(|(values, salt)| {
+            values
+                .into_iter()
+                .enumerate()
+                .map(|(i, v)| {
+                    (
+                        RowId::new(
+                            PartitionId::ZERO,
+                            (i as u64).wrapping_mul(7).wrapping_add(salt % 3),
+                        ),
+                        v,
+                    )
+                })
+                .collect()
+        })
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 24, ..nexdb_model::seed::proptest_config() })]
+
+        #[test]
+        fn segments_round_trip(rows in rows()) {
+            let seg = Segment::build(Timestamp::new(3), &TYPES, rows.clone());
+            let mut sorted = rows;
+            sorted.sort_by_key(|(id, _)| *id);
+            prop_assert_eq!(seg.len(), sorted.len());
+            for (i, (id, values)) in sorted.iter().enumerate() {
+                prop_assert_eq!(seg.row_id(i), *id);
+                prop_assert_eq!(&seg.row(i), values);
+            }
+        }
+
+        #[test]
+        fn zone_maps_never_exclude_a_match(rows in rows(), c in 0usize..5, a in value_of(DataType::Int64), b in value_of(DataType::Int64), f in value_of(DataType::Float64)) {
+            let seg = Segment::build(Timestamp::new(1), &TYPES, rows);
+            // Filters on the Int64 column (c == 0) or the Float64 column.
+            let (col, lo, hi) = if c % 2 == 0 { (0, a, b) } else { (2, f.clone(), f) };
+            let bound = |v: Value, inc: bool| if v == Value::Null { Bound::Unbounded } else if inc { Bound::Included(v) } else { Bound::Excluded(v) };
+            let range = ValueRange { column: ColumnId::new(col as u16), lower: bound(lo, c < 3), upper: bound(hi, c != 1) };
+            for blk in 0..seg.block_count() {
+                let z = seg.zone(blk, col);
+                let any_match = seg.block(blk).any(|i| range.matches(&seg.value(col, i)));
+                let may = match (&z.min, &z.max) {
+                    (Some(min), Some(max)) => range.may_match(min, max),
+                    _ => false,
+                };
+                prop_assert!(!any_match || may, "block {blk} pruned although a row matches");
+            }
+        }
+    }
+
+    #[test]
+    fn packing_edges() {
+        for values in [
+            vec![],
+            vec![0],
+            vec![u64::MAX, 0, 1],
+            (0..200).collect::<Vec<u64>>(),
+        ] {
+            let p = Packed::pack(&values);
+            assert_eq!(
+                (0..values.len()).map(|i| p.get(i)).collect::<Vec<_>>(),
+                values
+            );
+        }
+        let extremes = vec![
+            (
+                RowId::new(PartitionId::ZERO, 0),
+                vec![Value::Int64(i64::MIN)],
+            ),
+            (
+                RowId::new(PartitionId::ZERO, 1),
+                vec![Value::Int64(i64::MAX)],
+            ),
+            (RowId::new(PartitionId::ZERO, 2), vec![Value::Null]),
+        ];
+        let seg = Segment::build(Timestamp::ZERO, &[DataType::Int64], extremes.clone());
+        assert_eq!(
+            (0..3).map(|i| seg.row(i)).collect::<Vec<_>>(),
+            extremes.into_iter().map(|(_, v)| v).collect::<Vec<_>>()
+        );
+        assert_eq!(seg.zone(0, 0).null_count, 1);
+    }
+}

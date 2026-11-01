@@ -1,0 +1,6 @@
+//! Column projections for NexDB (ADR 0007): immutable segments with encodings and zone maps,
+//! a delta store of newer versions, and merge-on-read by `RowId`.
+
+pub mod segment;
+
+pub use segment::{BLOCK_ROWS, Segment, ZoneMap};

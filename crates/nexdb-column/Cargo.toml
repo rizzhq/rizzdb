@@ -1,0 +1,17 @@
+[package]
+name = "nexdb-column"
+version = "0.0.0"
+description = "Column projections for NexDB: segments, encodings, zone maps, delta store and merge (ADR 0007)."
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+nexdb-core.workspace = true
+
+[dev-dependencies]
+nexdb-model.workspace = true
+proptest.workspace = true
+
+[lints]
+workspace = true

@@ -9,6 +9,7 @@ publish = false
 
 [workspace.dependencies]
 nexdb-core = { path = "crates/nexdb-core" }
+nexdb-column = { path = "crates/nexdb-column" }
 nexdb-log = { path = "crates/nexdb-log" }
 nexdb-txn = { path = "crates/nexdb-txn" }
 nexdb-model = { path = "tests/model" }
