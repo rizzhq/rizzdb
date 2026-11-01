@@ -3,7 +3,7 @@
 #![allow(dead_code, clippy::unwrap_used)]
 
 use nexdb_core::{
-    ColumnId, Error, KeyRange, ProjectionId, Row, RowId, Snapshot, TableDefInput, TableId,
+    ColumnId, Error, IndexId, KeyRange, ProjectionId, Row, RowId, Snapshot, TableDefInput, TableId,
     Timestamp, Value, ValueRange,
 };
 use nexdb_model::history::HistoryTarget;
@@ -16,6 +16,10 @@ pub struct EngineTarget<'e> {
     pub column_scans: usize,
     /// Projection scans whose snapshot was permanently below coverage (row-store fallback).
     pub fallback_scans: usize,
+    /// Index lookups and facet counts answered by the index path.
+    pub index_scans: usize,
+    /// Index queries whose snapshot was permanently below coverage (scan fallback).
+    pub index_fallbacks: usize,
 }
 
 impl<'e> EngineTarget<'e> {
@@ -24,12 +28,30 @@ impl<'e> EngineTarget<'e> {
             engine,
             column_scans: 0,
             fallback_scans: 0,
+            index_scans: 0,
+            index_fallbacks: 0,
         }
+    }
+
+    /// Whether the index path can answer at `ts` (waiting for maintenance); counts the outcome.
+    fn index_covers(&mut self, ts: Timestamp) -> bool {
+        let covered =
+            self.engine
+                .wait_for_index(ITEMS_INDEX, ts, std::time::Duration::from_secs(5));
+        if covered {
+            self.index_scans += 1;
+        } else {
+            self.index_fallbacks += 1;
+        }
+        covered
     }
 }
 
 /// The projection histories use.
 pub const ITEMS_PROJECTION: ProjectionId = ProjectionId::ZERO;
+
+/// The index on `items.category` histories use.
+pub const ITEMS_INDEX: IndexId = IndexId::ZERO;
 
 impl<'e> HistoryTarget for EngineTarget<'e> {
     type Txn = Txn<'e>;
@@ -117,5 +139,31 @@ impl<'e> HistoryTarget for EngineTarget<'e> {
     }
     fn compact(&mut self) {
         self.engine.compact(ITEMS_PROJECTION);
+    }
+    fn create_items_index(&mut self) {
+        self.engine
+            .create_index("items_category", TableId::ZERO, ColumnId::new(1))
+            .unwrap();
+    }
+    fn index_lookup(
+        &mut self,
+        txn: &Txn<'e>,
+        category: &Value,
+    ) -> Result<Vec<(RowId, Row)>, Error> {
+        if self.index_covers(txn.snapshot().read_ts) {
+            txn.index_lookup(ITEMS_INDEX, category)
+        } else {
+            txn.lookup_by_scan(ITEMS_INDEX, category)
+        }
+    }
+    fn facet_counts(&mut self, txn: &Txn<'e>) -> Result<Vec<(Value, usize)>, Error> {
+        if self.index_covers(txn.snapshot().read_ts) {
+            txn.facet_counts(ITEMS_INDEX)
+        } else {
+            txn.facets_by_scan(ITEMS_INDEX)
+        }
+    }
+    fn rebuild_index(&mut self) {
+        self.engine.rebuild_index(ITEMS_INDEX);
     }
 }

@@ -205,7 +205,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 | --- | --- | --- | --- | --- | --- |
 | 1 | Index DDL end to end (core types, record, codec, state, checkpoint, recovery, engine catalog versions, model alignment) | Codec/state/recovery tests; catalog-version test | — | Implemented | |
 | 2 | Index state, lifecycle, pump, prune, cancel, queries, engine API | Unit tests; property test; loom models | 1 | Implemented | |
-| 3 | History ops, differentials A and B, crash harness, stress | Exit criteria 1, 3, 4, 5 | 2 | Pending | |
+| 3 | History ops, differentials A and B, crash harness, stress | Exit criteria 1, 3, 4, 5 | 2 | Implemented | |
 
 ## Implementation notes
 
@@ -227,6 +227,29 @@ Clarifications made during implementation (added by implementation commits).
 - Item 2: property test (200 seeds × 80 steps, stream capacity 8, rebuilds): observed 19 786
   covered checks, 1 220 pruned bits, 2 394 bits kept only for an older retained version;
   minimums 5 000 / 300 / 600.
+- Item 3: `RebuildIndex` is drawn at 1 % of generator steps; `IndexLookup` 60 % / `Facets` 40 %
+  of index reads. `execute_steps` creates the projection only for histories with
+  `ScanProjection`, `Compact`, or `Pump` without index ops, and the index only for histories with
+  index ops (the projection is no longer created implicitly for index histories).
+- Item 3: the `resets` counter counts resets of a built index only; `disconnects` separates
+  disconnect resets. A rebuild of an unbuilt index still bumps the epoch.
+- Item 3, deviation: "fallbacks 0 in histories without reset or rebuild" is not asserted.
+  Transactions begun before the first build (the index is built lazily by maintenance) are
+  legitimately below `Tb` and fall back. The asserted index share covers the concern.
+- Item 3, observed on 2026-11-01:
+  - Differential A (10 000 histories, capacity 3, `gc_ratio` 0.05): index share 94.8 %
+    (59 821 / 3 266), 1 434 disconnects, 29 704 rebuild requests, 227 324 candidates,
+    29 218 false positives, 69 894 pruned bits, 77 519 bits kept for an older version.
+    Minimums at about 25 %.
+  - Differential B (2 000 histories, capacity 65 536, `gc_ratio` 0.2): share 95.3 %,
+    4 032 false positives, 18 420 pruned bits, 74 192 bits kept for an older version.
+  - Crash harness (300 history seeds): passes with at least 200 seeds rebuilding a durable index.
+  - DDL crash sweep (200 seeds, halts within 12 VFS operations around the `CreateIndex` append
+    and checkpoints): 92 seeds with the index, 108 without, 108 `CommitOutcomeUnknown`.
+  - Stress (20 seeds): 5 762 answered, 238 not covered or timed out, 5 prunes skipped, 0 builds
+    discarded, 2 096 pruned bits. Skipped prunes occur only under concurrency; no discarded build
+    was observed (the race window is a single build), so that branch of `maintain_index` is not
+    exercised by any test (open for the code review).
 
 ## Review log
 
