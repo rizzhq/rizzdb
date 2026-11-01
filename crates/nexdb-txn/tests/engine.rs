@@ -1,0 +1,224 @@
+//! Engine unit tests (Phase 2 spec, work items 3–4).
+
+#![allow(clippy::unwrap_used)]
+
+mod common;
+
+use std::sync::Arc;
+
+use nexdb_core::{
+    ColumnDef, ColumnId, ConflictTarget, DataType, Error, Row, TableDefInput, TableId, Timestamp,
+    Value,
+};
+use nexdb_log::{DurableConfig, SimVfs};
+use nexdb_model::Model;
+use nexdb_model::history::{HistoryConfig, execute, generate};
+use nexdb_txn::{Engine, EngineConfig};
+
+fn kv(name: &str) -> TableDefInput {
+    TableDefInput {
+        name: name.to_owned(),
+        columns: vec![
+            ColumnDef {
+                name: "k".to_owned(),
+                data_type: DataType::Int64,
+                nullable: false,
+            },
+            ColumnDef {
+                name: "v".to_owned(),
+                data_type: DataType::Text,
+                nullable: true,
+            },
+        ],
+        primary_key: ColumnId::ZERO,
+    }
+}
+
+fn row(k: i64, v: &str) -> Row {
+    Row::new(vec![Value::Int64(k), Value::text(v)])
+}
+
+fn config() -> EngineConfig {
+    EngineConfig {
+        durable: DurableConfig {
+            segment_size: 4096,
+            phase_probe: None,
+        },
+    }
+}
+
+fn engine(vfs: &SimVfs) -> (Engine, TableId) {
+    let e = Engine::create(Arc::new(vfs.clone()), config()).unwrap();
+    let (t, _) = e.create_table(kv("kv")).unwrap();
+    (e, t)
+}
+
+#[test]
+fn create_table_rules() {
+    let vfs = SimVfs::new(1);
+    let (e, t) = engine(&vfs);
+    assert_eq!(t, TableId::ZERO);
+    assert_eq!(e.visible_ts(), Timestamp::new(1));
+    assert_eq!(
+        e.create_table(kv("kv")),
+        Err(Error::TableExists {
+            name: "kv".to_owned()
+        })
+    );
+    let mut bad = kv("kv");
+    bad.primary_key = ColumnId::new(1);
+    assert!(
+        matches!(e.create_table(bad), Err(Error::InvalidSchema { .. })),
+        "validation before name check"
+    );
+    assert_eq!(
+        e.visible_ts(),
+        Timestamp::new(1),
+        "failed DDL consumes no timestamp"
+    );
+    let old = e.begin();
+    let (t2, ts) = e.create_table(kv("later")).unwrap();
+    assert_eq!((t2, ts), (TableId::new(1), Timestamp::new(2)));
+    assert_eq!(
+        old.table("later"),
+        Err(Error::UnknownTableName {
+            name: "later".to_owned()
+        })
+    );
+    assert_eq!(e.begin().table("later"), Ok(t2));
+}
+
+#[test]
+fn commit_publishes_atomically_and_conflicts() {
+    let vfs = SimVfs::new(1);
+    let (e, t) = engine(&vfs);
+    let mut tx = e.begin();
+    let a = tx.insert(t, row(1, "a")).unwrap();
+    let b = tx.insert(t, row(2, "b")).unwrap();
+    let before = e.begin();
+    assert_eq!(tx.commit(), Ok(Some(Timestamp::new(2))));
+    assert!(before.scan(t).unwrap().is_empty());
+    assert_eq!(
+        e.begin().scan(t).unwrap(),
+        vec![(a, row(1, "a")), (b, row(2, "b"))]
+    );
+
+    let mut x = e.begin();
+    let mut y = e.begin();
+    x.update(t, a, row(1, "x")).unwrap();
+    y.update(t, a, row(1, "y")).unwrap();
+    y.insert(t, row(9, "y")).unwrap();
+    x.commit().unwrap();
+    assert_eq!(
+        y.commit(),
+        Err(Error::WriteConflict {
+            table: t,
+            target: ConflictTarget::Row(a)
+        })
+    );
+
+    let mut x = e.begin();
+    let mut y = e.begin();
+    x.insert(t, row(7, "x")).unwrap();
+    y.insert(t, row(7, "y")).unwrap();
+    x.commit().unwrap();
+    assert_eq!(
+        y.commit(),
+        Err(Error::WriteConflict {
+            table: t,
+            target: ConflictTarget::Key(Value::Int64(7))
+        })
+    );
+
+    let reader = e.begin();
+    assert_eq!(reader.commit(), Ok(None));
+    drop(before);
+    assert_eq!(e.pin_count(), 0, "every transaction released its pin");
+}
+
+#[test]
+fn transaction_too_large_does_not_poison() {
+    let vfs = SimVfs::new(1);
+    let (e, t) = engine(&vfs);
+    let mut tx = e.begin();
+    tx.insert(t, row(1, &"x".repeat(17 * 1024 * 1024))).unwrap();
+    assert!(matches!(
+        tx.commit(),
+        Err(Error::TransactionTooLarge { .. })
+    ));
+    assert!(!e.poisoned());
+    assert_eq!(e.visible_ts(), Timestamp::new(1));
+    let mut tx = e.begin();
+    tx.insert(t, row(1, "ok")).unwrap();
+    assert_eq!(tx.commit(), Ok(Some(Timestamp::new(2))));
+}
+
+#[test]
+fn failed_fsync_poisons_writes_but_not_reads() {
+    let vfs = SimVfs::new(1);
+    let (e, t) = engine(&vfs);
+    let mut tx = e.begin();
+    tx.insert(t, row(1, "a")).unwrap();
+    tx.commit().unwrap();
+    vfs.fail_syncs(1.0);
+    let mut tx = e.begin();
+    tx.insert(t, row(2, "b")).unwrap();
+    assert_eq!(tx.commit(), Err(Error::CommitOutcomeUnknown));
+    vfs.clear_faults();
+    assert!(e.poisoned());
+    let mut tx = e.begin();
+    tx.insert(t, row(3, "c")).unwrap();
+    assert_eq!(tx.commit(), Err(Error::Poisoned));
+    assert_eq!(e.create_table(kv("x")), Err(Error::Poisoned));
+    assert_eq!(e.checkpoint(), Err(Error::Poisoned));
+    assert_eq!(e.begin().scan(t).unwrap().len(), 1, "reads still work");
+    e.gc();
+}
+
+#[test]
+fn recovery_rebuilds_versions_catalog_and_counters() {
+    let vfs = SimVfs::new(1);
+    let (e, t) = engine(&vfs);
+    let mut tx = e.begin();
+    let a = tx.insert(t, row(1, "a")).unwrap();
+    tx.commit().unwrap();
+    e.checkpoint().unwrap();
+    let mut tx = e.begin();
+    tx.delete(t, a).unwrap();
+    let b = tx.insert(t, row(1, "b")).unwrap();
+    tx.commit().unwrap();
+    let (t2, _) = e.create_table(kv("second")).unwrap();
+    let expected = e.begin().scan(t).unwrap();
+    let visible = e.visible_ts();
+    drop(e);
+    let e = Engine::open(Arc::new(vfs.crash(5)), config()).unwrap();
+    assert_eq!(e.visible_ts(), visible);
+    assert_eq!(e.begin().scan(t).unwrap(), expected);
+    assert_eq!(e.begin().table("second"), Ok(t2));
+    let mut tx = e.begin();
+    let c = tx.insert(t, row(2, "c")).unwrap();
+    assert!(c.sequence > b.sequence, "sequences continue after recovery");
+    assert_eq!(
+        tx.get_by_pk(t, &Value::Int64(1)).unwrap(),
+        Some((b, row(1, "b")))
+    );
+}
+
+#[test]
+fn histories_match_the_model() {
+    for seed in 0..200 {
+        let ops = generate(
+            seed,
+            &HistoryConfig {
+                gc_ratio: 0.05,
+                ..HistoryConfig::default()
+            },
+        );
+        let expected = execute(&mut Model::new(), &ops);
+        let e = Engine::create(Arc::new(SimVfs::new(seed)), config()).unwrap();
+        let actual = execute(&mut common::EngineTarget { engine: &e }, &ops);
+        for (i, (a, b)) in actual.iter().zip(&expected).enumerate() {
+            assert_eq!(a, b, "seed {seed}, op {i}: {:?}", ops[i]);
+        }
+    }
+}

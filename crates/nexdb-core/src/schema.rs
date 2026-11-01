@@ -120,6 +120,17 @@ impl TableDef {
     }
 }
 
+/// A table definition without its identifier, which `create_table` assigns.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TableDefInput {
+    /// Table name.
+    pub name: String,
+    /// Columns in order.
+    pub columns: Vec<ColumnDef>,
+    /// Primary key column.
+    pub primary_key: ColumnId,
+}
+
 /// A row: values in table column order.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Row(Arc<[Value]>);
