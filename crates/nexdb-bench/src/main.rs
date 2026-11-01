@@ -80,14 +80,59 @@ fn recovery() {
     println!("{times:#?}");
 }
 
+fn seconds(name: &str, default: u64) -> Duration {
+    Duration::from_secs(arg(name, default))
+}
+
+fn rows() -> i64 {
+    i64::try_from(arg("--rows", 1_000_000)).expect("rows")
+}
+
 fn main() {
+    use nexdb_bench::experiments;
+    let seed = arg("--seed", 1);
     match std::env::args().nth(1).as_deref() {
+        Some("v1") => {
+            experiments::v1(rows(), seed);
+        }
+        Some("v3") => {
+            experiments::v3(rows(), seed);
+        }
+        Some("v2") => {
+            let window = seconds("--seconds", 30);
+            #[allow(clippy::cast_precision_loss)]
+            let rate = arg("--rate", 10_000) as f64;
+            let (engine, executor, _vfs) = experiments::background_engine(rows(), seed);
+            let r = experiments::v2(&engine, rows(), rate, window, false, seed);
+            if !r.sustained() {
+                for lower in [5_000.0, 2_000.0, 1_000.0, 500.0] {
+                    if experiments::v2(&engine, rows(), lower, window, false, seed).sustained() {
+                        break;
+                    }
+                }
+            }
+            experiments::v2(
+                &engine,
+                rows(),
+                rate.min(r.achieved_rows_per_s.max(1_000.0)),
+                window,
+                true,
+                seed,
+            );
+            drop(engine);
+            assert!(executor.panics().is_empty(), "{:?}", executor.panics());
+        }
+        Some("latency") => {
+            #[allow(clippy::cast_precision_loss)]
+            let rate = arg("--commit-rate", 1_000) as f64;
+            experiments::latency(rows(), seconds("--seconds", 60), rate, seed);
+        }
         Some("correctness") => correctness(),
         Some("crash") => crash(),
         Some("recovery") => recovery(),
         _ => {
             eprintln!(
-                "usage: nexdb-experiment correctness|crash|recovery [--rows N] [--seconds S] [--iterations K] [--commit-rate R] [--seed X]"
+                "usage: nexdb-experiment correctness|crash|recovery|v1|v2|v3|latency [--rate R] [--rows N] [--seconds S] [--iterations K] [--commit-rate R] [--seed X]"
             );
             std::process::exit(2);
         }

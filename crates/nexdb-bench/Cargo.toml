@@ -12,12 +12,19 @@ nexdb-log.workspace = true
 nexdb-txn.workspace = true
 nexdb-query.workspace = true
 nexdb-model.workspace = true
+nexdb-column.workspace = true
+stats_alloc = "0.1"
+
 rand.workspace = true
 rand_chacha.workspace = true
 
 [[bin]]
 name = "nexdb-experiment"
 path = "src/main.rs"
+
+[[bin]]
+name = "nexdb-memory"
+path = "src/bin/memory.rs"
 
 [lints]
 workspace = true
