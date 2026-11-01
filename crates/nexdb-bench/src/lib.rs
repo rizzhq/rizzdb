@@ -7,5 +7,6 @@
 
 pub mod crash;
 pub mod data;
+pub mod experiments;
 pub mod shadow;
 pub mod workload;
