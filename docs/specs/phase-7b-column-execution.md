@@ -94,7 +94,7 @@ pub struct Dict {
 - `Segment::insertion_point(id, from) -> usize`: the number of rows with a smaller `RowId`,
   galloping forward from `from`, so a merge walking ascending ids pays about the log of each
   gap.
-- `Segment::empty_column(c) -> Column`: an empty batch column for projection column `c`; for
+- `Segment::empty_column(c, capacity) -> Column`: an empty batch column for projection column `c`; for
   `Text` a `Dict` sharing the segment's dictionary.
 - `Segment::decode(c, b, keep: &[bool], out: &mut Column)`: appends the values of column `c` at
   the positions of block `b` where `keep` is true (`keep.len() == block(b).len()`), typed:
@@ -219,8 +219,8 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
-| 1 | `Dict` batch column, segment block decoding, block-wise merge scan with overlay and column subsets, txn and reader API | Exit criteria 1, 2, 4; `nexdb-core`, `nexdb-column`, `nexdb-txn` tests | — | Pending | |
-| 2 | Typed grouping and row-path batch construction | Exit criteria 3, 4; `nexdb-query` tests | 1 | Pending | |
+| 1 | `Dict` batch column, segment block decoding, block-wise merge scan with overlay and column subsets, txn and reader API | Exit criteria 1, 2, 4; `nexdb-core`, `nexdb-column`, `nexdb-txn` tests | — | Reviewed | a719b96 |
+| 2 | Typed grouping and row-path batch construction | Exit criteria 3, 4; `nexdb-query` tests | 1 | Reviewed | a719b96 |
 | 3 | V1 / V3 / C2 re-runs, results and findings update | Exit criterion 5 | 2 | Pending | |
 
 ## Implementation notes
@@ -251,3 +251,12 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 | spec | agent review 1 | 12 structural vs logical equality | `ColumnVec`/`Dict` have no equality; tests compare `Column`/`Batch` |
 | spec | agent review 1 | 13 ADR 0009 not amended | Dated amendment note in ADR 0009 |
 | spec | agent review 1 | 14 dense group table per query | Dense only up to `2 × rows + 64` codes, else hashed |
+| 1–2 | code review | 1 FxHasher has no final mix: keys that are multiples of 2^k cluster (`kernels.rs`) | Fixed: `finish` rotates the mixed high bits down; grouping test uses multiples of 1024 |
+| 1–2 | code review | 2 logical `Column` equality ignores type for empty / all-NULL columns (`batch.rs`) | Fixed: different types are unequal (`Dict` ≡ `Text`); tested |
+| 1–2 | code review | 3 `Dict::extra` public, could desync from its map; `dict` sortedness unchecked | Fixed: `extra` private with an accessor; `debug_assert` in `Dict::new` |
+| 1–2 | code review | 4 `codes` doc says NULL holds 0 | Fixed: unspecified, check validity |
+| 1–2 | code review | 5 work items not updated | Fixed |
+| 1–2 | code review | 6 statistics under an overlay untested | Fixed: merge property test checks `delta_rows` and `hidden_by_tombstone` |
+| 1–2 | code review | 7 duplicate column ids untested in `nexdb-txn` | Fixed: test added |
+| 1–2 | code review | 8 dense/hashed boundary and hasher untested | Fixed: randomized `group` vs `group_values` test plus the exact boundary |
+| 1–2 | code review | 9 spec names `empty_column(c)` | Fixed: `empty_column(c, capacity)` |

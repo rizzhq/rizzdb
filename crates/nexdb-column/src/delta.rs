@@ -442,8 +442,28 @@ mod tests {
                 }
                 let overlay: Overlay = own.into_iter().map(|(r, v)| (id(r), v)).collect();
                 let f = filter.as_ref().map(|(c, r)| (*c, r));
-                let (batch, _) = d.merge_scan(&seg, ts(at), &columns, f, &overlay);
+                let (batch, stats) = d.merge_scan(&seg, ts(at), &columns, f, &overlay);
                 prop_assert_eq!(batch.columns.len(), columns.len());
+                // Statistics count committed versions only, whatever the overlay does.
+                let newest: Vec<(RowId, bool)> = d
+                    .versions
+                    .iter()
+                    .filter_map(|(id, chain)| {
+                        chain
+                            .iter()
+                            .rev()
+                            .find(|(vts, _)| *vts > seg.t0() && *vts <= ts(at))
+                            .map(|(_, v)| (*id, v.is_some()))
+                    })
+                    .collect();
+                prop_assert_eq!(stats.delta_rows, newest.iter().filter(|(_, put)| *put).count());
+                prop_assert_eq!(
+                    stats.hidden_by_tombstone,
+                    newest
+                        .iter()
+                        .filter(|(id, put)| !put && seg.position(*id).is_some())
+                        .count()
+                );
                 prop_assert_eq!(batch.rows(), reference(&seg, &d, ts(at), &columns, f, &overlay));
             }
         }

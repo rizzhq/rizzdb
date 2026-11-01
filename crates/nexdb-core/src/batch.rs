@@ -34,23 +34,30 @@ pub enum ColumnVec {
 pub struct Dict {
     /// Shared dictionary (a segment's, sorted and distinct).
     pub dict: Arc<[Arc<str>]>,
-    /// Strings not in `dict`, distinct, in first-use order.
-    pub extra: Vec<Arc<str>>,
-    /// One code per slot; NULL slots hold 0.
+    /// Strings not in `dict`, distinct, in first-use order (private, so it stays in step
+    /// with `extra_codes`).
+    extra: Vec<Arc<str>>,
+    /// One code per slot; a NULL slot's code is unspecified (check validity first).
     pub codes: Vec<u32>,
     /// Code of each `extra` string.
     extra_codes: HashMap<Arc<str>, u32>,
 }
 
 impl Dict {
-    /// An empty column over a shared dictionary.
+    /// An empty column over a shared dictionary (sorted and distinct).
     pub fn new(dict: Arc<[Arc<str>]>) -> Self {
+        debug_assert!(dict.windows(2).all(|w| w[0] < w[1]), "sorted, distinct");
         Self {
             dict,
             extra: Vec::new(),
             codes: Vec::new(),
             extra_codes: HashMap::new(),
         }
+    }
+
+    /// Strings added beyond `dict`; their codes start at `dict.len()`.
+    pub fn extra(&self) -> &[Arc<str>] {
+        &self.extra
     }
 
     /// Number of distinct codes (`dict` and `extra`).
@@ -87,8 +94,9 @@ impl Dict {
     }
 }
 
-/// One column of a batch. Equality is logical: same length, validity and values (a
-/// [`ColumnVec::Dict`] column equals a [`ColumnVec::Text`] column with the same strings).
+/// One column of a batch. Equality is logical: same type, length, validity and values in
+/// valid slots (a [`ColumnVec::Dict`] column equals a [`ColumnVec::Text`] column with the same
+/// strings).
 #[derive(Clone, Debug)]
 pub struct Column {
     /// Values.
@@ -223,7 +231,10 @@ impl PartialEq for Column {
             (ColumnVec::Bool(a), ColumnVec::Bool(b)) => valid_eq(a, b, v),
             (ColumnVec::Text(a), ColumnVec::Text(b)) => valid_eq(a, b, v),
             (ColumnVec::Json(a), ColumnVec::Json(b)) => valid_eq(a, b, v),
-            _ => (0..self.len()).all(|i| self.get(i) == other.get(i)),
+            (ColumnVec::Dict(_) | ColumnVec::Text(_), ColumnVec::Dict(_) | ColumnVec::Text(_)) => {
+                (0..self.len()).all(|i| self.get(i) == other.get(i))
+            }
+            _ => false,
         }
     }
 }
@@ -384,7 +395,7 @@ mod tests {
         assert_eq!(inner.codes[0], 1);
         assert_eq!(inner.codes[3], 0);
         assert_eq!(inner.codes[2], inner.codes[4], "equal strings, equal codes");
-        assert_eq!(inner.extra.len(), 2, "b and z once each");
+        assert_eq!(inner.extra().len(), 2, "b and z once each");
         assert_eq!(d, t, "logical equality across representations");
         // Copies: codes into the shared dictionary stay codes; extras go through values.
         let mut copy = Column {
@@ -407,6 +418,11 @@ mod tests {
             validity: vec![false],
         };
         assert_eq!(a, b);
+        assert_ne!(
+            Column::empty(DataType::Int64),
+            Column::empty(DataType::Text),
+            "types differ"
+        );
     }
 
     #[test]

@@ -51,7 +51,11 @@ fn cmp_typed(col: &Column, op: CmpOp, lit: &Value) -> Option<Vec<Tri>> {
                         Ordering::Greater
                     })
                 })
-                .chain(d.extra.iter().map(|s| op.holds(s.as_ref().cmp(x.as_ref()))))
+                .chain(
+                    d.extra()
+                        .iter()
+                        .map(|s| op.holds(s.as_ref().cmp(x.as_ref()))),
+                )
                 .collect();
             d.codes
                 .iter()
@@ -209,7 +213,9 @@ pub(crate) struct FxHasher(u64);
 
 impl Hasher for FxHasher {
     fn finish(&self) -> u64 {
-        self.0
+        // The multiply leaves low bits depending on low input bits only; the table picks
+        // buckets from low bits, so rotate the well-mixed high bits down (as rustc-hash 2).
+        self.0.rotate_left(26)
     }
     fn write(&mut self, bytes: &[u8]) {
         for chunk in bytes.chunks(8) {
@@ -381,6 +387,60 @@ mod tests {
                 vec![0, 1, 0, 2]
             )
         );
+    }
+
+    /// Typed grouping equals generic grouping on random columns and row subsets of every
+    /// size, so both the dense and the hashed dictionary paths run (the boundary included).
+    #[test]
+    fn typed_grouping_equals_generic_grouping() {
+        use rand::{Rng, SeedableRng};
+        let mut rng =
+            rand_chacha::ChaCha8Rng::seed_from_u64(nexdb_model::seed::env_seed().unwrap_or(7));
+        let dict: Arc<[Arc<str>]> = (0..40).map(|i| Arc::from(format!("s{i:02}"))).collect();
+        for _ in 0..300 {
+            let n = rng.random_range(0..120);
+            let text = |rng: &mut rand_chacha::ChaCha8Rng| {
+                if rng.random_bool(0.1) {
+                    Value::Null
+                } else {
+                    // Half from the dictionary, half extras.
+                    Value::text(&format!("s{:02}", rng.random_range(0..80)))
+                }
+            };
+            let mut d = Column {
+                data: ColumnVec::Dict(Dict::new(dict.clone())),
+                validity: Vec::new(),
+            };
+            let mut t = Column::empty(DataType::Text);
+            let mut ints = Column::empty(DataType::Int64);
+            for _ in 0..n {
+                let v = text(&mut rng);
+                d.push(&v);
+                t.push(&v);
+                ints.push(&if rng.random_bool(0.1) {
+                    Value::Null
+                } else {
+                    // Multiples of 1024: the hasher must not cluster them.
+                    Value::Int64(rng.random_range(-5i64..5) << 10)
+                });
+            }
+            let rows: Vec<usize> = (0..n).filter(|_| rng.random_bool(0.7)).collect();
+            for col in [&d, &t, &ints] {
+                assert_eq!(group(&[col], &rows), group_values(&[col], &rows));
+            }
+        }
+        // Exactly at and just past the dense threshold (code_count <= 2 * rows + 64).
+        let one: Arc<[Arc<str>]> = (0..66).map(|i| Arc::from(format!("{i:03}"))).collect();
+        let mut d = Column {
+            data: ColumnVec::Dict(Dict::new(one)),
+            validity: Vec::new(),
+        };
+        for i in [0, 5, 0, 65] {
+            d.push(&Value::text(&format!("{i:03}")));
+        }
+        for rows in [&[0usize][..], &[0, 1], &[0, 1, 2, 3]] {
+            assert_eq!(group(&[&d], rows), group_values(&[&d], rows));
+        }
     }
 
     #[test]
