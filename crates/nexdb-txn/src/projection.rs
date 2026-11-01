@@ -1,0 +1,294 @@
+//! Column projection lifecycle and maintenance (Phase 4 spec, "Lifecycle", "Compaction").
+//!
+//! `maintain()` is the only code that changes a projection's structure. Locks: the projection map
+//! is a leaf; the store lock and a projection lock are never held together.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::AtomicUsize;
+
+use nexdb_column::{DeltaStore, Segment};
+use nexdb_core::{
+    ColumnId, DataType, ProjectionDef, ProjectionId, Row, RowId, SnapshotInterval, TableDef,
+    Timestamp, Value,
+};
+use nexdb_log::{MutationOp, Record};
+
+use crate::EngineInner;
+use crate::registry::SnapshotPin;
+use crate::stream::Subscription;
+use crate::sync::{Arc, Ordering, RwLock, read, write};
+
+/// Lifecycle of a projection (shared with Phase 5 indexes).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lifecycle {
+    /// Waiting to be built (new, recovered, or reset after a disconnect).
+    Registered,
+    /// Built and consuming the stream, behind `visible_ts`.
+    CatchingUp,
+    /// Built and caught up (informational).
+    Ready,
+}
+
+struct Pending {
+    segment: Arc<Segment>,
+    t0: Timestamp,
+    _pin: SnapshotPin,
+    epoch: u64,
+}
+
+pub(crate) struct ProjectionState {
+    pub def: ProjectionDef,
+    pub types: Vec<DataType>,
+    pub lifecycle: Lifecycle,
+    pub segment: Option<Arc<Segment>>,
+    pub delta: DeltaStore,
+    pub complete_through: Timestamp,
+    last_received: Timestamp,
+    pruned: Timestamp,
+    subscription: Option<std::sync::Arc<Subscription>>,
+    epoch: u64,
+    pending: Option<Pending>,
+    compact_requested: bool,
+    /// The current segment was built by a compaction.
+    pub from_compaction: bool,
+}
+
+/// Run-wide counters for tests and measurements.
+#[derive(Debug, Default)]
+pub struct ProjectionStats {
+    /// Segment builds (initial and after a disconnect).
+    pub builds: AtomicUsize,
+    /// Resets after a disconnected subscription.
+    pub resets: AtomicUsize,
+    /// Finished compactions.
+    pub compactions: AtomicUsize,
+    /// Pending compactions discarded by a reset.
+    pub discarded_compactions: AtomicUsize,
+    /// Column-path scans answered.
+    pub column_scans: AtomicUsize,
+    /// Column-path scans that merged a non-empty segment with delta rows.
+    pub merged_scans: AtomicUsize,
+    /// Column-path scans on a segment built by compaction, above its `T0`.
+    pub post_compaction_scans: AtomicUsize,
+    /// Scans that skipped at least one block by zone map.
+    pub pruned_scans: AtomicUsize,
+    /// Segment rows hidden by delta tombstones, summed over scans.
+    pub hidden_by_tombstone: AtomicUsize,
+}
+
+impl ProjectionState {
+    pub fn new(def: ProjectionDef, table: &TableDef) -> Self {
+        let types = def
+            .columns
+            .iter()
+            .map(|c| table.columns[c.index()].data_type)
+            .collect();
+        Self {
+            def,
+            types,
+            lifecycle: Lifecycle::Registered,
+            segment: None,
+            delta: DeltaStore::new(),
+            complete_through: Timestamp::ZERO,
+            last_received: Timestamp::ZERO,
+            pruned: Timestamp::ZERO,
+            subscription: None,
+            epoch: 0,
+            pending: None,
+            compact_requested: false,
+            from_compaction: false,
+        }
+    }
+
+    /// `[max(T0, pruned), complete_through]`, or `None` while not built. May be empty.
+    pub fn coverage(&self) -> Option<SnapshotInterval> {
+        let segment = self.segment.as_ref()?;
+        (self.lifecycle != Lifecycle::Registered).then(|| SnapshotInterval {
+            lower: segment.t0().max(self.pruned),
+            upper: self.complete_through,
+        })
+    }
+
+    fn reset(&mut self, stats: &ProjectionStats) {
+        if self.pending.take().is_some() {
+            stats.discarded_compactions.fetch_add(1, Ordering::Relaxed);
+        }
+        self.lifecycle = Lifecycle::Registered;
+        self.segment = None;
+        self.delta = DeltaStore::new();
+        self.complete_through = Timestamp::ZERO;
+        self.last_received = Timestamp::ZERO;
+        self.pruned = Timestamp::ZERO;
+        self.subscription = None;
+        self.from_compaction = false;
+        self.epoch += 1;
+        stats.resets.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Applies queued records; returns whether any were received. Disconnect → reset.
+    fn pump(&mut self, max: usize, stats: &ProjectionStats) -> bool {
+        let Some(sub) = self.subscription.clone() else {
+            return false;
+        };
+        if sub.disconnected() {
+            self.reset(stats);
+            return true;
+        }
+        let records = sub.take(max);
+        for record in &records {
+            let ts = record.commit_ts();
+            assert_eq!(
+                ts,
+                self.last_received.next(),
+                "commit stream gap for projection {}",
+                self.def.id
+            );
+            self.last_received = ts;
+            if ts <= self.complete_through {
+                continue; // already in a segment built after a lagging consumer
+            }
+            if let Record::Commit(c) = record.as_ref() {
+                for m in c.mutations.iter().filter(|m| m.table == self.def.table) {
+                    let values = match &m.op {
+                        MutationOp::Put(row) => Some(project(&self.def.columns, row)),
+                        MutationOp::Delete => None,
+                    };
+                    self.delta.apply(m.row_id, ts, values);
+                }
+            }
+            self.complete_through = ts;
+        }
+        !records.is_empty()
+    }
+}
+
+pub(crate) fn project(columns: &[ColumnId], row: &Row) -> Vec<Value> {
+    columns
+        .iter()
+        .map(|c| row.values()[c.index()].clone())
+        .collect()
+}
+
+/// The projection map: a leaf lock; callers clone the `Arc`s they need and release it.
+pub(crate) type Projections = RwLock<BTreeMap<ProjectionId, Arc<RwLock<ProjectionState>>>>;
+
+impl EngineInner {
+    /// Builds a segment of `p` from the row store at `ts` (caller holds a pin at `ts`).
+    fn build_segment(
+        &self,
+        def: &ProjectionDef,
+        types: &[DataType],
+        ts: Timestamp,
+    ) -> Arc<Segment> {
+        let rows: Vec<(RowId, Vec<Value>)> = read(&self.store)
+            .committed_at(def.table, ts)
+            .into_iter()
+            .map(|(id, row)| (id, project(&def.columns, &row)))
+            .collect();
+        self.projection_stats.builds.fetch_add(1, Ordering::Relaxed);
+        Arc::new(Segment::build(ts, types, self.config.block_rows, rows))
+    }
+
+    /// One maintenance step for one projection; returns whether it made progress.
+    pub(crate) fn maintain_projection(&self, state: &RwLock<ProjectionState>) -> bool {
+        let (lifecycle, def, types) = {
+            let s = read(state);
+            (s.lifecycle, s.def.clone(), s.types.clone())
+        };
+        if lifecycle == Lifecycle::Registered {
+            let Ok((tb, pin, sub)) = self.subscribe_at_current() else {
+                return false;
+            };
+            let segment = self.build_segment(&def, &types, tb);
+            drop(pin);
+            let mut s = write(state);
+            s.segment = Some(segment);
+            s.delta = DeltaStore::new();
+            s.complete_through = tb;
+            s.last_received = tb;
+            s.subscription = Some(sub);
+            s.epoch += 1;
+            s.from_compaction = false;
+            s.lifecycle = Lifecycle::CatchingUp;
+            return true;
+        }
+        let mut progress = write(state).pump(self.config.pump_batch, &self.projection_stats);
+        // Compaction Finish, or Begin.
+        let (pending, requested, epoch) = {
+            let s = read(state);
+            (
+                s.pending.is_some(),
+                s.compact_requested && s.lifecycle != Lifecycle::Registered,
+                s.epoch,
+            )
+        };
+        if pending {
+            let mut s = write(state);
+            if let Some(p) = s.pending.take() {
+                let t0 = s.segment.as_ref().map_or(Timestamp::ZERO, |seg| seg.t0());
+                debug_assert_eq!(
+                    p.epoch, s.epoch,
+                    "only a reset intervenes, and it clears pending"
+                );
+                if p.epoch == s.epoch && p.t0 >= t0 {
+                    s.delta = s.delta.after(p.t0);
+                    s.complete_through = s.complete_through.max(p.t0);
+                    s.segment = Some(p.segment);
+                    s.from_compaction = true;
+                    s.epoch += 1;
+                    s.compact_requested = false;
+                    self.projection_stats
+                        .compactions
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            progress = true;
+        } else if requested {
+            let pin =
+                crate::registry::SnapshotRegistry::pin_current(&self.registry, &self.visible_ts);
+            let t0 = pin.ts();
+            let segment = self.build_segment(&def, &types, t0);
+            let mut s = write(state);
+            if s.epoch == epoch && s.lifecycle != Lifecycle::Registered {
+                s.pending = Some(Pending {
+                    segment,
+                    t0,
+                    _pin: pin,
+                    epoch,
+                });
+            }
+            progress = true;
+        }
+        let visible = Timestamp::new(self.visible_ts.load(Ordering::Acquire));
+        let mut s = write(state);
+        if s.lifecycle == Lifecycle::CatchingUp && s.complete_through >= visible {
+            s.lifecycle = Lifecycle::Ready;
+        }
+        progress
+    }
+
+    /// Prunes every projection's delta at `horizon` (called by GC after the store lock is
+    /// released).
+    pub(crate) fn prune_projections(&self, horizon: Timestamp) {
+        for state in self.projection_states() {
+            let mut s = write(&state);
+            s.delta.prune(horizon);
+            s.pruned = s.pruned.max(horizon);
+        }
+    }
+
+    /// Requests a compaction of `p` (performed by maintenance in two steps).
+    pub(crate) fn request_compaction(&self, p: ProjectionId) {
+        if let Some(state) = self.projection_state(p) {
+            write(&state).compact_requested = true;
+        }
+    }
+
+    pub(crate) fn projection_states(&self) -> Vec<Arc<RwLock<ProjectionState>>> {
+        read(&self.projections).values().cloned().collect()
+    }
+
+    pub(crate) fn projection_state(&self, p: ProjectionId) -> Option<Arc<RwLock<ProjectionState>>> {
+        read(&self.projections).get(&p).cloned()
+    }
+}

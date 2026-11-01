@@ -322,6 +322,7 @@ name = "nexdb-txn"
 version = "0.0.0"
 dependencies = [
  "loom",
+ "nexdb-column",
  "nexdb-core",
  "nexdb-log",
  "nexdb-model",

@@ -5,6 +5,7 @@
 //! operation takes the store lock at most once.
 
 mod executor;
+mod projection;
 pub mod registry;
 pub mod repr;
 mod store;
@@ -13,6 +14,7 @@ mod sync;
 mod txn;
 
 pub use executor::{Executor, Step, ThreadExecutor};
+pub use projection::{Lifecycle, ProjectionStats};
 pub use registry::{SnapshotPin, SnapshotRegistry};
 pub use repr::Representation;
 pub use store::GcStats;
@@ -148,6 +150,12 @@ pub struct EngineInner {
     config: EngineConfig,
     /// Serializes `maintain()`: it is the only structural writer of projections.
     maintenance: std::sync::Mutex<()>,
+    /// Column projection states (map lock is a leaf).
+    pub(crate) projections: projection::Projections,
+    /// Run-wide projection counters.
+    pub(crate) projection_stats: ProjectionStats,
+    /// Whether a background executor runs maintenance.
+    background: AtomicBool,
     /// The commit section; a plain std mutex (not modelled by loom).
     pub(crate) commit: std::sync::Mutex<CommitSection>,
     pub(crate) poisoned: AtomicBool,
@@ -221,9 +229,24 @@ impl EngineInner {
         store.lower = state.visible_ts;
         store.applied_through = state.visible_ts;
         let next_txn = state.next_txn_id.get();
+        let mut projections = std::collections::BTreeMap::new();
+        for (def, _) in state.projections.values() {
+            let table = &state.tables[&def.table].def;
+            projections.insert(
+                def.id,
+                Arc::new(RwLock::new(projection::ProjectionState::new(
+                    def.clone(),
+                    table,
+                ))),
+            );
+        }
+        let background = AtomicBool::new(config.executor.is_some());
         Self {
             config,
             maintenance: std::sync::Mutex::new(()),
+            projections: RwLock::new(projections),
+            projection_stats: ProjectionStats::default(),
+            background,
             commit: std::sync::Mutex::new(CommitSection {
                 durable,
                 subscriptions: Vec::new(),
@@ -257,7 +280,78 @@ impl EngineInner {
         let Ok(_guard) = self.maintenance.try_lock() else {
             return Step::Idle; // another caller is maintaining
         };
-        Step::Idle
+        let mut progress = false;
+        for state in self.projection_states() {
+            progress |= self.maintain_projection(&state);
+        }
+        if progress { Step::Progress } else { Step::Idle }
+    }
+
+    /// A projection's current coverage (`None` while not built).
+    pub fn projection_coverage(&self, p: ProjectionId) -> Option<nexdb_core::SnapshotInterval> {
+        let state = self.projection_state(p)?;
+        read(&state).coverage()
+    }
+
+    /// A projection's lifecycle state.
+    pub fn projection_lifecycle(&self, p: ProjectionId) -> Option<Lifecycle> {
+        let state = self.projection_state(p)?;
+        Some(read(&state).lifecycle)
+    }
+
+    /// Run-wide projection counters.
+    pub fn projection_stats(&self) -> &ProjectionStats {
+        &self.projection_stats
+    }
+
+    /// Requests a compaction of a projection; maintenance performs it in two steps.
+    pub fn compact(&self, p: ProjectionId) {
+        self.request_compaction(p);
+    }
+
+    /// Waits until `ts` is covered by projection `p`. Returns `false` at once when `ts` is below
+    /// the coverage lower bound (permanent) or the engine is poisoned. Without an executor it runs
+    /// `maintain()` itself.
+    ///
+    /// # Panics
+    ///
+    /// Without an executor, if maintenance stops making progress while `ts` is coverable: an
+    /// engine bug.
+    pub fn wait_for_coverage(
+        &self,
+        p: ProjectionId,
+        ts: Timestamp,
+        timeout: std::time::Duration,
+    ) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        let mut idle = 0;
+        loop {
+            if self.poisoned() || self.projection_state(p).is_none() {
+                return false;
+            }
+            match self.projection_coverage(p) {
+                Some(c) if c.contains(ts) => return true,
+                Some(c) if ts < c.lower => return false,
+                _ => {}
+            }
+            if self.background.load(Ordering::Acquire) {
+                if std::time::Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::yield_now();
+                continue;
+            }
+            match self.maintain() {
+                Step::Idle => {
+                    idle += 1;
+                    assert!(
+                        idle < 3,
+                        "projection {p} cannot cover {ts} although maintenance is idle"
+                    );
+                }
+                _ => idle = 0,
+            }
+        }
     }
 
     /// The last published commit timestamp.
@@ -418,6 +512,13 @@ impl EngineInner {
             }
         }
         let id = def.id;
+        let state = projection::ProjectionState::new(
+            def.clone(),
+            &read(&self.store)
+                .table_def(version, def.table)
+                .cloned()
+                .expect("validated table"),
+        );
         let published = Record::Catalog(CatalogRecord {
             commit_ts,
             catalog_version: version,
@@ -434,7 +535,11 @@ impl EngineInner {
                     def,
                 })
             },
-            || section.publish(&published),
+            || {
+                // Inserted before publication, so a snapshot that sees the projection finds it.
+                write(&self.projections).insert(id, Arc::new(RwLock::new(state)));
+                section.publish(&published);
+            },
         );
         Ok((id, commit_ts))
     }
@@ -442,7 +547,9 @@ impl EngineInner {
     /// Reclaims versions below the GC horizon.
     pub fn gc(&self) -> GcStats {
         let horizon = self.registry.horizon(&self.visible_ts);
-        write(&self.store).gc(horizon)
+        let stats = write(&self.store).gc(horizon);
+        self.prune_projections(horizon);
+        stats
     }
 
     /// Writes a checkpoint of the committed state.

@@ -98,7 +98,6 @@ impl VersionStore {
         t.max(p).unwrap_or(CatalogVersion::ZERO)
     }
 
-    #[allow(dead_code)] // used by projection scans (Phase 4, work item 5)
     pub fn projection_def(
         &self,
         version: CatalogVersion,

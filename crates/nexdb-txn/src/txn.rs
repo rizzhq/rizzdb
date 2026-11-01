@@ -4,8 +4,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use nexdb_core::{
-    ConflictTarget, Error, KeyRange, PartitionId, Result, Row, RowId, Snapshot, TableId, Timestamp,
-    TxnId, Value,
+    Batch, ConflictTarget, DataType, Error, KeyRange, PartitionId, ProjectionDef, ProjectionId,
+    Result, Row, RowId, Snapshot, TableId, Timestamp, TxnId, Value, ValueRange,
 };
 use nexdb_log::{CommitRecord, MutationOp, Record, RowMutation};
 
@@ -59,6 +59,14 @@ impl<'e> ReadTxn<'e> {
     /// All rows, in `RowId` order.
     pub fn scan(&self, t: TableId) -> Result<Vec<(RowId, Row)>> {
         self.0.scan(t)
+    }
+    /// Projection scan through the column path.
+    pub fn scan_projection(&self, p: ProjectionId, filter: Option<&ValueRange>) -> Result<Batch> {
+        self.0.scan_projection(p, filter)
+    }
+    /// The same result computed from the row store.
+    pub fn scan_projected(&self, p: ProjectionId, filter: Option<&ValueRange>) -> Result<Batch> {
+        self.0.scan_projected(p, filter)
     }
     /// Rows with key in `range`, in key order.
     pub fn scan_range(&self, t: TableId, range: &KeyRange) -> Result<Vec<(RowId, Row)>> {
@@ -195,6 +203,131 @@ impl<'e> Txn<'e> {
         });
         rows.sort_by(|a, b| def.key_of(&a.1).cmp(def.key_of(&b.1)));
         Ok(rows)
+    }
+
+    /// Resolves and validates a projection scan: projection in the snapshot's catalog, then the
+    /// filter column (must be projected) and its type.
+    fn projection_query(
+        &self,
+        p: ProjectionId,
+        filter: Option<&ValueRange>,
+    ) -> Result<(ProjectionDef, Vec<DataType>, Option<usize>)> {
+        let store = read(&self.engine.store);
+        let def = store
+            .projection_def(self.snapshot.catalog_version, p)?
+            .clone();
+        let table = store.table_def(self.snapshot.catalog_version, def.table)?;
+        let types = def
+            .columns
+            .iter()
+            .map(|c| table.columns[c.index()].data_type)
+            .collect();
+        let position = match filter {
+            None => None,
+            Some(f) => {
+                let pos = def
+                    .columns
+                    .iter()
+                    .position(|c| *c == f.column)
+                    .ok_or_else(|| Error::InvalidSchema {
+                        message: "filter column is not in the projection".to_owned(),
+                    })?;
+                f.validate(table.columns[f.column.index()].data_type)?;
+                Some(pos)
+            }
+        };
+        Ok((def, types, position))
+    }
+
+    /// The write-set overlay for projected rows: own rows of the table are removed, then own
+    /// inserted and updated rows are added projected and filtered.
+    fn overlay_projected(
+        &self,
+        def: &ProjectionDef,
+        rows: Vec<(RowId, Vec<Value>)>,
+        filter: Option<(usize, &ValueRange)>,
+    ) -> Vec<(RowId, Vec<Value>)> {
+        let mut out: BTreeMap<RowId, Vec<Value>> = rows.into_iter().collect();
+        for ((t, id), op) in &self.writes {
+            if *t != def.table {
+                continue;
+            }
+            out.remove(id);
+            if let WriteOp::Insert(row) | WriteOp::Update(row) = op {
+                let values = crate::projection::project(&def.columns, row);
+                if filter.is_none_or(|(c, f)| f.matches(&values[c])) {
+                    out.insert(*id, values);
+                }
+            }
+        }
+        out.into_iter().collect()
+    }
+
+    /// Projection scan through the column path (ADR 0007); `NotCovered` if the projection cannot
+    /// answer this snapshot. Rows in `RowId` order, with the write-set overlay.
+    pub fn scan_projection(&self, p: ProjectionId, filter: Option<&ValueRange>) -> Result<Batch> {
+        let (def, types, position) = self.projection_query(p, filter)?;
+        let state = self
+            .engine
+            .projection_state(p)
+            .ok_or(Error::UnknownProjection { projection: p })?;
+        let ts = self.snapshot.read_ts;
+        let rows = {
+            let s = read(&state);
+            let coverage = s.coverage();
+            let Some(segment) = s
+                .segment
+                .as_ref()
+                .filter(|_| coverage.is_some_and(|c| c.contains(ts)))
+            else {
+                return Err(Error::NotCovered {
+                    table: def.table,
+                    requested: ts,
+                    coverage,
+                });
+            };
+            let (rows, stats) = s.delta.merge_scan(segment, ts, position.zip(filter));
+            let counters = &self.engine.projection_stats;
+            counters.column_scans.fetch_add(1, Ordering::Relaxed);
+            if !segment.is_empty() && stats.delta_rows > 0 {
+                counters.merged_scans.fetch_add(1, Ordering::Relaxed);
+            }
+            if s.from_compaction && ts > segment.t0() {
+                counters
+                    .post_compaction_scans
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            if stats.pruned_blocks > 0 {
+                counters.pruned_scans.fetch_add(1, Ordering::Relaxed);
+            }
+            counters
+                .hidden_by_tombstone
+                .fetch_add(stats.hidden_by_tombstone, Ordering::Relaxed);
+            rows
+        };
+        Ok(Batch::from_rows(
+            &types,
+            self.overlay_projected(&def, rows, position.zip(filter)),
+        ))
+    }
+
+    /// The projection scan computed from the row store: the reference and fallback path.
+    pub fn scan_projected(&self, p: ProjectionId, filter: Option<&ValueRange>) -> Result<Batch> {
+        let (def, types, position) = self.projection_query(p, filter)?;
+        let rows: Vec<(RowId, Vec<Value>)> = read(&self.engine.store)
+            .committed_at(def.table, self.snapshot.read_ts)
+            .into_iter()
+            .map(|(id, row)| (id, crate::projection::project(&def.columns, &row)))
+            .filter(|(_, values)| {
+                position
+                    .zip(filter)
+                    .is_none_or(|(c, f)| f.matches(&values[c]))
+            })
+            .collect();
+        Ok(Batch::from_rows(
+            &types,
+            self.overlay_projected(&def, rows, position.zip(filter)),
+        ))
     }
 
     /// Inserts a row, allocating a new `RowId` once every check passed.
