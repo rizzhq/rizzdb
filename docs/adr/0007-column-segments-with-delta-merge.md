@@ -1,6 +1,6 @@
 # 0007. Column representation: segments at T0 with delta merge by RowId
 
-- **Status:** Proposed
+- **Status:** Accepted (2026-11-01, with the Phase 4 spec)
 - **Date:** 2026-10-31
 - **Phase / spec:** phase-4
 - **Related:** ADR 0003, ADR 0005, ADR 0006, ADR 0012, README invariants 1 and 5, README "Snapshot-aware column reads", open questions 4 and 5
@@ -44,20 +44,26 @@ be a contiguous applied prefix. We need an exact merge rule and an exact coverag
 
 ### Compaction
 
-1. Pin `T0'` and build a new segment at `T0'` (outside any lock).
-2. Build a new delta store by replaying the old delta's versions in `(T0', complete_through]`.
-3. Take the projection's **apply lock** (the lock the delta consumer holds while applying a
-   commit), replay any commits applied since step 2, check
-   `new.complete_through == old.complete_through`, and swap the `(segment, delta)` pointer.
-4. Readers holding the old version keep it alive through reference counting.
+Compaction runs as two maintenance steps; the maintenance task is the only writer of a
+projection's structure.
 
+1. **Begin:** pin `T0' = visible_ts` and build a new segment from the row store at `T0'` (outside
+   any projection lock).
+2. **Finish:** under the projection's apply lock, if no rebuild or other swap happened since Begin
+   (an epoch check) and `T0' >= T0`: the new delta is the current delta's versions with
+   `commit_ts > T0'`, `complete_through = max(complete_through, T0')`, and segment and delta are
+   swapped. Otherwise the new segment is discarded. The pin is released either way.
+
+- The consumer skips records with `commit_ts <= complete_through`, so a consumer that lagged
+  behind `T0'` does not apply commits the new segment already contains.
+- Readers capture `(segment, delta, complete_through)` under the projection's read lock.
 - **Delta retention:** a delta version of a row may be dropped only if a newer delta version of
   the same row has `commit_ts <= H` (ADR 0006). The newest delta version visible at `H`,
   tombstones included, is kept until compaction replaces the segment with one built at
   `T0' >= ` its `commit_ts`. This prevents a deleted row from reappearing from the old segment.
-  Delta GC runs under the apply lock.
-- Snapshots in `[T0, T0')` are no longer covered after the swap. In P0 they fall back to the
-  row store.
+  Delta GC runs under the apply lock, and the coverage lower bound becomes `max(T0, H)`.
+- Snapshots below `T0'` are no longer covered after the swap. In P0 they fall back to the row
+  store.
 
 ### Durability
 
