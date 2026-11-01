@@ -47,7 +47,7 @@ fn scan(reader: &impl Reader, plan: &Plan) -> Result<Batch> {
         Scan::RowRange { range } if range.is_empty() => rows_to_batch(plan, Vec::new()),
         Scan::RowRange { range } => rows_to_batch(plan, reader.scan_range(t, range)?),
         Scan::RowFull => rows_to_batch(plan, reader.scan(t)?),
-        Scan::Index { index, value } => rows_to_batch(plan, reader.index_lookup(index.id, value)?),
+        Scan::Index { index, value } => reader.index_scan(index.id, value, &plan.needed)?,
         Scan::Column {
             projection,
             pushdown,
@@ -166,7 +166,7 @@ pub fn run(reader: &impl Reader, plan: &Plan) -> Result<ResultSet> {
     let batch = scan(reader, plan)?;
     let layout = Layout(&plan.needed);
     let q = &plan.query;
-    let rows = select(q.filter.as_ref(), &batch, &layout);
+    let rows = select(plan.residual.as_ref(), &batch, &layout);
     let mut out = if q.is_aggregate() {
         aggregate(plan, &batch, &rows)?
     } else {

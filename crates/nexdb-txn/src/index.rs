@@ -26,6 +26,12 @@ pub(crate) struct IndexState {
     epoch: u64,
     /// Copy-on-write: queries clone the `Arc` under the read lock.
     pub bitmaps: std::sync::Arc<Bitmaps>,
+    /// Rows whose bits may be inexact for some covered snapshot (Phase 7c spec, "Dirty set"):
+    /// for every covered snapshot and every row outside it, a bit is set iff the row's
+    /// visible version has that value. Copy-on-write like `bitmaps`, captured with them.
+    pub dirty: std::sync::Arc<RoaringTreemap>,
+    /// The same rows, with the last pumped commit that touched each.
+    dirty_since: BTreeMap<u64, Timestamp>,
     built_at: Timestamp,
     pub complete_through: Timestamp,
     pruned: Timestamp,
@@ -61,15 +67,28 @@ pub struct IndexStats {
     pub bitmap_clones: AtomicUsize,
     /// Prune rounds skipped because the index moved past the computed keep-sets.
     pub prunes_skipped: AtomicUsize,
+    /// Candidates in the dirty set, rechecked against the row store (Phase 7c).
+    pub rechecked: AtomicUsize,
+    /// Pumps that had to copy the dirty set because a query held it.
+    pub dirty_clones: AtomicUsize,
+    /// Index scans whose columns came from a projection.
+    pub projection_fetches: AtomicUsize,
+    /// Index scans whose columns came from the row store.
+    pub store_fetches: AtomicUsize,
+    /// Projection fetches that found a row missing (index and projection disagree); the scan
+    /// then read the row store. Expected 0.
+    pub fetch_fallbacks: AtomicUsize,
 }
 
-/// Prune step 1: per row, the values among its retained versions at `horizon` and its latest
-/// value, computed under the store read lock at `applied = applied_through`.
+/// Prune step 1: per row, the values among its retained versions at `horizon`, its latest
+/// value, and whether its only retained version is the one visible at `horizon` (`settled`,
+/// Phase 7c spec "Dirty set"), computed under the store read lock at
+/// `applied = applied_through`.
 pub(crate) struct KeepSets {
     epoch: u64,
     horizon: Timestamp,
     applied: Timestamp,
-    rows: BTreeMap<u64, (BTreeSet<Value>, Option<Value>)>,
+    rows: BTreeMap<u64, (BTreeSet<Value>, Option<Value>, bool)>,
 }
 
 impl KeepSets {
@@ -79,9 +98,14 @@ impl KeepSets {
         let rows = store
             .retained_at(def.table, horizon)
             .map(|(id, versions)| {
-                let latest = versions.last().and_then(|r| r.as_ref()).map(value);
-                let values = versions.iter().flatten().map(value).collect();
-                (id.sequence, (values, latest))
+                let latest = versions.last().and_then(|(_, r)| r.as_ref()).map(value);
+                let values = versions
+                    .iter()
+                    .filter_map(|(_, r)| r.as_ref())
+                    .map(value)
+                    .collect();
+                let settled = matches!(versions.as_slice(), [(ts, _)] if *ts <= horizon);
+                (id.sequence, (values, latest, settled))
             })
             .collect();
         Self {
@@ -100,6 +124,8 @@ impl IndexState {
             lifecycle: Lifecycle::Registered,
             epoch: 0,
             bitmaps: std::sync::Arc::default(),
+            dirty: std::sync::Arc::default(),
+            dirty_since: BTreeMap::new(),
             built_at: Timestamp::ZERO,
             complete_through: Timestamp::ZERO,
             pruned: Timestamp::ZERO,
@@ -115,17 +141,17 @@ impl IndexState {
         })
     }
 
-    /// The bitmaps if `ts` is covered, checked and cloned under the caller's one read lock (ADR
-    /// 0008: atomic capture); otherwise the coverage for `NotCovered`.
-    pub fn capture(
-        &self,
-        ts: Timestamp,
-    ) -> Result<std::sync::Arc<Bitmaps>, Option<SnapshotInterval>> {
+    /// The bitmaps and the dirty set if `ts` is covered, checked and cloned under the caller's
+    /// one read lock (ADR 0008: atomic capture); otherwise the coverage for `NotCovered`.
+    pub fn capture(&self, ts: Timestamp) -> Result<Captured, Option<SnapshotInterval>> {
         let coverage = self.coverage();
         if !coverage.is_some_and(|c| c.contains(ts)) {
             return Err(coverage);
         }
-        Ok(self.bitmaps.clone())
+        Ok(Captured {
+            bitmaps: self.bitmaps.clone(),
+            dirty: self.dirty.clone(),
+        })
     }
 
     /// Installs a build made at `tb` for `epoch`. If a reset intervened (the epoch moved), the
@@ -145,6 +171,8 @@ impl IndexState {
             return false;
         }
         self.bitmaps = std::sync::Arc::new(bitmaps);
+        self.dirty = std::sync::Arc::default();
+        self.dirty_since.clear();
         self.built_at = tb;
         self.complete_through = tb;
         self.pruned = Timestamp::ZERO;
@@ -172,7 +200,7 @@ impl IndexState {
             let mut out = RoaringTreemap::new();
             for seq in bits {
                 match keep.rows.get(&seq) {
-                    Some((values, latest)) if values.contains(value) => {
+                    Some((values, latest, _)) if values.contains(value) => {
                         out.insert(seq);
                         if latest.as_ref() != Some(value) {
                             kept_for_older += 1;
@@ -187,6 +215,22 @@ impl IndexState {
         }
         if removed > 0 {
             self.bitmaps = std::sync::Arc::new(filtered);
+        }
+        // Dirty rows whose bits are now exact for the new coverage: no pumped mutation after
+        // the horizon, and either reclaimed or settled (Phase 7c spec, "Dirty set").
+        let clean: Vec<u64> = self
+            .dirty_since
+            .iter()
+            .filter(|(seq, since)| {
+                **since <= keep.horizon && keep.rows.get(seq).is_none_or(|(_, _, settled)| *settled)
+            })
+            .map(|(seq, _)| *seq)
+            .collect();
+        if !clean.is_empty() {
+            for seq in &clean {
+                self.dirty_since.remove(seq);
+            }
+            self.dirty = std::sync::Arc::new(self.dirty_since.keys().copied().collect());
         }
         self.pruned = self.pruned.max(keep.horizon);
         stats.bits_pruned.fetch_add(removed, Ordering::Relaxed);
@@ -211,6 +255,8 @@ impl IndexState {
         }
         self.lifecycle = Lifecycle::Registered;
         self.bitmaps = std::sync::Arc::default();
+        self.dirty = std::sync::Arc::default();
+        self.dirty_since.clear();
         self.built_at = Timestamp::ZERO;
         self.complete_through = Timestamp::ZERO;
         self.pruned = Timestamp::ZERO;
@@ -239,6 +285,12 @@ impl IndexState {
             );
             if let Record::Commit(c) = record.as_ref() {
                 for m in c.mutations.iter().filter(|m| m.table == self.def.table) {
+                    // Puts and deletes: older covered snapshots still see the old version.
+                    self.dirty_since.insert(m.row_id.sequence, ts);
+                    if std::sync::Arc::strong_count(&self.dirty) > 1 {
+                        stats.dirty_clones.fetch_add(1, Ordering::Relaxed);
+                    }
+                    std::sync::Arc::make_mut(&mut self.dirty).insert(m.row_id.sequence);
                     if let MutationOp::Put(row) = &m.op {
                         debug_assert_eq!(m.row_id.partition_id, PartitionId::ZERO);
                         if std::sync::Arc::strong_count(&self.bitmaps) > 1 {
@@ -262,8 +314,15 @@ impl IndexState {
 pub(crate) fn capture(
     state: &RwLock<IndexState>,
     ts: Timestamp,
-) -> Result<std::sync::Arc<Bitmaps>, Option<SnapshotInterval>> {
+) -> Result<Captured, Option<SnapshotInterval>> {
     read(state).capture(ts)
+}
+
+/// What a query captures from an index: bitmaps and dirty set of the same state.
+#[derive(Clone, Debug)]
+pub(crate) struct Captured {
+    pub bitmaps: std::sync::Arc<Bitmaps>,
+    pub dirty: std::sync::Arc<RoaringTreemap>,
 }
 
 /// The index map: a leaf lock; callers clone the `Arc`s they need and release it.
@@ -378,21 +437,99 @@ mod tests {
         e
     }
 
-    /// Superset invariant at `ts`, checked directly against the row store; returns whether the
-    /// index covered `ts`.
+    /// Superset invariant and exactness of clean rows (Phase 7c spec, "Dirty set") at `ts`,
+    /// checked directly against the row store; returns whether the index covered `ts`.
     fn check_superset(e: &Engine, ts: Timestamp) -> bool {
         let state = e.index_state(I).unwrap();
-        let Ok(bitmaps) = read(&state).capture(ts) else {
+        let Ok(captured) = read(&state).capture(ts) else {
             return false;
         };
-        for (id, row) in read(&e.store).committed_at(T, ts) {
+        let committed = read(&e.store).committed_at(T, ts);
+        for (id, row) in &committed {
             let value = &row.values()[1];
             assert!(
-                bitmaps.get(value).is_some_and(|b| b.contains(id.sequence)),
+                captured
+                    .bitmaps
+                    .get(value)
+                    .is_some_and(|b| b.contains(id.sequence)),
                 "{id:?} = {value:?} missing at {ts}"
             );
         }
+        for (value, bits) in captured.bitmaps.iter() {
+            for seq in bits.iter().filter(|s| !captured.dirty.contains(*s)) {
+                let row = committed.get(&nexdb_core::RowId::new(PartitionId::ZERO, seq));
+                assert!(
+                    row.is_some_and(|r| r.values()[1] == *value),
+                    "clean row {seq} has a bit for {value:?} at {ts} but is {row:?}"
+                );
+            }
+        }
         true
+    }
+
+    fn put(e: &Engine, key: i64, cat: i64) {
+        let mut tx = e.begin();
+        match tx.get_by_pk(T, &Value::Int64(key)).unwrap() {
+            Some((rid, _)) => tx
+                .update(T, rid, Row::new(vec![Value::Int64(key), Value::Int64(cat)]))
+                .unwrap(),
+            None => {
+                tx.insert(T, Row::new(vec![Value::Int64(key), Value::Int64(cat)]))
+                    .unwrap();
+            }
+        }
+        tx.commit().unwrap();
+    }
+
+    /// Phase 7c spec review finding 1: a prune between the store applying a commit and the
+    /// pump must not clean a row whose unpumped version keeps an old bit alive.
+    #[test]
+    fn prune_before_pump_keeps_a_row_with_newer_versions_dirty() {
+        let e = engine();
+        put(&e, 1, 0); // r = a
+        e.maintain(); // built
+        put(&e, 1, 1); // r = b
+        let pin = e.read_at(e.visible_ts()).unwrap(); // sees b
+        e.maintain(); // pumped: r dirty
+        put(&e, 2, 7); // another row
+        e.maintain();
+        put(&e, 1, 0); // r = a again: in the store, not pumped
+        e.gc(); // keeps a (the unpumped version) alive in bits[a]
+        let ts = pin.snapshot().read_ts;
+        assert!(check_superset(&e, ts), "covered at the pin");
+        let lookup = pin.index_lookup(I, &Value::Int64(0)).unwrap();
+        assert!(lookup.is_empty(), "r is b at the pin: {lookup:?}");
+        e.maintain();
+        assert!(check_superset(&e, e.visible_ts()));
+    }
+
+    /// Delete-only commits mark rows dirty; GC reclaiming a deleted row removes it from the
+    /// dirty set.
+    #[test]
+    fn deletes_are_dirty_until_reclaimed() {
+        let e = engine();
+        put(&e, 1, 0);
+        put(&e, 2, 0);
+        e.maintain();
+        let mut tx = e.begin();
+        let (rid, _) = tx.get_by_pk(T, &Value::Int64(1)).unwrap().unwrap();
+        tx.delete(T, rid).unwrap();
+        tx.commit().unwrap();
+        e.maintain();
+        let state = e.index_state(I).unwrap();
+        assert!(
+            read(&state).dirty.contains(rid.sequence),
+            "a delete is dirty"
+        );
+        assert!(check_superset(&e, e.visible_ts()));
+        e.gc();
+        assert!(read(&state).dirty.is_empty(), "reclaimed, then clean");
+        assert!(read(&state).dirty_since.is_empty());
+        assert!(check_superset(&e, e.visible_ts()));
+        assert_eq!(
+            e.begin().facet_counts(I).unwrap(),
+            vec![(Value::Int64(0), 1)]
+        );
     }
 
     #[test]
@@ -621,11 +758,16 @@ mod loom_tests {
             let stats = std::sync::Arc::new(IndexStats::default());
             let ix = state.clone();
             let resetter = loom::thread::spawn(move || write(&ix).reset(&stats));
-            if let Ok(bitmaps) = capture(&state, Timestamp::new(2)) {
+            if let Ok(captured) = capture(&state, Timestamp::new(2)) {
                 assert!(
-                    bitmaps
+                    captured
+                        .bitmaps
                         .get(&Value::text("a"))
                         .is_some_and(|b| b.contains(0))
+                );
+                assert!(
+                    captured.dirty.is_empty(),
+                    "a reset never yields a dirty capture"
                 );
             }
             resetter.join().unwrap();

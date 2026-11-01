@@ -65,6 +65,9 @@ pub struct Plan {
     pub query: BoundQuery,
     /// Columns the operators read, in batch order.
     pub needed: Vec<ColumnId>,
+    /// The filter evaluated after the scan: the query's filter, without a conjunct an exact
+    /// index scan already answered (Phase 7c spec, "Index scan returning a batch").
+    pub residual: Option<BoundExpr>,
     /// The scan.
     pub scan: Scan,
     /// Whether the path was forced (no fallback).
@@ -225,14 +228,53 @@ pub fn plan(reader: &impl Reader, query: &Query) -> Result<Plan> {
                 .unwrap_or(row),
         },
     };
+    let residual = residual(&def, bound.filter.as_ref(), &scan);
+    let needed = needed_with(&bound, residual.as_ref());
     Ok(Plan {
         table,
         def,
         query: bound,
         needed,
+        residual,
         scan,
         forced: query.force.is_some(),
     })
+}
+
+/// The filter left after `scan`: an index scan returns exactly the rows whose column equals
+/// the value (Phase 7c), so its conjunct is dropped where `Value` equality is SQL equality
+/// (`Int64`, `Text`, `Bool`; not `Float64`, where NaN and -0.0 differ).
+fn residual(def: &TableDef, filter: Option<&BoundExpr>, scan: &Scan) -> Option<BoundExpr> {
+    let filter = filter?;
+    let Scan::Index { index, value } = scan else {
+        return Some(filter.clone());
+    };
+    if !matches!(
+        def.columns[index.column.index()].data_type,
+        DataType::Int64 | DataType::Text | DataType::Bool
+    ) {
+        return Some(filter.clone());
+    }
+    let mut dropped = false;
+    filter
+        .conjuncts()
+        .into_iter()
+        .filter(|e| {
+            let answered = !dropped
+                && e.as_column_cmp()
+                    .is_some_and(|(c, op, v)| c == index.column && op == CmpOp::Eq && v == value);
+            dropped |= answered;
+            !answered
+        })
+        .cloned()
+        .reduce(|a, b| BoundExpr::And(Box::new(a), Box::new(b)))
+}
+
+/// The columns the operators read with this residual filter.
+fn needed_with(bound: &BoundQuery, residual: Option<&BoundExpr>) -> Vec<ColumnId> {
+    let mut q = bound.clone();
+    q.filter = residual.cloned();
+    q.needed_columns()
 }
 
 impl Plan {
@@ -241,6 +283,8 @@ impl Plan {
         let conjuncts = usable_conjuncts(self.query.filter.as_ref());
         Self {
             scan: row_scan(&self.def, &conjuncts),
+            needed: self.query.needed_columns(),
+            residual: self.query.filter.clone(),
             ..self.clone()
         }
     }

@@ -302,6 +302,22 @@ impl Segment {
     pub fn insertion_point(&self, id: RowId, from: usize) -> usize {
         let ids = &self.row_ids;
         let mut lo = from.min(ids.len());
+        // Interpolation: row ids are mostly dense, so the sequence gap usually is the position
+        // gap; one probe confirms it.
+        if let Some(start) = ids.get(lo)
+            && start.partition_id == id.partition_id
+            && start.sequence <= id.sequence
+        {
+            let guess = usize::try_from(id.sequence - start.sequence)
+                .ok()
+                .and_then(|gap| lo.checked_add(gap))
+                .filter(|g| *g < ids.len());
+            if let Some(g) = guess
+                && ids[g] == id
+            {
+                return g;
+            }
+        }
         let mut step = 1;
         while lo + step <= ids.len() && ids[lo + step - 1] < id {
             lo += step;

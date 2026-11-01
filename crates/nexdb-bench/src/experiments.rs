@@ -313,6 +313,62 @@ pub fn v3(rows: i64, seed: u64) -> Vec<V3Point> {
         );
         points.push(p);
     }
+    let stat = |f: fn(&nexdb_txn::IndexStats) -> &AtomicUsize| {
+        f(engine.index_stats()).load(Ordering::Relaxed)
+    };
+    println!(
+        "V3 index candidates {}, rechecked {} (dirty set), projection fetches {}, store fetches {}",
+        stat(|s| &s.candidates),
+        stat(|s| &s.rechecked),
+        stat(|s| &s.projection_fetches),
+        stat(|s| &s.store_fetches),
+    );
+    drop(view);
+    // Reported only (Phase 7c spec, exit criterion 6): the ~1 % category after 5 % of rows
+    // were updated and pumped (dirty set non-empty), then after a GC.
+    let (category, _) = shares
+        .iter()
+        .min_by(|a, b| (a.1 - 1.0).abs().total_cmp(&(b.1 - 1.0).abs()))
+        .cloned()
+        .expect("categories");
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let n = (rows / 20) as usize;
+    update_distinct(&engine, rows, n, &mut ChaCha8Rng::seed_from_u64(seed + 7));
+    let ts = engine.visible_ts();
+    assert!(engine.wait_for_index(INDEX, ts, Duration::from_secs(600)));
+    assert!(engine.wait_for_coverage(PROJECTION, ts, Duration::from_secs(600)));
+    let lookup = Query::table("items")
+        .filter(col("category").eq(lit(category)))
+        .select(["id", "category", "value"]);
+    for phase in ["dirty", "after gc"] {
+        if phase == "after gc" {
+            engine.gc();
+        }
+        let view = engine.read_at(engine.visible_ts()).expect("pin");
+        let forced = |p| lookup.clone().force_access_path(p);
+        assert_eq!(
+            execute(&view, &forced(AccessPath::Index)),
+            execute(&view, &forced(AccessPath::Column))
+        );
+        let (before_c, before_r) = (stat(|s| &s.candidates), stat(|s| &s.rechecked));
+        let (index, column) = interleaved(
+            9,
+            || {
+                execute(&view, &forced(AccessPath::Index)).expect("index");
+            },
+            || {
+                execute(&view, &forced(AccessPath::Column)).expect("column");
+            },
+        );
+        let (c, r) = (
+            stat(|s| &s.candidates) - before_c,
+            stat(|s| &s.rechecked) - before_r,
+        );
+        println!(
+            "V3 1 % lookup, 5 % rows updated, {phase}: index {index:?} / column {column:?} = {:.1}x; rechecked {r} of {c} candidates",
+            column.as_secs_f64() / index.as_secs_f64(),
+        );
+    }
     points
 }
 
