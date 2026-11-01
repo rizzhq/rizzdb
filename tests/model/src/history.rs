@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use nexdb_core::{
     ColumnDef, ColumnId, DataType, Error, Json, KeyRange, Row, RowId, Snapshot, TableId, Timestamp,
-    Value,
+    Value, ValueRange,
 };
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -37,6 +37,9 @@ pub struct HistoryConfig {
     /// Probability that a generated `Scan` becomes an [`Op::ScanRange`]. With 0 no extra random
     /// number is drawn.
     pub range_ratio: f64,
+    /// Probability that a generated `Scan` becomes an [`Op::ScanProjection`]; also drives
+    /// `Pump` and `Compact` ops. With 0 no extra random number is drawn and no projection exists.
+    pub projection_ratio: f64,
 }
 
 impl Default for HistoryConfig {
@@ -50,6 +53,7 @@ impl Default for HistoryConfig {
             read_only_ratio: 0.2,
             gc_ratio: 0.0,
             range_ratio: 0.0,
+            projection_ratio: 0.0,
         }
     }
 }
@@ -115,6 +119,15 @@ pub enum Op {
         lower: Bound<i64>,
         upper: Bound<i64>,
     },
+    /// Scan the `items(id, category, value)` projection, optionally filtered on `value`.
+    ScanProjection {
+        txn: u32,
+        filter: Option<(Bound<f64>, Bound<f64>)>,
+    },
+    /// Run projection maintenance steps (a no-op for the model).
+    Pump { steps: u32 },
+    /// Request a projection compaction (a no-op for the model).
+    Compact,
     /// Commit.
     Commit { txn: u32 },
     /// Abort.
@@ -134,9 +147,10 @@ impl Op {
             | Op::GetByPk { txn, .. }
             | Op::Scan { txn }
             | Op::ScanRange { txn, .. }
+            | Op::ScanProjection { txn, .. }
             | Op::Commit { txn }
             | Op::Abort { txn } => *txn,
-            Op::Gc => return None,
+            Op::Gc | Op::Pump { .. } | Op::Compact => return None,
         })
     }
 }
@@ -165,8 +179,10 @@ pub enum OpResult {
     CommitFailed(Error),
     /// `Abort` done.
     Aborted,
-    /// `Gc` done.
+    /// `Gc`, `Pump` or `Compact` done.
     Collected,
+    /// `ScanProjection` result: projected rows in `RowId` order.
+    Projected(Vec<(RowId, Vec<Value>)>),
 }
 
 /// Name of the table every history runs against.
@@ -250,6 +266,17 @@ fn gen_json(rng: &mut ChaCha8Rng) -> String {
 
 /// A `Scan`, or with probability `range_ratio` a `ScanRange` (no draw when it is 0).
 fn scan_op(rng: &mut ChaCha8Rng, cfg: &HistoryConfig, txn: u32) -> Op {
+    if cfg.projection_ratio > 0.0 && rng.random_bool(cfg.projection_ratio) {
+        let filter = rng.random_bool(0.5).then(|| {
+            let bound = |rng: &mut ChaCha8Rng| match gen_row(rng).value {
+                None => Bound::Unbounded,
+                Some(v) if rng.random_bool(0.5) => Bound::Included(v),
+                Some(v) => Bound::Excluded(v),
+            };
+            (bound(rng), bound(rng))
+        });
+        return Op::ScanProjection { txn, filter };
+    }
     if cfg.range_ratio > 0.0 && rng.random_bool(cfg.range_ratio) {
         let (lower, upper) = gen_range(rng, cfg.key_space);
         Op::ScanRange { txn, lower, upper }
@@ -302,6 +329,21 @@ pub fn generate(seed: u64, cfg: &HistoryConfig) -> Vec<Op> {
         if cfg.gc_ratio > 0.0 && rng.random_bool(cfg.gc_ratio) {
             ops.push(Op::Gc);
             continue;
+        }
+        if cfg.projection_ratio > 0.0 {
+            match rng.random_range(0..100) {
+                0..15 => {
+                    ops.push(Op::Pump {
+                        steps: rng.random_range(1..=3),
+                    });
+                    continue;
+                }
+                15..18 => {
+                    ops.push(Op::Compact);
+                    continue;
+                }
+                _ => {}
+            }
         }
         let can_begin = begun < cfg.transactions && open.len() < cfg.max_open;
         if !can_begin && open.is_empty() {
@@ -401,6 +443,18 @@ pub trait HistoryTarget {
         table: TableId,
         range: &KeyRange,
     ) -> Result<Vec<(RowId, Row)>, Error>;
+    /// Creates the `items(id, category, value)` projection (DDL).
+    fn create_items_projection(&mut self);
+    /// Scans that projection, optionally filtered on `value`; rows in `RowId` order.
+    fn scan_projection(
+        &mut self,
+        txn: &Self::Txn,
+        filter: Option<&ValueRange>,
+    ) -> Result<Vec<(RowId, Vec<Value>)>, Error>;
+    /// Runs maintenance steps.
+    fn pump(&mut self, steps: u32);
+    /// Requests a projection compaction.
+    fn compact(&mut self);
     /// Commits.
     fn commit(&mut self, txn: Self::Txn) -> Result<Option<Timestamp>, Error>;
     /// Aborts.
@@ -461,6 +515,32 @@ impl HistoryTarget for Model {
         Model::abort(self, txn);
     }
     fn gc(&mut self) {}
+    fn create_items_projection(&mut self) {
+        self.record_other_ddl();
+    }
+    fn scan_projection(
+        &mut self,
+        txn: &ModelTxn,
+        filter: Option<&ValueRange>,
+    ) -> Result<Vec<(RowId, Vec<Value>)>, Error> {
+        let rows = txn.scan(self, TableId::ZERO)?;
+        Ok(rows
+            .into_iter()
+            .map(|(id, row)| (id, row.values()[..3].to_vec()))
+            .filter(|(_, v)| filter.is_none_or(|f| f.matches(&v[2])))
+            .collect())
+    }
+    fn pump(&mut self, _steps: u32) {}
+    fn compact(&mut self) {}
+}
+
+/// The filter of an `Op::ScanProjection` on `items.value`.
+pub fn value_filter(lower: Bound<f64>, upper: Bound<f64>) -> ValueRange {
+    ValueRange {
+        column: ColumnId::new(2),
+        lower: lower.map(Value::float),
+        upper: upper.map(Value::float),
+    }
 }
 
 /// Executes a history on a fresh `items` table.
@@ -492,11 +572,23 @@ pub fn execute_steps<T: HistoryTarget>(
     mut after_op: impl FnMut(&T, usize),
 ) -> Vec<OpResult> {
     let (table, _) = target.create_table(items_table()).unwrap();
+    if ops.iter().any(|op| {
+        matches!(
+            op,
+            Op::ScanProjection { .. } | Op::Pump { .. } | Op::Compact
+        )
+    }) {
+        target.create_items_projection();
+    }
     let mut open: HashMap<u32, T::Txn> = HashMap::new();
     let mut results = Vec::with_capacity(ops.len());
     for op in ops {
         let Some(id) = op.txn() else {
-            target.gc();
+            match op {
+                Op::Pump { steps } => target.pump(*steps),
+                Op::Compact => target.compact(),
+                _ => target.gc(),
+            }
             results.push(OpResult::Collected);
             after_op(target, results.len() - 1);
             continue;
@@ -543,6 +635,10 @@ pub fn execute_steps<T: HistoryTarget>(
                     .unwrap(),
             ),
             Op::Scan { .. } => OpResult::Rows(target.scan(&open[&id], table).unwrap()),
+            Op::ScanProjection { filter, .. } => {
+                let filter = filter.map(|(l, u)| value_filter(l, u));
+                OpResult::Projected(target.scan_projection(&open[&id], filter.as_ref()).unwrap())
+            }
             Op::ScanRange { lower, upper, .. } => OpResult::Rows(
                 target
                     .scan_range(&open[&id], table, &key_range(*lower, *upper))
@@ -559,7 +655,7 @@ pub fn execute_steps<T: HistoryTarget>(
                 target.abort(open.remove(&id).unwrap());
                 OpResult::Aborted
             }
-            Op::Gc => unreachable!("handled above"),
+            Op::Gc | Op::Pump { .. } | Op::Compact => unreachable!("handled above"),
         };
         results.push(result);
         after_op(target, results.len() - 1);
@@ -610,6 +706,19 @@ mod tests {
                 .count(),
             ops.iter().filter(|o| **o == Op::Gc).count()
         );
+    }
+
+    #[test]
+    fn execute_steps_calls_back_after_every_op() {
+        let cfg = HistoryConfig {
+            gc_ratio: 0.1,
+            projection_ratio: 0.2,
+            ..HistoryConfig::default()
+        };
+        let ops = generate(5, &cfg);
+        let mut calls = Vec::new();
+        execute_steps(&mut Model::new(), &ops, |_, i| calls.push(i));
+        assert_eq!(calls, (0..ops.len()).collect::<Vec<_>>());
     }
 
     #[test]
@@ -699,7 +808,11 @@ mod tests {
                         writes.insert(*txn, false);
                         continue;
                     }
-                    Op::Gc | Op::ScanRange { .. } => continue,
+                    Op::Gc
+                    | Op::ScanRange { .. }
+                    | Op::ScanProjection { .. }
+                    | Op::Pump { .. }
+                    | Op::Compact => continue,
                     Op::Commit { txn } | Op::Abort { txn } => {
                         txns += 1.0;
                         aborts += indicator(matches!(op, Op::Abort { .. }));

@@ -218,7 +218,7 @@ fn histories_match_the_model() {
         );
         let expected = execute(&mut Model::new(), &ops);
         let e = Engine::create(Arc::new(SimVfs::new(seed)), config()).unwrap();
-        let actual = execute(&mut common::EngineTarget { engine: &e }, &ops);
+        let actual = execute(&mut common::EngineTarget::new(&e), &ops);
         for (i, (a, b)) in actual.iter().zip(&expected).enumerate() {
             assert_eq!(a, b, "seed {seed}, op {i}: {:?}", ops[i]);
         }
@@ -419,6 +419,7 @@ fn coverage_is_tracked_from_what_the_store_did() {
         interval(1, 4),
         "reads change nothing; upper follows commits"
     );
+    assert_eq!(e.horizon(), Timestamp::new(2), "the pin holds the horizon");
     assert_eq!(e.gc().horizon, Timestamp::new(2));
     assert_eq!(
         e.coverage(t),
@@ -429,11 +430,20 @@ fn coverage_is_tracked_from_what_the_store_did() {
     e.gc();
     assert_eq!(e.coverage(t), interval(4, 4));
     assert_eq!(e.coverage(TableId::new(5)), None);
+    let (t2, created) = e.create_table(kv("second")).unwrap();
+    assert_eq!(
+        e.coverage(t2),
+        Some(SnapshotInterval {
+            lower: created,
+            upper: created
+        }),
+        "a later table starts at its own creation"
+    );
     drop(e);
     let e = Engine::open(Arc::new(vfs.crash(1)), config()).unwrap();
     assert_eq!(
         e.coverage(t),
-        interval(4, 4),
+        interval(5, 5),
         "after recovery only the latest versions exist"
     );
 }
