@@ -79,51 +79,71 @@ struct Group {
     sum: i128,
 }
 
-/// Replays `commits` and checks `observations`; returns the number checked, or the first
-/// divergence.
-pub fn verify(
-    mut commits: Vec<Commit>,
-    mut observations: Vec<Observation>,
-) -> Result<usize, String> {
-    commits.sort_by_key(|c| c.ts);
-    if let Some(w) = commits.windows(2).find(|w| w[0].ts == w[1].ts) {
-        return Err(format!("two commits at {}", w[0].ts));
+/// Streaming shadow oracle: commits and observations arrive in any order; [`Shadow::advance`]
+/// processes everything at or below a watermark below which nothing more can arrive, then
+/// drops it, so memory stays bounded in long runs.
+#[derive(Default)]
+pub struct Shadow {
+    rows: HashMap<i64, (Arc<str>, Option<i64>)>,
+    groups: BTreeMap<Arc<str>, Group>,
+    applied: Timestamp,
+    commits: Vec<Commit>,
+    observations: Vec<Observation>,
+    checked: usize,
+}
+
+impl Shadow {
+    /// Queues a commit.
+    pub fn commit(&mut self, c: Commit) {
+        self.commits.push(c);
     }
-    observations.sort_by_key(Observation::ts);
-    let mut rows: HashMap<i64, (Arc<str>, Option<i64>)> = HashMap::new();
-    let mut groups: BTreeMap<Arc<str>, Group> = BTreeMap::new();
-    let mut next = commits.into_iter().peekable();
-    let mut checked = 0;
-    for obs in observations {
-        while next.peek().is_some_and(|c| c.ts <= obs.ts()) {
-            let commit = next.next().expect("peeked");
-            for (key, change) in commit.changes {
-                if let Some((cat, value)) = rows.remove(&key) {
-                    let g = groups.get_mut(&cat).expect("group of a live row");
-                    g.count -= 1;
-                    if let Some(v) = value {
-                        g.non_null -= 1;
-                        g.sum -= i128::from(v);
-                    }
-                    if g.count == 0 {
-                        groups.remove(&cat);
-                    }
+
+    /// Queues an observation.
+    pub fn observe(&mut self, o: Observation) {
+        self.observations.push(o);
+    }
+
+    /// Observations checked so far.
+    pub fn checked(&self) -> usize {
+        self.checked
+    }
+
+    /// Items queued and not yet processed.
+    pub fn pending(&self) -> usize {
+        self.commits.len() + self.observations.len()
+    }
+
+    fn apply(&mut self, commit: Commit) {
+        for (key, change) in commit.changes {
+            if let Some((cat, value)) = self.rows.remove(&key) {
+                let g = self.groups.get_mut(&cat).expect("group of a live row");
+                g.count -= 1;
+                if let Some(v) = value {
+                    g.non_null -= 1;
+                    g.sum -= i128::from(v);
                 }
-                if let Some((cat, value)) = change {
-                    let g = groups.entry(cat.clone()).or_default();
-                    g.count += 1;
-                    if let Some(v) = value {
-                        g.non_null += 1;
-                        g.sum += i128::from(v);
-                    }
-                    rows.insert(key, (cat, value));
+                if g.count == 0 {
+                    self.groups.remove(&cat);
                 }
             }
+            if let Some((cat, value)) = change {
+                let g = self.groups.entry(cat.clone()).or_default();
+                g.count += 1;
+                if let Some(v) = value {
+                    g.non_null += 1;
+                    g.sum += i128::from(v);
+                }
+                self.rows.insert(key, (cat, value));
+            }
         }
-        let ok = match &obs {
-            Observation::Point { key, row, .. } => rows.get(key) == row.as_ref(),
+    }
+
+    fn check(&self, obs: &Observation) -> bool {
+        match obs {
+            Observation::Point { key, row, .. } => self.rows.get(key) == row.as_ref(),
             Observation::Aggregate { groups: seen, .. } => {
-                let expected: Vec<(Arc<str>, i64, Option<i64>)> = groups
+                let expected: Vec<(Arc<str>, i64, Option<i64>)> = self
+                    .groups
                     .iter()
                     .map(|(c, g)| {
                         let sum = (g.non_null > 0).then(|| i64::try_from(g.sum).expect("sum fits"));
@@ -134,14 +154,83 @@ pub fn verify(
             }
             Observation::Facet {
                 category, count, ..
-            } => groups.get(category).map_or(0, |g| g.count) == *count,
-        };
-        if !ok {
-            return Err(format!("divergence: {obs:?}"));
+            } => self.groups.get(category).map_or(0, |g| g.count) == *count,
         }
-        checked += 1;
     }
-    Ok(checked)
+
+    /// Processes every queued commit and observation with timestamp `<= watermark`, in
+    /// timestamp order (commits at `ts` before observations at `ts`).
+    pub fn advance(&mut self, watermark: Timestamp) -> Result<(), String> {
+        let mut commits: Vec<Commit> = Vec::new();
+        self.commits.retain(|c| {
+            if c.ts <= watermark {
+                commits.push(c.clone());
+                false
+            } else {
+                true
+            }
+        });
+        let mut observations = Vec::new();
+        self.observations.retain(|o| {
+            if o.ts() <= watermark {
+                observations.push(o.clone());
+                false
+            } else {
+                true
+            }
+        });
+        commits.sort_by_key(|c| c.ts);
+        if let Some(w) = commits.windows(2).find(|w| w[0].ts == w[1].ts) {
+            return Err(format!("two commits at {}", w[0].ts));
+        }
+        if let Some(c) = commits.first()
+            && c.ts <= self.applied
+        {
+            return Err(format!(
+                "commit {} arrived below the watermark {}",
+                c.ts, self.applied
+            ));
+        }
+        observations.sort_by_key(Observation::ts);
+        let mut next = commits.into_iter().peekable();
+        for obs in observations {
+            if obs.ts() < self.applied {
+                return Err(format!(
+                    "observation at {} arrived below the watermark",
+                    obs.ts()
+                ));
+            }
+            while next.peek().is_some_and(|c| c.ts <= obs.ts()) {
+                let c = next.next().expect("peeked");
+                self.applied = c.ts;
+                self.apply(c);
+            }
+            if !self.check(&obs) {
+                return Err(format!("divergence: {obs:?}"));
+            }
+            self.checked += 1;
+        }
+        for c in next {
+            self.applied = c.ts;
+            self.apply(c);
+        }
+        self.applied = self.applied.max(watermark);
+        Ok(())
+    }
+}
+
+/// Replays `commits` and checks `observations`; returns the number checked, or the first
+/// divergence.
+pub fn verify(commits: Vec<Commit>, observations: Vec<Observation>) -> Result<usize, String> {
+    let mut shadow = Shadow::default();
+    for c in commits {
+        shadow.commit(c);
+    }
+    for o in observations {
+        shadow.observe(o);
+    }
+    shadow.advance(Timestamp::new(u64::MAX))?;
+    Ok(shadow.checked())
 }
 
 #[cfg(test)]

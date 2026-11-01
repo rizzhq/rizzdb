@@ -178,6 +178,14 @@ Clarifications made during implementation (added by implementation commits).
 - Item 1, deviation: the one-hour correctness run paces writers at 2 000 commits/s in total
   (`--commit-rate`): unpaced, the oracle's record of committed write sets (about 14 000
   commits/s) would not fit in the machine's 15 GB within an hour.
+- Item 1: the first one-hour attempt was killed by the OOM killer after 57 minutes (15 GB RSS).
+  Two causes, both in the harness: the oracle kept every commit and observation until the end,
+  and the writers' 20 % inserts against 10 % deletes grew the table by about 1 100 rows/s.
+  Fixes: a streaming oracle that processes everything below a watermark (minimum of
+  `visible_ts`, the history pin and per-thread markers published under a gate), and 15 %
+  inserts / 15 % deletes / 70 % updates (deviation from the 20 / 10 / 70 in "Workload
+  driver"). A 10-minute run before the gate fix found a watermark race (a historical read below
+  an advanced watermark), reported as "arrived below the watermark", not a divergence.
 - Item 2: the crash loop's "model" is the key → content map the shadow oracle uses (the full
   MVCC model adds nothing for a single driver). 20 iterations at 20 000 rows (release, seed 1):
   18 recoveries at `A`, 2 at `A + 1`, 10 321 acknowledged commits, 32 checkpoints before halts,
