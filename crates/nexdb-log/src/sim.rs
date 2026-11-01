@@ -79,6 +79,7 @@ struct Inner {
     rng: ChaCha8Rng,
     fail_writes: f64,
     fail_syncs: f64,
+    fail_sync_prefix: Option<String>,
     ops: u64,
     halt_after: Option<u64>,
 }
@@ -101,6 +102,7 @@ impl SimVfs {
             rng: ChaCha8Rng::seed_from_u64(seed),
             fail_writes: 0.0,
             fail_syncs: 0.0,
+            fail_sync_prefix: None,
             ops: 0,
             halt_after: None,
         })
@@ -126,6 +128,11 @@ impl SimVfs {
     /// Makes `sync` and `sync_dir` fail with probability `p`.
     pub fn fail_syncs(&self, p: f64) {
         self.lock().fail_syncs = p;
+    }
+
+    /// Makes every `sync` of a file whose name starts with `prefix` fail (test helper).
+    pub fn fail_syncs_matching(&self, prefix: &str) {
+        self.lock().fail_sync_prefix = Some(prefix.to_owned());
     }
 
     /// Number of `Vfs`/`VfsFile` calls so far.
@@ -181,6 +188,7 @@ impl SimVfs {
             rng: ChaCha8Rng::seed_from_u64(rng.random()),
             fail_writes: 0.0,
             fail_syncs: 0.0,
+            fail_sync_prefix: None,
             ops: 0,
             halt_after: None,
         })
@@ -400,7 +408,11 @@ impl VfsFile for SimFile {
         let mut inner = self.vfs.lock();
         SimVfs::begin(&mut inner, "sync", &self.name)?;
         let p = inner.fail_syncs;
-        let fail = p > 0.0 && inner.rng.random_bool(p);
+        let matches = inner
+            .fail_sync_prefix
+            .as_ref()
+            .is_some_and(|prefix| self.name.starts_with(prefix));
+        let fail = matches || (p > 0.0 && inner.rng.random_bool(p));
         let file = inner.files.get_mut(&self.id).expect("open file exists");
         if fail {
             let start = file.durable.len().min(file.current.len());
