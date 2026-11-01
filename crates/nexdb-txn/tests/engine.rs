@@ -172,7 +172,8 @@ fn failed_fsync_poisons_writes_but_not_reads() {
     assert_eq!(e.create_table(kv("x")), Err(Error::Poisoned));
     assert_eq!(e.checkpoint(), Err(Error::Poisoned));
     assert_eq!(e.begin().scan(t).unwrap().len(), 1, "reads still work");
-    e.gc();
+    assert_eq!(e.read_at(e.visible_ts()).unwrap().scan(t).unwrap().len(), 1);
+    assert_eq!(e.gc().horizon, e.visible_ts());
 }
 
 #[test]
@@ -243,6 +244,11 @@ fn gc_without_pins_keeps_one_version_per_live_row() {
     let stats = e.gc();
     assert_eq!((stats.versions_removed, stats.rows_removed), (5, 1));
     assert_eq!(e.version_count(t), 1);
+    assert_eq!(
+        e.key_index_len(t),
+        1,
+        "the deleted row's key left the key index"
+    );
     // The deleted row is gone from the key index: its key can be inserted again without
     // a stale row interfering.
     let mut tx = e.begin();
@@ -429,4 +435,58 @@ fn coverage_is_tracked_from_what_the_store_did() {
         interval(4, 4),
         "after recovery only the latest versions exist"
     );
+}
+
+#[test]
+fn oversized_create_table_is_rejected_without_poisoning() {
+    let vfs = SimVfs::new(1);
+    let (e, _) = engine(&vfs);
+    let huge = kv(&"x".repeat(17 * 1024 * 1024));
+    assert!(matches!(
+        e.create_table(huge),
+        Err(Error::TransactionTooLarge { .. })
+    ));
+    assert!(!e.poisoned());
+    assert!(e.create_table(kv("small")).is_ok());
+}
+
+#[test]
+fn commit_from_a_snapshot_older_than_ddl() {
+    let vfs = SimVfs::new(1);
+    let (e, t) = engine(&vfs);
+    let mut tx = e.begin();
+    tx.insert(t, row(1, "a")).unwrap();
+    e.create_table(kv("b")).unwrap();
+    assert_eq!(
+        tx.commit(),
+        Ok(Some(Timestamp::new(3))),
+        "record carries the current catalog version"
+    );
+    assert!(!e.poisoned());
+}
+
+#[test]
+fn commits_after_recovery_use_fresh_ids() {
+    let vfs = SimVfs::new(1);
+    let (e, t) = engine(&vfs);
+    let mut max_txn = 0;
+    for k in 0..3 {
+        let mut tx = e.begin();
+        max_txn = max_txn.max(tx.txn_id().get());
+        tx.insert(t, row(k, "a")).unwrap();
+        tx.commit().unwrap();
+    }
+    drop(e);
+    let e = Engine::open(Arc::new(vfs.crash(2)), config()).unwrap();
+    let mut tx = e.begin();
+    assert!(
+        tx.txn_id().get() > max_txn,
+        "TxnIds in durable records are not reused"
+    );
+    tx.insert(t, row(9, "after")).unwrap();
+    assert_eq!(tx.commit(), Ok(Some(Timestamp::new(5))));
+    let (t2, _) = e.create_table(kv("after_recovery")).unwrap();
+    let mut tx = e.begin();
+    tx.insert(t2, row(1, "x")).unwrap();
+    assert!(tx.commit().unwrap().is_some());
 }

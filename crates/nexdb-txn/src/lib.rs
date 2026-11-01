@@ -72,6 +72,11 @@ impl Engine {
             }
         }
         let visible = state.visible_ts.get();
+        debug_assert_eq!(
+            state.catalog_version,
+            CatalogVersion::new(state.tables.len() as u64),
+            "P0 catalog versions count create_table records"
+        );
         // Only the latest versions exist after recovery (ADR 0006).
         store.lower = state.visible_ts;
         store.applied_through = state.visible_ts;
@@ -142,29 +147,27 @@ impl Engine {
         if self.poisoned.load(Ordering::Acquire) {
             return Err(Error::Poisoned);
         }
-        let (id, version) = {
+        // One store read for the id, version and name check (the commit lock keeps them stable).
+        let (def, version) = {
             let store = read(&self.store);
             let id = TableId::new(u32::try_from(store.tables.len()).map_err(|_| {
                 Error::InvalidSchema {
                     message: "too many tables".to_owned(),
                 }
             })?);
-            (id, store.latest_catalog_version().next())
+            let def = TableDef {
+                id,
+                name: input.name,
+                columns: input.columns,
+                primary_key: input.primary_key,
+            };
+            def.validate()?;
+            if store.catalog.iter().any(|e| e.def.name == def.name) {
+                return Err(Error::TableExists { name: def.name });
+            }
+            (def, store.latest_catalog_version().next())
         };
-        let def = TableDef {
-            id,
-            name: input.name,
-            columns: input.columns,
-            primary_key: input.primary_key,
-        };
-        def.validate()?;
-        if read(&self.store)
-            .catalog
-            .iter()
-            .any(|e| e.def.name == def.name)
-        {
-            return Err(Error::TableExists { name: def.name });
-        }
+        let id = def.id;
         let commit_ts = section.durable.state().visible_ts.next();
         let record = CatalogRecord {
             commit_ts,
@@ -177,6 +180,7 @@ impl Engine {
                 self.poisoned.store(true, Ordering::Release);
                 return Err(Error::CommitOutcomeUnknown);
             }
+            Err(e @ Error::TransactionTooLarge { .. }) => return Err(e),
             Err(e) => panic!("engine bug: durable layer rejected a validated create_table: {e}"),
         }
         apply_and_publish(&self.store, &self.visible_ts, commit_ts, |store| {
@@ -207,6 +211,32 @@ impl Engine {
             return Err(Error::Poisoned);
         }
         section.durable.checkpoint()
+    }
+
+    /// Number of keys in a table's key index (tests and measurements).
+    pub fn key_index_len(&self, table: TableId) -> usize {
+        read(&self.store)
+            .tables
+            .get(&table)
+            .map_or(0, |t| t.keys.len())
+    }
+
+    /// The latest committed version of every live row with its commit timestamp.
+    pub fn latest_versions(
+        &self,
+        table: TableId,
+    ) -> Vec<(nexdb_core::RowId, Timestamp, nexdb_core::Row)> {
+        let store = read(&self.store);
+        let at = store.applied_through;
+        store.tables.get(&table).map_or_else(Vec::new, |t| {
+            t.rows
+                .iter()
+                .filter_map(|(id, chain)| {
+                    let v = chain.iter().rev().find(|v| v.commit_ts <= at)?;
+                    v.row.clone().map(|row| (*id, v.commit_ts, row))
+                })
+                .collect()
+        })
     }
 
     /// Number of versions held for a table (tests and measurements).

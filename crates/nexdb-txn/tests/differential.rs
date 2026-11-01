@@ -96,11 +96,21 @@ fn engine_recovers_after_crash_to_a_model_state() {
         let written = acked + u64::from(unknown);
         if unknown {
             assert!(engine.poisoned());
-            assert!(
-                results
-                    .iter()
-                    .all(|r| !matches!(r, OpResult::Committed(Some(ts)) if ts.get() > acked))
-            );
+            // Every commit after the unknown outcome fails as poisoned.
+            let first = results
+                .iter()
+                .position(|r| *r == OpResult::CommitFailed(Error::CommitOutcomeUnknown))
+                .unwrap();
+            for r in &results[first + 1..] {
+                assert!(
+                    !matches!(
+                        r,
+                        OpResult::Committed(Some(_))
+                            | OpResult::CommitFailed(Error::WriteConflict { .. })
+                    ),
+                    "{r:?} after CommitOutcomeUnknown"
+                );
+            }
         }
         drop(engine);
         let recovered = Engine::open(Arc::new(vfs.crash(rng.random())), config()).unwrap();
@@ -109,8 +119,22 @@ fn engine_recovers_after_crash_to_a_model_state() {
             acked <= k && k <= written,
             "recovered {k}, acknowledged {acked}, written {written}"
         );
-        let expected = model.scan_at(ITEMS, Timestamp::new(k)).unwrap();
-        assert_eq!(recovered.begin().scan(ITEMS).unwrap(), expected);
+        let expected = model.versions_at(ITEMS, Timestamp::new(k)).unwrap();
+        assert_eq!(
+            recovered.latest_versions(ITEMS),
+            expected,
+            "rows with their commit timestamps"
+        );
+        // A commit after recovery works and gets the next timestamp.
+        let mut txn = recovered.begin();
+        let row = nexdb_model::history::RowSpec {
+            category: std::sync::Arc::from("r"),
+            value: None,
+            payload: None,
+        }
+        .to_row(1_000);
+        txn.insert(ITEMS, row).unwrap();
+        assert_eq!(txn.commit(), Ok(Some(Timestamp::new(k + 1))));
     });
 }
 

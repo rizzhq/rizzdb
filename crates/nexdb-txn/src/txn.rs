@@ -111,6 +111,11 @@ impl<'e> Txn<'e> {
         self.snapshot
     }
 
+    /// The transaction's id.
+    pub fn txn_id(&self) -> TxnId {
+        self.txn_id
+    }
+
     /// Resolves a table name in the snapshot's catalog.
     pub fn table(&self, name: &str) -> Result<TableId> {
         read(&self.engine.store).table_by_name(self.snapshot.catalog_version, name)
@@ -265,9 +270,14 @@ impl<'e> Txn<'e> {
         let (catalog_version, mutations) = {
             let store = read(&engine.store);
             for ((t, id), op) in &self.writes {
-                if matches!(op, WriteOp::Update(_) | WriteOp::Delete)
-                    && store.changed_after(*t, *id, read_ts)
-                {
+                let rewrites = matches!(op, WriteOp::Update(_) | WriteOp::Delete);
+                // The transaction's pin keeps the horizon at or below read_ts, so GC never removes a
+                // row it saw as live.
+                debug_assert!(
+                    !rewrites || store.table(*t).rows.contains_key(id),
+                    "{id:?} reclaimed under a pin"
+                );
+                if rewrites && store.changed_after(*t, *id, read_ts) {
                     return (
                         Err(Error::WriteConflict {
                             table: *t,
