@@ -38,6 +38,8 @@ fn correctness() {
     let cfg = WorkloadConfig {
         duration: Duration::from_secs(seconds),
         seed: arg("--seed", 1),
+        #[allow(clippy::cast_precision_loss)]
+        commit_rate: Some(arg("--commit-rate", 2_000) as f64).filter(|r| *r > 0.0),
         ..WorkloadConfig::default()
     };
     let report = run(&engine, rows, &cfg);
@@ -64,11 +66,29 @@ fn correctness() {
     );
 }
 
+fn crash() {
+    let rows = i64::try_from(arg("--rows", 20_000)).expect("rows");
+    let iterations = usize::try_from(arg("--iterations", 20)).expect("iterations");
+    let t = Instant::now();
+    let stats = nexdb_bench::crash::crash_loop(rows, iterations, arg("--seed", 1));
+    println!("crash loop ({rows} rows) in {:?}: {stats:#?}", t.elapsed());
+}
+
+fn recovery() {
+    let rows = i64::try_from(arg("--rows", 1_000_000)).expect("rows");
+    let times = nexdb_bench::crash::recovery_times(rows, 10_000, arg("--seed", 1));
+    println!("{times:#?}");
+}
+
 fn main() {
     match std::env::args().nth(1).as_deref() {
         Some("correctness") => correctness(),
+        Some("crash") => crash(),
+        Some("recovery") => recovery(),
         _ => {
-            eprintln!("usage: nexdb-experiment correctness [--rows N] [--seconds S] [--seed X]");
+            eprintln!(
+                "usage: nexdb-experiment correctness|crash|recovery [--rows N] [--seconds S] [--iterations K] [--commit-rate R] [--seed X]"
+            );
             std::process::exit(2);
         }
     }

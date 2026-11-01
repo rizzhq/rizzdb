@@ -165,7 +165,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 | --- | --- | --- | --- | --- | --- |
 | 0 | `SimVfs` fixes and counters; engine accessors | Unit tests | — | Implemented | |
 | 1 | `nexdb-bench`: data, loader, workload driver, shadow oracle, correctness run | CI correctness test | 0 | Implemented | |
-| 2 | Crash loop and 1M recovery | Exit criterion 3 | 1 | Pending | |
+| 2 | Crash loop and 1M recovery | Exit criterion 3 | 1 | Implemented | |
 | 3 | V1–V4 and measurement runs; results and findings | Exit criteria 1, 4, 5 | 2 | Pending | |
 
 ## Implementation notes
@@ -175,6 +175,14 @@ Clarifications made during implementation (added by implementation commits).
 - Item 1: a 60 s correctness run at 1M rows (`release-checked`) on 2026-11-01: setup 25.5 s,
   866 232 commits (unpaced writers, about 14 000 commits/s on `SimVfs`), 543 observations, 0
   divergences; readers are slow because every aggregate also runs the row path over 1M rows.
+- Item 1, deviation: the one-hour correctness run paces writers at 2 000 commits/s in total
+  (`--commit-rate`): unpaced, the oracle's record of committed write sets (about 14 000
+  commits/s) would not fit in the machine's 15 GB within an hour.
+- Item 2: the crash loop's "model" is the key → content map the shadow oracle uses (the full
+  MVCC model adds nothing for a single driver). 20 iterations at 20 000 rows (release, seed 1):
+  18 recoveries at `A`, 2 at `A + 1`, 10 321 acknowledged commits, 32 checkpoints before halts,
+  2.9 s. The 1M recovery timing is recorded with the measurements. One maintenance round builds
+  both representations, so their rebuild is reported as one duration.
 
 ## Review log
 
