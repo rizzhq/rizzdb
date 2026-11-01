@@ -545,6 +545,13 @@ fn scan_projection_columns_subsets() {
             .collect::<Vec<_>>(),
         vec![Value::Int64(1), Value::Int64(4)]
     );
+    let twice = tx
+        .scan_projection_columns(p2, &[ColumnId::new(1), ColumnId::new(1)], None)
+        .unwrap();
+    assert_eq!(
+        twice.columns,
+        vec![full.columns[1].clone(), full.columns[1].clone()]
+    );
     let none = tx.scan_projection_columns(p2, &[], None).unwrap();
     assert!(none.columns.is_empty());
     assert_eq!(none.row_ids, full.row_ids);
