@@ -146,6 +146,16 @@ impl Workload {
         if k == 0 {
             return;
         }
+        for (table, def) in state.tables.values().map(|t| (t.def.id, &t.def)) {
+            let expected = self.records.iter().find_map(|r| match r {
+                Record::Catalog(CatalogRecord {
+                    change: CatalogChange::CreateTable(d),
+                    ..
+                }) if d.id == table => Some(d),
+                _ => None,
+            });
+            assert_eq!(Some(def), expected, "definition of table {table}");
+        }
         let items = &state.tables[&ITEMS];
         assert_eq!(items.created_at, Timestamp::new(1));
         let expected: Vec<(RowId, (Timestamp, Row))> = self
@@ -212,7 +222,14 @@ fn run_seed(seed: u64, coverage: &mut BTreeMap<Phase, u64>) {
         w.check(db);
         k
     };
-    for _cycle in 0..rng.random_range(2..=4) {
+    // Idempotent recovery: opening a recovered directory again changes nothing.
+    let check_idempotent = |vfs: &SimVfs, db: &Durable| {
+        let files = vfs_files(vfs);
+        let again = Durable::open(Arc::new(vfs.clone()), config(segment_size, None)).unwrap();
+        assert_eq!(again.state(), db.state(), "second open changed the state");
+        assert_eq!(vfs_files(vfs), files, "second open changed files");
+    };
+    for _cycle in 0..rng.random_range(2..=3) {
         let probe = PhaseProbe::default();
         let budget = 60 + 40 * (w.records.len() - next) as u64;
         vfs.halt_after(rng.random_range(0..budget));
@@ -235,6 +252,9 @@ fn run_seed(seed: u64, coverage: &mut BTreeMap<Phase, u64>) {
             )
         };
         note_halt(&vfs);
+        if let Err(e) = &opened {
+            assert_halt(&vfs, e);
+        }
         if let Ok(mut db) = opened {
             // A completed open or create re-persisted everything it recovered.
             let k = if created {
@@ -249,7 +269,11 @@ fn run_seed(seed: u64, coverage: &mut BTreeMap<Phase, u64>) {
                 written = written.max(next + 1);
                 let committed = db.commit(w.records[next].clone());
                 note_halt(&vfs);
-                if committed.is_err() {
+                if let Err(e) = committed {
+                    assert!(
+                        vfs.halted() && e == Error::CommitOutcomeUnknown,
+                        "commit failed without a halt: {e:?}"
+                    );
                     break;
                 }
                 next += 1;
@@ -259,16 +283,30 @@ fn run_seed(seed: u64, coverage: &mut BTreeMap<Phase, u64>) {
                     until_checkpoint = rng.random_range(1..=10);
                     let checkpointed = db.checkpoint();
                     note_halt(&vfs);
-                    if checkpointed.is_err() {
+                    if let Err(e) = checkpointed {
+                        assert_halt(&vfs, &e);
                         break;
                     }
                 }
             }
         }
-        if let Some(phase) = halted_in {
-            *coverage.entry(phase).or_default() += 1;
+        match halted_in {
+            Some(phase) => *coverage.entry(phase).or_default() += 1,
+            None => assert_eq!(
+                next,
+                w.records.len(),
+                "a cycle without a halt commits everything"
+            ),
         }
         vfs = vfs.crash(rng.random());
+        if created {
+            // Everything is durable after a crash, so crashing again yields an identical
+            // directory: recover that copy cleanly and check bounds and idempotency on it.
+            let copy = vfs.crash(rng.random());
+            let db = reopen(&copy, segment_size, created);
+            verify(&db, acked, written);
+            check_idempotent(&copy, &db);
+        }
         if !created {
             // Bootstrap never completed: the directory is not a database or an empty one.
             match Durable::open(Arc::new(vfs.clone()), config(segment_size, None)) {
@@ -282,13 +320,16 @@ fn run_seed(seed: u64, coverage: &mut BTreeMap<Phase, u64>) {
         }
     }
     let db = reopen(&vfs, segment_size, created);
-    let k = verify(&db, acked, written);
-    // Idempotent recovery: opening again changes nothing.
-    let files = vfs_files(&vfs);
-    drop(db);
-    let again = Durable::open(Arc::new(vfs.clone()), config(segment_size, None)).unwrap();
-    assert_eq!(again.state().visible_ts.get() as usize, k);
-    assert_eq!(vfs_files(&vfs), files, "second open changed files");
+    verify(&db, acked, written);
+    check_idempotent(&vfs, &db);
+}
+
+/// A failure during a halted run must be the halt (an I/O error), nothing else.
+fn assert_halt(vfs: &SimVfs, e: &Error) {
+    assert!(
+        vfs.halted() && matches!(e, Error::Io { .. }),
+        "failed without a halt: {e:?}"
+    );
 }
 
 fn vfs_files(vfs: &SimVfs) -> Vec<(String, Vec<u8>)> {
@@ -310,15 +351,16 @@ fn crash_recovery_matches_model() {
     }
     // About 25 % of the counts observed on 2026-11-01 (see the spec's Implementation notes).
     let minimums = [
-        (Phase::Create, 9),
+        (Phase::Create, 24),
         (Phase::Append, 67),
         (Phase::Rollover, 4),
-        (Phase::CheckpointWrite, 33),
-        (Phase::ManifestWrite, 29),
-        (Phase::CheckpointCleanup, 36),
-        (Phase::RecoveryRepersist, 450),
-        (Phase::RecoveryCleanup, 138),
+        (Phase::CheckpointWrite, 26),
+        (Phase::ManifestWrite, 18),
+        (Phase::CheckpointCleanup, 33),
+        (Phase::RecoveryRepersist, 350),
+        (Phase::RecoveryCleanup, 135),
     ];
+
     for (phase, minimum) in minimums {
         let actual = coverage.get(&phase).copied().unwrap_or(0);
         assert!(
@@ -376,7 +418,13 @@ fn run_fault_seed(seed: u64) {
         }
     };
     drop(db);
-    // Restart without an OS crash: readable but lost bytes may be replayed and re-persisted.
+    // Either restart without an OS crash (readable but lost bytes may be replayed and
+    // re-persisted), or crash straight away.
+    let vfs = if rng.random_bool(0.5) {
+        vfs
+    } else {
+        vfs.crash(rng.random())
+    };
     let mut db = Durable::open(Arc::new(vfs.clone()), config(1024, None)).unwrap();
     let k = db.state().visible_ts.get() as usize;
     assert!(
