@@ -164,13 +164,17 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
 | 0 | `SimVfs` fixes and counters; engine accessors | Unit tests | — | Implemented | |
-| 1 | `nexdb-bench`: data, loader, workload driver, shadow oracle, correctness run | CI correctness test | 0 | Pending | |
+| 1 | `nexdb-bench`: data, loader, workload driver, shadow oracle, correctness run | CI correctness test | 0 | Implemented | |
 | 2 | Crash loop and 1M recovery | Exit criterion 3 | 1 | Pending | |
 | 3 | V1–V4 and measurement runs; results and findings | Exit criteria 1, 4, 5 | 2 | Pending | |
 
 ## Implementation notes
 
 Clarifications made during implementation (added by implementation commits).
+
+- Item 1: a 60 s correctness run at 1M rows (`release-checked`) on 2026-11-01: setup 25.5 s,
+  866 232 commits (unpaced writers, about 14 000 commits/s on `SimVfs`), 543 observations, 0
+  divergences; readers are slow because every aggregate also runs the row path over 1M rows.
 
 ## Review log
 

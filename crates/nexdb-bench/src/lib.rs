@@ -1,4 +1,10 @@
-//! Phase 7 experiment harness (Phase 7 spec): Zipf data generator, loader, workload driver and
-//! measurements.
+//! Phase 7 experiment harness (Phase 7 spec): Zipf data generator, loader, workload driver, shadow
+//! oracle and measurements.
+//!
+//! The harness spawns threads (ADR 0011 amendment, Phase 7 spec); it is not engine code.
+
+#![allow(clippy::disallowed_methods)]
 
 pub mod data;
+pub mod shadow;
+pub mod workload;

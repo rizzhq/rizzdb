@@ -102,16 +102,30 @@ pub fn gen_row(rng: &mut ChaCha8Rng, zipf: &Zipf, id: i64) -> Row {
     Row::new(vec![Value::Int64(id), category, value, payload])
 }
 
-/// Loads ids `0..n` in commits of `batch` rows through the normal commit path.
-pub fn load(engine: &Engine, rng: &mut ChaCha8Rng, zipf: &Zipf, n: i64, batch: i64) -> Result<()> {
+/// Loads ids `0..n` in commits of `batch` rows through the normal commit path; returns the
+/// commits for the shadow oracle.
+pub fn load(
+    engine: &Engine,
+    rng: &mut ChaCha8Rng,
+    zipf: &Zipf,
+    n: i64,
+    batch: i64,
+) -> Result<Vec<crate::shadow::Commit>> {
+    let mut commits = Vec::new();
     let mut id = 0;
     while id < n {
         let mut tx = engine.begin();
+        let mut changes = Vec::new();
         for k in id..(id + batch).min(n) {
-            tx.insert(ITEMS, gen_row(rng, zipf, k))?;
+            let row = gen_row(rng, zipf, k);
+            changes.push(crate::shadow::change_of(&row));
+            tx.insert(ITEMS, row)?;
         }
-        tx.commit()?;
+        let ts = tx
+            .commit()?
+            .expect("a write transaction commits at a timestamp");
+        commits.push(crate::shadow::Commit { ts, changes });
         id += batch;
     }
-    Ok(())
+    Ok(commits)
 }
