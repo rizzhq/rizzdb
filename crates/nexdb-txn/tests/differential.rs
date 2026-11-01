@@ -113,3 +113,136 @@ fn engine_recovers_after_crash_to_a_model_state() {
         assert_eq!(recovered.begin().scan(ITEMS).unwrap(), expected);
     });
 }
+
+fn range_config() -> HistoryConfig {
+    HistoryConfig {
+        gc_ratio: 0.05,
+        range_ratio: 0.5,
+        ..HistoryConfig::default()
+    }
+}
+
+/// Phase 3, exit criterion 1.
+#[test]
+fn range_scans_match_model_on_10k_histories() {
+    seed::for_each_seed(10_000, |s| {
+        let ops = generate(s, &range_config());
+        let expected = execute(&mut Model::new(), &ops);
+        let engine = Engine::create(Arc::new(SimVfs::new(s)), config()).unwrap();
+        let actual = execute(&mut common::EngineTarget { engine: &engine }, &ops);
+        for (i, (a, b)) in actual.iter().zip(&expected).enumerate() {
+            assert_eq!(a, b, "op {i}: {:?}", ops[i]);
+        }
+    });
+}
+
+/// Phase 3, exit criterion 2: pinned historical views stay exactly the model's state at their
+/// timestamp, after more commits and GC.
+#[test]
+fn historical_reads_match_model() {
+    use nexdb_core::{RowId, Value};
+    use nexdb_model::history::{execute_steps, gen_range, key_range};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let (mut views_checked, mut views_interesting, mut histories, mut gc_after_release) =
+        (0, 0, 0, 0);
+    let mut multi_rowid_keys_checked = 0;
+    seed::for_each_seed(1_000, |s| {
+        histories += 1;
+        let mut rng = ChaCha8Rng::seed_from_u64(s);
+        let ops = generate(s, &range_config());
+        let mut model = Model::new();
+        execute(&mut model, &ops);
+        let engine = Engine::create(Arc::new(SimVfs::new(s)), config()).unwrap();
+        let mut views = Vec::new();
+        let mut reclaimed = false;
+        execute_steps(
+            &mut common::EngineTarget { engine: &engine },
+            &ops,
+            |target, _| {
+                let e = target.engine;
+                if rng.random_bool(0.1) {
+                    let (lo, hi) = (e.horizon().get(), e.visible_ts().get());
+                    let ts = Timestamp::new(rng.random_range(lo..=hi));
+                    views.push(e.read_at(ts).unwrap());
+                }
+                if !views.is_empty() && rng.random_bool(0.05) {
+                    views.swap_remove(rng.random_range(0..views.len()));
+                    reclaimed |= e.gc().versions_removed > 0;
+                }
+            },
+        );
+        gc_after_release += usize::from(reclaimed);
+        engine.gc();
+
+        // Every RowId and, per key, every RowId the key ever had, from the model's history.
+        let last = model.visible_ts().get();
+        let mut all_ids = BTreeSet::new();
+        let mut ids_per_key: BTreeMap<i64, BTreeSet<RowId>> = BTreeMap::new();
+        for ts in 1..=last {
+            for (_, id, row) in model.writes_at(Timestamp::new(ts)) {
+                all_ids.insert(id);
+                if let Some(Value::Int64(k)) = row.as_ref().map(|r| r.values()[0].clone()) {
+                    ids_per_key.entry(k).or_default().insert(id);
+                }
+            }
+        }
+        let final_state = model.scan_at(ITEMS, Timestamp::new(last)).unwrap();
+        let key_space = HistoryConfig::default().key_space;
+        for view in &views {
+            let ts = view.snapshot().read_ts;
+            let expected = model.scan_at(ITEMS, ts).unwrap();
+            assert_eq!(view.scan(ITEMS).unwrap(), expected, "scan at {ts}");
+            for id in &all_ids {
+                let want = expected
+                    .iter()
+                    .find(|(r, _)| r == id)
+                    .map(|(_, row)| row.clone());
+                assert_eq!(view.get(ITEMS, *id).unwrap(), want, "get {id:?} at {ts}");
+            }
+            for k in -1..=key_space {
+                let want = expected
+                    .iter()
+                    .find(|(_, row)| row.values()[0] == Value::Int64(k))
+                    .cloned();
+                assert_eq!(
+                    view.get_by_pk(ITEMS, &Value::Int64(k)).unwrap(),
+                    want,
+                    "get_by_pk {k} at {ts}"
+                );
+                if want.is_some() && ids_per_key.get(&k).is_some_and(|ids| ids.len() > 1) {
+                    multi_rowid_keys_checked += 1;
+                }
+            }
+            for _ in 0..3 {
+                let (lo, hi) = gen_range(&mut rng, key_space);
+                let range = key_range(lo, hi);
+                let want = model.scan_range_at(ITEMS, ts, &range).unwrap();
+                assert_eq!(
+                    view.scan_range(ITEMS, &range).unwrap(),
+                    want,
+                    "range {range:?} at {ts}"
+                );
+            }
+            views_checked += 1;
+            views_interesting += usize::from(!expected.is_empty() && expected != final_state);
+        }
+    });
+    if seed::env_seed().is_none() {
+        eprintln!(
+            "views {views_checked}, interesting {views_interesting}, histories with GC after release {gc_after_release}/{histories}, multi-RowId keys {multi_rowid_keys_checked}"
+        );
+        assert!(
+            views_interesting * 2 >= views_checked,
+            "most views are non-empty and historical"
+        );
+        assert!(
+            gc_after_release * 5 >= histories,
+            "GC reclaims after pins are released"
+        );
+        assert!(
+            multi_rowid_keys_checked >= 100,
+            "keys with several RowIds are checked"
+        );
+    }
+}
