@@ -289,3 +289,137 @@ fn int64_sum_overflow_is_an_error_on_every_path() {
         );
     }
 }
+
+/// Kernel shapes the `items` histories cannot produce (Phase 6 code review): Bool columns in
+/// boolean position, Text ranges, IS NULL of compound expressions, on every path.
+#[test]
+fn bool_text_and_compound_null_kernels() {
+    use nexdb_core::{ColumnDef, DataType, TableDefInput};
+    let e = Engine::create(Arc::new(SimVfs::new(2)), EngineConfig::default()).unwrap();
+    let c = |name: &str, data_type, nullable| ColumnDef {
+        name: name.to_owned(),
+        data_type,
+        nullable,
+    };
+    e.create_table(TableDefInput {
+        name: "t".to_owned(),
+        columns: vec![
+            c("id", DataType::Int64, false),
+            c("flag", DataType::Bool, true),
+            c("name", DataType::Text, false),
+            c("v", DataType::Float64, true),
+        ],
+        primary_key: ColumnId::ZERO,
+    })
+    .unwrap();
+    let all = vec![
+        ColumnId::ZERO,
+        ColumnId::new(1),
+        ColumnId::new(2),
+        ColumnId::new(3),
+    ];
+    e.create_projection("t_p", T, all).unwrap();
+    e.create_index("t_name", T, ColumnId::new(2)).unwrap();
+    let mut tx = e.begin();
+    for (id, flag, name, v) in [
+        (1, Some(true), "a", Some(1.0)),
+        (2, Some(false), "b", None),
+        (3, None, "c", Some(3.0)),
+        (4, Some(true), "b", Some(f64::NAN)),
+    ] {
+        tx.insert(
+            T,
+            Row::new(vec![
+                Value::Int64(id),
+                flag.map_or(Value::Null, Value::Bool),
+                Value::text(name),
+                v.map_or(Value::Null, Value::float),
+            ]),
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+    catch_up(&e);
+    let ids = |q: Query| -> Vec<Value> {
+        let tx = e.begin();
+        check_all_paths(&tx, &q);
+        execute(&tx, &q.select(["id"]))
+            .unwrap()
+            .rows
+            .into_iter()
+            .map(|r| r[0].clone())
+            .collect()
+    };
+    let int = Value::Int64;
+    let q = || Query::table("t");
+    assert_eq!(ids(q().filter(col("flag"))), vec![int(1), int(4)]);
+    assert_eq!(ids(q().filter(!col("flag"))), vec![int(2)]);
+    assert_eq!(ids(q().filter(col("name").lt(lit("b")))), vec![int(1)]);
+    assert_eq!(
+        ids(q().filter(lit("b").le(col("name")))),
+        vec![int(2), int(3), int(4)]
+    );
+    assert_eq!(ids(q().filter(col("name").gt(lit("b")))), vec![int(3)]);
+    assert_eq!(
+        ids(q().filter(col("v").gt(lit(1.0)).is_null())),
+        vec![int(2)]
+    );
+    assert_eq!(
+        ids(q().filter(col("flag").and(col("v").ge(lit(0.0))).is_null())),
+        vec![int(3)]
+    );
+    assert_eq!(ids(q().filter(lit(Value::Null).is_null())).len(), 4);
+    assert_eq!(ids(q().filter(lit(false))).len(), 0);
+    // A range on the indexed column is never index-narrowed.
+    let range = q().filter(col("name").gt(lit("a")));
+    assert_eq!(
+        execute(
+            &e.begin(),
+            &range.clone().force_access_path(AccessPath::Index)
+        ),
+        Err(Error::AccessPathUnavailable {
+            path: AccessPath::Index
+        })
+    );
+    assert!(!plan_text(&e, &range).contains("IndexLookup"));
+    // Grouping on Bool and Text with every aggregate.
+    let tx = e.begin();
+    for g in [&["flag"][..], &["name"], &["flag", "name"]] {
+        let q = q()
+            .group_by(g.iter().copied())
+            .agg(count_star())
+            .agg(count("v"))
+            .agg(min("v"))
+            .agg(max("name"))
+            .agg(sum("id"))
+            .agg(avg("v"));
+        assert!(check_all_paths(&tx, &q) >= 3, "{g:?}");
+    }
+}
+
+#[test]
+fn grouped_overflow_with_limit_is_an_error_on_every_path() {
+    let e = engine();
+    let mut tx = e.begin();
+    tx.insert(T, row(i64::MAX, "toys", None)).unwrap();
+    tx.commit().unwrap();
+    catch_up(&e);
+    // The overflowing group would be cut by LIMIT 1 (books sorts first); it still fails.
+    let q = Query::table("items")
+        .group_by(["category"])
+        .agg(sum("id"))
+        .order_by("category", Order::Asc)
+        .limit(1);
+    for path in [None, Some(AccessPath::Row), Some(AccessPath::Column)] {
+        let mut q = q.clone();
+        q.force = path;
+        assert_eq!(
+            execute(&e.begin(), &q),
+            Err(Error::NumericOverflow),
+            "{path:?}"
+        );
+    }
+    let def = e.begin().table_def(T).unwrap();
+    let expected = evaluate(&q.bind(&def).unwrap(), e.begin().scan(T).unwrap());
+    assert_eq!(expected.err(), Some(Error::NumericOverflow));
+}

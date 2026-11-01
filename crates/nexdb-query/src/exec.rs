@@ -105,13 +105,17 @@ fn aggregate(plan: &Plan, batch: &Batch, rows: &[usize]) -> Result<Vec<Vec<Value
                 .iter()
                 .map(|c| layout.column(batch, *c).get(r))
                 .collect();
-            *index.entry(key.clone()).or_insert_with(|| {
-                groups.push(Group {
-                    key,
-                    rows: Vec::new(),
-                });
-                groups.len() - 1
-            })
+            match index.get(&key) {
+                Some(g) => *g,
+                None => {
+                    index.insert(key.clone(), groups.len());
+                    groups.push(Group {
+                        key,
+                        rows: Vec::new(),
+                    });
+                    groups.len() - 1
+                }
+            }
         };
         groups[g].rows.push(r);
         group_of.push(g);

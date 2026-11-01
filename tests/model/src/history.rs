@@ -382,10 +382,16 @@ fn gen_predicate(rng: &mut ChaCha8Rng, depth: u32) -> Expr {
         }
         3 => {
             let c = CATEGORIES[rng.random_range(0..CATEGORIES.len())];
-            if rng.random_bool(0.5) {
-                col("value").is_null()
-            } else {
-                col("category").ne(lit(c))
+            match rng.random_range(0..4) {
+                0 => col("value").is_null(),
+                1 => col("category").ne(lit(c)),
+                // Text ranges, also on the indexed column (never index-narrowed).
+                2 => cmp(rng, col("category"), lit(c)),
+                // IS NULL of a comparison: NULL exactly where `value` is NULL.
+                _ => {
+                    let v = gen_query_value(rng);
+                    cmp(rng, col("value"), lit(v)).is_null()
+                }
             }
         }
         4 => !gen_predicate(rng, depth + 1),

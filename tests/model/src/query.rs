@@ -437,6 +437,57 @@ mod tests {
         );
     }
 
+    /// Hand-computed output shapes, so a `Query::bind` bug shared with the engine shows up
+    /// (Phase 6 code review).
+    #[test]
+    fn output_shapes_by_hand() {
+        // Default select is every column, in table order.
+        let e = evaluate(&Query::table("t").bind(&table()).unwrap(), rows(DATA)).unwrap();
+        let names: Vec<_> = e.result.columns.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["id", "cat", "f"]);
+        assert_eq!(
+            e.result.rows[1],
+            vec![Value::Int64(2), Value::Null, Value::Null]
+        );
+        // ORDER BY an aggregate output, then a group column descending.
+        let q = Query::table("t")
+            .group_by(["cat"])
+            .agg(count_star())
+            .agg(max("id"))
+            .order_by("count(*)", Order::Asc)
+            .order_by("cat", Order::Desc);
+        let rows = run(q, DATA).unwrap();
+        assert_eq!(
+            rows,
+            vec![
+                vec![Value::text("b"), Value::Int64(1), Value::Int64(4)],
+                vec![Value::text("a"), Value::Int64(2), Value::Int64(3)],
+                vec![Value::Null, Value::Int64(2), Value::Int64(5)],
+            ]
+        );
+        let e = evaluate(
+            &Query::table("t")
+                .group_by(["cat"])
+                .agg(avg("id"))
+                .bind(&table())
+                .unwrap(),
+            rows_of(DATA),
+        )
+        .unwrap();
+        assert_eq!(
+            e.result.columns,
+            vec![
+                ("cat".to_owned(), DataType::Text),
+                ("avg(id)".to_owned(), DataType::Float64)
+            ]
+        );
+        assert_eq!(e.result.rows[0][1], Value::float(3.5));
+    }
+
+    fn rows_of(data: &[(i64, Option<&str>, Option<f64>)]) -> Vec<(RowId, Row)> {
+        rows(data)
+    }
+
     #[test]
     fn float_tolerance() {
         let q = Query::table("t").agg(sum("f")).agg(avg("f"));
