@@ -1,0 +1,411 @@
+//! Exit criteria 2 and 3: real threads run transactions concurrently with GC, historical reads
+//! and checkpoints; the recorded history, sequentialized by commit order, must be reproduced
+//! exactly by the reference model.
+
+// ADR 0011 allows real threads in non-deterministic stress tests.
+#![allow(clippy::disallowed_methods, clippy::unwrap_used)]
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use nexdb_core::{Error, Row, TableId, Timestamp, Value};
+use nexdb_log::{DurableConfig, SimVfs};
+use nexdb_model::history::{Op, OpResult, RowSpec, items_table};
+use nexdb_model::{Model, ModelTxn, seed};
+use nexdb_txn::{Engine, EngineConfig, Txn};
+use rand::{Rng, SeedableRng};
+use rand_chacha::ChaCha8Rng;
+
+const ITEMS: TableId = TableId::ZERO;
+const KEYS: i64 = 8;
+
+fn config() -> EngineConfig {
+    EngineConfig {
+        durable: DurableConfig {
+            segment_size: 1 << 16,
+            phase_probe: None,
+        },
+    }
+}
+
+fn spec(rng: &mut ChaCha8Rng) -> RowSpec {
+    RowSpec {
+        category: Arc::from("c"),
+        value: Some(f64::from(rng.random_range(0..100))),
+        payload: None,
+    }
+}
+
+enum End {
+    Commit {
+        result: Result<Option<Timestamp>, Error>,
+        decided_at: Option<Timestamp>,
+    },
+    Abort,
+}
+
+struct TxnRecord {
+    thread: usize,
+    read_ts: Timestamp,
+    ops: Vec<(Op, OpResult)>,
+    end: End,
+}
+
+/// Runs one data op on the engine with the Phase 0 executor's semantics.
+fn run_op(txn: &mut Txn<'_>, op: &Op) -> OpResult {
+    let lookup = |txn: &Txn<'_>, key: i64| {
+        txn.get_by_pk(ITEMS, &Value::Int64(key))
+            .unwrap()
+            .map(|(id, _)| id)
+    };
+    match op {
+        Op::Insert { key, row, .. } => match txn.insert(ITEMS, row.to_row(*key)) {
+            Ok(id) => OpResult::Inserted(id),
+            Err(e) => OpResult::Failed(e),
+        },
+        Op::Update { key, row, .. } => match lookup(txn, *key) {
+            None => OpResult::KeyNotVisible,
+            Some(id) => match txn.update(ITEMS, id, row.to_row(*key)) {
+                Ok(()) => OpResult::Done,
+                Err(e) => OpResult::Failed(e),
+            },
+        },
+        Op::Delete { key, .. } => match lookup(txn, *key) {
+            None => OpResult::KeyNotVisible,
+            Some(id) => match txn.delete(ITEMS, id) {
+                Ok(()) => OpResult::Done,
+                Err(e) => OpResult::Failed(e),
+            },
+        },
+        Op::GetByPk { key, .. } => {
+            OpResult::Row(txn.get_by_pk(ITEMS, &Value::Int64(*key)).unwrap())
+        }
+        Op::Scan { .. } => OpResult::Rows(txn.scan(ITEMS).unwrap()),
+        _ => unreachable!("not a data op"),
+    }
+}
+
+fn worker(engine: &Engine, thread: usize, seed: u64, txns: usize) -> Vec<TxnRecord> {
+    let mut rng = ChaCha8Rng::seed_from_u64(seed ^ (thread as u64).wrapping_mul(0x9e37_79b9));
+    let mut out = Vec::new();
+    for _ in 0..txns {
+        let mut txn = engine.begin();
+        let read_ts = txn.snapshot().read_ts;
+        let mut ops = Vec::new();
+        for _ in 0..rng.random_range(1..6) {
+            let key = rng.random_range(0..KEYS);
+            let op = match rng.random_range(0..100) {
+                0..30 => Op::Insert {
+                    txn: 0,
+                    key,
+                    row: spec(&mut rng),
+                },
+                30..55 => Op::Update {
+                    txn: 0,
+                    key,
+                    row: spec(&mut rng),
+                },
+                55..70 => Op::Delete { txn: 0, key },
+                70..90 => Op::GetByPk { txn: 0, key },
+                _ => Op::Scan { txn: 0 },
+            };
+            let result = run_op(&mut txn, &op);
+            ops.push((op, result));
+        }
+        let end = if rng.random_bool(0.1) {
+            txn.abort();
+            End::Abort
+        } else {
+            let (result, decided_at) = txn.commit_traced();
+            End::Commit { result, decided_at }
+        };
+        out.push(TxnRecord {
+            thread,
+            read_ts,
+            ops,
+            end,
+        });
+    }
+    out
+}
+
+/// Replays one data op on the model, mirroring engine-assigned `RowId`s.
+fn replay_op(model: &mut Model, txn: &mut ModelTxn, op: &Op, recorded: &OpResult) -> OpResult {
+    let lookup = |txn: &ModelTxn, model: &Model, key: i64| {
+        txn.get_by_pk(model, ITEMS, &Value::Int64(key))
+            .unwrap()
+            .map(|(id, _)| id)
+    };
+    match (op, recorded) {
+        (Op::Insert { key, row, .. }, OpResult::Inserted(id)) => {
+            match txn.insert_as(model, ITEMS, *id, row.to_row(*key)) {
+                Ok(()) => OpResult::Inserted(*id),
+                Err(e) => OpResult::Failed(e),
+            }
+        }
+        (Op::Insert { key, row, .. }, _) => match txn.insert(model, ITEMS, row.to_row(*key)) {
+            Ok(id) => OpResult::Inserted(id),
+            Err(e) => OpResult::Failed(e),
+        },
+        (Op::Update { key, row, .. }, _) => match lookup(txn, model, *key) {
+            None => OpResult::KeyNotVisible,
+            Some(id) => match txn.update(model, ITEMS, id, row.to_row(*key)) {
+                Ok(()) => OpResult::Done,
+                Err(e) => OpResult::Failed(e),
+            },
+        },
+        (Op::Delete { key, .. }, _) => match lookup(txn, model, *key) {
+            None => OpResult::KeyNotVisible,
+            Some(id) => match txn.delete(model, ITEMS, id) {
+                Ok(()) => OpResult::Done,
+                Err(e) => OpResult::Failed(e),
+            },
+        },
+        (Op::GetByPk { key, .. }, _) => {
+            OpResult::Row(txn.get_by_pk(model, ITEMS, &Value::Int64(*key)).unwrap())
+        }
+        (Op::Scan { .. }, _) => OpResult::Rows(txn.scan(model, ITEMS).unwrap()),
+        _ => unreachable!(),
+    }
+}
+
+fn verify(records: &[TxnRecord]) {
+    // Engine-reported facts.
+    let mut committed: Vec<(Timestamp, Timestamp)> = records
+        .iter()
+        .filter_map(|r| match &r.end {
+            End::Commit {
+                result: Ok(Some(ts)),
+                decided_at,
+            } => Some((*ts, decided_at.unwrap())),
+            _ => None,
+        })
+        .collect();
+    committed.sort();
+    for (i, (ts, decided)) in committed.iter().enumerate() {
+        assert_eq!(
+            ts.get(),
+            i as u64 + 2,
+            "successful commit timestamps are dense"
+        );
+        assert_eq!(
+            *ts,
+            decided.next(),
+            "a commit is decided at the previous timestamp"
+        );
+    }
+    let mut last_own: HashMap<usize, Timestamp> = HashMap::new();
+    for r in records {
+        let last = last_own.entry(r.thread).or_insert(Timestamp::ZERO);
+        assert!(
+            r.read_ts >= *last,
+            "a thread's snapshot includes its own last commit"
+        );
+        if let End::Commit {
+            result: Ok(Some(ts)),
+            ..
+        } = &r.end
+        {
+            *last = *ts;
+        }
+    }
+
+    // Sequentialize: (position, phase) with phases Begin 0, ops 1, other ends 2, successful commit 3.
+    let mut events: Vec<((u64, u8), usize, usize)> = Vec::new(); // (key, txn index, step)
+    for (i, r) in records.iter().enumerate() {
+        events.push(((r.read_ts.get(), 0), i, 0));
+        events.push(((r.read_ts.get(), 1), i, 1));
+        let end = match &r.end {
+            End::Commit {
+                result: Ok(Some(ts)),
+                ..
+            } => (ts.get() - 1, 3),
+            End::Commit {
+                decided_at: Some(d),
+                ..
+            } => (d.get(), 2),
+            _ => (r.read_ts.get(), 2),
+        };
+        events.push((end, i, 2));
+    }
+    events.sort();
+
+    let mut model = Model::new();
+    model.create_table(items_table()).unwrap();
+    let mut open: HashMap<usize, ModelTxn> = HashMap::new();
+    for (_, i, step) in events {
+        let r = &records[i];
+        match step {
+            0 => {
+                let txn = model.begin();
+                assert_eq!(
+                    txn.snapshot().read_ts,
+                    r.read_ts,
+                    "txn {i} begins at its read_ts"
+                );
+                open.insert(i, txn);
+            }
+            1 => {
+                let mut txn = open.remove(&i).unwrap();
+                for (op, recorded) in &r.ops {
+                    let replayed = replay_op(&mut model, &mut txn, op, recorded);
+                    assert_eq!(&replayed, recorded, "txn {i} op {op:?}");
+                }
+                open.insert(i, txn);
+            }
+            _ => {
+                let txn = open.remove(&i).unwrap();
+                match &r.end {
+                    End::Abort => model.abort(txn),
+                    End::Commit { result, .. } => {
+                        assert_eq!(&model.commit(txn), result, "txn {i} commit")
+                    }
+                }
+            }
+        }
+    }
+    model.check_invariants();
+}
+
+#[test]
+fn concurrent_transactions_match_the_model() {
+    let mut conflicts = 0usize;
+    let mut overlapping = 0usize;
+    seed::for_each_seed(200, |s| {
+        let mut rng = ChaCha8Rng::seed_from_u64(s);
+        let threads = rng.random_range(4..=8);
+        let vfs = SimVfs::new(s);
+        let engine = Engine::create(Arc::new(vfs), config()).unwrap();
+        engine.create_table(items_table()).unwrap();
+        let done = AtomicBool::new(false);
+        let records: Vec<TxnRecord> = std::thread::scope(|scope| {
+            let maintenance = scope.spawn(|| {
+                let mut n = 0u64;
+                while !done.load(Ordering::Acquire) {
+                    engine.gc();
+                    let visible = engine.visible_ts().get();
+                    if let Ok(view) = engine.read_at(Timestamp::new(visible.saturating_sub(2))) {
+                        let _ = view.scan(ITEMS).unwrap();
+                    }
+                    n += 1;
+                    if n.is_multiple_of(50) {
+                        engine.checkpoint().unwrap();
+                    }
+                    std::thread::yield_now();
+                }
+            });
+            let workers: Vec<_> = (0..threads)
+                .map(|t| {
+                    (
+                        t,
+                        scope.spawn({
+                            let e = &engine;
+                            move || worker(e, t, s, 25)
+                        }),
+                    )
+                })
+                .collect();
+            let records = workers
+                .into_iter()
+                .flat_map(|(_, h)| h.join().unwrap())
+                .collect();
+            done.store(true, Ordering::Release);
+            maintenance.join().unwrap();
+            records
+        });
+        verify(&records);
+        assert_eq!(engine.pin_count(), 0);
+        conflicts += records
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r.end,
+                    End::Commit {
+                        result: Err(Error::WriteConflict { .. }),
+                        ..
+                    }
+                )
+            })
+            .count();
+        // A transaction overlapped another if a commit landed between its snapshot and its own
+        // decision point.
+        overlapping += records
+            .iter()
+            .filter(|r| matches!(r.end, End::Commit { decided_at: Some(d), .. } if d > r.read_ts))
+            .count();
+    });
+    if seed::env_seed().is_none() {
+        eprintln!("conflicts {conflicts}, overlapping transactions {overlapping}");
+        assert!(
+            overlapping > 1_000,
+            "threads must actually interleave: {overlapping}"
+        );
+        assert!(
+            conflicts > 100,
+            "concurrent writers must conflict: {conflicts}"
+        );
+    }
+}
+
+#[test]
+fn readers_never_see_a_partial_transfer() {
+    let engine = Engine::create(Arc::new(SimVfs::new(1)), config()).unwrap();
+    engine.create_table(items_table()).unwrap();
+    let mut txn = engine.begin();
+    let row = |key: i64, value: f64| {
+        Row::new(vec![
+            Value::Int64(key),
+            Value::text("c"),
+            Value::float(value),
+            Value::Null,
+        ])
+    };
+    let a = txn.insert(ITEMS, row(1, 100.0)).unwrap();
+    let b = txn.insert(ITEMS, row(2, 0.0)).unwrap();
+    txn.commit().unwrap();
+    let value = |r: &Row| match r.values()[2] {
+        Value::Float64(f) => f.get(),
+        _ => unreachable!(),
+    };
+    std::thread::scope(|scope| {
+        for w in 0..4u64 {
+            let e = &engine;
+            scope.spawn(move || {
+                let mut rng = ChaCha8Rng::seed_from_u64(w);
+                for _ in 0..300 {
+                    let mut txn = e.begin();
+                    let ra = txn.get(ITEMS, a).unwrap().unwrap();
+                    let rb = txn.get(ITEMS, b).unwrap().unwrap();
+                    let amount = f64::from(rng.random_range(-5..=5));
+                    txn.update(ITEMS, a, row(1, value(&ra) - amount)).unwrap();
+                    txn.update(ITEMS, b, row(2, value(&rb) + amount)).unwrap();
+                    let _ = txn.commit(); // conflicts are expected and fine
+                }
+            });
+        }
+        for _ in 0..4 {
+            let e = &engine;
+            scope.spawn(move || {
+                for _ in 0..500 {
+                    let rows = e.begin().scan(ITEMS).unwrap();
+                    let sum: f64 = rows.iter().map(|(_, r)| value(r)).sum();
+                    assert!(
+                        (sum - 100.0).abs() < 1e-9,
+                        "partial transfer visible: sum {sum}"
+                    );
+                }
+            });
+        }
+        scope.spawn(|| {
+            for _ in 0..200 {
+                engine.gc();
+                std::thread::yield_now();
+            }
+        });
+    });
+    assert!(
+        engine.visible_ts() > Timestamp::new(2),
+        "some transfers committed"
+    );
+}
