@@ -18,7 +18,7 @@ never rewritten. To change a decision, write a new ADR and mark the old one as s
 | [0005](0005-snapshot-isolation-first-committer-wins.md) | Snapshot isolation with first-committer-wins | Accepted |
 | [0006](0006-snapshot-registry-and-gc-horizon.md) | Snapshot registry and GC horizon | Accepted |
 | [0007](0007-column-segments-with-delta-merge.md) | Column segments at T0 with delta merge by RowId | Accepted |
-| [0008](0008-bitmap-index-candidate-superset.md) | Bitmap index as candidate superset with recheck | Proposed |
+| [0008](0008-bitmap-index-candidate-superset.md) | Bitmap index as candidate superset with recheck | Accepted |
 | [0009](0009-own-batch-type-arrow-later.md) | Own lightweight batch type; Arrow and DataFusion later | Accepted |
 | [0010](0010-p0-data-types.md) | Data types for P0 | Accepted |
 | [0011](0011-deterministic-io-and-simulation.md) | Deterministic I/O seam and simulation testing | Accepted |

@@ -1,6 +1,6 @@
 # 0008. Bitmap index as candidate superset with recheck
 
-- **Status:** Proposed
+- **Status:** Accepted (2026-11-01, with the Phase 5 spec; amended)
 - **Date:** 2026-10-31
 - **Phase / spec:** phase-5
 - **Related:** ADR 0003, ADR 0005, ADR 0006, ADR 0007, ADR 0012, README invariants 1 and 7, README "Unified index framework"
@@ -77,3 +77,14 @@ by recheck. So the superset rule and the coverage rule must be precise.
 - Recheck costs a fetch per candidate. Phase 7 measures the false-positive rate to decide
   whether exact bitmaps are worth it.
 - Restart cost includes rebuilding all indexes.
+
+## Amendments (Phase 5 spec, 2026-11-01)
+
+- Coverage, not `READY`, decides whether a query may use the index (`CatchingUp` or `Ready`),
+  as for projections. Coverage is `[max(Tb, pruned), complete_through]`.
+- Lifecycle is the shared `Registered → CatchingUp → Ready`; `BUILDING` is the synchronous build
+  step; `FAILED` and `DROPPED` are not in P0 (no `drop_index`).
+- Pruning is two-step: compute per-row keep-sets under the store read lock (recording
+  `applied_through`), then apply under the index write lock only if nothing newer was applied
+  and no reset happened. The store lock and an index lock are never held together.
+- Indexed columns are `NOT NULL` in P0.
