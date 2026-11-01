@@ -82,17 +82,18 @@ pub struct ProjectionStats {
 
 impl ProjectionState {
     pub fn new(def: ProjectionDef, table: &TableDef) -> Self {
-        let types = def
+        let types: Vec<DataType> = def
             .columns
             .iter()
             .map(|c| table.columns[c.index()].data_type)
             .collect();
+        let delta = DeltaStore::new(&types);
         Self {
             def,
             types,
             lifecycle: Lifecycle::Registered,
             segment: None,
-            delta: DeltaStore::new(),
+            delta,
             complete_through: Timestamp::ZERO,
             last_received: Timestamp::ZERO,
             pruned: Timestamp::ZERO,
@@ -119,7 +120,7 @@ impl ProjectionState {
         }
         self.lifecycle = Lifecycle::Registered;
         self.segment = None;
-        self.delta = DeltaStore::new();
+        self.delta = DeltaStore::new(&self.types);
         self.complete_through = Timestamp::ZERO;
         self.last_received = Timestamp::ZERO;
         self.pruned = Timestamp::ZERO;
@@ -161,7 +162,7 @@ impl ProjectionState {
                         MutationOp::Put(row) => Some(project(&self.def.columns, row)),
                         MutationOp::Delete => None,
                     };
-                    self.delta.apply(m.row_id, ts, values);
+                    self.delta.apply(m.row_id, ts, values.as_deref());
                 }
             }
             self.complete_through = ts;
@@ -219,8 +220,8 @@ impl EngineInner {
             let segment = self.build_segment(&def, &types, tb);
             drop(pin);
             let mut s = write(state);
+            s.delta = DeltaStore::for_segment(&segment);
             s.segment = Some(segment);
-            s.delta = DeltaStore::new();
             s.complete_through = tb;
             s.last_received = tb;
             s.subscription = Some(sub);
@@ -253,7 +254,7 @@ impl EngineInner {
                     "only a reset intervenes, and it clears pending"
                 );
                 if p.epoch == s.epoch && p.t0 >= t0 {
-                    s.delta = s.delta.after(p.t0);
+                    s.delta = s.delta.after(p.t0, &p.segment);
                     s.complete_through = s.complete_through.max(p.t0);
                     s.segment = Some(p.segment);
                     s.from_compaction = true;
