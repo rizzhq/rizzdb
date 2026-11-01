@@ -270,9 +270,7 @@ impl WalWriter {
             });
         }
         let framed = frame(&payload);
-        let result = self.write(&framed, record.commit_ts());
-        mark(self.probe.as_ref(), Phase::Idle);
-        result.map_err(|_| {
+        self.write(&framed, record.commit_ts()).map_err(|_| {
             self.poisoned = true;
             Error::CommitOutcomeUnknown
         })

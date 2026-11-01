@@ -23,7 +23,6 @@ use std::sync::Arc;
 use nexdb_core::{Error, Result, Timestamp};
 
 use crate::checkpoint::{Checkpointer, bootstrap};
-use crate::probe::mark;
 use crate::wal::WalWriter;
 
 /// Configuration of a [`Durable`] database.
@@ -58,9 +57,8 @@ impl Durable {
     pub fn create(vfs: Arc<dyn Vfs>, config: DurableConfig) -> Result<Self> {
         let probe = config.phase_probe;
         let checkpointer = bootstrap(vfs.clone(), probe.clone())?;
-        let wal = WalWriter::create(vfs, Timestamp::new(1), config.segment_size, None)?
-            .with_probe(probe.clone());
-        mark(probe.as_ref(), Phase::Idle);
+        let wal =
+            WalWriter::create(vfs, Timestamp::new(1), config.segment_size, None)?.with_probe(probe);
         Ok(Self {
             state: DurableState::default(),
             wal,

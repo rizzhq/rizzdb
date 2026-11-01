@@ -90,7 +90,6 @@ pub(crate) fn recover(
         mark(p, Phase::RecoveryCleanup);
         checkpointer.cleanup();
     }
-    mark(p, Phase::Idle);
     checkpointer.set_probe(probe.clone());
     let wal = wal.with_probe(probe);
     let report = RecoveryReport {

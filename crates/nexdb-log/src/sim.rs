@@ -135,6 +135,14 @@ impl SimVfs {
         self.lock().fail_sync_prefix = Some(prefix.to_owned());
     }
 
+    /// Turns off all fault injection.
+    pub fn clear_faults(&self) {
+        let mut inner = self.lock();
+        inner.fail_writes = 0.0;
+        inner.fail_syncs = 0.0;
+        inner.fail_sync_prefix = None;
+    }
+
     /// Number of `Vfs`/`VfsFile` calls so far.
     pub fn ops(&self) -> u64 {
         self.lock().ops
