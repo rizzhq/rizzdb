@@ -163,7 +163,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
-| 0 | `SimVfs` fixes and counters; engine accessors | Unit tests | — | Pending | |
+| 0 | `SimVfs` fixes and counters; engine accessors | Unit tests | — | Implemented | |
 | 1 | `nexdb-bench`: data, loader, workload driver, shadow oracle, correctness run | CI correctness test | 0 | Pending | |
 | 2 | Crash loop and 1M recovery | Exit criterion 3 | 1 | Pending | |
 | 3 | V1–V4 and measurement runs; results and findings | Exit criteria 1, 4, 5 | 2 | Pending | |

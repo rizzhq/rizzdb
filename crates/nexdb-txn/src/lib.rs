@@ -327,6 +327,12 @@ impl EngineInner {
         read(&state).coverage()
     }
 
+    /// Number of rows with delta versions in a projection (Phase 7 measurements).
+    pub fn projection_delta_len(&self, p: ProjectionId) -> Option<usize> {
+        let state = self.projection_state(p)?;
+        Some(read(&state).delta.rows())
+    }
+
     /// A projection's lifecycle state.
     pub fn projection_lifecycle(&self, p: ProjectionId) -> Option<Lifecycle> {
         let state = self.projection_state(p)?;

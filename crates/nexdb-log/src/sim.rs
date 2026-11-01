@@ -11,6 +11,8 @@
 //!    512-byte sector taken from either version. Everything that survives is durable.
 //! 5. Faults: [`SimVfs::fail_writes`], [`SimVfs::fail_syncs`].
 //! 6. [`SimVfs::halt_after`] stops all operations after a number of calls.
+//! 7. A file object no directory entry (current or durable), pending operation or open handle
+//!    refers to is freed (Phase 7: long runs must not keep removed checkpoints and segments).
 
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
@@ -94,6 +96,29 @@ struct Inner {
     fail_sync_prefix: Option<String>,
     ops: u64,
     halt_after: Option<u64>,
+    /// Open handles per file object.
+    handles: HashMap<FileId, usize>,
+    /// Bytes ever appended, per file name.
+    appended: BTreeMap<String, u64>,
+}
+
+impl Inner {
+    /// Frees file objects nothing refers to any more (rule 7).
+    fn free_unreferenced(&mut self) {
+        let mut live: std::collections::HashSet<FileId> = self
+            .current
+            .values()
+            .chain(self.durable.values())
+            .copied()
+            .collect();
+        for op in &self.pending {
+            if let DirOp::Create { id, .. } | DirOp::Rename { id, .. } = op {
+                live.insert(*id);
+            }
+        }
+        live.extend(self.handles.keys());
+        self.files.retain(|id, _| live.contains(id));
+    }
 }
 
 /// Simulated file system. Clones share the same state.
@@ -117,6 +142,8 @@ impl SimVfs {
             fail_sync_prefix: None,
             ops: 0,
             halt_after: None,
+            handles: HashMap::new(),
+            appended: BTreeMap::new(),
         })
     }
 
@@ -211,7 +238,35 @@ impl SimVfs {
             fail_sync_prefix: None,
             ops: 0,
             halt_after: None,
+            handles: HashMap::new(),
+            appended: BTreeMap::new(),
         })
+    }
+
+    /// Bytes ever appended to files whose name starts with `prefix` (write amplification).
+    pub fn appended_bytes(&self, prefix: &str) -> u64 {
+        let inner = self.lock();
+        inner
+            .appended
+            .range(prefix.to_owned()..)
+            .take_while(|(name, _)| name.starts_with(prefix))
+            .map(|(_, n)| n)
+            .sum()
+    }
+
+    /// Bytes held in memory by file contents (current and durable copies).
+    pub fn resident_bytes(&self) -> usize {
+        let inner = self.lock();
+        inner
+            .files
+            .values()
+            .map(|f| f.current.len() + f.durable.len())
+            .sum()
+    }
+
+    /// Number of file objects held (test helper).
+    pub fn file_objects(&self) -> usize {
+        self.lock().files.len()
     }
 
     /// Durable content of `name` (test helper); `None` if the name is not durable.
@@ -302,6 +357,7 @@ impl Vfs for SimVfs {
             name: name.to_owned(),
             id,
         });
+        *inner.handles.entry(id).or_default() += 1;
         Ok(Box::new(SimFile {
             vfs: self.clone(),
             name: name.to_owned(),
@@ -317,6 +373,7 @@ impl Vfs for SimVfs {
             file: name.to_owned(),
             message: "not found".to_owned(),
         })?;
+        *inner.handles.entry(id).or_default() += 1;
         Ok(Box::new(SimFile {
             vfs: self.clone(),
             name: name.to_owned(),
@@ -360,6 +417,7 @@ impl Vfs for SimVfs {
         inner.pending.push(DirOp::Remove {
             name: name.to_owned(),
         });
+        inner.free_unreferenced();
         Ok(())
     }
 
@@ -376,6 +434,7 @@ impl Vfs for SimVfs {
         }
         inner.durable = inner.current.clone();
         inner.pending.clear();
+        inner.free_unreferenced();
         Ok(())
     }
 }
@@ -408,6 +467,8 @@ impl VfsFile for SimFile {
         } else {
             None
         };
+        let n = written.unwrap_or(data.len());
+        *inner.appended.entry(self.name.clone()).or_default() += n as u64;
         let file = inner.files.get_mut(&self.id).expect("open file exists");
         match written {
             Some(n) => {
@@ -448,8 +509,32 @@ impl VfsFile for SimFile {
                 message: "injected".to_owned(),
             });
         }
-        file.durable = file.persistable();
+        if file.lost.is_empty() && file.durable.len() <= file.current.len() {
+            // Append-only without lost bytes: `durable` is a prefix of `current`; extend it
+            // instead of copying the whole file (Phase 7: sync per commit on large segments).
+            debug_assert!(
+                file.current
+                    .starts_with(&file.durable[..file.durable.len().min(64)])
+            );
+            let n = file.durable.len();
+            file.durable.extend_from_slice(&file.current[n..]);
+        } else {
+            file.durable = file.persistable();
+        }
         Ok(())
+    }
+}
+
+impl Drop for SimFile {
+    fn drop(&mut self) {
+        let mut inner = self.vfs.lock();
+        if let Some(n) = inner.handles.get_mut(&self.id) {
+            *n -= 1;
+            if *n == 0 {
+                inner.handles.remove(&self.id);
+                inner.free_unreferenced();
+            }
+        }
     }
 }
 
@@ -463,6 +548,61 @@ mod tests {
         if sync {
             f.sync().unwrap();
         }
+    }
+
+    #[test]
+    fn removed_files_are_freed_once_unreferenced() {
+        let vfs = SimVfs::new(1);
+        write(&vfs, "a", &[1; 4096], true);
+        write(&vfs, "b", &[2; 10], true);
+        vfs.sync_dir().unwrap();
+        assert_eq!(vfs.file_objects(), 2);
+        let handle = vfs.open("a").unwrap();
+        vfs.remove("a").unwrap();
+        vfs.sync_dir().unwrap();
+        assert_eq!(vfs.file_objects(), 2, "an open handle keeps it");
+        assert_eq!(handle.read_all().unwrap().len(), 4096);
+        drop(handle);
+        assert_eq!(vfs.file_objects(), 1);
+        assert_eq!(vfs.resident_bytes(), 20);
+        // A removal not yet durable keeps the object (a crash may restore the entry).
+        vfs.remove("b").unwrap();
+        assert_eq!(vfs.file_objects(), 1);
+        let restored = (0..20).any(|seed| vfs.crash(seed).list().unwrap() == vec!["b"]);
+        assert!(restored, "a crash may bring the removed entry back");
+        vfs.sync_dir().unwrap();
+        assert_eq!(vfs.file_objects(), 0);
+        assert_eq!(vfs.appended_bytes(""), 4106);
+        assert_eq!(vfs.appended_bytes("a"), 4096);
+    }
+
+    #[test]
+    fn incremental_sync_matches_full_sync() {
+        // Same appends and syncs, with and without a failed sync in between: the durable
+        // content is what a full copy would give.
+        let vfs = SimVfs::new(3);
+        let mut f = vfs.create("a").unwrap();
+        vfs.sync_dir().unwrap();
+        for i in 0..20u8 {
+            f.append(&[i; 700]).unwrap();
+            f.sync().unwrap();
+        }
+        let expected: Vec<u8> = (0..20u8).flat_map(|i| [i; 700]).collect();
+        assert_eq!(vfs.durable_content("a").unwrap(), expected);
+        vfs.fail_syncs(1.0);
+        f.append(&[99; 100]).unwrap();
+        assert!(f.sync().is_err());
+        vfs.clear_faults();
+        f.append(&[7; 10]).unwrap();
+        f.sync().unwrap();
+        let mut expected = expected;
+        expected.extend([0; 100]);
+        expected.extend([7; 10]);
+        assert_eq!(
+            vfs.durable_content("a").unwrap(),
+            expected,
+            "lost bytes stay zero"
+        );
     }
 
     #[test]
