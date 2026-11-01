@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use nexdb_core::query::{AccessPath, Query, col, count_star, lit, sum};
-use nexdb_core::{DataType, Timestamp, Value};
+use nexdb_core::{ColumnVec, DataType, Timestamp, Value};
 use nexdb_log::SimVfs;
 use nexdb_query::execute;
 use nexdb_txn::{Engine, ThreadExecutor};
@@ -114,7 +114,7 @@ impl V1Point {
 }
 
 /// V1: `SUM(value) GROUP BY category`, forced row vs forced column, at delta fractions.
-pub fn v1(rows: i64, seed: u64) -> (Vec<V1Point>, Duration) {
+pub fn v1(rows: i64, seed: u64) -> (Vec<V1Point>, Duration, Duration) {
     let engine = Engine::create(Arc::new(SimVfs::new(seed)), engine_config(None)).expect("create");
     setup(&engine, rows, seed);
     let mut rng = ChaCha8Rng::seed_from_u64(seed + 1);
@@ -165,9 +165,9 @@ pub fn v1(rows: i64, seed: u64) -> (Vec<V1Point>, Duration) {
         );
         points.push(point);
     }
-    // Reported only: segment decode + aggregate directly on the column API. The API exposes
-    // values only (no dictionary codes or typed blocks), so this still materializes a `Value`
-    // per cell: it is a lower bound for the current API, not for the representation.
+    // Reported only: segment decode + aggregate directly on the column API, twice. The
+    // Phase 7 method materializes a `Value` per cell; the typed one (Phase 7b) decodes blocks
+    // into typed columns and sums per dictionary code, a lower bound for the representation.
     let tx = engine.begin();
     let projected: Vec<_> = tx
         .scan(ITEMS)
@@ -189,12 +189,31 @@ pub fn v1(rows: i64, seed: u64) -> (Vec<V1Point>, Duration) {
         }
     }
     let micro = t.elapsed();
+    let groups = sums.len();
+    let t = Instant::now();
+    let mut categories = segment.empty_column(1, segment.len());
+    let mut values = segment.empty_column(2, segment.len());
+    for b in 0..segment.block_count() {
+        let keep = vec![true; segment.block(b).len()];
+        segment.decode(1, b, &keep, &mut categories);
+        segment.decode(2, b, &keep, &mut values);
+    }
+    let (ColumnVec::Dict(codes), ColumnVec::Int64(v)) = (&categories.data, &values.data) else {
+        unreachable!("text decodes to codes, Int64 to i64")
+    };
+    let mut by_code = vec![0i64; codes.code_count()];
+    for i in 0..v.len() {
+        if values.validity[i] && categories.validity[i] {
+            by_code[codes.codes[i] as usize] += v[i];
+        }
+    }
+    std::hint::black_box(&by_code);
+    let typed = t.elapsed();
     println!(
-        "V1 micro: segment decode + group sum over {} rows: {micro:?} ({} groups)",
+        "V1 micro: segment decode + group sum over {} rows: values {micro:?}, typed {typed:?} ({groups} groups)",
         segment.len(),
-        sums.len()
     );
-    (points, micro)
+    (points, micro, typed)
 }
 
 /// V3 result for one category.

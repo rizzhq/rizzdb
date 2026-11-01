@@ -6,7 +6,7 @@ use nexdb_bench::experiments;
 
 #[test]
 fn measurement_runs_complete_at_small_scale() {
-    let (points, _) = experiments::v1(3_000, 1);
+    let (points, _, _) = experiments::v1(3_000, 1);
     assert_eq!(points.len(), 4);
     assert!(
         points[2].delta_rows >= 140,
