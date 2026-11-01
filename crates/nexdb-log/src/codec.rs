@@ -6,8 +6,8 @@
 use std::sync::Arc;
 
 use nexdb_core::{
-    CatalogVersion, ColumnDef, ColumnId, DataType, F64, Json, PartitionId, ProjectionDef,
-    ProjectionId, Row, RowId, TableDef, TableId, Timestamp, TxnId, Value,
+    CatalogVersion, ColumnDef, ColumnId, DataType, F64, IndexDef, IndexId, Json, PartitionId,
+    ProjectionDef, ProjectionId, Row, RowId, TableDef, TableId, Timestamp, TxnId, Value,
 };
 
 use crate::record::{CatalogChange, CatalogRecord, CommitRecord, MutationOp, Record, RowMutation};
@@ -321,6 +321,24 @@ pub fn get_projection_def(r: &mut Reader<'_>) -> DecodeResult<ProjectionDef> {
     })
 }
 
+/// Encodes an index definition.
+pub fn put_index_def(w: &mut Writer, def: &IndexDef) {
+    w.u32(def.id.get());
+    w.str(&def.name);
+    w.u32(def.table.get());
+    w.u16(def.column.get());
+}
+
+/// Decodes an index definition (structure only).
+pub fn get_index_def(r: &mut Reader<'_>) -> DecodeResult<IndexDef> {
+    Ok(IndexDef {
+        id: IndexId::new(r.u32()?),
+        name: r.str()?,
+        table: TableId::new(r.u32()?),
+        column: ColumnId::new(r.u16()?),
+    })
+}
+
 /// Encodes a record payload (without framing).
 pub fn encode_record(record: &Record) -> Vec<u8> {
     let mut w = Writer::new();
@@ -356,6 +374,10 @@ pub fn encode_record(record: &Record) -> Vec<u8> {
                 CatalogChange::CreateProjection(def) => {
                     w.u8(1);
                     put_projection_def(&mut w, def);
+                }
+                CatalogChange::CreateIndex(def) => {
+                    w.u8(2);
+                    put_index_def(&mut w, def);
                 }
             }
         }
@@ -400,6 +422,7 @@ pub fn decode_record(data: &[u8]) -> DecodeResult<Record> {
             let change = match r.u8()? {
                 0 => CatalogChange::CreateTable(get_table_def(&mut r)?),
                 1 => CatalogChange::CreateProjection(get_projection_def(&mut r)?),
+                2 => CatalogChange::CreateIndex(get_index_def(&mut r)?),
                 t => return Err(format!("invalid catalog change tag {t}")),
             };
             Record::Catalog(CatalogRecord {
@@ -522,6 +545,26 @@ pub(crate) mod strategies {
                     change: CatalogChange::CreateTable(def),
                 }
             )),
+            (
+                any::<u64>(),
+                any::<u64>(),
+                any::<u32>(),
+                "[a-z]{0,4}",
+                any::<u32>(),
+                any::<u16>()
+            )
+                .prop_map(|(ts, cv, id, name, table, column)| Record::Catalog(
+                    CatalogRecord {
+                        commit_ts: Timestamp::new(ts),
+                        catalog_version: CatalogVersion::new(cv),
+                        change: CatalogChange::CreateIndex(IndexDef {
+                            id: IndexId::new(id),
+                            name,
+                            table: TableId::new(table),
+                            column: ColumnId::new(column),
+                        }),
+                    }
+                )),
         ]
     }
 }

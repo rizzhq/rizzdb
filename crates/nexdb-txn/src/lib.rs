@@ -22,12 +22,12 @@ pub use stream::Subscription;
 pub use txn::{ReadTxn, Txn};
 
 use nexdb_core::{
-    CatalogVersion, ColumnId, Error, ProjectionDef, ProjectionId, Result, TableDef, TableDefInput,
-    TableId, Timestamp, TxnId,
+    CatalogVersion, ColumnId, Error, IndexDef, IndexId, ProjectionDef, ProjectionId, Result,
+    TableDef, TableDefInput, TableId, Timestamp, TxnId,
 };
 use nexdb_log::{CatalogChange, CatalogRecord, Durable, DurableConfig, Record, Vfs};
 
-use crate::store::{CatalogEntry, ProjectionEntry, VersionStore, apply_and_publish};
+use crate::store::{CatalogEntry, IndexEntry, ProjectionEntry, VersionStore, apply_and_publish};
 use crate::sync::{Arc, AtomicBool, AtomicU64, Ordering, RwLock, read, write};
 
 /// Engine configuration.
@@ -177,27 +177,22 @@ impl EngineInner {
     fn from_durable(durable: Durable, config: EngineConfig) -> Self {
         let state = durable.state();
         let mut store = VersionStore::default();
-        // Catalog versions follow DDL order: sort all DDL by commit timestamp.
-        let mut ddl: Vec<(Timestamp, Option<TableId>, Option<ProjectionId>)> = state
-            .tables
-            .values()
-            .map(|t| (t.created_at, Some(t.def.id), None))
-            .collect();
-        ddl.extend(
-            state
-                .projections
-                .values()
-                .map(|(p, ts)| (*ts, None, Some(p.id))),
-        );
+        // Catalog versions follow DDL order: sort all DDL timestamps (distinct, checked by the
+        // durable layer).
+        let mut ddl: Vec<Timestamp> = state.tables.values().map(|t| t.created_at).collect();
+        ddl.extend(state.projections.values().map(|(_, ts)| *ts));
+        ddl.extend(state.indexes.values().map(|(_, ts)| *ts));
         ddl.sort();
         let version_of = |ts: Timestamp| {
-            CatalogVersion::new(
-                ddl.iter()
-                    .position(|(t, _, _)| *t == ts)
-                    .expect("DDL timestamp") as u64
-                    + 1,
-            )
+            CatalogVersion::new(ddl.binary_search(&ts).expect("DDL timestamp") as u64 + 1)
         };
+        for (def, created_at) in state.indexes.values() {
+            store.add_index(IndexEntry {
+                commit_ts: *created_at,
+                version: version_of(*created_at),
+                def: def.clone(),
+            });
+        }
         for (def, created_at) in state.projections.values() {
             store.add_projection(ProjectionEntry {
                 commit_ts: *created_at,
@@ -540,6 +535,72 @@ impl EngineInner {
                 write(&self.projections).insert(id, Arc::new(RwLock::new(state)));
                 section.publish(&published);
             },
+        );
+        Ok((id, commit_ts))
+    }
+
+    /// Creates a bitmap index on one column (auto-commit DDL, ADR 0008/0012).
+    pub fn create_index(
+        &self,
+        name: &str,
+        table: TableId,
+        column: ColumnId,
+    ) -> Result<(IndexId, Timestamp)> {
+        let Ok(mut section) = self.commit.lock() else {
+            return Err(Error::Poisoned);
+        };
+        if self.poisoned.load(Ordering::Acquire) {
+            return Err(Error::Poisoned);
+        }
+        let (def, version) = {
+            let store = read(&self.store);
+            let latest = store.latest_catalog_version();
+            let table_def = store.table_def(latest, table)?;
+            let id = IndexId::new(u32::try_from(store.indexes.len()).map_err(|_| {
+                Error::InvalidSchema {
+                    message: "too many indexes".to_owned(),
+                }
+            })?);
+            let def = IndexDef {
+                id,
+                name: name.to_owned(),
+                table,
+                column,
+            };
+            def.validate(table_def)?;
+            if store.indexes.iter().any(|e| e.def.name == def.name) {
+                return Err(Error::TableExists { name: def.name });
+            }
+            (def, latest.next())
+        };
+        let commit_ts = section.durable.state().visible_ts.next();
+        let record = Record::Catalog(CatalogRecord {
+            commit_ts,
+            catalog_version: version,
+            change: CatalogChange::CreateIndex(def.clone()),
+        });
+        match section.durable.commit(record.clone()) {
+            Ok(()) => {}
+            Err(Error::CommitOutcomeUnknown) => {
+                self.poisoned.store(true, Ordering::Release);
+                return Err(Error::CommitOutcomeUnknown);
+            }
+            Err(e @ Error::TransactionTooLarge { .. }) => return Err(e),
+            Err(e) => panic!("engine bug: durable layer rejected a validated create_index: {e}"),
+        }
+        let id = def.id;
+        apply_and_publish(
+            &self.store,
+            &self.visible_ts,
+            commit_ts,
+            |store| {
+                store.add_index(IndexEntry {
+                    commit_ts,
+                    version,
+                    def,
+                })
+            },
+            || section.publish(&record),
         );
         Ok((id, commit_ts))
     }

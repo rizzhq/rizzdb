@@ -73,6 +73,11 @@ id_newtype! {
 }
 
 id_newtype! {
+    /// Index identifier, assigned sequentially from 0.
+    IndexId(u32)
+}
+
+id_newtype! {
     /// Column identifier: the index of the column in its table definition.
     ColumnId(u16)
 }
