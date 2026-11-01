@@ -33,3 +33,8 @@ all = { level = "deny", priority = -1 }
 dbg_macro = "deny"
 todo = "deny"
 unwrap_used = "deny"
+
+# Phase 7 correctness run: optimized, with debug assertions.
+[profile.release-checked]
+inherits = "release"
+debug-assertions = true
