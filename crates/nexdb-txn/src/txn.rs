@@ -162,6 +162,11 @@ impl<'e> Txn<'e> {
         self.txn_id
     }
 
+    /// Whether the transaction has buffered writes (its reads are overlaid).
+    pub fn has_writes(&self) -> bool {
+        !self.writes.is_empty()
+    }
+
     /// Resolves a projection name in the snapshot's catalog.
     pub fn projection(&self, name: &str) -> Option<nexdb_core::ProjectionId> {
         read(&self.engine.store).projection_by_name(self.snapshot.catalog_version, name)

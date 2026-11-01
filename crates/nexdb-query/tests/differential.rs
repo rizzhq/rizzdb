@@ -1,0 +1,215 @@
+//! Phase 6 exit criteria 1–2: every generated query equals the reference evaluator under the row
+//! path, and every applicable and covered forced column or index path, and automatic selection,
+//! equal the row path at the same snapshot — interleaved with maintenance, compactions, index
+//! rebuilds, disconnects and GC, in read-only and read-write transactions.
+
+#![allow(clippy::unwrap_used)]
+
+#[path = "../../nexdb-txn/tests/common/mod.rs"]
+mod common;
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
+use std::time::Duration;
+
+use nexdb_core::query::{AccessPath, Query};
+use nexdb_core::{Error, IndexId, ProjectionId};
+use nexdb_log::{DurableConfig, SimVfs};
+use nexdb_model::history::{HistoryConfig, OpResult, execute, generate, result_matches};
+use nexdb_model::{Model, seed};
+use nexdb_query::execute_traced;
+use nexdb_txn::{Engine, EngineConfig, Txn};
+
+#[derive(Debug, Default, Clone, Copy)]
+struct PathCounts {
+    applicable: usize,
+    answered: usize,
+    not_covered: usize,
+    answered_aggregate: usize,
+    answered_plain: usize,
+    answered_own_writes: usize,
+}
+
+#[derive(Debug, Default)]
+struct Stats {
+    queries: usize,
+    /// Query errors (overflow is unit-tested; `sum(id)` over 16 keys cannot overflow).
+    errors: usize,
+    column: PathCounts,
+    index: PathCounts,
+    auto_fallbacks: usize,
+    auto_paths: [usize; 3],
+    merged_scans: usize,
+    post_compaction_scans: usize,
+    pruned_scans: usize,
+    index_false_positives: usize,
+}
+
+const WAIT: Duration = Duration::from_secs(5);
+
+/// Runs `query` on every path; returns the row-path result and checks the others against it.
+fn run_query(engine: &Engine, txn: &Txn<'_>, query: &Query, stats: &mut Stats) -> OpResult {
+    let forced = |path| {
+        let mut q = query.clone();
+        q.force = Some(path);
+        q
+    };
+    let row = execute_traced(txn, &forced(AccessPath::Row)).map(|(r, _)| r);
+    stats.queries += 1;
+    stats.errors += usize::from(row.is_err());
+    let ts = txn.snapshot().read_ts;
+    for path in [AccessPath::Column, AccessPath::Index] {
+        let q = forced(path);
+        // Applicability is decided by the planner alone.
+        if matches!(
+            nexdb_query::plan(txn, &q),
+            Err(Error::AccessPathUnavailable { .. })
+        ) {
+            continue;
+        }
+        let covered = match path {
+            AccessPath::Column => engine.wait_for_coverage(ProjectionId::ZERO, ts, WAIT),
+            _ => engine.wait_for_index(IndexId::ZERO, ts, WAIT),
+        };
+        let ps = engine.projection_stats();
+        let before = (
+            ps.merged_scans.load(Relaxed),
+            ps.post_compaction_scans.load(Relaxed),
+            ps.pruned_scans.load(Relaxed),
+            engine.index_stats().false_positives.load(Relaxed),
+        );
+        let result = execute_traced(txn, &q).map(|(r, _)| r);
+        let counts = match path {
+            AccessPath::Column => &mut stats.column,
+            _ => &mut stats.index,
+        };
+        counts.applicable += 1;
+        match result {
+            Err(Error::NotCovered { .. }) => {
+                assert!(!covered, "{path:?} not covered after a successful wait");
+                counts.not_covered += 1;
+            }
+            other => {
+                assert_eq!(other, row, "{path:?} at {ts}: {query:?}");
+                counts.answered += 1;
+                if query.is_aggregate() {
+                    counts.answered_aggregate += 1;
+                } else {
+                    counts.answered_plain += 1;
+                }
+                counts.answered_own_writes += usize::from(txn.has_writes());
+            }
+        }
+        stats.merged_scans += ps.merged_scans.load(Relaxed) - before.0;
+        stats.post_compaction_scans += ps.post_compaction_scans.load(Relaxed) - before.1;
+        stats.pruned_scans += ps.pruned_scans.load(Relaxed) - before.2;
+        stats.index_false_positives +=
+            engine.index_stats().false_positives.load(Relaxed) - before.3;
+    }
+    match execute_traced(txn, query) {
+        Ok((result, trace)) => {
+            assert_eq!(Ok(&result), row.as_ref(), "auto at {ts}: {query:?}");
+            stats.auto_fallbacks += usize::from(trace.fallback);
+            stats.auto_paths[trace.path as usize] += 1;
+        }
+        Err(e) => assert_eq!(row.as_ref().err(), Some(&e), "auto at {ts}: {query:?}"),
+    }
+    OpResult::Query(row)
+}
+
+fn config() -> EngineConfig {
+    EngineConfig {
+        durable: DurableConfig {
+            segment_size: 4096,
+            phase_probe: None,
+        },
+        stream_capacity: 3,
+        block_rows: 4,
+        ..EngineConfig::default()
+    }
+}
+
+#[test]
+fn queries_match_the_reference_on_every_path() {
+    let cfg = HistoryConfig {
+        gc_ratio: 0.05,
+        projection_ratio: 0.2,
+        index_ratio: 0.2,
+        query_ratio: 0.3,
+        ..HistoryConfig::default()
+    };
+    let stats = Rc::new(RefCell::new(Stats::default()));
+    seed::for_each_seed(5_000, |s| {
+        let ops = generate(s, &cfg);
+        let expected = execute(&mut Model::new(), &ops);
+        let engine = Engine::create(Arc::new(SimVfs::new(s)), config()).unwrap();
+        let mut target = common::EngineTarget::new(&engine);
+        let st = stats.clone();
+        let e = &engine;
+        target.query_hook = Some(Box::new(move |txn, q| {
+            run_query(e, txn, q, &mut st.borrow_mut())
+        }));
+        let actual = execute(&mut target, &ops);
+        for (i, (a, b)) in actual.iter().zip(&expected).enumerate() {
+            if let Err(m) = result_matches(b, a) {
+                panic!("seed {s} op {i}: {:?}: {m}", ops[i]);
+            }
+        }
+    });
+    let st = stats.borrow();
+    eprintln!("{st:#?}");
+    if seed::env_seed().is_some() {
+        return;
+    }
+    for (name, c) in [("column", st.column), ("index", st.index)] {
+        assert!(
+            c.answered * 100 >= c.applicable * 90,
+            "{name}: covered share {}/{}",
+            c.answered,
+            c.applicable
+        );
+    }
+    // About 25 % of the counts observed on 2026-11-01 (spec Implementation notes).
+    let minimums = [
+        ("queries", st.queries, 7_900),
+        (
+            "column answered, aggregate",
+            st.column.answered_aggregate,
+            3_700,
+        ),
+        ("column answered, plain", st.column.answered_plain, 3_300),
+        (
+            "column answered, own writes",
+            st.column.answered_own_writes,
+            1_300,
+        ),
+        (
+            "index answered, aggregate",
+            st.index.answered_aggregate,
+            1_850,
+        ),
+        ("index answered, plain", st.index.answered_plain, 1_900),
+        (
+            "index answered, own writes",
+            st.index.answered_own_writes,
+            750,
+        ),
+        ("auto fallbacks", st.auto_fallbacks, 340),
+        ("merged column scans", st.merged_scans, 3_500),
+        (
+            "post-compaction column scans",
+            st.post_compaction_scans,
+            3_800,
+        ),
+        ("pruned column scans", st.pruned_scans, 2_200),
+        ("index false positives", st.index_false_positives, 650),
+    ];
+    for (name, actual, minimum) in minimums {
+        assert!(
+            actual >= minimum,
+            "coverage: {name} = {actual}, expected at least {minimum}"
+        );
+    }
+}

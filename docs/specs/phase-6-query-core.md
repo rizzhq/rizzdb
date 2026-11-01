@@ -190,7 +190,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 | --- | --- | --- | --- | --- | --- |
 | 1 | Logical query types, binding, errors; reference evaluator and `matches` | ADR 0010 unit tests | — | Implemented | |
 | 2 | `nexdb-query`: `Reader`, conjunct extraction, scans, typed kernels, operators, planner, forced paths, `explain` | Planner, conjunct and kernel tests | 1 | Implemented | |
-| 3 | History `Query` op and differential | Exit criteria 1–2 | 2 | Pending | |
+| 3 | History `Query` op and differential | Exit criteria 1–2 | 2 | Implemented | |
 
 ## Implementation notes
 
@@ -204,6 +204,18 @@ Clarifications made during implementation (added by implementation commits).
   tolerance is kept for robustness, not relied upon.
 - Item 2: `explain` prints the plan without executing; the automatic fallback is reported by
   `execute_traced` (`Trace { path, fallback }`) rather than an `explain_analyze` form.
+- Item 3: the differential lives in `nexdb-query` (the model and `nexdb-txn` cannot depend on
+  it); the shared `EngineTarget` gets a query hook. The row-path result is compared with the
+  reference (`result_matches`, tolerance-aware); column, index and auto results are compared
+  with the row-path result exactly, which holds because every path sums in `RowId` order.
+  Representation counters are attributed to queries by deltas around each forced execution.
+- Item 3, observed on 2026-11-01 (5 000 histories): 31 812 queries, 0 errors (overflow is
+  unit-tested only). Column: 30 192 applicable, 28 210 answered (93.4 %), 14 835 aggregate,
+  13 375 plain, 5 379 with own writes. Index: 15 853 applicable, about 15 100 answered (95.2 %),
+  7 480 aggregate, 7 605 plain, 3 013 with own writes. Auto: 1 387 fallbacks after
+  `NotCovered`; paths row 6 882 / column 11 705 / index 12 794. During queries: 14 106 merged,
+  15 441 post-compaction and 9 091 pruned column scans; 2 623 index false positives. Minimums
+  at about 25 %.
 
 ## Review log
 
