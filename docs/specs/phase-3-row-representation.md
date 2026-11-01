@@ -174,7 +174,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 | --- | --- | --- | --- | --- | --- |
 | 1 | `KeyRange` with validation, model `scan_range`/`scan_range_at`, `Op::ScanRange` and its distribution, `execute_steps`, `HistoryTarget::scan_range` | Model unit tests; generator statistics; `range_ratio` 0 regression | — | Implemented | 58bd837 |
 | 2 | `Representation` trait, `SnapshotInterval`, `NotCovered`; `VersionStore` implementation with tracked coverage; shared overlay; `Txn`/`ReadTxn::scan_range`; `Engine::horizon`/`coverage` | Unit tests incl. coverage tests | 1 | Implemented | 58bd837 |
-| 3 | Differential range test and historical-read test | Exit criteria 1–2 with run-wide assertions | 2 | Pending | |
+| 3 | Differential range test and historical-read test | Exit criteria 1–2 with run-wide assertions | 2 | Implemented | e93f2a5 |
 
 ## Implementation notes
 
