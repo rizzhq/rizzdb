@@ -29,6 +29,9 @@ impl Subscription {
 
     /// Pushes a record; returns `false` (and disconnects) if the queue is full.
     pub(crate) fn push(&self, record: Arc<Record>) -> bool {
+        if self.disconnected() {
+            return false; // cancelled by its consumer
+        }
         let mut queue = lock(&self.queue);
         if queue.len() >= self.capacity {
             self.disconnected.store(true, Ordering::Release);
@@ -46,7 +49,13 @@ impl Subscription {
         queue.drain(..n).collect()
     }
 
-    /// Whether the subscription fell behind and was dropped.
+    /// Cancels the subscription: the next publish drops it (Phase 5, `rebuild_index`).
+    pub(crate) fn cancel(&self) {
+        self.disconnected.store(true, Ordering::Release);
+        lock(&self.queue).clear();
+    }
+
+    /// Whether the subscription fell behind and was dropped, or was cancelled.
     pub fn disconnected(&self) -> bool {
         self.disconnected.load(Ordering::Acquire)
     }

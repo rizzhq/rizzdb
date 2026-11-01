@@ -4,8 +4,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use nexdb_core::{
-    Batch, ConflictTarget, DataType, Error, KeyRange, PartitionId, ProjectionDef, ProjectionId,
-    Result, Row, RowId, Snapshot, TableId, Timestamp, TxnId, Value, ValueRange,
+    Batch, ConflictTarget, DataType, Error, IndexDef, IndexId, KeyRange, PartitionId,
+    ProjectionDef, ProjectionId, Result, Row, RowId, Snapshot, TableId, Timestamp, TxnId, Value,
+    ValueRange,
 };
 use nexdb_log::{CommitRecord, MutationOp, Record, RowMutation};
 
@@ -72,6 +73,31 @@ impl<'e> ReadTxn<'e> {
     pub fn scan_range(&self, t: TableId, range: &KeyRange) -> Result<Vec<(RowId, Row)>> {
         self.0.scan_range(t, range)
     }
+    /// Index lookup through the bitmap index.
+    pub fn index_lookup(&self, i: IndexId, value: &Value) -> Result<Vec<(RowId, Row)>> {
+        self.0.index_lookup(i, value)
+    }
+    /// Facet counts through the bitmap index.
+    pub fn facet_counts(&self, i: IndexId) -> Result<Vec<(Value, usize)>> {
+        self.0.facet_counts(i)
+    }
+    /// The lookup computed from the row store.
+    pub fn lookup_by_scan(&self, i: IndexId, value: &Value) -> Result<Vec<(RowId, Row)>> {
+        self.0.lookup_by_scan(i, value)
+    }
+    /// The facet counts computed from the row store.
+    pub fn facets_by_scan(&self, i: IndexId) -> Result<Vec<(Value, usize)>> {
+        self.0.facets_by_scan(i)
+    }
+}
+
+/// Counts rows per value of `column`, in value order (zero counts never appear).
+fn facets(rows: &[(RowId, Row)], column: usize) -> Vec<(Value, usize)> {
+    let mut counts: BTreeMap<Value, usize> = BTreeMap::new();
+    for (_, row) in rows {
+        *counts.entry(row.values()[column].clone()).or_default() += 1;
+    }
+    counts.into_iter().collect()
 }
 
 /// The one write-set overlay every access path uses (ADR 0005, Phase 3 spec): removes committed
@@ -333,6 +359,115 @@ impl<'e> Txn<'e> {
             &types,
             self.overlay_projected(&def, rows, position.zip(filter)),
         ))
+    }
+
+    /// Resolves and validates an index query: index in the snapshot's catalog, then the value
+    /// type (`Null` is a mismatch). The scan references perform the same checks.
+    fn index_query(&self, i: IndexId, value: Option<&Value>) -> Result<IndexDef> {
+        let store = read(&self.engine.store);
+        let def = store.index_def(self.snapshot.catalog_version, i)?.clone();
+        if let Some(value) = value {
+            let table = store.table_def(self.snapshot.catalog_version, def.table)?;
+            if value.data_type() != Some(table.columns[def.column.index()].data_type) {
+                return Err(Error::TypeMismatch { column: def.column });
+            }
+        }
+        Ok(def)
+    }
+
+    /// Checks coverage and clones the bitmaps under one index read lock (ADR 0008: atomic
+    /// capture), so a concurrent reset cannot hand a covered query empty bitmaps.
+    fn index_capture(&self, def: &IndexDef) -> Result<std::sync::Arc<crate::index::Bitmaps>> {
+        let state = self
+            .engine
+            .index_state(def.id)
+            .ok_or(Error::UnknownIndex { index: def.id })?;
+        let ts = self.snapshot.read_ts;
+        read(&state)
+            .capture(ts)
+            .map_err(|coverage| Error::NotCovered {
+                table: def.table,
+                requested: ts,
+                coverage,
+            })
+    }
+
+    /// Rechecks candidates under one store read lock: the committed row visible at `read_ts`
+    /// must hold the bit's value. A row is returned at most once (it has one visible value).
+    fn recheck<'a>(
+        &self,
+        def: &IndexDef,
+        candidates: impl Iterator<Item = (&'a Value, &'a roaring::RoaringTreemap)>,
+    ) -> Vec<(RowId, Row)> {
+        let column = def.column.index();
+        let ts = self.snapshot.read_ts;
+        let store = read(&self.engine.store);
+        let (mut total, mut false_positives) = (0, 0);
+        let mut rows = Vec::new();
+        for (value, bits) in candidates {
+            for seq in bits {
+                total += 1;
+                let id = RowId::new(PartitionId::ZERO, seq);
+                match store.visible(def.table, id, ts) {
+                    Some(row) if row.values()[column] == *value => rows.push((id, row.clone())),
+                    _ => false_positives += 1,
+                }
+            }
+        }
+        let stats = &self.engine.index_stats;
+        stats.index_scans.fetch_add(1, Ordering::Relaxed);
+        stats.candidates.fetch_add(total, Ordering::Relaxed);
+        stats
+            .false_positives
+            .fetch_add(false_positives, Ordering::Relaxed);
+        rows
+    }
+
+    /// Rows whose current value in the indexed column equals `value`, in `RowId` order, through
+    /// the bitmap index (ADR 0008); `NotCovered` if the index cannot answer this snapshot.
+    pub fn index_lookup(&self, i: IndexId, value: &Value) -> Result<Vec<(RowId, Row)>> {
+        let def = self.index_query(i, Some(value))?;
+        let bitmaps = self.index_capture(&def)?;
+        let committed = self.recheck(&def, bitmaps.get_key_value(value).into_iter());
+        let column = def.column.index();
+        Ok(overlay(committed, &self.writes, def.table, |row| {
+            row.values()[column] == *value
+        }))
+    }
+
+    /// Number of visible rows per value of the indexed column (no zeros), in value order, through
+    /// the bitmap index: counted after recheck and overlay, never from bitmap cardinality.
+    pub fn facet_counts(&self, i: IndexId) -> Result<Vec<(Value, usize)>> {
+        let def = self.index_query(i, None)?;
+        let bitmaps = self.index_capture(&def)?;
+        let committed = self.recheck(&def, bitmaps.iter());
+        let rows = overlay(committed, &self.writes, def.table, |_| true);
+        Ok(facets(&rows, def.column.index()))
+    }
+
+    /// The index lookup computed from the row store: the reference and fallback path.
+    pub fn lookup_by_scan(&self, i: IndexId, value: &Value) -> Result<Vec<(RowId, Row)>> {
+        let def = self.index_query(i, Some(value))?;
+        let column = def.column.index();
+        let committed: Vec<(RowId, Row)> = read(&self.engine.store)
+            .committed_at(def.table, self.snapshot.read_ts)
+            .into_iter()
+            .filter(|(_, row)| row.values()[column] == *value)
+            .collect();
+        Ok(overlay(committed, &self.writes, def.table, |row| {
+            row.values()[column] == *value
+        }))
+    }
+
+    /// The facet counts computed from the row store: the reference and fallback path.
+    pub fn facets_by_scan(&self, i: IndexId) -> Result<Vec<(Value, usize)>> {
+        let def = self.index_query(i, None)?;
+        let committed = read(&self.engine.store)
+            .committed_at(def.table, self.snapshot.read_ts)
+            .into_iter()
+            .collect();
+        let rows = overlay(committed, &self.writes, def.table, |_| true);
+        Ok(facets(&rows, def.column.index()))
     }
 
     /// Inserts a row, allocating a new `RowId` once every check passed.

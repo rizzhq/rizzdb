@@ -20,6 +20,7 @@ rand = "0.9"
 rand_chacha = "0.9"
 proptest = "1"
 loom = "0.7"
+roaring = "0.10"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
