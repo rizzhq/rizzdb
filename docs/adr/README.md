@@ -13,10 +13,10 @@ never rewritten. To change a decision, write a new ADR and mark the old one as s
 | --- | --- | --- |
 | [0001](0001-in-memory-authoritative-row-store.md) | In-memory authoritative row store for P0 | Accepted |
 | [0002](0002-logical-only-wal.md) | Logical-only WAL with checksummed commit records | Accepted |
-| [0003](0003-single-commit-sequencer.md) | Single commit sequencer and contiguous publication | Proposed |
+| [0003](0003-single-commit-sequencer.md) | Single commit sequencer and contiguous publication | Accepted |
 | [0004](0004-timestamps-and-identifiers.md) | Timestamps and identifiers | Accepted |
 | [0005](0005-snapshot-isolation-first-committer-wins.md) | Snapshot isolation with first-committer-wins | Accepted |
-| [0006](0006-snapshot-registry-and-gc-horizon.md) | Snapshot registry and GC horizon | Proposed |
+| [0006](0006-snapshot-registry-and-gc-horizon.md) | Snapshot registry and GC horizon | Accepted |
 | [0007](0007-column-segments-with-delta-merge.md) | Column segments at T0 with delta merge by RowId | Proposed |
 | [0008](0008-bitmap-index-candidate-superset.md) | Bitmap index as candidate superset with recheck | Proposed |
 | [0009](0009-own-batch-type-arrow-later.md) | Own lightweight batch type; Arrow and DataFusion later | Proposed |

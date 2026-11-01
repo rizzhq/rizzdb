@@ -1,6 +1,6 @@
 # 0006. Snapshot registry and GC horizon
 
-- **Status:** Proposed
+- **Status:** Accepted (2026-11-01, with the Phase 2 spec)
 - **Date:** 2026-10-31
 - **Phase / spec:** phase-2
 - **Related:** ADR 0003, ADR 0007, ADR 0008, README invariant 6, README open question 6

@@ -1,6 +1,6 @@
 # 0003. Single commit sequencer and contiguous publication
 
-- **Status:** Proposed
+- **Status:** Accepted (2026-11-01, with the Phase 2 spec)
 - **Date:** 2026-10-31
 - **Phase / spec:** phase-2
 - **Related:** ADR 0002, ADR 0004, ADR 0005, ADR 0006, README invariant 2, README open question 3
