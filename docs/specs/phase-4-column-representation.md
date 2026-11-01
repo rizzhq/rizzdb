@@ -333,17 +333,33 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
 | 1 | `Batch`, `ColumnVec`, `ProjectionId`, `ProjectionDef`, `ValueRange` in core | Unit tests | — | Implemented | aba9d87 |
-| 2 | Projection DDL: record, codec, `DurableState`, checkpoint, recovery ordering; engine catalog; `UnknownProjection` | Codec/state tests; recovery test | 1 | Pending | |
-| 3 | Engine handle (`Arc`/`Weak`, executor ownership), commit stream pushed before publication, `Executor`/`ThreadExecutor`, `maintain()` skeleton (projection states and their insertion at DDL time arrive in item 5) | Unit tests incl. disconnect, density, panic capture | 2 | Pending | |
+| 2 | Projection DDL: record, codec, `DurableState`, checkpoint, recovery ordering; engine catalog; `UnknownProjection` | Codec/state tests; recovery test | 1 | Implemented | d98e9b5 |
+| 3 | Engine handle (`Arc`/`Weak`, executor ownership), commit stream pushed before publication, `Executor`/`ThreadExecutor`, `maintain()` skeleton (projection states and their insertion at DDL time arrive in item 5) | Unit tests incl. disconnect, density, panic capture | 2 | Implemented | 145a6b6 |
 | 4 | `nexdb-column`: segments, encodings, zone maps (configurable block size) | Exit criterion 4 | 1 | Implemented | 3a9de14 (block size parameter added with item 3) |
-| 5 | Delta store, merge-on-read, coverage, lifecycle, engine projection scans, `wait_for_coverage` | Exit criterion 2 | 3, 4 | Pending | |
-| 6 | Retention and two-step compaction with epoch check | Exit criterion 3 | 5 | Pending | |
-| 7 | History ops and differential | Exit criterion 1 | 6 | Pending | |
-| 8 | Crash harness and stress test | Exit criteria 5–6 | 6 | Pending | |
+| 5 | Delta store, merge-on-read, coverage, lifecycle, engine projection scans, `wait_for_coverage` | Exit criterion 2 | 3, 4 | Implemented | 54934ff |
+| 6 | Retention and two-step compaction with epoch check | Exit criterion 3 | 5 | Implemented | 54934ff |
+| 7 | History ops and differential | Exit criterion 1 | 6 | Implemented | 760ad3d |
+| 8 | Crash harness and stress test | Exit criteria 5–6 | 6 | Implemented | HEAD |
 
 ## Implementation notes
 
-Clarifications made during implementation (added by implementation commits).
+- **Differential statistics** (2026-11-01, 10 000 histories, stream capacity 3, 4-row blocks):
+  59 013 column-path scans and 4 001 fallbacks (93.6 %, target 90 %), 1 818 disconnect resets,
+  70 722 finished compactions, 105 pending compactions discarded by a reset, 29 555 merged scans,
+  32 303 post-compaction scans, 15 063 scans with pruned blocks, 21 312 segment rows hidden by
+  tombstones. The test asserts an 85 % column share and about 25 % of the other counts. With
+  stream capacity 8 almost no disconnects happened (1 reset), so the test uses 3.
+- **Stress oracle:** the concurrent projection test compares every answered column-path scan with
+  the row path at the same snapshot instead of replaying through the model; the row path is
+  itself verified against the model by the Phase 2 stress test. Observed: 5 670 answered scans,
+  330 not covered or timed out, 132 compactions over 20 seeds, no maintenance panic.
+- **Crash harness:** 300 seeds with projection histories and halts; at least 200 must leave a
+  durable projection, which is rebuilt and compared with the model at the recovered timestamp.
+- **Model DDL alignment:** the model records projection DDL (`record_other_ddl`) so commit
+  timestamps and snapshot catalog versions match the engine; it does not model projections
+  otherwise (their result is computed from the model's overlaid scan).
+- **Items 3+4, 5+6 and 7 (with Phase 3 review fixes) landed as combined commits** where their
+  code could not build separately.
 
 ## Review log
 
