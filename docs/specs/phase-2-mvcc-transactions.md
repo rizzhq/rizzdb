@@ -319,12 +319,12 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
-| 1 | `HistoryTarget`, `Op::Gc`, `insert_as` in the model crate | Phase 0 tests unchanged and green; `gc_ratio = 0` reproduces existing histories | — | Implemented | 90b0d78 |
-| 2 | `nexdb-txn` crate: `sync` shim, `SnapshotRegistry`, `loom` tests | Registry unit tests; loom tests (a)–(c) | — | Implemented | 32beab9 |
-| 3 | Version store, catalog history, `Txn` reads/writes, commit section on `Durable`, recovery | Unit tests per commit step; poisoning | 1, 2 | Implemented | d5b39bb |
-| 4 | GC and historical reads | GC unit tests; `SnapshotTooOld` | 3 | Implemented | 3ae0427 |
-| 5 | Differential test and engine crash harness | Exit criteria 1, 4, 5 | 3, 4 | Implemented | 6425c23 |
-| 6 | Stress test and multi-row invariant test | Exit criteria 2, 3 | 3 | Implemented | 7a92823 |
+| 1 | `HistoryTarget`, `Op::Gc`, `insert_as` in the model crate | Phase 0 tests unchanged and green; `gc_ratio = 0` reproduces existing histories | — | Implemented, agent-reviewed | 90b0d78 |
+| 2 | `nexdb-txn` crate: `sync` shim, `SnapshotRegistry`, `loom` tests | Registry unit tests; loom tests (a)–(c) | — | Implemented, agent-reviewed | 32beab9 |
+| 3 | Version store, catalog history, `Txn` reads/writes, commit section on `Durable`, recovery | Unit tests per commit step; poisoning | 1, 2 | Implemented, agent-reviewed | d5b39bb |
+| 4 | GC and historical reads | GC unit tests; `SnapshotTooOld` | 3 | Implemented, agent-reviewed | 3ae0427 |
+| 5 | Differential test and engine crash harness | Exit criteria 1, 4, 5 | 3, 4 | Implemented, agent-reviewed | 6425c23 |
+| 6 | Stress test and multi-row invariant test | Exit criteria 2, 3 | 3 | Implemented, agent-reviewed | 7a92823 |
 
 ## Implementation notes
 
@@ -336,6 +336,10 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 - **Stress test interleaving** (2026-11-01): over 200 seeds, 12 780 transactions had a commit land
   between their snapshot and their decision point, and 7 107 ended in a write conflict; the test
   asserts at least 1 000 and 100. It runs in about 1.3 s.
+- **Panics under the store write lock** can come from an apply or from GC. A GC panic mid-pass
+  leaves stale key-index entries or empty chains, which are harmless (no reader result depends on
+  them), so ignoring lock poisoning stays safe. The mutex-poison path has no test: after fixing the
+  oversized-DDL panic there is no cheap way to trigger a panic inside the commit section.
 - **Timings (debug build):** differential 10 000 histories about 19 s; engine crash harness
   300 seeds under 1 s.
 
@@ -357,6 +361,16 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 | spec | agent round 1 | 12 over-engineering (extra locks, harness size) | Locks reduced; crash harness 300 seeds |
 
 The changes were moderate (no redesign of the protocol), so no second agent round was run.
+| 1–6 | agent code review | 1 oversized `create_table` panicked and poisoned the engine | `TransactionTooLarge` returned unchanged; unit test |
+| 1–6 | agent code review | 2 nothing committed after recovery (catalog version, `next_txn_id` mutants survived) | Commit after recovery in the crash harness and a unit test with fresh `TxnId`s; `debug_assert` on the recovered catalog version |
+| 1–6 | agent code review | 3 no commit from a snapshot older than DDL | Unit test |
+| 1–6 | agent code review | 4 GC key-index cleanup unobservable | `key_index_len` and assertion |
+| 1–6 | agent code review | 5 recovered version timestamps and recorded `TxnId`s unchecked | Crash harness compares `latest_versions` with `versions_at`; `TxnId` test above |
+| 1–6 | agent code review | 6 stress `read_at` results discarded | Recorded and compared with the model after replay |
+| 1–6 | agent code review | 7 vacuous "no commit after unknown" assertion | Every later commit must fail as poisoned |
+| 1–6 | agent code review | 8 validation silent on a reclaimed row | `debug_assert` that rewritten rows exist |
+| 1–6 | agent code review | 9 `create_table` took the store lock twice | One read guard |
+| 1–6 | agent code review | 10 GC panic under the write lock not mentioned; mutex-poison path untested | Recorded below; no cheap trigger exists once finding 1 is fixed |
 
 ## Retro
 

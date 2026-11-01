@@ -170,7 +170,7 @@ fn replay_op(model: &mut Model, txn: &mut ModelTxn, op: &Op, recorded: &OpResult
     }
 }
 
-fn verify(records: &[TxnRecord]) {
+fn verify(records: &[TxnRecord]) -> Model {
     // Engine-reported facts.
     let mut committed: Vec<(Timestamp, Timestamp)> = records
         .iter()
@@ -266,6 +266,7 @@ fn verify(records: &[TxnRecord]) {
         }
     }
     model.check_invariants();
+    model
 }
 
 #[test]
@@ -279,42 +280,52 @@ fn concurrent_transactions_match_the_model() {
         let engine = Engine::create(Arc::new(vfs), config()).unwrap();
         engine.create_table(items_table()).unwrap();
         let done = AtomicBool::new(false);
-        let records: Vec<TxnRecord> = std::thread::scope(|scope| {
-            let maintenance = scope.spawn(|| {
-                let mut n = 0u64;
-                while !done.load(Ordering::Acquire) {
-                    engine.gc();
-                    let visible = engine.visible_ts().get();
-                    if let Ok(view) = engine.read_at(Timestamp::new(visible.saturating_sub(2))) {
-                        let _ = view.scan(ITEMS).unwrap();
+        let (records, historical): (Vec<TxnRecord>, Vec<(Timestamp, Vec<_>)>) =
+            std::thread::scope(|scope| {
+                let maintenance = scope.spawn(|| {
+                    let mut seen = Vec::new();
+                    let mut n = 0u64;
+                    while !done.load(Ordering::Acquire) {
+                        engine.gc();
+                        let visible = engine.visible_ts().get();
+                        if let Ok(view) = engine.read_at(Timestamp::new(visible.saturating_sub(2)))
+                        {
+                            seen.push((view.snapshot().read_ts, view.scan(ITEMS).unwrap()));
+                        }
+                        n += 1;
+                        if n.is_multiple_of(50) {
+                            engine.checkpoint().unwrap();
+                        }
+                        std::thread::yield_now();
                     }
-                    n += 1;
-                    if n.is_multiple_of(50) {
-                        engine.checkpoint().unwrap();
-                    }
-                    std::thread::yield_now();
-                }
+                    seen
+                });
+                let workers: Vec<_> = (0..threads)
+                    .map(|t| {
+                        (
+                            t,
+                            scope.spawn({
+                                let e = &engine;
+                                move || worker(e, t, s, 25)
+                            }),
+                        )
+                    })
+                    .collect();
+                let records = workers
+                    .into_iter()
+                    .flat_map(|(_, h)| h.join().unwrap())
+                    .collect();
+                done.store(true, Ordering::Release);
+                (records, maintenance.join().unwrap())
             });
-            let workers: Vec<_> = (0..threads)
-                .map(|t| {
-                    (
-                        t,
-                        scope.spawn({
-                            let e = &engine;
-                            move || worker(e, t, s, 25)
-                        }),
-                    )
-                })
-                .collect();
-            let records = workers
-                .into_iter()
-                .flat_map(|(_, h)| h.join().unwrap())
-                .collect();
-            done.store(true, Ordering::Release);
-            maintenance.join().unwrap();
-            records
-        });
-        verify(&records);
+        let model = verify(&records);
+        for (ts, rows) in &historical {
+            assert_eq!(
+                rows,
+                &model.scan_at(ITEMS, *ts).unwrap(),
+                "concurrent read_at at {ts}"
+            );
+        }
         assert_eq!(engine.pin_count(), 0);
         conflicts += records
             .iter()
