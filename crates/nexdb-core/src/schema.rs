@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use crate::error::{Error, Result};
-use crate::ids::{ColumnId, TableId};
+use crate::ids::{ColumnId, ProjectionId, TableId};
 use crate::value::Value;
 
 /// Column data types (ADR 0010).
@@ -129,6 +129,46 @@ pub struct TableDefInput {
     pub columns: Vec<ColumnDef>,
     /// Primary key column.
     pub primary_key: ColumnId,
+}
+
+/// A column projection of a table (ADR 0007).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectionDef {
+    /// Projection identifier.
+    pub id: ProjectionId,
+    /// Name, unique among projections.
+    pub name: String,
+    /// Projected table.
+    pub table: TableId,
+    /// Projected columns, non-empty and distinct.
+    pub columns: Vec<ColumnId>,
+}
+
+impl ProjectionDef {
+    /// Checks the projection against its table.
+    pub fn validate(&self, table: &TableDef) -> Result<()> {
+        let invalid = |message: &str| {
+            Err(Error::InvalidSchema {
+                message: message.to_owned(),
+            })
+        };
+        if self.name.is_empty() {
+            return invalid("empty projection name");
+        }
+        if self.columns.is_empty() {
+            return invalid("projection has no columns");
+        }
+        let mut seen = BTreeSet::new();
+        for c in &self.columns {
+            if c.index() >= table.columns.len() {
+                return invalid("projection column out of range");
+            }
+            if !seen.insert(*c) {
+                return invalid("duplicate projection column");
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A row: values in table column order.
