@@ -15,7 +15,7 @@ mod stream;
 mod sync;
 mod txn;
 
-pub use executor::{Executor, Step, ThreadExecutor};
+pub use executor::{Executor, Step, TaskHandle, ThreadExecutor};
 pub use index::IndexStats;
 pub use projection::{Lifecycle, ProjectionStats};
 pub use registry::{SnapshotPin, SnapshotRegistry};
@@ -93,14 +93,15 @@ impl CommitSection {
 /// state and stop when the last handle is dropped.
 pub struct Engine {
     inner: std::sync::Arc<EngineInner>,
-    /// Owned here (not by the inner state) so it is stopped before the inner state is released.
-    executor: Option<std::sync::Arc<dyn Executor>>,
+    /// The maintenance task, owned here (not by the inner state) so it is stopped before the
+    /// inner state is released. Stopping it leaves the executor usable for other engines.
+    task: Option<TaskHandle>,
 }
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        if let Some(executor) = &self.executor {
-            executor.shutdown();
+        if let Some(task) = &mut self.task {
+            task.stop();
         }
     }
 }
@@ -121,16 +122,16 @@ impl std::fmt::Debug for Engine {
 impl Engine {
     fn start(mut inner: EngineInner) -> Self {
         let executor = inner.config.executor.take();
-        let engine = Self {
+        let mut engine = Self {
             inner: std::sync::Arc::new(inner),
-            executor: executor.clone(),
+            task: None,
         };
         if let Some(executor) = executor {
             let weak = std::sync::Arc::downgrade(&engine.inner);
-            executor.spawn(Box::new(move || match weak.upgrade() {
+            engine.task = Some(executor.spawn(Box::new(move || match weak.upgrade() {
                 Some(inner) => inner.maintain(),
                 None => Step::Done,
-            }));
+            })));
         }
         engine
     }
@@ -289,9 +290,27 @@ impl EngineInner {
     /// One maintenance step: advances every projection (Phase 4) and index (Phase 5). The only
     /// code that changes a projection's structure or sets index bits.
     pub fn maintain(&self) -> Step {
-        let Ok(_guard) = self.maintenance.try_lock() else {
-            return Step::Idle; // another caller is maintaining
+        let _guard = match self.maintenance.try_lock() {
+            Ok(guard) => guard,
+            // A panicked step leaves every state consistent under its own lock; keep going.
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return Step::Idle, // another caller
         };
+        self.maintain_round()
+    }
+
+    /// Like [`EngineInner::maintain`], but waits for a concurrent caller instead of returning
+    /// `Idle`, so `Idle` always means a genuine round without progress.
+    fn maintain_blocking(&self) -> Step {
+        let _guard = self
+            .maintenance
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.maintain_round()
+    }
+
+    /// One round over every representation; the caller holds the maintenance mutex.
+    fn maintain_round(&self) -> Step {
         let mut progress = false;
         for state in self.projection_states() {
             progress |= self.maintain_projection(&state);
@@ -347,8 +366,8 @@ impl EngineInner {
     }
 
     /// Waits until `ts` is covered by projection `p`. Returns `false` at once when `ts` is below
-    /// the coverage lower bound (permanent) or the engine is poisoned. Without an executor it runs
-    /// `maintain()` itself.
+    /// the coverage lower bound (permanent), above `visible_ts`, or the engine is poisoned.
+    /// Without an executor it runs maintenance itself, waiting for a concurrent caller.
     ///
     /// # Panics
     ///
@@ -396,8 +415,8 @@ impl EngineInner {
         let deadline = std::time::Instant::now() + timeout;
         let mut idle = 0;
         loop {
-            if self.poisoned() {
-                return false;
+            if self.poisoned() || ts > self.visible_ts() {
+                return false; // a future snapshot cannot be covered
             }
             let Some(coverage) = coverage() else {
                 return false;
@@ -414,7 +433,7 @@ impl EngineInner {
                 std::thread::yield_now();
                 continue;
             }
-            match self.maintain() {
+            match self.maintain_blocking() {
                 Step::Idle => {
                     idle += 1;
                     assert!(
@@ -746,5 +765,50 @@ impl EngineInner {
             .tables
             .get(&table)
             .map_or(0, |t| t.rows.values().map(Vec::len).sum())
+    }
+}
+
+#[cfg(all(test, not(loom)))]
+#[allow(clippy::unwrap_used, clippy::disallowed_methods)] // ADR 0011: a real thread holds the lock
+mod tests {
+    use super::*;
+    use nexdb_core::{ColumnDef, DataType, Row, Value};
+
+    /// Waiting while another caller holds the maintenance mutex must wait for it instead of
+    /// counting the busy mutex as idle maintenance (Phase 4 code review).
+    #[test]
+    fn waiting_during_a_concurrent_maintenance_round() {
+        let e = Engine::create(
+            std::sync::Arc::new(nexdb_log::SimVfs::new(1)),
+            EngineConfig::default(),
+        )
+        .unwrap();
+        e.create_table(TableDefInput {
+            name: "t".to_owned(),
+            columns: vec![ColumnDef {
+                name: "k".to_owned(),
+                data_type: DataType::Int64,
+                nullable: false,
+            }],
+            primary_key: ColumnId::ZERO,
+        })
+        .unwrap();
+        let (p, _) = e
+            .create_projection("p", TableId::ZERO, vec![ColumnId::ZERO])
+            .unwrap();
+        let mut tx = e.begin();
+        tx.insert(TableId::ZERO, Row::new(vec![Value::Int64(1)]))
+            .unwrap();
+        tx.commit().unwrap();
+        let held = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let _guard = e.maintenance.lock().unwrap();
+                held.wait();
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            });
+            held.wait();
+            assert!(e.wait_for_coverage(p, e.visible_ts(), std::time::Duration::from_secs(1)));
+        });
     }
 }

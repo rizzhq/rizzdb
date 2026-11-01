@@ -541,4 +541,39 @@ mod loom_tests {
             writer.join().unwrap();
         });
     }
+
+    /// A reader that observes `visible_ts = k` finds record `k` already queued on every
+    /// subscription (Phase 4: push inside the commit section, before publication).
+    #[test]
+    fn loom_published_commits_are_already_queued() {
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = Some(3);
+        builder.check(|| {
+            let store = Arc::new(RwLock::new(VersionStore::default()));
+            let visible = Arc::new(AtomicU64::new(1));
+            let sub = std::sync::Arc::new(crate::stream::Subscription::new(4));
+            let (s1, v1, sub1) = (store.clone(), visible.clone(), sub.clone());
+            let writer = loom::thread::spawn(move || {
+                let record = Record::Commit(CommitRecord {
+                    commit_ts: Timestamp::new(2),
+                    txn_id: TxnId::new(1),
+                    catalog_version: CatalogVersion::new(0),
+                    mutations: Vec::new(),
+                });
+                apply_and_publish(
+                    &s1,
+                    &v1,
+                    Timestamp::new(2),
+                    |_| (),
+                    || {
+                        sub1.push(std::sync::Arc::new(record));
+                    },
+                );
+            });
+            if visible.load(Ordering::Acquire) == 2 {
+                assert_eq!(sub.len(), 1, "record 2 is queued before visible_ts = 2");
+            }
+            writer.join().unwrap();
+        });
+    }
 }

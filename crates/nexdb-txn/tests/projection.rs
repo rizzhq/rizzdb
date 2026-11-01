@@ -364,10 +364,130 @@ fn projections_survive_recovery_as_definitions() {
     e.create_projection("p", T, vec![ColumnId::ZERO, ColumnId::new(2)])
         .unwrap();
     insert(&e, &[(1, Some(1.0)), (2, None)]);
+    e.checkpoint().unwrap(); // the projection DDL is recovered from the checkpoint
+    insert(&e, &[(3, Some(3.0))]);
     drop(e);
     let e = Engine::open(Arc::new(vfs.crash(1)), config).unwrap();
     assert_eq!(e.projection_lifecycle(P), Some(Lifecycle::Registered));
     assert!(e.wait_for_coverage(P, e.visible_ts(), WAIT));
     assert_same(&e, e.visible_ts(), None);
-    assert_eq!(e.begin().scan_projection(P, None).unwrap().len(), 2);
+    assert_eq!(e.begin().scan_projection(P, None).unwrap().len(), 3);
+}
+
+#[test]
+fn commits_to_other_tables_advance_coverage() {
+    let e = engine(1_000);
+    let mut other = table();
+    other.name = "u".to_owned();
+    let (u, _) = e.create_table(other).unwrap();
+    insert(&e, &[(1, Some(1.0))]);
+    let mut tx = e.begin();
+    tx.insert(u, row(1, "c", None)).unwrap();
+    let ts = tx.commit().unwrap().unwrap();
+    assert!(e.wait_for_coverage(P, ts, WAIT));
+    assert_eq!(e.projection_coverage(P).unwrap().upper, e.visible_ts());
+    assert_eq!(e.projection_lifecycle(P), Some(Lifecycle::Ready));
+}
+
+#[test]
+fn a_future_snapshot_is_not_covered() {
+    let e = engine(1_000);
+    insert(&e, &[(1, Some(1.0))]);
+    assert!(!e.wait_for_coverage(P, e.visible_ts().next(), WAIT));
+}
+
+/// One executor serves engines one after another (Phase 4 code review: dropping the first
+/// engine stopped the executor for good).
+#[test]
+fn an_executor_survives_reopening() {
+    let vfs = SimVfs::new(5);
+    let executor = nexdb_txn::ThreadExecutor::new();
+    let config = EngineConfig {
+        executor: Some(executor.clone()),
+        ..EngineConfig::default()
+    };
+    let e = Engine::create(Arc::new(vfs.clone()), config.clone()).unwrap();
+    e.create_table(table()).unwrap();
+    e.create_projection("p", T, vec![ColumnId::ZERO]).unwrap();
+    insert(&e, &[(1, Some(1.0))]);
+    assert!(e.wait_for_coverage(P, e.visible_ts(), Duration::from_secs(5)));
+    drop(e);
+    let e = Engine::open(Arc::new(vfs.crash(1)), config).unwrap();
+    assert!(
+        e.wait_for_coverage(P, e.visible_ts(), Duration::from_secs(5)),
+        "the reopened engine is maintained"
+    );
+    drop(e);
+    assert!(executor.panics().is_empty());
+}
+
+/// Phase 4, exit criterion 2 as a property: with one record per pump step, at every pinned
+/// snapshot the column path either answers exactly the row path or reports `NotCovered`, never
+/// a stale result.
+#[test]
+fn partial_pumps_are_never_stale() {
+    use rand::{Rng, SeedableRng};
+    let (mut answered, mut not_covered) = (0, 0);
+    for seed in 0..100 {
+        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed);
+        let config = EngineConfig {
+            stream_capacity: 6,
+            block_rows: 2,
+            pump_batch: 1,
+            ..EngineConfig::default()
+        };
+        let e = Engine::create(Arc::new(SimVfs::new(seed)), config).unwrap();
+        e.create_table(table()).unwrap();
+        e.create_projection("p", T, vec![ColumnId::ZERO, ColumnId::new(2)])
+            .unwrap();
+        let mut pins = Vec::new();
+        for _ in 0..60 {
+            match rng.random_range(0..8) {
+                0..=3 => {
+                    let id = rng.random_range(0..8);
+                    let v = Some(f64::from(rng.random_range(0..10)));
+                    let mut tx = e.begin();
+                    match tx.get_by_pk(T, &Value::Int64(id)).unwrap() {
+                        Some((rid, _)) if rng.random_bool(0.3) => tx.delete(T, rid).unwrap(),
+                        Some((rid, _)) => tx.update(T, rid, row(id, "c", v)).unwrap(),
+                        None => {
+                            tx.insert(T, row(id, "c", v)).unwrap();
+                        }
+                    }
+                    tx.commit().unwrap();
+                }
+                4 => pins.push(e.read_at(e.visible_ts()).unwrap()),
+                5 if !pins.is_empty() => {
+                    pins.swap_remove(rng.random_range(0..pins.len()));
+                }
+                6 => {
+                    e.gc();
+                }
+                _ => {
+                    e.maintain();
+                }
+            }
+            if rng.random_bool(0.2) {
+                e.compact(P);
+            }
+            let filter = range(Bound::Excluded(4.0), Bound::Unbounded);
+            for view in &pins {
+                for f in [None, Some(&filter)] {
+                    match view.scan_projection(P, f) {
+                        Ok(batch) => {
+                            assert_eq!(batch, view.scan_projected(P, f).unwrap());
+                            answered += 1;
+                        }
+                        Err(Error::NotCovered { .. }) => not_covered += 1,
+                        Err(e) => panic!("{e:?}"),
+                    }
+                }
+            }
+        }
+    }
+    eprintln!("answered {answered}, not covered {not_covered}");
+    assert!(
+        answered > 1_000 && not_covered > 1_000,
+        "{answered} / {not_covered}"
+    );
 }
