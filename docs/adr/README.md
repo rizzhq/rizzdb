@@ -32,6 +32,7 @@ never rewritten. To change a decision, write a new ADR and mark the old one as s
 | [0019](0019-lock-hold-invariant.md) | Lock-hold invariant | Proposed |
 | [0020](0020-stable-column-ids-and-schema-evolution.md) | Stable column identifiers and schema evolution | Proposed |
 | [0021](0021-columnar-query-results.md) | Columnar query results | Proposed |
+| [0022](0022-persisted-representations.md) | Persisted secondary representations | Proposed |
 
 ## Reviews
 
