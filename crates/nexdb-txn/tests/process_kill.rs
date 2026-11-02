@@ -1,0 +1,261 @@
+//! Process-kill test on a real directory (Phase 9 spec, exit criterion 5).
+//!
+//! The test re-executes its own binary as a child (`ROLE_VAR` selects the role). The child
+//! commits single-row upserts on `StdVfs` and records every acknowledged commit timestamp in a
+//! file outside the database directory; the parent kills it with `SIGKILL` at a random moment,
+//! reopens the database and checks it against a model replayed from the same seed. This checks
+//! real `fsync`, `rename` and directory semantics, not power loss (that is `SimVfs`'s job).
+
+#![cfg(unix)]
+// Helpers outside #[test] functions are not covered by allow-unwrap-in-tests.
+#![allow(clippy::unwrap_used)]
+// The harness keeps its acknowledgement files and the temporary directory outside the engine,
+// with std::fs (ADR 0011 constrains engine code).
+#![allow(clippy::disallowed_methods)]
+
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use nexdb_core::{
+    ColumnDef, ColumnId, DataType, Error, Row, TableDefInput, TableId, Timestamp, Value,
+};
+use nexdb_log::{DurableConfig, StdVfs};
+use nexdb_model::seed;
+use nexdb_txn::{Engine, EngineConfig};
+use rand::{Rng, SeedableRng};
+use rand_chacha::ChaCha8Rng;
+
+const TEST_NAME: &str = "process_kill_keeps_acknowledged_commits";
+const ROLE_VAR: &str = "NEXDB_PROCESS_KILL_CHILD";
+const ITERATIONS: usize = 20;
+const TIME_CAP: Duration = Duration::from_secs(30);
+const KEYS: u64 = 64;
+/// The child checkpoints after every this many commits.
+const CHECKPOINT_EVERY: u64 = 7;
+
+fn config() -> EngineConfig {
+    EngineConfig {
+        durable: DurableConfig {
+            // Small segments, so kills also land in rollovers.
+            segment_size: 1024,
+            phase_probe: None,
+        },
+        ..EngineConfig::default()
+    }
+}
+
+fn kv() -> TableDefInput {
+    TableDefInput {
+        name: "kv".to_owned(),
+        columns: vec![
+            ColumnDef {
+                name: "k".to_owned(),
+                data_type: DataType::Int64,
+                nullable: false,
+            },
+            ColumnDef {
+                name: "v".to_owned(),
+                data_type: DataType::Int64,
+                nullable: false,
+            },
+        ],
+        primary_key: ColumnId::ZERO,
+    }
+}
+
+/// The key the commit at `ts` writes; it sets the key's value to `ts`.
+fn key_at(seed: u64, ts: u64) -> i64 {
+    // splitmix64
+    let mut z = (seed ^ ts).wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    ((z ^ (z >> 31)) % KEYS) as i64
+}
+
+/// The model: key -> value after every commit up to `visible`. Timestamp 1 is `create_table`.
+fn model(seed: u64, visible: u64) -> BTreeMap<i64, i64> {
+    (2..=visible)
+        .map(|ts| (key_at(seed, ts), ts as i64))
+        .collect()
+}
+
+fn contents(engine: &Engine, t: TableId) -> BTreeMap<i64, i64> {
+    engine
+        .begin()
+        .scan(t)
+        .unwrap()
+        .into_iter()
+        .map(|(_, row)| match row.values() {
+            [Value::Int64(k), Value::Int64(v)] => (*k, *v),
+            other => panic!("unexpected row {other:?}"),
+        })
+        .collect()
+}
+
+/// Complete 8-byte timestamps in `path`; a partial last entry is ignored.
+fn timestamps(path: &Path) -> Vec<u64> {
+    fs::read(path)
+        .unwrap_or_default()
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| u64::from_le_bytes(*c))
+        .collect()
+}
+
+fn append_ts(file: &mut File, ts: u64) {
+    file.write_all(&ts.to_le_bytes()).unwrap();
+}
+
+/// The child: opens (or creates) the database and commits until it is killed. Before each
+/// commit it records the timestamp in `started`; after `commit()` returns it records it in
+/// `acked`. No sync is needed: `SIGKILL` keeps the page cache.
+fn child(root: &Path, seed: u64) -> ! {
+    let vfs = Arc::new(StdVfs::new(root.join("db")).unwrap());
+    let engine = match Engine::open(vfs.clone(), config()) {
+        Ok(engine) => engine,
+        Err(Error::NotADatabase) => Engine::create(vfs, config()).unwrap(),
+        Err(e) => panic!("open: {e:?}"),
+    };
+    let t = match engine.begin().table("kv") {
+        Ok(t) => t,
+        Err(_) => engine.create_table(kv()).unwrap().0,
+    };
+    let open = |name: &str| {
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(root.join(name))
+            .unwrap()
+    };
+    let (mut started, mut acked) = (open("started"), open("acked"));
+    loop {
+        let ts = engine.visible_ts().get() + 1;
+        let key = Value::Int64(key_at(seed, ts));
+        let row = Row::new(vec![key.clone(), Value::Int64(ts as i64)]);
+        let mut tx = engine.begin();
+        match tx.get_by_pk(t, &key).unwrap() {
+            Some((rid, _)) => tx.update(t, rid, row).unwrap(),
+            None => drop(tx.insert(t, row).unwrap()),
+        }
+        append_ts(&mut started, ts);
+        assert_eq!(
+            tx.commit().unwrap(),
+            Some(Timestamp::new(ts)),
+            "dense commits"
+        );
+        append_ts(&mut acked, ts);
+        if ts % CHECKPOINT_EVERY == 0 {
+            engine.checkpoint().unwrap();
+        }
+    }
+}
+
+struct TempDir(PathBuf);
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn process_kill_keeps_acknowledged_commits() {
+    if let Ok(raw) = std::env::var(ROLE_VAR) {
+        let (seed, root) = raw.split_once(':').unwrap();
+        child(Path::new(root), seed.parse().unwrap());
+    }
+    let seed = seed::history_seeds(1)[0];
+    eprintln!("seed={seed} reproduce: NEXDB_SEED={seed} cargo nextest run {TEST_NAME}");
+    let mut rng = ChaCha8Rng::seed_from_u64(seed);
+    let root = TempDir(
+        std::env::temp_dir().join(format!("nexdb-process-kill-{}-{seed}", std::process::id())),
+    );
+    let _ = fs::remove_dir_all(&root.0);
+    fs::create_dir_all(&root.0).unwrap();
+    let start = Instant::now();
+    let mut visible = 0;
+    let mut done = 0;
+    for iteration in 0..ITERATIONS {
+        if start.elapsed() > TIME_CAP {
+            eprintln!("time cap reached after {done} iterations");
+            break;
+        }
+        for name in ["started", "acked"] {
+            let _ = fs::remove_file(root.0.join(name));
+        }
+        let stderr = File::create(root.0.join("child.stderr")).unwrap();
+        let mut proc = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST_NAME, "--nocapture"])
+            .env(ROLE_VAR, format!("{seed}:{}", root.0.display()))
+            .stdout(Stdio::null())
+            .stderr(stderr)
+            .spawn()
+            .unwrap();
+        let child_log = || fs::read_to_string(root.0.join("child.stderr")).unwrap_or_default();
+        // Readiness: the first acknowledgement of this run.
+        let ready = Instant::now();
+        while timestamps(&root.0.join("acked")).is_empty() {
+            if let Some(status) = proc.try_wait().unwrap() {
+                panic!("child exited early ({status}):\n{}", child_log());
+            }
+            assert!(
+                ready.elapsed() < Duration::from_secs(20),
+                "child not ready:\n{}",
+                child_log()
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let delay = Duration::from_micros(rng.random_range(0..150_000));
+        std::thread::sleep(delay);
+        if let Some(status) = proc.try_wait().unwrap() {
+            panic!("child exited before the kill ({status}):\n{}", child_log());
+        }
+        proc.kill().unwrap(); // SIGKILL
+        proc.wait().unwrap();
+
+        let acked = timestamps(&root.0.join("acked"));
+        let started = timestamps(&root.0.join("started"));
+        let vfs = Arc::new(StdVfs::new(root.0.join("db")).unwrap());
+        let engine = Engine::open(vfs, config()).unwrap();
+        let recovered = engine.visible_ts().get();
+        eprintln!(
+            "iteration {iteration}: delay {delay:?}, acknowledged up to {:?}, visible_ts {recovered}",
+            acked.last()
+        );
+        assert!(
+            recovered >= visible,
+            "recovered {recovered} < previous {visible}"
+        );
+        assert!(
+            acked.iter().all(|ts| *ts <= recovered),
+            "acknowledged {:?} lost: visible_ts {recovered}",
+            acked.last()
+        );
+        let limit = started
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(visible)
+            .max(visible);
+        assert!(
+            recovered <= limit,
+            "visible_ts {recovered} beyond the last started commit {limit}"
+        );
+        let t = engine.begin().table("kv").unwrap();
+        assert_eq!(
+            contents(&engine, t),
+            model(seed, recovered),
+            "state at {recovered}"
+        );
+        visible = recovered;
+        done += 1;
+    }
+    assert!(done >= 5, "only {done} iterations within {TIME_CAP:?}");
+    eprintln!("{done} iterations in {:?}", start.elapsed());
+}
