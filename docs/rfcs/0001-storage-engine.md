@@ -1,6 +1,6 @@
 # RFC 0001 — Storage engine
 
-- **Status:** Draft, revision 4 (2026-11-02; agent review rounds 1 and 2 resolved, see section 12; all open questions decided with the user, section 9)
+- **Status:** Accepted (2026-11-02; revision 4; agent review rounds 1 and 2 resolved, section 12; all open questions decided with the user, section 9). Decisions recorded as ADR 0013–0021.
 - **Authors:** agent draft, for review with the user
 - **Inputs:** P0 ([prototype plan](../prototype-plan.md)), ADRs 0001–0012,
   [Phase 7 results](../experiments/phase-7-results.md) and
