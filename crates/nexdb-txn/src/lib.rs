@@ -1,13 +1,16 @@
-//! Transactions for NexDB (ADR 0003, 0005, 0006): the multi-version row store, the serialized
-//! commit section on top of the durable layer, snapshot pins and version GC.
+//! Transactions for NexDB (ADR 0003, 0005, 0006, 0013): the per-table authorities behind the
+//! [`Authority`] trait, the serialized commit section on top of the durable layer, snapshot
+//! pins and version GC.
 //!
-//! Locks (Phase 2 spec, "Locks"): `commit` → `store`; the registry lock is a leaf. Every public
-//! operation takes the store lock at most once, except index queries (Phase 5 spec, "Locks"),
-//! which take it twice with the index lock in between; the pin keeps `read_ts` readable.
+//! Locks (Phase 2 spec, "Locks"; Phase 8 spec, "Catalog and tables"): commit mutex → store
+//! lock → authority lock; the registry lock is a leaf. An authority lock is never held
+//! together with a projection or index lock; the pin keeps `read_ts` readable.
 
+pub mod authority;
 mod executor;
 mod index;
 mod projection;
+mod reference;
 pub mod registry;
 pub mod repr;
 mod store;
@@ -15,6 +18,7 @@ mod stream;
 mod sync;
 mod txn;
 
+pub use authority::Authority;
 pub use executor::{Executor, Step, TaskHandle, ThreadExecutor};
 pub use index::IndexStats;
 pub use projection::{Lifecycle, ProjectionStats};
@@ -30,7 +34,8 @@ use nexdb_core::{
 };
 use nexdb_log::{CatalogChange, CatalogRecord, Durable, DurableConfig, Record, Vfs};
 
-use crate::store::{CatalogEntry, IndexEntry, ProjectionEntry, VersionStore, apply_and_publish};
+use crate::reference::RefAuthority;
+use crate::store::{CatalogEntry, IndexEntry, ProjectionEntry, Store, apply_ddl_and_publish};
 use crate::sync::{Arc, AtomicBool, AtomicU64, Ordering, RwLock, read, write};
 
 /// Engine configuration.
@@ -168,7 +173,9 @@ pub struct EngineInner {
     pub(crate) commit: std::sync::Mutex<CommitSection>,
     pub(crate) poisoned: AtomicBool,
     pub(crate) visible_ts: AtomicU64,
-    pub(crate) store: RwLock<VersionStore>,
+    /// The catalog and every table's authority (Phase 8: a catalog lock, not held across row
+    /// work).
+    pub(crate) store: RwLock<Store>,
     registry: Arc<SnapshotRegistry>,
     next_txn_id: AtomicU64,
 }
@@ -184,7 +191,7 @@ impl std::fmt::Debug for EngineInner {
 impl EngineInner {
     fn from_durable(durable: Durable, config: EngineConfig) -> Self {
         let state = durable.state();
-        let mut store = VersionStore::default();
+        let mut store = Store::default();
         // Catalog versions follow DDL order: sort all DDL timestamps (distinct, checked by the
         // durable layer).
         let mut ddl: Vec<Timestamp> = state.tables.values().map(|t| t.created_at).collect();
@@ -195,14 +202,14 @@ impl EngineInner {
             CatalogVersion::new(ddl.binary_search(&ts).expect("DDL timestamp") as u64 + 1)
         };
         for (def, created_at) in state.indexes.values() {
-            store.add_index(IndexEntry {
+            store.catalog.add_index(IndexEntry {
                 commit_ts: *created_at,
                 version: version_of(*created_at),
                 def: def.clone(),
             });
         }
         for (def, created_at) in state.projections.values() {
-            store.add_projection(ProjectionEntry {
+            store.catalog.add_projection(ProjectionEntry {
                 commit_ts: *created_at,
                 version: version_of(*created_at),
                 def: def.clone(),
@@ -210,17 +217,21 @@ impl EngineInner {
         }
         for table in state.tables.values() {
             let version = version_of(table.created_at);
+            let authority =
+                Self::new_authority(&config, &table.def, table.created_at, table.next_sequence);
+            for (id, (ts, row)) in &table.rows {
+                authority.restore(*id, *ts, row.clone());
+            }
+            // Only the latest versions exist after recovery (ADR 0006).
+            authority.finish_recovery(state.visible_ts);
             store.add_table(
                 CatalogEntry {
                     commit_ts: table.created_at,
                     version,
                     def: table.def.clone(),
                 },
-                table.next_sequence,
+                authority,
             );
-            for (id, (ts, row)) in &table.rows {
-                store.restore_row(table.def.id, *id, *ts, row.clone());
-            }
         }
         let visible = state.visible_ts.get();
         debug_assert_eq!(
@@ -228,9 +239,6 @@ impl EngineInner {
             CatalogVersion::new(ddl.len() as u64),
             "P0 catalog versions count DDL records"
         );
-        // Only the latest versions exist after recovery (ADR 0006).
-        store.lower = state.visible_ts;
-        store.applied_through = state.visible_ts;
         let next_txn = state.next_txn_id.get();
         let mut projections = std::collections::BTreeMap::new();
         for (def, _) in state.projections.values() {
@@ -270,6 +278,16 @@ impl EngineInner {
             registry: SnapshotRegistry::new(),
             next_txn_id: AtomicU64::new(next_txn),
         }
+    }
+
+    /// Constructs the authority of a table (the only place that names an authority type).
+    fn new_authority(
+        _config: &EngineConfig,
+        def: &TableDef,
+        created_at: Timestamp,
+        next_sequence: u64,
+    ) -> std::sync::Arc<dyn Authority> {
+        std::sync::Arc::new(RefAuthority::new(def.clone(), created_at, next_sequence))
     }
 
     /// Subscribes to the commit stream at the current snapshot: returns `Tb = visible_ts`, a pin
@@ -480,9 +498,9 @@ impl EngineInner {
         self.registry.horizon(&self.visible_ts)
     }
 
-    /// The row store's coverage for a table.
+    /// The coverage of a table's authority.
     pub fn coverage(&self, table: TableId) -> Option<nexdb_core::SnapshotInterval> {
-        Representation::coverage(&*read(&self.store), table)
+        Some(self.authority(table)?.coverage())
     }
 
     /// Number of live commit-stream subscriptions (tests: cancelled ones are dropped on the next
@@ -507,7 +525,7 @@ impl EngineInner {
         // One store read for the id, version and name check (the commit lock keeps them stable).
         let (def, version) = {
             let store = read(&self.store);
-            let id = TableId::new(u32::try_from(store.tables.len()).map_err(|_| {
+            let id = TableId::new(u32::try_from(store.catalog.tables.len()).map_err(|_| {
                 Error::InvalidSchema {
                     message: "too many tables".to_owned(),
                 }
@@ -519,10 +537,10 @@ impl EngineInner {
                 primary_key: input.primary_key,
             };
             def.validate()?;
-            if store.catalog.iter().any(|e| e.def.name == def.name) {
+            if store.catalog.tables.iter().any(|e| e.def.name == def.name) {
                 return Err(Error::TableExists { name: def.name });
             }
-            (def, store.latest_catalog_version().next())
+            (def, store.catalog.latest_catalog_version().next())
         };
         let id = def.id;
         let commit_ts = section.durable.state().visible_ts.next();
@@ -545,7 +563,8 @@ impl EngineInner {
             catalog_version: version,
             change: CatalogChange::CreateTable(def.clone()),
         });
-        apply_and_publish(
+        let authority = Self::new_authority(&self.config, &def, commit_ts, 0);
+        apply_ddl_and_publish(
             &self.store,
             &self.visible_ts,
             commit_ts,
@@ -556,7 +575,7 @@ impl EngineInner {
                         version,
                         def,
                     },
-                    0,
+                    authority,
                 );
             },
             || section.publish(&published),
@@ -579,13 +598,13 @@ impl EngineInner {
         }
         let (def, version) = {
             let store = read(&self.store);
-            let latest = store.latest_catalog_version();
-            let table_def = store.table_def(latest, table)?;
-            let id = ProjectionId::new(u32::try_from(store.projections.len()).map_err(|_| {
-                Error::InvalidSchema {
+            let latest = store.catalog.latest_catalog_version();
+            let table_def = store.catalog.table_def(latest, table)?;
+            let id = ProjectionId::new(u32::try_from(store.catalog.projections.len()).map_err(
+                |_| Error::InvalidSchema {
                     message: "too many projections".to_owned(),
-                }
-            })?);
+                },
+            )?);
             let def = ProjectionDef {
                 id,
                 name: name.to_owned(),
@@ -593,7 +612,12 @@ impl EngineInner {
                 columns,
             };
             def.validate(table_def)?;
-            if store.projections.iter().any(|e| e.def.name == def.name) {
+            if store
+                .catalog
+                .projections
+                .iter()
+                .any(|e| e.def.name == def.name)
+            {
                 return Err(Error::TableExists { name: def.name });
             }
             (def, latest.next())
@@ -619,6 +643,7 @@ impl EngineInner {
         let state = projection::ProjectionState::new(
             def.clone(),
             &read(&self.store)
+                .catalog
                 .table_def(version, def.table)
                 .cloned()
                 .expect("validated table"),
@@ -628,12 +653,12 @@ impl EngineInner {
             catalog_version: version,
             change: CatalogChange::CreateProjection(def.clone()),
         });
-        apply_and_publish(
+        apply_ddl_and_publish(
             &self.store,
             &self.visible_ts,
             commit_ts,
             |store| {
-                store.add_projection(ProjectionEntry {
+                store.catalog.add_projection(ProjectionEntry {
                     commit_ts,
                     version,
                     def,
@@ -663,9 +688,9 @@ impl EngineInner {
         }
         let (def, version) = {
             let store = read(&self.store);
-            let latest = store.latest_catalog_version();
-            let table_def = store.table_def(latest, table)?;
-            let id = IndexId::new(u32::try_from(store.indexes.len()).map_err(|_| {
+            let latest = store.catalog.latest_catalog_version();
+            let table_def = store.catalog.table_def(latest, table)?;
+            let id = IndexId::new(u32::try_from(store.catalog.indexes.len()).map_err(|_| {
                 Error::InvalidSchema {
                     message: "too many indexes".to_owned(),
                 }
@@ -677,7 +702,7 @@ impl EngineInner {
                 column,
             };
             def.validate(table_def)?;
-            if store.indexes.iter().any(|e| e.def.name == def.name) {
+            if store.catalog.indexes.iter().any(|e| e.def.name == def.name) {
                 return Err(Error::TableExists { name: def.name });
             }
             (def, latest.next())
@@ -699,12 +724,12 @@ impl EngineInner {
         }
         let id = def.id;
         let state = index::IndexState::new(def.clone());
-        apply_and_publish(
+        apply_ddl_and_publish(
             &self.store,
             &self.visible_ts,
             commit_ts,
             |store| {
-                store.add_index(IndexEntry {
+                store.catalog.add_index(IndexEntry {
                     commit_ts,
                     version,
                     def,
@@ -722,7 +747,15 @@ impl EngineInner {
     /// Reclaims versions below the GC horizon.
     pub fn gc(&self) -> GcStats {
         let horizon = self.registry.horizon(&self.visible_ts);
-        let stats = write(&self.store).gc(horizon);
+        let mut stats = GcStats {
+            horizon,
+            ..GcStats::default()
+        };
+        for authority in self.authorities() {
+            let s = authority.prune(horizon);
+            stats.versions_removed += s.versions_removed;
+            stats.rows_removed += s.rows_removed;
+        }
         self.prune_projections(horizon);
         self.prune_indexes(horizon);
         stats
@@ -741,10 +774,7 @@ impl EngineInner {
 
     /// Number of keys in a table's key index (tests and measurements).
     pub fn key_index_len(&self, table: TableId) -> usize {
-        read(&self.store)
-            .tables
-            .get(&table)
-            .map_or(0, |t| t.keys.len())
+        self.authority(table).map_or(0, |a| a.key_count())
     }
 
     /// The latest committed version of every live row with its commit timestamp.
@@ -752,25 +782,22 @@ impl EngineInner {
         &self,
         table: TableId,
     ) -> Vec<(nexdb_core::RowId, Timestamp, nexdb_core::Row)> {
-        let store = read(&self.store);
-        let at = store.applied_through;
-        store.tables.get(&table).map_or_else(Vec::new, |t| {
-            t.rows
-                .iter()
-                .filter_map(|(id, chain)| {
-                    let v = chain.iter().rev().find(|v| v.commit_ts <= at)?;
-                    v.row.clone().map(|row| (*id, v.commit_ts, row))
-                })
-                .collect()
-        })
+        self.authority(table).map_or_else(Vec::new, |a| a.latest())
     }
 
     /// Number of versions held for a table (tests and measurements).
     pub fn version_count(&self, table: TableId) -> usize {
-        read(&self.store)
-            .tables
-            .get(&table)
-            .map_or(0, |t| t.rows.values().map(Vec::len).sum())
+        self.authority(table).map_or(0, |a| a.version_count())
+    }
+
+    /// A table's authority, if the table exists (store lock released on return).
+    pub(crate) fn authority(&self, table: TableId) -> Option<std::sync::Arc<dyn Authority>> {
+        read(&self.store).tables.get(&table).cloned()
+    }
+
+    /// Every table's authority (store lock released on return).
+    pub(crate) fn authorities(&self) -> Vec<std::sync::Arc<dyn Authority>> {
+        read(&self.store).tables.values().cloned().collect()
     }
 }
 

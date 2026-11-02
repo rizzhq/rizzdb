@@ -11,8 +11,8 @@ use nexdb_log::{MutationOp, Record};
 use roaring::RoaringTreemap;
 
 use crate::EngineInner;
+use crate::authority::Authority;
 use crate::projection::Lifecycle;
-use crate::store::VersionStore;
 use crate::stream::Subscription;
 use crate::sync::{Arc, Ordering, RwLock, read, write};
 
@@ -82,8 +82,8 @@ pub struct IndexStats {
 
 /// Prune step 1: per row, the values among its retained versions at `horizon`, its latest
 /// value, and whether its only retained version is the one visible at `horizon` (`settled`,
-/// Phase 7c spec "Dirty set"), computed under the store read lock at
-/// `applied = applied_through`.
+/// Phase 7c spec "Dirty set"), captured under one authority lock hold at
+/// `applied = applied_through` (Phase 8: `Authority::retained_at`).
 pub(crate) struct KeepSets {
     epoch: u64,
     horizon: Timestamp,
@@ -92,11 +92,17 @@ pub(crate) struct KeepSets {
 }
 
 impl KeepSets {
-    pub fn compute(store: &VersionStore, def: &IndexDef, horizon: Timestamp, epoch: u64) -> Self {
+    pub fn compute(
+        authority: &dyn Authority,
+        def: &IndexDef,
+        horizon: Timestamp,
+        epoch: u64,
+    ) -> Self {
         let column = def.column.index();
-        let value = |r: &&nexdb_core::Row| r.values()[column].clone();
-        let rows = store
-            .retained_at(def.table, horizon)
+        let value = |r: &nexdb_core::Row| r.values()[column].clone();
+        let (applied, retained) = authority.retained_at(horizon);
+        let rows = retained
+            .into_iter()
             .map(|(id, versions)| {
                 let latest = versions.last().and_then(|(_, r)| r.as_ref()).map(value);
                 let values = versions
@@ -111,7 +117,7 @@ impl KeepSets {
         Self {
             epoch,
             horizon,
-            applied: store.applied_through,
+            applied,
             rows,
         }
     }
@@ -341,7 +347,8 @@ impl EngineInner {
             };
             let column = def.column.index();
             let mut bitmaps = Bitmaps::new();
-            for (id, row) in read(&self.store).committed_at(def.table, tb) {
+            let authority = self.authority(def.table).expect("indexed table exists");
+            for (id, row) in authority.scan(tb) {
                 debug_assert_eq!(id.partition_id, PartitionId::ZERO);
                 bitmaps
                     .entry(row.values()[column].clone())
@@ -375,7 +382,8 @@ impl EngineInner {
                 }
                 (s.def.clone(), s.epoch)
             };
-            let keep = KeepSets::compute(&read(&self.store), &def, horizon, epoch);
+            let authority = self.authority(def.table).expect("indexed table exists");
+            let keep = KeepSets::compute(&*authority, &def, horizon, epoch);
             write(&state).apply_prune(&keep, &self.index_stats);
         }
     }
@@ -444,7 +452,7 @@ mod tests {
         let Ok(captured) = read(&state).capture(ts) else {
             return false;
         };
-        let committed = read(&e.store).committed_at(T, ts);
+        let committed: BTreeMap<_, _> = e.authority(T).unwrap().scan(ts).into_iter().collect();
         for (id, row) in &committed {
             let value = &row.values()[1];
             assert!(
@@ -630,7 +638,8 @@ mod tests {
 #[allow(clippy::unwrap_used)]
 mod loom_tests {
     use super::*;
-    use crate::store::{CatalogEntry, apply_and_publish};
+    use crate::reference::RefAuthority;
+    use crate::store::{CatalogEntry, Store, apply_and_publish};
     use crate::sync::AtomicU64;
     use nexdb_core::{
         CatalogVersion, ColumnDef, ColumnId, DataType, PartitionId, Row, RowId, TableDef, TableId,
@@ -654,7 +663,7 @@ mod loom_tests {
     }
 
     /// Store with row 0 = "a" at ts 2; an index built at 2 with its subscription.
-    fn setup() -> (VersionStore, IndexState, std::sync::Arc<Subscription>) {
+    fn setup() -> (Store, IndexState, std::sync::Arc<Subscription>) {
         let table = TableDef {
             id: T,
             name: "t".to_owned(),
@@ -672,14 +681,15 @@ mod loom_tests {
             ],
             primary_key: ColumnId::ZERO,
         };
-        let mut store = VersionStore::default();
+        let mut store = Store::default();
+        let authority = std::sync::Arc::new(RefAuthority::new(table.clone(), Timestamp::new(1), 0));
         store.add_table(
             CatalogEntry {
                 commit_ts: Timestamp::new(1),
                 version: CatalogVersion::new(1),
                 def: table,
             },
-            0,
+            authority,
         );
         store.apply_commit(&commit(2, "a"));
         let def = IndexDef {
@@ -741,7 +751,8 @@ mod loom_tests {
                 let s = read(&state);
                 (s.def.clone(), s.epoch)
             };
-            let keep = KeepSets::compute(&read(&store), &def, Timestamp::new(horizon), epoch);
+            let authority = read(&store).authority(T).clone();
+            let keep = KeepSets::compute(&*authority, &def, Timestamp::new(horizon), epoch);
             write(&state).apply_prune(&keep, &stats);
             writer.join().unwrap();
             pumper.join().unwrap();

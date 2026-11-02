@@ -1,15 +1,17 @@
-//! The multi-version row store with its key index and catalog history (Phase 2 spec,
-//! "Version store", "Catalog history").
+//! The catalog history and the per-table authorities (Phase 2 spec, "Catalog history";
+//! Phase 8 spec, "Catalog and tables").
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use nexdb_core::{
-    CatalogVersion, Error, IndexDef, IndexId, KeyRange, ProjectionDef, ProjectionId, Result, Row,
-    RowId, SnapshotInterval, TableDef, TableId, Timestamp, Value,
+    CatalogVersion, Error, IndexDef, IndexId, ProjectionDef, ProjectionId, Result, TableDef,
+    TableId, Timestamp,
 };
-use nexdb_log::{CatalogChange, CommitRecord, MutationOp, Record};
+use nexdb_log::{CommitRecord, RowMutation};
 
-use crate::sync::{AtomicU64, Ordering, RwLock, write};
+use crate::authority::Authority;
+use crate::sync::{AtomicU64, Ordering, RwLock, read, write};
 
 /// One DDL step.
 #[derive(Clone, Debug)]
@@ -35,23 +37,6 @@ pub(crate) struct IndexEntry {
     pub def: IndexDef,
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct Version {
-    pub commit_ts: Timestamp,
-    /// `None` is a tombstone.
-    pub row: Option<Row>,
-}
-
-#[derive(Debug)]
-pub(crate) struct TableVersions {
-    /// Next `RowId` sequence; `fetch_add` under a read lock.
-    pub next_sequence: AtomicU64,
-    /// Version chains, strictly ascending `commit_ts`.
-    pub rows: BTreeMap<RowId, Vec<Version>>,
-    /// Every row that ever held a key and is not reclaimed yet.
-    pub keys: BTreeMap<Value, BTreeSet<RowId>>,
-}
-
 /// Results of one GC pass.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GcStats {
@@ -63,32 +48,33 @@ pub struct GcStats {
     pub rows_removed: usize,
 }
 
-/// Version chains, key index and catalog history.
+/// The catalog history: every DDL step with its commit timestamp and catalog version
+/// (Phase 2 spec, "Catalog history"), unchanged from P0.
 #[derive(Debug, Default)]
-pub(crate) struct VersionStore {
+pub(crate) struct Catalog {
     /// Table DDL, ascending catalog version (versions are shared with `projections` and
     /// `indexes`).
-    pub catalog: Vec<CatalogEntry>,
+    pub tables: Vec<CatalogEntry>,
     /// Projection DDL, ascending catalog version.
     pub projections: Vec<ProjectionEntry>,
     /// Index DDL, ascending catalog version.
     pub indexes: Vec<IndexEntry>,
-    /// Coverage lower bound: the highest horizon GC applied (or `visible_ts` after recovery).
-    pub lower: Timestamp,
-    /// Coverage upper bound: the last applied commit.
-    pub applied_through: Timestamp,
-    pub tables: BTreeMap<TableId, TableVersions>,
 }
 
-/// The visible version of a chain at `ts`, `None` if absent or a tombstone.
-fn visible_in(chain: &[Version], ts: Timestamp) -> Option<&Row> {
-    chain.iter().rev().find(|v| v.commit_ts <= ts)?.row.as_ref()
+/// The catalog and every table's authority, behind the engine's store lock (Phase 8 spec,
+/// "Catalog and tables"). Readers hold the lock only to resolve the catalog and clone an
+/// authority; authorities synchronize internally. Lock order: commit mutex, store lock,
+/// authority lock.
+#[derive(Default)]
+pub(crate) struct Store {
+    pub catalog: Catalog,
+    pub tables: BTreeMap<TableId, Arc<dyn Authority>>,
 }
 
-impl VersionStore {
+impl Catalog {
     pub fn catalog_version_at(&self, ts: Timestamp) -> CatalogVersion {
         let tables = self
-            .catalog
+            .tables
             .iter()
             .take_while(|e| e.commit_ts <= ts)
             .map(|e| e.version);
@@ -110,7 +96,7 @@ impl VersionStore {
     }
 
     pub fn latest_catalog_version(&self) -> CatalogVersion {
-        let t = self.catalog.last().map(|e| e.version);
+        let t = self.tables.last().map(|e| e.version);
         let p = self.projections.last().map(|e| e.version);
         let i = self.indexes.last().map(|e| e.version);
         t.max(p).max(i).unwrap_or(CatalogVersion::ZERO)
@@ -135,7 +121,6 @@ impl VersionStore {
 
     /// Adds an index definition created at `commit_ts`.
     pub fn add_index(&mut self, entry: IndexEntry) {
-        self.applied_through = self.applied_through.max(entry.commit_ts);
         self.indexes.push(entry);
     }
 
@@ -162,12 +147,11 @@ impl VersionStore {
 
     /// Adds a projection definition created at `commit_ts`.
     pub fn add_projection(&mut self, entry: ProjectionEntry) {
-        self.applied_through = self.applied_through.max(entry.commit_ts);
         self.projections.push(entry);
     }
 
     pub fn table_def(&self, version: CatalogVersion, table: TableId) -> Result<&TableDef> {
-        self.catalog
+        self.tables
             .iter()
             .take_while(|e| e.version <= version)
             .map(|e| &e.def)
@@ -176,7 +160,7 @@ impl VersionStore {
     }
 
     pub fn table_by_name(&self, version: CatalogVersion, name: &str) -> Result<TableId> {
-        self.catalog
+        self.tables
             .iter()
             .take_while(|e| e.version <= version)
             .find(|e| e.def.name == name)
@@ -186,274 +170,109 @@ impl VersionStore {
             })
     }
 
-    pub fn table(&self, table: TableId) -> &TableVersions {
-        &self.tables[&table]
-    }
-
-    /// Asserts (debug builds) that a read at `ts` is inside coverage (Phase 3 contract).
-    fn check_covered(&self, table: TableId, ts: Timestamp) {
-        if cfg!(debug_assertions) {
-            let coverage = crate::repr::Representation::coverage(self, table);
-            assert!(
-                coverage.is_some_and(|c| c.contains(ts)),
-                "read of table {table} at {ts} outside coverage {coverage:?}"
+    /// Adds a table definition created at `entry.commit_ts`.
+    ///
+    /// `ColumnId` is an index into an append-only slot list (ADR 0020): a later definition of
+    /// the same table only appends slots, never removes or reorders one (asserted in debug
+    /// builds).
+    pub fn add_table(&mut self, entry: CatalogEntry) {
+        if let Some(previous) = self.tables.iter().rev().find(|e| e.def.id == entry.def.id) {
+            debug_assert!(
+                columns_extend(&previous.def, &entry.def),
+                "table {}: a catalog append removed or reordered a column slot",
+                entry.def.id
             );
         }
+        self.tables.push(entry);
     }
+}
 
-    /// Committed live rows at `ts`.
-    pub fn committed_at(&self, table: TableId, ts: Timestamp) -> BTreeMap<RowId, Row> {
-        self.check_covered(table, ts);
-        self.table(table)
-            .rows
+/// Whether `next` keeps every column slot of `previous` in place (same type and nullability;
+/// names may change) and the same primary key (ADR 0020).
+pub(crate) fn columns_extend(previous: &TableDef, next: &TableDef) -> bool {
+    next.columns.len() >= previous.columns.len()
+        && previous
+            .columns
             .iter()
-            .filter_map(|(id, chain)| visible_in(chain, ts).map(|r| (*id, r.clone())))
-            .collect()
+            .zip(&next.columns)
+            .all(|(a, b)| a.data_type == b.data_type && a.nullable == b.nullable)
+        && previous.primary_key == next.primary_key
+}
+
+impl Store {
+    /// The authority of a table that exists in the catalog.
+    ///
+    /// # Panics
+    ///
+    /// If the table has no authority (callers resolve it in the catalog first).
+    pub fn authority(&self, table: TableId) -> &Arc<dyn Authority> {
+        self.tables
+            .get(&table)
+            .unwrap_or_else(|| panic!("table {table} has no authority"))
     }
 
-    /// Each row's retained versions at `horizon` (the version visible at `horizon`, then all
-    /// newer ones, ADR 0006), oldest first, with commit timestamps; `None` is a tombstone. Rows
-    /// without any are skipped.
-    pub fn retained_at(
-        &self,
-        table: TableId,
-        horizon: Timestamp,
-    ) -> impl Iterator<Item = (RowId, Vec<(Timestamp, Option<&Row>)>)> {
-        self.table(table)
-            .rows
-            .iter()
-            .filter_map(move |(id, chain)| {
-                let start = chain
-                    .iter()
-                    .rposition(|v| v.commit_ts <= horizon)
-                    .unwrap_or(0);
-                let versions: Vec<(Timestamp, Option<&Row>)> = chain[start..]
-                    .iter()
-                    .map(|v| (v.commit_ts, v.row.as_ref()))
-                    .collect();
-                (!versions.is_empty()).then_some((*id, versions))
-            })
+    /// Adds a table and its authority (one store write hold, before publication).
+    pub fn add_table(&mut self, entry: CatalogEntry, authority: Arc<dyn Authority>) {
+        self.tables.insert(entry.def.id, authority);
+        self.catalog.add_table(entry);
     }
 
-    /// The committed row visible at `ts`.
-    pub fn visible(&self, table: TableId, id: RowId, ts: Timestamp) -> Option<&Row> {
-        self.check_covered(table, ts);
-        visible_in(self.table(table).rows.get(&id)?, ts)
-    }
-
-    /// Committed rows visible at `ts` with key in a non-empty `range`, in key order.
-    pub fn scan_key_range(
-        &self,
-        table: TableId,
-        range: &KeyRange,
-        ts: Timestamp,
-    ) -> Vec<(RowId, Row)> {
-        self.check_covered(table, ts);
-        let t = self.table(table);
-        t.keys
-            .range::<Value, _>(range.bounds())
-            .filter_map(|(_, ids)| {
-                ids.iter()
-                    .find_map(|id| visible_in(&t.rows[id], ts).map(|row| (*id, row.clone())))
-            })
-            .collect()
-    }
-
-    /// Rows that ever held `key` (not reclaimed).
-    pub fn key_rows(&self, table: TableId, key: &Value) -> impl Iterator<Item = RowId> + '_ {
-        self.table(table)
-            .keys
-            .get(key)
-            .into_iter()
-            .flatten()
-            .copied()
-    }
-
-    /// Whether the row has a version committed after `ts`.
-    pub fn changed_after(&self, table: TableId, id: RowId, ts: Timestamp) -> bool {
-        self.table(table)
-            .rows
-            .get(&id)
-            .is_some_and(|c| c.last().is_some_and(|v| v.commit_ts > ts))
-    }
-
-    /// Whether any row holding `key` has a version committed after `ts`.
-    pub fn key_changed_after(&self, table: TableId, key: &Value, ts: Timestamp) -> bool {
-        self.key_rows(table, key)
-            .any(|id| self.changed_after(table, id, ts))
-    }
-
-    /// Adds a table created at `commit_ts`.
-    pub fn add_table(&mut self, entry: CatalogEntry, next_sequence: u64) {
-        self.applied_through = self.applied_through.max(entry.commit_ts);
-        self.tables.insert(
-            entry.def.id,
-            TableVersions {
-                next_sequence: AtomicU64::new(next_sequence),
-                rows: BTreeMap::new(),
-                keys: BTreeMap::new(),
-            },
-        );
-        self.catalog.push(entry);
-    }
-
-    /// Adds a row version during recovery (one version per live row).
-    pub fn restore_row(&mut self, table: TableId, id: RowId, commit_ts: Timestamp, row: Row) {
-        let key = self.table_key(table, &row);
-        let t = self.tables.get_mut(&table).expect("restored table exists");
-        t.keys.entry(key).or_default().insert(id);
-        t.rows.insert(
-            id,
-            vec![Version {
-                commit_ts,
-                row: Some(row),
-            }],
-        );
-    }
-
-    fn table_key(&self, table: TableId, row: &Row) -> Value {
-        let def = &self
-            .catalog
-            .iter()
-            .find(|e| e.def.id == table)
-            .expect("table in catalog")
-            .def;
-        def.key_of(row).clone()
-    }
-
-    /// Appends one version per mutation (commit step 5).
-    pub fn apply_commit(&mut self, record: &CommitRecord) {
-        debug_assert!(
-            record.commit_ts > self.applied_through,
-            "commits apply in order"
-        );
-        self.applied_through = record.commit_ts;
+    /// Commit step 5: applies a commit to every table's authority, an empty slice for tables
+    /// it does not touch (ADR 0013: every commit reaches every authority).
+    pub fn apply_commit(&self, record: &CommitRecord) {
+        let mut by_table: BTreeMap<TableId, Vec<&RowMutation>> = BTreeMap::new();
         for m in &record.mutations {
-            let key = match &m.op {
-                MutationOp::Put(row) => Some(self.table_key(m.table, row)),
-                MutationOp::Delete => None,
-            };
-            let t = self.tables.get_mut(&m.table).expect("validated table");
-            if let Some(key) = key {
-                t.keys.entry(key).or_default().insert(m.row_id);
-            }
-            let row = match &m.op {
-                MutationOp::Put(row) => Some(row.clone()),
-                MutationOp::Delete => None,
-            };
-            t.rows.entry(m.row_id).or_default().push(Version {
-                commit_ts: record.commit_ts,
-                row,
-            });
+            by_table.entry(m.table).or_default().push(m);
+        }
+        debug_assert!(
+            by_table.keys().all(|t| self.tables.contains_key(t)),
+            "commit to an unknown table"
+        );
+        for (table, authority) in &self.tables {
+            let mutations = by_table.get(table).map_or(&[][..], Vec::as_slice);
+            authority.apply(record.commit_ts, mutations);
         }
     }
 
-    /// Reclaims versions no snapshot at or above `horizon` can see (ADR 0006).
-    pub fn gc(&mut self, horizon: Timestamp) -> GcStats {
-        self.lower = self.lower.max(horizon);
-        let mut stats = GcStats {
-            horizon,
-            ..GcStats::default()
-        };
-        let defs: BTreeMap<TableId, TableDef> = self
-            .catalog
-            .iter()
-            .map(|e| (e.def.id, e.def.clone()))
-            .collect();
-        for (id, table) in &mut self.tables {
-            let def = &defs[id];
-            let mut emptied = Vec::new();
-            for (row_id, chain) in &mut table.rows {
-                // The version visible at the horizon, and everything newer, is retained.
-                let visible = chain.iter().rposition(|v| v.commit_ts <= horizon);
-                let mut first_kept = visible.unwrap_or(0);
-                if let Some(i) = visible
-                    && chain[i].row.is_none()
-                {
-                    first_kept = i + 1; // a tombstone visible at the horizon hides nothing
-                }
-                if first_kept > 0 {
-                    let key = chain
-                        .iter()
-                        .find_map(|v| v.row.as_ref())
-                        .map(|r| def.key_of(r).clone());
-                    stats.versions_removed += first_kept;
-                    chain.drain(..first_kept);
-                    if chain.is_empty() {
-                        emptied.push((*row_id, key));
-                    }
-                }
-            }
-            for (row_id, key) in emptied {
-                table.rows.remove(&row_id);
-                stats.rows_removed += 1;
-                if let Some(key) = key
-                    && let Some(set) = table.keys.get_mut(&key)
-                {
-                    set.remove(&row_id);
-                    if set.is_empty() {
-                        table.keys.remove(&key);
-                    }
-                }
-            }
+    /// Advances every authority over a DDL commit (no mutations).
+    pub fn apply_ddl(&self, commit_ts: Timestamp) {
+        for authority in self.tables.values() {
+            authority.apply(commit_ts, &[]);
         }
-        stats
     }
 }
 
-impl crate::repr::Representation for VersionStore {
-    fn coverage(&self, table: TableId) -> Option<SnapshotInterval> {
-        let created = self.catalog.iter().find(|e| e.def.id == table)?.commit_ts;
-        Some(SnapshotInterval {
-            lower: self.lower.max(created),
-            upper: self.applied_through,
-        })
-    }
-
-    fn apply(&mut self, record: &Record) {
-        match record {
-            Record::Commit(c) => self.apply_commit(c),
-            Record::Catalog(c) => match &c.change {
-                CatalogChange::CreateTable(def) => self.add_table(
-                    CatalogEntry {
-                        commit_ts: c.commit_ts,
-                        version: c.catalog_version,
-                        def: def.clone(),
-                    },
-                    0,
-                ),
-                CatalogChange::CreateProjection(def) => self.add_projection(ProjectionEntry {
-                    commit_ts: c.commit_ts,
-                    version: c.catalog_version,
-                    def: def.clone(),
-                }),
-                CatalogChange::CreateIndex(def) => self.add_index(IndexEntry {
-                    commit_ts: c.commit_ts,
-                    version: c.catalog_version,
-                    def: def.clone(),
-                }),
-                _ => unreachable!("no other DDL exists in P0"),
-            },
-        }
-    }
-
-    fn prune(&mut self, horizon: Timestamp) {
-        self.gc(horizon);
-    }
-}
-
-/// Commit steps 5–6: apply under the store's write lock, run `before_publish` (the commit-stream
-/// push, Phase 4), then publish `visible_ts`. Readers only see versions with
-/// `commit_ts <= visible_ts`, so they never observe part of a transaction, and any snapshot that
-/// can observe the commit finds its record already queued.
+/// Commit steps 5–6: apply under the store's read lock (authorities synchronize internally),
+/// run `before_publish` (the commit-stream push, Phase 4), then publish `visible_ts`. Readers
+/// only see versions with `commit_ts <= visible_ts`, so they never observe part of a
+/// transaction, on one table or across tables, and any snapshot that can observe the commit
+/// finds its record already queued.
 pub(crate) fn apply_and_publish(
-    store: &RwLock<VersionStore>,
+    store: &RwLock<Store>,
     visible: &AtomicU64,
     commit_ts: Timestamp,
-    apply: impl FnOnce(&mut VersionStore),
+    apply: impl FnOnce(&Store),
     before_publish: impl FnOnce(),
 ) {
-    apply(&mut write(store));
+    apply(&read(store));
+    before_publish();
+    visible.store(commit_ts.get(), Ordering::Release);
+}
+
+/// [`apply_and_publish`] for DDL: under the store's write lock, every authority is advanced
+/// to `commit_ts`, then `change` updates the catalog (and adds a new table's authority).
+pub(crate) fn apply_ddl_and_publish(
+    store: &RwLock<Store>,
+    visible: &AtomicU64,
+    commit_ts: Timestamp,
+    change: impl FnOnce(&mut Store),
+    before_publish: impl FnOnce(),
+) {
+    {
+        let mut store = write(store);
+        store.apply_ddl(commit_ts);
+        change(&mut store);
+    }
     before_publish();
     visible.store(commit_ts.get(), Ordering::Release);
 }
@@ -461,28 +280,84 @@ pub(crate) fn apply_and_publish(
 #[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
+    use nexdb_core::{ColumnDef, ColumnId, DataType};
 
+    fn def(columns: &[(&str, DataType)]) -> TableDef {
+        TableDef {
+            id: TableId::ZERO,
+            name: "t".to_owned(),
+            columns: columns
+                .iter()
+                .map(|(name, data_type)| ColumnDef {
+                    name: (*name).to_owned(),
+                    data_type: *data_type,
+                    nullable: false,
+                })
+                .collect(),
+            primary_key: ColumnId::ZERO,
+        }
+    }
+
+    fn entry(ts: u64, def: TableDef) -> CatalogEntry {
+        CatalogEntry {
+            commit_ts: Timestamp::new(ts),
+            version: CatalogVersion::new(ts),
+            def,
+        }
+    }
+
+    /// ADR 0020: appending slots (and renaming) keeps every `ColumnId`.
+    #[test]
+    fn column_slots_may_be_appended_and_renamed() {
+        let mut catalog = Catalog::default();
+        catalog.add_table(entry(1, def(&[("k", DataType::Int64)])));
+        catalog.add_table(entry(
+            2,
+            def(&[("key", DataType::Int64), ("v", DataType::Text)]),
+        ));
+        assert_eq!(catalog.tables.len(), 2);
+    }
+
+    /// ADR 0020: no catalog append may reorder column slots.
     #[test]
     #[cfg(debug_assertions)]
-    #[should_panic(expected = "outside coverage")]
-    fn reads_outside_coverage_panic_in_debug_builds() {
-        let mut store = VersionStore::default();
-        store.gc(Timestamp::new(5));
-        store.applied_through = Timestamp::new(9);
-        let _ = store.visible(
-            TableId::ZERO,
-            RowId::new(nexdb_core::PartitionId::ZERO, 0),
-            Timestamp::new(3),
-        );
+    #[should_panic(expected = "removed or reordered a column slot")]
+    fn reordering_column_slots_panics_in_debug_builds() {
+        let mut catalog = Catalog::default();
+        catalog.add_table(entry(
+            1,
+            def(&[("k", DataType::Int64), ("v", DataType::Text)]),
+        ));
+        catalog.add_table(entry(
+            2,
+            def(&[
+                ("k", DataType::Int64),
+                ("w", DataType::Bool),
+                ("v", DataType::Text),
+            ]),
+        ));
+    }
+
+    /// ADR 0020: no catalog append may remove a column slot.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "removed or reordered a column slot")]
+    fn removing_column_slots_panics_in_debug_builds() {
+        let mut catalog = Catalog::default();
+        catalog.add_table(entry(
+            1,
+            def(&[("k", DataType::Int64), ("v", DataType::Text)]),
+        ));
+        catalog.add_table(entry(2, def(&[("k", DataType::Int64)])));
     }
 }
 
 #[cfg(all(test, loom))]
 mod loom_tests {
     use super::*;
-    use crate::sync::{Arc, read};
-    use nexdb_core::{ColumnDef, ColumnId, DataType, PartitionId, TxnId};
-    use nexdb_log::RowMutation;
+    use crate::reference::RefAuthority;
+    use nexdb_core::{ColumnDef, ColumnId, DataType, PartitionId, Row, RowId, TxnId, Value};
+    use nexdb_log::{MutationOp, Record};
 
     /// (c) A reader that pinned `T` (loaded `visible_ts`) never observes a version with
     /// `commit_ts > T`, using the engine's own apply-and-publish code.
@@ -501,17 +376,18 @@ mod loom_tests {
                 }],
                 primary_key: ColumnId::ZERO,
             };
-            let mut store = VersionStore::default();
+            let mut store = Store::default();
+            let authority = Arc::new(RefAuthority::new(def.clone(), Timestamp::new(1), 0));
             store.add_table(
                 CatalogEntry {
                     commit_ts: Timestamp::new(1),
                     version: CatalogVersion::new(1),
                     def,
                 },
-                0,
+                authority,
             );
-            let store = Arc::new(RwLock::new(store));
-            let visible = Arc::new(AtomicU64::new(1));
+            let store = crate::sync::Arc::new(RwLock::new(store));
+            let visible = crate::sync::Arc::new(AtomicU64::new(1));
             let (s1, v1) = (store.clone(), visible.clone());
             let writer = loom::thread::spawn(move || {
                 let record = CommitRecord {
@@ -535,7 +411,7 @@ mod loom_tests {
                 );
             });
             let read_ts = Timestamp::new(visible.load(Ordering::Acquire));
-            let rows = read(&store).committed_at(TableId::ZERO, read_ts).len();
+            let rows = read(&store).authority(TableId::ZERO).scan(read_ts).len();
             let expected = if read_ts == Timestamp::new(2) { 2 } else { 0 };
             assert_eq!(
                 rows, expected,
@@ -552,8 +428,8 @@ mod loom_tests {
         let mut builder = loom::model::Builder::new();
         builder.preemption_bound = Some(3);
         builder.check(|| {
-            let store = Arc::new(RwLock::new(VersionStore::default()));
-            let visible = Arc::new(AtomicU64::new(1));
+            let store = crate::sync::Arc::new(RwLock::new(Store::default()));
+            let visible = crate::sync::Arc::new(AtomicU64::new(1));
             let sub = std::sync::Arc::new(crate::stream::Subscription::new(4));
             let (s1, v1, sub1) = (store.clone(), visible.clone(), sub.clone());
             let writer = loom::thread::spawn(move || {
