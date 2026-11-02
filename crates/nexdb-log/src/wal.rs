@@ -154,7 +154,9 @@ fn frame_at(data: &[u8], pos: usize, header: &SegmentHeader) -> Option<(Record, 
     if header.frame_crc(&frame_header[..4], payload) != crc {
         return None;
     }
-    decode_record(payload).ok().map(|r| (r, FRAME_HEADER + len))
+    decode_record(payload, header.format)
+        .ok()
+        .map(|r| (r, FRAME_HEADER + len))
 }
 
 /// Whether a segment's bytes contain any valid frame. A segment without a valid header has
@@ -238,12 +240,14 @@ pub struct WalScan {
     pub torn_tail: bool,
 }
 
-/// Reads all records with `commit_ts > after`.
+/// Reads all records with `commit_ts > after` from segments of either format (format 1 only
+/// before format 2).
 pub fn read_wal(vfs: &dyn Vfs, after: Timestamp) -> Result<WalScan> {
     let segments = list_segments(vfs)?;
     let mut scan = WalScan::default();
     let mut expected = after.next();
     let mut first_read = true;
+    let mut format_2_read = false;
     for (i, (name_ts, name)) in segments.iter().enumerate() {
         let last = i + 1 == segments.len();
         if !last && segments[i + 1].0 <= after.next() {
@@ -280,6 +284,16 @@ pub fn read_wal(vfs: &dyn Vfs, after: Timestamp) -> Result<WalScan> {
             }
             return Err(corrupted(name, 0, "invalid segment header"));
         };
+        // A database continues in format 2 from its first segment after an upgrade; it never
+        // goes back.
+        if header.format == FORMAT_1 && format_2_read {
+            return Err(corrupted(
+                name,
+                0,
+                "format 1 segment after a format 2 segment",
+            ));
+        }
+        format_2_read |= header.format != FORMAT_1;
         first_read = false;
         let mut seg_next = *name_ts;
         let mut pos = header.header_len();
@@ -1089,5 +1103,152 @@ mod tests {
         WalWriter::create(vfs.clone(), Timestamp::new(3), 200, None).unwrap();
         assert_eq!(salts(&sim), vec![5, 6, 7]);
         assert!(vfs.values.lock().unwrap().is_empty());
+    }
+
+    /// The P0 (format 1) writer, kept for compatibility tests: a format 1 segment at `first`
+    /// holding `records`, synced.
+    fn write_format_1(vfs: &SimVfs, first: u64, records: &[Record]) {
+        let header = SegmentHeader {
+            format: FORMAT_1,
+            first_commit_ts: Timestamp::new(first),
+            salt: 0,
+        };
+        let mut f = vfs.create(&segment_name(Timestamp::new(first))).unwrap();
+        f.append(&header.encode()).unwrap();
+        for r in records {
+            f.append(&header.frame(&crate::codec::encode_record_as(r, FORMAT_1)))
+                .unwrap();
+        }
+        f.sync().unwrap();
+        vfs.sync_dir().unwrap();
+    }
+
+    #[test]
+    fn format_1_segments_then_format_2_replay() {
+        let vfs = SimVfs::new(1);
+        write_format_1(&vfs, 1, &[rec(1, 10), rec(2, 10)]);
+        write_format_1(&vfs, 3, &[rec(3, 10)]);
+        let mut w =
+            WalWriter::create(Arc::new(vfs.clone()), Timestamp::new(4), 1 << 20, None).unwrap();
+        w.append(&rec(4, 10)).unwrap();
+        w.append(&rec(5, 10)).unwrap();
+        let formats: Vec<u8> = list_segments(&vfs)
+            .unwrap()
+            .iter()
+            .map(|(_, n)| {
+                SegmentHeader::parse(&vfs.durable_content(n).unwrap())
+                    .unwrap()
+                    .format
+            })
+            .collect();
+        assert_eq!(formats, vec![1, 1, 2]);
+        assert_eq!(
+            timestamps(&read_wal(&vfs, Timestamp::ZERO).unwrap()),
+            vec![1, 2, 3, 4, 5]
+        );
+        assert_eq!(
+            timestamps(&read_wal(&vfs, Timestamp::new(3)).unwrap()),
+            vec![4, 5]
+        );
+        // A torn tail in a format 1 last segment is still a torn tail.
+        let vfs = SimVfs::new(1);
+        write_format_1(&vfs, 1, &[rec(1, 10), rec(2, 10)]);
+        let (name, data) = last_segment(&vfs);
+        vfs.overwrite(&name, data[..data.len() - 3].to_vec());
+        let scan = read_wal(&vfs, Timestamp::ZERO).unwrap();
+        assert_eq!((timestamps(&scan), scan.torn_tail), (vec![1], true));
+    }
+
+    #[test]
+    fn format_1_segment_after_format_2_is_corruption() {
+        let (vfs, _) = setup(1 << 20, 2);
+        write_format_1(&vfs, 3, &[rec(3, 10)]);
+        assert!(
+            matches!(read_wal(&vfs, Timestamp::ZERO), Err(Error::WalCorrupted { reason, .. }) if reason.contains("format 1 segment after"))
+        );
+    }
+
+    #[test]
+    fn payload_of_the_other_format_is_not_a_valid_frame() {
+        let v2 = SegmentHeader::new(Timestamp::new(1), 3);
+        let v1 = SegmentHeader {
+            format: FORMAT_1,
+            ..v2
+        };
+        let r = rec(1, 10);
+        assert!(frame_at(&v2.frame(&encode_record(&r)), 0, &v2).is_some());
+        assert!(
+            frame_at(
+                &v1.frame(&crate::codec::encode_record_as(&r, FORMAT_1)),
+                0,
+                &v1
+            )
+            .is_some()
+        );
+        assert!(
+            frame_at(
+                &v2.frame(&crate::codec::encode_record_as(&r, FORMAT_1)),
+                0,
+                &v2
+            )
+            .is_none()
+        );
+        assert!(frame_at(&v1.frame(&encode_record(&r)), 0, &v1).is_none());
+    }
+
+    /// Phase 9 exit criterion 1: a P0 database (format 1 WAL) opens, replays and continues in
+    /// format 2 from its next segment; the mixed WAL replays again.
+    #[test]
+    fn p0_database_opens_and_continues_in_format_2() {
+        use crate::{Durable, DurableConfig};
+        use nexdb_core::{ColumnDef, ColumnId, DataType, TableDef};
+        let config = || DurableConfig {
+            segment_size: 1 << 20,
+            phase_probe: None,
+        };
+        let create = Record::Catalog(crate::record::CatalogRecord {
+            commit_ts: Timestamp::new(1),
+            catalog_version: CatalogVersion::new(1),
+            change: crate::record::CatalogChange::CreateTable(TableDef {
+                id: TableId::ZERO,
+                name: "t".to_owned(),
+                columns: vec![ColumnDef {
+                    name: "v".to_owned(),
+                    data_type: DataType::Text,
+                    nullable: false,
+                }],
+                primary_key: ColumnId::ZERO,
+            }),
+        });
+        let commit = |ts: u64| {
+            Record::Commit(CommitRecord {
+                commit_ts: Timestamp::new(ts),
+                txn_id: TxnId::new(ts),
+                catalog_version: CatalogVersion::new(1),
+                mutations: vec![RowMutation {
+                    table: TableId::ZERO,
+                    row_id: RowId::new(PartitionId::ZERO, ts),
+                    op: MutationOp::Put(Row::new(vec![Value::text(&ts.to_string())])),
+                }],
+            })
+        };
+        let vfs = SimVfs::new(1);
+        drop(Durable::create(Arc::new(vfs.clone()), config()).unwrap());
+        vfs.remove(&segment_name(Timestamp::new(1))).unwrap();
+        write_format_1(&vfs, 1, &[create, commit(2), commit(3)]);
+        let mut db = Durable::open(Arc::new(vfs.clone()), config()).unwrap();
+        assert_eq!(db.state().visible_ts, Timestamp::new(3));
+        db.commit(commit(4)).unwrap();
+        drop(db);
+        let segments = list_segments(&vfs).unwrap();
+        let last = SegmentHeader::parse(
+            &vfs.durable_content(&segments[segments.len() - 1].1)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(last.format, SEGMENT_FORMAT);
+        let db = Durable::open(Arc::new(vfs.clone()), config()).unwrap();
+        assert_eq!(db.state().visible_ts, Timestamp::new(4));
+        assert_eq!(db.state().tables[&TableId::ZERO].rows.len(), 3);
     }
 }

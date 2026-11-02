@@ -183,8 +183,8 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
 | 1 | `Vfs::random_u64` (separate stream), `VfsFile::read_at` and `sync_data` on both implementations incl. fault handling; contract test; clippy disallowed methods | Exit criterion 4 | — | Implemented | b4d970a |
-| 2a | Format 2 header with CRC, header rules, `holds_data`/`has_valid_frame`, salted `frame_at`, per-format pre-filter | Exit criteria 2, 3 | 1 | Implemented | |
-| 2b | Payload `kind_version`, `decode_record(.., expected_format)`, mixed-format rules, test-only format 1 writer | Exit criteria 1, 6 | 2a | Pending | |
+| 2a | Format 2 header with CRC, header rules, `holds_data`/`has_valid_frame`, salted `frame_at`, per-format pre-filter | Exit criteria 2, 3 | 1 | Implemented | 0eb0ad5..34aee74 |
+| 2b | Payload `kind_version`, `decode_record(.., expected_format)`, mixed-format rules, test-only format 1 writer | Exit criteria 1, 6 | 2a | Implemented | |
 | 3 | Process-kill test | Exit criterion 5 | 2b | Pending | |
 
 ## Implementation notes
@@ -215,6 +215,11 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
   and header CRC. The extra operations moved `SimVfs` halt points, so the Phase 7 CI crash
   loop (`nexdb-bench/tests/crash_loop.rs`) uses seed 19 instead of 11 to keep covering both
   recovery outcomes.
+- Item 2b, decided by agent judgment (delegated 2026-11-02): the format 1 test writer is
+  `write_format_1` in `wal.rs`'s tests, on top of the crate-private `encode_record_as(..,
+  FORMAT_1)` (engine code only calls `encode_record`, which writes format 2). The "format 1
+  after format 2" rule applies to segments `read_wal` reads; segments it skips as covered by the
+  checkpoint are not opened, as before.
 
 ## Review log
 

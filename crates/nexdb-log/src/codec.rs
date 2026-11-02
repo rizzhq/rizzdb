@@ -349,7 +349,8 @@ pub fn encode_record(record: &Record) -> Vec<u8> {
     encode_record_as(record, FORMAT_VERSION)
 }
 
-/// Encodes a record payload in `format` (1 only for tests of P0 compatibility).
+/// Encodes a record payload in `format`. Format 1 is written only by tests (the P0 writer
+/// kept for compatibility tests).
 pub(crate) fn encode_record_as(record: &Record, format: u8) -> Vec<u8> {
     let mut w = Writer::new();
     w.u8(format);
@@ -402,12 +403,18 @@ pub(crate) fn encode_record_as(record: &Record, format: u8) -> Vec<u8> {
     w.into_bytes()
 }
 
-/// Decodes a record payload; the whole input must be consumed.
-pub fn decode_record(data: &[u8]) -> DecodeResult<Record> {
+/// Decodes a record payload of a segment in `expected_format`; the whole input must be
+/// consumed. A payload of the other format, or an unknown `kind_version`, is an error.
+pub fn decode_record(data: &[u8], expected_format: u8) -> DecodeResult<Record> {
     let mut r = Reader::new(data);
     let version = r.u8()?;
     if version != FORMAT_1 && version != FORMAT_VERSION {
         return Err(format!("unknown format version {version}"));
+    }
+    if version != expected_format {
+        return Err(format!(
+            "payload format {version} in a format {expected_format} segment"
+        ));
     }
     let kind = r.u8()?;
     if version != FORMAT_1 {
@@ -628,24 +635,35 @@ mod tests {
         fn record_round_trip_and_determinism(rec in record()) {
             let bytes = encode_record(&rec);
             prop_assert_eq!(&bytes, &encode_record(&rec.clone()));
-            prop_assert_eq!(decode_record(&bytes).unwrap(), rec);
+            prop_assert_eq!(decode_record(&bytes, FORMAT_VERSION).unwrap(), rec.clone());
+            let v1 = encode_record_as(&rec, FORMAT_1);
+            prop_assert_eq!((v1[0], v1[1]), (FORMAT_1, bytes[1]));
+            prop_assert_eq!(&v1[2..], &bytes[3..], "format 2 adds only the kind_version byte");
+            prop_assert_eq!(decode_record(&v1, FORMAT_1).unwrap(), rec);
+            // A payload of the other format is rejected in both directions.
+            prop_assert!(decode_record(&bytes, FORMAT_1).is_err());
+            prop_assert!(decode_record(&v1, FORMAT_VERSION).is_err());
         }
 
         #[test]
         fn decoding_arbitrary_bytes_never_panics(bytes in prop::collection::vec(any::<u8>(), 0..200)) {
-            let _ = decode_record(&bytes);
+            let _ = decode_record(&bytes, FORMAT_1);
+            let _ = decode_record(&bytes, FORMAT_VERSION);
             let _ = get_table_def(&mut Reader::new(&bytes));
         }
 
         #[test]
-        fn decoding_mutated_records_never_panics(rec in record(), pos in any::<usize>(), byte in any::<u8>()) {
-            let mut bytes = encode_record(&rec);
+        fn decoding_mutated_records_never_panics(
+            rec in record(), v1 in any::<bool>(), pos in any::<usize>(), byte in any::<u8>()
+        ) {
+            let format = if v1 { FORMAT_1 } else { FORMAT_VERSION };
+            let mut bytes = encode_record_as(&rec, format);
             if !bytes.is_empty() {
                 let i = pos % bytes.len();
                 bytes[i] = byte;
-                let _ = decode_record(&bytes);
+                let _ = decode_record(&bytes, format);
                 bytes.truncate(i);
-                let _ = decode_record(&bytes);
+                let _ = decode_record(&bytes, format);
             }
         }
     }
@@ -676,7 +694,7 @@ mod tests {
         w.u64(1);
         w.u32(u32::MAX);
         assert!(
-            decode_record(&w.into_bytes())
+            decode_record(&w.into_bytes(), FORMAT_VERSION)
                 .unwrap_err()
                 .contains("exceeds")
         );
@@ -696,7 +714,11 @@ mod tests {
         });
         let mut bytes = encode_record(&rec);
         bytes.push(0);
-        assert!(decode_record(&bytes).unwrap_err().contains("trailing"));
+        assert!(
+            decode_record(&bytes, FORMAT_VERSION)
+                .unwrap_err()
+                .contains("trailing")
+        );
     }
 
     #[test]
@@ -765,6 +787,36 @@ mod tests {
     }
 
     #[test]
+    fn format_1_golden_bytes_and_kind_version() {
+        let commit = Record::Commit(CommitRecord {
+            commit_ts: Timestamp::new(7),
+            txn_id: TxnId::new(8),
+            catalog_version: CatalogVersion::new(1),
+            mutations: vec![],
+        });
+        let mut v1 = vec![1, 1];
+        for n in [7u64, 8, 1] {
+            v1.extend_from_slice(&n.to_le_bytes());
+        }
+        v1.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(encode_record_as(&commit, FORMAT_1), v1);
+        assert_eq!(decode_record(&v1, FORMAT_1), Ok(commit.clone()));
+        let mut v2 = encode_record(&commit);
+        assert_eq!(v2[..3], [FORMAT_VERSION, KIND_COMMIT, KIND_VERSION]);
+        v2[2] = KIND_VERSION + 1;
+        assert!(
+            decode_record(&v2, FORMAT_VERSION)
+                .unwrap_err()
+                .contains("unknown version 2 of record kind 1")
+        );
+        assert!(
+            decode_record(&[3, 1, 1], 3)
+                .unwrap_err()
+                .contains("unknown format version 3")
+        );
+    }
+
+    #[test]
     fn rejects_non_canonical_nan() {
         let mut w = Writer::new();
         w.u8(3);
@@ -784,7 +836,10 @@ mod tests {
         ) {
             let mut bytes = vec![FORMAT_VERSION, kind, KIND_VERSION];
             bytes.extend_from_slice(&tail);
-            let _ = decode_record(&bytes);
+            let _ = decode_record(&bytes, FORMAT_VERSION);
+            let mut bytes = vec![FORMAT_1, kind];
+            bytes.extend_from_slice(&tail);
+            let _ = decode_record(&bytes, FORMAT_1);
         }
     }
 }
