@@ -107,3 +107,14 @@ limitation, a torn frame embedding a valid frame).
    `nexdb-column/src/delta.rs`), the index prune and dirty set (`nexdb-txn/src/index.rs`; the
    Phase 7c spec review found a real exactness bug in the first design) and recovery
    (`nexdb-log`).
+
+## Review decisions (joint review, 2026-11-02)
+
+1. **V3** (question 1): the verdict stays "falsified narrowly" (lookup 8.2× at 0.97 %). A
+   measurement split at the review showed where the time goes at 1 %: finding and fetching the
+   rows takes 355 µs through the index against 6 417 µs through the column scan (18×), and
+   building the result (`ResultSet` as `Vec<Vec<Value>>`, `exec.rs`) costs about 400 µs on
+   both paths. **P1 makes query results columnar** (batches of typed columns, rows assembled
+   only at the API boundary), which speeds up every large result and is needed for Arrow and
+   the PostgreSQL wire protocol anyway. V3 is then re-run with the unchanged method and
+   threshold.
