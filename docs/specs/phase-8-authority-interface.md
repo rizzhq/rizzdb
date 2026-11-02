@@ -118,7 +118,7 @@ next_sequence)`.
 
 `RefAuthority` = the P0 `TableVersions` (version chains, key map, `next_sequence`) behind one
 `RwLock` per table, with the P0 algorithms moved unchanged (`committed_at`, `visible`,
-`scan_key_range`, `gc`, `retained_at`, `restore_row`). `check` accepts everything. It is the
+`scan_key_range`, `gc`, `retained_at`, `restore_row`). `supports_updates` is true. It is the
 production authority until Phase 13 and the reference afterwards.
 
 ### Recent-change table (ADR 0017, single horizon)
@@ -140,9 +140,9 @@ pub(crate) struct ConflictTable {
   horizon", and every live transaction's `read_ts` is at or above the horizon (it is pinned),
   so no conflict is missed.
 - **Prune:** GC publishes its horizon in an atomic; each commit, inside the section, pops at
-  most 1 024 `by_ts` entries at or below it (ADR 0019), removing a `rows`/`keys` entry only if
-  it still holds that same timestamp (a newer write must not be dropped). GC never takes the
-  commit mutex.
+  most `max(1 024, 2 × its writes)` items at or below it (ADR 0019; at least as many as it
+  records, review finding 1), removing a `rows`/`keys` entry only if it still holds that same
+  timestamp (a newer write must not be dropped). GC never takes the commit mutex.
 - **Recovery:** starts empty; after recovery no transaction is older than the recovered
   `visible_ts`.
 - Equivalence with P0: P0's `key_changed_after` is "any row that ever held `k` has a version
@@ -173,8 +173,10 @@ recovery must use the same configuration):
 ### Lock instrumentation (ADR 0019, measurement only)
 
 - `nexdb_txn::locks`: a `LockClass` enum (`Commit`, `Store`, `Authority`, `Projection`,
-  `Index`, `Registry`, `Subscription`) and `LockStats` per class: count, total, max, and a
-  log2 histogram of hold times in microseconds, plus the maximum work per hold.
+  `Index`, `Registry`, `Subscription`) and `LockStats` per class: count, total, max, and a log2
+  histogram of hold times in microseconds, plus the maximum work per hold. `Projection` and
+  `Index` time the per-representation state locks only; the projection and index **map**
+  locks (`projection_states`, `index_states`, ...) are not ADR 0019 subjects and stay untimed.
 - Stats are per engine: `EngineInner` owns a `LockStats` table (one cache-padded set of relaxed
   atomic counters per class), and the engine takes its locks through timed helpers
   (`self.locks.read(&self.store, LockClass::Store)` etc.) that record the **wait** time and the
@@ -182,8 +184,9 @@ recovery must use the same configuration):
 - Code that does batch work under a lock reports its item count on the guard
   (`guard.work(n)`): GC rows, keep-set rows; checkpoint rows are returned by
   `nexdb-log`'s checkpoint and reported on the commit guard.
-- `EngineConfig::lock_stats` (default on) switches recording off; the L1 run is measured both
-  ways and the overhead must stay below 3 % of commits/s.
+- `EngineConfig::lock_stats` switches recording on; the L1 run is measured both ways and the
+  overhead must stay below 3 % of commits/s, else the default is off outside benches (review
+  finding 2: it is off; the bench turns it on).
 - Under `--cfg loom` the helpers record nothing.
 - `Engine::lock_stats() -> Vec<(LockClass, LockStatsSnapshot)>`; the bench's latency run prints
   them.
@@ -225,11 +228,11 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
-| 1a | Catalog split, `Authority` trait, `RefAuthority`, construction, coverage, every-commit apply, `ColumnId` assertion | Exit criterion 2 | — | Implemented | b4743c1 |
-| 1b | Reads, builds, GC, fallback and keep-sets through the trait; loom ports | Exit criteria 1, 2 | 1a | Implemented | 5c80374 |
-| 2 | Recent-change table, `WriteOp::Delete` with key, debug cross-check, contention test | Exit criterion 4 | 1b | Implemented | c2048c2 |
-| 3 | Append-only columnar test authority, `Error::Unsupported`, insert-only differential | Exit criterion 3 | 2 | Implemented | e24e189 |
-| 4 | Lock instrumentation, per-engine stats, latency-run output, overhead check | Exit criterion 5 | 1b | Implemented | ccda442 |
+| 1a | Catalog split, `Authority` trait, `RefAuthority`, construction, coverage, every-commit apply, `ColumnId` assertion | Exit criterion 2 | — | Reviewed | b4743c1 |
+| 1b | Reads, builds, GC, fallback and keep-sets through the trait; loom ports | Exit criteria 1, 2 | 1a | Reviewed | 5c80374 |
+| 2 | Recent-change table, `WriteOp::Delete` with key, debug cross-check, contention test | Exit criterion 4 | 1b | Reviewed | c2048c2 |
+| 3 | Append-only columnar test authority, `Error::Unsupported`, insert-only differential | Exit criterion 3 | 2 | Reviewed | e24e189 |
+| 4 | Lock instrumentation, per-engine stats, latency-run output, overhead check | Exit criterion 5 | 1b | Reviewed | ccda442 |
 
 ## Implementation notes
 
@@ -359,6 +362,58 @@ it; skipping only the projection and index classes recovered most of it. Saturat
 is dominated by the GC keep-set and prune holds on the authority every 100 ms and varies by
 ±10 % between identical runs; the difference is recorded for review, not resolved.
 
+Review (agent code review of items 1a–4, `Work-Item: phase-8/review`):
+
+- Conflict-table prune budget: each data commit prunes up to
+  `conflict::prune_budget(batch, writes) = max(batch, 2 × writes)` items, at least what it can
+  record, so a bulk load (> 512 writes per commit) no longer outgrows the horizon. The budget
+  uses the write-set size before validation (an aborted commit prunes as if it would record).
+  Keys are stored per table (`HashMap<TableId, HashMap<Value, Timestamp>>`) and looked up by
+  reference; `record` takes the keys by value (one clone, for the map).
+  `EngineConfig::conflict_prune_batch` (`#[doc(hidden)]`, default 1 024) lets tests lower the
+  minimum, and
+  `Engine::conflict_table_len` (`#[doc(hidden)]`) reports the table size. Decided by agent
+  judgment (delegated 2026-11-02): the per-commit budget counts the writes rather than the
+  items actually recorded (equal for a successful commit), so the prune can run before
+  validation as before.
+- Lock helpers read the clock outside every hold: the time taken before `try_acquire` is the
+  acquisition time of an uncontended acquisition, and the guard is released before the hold
+  time is read. A commit-mutex acquisition that finds the mutex poisoned records nothing.
+- The projection and index map locks (`projection_states`, `projection_state`,
+  `index_states`, `index_state`, and the DDL inserts) are untimed; `Projection` and `Index`
+  now time only the per-representation state locks.
+- DDL (`apply_ddl_and_publish`) advances every authority under a store **read** hold (the
+  commit mutex excludes data commits, so this is the data-commit protocol), then changes the
+  catalog and inserts a new table's authority under a short store write hold, then publishes.
+  Readers resolve the catalog at their snapshot, and the new entries carry the DDL's
+  `commit_ts`, so nothing is visible before `visible_ts` is published, as before. This
+  replaces item 1a's "one store write hold". New loom model
+  `loom_ddl_is_atomic_for_readers` (a reader resolves the new table iff it observed the DDL,
+  and every authority it reaches covers its snapshot); it fails when publication precedes the
+  authority apply (checked once by hand).
+- `tests/conflicts.rs` gains a two-table variant with a prune budget of 3 items (prunes stop
+  inside a commit's entries; later commits write the same rows and keys), cross-checked
+  against the model, and a bulk-load test (20 commits of 2 000 inserts with GC after each keep
+  the table at or below 4 000 rows and 4 000 keys; the old budget reaches 20 000). Both
+  new conflict tests and the unit test `bulk_load_stays_bounded` fail with the old fixed
+  budget or an unconditional key removal (checked once by hand).
+
+Overhead re-measured after the fixes (`nexdb-experiment latency --commit-rate 1000000
+--seconds 10`, 1 M rows, ten alternating on/off pairs, 2026-11-02, another agent building on
+the same 10-core machine):
+
+| Lock statistics | Commits/s mean (min–max) | Point read p50 mean |
+| --- | --- | --- |
+| on | 62 159 (51 212–68 726) | 2.05 µs |
+| off | 68 558 (58 891–73 878) | 1.93 µs |
+
+The mean gap is 9.3 % (per-pair differences −0.4 % to −25.9 %, median −8.1 %), above the 3 %
+criterion, so `EngineConfig::lock_stats` now defaults to **off**; the bench's engines
+(`background_engine_with`, `nexdb-experiment latency --lock-stats 1` by default) turn it on
+explicitly. Decided by agent judgment (delegated 2026-11-02): the cause of the remaining gap
+(the timed authority and store holds on the read path, counter cache traffic) is left for
+Phase 10, where the work bound changes the hold profile.
+
 ## Review log
 
 | Item | Source | Finding (file:line) | Resolution |
@@ -371,4 +426,9 @@ is dominated by the GC keep-set and prune holds on the authority every 100 ms an
 | spec | agent review 1 | B6 instrumentation misses the commit mutex, global stats, overhead | Per-engine helpers incl. commit mutex; wait and hold; switch and < 3 % overhead check |
 | spec | agent review 1 | B7 lock order, creation atomicity, loom ports | Stated; ports and a two-table model listed |
 | spec | agent review 1 | B8 item 1 too big; untestable `ColumnId` test | Split into 1a/1b; debug assertion on catalog append |
-
+| 1–4 | agent code review | 1 conflict table drains at a fixed rate; bulk loads grow it without bound; key clone per lookup (`txn.rs:1075`, `conflict.rs:65-106`) | Budget `max(1 024, 2 × writes)`; per-table key maps looked up by reference; bulk-load tests |
+| 4 | agent code review | 2 lock-stats overhead: clock reads inside holds, map locks timed, overhead unresolved (`locks.rs:259-266`, `363-366`) | No clock read inside holds; map locks untimed; re-measured 9.3 % gap, `lock_stats` default off outside benches |
+| 1a | agent code review | 3 DDL holds the store write lock while waiting for every authority write lock (`store.rs:274-277`) | Authorities applied under a store read hold, write hold only for the catalog change; loom model |
+| 4 | agent code review | 4 phantom hold recorded on the poisoned commit-mutex path (`locks.rs:316-324`) | Stats dropped in that arm |
+| 2 | agent code review | 5 no test of a prune resuming inside a commit's entries, nor of two tables | Two-table variant of `tests/conflicts.rs` with a test-settable prune batch of 3 |
+| spec | agent code review | 6 map-lock timing undocumented; Reference authority says "`check` accepts everything" | Spec states map locks are untimed; `supports_updates` is true |
