@@ -227,8 +227,8 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 | --- | --- | --- | --- | --- | --- |
 | 1a | Catalog split, `Authority` trait, `RefAuthority`, construction, coverage, every-commit apply, `ColumnId` assertion | Exit criterion 2 | — | Implemented | b4743c1 |
 | 1b | Reads, builds, GC, fallback and keep-sets through the trait; loom ports | Exit criteria 1, 2 | 1a | Implemented | 5c80374 |
-| 2 | Recent-change table, `WriteOp::Delete` with key, debug cross-check, contention test | Exit criterion 4 | 1b | Implemented | |
-| 3 | Append-only columnar test authority, `Error::Unsupported`, insert-only differential | Exit criterion 3 | 2 | Pending | |
+| 2 | Recent-change table, `WriteOp::Delete` with key, debug cross-check, contention test | Exit criterion 4 | 1b | Implemented | c2048c2 |
+| 3 | Append-only columnar test authority, `Error::Unsupported`, insert-only differential | Exit criterion 3 | 2 | Implemented | |
 | 4 | Lock instrumentation, per-engine stats, latency-run output, overhead check | Exit criterion 5 | 1b | Pending | |
 
 ## Implementation notes
@@ -291,6 +291,25 @@ Item 2:
   compares every result. After a reopen the engine allocates sequences from the durable state,
   while the model also skipped the sequences of aborted inserts, so the test matches rows by
   the insert that created them (a model → engine `RowId` map).
+
+Item 3:
+
+- `AppendOnlyColumnar` (`columnar.rs`) is compiled into the library (it must be selectable
+  from integration tests); `EngineConfig::columnar_tables` documents it as test-only. Text
+  columns are `Dict` columns over an empty shared dictionary, so every string lands in the
+  append-only `extra` list.
+- `prune` reclaims nothing but raises the coverage lower bound to the horizon, so coverage
+  behaves exactly like the reference authority's (`lower` stays at or below the horizon).
+- `apply` panics on a `Delete` (an engine bug: `Txn::delete` already failed with
+  `Unsupported`); a duplicate `RowId` or key is a debug assertion.
+- `Txn::update` and `Txn::delete` check `supports_updates` right after resolving the table
+  (before visibility), so they fail with `Unsupported` even for the transaction's own insert.
+- `HistoryConfig::insert_only` turns the update and delete draws (30..70) into inserts; with
+  `false` the generator is unchanged (tested).
+- Differential: 3 000 insert-only histories (GC, ranges, projection, index) run on the
+  columnar and the reference authority against the model; the query crate adds 1 000
+  insert-only query histories on the columnar authority (every forced path and the automatic
+  fallback against the reference evaluator).
 
 ## Review log
 

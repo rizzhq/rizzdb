@@ -121,6 +121,17 @@ impl<'e> ReadTxn<'e> {
     }
 }
 
+/// `Error::Unsupported` if the table's authority does not apply updates and deletes (checked
+/// at operation time, so nothing reaches the commit).
+fn unsupported(authority: &dyn Authority, t: TableId, op: &str) -> Result<()> {
+    if authority.supports_updates() {
+        return Ok(());
+    }
+    Err(Error::Unsupported {
+        message: format!("{op} on table {t}: its authority is append-only"),
+    })
+}
+
 /// Counts rows per value of `column`, in value order (zero counts never appear).
 fn facets(rows: &[(RowId, Row)], column: usize) -> Vec<(Value, usize)> {
     let mut counts: BTreeMap<Value, usize> = BTreeMap::new();
@@ -906,6 +917,7 @@ impl<'e> Txn<'e> {
         // The row check runs under the catalog hold; its error comes after `RowNotFound`.
         let ((pk, checked), authority) =
             self.resolve(t, |def| Ok((def.primary_key.index(), def.check_row(&row))))?;
+        unsupported(&*authority, t, "update")?;
         let Some(current) = self.overlaid(&*authority, t, id) else {
             return Err(Error::RowNotFound { table: t, row: id });
         };
@@ -924,6 +936,7 @@ impl<'e> Txn<'e> {
     /// Deletes a visible row.
     pub fn delete(&mut self, t: TableId, id: RowId) -> Result<()> {
         let (pk, authority) = self.resolve(t, |def| Ok(def.primary_key.index()))?;
+        unsupported(&*authority, t, "delete")?;
         let Some(current) = self.overlaid(&*authority, t, id) else {
             return Err(Error::RowNotFound { table: t, row: id });
         };
