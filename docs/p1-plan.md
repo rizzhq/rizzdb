@@ -1,0 +1,138 @@
+# P1 plan
+
+- **Status:** Approved (2026-11-02, agent judgment; the user delegated P1 through implementation
+  on 2026-11-02, with a joint review at the end)
+- **Design:** [RFC 0001](rfcs/0001-storage-engine.md) (accepted), ADR 0013–0021
+- **Process:** [development-process.md](development-process.md): spec → agent review →
+  implementation per work item → agent code review → close; definition of done before every
+  push (`AGENTS.md`)
+
+## 1. Goal
+
+Turn the P0 prototype into a storage engine that holds data larger than memory, offers
+row-primary and column-primary tables behind one authority interface, keeps fresh snapshots
+covered, bounds commit latency by a measured invariant, and persists its representations, while
+keeping every P0 correctness guarantee (snapshot equivalence, atomic publication, durable
+recovery, stable `RowId`, explicit coverage, safe reclamation, deterministic index lifecycle).
+
+**P1 exit criteria:**
+
+1. Row-primary (LSM) and column-primary tables pass the same differential suite against the
+   reference authority and against each other, and the crash loop (20/20) with each.
+2. Data at least 4× the configured memory budget works for both storages (real file system).
+3. Fresh snapshots are always covered by synchronous representations (forced column and index
+   queries at `visible_ts` never return `NotCovered`).
+4. Lock-hold invariant: CI work bound holds; latency run p99.9 hold ≤ 1 ms, single-row commit
+   p99 ≤ 5 ms on `SimVfs` (values may be revised after Phase 10 with a recorded reason).
+5. Write amplification with checkpoints follows change, not database size (L1 run: at most 10×
+   the WAL-only figure, against 58× in P0).
+6. Recovery loads persisted representations instead of rebuilding them.
+7. V1–V4 re-run; V3 re-run after columnar results.
+8. No P0 regression: every P0 test and the 10-minute correctness run (0 divergences).
+
+**Non-goals:** see RFC 0001 section 7 (distribution, SQL parser and wire protocol, serializable
+isolation, cost-based planning, approximate indexes, multiple partitions per table).
+
+## 2. Phases
+
+Phases continue P0's numbering. Each phase has a spec in `docs/specs/`, accepts the ADRs it
+first depends on, and closes with a retro. Sizes are rough, for ordering only.
+
+| Phase | Title | ADRs accepted | Size |
+| --- | --- | --- | --- |
+| 8 | Authority interface, reference authority, stable column ids, instrumentation | 0013, 0020 (identity part) | M |
+| 9 | WAL format 2 and the extended `Vfs` with a real file system adapter | 0018 (WAL, I/O parts) | M |
+| 10 | Locks and horizons: recent-change table, two horizons, pin policy, incremental GC, lock-hold invariant | 0017, 0019 | L |
+| 11 | Synchronous maintenance on non-blocking structures | 0016 | L |
+| 12 | Columnar query results; V3 re-run | 0021 | S |
+| 13 | Manifest v2, recovery v2 and the LSM row-primary store | 0014, 0018 (manifest part) | XL |
+| 14 | Persisted representations and WAL retention | — | M |
+| 15 | Column-primary tables (15a append-only, 15b updates and deletes) | 0015 | XL |
+| 16 | Schema evolution: add, rename, drop column | 0020 (DDL part) | M |
+| 17 | P1 measurements, findings and review brief | — | M |
+
+### Phase 8 — authority interface
+
+- `Authority` trait (ADR 0013); the P0 version store behind it as the **reference authority**;
+  commit validation, representation builds and the query fallback go through engine-level
+  seams instead of naming the row store.
+- Minimal in-memory **append-only column-primary authority** (segment + delta, no persistence)
+  to validate the trait early; differential tests: reference vs. columnar.
+- `ColumnId` becomes a stable identifier (ADR 0020), before any P1 format is persisted.
+- Lock-hold instrumentation: per-lock hold-time histograms and per-hold work counters.
+- Exit: all P0 tests pass through the trait; differential suite runs on both authorities;
+  instrumentation reports per-lock histograms for the L1 run.
+
+### Phase 9 — WAL format 2 and I/O
+
+- Segment salt mixed into frame CRCs; versioned record kinds; format 1 still readable; the
+  Phase 1 embedded-frame test now recovers.
+- `Vfs` gains `read_at`, `sync_data`, directory sync; `SimVfs` models them; a `std::fs`
+  adapter; process-kill crash tests on a real directory.
+- Exit: crash loop on `SimVfs` and the process-kill test pass; format 1 databases open.
+
+### Phase 10 — locks and horizons
+
+- Recent-change table (rows and keys) and validation through it; `key_owner` uniqueness check
+  outside the commit section.
+- Conflict and version horizons; pin creation times; hard limit for read-write transactions;
+  read-only guarantee and budget-based revocation.
+- Incremental GC and prunes over change lists in batches of ≤ 1 024; chunked checkpoint reads;
+  one maintenance task per asynchronous representation (F4).
+- Lock-hold invariant: work bound asserted in CI; latency run measured; group commit decided
+  from a real-disk measurement (RFC question 8).
+- Exit: CI work bound; latency run figures recorded against the targets.
+
+### Phase 11 — synchronous maintenance
+
+- Chunked append-only delta with sorted-run `RowId` index, overflow dictionary, generations;
+  bitmap and dirty-set root of persistent maps; per-row prune; failure semantics
+  (`catch_unwind`, per-representation `applied_through`, disconnect); lifecycle handover.
+- Loom models: generation swap, root publication, handover.
+- Exit: exit criterion 3; commit latency within the Phase 10 targets.
+
+### Phase 12 — columnar results
+
+- `ResultSet` as batches; row view at the API boundary; reference evaluator produces batches.
+- Exit: V3 re-run recorded.
+
+### Phase 13 — manifest v2, recovery v2, LSM row store
+
+- Manifest v2 components, `rebuild-required`, recovery v2.
+- LSM: memtable (Phase 11 structures), runs with Bloom filters and block index, leveled
+  compaction in bounded steps, key index LSM, decoded-block cache, checkpoints as flushes.
+- Exit: crash loop 20/20 with LSM tables; data 4× the memory budget; differential suite.
+
+### Phase 14 — persisted representations
+
+- Projection segments and index bitmaps as manifest components; WAL retention across
+  components; `rebuild-required` for laggards.
+- Exit: recovery loads representations (exit criterion 6); WAL retention tests.
+
+### Phase 15 — column-primary tables
+
+- 15a: persisted segments, generations, forced compaction, key index; append-only.
+- 15b: updates and deletes, timestamped delete bitmaps, generation retention to the version
+  horizon.
+- Exit: exit criteria 1 and 2 for column-primary tables.
+
+### Phase 16 — schema evolution
+
+- `ADD COLUMN` with default, `RENAME COLUMN`, `DROP COLUMN` as catalog records; schema versions
+  in runs and segments; compaction drops dropped columns.
+
+### Phase 17 — measurements and review
+
+- V1–V4, latency run, write amplification, recovery, larger-than-memory scans and lookups, LSM
+  vs. P0 point and range reads; findings; P1 review brief with the decisions taken by agent
+  judgment.
+
+## 3. Risks
+
+| Risk | Mitigation |
+| --- | --- |
+| LSM and column-primary together are the largest P1 items | Interface and reference first (Phase 8), shared durability model, differential tests between authorities |
+| Synchronous maintenance lengthens commits | Gated by the lock-hold invariant (Phase 10); group commit decided from measurement |
+| Non-blocking structures are subtle | Loom models for every publication protocol; proptests against the reference |
+| Recovery with several components | Manifest v2 and recovery v2 before persisted representations; crash loop per phase |
+| Scope | Phases are ordered so that each one leaves the engine working; 15b and 16 can move to P2 if needed, recorded in the review brief |
