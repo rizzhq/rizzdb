@@ -14,9 +14,10 @@ use nexdb_core::{
 use nexdb_log::{MutationOp, Record};
 
 use crate::EngineInner;
+use crate::locks::LockClass;
 use crate::registry::SnapshotPin;
 use crate::stream::Subscription;
-use crate::sync::{Arc, Ordering, RwLock, read, write};
+use crate::sync::{Arc, Ordering, RwLock};
 
 /// Lifecycle of a projection (shared with Phase 5 indexes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -211,7 +212,7 @@ impl EngineInner {
     /// One maintenance step for one projection; returns whether it made progress.
     pub(crate) fn maintain_projection(&self, state: &RwLock<ProjectionState>) -> bool {
         let (lifecycle, def, types) = {
-            let s = read(state);
+            let s = self.locks.read(state, LockClass::Projection);
             (s.lifecycle, s.def.clone(), s.types.clone())
         };
         if lifecycle == Lifecycle::Registered {
@@ -220,7 +221,7 @@ impl EngineInner {
             };
             let segment = self.build_segment(&def, &types, tb);
             drop(pin);
-            let mut s = write(state);
+            let mut s = self.locks.write(state, LockClass::Projection);
             s.delta = DeltaStore::for_segment(&segment);
             s.segment = Some(segment);
             s.complete_through = tb;
@@ -236,10 +237,13 @@ impl EngineInner {
             };
             return true;
         }
-        let mut progress = write(state).pump(self.config.pump_batch, &self.projection_stats);
+        let mut progress = self
+            .locks
+            .write(state, LockClass::Projection)
+            .pump(self.config.pump_batch, &self.projection_stats);
         // Compaction Finish, or Begin.
         let (pending, requested, epoch) = {
-            let s = read(state);
+            let s = self.locks.read(state, LockClass::Projection);
             (
                 s.pending.is_some(),
                 s.compact_requested && s.lifecycle != Lifecycle::Registered,
@@ -247,7 +251,7 @@ impl EngineInner {
             )
         };
         if pending {
-            let mut s = write(state);
+            let mut s = self.locks.write(state, LockClass::Projection);
             if let Some(p) = s.pending.take() {
                 let t0 = s.segment.as_ref().map_or(Timestamp::ZERO, |seg| seg.t0());
                 debug_assert_eq!(
@@ -272,7 +276,7 @@ impl EngineInner {
                 crate::registry::SnapshotRegistry::pin_current(&self.registry, &self.visible_ts);
             let t0 = pin.ts();
             let segment = self.build_segment(&def, &types, t0);
-            let mut s = write(state);
+            let mut s = self.locks.write(state, LockClass::Projection);
             if s.epoch == epoch && s.lifecycle != Lifecycle::Registered {
                 s.pending = Some(Pending {
                     segment,
@@ -284,7 +288,7 @@ impl EngineInner {
             progress = true;
         }
         let visible = Timestamp::new(self.visible_ts.load(Ordering::Acquire));
-        let mut s = write(state);
+        let mut s = self.locks.write(state, LockClass::Projection);
         if s.lifecycle == Lifecycle::CatchingUp && s.complete_through >= visible {
             s.lifecycle = Lifecycle::Ready;
         }
@@ -295,7 +299,7 @@ impl EngineInner {
     /// released).
     pub(crate) fn prune_projections(&self, horizon: Timestamp) {
         for state in self.projection_states() {
-            let mut s = write(&state);
+            let mut s = self.locks.write(&state, LockClass::Projection);
             s.delta.prune(horizon);
             s.pruned = s.pruned.max(horizon);
         }
@@ -304,16 +308,25 @@ impl EngineInner {
     /// Requests a compaction of `p` (performed by maintenance in two steps).
     pub(crate) fn request_compaction(&self, p: ProjectionId) {
         if let Some(state) = self.projection_state(p) {
-            write(&state).compact_requested = true;
+            self.locks
+                .write(&state, LockClass::Projection)
+                .compact_requested = true;
         }
     }
 
     pub(crate) fn projection_states(&self) -> Vec<Arc<RwLock<ProjectionState>>> {
-        read(&self.projections).values().cloned().collect()
+        self.locks
+            .read(&self.projections, LockClass::Projection)
+            .values()
+            .cloned()
+            .collect()
     }
 
     pub(crate) fn projection_state(&self, p: ProjectionId) -> Option<Arc<RwLock<ProjectionState>>> {
-        read(&self.projections).get(&p).cloned()
+        self.locks
+            .read(&self.projections, LockClass::Projection)
+            .get(&p)
+            .cloned()
     }
 }
 

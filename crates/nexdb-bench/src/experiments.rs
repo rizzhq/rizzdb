@@ -568,10 +568,22 @@ pub fn v2(
 
 /// A loaded 1M-row engine with a maintenance thread, for V2 and the latency run.
 pub fn background_engine(rows: i64, seed: u64) -> (Engine, Arc<ThreadExecutor>, Arc<SimVfs>) {
+    background_engine_with(rows, seed, true)
+}
+
+/// [`background_engine`] with lock statistics on or off (Phase 8 overhead check).
+pub fn background_engine_with(
+    rows: i64,
+    seed: u64,
+    lock_stats: bool,
+) -> (Engine, Arc<ThreadExecutor>, Arc<SimVfs>) {
     let executor = ThreadExecutor::new();
     let vfs = Arc::new(SimVfs::new(seed));
-    let engine =
-        Engine::create(vfs.clone(), engine_config(Some(executor.clone()))).expect("create");
+    let config = nexdb_txn::EngineConfig {
+        lock_stats,
+        ..engine_config(Some(executor.clone()))
+    };
+    let engine = Engine::create(vfs.clone(), config).expect("create");
     setup(&engine, rows, seed);
     (engine, executor, vfs)
 }
@@ -598,6 +610,75 @@ pub struct Latencies {
     pub compaction_mean: Duration,
     /// Committed transactions per second.
     pub commits_per_s: f64,
+    /// Per lock class, recorded during the run only (ADR 0019; empty with lock statistics
+    /// off).
+    pub locks: Vec<LockLine>,
+}
+
+/// One lock class of the latency run (Phase 8 exit criterion 5).
+#[derive(Debug, Default)]
+pub struct LockLine {
+    /// The lock class.
+    pub class: String,
+    /// Holds during the run.
+    pub holds: u64,
+    /// Hold p50, p99 and p99.9 (upper bounds of the log2 histogram buckets) and the maximum.
+    pub hold: [Duration; 4],
+    /// Mean hold.
+    pub hold_mean: Duration,
+    /// Mean and maximum wait.
+    pub wait: [Duration; 2],
+    /// Maximum work (rows) per hold since engine start.
+    pub max_work: u64,
+    /// The hold-time histogram during the run, as (bucket upper bound in µs, holds), non-empty
+    /// buckets only.
+    pub histogram: Vec<(u64, u64)>,
+}
+
+/// The lock statistics accumulated between `before` and `after` (maxima are since start).
+fn lock_lines(
+    before: &[(nexdb_txn::LockClass, nexdb_txn::LockStatsSnapshot)],
+    after: Vec<(nexdb_txn::LockClass, nexdb_txn::LockStatsSnapshot)>,
+) -> Vec<LockLine> {
+    after
+        .into_iter()
+        .zip(before)
+        .filter(|((_, a), _)| a.count > 0)
+        .map(|((class, a), (_, b))| {
+            let mut d = a.clone();
+            d.count -= b.count;
+            d.hold_total -= b.hold_total;
+            d.wait_total -= b.wait_total;
+            for (h, o) in d.histogram.iter_mut().zip(&b.histogram) {
+                *h -= o;
+            }
+            LockLine {
+                class: format!("{class:?}"),
+                holds: d.count,
+                hold: [
+                    d.hold_quantile(0.5),
+                    d.hold_quantile(0.99),
+                    d.hold_quantile(0.999),
+                    d.hold_max,
+                ],
+                hold_mean: d.hold_mean(),
+                wait: [
+                    d.wait_total
+                        .checked_div(u32::try_from(d.count.max(1)).unwrap_or(u32::MAX))
+                        .unwrap_or_default(),
+                    d.wait_max,
+                ],
+                max_work: d.max_work,
+                histogram: d
+                    .histogram
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, n)| **n > 0)
+                    .map(|(i, n)| (1u64 << i, *n))
+                    .collect(),
+            }
+        })
+        .collect()
 }
 
 fn logical_bytes(row: Option<&nexdb_core::Row>) -> usize {
@@ -614,8 +695,15 @@ fn logical_bytes(row: Option<&nexdb_core::Row>) -> usize {
 /// The latency run: paced writers, readers doing point reads, index lookups and column
 /// aggregates (no row-path full scans), GC and compaction in the background.
 #[allow(clippy::too_many_lines)]
-pub fn latency(rows: i64, window: Duration, commit_rate: f64, seed: u64) -> Latencies {
-    let (engine, executor, vfs) = background_engine(rows, seed);
+pub fn latency(
+    rows: i64,
+    window: Duration,
+    commit_rate: f64,
+    seed: u64,
+    lock_stats: bool,
+) -> Latencies {
+    let (engine, executor, vfs) = background_engine_with(rows, seed, lock_stats);
+    let locks0 = engine.lock_stats();
     let zipf = Zipf::default();
     let wal0 = vfs.appended_bytes("wal-");
     let ckpt0 = vfs.appended_bytes("checkpoint-");
@@ -829,6 +917,7 @@ pub fn latency(rows: i64, window: Duration, commit_rate: f64, seed: u64) -> Late
             Duration::from_nanos(nanos / u64::try_from(builds.max(1)).expect("fits"));
         out.commits_per_s = commits.load(Ordering::Relaxed) as f64 / elapsed;
     }
+    out.locks = lock_lines(&locks0, engine.lock_stats());
     drop(engine);
     assert!(executor.panics().is_empty(), "{:?}", executor.panics());
     println!("latency run: {out:#?}");

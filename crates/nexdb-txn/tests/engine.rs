@@ -611,3 +611,50 @@ fn engine_with_thread_executor_shuts_down_cleanly() {
     drop(e);
     assert!(executor.panics().is_empty());
 }
+
+/// Phase 8 exit criterion 5: per lock class, holds, the maximum hold and the maximum work per
+/// hold are recorded (GC rows, keep-set rows, checkpoint rows); nothing with recording off.
+#[test]
+fn lock_stats_cover_every_class() {
+    use nexdb_txn::LockClass;
+    for enabled in [true, false] {
+        let vfs = SimVfs::new(1);
+        let e = Engine::create(
+            Arc::new(vfs.clone()),
+            EngineConfig {
+                lock_stats: enabled,
+                ..config()
+            },
+        )
+        .unwrap();
+        let (t, _) = e.create_table(kv("kv")).unwrap();
+        e.create_projection("p", t, vec![ColumnId::ZERO]).unwrap();
+        e.create_index("i", t, ColumnId::ZERO).unwrap();
+        let mut tx = e.begin();
+        for k in 0..50 {
+            tx.insert(t, row(k, "x")).unwrap();
+        }
+        tx.commit().unwrap();
+        e.maintain();
+        e.maintain();
+        let _ = e.begin().scan(t).unwrap();
+        e.gc();
+        e.checkpoint().unwrap();
+        let stats: std::collections::BTreeMap<_, _> = e.lock_stats().into_iter().collect();
+        assert_eq!(stats.len(), LockClass::ALL.len());
+        if !enabled {
+            assert!(stats.values().all(|s| s.count == 0), "{stats:#?}");
+            continue;
+        }
+        for (class, s) in &stats {
+            assert!(s.count > 0, "{class:?} recorded no hold");
+            assert_eq!(s.histogram.iter().sum::<u64>(), s.count, "{class:?}");
+            assert!(s.hold_max >= s.hold_quantile(0.5), "{class:?}");
+        }
+        assert!(
+            stats[&LockClass::Authority].max_work >= 50,
+            "scan, GC, keep-set rows"
+        );
+        assert!(stats[&LockClass::Commit].max_work >= 50, "checkpoint rows");
+    }
+}

@@ -11,6 +11,7 @@ mod columnar;
 mod conflict;
 mod executor;
 mod index;
+pub mod locks;
 mod projection;
 mod reference;
 pub mod registry;
@@ -23,6 +24,7 @@ mod txn;
 pub use authority::Authority;
 pub use executor::{Executor, Step, TaskHandle, ThreadExecutor};
 pub use index::IndexStats;
+pub use locks::{LockClass, LockStatsSnapshot};
 pub use projection::{Lifecycle, ProjectionStats};
 pub use registry::{SnapshotPin, SnapshotRegistry};
 pub use repr::Representation;
@@ -38,7 +40,7 @@ use nexdb_log::{CatalogChange, CatalogRecord, Durable, DurableConfig, Record, Vf
 
 use crate::reference::RefAuthority;
 use crate::store::{CatalogEntry, IndexEntry, ProjectionEntry, Store, apply_ddl_and_publish};
-use crate::sync::{Arc, AtomicBool, AtomicU64, Ordering, RwLock, read, write};
+use crate::sync::{Arc, AtomicBool, AtomicU64, Ordering, RwLock};
 
 /// Engine configuration.
 #[derive(Clone)]
@@ -57,6 +59,8 @@ pub struct EngineConfig {
     /// authority (Phase 8), which supports inserts only. Not persisted: reopening a database
     /// must pass the same list.
     pub columnar_tables: Vec<String>,
+    /// Records lock wait and hold times per lock class (ADR 0019; measurement only).
+    pub lock_stats: bool,
 }
 
 impl Default for EngineConfig {
@@ -68,6 +72,7 @@ impl Default for EngineConfig {
             pump_batch: 1_024,
             executor: None,
             columnar_tables: Vec::new(),
+            lock_stats: true,
         }
     }
 }
@@ -81,6 +86,7 @@ impl std::fmt::Debug for EngineConfig {
             .field("pump_batch", &self.pump_batch)
             .field("executor", &self.executor.is_some())
             .field("columnar_tables", &self.columnar_tables)
+            .field("lock_stats", &self.lock_stats)
             .finish()
     }
 }
@@ -189,6 +195,9 @@ pub struct EngineInner {
     /// The catalog and every table's authority (Phase 8: a catalog lock, not held across row
     /// work).
     pub(crate) store: RwLock<Store>,
+    /// Lock wait and hold statistics (ADR 0019), shared with authorities, the registry and
+    /// subscriptions.
+    pub(crate) locks: std::sync::Arc<locks::LockStats>,
     registry: Arc<SnapshotRegistry>,
     next_txn_id: AtomicU64,
 }
@@ -203,6 +212,7 @@ impl std::fmt::Debug for EngineInner {
 
 impl EngineInner {
     fn from_durable(durable: Durable, config: EngineConfig) -> Self {
+        let locks = std::sync::Arc::new(locks::LockStats::new(config.lock_stats));
         let state = durable.state();
         let mut store = Store::default();
         // Catalog versions follow DDL order: sort all DDL timestamps (distinct, checked by the
@@ -230,8 +240,13 @@ impl EngineInner {
         }
         for table in state.tables.values() {
             let version = version_of(table.created_at);
-            let authority =
-                Self::new_authority(&config, &table.def, table.created_at, table.next_sequence);
+            let authority = Self::new_authority(
+                &config,
+                &locks,
+                &table.def,
+                table.created_at,
+                table.next_sequence,
+            );
             for (id, (ts, row)) in &table.rows {
                 authority.restore(*id, *ts, row.clone());
             }
@@ -290,7 +305,8 @@ impl EngineInner {
             visible_ts: AtomicU64::new(visible),
             conflict_horizon: std::sync::atomic::AtomicU64::new(0),
             store: RwLock::new(store),
-            registry: SnapshotRegistry::new(),
+            registry: SnapshotRegistry::with_locks(locks.clone()),
+            locks,
             next_txn_id: AtomicU64::new(next_txn),
         }
     }
@@ -300,19 +316,40 @@ impl EngineInner {
     /// reference authority.
     fn new_authority(
         config: &EngineConfig,
+        locks: &std::sync::Arc<locks::LockStats>,
         def: &TableDef,
         created_at: Timestamp,
         next_sequence: u64,
     ) -> std::sync::Arc<dyn Authority> {
+        let (def, locks) = (def.clone(), locks.clone());
         if config.columnar_tables.contains(&def.name) {
             std::sync::Arc::new(columnar::AppendOnlyColumnar::new(
-                def.clone(),
+                def,
                 created_at,
                 next_sequence,
+                locks,
             ))
         } else {
-            std::sync::Arc::new(RefAuthority::new(def.clone(), created_at, next_sequence))
+            std::sync::Arc::new(RefAuthority::new(def, created_at, next_sequence, locks))
         }
+    }
+
+    /// Read-locks the store, timed (ADR 0019).
+    pub(crate) fn store_read(&self) -> locks::Timed<'_, crate::sync::RwLockReadGuard<'_, Store>> {
+        self.locks.read(&self.store, LockClass::Store)
+    }
+
+    /// Locks the commit section, timed; `None` if the mutex is poisoned.
+    pub(crate) fn commit_section(
+        &self,
+    ) -> Option<locks::Timed<'_, std::sync::MutexGuard<'_, CommitSection>>> {
+        self.locks.lock_std(&self.commit, LockClass::Commit)
+    }
+
+    /// Per lock class: hold-time histogram, maximum hold, maximum work per hold, and wait
+    /// times (ADR 0019; all zero with `EngineConfig::lock_stats` off).
+    pub fn lock_stats(&self) -> Vec<(LockClass, LockStatsSnapshot)> {
+        self.locks.snapshot()
     }
 
     /// Subscribes to the commit stream at the current snapshot: returns `Tb = visible_ts`, a pin
@@ -321,11 +358,14 @@ impl EngineInner {
     pub fn subscribe_at_current(
         &self,
     ) -> Result<(Timestamp, SnapshotPin, std::sync::Arc<Subscription>)> {
-        let Ok(mut section) = self.commit.lock() else {
+        let Some(mut section) = self.commit_section() else {
             return Err(Error::Poisoned);
         };
         let pin = SnapshotRegistry::pin_current(&self.registry, &self.visible_ts);
-        let sub = std::sync::Arc::new(Subscription::new(self.config.stream_capacity));
+        let sub = std::sync::Arc::new(Subscription::with_locks(
+            self.config.stream_capacity,
+            self.locks.clone(),
+        ));
         section.subscriptions.push(sub.clone());
         Ok((pin.ts(), pin, sub))
     }
@@ -367,19 +407,19 @@ impl EngineInner {
     /// A projection's current coverage (`None` while not built).
     pub fn projection_coverage(&self, p: ProjectionId) -> Option<nexdb_core::SnapshotInterval> {
         let state = self.projection_state(p)?;
-        read(&state).coverage()
+        self.locks.read(&state, LockClass::Projection).coverage()
     }
 
     /// Number of rows with delta versions in a projection (Phase 7 measurements).
     pub fn projection_delta_len(&self, p: ProjectionId) -> Option<usize> {
         let state = self.projection_state(p)?;
-        Some(read(&state).delta.rows())
+        Some(self.locks.read(&state, LockClass::Projection).delta.rows())
     }
 
     /// A projection's lifecycle state.
     pub fn projection_lifecycle(&self, p: ProjectionId) -> Option<Lifecycle> {
         let state = self.projection_state(p)?;
-        Some(read(&state).lifecycle)
+        Some(self.locks.read(&state, LockClass::Projection).lifecycle)
     }
 
     /// Run-wide projection counters.
@@ -390,13 +430,13 @@ impl EngineInner {
     /// An index's current coverage (`None` while not built).
     pub fn index_coverage(&self, i: IndexId) -> Option<nexdb_core::SnapshotInterval> {
         let state = self.index_state(i)?;
-        read(&state).coverage()
+        self.locks.read(&state, LockClass::Index).coverage()
     }
 
     /// An index's lifecycle state.
     pub fn index_lifecycle(&self, i: IndexId) -> Option<Lifecycle> {
         let state = self.index_state(i)?;
-        Some(read(&state).lifecycle)
+        Some(self.locks.read(&state, LockClass::Index).lifecycle)
     }
 
     /// Run-wide index counters.
@@ -431,7 +471,7 @@ impl EngineInner {
         self.wait_until_covered(
             || {
                 self.projection_state(p)
-                    .map(|state| read(&state).coverage())
+                    .map(|state| self.locks.read(&state, LockClass::Projection).coverage())
             },
             ts,
             timeout,
@@ -446,7 +486,10 @@ impl EngineInner {
     /// As [`EngineInner::wait_for_coverage`].
     pub fn wait_for_index(&self, i: IndexId, ts: Timestamp, timeout: std::time::Duration) -> bool {
         self.wait_until_covered(
-            || self.index_state(i).map(|state| read(&state).coverage()),
+            || {
+                self.index_state(i)
+                    .map(|state| self.locks.read(&state, LockClass::Index).coverage())
+            },
             ts,
             timeout,
             &format!("index {i}"),
@@ -531,7 +574,7 @@ impl EngineInner {
     /// Number of live commit-stream subscriptions (tests: cancelled ones are dropped on the next
     /// publish).
     pub fn subscription_count(&self) -> usize {
-        self.commit.lock().map_or(0, |s| s.subscriptions.len())
+        self.commit_section().map_or(0, |s| s.subscriptions.len())
     }
 
     /// Number of pinned snapshots.
@@ -541,7 +584,7 @@ impl EngineInner {
 
     /// Creates a table (auto-commit DDL).
     pub fn create_table(&self, input: TableDefInput) -> Result<(TableId, Timestamp)> {
-        let Ok(mut section) = self.commit.lock() else {
+        let Some(mut section) = self.commit_section() else {
             return Err(Error::Poisoned);
         };
         if self.poisoned.load(Ordering::Acquire) {
@@ -549,7 +592,7 @@ impl EngineInner {
         }
         // One store read for the id, version and name check (the commit lock keeps them stable).
         let (def, version) = {
-            let store = read(&self.store);
+            let store = self.store_read();
             let id = TableId::new(u32::try_from(store.catalog.tables.len()).map_err(|_| {
                 Error::InvalidSchema {
                     message: "too many tables".to_owned(),
@@ -588,8 +631,9 @@ impl EngineInner {
             catalog_version: version,
             change: CatalogChange::CreateTable(def.clone()),
         });
-        let authority = Self::new_authority(&self.config, &def, commit_ts, 0);
+        let authority = Self::new_authority(&self.config, &self.locks, &def, commit_ts, 0);
         apply_ddl_and_publish(
+            &self.locks,
             &self.store,
             &self.visible_ts,
             commit_ts,
@@ -615,14 +659,14 @@ impl EngineInner {
         table: TableId,
         columns: Vec<ColumnId>,
     ) -> Result<(ProjectionId, Timestamp)> {
-        let Ok(mut section) = self.commit.lock() else {
+        let Some(mut section) = self.commit_section() else {
             return Err(Error::Poisoned);
         };
         if self.poisoned.load(Ordering::Acquire) {
             return Err(Error::Poisoned);
         }
         let (def, version) = {
-            let store = read(&self.store);
+            let store = self.store_read();
             let latest = store.catalog.latest_catalog_version();
             let table_def = store.catalog.table_def(latest, table)?;
             let id = ProjectionId::new(u32::try_from(store.catalog.projections.len()).map_err(
@@ -667,7 +711,8 @@ impl EngineInner {
         let id = def.id;
         let state = projection::ProjectionState::new(
             def.clone(),
-            &read(&self.store)
+            &self
+                .store_read()
                 .catalog
                 .table_def(version, def.table)
                 .cloned()
@@ -679,6 +724,7 @@ impl EngineInner {
             change: CatalogChange::CreateProjection(def.clone()),
         });
         apply_ddl_and_publish(
+            &self.locks,
             &self.store,
             &self.visible_ts,
             commit_ts,
@@ -691,7 +737,9 @@ impl EngineInner {
             },
             || {
                 // Inserted before publication, so a snapshot that sees the projection finds it.
-                write(&self.projections).insert(id, Arc::new(RwLock::new(state)));
+                self.locks
+                    .write(&self.projections, LockClass::Projection)
+                    .insert(id, Arc::new(RwLock::new(state)));
                 section.publish(&published);
             },
         );
@@ -705,14 +753,14 @@ impl EngineInner {
         table: TableId,
         column: ColumnId,
     ) -> Result<(IndexId, Timestamp)> {
-        let Ok(mut section) = self.commit.lock() else {
+        let Some(mut section) = self.commit_section() else {
             return Err(Error::Poisoned);
         };
         if self.poisoned.load(Ordering::Acquire) {
             return Err(Error::Poisoned);
         }
         let (def, version) = {
-            let store = read(&self.store);
+            let store = self.store_read();
             let latest = store.catalog.latest_catalog_version();
             let table_def = store.catalog.table_def(latest, table)?;
             let id = IndexId::new(u32::try_from(store.catalog.indexes.len()).map_err(|_| {
@@ -750,6 +798,7 @@ impl EngineInner {
         let id = def.id;
         let state = index::IndexState::new(def.clone());
         apply_ddl_and_publish(
+            &self.locks,
             &self.store,
             &self.visible_ts,
             commit_ts,
@@ -762,7 +811,9 @@ impl EngineInner {
             },
             || {
                 // Inserted before publication, so a snapshot that sees the index finds it.
-                write(&self.indexes).insert(id, Arc::new(RwLock::new(state)));
+                self.locks
+                    .write(&self.indexes, LockClass::Index)
+                    .insert(id, Arc::new(RwLock::new(state)));
                 section.publish(&record);
             },
         );
@@ -790,13 +841,16 @@ impl EngineInner {
 
     /// Writes a checkpoint of the committed state.
     pub fn checkpoint(&self) -> Result<()> {
-        let Ok(mut section) = self.commit.lock() else {
+        let Some(mut section) = self.commit_section() else {
             return Err(Error::Poisoned);
         };
         if self.poisoned.load(Ordering::Acquire) {
             return Err(Error::Poisoned);
         }
-        section.durable.checkpoint()
+        // Checkpoint rows are work under the commit mutex (ADR 0019).
+        let rows = section.durable.checkpoint_rows()?;
+        section.work(rows);
+        Ok(())
     }
 
     /// Number of keys in a table's key index (tests and measurements).
@@ -819,12 +873,12 @@ impl EngineInner {
 
     /// A table's authority, if the table exists (store lock released on return).
     pub(crate) fn authority(&self, table: TableId) -> Option<std::sync::Arc<dyn Authority>> {
-        read(&self.store).tables.get(&table).cloned()
+        self.store_read().tables.get(&table).cloned()
     }
 
     /// Every table's authority (store lock released on return).
     pub(crate) fn authorities(&self) -> Vec<std::sync::Arc<dyn Authority>> {
-        read(&self.store).tables.values().cloned().collect()
+        self.store_read().tables.values().cloned().collect()
     }
 }
 

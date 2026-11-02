@@ -12,9 +12,10 @@ use roaring::RoaringTreemap;
 
 use crate::EngineInner;
 use crate::authority::Authority;
+use crate::locks::{LockClass, LockStats};
 use crate::projection::Lifecycle;
 use crate::stream::Subscription;
-use crate::sync::{Arc, Ordering, RwLock, read, write};
+use crate::sync::{Arc, Ordering, RwLock};
 
 /// Value → `RowId.sequence` of every row that may hold it (a superset).
 pub(crate) type Bitmaps = BTreeMap<Value, RoaringTreemap>;
@@ -318,10 +319,11 @@ impl IndexState {
 /// Coverage check and `Arc` clone under one read-lock acquisition (ADR 0008: atomic capture).
 /// Queries and the loom model both go through this function.
 pub(crate) fn capture(
+    locks: &LockStats,
     state: &RwLock<IndexState>,
     ts: Timestamp,
 ) -> Result<Captured, Option<SnapshotInterval>> {
-    read(state).capture(ts)
+    locks.read(state, LockClass::Index).capture(ts)
 }
 
 /// What a query captures from an index: bitmaps and dirty set of the same state.
@@ -338,7 +340,7 @@ impl EngineInner {
     /// One maintenance step for one index; returns whether it made progress.
     pub(crate) fn maintain_index(&self, state: &RwLock<IndexState>) -> bool {
         let (lifecycle, def, epoch) = {
-            let s = read(state);
+            let s = self.locks.read(state, LockClass::Index);
             (s.lifecycle, s.def.clone(), s.epoch)
         };
         let progress = if lifecycle == Lifecycle::Registered {
@@ -356,15 +358,23 @@ impl EngineInner {
                     .insert(id.sequence);
             }
             drop(pin);
-            if !write(state).install(epoch, tb, bitmaps, sub, &self.index_stats) {
+            if !self.locks.write(state, LockClass::Index).install(
+                epoch,
+                tb,
+                bitmaps,
+                sub,
+                &self.index_stats,
+            ) {
                 return true; // a rebuild request arrived during the build
             }
             true
         } else {
-            write(state).pump(self.config.pump_batch, &self.index_stats)
+            self.locks
+                .write(state, LockClass::Index)
+                .pump(self.config.pump_batch, &self.index_stats)
         };
         let visible = Timestamp::new(self.visible_ts.load(Ordering::Acquire));
-        let mut s = write(state);
+        let mut s = self.locks.write(state, LockClass::Index);
         if s.lifecycle == Lifecycle::CatchingUp && s.complete_through >= visible {
             s.lifecycle = Lifecycle::Ready;
         }
@@ -376,7 +386,7 @@ impl EngineInner {
     pub(crate) fn prune_indexes(&self, horizon: Timestamp) {
         for state in self.index_states() {
             let (def, epoch) = {
-                let s = read(&state);
+                let s = self.locks.read(&state, LockClass::Index);
                 if s.lifecycle == Lifecycle::Registered {
                     continue;
                 }
@@ -384,24 +394,35 @@ impl EngineInner {
             };
             let authority = self.authority(def.table).expect("indexed table exists");
             let keep = KeepSets::compute(&*authority, &def, horizon, epoch);
-            write(&state).apply_prune(&keep, &self.index_stats);
+            let mut s = self.locks.write(&state, LockClass::Index);
+            s.apply_prune(&keep, &self.index_stats);
+            s.work(keep.rows.len());
         }
     }
 
     /// Resets an index; maintenance rebuilds it.
     pub(crate) fn request_rebuild(&self, i: IndexId) {
         if let Some(state) = self.index_state(i) {
-            write(&state).reset(&self.index_stats);
+            self.locks
+                .write(&state, LockClass::Index)
+                .reset(&self.index_stats);
             self.index_stats.rebuilds.fetch_add(1, Ordering::Relaxed);
         }
     }
 
     pub(crate) fn index_states(&self) -> Vec<Arc<RwLock<IndexState>>> {
-        read(&self.indexes).values().cloned().collect()
+        self.locks
+            .read(&self.indexes, LockClass::Index)
+            .values()
+            .cloned()
+            .collect()
     }
 
     pub(crate) fn index_state(&self, i: IndexId) -> Option<Arc<RwLock<IndexState>>> {
-        read(&self.indexes).get(&i).cloned()
+        self.locks
+            .read(&self.indexes, LockClass::Index)
+            .get(&i)
+            .cloned()
     }
 }
 
@@ -409,6 +430,7 @@ impl EngineInner {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::sync::read;
     use crate::{Engine, EngineConfig, ReadTxn};
     use nexdb_core::{ColumnDef, ColumnId, DataType, Row, TableDefInput, TableId};
     use nexdb_log::SimVfs;
@@ -641,6 +663,7 @@ mod loom_tests {
     use crate::reference::RefAuthority;
     use crate::store::{CatalogEntry, Store, apply_and_publish};
     use crate::sync::AtomicU64;
+    use crate::sync::{read, write};
     use nexdb_core::{
         CatalogVersion, ColumnDef, ColumnId, DataType, PartitionId, Row, RowId, TableDef, TableId,
         TxnId,
@@ -682,7 +705,12 @@ mod loom_tests {
             primary_key: ColumnId::ZERO,
         };
         let mut store = Store::default();
-        let authority = std::sync::Arc::new(RefAuthority::new(table.clone(), Timestamp::new(1), 0));
+        let authority = std::sync::Arc::new(RefAuthority::new(
+            table.clone(),
+            Timestamp::new(1),
+            0,
+            std::sync::Arc::default(),
+        ));
         store.add_table(
             CatalogEntry {
                 commit_ts: Timestamp::new(1),
@@ -734,6 +762,7 @@ mod loom_tests {
             let writer = loom::thread::spawn(move || {
                 let record = commit(3, "b");
                 apply_and_publish(
+                    &LockStats::default(),
                     &st,
                     &vis,
                     Timestamp::new(3),
@@ -789,7 +818,7 @@ mod loom_tests {
             let stats = std::sync::Arc::new(IndexStats::default());
             let ix = state.clone();
             let resetter = loom::thread::spawn(move || write(&ix).reset(&stats));
-            if let Ok(captured) = capture(&state, Timestamp::new(2)) {
+            if let Ok(captured) = capture(&LockStats::default(), &state, Timestamp::new(2)) {
                 assert!(
                     captured
                         .bitmaps
