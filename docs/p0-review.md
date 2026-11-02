@@ -146,3 +146,13 @@ limitation, a torn frame embedding a valid frame).
 5. **Run length** (question 5): **no multi-hour run.** The one-hour run (17 719 observations,
    0 divergences) plus the 10-minute runs after Phases 7b and 7c are accepted as sufficient
    for P0; the plan deviation stays recorded.
+6. **Column-primary partitions** (question 6): **a goal of P1**, together with the paged
+   store (the user chose this over the agent's recommendation to design a generic interface
+   in P1 and prototype later). Coupling points to generalize, found at the review: commit
+   conflict checks (`store.changed_after`, `store.key_changed_after`), representation builds
+   (`store.committed_at`), checkpoint and recovery (`DurableState`, rows only), and the query
+   fallback on `NotCovered` (always the row store). Every authoritative representation must
+   offer: changed-after checks by row and key, visible rows at `t`, checkpoint and recovery,
+   and answers for any covered snapshot. Decision 2 (synchronous delta) is a prerequisite.
+   Risk accepted: two authoritative stores in one phase; P1 planning must order the work so
+   the shared interface and its tests come first.
