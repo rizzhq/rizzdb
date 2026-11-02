@@ -254,9 +254,11 @@ copy.
   passes `T0'`; a read at `T` uses the newest generation whose lower bound is at or below `T`,
   so even a scan that starts after the swap can answer an older pinned snapshot (review 1,
   finding 2; review 2, finding 3). There is no fallback below the authority.
-- **Key index** (open question 7): `key → RowId` for uniqueness and point reads, updated
-  synchronously, readable without blocking (section 8.4), persisted with the segments or
-  rebuilt from them on recovery.
+- **Key index** (question 7, decided): the row-primary store's LSM key index
+  (`key → (RowId, commit_ts)`, section 8.2), shared by both authorities: uniqueness at insert
+  time and point reads through `RowId` to a segment position or the delta; its memtable is
+  updated synchronously and read without blocking (section 8.4); its runs are manifest
+  components.
 - **Bounded delta:** compaction is forced when the delta exceeds a size or its oldest version
   exceeds a WAL-volume threshold, so memory and WAL retention stay bounded under sustained
   writes.
@@ -424,8 +426,9 @@ question 9).
    in the segment header and mixed into every frame's CRC** (the SQLite WAL pattern): a frame
    is valid only with its segment's salt, so a crafted value cannot form one. No payload
    transform. Closes the Phase 1 known limitation (section 8.6).
-7. **Column-primary key index:** in memory and rebuilt from segments on recovery, or persisted
-   (and paged) like the segments?
+7. ~~**Column-primary key index.**~~ **Decided 2026-11-02: the same LSM key index as the
+   row-primary store** (`key → (RowId, commit_ts)` runs in the manifest, versioned, not
+   limited by memory; section 8.3).
 8. **Group commit** in P1, or later? (Decided with the step 3 measurements.)
 9. **Schema evolution:** add-column only in P1?
 10. **Storage I/O:** a real file system adapter with buffered I/O first, or direct I/O?
