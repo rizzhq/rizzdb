@@ -17,11 +17,13 @@ needs block reads from real files.
 ### WAL format 2
 
 - **Segment header:** magic `NXWAL\0\0` + format byte (`\x01` or `\x02`), `first_commit_ts:
-  u64`, and in format 2 a `salt: u64` (24 bytes; format 1 headers stay 16 bytes). The format
-  byte selects the layout; a database writes only format 2 and reads both.
+  u64`, and in format 2 a `salt: u64` and a `header_crc: u32` (28 bytes; format 1 headers stay
+  16 bytes). The format byte selects the layout; a database writes only format 2 and reads
+  both.
 - **Frame:** `len: u32 | crc: u32 | payload`, with `crc = crc32c(salt_le ‖ len_le ‖ payload)`
-  in format 2. A frame is valid only with its segment's salt, so a crafted value cannot form a
-  valid frame (closes the Phase 1 known limitation).
+  in format 2. A frame is valid only with its segment's salt, so a crafted value forms a valid
+  frame only with probability 2^-32 for an attacker who cannot read the WAL (closes the Phase 1
+  known limitation in practice).
 - **Salt** from the `Vfs` random source: OS randomness for real files, the seeded RNG in
   `SimVfs` (amends ADR 0011).
 - **Record kinds are versioned** (`kind: u8`, `kind_version: u8`), so physical records could be

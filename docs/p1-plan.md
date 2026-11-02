@@ -137,3 +137,8 @@ first depends on, and closes with a retro. Sizes are rough, for ordering only.
 | Non-blocking structures are subtle | Loom models for every publication protocol; proptests against the reference |
 | Recovery with several components | Manifest v2 and recovery v2 before persisted representations; crash loop per phase |
 | Scope | Phases are ordered so that each one leaves the engine working; 15b and 16 can move to P2 if needed, recorded in the review brief |
+
+## 4. Compatibility
+
+P1 databases (WAL format 2, later manifest v2) cannot be opened by P0 binaries: a P0 reader
+would treat a format 2 segment as a torn tail. P1 binaries open P0 databases and upgrade them.
