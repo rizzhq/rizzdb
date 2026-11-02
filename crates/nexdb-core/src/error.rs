@@ -203,6 +203,14 @@ pub enum Error {
     /// The directory already holds a database.
     #[error("database already exists")]
     DatabaseExists,
+    /// The operation is not supported by the table's authority (Phase 8: updates and deletes
+    /// on the append-only columnar test authority). Raised at operation time; nothing reaches
+    /// the commit.
+    #[error("unsupported: {message}")]
+    Unsupported {
+        /// What is not supported.
+        message: String,
+    },
 }
 
 /// What a [`Error::WriteConflict`] conflicted on.

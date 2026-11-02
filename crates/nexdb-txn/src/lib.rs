@@ -7,6 +7,7 @@
 //! together with a projection or index lock; the pin keeps `read_ts` readable.
 
 pub mod authority;
+mod columnar;
 mod conflict;
 mod executor;
 mod index;
@@ -52,6 +53,10 @@ pub struct EngineConfig {
     pub pump_batch: usize,
     /// Runs the maintenance task in the background; `None` means callers run `maintain()`.
     pub executor: Option<std::sync::Arc<dyn Executor>>,
+    /// **Test only:** names of tables whose authority is the append-only columnar test
+    /// authority (Phase 8), which supports inserts only. Not persisted: reopening a database
+    /// must pass the same list.
+    pub columnar_tables: Vec<String>,
 }
 
 impl Default for EngineConfig {
@@ -62,6 +67,7 @@ impl Default for EngineConfig {
             block_rows: 1_024,
             pump_batch: 1_024,
             executor: None,
+            columnar_tables: Vec::new(),
         }
     }
 }
@@ -74,6 +80,7 @@ impl std::fmt::Debug for EngineConfig {
             .field("block_rows", &self.block_rows)
             .field("pump_batch", &self.pump_batch)
             .field("executor", &self.executor.is_some())
+            .field("columnar_tables", &self.columnar_tables)
             .finish()
     }
 }
@@ -289,13 +296,23 @@ impl EngineInner {
     }
 
     /// Constructs the authority of a table (the only place that names an authority type).
+    /// The columnar test authority if `config.columnar_tables` names the table, else the
+    /// reference authority.
     fn new_authority(
-        _config: &EngineConfig,
+        config: &EngineConfig,
         def: &TableDef,
         created_at: Timestamp,
         next_sequence: u64,
     ) -> std::sync::Arc<dyn Authority> {
-        std::sync::Arc::new(RefAuthority::new(def.clone(), created_at, next_sequence))
+        if config.columnar_tables.contains(&def.name) {
+            std::sync::Arc::new(columnar::AppendOnlyColumnar::new(
+                def.clone(),
+                created_at,
+                next_sequence,
+            ))
+        } else {
+            std::sync::Arc::new(RefAuthority::new(def.clone(), created_at, next_sequence))
+        }
     }
 
     /// Subscribes to the commit stream at the current snapshot: returns `Tb = visible_ts`, a pin

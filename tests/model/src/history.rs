@@ -51,6 +51,9 @@ pub struct HistoryConfig {
     /// Probability that a generated `Scan` becomes an [`Op::Query`] (Phase 6); also makes most
     /// generated values small integers. With 0 no extra random number is drawn.
     pub query_ratio: f64,
+    /// Generates inserts in place of updates and deletes (Phase 8: the append-only columnar
+    /// test authority). With `false` no extra random number is drawn.
+    pub insert_only: bool,
 }
 
 impl Default for HistoryConfig {
@@ -67,6 +70,7 @@ impl Default for HistoryConfig {
             projection_ratio: 0.0,
             index_ratio: 0.0,
             query_ratio: 0.0,
+            insert_only: false,
         }
     }
 }
@@ -633,6 +637,11 @@ pub fn generate(seed: u64, cfg: &HistoryConfig) -> Vec<Op> {
                     key,
                     row: gen_row(&mut rng, cfg.query_ratio > 0.0),
                 },
+                30..70 if cfg.insert_only => Op::Insert {
+                    txn,
+                    key,
+                    row: gen_row(&mut rng, cfg.query_ratio > 0.0),
+                },
                 30..55 => Op::Update {
                     txn,
                     key,
@@ -1033,6 +1042,30 @@ mod tests {
         let mut calls = Vec::new();
         execute_steps(&mut Model::new(), &ops, |_, i| calls.push(i));
         assert_eq!(calls, (0..ops.len()).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn insert_only_histories() {
+        for s in 0..50 {
+            let only = HistoryConfig {
+                insert_only: true,
+                ..HistoryConfig::default()
+            };
+            let ops = generate(s, &only);
+            assert!(
+                !ops.iter()
+                    .any(|op| matches!(op, Op::Update { .. } | Op::Delete { .. })),
+                "seed {s}: an update or delete in an insert-only history"
+            );
+            let explicit = HistoryConfig {
+                insert_only: false,
+                ..HistoryConfig::default()
+            };
+            assert_eq!(
+                generate(s, &explicit),
+                generate(s, &HistoryConfig::default())
+            );
+        }
     }
 
     #[test]

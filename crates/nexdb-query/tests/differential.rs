@@ -232,3 +232,49 @@ fn queries_match_the_reference_on_every_path() {
         );
     }
 }
+
+/// Phase 8 exit criterion 3, query layer: on insert-only histories with `items` on the
+/// append-only columnar test authority, every query equals the reference evaluator on every
+/// path, including the automatic fallback to the authority.
+#[test]
+fn queries_match_the_reference_on_the_columnar_authority() {
+    let cfg = HistoryConfig {
+        insert_only: true,
+        gc_ratio: 0.05,
+        projection_ratio: 0.2,
+        index_ratio: 0.2,
+        query_ratio: 0.3,
+        ..HistoryConfig::default()
+    };
+    let stats = Rc::new(RefCell::new(Stats::default()));
+    seed::for_each_seed(1_000, |s| {
+        let ops = generate(s, &cfg);
+        let expected = execute(&mut Model::new(), &ops);
+        let engine_config = EngineConfig {
+            columnar_tables: vec![nexdb_model::history::ITEMS.to_owned()],
+            ..config()
+        };
+        let engine = Engine::create(Arc::new(SimVfs::new(s)), engine_config).unwrap();
+        let mut target = common::EngineTarget::new(&engine);
+        let st = stats.clone();
+        let e = &engine;
+        target.query_hook = Some(Box::new(move |txn, q| {
+            run_query(e, txn, q, &mut st.borrow_mut())
+        }));
+        let actual = execute(&mut target, &ops);
+        for (i, (a, b)) in actual.iter().zip(&expected).enumerate() {
+            if let Err(m) = result_matches(b, a) {
+                panic!("seed {s} op {i}: {:?}: {m}", ops[i]);
+            }
+        }
+    });
+    let st = stats.borrow();
+    if seed::env_seed().is_none() {
+        assert!(st.queries > 1_500, "queries: {}", st.queries);
+        assert!(
+            st.auto_fallbacks > 0,
+            "auto fallbacks: {}",
+            st.auto_fallbacks
+        );
+    }
+}
