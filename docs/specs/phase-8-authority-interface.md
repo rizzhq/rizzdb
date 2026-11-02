@@ -225,8 +225,8 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
-| 1a | Catalog split, `Authority` trait, `RefAuthority`, construction, coverage, every-commit apply, `ColumnId` assertion | Exit criterion 2 | — | Implemented | |
-| 1b | Reads, builds, GC, fallback and keep-sets through the trait; loom ports | Exit criteria 1, 2 | 1a | Pending | |
+| 1a | Catalog split, `Authority` trait, `RefAuthority`, construction, coverage, every-commit apply, `ColumnId` assertion | Exit criterion 2 | — | Implemented | b4743c1 |
+| 1b | Reads, builds, GC, fallback and keep-sets through the trait; loom ports | Exit criteria 1, 2 | 1a | Implemented | |
 | 2 | Recent-change table, `WriteOp::Delete` with key, debug cross-check, contention test | Exit criterion 4 | 1b | Pending | |
 | 3 | Append-only columnar test authority, `Error::Unsupported`, insert-only differential | Exit criterion 3 | 2 | Pending | |
 | 4 | Lock instrumentation, per-engine stats, latency-run output, overhead check | Exit criterion 5 | 1b | Pending | |
@@ -256,6 +256,22 @@ Item 1a:
   compiling); transaction reads still hold the store lock around authority calls until 1b.
 - The P0 debug assertion "row reclaimed under a pin" in validation needed the version chains;
   it returns with item 2 as an `Authority::get` check.
+
+Item 1b:
+
+- Transaction reads resolve the table under one store read hold (`Txn::resolve`: catalog
+  check, catalog-only work such as `check_row` and range validation, `Arc` clone) and call the
+  authority after releasing it. Index queries and the row-store references of projection and
+  index queries resolve the catalog first and clone the authority in a second short hold (P0's
+  index queries also took the store lock twice).
+- `Txn::update` keeps P0's error order (`RowNotFound` before row-check errors before
+  `PrimaryKeyChanged`): the row check runs under the catalog hold, its result is reported after
+  the visibility check.
+- Index scans recheck and fetch rows with one `Authority::get` per row (no batch fetch in the
+  Phase 8 trait).
+- Loom: the two `store.rs` models read through the released-store pattern; the new
+  `loom_two_table_commit_is_atomic_for_readers` checks atomic multi-table visibility. All three
+  fail when `visible_ts` is published before the apply (checked once by hand).
 
 ## Review log
 
