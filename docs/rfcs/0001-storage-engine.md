@@ -385,8 +385,10 @@ attaching (review finding 8).
   retention: before any segment it still needs is deleted, the checkpointer rewrites its
   manifest entry as **`rebuild-required`** (definition only). Recovery v2 rebuilds such
   components and treats a WAL gap for any other component as corruption (review 2, finding 5).
-- **WAL format 2:** payload masking (open question 6), so a torn frame cannot contain another
-  valid frame, and **versioned record kinds**, so physical page records (if question 1 picks
+- **WAL format 2:** a random 64-bit **salt per segment**, stored in its header and mixed into
+  every frame's CRC (question 6, decided; the SQLite WAL pattern), so a crafted value cannot
+  form a valid frame inside a torn tail (the Phase 1 known limitation), and **versioned record
+  kinds**, so physical page records (if question 1 picks
   page logging) need no format 3; readers keep accepting format 1 segments.
 - **Checkpoint frequency** follows WAL volume (F6).
 
@@ -418,8 +420,10 @@ question 9).
    published through a lock held only for the swap or clone** (no `unsafe`, which the workspace
    forbids; no new dependency; loom-modelable through the `sync` shim). `arc-swap` is the
    upgrade if measurements show contention on the root (section 8.4).
-6. **WAL masking scheme:** XOR with a per-segment random salt, a per-frame sequence number in
-   the header, or both?
+6. ~~**WAL masking scheme.**~~ **Decided 2026-11-02: a random 64-bit salt per segment, stored
+   in the segment header and mixed into every frame's CRC** (the SQLite WAL pattern): a frame
+   is valid only with its segment's salt, so a crafted value cannot form one. No payload
+   transform. Closes the Phase 1 known limitation (section 8.6).
 7. **Column-primary key index:** in memory and rebuilt from segments on recovery, or persisted
    (and paged) like the segments?
 8. **Group commit** in P1, or later? (Decided with the step 3 measurements.)
