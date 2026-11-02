@@ -461,4 +461,34 @@ mod tests {
             vec![manifest_name(1), checkpoint_name(Timestamp::ZERO)]
         );
     }
+
+    #[test]
+    fn holds_data_uses_the_segment_salt() {
+        use crate::record::{CatalogChange, CatalogRecord, Record};
+        use crate::wal::{HEADER_LEN, SegmentHeader};
+        use nexdb_core::{CatalogVersion, TableDef, TableId};
+
+        let vfs = SimVfs::new(1);
+        let mut w =
+            WalWriter::create(Arc::new(vfs.clone()), Timestamp::new(1), 1 << 20, None).unwrap();
+        w.append(&Record::Catalog(CatalogRecord {
+            commit_ts: Timestamp::new(1),
+            catalog_version: CatalogVersion::new(1),
+            change: CatalogChange::CreateTable(TableDef {
+                id: TableId::ZERO,
+                name: "t".to_owned(),
+                columns: vec![],
+                primary_key: nexdb_core::ColumnId::ZERO,
+            }),
+        }))
+        .unwrap();
+        let name = segment_name(Timestamp::new(1));
+        assert!(holds_data(&vfs, &vfs.list().unwrap()).unwrap());
+        let data = vfs.durable_content(&name).unwrap();
+        let header = SegmentHeader::parse(&data).unwrap();
+        let mut resalted = SegmentHeader::new(header.first_commit_ts, !header.salt).encode();
+        resalted.extend_from_slice(&data[HEADER_LEN..]);
+        vfs.overwrite(&name, resalted);
+        assert!(!holds_data(&vfs, &vfs.list().unwrap()).unwrap());
+    }
 }

@@ -332,12 +332,21 @@ fn assert_halt(vfs: &SimVfs, e: &Error) {
     );
 }
 
+/// File names and contents. Recovery recreates the empty segment after the recovered state
+/// with a fresh salt (Phase 9), so a header-only segment is compared without its salt and CRC.
 fn vfs_files(vfs: &SimVfs) -> Vec<(String, Vec<u8>)> {
     use nexdb_log::Vfs;
+    use nexdb_log::wal::{HEADER_LEN, parse_segment_name};
     vfs.list()
         .unwrap()
         .into_iter()
-        .map(|n| (n.clone(), vfs.open(&n).unwrap().read_all().unwrap()))
+        .map(|n| {
+            let mut data = vfs.open(&n).unwrap().read_all().unwrap();
+            if parse_segment_name(&n).is_some() && data.len() == HEADER_LEN {
+                data[16..].fill(0);
+            }
+            (n, data)
+        })
         .collect()
 }
 

@@ -1,21 +1,121 @@
-//! WAL segments: writer and reader (ADR 0002; Phase 1 spec, "WAL").
+//! WAL segments: writer and reader (ADR 0002, 0018; Phase 1 spec, "WAL"; Phase 9 spec).
 
 use std::sync::Arc;
 
 use nexdb_core::{Error, Result, Timestamp};
 
-use crate::codec::{FORMAT_VERSION, KIND_CATALOG, KIND_COMMIT, decode_record, encode_record};
+use crate::codec::{
+    FORMAT_1, KIND_CATALOG, KIND_COMMIT, KIND_VERSION, decode_record, encode_record,
+};
 use crate::probe::{Phase, PhaseProbe, mark};
 use crate::record::Record;
 use crate::vfs::{Vfs, VfsFile};
 
 /// Maximum encoded record size.
 pub const MAX_RECORD: usize = 16 * 1024 * 1024;
-/// Segment header: magic (last byte = segment format version) + `first_commit_ts`.
-pub const SEGMENT_MAGIC: [u8; 8] = *b"NXWAL\0\0\x01";
-/// Segment header length.
-pub const HEADER_LEN: usize = 16;
+/// Segment magic; the format byte follows it.
+pub const SEGMENT_MAGIC: [u8; 7] = *b"NXWAL\0\0";
+/// Segment format this binary writes (ADR 0018). Format 1 segments are read only.
+pub const SEGMENT_FORMAT: u8 = 2;
+/// Header length of a format 1 segment: magic, format byte, `first_commit_ts`.
+pub const HEADER_LEN_V1: usize = 16;
+/// Header length of a format 2 segment: format 1's, then `salt` and `header_crc`.
+pub const HEADER_LEN: usize = 28;
 const FRAME_HEADER: usize = 8;
+
+/// A valid segment header (Phase 9 spec, "Segment header").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SegmentHeader {
+    /// Segment format: 1 (P0, read only) or 2. Record payloads in the segment use the same
+    /// format.
+    pub format: u8,
+    /// Commit timestamp of the segment's first record (also in the file name).
+    pub first_commit_ts: Timestamp,
+    /// Mixed into every frame CRC in format 2, so a frame is valid only in its own segment;
+    /// 0 in format 1, which has no salt.
+    pub salt: u64,
+}
+
+impl SegmentHeader {
+    /// A format 2 header.
+    pub fn new(first_commit_ts: Timestamp, salt: u64) -> Self {
+        Self {
+            format: SEGMENT_FORMAT,
+            first_commit_ts,
+            salt,
+        }
+    }
+
+    /// Length of the encoded header.
+    pub fn header_len(&self) -> usize {
+        if self.format == FORMAT_1 {
+            HEADER_LEN_V1
+        } else {
+            HEADER_LEN
+        }
+    }
+
+    /// The header bytes; format 2 ends with `crc32c` of the bytes before it.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut h = Vec::with_capacity(HEADER_LEN);
+        h.extend_from_slice(&SEGMENT_MAGIC);
+        h.push(self.format);
+        h.extend_from_slice(&self.first_commit_ts.get().to_le_bytes());
+        if self.format != FORMAT_1 {
+            h.extend_from_slice(&self.salt.to_le_bytes());
+            let crc = crc32c::crc32c(&h);
+            h.extend_from_slice(&crc.to_le_bytes());
+        }
+        h
+    }
+
+    /// Parses the header at the start of a segment's bytes. `None` if it is too short, has an
+    /// unknown magic or format byte, or (format 2) its `header_crc` does not match.
+    pub fn parse(data: &[u8]) -> Option<Self> {
+        if data.get(..7)? != SEGMENT_MAGIC {
+            return None;
+        }
+        let format = *data.get(7)?;
+        let ts = Timestamp::new(u64::from_le_bytes(data.get(8..16)?.try_into().ok()?));
+        match format {
+            FORMAT_1 => Some(Self {
+                format,
+                first_commit_ts: ts,
+                salt: 0,
+            }),
+            SEGMENT_FORMAT => {
+                let salt = u64::from_le_bytes(data.get(16..24)?.try_into().ok()?);
+                let crc = u32::from_le_bytes(data.get(24..28)?.try_into().ok()?);
+                (crc32c::crc32c(&data[..24]) == crc).then_some(Self::new(ts, salt))
+            }
+            _ => None,
+        }
+    }
+
+    /// Frame CRC: `crc32c(len_le ‖ payload)` in format 1, `crc32c(salt_le ‖ len_le ‖
+    /// payload)` in format 2.
+    fn frame_crc(&self, len_le: &[u8], payload: &[u8]) -> u32 {
+        let seed = if self.format == FORMAT_1 {
+            0
+        } else {
+            crc32c::crc32c(&self.salt.to_le_bytes())
+        };
+        crc32c::crc32c_append(crc32c::crc32c_append(seed, len_le), payload)
+    }
+
+    /// Frames a payload for this segment: `len | crc | payload`.
+    pub fn frame(&self, payload: &[u8]) -> Vec<u8> {
+        let len = u32::try_from(payload.len())
+            .expect("payload bounded by MAX_RECORD")
+            .to_le_bytes();
+        let crc = self.frame_crc(&len, payload);
+        let mut out = Vec::with_capacity(FRAME_HEADER + payload.len());
+        out.extend_from_slice(&len);
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+}
 
 /// File name of the segment whose first record has `first_commit_ts`.
 pub fn segment_name(first_commit_ts: Timestamp) -> String {
@@ -42,65 +142,72 @@ pub fn list_segments(vfs: &dyn Vfs) -> Result<Vec<(Timestamp, String)>> {
     Ok(segments)
 }
 
-fn segment_header(first_commit_ts: Timestamp) -> [u8; HEADER_LEN] {
-    let mut h = [0; HEADER_LEN];
-    h[..8].copy_from_slice(&SEGMENT_MAGIC);
-    h[8..].copy_from_slice(&first_commit_ts.get().to_le_bytes());
-    h
-}
-
-/// Frames a payload: `len | crc32c(len bytes, payload) | payload`.
-pub fn frame(payload: &[u8]) -> Vec<u8> {
-    let len = u32::try_from(payload.len())
-        .expect("payload bounded by MAX_RECORD")
-        .to_le_bytes();
-    let crc = crc32c::crc32c_append(crc32c::crc32c(&len), payload);
-    let mut out = Vec::with_capacity(FRAME_HEADER + payload.len());
-    out.extend_from_slice(&len);
-    out.extend_from_slice(&crc.to_le_bytes());
-    out.extend_from_slice(payload);
-    out
-}
-
-/// The valid frame at `pos`, with its total length, if there is one.
-fn frame_at(data: &[u8], pos: usize) -> Option<(Record, usize)> {
-    let header = data.get(pos..pos.checked_add(FRAME_HEADER)?)?;
-    let len = u32::from_le_bytes(header[..4].try_into().ok()?) as usize;
+/// The valid frame at `pos` of a segment with `header`, with its total length, if there is one.
+fn frame_at(data: &[u8], pos: usize, header: &SegmentHeader) -> Option<(Record, usize)> {
+    let frame_header = data.get(pos..pos.checked_add(FRAME_HEADER)?)?;
+    let len = u32::from_le_bytes(frame_header[..4].try_into().ok()?) as usize;
     if len == 0 || len > MAX_RECORD {
         return None;
     }
     let payload = data.get(pos + FRAME_HEADER..pos + FRAME_HEADER + len)?;
-    let crc = u32::from_le_bytes(header[4..8].try_into().ok()?);
-    if crc32c::crc32c_append(crc32c::crc32c(&header[..4]), payload) != crc {
+    let crc = u32::from_le_bytes(frame_header[4..8].try_into().ok()?);
+    if header.frame_crc(&frame_header[..4], payload) != crc {
         return None;
     }
     decode_record(payload).ok().map(|r| (r, FRAME_HEADER + len))
 }
 
-/// Whether a segment's bytes contain any valid frame (header ignored).
+/// Whether a segment's bytes contain any valid frame. A segment without a valid header has
+/// none: its format and salt are unknown.
 pub(crate) fn has_valid_frame(data: &[u8]) -> bool {
-    valid_frame_after(data, 0, Timestamp::ZERO)
+    SegmentHeader::parse(data)
+        .is_some_and(|h| valid_frame_after(data, h.header_len(), Timestamp::ZERO, &h))
 }
 
-/// Whether any valid frame starts after `from`, considering only frames whose record could
-/// follow `last_ts` (cheap pre-filter before the CRC).
-fn valid_frame_after(data: &[u8], from: usize, last_ts: Timestamp) -> bool {
+/// Cheap pre-filter before the CRC: whether a frame of a segment with `header` starting at
+/// `pos` could hold a record after `last_ts`. Payload byte 0 is the segment's format, byte 1 a
+/// known kind; format 1 has `commit_ts` at payload offset 2 (minimum payload 10 bytes), format
+/// 2 a known `kind_version` at 2 and `commit_ts` at 3 (minimum 11 bytes).
+fn plausible_frame(data: &[u8], pos: usize, last_ts: Timestamp, header: &SegmentHeader) -> bool {
+    let (min_payload, ts_at) = if header.format == FORMAT_1 {
+        (10, 2)
+    } else {
+        (11, 3)
+    };
+    let Some(h) = data.get(pos..pos + FRAME_HEADER + min_payload) else {
+        return false;
+    };
+    let len = u32::from_le_bytes([h[0], h[1], h[2], h[3]]) as usize;
+    let p = &h[FRAME_HEADER..];
+    let mut ts = [0; 8];
+    ts.copy_from_slice(&p[ts_at..ts_at + 8]);
+    (min_payload..=MAX_RECORD).contains(&len)
+        && pos + FRAME_HEADER + len <= data.len()
+        && p[0] == header.format
+        && (p[1] == KIND_COMMIT || p[1] == KIND_CATALOG)
+        && (header.format == FORMAT_1 || p[2] == KIND_VERSION)
+        && u64::from_le_bytes(ts) > last_ts.get()
+}
+
+/// Whether any valid frame of a segment with `header` starts at or after `from`, considering
+/// only frames whose record could follow `last_ts`.
+fn valid_frame_after(data: &[u8], from: usize, last_ts: Timestamp, header: &SegmentHeader) -> bool {
     (from..data.len()).any(|pos| {
-        let Some(h) = data.get(pos..pos + FRAME_HEADER + 10) else {
-            return false;
-        };
-        let len = u32::from_le_bytes([h[0], h[1], h[2], h[3]]) as usize;
-        let plausible = (10..=MAX_RECORD).contains(&len)
-            && pos + FRAME_HEADER + len <= data.len()
-            && h[8] == FORMAT_VERSION
-            && (h[9] == KIND_COMMIT || h[9] == KIND_CATALOG);
-        if !plausible {
-            return false;
-        }
-        let ts_bytes = data.get(pos + FRAME_HEADER + 2..pos + FRAME_HEADER + 10);
-        let ts = ts_bytes.map(|b| u64::from_le_bytes(b.try_into().unwrap_or([0; 8])));
-        ts.is_some_and(|ts| ts > last_ts.get()) && frame_at(data, pos).is_some()
+        plausible_frame(data, pos, last_ts, header) && frame_at(data, pos, header).is_some()
     })
+}
+
+/// Whether a segment whose header is invalid can be a torn empty last segment: every byte after
+/// the header area is zero, since the writer syncs the header before appending any frame.
+/// The area is 16 bytes when the format byte says format 1, else 28.
+fn torn_header(data: &[u8]) -> bool {
+    let area = if data.get(7) == Some(&FORMAT_1) {
+        HEADER_LEN_V1
+    } else {
+        HEADER_LEN
+    };
+    data.get(area..)
+        .is_none_or(|rest| rest.iter().all(|b| *b == 0))
 }
 
 fn corrupted(file: &str, offset: usize, reason: impl Into<String>) -> Error {
@@ -143,9 +250,7 @@ pub fn read_wal(vfs: &dyn Vfs, after: Timestamp) -> Result<WalScan> {
             continue; // every record here is <= after
         }
         let data = vfs.open(name)?.read_all()?;
-        let header_ok = data.len() >= HEADER_LEN
-            && data[..8] == SEGMENT_MAGIC
-            && data[8..16] == name_ts.get().to_le_bytes();
+        let header = SegmentHeader::parse(&data).filter(|h| h.first_commit_ts == *name_ts);
         if *name_ts == Timestamp::ZERO {
             return Err(corrupted(name, 0, "segments start at timestamp 1"));
         }
@@ -166,18 +271,20 @@ pub fn read_wal(vfs: &dyn Vfs, after: Timestamp) -> Result<WalScan> {
                 format!("segment starts at {name_ts}, expected {expected}"),
             ));
         }
-        if !header_ok {
-            if last && !valid_frame_after(&data, 0, Timestamp::ZERO) {
+        let Some(header) = header else {
+            // A torn header is followed only by zeros; anything else (a corrupted salt, say)
+            // could hide acknowledged commits behind a "torn tail".
+            if last && torn_header(&data) {
                 scan.torn_tail = true;
                 break;
             }
             return Err(corrupted(name, 0, "invalid segment header"));
-        }
+        };
         first_read = false;
         let mut seg_next = *name_ts;
-        let mut pos = HEADER_LEN;
+        let mut pos = header.header_len();
         while pos < data.len() {
-            match frame_at(&data, pos) {
+            match frame_at(&data, pos, &header) {
                 Some((record, len)) => {
                     let ts = record.commit_ts();
                     if ts != seg_next {
@@ -200,7 +307,7 @@ pub fn read_wal(vfs: &dyn Vfs, after: Timestamp) -> Result<WalScan> {
                 }
                 None => {
                     let last_ts = Timestamp::new(seg_next.get().saturating_sub(1));
-                    if last && !valid_frame_after(&data, pos + 1, last_ts) {
+                    if last && !valid_frame_after(&data, pos + 1, last_ts, &header) {
                         scan.torn_tail = true;
                         break;
                     }
@@ -225,6 +332,7 @@ pub struct WalWriter {
     vfs: Arc<dyn Vfs>,
     segment_size: u64,
     file: Box<dyn VfsFile>,
+    header: SegmentHeader,
     len: u64,
     frames: u64,
     poisoned: bool,
@@ -233,17 +341,20 @@ pub struct WalWriter {
 
 impl WalWriter {
     /// Creates segment `first_commit_ts` (header synced, directory synced) and writes to it.
+    /// Its salt differs from the salt of the newest earlier segment with a valid header.
     pub fn create(
         vfs: Arc<dyn Vfs>,
         first_commit_ts: Timestamp,
         segment_size: u64,
         probe: Option<PhaseProbe>,
     ) -> Result<Self> {
-        let file = new_segment(vfs.as_ref(), first_commit_ts)?;
+        let previous = previous_salt(vfs.as_ref(), first_commit_ts)?;
+        let (file, header) = new_segment(vfs.as_ref(), first_commit_ts, previous)?;
         Ok(Self {
             vfs,
             segment_size,
             file,
+            header,
             len: HEADER_LEN as u64,
             frames: 0,
             poisoned: false,
@@ -274,22 +385,26 @@ impl WalWriter {
                 size: payload.len(),
             });
         }
-        let framed = frame(&payload);
-        self.write(&framed, record.commit_ts()).map_err(|_| {
+        self.write(&payload, record.commit_ts()).map_err(|_| {
             self.poisoned = true;
             Error::CommitOutcomeUnknown
         })
     }
 
-    fn write(&mut self, framed: &[u8], commit_ts: Timestamp) -> Result<()> {
-        if self.frames > 0 && self.len + framed.len() as u64 > self.segment_size {
+    fn write(&mut self, payload: &[u8], commit_ts: Timestamp) -> Result<()> {
+        let framed_len = (FRAME_HEADER + payload.len()) as u64;
+        if self.frames > 0 && self.len + framed_len > self.segment_size {
             mark(self.probe.as_ref(), Phase::Rollover);
-            self.file = new_segment(self.vfs.as_ref(), commit_ts)?;
+            let (file, header) = new_segment(self.vfs.as_ref(), commit_ts, Some(self.header.salt))?;
+            self.file = file;
+            self.header = header;
             self.len = HEADER_LEN as u64;
             self.frames = 0;
         }
+        // Framed after a rollover: the CRC carries the salt of the segment it goes into.
+        let framed = self.header.frame(payload);
         mark(self.probe.as_ref(), Phase::Append);
-        self.file.append(framed)?;
+        self.file.append(&framed)?;
         self.file.sync_data()?;
         self.len += framed.len() as u64;
         self.frames += 1;
@@ -297,12 +412,36 @@ impl WalWriter {
     }
 }
 
-fn new_segment(vfs: &dyn Vfs, first_commit_ts: Timestamp) -> Result<Box<dyn VfsFile>> {
+/// Creates a format 2 segment with a fresh salt, redrawn while it equals `previous_salt`.
+fn new_segment(
+    vfs: &dyn Vfs,
+    first_commit_ts: Timestamp,
+    previous_salt: Option<u64>,
+) -> Result<(Box<dyn VfsFile>, SegmentHeader)> {
+    let mut salt = vfs.random_u64();
+    while Some(salt) == previous_salt {
+        salt = vfs.random_u64();
+    }
+    let header = SegmentHeader::new(first_commit_ts, salt);
     let mut file = vfs.create(&segment_name(first_commit_ts))?;
-    file.append(&segment_header(first_commit_ts))?;
+    file.append(&header.encode())?;
     file.sync()?;
     vfs.sync_dir()?;
-    Ok(file)
+    Ok((file, header))
+}
+
+/// The salt of the newest segment before `first_commit_ts` with a valid format 2 header, if
+/// any: the segment a new one at `first_commit_ts` follows.
+fn previous_salt(vfs: &dyn Vfs, first_commit_ts: Timestamp) -> Result<Option<u64>> {
+    for (ts, name) in list_segments(vfs)?.into_iter().rev() {
+        if ts >= first_commit_ts {
+            continue;
+        }
+        if let Some(h) = SegmentHeader::parse(&vfs.open(&name)?.read_at(0, HEADER_LEN)?) {
+            return Ok((h.format != FORMAT_1).then_some(h.salt));
+        }
+    }
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -382,7 +521,7 @@ mod tests {
         let segments = list_segments(&vfs).unwrap();
         vfs.overwrite(&segments[0].1, b"garbage".to_vec());
         let after = Timestamp::new(segments[1].0.get() - 1);
-        assert!(read_wal(&vfs, after).is_ok());
+        read_wal(&vfs, after).unwrap();
         assert!(read_wal(&vfs, Timestamp::ZERO).is_err());
     }
 
@@ -562,7 +701,8 @@ mod tests {
         let (vfs, _) = setup(1 << 20, 2);
         let (name, mut data) = last_segment(&vfs);
         data.extend_from_slice(&[0xab; 37]);
-        data.extend_from_slice(&frame(&encode_record(&rec(3, 10))));
+        let header = SegmentHeader::parse(&data).unwrap();
+        data.extend_from_slice(&header.frame(&encode_record(&rec(3, 10))));
         vfs.overwrite(&name, data);
         assert!(matches!(
             read_wal(&vfs, Timestamp::ZERO),
@@ -572,18 +712,19 @@ mod tests {
 
     #[test]
     fn invalid_frames() {
+        let h = SegmentHeader::new(Timestamp::new(1), 42);
         let payload = encode_record(&rec(1, 10));
-        let good = frame(&payload);
-        assert!(frame_at(&good, 0).is_some());
+        let good = h.frame(&payload);
+        assert!(frame_at(&good, 0, &h).is_some());
         let mut zero_len = good.clone();
         zero_len[..4].copy_from_slice(&0u32.to_le_bytes());
-        assert!(frame_at(&zero_len, 0).is_none());
+        assert!(frame_at(&zero_len, 0, &h).is_none());
         let mut huge = good.clone();
         huge[..4].copy_from_slice(&(MAX_RECORD as u32 + 1).to_le_bytes());
-        assert!(frame_at(&huge, 0).is_none());
-        let undecodable = frame(&[9, 9, 9]); // valid CRC, unknown format version
-        assert!(frame_at(&undecodable, 0).is_none());
-        assert!(frame_at(&good[..good.len() - 1], 0).is_none());
+        assert!(frame_at(&huge, 0, &h).is_none());
+        let undecodable = h.frame(&[9, 9, 9]); // valid CRC, unknown format version
+        assert!(frame_at(&undecodable, 0, &h).is_none());
+        assert!(frame_at(&good[..good.len() - 1], 0, &h).is_none());
     }
 
     #[test]
@@ -604,7 +745,8 @@ mod tests {
     fn segment_zero_is_corruption_not_a_panic() {
         let vfs = SimVfs::new(1);
         let mut f = vfs.create(&segment_name(Timestamp::ZERO)).unwrap();
-        f.append(&segment_header(Timestamp::ZERO)).unwrap();
+        f.append(&SegmentHeader::new(Timestamp::ZERO, 1).encode())
+            .unwrap();
         f.append(&[1, 2, 3]).unwrap();
         assert!(matches!(
             read_wal(&vfs, Timestamp::ZERO),
@@ -612,11 +754,12 @@ mod tests {
         ));
     }
 
-    /// Known limitation (spec Implementation notes): a torn in-flight frame whose payload embeds
-    /// a valid frame for the same timestamp is reported as corruption, not as a torn tail.
-    #[test]
-    fn embedded_frame_in_torn_tail_is_reported_as_corruption() {
-        let (vfs, _) = setup(1 << 20, 1);
+    /// A torn in-flight frame whose payload embeds a frame for the next timestamp, framed with
+    /// `inner`'s salt (the outer frame's header sector was lost).
+    fn embed_in_torn_tail(vfs: &SimVfs, inner: impl Fn(u64) -> SegmentHeader) {
+        let (name, mut data) = last_segment(vfs);
+        let header = SegmentHeader::parse(&data).unwrap();
+        let inner = inner(header.salt);
         // Find an inner frame for timestamp 2 made only of ASCII bytes, so it fits in a Text.
         let inner = (0u64..)
             .map(|txn| {
@@ -624,7 +767,7 @@ mod tests {
                 if let Record::Commit(c) = &mut r {
                     c.txn_id = TxnId::new(txn);
                 }
-                frame(&encode_record(&r))
+                inner.frame(&encode_record(&r))
             })
             .find(|f| f.iter().all(u8::is_ascii))
             .unwrap();
@@ -635,14 +778,316 @@ mod tests {
         {
             *row = Row::new(vec![Value::text(&text)]);
         }
-        let (name, mut data) = last_segment(&vfs);
-        let mut torn = frame(&encode_record(&outer));
-        torn[..8].fill(0); // the sector holding the outer frame's header was lost
+        let mut torn = header.frame(&encode_record(&outer));
+        torn[..8].fill(0);
         data.extend_from_slice(&torn);
         vfs.overwrite(&name, data);
+    }
+
+    /// Phase 9 exit criterion 2 (closes the Phase 1 known limitation): a frame built with
+    /// another salt and embedded in user data is not valid in the segment, so the database
+    /// recovers.
+    #[test]
+    fn embedded_frame_in_torn_tail_recovers() {
+        let (vfs, _) = setup(1 << 20, 1);
+        embed_in_torn_tail(&vfs, |salt| {
+            SegmentHeader::new(Timestamp::new(1), salt.wrapping_add(1))
+        });
+        let scan = read_wal(&vfs, Timestamp::ZERO).unwrap();
+        assert_eq!((timestamps(&scan), scan.torn_tail), (vec![1], true));
+        // Only a frame with the segment's own salt (unknown to a writer of user data) is valid
+        // there; it is still reported as corruption.
+        let (vfs, _) = setup(1 << 20, 1);
+        embed_in_torn_tail(&vfs, |salt| SegmentHeader::new(Timestamp::new(1), salt));
         assert!(matches!(
             read_wal(&vfs, Timestamp::ZERO),
             Err(Error::WalCorrupted { .. })
         ));
+    }
+
+    #[test]
+    fn format_2_header_layout() {
+        let h = SegmentHeader::new(Timestamp::new(7), 0x0102_0304_0506_0708);
+        let bytes = h.encode();
+        let mut expected = b"NXWAL\0\0\x02".to_vec();
+        expected.extend_from_slice(&7u64.to_le_bytes());
+        expected.extend_from_slice(&0x0102_0304_0506_0708u64.to_le_bytes());
+        let crc = crc32c::crc32c(&expected);
+        expected.extend_from_slice(&crc.to_le_bytes());
+        assert_eq!(bytes, expected);
+        assert_eq!((bytes.len(), h.header_len()), (HEADER_LEN, HEADER_LEN));
+        assert_eq!(SegmentHeader::parse(&bytes), Some(h));
+        for cut in 0..bytes.len() {
+            assert_eq!(SegmentHeader::parse(&bytes[..cut]), None, "cut {cut}");
+        }
+        for i in 0..bytes.len() {
+            let mut flipped = bytes.clone();
+            flipped[i] ^= 0x10;
+            assert_eq!(SegmentHeader::parse(&flipped), None, "byte {i}");
+        }
+        // Format 1: 16 bytes, no salt, no checksum.
+        let mut v1 = b"NXWAL\0\0\x01".to_vec();
+        v1.extend_from_slice(&7u64.to_le_bytes());
+        let h1 = SegmentHeader::parse(&v1).unwrap();
+        assert_eq!(
+            (h1.format, h1.first_commit_ts, h1.salt),
+            (1, Timestamp::new(7), 0)
+        );
+        assert_eq!((h1.header_len(), h1.encode()), (HEADER_LEN_V1, v1.clone()));
+        v1[7] = 3;
+        assert_eq!(SegmentHeader::parse(&v1), None, "unknown format byte");
+    }
+
+    #[test]
+    fn frame_crc_mixes_in_the_salt() {
+        let payload = encode_record(&rec(1, 10));
+        let h = SegmentHeader::new(Timestamp::new(1), 99);
+        let framed = h.frame(&payload);
+        let len = (payload.len() as u32).to_le_bytes();
+        let mut covered = 99u64.to_le_bytes().to_vec();
+        covered.extend_from_slice(&len);
+        covered.extend_from_slice(&payload);
+        assert_eq!(framed[..4], len);
+        assert_eq!(framed[4..8], crc32c::crc32c(&covered).to_le_bytes());
+        assert_eq!(framed[8..], payload[..]);
+        // The same frame in a segment with another salt is invalid.
+        assert!(frame_at(&framed, 0, &h).is_some());
+        let other = SegmentHeader::new(Timestamp::new(1), 100);
+        assert!(frame_at(&framed, 0, &other).is_none());
+        // Format 1 frames carry no salt.
+        let v1 = SegmentHeader {
+            format: FORMAT_1,
+            ..h
+        };
+        let mut unsalted = len.to_vec();
+        unsalted.extend_from_slice(&payload);
+        assert_eq!(
+            v1.frame(&payload)[4..8],
+            crc32c::crc32c(&unsalted).to_le_bytes()
+        );
+    }
+
+    #[test]
+    fn frame_copied_into_another_segment_is_invalid() {
+        let (vfs, _) = setup(400, 10);
+        let segments = list_segments(&vfs).unwrap();
+        let first = vfs.durable_content(&segments[0].1).unwrap();
+        let (name, mut data) = last_segment(&vfs);
+        // The next record, framed for the first segment (with its salt) and appended to the
+        // last one: not a valid frame there.
+        let header = SegmentHeader::parse(&data).unwrap();
+        let ts = read_wal(&vfs, Timestamp::ZERO).unwrap().entries.len() as u64 + 1;
+        let copied = SegmentHeader::parse(&first)
+            .unwrap()
+            .frame(&encode_record(&rec(ts, 100)));
+        assert!(frame_at(&copied, 0, &header).is_none());
+        data.extend_from_slice(&copied);
+        vfs.overwrite(&name, data);
+        let scan = read_wal(&vfs, Timestamp::ZERO).unwrap();
+        assert_eq!(scan.entries.len() as u64, ts - 1);
+        assert!(scan.torn_tail, "an invalid frame at the end is a torn tail");
+    }
+
+    #[test]
+    fn flipped_salt_bit_with_frames_after_it_is_corruption() {
+        let (vfs, _) = setup(1 << 20, 3);
+        let (name, mut data) = last_segment(&vfs);
+        data[20] ^= 0x01; // inside the salt
+        vfs.overwrite(&name, data);
+        assert!(matches!(
+            read_wal(&vfs, Timestamp::ZERO),
+            Err(Error::WalCorrupted { offset: 0, .. })
+        ));
+    }
+
+    #[test]
+    fn torn_format_2_headers() {
+        // A header cut anywhere, or zeroed, followed only by zeros: a torn empty segment.
+        let header = SegmentHeader::new(Timestamp::new(2), 5).encode();
+        for (cut, zeros) in [(0, 0), (5, 0), (20, 0), (27, 0), (20, 700), (0, 28)] {
+            let (vfs, _) = setup(1 << 20, 1);
+            let mut data = header[..cut].to_vec();
+            data.extend(std::iter::repeat_n(0, zeros));
+            vfs.create(&segment_name(Timestamp::new(2)))
+                .unwrap()
+                .append(&data)
+                .unwrap();
+            let scan = read_wal(&vfs, Timestamp::ZERO).unwrap();
+            assert_eq!(
+                (timestamps(&scan), scan.torn_tail),
+                (vec![1], true),
+                "cut {cut} zeros {zeros}"
+            );
+        }
+        // A header with a bad checksum followed by zeros is torn too; followed by a non-zero
+        // byte it is corruption.
+        for (tail, corrupt) in [(0u8, false), (1, true)] {
+            let (vfs, _) = setup(1 << 20, 1);
+            let mut data = header.clone();
+            data[25] ^= 0xff;
+            data.extend_from_slice(&[0, 0, tail, 0]);
+            vfs.create(&segment_name(Timestamp::new(2)))
+                .unwrap()
+                .append(&data)
+                .unwrap();
+            assert_eq!(read_wal(&vfs, Timestamp::ZERO).is_err(), corrupt);
+        }
+    }
+
+    #[test]
+    fn invalid_header_of_a_non_last_segment_is_corruption() {
+        let (vfs, _) = setup(400, 10);
+        let segments = list_segments(&vfs).unwrap();
+        let name = &segments[segments.len() - 2].1;
+        let mut data = vfs.durable_content(name).unwrap();
+        data[24] ^= 1; // header_crc
+        vfs.overwrite(name, data);
+        assert!(matches!(
+            read_wal(&vfs, Timestamp::ZERO),
+            Err(Error::WalCorrupted { offset: 0, .. })
+        ));
+    }
+
+    #[test]
+    fn has_valid_frame_uses_the_header() {
+        let (vfs, _) = setup(1 << 20, 2);
+        let (_, data) = last_segment(&vfs);
+        assert!(has_valid_frame(&data));
+        let header = SegmentHeader::parse(&data).unwrap();
+        let mut resalted = SegmentHeader::new(header.first_commit_ts, header.salt ^ 4).encode();
+        resalted.extend_from_slice(&data[HEADER_LEN..]);
+        assert!(!has_valid_frame(&resalted), "frames of another salt");
+        assert!(!has_valid_frame(&data[HEADER_LEN - 1..]), "no header");
+        assert!(!has_valid_frame(&data[..HEADER_LEN]), "header only");
+    }
+
+    #[test]
+    fn pre_filter_offsets_per_format() {
+        for format in [FORMAT_1, SEGMENT_FORMAT] {
+            let h = SegmentHeader {
+                format,
+                ..SegmentHeader::new(Timestamp::new(1), 3)
+            };
+            let framed = h.frame(&crate::codec::encode_record_as(&rec(5, 1), format));
+            let ts_at = FRAME_HEADER + if format == FORMAT_1 { 2 } else { 3 };
+            assert_eq!(
+                framed[ts_at..ts_at + 8],
+                5u64.to_le_bytes(),
+                "format {format}"
+            );
+            assert!(plausible_frame(&framed, 0, Timestamp::new(4), &h));
+            assert!(
+                !plausible_frame(&framed, 0, Timestamp::new(5), &h),
+                "not after 5"
+            );
+            assert!(frame_at(&framed, 0, &h).is_some());
+            // Every pre-filtered byte matters.
+            for (i, value) in [
+                (FRAME_HEADER, 9),     // payload format
+                (FRAME_HEADER + 1, 9), // kind
+                (FRAME_HEADER + 2, 9), // kind_version (format 2) or commit_ts byte 0
+            ] {
+                let mut bad = framed.clone();
+                bad[i] = value;
+                let filtered = !plausible_frame(&bad, 0, Timestamp::new(4), &h);
+                let ts_byte = format == FORMAT_1 && i == FRAME_HEADER + 2;
+                assert_eq!(filtered, !ts_byte, "format {format} byte {i}");
+            }
+            let other = SegmentHeader {
+                format: if format == FORMAT_1 {
+                    SEGMENT_FORMAT
+                } else {
+                    FORMAT_1
+                },
+                ..h
+            };
+            assert!(!plausible_frame(&framed, 0, Timestamp::ZERO, &other));
+            let min = if format == FORMAT_1 { 10 } else { 11 };
+            assert!(!plausible_frame(
+                &framed[..FRAME_HEADER + min - 1],
+                0,
+                Timestamp::ZERO,
+                &h
+            ));
+        }
+    }
+
+    /// A `Vfs` whose random source returns scripted values.
+    struct ScriptedRandom {
+        vfs: SimVfs,
+        values: std::sync::Mutex<Vec<u64>>,
+    }
+
+    impl Vfs for ScriptedRandom {
+        fn create(&self, name: &str) -> Result<Box<dyn VfsFile>> {
+            self.vfs.create(name)
+        }
+        fn open(&self, name: &str) -> Result<Box<dyn VfsFile>> {
+            self.vfs.open(name)
+        }
+        fn list(&self) -> Result<Vec<String>> {
+            self.vfs.list()
+        }
+        fn rename(&self, from: &str, to: &str) -> Result<()> {
+            self.vfs.rename(from, to)
+        }
+        fn remove(&self, name: &str) -> Result<()> {
+            self.vfs.remove(name)
+        }
+        fn sync_dir(&self) -> Result<()> {
+            self.vfs.sync_dir()
+        }
+        fn random_u64(&self) -> u64 {
+            self.values.lock().unwrap().remove(0)
+        }
+    }
+
+    fn salts(vfs: &SimVfs) -> Vec<u64> {
+        list_segments(vfs)
+            .unwrap()
+            .iter()
+            .map(|(_, n)| {
+                SegmentHeader::parse(&vfs.durable_content(n).unwrap())
+                    .unwrap()
+                    .salt
+            })
+            .collect()
+    }
+
+    /// Phase 9 exit criterion 3.
+    #[test]
+    fn salts_are_deterministic_and_never_repeat_the_previous_segment() {
+        let (a, _) = setup(400, 10);
+        let (b, _) = setup(400, 10);
+        assert_eq!(salts(&a), salts(&b), "same seed, same salts");
+        assert!(salts(&a).windows(2).all(|w| w[0] != w[1]));
+        assert_ne!(
+            salts(&a),
+            salts(&{
+                let vfs = SimVfs::new(2);
+                let mut w =
+                    WalWriter::create(Arc::new(vfs.clone()), Timestamp::new(1), 400, None).unwrap();
+                for ts in 1..=10 {
+                    w.append(&rec(ts, 100)).unwrap();
+                }
+                vfs
+            })
+        );
+
+        // Equal draws are redrawn, on rollover and when a writer starts after an existing
+        // segment (as recovery does).
+        let sim = SimVfs::new(1);
+        let vfs = Arc::new(ScriptedRandom {
+            vfs: sim.clone(),
+            values: std::sync::Mutex::new(vec![5, 5, 5, 6, 6, 6, 7]),
+        });
+        let mut w = WalWriter::create(vfs.clone(), Timestamp::new(1), 200, None).unwrap();
+        w.append(&rec(1, 100)).unwrap();
+        w.append(&rec(2, 100)).unwrap(); // rollover
+        assert_eq!(salts(&sim), vec![5, 6]);
+        drop(w);
+        WalWriter::create(vfs.clone(), Timestamp::new(3), 200, None).unwrap();
+        assert_eq!(salts(&sim), vec![5, 6, 7]);
+        assert!(vfs.values.lock().unwrap().is_empty());
     }
 }

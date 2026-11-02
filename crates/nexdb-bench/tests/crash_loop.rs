@@ -4,9 +4,10 @@ use nexdb_bench::crash::crash_loop;
 
 #[test]
 fn crash_loop_recovers_every_time() {
-    // Seed 11 with 8 iterations covers both outcomes (observed 2026-11-01: 7 recoveries at
-    // `A`, 1 at `A + 1`, 20 checkpoints before halts).
-    let stats = crash_loop(5_000, 8, 11);
+    // Seed 19 with 8 iterations covers both outcomes (observed 2026-11-02 with WAL format 2:
+    // 6 recoveries at `A`, 2 at `A + 1`, 24 checkpoints before halts). Phase 9 changed the
+    // operation counts the halts land on, so seed 11 no longer reaches `A + 1`.
+    let stats = crash_loop(5_000, 8, 19);
     eprintln!("{stats:#?}");
     assert_eq!(stats.iterations, 8);
     assert!(stats.commits >= 50, "{stats:?}");

@@ -11,7 +11,7 @@ use nexdb_core::{
 };
 use nexdb_log::checkpoint::{checkpoint_name, manifest_name};
 use nexdb_log::codec::encode_record;
-use nexdb_log::wal::{frame, list_segments};
+use nexdb_log::wal::{HEADER_LEN, SegmentHeader, list_segments, parse_segment_name};
 use nexdb_log::{
     CatalogChange, CatalogRecord, CommitRecord, Durable, DurableConfig, MutationOp, Record,
     RowMutation, SimVfs, Vfs,
@@ -80,11 +80,19 @@ fn open(vfs: &SimVfs) -> Result<Durable, Error> {
     Durable::open(Arc::new(vfs.clone()), config(256))
 }
 
+/// File names and contents. Recovery recreates the empty segment after the recovered state
+/// with a fresh salt (Phase 9), so a header-only segment is compared without its salt and CRC.
 fn snapshot(vfs: &SimVfs) -> Vec<(String, Vec<u8>)> {
     vfs.list()
         .unwrap()
         .into_iter()
-        .map(|n| (n.clone(), vfs.open(&n).unwrap().read_all().unwrap()))
+        .map(|n| {
+            let mut data = vfs.open(&n).unwrap().read_all().unwrap();
+            if parse_segment_name(&n).is_some() && data.len() == HEADER_LEN {
+                data[16..].fill(0);
+            }
+            (n, data)
+        })
         .collect()
 }
 
@@ -211,7 +219,8 @@ fn record_violating_state_rules_is_wal_corruption() {
     }
     let (_, last) = list_segments(&vfs).unwrap().pop().unwrap();
     let mut f = vfs.open(&last).unwrap();
-    f.append(&frame(&encode_record(&bad))).unwrap();
+    let header = SegmentHeader::parse(&f.read_all().unwrap()).unwrap();
+    f.append(&header.frame(&encode_record(&bad))).unwrap();
     f.sync().unwrap();
     assert!(
         matches!(open(&vfs), Err(Error::WalCorrupted { reason, .. }) if reason.contains("catalog version"))

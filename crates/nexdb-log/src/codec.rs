@@ -12,8 +12,13 @@ use nexdb_core::{
 
 use crate::record::{CatalogChange, CatalogRecord, CommitRecord, MutationOp, Record, RowMutation};
 
-/// Record payload format version.
-pub const FORMAT_VERSION: u8 = 1;
+/// Record payload format version written by this binary; equals the WAL segment format
+/// (Phase 9 spec, "Payload").
+pub const FORMAT_VERSION: u8 = 2;
+/// The P0 payload format: no `kind_version` byte. Read, never written.
+pub const FORMAT_1: u8 = 1;
+/// Version of the record kinds' field layout, after the kind byte in format 2.
+pub const KIND_VERSION: u8 = 1;
 /// Record kind tag of a commit record.
 pub const KIND_COMMIT: u8 = 1;
 /// Record kind tag of a catalog record.
@@ -339,13 +344,24 @@ pub fn get_index_def(r: &mut Reader<'_>) -> DecodeResult<IndexDef> {
     })
 }
 
-/// Encodes a record payload (without framing).
+/// Encodes a record payload (without framing) in format 2.
 pub fn encode_record(record: &Record) -> Vec<u8> {
+    encode_record_as(record, FORMAT_VERSION)
+}
+
+/// Encodes a record payload in `format` (1 only for tests of P0 compatibility).
+pub(crate) fn encode_record_as(record: &Record, format: u8) -> Vec<u8> {
     let mut w = Writer::new();
-    w.u8(FORMAT_VERSION);
+    w.u8(format);
+    let kind_version = |w: &mut Writer| {
+        if format != FORMAT_1 {
+            w.u8(KIND_VERSION);
+        }
+    };
     match record {
         Record::Commit(c) => {
             w.u8(KIND_COMMIT);
+            kind_version(&mut w);
             w.u64(c.commit_ts.get());
             w.u64(c.txn_id.get());
             w.u64(c.catalog_version.get());
@@ -364,6 +380,7 @@ pub fn encode_record(record: &Record) -> Vec<u8> {
         }
         Record::Catalog(c) => {
             w.u8(KIND_CATALOG);
+            kind_version(&mut w);
             w.u64(c.commit_ts.get());
             w.u64(c.catalog_version.get());
             match &c.change {
@@ -389,10 +406,19 @@ pub fn encode_record(record: &Record) -> Vec<u8> {
 pub fn decode_record(data: &[u8]) -> DecodeResult<Record> {
     let mut r = Reader::new(data);
     let version = r.u8()?;
-    if version != FORMAT_VERSION {
+    if version != FORMAT_1 && version != FORMAT_VERSION {
         return Err(format!("unknown format version {version}"));
     }
-    let record = match r.u8()? {
+    let kind = r.u8()?;
+    if version != FORMAT_1 {
+        let kind_version = r.u8()?;
+        if kind_version != KIND_VERSION {
+            return Err(format!(
+                "unknown version {kind_version} of record kind {kind}"
+            ));
+        }
+    }
+    let record = match kind {
         KIND_COMMIT => {
             let commit_ts = Timestamp::new(r.u64()?);
             let txn_id = TxnId::new(r.u64()?);
@@ -644,6 +670,7 @@ mod tests {
         let mut w = Writer::new();
         w.u8(FORMAT_VERSION);
         w.u8(KIND_COMMIT);
+        w.u8(KIND_VERSION);
         w.u64(1);
         w.u64(1);
         w.u64(1);
@@ -702,7 +729,7 @@ mod tests {
                 op: MutationOp::Delete,
             }],
         });
-        let mut expected = vec![1, 1];
+        let mut expected = vec![2, 1, 1];
         for n in [7u64, 8, 1] {
             expected.extend_from_slice(&n.to_le_bytes());
         }
@@ -727,7 +754,7 @@ mod tests {
                 primary_key: ColumnId::ZERO,
             }),
         });
-        let mut expected = vec![1, 2];
+        let mut expected = vec![2, 2, 1];
         expected.extend_from_slice(&1u64.to_le_bytes());
         expected.extend_from_slice(&1u64.to_le_bytes());
         expected.push(0);
@@ -755,7 +782,7 @@ mod tests {
         fn decoding_bytes_after_a_valid_prefix_never_panics(
             kind in 1u8..=2, tail in prop::collection::vec(any::<u8>(), 0..300)
         ) {
-            let mut bytes = vec![FORMAT_VERSION, kind];
+            let mut bytes = vec![FORMAT_VERSION, kind, KIND_VERSION];
             bytes.extend_from_slice(&tail);
             let _ = decode_record(&bytes);
         }
