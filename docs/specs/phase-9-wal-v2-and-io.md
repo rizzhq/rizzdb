@@ -185,7 +185,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 | 1 | `Vfs::random_u64` (separate stream), `VfsFile::read_at` and `sync_data` on both implementations incl. fault handling; contract test; clippy disallowed methods | Exit criterion 4 | — | Implemented | b4d970a |
 | 2a | Format 2 header with CRC, header rules, `holds_data`/`has_valid_frame`, salted `frame_at`, per-format pre-filter | Exit criteria 2, 3 | 1 | Implemented | 0eb0ad5..34aee74 |
 | 2b | Payload `kind_version`, `decode_record(.., expected_format)`, mixed-format rules, test-only format 1 writer | Exit criteria 1, 6 | 2a | Implemented | 5f9ca23 |
-| 3 | Process-kill test | Exit criterion 5 | 2b | Implemented | |
+| 3 | Process-kill test | Exit criterion 5 | 2b | Implemented | 004a448 |
 
 ## Implementation notes
 
