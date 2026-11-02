@@ -1,4 +1,8 @@
-//! Must fail clippy with `disallowed_methods` once for each method in clippy.toml (ADR 0011).
+//! Must fail clippy with `disallowed_methods` once for each method and `disallowed_types` once
+//! for each type in clippy.toml (ADR 0011).
+
+use rand::SeedableRng;
+use rand::rngs::{OsRng, StdRng};
 
 use std::fs::{self, File, OpenOptions};
 use std::thread;
@@ -20,6 +24,13 @@ fn main() {
     let _ = fs::copy("x", "y");
     let _: u64 = rand::random();
     let _ = rand::rng();
+    let _: u64 = rand::random_range(0..10);
+    let _ = rand::random_bool(0.5);
+    let _ = rand::random_iter::<u64>();
+    #[allow(deprecated)]
+    let _ = rand::thread_rng();
+    let _ = StdRng::from_os_rng();
+    let _ = OsRng;
     let _ = thread::spawn(|| ()).join();
     let _ = thread::Builder::new().spawn(|| ());
     thread::scope(|_| ());

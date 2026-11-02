@@ -18,7 +18,17 @@ disallowed-methods = [
   { path = "std::fs::copy", reason = "use Vfs (ADR 0011)" },
   { path = "rand::random", reason = "use Vfs::random_u64 or a seeded RNG (ADR 0011)" },
   { path = "rand::rng", reason = "use Vfs::random_u64 or a seeded RNG (ADR 0011)" },
+  { path = "rand::random_range", reason = "use Vfs::random_u64 or a seeded RNG (ADR 0011)" },
+  { path = "rand::random_bool", reason = "use Vfs::random_u64 or a seeded RNG (ADR 0011)" },
+  { path = "rand::random_iter", reason = "use Vfs::random_u64 or a seeded RNG (ADR 0011)" },
+  { path = "rand::thread_rng", reason = "use Vfs::random_u64 or a seeded RNG (ADR 0011)" },
+  { path = "rand::SeedableRng::from_os_rng", reason = "seed from Vfs::random_u64 or a test seed (ADR 0011)" },
   { path = "std::thread::spawn", reason = "use Executor (ADR 0011)" },
   { path = "std::thread::Builder::spawn", reason = "use Executor (ADR 0011)" },
   { path = "std::thread::scope", reason = "use Executor (ADR 0011)" },
+]
+
+# ADR 0011: OS randomness only through Vfs::random_u64 (StdVfs).
+disallowed-types = [
+  { path = "rand::rngs::OsRng", reason = "use Vfs::random_u64 or a seeded RNG (ADR 0011)" },
 ]
