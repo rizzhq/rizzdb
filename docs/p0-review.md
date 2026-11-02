@@ -135,3 +135,14 @@ limitation, a torn frame embedding a valid frame).
    last pass instead of a full walk under the store write lock) and checkpoints encoded from a
    pinned snapshot outside the commit lock, both designed to carry over to the paged store.
    The same principle is the prerequisite of decision 2.
+4. **Row-store memory** (question 4, F7): **nothing now; lessons into the RFC.** The paged
+   store in P1 replaces today's maps. A layout estimate at the review matched the measured
+   747 B/row: row data ~170 B (`Value` is 24 B; `Row` is an `Arc<[Value]>`), version map
+   ~110 B, **key index ~250 B** (a `BTreeSet<RowId>` per key allocates a whole B-tree leaf,
+   ~190 B, for the rare case of a key reused after a delete), checkpoint mirror ~110 B (two
+   maps; row data is shared through `Arc`, not copied). RFC lessons: the key index must not
+   pay for key reuse in every row; checkpoints come from a snapshot, not a mirror (which goes
+   away with decision 3).
+5. **Run length** (question 5): **no multi-hour run.** The one-hour run (17 719 observations,
+   0 divergences) plus the 10-minute runs after Phases 7b and 7c are accepted as sufficient
+   for P0; the plan deviation stays recorded.
