@@ -1,6 +1,6 @@
 # Phase 8 — Authority interface, reference authority and lock instrumentation
 
-- **Status:** Draft
+- **Status:** Approved (2026-11-02, agent judgment; P1 delegated by the user 2026-11-02)
 - **Plan section:** [P1 plan](../p1-plan.md), Phase 8
 - **ADRs:** 0013 (accepted with this spec), 0020 (identity part), 0017 (recent-change table,
   single horizon until Phase 10), 0019 (instrumentation only)
@@ -60,6 +60,19 @@ Readers take the store lock only to resolve the catalog and clone the table's
 `Arc<dyn Authority>`; authority methods synchronize internally (ADR 0013: `&self`). The store
 lock is no longer held across row work.
 
+- **Lock order:** commit mutex → store lock → authority lock. An authority lock is never held
+  together with a projection or index lock (today's store rule, unchanged).
+- **Every commit reaches every authority** (ADR 0013): commit apply calls `apply` on every
+  table's authority, with an empty slice for untouched tables, inside one store read hold, then
+  publishes. So every authority's `applied_through` equals the last published commit, and
+  `check_covered`, keep-sets and coverage behave as in P0.
+- **Creation:** `create_table` inserts the catalog entry and the new authority in one store
+  write hold, before publication; `from_durable` constructs authorities the same way, choosing
+  the columnar test authority by the same configuration.
+- **Atomic multi-table visibility:** readers see a commit only after `visible_ts` is published,
+  which happens after every authority applied it, so a reader never sees one table's part of a
+  commit without another's.
+
 ### The trait (Phase 8 shape)
 
 ```rust
@@ -68,9 +81,11 @@ pub trait Authority: Send + Sync {
     fn coverage(&self) -> SnapshotInterval;
     /// Allocates the next `RowId.sequence` (never reused).
     fn allocate_sequence(&self) -> u64;
-    /// Rejects mutations this authority cannot apply (prepare step, before the WAL write).
-    fn check(&self, op: &MutationOp, row_id: RowId) -> Result<()>;
-    /// Applies one table's mutations of a commit, in commit order. Infallible.
+    /// Whether the authority applies updates and deletes (the columnar test authority does
+    /// not); `Txn::update` and `Txn::delete` fail with `Error::Unsupported` at operation time.
+    fn supports_updates(&self) -> bool;
+    /// Applies one table's mutations of a commit (possibly none), in commit order; advances
+    /// `applied_through` to `commit_ts`. Infallible.
     fn apply(&self, commit_ts: Timestamp, mutations: &[&RowMutation]);
     /// Reads at a covered snapshot.
     fn get(&self, ts: Timestamp, id: RowId) -> Option<Row>;
@@ -80,10 +95,14 @@ pub trait Authority: Send + Sync {
     /// GC at `horizon`.
     fn prune(&self, horizon: Timestamp) -> GcStats;
     // Transitional (replaced in the phase named):
-    /// Retained versions per row at `horizon` (index keep-sets; Phase 11 per-row prune).
-    fn retained_at(&self, horizon: Timestamp) -> Vec<(RowId, Vec<(Timestamp, Option<Row>)>)>;
-    /// One version per live row at recovery (Phase 13 component recovery).
+    /// Retained versions per row at `horizon`, with the `applied_through` they reflect,
+    /// captured under one lock hold (index keep-sets; Phase 11 per-row prune).
+    fn retained_at(&self, horizon: Timestamp) -> (Timestamp, Vec<(RowId, Vec<(Timestamp, Option<Row>)>)>);
+    /// One version per live row at recovery, then `finish_recovery` (Phase 13 component
+    /// recovery replaces both).
     fn restore(&self, id: RowId, commit_ts: Timestamp, row: Row);
+    /// Sets coverage to `[visible_ts, visible_ts]` after recovery.
+    fn finish_recovery(&self, visible_ts: Timestamp);
     /// Tests and measurements.
     fn latest(&self) -> Vec<(RowId, Timestamp, Row)>;
     fn version_count(&self) -> usize;
@@ -92,7 +111,8 @@ pub trait Authority: Send + Sync {
 ```
 
 Returning rows by value is cheap (`Row` is an `Arc`); streaming (`BatchStream`) arrives with
-Phase 12's columnar results.
+Phase 12's columnar results. Authorities are constructed with `(def, created_at,
+next_sequence)`.
 
 ### Reference authority
 
@@ -119,12 +139,20 @@ pub(crate) struct ConflictTable {
   key `k` conflicts if `keys[k] > read_ts`. A missing entry means "no change after the
   horizon", and every live transaction's `read_ts` is at or above the horizon (it is pinned),
   so no conflict is missed.
-- **Prune:** GC drops entries with `commit_ts <= horizon` (oldest first, from `by_ts`).
+- **Prune:** GC publishes its horizon in an atomic; each commit, inside the section, pops at
+  most 1 024 `by_ts` entries at or below it (ADR 0019), removing a `rows`/`keys` entry only if
+  it still holds that same timestamp (a newer write must not be dropped). GC never takes the
+  commit mutex.
 - **Recovery:** starts empty; after recovery no transaction is older than the recovered
   `visible_ts`.
 - Equivalence with P0: P0's `key_changed_after` is "any row that ever held `k` has a version
   after `read_ts`". A row that held `k` changes only by a put (with key `k`: updates keep the
-  key) or a delete (recorded with `k`), so the table records exactly those events.
+  key, `PrimaryKeyChanged` forbids otherwise) or a delete (recorded with `k`), so the table
+  records exactly those events. An insert followed by a delete in one transaction collapses to
+  no write and records nothing, as in P0.
+- **Debug cross-check:** `RefAuthority` keeps P0's `changed_after` and `key_changed_after`; in
+  debug builds commit validation runs both and asserts the same verdict and the same
+  `ConflictTarget` (row conflicts before key conflicts, first in write-set order).
 
 ### Columnar test authority
 
@@ -135,9 +163,11 @@ recovery must use the same configuration):
 - typed column chunks (`nexdb_core::Column` per table column, `Dict` for text over an
   append-only dictionary), a `RowId` vector and a `commit_ts` vector, one `RwLock`;
 - a key map `key → RowId`;
-- `check` rejects updates and deletes with the new `Error::Unsupported { message }`, raised in
-  the prepare step, before the WAL write;
-- reads at `ts` take rows with `commit_ts <= ts`, rebuilding `Row`s from the columns;
+- `supports_updates` is false: `Txn::update` and `Txn::delete` on such a table fail with the
+  new `Error::Unsupported { message }` at operation time, so nothing reaches the commit;
+- sequences are allocated at insert but committed in any order, so a `BTreeMap<RowId, slot>`
+  gives `scan` its `RowId` order; reads at `ts` take rows with `commit_ts <= ts`, rebuilding
+  `Row`s from the columns;
 - `prune` does nothing (no old versions); `retained_at` returns each row's single version.
 
 ### Lock instrumentation (ADR 0019, measurement only)
@@ -145,10 +175,16 @@ recovery must use the same configuration):
 - `nexdb_txn::locks`: a `LockClass` enum (`Commit`, `Store`, `Authority`, `Projection`,
   `Index`, `Registry`, `Subscription`) and `LockStats` per class: count, total, max, and a
   log2 histogram of hold times in microseconds, plus the maximum work per hold.
-- Timed guard wrappers around the `sync` helpers (`lock`, `read`, `write`) record the hold time
-  on drop; code that does batch work under a lock reports its item count on the guard
-  (`guard.work(n)`), today GC rows, index keep-set rows and checkpoint rows.
-- Under `--cfg loom` the wrappers record nothing.
+- Stats are per engine: `EngineInner` owns a `LockStats` table (one cache-padded set of relaxed
+  atomic counters per class), and the engine takes its locks through timed helpers
+  (`self.locks.read(&self.store, LockClass::Store)` etc.) that record the **wait** time and the
+  **hold** time on drop; the commit mutex goes through the same helper.
+- Code that does batch work under a lock reports its item count on the guard
+  (`guard.work(n)`): GC rows, keep-set rows; checkpoint rows are returned by
+  `nexdb-log`'s checkpoint and reported on the commit guard.
+- `EngineConfig::lock_stats` (default on) switches recording off; the L1 run is measured both
+  ways and the overhead must stay below 3 % of commits/s.
+- Under `--cfg loom` the helpers record nothing.
 - `Engine::lock_stats() -> Vec<(LockClass, LockStatsSnapshot)>`; the bench's latency run prints
   them.
 
@@ -163,6 +199,15 @@ recovery must use the same configuration):
 - `Error::Unsupported` for update and delete on the columnar test authority; nothing reaches
   the WAL.
 - Lock stats: unit tests for the histogram; the latency run prints them (exit criterion 5).
+- Loom: the two `store.rs` models and the `index.rs` prune model ported to the new structure,
+  plus a model of a two-table commit against a reader (atomic visibility).
+- Columnar authority: update and delete fail with `Unsupported`; `visible_ts`, WAL length and
+  the poison flag are unchanged afterwards.
+- Conflict table: a high-contention generator (small key space, stale `read_ts`, GC between
+  begin and commit, delete and reinsert of a key in one transaction, key reuse after another
+  transaction's delete, reopen mid-history) with the debug cross-check on.
+- `ColumnId` slots: a debug assertion on every catalog append that the new definition's
+  columns extend the previous one's.
 
 ## Open questions
 
@@ -180,10 +225,11 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
-| 1 | Catalog split, `Authority` trait, `RefAuthority`, engine through the trait | Exit criteria 1, 2 | — | Pending | |
-| 2 | Recent-change table, `WriteOp::Delete` with key, equivalence test | Exit criterion 4 | 1 | Pending | |
-| 3 | Append-only columnar test authority, `Error::Unsupported`, insert-only differential | Exit criterion 3 | 1, 2 | Pending | |
-| 4 | Lock instrumentation and latency-run output | Exit criterion 5 | 1 | Pending | |
+| 1a | Catalog split, `Authority` trait, `RefAuthority`, construction, coverage, every-commit apply, `ColumnId` assertion | Exit criterion 2 | — | Pending | |
+| 1b | Reads, builds, GC, fallback and keep-sets through the trait; loom ports | Exit criteria 1, 2 | 1a | Pending | |
+| 2 | Recent-change table, `WriteOp::Delete` with key, debug cross-check, contention test | Exit criterion 4 | 1b | Pending | |
+| 3 | Append-only columnar test authority, `Error::Unsupported`, insert-only differential | Exit criterion 3 | 2 | Pending | |
+| 4 | Lock instrumentation, per-engine stats, latency-run output, overhead check | Exit criterion 5 | 1b | Pending | |
 
 ## Implementation notes
 
@@ -191,3 +237,12 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 
 | Item | Source | Finding (file:line) | Resolution |
 | --- | --- | --- | --- |
+| spec | agent review 1 | B1 (high) per-table apply leaves untouched authorities behind | Every commit applies to every authority; `retained_at` returns its `applied` |
+| spec | agent review 1 | B2 (high) conflict-table prune could drop newer entries; GC vs commit mutex | Equality check; horizon in an atomic, popped by commits in bounded steps |
+| spec | agent review 1 | B3 recovery construction | Constructor `(def, created_at, next_sequence)` and `finish_recovery` |
+| spec | agent review 1 | B4 equivalence test unreachable, underspecified | Debug cross-check in validation; high-contention generator |
+| spec | agent review 1 | B5 `check` cannot tell insert from update; order; scan order | `supports_updates`, `Unsupported` at operation time; `RowId` map; side-effect asserts |
+| spec | agent review 1 | B6 instrumentation misses the commit mutex, global stats, overhead | Per-engine helpers incl. commit mutex; wait and hold; switch and < 3 % overhead check |
+| spec | agent review 1 | B7 lock order, creation atomicity, loom ports | Stated; ports and a two-table model listed |
+| spec | agent review 1 | B8 item 1 too big; untestable `ColumnId` test | Split into 1a/1b; debug assertion on catalog append |
+
