@@ -20,12 +20,14 @@ lets one long-lived snapshot hold every resource, memory included.
 - **Transaction kinds are fixed at begin.** `begin()` starts a read-write transaction;
   `begin_read_only()` and `read_at(ts)` start read-only ones, which reject writes with
   `Error::ReadOnlyTransaction`. Internal pins (representation builds, compactions,
-  checkpoints, subscriptions) are *maintenance pins*: version horizon only, never revoked, and
-  short by construction (bounded work, ADR 0019).
+  checkpoints, subscriptions) are *maintenance pins*: version horizon only and never revoked;
+  they count toward retained bytes and the flushing rule below like read-only snapshots, and
+  long operations re-pin per batch where their result allows it.
 - **Two horizons:**
-  - *Conflict horizon* = the oldest live read-write transaction's `read_ts` (or `visible_ts`).
-    The recent-change table is pruned at it. Because the kind is fixed at begin, no
-    transaction that can still write is ever below it.
+  - *Conflict horizon* = the oldest `read_ts` among read-write transactions that are within
+    their age limit (or `visible_ts`). The recent-change table is pruned at it. Because the
+    kind is fixed at begin, and a commit checks the transaction's age **before** validation, no
+    transaction that can still commit is ever below it.
   - *Version horizon* = the oldest snapshot of any kind, maintenance pins included. It bounds
     old versions, retained generations, delete bitmaps and key-owner history.
 - **Pin policy:**
@@ -41,10 +43,11 @@ lets one long-lived snapshot hold every resource, memory included.
     and every read-only snapshot is younger than 24 hours, nothing is revoked: the guarantee
     wins, a metric and a warning report it, and writes continue until the disk is full (`Io`).
   - **Flushing:** in-memory parts (deltas, memtables, old generations) retained only by
-    read-only snapshots older than 60 seconds are flushed to disk as runs or segments and
-    released.
-- **Clock seam** (amends ADR 0011): pin ages use a `Clock` from the engine configuration: the
-  system clock in production, a deterministic simulated clock in tests.
+    read-only snapshots or maintenance pins older than 60 seconds are flushed to disk as runs
+    or segments and released.
+- **Clock seam** (amends ADR 0011): pin ages use a **monotonic** `Clock` from the engine
+  configuration (`Instant`-like: never steps back), a deterministic simulated clock in tests.
+  Wall-clock time is used for nothing that decides correctness.
 
 ## Alternatives considered
 

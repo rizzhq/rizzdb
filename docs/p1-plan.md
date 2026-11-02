@@ -2,7 +2,7 @@
 
 - **Status:** Approved (2026-11-02, agent judgment; the user delegated P1 through implementation
   on 2026-11-02, with a joint review at the end)
-- **Design:** [RFC 0001](rfcs/0001-storage-engine.md) (accepted), ADR 0013–0021
+- **Design:** [RFC 0001](rfcs/0001-storage-engine.md) (accepted), ADR 0013–0022
 - **Process:** [development-process.md](development-process.md): spec → agent review →
   implementation per work item → agent code review → close; definition of done before every
   push (`AGENTS.md`)
@@ -40,13 +40,13 @@ first depends on, and closes with a retro. Sizes are rough, for ordering only.
 
 | Phase | Title | ADRs accepted | Size |
 | --- | --- | --- | --- |
-| 8 | Authority interface, reference authority, stable column ids, instrumentation | 0013, 0020 (identity part) | M |
+| 8 | Authority interface, reference authority, recent-change table, stable column ids, instrumentation | 0013, 0017 (table part), 0020 (identity part) | M |
 | 9 | WAL format 2 and the extended `Vfs` with a real file system adapter | 0018 (WAL, I/O parts) | M |
-| 10 | Locks and horizons: recent-change table, two horizons, pin policy, incremental GC, lock-hold invariant | 0017, 0019 | L |
+| 10 | Locks and horizons: two horizons, transaction kinds, pin policy, incremental GC, chunked checkpoints without the mirror, lock-hold invariant | 0017, 0019 | L |
 | 11 | Synchronous maintenance on non-blocking structures | 0016 | L |
 | 12 | Columnar query results; V3 re-run | 0021 | S |
 | 13 | Manifest v2, recovery v2 and the LSM row-primary store | 0014, 0018 (manifest part) | XL |
-| 14 | Persisted representations and WAL retention | — | M |
+| 14 | Persisted representations and WAL retention | 0022 | M |
 | 15 | Column-primary tables (15a append-only, 15b updates and deletes) | 0015 | XL |
 | 16 | Schema evolution: add, rename, drop column | 0020 (DDL part) | M |
 | 17 | P1 measurements, findings and review brief | — | M |
@@ -54,8 +54,8 @@ first depends on, and closes with a retro. Sizes are rough, for ordering only.
 ### Phase 8 — authority interface
 
 - `Authority` trait (ADR 0013); the P0 version store behind it as the **reference authority**;
-  commit validation, representation builds and the query fallback go through engine-level
-  seams instead of naming the row store.
+  representation builds and the query fallback go through the trait; commit validation goes
+  through the **recent-change table** (ADR 0017, with the single P0 horizon until Phase 10).
 - Minimal in-memory **append-only column-primary authority** (segment + delta, no persistence)
   to validate the trait early; differential tests: reference vs. columnar.
 - `ColumnId` becomes a stable identifier (ADR 0020), before any P1 format is persisted.
@@ -73,10 +73,11 @@ first depends on, and closes with a retro. Sizes are rough, for ordering only.
 
 ### Phase 10 — locks and horizons
 
-- Recent-change table (rows and keys) and validation through it; `key_owner` uniqueness check
-  outside the commit section.
-- Conflict and version horizons; pin creation times; hard limit for read-write transactions;
-  read-only guarantee and budget-based revocation.
+- Transaction kinds (`begin_read_only`), conflict and version horizons, monotonic clock seam,
+  pin ages; hard limit for read-write transactions; read-only guarantee and budget-based
+  revocation; `key_owner` uniqueness check outside the commit section.
+- Reference checkpoint from a pinned snapshot in bounded chunks; the `DurableState` mirror
+  removed.
 - Incremental GC and prunes over change lists in batches of ≤ 1 024; chunked checkpoint reads;
   one maintenance task per asynchronous representation (F4).
 - Lock-hold invariant: work bound asserted in CI; latency run measured; group commit decided

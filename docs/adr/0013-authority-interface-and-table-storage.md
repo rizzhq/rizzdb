@@ -33,8 +33,14 @@ P0 row store directly (RFC 0001, review question 6).
   table (ADR 0017), which works the same for every authority.
 - A **reference implementation** (the P0 version map behind the trait) stays in the codebase;
   an engine configuration runs on references only; row- and column-primary authorities are
-  tested against it and against each other (P0 review decision 7). Its durability stays the P0
-  full-state checkpoint (`DurableState`) wrapped as one component.
+  tested against it and against each other (P0 review decision 7). Its durability is a
+  full-state checkpoint wrapped as one component; from Phase 10 it is encoded from a pinned
+  snapshot in bounded chunks (ADR 0019) and the `DurableState` mirror is removed (RFC 0001
+  section 8.5). The reference is production code until Phase 13 and obeys ADR 0019.
+- **Every commit reaches every authority:** the engine applies each commit to every table's
+  authority (an empty slice for untouched tables), so every authority's `applied_through`
+  equals the last published commit. DDL creating a table creates its authority in the same
+  store write hold as the catalog entry, before publication.
 
 ## Alternatives considered
 

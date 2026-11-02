@@ -54,6 +54,15 @@ needs block reads from real files.
 4. Re-persist: checkpoint every component that replayed records, create a fresh WAL segment
    (as P0's step 4), then clean up orphans.
 
+### Upgrade and replay details
+
+- A P0 database (manifest v1 naming one `DurableState` checkpoint) opens as a system component
+  plus one reference authority component per table, all with `replay_from = checkpoint_ts`;
+  its first checkpoint writes manifest v2.
+- Replay raises each table's `next_sequence` above every replayed `RowId`.
+- Replaying a `CreateTable` for a table the manifest does not name creates an empty authority
+  component at that timestamp.
+
 ### WAL retention
 
 - A segment is deleted only when every component's `replay_from` is at or past its last record.
