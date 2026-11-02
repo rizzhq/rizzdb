@@ -28,7 +28,7 @@ never rewritten. To change a decision, write a new ADR and mark the old one as s
 | [0015](0015-column-primary-tables.md) | Column-primary tables | Proposed |
 | [0016](0016-synchronous-maintenance-and-non-blocking-reads.md) | Synchronous maintenance of cheap representations and non-blocking reads | Proposed |
 | [0017](0017-conflict-table-and-two-horizons.md) | Recent-change table for conflicts, and two horizons | Proposed |
-| [0018](0018-wal-v2-manifest-v2-and-io.md) | WAL format 2, manifest v2 and storage I/O | Proposed |
+| [0018](0018-wal-v2-manifest-v2-and-io.md) | WAL format 2, manifest v2 and storage I/O | Accepted (WAL format 2 and storage I/O parts, Phase 9; manifest part pending Phase 13) |
 | [0019](0019-lock-hold-invariant.md) | Lock-hold invariant | Proposed |
 | [0020](0020-stable-column-ids-and-schema-evolution.md) | Stable column identifiers and schema evolution | Proposed |
 | [0021](0021-columnar-query-results.md) | Columnar query results | Proposed |

@@ -1,10 +1,15 @@
 //! The file system seam (ADR 0011). A [`Vfs`] is one flat directory; names are file names.
 
-// StdVfs is the only engine code allowed to touch std::fs (ADR 0011).
+// StdVfs is the only engine code allowed to touch std::fs and OS randomness (ADR 0011).
 #![allow(clippy::disallowed_methods)]
 
+#[cfg(unix)]
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+#[cfg(unix)]
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
 
 use nexdb_core::{Error, Result};
@@ -23,6 +28,9 @@ pub trait Vfs: Send + Sync {
     fn remove(&self, name: &str) -> Result<()>;
     /// Makes directory changes (create, remove, rename) durable.
     fn sync_dir(&self) -> Result<()>;
+    /// 64 random bits (WAL segment salts). `SimVfs`: from a seeded stream separate from its
+    /// fault decisions; `StdVfs`: from the OS (ADR 0011, amended by ADR 0018).
+    fn random_u64(&self) -> u64;
 }
 
 /// An open file. Writes only append.
@@ -35,10 +43,16 @@ pub trait VfsFile: Send {
     }
     /// Reads the whole file.
     fn read_all(&self) -> Result<Vec<u8>>;
+    /// `len` bytes at `offset` of the current content; short if the content ends earlier,
+    /// empty if `offset` is past the end. Allocates only for the bytes actually available.
+    fn read_at(&self, offset: u64, len: usize) -> Result<Vec<u8>>;
     /// Appends bytes.
     fn append(&mut self, data: &[u8]) -> Result<()>;
     /// Makes the file's content durable.
     fn sync(&mut self) -> Result<()>;
+    /// Makes the content durable without forcing unrelated metadata (`fdatasync`); the length
+    /// of appended data is included.
+    fn sync_data(&mut self) -> Result<()>;
 }
 
 pub(crate) fn io_error(op: &'static str, file: &str, e: impl std::fmt::Display) -> Error {
@@ -49,12 +63,14 @@ pub(crate) fn io_error(op: &'static str, file: &str, e: impl std::fmt::Display) 
     }
 }
 
-/// A [`Vfs`] over a real directory.
+/// A [`Vfs`] over a real directory. Unix only: it syncs directories by opening them.
+#[cfg(unix)]
 #[derive(Clone, Debug)]
 pub struct StdVfs {
     dir: PathBuf,
 }
 
+#[cfg(unix)]
 impl StdVfs {
     /// Uses `dir`, creating it if it does not exist.
     pub fn new(dir: impl AsRef<Path>) -> Result<Self> {
@@ -69,6 +85,7 @@ impl StdVfs {
     }
 }
 
+#[cfg(unix)]
 impl Vfs for StdVfs {
     fn create(&self, name: &str) -> Result<Box<dyn VfsFile>> {
         let file = OpenOptions::new()
@@ -124,13 +141,19 @@ impl Vfs for StdVfs {
             .and_then(|d| d.sync_all())
             .map_err(|e| io_error("sync_dir", "", e))
     }
+
+    fn random_u64(&self) -> u64 {
+        rand::random()
+    }
 }
 
+#[cfg(unix)]
 struct StdFile {
     name: String,
     file: File,
 }
 
+#[cfg(unix)]
 impl VfsFile for StdFile {
     fn len(&self) -> Result<u64> {
         Ok(self
@@ -149,6 +172,25 @@ impl VfsFile for StdFile {
         Ok(data)
     }
 
+    fn read_at(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
+        let available = self.len()?.saturating_sub(offset);
+        let mut buf = vec![0; len.min(usize::try_from(available).unwrap_or(usize::MAX))];
+        let mut filled = 0;
+        while filled < buf.len() {
+            match self
+                .file
+                .read_at(&mut buf[filled..], offset + filled as u64)
+            {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => return Err(io_error("read_at", &self.name, e)),
+            }
+        }
+        buf.truncate(filled);
+        Ok(buf)
+    }
+
     fn append(&mut self, data: &[u8]) -> Result<()> {
         self.file
             .write_all(data)
@@ -160,9 +202,15 @@ impl VfsFile for StdFile {
             .sync_all()
             .map_err(|e| io_error("sync", &self.name, e))
     }
+
+    fn sync_data(&mut self) -> Result<()> {
+        self.file
+            .sync_data()
+            .map_err(|e| io_error("sync_data", &self.name, e))
+    }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

@@ -1,6 +1,6 @@
 # 0018. WAL format 2, manifest v2 and storage I/O
 
-- **Status:** Proposed
+- **Status:** Accepted (WAL format 2 and storage I/O parts, Phase 9; manifest part pending Phase 13)
 - **Date:** 2026-11-02
 - **Phase / spec:** P1 (RFC 0001 section 8.6, questions 6 and 10)
 - **Related:** amends ADR 0002, 0011, 0012

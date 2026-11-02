@@ -16,6 +16,8 @@ disallowed-methods = [
   { path = "std::fs::read_dir", reason = "use Vfs (ADR 0011)" },
   { path = "std::fs::metadata", reason = "use Vfs (ADR 0011)" },
   { path = "std::fs::copy", reason = "use Vfs (ADR 0011)" },
+  { path = "rand::random", reason = "use Vfs::random_u64 or a seeded RNG (ADR 0011)" },
+  { path = "rand::rng", reason = "use Vfs::random_u64 or a seeded RNG (ADR 0011)" },
   { path = "std::thread::spawn", reason = "use Executor (ADR 0011)" },
   { path = "std::thread::Builder::spawn", reason = "use Executor (ADR 0011)" },
   { path = "std::thread::scope", reason = "use Executor (ADR 0011)" },

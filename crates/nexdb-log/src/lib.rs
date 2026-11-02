@@ -16,7 +16,9 @@ pub use record::{CatalogChange, CatalogRecord, CommitRecord, MutationOp, Record,
 pub use recovery::RecoveryReport;
 pub use sim::SimVfs;
 pub use state::{DurableState, TableState};
-pub use vfs::{StdVfs, Vfs, VfsFile};
+#[cfg(unix)]
+pub use vfs::StdVfs;
+pub use vfs::{Vfs, VfsFile};
 
 use std::sync::Arc;
 

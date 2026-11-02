@@ -9,10 +9,14 @@
 //! 4. [`SimVfs::crash`] keeps a random subset of pending directory operations and, per file, a
 //!    length between the durable and current length (at sector boundaries) with each differing
 //!    512-byte sector taken from either version. Everything that survives is durable.
-//! 5. Faults: [`SimVfs::fail_writes`], [`SimVfs::fail_syncs`].
+//! 5. Faults: [`SimVfs::fail_writes`], [`SimVfs::fail_syncs`]. `sync_data` is `sync` (the
+//!    model has no separate metadata); `read_at` reads the current content like `read_all`.
 //! 6. [`SimVfs::halt_after`] stops all operations after a number of calls.
 //! 7. A file object no directory entry (current or durable), pending operation or open handle
 //!    refers to is freed (Phase 7: long runs must not keep removed checkpoints and segments).
+//! 8. `random_u64` draws from its own ChaCha stream derived from the seed (re-derived from the
+//!    crash seed after a crash), so salts never shift fault decisions; it is not an operation
+//!    for halts or faults (Phase 9 spec, "File interface").
 
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
@@ -91,6 +95,8 @@ struct Inner {
     durable: BTreeMap<String, FileId>,
     pending: Vec<DirOp>,
     rng: ChaCha8Rng,
+    /// Source of `random_u64`, separate from `rng` (rule 8).
+    random: ChaCha8Rng,
     fail_writes: f64,
     fail_syncs: f64,
     fail_sync_prefix: Option<String>,
@@ -137,6 +143,7 @@ impl SimVfs {
             durable: BTreeMap::new(),
             pending: Vec::new(),
             rng: ChaCha8Rng::seed_from_u64(seed),
+            random: random_stream(seed),
             fail_writes: 0.0,
             fail_syncs: 0.0,
             fail_sync_prefix: None,
@@ -233,6 +240,7 @@ impl SimVfs {
             durable: entries,
             pending: Vec::new(),
             rng: ChaCha8Rng::seed_from_u64(rng.random()),
+            random: random_stream(seed),
             fail_writes: 0.0,
             fail_syncs: 0.0,
             fail_sync_prefix: None,
@@ -323,6 +331,13 @@ impl SimVfs {
         }
         Ok(())
     }
+}
+
+/// The `random_u64` stream for `seed`: the same seed as the fault RNG, another ChaCha stream.
+fn random_stream(seed: u64) -> ChaCha8Rng {
+    let mut rng = ChaCha8Rng::seed_from_u64(seed);
+    rng.set_stream(1);
+    rng
 }
 
 /// Content after a crash: a length among the durable length, the current length and the sector
@@ -459,6 +474,10 @@ impl Vfs for SimVfs {
         inner.free_unreferenced();
         Ok(())
     }
+
+    fn random_u64(&self) -> u64 {
+        self.lock().random.random()
+    }
 }
 
 struct SimFile {
@@ -478,6 +497,15 @@ impl VfsFile for SimFile {
         let mut inner = self.vfs.lock();
         SimVfs::begin(&mut inner, "read", &self.name)?;
         Ok(inner.files[&self.id].current.clone())
+    }
+
+    fn read_at(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
+        let mut inner = self.vfs.lock();
+        SimVfs::begin(&mut inner, "read_at", &self.name)?;
+        let current = &inner.files[&self.id].current;
+        let start = usize::try_from(offset).map_or(current.len(), |o| o.min(current.len()));
+        let end = start.saturating_add(len).min(current.len());
+        Ok(current[start..end].to_vec())
     }
 
     fn append(&mut self, data: &[u8]) -> Result<()> {
@@ -509,8 +537,19 @@ impl VfsFile for SimFile {
     }
 
     fn sync(&mut self) -> Result<()> {
+        self.sync_as("sync")
+    }
+
+    fn sync_data(&mut self) -> Result<()> {
+        self.sync_as("sync_data")
+    }
+}
+
+impl SimFile {
+    /// `sync` and `sync_data`: the model has no metadata apart from the length (rule 5).
+    fn sync_as(&mut self, op: &'static str) -> Result<()> {
         let mut inner = self.vfs.lock();
-        SimVfs::begin(&mut inner, "sync", &self.name)?;
+        SimVfs::begin(&mut inner, op, &self.name)?;
         let p = inner.fail_syncs;
         let matches = inner
             .fail_sync_prefix
@@ -526,7 +565,7 @@ impl VfsFile for SimFile {
             // The lost bytes now count as "durable" zeros for later syncs.
             file.durable = file.persistable();
             return Err(Error::Io {
-                op: "sync",
+                op,
                 file: self.name.clone(),
                 message: "injected".to_owned(),
             });
@@ -852,6 +891,84 @@ mod tests {
             f.read_all().unwrap().is_empty(),
             "halted append wrote nothing"
         );
+    }
+
+    #[test]
+    fn sync_data_is_sync_in_the_crash_model() {
+        let vfs = SimVfs::new(1);
+        let mut f = vfs.create("a").unwrap();
+        vfs.sync_dir().unwrap();
+        f.append(&[1; 1500]).unwrap();
+        f.sync_data().unwrap();
+        for seed in 0..50 {
+            let data = vfs.crash(seed).open("a").unwrap().read_all().unwrap();
+            assert_eq!(data, vec![1; 1500], "data synced with sync_data survives");
+        }
+        // A failed sync_data makes the bytes lost, like a failed sync.
+        f.append(b"lost").unwrap();
+        vfs.fail_syncs(1.0);
+        assert!(matches!(
+            f.sync_data(),
+            Err(Error::Io {
+                op: "sync_data",
+                ..
+            })
+        ));
+        vfs.clear_faults();
+        f.append(b"kept").unwrap();
+        f.sync_data().unwrap();
+        let mut expected = vec![1; 1500];
+        expected.extend_from_slice(b"\0\0\0\0kept");
+        assert_eq!(vfs.durable_content("a").unwrap(), expected);
+        vfs.fail_syncs_matching("a");
+        assert!(f.sync_data().is_err());
+        vfs.clear_faults();
+        vfs.halt_after(0);
+        assert!(matches!(f.sync_data(), Err(Error::Io { message, .. }) if message == "halted"));
+    }
+
+    #[test]
+    fn read_at_is_an_operation_and_sees_lost_bytes() {
+        let vfs = SimVfs::new(1);
+        let mut f = vfs.create("a").unwrap();
+        f.append(b"abcdef").unwrap();
+        vfs.fail_syncs(1.0);
+        assert!(f.sync().is_err());
+        vfs.clear_faults();
+        let before = vfs.ops();
+        assert_eq!(f.read_at(2, 3).unwrap(), b"cde", "lost bytes stay readable");
+        assert_eq!(vfs.ops(), before + 1);
+        vfs.halt_after(0);
+        assert!(f.read_at(0, 1).is_err());
+    }
+
+    #[test]
+    fn random_stream_is_seeded_and_separate_from_faults() {
+        let draws = |vfs: &SimVfs| (0..4).map(|_| vfs.random_u64()).collect::<Vec<_>>();
+        assert_eq!(draws(&SimVfs::new(7)), draws(&SimVfs::new(7)));
+        assert_ne!(draws(&SimVfs::new(7)), draws(&SimVfs::new(8)));
+        // Drawing random bits neither counts as an operation nor shifts fault decisions.
+        let outcomes = |draw: bool| {
+            let vfs = SimVfs::new(3);
+            let mut f = vfs.create("a").unwrap();
+            vfs.fail_syncs(0.5);
+            let ops = vfs.ops();
+            (0..32)
+                .map(|_| {
+                    if draw {
+                        vfs.random_u64();
+                    }
+                    f.sync().is_ok()
+                })
+                .chain([vfs.ops() - ops == 32])
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(outcomes(false), outcomes(true));
+        // After a crash the stream is re-derived from the crash seed.
+        let vfs = SimVfs::new(7);
+        vfs.random_u64();
+        assert_eq!(draws(&vfs.crash(5)), draws(&SimVfs::new(9).crash(5)));
+        assert_ne!(draws(&vfs.crash(5)), draws(&vfs.crash(6)));
     }
 
     #[test]
