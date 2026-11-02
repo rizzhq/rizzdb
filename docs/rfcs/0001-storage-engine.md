@@ -448,7 +448,12 @@ with the Phase 7 method and threshold afterwards.
 9. ~~**Schema evolution scope.**~~ **Decided 2026-11-02: add, rename and drop column, all
    metadata-only; type changes later.** `ColumnId` becomes a stable identifier instead of a
    position before anything is persisted (section 8.8).
-10. **Storage I/O:** a real file system adapter with buffered I/O first, or direct I/O?
+10. ~~**Storage I/O.**~~ **Decided 2026-11-02: buffered I/O with a small block cache.** The
+    `Vfs` interface gains `read_at`, `sync_data` and directory sync; a `std::fs` adapter; the
+    cache holds decoded blocks (indexes, Bloom filters, hot blocks) and the OS caches raw data.
+    `SimVfs` stays the deterministic crash model, plus process-kill tests on a real file
+    system. Direct I/O only after measurements; `mmap` is out (I/O errors as crashes, needs
+    `unsafe`).
 11. **Pin policy:** a maximum snapshot age with `SnapshotTooOld` on eviction (and which limit),
     or unbounded pins with the costs in section 8.5?
 
