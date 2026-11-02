@@ -40,7 +40,7 @@ use nexdb_log::{CatalogChange, CatalogRecord, Durable, DurableConfig, Record, Vf
 
 use crate::reference::RefAuthority;
 use crate::store::{CatalogEntry, IndexEntry, ProjectionEntry, Store, apply_ddl_and_publish};
-use crate::sync::{Arc, AtomicBool, AtomicU64, Ordering, RwLock};
+use crate::sync::{Arc, AtomicBool, AtomicU64, Ordering, RwLock, write};
 
 /// Engine configuration.
 #[derive(Clone)]
@@ -59,8 +59,14 @@ pub struct EngineConfig {
     /// authority (Phase 8), which supports inserts only. Not persisted: reopening a database
     /// must pass the same list.
     pub columnar_tables: Vec<String>,
-    /// Records lock wait and hold times per lock class (ADR 0019; measurement only).
+    /// Records lock wait and hold times per lock class (ADR 0019; measurement only). Off by
+    /// default: recording costs about 9 % of saturated commit throughput (Phase 8 review);
+    /// the bench turns it on explicitly.
     pub lock_stats: bool,
+    /// **Test only:** the recent-change table's minimum prune budget per commit (default
+    /// 1 024, ADR 0019); tests lower it so prunes stop inside a commit's entries.
+    #[doc(hidden)]
+    pub conflict_prune_batch: usize,
 }
 
 impl Default for EngineConfig {
@@ -72,7 +78,8 @@ impl Default for EngineConfig {
             pump_batch: 1_024,
             executor: None,
             columnar_tables: Vec::new(),
-            lock_stats: true,
+            lock_stats: false,
+            conflict_prune_batch: conflict::PRUNE_BATCH,
         }
     }
 }
@@ -87,6 +94,7 @@ impl std::fmt::Debug for EngineConfig {
             .field("executor", &self.executor.is_some())
             .field("columnar_tables", &self.columnar_tables)
             .field("lock_stats", &self.lock_stats)
+            .field("conflict_prune_batch", &self.conflict_prune_batch)
             .finish()
     }
 }
@@ -350,6 +358,13 @@ impl EngineInner {
     /// times (ADR 0019; all zero with `EngineConfig::lock_stats` off).
     pub fn lock_stats(&self) -> Vec<(LockClass, LockStatsSnapshot)> {
         self.locks.snapshot()
+    }
+
+    /// **Test only:** the rows and keys in the recent-change table (ADR 0017). Takes the
+    /// commit mutex; `None` if it is poisoned.
+    #[doc(hidden)]
+    pub fn conflict_table_len(&self) -> Option<(usize, usize)> {
+        Some(self.commit_section()?.conflicts.len())
     }
 
     /// Subscribes to the commit stream at the current snapshot: returns `Tb = visible_ts`, a pin
@@ -737,9 +752,7 @@ impl EngineInner {
             },
             || {
                 // Inserted before publication, so a snapshot that sees the projection finds it.
-                self.locks
-                    .write(&self.projections, LockClass::Projection)
-                    .insert(id, Arc::new(RwLock::new(state)));
+                write(&self.projections).insert(id, Arc::new(RwLock::new(state)));
                 section.publish(&published);
             },
         );
@@ -811,9 +824,7 @@ impl EngineInner {
             },
             || {
                 // Inserted before publication, so a snapshot that sees the index finds it.
-                self.locks
-                    .write(&self.indexes, LockClass::Index)
-                    .insert(id, Arc::new(RwLock::new(state)));
+                write(&self.indexes).insert(id, Arc::new(RwLock::new(state)));
                 section.publish(&record);
             },
         );

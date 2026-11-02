@@ -17,7 +17,7 @@ use crate::EngineInner;
 use crate::locks::LockClass;
 use crate::registry::SnapshotPin;
 use crate::stream::Subscription;
-use crate::sync::{Arc, Ordering, RwLock};
+use crate::sync::{Arc, Ordering, RwLock, read};
 
 /// Lifecycle of a projection (shared with Phase 5 indexes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -315,18 +315,13 @@ impl EngineInner {
     }
 
     pub(crate) fn projection_states(&self) -> Vec<Arc<RwLock<ProjectionState>>> {
-        self.locks
-            .read(&self.projections, LockClass::Projection)
-            .values()
-            .cloned()
-            .collect()
+        // The map lock is not an ADR 0019 subject: untimed.
+        read(&self.projections).values().cloned().collect()
     }
 
     pub(crate) fn projection_state(&self, p: ProjectionId) -> Option<Arc<RwLock<ProjectionState>>> {
-        self.locks
-            .read(&self.projections, LockClass::Projection)
-            .get(&p)
-            .cloned()
+        // The map lock is not an ADR 0019 subject: untimed.
+        read(&self.projections).get(&p).cloned()
     }
 }
 

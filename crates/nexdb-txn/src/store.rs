@@ -261,8 +261,12 @@ pub(crate) fn apply_and_publish(
     visible.store(commit_ts.get(), Ordering::Release);
 }
 
-/// [`apply_and_publish`] for DDL: under the store's write lock, every authority is advanced
-/// to `commit_ts`, then `change` updates the catalog (and adds a new table's authority).
+/// [`apply_and_publish`] for DDL. Every authority is advanced to `commit_ts` under the store's
+/// **read** lock, like a data commit (the caller's commit mutex excludes other commits, so no
+/// authority write-lock wait happens under the store write lock); then `change` updates the
+/// catalog (and adds a new table's authority) under a short write hold. The new catalog
+/// entries carry `commit_ts`, so a snapshot below it does not resolve them, and the commit is
+/// visible only after `visible_ts` is published.
 pub(crate) fn apply_ddl_and_publish(
     locks: &LockStats,
     store: &RwLock<Store>,
@@ -271,11 +275,8 @@ pub(crate) fn apply_ddl_and_publish(
     change: impl FnOnce(&mut Store),
     before_publish: impl FnOnce(),
 ) {
-    {
-        let mut store = locks.write(store, LockClass::Store);
-        store.apply_ddl(commit_ts);
-        change(&mut store);
-    }
+    locks.read(store, LockClass::Store).apply_ddl(commit_ts);
+    change(&mut locks.write(store, LockClass::Store));
     before_publish();
     visible.store(commit_ts.get(), Ordering::Release);
 }
@@ -488,6 +489,85 @@ mod loom_tests {
                 read(&store).authority(TableId::new(1)).coverage().upper,
                 Timestamp::new(2),
                 "every authority applied the commit"
+            );
+        });
+    }
+
+    /// DDL (review finding 3): the authorities are advanced under a store read hold and the
+    /// catalog changes in a later write hold. A reader at its snapshot resolves the new table
+    /// iff it observed the DDL's `visible_ts`, and every authority it reaches covers its
+    /// snapshot.
+    #[test]
+    fn loom_ddl_is_atomic_for_readers() {
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = Some(3);
+        builder.check(|| {
+            let store = crate::sync::Arc::new(RwLock::new(store_with_tables(1)));
+            let visible = crate::sync::Arc::new(AtomicU64::new(1));
+            let (s1, v1) = (store.clone(), visible.clone());
+            let writer = loom::thread::spawn(move || {
+                let def = TableDef {
+                    id: TableId::new(1),
+                    name: "t1".to_owned(),
+                    columns: vec![ColumnDef {
+                        name: "k".to_owned(),
+                        data_type: DataType::Int64,
+                        nullable: false,
+                    }],
+                    primary_key: ColumnId::ZERO,
+                };
+                let authority = Arc::new(RefAuthority::new(
+                    def.clone(),
+                    Timestamp::new(2),
+                    0,
+                    Arc::default(),
+                ));
+                apply_ddl_and_publish(
+                    &LockStats::default(),
+                    &s1,
+                    &v1,
+                    Timestamp::new(2),
+                    |s| {
+                        s.add_table(
+                            CatalogEntry {
+                                commit_ts: Timestamp::new(2),
+                                version: CatalogVersion::new(2),
+                                def,
+                            },
+                            authority,
+                        );
+                    },
+                    || (),
+                );
+            });
+            let read_ts = Timestamp::new(visible.load(Ordering::Acquire));
+            let (found, authorities) = {
+                let store = read(&store);
+                let version = store.catalog.catalog_version_at(read_ts);
+                let found = store.catalog.table_by_name(version, "t1").ok();
+                let authorities: Vec<_> = [Some(TableId::new(0)), found]
+                    .into_iter()
+                    .flatten()
+                    .map(|t| store.authority(t).clone())
+                    .collect();
+                (found, authorities)
+            };
+            assert_eq!(
+                found.is_some(),
+                read_ts == Timestamp::new(2),
+                "snapshot {read_ts} resolves the new table iff it sees the DDL"
+            );
+            for authority in authorities {
+                assert!(
+                    authority.coverage().upper >= read_ts,
+                    "every resolved authority covers snapshot {read_ts}"
+                );
+            }
+            writer.join().unwrap();
+            assert_eq!(
+                read(&store).authority(TableId::ZERO).coverage().upper,
+                Timestamp::new(2),
+                "the DDL reached every authority"
             );
         });
     }
