@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -33,7 +33,8 @@ use rand_chacha::ChaCha8Rng;
 const TEST_NAME: &str = "process_kill_keeps_acknowledged_commits";
 const ROLE_VAR: &str = "NEXDB_PROCESS_KILL_CHILD";
 const ITERATIONS: usize = 20;
-const TIME_CAP: Duration = Duration::from_secs(30);
+/// A normal run takes about 2 s; reaching the cap fails the test.
+const TIME_CAP: Duration = Duration::from_secs(120);
 const KEYS: u64 = 64;
 /// The child checkpoints after every this many commits.
 const CHECKPOINT_EVERY: u64 = 7;
@@ -158,6 +159,17 @@ fn child(root: &Path, seed: u64) -> ! {
 
 struct TempDir(PathBuf);
 
+/// Kills and reaps the child on drop, so a parent that panics before the kill does not leak a
+/// process that keeps committing.
+struct ChildGuard(Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
@@ -180,28 +192,29 @@ fn process_kill_keeps_acknowledged_commits() {
     fs::create_dir_all(&root.0).unwrap();
     let start = Instant::now();
     let mut visible = 0;
-    let mut done = 0;
     for iteration in 0..ITERATIONS {
-        if start.elapsed() > TIME_CAP {
-            eprintln!("time cap reached after {done} iterations");
-            break;
-        }
+        assert!(
+            start.elapsed() <= TIME_CAP,
+            "time cap {TIME_CAP:?} reached after {iteration} of {ITERATIONS} iterations"
+        );
         for name in ["started", "acked"] {
             let _ = fs::remove_file(root.0.join(name));
         }
         let stderr = File::create(root.0.join("child.stderr")).unwrap();
-        let mut proc = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", TEST_NAME, "--nocapture"])
-            .env(ROLE_VAR, format!("{seed}:{}", root.0.display()))
-            .stdout(Stdio::null())
-            .stderr(stderr)
-            .spawn()
-            .unwrap();
+        let mut proc = ChildGuard(
+            Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST_NAME, "--nocapture"])
+                .env(ROLE_VAR, format!("{seed}:{}", root.0.display()))
+                .stdout(Stdio::null())
+                .stderr(stderr)
+                .spawn()
+                .unwrap(),
+        );
         let child_log = || fs::read_to_string(root.0.join("child.stderr")).unwrap_or_default();
         // Readiness: the first acknowledgement of this run.
         let ready = Instant::now();
         while timestamps(&root.0.join("acked")).is_empty() {
-            if let Some(status) = proc.try_wait().unwrap() {
+            if let Some(status) = proc.0.try_wait().unwrap() {
                 panic!("child exited early ({status}):\n{}", child_log());
             }
             assert!(
@@ -213,11 +226,11 @@ fn process_kill_keeps_acknowledged_commits() {
         }
         let delay = Duration::from_micros(rng.random_range(0..150_000));
         std::thread::sleep(delay);
-        if let Some(status) = proc.try_wait().unwrap() {
+        if let Some(status) = proc.0.try_wait().unwrap() {
             panic!("child exited before the kill ({status}):\n{}", child_log());
         }
-        proc.kill().unwrap(); // SIGKILL
-        proc.wait().unwrap();
+        proc.0.kill().unwrap(); // SIGKILL
+        proc.0.wait().unwrap();
 
         let acked = timestamps(&root.0.join("acked"));
         let started = timestamps(&root.0.join("started"));
@@ -254,8 +267,11 @@ fn process_kill_keeps_acknowledged_commits() {
             "state at {recovered}"
         );
         visible = recovered;
-        done += 1;
     }
-    assert!(done >= 5, "only {done} iterations within {TIME_CAP:?}");
-    eprintln!("{done} iterations in {:?}", start.elapsed());
+    let elapsed = start.elapsed();
+    eprintln!("{ITERATIONS} iterations in {elapsed:?}");
+    assert!(
+        elapsed <= TIME_CAP,
+        "time cap {TIME_CAP:?} exceeded: {elapsed:?}"
+    );
 }
