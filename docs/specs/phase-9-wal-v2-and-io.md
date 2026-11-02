@@ -182,12 +182,23 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
-| 1 | `Vfs::random_u64` (separate stream), `VfsFile::read_at` and `sync_data` on both implementations incl. fault handling; contract test; clippy disallowed methods | Exit criterion 4 | — | Pending | |
+| 1 | `Vfs::random_u64` (separate stream), `VfsFile::read_at` and `sync_data` on both implementations incl. fault handling; contract test; clippy disallowed methods | Exit criterion 4 | — | Implemented | |
 | 2a | Format 2 header with CRC, header rules, `holds_data`/`has_valid_frame`, salted `frame_at`, per-format pre-filter | Exit criteria 2, 3 | 1 | Pending | |
 | 2b | Payload `kind_version`, `decode_record(.., expected_format)`, mixed-format rules, test-only format 1 writer | Exit criteria 1, 6 | 2a | Pending | |
 | 3 | Process-kill test | Exit criterion 5 | 2b | Pending | |
 
 ## Implementation notes
+
+- Item 1, decided by agent judgment (delegated 2026-11-02): `nexdb_model::seed::history_seeds`
+  keeps `rand::random` for the random master seed under a local
+  `#[allow(clippy::disallowed_methods)]`. It is test infrastructure, not engine code, and the
+  seed is printed with every failure, so it does not weaken determinism; the lint still keeps
+  OS randomness out of engine code outside `StdVfs`.
+- Item 1, decided by agent judgment (delegated 2026-11-02): `SimVfs`'s `random_u64` stream is
+  ChaCha8 seeded with the same seed as the fault RNG on stream 1; after a crash it is
+  re-derived from the crash seed the same way. The contract test lives in
+  `crates/nexdb-log/tests/vfs_contract.rs`. The segment header is still synced with `sync`
+  (it creates the file); appends use `sync_data`.
 
 ## Review log
 

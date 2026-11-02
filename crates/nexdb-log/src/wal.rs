@@ -290,7 +290,7 @@ impl WalWriter {
         }
         mark(self.probe.as_ref(), Phase::Append);
         self.file.append(framed)?;
-        self.file.sync()?;
+        self.file.sync_data()?;
         self.len += framed.len() as u64;
         self.frames += 1;
         Ok(())

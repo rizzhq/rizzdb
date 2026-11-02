@@ -38,6 +38,8 @@ pub fn history_seeds(count: usize) -> Vec<u64> {
     if let Some(seed) = env_seed() {
         return vec![seed];
     }
+    // The master seed is printed with every failure; OS randomness is the point here.
+    #[allow(clippy::disallowed_methods)]
     let master: u64 = rand::random();
     (0..count as u64).map(|i| splitmix64(master ^ i)).collect()
 }

@@ -18,6 +18,8 @@ fn main() {
     let _ = fs::read_dir("x");
     let _ = fs::metadata("x");
     let _ = fs::copy("x", "y");
+    let _: u64 = rand::random();
+    let _ = rand::rng();
     let _ = thread::spawn(|| ()).join();
     let _ = thread::Builder::new().spawn(|| ());
     thread::scope(|_| ());
