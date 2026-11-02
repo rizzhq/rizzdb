@@ -1,6 +1,6 @@
 # 0001. In-memory authoritative row store for P0
 
-- **Status:** Accepted (2026-10-31, with the Phase 1 spec)
+- **Status:** Superseded by 0013 (2026-11-02)
 - **Date:** 2026-10-31
 - **Phase / spec:** phase-1 (accepted at the latest in the Phase 1 design step)
 - **Related:** ADR 0002, ADR 0003, README invariants 3 and 4, README open question 1

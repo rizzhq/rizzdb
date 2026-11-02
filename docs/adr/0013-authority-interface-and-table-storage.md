@@ -1,6 +1,6 @@
 # 0013. Authority interface and per-table storage
 
-- **Status:** Proposed
+- **Status:** Accepted (2026-11-02, with the Phase 8 spec)
 - **Date:** 2026-11-02
 - **Phase / spec:** P1 (RFC 0001 sections 8.1, 8.3)
 - **Related:** supersedes ADR 0001; ADR 0002, 0005, 0012; README invariants 1, 3, 4, 5
