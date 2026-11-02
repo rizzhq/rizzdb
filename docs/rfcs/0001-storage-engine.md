@@ -267,9 +267,9 @@ copy.
   authoritative only through a manifest switch.
 - **Point reads and updates** go through the key index to a segment position or the delta; the
   accepted trade-off for tables that are mostly appended and scanned.
-- **Scope in P1** (open question 3): the proposal is that P1 ships inserts, updates and deletes
-  for column-primary tables, built in two steps (append-only first to validate the interface
-  and durability, then updates and deletes).
+- **Scope in P1** (question 3, decided 2026-11-02): P1 ships inserts, updates and deletes for
+  column-primary tables, built in two steps: append-only first (interface, persisted segments,
+  recovery), then updates and deletes (timestamped delete bitmaps, generations).
 
 ### 8.4 Synchronous and asynchronous maintenance
 
@@ -405,8 +405,8 @@ question 9).
 1. ~~**Paged row-primary store and its durability model.**~~ **Decided 2026-11-02: LSM, own
    implementation** (section 8.2).
 2. ~~**Version storage.**~~ **Moot with LSM:** versions are `(RowId, commit_ts)` entries (section 8.2).
-3. **Column-primary scope in P1:** inserts, updates and deletes (proposed, in two steps), or
-   append-only in P1 and updates later?
+3. ~~**Column-primary scope in P1.**~~ **Decided 2026-11-02: inserts, updates and deletes,
+   in two steps** (append-only first, then updates and deletes; section 8.3).
 4. **Lock-hold bound `X`** and the CI workload that checks it.
 5. **Reclamation for non-blocking structures:** epoch-based (an existing crate) or
    reference-counted generations written in-house?
