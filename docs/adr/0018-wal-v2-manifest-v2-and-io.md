@@ -14,21 +14,68 @@ needs block reads from real files.
 
 ## Decision
 
-- **WAL format 2:** each segment header carries a random 64-bit **salt** that is mixed into
-  every frame's CRC (the SQLite WAL pattern); record kinds are versioned so physical records
-  could be added without a format 3. Readers accept format 1 segments.
-- **Manifest v2** lists **components** (each authority and each persisted representation) with
-  their files and `replay_from`. A component that fell out of WAL retention is rewritten as
-  `rebuild-required` before any segment it needs is deleted. One checkpointer writes manifests
-  (ADR 0012).
-- **Recovery v2:** load the newest valid manifest; recover each component; replay the WAL from
-  the minimum `replay_from`, applying each record only to components behind it; rebuild
-  `rebuild-required` components; a WAL gap for any other component is corruption.
-- **WAL retention:** a segment is deleted only when every component's `replay_from` is past it.
-- **I/O:** buffered I/O through an extended `Vfs` (`read_at`, `sync_data`, directory sync) with
-  a `std::fs` adapter and a decoded-block cache; `SimVfs` stays the deterministic crash model,
-  plus process-kill tests on a real file system. No `mmap`; direct I/O only after measurement.
+### WAL format 2
+
+- **Segment header:** magic `NXWAL\0\0` + format byte (`\x01` or `\x02`), `first_commit_ts:
+  u64`, and in format 2 a `salt: u64` (24 bytes; format 1 headers stay 16 bytes). The format
+  byte selects the layout; a database writes only format 2 and reads both.
+- **Frame:** `len: u32 | crc: u32 | payload`, with `crc = crc32c(salt_le ‖ len_le ‖ payload)`
+  in format 2. A frame is valid only with its segment's salt, so a crafted value cannot form a
+  valid frame (closes the Phase 1 known limitation).
+- **Salt** from the `Vfs` random source: OS randomness for real files, the seeded RNG in
+  `SimVfs` (amends ADR 0011).
+- **Record kinds are versioned** (`kind: u8`, `kind_version: u8`), so physical records could be
+  added without a format 3.
+- A torn or missing header of the last segment is a torn empty segment, as in format 1.
+
+### Manifest v2 and components
+
+- The manifest lists **components**, each with its files and `replay_from` (its files hold all
+  its state up to that commit):
+  - the **system component**: the catalog history and `next_txn_id`, checkpointed at every
+    checkpoint (it is small);
+  - one **authority component per table**: rows, key index, `next_sequence`;
+  - **persisted representation components** (ADR 0022).
+- The manifest records `next_file_id`; every data file is named by a file id. At recovery,
+  files with ids below `next_file_id` that the chosen manifest does not reference are orphans,
+  deleted after recovery's own checkpoint (this covers compaction outputs never installed);
+  files with higher ids belong to a torn newer manifest and are left and reported, as in P0.
+- One checkpointer writes manifests (ADR 0012); compactions and representation checkpoints go
+  through it.
+
+### Recovery v2
+
+1. Load the newest valid manifest; recover the system component (catalog history), then each
+   component from its files.
+2. Replay the WAL from the minimum `replay_from + 1`, contiguous from there. Each record goes to
+   the system component (catalog records, with `catalog_version` checks against the recovered
+   catalog history) and to every component whose `replay_from` is below its timestamp.
+3. Rebuild components marked `rebuild-required` (derived representations only).
+4. Re-persist: checkpoint every component that replayed records, create a fresh WAL segment
+   (as P0's step 4), then clean up orphans.
+
+### WAL retention
+
+- A segment is deleted only when every component's `replay_from` is at or past its last record.
+- Authorities and the system component are never `rebuild-required`: when they hold back
+  retention, the checkpointer checkpoints them. A **derived** representation that falls far
+  behind is rewritten as `rebuild-required` before any segment it needs is deleted.
 - Checkpoint frequency follows WAL volume.
+
+### Storage I/O
+
+Buffered I/O through an extended `Vfs` (`read_at`, `sync_data`, directory sync, a random
+source) with a `std::fs` adapter and a decoded-block cache; `SimVfs` stays the deterministic
+crash model, plus process-kill tests on a real file system. No `mmap`; direct I/O only after
+measurement.
+
+### What no longer holds
+
+- ADR 0002: one full checkpoint of the whole state; deleting segments "covered by the
+  checkpoint"; replay contiguity from `checkpoint_ts + 1` (now the minimum `replay_from + 1`).
+  Re-persisting after recovery stays (step 4).
+- ADR 0012: a manifest naming exactly one checkpoint; bootstrap now writes a manifest v2 with
+  an empty system component; orphan cleanup by file id (above).
 
 ## Alternatives considered
 
@@ -38,5 +85,5 @@ needs block reads from real files.
 
 ## Consequences
 
-- The Phase 1 known limitation is closed.
 - Recovery handles components at different points; tests cover every mix.
+- Format 1 databases open and are rewritten to format 2 at their first checkpoint.

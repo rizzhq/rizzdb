@@ -26,7 +26,8 @@ row store below its coverage. An authority can do none of that.
 - Segments and bitmaps are manifest components with one table checkpoint timestamp; recovery
   loads them and replays the WAL after it into the delta. Compaction goes through the
   checkpointer (ADR 0012's single writer) and becomes authoritative only by a manifest switch.
-- The **key index** is the LSM key index of ADR 0014, shared by both authorities.
+- The **key index** is the LSM key index implementation of ADR 0014, one instance per table,
+  part of the table's authority component (same checkpoint timestamp).
 - P1 builds it in two steps: append-only first, then updates and deletes.
 
 ## Alternatives considered
@@ -38,4 +39,5 @@ row store below its coverage. An authority can do none of that.
 ## Consequences
 
 - Column-primary point reads and updates go key index → `RowId` → segment position or delta.
-- Old generations retain disk space for up to the read-only snapshot guarantee (ADR 0017).
+- Old generations retain disk space as long as a snapshot older than their upper bound exists:
+  at least the read-only guarantee of ADR 0017, longer within its retention budget.
