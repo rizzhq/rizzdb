@@ -1,6 +1,6 @@
 # 0017. Recent-change table for conflicts, and two horizons
 
-- **Status:** Proposed
+- **Status:** Accepted (recent-change table part, Phase 8; horizons and pin policy pending Phase 10)
 - **Date:** 2026-11-02
 - **Phase / spec:** P1 (RFC 0001 sections 8.1, 8.5, question 11)
 - **Related:** amends ADR 0005, 0006, 0011
