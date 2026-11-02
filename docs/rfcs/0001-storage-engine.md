@@ -346,8 +346,10 @@ attaching (review finding 8).
 - **Instrumentation first:** hold-time histograms per lock and latch class; a latency run that
   attributes the commit tail.
 - **Invariant:** no operation outside the commit section holds a lock or latch the commit waits
-  for longer than `X` (open question 4), checked in CI. It gates the synchronous maintenance
-  step (section 11).
+  for longer than a bound (question 4, decided): deterministically at most N = 1 024 items per
+  hold, checked in CI; p99.9 hold time <= 1 ms and single-row commit p99 <= 5 ms in a latency
+  run (manual or nightly, SimVfs, the L1 workload), not in every CI run, because shared
+  runners make time limits flaky. It gates the synchronous maintenance step (section 11).
 - **Incremental GC:** each authority and representation keeps a list of rows changed since its
   last prune; a prune visits only rows whose changes are at or below the horizon, in bounded
   batches, and carries the rest to the next pass. The same applies to index keep-sets and
@@ -407,7 +409,11 @@ question 9).
 2. ~~**Version storage.**~~ **Moot with LSM:** versions are `(RowId, commit_ts)` entries (section 8.2).
 3. ~~**Column-primary scope in P1.**~~ **Decided 2026-11-02: inserts, updates and deletes,
    in two steps** (append-only first, then updates and deletes; section 8.3).
-4. **Lock-hold bound `X`** and the CI workload that checks it.
+4. ~~**Lock-hold bound.**~~ **Decided 2026-11-02: a work limit in CI and a time target in a
+   latency run.** CI checks deterministically that every lock hold outside the commit section
+   processes at most N = 1 024 items (GC rows, compaction blocks, prune rows). A latency run
+   (manual or nightly, SimVfs, the L1 workload) checks p99.9 hold time <= 1 ms per lock and
+   single-row commit p99 <= 5 ms. Values revisited after step 3 (section 8.5).
 5. **Reclamation for non-blocking structures:** epoch-based (an existing crate) or
    reference-counted generations written in-house?
 6. **WAL masking scheme:** XOR with a per-segment random salt, a per-frame sequence number in
