@@ -400,11 +400,22 @@ attaching (review finding 8).
 API boundary that needs them. The reference evaluator produces the same batches. V3 is re-run
 with the Phase 7 method and threshold afterwards.
 
-### 8.8 Schema evolution against segments
+### 8.8 Schema evolution against segments (question 9, decided)
 
-`ALTER TABLE ADD COLUMN` with a default needs no segment rewrite: segments record their schema
-version and a missing column reads as its default. Type changes and drops are out of P1 (open
-question 9).
+- **Stable column identity:** `ColumnId` becomes a permanent identifier assigned at
+  `CREATE TABLE` / `ADD COLUMN` and never reused; it is no longer the column's position (today
+  `TableDef` says "a `ColumnId` indexes this list"). Done in step 1, before any format is
+  persisted.
+- **Add column** with a default: catalog change only; segments and runs record the schema
+  version they were written at, and a column missing there reads as its default.
+- **Rename column:** catalog change only (data refers to `ColumnId`).
+- **Drop column:** the catalog marks it dropped; queries and new writes no longer see it;
+  projections and indexes on it must be dropped first (or the DDL fails); compaction removes
+  its data physically.
+- **Type changes** are out of P1 (they need segment rewrites and rules for values that do not
+  convert).
+- All of these are catalog records through the commit section (ADR 0012), visible per
+  snapshot like today's DDL.
 
 ## 9. Open questions (for the user)
 
@@ -434,7 +445,9 @@ question 9).
    if needed, group commit comes before step 4. The commit pipeline is designed now with
    separate phases (validate and assign timestamp, write and confirm, publish) so it can be
    added without a rewrite.
-9. **Schema evolution:** add-column only in P1?
+9. ~~**Schema evolution scope.**~~ **Decided 2026-11-02: add, rename and drop column, all
+   metadata-only; type changes later.** `ColumnId` becomes a stable identifier instead of a
+   position before anything is persisted (section 8.8).
 10. **Storage I/O:** a real file system adapter with buffered I/O first, or direct I/O?
 11. **Pin policy:** a maximum snapshot age with `SnapshotTooOld` on eviction (and which limit),
     or unbounded pins with the costs in section 8.5?
@@ -453,7 +466,7 @@ question 9).
 
 ## 11. Proposed P1 order (input to the P1 plan)
 
-1. **Authority interface and reference implementation.** The P0 store behind it, plus a
+1. **Authority interface and reference implementation**, stable `ColumnId`s. The P0 store behind it, plus a
    minimal **in-memory, append-only column-primary authority** to validate the interface
    early; differential tests through it. Lock-hold instrumentation.
 2. **WAL format 2** (masking): independent and cheap.
