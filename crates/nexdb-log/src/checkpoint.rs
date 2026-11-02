@@ -8,7 +8,7 @@ use crate::codec::{Reader, Writer};
 use crate::probe::{Phase, PhaseProbe, mark};
 use crate::state::DurableState;
 use crate::vfs::Vfs;
-use crate::wal::{has_valid_frame, list_segments};
+use crate::wal::{list_segments, segment_holds_data};
 
 /// Checkpoint file magic (last byte = format version).
 pub const CHECKPOINT_MAGIC: [u8; 8] = *b"NXCKP\0\0\x01";
@@ -266,7 +266,8 @@ impl Checkpointer {
 }
 
 /// Whether a directory without a valid manifest still holds data the protocol could have
-/// acknowledged: a WAL segment with a valid frame, or a checkpoint above timestamp 0 (which only
+/// acknowledged: a WAL segment with a valid frame or with an invalid header that is not a torn
+/// empty segment (conservative, as in `read_wal`), or a checkpoint above timestamp 0 (which only
 /// a completed bootstrap followed by a checkpoint can write).
 pub fn holds_data(vfs: &dyn Vfs, names: &[String]) -> Result<bool> {
     if names
@@ -276,7 +277,7 @@ pub fn holds_data(vfs: &dyn Vfs, names: &[String]) -> Result<bool> {
         return Ok(true);
     }
     for (_, segment) in list_segments(vfs)? {
-        if has_valid_frame(&vfs.open(&segment)?.read_all()?) {
+        if segment_holds_data(&vfs.open(&segment)?.read_all()?) {
             return Ok(true);
         }
     }

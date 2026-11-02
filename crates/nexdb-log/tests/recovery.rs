@@ -256,6 +256,36 @@ fn wal_without_manifest_is_manifest_missing() {
 }
 
 #[test]
+fn wal_with_invalid_header_without_manifest_is_manifest_missing() {
+    // A corrupted salt, header CRC or format byte with frames after it: the frames cannot be
+    // checked, so the directory holds data and is neither "not a database" nor recreatable.
+    for at in [7, 20, 25] {
+        let vfs = SimVfs::new(1);
+        drop(database(&vfs, 1 << 20, 4));
+        for name in vfs.list().unwrap() {
+            if name.starts_with("MANIFEST-") {
+                vfs.remove(&name).unwrap();
+            }
+        }
+        let segments = list_segments(&vfs).unwrap();
+        assert_eq!(segments.len(), 1);
+        let mut data = vfs.open(&segments[0].1).unwrap().read_all().unwrap();
+        data[at] = if at == 7 { 1 } else { data[at] ^ 0x10 };
+        vfs.overwrite(&segments[0].1, data);
+        assert!(
+            matches!(open(&vfs), Err(Error::ManifestMissing)),
+            "byte {at}"
+        );
+        let files = snapshot(&vfs);
+        assert!(matches!(
+            Durable::create(Arc::new(vfs.clone()), config(256)),
+            Err(Error::DatabaseExists)
+        ));
+        assert_eq!(snapshot(&vfs), files, "nothing was deleted");
+    }
+}
+
+#[test]
 fn bootstrap_leftovers_are_not_a_database_and_can_be_recreated() {
     let vfs = SimVfs::new(1);
     vfs.halt_after(5);

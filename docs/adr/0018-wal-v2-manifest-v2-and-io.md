@@ -28,7 +28,13 @@ needs block reads from real files.
   `SimVfs` (amends ADR 0011).
 - **Record kinds are versioned** (`kind: u8`, `kind_version: u8`), so physical records could be
   added without a format 3.
-- A torn or missing header of the last segment is a torn empty segment, as in format 1.
+- **Invalid headers:** a header that is too short, has an unknown format byte or (format 2) a
+  `header_crc` mismatch is a torn empty segment only in the **last** segment and only if every
+  byte after the header area is zero (the writer syncs the header before appending a frame);
+  otherwise it is WAL corruption. A format byte of 1 on a header whose first 28 bytes carry a
+  valid format 2 `header_crc` when byte 7 is read as 2 is a corrupted format 2 header, also WAL
+  corruption. Without a manifest, a segment with such a non-torn invalid header counts as data,
+  so the directory is not mistaken for an empty one.
 
 ### Manifest v2 and components
 

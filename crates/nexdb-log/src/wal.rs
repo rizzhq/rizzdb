@@ -159,11 +159,32 @@ fn frame_at(data: &[u8], pos: usize, header: &SegmentHeader) -> Option<(Record, 
         .map(|r| (r, FRAME_HEADER + len))
 }
 
-/// Whether a segment's bytes contain any valid frame. A segment without a valid header has
-/// none: its format and salt are unknown.
-pub(crate) fn has_valid_frame(data: &[u8]) -> bool {
-    SegmentHeader::parse(data)
-        .is_some_and(|h| valid_frame_after(data, h.header_len(), Timestamp::ZERO, &h))
+/// Whether a segment's bytes may hold acknowledged data: a valid frame after a valid header,
+/// or an invalid header that is not a torn empty segment (non-zero bytes after the header
+/// area), or a format 2 header whose format byte was corrupted to 1. The last two are
+/// conservative: their format or salt is unknown, and [`read_wal`] reports them as
+/// corruption, so a caller must not treat the segment as empty.
+pub(crate) fn segment_holds_data(data: &[u8]) -> bool {
+    match SegmentHeader::parse(data) {
+        Some(h) if h.format == FORMAT_1 && disguised_format_2(data) => true,
+        Some(h) => valid_frame_after(data, h.header_len(), Timestamp::ZERO, &h),
+        None => !torn_header(data),
+    }
+}
+
+/// Whether a header that parses as format 1 is a format 2 header whose format byte was
+/// corrupted to 1: its first 28 bytes with byte 7 set to 2 carry a valid `header_crc`. A
+/// genuine format 1 segment matches only by a 2^-32 chance (bytes 16..28 are frame bytes).
+fn disguised_format_2(data: &[u8]) -> bool {
+    let Some(head) = data.get(..HEADER_LEN) else {
+        return false;
+    };
+    if head[7] != FORMAT_1 {
+        return false;
+    }
+    let mut head = head.to_vec();
+    head[7] = SEGMENT_FORMAT;
+    SegmentHeader::parse(&head).is_some()
 }
 
 /// Cheap pre-filter before the CRC: whether a frame of a segment with `header` starting at
@@ -284,6 +305,12 @@ pub fn read_wal(vfs: &dyn Vfs, after: Timestamp) -> Result<WalScan> {
             }
             return Err(corrupted(name, 0, "invalid segment header"));
         };
+        // Without a CRC a format 1 header cannot detect a corrupted format byte itself; a
+        // format 2 header read as format 1 would fail every (unsalted) frame CRC and turn its
+        // acknowledged commits into a "torn tail".
+        if header.format == FORMAT_1 && disguised_format_2(&data) {
+            return Err(corrupted(name, 7, "format byte 1 on a format 2 header"));
+        }
         // A database continues in format 2 from its first segment after an upgrade; it never
         // goes back.
         if header.format == FORMAT_1 && format_2_read {
@@ -963,16 +990,68 @@ mod tests {
     }
 
     #[test]
-    fn has_valid_frame_uses_the_header() {
+    fn segment_holds_data_uses_the_header() {
         let (vfs, _) = setup(1 << 20, 2);
         let (_, data) = last_segment(&vfs);
-        assert!(has_valid_frame(&data));
+        assert!(segment_holds_data(&data));
         let header = SegmentHeader::parse(&data).unwrap();
         let mut resalted = SegmentHeader::new(header.first_commit_ts, header.salt ^ 4).encode();
         resalted.extend_from_slice(&data[HEADER_LEN..]);
-        assert!(!has_valid_frame(&resalted), "frames of another salt");
-        assert!(!has_valid_frame(&data[HEADER_LEN - 1..]), "no header");
-        assert!(!has_valid_frame(&data[..HEADER_LEN]), "header only");
+        assert!(!segment_holds_data(&resalted), "frames of another salt");
+        assert!(!segment_holds_data(&data[..HEADER_LEN]), "header only");
+        assert!(!segment_holds_data(&data[..20]), "torn header");
+        let mut zeros = data[..20].to_vec();
+        zeros.resize(600, 0);
+        assert!(!segment_holds_data(&zeros), "torn header followed by zeros");
+    }
+
+    #[test]
+    fn invalid_header_with_bytes_after_it_holds_data() {
+        let (vfs, _) = setup(1 << 20, 2);
+        let (_, data) = last_segment(&vfs);
+        for at in [0, 7, 10, 20, 25] {
+            let mut bad = data.clone();
+            bad[at] ^= 0x10;
+            assert!(SegmentHeader::parse(&bad).is_none(), "byte {at}");
+            assert!(segment_holds_data(&bad), "byte {at}");
+        }
+        assert!(
+            segment_holds_data(&data[HEADER_LEN - 1..]),
+            "misaligned bytes"
+        );
+        // A torn header with a single non-zero byte after the header area.
+        let mut torn = data[..20].to_vec();
+        torn.resize(600, 0);
+        torn[300] = 1;
+        assert!(segment_holds_data(&torn));
+    }
+
+    #[test]
+    fn format_byte_corrupted_to_1_is_corruption() {
+        let (vfs, _) = setup(1 << 20, 3);
+        let (name, mut data) = last_segment(&vfs);
+        data[7] = FORMAT_1;
+        assert!(segment_holds_data(&data));
+        vfs.overwrite(&name, data.clone());
+        assert!(matches!(
+            read_wal(&vfs, Timestamp::ZERO),
+            Err(Error::WalCorrupted { offset: 7, .. })
+        ));
+        // Header only: still corruption, not a torn empty segment.
+        vfs.overwrite(&name, data[..HEADER_LEN].to_vec());
+        assert!(matches!(
+            read_wal(&vfs, Timestamp::ZERO),
+            Err(Error::WalCorrupted { offset: 7, .. })
+        ));
+        // A genuine format 1 segment is not mistaken for one.
+        let vfs = SimVfs::new(1);
+        write_format_1(&vfs, 1, &[rec(1, 100), rec(2, 100)]);
+        let (_, data) = last_segment(&vfs);
+        assert!(!disguised_format_2(&data));
+        assert_eq!(
+            timestamps(&read_wal(&vfs, Timestamp::ZERO).unwrap()),
+            vec![1, 2]
+        );
     }
 
     #[test]
