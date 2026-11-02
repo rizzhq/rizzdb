@@ -1,6 +1,6 @@
 # RFC 0001 — Storage engine
 
-- **Status:** Draft, revision 3 (2026-11-02; agent review rounds 1 and 2 resolved, see section 12)
+- **Status:** Draft, revision 4 (2026-11-02; agent review rounds 1 and 2 resolved, see section 12; all open questions decided with the user, section 9)
 - **Authors:** agent draft, for review with the user
 - **Inputs:** P0 ([prototype plan](../prototype-plan.md)), ADRs 0001–0012,
   [Phase 7 results](../experiments/phase-7-results.md) and
@@ -190,11 +190,12 @@ trait Authority: Send + Sync {
   pinned `read_ts`, which is at or above the GC horizon, so the engine keeps an in-memory
   **recent-change table**, independent of the authority: `RowId → last commit_ts` and
   `key → last commit_ts` (inserts, updates and deletes alike), written in the commit section
-  and pruned at the horizon through the incremental-GC change list (section 8.5). Validation
-  checks only this table. Key uniqueness at insert time asks `Authority::key_owner` at the
+  and pruned at the **conflict horizon** (the oldest read-write transaction's `read_ts`;
+  read-only snapshots never commit, so they do not hold it) through the incremental-GC change
+  list (section 8.5). Validation checks only this table. Key uniqueness at insert time asks `Authority::key_owner` at the
   transaction's snapshot, outside the commit section; validation then rejects the commit if the
-  key changed after `read_ts`. Its size is bounded by the writes since the horizon, which the
-  pin policy bounds (open question 11).
+  key changed after `read_ts`. Its size is bounded by the writes since the conflict horizon,
+  which the pin policy bounds (section 8.5).
 - Representation builds read `Authority::scan` at a pinned snapshot. The query fallback on
   `NotCovered` goes to the authority.
 - **Reference implementation** (decision 7): the P0 version map behind this trait, plus a
@@ -361,10 +362,25 @@ attaching (review finding 8).
   snapshot outside it, in chunks that release the store lock between them (a single read lock
   over the whole state would still block commit apply for the full encode). The
   `DurableState` mirror is removed.
-- **Pin policy** (open question 11): forced compaction, retained generations, undo versions,
-  the recent-change table and WAL retention all wait for the horizon, so one long-lived pin
-  makes them unbounded. A maximum pin age (snapshot evicted with `SnapshotTooOld`) turns
-  "until the horizon passes" into a time bound.
+- **Pin policy** (question 11, decided 2026-11-02): **two horizons and a soft limit for
+  reads.**
+  - *Conflict horizon* = the oldest read-write transaction's `read_ts`. It bounds the
+    recent-change table (memory). Read-write transactions have a **hard age limit** (default
+    15 minutes, configurable); an older one fails with `SnapshotTooOld` on its next operation
+    or at commit.
+  - *Version horizon* = the oldest snapshot of any kind. It bounds old versions (LSM entries),
+    retained segment generations and delete bitmaps, and key-owner history. Read-only
+    snapshots have a **guaranteed minimum of 24 hours** (configurable); after that they live
+    on while the data they retain on disk fits a budget, and only the oldest is revoked
+    (`SnapshotTooOld` on its next read) when the budget is exceeded.
+  - Memory stays bounded under long reads: in-memory parts a long read-only snapshot would
+    hold (delta generations, memtables) are flushed to disk as runs or segments and released;
+    the snapshot keeps reading the files.
+  - Sizing consequence: with the 24-hour minimum, the disk must hold up to a day of version
+    churn on top of the live data in the worst case; metrics expose the oldest snapshot's age
+    and the retained bytes.
+  - The existing `SnapshotTooOld` error (today only for pinning below the horizon) covers
+    revocation too; pins record their creation time (wall clock).
 - **Group commit** (open question 8): the WAL `fsync` already happens under the commit mutex,
   and synchronous maintenance lengthens the section further; batching the `fsync` of several
   commits keeps throughput, at the cost of a more complex commit protocol. Decided with the
@@ -454,8 +470,12 @@ with the Phase 7 method and threshold afterwards.
     `SimVfs` stays the deterministic crash model, plus process-kill tests on a real file
     system. Direct I/O only after measurements; `mmap` is out (I/O errors as crashes, needs
     `unsafe`).
-11. **Pin policy:** a maximum snapshot age with `SnapshotTooOld` on eviction (and which limit),
-    or unbounded pins with the costs in section 8.5?
+11. ~~**Pin policy.**~~ **Decided 2026-11-02: two horizons.** Read-write transactions: hard
+    age limit, default 15 minutes (bounds the in-memory conflict data). Read-only snapshots:
+    guaranteed 24 hours, then kept while retained data fits a disk budget; only the oldest is
+    revoked under pressure (section 8.5).
+
+All open questions of this RFC are decided.
 
 ## 10. Alternatives considered
 
