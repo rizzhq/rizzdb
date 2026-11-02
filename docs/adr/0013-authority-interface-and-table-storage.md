@@ -17,17 +17,24 @@ P0 row store directly (RFC 0001, review question 6).
 - Every table has exactly one **authority**, chosen at `CREATE TABLE` with
   `storage = 'row' | 'columnar'` (default `row`). One partition per table in P1.
 - The authority implements one trait (RFC 0001 section 8.1): coverage `[lower,
-  applied_through]` with `lower <= ` version horizon; `key_owner(ts, key)` for uniqueness checks
-  outside the commit section; `next_sequence`; an infallible synchronous `apply` inside the
-  commit section; `scan`, `fetch`, `get_by_key` at any covered snapshot; durability as a
-  manifest component (`checkpoint`, `recover`, `replay_from`); incremental `prune`. All methods
-  take `&self`; implementations synchronize internally.
+  applied_through]` with `lower` never above the version horizon (ADR 0017); `key_owner(ts,
+  key)` for uniqueness checks outside the commit section; `next_sequence`; an infallible
+  synchronous `apply` of commit records in dense commit order (DDL is applied to the catalog,
+  ADR 0018); `scan`, `fetch`, `get_by_key` at any covered snapshot; durability as a manifest
+  component (`durable_state`, `checkpoint`, `recover`, `replay_from`; ADR 0018); incremental
+  `prune`. All methods take `&self`; implementations synchronize internally. The trait's
+  shape is refined per phase spec; these responsibilities are fixed.
+- The authority's memtables and key index are **part of the authority**: a failure there is an
+  authority failure and poisons the engine (ADR 0016).
 - Everything that names the P0 row store goes through the trait: representation builds read
   `Authority::scan`; the automatic query fallback on `NotCovered` goes to the authority.
-- Commit conflict checks do **not** go through the authority (ADR 0017).
+- Commit conflict checks do **not** go through the authority: the P0 review's requirement that
+  every authority answer "changed after" by row and key is met by the engine's recent-change
+  table (ADR 0017), which works the same for every authority.
 - A **reference implementation** (the P0 version map behind the trait) stays in the codebase;
   an engine configuration runs on references only; row- and column-primary authorities are
-  tested against it and against each other (P0 review decision 7).
+  tested against it and against each other (P0 review decision 7). Its durability stays the P0
+  full-state checkpoint (`DurableState`) wrapped as one component.
 
 ## Alternatives considered
 
