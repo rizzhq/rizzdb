@@ -202,25 +202,40 @@ trait Authority: Send + Sync {
   authorities are tested against it and against each other with the same histories
   (differential), and each runs the crash loop.
 
-### 8.2 Row-primary paged store
+### 8.2 Row-primary store: LSM (decided, question 1)
 
-- **Structure and durability model are one decision** (open question 1). A logical-only WAL
-  (ADR 0002) cannot repair pages flushed in the background that hold versions newer than the
-  last checkpoint, nor torn page writes. The candidates:
-  - **B+tree with page logging:** add physical page records (or full-page images on first
-    write after a checkpoint) to the WAL; amends ADR 0002. Mature, most code.
-  - **B+tree with copy-on-write (shadow) pages:** a checkpoint writes new pages and switches
-    the root in the manifest; the logical WAL stays sufficient. Simple recovery, more write
-    amplification on random updates.
-  - **LSM:** memtable flushed as immutable sorted runs named in the manifest; the logical WAL
-    stays sufficient; compaction in the background. Good write path, more complex reads.
-- **Versions** (open question 2): newest version in place with older ones in an undo area
-  (scans of the latest snapshot read one version per row), or version chains in pages.
-- **Key index:** a key maps to its current `RowId`; the rare older owner of a reused key
-  (delete then insert), needed by snapshots that still see it, is found through the version
-  history (undo or chains), not through a set per key (F7: ~190 B per row). Conflict checks
-  use the recent-change table (section 8.1).
-- **Latches** are held only for a page operation, never across a table walk (section 8.5).
+**Decision (user, 2026-11-02):** the paged row-primary store is an **LSM tree, implemented in
+NexDB** (ADR 0001's reasons for owning recovery still hold). The candidates were a B+tree
+with page logging (amends ADR 0002; a second durability model), a B+tree with copy-on-write
+pages (high write amplification on random updates, one writer) and an existing LSM library
+(recovery we cannot own and simulate).
+
+Why LSM here: the column-primary design (section 8.3) already is an LSM in shape: immutable
+segments, a synchronous delta, a manifest and compaction. With an LSM row store, both
+authorities share **one durability model** (immutable files named in the manifest, plus
+logical WAL replay into the in-memory part), one recovery path and one set of invariants;
+ADR 0002's logical WAL stays as it is. Accepted cost: point reads and especially short range
+scans are slower than in a B+tree (public benchmarks put short ranges at about 1.5–3×),
+writes are as fast or faster; NexDB's commit tail is dominated by locks and `fsync` today.
+
+- **Memtable** = the row store's synchronous in-memory part, with the same non-blocking design
+  as the column delta (section 8.4): an append-only version log and a `RowId` index of sorted
+  runs plus an append-only tail.
+- **Runs:** immutable sorted files of entries keyed by `(RowId, commit_ts)` with the row image
+  or a tombstone; per-run Bloom filter and block index; named in the manifest with the table
+  checkpoint timestamp (flush = checkpoint of this component).
+- **Versions are entries** (question 2 is therefore moot): a read at `T` takes, per `RowId`,
+  the newest entry with `commit_ts <= T` across memtable and runs. Compaction drops versions
+  that no snapshot at or above the horizon can see and tombstones below the horizon once no
+  older run holds the row.
+- **Key index:** a separate LSM of `key → (RowId, commit_ts)` entries, versioned the same
+  way, so a reused key (delete then insert) needs no set per key (F7: ~190 B per row).
+  Conflict checks use the recent-change table (section 8.1).
+- **Compaction** runs in bounded steps under the lock-hold invariant (section 8.5): it writes
+  new runs, syncs them and installs them through the checkpointer's manifest switch; readers
+  keep the run list they loaded (generations, section 8.4).
+- **Mitigations for reads:** Bloom filters (point reads), block cache, a small level 0, and
+  prefix Bloom filters for ranges with a fixed key prefix.
 
 ### 8.3 Column-primary tables
 
@@ -387,10 +402,9 @@ question 9).
 
 ## 9. Open questions (for the user)
 
-1. **Paged row-primary store and its durability model:** B+tree with page logging (amends
-   ADR 0002), B+tree with copy-on-write pages, or LSM?
-2. **Version storage** in the row-primary store: newest in place with an undo area, or version
-   chains in pages?
+1. ~~**Paged row-primary store and its durability model.**~~ **Decided 2026-11-02: LSM, own
+   implementation** (section 8.2).
+2. ~~**Version storage.**~~ **Moot with LSM:** versions are `(RowId, commit_ts)` entries (section 8.2).
 3. **Column-primary scope in P1:** inserts, updates and deletes (proposed, in two steps), or
    append-only in P1 and updates later?
 4. **Lock-hold bound `X`** and the CI workload that checks it.
@@ -431,8 +445,8 @@ question 9).
 4. **Synchronous maintenance** on non-blocking delta, bitmaps and dirty set, with the
    lifecycle handover and loom models; F5 closed.
 5. **Columnar query results**; V3 re-run.
-6. **Manifest v2 and recovery v2**, then the **paged row-primary store** (after questions 1
-   and 2), whose roots or runs the manifest names; checkpoints from snapshots.
+6. **Manifest v2 and recovery v2**, then the **LSM row-primary store** (memtable, runs,
+   compaction, key index), whose runs the manifest names; checkpoints from snapshots.
 7. **Persisted representations and WAL retention** (`rebuild-required`).
 8. **Column-primary tables** (scope per question 3): persisted segments, timestamped delete
    bitmaps, key index, crash-safe compaction; differential against row-primary.
