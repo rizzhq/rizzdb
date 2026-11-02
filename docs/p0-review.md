@@ -128,3 +128,10 @@ limitation, a torn frame embedding a valid frame).
    RFC: the delta and the bitmaps must be readable without blocking writers (append-only
    delta read up to the snapshot; copy-on-write per Roaring container, not per index), or
    commits would wait for running scans (12 ms at 1M rows) and whole-bitmap copies.
+3. **Commit tail latency** (question 2, F3): **an invariant, measured first.** At the start of
+   P1: per-lock hold-time histograms and a latency run broken down by lock, then the invariant
+   "no operation outside the commit holds a lock the commit waits for longer than X ms",
+   checked in CI. Fixes follow the numbers: incremental GC (a list of chains changed since the
+   last pass instead of a full walk under the store write lock) and checkpoints encoded from a
+   pinned snapshot outside the commit lock, both designed to carry over to the paged store.
+   The same principle is the prerequisite of decision 2.
