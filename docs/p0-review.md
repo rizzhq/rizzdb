@@ -163,3 +163,11 @@ limitation, a torn frame embedding a valid frame).
    (round-trip properties) and synchronization (loom). First applied in P1 to the authority
    interface: row- and column-primary partitions are tested against a naive reference and
    against each other, and a configuration switch runs the engine on references only.
+8. **Next step** (question 8): **RFC 0001 (storage engine), then the P1 plan.** The RFC folds
+   findings F1–F9 and decisions 1–7 into one design (authority interface, paged row and
+   column stores, synchronous and asynchronous maintenance, structures readable without
+   blocking writers, checkpoints from snapshots, WAL retention) and lists its open questions
+   (B+tree versus LSM first) for the user; agent review and human review precede the plan.
+9. **Code walk** (question 9): none for now; agent reviews and tests are accepted for P0.
+
+The joint P0 review is closed with these decisions (2026-11-02).
