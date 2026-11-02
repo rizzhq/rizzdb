@@ -182,8 +182,8 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
-| 1 | `Vfs::random_u64` (separate stream), `VfsFile::read_at` and `sync_data` on both implementations incl. fault handling; contract test; clippy disallowed methods | Exit criterion 4 | — | Implemented | |
-| 2a | Format 2 header with CRC, header rules, `holds_data`/`has_valid_frame`, salted `frame_at`, per-format pre-filter | Exit criteria 2, 3 | 1 | Pending | |
+| 1 | `Vfs::random_u64` (separate stream), `VfsFile::read_at` and `sync_data` on both implementations incl. fault handling; contract test; clippy disallowed methods | Exit criterion 4 | — | Implemented | b4d970a |
+| 2a | Format 2 header with CRC, header rules, `holds_data`/`has_valid_frame`, salted `frame_at`, per-format pre-filter | Exit criteria 2, 3 | 1 | Implemented | |
 | 2b | Payload `kind_version`, `decode_record(.., expected_format)`, mixed-format rules, test-only format 1 writer | Exit criteria 1, 6 | 2a | Pending | |
 | 3 | Process-kill test | Exit criterion 5 | 2b | Pending | |
 
@@ -199,6 +199,22 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
   re-derived from the crash seed the same way. The contract test lives in
   `crates/nexdb-log/tests/vfs_contract.rs`. The segment header is still synced with `sync`
   (it creates the file); appends use `sync_data`.
+- Item 2a, decided by agent judgment (delegated 2026-11-02): the format 2 payload encoding
+  (`kind_version` byte) lands with 2a, because the format 2 pre-filter reads it and 2a's writer
+  already writes format 2 segments; 2b adds `decode_record(.., expected_format)`, the
+  mixed-format rules and the format 1 test writer.
+- Item 2a, decided by agent judgment (delegated 2026-11-02): the "header area" of the torn
+  header rule is 16 bytes when byte 7 says format 1 and 28 bytes otherwise (format 2, an
+  unknown or a missing format byte). Frames are built after a rollover decision, so their CRC
+  carries the salt of the segment they go into.
+- Item 2a, decided by agent judgment (delegated 2026-11-02): `WalWriter::create` (used by
+  `Durable::create` and by recovery) finds the previous salt by reading the header (`read_at`)
+  of the newest earlier segment with a valid header; a format 1 predecessor has no salt to
+  avoid. Because recovery recreates its empty segment with a fresh salt, the idempotency checks
+  in `nexdb-log`'s `recovery.rs` and `crash.rs` compare a header-only segment without its salt
+  and header CRC. The extra operations moved `SimVfs` halt points, so the Phase 7 CI crash
+  loop (`nexdb-bench/tests/crash_loop.rs`) uses seed 19 instead of 11 to keep covering both
+  recovery outcomes.
 
 ## Review log
 
