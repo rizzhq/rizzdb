@@ -359,16 +359,13 @@ mod loom_tests {
     use nexdb_core::{ColumnDef, ColumnId, DataType, PartitionId, Row, RowId, TxnId, Value};
     use nexdb_log::{MutationOp, Record};
 
-    /// (c) A reader that pinned `T` (loaded `visible_ts`) never observes a version with
-    /// `commit_ts > T`, using the engine's own apply-and-publish code.
-    #[test]
-    fn loom_reader_never_sees_unpublished_versions() {
-        let mut builder = loom::model::Builder::new();
-        builder.preemption_bound = Some(3);
-        builder.check(|| {
+    /// A store with `n` one-column tables created at 1, each with a reference authority.
+    fn store_with_tables(n: u32) -> Store {
+        let mut store = Store::default();
+        for t in 0..n {
             let def = TableDef {
-                id: TableId::ZERO,
-                name: "t".to_owned(),
+                id: TableId::new(t),
+                name: format!("t{t}"),
                 columns: vec![ColumnDef {
                     name: "k".to_owned(),
                     data_type: DataType::Int64,
@@ -376,32 +373,57 @@ mod loom_tests {
                 }],
                 primary_key: ColumnId::ZERO,
             };
-            let mut store = Store::default();
             let authority = Arc::new(RefAuthority::new(def.clone(), Timestamp::new(1), 0));
             store.add_table(
                 CatalogEntry {
                     commit_ts: Timestamp::new(1),
-                    version: CatalogVersion::new(1),
+                    version: CatalogVersion::new(u64::from(t) + 1),
                     def,
                 },
                 authority,
             );
-            let store = crate::sync::Arc::new(RwLock::new(store));
+        }
+        store
+    }
+
+    /// A commit at 2 putting rows `0..rows` into each of `tables`.
+    fn commit_2(tables: &[u32], rows: u64) -> CommitRecord {
+        CommitRecord {
+            commit_ts: Timestamp::new(2),
+            txn_id: TxnId::new(1),
+            catalog_version: CatalogVersion::new(1),
+            mutations: tables
+                .iter()
+                .flat_map(|t| {
+                    (0..rows).map(move |i| RowMutation {
+                        table: TableId::new(*t),
+                        row_id: RowId::new(PartitionId::ZERO, i),
+                        op: MutationOp::Put(Row::new(vec![Value::Int64(i as i64)])),
+                    })
+                })
+                .collect(),
+        }
+    }
+
+    /// The reader side of the engine (Phase 8): the store lock only resolves the authority,
+    /// row work runs after it is released.
+    fn rows_at(store: &RwLock<Store>, table: u32, ts: Timestamp) -> usize {
+        let authority = read(store).authority(TableId::new(table)).clone();
+        authority.scan(ts).len()
+    }
+
+    /// (c) A reader that pinned `T` (loaded `visible_ts`) never observes a version with
+    /// `commit_ts > T`, using the engine's own apply-and-publish code.
+    #[test]
+    fn loom_reader_never_sees_unpublished_versions() {
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = Some(3);
+        builder.check(|| {
+            let store = crate::sync::Arc::new(RwLock::new(store_with_tables(1)));
             let visible = crate::sync::Arc::new(AtomicU64::new(1));
             let (s1, v1) = (store.clone(), visible.clone());
             let writer = loom::thread::spawn(move || {
-                let record = CommitRecord {
-                    commit_ts: Timestamp::new(2),
-                    txn_id: TxnId::new(1),
-                    catalog_version: CatalogVersion::new(1),
-                    mutations: (0..2)
-                        .map(|i| RowMutation {
-                            table: TableId::ZERO,
-                            row_id: RowId::new(PartitionId::ZERO, i),
-                            op: MutationOp::Put(Row::new(vec![Value::Int64(i as i64)])),
-                        })
-                        .collect(),
-                };
+                let record = commit_2(&[0], 2);
                 apply_and_publish(
                     &s1,
                     &v1,
@@ -411,13 +433,51 @@ mod loom_tests {
                 );
             });
             let read_ts = Timestamp::new(visible.load(Ordering::Acquire));
-            let rows = read(&store).authority(TableId::ZERO).scan(read_ts).len();
+            let rows = rows_at(&store, 0, read_ts);
             let expected = if read_ts == Timestamp::new(2) { 2 } else { 0 };
             assert_eq!(
                 rows, expected,
                 "snapshot {read_ts} must see exactly the commits <= it"
             );
             writer.join().unwrap();
+        });
+    }
+
+    /// Atomic multi-table visibility (Phase 8 spec): a reader never sees one table's part of a
+    /// commit without the other's, although each authority applies it under its own lock.
+    #[test]
+    fn loom_two_table_commit_is_atomic_for_readers() {
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = Some(3);
+        builder.check(|| {
+            let store = crate::sync::Arc::new(RwLock::new(store_with_tables(2)));
+            let visible = crate::sync::Arc::new(AtomicU64::new(1));
+            let (s1, v1) = (store.clone(), visible.clone());
+            let writer = loom::thread::spawn(move || {
+                let record = commit_2(&[0, 1], 1);
+                apply_and_publish(
+                    &s1,
+                    &v1,
+                    Timestamp::new(2),
+                    |s| s.apply_commit(&record),
+                    || (),
+                );
+            });
+            let read_ts = Timestamp::new(visible.load(Ordering::Acquire));
+            let first = rows_at(&store, 0, read_ts);
+            let second = rows_at(&store, 1, read_ts);
+            let expected = usize::from(read_ts == Timestamp::new(2));
+            assert_eq!(
+                (first, second),
+                (expected, expected),
+                "snapshot {read_ts} sees both tables' parts of commit 2 or neither"
+            );
+            writer.join().unwrap();
+            assert_eq!(
+                read(&store).authority(TableId::new(1)).coverage().upper,
+                Timestamp::new(2),
+                "every authority applied the commit"
+            );
         });
     }
 
