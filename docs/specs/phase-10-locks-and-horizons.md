@@ -1,6 +1,6 @@
 # Phase 10 — Locks and horizons
 
-- **Status:** Draft
+- **Status:** Approved (2026-11-02, agent judgment; P1 delegated by the user 2026-11-02)
 - **Plan section:** [P1 plan](../p1-plan.md), Phase 10; P1 exit criterion 4
 - **ADRs:** 0017 (two horizons, transaction kinds, pin policy, clock seam; accepted with this
   spec, amendments below), 0019 (lock-hold invariant; accepted with this spec, amendments
@@ -42,10 +42,15 @@ kept only within a retention budget; checkpoints no longer run under the commit 
    checkpoint header (catalog, `next_sequence`, `next_txn_id`, `visible_ts`); rows are read
    from a maintenance pin in chunks of ≤ N rows per authority hold; the checkpoint file is
    byte-identical to the P0 encoding of the same state; `Durable` keeps no row state; the
-   crash loop (20/20) and the process-kill test pass.
+   shadow validator checks every committed record in the differential suites, crash loop,
+   process-kill test, correctness run and bench runs; the crash loop (20/20, including the
+   checkpoint/WAL interleaving iterations) and the process-kill test pass.
 7. **Incremental GC and prunes.** Authority GC, projection delta prune and index prune visit
-   only rows on their change lists, in batches of ≤ N per hold, and carry the rest; after a
-   complete pass, the state equals the P0 full-walk prune at the same horizon (differential).
+   only rows on their change lists, in batches of ≤ N per hold, and carry the rest. After a
+   complete pass, authority version maps and projection deltas equal the P0 full-walk prune at
+   the same horizon; for indexes, D equals P0's D after complete passes without a concurrent
+   pump, the superset invariant holds after every step, and bits outside D are exact
+   (differential).
 8. **One maintenance task per asynchronous representation (F4).** With an executor, every
    projection and index has its own task; a projection build in progress does not delay an
    index's catch-up (deterministic test with a manual executor).
@@ -131,7 +136,8 @@ impl SimClock { pub fn new() -> Arc<Self>; pub fn advance(&self, d: Duration); p
   (ADR 0011 list; `scripts/check-disallowed.sh`'s fixture and expected count updated). Allowed,
   with a local `#[allow]` naming this spec, only in `SystemClock::now` and in measurement code
   that decides nothing: lock-stats helpers, `ProjectionStats::build_nanos`, WAL sync timing,
-  `wait_until_covered`'s timeout, the bench and tests.
+  the bench and tests. `wait_until_covered`'s timeout is measured with `EngineConfig::clock`
+  (review finding 9), so a `SimClock` test controls it too.
 
 ### Transaction and pin kinds (ADR 0017, amends ADR 0005 and 0006)
 
@@ -159,7 +165,17 @@ pub type ReadTxn<'e> = Txn<'e>;
 - New error in `nexdb-core`: `#[error("write in a read-only transaction")] ReadOnlyTransaction`.
 - **Maintenance pins:** subscription pins (`subscribe_at_current`, used by builds), compaction
   pins (`Pending`), checkpoint pins. They hold the version horizon only, are never revoked or
-  expired, and count toward the oldest-pin metrics.
+  expired by the registry, and count toward the oldest-pin metrics, reported per kind and per
+  maintenance purpose (`PinAges`: build, compaction, checkpoint).
+- **Long operations re-pin per batch where their result allows it** (ADR 0017): GC steps and
+  prunes need no pin; builds and checkpoints need one consistent snapshot and keep theirs for
+  their duration only (they run to completion within one task step).
+- **Pending compactions are cancellable** (review finding 3): a `Pending` compaction holds its
+  pin until a later maintenance step installs it, which never happens if the task is not
+  stepped. GC cancels (drops, with its pin) a pending compaction that is older than
+  `read_only_guarantee`, or that holds the version horizon while GC is over budget;
+  compaction is optional work and is requested again later. Counted in
+  `RetentionStats::cancelled_compactions`.
 
 ### Snapshot registry v2 (ADR 0006 as amended by ADR 0017)
 
@@ -199,11 +215,15 @@ pub enum Revocation { Revoked { ts: Timestamp }, HolderProtected, NothingPinned 
   the registry lock: remove the entry from its map, recompute the version horizon `h`, store
   `state.horizon = h`, then `state.excluded = true` (Release). An excluded pin counts in
   neither horizon. `SnapshotPin::drop` removes its entry if it is still present.
+- **Clock reads under the lock:** `pin_current` and `pin_at` read `now` (for `created`) inside
+  the registry lock, so creation order of read-write pins equals their `ts` order (review
+  finding 8); the `now` parameters above are a clock reference in the implementation.
 - **Horizons** (under the registry lock): walk `read_write` from its first entry and exclude
   entries with `now − created > limit` (they form a prefix: `begin` pins `visible_ts`, which only
-  grows, under this lock); then `conflict = first(read_write).ts` or `visible_ts`, and
-  `version = min(conflict, first(other).ts)`. Each exclusion is one work item on the registry
-  hold.
+  grows, and reads `now`, under this lock); then `conflict = first(read_write).ts` or
+  `visible_ts`, and `version = min(conflict, first(other).ts)`. Each exclusion is one work item;
+  at most `WORK_BOUND` exclusions per hold — if more remain, the hold is released and the walk
+  continues in a new hold before the horizons are returned (review finding 4a).
 - **Monotonicity** (ADR 0006): a new pin is registered at or above the min of the remaining
   entries, which is never below a horizon already returned, because exclusion only removes
   entries. Both horizons are therefore monotonic.
@@ -236,8 +256,14 @@ Consequences for the read paths:
 
 - Authority reads at a snapshot below the authority's lower bound must be **safe but may be
   wrong** (they are discarded). `RefAuthority::check_covered` keeps its debug assertion for
-  `ts ≤ applied_through` only; the lower-bound check moves to `Txn`: after step 3 succeeds,
-  `debug_assert!(authority.coverage().lower <= read_ts)` (a live pin is never below it).
+  `ts ≤ applied_through` only; the lower-bound check moves to `Txn`: `coverage()` is read
+  **before** step 3, and only if step 3 then finds the pin live does
+  `debug_assert!(lower <= read_ts)` run (a pin live after the coverage read was live during it,
+  so the lower bound cannot have passed it; review finding 2).
+- The Phase 8 debug **cross-check** (`Txn::cross_check`, run inside the commit section in debug
+  builds) reads authorities, so it runs under the read guard too: if the pin is excluded after
+  it, its verdict and its "reclaimed under a pin" assertion are skipped (the commit then fails
+  with `SnapshotTooOld` anyway, because liveness is re-checked after it; review finding 2).
 - The `expect("index rows are visible")` calls in `index_lookup` and `fetch_from_store` become
   "if the pin is excluded, `SnapshotTooOld`; else panic (engine bug)". No other read path
   `expect`s on snapshot data (checked in review).
@@ -253,14 +279,17 @@ Consequences for the read paths:
   2. load `conflict_horizon` (Acquire) and prune the recent-change table up to it;
   3. **liveness:** `pin.excluded()`, or `clock.now() − created > limit` (then `exclude`) →
      `SnapshotTooOld`, not counted as a conflict;
-  4. compute keys, validate against the recent-change table, durable append, record, apply,
-     publish (unchanged).
+  4. compute keys, validate against the recent-change table (debug cross-check under the read
+     guard), durable append, record, apply, publish (unchanged).
 
   If step 3 finds the pin live, the horizon loaded in step 2 was not computed with this pin
   excluded (an exclusion happens before the horizon that relies on it is published), so it is
   at or below `read_ts` and no entry this transaction needs was pruned. Checking liveness
   before step 2 would be wrong: an exclusion and horizon publication between the check and the
   load would prune entries the validation needs.
+- **Invariant:** the recent-change table is pruned **only inside the commit section** (by data
+  commits, step 2). GC only publishes the horizon. The argument above depends on it; the loom
+  model asserts that no prune happens outside the section (review finding 10).
 - A read-write transaction with an empty write set still checks liveness at `commit()` (ADR
   0017: "at commit past it"), outside the section, and returns `Ok(None)` when live.
 - **Error precedence of `commit()`:** `Poisoned`, then `SnapshotTooOld`, then `WriteConflict`,
@@ -275,11 +304,13 @@ fn key_owner(&self, ts: Timestamp, key: &Value) -> Option<RowId>;
 
 - `Txn::insert` checks the overlaid view with `key_owner` (no row clone) plus its own writes,
   as `overlaid_by_key` does today; `get_by_pk` keeps `get_by_key`.
-- In debug builds the commit-section guard sets a thread-local `IN_COMMIT_SECTION`; every
+- The commit-section guard sets a thread-local `IN_COMMIT_SECTION` (in **all** builds; it is
+  also what decides whether a hold reports work, see the lock-hold invariant); every
   authority read method (`get`, `get_by_key`, `key_owner`, `scan_chunk`, `scan`,
   `scan_key_range`, `retained_rows`) starts with `debug_assert!(!in_commit_section())`. The
   Phase 8 debug cross-check (`Txn::cross_check`, which calls `get`, `changed_after`,
-  `key_changed_after` inside the section) clears the flag for its duration.
+  `key_changed_after` inside the section) clears the flag for its duration and reports no
+  work.
 
 ### Authority trait changes (ADR 0013, Phase 10 shape)
 
@@ -392,19 +423,23 @@ pub struct RetentionStats {
     pub retained_bytes: u64, pub live_bytes: u64, pub budget: u64,
     pub over_budget: bool,                 // last GC ended over budget with nothing revocable
     pub revocations: u64, pub over_budget_passes: u64, pub expirations: u64,
+    pub cancelled_compactions: u64,
 }
 impl EngineInner { pub fn retention(&self) -> RetentionStats; }
 ```
 
 `Engine::gc()` (serialized by a GC mutex; concurrent callers wait):
 
-1. `now = clock.now()`; `h = registry.horizons(visible, now, limit)` (excludes expired
-   read-write pins).
+1. `now = clock.now()`; cancel every pending compaction older than `read_only_guarantee`
+   (projection write hold: take `Pending`, drop it with its pin); `h = registry.horizons(visible,
+   now, limit)` (excludes expired read-write pins).
 2. **Budget loop:** `retained = Σ authority.retained_bytes(h.version, h.conflict)`,
    `budget = policy.budget(Σ live_bytes)`. While `retained > budget`:
    `registry.revoke_horizon_holder(..)`; on `Revoked` recompute `h` and `retained` and
-   continue; otherwise set `over_budget`, count the pass, stop (the guarantee wins; writes
-   continue until the disk is full — no disk in Phase 10, so this is metrics only).
+   continue; on `HolderProtected`, if a pending compaction's pin is at `h.version`, cancel it,
+   recompute and continue; otherwise set `over_budget`, count the pass, stop (the guarantee
+   wins; writes continue until the disk is full — no disk in Phase 10, so this is metrics
+   only).
 3. `conflict_horizon.fetch_max(h.conflict)` (Release).
 4. For every authority: `prune(h.version, work_batch)` until `more` is false (each step one
    hold). Then projections, then indexes (below).
@@ -496,8 +531,24 @@ pub struct MirroredDurable { .. }            // create, open, commit, checkpoint
   delete of a missing row, changed primary key, duplicate primary key. The engine guarantees
   them (operation-time checks, `key_owner`, the recent-change table); `RefAuthority::apply`
   debug-asserts them; recovery still validates every replayed record against the full
-  recovered state; the byte-equality test feeds every committed record through
-  `DurableState::validate_and_apply`.
+  recovered state.
+- **Risk and its mitigation** (review finding 1). An engine bug that commits a record breaking
+  a dropped rule would now be appended and acknowledged, and the next recovery would fail with
+  `WalCorrupted`: the database would not open. Debug assertions do not cover release builds
+  and run after the append. Therefore:
+  - **Shadow validator** (`nexdb_txn::testing::ShadowValidator`, test and bench support): a
+    `DurableState` fed from a commit-stream subscription taken at engine start (or after
+    recovery, seeded from `Opened::state`), which runs `validate_and_apply` on every record
+    and panics with the record's description on the first violation. It is enabled in the
+    model differential suites, the conflict and stress tests, the crash loop, the
+    process-kill test (child side), the 10-minute correctness run and every bench run. Its
+    subscription uses an unbounded capacity in these harnesses (a disconnect fails the run).
+  - **Recovery names the record:** a replay validation failure reports `WalCorrupted` with a
+    reason that names the commit timestamp, record kind, table, `RowId` and key of the
+    offending mutation and the violated rule.
+  - Recovery **fails hard** on such a record (no automatic skip). An operator option "stop
+    replay before the record and report the lost suffix" is a follow-up for Phase 13
+    (recovery v2), recorded in the ADR 0017 and 0019 amendments.
 - **Meta apply:** `visible_ts`, catalog, `next_txn_id = max(.., txn_id + 1)`,
   `next_sequence = max(.., row_id.sequence + 1)` per mutated table.
 - **Encoding is unchanged:** `write_from` writes exactly `DurableState::encode`'s bytes. Each
@@ -507,7 +558,8 @@ pub struct MirroredDurable { .. }            // create, open, commit, checkpoint
 - The WAL writer and the checkpointer touch disjoint files except for cleanup, which deletes
   only segments whose successor starts at or below `checkpoint_ts + 1` (immutable once rolled
   over; the writer never reopens them: rollover uses the in-memory salt of the segment it
-  closes). Both may now run concurrently.
+  closes). Both may now run concurrently; the crash loop tests this interleaving explicitly
+  (test plan, review finding 5).
 
 **Engine protocol** (`EngineInner::checkpoint`):
 
@@ -562,17 +614,29 @@ checkpoint chunks), a change-list entry (prunes), a key's `RowId` (key lookups),
 **What reports work.** Only holds outside the commit section report work (`Timed::work`).
 Holds taken by the commit section itself (store read hold of the apply, authority write holds,
 the subscription push, the registry hold of `subscribe_at_current`) report none; they are the
-commit section (ADR 0019: outside the invariant).
+commit section (ADR 0019: outside the invariant). **Mechanism** (review finding 4d): the
+commit-section guard sets the thread-local `IN_COMMIT_SECTION` flag in every build (release
+included) for its lifetime; `Timed::work` and `Timed::exempt_work` record nothing while it is
+set. CI, the latency run and production therefore count the same holds.
 
 **Exempt work** (`Timed::exempt_work(n)`, recorded as `LockStatsSnapshot::max_exempt_work`, not
 in `max_work`): whole-structure operations on projection and index locks, which the commit does
-not take in Phase 10:
+not take in Phase 10. Exempt work is recorded in the units named below (review finding 4c):
 
-| Exempt operation | Lock class | Removed in |
-| --- | --- | --- |
-| Projection compaction finish (`DeltaStore::after`) | `Projection` | Phase 11 (generation swap, tail ≤ N under the commit section) |
-| Delta slot compaction | `Projection` | Phase 11 (chunked append-only log) |
-| Copy-on-write clone of bitmaps or dirty set in pump and prune | `Index` | Phase 11 (persistent root) |
+| Exempt operation | Lock class | Unit recorded | Removed in |
+| --- | --- | --- | --- |
+| Projection compaction finish (`DeltaStore::after`) | `Projection` | delta versions copied | Phase 11 (generation swap, tail ≤ N under the commit section) |
+| Delta slot compaction | `Projection` | slots copied | Phase 11 (chunked append-only log) |
+| Projection scan merge (`scan_positions` → `merge_scan`, `fetch`) under one read hold | `Projection` | segment rows plus delta rows visited | Phase 11 (chunked reads of a published root) |
+| Copy-on-write clone of bitmaps or dirty set in pump and prune | `Index` | bitmap containers plus dirty entries copied | Phase 11 (persistent root) |
+
+With these exempt, the `Projection` CI assertion (`max_work ≤ 1 024`) measures the delta prune
+steps, the pump (records) and the coverage and lifecycle holds; the `Index` assertion measures
+the prune batches and the pump. **Expected misses:** the `Projection` and `Index` p99.9 hold
+targets are expected to be missed in Phase 10 because of the exempt operations; the latency
+run records them with their attribution, and the targets are enforced for these classes from
+Phase 11. For `Store`, `Authority`, `Registry` and `Subscription` (the commit path) they apply
+now.
 
 **CI assertion** (`crates/nexdb-txn/tests/work_bound.rs`, every CI run, deterministic, no
 executor, `lock_stats: true`): a table of 3 N + 17 rows with a projection and an index; two
@@ -590,8 +654,9 @@ delta and index); compaction; a checkpoint; reopen and a second checkpoint. Asse
 hold, max hold, max work and max exempt work; **single-row commit latency** = duration of the
 `commit()` call of transactions with one mutation (p50/p99/p99.9), plus the existing
 from-intended-start figure; index lag p99 with and without compaction (F4). Targets: p99.9
-hold ≤ 1 ms for every class but `Commit`; single-row commit p99 ≤ 5 ms. The figures and their
-attribution go into the implementation notes (exit criterion 10).
+hold ≤ 1 ms for every class but `Commit` (expected misses for `Projection` and `Index` as
+above); single-row commit p99 ≤ 5 ms. The figures and their attribution go into the
+implementation notes (exit criterion 10). The run uses the shadow validator.
 
 ### Commit pipeline phases (RFC question 8)
 
@@ -614,13 +679,22 @@ not tmpfs; the report records CPU, device and file system):
   **fsync share** = mean `sync_data` / mean commit-section hold.
 - **B (paced):** 8 writers, 1 000 commits/s in total, 60 s: achieved rate, `commit()` p99.
 
+**Validity gate** (review finding 6; checked first): if `sync_data` p50 at W = 1 is below
+50 µs, or a control run with 16 KiB rows shows `sync_data` p50 within 10 % of the small-row
+run, the device (overlay file system, VM, write cache) is assumed not to honor `fsync`. Then
+**nothing is decided**: the figures are recorded as invalid, group commit stays off, and the
+measurement is marked to be repeated on the user's host before Phase 11 starts (P1 plan risk
+row). The 5 ms target below is ADR 0019's `SimVfs` target reused for a real disk; there is no
+separate real-disk target in P1.
+
 **Decision rule:** adopt group commit (ADR, spec amendment and a work item before Phase 11)
 iff the fsync share at W = 8 is ≥ 50 % **and** either B misses the target (achieved
 < 950 commits/s or `commit()` p99 > 5 ms) or the saturated rate at W = 8 is below 2 000
 commits/s (less than 2× headroom over the L1 rate before Phase 11 lengthens the section).
 If B misses the target while the fsync share is < 50 %, group commit would not help: record a
 finding with the attribution instead. If `sync_data` p99 alone exceeds 5 ms, the target is not
-reachable on that device with or without group commit; record it as a hardware limit. The
+reachable on that device with or without group commit; record it as a hardware limit — but
+if the adopt rule also holds, the adopt rule wins (group commit still raises throughput). The
 figures and the outcome close RFC question 8 (RFC section 9 and `docs/p1-plan.md` updated).
 
 ### Persistence and recovery impact
@@ -646,10 +720,23 @@ approval commit):
 4. The flushing rule is deferred to Phases 13 and 15.
 5. Monotonic time is `MonoTime` from `EngineConfig::clock`; `Instant::now` and
    `SystemTime::now` are disallowed outside measurement code.
+6. The recent-change table is pruned only inside the commit section; GC only publishes the
+   conflict horizon.
+7. Maintenance pins are never revoked, but a pending compaction (optional work) is cancelled
+   with its pin when older than the read-only guarantee or when it holds the horizon over
+   budget.
+8. With the `DurableState` mirror removed, row-level record rules are no longer checked before
+   the WAL append in release builds; a shadow validator checks them in every test and bench
+   harness, and recovery **fails hard**, naming the record, if a replayed record violates
+   them. An operator option to stop replay before such a record and report the lost suffix is
+   a follow-up for Phase 13 (recovery v2).
 
 ADR 0019 is accepted with: the item list above; only holds outside the commit section report
-work; the exempt-work table (each row with the phase that removes it); the definition of
-single-row commit latency in the latency run.
+work, decided by a thread-local flag the commit-section guard sets in all builds; the
+exempt-work table (each row with its unit and the phase that removes it); `Projection` and
+`Index` p99.9 hold targets enforced from Phase 11; the definition of single-row commit latency
+in the latency run; amendment 8 of ADR 0017 (shadow validator, hard failure at recovery,
+Phase 13 follow-up).
 
 ## Test plan
 
@@ -667,7 +754,12 @@ single-row commit latency in the latency run.
 | Checkpoint concurrency: commits interleave between chunks (`work_batch = 3`, deterministic interleaving hook); the checkpoint equals the state at its `visible_ts`; recovery after it equals the model | integration | 6 |
 | Commit-section hold of a checkpoint reports no row work; `Durable` has no row state (type-level) | unit | 6 |
 | `MirroredDurable` runs the existing `nexdb-log` recovery and crash tests unchanged in what they assert | existing | 6, 12 |
-| Crash loop (`nexdb-experiment crash`, 20 iterations) and process-kill test | crash | 6 |
+| Crash loop (`nexdb-experiment crash`, 20 iterations) and process-kill test, both with the shadow validator | crash | 6 |
+| Checkpoint/WAL interleaving crash test: `SimVfs`, `segment_size` of a few hundred bytes, commits issued between every `next_chunk`, between `write_from`'s file operations and during `cleanup` (deterministic interleaving hook), so rollovers land inside cleanup; a `SimVfs` crash at every operation index of that interleaving; recovery equals the model at the recovered `visible_ts` and every acknowledged commit is present. Also added as extra iterations of the crash loop | crash | 6 |
+| Shadow validator: a deliberately broken commit (test hook skipping the uniqueness check) makes the validator panic naming the record; replaying such a WAL fails with `WalCorrupted` naming ts, kind, table, `RowId` and key | unit | 6 |
+| Pending compaction cancelled: never-stepped projection task holds a compaction pin; after `read_only_guarantee` (sim clock) GC cancels it and the horizon advances; over budget with the compaction pin as holder, it is cancelled at once; a later compaction request succeeds | integration (`SimClock`) | 4 |
+| Registry: 3 000 expired read-write pins excluded in holds of ≤ 1 024 | unit | 3, 9 |
+| `wait_until_covered` times out on `SimClock` advance | unit | 12 |
 | Incremental authority GC vs P0 full walk (kept as test oracle): random histories and horizons, `work_batch` ∈ 1..=5; equal version maps after a complete pass; every read at ≥ `H` equal after each partial step | proptest | 7 |
 | Delta `prune_step` vs `prune`; index per-row prune vs P0 `apply_prune`: superset and exactness outside D after every step, equal D after complete passes with no concurrent pump; per-row skip of rows pumped after `C` | proptest | 7 |
 | F4: a manual `Executor` (test-only, steps chosen tasks): a projection compaction requested and never stepped does not stop the index's task from catching up and covering `visible_ts`; tasks for new DDL; drop stops all tasks | integration | 8 |
@@ -680,11 +772,14 @@ single-row commit latency in the latency run.
 - `loom_excluded_reader_never_returns_pruned_data` — a reader (enter, chunked authority read of
   a two-version row, leave) against GC (exclude the pin, compute the horizon, prune). The
   reader returns either the exact snapshot or `SnapshotTooOld`. Must fail if `leave` is removed
-  (checked once by hand).
+  (checked once by hand). Extended by items 3, 4 and 7 to the paths they add: chunked scans
+  (several chunks), an incremental GC step, and projection and index prune steps.
 - `loom_expired_commit_never_validates_against_a_pruned_table` — commit (lock, load horizon,
   prune, liveness, validate) against GC (exclude, publish the conflict horizon) with a
   conflicting entry above `read_ts`: the commit fails with `SnapshotTooOld` or `WriteConflict`,
-  never succeeds. Must fail with liveness checked before the prune.
+  never succeeds; and the recent-change table is never pruned outside the section (the model's
+  table asserts its mutex is the commit mutex). Must fail with liveness checked before the
+  prune.
 - `loom_pin_never_below_concurrent_horizon` extended with an expired read-write pin and a
   concurrent `horizons()`; `loom_horizon_is_monotonic` with exclusions.
 - `loom_chunked_scan_is_a_snapshot` — chunk size 1 scan at a pinned `T` against
@@ -724,7 +819,14 @@ None. Decided by agent judgment (P1 delegated by the user, 2026-11-02):
     figure stays reported for comparison with P0's F3.
 12. **No logging dependency**: over-budget is a metric and a counter.
 13. **`Instant::now` disallowed** outside measurement code, so pin ages cannot bypass the clock
-    seam unnoticed.
+    seam unnoticed; `wait_until_covered` uses the clock too.
+14. **Shadow validator plus hard recovery failure** instead of keeping row-level validation
+    in the durable layer (which would need the mirror); skipping a bad record at recovery is a
+    Phase 13 operator option (review finding 1).
+15. **Pending compactions are cancellable** rather than making maintenance pins revocable
+    (review finding 3).
+16. **Real-disk measurement validity gate**: a device that does not honor `fsync` decides
+    nothing; group commit stays off until a valid measurement (review finding 6).
 
 ## Work items
 
@@ -733,16 +835,16 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
 | 1 | Clock seam (`MonoTime`, `Clock`, `SystemClock`, `SimClock`), disallowed `Instant::now`/`SystemTime::now`; `TxnKind`, `PinKind`, `begin_read_only`, `ReadTxn` alias, `Error::ReadOnlyTransaction`; registry v2 entries with kind and creation time; `horizons()`; GC publishes the conflict horizon and prunes at the version horizon; maintenance pins | Exit criteria 1, 2 | — | Pending | |
-| 2 | Read-write hard limit: `PinState`, exclusion, read guard (enter/leave) on every read and write, `expect`s replaced, commit order (prune → liveness → validate), `PinPolicy::read_write_limit`; loom models 1–3; sim-clock RW tests | Exit criterion 3 | 1 | Pending | |
-| 3 | Chunked authority reads: `RowChunk`, `scan_chunk`, chunked `scan`/`scan_key_range`, `key_owner` and the commit-section debug assertion, O(1) counters, `work_batch`; builds read in chunks; loom `chunked_scan` | Exit criterion 5; part of 9 | — | Pending | |
-| 4 | Reference authority change list and incremental GC (`prune(h, max) -> PruneStep`, GC mutex), `live_bytes`, `retained_bytes`, `row_len`; P0 full prune kept as oracle; proptests | Part of 7 | 3 | Pending | |
-| 5 | Retention budget and revocation: `PinPolicy` budget and guarantee, `revoke_horizon_holder`, GC budget loop, `RetentionStats`; sim-clock RO tests; retained-bytes proptest | Exit criterion 4 | 2, 4 | Pending | |
-| 6a | `nexdb-log`: `DurableMeta`, row-free `Durable`, separate `Checkpointer::write_from` + `CheckpointSource`, `Opened`, `MirroredDurable`; log tests ported | Part of 6 | — | Pending | |
-| 6b | Engine checkpoint from a maintenance pin (checkpoint mutex, header capture, chunked source), engine built from `Opened::state`, `RefAuthority::apply` debug checks; byte-equality and concurrency tests; crash loop, process-kill test; memory figure | Exit criterion 6 | 1, 3, 6a | Pending | |
-| 7 | Incremental representation prunes: `DeltaStore` change list and `prune_step`, index `dirty_by_ts` and per-row prune with `retained_rows`, `retained_at` removed, `Timed::exempt_work`; proptests; loom index-prune port | Exit criterion 7 | 4 | Pending | |
+| 2 | Read-write hard limit: `PinState`, exclusion (≤ N per registry hold), read guard (enter/leave) on every read and write, cross-check and coverage assertion under the guard, `expect`s replaced, commit order (prune → liveness → validate), `PinPolicy::read_write_limit`; loom models 1–3 (model 1 over chunked reads); sim-clock RW tests | Exit criterion 3 | 1, 3 | Pending | |
+| 3 | Chunked authority reads: `RowChunk`, `scan_chunk`, chunked `scan`/`scan_key_range`, `key_owner`, the all-builds `IN_COMMIT_SECTION` flag and the commit-section read assertion, O(1) counters, `work_batch`; builds read in chunks; loom `chunked_scan`; read-guard loom model extended to chunked scans once item 2 lands | Exit criterion 5; part of 9 | 1 | Pending | |
+| 4 | Reference authority change list and incremental GC (`prune(h, max) -> PruneStep`, GC mutex), `live_bytes`, `retained_bytes`, `row_len`; P0 full prune kept as oracle; proptests; read-guard loom model extended to a GC step | Part of 7 | 2, 3 | Pending | |
+| 5 | Retention budget and revocation: `PinPolicy` budget and guarantee, `revoke_horizon_holder`, GC budget loop, pending-compaction cancellation, per-purpose pin ages, `RetentionStats`; sim-clock RO and cancellation tests; retained-bytes proptest | Exit criterion 4 | 2, 4 | Pending | |
+| 6a | `nexdb-log`: `DurableMeta`, row-free `Durable`, separate `Checkpointer::write_from` + `CheckpointSource`, `Opened`, `MirroredDurable`, recovery errors naming the record; log tests ported | Part of 6 | — | Pending | |
+| 6b | Engine checkpoint from a maintenance pin (checkpoint mutex, header capture, chunked source), engine built from `Opened::state`, `RefAuthority::apply` debug checks; shadow validator wired into the suites, crash loop, process-kill test, correctness run and bench; byte-equality, interleaving crash and concurrency tests; memory figure | Exit criterion 6 | 1, 3, 6a | Pending | |
+| 7 | Incremental representation prunes: `DeltaStore` change list and `prune_step`, index `dirty_by_ts` and per-row prune with `retained_rows`, `retained_at` removed, `Timed::exempt_work` with units (incl. projection scan merge); proptests; loom index-prune port; read-guard loom model extended to prune steps | Exit criterion 7 | 2, 4 | Pending | |
 | 8 | One maintenance task per representation: task map, per-representation maintenance mutex, spawn on DDL, drop; manual-executor test | Exit criterion 8 | 3 | Pending | |
 | 9 | Lock-hold invariant: `tests/work_bound.rs`; commit pipeline phases; latency run update (RO readers, single-row commit metric, p99.9 per class, exempt work, index lag); figures recorded against the targets | Exit criteria 9, 10 | 5, 6b, 7, 8 | Pending | |
-| 10 | Real-disk commit measurement (`commit-disk`, WAL sync timing), decision by the rule, RFC question 8 and `p1-plan.md` updated | Exit criterion 11 | 9 | Pending | |
+| 10 | Real-disk commit measurement (`commit-disk`, WAL sync timing, validity gate), decision by the rule, RFC question 8 and `p1-plan.md` updated | Exit criterion 11 | 9 | Pending | |
 
 ## Implementation notes
 
@@ -755,7 +857,16 @@ the work item becomes `Reviewed`.
 
 | Item | Source | Finding (file:line) | Resolution |
 | --- | --- | --- | --- |
-| | | | |
+| spec | agent review 1 | 1 (high) dropping row-level validation in `Durable::commit` lets an engine bug make the database unopenable (appended, acknowledged, `WalCorrupted` at replay) | Shadow validator in every test and bench harness; recovery error names the record; hard failure recorded in ADR 0017/0019 amendments; skip option deferred to Phase 13 |
+| spec | agent review 1 | 2 cross-check and the coverage assertion race with a concurrent exclusion → false debug panics in the commit section | Cross-check under the read guard; coverage read before the final exclusion check |
+| spec | agent review 1 | 3 a pending compaction's maintenance pin can hold the horizon forever | Cancellation after the guarantee or when it holds the horizon over budget; per-purpose pin ages; "re-pin per batch" stated; tests |
+| spec | agent review 1 | 4 work-bound gaps: expired-prefix walk, projection scan merge, exempt units, commit-section mechanism | ≤ N exclusions per registry hold; scan merge exempt; units in the table; `Projection`/`Index` p99.9 expected misses until Phase 11; release-mode thread-local flag |
+| spec | agent review 1 | 5 checkpoint/WAL concurrency untested | Interleaving crash test with tiny segments and a crash at every operation; extra crash-loop iterations |
+| spec | agent review 1 | 6 real-disk measurement may run on a device that ignores `fsync`; precedence of clauses | Validity gate (decide nothing, re-measure on the host, group commit off); adopt rule wins; 5 ms target provenance stated |
+| spec | agent review 1 | 7 item 2 needs `scan_chunk`; loom extensions; exit criterion 7 too strong for indexes | Dependencies fixed; read-guard model extended in items 3, 4, 7; criterion 7 narrowed for indexes |
+| spec | agent review 1 | 8 clock read outside the registry lock breaks the expired-prefix argument | `now` read inside the lock in `pin_current`/`pin_at` |
+| spec | agent review 1 | 9 `wait_until_covered` timeout bypasses the clock | Routed through `EngineConfig::clock` |
+| spec | agent review 1 | 10 "pruned only inside the commit section" is implicit | Stated as an invariant, in ADR 0017 amendment 6, asserted in the loom model |
 
 ## Retro
 
