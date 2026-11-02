@@ -6,8 +6,8 @@
 #![allow(clippy::disallowed_methods, clippy::unwrap_used)]
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Barrier};
 
 use nexdb_core::{Error, Row, TableId, Timestamp, Value};
 use nexdb_log::{DurableConfig, SimVfs};
@@ -29,6 +29,10 @@ impl Drop for StopOnDrop<'_> {
     }
 }
 const KEYS: i64 = 8;
+
+/// Seeds the maintenance stress tests run at least and at most.
+const MIN_SEEDS: u64 = 20;
+const MAX_SEEDS: u64 = 400;
 
 fn config() -> EngineConfig {
     EngineConfig {
@@ -97,9 +101,21 @@ fn run_op(txn: &mut Txn<'_>, op: &Op) -> OpResult {
     }
 }
 
-fn worker(engine: &Engine, thread: usize, seed: u64, txns: usize) -> Vec<TxnRecord> {
+/// Runs `txns` random transactions and records what the engine answered.
+///
+/// Workers start together at `start` and yield before each commit, so their transactions
+/// overlap even when the threads share a few busy cores (otherwise a worker can finish all its
+/// transactions within one time slice).
+fn worker(
+    engine: &Engine,
+    start: &Barrier,
+    thread: usize,
+    seed: u64,
+    txns: usize,
+) -> Vec<TxnRecord> {
     let mut rng = ChaCha8Rng::seed_from_u64(seed ^ (thread as u64).wrapping_mul(0x9e37_79b9));
     let mut out = Vec::new();
+    start.wait();
     for _ in 0..txns {
         let mut txn = engine.begin();
         let read_ts = txn.snapshot().read_ts;
@@ -124,6 +140,7 @@ fn worker(engine: &Engine, thread: usize, seed: u64, txns: usize) -> Vec<TxnReco
             let result = run_op(&mut txn, &op);
             ops.push((op, result));
         }
+        std::thread::yield_now();
         let end = if rng.random_bool(0.1) {
             txn.abort();
             End::Abort
@@ -284,80 +301,92 @@ fn verify(records: &[TxnRecord]) -> Model {
 fn concurrent_transactions_match_the_model() {
     let mut conflicts = 0usize;
     let mut overlapping = 0usize;
-    seed::for_each_seed(200, |s| {
-        let mut rng = ChaCha8Rng::seed_from_u64(s);
-        let threads = rng.random_range(4..=8);
-        let vfs = SimVfs::new(s);
-        let engine = Engine::create(Arc::new(vfs), config()).unwrap();
-        engine.create_table(items_table()).unwrap();
-        let done = AtomicBool::new(false);
-        let (records, historical): (Vec<TxnRecord>, Vec<(Timestamp, Vec<_>)>) =
-            std::thread::scope(|scope| {
-                let _stop = StopOnDrop(&done);
-                let maintenance = scope.spawn(|| {
-                    let mut seen = Vec::new();
-                    let mut n = 0u64;
-                    while !done.load(Ordering::Acquire) {
-                        engine.gc();
-                        let visible = engine.visible_ts().get();
-                        if let Ok(view) = engine.read_at(Timestamp::new(visible.saturating_sub(2)))
-                        {
-                            seen.push((view.snapshot().read_ts, view.scan(ITEMS).unwrap()));
+    // Rounds of 200 histories until the interleaving asserted below is reached (capped), since
+    // it depends on scheduling; one history with `NEXDB_SEED`.
+    let rounds = if seed::env_seed().is_some() { 1 } else { 10 };
+    for _ in 0..rounds {
+        seed::for_each_seed(200, |s| {
+            let mut rng = ChaCha8Rng::seed_from_u64(s);
+            let threads = rng.random_range(4..=8);
+            let vfs = SimVfs::new(s);
+            let engine = Engine::create(Arc::new(vfs), config()).unwrap();
+            engine.create_table(items_table()).unwrap();
+            let done = AtomicBool::new(false);
+            let start = Barrier::new(threads);
+            let (records, historical): (Vec<TxnRecord>, Vec<(Timestamp, Vec<_>)>) =
+                std::thread::scope(|scope| {
+                    let _stop = StopOnDrop(&done);
+                    let maintenance = scope.spawn(|| {
+                        let mut seen = Vec::new();
+                        let mut n = 0u64;
+                        while !done.load(Ordering::Acquire) {
+                            engine.gc();
+                            let visible = engine.visible_ts().get();
+                            if let Ok(view) =
+                                engine.read_at(Timestamp::new(visible.saturating_sub(2)))
+                            {
+                                seen.push((view.snapshot().read_ts, view.scan(ITEMS).unwrap()));
+                            }
+                            n += 1;
+                            if n.is_multiple_of(50) {
+                                engine.checkpoint().unwrap();
+                            }
+                            std::thread::yield_now();
                         }
-                        n += 1;
-                        if n.is_multiple_of(50) {
-                            engine.checkpoint().unwrap();
-                        }
-                        std::thread::yield_now();
-                    }
-                    seen
+                        seen
+                    });
+                    let workers: Vec<_> = (0..threads)
+                        .map(|t| {
+                            (
+                                t,
+                                scope.spawn({
+                                    let (e, start) = (&engine, &start);
+                                    move || worker(e, start, t, s, 25)
+                                }),
+                            )
+                        })
+                        .collect();
+                    let records = workers
+                        .into_iter()
+                        .flat_map(|(_, h)| h.join().unwrap())
+                        .collect();
+                    done.store(true, Ordering::Release);
+                    (records, maintenance.join().unwrap())
                 });
-                let workers: Vec<_> = (0..threads)
-                    .map(|t| {
-                        (
-                            t,
-                            scope.spawn({
-                                let e = &engine;
-                                move || worker(e, t, s, 25)
-                            }),
-                        )
-                    })
-                    .collect();
-                let records = workers
-                    .into_iter()
-                    .flat_map(|(_, h)| h.join().unwrap())
-                    .collect();
-                done.store(true, Ordering::Release);
-                (records, maintenance.join().unwrap())
-            });
-        let model = verify(&records);
-        for (ts, rows) in &historical {
-            assert_eq!(
-                rows,
-                &model.scan_at(ITEMS, *ts).unwrap(),
-                "concurrent read_at at {ts}"
-            );
-        }
-        assert_eq!(engine.pin_count(), 0);
-        conflicts += records
-            .iter()
-            .filter(|r| {
-                matches!(
-                    r.end,
-                    End::Commit {
-                        result: Err(Error::WriteConflict { .. }),
-                        ..
-                    }
+            let model = verify(&records);
+            for (ts, rows) in &historical {
+                assert_eq!(
+                    rows,
+                    &model.scan_at(ITEMS, *ts).unwrap(),
+                    "concurrent read_at at {ts}"
+                );
+            }
+            assert_eq!(engine.pin_count(), 0);
+            conflicts += records
+                .iter()
+                .filter(|r| {
+                    matches!(
+                        r.end,
+                        End::Commit {
+                            result: Err(Error::WriteConflict { .. }),
+                            ..
+                        }
+                    )
+                })
+                .count();
+            // A transaction overlapped another if a commit landed between its snapshot and its own
+            // decision point.
+            overlapping += records
+                .iter()
+                .filter(
+                    |r| matches!(r.end, End::Commit { decided_at: Some(d), .. } if d > r.read_ts),
                 )
-            })
-            .count();
-        // A transaction overlapped another if a commit landed between its snapshot and its own
-        // decision point.
-        overlapping += records
-            .iter()
-            .filter(|r| matches!(r.end, End::Commit { decided_at: Some(d), .. } if d > r.read_ts))
-            .count();
-    });
+                .count();
+        });
+        if overlapping > 1_000 && conflicts > 100 {
+            break;
+        }
+    }
     if seed::env_seed().is_none() {
         eprintln!("conflicts {conflicts}, overlapping transactions {overlapping}");
         assert!(
@@ -441,7 +470,12 @@ fn projection_scans_under_concurrency() {
     use nexdb_core::ColumnId;
     use nexdb_txn::ThreadExecutor;
     let (mut answered, mut not_covered, mut compactions) = (0usize, 0usize, 0usize);
-    for seed in 0..20u64 {
+    // At least 20 seeds, then more until the coverage asserted below is reached (capped): how
+    // much maintenance runs between the writers' commits depends on the machine's load.
+    for seed in 0..MAX_SEEDS {
+        if seed >= MIN_SEEDS && compactions >= 20 && answered >= 1_000 {
+            break;
+        }
         let executor = ThreadExecutor::new();
         let config = EngineConfig {
             stream_capacity: 64,
@@ -473,6 +507,8 @@ fn projection_scans_under_concurrency() {
                             }
                         }
                         let _ = txn.commit();
+                        // Lets maintenance run between commits on a few busy cores.
+                        std::thread::yield_now();
                     }
                 });
             }
@@ -556,7 +592,16 @@ fn index_queries_under_concurrency() {
     let (mut answered, mut not_covered) = (0usize, 0usize);
     let (mut skipped, mut discarded, mut pruned, mut resets) = (0usize, 0usize, 0usize, 0usize);
     let mut projection_fetches = 0usize;
-    for seed in 0..20u64 {
+    // At least 20 seeds, then more until the coverage asserted below is reached (capped).
+    for seed in 0..MAX_SEEDS {
+        if seed >= MIN_SEEDS
+            && pruned >= 250
+            && projection_fetches >= 50
+            && resets >= 20
+            && answered >= 1_000
+        {
+            break;
+        }
         let executor = ThreadExecutor::new();
         let config = EngineConfig {
             stream_capacity: 64,
@@ -600,6 +645,8 @@ fn index_queries_under_concurrency() {
                             }
                         }
                         let _ = txn.commit();
+                        // Lets maintenance run between commits on a few busy cores.
+                        std::thread::yield_now();
                     }
                 });
             }
@@ -694,8 +741,8 @@ fn index_queries_under_concurrency() {
     eprintln!(
         "answered {answered}, not covered or timed out {not_covered}, prunes skipped {skipped}, builds discarded {discarded}, bits pruned {pruned}, resets {resets}"
     );
-    // About 25 % of observed; prunes skipped and discarded builds depend on timing and are only
-    // reported.
+    // The seed loop runs until these hold; prunes skipped and discarded builds depend on timing
+    // and are only reported.
     assert!(pruned >= 250, "bits pruned under concurrency: {pruned}");
     eprintln!("index scans fetched from the projection: {projection_fetches}");
     assert!(
