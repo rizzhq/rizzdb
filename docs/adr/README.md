@@ -40,3 +40,4 @@ Review logs for ADRs that are not covered by a phase spec live in [`reviews/`](r
 
 - [2026-10-31: agent review of ADR 0001–0011](reviews/2026-10-31-agent-review-0001-0011.md)
 - [2026-10-31: agent review of ADR 0001–0012, round 2](reviews/2026-10-31-agent-review-0001-0012-round2.md)
+- [2026-11-02: agent review of ADR 0013–0021](reviews/2026-11-02-agent-review-0013-0021.md)
