@@ -429,7 +429,11 @@ question 9).
 7. ~~**Column-primary key index.**~~ **Decided 2026-11-02: the same LSM key index as the
    row-primary store** (`key → (RowId, commit_ts)` runs in the manifest, versioned, not
    limited by memory; section 8.3).
-8. **Group commit** in P1, or later? (Decided with the step 3 measurements.)
+8. ~~**Group commit.**~~ **Decided 2026-11-02: decide after the step 3 measurements** on a
+   real disk (commit-section time with `fsync` and the new synchronous work, several writers);
+   if needed, group commit comes before step 4. The commit pipeline is designed now with
+   separate phases (validate and assign timestamp, write and confirm, publish) so it can be
+   added without a rewrite.
 9. **Schema evolution:** add-column only in P1?
 10. **Storage I/O:** a real file system adapter with buffered I/O first, or direct I/O?
 11. **Pin policy:** a maximum snapshot age with `SnapshotTooOld` on eviction (and which limit),
