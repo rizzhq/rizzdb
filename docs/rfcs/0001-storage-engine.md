@@ -321,7 +321,7 @@ attaching (review finding 8).
   the remaining tail is below N records, copies that last tail under the section and publishes
   a root that lists both generations (section 8.3). The tail copied under the section is
   therefore bounded by N, not by build time. `g` is released when the horizon passes its upper
-  bound and no reader holds it (epoch or reference-count reclamation, open question 5). A loom
+  bound and no reader holds it (`Arc` reference counting, question 5, decided). A loom
   model covers the swap against concurrent appends and readers (review 1, finding 4; review 2,
   finding 3).
 - *Bitmaps and dirty set:* one **root** published by an atomic pointer swap, holding
@@ -414,8 +414,10 @@ question 9).
    processes at most N = 1 024 items (GC rows, compaction blocks, prune rows). A latency run
    (manual or nightly, SimVfs, the L1 workload) checks p99.9 hold time <= 1 ms per lock and
    single-row commit p99 <= 5 ms. Values revisited after step 3 (section 8.5).
-5. **Reclamation for non-blocking structures:** epoch-based (an existing crate) or
-   reference-counted generations written in-house?
+5. ~~**Reclamation for non-blocking structures.**~~ **Decided 2026-11-02: `Arc` generations
+   published through a lock held only for the swap or clone** (no `unsafe`, which the workspace
+   forbids; no new dependency; loom-modelable through the `sync` shim). `arc-swap` is the
+   upgrade if measurements show contention on the root (section 8.4).
 6. **WAL masking scheme:** XOR with a per-segment random salt, a per-frame sequence number in
    the header, or both?
 7. **Column-primary key index:** in memory and rebuilt from segments on recovery, or persisted
