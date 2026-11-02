@@ -1,6 +1,6 @@
 # RFC 0001 — Storage engine
 
-- **Status:** Draft, revision 2 (2026-11-02; agent review round 1 resolved, see section 12)
+- **Status:** Draft, revision 3 (2026-11-02; agent review rounds 1 and 2 resolved, see section 12)
 - **Authors:** agent draft, for review with the user
 - **Inputs:** P0 ([prototype plan](../prototype-plan.md)), ADRs 0001–0012,
   [Phase 7 results](../experiments/phase-7-results.md) and
@@ -157,11 +157,9 @@ trait Authority: Send + Sync {
     /// (it never drops state a pinned snapshot needs).
     fn coverage(&self) -> SnapshotInterval;
 
-    // Commit validation (inside the commit section, before the WAL write).
-    fn changed_after(&self, row: RowId, ts: Timestamp) -> bool;
-    fn key_changed_after(&self, key: &Value, ts: Timestamp) -> bool;
-    /// The live row holding `key` at the latest state (uniqueness check at insert time).
-    fn live_key(&self, key: &Value) -> Option<RowId>;
+    /// The row holding `key` at snapshot `ts` (uniqueness check when the transaction inserts,
+    /// outside the commit section; may do I/O).
+    fn key_owner(&self, ts: Timestamp, key: &Value) -> Option<RowId>;
     /// Next `RowId.sequence` (restored on recovery; never reused).
     fn next_sequence(&self) -> u64;
 
@@ -186,8 +184,17 @@ trait Authority: Send + Sync {
 }
 ```
 
-- The commit protocol keeps its order: validate (authority) → WAL `fsync` → apply authority
-  → apply synchronous representations → push to asynchronous queues → publish `visible_ts`.
+- The commit protocol keeps its order: validate → WAL `fsync` → apply authority → apply
+  synchronous representations → push to asynchronous queues → publish `visible_ts`.
+- **Validation never does I/O** (review 2, finding 2). Conflicts only concern changes after a
+  pinned `read_ts`, which is at or above the GC horizon, so the engine keeps an in-memory
+  **recent-change table**, independent of the authority: `RowId → last commit_ts` and
+  `key → last commit_ts` (inserts, updates and deletes alike), written in the commit section
+  and pruned at the horizon through the incremental-GC change list (section 8.5). Validation
+  checks only this table. Key uniqueness at insert time asks `Authority::key_owner` at the
+  transaction's snapshot, outside the commit section; validation then rejects the commit if the
+  key changed after `read_ts`. Its size is bounded by the writes since the horizon, which the
+  pin policy bounds (open question 11).
 - Representation builds read `Authority::scan` at a pinned snapshot. The query fallback on
   `NotCovered` goes to the authority.
 - **Reference implementation** (decision 7): the P0 version map behind this trait, plus a
@@ -210,8 +217,9 @@ trait Authority: Send + Sync {
 - **Versions** (open question 2): newest version in place with older ones in an undo area
   (scans of the latest snapshot read one version per row), or version chains in pages.
 - **Key index:** a key maps to its current `RowId`; the rare older owner of a reused key
-  (delete then insert) is kept in a small side map until the GC horizon passes, not in a set
-  per key (F7: ~190 B per row).
+  (delete then insert), needed by snapshots that still see it, is found through the version
+  history (undo or chains), not through a set per key (F7: ~190 B per row). Conflict checks
+  use the recent-change table (section 8.1).
 - **Latches** are held only for a page operation, never across a table walk (section 8.5).
 
 ### 8.3 Column-primary tables
@@ -222,15 +230,15 @@ copy.
 - **Writes:** the commit applies mutations to the delta synchronously (section 8.4). An update
   or delete of a segment row is a delta version; at compaction it becomes a **delete bitmap
   entry with its `commit_ts`**.
-- **Conflict information survives compaction.** `changed_after(r, ts)` needs the latest
-  `commit_ts` of `r` while any snapshot at or below it is pinned. Each segment stores a
-  per-row `commit_ts` column (bit-packed deltas from the segment's minimum), and the delta
-  stores the timestamps of its versions. Key-owner changes (delete then reinsert) go to the
-  key index's side map with their `commit_ts` until the horizon passes (review finding 1).
-- **Lower bound stays at or below the horizon.** Compaction at `T0'` keeps the replaced
-  segment's version information (old segment, or the delta versions it folded in, and the
-  timestamped delete bitmaps) until the GC horizon passes `T0'`. Older pinned snapshots are
-  answered by the authority itself; there is no fallback below it (review finding 2).
+- **Conflict information survives compaction** because it does not live in segments: the
+  recent-change table (section 8.1) keeps every row's and key's last `commit_ts` until the GC
+  horizon passes it, whatever compaction does (review 1, finding 1; review 2, finding 2).
+- **Lower bound stays at or below the horizon.** The published root holds a **list of
+  generations**, each with its lower bound. Compaction at `T0'` adds generation `g+1` and keeps
+  `g` (its segment, delta and timestamped delete bitmaps) in the list until the GC horizon
+  passes `T0'`; a read at `T` uses the newest generation whose lower bound is at or below `T`,
+  so even a scan that starts after the swap can answer an older pinned snapshot (review 1,
+  finding 2; review 2, finding 3). There is no fallback below the authority.
 - **Key index** (open question 7): `key → RowId` for uniqueness and point reads, updated
   synchronously, readable without blocking (section 8.4), persisted with the segments or
   rebuilt from them on recovery.
@@ -263,8 +271,18 @@ Each representation declares a mode.
 
 **Failure semantics.** A synchronous representation's apply must not fail: everything that can
 (type, size, encoding) is prepared before the WAL write, extending ADR 0003's "prepare" step.
-If it panics anyway, only that representation is disconnected (`Registered`, rebuilt); the
-engine is poisoned only when the authority's apply fails (review finding 7).
+If it panics anyway:
+
+- each synchronous apply runs under `catch_unwind`, so the commit mutex is not poisoned;
+- an apply builds its new state privately and publishes it in one step, so a partial apply is
+  never visible;
+- each representation publishes its own **`applied_through`** with its root or delta length,
+  and coverage is checked against that value, never against `visible_ts`;
+- a panic sets the representation's lifecycle to disconnected (an atomic that queries check
+  after their Acquire load); it is then rebuilt through the handover below;
+- the engine is poisoned only when the authority's apply fails.
+
+A test injects a panic in the middle of a record (review 1, finding 7; review 2, finding 1).
 
 **Lifecycle handover** (README invariant 7). A new or rebuilt synchronous representation is
 built asynchronously from a pinned snapshot `Tb` and catches up from the change stream. When
@@ -276,24 +294,37 @@ attaching (review finding 8).
 
 - *Delta* = a **chunked append-only version log** (fixed-size chunks, never reallocated;
   typed column chunks; text codes over the segment dictionary plus an **append-only overflow
-  dictionary**), a **`RowId` index** built as immutable sorted runs plus one small mutable run
-  published by an atomic pointer swap (runs merged in the background), and an atomic
-  published length. A reader loads the published state once and reads versions with
-  `commit_ts <= read_ts`. The writer only appends and publishes with Release ordering.
+  dictionary**) and a **`RowId` index** made of immutable sorted runs plus one **append-only
+  unsorted tail** with its own published length (bounded at N entries; readers scan it
+  linearly; a full tail is sealed, sorted into a run in the background and swapped in with the
+  root). A reader loads the published state once and reads versions with
+  `commit_ts <= read_ts`. The writer only appends and publishes with Release ordering
+  (review 2, finding 6).
 - *Generation swap* (prune and compaction): the maintenance task builds generation `g+1` from a
-  pinned view of `g`; under the commit section it copies the tail appended since the pin
-  (bounded by the lock-hold invariant) and swaps the pointer; readers keep `g` until they
-  finish (epoch or reference-count reclamation, open question 5). A loom model covers the
-  swap against concurrent appends and readers (review finding 4).
+  pinned view of `g`, re-encoding kept delta versions against the new segment dictionary and a
+  new overflow dictionary. It then **catches up iteratively outside the commit section** until
+  the remaining tail is below N records, copies that last tail under the section and publishes
+  a root that lists both generations (section 8.3). The tail copied under the section is
+  therefore bounded by N, not by build time. `g` is released when the horizon passes its upper
+  bound and no reader holds it (epoch or reference-count reclamation, open question 5). A loom
+  model covers the swap against concurrent appends and readers (review 1, finding 4; review 2,
+  finding 3).
 - *Bitmaps and dirty set:* one **root** published by an atomic pointer swap, holding
   persistent (path-copied) maps from value to Roaring containers and the dirty set. A commit
   builds a new root that shares unchanged containers (it clones only the containers its rows
   touch) and publishes it after the authority. A query captures bitmaps and D with one
   Acquire load of the root, so they are always from the same commit (review finding 6).
 - *Prune under synchronous apply:* the P0 two-step prune aborts if anything newer was applied,
-  which under synchronous apply is always. The new prune works per row: it computes keep-sets
-  for rows changed below the horizon (incremental, section 8.5) and publishes a new root
-  under the commit section, keeping bits of rows that commits touched meanwhile.
+  which under synchronous apply is always. The new prune works per row: at time `C` it computes
+  keep-sets for a bounded batch of rows changed below the horizon (incremental, section 8.5);
+  under the commit section it publishes a new root that applies the filter only to rows whose
+  last change is at or before `C` and **skips every row changed after `C`** (their keep-sets
+  are stale). Rows filtered and settled leave D. The batch bound keeps the section short; a
+  dirty-set size above a threshold triggers a prune. A proptest and a loom model check it, as
+  for the P0 prune (review 2, findings 8 and 9).
+- *Costs to measure in step 4:* the root rebuild per commit (path copy plus touched
+  containers, up to 8 KB each) and the recheck volume, since every written row is dirty until
+  the next prune.
 
 ### 8.5 Locks and latency (decision 3)
 
@@ -308,10 +339,17 @@ attaching (review finding 8).
   delta pruning (they walk every row today, F3).
 - **Checkpoints:** the catalog, `next_sequence` and `next_txn_id` are captured briefly under the
   commit section (they must match `checkpoint_ts`); everything else is read from a pinned
-  snapshot outside it. The `DurableState` mirror is removed.
-- **Group commit** (open question 8): synchronous maintenance lengthens the commit section;
-  batching the WAL `fsync` of several commits keeps throughput, at the cost of a more complex
-  commit protocol.
+  snapshot outside it, in chunks that release the store lock between them (a single read lock
+  over the whole state would still block commit apply for the full encode). The
+  `DurableState` mirror is removed.
+- **Pin policy** (open question 11): forced compaction, retained generations, undo versions,
+  the recent-change table and WAL retention all wait for the horizon, so one long-lived pin
+  makes them unbounded. A maximum pin age (snapshot evicted with `SnapshotTooOld`) turns
+  "until the horizon passes" into a time bound.
+- **Group commit** (open question 8): the WAL `fsync` already happens under the commit mutex,
+  and synchronous maintenance lengthens the section further; batching the `fsync` of several
+  commits keeps throughput, at the cost of a more complex commit protocol. Decided with the
+  step 3 measurements.
 
 ### 8.6 Manifest v2, persisted representations and WAL retention
 
@@ -327,9 +365,12 @@ attaching (review finding 8).
   recovery loads them instead of rebuilding.
 - **WAL retention:** a WAL segment can be deleted only when every component's `replay_from` is
   past its last record. An asynchronous representation that falls far behind can drop out of
-  retention (it is rebuilt after recovery), so it never pins the WAL indefinitely.
+  retention: before any segment it still needs is deleted, the checkpointer rewrites its
+  manifest entry as **`rebuild-required`** (definition only). Recovery v2 rebuilds such
+  components and treats a WAL gap for any other component as corruption (review 2, finding 5).
 - **WAL format 2:** payload masking (open question 6), so a torn frame cannot contain another
-  valid frame; readers keep accepting format 1 segments.
+  valid frame, and **versioned record kinds**, so physical page records (if question 1 picks
+  page logging) need no format 3; readers keep accepting format 1 segments.
 - **Checkpoint frequency** follows WAL volume (F6).
 
 ### 8.7 Columnar query results (decision 1)
@@ -359,9 +400,11 @@ question 9).
    the header, or both?
 7. **Column-primary key index:** in memory and rebuilt from segments on recovery, or persisted
    (and paged) like the segments?
-8. **Group commit** in P1, or later?
+8. **Group commit** in P1, or later? (Decided with the step 3 measurements.)
 9. **Schema evolution:** add-column only in P1?
 10. **Storage I/O:** a real file system adapter with buffered I/O first, or direct I/O?
+11. **Pin policy:** a maximum snapshot age with `SnapshotTooOld` on eviction (and which limit),
+    or unbounded pins with the costs in section 8.5?
 
 ## 10. Alternatives considered
 
@@ -381,13 +424,16 @@ question 9).
    minimal **in-memory, append-only column-primary authority** to validate the interface
    early; differential tests through it. Lock-hold instrumentation.
 2. **WAL format 2** (masking): independent and cheap.
-3. **Lock-hold invariant in CI**, incremental GC and prunes, checkpoints from snapshots, one
-   maintenance task per asynchronous representation (F3, F4). Gate for step 4.
+3. **Lock-hold invariant in CI** and the parts that carry over to the paged store: the
+   change list for incremental GC and prunes, chunked reads that release locks, the
+   recent-change table, one maintenance task per asynchronous representation (F3, F4); group
+   commit decided from these measurements. Gate for step 4.
 4. **Synchronous maintenance** on non-blocking delta, bitmaps and dirty set, with the
    lifecycle handover and loom models; F5 closed.
 5. **Columnar query results**; V3 re-run.
-6. **Paged row-primary store** (after questions 1 and 2).
-7. **Manifest v2, persisted representations, WAL retention, recovery v2.**
+6. **Manifest v2 and recovery v2**, then the **paged row-primary store** (after questions 1
+   and 2), whose roots or runs the manifest names; checkpoints from snapshots.
+7. **Persisted representations and WAL retention** (`rebuild-required`).
 8. **Column-primary tables** (scope per question 3): persisted segments, timestamped delete
    bitmaps, key index, crash-safe compaction; differential against row-primary.
 9. **Measurements:** V1–V4 again, commit p99 under the invariant, write amplification,
@@ -415,3 +461,15 @@ also with crash-loop runs.
 | agent review 1 | 13 Q7 not open, scope, missing questions, order | Persisted representations decided by the plan; scope proposal; questions on page logging, key index, group commit added; order revised (minimal columnar authority in step 1, masking early, invariant gates sync maintenance); F4 addressed (8.4) |
 | agent review 1 | 14 Part I: publication order, checkpoint under the commit mutex, `DurableState` order, no-op recovery checkpoint | Corrected (3, 4) |
 | agent review 1 | 15 Part I: build sets bits, projection lower bound, missing state machines | Corrected; commit, checkpoint, recovery, projection lifecycle and compaction state machines added (3–5) |
+| agent review 2 | 1 (high) a disconnected synchronous representation still claims coverage; poisoned mutex | Per-representation `applied_through`, atomic lifecycle, `catch_unwind`, private build and one-step publish, panic-injection test (8.4) |
+| agent review 2 | 2 (high) conflict checks would do I/O under the commit mutex; insert-then-delete missed | In-memory recent-change table of rows and keys (deletes included), pruned at the horizon; uniqueness via `key_owner` outside the section (8.1, 8.3) |
+| agent review 2 | 3 (high) old generations unreachable for new reads; unbounded tail copy | Root lists generations with lower bounds; iterative catch-up, tail ≤ N under the section; re-encoding (8.3, 8.4) |
+| agent review 2 | 4 bounds fail under a long-lived pin | Pin policy section and open question 11 (8.5, 9) |
+| agent review 2 | 5 dropped component read as corruption | `rebuild-required` manifest entry before deletion (8.6) |
+| agent review 2 | 6 mutable `RowId` run unspecified | Append-only unsorted tail with a published length, sealed and sorted in the background (8.4) |
+| agent review 2 | 7 order: manifest after the paged store; step 3 builds replaced parts | Manifest v2 with the paged store; step 3 limited to parts that carry over (11) |
+| agent review 2 | 8 bitmap root cost unmeasured; dirty-set growth | Measured in step 4; size-triggered prune (8.4) |
+| agent review 2 | 9 per-row prune rule imprecise | Rule stated (skip rows changed after `C`), batch bound, proptest and loom (8.4) |
+| agent review 2 | 10 page logging would need WAL format 3 | Versioned record kinds in format 2 (8.6) |
+| agent review 2 | 11 missing questions; group commit tied to step 3 | Pin policy added; conflict data decided (recent-change table); group commit decided with step 3 (9) |
+
