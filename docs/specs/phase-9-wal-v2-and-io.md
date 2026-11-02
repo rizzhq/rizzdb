@@ -1,6 +1,6 @@
 # Phase 9 — WAL format 2 and the extended file interface
 
-- **Status:** Approved (2026-11-02, agent judgment; P1 delegated by the user 2026-11-02)
+- **Status:** Implemented (2026-11-02; approved 2026-11-02, agent judgment; P1 delegated by the user 2026-11-02)
 - **Plan section:** [P1 plan](../p1-plan.md), Phase 9
 - **ADRs:** 0018 (WAL format 2 and storage I/O parts; accepted with this spec), 0011 (amended:
   random source)
@@ -55,9 +55,17 @@ Header length is 16 (format 1) or 28 (format 2) bytes by the format byte.
   followed by data); otherwise, and in any other segment, it is `WalCorrupted`. This keeps a
   corrupted salt from silently turning acknowledged commits into a "torn tail".
 - A format 1 segment after a format 2 segment is `WalCorrupted`.
+- **Corrupted format byte:** format 1 headers have no CRC, so a format 2 header whose byte 7 was
+  corrupted to `\x01` would parse as format 1 and fail every (unsalted) frame CRC. A header
+  with byte 7 = 1 whose first 28 bytes carry a valid `header_crc` when byte 7 is read as 2 is
+  `WalCorrupted` (a genuine format 1 segment matches by a 2^-32 chance).
 - Everything that looks for frames parses the header first: `read_wal`, the torn-tail check and
-  `checkpoint.rs`'s `holds_data` / `has_valid_frame`, which take the format and salt from the
-  header; an invalid header means "no valid frame".
+  `checkpoint.rs`'s `holds_data` / `wal::segment_holds_data`, which take the format and salt
+  from the header. For `holds_data` (a directory without a manifest), an invalid header that
+  is not a torn empty segment (a non-zero byte after the header area) and a corrupted format
+  byte both count as holding data, conservatively and consistent with `read_wal`, so `open`
+  reports `ManifestMissing` and `create` refuses the directory instead of bootstrapping the
+  segment away.
 - **Downgrade:** a P0 binary would read a format 2 last segment as torn and drop its commits.
   P1 databases are documented as unsupported by P0 binaries (P1 release note in
   `docs/p1-plan.md`).
@@ -117,9 +125,11 @@ pub trait VfsFile: Send {
   it is not an operation for halts or faults.
 - `StdVfs` is **Unix-only** (it already relies on opening directories for `sync_dir`):
   `read_at` via `std::os::unix::fs::FileExt::read_at`; `sync_data` = `File::sync_data`;
-  `random_u64` from `rand::random` (OS-seeded). `rand::random` and `rand::rng` join clippy's
-  `disallowed-methods` (ADR 0011), allowed only in `StdVfs`; `scripts/check-disallowed.sh`'s
-  expected count is updated.
+  `random_u64` from `rand::random` (OS-seeded). `rand::random`, `rand::rng`,
+  `rand::random_range`, `rand::random_bool`, `rand::random_iter`, `rand::thread_rng` and
+  `rand::SeedableRng::from_os_rng` join clippy's `disallowed-methods` and `rand::rngs::OsRng`
+  its `disallowed-types` (ADR 0011), allowed only in `StdVfs`; `scripts/check-disallowed.sh`
+  counts both lints.
 - The WAL writer uses `sync_data` for appends.
 
 ### Process-kill test
@@ -141,7 +151,7 @@ variable selects the child role):
   started (plus the one consumed by `create_table`); the state equals the model replayed from
   the same seed up to `visible_ts`;
 - 20 iterations on **the same database**, each continuing where the previous one recovered;
-  total time capped at 30 s; `NEXDB_SEED` reproduces the workload and delays, not the exact
+  all 20 required, total time capped at 120 s (reaching the cap fails); `NEXDB_SEED` reproduces the workload and delays, not the exact
   kill point; the delay and `visible_ts` are logged;
 - Unix only (`#[cfg(unix)]`).
 
@@ -154,7 +164,9 @@ directory semantics.
   of the wrong format for its segment rejected (both directions); decoder fuzz property
   extended to format 2.
 - Header: a flipped salt bit with frames after it is `WalCorrupted`, not a torn tail; a torn
-  header followed by zeros is a torn empty segment; `holds_data` uses the header's salt.
+  header followed by zeros is a torn empty segment; `holds_data` uses the header's salt; a
+  format byte corrupted to 1 is `WalCorrupted`; an invalid header with data after it holds
+  data (`open` without a manifest is `ManifestMissing`, `create` refuses).
 - Pre-filter offsets tested for each format.
 - WAL: format 2 header and frame layout; salt mixed into the CRC (a frame copied into another
   segment is invalid); embedded frame recovers (exit criterion 2); torn format 2 headers;
@@ -182,10 +194,10 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
-| 1 | `Vfs::random_u64` (separate stream), `VfsFile::read_at` and `sync_data` on both implementations incl. fault handling; contract test; clippy disallowed methods | Exit criterion 4 | — | Implemented | b4d970a |
-| 2a | Format 2 header with CRC, header rules, `holds_data`/`has_valid_frame`, salted `frame_at`, per-format pre-filter | Exit criteria 2, 3 | 1 | Implemented | 0eb0ad5..34aee74 |
-| 2b | Payload `kind_version`, `decode_record(.., expected_format)`, mixed-format rules, test-only format 1 writer | Exit criteria 1, 6 | 2a | Implemented | 5f9ca23 |
-| 3 | Process-kill test | Exit criterion 5 | 2b | Implemented | 004a448 |
+| 1 | `Vfs::random_u64` (separate stream), `VfsFile::read_at` and `sync_data` on both implementations incl. fault handling; contract test; clippy disallowed methods | Exit criterion 4 | — | Reviewed | b4d970a, 0c56b54 |
+| 2a | Format 2 header with CRC, header rules, `holds_data`/`has_valid_frame`, salted `frame_at`, per-format pre-filter | Exit criteria 2, 3 | 1 | Reviewed | 0eb0ad5..34aee74, fb8b788 |
+| 2b | Payload `kind_version`, `decode_record(.., expected_format)`, mixed-format rules, test-only format 1 writer | Exit criteria 1, 6 | 2a | Reviewed | 5f9ca23 |
+| 3 | Process-kill test | Exit criterion 5 | 2b | Reviewed | 004a448, a13c6e1 |
 
 ## Implementation notes
 
@@ -229,8 +241,10 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
   the child started" is a second file outside the database directory to which the child
   appends each timestamp before calling `commit()`; the bound is the largest complete entry
   (or the previous `visible_ts`). Segment size 1 KiB, a checkpoint every 7 commits, kill delay
-  uniform in 0–150 ms after readiness. The 30 s cap stops starting new iterations (the test
-  then requires at least 5); a normal run takes about 2 s. The harness's own files use
+  uniform in 0–150 ms after readiness. All 20 iterations are required; the time cap is 120 s
+  and reaching it fails the test (agent judgment, delegated 2026-11-02, after review finding
+  4; a normal run takes about 2 s). The child is held by a guard that kills and reaps it on
+  drop, so a failing parent does not leak it. The harness's own files use
   `std::fs` under a file-level `#[allow(clippy::disallowed_methods)]`.
 
 ## Review log
@@ -249,4 +263,25 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 | spec | agent review 1 | 10 `rand::random` not linted | Disallowed methods updated |
 | spec | agent review 1 | 11 "differ" not guaranteed | Redraw on equality, recovery segment covered |
 | spec | agent review 1 | 12 `read_at` edge cases | Contract pinned and tested |
+| 2a | agent code review | 1 (medium) a format 2 header with byte 7 corrupted to `\x01` parses as format 1; frames fail the unsalted CRC and acknowledged commits become a torn tail (`wal.rs:74-93`, `:289`, `:324`) | fb8b788: byte 7 = 1 with a valid format 2 `header_crc` (byte 7 read as 2) is `WalCorrupted`, also in `segment_holds_data`; tests with frames and header-only |
+| 2a | agent code review | 2 (medium/low) `has_valid_frame` is false for any invalid header, so `open` without a manifest says `NotADatabase` and `create` can bootstrap a segment away (`wal.rs:164-167`, `checkpoint.rs:271-283`) | fb8b788: renamed `segment_holds_data`; a non-torn invalid header holds data; unit test and `open` → `ManifestMissing` / `create` → `DatabaseExists` test; spec header bullet updated |
+| 3 | agent code review | 3 (low) the child leaks when the parent panics before the kill (`process_kill.rs:203-218`) | a13c6e1: `ChildGuard` kills and waits on drop |
+| 3 | agent code review | 4 (low) the test passes with 5 iterations against exit criterion 5's 20 (`process_kill.rs:185, 259`) | a13c6e1: all 20 required; cap 120 s, reaching it fails (agent judgment); Implementation notes updated |
+| 1 | agent code review | 5 (low) the `rand` lint misses other OS-randomness entry points (`clippy.toml:19-20`) | 0c56b54: `random_range`, `random_bool`, `random_iter`, `thread_rng`, `SeedableRng::from_os_rng` disallowed, `rngs::OsRng` a disallowed type; fixture and `check-disallowed.sh` count both lints |
+| spec | agent code review | 6 (low, docs) ADR 0018 still says a torn or missing last header is a torn empty segment "as in format 1" | fb8b788: ADR 0018 states the header CRC rule, zeros-only torn headers in the last segment, the corrupted format byte check and `holds_data` |
 
+## Retro
+
+- Both medium findings were header-parsing paths the spec described by their happy case: a
+  check that "parses the header first" also needs a rule for every way the header can be
+  invalid, at every caller (`read_wal`, `holds_data`, `bootstrap`). Format specs should list the
+  invalid-input outcomes per caller, and the test plan should name one test per outcome.
+- Format fields without their own checksum (format 1's format byte) can be corrupted into a
+  valid older format. When a format adds a checksum, the spec should state how a downgraded
+  header is detected.
+- An exit criterion with a count ("20 iterations") must not be weakened by a timing escape
+  hatch in the test; a cap that fails is the default, and any relaxation is an explicit spec
+  decision.
+- A lint that keeps a category out (OS randomness) should list the whole API surface of the
+  dependency version in `Cargo.lock`, checked against its source, not just the functions the
+  code uses today.
