@@ -226,8 +226,8 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
 | 1a | Catalog split, `Authority` trait, `RefAuthority`, construction, coverage, every-commit apply, `ColumnId` assertion | Exit criterion 2 | — | Implemented | b4743c1 |
-| 1b | Reads, builds, GC, fallback and keep-sets through the trait; loom ports | Exit criteria 1, 2 | 1a | Implemented | |
-| 2 | Recent-change table, `WriteOp::Delete` with key, debug cross-check, contention test | Exit criterion 4 | 1b | Pending | |
+| 1b | Reads, builds, GC, fallback and keep-sets through the trait; loom ports | Exit criteria 1, 2 | 1a | Implemented | 5c80374 |
+| 2 | Recent-change table, `WriteOp::Delete` with key, debug cross-check, contention test | Exit criterion 4 | 1b | Implemented | |
 | 3 | Append-only columnar test authority, `Error::Unsupported`, insert-only differential | Exit criterion 3 | 2 | Pending | |
 | 4 | Lock instrumentation, per-engine stats, latency-run output, overhead check | Exit criterion 5 | 1b | Pending | |
 
@@ -272,6 +272,25 @@ Item 1b:
 - Loom: the two `store.rs` models read through the released-store pattern; the new
   `loom_two_table_commit_is_atomic_for_readers` checks atomic multi-table visibility. All three
   fail when `visible_ts` is published before the apply (checked once by hand).
+
+Item 2:
+
+- `conflict::PRUNE_BATCH` (1 024) counts recorded items (one row or one key entry, ADR 0019's
+  "item"), not whole commits: a commit's entries may be popped across several calls. Each data
+  commit prunes at the start of its section, before validation; DDL does not prune.
+- GC raises `EngineInner::conflict_horizon` (a std `AtomicU64`, `fetch_max`); the table grows
+  only between GCs, like the version chains.
+- The key of every write is computed once under the store read hold (for puts from the
+  catalog definition, for deletes from `WriteOp::Delete(key)`) and used for validation and for
+  recording. Recording happens after the durable append succeeded, before apply.
+- The debug cross-check (`Txn::cross_check`) also restores P0's "reclaimed under a pin"
+  assertion through `Authority::get`; it is skipped for a write set touching an authority that
+  answers `None` (the columnar test authority). A deliberately broken prune (dropping newer key
+  entries) makes the contention test fail in the cross-check (checked once by hand).
+- The contention test (`tests/conflicts.rs`) runs the engine and the model side by side and
+  compares every result. After a reopen the engine allocates sequences from the durable state,
+  while the model also skipped the sequences of aborted inserts, so the test matches rows by
+  the insert that created them (a model → engine `RowId` map).
 
 ## Review log
 

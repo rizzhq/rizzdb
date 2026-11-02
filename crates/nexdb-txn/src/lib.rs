@@ -7,6 +7,7 @@
 //! together with a projection or index lock; the pin keeps `read_ts` readable.
 
 pub mod authority;
+mod conflict;
 mod executor;
 mod index;
 mod projection;
@@ -79,6 +80,8 @@ impl std::fmt::Debug for EngineConfig {
 
 pub(crate) struct CommitSection {
     pub durable: Durable,
+    /// The recent-change table commit validation reads (ADR 0017); empty after recovery.
+    pub conflicts: conflict::ConflictTable,
     /// Commit-stream subscriptions; pushed to inside the commit section (Phase 4, ADR 0003).
     pub subscriptions: Vec<std::sync::Arc<Subscription>>,
 }
@@ -173,6 +176,9 @@ pub struct EngineInner {
     pub(crate) commit: std::sync::Mutex<CommitSection>,
     pub(crate) poisoned: AtomicBool,
     pub(crate) visible_ts: AtomicU64,
+    /// The highest horizon GC used; commits prune the recent-change table up to it (ADR 0017,
+    /// one horizon until Phase 10). GC never takes the commit mutex.
+    pub(crate) conflict_horizon: std::sync::atomic::AtomicU64,
     /// The catalog and every table's authority (Phase 8: a catalog lock, not held across row
     /// work).
     pub(crate) store: RwLock<Store>,
@@ -270,10 +276,12 @@ impl EngineInner {
             background,
             commit: std::sync::Mutex::new(CommitSection {
                 durable,
+                conflicts: conflict::ConflictTable::default(),
                 subscriptions: Vec::new(),
             }),
             poisoned: AtomicBool::new(false),
             visible_ts: AtomicU64::new(visible),
+            conflict_horizon: std::sync::atomic::AtomicU64::new(0),
             store: RwLock::new(store),
             registry: SnapshotRegistry::new(),
             next_txn_id: AtomicU64::new(next_txn),
@@ -747,6 +755,8 @@ impl EngineInner {
     /// Reclaims versions below the GC horizon.
     pub fn gc(&self) -> GcStats {
         let horizon = self.registry.horizon(&self.visible_ts);
+        self.conflict_horizon
+            .fetch_max(horizon.get(), std::sync::atomic::Ordering::Release);
         let mut stats = GcStats {
             horizon,
             ..GcStats::default()
