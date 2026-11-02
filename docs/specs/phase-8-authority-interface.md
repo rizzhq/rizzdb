@@ -1,6 +1,6 @@
 # Phase 8 — Authority interface, reference authority and lock instrumentation
 
-- **Status:** Approved (2026-11-02, agent judgment; P1 delegated by the user 2026-11-02)
+- **Status:** Implemented (2026-11-02; approved 2026-11-02, agent judgment; P1 delegated by the user 2026-11-02)
 - **Plan section:** [P1 plan](../p1-plan.md), Phase 8
 - **ADRs:** 0013 (accepted with this spec), 0020 (identity part), 0017 (recent-change table,
   single horizon until Phase 10), 0019 (instrumentation only)
@@ -228,11 +228,11 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
-| 1a | Catalog split, `Authority` trait, `RefAuthority`, construction, coverage, every-commit apply, `ColumnId` assertion | Exit criterion 2 | — | Reviewed | b4743c1 |
+| 1a | Catalog split, `Authority` trait, `RefAuthority`, construction, coverage, every-commit apply, `ColumnId` assertion | Exit criterion 2 | — | Reviewed | b4743c1, 977e13c |
 | 1b | Reads, builds, GC, fallback and keep-sets through the trait; loom ports | Exit criteria 1, 2 | 1a | Reviewed | 5c80374 |
-| 2 | Recent-change table, `WriteOp::Delete` with key, debug cross-check, contention test | Exit criterion 4 | 1b | Reviewed | c2048c2 |
+| 2 | Recent-change table, `WriteOp::Delete` with key, debug cross-check, contention test | Exit criterion 4 | 1b | Reviewed | c2048c2, 977e13c |
 | 3 | Append-only columnar test authority, `Error::Unsupported`, insert-only differential | Exit criterion 3 | 2 | Reviewed | e24e189 |
-| 4 | Lock instrumentation, per-engine stats, latency-run output, overhead check | Exit criterion 5 | 1b | Reviewed | ccda442 |
+| 4 | Lock instrumentation, per-engine stats, latency-run output, overhead check | Exit criterion 5 | 1b | Reviewed | ccda442, 977e13c |
 
 ## Implementation notes
 
@@ -432,3 +432,17 @@ Phase 10, where the work bound changes the hold profile.
 | 4 | agent code review | 4 phantom hold recorded on the poisoned commit-mutex path (`locks.rs:316-324`) | Stats dropped in that arm |
 | 2 | agent code review | 5 no test of a prune resuming inside a commit's entries, nor of two tables | Two-table variant of `tests/conflicts.rs` with a test-settable prune batch of 3 |
 | spec | agent code review | 6 map-lock timing undocumented; Reference authority says "`check` accepts everything" | Spec states map locks are untimed; `supports_updates` is true |
+
+## Retro
+
+- Running the P0 checks next to the recent-change table in debug builds (the cross-check) made
+  the switch cheap to trust: a deliberately broken prune failed both conflict suites at once.
+  Keeping the old implementation as an oracle is worth repeating when Phase 13 replaces the
+  reference authority.
+- The fixed prune budget was correct but not bounded under bulk loads; a budget proportional
+  to the commit's own work is the pattern for every Phase 10 maintenance step.
+- The < 3 % instrumentation criterion was tied to a paced run that cannot detect throughput
+  loss. Overhead criteria need a saturated measurement with alternating pairs; the remaining
+  ~9 % gap moves to Phase 10, with `lock_stats` off by default meanwhile.
+- One implementation agent committed another agent's worktree by `git add -A`; agents now stage
+  paths explicitly and `.claude/worktrees/` is ignored.
