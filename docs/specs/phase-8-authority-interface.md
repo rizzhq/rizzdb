@@ -229,7 +229,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 | 1b | Reads, builds, GC, fallback and keep-sets through the trait; loom ports | Exit criteria 1, 2 | 1a | Implemented | 5c80374 |
 | 2 | Recent-change table, `WriteOp::Delete` with key, debug cross-check, contention test | Exit criterion 4 | 1b | Implemented | c2048c2 |
 | 3 | Append-only columnar test authority, `Error::Unsupported`, insert-only differential | Exit criterion 3 | 2 | Implemented | e24e189 |
-| 4 | Lock instrumentation, per-engine stats, latency-run output, overhead check | Exit criterion 5 | 1b | Implemented | |
+| 4 | Lock instrumentation, per-engine stats, latency-run output, overhead check | Exit criterion 5 | 1b | Implemented | ccda442 |
 
 ## Implementation notes
 
