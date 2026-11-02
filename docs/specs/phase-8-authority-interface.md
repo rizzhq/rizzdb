@@ -225,13 +225,37 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
-| 1a | Catalog split, `Authority` trait, `RefAuthority`, construction, coverage, every-commit apply, `ColumnId` assertion | Exit criterion 2 | — | Pending | |
+| 1a | Catalog split, `Authority` trait, `RefAuthority`, construction, coverage, every-commit apply, `ColumnId` assertion | Exit criterion 2 | — | Implemented | |
 | 1b | Reads, builds, GC, fallback and keep-sets through the trait; loom ports | Exit criteria 1, 2 | 1a | Pending | |
 | 2 | Recent-change table, `WriteOp::Delete` with key, debug cross-check, contention test | Exit criterion 4 | 1b | Pending | |
 | 3 | Append-only columnar test authority, `Error::Unsupported`, insert-only differential | Exit criterion 3 | 2 | Pending | |
 | 4 | Lock instrumentation, per-engine stats, latency-run output, overhead check | Exit criterion 5 | 1b | Pending | |
 
 ## Implementation notes
+
+Item 1a:
+
+- The trait is public (`nexdb_txn::Authority`, module `authority`); `RefAuthority`
+  (`reference.rs`) is crate-private, and `EngineInner::new_authority` is the only code that
+  names an authority type.
+- Two transitional trait methods beyond the Phase 8 shape: `changed_after` and
+  `key_changed_after` returning `Option<bool>` (default `None`). They carry P0's checks for the
+  debug cross-check (item 2) without downcasting `Arc<dyn Authority>`; until item 2 they are
+  the validation itself.
+- DDL commits reach every authority too: `apply_ddl_and_publish` applies `apply(ts, &[])` to
+  every authority and changes the catalog in one store write hold, so `applied_through` equals
+  the last published commit of any kind (P0's `add_*` advanced it the same way). Data commits
+  apply under one store read hold (`apply_and_publish`).
+- `Representation` is no longer implemented by the row store (the struct is gone);
+  `Engine::coverage` reports `Authority::coverage`. The trait stays for derived
+  representations.
+- The `ColumnId` slot assertion (`store::columns_extend`) requires each old slot to keep its
+  type and nullability (names may change: `RENAME COLUMN` is allowed by ADR 0020) and the same
+  primary key.
+- Builds, keep-sets and GC already call the trait in 1a (mechanically, to keep the crate
+  compiling); transaction reads still hold the store lock around authority calls until 1b.
+- The P0 debug assertion "row reclaimed under a pin" in validation needed the version chains;
+  it returns with item 2 as an `Authority::get` check.
 
 ## Review log
 

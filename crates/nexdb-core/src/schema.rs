@@ -40,7 +40,8 @@ pub struct TableDef {
     pub id: TableId,
     /// Table name.
     pub name: String,
-    /// Columns in order; a [`ColumnId`] indexes this list.
+    /// Column slots in order; a [`ColumnId`] indexes this list. The list is append-only
+    /// (ADR 0020): a later definition of the table never removes or reorders a slot.
     pub columns: Vec<ColumnDef>,
     /// The single-column primary key: NOT NULL, of type `Int64`, `Text` or `Bool`.
     pub primary_key: ColumnId,

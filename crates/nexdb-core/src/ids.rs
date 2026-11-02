@@ -78,7 +78,9 @@ id_newtype! {
 }
 
 id_newtype! {
-    /// Column identifier: the index of the column in its table definition.
+    /// Column identifier: a permanent index into the table's append-only column slot list
+    /// (ADR 0020). Slots are never removed or reordered (a dropped column keeps its slot), so
+    /// a `ColumnId` is never reused.
     ColumnId(u16)
 }
 

@@ -190,8 +190,9 @@ impl EngineInner {
         ts: Timestamp,
     ) -> Arc<Segment> {
         let started = std::time::Instant::now();
-        let rows: Vec<(RowId, Vec<Value>)> = read(&self.store)
-            .committed_at(def.table, ts)
+        let authority = self.authority(def.table).expect("projected table exists");
+        let rows: Vec<(RowId, Vec<Value>)> = authority
+            .scan(ts)
             .into_iter()
             .map(|(id, row)| (id, project(&def.columns, &row)))
             .collect();
