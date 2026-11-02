@@ -1,6 +1,6 @@
 # 0020. Stable column identifiers and schema evolution
 
-- **Status:** Proposed
+- **Status:** Accepted (stable column identifier part, Phase 8; schema evolution pending Phase 16)
 - **Date:** 2026-11-02
 - **Phase / spec:** P1 (RFC 0001 section 8.8, question 9)
 - **Related:** amends ADR 0002, 0012; ADR 0004
