@@ -156,3 +156,10 @@ limitation, a torn frame embedding a valid frame).
    and answers for any covered snapshot. Decision 2 (synchronous delta) is a prerequisite.
    Risk accepted: two authoritative stores in one phase; P1 planning must order the work so
    the shared interface and its tests come first.
+7. **Reference and optimized implementations** (question 7): **a guideline, not a rule**, for
+   semantic boundaries (transaction core, authority, representations, query engine,
+   recovery): a small reference implementation of the same interface, tests through the
+   interface against both, and differential tests between them; exceptions for codecs
+   (round-trip properties) and synchronization (loom). First applied in P1 to the authority
+   interface: row- and column-primary partitions are tested against a naive reference and
+   against each other, and a configuration switch runs the engine on references only.
