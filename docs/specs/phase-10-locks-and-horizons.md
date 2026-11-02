@@ -683,8 +683,8 @@ not tmpfs; the report records CPU, device and file system):
 50 µs, or a control run with 16 KiB rows shows `sync_data` p50 within 10 % of the small-row
 run, the device (overlay file system, VM, write cache) is assumed not to honor `fsync`. Then
 **nothing is decided**: the figures are recorded as invalid, group commit stays off, and the
-measurement is marked to be repeated on the user's host before Phase 11 starts (P1 plan risk
-row). The 5 ms target below is ADR 0019's `SimVfs` target reused for a real disk; there is no
+measurement is listed for the user's host in the P1 joint review (it does not block Phase 11;
+group commit stays off until then). The 5 ms target below is ADR 0019's `SimVfs` target reused for a real disk; there is no
 separate real-disk target in P1.
 
 **Decision rule:** adopt group commit (ADR, spec amendment and a work item before Phase 11)
