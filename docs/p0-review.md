@@ -118,3 +118,13 @@ limitation, a torn frame embedding a valid frame).
    only at the API boundary), which speeds up every large result and is needed for Arrow and
    the PostgreSQL wire protocol anyway. V3 is then re-run with the unchanged method and
    threshold.
+2. **Representation maintenance** (new question at the review, with F5): **synchronous for
+   cheap representations, asynchronous for expensive work.** The commit writes to the column
+   delta and the index bitmaps directly, so their coverage reaches `visible_ts` and fresh
+   snapshots are always covered; segment builds, compaction, rebuilds and expensive
+   representations (full-text, vector, remote replicas) stay asynchronous, with a bounded wait
+   for coverage as their default and opt-in bounded staleness later. Measured at the review:
+   a delta write costs 190 ns per row against a 760 µs median commit. Prerequisite for the
+   RFC: the delta and the bitmaps must be readable without blocking writers (append-only
+   delta read up to the snapshot; copy-on-write per Roaring container, not per index), or
+   commits would wait for running scans (12 ms at 1M rows) and whole-bitmap copies.
