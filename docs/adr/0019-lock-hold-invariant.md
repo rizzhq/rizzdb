@@ -15,13 +15,15 @@ flaky (several P0 stress tests flaked on fixed time thresholds).
 
 - **Invariant:** no operation outside the commit section holds a lock or latch the commit
   section waits for longer than a bound.
-- **Checked deterministically in CI** as work: at most N = 1 024 items (rows, blocks, entries)
-  per hold, counted by instrumentation and asserted by tests.
+- **Checked deterministically in CI** as work: at most **N = 1 024 items per hold**, counted by
+  instrumentation and asserted by tests. An item is one row (or row chain) for GC, prunes,
+  keep-sets and checkpoint reads; one block of at most 1 024 rows for compaction and segment
+  builds; one record for catch-up and handover.
 - **Measured in a latency run** (manual or nightly, `SimVfs`, the P0 L1 workload): p99.9 hold
-  time ≤ 1 ms per lock, single-row commit p99 ≤ 5 ms.
-- Consequences in design: incremental GC and prunes over change lists, chunked reads that
-  release locks, checkpoints from pinned snapshots (only catalog and high-water marks captured
-  under the commit section).
+  time ≤ 1 ms per lock, single-row commit p99 ≤ 5 ms. On `SimVfs` this excludes real `fsync`
+  cost; real-disk figures are reported separately.
+- **Outside the invariant:** the commit section itself, including the tail of at most N records
+  it copies at a generation swap or handover (ADR 0016).
 - Values are revisited after the first measurements.
 
 ## Alternatives considered

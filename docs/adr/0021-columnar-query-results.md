@@ -12,11 +12,13 @@
 
 ## Decision
 
-- `ResultSet` becomes column metadata plus a sequence of `Batch`es (ADR 0009, with `Dict`
-  text). Rows are assembled only at an API boundary that needs them (a row iterator on the
-  result; later the wire protocol).
-- The reference evaluator produces the same batches; result equality is logical (ADR 0009
-  `Column` equality).
+- `ResultSet` becomes column metadata plus a `Vec` of **result batches**: typed columns (ADR
+  0009 `Column`, with `Dict` text) **without `row_ids`**, since projections and aggregates have
+  no row identity. This amends ADR 0009's "every batch carries `row_ids`" for results only;
+  scan batches keep them. A stream instead of a `Vec` comes with the wire protocol.
+- Rows are assembled only at an API boundary that needs them (a row iterator on the result).
+- The reference evaluator produces the same batches. Result equality is logical: same rows in
+  the same order, regardless of batch boundaries (ADR 0009 `Column` equality).
 - V3 is re-run with the Phase 7 method and threshold after the change.
 
 ## Alternatives considered

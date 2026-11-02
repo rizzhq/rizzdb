@@ -24,10 +24,16 @@ B+tree, writes as fast or faster).
   image or a tombstone, with a Bloom filter and a block index each, named in the manifest
   (ADR 0018). A memtable flush is a checkpoint of this component.
 - **Versions are entries:** a read at `T` takes, per `RowId`, the newest entry with
-  `commit_ts <= T` across memtable and runs. Compaction drops entries no snapshot at or above
-  the version horizon (ADR 0017) can see, and tombstones once no older run holds the row.
+  `commit_ts <= T` across memtable and runs. Compaction drops an entry if a newer entry of the
+  same row has `commit_ts <=` the version horizon (ADR 0017). It drops a tombstone only if its
+  `commit_ts <=` the version horizon, it is the newest entry of its row at or below the horizon,
+  and no run outside the compaction holds older entries of that row.
 - **Key index** = a second LSM of `key → (RowId, commit_ts)` entries, versioned the same way
-  (no set of `RowId`s per key; F7).
+  (no set of `RowId`s per key; F7), one instance per table, part of the table's authority
+  component (same checkpoint timestamp).
+- **Primary-key ranges** are a key-index range scan plus one `RowId` lookup per row in the row
+  LSM (runs are ordered by `RowId`, not by key). Keys that grow with insertion order keep
+  `RowId` order close to key order, which keeps these lookups local.
 - **Compaction** works in bounded steps (ADR 0019), writes new runs, syncs them and installs
   them through the checkpointer's manifest switch.
 - Read mitigations: Bloom filters, a decoded-block cache (ADR 0018 I/O), a small level 0.
@@ -42,5 +48,8 @@ B+tree, writes as fast or faster).
 ## Consequences
 
 - One durability model for both authorities: files in the manifest plus logical WAL replay.
-- Point reads and short ranges cost more than in a B+tree; measured in P1.
+- Point reads and short ranges cost more than in a B+tree. Key ranges cost an extra lookup per
+  row on top (above); the public "1.5–3×" figure for short ranges is for key-ordered LSMs and
+  does not cover this. Phase 13 measures point reads, `RowId` ranges and key ranges against the
+  P0 store; Phase 17 against a B+tree library baseline.
 - Compaction must respect the lock-hold invariant to avoid latency spikes.
