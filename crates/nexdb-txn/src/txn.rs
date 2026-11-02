@@ -1072,9 +1072,12 @@ impl<'e> Txn<'e> {
                 .conflict_horizon
                 .load(std::sync::atomic::Ordering::Acquire),
         );
-        section
-            .conflicts
-            .prune(horizon, crate::conflict::PRUNE_BATCH);
+        // At least as many items as this commit can record, so the table stays bounded at any
+        // commit size (review finding 1).
+        section.conflicts.prune(
+            horizon,
+            crate::conflict::prune_budget(engine.config.conflict_prune_batch, self.writes.len()),
+        );
         let (catalog_version, keys) = {
             let store = engine.store_read();
             let keys: Vec<Value> = self
@@ -1141,7 +1144,7 @@ impl<'e> Txn<'e> {
             commit_ts,
             self.writes
                 .keys()
-                .zip(&keys)
+                .zip(keys)
                 .map(|((t, id), key)| (*t, *id, key)),
         );
         apply_and_publish(

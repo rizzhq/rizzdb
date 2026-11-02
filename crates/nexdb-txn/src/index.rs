@@ -15,7 +15,7 @@ use crate::authority::Authority;
 use crate::locks::{LockClass, LockStats};
 use crate::projection::Lifecycle;
 use crate::stream::Subscription;
-use crate::sync::{Arc, Ordering, RwLock};
+use crate::sync::{Arc, Ordering, RwLock, read};
 
 /// Value → `RowId.sequence` of every row that may hold it (a superset).
 pub(crate) type Bitmaps = BTreeMap<Value, RoaringTreemap>;
@@ -411,18 +411,13 @@ impl EngineInner {
     }
 
     pub(crate) fn index_states(&self) -> Vec<Arc<RwLock<IndexState>>> {
-        self.locks
-            .read(&self.indexes, LockClass::Index)
-            .values()
-            .cloned()
-            .collect()
+        // The map lock is not an ADR 0019 subject: untimed.
+        read(&self.indexes).values().cloned().collect()
     }
 
     pub(crate) fn index_state(&self, i: IndexId) -> Option<Arc<RwLock<IndexState>>> {
-        self.locks
-            .read(&self.indexes, LockClass::Index)
-            .get(&i)
-            .cloned()
+        // The map lock is not an ADR 0019 subject: untimed.
+        read(&self.indexes).get(&i).cloned()
     }
 }
 

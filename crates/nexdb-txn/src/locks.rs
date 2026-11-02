@@ -4,8 +4,8 @@
 //! atomic counters, one per thread stripe (so threads rarely share a counter cache line;
 //! summed when read). The engine takes its locks through timed helpers that record the **wait**
 //! time and, when the guard drops, the **hold** time and the work done under the hold
-//! (`Timed::work`). `EngineConfig::lock_stats` switches recording off; under `--cfg loom`
-//! the helpers record nothing.
+//! (`Timed::work`). `EngineConfig::lock_stats` (default off) switches recording on; under
+//! `--cfg loom` the helpers record nothing.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::Duration;
@@ -27,9 +27,9 @@ pub enum LockClass {
     Store,
     /// An authority's internal lock.
     Authority,
-    /// A projection's state lock, or the projection map.
+    /// A projection's state lock (the projection map is not timed).
     Projection,
-    /// An index's state lock, or the index map.
+    /// An index's state lock (the index map is not timed).
     Index,
     /// The snapshot registry.
     Registry,
@@ -256,13 +256,15 @@ impl LockStats {
                 work: 0,
             };
         }
+        // No clock read inside the hold: an uncontended acquisition reuses the time taken
+        // before trying as its acquisition time.
+        let start = std::time::Instant::now();
         let (guard, wait, acquired) = match try_acquire() {
-            Some(guard) => (guard, Duration::ZERO, std::time::Instant::now()),
+            Some(guard) => (guard, Duration::ZERO, start),
             None => {
-                let requested = std::time::Instant::now();
                 let guard = acquire();
                 let acquired = std::time::Instant::now();
-                (guard, acquired - requested, acquired)
+                (guard, acquired - start, acquired)
             }
         };
         Timed {
@@ -320,13 +322,17 @@ impl LockStats {
                 stats: timed.stats.take(),
                 work: 0,
             }),
-            _ => None,
+            _ => {
+                // Poisoned while waiting: no hold to record.
+                timed.stats = None;
+                None
+            }
         }
     }
 }
 
 /// A lock guard that records its wait and hold time when dropped; the lock is released before
-/// the counters are written.
+/// the clock is read and the counters are written.
 #[derive(Debug)]
 pub(crate) struct Timed<'a, G> {
     /// Always `Some` until dropped.
@@ -361,8 +367,8 @@ impl<G> std::ops::DerefMut for Timed<'_, G> {
 impl<G> Drop for Timed<'_, G> {
     fn drop(&mut self) {
         if let Some((stats, wait, acquired)) = self.stats.take() {
+            drop(self.guard.take()); // release first: no clock read inside the hold
             let hold = acquired.elapsed();
-            drop(self.guard.take()); // release first
             stats.record(wait, hold, self.work);
         }
     }

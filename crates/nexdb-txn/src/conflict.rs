@@ -6,8 +6,16 @@ use std::collections::{HashMap, VecDeque};
 
 use nexdb_core::{RowId, TableId, Timestamp, Value};
 
-/// Items a commit prunes at most per call (ADR 0019).
+/// Items a commit prunes at least per call (ADR 0019); a commit that records more prunes up to
+/// as many as it records ([`prune_budget`]).
 pub(crate) const PRUNE_BATCH: usize = 1_024;
+
+/// The prune budget of a commit of `writes` writes: `max(batch, 2 × writes)`, so a commit
+/// may remove as many items as it records (one row and one key entry per write) and the
+/// table stays bounded behind the horizon at any commit size (bulk loads included).
+pub(crate) fn prune_budget(batch: usize, writes: usize) -> usize {
+    batch.max(writes.saturating_mul(2))
+}
 
 /// One recorded change, kept in `by_ts` for pruning.
 #[derive(Debug)]
@@ -22,8 +30,8 @@ enum Entry {
 pub(crate) struct ConflictTable {
     /// Last `commit_ts` per row.
     rows: HashMap<(TableId, RowId), Timestamp>,
-    /// Last `commit_ts` per primary key.
-    keys: HashMap<(TableId, Value), Timestamp>,
+    /// Last `commit_ts` per primary key, per table (looked up by reference, no key clone).
+    keys: HashMap<TableId, HashMap<Value, Timestamp>>,
     /// Recorded entries in commit order, for pruning.
     by_ts: VecDeque<(Timestamp, Vec<Entry>)>,
 }
@@ -31,10 +39,10 @@ pub(crate) struct ConflictTable {
 impl ConflictTable {
     /// Records one commit: for each write, the row and the key it held (for a put the new
     /// row's key, for a delete the key of the row deleted). Commits are recorded in order.
-    pub fn record<'a>(
+    pub fn record(
         &mut self,
         commit_ts: Timestamp,
-        writes: impl IntoIterator<Item = (TableId, RowId, &'a Value)>,
+        writes: impl IntoIterator<Item = (TableId, RowId, Value)>,
     ) {
         debug_assert!(
             self.by_ts.back().is_none_or(|(ts, _)| *ts < commit_ts),
@@ -43,9 +51,12 @@ impl ConflictTable {
         let mut entries = Vec::new();
         for (table, row, key) in writes {
             self.rows.insert((table, row), commit_ts);
-            self.keys.insert((table, key.clone()), commit_ts);
+            self.keys
+                .entry(table)
+                .or_default()
+                .insert(key.clone(), commit_ts);
             entries.push(Entry::Row(table, row));
-            entries.push(Entry::Key(table, key.clone()));
+            entries.push(Entry::Key(table, key));
         }
         if !entries.is_empty() {
             self.by_ts.push_back((commit_ts, entries));
@@ -62,7 +73,8 @@ impl ConflictTable {
     /// Whether any row holding `key` changed after `read_ts` (an insert of it conflicts).
     pub fn key_changed_after(&self, table: TableId, key: &Value, read_ts: Timestamp) -> bool {
         self.keys
-            .get(&(table, key.clone()))
+            .get(&table)
+            .and_then(|keys| keys.get(key))
             .is_some_and(|ts| *ts > read_ts)
     }
 
@@ -91,9 +103,13 @@ impl ConflictTable {
                         }
                     }
                     Entry::Key(t, k) => {
-                        let key = (t, k);
-                        if self.keys.get(&key) == Some(&ts) {
-                            self.keys.remove(&key);
+                        if let Some(keys) = self.keys.get_mut(&t)
+                            && keys.get(&k) == Some(&ts)
+                        {
+                            keys.remove(&k);
+                            if keys.is_empty() {
+                                self.keys.remove(&t);
+                            }
                         }
                     }
                 }
@@ -106,9 +122,8 @@ impl ConflictTable {
     }
 
     /// Number of rows and keys recorded (tests).
-    #[cfg(all(test, not(loom)))]
     pub fn len(&self) -> (usize, usize) {
-        (self.rows.len(), self.keys.len())
+        (self.rows.len(), self.keys.values().map(HashMap::len).sum())
     }
 }
 
@@ -131,7 +146,7 @@ mod tests {
     fn rows_and_keys_conflict_only_after_read_ts() {
         let mut c = ConflictTable::default();
         let k = Value::Int64(7);
-        c.record(ts(3), [(T, r(0), &k)]);
+        c.record(ts(3), [(T, r(0), k.clone())]);
         assert!(c.row_changed_after(T, r(0), ts(2)));
         assert!(!c.row_changed_after(T, r(0), ts(3)));
         assert!(c.key_changed_after(T, &k, ts(2)));
@@ -145,8 +160,8 @@ mod tests {
     fn prune_keeps_newer_writes() {
         let mut c = ConflictTable::default();
         let k = Value::Int64(1);
-        c.record(ts(2), [(T, r(0), &k)]);
-        c.record(ts(4), [(T, r(0), &k)]);
+        c.record(ts(2), [(T, r(0), k.clone())]);
+        c.record(ts(4), [(T, r(0), k.clone())]);
         assert_eq!(c.prune(ts(3), PRUNE_BATCH), 2);
         assert!(c.row_changed_after(T, r(0), ts(3)), "the write at 4 stays");
         assert!(c.key_changed_after(T, &k, ts(3)));
@@ -159,11 +174,35 @@ mod tests {
     fn prune_is_bounded() {
         let mut c = ConflictTable::default();
         let keys: Vec<Value> = (0..5).map(Value::Int64).collect();
-        c.record(ts(2), (0..5).map(|i| (T, r(i), &keys[i as usize])));
+        c.record(ts(2), (0..5).map(|i| (T, r(i), keys[i as usize].clone())));
         assert_eq!(c.prune(ts(2), 3), 3);
         assert_eq!(c.prune(ts(2), 3), 3);
         assert_eq!(c.prune(ts(2), 100), 4);
         assert_eq!(c.len(), (0, 0));
         assert_eq!(c.prune(ts(9), 100), 0);
+    }
+
+    /// A bulk load (commits far above `PRUNE_BATCH / 2` writes) with the horizon trailing one
+    /// commit behind keeps the table at about two commits' entries (review finding 1).
+    #[test]
+    fn bulk_load_stays_bounded() {
+        let mut c = ConflictTable::default();
+        let per_commit: u64 = 5_000;
+        let budget = prune_budget(PRUNE_BATCH, 5_000);
+        for i in 0..20u64 {
+            c.prune(ts(i), budget);
+            c.record(
+                ts(i + 1),
+                (0..per_commit).map(|j| {
+                    let n = i * per_commit + j;
+                    (T, r(n), Value::Int64(n.cast_signed()))
+                }),
+            );
+            let (rows, keys) = c.len();
+            assert!(rows <= 10_000 && keys <= 10_000, "{rows} {keys}");
+        }
+        c.prune(ts(20), budget);
+        assert_eq!(c.len(), (0, 0));
+        assert_eq!(prune_budget(PRUNE_BATCH, 3), PRUNE_BATCH);
     }
 }
