@@ -24,7 +24,8 @@ use crate::sync::{Ordering, read};
 enum WriteOp {
     Insert(Row),
     Update(Row),
-    Delete,
+    /// Carries the key of the deleted row, read when the transaction saw it (ADR 0017).
+    Delete(Value),
 }
 
 /// A read-write transaction. Dropping it without committing aborts it.
@@ -328,7 +329,7 @@ impl<'e> Txn<'e> {
     fn overlaid(&self, authority: &dyn Authority, t: TableId, id: RowId) -> Option<Row> {
         match self.writes.get(&(t, id)) {
             Some(WriteOp::Insert(row) | WriteOp::Update(row)) => Some(row.clone()),
-            Some(WriteOp::Delete) => None,
+            Some(WriteOp::Delete(_)) => None,
             None => authority.get(self.snapshot.read_ts, id),
         }
     }
@@ -470,7 +471,7 @@ impl<'e> Txn<'e> {
                     WriteOp::Insert(row) | WriteOp::Update(row) => {
                         Some(crate::projection::project(&def.columns, row))
                     }
-                    WriteOp::Delete => None,
+                    WriteOp::Delete(_) => None,
                 };
                 (*id, values)
             })
@@ -922,16 +923,101 @@ impl<'e> Txn<'e> {
 
     /// Deletes a visible row.
     pub fn delete(&mut self, t: TableId, id: RowId) -> Result<()> {
-        let ((), authority) = self.resolve(t, |_| Ok(()))?;
-        if self.overlaid(&*authority, t, id).is_none() {
+        let (pk, authority) = self.resolve(t, |def| Ok(def.primary_key.index()))?;
+        let Some(current) = self.overlaid(&*authority, t, id) else {
             return Err(Error::RowNotFound { table: t, row: id });
-        }
+        };
         if let Some(WriteOp::Insert(_)) = self.writes.get(&(t, id)) {
             self.writes.remove(&(t, id));
         } else {
-            self.writes.insert((t, id), WriteOp::Delete);
+            let key = current.values()[pk].clone();
+            self.writes.insert((t, id), WriteOp::Delete(key));
         }
         Ok(())
+    }
+
+    /// The first conflict of the write set against the recent-change table: row conflicts of
+    /// updates and deletes in write-set order, then key conflicts of inserts in key order (as
+    /// in P0). `keys[i]` is the key of the `i`-th write.
+    fn find_conflict(
+        &self,
+        conflicts: &crate::conflict::ConflictTable,
+        keys: &[Value],
+    ) -> Option<(TableId, ConflictTarget)> {
+        let read_ts = self.snapshot.read_ts;
+        for ((t, id), op) in &self.writes {
+            let rewrites = matches!(op, WriteOp::Update(_) | WriteOp::Delete(_));
+            if rewrites && conflicts.row_changed_after(*t, *id, read_ts) {
+                return Some((*t, ConflictTarget::Row(*id)));
+            }
+        }
+        let inserted: BTreeSet<(TableId, &Value)> = self
+            .writes
+            .iter()
+            .zip(keys)
+            .filter(|((_, op), _)| matches!(op, WriteOp::Insert(_)))
+            .map(|(((t, _), _), key)| (*t, key))
+            .collect();
+        inserted
+            .into_iter()
+            .find(|(t, key)| conflicts.key_changed_after(*t, key, read_ts))
+            .map(|(t, key)| (t, ConflictTarget::Key(key.clone())))
+    }
+
+    /// Debug cross-check (Phase 8 spec): P0's checks (`changed_after`, `key_changed_after`),
+    /// answered by authorities that keep them, decide the same conflict as the recent-change
+    /// table; and no row the transaction rewrites was reclaimed under its pin. Tables whose
+    /// authority cannot answer are skipped.
+    fn cross_check(&self, conflict: Option<&(TableId, ConflictTarget)>, keys: &[Value]) {
+        let read_ts = self.snapshot.read_ts;
+        let authorities: BTreeMap<TableId, Arc<dyn Authority>> = self
+            .writes
+            .keys()
+            .map(|(t, _)| (*t, self.authority_of(*t)))
+            .collect();
+        let mut p0 = None;
+        for ((t, id), op) in &self.writes {
+            if matches!(op, WriteOp::Update(_) | WriteOp::Delete(_)) {
+                // The pin keeps the horizon at or below read_ts, so GC never removes a row the
+                // transaction saw as live.
+                assert!(
+                    authorities[t].get(read_ts, *id).is_some(),
+                    "{id:?} reclaimed under a pin"
+                );
+                match authorities[t].changed_after(*id, read_ts) {
+                    None => return,
+                    Some(true) => {
+                        p0 = Some((*t, ConflictTarget::Row(*id)));
+                        break;
+                    }
+                    Some(false) => {}
+                }
+            }
+        }
+        if p0.is_none() {
+            let inserted: BTreeSet<(TableId, &Value)> = self
+                .writes
+                .iter()
+                .zip(keys)
+                .filter(|((_, op), _)| matches!(op, WriteOp::Insert(_)))
+                .map(|(((t, _), _), key)| (*t, key))
+                .collect();
+            for (t, key) in inserted {
+                match authorities[&t].key_changed_after(key, read_ts) {
+                    None => return,
+                    Some(true) => {
+                        p0 = Some((t, ConflictTarget::Key(key.clone())));
+                        break;
+                    }
+                    Some(false) => {}
+                }
+            }
+        }
+        assert_eq!(
+            p0.as_ref(),
+            conflict,
+            "the recent-change table and P0's checks disagree at read_ts {read_ts}"
+        );
     }
 
     /// Aborts the transaction.
@@ -956,60 +1042,54 @@ impl<'e> Txn<'e> {
             return (Err(Error::Poisoned), None);
         }
         let decided = Timestamp::new(engine.visible_ts.load(Ordering::Acquire));
-        let read_ts = self.snapshot.read_ts;
 
-        // Step 3: validation, row conflicts first, then key conflicts.
-        let (catalog_version, mutations) = {
+        // Step 3: validation against the recent-change table (ADR 0017), row conflicts first,
+        // then key conflicts. GC publishes its horizon; the section prunes up to it.
+        let horizon = Timestamp::new(
+            engine
+                .conflict_horizon
+                .load(std::sync::atomic::Ordering::Acquire),
+        );
+        section
+            .conflicts
+            .prune(horizon, crate::conflict::PRUNE_BATCH);
+        let (catalog_version, keys) = {
             let store = read(&engine.store);
-            for ((t, id), op) in &self.writes {
-                let rewrites = matches!(op, WriteOp::Update(_) | WriteOp::Delete);
-                // The transaction's pin keeps the horizon at or below read_ts, so GC never removes a
-                // row it saw as live.
-                if rewrites && store.authority(*t).changed_after(*id, read_ts) == Some(true) {
-                    return (
-                        Err(Error::WriteConflict {
-                            table: *t,
-                            target: ConflictTarget::Row(*id),
-                        }),
-                        Some(decided),
-                    );
-                }
-            }
-            let mut inserted = BTreeSet::new();
-            for ((t, _), op) in &self.writes {
-                if let WriteOp::Insert(row) = op {
-                    let def = store
-                        .catalog
-                        .table_def(self.snapshot.catalog_version, *t)
-                        .expect("validated table");
-                    inserted.insert((*t, def.key_of(row).clone()));
-                }
-            }
-            for (t, key) in inserted {
-                if store.authority(t).key_changed_after(&key, read_ts) == Some(true) {
-                    return (
-                        Err(Error::WriteConflict {
-                            table: t,
-                            target: ConflictTarget::Key(key),
-                        }),
-                        Some(decided),
-                    );
-                }
-            }
-            let mutations: Vec<RowMutation> = self
+            let keys: Vec<Value> = self
                 .writes
                 .iter()
-                .map(|((t, id), op)| RowMutation {
-                    table: *t,
-                    row_id: *id,
-                    op: match op {
-                        WriteOp::Insert(row) | WriteOp::Update(row) => MutationOp::Put(row.clone()),
-                        WriteOp::Delete => MutationOp::Delete,
-                    },
+                .map(|((t, _), op)| match op {
+                    WriteOp::Insert(row) | WriteOp::Update(row) => {
+                        let def = store
+                            .catalog
+                            .table_def(self.snapshot.catalog_version, *t)
+                            .expect("validated table");
+                        def.key_of(row).clone()
+                    }
+                    WriteOp::Delete(key) => key.clone(),
                 })
                 .collect();
-            (store.catalog.latest_catalog_version(), mutations)
+            (store.catalog.latest_catalog_version(), keys)
         };
+        let conflict = self.find_conflict(&section.conflicts, &keys);
+        if cfg!(debug_assertions) {
+            self.cross_check(conflict.as_ref(), &keys);
+        }
+        if let Some((table, target)) = conflict {
+            return (Err(Error::WriteConflict { table, target }), Some(decided));
+        }
+        let mutations: Vec<RowMutation> = self
+            .writes
+            .iter()
+            .map(|((t, id), op)| RowMutation {
+                table: *t,
+                row_id: *id,
+                op: match op {
+                    WriteOp::Insert(row) | WriteOp::Update(row) => MutationOp::Put(row.clone()),
+                    WriteOp::Delete(_) => MutationOp::Delete,
+                },
+            })
+            .collect();
 
         // Step 4: durable append.
         let commit_ts = section.durable.state().visible_ts.next();
@@ -1034,7 +1114,14 @@ impl<'e> Txn<'e> {
             Err(e) => panic!("engine bug: durable layer rejected a validated commit: {e}"),
         }
 
-        // Steps 5–6: apply, publish.
+        // Steps 5–6: record the changes, apply, publish.
+        section.conflicts.record(
+            commit_ts,
+            self.writes
+                .keys()
+                .zip(&keys)
+                .map(|((t, id), key)| (*t, *id, key)),
+        );
         apply_and_publish(
             &engine.store,
             &engine.visible_ts,
