@@ -184,8 +184,8 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 | --- | --- | --- | --- | --- | --- |
 | 1 | `Vfs::random_u64` (separate stream), `VfsFile::read_at` and `sync_data` on both implementations incl. fault handling; contract test; clippy disallowed methods | Exit criterion 4 | — | Implemented | b4d970a |
 | 2a | Format 2 header with CRC, header rules, `holds_data`/`has_valid_frame`, salted `frame_at`, per-format pre-filter | Exit criteria 2, 3 | 1 | Implemented | 0eb0ad5..34aee74 |
-| 2b | Payload `kind_version`, `decode_record(.., expected_format)`, mixed-format rules, test-only format 1 writer | Exit criteria 1, 6 | 2a | Implemented | |
-| 3 | Process-kill test | Exit criterion 5 | 2b | Pending | |
+| 2b | Payload `kind_version`, `decode_record(.., expected_format)`, mixed-format rules, test-only format 1 writer | Exit criteria 1, 6 | 2a | Implemented | 5f9ca23 |
+| 3 | Process-kill test | Exit criterion 5 | 2b | Implemented | |
 
 ## Implementation notes
 
@@ -220,6 +220,18 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
   FORMAT_1)` (engine code only calls `encode_record`, which writes format 2). The "format 1
   after format 2" rule applies to segments `read_wal` reads; segments it skips as covered by the
   checkpoint are not opened, as before.
+- Item 2b: the 20-iteration crash loop (`nexdb-experiment crash`, seed 1) passed 20/20 after
+  2b (17 recoveries at `A`, 3 at `A + 1`, 32 checkpoints).
+- Item 3, decided by agent judgment (delegated 2026-11-02): `crates/nexdb-txn/tests/
+  process_kill.rs`. The workload is a function of the commit timestamp (the commit at `ts`
+  upserts key `splitmix64(seed ^ ts) % 64` to value `ts`), so the child continues from any
+  recovered `visible_ts` and the model at `visible_ts` is a replay of that function. "Commits
+  the child started" is a second file outside the database directory to which the child
+  appends each timestamp before calling `commit()`; the bound is the largest complete entry
+  (or the previous `visible_ts`). Segment size 1 KiB, a checkpoint every 7 commits, kill delay
+  uniform in 0–150 ms after readiness. The 30 s cap stops starting new iterations (the test
+  then requires at least 5); a normal run takes about 2 s. The harness's own files use
+  `std::fs` under a file-level `#[allow(clippy::disallowed_methods)]`.
 
 ## Review log
 
