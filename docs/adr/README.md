@@ -11,7 +11,7 @@ never rewritten. To change a decision, write a new ADR and mark the old one as s
 
 | # | Title | Status |
 | --- | --- | --- |
-| [0001](0001-in-memory-authoritative-row-store.md) | In-memory authoritative row store for P0 | Accepted |
+| [0001](0001-in-memory-authoritative-row-store.md) | In-memory authoritative row store for P0 | Accepted (superseded by 0013 when accepted) |
 | [0002](0002-logical-only-wal.md) | Logical-only WAL with checksummed commit records | Accepted |
 | [0003](0003-single-commit-sequencer.md) | Single commit sequencer and contiguous publication | Accepted |
 | [0004](0004-timestamps-and-identifiers.md) | Timestamps and identifiers | Accepted |
@@ -23,6 +23,15 @@ never rewritten. To change a decision, write a new ADR and mark the old one as s
 | [0010](0010-p0-data-types.md) | Data types for P0 | Accepted |
 | [0011](0011-deterministic-io-and-simulation.md) | Deterministic I/O seam and simulation testing | Accepted |
 | [0012](0012-catalog-ddl-and-manifest.md) | Catalog durability, DDL and the manifest | Accepted |
+| [0013](0013-authority-interface-and-table-storage.md) | Authority interface and per-table storage | Proposed |
+| [0014](0014-lsm-row-store.md) | LSM tree for the row-primary store | Proposed |
+| [0015](0015-column-primary-tables.md) | Column-primary tables | Proposed |
+| [0016](0016-synchronous-maintenance-and-non-blocking-reads.md) | Synchronous maintenance of cheap representations and non-blocking reads | Proposed |
+| [0017](0017-conflict-table-and-two-horizons.md) | Recent-change table for conflicts, and two horizons | Proposed |
+| [0018](0018-wal-v2-manifest-v2-and-io.md) | WAL format 2, manifest v2 and storage I/O | Proposed |
+| [0019](0019-lock-hold-invariant.md) | Lock-hold invariant | Proposed |
+| [0020](0020-stable-column-ids-and-schema-evolution.md) | Stable column identifiers and schema evolution | Proposed |
+| [0021](0021-columnar-query-results.md) | Columnar query results | Proposed |
 
 ## Reviews
 
