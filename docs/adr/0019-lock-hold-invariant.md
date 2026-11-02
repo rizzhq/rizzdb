@@ -1,6 +1,6 @@
 # 0019. Lock-hold invariant
 
-- **Status:** Proposed
+- **Status:** Accepted (2026-11-02, with the Phase 10 spec, amendments below)
 - **Date:** 2026-11-02
 - **Phase / spec:** P1 (RFC 0001 section 8.5, question 4)
 - **Related:** ADR 0003, 0016; P0 finding F3
@@ -35,3 +35,23 @@ flaky (several P0 stress tests flaked on fixed time thresholds).
 
 - Every maintenance operation needs a batch boundary and per-hold counters.
 - The invariant gates synchronous maintenance (ADR 0016).
+
+## Amendments (Phase 10 spec, 2026-11-02)
+
+Accepted with these clarifications ([Phase 10 spec](../specs/phase-10-locks-and-horizons.md)):
+
+1. **Items:** a row chain walked (reads, GC steps, keep-sets, checkpoint chunks), a change-list
+   entry (prunes), a key's `RowId` (key lookups), a record (catch-up), a pin excluded
+   (registry). A point read is one item.
+2. Only holds outside the commit section report work. The commit-section guard sets a
+   thread-local flag in all builds; holds taken while it is set record no work, so CI, latency
+   runs and production count the same holds.
+3. **Exempt work** in Phase 10, recorded separately in named units: projection compaction
+   finish, delta slot compaction, projection scan merge under one hold, copy-on-write clones of
+   index bitmaps and dirty set. All are removed in Phase 11; the `Projection` and `Index` p99.9
+   hold targets are enforced from Phase 11 and expected to be missed before it.
+4. **Single-row commit latency** in the latency run is the duration of the `commit()` call of a
+   one-mutation transaction; the from-intended-start figure is reported beside it.
+5. As ADR 0017 amendment 8: row-level record validation moves to a shadow validator in every
+   test and bench harness; recovery fails hard on a violating record; a skip option is a
+   Phase 13 follow-up.

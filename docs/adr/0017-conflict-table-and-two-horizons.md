@@ -1,6 +1,6 @@
 # 0017. Recent-change table for conflicts, and two horizons
 
-- **Status:** Accepted (recent-change table part, Phase 8; horizons and pin policy pending Phase 10)
+- **Status:** Accepted (recent-change table part with the Phase 8 spec; horizons, transaction kinds, pin policy and clock seam with the Phase 10 spec, 2026-11-02, amendments below)
 - **Date:** 2026-11-02
 - **Phase / spec:** P1 (RFC 0001 sections 8.1, 8.5, question 11)
 - **Related:** amends ADR 0005, 0006, 0011
@@ -64,3 +64,29 @@ lets one long-lived snapshot hold every resource, memory included.
   only reads is limited to 15 minutes.
 - Disks must hold up to a day of version churn in the worst case; metrics show the oldest
   snapshot's age and the retained bytes.
+
+## Amendments (Phase 10 spec, 2026-11-02)
+
+Accepted in full with these clarifications ([Phase 10 spec](../specs/phase-10-locks-and-horizons.md)):
+
+1. An **excluded** pin (expired read-write, revoked read-only) is removed from the registry and
+   counts in neither horizon; the version horizon is the oldest *live* snapshot. Every read
+   re-checks exclusion after reading (read guard) instead of revocation waiting for readers.
+2. Revocation targets the read-only pins at the version horizon only; if the horizon is held by
+   a read-write, maintenance or protected read-only pin, nothing is revoked.
+3. Retained bytes are defined per component. Phase 10 defines the reference authority's: the
+   encoded sizes of the versions superseded by updates and deletes committed in
+   `(version horizon, conflict horizon]`. Other components add theirs when they arrive.
+4. The flushing rule is deferred to Phases 13 and 15 (no on-disk parts exist before them).
+5. Monotonic time is `MonoTime` from `EngineConfig::clock`; `Instant::now` and
+   `SystemTime::now` are disallowed outside measurement code.
+6. The recent-change table is pruned only inside the commit section; GC only publishes the
+   conflict horizon. A commit prunes, then checks the transaction's age, then validates.
+7. Maintenance pins are never revoked, but a pending compaction (optional work) is cancelled
+   with its pin when older than the read-only guarantee or when it holds the horizon over
+   budget.
+8. With the `DurableState` mirror removed (Phase 10), row-level record rules are no longer
+   checked before the WAL append in release builds. A shadow validator checks every record in
+   all test and bench harnesses, and recovery **fails hard**, naming the record, if a replayed
+   record violates them. An operator option to stop replay before such a record and report the
+   lost suffix is a follow-up for Phase 13 (recovery v2).
