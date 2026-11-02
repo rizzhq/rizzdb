@@ -8,8 +8,9 @@ use nexdb_core::{KeyRange, Row, RowId, SnapshotInterval, TableDef, Timestamp, Va
 use nexdb_log::{MutationOp, RowMutation};
 
 use crate::authority::Authority;
+use crate::locks::{LockClass, LockStats};
 use crate::store::GcStats;
-use crate::sync::{AtomicU64, Ordering, RwLock, read, write};
+use crate::sync::{AtomicU64, Ordering, RwLock};
 
 #[derive(Clone, Debug)]
 struct Version {
@@ -68,6 +69,8 @@ impl Versions {
 #[derive(Debug)]
 pub(crate) struct RefAuthority {
     def: TableDef,
+    /// The engine's lock statistics (ADR 0019).
+    locks: std::sync::Arc<LockStats>,
     /// Next `RowId` sequence; `fetch_add` without the lock.
     next_sequence: AtomicU64,
     versions: RwLock<Versions>,
@@ -76,9 +79,17 @@ pub(crate) struct RefAuthority {
 impl RefAuthority {
     /// An empty authority for `def`, created at `created_at`; coverage `[created_at,
     /// created_at]`.
-    pub fn new(def: TableDef, created_at: Timestamp, next_sequence: u64) -> Self {
+    ///
+    /// Holds of its lock are recorded in `locks` as [`LockClass::Authority`].
+    pub fn new(
+        def: TableDef,
+        created_at: Timestamp,
+        next_sequence: u64,
+        locks: std::sync::Arc<LockStats>,
+    ) -> Self {
         Self {
             def,
+            locks,
             next_sequence: AtomicU64::new(next_sequence),
             versions: RwLock::new(Versions {
                 lower: created_at,
@@ -92,7 +103,9 @@ impl RefAuthority {
 
 impl Authority for RefAuthority {
     fn coverage(&self) -> SnapshotInterval {
-        read(&self.versions).coverage()
+        self.locks
+            .read(&self.versions, LockClass::Authority)
+            .coverage()
     }
 
     fn allocate_sequence(&self) -> u64 {
@@ -104,7 +117,7 @@ impl Authority for RefAuthority {
     }
 
     fn apply(&self, commit_ts: Timestamp, mutations: &[&RowMutation]) {
-        let mut v = write(&self.versions);
+        let mut v = self.locks.write(&self.versions, LockClass::Authority);
         debug_assert!(commit_ts > v.applied_through, "commits apply in order");
         v.applied_through = commit_ts;
         for m in mutations {
@@ -125,13 +138,13 @@ impl Authority for RefAuthority {
     }
 
     fn get(&self, ts: Timestamp, id: RowId) -> Option<Row> {
-        let v = read(&self.versions);
+        let v = self.locks.read(&self.versions, LockClass::Authority);
         v.check_covered(&self.def, ts);
         visible_in(v.rows.get(&id)?, ts).cloned()
     }
 
     fn get_by_key(&self, ts: Timestamp, key: &Value) -> Option<(RowId, Row)> {
-        let v = read(&self.versions);
+        let v = self.locks.read(&self.versions, LockClass::Authority);
         v.check_covered(&self.def, ts);
         v.keys
             .get(key)?
@@ -140,29 +153,37 @@ impl Authority for RefAuthority {
     }
 
     fn scan(&self, ts: Timestamp) -> Vec<(RowId, Row)> {
-        let v = read(&self.versions);
+        let mut v = self.locks.read(&self.versions, LockClass::Authority);
         v.check_covered(&self.def, ts);
-        v.rows
+        let rows: Vec<(RowId, Row)> = v
+            .rows
             .iter()
             .filter_map(|(id, chain)| visible_in(chain, ts).map(|r| (*id, r.clone())))
-            .collect()
+            .collect();
+        let n = v.rows.len();
+        v.work(n);
+        rows
     }
 
     fn scan_key_range(&self, ts: Timestamp, range: &KeyRange) -> Vec<(RowId, Row)> {
-        let v = read(&self.versions);
+        let mut v = self.locks.read(&self.versions, LockClass::Authority);
         v.check_covered(&self.def, ts);
-        v.keys
+        let rows: Vec<(RowId, Row)> = v
+            .keys
             .range::<Value, _>(range.bounds())
             .filter_map(|(_, ids)| {
                 ids.iter()
                     .find_map(|id| visible_in(&v.rows[id], ts).map(|row| (*id, row.clone())))
             })
-            .collect()
+            .collect();
+        v.work(rows.len());
+        rows
     }
 
     fn prune(&self, horizon: Timestamp) -> GcStats {
-        let mut guard = write(&self.versions);
-        let v = &mut *guard;
+        let mut guard = self.locks.write(&self.versions, LockClass::Authority);
+        let rows_seen = guard.rows.len();
+        let v = &mut **guard;
         v.lower = v.lower.max(horizon);
         let mut stats = GcStats {
             horizon,
@@ -202,6 +223,7 @@ impl Authority for RefAuthority {
                 }
             }
         }
+        guard.work(rows_seen); // GC rows (ADR 0019)
         stats
     }
 
@@ -209,8 +231,8 @@ impl Authority for RefAuthority {
         &self,
         horizon: Timestamp,
     ) -> (Timestamp, Vec<(RowId, Vec<(Timestamp, Option<Row>)>)>) {
-        let v = read(&self.versions);
-        let rows = v
+        let mut v = self.locks.read(&self.versions, LockClass::Authority);
+        let rows: Vec<_> = v
             .rows
             .iter()
             .filter_map(|(id, chain)| {
@@ -225,11 +247,13 @@ impl Authority for RefAuthority {
                 (!versions.is_empty()).then_some((*id, versions))
             })
             .collect();
+        let n = v.rows.len();
+        v.work(n); // keep-set rows (ADR 0019)
         (v.applied_through, rows)
     }
 
     fn restore(&self, id: RowId, commit_ts: Timestamp, row: Row) {
-        let mut v = write(&self.versions);
+        let mut v = self.locks.write(&self.versions, LockClass::Authority);
         let key = self.def.key_of(&row).clone();
         v.keys.entry(key).or_default().insert(id);
         v.rows.insert(
@@ -242,13 +266,13 @@ impl Authority for RefAuthority {
     }
 
     fn finish_recovery(&self, visible_ts: Timestamp) {
-        let mut v = write(&self.versions);
+        let mut v = self.locks.write(&self.versions, LockClass::Authority);
         v.lower = visible_ts;
         v.applied_through = visible_ts;
     }
 
     fn latest(&self) -> Vec<(RowId, Timestamp, Row)> {
-        let v = read(&self.versions);
+        let v = self.locks.read(&self.versions, LockClass::Authority);
         let at = v.applied_through;
         v.rows
             .iter()
@@ -260,19 +284,31 @@ impl Authority for RefAuthority {
     }
 
     fn version_count(&self) -> usize {
-        read(&self.versions).rows.values().map(Vec::len).sum()
+        self.locks
+            .read(&self.versions, LockClass::Authority)
+            .rows
+            .values()
+            .map(Vec::len)
+            .sum()
     }
 
     fn key_count(&self) -> usize {
-        read(&self.versions).keys.len()
+        self.locks
+            .read(&self.versions, LockClass::Authority)
+            .keys
+            .len()
     }
 
     fn changed_after(&self, id: RowId, ts: Timestamp) -> Option<bool> {
-        Some(read(&self.versions).changed_after(id, ts))
+        Some(
+            self.locks
+                .read(&self.versions, LockClass::Authority)
+                .changed_after(id, ts),
+        )
     }
 
     fn key_changed_after(&self, key: &Value, ts: Timestamp) -> Option<bool> {
-        let v = read(&self.versions);
+        let v = self.locks.read(&self.versions, LockClass::Authority);
         Some(
             v.keys
                 .get(key)
@@ -302,7 +338,7 @@ mod tests {
             }],
             primary_key: ColumnId::ZERO,
         };
-        let a = RefAuthority::new(def, Timestamp::new(1), 0);
+        let a = RefAuthority::new(def, Timestamp::new(1), 0, std::sync::Arc::default());
         a.prune(Timestamp::new(5));
         a.apply(Timestamp::new(9), &[]);
         let _ = a.get(Timestamp::new(3), RowId::new(PartitionId::ZERO, 0));

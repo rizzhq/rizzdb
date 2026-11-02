@@ -135,14 +135,15 @@ fn main() {
         Some("latency") => {
             #[allow(clippy::cast_precision_loss)]
             let rate = arg("--commit-rate", 1_000) as f64;
-            experiments::latency(rows(), seconds("--seconds", 60), rate, seed);
+            let lock_stats = arg("--lock-stats", 1) != 0;
+            experiments::latency(rows(), seconds("--seconds", 60), rate, seed, lock_stats);
         }
         Some("correctness") => correctness(),
         Some("crash") => crash(),
         Some("recovery") => recovery(),
         _ => {
             eprintln!(
-                "usage: nexdb-experiment correctness|crash|recovery|v1|v2|v3|latency [--rate R] [--rows N] [--seconds S] [--iterations K] [--commit-rate R] [--seed X]"
+                "usage: nexdb-experiment correctness|crash|recovery|v1|v2|v3|latency [--rate R] [--rows N] [--seconds S] [--iterations K] [--commit-rate R] [--seed X] [--lock-stats 0|1]"
             );
             std::process::exit(2);
         }

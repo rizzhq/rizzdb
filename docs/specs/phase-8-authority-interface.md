@@ -228,8 +228,8 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 | 1a | Catalog split, `Authority` trait, `RefAuthority`, construction, coverage, every-commit apply, `ColumnId` assertion | Exit criterion 2 | — | Implemented | b4743c1 |
 | 1b | Reads, builds, GC, fallback and keep-sets through the trait; loom ports | Exit criteria 1, 2 | 1a | Implemented | 5c80374 |
 | 2 | Recent-change table, `WriteOp::Delete` with key, debug cross-check, contention test | Exit criterion 4 | 1b | Implemented | c2048c2 |
-| 3 | Append-only columnar test authority, `Error::Unsupported`, insert-only differential | Exit criterion 3 | 2 | Implemented | |
-| 4 | Lock instrumentation, per-engine stats, latency-run output, overhead check | Exit criterion 5 | 1b | Pending | |
+| 3 | Append-only columnar test authority, `Error::Unsupported`, insert-only differential | Exit criterion 3 | 2 | Implemented | e24e189 |
+| 4 | Lock instrumentation, per-engine stats, latency-run output, overhead check | Exit criterion 5 | 1b | Implemented | |
 
 ## Implementation notes
 
@@ -310,6 +310,54 @@ Item 3:
   columnar and the reference authority against the model; the query crate adds 1 000
   insert-only query histories on the columnar authority (every forced path and the automatic
   fallback against the reference evaluator).
+
+Item 4:
+
+- Authorities, the snapshot registry and subscriptions record their own lock holds, so they
+  receive the engine's `Arc<LockStats>`: the authority constructors take it as a fourth
+  argument (`(def, created_at, next_sequence, locks)`), the registry and subscriptions get
+  `with_locks` constructors (`SnapshotRegistry::new` stays, recording nothing).
+- Counters: per class, 8 cache-padded counter sets (one per thread stripe, assigned
+  round-robin) instead of one, summed by `lock_stats()`, so threads do not share counter
+  lines. The count is the histogram's sum. Helpers try the lock first and time a wait only when
+  that fails; the guard releases the lock before writing the counters; maxima are written only
+  when exceeded. Histogram bucket 0 is < 1 µs, bucket `i` is `[2^(i-1), 2^i)` µs.
+- Work reported per hold: authority scans (rows), GC (`prune`, rows walked), keep-sets
+  (`retained_at`, rows), index prune (keep-set rows), subscription `take` (records), and
+  checkpoint rows on the commit guard through the new `Durable::checkpoint_rows`
+  (`Durable::checkpoint` is unchanged).
+- The store hold of a data commit covers the authority applies, including their wait for an
+  authority write lock (the spec's "inside one store read hold"), so the store's maximum hold
+  equals the longest authority stall.
+- Bench: `nexdb-experiment latency [--lock-stats 0|1]`; `Latencies::locks` holds, per class,
+  holds during the run, hold p50 / p99 / p99.9 (bucket upper bounds, capped at the maximum)
+  and maximum, mean hold, mean and maximum wait, maximum work per hold, and the histogram.
+
+L1 latency run (`nexdb-experiment latency --seconds 60`, 1 M rows, 1 000 commits/s paced,
+2026-11-02, lock statistics on):
+
+| Lock | Holds | Hold p50 / p99 / p99.9 / max | Mean hold | Wait mean / max | Max work |
+| --- | --- | --- | --- | --- | --- |
+| Commit | 59 870 | 16 µs / 512 µs / 64.2 ms / 64.2 ms | 205 µs | 170 µs / 79.8 ms | 1 005 034 (checkpoint) |
+| Store | 2 622 797 | 1 µs / 2 µs / 16 µs / 58.4 ms | 4.3 µs | 0 / 0 | 0 |
+| Authority | 2 151 795 | 1 µs / 4 µs / 8 µs / 62.2 ms | 7.6 µs | 19 µs / 71.5 ms | 1 006 062 (keep-set, GC) |
+| Projection | 235 600 | 1 µs / 12.2 ms / 12.2 ms / 12.2 ms | 202 µs | 287 µs / 12.3 ms | 0 |
+| Index | 361 365 | 1 µs / 32 µs / 256 µs / 315 ms | 1.2 µs | 0.4 µs / 315 ms | 1 006 038 (prune) |
+| Registry | 1 576 671 | 1 µs / 1 µs / 2 µs / 44 µs | 95 ns | 26 ns / 88 µs | 0 |
+| Subscription | 154 398 | 1 µs / 2 µs / 4 µs / 159 µs | 154 ns | 0 / 46 µs | 268 |
+
+The 1 024-items-per-hold bound (ADR 0019, Phase 10) is far from met: keep-sets, GC and the
+checkpoint each walk about 1 M rows under one hold; the Phase 10 work bound addresses that.
+
+Overhead (same run, lock statistics off vs on): 997.13 vs 997.46 commits/s (the run is paced
+at 1 000/s, so the < 3 % criterion holds with no measurable difference); write p99 57.1 vs
+57.4 ms; point read p50 1.58 vs 1.79 µs (five timed locks per read). A saturated variant
+(`--commit-rate 1000000`, 30–60 s, eight alternating pairs) commits 41–52 k/s with statistics
+on vs 48–61 k/s off (about 12–16 % fewer). A microbenchmark of the helpers (4 threads on one
+`RwLock`) shows 427 vs 421 ns per contended acquisition, so the direct cost does not explain
+it; skipping only the projection and index classes recovered most of it. Saturated throughput
+is dominated by the GC keep-set and prune holds on the authority every 100 ms and varies by
+±10 % between identical runs; the difference is recorded for review, not resolved.
 
 ## Review log
 

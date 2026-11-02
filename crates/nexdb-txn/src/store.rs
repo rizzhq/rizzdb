@@ -11,7 +11,8 @@ use nexdb_core::{
 use nexdb_log::{CommitRecord, RowMutation};
 
 use crate::authority::Authority;
-use crate::sync::{AtomicU64, Ordering, RwLock, read, write};
+use crate::locks::{LockClass, LockStats};
+use crate::sync::{AtomicU64, Ordering, RwLock};
 
 /// One DDL step.
 #[derive(Clone, Debug)]
@@ -248,13 +249,14 @@ impl Store {
 /// transaction, on one table or across tables, and any snapshot that can observe the commit
 /// finds its record already queued.
 pub(crate) fn apply_and_publish(
+    locks: &LockStats,
     store: &RwLock<Store>,
     visible: &AtomicU64,
     commit_ts: Timestamp,
     apply: impl FnOnce(&Store),
     before_publish: impl FnOnce(),
 ) {
-    apply(&read(store));
+    apply(&locks.read(store, LockClass::Store));
     before_publish();
     visible.store(commit_ts.get(), Ordering::Release);
 }
@@ -262,6 +264,7 @@ pub(crate) fn apply_and_publish(
 /// [`apply_and_publish`] for DDL: under the store's write lock, every authority is advanced
 /// to `commit_ts`, then `change` updates the catalog (and adds a new table's authority).
 pub(crate) fn apply_ddl_and_publish(
+    locks: &LockStats,
     store: &RwLock<Store>,
     visible: &AtomicU64,
     commit_ts: Timestamp,
@@ -269,7 +272,7 @@ pub(crate) fn apply_ddl_and_publish(
     before_publish: impl FnOnce(),
 ) {
     {
-        let mut store = write(store);
+        let mut store = locks.write(store, LockClass::Store);
         store.apply_ddl(commit_ts);
         change(&mut store);
     }
@@ -356,6 +359,7 @@ mod tests {
 mod loom_tests {
     use super::*;
     use crate::reference::RefAuthority;
+    use crate::sync::read;
     use nexdb_core::{ColumnDef, ColumnId, DataType, PartitionId, Row, RowId, TxnId, Value};
     use nexdb_log::{MutationOp, Record};
 
@@ -373,7 +377,12 @@ mod loom_tests {
                 }],
                 primary_key: ColumnId::ZERO,
             };
-            let authority = Arc::new(RefAuthority::new(def.clone(), Timestamp::new(1), 0));
+            let authority = Arc::new(RefAuthority::new(
+                def.clone(),
+                Timestamp::new(1),
+                0,
+                Arc::default(),
+            ));
             store.add_table(
                 CatalogEntry {
                     commit_ts: Timestamp::new(1),
@@ -425,6 +434,7 @@ mod loom_tests {
             let writer = loom::thread::spawn(move || {
                 let record = commit_2(&[0], 2);
                 apply_and_publish(
+                    &LockStats::default(),
                     &s1,
                     &v1,
                     Timestamp::new(2),
@@ -456,6 +466,7 @@ mod loom_tests {
             let writer = loom::thread::spawn(move || {
                 let record = commit_2(&[0, 1], 1);
                 apply_and_publish(
+                    &LockStats::default(),
                     &s1,
                     &v1,
                     Timestamp::new(2),
@@ -500,6 +511,7 @@ mod loom_tests {
                     mutations: Vec::new(),
                 });
                 apply_and_publish(
+                    &LockStats::default(),
                     &s1,
                     &v1,
                     Timestamp::new(2),

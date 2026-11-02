@@ -106,7 +106,7 @@ impl ConflictTable {
     }
 
     /// Number of rows and keys recorded (tests).
-    #[cfg(test)]
+    #[cfg(all(test, not(loom)))]
     pub fn len(&self) -> (usize, usize) {
         (self.rows.len(), self.keys.len())
     }

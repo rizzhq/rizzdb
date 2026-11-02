@@ -16,8 +16,9 @@ use nexdb_core::{
 use nexdb_log::{MutationOp, RowMutation};
 
 use crate::authority::Authority;
+use crate::locks::{LockClass, LockStats};
 use crate::store::GcStats;
-use crate::sync::{AtomicU64, Ordering, RwLock, read, write};
+use crate::sync::{AtomicU64, Ordering, RwLock};
 
 #[derive(Debug)]
 struct Chunks {
@@ -80,13 +81,22 @@ impl Chunks {
 #[derive(Debug)]
 pub(crate) struct AppendOnlyColumnar {
     def: TableDef,
+    /// The engine's lock statistics (ADR 0019).
+    locks: std::sync::Arc<LockStats>,
     next_sequence: AtomicU64,
     chunks: RwLock<Chunks>,
 }
 
 impl AppendOnlyColumnar {
     /// An empty authority for `def`, created at `created_at`.
-    pub fn new(def: TableDef, created_at: Timestamp, next_sequence: u64) -> Self {
+    ///
+    /// Holds of its lock are recorded in `locks` as [`LockClass::Authority`].
+    pub fn new(
+        def: TableDef,
+        created_at: Timestamp,
+        next_sequence: u64,
+        locks: std::sync::Arc<LockStats>,
+    ) -> Self {
         let columns = def
             .columns
             .iter()
@@ -100,6 +110,7 @@ impl AppendOnlyColumnar {
             .collect();
         Self {
             def,
+            locks,
             next_sequence: AtomicU64::new(next_sequence),
             chunks: RwLock::new(Chunks {
                 lower: created_at,
@@ -116,7 +127,9 @@ impl AppendOnlyColumnar {
 
 impl Authority for AppendOnlyColumnar {
     fn coverage(&self) -> SnapshotInterval {
-        read(&self.chunks).coverage()
+        self.locks
+            .read(&self.chunks, LockClass::Authority)
+            .coverage()
     }
 
     fn allocate_sequence(&self) -> u64 {
@@ -128,7 +141,7 @@ impl Authority for AppendOnlyColumnar {
     }
 
     fn apply(&self, commit_ts: Timestamp, mutations: &[&RowMutation]) {
-        let mut c = write(&self.chunks);
+        let mut c = self.locks.write(&self.chunks, LockClass::Authority);
         debug_assert!(commit_ts > c.applied_through, "commits apply in order");
         c.applied_through = commit_ts;
         for m in mutations {
@@ -142,40 +155,47 @@ impl Authority for AppendOnlyColumnar {
     }
 
     fn get(&self, ts: Timestamp, id: RowId) -> Option<Row> {
-        let c = read(&self.chunks);
+        let c = self.locks.read(&self.chunks, LockClass::Authority);
         c.check_covered(&self.def, ts);
         c.visible(*c.slots.get(&id)?, ts)
     }
 
     fn get_by_key(&self, ts: Timestamp, key: &Value) -> Option<(RowId, Row)> {
-        let c = read(&self.chunks);
+        let c = self.locks.read(&self.chunks, LockClass::Authority);
         c.check_covered(&self.def, ts);
         let id = *c.keys.get(key)?;
         c.visible(c.slots[&id], ts).map(|row| (id, row))
     }
 
     fn scan(&self, ts: Timestamp) -> Vec<(RowId, Row)> {
-        let c = read(&self.chunks);
+        let mut c = self.locks.read(&self.chunks, LockClass::Authority);
         c.check_covered(&self.def, ts);
-        c.slots
+        let rows: Vec<(RowId, Row)> = c
+            .slots
             .iter()
             .filter_map(|(id, slot)| c.visible(*slot, ts).map(|row| (*id, row)))
-            .collect()
+            .collect();
+        let n = c.slots.len();
+        c.work(n);
+        rows
     }
 
     fn scan_key_range(&self, ts: Timestamp, range: &KeyRange) -> Vec<(RowId, Row)> {
-        let c = read(&self.chunks);
+        let mut c = self.locks.read(&self.chunks, LockClass::Authority);
         c.check_covered(&self.def, ts);
-        c.keys
+        let rows: Vec<(RowId, Row)> = c
+            .keys
             .range::<Value, _>(range.bounds())
             .filter_map(|(_, id)| c.visible(c.slots[id], ts).map(|row| (*id, row)))
-            .collect()
+            .collect();
+        c.work(rows.len());
+        rows
     }
 
     fn prune(&self, horizon: Timestamp) -> GcStats {
         // No old versions; only the coverage lower bound follows the horizon, as in the
         // reference authority.
-        let mut c = write(&self.chunks);
+        let mut c = self.locks.write(&self.chunks, LockClass::Authority);
         c.lower = c.lower.max(horizon);
         GcStats {
             horizon,
@@ -187,27 +207,30 @@ impl Authority for AppendOnlyColumnar {
         &self,
         _horizon: Timestamp,
     ) -> (Timestamp, Vec<(RowId, Vec<(Timestamp, Option<Row>)>)>) {
-        let c = read(&self.chunks);
-        let rows = c
+        let mut c = self.locks.read(&self.chunks, LockClass::Authority);
+        let rows: Vec<_> = c
             .slots
             .iter()
             .map(|(id, slot)| (*id, vec![(c.commit_ts[*slot], Some(c.row(*slot)))]))
             .collect();
+        c.work(rows.len()); // keep-set rows (ADR 0019)
         (c.applied_through, rows)
     }
 
     fn restore(&self, id: RowId, commit_ts: Timestamp, row: Row) {
-        write(&self.chunks).push(&self.def, id, commit_ts, &row);
+        self.locks
+            .write(&self.chunks, LockClass::Authority)
+            .push(&self.def, id, commit_ts, &row);
     }
 
     fn finish_recovery(&self, visible_ts: Timestamp) {
-        let mut c = write(&self.chunks);
+        let mut c = self.locks.write(&self.chunks, LockClass::Authority);
         c.lower = visible_ts;
         c.applied_through = visible_ts;
     }
 
     fn latest(&self) -> Vec<(RowId, Timestamp, Row)> {
-        let c = read(&self.chunks);
+        let c = self.locks.read(&self.chunks, LockClass::Authority);
         c.slots
             .iter()
             .map(|(id, slot)| (*id, c.commit_ts[*slot], c.row(*slot)))
@@ -215,11 +238,17 @@ impl Authority for AppendOnlyColumnar {
     }
 
     fn version_count(&self) -> usize {
-        read(&self.chunks).row_ids.len()
+        self.locks
+            .read(&self.chunks, LockClass::Authority)
+            .row_ids
+            .len()
     }
 
     fn key_count(&self) -> usize {
-        read(&self.chunks).keys.len()
+        self.locks
+            .read(&self.chunks, LockClass::Authority)
+            .keys
+            .len()
     }
 }
 
@@ -262,7 +291,7 @@ mod tests {
     /// from their commit, with text and NULLs rebuilt from the columns.
     #[test]
     fn reads_follow_commit_ts_and_row_id_order() {
-        let a = AppendOnlyColumnar::new(def(), Timestamp::new(1), 0);
+        let a = AppendOnlyColumnar::new(def(), Timestamp::new(1), 0, std::sync::Arc::default());
         let (late, early) = (put(1, 1, Some("x")), put(2, 0, None));
         a.apply(Timestamp::new(2), &[&late]);
         a.apply(Timestamp::new(3), &[]);

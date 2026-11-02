@@ -99,13 +99,20 @@ impl Durable {
 
     /// Writes a checkpoint at `visible_ts` and deletes files it makes obsolete.
     pub fn checkpoint(&mut self) -> Result<()> {
+        self.checkpoint_rows().map(|_| ())
+    }
+
+    /// [`Durable::checkpoint`], returning the number of rows written (0 when nothing changed
+    /// since the last checkpoint): the work done under the caller's commit lock (ADR 0019).
+    pub fn checkpoint_rows(&mut self) -> Result<usize> {
         if self.wal.poisoned() {
             return Err(Error::Poisoned);
         }
         if self.checkpointer.write(&self.state)? {
             self.checkpointer.cleanup();
+            return Ok(self.state.tables.values().map(|t| t.rows.len()).sum());
         }
-        Ok(())
+        Ok(0)
     }
 
     /// What the last recovery found (default after `create`).

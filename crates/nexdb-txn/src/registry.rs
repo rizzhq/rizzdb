@@ -8,12 +8,15 @@ use std::collections::BTreeMap;
 
 use nexdb_core::{Error, Result, Timestamp};
 
-use crate::sync::{Arc, AtomicU64, Mutex, Ordering, lock};
+use crate::locks::{LockClass, LockStats};
+use crate::sync::{Arc, AtomicU64, Mutex, MutexGuard, Ordering};
 
 /// Pinned read timestamps with their pin counts.
 #[derive(Debug, Default)]
 pub struct SnapshotRegistry {
     pins: Mutex<BTreeMap<u64, usize>>,
+    /// Lock statistics of the owning engine (disabled for a standalone registry).
+    locks: std::sync::Arc<LockStats>,
 }
 
 /// Keeps a read timestamp pinned until dropped.
@@ -32,7 +35,7 @@ impl SnapshotPin {
 
 impl Drop for SnapshotPin {
     fn drop(&mut self) {
-        let mut pins = lock(&self.registry.pins);
+        let mut pins = self.registry.pins();
         let ts = self.ts.get();
         let count = pins.get_mut(&ts).expect("pinned timestamp is registered");
         *count -= 1;
@@ -52,9 +55,21 @@ impl SnapshotRegistry {
         Arc::new(Self::default())
     }
 
+    /// A new, empty registry recording its lock holds in `locks` (ADR 0019).
+    pub(crate) fn with_locks(locks: std::sync::Arc<LockStats>) -> Arc<Self> {
+        Arc::new(Self {
+            pins: Mutex::default(),
+            locks,
+        })
+    }
+
+    fn pins(&self) -> crate::locks::Timed<'_, MutexGuard<'_, BTreeMap<u64, usize>>> {
+        self.locks.lock(&self.pins, LockClass::Registry)
+    }
+
     /// Pins the current `visible_ts`.
     pub fn pin_current(this: &Arc<Self>, visible: &AtomicU64) -> SnapshotPin {
-        let mut pins = lock(&this.pins);
+        let mut pins = this.pins();
         let ts = visible.load(Ordering::Acquire);
         add(&mut pins, ts);
         SnapshotPin {
@@ -66,7 +81,7 @@ impl SnapshotRegistry {
     /// Pins a historical timestamp, which must be at or above the horizon and at or below
     /// `visible_ts`.
     pub fn pin_at(this: &Arc<Self>, ts: Timestamp, visible: &AtomicU64) -> Result<SnapshotPin> {
-        let mut pins = lock(&this.pins);
+        let mut pins = this.pins();
         let current = visible.load(Ordering::Acquire);
         if ts.get() > current {
             return Err(Error::SnapshotInFuture {
@@ -90,7 +105,7 @@ impl SnapshotRegistry {
 
     /// The GC horizon: the lowest pinned timestamp, or `visible_ts` when nothing is pinned.
     pub fn horizon(&self, visible: &AtomicU64) -> Timestamp {
-        let pins = lock(&self.pins);
+        let pins = self.pins();
         Timestamp::new(Self::horizon_locked(&pins, visible.load(Ordering::Acquire)))
     }
 
@@ -100,7 +115,7 @@ impl SnapshotRegistry {
 
     /// Number of pins (tests).
     pub fn pin_count(&self) -> usize {
-        lock(&self.pins).values().sum()
+        self.pins().values().sum()
     }
 }
 

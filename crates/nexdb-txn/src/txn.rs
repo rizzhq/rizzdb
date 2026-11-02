@@ -17,7 +17,8 @@ use crate::authority::Authority;
 use crate::registry::SnapshotPin;
 use crate::store::apply_and_publish;
 
-use crate::sync::{Ordering, read};
+use crate::locks::LockClass;
+use crate::sync::Ordering;
 
 /// Net effect of a transaction's writes to one row.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -235,7 +236,7 @@ fn merge_batch(
 impl<'e> Txn<'e> {
     pub(crate) fn new(engine: &'e EngineInner, pin: SnapshotPin, txn_id: TxnId) -> Self {
         let read_ts = pin.ts();
-        let catalog_version = read(&engine.store).catalog.catalog_version_at(read_ts);
+        let catalog_version = engine.store_read().catalog.catalog_version_at(read_ts);
         Self {
             engine,
             pin,
@@ -265,21 +266,24 @@ impl<'e> Txn<'e> {
 
     /// Resolves a projection name in the snapshot's catalog.
     pub fn projection(&self, name: &str) -> Option<nexdb_core::ProjectionId> {
-        read(&self.engine.store)
+        self.engine
+            .store_read()
             .catalog
             .projection_by_name(self.snapshot.catalog_version, name)
     }
 
     /// Resolves an index name in the snapshot's catalog.
     pub fn index(&self, name: &str) -> Option<nexdb_core::IndexId> {
-        read(&self.engine.store)
+        self.engine
+            .store_read()
             .catalog
             .index_by_name(self.snapshot.catalog_version, name)
     }
 
     /// The table's definition in the snapshot's catalog.
     pub fn table_def(&self, t: TableId) -> Result<nexdb_core::TableDef> {
-        read(&self.engine.store)
+        self.engine
+            .store_read()
             .catalog
             .table_def(self.snapshot.catalog_version, t)
             .cloned()
@@ -288,7 +292,8 @@ impl<'e> Txn<'e> {
     /// The table's projections in the snapshot's catalog, in id order.
     pub fn projections_of(&self, t: TableId) -> Vec<ProjectionDef> {
         let version = self.snapshot.catalog_version;
-        read(&self.engine.store)
+        self.engine
+            .store_read()
             .catalog
             .projections
             .iter()
@@ -300,7 +305,8 @@ impl<'e> Txn<'e> {
     /// The table's indexes in the snapshot's catalog, in id order.
     pub fn indexes_of(&self, t: TableId) -> Vec<IndexDef> {
         let version = self.snapshot.catalog_version;
-        read(&self.engine.store)
+        self.engine
+            .store_read()
             .catalog
             .indexes
             .iter()
@@ -311,7 +317,8 @@ impl<'e> Txn<'e> {
 
     /// Resolves a table name in the snapshot's catalog.
     pub fn table(&self, name: &str) -> Result<TableId> {
-        read(&self.engine.store)
+        self.engine
+            .store_read()
             .catalog
             .table_by_name(self.snapshot.catalog_version, name)
     }
@@ -324,7 +331,7 @@ impl<'e> Txn<'e> {
         t: TableId,
         f: impl FnOnce(&nexdb_core::TableDef) -> Result<R>,
     ) -> Result<(R, Arc<dyn Authority>)> {
-        let store = read(&self.engine.store);
+        let store = self.engine.store_read();
         let def = store.catalog.table_def(self.snapshot.catalog_version, t)?;
         let r = f(def)?;
         Ok((r, store.authority(t).clone()))
@@ -333,7 +340,7 @@ impl<'e> Txn<'e> {
     /// The authority of a table already resolved in the snapshot's catalog (tables are never
     /// dropped).
     fn authority_of(&self, t: TableId) -> Arc<dyn Authority> {
-        read(&self.engine.store).authority(t).clone()
+        self.engine.store_read().authority(t).clone()
     }
 
     /// The overlaid row with this id.
@@ -418,7 +425,7 @@ impl<'e> Txn<'e> {
         p: ProjectionId,
         filter: Option<&ValueRange>,
     ) -> Result<(ProjectionDef, Vec<DataType>, Option<usize>)> {
-        let store = read(&self.engine.store);
+        let store = self.engine.store_read();
         let def = store
             .catalog
             .projection_def(self.snapshot.catalog_version, p)?
@@ -533,7 +540,7 @@ impl<'e> Txn<'e> {
             .projection_state(p)
             .ok_or(Error::UnknownProjection { projection: p })?;
         let ts = self.snapshot.read_ts;
-        let s = read(&state);
+        let s = self.engine.locks.read(&state, LockClass::Projection);
         let coverage = s.coverage();
         let Some(segment) = s
             .segment
@@ -589,7 +596,7 @@ impl<'e> Txn<'e> {
     /// Resolves and validates an index query: index in the snapshot's catalog, then the value
     /// type (`Null` is a mismatch). The scan references perform the same checks.
     fn index_query(&self, i: IndexId, value: Option<&Value>) -> Result<IndexDef> {
-        let store = read(&self.engine.store);
+        let store = self.engine.store_read();
         let def = store
             .catalog
             .index_def(self.snapshot.catalog_version, i)?
@@ -613,10 +620,12 @@ impl<'e> Txn<'e> {
             .index_state(def.id)
             .ok_or(Error::UnknownIndex { index: def.id })?;
         let ts = self.snapshot.read_ts;
-        crate::index::capture(&state, ts).map_err(|coverage| Error::NotCovered {
-            table: def.table,
-            requested: ts,
-            coverage,
+        crate::index::capture(&self.engine.locks, &state, ts).map_err(|coverage| {
+            Error::NotCovered {
+                table: def.table,
+                requested: ts,
+                coverage,
+            }
         })
     }
 
@@ -724,7 +733,7 @@ impl<'e> Txn<'e> {
         // there is none, the authority pass that rechecks also fetches the values.
         let covering = projections.iter().any(|p| {
             self.engine.projection_state(p.id).is_some_and(|state| {
-                let s = read(&state);
+                let s = self.engine.locks.read(&state, LockClass::Projection);
                 s.coverage()
                     .is_some_and(|c| c.contains(self.snapshot.read_ts))
             })
@@ -797,7 +806,7 @@ impl<'e> Txn<'e> {
             let Some(state) = self.engine.projection_state(p.id) else {
                 continue;
             };
-            let s = read(&state);
+            let s = self.engine.locks.read(&state, LockClass::Projection);
             let Some(segment) = s
                 .segment
                 .as_ref()
@@ -1048,7 +1057,7 @@ impl<'e> Txn<'e> {
             return (Ok(None), None);
         }
         let engine = self.engine;
-        let Ok(mut section) = engine.commit.lock() else {
+        let Some(mut section) = engine.commit_section() else {
             return (Err(Error::Poisoned), None);
         };
         if engine.poisoned.load(Ordering::Acquire) {
@@ -1067,7 +1076,7 @@ impl<'e> Txn<'e> {
             .conflicts
             .prune(horizon, crate::conflict::PRUNE_BATCH);
         let (catalog_version, keys) = {
-            let store = read(&engine.store);
+            let store = engine.store_read();
             let keys: Vec<Value> = self
                 .writes
                 .iter()
@@ -1136,6 +1145,7 @@ impl<'e> Txn<'e> {
                 .map(|((t, id), key)| (*t, *id, key)),
         );
         apply_and_publish(
+            &engine.locks,
             &engine.store,
             &engine.visible_ts,
             commit_ts,
