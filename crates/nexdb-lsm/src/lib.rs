@@ -5,11 +5,15 @@
 //! publication and horizons.
 
 pub mod bloom;
+pub mod cache;
 pub mod hash;
 pub mod key;
+pub mod keylog;
 pub mod run;
 
 pub use bloom::{BloomFilter, key_hash};
+pub use cache::{BlockCache, CacheStats};
+pub use keylog::{KeyLogCursor, KeyLogRoot, KeyLogWriter, MergedKeyRun, TOMBSTONE};
 pub use run::{
     Block, EntryRef, Origin, Retire, RunCursor, RunHandle, RunOptions, RunProps, RunValue,
     RunWriter, Seek, Tree,

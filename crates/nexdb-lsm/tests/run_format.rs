@@ -18,8 +18,8 @@ use nexdb_log::{SimVfs, Vfs};
 use nexdb_lsm::key::row_key;
 use nexdb_lsm::run::{encode_owner_value, encode_row_value};
 use nexdb_lsm::{
-    Block, Origin, RunCursor, RunHandle, RunOptions, RunProps, RunValue, RunWriter, Seek, Tree,
-    key_hash,
+    Block, BlockCache, Origin, RunCursor, RunHandle, RunOptions, RunProps, RunValue, RunWriter,
+    Seek, Tree, key_hash,
 };
 use proptest::prelude::*;
 
@@ -525,4 +525,38 @@ fn out_of_order_push_panics() {
         RunWriter::new(&vfs, FileId(3), Tree::Keys, TABLE, 1, RunOptions::default()).unwrap();
     w.push(b"a", Timestamp::new(2), None).unwrap();
     w.push(b"a", Timestamp::new(3), None).unwrap();
+}
+
+/// Reads go through an attached block cache (a repeated point read hits it; a cursor fills it
+/// block by block) and a dropped handle evicts its blocks while a cursor's block stays usable.
+#[test]
+fn reads_use_the_block_cache_and_drops_evict() {
+    let (entries, data, run) = fixture();
+    let cache = Arc::new(BlockCache::new(1 << 20));
+    let vfs = with_content(&data);
+    let h = Arc::new(
+        RunHandle::open(&vfs, &run, Tree::Keys, TABLE)
+            .unwrap()
+            .with_cache(cache.clone()),
+    );
+    let (k, t, v) = &entries[10];
+    let at = Timestamp::new(*t);
+    assert_eq!(h.get(k, key_hash(k), at).unwrap(), Some((at, v.clone())));
+    let ops = vfs.ops();
+    assert_eq!(h.get(k, key_hash(k), at).unwrap(), Some((at, v.clone())));
+    assert_eq!(vfs.ops(), ops, "the second read is served by the cache");
+    let s = cache.stats();
+    assert_eq!((s.hits, s.misses, s.blocks), (1, 1, 1));
+    assert_eq!(scan(&h).unwrap(), entries.len());
+    assert_eq!(cache.stats().blocks as usize, h.block_count());
+    let c = RunCursor::seek(h.clone(), Seek::First).unwrap();
+    drop(h);
+    // The cursor still holds the handle: nothing is evicted yet.
+    assert!(cache.stats().blocks > 0);
+    assert_eq!(collect(c), entries);
+    assert_eq!(
+        cache.stats().blocks,
+        0,
+        "evicted when the last reference dropped"
+    );
 }

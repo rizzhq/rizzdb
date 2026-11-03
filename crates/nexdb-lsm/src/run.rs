@@ -35,6 +35,7 @@ use nexdb_log::manifest::RunRef;
 use nexdb_log::{Vfs, VfsFile, VfsReadFile};
 
 use crate::bloom::{BloomFilter, key_hash};
+use crate::cache::BlockCache;
 use crate::key::entry_cmp;
 
 /// Length of the run header: the envelope plus `tree`, padding and `table`.
@@ -897,6 +898,7 @@ pub struct RunHandle {
     filter: BloomFilter,
     props: RunProps,
     retire: Option<Retire>,
+    cache: Option<Arc<BlockCache>>,
 }
 
 impl std::fmt::Debug for RunHandle {
@@ -1028,7 +1030,32 @@ impl RunHandle {
             filter,
             props,
             retire: None,
+            cache: None,
         })
+    }
+
+    /// Reads data blocks through `cache` (lookup by `(file id, offset)`, insert on a miss) and
+    /// evicts the run's blocks from it when the handle drops.
+    #[must_use]
+    pub fn with_cache(mut self, cache: Arc<BlockCache>) -> Self {
+        self.cache = Some(cache);
+        self
+    }
+
+    /// Data block `i`: from the cache if attached and cached, else read with
+    /// [`RunHandle::read_block`] and inserted.
+    pub fn block(&self, i: usize) -> Result<Arc<Block>> {
+        let offset = self.index.entry(i).offset;
+        if let Some(cache) = &self.cache
+            && let Some(block) = cache.get(self.id(), offset)
+        {
+            return Ok(block);
+        }
+        let block = Arc::new(self.read_block(i)?);
+        if let Some(cache) = &self.cache {
+            cache.insert(self.id(), offset, block.clone());
+        }
+        Ok(block)
     }
 
     /// Calls `retire` with the run's id when the handle drops.
@@ -1088,7 +1115,7 @@ impl RunHandle {
         *self.props.min_key <= *key && *key <= *self.props.max_key && self.filter.may_contain(hash)
     }
 
-    /// Reads and decodes data block `i` (one `read_at`); a CRC or decode failure, or a last
+    /// Reads and decodes data block `i` (one `read_at`, bypassing the cache); a CRC or decode failure, or a last
     /// entry that differs from the index's, is `StorageCorrupted` with the block's offset.
     pub fn read_block(&self, i: usize) -> Result<Block> {
         let e = self.index.entry(i);
@@ -1132,7 +1159,7 @@ impl RunHandle {
         let Some(b) = self.index.search(&before) else {
             return Ok(None);
         };
-        let block = self.read_block(b)?;
+        let block = self.block(b)?;
         let i = block.search(&before);
         Ok(
             (i < block.len() && block.key(i) == key)
@@ -1143,6 +1170,10 @@ impl RunHandle {
 
 impl Drop for RunHandle {
     fn drop(&mut self) {
+        if let Some(cache) = &self.cache {
+            let index = &self.index;
+            cache.evict_file(self.id(), (0..index.count).map(|i| index.entry(i).offset));
+        }
         if let Some(retire) = &self.retire {
             retire(self.run.file.id);
         }
@@ -1181,7 +1212,7 @@ impl RunCursor {
             pos: 0,
         };
         if let Some(b) = c.run.index.search(&before) {
-            let block = Arc::new(c.run.read_block(b)?);
+            let block = c.run.block(b)?;
             c.pos = block.search(&before);
             debug_assert!(c.pos < block.len(), "the block's last entry is not before");
             c.block_index = b;
@@ -1214,7 +1245,7 @@ impl RunCursor {
         self.pos = 0;
         self.block_index += 1;
         if self.block_index < self.run.index.count {
-            self.block = Some(Arc::new(self.run.read_block(self.block_index)?));
+            self.block = Some(self.run.block(self.block_index)?);
         }
         Ok(())
     }
