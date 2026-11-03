@@ -189,7 +189,11 @@ fn interleaving_hook(
 /// and decoding them gives exactly `expected` (content equality, Phase 13a; it replaced byte
 /// equality with the P0 encoding).
 fn checkpoint_holds(vfs: &SimVfs, ts: Timestamp, expected: &DurableState) -> bool {
-    let shared: Arc<dyn Vfs> = Arc::new(vfs.clone());
+    // Reads what a crash now keeps (the manifest and its files were synced, directory
+    // included, before the install returned), not the live file system: these reads must not
+    // use up the halt budget (a halt inside the checkpoint's cleanup, whose errors are
+    // ignored, lets the checkpoint succeed while later operations fail).
+    let shared: Arc<dyn Vfs> = Arc::new(vfs.crash(0));
     let Ok((m, state)) = manifest_state(&shared) else {
         return false;
     };

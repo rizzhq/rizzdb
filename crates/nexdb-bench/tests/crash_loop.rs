@@ -11,7 +11,10 @@ fn crash_loop_recovers_every_time() {
     // gives 6 at `A`, 2 at `A + 1`, 10 checkpoints (observed 2026-11-03; seed 19 lost `A + 1`).
     // Phase 13a item 4 (format 2 checkpoints, recovery v2) moved them again: seed 1 gives 6 at
     // `A`, 2 at `A + 1`, 11 checkpoints (observed 2026-11-03; seed 22 lost `A + 1`).
-    let stats = crash_loop(5_000, 8, 1);
+    // Phase 13a item 6 (the checkpoint content check reads a crash view and no longer uses
+    // up the halt budget) moved them again: seed 6 gives 6 at `A`, 2 at `A + 1`, 6
+    // checkpoints (observed 2026-11-03; seed 1 lost `A + 1`).
+    let stats = crash_loop(5_000, 8, 6);
     eprintln!("{stats:#?}");
     assert_eq!(stats.iterations, 8);
     assert!(stats.commits >= 50, "{stats:?}");
