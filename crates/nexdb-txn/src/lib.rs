@@ -13,6 +13,8 @@ mod conflict;
 mod executor;
 mod index;
 pub mod locks;
+mod pbitmap;
+mod pmap;
 mod projection;
 mod reference;
 pub mod registry;
