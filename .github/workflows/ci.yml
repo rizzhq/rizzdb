@@ -24,7 +24,7 @@ jobs:
       - run: cargo nextest run --workspace
       - run: cargo test --doc --workspace
       - name: loom
-        run: cargo test -p nexdb-txn --release --lib loom
+        run: cargo test -p nexdb-txn -p nexdb-column -p nexdb-lsm --release --lib loom
         env:
           RUSTFLAGS: --cfg loom
           CARGO_TARGET_DIR: target/loom

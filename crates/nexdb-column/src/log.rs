@@ -52,107 +52,155 @@ fn count_bits(words: &[AtomicU64], n: usize) -> u64 {
     count
 }
 
-/// Words per [`RowSet`] page (64 rows each): 1 024 rows in production, 64 in this crate's
-/// tests and loom models, so test histories span several pages.
-const ROW_PAGE_WORDS: usize = if cfg!(any(test, loom)) { 1 } else { 16 };
-const ROW_PAGE_ROWS: u64 = ROW_PAGE_WORDS as u64 * 64;
-/// Page slots per [`RowSet`] leaf: 1 024 pages (1 Mi rows) in production, 2 in tests and loom
-/// models, so test histories span several leaves and grow the top array.
-const LEAF_PAGES: u64 = if cfg!(any(test, loom)) { 2 } else { 1_024 };
+/// Words per [`RowSet`] page (64 rows each): 256 rows in production, 64 in this crate's tests
+/// and loom models, so test histories span several pages.
+const ROW_PAGE_WORDS: usize = if cfg!(any(test, loom)) { 1 } else { 4 };
+const ROW_PAGE_BITS: u32 = (ROW_PAGE_WORDS * 64).trailing_zeros();
+/// Child slots per inner [`RowSet`] node: 16 in production, 2 in tests and loom models, so
+/// test histories span several nodes and grow the tree.
+const NODE_SLOTS: usize = if cfg!(any(test, loom)) { 2 } else { 16 };
+const NODE_BITS: u32 = NODE_SLOTS.trailing_zeros();
 
-/// One page of a [`RowSet`]: a bit per row of `ROW_PAGE_ROWS` consecutive sequences.
-type RowPage = Arc<[AtomicU64]>;
-/// One leaf of a [`RowSet`]: `LEAF_PAGES` set-once page slots.
-type RowLeaf = Arc<[SetOnce<RowPage>]>;
-
-/// The rows with an entry in one generation: a bit per row sequence, in a two-level radix of
-/// set-once slots that are never reallocated: a top array of leaves, each leaf
-/// `LEAF_PAGES` page slots, each page `ROW_PAGE_ROWS` bits. Lookups and inserts are O(1); the
-/// writer replaces the top array (a copy of its leaf pointers, doubled) only when a row lies
-/// beyond it, so the copies are amortized O(1) per leaf (review of the bisect fix, 2026-11-03:
-/// the first version rebuilt a sorted page directory per new page). Sizes follow the largest
-/// sequence, which is dense (`allocate_sequence`): 16 B per Mi rows of top array.
-///
-/// Publication (as for chunk slots): the single writer sets a row's leaf and page slots and its
-/// bit (Relaxed) before it publishes a root covering the row's first entry, so the bit of every
-/// row with an entry below a root's `len` is visible to a reader of that root. A reader may
-/// also see bits, pages and leaves set after its root (nothing is ever cleared), so a set bit
-/// means "may have an entry" and the reader then searches its own root's tail and runs, which
-/// are exact. A clear bit, or an unset page or leaf, or a leaf beyond the root's top array,
-/// means no entry below `len`.
-#[derive(Clone, Default)]
-pub(crate) struct RowSet {
-    top: Arc<[SetOnce<RowLeaf>]>,
-    /// Pages and leaves allocated (writer statistics: tests, heap accounting).
-    pages: usize,
-    leaves: usize,
+/// A node of a [`RowSet`]: an inner node of set-once child slots, or a page of bits.
+#[derive(Clone)]
+enum RowNode {
+    Inner(Arc<[SetOnce<RowNode>; NODE_SLOTS]>),
+    Page(Arc<[AtomicU64; ROW_PAGE_WORDS]>),
 }
 
-/// Leaf index and page slot of `row`'s page, and the row's bit in the page.
-fn row_place(row: u64) -> (u64, usize, usize) {
-    let page = row / ROW_PAGE_ROWS;
-    // Both below their (small) moduli.
+impl RowNode {
+    fn inner() -> Arc<[SetOnce<RowNode>; NODE_SLOTS]> {
+        Arc::new(std::array::from_fn(|_| SetOnce::new()))
+    }
+}
+
+/// Bytes of one inner node and one page (slots plus the `Arc` counts).
+pub(crate) const INNER_BYTES: usize = NODE_SLOTS * std::mem::size_of::<SetOnce<RowNode>>() + 16;
+pub(crate) const PAGE_BYTES: usize = ROW_PAGE_WORDS * 8 + 16;
+
+/// The rows with an entry in one generation: a bit per row sequence, in a radix tree of
+/// set-once slots that are never reallocated: inner nodes of `NODE_SLOTS` child slots over
+/// pages of `ROW_PAGE_ROWS` bits, `height` inner levels. Lookups and inserts walk `height`
+/// levels (at most 7 for 2³² rows in production, O(log₁₆ of the largest sequence)). The tree
+/// grows at the top: when a row lies beyond it, the writer adds a root whose slot 0 is the old
+/// root (one node, nothing copied). Memory follows the rows touched, not the largest sequence
+/// (review of 13b items 2–3, 2026-11-03: the two-level radix allocated a 24 KiB leaf per
+/// touched Mi rows, so an LSM memtable of sparse updates froze after ~700 updates): a page
+/// (48 B) and at most one inner node per level (400 B) per touched row, shared by the rows of
+/// a dense range (about 50 B per 256 dense rows).
+///
+/// Publication (as for chunk slots): the single writer sets every slot on a row's path and its
+/// bit (Relaxed) before it publishes a root covering the row's first entry, so the bit of every
+/// row with an entry below a root's `len` is visible to a reader of that root. A reader may
+/// also see bits, pages and nodes set after its root (nothing is ever cleared), so a set bit
+/// means "may have an entry" and the reader then searches its own root's tail and runs, which
+/// are exact. A clear bit, an unset slot, or a row beyond the tree of the root's row set (the
+/// tree it was cloned with; later roots are new nodes it does not see) means no entry below
+/// `len`.
+#[derive(Clone, Default)]
+pub(crate) struct RowSet {
+    root: Option<RowNode>,
+    /// Inner levels above the pages (0 while `root` is `None`).
+    height: u32,
+    /// Pages and inner nodes allocated (writer statistics: tests, heap accounting).
+    pages: usize,
+    inner: usize,
+}
+
+/// Whether `row` lies in a tree of `height` inner levels.
+fn row_fits(row: u64, height: u32) -> bool {
+    let bits = ROW_PAGE_BITS + NODE_BITS * height;
+    bits >= 64 || row >> bits == 0
+}
+
+/// The child slot of `row` in an inner node of level `level` (1: just above the pages).
+fn row_digit(row: u64, level: u32) -> usize {
+    // Below `NODE_SLOTS`.
     #[allow(clippy::cast_possible_truncation)]
-    let (slot, b) = ((page % LEAF_PAGES) as usize, (row % ROW_PAGE_ROWS) as usize);
-    (page / LEAF_PAGES, slot, b)
+    let digit = ((row >> (ROW_PAGE_BITS + NODE_BITS * (level - 1))) as usize) & (NODE_SLOTS - 1);
+    digit
+}
+
+/// The bit of `row` in its page.
+fn row_bit(row: u64) -> usize {
+    // Below the page's row count.
+    #[allow(clippy::cast_possible_truncation)]
+    let b = (row & ((1 << ROW_PAGE_BITS) - 1)) as usize;
+    b
 }
 
 impl RowSet {
     /// Adds `row`; returns whether it was absent (writer only: exact for the writer).
     fn insert(&mut self, row: u64) -> bool {
-        let (leaf, slot, b) = row_place(row);
-        let leaf = usize::try_from(leaf).expect("row sequences are dense");
-        if leaf >= self.top.len() {
-            // Geometric growth: copy the leaf pointers into a top array at least twice as long.
-            let len = (leaf + 1).max(2 * self.top.len());
-            let top: Arc<[SetOnce<RowLeaf>]> = (0..len)
-                .map(|i| {
-                    let cell = SetOnce::new();
-                    if let Some(l) = self.top.get(i).and_then(SetOnce::get) {
-                        cell.set(l);
-                    }
-                    cell
-                })
-                .collect();
-            self.top = top;
+        if self.root.is_none() {
+            self.root = Some(RowNode::Inner(RowNode::inner()));
+            self.height = 1;
+            self.inner += 1;
         }
-        let leaf = self.top[leaf].get().unwrap_or_else(|| {
-            let l: RowLeaf = (0..LEAF_PAGES).map(|_| SetOnce::new()).collect();
-            self.top[leaf].set(l.clone());
-            self.leaves += 1;
-            l
-        });
-        let words = leaf[slot].get().unwrap_or_else(|| {
-            let page: RowPage = atomics(ROW_PAGE_WORDS).into();
-            leaf[slot].set(page.clone());
-            self.pages += 1;
-            page
-        });
-        let absent = !bit(&words, b);
+        while !row_fits(row, self.height) {
+            // Grow at the top: a new root over the old one; O(1), nothing copied.
+            let root = RowNode::inner();
+            root[0].set(self.root.take().expect("set above"));
+            self.root = Some(RowNode::Inner(root));
+            self.height += 1;
+            self.inner += 1;
+        }
+        let mut node = self.root.clone().expect("set above");
+        for level in (1..=self.height).rev() {
+            let RowNode::Inner(slots) = node else {
+                unreachable!("inner nodes above the pages")
+            };
+            let slot = &slots[row_digit(row, level)];
+            node = slot.get().unwrap_or_else(|| {
+                let child = if level == 1 {
+                    self.pages += 1;
+                    RowNode::Page(Arc::new(std::array::from_fn(|_| AtomicU64::new(0))))
+                } else {
+                    self.inner += 1;
+                    RowNode::Inner(RowNode::inner())
+                };
+                slot.set(child.clone());
+                child
+            });
+        }
+        let RowNode::Page(words) = node else {
+            unreachable!("pages below the inner nodes")
+        };
+        let b = row_bit(row);
+        let absent = !bit(&words[..], b);
         if absent {
-            set_bit(&words, b);
+            set_bit(&words[..], b);
         }
         absent
     }
 
-    /// Whether `row` may have an entry (see the publication rule). O(1), in any order.
+    /// Whether `row` may have an entry (see the publication rule). O(height), in any order.
     pub(crate) fn contains(&self, row: u64) -> bool {
-        let (leaf, slot, b) = row_place(row);
-        usize::try_from(leaf)
-            .ok()
-            .and_then(|l| self.top.get(l))
-            .and_then(SetOnce::get)
-            .and_then(|leaf| leaf[slot].get())
-            .is_some_and(|words| bit(&words, b))
+        let Some(mut node) = self.root.clone() else {
+            return false;
+        };
+        if !row_fits(row, self.height) {
+            return false;
+        }
+        for level in (1..=self.height).rev() {
+            let RowNode::Inner(slots) = node else {
+                unreachable!("inner nodes above the pages")
+            };
+            match slots[row_digit(row, level)].get() {
+                Some(child) => node = child,
+                None => return false,
+            }
+        }
+        match node {
+            RowNode::Page(words) => bit(&words[..], row_bit(row)),
+            RowNode::Inner(_) => unreachable!("pages below the inner nodes"),
+        }
     }
 
-    /// Heap bytes of the top array, leaves and pages (an estimate: slot sizes, no allocator
-    /// overhead).
+    /// Heap bytes of the inner nodes and pages (an estimate: slot sizes and `Arc` counts, no
+    /// allocator overhead).
     pub(crate) fn heap_bytes(&self) -> usize {
-        let slot = std::mem::size_of::<SetOnce<RowLeaf>>();
-        self.top.len() * slot
-            + self.leaves * LEAF_PAGES as usize * std::mem::size_of::<SetOnce<RowPage>>()
-            + self.pages * ROW_PAGE_WORDS * 8
+        self.inner * INNER_BYTES + self.pages * PAGE_BYTES
     }
 
     /// Number of pages allocated (tests).
@@ -161,10 +209,16 @@ impl RowSet {
         self.pages
     }
 
-    /// Length of the top array (tests).
+    /// Number of inner nodes allocated (tests).
     #[cfg(test)]
-    pub(crate) fn top_len(&self) -> usize {
-        self.top.len()
+    pub(crate) fn inner_nodes(&self) -> usize {
+        self.inner
+    }
+
+    /// Inner levels of the tree (tests).
+    #[cfg(test)]
+    pub(crate) fn height(&self) -> u32 {
+        self.height
     }
 }
 

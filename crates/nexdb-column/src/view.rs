@@ -892,6 +892,48 @@ pub(crate) mod tests {
         assert!(h >= floor && h <= 4 * floor, "{h} vs {floor}");
     }
 
+    /// Review of 13b items 2–3 (2026-11-03): an LSM memtable over an empty segment gets sparse
+    /// updates of old rows. The row set's heap follows the distinct rows touched, not the
+    /// largest sequence: at most a page and one inner node per level per touched row, so ten
+    /// times the rows cost about ten times the bytes, and a hundredfold wider spread adds only
+    /// levels; dense rows share their pages and nodes.
+    #[test]
+    fn row_set_heap_follows_rows_touched() {
+        use crate::log::{INNER_BYTES, PAGE_BYTES, RowSet};
+        let set_of = |rows: &mut dyn Iterator<Item = u64>| {
+            let seg = segment_at(0, Vec::new(), 4);
+            let mut w = DeltaWriter::new(seg, 0, 64, 64);
+            for r in rows {
+                w.append(id(r), ts(6), None);
+            }
+            w.root()
+        };
+        let bytes = |rows: &RowSet| rows.heap_bytes();
+        // Per touched row: one page plus one inner node per level.
+        let per_row = |rows: &RowSet| PAGE_BYTES + INNER_BYTES * rows.height() as usize;
+        for stride in [1_000_003u64, 100_000_007] {
+            let small = set_of(&mut (0..1_000).map(|r| r * stride));
+            let large = set_of(&mut (0..10_000).map(|r| r * stride));
+            assert_eq!(small.rows.pages(), 1_000);
+            assert_eq!(large.rows.pages(), 10_000);
+            assert!(bytes(&small.rows) <= 1_000 * per_row(&small.rows));
+            assert!(bytes(&large.rows) <= 10_000 * per_row(&large.rows));
+            // Linear in the rows touched (the shared upper levels only make it cheaper).
+            assert!(bytes(&large.rows) <= 11 * bytes(&small.rows));
+            // The whole root: the row set does not dominate the entries by more than its path.
+            let h = large.heap_bytes();
+            assert!(h <= 10_000 * (100 + per_row(&large.rows)), "{h}");
+        }
+        // Dense rows: a page per 64 rows and about one inner node per page (2 slots in tests).
+        let dense = set_of(&mut (0..64_000));
+        assert_eq!(dense.rows.pages(), 1_000);
+        assert!(
+            bytes(&dense.rows) <= 1_000 * PAGE_BYTES + 1_100 * INNER_BYTES,
+            "{}",
+            bytes(&dense.rows)
+        );
+    }
+
     /// Row `r` spread over many `RowSet` pages (64 rows each in tests); ascending in `r`.
     fn spread(r: u64) -> u64 {
         r * r * 13 + r
@@ -955,8 +997,8 @@ pub(crate) mod tests {
 
     /// Review of the bisect fix (2026-11-03): a fetch answers ids in any order like the
     /// ascending fetch (the old row-set cursor assumed ascending ids and could return stale
-    /// segment values otherwise), and the row set grows its top array geometrically over many
-    /// leaves (2 pages of 64 rows per leaf in tests) with one page per touched 64 rows.
+    /// segment values otherwise), and the row set grows its tree at the top (2 slots per inner
+    /// node and pages of 64 rows in tests) with one page per touched 64 rows.
     #[test]
     fn fetch_in_any_order_and_row_set_growth() {
         let base: Vec<Vec<Value>> = (0..200)
@@ -971,7 +1013,7 @@ pub(crate) mod tests {
         let mut w = DeltaWriter::new(seg, 0, 4, 3);
         let mut d = DeltaStore::for_segment(&w.root().segment);
         let mut t = 6;
-        // Leaves 0, 1, 1, 3, ...: the top array grows 1 → 2 → 4.
+        // Pages 0, 2, 3, 6, ...: the tree grows from 1 to 2 (row 130) and 3 (row 398) levels.
         for r in [0u64, 130, 200, 398, 64, 2, 396] {
             w.append(id(r), ts(t), Some(&image(r)));
             d.apply(id(r), ts(t), Some(&image(r)));
@@ -980,7 +1022,9 @@ pub(crate) mod tests {
         let root = w.root();
         // Rows 0..=398 span 7 pages, rows 0, 2, 64, 130, 200, 396, 398 touch pages 0, 1, 2, 3, 6.
         assert_eq!(root.rows.pages(), 5);
-        assert_eq!(root.rows.top_len(), 4, "grown to the leaf of page 6");
+        assert_eq!(root.rows.height(), 3, "grown to the page of row 398");
+        // Roots of heights 1, 2, 3; the level-1 node of pages 2–3; the path to page 6.
+        assert_eq!(root.rows.inner_nodes(), 6);
         for r in 0..450 {
             assert_eq!(
                 root.rows.contains(r),
@@ -1201,12 +1245,12 @@ mod loom_tests {
     }
 
     /// `RowSet` publication (bisect fix, 2026-11-03; model strengthened by its review): the
-    /// writer appends row 1, publishes root R, then appends rows 2 (row 1's page) and 70 (a new
-    /// page and, under loom, a new leaf that grows the top array) after the publication. A
+    /// writer appends row 1, publishes root R, then appends rows 2 (row 1's page) and 130 (a new
+    /// page and, under loom, a new root that grows the tree by a level) after the publication. A
     /// reader takes a root from the mutex while the writer may still be appending and fetches
-    /// rows 1, 2 and 70 (out of order too): the empty root answers the three segment values;
-    /// R answers the new value of row 1 and the segment values of rows 2 and 70, even when it
-    /// sees the bits, page and leaf the writer set after it. Checked by hand: fails when
+    /// rows 1, 2 and 130 (out of order too): the empty root answers the three segment values;
+    /// R answers the new value of row 1 and the segment values of rows 2 and 130, even when it
+    /// sees the bits, pages and nodes the writer set after it. Checked by hand: fails when
     /// `RowSet::insert` skips `set_bit`, and when `fetch` treats a set bit as an entry
     /// (`contains` true → no tail/run search → value taken as absent).
     #[test]
@@ -1219,7 +1263,7 @@ mod loom_tests {
             let base = vec![
                 (id(1), vec![Value::Int64(-1)]),
                 (id(2), vec![Value::Int64(-2)]),
-                (id(70), vec![Value::Int64(-70)]),
+                (id(130), vec![Value::Int64(-130)]),
             ];
             let segment = Arc::new(Segment::build(Timestamp::new(1), &types, 4, base));
             let mut writer = DeltaWriter::new(segment, 0, 1, 1);
@@ -1230,11 +1274,11 @@ mod loom_tests {
                 *published.lock().unwrap() = writer.root();
                 // Appends after the publication, which no published root covers.
                 writer.append(id(2), Timestamp::new(3), Some(&[Value::Int64(2)]));
-                writer.append(id(70), Timestamp::new(3), Some(&[Value::Int64(70)]));
+                writer.append(id(130), Timestamp::new(3), Some(&[Value::Int64(130)]));
             });
             let root = cell.lock().unwrap().clone();
             let first = if root.version_count() == 0 { -1 } else { 1 };
-            for order in [[1u64, 2, 70], [70, 1, 2]] {
+            for order in [[1u64, 2, 130], [130, 1, 2]] {
                 let ids: Vec<RowId> = order.into_iter().map(id).collect();
                 let batch = root
                     .fetch(Timestamp::new(3), &ids, &[0])

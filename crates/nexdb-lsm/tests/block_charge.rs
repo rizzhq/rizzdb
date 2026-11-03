@@ -1,6 +1,8 @@
-//! The block cache's charge (twice the encoded length) estimates the decoded size of a block
-//! within ±50 % (Phase 13b spec, "Block cache"), measured with a counting allocator, for
-//! row-tree blocks of typical rows and key-tree blocks of text and integer keys.
+//! The block cache's charge (the decoded heap bytes computed at decode) matches the decoded size
+//! of a block within ±50 % (Phase 13b spec, "Block cache"), measured with a counting allocator,
+//! for row-tree blocks of typical, wide all-NULL, bool and short-text rows and key-tree blocks of
+//! text and integer keys (review of 13b items 2–3: twice the encoded length was ~4× low for the
+//! wide, bool and short-text rows).
 
 // Helpers outside #[test] functions are not covered by allow-unwrap-in-tests.
 #![allow(clippy::unwrap_used)]
@@ -55,6 +57,8 @@ fn measure(tree: Tree, entries: &[(Vec<u8>, Option<Vec<u8>>)]) -> Vec<(i64, u64)
 
 fn check(name: &str, samples: &[(i64, u64)]) {
     assert!(samples.len() >= 3, "{name}: {} blocks", samples.len());
+    let (live, c) = samples[0];
+    println!("{name}: decoded/charge {:.2}", live as f64 / c as f64);
     for (live, c) in samples {
         let ratio = *live as f64 / *c as f64;
         assert!(
@@ -79,6 +83,33 @@ fn charge_estimates_the_decoded_size() {
         })
         .collect();
     check("rows", &measure(Tree::Rows, &rows));
+    let row_tree = |f: &dyn Fn(u64) -> Vec<Value>| -> Vec<_> {
+        (0..2_000u64)
+            .map(|n| (row_key(n).to_vec(), Some(encode_row_value(&Row::new(f(n))))))
+            .collect()
+    };
+    check(
+        "wide all-NULL rows",
+        &measure(Tree::Rows, &row_tree(&|_| vec![Value::Null; 64])),
+    );
+    check(
+        "bool rows",
+        &measure(
+            Tree::Rows,
+            &row_tree(&|n| (0..8).map(|c| Value::Bool((n >> c) & 1 == 1)).collect()),
+        ),
+    );
+    check(
+        "short-text rows",
+        &measure(
+            Tree::Rows,
+            &row_tree(&|n| {
+                (0..6)
+                    .map(|c| Value::text(&format!("{}", (n + c) % 10)))
+                    .collect()
+            }),
+        ),
+    );
     let ints: Vec<_> = (0..2_000i64)
         .map(|n| {
             (
