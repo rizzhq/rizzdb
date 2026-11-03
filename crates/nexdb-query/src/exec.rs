@@ -189,10 +189,7 @@ pub fn run(reader: &impl Reader, plan: &Plan) -> Result<ResultSet> {
     if let Some(n) = q.limit {
         out.truncate(n);
     }
-    Ok(ResultSet {
-        columns: q.output.clone(),
-        rows: out,
-    })
+    Ok(ResultSet::from_rows(q.output.clone(), out))
 }
 
 /// Plans and runs a query; automatic selection falls back to the row store on `NotCovered`.
@@ -222,7 +219,8 @@ pub fn execute_traced(reader: &impl Reader, query: &Query) -> Result<(ResultSet,
     }
 }
 
-/// Plans and runs a query.
+/// Plans and runs a query. Invariant 1: every access path returns the same logical result
+/// (`ResultSet` equality, ADR 0021: batch boundaries and text's physical form do not count).
 pub fn execute(reader: &impl Reader, query: &Query) -> Result<ResultSet> {
     execute_traced(reader, query).map(|(r, _)| r)
 }

@@ -9,7 +9,7 @@ pub mod range;
 pub mod schema;
 pub mod value;
 
-pub use batch::{Batch, Column, ColumnVec, Dict, ValueRange};
+pub use batch::{Batch, Column, ColumnVec, Dict, ResultBatch, ValueRange};
 pub use chunk::RowChunk;
 pub use error::{ConflictTarget, Error, Result};
 pub use ids::{

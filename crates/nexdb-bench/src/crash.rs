@@ -93,17 +93,16 @@ fn check_representations(engine: &Engine, expected: &Contents) {
         .force_access_path(AccessPath::Column);
     let aggregates: BTreeMap<Arc<str>, (i64, Option<i64>)> = execute(&tx, &q)
         .expect("column aggregate")
-        .rows
-        .into_iter()
+        .rows()
         .map(|r| {
-            let (Value::Text(c), Value::Int64(n)) = (&r[0], &r[1]) else {
+            let (Value::Text(c), Value::Int64(n)) = (r.get(0), r.get(1)) else {
                 panic!("shape")
             };
-            let sum = match r[2] {
+            let sum = match r.get(2) {
                 Value::Int64(s) => Some(s),
                 _ => None,
             };
-            (c.clone(), (*n, sum))
+            (c, (n, sum))
         })
         .collect();
     let expected_aggregates: BTreeMap<Arc<str>, (i64, Option<i64>)> = per_category

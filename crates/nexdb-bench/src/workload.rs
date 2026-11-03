@@ -256,20 +256,19 @@ fn observe(
                 counters,
             );
             let groups = result
-                .rows
-                .into_iter()
+                .rows()
                 .map(|r| {
-                    let Value::Text(c) = &r[0] else {
+                    let Value::Text(c) = r.get(0) else {
                         panic!("category")
                     };
-                    let Value::Int64(n) = r[1] else {
+                    let Value::Int64(n) = r.get(1) else {
                         panic!("count")
                     };
-                    let sum = match r[2] {
+                    let sum = match r.get(2) {
                         Value::Int64(s) => Some(s),
                         _ => None,
                     };
-                    (c.clone(), n, sum)
+                    (c, n, sum)
                 })
                 .collect();
             Observation::Aggregate { ts, groups }
@@ -283,7 +282,7 @@ fn observe(
                 cfg.cross_check,
                 counters,
             );
-            let Value::Int64(count) = result.rows[0][0] else {
+            let Some(Value::Int64(count)) = result.rows().next().map(|r| r.get(0)) else {
                 panic!("count")
             };
             Observation::Facet {

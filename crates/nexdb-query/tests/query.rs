@@ -183,7 +183,7 @@ fn only_top_level_usable_conjuncts_narrow() {
     assert!(explain(&tx, &q).unwrap().to_string().contains("ColumnScan"));
     let mut row = q.clone();
     row.force = Some(AccessPath::Row);
-    assert!(execute(&tx, &row).unwrap().rows.is_empty());
+    assert!(execute(&tx, &row).unwrap().is_empty());
     check_all_paths(&tx, &q);
 }
 
@@ -225,7 +225,7 @@ fn forced_paths_fail_instead_of_falling_back() {
     let (result, trace) = execute_traced(&tx, &q).unwrap();
     assert!(trace.fallback);
     assert_eq!(trace.path, AccessPath::Row);
-    assert_eq!(result.rows, vec![vec![Value::Int64(4)]]);
+    assert_eq!(result.to_rows(), vec![vec![Value::Int64(4)]]);
     drop(tx);
     catch_up(&e);
     let (_, trace) = execute_traced(&e.begin(), &q).unwrap();
@@ -349,9 +349,8 @@ fn bool_text_and_compound_null_kernels() {
         check_all_paths(&tx, &q);
         execute(&tx, &q.select(["id"]))
             .unwrap()
-            .rows
-            .into_iter()
-            .map(|r| r[0].clone())
+            .rows()
+            .map(|r| r.get(0))
             .collect()
     };
     let int = Value::Int64;
