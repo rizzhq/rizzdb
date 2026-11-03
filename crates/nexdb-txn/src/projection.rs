@@ -403,7 +403,10 @@ impl EngineInner {
         let started = std::time::Instant::now();
         let def = &shared.def;
         let authority = self.authority(def.table).expect("projected table exists");
-        let mut rows: Vec<(RowId, Vec<Value>)> = Vec::new();
+        // Phase 14 item 1: rows stream into the builder chunk by chunk (no row set in memory:
+        // the transient heap is one chunk, one projected row and the builder's open block).
+        let mut builder = Segment::builder(ts, &shared.types, self.config.block_rows);
+        let mut projected: Vec<Value> = Vec::with_capacity(def.columns.len());
         let mut after = None;
         loop {
             if cancellable {
@@ -414,24 +417,19 @@ impl EngineInner {
                 }
             }
             let chunk = authority.scan_chunk(ts, after, self.work_batch())?;
-            rows.extend(
-                chunk
-                    .rows
-                    .into_iter()
-                    .map(|(id, _, row)| (id, project(&def.columns, &row))),
-            );
+            for (id, _, row) in &chunk.rows {
+                projected.clear();
+                projected.extend(def.columns.iter().map(|c| row.values()[c.index()].clone()));
+                builder.push(*id, &projected);
+            }
+            drop(chunk.rows);
             match chunk.resume_after {
                 Some(id) => after = Some(id),
                 None => break,
             }
         }
-        let n = rows.len();
-        let segment = std::sync::Arc::new(Segment::build(
-            ts,
-            &shared.types,
-            self.config.block_rows,
-            rows,
-        ));
+        let n = builder.len();
+        let segment = std::sync::Arc::new(builder.finish());
         let stats = &self.projection_stats;
         stats.builds.fetch_add(1, Relaxed);
         stats.rows_built.fetch_add(n, Relaxed);

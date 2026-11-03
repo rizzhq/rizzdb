@@ -347,6 +347,24 @@ impl DeltaRoot {
         DeltaCursor::new(self.clone(), after)
     }
 
+    /// The rows visible at `ts` (segment rows without a newer delta version in `(t0, ts]`, plus
+    /// each changed row's newest such version unless a tombstone), in ascending `RowId` order,
+    /// read in chunks (Phase 14: the source of a checkpoint's segment file). A [`DeltaCursor`]
+    /// (k-way merge of the runs and one sorted copy of the tail, at most `tail_bound` entries)
+    /// beside a segment position: no per-chunk work in the delta's size and no vector of every
+    /// changed row. Concatenated chunks equal [`DeltaRoot::merge_scan`] of every column at `ts`
+    /// without filter or overlay. `ts` must be covered (at or above the root's lower bound).
+    pub fn merge_cursor(&self, ts: Timestamp) -> MergeCursor {
+        MergeCursor {
+            root: self.clone(),
+            delta: self.cursor(None).peekable(),
+            at: ts.get(),
+            change: None,
+            delta_done: false,
+            pos: 0,
+        }
+    }
+
     /// Heap bytes of this root's structures (Phase 13b: counted against the write buffer): the
     /// chunks, the overflow arenas and their values, the runs, the tail, the row set and the
     /// shadow prefix. An estimate from slot sizes and lengths, O(1) in the entries; the writer's
@@ -463,6 +481,79 @@ impl std::fmt::Debug for DeltaCursor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DeltaCursor")
             .field("root", &self.root)
+            .field("pos", &self.pos)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The visible rows of a root at one snapshot in `RowId` order, chunk by chunk (see
+/// [`DeltaRoot::merge_cursor`]). Owns its root (a clone).
+pub struct MergeCursor {
+    root: DeltaRoot,
+    delta: std::iter::Peekable<DeltaCursor>,
+    at: u64,
+    /// The next changed row and its newest version at `at` (`None`: a tombstone).
+    change: Option<(u64, Option<u32>)>,
+    delta_done: bool,
+    /// The next segment position.
+    pos: usize,
+}
+
+impl MergeCursor {
+    /// The next changed row (ascending) with its newest entry at or below `at`.
+    fn next_change(&mut self) -> Option<(u64, Option<u32>)> {
+        loop {
+            let (row, ts, entry) = self.delta.next()?;
+            // A row's entries come newest first: the first one at or below `at` decides.
+            if ts.get() <= self.at {
+                while self.delta.next_if(|(r, _, _)| *r == row).is_some() {}
+                return Some((row, entry));
+            }
+        }
+    }
+
+    /// Up to `max` next rows with every column's value; empty once the cursor is done (and
+    /// only then, for `max ≥ 1`).
+    pub fn next_chunk(&mut self, max: usize) -> Vec<(RowId, Vec<Value>)> {
+        let mut out = Vec::with_capacity(max.min(4_096));
+        while out.len() < max {
+            if self.change.is_none() && !self.delta_done {
+                self.change = self.next_change();
+                self.delta_done = self.change.is_none();
+            }
+            let segment = &self.root.segment;
+            let seg_next = (self.pos < segment.len()).then(|| segment.row_id(self.pos));
+            match (seg_next, self.change) {
+                (None, None) => break,
+                (Some(id), None) => {
+                    out.push((id, segment.row(self.pos)));
+                    self.pos += 1;
+                }
+                (Some(id), Some((row, _))) if id.sequence < row => {
+                    out.push((id, segment.row(self.pos)));
+                    self.pos += 1;
+                }
+                (seg_next, Some((row, entry))) => {
+                    // The changed row hides its segment version (segments hold partition 0).
+                    if seg_next.is_some_and(|id| id.sequence == row) {
+                        self.pos += 1;
+                    }
+                    self.change = None;
+                    if let Some(e) = entry {
+                        out.push((RowId::new(PartitionId::ZERO, row), self.root.values(e)));
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+impl std::fmt::Debug for MergeCursor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MergeCursor")
+            .field("root", &self.root)
+            .field("at", &self.at)
             .field("pos", &self.pos)
             .finish_non_exhaustive()
     }

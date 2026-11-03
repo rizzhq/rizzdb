@@ -1,15 +1,20 @@
-//! Immutable column segments (Phase 4 spec, "Segments").
+//! Immutable column segments (Phase 4 spec, "Segments"; Phase 14 spec, "In-memory row ids" and
+//! "Builds").
 //!
 //! A segment holds the projected columns of every row visible at `T0`, in `RowId` order, split
-//! into blocks of [`BLOCK_ROWS`] rows. `Int64` uses frame-of-reference bit-packing per block,
-//! `Text` a sorted dictionary with bit-packed codes, the other types are plain. Each block has a
-//! zone map per column.
+//! into blocks of `block_rows` rows (default [`BLOCK_ROWS`]). Each block stores its row ids as a
+//! base sequence plus frame-of-reference packed offsets (partition 0 only, RFC section 7), and
+//! per column a validity vector and the data: `Int64` frame-of-reference bit-packed, `Text`
+//! bit-packed codes into the column's sorted dictionary, the other types plain. Each block has a
+//! zone map per column. Segments are built by streaming rows in `RowId` order into a
+//! [`SegmentBuilder`], so a build never holds its rows in a second representation.
 
+use std::collections::HashMap;
 use std::ops::Bound;
 use std::sync::Arc;
 
 use nexdb_core::{
-    Column, ColumnVec, DataType, Dict, F64, Json, RowId, Timestamp, Value, ValueRange,
+    Column, ColumnVec, DataType, Dict, F64, Json, PartitionId, RowId, Timestamp, Value, ValueRange,
 };
 
 /// Default rows per block.
@@ -62,17 +67,33 @@ impl Packed {
             v
         }
     }
+
+    /// The first position whose value is not below `v` (the values must be ascending).
+    fn lower_bound(&self, v: u64) -> usize {
+        let (mut lo, mut hi) = (0, self.len);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.get(mid) < v {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
+    fn heap_bytes(&self) -> usize {
+        8 * self.words.capacity()
+    }
 }
 
+/// One column of one block.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Encoded {
-    /// Per block: minimum and offsets from it.
-    Int64(Vec<(i64, Packed)>),
-    /// Sorted dictionary and per-block codes.
-    Text {
-        dict: Arc<[Arc<str>]>,
-        codes: Vec<Packed>,
-    },
+enum BlockData {
+    /// Minimum and offsets from it.
+    Int64(i64, Packed),
+    /// Codes into the column's sorted dictionary.
+    Text(Packed),
     Float64(Vec<F64>),
     Bool(Vec<bool>),
     Json(Vec<Json>),
@@ -90,9 +111,24 @@ pub struct ZoneMap {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct EncodedColumn {
-    data: Encoded,
+struct BlockColumn {
     validity: Vec<bool>,
+    data: BlockData,
+}
+
+/// One block: row ids (`base` plus packed offsets, ascending), columns and zone maps.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Block {
+    base: u64,
+    rows: Packed,
+    columns: Vec<BlockColumn>,
+    zones: Vec<ZoneMap>,
+}
+
+impl Block {
+    fn sequence(&self, j: usize) -> u64 {
+        self.base + self.rows.get(j)
+    }
 }
 
 /// An immutable segment.
@@ -101,129 +137,58 @@ pub struct Segment {
     t0: Timestamp,
     block_rows: usize,
     types: Vec<DataType>,
-    row_ids: Vec<RowId>,
-    columns: Vec<EncodedColumn>,
-    /// `zones[block][column]`.
-    zones: Vec<Vec<ZoneMap>>,
-}
-
-fn block_ranges(n: usize, rows: usize) -> impl Iterator<Item = std::ops::Range<usize>> {
-    (0..n.div_ceil(rows)).map(move |b| b * rows..((b + 1) * rows).min(n))
-}
-
-fn encode(column: &Column, data_type: DataType, block_rows: usize) -> Encoded {
-    let n = column.len();
-    match &column.data {
-        ColumnVec::Int64(v) => Encoded::Int64(
-            block_ranges(n, block_rows)
-                .map(|r| {
-                    let live = || r.clone().filter(|i| column.validity[*i]).map(|i| v[i]);
-                    let base = live().min().unwrap_or(0);
-                    let offsets: Vec<u64> = r
-                        .clone()
-                        .map(|i| {
-                            if column.validity[i] {
-                                (i128::from(v[i]) - i128::from(base)) as u64
-                            } else {
-                                0
-                            }
-                        })
-                        .collect();
-                    (base, Packed::pack(&offsets))
-                })
-                .collect(),
-        ),
-        ColumnVec::Text(v) => {
-            let mut dict: Vec<Arc<str>> = v
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| column.validity[*i])
-                .map(|(_, s)| s.clone())
-                .collect();
-            dict.sort();
-            dict.dedup();
-            assert!(
-                u32::try_from(dict.len()).is_ok(),
-                "dictionary codes fit in u32"
-            );
-            let code = |s: &Arc<str>| dict.binary_search(s).map_or(0, |c| c as u64);
-            let codes = block_ranges(n, block_rows)
-                .map(|r| {
-                    Packed::pack(
-                        &r.map(|i| if column.validity[i] { code(&v[i]) } else { 0 })
-                            .collect::<Vec<_>>(),
-                    )
-                })
-                .collect();
-            Encoded::Text {
-                dict: dict.into(),
-                codes,
-            }
-        }
-        ColumnVec::Float64(v) => Encoded::Float64(v.clone()),
-        ColumnVec::Bool(v) => Encoded::Bool(v.clone()),
-        ColumnVec::Json(v) => {
-            debug_assert_eq!(data_type, DataType::Json);
-            Encoded::Json(v.clone())
-        }
-        ColumnVec::Dict(_) => unreachable!("Segment::build pushes text as ColumnVec::Text"),
-    }
+    len: usize,
+    /// Per column: the sorted dictionary of a `Text` column.
+    dicts: Vec<Option<Arc<[Arc<str>]>>>,
+    blocks: Vec<Block>,
 }
 
 impl Segment {
-    /// Builds a segment from rows (values in projection column order), sorting them by `RowId`.
+    /// Builds a segment from rows (values in projection column order), sorting them by `RowId`
+    /// (tests and oracles; engine builds stream into [`Segment::builder`]).
     ///
     /// # Panics
     ///
-    /// Panics if a value does not match its column type.
+    /// Panics if a value does not match its column type, a row id repeats or is not in
+    /// partition 0.
     pub fn build(
         t0: Timestamp,
         types: &[DataType],
         block_rows: usize,
         mut rows: Vec<(RowId, Vec<Value>)>,
     ) -> Self {
-        assert!(block_rows > 0, "blocks hold at least one row");
         rows.sort_by_key(|(id, _)| *id);
-        let mut columns: Vec<Column> = types.iter().map(|t| Column::empty(*t)).collect();
-        for (_, values) in &rows {
-            for (c, v) in columns.iter_mut().zip(values) {
-                c.push(v);
-            }
+        let mut builder = Self::builder(t0, types, block_rows);
+        for (id, values) in &rows {
+            builder.push(*id, values);
         }
-        let zones = block_ranges(rows.len(), block_rows)
-            .map(|r| {
-                columns
-                    .iter()
-                    .map(|c| {
-                        let live: Vec<Value> = r
-                            .clone()
-                            .filter(|i| c.validity[*i])
-                            .map(|i| c.get(i))
-                            .collect();
-                        ZoneMap {
-                            min: live.iter().min().cloned(),
-                            max: live.iter().max().cloned(),
-                            null_count: r.len() - live.len(),
-                        }
-                    })
-                    .collect()
-            })
-            .collect();
-        let encoded = columns
-            .iter()
-            .zip(types)
-            .map(|(c, t)| EncodedColumn {
-                data: encode(c, *t, block_rows),
-                validity: c.validity.clone(),
-            })
-            .collect();
-        Self {
+        builder.finish()
+    }
+
+    /// A streaming builder: rows must arrive in strictly ascending `RowId` order (partition 0),
+    /// in any chunking. Memory is the final segment plus one block of typed values plus a
+    /// `Text` column's interning map (its distinct values, which the dictionary holds anyway).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `block_rows` is 0.
+    pub fn builder(t0: Timestamp, types: &[DataType], block_rows: usize) -> SegmentBuilder {
+        assert!(block_rows > 0, "blocks hold at least one row");
+        SegmentBuilder {
             t0,
             block_rows,
             types: types.to_vec(),
-            row_ids: rows.into_iter().map(|(id, _)| id).collect(),
-            columns: encoded,
-            zones,
+            len: 0,
+            last: None,
+            blocks: Vec::new(),
+            pending_rows: Vec::with_capacity(block_rows),
+            pending: types
+                .iter()
+                .map(|t| PendingColumn::new(*t, block_rows))
+                .collect(),
+            interned: types.iter().map(|_| HashMap::new()).collect(),
+            scratch: Vec::with_capacity(block_rows),
+            null_json: Json::parse("null").expect("valid JSON"),
         }
     }
 
@@ -234,17 +199,22 @@ impl Segment {
 
     /// Number of rows.
     pub fn len(&self) -> usize {
-        self.row_ids.len()
+        self.len
     }
 
     /// Whether the segment has no rows.
     pub fn is_empty(&self) -> bool {
-        self.row_ids.is_empty()
+        self.len == 0
     }
 
     /// Number of blocks.
     pub fn block_count(&self) -> usize {
-        self.zones.len()
+        self.blocks.len()
+    }
+
+    /// Rows per block (the last block may be shorter).
+    pub fn block_rows(&self) -> usize {
+        self.block_rows
     }
 
     /// Row positions of block `b`.
@@ -254,30 +224,41 @@ impl Segment {
 
     /// Zone map of column `c` in block `b`.
     pub fn zone(&self, b: usize, c: usize) -> &ZoneMap {
-        &self.zones[b][c]
+        &self.blocks[b].zones[c]
+    }
+
+    /// `(block, offset)` of position `i`.
+    fn at(&self, i: usize) -> (&Block, usize) {
+        (&self.blocks[i / self.block_rows], i % self.block_rows)
     }
 
     /// `RowId` at position `i`.
     pub fn row_id(&self, i: usize) -> RowId {
-        self.row_ids[i]
+        assert!(i < self.len, "position {i} of {} rows", self.len);
+        let (block, j) = self.at(i);
+        RowId::new(PartitionId::ZERO, block.sequence(j))
     }
 
     /// Value of column `c` at position `i`.
     pub fn value(&self, c: usize, i: usize) -> Value {
-        let col = &self.columns[c];
-        if !col.validity[i] {
+        let (block, j) = self.at(i);
+        let col = &block.columns[c];
+        if !col.validity[j] {
             return Value::Null;
         }
-        let (b, j) = (i / self.block_rows, i % self.block_rows);
         match &col.data {
-            Encoded::Int64(blocks) => {
-                let (base, packed) = &blocks[b];
+            BlockData::Int64(base, packed) => {
                 Value::Int64((i128::from(*base) + i128::from(packed.get(j))) as i64)
             }
-            Encoded::Text { dict, codes } => Value::Text(dict[codes[b].get(j) as usize].clone()),
-            Encoded::Float64(v) => Value::Float64(v[i]),
-            Encoded::Bool(v) => Value::Bool(v[i]),
-            Encoded::Json(v) => Value::Json(v[i].clone()),
+            BlockData::Text(codes) => {
+                let dict = self.dicts[c]
+                    .as_ref()
+                    .expect("a text column has a dictionary");
+                Value::Text(dict[codes.get(j) as usize].clone())
+            }
+            BlockData::Float64(v) => Value::Float64(v[j]),
+            BlockData::Bool(v) => Value::Bool(v[j]),
+            BlockData::Json(v) => Value::Json(v[j].clone()),
         }
     }
 
@@ -291,59 +272,139 @@ impl Segment {
         &self.types
     }
 
-    /// Position of a row, if the segment holds it.
+    /// Position of a row, if the segment holds it: a binary search over the block bases, then
+    /// one within the block's (ascending) packed offsets.
     pub fn position(&self, id: RowId) -> Option<usize> {
-        self.row_ids.binary_search(&id).ok()
+        if id.partition_id != PartitionId::ZERO {
+            return None;
+        }
+        let seq = id.sequence;
+        let b = self
+            .blocks
+            .partition_point(|blk| blk.base <= seq)
+            .checked_sub(1)?;
+        let block = &self.blocks[b];
+        let j = block.rows.lower_bound(seq - block.base);
+        (j < block.rows.len && block.sequence(j) == seq).then_some(b * self.block_rows + j)
     }
 
     /// Number of rows with a smaller `RowId` (where a row with `id` sorts in), searching
     /// forward from `from` (a lower bound of the answer) by galloping, so ascending ids cost
     /// about the log of the gap each.
     pub fn insertion_point(&self, id: RowId, from: usize) -> usize {
-        let ids = &self.row_ids;
-        let mut lo = from.min(ids.len());
+        let n = self.len;
+        if id.partition_id != PartitionId::ZERO {
+            // Every row is in partition 0 (asserted by the builder), which sorts first.
+            return if id.partition_id > PartitionId::ZERO {
+                n
+            } else {
+                0
+            };
+        }
+        let seq_at = |i: usize| {
+            let (block, j) = self.at(i);
+            block.sequence(j)
+        };
+        let target = id.sequence;
+        let mut lo = from.min(n);
         // Interpolation: row ids are mostly dense, so the sequence gap usually is the position
         // gap; one probe confirms it.
-        if let Some(start) = ids.get(lo)
-            && start.partition_id == id.partition_id
-            && start.sequence <= id.sequence
-        {
-            let guess = usize::try_from(id.sequence - start.sequence)
-                .ok()
-                .and_then(|gap| lo.checked_add(gap))
-                .filter(|g| *g < ids.len());
-            if let Some(g) = guess
-                && ids[g] == id
-            {
-                return g;
+        if lo < n {
+            let start = seq_at(lo);
+            if start <= target {
+                let guess = usize::try_from(target - start)
+                    .ok()
+                    .and_then(|gap| lo.checked_add(gap))
+                    .filter(|g| *g < n);
+                if let Some(g) = guess
+                    && seq_at(g) == target
+                {
+                    return g;
+                }
             }
         }
         let mut step = 1;
-        while lo + step <= ids.len() && ids[lo + step - 1] < id {
+        while lo + step <= n && seq_at(lo + step - 1) < target {
             lo += step;
             step *= 2;
         }
-        let hi = (lo + step).min(ids.len());
-        lo + ids[lo..hi].partition_point(|x| *x < id)
+        let (mut a, mut b) = (lo, (lo + step).min(n));
+        while a < b {
+            let mid = a + (b - a) / 2;
+            if seq_at(mid) < target {
+                a = mid + 1;
+            } else {
+                b = mid;
+            }
+        }
+        a
     }
 
     /// The sorted dictionary of column `c`, if it is a `Text` column.
     pub fn dictionary(&self, c: usize) -> Option<&Arc<[Arc<str>]>> {
-        match &self.columns[c].data {
-            Encoded::Text { dict, .. } => Some(dict),
-            _ => None,
-        }
+        self.dicts[c].as_ref()
+    }
+
+    /// Heap bytes of the encoded segment: blocks (row ids, validity, data, zone maps) and
+    /// dictionaries, from capacities; exact up to allocator overhead (an `Arc`'s two counters
+    /// are counted, a `Json` text shared with another structure is counted here too).
+    pub fn heap_bytes(&self) -> usize {
+        let arc_str = |s: &str| 16 + s.len();
+        let value = |v: &Option<Value>| match v {
+            // Text zone values share the dictionary's strings.
+            Some(Value::Json(j)) => arc_str(j.as_str()),
+            _ => 0,
+        };
+        let blocks: usize = self
+            .blocks
+            .iter()
+            .map(|b| {
+                let columns: usize = b
+                    .columns
+                    .iter()
+                    .map(|c| {
+                        c.validity.capacity()
+                            + match &c.data {
+                                BlockData::Int64(_, p) | BlockData::Text(p) => p.heap_bytes(),
+                                BlockData::Float64(v) => 8 * v.capacity(),
+                                BlockData::Bool(v) => v.capacity(),
+                                BlockData::Json(v) => {
+                                    16 * v.capacity()
+                                        + v.iter().map(|j| arc_str(j.as_str())).sum::<usize>()
+                                }
+                            }
+                    })
+                    .sum();
+                let zones: usize = b.zones.iter().map(|z| value(&z.min) + value(&z.max)).sum();
+                b.rows.heap_bytes()
+                    + columns
+                    + std::mem::size_of::<BlockColumn>() * b.columns.capacity()
+                    + std::mem::size_of::<ZoneMap>() * b.zones.capacity()
+                    + zones
+            })
+            .sum();
+        let dicts: usize = self
+            .dicts
+            .iter()
+            .flatten()
+            .map(|d| 16 + 16 * d.len() + d.iter().map(|s| arc_str(s)).sum::<usize>())
+            .sum();
+        std::mem::size_of::<Block>() * self.blocks.capacity()
+            + blocks
+            + dicts
+            + std::mem::size_of::<Option<Arc<[Arc<str>]>>>() * self.dicts.capacity()
+            + std::mem::size_of::<DataType>() * self.types.capacity()
     }
 
     /// An empty batch column for column `c`; `Text` becomes a [`Dict`] over the segment's
     /// dictionary, so [`Segment::decode`] copies codes.
     pub fn empty_column(&self, c: usize, capacity: usize) -> Column {
-        match &self.columns[c].data {
-            Encoded::Text { dict, .. } => Column {
+        match &self.dicts[c] {
+            Some(dict) => Column {
                 data: ColumnVec::Dict(Dict::new(dict.clone())),
                 validity: Vec::with_capacity(capacity),
             },
-            _ => Column::with_capacity(self.types[c], capacity),
+            None => Column::with_capacity(self.types[c], capacity),
         }
     }
 
@@ -382,14 +443,12 @@ impl Segment {
         keep: impl Fn(usize) -> bool,
         out: &mut Column,
     ) {
-        let range = self.block(b);
-        assert!(part.end <= range.len(), "part within the block");
-        let col = &self.columns[c];
-        let validity = &col.validity[range.clone()];
+        assert!(part.end <= self.block(b).len(), "part within the block");
+        let col = &self.blocks[b].columns[c];
+        let validity = &col.validity;
         let kept = || part.clone().filter(|j| keep(*j));
         match (&col.data, &mut out.data) {
-            (Encoded::Int64(blocks), ColumnVec::Int64(v)) => {
-                let (base, packed) = &blocks[b];
+            (BlockData::Int64(base, packed), ColumnVec::Int64(v)) => {
                 // base + offset fits in i64; two's complement wrapping gives it exactly.
                 #[allow(clippy::cast_possible_wrap)]
                 v.extend(kept().map(|j| {
@@ -400,21 +459,17 @@ impl Segment {
                     }
                 }));
             }
-            (Encoded::Text { dict, codes }, ColumnVec::Dict(d)) => {
+            (BlockData::Text(packed), ColumnVec::Dict(d)) => {
+                let dict = self.dicts[c]
+                    .as_ref()
+                    .expect("a text column has a dictionary");
                 assert!(Arc::ptr_eq(dict, &d.dict), "column from empty_column");
-                let packed = &codes[b];
                 #[allow(clippy::cast_possible_truncation)] // codes < dict.len() <= u32::MAX
                 d.codes.extend(kept().map(|j| packed.get(j) as u32));
             }
-            (Encoded::Float64(s), ColumnVec::Float64(v)) => {
-                v.extend(kept().map(|j| s[range.start + j]));
-            }
-            (Encoded::Bool(s), ColumnVec::Bool(v)) => {
-                v.extend(kept().map(|j| s[range.start + j]));
-            }
-            (Encoded::Json(s), ColumnVec::Json(v)) => {
-                v.extend(kept().map(|j| s[range.start + j].clone()));
-            }
+            (BlockData::Float64(s), ColumnVec::Float64(v)) => v.extend(kept().map(|j| s[j])),
+            (BlockData::Bool(s), ColumnVec::Bool(v)) => v.extend(kept().map(|j| s[j])),
+            (BlockData::Json(s), ColumnVec::Json(v)) => v.extend(kept().map(|j| s[j].clone())),
             (_, data) => panic!("column {c} does not decode into {data:?}"),
         }
         out.validity.extend(kept().map(|j| validity[j]));
@@ -430,10 +485,10 @@ impl Segment {
     /// Prepares `range` on column `c` for [`Segment::filter_block`] (the range has the
     /// column's type).
     pub fn prepare_filter<'a>(&self, c: usize, range: &'a ValueRange) -> BlockFilter<'a> {
-        let kind = match &self.columns[c].data {
-            Encoded::Int64(_) => int_bounds(range)
+        let kind = match (self.types[c], &self.dicts[c]) {
+            (DataType::Int64, _) => int_bounds(range)
                 .map_or(FilterKind::Values, |(lo, hi)| FilterKind::Int64 { lo, hi }),
-            Encoded::Text { dict, .. } => text_codes(dict, range),
+            (DataType::Text, Some(dict)) => text_codes(dict, range),
             _ => FilterKind::Values,
         };
         BlockFilter {
@@ -446,25 +501,287 @@ impl Segment {
     /// Clears `keep[j]` for the rows of block `b` that do not match the filter (NULL never
     /// matches).
     pub fn filter_block(&self, f: &BlockFilter<'_>, b: usize, keep: &mut [bool]) {
-        let range = self.block(b);
-        let col = &self.columns[f.column];
+        let start = self.block(b).start;
+        let col = &self.blocks[b].columns[f.column];
         for (j, k) in keep.iter_mut().enumerate() {
             if !*k {
                 continue;
             }
-            let i = range.start + j;
-            *k = col.validity[i]
+            *k = col.validity[j]
                 && match (&f.kind, &col.data) {
-                    (FilterKind::Int64 { lo, hi }, Encoded::Int64(blocks)) => {
-                        let (base, packed) = &blocks[b];
+                    (FilterKind::Int64 { lo, hi }, BlockData::Int64(base, packed)) => {
                         let v = i128::from(*base) + i128::from(packed.get(j));
                         *lo <= v && v <= *hi
                     }
-                    (FilterKind::Codes { lo, hi }, Encoded::Text { codes, .. }) => {
-                        (*lo..*hi).contains(&codes[b].get(j))
+                    (FilterKind::Codes { lo, hi }, BlockData::Text(codes)) => {
+                        (*lo..*hi).contains(&codes.get(j))
                     }
-                    _ => f.range.matches(&self.value(f.column, i)),
+                    _ => f.range.matches(&self.value(f.column, start + j)),
                 };
+        }
+    }
+}
+
+/// Values of one column of the block being filled.
+enum Pending {
+    Int64(Vec<i64>),
+    /// Insertion-order codes (remapped to dictionary codes at [`SegmentBuilder::finish`]).
+    Text(Vec<u64>),
+    Float64(Vec<F64>),
+    Bool(Vec<bool>),
+    Json(Vec<Json>),
+}
+
+/// One column of the block being filled: values, validity and the zone map so far.
+struct PendingColumn {
+    values: Pending,
+    validity: Vec<bool>,
+    min: Option<Value>,
+    max: Option<Value>,
+    nulls: usize,
+}
+
+impl PendingColumn {
+    fn new(t: DataType, rows: usize) -> Self {
+        let values = match t {
+            DataType::Int64 => Pending::Int64(Vec::with_capacity(rows)),
+            DataType::Text => Pending::Text(Vec::with_capacity(rows)),
+            DataType::Float64 => Pending::Float64(Vec::with_capacity(rows)),
+            DataType::Bool => Pending::Bool(Vec::with_capacity(rows)),
+            DataType::Json => Pending::Json(Vec::with_capacity(rows)),
+        };
+        Self {
+            values,
+            validity: Vec::with_capacity(rows),
+            min: None,
+            max: None,
+            nulls: 0,
+        }
+    }
+}
+
+/// Takes a block's vector, leaving an empty one of the same capacity, and trims it (only the
+/// last block is shorter than its capacity).
+fn take<T>(v: &mut Vec<T>) -> Vec<T> {
+    let cap = v.capacity();
+    let mut out = std::mem::replace(v, Vec::with_capacity(cap));
+    out.shrink_to_fit();
+    out
+}
+
+/// Streams rows in ascending `RowId` order into a [`Segment`] ([`Segment::builder`]): each
+/// block is encoded when full (`Int64` frame of reference at once, `Text` codes in insertion
+/// order of a per-column interning map, the rest plain); [`SegmentBuilder::finish`] sorts each
+/// dictionary and remaps the packed codes block by block.
+pub struct SegmentBuilder {
+    t0: Timestamp,
+    block_rows: usize,
+    types: Vec<DataType>,
+    len: usize,
+    last: Option<RowId>,
+    blocks: Vec<Block>,
+    /// Row sequences of the block being filled.
+    pending_rows: Vec<u64>,
+    /// Per column, the block being filled.
+    pending: Vec<PendingColumn>,
+    /// Per column, string → insertion code (`Text` columns only).
+    interned: Vec<HashMap<Arc<str>, u64>>,
+    /// Packing scratch (one block).
+    scratch: Vec<u64>,
+    null_json: Json,
+}
+
+impl std::fmt::Debug for SegmentBuilder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SegmentBuilder")
+            .field("t0", &self.t0)
+            .field("len", &self.len)
+            .field("blocks", &self.blocks.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl SegmentBuilder {
+    /// Appends a row (values in projection column order).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `id` is not above the previous row's or not in partition 0, or a value does
+    /// not match its column type (NULL fits every column).
+    pub fn push(&mut self, id: RowId, values: &[Value]) {
+        assert_eq!(
+            id.partition_id,
+            PartitionId::ZERO,
+            "segments hold partition 0"
+        );
+        assert!(
+            self.last.is_none_or(|l| l < id),
+            "rows in strictly ascending RowId order: {id:?} after {:?}",
+            self.last
+        );
+        assert_eq!(values.len(), self.types.len(), "one value per column");
+        for (t, v) in self.types.iter().zip(values) {
+            assert!(
+                v.data_type().is_none_or(|vt| vt == *t),
+                "{v:?} does not fit a {t:?} column"
+            );
+        }
+        self.last = Some(id);
+        self.pending_rows.push(id.sequence);
+        for ((col, interned), v) in self.pending.iter_mut().zip(&mut self.interned).zip(values) {
+            match (&mut col.values, v) {
+                (Pending::Int64(p), Value::Int64(x)) => p.push(*x),
+                (Pending::Text(p), Value::Text(s)) => {
+                    let next = interned.len() as u64;
+                    let code = match interned.get(&**s) {
+                        Some(c) => *c,
+                        None => {
+                            interned.insert(s.clone(), next);
+                            next
+                        }
+                    };
+                    p.push(code);
+                }
+                (Pending::Float64(p), Value::Float64(x)) => p.push(*x),
+                (Pending::Bool(p), Value::Bool(x)) => p.push(*x),
+                (Pending::Json(p), Value::Json(x)) => p.push(x.clone()),
+                (Pending::Int64(p), _) => p.push(0),
+                (Pending::Text(p), _) => p.push(0),
+                (Pending::Float64(p), _) => p.push(F64::new(0.0)),
+                (Pending::Bool(p), _) => p.push(false),
+                (Pending::Json(p), _) => p.push(self.null_json.clone()),
+            }
+            let valid = *v != Value::Null;
+            col.validity.push(valid);
+            if valid {
+                if col.min.as_ref().is_none_or(|m| v < m) {
+                    col.min = Some(v.clone());
+                }
+                if col.max.as_ref().is_none_or(|m| v > m) {
+                    col.max = Some(v.clone());
+                }
+            } else {
+                col.nulls += 1;
+            }
+        }
+        self.len += 1;
+        if self.pending_rows.len() == self.block_rows {
+            self.seal();
+        }
+    }
+
+    /// Encodes the block being filled.
+    fn seal(&mut self) {
+        let Some(&base) = self.pending_rows.first() else {
+            return;
+        };
+        self.scratch.clear();
+        self.scratch
+            .extend(self.pending_rows.iter().map(|s| s - base));
+        let rows = Packed::pack(&self.scratch);
+        self.pending_rows.clear();
+        let mut columns = Vec::with_capacity(self.pending.len());
+        let mut zones = Vec::with_capacity(self.pending.len());
+        for col in &mut self.pending {
+            let validity = take(&mut col.validity);
+            let data = match &mut col.values {
+                Pending::Int64(p) => {
+                    let base = match col.min {
+                        Some(Value::Int64(m)) => m,
+                        _ => 0,
+                    };
+                    self.scratch.clear();
+                    self.scratch.extend(p.iter().zip(&validity).map(|(v, ok)| {
+                        if *ok {
+                            (i128::from(*v) - i128::from(base)) as u64
+                        } else {
+                            0
+                        }
+                    }));
+                    p.clear();
+                    BlockData::Int64(base, Packed::pack(&self.scratch))
+                }
+                Pending::Text(p) => {
+                    let packed = Packed::pack(p);
+                    p.clear();
+                    BlockData::Text(packed)
+                }
+                Pending::Float64(p) => BlockData::Float64(take(p)),
+                Pending::Bool(p) => BlockData::Bool(take(p)),
+                Pending::Json(p) => BlockData::Json(take(p)),
+            };
+            zones.push(ZoneMap {
+                min: col.min.take(),
+                max: col.max.take(),
+                null_count: std::mem::take(&mut col.nulls),
+            });
+            columns.push(BlockColumn { validity, data });
+        }
+        self.blocks.push(Block {
+            base,
+            rows,
+            columns,
+            zones,
+        });
+    }
+
+    /// Rows pushed so far.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether no row was pushed.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Encodes the last block, sorts each `Text` column's dictionary and remaps its packed
+    /// codes, one block at a time.
+    pub fn finish(mut self) -> Segment {
+        self.seal();
+        let mut dicts = Vec::with_capacity(self.types.len());
+        for (c, t) in self.types.iter().enumerate() {
+            if *t != DataType::Text {
+                dicts.push(None);
+                continue;
+            }
+            let mut strings: Vec<(Arc<str>, u64)> =
+                std::mem::take(&mut self.interned[c]).into_iter().collect();
+            strings.sort_unstable();
+            assert!(
+                u32::try_from(strings.len()).is_ok(),
+                "dictionary codes fit in u32"
+            );
+            let mut remap = vec![0u64; strings.len()];
+            for (code, (_, inserted)) in strings.iter().enumerate() {
+                remap[usize::try_from(*inserted).expect("codes fit in usize")] = code as u64;
+            }
+            for block in &mut self.blocks {
+                let col = &mut block.columns[c];
+                let BlockData::Text(packed) = &col.data else {
+                    unreachable!("a text column encodes codes")
+                };
+                self.scratch.clear();
+                self.scratch.extend((0..packed.len).map(|j| {
+                    if col.validity[j] {
+                        remap[usize::try_from(packed.get(j)).expect("codes fit in usize")]
+                    } else {
+                        0
+                    }
+                }));
+                col.data = BlockData::Text(Packed::pack(&self.scratch));
+            }
+            let dict: Arc<[Arc<str>]> = strings.into_iter().map(|(s, _)| s).collect();
+            dicts.push(Some(dict));
+        }
+        self.blocks.shrink_to_fit();
+        Segment {
+            t0: self.t0,
+            block_rows: self.block_rows,
+            types: self.types,
+            len: self.len,
+            dicts,
+            blocks: self.blocks,
         }
     }
 }
@@ -614,19 +931,285 @@ mod tests {
         }
     }
 
+    /// A 64 KiB string, shared by every row that uses it.
+    fn big_text() -> Value {
+        thread_local! {
+            static BIG: Value = Value::text(&format!("{}z", "x".repeat(64 * 1024 - 1)));
+        }
+        BIG.with(Clone::clone)
+    }
+
+    /// Values for the builder test: `Text` with duplicates, NULLs, empty and 64 KiB strings.
+    fn builder_value(t: DataType) -> BoxedStrategy<Value> {
+        match t {
+            DataType::Text => prop_oneof![
+                1 => Just(Value::Null),
+                1 => Just(Value::text("")),
+                1 => Just(big_text()),
+                6 => "[a-c]{0,3}".prop_map(|s| Value::text(&s)),
+            ]
+            .boxed(),
+            t => value_of(t),
+        }
+    }
+
+    /// Ascending partition-0 row ids with gaps of every size (dense, small, wide, 2^40).
+    fn ids(n: usize) -> impl Strategy<Value = Vec<RowId>> {
+        let gap =
+            prop_oneof![8 => Just(1u64), 4 => 1u64..5, 1 => 1u64..2_000, 1 => Just(1u64 << 40)];
+        (
+            prop_oneof![Just(0u64), 0u64..1_000, Just(u64::MAX / 2)],
+            prop::collection::vec(gap, n),
+        )
+            .prop_map(|(start, gaps)| {
+                let mut seq = start;
+                gaps.into_iter()
+                    .map(|g| {
+                        let id = RowId::new(PartitionId::ZERO, seq);
+                        seq += g;
+                        id
+                    })
+                    .collect()
+            })
+    }
+
+    fn builder_rows() -> impl Strategy<Value = Vec<(RowId, Vec<Value>)>> {
+        let n = prop_oneof![
+            Just(0usize),
+            Just(1),
+            1_023usize..=1_025,
+            0usize..2_500,
+            Just(10_000)
+        ];
+        n.prop_flat_map(|n| {
+            let row = TYPES.iter().map(|t| builder_value(*t)).collect::<Vec<_>>();
+            (ids(n), prop::collection::vec(row, n))
+        })
+        .prop_map(|(ids, rows)| ids.into_iter().zip(rows).collect())
+    }
+
+    /// The probes of the row-id checks: every id, its neighbours, ids before the first and
+    /// after the last, and ids of other partitions.
+    fn probes(ids: &[RowId]) -> Vec<RowId> {
+        let mut out: Vec<RowId> = ids
+            .iter()
+            .flat_map(|id| {
+                let s = id.sequence;
+                [s.saturating_sub(1), s, s.saturating_add(1)]
+                    .map(|q| RowId::new(PartitionId::ZERO, q))
+            })
+            .collect();
+        out.extend([
+            RowId::new(PartitionId::ZERO, 0),
+            RowId::new(PartitionId::ZERO, u64::MAX),
+            RowId::new(PartitionId::new(1), 0),
+            RowId::new(PartitionId::new(7), u64::MAX),
+        ]);
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// Checks `seg` against `rows` (ascending) in every read: row ids, values, `position`,
+    /// `insertion_point` (equal to the unpacked `Vec<RowId>`'s partition point from every
+    /// lower bound tried), zone maps, dictionaries, `decode` and `filter_block`.
+    fn check_segment(
+        seg: &Segment,
+        rows: &[(RowId, Vec<Value>)],
+        block: usize,
+        froms: &[usize],
+    ) -> Result<(), TestCaseError> {
+        let ids: Vec<RowId> = rows.iter().map(|(id, _)| *id).collect();
+        prop_assert_eq!(seg.len(), rows.len());
+        prop_assert_eq!(seg.is_empty(), rows.is_empty());
+        prop_assert_eq!(seg.block_count(), rows.len().div_ceil(block));
+        for (i, (id, values)) in rows.iter().enumerate() {
+            prop_assert_eq!(seg.row_id(i), *id);
+            prop_assert_eq!(&seg.row(i), values);
+        }
+        for probe in probes(&ids) {
+            prop_assert_eq!(
+                seg.position(probe),
+                ids.binary_search(&probe).ok(),
+                "{:?}",
+                probe
+            );
+            let expected = ids.partition_point(|x| *x < probe);
+            for from in froms
+                .iter()
+                .map(|f| f % (expected + 1))
+                .chain([0, expected])
+            {
+                prop_assert_eq!(
+                    seg.insertion_point(probe, from),
+                    expected,
+                    "{:?} from {}",
+                    probe,
+                    from
+                );
+            }
+        }
+        for (c, t) in TYPES.iter().enumerate() {
+            let mut texts: Vec<Arc<str>> = rows
+                .iter()
+                .filter_map(|(_, v)| match &v[c] {
+                    Value::Text(s) => Some(s.clone()),
+                    _ => None,
+                })
+                .collect();
+            texts.sort();
+            texts.dedup();
+            match seg.dictionary(c) {
+                Some(d) => {
+                    prop_assert_eq!(*t, DataType::Text);
+                    prop_assert_eq!(&d[..], &texts[..]);
+                }
+                None => prop_assert!(*t != DataType::Text),
+            }
+            for b in 0..seg.block_count() {
+                let range = seg.block(b);
+                let live: Vec<&Value> = rows[range.clone()]
+                    .iter()
+                    .map(|(_, v)| &v[c])
+                    .filter(|v| **v != Value::Null)
+                    .collect();
+                let z = seg.zone(b, c);
+                prop_assert_eq!(z.min.as_ref(), live.iter().min().copied());
+                prop_assert_eq!(z.max.as_ref(), live.iter().max().copied());
+                prop_assert_eq!(z.null_count, range.len() - live.len());
+                // Decode every other row, then all of them, typed.
+                let keep: Vec<bool> = (0..range.len()).map(|j| j % 2 == 0).collect();
+                let mut out = seg.empty_column(c, range.len());
+                seg.decode(c, b, &keep, &mut out);
+                let expected: Vec<Value> = range
+                    .clone()
+                    .filter(|i| keep[i - range.start])
+                    .map(|i| rows[i].1[c].clone())
+                    .collect();
+                let got: Vec<Value> = (0..out.len()).map(|k| out.get(k)).collect();
+                prop_assert_eq!(got, expected);
+            }
+        }
+        Ok(())
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 24, ..nexdb_model::seed::proptest_config() })]
+
+        /// Phase 14 item 1: rows streamed through `SegmentBuilder` (any block size) give the
+        /// segment `Segment::build` gives for the same rows in any order, and every read of it
+        /// equals the unpacked form: row ids (FOR-packed per block), values, positions,
+        /// insertion points, zone maps, sorted dictionaries (insertion-order codes remapped at
+        /// `finish`), typed decodes; filters keep exactly the matching rows.
+        #[test]
+        fn builder_equals_the_unpacked_form(
+            rows in builder_rows(),
+            block in prop_oneof![Just(1usize), Just(3), Just(64), Just(1024)],
+            froms in prop::collection::vec(any::<usize>(), 3),
+            shuffle in any::<u64>(),
+            text_bound in "[a-c]{0,2}",
+            int_bound in -5i64..5,
+        ) {
+            let mut builder = Segment::builder(Timestamp::new(4), &TYPES, block);
+            for (k, (id, values)) in rows.iter().enumerate() {
+                prop_assert_eq!(builder.len(), k);
+                builder.push(*id, values);
+            }
+            let seg = builder.finish();
+            prop_assert_eq!(seg.t0(), Timestamp::new(4));
+            prop_assert_eq!(seg.types(), &TYPES[..]);
+            prop_assert_eq!(seg.block_rows(), block);
+            check_segment(&seg, &rows, block, &froms)?;
+            // `Segment::build` sorts its input and streams it through the builder.
+            let mut shuffled = rows.clone();
+            if !shuffled.is_empty() {
+                let k = (shuffle as usize) % shuffled.len();
+                shuffled.rotate_left(k);
+                shuffled.reverse();
+            }
+            prop_assert_eq!(&Segment::build(Timestamp::new(4), &TYPES, block, shuffled), &seg);
+            // Filters on the Int64 and Text columns keep exactly the matching rows.
+            for (c, lower) in [(0usize, Value::Int64(int_bound)), (1, Value::text(&text_bound))] {
+                let range = ValueRange {
+                    column: ColumnId::new(c as u16),
+                    lower: Bound::Included(lower),
+                    upper: Bound::Unbounded,
+                };
+                let f = seg.prepare_filter(c, &range);
+                for b in 0..seg.block_count() {
+                    let r = seg.block(b);
+                    let mut keep = vec![true; r.len()];
+                    seg.filter_block(&f, b, &mut keep);
+                    for (j, k) in keep.iter().enumerate() {
+                        prop_assert_eq!(*k, range.matches(&rows[r.start + j].1[c]));
+                    }
+                }
+            }
+            prop_assert!(seg.heap_bytes() > 0 || rows.is_empty());
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "strictly ascending")]
+    fn builder_refuses_a_repeated_id() {
+        let mut b = Segment::builder(Timestamp::ZERO, &[DataType::Int64], 4);
+        b.push(RowId::new(PartitionId::ZERO, 3), &[Value::Int64(1)]);
+        b.push(RowId::new(PartitionId::ZERO, 3), &[Value::Int64(2)]);
+    }
+
+    #[test]
+    #[should_panic(expected = "strictly ascending")]
+    fn builder_refuses_a_descending_id() {
+        let mut b = Segment::builder(Timestamp::ZERO, &[DataType::Int64], 4);
+        b.push(RowId::new(PartitionId::ZERO, 3), &[Value::Int64(1)]);
+        b.push(RowId::new(PartitionId::ZERO, 2), &[Value::Int64(2)]);
+    }
+
+    #[test]
+    #[should_panic(expected = "partition 0")]
+    fn builder_refuses_another_partition() {
+        let mut b = Segment::builder(Timestamp::ZERO, &[DataType::Int64], 4);
+        b.push(RowId::new(PartitionId::new(1), 0), &[Value::Int64(1)]);
+    }
+
+    #[test]
+    #[should_panic(expected = "does not fit")]
+    fn builder_refuses_a_wrong_type() {
+        let mut b = Segment::builder(Timestamp::ZERO, &[DataType::Int64], 4);
+        b.push(RowId::new(PartitionId::ZERO, 0), &[Value::text("x")]);
+    }
+
+    /// Packed row ids and `heap_bytes`: 100 000 dense rows of one `Int64` column with small
+    /// values cost about 2 bytes per row for the row ids (10 bits per 1 024-row block) and the
+    /// values, the validity byte, and the block headers; far below the 16-byte `RowId` alone.
+    #[test]
+    fn packed_row_ids_are_small() {
+        let n = 100_000u64;
+        let mut b = Segment::builder(Timestamp::ZERO, &[DataType::Int64], BLOCK_ROWS);
+        for s in 0..n {
+            #[allow(clippy::cast_possible_wrap)]
+            b.push(
+                RowId::new(PartitionId::ZERO, s),
+                &[Value::Int64((s % 1_000) as i64)],
+            );
+        }
+        let seg = b.finish();
+        let h = seg.heap_bytes();
+        let n = usize::try_from(n).unwrap();
+        // Row ids 10 bits, values 10 bits, validity 8 bits per row.
+        let floor = n * (10 + 10 + 8) / 8;
+        assert!(h >= floor && h <= floor + n, "{h} bytes vs floor {floor}");
+        assert!(h < 16 * n / 3);
+    }
+
     /// `insertion_point` (Phase 7c: interpolation probe, then galloping) equals a plain
-    /// partition point for every id and every lower bound `from`, across gaps, partitions and
-    /// ids past either end.
+    /// partition point for every id and every lower bound `from`, across gaps, ids past either
+    /// end and ids of other partitions (a segment holds partition 0 only).
     #[test]
     fn insertion_points_match_partition_points() {
         let ids: Vec<RowId> = [0u64, 1, 2, 5, 6, 9, 10, 11, 40]
             .iter()
             .map(|s| RowId::new(PartitionId::ZERO, *s))
-            .chain(
-                [0u64, 3, 4]
-                    .iter()
-                    .map(|s| RowId::new(PartitionId::new(1), *s)),
-            )
             .collect();
         let rows: Vec<_> = ids.iter().map(|id| (*id, vec![Value::Int64(1)])).collect();
         let seg = Segment::build(Timestamp::new(1), &[DataType::Int64], 4, rows);
@@ -683,5 +1266,23 @@ mod tests {
             extremes.into_iter().map(|(_, v)| v).collect::<Vec<_>>()
         );
         assert_eq!(seg.zone(0, 0).null_count, 1);
+        // Row ids at both ends of the sequence space in one block.
+        let wide = vec![
+            (RowId::new(PartitionId::ZERO, 0), vec![Value::Int64(0)]),
+            (
+                RowId::new(PartitionId::ZERO, u64::MAX),
+                vec![Value::Int64(1)],
+            ),
+        ];
+        let seg = Segment::build(
+            Timestamp::ZERO,
+            &[DataType::Int64],
+            BLOCK_ROWS,
+            wide.clone(),
+        );
+        for (i, (id, _)) in wide.iter().enumerate() {
+            assert_eq!(seg.row_id(i), *id);
+            assert_eq!(seg.position(*id), Some(i));
+        }
     }
 }
