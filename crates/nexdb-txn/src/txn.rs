@@ -815,6 +815,7 @@ impl<'e> Txn<'e> {
         let Some(mut section) = engine.committer_section() else {
             return (Err(Error::Poisoned), None);
         };
+        section.set_kind(crate::anatomy::SectionKind::Commit);
         if engine.poisoned.load(Ordering::Acquire) {
             return (Err(Error::Poisoned), None);
         }
@@ -828,9 +829,11 @@ impl<'e> Txn<'e> {
             Ok(record) => record,
             Err(e) => return (Err(e), Some(decided)),
         };
+        section.mark(crate::anatomy::CommitPhase::Validate);
         if let Err(e) = Self::write(engine, &mut section, &record) {
             return (Err(e), Some(decided));
         }
+        section.mark_wal();
         let commit_ts = record.commit_ts();
         self.publish(&mut section, record, prepared.keys, &prepared.prevs);
         drop(section);
@@ -994,6 +997,7 @@ impl<'e> Txn<'e> {
                 .zip(keys)
                 .map(|((t, id), key)| (*t, *id, key)),
         );
+        section.mark(crate::anatomy::CommitPhase::Record);
         // Only an authority (or publication) failure poisons; representation applies catch
         // their own unwinds (ADR 0016).
         let _poison = crate::synchronous::PoisonOnUnwind(&engine.poisoned);
@@ -1012,10 +1016,13 @@ impl<'e> Txn<'e> {
                 }
             },
             || {
+                section.mark(crate::anatomy::CommitPhase::Authority);
                 section
                     .sync
                     .apply(&record, &engine.locks, &engine.sync_stats);
+                section.mark(crate::anatomy::CommitPhase::SyncApply);
                 section.publish(&record);
+                section.mark(crate::anatomy::CommitPhase::Subscription);
             },
         );
     }

@@ -24,7 +24,7 @@ pub use meta::{DurableMeta, TableMeta};
 pub use probe::{Phase, PhaseProbe};
 pub use record::{CatalogChange, CatalogRecord, CommitRecord, MutationOp, Record, RowMutation};
 pub use recovery::{InvalidRecordPolicy, RecoveryReport, Truncation};
-pub use sim::SimVfs;
+pub use sim::{SimHold, SimVfs};
 pub use state::{DurableState, TableState};
 #[cfg(unix)]
 pub use vfs::StdVfs;
@@ -144,6 +144,11 @@ impl Durable {
     /// "Group commit decision").
     pub fn wal_sync_stats(&self) -> &wal::SyncStats {
         self.wal.sync_stats()
+    }
+
+    /// The last WAL append's sync duration and rollover (measurement; Phase 13b item 2a).
+    pub fn wal_last_write(&self) -> wal::LastWrite {
+        self.wal.last_write()
     }
 
     /// Encoded WAL frame bytes appended since open (Phase 13b: ADR 0018's "checkpoint

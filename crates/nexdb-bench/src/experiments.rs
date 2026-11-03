@@ -700,12 +700,33 @@ pub fn background_engine_opts(
     lock_stats: bool,
     representations: bool,
 ) -> (Engine, Arc<ThreadExecutor>, Arc<SimVfs>) {
+    background_engine_for(
+        rows,
+        seed,
+        lock_stats,
+        representations,
+        &LatencyOptions::default(),
+    )
+}
+
+/// [`background_engine_opts`] with the storage and WAL segment size of `opts`.
+pub fn background_engine_for(
+    rows: i64,
+    seed: u64,
+    lock_stats: bool,
+    representations: bool,
+    opts: &LatencyOptions,
+) -> (Engine, Arc<ThreadExecutor>, Arc<SimVfs>) {
     let executor = ThreadExecutor::new();
     let vfs = Arc::new(SimVfs::new(seed));
-    let config = nexdb_txn::EngineConfig {
+    let mut config = nexdb_txn::EngineConfig {
         lock_stats,
+        row_storage: opts.storage,
         ..engine_config(Some(executor.clone()))
     };
+    if let Some(size) = opts.segment_size {
+        config.durable.segment_size = size;
+    }
     let engine = Engine::create(vfs.clone(), config).expect("create");
     crate::workload::setup_with(&engine, rows, seed, representations);
     (engine, executor, vfs)
@@ -724,6 +745,184 @@ pub enum LatencyMode {
     /// The control run: no projection and no index (readers do point reads only), to
     /// attribute the commit-latency delta of the synchronous representations.
     Control,
+}
+
+/// Storage and WAL settings of a latency run (Phase 13b items 2a and 8).
+#[derive(Clone, Copy, Debug)]
+pub struct LatencyOptions {
+    /// The table's storage (`--storage`; default the reference authority, the Phase 10 and 11
+    /// harness).
+    pub storage: nexdb_txn::RowStorage,
+    /// The WAL segment size (`--segment-size`; default the bench's 4 MiB, lowered by the LSM
+    /// cap if larger).
+    pub segment_size: Option<u64>,
+}
+
+impl Default for LatencyOptions {
+    fn default() -> Self {
+        Self {
+            storage: nexdb_txn::RowStorage::Reference,
+            segment_size: None,
+        }
+    }
+}
+
+/// One measurement window's longest commit-section hold (Phase 13b item 2a), in µs.
+#[derive(Clone, Default)]
+pub struct AnatomyLine {
+    /// The window (seconds since the measurement started).
+    pub second: u64,
+    /// What held the section.
+    pub kind: nexdb_txn::anatomy::SectionKind,
+    /// The hold, µs.
+    pub total_us: u64,
+    /// Per pipeline phase (`validate`, `wal_append`, `wal_sync`, `record`, `authority`,
+    /// `sync_apply`, `subscription`, `publication`), µs.
+    pub phases_us: [u64; nexdb_txn::anatomy::PHASES],
+    /// The part no phase accounts for, µs.
+    pub unmarked_us: u64,
+    /// Whether its WAL write rolled over to a new segment.
+    pub rollover: bool,
+    /// The window's longest `SimVfs` mutex hold: µs, operation, file, file length.
+    pub simvfs: (u64, &'static str, String, usize),
+}
+
+impl std::fmt::Debug for AnatomyLine {
+    /// One line: `t=12s Commit 16843us [validate 3 wal_append 16790 ...] unmarked 1 rollover
+    /// simvfs 16801us sync_data 0000000042.tbl len 104857600`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        const NAMES: [&str; nexdb_txn::anatomy::PHASES] = [
+            "validate",
+            "wal_append",
+            "wal_sync",
+            "record",
+            "authority",
+            "sync_apply",
+            "subscription",
+            "publication",
+        ];
+        write!(
+            f,
+            "t={}s {:?} {}us [",
+            self.second, self.kind, self.total_us
+        )?;
+        for (i, (name, v)) in NAMES.iter().zip(self.phases_us).enumerate() {
+            write!(f, "{}{name} {v}", if i == 0 { "" } else { " " })?;
+        }
+        write!(f, "] unmarked {}", self.unmarked_us)?;
+        if self.rollover {
+            write!(f, " rollover")?;
+        }
+        let (d, op, file, len) = &self.simvfs;
+        write!(f, " | simvfs {d}us {op} {file} len {len}")
+    }
+}
+
+/// The commit-section anatomy of a latency run (Phase 13b item 2a).
+#[derive(Debug, Default)]
+pub struct AnatomyReport {
+    /// Measurement windows (1 s each).
+    pub windows: usize,
+    /// The ten windows with the longest holds, longest first.
+    pub top: Vec<AnatomyLine>,
+    /// Per pipeline phase, its longest duration in any hold of the run, µs.
+    pub phase_max_us: [u64; nexdb_txn::anatomy::PHASES],
+    /// Per section kind (`Commit`, `Ddl`, `Maintenance`, `Checkpoint`, `Other`), the longest
+    /// hold, µs.
+    pub kind_max_us: [u64; 5],
+    /// Windows whose longest hold is at least 1 ms, by the hold's largest part (a phase of a
+    /// commit, else the kind).
+    pub dominant: BTreeMap<String, usize>,
+    /// Windows whose longest hold is at least 1 ms and whose longest `SimVfs` hold is at least
+    /// half of it, of those windows.
+    pub simvfs_overlap: (usize, usize),
+    /// The longest `SimVfs` holds of the run by operation and file kind (`wal`, `run`, `tbl`,
+    /// `manifest`, ...): (count of windows where it was the window's longest, longest µs).
+    pub simvfs_by_op: BTreeMap<String, (usize, u64)>,
+}
+
+fn file_kind(name: &str) -> &'static str {
+    if name.starts_with("wal-") {
+        "wal"
+    } else if name.starts_with("MANIFEST") {
+        "manifest"
+    } else if name.ends_with(".run") {
+        "run"
+    } else if name.ends_with(".tbl") {
+        "tbl"
+    } else if name.ends_with(".sys") {
+        "sys"
+    } else if name.is_empty() {
+        "dir"
+    } else {
+        "other"
+    }
+}
+
+fn us(d: Duration) -> u64 {
+    u64::try_from(d.as_micros()).unwrap_or(u64::MAX)
+}
+
+impl AnatomyReport {
+    fn from_windows(
+        windows: Vec<(u64, nexdb_txn::anatomy::AnatomyWindow, nexdb_log::SimHold)>,
+    ) -> Self {
+        use nexdb_txn::anatomy::{CommitPhase, SectionKind};
+        let mut out = AnatomyReport {
+            windows: windows.len(),
+            ..AnatomyReport::default()
+        };
+        let mut lines = Vec::new();
+        for (second, w, sim) in windows {
+            for (m, d) in out.phase_max_us.iter_mut().zip(w.phase_max) {
+                *m = (*m).max(us(d));
+            }
+            for (m, d) in out.kind_max_us.iter_mut().zip(w.kind_max) {
+                *m = (*m).max(us(d));
+            }
+            let Some(a) = w.longest else { continue };
+            let line = AnatomyLine {
+                second,
+                kind: a.kind,
+                total_us: us(a.total),
+                phases_us: a.phases.map(us),
+                unmarked_us: us(a.unmarked()),
+                rollover: a.rollover,
+                simvfs: (us(sim.duration), sim.op, sim.file.clone(), sim.len),
+            };
+            if a.total >= Duration::from_millis(1) {
+                let part = if a.kind == SectionKind::Commit {
+                    let (i, _) = a
+                        .phases
+                        .iter()
+                        .enumerate()
+                        .max_by_key(|(_, d)| **d)
+                        .expect("phases");
+                    format!("Commit/{:?}", CommitPhase::ALL[i])
+                } else {
+                    format!("{:?}", a.kind)
+                };
+                *out.dominant.entry(part).or_default() += 1;
+                out.simvfs_overlap.1 += 1;
+                if sim.duration * 2 >= a.total {
+                    out.simvfs_overlap.0 += 1;
+                }
+            }
+            if sim.duration > Duration::ZERO {
+                let e = out
+                    .simvfs_by_op
+                    .entry(format!("{} {}", sim.op, file_kind(&sim.file)))
+                    .or_default();
+                e.0 += 1;
+                e.1 = e.1.max(us(sim.duration));
+            }
+            lines.push(line);
+        }
+        lines.sort_by_key(|l| std::cmp::Reverse(l.total_us));
+        lines.truncate(10);
+        out.top = lines;
+        out
+    }
 }
 
 /// The synchronous framework's figures over the latency run (Phase 11 spec, "Latency run").
@@ -978,6 +1177,13 @@ pub struct Latencies {
     pub sync: SyncLine,
     /// Projection compactions and rewrites installed during the run.
     pub swaps: [usize; 2],
+    /// The table's storage.
+    pub storage: String,
+    /// The WAL segment size in use (Phase 13b review 13b-2.6: runs are compared only at equal
+    /// sizes).
+    pub segment_size: u64,
+    /// The commit-section anatomy (Phase 13b item 2a; empty with lock statistics off).
+    pub anatomy: AnatomyReport,
 }
 
 /// One lock class of the latency run (Phase 8 exit criterion 5).
@@ -1087,9 +1293,33 @@ pub fn latency(
     lock_stats: bool,
     mode: LatencyMode,
 ) -> Latencies {
+    latency_with(
+        rows,
+        window,
+        commit_rate,
+        seed,
+        lock_stats,
+        mode,
+        &LatencyOptions::default(),
+    )
+}
+
+/// [`latency`] with the storage and WAL segment size of `opts`. Every second it takes the
+/// commit-section anatomy window and the longest `SimVfs` mutex hold (Phase 13b item 2a).
+#[allow(clippy::too_many_lines)]
+pub fn latency_with(
+    rows: i64,
+    window: Duration,
+    commit_rate: f64,
+    seed: u64,
+    lock_stats: bool,
+    mode: LatencyMode,
+    opts: &LatencyOptions,
+) -> Latencies {
     let representations = mode != LatencyMode::Control;
     let heavy = mode == LatencyMode::Heavy;
-    let (engine, executor, vfs) = background_engine_opts(rows, seed, lock_stats, representations);
+    let (engine, executor, vfs) =
+        background_engine_for(rows, seed, lock_stats, representations, opts);
     if representations {
         // The harness measures attached representations only (Phase 11 spec).
         assert_eq!(
@@ -1112,6 +1342,10 @@ pub fn latency(
     }
     // Maxima are windowed: the run reports its own (code review of item 8, finding 5).
     engine.reset_maxima();
+    vfs.measure_holds(lock_stats);
+    engine.take_anatomy_window();
+    vfs.take_longest_hold();
+    let anatomy_windows = Mutex::new(Vec::new());
     let locks0 = engine.lock_stats();
     let sync0 = SyncCounters::take(&engine);
     let rechecked0 = engine.index_stats().rechecked.load(Ordering::Relaxed);
@@ -1296,8 +1530,17 @@ pub fn latency(
             let (mut last_compact, mut last_sample, mut last_versions, mut last_ckpt) =
                 (now, now, now, now);
             let mut last_pin = now;
+            let mut last_window = now;
             while started.elapsed() < window {
                 std::thread::sleep(Duration::from_millis(10));
+                if last_window.elapsed() >= Duration::from_secs(1) {
+                    anatomy_windows.lock().expect("anatomy").push((
+                        started.elapsed().as_secs(),
+                        engine.take_anatomy_window(),
+                        vfs.take_longest_hold(),
+                    ));
+                    last_window = Instant::now();
+                }
                 if representations {
                     let compacting = engine.pin_ages().compaction.count > 0;
                     let visible = engine.visible_ts().get();
@@ -1361,7 +1604,17 @@ pub fn latency(
     };
     let (during, without) = lags.into_inner().expect("lags");
     let index_lag = [lag_line(during), lag_line(without)];
+    let mut windows = anatomy_windows.into_inner().expect("anatomy");
+    windows.push((
+        started.elapsed().as_secs(),
+        engine.take_anatomy_window(),
+        vfs.take_longest_hold(),
+    ));
+    vfs.measure_holds(false);
     let mut out = Latencies {
+        storage: format!("{:?}", opts.storage),
+        segment_size: engine.wal_segment_size(),
+        anatomy: AnatomyReport::from_windows(windows),
         not_covered: not_covered.into_inner().expect("not covered"),
         index_lag,
         dirty_rows: p50_p99_max(&mut dirty.into_inner().expect("dirty")),

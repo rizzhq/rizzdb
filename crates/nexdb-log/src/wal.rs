@@ -624,6 +624,19 @@ pub struct WalWriter {
     /// Encoded frame bytes appended since this writer was created (Phase 13b: the checkpoint
     /// task's WAL-volume rule); shared so it can be read without the commit section.
     appended: Arc<std::sync::atomic::AtomicU64>,
+    /// The last successful append's `sync_data` duration and whether it rolled over to a new
+    /// segment (Phase 13b item 2a: the commit-section anatomy splits the WAL write into append
+    /// and sync without another clock read).
+    last: LastWrite,
+}
+
+/// What the last successful [`WalWriter::append`] did (measurement only).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LastWrite {
+    /// Duration of its `sync_data` call.
+    pub sync: Duration,
+    /// Whether it created a new segment first (rollover: create, header sync, directory sync).
+    pub rollover: bool,
 }
 
 impl WalWriter {
@@ -648,6 +661,7 @@ impl WalWriter {
             probe,
             sync: SyncStats::default(),
             appended: Arc::default(),
+            last: LastWrite::default(),
         })
     }
 
@@ -678,6 +692,11 @@ impl WalWriter {
         &self.sync
     }
 
+    /// The last successful append's sync duration and rollover (measurement).
+    pub fn last_write(&self) -> LastWrite {
+        self.last
+    }
+
     /// Appends a record and syncs it. `Ok` means the record is durable.
     pub fn append(&mut self, record: &Record) -> Result<()> {
         if self.poisoned {
@@ -697,7 +716,8 @@ impl WalWriter {
 
     fn write(&mut self, payload: &[u8], commit_ts: Timestamp) -> Result<()> {
         let framed_len = (FRAME_HEADER + payload.len()) as u64;
-        if self.frames > 0 && self.len + framed_len > self.segment_size {
+        let rollover = self.frames > 0 && self.len + framed_len > self.segment_size;
+        if rollover {
             mark(self.probe.as_ref(), Phase::Rollover);
             let (file, header) = new_segment(self.vfs.as_ref(), commit_ts, Some(self.header.salt))?;
             self.file = file;
@@ -712,7 +732,12 @@ impl WalWriter {
         #[allow(clippy::disallowed_methods)] // Phase 10 spec, "Clock seam": WAL sync timing only
         let started = std::time::Instant::now();
         self.file.sync_data()?;
-        self.sync.record(started.elapsed());
+        let synced = started.elapsed();
+        self.sync.record(synced);
+        self.last = LastWrite {
+            sync: synced,
+            rollover,
+        };
         self.len += framed.len() as u64;
         self.frames += 1;
         self.appended

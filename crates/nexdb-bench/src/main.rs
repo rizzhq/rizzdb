@@ -188,13 +188,18 @@ fn main() {
                 (None | Some("standard"), _) => experiments::LatencyMode::Standard,
                 (Some(other), _) => panic!("--maintenance standard|heavy, not {other}"),
             };
-            experiments::latency(
+            let opts = experiments::LatencyOptions {
+                storage: storage(),
+                segment_size: value("--segment-size").map(|v| v.parse().expect("bytes")),
+            };
+            experiments::latency_with(
                 rows(),
                 seconds("--seconds", 60),
                 rate,
                 seed,
                 lock_stats,
                 mode,
+                &opts,
             );
         }
         Some("commit-disk") => {
@@ -221,7 +226,7 @@ fn main() {
         Some("recovery") => recovery(),
         _ => {
             eprintln!(
-                "usage: nexdb-experiment correctness|crash|recovery|v1|v2|v3|latency|commit-disk|new-values [--dir D] [--checkpoints 0|1] [--paced-seconds S] [--rate R] [--rows N] [--seconds S] [--iterations K] [--commit-rate R] [--seed X] [--storage lsm|reference] [--lsm standard|tiny] [--lock-stats 0|1] [--maintenance standard|heavy] [--representations 0|1]"
+                "usage: nexdb-experiment correctness|crash|recovery|v1|v2|v3|latency|commit-disk|new-values [--dir D] [--checkpoints 0|1] [--paced-seconds S] [--rate R] [--rows N] [--seconds S] [--iterations K] [--commit-rate R] [--seed X] [--storage lsm|reference] [--lsm standard|tiny] [--lock-stats 0|1] [--maintenance standard|heavy] [--representations 0|1] [--segment-size BYTES]"
             );
             std::process::exit(2);
         }
