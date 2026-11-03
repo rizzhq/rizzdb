@@ -844,8 +844,10 @@ impl<'e> Txn<'e> {
         }
     }
 
-    /// Pipeline phase 4, in the commit section: record the changes in the recent-change
-    /// table, apply to the authorities, push to the commit stream, publish `visible_ts`.
+    /// Pipeline phase 4, in the commit section (Phase 11 order): record the changes in the
+    /// recent-change table, apply to the authorities (an unwind poisons), apply to the
+    /// attached synchronous representations (an unwind disconnects only that one) and advance
+    /// their coverage, push to the commit stream, publish `visible_ts`.
     fn publish(&self, section: &mut crate::CommitGuard<'_>, record: Record, keys: Vec<Value>) {
         let engine = self.engine;
         let commit_ts = record.commit_ts();
@@ -856,17 +858,29 @@ impl<'e> Txn<'e> {
                 .zip(keys)
                 .map(|((t, id), key)| (*t, *id, key)),
         );
+        // Only an authority (or publication) failure poisons; representation applies catch
+        // their own unwinds (ADR 0016).
+        let _poison = crate::synchronous::PoisonOnUnwind(&engine.poisoned);
         apply_and_publish(
             &engine.locks,
             &engine.store,
             &engine.visible_ts,
             commit_ts,
             |store| {
+                assert!(
+                    engine.config.inject_authority_panic != Some(commit_ts),
+                    "injected authority panic"
+                );
                 if let Record::Commit(c) = &record {
                     store.apply_commit(c);
                 }
             },
-            || section.publish(&record),
+            || {
+                section
+                    .sync
+                    .apply(&record, &engine.locks, &engine.sync_stats);
+                section.publish(&record);
+            },
         );
     }
 }

@@ -13,15 +13,19 @@ mod conflict;
 mod executor;
 mod index;
 pub mod locks;
+#[cfg(all(test, loom))]
+mod loom_read_guard;
 mod pbitmap;
 mod pmap;
 mod projection;
 mod reference;
 pub mod registry;
 pub mod repr;
+mod root;
 mod store;
 mod stream;
 mod sync;
+mod synchronous;
 pub mod testing;
 mod txn;
 
@@ -38,6 +42,7 @@ pub use registry::{
 pub use repr::{RepId, Representation};
 pub use store::{GcStats, PruneStep};
 pub use stream::Subscription;
+pub use synchronous::SyncStats;
 pub use txn::{ReadTxn, Txn, TxnKind};
 
 use nexdb_core::{
@@ -171,6 +176,27 @@ pub struct EngineConfig {
     /// validator test, Phase 10 spec).
     #[doc(hidden)]
     pub break_uniqueness: bool,
+    /// **Test only:** panics inside that representation's synchronous apply of that commit,
+    /// after half of its mutations were appended (Phase 11 spec, "Failure semantics"); the
+    /// representation is disconnected and rebuilt, the commit succeeds. Requires `panic =
+    /// "unwind"` (the workspace default): under `abort` a representation panic aborts the
+    /// process and recovery rebuilds the representation.
+    #[doc(hidden)]
+    pub inject_rep_panic: Option<(RepId, Timestamp)>,
+    /// **Test only:** panics inside the authority apply of that commit, which poisons the
+    /// engine (ADR 0016: only an authority failure poisons).
+    #[doc(hidden)]
+    pub inject_authority_panic: Option<Timestamp>,
+    /// How long a forced query waits for a representation being rebuilt after a failure to
+    /// re-attach before it returns `NotCovered` (default 100 ms, clock seam; ADR 0016
+    /// amendment 8).
+    pub reattach_wait: std::time::Duration,
+    /// Backoff before the `k`-th consecutive rebuild attempt of a representation:
+    /// `rebuild_backoff × 2^(k−1)` (default 10 ms, clock seam).
+    pub rebuild_backoff: std::time::Duration,
+    /// Consecutive failed attempts (disconnects, build panics) after which a representation
+    /// is `Failed` until a rebuild request or a reopen (default 5).
+    pub max_rebuilds: u32,
 }
 
 impl Default for EngineConfig {
@@ -188,6 +214,11 @@ impl Default for EngineConfig {
             pin_policy: PinPolicy::default(),
             clock: std::sync::Arc::new(SystemClock::new()),
             break_uniqueness: false,
+            inject_rep_panic: None,
+            inject_authority_panic: None,
+            reattach_wait: std::time::Duration::from_millis(100),
+            rebuild_backoff: std::time::Duration::from_millis(10),
+            max_rebuilds: 5,
         }
     }
 }
@@ -207,6 +238,11 @@ impl std::fmt::Debug for EngineConfig {
             .field("pin_policy", &self.pin_policy)
             .field("clock", &self.clock)
             .field("break_uniqueness", &self.break_uniqueness)
+            .field("inject_rep_panic", &self.inject_rep_panic)
+            .field("inject_authority_panic", &self.inject_authority_panic)
+            .field("reattach_wait", &self.reattach_wait)
+            .field("rebuild_backoff", &self.rebuild_backoff)
+            .field("max_rebuilds", &self.max_rebuilds)
             .finish()
     }
 }
@@ -218,6 +254,8 @@ pub(crate) struct CommitSection {
     pub conflicts: conflict::ConflictTable,
     /// Commit-stream subscriptions; pushed to inside the commit section (Phase 4, ADR 0003).
     pub subscriptions: Vec<std::sync::Arc<Subscription>>,
+    /// Writers of attached synchronous representations (Phase 11 spec, "Single-writer rule").
+    pub sync: synchronous::SyncReps,
 }
 
 impl CommitSection {
@@ -232,22 +270,33 @@ impl CommitSection {
 }
 
 /// The commit-section guard: the timed commit mutex guard plus the thread's in-section flag
-/// (released in that order).
+/// (released in that order); then the roots and writers retired during the section are
+/// dropped, outside the commit mutex (Phase 11 spec, `SyncReps::retired`).
 pub(crate) struct CommitGuard<'a> {
-    timed: locks::Timed<'a, std::sync::MutexGuard<'a, CommitSection>>,
-    _flag: locks::SectionGuard,
+    /// Always `Some` until dropped.
+    timed: Option<locks::Timed<'a, std::sync::MutexGuard<'a, CommitSection>>>,
+    flag: Option<locks::SectionGuard>,
 }
 
 impl std::ops::Deref for CommitGuard<'_> {
     type Target = CommitSection;
     fn deref(&self) -> &CommitSection {
-        &self.timed
+        self.timed.as_ref().expect("held until dropped")
     }
 }
 
 impl std::ops::DerefMut for CommitGuard<'_> {
     fn deref_mut(&mut self) -> &mut CommitSection {
-        &mut self.timed
+        self.timed.as_mut().expect("held until dropped")
+    }
+}
+
+impl Drop for CommitGuard<'_> {
+    fn drop(&mut self) {
+        let retired = self.timed.as_mut().map(|t| t.sync.take_retired());
+        drop(self.timed.take());
+        drop(self.flag.take());
+        drop(retired);
     }
 }
 
@@ -336,6 +385,8 @@ pub struct EngineInner {
     pub(crate) indexes: index::Indexes,
     /// Run-wide index counters.
     pub(crate) index_stats: IndexStats,
+    /// Run-wide counters of the synchronous framework (Phase 11).
+    pub(crate) sync_stats: SyncStats,
     /// Whether a background executor runs maintenance.
     background: AtomicBool,
     /// The commit section; a plain std mutex (not modelled by loom).
@@ -457,6 +508,7 @@ impl EngineInner {
                 (def.id, Arc::new(RwLock::new(state)))
             })
             .collect();
+        let inject_rep_panic = config.inject_rep_panic;
         let background = AtomicBool::new(config.executor.is_some());
         let executor = config.executor.take();
         let maintenance = meta
@@ -476,11 +528,13 @@ impl EngineInner {
             projection_stats: ProjectionStats::default(),
             indexes: RwLock::new(indexes),
             index_stats: IndexStats::default(),
+            sync_stats: SyncStats::default(),
             background,
             commit: std::sync::Mutex::new(CommitSection {
                 durable,
                 conflicts: conflict::ConflictTable::default(),
                 subscriptions: Vec::new(),
+                sync: synchronous::SyncReps::new(inject_rep_panic),
             }),
             checkpointer: std::sync::Mutex::new(checkpointer),
             checkpoint_hook: std::sync::Mutex::new(None),
@@ -532,7 +586,10 @@ impl EngineInner {
     pub(crate) fn commit_section(&self) -> Option<CommitGuard<'_>> {
         let flag = locks::enter_commit_section();
         let timed = self.locks.lock_std(&self.commit, LockClass::Commit)?;
-        Some(CommitGuard { timed, _flag: flag })
+        Some(CommitGuard {
+            timed: Some(timed),
+            flag: Some(flag),
+        })
     }
 
     /// Records a maintenance step pumps per representation: `pump_batch`, at most
@@ -747,6 +804,11 @@ impl EngineInner {
     /// Run-wide index counters.
     pub fn index_stats(&self) -> &IndexStats {
         &self.index_stats
+    }
+
+    /// Run-wide counters of the synchronous framework (Phase 11).
+    pub fn sync_stats(&self) -> &SyncStats {
+        &self.sync_stats
     }
 
     /// Resets an index (cancelling its subscription); maintenance rebuilds it. Not DDL.
@@ -980,6 +1042,7 @@ impl EngineInner {
             change: CatalogChange::CreateTable(def.clone()),
         });
         let authority = Self::new_authority(&self.config, &self.locks, &def, commit_ts, 0);
+        let _poison = synchronous::PoisonOnUnwind(&self.poisoned);
         apply_ddl_and_publish(
             &self.locks,
             &self.store,
@@ -995,7 +1058,11 @@ impl EngineInner {
                     authority,
                 );
             },
-            || section.publish(&published),
+            || {
+                section.sync.advance(commit_ts);
+                section.sync.advance(commit_ts);
+                section.publish(&published);
+            },
         );
         Ok((id, commit_ts))
     }
@@ -1071,6 +1138,7 @@ impl EngineInner {
             catalog_version: version,
             change: CatalogChange::CreateProjection(def.clone()),
         });
+        let _poison = synchronous::PoisonOnUnwind(&self.poisoned);
         apply_ddl_and_publish(
             &self.locks,
             &self.store,
@@ -1146,6 +1214,7 @@ impl EngineInner {
         }
         let id = def.id;
         let state = index::IndexState::new(def.clone());
+        let _poison = synchronous::PoisonOnUnwind(&self.poisoned);
         apply_ddl_and_publish(
             &self.locks,
             &self.store,
@@ -1161,6 +1230,7 @@ impl EngineInner {
             || {
                 // Inserted before publication, so a snapshot that sees the index finds it.
                 write(&self.indexes).insert(id, Arc::new(RwLock::new(state)));
+                section.sync.advance(commit_ts);
                 section.publish(&record);
             },
         );

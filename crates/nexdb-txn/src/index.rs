@@ -364,7 +364,7 @@ impl IndexState {
 
     /// Applies queued records; returns whether any were received and the exempt work of
     /// copy-on-write clones (bitmap containers and dirty entries copied). Disconnect → reset.
-    fn pump(&mut self, max: usize, stats: &IndexStats) -> (bool, usize) {
+    pub(crate) fn pump(&mut self, max: usize, stats: &IndexStats) -> (bool, usize) {
         let Some(sub) = self.subscription.clone() else {
             return (false, 0);
         };
@@ -1297,7 +1297,7 @@ mod tests {
 
 #[cfg(all(test, loom))]
 #[allow(clippy::unwrap_used)]
-mod loom_tests {
+pub(crate) mod loom_tests {
     use super::*;
     use crate::reference::RefAuthority;
     use crate::store::{CatalogEntry, Store, apply_and_publish};
@@ -1309,9 +1309,9 @@ mod loom_tests {
     };
     use nexdb_log::{CommitRecord, RowMutation};
 
-    const T: TableId = TableId::ZERO;
+    pub(crate) const T: TableId = TableId::ZERO;
 
-    fn commit(ts: u64, cat: &str) -> CommitRecord {
+    pub(crate) fn commit(ts: u64, cat: &str) -> CommitRecord {
         CommitRecord {
             commit_ts: Timestamp::new(ts),
             txn_id: TxnId::new(ts),
@@ -1325,7 +1325,7 @@ mod loom_tests {
     }
 
     /// Store with row 0 = "a" at ts 2; an index built at 2 with its subscription.
-    fn setup() -> (Store, IndexState, std::sync::Arc<Subscription>) {
+    pub(crate) fn setup() -> (Store, IndexState, std::sync::Arc<Subscription>) {
         let table = TableDef {
             id: T,
             name: "t".to_owned(),
@@ -1452,122 +1452,6 @@ mod loom_tests {
                 s.dirty.contains(0) || (!a && b),
                 "row 0 is clean but its bits are inexact (a {a}, b {b})"
             );
-        });
-    }
-
-    /// The read-guard model (Phase 10 spec, "Liveness of a snapshot") extended to the
-    /// representation prune steps: a reader (enter; index capture at 2; delta merge at 2 under
-    /// the projection lock, refused below the pruned bound; leave) against GC (exclude the
-    /// pin, compute the horizon, per-row index prune, delta coverage raise and one-entry
-    /// prune steps). The reader returns the snapshot at 2 or `SnapshotTooOld`, never pruned
-    /// data.
-    #[test]
-    fn loom_excluded_reader_never_sees_pruned_representations() {
-        use crate::clock::{MonoTime, SimClock};
-        use crate::registry::{PinKind, SnapshotRegistry};
-        use nexdb_column::{DeltaStore, Overlay, Segment};
-        let mut builder = loom::model::Builder::new();
-        builder.preemption_bound = Some(3);
-        builder.check(|| {
-            let (store, mut index, sub) = setup(); // row 0 = "a" at 2, index built at 2
-            let stats = std::sync::Arc::new(IndexStats::default());
-            let record = commit(3, "b");
-            store.apply_commit(&record);
-            sub.push(std::sync::Arc::new(Record::Commit(record)));
-            index.pump(8, &stats); // bits a and b, row 0 dirty since 3
-            // A projection delta of row 0: values 2 at 2, 3 at 3, over an empty segment.
-            let segment = Segment::build(Timestamp::new(1), &[DataType::Int64], 4, Vec::new());
-            let mut delta = DeltaStore::for_segment(&segment);
-            for t in [2, 3] {
-                delta.apply(
-                    RowId::new(PartitionId::ZERO, 0),
-                    Timestamp::new(t),
-                    Some(&[Value::Int64(i64::try_from(t).unwrap())]),
-                );
-            }
-            let projection = Arc::new(RwLock::new((delta, Timestamp::ZERO)));
-            let index = Arc::new(RwLock::new(index));
-            let clock = SimClock::new();
-            let visible = Arc::new(AtomicU64::new(2));
-            let r = SnapshotRegistry::new();
-            let pin = Arc::new(SnapshotRegistry::pin_current(
-                &r,
-                &visible,
-                PinKind::ReadOnly,
-                &*clock,
-            ));
-            visible.store(3, Ordering::Release);
-            let authority = store.authority(T).clone();
-            let (ix, pr, v, r2, p, st) = (
-                index.clone(),
-                projection.clone(),
-                visible.clone(),
-                r.clone(),
-                pin.clone(),
-                stats.clone(),
-            );
-            let gc = loom::thread::spawn(move || {
-                r2.exclude(&p, &v);
-                let h = r2
-                    .horizons(&v, MonoTime(0), std::time::Duration::MAX)
-                    .version;
-                let def = read(&ix).def.clone();
-                let epoch = write(&ix).begin_prune(h).unwrap();
-                let batch: Vec<u64> = read(&ix)
-                    .prune_batch(h, None, 1)
-                    .iter()
-                    .map(|(_, s)| *s)
-                    .collect();
-                let (applied, keep) = row_keeps(&*authority, &def, h, &batch);
-                write(&ix).apply_row_prune(epoch, h, applied, &batch, &keep, &st);
-                {
-                    let mut w = write(&pr);
-                    w.1 = w.1.max(h);
-                }
-                while write(&pr).0.prune_step(h, 1).more {}
-            });
-            let at = Timestamp::new(2);
-            let reader = || -> nexdb_core::Result<(bool, Vec<(RowId, Vec<Value>)>)> {
-                pin.check_live()?; // enter
-                let bit = capture(&LockStats::default(), &index, at)
-                    .map_err(|_| nexdb_core::Error::NotCovered {
-                        table: T,
-                        requested: at,
-                        coverage: None,
-                    })
-                    .map(|c| {
-                        c.bitmaps
-                            .get(&Value::text("a"))
-                            .is_some_and(|b| b.contains(0))
-                    });
-                let rows = {
-                    let p = read(&projection);
-                    (p.1 <= at).then(|| {
-                        p.0.merge_scan(&segment, at, &[0], None, &Overlay::new())
-                            .0
-                            .rows()
-                    })
-                };
-                pin.check_live()?; // leave: discards the results or errors above
-                let bit = bit?;
-                let rows = rows.expect("covered while live");
-                Ok((bit, rows))
-            };
-            match reader() {
-                Ok((bit, rows)) => {
-                    assert!(bit, "row 0 = a at 2 has its bit");
-                    assert_eq!(
-                        rows,
-                        vec![(RowId::new(PartitionId::ZERO, 0), vec![Value::Int64(2)])],
-                        "the delta at 2"
-                    );
-                }
-                Err(e) => assert!(
-                    matches!(e, nexdb_core::Error::SnapshotTooOld { .. }),
-                    "{e:?}"
-                ),
-            }
-            gc.join().unwrap();
         });
     }
 
