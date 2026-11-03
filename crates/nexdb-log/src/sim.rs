@@ -18,6 +18,9 @@
 //! 8. `random_u64` draws from its own ChaCha stream derived from the seed (re-derived from the
 //!    crash seed after a crash), so salts never shift fault decisions; it is not an operation
 //!    for halts or faults (Phase 9 spec, "File interface").
+//! 9. File contents are kept in [`PAGE`]-byte pages shared between the current and the durable
+//!    content, so no operation but `read_all` and a crash copy touches a whole file (Phase 13b
+//!    item 2b: whole-file copies under the one mutex stalled the WAL behind checkpoints).
 
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
@@ -36,22 +39,130 @@ pub const SECTOR: usize = 512;
 
 type FileId = u64;
 
+/// Page size of file contents (Phase 13b item 2b).
+pub const PAGE: usize = 64 * 1024;
+
+/// A file's content in fixed pages (Phase 13b item 2b): full pages of exactly [`PAGE`] bytes,
+/// immutable and shared (`Arc`) between a file's current and durable content, then an owned
+/// tail of fewer than [`PAGE`] bytes. Appending never moves earlier bytes, and a sync of an
+/// append-only file shares the new full pages and copies only the tail's new bytes, so no
+/// operation copies or reallocates a whole file (the Phase 11 `Commit` maxima: whole-file copies
+/// of 64 MiB checkpoint files under the file system's one mutex, Phase 13 results).
+#[derive(Clone, Debug, Default)]
+struct Content {
+    full: Vec<Arc<Vec<u8>>>,
+    tail: Vec<u8>,
+}
+
+impl Content {
+    fn from_bytes(data: &[u8]) -> Self {
+        let mut content = Self::default();
+        content.append(data);
+        content
+    }
+
+    fn len(&self) -> usize {
+        self.full.len() * PAGE + self.tail.len()
+    }
+
+    fn append(&mut self, mut data: &[u8]) {
+        while !data.is_empty() {
+            let n = (PAGE - self.tail.len()).min(data.len());
+            if self.tail.capacity() < self.tail.len() + n {
+                // Small files grow by doubling; from the second page on a tail takes a whole
+                // page at once (growth copies stay within one page either way).
+                let want = if self.full.is_empty() {
+                    (self.tail.len() + n)
+                        .max(self.tail.capacity() * 2)
+                        .min(PAGE)
+                } else {
+                    PAGE
+                };
+                self.tail.reserve_exact(want - self.tail.len());
+            }
+            self.tail.extend_from_slice(&data[..n]);
+            data = &data[n..];
+            if self.tail.len() == PAGE {
+                self.full.push(Arc::new(std::mem::take(&mut self.tail)));
+            }
+        }
+    }
+
+    /// Bytes `start..end` (clamped to the length).
+    fn read(&self, start: usize, end: usize) -> Vec<u8> {
+        let end = end.min(self.len());
+        let mut out = Vec::with_capacity(end.saturating_sub(start));
+        let mut at = start;
+        while at < end {
+            let (page, offset) = (at / PAGE, at % PAGE);
+            let bytes: &[u8] = self.full.get(page).map_or(&self.tail, |p| p.as_slice());
+            let n = (bytes.len() - offset).min(end - at);
+            out.extend_from_slice(&bytes[offset..offset + n]);
+            at += n;
+        }
+        out
+    }
+
+    fn to_vec(&self) -> Vec<u8> {
+        self.read(0, self.len())
+    }
+
+    /// Makes `self` equal to `current`, of which it is a prefix (an append-only file synced
+    /// before): shares `current`'s newer full pages and copies its tail's new bytes.
+    fn sync_from(&mut self, current: &Content) {
+        let k = self.full.len();
+        debug_assert!(self.len() <= current.len());
+        debug_assert!(
+            k == 0
+                || Arc::ptr_eq(&self.full[k - 1], &current.full[k - 1])
+                || self.full[k - 1] == current.full[k - 1],
+            "durable content is a prefix of the current content"
+        );
+        if current.full.len() > k {
+            self.full.extend(current.full[k..].iter().cloned());
+            self.tail.clear();
+            self.tail.extend_from_slice(&current.tail);
+        } else {
+            let n = self.tail.len();
+            self.tail.extend_from_slice(&current.tail[n..]);
+        }
+    }
+
+    /// Heap bytes held, counting the full pages `shared` already counts once.
+    fn heap_bytes(&self, shared: Option<&Content>) -> usize {
+        let pages = self
+            .full
+            .iter()
+            .enumerate()
+            .filter(|(i, p)| {
+                !shared
+                    .and_then(|s| s.full.get(*i))
+                    .is_some_and(|q| Arc::ptr_eq(p, q))
+            })
+            .count();
+        pages * PAGE + self.tail.capacity() + self.full.capacity() * std::mem::size_of::<usize>()
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 struct FileObj {
-    current: Vec<u8>,
-    durable: Vec<u8>,
+    current: Content,
+    durable: Content,
     /// Byte ranges of `current` that a failed sync made un-persistable.
     lost: Vec<Range<usize>>,
 }
 
 impl FileObj {
     /// Current content with lost bytes zeroed: what a sync could ever persist.
-    fn persistable(&self) -> Vec<u8> {
-        let mut data = self.current.clone();
+    fn persistable(&self) -> Content {
+        if self.lost.is_empty() {
+            return self.current.clone();
+        }
+        let mut data = self.current.to_vec();
         for r in &self.lost {
             data[r.clone()].fill(0);
         }
-        data
+        Content::from_bytes(&data)
     }
 }
 
@@ -328,7 +439,12 @@ impl SimVfs {
                 continue;
             }
             let file = &inner.files[id];
-            let content = crash_content(&file.durable, &file.persistable(), &mut rng);
+            let content = crash_content(
+                &file.durable.to_vec(),
+                &file.persistable().to_vec(),
+                &mut rng,
+            );
+            let content = Content::from_bytes(&content);
             files.insert(
                 *id,
                 FileObj {
@@ -396,7 +512,7 @@ impl SimVfs {
         inner
             .files
             .values()
-            .map(|f| f.current.capacity() + f.durable.capacity())
+            .map(|f| f.current.heap_bytes(None) + f.durable.heap_bytes(Some(&f.current)))
             .sum()
     }
 
@@ -411,7 +527,7 @@ impl SimVfs {
         inner
             .durable
             .get(name)
-            .map(|id| inner.files[id].durable.clone())
+            .map(|id| inner.files[id].durable.to_vec())
     }
 
     /// Replaces the content of an existing file, current and durable (test helper for
@@ -420,8 +536,8 @@ impl SimVfs {
         let mut inner = self.lock();
         let id = inner.current[name];
         let file = inner.files.get_mut(&id).expect("file exists");
-        file.current = data.clone();
-        file.durable = data;
+        file.current = Content::from_bytes(&data);
+        file.durable = file.current.clone();
         file.lost.clear();
     }
 
@@ -619,7 +735,7 @@ impl VfsFile for SimFile {
     fn read_all(&self) -> Result<Vec<u8>> {
         let mut inner = self.vfs.lock();
         SimVfs::begin(&mut inner, "read", &self.name)?;
-        Ok(inner.files[&self.id].current.clone())
+        Ok(inner.files[&self.id].current.to_vec())
     }
 
     fn read_at(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
@@ -628,7 +744,7 @@ impl VfsFile for SimFile {
         let current = &inner.files[&self.id].current;
         let start = usize::try_from(offset).map_or(current.len(), |o| o.min(current.len()));
         let end = start.saturating_add(len).min(current.len());
-        Ok(current[start..end].to_vec())
+        Ok(current.read(start, end))
     }
 
     fn append(&mut self, data: &[u8]) -> Result<()> {
@@ -645,7 +761,7 @@ impl VfsFile for SimFile {
         let file = inner.files.get_mut(&self.id).expect("open file exists");
         match written {
             Some(n) => {
-                file.current.extend_from_slice(&data[..n]);
+                file.current.append(&data[..n]);
                 Err(Error::Io {
                     op: "append",
                     file: self.name.clone(),
@@ -653,7 +769,7 @@ impl VfsFile for SimFile {
                 })
             }
             None => {
-                file.current.extend_from_slice(data);
+                file.current.append(data);
                 let len = file.current.len();
                 inner.holds.len = len;
                 Ok(())
@@ -708,14 +824,12 @@ impl SimFile {
             });
         }
         if file.lost.is_empty() && file.durable.len() <= file.current.len() {
-            // Append-only without lost bytes: `durable` is a prefix of `current`; extend it
-            // instead of copying the whole file (Phase 7: sync per commit on large segments).
-            debug_assert!(
-                file.current
-                    .starts_with(&file.durable[..file.durable.len().min(64)])
-            );
-            let n = file.durable.len();
-            file.durable.extend_from_slice(&file.current[n..]);
+            // Append-only without lost bytes: `durable` is a prefix of `current`; share the
+            // new pages and copy the tail's new bytes (no whole-file copy, item 2b).
+            let FileObj {
+                current, durable, ..
+            } = file;
+            durable.sync_from(current);
         } else {
             file.durable = file.persistable();
         }

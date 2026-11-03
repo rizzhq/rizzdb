@@ -15,6 +15,7 @@ rand_chacha.workspace = true
 [dev-dependencies]
 nexdb-model.workspace = true
 proptest.workspace = true
+stats_alloc = "0.1"
 
 [lints]
 workspace = true
