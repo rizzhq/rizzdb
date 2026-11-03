@@ -721,7 +721,7 @@ so one corrupt table does not stall the others. Reads of other keys of the table
   stays. Since work item 9 a checkpoint flushes an LSM memtable only past the WAL bound
   (`checkpoint_wal_bytes / 2` held back) or in the cases listed there; with the checkpoint task
   this bound keeps the WAL that memtables hold back below `1.5 × checkpoint_wal_bytes` plus a
-  segment, and `checkpoint_flushing()` flushes every memtable.
+  segment and the frames in flight (below, "WAL retention bound"), and `checkpoint_flushing()` flushes every memtable.
 - **The flushing rule** (ADR 0017, deferred by Phase 10 to here): in-memory parts retained for old
   pins are flushed and released. For this authority, memtables never grow because of pins (they are
   bounded by `memtable_bytes` and flushed with every version a pin needs, which the pin then reads
@@ -872,8 +872,11 @@ WAL:
   frozen at `C`, `replay_from = C`), or held back less than `checkpoint_wal_bytes / 2` of WAL at
   the capture, measured from where its `replay_from` stands. With the checkpoint task (a
   checkpoint once `checkpoint_wal_bytes` were appended since the last capture), the WAL that LSM
-  memtables hold back is therefore below `1.5 × checkpoint_wal_bytes` plus one segment and the
-  frames appended during one checkpoint (before: `checkpoint_wal_bytes` plus the same), and the
+  memtables hold back is therefore below `1.5 × checkpoint_wal_bytes` plus one segment, the
+  frames appended during one checkpoint and the frames in flight when a position is read (the
+  WAL appended-bytes counter is one engine-wide atomic read `Relaxed`, so a position may lag
+  appends of other threads by the frames they are writing; code review of item 9, L2) (before:
+  `checkpoint_wal_bytes` plus the same), and the
   age rule still flushes every memtable at most `max_memtable_age` after its first entry. Without
   an executor and without caller checkpoints nothing bounds the WAL, as before. Entry-less tables
   are unchanged (their WAL is kept from `created_at` until the creating checkpoint).

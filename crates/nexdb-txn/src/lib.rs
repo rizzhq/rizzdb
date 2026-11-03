@@ -675,8 +675,11 @@ impl EngineInner {
         let wal_appended = durable.appended_counter();
         // The LSM authorities measure the WAL they hold back on this open's counter (work
         // item 9); every open builds its own environment.
+        // A reused environment would measure against another open's WAL positions (rule A's
+        // bound): an invariant violation, so a hard check in every build (code review of
+        // item 9, L3). Every open path builds a fresh environment.
         let fresh = lsm_env.wal.set(wal_appended.clone()).is_ok();
-        debug_assert!(fresh, "an LSM environment serves one engine open");
+        assert!(fresh, "an LSM environment serves one engine open");
         let progress = lsm_env.progress.clone();
         let clock_wake: std::sync::Arc<dyn Fn() + Send + Sync> =
             std::sync::Arc::new(move || progress.bump());
@@ -2176,8 +2179,9 @@ impl EngineInner {
     /// (clean tables are carried forward: their files kept, `replay_from` raised to `C`, except
     /// LSM tables whose small active memtable the checkpoint keeps in the WAL, Phase 13b work
     /// item 9: their entry is unchanged, so a reopen replays their memtable — at most about
-    /// `1.5 × LsmConfig::checkpoint_wal_bytes` of WAL with the checkpoint task, plus at most
-    /// `max_memtable_age` of commits; [`Self::checkpoint_flushing`] flushes every memtable). A
+    /// `1.5 × LsmConfig::checkpoint_wal_bytes` of WAL with the checkpoint task, plus a
+    /// segment, the frames appended during a checkpoint and those in flight when the WAL
+    /// position is read, and at most `max_memtable_age` of commits; [`Self::checkpoint_flushing`] flushes every memtable). A
     /// no-op when the current manifest is at `C` and no table is dirty. An error leaves the
     /// engine usable and the previous manifest in force (ADR 0012); the files the attempt
     /// created are retired.
@@ -2191,9 +2195,13 @@ impl EngineInner {
     }
 
     /// [`Self::checkpoint`] that first freezes the active memtable of every LSM table (one
-    /// maintenance-priority commit-section step each), so the checkpoint flushes them all and
-    /// every component's `replay_from` reaches the checkpoint: a reopen right after it replays
-    /// no LSM memtable from the WAL. A plain checkpoint keeps small memtables in the WAL
+    /// maintenance-priority commit-section step each), so the checkpoint flushes them all:
+    /// without concurrent commits every component's `replay_from` reaches the checkpoint and a
+    /// reopen right after it replays no LSM memtable from the WAL. Commits that land between a
+    /// table's freeze and the checkpoint's capture go to a new active memtable, which the
+    /// checkpoint may keep in the WAL like a plain one (rule A; code review of item 9, L1), so
+    /// under concurrent commits it bounds the replay as a plain checkpoint does, from the
+    /// freeze on. A plain checkpoint keeps small memtables in the WAL
     /// (Phase 13b work item 9; a reopen then replays at most about `1.5 ×
     /// LsmConfig::checkpoint_wal_bytes` of WAL for them, plus at most `max_memtable_age` of
     /// commits).
