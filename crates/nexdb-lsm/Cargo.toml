@@ -20,6 +20,8 @@ nexdb-model.workspace = true
 proptest.workspace = true
 rand.workspace = true
 rand_chacha.workspace = true
+# Already in the workspace (nexdb-bench): counts allocations for the block charge test.
+stats_alloc = "0.1"
 
 [lints]
 workspace = true

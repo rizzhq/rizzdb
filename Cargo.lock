@@ -348,6 +348,7 @@ dependencies = [
  "proptest",
  "rand 0.9.5",
  "rand_chacha",
+ "stats_alloc",
 ]
 
 [[package]]

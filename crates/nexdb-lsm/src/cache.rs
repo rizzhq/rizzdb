@@ -1,0 +1,291 @@
+//! The block cache (Phase 13b spec, "Block cache"; LevelDB `util/cache.cc`: a sharded LRU with
+//! byte charges).
+//!
+//! Decoded data blocks keyed by `(file id, block offset)`, in 16 shards, each a `Mutex` over a
+//! map and an LRU order by tick. The capacity in bytes is split evenly across the shards; a
+//! block's charge is twice its encoded length (an estimate of the decoded size, checked against
+//! real allocations in `tests/block_charge.rs`). `get` and `insert` hold one shard for
+//! O(log n). Eviction drops the cache's `Arc`: a reader holding the block keeps it. Only data
+//! blocks are cached (index, filter and properties are pinned in their run handle); a file's
+//! blocks are evicted when its handle drops, one shard hold per block. The commit section never
+//! takes a shard lock (it does not read), so shards are untimed leaves outside ADR 0019.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use nexdb_log::files::FileId;
+
+use crate::run::Block;
+
+/// Shards of a cache.
+pub const SHARDS: usize = 16;
+
+/// The charge of a block: twice its encoded length.
+pub fn charge(block: &Block) -> u64 {
+    2 * block.encoded_len() as u64
+}
+
+type Key = (FileId, u64);
+
+#[derive(Default)]
+struct Shard {
+    map: HashMap<Key, (Arc<Block>, u64)>,
+    /// LRU order: tick → key (the smallest tick is the least recently used).
+    order: BTreeMap<u64, Key>,
+    tick: u64,
+    bytes: u64,
+}
+
+impl Shard {
+    fn touch(&mut self, key: Key) -> Option<Arc<Block>> {
+        self.tick += 1;
+        let tick = self.tick;
+        let (block, old) = self.map.get_mut(&key)?;
+        self.order.remove(old);
+        *old = tick;
+        self.order.insert(tick, key);
+        Some(block.clone())
+    }
+
+    fn remove(&mut self, key: &Key) -> Option<Arc<Block>> {
+        let (block, tick) = self.map.remove(key)?;
+        self.order.remove(&tick);
+        self.bytes -= charge(&block);
+        Some(block)
+    }
+}
+
+/// What a cache did (exit criterion 9: hit rate).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CacheStats {
+    /// Lookups that found the block.
+    pub hits: u64,
+    /// Lookups that did not.
+    pub misses: u64,
+    /// Blocks evicted for capacity (not by `evict_file`).
+    pub evictions: u64,
+    /// Blocks inserted.
+    pub inserts: u64,
+    /// Charged bytes held.
+    pub bytes: u64,
+    /// Blocks held.
+    pub blocks: u64,
+}
+
+/// A sharded LRU cache of decoded data blocks with byte charges.
+pub struct BlockCache {
+    shards: Box<[Mutex<Shard>]>,
+    shard_capacity: u64,
+    hits: AtomicU64,
+    misses: AtomicU64,
+    evictions: AtomicU64,
+    inserts: AtomicU64,
+}
+
+impl std::fmt::Debug for BlockCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BlockCache")
+            .field("shard_capacity", &self.shard_capacity)
+            .field("stats", &self.stats())
+            .finish_non_exhaustive()
+    }
+}
+
+impl BlockCache {
+    /// A cache of `capacity` charged bytes, split evenly across [`SHARDS`] shards. A block whose
+    /// charge exceeds a shard's capacity is not cached (the reader keeps its own copy).
+    pub fn new(capacity: u64) -> Self {
+        Self::with_shards(capacity, SHARDS)
+    }
+
+    /// A cache with `shards` shards (tests use one, for a deterministic LRU order).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `shards` is 0.
+    pub fn with_shards(capacity: u64, shards: usize) -> Self {
+        assert!(shards > 0, "a cache has a shard");
+        Self {
+            shards: (0..shards).map(|_| Mutex::new(Shard::default())).collect(),
+            shard_capacity: capacity / shards as u64,
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+            evictions: AtomicU64::new(0),
+            inserts: AtomicU64::new(0),
+        }
+    }
+
+    fn shard(&self, key: &Key) -> MutexGuard<'_, Shard> {
+        let h = crate::hash::xxh64(
+            &[key.0.get().to_le_bytes(), key.1.to_le_bytes()].concat(),
+            0,
+        );
+        // Below SHARDS.
+        #[allow(clippy::cast_possible_truncation)]
+        let i = (h % self.shards.len() as u64) as usize;
+        self.shards[i]
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The block at `offset` of `file`, if cached (it becomes the most recently used).
+    pub fn get(&self, file: FileId, offset: u64) -> Option<Arc<Block>> {
+        let found = self.shard(&(file, offset)).touch((file, offset));
+        let counter = if found.is_some() {
+            &self.hits
+        } else {
+            &self.misses
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+        found
+    }
+
+    /// Caches `block` (replacing a cached copy), then evicts least recently used blocks of its
+    /// shard until the shard is within its capacity. Evicted blocks are dropped by the shard
+    /// only after the lock is released.
+    pub fn insert(&self, file: FileId, offset: u64, block: Arc<Block>) {
+        let c = charge(&block);
+        if c > self.shard_capacity {
+            return;
+        }
+        let key = (file, offset);
+        let mut evicted = Vec::new();
+        let replaced;
+        {
+            let mut s = self.shard(&key);
+            replaced = s.remove(&key);
+            s.tick += 1;
+            let tick = s.tick;
+            s.map.insert(key, (block, tick));
+            s.order.insert(tick, key);
+            s.bytes += c;
+            while s.bytes > self.shard_capacity {
+                let (_, lru) = s.order.pop_first().expect("over capacity, so not empty");
+                let (b, _) = s.map.remove(&lru).expect("ordered keys are mapped");
+                s.bytes -= charge(&b);
+                evicted.push(b);
+            }
+        }
+        self.inserts.fetch_add(1, Ordering::Relaxed);
+        self.evictions
+            .fetch_add(evicted.len() as u64, Ordering::Relaxed);
+        drop((evicted, replaced));
+    }
+
+    /// Evicts the blocks of `file` at `offsets` (a run handle's blocks, when it drops); one
+    /// shard hold per block.
+    pub fn evict_file(&self, file: FileId, offsets: impl IntoIterator<Item = u64>) {
+        for offset in offsets {
+            let key = (file, offset);
+            // Dropped after the shard lock is released.
+            let removed = self.shard(&key).remove(&key);
+            drop(removed);
+        }
+    }
+
+    /// Counters and current contents.
+    pub fn stats(&self) -> CacheStats {
+        let (mut bytes, mut blocks) = (0, 0);
+        for s in &self.shards {
+            let s = s.lock().unwrap_or_else(PoisonError::into_inner);
+            bytes += s.bytes;
+            blocks += s.map.len() as u64;
+        }
+        CacheStats {
+            hits: self.hits.load(Ordering::Relaxed),
+            misses: self.misses.load(Ordering::Relaxed),
+            evictions: self.evictions.load(Ordering::Relaxed),
+            inserts: self.inserts.load(Ordering::Relaxed),
+            bytes,
+            blocks,
+        }
+    }
+
+    /// The capacity of one shard in charged bytes.
+    pub fn shard_capacity(&self) -> u64 {
+        self.shard_capacity
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::run::Tree;
+
+    /// A decoded key-tree block of `n` tombstones (keys `k0000`, ...).
+    pub(crate) fn block(n: u32) -> Arc<Block> {
+        let mut b = Vec::new();
+        for i in 0..n {
+            let key = format!("k{i:04}");
+            b.extend_from_slice(&(key.len() as u32).to_le_bytes());
+            b.extend_from_slice(key.as_bytes());
+            b.extend_from_slice(&1u64.to_le_bytes());
+            b.push(0);
+        }
+        b.extend_from_slice(&n.to_le_bytes());
+        let crc = crc32c::crc32c(&b);
+        b.extend_from_slice(&crc.to_le_bytes());
+        Arc::new(Block::decode(&b, Tree::Keys).unwrap())
+    }
+
+    /// LRU order within a shard, byte charges, capacity evictions, hits and misses.
+    #[test]
+    fn lru_order_and_charges() {
+        let b = block(4);
+        let c = charge(&b);
+        assert_eq!(c, 2 * b.encoded_len() as u64);
+        let cache = BlockCache::with_shards(3 * c, 1);
+        let f = FileId(1);
+        for off in [10, 20, 30] {
+            cache.insert(f, off, block(4));
+        }
+        assert_eq!(cache.stats().bytes, 3 * c);
+        assert!(cache.get(f, 10).is_some(), "10 becomes the most recent");
+        cache.insert(f, 40, block(4));
+        assert!(cache.get(f, 20).is_none(), "20 was the least recently used");
+        for off in [10, 30, 40] {
+            assert!(cache.get(f, off).is_some(), "{off}");
+        }
+        // Re-inserting a cached block replaces it without growing the charge.
+        cache.insert(f, 40, block(4));
+        let s = cache.stats();
+        assert_eq!((s.blocks, s.bytes, s.evictions), (3, 3 * c, 1));
+        assert_eq!((s.hits, s.misses, s.inserts), (4, 1, 5));
+        // A larger block evicts as many as needed.
+        cache.insert(f, 50, block(9));
+        let s = cache.stats();
+        assert!(s.bytes <= 3 * c, "{s:?}");
+        assert!(cache.get(f, 50).is_some());
+        // A block above the shard capacity is not cached.
+        cache.insert(f, 60, block(40));
+        assert!(cache.get(f, 60).is_none());
+    }
+
+    /// Eviction drops only the cache's reference: a reader keeps its block; `evict_file`
+    /// removes exactly that file's blocks.
+    #[test]
+    fn readers_keep_evicted_blocks_and_files_evict_alone() {
+        let cache = BlockCache::new(1 << 20);
+        for off in 0..50 {
+            cache.insert(FileId(1), off, block(3));
+            cache.insert(FileId(2), off, block(3));
+        }
+        let held = cache.get(FileId(1), 7).unwrap();
+        cache.evict_file(FileId(1), 0..50);
+        let s = cache.stats();
+        assert_eq!(s.blocks, 50);
+        assert_eq!(s.evictions, 0, "file evictions are not capacity evictions");
+        assert!(cache.get(FileId(1), 7).is_none());
+        assert!(cache.get(FileId(2), 7).is_some());
+        assert_eq!((held.len(), held.key(2)), (3, &b"k0002"[..]));
+        // Capacity: 16 shards of 1 KiB; every shard stays within its share.
+        let small = BlockCache::new(16 * 1024);
+        for off in 0..1_000 {
+            small.insert(FileId(3), off, block(3));
+        }
+        let s = small.stats();
+        assert!(s.bytes <= 16 * 1024 && s.evictions > 0, "{s:?}");
+        assert!(s.blocks >= 16, "every shard holds blocks: {s:?}");
+    }
+}

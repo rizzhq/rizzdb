@@ -958,6 +958,46 @@ Clarifications made during implementation (added by implementation commits).
    further values of the C implementation; the implementation was also compared out of tree
    with `twox-hash` 2.1.5 for every length 0–299 and four seeds (identical).
 
+**Item 3** (decided by agent judgment (delegated 2026-11-02)):
+
+1. **Delta-log additions** (`DeltaRoot`): `newest_at(seq, at)`, `versions_of(seq)` and
+   `cursor(after) -> DeltaCursor` (an iterator of `(seq, ts, Option<u32>)`) see the entries with
+   `t0 < ts`, like `fetch` and `merge_scan` (`t0 = 0` for the memtable's empty segment). An
+   absent row costs one row-set test; `newest_at` passes the tail once and binary-searches each
+   run. The cursor gathers one row at a time from every run and a sorted copy of the tail, so
+   its order within a row is ts descending without a heap. `values(entry)` returns every column
+   of a put. `heap_bytes()` is an O(1)-in-entries estimate from slot sizes (chunks, arena slots
+   plus the string and JSON bytes the writer now counts, run and tail entries, row set, shadow
+   prefix; 32 B per overflow string for the writer's interning map); a unit test bounds it
+   against the payload.
+2. **`SetOnce`, `Arena` and `ArenaWriter` are public** (`ArenaWriter::new/push/arena/len`,
+   `Arena::get/chunks/chunk_entries`); `SetOnce` gained `Default`.
+3. **A commit can hold a tombstone and a put of one key at one timestamp** (a transaction
+   deletes the row owning a key and inserts another row with it; the spec's apply appends both
+   at `ts`, in `RowId` order). The key log resolves the pair to the put (the key's state after
+   the commit): seals and merges keep one entry per `(key, ts)`, and `newest_at` and the cursor
+   resolve pairs that a seal split across sources. So a flush never pushes two entries at one
+   `(key, ts)`, which the run writer forbids. Item 5's apply needs no special order.
+4. **Key log layout:** entries live in one `Arena<(Arc<[u8]>, ts, owner | TOMBSTONE)>` in log
+   order; sealed runs hold sorted copies of their entries (the keys' `Arc`s shared), merged with
+   the delta log's `RunMergePolicy`; one key log per memtable, so it has no generation.
+   `KeyLogWriter::{new(chunk_entries, tail_bound), append(key, ts, Option<owner>), root,
+   install_merged_run, seal_stats}`; `KeyLogRoot::{newest_at, cursor(Bound<&[u8]>), merge_runs,
+   heap_bytes, len, tail_len, run_tiers}`.
+5. **Block cache:** `BlockCache::new(capacity)` (16 shards; `with_shards` for tests), shard by
+   XXH64 of `(file id, offset)`; a block whose charge exceeds a shard's capacity is not cached;
+   replacing a cached block is not an eviction; evicted and replaced blocks are dropped after the
+   shard lock is released. `RunHandle::with_cache(cache)` routes `get` and cursors through
+   `RunHandle::block(i)` (`read_block` bypasses the cache); the handle's `Drop` evicts its blocks
+   by the index's offsets, one shard hold per block. The ±50 % charge check
+   (`tests/block_charge.rs`) uses `stats_alloc` as a dev-dependency (already in the workspace
+   through `nexdb-bench`, no new crate): decoded/charge = 1.32 for five-column rows, 0.67 for
+   integer keys.
+6. **Loom:** the spec names no key-log model; `loom_key_log_publishes_whole_commits` (a commit
+   with a delete-insert pair across an arena chunk and a seal, published through a mutex, is
+   seen whole) is added and runs with `cargo test -p nexdb-lsm --release --lib loom` under
+   `--cfg loom`.
+
 ## Review log
 
 | Item | Source | Finding (file:line) | Resolution |
