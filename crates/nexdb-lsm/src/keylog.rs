@@ -622,37 +622,56 @@ mod loom_tests {
 
     use super::KeyLogWriter;
 
-    /// A two-entry commit (crossing an arena chunk, sealed into a run, with a delete and an
-    /// insert of one key) published through a mutex is seen whole or not at all, never as an
-    /// unset slot: `newest_at` and the cursor agree.
+    /// What a root of the first `len` entries of the model's log answers: `newest_at` of keys
+    /// `a` and `b`, and the cursor's entries.
+    fn check(root: &super::KeyLogRoot) {
+        let at = Timestamp::new(10);
+        let (a, b) = (root.newest_at(b"a", at), root.newest_at(b"b", at));
+        let entries: Vec<_> = root.cursor(Bound::Unbounded).collect();
+        let t = Timestamp::new;
+        let expected = match root.len() {
+            1 => (Some((t(1), Some(1))), None),
+            2 => (Some((t(1), Some(1))), Some((t(2), Some(2)))),
+            3 => (Some((t(3), None)), Some((t(2), Some(2)))),
+            n => panic!("a root of {n} entries"),
+        };
+        assert_eq!((a, b), expected, "root of {} entries", root.len());
+        assert_eq!(entries.len(), root.len());
+    }
+
+    /// Publication mid-chunk (review of 13b items 2–3: the first model explored almost
+    /// nothing). Arena chunks of 2 slots, a seal at 3 entries. The writer publishes a root of 1
+    /// entry (slot 0 of chunk 0) through a mutex, then appends into the same, shared chunk
+    /// (slot 1) after the publication, publishes 2 entries, appends a third (a new chunk and a
+    /// seal) and publishes 3. A reader loads two roots while the writer runs: each answers
+    /// exactly its own entries (never a slot set after it, never an unset one), the second
+    /// covers the first, and the first still answers the same after the second is loaded.
+    /// Checked by hand: fails (unset slot) when the writer publishes a root covering an entry
+    /// before appending it (`root.len += 1` before `append`).
     #[test]
     fn loom_key_log_publishes_whole_commits() {
         let mut builder = loom::model::Builder::new();
         builder.preemption_bound = Some(3);
         builder.check(|| {
-            let mut writer = KeyLogWriter::new(1, 2);
-            writer.append(Arc::from(&b"k"[..]), Timestamp::new(1), Some(1));
+            let mut writer = KeyLogWriter::new(2, 3);
+            writer.append(Arc::from(&b"a"[..]), Timestamp::new(1), Some(1));
             let cell = Arc::new(Mutex::new(writer.root()));
             let published = cell.clone();
             let thread = loom::thread::spawn(move || {
-                writer.append(Arc::from(&b"k"[..]), Timestamp::new(2), None);
-                writer.append(Arc::from(&b"k"[..]), Timestamp::new(2), Some(2));
+                // Slot 1 of the chunk the published root shares.
+                writer.append(Arc::from(&b"b"[..]), Timestamp::new(2), Some(2));
+                *published.lock().unwrap() = writer.root();
+                // A new chunk; the tail of 3 entries is sealed into a run.
+                writer.append(Arc::from(&b"a"[..]), Timestamp::new(3), None);
+                assert_eq!(writer.seal_stats().seals, 1);
                 *published.lock().unwrap() = writer.root();
             });
-            let root = cell.lock().unwrap().clone();
-            let newest = root.newest_at(b"k", Timestamp::new(2));
-            let entries: Vec<_> = root.cursor(Bound::Unbounded).collect();
-            match root.len() {
-                1 => {
-                    assert_eq!(newest, Some((Timestamp::new(1), Some(1))));
-                    assert_eq!(entries.len(), 1);
-                }
-                3 => {
-                    assert_eq!(newest, Some((Timestamp::new(2), Some(2))));
-                    assert_eq!(entries.len(), 2, "the commit's pair resolves to its put");
-                }
-                n => panic!("a root of {n} entries"),
-            }
+            let first = cell.lock().unwrap().clone();
+            check(&first);
+            let second = cell.lock().unwrap().clone();
+            check(&second);
+            assert!(second.len() >= first.len());
+            check(&first);
             thread.join().unwrap();
         });
     }

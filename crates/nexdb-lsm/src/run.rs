@@ -26,7 +26,7 @@
 use std::cmp::Ordering;
 use std::sync::Arc;
 
-use nexdb_core::{Error, Result, Row, TableId, Timestamp};
+use nexdb_core::{Error, Result, Row, TableId, Timestamp, Value};
 use nexdb_log::codec::{Reader, Writer, get_row, put_row};
 use nexdb_log::files::{
     FileId, FileKind, FileRef, HEADER_LEN, check_header, encode_header, file_name,
@@ -186,7 +186,8 @@ pub struct RunProps {
 }
 
 impl RunProps {
-    fn encode_into(&self, out: &mut Vec<u8>) {
+    /// Appends the persisted layout to `out` (the writer's; public for tests that craft runs).
+    pub fn encode_into(&self, out: &mut Vec<u8>) {
         let mut w = Writer::new();
         w.u64(self.entries);
         w.u64(self.distinct_keys);
@@ -749,6 +750,33 @@ pub struct Block {
     ts: Box<[u64]>,
     values: Box<[Option<RunValue>]>,
     encoded_len: usize,
+    /// Heap bytes of the decoded block (the cache's charge), see [`Block::charge`].
+    charge: u64,
+}
+
+/// Heap bytes of an `Arc<str>` of `len` bytes (counts, then the bytes, padded to 8).
+fn arc_str_bytes(len: usize) -> usize {
+    (16 + len).next_multiple_of(8)
+}
+
+/// Heap bytes a decoded put value holds outside its slot: a row's `Arc<[Value]>` and the
+/// `Arc<str>` of each text and JSON value.
+fn value_heap_bytes(value: &RunValue) -> usize {
+    match value {
+        RunValue::Owner(_) => 0,
+        RunValue::Row(row) => {
+            16 + std::mem::size_of_val(row.values())
+                + row
+                    .values()
+                    .iter()
+                    .map(|v| match v {
+                        Value::Text(s) => arc_str_bytes(s.len()),
+                        Value::Json(j) => arc_str_bytes(j.as_str().len()),
+                        Value::Null | Value::Bool(_) | Value::Int64(_) | Value::Float64(_) => 0,
+                    })
+                    .sum::<usize>()
+        }
+    }
 }
 
 impl Block {
@@ -773,6 +801,7 @@ impl Block {
         let mut ts = Vec::with_capacity(count);
         let mut values = Vec::with_capacity(count);
         let mut prev: Option<(usize, Timestamp)> = None;
+        let mut value_heap = 0;
         for _ in 0..count {
             let key = get_bytes(&mut r)?;
             let t = Timestamp::new(r.u64()?);
@@ -797,15 +826,24 @@ impl Block {
             keys.extend_from_slice(key);
             key_ends.push(u32::try_from(keys.len()).map_err(|_| "block keys too long")?);
             ts.push(t.get());
+            value_heap += value.as_ref().map_or(0, value_heap_bytes);
             values.push(value);
         }
         r.finish()?;
+        // The cache holds an `Arc<Block>`: its counts and the struct, then the arrays and the
+        // values' own allocations.
+        let charge = 16
+            + std::mem::size_of::<Self>()
+            + keys.len()
+            + count * (4 + 8 + std::mem::size_of::<Option<RunValue>>())
+            + value_heap;
         Ok(Self {
             keys: keys.into(),
             key_ends: key_ends.into(),
             ts: ts.into(),
             values: values.into(),
             encoded_len: bytes.len(),
+            charge: charge as u64,
         })
     }
 
@@ -853,9 +891,18 @@ impl Block {
         lo
     }
 
-    /// The block's length on disk, trailer included (the cache charges twice this).
+    /// The block's length on disk, trailer included.
     pub fn encoded_len(&self) -> usize {
         self.encoded_len
+    }
+
+    /// The block's charge in the cache: its decoded heap bytes, computed by
+    /// [`Block::decode`] from the real sizes (the `Arc<Block>` and the struct, the key, offset,
+    /// timestamp and value arrays, each row's `Arc<[Value]>` and its text and JSON
+    /// `Arc<str>`s; no allocator overhead). Review of 13b items 2–3 (2026-11-03): twice the
+    /// encoded length underestimated wide, NULL, bool and short-text rows about 4×.
+    pub fn charge(&self) -> u64 {
+        self.charge
     }
 }
 
@@ -1004,6 +1051,28 @@ impl RunHandle {
                 "max_key is not the last key".into(),
             ));
         }
+        // Tie the skipping properties to the data (review of 13b items 2–3): every block holds
+        // 1 to `MAX_BLOCK_ENTRIES` entries, and the filter has at least a bit per distinct key
+        // (else a lookup's "certainly not" could hide keys). `min_key` is checked against
+        // block 0 when it is read; the entry count against the blocks by a full scan in debug
+        // builds (`RunCursor`).
+        let blocks = index.count as u64;
+        if props.entries < blocks || props.entries > blocks * MAX_BLOCK_ENTRIES as u64 {
+            return Err(corrupt(
+                f.props_offset,
+                format!("properties entries {} for {blocks} blocks", props.entries),
+            ));
+        }
+        if filter.bits() < props.distinct_keys {
+            return Err(corrupt(
+                f.filter_offset,
+                format!(
+                    "filter of {} bits for {} distinct keys",
+                    filter.bits(),
+                    props.distinct_keys
+                ),
+            ));
+        }
         let mismatch = [
             ("entries", props.entries == run.entries),
             ("data_bytes", props.data_bytes == run.data_bytes),
@@ -1138,6 +1207,9 @@ impl RunHandle {
             if entry_cmp((p.last_key, p.last_ts), (block.key(0), block.ts(0))) != Ordering::Less {
                 return Err(corrupt("first entry not after the previous block".into()));
             }
+        } else if block.key(0) != &*self.props.min_key {
+            // The last block's last key is `max_key` through the index (checked at open).
+            return Err(corrupt("first key differs from min_key".into()));
         }
         Ok(block)
     }
@@ -1199,6 +1271,10 @@ pub struct RunCursor {
     block_index: usize,
     block: Option<Arc<Block>>,
     pos: usize,
+    /// Entries passed since `Seek::First` (debug builds: checked against `props.entries` at
+    /// the end; `None` for other seeks).
+    #[cfg(debug_assertions)]
+    scanned: Option<u64>,
 }
 
 impl RunCursor {
@@ -1210,6 +1286,8 @@ impl RunCursor {
             run,
             block: None,
             pos: 0,
+            #[cfg(debug_assertions)]
+            scanned: matches!(to, Seek::First).then_some(0),
         };
         if let Some(b) = c.run.index.search(&before) {
             let block = c.run.block(b)?;
@@ -1238,6 +1316,10 @@ impl RunCursor {
             return Ok(());
         };
         self.pos += 1;
+        #[cfg(debug_assertions)]
+        if let Some(n) = &mut self.scanned {
+            *n += 1;
+        }
         if self.pos < block.len() {
             return Ok(());
         }
@@ -1246,6 +1328,20 @@ impl RunCursor {
         self.block_index += 1;
         if self.block_index < self.run.index.count {
             self.block = Some(self.run.block(self.block_index)?);
+        }
+        #[cfg(debug_assertions)]
+        if self.block.is_none()
+            && let Some(n) = self.scanned
+            && n != self.run.props.entries
+        {
+            return Err(Error::StorageCorrupted {
+                file: self.run.name.clone(),
+                offset: 0,
+                reason: format!(
+                    "{n} entries in the blocks, properties {}",
+                    self.run.props.entries
+                ),
+            });
         }
         Ok(())
     }

@@ -3,8 +3,8 @@
 //!
 //! Decoded data blocks keyed by `(file id, block offset)`, in 16 shards, each a `Mutex` over a
 //! map and an LRU order by tick. The capacity in bytes is split evenly across the shards; a
-//! block's charge is twice its encoded length (an estimate of the decoded size, checked against
-//! real allocations in `tests/block_charge.rs`). `get` and `insert` hold one shard for
+//! block's charge is its decoded heap bytes, computed at decode from the real sizes (checked
+//! against real allocations in `tests/block_charge.rs`). `get` and `insert` hold one shard for
 //! O(log n). Eviction drops the cache's `Arc`: a reader holding the block keeps it. Only data
 //! blocks are cached (index, filter and properties are pinned in their run handle); a file's
 //! blocks are evicted when its handle drops, one shard hold per block. The commit section never
@@ -21,9 +21,9 @@ use crate::run::Block;
 /// Shards of a cache.
 pub const SHARDS: usize = 16;
 
-/// The charge of a block: twice its encoded length.
+/// The charge of a block: its decoded heap bytes ([`Block::charge`]).
 pub fn charge(block: &Block) -> u64 {
-    2 * block.encoded_len() as u64
+    block.charge()
 }
 
 type Key = (FileId, u64);
@@ -234,7 +234,9 @@ mod tests {
     fn lru_order_and_charges() {
         let b = block(4);
         let c = charge(&b);
-        assert_eq!(c, 2 * b.encoded_len() as u64);
+        // Four 5-byte keys, their offsets, timestamps and value slots, and the `Arc<Block>`.
+        let slots = 4 * (5 + 4 + 8 + std::mem::size_of::<Option<crate::RunValue>>());
+        assert_eq!(c, (16 + std::mem::size_of::<Block>() + slots) as u64);
         let cache = BlockCache::with_shards(3 * c, 1);
         let f = FileId(1);
         for off in [10, 20, 30] {

@@ -464,6 +464,104 @@ fn run_ref_cross_check() {
     ));
 }
 
+/// Rewrites the meta region of `data` with `edit` applied to the filter bytes and the
+/// properties, recomputing the meta CRC, the footer and its CRC: a CRC-valid run, with the
+/// `RunRef` the manifest would name.
+fn recraft(
+    data: &[u8],
+    run: &RunRef,
+    edit: impl FnOnce(&mut Vec<u8>, &mut RunProps),
+) -> (Vec<u8>, RunRef) {
+    let f = data.len() - 64;
+    let u32_at = |at: usize| u32::from_le_bytes(data[f + at..f + at + 4].try_into().unwrap());
+    let index_offset = u64_at(data, f) as usize;
+    let index_len = u32_at(8) as usize;
+    let filter_len = u32_at(20) as usize;
+    let props_len = u32_at(36) as usize;
+    let filter_offset = index_offset + index_len;
+    let props_offset = filter_offset + filter_len;
+    let mut filter = data[filter_offset..props_offset].to_vec();
+    let mut props = RunProps::decode(&data[props_offset..props_offset + props_len]).unwrap();
+    edit(&mut filter, &mut props);
+    let mut out = data[..filter_offset].to_vec();
+    out.extend_from_slice(&filter);
+    let props_offset = out.len();
+    props.encode_into(&mut out);
+    let mut footer = data[f..].to_vec();
+    footer[12..20].copy_from_slice(&(filter_offset as u64).to_le_bytes());
+    footer[20..24].copy_from_slice(&(filter.len() as u32).to_le_bytes());
+    footer[28..36].copy_from_slice(&(props_offset as u64).to_le_bytes());
+    footer[36..40].copy_from_slice(&((out.len() - props_offset) as u32).to_le_bytes());
+    let meta_crc = crc32c::crc32c(&out[index_offset..]);
+    footer[40..44].copy_from_slice(&meta_crc.to_le_bytes());
+    let footer_crc = crc32c::crc32c(&footer[..60]);
+    footer[60..64].copy_from_slice(&footer_crc.to_le_bytes());
+    out.extend_from_slice(&footer);
+    let mut run = run.clone();
+    run.file.len = out.len() as u64;
+    run.file.footer_crc = footer_crc;
+    run.entries = props.entries;
+    run.min_key = props.min_key.clone();
+    run.max_key = props.max_key.clone();
+    (out, run)
+}
+
+/// Review of 13b items 2–3: CRC-valid runs whose skipping properties disagree with their data
+/// fail as `StorageCorrupted`: a `min_key` below block 0's first key (when block 0 is read), a
+/// filter with fewer bits than distinct keys and an entry count outside what the blocks can
+/// hold (at open), and (debug builds) an entry count the blocks do not sum to (at the end of a
+/// full scan).
+#[test]
+fn properties_are_tied_to_the_data() {
+    let (entries, data, run) = fixture();
+    // The recrafted original opens and scans.
+    let (same, same_run) = recraft(&data, &run, |_, _| {});
+    assert_eq!(same, data);
+    let h = Arc::new(RunHandle::open(&with_content(&same), &same_run, Tree::Keys, TABLE).unwrap());
+    assert_eq!(scan(&h).unwrap(), entries.len());
+    let blocks = h.block_count() as u64;
+    drop(h);
+
+    let (d, r) = recraft(&data, &run, |_, p| p.min_key = b"key".to_vec().into());
+    let h = RunHandle::open(&with_content(&d), &r, Tree::Keys, TABLE).unwrap();
+    let e = h.read_block(0).unwrap_err();
+    assert!(reason(&e).contains("min_key"), "{e:?}");
+    assert!(h.read_block(1).is_ok());
+
+    // A 64-bit filter of all ones for 70 distinct keys.
+    let (d, r) = recraft(&data, &run, |f, p| {
+        *f = [1u8]
+            .into_iter()
+            .chain(64u64.to_le_bytes())
+            .chain([0xff; 8])
+            .collect();
+        p.shadowed -= 70 - p.distinct_keys;
+        p.distinct_keys = 70;
+    });
+    let e = RunHandle::open(&with_content(&d), &r, Tree::Keys, TABLE).unwrap_err();
+    assert!(reason(&e).contains("filter of 64 bits"), "{e:?}");
+
+    let (d, r) = recraft(&data, &run, |_, p| {
+        p.entries += 1024 * blocks;
+        p.shadowed += 1024 * blocks;
+    });
+    let e = RunHandle::open(&with_content(&d), &r, Tree::Keys, TABLE).unwrap_err();
+    assert!(reason(&e).contains("properties entries"), "{e:?}");
+
+    let (d, r) = recraft(&data, &run, |_, p| {
+        p.entries += 1;
+        p.shadowed += 1;
+    });
+    let h = Arc::new(RunHandle::open(&with_content(&d), &r, Tree::Keys, TABLE).unwrap());
+    let scanned = scan(&h);
+    if cfg!(debug_assertions) {
+        let e = scanned.unwrap_err();
+        assert!(reason(&e).contains("entries in the blocks"), "{e:?}");
+    } else {
+        assert_eq!(scanned.unwrap(), entries.len());
+    }
+}
+
 /// The header carries the 13a envelope, the tree and the table; the footer the id and magic;
 /// a handle calls its retire hook once, with its id, when it drops.
 #[test]
