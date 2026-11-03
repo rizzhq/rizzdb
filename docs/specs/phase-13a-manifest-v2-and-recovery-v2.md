@@ -920,8 +920,8 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
 | 1 | `nexdb-log` formats: `FileId`, `FileKind`, `FileRef`, names, envelope and small-file footer; manifest format 2 codec with every entry kind (incl. LSM `Tree`/`RunRef`, derived) and the decode rules, `AnyManifest`, `newest_valid_manifest` over both formats; proptests. New files `files.rs`, `manifest.rs` | Exit criterion 1; codec rows of the test plan | — | Reviewed | e83011d, e934256 |
-| 2 | `nexdb-log` components: `CatalogHistory` (`history.rs`); system file codec; streaming `TableFileWriter`/`TableFileReader` with the chunk contract and `max_buffered` (`components.rs`) | Exit criterion 9; history and table-file tests | 1 | Implemented | 96f1eb6 |
-| 3 | `Checkpointer` v2: current `ManifestV2`, `allocate` with lease extension, `install`, `RetireQueue`, `cleanup` (retired, manifests, P0 files, segments by `min_replay_from`), bootstrap in format 2, extended `holds_data`; `write`/`write_from` as full-state wrappers; crash-at-every-op unit tests with synthetic components (`checkpoint.rs`) | Exit criteria 7 (lease part), 8 | 1, 2 | Pending | |
+| 2 | `nexdb-log` components: `CatalogHistory` (`history.rs`); system file codec; streaming `TableFileWriter`/`TableFileReader` with the chunk contract and `max_buffered` (`components.rs`) | Exit criterion 9; history and table-file tests | 1 | Reviewed | 96f1eb6, dc062ed |
+| 3 | `Checkpointer` v2: current `ManifestV2`, `allocate` with lease extension, `install`, `RetireQueue`, `cleanup` (retired, manifests, P0 files, segments by `min_replay_from`), bootstrap in format 2, extended `holds_data`; `write`/`write_from` as full-state wrappers; crash-at-every-op unit tests with synthetic components (`checkpoint.rs`) | Exit criteria 7 (lease part), 8 | 1, 2 | Reviewed | cf51619, dc062ed |
 | 4 | Recovery v2 driver: `plan` (both formats, `newer_manifest_exists`, `newer_files`, system load, upgrade synthesis), segment-iterator replay with history and meta checks, `ReplayTarget`, `InvalidRecordPolicy` and `Truncation`, `finish` (side file, newest-first quarantine, fresh segment, orphan cleanup), commit-context `validate`; `DurableState` as `ReplayTarget`; `MirroredDurable` ported; test-only format 1 manifest writer and `FixtureBuilder` (`recovery.rs`, `wal.rs` iterator, `lib.rs`, `testing.rs`) | Exit criteria 4, 5 at log level; `nexdb-log` tests pass | 3 | Pending | |
 | 5a | Engine checkpoint v2 (`nexdb-txn`): trait durability methods (`component`, `begin_checkpoint`, `write_checkpoint`, `installed`), `Applied`/`Prev` from `Txn::prepare` (`WriteOp` gains `prev_len`), dirty tracking with `needs_write`, checkpoint-run and manifest mutexes, carry-forward (`written_at`), incremental catalog history, lock-rank debug assertion, derived entries; reference and columnar authorities write full-state files | Exit criterion 2; work-bound test | 4 | Pending | |
 | 5b | Engine recovery v2: authority `open` from components (streamed load), `ReplayTarget` over authorities (validation reads at `ts − 1`, `create_table`, apply with `prev`s), `end_replay`, re-persist, `finish`; `restore`/`finish_recovery`/`Opened::state` removed; `DurableConfig::invalid_record` surfaced | Exit criteria 3, 4, 5, 6 | 5a | Pending | |
@@ -975,6 +975,31 @@ Clarifications made during implementation (added by implementation commits).
    binary); the framing of every entry is scanned for that before any other format 2 rule.
    `SmallFileWriter` is poisoned by a failed append; `open_small_file` takes the listing sorted
    (`binary_search`); `files()` yields `(FileKind, FileRef)`.
+
+**Item 3** (decided by agent judgment (delegated 2026-11-02)):
+
+1. The v2 checkpointer is added next to the P0 `Checkpointer` as `CheckpointerV2`/`bootstrap_v2`,
+   not wired into `Durable::create`: recovery cannot open format 2 before item 4, which switches
+   `create`, ports `MirroredDurable`, removes the P0 writer and renames.
+2. `write`/`write_from` take a `FullStateFiles` encoder (system file, streaming table file)
+   because the codecs are item 2's; item 4 implements it with item 2's writers. Tests use
+   synthetic encoders.
+3. `bootstrap_v2` encodes the empty system body (`replay_from` 0, `next_txn_id` 0, count 0)
+   itself; item 2's decoder must accept it.
+4. "Not found" on remove is detected by re-listing (`Error::Io` carries no kind).
+5. A removed retired file whose following `sync_dir` did not happen (another removal failed)
+   stays queued, as the spec's retire rule requires.
+6. Files of a failed install whose manifest could not be removed are never deleted at runtime
+   (dropped from the retire queue); the next recovery's orphan scan deletes them.
+7. The upgrade's first install sets `next_file_id = max(synthesized, next id + FILE_ID_LEASE)`.
+8. `remove_orphans` skips ids this checkpointer handed out, so it is safe even with writers in
+   flight; install records new-file bytes per kind.
+9. **Code review fix:** a checkpointer knows its current manifest is durable only after it wrote
+   and synced it (bootstrap or an install). `recovered` starts with `durable = false` (the chosen
+   manifest may be readable but not durable, P0 rule), so `cleanup` and `remove_orphans` delete
+   nothing before recovery's first install. The full-state wrappers' no-op test ("current
+   manifest at `visible_ts`") checks the lease mode instead, so only an upgrade's synthesized
+   manifest forces a write.
 
 **Item 2** (decided by agent judgment (delegated 2026-11-02)):
 
@@ -1042,6 +1067,7 @@ Clarifications made during implementation (added by implementation commits).
 | 1 | agent code review | (low) `files()` lost the file kind (`manifest.rs`) | Yields `(FileKind, FileRef)` (`ManifestV2` and `TableComponent`) — e934256 |
 | 1 | agent code review | (low) `names.contains` is linear (`files.rs`, `open_small_file`) | `binary_search`; `names` must be sorted, as `Vfs::list` documents — e934256 |
 | 1 | agent code review | (tests) no test for the 64 MiB skip; the bit-flip proptest never used large keys | `oversized_manifest_is_skipped_unread`; bit-flip/truncation proptest with `large = true` plus a fixed large-key manifest — e934256 |
+| 2–3 | agent code review | (medium) `CheckpointerV2::recovered` started with `durable = true`, so `cleanup()` and `remove_orphans()` could delete files before recovery's first install, while the chosen manifest may still not be durable (`checkpoint.rs`, `with`/`recovered`, `cleanup`, `remove_orphans`); nothing else found in items 2–3 | Enforced by type: every checkpointer but bootstrap's starts with `durable = false`, set only by `write_manifest`; the full-state no-op checks the lease mode; test `a_recovered_checkpointer_deletes_nothing_before_its_first_install` — dc062ed |
 
 ## Retro
 
