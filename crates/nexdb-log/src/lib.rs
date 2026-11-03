@@ -24,7 +24,7 @@ pub use meta::{DurableMeta, TableMeta};
 pub use probe::{Phase, PhaseProbe};
 pub use record::{CatalogChange, CatalogRecord, CommitRecord, MutationOp, Record, RowMutation};
 pub use recovery::{InvalidRecordPolicy, RecoveryReport, Truncation};
-pub use sim::{SimHold, SimVfs};
+pub use sim::{SimHold, SimHolds, SimVfs};
 pub use state::{DurableState, TableState};
 #[cfg(unix)]
 pub use vfs::StdVfs;

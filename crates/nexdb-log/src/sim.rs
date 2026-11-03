@@ -225,10 +225,11 @@ struct Inner {
     holds: HoldLog,
 }
 
-/// The longest hold of the [`SimVfs`] mutex (measurement only).
+/// The longest hold of the [`SimVfs`] mutex, or the longest wait for it (measurement only).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SimHold {
-    /// How long the mutex was held.
+    /// How long the mutex was held, from its acquisition to its release (the wait for it
+    /// excluded); for a wait, how long the operation waited before it acquired the mutex.
     pub duration: Duration,
     /// The operation (`append`, `sync_data`, `close`, ...; `other` for helpers).
     pub op: &'static str,
@@ -246,6 +247,19 @@ struct HoldLog {
     file: String,
     len: usize,
     longest: SimHold,
+    longest_wait: SimHold,
+}
+
+/// The longest hold and the longest wait of a measurement window
+/// ([`SimVfs::take_holds`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SimHolds {
+    /// The longest hold: from the acquisition of the mutex to its release, so a hold never
+    /// includes the time its operation waited (code review of Phase 13b items 2a, 2b and 8,
+    /// H1: before, the wait was counted as the waiter's hold).
+    pub hold: SimHold,
+    /// The longest wait for the mutex, labelled with the waiting operation.
+    pub wait: SimHold,
 }
 
 impl HoldLog {
@@ -286,11 +300,12 @@ pub struct SimVfs {
     measure: Arc<AtomicBool>,
 }
 
-/// The file system's mutex guard; while measuring, records the hold when dropped (before the
-/// release).
+/// The file system's mutex guard; while measuring, records the hold and the wait before it
+/// when dropped (before the release).
 struct Held<'a> {
     guard: MutexGuard<'a, Inner>,
-    started: Option<Instant>,
+    /// The acquisition (taken after the mutex was acquired) and the wait before it.
+    started: Option<(Instant, Duration)>,
 }
 
 impl std::ops::Deref for Held<'_> {
@@ -308,16 +323,22 @@ impl std::ops::DerefMut for Held<'_> {
 
 impl Drop for Held<'_> {
     fn drop(&mut self) {
-        if let Some(started) = self.started {
-            let duration = started.elapsed();
+        if let Some((acquired, waited)) = self.started {
+            let duration = acquired.elapsed();
             let log = &mut self.guard.holds;
-            if log.on && duration > log.longest.duration {
-                log.longest = SimHold {
+            if log.on {
+                let label = |duration| SimHold {
                     duration,
                     op: log.op,
                     file: log.file.clone(),
                     len: log.len,
                 };
+                if duration > log.longest.duration {
+                    log.longest = label(duration);
+                }
+                if waited > log.longest_wait.duration {
+                    log.longest_wait = label(waited);
+                }
             }
         }
     }
@@ -354,11 +375,16 @@ impl SimVfs {
 
     #[allow(clippy::disallowed_methods)] // measurement only (Phase 10 spec, "Clock seam")
     fn lock(&self) -> Held<'_> {
-        let started = self.measure.load(Relaxed).then(Instant::now);
+        let asked = self.measure.load(Relaxed).then(Instant::now);
         let mut guard = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // The hold starts at the acquisition: the wait is recorded apart (H1).
+        let started = asked.map(|asked| {
+            let acquired = Instant::now();
+            (acquired, acquired - asked)
+        });
         if started.is_some() {
             guard.holds.label("other", "");
         }
@@ -366,20 +392,24 @@ impl SimVfs {
     }
 
     /// **Measurement only** (Phase 13b item 2a): times every hold of the file system's mutex
-    /// while on, keeping the longest ([`SimVfs::take_longest_hold`]). Every operation of every
-    /// file serializes on that one mutex, so a long hold delays every other file's operations,
-    /// the WAL's included.
+    /// while on, and every wait for it, keeping the longest of each ([`SimVfs::take_holds`]).
+    /// Every operation of every file serializes on that one mutex, so a long hold delays every
+    /// other file's operations, the WAL's included; that delay is the waiter's wait, not part
+    /// of its hold.
     pub fn measure_holds(&self, on: bool) {
         self.lock().holds.on = on;
         self.measure.store(on, Relaxed);
     }
 
-    /// The longest hold since the previous call (or since [`SimVfs::measure_holds`]), and
-    /// resets it.
-    pub fn take_longest_hold(&self) -> SimHold {
+    /// The longest hold and the longest wait since the previous call (or since
+    /// [`SimVfs::measure_holds`]), and resets both.
+    pub fn take_holds(&self) -> SimHolds {
         let mut held = self.lock();
         held.started = None; // this hold is not measured
-        std::mem::take(&mut held.holds.longest)
+        SimHolds {
+            hold: std::mem::take(&mut held.holds.longest),
+            wait: std::mem::take(&mut held.holds.longest_wait),
+        }
     }
 
     /// Makes `append` fail with probability `p` (after writing a random prefix).
@@ -903,22 +933,62 @@ mod tests {
     fn measured_holds_name_the_longest_operation() {
         let vfs = SimVfs::new(1);
         write(&vfs, "a", &[1; 10], true);
-        assert_eq!(
-            vfs.take_longest_hold(),
-            SimHold::default(),
-            "off by default"
-        );
+        assert_eq!(vfs.take_holds(), SimHolds::default(), "off by default");
         vfs.measure_holds(true);
         let mut f = vfs.create("big.tbl").unwrap();
         f.append(&vec![7; 1 << 20]).unwrap();
-        let hold = vfs.take_longest_hold();
+        let hold = vfs.take_holds().hold;
         assert!(hold.duration > Duration::ZERO);
         assert_eq!(hold.file, "big.tbl", "{hold:?}");
         assert_eq!((hold.op, hold.len), ("append", 1 << 20));
-        assert_eq!(vfs.take_longest_hold().duration, Duration::ZERO, "taken");
+        assert_eq!(vfs.take_holds().hold.duration, Duration::ZERO, "taken");
         vfs.measure_holds(false);
         f.sync().unwrap();
-        assert_eq!(vfs.take_longest_hold(), SimHold::default());
+        assert_eq!(vfs.take_holds(), SimHolds::default());
+    }
+
+    /// Code review of items 2a, 2b and 8 (H1): an operation that waits for the mutex records
+    /// the wait apart, and its hold excludes it. A second thread holds the mutex for 200 ms
+    /// (an unmeasured hold, as `take_holds`' own) while an append waits for it: the window's
+    /// longest hold is the append's own, short; its wait is the 200 ms. Before the fix the
+    /// append's hold included the wait (must fail: checked by hand).
+    #[test]
+    #[allow(clippy::disallowed_methods)] // real threads and sleeps (ADR 0011)
+    fn a_waiters_hold_excludes_its_wait() {
+        let vfs = SimVfs::new(1);
+        let mut f = vfs.create("wal-1.log").unwrap();
+        vfs.measure_holds(true);
+        vfs.take_holds();
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let holder = {
+            let vfs = vfs.clone();
+            std::thread::spawn(move || {
+                let mut held = vfs.lock();
+                held.started = None; // not measured: only the waiter's figures are
+                locked_tx.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(200));
+                drop(held);
+            })
+        };
+        locked_rx.recv().unwrap();
+        f.append(&[1; 100]).unwrap();
+        holder.join().unwrap();
+        let SimHolds { hold, wait } = vfs.take_holds();
+        assert_eq!(
+            (wait.op, wait.file.as_str()),
+            ("append", "wal-1.log"),
+            "{wait:?}"
+        );
+        assert!(wait.duration >= Duration::from_millis(150), "{wait:?}");
+        assert_eq!(
+            (hold.op, hold.file.as_str()),
+            ("append", "wal-1.log"),
+            "{hold:?}"
+        );
+        assert!(
+            hold.duration < Duration::from_millis(50),
+            "the append's hold excludes its wait: {hold:?}"
+        );
     }
 
     #[test]

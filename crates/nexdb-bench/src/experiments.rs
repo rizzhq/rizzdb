@@ -787,13 +787,16 @@ pub struct AnatomyLine {
     pub unmarked_us: u64,
     /// Whether its WAL write rolled over to a new segment.
     pub rollover: bool,
-    /// The window's longest `SimVfs` mutex hold: µs, operation, file, file length.
+    /// The window's longest `SimVfs` mutex hold (from its acquisition, the wait excluded): µs,
+    /// operation, file, file length.
     pub simvfs: (u64, &'static str, String, usize),
+    /// The window's longest wait for the `SimVfs` mutex: µs, waiting operation, file.
+    pub simvfs_wait: (u64, &'static str, String),
 }
 
 impl std::fmt::Debug for AnatomyLine {
     /// One line: `t=12s Commit 16843us [validate 3 wal_append 16790 ...] unmarked 1 rollover
-    /// simvfs 16801us sync_data 0000000042.tbl len 104857600`.
+    /// simvfs 16801us sync_data 0000000042.tbl len 104857600 wait 16790us append wal-…log`.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         const NAMES: [&str; nexdb_txn::anatomy::PHASES] = [
             "validate",
@@ -818,7 +821,9 @@ impl std::fmt::Debug for AnatomyLine {
             write!(f, " rollover")?;
         }
         let (d, op, file, len) = &self.simvfs;
-        write!(f, " | simvfs {d}us {op} {file} len {len}")
+        write!(f, " | simvfs {d}us {op} {file} len {len}")?;
+        let (d, op, file) = &self.simvfs_wait;
+        write!(f, " wait {d}us {op} {file}")
     }
 }
 
@@ -837,9 +842,13 @@ pub struct AnatomyReport {
     /// Windows whose longest hold is at least 1 ms, by the hold's largest part (a phase of a
     /// commit, else the kind).
     pub dominant: BTreeMap<String, usize>,
-    /// Windows whose longest hold is at least 1 ms and whose longest `SimVfs` hold is at least
-    /// half of it, of those windows.
-    pub simvfs_overlap: (usize, usize),
+    /// Of the windows whose longest hold is at least 1 ms (`[3]`): those whose longest
+    /// `SimVfs` hold (the wait for the mutex excluded, so a commit's WAL append that only
+    /// waited does not count; code review of items 2a, 2b and 8, H1) is at least half of it
+    /// (`[0]`), of these the ones whose `SimVfs` hold was not on a WAL segment, so another
+    /// operation than the commit's own WAL write (`[1]`), and those whose longest `SimVfs`
+    /// wait is at least half of it (`[2]`).
+    pub simvfs_overlap: [usize; 4],
     /// The longest `SimVfs` holds of the run by operation and file kind (`wal`, `run`, `tbl`,
     /// `manifest`, ...): (count of windows where it was the window's longest, longest µs).
     pub simvfs_by_op: BTreeMap<String, (usize, u64)>,
@@ -869,7 +878,7 @@ fn us(d: Duration) -> u64 {
 
 impl AnatomyReport {
     fn from_windows(
-        windows: Vec<(u64, nexdb_txn::anatomy::AnatomyWindow, nexdb_log::SimHold)>,
+        windows: Vec<(u64, nexdb_txn::anatomy::AnatomyWindow, nexdb_log::SimHolds)>,
     ) -> Self {
         use nexdb_txn::anatomy::{CommitPhase, SectionKind};
         let mut out = AnatomyReport {
@@ -877,7 +886,7 @@ impl AnatomyReport {
             ..AnatomyReport::default()
         };
         let mut lines = Vec::new();
-        for (second, w, sim) in windows {
+        for (second, w, nexdb_log::SimHolds { hold: sim, wait }) in windows {
             for (m, d) in out.phase_max_us.iter_mut().zip(w.phase_max) {
                 *m = (*m).max(us(d));
             }
@@ -893,6 +902,7 @@ impl AnatomyReport {
                 unmarked_us: us(a.unmarked()),
                 rollover: a.rollover,
                 simvfs: (us(sim.duration), sim.op, sim.file.clone(), sim.len),
+                simvfs_wait: (us(wait.duration), wait.op, wait.file.clone()),
             };
             if a.total >= Duration::from_millis(1) {
                 let part = if a.kind == SectionKind::Commit {
@@ -907,9 +917,15 @@ impl AnatomyReport {
                     format!("{:?}", a.kind)
                 };
                 *out.dominant.entry(part).or_default() += 1;
-                out.simvfs_overlap.1 += 1;
+                out.simvfs_overlap[3] += 1;
                 if sim.duration * 2 >= a.total {
-                    out.simvfs_overlap.0 += 1;
+                    out.simvfs_overlap[0] += 1;
+                    if file_kind(&sim.file) != "wal" {
+                        out.simvfs_overlap[1] += 1;
+                    }
+                }
+                if wait.duration * 2 >= a.total {
+                    out.simvfs_overlap[2] += 1;
                 }
             }
             if sim.duration > Duration::ZERO {
@@ -1497,7 +1513,7 @@ pub fn latency_with(
     let lsm0 = (engine.lsm_stats(), cache_counters(&engine));
     vfs.measure_holds(lock_stats);
     engine.take_anatomy_window();
-    vfs.take_longest_hold();
+    vfs.take_holds();
     let anatomy_windows = Mutex::new(Vec::new());
     let locks0 = engine.lock_stats();
     let sync0 = SyncCounters::take(&engine);
@@ -1690,7 +1706,7 @@ pub fn latency_with(
                     anatomy_windows.lock().expect("anatomy").push((
                         started.elapsed().as_secs(),
                         engine.take_anatomy_window(),
-                        vfs.take_longest_hold(),
+                        vfs.take_holds(),
                     ));
                     last_window = Instant::now();
                 }
@@ -1762,7 +1778,7 @@ pub fn latency_with(
     windows.push((
         started.elapsed().as_secs(),
         engine.take_anatomy_window(),
-        vfs.take_longest_hold(),
+        vfs.take_holds(),
     ));
     vfs.measure_holds(false);
     let mut out = Latencies {
@@ -1938,6 +1954,62 @@ mod tests {
 
     fn ms(v: u64) -> Duration {
         Duration::from_millis(v)
+    }
+
+    /// Code review of items 2a, 2b and 8 (H1): a commit that only waited for the `SimVfs`
+    /// mutex counts as waiting, not as overlapping a long `SimVfs` hold; a hold by another
+    /// file's operation counts as both.
+    #[test]
+    fn simvfs_overlap_counts_holds_without_the_wait() {
+        use nexdb_txn::anatomy::{AnatomyWindow, CommitPhase, SectionAnatomy, SectionKind};
+        let commit = |total| {
+            let mut phases = [Duration::ZERO; nexdb_txn::anatomy::PHASES];
+            phases[CommitPhase::WalAppend as usize] = total;
+            AnatomyWindow {
+                longest: Some(SectionAnatomy {
+                    kind: SectionKind::Commit,
+                    total,
+                    phases,
+                    rollover: false,
+                }),
+                ..AnatomyWindow::default()
+            }
+        };
+        let sim = |op, file: &str, d| nexdb_log::SimHold {
+            duration: d,
+            op,
+            file: file.to_owned(),
+            len: 0,
+        };
+        let windows = vec![
+            // The commit's append waited 9 ms and held 1 ms.
+            (
+                1,
+                commit(ms(10)),
+                nexdb_log::SimHolds {
+                    hold: sim("append", "wal-1.log", ms(1)),
+                    wait: sim("append", "wal-1.log", ms(9)),
+                },
+            ),
+            // A checkpoint file's sync held 8 ms; the append waited 7 ms.
+            (
+                2,
+                commit(ms(10)),
+                nexdb_log::SimHolds {
+                    hold: sim("sync", "1.tbl", ms(8)),
+                    wait: sim("append", "wal-1.log", ms(7)),
+                },
+            ),
+            // Below 1 ms: not counted.
+            (
+                3,
+                commit(Duration::from_micros(500)),
+                nexdb_log::SimHolds::default(),
+            ),
+        ];
+        let r = AnatomyReport::from_windows(windows);
+        assert_eq!(r.simvfs_overlap, [1, 1, 2, 2]);
+        assert_eq!(r.top[0].simvfs_wait.0, 9_000);
     }
 
     #[test]
