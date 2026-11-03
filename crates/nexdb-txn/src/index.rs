@@ -350,7 +350,7 @@ impl EngineInner {
             let column = def.column.index();
             let mut bitmaps = Bitmaps::new();
             let authority = self.authority(def.table).expect("indexed table exists");
-            for (id, row) in authority.scan(tb) {
+            for (id, row) in crate::authority::scan_in_chunks(&*authority, tb, self.work_batch()) {
                 debug_assert_eq!(id.partition_id, PartitionId::ZERO);
                 bitmaps
                     .entry(row.values()[column].clone())

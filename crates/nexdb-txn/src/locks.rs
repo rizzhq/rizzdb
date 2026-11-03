@@ -6,6 +6,12 @@
 //! time and, when the guard drops, the **hold** time and the work done under the hold
 //! (`Timed::work`). `EngineConfig::lock_stats` (default off) switches recording on; under
 //! `--cfg loom` the helpers record nothing.
+//!
+//! Only holds outside the commit section report work (ADR 0019 amendment 2): the commit
+//! section's guard sets a thread-local flag in every build (`enter_commit_section`), and
+//! `Timed::work` records nothing while it is set. The same flag lets authority reads assert
+//! (debug builds) that the commit section never calls them (Phase 10 spec, "Key uniqueness
+//! outside the commit section").
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::Duration;
@@ -13,6 +19,72 @@ use std::time::Duration;
 use crate::sync::{
     Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, lock, read, write,
 };
+
+/// N of the lock-hold invariant (ADR 0019): at most this many work items per hold outside the
+/// commit section. Every batch size defaults to it (`EngineConfig::work_batch`).
+pub const WORK_BOUND: usize = 1_024;
+
+/// Where this thread is with respect to the commit section.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Section {
+    /// Outside: holds report work.
+    Outside,
+    /// Inside the commit section: holds report no work; authority reads are engine bugs.
+    Inside,
+    /// Inside the commit section, running the Phase 8 debug cross-check: holds report no
+    /// work, authority reads are allowed.
+    CrossCheck,
+}
+
+#[cfg(not(loom))]
+std::thread_local! {
+    static SECTION: std::cell::Cell<Section> = const { std::cell::Cell::new(Section::Outside) };
+}
+#[cfg(loom)]
+loom::thread_local! {
+    static SECTION: std::cell::Cell<Section> = std::cell::Cell::new(Section::Outside);
+}
+
+/// Restores the thread's previous section state when dropped.
+#[derive(Debug)]
+#[must_use]
+pub(crate) struct SectionGuard {
+    previous: Section,
+}
+
+impl Drop for SectionGuard {
+    fn drop(&mut self) {
+        SECTION.with(|s| s.set(self.previous));
+    }
+}
+
+fn enter(section: Section) -> SectionGuard {
+    SectionGuard {
+        previous: SECTION.with(|s| s.replace(section)),
+    }
+}
+
+/// Marks this thread as inside the commit section until the guard drops (all builds).
+pub(crate) fn enter_commit_section() -> SectionGuard {
+    enter(Section::Inside)
+}
+
+/// Marks this thread as running the debug cross-check inside the commit section: authority
+/// reads are allowed, holds still report no work.
+pub(crate) fn enter_cross_check() -> SectionGuard {
+    enter(Section::CrossCheck)
+}
+
+/// Whether this thread is inside the commit section (not in the cross-check). Authority read
+/// methods `debug_assert!` that it is not.
+pub(crate) fn in_commit_section() -> bool {
+    SECTION.with(|s| s.get() == Section::Inside)
+}
+
+/// Whether holds on this thread report work (outside the commit section).
+fn reports_work() -> bool {
+    SECTION.with(|s| s.get() == Section::Outside)
+}
 
 /// Number of histogram buckets: bucket 0 counts holds under 1 µs, bucket `i > 0` holds in
 /// `[2^(i-1), 2^i)` µs, the last bucket everything longer.
@@ -344,8 +416,12 @@ pub(crate) struct Timed<'a, G> {
 }
 
 impl<G> Timed<'_, G> {
-    /// Reports `n` work items (rows) done under this hold (ADR 0019).
+    /// Reports `n` work items done under this hold (ADR 0019); nothing inside the commit
+    /// section.
     pub fn work(&mut self, n: usize) {
+        if self.stats.is_none() || !reports_work() {
+            return;
+        }
         self.work = self
             .work
             .saturating_add(u64::try_from(n).unwrap_or(u64::MAX));

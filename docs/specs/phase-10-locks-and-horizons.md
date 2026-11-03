@@ -836,7 +836,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 | --- | --- | --- | --- | --- | --- |
 | 1 | Clock seam (`MonoTime`, `Clock`, `SystemClock`, `SimClock`), disallowed `Instant::now`/`SystemTime::now`; `TxnKind`, `PinKind`, `begin_read_only`, `ReadTxn` alias, `Error::ReadOnlyTransaction`; registry v2 entries with kind and creation time; `horizons()`; GC publishes the conflict horizon and prunes at the version horizon; maintenance pins | Exit criteria 1, 2 | — | Implemented | 904abac |
 | 2 | Read-write hard limit: `PinState`, exclusion (≤ N per registry hold), read guard (enter/leave) on every read and write, cross-check and coverage assertion under the guard, `expect`s replaced, commit order (prune → liveness → validate), `PinPolicy::read_write_limit`; loom models 1–3 (model 1 over chunked reads); sim-clock RW tests | Exit criterion 3 | 1, 3 | Pending | |
-| 3 | Chunked authority reads: `RowChunk`, `scan_chunk`, chunked `scan`/`scan_key_range`, `key_owner`, the all-builds `IN_COMMIT_SECTION` flag and the commit-section read assertion, O(1) counters, `work_batch`; builds read in chunks; loom `chunked_scan`; read-guard loom model extended to chunked scans once item 2 lands | Exit criterion 5; part of 9 | 1 | Pending | |
+| 3 | Chunked authority reads: `RowChunk`, `scan_chunk`, chunked `scan`/`scan_key_range`, `key_owner`, the all-builds `IN_COMMIT_SECTION` flag and the commit-section read assertion, O(1) counters, `work_batch`; builds read in chunks; loom `chunked_scan`; read-guard loom model extended to chunked scans once item 2 lands | Exit criterion 5; part of 9 | 1 | Implemented | |
 | 4 | Reference authority change list and incremental GC (`prune(h, max) -> PruneStep`, GC mutex), `live_bytes`, `retained_bytes`, `row_len`; P0 full prune kept as oracle; proptests; read-guard loom model extended to a GC step | Part of 7 | 2, 3 | Pending | |
 | 5 | Retention budget and revocation: `PinPolicy` budget and guarantee, `revoke_horizon_holder`, GC budget loop, pending-compaction cancellation, per-purpose pin ages, `RetentionStats`; sim-clock RO and cancellation tests; retained-bytes proptest | Exit criterion 4 | 2, 4 | Pending | |
 | 6a | `nexdb-log`: `DurableMeta`, row-free `Durable`, separate `Checkpointer::write_from` + `CheckpointSource`, `Opened`, `MirroredDurable`, recovery errors naming the record; log tests ported | Part of 6 | — | Pending | |
@@ -873,6 +873,28 @@ Clarifications made during implementation (added by implementation commits).
 - The bench binary `nexdb-experiment` gets a crate-level `allow(clippy::disallowed_methods)`
   like the bench library already had (measurement code); `Instant::now` in the lock
   statistics and `ProjectionStats::build_nanos` carry local `allow`s naming this spec.
+
+**Item 3** (decided by agent judgment (delegated 2026-11-02)):
+
+- `RowChunk` lives in `nexdb-core/src/chunk.rs` (re-exported from the crate root), the
+  location item 6a uses too; it derives `Clone, Debug, Default, PartialEq, Eq`.
+- The provided `Authority::scan` loops `scan_chunk` with `WORK_BOUND` as specified; engine
+  reads (`Txn` scans, the scan references, segment and bitmap builds) call
+  `authority::scan_in_chunks(authority, ts, work_batch)` so `EngineConfig::work_batch` lowers
+  them too. `scan_key_range` is chunked inside the authority, which receives the batch at
+  construction (`with_batch`); `RefAuthority::key_range_chunk` is the one-hold step, exposed
+  to the crate so the chunked-scan proptest can interleave commits and GC between chunks.
+- The thread-local has three states instead of a boolean: outside (holds report work),
+  inside the commit section (no work; authority reads panic in debug builds) and
+  cross-check (no work; authority reads allowed). The commit-section guard
+  (`CommitGuard`, returned by `commit_section()`) enters the section before waiting for the
+  mutex and leaves it after releasing it. Consequently the P0 checkpoint's commit hold no
+  longer reports its rows as `Commit` work (the Phase 8 lock-stats test now asserts 0 there);
+  item 6b moves the rows out of the section anyway.
+- Work items of reads: `get` 1; `get_by_key`, `key_owner` the `RowId`s of the key walked;
+  `scan_chunk` the chains walked; `scan_key_range` the keys walked per hold.
+- `retained_at` (removed by item 7) also asserts that it runs outside the commit section.
+- Under `--cfg loom` the flag is a `loom::thread_local!` (loom threads share an OS thread).
 
 ## Review log
 

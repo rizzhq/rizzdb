@@ -332,6 +332,11 @@ impl<'e> Txn<'e> {
         }
     }
 
+    /// Every committed row visible at `read_ts`, read in chunks of `work_batch` rows (ADR 0019).
+    fn scan_committed(&self, authority: &dyn Authority) -> Vec<(RowId, Row)> {
+        crate::authority::scan_in_chunks(authority, self.snapshot.read_ts, self.engine.work_batch())
+    }
+
     /// The overlaid row with this id.
     pub fn get(&self, t: TableId, id: RowId) -> Result<Option<Row>> {
         let ((), authority) = self.resolve(t, |_| Ok(()))?;
@@ -347,7 +352,7 @@ impl<'e> Txn<'e> {
     /// The overlaid view of a table, in `RowId` order.
     pub fn scan(&self, t: TableId) -> Result<Vec<(RowId, Row)>> {
         let ((), authority) = self.resolve(t, |_| Ok(()))?;
-        let committed = authority.scan(self.snapshot.read_ts);
+        let committed = self.scan_committed(&*authority);
         Ok(overlay(committed, &self.writes, t, |_| true))
     }
 
@@ -528,8 +533,7 @@ impl<'e> Txn<'e> {
     pub fn scan_projected(&self, p: ProjectionId, filter: Option<&ValueRange>) -> Result<Batch> {
         let (def, types, position) = self.projection_query(p, filter)?;
         let rows: Vec<(RowId, Vec<Value>)> = self
-            .authority_of(def.table)
-            .scan(self.snapshot.read_ts)
+            .scan_committed(&*self.authority_of(def.table))
             .into_iter()
             .map(|(id, row)| (id, crate::projection::project(&def.columns, &row)))
             .filter(|(_, values)| {
@@ -837,8 +841,7 @@ impl<'e> Txn<'e> {
         let def = self.index_query(i, Some(value))?;
         let column = def.column.index();
         let committed: Vec<(RowId, Row)> = self
-            .authority_of(def.table)
-            .scan(self.snapshot.read_ts)
+            .scan_committed(&*self.authority_of(def.table))
             .into_iter()
             .filter(|(_, row)| row.values()[column] == *value)
             .collect();
@@ -850,7 +853,7 @@ impl<'e> Txn<'e> {
     /// The facet counts computed from the row store: the reference and fallback path.
     pub fn facets_by_scan(&self, i: IndexId) -> Result<Vec<(Value, usize)>> {
         let def = self.index_query(i, None)?;
-        let committed = self.authority_of(def.table).scan(self.snapshot.read_ts);
+        let committed = self.scan_committed(&*self.authority_of(def.table));
         let rows = overlay(committed, &self.writes, def.table, |_| true);
         Ok(facets(&rows, def.column.index()))
     }
@@ -862,10 +865,19 @@ impl<'e> Txn<'e> {
             def.check_row(&row)?;
             Ok(def.primary_key)
         })?;
-        if self
-            .overlaid_by_key(&*authority, t, pk, &row.values()[pk.index()])
-            .is_some()
-        {
+        // Uniqueness at the snapshot through `key_owner` (ADR 0017), plus the own writes.
+        let key = &row.values()[pk.index()];
+        let committed = authority
+            .key_owner(self.snapshot.read_ts, key)
+            .filter(|id| !self.writes.contains_key(&(t, *id)));
+        let own = self
+            .writes
+            .range((t, RowId::new(PartitionId::ZERO, 0))..)
+            .take_while(|((wt, _), _)| *wt == t)
+            .any(|(_, op)| {
+                matches!(op, WriteOp::Insert(r) | WriteOp::Update(r) if r.values()[pk.index()] == *key)
+            });
+        if committed.is_some() || own {
             return Err(Error::DuplicateKey { table: t });
         }
         let id = RowId::new(PartitionId::ZERO, authority.allocate_sequence());
@@ -945,6 +957,8 @@ impl<'e> Txn<'e> {
     /// table; and no row the transaction rewrites was reclaimed under its pin. Tables whose
     /// authority cannot answer are skipped.
     fn cross_check(&self, conflict: Option<&(TableId, ConflictTarget)>, keys: &[Value]) {
+        // Authority reads are allowed here, and report no work (Phase 10 spec).
+        let _cross_check = crate::locks::enter_cross_check();
         let read_ts = self.snapshot.read_ts;
         let authorities: BTreeMap<TableId, Arc<dyn Authority>> = self
             .writes

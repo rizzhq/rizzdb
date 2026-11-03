@@ -572,6 +572,66 @@ mod loom_tests {
         });
     }
 
+    /// Chunked reads are a snapshot (Phase 10 spec): a scan at pinned `T = 2` in chunks of one
+    /// row, against `apply_and_publish` of `T + 1` (updating and deleting the rows) and a GC
+    /// step at `T`, returns exactly the rows of `T`.
+    #[test]
+    fn loom_chunked_scan_is_a_snapshot() {
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = Some(3);
+        builder.check(|| {
+            let store = store_with_tables(1);
+            store.apply_commit(&commit_2(&[0], 2));
+            let store = crate::sync::Arc::new(RwLock::new(store));
+            let visible = crate::sync::Arc::new(AtomicU64::new(2));
+            let authority = read(&store).authority(TableId::ZERO).clone();
+            let (s1, v1) = (store.clone(), visible.clone());
+            let writer = loom::thread::spawn(move || {
+                let record = CommitRecord {
+                    commit_ts: Timestamp::new(3),
+                    txn_id: TxnId::new(2),
+                    catalog_version: CatalogVersion::new(1),
+                    mutations: vec![
+                        RowMutation {
+                            table: TableId::ZERO,
+                            row_id: RowId::new(PartitionId::ZERO, 0),
+                            op: MutationOp::Put(Row::new(vec![Value::Int64(9)])),
+                        },
+                        RowMutation {
+                            table: TableId::ZERO,
+                            row_id: RowId::new(PartitionId::ZERO, 1),
+                            op: MutationOp::Delete,
+                        },
+                    ],
+                };
+                apply_and_publish(
+                    &LockStats::default(),
+                    &s1,
+                    &v1,
+                    Timestamp::new(3),
+                    |s| s.apply_commit(&record),
+                    || (),
+                );
+            });
+            let gc_authority = authority.clone();
+            let gc = loom::thread::spawn(move || {
+                gc_authority.prune(Timestamp::new(2));
+            });
+            let rows = crate::authority::scan_in_chunks(&*authority, Timestamp::new(2), 1);
+            let expected: Vec<(RowId, Row)> = (0..2)
+                .map(|i| {
+                    (
+                        RowId::new(PartitionId::ZERO, i),
+                        Row::new(vec![Value::Int64(i as i64)]),
+                    )
+                })
+                .collect();
+            assert_eq!(rows, expected, "the chunked scan is the snapshot at 2");
+            writer.join().unwrap();
+            gc.join().unwrap();
+        });
+    }
+
     /// A reader that observes `visible_ts = k` finds record `k` already queued on every
     /// subscription (Phase 4: push inside the commit section, before publication).
     #[test]

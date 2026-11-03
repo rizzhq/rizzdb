@@ -193,11 +193,11 @@ impl EngineInner {
         #[allow(clippy::disallowed_methods)] // Phase 10 spec, "Clock seam": build_nanos only
         let started = std::time::Instant::now();
         let authority = self.authority(def.table).expect("projected table exists");
-        let rows: Vec<(RowId, Vec<Value>)> = authority
-            .scan(ts)
-            .into_iter()
-            .map(|(id, row)| (id, project(&def.columns, &row)))
-            .collect();
+        let rows: Vec<(RowId, Vec<Value>)> =
+            crate::authority::scan_in_chunks(&*authority, ts, self.work_batch())
+                .into_iter()
+                .map(|(id, row)| (id, project(&def.columns, &row)))
+                .collect();
         let n = rows.len();
         let segment = Arc::new(Segment::build(ts, types, self.config.block_rows, rows));
         let stats = &self.projection_stats;
