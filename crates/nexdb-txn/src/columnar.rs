@@ -292,6 +292,7 @@ impl Authority for AppendOnlyColumnar {
         let mut c = self.locks.read(&self.chunks, LockClass::Authority);
         let mut batch = RetainedBatch {
             applied_through: c.applied_through,
+            pruned_at: c.lower,
             ..RetainedBatch::default()
         };
         let mut work = 0;

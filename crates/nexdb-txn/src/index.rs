@@ -1,65 +1,122 @@
-//! Bitmap index lifecycle, maintenance and pruning (Phase 5 spec, "Index state", ADR 0008), and
-//! the index read paths of [`Txn`] (Phase 11 item 4).
+//! Bitmap indexes as synchronous representations on a persistent root (Phase 11 spec, "Index on
+//! a persistent root"; ADR 0008 as amended by ADR 0016), and the index read paths of [`Txn`].
 //!
-//! Maintenance is the only code that sets bits; pruning only removes bits. Locks: the index map
-//! is a leaf; the store lock and an index lock are never held together.
+//! Every commit applies to an attached index inside the commit section ([`IndexWriter`], a
+//! [`SyncWriter`]): bits, the dirty set D and D's timestamp order are path-copied into the
+//! writer's next [`IndexRoot`], published through the index's root cell as one `Arc`. Readers
+//! load one root and hold no lock while they read it, so bitmaps and D always come from the same
+//! commit (ADR 0008: atomic capture). A new, recovered or rebuilt index is built through the
+//! lifecycle handover ([`IndexBuild`]).
+//!
+//! Invariants (ADR 0008, Phase 7c): for every snapshot in coverage, every row whose visible
+//! version has value `v` has its bit in `bitmaps[v]` (superset), and every row outside D has
+//! exactly the bit of its visible value. The writer keeps per dirty row the codes it may have
+//! bits for (`dirty_values`), so the per-row prune touches only the bits it removes.
+//!
+//! Locks: the index map is a leaf; readers take only the root cell (a leaf). The per-row prune
+//! takes the index's maintenance mutex (GC by `try_lock`), reads its batch from a root and its
+//! keep-sets from the authority outside every other lock, and installs under the commit section
+//! (at most `work_batch` codes and [`PRUNE_INSTALL_CONTAINERS`] containers).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::Bound;
 use std::sync::atomic::AtomicUsize;
 
 use nexdb_core::{
     Batch, ColumnId, Error, IndexDef, IndexId, PartitionId, ProjectionDef, Result, Row, RowId,
     SnapshotInterval, TableId, Timestamp, Value,
 };
-use nexdb_log::{MutationOp, Record};
-use roaring::RoaringTreemap;
+use nexdb_log::{MutationOp, Record, RowMutation};
 
 use crate::EngineInner;
 use crate::authority::{Authority, RetainedValues};
+use crate::handover::SyncBuild;
 use crate::locks::{LockClass, LockStats};
-use crate::projection::Lifecycle;
-use crate::stream::Subscription;
+use crate::pbitmap::PBitmap;
+use crate::pmap::PMap;
+use crate::repr::RepId;
+use crate::root::{HasLower, Lifecycle, LiveRoot, RepControl, RepShared, Root};
 use crate::sync::{Arc, Ordering, RwLock, read};
+use crate::synchronous::{Retired, SyncWriter, injection_point};
 use crate::txn::{Txn, WriteOp, overlay};
 
-/// Value → `RowId.sequence` of every row that may hold it (a superset).
-pub(crate) type Bitmaps = BTreeMap<Value, RoaringTreemap>;
+/// Most bitmap containers one prune install copies (about 512 KiB; Phase 11 spec, "Per-row
+/// prune at `H`").
+pub(crate) const PRUNE_INSTALL_CONTAINERS: u64 = 64;
 
-pub(crate) struct IndexState {
+/// What readers load: one index state, published by one commit or prune install.
+#[derive(Clone, Default)]
+pub(crate) struct IndexRoot {
+    /// Value → `RowId.sequence` of every row that may hold it at a covered snapshot (superset,
+    /// ADR 0008).
+    pub bitmaps: PMap<Value, PBitmap>,
+    /// D (Phase 7c): rows whose bits may be inexact for some covered snapshot; every row
+    /// outside D has exactly the bit of its visible value.
+    pub dirty: PBitmap,
+    /// D by the last commit that touched each row: prune batches (rows last touched at or
+    /// below the horizon) are selected from a root, without the commit section.
+    pub dirty_by_ts: PMap<(Timestamp, u64), ()>,
+    /// Coverage lower bound: the build's `Tb`, raised by prune installs.
+    pub lower: Timestamp,
+    /// Rows whose latest version is a row (the size trigger's `bitmap rows`).
+    pub rows: u64,
+}
+
+impl HasLower for IndexRoot {
+    fn lower(&self) -> Timestamp {
+        self.lower
+    }
+}
+
+/// Per-index hook run by the prune between the batch selection and the keep-set capture.
+pub type PruneHook = Box<dyn FnMut(&EngineInner, &[u64]) + Send>;
+
+/// What readers, the index task, GC and the writer share for one index.
+pub(crate) struct IndexShared {
+    /// The index definition.
     pub def: IndexDef,
-    pub lifecycle: Lifecycle,
-    /// Bumped by every reset; builds and prunes check it before installing.
-    epoch: u64,
-    /// Copy-on-write: queries clone the `Arc` under the read lock.
-    pub bitmaps: std::sync::Arc<Bitmaps>,
-    /// Rows whose bits may be inexact for some covered snapshot (Phase 7c spec, "Dirty set"):
-    /// for every covered snapshot and every row outside it, a bit is set iff the row's
-    /// visible version has that value. Copy-on-write like `bitmaps`, captured with them.
-    pub dirty: std::sync::Arc<RoaringTreemap>,
-    /// The same rows, with the last pumped commit that touched each.
-    dirty_since: BTreeMap<u64, Timestamp>,
-    /// `dirty_since` ordered by timestamp (Phase 10): a prune at `H` visits only the dirty rows
-    /// last touched at or below `H`.
-    dirty_by_ts: BTreeSet<(Timestamp, u64)>,
-    built_at: Timestamp,
-    pub complete_through: Timestamp,
-    pruned: Timestamp,
-    subscription: Option<std::sync::Arc<Subscription>>,
+    /// Root cell, `applied`, lifecycle, epoch.
+    pub rep: RepShared<IndexRoot>,
+    /// **Test only:** runs between a prune batch's selection and its keep-set capture.
+    prune_hook: std::sync::Mutex<Option<PruneHook>>,
+}
+
+impl IndexShared {
+    /// A `Registered` index with an empty root.
+    pub fn new(def: IndexDef) -> Self {
+        Self {
+            def,
+            rep: RepShared::new(LockClass::Index),
+            prune_hook: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// `[lower, applied]` while `Attached` with a live root, else `None`.
+    pub fn coverage(&self, locks: &LockStats) -> Option<SnapshotInterval> {
+        let applied = self.rep.applied();
+        let root = self.rep.root.load(locks);
+        match (&*root, self.rep.lifecycle()) {
+            (Root::Live(r), Lifecycle::Attached) => Some(SnapshotInterval {
+                lower: r.lower,
+                upper: applied,
+            }),
+            _ => None,
+        }
+    }
 }
 
 /// Run-wide counters for tests and measurements.
 #[derive(Debug, Default)]
 pub struct IndexStats {
-    /// Bitmap builds (initial, after a reset).
+    /// Bitmap builds (handover builds: initial, after a disconnect or a rebuild request).
     pub builds: AtomicUsize,
-    /// Resets of a built index (disconnects and rebuild requests).
+    /// Rebuild requests and disconnects of an attached index.
     pub resets: AtomicUsize,
-    /// Resets caused by a disconnected subscription.
+    /// Disconnects of an attached index after a failed synchronous apply (Phase 11; a full
+    /// commit-stream queue no longer disconnects an attached index).
     pub disconnects: AtomicUsize,
     /// Rebuild requests.
     pub rebuilds: AtomicUsize,
-    /// Builds discarded because a reset happened meanwhile.
-    pub discarded_builds: AtomicUsize,
     /// Lookups and facet counts answered through the index.
     pub index_scans: AtomicUsize,
     /// Candidates rechecked.
@@ -70,16 +127,23 @@ pub struct IndexStats {
     pub bits_pruned: AtomicUsize,
     /// Bits kept by pruning only because a retained older version still has the value.
     pub bits_kept_for_older: AtomicUsize,
-    /// Prune rounds in which at least one bit was kept only for an older version.
+    /// Prune installs in which at least one bit was kept only for an older version.
     pub prune_rounds_kept_for_older: AtomicUsize,
-    /// Pumps and prunes that had to copy the bitmaps because a query held them
-    /// (copy-on-write).
+    /// Always 0 since Phase 11: no copy-on-write clone of the bitmaps exists (kept for the
+    /// latency output until Phase 11 item 8).
     pub bitmap_clones: AtomicUsize,
-    /// Prune rounds skipped because the index moved past the computed keep-sets.
+    /// Prune installs abandoned because the index was rebuilt or disconnected meanwhile.
     pub prunes_skipped: AtomicUsize,
+    /// Batch rows a prune install skipped because a commit changed them after their keep-set
+    /// was captured (RFC 8.4 per-row rule).
+    pub prune_rows_skipped: AtomicUsize,
+    /// Prune passes GC skipped because the index's task held its maintenance mutex.
+    pub prunes_busy: AtomicUsize,
+    /// Rows that left D in a prune install.
+    pub rows_cleaned: AtomicUsize,
     /// Candidates in the dirty set, rechecked against the row store (Phase 7c).
     pub rechecked: AtomicUsize,
-    /// Pumps and prunes that had to copy the dirty set because a query held it.
+    /// Always 0 since Phase 11 (see `bitmap_clones`).
     pub dirty_clones: AtomicUsize,
     /// Index scans whose columns came from a projection.
     pub projection_fetches: AtomicUsize,
@@ -90,6 +154,10 @@ pub struct IndexStats {
     pub fetch_fallbacks: AtomicUsize,
 }
 
+fn bump(counter: &AtomicUsize, n: usize) {
+    counter.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// What a prune knows about the dirty rows of a batch, by `RowId.sequence`: the values among
 /// a row's retained versions at the horizon, its latest value, and whether its only retained
 /// version is the one visible at the horizon (`settled`, Phase 7c spec "Dirty set"). A row
@@ -97,458 +165,697 @@ pub struct IndexStats {
 /// long to walk in one hold is `None` and is left as it is (bits and dirty entry kept).
 pub(crate) type RowKeeps = BTreeMap<u64, Option<RetainedValues>>;
 
-/// The keep-sets of a prefix of a batch of dirty rows, captured under one authority hold
-/// (`Authority::retained_values`, at most `max` retained versions walked), with the
-/// `applied_through` they reflect and the length of the prefix.
+/// The keep-sets of a prefix of a batch of dirty rows, captured under one authority hold.
+pub(crate) struct Keeps {
+    /// `C`: the authority's `applied_through` the keep-sets reflect.
+    pub captured: Timestamp,
+    /// The authority's prune point at the capture.
+    pub pruned_at: Timestamp,
+    /// The length of the examined prefix of the batch (at least 1).
+    pub examined: usize,
+    /// Per examined row.
+    pub rows: RowKeeps,
+}
+
+/// The keep-sets of a prefix of `batch` at `horizon` (`Authority::retained_values`, at most
+/// `max` retained versions walked in one hold).
 pub(crate) fn row_keeps_bounded(
     authority: &dyn Authority,
     def: &IndexDef,
     horizon: Timestamp,
     batch: &[u64],
     max: usize,
-) -> (Timestamp, usize, RowKeeps) {
+) -> Keeps {
     let ids: Vec<RowId> = batch
         .iter()
         .map(|seq| RowId::new(PartitionId::ZERO, *seq))
         .collect();
     let retained = authority.retained_values(horizon, def.column, &ids, max);
-    let rows = retained
-        .rows
-        .into_iter()
-        .map(|(id, keep)| (id.sequence, keep))
-        .collect();
-    (retained.applied_through, retained.examined, rows)
+    Keeps {
+        captured: retained.applied_through,
+        pruned_at: retained.pruned_at,
+        examined: retained.examined,
+        rows: retained
+            .rows
+            .into_iter()
+            .map(|(id, keep)| (id.sequence, keep))
+            .collect(),
+    }
 }
 
-/// The keep-sets of a whole batch (tests: the batch is small enough for one hold).
-#[cfg(any(test, loom))]
-pub(crate) fn row_keeps(
-    authority: &dyn Authority,
-    def: &IndexDef,
-    horizon: Timestamp,
-    batch: &[u64],
-) -> (Timestamp, RowKeeps) {
-    let (applied, examined, keep) = row_keeps_bounded(authority, def, horizon, batch, usize::MAX);
-    assert_eq!(examined, batch.len(), "the whole batch in one hold");
-    (applied, keep)
+/// Value ↔ `u32` code, per index. Codes are never freed: an index interns at most `limit`
+/// distinct values over its lifetime (a rebuild starts afresh); exceeding it is an assertion,
+/// i.e. a disconnect (failure semantics).
+pub(crate) struct ValueCodes {
+    values: Vec<Value>,
+    codes: HashMap<Value, u32>,
+    limit: u32,
 }
 
-/// Bitmap containers in a set of bitmaps (the exempt-work unit of a copy-on-write clone).
-fn containers(bitmaps: &Bitmaps) -> usize {
-    bitmaps
-        .values()
-        .flat_map(|t| t.bitmaps())
-        .map(|(_, b)| b.statistics().n_containers as usize)
-        .sum()
-}
-
-impl IndexState {
-    pub fn new(def: IndexDef) -> Self {
+impl ValueCodes {
+    /// No codes; at most `limit` (all below `u32::MAX`, the "none" code of [`LatestValues`]).
+    pub fn new(limit: u32) -> Self {
         Self {
-            def,
-            lifecycle: Lifecycle::Registered,
-            epoch: 0,
-            bitmaps: std::sync::Arc::default(),
-            dirty: std::sync::Arc::default(),
+            values: Vec::new(),
+            codes: HashMap::new(),
+            limit,
+        }
+    }
+
+    /// The code of `v`, interning it.
+    ///
+    /// # Panics
+    ///
+    /// If `limit` distinct values are interned already (caught as a failed apply or build).
+    pub fn intern(&mut self, v: &Value) -> u32 {
+        if let Some(code) = self.codes.get(v) {
+            return *code;
+        }
+        let code = u32::try_from(self.values.len())
+            .ok()
+            .filter(|c| *c < self.limit)
+            .unwrap_or_else(|| {
+                panic!(
+                    "engine limit: an index interns at most {} distinct values",
+                    self.limit
+                )
+            });
+        self.values.push(v.clone());
+        self.codes.insert(v.clone(), code);
+        code
+    }
+
+    /// The value of `code`.
+    pub fn value(&self, code: u32) -> &Value {
+        &self.values[code as usize]
+    }
+}
+
+/// The "no value" code (a deleted or never inserted row).
+const NONE: u32 = u32::MAX;
+/// Rows per page of [`LatestValues`].
+const PAGE: usize = 4_096;
+
+/// `RowId.sequence` → code of the row's latest value, in fixed pages of 4 096 (4 B per row;
+/// the commit section never reallocates row data, only the page table).
+#[derive(Default)]
+pub(crate) struct LatestValues {
+    pages: Vec<Box<[u32]>>,
+    rows: u64,
+}
+
+impl LatestValues {
+    fn slot(seq: u64) -> (usize, usize) {
+        let seq = usize::try_from(seq).expect("sequences fit in usize");
+        (seq / PAGE, seq % PAGE)
+    }
+
+    /// The code of `seq`'s latest value.
+    pub fn get(&self, seq: u64) -> Option<u32> {
+        let (page, i) = Self::slot(seq);
+        self.pages
+            .get(page)
+            .map(|p| p[i])
+            .filter(|code| *code != NONE)
+    }
+
+    /// Sets (`Some`) or clears (`None`) the code of `seq`'s latest value.
+    pub fn set(&mut self, seq: u64, code: Option<u32>) {
+        let (page, i) = Self::slot(seq);
+        if page >= self.pages.len() {
+            if code.is_none() {
+                return;
+            }
+            self.pages
+                .resize_with(page + 1, || vec![NONE; PAGE].into_boxed_slice());
+        }
+        let slot = &mut self.pages[page][i];
+        let new = code.unwrap_or(NONE);
+        match (*slot == NONE, new == NONE) {
+            (true, false) => self.rows += 1,
+            (false, true) => self.rows -= 1,
+            _ => {}
+        }
+        *slot = new;
+    }
+
+    /// Rows with a latest value.
+    pub fn rows(&self) -> u64 {
+        self.rows
+    }
+}
+
+/// The single writer of one index (commit section once attached; private during the
+/// handover).
+pub(crate) struct IndexWriter {
+    shared: Arc<IndexShared>,
+    stats: std::sync::Arc<IndexStats>,
+    /// The table and the indexed column.
+    table: TableId,
+    column: usize,
+    /// The next root; `Arc::new(Root::Live(root.clone()))` publishes it (O(1)).
+    root: IndexRoot,
+    codes: ValueCodes,
+    latest: LatestValues,
+    /// D with the last commit that touched each row.
+    dirty_since: BTreeMap<u64, Timestamp>,
+    /// Per dirty row, the codes it may have bits for: its value when it became dirty plus every
+    /// value put since (bits of a clean row are exactly its latest value).
+    dirty_values: BTreeMap<u64, BTreeSet<u32>>,
+}
+
+/// Sets `seq`'s bit for `v` (a path copy and at most one container if it was absent).
+fn insert_bit(bitmaps: &mut PMap<Value, PBitmap>, v: &Value, seq: u64) {
+    if bitmaps.get(v).is_some_and(|b| b.contains(seq)) {
+        return;
+    }
+    bitmaps.update(v.clone(), |b| match b {
+        Some(b) => {
+            b.insert(seq);
+            (None, ())
+        }
+        None => {
+            let mut b = PBitmap::new();
+            b.insert(seq);
+            (Some(b), ())
+        }
+    });
+}
+
+/// Clears `seq`'s bit for `v`; an emptied bitmap leaves the map. Returns the containers
+/// copied.
+fn remove_bit(bitmaps: &mut PMap<Value, PBitmap>, v: &Value, seq: u64) -> u64 {
+    if !bitmaps.get(v).is_some_and(|b| b.contains(seq)) {
+        return 0;
+    }
+    let (copied, empty) = bitmaps.update(v.clone(), |b| {
+        let b = b.expect("present");
+        let before = b.copies().containers;
+        b.remove(seq);
+        (None, (b.copies().containers - before, b.is_empty()))
+    });
+    if empty {
+        bitmaps.remove(v);
+    }
+    copied
+}
+
+/// Where a prune pass stands: rows up to `after` (in `dirty_by_ts` order) are done; `in_row` is
+/// a row whose codes were handled only in part.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PruneCursor {
+    after: Option<(Timestamp, u64)>,
+    in_row: Option<InRow>,
+}
+
+/// An in-row cursor (Phase 11 spec, step 3): the row's `dirty_by_ts` key, its `dirty_since` at
+/// its first install in this pass, and the last code handled (`None`: none yet).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct InRow {
+    key: (Timestamp, u64),
+    since: Timestamp,
+    last: Option<u32>,
+}
+
+/// Up to `max` rows of `root`'s D last touched at or below `horizon`, from `cursor` on (the
+/// in-row cursor's row first), in `(timestamp, sequence)` order.
+pub(crate) fn select_batch(
+    root: &IndexRoot,
+    horizon: Timestamp,
+    cursor: &PruneCursor,
+    max: usize,
+) -> Vec<(Timestamp, u64)> {
+    let lower = match (cursor.in_row, cursor.after) {
+        (Some(r), _) => Bound::Included(r.key),
+        (None, Some(after)) => Bound::Excluded(after),
+        (None, None) => Bound::Unbounded,
+    };
+    root.dirty_by_ts
+        .range((lower, Bound::Unbounded))
+        .map(|(k, ())| *k)
+        .take_while(|(ts, _)| *ts <= horizon)
+        .take(max)
+        .collect()
+}
+
+/// What one prune install did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Installed {
+    /// Codes handled (≤ the code bound).
+    pub codes: usize,
+    /// Bitmap containers copied (≤ the container bound, after the first item).
+    pub containers: u64,
+    /// `PMap` nodes copied.
+    pub nodes: u64,
+    /// Whether anything changed (a new root must be published).
+    pub changed: bool,
+}
+
+impl IndexWriter {
+    fn new(
+        shared: Arc<IndexShared>,
+        stats: std::sync::Arc<IndexStats>,
+        table: TableId,
+        limit: u32,
+        lower: Timestamp,
+    ) -> Self {
+        let column = shared.def.column.index();
+        Self {
+            shared,
+            stats,
+            table,
+            column,
+            root: IndexRoot {
+                lower,
+                ..IndexRoot::default()
+            },
+            codes: ValueCodes::new(limit),
+            latest: LatestValues::default(),
             dirty_since: BTreeMap::new(),
-            dirty_by_ts: BTreeSet::new(),
-            built_at: Timestamp::ZERO,
-            complete_through: Timestamp::ZERO,
-            pruned: Timestamp::ZERO,
-            subscription: None,
+            dirty_values: BTreeMap::new(),
         }
     }
 
-    /// `[max(Tb, pruned), complete_through]`, or `None` while not built.
-    pub fn coverage(&self) -> Option<SnapshotInterval> {
-        (self.lifecycle != Lifecycle::Registered).then(|| SnapshotInterval {
-            lower: self.built_at.max(self.pruned),
-            upper: self.complete_through,
-        })
+    /// The build's row `seq` with `value` at `Tb`: an exact bit, not dirty.
+    fn load(&mut self, seq: u64, value: &Value) {
+        let code = self.codes.intern(value);
+        insert_bit(&mut self.root.bitmaps, value, seq);
+        self.latest.set(seq, Some(code));
+        self.root.rows = self.latest.rows();
     }
 
-    /// The bitmaps and the dirty set if `ts` is covered, checked and cloned under the caller's
-    /// one read lock (ADR 0008: atomic capture); otherwise the coverage for `NotCovered`.
-    pub fn capture(&self, ts: Timestamp) -> Result<Captured, Option<SnapshotInterval>> {
-        let coverage = self.coverage();
-        if !coverage.is_some_and(|c| c.contains(ts)) {
-            return Err(coverage);
+    /// Applies one mutation of a commit at `ts` (Phase 11 spec, "Apply"): the row joins D with
+    /// its old value's code, moves to `ts` in the dirty order, and a put sets its bit and adds
+    /// the code.
+    fn apply_mutation(&mut self, ts: Timestamp, m: &RowMutation) {
+        debug_assert_eq!(m.row_id.partition_id, PartitionId::ZERO);
+        let seq = m.row_id.sequence;
+        if !self.dirty_since.contains_key(&seq) {
+            let old: BTreeSet<u32> = self.latest.get(seq).into_iter().collect();
+            self.dirty_values.insert(seq, old);
+            self.root.dirty.insert(seq);
         }
-        Ok(Captured {
-            bitmaps: self.bitmaps.clone(),
-            dirty: self.dirty.clone(),
-        })
+        if let Some(previous) = self.dirty_since.insert(seq, ts) {
+            self.root.dirty_by_ts.remove(&(previous, seq));
+        }
+        self.root.dirty_by_ts.insert((ts, seq), ());
+        match &m.op {
+            MutationOp::Put(row) => {
+                let value = &row.values()[self.column];
+                let code = self.codes.intern(value);
+                insert_bit(&mut self.root.bitmaps, value, seq);
+                self.dirty_values
+                    .get_mut(&seq)
+                    .expect("a dirty row has a value set")
+                    .insert(code);
+                self.latest.set(seq, Some(code));
+            }
+            MutationOp::Delete => self.latest.set(seq, None),
+        }
+        self.root.rows = self.latest.rows();
     }
 
-    /// Installs a build made at `tb` for `epoch`. If a reset intervened (the epoch moved), the
-    /// build is discarded and its subscription cancelled; the index stays `Registered` and the
-    /// next maintenance step builds again. Returns whether it installed.
-    fn install(
+    /// The root to publish.
+    fn live_root(&self) -> Arc<Root<IndexRoot>> {
+        Arc::new(Root::Live(self.root.clone()))
+    }
+
+    /// Step 3 of the per-row prune (commit section): handles the codes of the examined batch
+    /// rows (`rows`, from `cursor`) against their keep-sets, at most `max_codes` codes and
+    /// `max_containers` containers copied (at least one item), and returns the cursor after
+    /// it. `horizon` is the pass's `H`, `keeps` the keep-sets at `H` captured at `C`; rows are
+    /// interpreted at `H' = max(H, pruned_at)`. Only codes whose bits were removed leave
+    /// `dirty_values`; a row leaves D only when all its codes were handled in this pass with
+    /// `dirty_since` unchanged, it is settled or reclaimed, and `dirty_since ≤ H'`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn install_prune(
         &mut self,
-        epoch: u64,
-        tb: Timestamp,
-        bitmaps: Bitmaps,
-        sub: std::sync::Arc<Subscription>,
-        stats: &IndexStats,
-    ) -> bool {
-        if self.epoch != epoch {
-            sub.cancel();
-            stats.discarded_builds.fetch_add(1, Ordering::Relaxed);
-            return false;
-        }
-        self.bitmaps = std::sync::Arc::new(bitmaps);
-        self.dirty = std::sync::Arc::default();
-        self.dirty_since.clear();
-        self.dirty_by_ts.clear();
-        self.built_at = tb;
-        self.complete_through = tb;
-        self.pruned = Timestamp::ZERO;
-        self.subscription = Some(sub);
-        self.lifecycle = Lifecycle::CatchingUp;
-        stats.builds.fetch_add(1, Ordering::Relaxed);
-        true
-    }
-
-    /// Per-row prune, step 1 (index write hold): raises the coverage lower bound to `horizon`
-    /// before anything is removed and returns the epoch the pass runs in; `None` while not
-    /// built.
-    pub(crate) fn begin_prune(&mut self, horizon: Timestamp) -> Option<u64> {
-        if self.lifecycle == Lifecycle::Registered {
-            return None;
-        }
-        self.pruned = self.pruned.max(horizon);
-        Some(self.epoch)
-    }
-
-    /// Per-row prune, step 2 (index read hold): up to `max` dirty rows last touched at or below
-    /// `horizon`, after the cursor `after`, in `(timestamp, sequence)` order.
-    pub(crate) fn prune_batch(
-        &self,
         horizon: Timestamp,
-        after: Option<(Timestamp, u64)>,
-        max: usize,
-    ) -> Vec<(Timestamp, u64)> {
-        let lower = after.map_or(std::ops::Bound::Unbounded, std::ops::Bound::Excluded);
-        self.dirty_by_ts
-            .range((lower, std::ops::Bound::Unbounded))
-            .take_while(|(ts, _)| *ts <= horizon)
-            .take(max)
-            .copied()
-            .collect()
-    }
-
-    /// Per-row prune, step 4 (index write hold), the RFC 8.4 per-row rule: for each batch row
-    /// still dirty with `dirty_since <= applied` (no version pumped after the keep-sets were
-    /// captured), removes its bits for values outside its keep-set (each value bitmap is
-    /// intersected once with the batch), and removes it from the dirty set if it is settled or
-    /// reclaimed and was last touched at or below `horizon`. Rows pumped after `applied` stay
-    /// dirty and keep their bits. `None` if a reset intervened (the epoch moved); else the
-    /// exempt work: the value bitmaps intersected (O(distinct values), not O(batch)) plus the
-    /// bitmap containers and dirty entries copied by copy-on-write.
-    pub(crate) fn apply_row_prune(
-        &mut self,
-        epoch: u64,
-        horizon: Timestamp,
-        applied: Timestamp,
-        batch: &[u64],
-        keep: &RowKeeps,
-        stats: &IndexStats,
-    ) -> Option<usize> {
-        if self.lifecycle == Lifecycle::Registered || self.epoch != epoch {
-            stats.prunes_skipped.fetch_add(1, Ordering::Relaxed);
-            return None;
+        rows: &[(Timestamp, u64)],
+        keeps: &Keeps,
+        cursor: PruneCursor,
+        max_codes: usize,
+        max_containers: u64,
+    ) -> (PruneCursor, Installed) {
+        let interpret_at = horizon.max(keeps.pruned_at);
+        let stats = std::sync::Arc::clone(&self.stats);
+        let mut done = Installed::default();
+        let nodes_before = self.node_copies();
+        if self.root.lower < interpret_at {
+            self.root.lower = interpret_at;
+            done.changed = true;
         }
-        // Rows whose chain was not walked (`Some(None)`) are left as they are.
-        let eligible: RoaringTreemap = batch
-            .iter()
-            .copied()
-            .filter(|seq| {
-                self.dirty_since
-                    .get(seq)
-                    .is_some_and(|since| *since <= applied)
-                    && !matches!(keep.get(seq), Some(None))
-            })
-            .collect();
+        let mut after = cursor.after;
+        let mut resume = cursor
+            .in_row
+            .filter(|r| rows.first().is_some_and(|k| *k == r.key));
+        let (mut kept_for_older, mut items) = (0, 0usize);
         let empty = RetainedValues::default();
-        let (mut removals, mut kept_for_older) = (Vec::new(), 0);
-        // The intersection visits every value bitmap: exempt work in values intersected
-        // (review of items 6b–10, finding 3; replaced by the per-row root in Phase 11).
-        let mut exempt = 0;
-        let values = if eligible.is_empty() {
-            None
-        } else {
-            exempt += self.bitmaps.len();
-            Some(self.bitmaps.iter())
-        };
-        for (value, bits) in values.into_iter().flatten() {
-            let candidates = bits & &eligible;
-            for seq in &candidates {
-                let k = keep.get(&seq).and_then(Option::as_ref).unwrap_or(&empty);
-                if !k.values.contains(value) {
-                    removals.push((value.clone(), seq));
-                } else if k.latest.as_ref() != Some(value) {
-                    kept_for_older += 1;
+        for &key in rows {
+            let (_, seq) = key;
+            let in_row = resume.take();
+            let Some(&since) = self.dirty_since.get(&seq) else {
+                after = Some(key); // already clean
+                continue;
+            };
+            if since > keeps.captured {
+                bump(&stats.prune_rows_skipped, 1); // changed after its keep-set
+                after = Some(key);
+                continue;
+            }
+            let keep = match keeps.rows.get(&seq) {
+                Some(None) => {
+                    after = Some(key); // chain not walked: left as it is
+                    continue;
                 }
-            }
-        }
-        if !removals.is_empty() {
-            if std::sync::Arc::strong_count(&self.bitmaps) > 1 {
-                stats.bitmap_clones.fetch_add(1, Ordering::Relaxed);
-                exempt += containers(&self.bitmaps);
-            }
-            let bitmaps = std::sync::Arc::make_mut(&mut self.bitmaps);
-            for (value, seq) in &removals {
-                if let Some(bits) = bitmaps.get_mut(value) {
-                    bits.remove(*seq);
-                    if bits.is_empty() {
-                        bitmaps.remove(value);
+                Some(Some(k)) => k,
+                None => &empty, // reclaimed: no value is retained
+            };
+            let reclaimed = !keeps.rows.contains_key(&seq);
+            // The in-row cursor resumes only while the row is unchanged since its first install
+            // in this pass ("all codes handled").
+            let mut last = match in_row {
+                Some(r) if r.since == since => r.last,
+                Some(_) => {
+                    after = Some(key); // changed since its first install: the next pass
+                    continue;
+                }
+                None => None,
+            };
+            let mut stopped = false;
+            loop {
+                let next = self.dirty_values.get(&seq).and_then(|codes| {
+                    let lower = last.map_or(Bound::Unbounded, Bound::Excluded);
+                    codes.range((lower, Bound::Unbounded)).next().copied()
+                });
+                let Some(code) = next else { break };
+                if items > 0 && (done.codes >= max_codes || done.containers >= max_containers) {
+                    stopped = true;
+                    break;
+                }
+                items += 1;
+                done.codes += 1;
+                last = Some(code);
+                let value = self.codes.value(code).clone();
+                if keep.values.contains(&value) {
+                    if keep.latest.as_ref() != Some(&value) {
+                        kept_for_older += 1;
                     }
+                    continue;
                 }
-            }
-        }
-        // Dirty rows whose bits are now exact for the new coverage (Phase 7c spec, "Dirty set").
-        let clean: Vec<u64> = eligible
-            .iter()
-            .filter(|seq| {
-                self.dirty_since[seq] <= horizon
-                    && keep
-                        .get(seq)
-                        .is_none_or(|k| k.as_ref().is_some_and(|k| k.settled))
-            })
-            .collect();
-        if !clean.is_empty() {
-            if std::sync::Arc::strong_count(&self.dirty) > 1 {
-                stats.dirty_clones.fetch_add(1, Ordering::Relaxed);
-                exempt += self.dirty_since.len();
-            }
-            let dirty = std::sync::Arc::make_mut(&mut self.dirty);
-            for seq in &clean {
-                if let Some(since) = self.dirty_since.remove(seq) {
-                    self.dirty_by_ts.remove(&(since, *seq));
+                done.containers += remove_bit(&mut self.root.bitmaps, &value, seq);
+                if let Some(codes) = self.dirty_values.get_mut(&seq) {
+                    codes.remove(&code);
                 }
-                dirty.remove(*seq);
+                bump(&stats.bits_pruned, 1);
+                done.changed = true;
             }
+            let clean = since <= interpret_at && (reclaimed || keep.settled) && !stopped;
+            if clean && items > 0 && done.containers >= max_containers {
+                stopped = true; // the D removal goes to the next install
+            }
+            if stopped {
+                let in_row = InRow { key, since, last };
+                return (
+                    PruneCursor {
+                        after,
+                        in_row: Some(in_row),
+                    },
+                    self.finish(done, nodes_before, kept_for_older),
+                );
+            }
+            if clean {
+                items += 1;
+                let before = self.root.dirty.copies().containers;
+                self.root.dirty.remove(seq);
+                done.containers += self.root.dirty.copies().containers - before;
+                self.root.dirty_by_ts.remove(&(since, seq));
+                self.dirty_since.remove(&seq);
+                self.dirty_values.remove(&seq);
+                bump(&stats.rows_cleaned, 1);
+                done.changed = true;
+            }
+            after = Some(key);
         }
-        stats
-            .bits_pruned
-            .fetch_add(removals.len(), Ordering::Relaxed);
-        stats
-            .bits_kept_for_older
-            .fetch_add(kept_for_older, Ordering::Relaxed);
+        (
+            PruneCursor {
+                after,
+                in_row: None,
+            },
+            self.finish(done, nodes_before, kept_for_older),
+        )
+    }
+
+    fn finish(&self, mut done: Installed, nodes_before: u64, kept_for_older: usize) -> Installed {
+        done.nodes = self.node_copies() - nodes_before;
+        bump(&self.stats.bits_kept_for_older, kept_for_older);
         if kept_for_older > 0 {
-            stats
-                .prune_rounds_kept_for_older
-                .fetch_add(1, Ordering::Relaxed);
+            bump(&self.stats.prune_rounds_kept_for_older, 1);
         }
-        Some(exempt)
+        done
     }
 
-    /// Clears the bitmaps and cancels the subscription; maintenance rebuilds.
-    fn reset(&mut self, stats: &IndexStats) {
-        if let Some(sub) = self.subscription.take() {
-            sub.cancel();
-        }
-        if self.lifecycle != Lifecycle::Registered {
-            stats.resets.fetch_add(1, Ordering::Relaxed);
-        }
-        self.lifecycle = Lifecycle::Registered;
-        self.bitmaps = std::sync::Arc::default();
-        self.dirty = std::sync::Arc::default();
-        self.dirty_since.clear();
-        self.dirty_by_ts.clear();
-        self.built_at = Timestamp::ZERO;
-        self.complete_through = Timestamp::ZERO;
-        self.pruned = Timestamp::ZERO;
-        self.epoch += 1; // also for an unbuilt index: a build in flight must not install
+    /// `PMap` nodes copied so far by the root's maps (cumulative).
+    fn node_copies(&self) -> u64 {
+        self.root.bitmaps.copies() + self.root.dirty.copies().nodes + self.root.dirty_by_ts.copies()
+    }
+}
+
+impl SyncWriter for IndexWriter {
+    fn rep(&self) -> RepId {
+        RepId::Index(self.shared.def.id)
     }
 
-    /// Applies queued records; returns whether any were received and the exempt work of
-    /// copy-on-write clones (bitmap containers and dirty entries copied). Disconnect → reset.
-    pub(crate) fn pump(&mut self, max: usize, stats: &IndexStats) -> (bool, usize) {
-        let Some(sub) = self.subscription.clone() else {
-            return (false, 0);
+    fn control(&self) -> &RepControl {
+        self.shared.rep.control()
+    }
+
+    fn touches(&self, record: &Record) -> bool {
+        match record {
+            Record::Commit(c) => c.mutations.iter().any(|m| m.table == self.table),
+            Record::Catalog(_) => false,
+        }
+    }
+
+    fn apply_private(&mut self, record: &Record) {
+        let Record::Commit(c) = record else {
+            return;
         };
-        if sub.disconnected() {
-            stats.disconnects.fetch_add(1, Ordering::Relaxed);
-            self.reset(stats);
-            return (true, 0);
-        }
-        let records = sub.take(max);
-        let column = self.def.column.index();
-        let mut exempt = 0;
-        for record in &records {
-            let ts = record.commit_ts();
-            assert_eq!(
-                ts,
-                self.complete_through.next(),
-                "commit stream gap for index {}",
-                self.def.id
-            );
-            if let Record::Commit(c) = record.as_ref() {
-                for m in c.mutations.iter().filter(|m| m.table == self.def.table) {
-                    // Puts and deletes: older covered snapshots still see the old version.
-                    let seq = m.row_id.sequence;
-                    if let Some(old) = self.dirty_since.insert(seq, ts) {
-                        self.dirty_by_ts.remove(&(old, seq));
-                    }
-                    self.dirty_by_ts.insert((ts, seq));
-                    if std::sync::Arc::strong_count(&self.dirty) > 1 {
-                        stats.dirty_clones.fetch_add(1, Ordering::Relaxed);
-                        exempt += self.dirty_since.len();
-                    }
-                    std::sync::Arc::make_mut(&mut self.dirty).insert(m.row_id.sequence);
-                    if let MutationOp::Put(row) = &m.op {
-                        debug_assert_eq!(m.row_id.partition_id, PartitionId::ZERO);
-                        if std::sync::Arc::strong_count(&self.bitmaps) > 1 {
-                            stats.bitmap_clones.fetch_add(1, Ordering::Relaxed);
-                            exempt += containers(&self.bitmaps);
-                        }
-                        std::sync::Arc::make_mut(&mut self.bitmaps)
-                            .entry(row.values()[column].clone())
-                            .or_default()
-                            .insert(m.row_id.sequence);
-                    }
-                }
+        let ts = c.commit_ts;
+        let mut first = true;
+        let table = self.table;
+        for m in c.mutations.iter().filter(|m| m.table == table) {
+            self.apply_mutation(ts, m);
+            if first {
+                injection_point(); // after the first path copy (`inject_rep_panic`)
+                first = false;
             }
-            self.complete_through = ts;
         }
-        (!records.is_empty(), exempt)
+    }
+
+    fn publish(&mut self, locks: &LockStats, retired: &mut Retired) {
+        retired.push(self.shared.rep.root.swap(locks, self.live_root()));
+    }
+
+    fn disconnect(&self, locks: &LockStats, retired: &mut Retired) {
+        bump(&self.stats.disconnects, 1);
+        bump(&self.stats.resets, 1);
+        retired.push(self.shared.rep.disconnect(locks));
+    }
+
+    fn attach(&mut self, locks: &LockStats, retired: &mut Retired, applied: Timestamp) {
+        retired.push(self.shared.rep.attach(locks, self.live_root(), applied));
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
     }
 }
 
-/// Coverage check and `Arc` clone under one read-lock acquisition (ADR 0008: atomic capture).
-/// Queries and the loom model both go through this function.
-pub(crate) fn capture(
-    locks: &LockStats,
-    state: &RwLock<IndexState>,
-    ts: Timestamp,
-) -> Result<Captured, Option<SnapshotInterval>> {
-    locks.read(state, LockClass::Index).capture(ts)
+/// The handover build of an index: bitmaps and the latest-value table from the authority at
+/// `Tb`, read in chunks; D empty.
+pub(crate) struct IndexBuild {
+    shared: Arc<IndexShared>,
+    stats: std::sync::Arc<IndexStats>,
+    limit: u32,
 }
 
-/// What a query captures from an index: bitmaps and dirty set of the same state.
-#[derive(Clone, Debug)]
-pub(crate) struct Captured {
-    pub bitmaps: std::sync::Arc<Bitmaps>,
-    pub dirty: std::sync::Arc<RoaringTreemap>,
+impl SyncBuild for IndexBuild {
+    fn rep(&self) -> RepId {
+        RepId::Index(self.shared.def.id)
+    }
+
+    fn control(&self) -> &RepControl {
+        self.shared.rep.control()
+    }
+
+    fn build(&self, engine: &EngineInner, tb: Timestamp) -> Box<dyn SyncWriter> {
+        let def = &self.shared.def;
+        let authority = engine.authority(def.table).expect("indexed table exists");
+        let mut writer = IndexWriter::new(
+            self.shared.clone(),
+            self.stats.clone(),
+            def.table,
+            self.limit,
+            tb,
+        );
+        let column = def.column.index();
+        for (id, row) in crate::authority::scan_in_chunks(&*authority, tb, engine.work_batch()) {
+            debug_assert_eq!(id.partition_id, PartitionId::ZERO);
+            writer.load(id.sequence, &row.values()[column]);
+        }
+        bump(&self.stats.builds, 1);
+        Box::new(writer)
+    }
 }
 
 /// The index map: a leaf lock; callers clone the `Arc`s they need and release it.
-pub(crate) type Indexes = RwLock<BTreeMap<IndexId, Arc<RwLock<IndexState>>>>;
+pub(crate) type Indexes = RwLock<BTreeMap<IndexId, Arc<IndexShared>>>;
 
 impl EngineInner {
-    /// One maintenance step for one index; returns whether it made progress.
-    pub(crate) fn maintain_index(&self, state: &RwLock<IndexState>) -> bool {
-        let (lifecycle, def, epoch) = {
-            let s = self.locks.read(state, LockClass::Index);
-            (s.lifecycle, s.def.clone(), s.epoch)
+    /// One task step of an index (the caller holds its maintenance mutex): the handover while
+    /// not attached; returns whether it made progress.
+    pub(crate) fn maintain_index(&self, shared: &Arc<IndexShared>) -> bool {
+        let build = IndexBuild {
+            shared: shared.clone(),
+            stats: self.index_stats.clone(),
+            limit: self.config.max_index_codes,
         };
-        let progress = if lifecycle == Lifecycle::Registered {
-            let Ok((tb, pin, sub)) = self.subscribe_at_current() else {
-                return false;
-            };
-            let column = def.column.index();
-            let mut bitmaps = Bitmaps::new();
-            let authority = self.authority(def.table).expect("indexed table exists");
-            for (id, row) in crate::authority::scan_in_chunks(&*authority, tb, self.work_batch()) {
-                debug_assert_eq!(id.partition_id, PartitionId::ZERO);
-                bitmaps
-                    .entry(row.values()[column].clone())
-                    .or_default()
-                    .insert(id.sequence);
-            }
-            drop(pin);
-            if !self.locks.write(state, LockClass::Index).install(
-                epoch,
-                tb,
-                bitmaps,
-                sub,
-                &self.index_stats,
-            ) {
-                return true; // a rebuild request arrived during the build
-            }
-            true
-        } else {
-            let mut s = self.locks.write(state, LockClass::Index);
-            let before = s.complete_through.get();
-            let (progress, exempt) = s.pump(self.pump_batch(), &self.index_stats);
-            // Work: records pumped (ADR 0019 items).
-            let records = s.complete_through.get().saturating_sub(before);
-            s.work(usize::try_from(records).unwrap_or(usize::MAX));
-            s.exempt_work(exempt);
-            progress
-        };
-        let visible = Timestamp::new(self.visible_ts.load(Ordering::Acquire));
-        let mut s = self.locks.write(state, LockClass::Index);
-        if s.lifecycle == Lifecycle::CatchingUp && s.complete_through >= visible {
-            s.lifecycle = Lifecycle::Ready;
-        }
-        progress
+        self.handover_step(&build) == crate::Step::Progress
     }
 
-    /// Prunes every index at `horizon` row by row over its dirty set (Phase 10 spec,
-    /// "Incremental representation prunes"; RFC 8.4): one write hold raises the coverage lower
-    /// bound, then per batch of at most `work_batch` dirty rows a read hold takes the batch, an
-    /// authority hold captures their keep-sets, and a write hold filters their bits. Rows
-    /// outside the dirty set have exact bits and need nothing.
+    /// GC's index step (Phase 11 spec, "GC"): a per-row prune pass at `horizon` over every
+    /// attached index whose maintenance mutex is free (`try_lock`; a busy index is skipped),
+    /// yielding between installs.
     pub(crate) fn prune_indexes(&self, horizon: Timestamp) {
-        for state in self.index_states() {
-            let Some((def, epoch)) = ({
-                let mut s = self.locks.write(&state, LockClass::Index);
-                let def = s.def.clone();
-                s.begin_prune(horizon).map(|epoch| (def, epoch))
-            }) else {
+        for shared in self.index_states() {
+            let Some(mutex) = self.rep_mutex(RepId::Index(shared.def.id)) else {
                 continue;
             };
-            let authority = self.authority(def.table).expect("indexed table exists");
-            let mut after = None;
-            loop {
-                let batch = {
-                    let mut s = self.locks.read(&state, LockClass::Index);
-                    let batch = s.prune_batch(horizon, after, self.work_batch());
-                    s.work(batch.len());
-                    batch
-                };
-                if batch.is_empty() {
-                    break;
+            let _guard = match mutex.try_lock() {
+                Ok(guard) => guard,
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    bump(&self.index_stats.prunes_busy, 1);
+                    continue;
                 }
-                let mut seqs: Vec<u64> = batch.iter().map(|(_, seq)| *seq).collect();
-                // At most `work_batch` retained versions walked per authority hold: the hold
-                // may cover only a prefix of the batch (review of items 6b–10, finding 5).
-                let (applied, examined, keep) =
-                    row_keeps_bounded(&*authority, &def, horizon, &seqs, self.work_batch());
-                debug_assert!(examined >= 1, "a non-empty batch makes progress");
-                let examined = examined.max(1);
-                seqs.truncate(examined);
-                after = Some(batch[examined - 1]);
-                let mut s = self.locks.write(&state, LockClass::Index);
-                let Some(exempt) =
-                    s.apply_row_prune(epoch, horizon, applied, &seqs, &keep, &self.index_stats)
-                else {
-                    break; // reset meanwhile: the rebuild starts clean
+            };
+            self.prune_index(&shared, horizon, &mut std::thread::yield_now);
+        }
+    }
+
+    /// One per-row prune pass of `shared` at `horizon` (RFC 8.4 rule; the caller holds the
+    /// index's maintenance mutex). Per install: (1) a batch of at most `work_batch` dirty rows
+    /// last touched at or below `horizon`, from a root (no lock); (2) their keep-sets at
+    /// `horizon` (one authority hold of at most `work_batch` versions); (3) the install under
+    /// the commit section, which stops if the index was rebuilt or disconnected; then
+    /// `between` runs (GC yields).
+    pub(crate) fn prune_index(
+        &self,
+        shared: &IndexShared,
+        horizon: Timestamp,
+        between: &mut dyn FnMut(),
+    ) {
+        let rep = RepId::Index(shared.def.id);
+        let epoch = shared.rep.epoch();
+        if shared.rep.lifecycle() != Lifecycle::Attached {
+            return;
+        }
+        let Some(authority) = self.authority(shared.def.table) else {
+            return;
+        };
+        let max = self.work_batch();
+        let mut cursor = PruneCursor::default();
+        loop {
+            // 1. The batch, from a root.
+            let batch = {
+                let root = shared.rep.root.load(&self.locks);
+                let Root::Live(root) = &*root else {
+                    return;
                 };
-                s.work(seqs.len());
-                s.exempt_work(exempt);
+                select_batch(root, horizon, &cursor, max)
+            };
+            if batch.is_empty() {
+                return;
+            }
+            let seqs: Vec<u64> = batch.iter().map(|(_, seq)| *seq).collect();
+            if let Some(hook) = shared
+                .prune_hook
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_mut()
+            {
+                hook(self, &seqs);
+            }
+            // 2. Keep-sets (at most `work_batch` versions walked: possibly only a prefix).
+            let keeps = row_keeps_bounded(&*authority, &shared.def, horizon, &seqs, max);
+            debug_assert!(keeps.examined >= 1, "a non-empty batch makes progress");
+            let rows = &batch[..keeps.examined.clamp(1, batch.len())];
+            // 3. The install.
+            let Some(mut guard) = self.commit_section() else {
+                return; // poisoned
+            };
+            let section = &mut *guard;
+            let mut retired = section.sync.take_retired();
+            let writer = (shared.rep.epoch() == epoch)
+                .then(|| section.sync.get_mut(rep))
+                .flatten()
+                .and_then(|w| w.as_any_mut().downcast_mut::<IndexWriter>());
+            let Some(writer) = writer else {
+                section.sync.retired = retired;
+                bump(&self.index_stats.prunes_skipped, 1);
+                return; // rebuilt or disconnected meanwhile: the rebuild starts clean
+            };
+            let (next, done) =
+                writer.install_prune(horizon, rows, &keeps, cursor, max, PRUNE_INSTALL_CONTAINERS);
+            if done.changed {
+                writer.publish(&self.locks, &mut retired);
+            }
+            section.sync.retired = retired;
+            self.sync_stats
+                .record_prune_install(done.codes, done.containers, done.nodes);
+            drop(guard); // retired roots are dropped here, outside the commit mutex
+            cursor = next;
+            between();
+        }
+    }
+
+    /// Resets an index (a rebuild request, commit section); its task rebuilds it through the
+    /// handover.
+    pub(crate) fn request_rebuild(&self, i: IndexId) {
+        if let Some(shared) = self.index_state(i) {
+            if shared.rep.lifecycle() == Lifecycle::Attached {
+                bump(&self.index_stats.resets, 1);
+            }
+            if self
+                .request_sync_rebuild(RepId::Index(i), &shared.rep)
+                .is_ok()
+            {
+                bump(&self.index_stats.rebuilds, 1);
             }
         }
     }
 
-    /// Resets an index; maintenance rebuilds it.
-    pub(crate) fn request_rebuild(&self, i: IndexId) {
-        if let Some(state) = self.index_state(i) {
-            self.locks
-                .write(&state, LockClass::Index)
-                .reset(&self.index_stats);
-            self.index_stats.rebuilds.fetch_add(1, Ordering::Relaxed);
+    /// **Test only:** sets a hook that runs in every prune install step of index `i` between
+    /// the batch selection and the keep-set capture, with the batch's row sequences, holding
+    /// the index's maintenance mutex (and, from GC, the GC mutex) but not the commit mutex:
+    /// the hook may commit (deterministic interleavings of the RFC 8.4 per-row rule).
+    #[doc(hidden)]
+    pub fn set_index_prune_hook(&self, i: IndexId, hook: Option<PruneHook>) {
+        if let Some(shared) = self.index_state(i) {
+            *shared
+                .prune_hook
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
         }
     }
 
-    pub(crate) fn index_states(&self) -> Vec<Arc<RwLock<IndexState>>> {
+    pub(crate) fn index_states(&self) -> Vec<Arc<IndexShared>> {
         // The map lock is not an ADR 0019 subject: untimed.
         read(&self.indexes).values().cloned().collect()
     }
 
-    pub(crate) fn index_state(&self, i: IndexId) -> Option<Arc<RwLock<IndexState>>> {
+    pub(crate) fn index_state(&self, i: IndexId) -> Option<Arc<IndexShared>> {
         // The map lock is not an ADR 0019 subject: untimed.
         read(&self.indexes).get(&i).cloned()
     }
@@ -630,7 +937,7 @@ fn merge_batch(
     }
 }
 
-/// Index read paths of [`Txn`] (Phase 11 item 4: split out of `txn.rs`, unchanged).
+/// Index read paths of [`Txn`] (Phase 11 item 4; item 7: one root per query).
 impl Txn<'_> {
     /// Resolves and validates an index query: index in the snapshot's catalog, then the value
     /// type (`Null` is a mismatch). The scan references perform the same checks.
@@ -651,21 +958,29 @@ impl Txn<'_> {
         Ok(def)
     }
 
-    /// Checks coverage and clones the bitmaps under one index read lock (ADR 0008: atomic
-    /// capture), so a concurrent reset cannot hand a covered query empty bitmaps.
-    fn index_capture(&self, def: &IndexDef) -> Result<crate::index::Captured> {
-        let state = self
+    /// Loads one root covering `read_ts` (ADR 0008: atomic capture; bitmaps and D of the same
+    /// commit). The forced path: while the index is being rebuilt after a failure, waits up to
+    /// `EngineConfig::reattach_wait` for the re-attach (Phase 11 spec, "Queries during a
+    /// rebuild"), else `NotCovered` at once.
+    fn index_capture(&self, def: &IndexDef) -> Result<LiveRoot<IndexRoot>> {
+        let shared = self
             .engine
             .index_state(def.id)
             .ok_or(Error::UnknownIndex { index: def.id })?;
         let ts = self.snapshot.read_ts;
-        crate::index::capture(&self.engine.locks, &state, ts).map_err(|coverage| {
-            Error::NotCovered {
+        shared
+            .rep
+            .covered_or_wait(
+                &self.engine.locks,
+                ts,
+                self.engine.clock(),
+                self.engine.config.reattach_wait,
+            )
+            .map_err(|coverage| Error::NotCovered {
                 table: def.table,
                 requested: ts,
                 coverage,
-            }
-        })
+            })
     }
 
     /// Committed rows holding `value` at `read_ts`, ascending, without the rows this
@@ -674,7 +989,7 @@ impl Txn<'_> {
     fn committed_matches(
         &self,
         def: &IndexDef,
-        captured: &crate::index::Captured,
+        captured: &IndexRoot,
         value: &Value,
         authority: &dyn Authority,
     ) -> Vec<RowId> {
@@ -686,7 +1001,7 @@ impl Txn<'_> {
         };
         let (mut rechecked, mut false_positives) = (0, 0);
         let mut ids = Vec::with_capacity(usize::try_from(bits.len()).unwrap_or(0));
-        for seq in bits {
+        for seq in bits.iter() {
             let id = RowId::new(PartitionId::ZERO, seq);
             if self.writes.contains_key(&(def.table, id)) {
                 continue; // the own write wins
@@ -850,9 +1165,8 @@ impl Txn<'_> {
         let (mut candidates, mut rechecked, mut false_positives) = (0u64, 0, 0);
         for (value, bits) in captured.bitmaps.iter() {
             candidates += bits.len();
-            let dirty = bits & captured.dirty.as_ref();
-            let mut n = i64::try_from(bits.len() - dirty.len()).expect("fits");
-            for seq in &dirty {
+            let mut n = i64::try_from(bits.len() - bits.and_len(&captured.dirty)).expect("fits");
+            for seq in bits.iter_and(&captured.dirty) {
                 rechecked += 1;
                 match authority.get(ts, RowId::new(PartitionId::ZERO, seq)) {
                     Some(row) if row.values()[column] == *value => n += 1,
@@ -916,9 +1230,8 @@ impl Txn<'_> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::sync::{read, write};
     use crate::{Engine, EngineConfig, ReadTxn};
-    use nexdb_core::{ColumnDef, ColumnId, DataType, Row, TableDefInput, TableId};
+    use nexdb_core::{ColumnDef, ColumnId, DataType, TableDefInput};
     use nexdb_log::SimVfs;
     use rand::{Rng, SeedableRng};
     use rand_chacha::ChaCha8Rng;
@@ -926,11 +1239,7 @@ mod tests {
     const T: TableId = TableId::ZERO;
     const I: IndexId = IndexId::ZERO;
 
-    fn engine() -> Engine {
-        let config = EngineConfig {
-            stream_capacity: 8,
-            ..EngineConfig::default()
-        };
+    fn engine_with(config: EngineConfig) -> Engine {
         let e = Engine::create(std::sync::Arc::new(SimVfs::new(1)), config).unwrap();
         e.create_table(TableDefInput {
             name: "t".to_owned(),
@@ -953,37 +1262,122 @@ mod tests {
         e
     }
 
+    fn engine(work_batch: usize) -> Engine {
+        engine_with(EngineConfig {
+            stream_capacity: 8,
+            work_batch,
+            ..EngineConfig::default()
+        })
+    }
+
+    fn attach(e: &Engine) {
+        while e.maintain() != crate::Step::Idle {}
+        assert_eq!(e.index_lifecycle(I), Some(Lifecycle::Attached));
+    }
+
+    fn shared(e: &Engine) -> Arc<IndexShared> {
+        e.index_state(I).unwrap()
+    }
+
+    /// Runs `f` on the attached writer, under the commit section (no authority read in `f`).
+    fn with_writer<R>(e: &Engine, f: impl FnOnce(&mut IndexWriter) -> R) -> R {
+        let mut guard = e.commit_section().unwrap();
+        let writer = guard
+            .sync
+            .get_mut(RepId::Index(I))
+            .unwrap()
+            .as_any_mut()
+            .downcast_mut::<IndexWriter>()
+            .unwrap();
+        f(writer)
+    }
+
     /// Superset invariant and exactness of clean rows (Phase 7c spec, "Dirty set") at `ts`,
-    /// checked directly against the row store; returns whether the index covered `ts`.
+    /// from one published root, checked against the authority; whether the index covered `ts`.
     fn check_superset(e: &Engine, ts: Timestamp) -> bool {
-        let state = e.index_state(I).unwrap();
-        let Ok(captured) = read(&state).capture(ts) else {
+        let Ok(root) = shared(e).rep.covered(&e.locks, ts) else {
             return false;
         };
         let committed: BTreeMap<_, _> = e.authority(T).unwrap().scan(ts).into_iter().collect();
         for (id, row) in &committed {
             let value = &row.values()[1];
             assert!(
-                captured
-                    .bitmaps
+                root.bitmaps
                     .get(value)
                     .is_some_and(|b| b.contains(id.sequence)),
                 "{id:?} = {value:?} missing at {ts}"
             );
         }
-        for (value, bits) in captured.bitmaps.iter() {
-            for seq in bits.iter().filter(|s| !captured.dirty.contains(*s)) {
-                let row = committed.get(&nexdb_core::RowId::new(PartitionId::ZERO, seq));
+        for (value, bits) in root.bitmaps.iter() {
+            assert!(!bits.is_empty(), "an empty bitmap stays in the map");
+            for seq in bits.iter().filter(|s| !root.dirty.contains(*s)) {
+                let row = committed.get(&RowId::new(PartitionId::ZERO, seq));
                 assert!(
                     row.is_some_and(|r| r.values()[1] == *value),
                     "clean row {seq} has a bit for {value:?} at {ts} but is {row:?}"
                 );
             }
         }
+        let by_ts: Vec<u64> = root.dirty_by_ts.iter().map(|((_, s), ())| *s).collect();
+        let mut sorted = by_ts.clone();
+        sorted.sort_unstable();
+        assert_eq!(
+            sorted,
+            root.dirty.iter().collect::<Vec<_>>(),
+            "D and its order"
+        );
         true
     }
 
-    fn put(e: &Engine, key: i64, cat: i64) {
+    /// The writer's private state agrees with the authority at `visible_ts` and with its root:
+    /// `latest` holds every row's latest value, D = `dirty_since` = `dirty_values`, a dirty
+    /// row's bits are among its codes, which include its latest value.
+    fn check_writer(e: &Engine) {
+        let ts = e.visible_ts();
+        let rows: BTreeMap<u64, Value> = e
+            .authority(T)
+            .unwrap()
+            .scan(ts)
+            .into_iter()
+            .map(|(id, row)| (id.sequence, row.values()[1].clone()))
+            .collect();
+        with_writer(e, |w| {
+            let max = rows.keys().max().copied().unwrap_or(0) + 64;
+            for seq in 0..max {
+                assert_eq!(
+                    w.latest.get(seq).map(|c| w.codes.value(c).clone()),
+                    rows.get(&seq).cloned(),
+                    "latest of {seq}"
+                );
+            }
+            assert_eq!(w.latest.rows(), rows.len() as u64);
+            assert_eq!(w.root.rows, rows.len() as u64);
+            let dirty: Vec<u64> = w.dirty_since.keys().copied().collect();
+            assert_eq!(dirty, w.dirty_values.keys().copied().collect::<Vec<_>>());
+            assert_eq!(dirty, w.root.dirty.iter().collect::<Vec<_>>());
+            let by_ts: BTreeSet<(Timestamp, u64)> =
+                w.dirty_since.iter().map(|(s, t)| (*t, *s)).collect();
+            assert_eq!(by_ts, w.root.dirty_by_ts.iter().map(|(k, ())| *k).collect());
+            for (value, bits) in w.root.bitmaps.iter() {
+                for seq in bits.iter() {
+                    if let Some(codes) = w.dirty_values.get(&seq) {
+                        let code = w.codes.codes[value];
+                        assert!(
+                            codes.contains(&code),
+                            "row {seq}: bit {value:?} not in codes"
+                        );
+                    }
+                }
+            }
+            for (seq, codes) in &w.dirty_values {
+                if let Some(code) = w.latest.get(*seq) {
+                    assert!(codes.contains(&code), "row {seq}: latest not in codes");
+                }
+            }
+        });
+    }
+
+    fn put(e: &EngineInner, key: i64, cat: i64) -> Timestamp {
         let mut tx = e.begin();
         match tx.get_by_pk(T, &Value::Int64(key)).unwrap() {
             Some((rid, _)) => tx
@@ -994,132 +1388,63 @@ mod tests {
                     .unwrap();
             }
         }
-        tx.commit().unwrap();
+        tx.commit().unwrap().unwrap()
     }
 
-    /// Phase 7c spec review finding 1: a prune between the store applying a commit and the
-    /// pump must not clean a row whose unpumped version keeps an old bit alive.
-    #[test]
-    fn prune_before_pump_keeps_a_row_with_newer_versions_dirty() {
-        let e = engine();
-        put(&e, 1, 0); // r = a
-        e.maintain(); // built
-        put(&e, 1, 1); // r = b
-        let pin = e.read_at(e.visible_ts()).unwrap(); // sees b
-        e.maintain(); // pumped: r dirty
-        put(&e, 2, 7); // another row
-        e.maintain();
-        put(&e, 1, 0); // r = a again: in the store, not pumped
-        e.gc(); // keeps a (the unpumped version) alive in bits[a]
-        let ts = pin.snapshot().read_ts;
-        assert!(check_superset(&e, ts), "covered at the pin");
-        let lookup = pin.index_lookup(I, &Value::Int64(0)).unwrap();
-        assert!(lookup.is_empty(), "r is b at the pin: {lookup:?}");
-        e.maintain();
-        assert!(check_superset(&e, e.visible_ts()));
-    }
-
-    /// Delete-only commits mark rows dirty; GC reclaiming a deleted row removes it from the
-    /// dirty set.
-    #[test]
-    fn deletes_are_dirty_until_reclaimed() {
-        let e = engine();
-        put(&e, 1, 0);
-        put(&e, 2, 0);
-        e.maintain();
+    fn delete(e: &EngineInner, key: i64) {
         let mut tx = e.begin();
-        let (rid, _) = tx.get_by_pk(T, &Value::Int64(1)).unwrap().unwrap();
-        tx.delete(T, rid).unwrap();
-        tx.commit().unwrap();
-        e.maintain();
-        let state = e.index_state(I).unwrap();
-        assert!(
-            read(&state).dirty.contains(rid.sequence),
-            "a delete is dirty"
-        );
-        assert!(check_superset(&e, e.visible_ts()));
-        e.gc();
-        assert!(read(&state).dirty.is_empty(), "reclaimed, then clean");
-        assert!(read(&state).dirty_since.is_empty());
-        assert!(check_superset(&e, e.visible_ts()));
-        assert_eq!(
-            e.begin().facet_counts(I).unwrap(),
-            vec![(Value::Int64(0), 1)]
-        );
-    }
-
-    #[test]
-    fn a_build_that_sees_a_reset_is_discarded() {
-        let def = IndexDef {
-            id: I,
-            name: "i".to_owned(),
-            table: T,
-            column: ColumnId::new(1),
-        };
-        let stats = IndexStats::default();
-        let mut state = IndexState::new(def);
-        let epoch = state.epoch;
-        state.reset(&stats); // a rebuild request while the build ran
-        let sub = std::sync::Arc::new(Subscription::new(4));
-        assert!(!state.install(
-            epoch,
-            Timestamp::new(5),
-            Bitmaps::new(),
-            sub.clone(),
-            &stats
-        ));
-        assert!(sub.disconnected(), "the build's subscription is cancelled");
-        assert_eq!(state.lifecycle, Lifecycle::Registered);
-        assert!(state.subscription.is_none());
-        assert_eq!(stats.discarded_builds.load(Ordering::Relaxed), 1);
-        assert_eq!(
-            stats.resets.load(Ordering::Relaxed),
-            0,
-            "the index was never built"
-        );
-        let sub = std::sync::Arc::new(Subscription::new(4));
-        assert!(state.install(state.epoch, Timestamp::new(6), Bitmaps::new(), sub, &stats));
-        assert_eq!(state.coverage().unwrap().lower, Timestamp::new(6));
-        assert_eq!(stats.builds.load(Ordering::Relaxed), 1);
-    }
-
-    /// Runs the per-row index prune at `horizon` step by step (as `prune_indexes`, with
-    /// batches of `batch`), calling `after_step` after every write hold.
-    fn prune_stepwise(e: &Engine, horizon: Timestamp, batch: usize, mut after_step: impl FnMut()) {
-        let state = e.index_state(I).unwrap();
-        let Some(epoch) = write(&state).begin_prune(horizon) else {
-            return;
-        };
-        let def = read(&state).def.clone();
-        let authority = e.authority(T).unwrap();
-        let mut after = None;
-        loop {
-            let b = read(&state).prune_batch(horizon, after, batch);
-            let Some(&last) = b.last() else { break };
-            after = Some(last);
-            let seqs: Vec<u64> = b.iter().map(|(_, s)| *s).collect();
-            let (applied, keep) = row_keeps(&*authority, &def, horizon, &seqs);
-            write(&state)
-                .apply_row_prune(epoch, horizon, applied, &seqs, &keep, &e.index_stats)
-                .unwrap();
-            after_step();
+        if let Some((rid, _)) = tx.get_by_pk(T, &Value::Int64(key)).unwrap() {
+            tx.delete(T, rid).unwrap();
+            tx.commit().unwrap();
         }
     }
 
-    /// Phase 10 exit criterion 7 (indexes): with batches of 1–3 rows, the superset invariant
-    /// and exactness outside the dirty set hold after every step, and after a complete pass
-    /// without a concurrent pump the dirty set equals P0's (rows last touched at or below the
-    /// horizon that are reclaimed or settled leave it); `dirty`, `dirty_since` and
-    /// `dirty_by_ts` agree.
+    /// Prunes the authority completely at `horizon`, then runs one index prune pass, calling
+    /// `after` after every install.
+    fn prune_pass(e: &Engine, horizon: Timestamp, mut after: impl FnMut()) {
+        for a in e.authorities() {
+            while a.prune(horizon, 2).more {}
+        }
+        e.prune_index(&shared(e), horizon, &mut after);
+    }
+
+    /// Phase 11 exit criterion 4 (port of Phase 10's `per_row_prune_matches_p0_dirty_set`):
+    /// with `work_batch` 1–3, the superset invariant and exactness outside D hold after every
+    /// commit and every prune install, at every pinned snapshot; after complete passes without
+    /// concurrent commits D equals P0's rule (rows last touched at or below the horizon that
+    /// are reclaimed or settled leave it); the writer's `latest` and `dirty_values` agree with
+    /// the authority. Some seeds commit to batch rows between batch selection and keep-set
+    /// capture (the prune hook): rows changed after their batch are pruned only of bits no
+    /// retained version needs, and stay dirty.
     #[test]
     fn per_row_prune_matches_p0_dirty_set() {
-        let mut passes = 0;
+        let (mut passes, mut raced, mut kept, mut skipped) = (0, 0, 0, 0);
         for seed in 0..60 {
             let mut rng = ChaCha8Rng::seed_from_u64(seed);
-            let e = engine();
-            let batch = rng.random_range(1..=3);
+            let e = engine(rng.random_range(1..=3));
+            let races = seed % 3 == 0;
+            if races {
+                let mut hook_rng = ChaCha8Rng::seed_from_u64(seed + 1_000);
+                e.set_index_prune_hook(
+                    I,
+                    Some(Box::new(move |e, batch| {
+                        if hook_rng.random_bool(0.3) {
+                            let seq = batch[hook_rng.random_range(0..batch.len())];
+                            let mut tx = e.begin();
+                            let rid = RowId::new(PartitionId::ZERO, seq);
+                            if let Some(row) = tx.get(T, rid).unwrap() {
+                                let key = row.values()[0].clone();
+                                let cat = Value::Int64(hook_rng.random_range(0..4));
+                                tx.update(T, rid, Row::new(vec![key, cat])).unwrap();
+                                tx.commit().unwrap();
+                            }
+                        }
+                    })),
+                );
+            }
             let mut pins: Vec<ReadTxn<'_>> = Vec::new();
             let mut next_id = 0_i64;
+            attach(&e);
             for _ in 0..60 {
                 match rng.random_range(0..10) {
                     0..=5 => {
@@ -1129,169 +1454,384 @@ mod tests {
                             put(&e, next_id, cat);
                             next_id += 1;
                         } else if rng.random_bool(0.2) {
-                            let mut tx = e.begin();
-                            if let Some((rid, _)) = tx.get_by_pk(T, &Value::Int64(key)).unwrap() {
-                                tx.delete(T, rid).unwrap();
-                                tx.commit().unwrap();
-                            }
+                            delete(&e, key);
                         } else {
                             put(&e, key, cat);
                         }
+                        check_superset(&e, e.visible_ts());
                     }
                     6 => pins.push(e.read_at(e.visible_ts()).unwrap()),
                     7 if !pins.is_empty() => {
                         pins.swap_remove(rng.random_range(0..pins.len()));
                     }
                     _ => {
-                        while e.maintain() != crate::Step::Idle {}
                         let horizon = e.horizons().version;
-                        for a in e.authorities() {
-                            while a.prune(horizon, 2).more {}
-                        }
-                        let state = e.index_state(I).unwrap();
-                        let before: BTreeMap<u64, Timestamp> = read(&state).dirty_since.clone();
-                        prune_stepwise(&e, horizon, batch, || {
+                        let before: BTreeMap<u64, Timestamp> =
+                            with_writer(&e, |w| w.dirty_since.clone());
+                        let visible = e.visible_ts();
+                        prune_pass(&e, horizon, || {
                             for pin in &pins {
-                                check_superset(&e, pin.snapshot().read_ts);
+                                assert!(check_superset(&e, pin.snapshot().read_ts));
                             }
-                            check_superset(&e, e.visible_ts());
+                            assert!(check_superset(&e, e.visible_ts()));
                         });
+                        check_writer(&e);
+                        if e.visible_ts() != visible {
+                            raced += 1;
+                            continue; // the hook committed: P0's rule needs a quiet pass
+                        }
                         // P0's rule over the whole dirty set, with keep-sets of every row.
-                        let def = read(&state).def.clone();
                         let all: Vec<u64> = before.keys().copied().collect();
-                        let (_, keep) = row_keeps(&*e.authority(T).unwrap(), &def, horizon, &all);
+                        let keeps = row_keeps_bounded(
+                            &*e.authority(T).unwrap(),
+                            &shared(&e).def,
+                            horizon,
+                            &all,
+                            usize::MAX,
+                        );
                         let expected: BTreeMap<u64, Timestamp> = before
                             .into_iter()
                             .filter(|(seq, since)| {
                                 !(*since <= horizon
-                                    && keep
+                                    && keeps
+                                        .rows
                                         .get(seq)
                                         .is_none_or(|k| k.as_ref().is_some_and(|k| k.settled)))
                             })
                             .collect();
-                        let s = read(&state);
-                        if s.lifecycle != Lifecycle::Registered {
-                            assert_eq!(s.dirty_since, expected, "seed {seed}");
-                            passes += 1;
-                        }
-                        let by_ts: BTreeSet<(Timestamp, u64)> =
-                            s.dirty_since.iter().map(|(seq, ts)| (*ts, *seq)).collect();
-                        assert_eq!(s.dirty_by_ts, by_ts);
-                        let dirty: RoaringTreemap = s.dirty_since.keys().copied().collect();
-                        assert_eq!(*s.dirty, dirty);
+                        assert_eq!(
+                            with_writer(&e, |w| w.dirty_since.clone()),
+                            expected,
+                            "seed {seed}"
+                        );
+                        passes += 1;
                     }
                 }
             }
+            let st = &e.index_stats;
+            kept += st.bits_kept_for_older.load(StdRelaxed);
+            skipped += st.prune_rows_skipped.load(StdRelaxed);
         }
+        eprintln!("passes {passes}, raced {raced}, kept for older {kept}, rows skipped {skipped}");
         assert!(passes > 200, "complete passes checked: {passes}");
+        assert!(
+            raced > 20,
+            "passes with commits between batch and keep-sets: {raced}"
+        );
+        assert!(kept > 5, "bits kept for an older retained version: {kept}");
     }
 
-    /// The RFC 8.4 per-row rule: a row pumped after its keep-set was captured (`dirty_since >
-    /// C`) is skipped: it stays dirty and keeps every bit.
+    /// The RFC 8.4 per-row rule: a row changed after its keep-set was captured (`dirty_since
+    /// > C`) is skipped by the install: it stays dirty and keeps every bit, including the one
+    /// its newer version set (fails with the `dirty_since ≤ C` check removed).
     #[test]
-    fn a_row_pumped_after_its_keep_set_is_skipped() {
-        let e = engine();
+    fn a_row_changed_after_its_keep_set_is_skipped() {
+        let e = engine(1_024);
         put(&e, 1, 0);
-        while e.maintain() != crate::Step::Idle {}
+        attach(&e);
         put(&e, 1, 1); // dirty: bits 0 and 1
-        while e.maintain() != crate::Step::Idle {}
         let horizon = e.visible_ts();
-        let state = e.index_state(I).unwrap();
-        let epoch = write(&state).begin_prune(horizon).unwrap();
-        let def = read(&state).def.clone();
-        let seqs: Vec<u64> = read(&state)
-            .prune_batch(horizon, None, 8)
+        let s = shared(&e);
+        let root = s.rep.covered(&e.locks, horizon).unwrap();
+        let batch = select_batch(&root, horizon, &PruneCursor::default(), 8);
+        drop(root);
+        assert_eq!(batch.len(), 1);
+        let seqs: Vec<u64> = batch.iter().map(|(_, s)| *s).collect();
+        let keeps = row_keeps_bounded(&*e.authority(T).unwrap(), &s.def, horizon, &seqs, 8);
+        put(&e, 1, 2); // after C, applied before the install
+        let (_, done) = with_writer(&e, |w| {
+            w.install_prune(
+                horizon,
+                &batch,
+                &keeps,
+                PruneCursor::default(),
+                8,
+                PRUNE_INSTALL_CONTAINERS,
+            )
+        });
+        assert_eq!(done.codes, 0, "skipped: no code handled");
+        assert_eq!(e.index_stats.prune_rows_skipped.load(StdRelaxed), 1);
+        with_writer(&e, |w| {
+            assert!(w.root.dirty.contains(seqs[0]), "still dirty");
+            for cat in 0..3 {
+                assert!(
+                    w.root
+                        .bitmaps
+                        .get(&Value::Int64(cat))
+                        .is_some_and(|b| b.contains(seqs[0])),
+                    "bit {cat} kept"
+                );
+            }
+        });
+        // Without a newer change, the next pass prunes the old bits and cleans the row.
+        e.gc();
+        let root = s.rep.covered(&e.locks, e.visible_ts()).unwrap();
+        assert!(!root.dirty.contains(seqs[0]));
+        assert_eq!(root.bitmaps.len(), 1, "only the latest value's bit");
+        drop(root);
+        check_superset(&e, e.visible_ts());
+        check_writer(&e);
+    }
+
+    use std::sync::atomic::Ordering::Relaxed as StdRelaxed;
+
+    /// Hot row: one row updated through `values` distinct indexed values under a pin, then the
+    /// pin released and GC run: every install handles at most `work_batch` codes and copies at
+    /// most `PRUNE_INSTALL_CONTAINERS` containers, the row stays in D until its last code is
+    /// handled, superset and exactness hold after every install, and at the end D is empty and
+    /// only the latest value's bit of the row is left (P0's rule). With `companions`, every
+    /// value is also held by another row of the same 2^16 chunk, so removing the hot row's bit
+    /// copies a container instead of dropping an emptied chunk. Returns the installs.
+    fn hot_row(work_batch: usize, values: i64, companions: bool) -> u64 {
+        let e = engine(work_batch);
+        put(&e, 0, 0);
+        put(&e, 1, 0);
+        if companions {
+            let mut tx = e.begin();
+            for v in 1..=values {
+                tx.insert(
+                    T,
+                    Row::new(vec![Value::Int64(1_000_000 + v), Value::Int64(v)]),
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        attach(&e);
+        let pin = e.begin_read_only();
+        for v in 1..=values {
+            put(&e, 0, v);
+        }
+        check_superset(&e, e.visible_ts());
+        drop(pin);
+        let horizon = e.horizons().version;
+        let installs_before = e.sync_stats.prune_installs.load(StdRelaxed);
+        let mut installs = 0;
+        let s = shared(&e);
+        prune_pass(&e, horizon, || {
+            installs += 1;
+            let root = s.rep.covered(&e.locks, e.visible_ts()).unwrap();
+            let left = with_writer(&e, |w| w.dirty_values.get(&0).map(BTreeSet::len));
+            assert_eq!(
+                root.dirty.contains(0),
+                left.is_some(),
+                "the row stays in D until its last code"
+            );
+            drop(root);
+            assert!(check_superset(&e, e.visible_ts()));
+        });
+        let st = &e.sync_stats;
+        assert_eq!(
+            st.prune_installs.load(StdRelaxed) - installs_before,
+            installs
+        );
+        assert!(st.max_prune_install.load(StdRelaxed) <= work_batch as u64);
+        assert!(st.max_prune_containers.load(StdRelaxed) <= PRUNE_INSTALL_CONTAINERS);
+        let root = s.rep.covered(&e.locks, e.visible_ts()).unwrap();
+        assert!(root.dirty.is_empty(), "settled after the last code");
+        let holding: Vec<&Value> = root
+            .bitmaps
             .iter()
-            .map(|(_, s)| *s)
+            .filter(|(_, b)| b.contains(0))
+            .map(|(v, _)| v)
             .collect();
-        assert_eq!(seqs.len(), 1);
-        let (applied, keep) = row_keeps(&*e.authority(T).unwrap(), &def, horizon, &seqs);
-        put(&e, 1, 2); // a version after C, pumped before the filter
-        while e.maintain() != crate::Step::Idle {}
-        write(&state)
-            .apply_row_prune(epoch, horizon, applied, &seqs, &keep, &e.index_stats)
-            .unwrap();
-        let s = read(&state);
-        assert!(s.dirty.contains(seqs[0]), "still dirty");
-        for cat in 0..3 {
-            assert!(
-                s.bitmaps
-                    .get(&Value::Int64(cat))
-                    .is_some_and(|b| b.contains(seqs[0])),
-                "bit {cat} kept"
+        assert_eq!(
+            holding,
+            vec![&Value::Int64(values)],
+            "only the latest value"
+        );
+        drop(root);
+        check_writer(&e);
+        installs
+    }
+
+    /// The hot row with the code bound limiting (`work_batch = 7`).
+    #[test]
+    fn hot_row_prune_installs_are_bounded_in_codes() {
+        for companions in [false, true] {
+            let installs = hot_row(7, 300, companions);
+            assert!(installs >= 301 / 7, "about values / 7 installs: {installs}");
+        }
+    }
+
+    /// The hot row with the container bound limiting (`work_batch = 1 024`): each removal from
+    /// a distinct value's bitmap copies one container, so about values / 64 installs.
+    #[test]
+    fn hot_row_prune_installs_are_bounded_in_containers() {
+        let installs = hot_row(1_024, 2_000, true);
+        assert!(
+            installs >= 2_000 / PRUNE_INSTALL_CONTAINERS,
+            "about values / 64 installs: {installs}"
+        );
+    }
+
+    /// `ValueCodes` capacity: with a test cap of 4 codes the fifth distinct value fails the
+    /// apply, which disconnects the index (the commit succeeds, the engine is not poisoned).
+    #[test]
+    fn exhausted_value_codes_disconnect_the_index() {
+        crate::synchronous::testing::quiet_injected_panics();
+        let e = engine_with(EngineConfig {
+            max_index_codes: 4,
+            ..EngineConfig::default()
+        });
+        attach(&e);
+        for v in 0..4 {
+            put(&e, v, v);
+        }
+        assert_eq!(e.index_lifecycle(I), Some(Lifecycle::Attached));
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| put(&e, 9, 9)));
+        assert!(caught.is_ok(), "the commit succeeds");
+        assert!(!e.poisoned());
+        assert_eq!(e.index_lifecycle(I), Some(Lifecycle::Disconnected));
+        assert_eq!(e.index_stats.disconnects.load(StdRelaxed), 1);
+        assert_eq!(
+            e.begin()
+                .get_by_pk(T, &Value::Int64(9))
+                .unwrap()
+                .unwrap()
+                .1
+                .values()[1],
+            Value::Int64(9)
+        );
+    }
+
+    /// Phase 11 exit criterion 5 (index): a panic injected after the first path copy of an
+    /// index apply leaves the commit durable and visible, the engine not poisoned, the authority
+    /// exact; the index is `Disconnected` with an empty root (its old root freed once the last
+    /// reader drops it), forced queries wait `reattach_wait` (`SimClock`) and then return
+    /// `NotCovered`, the scan path answers; it is rebuilt after the backoff and answers exactly.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // ADR 0011: a real thread blocks in the forced wait
+    fn panic_injection_disconnects_and_rebuilds_the_index() {
+        crate::synchronous::testing::quiet_injected_panics();
+        let clock = crate::SimClock::new();
+        let e = engine_with(EngineConfig {
+            clock: clock.clone(),
+            inject_rep_panic: Some((RepId::Index(I), Timestamp::new(6))),
+            ..EngineConfig::default()
+        });
+        put(&e, 1, 0);
+        put(&e, 2, 1);
+        attach(&e);
+        let before = put(&e, 3, 1);
+        let reader = shared(&e).rep.covered(&e.locks, before).unwrap();
+        let old = std::sync::Arc::downgrade(reader.arc());
+        let ts = {
+            let mut tx = e.begin();
+            for k in [4, 5] {
+                tx.insert(T, Row::new(vec![Value::Int64(k), Value::Int64(2)]))
+                    .unwrap();
+            }
+            tx.commit().unwrap().unwrap()
+        };
+        assert_eq!(ts, Timestamp::new(6), "the hooked commit");
+        assert!(!e.poisoned());
+        assert_eq!(e.visible_ts(), ts);
+        assert_eq!(
+            e.begin().scan(T).unwrap().len(),
+            5,
+            "the authority is exact"
+        );
+        let s = shared(&e);
+        assert_eq!(s.rep.lifecycle(), Lifecycle::Disconnected);
+        assert_eq!(
+            s.rep.applied(),
+            before,
+            "coverage never includes the failed commit"
+        );
+        assert!(matches!(&*s.rep.root.load(&e.locks), Root::Empty));
+        assert!(reader.bitmaps.get(&Value::Int64(1)).unwrap().contains(2));
+        assert!(old.upgrade().is_some(), "a reader finishes on its root");
+        drop(reader);
+        assert!(
+            old.upgrade().is_none(),
+            "the old root is freed with its last reader"
+        );
+        // A forced query waits for the re-attach until `reattach_wait` passes on the clock.
+        let forced = std::thread::scope(|scope| {
+            let query = scope.spawn(|| e.begin_read_only().index_lookup(I, &Value::Int64(2)));
+            while !query.is_finished() {
+                clock.advance(std::time::Duration::from_millis(50));
+                s.rep.notify();
+                std::thread::yield_now();
+            }
+            query.join().unwrap()
+        });
+        assert!(matches!(
+            forced,
+            Err(Error::NotCovered { coverage: None, .. })
+        ));
+        let tx = e.begin_read_only();
+        assert_eq!(tx.lookup_by_scan(I, &Value::Int64(2)).unwrap().len(), 2);
+        drop(tx);
+        // The task schedules the rebuild after the backoff (10 ms), then rebuilds.
+        assert_eq!(e.maintain(), crate::Step::Progress);
+        assert_eq!(s.rep.lifecycle(), Lifecycle::Registered);
+        assert_eq!(e.maintain(), crate::Step::Idle, "backing off");
+        clock.advance(std::time::Duration::from_millis(10));
+        attach(&e);
+        let tx = e.begin_read_only();
+        for v in 0..3 {
+            let v = Value::Int64(v);
+            assert_eq!(
+                tx.index_lookup(I, &v).unwrap(),
+                tx.lookup_by_scan(I, &v).unwrap()
             );
         }
-        drop(s);
-        // Without the newer pump, the next pass prunes the old bits and cleans the row.
-        e.gc();
-        let s = read(&state);
-        assert!(!s.dirty.contains(seqs[0]));
-        assert!(
-            !s.bitmaps
-                .get(&Value::Int64(0))
-                .is_some_and(|b| b.contains(seqs[0]))
-        );
+        assert_eq!(tx.facet_counts(I).unwrap(), tx.facets_by_scan(I).unwrap());
+        drop(tx);
+        check_writer(&e);
+        assert_eq!(e.index_stats.builds.load(StdRelaxed), 2);
     }
 
+    /// Phase 11 exit criterion 2 (index): a reader holding an index root does not delay 10 000
+    /// commits and GC prunes (no lock is held while it reads); its root still answers its
+    /// snapshot, and the `Index` lock class records root-cell holds only (no work).
     #[test]
-    fn superset_invariant_holds_through_commits_pumps_and_prunes() {
-        let (mut checked, mut pruned, mut kept_for_older) = (0, 0, 0);
-        for seed in 0..200 {
-            let mut rng = ChaCha8Rng::seed_from_u64(seed);
-            let e = engine();
-            let mut pins: Vec<ReadTxn<'_>> = Vec::new();
-            let mut next_id = 0_i64;
-            for _ in 0..80 {
-                match rng.random_range(0..10) {
-                    0..=4 => {
-                        let mut tx = e.begin();
-                        let rows = tx.scan(T).unwrap();
-                        let cat = Value::Int64(rng.random_range(0..3));
-                        if rows.is_empty() || rng.random_bool(0.3) {
-                            tx.insert(T, Row::new(vec![Value::Int64(next_id), cat]))
-                                .unwrap();
-                            next_id += 1;
-                        } else {
-                            let (rid, row) = &rows[rng.random_range(0..rows.len())];
-                            if rng.random_bool(0.2) {
-                                tx.delete(T, *rid).unwrap();
-                            } else {
-                                let key = row.values()[0].clone();
-                                tx.update(T, *rid, Row::new(vec![key, cat])).unwrap();
-                            }
-                        }
-                        tx.commit().unwrap();
-                    }
-                    5 => pins.push(e.read_at(e.visible_ts()).unwrap()),
-                    6 if !pins.is_empty() => {
-                        pins.swap_remove(rng.random_range(0..pins.len()));
-                    }
-                    7 => {
-                        e.gc();
-                    }
-                    8 if rng.random_bool(0.1) => e.rebuild_index(I),
-                    _ => {
-                        e.maintain();
-                    }
-                }
-                for pin in &pins {
-                    checked += usize::from(check_superset(&e, pin.snapshot().read_ts));
-                }
-                checked += usize::from(check_superset(&e, e.visible_ts()));
-            }
-            pruned += e.index_stats.bits_pruned.load(Ordering::Relaxed);
-            kept_for_older += e.index_stats.bits_kept_for_older.load(Ordering::Relaxed);
+    fn a_parked_reader_does_not_delay_commits_or_prunes() {
+        let e = engine_with(EngineConfig {
+            lock_stats: true,
+            ..EngineConfig::default()
+        });
+        for k in 0..10 {
+            put(&e, k, k % 3);
         }
-        eprintln!("covered checks {checked}, pruned {pruned}, kept for older {kept_for_older}");
-        assert!(checked > 5_000, "covered checks: {checked}");
-        assert!(pruned > 300, "bits pruned: {pruned}");
-        // Phase 10: only dirty rows last touched at or below the horizon are visited (rows
-        // with newer versions wait for a later pass), so fewer bits are counted as kept for
-        // an older version than by P0's whole-table rounds (observed 86 over 200 seeds).
+        attach(&e);
+        let pin = e.begin_read_only();
+        let at = pin.snapshot().read_ts;
+        let parked = shared(&e).rep.covered(&e.locks, at).unwrap();
+        let expected: Vec<(Value, u64)> = parked
+            .bitmaps
+            .iter()
+            .map(|(v, b)| (v.clone(), b.len()))
+            .collect();
+        drop(pin);
+        for i in 0..10_000 {
+            put(&e, i % 10, i % 7);
+            if i % 1_000 == 0 {
+                e.gc();
+            }
+        }
+        e.gc();
         assert!(
-            kept_for_older > 30,
-            "bits kept for an older version: {kept_for_older}"
+            e.sync_stats.prune_installs.load(StdRelaxed) > 0,
+            "prunes installed"
         );
+        let now: Vec<(Value, u64)> = parked
+            .bitmaps
+            .iter()
+            .map(|(v, b)| (v.clone(), b.len()))
+            .collect();
+        assert_eq!(now, expected, "the parked root is immutable");
+        drop(parked);
+        let index = e
+            .lock_stats()
+            .into_iter()
+            .find(|(c, _)| *c == LockClass::Index)
+            .unwrap()
+            .1;
+        assert!(index.count > 10_000, "root-cell holds: {}", index.count);
+        assert_eq!(index.max_work, 0, "root-cell holds report no work");
     }
 }
 
@@ -1300,17 +1840,14 @@ mod tests {
 pub(crate) mod loom_tests {
     use super::*;
     use crate::reference::RefAuthority;
-    use crate::store::{CatalogEntry, Store, apply_and_publish};
-    use crate::sync::AtomicU64;
-    use crate::sync::{read, write};
-    use nexdb_core::{
-        CatalogVersion, ColumnDef, ColumnId, DataType, PartitionId, Row, RowId, TableDef, TableId,
-        TxnId,
-    };
-    use nexdb_log::{CommitRecord, RowMutation};
+    use crate::store::{CatalogEntry, Store};
+    use crate::sync::{AtomicU64, Mutex, lock};
+    use nexdb_core::{CatalogVersion, ColumnDef, ColumnId, DataType, TableDef, TxnId};
+    use nexdb_log::CommitRecord;
 
     pub(crate) const T: TableId = TableId::ZERO;
 
+    /// Commit `ts` puts row 0 with category `cat`.
     pub(crate) fn commit(ts: u64, cat: &str) -> CommitRecord {
         CommitRecord {
             commit_ts: Timestamp::new(ts),
@@ -1324,8 +1861,83 @@ pub(crate) mod loom_tests {
         }
     }
 
-    /// Store with row 0 = "a" at ts 2; an index built at 2 with its subscription.
-    pub(crate) fn setup() -> (Store, IndexState, std::sync::Arc<Subscription>) {
+    /// A modelled engine around one index: the store (authorities synchronize internally),
+    /// the commit section holding the index writer (a loom mutex), `visible_ts`, and the
+    /// index's shared state.
+    pub(crate) struct Model {
+        pub store: Store,
+        pub section: Mutex<IndexWriter>,
+        pub visible: AtomicU64,
+        pub shared: Arc<IndexShared>,
+        pub locks: LockStats,
+    }
+
+    impl Model {
+        /// `Txn::publish`'s order under the section: authority apply, synchronous apply (root,
+        /// then `applied`), then `visible_ts`.
+        pub fn commit(&self, ts: u64, cat: &str) {
+            let mut writer = lock(&self.section);
+            let record = commit(ts, cat);
+            self.store.apply_commit(&record);
+            let record = Record::Commit(record);
+            let mut retired = Retired::default();
+            writer.apply(&record, &self.locks, &mut retired);
+            writer.advance(Timestamp::new(ts));
+            self.visible.store(ts, Ordering::Release);
+            drop(writer);
+            drop(retired);
+        }
+
+        /// One prune install step at `horizon`: the batch from a root, the keep-sets from the
+        /// authority (no lock held), the install under the section.
+        pub fn prune(&self, horizon: Timestamp) {
+            let batch = {
+                let root = self.shared.rep.root.load(&self.locks);
+                let Root::Live(root) = &*root else {
+                    return;
+                };
+                select_batch(root, horizon, &PruneCursor::default(), 8)
+            };
+            if batch.is_empty() {
+                return;
+            }
+            let seqs: Vec<u64> = batch.iter().map(|(_, s)| *s).collect();
+            let keeps = row_keeps_bounded(
+                &**self.store.authority(T),
+                &self.shared.def,
+                horizon,
+                &seqs,
+                8,
+            );
+            let mut writer = lock(&self.section);
+            let mut retired = Retired::default();
+            let (_, done) = writer.install_prune(
+                horizon,
+                &batch[..keeps.examined],
+                &keeps,
+                PruneCursor::default(),
+                8,
+                PRUNE_INSTALL_CONTAINERS,
+            );
+            if done.changed {
+                writer.publish(&self.locks, &mut retired);
+            }
+            drop(writer);
+            drop(retired);
+        }
+
+        /// Row 0's category at `ts` from the authority.
+        pub fn value_at(&self, ts: Timestamp) -> Option<Value> {
+            self.store
+                .authority(T)
+                .get(ts, RowId::new(PartitionId::ZERO, 0))
+                .map(|row| row.values()[1].clone())
+        }
+    }
+
+    /// Row 0 = "a" at 2; an index built and attached at 2 (`visible_ts = 2`); then the commits
+    /// `(ts, cat)` of `history`, applied in order.
+    pub(crate) fn setup(history: &[(u64, &str)]) -> Arc<Model> {
         let table = TableDef {
             id: T,
             name: "t".to_owned(),
@@ -1365,118 +1977,102 @@ pub(crate) mod loom_tests {
             table: T,
             column: ColumnId::new(1),
         };
-        let sub = std::sync::Arc::new(Subscription::new(8));
-        let mut state = IndexState::new(def);
-        let mut bitmaps = Bitmaps::new();
-        bitmaps.entry(Value::text("a")).or_default().insert(0);
-        state.bitmaps = std::sync::Arc::new(bitmaps);
-        state.built_at = Timestamp::new(2);
-        state.complete_through = Timestamp::new(2);
-        state.subscription = Some(sub.clone());
-        state.lifecycle = Lifecycle::CatchingUp;
-        (store, state, sub)
+        let shared = Arc::new(IndexShared::new(def));
+        let locks = LockStats::default();
+        let mut writer = IndexWriter::new(
+            shared.clone(),
+            std::sync::Arc::default(),
+            T,
+            u32::MAX - 1,
+            Timestamp::new(2),
+        );
+        writer.load(0, &Value::text("a"));
+        writer.attach(&locks, &mut Retired::default(), Timestamp::new(2));
+        let model = Arc::new(Model {
+            store,
+            section: Mutex::new(writer),
+            visible: AtomicU64::new(2),
+            shared,
+            locks,
+        });
+        for (ts, cat) in history {
+            model.commit(*ts, cat);
+        }
+        model
     }
 
-    /// Prune ∥ (commit of a new value, pump): the bit the pump sets for the new value survives
-    /// a per-row prune whose keep-sets were computed before the commit (Phase 5 model, ported
-    /// to the Phase 10 per-row prune: a pump between keep-set capture and filter never loses a
-    /// bit).
-    #[test]
-    fn loom_prune_never_removes_a_bit_set_by_a_newer_pump() {
-        for horizon in [2, 3] {
-            prune_model(horizon);
+    /// Superset at `ts` from `root` for row 0 (its value there, `None`: absent) and exactness
+    /// if row 0 is outside D.
+    pub(crate) fn assert_exact_or_dirty(root: &IndexRoot, value: Option<&Value>, ts: Timestamp) {
+        if let Some(v) = value {
+            assert!(
+                root.bitmaps.get(v).is_some_and(|b| b.contains(0)),
+                "row 0 = {v:?} at {ts} has no bit"
+            );
+        }
+        if !root.dirty.contains(0) {
+            for (v, bits) in root.bitmaps.iter() {
+                assert!(
+                    !bits.contains(0) || Some(v) == value,
+                    "clean row 0 has a bit for {v:?} at {ts} but is {value:?}"
+                );
+            }
         }
     }
 
-    /// Prune at `horizon` ∥ commit ∥ pump; afterwards the bit of the newer value exists and row
-    /// 0 is either dirty or exact (Phase 7c spec, "Dirty set").
-    fn prune_model(horizon: u64) {
-        let mut builder = loom::model::Builder::new();
-        builder.preemption_bound = Some(3);
-        builder.check(move || {
-            let (store, state, sub) = setup();
-            let store = Arc::new(RwLock::new(store));
-            let state = Arc::new(RwLock::new(state));
-            let stats = std::sync::Arc::new(IndexStats::default());
-            let visible = Arc::new(AtomicU64::new(2));
-            let (st, vis) = (store.clone(), visible.clone());
-            let writer = loom::thread::spawn(move || {
-                let record = commit(3, "b");
-                apply_and_publish(
-                    &LockStats::default(),
-                    &st,
-                    &vis,
-                    Timestamp::new(3),
-                    |s| s.apply_commit(&record),
-                    || {
-                        sub.push(std::sync::Arc::new(Record::Commit(record.clone())));
-                    },
-                );
-            });
-            let (ix, stats2) = (state.clone(), stats.clone());
-            let pumper = loom::thread::spawn(move || {
-                write(&ix).pump(8, &stats2);
-            });
-            // The per-row prune (Phase 10): begin, batch, keep-sets, filter, each its own hold.
-            let h = Timestamp::new(horizon);
-            let def = read(&state).def.clone();
-            let epoch = write(&state).begin_prune(h).unwrap();
-            let authority = read(&store).authority(T).clone();
-            let batch: Vec<u64> = read(&state)
-                .prune_batch(h, None, 8)
-                .iter()
-                .map(|(_, s)| *s)
-                .collect();
-            let (applied, keep) = row_keeps(&*authority, &def, h, &batch);
-            write(&state).apply_row_prune(epoch, h, applied, &batch, &keep, &stats);
-            writer.join().unwrap();
-            pumper.join().unwrap();
-            let mut s = write(&state);
-            s.pump(8, &stats);
-            assert_eq!(s.complete_through, Timestamp::new(3));
-            assert!(
-                s.bitmaps
-                    .get(&Value::text("b"))
-                    .is_some_and(|b| b.contains(0)),
-                "the bit for the newer value was pruned"
-            );
-            let a = s
-                .bitmaps
-                .get(&Value::text("a"))
-                .is_some_and(|b| b.contains(0));
-            let b = s
-                .bitmaps
-                .get(&Value::text("b"))
-                .is_some_and(|b| b.contains(0));
-            assert!(
-                s.dirty.contains(0) || (!a && b),
-                "row 0 is clean but its bits are inexact (a {a}, b {b})"
-            );
+    /// Commit (bit and D in one root) ∥ reader at a fresh snapshot: the reader is covered, and
+    /// the one root it loads has row 0's bit for its value at `read_ts` and is exact if row 0
+    /// is clean (port of `loom_capture_is_atomic_with_coverage`). Fails if the writer publishes
+    /// the bit and D in two roots (checked by hand: a root published between the bit insert and
+    /// the D insert).
+    #[test]
+    fn loom_index_root_capture_is_atomic() {
+        loom::model(|| {
+            let model = setup(&[]);
+            let m = model.clone();
+            let committer = loom::thread::spawn(move || m.commit(3, "b"));
+            let ts = Timestamp::new(model.visible.load(Ordering::Acquire));
+            let root = model
+                .shared
+                .rep
+                .covered(&model.locks, ts)
+                .unwrap_or_else(|c| panic!("fresh snapshot {ts} not covered: {c:?}"));
+            assert_exact_or_dirty(&root, model.value_at(ts).as_ref(), ts);
+            drop(root);
+            committer.join().unwrap();
         });
     }
 
-    /// Capture ∥ reset: a covered capture never returns bitmaps without the visible row's bit.
+    /// Per-row prune at 3 (batch from a root, keep-sets at `C`, install under the section) ∥ a
+    /// commit putting row 0 = "c" at 4: the superset invariant holds afterwards at every
+    /// covered snapshot, and row 0 is dirty or exact (port of
+    /// `loom_prune_never_removes_a_bit_set_by_a_newer_pump`). Fails without the `dirty_since ≤
+    /// C` check (checked by hand: the install then removes the bit of "c").
     #[test]
-    fn loom_capture_is_atomic_with_coverage() {
-        loom::model(|| {
-            let (_, state, _) = setup();
-            let state = Arc::new(RwLock::new(state));
-            let stats = std::sync::Arc::new(IndexStats::default());
-            let ix = state.clone();
-            let resetter = loom::thread::spawn(move || write(&ix).reset(&stats));
-            if let Ok(captured) = capture(&LockStats::default(), &state, Timestamp::new(2)) {
-                assert!(
-                    captured
-                        .bitmaps
-                        .get(&Value::text("a"))
-                        .is_some_and(|b| b.contains(0))
-                );
-                assert!(
-                    captured.dirty.is_empty(),
-                    "a reset never yields a dirty capture"
-                );
+    fn loom_per_row_prune_skips_rows_changed_after_capture() {
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = Some(3);
+        builder.check(|| {
+            let model = setup(&[(3, "b")]); // row 0 dirty: a and b, since 3
+            let m = model.clone();
+            let committer = loom::thread::spawn(move || m.commit(4, "c"));
+            model.prune(Timestamp::new(3));
+            committer.join().unwrap();
+            let root = model
+                .shared
+                .rep
+                .covered(&model.locks, Timestamp::new(4))
+                .unwrap();
+            for ts in [3, 4] {
+                let ts = Timestamp::new(ts);
+                assert_exact_or_dirty(&root, model.value_at(ts).as_ref(), ts);
             }
-            resetter.join().unwrap();
+            assert!(
+                root.bitmaps
+                    .get(&Value::text("c"))
+                    .is_some_and(|b| b.contains(0)),
+                "the bit of the newer commit was pruned"
+            );
         });
     }
 }

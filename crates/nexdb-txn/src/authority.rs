@@ -59,6 +59,10 @@ pub struct RetainedValues {
 pub struct RetainedBatch {
     /// The `applied_through` the values reflect.
     pub applied_through: Timestamp,
+    /// The authority's prune point at the capture (its coverage lower bound): chains may be
+    /// shortened up to it, so the values are never interpreted below it (Phase 11 spec,
+    /// "Per-row prune at `H`").
+    pub pruned_at: Timestamp,
     /// The length of the examined prefix of the requested rows (at least 1 if any were
     /// requested); the caller continues after it.
     pub examined: usize,

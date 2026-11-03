@@ -404,3 +404,67 @@ fn projections_rebuild_after_crash() {
         );
     }
 }
+
+/// Phase 11 exit criterion 1 (index): after every step of the model histories, a forced index
+/// lookup per category and the facet counts at a fresh `begin_read_only()` snapshot succeed
+/// without waiting whenever the index is `Attached`, and equal the model at that snapshot.
+#[test]
+fn fresh_snapshots_are_covered_index() {
+    use nexdb_core::Value;
+    use nexdb_model::history::{CATEGORIES, execute_steps};
+    use nexdb_txn::SyncLifecycle;
+
+    let cfg = HistoryConfig {
+        gc_ratio: 0.05,
+        index_ratio: 0.3,
+        ..HistoryConfig::default()
+    };
+    let (mut checked, mut unattached) = (0usize, 0usize);
+    seed::for_each_seed(1_000, |s| {
+        let ops = generate(s, &cfg);
+        let mut model = Model::new();
+        execute(&mut model, &ops);
+        let engine = Engine::create(Arc::new(SimVfs::new(s)), config()).unwrap();
+        execute_steps(
+            &mut common::EngineTarget::new(&engine),
+            &ops,
+            |target, _| {
+                let e = target.engine;
+                if e.index_lifecycle(common::ITEMS_INDEX) != Some(SyncLifecycle::Attached) {
+                    unattached += 1;
+                    return;
+                }
+                let tx = e.begin_read_only();
+                let ts = tx.snapshot().read_ts;
+                let rows = model.scan_at(ITEMS, ts).unwrap();
+                for cat in CATEGORIES {
+                    let v = Value::text(cat);
+                    let expected: Vec<_> = rows
+                        .iter()
+                        .filter(|(_, row)| row.values()[1] == v)
+                        .cloned()
+                        .collect();
+                    assert_eq!(
+                        tx.index_lookup(common::ITEMS_INDEX, &v).unwrap(),
+                        expected,
+                        "{cat} at {ts}, seed {s}"
+                    );
+                }
+                let mut facets: std::collections::BTreeMap<Value, usize> = Default::default();
+                for (_, row) in &rows {
+                    *facets.entry(row.values()[1].clone()).or_default() += 1;
+                }
+                assert_eq!(
+                    tx.facet_counts(common::ITEMS_INDEX).unwrap(),
+                    facets.into_iter().collect::<Vec<_>>(),
+                    "facets at {ts}, seed {s}"
+                );
+                checked += 1;
+            },
+        );
+    });
+    eprintln!("fresh snapshots checked {checked}, steps before attach {unattached}");
+    if seed::env_seed().is_none() {
+        assert!(checked >= 100_000, "fresh snapshots checked: {checked}");
+    }
+}

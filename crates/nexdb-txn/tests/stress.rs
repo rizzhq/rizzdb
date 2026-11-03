@@ -726,7 +726,7 @@ fn index_queries_under_concurrency() {
         not_covered += n;
         let st = engine.index_stats();
         skipped += st.prunes_skipped.load(Ordering::Relaxed);
-        discarded += st.discarded_builds.load(Ordering::Relaxed);
+        discarded += st.prune_rows_skipped.load(Ordering::Relaxed);
         pruned += st.bits_pruned.load(Ordering::Relaxed);
         resets += st.resets.load(Ordering::Relaxed);
         projection_fetches += st.projection_fetches.load(Ordering::Relaxed);
@@ -743,9 +743,9 @@ fn index_queries_under_concurrency() {
         );
     }
     eprintln!(
-        "answered {answered}, not covered or timed out {not_covered}, prunes skipped {skipped}, builds discarded {discarded}, bits pruned {pruned}, resets {resets}"
+        "answered {answered}, not covered or timed out {not_covered}, prunes skipped {skipped}, prune rows skipped {discarded}, bits pruned {pruned}, resets {resets}"
     );
-    // The seed loop runs until these hold; prunes skipped and discarded builds depend on timing
+    // The seed loop runs until these hold; prunes and prune rows skipped depend on timing
     // and are only reported.
     assert!(pruned >= 250, "bits pruned under concurrency: {pruned}");
     eprintln!("index scans fetched from the projection: {projection_fetches}");

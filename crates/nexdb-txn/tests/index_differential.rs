@@ -35,7 +35,6 @@ struct Totals {
     resets: usize,
     disconnects: usize,
     rebuilds: usize,
-    discarded_builds: usize,
     candidates: usize,
     false_positives: usize,
     bits_pruned: usize,
@@ -61,7 +60,6 @@ fn run(histories: usize, cfg: &HistoryConfig, capacity: usize) -> Totals {
         t.resets += st.resets.load(Relaxed);
         t.disconnects += st.disconnects.load(Relaxed);
         t.rebuilds += st.rebuilds.load(Relaxed);
-        t.discarded_builds += st.discarded_builds.load(Relaxed);
         t.candidates += st.candidates.load(Relaxed);
         t.false_positives += st.false_positives.load(Relaxed);
         t.bits_pruned += st.bits_pruned.load(Relaxed);
@@ -101,8 +99,12 @@ fn index_queries_match_model_on_10k_histories() {
         t.index,
         t.index + t.fallback
     );
+    // Phase 11: an attached index is applied in the commit section, so a full stream no longer
+    // disconnects it; resets of an attached index come from rebuild requests (observed 27 537
+    // on 2026-11-03).
+    assert_eq!(t.disconnects, 0, "no apply fails in these histories");
     assert_minimums(&[
-        ("disconnect resets", t.disconnects, 350),
+        ("resets of an attached index", t.resets, 6_800),
         ("rebuild requests", t.rebuilds, 7_400),
         ("candidates", t.candidates, 56_000),
         ("false positives", t.false_positives, 7_300),
@@ -131,20 +133,13 @@ fn index_queries_match_model_with_long_lived_bitmaps() {
     assert_minimums(&[
         ("false positives", t.false_positives, 1_000),
         ("pruned bits", t.bits_pruned, 4_500),
-        // Phase 10 per-row prune: only dirty rows last touched at or below the horizon are
-        // visited, so these count far less than P0's whole-table rounds (observed 762 and 728
-        // on 2026-11-03; minimums about 20 %).
-        (
-            "bits kept for a pinned older version",
-            t.kept_for_older,
-            150,
-        ),
-        (
-            "prune rounds keeping such bits",
-            t.rounds_kept_for_older,
-            140,
-        ),
     ]);
+    // Phase 11: the index never lags the authority, so a batch row (last touched at or below
+    // the horizon) has no newer version unless a commit lands between its batch selection
+    // and its keep-set capture; these histories never interleave so ("kept for an older
+    // version" is covered by `index::tests::per_row_prune_matches_p0_dirty_set` through the
+    // prune hook, and by `tests/index.rs`).
+    assert_eq!((t.kept_for_older, t.rounds_kept_for_older), (0, 0));
 }
 
 /// Index lookups and facets at `k` equal the model's state at `k`.

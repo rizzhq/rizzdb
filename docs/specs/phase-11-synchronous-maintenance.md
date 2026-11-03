@@ -1123,6 +1123,62 @@ Clarifications made during implementation (added by implementation commits).
   model cannot fail on either one alone. "`covered()` accepting `Empty`" cannot be expressed
   (an `Empty` root has no state to answer from: `LiveRoot` is constructed from `Live` only).
 
+**Item 7** (synchronous index; each point decided by agent judgment (delegated 2026-11-02)):
+
+- `index.rs` holds `IndexRoot` (plus `rows`, the rows with a latest value, for the size
+  trigger), `IndexShared` (`def`, `rep: RepShared<IndexRoot>`, a test-only prune hook),
+  `IndexWriter` (a `SyncWriter`), `IndexBuild` (a `SyncBuild`), `ValueCodes` (`HashMap`, cap
+  `EngineConfig::max_index_codes`, `#[doc(hidden)]`, default `u32::MAX − 1`) and
+  `LatestValues` (pages of 4 096 `u32`, `u32::MAX` = none). The index task step is
+  `handover_step(&IndexBuild)`; `rebuild_index` is `request_sync_rebuild`. `index_stats` is an
+  `Arc` shared with the writers.
+- The prune install interprets keep-sets at `H' = max(H, pruned_at)` and raises the root's
+  `lower` to `H'` (the spec says `H`): the bits it removes are exact only from `H'` on, and
+  `H'` never exceeds a version horizon GC computed. `RetainedBatch::pruned_at` is the
+  authority's coverage lower bound.
+- In-row cursor: `(dirty_by_ts key, dirty_since at the row's first install in the pass, last
+  code)`. A row whose `dirty_since` changed since its first install in the pass is left for the
+  next pass. A row's removal from D counts against the container bound like a code (one D
+  container at most); when the bound is reached first, the removal is the next install's first
+  item (cursor at the row's last code). At least one item (code or removal) per install.
+- Removing a row's bit copies a container only if other rows share the value's 2^16 chunk; a
+  value held by the hot row alone loses its chunk (no copy), and then the code bound limits.
+  The work-bound hot-row test therefore gives every value a companion row in the same chunk:
+  782 installs for 50 000 values, at most 64 containers each.
+- The index never lags the authority any more, so a batch row (last touched at or below `H`)
+  has newer versions only if a commit lands between its batch selection and its keep-set
+  capture. `EngineInner::set_index_prune_hook` (`#[doc(hidden)]`) runs there and makes these
+  interleavings deterministic (the "kept for an older version" and "unsettled across two
+  passes" tests, and some seeds of the per-row differential); the history differentials no
+  longer reach that path, so their minimums for it and for disconnects were replaced.
+- `IndexStats`: `discarded_builds` removed (restarts are `SyncStats::build_restarts`);
+  `disconnects` counts failed synchronous applies; `resets` counts rebuild requests and
+  disconnects of an attached index; new `prune_rows_skipped`, `prunes_busy` (GC's `try_lock`
+  failed), `rows_cleaned`; `bitmap_clones` and `dirty_clones` stay at 0 for the latency output
+  until item 8. `SyncStats` gains `prune_installs`, `prune_codes`, `max_prune_install`,
+  `prune_containers`, `max_prune_containers`, `prune_nodes`; bytes (at most 8 KiB per
+  container) and the histogram are left to item 8's latency outputs.
+- `index_lifecycle` returns the synchronous `Lifecycle`, exported as `nexdb_txn::SyncLifecycle`
+  until item 6 switches `nexdb_txn::Lifecycle` (both names then denote the same type).
+- The `Txn` index reads are the forced path (`covered_or_wait`); the query executor's automatic
+  selection calls the same methods, so it too waits (at most `reattach_wait`) while an index is
+  rebuilt after a failure, instead of falling back at once.
+- Tests: the panic injection, `ValueCodes` capacity, hot-row (`work_batch` 7, and 1 024 with
+  the container bound), parked-reader, skip and per-row differential tests are unit tests in
+  `index.rs` (they inspect roots and the writer); the unsettled-across-two-passes and
+  kept-for-older cases are in `tests/index.rs`; the fresh-snapshot differential is
+  `fresh_snapshots_are_covered_index` in `tests/differential.rs`; the 50 000-value hot row is
+  `hot_row_index_prune_is_bounded` in `tests/work_bound.rs`, whose non-vacuity check no longer
+  lists `Index` (root-cell holds report no work). The Phase 10 read-guard model in
+  `loom_read_guard/mod.rs` lost its index half (now `loom_read_guard/index.rs`); the query
+  crate's forced-path test makes the index uncovered with a rebuild request.
+- Must-fail checks by hand: `loom_per_row_prune_skips_rows_changed_after_capture` and
+  `a_row_changed_after_its_keep_set_is_skipped` fail without the `dirty_since ≤ C` check;
+  `loom_index_root_capture_is_atomic` fails when the writer publishes a root between the bit
+  insert and the D insert; `loom_excluded_index_reader_never_sees_a_pruned_root` fails without
+  the read guard's leave check; `a_row_unsettled_across_two_passes_is_settled_by_the_second`
+  and the per-row differential fail when the install drops kept codes.
+
 ## Review log
 
 One row per finding from `/code-review` or human review. Every row needs a resolution before

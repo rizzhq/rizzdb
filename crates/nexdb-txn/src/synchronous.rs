@@ -126,6 +126,32 @@ pub struct SyncStats {
     pub max_attach_records: StdAtomicU64,
     /// Committers that waited for a maintenance install (maintenance priority).
     pub priority_waits: StdAtomicU64,
+    /// Index prune installs (Phase 11 item 7).
+    pub prune_installs: StdAtomicU64,
+    /// Codes handled by index prune installs, in total.
+    pub prune_codes: StdAtomicU64,
+    /// Most codes one prune install handled (≤ N).
+    pub max_prune_install: StdAtomicU64,
+    /// Bitmap containers prune installs copied, in total (each at most 8 KiB).
+    pub prune_containers: StdAtomicU64,
+    /// Most containers one prune install copied (≤ `PRUNE_INSTALL_CONTAINERS`).
+    pub max_prune_containers: StdAtomicU64,
+    /// Persistent-map nodes prune installs copied, in total.
+    pub prune_nodes: StdAtomicU64,
+}
+
+impl SyncStats {
+    /// Records one index prune install: codes handled, containers and nodes copied.
+    pub(crate) fn record_prune_install(&self, codes: usize, containers: u64, nodes: u64) {
+        let relaxed = std::sync::atomic::Ordering::Relaxed;
+        let codes = u64::try_from(codes).unwrap_or(u64::MAX);
+        self.prune_installs.fetch_add(1, relaxed);
+        self.prune_codes.fetch_add(codes, relaxed);
+        self.max_prune_install.fetch_max(codes, relaxed);
+        self.prune_containers.fetch_add(containers, relaxed);
+        self.max_prune_containers.fetch_max(containers, relaxed);
+        self.prune_nodes.fetch_add(nodes, relaxed);
+    }
 }
 
 /// The writers of attached synchronous representations (`CommitSection::sync`).

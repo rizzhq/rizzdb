@@ -163,11 +163,11 @@ fn every_hold_outside_the_commit_section_is_bounded() {
     // items 6b–10, finding 6). `Store` and `Registry` report 0 here: store holds are map
     // lookups and report no items, and registry work comes only from exclusions and
     // revocations, which this workload does not trigger (the registry unit tests bound them
-    // with 3 000 pins).
+    // with 3 000 pins). `Index` reports 0 since Phase 11 item 7: its holds are root-cell
+    // clones and swaps (O(1)); its prune installs are bounded in `hot_row_index_prune_is_bounded`.
     for class in [
         LockClass::Authority,
         LockClass::Projection,
-        LockClass::Index,
         LockClass::Subscription,
     ] {
         assert!(
@@ -194,4 +194,81 @@ fn a_lower_work_batch_bounds_every_batch() {
             stats[&class].max_work
         );
     }
+}
+
+/// Phase 11 exit criterion 8 (index prune installs): one row updated through 50 000 distinct
+/// indexed values under an old pin (every value also held by another row of the same 2^16
+/// chunk), then the pin released and GC run: every prune install handles at most N codes and
+/// copies at most `PRUNE_INSTALL_CONTAINERS` (64) containers, so the row is pruned across about
+/// 50 000 / 64 installs, and it leaves D at the end.
+#[test]
+fn hot_row_index_prune_is_bounded() {
+    const VALUES: i64 = 50_000;
+    let e = Engine::create(Arc::new(SimVfs::new(5)), EngineConfig::default()).unwrap();
+    e.create_table(items()).unwrap();
+    for chunk in 0..VALUES / 5_000 {
+        let mut tx = e.begin();
+        for v in chunk * 5_000..(chunk + 1) * 5_000 {
+            tx.insert(
+                T,
+                Row::new(vec![
+                    Value::Int64(v + 1),
+                    Value::Int64(v + 1),
+                    Value::Int64(0),
+                ]),
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    let mut tx = e.begin();
+    let hot = tx.insert(T, row(0, 0)).unwrap();
+    tx.commit().unwrap();
+    e.create_index("i", T, ColumnId::new(1)).unwrap();
+    maintain(&e);
+    let pin = e.begin_read_only();
+    for v in 1..=VALUES {
+        let mut tx = e.begin();
+        tx.update(
+            T,
+            hot,
+            Row::new(vec![Value::Int64(0), Value::Int64(v), Value::Int64(0)]),
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+    drop(pin);
+    e.gc();
+    let relaxed = std::sync::atomic::Ordering::Relaxed;
+    let st = e.sync_stats();
+    let (installs, codes, containers) = (
+        st.prune_installs.load(relaxed),
+        st.max_prune_install.load(relaxed),
+        st.max_prune_containers.load(relaxed),
+    );
+    eprintln!("prune installs {installs}, max codes {codes}, max containers {containers}");
+    assert!(
+        (1..=N as u64).contains(&codes),
+        "codes per install: {codes}"
+    );
+    assert!(
+        (1..=64).contains(&containers),
+        "containers per install: {containers}"
+    );
+    assert!(installs >= VALUES as u64 / 64, "installs: {installs}");
+    let i = nexdb_core::IndexId::ZERO;
+    let rechecked = e
+        .index_stats()
+        .rechecked
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let tx = e.begin_read_only();
+    assert_eq!(tx.index_lookup(i, &Value::Int64(VALUES)).unwrap().len(), 2);
+    assert_eq!(tx.index_lookup(i, &Value::Int64(1)).unwrap().len(), 1);
+    assert_eq!(
+        e.index_stats()
+            .rechecked
+            .load(std::sync::atomic::Ordering::Relaxed),
+        rechecked,
+        "the hot row left D"
+    );
 }

@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use nexdb_core::{ColumnDef, ColumnId, DataType, Row, TableDefInput, TableId, Value};
 use nexdb_log::SimVfs;
-use nexdb_txn::{Engine, EngineConfig, Executor, Lifecycle, Step, TaskHandle};
+use nexdb_txn::{Engine, EngineConfig, Executor, Lifecycle, Step, SyncLifecycle, TaskHandle};
 
 type Task = Box<dyn FnMut() -> Step + Send>;
 
@@ -109,7 +109,7 @@ fn each_representation_has_its_own_task() {
     run_until_idle(&x, projection_task, 10);
     run_until_idle(&x, index_task, 10);
     assert_eq!(e.projection_lifecycle(p), Some(Lifecycle::Ready));
-    assert_eq!(e.index_lifecycle(i), Some(Lifecycle::Ready));
+    assert_eq!(e.index_lifecycle(i), Some(SyncLifecycle::Attached));
 
     // The projection's task begins a compaction (a pending segment holding a compaction pin)
     // and is never stepped again.
@@ -120,10 +120,9 @@ fn each_representation_has_its_own_task() {
         insert(&e, 100 + n * 10..110 + n * 10);
     }
     let visible = e.visible_ts();
-    run_until_idle(&x, index_task, 100);
     assert!(
         e.index_coverage(i).unwrap().contains(visible),
-        "the index caught up alone"
+        "the index is synchronous (Phase 11)"
     );
     assert!(
         !e.projection_coverage(p).unwrap().contains(visible),
@@ -174,6 +173,6 @@ fn reopen_spawns_a_task_per_existing_representation() {
     }
     assert_eq!(
         e.index_lifecycle(nexdb_core::IndexId::new(1)),
-        Some(Lifecycle::Ready)
+        Some(SyncLifecycle::Attached)
     );
 }
