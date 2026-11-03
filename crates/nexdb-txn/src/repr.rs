@@ -5,7 +5,7 @@
 //! timestamps inside `coverage(table)` (otherwise `Error::NotCovered`), and receives records in
 //! dense commit order, so its coverage is a contiguous prefix.
 
-use nexdb_core::{SnapshotInterval, TableId, Timestamp};
+use nexdb_core::{IndexId, ProjectionId, SnapshotInterval, TableId, Timestamp};
 use nexdb_log::Record;
 
 /// What derived representations (column projections, bitmap indexes) have in common. A
@@ -17,4 +17,14 @@ pub trait Representation {
     fn apply(&mut self, record: &Record);
     /// Reclaims state no snapshot at or above `horizon` needs; raises the lower bound.
     fn prune(&mut self, horizon: Timestamp);
+}
+
+/// An asynchronous representation, the unit of maintenance (Phase 10 spec, F4: one task per
+/// representation).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RepId {
+    /// A column projection.
+    Projection(ProjectionId),
+    /// A bitmap index.
+    Index(IndexId),
 }
