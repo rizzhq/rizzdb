@@ -969,8 +969,8 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 | 4 | Read-path split, no behavior change: projection and index read paths of `txn.rs` move to `impl Txn` blocks in `projection.rs` and `index.rs`; GC's representation steps behind `prune_projections`/`prune_indexes` | Existing tests unchanged | — | Reviewed | c1b803d |
 | 5a | Synchronous framework, failure semantics: `root.rs` (`RootCell`, `RepShared`, new `Lifecycle` incl. `Failed`), `synchronous.rs` (`SyncWriter` trait objects, `SyncReps` in `CommitSection`, `catch_unwind`, disconnect with empty root, `Retired` dropped after the mutex), `PoisonOnUnwind`, `SyncStats`, framework config (`inject_rep_panic`, `reattach_wait`, `rebuild_backoff`, `max_rebuilds`); read-guard loom model moved to `src/loom_read_guard/`; tested with a test-only `SyncWriter`; projections and indexes stay asynchronous; loom `fresh_snapshot_is_covered`, `disconnect_never_claims_coverage` | Exit criterion 5 (framework part) | 4 | Reviewed | 32463dc, 2d7b021 |
 | 5b | Handover, generic over a `SyncBuild` trait (build at `Tb`, catch up outside, attach ≤ N with the lifecycle-before-`applied` order), backoff and `Failed`, the bounded re-attach wait for forced queries; tested with the test-only writer; loom `handover_attach_misses_no_commit`, `reattach_never_mixes_roots` | Exit criterion 6 (framework part) | 5a | Reviewed | 5b9f66b, 2d7b021 |
-| 6 | Projections switch to synchronous on the delta log: `ProjectionShared`/`ProjectionWriter` (a `SyncWriter` + `SyncBuild`), root reads, tiered run merges in the task, compaction and rewrite swaps with follower registration and O(1) install, `reclaimable_at` rewrite trigger, `pin_at_or_above_horizon`, `EngineInner::version_horizon` (set by `gc()`), asynchronous cancellation flag, `Pending` removed, projection config (compaction threshold, `RunMergePolicy`), projection exempt work removed; fresh-snapshot differential (column), panic injection, swap, saturation, cancellation, reclamation and parked-reader tests; loom `delta_append_is_published_whole`, `generation_swap_loses_no_append`, `loom_read_guard/projection.rs` | Exit criteria 1, 2, 3, 5, 6, 7 (projections) | 3, 5b | Pending | |
-| 7 | Indexes switch to synchronous on the persistent root: `IndexRoot`, `IndexShared`, `IndexWriter` (`ValueCodes`, `LatestValues`, sorted-set `dirty_values`), per-row prune (root batch, keep-sets, install ≤ N codes and ≤ 64 containers with in-row cursor), GC through the index maintenance mutex (`try_lock`) with yields, size-triggered prune at the fresh `version_horizon`, index exempt work removed; fresh-snapshot differential (index), panic injection, differential port, skip and hot-row tests, parked reader; loom `index_root_capture_is_atomic`, `per_row_prune_skips_rows_changed_after_capture`, `loom_read_guard/index.rs` | Exit criteria 1, 2, 4, 5, 6 (index) | 1, 5b; 6 for `version_horizon` | Pending | |
+| 6 | Projections switch to synchronous on the delta log: `ProjectionShared`/`ProjectionWriter` (a `SyncWriter` + `SyncBuild`), root reads, tiered run merges in the task, compaction and rewrite swaps with follower registration and O(1) install, `reclaimable_at` rewrite trigger, `pin_at_or_above_horizon`, `EngineInner::version_horizon` (set by `gc()`), asynchronous cancellation flag, `Pending` removed, projection config (compaction threshold, `RunMergePolicy`), projection exempt work removed; fresh-snapshot differential (column), panic injection, swap, saturation, cancellation, reclamation and parked-reader tests; loom `delta_append_is_published_whole`, `generation_swap_loses_no_append`, `loom_read_guard/projection.rs` | Exit criteria 1, 2, 3, 5, 6, 7 (projections) | 3, 5b | Implemented | f4eb227, 4ae6d0d |
+| 7 | Indexes switch to synchronous on the persistent root: `IndexRoot`, `IndexShared`, `IndexWriter` (`ValueCodes`, `LatestValues`, sorted-set `dirty_values`), per-row prune (root batch, keep-sets, install ≤ N codes and ≤ 64 containers with in-row cursor), GC through the index maintenance mutex (`try_lock`) with yields, size-triggered prune at the fresh `version_horizon`, index exempt work removed; fresh-snapshot differential (index), panic injection, differential port, skip and hot-row tests, parked reader; loom `index_root_capture_is_atomic`, `per_row_prune_skips_rows_changed_after_capture`, `loom_read_guard/index.rs` | Exit criteria 1, 2, 4, 5, 6 (index) | 1, 5b; 6 for `version_horizon` | Implemented | 49d82f3, 3658c33, 5dd5a21 |
 | 8 | Lock-hold invariant and measurement: `exempt_work` API removed; `work_bound.rs` with `SyncStats` maxima (incl. hot row); stress test; both latency runs with outputs and control run; memory figure (`nexdb-memory`); crash loop, process-kill test, 10-minute correctness run; `docs/experiments/phase-11-results.md`; ADR 0016/0019 amendment notes | Exit criteria 8, 9, 10, 11 | 6, 7 | Pending | |
 
 **Parallelism** (file-disjoint sets; the review gate of development process step 3 still
@@ -1122,6 +1122,70 @@ Clarifications made during implementation (added by implementation commits).
   place: each protection (the store order, the empty root) alone keeps it passing, so the
   model cannot fail on either one alone. "`covered()` accepting `Empty`" cannot be expressed
   (an `Empty` root has no state to answer from: `LiveRoot` is constructed from `Live` only).
+
+**Item 6** (synchronous projections; each point decided by agent judgment (delegated
+2026-11-02)):
+
+- `ProjectionShared` holds `def`, `types`, `rep: RepShared<ProjectionRoot>`, the
+  `compact_requested` and `cancel_build` flags, the running compaction build's pin (age and
+  timestamp, for GC's cancellation rule) and a generation counter: generation numbers are
+  unique per projection for its lifetime (never restarted by rebuilds or disconnects), which
+  resolves code-review note 6 on `Stale`. `ProjectionRoot` also carries `from_compaction`
+  (statistics). Readers use `RepShared::covered`; `RepShared::{coverage, attached_root}` were
+  added for accessors and maintenance.
+- Chunks hold `min(CHUNK_ENTRIES, work_batch)` entries and the tail seals at `work_batch`
+  entries. New `EngineConfig` fields: `run_merge_policy` (fan-in 4) and
+  `compaction_threshold` (16 × 1 024; the forced rule also needs `len > segment rows / 8`
+  and half the entries at or below the version horizon). `pump_batch` is unused and kept.
+- One task step: the handover until `Attached`, then all due run merges (one commit-section
+  install each, plain priority), then a compaction if requested or due. A compaction's request
+  flag is taken at the start and set again if the swap is abandoned (stale, rebuilt, follower
+  dropped); a cancelled compaction is not re-requested, and the forced rule waits until the
+  horizon passed the cancelled pin.
+- Swaps run in one call: build, catch-up rounds, registration (maintenance priority, retried
+  while more than N entries are behind), then the O(1) install in a second maintenance-priority
+  section (the spec gives priority to the registration only; the install uses it as well so it
+  cannot starve under saturation either). **Deviation:** the maintenance mutex is **not**
+  released between catch-up rounds, and no run merge runs between rounds: the only other taker
+  of the mutex is GC's rewrite, which would make the build stale, and a run-merge install
+  between rounds waits on the unfair commit mutex while the gap grows (the W = 16 saturation
+  test hung that way under full-suite load). Merges resume after the swap.
+- A rewrite keeps the source's `from_compaction`; its new lower bound is `max(old lower, H)`;
+  GC skips a busy projection (`try_lock`) until its next pass. Without a rewrite the lower
+  bound no longer rises with the horizon (P0 raised `pruned` on every GC).
+- GC's budget loop ends the pass once `cancel_compactions` newly set a flag (asynchronous
+  cancellation); `RetentionStats::over_budget` stays false for that pass.
+- The automatic planner reads through `Txn::try_scan_projection_columns` (new `Reader` method
+  with a default), which does not wait for a re-attach; forced scans
+  (`scan_projection{,_columns}`) wait up to `reattach_wait`. `Engine::rebuild_projection`
+  requests a rebuild (also clears `Failed`).
+- `wait_until_covered` (no executor) waits out a rebuild backoff instead of asserting that
+  idle maintenance cannot cover (the gap item 7 reported for `wait_for_index` after a
+  disconnect).
+- `SyncStats` gains `swaps`, `swaps_abandoned`, `swap_rounds`, `max_swap_rounds`,
+  `follower_registrations`, `registration_retries`, `max_follower_tail`, `followers_dropped`,
+  `run_merges`, `max_run_install`, `max_seal`; `EngineInner::sync_stats` is an `Arc` (the
+  writer records seals and dropped followers). `ProjectionStats` drops `resets` and
+  `discarded_compactions` and gains `rewrites` and `cancelled_builds`;
+  `projection_delta_len` now counts delta entries.
+- The public `Lifecycle` is `root::Lifecycle` (`SyncLifecycle` stays as an alias of the same
+  type); the `#![allow(dead_code)]` of `root.rs`, `synchronous.rs` and `handover.rs` are gone
+  (`SyncReps::contains` and `EngineInner::pump_batch` removed; `Timed::exempt_work` stays for
+  item 8 to delete).
+- Swap, registration, follower-panic, cancellation, saturation, parked-reader, creeping-horizon
+  and panic-injection tests are unit tests in `src/projection_tests.rs` (hooks in
+  `ProjectionShared::hooks`, test builds only); the Phase 10 cancellation test in
+  `tests/horizons.rs` moved there. The saturation test loops compactions until a committer
+  was seen yielding (`priority_waits > 0`; the window is short), then forces a rewrite through
+  GC, all within 10 s, with at most one registration retry per swap. The creeping-horizon test
+  asserts at most entries / N rewrites (implementation note of items 2–3).
+- Loom models are in `src/projection_loom.rs` (with a shared fixture) and
+  `src/loom_read_guard/projection.rs`. Must-fail checks by hand:
+  `loom_delta_append_is_published_whole` fails when the root is published between a commit's
+  appends; `loom_generation_swap_loses_no_append` fails without the follower append and when
+  `into_follower` skips copying the remaining entries;
+  `loom_excluded_reader_never_sees_a_rewritten_projection` fails when the rewrite installs
+  before GC excludes the pin.
 
 **Item 7** (synchronous index; each point decided by agent judgment (delegated 2026-11-02)):
 
