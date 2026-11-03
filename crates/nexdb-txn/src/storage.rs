@@ -21,7 +21,7 @@
 //!   table without an entry flushes in memory, and once it has `l0_stop` uninstalled runs the
 //!   helper runs a checkpoint that names them (agent code review of item 6). Committers also
 //!   help when the table's storage task panicked. A failed help step is waited out until
-//!   `stall_timeout`.
+//!   `stall_timeout`; the committer helps again only after the failed job's backoff.
 
 use std::sync::atomic::{
     AtomicBool as StdAtomicBool, AtomicI64 as StdAtomicI64, AtomicU32 as StdAtomicU32,
@@ -129,6 +129,8 @@ pub(crate) struct StorageCounters {
     pub help_checkpoints: StdAtomicU64,
     /// Help steps that failed and were waited out (the commit fails only at the timeout).
     pub help_failures: StdAtomicU64,
+    /// The checkpoint task panicked: the storage tasks run due checkpoints instead.
+    pub checkpoint_task_dead: StdAtomicBool,
 }
 
 impl StorageCounters {
@@ -172,6 +174,8 @@ pub struct LsmStats {
     pub help_checkpoints: u64,
     /// Failed help steps that were waited out.
     pub help_failures: u64,
+    /// The checkpoint task panicked (the storage tasks run due checkpoints instead).
+    pub checkpoint_task_dead: bool,
     /// Commits that stalled.
     pub stalls: u64,
     /// Stalls that ended with `WriteStalled`.
@@ -206,6 +210,9 @@ impl StorageCounters {
             task_checkpoint_failures: self.task_checkpoint_failures.load(RELAXED),
             help_checkpoints: self.help_checkpoints.load(RELAXED),
             help_failures: self.help_failures.load(RELAXED),
+            checkpoint_task_dead: self
+                .checkpoint_task_dead
+                .load(std::sync::atomic::Ordering::Acquire),
             stalls: self.stalls.load(RELAXED),
             stall_timeouts: self.stall_timeouts.load(RELAXED),
             stall_nanos: self.stall_nanos.load(RELAXED),
@@ -369,6 +376,19 @@ impl EngineInner {
                 .checkpoint_requests
                 .fetch_add(1, RELAXED);
         }
+        // A dead checkpoint task (it panicked; agent code review of item 7): the storage task
+        // runs the due checkpoint itself (no LSM lock held here), so entry-less tables still
+        // get their runs named and the WAL released.
+        if self
+            .lsm_env
+            .counters
+            .checkpoint_task_dead
+            .load(std::sync::atomic::Ordering::Acquire)
+            && self.executor.is_some()
+            && self.checkpoint_step() == Step::Progress
+        {
+            return Ok(true);
+        }
         // (4) One step of a compaction (row tree, then key tree).
         let mut first_error = None;
         for tree in [Tree::Rows, Tree::Keys] {
@@ -517,8 +537,9 @@ impl EngineInner {
             return Some(Stall::Frozen(lsm.table()));
         }
         // Only a tree a compaction can reduce stalls by its level 0: a table without an entry
-        // (or with uninstalled runs) waits for a checkpoint to name its runs, which never runs
-        // inside `commit()` (decided by agent judgment (delegated 2026-11-02)).
+        // (or with uninstalled runs) does not stall on them; a checkpoint names them (the
+        // checkpoint task's, or without an executor a helper's at `l0_stop` uninstalled runs,
+        // ADR 0014 amendment 12) (decided by agent judgment (delegated 2026-11-02)).
         if view.compactable {
             for (i, tree) in [Tree::Rows, Tree::Keys].into_iter().enumerate() {
                 if view.l0[i] >= config.l0_stop.max(1) {
@@ -576,6 +597,9 @@ impl EngineInner {
             counters.stall_times.record(d);
         };
         let progress = self.lsm_env.progress.clone();
+        // After a failed help step, no help before the failed job's backoff ends (agent code
+        // review of item 7: a failing flush was retried every slice).
+        let mut help_not_before: Option<MonoTime> = None;
         loop {
             let seen = progress.generation();
             let Some(stall) = self.stall_of(&lsm) else {
@@ -596,7 +620,10 @@ impl EngineInner {
             }
             // Without an executor, or when the stalled table's storage task died (it
             // panicked; agent code review of item 6), the committer helps.
-            if self.executor.is_none() || self.storage_task_dead(stall) {
+            if (self.executor.is_none() || self.storage_task_dead(stall))
+                && help_not_before.is_none_or(|t| clock.now() >= t)
+            {
+                help_not_before = None;
                 match self.help(stall) {
                     Ok(true) => continue,
                     Ok(false) => {}
@@ -613,10 +640,24 @@ impl EngineInner {
                     }
                     Err(_) => {
                         counters.help_failures.fetch_add(1, RELAXED);
+                        help_not_before = Some(self.help_retry_at(stall).unwrap_or_else(|| {
+                            retry_after(clock.now(), self.config.rebuild_backoff, 1)
+                        }));
                     }
                 }
             }
+            // Sleeps on progress (in slices re-reading the clock) until the stall clears,
+            // the help backoff ends or the deadline passes.
             progress.wait_unchanged(seen, STALL_SLICE);
+        }
+    }
+
+    /// When the job a failed help step of `stall` ran may be retried (its backoff).
+    fn help_retry_at(&self, stall: Stall) -> Option<MonoTime> {
+        let lsm = self.lsm_of(stall.table())?;
+        match stall {
+            Stall::Frozen(_) | Stall::Budget(_) => lsm.flush_retry_at(),
+            Stall::LevelZero(_, tree) => lsm.compaction_retry_at(tree),
         }
     }
 
@@ -624,7 +665,8 @@ impl EngineInner {
     /// 13b-16, 13b-2.8): for the frozen rule one flush of the table; for the level-0 rule the
     /// steps of one compaction of that tree (until it is below `l0_stop` or the compaction
     /// finished); for the budget rule a freeze of the largest table's active memtable if it has
-    /// nothing frozen, then one flush. Never a checkpoint. Returns whether it did work.
+    /// nothing frozen, then one flush; then, if the table has `l0_stop` uninstalled runs and no
+    /// checkpoint runs, a checkpoint (ADR 0014 amendment 12). Returns whether it did work.
     fn help(&self, stall: Stall) -> Result<bool> {
         let counters = &self.lsm_env.counters;
         counters.help_calls.fetch_add(1, RELAXED);
@@ -634,16 +676,24 @@ impl EngineInner {
         // its WAL) until a checkpoint names them: at `l0_stop` of them the helper runs the
         // checkpoint itself (agent code review of item 6, decided by agent judgment
         // (delegated 2026-11-02); a recorded deviation from round 3's "never a checkpoint in
-        // `commit()`", at most once per `l0_stop` flushes). The helper holds no lock here
-        // (`prepare`, before the commit mutex); a failed checkpoint is retried at the next
-        // such help and never fails the commit.
+        // `commit()`", at most once per `l0_stop` flushes). It is a full engine checkpoint
+        // (every dirty table, full-state tables of a mixed database included). The helper
+        // holds no lock here (`prepare`, before the commit mutex); it skips the checkpoint
+        // while one runs (`try_checkpoint`: a commit of a checkpoint hook would otherwise
+        // wait for itself); a failed checkpoint is retried at the next such help and never
+        // fails the commit.
         if result.is_ok()
             && let Some(lsm) = self.lsm_of(stall.table())
-            && lsm.storage_view().uninstalled >= lsm.config().l0_stop.max(1)
         {
-            counters.help_checkpoints.fetch_add(1, RELAXED);
-            if self.checkpoint().is_ok() {
-                result = Ok(true);
+            let stop = lsm.config().l0_stop.max(1);
+            let needed = || lsm.storage_view().uninstalled >= stop;
+            if needed()
+                && let Some(checkpointed) = self.try_checkpoint(needed)
+            {
+                counters.help_checkpoints.fetch_add(1, RELAXED);
+                if checkpointed.is_ok() {
+                    result = Ok(true);
+                }
             }
         }
         let d = self.config.clock.now().saturating_since(started);

@@ -611,14 +611,14 @@ fn the_retained_log_coarsens_with_a_cap_of_8() {
     loop {
         let merged = log.coarsen(3);
         assert!(merged <= 3, "at most `max` merges per hold");
-        if merged == 0 {
+        if merged == 0 && !log.coarsening() {
             break;
         }
         holds += 1;
     }
     assert!(holds > 1, "coarsening is spread over holds");
     assert!(log.len() <= 4, "{}", log.len());
-    let kept: Vec<Timestamp> = log.entries.iter().map(|e| e.0).collect();
+    let kept: Vec<Timestamp> = log.kept().iter().map(|e| e.0).collect();
     let exact_at = |x: Timestamp| exact.iter().rev().find(|e| e.0 <= x).map_or(0, |e| e.1);
     for x in 0..=21u64 {
         let k = kept.iter().rev().find(|k| **k <= ts(x));
@@ -657,6 +657,55 @@ fn the_retained_log_coarsens_with_a_cap_of_8() {
         r,
         "the newest entry stays exact"
     );
+}
+
+/// Agent code review of item 7 (finding L8): a coarsening hold moves at most a window's
+/// entries (`2 × max`, plus an O(window) gap drain), however long the log, so a sweep is O(n);
+/// mid-sweep (with the gap in place) pushes, pops and `cum_at` see exactly the kept entries.
+#[test]
+fn coarsening_moves_a_bounded_number_of_entries_per_hold() {
+    let max = 4;
+    let mut log = RetainedLog::new(1_024);
+    let mut t = 0u64;
+    for _ in 0..1_100 {
+        t += 1;
+        log.push(ts(t), t % 7 + 1);
+    }
+    let mut holds = 0;
+    let mut horizon = 0u64;
+    while holds == 0 || log.coarsening() {
+        let before = log.moved;
+        assert!(log.coarsen(max) <= max);
+        assert!(
+            log.moved - before <= 4 * 2 * max,
+            "hold {holds} moved {}",
+            log.moved - before
+        );
+        holds += 1;
+        if holds % 7 == 0 {
+            t += 1;
+            log.push(ts(t), 3);
+        }
+        if holds % 11 == 0 {
+            horizon += 2;
+            log.pop(ts(horizon), 1);
+        }
+        // Readers see the kept entries (the gap skipped), in order.
+        let kept = log.kept();
+        assert!(kept.windows(2).all(|w| w[0].0 < w[1].0 && w[0].1 <= w[1].1));
+        assert_eq!(log.len(), kept.len());
+        for x in [0, horizon, t / 3, t / 2, t - 1, t, t + 1] {
+            let expected = kept
+                .iter()
+                .rev()
+                .find(|e| e.0 <= ts(x))
+                .map_or(log.popped_cum, |e| e.1);
+            assert_eq!(log.cum_at(ts(x)), expected, "cum_at({x}) at hold {holds}");
+        }
+        assert!(holds < 10_000, "the coarsening ends");
+    }
+    assert!(log.len() <= 512, "{}", log.len());
+    assert!(holds > 50, "spread over holds: {holds}");
 }
 
 /// Review of 13b item 5: under a stuck horizon (a pin at 0) with more updating commits per GC

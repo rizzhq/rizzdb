@@ -718,9 +718,13 @@ so one corrupt table does not stall the others. Reads of other keys of the table
   table it writes for the frozen and L0 rules, the largest memtable's table for the global rule),
   bounded per help call to completing one flush plus the compaction steps needed to bring that
   tree below `l0_stop`, then re-checks; the timeout still applies across help calls. Committers
-  also help when the table's storage task panicked (the task is marked dead), and a failed help
+  also help when the table's storage task panicked (the task is marked dead); a panicked
+  checkpoint task is marked dead too, and the storage tasks then run the due checkpoints (agent
+  code review of item 7); and a failed help
   step (a flush's I/O error) is waited out: the commit fails only with `WriteStalled` at the
-  timeout (agent code review of item 6). The help path
+  timeout (agent code review of item 6), and the committer helps again only once the failed
+  job's backoff (`rebuild_backoff × 2^(k−1)`) has passed, sleeping on `storage_progress`
+  meanwhile (agent code review of item 7). The help path
   is documented on `EngineConfig::executor`, and its tail (commit latency of helping committers)
   is reported separately in the measurements. **Cost of a help call:** at most one flush (one
   memtable, ≤ `memtable_bytes` of writes) plus the compaction steps of at most one L0 compaction
@@ -730,7 +734,13 @@ so one corrupt table does not stall the others. Reads of other keys of the table
   checkpoint. **Amended (agent code review of item 6, ADR 0014 amendment 12):** once a help call
   leaves its table with `l0_stop` uninstalled runs, the helper runs a checkpoint naming them (it
   holds no lock), so without an executor the uninstalled runs and the WAL stay bounded; at most once
-  per `l0_stop` flushes, a recorded deviation from round 3's rule, its tail reported in item 8. **Waits observe the clock seam:** the condvar wait uses real-time slices
+  per `l0_stop` flushes, a recorded deviation from round 3's rule, its tail reported in item 8.
+  Such a help call then costs, on top of the flush, a **full engine checkpoint**: the capture,
+  the flushes of every dirty LSM table's frozen memtables, and in a mixed database the full-state
+  files of every dirty reference table. The helper only `try_lock`s the checkpoint-run mutex
+  (agent code review of item 7): if a checkpoint is running (possibly on its own thread, when a
+  checkpoint hook's commit helps) it skips the checkpoint and waits on `storage_progress`, and it
+  re-checks the `l0_stop` rule under the mutex. **Waits observe the clock seam:** the condvar wait uses real-time slices
   of at most 10 ms and re-reads `EngineConfig::clock` after each, and `SimClock::advance` also
   notifies `storage_progress` through a registered hook, so `SimClock` tests time out
   deterministically. The budget rule makes the storage task freeze
@@ -1356,8 +1366,12 @@ Clarifications made during implementation (added by implementation commits).
    holds the spec's defaults, `LsmConfig::tiny()` the tiny settings (memtable 4 KiB, run target
    16 KiB, L0 trigger 2, plus 1 KiB blocks and a 64 KiB L1 so deeper levels occur), and
    `LsmConfig::default()` is `tiny()` when `NEXDB_LSM_TINY=1` (read once per process,
-   `nexdb_txn::lsm_tiny`). Tests whose seeds or sizes are tuned to the standard settings use
-   `standard()` explicitly (the crash loop's config, the configuration test).
+   `nexdb_txn::lsm_tiny`; **debug builds only** since the agent code review of item 7, so a
+   release measurement never runs tiny by accident). Tests whose seeds or sizes are tuned to the
+   standard settings use `standard()` explicitly (the crash loop's config, the configuration
+   test). The bench (`nexdb-bench` `engine_config`, `commit-disk`) uses
+   `nexdb_bench::workload::bench_lsm()`: `LsmConfig::standard()` unless `nexdb-experiment --lsm
+   tiny` asks otherwise; every run prints the settings (`lsm config: …`).
 2. **Tests pinned to `RowStorage::Reference`** (they assert the reference authority's physical
    effects or 13a's full-state component, not behavior): `carry_forward.rs` and `checkpoint.rs`
    (whole files: full-state files, entries, chunked checkpoint reads, `manifest_state`);
@@ -1382,10 +1396,20 @@ Clarifications made during implementation (added by implementation commits).
    (`reference_engine_matches_model_on_2k_histories`, `reference_historical_reads_match_model`).
    `index_differential.rs` `crashes_around_index_ddl_and_checkpoints` halts in `0..60` operations
    (was `0..40`): an LSM checkpoint does more operations, so fewer halts landed after it.
+   Agent code review of item 7: `horizons.rs` `gc_excludes_expired_read_write_pins` and
+   `read_only_guarantee_then_revocation_over_budget` also run on LSM (`…_with_lsm`; only the
+   `version_count` assertions are gated on the reference, the retained bytes match), and
+   `checkpoint.rs` has an LSM counterpart of the crash at every operation of the checkpoint/WAL
+   interleaving (`…_with_lsm`: 1 KiB memtables, so the interleaved checkpoints flush; `max_frozen`
+   and `l0_stop` out of reach because the scenario's commits run inside the checkpoint's own file
+   operations, where a help would wait for the checkpointing thread's own locks; content checked
+   per LSM entry at its replay point).
 3. **Model differential suites with LSM** (exit criterion 1): `differential.rs` and the query
    crate's `differential.rs` run on `RowStorage::Lsm` with `LsmConfig::tiny()`; `EngineTarget`
    runs `maintain_storage()` after a deterministic 10 % of commits. The 10k suites assert that
-   storage work ran (at least one flush per history, a compaction per four). The model's history
+   storage work ran in aggregate (at least as many flushes as histories and a compaction per four
+   histories; agent code review of item 7: not one flush in **every** history — short histories
+   may not fill a memtable: 94 of 10 000 had none, and at most 2 % are allowed). The model's history
    executor now returns a read's error as the operation's result (`OpResult::Failed`) instead of
    unwrapping it: after a crash halt an LSM read of a run fails with `Io` (the reference
    authority read memory), which only crash histories meet.
@@ -1402,11 +1426,17 @@ Clarifications made during implementation (added by implementation commits).
    it and that the key tree maps exactly the visible rows' keys) and each table equals
    `ShadowValidator::state_at(replay_from)` (the validator keeps per-row version chains from its
    attach point, `attach_with_history`); checkpoints also compare catalog and counters. Reads that
-   fail with `Io` after the halt end the iteration like a failed commit. CI runs 8 iterations of
+   fail with `Io` after the halt end the iteration like a failed commit; an `Io` (or `Poisoned`, or
+   a failed checkpoint) before the halt, or any other error, fails the run (agent code review of
+   item 7: a lost or deleted run file must not pass as the halt). `installs checked` counts only
+   checks that compared at least one table (`installs_not_compared` the others); the headline
+   metric is `lsm_components_checked` (LSM entries read from their runs and compared, at installs,
+   checkpoints and re-persists). CI runs 8 iterations of
    seed 10 (`crash_loop_recovers_every_time_with_lsm`).
 5. **Process kill with LSM** (`process_kill_keeps_acknowledged_commits_with_lsm`): the child
    runs tiny LSM settings with a `ThreadExecutor` (storage and checkpoint tasks beside the
-   commits); the parent asserts the reopened table has runs.
+   commits); the parent asserts that a child's durable manifest, read before the reopen (whose
+   replay spills add the parent's own runs), names row runs (agent code review of item 7).
 6. **Campaign tests** (`tests/lsm_campaign.rs`): crash at every operation of a merge compaction,
    a trivial move, a GC rewrite, a checkpoint with two frozen memtables beside a clean table, a
    compaction whose first output allocation extends the id lease (new doc-hidden hook

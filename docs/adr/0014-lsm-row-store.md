@@ -91,3 +91,8 @@ Accepted with these clarifications ([Phase 13b spec](../specs/phase-13b-lsm-row-
     deviates from the 13b spec's round-3 rule "a help call never runs a checkpoint inside
     `commit()`"; it happens at most once per `l0_stop` flushes, and the help-path tail it adds is
     reported with the Phase 13 measurements (decided by agent judgment, delegated 2026-11-02).
+    Its cost is a **full engine checkpoint** (every dirty table: LSM flushes, and in a mixed
+    database the full-state files of dirty reference tables), not one table's install. The
+    helper only tries the checkpoint-run mutex: while a checkpoint runs (also on the helper's own
+    thread, a checkpoint hook's commit) it skips and waits for storage progress, and it re-checks
+    the `l0_stop` rule under the mutex (agent code review of 13b item 7, 2026-11-03).

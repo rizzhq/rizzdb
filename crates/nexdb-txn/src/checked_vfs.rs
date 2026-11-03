@@ -1,8 +1,9 @@
 //! The checking `Vfs` (Phase 13b, "Concurrency"; exit criterion 6): the engine wraps its file
 //! system in [`CheckedVfs`], which flags every operation inside the commit section (Phase 10's
-//! thread-local flag) on a file whose name does not start with `wal-`. The WAL append, sync
-//! and rollover (with its directory sync) are the commit section's only I/O by design (ADR
-//! 0003); anything else — a run read, a manifest write — is an engine bug. Debug builds panic;
+//! thread-local flag) on a file whose name does not start with `wal-`, and every directory
+//! sync there except the one right after a new WAL segment's create and header sync. The WAL
+//! append, sync and rollover (with its directory sync) are the commit section's only I/O by
+//! design (ADR 0003); anything else — a run read, a manifest write — is an engine bug. Debug builds panic;
 //! release builds count it (`LsmStats::section_io`, expected 0).
 
 use std::sync::Arc;
@@ -17,12 +18,27 @@ struct Check {
     counter: Arc<AtomicU64>,
 }
 
+/// Where this thread is in a WAL rollover inside the commit section: a directory sync is
+/// allowed only right after a new segment's create and header sync (`wal::new_segment`:
+/// create, append the header, sync, `sync_dir`; agent code reviews of items 6 and 7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Rollover {
+    /// No rollover in progress: a directory sync is flagged.
+    Idle,
+    /// A WAL segment was created (its header may be appended).
+    Created,
+    /// The new segment's header was synced: the next directory sync is the rollover's.
+    Armed,
+}
+
 std::thread_local! {
-    /// Whether this thread's last checked operation inside the commit section was on a WAL
-    /// file: a directory sync is allowed only right after one (the rollover creates the new
-    /// segment, writes and syncs its header, then syncs the directory; agent code review of
-    /// item 6).
-    static LAST_WAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static ROLLOVER: std::cell::Cell<Rollover> = const { std::cell::Cell::new(Rollover::Idle) };
+}
+
+/// Forgets any rollover state (at commit-section entry and exit: a WAL operation of an
+/// earlier section never allows a directory sync of a later one).
+pub(crate) fn reset_rollover() {
+    ROLLOVER.with(|c| c.set(Rollover::Idle));
 }
 
 impl Check {
@@ -31,14 +47,21 @@ impl Check {
         if !crate::locks::in_commit_section() {
             return;
         }
-        let allowed = match name {
-            Some(n) => {
-                let wal = n.starts_with("wal-");
-                LAST_WAL.with(|c| c.set(wal));
-                wal
+        let state = ROLLOVER.with(std::cell::Cell::get);
+        let (allowed, next) = match name {
+            Some(n) if n.starts_with("wal-") => {
+                let next = match (op, state) {
+                    ("create", _) => Rollover::Created,
+                    ("append", Rollover::Created) => Rollover::Created,
+                    ("sync" | "sync_data", Rollover::Created) => Rollover::Armed,
+                    _ => Rollover::Idle,
+                };
+                (true, next)
             }
-            None => LAST_WAL.with(std::cell::Cell::get),
+            Some(_) => (false, Rollover::Idle),
+            None => (state == Rollover::Armed, Rollover::Idle),
         };
+        ROLLOVER.with(|c| c.set(next));
         if allowed {
             return;
         }
@@ -46,7 +69,7 @@ impl Check {
         #[cfg(debug_assertions)]
         panic!(
             "engine bug: {op} of {} inside the commit section (only the WAL is written there)",
-            name.unwrap_or("the directory (not after a WAL operation)")
+            name.unwrap_or("the directory, not right after a new WAL segment's header sync")
         );
         #[cfg(not(debug_assertions))]
         let _ = op;
@@ -230,19 +253,61 @@ mod tests {
         assert_eq!(counter.load(Ordering::Relaxed), 1);
     }
 
-    /// A directory sync inside the commit section that does not follow a WAL operation (the
-    /// rollover's) is an engine bug.
+    /// Listing the directory inside the commit section is an engine bug.
     #[test]
-    #[cfg_attr(debug_assertions, should_panic(expected = "the directory"))]
-    fn a_directory_sync_not_after_the_wal_is_an_engine_bug() {
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "list of the directory listing inside the commit section")
+    )]
+    fn listing_the_directory_in_the_commit_section_is_an_engine_bug() {
         let (vfs, counter) = vfs();
         let _section = crate::locks::enter_commit_section();
-        let mut w = vfs.create("wal-00000000000000000001.log").unwrap();
+        let _ = vfs.list();
+        assert_eq!(counter.load(Ordering::Relaxed), 1);
+    }
+
+    /// A directory sync inside the commit section is allowed only right after a new WAL
+    /// segment's create and header sync (the rollover); after an append and sync of an
+    /// existing segment it is an engine bug (fails if the rule is removed: no panic).
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "sync_dir of the directory, not right after a new WAL segment")
+    )]
+    fn a_directory_sync_not_after_a_new_wal_segment_is_an_engine_bug() {
+        let (vfs, counter) = vfs();
+        let mut old = vfs.create("wal-00000000000000000001.log").unwrap();
+        let _section = crate::locks::enter_commit_section();
+        let mut w = vfs.create("wal-00000000000000000002.log").unwrap();
+        w.append(b"header").unwrap();
         w.sync().unwrap();
         vfs.sync_dir().unwrap(); // the rollover's: allowed
-        let _ = vfs.list(); // flagged
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
+        old.append(b"frame").unwrap();
+        old.sync_data().unwrap();
+        vfs.sync_dir().unwrap(); // not after a new segment: flagged
         assert_eq!(counter.load(Ordering::Relaxed), 1);
-        vfs.sync_dir().unwrap(); // not after a WAL operation: flagged
-        assert_eq!(counter.load(Ordering::Relaxed), 2);
+    }
+
+    /// The rollover state does not survive the commit section: a segment created and synced
+    /// in one section allows no directory sync in the next.
+    #[test]
+    fn the_rollover_state_is_reset_between_sections() {
+        let (vfs, counter) = vfs();
+        {
+            let _section = crate::locks::enter_commit_section();
+            let mut w = vfs.create("wal-00000000000000000002.log").unwrap();
+            w.sync().unwrap();
+        }
+        let flagged = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _section = crate::locks::enter_commit_section();
+            vfs.sync_dir().unwrap();
+        }))
+        .is_err();
+        if cfg!(debug_assertions) {
+            assert!(flagged, "a later section's directory sync is flagged");
+        } else {
+            assert_eq!(counter.load(Ordering::Relaxed), 1);
+        }
     }
 }

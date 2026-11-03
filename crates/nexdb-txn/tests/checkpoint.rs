@@ -34,6 +34,28 @@ fn reference() -> EngineConfig {
         ..Default::default()
     }
 }
+
+/// The interleaving scenario's storage: the reference, or LSM tables with memtables small
+/// enough that the interleaved checkpoint flushes them (agent code review of 13b item 7).
+/// The scenario's commits run on the checkpointing thread inside its file operations (some
+/// under the manifest or `flush` mutex), so they must never stall and help: `max_frozen` and
+/// `l0_stop` are out of reach (frozen memtables wait for the checkpoint's flushes).
+fn storage_config(storage: RowStorage) -> EngineConfig {
+    match storage {
+        RowStorage::Reference => reference(),
+        RowStorage::Lsm => EngineConfig {
+            row_storage: RowStorage::Lsm,
+            lsm: nexdb_txn::LsmConfig {
+                memtable_bytes: Some(1 << 10),
+                l0_trigger: 2,
+                l0_stop: 1_000,
+                max_frozen: 1_000,
+                ..nexdb_txn::LsmConfig::standard()
+            },
+            ..Default::default()
+        },
+    }
+}
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
@@ -455,8 +477,8 @@ struct Log {
 }
 
 /// Commits a single-row update (`key = commits so far % KEYS`, value = its commit timestamp)
-/// unless an earlier commit failed.
-fn commit_one(engine: &EngineInner, t: TableId, log: &Mutex<Log>) {
+/// unless an earlier commit failed. Only the halt of `sim` fails a read or a commit.
+fn commit_one(engine: &EngineInner, t: TableId, log: &Mutex<Log>, sim: &SimVfs) {
     let mut log = log.lock().unwrap();
     if log.stopped {
         return;
@@ -465,8 +487,23 @@ fn commit_one(engine: &EngineInner, t: TableId, log: &Mutex<Log>) {
     let ts = engine.visible_ts().next();
     let value = ts.get() as i64;
     let mut tx = engine.begin();
-    let (rid, _) = tx.get_by_pk(t, &Value::Int64(key)).unwrap().unwrap();
-    tx.update(t, rid, row(key, value)).unwrap();
+    // An LSM run read or write check after the halt fails with `Io`.
+    let rid = match tx.get_by_pk(t, &Value::Int64(key)) {
+        Ok(found) => found.unwrap().0,
+        Err(Error::Io { .. }) if sim.halted() => {
+            log.stopped = true;
+            return;
+        }
+        Err(e) => panic!("read: {e:?}"),
+    };
+    match tx.update(t, rid, row(key, value)) {
+        Ok(()) => {}
+        Err(Error::Io { .. }) if sim.halted() => {
+            log.stopped = true;
+            return;
+        }
+        Err(e) => panic!("update: {e:?}"),
+    }
     match tx.commit() {
         Ok(Some(done)) => {
             assert_eq!(done, ts);
@@ -476,7 +513,9 @@ fn commit_one(engine: &EngineInner, t: TableId, log: &Mutex<Log>) {
             log.in_flight = Some((ts, key, value));
             log.stopped = true;
         }
-        Err(Error::Poisoned | Error::Io { .. }) => log.stopped = true,
+        Err(Error::Poisoned | Error::Io { .. }) if sim.halted() => log.stopped = true,
+        // An LSM write stall whose help flushes failed after the halt.
+        Err(Error::WriteStalled { .. }) if sim.halted() => log.stopped = true,
         other => panic!("commit: {other:?}"),
     }
 }
@@ -486,7 +525,10 @@ fn commit_one(engine: &EngineInner, t: TableId, log: &Mutex<Log>) {
 /// chunk read and every file operation (so rollovers land inside its cleanup), then three more
 /// commits. Returns the file system, the contents and timestamp before the interleaved phase,
 /// the log, and how many file operations the phase made.
-fn interleaving(halt: Option<u64>) -> (SimVfs, BTreeMap<i64, i64>, Timestamp, Log, u64) {
+fn interleaving(
+    halt: Option<u64>,
+    storage: RowStorage,
+) -> (SimVfs, BTreeMap<i64, i64>, Timestamp, Log, u64) {
     let sim = SimVfs::new(5);
     let shared = Arc::new(Shared::default());
     let vfs = Arc::new(HookVfs {
@@ -500,9 +542,12 @@ fn interleaving(halt: Option<u64>) -> (SimVfs, BTreeMap<i64, i64>, Timestamp, Lo
             phase_probe: None,
             ..DurableConfig::default()
         },
-        ..reference()
+        ..storage_config(storage)
     };
     let engine = Arc::new(Engine::create(vfs, config).unwrap());
+    // LSM content equality reads each table at its entry's replay point.
+    let mut validator = (storage == RowStorage::Lsm)
+        .then(|| ShadowValidator::attach_with_history(&engine).unwrap());
     let (t, _) = engine.create_table(table("kv")).unwrap();
     // Code review of item 5a: a second table, written by a first checkpoint and clean during
     // the interleaved one (carried forward at every crash point).
@@ -538,11 +583,11 @@ fn interleaving(halt: Option<u64>) -> (SimVfs, BTreeMap<i64, i64>, Timestamp, Lo
     let at_before = ShadowValidator::attach(&engine).unwrap().state().clone();
 
     let log = Arc::new(Mutex::new(Log::default()));
-    let (weak, l) = (Arc::downgrade(&engine), log.clone());
+    let (weak, l, s) = (Arc::downgrade(&engine), log.clone(), sim.clone());
     let weak: Weak<Engine> = weak;
     *shared.hook.lock().unwrap() = Some(Arc::new(move || {
         if let Some(engine) = weak.upgrade() {
-            commit_one(&engine, t, &l);
+            commit_one(&engine, t, &l, &s);
             // GC does no I/O; only the checkpoint's pin keeps the versions it reads. (Recovery
             // cannot tell: a row the checkpoint lost is re-put by the replayed update; the
             // content comparisons above and in the crash loop can.)
@@ -564,17 +609,27 @@ fn interleaving(halt: Option<u64>) -> (SimVfs, BTreeMap<i64, i64>, Timestamp, Lo
         // newer than the header, which a GC past the pin would expose), and decoding the
         // manifest's files gives exactly the state at its `visible_ts`.
         checkpointed.unwrap();
-        assert_eq!(
-            checkpoint_state(&sim, before),
-            at_before,
-            "content equality"
-        );
+        match validator.as_mut() {
+            None => assert_eq!(
+                checkpoint_state(&sim, before),
+                at_before,
+                "content equality"
+            ),
+            Some(v) => {
+                v.drain();
+                assert_eq!(lsm_durable_tables_equal(&sim, v), 3, "content equality");
+                let s = engine.lsm_stats();
+                eprintln!("{} flushes in the scenario", s.flushes);
+                assert!(s.flushes >= 2, "the checkpoints flushed memtables: {s:?}");
+            }
+        }
     }
     shared.armed.store(false, Ordering::Release);
     engine.set_checkpoint_hook(None);
     for _ in 0..3 {
-        commit_one(&engine, t, &log);
+        commit_one(&engine, t, &log, &sim);
     }
+    drop(validator);
     let ops = sim.ops() - ops0;
     *shared.hook.lock().unwrap() = None;
     drop(engine);
@@ -595,7 +650,41 @@ fn interleaving(halt: Option<u64>) -> (SimVfs, BTreeMap<i64, i64>, Timestamp, Lo
 /// segment.
 #[test]
 fn crash_at_every_operation_of_a_checkpoint_wal_interleaving() {
-    let (_, _, _, log, total) = interleaving(None);
+    crash_at_every_operation_of_the_interleaving(RowStorage::Reference);
+}
+
+/// The same with LSM tables (agent code review of 13b item 7): the interleaved checkpoint also
+/// flushes frozen memtables (commits between the flush's file operations, and stalls whose
+/// help flushes); the durable content is checked per table at its entry's replay point.
+#[test]
+fn crash_at_every_operation_of_a_checkpoint_wal_interleaving_with_lsm() {
+    crash_at_every_operation_of_the_interleaving(RowStorage::Lsm);
+}
+
+/// The LSM tables of the newest durable manifest, each read from its runs alone at its
+/// `replay_from`, equal the validator's state there. Returns how many were compared.
+fn lsm_durable_tables_equal(sim: &SimVfs, validator: &ShadowValidator) -> usize {
+    let shared: Arc<dyn Vfs> = Arc::new(sim.crash(0));
+    let (m, _, tables) = nexdb_txn::testing::manifest_contents(&shared).unwrap();
+    let mut compared = 0;
+    for (t, (at, rows)) in &tables {
+        let Some(expected) = validator.state_at(*at) else {
+            continue; // below the validator's history
+        };
+        assert_eq!(
+            rows,
+            &expected.get(t).cloned().unwrap_or_default(),
+            "manifest {}: table {t} at {at}",
+            m.n
+        );
+        compared += 1;
+    }
+    compared
+}
+
+fn crash_at_every_operation_of_the_interleaving(storage: RowStorage) {
+    let lsm = storage == RowStorage::Lsm;
+    let (_, _, _, log, total) = interleaving(None, storage);
     eprintln!(
         "{total} file operations, {} commits interleaved",
         log.acknowledged.len()
@@ -605,9 +694,9 @@ fn crash_at_every_operation_of_a_checkpoint_wal_interleaving() {
         "{} commits",
         log.acknowledged.len()
     );
-    let (mut torn_newer, mut kept_orphans) = (0, 0);
+    let (mut torn_newer, mut kept_orphans, mut repersist_compared) = (0, 0, 0);
     for halt in 0..=total {
-        let (sim, mut model, before, log, _) = interleaving(Some(halt));
+        let (sim, mut model, before, log, _) = interleaving(Some(halt), storage);
         let mut acknowledged = before;
         for (ts, k, v) in &log.acknowledged {
             assert_eq!(*ts, acknowledged.next());
@@ -626,7 +715,7 @@ fn crash_at_every_operation_of_a_checkpoint_wal_interleaving() {
             .filter(|n| parse_manifest_name(n).is_some_and(|x| x > chosen))
             .cloned()
             .collect();
-        let engine = Engine::open(Arc::new(crashed.clone()), reference())
+        let engine = Engine::open(Arc::new(crashed.clone()), storage_config(storage))
             .unwrap_or_else(|e| panic!("halt {halt}: recovery failed: {e:?}"));
         let report = engine.recovery_report().clone();
         if !newer.is_empty() {
@@ -638,7 +727,12 @@ fn crash_at_every_operation_of_a_checkpoint_wal_interleaving() {
             assert!(newer.iter().all(|n| names.contains(n)), "halt {halt}: kept");
             kept_orphans += usize::from(!report.orphans_kept.is_empty());
         }
-        if report.checkpointed {
+        if report.checkpointed && lsm {
+            // The re-persist's LSM entries hold the recovered state at their replay points
+            // (those at the recovered timestamp; older ones replay the WAL).
+            let v = ShadowValidator::attach_with_history(&engine).unwrap();
+            repersist_compared += lsm_durable_tables_equal(&crashed, &v);
+        } else if report.checkpointed {
             // The re-persist's component files hold exactly the recovered state.
             let shared: Arc<dyn Vfs> = Arc::new(crashed.clone());
             assert_eq!(
@@ -703,7 +797,7 @@ fn crash_at_every_operation_of_a_checkpoint_wal_interleaving() {
         tx.insert(TableId::new(2), row(1_000, 0)).unwrap();
         tx.commit().unwrap();
         drop(engine);
-        let engine = Engine::open(Arc::new(crashed.clone()), reference()).unwrap();
+        let engine = Engine::open(Arc::new(crashed.clone()), storage_config(storage)).unwrap();
         let r = engine.recovery_report();
         assert!(
             r.checkpointed && r.orphans_kept.is_empty(),
@@ -739,7 +833,10 @@ fn crash_at_every_operation_of_a_checkpoint_wal_interleaving() {
             );
         }
     }
-    eprintln!("{torn_newer} crash points with a newer manifest, {kept_orphans} with kept orphans");
+    eprintln!(
+        "{torn_newer} crash points with a newer manifest, {kept_orphans} with kept orphans, \
+         {repersist_compared} LSM re-persist entries compared"
+    );
     assert!(
         torn_newer > 0 && kept_orphans > 0,
         "the torn-newer case ran"

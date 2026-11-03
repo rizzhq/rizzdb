@@ -1299,7 +1299,24 @@ impl EngineInner {
         tasks.entry(StorageTask::Checkpoint).or_insert_with(|| {
             let weak = self.weak.clone();
             executor.spawn(Box::new(move || {
-                weak.upgrade().map_or(Step::Done, |e| e.checkpoint_step())
+                weak.upgrade().map_or(Step::Done, |e| {
+                    // A panicking checkpoint step ends the task: it is marked dead, and the
+                    // storage tasks run the checkpoints it would have (agent code review of
+                    // item 7).
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        e.checkpoint_step()
+                    })) {
+                        Ok(step) => step,
+                        Err(panic) => {
+                            e.lsm_env
+                                .counters
+                                .checkpoint_task_dead
+                                .store(true, std::sync::atomic::Ordering::Release);
+                            e.lsm_env.progress.bump();
+                            std::panic::resume_unwind(panic)
+                        }
+                    }
+                })
             }))
         });
         let weak = self.weak.clone();
@@ -2075,6 +2092,30 @@ impl EngineInner {
             .checkpoint_run
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.checkpoint_holding_run()
+    }
+
+    /// A stalled helper's checkpoint (ADR 0014 amendment 12): runs only if the checkpoint-run
+    /// mutex is free and `still_needed` holds under it; `None` when skipped. A held mutex
+    /// means a checkpoint is running (it, or the next one, names the runs; the helper waits on
+    /// storage progress instead), possibly on this very thread (a checkpoint hook's commit),
+    /// so the helper never waits for it (agent code review of item 7).
+    pub(crate) fn try_checkpoint(&self, still_needed: impl FnOnce() -> bool) -> Option<Result<()>> {
+        let run = match self.checkpoint_run.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        // Ranked once held: a thread holding the mutex already never gets here.
+        let rank = locks::ranked(locks::rank::CHECKPOINT_RUN);
+        let result = still_needed().then(|| self.checkpoint_holding_run());
+        drop(run);
+        drop(rank);
+        result
+    }
+
+    /// [`Self::checkpoint`] with the checkpoint-run mutex held.
+    fn checkpoint_holding_run(&self) -> Result<()> {
         let capture = self.capture_checkpoint()?;
         {
             let (manifest, _rank) = lock_manifest(&self.manifest);

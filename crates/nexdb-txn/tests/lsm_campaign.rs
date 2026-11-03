@@ -521,6 +521,11 @@ fn a_corrupt_run_block_fails_reads_compactions_and_builds() {
     assert!(e.lsm_freeze(t).unwrap());
     assert!(e.lsm_flush(t).unwrap());
     let newest = lsm_entry(&e, t).rows.levels[0][0].clone();
+    // A key whose newest (only) version is in a later, uncorrupted run.
+    insert(&e, t, 100..101, "c");
+    assert!(e.lsm_freeze(t).unwrap());
+    assert!(e.lsm_flush(t).unwrap());
+    assert_eq!(lsm_entry(&e, t).rows.levels[0][1], newest);
     drop(e);
     let name = nexdb_log::files::file_name(newest.file.id, nexdb_log::files::FileKind::Run);
     let mut bytes = vfs.open(&name).unwrap().read_all().unwrap();
@@ -538,6 +543,11 @@ fn a_corrupt_run_block_fails_reads_compactions_and_builds() {
         "{read:?}"
     );
     assert!(!e.poisoned());
+    let fresh = e
+        .begin_read_only()
+        .get_by_pk(t, &Value::Int64(100))
+        .unwrap();
+    assert!(fresh.is_some(), "a key in another run reads");
     assert!(matches!(
         e.begin_read_only().scan(t),
         Err(Error::StorageCorrupted { .. })
