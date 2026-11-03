@@ -3,7 +3,9 @@
 
 pub mod checkpoint;
 pub mod codec;
+pub mod components;
 pub mod files;
+pub mod history;
 pub mod manifest;
 pub mod meta;
 pub mod probe;
@@ -15,6 +17,7 @@ pub mod vfs;
 pub mod wal;
 
 pub use checkpoint::{CheckpointSource, Checkpointer, StateSource};
+pub use history::CatalogHistory;
 pub use meta::{DurableMeta, TableMeta};
 pub use probe::{Phase, PhaseProbe};
 pub use record::{CatalogChange, CatalogRecord, CommitRecord, MutationOp, Record, RowMutation};
