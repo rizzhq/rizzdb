@@ -312,6 +312,11 @@ pub struct Checkpointer {
     /// The first id this checkpointer handed out: new files of an install must lie in
     /// `[first_id, allocated)`, and the orphan scan never touches them.
     first_id: u64,
+    /// The `next_file_id` of the manifest this checkpointer started from (the one recovery
+    /// chose): the orphan scan never deletes a file at or above it, even after a lease
+    /// extension raised `current.next_file_id` (such a file is reported and left by this
+    /// process, code review of item 4).
+    chosen_next_file_id: u64,
     lease: Lease,
     retired: RetireQueue,
     kept_manifests: BTreeSet<String>,
@@ -360,6 +365,7 @@ impl Checkpointer {
         Self {
             vfs,
             durable: false,
+            chosen_next_file_id: current.next_file_id.0,
             current,
             allocated: first_id,
             first_id,
@@ -433,6 +439,12 @@ impl Checkpointer {
     /// The id the next [`Checkpointer::allocate`] hands out.
     pub fn next_id(&self) -> FileId {
         FileId(self.allocated)
+    }
+
+    /// Whether the current manifest is known to be durable (this process wrote and synced it:
+    /// bootstrap or an install).
+    pub fn is_durable(&self) -> bool {
+        self.durable
     }
 
     /// Whether deletions are suspended (a failed deletion, or a failed install whose manifest
@@ -764,7 +776,12 @@ impl Checkpointer {
     /// The listing's I/O error.
     pub fn orphans(&self) -> Result<Vec<String>> {
         let referenced: BTreeSet<FileId> = self.current.files().map(|(_, f)| f.id).collect();
-        let below = self.current.next_file_id.0.min(self.first_id);
+        let below = self
+            .current
+            .next_file_id
+            .0
+            .min(self.first_id)
+            .min(self.chosen_next_file_id);
         Ok(self
             .vfs
             .list()?
@@ -810,8 +827,9 @@ impl Checkpointer {
     /// file and one full-state file for **every** table of `header` (no carry-forward), syncs
     /// the directory, and installs a manifest of full-state components at `header.visible_ts`
     /// with a `rebuild-required` derived entry per projection and index. Then retires the files
-    /// the previous manifest referenced. Returns `false` without doing anything if the current
-    /// manifest (not an upgrade's synthesized one) is already at `header.visible_ts`. The caller runs
+    /// the previous manifest referenced. Returns `false` without doing anything if every
+    /// component of the current manifest (not an upgrade's synthesized one) is already at
+    /// `header.visible_ts`. The caller runs
     /// [`Checkpointer::cleanup`] afterwards.
     ///
     /// # Errors
@@ -826,9 +844,13 @@ impl Checkpointer {
         files: &mut dyn FullStateFiles,
     ) -> Result<bool> {
         let ts = header.visible_ts;
-        // A no-op at the current manifest's timestamp, unless it is an upgrade's synthesized
-        // manifest (no files yet: the re-persist must write them).
-        if self.lease == Lease::Durable && self.current.checkpoint_ts == ts {
+        // A no-op only if every component is at `ts` (a lagging table's records above its
+        // `replay_from` are in the WAL alone, code review of item 4), unless it is an
+        // upgrade's synthesized manifest (no files yet: the re-persist must write them).
+        if self.lease == Lease::Durable
+            && self.current.checkpoint_ts == ts
+            && self.current.min_replay_from() == ts
+        {
             return Ok(false);
         }
         mark(self.probe.as_ref(), Phase::CheckpointWrite);

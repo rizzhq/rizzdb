@@ -881,7 +881,8 @@ fn upgrade_mode_writes_no_manifest_and_deletes_nothing_before_the_repersist() {
     let synthesized = ManifestV2 {
         n: 2,
         checkpoint_ts: ts(4),
-        next_file_id: FileId(1 + FILE_ID_LEASE),
+        // As `plan` synthesizes it: raised above every id-named file on disk.
+        next_file_id: FileId(3_001),
         system: SystemEntry {
             replay_from: ts(4),
             file: None,

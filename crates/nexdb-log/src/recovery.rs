@@ -813,9 +813,14 @@ fn unused_k(names: &BTreeSet<String>, name: impl Fn(u64) -> Vec<String>) -> u64 
 ///    reported to the checkpointer's probe as `RecoveryCleanup`; otherwise the orphans are
 ///    reported as kept.
 ///
+/// A truncated recovery must leave the checkpointer's current manifest durable with every
+/// component at `visible_ts` (`min_replay_from ≥ visible_ts`): only then is no record of the
+/// quarantined segments still needed (code review of item 4).
+///
 /// # Errors
 ///
-/// `Unsupported` for a truncated recovery that installed no manifest; I/O errors of the side
+/// `Unsupported` for a truncated recovery whose current manifest is not durable at the
+/// recovered state; I/O errors of the side
 /// file, the renames and the fresh segment (cleanup errors are ignored: cleanup repeats later).
 pub fn finish(
     vfs: &Arc<dyn Vfs>,
@@ -843,12 +848,18 @@ pub fn finish(
         .iter()
         .map(|p| (p.name.clone(), p.truncation.first_lost, p.k))
         .collect();
+    // Every component at `visible_ts` in a manifest this process made durable: the WAL up to
+    // `visible_ts` is no longer needed (code review of item 4: a lease extension re-installs
+    // the chosen manifest, whose lagging components still need their segments).
+    let covered = checkpointer.is_durable()
+        && checkpointer.current().min_replay_from() >= replayed.visible_ts;
     if let Some(t) = &replayed.truncated {
-        if !wrote_manifest {
+        if !covered {
             // The quarantine drops records below `first_lost` too (they share its segment):
             // the state at `first_lost - 1` must be durable first (re-persist is mandatory).
             return Err(Error::Unsupported {
-                message: "a truncated recovery must install a manifest before the quarantine"
+                message: "a truncated recovery must install a manifest at the recovered state \
+                          before the quarantine"
                     .to_owned(),
             });
         }
