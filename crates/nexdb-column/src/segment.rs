@@ -166,8 +166,13 @@ impl Segment {
     }
 
     /// A streaming builder: rows must arrive in strictly ascending `RowId` order (partition 0),
-    /// in any chunking. Memory is the final segment plus one block of typed values plus a
-    /// `Text` column's interning map (its distinct values, which the dictionary holds anyway).
+    /// in any chunking. Memory is the final segment plus one block of typed values plus, per
+    /// `Text` column, a transient term linear in its distinct values: the interning map
+    /// (`HashMap<Arc<str>, u32>`, 25 bytes per bucket at a load factor of at most 7/8; while
+    /// it grows the old and the new table coexist) and at [`SegmentBuilder::finish`] 16 bytes
+    /// per value of insertion order beside the map, then 24 bytes per value (insertion order,
+    /// sort permutation, remap) once the map is freed. The strings themselves are shared with
+    /// the dictionary.
     ///
     /// # Panics
     ///
@@ -190,6 +195,60 @@ impl Segment {
             scratch: Vec::with_capacity(block_rows),
             null_json: Json::parse("null").expect("valid JSON"),
         }
+    }
+
+    /// An upper bound on a [`SegmentBuilder`]'s transient heap (its peak minus the finished
+    /// segment's heap) for `rows` rows over `types` with `distinct[c]` distinct values in each
+    /// `Text` column `c` (entries of other columns are ignored), from the slot sizes of the
+    /// structures (review of Phase 14 item 1, M1 and M2; checked by `nexdb-memory
+    /// build-transient`). The terms:
+    ///
+    /// - **open block:** `block_rows` × (8 bytes of row sequence + 8 of packing scratch + 8 of
+    ///   a block's codes repacked at `finish` + per column twice its typed slot and validity
+    ///   byte, since sealing swaps in a fresh vector before the old one is freed);
+    /// - **block vector:** twice the blocks' slots (a doubling resize holds the old and the
+    ///   new buffer; `finish` shrinks it);
+    /// - **per `Text` column with `d` distinct values:** the interning map's table at its final
+    ///   bucket count `B` (an `(Arc<str>, u32)` slot and a control byte per bucket, one control
+    ///   group), plus the larger of the previous table (alive while the last resize moves the
+    ///   entries) and the 16 bytes per value of insertion order that `finish` drains the map
+    ///   into; after the map is freed `finish` holds 24 bytes per value (order, permutation,
+    ///   remap), which is less. The strings are shared with the dictionary, not transient.
+    pub fn builder_transient_bound(
+        types: &[DataType],
+        block_rows: usize,
+        rows: usize,
+        distinct: &[usize],
+    ) -> usize {
+        let slot = |t: &DataType| match t {
+            DataType::Int64 | DataType::Float64 => 8,
+            DataType::Text => std::mem::size_of::<u32>(),
+            DataType::Bool => 1,
+            DataType::Json => std::mem::size_of::<Json>(),
+        };
+        let open = block_rows * (24 + types.iter().map(|t| 2 * (slot(t) + 1)).sum::<usize>());
+        let blocks = 2 * rows.div_ceil(block_rows) * std::mem::size_of::<Block>();
+        let intern = |d: usize| {
+            if d == 0 {
+                return 0;
+            }
+            // hashbrown: the capacity of `b` buckets is `b − 1` below 8, else 7/8 of `b`.
+            let capacity = |b: usize| if b < 8 { b - 1 } else { b / 8 * 7 };
+            let mut b = 4;
+            while capacity(b) < d {
+                b *= 2;
+            }
+            let table = |b: usize| b * (std::mem::size_of::<(Arc<str>, u32)>() + 1) + 16;
+            let previous = if b > 4 { table(b / 2) } else { 0 };
+            table(b) + previous.max(16 * d)
+        };
+        let text: usize = types
+            .iter()
+            .zip(distinct)
+            .filter(|(t, _)| **t == DataType::Text)
+            .map(|(_, d)| intern(*d))
+            .sum();
+        open + blocks + text
     }
 
     /// The snapshot the segment was built at.
@@ -526,7 +585,7 @@ impl Segment {
 enum Pending {
     Int64(Vec<i64>),
     /// Insertion-order codes (remapped to dictionary codes at [`SegmentBuilder::finish`]).
-    Text(Vec<u64>),
+    Text(Vec<u32>),
     Float64(Vec<F64>),
     Bool(Vec<bool>),
     Json(Vec<Json>),
@@ -584,8 +643,9 @@ pub struct SegmentBuilder {
     pending_rows: Vec<u64>,
     /// Per column, the block being filled.
     pending: Vec<PendingColumn>,
-    /// Per column, string → insertion code (`Text` columns only).
-    interned: Vec<HashMap<Arc<str>, u64>>,
+    /// Per column, string → insertion code (`Text` columns only). The key is the `Arc` the
+    /// dictionary and the zone maps keep.
+    interned: Vec<HashMap<Arc<str>, u32>>,
     /// Packing scratch (one block).
     scratch: Vec<u64>,
     null_json: Json,
@@ -629,18 +689,22 @@ impl SegmentBuilder {
         self.last = Some(id);
         self.pending_rows.push(id.sequence);
         for ((col, interned), v) in self.pending.iter_mut().zip(&mut self.interned).zip(values) {
+            // A Text zone value is the interned key, so it shares the dictionary's string.
+            let mut key: Option<&Arc<str>> = None;
             match (&mut col.values, v) {
                 (Pending::Int64(p), Value::Int64(x)) => p.push(*x),
                 (Pending::Text(p), Value::Text(s)) => {
-                    let next = interned.len() as u64;
-                    let code = match interned.get(&**s) {
-                        Some(c) => *c,
+                    let (k, code) = match interned.get_key_value(&**s) {
+                        Some((k, c)) => (k, *c),
                         None => {
-                            interned.insert(s.clone(), next);
-                            next
+                            let c =
+                                u32::try_from(interned.len()).expect("dictionary codes fit in u32");
+                            interned.insert(s.clone(), c);
+                            (s, c)
                         }
                     };
                     p.push(code);
+                    key = Some(k);
                 }
                 (Pending::Float64(p), Value::Float64(x)) => p.push(*x),
                 (Pending::Bool(p), Value::Bool(x)) => p.push(*x),
@@ -654,11 +718,12 @@ impl SegmentBuilder {
             let valid = *v != Value::Null;
             col.validity.push(valid);
             if valid {
+                let zone = || key.map_or_else(|| v.clone(), |k| Value::Text(k.clone()));
                 if col.min.as_ref().is_none_or(|m| v < m) {
-                    col.min = Some(v.clone());
+                    col.min = Some(zone());
                 }
                 if col.max.as_ref().is_none_or(|m| v > m) {
-                    col.max = Some(v.clone());
+                    col.max = Some(zone());
                 }
             } else {
                 col.nulls += 1;
@@ -702,7 +767,9 @@ impl SegmentBuilder {
                     BlockData::Int64(base, Packed::pack(&self.scratch))
                 }
                 Pending::Text(p) => {
-                    let packed = Packed::pack(p);
+                    self.scratch.clear();
+                    self.scratch.extend(p.iter().map(|c| u64::from(*c)));
+                    let packed = Packed::pack(&self.scratch);
                     p.clear();
                     BlockData::Text(packed)
                 }
@@ -745,17 +812,28 @@ impl SegmentBuilder {
                 dicts.push(None);
                 continue;
             }
-            let mut strings: Vec<(Arc<str>, u64)> =
-                std::mem::take(&mut self.interned[c]).into_iter().collect();
-            strings.sort_unstable();
-            assert!(
-                u32::try_from(strings.len()).is_ok(),
-                "dictionary codes fit in u32"
-            );
-            let mut remap = vec![0u64; strings.len()];
-            for (code, (_, inserted)) in strings.iter().enumerate() {
-                remap[usize::try_from(*inserted).expect("codes fit in usize")] = code as u64;
+            // The map drains into insertion order (16 bytes per value) and is freed before
+            // the permutation, the remap and the dictionary are allocated.
+            let map = std::mem::take(&mut self.interned[c]);
+            let mut order: Vec<Option<Arc<str>>> = vec![None; map.len()];
+            for (s, code) in map {
+                order[code as usize] = Some(s);
             }
+            // In place (same layout): no second copy.
+            let order: Vec<Arc<str>> = order
+                .into_iter()
+                .map(|s| s.expect("insertion codes are dense"))
+                .collect();
+            let n = u32::try_from(order.len()).expect("dictionary codes fit in u32");
+            let mut perm: Vec<u32> = (0..n).collect();
+            perm.sort_unstable_by(|a, b| order[*a as usize].cmp(&order[*b as usize]));
+            let mut remap = vec![0u32; perm.len()];
+            for (code, inserted) in (0..n).zip(&perm) {
+                remap[*inserted as usize] = code;
+            }
+            let dict: Arc<[Arc<str>]> = perm.iter().map(|i| order[*i as usize].clone()).collect();
+            drop(perm);
+            drop(order);
             for block in &mut self.blocks {
                 let col = &mut block.columns[c];
                 let BlockData::Text(packed) = &col.data else {
@@ -764,14 +842,13 @@ impl SegmentBuilder {
                 self.scratch.clear();
                 self.scratch.extend((0..packed.len).map(|j| {
                     if col.validity[j] {
-                        remap[usize::try_from(packed.get(j)).expect("codes fit in usize")]
+                        u64::from(remap[usize::try_from(packed.get(j)).expect("codes fit")])
                     } else {
                         0
                     }
                 }));
                 col.data = BlockData::Text(Packed::pack(&self.scratch));
             }
-            let dict: Arc<[Arc<str>]> = strings.into_iter().map(|(s, _)| s).collect();
             dicts.push(Some(dict));
         }
         self.blocks.shrink_to_fit();
@@ -1120,6 +1197,24 @@ mod tests {
             prop_assert_eq!(seg.types(), &TYPES[..]);
             prop_assert_eq!(seg.block_rows(), block);
             check_segment(&seg, &rows, block, &froms)?;
+            // Text zone values share the dictionary's strings (review L1: `heap_bytes` counts
+            // them as 0), even when equal strings arrive in distinct allocations.
+            for (c, t) in TYPES.iter().enumerate() {
+                let Some(dict) = seg.dictionary(c) else {
+                    prop_assert_ne!(*t, DataType::Text);
+                    continue;
+                };
+                for b in 0..seg.block_count() {
+                    let z = seg.zone(b, c);
+                    for v in [&z.min, &z.max].into_iter().flatten() {
+                        let Value::Text(s) = v else {
+                            return Err(TestCaseError::fail("a Text zone holds Text"));
+                        };
+                        let k = dict.binary_search(s).expect("zone value in the dictionary");
+                        prop_assert!(Arc::ptr_eq(&dict[k], s), "zone value shares its string");
+                    }
+                }
+            }
             // `Segment::build` sorts its input and streams it through the builder.
             let mut shuffled = rows.clone();
             if !shuffled.is_empty() {
