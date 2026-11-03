@@ -1,0 +1,481 @@
+//! Point reads and merging iterators over a tree's sources (Phase 13b spec, "Read paths").
+//!
+//! A tree's sources, newest first: the memtables (active, then frozen newest first; a
+//! [`Mem`] each), then the runs of its [`Levels`] (level 0 newest first, then one sorted level
+//! after another). By the source order invariant, the newest entry of a key at or below `T` is
+//! in the first source that has any entry of that key at or below `T`, so a point read stops
+//! there ([`point_read`]) and a merge over all sources in entry order (key ascending, `ts`
+//! descending) meets, per key, the deciding entry first ([`MergeCursor::next_key`]). Point reads
+//! and scans therefore return the same version of every key at one snapshot (Invariant 1).
+//!
+//! Values are [`RunValue`]s whatever the source: a row-tree memtable entry becomes a `Row`
+//! built from its column values, a key-tree entry its owner sequence.
+
+use std::cmp::Ordering;
+use std::ops::Bound;
+use std::sync::Arc;
+
+use nexdb_column::{DeltaCursor, DeltaRoot};
+use nexdb_core::{Result, Row, Timestamp};
+
+use crate::bloom::key_hash;
+use crate::key::{entry_cmp, row_key, row_sequence};
+use crate::keylog::{KeyLogCursor, KeyLogRoot};
+use crate::run::{EntryRef, RunCursor, RunHandle, RunValue, Seek, Tree};
+use crate::version::{LEVELS, Levels};
+
+/// The largest timestamp (a seek to the first entry of a key).
+const NEWEST: Timestamp = Timestamp::new(u64::MAX);
+
+/// A published memtable root of one tree (a read source).
+#[derive(Clone, Copy, Debug)]
+pub enum Mem<'a> {
+    /// The row tree's delta log (keys: [`row_key`]s).
+    Rows(&'a DeltaRoot),
+    /// The key tree's key log.
+    Keys(&'a KeyLogRoot),
+}
+
+/// The row-tree key bound of `from` as a delta-log cursor's `after`.
+///
+/// # Panics
+///
+/// Panics if a bound key is not 8 bytes (row keys are [`row_key`]s).
+fn after_of(from: Bound<&[u8]>) -> Option<u64> {
+    let seq = |k: &[u8]| row_sequence(k).expect("row-tree keys are 8 bytes");
+    match from {
+        Bound::Unbounded => None,
+        Bound::Included(k) => seq(k).checked_sub(1),
+        Bound::Excluded(k) => Some(seq(k)),
+    }
+}
+
+fn row_value(root: &DeltaRoot, entry: Option<u32>) -> Option<RunValue> {
+    entry.map(|e| RunValue::Row(Row::new(root.values(e))))
+}
+
+impl<'a> Mem<'a> {
+    /// The tree.
+    pub fn tree(&self) -> Tree {
+        match self {
+            Mem::Rows(_) => Tree::Rows,
+            Mem::Keys(_) => Tree::Keys,
+        }
+    }
+
+    /// The newest entry of `key` with `ts ≤ at`: `None` = no entry, `Some((t, None))` = a
+    /// tombstone, `Some((t, Some(v)))` = a put.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a row-tree key is not 8 bytes.
+    pub fn newest_at(&self, key: &[u8], at: Timestamp) -> Option<(Timestamp, Option<RunValue>)> {
+        match self {
+            Mem::Rows(root) => {
+                let seq = row_sequence(key).expect("row-tree keys are 8 bytes");
+                root.newest_at(seq, at)
+                    .map(|(t, e)| (t, row_value(root, e)))
+            }
+            Mem::Keys(root) => root
+                .newest_at(key, at)
+                .map(|(t, o)| (t, o.map(RunValue::Owner))),
+        }
+    }
+
+    /// Every entry of `key`, newest first.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a row-tree key is not 8 bytes.
+    pub fn versions(&self, key: &[u8]) -> Vec<(Timestamp, Option<RunValue>)> {
+        match self {
+            Mem::Rows(root) => {
+                let seq = row_sequence(key).expect("row-tree keys are 8 bytes");
+                root.versions_of(seq)
+                    .into_iter()
+                    .map(|(t, e)| (t, row_value(root, e)))
+                    .collect()
+            }
+            Mem::Keys(root) => root
+                .cursor(Bound::Included(key))
+                .take_while(|(k, _, _)| **k == *key)
+                .map(|(_, t, o)| (t, o.map(RunValue::Owner)))
+                .collect(),
+        }
+    }
+
+    /// A cursor over the entries of keys in `from`'s range, in entry order.
+    pub fn cursor(&self, from: Bound<&[u8]>) -> MemCursor {
+        let inner = match self {
+            Mem::Rows(root) => {
+                MemInner::Rows(Box::new(((*root).clone(), root.cursor(after_of(from)))))
+            }
+            Mem::Keys(root) => MemInner::Keys(root.cursor(from)),
+        };
+        let mut c = MemCursor {
+            inner,
+            current: None,
+        };
+        c.advance();
+        c
+    }
+
+    /// Whether the memtable holds no entry.
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Mem::Rows(root) => root.version_count() == 0,
+            Mem::Keys(root) => root.is_empty(),
+        }
+    }
+}
+
+enum MemInner {
+    /// Boxed: a delta root and its cursor are large.
+    Rows(Box<(DeltaRoot, DeltaCursor)>),
+    Keys(KeyLogCursor),
+}
+
+/// A cursor over one memtable's entries in entry order (owns clones of the root's parts).
+pub struct MemCursor {
+    inner: MemInner,
+    current: Option<(Box<[u8]>, Timestamp, Option<RunValue>)>,
+}
+
+impl std::fmt::Debug for MemCursor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MemCursor")
+            .field("current", &self.current.as_ref().map(|c| (&c.0, c.1)))
+            .finish_non_exhaustive()
+    }
+}
+
+impl MemCursor {
+    /// The current entry, `None` at the end.
+    pub fn entry(&self) -> Option<EntryRef<'_>> {
+        self.current.as_ref().map(|(key, ts, value)| EntryRef {
+            key,
+            ts: *ts,
+            value: value.as_ref(),
+        })
+    }
+
+    /// Moves to the next entry.
+    pub fn advance(&mut self) {
+        self.current = match &mut self.inner {
+            MemInner::Rows(rows) => {
+                let (root, cursor) = &mut **rows;
+                cursor
+                    .next()
+                    .map(|(seq, ts, e)| (row_key(seq).into(), ts, row_value(root, e)))
+            }
+            MemInner::Keys(cursor) => cursor
+                .next()
+                .map(|(key, ts, o)| ((*key).into(), ts, o.map(RunValue::Owner))),
+        };
+    }
+}
+
+/// A cursor over the runs of one level ≥ 1 (sorted, disjoint key ranges), one run at a time.
+#[derive(Debug)]
+pub struct LevelCursor {
+    runs: Vec<Arc<RunHandle>>,
+    /// The run the cursor is in (`runs.len()` at the end).
+    at: usize,
+    cursor: Option<RunCursor>,
+}
+
+impl LevelCursor {
+    /// A cursor over `runs` (sorted by key, disjoint) at the first entry of a key in `from`'s
+    /// range.
+    ///
+    /// # Errors
+    ///
+    /// A block's `StorageCorrupted` or `Io`.
+    pub fn new(runs: Vec<Arc<RunHandle>>, from: Bound<&[u8]>) -> Result<Self> {
+        let (at, seek) = match from {
+            Bound::Unbounded => (0, Seek::First),
+            Bound::Included(k) => (
+                runs.partition_point(|r| *r.props().max_key < *k),
+                Seek::At(k, NEWEST),
+            ),
+            Bound::Excluded(k) => (
+                runs.partition_point(|r| *r.props().max_key <= *k),
+                Seek::AfterKey(k),
+            ),
+        };
+        let mut c = Self {
+            runs,
+            at,
+            cursor: None,
+        };
+        if let Some(run) = c.runs.get(at) {
+            c.cursor = Some(RunCursor::seek(run.clone(), seek)?);
+            c.skip_ended()?;
+        }
+        Ok(c)
+    }
+
+    /// Moves past ended run cursors to the first entry of the next run.
+    fn skip_ended(&mut self) -> Result<()> {
+        while self.cursor.as_ref().is_some_and(|c| c.entry().is_none()) {
+            self.at += 1;
+            self.cursor = match self.runs.get(self.at) {
+                Some(run) => Some(RunCursor::seek(run.clone(), Seek::First)?),
+                None => None,
+            };
+        }
+        Ok(())
+    }
+
+    /// The current entry, `None` at the end.
+    pub fn entry(&self) -> Option<EntryRef<'_>> {
+        self.cursor.as_ref()?.entry()
+    }
+
+    /// Moves to the next entry.
+    ///
+    /// # Errors
+    ///
+    /// A block's `StorageCorrupted` or `Io`.
+    pub fn advance(&mut self) -> Result<()> {
+        if let Some(c) = &mut self.cursor {
+            c.advance()?;
+            self.skip_ended()?;
+        }
+        Ok(())
+    }
+}
+
+/// One source of a merge.
+#[derive(Debug)]
+enum Source {
+    Mem(MemCursor),
+    Run(RunCursor),
+    Level(LevelCursor),
+}
+
+impl Source {
+    fn entry(&self) -> Option<EntryRef<'_>> {
+        match self {
+            Source::Mem(c) => c.entry(),
+            Source::Run(c) => c.entry(),
+            Source::Level(c) => c.entry(),
+        }
+    }
+
+    fn advance(&mut self) -> Result<()> {
+        match self {
+            Source::Mem(c) => {
+                c.advance();
+                Ok(())
+            }
+            Source::Run(c) => c.advance(),
+            Source::Level(c) => c.advance(),
+        }
+    }
+}
+
+/// The deciding entry of one key at a read timestamp.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyVersion {
+    /// The key.
+    pub key: Box<[u8]>,
+    /// The newest entry of the key with `ts ≤ T`: `None` if every entry is newer than `T`,
+    /// `Some((t, None))` a tombstone, `Some((t, Some(v)))` a put.
+    pub version: Option<(Timestamp, Option<RunValue>)>,
+}
+
+impl KeyVersion {
+    /// The visible put's value, if the key is live at `T`.
+    pub fn visible(&self) -> Option<&RunValue> {
+        self.version.as_ref()?.1.as_ref()
+    }
+}
+
+/// A merge of sources (newest first) in entry order: key ascending, then `ts` descending. A
+/// linear minimum over the sources per entry (at most a few dozen: memtables, level-0 runs and
+/// six levels).
+#[derive(Debug)]
+pub struct MergeCursor {
+    /// Newest first.
+    sources: Vec<Source>,
+    /// The source holding the smallest current entry.
+    min: Option<usize>,
+    read: u64,
+}
+
+impl MergeCursor {
+    /// A merge of `mems` (newest first) and the runs of `levels`, from the first entry of a key
+    /// in `from`'s range (`scan_chunk`, `scan_key_range`).
+    ///
+    /// # Errors
+    ///
+    /// A block's `StorageCorrupted` or `Io`.
+    pub fn new(mems: &[Mem<'_>], levels: &Levels, from: Bound<&[u8]>) -> Result<Self> {
+        let mut sources: Vec<Source> = mems.iter().map(|m| Source::Mem(m.cursor(from))).collect();
+        for run in levels.level(0) {
+            sources.push(Source::Run(run_cursor(run.clone(), from)?));
+        }
+        for l in 1..LEVELS {
+            if !levels.level(l).is_empty() {
+                sources.push(Source::Level(LevelCursor::new(
+                    levels.level(l).to_vec(),
+                    from,
+                )?));
+            }
+        }
+        Ok(Self::from_sources(sources))
+    }
+
+    /// A merge of single runs (newest first, e.g. level-0 inputs) followed by sorted levels
+    /// (each a list of disjoint runs by key), from the first entry (compaction inputs).
+    ///
+    /// # Errors
+    ///
+    /// A block's `StorageCorrupted` or `Io`.
+    pub fn over_runs(runs: &[Arc<RunHandle>], levels: &[Vec<Arc<RunHandle>>]) -> Result<Self> {
+        let mut sources = Vec::with_capacity(runs.len() + levels.len());
+        for run in runs {
+            sources.push(Source::Run(RunCursor::seek(run.clone(), Seek::First)?));
+        }
+        for level in levels {
+            if !level.is_empty() {
+                sources.push(Source::Level(LevelCursor::new(
+                    level.clone(),
+                    Bound::Unbounded,
+                )?));
+            }
+        }
+        Ok(Self::from_sources(sources))
+    }
+
+    fn from_sources(sources: Vec<Source>) -> Self {
+        let mut m = Self {
+            sources,
+            min: None,
+            read: 0,
+        };
+        m.find_min();
+        m
+    }
+
+    fn find_min(&mut self) {
+        let mut min: Option<(usize, EntryRef<'_>)> = None;
+        for (s, src) in self.sources.iter().enumerate() {
+            let Some(e) = src.entry() else { continue };
+            let smaller = match &min {
+                None => true,
+                Some((_, m)) => {
+                    let order = entry_cmp((e.key, e.ts), (m.key, m.ts));
+                    // Equal (key, ts) in two sources breaks the source order invariant.
+                    debug_assert_ne!(order, Ordering::Equal, "one (key, ts) in two sources");
+                    order == Ordering::Less
+                }
+            };
+            if smaller {
+                min = Some((s, e));
+            }
+        }
+        self.min = min.map(|(s, _)| s);
+    }
+
+    /// The current entry, `None` at the end.
+    pub fn entry(&self) -> Option<EntryRef<'_>> {
+        self.sources[self.min?].entry()
+    }
+
+    /// Moves to the next entry.
+    ///
+    /// # Errors
+    ///
+    /// A block's `StorageCorrupted` or `Io`.
+    pub fn advance(&mut self) -> Result<()> {
+        if let Some(s) = self.min {
+            self.sources[s].advance()?;
+            self.read += 1;
+            self.find_min();
+        }
+        Ok(())
+    }
+
+    /// Entries passed by [`MergeCursor::advance`] so far (step accounting).
+    pub fn entries_read(&self) -> u64 {
+        self.read
+    }
+
+    /// Passes every entry of the next key and returns its deciding entry at `at`: the first
+    /// with `ts ≤ at` (by the invariant the newest across sources). `None` at the end. Work:
+    /// the key's entries.
+    ///
+    /// # Errors
+    ///
+    /// A block's `StorageCorrupted` or `Io`.
+    pub fn next_key(&mut self, at: Timestamp) -> Result<Option<KeyVersion>> {
+        let Some(e) = self.entry() else {
+            return Ok(None);
+        };
+        let key: Box<[u8]> = e.key.into();
+        let mut version = None;
+        while let Some(e) = self.entry() {
+            if *e.key != *key {
+                break;
+            }
+            if version.is_none() && e.ts <= at {
+                version = Some((e.ts, e.value.cloned()));
+            }
+            self.advance()?;
+        }
+        Ok(Some(KeyVersion { key, version }))
+    }
+}
+
+/// A run cursor at the first entry of a key in `from`'s range.
+fn run_cursor(run: Arc<RunHandle>, from: Bound<&[u8]>) -> Result<RunCursor> {
+    match from {
+        Bound::Unbounded => RunCursor::seek(run, Seek::First),
+        Bound::Included(k) => RunCursor::seek(run, Seek::At(k, NEWEST)),
+        Bound::Excluded(k) => RunCursor::seek(run, Seek::AfterKey(k)),
+    }
+}
+
+/// The point read at `at` of `key` over `mems` (newest first) and `levels`: the first source
+/// with an entry of `key` at or below `at` decides (`get`, `key_owner`). `None` = no entry,
+/// `Some((t, None))` = a tombstone (absent), `Some((t, Some(v)))` = the visible put.
+///
+/// # Errors
+///
+/// A block's `StorageCorrupted` or `Io`.
+pub fn point_read(
+    mems: &[Mem<'_>],
+    levels: &Levels,
+    key: &[u8],
+    at: Timestamp,
+) -> Result<Option<(Timestamp, Option<RunValue>)>> {
+    for m in mems {
+        debug_assert_eq!(m.tree(), levels.tree(), "sources of one tree");
+        if let Some(found) = m.newest_at(key, at) {
+            return Ok(Some(found));
+        }
+    }
+    levels.get(key, key_hash(key), at)
+}
+
+/// Every entry of `key` over `mems` (newest first) and `levels`, newest first
+/// (`retained_values`).
+///
+/// # Errors
+///
+/// A block's `StorageCorrupted` or `Io`.
+pub fn versions(
+    mems: &[Mem<'_>],
+    levels: &Levels,
+    key: &[u8],
+) -> Result<Vec<(Timestamp, Option<RunValue>)>> {
+    let mut out: Vec<_> = mems.iter().flat_map(|m| m.versions(key)).collect();
+    out.extend(levels.versions(key, key_hash(key))?);
+    debug_assert!(
+        out.windows(2).all(|w| w[0].0 > w[1].0),
+        "versions newest first across sources"
+    );
+    Ok(out)
+}

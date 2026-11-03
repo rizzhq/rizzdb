@@ -1,0 +1,1091 @@
+//! Tree level (Phase 13b test plan, "Tree level" and "GC termination"): random puts and
+//! tombstones in both trees, freezes, stepped flushes and compactions (merge, trivial move, GC
+//! rewrite, push-down) at random points with random horizons. After every install the source
+//! order invariant holds, every point read and merge scan at every `T ≥ H` equals a model of
+//! versions, the physical entries are exactly what the drop rules allow, and every finished
+//! flush and compaction wrote exactly the rule's output of its inputs. Every step reads at most
+//! 1 024 entries and writes at most one block. Without new writes, repeated picking ends.
+
+// Helpers outside #[test] functions are not covered by allow-unwrap-in-tests.
+#![allow(clippy::unwrap_used)]
+
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, VecDeque};
+use std::ops::Bound;
+use std::sync::Arc;
+
+use nexdb_column::{DeltaRoot, DeltaWriter, Segment};
+use nexdb_core::{DataType, Error, PartitionId, Row, RowId, TableId, Timestamp, Value};
+use nexdb_log::SimVfs;
+use nexdb_log::files::FileId;
+use nexdb_log::manifest::{LsmTree, RunRef};
+use nexdb_lsm::compact::{at_base, droppable};
+use nexdb_lsm::key::row_key;
+use nexdb_lsm::{
+    BlockCache, Compaction, CompactionConfig, CompactionKind, FlushJob, KeyLogRoot, KeyLogWriter,
+    LEVELS, LevelEdit, Levels, Mem, MergeCursor, Origin, Picker, RunCursor, RunHandle, RunOptions,
+    RunValue, RunWriter, Seek, StepWork, Tree, Version, point_read,
+};
+use proptest::prelude::*;
+
+const TABLE: TableId = TableId::new(3);
+/// Keys of random writes.
+const KEYS: u64 = 16;
+/// Keys of appends (`KEYS..SPACE`, increasing: runs with disjoint ranges, trivial moves) and of
+/// the checks.
+const SPACE: u64 = 64;
+const TYPES: [DataType; 2] = [DataType::Int64, DataType::Text];
+
+/// Per `(key, Reverse(ts))`, the value (`None`: tombstone).
+type Model = BTreeMap<(Vec<u8>, Reverse<u64>), Option<RunValue>>;
+
+/// An entry: key, ts, value (`None`: tombstone).
+type Entry = (Vec<u8>, u64, Option<RunValue>);
+
+fn tree_index(tree: Tree) -> usize {
+    match tree {
+        Tree::Rows => 0,
+        Tree::Keys => 1,
+    }
+}
+
+const TREES: [Tree; 2] = [Tree::Rows, Tree::Keys];
+
+fn key_of(tree: Tree, k: u64) -> Vec<u8> {
+    match tree {
+        Tree::Rows => row_key(k).to_vec(),
+        Tree::Keys => format!("key-{k:02}").into_bytes(),
+    }
+}
+
+fn row(v: u64) -> Vec<Value> {
+    vec![
+        Value::Int64(i64::try_from(v).unwrap()),
+        Value::text(&"x".repeat((v % 7) as usize)),
+    ]
+}
+
+fn mem_writers() -> (DeltaWriter, KeyLogWriter) {
+    let segment = Arc::new(Segment::build(Timestamp::ZERO, &TYPES, 4, Vec::new()));
+    (DeltaWriter::new(segment, 0, 4, 4), KeyLogWriter::new(4, 4))
+}
+
+struct Frozen {
+    rows: DeltaRoot,
+    keys: KeyLogRoot,
+    freeze_ts: Timestamp,
+}
+
+fn tiny_config() -> CompactionConfig {
+    CompactionConfig {
+        l0_trigger: 2,
+        level_base_bytes: 2_048,
+        level_ratio: 2,
+        run_target_bytes: 700,
+        block_bytes: 160,
+        bloom_bits_per_key: 10,
+    }
+}
+
+fn run_options(origin: Origin) -> RunOptions {
+    RunOptions {
+        block_bytes: 160,
+        bloom_bits_per_key: 10,
+        origin,
+    }
+}
+
+fn entries_of(run: &Arc<RunHandle>) -> Vec<Entry> {
+    let mut c = RunCursor::seek(run.clone(), Seek::First).unwrap();
+    let mut out = Vec::new();
+    while let Some(e) = c.entry() {
+        out.push((e.key.to_vec(), e.ts.get(), e.value.cloned()));
+        c.advance().unwrap();
+    }
+    out
+}
+
+/// The drop rule over entries in entry order: per key, keep every entry `> h` and the newest
+/// `≤ h`, unless `drop_tombstone(key)` and it is a tombstone; drop older ones.
+fn drop_rule(entries: Vec<Entry>, h: u64, drop_tombstone: impl Fn(&[u8]) -> bool) -> Vec<Entry> {
+    let mut out = Vec::new();
+    let mut last: Option<Vec<u8>> = None;
+    let mut kept = false;
+    for (k, t, v) in entries {
+        if last.as_deref() != Some(&k[..]) {
+            last = Some(k.clone());
+            kept = false;
+        }
+        if t > h {
+            out.push((k, t, v));
+        } else if !kept {
+            kept = true;
+            if !(v.is_none() && drop_tombstone(&k)) {
+                out.push((k, t, v));
+            }
+        }
+    }
+    out
+}
+
+fn check_step(w: StepWork) {
+    assert!(
+        w.entries_read <= 1_024,
+        "step read {} entries",
+        w.entries_read
+    );
+    assert!(
+        w.blocks_written <= 1,
+        "step wrote {} blocks",
+        w.blocks_written
+    );
+}
+
+/// A running compaction with the pick-time snapshot of its tree (the test's own base rule).
+struct Running {
+    job: Compaction,
+    at_pick: Levels,
+}
+
+struct Harness {
+    vfs: SimVfs,
+    cache: Arc<BlockCache>,
+    next_id: u64,
+    rows: DeltaWriter,
+    keys: KeyLogWriter,
+    /// Newest first.
+    frozen: VecDeque<Frozen>,
+    manifest: [LsmTree; 2],
+    version: Version,
+    pickers: [Picker; 2],
+    flush: Option<FlushJob>,
+    compactions: [Option<Running>; 2],
+    config: CompactionConfig,
+    horizon: u64,
+    now: u64,
+    fresh: u64,
+    models: [Model; 2],
+    kinds: BTreeMap<String, u64>,
+}
+
+impl Harness {
+    fn new(config: CompactionConfig) -> Self {
+        let (rows, keys) = mem_writers();
+        Self {
+            vfs: SimVfs::new(1),
+            cache: Arc::new(BlockCache::new(1 << 20)),
+            next_id: 1,
+            rows,
+            keys,
+            frozen: VecDeque::new(),
+            manifest: [LsmTree::default(), LsmTree::default()],
+            version: Version::empty(TABLE),
+            pickers: [Picker::new(), Picker::new()],
+            flush: None,
+            compactions: [None, None],
+            config,
+            horizon: 0,
+            now: 0,
+            fresh: KEYS,
+            models: [Model::new(), Model::new()],
+            kinds: BTreeMap::new(),
+        }
+    }
+
+    fn count(&mut self, what: &str) {
+        *self.kinds.entry(what.to_owned()).or_default() += 1;
+    }
+
+    fn commit(&mut self, writes: &[(u64, Option<u64>)]) {
+        self.now += 1;
+        let ts = Timestamp::new(self.now);
+        let mut seen = std::collections::BTreeSet::new();
+        for (k, v) in writes {
+            if !seen.insert(*k) {
+                continue;
+            }
+            let values = v.map(row);
+            self.rows
+                .append(RowId::new(PartitionId::ZERO, *k), ts, values.as_deref());
+            self.models[0].insert(
+                (key_of(Tree::Rows, *k), Reverse(self.now)),
+                values.map(|vs| RunValue::Row(Row::new(vs))),
+            );
+            let key: Arc<[u8]> = key_of(Tree::Keys, *k).into();
+            self.keys.append(key.clone(), ts, *v);
+            self.models[1].insert((key.to_vec(), Reverse(self.now)), v.map(RunValue::Owner));
+        }
+    }
+
+    fn freeze(&mut self) {
+        let rows = self.rows.root();
+        let keys = self.keys.root();
+        if rows.version_count() == 0 && keys.is_empty() {
+            return;
+        }
+        self.frozen.push_front(Frozen {
+            rows,
+            keys,
+            freeze_ts: Timestamp::new(self.now),
+        });
+        (self.rows, self.keys) = mem_writers();
+    }
+
+    fn allocator(&mut self) -> impl FnMut() -> nexdb_core::Result<FileId> + '_ {
+        move || {
+            let id = FileId(self.next_id);
+            self.next_id += 1;
+            Ok(id)
+        }
+    }
+
+    fn open(&self, r: &RunRef, tree: Tree) -> nexdb_core::Result<Arc<RunHandle>> {
+        Ok(Arc::new(
+            RunHandle::open(&self.vfs, r, tree, TABLE)?.with_cache(self.cache.clone()),
+        ))
+    }
+
+    /// Rebuilds the version from the manifest trees (as `installed` does), reusing handles.
+    fn rebuild(&mut self) {
+        let mut trees = Vec::new();
+        for tree in TREES {
+            let current = self.version.tree(tree).clone();
+            let levels =
+                Levels::from_tree(
+                    tree,
+                    TABLE,
+                    &self.manifest[tree_index(tree)],
+                    |r| match current.find(r.file.id) {
+                        Some(h) => Ok(h.clone()),
+                        None => self.open(r, tree),
+                    },
+                )
+                .unwrap();
+            trees.push(levels);
+        }
+        let keys = trees.pop().unwrap();
+        let rows = trees.pop().unwrap();
+        self.version = Version::new(rows, keys);
+        assert_eq!(
+            self.version.rows().verify_source_order().unwrap(),
+            Ok(()),
+            "row tree source order"
+        );
+        assert_eq!(
+            self.version.keys().verify_source_order().unwrap(),
+            Ok(()),
+            "key tree source order"
+        );
+    }
+
+    fn flush_steps(&mut self, n: usize) {
+        if self.flush.is_none() {
+            let Some(f) = self.frozen.back() else {
+                return;
+            };
+            self.flush = Some(FlushJob::new(
+                TABLE,
+                2,
+                &f.rows,
+                &f.keys,
+                f.freeze_ts,
+                Timestamp::new(self.horizon),
+                run_options(Origin::Flush),
+            ));
+        }
+        for _ in 0..n {
+            let mut job = self.flush.take().unwrap();
+            let vfs = self.vfs.clone();
+            let w = job.step(&vfs, &mut self.allocator()).unwrap();
+            check_step(w);
+            if !job.is_done() {
+                self.flush = Some(job);
+                continue;
+            }
+            let h = job.horizon().get();
+            let out = job.finish();
+            let f = self.frozen.pop_back().unwrap();
+            for (tree, run) in [(Tree::Rows, &out.rows), (Tree::Keys, &out.keys)] {
+                let mem = match tree {
+                    Tree::Rows => Mem::Rows(&f.rows),
+                    Tree::Keys => Mem::Keys(&f.keys),
+                };
+                let mut all = Vec::new();
+                let mut c = mem.cursor(Bound::Unbounded);
+                while let Some(e) = c.entry() {
+                    all.push((e.key.to_vec(), e.ts.get(), e.value.cloned()));
+                    c.advance();
+                }
+                let expected = drop_rule(all, h, |_| false);
+                match run {
+                    None => assert!(expected.is_empty(), "a tree with entries wrote no run"),
+                    Some(r) => {
+                        assert!(r.max_ts <= f.freeze_ts);
+                        let handle = self.open(r, tree).unwrap();
+                        assert_eq!(entries_of(&handle), expected, "flush output of {tree:?}");
+                        let l0 = &mut self.manifest[tree_index(tree)].levels[0];
+                        l0.insert(0, r.clone());
+                    }
+                }
+            }
+            self.count("flush");
+            self.rebuild();
+            return;
+        }
+    }
+
+    fn compact_steps(&mut self, tree: Tree, n: usize) {
+        let t = tree_index(tree);
+        if self.compactions[t].is_none() {
+            let levels = self.version.tree(tree).clone();
+            let Some(plan) =
+                self.pickers[t].pick(&levels, Timestamp::new(self.horizon), &self.config)
+            else {
+                return;
+            };
+            self.compactions[t] = Some(Running {
+                job: Compaction::new(plan, &self.config),
+                at_pick: levels,
+            });
+        }
+        for _ in 0..n {
+            let mut running = self.compactions[t].take().unwrap();
+            let vfs = self.vfs.clone();
+            let w = running.job.step(&vfs, &mut self.allocator()).unwrap();
+            check_step(w);
+            if !running.job.is_done() {
+                self.compactions[t] = Some(running);
+                continue;
+            }
+            self.install_compaction(tree, running);
+            return;
+        }
+    }
+
+    fn install_compaction(&mut self, tree: Tree, running: Running) {
+        let t = tree_index(tree);
+        let plan = running.job.plan().clone();
+        let out = running.job.finish();
+        let edit: LevelEdit = out.edit.clone();
+        self.count(&format!("{:?}", plan.kind));
+        // The rule's output of the inputs, with the test's own base check over the pick-time
+        // levels.
+        if plan.kind == CompactionKind::TrivialMove {
+            assert_eq!(edit.added, vec![plan.inputs[0].run().clone()]);
+        } else {
+            let mut inputs: Vec<_> = plan
+                .inputs
+                .iter()
+                .chain(&plan.overlaps)
+                .flat_map(entries_of)
+                .collect();
+            inputs.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+            let levels = &running.at_pick;
+            let out_level = plan.output_level;
+            let input_ids: Vec<FileId> = plan.inputs.iter().map(|r| r.id()).collect();
+            let first_input = levels
+                .level(plan.level)
+                .iter()
+                .position(|r| r.id() == input_ids[0])
+                .unwrap();
+            let base = |k: &[u8]| {
+                levels.runs().all(|(l, r)| {
+                    let older = l > out_level
+                        || (out_level == 0
+                            && l == 0
+                            && levels
+                                .level(0)
+                                .iter()
+                                .position(|x| x.id() == r.id())
+                                .unwrap()
+                                > first_input);
+                    let contains = *r.props().min_key <= *k && *k <= *r.props().max_key;
+                    !(older && contains)
+                })
+            };
+            let expected = drop_rule(inputs, plan.horizon.get(), base);
+            let mut got = Vec::new();
+            for r in &edit.added {
+                got.extend(entries_of(&self.open(r, tree).unwrap()));
+            }
+            assert_eq!(got, expected, "{:?} output", plan.kind);
+            if plan.kind == CompactionKind::Gc {
+                assert!(edit.added.len() <= 1, "a GC rewrite has one output");
+            }
+            for pair in edit.added.windows(2) {
+                assert!(
+                    pair[0].max_key < pair[1].min_key,
+                    "outputs split between keys"
+                );
+            }
+        }
+        assert!(
+            edit.is_current(&self.manifest[t]),
+            "one compaction per tree"
+        );
+        self.manifest[t] = edit.apply(&self.manifest[t]).unwrap();
+        self.rebuild();
+    }
+
+    fn raise_horizon(&mut self, by: u64) {
+        self.horizon = (self.horizon + by).min(self.now);
+    }
+
+    fn mem_roots(&self) -> (Vec<DeltaRoot>, Vec<KeyLogRoot>) {
+        let mut rows = vec![self.rows.root()];
+        let mut keys = vec![self.keys.root()];
+        for f in &self.frozen {
+            rows.push(f.rows.clone());
+            keys.push(f.keys.clone());
+        }
+        (rows, keys)
+    }
+
+    /// Point reads and scans at `T ∈ [H, now]` against the model; the physical entries against
+    /// the drop rules; the source order across memtables and runs.
+    fn check(&self) {
+        let (rows, keys) = self.mem_roots();
+        let mems_of = |tree: Tree| -> Vec<Mem<'_>> {
+            match tree {
+                Tree::Rows => rows.iter().map(Mem::Rows).collect(),
+                Tree::Keys => keys.iter().map(Mem::Keys).collect(),
+            }
+        };
+        let span = self.now - self.horizon;
+        let stride = (span / 6).max(1);
+        let mut ts: Vec<u64> = (self.horizon..=self.now).step_by(stride as usize).collect();
+        ts.push(self.now);
+        for tree in TREES {
+            let mems = mems_of(tree);
+            let levels = self.version.tree(tree);
+            let model = &self.models[tree_index(tree)];
+            let newest = |k: &[u8], at: u64| {
+                model
+                    .range((k.to_vec(), Reverse(at))..)
+                    .next()
+                    .filter(|((mk, _), _)| mk == k)
+                    .map(|((_, t), v)| (Timestamp::new(t.0), v.clone()))
+            };
+            for &at in &ts {
+                let at_ts = Timestamp::new(at);
+                for k in 0..SPACE {
+                    let key = key_of(tree, k);
+                    // A tombstone and no entry both read as absent (a tombstone at its base
+                    // level may be dropped).
+                    let got = point_read(&mems, levels, &key, at_ts)
+                        .unwrap()
+                        .filter(|(_, v)| v.is_some());
+                    let expected = newest(&key, at).filter(|(_, v)| v.is_some());
+                    assert_eq!(got, expected, "{tree:?} key {k} at {at}");
+                }
+                // A scan from the start and one from a middle key.
+                for from in [
+                    Bound::Unbounded,
+                    Bound::Excluded(key_of(tree, KEYS / 2)),
+                    Bound::Included(key_of(tree, KEYS + 3)),
+                ] {
+                    let bound = match &from {
+                        Bound::Unbounded => Bound::Unbounded,
+                        Bound::Excluded(k) => Bound::Excluded(&k[..]),
+                        Bound::Included(k) => Bound::Included(&k[..]),
+                    };
+                    let mut m = MergeCursor::new(&mems, levels, bound).unwrap();
+                    let mut got = Vec::new();
+                    while let Some(kv) = m.next_key(at_ts).unwrap() {
+                        if let Some(v) = kv.visible() {
+                            got.push((kv.key.to_vec(), v.clone()));
+                        }
+                    }
+                    let mut expected = Vec::new();
+                    for k in 0..SPACE {
+                        let key = key_of(tree, k);
+                        let before = match &from {
+                            Bound::Excluded(b) => key <= *b,
+                            Bound::Included(b) => key < *b,
+                            Bound::Unbounded => false,
+                        };
+                        if before {
+                            continue;
+                        }
+                        if let Some((_, Some(v))) = newest(&key, at) {
+                            expected.push((key, v));
+                        }
+                    }
+                    assert_eq!(got, expected, "{tree:?} scan at {at} from {from:?}");
+                }
+            }
+            self.check_physical(tree, &mems, levels, model);
+        }
+    }
+
+    fn check_physical(&self, tree: Tree, mems: &[Mem<'_>], levels: &Levels, model: &Model) {
+        // Sources newest first, each a list of entries.
+        let mut sources: Vec<Vec<Entry>> = Vec::new();
+        for m in mems {
+            let mut c = m.cursor(Bound::Unbounded);
+            let mut v = Vec::new();
+            while let Some(e) = c.entry() {
+                v.push((e.key.to_vec(), e.ts.get(), e.value.cloned()));
+                c.advance();
+            }
+            sources.push(v);
+        }
+        for r in levels.level(0) {
+            sources.push(entries_of(r));
+        }
+        for l in 1..LEVELS {
+            sources.push(levels.level(l).iter().flat_map(entries_of).collect());
+        }
+        let mut oldest_newer: BTreeMap<Vec<u8>, u64> = BTreeMap::new();
+        let mut physical = Model::new();
+        for s in &sources {
+            let mut here: BTreeMap<Vec<u8>, u64> = BTreeMap::new();
+            for (k, t, v) in s {
+                if let Some(n) = oldest_newer.get(k) {
+                    assert!(t < n, "{tree:?}: source order broken at {k:?} {t}");
+                }
+                let e = here.entry(k.clone()).or_insert(*t);
+                *e = (*e).min(*t);
+                let dup = physical.insert((k.clone(), Reverse(*t)), v.clone());
+                assert!(dup.is_none(), "{tree:?}: ({k:?}, {t}) twice");
+            }
+            for (k, t) in here {
+                let e = oldest_newer.entry(k).or_insert(t);
+                *e = (*e).min(t);
+            }
+        }
+        let h = self.horizon;
+        for (key, value) in &physical {
+            assert_eq!(
+                model.get(key),
+                Some(value),
+                "{tree:?}: entry {key:?} invented"
+            );
+        }
+        for k in 0..SPACE {
+            let key = key_of(tree, k);
+            let mut newest_le_h_seen = false;
+            for ((_, t), v) in
+                model.range((key.clone(), Reverse(u64::MAX))..(key.clone(), Reverse(0)))
+            {
+                let present = physical.contains_key(&(key.clone(), Reverse(t.0)));
+                if t.0 > h {
+                    assert!(present, "{tree:?}: {k} at {} > H dropped", t.0);
+                } else if !newest_le_h_seen {
+                    newest_le_h_seen = true;
+                    let older_present = physical
+                        .range((key.clone(), Reverse(t.0))..=(key.clone(), Reverse(0)))
+                        .next()
+                        .is_some();
+                    assert!(
+                        present || (v.is_none() && !older_present),
+                        "{tree:?}: {k} newest at {} ≤ H wrongly dropped",
+                        t.0
+                    );
+                }
+            }
+        }
+    }
+
+    /// Drives every pending flush and compaction to the end and then picks until nothing is
+    /// left (no new writes); returns the number of compactions run.
+    fn settle(&mut self) -> usize {
+        while self.flush.is_some() || !self.frozen.is_empty() {
+            self.flush_steps(1_000_000);
+        }
+        let mut picks = 0;
+        for tree in TREES {
+            let t = tree_index(tree);
+            loop {
+                if self.compactions[t].is_none() {
+                    let levels = self.version.tree(tree).clone();
+                    if self.pickers[t]
+                        .pick(&levels, Timestamp::new(self.horizon), &self.config)
+                        .is_none()
+                    {
+                        break;
+                    }
+                    picks += 1;
+                    assert!(picks < 2_000, "GC picking does not terminate");
+                }
+                self.compact_steps(tree, 1_000_000);
+            }
+        }
+        picks
+    }
+}
+
+#[derive(Clone, Debug)]
+enum Op {
+    Commit(Vec<(u64, Option<u64>)>),
+    /// Inserts of `n` fresh, increasing keys in one commit.
+    Append(u64),
+    Freeze,
+    Flush(usize),
+    Compact(bool, usize),
+    Horizon(u64),
+    Check,
+}
+
+fn ops() -> impl Strategy<Value = Vec<Op>> {
+    let write = (0..KEYS, prop::option::weighted(0.7, 0u64..1_000));
+    prop::collection::vec(
+        prop_oneof![
+            6 => prop::collection::vec(write, 1..5).prop_map(Op::Commit),
+            2 => (1u64..6).prop_map(Op::Append),
+            2 => Just(Op::Freeze),
+            3 => (1usize..6).prop_map(Op::Flush),
+            3 => (any::<bool>(), 1usize..6).prop_map(|(t, n)| Op::Compact(t, n)),
+            2 => (0u64..8).prop_map(Op::Horizon),
+            1 => Just(Op::Check),
+        ],
+        1..140,
+    )
+}
+
+fn run_ops(h: &mut Harness, ops: &[Op]) {
+    for op in ops {
+        match op {
+            Op::Commit(w) => h.commit(w),
+            Op::Append(n) => {
+                let to = (h.fresh + n).min(SPACE);
+                let w: Vec<_> = (h.fresh..to).map(|k| (k, Some(k))).collect();
+                h.fresh = to;
+                if !w.is_empty() {
+                    h.commit(&w);
+                }
+            }
+            Op::Freeze => h.freeze(),
+            Op::Flush(n) => h.flush_steps(*n),
+            Op::Compact(t, n) => h.compact_steps(if *t { Tree::Rows } else { Tree::Keys }, *n),
+            Op::Horizon(d) => h.raise_horizon(*d),
+            Op::Check => h.check(),
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 96, ..nexdb_model::seed::proptest_config() })]
+
+    /// Reads equal the model at every `T ≥ H` through random freezes, flushes, compactions
+    /// and horizons; the drop rules drop exactly what they allow.
+    #[test]
+    fn tree_reads_equal_the_model(ops in ops()) {
+        let mut h = Harness::new(tiny_config());
+        run_ops(&mut h, &ops);
+        h.check();
+    }
+
+    /// GC termination: after a random history, with no further writes, repeated picking at a
+    /// random horizon ends; no GC or push-down candidate is left; reads still equal the model.
+    #[test]
+    fn gc_picking_terminates(ops in ops(), to_now in any::<bool>(), back in 0u64..6) {
+        let mut h = Harness::new(tiny_config());
+        run_ops(&mut h, &ops);
+        h.freeze();
+        h.horizon = if to_now { h.now } else { h.now.saturating_sub(back).max(h.horizon) };
+        h.settle();
+        h.check();
+        let horizon = Timestamp::new(h.horizon);
+        for tree in TREES {
+            let levels = h.version.tree(tree);
+            for l in 0..LEVELS {
+                for (i, r) in levels.level(l).iter().enumerate() {
+                    let p = r.props();
+                    let d = droppable(levels, l, i, horizon);
+                    prop_assert!(d == 0 || d * 4 < p.entries, "GC candidate left: {:?}", p);
+                    let heavy = p.tombstones > 0 && p.tombstones * 4 >= p.entries
+                        && p.max_ts <= horizon;
+                    // A tombstone-heavy old run would be GC'd at its base level or pushed down.
+                    prop_assert!(!heavy, "tombstone-heavy run left at L{l}: {:?}", p);
+                    if l + 1 == LEVELS {
+                        prop_assert!(at_base(levels, l, i));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A run of `entries` (in entry order) written straight into `tree`'s level `level`.
+fn put_run(h: &mut Harness, tree: Tree, level: usize, entries: &[Entry]) {
+    let id = FileId(h.next_id);
+    h.next_id += 1;
+    let mut w =
+        RunWriter::new(&h.vfs, id, tree, TABLE, 2, run_options(Origin::Compaction)).unwrap();
+    for (k, t, v) in entries {
+        let enc = v.as_ref().map(|v| match v {
+            RunValue::Row(r) => nexdb_lsm::run::encode_row_value(r),
+            RunValue::Owner(o) => o.to_le_bytes().to_vec(),
+        });
+        w.push(k, Timestamp::new(*t), enc.as_deref()).unwrap();
+        h.models[tree_index(tree)].insert((k.clone(), Reverse(*t)), v.clone());
+        h.now = h.now.max(*t);
+    }
+    let r = w.finish().unwrap();
+    let levels = &mut h.manifest[tree_index(tree)].levels;
+    if levels.len() <= level {
+        levels.resize_with(level + 1, Vec::new);
+    }
+    if level == 0 {
+        // Callers put older runs first; level 0 is newest first.
+        levels[0].insert(0, r);
+    } else {
+        levels[level].push(r);
+        levels[level].sort_by(|a, b| a.min_key.cmp(&b.min_key));
+    }
+    h.rebuild();
+}
+
+fn k(n: u64) -> Vec<u8> {
+    key_of(Tree::Keys, n)
+}
+
+fn owner(n: u64) -> Option<RunValue> {
+    Some(RunValue::Owner(n))
+}
+
+#[test]
+fn a_sole_l0_run_without_garbage_moves_trivially() {
+    let config = CompactionConfig {
+        l0_trigger: 1,
+        ..tiny_config()
+    };
+    let mut h = Harness::new(config);
+    put_run(
+        &mut h,
+        Tree::Keys,
+        0,
+        &[(k(1), 1, owner(1)), (k(2), 2, owner(2))],
+    );
+    let id = h.version.keys().level(0)[0].id();
+    let plan = Picker::new()
+        .pick(h.version.keys(), Timestamp::ZERO, &config)
+        .unwrap();
+    assert_eq!(plan.kind, CompactionKind::TrivialMove);
+    h.compact_steps(Tree::Keys, 1);
+    assert!(h.version.keys().level(0).is_empty());
+    assert_eq!(
+        h.version.keys().level(1)[0].id(),
+        id,
+        "the same file, moved"
+    );
+    assert_eq!(h.next_id, 2, "no file written");
+    h.check();
+}
+
+#[test]
+fn a_run_with_tombstones_or_overlap_is_merged_not_moved() {
+    let config = CompactionConfig {
+        l0_trigger: 1,
+        ..tiny_config()
+    };
+    let mut h = Harness::new(config);
+    put_run(
+        &mut h,
+        Tree::Keys,
+        0,
+        &[(k(1), 1, None), (k(2), 2, owner(2))],
+    );
+    let plan = Picker::new()
+        .pick(h.version.keys(), Timestamp::ZERO, &config)
+        .unwrap();
+    assert_eq!(
+        plan.kind,
+        CompactionKind::Merge,
+        "tombstones forbid a trivial move"
+    );
+    let mut h = Harness::new(config);
+    put_run(
+        &mut h,
+        Tree::Keys,
+        1,
+        &[(k(2), 1, owner(1)), (k(3), 2, owner(2))],
+    );
+    put_run(
+        &mut h,
+        Tree::Keys,
+        0,
+        &[(k(1), 3, owner(1)), (k(2), 4, owner(2))],
+    );
+    let plan = Picker::new()
+        .pick(h.version.keys(), Timestamp::ZERO, &config)
+        .unwrap();
+    assert_eq!(
+        plan.kind,
+        CompactionKind::Merge,
+        "overlap forbids a trivial move"
+    );
+    assert_eq!(plan.overlaps.len(), 1);
+}
+
+#[test]
+fn tombstones_drop_at_the_base_level_and_are_pushed_down_above_it() {
+    let config = CompactionConfig {
+        level_base_bytes: 1 << 30,
+        ..tiny_config()
+    };
+    // L1 tombstones over an L2 run holding the keys: not at the base level → pushed down;
+    // the merge into L2 is the base level, so tombstones and the shadowed puts all go.
+    let mut h = Harness::new(config);
+    put_run(
+        &mut h,
+        Tree::Keys,
+        2,
+        &[(k(1), 1, owner(1)), (k(2), 2, owner(2))],
+    );
+    put_run(&mut h, Tree::Keys, 1, &[(k(1), 3, None), (k(2), 4, None)]);
+    h.horizon = 4;
+    let plan = Picker::new()
+        .pick(h.version.keys(), Timestamp::new(4), &config)
+        .unwrap();
+    assert_eq!(plan.kind, CompactionKind::PushDown);
+    assert_eq!(plan.output_level, 2);
+    h.compact_steps(Tree::Keys, 100);
+    assert_eq!(
+        h.version.keys().run_count(),
+        0,
+        "everything dropped at the base level"
+    );
+    h.check();
+    // Not old enough (`max_ts > H`): no push-down (it could drop nothing newer than H).
+    let mut h = Harness::new(config);
+    put_run(&mut h, Tree::Keys, 2, &[(k(1), 1, owner(1))]);
+    put_run(&mut h, Tree::Keys, 1, &[(k(1), 3, None), (k(2), 4, None)]);
+    assert!(
+        Picker::new()
+            .pick(h.version.keys(), Timestamp::new(3), &config)
+            .is_none()
+    );
+    // At the base level: a GC rewrite in place drops them.
+    let mut h = Harness::new(config);
+    put_run(&mut h, Tree::Keys, 3, &[(k(5), 1, owner(1))]);
+    put_run(
+        &mut h,
+        Tree::Keys,
+        1,
+        &[(k(1), 3, None), (k(2), 4, None), (k(3), 5, owner(3))],
+    );
+    h.horizon = 5;
+    let plan = Picker::new()
+        .pick(h.version.keys(), Timestamp::new(5), &config)
+        .unwrap();
+    assert_eq!(plan.kind, CompactionKind::Gc);
+    assert_eq!(plan.output_level, 1);
+    h.compact_steps(Tree::Keys, 100);
+    let l1 = h.version.keys().level(1);
+    assert_eq!(l1.len(), 1);
+    assert_eq!(l1[0].props().tombstones, 0);
+    assert_eq!(l1[0].props().entries, 1);
+    h.check();
+}
+
+#[test]
+fn a_level_zero_gc_rewrite_keeps_tombstones_over_older_level_zero_runs() {
+    let config = CompactionConfig {
+        l0_trigger: 100,
+        ..tiny_config()
+    };
+    let mut h = Harness::new(config);
+    // Older L0 run, then a newer one with shadowed garbage and a tombstone over the older run.
+    put_run(&mut h, Tree::Keys, 0, &[(k(1), 1, owner(1))]);
+    put_run(
+        &mut h,
+        Tree::Keys,
+        0,
+        &[(k(1), 4, None), (k(2), 3, owner(3)), (k(2), 2, owner(2))],
+    );
+    h.horizon = 4;
+    let plan = Picker::new()
+        .pick(h.version.keys(), Timestamp::new(4), &config)
+        .unwrap();
+    assert_eq!(plan.kind, CompactionKind::Gc);
+    assert_eq!(plan.level, 0);
+    h.compact_steps(Tree::Keys, 100);
+    let l0 = h.version.keys().level(0);
+    assert_eq!(l0.len(), 2);
+    assert_eq!(
+        l0[0].props().tombstones,
+        1,
+        "the tombstone hides the older run"
+    );
+    assert_eq!(l0[0].props().entries, 2);
+    h.check();
+}
+
+#[test]
+fn steps_are_bounded_by_entries_read_over_garbage() {
+    // 3 000 versions of one key: a flush at H = now writes one entry, in steps of ≤ 1 024
+    // entries read.
+    let mut h = Harness::new(tiny_config());
+    for v in 0..3_000 {
+        h.commit(&[(1, Some(v))]);
+    }
+    h.freeze();
+    h.horizon = h.now;
+    let mut steps = 0;
+    while !h.frozen.is_empty() {
+        h.flush_steps(1);
+        steps += 1;
+    }
+    assert!(
+        steps >= 6,
+        "two trees of 3 000 entries read in {steps} steps"
+    );
+    assert_eq!(h.version.keys().level(0)[0].props().entries, 1);
+    // A compaction over garbage: two L0 runs of 1 500 versions each, merged at H = now.
+    let mut h = Harness::new(tiny_config());
+    for half in 0..2u64 {
+        let entries: Vec<_> = (0..1_500u64)
+            .rev()
+            .map(|i| (k(1), half * 1_500 + i + 1, owner(i)))
+            .collect();
+        put_run(&mut h, Tree::Keys, 0, &entries);
+    }
+    h.horizon = h.now;
+    let plan = Picker::new()
+        .pick(h.version.keys(), Timestamp::new(h.now), &h.config)
+        .unwrap();
+    let mut job = Compaction::new(plan, &h.config);
+    let vfs = h.vfs.clone();
+    let mut steps = 0;
+    while !job.is_done() {
+        let w = job.step(&vfs, &mut h.allocator()).unwrap();
+        check_step(w);
+        steps += 1;
+    }
+    assert!(steps >= 3, "3 000 entries read in {steps} steps");
+    let out = job.finish();
+    assert_eq!(out.stats.entries_read, 3_000);
+    assert_eq!(out.stats.entries_written, 1);
+}
+
+#[test]
+fn merge_outputs_split_at_the_target_between_keys() {
+    let config = CompactionConfig {
+        l0_trigger: 1,
+        run_target_bytes: 300,
+        ..tiny_config()
+    };
+    let mut h = Harness::new(config);
+    let mut entries = Vec::new();
+    for key in 0..KEYS {
+        for t in (1..=5).rev() {
+            entries.push((k(key), key * 10 + t, owner(t)));
+        }
+    }
+    put_run(&mut h, Tree::Keys, 0, &entries);
+    h.compact_steps(Tree::Keys, 10_000);
+    let l1 = h.version.keys().level(1);
+    assert!(l1.len() > 2, "{} outputs", l1.len());
+    for w in l1.windows(2) {
+        assert!(w[0].props().max_key < w[1].props().min_key);
+    }
+    h.check();
+}
+
+#[test]
+fn shapes_and_stale_edits_are_rejected() {
+    let mut h = Harness::new(tiny_config());
+    put_run(
+        &mut h,
+        Tree::Keys,
+        1,
+        &[(k(1), 1, owner(1)), (k(3), 2, owner(3))],
+    );
+    put_run(&mut h, Tree::Keys, 2, &[(k(2), 3, owner(2))]);
+    let a = h.version.keys().level(1)[0].clone();
+    let b = h.version.keys().level(2)[0].clone();
+    // Overlapping runs in one level ≥ 1.
+    let err = Levels::new(Tree::Keys, TABLE, vec![vec![], vec![a.clone(), b.clone()]]).unwrap_err();
+    assert!(matches!(err, Error::StorageCorrupted { .. }), "{err:?}");
+    // Level 0 out of timestamp order (the older run first).
+    let err = Levels::new(Tree::Keys, TABLE, vec![vec![a.clone(), b.clone()]]).unwrap_err();
+    assert!(matches!(err, Error::StorageCorrupted { .. }), "{err:?}");
+    // A run of another tree.
+    let err = Levels::new(Tree::Rows, TABLE, vec![vec![a.clone()]]).unwrap_err();
+    assert!(matches!(err, Error::StorageCorrupted { .. }), "{err:?}");
+    // A stale edit.
+    let edit = LevelEdit {
+        removed: vec![(1, FileId(999))],
+        level: 2,
+        added: vec![],
+    };
+    assert!(!edit.is_current(&h.manifest[1]));
+    assert!(edit.apply(&h.manifest[1]).is_err());
+}
+
+#[test]
+fn scores_pick_the_highest_level_and_round_robin() {
+    let config = CompactionConfig {
+        l0_trigger: 10,
+        level_base_bytes: 1,
+        level_ratio: 1_000_000,
+        ..tiny_config()
+    };
+    let mut h = Harness::new(config);
+    put_run(&mut h, Tree::Keys, 1, &[(k(1), 1, owner(1))]);
+    put_run(&mut h, Tree::Keys, 1, &[(k(5), 2, owner(5))]);
+    let mut picker = Picker::new();
+    let first = picker
+        .pick(h.version.keys(), Timestamp::ZERO, &config)
+        .unwrap();
+    let second = picker
+        .pick(h.version.keys(), Timestamp::ZERO, &config)
+        .unwrap();
+    let third = picker
+        .pick(h.version.keys(), Timestamp::ZERO, &config)
+        .unwrap();
+    assert_eq!(first.level, 1);
+    assert_ne!(first.inputs[0].id(), second.inputs[0].id(), "round robin");
+    assert_eq!(first.inputs[0].id(), third.inputs[0].id(), "wraps");
+    assert_eq!(first.kind, CompactionKind::TrivialMove);
+}
+
+#[test]
+fn every_kind_occurs_in_random_histories() {
+    // Deterministic coverage of the proptest's operations: merges, trivial moves, GC
+    // rewrites and push-downs all happen.
+    use rand::{Rng, SeedableRng};
+    let seed = nexdb_model::seed::env_seed().unwrap_or(0x13b4);
+    eprintln!("seed={seed} reproduce: NEXDB_SEED={seed} cargo nextest run every_kind_occurs");
+    let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed);
+    let mut total: BTreeMap<String, u64> = BTreeMap::new();
+    for _ in 0..30 {
+        let mut h = Harness::new(tiny_config());
+        let mut ops = Vec::new();
+        for _ in 0..150 {
+            let op = match rng.random_range(0..11) {
+                10 => Op::Append(rng.random_range(1..6)),
+                0..=4 => Op::Commit(
+                    (0..rng.random_range(1..4))
+                        .map(|_| {
+                            let v = rng.random_range(0..1_000);
+                            (rng.random_range(0..KEYS), rng.random_bool(0.6).then_some(v))
+                        })
+                        .collect(),
+                ),
+                5 => Op::Freeze,
+                6 => Op::Flush(rng.random_range(1..6)),
+                7 | 8 => Op::Compact(rng.random_bool(0.5), rng.random_range(1..6)),
+                _ => Op::Horizon(rng.random_range(0..8)),
+            };
+            ops.push(op);
+        }
+        run_ops(&mut h, &ops);
+        h.freeze();
+        h.horizon = h.now;
+        h.settle();
+        h.check();
+        for (kind, n) in h.kinds {
+            *total.entry(kind).or_default() += n;
+        }
+    }
+    eprintln!("{total:?}");
+    for kind in ["flush", "Merge", "TrivialMove", "Gc", "PushDown"] {
+        assert!(
+            total.get(kind).copied().unwrap_or(0) > 0,
+            "{kind} never ran: {total:?}"
+        );
+    }
+}
