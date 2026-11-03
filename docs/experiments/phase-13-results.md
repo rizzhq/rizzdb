@@ -22,61 +22,72 @@ encoding, rollover if any, the append), `wal_sync`, `record` (recent-change tabl
 `publication`; the WAL reports its last sync duration, so the append/sync split costs no extra
 clock read. Per 1-second window the engine keeps the longest hold with its phases, each phase's
 maximum and each kind's maximum (`Engine::take_anatomy_window`). `SimVfs::measure_holds` times
-every hold of the simulated file system's single mutex and keeps the longest (operation, file,
-length). The latency run takes both every second and records its storage and WAL segment size.
+every hold of the simulated file system's single mutex from its acquisition and keeps the
+longest (operation, file, length), and since the review fix H1 also the longest wait for it
+(the waiting operation). The latency run takes both every second and records its storage and WAL segment size.
+A "window" is one such sample: the harness thread that takes it also runs the 10-s
+checkpoints, so a window that straddles a checkpoint lasts up to that checkpoint longer than
+1 s (reference checkpoints 72–117 ms; review finding L5); window counts below are per sample.
 
 **Overhead.** With lock statistics off the guard carries no anatomy (no clock read; one
-branch per mark). With them on a commit reads the clock about 8 more times (23 ns per read on
-this machine, measured: 0.2 µs per commit) plus a few relaxed atomic maxima. Saturated runs
+branch per mark). With them on a commit reads the clock about 8 more times (19–20 ns per
+`Instant::now()` on this machine, measured for the review with a scratch loop of 10 M reads, five
+rounds, release; about 0.16 µs per commit) plus a few relaxed atomic maxima. Saturated runs
 (`latency --commit-rate 1000000 --seconds 10`, LSM tables, 1 M rows), four alternating pairs
 each, base `aec5a86` against `2798e1d`: lock statistics off 18 819 (18 091–19 862) against
 18 973 (18 335–19 660) commits/s; on 19 048 (18 644–19 674) against 19 390 (19 281–19 558).
 No difference outside the run-to-run noise (±5 %).
 
-**Runs** (binary of `2798e1d`): `nexdb-experiment latency --seconds 60 --storage reference
-[--segment-size 1048576] [--representations 0]`, the Phase 10/11 configuration (`SimVfs`, 1 M
-rows, two writers paced at 1 000 commits/s, checkpoint and projection compaction every 10 s, GC
-every 100 ms), the reference authority as in Phase 11; standard mode with 4 MiB segments (the
-bench's size) and with 1 MiB segments three times each, interleaved, and the control mode once
-at each size. 14:54–15:03 UTC.
+**Runs.** Re-measured after the agent code review of items 2a, 2b and 8 (finding H1):
+`SimVfs::measure_holds` had taken a hold's start time before acquiring the mutex, so an
+operation that waited for the mutex recorded its wait as its own hold, and the first draft of
+this section attributed the checkpoint's hold to the WAL append that waited for it. The
+corrected measurement (commit `a483104`) starts a hold at the acquisition and records the
+longest wait apart, with the waiting operation; the anatomy line prints both. The runs below
+use the code of `2798e1d` (before item 2b) and of `07587dd` (item 2b) with `a483104`'s
+measurement change cherry-picked in scratch worktrees (no other change), release builds, run
+one at a time, 2026-11-03 20:52–21:05 UTC, load average 2.5–3.6 before each run (the runs'
+own threads; a read-only review agent was idle):
+`nexdb-experiment latency --seconds 60 --storage reference [--segment-size 1048576]`, the
+Phase 10/11 configuration (`SimVfs`, 1 M rows, two writers paced at 1 000 commits/s,
+checkpoint and projection compaction every 10 s, GC every 100 ms), standard mode, 4 MiB
+segments (the bench's size) and 1 MiB segments, three runs each, interleaved. (The first
+draft's runs at 14:54–15:16 UTC also had one control-mode run per size; with the corrected
+measurement they were not repeated: the control runs showed the same pattern and are not
+needed for the attribution.)
 
-| Run | `Commit` hold max | Windows with a hold ≥ 1 ms | … whose largest part is `wal_append` | … with a `SimVfs` hold ≥ half of it | Single-row `commit()` p50 / p99 / p99.9 |
-| --- | --- | --- | --- | --- | --- |
-| standard, 4 MiB ×3 | 16.3 / 12.9 / 12.8 ms | 6 / 6 / 6 | 5 / 5 / 5 | 6 / 5 / 5 | 24–27 µs / 627–653 µs / 817–886 µs |
-| standard, 1 MiB ×3 | 12.3 / 12.1 / 11.1 ms | 7 / 6 / 8 | 6 / 5 / 5 | 5 / 5 / 5 | 27–29 µs / 551–665 µs / 820–872 µs |
-| control, 4 MiB | 18.0 ms | 9 | 6 | 6 | 9.1 µs / 509 µs / 752 µs |
-| control, 1 MiB | 10.9 ms | 7 | 5 | 5 | 9.4 µs / 480 µs / 670 µs |
+| Run | `Commit` hold max | Windows with a hold ≥ 1 ms | … whose largest part is `wal_append` | … with a `SimVfs` hold ≥ half of it (wait excluded): all / not on the WAL | … whose WAL append **waited** ≥ half of it | Longest `.tbl` `sync` hold | Longest WAL `append` hold (its own) | Single-row `commit()` p50 / p99 / p99.9 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| before 2b, 4 MiB ×3 | 18.8 / 11.9 / 22.0 ms | 9 / 9 / 7 | 6 / 6 / 5 | 6 / 5 / 5; 5 / 5 / 5 | 5 / 5 / 5 | 17.5 / 13.1 / 22.8 ms | 4.3 / 0.33 / 0.27 ms | 29–31 µs / 627–711 µs / 0.86–1.76 ms |
+| before 2b, 1 MiB ×3 | 14.3 / 27.1 / 12.1 ms | 13 / 15 / 7 | 5 / 6 / 5 | 5 / 8 / 5; 5 / 5 / 5 | 5 / 5 / 5 | 13.0 / 28.5 / 12.7 ms | 0.20 / 2.1 / 2.0 ms | 22–33 µs / 511–754 µs / 0.86–2.57 ms |
 
-- **Every maximum is a transaction commit held in `wal_append`**, and the five longest holds of
-  every run fall in the windows `t = 10, 20, 30, 40, 50 s`: the checkpoints (every 10 s; each
-  writes a 65 MB `.tbl` full-state file). For example (first 4 MiB run): `t=10s Commit 16 259 µs
-  [validate 1, wal_append 16 213, wal_sync 3, …]`, longest `SimVfs` hold in that window: `sync`
-  of `00000000000000000003.tbl`, length 64 935 708, 16 631 µs.
-- **Mechanism.** `SimVfs` serializes every operation of every file on one mutex and keeps each
+- **Every checkpoint window (t = 10, 20, 30, 40, 50 s; 5 of 5 in all six runs) holds a commit
+  that waited for the `SimVfs` mutex in its WAL append** while the checkpoint's `sync` of its
+  65 MB `.tbl` full-state file held it for 7.5–28.5 ms. For example (first 4 MiB run):
+  `t=50s Commit 18818us [validate 1 wal_append 18322 …] | simvfs 17512us sync …11.tbl len
+  65199576 wait 18179us append wal-…48226.log`: of the commit's 18.3 ms in `wal_append`, 18.2 ms
+  were the wait. These are the maxima of five of the six runs; the sixth's (14.3 ms, 1 MiB run
+  1) is a `sync_apply` hold at t = 44 s with no `SimVfs` hold above 23 µs in its window.
+- **Mechanism.** `SimVfs` serializes every operation of every file on one mutex and kept each
   file in one `Vec<u8>` for its current and one for its durable content. The checkpoint's
-  `sync` of its 65 MB file copied every unsynced byte into the durable `Vec` (and grew it by
-  doubling) while holding that mutex: 9.5–16.6 ms in the windows where it was the longest
-  hold. The commit's WAL append waited for the mutex for that time. In the other checkpoint
-  windows the WAL append itself held the mutex for 9–18 ms at segment lengths of 0.3–3.6 MB,
-  far from a doubling boundary of its own `Vec` (e.g. `append wal-…4642.log len 1 612 049,
-  11 267 µs`); the cause inside the append is not visible to the measurement. Hypothesis: page
-  faults of the WAL buffer stalled behind the checkpoint thread's allocation, copy and release
-  of its 65–130 MB buffers (memory-map lock); it disappears with item 2b (below), which
-  removes those buffers.
+  `sync` of its 65 MB file copied every unsynced byte into the durable `Vec` while holding that
+  mutex, and the committing thread's WAL append waited for it. The WAL append's own holds stay
+  short (at most 0.2–4.3 ms per run, in other windows, never in a checkpoint window); the first
+  draft's claim that the WAL append itself held the mutex for 9–18 ms in some checkpoint
+  windows, and its hypothesis of page faults stalled behind the checkpoint's buffers, came from
+  the wait counted as a hold and are withdrawn.
 - **The hypothesis as stated is rejected**: the WAL segment's own reallocation is not the
-  cause. With 1 MiB segments (a WAL `Vec` of at most 1 MiB) the maxima stay (10.9–12.3 ms
-  against 12.8–18.0 ms) and stay in `wal_append` at the checkpoints. The control runs (no
-  representations) show the same, so the synchronous representations are not involved.
+  cause. With 1 MiB segments (a WAL `Vec` of at most 1 MiB) the maxima stay (12.1–27.1 ms
+  against 11.9–22.0 ms), in the same checkpoint windows, behind the same `.tbl` syncs.
 - **What it is instead: `SimVfs` whole-file copies of the checkpoint files under its one
-  mutex**, which the WAL append has to pass. That is `SimVfs` code, which exit criterion 8 says
-  to fix, and the fix is item 2b's paging (no whole-file copies). Item 2b therefore ran
+  mutex**, which the WAL append has to wait for. That is `SimVfs` code, which exit criterion 8
+  says to fix, and the fix is item 2b's paging (no whole-file copies). Item 2b therefore ran
   (decided by agent judgment (delegated 2026-11-02): the spec's trigger "the maxima in the
   append or sync, and a 1 MiB run removes them" is met in its first half only; the second half
   fails because the copied file is the checkpoint, not the segment, and paging removes both).
-- **Smaller parts.** Holds of about 1 ms in `validate` (once per run, in the first seconds: the
-  recent-change table pruned after the setup's GC) and `authority` up to 0.6–3.4 ms (store and
-  authority lock); none above 5 ms. Maintenance installs held the section at most 0.32–0.36 ms,
-  checkpoint captures at most 9 µs.
+- **Smaller parts.** Holds of 1–9.5 ms in `validate` in the first seconds (the recent-change
+  table pruned after the setup's GC), `sync_apply` up to 14.3 ms and `authority` up to 5.5 ms in
+  other windows; not attributed below the phase (the residual maxima of item 8, below).
 
 ## Item 2b: `SimVfs` in pages
 
@@ -88,22 +99,27 @@ operation's own data plus three pages (an 8 MiB WAL in 200-byte frames synced ea
 32 MiB file in 1 MiB blocks synced once: 0 bytes allocated by the sync beyond the page list).
 On the previous `SimVfs` the test fails at an append that allocated 12.5 MiB.
 
-**Re-run** (binary of `07587dd`; same commands; 15:10–15:16 UTC):
+**Re-run** (code of `07587dd` with the corrected hold measurement, as above; same commands,
+interleaved with the runs above):
 
-| Run | `Commit` hold max (largest part) | Windows ≥ 1 ms | … `wal_append` largest | Longest `SimVfs` hold of the run | Single-row `commit()` p50 / p99 / p99.9 |
-| --- | --- | --- | --- | --- | --- |
-| standard, 4 MiB ×3 | 7.2 (`authority`) / 2.1 (`authority`) / 1.5 ms (`authority`) | 2 / 3 / 3 | 0 / 0 / 0 | 0.48 / 0.41 / 0.43 ms (`.tbl` append, `sync_dir`) | 24–28 µs / 620–678 µs / 829–892 µs |
-| standard, 1 MiB | 1.7 ms (`authority`) | 3 | 0 | 0.43 ms (`sync_dir`) | 26 µs / 663 µs / 890 µs |
-| control, 4 MiB | 2.0 ms (`authority`) | 3 | 0 | 0.31 ms (`sync_dir`) | 10 µs / 546 µs / 697 µs |
+| Run | `Commit` hold max (largest part) | Windows with a hold ≥ 1 ms | … `wal_append` largest | … `SimVfs` hold ≥ half (wait excluded) / WAL append waited ≥ half | Longest `SimVfs` hold of the run | Longest commit hold in a checkpoint window | Single-row `commit()` p50 / p99 / p99.9 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| after 2b, 4 MiB ×3 | 1.0 (`validate`, t = 1 s) / 2.1 (`wal_append`) / 9.3 ms (`validate`, t = 1 s) | 1 / 2 / 7 | 0 / 1 / 2 | 0 / 0 / 2; 0 / 0 / 1 | 0.48 (`sync_dir`) / 0.44 (`sync_dir`) / 5.3 ms (WAL `append`, t = 28 s) | 0.86 / 2.1 / 5.6 ms | 29–34 µs / 626–793 µs / 0.83–1.44 ms |
+| after 2b, 1 MiB ×3 | 3.4 (`wal_append`) / 11.2 (`validate`, t = 45 s) / 4.7 ms (`authority`) | 3 / 5 / 3 | 1 / 2 / 0 | 0 / 1 / 0; 0 / 0 / 0 | 0.97 / 3.4 / 2.2 ms (WAL `append`) | 2.0 / 1.6 / 1.1 ms | 23–33 µs / 470–679 µs / 0.79–0.94 ms |
 
-**The Phase 11 maxima are attributed and removed:** no hold is longest in `wal_append` any
-more, the checkpoint windows are no longer the longest, and the longest `SimVfs` hold of any
-run is 0.48 ms (was 9.5–18 ms; `sync_dir` clones the directory map, `.tbl` appends copy one 1 MiB block). The remaining maxima (1.5–2.1 ms, one 7.2 ms in the last second
-of a run) are the commit's authority apply waiting for the reference authority's lock
-(`Authority` wait max 1.5–10.2 ms in the same runs: a GC prune or checkpoint chunk read holding
-it, or preemption of its holder; not attributed further, below every target and in the
-reference authority, which LSM tables do not use). Single-row commit latency is unchanged
-(p99 620–678 µs against 551–665 µs before), as expected: the maxima were too rare to move it.
+**The Phase 11 maxima are attributed and removed:** no checkpoint window holds a commit that
+waited for a `.tbl` `sync` any more (the longest `.tbl` hold is an `append` of one 1 MiB block,
+0.33–0.69 ms), and the longest commit hold of a checkpoint window is 0.86–5.6 ms (was
+7.5–28.5 ms). One commit waited for a `sync_dir` (2.1 ms hold, it clones the directory map) in
+a checkpoint window. The longest `SimVfs` hold of a run is 0.44–5.3 ms (the first draft's
+0.48 ms counted waits as holds and came from other runs; it is replaced by these figures): in
+four of the six runs a WAL append's own hold of 1–5.3 ms outside the checkpoint windows (at
+segment lengths of 0.1–2.3 MB; not attributed: preemption of the holder is the open
+hypothesis, as for the residual maxima of item 8). The remaining maxima
+(1.0–11.2 ms) sit in `validate` (the first seconds, once at t = 45 s), `authority`, `sync_apply`
+and those WAL appends; not attributed below the phase, below every target, and recorded with
+the residual maxima of item 8 (open, Phase 17). Single-row commit latency is unchanged (p99
+470–793 µs against 511–754 µs before 2b), as expected: the maxima were too rare to move it.
 
 ## Item 8: LSM measurements
 
@@ -119,16 +135,16 @@ run, oversized reopen), `82769b9` (help tail, saturated runs; their code is unch
 
 | Exit criterion | Target | Result (3 runs unless stated) | Verdict |
 | --- | --- | --- | --- |
-| 5: 4× memory, data | ≥ 256 MiB live encoded rows on `StdVfs`, budget 64 MiB | 268.7 MB loaded (1 186 000 rows), 274.6–274.8 MB after the workload | **Met** |
+| 5: 4× memory, data | ≥ 256 MiB live encoded rows on `StdVfs`, budget 64 MiB | `live_bytes` (the authority's live encoded row bytes, the spec's measure) 268.7 MB = 256.2 MiB loaded (1 186 000 rows; the target is 268.4 MB, so a 0.1 % margin), 274.6–274.9 MB after the workload; on disk after the load (review re-run): 341.9 MB of runs (both trees, all named) and 11.5 MB of WAL | **Met** |
 | 5: heap | ≤ budget + 64 MiB = 128 MiB at every 1-s sample | max 67.7–67.8 MiB in the workload, 30.7–33.1 MiB in the load, 39.3–39.4 MiB in the verification; 0 of 324–326 samples above | **Met** |
 | 5: reopen heap | same bound during the replay | peak 22.6–24.9 MiB (sampled every 10 ms; 27 MB of WAL replayed in 103–112 ms) | **Met** |
 | 5: metadata | run metadata ≤ budget / 4 = 16 MiB | max 6.40–6.51 MiB | **Met** |
-| 5: reads | every read returns the expected row | 2.84–2.88 M reads checked during the workload (107–110 M rows in ranges), then every key (1.317 M) after the reopen against the digest file; a full `RowId` scan counts the present keys exactly (1.212 M) | **Met** |
+| 5: reads | every read returns the expected row | 2.84–2.88 M reads during the workload (107–110 M rows in ranges), then every key (1.317 M) after the reopen against the digest file; a full `RowId` scan counts the present keys exactly (1.212 M). Review re-run with every read digest-checked (finding M3, below): 2.60 M reads, 98.6 M range rows, all checked | **Met** |
 | 8: lock holds | p99.9 ≤ 1 ms for every class but `Commit` | ≤ 64 µs (`Authority`), `Lsm` 2 µs | **Met** |
 | 8: commit latency | single-row `commit()` p99 ≤ 5 ms | 648–679 µs (p50 33–37 µs, p99.9 915–950 µs) | **Met** |
 | 8: `Commit` maxima | attributed, fixed if engine or `SimVfs` code | Phase 11's 15–38 ms: attributed and fixed (items 2a, 2b). LSM runs: 2.0 / 5.3 / 4.7 ms, attributed to phases (`validate`, `sync_apply`, once `wal_append`), root cause below a phase not attributed | **Met** for the Phase 11 maxima; residual open (below) |
 | 8: segment size | recorded; LSM and reference compared at equal sizes | 4 MiB in every run of both storages (the bench's size, below the 16 MiB cap) | **Met** |
-| 8: oversized reopen | reported with its replay heap peak | 128 MiB of 64 MiB segments (written with a 1 GiB budget) reopened with 64 MiB: peak 160.6 MB, above the 4× run's 128 MiB ceiling | Reported (no target) |
+| 8: oversized reopen | reported with its replay heap peak | 128 MiB of 64 MiB segments (written with a 1 GiB budget) reopened with 64 MiB: peak 160.6 MB (first run; heap before the reopen not subtracted), 154.2 MB above the base (review re-run), above the 4× run's 128 MiB ceiling | Reported (no target) |
 | 8: `section_io` | 0 | 0 in every LSM run | **Met** |
 | 9: measurements | recorded | below | Done |
 | P1 5: write amplification | L1 run: (WAL + checkpoints + manifest) / logical ≤ 10 × WAL / logical | LSM **43–45×** (101.8–105.3 against 2.34); reference 57.4× (134.3–134.8); without the harness's 10 s checkpoints (one 300-s run) 11.2× | **Missed** in item 8; **met with item 9** (6.8–7.4× debt-inclusive over 600 s, [below](#item-9-write-amplification-with-checkpoints-p1-exit-criterion-5)) |
@@ -163,7 +179,10 @@ checkpoints one hold of 43 ms had two slow phases at once (`validate` 7.7 ms, `w
 thread, not of one pipeline step. Hypotheses: preemption on the VM (other single holds of
 1–6 ms in `Store`, `Registry`, `Index` in the same runs) and the recent-change table's prune of
 the setup's entries. None reaches a target (the commit section has none; commit p99 is met);
-recorded as an open finding for Phase 17, decided by agent judgment (delegated 2026-11-02).
+recorded as an open finding for Phase 17, decided by agent judgment (delegated 2026-11-02). (The
+`SimVfs` figures of this section were measured before the review fix H1 and include the waits
+for the mutex: they bound the holds from above, and a hold of a window is not necessarily
+another thread's.)
 
 ### Write and read amplification (exit criterion 9, P1 exit criterion 5)
 
@@ -183,7 +202,8 @@ recorded as an open finding for Phase 17, decided by agent judgment (delegated 2
 | 300 s, no harness checkpoints | 5 (24.0 MB) | 4 / 4 / 0 / 4 | 233.5 MB / 8.6 MB |
 
 **Write amplification misses the P1 target** (L1 run: 43–45× the WAL-only figure against at
-most 10×; P0 58×, the reference authority today 57×). Cause, from the breakdown: 90–96 % of the
+most 10×; P0 58× (Phase 7 results: 134 with 10-s full checkpoints against 2.32 WAL-only), the
+reference authority today 57×). Cause, from the breakdown: 90–96 % of the
 run bytes are level-0 compactions, each of which rewrites the whole overlapping L1 of its tree
 (random keys overlap every L1 run; the row tree's L1 holds about its 32 MiB target):
 
@@ -215,7 +235,10 @@ loaded through commits of 1 000 rows, every tenth key deleted (absent keys insid
 key ranges), checkpointed and settled (row tree: L1 3, L2 5–6 runs; key tree: L1 4, L2 0–1);
 for each kind the engine is reopened (cold: empty cache, 128 MiB), the kind's operations run
 once, then again (warm); single-threaded, `SimVfs`. Ranges of 10 000: 2 000 operations. Ranges
-are over the table's `RowId`s or keys starting at a random present key. Three seeds; the
+are over the table's `RowId`s or keys starting at a random present key. (The `RowId` range of
+10 000 was one `scan_chunk` call of 10 000 chains when measured; since the review fix M1,
+`Txn::scan_chunk` walks at most `work_batch` = 1 024 chains per call and the harness reads ten
+chunks; not re-measured.) Three seeds; the
 spread of every p50 is within ±8 % (the table shows seed 1, ranges in brackets where they
 differ more).
 
@@ -233,8 +256,13 @@ differ more).
   (expected about 0.8 % at 10 bits per key). Absent keys cost 0.13–0.17 µs (the key tree's
   filter answers), less than the reference's 0.58 µs.
 - **Cache:** hit rate 91.8–92.1 % cold, 93.3–93.6 % warm over all kinds. Warm point reads still
-  miss 0.6 blocks per read: 20 000 random keys touch about 40 000 distinct blocks (key and row
-  tree), about 400 MB decoded, more than the 128 MiB cache.
+  miss 0.6 blocks per read: the cold pass of point reads by key loads 0.96 blocks per read from
+  the `Vfs` (about 19 000 block loads for 20 000 reads, so about that many distinct blocks of
+  the key and row trees), and the warm pass missing 0.62 per read means those decoded blocks do
+  not fit the 128 MiB cache together with the other kinds' blocks. (The first draft's "about
+  40 000 distinct blocks, about 400 MB decoded" was an estimate from two blocks per read, not a
+  measurement; review finding L3. The decoded bytes per block are not counted; a count of
+  distinct blocks and decoded bytes would need a cache counter, not added.)
 - **Read amplification:** a point read by key reads two blocks (key tree, then row tree), by
   `RowId` one; a key range reads one row-tree block per key (ADR 0014: a key-tree scan plus a
   lookup per row), so a key range of 100 costs about 92 block lookups; `RowId` ranges read
@@ -295,6 +323,25 @@ tail) and every key is verified.
 | Reopen: WAL replayed, time | 27.4 MB, 112 ms | 27.3 MB, 103 ms | 27.3 MB, 110 ms |
 | Verification: keys, present rows = full scan rows, time | 1 318 184, 1 213 456, 5.0 s | 1 317 762, 1 212 578, 5.0 s | 1 316 829, 1 212 152, 5.0 s |
 
+**Review re-run (finding M3).** The code review of items 2a, 2b and 8 found that key ranges,
+`RowId` chunks and point reads by `RowId` of an absent key were not checked against the
+digest, and that an absent key was accepted whenever the version had changed. Since `4a136c0`
+a key range reads the digest states of its 100 keys before the snapshot and after the read and
+checks every key (present rows within their version bounds, absent keys only where an absent
+state is visible: absent before or after, deleted just before the first state, or an unknown
+state between them); a `RowId` chunk is read twice (the first read names its keys, whose
+states are read before the second snapshot; strictly increasing `RowId`s, version bounds); an
+absent key read by `RowId` is checked like a point read. One run (seed 1, release `4a136c0`,
+2026-11-03 21:05–21:10 UTC, standard configuration as above): **every read checked, no
+mismatch** — 2.60 M reads (1.04 M by key, 0.52 M by `RowId`, 0.52 M key ranges, 0.52 M chunks;
+fewer than before because a chunk is now read twice), 98.6 M rows in ranges; heap max 30.7 /
+67.7 / 26.0 / 39.3 MiB (load / workload / reopen / verification), 0 of 326 samples above
+128 MiB, run metadata max 6.43 MiB, commit p50 / p99 / p99.9 / max 273 µs / 976 µs / 7.9 ms /
+123 ms, cache hit rate 79.6 %, Bloom false-positive rate 0.82 %, no stall; reopen 27.4 MB of WAL
+in 102 ms; verification 1 318 246 keys, 1 213 550 present = full scan rows, 5.0 s. On disk
+after the load: 341.9 MB of runs (all named by the `Version`) and 11.5 MB of WAL for 268.7 MB of
+`live_bytes`.
+
 Write stalls: none. **Space:** the directory holds 2.1–2.3× the bytes the current `Version`
 names: compaction inputs are retired when their last root drops but deleted only by the next
 checkpoint's cleanup (the checkpoint task runs every 64 MiB of WAL). Not a criterion; recorded
@@ -304,7 +351,11 @@ for Phase 17 (cleanup after compaction installs).
 --budget-mib 64 --wal-mib 128`): an LSM database written under a 1 GiB budget (segment cap
 64 MiB), 827 000 rows, no checkpoint after the table's creation; reopened with a 64 MiB budget
 (cap 4 MiB for new segments): 134 MB of WAL replayed in 483 ms, **replay heap peak 160.6 MB**,
-above the 128 MiB the 4× criterion allows at that budget. Recovery reads one segment at a time
+above the 128 MiB the 4× criterion allows at that budget. That figure is the live heap's peak
+without subtracting the heap before the reopen, which the 4× run's samples subtract (review
+finding L3); the report now carries both and the reopen's own peak: re-run (release `4a136c0`):
+base 1.6 kB (the written engine is dropped before the reopen), **peak above the base 154.2 MB
+(147.0 MiB)**, 134 MB replayed in 476 ms. Recovery reads one segment at a time
 (13a), so a segment written before a smaller cap applied costs its whole size during replay;
 the cap protects only databases whose segments were written under it. Reported as the spec
 asks; streaming frames out of a segment is the fix if it matters (Phase 17).
