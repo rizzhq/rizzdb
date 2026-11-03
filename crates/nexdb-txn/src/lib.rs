@@ -420,6 +420,9 @@ pub struct EngineInner {
     /// The highest conflict horizon GC published; commits prune the recent-change table up to
     /// it (ADR 0017). GC never takes the commit mutex.
     pub(crate) conflict_horizon: AtomicU64,
+    /// The version horizon GC last pruned the authorities at (`fetch_max` after the prune,
+    /// Release); representation tasks load it fresh for their own prunes (Phase 11 spec, GC).
+    pub(crate) version_horizon: AtomicU64,
     /// The catalog and every table's authority (Phase 8: a catalog lock, not held across row
     /// work).
     pub(crate) store: RwLock<Store>,
@@ -561,6 +564,7 @@ impl EngineInner {
             poisoned: AtomicBool::new(false),
             visible_ts: AtomicU64::new(visible),
             conflict_horizon: AtomicU64::new(0),
+            version_horizon: AtomicU64::new(0),
             store: RwLock::new(store),
             registry: SnapshotRegistry::with_locks(locks.clone()),
             gc: std::sync::Mutex::new(()),
@@ -1386,6 +1390,8 @@ impl EngineInner {
                 }
             }
         }
+        self.version_horizon
+            .fetch_max(horizon.get(), std::sync::atomic::Ordering::Release);
         self.prune_projections(horizon);
         self.prune_indexes(horizon);
         stats
@@ -1725,6 +1731,30 @@ mod tests {
             clock.advance(std::time::Duration::from_secs(3601));
             assert!(!waiter.join().unwrap(), "timed out");
         });
+    }
+
+    /// `gc()` publishes the version horizon it pruned the authorities at (Phase 11 spec, GC);
+    /// it never moves back.
+    #[test]
+    fn gc_publishes_the_version_horizon() {
+        let e = engine_with_table(EngineConfig::default());
+        let put = |k| {
+            let mut tx = e.begin();
+            tx.insert(TableId::ZERO, Row::new(vec![Value::Int64(k)]))
+                .unwrap();
+            tx.commit().unwrap().unwrap()
+        };
+        let load = || Timestamp::new(e.version_horizon.load(Ordering::Acquire));
+        assert_eq!(load(), Timestamp::ZERO, "nothing pruned yet");
+        let pinned = put(1);
+        let pin = e.begin_read_only();
+        put(2);
+        assert_eq!(e.gc().horizon, pinned);
+        assert_eq!(load(), pinned);
+        drop(pin);
+        let visible = put(3);
+        assert_eq!(e.gc().horizon, visible);
+        assert_eq!(load(), visible);
     }
 
     /// Waiting while another caller holds the maintenance mutex must wait for it instead of
