@@ -322,6 +322,9 @@ pub(crate) struct IndexWriter {
     /// Per dirty row, the codes it may have bits for: its value when it became dirty plus every
     /// value put since (bits of a clean row are exactly its latest value).
     dirty_values: BTreeMap<u64, BTreeSet<u32>>,
+    /// **Test only:** panics in a prune install after its first bit removal.
+    #[cfg(test)]
+    install_panic: bool,
 }
 
 /// Sets `seq`'s bit for `v` (a path copy and at most one container if it was absent).
@@ -433,6 +436,8 @@ impl IndexWriter {
             latest: LatestValues::default(),
             dirty_since: BTreeMap::new(),
             dirty_values: BTreeMap::new(),
+            #[cfg(test)]
+            install_panic: false,
         }
     }
 
@@ -569,6 +574,12 @@ impl IndexWriter {
                 }
                 bump(&stats.bits_pruned, 1);
                 done.changed = true;
+                #[cfg(test)]
+                assert!(
+                    !self.install_panic,
+                    "{}",
+                    crate::synchronous::INJECTED_PANIC
+                );
             }
             let clean = since <= interpret_at && (reclaimed || keep.settled) && !stopped;
             if clean && items > 0 && done.containers >= max_containers {
@@ -797,20 +808,46 @@ impl EngineInner {
             };
             let section = &mut *guard;
             let mut retired = section.sync.take_retired();
-            let writer = (shared.rep.epoch() == epoch)
-                .then(|| section.sync.get_mut(rep))
-                .flatten()
-                .and_then(|w| w.as_any_mut().downcast_mut::<IndexWriter>());
-            let Some(writer) = writer else {
-                section.sync.retired = retired;
-                bump(&self.index_stats.prunes_skipped, 1);
-                return; // rebuilt or disconnected meanwhile: the rebuild starts clean
+            // A panic in the install (an engine bug) disconnects the index, as a failed apply
+            // does, instead of unwinding into the commit section, which would poison the
+            // engine (ADR 0016: only an authority failure poisons).
+            let installed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let writer = (shared.rep.epoch() == epoch)
+                    .then(|| section.sync.get_mut(rep))
+                    .flatten()
+                    .and_then(|w| w.as_any_mut().downcast_mut::<IndexWriter>())?;
+                let (next, done) = writer.install_prune(
+                    horizon,
+                    rows,
+                    &keeps,
+                    cursor,
+                    max,
+                    PRUNE_INSTALL_CONTAINERS,
+                );
+                if done.changed {
+                    writer.publish(&self.locks, &mut retired);
+                }
+                Some((next, done))
+            }));
+            let (next, done) = match installed {
+                Ok(Some(installed)) => installed,
+                Ok(None) => {
+                    section.sync.retired = retired;
+                    bump(&self.index_stats.prunes_skipped, 1);
+                    return; // rebuilt or disconnected meanwhile: the rebuild starts clean
+                }
+                Err(_) => {
+                    if let Some(writer) = section.sync.get_mut(rep) {
+                        writer.disconnect(&self.locks, &mut retired);
+                    }
+                    section.sync.retired = retired;
+                    section.sync.retire(rep);
+                    self.sync_stats
+                        .disconnects
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return;
+                }
             };
-            let (next, done) =
-                writer.install_prune(horizon, rows, &keeps, cursor, max, PRUNE_INSTALL_CONTAINERS);
-            if done.changed {
-                writer.publish(&self.locks, &mut retired);
-            }
             section.sync.retired = retired;
             self.sync_stats
                 .record_prune_install(done.codes, done.containers, done.nodes);
@@ -1693,6 +1730,32 @@ mod tests {
                 .values()[1],
             Value::Int64(9)
         );
+    }
+
+    /// A panic in a prune install (after it removed a bit from its private root) disconnects
+    /// the index like a failed apply: the engine is not poisoned, the index has an empty root
+    /// and its task rebuilds it exactly.
+    #[test]
+    fn a_panic_in_a_prune_install_disconnects_the_index() {
+        crate::synchronous::testing::quiet_injected_panics();
+        let e = engine(1_024);
+        put(&e, 1, 0);
+        attach(&e);
+        put(&e, 1, 1); // dirty: bits 0 and 1
+        with_writer(&e, |w| w.install_panic = true);
+        e.gc();
+        assert!(!e.poisoned());
+        assert_eq!(e.index_lifecycle(I), Some(Lifecycle::Disconnected));
+        assert!(matches!(&*shared(&e).rep.root.load(&e.locks), Root::Empty));
+        assert_eq!(e.sync_stats.disconnects.load(StdRelaxed), 1);
+        put(&e, 2, 2); // commits keep working
+        assert_eq!(e.maintain(), crate::Step::Progress); // schedules the rebuild
+        while shared(&e).rep.lifecycle() != Lifecycle::Attached {
+            std::thread::yield_now(); // the 10 ms backoff on the system clock
+            e.maintain();
+        }
+        check_superset(&e, e.visible_ts());
+        check_writer(&e);
     }
 
     /// Phase 11 exit criterion 5 (index): a panic injected after the first path copy of an
