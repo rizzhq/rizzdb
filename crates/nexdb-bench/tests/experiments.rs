@@ -96,6 +96,7 @@ fn latency_run_records_segment_size_and_anatomy() {
     let opts = experiments::LatencyOptions {
         storage: nexdb_txn::RowStorage::Lsm,
         segment_size: Some(1 << 20),
+        checkpoint_every: Duration::from_secs(10),
     };
     let r = experiments::latency_with(
         5_000,
