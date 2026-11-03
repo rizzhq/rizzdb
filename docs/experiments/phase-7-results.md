@@ -11,18 +11,20 @@ correctness run used 1251b82, before the review added the automatic-path check (
 
 ## Verdicts
 
-| # | Hypothesis | Threshold (fixed before measuring) | Phase 7 result | Phase 7b re-run | Phase 7c re-run | Verdict (current) |
-| --- | --- | --- | --- | --- | --- | --- |
-| V1 | Column scan ≥ 5× row scan with ≤ 5 % delta | ≥ 5× at 0 %, 1 %, 5 % | 0.67×, 0.61×, 0.62× | 7.57×, 6.43×, 4.62× | 7.80×, 6.60×, 5.56× | **Confirmed** (after 7c) |
-| V2 | p99 lag ≤ 100 ms at 10 000 updated rows/s | projection and index, sustained | 8.3 ms / 1.9 ms, sustained | not re-run | 6.6 ms / 4.6 ms, sustained | **Confirmed** |
-| V3 | Index ≥ 10× column at ≤ 1 % selectivity | every category ≤ 1 % | 20.5×, 37.6×, 150.7× (lookup) | 1.4×, 2.5×, 20.1× (lookup) | 8.2×, 12.2×, 55.4× (lookup); 51×, 89×, 214× (count) | **Falsified narrowly** (lookup at 0.97 %; count confirmed) |
-| V4 | Projection + index memory ≤ 2× row store | ≤ 2.0 | 1.091 | not re-run | 1.069 | **Confirmed** |
+| # | Hypothesis | Threshold (fixed before measuring) | Phase 7 result | Phase 7b re-run | Phase 7c re-run | Phase 12 re-run | Verdict (current) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| V1 | Column scan ≥ 5× row scan with ≤ 5 % delta | ≥ 5× at 0 %, 1 %, 5 % | 0.67×, 0.61×, 0.62× | 7.57×, 6.43×, 4.62× | 7.80×, 6.60×, 5.56× | not re-run | **Confirmed** (after 7c) |
+| V2 | p99 lag ≤ 100 ms at 10 000 updated rows/s | projection and index, sustained | 8.3 ms / 1.9 ms, sustained | not re-run | 6.6 ms / 4.6 ms, sustained | not re-run | **Confirmed** |
+| V3 | Index ≥ 10× column at ≤ 1 % selectivity | every category ≤ 1 % | 20.5×, 37.6×, 150.7× (lookup) | 1.4×, 2.5×, 20.1× (lookup) | 8.2×, 12.2×, 55.4× (lookup); 51×, 89×, 214× (count) | 13.5×, 28.2×, 133.8× (lookup); 55×, 98×, 308× (count) | **Confirmed** (after Phase 12; excludes client row assembly, with `to_rows()` 7.4× at 0.97 %) |
+| V4 | Projection + index memory ≤ 2× row store | ≤ 2.0 | 1.091 | not re-run | 1.069 | not re-run | **Confirmed** |
 
 The Phase 7b re-run ([spec](../specs/phase-7b-column-execution.md), commits a719b96, c3879d8)
 changed the column path and the shared grouping; the Phase 7c re-run
 ([spec](../specs/phase-7c-columnar-delta-and-exact-index.md), commits 425f1f9, 02985a1,
 846e95f) made the delta columnar and index answers exact. Their figures are in
-[Phase 7b re-run](#phase-7b-re-run) and [Phase 7c re-run](#phase-7c-re-run). The Phase 7
+[Phase 7b re-run](#phase-7b-re-run) and [Phase 7c re-run](#phase-7c-re-run). The Phase 12
+re-run ([spec](../specs/phase-12-columnar-results.md)) made query results columnar and re-ran
+V3 only, against a same-session baseline: [Phase 12 re-run](#phase-12-re-run). The Phase 7
 sections below are kept as measured.
 
 ## Correctness (exit criteria 1–3)
@@ -292,3 +294,110 @@ harness queries the index through `index_lookup` and `facet_counts`, not `index_
 projection fetch under concurrency is covered by the stress test (≥ 50 projection fetches with
 compactions, asserted with `fetch_fallbacks == 0`), not by C2.
 
+
+## Phase 12 re-run
+
+Same machine (10 cores, aarch64, 16 KiB pages) and method as V3 (7c): `nexdb-experiment v3`
+with defaults (`--rows 1000000 --seed 1`), `release` profile, `SimVfs`, 2 warm-up and 9
+interleaved index/column pairs per figure, medians; a timed call is `execute(&view, &query)`
+including dropping its result. Phase 12 made query results columnar (ADR 0021): the executor
+moves the scan's columns into the result (or gathers them once), and rows are assembled only
+when a caller asks (`ResultSet::rows()`, `to_rows()`).
+
+**Builds** (2026-11-03, one session, nothing else running; each build in its own worktree and
+target directory):
+
+- **before** = 514d209 (Phase 11 closed; row results);
+- **after** = local branch `phase12-v3-after` (head 53aa93a, not pushed): 514d209 with only the
+  `Work-Item: phase-12/*` commits cherry-picked in order — 886f9d5, c2e250a, 834a149 (items
+  1–3), 28b03ee (their code review), a8ea3e4 (item 4's harness) as 1c4c239, 652e47c, 47f7c88,
+  6cee17a, 53aa93a. `main`'s 1b407b9 (a Phase 11 stress-test fix, test only) is left out; the
+  branch's tree differs from a8ea3e4 only in `crates/nexdb-txn/tests/stress.rs`.
+
+Three runs of each, alternating before, after, before, …; per category and figure the
+verdict uses the median of the three per-run speedups. Times below are medians of the three
+runs' medians.
+
+### V3 (Phase 12)
+
+| Category | Selectivity | Result rows | Build | Lookup: index / column | Speedup (runs → median) | Count: index / column | Speedup (runs → median) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| c0002 | 5.357 % | 53 570 | before | 5.46 / 11.35 ms | 2.2, 2.0, 2.0 → 2.0× | 0.385 / 5.16 ms | 13.4, 13.6, 14.5 → 13.6× |
+| | | | after | 2.33 / 8.52 ms | 3.7, 3.7, 3.5 → 3.7× | 0.382 / 5.11 ms | 13.3, 13.9, 13.3 → 13.3× |
+| c0013 | 0.972 % | 9 718 | before | 1.33 / 7.19 ms | 5.4, 5.6, 5.1 → 5.4× | 0.0710 / 3.95 ms | 55.7, 55.3, 54.0 → 55.3× |
+| | | | after | 0.467 / 6.33 ms | 13.1, 13.5, 14.2 → **13.5×** | 0.0705 / 3.89 ms | 55.2, 54.8, 53.3 → 54.8× |
+| c0025 | 0.504 % | 5 045 | before | 0.602 / 6.65 ms | 11.3, 11.0, 9.1 → 11.0× | 0.0399 / 3.83 ms | 98.1, 88.5, 96.0 → 96.0× |
+| | | | after | 0.215 / 6.02 ms | 29.4, 27.9, 28.2 → **28.2×** | 0.0385 / 3.76 ms | 96.2, 97.7, 97.5 → 97.5× |
+| c0116 | 0.100 % | 1 001 | before | 0.094 / 5.73 ms | 58.5, 61.2, 62.1 → 61.2× | 0.0117 / 3.68 ms | 308.6, 322.1, 314.9 → 314.9× |
+| | | | after | 0.043 / 5.62 ms | 131.7, 135.3, 133.8 → **133.8×** | 0.0118 / 3.63 ms | 313.3, 308.0, 304.7 → 308.0× |
+
+The before build is slower than 7c on the index lookup (1.33 vs 0.82 ms at 0.97 %; 5.4× vs
+8.2×): the read paths changed in Phases 8–11 (delta log, persistent index roots, read guard),
+which is why the baseline was re-measured. At 0.97 % the columnar result saves 0.87 ms on the
+index path and 0.87 ms on the column path (the same absolute amount, as expected: both paths
+built the same 9 718-row result).
+
+**Noise control** (count medians, which this phase does not change; ±10 % required): every
+category passes in the first session, so no session was repeated.
+
+| Category | Count index before / after | Diff | Count column before / after | Diff |
+| --- | --- | --- | --- | --- |
+| c0002 | 0.3853 / 0.3815 ms | −1.0 % | 5.162 / 5.113 ms | −1.0 % |
+| c0013 | 0.0710 / 0.0705 ms | −0.6 % | 3.951 / 3.893 ms | −1.5 % |
+| c0025 | 0.0399 / 0.0385 ms | −3.5 % | 3.833 / 3.760 ms | −1.9 % |
+| c0116 | 0.0117 / 0.0118 ms | +0.4 % | 3.677 / 3.630 ms | −1.3 % |
+
+**Client row assembly** (after only, reported only): `to_rows()` on one pre-built lookup
+result per path, median of 9 calls (each including dropping the rows), and the lookup speedup
+with it, `(column + to_rows_column) / (index + to_rows_index)`, per run → median.
+
+| Category | `to_rows()` index / column | Lookup with `to_rows()`: index / column | Speedup with `to_rows()` | Official speedup |
+| --- | --- | --- | --- | --- |
+| c0013 (0.972 %) | 0.442 / 0.432 ms | 0.909 / 6.76 ms | 7.39, 7.35, 7.60 → 7.4× | 13.5× |
+| c0025 (0.504 %) | 0.245 / 0.229 ms | 0.460 / 6.25 ms | 13.87, 13.63, 13.26 → 13.6× | 28.2× |
+| c0116 (0.100 %) | 0.038 / 0.038 ms | 0.081 / 5.66 ms | 64.83, 72.29, 70.48 → 70.5× | 133.8× |
+
+Building rows costs about 45 ns per row (0.44 ms for 9 718 rows of three values), close to
+P0's ~400 µs estimate for result building, and the same on both paths.
+
+**Counters and traces** (after, every run identical): index candidates 1 733 350, rechecked
+0 (dirty set empty), projection fetches 52, store fetches 0. Before: 1 664 016 / 0 / 48 / 0,
+as in 7c; the after harness runs one extra traced lookup per category on each path (4 more
+index lookups, 69 334 candidates). Lookup traces on both paths, every category and run: 3
+moved, 0 gathered columns (the zero-copy path; the 3 000-row V3 test asserts the same, B1).
+
+Reported only, the ~1 % category (c0013) after 5 % of rows were updated and pumped:
+
+| State | Build | Index / column (runs) | Speedup | Rechecked / candidates |
+| --- | --- | --- | --- | --- |
+| dirty set non-empty | before | 12.21–12.43 / 13.25–13.54 ms | 1.1× | 5 203 / 106 898 |
+| | after | 11.45–11.53 / 12.63–12.83 ms | 1.1× | 5 203 / 106 898 |
+| after GC (dirty set empty) | before | 11.83–11.97 / 14.09–14.27 ms | 1.2× | 0 / 106 898 |
+| | after | 10.69–10.71 / 12.86–13.03 ms | 1.2× | 0 / 106 898 |
+
+The dirty variant was 4.3× / 4.0× in 7c; both Phase 12 builds give 1.1–1.2×, so the drop
+comes from Phases 8–11 (the projection fetch through the Phase 11 delta log with 50 000
+updated rows), not from this phase. Not a V3 criterion; recorded for Phase 17.
+
+**Verdict: confirmed** under the Phase 7 rule (index ≥ 10× column at every category ≤ 1 %,
+for lookups and counts): lookups 13.5× at 0.97 %, 28.2× at 0.5 %, 133.8× at 0.1 %; counts
+54.8×, 97.5×, 308.0×. The official figure excludes client row assembly: per ADR 0021, rows are
+assembled only at an API boundary that needs them, and the timed call returns the columnar
+result. Including `to_rows()` on both paths, the lookup at 0.97 % is 7.4× (below 10×; 13.6×
+and 70.5× at 0.5 % and 0.1 %), because assembling 9 718 rows (0.44 ms) costs about as much
+as finding and fetching them through the index (0.47 ms). Whether V3 should be judged with or
+without client row assembly is an item for the P1 joint review.
+
+### Correctness and crash loop (Phase 12)
+
+- **Ten-minute correctness run** (`nexdb-experiment correctness --rows 1000000 --seconds 600
+  --commit-rate 2000`, `release-checked`) on a8ea3e4 (`main` with item 4's harness): 1 166 331
+  commits, 5 203 502 rows written, 24 conflicts, 19 checkpoints, 118 compaction and 9 index
+  rebuild requests, 4 592 historical reads (6 `SnapshotTooOld`). Shadow oracle: **23 282
+  observations checked, 0 divergences**; exit 0. Forced column executions 9 436 answered, 0
+  refused; forced index 6 988 answered, 60 refused (during the 9 requested rebuilds, as in
+  Phase 11); automatic path fell back 61 times; `fetch_fallbacks` 0. Peak RSS 3.0 GiB
+  (2 259 MiB at 62 s, 2 787 MiB at 541 s; the Phase 11 trend).
+- **Crash loop** (`nexdb-experiment crash --iterations 20`, `release-checked`, 20 000 rows):
+  **20/20** recoveries, 19 on the last acknowledged commit and 1 including the in-flight
+  commit, 9 921 commits, 22 checkpoints, 1 476 commits interleaved with checkpoint reads.

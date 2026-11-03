@@ -61,6 +61,15 @@ invests in the hybrid design, and today it measures the query path, not the repr
 
 ## F2: index wins are bounded by row materialization
 
+*Phase 12 update:* results are columnar (ADR 0021): the V3 lookup moves the fetched columns
+into the result instead of building a `Vec<Value>` per row, saving 0.87 ms at 0.97 % on both
+paths. Against a same-session baseline (514d209: 5.4×), lookups reach 13.5× / 28.2× / 133.8×
+at 0.97 / 0.5 / 0.1 % and counts 55–308×: **V3 confirmed**, excluding client row assembly.
+With `to_rows()` on both paths the 0.97 % lookup is 7.4× (assembling 9 718 rows costs 0.44 ms,
+about as much as the index lookup itself), a P1 joint-review item. With 5 % of rows updated
+the lookup is now 1.1–1.2× (7c: 4×), unchanged by Phase 12 (the Phase 11 delta log's
+projection fetch); see [Phase 12 re-run](phase-7-results.md#phase-12-re-run).
+
 *Phase 7c update:* resolved for clean rows: the index keeps a dirty set (rows touched since the
 last settling prune) and answers other candidates from the bitmap alone; values come from a
 covering projection; counts use cardinalities. In C2, 1.5 % of candidates were rechecked.

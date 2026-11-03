@@ -1,6 +1,6 @@
 # Phase 12 — Columnar query results; V3 re-run
 
-- **Status:** Approved (2026-11-03, agent judgment; P1 delegated by the user 2026-11-02)
+- **Status:** Implemented (2026-11-03; approved 2026-11-03, agent judgment; P1 delegated by the user 2026-11-02)
 - **Plan section:** [P1 plan](../p1-plan.md), Phase 12; P1 exit criterion 7 (the V3 part)
 - **ADRs:** 0021 (columnar query results; accepted with this spec), which amends 0009 for
   results only; relies on 0009 (batch type, `Dict`, logical `Column` equality) and 0010 (value
@@ -499,10 +499,10 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
-| 1 | Core result types: `Column::gather`, `Column::data_type`, `ResultBatch`, new `ResultSet` (private fields, `new`, `from_rows`, accessors, `rows()`/`RowView`/`Rows`, `to_rows`, logical `PartialEq`, logical `Debug`); exports. Mechanical migration so the workspace builds: `exec.rs` returns `ResultSet::from_rows` of its current rows (behavior-equal, temporary), the reference returns `from_rows`, `matches` (lockstep with the end-together check) and every caller read through `rows()`/`to_rows()`/`columns()`; the `tolerance` doc comment. Tests U1–U4 | EC 1, 3, 5; all existing tests pass | — | Reviewed | 886f9d5, review fix (this commit) |
-| 2 | Columnar execution in `exec.rs`/`kernels.rs`: `project` (move or gather), `order_rows` with `cmp_slots`, LIMIT before gather, columnar `aggregate` output; no `Vec<Value>` per output row; `Trace::moved_columns`/`gathered_columns`. Tests U5, U6; D1 and D3 pass | EC 2; D1, D3 | 1 | Reviewed | c2e250a, review fix (this commit) |
-| 3 | Reference evaluator packs output into 3-row batches (`REFERENCE_BATCH_ROWS`); test D2 | EC 4 | 1 | Reviewed | 834a149, review fix (this commit) |
-| 4 | V3 harness: per-path lookup `Trace`s and result row counts in `V3Point`, `to_rows()` medians on both paths for every category at ≤ 1 %, the B1 trace assertions; then the measurement from a separate commit: before/after worktrees (cherry-picked branch if needed), three alternating runs, count-median noise control; ten-minute correctness run (R1); "Phase 12 re-run" section and V3 verdict column in `docs/experiments/phase-7-results.md`; F2 update in `phase-7-findings.md`; ADR 0009 amendment note pointing to ADR 0021 (accepted with this spec) | EC 6, 7; B1 | 2, 3 | Pending | |
+| 1 | Core result types: `Column::gather`, `Column::data_type`, `ResultBatch`, new `ResultSet` (private fields, `new`, `from_rows`, accessors, `rows()`/`RowView`/`Rows`, `to_rows`, logical `PartialEq`, logical `Debug`); exports. Mechanical migration so the workspace builds: `exec.rs` returns `ResultSet::from_rows` of its current rows (behavior-equal, temporary), the reference returns `from_rows`, `matches` (lockstep with the end-together check) and every caller read through `rows()`/`to_rows()`/`columns()`; the `tolerance` doc comment. Tests U1–U4 | EC 1, 3, 5; all existing tests pass | — | Reviewed | 886f9d5, 28b03ee |
+| 2 | Columnar execution in `exec.rs`/`kernels.rs`: `project` (move or gather), `order_rows` with `cmp_slots`, LIMIT before gather, columnar `aggregate` output; no `Vec<Value>` per output row; `Trace::moved_columns`/`gathered_columns`. Tests U5, U6; D1 and D3 pass | EC 2; D1, D3 | 1 | Reviewed | c2e250a, 28b03ee |
+| 3 | Reference evaluator packs output into 3-row batches (`REFERENCE_BATCH_ROWS`); test D2 | EC 4 | 1 | Reviewed | 834a149, 28b03ee |
+| 4 | V3 harness: per-path lookup `Trace`s and result row counts in `V3Point`, `to_rows()` medians on both paths for every category at ≤ 1 %, the B1 trace assertions; then the measurement from a separate commit: before/after worktrees (cherry-picked branch if needed), three alternating runs, count-median noise control; ten-minute correctness run (R1); "Phase 12 re-run" section and V3 verdict column in `docs/experiments/phase-7-results.md`; F2 update in `phase-7-findings.md`; ADR 0009 amendment note pointing to ADR 0021 (accepted with this spec) | EC 6, 7; B1 | 2, 3 | Implemented | a8ea3e4 (harness); results: the `docs(experiments)` commit after it (`phase-12/4`) |
 
 **Order:** 2 and 3 are file-disjoint (`nexdb-query/src` vs `tests/model/src/query.rs`), but
 both commit to `main`; they run sequentially in one working tree, or in parallel only in
@@ -556,6 +556,19 @@ this table or these notes; the review commit does (review log, finding 1).
 - B1 also asserts the traces' `path` (forced, no fallback) and equal, non-empty result row
   counts on both paths.
 
+**Item 4, measurement** (decided by agent judgment (delegated 2026-11-02)):
+
+- `git log 514d209..main` also holds 1b407b9 (`Work-Item: phase-11/review`, a stress-test fix),
+  so "after" is the local branch `phase12-v3-after` (head 53aa93a, not pushed): 514d209 plus
+  886f9d5, c2e250a, 834a149, 28b03ee, a8ea3e4 cherry-picked in order. Both builds in
+  `release`, separate worktrees and target directories.
+- The noise control passed in the first session (count medians within −3.5 … +0.4 %), so one
+  session of six runs is recorded.
+- Official verdict **confirmed** (13.5× at 0.97 %); with `to_rows()` the 0.97 % lookup is 7.4×.
+  The spec makes only a still-falsified V3 a joint-review item; the gap between the two
+  figures is flagged for the P1 joint review anyway, since it decides what V3 means.
+- The R1 run and the crash loop ran on `main` at a8ea3e4 (the harness commit).
+
 ## Review log
 
 One row per finding from `/code-review` or human review. Every row needs a resolution before
@@ -574,11 +587,25 @@ the work item becomes `Reviewed`.
 | spec | agent review 1 | 9 Item 3 duplicated item 1's `matches` change; items 2 and 3 "in parallel" on `main` unsafe; ADR 0021 acceptance placement | Item 3 narrowed to chunking and D2; 2 and 3 sequential or in separate worktrees; ADR 0021 accepted with this spec, item 4 keeps only the ADR 0009 note (Work items) |
 | spec | agent review 1 | 10 API table missed the `tolerance` doc comment (`tests/model/src/query.rs:17`) | Added to the API table and item 1 |
 | spec | agent review 1 | 11 `Column::gather` clones `Dict` extras whole | Documented as a known O(distinct extras) cost (Types) |
-| 1–3 | agent code review | 1 (note) Spec bookkeeping: the implementation commits left items 1–3 `Pending` without commits and did not copy their agent-judgment decisions into Implementation notes; items 2–3 were implemented before item 1 was reviewed | Fixed in the review commit: statuses and commits recorded, decisions copied to Implementation notes, the batched review recorded there |
-| 2 | agent code review | 2 (low) U5 had no aggregate whose input is all NULL: NULL SUM/AVG output under ORDER BY untested (`crates/nexdb-query/src/exec.rs`, `aggregate_output_moves_or_gathers`) | Fixed in the review commit: `f` is NULL in the only `zz` row; GROUP BY cat ORDER BY `sum(f)` and `avg(f)`, asc (NULL first) and desc (NULL last) |
-| 3 | agent code review | 3 (low) `batched` zipped each row with the columns, so a too-short or too-long reference row was silently truncated or padded short (`tests/model/src/query.rs:246`) | Fixed in the review commit: asserts each row's width equals the column count |
-| 1 | agent code review | 4 (low) U3's changed cell turned a text value into NULL only, never into another string, so equality's string comparison was not tested (`crates/nexdb-core/src/query.rs:1066-1078`) | Fixed in the review commit: `Int64` and `Text` cells change `k` to `k ^ 1` (always another value); floats keep `Some → None` (−0.0 and 0.0 are equal) |
+| 1–3 | agent code review | 1 (note) Spec bookkeeping: the implementation commits left items 1–3 `Pending` without commits and did not copy their agent-judgment decisions into Implementation notes; items 2–3 were implemented before item 1 was reviewed | Fixed in 28b03ee: statuses and commits recorded, decisions copied to Implementation notes, the batched review recorded there |
+| 2 | agent code review | 2 (low) U5 had no aggregate whose input is all NULL: NULL SUM/AVG output under ORDER BY untested (`crates/nexdb-query/src/exec.rs`, `aggregate_output_moves_or_gathers`) | Fixed in 28b03ee: `f` is NULL in the only `zz` row; GROUP BY cat ORDER BY `sum(f)` and `avg(f)`, asc (NULL first) and desc (NULL last) |
+| 3 | agent code review | 3 (low) `batched` zipped each row with the columns, so a too-short or too-long reference row was silently truncated or padded short (`tests/model/src/query.rs:246`) | Fixed in 28b03ee: asserts each row's width equals the column count |
+| 1 | agent code review | 4 (low) U3's changed cell turned a text value into NULL only, never into another string, so equality's string comparison was not tested (`crates/nexdb-core/src/query.rs:1066-1078`) | Fixed in 28b03ee: `Int64` and `Text` cells change `k` to `k ^ 1` (always another value); floats keep `Some → None` (−0.0 and 0.0 are equal) |
 
 ## Retro
 
-Filled in at phase close.
+- The implementation commits of items 1–3 did not update the spec (statuses, commits,
+  agent-judgment decisions); the review had to copy them from commit messages. Implementation
+  commits should update the work-item table and Implementation notes themselves.
+- Batching the review of items 1–3 under the delegation worked (four small findings, one fix
+  commit), but it relaxes the one-item-at-a-time gate of the process; record it in the spec
+  when it is done, as here.
+- The same-session baseline paid off: the before build was 5.4× (7c: 8.2×), so comparing
+  against the 7c figures would have misattributed Phase 8–11 read-path changes to this phase.
+  Count medians as noise control were cheap and decisive (all within 3.5 %).
+- Reporting `to_rows()` beside the official figure exposed that the verdict depends on where
+  rows are assembled (13.5× vs 7.4× at 1 %); hypotheses whose cost moves across an API boundary
+  should state which side of it they measure before measuring.
+- The dirty-delta variant (reported only) fell from 4× (7c) to 1.1× in both builds; reported-only
+  variants should be compared with their previous run in the results, or such regressions go
+  unnoticed between phases.

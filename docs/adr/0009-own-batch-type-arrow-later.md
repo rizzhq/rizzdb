@@ -43,3 +43,10 @@ their own memory model, and P0 needs only a handful of operators.
   `Text` therefore has two physical forms.
 - `Column` equality is logical (same validity, equal values in valid slots), so a `Dict`
   column equals a `Text` column with the same strings.
+
+## Amendments (Phase 12 spec, 2026-11-03)
+
+- Query results are amended by [ADR 0021](0021-columnar-query-results.md): a `ResultSet` is a
+  list of result batches, typed `Column`s **without `row_ids`** (projections and aggregates
+  have no row identity). "Every batch carries `row_ids`" now applies to scan batches only;
+  `Batch` and the `Reader` trait are unchanged.
