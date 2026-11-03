@@ -185,12 +185,15 @@ pub fn corrupted(file: &str, reason: impl Into<String>) -> Error {
 /// Writes a small id-named file (system or table) in place: header, body, footer, `sync`.
 /// The caller syncs the directory before a manifest references the file. The body CRC is
 /// computed incrementally; the writer itself buffers nothing (callers append encoded chunks).
+/// A failed append poisons the writer (the file may hold a partial append): every later call
+/// fails, so a file whose bytes are unknown is never referenced.
 pub struct SmallFileWriter {
     file: Box<dyn VfsFile>,
     name: String,
     id: FileId,
     body_len: u64,
     crc: u32,
+    poisoned: bool,
 }
 
 impl SmallFileWriter {
@@ -211,6 +214,7 @@ impl SmallFileWriter {
             id,
             body_len: 0,
             crc: crc32c::crc32c(&header),
+            poisoned: false,
         })
     }
 
@@ -219,17 +223,39 @@ impl SmallFileWriter {
         &self.name
     }
 
+    fn poisoned_error(&self) -> Error {
+        corrupted(&self.name, "writer poisoned by an earlier append error")
+    }
+
     /// Appends body bytes.
+    ///
+    /// # Errors
+    ///
+    /// The append's error (the writer is poisoned from then on), or the poisoned error.
     pub fn append(&mut self, body: &[u8]) -> Result<()> {
-        self.file.append(body)?;
+        if self.poisoned {
+            return Err(self.poisoned_error());
+        }
+        if let Err(e) = self.file.append(body) {
+            self.poisoned = true;
+            return Err(e);
+        }
         self.crc = crc32c::crc32c_append(self.crc, body);
         self.body_len += body.len() as u64;
         Ok(())
     }
 
     /// Appends the footer with `count`, syncs the file (metadata included: it is new) and
-    /// returns the reference a manifest records.
+    /// returns the reference a manifest records, after checking that the file's length is
+    /// `48 + body_len`.
+    ///
+    /// # Errors
+    ///
+    /// The poisoned error after a failed append, the append, sync or length errors.
     pub fn finish(mut self, count: u64) -> Result<FileRef> {
+        if self.poisoned {
+            return Err(self.poisoned_error());
+        }
         let footer = SmallFooter {
             body_len: self.body_len,
             count,
@@ -238,9 +264,17 @@ impl SmallFileWriter {
         let bytes = footer.encode();
         self.file.append(&bytes)?;
         self.file.sync()?;
+        let len = (HEADER_LEN + SMALL_FOOTER_LEN) as u64 + self.body_len;
+        let actual = self.file.len()?;
+        if actual != len {
+            return Err(corrupted(
+                &self.name,
+                format!("length {actual} after sync, expected {len}"),
+            ));
+        }
         Ok(FileRef {
             id: self.id,
-            len: (HEADER_LEN + SMALL_FOOTER_LEN) as u64 + self.body_len,
+            len,
             footer_crc: u32::from_le_bytes(bytes[28..32].try_into().expect("4 bytes")),
         })
     }
@@ -276,7 +310,11 @@ impl VerifiedSmallFile {
         if offset.saturating_add(len as u64) > self.footer.body_len {
             return Err(corrupted(&self.name, "body read beyond its length"));
         }
-        self.file.read_at(HEADER_LEN as u64 + offset, len)
+        let bytes = self.file.read_at(HEADER_LEN as u64 + offset, len)?;
+        if bytes.len() != len {
+            return Err(corrupted(&self.name, "body truncated"));
+        }
+        Ok(bytes)
     }
 
     /// The CRC of the header, the seed of `body_crc` for a streaming check.
@@ -286,7 +324,7 @@ impl VerifiedSmallFile {
 }
 
 /// Opens a small file a manifest references and checks, in order (Phase 13a spec): present in
-/// the listing `names`, `len` equal, footer magic and `footer_crc` valid and equal to the
+/// the listing `names` (sorted, as [`Vfs::list`] returns it), `len` equal, footer magic and `footer_crc` valid and equal to the
 /// reference, header magic and id, and `16 + body_len + 32 == len`. Every failure is
 /// `CheckpointCorrupted` naming the file and the check.
 pub fn open_small_file(
@@ -297,7 +335,7 @@ pub fn open_small_file(
 ) -> Result<VerifiedSmallFile> {
     assert!(kind != FileKind::Run, "runs are not small files");
     let name = file_name(r.id, kind);
-    if !names.contains(&name) {
+    if names.binary_search(&name).is_err() {
         return Err(corrupted(&name, "file missing"));
     }
     let file = vfs.open(&name)?;
@@ -512,6 +550,28 @@ mod tests {
             reason(open_and_read(&vfs, kind, &r).unwrap_err()),
             "body CRC"
         );
+    }
+
+    #[test]
+    fn writer_is_poisoned_by_a_failed_append() {
+        let vfs = SimVfs::new(3);
+        let mut w = SmallFileWriter::create(&vfs, FileKind::Table, FileId(5)).unwrap();
+        w.append(b"ok").unwrap();
+        vfs.fail_writes(1.0);
+        assert!(w.append(b"lost").is_err());
+        vfs.clear_faults();
+        assert!(reason(w.append(b"more").unwrap_err()).contains("poisoned"));
+        assert!(reason(w.finish(1).unwrap_err()).contains("poisoned"));
+    }
+
+    #[test]
+    fn short_body_read_is_named() {
+        let vfs = SimVfs::new(0);
+        let r = write(&vfs, FileKind::System, 3, b"abcdef", 1);
+        let f = open_small_file(&vfs, &vfs.list().unwrap(), FileKind::System, &r).unwrap();
+        // The file shrinks after it was verified (a concurrent truncation or a lying device).
+        vfs.overwrite(&file_name(FileId(3), FileKind::System), b"short".to_vec());
+        assert_eq!(reason(f.read_body().unwrap_err()), "body truncated");
     }
 
     #[test]

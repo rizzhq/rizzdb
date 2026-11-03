@@ -9,10 +9,10 @@
 
 use std::collections::BTreeMap;
 
-use nexdb_core::{IndexId, ProjectionId, Result, TableId, Timestamp};
+use nexdb_core::{Error, IndexId, ProjectionId, Result, TableId, Timestamp};
 
 use crate::codec::{Reader, Writer};
-use crate::files::{FileId, FileRef};
+use crate::files::{FileId, FileKind, FileRef};
 use crate::vfs::Vfs;
 
 /// Format 1 manifest magic (last byte = format version).
@@ -254,11 +254,18 @@ impl TableComponent {
         }
     }
 
-    /// Every file the component references.
-    pub fn files(&self) -> Box<dyn Iterator<Item = FileRef> + '_> {
+    /// Every file the component references, with its kind (`Table` or `Run`).
+    pub fn files(&self) -> Box<dyn Iterator<Item = (FileKind, FileRef)> + '_> {
         match self {
-            TableComponent::FullState(e) => Box::new(e.file.into_iter()),
-            TableComponent::Lsm(e) => Box::new(e.rows.runs().chain(e.keys.runs()).map(|r| r.file)),
+            TableComponent::FullState(e) => {
+                Box::new(e.file.into_iter().map(|f| (FileKind::Table, f)))
+            }
+            TableComponent::Lsm(e) => Box::new(
+                e.rows
+                    .runs()
+                    .chain(e.keys.runs())
+                    .map(|r| (FileKind::Run, r.file)),
+            ),
         }
     }
 }
@@ -320,13 +327,54 @@ pub enum AnyManifest {
     V2(ManifestV2),
 }
 
+/// What decoding a manifest file found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ManifestDecode {
+    /// A valid manifest.
+    Valid(AnyManifest),
+    /// Torn, CRC mismatch or a broken rule: recovery falls back to an older manifest.
+    Invalid(String),
+    /// CRC-valid, but written by a newer binary: an unknown format byte, or an entry with an
+    /// unknown kind or `kind_version`. Recovery must not fall back past it (an older manifest
+    /// may name files the newer one already retired), so it fails.
+    Unsupported(String),
+}
+
 impl AnyManifest {
-    /// Decodes either format by its magic; `None` if torn or invalid.
+    /// Decodes either format by its magic; `None` unless valid.
     pub fn decode(name: &str, data: &[u8]) -> Option<Self> {
-        if data.starts_with(&MANIFEST_V2_MAGIC) {
-            ManifestV2::decode(name, data).map(AnyManifest::V2)
-        } else {
-            Manifest::decode(name, data).map(AnyManifest::V1)
+        match Self::decode_outcome(name, data) {
+            ManifestDecode::Valid(m) => Some(m),
+            ManifestDecode::Invalid(_) | ManifestDecode::Unsupported(_) => None,
+        }
+    }
+
+    /// Decodes either format, telling invalid manifests from unsupported ones.
+    pub fn decode_outcome(name: &str, data: &[u8]) -> ManifestDecode {
+        if data.len() > MAX_MANIFEST_LEN {
+            return ManifestDecode::Invalid(format!("length {} above 64 MiB", data.len()));
+        }
+        let Some(body) = check_crc(data) else {
+            return ManifestDecode::Invalid("torn or CRC mismatch".to_owned());
+        };
+        if body.len() < 8 || body[..7] != MANIFEST_MAGIC[..7] {
+            return ManifestDecode::Invalid("magic".to_owned());
+        }
+        match body[7] {
+            1 => match Manifest::decode(name, data) {
+                Some(m) => ManifestDecode::Valid(AnyManifest::V1(m)),
+                None => ManifestDecode::Invalid("format 1 rule".to_owned()),
+            },
+            2 => {
+                if let Some(reason) = unsupported_entry(body) {
+                    return ManifestDecode::Unsupported(reason);
+                }
+                match ManifestV2::decode_checked(name, data) {
+                    Ok(m) => ManifestDecode::Valid(AnyManifest::V2(m)),
+                    Err(rule) => ManifestDecode::Invalid(rule),
+                }
+            }
+            v => ManifestDecode::Unsupported(format!("manifest format {v}")),
         }
     }
 
@@ -347,8 +395,36 @@ impl AnyManifest {
     }
 }
 
+/// The entry framing (kind, `kind_version`, `body_len`) of a CRC-valid format 2 body: the
+/// first entry with an unknown kind or `kind_version`, if any. Framing errors are left to the
+/// full decode (invalid).
+fn unsupported_entry(body: &[u8]) -> Option<String> {
+    let mut r = Reader::new(body.get(FIXED_LEN - 4..)?);
+    let count = r.u32().ok()?;
+    for i in 0..count {
+        let kind = r.u8().ok()?;
+        let kind_version = r.u8().ok()?;
+        let len = r.u32().ok()? as usize;
+        r.bytes(len).ok()?;
+        if !(KIND_SYSTEM..=KIND_DERIVED).contains(&kind) {
+            return Some(format!("entry {i}: unknown kind {kind}"));
+        }
+        if kind_version != ENTRY_KIND_VERSION {
+            return Some(format!(
+                "entry {i}: unknown kind_version {kind_version} of kind {kind}"
+            ));
+        }
+    }
+    None
+}
+
 /// The valid manifest (either format) with the highest number, if any. Invalid ones (torn,
 /// CRC, a broken format 2 rule, longer than [`MAX_MANIFEST_LEN`]) are skipped.
+///
+/// # Errors
+///
+/// `Unsupported` if a CRC-valid manifest numbered above every valid one was written by a newer
+/// binary ([`ManifestDecode::Unsupported`]); I/O errors.
 pub fn newest_valid_manifest(vfs: &dyn Vfs, names: &[String]) -> Result<Option<AnyManifest>> {
     let mut manifests: Vec<_> = names
         .iter()
@@ -360,8 +436,14 @@ pub fn newest_valid_manifest(vfs: &dyn Vfs, names: &[String]) -> Result<Option<A
         if file.len()? > MAX_MANIFEST_LEN as u64 {
             continue;
         }
-        if let Some(m) = AnyManifest::decode(name, &file.read_all()?) {
-            return Ok(Some(m));
+        match AnyManifest::decode_outcome(name, &file.read_all()?) {
+            ManifestDecode::Valid(m) => return Ok(Some(m)),
+            ManifestDecode::Invalid(_) => {}
+            ManifestDecode::Unsupported(reason) => {
+                return Err(Error::Unsupported {
+                    message: format!("{name} was written by a newer binary: {reason}"),
+                });
+            }
         }
     }
     Ok(None)
@@ -756,7 +838,7 @@ impl ManifestV2 {
             check_component(c)?;
         }
         let mut seen = std::collections::HashSet::new();
-        for f in self.files() {
+        for (_, f) in self.files() {
             if f.id.0 == 0 {
                 return Err("file id 0".to_owned());
             }
@@ -783,11 +865,12 @@ impl ManifestV2 {
             .fold(self.system.replay_from, Timestamp::min)
     }
 
-    /// Every file the manifest references: system, full-state and run files.
-    pub fn files(&self) -> impl Iterator<Item = FileRef> + '_ {
+    /// Every file the manifest references with its kind: system, full-state and run files.
+    pub fn files(&self) -> impl Iterator<Item = (FileKind, FileRef)> + '_ {
         self.system
             .file
             .into_iter()
+            .map(|f| (FileKind::System, f))
             .chain(self.tables.values().flat_map(TableComponent::files))
     }
 }
@@ -818,7 +901,8 @@ pub enum ComponentEdit {
     /// next_sequence)`, `live_bytes` = the given value. Within one edit, `rows` and `keys` list
     /// runs **oldest first** (freeze order), so the newest ends up first in level 0; edits of
     /// one table are applied in freeze order too. Applied to a missing entry it creates an LSM
-    /// entry with empty trees first.
+    /// entry with empty trees (and `replay_from = 0`) first. Every added run must lie in
+    /// `(replay_from, ts]` (`min_ts > replay_from`, `max_ts ≤ ts`) and `ts ≥ replay_from`.
     AddL0Runs {
         /// New row-tree runs, oldest first.
         rows: Vec<RunRef>,
@@ -899,6 +983,28 @@ impl ComponentEdit {
                         return Err(format!("AddL0Runs to full-state table {table}"));
                     }
                 };
+                // The runs hold exactly the records in `(old replay_from, ts]` (review of item
+                // 1): anything else would be replayed twice or lost.
+                let old = e.replay_from;
+                if *ts < old {
+                    return Err(format!(
+                        "AddL0Runs of table {table} at {ts} below its replay_from {old}"
+                    ));
+                }
+                for run in rows.iter().chain(keys) {
+                    if run.max_ts > *ts {
+                        return Err(format!(
+                            "AddL0Runs of table {table}: run {} max_ts {} above {ts}",
+                            run.file.id.0, run.max_ts
+                        ));
+                    }
+                    if run.min_ts <= old {
+                        return Err(format!(
+                            "AddL0Runs of table {table}: run {} min_ts {} not above replay_from {old}",
+                            run.file.id.0, run.min_ts
+                        ));
+                    }
+                }
                 for (tree, added) in [(&mut e.rows, rows), (&mut e.keys, keys)] {
                     if tree.levels.is_empty() {
                         tree.levels.push(Vec::new());

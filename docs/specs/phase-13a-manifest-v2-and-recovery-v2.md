@@ -355,6 +355,14 @@ entries in ascending table id, unique; derived entries in ascending `(rep, id)`,
 `max_ts` non-increasing, levels ≥ 1 sorted by `min_key` with `max_key[i] < min_key[i+1]`, every
 run `min_key ≤ max_key`, `min_ts ≤ max_ts ≤ replay_from`; total length ≤ 64 MiB.
 
+**Unsupported, not invalid** (code review of item 1): a manifest whose CRC is valid but whose
+format byte (magic byte 7) is neither 1 nor 2, or which has an entry with an unknown kind or
+`kind_version`, was written by a newer binary. It is **unsupported**: `newest_valid_manifest`
+fails with `Error::Unsupported` naming it instead of falling back to an older manifest (whose
+files the newer binary may already have deleted). Torn files, CRC mismatches and the rules above
+stay **invalid** (fallback). `AnyManifest::decode_outcome` returns `Valid`, `Invalid(rule)` or
+`Unsupported(reason)`.
+
 Format 1 manifests stay decodable forever (P1 compatibility: "P1 binaries open P0 databases").
 
 ### Checkpointer v2 (`nexdb_log::checkpoint`)
@@ -827,6 +835,9 @@ section in the approval commit):
 10. **Replay streams** one segment at a time.
 11. A format 1 database always gets a format 2 manifest at its first recovery (forced
     re-persist), after which its P0 files are deleted.
+12. (ADR 0018 amendment 13) A CRC-valid manifest with an unknown format byte, entry kind or `kind_version` is
+    **unsupported** (recovery fails with `Unsupported`), not invalid: recovery never falls back
+    past a manifest a newer binary wrote (code review of item 1).
 
 ## Test plan
 
@@ -908,7 +919,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer
 
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
-| 1 | `nexdb-log` formats: `FileId`, `FileKind`, `FileRef`, names, envelope and small-file footer; manifest format 2 codec with every entry kind (incl. LSM `Tree`/`RunRef`, derived) and the decode rules, `AnyManifest`, `newest_valid_manifest` over both formats; proptests. New files `files.rs`, `manifest.rs` | Exit criterion 1; codec rows of the test plan | — | Implemented | e83011d |
+| 1 | `nexdb-log` formats: `FileId`, `FileKind`, `FileRef`, names, envelope and small-file footer; manifest format 2 codec with every entry kind (incl. LSM `Tree`/`RunRef`, derived) and the decode rules, `AnyManifest`, `newest_valid_manifest` over both formats; proptests. New files `files.rs`, `manifest.rs` | Exit criterion 1; codec rows of the test plan | — | Reviewed | e83011d, FIXHASH |
 | 2 | `nexdb-log` components: `CatalogHistory` (`history.rs`); system file codec; streaming `TableFileWriter`/`TableFileReader` with the chunk contract and `max_buffered` (`components.rs`) | Exit criterion 9; history and table-file tests | 1 | Pending | |
 | 3 | `Checkpointer` v2: current `ManifestV2`, `allocate` with lease extension, `install`, `RetireQueue`, `cleanup` (retired, manifests, P0 files, segments by `min_replay_from`), bootstrap in format 2, extended `holds_data`; `write`/`write_from` as full-state wrappers; crash-at-every-op unit tests with synthetic components (`checkpoint.rs`) | Exit criteria 7 (lease part), 8 | 1, 2 | Pending | |
 | 4 | Recovery v2 driver: `plan` (both formats, `newer_manifest_exists`, `newer_files`, system load, upgrade synthesis), segment-iterator replay with history and meta checks, `ReplayTarget`, `InvalidRecordPolicy` and `Truncation`, `finish` (side file, newest-first quarantine, fresh segment, orphan cleanup), commit-context `validate`; `DurableState` as `ReplayTarget`; `MirroredDurable` ported; test-only format 1 manifest writer and `FixtureBuilder` (`recovery.rs`, `wal.rs` iterator, `lib.rs`, `testing.rs`) | Exit criteria 4, 5 at log level; `nexdb-log` tests pass | 3 | Pending | |
@@ -959,6 +970,11 @@ Clarifications made during implementation (added by implementation commits).
    `len == 16 + body_len + 32`) returning a `VerifiedSmallFile` with `read_body` (whole body,
    `body_crc` checked) and `read_body_at` plus `header_crc` for the streaming reader. Every
    failure is `CheckpointCorrupted { file, reason }` naming the check.
+8. **Code review fixes** (Review log, item 1): an entry with an unknown **kind** is unsupported
+   too, like an unknown `kind_version` (a CRC-valid unknown kind can only come from a newer
+   binary); the framing of every entry is scanned for that before any other format 2 rule.
+   `SmallFileWriter` is poisoned by a failed append; `open_small_file` takes the listing sorted
+   (`binary_search`); `files()` yields `(FileKind, FileRef)`.
 
 ## Review log
 
@@ -984,6 +1000,13 @@ Clarifications made during implementation (added by implementation commits).
 | spec | agent review 2 | 13a-2.8 (low) the segment cap does not bound existing segments | Stated in replay step 3; checked and reported by 13b's 4× reopen run |
 | spec | agent review 3 | 13a-3.3 (medium) upgrade path: `allocate` would extend a lease before any format 2 manifest exists | On the upgrade path ids are allocated in memory without a limit above every id on disk; no lease extension before the re-persist, whose manifest sets `next_file_id` above the highest id used |
 | spec | agent review 3 | 13a-3.2 (medium) re-persist gating (shared with 13b-3.2) | 13b's storage work starts only after the re-persist install; tested in 13b |
+| 1 | agent code review | (medium) `AddL0Runs` accepted `ts` below `replay_from` and runs outside `(replay_from, ts]` (`manifest.rs`, `ComponentEdit::apply`) | Rejected: `ts < replay_from`, a run with `max_ts > ts` or `min_ts ≤ replay_from`; tests per case — FIXHASH |
+| 1 | agent code review | (medium) a CRC-valid manifest with an unknown format byte or `kind_version` was treated as invalid, so recovery fell back past a newer binary's manifest (`manifest.rs`, `AnyManifest::decode`) | `ManifestDecode { Valid, Invalid, Unsupported }`; unknown format byte, entry kind or `kind_version` → `newest_valid_manifest` fails with `Unsupported`; spec rule and ADR 0018 amendment 13; test — FIXHASH |
+| 1 | agent code review | (low/medium) `SmallFileWriter` continued after a failed append and trusted its own length (`files.rs`) | Poisoned on an append error (`append`/`finish` fail); `finish` checks `len == 48 + body_len` after `sync`; `SimVfs` fault test — FIXHASH |
+| 1 | agent code review | (low) `read_body_at` returned a short read silently (`files.rs`) | `CheckpointCorrupted` "body truncated"; test — FIXHASH |
+| 1 | agent code review | (low) `files()` lost the file kind (`manifest.rs`) | Yields `(FileKind, FileRef)` (`ManifestV2` and `TableComponent`) — FIXHASH |
+| 1 | agent code review | (low) `names.contains` is linear (`files.rs`, `open_small_file`) | `binary_search`; `names` must be sorted, as `Vfs::list` documents — FIXHASH |
+| 1 | agent code review | (tests) no test for the 64 MiB skip; the bit-flip proptest never used large keys | `oversized_manifest_is_skipped_unread`; bit-flip/truncation proptest with `large = true` plus a fixed large-key manifest — FIXHASH |
 
 ## Retro
 

@@ -238,7 +238,7 @@ proptest! {
         prop_assert_eq!(ManifestV2::decode_checked(&name(&m), &bytes), Ok(m.clone()));
         prop_assert_eq!(AnyManifest::decode(&name(&m), &bytes), Some(AnyManifest::V2(m.clone())));
         prop_assert_eq!(ManifestV2::decode(&manifest_name(m.n + 1), &bytes), None);
-        let files: Vec<_> = m.files().collect();
+        let files: Vec<_> = m.files().map(|(_, f)| f).collect();
         prop_assert_eq!(files.len(), file_refs_mut(&mut m.clone()).len());
         let min = m.tables.values().map(TableComponent::replay_from).chain([m.checkpoint_ts]).min();
         prop_assert_eq!(Some(m.min_replay_from()), min);
@@ -251,6 +251,25 @@ proptest! {
     /// Every truncation and every single-bit flip of a manifest is rejected.
     #[test]
     fn manifest_v2_truncations_and_bit_flips_are_rejected(m in manifest(false, 3, 2)) {
+        let bytes = m.encode().map_err(TestCaseError::fail)?;
+        let name = name(&m);
+        for cut in 0..bytes.len() {
+            prop_assert_eq!(AnyManifest::decode(&name, &bytes[..cut]), None, "cut {}", cut);
+        }
+        for bit in 0..bytes.len() * 8 {
+            let mut flipped = bytes.clone();
+            flipped[bit / 8] ^= 1 << (bit % 8);
+            prop_assert_eq!(AnyManifest::decode(&name, &flipped), None, "bit {}", bit);
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(small_config(3))]
+
+    /// The same with large keys (about 1 KB): every truncation and bit flip is rejected.
+    #[test]
+    fn manifest_v2_with_large_keys_rejects_truncations_and_bit_flips(m in manifest(true, 2, 1)) {
         let bytes = m.encode().map_err(TestCaseError::fail)?;
         let name = name(&m);
         for cut in 0..bytes.len() {
@@ -412,8 +431,20 @@ fn base_is_valid() {
     assert_eq!(join(&p), bytes);
     assert_eq!(p.entries.len(), 5);
     assert_eq!(m.min_replay_from(), Timestamp::new(8));
-    let ids: Vec<u64> = m.files().map(|f| f.id.0).collect();
+    let ids: Vec<u64> = m.files().map(|(_, f)| f.id.0).collect();
     assert_eq!(ids, [1, 2, 3, 4, 5, 6]);
+    let kinds: Vec<FileKind> = m.files().map(|(k, _)| k).collect();
+    assert_eq!(
+        kinds,
+        [
+            FileKind::System,
+            FileKind::Table,
+            FileKind::Run,
+            FileKind::Run,
+            FileKind::Run,
+            FileKind::Run
+        ]
+    );
 }
 
 #[test]
@@ -666,9 +697,119 @@ fn newest_valid_manifest_spans_both_formats() {
     assert_eq!(found(&vfs), None);
 }
 
+/// A fixed manifest with large keys (1 000 and 1 500 bytes): every truncation and bit flip is
+/// rejected (the proptest above draws large keys only sometimes).
+#[test]
+fn large_key_manifest_rejects_truncations_and_bit_flips() {
+    let mut m = base();
+    lsm_mut(&mut m).rows.levels[1][0].min_key = vec![b'a'; 1_000].into();
+    lsm_mut(&mut m).rows.levels[1][1].max_key = vec![b'f'; 1_500].into();
+    let bytes = m.encode().unwrap();
+    assert!(bytes.len() > 2_500);
+    let name = manifest_name(5);
+    assert_eq!(AnyManifest::decode(&name, &bytes), Some(AnyManifest::V2(m)));
+    for cut in 0..bytes.len() {
+        assert_eq!(AnyManifest::decode(&name, &bytes[..cut]), None, "cut {cut}");
+    }
+    for bit in 0..bytes.len() * 8 {
+        let mut flipped = bytes.clone();
+        flipped[bit / 8] ^= 1 << (bit % 8);
+        assert_eq!(AnyManifest::decode(&name, &flipped), None, "bit {bit}");
+    }
+}
+
+#[test]
+fn oversized_manifest_is_skipped_unread() {
+    let vfs = SimVfs::new(0);
+    let m = base();
+    let mut f = vfs.create(&manifest_name(5)).unwrap();
+    f.append(&m.encode().unwrap()).unwrap();
+    // A CRC-valid file above 64 MiB: the valid bytes followed by padding, resealed.
+    let mut big = base();
+    big.n = 6;
+    let mut bytes = big.encode().unwrap();
+    bytes.resize(MAX_MANIFEST_LEN + 1, 0);
+    let bytes = resealed(bytes);
+    let mut f = vfs.create(&manifest_name(6)).unwrap();
+    f.append(&bytes).unwrap();
+    assert_eq!(
+        newest_valid_manifest(&vfs, &vfs.list().unwrap()).unwrap(),
+        Some(AnyManifest::V2(m))
+    );
+    assert!(matches!(
+        AnyManifest::decode_outcome(&manifest_name(6), &bytes),
+        ManifestDecode::Invalid(r) if r.contains("above 64 MiB")
+    ));
+}
+
+/// A CRC-valid manifest of a newer binary (unknown format byte, entry kind or `kind_version`)
+/// is unsupported, not invalid: `newest_valid_manifest` fails instead of falling back.
+#[test]
+fn unknown_versions_are_unsupported_not_invalid() {
+    let m = base();
+    let good = m.encode().unwrap();
+    let name = manifest_name(5);
+    let mut format3 = good.clone();
+    format3[7] = 3;
+    let format3 = resealed(format3);
+    let mut p = split(&m);
+    p.entries[2].1 = 2;
+    let kind_version = join(&p);
+    let mut p = split(&m);
+    p.entries[4].0 = 9;
+    let kind = join(&p);
+    let mut v1 = Manifest {
+        n: 5,
+        checkpoint: checkpoint_name(Timestamp::new(3)),
+        checkpoint_ts: Timestamp::new(3),
+        checkpoint_len: 1,
+        checkpoint_crc: 1,
+    }
+    .encode();
+    v1[7] = 0;
+    let v1 = resealed(v1);
+    for (bytes, reason) in [
+        (&format3, "manifest format 3"),
+        (&kind_version, "entry 2: unknown kind_version 2 of kind 3"),
+        (&kind, "entry 4: unknown kind 9"),
+        (&v1, "manifest format 0"),
+    ] {
+        assert_eq!(
+            AnyManifest::decode_outcome(&name, bytes),
+            ManifestDecode::Unsupported(reason.to_owned())
+        );
+        assert_eq!(AnyManifest::decode(&name, bytes), None);
+        let vfs = SimVfs::new(0);
+        let mut older = base();
+        older.n = 4;
+        let mut f = vfs.create(&manifest_name(4)).unwrap();
+        f.append(&older.encode().unwrap()).unwrap();
+        let mut f = vfs.create(&name).unwrap();
+        f.append(bytes).unwrap();
+        // A torn newer file does not hide it.
+        let mut f = vfs.create(&manifest_name(6)).unwrap();
+        f.append(&good[..20]).unwrap();
+        match newest_valid_manifest(&vfs, &vfs.list().unwrap()) {
+            Err(Error::Unsupported { message }) => assert!(message.contains(reason), "{message}"),
+            other => panic!("expected Unsupported, got {other:?}"),
+        }
+    }
+    // A CRC failure or broken rule is still invalid (fallback).
+    let mut bad = good.clone();
+    bad[40] ^= 1;
+    assert!(matches!(
+        AnyManifest::decode_outcome(&name, &bad),
+        ManifestDecode::Invalid(_)
+    ));
+    assert_eq!(
+        AnyManifest::decode_outcome(&name, &good),
+        ManifestDecode::Valid(AnyManifest::V2(m))
+    );
+}
+
 // ---- edits -----------------------------------------------------------------------------------
 
-fn run_ref(id: u64, max_ts: u64) -> RunRef {
+fn run_ref(id: u64, min_ts: u64, max_ts: u64) -> RunRef {
     RunRef {
         file: FileRef {
             id: FileId(id),
@@ -677,7 +818,7 @@ fn run_ref(id: u64, max_ts: u64) -> RunRef {
         },
         entries: 1,
         data_bytes: 1,
-        min_ts: Timestamp::new(1),
+        min_ts: Timestamp::new(min_ts),
         max_ts: Timestamp::new(max_ts),
         min_key: b"k".as_slice().into(),
         max_key: b"k".as_slice().into(),
@@ -724,8 +865,8 @@ fn edits_apply_to_the_current_entry() {
     assert_eq!(raised.replay_from(), Timestamp::new(8));
     assert_eq!(raised.next_sequence(), 7);
     assert_eq!(
-        raised.files().collect::<Vec<_>>(),
-        full.files().collect::<Vec<_>>()
+        raised.files().map(|(_, f)| f).collect::<Vec<_>>(),
+        full.files().map(|(_, f)| f).collect::<Vec<_>>()
     );
     let lowered = raise(2, 9).apply(t, Some(&full)).unwrap();
     assert_eq!(
@@ -743,10 +884,14 @@ fn edits_apply_to_the_current_entry() {
         next_sequence: ts * 10,
         live_bytes: ts * 100,
     };
-    let first = add(vec![run_ref(1, 3), run_ref(2, 4)], vec![run_ref(3, 4)], 4)
-        .apply(t, None)
-        .unwrap();
-    let second = add(vec![run_ref(4, 6)], vec![], 6)
+    let first = add(
+        vec![run_ref(1, 1, 3), run_ref(2, 1, 4)],
+        vec![run_ref(3, 2, 4)],
+        4,
+    )
+    .apply(t, None)
+    .unwrap();
+    let second = add(vec![run_ref(4, 5, 6)], vec![], 6)
         .apply(t, Some(&first))
         .unwrap();
     let TableComponent::Lsm(e) = &second else {
@@ -760,17 +905,28 @@ fn edits_apply_to_the_current_entry() {
         (Timestamp::new(6), 60, 600)
     );
     assert!(raise(9, 0).apply(t, Some(&second)).is_ok());
-    // A run newer than the edit's point breaks the tree rule; L0 runs never go to full-state.
+    // Added runs must lie in `(replay_from, ts]` and `ts ≥ replay_from`; L0 runs never go to
+    // full-state.
+    let err =
+        |edit: ComponentEdit, current: &TableComponent| edit.apply(t, Some(current)).unwrap_err();
+    assert!(err(add(vec![run_ref(5, 7, 7)], vec![], 6), &second).contains("max_ts 7 above 6"));
+    assert!(err(add(vec![], vec![run_ref(5, 7, 8)], 7), &second).contains("max_ts 8 above 7"));
+    assert!(err(add(vec![], vec![], 5), &second).contains("at 5 below its replay_from 6"));
     assert!(
-        add(vec![run_ref(5, 7)], vec![], 6)
+        err(add(vec![run_ref(5, 6, 7)], vec![], 7), &second)
+            .contains("min_ts 6 not above replay_from 6")
+    );
+    assert!(
+        err(add(vec![], vec![run_ref(5, 2, 7)], 7), &second)
+            .contains("min_ts 2 not above replay_from 6")
+    );
+    assert!(
+        add(vec![run_ref(5, 7, 7)], vec![], 7)
             .apply(t, Some(&second))
-            .is_err()
+            .is_ok()
     );
-    assert!(
-        add(vec![run_ref(5, 3)], vec![], 6)
-            .apply(t, Some(&full))
-            .is_err()
-    );
+    assert!(add(vec![], vec![], 6).apply(t, Some(&second)).is_ok());
+    assert!(err(add(vec![run_ref(5, 1, 3)], vec![], 6), &full).contains("full-state"));
 
     // The applied entries encode in a manifest.
     let m = ManifestV2 {
