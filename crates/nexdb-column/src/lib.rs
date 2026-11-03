@@ -4,5 +4,5 @@
 pub mod delta;
 pub mod segment;
 
-pub use delta::{DeltaStore, Overlay, ScanStats};
+pub use delta::{DeltaStore, Overlay, PruneProgress, ScanStats};
 pub use segment::{BLOCK_ROWS, BlockFilter, Segment, ZoneMap};

@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::AtomicUsize;
 
-use nexdb_core::{IndexDef, IndexId, PartitionId, SnapshotInterval, Timestamp, Value};
+use nexdb_core::{IndexDef, IndexId, PartitionId, RowId, SnapshotInterval, Timestamp, Value};
 use nexdb_log::{MutationOp, Record};
 use roaring::RoaringTreemap;
 
@@ -33,6 +33,9 @@ pub(crate) struct IndexState {
     pub dirty: std::sync::Arc<RoaringTreemap>,
     /// The same rows, with the last pumped commit that touched each.
     dirty_since: BTreeMap<u64, Timestamp>,
+    /// `dirty_since` ordered by timestamp (Phase 10): a prune at `H` visits only the dirty rows
+    /// last touched at or below `H`.
+    dirty_by_ts: BTreeSet<(Timestamp, u64)>,
     built_at: Timestamp,
     pub complete_through: Timestamp,
     pruned: Timestamp,
@@ -81,47 +84,57 @@ pub struct IndexStats {
     pub fetch_fallbacks: AtomicUsize,
 }
 
-/// Prune step 1: per row, the values among its retained versions at `horizon`, its latest
-/// value, and whether its only retained version is the one visible at `horizon` (`settled`,
-/// Phase 7c spec "Dirty set"), captured under one authority lock hold at
-/// `applied = applied_through` (Phase 8: `Authority::retained_at`).
-pub(crate) struct KeepSets {
-    epoch: u64,
-    horizon: Timestamp,
-    applied: Timestamp,
-    rows: BTreeMap<u64, (BTreeSet<Value>, Option<Value>, bool)>,
+/// What a prune needs to know about one dirty row: the values among its retained versions at
+/// the horizon, its latest value, and whether its only retained version is the one visible at
+/// the horizon (`settled`, Phase 7c spec "Dirty set"). A row the authority no longer holds
+/// (reclaimed) has no entry.
+#[derive(Debug, Default)]
+pub(crate) struct RowKeep {
+    values: BTreeSet<Value>,
+    latest: Option<Value>,
+    settled: bool,
 }
 
-impl KeepSets {
-    pub fn compute(
-        authority: &dyn Authority,
-        def: &IndexDef,
-        horizon: Timestamp,
-        epoch: u64,
-    ) -> Self {
-        let column = def.column.index();
-        let value = |r: &nexdb_core::Row| r.values()[column].clone();
-        let (applied, retained) = authority.retained_at(horizon);
-        let rows = retained
-            .into_iter()
-            .map(|(id, versions)| {
-                let latest = versions.last().and_then(|(_, r)| r.as_ref()).map(value);
-                let values = versions
+/// The keep-sets of a batch of dirty rows, captured under one authority hold
+/// (`Authority::retained_rows`), with the `applied_through` they reflect.
+pub(crate) fn row_keeps(
+    authority: &dyn Authority,
+    def: &IndexDef,
+    horizon: Timestamp,
+    batch: &[u64],
+) -> (Timestamp, BTreeMap<u64, RowKeep>) {
+    let column = def.column.index();
+    let value = |r: &nexdb_core::Row| r.values()[column].clone();
+    let ids: Vec<RowId> = batch
+        .iter()
+        .map(|seq| RowId::new(PartitionId::ZERO, *seq))
+        .collect();
+    let (applied, retained) = authority.retained_rows(horizon, &ids);
+    let rows = retained
+        .into_iter()
+        .map(|(id, versions)| {
+            let keep = RowKeep {
+                latest: versions.last().and_then(|(_, r)| r.as_ref()).map(value),
+                values: versions
                     .iter()
                     .filter_map(|(_, r)| r.as_ref())
                     .map(value)
-                    .collect();
-                let settled = matches!(versions.as_slice(), [(ts, _)] if *ts <= horizon);
-                (id.sequence, (values, latest, settled))
-            })
-            .collect();
-        Self {
-            epoch,
-            horizon,
-            applied,
-            rows,
-        }
-    }
+                    .collect(),
+                settled: matches!(versions.as_slice(), [(ts, _)] if *ts <= horizon),
+            };
+            (id.sequence, keep)
+        })
+        .collect();
+    (applied, rows)
+}
+
+/// Bitmap containers in a set of bitmaps (the exempt-work unit of a copy-on-write clone).
+fn containers(bitmaps: &Bitmaps) -> usize {
+    bitmaps
+        .values()
+        .flat_map(|t| t.bitmaps())
+        .map(|(_, b)| b.statistics().n_containers as usize)
+        .sum()
 }
 
 impl IndexState {
@@ -133,6 +146,7 @@ impl IndexState {
             bitmaps: std::sync::Arc::default(),
             dirty: std::sync::Arc::default(),
             dirty_since: BTreeMap::new(),
+            dirty_by_ts: BTreeSet::new(),
             built_at: Timestamp::ZERO,
             complete_through: Timestamp::ZERO,
             pruned: Timestamp::ZERO,
@@ -180,6 +194,7 @@ impl IndexState {
         self.bitmaps = std::sync::Arc::new(bitmaps);
         self.dirty = std::sync::Arc::default();
         self.dirty_since.clear();
+        self.dirty_by_ts.clear();
         self.built_at = tb;
         self.complete_through = tb;
         self.pruned = Timestamp::ZERO;
@@ -189,58 +204,113 @@ impl IndexState {
         true
     }
 
-    /// Prune step 2: filters the bitmaps by `keep` unless a reset or a newer record intervened
-    /// (then the round is skipped). Returns whether it applied. The epoch check is defence in
-    /// depth: after a reset and rebuild, `complete_through <= applied` alone already implies that
-    /// every bit comes from versions the keep-sets saw (Phase 5 code review).
-    fn apply_prune(&mut self, keep: &KeepSets, stats: &IndexStats) -> bool {
-        if self.lifecycle == Lifecycle::Registered
-            || self.epoch != keep.epoch
-            || self.complete_through > keep.applied
-        {
-            stats.prunes_skipped.fetch_add(1, Ordering::Relaxed);
-            return false;
+    /// Per-row prune, step 1 (index write hold): raises the coverage lower bound to `horizon`
+    /// before anything is removed and returns the epoch the pass runs in; `None` while not
+    /// built.
+    pub(crate) fn begin_prune(&mut self, horizon: Timestamp) -> Option<u64> {
+        if self.lifecycle == Lifecycle::Registered {
+            return None;
         }
-        let (mut removed, mut kept_for_older) = (0, 0);
-        let mut filtered = Bitmaps::new();
+        self.pruned = self.pruned.max(horizon);
+        Some(self.epoch)
+    }
+
+    /// Per-row prune, step 2 (index read hold): up to `max` dirty rows last touched at or below
+    /// `horizon`, after the cursor `after`, in `(timestamp, sequence)` order.
+    pub(crate) fn prune_batch(
+        &self,
+        horizon: Timestamp,
+        after: Option<(Timestamp, u64)>,
+        max: usize,
+    ) -> Vec<(Timestamp, u64)> {
+        let lower = after.map_or(std::ops::Bound::Unbounded, std::ops::Bound::Excluded);
+        self.dirty_by_ts
+            .range((lower, std::ops::Bound::Unbounded))
+            .take_while(|(ts, _)| *ts <= horizon)
+            .take(max)
+            .copied()
+            .collect()
+    }
+
+    /// Per-row prune, step 4 (index write hold), the RFC 8.4 per-row rule: for each batch row
+    /// still dirty with `dirty_since <= applied` (no version pumped after the keep-sets were
+    /// captured), removes its bits for values outside its keep-set (each value bitmap is
+    /// intersected once with the batch), and removes it from the dirty set if it is settled or
+    /// reclaimed and was last touched at or below `horizon`. Rows pumped after `applied` stay
+    /// dirty and keep their bits. `None` if a reset intervened (the epoch moved); else the
+    /// exempt work (bitmap containers and dirty entries copied by copy-on-write).
+    pub(crate) fn apply_row_prune(
+        &mut self,
+        epoch: u64,
+        horizon: Timestamp,
+        applied: Timestamp,
+        batch: &[u64],
+        keep: &BTreeMap<u64, RowKeep>,
+        stats: &IndexStats,
+    ) -> Option<usize> {
+        if self.lifecycle == Lifecycle::Registered || self.epoch != epoch {
+            stats.prunes_skipped.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        let eligible: RoaringTreemap = batch
+            .iter()
+            .copied()
+            .filter(|seq| {
+                self.dirty_since
+                    .get(seq)
+                    .is_some_and(|since| *since <= applied)
+            })
+            .collect();
+        let empty = RowKeep::default();
+        let (mut removals, mut kept_for_older) = (Vec::new(), 0);
         for (value, bits) in self.bitmaps.iter() {
-            let mut out = RoaringTreemap::new();
-            for seq in bits {
-                match keep.rows.get(&seq) {
-                    Some((values, latest, _)) if values.contains(value) => {
-                        out.insert(seq);
-                        if latest.as_ref() != Some(value) {
-                            kept_for_older += 1;
-                        }
-                    }
-                    _ => removed += 1,
+            let candidates = bits & &eligible;
+            for seq in &candidates {
+                let k = keep.get(&seq).unwrap_or(&empty);
+                if !k.values.contains(value) {
+                    removals.push((value.clone(), seq));
+                } else if k.latest.as_ref() != Some(value) {
+                    kept_for_older += 1;
                 }
             }
-            if !out.is_empty() {
-                filtered.insert(value.clone(), out);
+        }
+        let mut exempt = 0;
+        if !removals.is_empty() {
+            if std::sync::Arc::strong_count(&self.bitmaps) > 1 {
+                exempt += containers(&self.bitmaps);
+            }
+            let bitmaps = std::sync::Arc::make_mut(&mut self.bitmaps);
+            for (value, seq) in &removals {
+                if let Some(bits) = bitmaps.get_mut(value) {
+                    bits.remove(*seq);
+                    if bits.is_empty() {
+                        bitmaps.remove(value);
+                    }
+                }
             }
         }
-        if removed > 0 {
-            self.bitmaps = std::sync::Arc::new(filtered);
-        }
-        // Dirty rows whose bits are now exact for the new coverage: no pumped mutation after
-        // the horizon, and either reclaimed or settled (Phase 7c spec, "Dirty set").
-        let clean: Vec<u64> = self
-            .dirty_since
+        // Dirty rows whose bits are now exact for the new coverage (Phase 7c spec, "Dirty set").
+        let clean: Vec<u64> = eligible
             .iter()
-            .filter(|(seq, since)| {
-                **since <= keep.horizon && keep.rows.get(seq).is_none_or(|(_, _, settled)| *settled)
+            .filter(|seq| {
+                self.dirty_since[seq] <= horizon && keep.get(seq).is_none_or(|k| k.settled)
             })
-            .map(|(seq, _)| *seq)
             .collect();
         if !clean.is_empty() {
-            for seq in &clean {
-                self.dirty_since.remove(seq);
+            if std::sync::Arc::strong_count(&self.dirty) > 1 {
+                exempt += self.dirty_since.len();
             }
-            self.dirty = std::sync::Arc::new(self.dirty_since.keys().copied().collect());
+            let dirty = std::sync::Arc::make_mut(&mut self.dirty);
+            for seq in &clean {
+                if let Some(since) = self.dirty_since.remove(seq) {
+                    self.dirty_by_ts.remove(&(since, *seq));
+                }
+                dirty.remove(*seq);
+            }
         }
-        self.pruned = self.pruned.max(keep.horizon);
-        stats.bits_pruned.fetch_add(removed, Ordering::Relaxed);
+        stats
+            .bits_pruned
+            .fetch_add(removals.len(), Ordering::Relaxed);
         stats
             .bits_kept_for_older
             .fetch_add(kept_for_older, Ordering::Relaxed);
@@ -249,7 +319,7 @@ impl IndexState {
                 .prune_rounds_kept_for_older
                 .fetch_add(1, Ordering::Relaxed);
         }
-        true
+        Some(exempt)
     }
 
     /// Clears the bitmaps and cancels the subscription; maintenance rebuilds.
@@ -264,24 +334,27 @@ impl IndexState {
         self.bitmaps = std::sync::Arc::default();
         self.dirty = std::sync::Arc::default();
         self.dirty_since.clear();
+        self.dirty_by_ts.clear();
         self.built_at = Timestamp::ZERO;
         self.complete_through = Timestamp::ZERO;
         self.pruned = Timestamp::ZERO;
         self.epoch += 1; // also for an unbuilt index: a build in flight must not install
     }
 
-    /// Applies queued records; returns whether any were received. Disconnect → reset.
-    fn pump(&mut self, max: usize, stats: &IndexStats) -> bool {
+    /// Applies queued records; returns whether any were received and the exempt work of
+    /// copy-on-write clones (bitmap containers and dirty entries copied). Disconnect → reset.
+    fn pump(&mut self, max: usize, stats: &IndexStats) -> (bool, usize) {
         let Some(sub) = self.subscription.clone() else {
-            return false;
+            return (false, 0);
         };
         if sub.disconnected() {
             stats.disconnects.fetch_add(1, Ordering::Relaxed);
             self.reset(stats);
-            return true;
+            return (true, 0);
         }
         let records = sub.take(max);
         let column = self.def.column.index();
+        let mut exempt = 0;
         for record in &records {
             let ts = record.commit_ts();
             assert_eq!(
@@ -293,15 +366,21 @@ impl IndexState {
             if let Record::Commit(c) = record.as_ref() {
                 for m in c.mutations.iter().filter(|m| m.table == self.def.table) {
                     // Puts and deletes: older covered snapshots still see the old version.
-                    self.dirty_since.insert(m.row_id.sequence, ts);
+                    let seq = m.row_id.sequence;
+                    if let Some(old) = self.dirty_since.insert(seq, ts) {
+                        self.dirty_by_ts.remove(&(old, seq));
+                    }
+                    self.dirty_by_ts.insert((ts, seq));
                     if std::sync::Arc::strong_count(&self.dirty) > 1 {
                         stats.dirty_clones.fetch_add(1, Ordering::Relaxed);
+                        exempt += self.dirty_since.len();
                     }
                     std::sync::Arc::make_mut(&mut self.dirty).insert(m.row_id.sequence);
                     if let MutationOp::Put(row) = &m.op {
                         debug_assert_eq!(m.row_id.partition_id, PartitionId::ZERO);
                         if std::sync::Arc::strong_count(&self.bitmaps) > 1 {
                             stats.bitmap_clones.fetch_add(1, Ordering::Relaxed);
+                            exempt += containers(&self.bitmaps);
                         }
                         std::sync::Arc::make_mut(&mut self.bitmaps)
                             .entry(row.values()[column].clone())
@@ -312,7 +391,7 @@ impl IndexState {
             }
             self.complete_through = ts;
         }
-        !records.is_empty()
+        (!records.is_empty(), exempt)
     }
 }
 
@@ -369,9 +448,10 @@ impl EngineInner {
             }
             true
         } else {
-            self.locks
-                .write(state, LockClass::Index)
-                .pump(self.config.pump_batch, &self.index_stats)
+            let mut s = self.locks.write(state, LockClass::Index);
+            let (progress, exempt) = s.pump(self.config.pump_batch, &self.index_stats);
+            s.exempt_work(exempt);
+            progress
         };
         let visible = Timestamp::new(self.visible_ts.load(Ordering::Acquire));
         let mut s = self.locks.write(state, LockClass::Index);
@@ -381,22 +461,44 @@ impl EngineInner {
         progress
     }
 
-    /// Prunes every index at `horizon` in two steps (Phase 5 spec, "Prune"): keep-sets under the
-    /// store lock, then the filter under the index lock if nothing newer was applied meanwhile.
+    /// Prunes every index at `horizon` row by row over its dirty set (Phase 10 spec,
+    /// "Incremental representation prunes"; RFC 8.4): one write hold raises the coverage lower
+    /// bound, then per batch of at most `work_batch` dirty rows a read hold takes the batch, an
+    /// authority hold captures their keep-sets, and a write hold filters their bits. Rows
+    /// outside the dirty set have exact bits and need nothing.
     pub(crate) fn prune_indexes(&self, horizon: Timestamp) {
         for state in self.index_states() {
-            let (def, epoch) = {
-                let s = self.locks.read(&state, LockClass::Index);
-                if s.lifecycle == Lifecycle::Registered {
-                    continue;
-                }
-                (s.def.clone(), s.epoch)
+            let Some((def, epoch)) = ({
+                let mut s = self.locks.write(&state, LockClass::Index);
+                let def = s.def.clone();
+                s.begin_prune(horizon).map(|epoch| (def, epoch))
+            }) else {
+                continue;
             };
             let authority = self.authority(def.table).expect("indexed table exists");
-            let keep = KeepSets::compute(&*authority, &def, horizon, epoch);
-            let mut s = self.locks.write(&state, LockClass::Index);
-            s.apply_prune(&keep, &self.index_stats);
-            s.work(keep.rows.len());
+            let mut after = None;
+            loop {
+                let batch = {
+                    let mut s = self.locks.read(&state, LockClass::Index);
+                    let batch = s.prune_batch(horizon, after, self.work_batch());
+                    s.work(batch.len());
+                    batch
+                };
+                let Some(&last) = batch.last() else {
+                    break;
+                };
+                after = Some(last);
+                let seqs: Vec<u64> = batch.iter().map(|(_, seq)| *seq).collect();
+                let (applied, keep) = row_keeps(&*authority, &def, horizon, &seqs);
+                let mut s = self.locks.write(&state, LockClass::Index);
+                let Some(exempt) =
+                    s.apply_row_prune(epoch, horizon, applied, &seqs, &keep, &self.index_stats)
+                else {
+                    break; // reset meanwhile: the rebuild starts clean
+                };
+                s.work(seqs.len());
+                s.exempt_work(exempt);
+            }
         }
     }
 
@@ -425,7 +527,7 @@ impl EngineInner {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::sync::read;
+    use crate::sync::{read, write};
     use crate::{Engine, EngineConfig, ReadTxn};
     use nexdb_core::{ColumnDef, ColumnId, DataType, Row, TableDefInput, TableId};
     use nexdb_log::SimVfs;
@@ -592,6 +694,153 @@ mod tests {
         assert_eq!(stats.builds.load(Ordering::Relaxed), 1);
     }
 
+    /// Runs the per-row index prune at `horizon` step by step (as `prune_indexes`, with
+    /// batches of `batch`), calling `after_step` after every write hold.
+    fn prune_stepwise(e: &Engine, horizon: Timestamp, batch: usize, mut after_step: impl FnMut()) {
+        let state = e.index_state(I).unwrap();
+        let Some(epoch) = write(&state).begin_prune(horizon) else {
+            return;
+        };
+        let def = read(&state).def.clone();
+        let authority = e.authority(T).unwrap();
+        let mut after = None;
+        loop {
+            let b = read(&state).prune_batch(horizon, after, batch);
+            let Some(&last) = b.last() else { break };
+            after = Some(last);
+            let seqs: Vec<u64> = b.iter().map(|(_, s)| *s).collect();
+            let (applied, keep) = row_keeps(&*authority, &def, horizon, &seqs);
+            write(&state)
+                .apply_row_prune(epoch, horizon, applied, &seqs, &keep, &e.index_stats)
+                .unwrap();
+            after_step();
+        }
+    }
+
+    /// Phase 10 exit criterion 7 (indexes): with batches of 1–3 rows, the superset invariant
+    /// and exactness outside the dirty set hold after every step, and after a complete pass
+    /// without a concurrent pump the dirty set equals P0's (rows last touched at or below the
+    /// horizon that are reclaimed or settled leave it); `dirty`, `dirty_since` and
+    /// `dirty_by_ts` agree.
+    #[test]
+    fn per_row_prune_matches_p0_dirty_set() {
+        let mut passes = 0;
+        for seed in 0..60 {
+            let mut rng = ChaCha8Rng::seed_from_u64(seed);
+            let e = engine();
+            let batch = rng.random_range(1..=3);
+            let mut pins: Vec<ReadTxn<'_>> = Vec::new();
+            let mut next_id = 0_i64;
+            for _ in 0..60 {
+                match rng.random_range(0..10) {
+                    0..=5 => {
+                        let key = rng.random_range(0..next_id.max(1));
+                        let cat = rng.random_range(0..3);
+                        if rng.random_bool(0.3) {
+                            put(&e, next_id, cat);
+                            next_id += 1;
+                        } else if rng.random_bool(0.2) {
+                            let mut tx = e.begin();
+                            if let Some((rid, _)) = tx.get_by_pk(T, &Value::Int64(key)).unwrap() {
+                                tx.delete(T, rid).unwrap();
+                                tx.commit().unwrap();
+                            }
+                        } else {
+                            put(&e, key, cat);
+                        }
+                    }
+                    6 => pins.push(e.read_at(e.visible_ts()).unwrap()),
+                    7 if !pins.is_empty() => {
+                        pins.swap_remove(rng.random_range(0..pins.len()));
+                    }
+                    _ => {
+                        while e.maintain() != crate::Step::Idle {}
+                        let horizon = e.horizons().version;
+                        for a in e.authorities() {
+                            while a.prune(horizon, 2).more {}
+                        }
+                        let state = e.index_state(I).unwrap();
+                        let before: BTreeMap<u64, Timestamp> = read(&state).dirty_since.clone();
+                        prune_stepwise(&e, horizon, batch, || {
+                            for pin in &pins {
+                                check_superset(&e, pin.snapshot().read_ts);
+                            }
+                            check_superset(&e, e.visible_ts());
+                        });
+                        // P0's rule over the whole dirty set, with keep-sets of every row.
+                        let def = read(&state).def.clone();
+                        let all: Vec<u64> = before.keys().copied().collect();
+                        let (_, keep) = row_keeps(&*e.authority(T).unwrap(), &def, horizon, &all);
+                        let expected: BTreeMap<u64, Timestamp> = before
+                            .into_iter()
+                            .filter(|(seq, since)| {
+                                !(*since <= horizon && keep.get(seq).is_none_or(|k| k.settled))
+                            })
+                            .collect();
+                        let s = read(&state);
+                        if s.lifecycle != Lifecycle::Registered {
+                            assert_eq!(s.dirty_since, expected, "seed {seed}");
+                            passes += 1;
+                        }
+                        let by_ts: BTreeSet<(Timestamp, u64)> =
+                            s.dirty_since.iter().map(|(seq, ts)| (*ts, *seq)).collect();
+                        assert_eq!(s.dirty_by_ts, by_ts);
+                        let dirty: RoaringTreemap = s.dirty_since.keys().copied().collect();
+                        assert_eq!(*s.dirty, dirty);
+                    }
+                }
+            }
+        }
+        assert!(passes > 200, "complete passes checked: {passes}");
+    }
+
+    /// The RFC 8.4 per-row rule: a row pumped after its keep-set was captured (`dirty_since >
+    /// C`) is skipped: it stays dirty and keeps every bit.
+    #[test]
+    fn a_row_pumped_after_its_keep_set_is_skipped() {
+        let e = engine();
+        put(&e, 1, 0);
+        while e.maintain() != crate::Step::Idle {}
+        put(&e, 1, 1); // dirty: bits 0 and 1
+        while e.maintain() != crate::Step::Idle {}
+        let horizon = e.visible_ts();
+        let state = e.index_state(I).unwrap();
+        let epoch = write(&state).begin_prune(horizon).unwrap();
+        let def = read(&state).def.clone();
+        let seqs: Vec<u64> = read(&state)
+            .prune_batch(horizon, None, 8)
+            .iter()
+            .map(|(_, s)| *s)
+            .collect();
+        assert_eq!(seqs.len(), 1);
+        let (applied, keep) = row_keeps(&*e.authority(T).unwrap(), &def, horizon, &seqs);
+        put(&e, 1, 2); // a version after C, pumped before the filter
+        while e.maintain() != crate::Step::Idle {}
+        write(&state)
+            .apply_row_prune(epoch, horizon, applied, &seqs, &keep, &e.index_stats)
+            .unwrap();
+        let s = read(&state);
+        assert!(s.dirty.contains(seqs[0]), "still dirty");
+        for cat in 0..3 {
+            assert!(
+                s.bitmaps
+                    .get(&Value::Int64(cat))
+                    .is_some_and(|b| b.contains(seqs[0])),
+                "bit {cat} kept"
+            );
+        }
+        drop(s);
+        // Without the newer pump, the next pass prunes the old bits and cleans the row.
+        e.gc();
+        let s = read(&state);
+        assert!(!s.dirty.contains(seqs[0]));
+        assert!(
+            !s.bitmaps
+                .get(&Value::Int64(0))
+                .is_some_and(|b| b.contains(seqs[0]))
+        );
+    }
+
     #[test]
     fn superset_invariant_holds_through_commits_pumps_and_prunes() {
         let (mut checked, mut pruned, mut kept_for_older) = (0, 0, 0);
@@ -644,8 +893,11 @@ mod tests {
         eprintln!("covered checks {checked}, pruned {pruned}, kept for older {kept_for_older}");
         assert!(checked > 5_000, "covered checks: {checked}");
         assert!(pruned > 300, "bits pruned: {pruned}");
+        // Phase 10: only dirty rows last touched at or below the horizon are visited (rows
+        // with newer versions wait for a later pass), so fewer bits are counted as kept for
+        // an older version than by P0's whole-table rounds (observed 86 over 200 seeds).
         assert!(
-            kept_for_older > 600,
+            kept_for_older > 30,
             "bits kept for an older version: {kept_for_older}"
         );
     }
@@ -734,7 +986,9 @@ mod loom_tests {
     }
 
     /// Prune ∥ (commit of a new value, pump): the bit the pump sets for the new value survives
-    /// a prune whose keep-sets were computed before the commit.
+    /// a per-row prune whose keep-sets were computed before the commit (Phase 5 model, ported
+    /// to the Phase 10 per-row prune: a pump between keep-set capture and filter never loses a
+    /// bit).
     #[test]
     fn loom_prune_never_removes_a_bit_set_by_a_newer_pump() {
         for horizon in [2, 3] {
@@ -771,13 +1025,18 @@ mod loom_tests {
             let pumper = loom::thread::spawn(move || {
                 write(&ix).pump(8, &stats2);
             });
-            let (def, epoch) = {
-                let s = read(&state);
-                (s.def.clone(), s.epoch)
-            };
+            // The per-row prune (Phase 10): begin, batch, keep-sets, filter, each its own hold.
+            let h = Timestamp::new(horizon);
+            let def = read(&state).def.clone();
+            let epoch = write(&state).begin_prune(h).unwrap();
             let authority = read(&store).authority(T).clone();
-            let keep = KeepSets::compute(&*authority, &def, Timestamp::new(horizon), epoch);
-            write(&state).apply_prune(&keep, &stats);
+            let batch: Vec<u64> = read(&state)
+                .prune_batch(h, None, 8)
+                .iter()
+                .map(|(_, s)| *s)
+                .collect();
+            let (applied, keep) = row_keeps(&*authority, &def, h, &batch);
+            write(&state).apply_row_prune(epoch, h, applied, &batch, &keep, &stats);
             writer.join().unwrap();
             pumper.join().unwrap();
             let mut s = write(&state);
@@ -801,6 +1060,122 @@ mod loom_tests {
                 s.dirty.contains(0) || (!a && b),
                 "row 0 is clean but its bits are inexact (a {a}, b {b})"
             );
+        });
+    }
+
+    /// The read-guard model (Phase 10 spec, "Liveness of a snapshot") extended to the
+    /// representation prune steps: a reader (enter; index capture at 2; delta merge at 2 under
+    /// the projection lock, refused below the pruned bound; leave) against GC (exclude the
+    /// pin, compute the horizon, per-row index prune, delta coverage raise and one-entry
+    /// prune steps). The reader returns the snapshot at 2 or `SnapshotTooOld`, never pruned
+    /// data.
+    #[test]
+    fn loom_excluded_reader_never_sees_pruned_representations() {
+        use crate::clock::{MonoTime, SimClock};
+        use crate::registry::{PinKind, SnapshotRegistry};
+        use nexdb_column::{DeltaStore, Overlay, Segment};
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = Some(3);
+        builder.check(|| {
+            let (store, mut index, sub) = setup(); // row 0 = "a" at 2, index built at 2
+            let stats = std::sync::Arc::new(IndexStats::default());
+            let record = commit(3, "b");
+            store.apply_commit(&record);
+            sub.push(std::sync::Arc::new(Record::Commit(record)));
+            index.pump(8, &stats); // bits a and b, row 0 dirty since 3
+            // A projection delta of row 0: values 2 at 2, 3 at 3, over an empty segment.
+            let segment = Segment::build(Timestamp::new(1), &[DataType::Int64], 4, Vec::new());
+            let mut delta = DeltaStore::for_segment(&segment);
+            for t in [2, 3] {
+                delta.apply(
+                    RowId::new(PartitionId::ZERO, 0),
+                    Timestamp::new(t),
+                    Some(&[Value::Int64(i64::try_from(t).unwrap())]),
+                );
+            }
+            let projection = Arc::new(RwLock::new((delta, Timestamp::ZERO)));
+            let index = Arc::new(RwLock::new(index));
+            let clock = SimClock::new();
+            let visible = Arc::new(AtomicU64::new(2));
+            let r = SnapshotRegistry::new();
+            let pin = Arc::new(SnapshotRegistry::pin_current(
+                &r,
+                &visible,
+                PinKind::ReadOnly,
+                &*clock,
+            ));
+            visible.store(3, Ordering::Release);
+            let authority = store.authority(T).clone();
+            let (ix, pr, v, r2, p, st) = (
+                index.clone(),
+                projection.clone(),
+                visible.clone(),
+                r.clone(),
+                pin.clone(),
+                stats.clone(),
+            );
+            let gc = loom::thread::spawn(move || {
+                r2.exclude(&p, &v);
+                let h = r2
+                    .horizons(&v, MonoTime(0), std::time::Duration::MAX)
+                    .version;
+                let def = read(&ix).def.clone();
+                let epoch = write(&ix).begin_prune(h).unwrap();
+                let batch: Vec<u64> = read(&ix)
+                    .prune_batch(h, None, 1)
+                    .iter()
+                    .map(|(_, s)| *s)
+                    .collect();
+                let (applied, keep) = row_keeps(&*authority, &def, h, &batch);
+                write(&ix).apply_row_prune(epoch, h, applied, &batch, &keep, &st);
+                {
+                    let mut w = write(&pr);
+                    w.1 = w.1.max(h);
+                }
+                while write(&pr).0.prune_step(h, 1).more {}
+            });
+            let at = Timestamp::new(2);
+            let reader = || -> nexdb_core::Result<(bool, Vec<(RowId, Vec<Value>)>)> {
+                pin.check_live()?; // enter
+                let bit = capture(&LockStats::default(), &index, at)
+                    .map_err(|_| nexdb_core::Error::NotCovered {
+                        table: T,
+                        requested: at,
+                        coverage: None,
+                    })
+                    .map(|c| {
+                        c.bitmaps
+                            .get(&Value::text("a"))
+                            .is_some_and(|b| b.contains(0))
+                    });
+                let rows = {
+                    let p = read(&projection);
+                    (p.1 <= at).then(|| {
+                        p.0.merge_scan(&segment, at, &[0], None, &Overlay::new())
+                            .0
+                            .rows()
+                    })
+                };
+                pin.check_live()?; // leave: discards the results or errors above
+                let bit = bit?;
+                let rows = rows.expect("covered while live");
+                Ok((bit, rows))
+            };
+            match reader() {
+                Ok((bit, rows)) => {
+                    assert!(bit, "row 0 = a at 2 has its bit");
+                    assert_eq!(
+                        rows,
+                        vec![(RowId::new(PartitionId::ZERO, 0), vec![Value::Int64(2)])],
+                        "the delta at 2"
+                    );
+                }
+                Err(e) => assert!(
+                    matches!(e, nexdb_core::Error::SnapshotTooOld { .. }),
+                    "{e:?}"
+                ),
+            }
+            gc.join().unwrap();
         });
     }
 

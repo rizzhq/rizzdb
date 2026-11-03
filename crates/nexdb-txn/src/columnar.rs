@@ -279,19 +279,22 @@ impl Authority for AppendOnlyColumnar {
             .live_bytes
     }
 
-    fn retained_at(
+    fn retained_rows(
         &self,
         _horizon: Timestamp,
+        rows: &[RowId],
     ) -> (Timestamp, Vec<(RowId, Vec<(Timestamp, Option<Row>)>)>) {
         assert_outside_commit_section();
         let mut c = self.locks.read(&self.chunks, LockClass::Authority);
-        let rows: Vec<_> = c
-            .slots
+        let retained: Vec<_> = rows
             .iter()
-            .map(|(id, slot)| (*id, vec![(c.commit_ts[*slot], Some(c.row(*slot)))]))
+            .filter_map(|id| {
+                let slot = *c.slots.get(id)?;
+                Some((*id, vec![(c.commit_ts[slot], Some(c.row(slot)))]))
+            })
             .collect();
-        c.work(rows.len()); // keep-set rows (ADR 0019)
-        (c.applied_through, rows)
+        c.work(rows.len()); // rows (ADR 0019)
+        (c.applied_through, retained)
     }
 
     fn restore(&self, id: RowId, commit_ts: Timestamp, row: Row) {

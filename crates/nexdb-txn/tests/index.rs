@@ -371,7 +371,9 @@ fn gc_prunes_bits_but_keeps_those_a_retained_version_needs() {
         0,
         "the pin still sees 1 = a and 3 = b"
     );
-    assert!(stat(&e, |s| &s.bits_kept_for_older) >= 2);
+    // Rows 1 and 3 changed after the horizon: the per-row prune leaves them for a later pass
+    // (Phase 10), so nothing is counted as kept for an older version yet.
+    assert_eq!(stat(&e, |s| &s.bits_kept_for_older), 0);
     assert_same(&e, pin.snapshot().read_ts);
     drop(pin);
     e.gc();

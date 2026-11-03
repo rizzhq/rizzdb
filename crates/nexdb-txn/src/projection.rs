@@ -279,6 +279,9 @@ impl EngineInner {
                 );
                 if p.epoch == s.epoch && p.t0 >= t0 {
                     s.delta = s.delta.after(p.t0, &p.segment);
+                    // Exempt work until Phase 11 (Phase 10 spec): delta versions copied.
+                    let copied = s.delta.version_count();
+                    s.exempt_work(copied);
                     s.complete_through = s.complete_through.max(p.t0);
                     s.segment = Some(p.segment);
                     s.from_compaction = true;
@@ -321,12 +324,26 @@ impl EngineInner {
     }
 
     /// Prunes every projection's delta at `horizon` (called by GC after the store lock is
-    /// released).
+    /// released; Phase 10 spec, "Incremental representation prunes"): first the coverage
+    /// lower bound rises (before anything is removed), then steps of at most `work_batch`
+    /// change-list entries, one write hold each, then slot compaction if due (exempt work).
     pub(crate) fn prune_projections(&self, horizon: Timestamp) {
         for state in self.projection_states() {
+            {
+                let mut s = self.locks.write(&state, LockClass::Projection);
+                s.pruned = s.pruned.max(horizon);
+            }
+            loop {
+                let mut s = self.locks.write(&state, LockClass::Projection);
+                let step = s.delta.prune_step(horizon, self.work_batch());
+                s.work(step.work);
+                if !step.more {
+                    break;
+                }
+            }
             let mut s = self.locks.write(&state, LockClass::Projection);
-            s.delta.prune(horizon);
-            s.pruned = s.pruned.max(horizon);
+            let copied = s.delta.compact_slots();
+            s.exempt_work(copied);
         }
     }
 
