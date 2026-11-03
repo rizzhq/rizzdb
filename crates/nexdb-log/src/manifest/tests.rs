@@ -912,7 +912,7 @@ fn edits_apply_to_the_current_entry() {
         live_bytes: ts * 100,
     };
     let first = add(
-        vec![run_ref(1, 1, 3), run_ref(2, 1, 4)],
+        vec![run_ref(1, 1, 3), run_ref(2, 4, 4)],
         vec![run_ref(3, 2, 4)],
         4,
     )
@@ -964,7 +964,7 @@ fn edits_apply_to_the_current_entry() {
     // Runs the entry already names are skipped (a flush install named them between a
     // checkpoint's write and its install); below `replay_from` with nothing left to add the
     // edit keeps `replay_from`, `next_sequence` and `live_bytes`.
-    let stale = add(vec![run_ref(2, 1, 4)], vec![run_ref(3, 2, 4)], 4)
+    let stale = add(vec![run_ref(2, 4, 4)], vec![run_ref(3, 2, 4)], 4)
         .apply(t, Some(&second))
         .unwrap();
     assert_eq!(stale, second);
@@ -984,6 +984,13 @@ fn edits_apply_to_the_current_entry() {
         .contains("at 5 below its replay_from 6")
     );
 
+    // Review of 13b item 5: below `replay_from`, runs at or below it are covered by the
+    // entry (a flush install named them, a compaction may have removed them since) and are
+    // dropped, not re-added; a run above it still fails.
+    assert_eq!(
+        add(vec![run_ref(9, 5, 6)], vec![run_ref(8, 3, 5)], 5).apply(t, Some(&second)),
+        Ok(second.clone())
+    );
     // ApplyLevelEdit: removes inputs, adds outputs by key (levels ≥ 1) or at the first removed
     // level-0 place; stale and full-state edits are rejected; the other tree is untouched.
     let keyed = |id, min: &[u8], max: &[u8]| RunRef {
@@ -1016,7 +1023,7 @@ fn edits_apply_to_the_current_entry() {
         (c.replay_from, c.next_sequence, c.live_bytes),
         (e.replay_from, e.next_sequence, e.live_bytes)
     );
-    let gc = level_edit(LsmTreeKind::Rows, vec![(0, 2)], 0, vec![run_ref(12, 1, 4)])
+    let gc = level_edit(LsmTreeKind::Rows, vec![(0, 2)], 0, vec![run_ref(12, 4, 4)])
         .apply(t, Some(&second))
         .unwrap();
     let TableComponent::Lsm(g) = &gc else {
@@ -1046,6 +1053,21 @@ fn edits_apply_to_the_current_entry() {
             .unwrap_err()
             .contains("without an entry")
     );
+    // The shape `nexdb_lsm::Levels` builds is checked before an install: level 0 strictly
+    // ordered by timestamps, no run named twice.
+    assert!(
+        level_edit(LsmTreeKind::Rows, vec![(0, 2)], 0, vec![run_ref(12, 3, 4)])
+            .apply(t, Some(&second))
+            .unwrap_err()
+            .contains("not above run 1")
+    );
+    assert!(
+        level_edit(LsmTreeKind::Rows, vec![], 1, vec![run_ref(3, 2, 4)])
+            .apply(t, Some(&second))
+            .unwrap_err()
+            .contains("named twice")
+    );
+
     // A result breaking a level rule (overlapping runs in level 1) is rejected.
     assert!(
         err(

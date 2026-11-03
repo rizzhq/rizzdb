@@ -107,10 +107,10 @@ pub mod rank {
     pub const MANIFEST: u8 = 6;
     /// An authority's lock (and its component cell).
     pub const AUTHORITY: u8 = 7;
-    /// An LSM authority's `install` mutex and its root cell (Phase 13b, `LockClass::Lsm`;
-    /// equal ranks allowed: the root cell is taken under `install`).
+    /// An LSM authority's `install` mutex (Phase 13b, `LockClass::Lsm`).
     pub const LSM: u8 = 8;
-    /// Root cells of the representations.
+    /// Root cells of the representations, and the LSM root cells (timed as `LockClass::Lsm`,
+    /// ranked here: taken under `install`; review of 13b item 5).
     pub const ROOT: u8 = 9;
     /// Leaves: registry, subscription queues, retire queue, representation map locks.
     pub const LEAF: u8 = 10;
@@ -154,9 +154,7 @@ pub(crate) fn ranked(r: u8) -> RankGuard {
             let mut held = held.borrow_mut();
             if let Some(&top) = held.iter().max() {
                 assert!(
-                    r > top
-                        || (r == top
-                            && (r == rank::AUTHORITY || r == rank::LSM || r == rank::LEAF)),
+                    r > top || (r == top && (r == rank::AUTHORITY || r == rank::LEAF)),
                     "engine bug: lock of rank {r} taken while holding rank {top} (held: {held:?})"
                 );
             }
@@ -451,14 +449,26 @@ impl LockStats {
 
     /// Acquires a lock through `try_acquire` (no wait) or else `acquire` (timing the wait),
     /// recording as `class` when enabled.
-    #[allow(clippy::disallowed_methods)] // Phase 10 spec, "Clock seam": measurement only
     fn acquire<'a, G>(
         &'a self,
         class: LockClass,
         try_acquire: impl FnOnce() -> Option<G>,
         acquire: impl FnOnce() -> G,
     ) -> Timed<'a, G> {
-        let rank = ranked(class.rank());
+        self.acquire_ranked(class, class.rank(), try_acquire, acquire)
+    }
+
+    /// [`LockStats::acquire`] with an explicit rank (a lock timed as `class` but ranked apart,
+    /// such as the LSM root cells).
+    #[allow(clippy::disallowed_methods)] // Phase 10 spec, "Clock seam": measurement only
+    fn acquire_ranked<'a, G>(
+        &'a self,
+        class: LockClass,
+        rank: u8,
+        try_acquire: impl FnOnce() -> Option<G>,
+        acquire: impl FnOnce() -> G,
+    ) -> Timed<'a, G> {
+        let rank = ranked(rank);
         if !self.enabled {
             return Timed {
                 guard: Some(acquire()),
@@ -515,6 +525,16 @@ impl LockStats {
         class: LockClass,
     ) -> Timed<'a, MutexGuard<'a, T>> {
         self.acquire(class, || m.try_lock().ok(), || lock(m))
+    }
+
+    /// [`LockStats::lock`] ranked as `rank` instead of the class's rank.
+    pub(crate) fn lock_ranked<'a, T>(
+        &'a self,
+        m: &'a Mutex<T>,
+        class: LockClass,
+        rank: u8,
+    ) -> Timed<'a, MutexGuard<'a, T>> {
+        self.acquire_ranked(class, rank, || m.try_lock().ok(), || lock(m))
     }
 
     /// Locks a std mutex that reports poisoning (the commit mutex), timed as `class`; `None`
