@@ -67,13 +67,14 @@ pub struct IndexStats {
     pub bits_kept_for_older: AtomicUsize,
     /// Prune rounds in which at least one bit was kept only for an older version.
     pub prune_rounds_kept_for_older: AtomicUsize,
-    /// Pumps that had to copy the bitmaps because a query held them (copy-on-write).
+    /// Pumps and prunes that had to copy the bitmaps because a query held them
+    /// (copy-on-write).
     pub bitmap_clones: AtomicUsize,
     /// Prune rounds skipped because the index moved past the computed keep-sets.
     pub prunes_skipped: AtomicUsize,
     /// Candidates in the dirty set, rechecked against the row store (Phase 7c).
     pub rechecked: AtomicUsize,
-    /// Pumps that had to copy the dirty set because a query held it.
+    /// Pumps and prunes that had to copy the dirty set because a query held it.
     pub dirty_clones: AtomicUsize,
     /// Index scans whose columns came from a projection.
     pub projection_fetches: AtomicUsize,
@@ -277,6 +278,7 @@ impl IndexState {
         let mut exempt = 0;
         if !removals.is_empty() {
             if std::sync::Arc::strong_count(&self.bitmaps) > 1 {
+                stats.bitmap_clones.fetch_add(1, Ordering::Relaxed);
                 exempt += containers(&self.bitmaps);
             }
             let bitmaps = std::sync::Arc::make_mut(&mut self.bitmaps);
@@ -298,6 +300,7 @@ impl IndexState {
             .collect();
         if !clean.is_empty() {
             if std::sync::Arc::strong_count(&self.dirty) > 1 {
+                stats.dirty_clones.fetch_add(1, Ordering::Relaxed);
                 exempt += self.dirty_since.len();
             }
             let dirty = std::sync::Arc::make_mut(&mut self.dirty);
@@ -449,7 +452,11 @@ impl EngineInner {
             true
         } else {
             let mut s = self.locks.write(state, LockClass::Index);
-            let (progress, exempt) = s.pump(self.config.pump_batch, &self.index_stats);
+            let before = s.complete_through.get();
+            let (progress, exempt) = s.pump(self.pump_batch(), &self.index_stats);
+            // Work: records pumped (ADR 0019 items).
+            let records = s.complete_through.get().saturating_sub(before);
+            s.work(usize::try_from(records).unwrap_or(usize::MAX));
             s.exempt_work(exempt);
             progress
         };

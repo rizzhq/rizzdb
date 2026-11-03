@@ -533,6 +533,12 @@ impl EngineInner {
         Some(CommitGuard { timed, _flag: flag })
     }
 
+    /// Records a maintenance step pumps per representation: `pump_batch`, at most
+    /// `work_batch` (ADR 0019: a record is one item).
+    pub(crate) fn pump_batch(&self) -> usize {
+        self.config.pump_batch.min(self.config.work_batch).max(1)
+    }
+
     /// The batch size of bounded operations (`EngineConfig::work_batch`).
     pub(crate) fn work_batch(&self) -> usize {
         self.config.work_batch.max(1)

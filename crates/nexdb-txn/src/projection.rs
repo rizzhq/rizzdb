@@ -256,10 +256,15 @@ impl EngineInner {
             };
             return true;
         }
-        let mut progress = self
-            .locks
-            .write(state, LockClass::Projection)
-            .pump(self.config.pump_batch, &self.projection_stats);
+        let mut progress = {
+            let mut s = self.locks.write(state, LockClass::Projection);
+            let before = s.last_received.get();
+            let progress = s.pump(self.pump_batch(), &self.projection_stats);
+            // Work: records pumped (ADR 0019 items).
+            let records = s.last_received.get().saturating_sub(before);
+            s.work(usize::try_from(records).unwrap_or(usize::MAX));
+            progress
+        };
         // Compaction Finish, or Begin.
         let (pending, requested, epoch) = {
             let s = self.locks.read(state, LockClass::Projection);

@@ -620,6 +620,15 @@ pub struct Latencies {
     /// Per lock class, recorded during the run only (ADR 0019; empty with lock statistics
     /// off).
     pub locks: Vec<LockLine>,
+    /// Single-row commit latency (Phase 10 spec): duration of the `commit()` call of
+    /// transactions with one mutation, p50 / p99 / p99.9, and the count.
+    pub single_row_commit: ([Duration; 3], usize),
+    /// Index lag behind `visible_ts` in commits, sampled every 10 ms: p50 / p99 / max while
+    /// a projection compaction was in progress, and while none was (F4), with sample counts.
+    pub index_lag: [([u64; 3], usize); 2],
+    /// Index pumps and prunes that copied the bitmaps / the dirty set because a query held
+    /// them (copy-on-write; exempt work, the attribution of long `Index` holds).
+    pub index_clones: [usize; 2],
 }
 
 /// One lock class of the latency run (Phase 8 exit criterion 5).
@@ -637,6 +646,8 @@ pub struct LockLine {
     pub wait: [Duration; 2],
     /// Maximum work (rows) per hold since engine start.
     pub max_work: u64,
+    /// Maximum exempt work per hold since engine start (Phase 10 spec, "Exempt work").
+    pub max_exempt_work: u64,
     /// The hold-time histogram during the run, as (bucket upper bound in µs, holds), non-empty
     /// buckets only.
     pub histogram: Vec<(u64, u64)>,
@@ -676,6 +687,7 @@ fn lock_lines(
                     d.wait_max,
                 ],
                 max_work: d.max_work,
+                max_exempt_work: d.max_exempt_work,
                 histogram: d
                     .histogram
                     .iter()
@@ -730,6 +742,8 @@ pub fn latency(
     let not_covered: Mutex<BTreeMap<&'static str, usize>> = Mutex::new(BTreeMap::new());
     let pins: Mutex<Vec<Duration>> = Mutex::new(Vec::new());
     let backlogs: Mutex<(Vec<usize>, Vec<usize>)> = Mutex::new((Vec::new(), Vec::new()));
+    // Index lag samples: (during a compaction, without).
+    let lags: Mutex<(Vec<u64>, Vec<u64>)> = Mutex::new((Vec::new(), Vec::new()));
     let next_id = std::sync::atomic::AtomicI64::new(rows);
     let started = Instant::now();
     let record = |name: &'static str, d: Duration| {
@@ -776,10 +790,17 @@ pub fn latency(
                             tx.update(ITEMS, rid, row).expect("update");
                         }
                     }
-                    if let Ok(Some(_)) = tx.commit() {
+                    let single_row = bytes > 0; // exactly one mutation
+                    let t = Instant::now();
+                    let result = tx.commit();
+                    let commit_call = t.elapsed();
+                    if let Ok(Some(_)) = result {
                         logical.fetch_add(bytes, Ordering::Relaxed);
                         commits.fetch_add(1, Ordering::Relaxed);
                         record("write txn (from intended start)", intended.elapsed());
+                        if single_row {
+                            record("single-row commit() call", commit_call);
+                        }
                     }
                 }
             });
@@ -804,7 +825,7 @@ pub fn latency(
                 let mut rng = ChaCha8Rng::seed_from_u64(seed * 10 + 5 + r);
                 while !done.load(Ordering::Acquire) {
                     let pinned = Instant::now();
-                    let tx = engine.begin();
+                    let tx = engine.begin_read_only();
                     let t = Instant::now();
                     match rng.random_range(0..10) {
                         0..=6 => {
@@ -844,6 +865,18 @@ pub fn latency(
                 (now, now, now, now);
             while started.elapsed() < window {
                 std::thread::sleep(Duration::from_millis(10));
+                {
+                    let compacting = engine.pin_ages().compaction.count > 0;
+                    let visible = engine.visible_ts().get();
+                    let upper = engine.index_coverage(INDEX).map_or(0, |c| c.upper.get());
+                    let mut l = lags.lock().expect("lags");
+                    let lag = visible.saturating_sub(upper);
+                    if compacting {
+                        l.0.push(lag)
+                    } else {
+                        l.1.push(lag)
+                    }
+                }
                 if last_sample.elapsed() >= Duration::from_millis(100) {
                     validator.drain();
                     engine.gc();
@@ -875,11 +908,38 @@ pub fn latency(
         });
     });
     let elapsed = started.elapsed().as_secs_f64();
+    let lag_line = |mut v: Vec<u64>| {
+        v.sort_unstable();
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            clippy::cast_precision_loss
+        )]
+        let at = |q: f64| {
+            v.get(((v.len().max(1) - 1) as f64 * q) as usize)
+                .copied()
+                .unwrap_or(0)
+        };
+        ([at(0.5), at(0.99), v.last().copied().unwrap_or(0)], v.len())
+    };
+    let (during, without) = lags.into_inner().expect("lags");
+    let index_lag = [lag_line(during), lag_line(without)];
     let mut out = Latencies {
         not_covered: not_covered.into_inner().expect("not covered"),
+        index_lag,
         ..Latencies::default()
     };
     for (name, v) in samples.into_inner().expect("samples") {
+        if name == "single-row commit() call" {
+            out.single_row_commit = (
+                [
+                    percentile(&v, 50.0),
+                    percentile(&v, 99.0),
+                    percentile(&v, 99.9),
+                ],
+                v.len(),
+            );
+        }
         out.ops.insert(
             name,
             (
@@ -928,6 +988,10 @@ pub fn latency(
         out.commits_per_s = commits.load(Ordering::Relaxed) as f64 / elapsed;
     }
     out.locks = lock_lines(&locks0, engine.lock_stats());
+    out.index_clones = [
+        engine.index_stats().bitmap_clones.load(Ordering::Relaxed),
+        engine.index_stats().dirty_clones.load(Ordering::Relaxed),
+    ];
     drop(engine);
     assert!(executor.panics().is_empty(), "{:?}", executor.panics());
     println!("latency run: {out:#?}");

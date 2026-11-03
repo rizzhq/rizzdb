@@ -80,6 +80,14 @@ impl CrossCheck {
     }
 }
 
+/// What the commit pipeline's `prepare` phase computes outside the commit section.
+struct Prepared {
+    /// Each write's key, in write-set order.
+    keys: Vec<Value>,
+    /// The record's mutations, in write-set order.
+    mutations: Vec<RowMutation>,
+}
+
 /// Commit steps 2–3 (Phase 10 spec, "Two horizons and the commit section"; the order is the
 /// protocol): load the published conflict horizon, prune the recent-change table up to it,
 /// **then** check the transaction's liveness. If `live` passes, the horizon loaded was not
@@ -1290,6 +1298,10 @@ impl<'e> Txn<'e> {
             // ADR 0017: "at commit past it" — the age limit applies to every read-write commit.
             return (self.enter().map(|()| None), None);
         }
+        // The commit pipeline (Phase 10 spec, RFC question 8): `prepare` outside the commit
+        // section, then `validate_and_assign`, `write` and `publish` inside it. Group commit,
+        // if adopted, changes only how `write` is batched.
+        let prepared = self.prepare();
         let engine = self.engine;
         let Some(mut section) = engine.commit_section() else {
             return (Err(Error::Poisoned), None);
@@ -1298,25 +1310,31 @@ impl<'e> Txn<'e> {
             return (Err(Error::Poisoned), None);
         }
         let decided = Timestamp::new(engine.visible_ts.load(Ordering::Acquire));
-
-        // Steps 2–3: prune the recent-change table up to the published conflict horizon
-        // (budget: at least as many items as this commit can record, so the table stays
-        // bounded at any commit size, Phase 8 review finding 1), then liveness: an expired or
-        // excluded transaction fails with `SnapshotTooOld`, not counted as a conflict.
-        if let Err(e) = prune_then_check_liveness(
-            &mut section.conflicts,
-            &engine.conflict_horizon,
-            crate::conflict::prune_budget(engine.config.conflict_prune_batch, self.writes.len()),
-            || self.enter(),
+        let record = match self.validate_and_assign(
+            &mut section,
+            prepared.mutations,
+            &prepared.keys,
+            decided,
         ) {
+            Ok(record) => record,
+            Err(e) => return (Err(e), Some(decided)),
+        };
+        if let Err(e) = Self::write(engine, &mut section, &record) {
             return (Err(e), Some(decided));
         }
-        // Step 4: validation against the recent-change table (ADR 0017), row conflicts first,
-        // then key conflicts.
-        let (catalog_version, keys) = {
-            let store = engine.store_read();
-            let keys: Vec<Value> = self
-                .writes
+        let commit_ts = record.commit_ts();
+        self.publish(&mut section, record, prepared.keys);
+        drop(section);
+        drop(self.pin);
+        (Ok(Some(commit_ts)), Some(decided))
+    }
+
+    /// Pipeline phase 1, outside the commit section: the record's mutations and each write's
+    /// key (at the snapshot's catalog version, which the transaction's checks used).
+    fn prepare(&self) -> Prepared {
+        let keys: Vec<Value> = {
+            let store = self.engine.store_read();
+            self.writes
                 .iter()
                 .map(|((t, _), op)| match op {
                     WriteOp::Insert(row) | WriteOp::Update(row) => {
@@ -1328,22 +1346,8 @@ impl<'e> Txn<'e> {
                     }
                     WriteOp::Delete(key) => key.clone(),
                 })
-                .collect();
-            (store.catalog.latest_catalog_version(), keys)
+                .collect()
         };
-        let conflict = self.find_conflict(&section.conflicts, &keys);
-        if cfg!(debug_assertions) {
-            // Under the read guard: an exclusion during the cross-check voids its verdict, and
-            // the commit fails as too old.
-            let verdict = self.cross_check(&keys);
-            if let Err(e) = self.pin.check_live() {
-                return (Err(e), Some(decided));
-            }
-            verdict.assert_agrees(conflict.as_ref(), self.snapshot.read_ts);
-        }
-        if let Some((table, target)) = conflict {
-            return (Err(Error::WriteConflict { table, target }), Some(decided));
-        }
         let mutations: Vec<RowMutation> = self
             .writes
             .iter()
@@ -1356,31 +1360,80 @@ impl<'e> Txn<'e> {
                 },
             })
             .collect();
+        Prepared { keys, mutations }
+    }
 
-        // Durable append.
+    /// Pipeline phase 2, in the commit section: prune the recent-change table, check liveness,
+    /// validate, assign `commit_ts` (`decided + 1`) and build the record.
+    fn validate_and_assign(
+        &self,
+        section: &mut crate::CommitGuard<'_>,
+        mutations: Vec<RowMutation>,
+        keys: &[Value],
+        decided: Timestamp,
+    ) -> Result<Record> {
+        let engine = self.engine;
+        // Steps 2–3: prune the recent-change table up to the published conflict horizon
+        // (budget: at least as many items as this commit can record, so the table stays
+        // bounded at any commit size, Phase 8 review finding 1), then liveness: an expired or
+        // excluded transaction fails with `SnapshotTooOld`, not counted as a conflict.
+        prune_then_check_liveness(
+            &mut section.conflicts,
+            &engine.conflict_horizon,
+            crate::conflict::prune_budget(engine.config.conflict_prune_batch, self.writes.len()),
+            || self.enter(),
+        )?;
+        // Step 4: validation against the recent-change table (ADR 0017), row conflicts first,
+        // then key conflicts.
+        let conflict = self.find_conflict(&section.conflicts, keys);
+        if cfg!(debug_assertions) {
+            // Under the read guard: an exclusion during the cross-check voids its verdict, and
+            // the commit fails as too old.
+            let verdict = self.cross_check(keys);
+            self.pin.check_live()?;
+            verdict.assert_agrees(conflict.as_ref(), self.snapshot.read_ts);
+        }
+        if let Some((table, target)) = conflict {
+            return Err(Error::WriteConflict { table, target });
+        }
+        let catalog_version = engine.store_read().catalog.latest_catalog_version();
         let commit_ts = section.durable.meta().visible_ts.next();
         assert_eq!(
             commit_ts,
             decided.next(),
             "durable and published timestamps agree"
         );
-        let record = Record::Commit(CommitRecord {
+        Ok(Record::Commit(CommitRecord {
             commit_ts,
             txn_id: self.txn_id,
             catalog_version,
             mutations,
-        });
-        match section.durable.commit(&record) {
-            Ok(()) => {}
+        }))
+    }
+
+    /// Pipeline phase 3, in the commit section: the durable append (WAL write and sync). An
+    /// unknown outcome poisons the engine.
+    fn write(
+        engine: &EngineInner,
+        section: &mut crate::CommitGuard<'_>,
+        record: &Record,
+    ) -> Result<()> {
+        match section.durable.commit(record) {
+            Ok(()) => Ok(()),
             Err(Error::CommitOutcomeUnknown) => {
                 engine.poisoned.store(true, Ordering::Release);
-                return (Err(Error::CommitOutcomeUnknown), Some(decided));
+                Err(Error::CommitOutcomeUnknown)
             }
-            Err(e @ Error::TransactionTooLarge { .. }) => return (Err(e), Some(decided)),
+            Err(e @ Error::TransactionTooLarge { .. }) => Err(e),
             Err(e) => panic!("engine bug: durable layer rejected a validated commit: {e}"),
         }
+    }
 
-        // Record the changes, apply, publish.
+    /// Pipeline phase 4, in the commit section: record the changes in the recent-change
+    /// table, apply to the authorities, push to the commit stream, publish `visible_ts`.
+    fn publish(&self, section: &mut crate::CommitGuard<'_>, record: Record, keys: Vec<Value>) {
+        let engine = self.engine;
+        let commit_ts = record.commit_ts();
         section.conflicts.record(
             commit_ts,
             self.writes
@@ -1400,9 +1453,6 @@ impl<'e> Txn<'e> {
             },
             || section.publish(&record),
         );
-        drop(section);
-        drop(self.pin);
-        (Ok(Some(commit_ts)), Some(decided))
     }
 }
 
