@@ -541,7 +541,8 @@ fn replaying_a_row_level_violation_names_the_record() {
         db.commit(&bad).unwrap();
         assert_eq!(db.meta().visible_ts, Timestamp::new(3), "acknowledged");
         drop(db);
-        let Err(Error::WalCorrupted { reason, .. }) = Durable::open(Arc::new(vfs), config(256))
+        let Err(Error::WalCorrupted { reason, .. }) =
+            MirroredDurable::open(Arc::new(vfs), config(256))
         else {
             panic!("recovery must fail on {bad:?}");
         };
@@ -618,17 +619,17 @@ fn split_durable_writes_the_same_checkpoints_as_the_mirror() {
         }
     }
     drop((durable, checkpointer));
-    let opened = Durable::open(Arc::new(split_vfs), config(256)).unwrap();
-    assert_eq!(&opened.state, mirror.state());
-    assert_eq!(opened.durable.meta(), &mirror.state().meta());
+    let opened = MirroredDurable::open(Arc::new(split_vfs), config(256)).unwrap();
+    assert_eq!(opened.state(), mirror.state());
+    assert_eq!(opened.meta(), &mirror.state().meta());
     assert_eq!(
-        opened.checkpointer.current().checkpoint_ts,
+        opened.checkpointer().current().checkpoint_ts,
         Timestamp::new(9)
     );
     assert_eq!(
-        opened.durable.recovery_report().replayed,
+        opened.recovery_report().replayed,
         0,
         "checkpoint at the last record"
     );
-    assert!(!opened.durable.poisoned());
+    assert!(!opened.poisoned());
 }

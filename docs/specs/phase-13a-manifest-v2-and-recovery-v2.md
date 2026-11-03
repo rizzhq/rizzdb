@@ -1152,6 +1152,45 @@ Clarifications made during implementation (added by implementation commits).
    interrupts may be an install under the manifest mutex, which a committing thread never
    holds (the rank check caught the same-thread commit).
 
+**Item 5b** (decided by agent judgment (delegated 2026-11-02)):
+
+1. **Driver** (`nexdb_txn::recovery`): `open` runs `plan` → `EngineReplay::open` (every table's
+   authority from its component) → `extend_lease_before_replay` → `replay` (policy
+   `EngineConfig::durable.invalid_record`) → `end_replay` → re-persist → `finish` →
+   `EngineInner::from_parts`. `Durable::open` and `Opened` are gone (`Opened::state` with them);
+   `MirroredDurable::open` calls the full-state driver directly and gains `checkpointer()` and
+   `into_parts()` for `nexdb-log`'s tests. `Engine::recovery_report()` exposes the report;
+   `nexdb_txn` re-exports `InvalidRecordPolicy` and `Truncation`.
+2. **One row-rule implementation:** `recovery::RowLookup` (`def`, `live` → `OwnedPrev`,
+   `key_taken`, `supports_updates`) and `validate_commit_rows` are used by
+   `DurableState::validate`, `FullStateTarget` and `EngineReplay`, so the engine's verdicts are
+   literally the log's. Added rule (the storage-kind rule of 13a): an update or delete of a row
+   of a table whose authority does not support updates (the columnar test authority) is a
+   row-level violation ("update or delete of a row of an insert-only table"), so the policy
+   decides instead of the append-only authority's `unreachable!`.
+3. **Validation reads** are at the authority's `applied_through`, which is the table's state at
+   `ts − 1` (every replayed record below `ts` touching it was applied, none above): replay
+   applies only the records touching a table, so `applied_through` lags `ts − 1` and a read at
+   `ts − 1` would be outside the coverage the authorities assert. `end_replay` then sets coverage
+   to `[visible_ts, visible_ts]`. Both authorities' `apply` raises `next_sequence` with
+   `fetch_max(sequence + 1)` (ADR 0018's "above every replayed `RowId`"; a no-op at runtime).
+4. **Open:** `EngineInner::open_authority` (next to `new_authority`, the only places naming
+   authority types) builds the authority for a full-state entry with `opened_at(replay_from)`
+   and streams rows with the crate-private `load_row` (a repeated `RowId` or primary key →
+   `CheckpointCorrupted` naming the file); an upgraded P0 table takes its rows from `legacy`; an
+   LSM entry → `Unsupported` "table <name> is stored as an LSM tree". A replayed `CreateTable`
+   (`kind_version` 1) gets `new_authority` with the configured kind and no component.
+5. **Re-persist** is the engine checkpoint's write-and-install (now a free function shared with
+   `checkpoint()`) over a capture built from the recovered authorities (`pin: None`: nothing runs
+   before the engine starts), installed whenever it is needed (replayed, torn, upgraded or
+   truncated) without the runtime no-op test: dirty tables are written, clean ones carried
+   forward, every component ends at `visible_ts`. `RecoveryReport::checkpointed` is that
+   condition.
+6. **Catalog history:** the plan's history as extended by replay becomes `CommitSection::history`
+   and the store's catalog is built from its records (their versions and timestamps);
+   `CatalogHistory::from_meta` is no longer used by the engine (only the format 1 upgrade in
+   `plan`), so open cannot fail after recovery changed the directory (5a review, finding 4).
+
 ## Review log
 
 | Item | Source | Finding (file:line) | Resolution |

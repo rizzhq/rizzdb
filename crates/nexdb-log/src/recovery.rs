@@ -18,7 +18,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use nexdb_core::{Error, Result, TableDef, TableId, Timestamp, TxnId, Value};
+use nexdb_core::{Error, Result, RowId, TableDef, TableId, Timestamp, TxnId, Value};
 
 use crate::checkpoint::{Checkpointer, highest_file_id, holds_data, load_checkpoint};
 use crate::codec::{Reader, Writer};
@@ -116,6 +116,120 @@ pub struct OwnedPrev {
     pub len: u32,
     /// Its primary key.
     pub key: Value,
+}
+
+/// The row reads of [`validate_commit_rows`]: a table's state at `ts − 1` (every table the
+/// record applies to has had every record below `ts` applied). Implemented by
+/// [`DurableState`] (its live rows) and by the engine's replay target (its authorities).
+pub trait RowLookup {
+    /// The read error (`Infallible` for an in-memory state; 13b's reads may fail).
+    type Error;
+    /// The definition of `table`, a table of the catalog at `ts − 1`.
+    fn def(&self, table: TableId) -> &TableDef;
+    /// The live version of row `id` of `table` at `ts − 1`, as the superseded version an update
+    /// or delete of it carries (`row_len` and primary key); `None` if the row is not live.
+    ///
+    /// # Errors
+    ///
+    /// The read's error.
+    fn live(
+        &self,
+        table: TableId,
+        id: RowId,
+    ) -> std::result::Result<Option<OwnedPrev>, Self::Error>;
+    /// Whether a live row of `table` holds `key` at `ts − 1`.
+    ///
+    /// # Errors
+    ///
+    /// The read's error.
+    fn key_taken(&self, table: TableId, key: &Value) -> std::result::Result<bool, Self::Error>;
+    /// Whether `table`'s storage applies updates and deletes (the engine's append-only
+    /// columnar test authority does not); an update or delete of such a table violates a
+    /// row-level rule.
+    fn supports_updates(&self, table: TableId) -> bool {
+        let _ = table;
+        true
+    }
+}
+
+/// The row-level rules of a commit record (Phase 10; Phase 13a review 13a-3) for the mutations
+/// whose table `applies`, against `lookup` at `ts − 1` **with the record's own context**: no
+/// delete of a missing row, no primary key change, no update or delete of an insert-only table,
+/// no duplicate primary key, where a key freed by a delete in the record may be inserted by
+/// another of its mutations and two puts of one new key are a duplicate (naming the second).
+/// The meta rules must have passed. The one implementation shared by
+/// [`DurableState::validate`], the [`FullStateTarget`] and the engine's replay target, so their
+/// verdicts are identical.
+///
+/// Returns, per mutation, the superseded version (`None` for an insert or a skipped table), or
+/// the violated rule naming the mutation (table, `RowId`, key).
+///
+/// # Errors
+///
+/// The outer error is a failed read of `lookup`.
+pub fn validate_commit_rows<L: RowLookup + ?Sized>(
+    c: &CommitRecord,
+    applies: impl Fn(TableId) -> bool,
+    lookup: &L,
+) -> std::result::Result<std::result::Result<Vec<Option<OwnedPrev>>, String>, L::Error> {
+    use crate::meta::mutation_at;
+    use crate::record::MutationOp;
+    let mut prevs = Vec::with_capacity(c.mutations.len());
+    let mut removed: BTreeMap<TableId, BTreeSet<Value>> = BTreeMap::new();
+    let mut added = Vec::new();
+    for (i, m) in c.mutations.iter().enumerate() {
+        if !applies(m.table) {
+            prevs.push(None);
+            continue;
+        }
+        let def = lookup.def(m.table);
+        let existing = lookup.live(m.table, m.row_id)?;
+        if existing.is_some() && !lookup.supports_updates(m.table) {
+            return Ok(Err(format!(
+                "{}: update or delete of a row of an insert-only table",
+                mutation_at(def, m, None)
+            )));
+        }
+        match (&m.op, &existing) {
+            (MutationOp::Put(row), Some(old)) if def.key_of(row) != &old.key => {
+                return Ok(Err(format!(
+                    "{}: primary key changed (was {:?})",
+                    mutation_at(def, m, None),
+                    old.key
+                )));
+            }
+            (MutationOp::Put(_), Some(_)) => {}
+            (MutationOp::Put(_), None) => added.push(i),
+            (MutationOp::Delete, Some(old)) => {
+                removed.entry(m.table).or_default().insert(old.key.clone());
+            }
+            (MutationOp::Delete, None) => {
+                return Ok(Err(format!(
+                    "{}: delete of a missing row",
+                    mutation_at(def, m, None)
+                )));
+            }
+        }
+        prevs.push(existing);
+    }
+    let mut seen = BTreeSet::new();
+    for i in added {
+        let m = &c.mutations[i];
+        let def = lookup.def(m.table);
+        let MutationOp::Put(row) = &m.op else {
+            continue;
+        };
+        let key = def.key_of(row);
+        let freed = removed.get(&m.table).is_some_and(|r| r.contains(key));
+        let taken = !freed && lookup.key_taken(m.table, key)?;
+        if taken || !seen.insert((m.table, key)) {
+            return Ok(Err(format!(
+                "{}: duplicate primary key",
+                mutation_at(def, m, None)
+            )));
+        }
+    }
+    Ok(Ok(prevs))
 }
 
 /// The receiver of replayed records: the engine's authorities, or a [`FullStateTarget`].
@@ -936,7 +1050,7 @@ fn quarantine(vfs: &dyn Vfs, first_lost: Timestamp, from_segment: Timestamp) -> 
 // The full-state target
 // ---------------------------------------------------------------------------------------------
 
-/// A [`DurableState`] as a [`ReplayTarget`] (`MirroredDurable`, and the engine until item 5b):
+/// A [`DurableState`] as a [`ReplayTarget`] (`MirroredDurable`):
 /// every table's rows in memory, each table with its component's replay point. Validation is
 /// [`DurableState::validate`]'s row-level part restricted to the tables whose `replay_from` is
 /// below the record (the state of those tables is exactly at `ts − 1` then).
@@ -1060,7 +1174,7 @@ impl ReplayTarget for FullStateTarget {
     }
 }
 
-/// The full-state recovery driver of [`crate::Durable::open`] and [`crate::MirroredDurable`]
+/// The full-state recovery driver of [`crate::MirroredDurable`]
 /// (the steps of the Phase 13a spec with a [`FullStateTarget`]): plan, open, pre-replay lease,
 /// replay, re-persist through [`Checkpointer::write`] if anything was replayed, the tail was
 /// torn, the database was upgraded or truncated, then [`finish`].

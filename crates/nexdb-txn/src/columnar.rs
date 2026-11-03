@@ -158,6 +158,28 @@ impl AppendOnlyColumnar {
         self.durable = DurableComponent::new(component);
         self
     }
+
+    /// Recovery: the authority of a component at `replay_from`, before its rows are loaded;
+    /// coverage `[replay_from, replay_from]`.
+    pub(crate) fn opened_at(self, replay_from: Timestamp) -> Self {
+        {
+            let mut c = crate::sync::write(&self.chunks);
+            c.lower = replay_from;
+            c.applied_through = replay_from;
+        }
+        self
+    }
+
+    /// Recovery: appends one row of the component's file. Returns `false`, changing nothing, if
+    /// the `RowId` or its primary key is present (the file is corrupt).
+    pub(crate) fn load_row(&self, id: RowId, commit_ts: Timestamp, row: Row) -> bool {
+        let mut c = self.locks.write(&self.chunks, LockClass::Authority);
+        if c.slots.contains_key(&id) || c.keys.contains_key(self.def.key_of(&row)) {
+            return false;
+        }
+        c.push(&self.def, id, commit_ts, &row);
+        true
+    }
 }
 
 impl Authority for AppendOnlyColumnar {
@@ -185,6 +207,9 @@ impl Authority for AppendOnlyColumnar {
         for applied in mutations {
             let m = applied.mutation;
             debug_assert!(applied.prev.is_none(), "an insert supersedes nothing");
+            // Replay raises the counter above every replayed `RowId` (ADR 0018).
+            self.next_sequence
+                .fetch_max(m.row_id.sequence + 1, Ordering::Relaxed);
             match &m.op {
                 MutationOp::Put(row) => c.push(&self.def, m.row_id, commit_ts, row),
                 MutationOp::Delete => {
@@ -369,14 +394,12 @@ impl Authority for AppendOnlyColumnar {
         self.durable.installed(entry);
     }
 
-    fn restore(&self, id: RowId, commit_ts: Timestamp, row: Row) {
-        self.locks
-            .write(&self.chunks, LockClass::Authority)
-            .push(&self.def, id, commit_ts, &row);
-    }
-
-    fn finish_recovery(&self, visible_ts: Timestamp) {
+    fn end_replay(&self, visible_ts: Timestamp) {
         let mut c = self.locks.write(&self.chunks, LockClass::Authority);
+        debug_assert!(
+            c.applied_through <= visible_ts,
+            "replay ends at the last record"
+        );
         c.lower = visible_ts;
         c.applied_through = visible_ts;
     }

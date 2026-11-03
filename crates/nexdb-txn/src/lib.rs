@@ -22,6 +22,7 @@ mod loom_read_guard;
 mod pbitmap;
 mod pmap;
 mod projection;
+mod recovery;
 mod reference;
 pub mod registry;
 pub mod repr;
@@ -54,17 +55,20 @@ pub use synchronous::{SyncStats, WaitHistogram};
 pub use txn::{ReadTxn, Txn, TxnKind};
 
 use nexdb_core::{
-    CatalogVersion, ColumnId, Error, IndexDef, IndexId, ProjectionDef, ProjectionId, Result,
-    TableDef, TableDefInput, TableId, Timestamp, TxnId,
+    ColumnId, Error, IndexDef, IndexId, ProjectionDef, ProjectionId, Result, TableDef,
+    TableDefInput, TableId, Timestamp, TxnId,
 };
 use nexdb_log::checkpoint::{CheckpointStats, manifest_name};
-use nexdb_log::components::write_system_file;
+use nexdb_log::components::{TableFileReader, write_system_file};
 use nexdb_log::files::corrupted;
-use nexdb_log::manifest::{DerivedState, ManifestV2, RepKey, SystemEntry, TableComponent};
+use nexdb_log::manifest::{
+    DerivedState, FullStateEntry, ManifestV2, RepKey, SystemEntry, TableComponent,
+};
 use nexdb_log::{
     CatalogChange, CatalogHistory, CatalogRecord, CheckpointSource, Checkpointer, Durable,
-    DurableConfig, DurableMeta, DurableState, Opened, Record, Vfs,
+    DurableConfig, DurableMeta, Record, RecoveryReport, Vfs,
 };
+pub use nexdb_log::{InvalidRecordPolicy, Truncation};
 
 use crate::authority::{CheckpointTicket, ComponentEdit, ComponentFiles, lock_manifest};
 use crate::reference::RefAuthority;
@@ -408,22 +412,32 @@ impl Engine {
     /// Creates a database in an empty directory.
     pub fn create(vfs: std::sync::Arc<dyn Vfs>, config: EngineConfig) -> Result<Self> {
         let (durable, checkpointer) = Durable::create(vfs.clone(), config.durable.clone())?;
-        Ok(Self::start(EngineInner::from_durable(
-            Opened {
-                durable,
-                checkpointer,
-                state: DurableState::default(),
-            },
+        let locks = std::sync::Arc::new(locks::LockStats::new(config.lock_stats));
+        Ok(Self::start(EngineInner::from_parts(
+            durable,
+            checkpointer,
+            std::sync::Arc::default(),
+            std::collections::BTreeMap::new(),
+            locks,
             config,
             vfs,
-        )?))
+        )))
     }
 
-    /// Opens and recovers a database. The authorities are built from the recovered state,
-    /// which is then dropped: the engine keeps no second copy of the rows (Phase 10 spec).
+    /// Opens and recovers a database (Phase 13a spec, "Recovery v2"): every table's authority
+    /// is opened from its manifest component (rows streamed from its file), the WAL is replayed
+    /// into the authorities (validated against them at `commit_ts − 1`, with
+    /// `config.durable.invalid_record` deciding what a failing record does), and the recovered
+    /// state is re-persisted through the engine checkpoint if anything was replayed. The engine
+    /// keeps no second copy of the rows.
+    ///
+    /// # Errors
+    ///
+    /// The errors of `nexdb_log::recovery::{plan, replay, finish}`, `CheckpointCorrupted` for a
+    /// component file that is not what its manifest recorded, `Unsupported` for an LSM
+    /// component (Phase 13b), and the re-persist checkpoint's errors.
     pub fn open(vfs: std::sync::Arc<dyn Vfs>, config: EngineConfig) -> Result<Self> {
-        let opened = Durable::open(vfs.clone(), config.durable.clone())?;
-        Ok(Self::start(EngineInner::from_durable(opened, config, vfs)?))
+        Ok(Self::start(recovery::open(vfs, config)?))
     }
 }
 
@@ -493,6 +507,8 @@ pub struct EngineInner {
     gc: std::sync::Mutex<()>,
     retention: RetentionCounters,
     next_txn_id: AtomicU64,
+    /// What the recovery that opened the engine found and did (default after `create`).
+    recovery: RecoveryReport,
 }
 
 impl std::fmt::Debug for EngineInner {
@@ -504,82 +520,60 @@ impl std::fmt::Debug for EngineInner {
 }
 
 impl EngineInner {
-    fn from_durable(
-        opened: Opened,
+    /// The engine state of a created or recovered database: the durable layer (its meta state
+    /// at `visible_ts`), the checkpointer, the catalog history at `visible_ts`, every table's
+    /// authority (opened, replayed and ended, or created), the lock statistics they record to.
+    pub(crate) fn from_parts(
+        durable: Durable,
+        checkpointer: Checkpointer,
+        history: std::sync::Arc<CatalogHistory>,
+        mut authorities: std::collections::BTreeMap<TableId, std::sync::Arc<dyn Authority>>,
+        locks: std::sync::Arc<locks::LockStats>,
         mut config: EngineConfig,
         vfs: std::sync::Arc<dyn Vfs>,
-    ) -> Result<Self> {
-        let Opened {
-            durable,
-            checkpointer,
-            state,
-        } = opened;
-        // Transitional until item 5b: the history of the recovered catalog (P1 DDL only
-        // creates, so it is exactly the history of the DDL records).
-        let history = CatalogHistory::from_meta(durable.meta()).map_err(|reason| {
-            Error::CheckpointCorrupted {
-                file: manifest_name(checkpointer.current().n),
-                reason: format!("recovered catalog: {reason}"),
-            }
-        })?;
-        let locks = std::sync::Arc::new(locks::LockStats::new(config.lock_stats));
-        let meta = durable.meta();
-        debug_assert_eq!(state.meta(), *meta, "recovered state and meta agree");
-        let mut store = Store::default();
-        // Catalog versions follow DDL order: sort all DDL timestamps (distinct, checked by the
-        // durable layer).
-        let mut ddl: Vec<Timestamp> = meta.tables.values().map(|t| t.created_at).collect();
-        ddl.extend(meta.projections.values().map(|(_, ts)| *ts));
-        ddl.extend(meta.indexes.values().map(|(_, ts)| *ts));
-        ddl.sort();
-        let version_of = |ts: Timestamp| {
-            CatalogVersion::new(ddl.binary_search(&ts).expect("DDL timestamp") as u64 + 1)
-        };
-        for (def, created_at) in meta.indexes.values() {
-            store.catalog.add_index(IndexEntry {
-                commit_ts: *created_at,
-                version: version_of(*created_at),
-                def: def.clone(),
-            });
-        }
-        for (def, created_at) in meta.projections.values() {
-            store.catalog.add_projection(ProjectionEntry {
-                commit_ts: *created_at,
-                version: version_of(*created_at),
-                def: def.clone(),
-            });
-        }
-        // The recovered rows move into the authorities; the state is gone afterwards.
-        for table in state.tables.into_values() {
-            let version = version_of(table.created_at);
-            let authority = Self::new_authority(
-                &config,
-                &locks,
-                &table.def,
-                table.created_at,
-                table.next_sequence,
-                checkpointer.current().tables.get(&table.def.id).cloned(),
-            );
-            for (id, (ts, row)) in table.rows {
-                authority.restore(id, ts, row);
-            }
-            // Only the latest versions exist after recovery (ADR 0006).
-            authority.finish_recovery(meta.visible_ts);
-            store.add_table(
-                CatalogEntry {
-                    commit_ts: table.created_at,
-                    version,
-                    def: table.def,
-                },
-                authority,
-            );
-        }
-        let visible = meta.visible_ts.get();
+    ) -> Self {
+        let meta = durable.meta().clone();
+        let recovery = durable.recovery_report().clone();
         debug_assert_eq!(
+            history.version_at(meta.visible_ts),
             meta.catalog_version,
-            CatalogVersion::new(ddl.len() as u64),
-            "P0 catalog versions count DDL records"
+            "the history follows the catalog"
         );
+        // The catalog in DDL order, with the versions and timestamps of the history.
+        let mut store = Store::default();
+        for r in history.records() {
+            match &r.change {
+                CatalogChange::CreateTable(def) => {
+                    let authority = authorities
+                        .remove(&def.id)
+                        .expect("engine bug: a table of the history has no authority");
+                    let entry = CatalogEntry {
+                        commit_ts: r.commit_ts,
+                        version: r.catalog_version,
+                        def: def.clone(),
+                    };
+                    store.add_table(entry, authority);
+                }
+                CatalogChange::CreateProjection(def) => {
+                    store.catalog.add_projection(ProjectionEntry {
+                        commit_ts: r.commit_ts,
+                        version: r.catalog_version,
+                        def: def.clone(),
+                    });
+                }
+                CatalogChange::CreateIndex(def) => store.catalog.add_index(IndexEntry {
+                    commit_ts: r.commit_ts,
+                    version: r.catalog_version,
+                    def: def.clone(),
+                }),
+                other => unreachable!("engine bug: catalog change {other:?} has no engine form"),
+            }
+        }
+        debug_assert!(
+            authorities.is_empty(),
+            "every authority is a table of the history"
+        );
+        let visible = meta.visible_ts.get();
         let next_txn = meta.next_txn_id.get();
         let mut projections = std::collections::BTreeMap::new();
         for (def, _) in meta.projections.values() {
@@ -604,7 +598,7 @@ impl EngineInner {
             .chain(meta.indexes.keys().map(|i| RepId::Index(*i)))
             .map(|rep| (rep, std::sync::Arc::default()))
             .collect();
-        Ok(Self {
+        Self {
             config,
             executor,
             weak: std::sync::Weak::new(),
@@ -623,7 +617,7 @@ impl EngineInner {
                 conflicts: conflict::ConflictTable::default(),
                 subscriptions: Vec::new(),
                 sync: synchronous::SyncReps::new(inject_rep_panic),
-                history: std::sync::Arc::new(history),
+                history,
             }),
             checkpoint_run: std::sync::Mutex::new(()),
             manifest: std::sync::Mutex::new(checkpointer),
@@ -639,14 +633,22 @@ impl EngineInner {
             retention: RetentionCounters::default(),
             locks,
             next_txn_id: AtomicU64::new(next_txn),
-        })
+            recovery,
+        }
+    }
+
+    /// What the recovery that opened the engine found and did (default after `create`):
+    /// replayed records, torn tail, re-persist, upgrade, orphans, and the loss of a
+    /// `StopBefore` recovery ([`RecoveryReport::truncated`]).
+    pub fn recovery_report(&self) -> &RecoveryReport {
+        &self.recovery
     }
 
     /// Constructs the authority of a table (the only place that names an authority type).
     /// The columnar test authority if `config.columnar_tables` names the table, else the
     /// reference authority; `component` is its installed manifest entry (`None` for a table
     /// without one).
-    fn new_authority(
+    pub(crate) fn new_authority(
         config: &EngineConfig,
         locks: &std::sync::Arc<locks::LockStats>,
         def: &TableDef,
@@ -668,6 +670,61 @@ impl EngineInner {
                     .with_apply_checks(!config.break_uniqueness)
                     .with_component(component),
             )
+        }
+    }
+
+    /// Recovery (Phase 13a spec, "Authority trait", `open`): the authority of a table whose
+    /// component is `component`, chosen as in [`EngineInner::new_authority`] (13a's
+    /// `CreateTable` records have `kind_version` 1: the reference authority, or the columnar
+    /// test authority for a table `config.columnar_tables` names). A full-state entry's rows are
+    /// streamed from its `.tbl` file ([`TableFileReader`]: file and row checks, `body_crc`
+    /// before the authority is returned), or taken from `legacy` (an upgraded P0 table, whose
+    /// synthesized entry has no file); coverage `[replay_from, replay_from]`, `next_sequence`
+    /// from the entry, `component()` the entry.
+    ///
+    /// # Errors
+    ///
+    /// `CheckpointCorrupted` naming the file and the check (a duplicate primary key included);
+    /// `Unsupported` for an LSM entry (Phase 13b); I/O errors.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_authority(
+        config: &EngineConfig,
+        locks: &std::sync::Arc<locks::LockStats>,
+        def: &TableDef,
+        created_at: Timestamp,
+        component: &TableComponent,
+        legacy: Option<std::collections::BTreeMap<nexdb_core::RowId, (Timestamp, nexdb_core::Row)>>,
+        vfs: &dyn Vfs,
+        names: &[String],
+    ) -> Result<std::sync::Arc<dyn Authority>> {
+        let entry = match component {
+            TableComponent::FullState(e) => *e,
+            TableComponent::Lsm(_) => {
+                return Err(Error::Unsupported {
+                    message: format!("table {} is stored as an LSM tree", def.name),
+                });
+            }
+        };
+        let (d, l) = (def.clone(), locks.clone());
+        let at = entry.replay_from;
+        let load = |load_row: &dyn Fn(nexdb_core::RowId, Timestamp, nexdb_core::Row) -> bool| {
+            load_component_rows(&entry, def, created_at, legacy, vfs, names, load_row)
+        };
+        if config.columnar_tables.contains(&def.name) {
+            let a = columnar::AppendOnlyColumnar::new(d, created_at, entry.next_sequence, l)
+                .with_batch(config.work_batch)
+                .with_component(Some(component.clone()))
+                .opened_at(at);
+            load(&|id, ts, row| a.load_row(id, ts, row))?;
+            Ok(std::sync::Arc::new(a))
+        } else {
+            let a = RefAuthority::new(d, created_at, entry.next_sequence, l)
+                .with_batch(config.work_batch)
+                .with_apply_checks(!config.break_uniqueness)
+                .with_component(Some(component.clone()))
+                .opened_at(at);
+            load(&|id, ts, row| a.load_row(id, ts, row))?;
+            Ok(std::sync::Arc::new(a))
         }
     }
 
@@ -1656,14 +1713,7 @@ impl EngineInner {
             .clone();
         let before_read = hook.map(|hook| move || hook(self));
         let before_read: Option<&dyn Fn()> = before_read.as_ref().map(|f| f as &dyn Fn());
-        let mut files = ComponentFiles::new(&self.manifest, self.vfs.as_ref(), before_read);
-        let result = self.write_and_install(&capture, &mut files);
-        if result.is_err() {
-            let (manifest, _rank) = lock_manifest(&self.manifest);
-            manifest
-                .retire_queue()
-                .retire_all(files.created().iter().copied());
-        }
+        let result = write_and_install(&self.manifest, &self.vfs, &capture, before_read);
         drop(capture.pin);
         result
     }
@@ -1709,83 +1759,9 @@ impl EngineInner {
         Ok(CheckpointCapture {
             header,
             history,
-            pin,
+            pin: Some(pin),
             tables,
         })
-    }
-
-    /// Checkpoint steps 4–5: write the system file and the dirty tables' files, sync the
-    /// directory, install the next manifest, then (manifest mutex still held) `installed` for
-    /// every table, retire the replaced files and clean up.
-    fn write_and_install(
-        &self,
-        capture: &CheckpointCapture,
-        files: &mut ComponentFiles<'_>,
-    ) -> Result<()> {
-        let c = capture.header.visible_ts;
-        let pin_ts = capture.pin.ts();
-        let id = files.allocate()?;
-        let system = write_system_file(
-            files.vfs(),
-            id,
-            c,
-            capture.header.next_txn_id,
-            &capture.history,
-        )?;
-        let mut edits = std::collections::BTreeMap::new();
-        for t in capture.tables.iter().filter(|t| t.ticket.dirty) {
-            edits.insert(
-                t.id,
-                t.authority.write_checkpoint(&t.ticket, pin_ts, files)?,
-            );
-        }
-        self.vfs.sync_dir()?;
-
-        let (mut manifest, _rank) = lock_manifest(&self.manifest);
-        manifest.note_buffered(files.max_buffered());
-        let previous = manifest.current().clone();
-        let name = manifest_name(previous.n + 1);
-        let created: std::collections::BTreeSet<_> = files.created().iter().copied().collect();
-        let mut next = ManifestV2 {
-            n: 0,
-            checkpoint_ts: c,
-            next_file_id: previous.next_file_id,
-            system: SystemEntry {
-                replay_from: c,
-                file: Some(system),
-            },
-            tables: std::collections::BTreeMap::new(),
-            derived: capture
-                .header
-                .projections
-                .keys()
-                .map(|&id| RepKey::Projection(id))
-                .chain(capture.header.indexes.keys().map(|&id| RepKey::Index(id)))
-                .map(|key| (key, DerivedState::RebuildRequired))
-                .collect(),
-        };
-        for t in &capture.tables {
-            // Carried forward: no mutation of the table committed in `(replay_from, C]` and
-            // `next_sequence` moves only with committed mutations, so its file is its state.
-            let edit = edits
-                .remove(&t.id)
-                .unwrap_or(ComponentEdit::RaiseReplayFrom {
-                    ts: c,
-                    next_sequence: t.ticket.next_sequence,
-                });
-            let entry = edit
-                .apply(t.id, previous.tables.get(&t.id))
-                .map_err(|reason| corrupted(&name, format!("table {}: {reason}", t.id)))?;
-            check_full_state_file(&name, t.id, &entry, &previous, &created)?;
-            next.tables.insert(t.id, entry);
-        }
-        manifest.install(next)?;
-        for t in &capture.tables {
-            t.authority.installed(&manifest.current().tables[&t.id]);
-        }
-        manifest.retire_replaced(&previous);
-        manifest.cleanup();
-        Ok(())
     }
 
     /// What the checkpointer wrote and deleted since open (bytes per file kind, installs,
@@ -1896,23 +1872,166 @@ impl EngineInner {
     }
 }
 
+/// Streams a full-state component's rows into an authority (`load_row` returns `false` for a
+/// duplicate `RowId` or primary key): from its `.tbl` file, whose body CRC is checked before the
+/// last row is returned, or from the P0 checkpoint's rows of an upgraded table.
+fn load_component_rows(
+    entry: &FullStateEntry,
+    def: &TableDef,
+    created_at: Timestamp,
+    legacy: Option<std::collections::BTreeMap<nexdb_core::RowId, (Timestamp, nexdb_core::Row)>>,
+    vfs: &dyn Vfs,
+    names: &[String],
+    load_row: &dyn Fn(nexdb_core::RowId, Timestamp, nexdb_core::Row) -> bool,
+) -> Result<()> {
+    let duplicate = |file: &str, id: nexdb_core::RowId| {
+        corrupted(
+            file,
+            format!("table {}: duplicate row or primary key at {id:?}", def.id),
+        )
+    };
+    match (entry.file, legacy) {
+        (Some(_), _) => {
+            let mut reader = TableFileReader::open(vfs, names, entry, def, created_at)?;
+            while let Some((id, ts, row)) = reader.next_row()? {
+                if !load_row(id, ts, row) {
+                    return Err(duplicate(reader.name(), id));
+                }
+            }
+            Ok(())
+        }
+        (None, Some(rows)) => {
+            for (id, (ts, row)) in rows {
+                if !load_row(id, ts, row) {
+                    return Err(duplicate("P0 checkpoint", id));
+                }
+            }
+            Ok(())
+        }
+        (None, None) => Err(corrupted(
+            "manifest",
+            format!("table {}: full-state entry without a file", def.id),
+        )),
+    }
+}
+
 /// A test hook run before every checkpoint chunk read ([`EngineInner::set_checkpoint_hook`]).
 pub type CheckpointHook = std::sync::Arc<dyn Fn(&EngineInner) + Send + Sync>;
 
-/// What a checkpoint captured in the commit section.
-struct CheckpointCapture {
-    header: DurableMeta,
-    history: std::sync::Arc<CatalogHistory>,
-    /// The maintenance pin at `header.visible_ts`; dropped after the install.
-    pin: SnapshotPin,
-    /// Every table of `header` with its authority and ticket.
-    tables: Vec<CapturedTable>,
+/// Checkpoint steps 4–6 (the runtime checkpoint and recovery's re-persist): write the system
+/// file and the dirty tables' files, sync the directory, install the next manifest, then
+/// (manifest mutex still held) `installed` for every table, retire the replaced files and clean
+/// up. On an error the files this attempt created are retired and the previous manifest stays
+/// in force.
+pub(crate) fn write_and_install(
+    manifest: &std::sync::Mutex<Checkpointer>,
+    vfs: &std::sync::Arc<dyn Vfs>,
+    capture: &CheckpointCapture,
+    before_read: Option<&dyn Fn()>,
+) -> Result<()> {
+    let mut files = ComponentFiles::new(manifest, vfs.as_ref(), before_read);
+    let result = install_capture(manifest, vfs, capture, &mut files);
+    if result.is_err() {
+        let (manifest, _rank) = lock_manifest(manifest);
+        manifest
+            .retire_queue()
+            .retire_all(files.created().iter().copied());
+    }
+    result
 }
 
-struct CapturedTable {
-    id: TableId,
-    authority: std::sync::Arc<dyn Authority>,
-    ticket: CheckpointTicket,
+/// [`write_and_install`] without the retirement on error.
+fn install_capture(
+    manifest_mutex: &std::sync::Mutex<Checkpointer>,
+    vfs: &std::sync::Arc<dyn Vfs>,
+    capture: &CheckpointCapture,
+    files: &mut ComponentFiles<'_>,
+) -> Result<()> {
+    let c = capture.header.visible_ts;
+    // Rows are read at the checkpoint pin (`= C`); recovery's re-persist has no pin: no
+    // commit or GC runs before the engine starts.
+    let pin_ts = capture.pin.as_ref().map_or(c, SnapshotPin::ts);
+    debug_assert_eq!(pin_ts, c, "the pin is at the checkpoint timestamp");
+    let id = files.allocate()?;
+    let system = write_system_file(
+        files.vfs(),
+        id,
+        c,
+        capture.header.next_txn_id,
+        &capture.history,
+    )?;
+    let mut edits = std::collections::BTreeMap::new();
+    for t in capture.tables.iter().filter(|t| t.ticket.dirty) {
+        edits.insert(
+            t.id,
+            t.authority.write_checkpoint(&t.ticket, pin_ts, files)?,
+        );
+    }
+    vfs.sync_dir()?;
+
+    let (mut manifest, _rank) = lock_manifest(manifest_mutex);
+    manifest.note_buffered(files.max_buffered());
+    let previous = manifest.current().clone();
+    let name = manifest_name(previous.n + 1);
+    let created: std::collections::BTreeSet<_> = files.created().iter().copied().collect();
+    let mut next = ManifestV2 {
+        n: 0,
+        checkpoint_ts: c,
+        next_file_id: previous.next_file_id,
+        system: SystemEntry {
+            replay_from: c,
+            file: Some(system),
+        },
+        tables: std::collections::BTreeMap::new(),
+        derived: capture
+            .header
+            .projections
+            .keys()
+            .map(|&id| RepKey::Projection(id))
+            .chain(capture.header.indexes.keys().map(|&id| RepKey::Index(id)))
+            .map(|key| (key, DerivedState::RebuildRequired))
+            .collect(),
+    };
+    for t in &capture.tables {
+        // Carried forward: no mutation of the table committed in `(replay_from, C]` and
+        // `next_sequence` moves only with committed mutations, so its file is its state.
+        let edit = edits
+            .remove(&t.id)
+            .unwrap_or(ComponentEdit::RaiseReplayFrom {
+                ts: c,
+                next_sequence: t.ticket.next_sequence,
+            });
+        let entry = edit
+            .apply(t.id, previous.tables.get(&t.id))
+            .map_err(|reason| corrupted(&name, format!("table {}: {reason}", t.id)))?;
+        check_full_state_file(&name, t.id, &entry, &previous, &created)?;
+        next.tables.insert(t.id, entry);
+    }
+    manifest.install(next)?;
+    for t in &capture.tables {
+        t.authority.installed(&manifest.current().tables[&t.id]);
+    }
+    manifest.retire_replaced(&previous);
+    manifest.cleanup();
+    Ok(())
+}
+
+/// What a checkpoint captured in the commit section (or, for recovery's re-persist, from the
+/// recovered state).
+pub(crate) struct CheckpointCapture {
+    pub header: DurableMeta,
+    pub history: std::sync::Arc<CatalogHistory>,
+    /// The maintenance pin at `header.visible_ts`, dropped after the install; `None` for
+    /// recovery's re-persist (nothing commits or collects garbage before the engine starts).
+    pub pin: Option<SnapshotPin>,
+    /// Every table of `header` with its authority and ticket.
+    pub tables: Vec<CapturedTable>,
+}
+
+pub(crate) struct CapturedTable {
+    pub id: TableId,
+    pub authority: std::sync::Arc<dyn Authority>,
+    pub ticket: CheckpointTicket,
 }
 
 /// The install assertion (review 13a-2, 13a-2.6; release builds too): a full-state entry names
@@ -2118,6 +2237,106 @@ mod tests {
             clock.advance(std::time::Duration::from_secs(3601));
             assert!(!waiter.join().unwrap(), "timed out");
         });
+    }
+
+    fn kv_def() -> TableDef {
+        let col = |name: &str| ColumnDef {
+            name: name.to_owned(),
+            data_type: DataType::Int64,
+            nullable: false,
+        };
+        TableDef {
+            id: TableId::ZERO,
+            name: "t".to_owned(),
+            columns: vec![col("k"), col("v")],
+            primary_key: ColumnId::ZERO,
+        }
+    }
+
+    /// Phase 13a item 5b: `open_authority` refuses an LSM component (13b) with `Unsupported`
+    /// naming the table, and a full-state file whose rows repeat a primary key (the reader
+    /// leaves uniqueness to the loading authority) with `CheckpointCorrupted`, for both
+    /// authority kinds; a valid file loads with coverage `[replay_from, replay_from]`, the
+    /// entry as its component and the entry's `next_sequence`.
+    #[test]
+    fn open_authority_checks_the_component() {
+        use nexdb_core::{PartitionId, RowChunk, RowId};
+        use nexdb_log::components::{TableFileHeader, TableFileWriter};
+        use nexdb_log::files::FileId;
+        use nexdb_log::manifest::{LsmEntry, LsmTree};
+        let vfs = nexdb_log::SimVfs::new(1);
+        let locks = std::sync::Arc::new(locks::LockStats::new(false));
+        let def = kv_def();
+        let ts = Timestamp::new;
+        let lsm = TableComponent::Lsm(LsmEntry {
+            table: def.id,
+            replay_from: ts(3),
+            next_sequence: 0,
+            live_bytes: 0,
+            rows: LsmTree::default(),
+            keys: LsmTree::default(),
+        });
+        let config = EngineConfig::default();
+        let open = |c: &EngineConfig, component: &TableComponent| {
+            let names = vfs.list().unwrap();
+            EngineInner::open_authority(c, &locks, &def, ts(1), component, None, &vfs, &names)
+        };
+        assert!(matches!(
+            open(&config, &lsm),
+            Err(Error::Unsupported { message }) if message.contains("table t is stored as an LSM tree")
+        ));
+        let row = |k: i64| Row::new(vec![Value::Int64(k), Value::Int64(0)]);
+        let rid = |s: u64| RowId::new(PartitionId::ZERO, s);
+        let write = |id: u64, keys: &[i64]| {
+            let header = TableFileHeader {
+                table: def.id,
+                created_at: ts(1),
+                written_at: ts(3),
+                next_sequence: 10,
+            };
+            let mut w = TableFileWriter::new(&vfs, FileId(id), header).unwrap();
+            let rows = keys
+                .iter()
+                .enumerate()
+                .map(|(i, k)| (rid(i as u64), ts(2), row(*k)))
+                .collect();
+            w.push_chunk(&RowChunk {
+                rows,
+                resume_after: None,
+            })
+            .unwrap();
+            let file = w.finish().unwrap();
+            vfs.sync_dir().unwrap();
+            TableComponent::FullState(FullStateEntry {
+                table: def.id,
+                replay_from: ts(3),
+                next_sequence: 10,
+                file: Some(file),
+            })
+        };
+        let duplicate = write(5, &[7, 7]);
+        let valid = write(6, &[7, 8]);
+        let columnar = EngineConfig {
+            columnar_tables: vec!["t".to_owned()],
+            ..EngineConfig::default()
+        };
+        for c in [&config, &columnar] {
+            let Err(Error::CheckpointCorrupted { reason, .. }) = open(c, &duplicate) else {
+                panic!("a duplicate primary key must fail the open");
+            };
+            assert!(reason.contains("duplicate"), "{reason}");
+            let a = open(c, &valid).unwrap();
+            assert_eq!(
+                a.coverage(),
+                nexdb_core::SnapshotInterval {
+                    lower: ts(3),
+                    upper: ts(3)
+                }
+            );
+            assert_eq!(a.component(), Some(valid.clone()));
+            assert_eq!(a.scan(ts(3)).len(), 2);
+            assert_eq!(a.allocate_sequence(), 10);
+        }
     }
 
     /// Review 13a-2, 13a-2.6: the install assertion (release builds too) rejects a full-state
