@@ -24,6 +24,11 @@ recovery, stable `RowId`, explicit coverage, safe reclamation, deterministic ind
    queries at `visible_ts` never return `NotCovered`).
 4. Lock-hold invariant: CI work bound holds; latency run p99.9 hold ≤ 1 ms, single-row commit
    p99 ≤ 5 ms on `SimVfs` (values may be revised after Phase 10 with a recorded reason).
+   Phase 10 measured single-row commit p99 515 µs and p99.9 hold ≤ 128 µs for `Store`,
+   `Authority`, `Registry` and `Subscription`; `Projection` (11.8 ms) and `Index` (2.0 ms) miss
+   because of whole-structure operations exempt until Phase 11 (ADR 0019 amendment), so their
+   1 ms target applies from Phase 11
+   ([results](experiments/phase-10-results.md)). Targets unchanged.
 5. Write amplification with checkpoints follows change, not database size (L1 run: at most 10×
    the WAL-only figure, against 58× in P0).
 6. Recovery loads persisted representations instead of rebuilding them.

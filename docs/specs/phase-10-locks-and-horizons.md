@@ -1091,6 +1091,41 @@ Clarifications made during implementation (added by implementation commits).
   stepped; the index's task covers `visible_ts` alone; DDL spawns a task; drop stops all;
   reopen spawns one per existing representation).
 
+**Item 9** (lock-hold invariant, pipeline phases, latency run). Each point decided by agent
+judgment (delegated 2026-11-02):
+
+- `tests/work_bound.rs` follows the spec's workload (3 N + 17 rows; the second update round
+  commits one row per transaction so the pumps see many records; reads on every path at old
+  and new snapshots, read-only and read-write; GC with an old and a middle pin held, then
+  released; compaction; checkpoint; reopen; second checkpoint; shadow validator attached).
+  Observed with N: `Authority`, `Projection`, `Index` and `Subscription` reach 1 024 exactly;
+  `Store` and `Registry` report 0. With `work_batch = 7` all three classes stay ≤ 7.
+- Pumps report their records as work and take at most `min(pump_batch, work_batch)` records
+  per hold (`EngineInner::pump_batch`), so `work_batch` lowers them too.
+- Commit pipeline phases: `Txn::prepare` (outside the section: mutations and keys at the
+  snapshot's catalog version), `validate_and_assign`, `write`, `publish`. Computing keys and
+  mutations outside the section is the one change of placement (no behavior change: the keys
+  depend only on the snapshot's catalog version).
+- Latency run: readers use `begin_read_only()`; new outputs: single-row `commit()` latency
+  (p50/p99/p99.9; every write transaction of the run writes one row, those that found no row
+  write nothing and are not counted), `max_exempt_work` per class, index lag in commits sampled
+  every 10 ms with and without a compaction in progress (a compaction pin exists), and the
+  index copy-on-write clone counters (which now also count clones in prunes).
+- **Figures** (2026-11-03, details and attribution in
+  [phase-10-results.md](../experiments/phase-10-results.md)): single-row `commit()` p99
+  515 µs (target ≤ 5 ms: met); p99.9 hold `Store` 8 µs, `Authority` 128 µs, `Registry` 4 µs,
+  `Subscription` 2 µs (≤ 1 ms: met); `Projection` 11.8 ms and `Index` 2.0 ms are the expected
+  misses (projection scan merge under one read hold, 1 014 624 exempt rows; index
+  copy-on-write clones, 3 112 bitmap and 3 139 dirty-set clones), enforced from Phase 11 as
+  this spec states; index lag p99 2 commits with and without compaction (F4). Nothing is
+  revised in `docs/p1-plan.md` beyond recording that the `Projection`/`Index` targets apply
+  from Phase 11.
+- Lock-statistics overhead after items 7/8 (saturated, ten alternating pairs): 7.9 % (Phase
+  8: 9.3 %, measured during a concurrent build); a clean baseline on the pre-6b build is 3.3 %
+  (four pairs). The absolute cost rose from about 0.49 to 0.89 µs per commit; the relative
+  gap grew mostly because the uninstrumented path got 37 % faster. Recorded, not pursued;
+  `lock_stats` stays off by default.
+
 **Code review of items 1–6a** (fixes decided by agent judgment (delegated 2026-11-02)):
 
 - Incremental GC (finding 1): `prune_row` finds the version visible at the horizon by binary
