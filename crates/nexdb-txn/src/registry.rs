@@ -384,7 +384,9 @@ impl SnapshotRegistry {
 
     /// Revokes the read-only pins holding the version horizon if every pin at the horizon is a
     /// read-only pin older than `guarantee` (ADR 0017 amendment 2). All of them go in one call
-    /// (revoking only some frees nothing), in registry holds of at most [`WORK_BOUND`] pins:
+    /// (revoking only some frees nothing; the one exception, a young pin registered at the
+    /// horizon between two holds, is described in the revoke loop), in registry holds of at
+    /// most [`WORK_BOUND`] pins:
     /// first the holders are checked (a protected one ends the call with `HolderProtected`
     /// and nothing revoked), then removed (review finding 2: O(K) for K holders, not O(K²)).
     /// Callers loop while over budget.
@@ -459,8 +461,14 @@ impl SnapshotRegistry {
             pins.mark_excluded(&entries, visible);
             self.revocations
                 .fetch_add(entries.len() as u64, std::sync::atomic::Ordering::Relaxed);
-            // Done when the window was the last one, or a pin registered at `v` since the check
-            // is protected (it stays; revoking more would free nothing).
+            // Done when the window was the last one, or a protected pin appeared at `v` since
+            // the check (a young read-only pin `read_at(v)`, registered between two holds): it
+            // keeps the horizon at `v`, so revoking more would free nothing. The revocation is
+            // then partial: the pins revoked by earlier windows stay revoked (each was older
+            // than the guarantee, so eligible), but freed nothing either; the remaining old
+            // pins at `v` stay live, and the caller's next call sees the young pin and returns
+            // `HolderProtected` (review of items 6b–10, finding 8; kept: it needs more than
+            // `WORK_BOUND` holders at one timestamp and a concurrent `read_at` of exactly `v`).
             if window.len() < WORK_BOUND || entries.len() < window.len() {
                 break;
             }

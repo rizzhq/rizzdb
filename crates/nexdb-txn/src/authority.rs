@@ -15,7 +15,9 @@
 //! visible at any horizon at or below `ts`. The commit section never calls a read method
 //! (asserted in debug builds; Phase 10 spec, "Key uniqueness outside the commit section").
 
-use nexdb_core::{KeyRange, Row, RowChunk, RowId, SnapshotInterval, Timestamp, Value};
+use std::collections::BTreeSet;
+
+use nexdb_core::{ColumnId, KeyRange, Row, RowChunk, RowId, SnapshotInterval, Timestamp, Value};
 use nexdb_log::RowMutation;
 
 use crate::locks::WORK_BOUND;
@@ -37,6 +39,45 @@ pub(crate) fn scan_in_chunks(
             Some(id) => after = Some(id),
             None => return rows,
         }
+    }
+}
+
+/// The values one column takes among a row's retained versions at a horizon (an index
+/// keep-set, [`Authority::retained_values`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RetainedValues {
+    /// The distinct values of the column among the retained versions that are rows.
+    pub values: BTreeSet<Value>,
+    /// The column's value in the latest version (`None`: a tombstone).
+    pub latest: Option<Value>,
+    /// The only retained version is the one visible at the horizon.
+    pub settled: bool,
+}
+
+/// What [`Authority::retained_values`] found for a prefix of the requested rows.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RetainedBatch {
+    /// The `applied_through` the values reflect.
+    pub applied_through: Timestamp,
+    /// The length of the examined prefix of the requested rows (at least 1 if any were
+    /// requested); the caller continues after it.
+    pub examined: usize,
+    /// Per examined row the authority still holds: its values, or `None` if its retained chain
+    /// was too long to walk in the hold.
+    pub rows: Vec<(RowId, Option<RetainedValues>)>,
+}
+
+/// The cost of one row in [`Authority::retained_values`]: `len` retained versions walked
+/// (at least 1). `None`: the row ends the prefix (it is not the first and would exceed
+/// `max`). A first row longer than [`WORK_BOUND`] costs 1 and is reported as not walked.
+pub(crate) fn retained_cost(examined: usize, work: usize, len: usize, max: usize) -> Option<usize> {
+    let cost = len.max(1);
+    if examined > 0 && work.saturating_add(cost) > max {
+        None
+    } else if len > WORK_BOUND {
+        Some(1)
+    } else {
+        Some(cost)
     }
 }
 
@@ -93,17 +134,22 @@ pub trait Authority: Send + Sync {
     /// data size).
     fn live_bytes(&self) -> u64;
 
-    /// The retained versions at `horizon` of `rows` (at most the batch size of the caller):
-    /// per row the version visible at `horizon`, then all newer ones, oldest first (`None` is a
-    /// tombstone), with the `applied_through` they reflect, under one lock hold (one item per
-    /// row). Rows the authority no longer holds are omitted. For per-row index prunes (Phase 10
-    /// spec, "Incremental representation prunes").
-    #[allow(clippy::type_complexity)]
-    fn retained_rows(
+    /// The values of `column` among the retained versions at `horizon` (the version visible at
+    /// `horizon` and all newer ones) of a prefix of `rows`, with the `applied_through` they
+    /// reflect, under one lock hold. For per-row index prunes (Phase 10 spec, "Incremental
+    /// representation prunes"). Work: the versions walked, at least 1 per row; the prefix
+    /// ends before the row that would take the work above `max`, but always contains the
+    /// first row. A row whose retained chain is longer than [`WORK_BOUND`] is not walked
+    /// (`None`, 1 item): the caller leaves it alone. Rows the authority no longer holds are
+    /// omitted from [`RetainedBatch::rows`] (1 item each). No row is cloned (review of items
+    /// 6b–10, finding 5).
+    fn retained_values(
         &self,
         horizon: Timestamp,
+        column: ColumnId,
         rows: &[RowId],
-    ) -> (Timestamp, Vec<(RowId, Vec<(Timestamp, Option<Row>)>)>);
+        max: usize,
+    ) -> RetainedBatch;
 
     // Transitional (replaced in the phase named).
 

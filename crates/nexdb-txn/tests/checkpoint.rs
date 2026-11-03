@@ -183,9 +183,12 @@ fn checkpoint_files_equal_the_validated_state() {
     });
 }
 
-/// Exit criterion 6: commits interleave between the chunks of a checkpoint (`work_batch = 3`);
-/// the file still equals the state at its `visible_ts`, and recovery after it equals the
-/// state with every interleaved commit.
+/// Exit criterion 6: commits interleave between the chunks of a checkpoint (`work_batch = 3`),
+/// each followed by a GC pass (only the checkpoint's maintenance pin keeps the versions at its
+/// `visible_ts`), and one of them creates a table (the captured header must not contain it);
+/// the file still equals the state at its `visible_ts`, and recovery after it equals the state
+/// with every interleaved commit. Dropping the pin before the chunk reads makes this test fail
+/// (checked by hand; review of items 6b–10, finding 1).
 #[test]
 fn commits_between_checkpoint_chunks() {
     let vfs = SimVfs::new(3);
@@ -217,6 +220,12 @@ fn commits_between_checkpoint_chunks() {
             tx.delete(t, rid).unwrap();
         }
         tx.commit().unwrap();
+        if i == 1 {
+            // A table created after the header was captured is not in the checkpoint.
+            e.create_table(table("late")).unwrap();
+        }
+        // Without the checkpoint's pin this GC would prune the versions visible at `ts0`.
+        e.gc();
     })));
     engine.checkpoint().unwrap();
     engine.set_checkpoint_hook(None);
@@ -488,6 +497,10 @@ fn interleaving(halt: Option<u64>) -> (SimVfs, BTreeMap<i64, i64>, Timestamp, Lo
     *shared.hook.lock().unwrap() = Some(Arc::new(move || {
         if let Some(engine) = weak.upgrade() {
             commit_one(&engine, t, &l);
+            // GC does no I/O; only the checkpoint's pin keeps the versions it reads. (Recovery
+            // cannot tell: a row the checkpoint lost is re-put by the replayed update; the
+            // byte comparisons above and in the crash loop can.)
+            engine.gc();
         }
     }));
     // Chunk reads go through the same non-reentrant hook (a commit's own WAL operations must
@@ -499,7 +512,12 @@ fn interleaving(halt: Option<u64>) -> (SimVfs, BTreeMap<i64, i64>, Timestamp, Lo
         sim.halt_after(n);
     }
     shared.armed.store(true, Ordering::Release);
-    let _ = engine.checkpoint();
+    let checkpointed = engine.checkpoint();
+    if halt.is_none() {
+        // Without a crash the checkpoint must succeed (its chunk checks reject versions
+        // newer than the header, which a GC past the pin would expose).
+        checkpointed.unwrap();
+    }
     shared.armed.store(false, Ordering::Release);
     engine.set_checkpoint_hook(None);
     for _ in 0..3 {

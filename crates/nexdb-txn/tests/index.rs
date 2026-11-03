@@ -382,6 +382,39 @@ fn gc_prunes_bits_but_keeps_those_a_retained_version_needs() {
     assert_eq!(e.index_coverage(I).unwrap().lower, e.horizon());
 }
 
+/// Review of items 6b–10, finding 7: a dirty row whose change after the horizon is not pumped
+/// yet (the index lags) is in the prune batch, and its bit for the version visible at the
+/// horizon is kept although that value is not its latest ("kept for an older retained
+/// version"). Since the per-row prune, the differential suites reach this path only through
+/// index lag; here the pump is withheld deterministically.
+#[test]
+fn a_lagging_index_keeps_the_bit_of_the_version_at_the_horizon() {
+    let e = engine(1_000);
+    insert(&e, &[(1, "a"), (2, "a")]);
+    assert!(e.wait_for_index(I, e.visible_ts(), WAIT)); // built: exact bits
+    set_cat(&e, 1, "c");
+    assert!(e.wait_for_index(I, e.visible_ts(), WAIT)); // pumped: row 1 dirty, a and c
+    let pin = e.read_at(e.visible_ts()).unwrap(); // the horizon: 1 = c
+    set_cat(&e, 1, "b"); // after the horizon; no pump (no executor, no maintain)
+    e.gc();
+    assert_eq!(
+        stat(&e, |s| &s.bits_pruned),
+        1,
+        "1 under a: no retained version has it"
+    );
+    assert_eq!(
+        stat(&e, |s| &s.bits_kept_for_older),
+        1,
+        "1 under c: the version visible at the horizon"
+    );
+    assert_eq!(stat(&e, |s| &s.prune_rounds_kept_for_older), 1);
+    assert_same(&e, pin.snapshot().read_ts);
+    drop(pin);
+    assert!(e.wait_for_index(I, e.visible_ts(), WAIT));
+    e.gc();
+    assert_same(&e, e.visible_ts());
+}
+
 #[test]
 fn indexes_survive_recovery_as_definitions() {
     let vfs = SimVfs::new(3);

@@ -23,7 +23,7 @@ type Version = (Timestamp, Option<u32>);
 /// dictionary codes over the segment's dictionary, so merges copy codes.
 #[derive(Clone, Debug)]
 pub struct DeltaStore {
-    versions: BTreeMap<RowId, Vec<Version>>,
+    versions: BTreeMap<RowId, VecDeque<Version>>,
     /// One typed column per projection column; slot `k` of each holds one version's values.
     values: Vec<Column>,
     /// Slots no version refers to any more.
@@ -124,13 +124,13 @@ impl DeltaStore {
         });
         let chain = self.versions.entry(id).or_default();
         debug_assert!(
-            chain.last().is_none_or(|(last, _)| *last < ts),
+            chain.back().is_none_or(|(last, _)| *last < ts),
             "delta versions ascend"
         );
         if !chain.is_empty() {
             self.shadowed.push_back((ts, id));
         }
-        chain.push((ts, slot));
+        chain.push_back((ts, slot));
     }
 
     fn slots(&self) -> usize {
@@ -241,7 +241,7 @@ impl DeltaStore {
 
     /// Number of versions held (tests, exempt-work units of compaction).
     pub fn version_count(&self) -> usize {
-        self.versions.values().map(Vec::len).sum()
+        self.versions.values().map(VecDeque::len).sum()
     }
 
     /// The versions committed after `t0`, re-encoded for `segment` (compaction keeps these for

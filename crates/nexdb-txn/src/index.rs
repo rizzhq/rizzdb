@@ -11,7 +11,7 @@ use nexdb_log::{MutationOp, Record};
 use roaring::RoaringTreemap;
 
 use crate::EngineInner;
-use crate::authority::Authority;
+use crate::authority::{Authority, RetainedValues};
 use crate::locks::{LockClass, LockStats};
 use crate::projection::Lifecycle;
 use crate::stream::Subscription;
@@ -85,48 +85,47 @@ pub struct IndexStats {
     pub fetch_fallbacks: AtomicUsize,
 }
 
-/// What a prune needs to know about one dirty row: the values among its retained versions at
-/// the horizon, its latest value, and whether its only retained version is the one visible at
-/// the horizon (`settled`, Phase 7c spec "Dirty set"). A row the authority no longer holds
-/// (reclaimed) has no entry.
-#[derive(Debug, Default)]
-pub(crate) struct RowKeep {
-    values: BTreeSet<Value>,
-    latest: Option<Value>,
-    settled: bool,
+/// What a prune knows about the dirty rows of a batch, by `RowId.sequence`: the values among
+/// a row's retained versions at the horizon, its latest value, and whether its only retained
+/// version is the one visible at the horizon (`settled`, Phase 7c spec "Dirty set"). A row
+/// the authority no longer holds (reclaimed) has no entry; a row whose retained chain was too
+/// long to walk in one hold is `None` and is left as it is (bits and dirty entry kept).
+pub(crate) type RowKeeps = BTreeMap<u64, Option<RetainedValues>>;
+
+/// The keep-sets of a prefix of a batch of dirty rows, captured under one authority hold
+/// (`Authority::retained_values`, at most `max` retained versions walked), with the
+/// `applied_through` they reflect and the length of the prefix.
+pub(crate) fn row_keeps_bounded(
+    authority: &dyn Authority,
+    def: &IndexDef,
+    horizon: Timestamp,
+    batch: &[u64],
+    max: usize,
+) -> (Timestamp, usize, RowKeeps) {
+    let ids: Vec<RowId> = batch
+        .iter()
+        .map(|seq| RowId::new(PartitionId::ZERO, *seq))
+        .collect();
+    let retained = authority.retained_values(horizon, def.column, &ids, max);
+    let rows = retained
+        .rows
+        .into_iter()
+        .map(|(id, keep)| (id.sequence, keep))
+        .collect();
+    (retained.applied_through, retained.examined, rows)
 }
 
-/// The keep-sets of a batch of dirty rows, captured under one authority hold
-/// (`Authority::retained_rows`), with the `applied_through` they reflect.
+/// The keep-sets of a whole batch (tests: the batch is small enough for one hold).
+#[cfg(any(test, loom))]
 pub(crate) fn row_keeps(
     authority: &dyn Authority,
     def: &IndexDef,
     horizon: Timestamp,
     batch: &[u64],
-) -> (Timestamp, BTreeMap<u64, RowKeep>) {
-    let column = def.column.index();
-    let value = |r: &nexdb_core::Row| r.values()[column].clone();
-    let ids: Vec<RowId> = batch
-        .iter()
-        .map(|seq| RowId::new(PartitionId::ZERO, *seq))
-        .collect();
-    let (applied, retained) = authority.retained_rows(horizon, &ids);
-    let rows = retained
-        .into_iter()
-        .map(|(id, versions)| {
-            let keep = RowKeep {
-                latest: versions.last().and_then(|(_, r)| r.as_ref()).map(value),
-                values: versions
-                    .iter()
-                    .filter_map(|(_, r)| r.as_ref())
-                    .map(value)
-                    .collect(),
-                settled: matches!(versions.as_slice(), [(ts, _)] if *ts <= horizon),
-            };
-            (id.sequence, keep)
-        })
-        .collect();
-    (applied, rows)
+) -> (Timestamp, RowKeeps) {
+    let (applied, examined, keep) = row_keeps_bounded(authority, def, horizon, batch, usize::MAX);
+    assert_eq!(examined, batch.len(), "the whole batch in one hold");
+    (applied, keep)
 }
 
 /// Bitmap containers in a set of bitmaps (the exempt-work unit of a copy-on-write clone).
@@ -239,20 +238,22 @@ impl IndexState {
     /// intersected once with the batch), and removes it from the dirty set if it is settled or
     /// reclaimed and was last touched at or below `horizon`. Rows pumped after `applied` stay
     /// dirty and keep their bits. `None` if a reset intervened (the epoch moved); else the
-    /// exempt work (bitmap containers and dirty entries copied by copy-on-write).
+    /// exempt work: the value bitmaps intersected (O(distinct values), not O(batch)) plus the
+    /// bitmap containers and dirty entries copied by copy-on-write.
     pub(crate) fn apply_row_prune(
         &mut self,
         epoch: u64,
         horizon: Timestamp,
         applied: Timestamp,
         batch: &[u64],
-        keep: &BTreeMap<u64, RowKeep>,
+        keep: &RowKeeps,
         stats: &IndexStats,
     ) -> Option<usize> {
         if self.lifecycle == Lifecycle::Registered || self.epoch != epoch {
             stats.prunes_skipped.fetch_add(1, Ordering::Relaxed);
             return None;
         }
+        // Rows whose chain was not walked (`Some(None)`) are left as they are.
         let eligible: RoaringTreemap = batch
             .iter()
             .copied()
@@ -260,14 +261,24 @@ impl IndexState {
                 self.dirty_since
                     .get(seq)
                     .is_some_and(|since| *since <= applied)
+                    && !matches!(keep.get(seq), Some(None))
             })
             .collect();
-        let empty = RowKeep::default();
+        let empty = RetainedValues::default();
         let (mut removals, mut kept_for_older) = (Vec::new(), 0);
-        for (value, bits) in self.bitmaps.iter() {
+        // The intersection visits every value bitmap: exempt work in values intersected
+        // (review of items 6b–10, finding 3; replaced by the per-row root in Phase 11).
+        let mut exempt = 0;
+        let values = if eligible.is_empty() {
+            None
+        } else {
+            exempt += self.bitmaps.len();
+            Some(self.bitmaps.iter())
+        };
+        for (value, bits) in values.into_iter().flatten() {
             let candidates = bits & &eligible;
             for seq in &candidates {
-                let k = keep.get(&seq).unwrap_or(&empty);
+                let k = keep.get(&seq).and_then(Option::as_ref).unwrap_or(&empty);
                 if !k.values.contains(value) {
                     removals.push((value.clone(), seq));
                 } else if k.latest.as_ref() != Some(value) {
@@ -275,7 +286,6 @@ impl IndexState {
                 }
             }
         }
-        let mut exempt = 0;
         if !removals.is_empty() {
             if std::sync::Arc::strong_count(&self.bitmaps) > 1 {
                 stats.bitmap_clones.fetch_add(1, Ordering::Relaxed);
@@ -295,7 +305,10 @@ impl IndexState {
         let clean: Vec<u64> = eligible
             .iter()
             .filter(|seq| {
-                self.dirty_since[seq] <= horizon && keep.get(seq).is_none_or(|k| k.settled)
+                self.dirty_since[seq] <= horizon
+                    && keep
+                        .get(seq)
+                        .is_none_or(|k| k.as_ref().is_some_and(|k| k.settled))
             })
             .collect();
         if !clean.is_empty() {
@@ -491,12 +504,18 @@ impl EngineInner {
                     s.work(batch.len());
                     batch
                 };
-                let Some(&last) = batch.last() else {
+                if batch.is_empty() {
                     break;
-                };
-                after = Some(last);
-                let seqs: Vec<u64> = batch.iter().map(|(_, seq)| *seq).collect();
-                let (applied, keep) = row_keeps(&*authority, &def, horizon, &seqs);
+                }
+                let mut seqs: Vec<u64> = batch.iter().map(|(_, seq)| *seq).collect();
+                // At most `work_batch` retained versions walked per authority hold: the hold
+                // may cover only a prefix of the batch (review of items 6b–10, finding 5).
+                let (applied, examined, keep) =
+                    row_keeps_bounded(&*authority, &def, horizon, &seqs, self.work_batch());
+                debug_assert!(examined >= 1, "a non-empty batch makes progress");
+                let examined = examined.max(1);
+                seqs.truncate(examined);
+                after = Some(batch[examined - 1]);
                 let mut s = self.locks.write(&state, LockClass::Index);
                 let Some(exempt) =
                     s.apply_row_prune(epoch, horizon, applied, &seqs, &keep, &self.index_stats)
@@ -781,7 +800,10 @@ mod tests {
                         let expected: BTreeMap<u64, Timestamp> = before
                             .into_iter()
                             .filter(|(seq, since)| {
-                                !(*since <= horizon && keep.get(seq).is_none_or(|k| k.settled))
+                                !(*since <= horizon
+                                    && keep
+                                        .get(seq)
+                                        .is_none_or(|k| k.as_ref().is_some_and(|k| k.settled)))
                             })
                             .collect();
                         let s = read(&state);

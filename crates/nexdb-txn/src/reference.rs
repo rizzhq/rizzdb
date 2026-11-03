@@ -5,10 +5,14 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Bound;
 
-use nexdb_core::{KeyRange, Row, RowChunk, RowId, SnapshotInterval, TableDef, Timestamp, Value};
+use nexdb_core::{
+    ColumnId, KeyRange, Row, RowChunk, RowId, SnapshotInterval, TableDef, Timestamp, Value,
+};
 use nexdb_log::{MutationOp, RowMutation};
 
-use crate::authority::{Authority, assert_outside_commit_section};
+use crate::authority::{
+    Authority, RetainedBatch, RetainedValues, assert_outside_commit_section, retained_cost,
+};
 use crate::locks::{LockClass, LockStats, WORK_BOUND};
 use crate::store::{GcStats, PruneStep};
 use crate::sync::{AtomicU64, Ordering, RwLock};
@@ -27,8 +31,9 @@ struct Versions {
     lower: Timestamp,
     /// Coverage upper bound: the last applied commit.
     applied_through: Timestamp,
-    /// Version chains, strictly ascending `commit_ts`.
-    rows: BTreeMap<RowId, Vec<Version>>,
+    /// Version chains, strictly ascending `commit_ts` (a `VecDeque`, so GC drops a prefix
+    /// without moving the kept versions).
+    rows: BTreeMap<RowId, VecDeque<Version>>,
     /// Every row that ever held a key and is not reclaimed yet.
     keys: BTreeMap<Value, BTreeSet<RowId>>,
     /// Number of versions in `rows` (O(1) `version_count`).
@@ -59,13 +64,21 @@ fn size(row: Option<&Row>) -> u64 {
 
 /// The version of a chain visible at `ts` (a tombstone included), by binary search: chains
 /// are strictly ascending in `commit_ts`, so a lookup costs O(log n), not the chain's length.
-fn version_at(chain: &[Version], ts: Timestamp) -> Option<&Version> {
-    chain[..chain.partition_point(|v| v.commit_ts <= ts)].last()
+fn version_at(chain: &VecDeque<Version>, ts: Timestamp) -> Option<&Version> {
+    chain
+        .partition_point(|v| v.commit_ts <= ts)
+        .checked_sub(1)
+        .and_then(|i| chain.get(i))
 }
 
 /// The visible row of a chain at `ts`, `None` if absent or a tombstone.
-fn visible_in(chain: &[Version], ts: Timestamp) -> Option<&Row> {
+fn visible_in(chain: &VecDeque<Version>, ts: Timestamp) -> Option<&Row> {
     version_at(chain, ts)?.row.as_ref()
+}
+
+/// A version's value in `column`, `None` for a tombstone.
+fn column_value(version: &Version, column: usize) -> Option<&Value> {
+    version.row.as_ref().map(|r| &r.values()[column])
 }
 
 impl Versions {
@@ -107,16 +120,20 @@ impl Versions {
             return (0, false);
         }
         let n = reclaimable.min(max.max(1));
+        // A tombstone can only be a chain's last version (a `RowId` is never reused after a
+        // delete), so the first version is a row unless the chain is a lone tombstone: O(1).
         let key = chain
-            .iter()
-            .find_map(|v| v.row.as_ref())
+            .front()
+            .and_then(|v| v.row.as_ref())
             .map(|r| def.key_of(r).clone());
         stats.versions_removed += n;
+        // A `VecDeque`: removing the prefix does not move the kept tail (review of items
+        // 6b–10, finding 5).
         chain.drain(..n);
         self.version_count -= n;
         // A chain left with only its tombstone (a partial step) no longer holds the key for
         // any snapshot at or above the horizon, and the key could not be read from it later.
-        let holds_key = chain.iter().any(|v| v.row.is_some());
+        let holds_key = chain.front().is_some_and(|v| v.row.is_some());
         if chain.is_empty() {
             self.rows.remove(&row_id);
             stats.rows_removed += 1;
@@ -157,7 +174,7 @@ impl Versions {
         let live = self
             .rows
             .get(&m.row_id)
-            .and_then(|chain| chain.last())
+            .and_then(VecDeque::back)
             .and_then(|v| v.row.as_ref());
         match (&m.op, live) {
             (MutationOp::Delete, live) => assert!(
@@ -183,7 +200,7 @@ impl Versions {
                 let owner = self.keys.get(key).into_iter().flatten().find(|id| {
                     self.rows
                         .get(id)
-                        .and_then(|chain| chain.last())
+                        .and_then(VecDeque::back)
                         .is_some_and(|v| v.row.is_some())
                 });
                 assert!(
@@ -221,7 +238,7 @@ impl Versions {
     fn changed_after(&self, id: RowId, ts: Timestamp) -> bool {
         self.rows
             .get(&id)
-            .is_some_and(|c| c.last().is_some_and(|v| v.commit_ts > ts))
+            .is_some_and(|c| c.back().is_some_and(|v| v.commit_ts > ts))
     }
 }
 
@@ -345,7 +362,7 @@ impl RefAuthority {
     fn maps(
         &self,
     ) -> (
-        BTreeMap<RowId, Vec<Version>>,
+        BTreeMap<RowId, VecDeque<Version>>,
         BTreeMap<Value, BTreeSet<RowId>>,
     ) {
         let v = crate::sync::read(&self.versions);
@@ -389,8 +406,8 @@ impl Authority for RefAuthority {
             let chain = v.rows.entry(m.row_id).or_default();
             // An update or delete supersedes the row's live version (a `RowId` is never
             // reused after a delete, so the previous version is a row).
-            let previous = chain.last().map(|p| size(p.row.as_ref()));
-            chain.push(Version { commit_ts, row });
+            let previous = chain.back().map(|p| size(p.row.as_ref()));
+            chain.push_back(Version { commit_ts, row });
             v.version_count += 1;
             v.live_bytes += new;
             if let Some(previous) = previous {
@@ -516,29 +533,58 @@ impl Authority for RefAuthority {
             .live_bytes
     }
 
-    fn retained_rows(
+    fn retained_values(
         &self,
         horizon: Timestamp,
+        column: ColumnId,
         rows: &[RowId],
-    ) -> (Timestamp, Vec<(RowId, Vec<(Timestamp, Option<Row>)>)>) {
+        max: usize,
+    ) -> RetainedBatch {
         assert_outside_commit_section();
         let mut v = self.locks.read(&self.versions, LockClass::Authority);
-        let retained: Vec<_> = rows
-            .iter()
-            .filter_map(|id| {
-                let chain = v.rows.get(id)?;
-                let start = chain
-                    .partition_point(|v| v.commit_ts <= horizon)
-                    .saturating_sub(1);
-                let versions: Vec<(Timestamp, Option<Row>)> = chain[start..]
-                    .iter()
-                    .map(|v| (v.commit_ts, v.row.clone()))
-                    .collect();
-                (!versions.is_empty()).then_some((*id, versions))
-            })
-            .collect();
-        v.work(rows.len()); // row chains (ADR 0019)
-        (v.applied_through, retained)
+        let column = column.index();
+        let mut batch = RetainedBatch {
+            applied_through: v.applied_through,
+            ..RetainedBatch::default()
+        };
+        let mut work = 0;
+        for id in rows {
+            let chain = v.rows.get(id);
+            // The version visible at the horizon (binary search), then every newer one.
+            let start = chain.map_or(0, |chain| {
+                chain
+                    .partition_point(|x| x.commit_ts <= horizon)
+                    .saturating_sub(1)
+            });
+            let len = chain.map_or(0, |chain| chain.len() - start);
+            let Some(cost) = retained_cost(batch.examined, work, len, max) else {
+                break;
+            };
+            work += cost;
+            batch.examined += 1;
+            let Some(chain) = chain else {
+                continue; // reclaimed
+            };
+            if len > WORK_BOUND {
+                batch.rows.push((*id, None));
+                continue;
+            }
+            let value = |x| column_value(x, column);
+            let mut values = BTreeSet::new();
+            for x in chain.range(start..).filter_map(value) {
+                if !values.contains(x) {
+                    values.insert(x.clone());
+                }
+            }
+            let retained = RetainedValues {
+                values,
+                latest: chain.back().and_then(value).cloned(),
+                settled: len == 1 && chain[start].commit_ts <= horizon,
+            };
+            batch.rows.push((*id, Some(retained)));
+        }
+        v.work(work); // retained versions walked (ADR 0019)
+        batch
     }
 
     fn restore(&self, id: RowId, commit_ts: Timestamp, row: Row) {
@@ -547,10 +593,10 @@ impl Authority for RefAuthority {
         v.keys.entry(key).or_default().insert(id);
         let previous = v.rows.insert(
             id,
-            vec![Version {
+            VecDeque::from([Version {
                 commit_ts,
                 row: Some(row),
-            }],
+            }]),
         );
         debug_assert!(previous.is_none(), "{id:?} restored twice");
         v.version_count += 1;
@@ -731,7 +777,7 @@ mod tests {
         crate::sync::read(&a.versions)
             .rows
             .values()
-            .map(Vec::len)
+            .map(VecDeque::len)
             .sum()
     }
 
@@ -917,5 +963,66 @@ mod tests {
             None
         );
         let _ = a.get(Timestamp::new(10), RowId::new(PartitionId::ZERO, 0));
+    }
+
+    /// Review of items 6b–10, finding 5: `retained_values` collects the distinct values of the
+    /// retained versions (no row clones), costs the versions walked, ends the prefix before a
+    /// row that would exceed `max` (the first row is always examined), and leaves a chain
+    /// longer than `WORK_BOUND` unwalked.
+    #[test]
+    fn retained_values_cost_the_versions_walked() {
+        let a = authority(WORK_BOUND);
+        let id = |seq| RowId::new(PartitionId::ZERO, seq);
+        let mut ts = 1;
+        let mut put = |seq: u64, v: i64| {
+            ts += 1;
+            let m = RowMutation {
+                table: TableId::ZERO,
+                row_id: id(seq),
+                op: MutationOp::Put(Row::new(vec![Value::Int64(seq as i64), Value::Int64(v)])),
+            };
+            a.apply(Timestamp::new(ts), &[&m]);
+        };
+        put(0, 0); // ts 2
+        put(1, 7); // ts 3
+        put(2, 0); // ts 4: the horizon
+        put(0, 1);
+        put(0, 1);
+        for v in 1..=WORK_BOUND as i64 {
+            put(2, v);
+        }
+        let h = Timestamp::new(4);
+        let column = ColumnId::new(1);
+        let all = a.retained_values(h, column, &[id(0), id(1), id(2), id(9)], usize::MAX);
+        assert_eq!(all.examined, 4);
+        assert_eq!(
+            all.rows,
+            vec![
+                (
+                    id(0),
+                    Some(RetainedValues {
+                        values: BTreeSet::from([Value::Int64(0), Value::Int64(1)]),
+                        latest: Some(Value::Int64(1)),
+                        settled: false,
+                    })
+                ),
+                (
+                    id(1),
+                    Some(RetainedValues {
+                        values: BTreeSet::from([Value::Int64(7)]),
+                        latest: Some(Value::Int64(7)),
+                        settled: true,
+                    })
+                ),
+                (id(2), None), // 1 025 retained versions: not walked
+            ],
+            "row 9 is not held"
+        );
+        // Row 0 costs 3 versions: with `max = 3` the prefix ends before row 1.
+        assert_eq!(a.retained_values(h, column, &[id(0), id(1)], 3).examined, 1);
+        // The first row is examined even above `max`.
+        assert_eq!(a.retained_values(h, column, &[id(0), id(1)], 2).examined, 1);
+        // An unwalked row costs 1.
+        assert_eq!(a.retained_values(h, column, &[id(2), id(1)], 2).examined, 2);
     }
 }

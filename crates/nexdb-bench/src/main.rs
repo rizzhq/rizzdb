@@ -150,6 +150,7 @@ fn main() {
                 std::path::Path::new(dir),
                 arg("--seconds", 20),
                 arg("--paced-seconds", 60),
+                arg("--checkpoints", 1) != 0,
             );
             println!("commit-disk: {report:#?}");
         }
@@ -158,7 +159,7 @@ fn main() {
         Some("recovery") => recovery(),
         _ => {
             eprintln!(
-                "usage: nexdb-experiment correctness|crash|recovery|v1|v2|v3|latency|commit-disk [--dir D] [--paced-seconds S] [--rate R] [--rows N] [--seconds S] [--iterations K] [--commit-rate R] [--seed X] [--lock-stats 0|1]"
+                "usage: nexdb-experiment correctness|crash|recovery|v1|v2|v3|latency|commit-disk [--dir D] [--checkpoints 0|1] [--paced-seconds S] [--rate R] [--rows N] [--seconds S] [--iterations K] [--commit-rate R] [--seed X] [--lock-stats 0|1]"
             );
             std::process::exit(2);
         }

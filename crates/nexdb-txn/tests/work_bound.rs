@@ -159,11 +159,23 @@ fn every_hold_outside_the_commit_section_is_bounded() {
             );
         }
     }
-    assert!(
-        stats[&LockClass::Authority].max_work >= 1_000,
-        "full authority batches: {}",
-        stats[&LockClass::Authority].max_work
-    );
+    // Non-vacuity: the bounded operations of these classes ran with full batches (review of
+    // items 6b–10, finding 6). `Store` and `Registry` report 0 here: store holds are map
+    // lookups and report no items, and registry work comes only from exclusions and
+    // revocations, which this workload does not trigger (the registry unit tests bound them
+    // with 3 000 pins).
+    for class in [
+        LockClass::Authority,
+        LockClass::Projection,
+        LockClass::Index,
+        LockClass::Subscription,
+    ] {
+        assert!(
+            stats[&class].max_work >= N as u64,
+            "{class:?}: full batches expected, max work {}",
+            stats[&class].max_work
+        );
+    }
 }
 
 /// With `work_batch = 7` every bounded operation of the authority, the projection and the
