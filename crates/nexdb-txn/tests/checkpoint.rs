@@ -695,6 +695,7 @@ fn crash_at_every_operation_of_the_interleaving(storage: RowStorage) {
         log.acknowledged.len()
     );
     let (mut torn_newer, mut kept_orphans, mut repersist_compared) = (0, 0, 0);
+    let mut in_flight_recovered = 0;
     for halt in 0..=total {
         let (sim, mut model, before, log, _) = interleaving(Some(halt), storage);
         let mut acknowledged = before;
@@ -748,6 +749,7 @@ fn crash_at_every_operation_of_the_interleaving(storage: RowStorage) {
             });
             assert_eq!(recovered, ts, "halt {halt}: beyond the in-flight commit");
             model.insert(k, v);
+            in_flight_recovered += 1;
         }
         let tx = engine.begin();
         let contents: BTreeMap<i64, i64> = tx
@@ -835,8 +837,13 @@ fn crash_at_every_operation_of_the_interleaving(storage: RowStorage) {
     }
     eprintln!(
         "{torn_newer} crash points with a newer manifest, {kept_orphans} with kept orphans, \
-         {repersist_compared} LSM re-persist entries compared"
+         {repersist_compared} LSM re-persist entries compared, {in_flight_recovered} \
+         recoveries at A + 1"
     );
+    // The in-flight (`A + 1`) recovery path, deterministically (code review of Phase 13b item
+    // 9, L4: the randomized crash loop reaches it only for some seeds; observed 2026-11-03:
+    // 12 crash points with the reference authority, 14 with LSM tables).
+    assert!(in_flight_recovered >= 1, "the A + 1 path ran");
     assert!(
         torn_newer > 0 && kept_orphans > 0,
         "the torn-newer case ran"
