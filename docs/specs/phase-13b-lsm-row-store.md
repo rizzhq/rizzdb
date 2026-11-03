@@ -885,6 +885,18 @@ None. Decided by agent judgment (P1 delegated by the user, 2026-11-02):
 18. **Phase 11 open items:** the `Commit` maxima get an anatomy and a `SimVfs` hypothesis test in
     this phase; the forced registration tail stays (projections; Phase 14).
 
+### Open items carried from 13a
+
+- **`AddL0Runs` on a table without an entry** (code review of 13a item 5b, low): 13a's
+  `ComponentEdit::AddL0Runs` creates the LSM entry for a table that has none, but 13a's
+  `plan` entry checks (`check_entries`) and `EngineReplay::open` iterate the catalog at the chosen
+  manifest's `checkpoint_ts` and require every table created at or before it to have an entry
+  (and every entry to be such a table). 13b must reconcile the two before item 5: entries are
+  created **only through a checkpoint install** (the round-3 fix for entry-less tables: their
+  in-memory flushes install nothing durable, the next checkpoint names every uninstalled run in
+  one `AddL0Runs` together with the system entry at `C`), so no manifest names a table entry
+  whose table the history at `checkpoint_ts` lacks, nor omits one it has.
+
 ## Work items
 
 Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer
