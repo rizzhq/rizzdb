@@ -180,6 +180,7 @@ fn interleaving_hook(
     keys: i64,
     seed: u64,
     out: Arc<std::sync::Mutex<Interleaved>>,
+    vfs: SimVfs,
 ) -> nexdb_txn::CheckpointHook {
     let rng = std::sync::Mutex::new(ChaCha8Rng::seed_from_u64(seed));
     Arc::new(move |engine: &EngineInner| {
@@ -207,6 +208,9 @@ fn interleaving_hook(
             Ok(None) => unreachable!("a write was made"),
             Err(Error::CommitOutcomeUnknown) => out.in_flight = Some(Commit { ts, changes }),
             Err(Error::Poisoned | Error::Io { .. }) => {}
+            // An LSM write stall whose help steps failed after the halt (waited out until the
+            // stall timeout).
+            Err(Error::WriteStalled { .. }) if vfs.halted() => {}
             Err(e) => panic!("interleaved commit: {e:?}"),
         }
         // Only the checkpoint's maintenance pin keeps the versions its chunks read: a GC pass
@@ -368,6 +372,7 @@ pub fn crash_loop_with(rows: i64, iterations: usize, seed: u64, storage: RowStor
                     next_id,
                     rng.random(),
                     interleaved.clone(),
+                    vfs.clone(),
                 )));
                 let result = engine.checkpoint();
                 engine.set_checkpoint_hook(None);
@@ -457,8 +462,10 @@ pub fn crash_loop_with(rows: i64, iterations: usize, seed: u64, storage: RowStor
                     });
                     break 'run;
                 }
-                // A stalled commit's help (LSM) does I/O: a halt fails it with `Io`.
-                Err(Error::Poisoned | Error::Io { .. } | Error::WriteStalled { .. }) => break 'run,
+                Err(Error::Poisoned | Error::Io { .. }) => break 'run,
+                // A stalled commit's help (LSM) does I/O: after the halt it fails and is
+                // waited out until the stall timeout.
+                Err(Error::WriteStalled { .. }) if vfs.halted() => break 'run,
                 Err(e) => panic!("commit: {e:?}"),
             }
         }
