@@ -12,6 +12,7 @@ use std::sync::Arc;
 use nexdb_core::{
     ColumnDef, ColumnId, DataType, Row, RowId, TableDef, TableDefInput, TableId, Timestamp, Value,
 };
+use nexdb_log::checkpoint::manifest_name;
 use nexdb_log::components::{TableFileReader, read_system_file};
 use nexdb_log::files::FileId;
 use nexdb_log::manifest::{FullStateEntry, ManifestV2, TableComponent};
@@ -289,13 +290,319 @@ fn a_failed_checkpoint_keeps_the_previous_manifest() {
         })
         .collect();
     assert!(!failed.is_empty(), "the attempt created files");
-    insert(&e, t, 20, 1);
+    // A retry without a new commit: the table is still dirty (its entry was not raised) and
+    // is rewritten; the failed attempt's retired files are deleted by its cleanup.
     e.checkpoint().unwrap();
+    let m1 = e.current_manifest();
+    assert_ne!(file_id(&m1, t), file_id(&m0, t), "rewritten by the retry");
     let names = vfs.list().unwrap();
     assert!(
         failed.iter().all(|n| !names.contains(n)),
         "retired files deleted"
     );
     let (_, state): (_, DurableState) = manifest_state(&shared(&vfs)).unwrap();
+    assert_eq!(state.tables[&t].rows.len(), 20);
+    insert(&e, t, 20, 1);
+    e.checkpoint().unwrap();
+    let (_, state): (_, DurableState) = manifest_state(&shared(&vfs)).unwrap();
     assert_eq!(state.tables[&t].rows.len(), 21);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Code review of item 5a: commits into a carried table during a checkpoint; install faults
+// ---------------------------------------------------------------------------------------------
+
+/// Code review of item 5a (finding 1): a commit into an idle (clean at the capture) table lands
+/// between the checkpoint's capture and its install (the hook runs before the dirty table's
+/// chunk reads). The idle table is carried (its file kept, its entry raised to `C`), the commit
+/// is above `C` and survives a crash and reopen (replayed), a checkpoint and a second crash.
+#[test]
+fn a_commit_into_a_carried_table_during_its_checkpoint_survives() {
+    let vfs = SimVfs::new(6);
+    let e = Engine::create(shared(&vfs), config(&[])).unwrap();
+    let (busy, _) = e.create_table(table("busy")).unwrap();
+    let (idle, _) = e.create_table(table("idle")).unwrap();
+    insert(&e, busy, 0, 5);
+    insert(&e, idle, 0, 7);
+    e.checkpoint().unwrap();
+    let idle_file = file_id(&e.current_manifest(), idle);
+    insert(&e, busy, 100, 5);
+    let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let f = fired.clone();
+    e.set_checkpoint_hook(Some(Arc::new(move |e: &EngineInner| {
+        if !f.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            insert(e, idle, 100, 3);
+        }
+    })));
+    let before = e.visible_ts();
+    e.checkpoint().unwrap();
+    e.set_checkpoint_hook(None);
+    assert!(fired.load(std::sync::atomic::Ordering::Acquire), "hook ran");
+    let m = e.current_manifest();
+    assert_eq!(m.checkpoint_ts, before, "the checkpoint is at its capture");
+    assert!(
+        e.visible_ts() > before,
+        "the hook committed after the capture"
+    );
+    assert_eq!(
+        file_id(&m, idle),
+        idle_file,
+        "carried: the file id is unchanged"
+    );
+    assert_eq!(full_state(&m, idle).replay_from, before);
+    let expected = ShadowValidator::attach(&e).unwrap().state().clone();
+    assert_eq!(expected.tables[&idle].rows.len(), 10);
+    drop(e);
+
+    let crashed = vfs.crash(1);
+    let e = Engine::open(shared(&crashed), config(&[])).unwrap();
+    assert_eq!(ShadowValidator::attach(&e).unwrap().state(), &expected);
+    assert_eq!(
+        e.recovery_report().replayed,
+        1,
+        "the hook's commit is replayed"
+    );
+    e.checkpoint().unwrap();
+    drop(e);
+    let e = Engine::open(shared(&crashed.crash(2)), config(&[])).unwrap();
+    assert_eq!(ShadowValidator::attach(&e).unwrap().state(), &expected);
+    assert_eq!(manifest_state(&shared(&crashed)).unwrap().1, expected);
+}
+
+/// A `Vfs` over a `SimVfs` with targeted faults: `remove` of names with a prefix fails, the
+/// next `sync_dir` calls fail, and creating a name with a prefix halts the `SimVfs` (a crash
+/// point between a checkpoint's file writes and its install).
+#[derive(Clone)]
+struct FaultVfs {
+    sim: SimVfs,
+    faults: Arc<std::sync::Mutex<Faults>>,
+}
+
+#[derive(Default)]
+struct Faults {
+    remove_prefix: Option<String>,
+    sync_dir_failures: u32,
+    halt_on_create: Option<String>,
+}
+
+impl FaultVfs {
+    fn new(sim: &SimVfs) -> Self {
+        Self {
+            sim: sim.clone(),
+            faults: Arc::default(),
+        }
+    }
+
+    fn faults(&self) -> std::sync::MutexGuard<'_, Faults> {
+        self.faults.lock().unwrap()
+    }
+}
+
+fn injected(op: &'static str, file: &str) -> nexdb_core::Error {
+    nexdb_core::Error::Io {
+        op,
+        file: file.to_owned(),
+        message: "injected".to_owned(),
+    }
+}
+
+impl Vfs for FaultVfs {
+    fn create(&self, name: &str) -> nexdb_core::Result<Box<dyn nexdb_log::VfsFile>> {
+        if self
+            .faults()
+            .halt_on_create
+            .as_ref()
+            .is_some_and(|p| name.starts_with(p.as_str()))
+        {
+            self.sim.halt_after(0);
+        }
+        self.sim.create(name)
+    }
+    fn open(&self, name: &str) -> nexdb_core::Result<Box<dyn nexdb_log::VfsFile>> {
+        self.sim.open(name)
+    }
+    fn list(&self) -> nexdb_core::Result<Vec<String>> {
+        self.sim.list()
+    }
+    fn rename(&self, from: &str, to: &str) -> nexdb_core::Result<()> {
+        self.sim.rename(from, to)
+    }
+    fn remove(&self, name: &str) -> nexdb_core::Result<()> {
+        if self
+            .faults()
+            .remove_prefix
+            .as_ref()
+            .is_some_and(|p| name.starts_with(p.as_str()))
+        {
+            return Err(injected("remove", name));
+        }
+        self.sim.remove(name)
+    }
+    fn sync_dir(&self) -> nexdb_core::Result<()> {
+        let mut f = self.faults();
+        if f.sync_dir_failures > 0 {
+            f.sync_dir_failures -= 1;
+            return Err(injected("sync_dir", ""));
+        }
+        drop(f);
+        self.sim.sync_dir()
+    }
+    fn random_u64(&self) -> u64 {
+        self.sim.random_u64()
+    }
+}
+
+/// Names of the id-named files of the directory that `m` does not reference.
+fn unreferenced(vfs: &SimVfs, m: &ManifestV2) -> Vec<String> {
+    let referenced: Vec<String> = m
+        .files()
+        .map(|(k, f)| nexdb_log::files::file_name(f.id, k))
+        .collect();
+    vfs.list()
+        .unwrap()
+        .into_iter()
+        .filter(|n| nexdb_log::files::parse_file_name(n).is_some() && !referenced.contains(n))
+        .collect()
+}
+
+/// An engine with one table of 10 rows checkpointed, plus 10 more rows committed (dirty).
+fn faulted_engine(sim: &SimVfs) -> (FaultVfs, Engine, TableId) {
+    let vfs = FaultVfs::new(sim);
+    let e = Engine::create(Arc::new(vfs.clone()), config(&[])).unwrap();
+    let (t, _) = e.create_table(table("t")).unwrap();
+    insert(&e, t, 0, 10);
+    e.checkpoint().unwrap();
+    insert(&e, t, 10, 10);
+    (vfs, e, t)
+}
+
+/// Code review of item 5a (finding 2): a failed install whose manifest sync fails and whose
+/// removal succeeds: the error is returned, the previous manifest stays current and is the
+/// only one on disk, the engine stays usable, the retry succeeds and deletes the attempt's
+/// files, and a reopen equals the engine.
+#[test]
+fn a_failed_manifest_sync_is_removed_and_retried() {
+    let sim = SimVfs::new(7);
+    let (_vfs, e, t) = faulted_engine(&sim);
+    let m0 = e.current_manifest();
+    sim.fail_syncs_matching("MANIFEST-");
+    assert!(e.checkpoint().is_err());
+    sim.clear_faults();
+    assert_eq!(e.current_manifest(), m0);
+    assert!(!sim.list().unwrap().contains(&manifest_name(m0.n + 1)));
+    let stray = unreferenced(&sim, &m0);
+    assert!(!stray.is_empty(), "the attempt's files exist until cleanup");
+    insert(&e, t, 20, 1);
+    e.checkpoint().unwrap();
+    let m1 = e.current_manifest();
+    assert_eq!(m1.n, m0.n + 1);
+    assert!(unreferenced(&sim, &m1).is_empty(), "retired files deleted");
+    let expected = ShadowValidator::attach(&e).unwrap().state().clone();
+    drop(e);
+    let e = Engine::open(shared(&sim.crash(3)), config(&[])).unwrap();
+    assert_eq!(ShadowValidator::attach(&e).unwrap().state(), &expected);
+}
+
+/// Code review of item 5a (finding 2): the manifest's sync fails and so does its removal (the
+/// manifest is stranded). A restart may choose either manifest and opens the committed state;
+/// in the running engine nothing is deleted until a later install succeeds (numbered above the
+/// stranded one); the next recovery's orphan scan deletes the stranded files.
+#[test]
+fn a_stranded_manifest_opens_consistently_and_its_files_become_orphans() {
+    let sim = SimVfs::new(8);
+    let (vfs, e, t) = faulted_engine(&sim);
+    let m0 = e.current_manifest();
+    vfs.faults().remove_prefix = Some("MANIFEST-".to_owned());
+    sim.fail_syncs_matching("MANIFEST-");
+    assert!(e.checkpoint().is_err());
+    sim.clear_faults();
+    vfs.faults().remove_prefix = None;
+    assert_eq!(e.current_manifest(), m0);
+    let stranded = manifest_name(m0.n + 1);
+    assert!(sim.list().unwrap().contains(&stranded), "removal failed");
+    let expected = ShadowValidator::attach(&e).unwrap().state().clone();
+    for seed in 0..8 {
+        let r = Engine::open(shared(&sim.crash(seed)), config(&[])).unwrap();
+        assert_eq!(
+            ShadowValidator::attach(&r).unwrap().state(),
+            &expected,
+            "seed {seed}"
+        );
+    }
+    insert(&e, t, 20, 1);
+    e.checkpoint().unwrap();
+    let m2 = e.current_manifest();
+    assert_eq!(m2.n, m0.n + 2, "numbered above the stranded manifest");
+    let expected = ShadowValidator::attach(&e).unwrap().state().clone();
+    drop(e);
+    let crashed = sim.crash(9);
+    let r = Engine::open(shared(&crashed), config(&[])).unwrap();
+    assert_eq!(ShadowValidator::attach(&r).unwrap().state(), &expected);
+    // The next recovery that writes a manifest deletes the orphans (P0 rule).
+    insert(&r, t, 30, 1);
+    drop(r);
+    let r = Engine::open(shared(&crashed), config(&[])).unwrap();
+    assert!(r.recovery_report().checkpointed);
+    let m = r.current_manifest();
+    assert!(unreferenced(&crashed, &m).is_empty(), "orphans deleted");
+    assert!(!crashed.list().unwrap().contains(&stranded));
+}
+
+/// Code review of item 5a (finding 2): the directory sync after the file writes fails: the
+/// checkpoint fails before any manifest is written, the previous manifest stays, the retry
+/// succeeds and deletes the attempt's files.
+#[test]
+fn a_failed_directory_sync_fails_the_checkpoint_before_the_manifest() {
+    let sim = SimVfs::new(10);
+    let (vfs, e, _t) = faulted_engine(&sim);
+    let m0 = e.current_manifest();
+    vfs.faults().sync_dir_failures = 1;
+    assert!(e.checkpoint().is_err());
+    assert_eq!(e.current_manifest(), m0);
+    assert!(!sim.list().unwrap().contains(&manifest_name(m0.n + 1)));
+    e.checkpoint().unwrap();
+    let m1 = e.current_manifest();
+    assert!(unreferenced(&sim, &m1).is_empty(), "retired files deleted");
+    let (_, state) = manifest_state(&shared(&sim)).unwrap();
+    assert_eq!(state.tables[&TableId::ZERO].rows.len(), 20);
+}
+
+/// Code review of item 5a (finding 2): a crash between a checkpoint's file writes and its
+/// install (at the creation of the manifest): the reopen recovers the committed state from the
+/// previous manifest and the WAL, re-persists, and its orphan scan deletes the uninstalled
+/// files; the directory then holds exactly the manifest's files, the manifest and the fresh
+/// segment.
+#[test]
+fn a_crash_before_the_install_leaves_orphans_for_the_reopen() {
+    let sim = SimVfs::new(11);
+    let (vfs, e, _t) = faulted_engine(&sim);
+    let m0 = e.current_manifest();
+    let expected = ShadowValidator::attach(&e).unwrap().state().clone();
+    vfs.faults().halt_on_create = Some("MANIFEST-".to_owned());
+    assert!(e.checkpoint().is_err());
+    drop(e);
+    let crashed = sim.crash(4);
+    let orphans = unreferenced(&crashed, &m0);
+    assert!(
+        !orphans.is_empty(),
+        "the uninstalled files survived the crash"
+    );
+    let r = Engine::open(shared(&crashed), config(&[])).unwrap();
+    assert_eq!(ShadowValidator::attach(&r).unwrap().state(), &expected);
+    let report = r.recovery_report().clone();
+    assert!(report.checkpointed);
+    assert!(
+        orphans.iter().all(|o| report.orphans_deleted.contains(o)),
+        "{orphans:?} in {:?}",
+        report.orphans_deleted
+    );
+    let m = r.current_manifest();
+    let mut left: Vec<String> = m
+        .files()
+        .map(|(k, f)| nexdb_log::files::file_name(f.id, k))
+        .collect();
+    left.push(manifest_name(m.n));
+    left.push(nexdb_log::wal::segment_name(r.visible_ts().next()));
+    left.sort();
+    assert_eq!(crashed.list().unwrap(), left, "exact directory");
 }
