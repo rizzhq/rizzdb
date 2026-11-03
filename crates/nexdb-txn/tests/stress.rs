@@ -684,10 +684,16 @@ fn index_queries_under_concurrency() {
             }
             scope.spawn(|| {
                 let mut round = 0;
+                let mut reset_this_seed = false;
                 while !done.load(Ordering::Acquire) {
                     engine.gc();
                     round += 1;
-                    if round % 10 == 0 {
+                    // The first request after the index attaches always resets a built index,
+                    // so slow machines still reach the reset count below.
+                    let attached =
+                        engine.index_lifecycle(i) == Some(nexdb_txn::SyncLifecycle::Attached);
+                    if round % 10 == 0 || (attached && !reset_this_seed) {
+                        reset_this_seed |= attached;
                         engine.rebuild_index(i);
                     }
                     if round % 7 == 0 {
