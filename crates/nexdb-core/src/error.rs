@@ -168,6 +168,18 @@ pub enum Error {
         /// What is wrong.
         reason: String,
     },
+    /// A block or meta region of an LSM run failed its CRC or decode, or a key-tree entry has
+    /// no row (Phase 13b spec, "Fallible reads and errors"). Permanent: the same read fails
+    /// again. It never poisons the engine.
+    #[error("storage corrupted in {file} at offset {offset}: {reason}")]
+    StorageCorrupted {
+        /// The run file (or the table, for a missing row).
+        file: String,
+        /// Byte offset of the block or region (0 when the whole file is affected).
+        offset: u64,
+        /// What is wrong.
+        reason: String,
+    },
     /// WAL segments with valid frames exist, but no valid manifest.
     #[error("no valid manifest, but the WAL holds records")]
     ManifestMissing,
