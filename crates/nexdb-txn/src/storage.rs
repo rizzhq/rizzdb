@@ -1,0 +1,610 @@
+//! Storage and checkpoint tasks, write stalls and help (Phase 13b, "Storage tasks, stalls and
+//! the flushing rule"; reviews 13b-3.2, 13b-5, 13b-11, 13b-12, 13b-16, 13b-2.8).
+//!
+//! - **One storage task per LSM table** and one engine **checkpoint task** on the executor;
+//!   without an executor, `maintain()` runs one step of each and
+//!   [`EngineInner::maintain_storage`] runs steps until none has work. Storage work starts only
+//!   after recovery's re-persist (`LsmAuthority::start_storage`, asserted per step).
+//! - A **storage step** does the first that applies: one step of the oldest frozen memtable's
+//!   flush; a memtable run merge (computed outside, installed in a maintenance-priority commit
+//!   section); the age rule (freeze an active memtable older than `max_memtable_age`, clock
+//!   seam) and the budget rule (freeze the largest active memtable while all memtables exceed
+//!   half the write buffer); one step of a compaction. A table without a manifest entry and
+//!   `l0_trigger` uninstalled runs requests a checkpoint, which the checkpoint task runs
+//!   holding no LSM lock.
+//! - **Write stall** before the commit mutex: a commit that writes an LSM table waits while
+//!   the table has `max_frozen` frozen memtables, `l0_stop` level-0 runs in a tree that can be
+//!   compacted, or all memtables exceed the write buffer; on [`StorageProgress`] (a condvar with
+//!   a generation counter: no lost wake-up), in real-time slices of at most 10 ms re-reading the
+//!   clock, until `stall_timeout` (`WriteStalled`). Without an executor the committer **helps**,
+//!   bounded per call to one flush, or the steps of one compaction of the tree over `l0_stop`;
+//!   a help call never runs a checkpoint (a table without an entry flushes in memory).
+
+use std::sync::atomic::{AtomicBool as StdAtomicBool, AtomicU64 as StdAtomicU64};
+use std::time::Duration;
+
+use nexdb_core::{Error, Result, TableId};
+use nexdb_lsm::Tree;
+
+use crate::executor::Step;
+use crate::lsm::{CompactStep, FlushStep, LsmAuthority, StorageView};
+use crate::sync::{Condvar, Mutex};
+use crate::synchronous::WaitHistogram;
+use crate::{EngineInner, locks};
+
+const RELAXED: std::sync::atomic::Ordering = std::sync::atomic::Ordering::Relaxed;
+
+/// The longest real-time slice a stalled committer sleeps before it re-reads the clock.
+const STALL_SLICE: Duration = Duration::from_millis(10);
+
+/// The storage progress generation (review 13b-12): every flush, compaction and freeze install
+/// bumps it and wakes every waiter; a waiter reads it, re-checks its condition, and sleeps
+/// only while it is unchanged, so a wake-up between the check and the sleep is never lost.
+#[derive(Debug, Default)]
+pub(crate) struct StorageProgress {
+    generation: Mutex<u64>,
+    changed: Condvar,
+}
+
+impl StorageProgress {
+    /// The current generation (read before checking a condition).
+    pub fn generation(&self) -> u64 {
+        *crate::sync::lock(&self.generation)
+    }
+
+    /// Advances the generation and wakes every waiter.
+    pub fn bump(&self) {
+        let mut g = crate::sync::lock(&self.generation);
+        *g = g.wrapping_add(1);
+        self.changed.notify_all();
+    }
+
+    /// Sleeps while the generation is still `seen`: until a bump, or at most `slice` of real
+    /// time (under loom: until a bump).
+    pub fn wait_unchanged(&self, seen: u64, slice: Duration) {
+        let g = crate::sync::lock(&self.generation);
+        if *g != seen {
+            return;
+        }
+        #[cfg(not(loom))]
+        drop(
+            self.changed
+                .wait_timeout(g, slice)
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        #[cfg(loom)]
+        {
+            let _ = slice;
+            drop(
+                self.changed
+                    .wait(g)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+        }
+    }
+}
+
+/// Engine-wide storage counters behind [`LsmStats`].
+#[derive(Debug, Default)]
+pub(crate) struct StorageCounters {
+    pub flushes: StdAtomicU64,
+    pub flush_failures: StdAtomicU64,
+    pub compactions: StdAtomicU64,
+    pub run_merges: StdAtomicU64,
+    pub corrupt_trees: StdAtomicU64,
+    pub age_freezes: StdAtomicU64,
+    pub budget_freezes: StdAtomicU64,
+    pub checkpoint_requests: StdAtomicU64,
+    pub task_checkpoints: StdAtomicU64,
+    pub stalls: StdAtomicU64,
+    pub stall_timeouts: StdAtomicU64,
+    pub stall_nanos: StdAtomicU64,
+    pub stall_times: WaitHistogram,
+    pub help_calls: StdAtomicU64,
+    pub help_nanos: StdAtomicU64,
+    pub help_times: WaitHistogram,
+    /// Release builds: `Vfs` operations inside the commit section on non-WAL files
+    /// (`CheckedVfs`; expected 0).
+    pub section_io: std::sync::Arc<StdAtomicU64>,
+    /// A checkpoint was requested (an entry-less table with `l0_trigger` uninstalled runs).
+    pub checkpoint_requested: StdAtomicBool,
+}
+
+/// Engine-wide LSM storage counters (Phase 13b; tests and measurements).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LsmStats {
+    /// Flushes installed (durably or in memory).
+    pub flushes: u64,
+    /// Failed flush attempts (retried with backoff).
+    pub flush_failures: u64,
+    /// Compactions installed.
+    pub compactions: u64,
+    /// Memtable run merges installed.
+    pub run_merges: u64,
+    /// Trees whose compaction met corrupt data and stopped (`corrupt_trees`).
+    pub corrupt_trees: u64,
+    /// Freezes by the age rule.
+    pub age_freezes: u64,
+    /// Freezes by the budget rule.
+    pub budget_freezes: u64,
+    /// Checkpoints requested for tables without a manifest entry.
+    pub checkpoint_requests: u64,
+    /// Checkpoints run by the checkpoint task (or its step in `maintain`).
+    pub task_checkpoints: u64,
+    /// Commits that stalled.
+    pub stalls: u64,
+    /// Stalls that ended with `WriteStalled`.
+    pub stall_timeouts: u64,
+    /// Total stall time (clock seam).
+    pub stall_nanos: u64,
+    /// Stall times per histogram bucket (`locks::bucket`).
+    pub stall_histogram: [u64; locks::BUCKETS],
+    /// Help calls of stalled committers (no executor).
+    pub help_calls: u64,
+    /// Total help time (clock seam).
+    pub help_nanos: u64,
+    /// Help times per histogram bucket (the help path's tail).
+    pub help_histogram: [u64; locks::BUCKETS],
+    /// `Vfs` operations on non-WAL files inside the commit section (release builds count
+    /// them; debug builds panic). Expected 0.
+    pub section_io: u64,
+}
+
+impl StorageCounters {
+    fn snapshot(&self) -> LsmStats {
+        LsmStats {
+            flushes: self.flushes.load(RELAXED),
+            flush_failures: self.flush_failures.load(RELAXED),
+            compactions: self.compactions.load(RELAXED),
+            run_merges: self.run_merges.load(RELAXED),
+            corrupt_trees: self.corrupt_trees.load(RELAXED),
+            age_freezes: self.age_freezes.load(RELAXED),
+            budget_freezes: self.budget_freezes.load(RELAXED),
+            checkpoint_requests: self.checkpoint_requests.load(RELAXED),
+            task_checkpoints: self.task_checkpoints.load(RELAXED),
+            stalls: self.stalls.load(RELAXED),
+            stall_timeouts: self.stall_timeouts.load(RELAXED),
+            stall_nanos: self.stall_nanos.load(RELAXED),
+            stall_histogram: self.stall_times.counts(),
+            help_calls: self.help_calls.load(RELAXED),
+            help_nanos: self.help_nanos.load(RELAXED),
+            help_histogram: self.help_times.counts(),
+            section_io: self.section_io.load(RELAXED),
+        }
+    }
+}
+
+/// Why a commit stalls, and whose storage work clears it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Stall {
+    /// The table has `max_frozen` frozen memtables.
+    Frozen(TableId),
+    /// A tree of the table has `l0_stop` level-0 runs.
+    LevelZero(TableId, Tree),
+    /// All memtables exceed the write buffer; the table holds the largest ones.
+    Budget(TableId),
+}
+
+impl Stall {
+    fn describe(self) -> String {
+        match self {
+            Stall::Frozen(t) => format!("table {t} has the maximum of frozen memtables"),
+            Stall::LevelZero(t, tree) => {
+                format!("table {t} {tree:?} tree has l0_stop level-0 runs")
+            }
+            Stall::Budget(t) => {
+                format!("the memtables exceed the write buffer (largest: table {t})")
+            }
+        }
+    }
+}
+
+fn nanos(d: Duration) -> u64 {
+    u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
+}
+
+impl EngineInner {
+    /// Every LSM table's authority (map lock: a leaf).
+    pub(crate) fn lsm_list(&self) -> Vec<std::sync::Arc<LsmAuthority>> {
+        self.lsm_tables
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    /// The typed LSM authority of `table`, if it is one.
+    pub(crate) fn lsm_of(&self, table: TableId) -> Option<std::sync::Arc<LsmAuthority>> {
+        self.lsm_tables
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&table)
+            .cloned()
+    }
+
+    /// Engine-wide LSM storage counters.
+    pub fn lsm_stats(&self) -> LsmStats {
+        self.lsm_env.counters.snapshot()
+    }
+
+    /// One storage step of `lsm` (a task step; spec "Storage tasks"): `Progress` if it did
+    /// work. Errors are counted by the step (flush and compaction backoff, corrupt trees) and
+    /// report no progress.
+    pub(crate) fn storage_step(&self, lsm: &LsmAuthority) -> Step {
+        assert!(
+            lsm.storage_started(),
+            "engine bug: a storage step before recovery's re-persist"
+        );
+        match self.storage_step_inner(lsm) {
+            Ok(true) => Step::Progress,
+            Ok(false) | Err(_) => Step::Idle,
+        }
+    }
+
+    fn storage_step_inner(&self, lsm: &LsmAuthority) -> Result<bool> {
+        let config = *lsm.config();
+        // (1) One step of the oldest frozen memtable's flush.
+        if lsm.flush_step(&self.manifest, true)? != FlushStep::Nothing {
+            return Ok(true);
+        }
+        // (2) A memtable run merge: computed outside every lock, installed with maintenance
+        // priority (O(runs)).
+        if let Some(merged) = lsm.memtable_merge() {
+            let Some(_section) = self.maintenance_section() else {
+                return Err(Error::Poisoned);
+            };
+            if lsm.install_memtable_merge(merged) {
+                return Ok(true);
+            }
+        }
+        // (3) The age rule, then the budget rule (commit-section freezes).
+        let view = lsm.storage_view();
+        let now = self.config.clock.now();
+        if view
+            .active_since
+            .is_some_and(|t| now.saturating_since(t) >= config.max_memtable_age)
+            && self.freeze_step(lsm)
+        {
+            self.lsm_env.counters.age_freezes.fetch_add(1, RELAXED);
+            return Ok(true);
+        }
+        if view.active_bytes > 0 && !view.corrupt {
+            let tables = self.lsm_list();
+            let views: Vec<(TableId, StorageView)> = tables
+                .iter()
+                .map(|t| (t.table(), t.storage_view()))
+                .filter(|(_, v)| !v.corrupt)
+                .collect();
+            let total: u64 = views.iter().map(|(_, v)| v.memtable_bytes as u64).sum();
+            let largest = views
+                .iter()
+                .max_by_key(|(id, v)| (v.active_bytes, std::cmp::Reverse(*id)))
+                .map(|(id, _)| *id);
+            if total > config.write_buffer_bytes() / 2
+                && largest == Some(lsm.table())
+                && self.freeze_step(lsm)
+            {
+                self.lsm_env.counters.budget_freezes.fetch_add(1, RELAXED);
+                return Ok(true);
+            }
+        }
+        // A table without an entry names its runs only at a checkpoint: request one once it
+        // has `l0_trigger` uninstalled runs (run by the checkpoint task, no LSM lock held).
+        if !view.has_entry
+            && view.uninstalled >= config.l0_trigger.max(1)
+            && !self
+                .lsm_env
+                .counters
+                .checkpoint_requested
+                .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            self.lsm_env
+                .counters
+                .checkpoint_requests
+                .fetch_add(1, RELAXED);
+        }
+        // (4) One step of a compaction (row tree, then key tree).
+        let mut first_error = None;
+        for tree in [Tree::Rows, Tree::Keys] {
+            match lsm.compact_step(tree, &self.manifest, true) {
+                Ok(CompactStep::Nothing) => {}
+                Ok(_) => return Ok(true),
+                Err(e) => {
+                    first_error.get_or_insert(e);
+                }
+            }
+        }
+        first_error.map_or(Ok(false), Err)
+    }
+
+    /// A commit-section freeze of `lsm`'s active memtable (maintenance priority).
+    fn freeze_step(&self, lsm: &LsmAuthority) -> bool {
+        let Some(_section) = self.maintenance_section() else {
+            return false;
+        };
+        lsm.freeze()
+    }
+
+    /// Whether the checkpoint task has work: a requested checkpoint, or more WAL bytes
+    /// appended since the last capture than `checkpoint_wal_bytes` (ADR 0018).
+    fn checkpoint_due(&self) -> bool {
+        let appended = self.wal_appended.load(RELAXED);
+        let mark = self.checkpoint_wal_mark.load(RELAXED);
+        self.lsm_env
+            .counters
+            .checkpoint_requested
+            .load(std::sync::atomic::Ordering::Acquire)
+            || appended.saturating_sub(mark) > self.config.lsm.checkpoint_wal_bytes
+    }
+
+    /// One step of the checkpoint task: a checkpoint if one is due.
+    pub(crate) fn checkpoint_step(&self) -> Step {
+        if !self.checkpoint_due() {
+            return Step::Idle;
+        }
+        self.lsm_env
+            .counters
+            .checkpoint_requested
+            .store(false, std::sync::atomic::Ordering::Release);
+        match self.checkpoint() {
+            Ok(()) => {
+                self.lsm_env.counters.task_checkpoints.fetch_add(1, RELAXED);
+                Step::Progress
+            }
+            Err(_) => Step::Idle,
+        }
+    }
+
+    /// Without an executor: storage steps of every LSM table, and checkpoint steps, until none
+    /// has work (spec "Storage tasks"). Returns whether any did.
+    pub fn maintain_storage(&self) -> bool {
+        let mut any = false;
+        loop {
+            let mut progress = false;
+            for lsm in self.lsm_list() {
+                while self.storage_step(&lsm) == Step::Progress {
+                    progress = true;
+                }
+            }
+            if !self.lsm_tables_empty() && self.checkpoint_step() == Step::Progress {
+                progress = true;
+            }
+            if !progress {
+                return any;
+            }
+            any = true;
+        }
+    }
+
+    /// Storage steps of `table` until none has work. Returns whether any did.
+    pub fn maintain_storage_for(&self, table: TableId) -> bool {
+        let Some(lsm) = self.lsm_of(table) else {
+            return false;
+        };
+        let mut any = false;
+        while self.storage_step(&lsm) == Step::Progress {
+            any = true;
+        }
+        any
+    }
+
+    /// Whether the engine has no LSM table (map lock: a leaf).
+    pub(crate) fn lsm_tables_empty(&self) -> bool {
+        self.lsm_tables
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+    }
+
+    /// The stall rule for a commit writing `lsm` (spec "Write stall"); corrupt tables are
+    /// excluded from the global rule (review 13b-11).
+    fn stall_of(&self, lsm: &LsmAuthority) -> Option<Stall> {
+        let config = lsm.config();
+        let view = lsm.storage_view();
+        if view.corrupt {
+            return None; // `admit_write` failed it already
+        }
+        if view.frozen >= config.max_frozen.max(1) {
+            return Some(Stall::Frozen(lsm.table()));
+        }
+        // Only a tree a compaction can reduce stalls by its level 0: a table without an entry
+        // (or with uninstalled runs) waits for a checkpoint to name its runs, which never runs
+        // inside `commit()` (decided by agent judgment (delegated 2026-11-02)).
+        if view.compactable {
+            for (i, tree) in [Tree::Rows, Tree::Keys].into_iter().enumerate() {
+                if view.l0[i] >= config.l0_stop.max(1) {
+                    return Some(Stall::LevelZero(lsm.table(), tree));
+                }
+            }
+        }
+        let tables = self.lsm_list();
+        let mut total = 0u64;
+        let mut largest: Option<(usize, TableId)> = None;
+        for t in &tables {
+            let v = t.storage_view();
+            if v.corrupt {
+                continue;
+            }
+            total += v.memtable_bytes as u64;
+            if largest.is_none_or(|(b, _)| v.memtable_bytes > b) {
+                largest = Some((v.memtable_bytes, t.table()));
+            }
+        }
+        if total > config.write_buffer_bytes() {
+            return largest.map(|(_, id)| Stall::Budget(id));
+        }
+        None
+    }
+
+    /// The write stall and help of `Txn::prepare` for a commit writing `table` (before the
+    /// commit mutex; spec "Write stall"): returns once the stall rule clears.
+    ///
+    /// # Errors
+    ///
+    /// `WriteStalled` after `stall_timeout` (clock seam), `StorageCorrupted` if the table's
+    /// tree became corrupt meanwhile, a help step's `Io`; nothing is written.
+    pub(crate) fn admit_lsm_write(&self, table: TableId) -> Result<()> {
+        let Some(lsm) = self.lsm_of(table) else {
+            return Ok(());
+        };
+        if self.stall_of(&lsm).is_none() {
+            return Ok(());
+        }
+        let counters = &self.lsm_env.counters;
+        counters.stalls.fetch_add(1, RELAXED);
+        let clock = self.config.clock.clone();
+        let started = clock.now();
+        let deadline = started.saturating_add(lsm.config().stall_timeout);
+        let record = || {
+            let d = clock.now().saturating_since(started);
+            counters.stall_nanos.fetch_add(nanos(d), RELAXED);
+            counters.stall_times.record(d);
+        };
+        let progress = self.lsm_env.progress.clone();
+        let background = self.executor.is_some();
+        loop {
+            let seen = progress.generation();
+            let Some(stall) = self.stall_of(&lsm) else {
+                record();
+                return Ok(());
+            };
+            if let Some(e) = lsm.corruption() {
+                record();
+                return Err(e);
+            }
+            if clock.now() >= deadline {
+                record();
+                counters.stall_timeouts.fetch_add(1, RELAXED);
+                return Err(Error::WriteStalled {
+                    table,
+                    reason: stall.describe(),
+                });
+            }
+            if !background {
+                match self.help(stall) {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(e) => {
+                        record();
+                        return Err(e);
+                    }
+                }
+            }
+            progress.wait_unchanged(seen, STALL_SLICE);
+        }
+    }
+
+    /// One bounded help call of a stalled committer without an executor (reviews 13b-5,
+    /// 13b-16, 13b-2.8): for the frozen rule one flush of the table; for the level-0 rule the
+    /// steps of one compaction of that tree (until it is below `l0_stop` or the compaction
+    /// finished); for the budget rule a freeze of the largest table's active memtable if it has
+    /// nothing frozen, then one flush. Never a checkpoint. Returns whether it did work.
+    fn help(&self, stall: Stall) -> Result<bool> {
+        let counters = &self.lsm_env.counters;
+        counters.help_calls.fetch_add(1, RELAXED);
+        let started = self.config.clock.now();
+        let result = self.help_inner(stall);
+        let d = self.config.clock.now().saturating_since(started);
+        counters.help_nanos.fetch_add(nanos(d), RELAXED);
+        counters.help_times.record(d);
+        result
+    }
+
+    fn help_inner(&self, stall: Stall) -> Result<bool> {
+        match stall {
+            Stall::Frozen(t) => match self.lsm_of(t) {
+                Some(lsm) => lsm.flush_oldest(&self.manifest),
+                None => Ok(false),
+            },
+            Stall::LevelZero(t, tree) => {
+                let Some(lsm) = self.lsm_of(t) else {
+                    return Ok(false);
+                };
+                let i = usize::from(tree == Tree::Keys);
+                let stop = lsm.config().l0_stop.max(1);
+                let mut any = false;
+                while lsm.storage_view().l0[i] >= stop {
+                    match lsm.compact_step(tree, &self.manifest, false)? {
+                        CompactStep::Nothing => break,
+                        CompactStep::Stepped => any = true,
+                        CompactStep::Finished(_) => {
+                            any = true;
+                            break;
+                        }
+                    }
+                }
+                Ok(any)
+            }
+            Stall::Budget(t) => {
+                let Some(lsm) = self.lsm_of(t) else {
+                    return Ok(false);
+                };
+                let froze = lsm.storage_view().frozen == 0 && self.freeze_step(&lsm);
+                Ok(lsm.flush_oldest(&self.manifest)? || froze)
+            }
+        }
+    }
+}
+
+/// Loom model 5 (review 13b-12): a stalled committer (read the generation, check the stall
+/// rule, wait while the generation is unchanged) against a flush install (clear the
+/// condition, bump the generation, notify): the committer always proceeds (a lost wake-up
+/// is a loom deadlock). The must-fail twin checks the rule without the generation.
+#[cfg(all(test, loom))]
+mod loom_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::StorageProgress;
+    use crate::sync::{Arc, AtomicBool, Ordering};
+
+    fn stall_wakeup(with_generation: bool) {
+        loom::model(move || {
+            let progress = Arc::new(StorageProgress::default());
+            let stalled = Arc::new(AtomicBool::new(true));
+            let (p, s) = (progress.clone(), stalled.clone());
+            let flush = loom::thread::spawn(move || {
+                s.store(false, Ordering::Release);
+                p.bump();
+            });
+            loop {
+                if with_generation {
+                    let seen = progress.generation();
+                    if !stalled.load(Ordering::Acquire) {
+                        break;
+                    }
+                    progress.wait_unchanged(seen, std::time::Duration::MAX);
+                } else {
+                    if !stalled.load(Ordering::Acquire) {
+                        break;
+                    }
+                    // The broken waiter sleeps without comparing the generation; the
+                    // generation is read only as the oracle: a bump between the check and
+                    // the sleep would never be signalled again (reported instead of the
+                    // deadlock, which loom cannot unwind from).
+                    let seen = progress.generation();
+                    if !stalled.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let g = crate::sync::lock(&progress.generation);
+                    assert_eq!(*g, seen, "lost wake-up");
+                    drop(progress.changed.wait(g).unwrap());
+                }
+            }
+            flush.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn loom_stall_wakeup_is_never_lost() {
+        stall_wakeup(true);
+    }
+
+    /// Must-fail check: without the generation the wake-up can fall between the check and
+    /// the wait (a deadlock).
+    #[test]
+    #[should_panic(expected = "lost wake-up")]
+    fn loom_stall_wakeup_is_never_lost_must_fail() {
+        stall_wakeup(false);
+    }
+}

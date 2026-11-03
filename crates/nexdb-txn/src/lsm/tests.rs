@@ -842,3 +842,70 @@ fn the_configuration_derives_its_sizes() {
     assert_eq!(small.memtable_bytes(), 4 << 20);
     assert_eq!(tiny().memtable_bytes(), 2_048);
 }
+
+/// Review 13b-2.5 (test plan, "Compaction mutex"): a task's step and a helper's steps on one
+/// tree continue the same compaction (the shared per-tree state), never start a second one;
+/// a task step while another holder has the mutex does nothing. Flush steps are shared the
+/// same way (review 13b-10): a helper continues the task's in-progress flush.
+#[test]
+fn task_and_helper_steps_continue_one_flush_and_one_compaction() {
+    let f = Fixture::new(roomy());
+    let reference = RefAuthority::new(def(), ts(0), 0, f.locks.clone());
+    f.checkpoint(0); // an entry
+    let mut t = 0;
+    let mut seqs = Vec::new();
+    for round in 0..2u64 {
+        for k in 0..1_500i64 {
+            t += 1;
+            let m = if round == 0 {
+                let s = reference.allocate_sequence();
+                f.lsm.allocate_sequence();
+                seqs.push(s);
+                put(s, row(k, round))
+            } else {
+                put(seqs[usize::try_from(k).unwrap()], row(k, round))
+            };
+            commit(&[&f.lsm, &reference], &reference, ts(t), &[m]);
+        }
+        assert!(f.lsm.freeze());
+        // The task starts the flush; the helper (blocking, no backoff) finishes it.
+        assert_eq!(
+            f.lsm.flush_step(&f.manifest, true).unwrap(),
+            FlushStep::Stepped
+        );
+        let mut steps = 1;
+        while f.lsm.flush_step(&f.manifest, false).unwrap() != FlushStep::Installed {
+            steps += 1;
+        }
+        assert!(steps > 2, "a flush of 1 500 entries takes several steps");
+    }
+    assert_eq!(f.lsm.status().flushes, 2);
+    assert_eq!(f.lsm.status().row_runs[0], 2);
+    // The task picks and starts the level-0 merge; the helper continues it to its install.
+    assert_eq!(
+        f.lsm.compact_step(Tree::Rows, &f.manifest, true).unwrap(),
+        CompactStep::Stepped
+    );
+    let held = std_lock(&f.lsm.compaction[0]);
+    assert_eq!(
+        f.lsm.compact_step(Tree::Rows, &f.manifest, true).unwrap(),
+        CompactStep::Nothing,
+        "a task step skips while another holder has the mutex"
+    );
+    drop(held);
+    let mut steps = 1;
+    loop {
+        match f.lsm.compact_step(Tree::Rows, &f.manifest, false).unwrap() {
+            CompactStep::Stepped => steps += 1,
+            CompactStep::Finished(installed) => {
+                assert!(installed);
+                break;
+            }
+            CompactStep::Nothing => panic!("the compaction was lost"),
+        }
+    }
+    assert!(steps > 2, "{steps}");
+    let status = f.lsm.status();
+    assert_eq!((status.compactions, status.row_runs[0]), (1, 0));
+    assert_reads_equal(&f.lsm, &reference, ts(t), 1_500);
+}

@@ -25,9 +25,11 @@
 //! miss (decided by agent judgment (delegated 2026-11-02): the authority needs no handle on
 //! the engine's atomic, and the bound never exceeds it).
 //!
-//! Storage tasks, write stalls, memtable run merges and the age and budget freezes are item 6;
-//! here flushes and compactions are driven by [`LsmAuthority::flush_oldest`],
-//! [`LsmAuthority::compact`] and the engine's test hooks.
+//! **Storage work** (item 6, `crate::storage`): the storage tasks step flushes
+//! ([`LsmAuthority::flush_step`]), memtable run merges, the age and budget freezes and
+//! compactions ([`LsmAuthority::compact_step`]); stalled committers help through the same
+//! steps. Every flush, compaction and freeze install bumps the engine's storage progress
+//! generation (the stall condvar).
 
 use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::ops::Bound;
@@ -52,10 +54,14 @@ use crate::authority::{
     Applied, Authority, CheckpointTicket, ComponentEdit, ComponentFiles, RetainedBatch,
     RetainedValues, TableComponent, assert_outside_commit_section, lock_manifest, retained_cost,
 };
+use crate::clock::{Clock, MonoTime};
 use crate::locks::{LockClass, LockStats, WORK_BOUND, rank};
-use crate::root::RootCell;
+use crate::storage::{StorageCounters, StorageProgress};
 use crate::store::{GcStats, PruneStep};
 use crate::sync::{AtomicBool, AtomicU64, Mutex, Ordering};
+
+pub(crate) mod publish;
+use publish::{Publisher, Sources, Tokened};
 
 /// How tables store their rows (Phase 13b, "Configuration"; `EngineConfig::row_storage`).
 /// Applies to tables created from now on; a table keeps the kind its `CreateTable` record names.
@@ -139,6 +145,12 @@ impl LsmConfig {
         })
     }
 
+    /// The WAL segment size cap with LSM tables (`max(1 MiB, memory_budget / 16)`): replay
+    /// reads one segment at a time, so the cap bounds the reopen's memory (review 13b-14).
+    pub fn segment_cap(&self) -> u64 {
+        (1u64 << 20).max(self.memory_budget / 16)
+    }
+
     /// The block cache capacity (half the budget).
     pub fn cache_bytes(&self) -> u64 {
         self.memory_budget / 2
@@ -157,11 +169,22 @@ impl LsmConfig {
 }
 
 /// What every LSM authority of an engine shares: the database directory, the checkpointer's
-/// retire queue (run handles retire their file when they drop) and the block cache.
+/// retire queue (run handles retire their file when they drop), the block cache, the clock
+/// seam, the backoff and run-merge settings, the storage progress generation and counters.
 pub(crate) struct LsmEnv {
     pub vfs: std::sync::Arc<dyn Vfs>,
     pub retire: RetireQueue,
     pub cache: std::sync::Arc<BlockCache>,
+    pub clock: std::sync::Arc<dyn Clock>,
+    /// `EngineConfig::rebuild_backoff`: the first retry delay after a failed flush or
+    /// compaction (doubling per consecutive failure).
+    pub backoff: std::time::Duration,
+    /// `EngineConfig::run_merge_policy`, for the memtables' tiered run merges.
+    pub run_merge_policy: nexdb_column::RunMergePolicy,
+    /// Bumped by every flush, compaction and freeze install (stalled committers wait on it).
+    pub progress: std::sync::Arc<StorageProgress>,
+    /// Engine-wide storage counters (`LsmStats`).
+    pub counters: std::sync::Arc<StorageCounters>,
 }
 
 impl std::fmt::Debug for LsmEnv {
@@ -173,15 +196,40 @@ impl std::fmt::Debug for LsmEnv {
 }
 
 impl LsmEnv {
+    /// An environment with the default clock, backoff and run-merge policy (tests).
+    #[cfg(all(test, not(loom)))]
     pub(crate) fn new(
         vfs: std::sync::Arc<dyn Vfs>,
         retire: RetireQueue,
         config: &LsmConfig,
     ) -> std::sync::Arc<Self> {
+        Self::with_engine(
+            vfs,
+            retire,
+            &crate::EngineConfig {
+                lsm: *config,
+                ..crate::EngineConfig::default()
+            },
+            std::sync::Arc::default(),
+        )
+    }
+
+    /// The environment of an engine with `config`.
+    pub(crate) fn with_engine(
+        vfs: std::sync::Arc<dyn Vfs>,
+        retire: RetireQueue,
+        config: &crate::EngineConfig,
+        counters: std::sync::Arc<StorageCounters>,
+    ) -> std::sync::Arc<Self> {
         std::sync::Arc::new(Self {
             vfs,
             retire,
-            cache: std::sync::Arc::new(BlockCache::new(config.cache_bytes())),
+            cache: std::sync::Arc::new(BlockCache::new(config.lsm.cache_bytes())),
+            clock: config.clock.clone(),
+            backoff: config.rebuild_backoff,
+            run_merge_policy: config.run_merge_policy,
+            progress: std::sync::Arc::default(),
+            counters,
         })
     }
 
@@ -347,7 +395,7 @@ impl RetainedLog {
         self.coarsening && self.entries.len() > self.cap / 2
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(loom)))]
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
     }
@@ -358,6 +406,8 @@ struct MemWriter {
     rows: DeltaWriter,
     keys: KeyLogWriter,
     first_ts: Option<Timestamp>,
+    /// When the oldest entry was applied (the clock seam; the age rule).
+    first_at: Option<MonoTime>,
 }
 
 /// A published memtable of both trees.
@@ -367,12 +417,14 @@ pub(crate) struct MemRoot {
     keys: KeyLogRoot,
     /// Heap bytes (`heap_bytes` of both).
     bytes: usize,
-    /// The oldest entry's timestamp (item 6's age rule).
+    /// The oldest entry's timestamp.
     first_ts: Option<Timestamp>,
+    /// When the oldest entry was applied (the age rule).
+    first_at: Option<MonoTime>,
 }
 
 impl MemRoot {
-    #[cfg(test)]
+    #[cfg(all(test, not(loom)))]
     fn is_empty(&self) -> bool {
         self.rows.version_count() == 0 && self.keys.is_empty()
     }
@@ -391,18 +443,18 @@ pub(crate) struct Frozen {
     token: u64,
 }
 
-/// What a reader loads.
-#[derive(Clone)]
-pub(crate) struct LsmRoot {
-    mem: MemRoot,
-    /// Newest first.
-    frozen: std::sync::Arc<[std::sync::Arc<Frozen>]>,
-    version: std::sync::Arc<Version>,
-    /// Uninstalled flushes (their runs are in `version`; `begin_checkpoint`'s dirty rule).
-    uninstalled: usize,
+impl Tokened for Frozen {
+    fn token(&self) -> u64 {
+        self.token
+    }
 }
 
-impl LsmRoot {
+/// What a reader loads: the active memtable, the frozen ones (newest first), the `Version`
+/// and the number of uninstalled flushes (their runs are in the version; `begin_checkpoint`'s
+/// dirty rule).
+pub(crate) type LsmRoot = Sources<MemRoot, Frozen, Version>;
+
+impl Sources<MemRoot, Frozen, Version> {
     fn row_mems(&self) -> Vec<Mem<'_>> {
         std::iter::once(Mem::Rows(&self.mem.rows))
             .chain(self.frozen.iter().map(|f| Mem::Rows(&f.mem.rows)))
@@ -447,8 +499,10 @@ struct Durability {
 #[derive(Debug, Default)]
 struct FlushState {
     job: Option<(u64, FlushJob)>,
-    /// Consecutive failed attempts (item 6's backoff).
+    /// Consecutive failed attempts: the storage task backs off (`backoff × 2^(k−1)`).
     failures: u32,
+    /// The storage task retries no earlier (clock seam).
+    retry_at: MonoTime,
 }
 
 /// One tree's compaction state (behind its mutex; review 13b-2.5).
@@ -456,6 +510,67 @@ struct FlushState {
 struct CompactionState {
     picker: Picker,
     job: Option<Compaction>,
+    /// Consecutive failed attempts (not `StorageCorrupted`, which stops the tree).
+    failures: u32,
+    retry_at: MonoTime,
+}
+
+/// `backoff × 2^(failures − 1)` after `now`.
+fn retry_after(now: MonoTime, backoff: std::time::Duration, failures: u32) -> MonoTime {
+    let factor = 1u32 << failures.saturating_sub(1).min(16);
+    now.saturating_add(backoff.saturating_mul(factor))
+}
+
+/// What one flush step did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FlushStep {
+    /// No frozen memtable (or, for a task step, the flush backs off or another holder runs it).
+    Nothing,
+    /// One bounded step of the oldest frozen memtable's flush.
+    Stepped,
+    /// The flush finished and installed (durably or in memory).
+    Installed,
+}
+
+/// What one compaction step did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CompactStep {
+    /// Nothing to compact (or waiting: no entry, uninstalled runs, backoff, corrupt tree, or
+    /// another holder runs it).
+    Nothing,
+    /// One bounded step.
+    Stepped,
+    /// The compaction finished: installed (`true`), or stale and retired.
+    Finished(bool),
+}
+
+/// What the storage rules read of one table (one root load; `LsmAuthority::storage_view`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StorageView {
+    /// Frozen memtables.
+    pub frozen: usize,
+    /// Heap bytes of the active memtable.
+    pub active_bytes: usize,
+    /// Heap bytes of the active and frozen memtables.
+    pub memtable_bytes: usize,
+    /// When the active memtable's oldest entry was applied.
+    pub active_since: Option<MonoTime>,
+    /// Level-0 runs per tree (`[rows, keys]`).
+    pub l0: [usize; 2],
+    /// Whether compactions can run (an entry and no uninstalled runs).
+    pub compactable: bool,
+    /// Flushes installed in memory only.
+    pub uninstalled: usize,
+    /// Whether the table has a manifest entry.
+    pub has_entry: bool,
+    /// Whether a tree's compaction met corrupt data.
+    pub corrupt: bool,
+}
+
+/// A computed memtable run merge (outside every lock), installed in the commit section.
+pub(crate) struct MemMerge {
+    rows: Option<nexdb_column::MergedRun>,
+    keys: Option<nexdb_lsm::keylog::MergedKeyRun>,
 }
 
 /// Counters of an LSM authority (tests and measurements).
@@ -479,6 +594,12 @@ pub struct LsmStatus {
     pub compactions: u64,
     /// Replay spills skipped because the pre-replay lease was used up.
     pub spills_skipped: u64,
+    /// Heap bytes of the active memtable.
+    pub active_bytes: usize,
+    /// Heap bytes of the active and frozen memtables.
+    pub memtable_bytes: usize,
+    /// Trees whose compaction met corrupt data and stopped (`[rows, keys]`).
+    pub corrupt: [bool; 2],
 }
 
 /// Test hook run inside `installed` between the `Version` build and the root swap.
@@ -501,8 +622,7 @@ pub(crate) struct LsmAuthority {
     applied: AtomicU64,
     lower: AtomicU64,
     live_bytes: AtomicU64,
-    root: RootCell<LsmRoot>,
-    install: Mutex<()>,
+    publisher: Publisher<MemRoot, Frozen, Version>,
     writer: Mutex<MemWriter>,
     retained: Mutex<RetainedLog>,
     durability: std::sync::Mutex<Durability>,
@@ -518,6 +638,10 @@ pub(crate) struct LsmAuthority {
     /// Test hook run by a flush after its job finished, before its install takes the
     /// manifest mutex.
     flush_hook: std::sync::Mutex<Option<InstallHook>>,
+    /// Per tree, the `StorageCorrupted` error its compaction met (review 13b-11): the tree's
+    /// compaction stops and commits to the table fail fast in `admit_write`.
+    corrupt: std::sync::Mutex<[Option<Error>; 2]>,
+    any_corrupt: AtomicBool,
 }
 
 impl std::fmt::Debug for LsmAuthority {
@@ -598,12 +722,14 @@ impl LsmAuthority {
             rows: DeltaWriter::new(segment.clone(), 0, chunk_entries, chunk_entries),
             keys: KeyLogWriter::new(chunk_entries, chunk_entries),
             first_ts: None,
+            first_at: None,
         };
         let mem = MemRoot {
             rows: writer.rows.root(),
             keys: writer.keys.root(),
             bytes: 0,
             first_ts: None,
+            first_at: None,
         };
         let root = LsmRoot {
             mem,
@@ -624,8 +750,7 @@ impl LsmAuthority {
             applied: AtomicU64::new(replay_from.get()),
             lower: AtomicU64::new(replay_from.get()),
             live_bytes: AtomicU64::new(live),
-            root: RootCell::new(LockClass::Lsm, crate::sync::Arc::new(root)),
-            install: Mutex::new(()),
+            publisher: Publisher::new(root),
             writer: Mutex::new(writer),
             retained: Mutex::new(RetainedLog::new(RETAINED_CAP)),
             durability: std::sync::Mutex::new(Durability {
@@ -641,6 +766,8 @@ impl LsmAuthority {
             spills_skipped: AtomicU64::new(0),
             install_hook: std::sync::Mutex::new(None),
             flush_hook: std::sync::Mutex::new(None),
+            corrupt: std::sync::Mutex::new([None, None]),
+            any_corrupt: AtomicBool::new(false),
         }
     }
 
@@ -709,7 +836,7 @@ impl LsmAuthority {
     }
 
     /// **Tests:** the retained log's cap.
-    #[cfg(test)]
+    #[cfg(all(test, not(loom)))]
     pub(crate) fn with_retained_cap(self, cap: usize) -> Self {
         *crate::sync::lock(&self.retained) = RetainedLog::new(cap);
         self
@@ -733,7 +860,7 @@ impl LsmAuthority {
     }
 
     fn load(&self) -> crate::sync::Arc<LsmRoot> {
-        self.root.load(&self.locks)
+        self.publisher.load(&self.locks)
     }
 
     fn tuning_options(&self, origin: Origin) -> RunOptions {
@@ -758,6 +885,7 @@ impl LsmAuthority {
             ),
             keys: KeyLogWriter::new(self.chunk_entries, self.chunk_entries),
             first_ts: None,
+            first_at: None,
         }
     }
 
@@ -770,37 +898,18 @@ impl LsmAuthority {
             keys,
             bytes,
             first_ts: w.first_ts,
+            first_at: w.first_at,
         }
     }
 
     /// Publishes a root with `mem` as the active memtable and `frozen` pushed in front of the
     /// current frozen list (`install` held for O(frozen) work; the old root dropped after).
     fn publish_mem(&self, mem: MemRoot, frozen: Option<std::sync::Arc<Frozen>>) {
-        let old = {
-            let mut guard = self.locks.lock(&self.install, LockClass::Lsm);
-            let cur = self.load();
-            let list: std::sync::Arc<[std::sync::Arc<Frozen>]> = match frozen {
-                Some(f) => {
-                    guard.work(cur.frozen.len() + 1);
-                    std::iter::once(f)
-                        .chain(cur.frozen.iter().cloned())
-                        .collect()
-                }
-                None => cur.frozen.clone(),
-            };
-            debug_assert!(list.len() <= WORK_BOUND, "the frozen list stays bounded");
-            let next = LsmRoot {
-                mem,
-                frozen: list,
-                version: cur.version.clone(),
-                uninstalled: cur.uninstalled,
-            };
-            (
-                self.root.swap(&self.locks, crate::sync::Arc::new(next)),
-                cur,
-            )
-        };
-        drop(old);
+        let froze = frozen.is_some();
+        drop(self.publisher.publish_mem(&self.locks, mem, frozen));
+        if froze {
+            self.env.progress.bump();
+        }
     }
 
     /// Freezes the writer's memtable at `freeze_ts` (writer held; commit section): empty
@@ -841,6 +950,10 @@ impl LsmAuthority {
         for (l, n) in key_runs.iter_mut().enumerate() {
             *n = root.version.keys().level(l).len();
         }
+        let corrupt = {
+            let c = std_lock(&self.corrupt);
+            [c[0].is_some(), c[1].is_some()]
+        };
         LsmStatus {
             frozen: root.frozen.len(),
             uninstalled: root.uninstalled,
@@ -851,7 +964,57 @@ impl LsmAuthority {
             flushes: self.flushes.load(Ordering::Relaxed),
             compactions: self.compactions.load(Ordering::Relaxed),
             spills_skipped: self.spills_skipped.load(Ordering::Relaxed),
+            active_bytes: root.mem.bytes,
+            memtable_bytes: Self::memtables_of(&root),
+            corrupt,
         }
+    }
+
+    fn memtables_of(root: &LsmRoot) -> usize {
+        root.mem.bytes + root.frozen.iter().map(|f| f.mem.bytes).sum::<usize>()
+    }
+
+    /// The table's id.
+    pub(crate) fn table(&self) -> nexdb_core::TableId {
+        self.def.id
+    }
+
+    /// The configuration the authority was built with.
+    pub(crate) fn config(&self) -> &LsmConfig {
+        &self.config
+    }
+
+    /// What the storage rules read from the published root (one root load).
+    pub(crate) fn storage_view(&self) -> StorageView {
+        let root = self.load();
+        let compactable = root.uninstalled == 0 && std_lock(&self.durability).component.is_some();
+        StorageView {
+            frozen: root.frozen.len(),
+            active_bytes: root.mem.bytes,
+            memtable_bytes: Self::memtables_of(&root),
+            active_since: root.mem.first_at,
+            l0: [
+                root.version.rows().level(0).len(),
+                root.version.keys().level(0).len(),
+            ],
+            compactable,
+            uninstalled: root.uninstalled,
+            has_entry: std_lock(&self.durability).component.is_some(),
+            corrupt: self.any_corrupt.load(Ordering::Acquire),
+        }
+    }
+
+    /// The first `StorageCorrupted` error a compaction of this table met, if any.
+    pub(crate) fn corruption(&self) -> Option<Error> {
+        if !self.any_corrupt.load(Ordering::Acquire) {
+            return None;
+        }
+        std_lock(&self.corrupt).iter().flatten().next().cloned()
+    }
+
+    /// Whether storage work may run (after recovery's re-persist; review 13b-3.2).
+    pub(crate) fn storage_started(&self) -> bool {
+        self.storage.load(Ordering::Acquire)
     }
 
     /// The `FileId`s of the runs the published root names (tests).
@@ -883,6 +1046,37 @@ impl LsmAuthority {
         self.flush_locked(&mut state, manifest)
     }
 
+    /// One step of the oldest frozen memtable's flush (storage step 1, Phase 13b "Storage
+    /// tasks"): at most one block written, or the install once the job is done. A **task**
+    /// step (`task`) skips the flush while another holder has the `flush` mutex (it continues
+    /// the same shared flush) or while a failed flush backs off (`backoff × 2^(k−1)`, clock
+    /// seam); a helper's step waits for the mutex and ignores the backoff (its error goes to
+    /// the committer).
+    ///
+    /// # Errors
+    ///
+    /// The flush's I/O and install errors (outputs retired, memtable still frozen).
+    pub(crate) fn flush_step(
+        &self,
+        manifest: &std::sync::Mutex<Checkpointer>,
+        task: bool,
+    ) -> Result<FlushStep> {
+        let _rank = crate::locks::ranked(rank::MAINTENANCE);
+        let mut state = if task {
+            match self.flush.try_lock() {
+                Ok(g) => g,
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => return Ok(FlushStep::Nothing),
+            }
+        } else {
+            std_lock(&self.flush)
+        };
+        if task && state.failures > 0 && self.env.clock.now() < state.retry_at {
+            return Ok(FlushStep::Nothing);
+        }
+        self.flush_step_locked(&mut state, manifest)
+    }
+
     /// Replay (Phase 13b, "Replay"): spills every frozen memtable to runs installed in memory
     /// (named by the re-persist), if `allowed` (the pre-replay lease has ids left); else the
     /// memtables stay frozen and the skip is counted.
@@ -907,14 +1101,41 @@ impl LsmAuthority {
         self.env.retire.retire_all(ids);
     }
 
+    /// Drives the oldest frozen memtable's flush to its install (`flush` mutex held).
     fn flush_locked(
         &self,
         state: &mut FlushState,
         manifest: &std::sync::Mutex<Checkpointer>,
     ) -> Result<bool> {
+        loop {
+            match self.flush_step_locked(state, manifest)? {
+                FlushStep::Nothing => return Ok(false),
+                FlushStep::Stepped => {}
+                FlushStep::Installed => return Ok(true),
+            }
+        }
+    }
+
+    /// Counts a failed flush attempt (step 5) and sets its backoff.
+    fn flush_failed(&self, state: &mut FlushState) {
+        state.failures = state.failures.saturating_add(1);
+        state.retry_at = retry_after(self.env.clock.now(), self.env.backoff, state.failures);
+        self.env
+            .counters
+            .flush_failures
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// One step of the shared in-progress flush of the oldest frozen memtable (`flush` mutex
+    /// held; review 13b-10): continue it, or start it, or install it once done.
+    fn flush_step_locked(
+        &self,
+        state: &mut FlushState,
+        manifest: &std::sync::Mutex<Checkpointer>,
+    ) -> Result<FlushStep> {
         let root = self.load();
         let Some(f) = root.frozen.last().cloned() else {
-            return Ok(false);
+            return Ok(FlushStep::Nothing);
         };
         drop(root);
         if state.job.as_ref().is_some_and(|(t, _)| *t != f.token) {
@@ -943,12 +1164,15 @@ impl LsmAuthority {
             state.job = Some((f.token, job));
         }
         let (_, job) = state.job.as_mut().expect("set above");
-        while !job.is_done() {
+        if !job.is_done() {
             if let Err(e) = job.step(&*self.env.vfs, &mut || Self::allocate(manifest)) {
                 let (_, job) = state.job.take().expect("in progress");
                 self.retire(job.files().iter().copied());
-                state.failures += 1;
+                self.flush_failed(state);
                 return Err(e);
+            }
+            if !job.is_done() {
+                return Ok(FlushStep::Stepped);
             }
         }
         let (_, job) = state.job.take().expect("done");
@@ -962,13 +1186,44 @@ impl LsmAuthority {
             Ok(()) => {
                 state.failures = 0;
                 self.flushes.fetch_add(1, Ordering::Relaxed);
-                Ok(true)
+                self.env.counters.flushes.fetch_add(1, Ordering::Relaxed);
+                Ok(FlushStep::Installed)
             }
             Err(e) => {
-                state.failures += 1;
+                self.flush_failed(state);
                 Err(e)
             }
         }
+    }
+
+    /// Storage step 2: the next tiered run merge of the active memtable's row and key logs,
+    /// computed from the published root outside every lock (`None`: nothing to merge).
+    pub(crate) fn memtable_merge(&self) -> Option<MemMerge> {
+        let root = self.load();
+        let policy = self.env.run_merge_policy;
+        let rows = root.mem.rows.merge_runs(policy);
+        let keys = root.mem.keys.merge_runs(policy);
+        (rows.is_some() || keys.is_some()).then_some(MemMerge { rows, keys })
+    }
+
+    /// Installs `merged` into the active memtable's writers and publishes the root (the
+    /// caller holds the commit section, maintenance priority; O(runs)). A merge of a memtable
+    /// frozen meanwhile does not install. Returns whether one did.
+    pub(crate) fn install_memtable_merge(&self, merged: MemMerge) -> bool {
+        let mut w = self.locks.lock(&self.writer, LockClass::Authority);
+        let mut installed = false;
+        if let Some(m) = merged.rows {
+            installed |= w.rows.install_merged_run(m);
+        }
+        if let Some(m) = merged.keys {
+            installed |= w.keys.install_merged_run(m);
+        }
+        if installed {
+            let mem = Self::mem_root(&w);
+            self.publish_mem(mem, None);
+            self.env.counters.run_merges.fetch_add(1, Ordering::Relaxed);
+        }
+        installed
     }
 
     /// Step 4 (durable) or step 0 (in memory) under the manifest mutex. On an error the outputs
@@ -1080,33 +1335,14 @@ impl LsmAuthority {
     }
 
     /// Publishes `version` (built under the manifest mutex) with the frozen memtable `token`
-    /// removed: O(frozen) under `install`, the old root dropped after it.
+    /// removed: O(frozen) under `install`, the old root dropped after it; then bumps the
+    /// storage progress generation (stalled committers re-check).
     fn swap_version(&self, version: Version, remove: Option<u64>, uninstalled: usize) {
-        let old = {
-            let mut guard = self.locks.lock(&self.install, LockClass::Lsm);
-            let cur = self.load();
-            let frozen: std::sync::Arc<[std::sync::Arc<Frozen>]> = match remove {
-                Some(t) => cur
-                    .frozen
-                    .iter()
-                    .filter(|f| f.token != t)
-                    .cloned()
-                    .collect(),
-                None => cur.frozen.clone(),
-            };
-            guard.work(frozen.len() + 1);
-            let next = LsmRoot {
-                mem: cur.mem.clone(),
-                frozen,
-                version: std::sync::Arc::new(version),
-                uninstalled,
-            };
-            (
-                self.root.swap(&self.locks, crate::sync::Arc::new(next)),
-                cur,
-            )
-        };
-        drop(old);
+        drop(
+            self.publisher
+                .swap_version(&self.locks, version, remove, uninstalled),
+        );
+        self.env.progress.bump();
     }
 
     /// `installed` (manifest mutex held): adopt `entry`, drop the runs it names from the
@@ -1191,31 +1427,111 @@ impl LsmAuthority {
         tree: Tree,
         manifest: &std::sync::Mutex<Checkpointer>,
     ) -> Result<bool> {
+        loop {
+            match self.compact_step(tree, manifest, false)? {
+                CompactStep::Nothing => return Ok(false),
+                CompactStep::Stepped => {}
+                CompactStep::Finished(installed) => return Ok(installed),
+            }
+        }
+    }
+
+    /// One step of `tree`'s compaction (storage step 4; review 13b-2.5): continue the
+    /// in-progress one, or pick one, or install it once done. Each step reads at most 1 024
+    /// input entries and writes at most one block. A **task** step skips while another holder
+    /// has the tree's compaction mutex or while a failed compaction backs off; a helper's step
+    /// waits for the mutex. A tree whose compaction met `StorageCorrupted` stops for good
+    /// (review 13b-11: never rewrite around corrupt data).
+    ///
+    /// # Errors
+    ///
+    /// A read error of an input, an output's I/O or the install's errors; the outputs are
+    /// retired.
+    pub(crate) fn compact_step(
+        &self,
+        tree: Tree,
+        manifest: &std::sync::Mutex<Checkpointer>,
+        task: bool,
+    ) -> Result<CompactStep> {
         let _rank = crate::locks::ranked(rank::MAINTENANCE);
-        let mut state = std_lock(&self.compaction[tree_index(tree)]);
+        let i = tree_index(tree);
+        let mut state = if task {
+            match self.compaction[i].try_lock() {
+                Ok(g) => g,
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => return Ok(CompactStep::Nothing),
+            }
+        } else {
+            std_lock(&self.compaction[i])
+        };
+        if std_lock(&self.corrupt)[i].is_some() {
+            return Ok(CompactStep::Nothing);
+        }
+        if task && state.failures > 0 && self.env.clock.now() < state.retry_at {
+            return Ok(CompactStep::Nothing);
+        }
         let config = self.config.compaction();
         if state.job.is_none() {
             let root = self.load();
             if root.uninstalled > 0 || std_lock(&self.durability).component.is_none() {
-                return Ok(false);
+                return Ok(CompactStep::Nothing);
             }
             let h = Timestamp::new(self.lower.load(Ordering::Acquire));
             let levels = root.version.tree(tree).clone();
             drop(root);
             let Some(plan) = state.picker.pick(&levels, h, &config) else {
-                return Ok(false);
+                return Ok(CompactStep::Nothing);
             };
             state.job = Some(Compaction::new(plan, &config));
         }
         let job = state.job.as_mut().expect("set above");
-        while !job.is_done() {
+        if !job.is_done() {
             if let Err(e) = job.step(&*self.env.vfs, &mut || Self::allocate(manifest)) {
                 let job = state.job.take().expect("in progress");
                 self.retire(job.files().iter().copied());
+                if matches!(e, Error::StorageCorrupted { .. }) {
+                    std_lock(&self.corrupt)[i] = Some(e.clone());
+                    self.any_corrupt.store(true, Ordering::Release);
+                    self.env
+                        .counters
+                        .corrupt_trees
+                        .fetch_add(1, Ordering::Relaxed);
+                    // Stalled committers of this table re-check (and fail fast).
+                    self.env.progress.bump();
+                } else {
+                    state.failures = state.failures.saturating_add(1);
+                    state.retry_at =
+                        retry_after(self.env.clock.now(), self.env.backoff, state.failures);
+                }
                 return Err(e);
+            }
+            if !job.is_done() {
+                return Ok(CompactStep::Stepped);
             }
         }
         let job = state.job.take().expect("done");
+        match self.install_compaction(tree, manifest, job) {
+            Ok(installed) => {
+                state.failures = 0;
+                Ok(CompactStep::Finished(installed))
+            }
+            Err(e) => {
+                state.failures = state.failures.saturating_add(1);
+                state.retry_at =
+                    retry_after(self.env.clock.now(), self.env.backoff, state.failures);
+                Err(e)
+            }
+        }
+    }
+
+    /// The install of a finished compaction (manifest mutex): stale edits retire their
+    /// outputs. Returns whether it installed.
+    fn install_compaction(
+        &self,
+        tree: Tree,
+        manifest: &std::sync::Mutex<Checkpointer>,
+        job: Compaction,
+    ) -> Result<bool> {
         let files = job.files().to_vec();
         let out = job.finish();
         let id = self.def.id;
@@ -1254,6 +1570,10 @@ impl LsmAuthority {
         self.installed_locked(&entry, &handles, None);
         drop(m);
         self.compactions.fetch_add(1, Ordering::Relaxed);
+        self.env
+            .counters
+            .compactions
+            .fetch_add(1, Ordering::Relaxed);
         Ok(true)
     }
 
@@ -1320,6 +1640,17 @@ impl Authority for LsmAuthority {
         true
     }
 
+    /// The corrupt-tree fast fail (review 13b-11): once a tree of this table met corrupt data,
+    /// commits that write the table fail with that `StorageCorrupted` (its memtables could
+    /// never be flushed into the tree). The write stall itself is the engine's
+    /// (`crate::storage`), beside this check in `Txn::prepare`.
+    fn admit_write(&self) -> Result<()> {
+        match self.corruption() {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
     fn apply(&self, commit_ts: Timestamp, mutations: &[Applied<'_>]) {
         if mutations.is_empty() {
             self.applied.store(commit_ts.get(), Ordering::Release);
@@ -1365,6 +1696,10 @@ impl Authority for LsmAuthority {
         }
         drop(retained);
         w.first_ts.get_or_insert(commit_ts);
+        if w.first_at.is_none() {
+            // Once per memtable: the age rule's clock reading (clock seam).
+            w.first_at = Some(self.env.clock.now());
+        }
         let mem = Self::mem_root(&w);
         if mem.bytes >= self.config.memtable_bytes() {
             // One large transaction lands in one memtable; the freeze follows its apply.
@@ -1737,7 +2072,7 @@ impl Authority for LsmAuthority {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 impl LsmAuthority {
     /// Whether the active memtable is empty (tests).
     pub(crate) fn active_is_empty(&self) -> bool {

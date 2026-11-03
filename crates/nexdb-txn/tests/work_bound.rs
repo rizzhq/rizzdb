@@ -449,3 +449,88 @@ fn registry_exclusions_report_full_batches() {
     assert_eq!(e.retention().expirations, (N + 5) as u64);
     drop(txns);
 }
+
+/// Phase 13b exit criterion 6 (item 6): with LSM tables (tiny memtables, so freezes, flushes,
+/// memtable run merges and compactions run constantly, help included), checkpoints and a
+/// reopen, every hold outside the commit section reports at most N items for every class but
+/// `Commit`, and the `Lsm` class (the `install` mutex) records holds within the bound.
+#[test]
+fn lsm_holds_are_bounded() {
+    use nexdb_txn::{LsmConfig, RowStorage};
+    let config = EngineConfig {
+        lock_stats: true,
+        row_storage: RowStorage::Lsm,
+        lsm: LsmConfig {
+            memory_budget: 1 << 20,
+            block_bytes: 512,
+            run_target_bytes: 8 << 10,
+            level_base_bytes: 16 << 10,
+            l0_trigger: 2,
+            memtable_bytes: Some(16 << 10),
+            ..LsmConfig::default()
+        },
+        ..EngineConfig::default()
+    };
+    let vfs = SimVfs::new(9);
+    let e = Engine::create(Arc::new(vfs.clone()), config.clone()).unwrap();
+    e.create_table(items()).unwrap();
+    let mut ids = Vec::new();
+    for chunk in 0..ROWS / 100 + 1 {
+        let mut tx = e.begin();
+        for k in chunk * 100..((chunk + 1) * 100).min(ROWS) {
+            ids.push(tx.insert(T, row(k, 0)).unwrap());
+        }
+        tx.commit().unwrap();
+    }
+    e.checkpoint().unwrap();
+    for round in 1..4 {
+        for (c, batch) in ids.chunks(200).enumerate() {
+            let mut tx = e.begin();
+            for (i, id) in batch.iter().enumerate() {
+                let k = i64::try_from(c * 200 + i).unwrap();
+                tx.update(T, *id, row(k, round)).unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        e.maintain_storage();
+        e.gc();
+        e.checkpoint().unwrap();
+    }
+    read_everything_lsm(&e);
+    assert_lsm_bounded(&e, true);
+    drop(e);
+    let e = Engine::open(Arc::new(vfs), config).unwrap();
+    read_everything_lsm(&e);
+    e.maintain_storage();
+    assert_lsm_bounded(&e, false);
+}
+
+fn assert_lsm_bounded(e: &Engine, worked: bool) {
+    let stats: BTreeMap<LockClass, LockStatsSnapshot> = e.lock_stats().into_iter().collect();
+    for (class, s) in &stats {
+        eprintln!("{class:?}: holds {}, max work {}", s.count, s.max_work);
+        if *class != LockClass::Commit {
+            assert!(s.max_work <= N as u64, "{class:?}: {} items", s.max_work);
+        }
+    }
+    assert!(
+        stats[&LockClass::Lsm].count > 0,
+        "the install mutex was taken"
+    );
+    if worked {
+        let l = e.lsm_stats();
+        assert!(l.flushes > 0 && l.compactions > 0 && l.stalls > 0, "{l:?}");
+    }
+    assert_eq!(e.lsm_stats().section_io, 0);
+}
+
+fn read_everything_lsm(e: &Engine) {
+    let tx = e.begin_read_only();
+    assert_eq!(tx.scan(T).unwrap().len(), ROWS as usize);
+    let all = KeyRange {
+        lower: std::ops::Bound::Unbounded,
+        upper: std::ops::Bound::Unbounded,
+    };
+    assert_eq!(tx.scan_range(T, &all).unwrap().len(), ROWS as usize);
+    assert!(tx.get_by_pk(T, &Value::Int64(5)).unwrap().is_some());
+}

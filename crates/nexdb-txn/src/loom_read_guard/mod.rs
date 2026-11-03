@@ -64,6 +64,12 @@ impl Guarded {
         self.pin.check_live()?; // leave
         Ok(r)
     }
+
+    /// **Must-fail checks only:** [`Guarded::read`] without its leave check.
+    pub fn read_without_leave<R>(&self, read: impl FnOnce() -> R) -> Result<R> {
+        self.pin.check_live()?; // enter
+        Ok(read())
+    }
 }
 
 /// Asserts the reader's outcome: checked by `exact` if it read, else `SnapshotTooOld`.
