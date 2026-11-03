@@ -53,6 +53,50 @@ pub struct Txn<'e> {
 /// Kept so existing callers compile; the kind is a runtime property ([`Txn::kind`]).
 pub type ReadTxn<'e> = Txn<'e>;
 
+/// The verdict of [`Txn::cross_check`].
+struct CrossCheck {
+    /// P0's first conflict; `None` if an authority could not answer.
+    p0: Option<Option<(TableId, ConflictTarget)>>,
+    /// A row the transaction rewrites that is not visible at its snapshot (reclaimed).
+    reclaimed: Option<RowId>,
+}
+
+impl CrossCheck {
+    /// Panics if a live pin saw a reclaimed row, or if P0's checks and the recent-change table
+    /// decide differently.
+    fn assert_agrees(self, conflict: Option<&(TableId, ConflictTarget)>, read_ts: Timestamp) {
+        // The pin keeps the horizon at or below read_ts, so GC never removes a row the
+        // transaction saw as live.
+        if let Some(id) = self.reclaimed {
+            panic!("{id:?} reclaimed under a pin");
+        }
+        if let Some(p0) = self.p0 {
+            assert_eq!(
+                p0.as_ref(),
+                conflict,
+                "the recent-change table and P0's checks disagree at read_ts {read_ts}"
+            );
+        }
+    }
+}
+
+/// Commit steps 2–3 (Phase 10 spec, "Two horizons and the commit section"; the order is the
+/// protocol): load the published conflict horizon, prune the recent-change table up to it,
+/// **then** check the transaction's liveness. If `live` passes, the horizon loaded was not
+/// computed with this pin excluded (an exclusion happens before the horizon relying on it is
+/// published), so it is at or below `read_ts` and nothing validation needs was pruned.
+/// Runs inside the commit section (the only place the table is pruned).
+pub(crate) fn prune_then_check_liveness(
+    conflicts: &mut crate::conflict::ConflictTable,
+    conflict_horizon: &crate::sync::AtomicU64,
+    budget: usize,
+    live: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let horizon = Timestamp::new(conflict_horizon.load(Ordering::Acquire));
+    conflicts.prune(horizon, budget);
+    live()
+}
+
 /// `Error::Unsupported` if the table's authority does not apply updates and deletes (checked
 /// at operation time, so nothing reaches the commit).
 fn unsupported(authority: &dyn Authority, t: TableId, op: &str) -> Result<()> {
@@ -232,7 +276,7 @@ impl<'e> Txn<'e> {
     }
 
     /// The table's definition in the snapshot's catalog.
-    pub fn table_def(&self, t: TableId) -> Result<nexdb_core::TableDef> {
+    fn table_def_unguarded(&self, t: TableId) -> Result<nexdb_core::TableDef> {
         self.engine
             .store_read()
             .catalog
@@ -267,11 +311,177 @@ impl<'e> Txn<'e> {
     }
 
     /// Resolves a table name in the snapshot's catalog.
-    pub fn table(&self, name: &str) -> Result<TableId> {
+    fn table_unguarded(&self, name: &str) -> Result<TableId> {
         self.engine
             .store_read()
             .catalog
             .table_by_name(self.snapshot.catalog_version, name)
+    }
+
+    /// `SnapshotTooOld` if the pin is excluded, or (read-write) older than the age limit, in
+    /// which case it is excluded now. Step 1 of the read guard, and the commit's liveness
+    /// check (Phase 10 spec, "Liveness of a snapshot").
+    fn enter(&self) -> Result<()> {
+        self.pin.check_live()?;
+        if self.kind == TxnKind::ReadWrite {
+            let age = self
+                .engine
+                .clock()
+                .now()
+                .saturating_since(self.pin.created());
+            if age > self.engine.config.pin_policy.read_write_limit {
+                self.engine
+                    .registry
+                    .exclude(&self.pin, &self.engine.visible_ts);
+                return self.pin.check_live();
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs `f` under the read guard: enter, read, then re-check exclusion, discarding the
+    /// result **or error** of `f` if the pin was excluded meanwhile (a prune that followed the
+    /// exclusion may have shaped it). For a read of `table`, debug builds also check that the
+    /// authority's lower bound (read before the re-check) is at or below `read_ts`: a pin live
+    /// after that read was live during it.
+    fn guarded<R>(&self, table: Option<TableId>, f: impl FnOnce() -> Result<R>) -> Result<R> {
+        self.enter()?;
+        let result = f();
+        let lower = match table {
+            Some(t) if cfg!(debug_assertions) && result.is_ok() => {
+                self.engine.authority(t).map(|a| a.coverage().lower)
+            }
+            _ => None,
+        };
+        self.pin.check_live()?;
+        if let Some(lower) = lower {
+            debug_assert!(
+                lower <= self.snapshot.read_ts,
+                "table {table:?} pruned to {lower} under a live pin at {}",
+                self.snapshot.read_ts
+            );
+        }
+        result
+    }
+
+    /// `SnapshotTooOld` if the pin was excluded, else a panic: an engine bug (rows an index
+    /// names are visible under a live pin).
+    fn missing_index_row(&self, id: RowId) -> Result<Row> {
+        self.pin.check_live()?;
+        panic!(
+            "engine bug: index row {id:?} is not visible at {}",
+            self.snapshot.read_ts
+        );
+    }
+
+    /// The overlaid row with this id.
+    ///
+    /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
+    pub fn get(&self, t: TableId, id: RowId) -> Result<Option<Row>> {
+        self.guarded(Some(t), || self.get_unguarded(t, id))
+    }
+
+    /// The overlaid row with this primary key.
+    ///
+    /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
+    pub fn get_by_pk(&self, t: TableId, key: &Value) -> Result<Option<(RowId, Row)>> {
+        self.guarded(Some(t), || self.get_by_pk_unguarded(t, key))
+    }
+
+    /// The overlaid view of a table, in `RowId` order.
+    ///
+    /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
+    pub fn scan(&self, t: TableId) -> Result<Vec<(RowId, Row)>> {
+        self.guarded(Some(t), || self.scan_unguarded(t))
+    }
+
+    /// The overlaid rows with key in `range`, in key order (Phase 3).
+    ///
+    /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
+    pub fn scan_range(&self, t: TableId, range: &KeyRange) -> Result<Vec<(RowId, Row)>> {
+        self.guarded(Some(t), || self.scan_range_unguarded(t, range))
+    }
+
+    /// Projection scan through the column path (ADR 0007); `NotCovered` if the projection cannot
+    /// answer this snapshot. Rows in `RowId` order, with the write-set overlay.
+    ///
+    /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
+    pub fn scan_projection(&self, p: ProjectionId, filter: Option<&ValueRange>) -> Result<Batch> {
+        self.guarded(None, || self.scan_projection_unguarded(p, filter))
+    }
+
+    /// [`Txn::scan_projection`] returning only `columns` (projected columns, in this order;
+    /// Phase 7b spec, "Transaction API"); only they are decoded.
+    ///
+    /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
+    pub fn scan_projection_columns(
+        &self,
+        p: ProjectionId,
+        columns: &[ColumnId],
+        filter: Option<&ValueRange>,
+    ) -> Result<Batch> {
+        self.guarded(None, || {
+            self.scan_projection_columns_unguarded(p, columns, filter)
+        })
+    }
+
+    /// The projection scan computed from the row store: the reference and fallback path.
+    ///
+    /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
+    pub fn scan_projected(&self, p: ProjectionId, filter: Option<&ValueRange>) -> Result<Batch> {
+        self.guarded(None, || self.scan_projected_unguarded(p, filter))
+    }
+
+    /// Rows whose current value in the indexed column equals `value`, in `RowId` order, through
+    /// the bitmap index (ADR 0008); `NotCovered` if the index cannot answer this snapshot.
+    ///
+    /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
+    pub fn index_lookup(&self, i: IndexId, value: &Value) -> Result<Vec<(RowId, Row)>> {
+        self.guarded(None, || self.index_lookup_unguarded(i, value))
+    }
+
+    /// The rows of [`Txn::index_lookup`] as a batch of `columns` (table columns, in this order)
+    /// (Phase 7c spec, "Index scan returning a batch").
+    ///
+    /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
+    pub fn index_scan(&self, i: IndexId, value: &Value, columns: &[ColumnId]) -> Result<Batch> {
+        self.guarded(None, || self.index_scan_unguarded(i, value, columns))
+    }
+
+    /// Number of visible rows per value of the indexed column (no zeros), in value order,
+    /// through the bitmap index (Phase 7c spec, "Facet counts").
+    ///
+    /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
+    pub fn facet_counts(&self, i: IndexId) -> Result<Vec<(Value, usize)>> {
+        self.guarded(None, || self.facet_counts_unguarded(i))
+    }
+
+    /// The index lookup computed from the row store: the reference and fallback path.
+    ///
+    /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
+    pub fn lookup_by_scan(&self, i: IndexId, value: &Value) -> Result<Vec<(RowId, Row)>> {
+        self.guarded(None, || self.lookup_by_scan_unguarded(i, value))
+    }
+
+    /// The facet counts computed from the row store: the reference and fallback path.
+    ///
+    /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
+    pub fn facets_by_scan(&self, i: IndexId) -> Result<Vec<(Value, usize)>> {
+        self.guarded(None, || self.facets_by_scan_unguarded(i))
+    }
+
+    /// Resolves a table name in the snapshot's catalog.
+    ///
+    /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
+    pub fn table(&self, name: &str) -> Result<TableId> {
+        self.guarded(None, || self.table_unguarded(name))
+    }
+
+    /// The table's definition in the snapshot's catalog.
+    ///
+    /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
+    pub fn table_def(&self, t: TableId) -> Result<nexdb_core::TableDef> {
+        self.guarded(None, || self.table_def_unguarded(t))
     }
 
     /// Resolves table `t` in the snapshot's catalog under one store read hold: runs `f` on its
@@ -338,19 +548,19 @@ impl<'e> Txn<'e> {
     }
 
     /// The overlaid row with this id.
-    pub fn get(&self, t: TableId, id: RowId) -> Result<Option<Row>> {
+    fn get_unguarded(&self, t: TableId, id: RowId) -> Result<Option<Row>> {
         let ((), authority) = self.resolve(t, |_| Ok(()))?;
         Ok(self.overlaid(&*authority, t, id))
     }
 
     /// The overlaid row with this primary key.
-    pub fn get_by_pk(&self, t: TableId, key: &Value) -> Result<Option<(RowId, Row)>> {
+    fn get_by_pk_unguarded(&self, t: TableId, key: &Value) -> Result<Option<(RowId, Row)>> {
         let (pk, authority) = self.resolve(t, |def| Ok(def.primary_key))?;
         Ok(self.overlaid_by_key(&*authority, t, pk, key))
     }
 
     /// The overlaid view of a table, in `RowId` order.
-    pub fn scan(&self, t: TableId) -> Result<Vec<(RowId, Row)>> {
+    fn scan_unguarded(&self, t: TableId) -> Result<Vec<(RowId, Row)>> {
         let ((), authority) = self.resolve(t, |_| Ok(()))?;
         let committed = self.scan_committed(&*authority);
         Ok(overlay(committed, &self.writes, t, |_| true))
@@ -358,7 +568,7 @@ impl<'e> Txn<'e> {
 
     /// The overlaid rows with key in `range`, in key order (Phase 3): catalog check, bound types,
     /// then an empty range returns no rows.
-    pub fn scan_range(&self, t: TableId, range: &KeyRange) -> Result<Vec<(RowId, Row)>> {
+    fn scan_range_unguarded(&self, t: TableId, range: &KeyRange) -> Result<Vec<(RowId, Row)>> {
         let (pk, authority) = self.resolve(t, |def| {
             range.validate(def)?;
             Ok(def.primary_key.index())
@@ -454,7 +664,11 @@ impl<'e> Txn<'e> {
 
     /// Projection scan through the column path (ADR 0007); `NotCovered` if the projection cannot
     /// answer this snapshot. Rows in `RowId` order, with the write-set overlay.
-    pub fn scan_projection(&self, p: ProjectionId, filter: Option<&ValueRange>) -> Result<Batch> {
+    fn scan_projection_unguarded(
+        &self,
+        p: ProjectionId,
+        filter: Option<&ValueRange>,
+    ) -> Result<Batch> {
         let (def, _, position) = self.projection_query(p, filter)?;
         let all: Vec<usize> = (0..def.columns.len()).collect();
         self.scan_positions(p, &def, &all, position.zip(filter))
@@ -462,7 +676,7 @@ impl<'e> Txn<'e> {
 
     /// [`Txn::scan_projection`] returning only `columns` (projected columns, in this order;
     /// Phase 7b spec, "Transaction API"); only they are decoded.
-    pub fn scan_projection_columns(
+    fn scan_projection_columns_unguarded(
         &self,
         p: ProjectionId,
         columns: &[ColumnId],
@@ -530,7 +744,11 @@ impl<'e> Txn<'e> {
     }
 
     /// The projection scan computed from the row store: the reference and fallback path.
-    pub fn scan_projected(&self, p: ProjectionId, filter: Option<&ValueRange>) -> Result<Batch> {
+    fn scan_projected_unguarded(
+        &self,
+        p: ProjectionId,
+        filter: Option<&ValueRange>,
+    ) -> Result<Batch> {
         let (def, types, position) = self.projection_query(p, filter)?;
         let rows: Vec<(RowId, Vec<Value>)> = self
             .scan_committed(&*self.authority_of(def.table))
@@ -652,7 +870,7 @@ impl<'e> Txn<'e> {
 
     /// Rows whose current value in the indexed column equals `value`, in `RowId` order, through
     /// the bitmap index (ADR 0008); `NotCovered` if the index cannot answer this snapshot.
-    pub fn index_lookup(&self, i: IndexId, value: &Value) -> Result<Vec<(RowId, Row)>> {
+    fn index_lookup_unguarded(&self, i: IndexId, value: &Value) -> Result<Vec<(RowId, Row)>> {
         let def = self.index_query(i, Some(value))?;
         let captured = self.index_capture(&def)?;
         let ts = self.snapshot.read_ts;
@@ -660,11 +878,11 @@ impl<'e> Txn<'e> {
         let committed: Vec<(RowId, Row)> = self
             .committed_matches(&def, &captured, value, &*authority)
             .into_iter()
-            .map(|id| {
-                let row = authority.get(ts, id).expect("index rows are visible");
-                (id, row)
+            .map(|id| match authority.get(ts, id) {
+                Some(row) => Ok((id, row)),
+                None => self.missing_index_row(id).map(|row| (id, row)),
             })
-            .collect();
+            .collect::<Result<_>>()?;
         let own = self.own_matches(def.table, def.column.index(), value);
         Ok(merge_by_id(
             committed,
@@ -675,7 +893,12 @@ impl<'e> Txn<'e> {
     /// The rows of [`Txn::index_lookup`] as a batch of `columns` (table columns, in this order)
     /// (Phase 7c spec, "Index scan returning a batch"): values come from a projection that
     /// covers the snapshot and holds every column, else from the row store; no row is cloned.
-    pub fn index_scan(&self, i: IndexId, value: &Value, columns: &[ColumnId]) -> Result<Batch> {
+    fn index_scan_unguarded(
+        &self,
+        i: IndexId,
+        value: &Value,
+        columns: &[ColumnId],
+    ) -> Result<Batch> {
         let def = self.index_query(i, Some(value))?;
         let captured = self.index_capture(&def)?;
         let table = self.table_def(def.table)?;
@@ -699,10 +922,10 @@ impl<'e> Txn<'e> {
         let from_store = (!covering || columns.is_empty())
             .then(|| self.fetch_from_store(&*authority, &table, &ids, columns));
         let committed = match from_store {
-            Some(batch) => batch,
+            Some(batch) => batch?,
             None => match self.fetch_from_projections(&projections, &ids, columns) {
                 Some(batch) => batch,
-                None => self.fetch_from_store(&*authority, &table, &ids, columns),
+                None => self.fetch_from_store(&*authority, &table, &ids, columns)?,
             },
         };
         debug_assert_eq!(committed.row_ids, ids);
@@ -717,12 +940,12 @@ impl<'e> Txn<'e> {
         table: &nexdb_core::TableDef,
         ids: &[RowId],
         columns: &[ColumnId],
-    ) -> Batch {
+    ) -> Result<Batch> {
         if columns.is_empty() {
-            return Batch {
+            return Ok(Batch {
                 row_ids: ids.to_vec(),
                 columns: Vec::new(),
-            };
+            });
         }
         self.engine
             .index_stats
@@ -736,15 +959,18 @@ impl<'e> Txn<'e> {
             })
             .collect();
         for id in ids {
-            let row = authority.get(ts, *id).expect("index rows are visible");
+            let row = match authority.get(ts, *id) {
+                Some(row) => row,
+                None => self.missing_index_row(*id)?,
+            };
             for (col, c) in out.iter_mut().zip(columns) {
                 col.push(&row.values()[c.index()]);
             }
         }
-        Batch {
+        Ok(Batch {
             row_ids: ids.to_vec(),
             columns: out,
-        }
+        })
     }
 
     /// Values of `ids` from the first projection that covers `read_ts`; `None` if none does
@@ -791,7 +1017,7 @@ impl<'e> Txn<'e> {
     /// Number of visible rows per value of the indexed column (no zeros), in value order,
     /// through the bitmap index (Phase 7c spec, "Facet counts"): cardinalities for clean rows,
     /// rechecks for dirty ones, then the transaction's own writes.
-    pub fn facet_counts(&self, i: IndexId) -> Result<Vec<(Value, usize)>> {
+    fn facet_counts_unguarded(&self, i: IndexId) -> Result<Vec<(Value, usize)>> {
         let def = self.index_query(i, None)?;
         let captured = self.index_capture(&def)?;
         let column = def.column.index();
@@ -837,7 +1063,7 @@ impl<'e> Txn<'e> {
     }
 
     /// The index lookup computed from the row store: the reference and fallback path.
-    pub fn lookup_by_scan(&self, i: IndexId, value: &Value) -> Result<Vec<(RowId, Row)>> {
+    fn lookup_by_scan_unguarded(&self, i: IndexId, value: &Value) -> Result<Vec<(RowId, Row)>> {
         let def = self.index_query(i, Some(value))?;
         let column = def.column.index();
         let committed: Vec<(RowId, Row)> = self
@@ -851,7 +1077,7 @@ impl<'e> Txn<'e> {
     }
 
     /// The facet counts computed from the row store: the reference and fallback path.
-    pub fn facets_by_scan(&self, i: IndexId) -> Result<Vec<(Value, usize)>> {
+    fn facets_by_scan_unguarded(&self, i: IndexId) -> Result<Vec<(Value, usize)>> {
         let def = self.index_query(i, None)?;
         let committed = self.scan_committed(&*self.authority_of(def.table));
         let rows = overlay(committed, &self.writes, def.table, |_| true);
@@ -861,11 +1087,22 @@ impl<'e> Txn<'e> {
     /// Inserts a row, allocating a new `RowId` once every check passed.
     pub fn insert(&mut self, t: TableId, row: Row) -> Result<RowId> {
         self.writable()?;
+        self.enter()?;
+        let checked = self.insert_check(t, &row);
+        self.pin.check_live()?; // the read guard's leave, before anything is buffered
+        let authority = checked?;
+        let id = RowId::new(PartitionId::ZERO, authority.allocate_sequence());
+        self.writes.insert((t, id), WriteOp::Insert(row));
+        Ok(id)
+    }
+
+    /// The checks of [`Txn::insert`]: catalog, row, then uniqueness at the snapshot through
+    /// `key_owner` (ADR 0017) and the own writes.
+    fn insert_check(&self, t: TableId, row: &Row) -> Result<Arc<dyn Authority>> {
         let (pk, authority) = self.resolve(t, |def| {
-            def.check_row(&row)?;
+            def.check_row(row)?;
             Ok(def.primary_key)
         })?;
-        // Uniqueness at the snapshot through `key_owner` (ADR 0017), plus the own writes.
         let key = &row.values()[pk.index()];
         let committed = authority
             .key_owner(self.snapshot.read_ts, key)
@@ -880,25 +1117,16 @@ impl<'e> Txn<'e> {
         if committed.is_some() || own {
             return Err(Error::DuplicateKey { table: t });
         }
-        let id = RowId::new(PartitionId::ZERO, authority.allocate_sequence());
-        self.writes.insert((t, id), WriteOp::Insert(row));
-        Ok(id)
+        Ok(authority)
     }
 
     /// Replaces a visible row; the primary key must not change.
     pub fn update(&mut self, t: TableId, id: RowId, row: Row) -> Result<()> {
         self.writable()?;
-        // The row check runs under the catalog hold; its error comes after `RowNotFound`.
-        let ((pk, checked), authority) =
-            self.resolve(t, |def| Ok((def.primary_key.index(), def.check_row(&row))))?;
-        unsupported(&*authority, t, "update")?;
-        let Some(current) = self.overlaid(&*authority, t, id) else {
-            return Err(Error::RowNotFound { table: t, row: id });
-        };
+        self.enter()?;
+        let checked = self.update_check(t, id, &row);
+        self.pin.check_live()?; // the read guard's leave, before anything is buffered
         checked?;
-        if row.values()[pk] != current.values()[pk] {
-            return Err(Error::PrimaryKeyChanged { table: t, row: id });
-        }
         let op = match self.writes.get(&(t, id)) {
             Some(WriteOp::Insert(_)) => WriteOp::Insert(row),
             _ => WriteOp::Update(row),
@@ -907,21 +1135,45 @@ impl<'e> Txn<'e> {
         Ok(())
     }
 
+    /// The checks of [`Txn::update`].
+    fn update_check(&self, t: TableId, id: RowId, row: &Row) -> Result<()> {
+        // The row check runs under the catalog hold; its error comes after `RowNotFound`.
+        let ((pk, checked), authority) =
+            self.resolve(t, |def| Ok((def.primary_key.index(), def.check_row(row))))?;
+        unsupported(&*authority, t, "update")?;
+        let Some(current) = self.overlaid(&*authority, t, id) else {
+            return Err(Error::RowNotFound { table: t, row: id });
+        };
+        checked?;
+        if row.values()[pk] != current.values()[pk] {
+            return Err(Error::PrimaryKeyChanged { table: t, row: id });
+        }
+        Ok(())
+    }
+
     /// Deletes a visible row.
     pub fn delete(&mut self, t: TableId, id: RowId) -> Result<()> {
         self.writable()?;
+        self.enter()?;
+        let checked = self.delete_check(t, id);
+        self.pin.check_live()?; // the read guard's leave, before anything is buffered
+        let key = checked?;
+        if let Some(WriteOp::Insert(_)) = self.writes.get(&(t, id)) {
+            self.writes.remove(&(t, id));
+        } else {
+            self.writes.insert((t, id), WriteOp::Delete(key));
+        }
+        Ok(())
+    }
+
+    /// The checks of [`Txn::delete`]; returns the key of the visible row.
+    fn delete_check(&self, t: TableId, id: RowId) -> Result<Value> {
         let (pk, authority) = self.resolve(t, |def| Ok(def.primary_key.index()))?;
         unsupported(&*authority, t, "delete")?;
         let Some(current) = self.overlaid(&*authority, t, id) else {
             return Err(Error::RowNotFound { table: t, row: id });
         };
-        if let Some(WriteOp::Insert(_)) = self.writes.get(&(t, id)) {
-            self.writes.remove(&(t, id));
-        } else {
-            let key = current.values()[pk].clone();
-            self.writes.insert((t, id), WriteOp::Delete(key));
-        }
-        Ok(())
+        Ok(current.values()[pk].clone())
     }
 
     /// The first conflict of the write set against the recent-change table: row conflicts of
@@ -953,10 +1205,10 @@ impl<'e> Txn<'e> {
     }
 
     /// Debug cross-check (Phase 8 spec): P0's checks (`changed_after`, `key_changed_after`),
-    /// answered by authorities that keep them, decide the same conflict as the recent-change
-    /// table; and no row the transaction rewrites was reclaimed under its pin. Tables whose
-    /// authority cannot answer are skipped.
-    fn cross_check(&self, conflict: Option<&(TableId, ConflictTarget)>, keys: &[Value]) {
+    /// answered by authorities that keep them, and whether a row the transaction rewrites was
+    /// reclaimed. Runs under the read guard (Phase 10): the caller judges the verdict only if
+    /// the pin is still live afterwards. Tables whose authority cannot answer are skipped.
+    fn cross_check(&self, keys: &[Value]) -> CrossCheck {
         // Authority reads are allowed here, and report no work (Phase 10 spec).
         let _cross_check = crate::locks::enter_cross_check();
         let read_ts = self.snapshot.read_ts;
@@ -965,49 +1217,49 @@ impl<'e> Txn<'e> {
             .keys()
             .map(|(t, _)| (*t, self.authority_of(*t)))
             .collect();
-        let mut p0 = None;
+        let mut verdict = CrossCheck {
+            p0: Some(None),
+            reclaimed: None,
+        };
         for ((t, id), op) in &self.writes {
             if matches!(op, WriteOp::Update(_) | WriteOp::Delete(_)) {
-                // The pin keeps the horizon at or below read_ts, so GC never removes a row the
-                // transaction saw as live.
-                assert!(
-                    authorities[t].get(read_ts, *id).is_some(),
-                    "{id:?} reclaimed under a pin"
-                );
+                if verdict.reclaimed.is_none() && authorities[t].get(read_ts, *id).is_none() {
+                    verdict.reclaimed = Some(*id);
+                }
                 match authorities[t].changed_after(*id, read_ts) {
-                    None => return,
+                    None => {
+                        verdict.p0 = None;
+                        return verdict;
+                    }
                     Some(true) => {
-                        p0 = Some((*t, ConflictTarget::Row(*id)));
-                        break;
+                        verdict.p0 = Some(Some((*t, ConflictTarget::Row(*id))));
+                        return verdict;
                     }
                     Some(false) => {}
                 }
             }
         }
-        if p0.is_none() {
-            let inserted: BTreeSet<(TableId, &Value)> = self
-                .writes
-                .iter()
-                .zip(keys)
-                .filter(|((_, op), _)| matches!(op, WriteOp::Insert(_)))
-                .map(|(((t, _), _), key)| (*t, key))
-                .collect();
-            for (t, key) in inserted {
-                match authorities[&t].key_changed_after(key, read_ts) {
-                    None => return,
-                    Some(true) => {
-                        p0 = Some((t, ConflictTarget::Key(key.clone())));
-                        break;
-                    }
-                    Some(false) => {}
+        let inserted: BTreeSet<(TableId, &Value)> = self
+            .writes
+            .iter()
+            .zip(keys)
+            .filter(|((_, op), _)| matches!(op, WriteOp::Insert(_)))
+            .map(|(((t, _), _), key)| (*t, key))
+            .collect();
+        for (t, key) in inserted {
+            match authorities[&t].key_changed_after(key, read_ts) {
+                None => {
+                    verdict.p0 = None;
+                    return verdict;
                 }
+                Some(true) => {
+                    verdict.p0 = Some(Some((t, ConflictTarget::Key(key.clone()))));
+                    return verdict;
+                }
+                Some(false) => {}
             }
         }
-        assert_eq!(
-            p0.as_ref(),
-            conflict,
-            "the recent-change table and P0's checks disagree at read_ts {read_ts}"
-        );
+        verdict
     }
 
     /// Aborts the transaction.
@@ -1022,9 +1274,13 @@ impl<'e> Txn<'e> {
     /// Like [`Txn::commit`], also returning the `visible_ts` the commit was validated against
     /// (`None` if no validation happened). Test instrumentation for the stress test.
     pub fn commit_traced(self) -> (Result<Option<Timestamp>>, Option<Timestamp>) {
-        if self.kind == TxnKind::ReadOnly || self.writes.is_empty() {
-            debug_assert!(self.kind == TxnKind::ReadWrite || self.writes.is_empty());
+        if self.kind == TxnKind::ReadOnly {
+            debug_assert!(self.writes.is_empty());
             return (Ok(None), None);
+        }
+        if self.writes.is_empty() {
+            // ADR 0017: "at commit past it" — the age limit applies to every read-write commit.
+            return (self.enter().map(|()| None), None);
         }
         let engine = self.engine;
         let Some(mut section) = engine.commit_section() else {
@@ -1035,19 +1291,20 @@ impl<'e> Txn<'e> {
         }
         let decided = Timestamp::new(engine.visible_ts.load(Ordering::Acquire));
 
-        // Step 3: validation against the recent-change table (ADR 0017), row conflicts first,
-        // then key conflicts. GC publishes its horizon; the section prunes up to it.
-        let horizon = Timestamp::new(
-            engine
-                .conflict_horizon
-                .load(std::sync::atomic::Ordering::Acquire),
-        );
-        // At least as many items as this commit can record, so the table stays bounded at any
-        // commit size (review finding 1).
-        section.conflicts.prune(
-            horizon,
+        // Steps 2–3: prune the recent-change table up to the published conflict horizon
+        // (budget: at least as many items as this commit can record, so the table stays
+        // bounded at any commit size, Phase 8 review finding 1), then liveness: an expired or
+        // excluded transaction fails with `SnapshotTooOld`, not counted as a conflict.
+        if let Err(e) = prune_then_check_liveness(
+            &mut section.conflicts,
+            &engine.conflict_horizon,
             crate::conflict::prune_budget(engine.config.conflict_prune_batch, self.writes.len()),
-        );
+            || self.enter(),
+        ) {
+            return (Err(e), Some(decided));
+        }
+        // Step 4: validation against the recent-change table (ADR 0017), row conflicts first,
+        // then key conflicts.
         let (catalog_version, keys) = {
             let store = engine.store_read();
             let keys: Vec<Value> = self
@@ -1068,7 +1325,13 @@ impl<'e> Txn<'e> {
         };
         let conflict = self.find_conflict(&section.conflicts, &keys);
         if cfg!(debug_assertions) {
-            self.cross_check(conflict.as_ref(), &keys);
+            // Under the read guard: an exclusion during the cross-check voids its verdict, and
+            // the commit fails as too old.
+            let verdict = self.cross_check(&keys);
+            if let Err(e) = self.pin.check_live() {
+                return (Err(e), Some(decided));
+            }
+            verdict.assert_agrees(conflict.as_ref(), self.snapshot.read_ts);
         }
         if let Some((table, target)) = conflict {
             return (Err(Error::WriteConflict { table, target }), Some(decided));
@@ -1086,7 +1349,7 @@ impl<'e> Txn<'e> {
             })
             .collect();
 
-        // Step 4: durable append.
+        // Durable append.
         let commit_ts = section.durable.state().visible_ts.next();
         assert_eq!(
             commit_ts,
@@ -1109,7 +1372,7 @@ impl<'e> Txn<'e> {
             Err(e) => panic!("engine bug: durable layer rejected a validated commit: {e}"),
         }
 
-        // Steps 5–6: record the changes, apply, publish.
+        // Record the changes, apply, publish.
         section.conflicts.record(
             commit_ts,
             self.writes
@@ -1128,5 +1391,166 @@ impl<'e> Txn<'e> {
         drop(section);
         drop(self.pin);
         (Ok(Some(commit_ts)), Some(decided))
+    }
+}
+
+#[cfg(all(test, loom))]
+mod loom_tests {
+    use super::*;
+    use crate::clock::{Clock, MonoTime, SimClock};
+    use crate::conflict::ConflictTable;
+    use crate::reference::RefAuthority;
+    use crate::registry::SnapshotRegistry;
+    use crate::sync::{AtomicU64, Mutex};
+    use nexdb_core::{ColumnDef, DataType, TableDef};
+    use std::time::Duration;
+
+    const T: TableId = TableId::ZERO;
+    const LIMIT: Duration = Duration::from_secs(1);
+
+    fn model(f: impl Fn() + Sync + Send + 'static) {
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = Some(3);
+        builder.check(f);
+    }
+
+    fn id(i: u64) -> RowId {
+        RowId::new(PartitionId::ZERO, i)
+    }
+
+    fn put(i: u64, v: i64) -> RowMutation {
+        RowMutation {
+            table: T,
+            row_id: id(i),
+            op: MutationOp::Put(Row::new(vec![
+                Value::Int64(i64::try_from(i).unwrap()),
+                Value::Int64(v),
+            ])),
+        }
+    }
+
+    /// Rows 0 and 1 inserted at 2 (`v = 0`) and updated at 3 (`v = 3`): two versions each.
+    fn two_version_rows() -> std::sync::Arc<RefAuthority> {
+        let col = |name: &str| ColumnDef {
+            name: name.to_owned(),
+            data_type: DataType::Int64,
+            nullable: false,
+        };
+        let def = TableDef {
+            id: T,
+            name: "t".to_owned(),
+            columns: vec![col("k"), col("v")],
+            primary_key: ColumnId::ZERO,
+        };
+        let a = RefAuthority::new(def, Timestamp::new(1), 2, std::sync::Arc::default());
+        a.apply(Timestamp::new(2), &[&put(0, 0), &put(1, 0)]);
+        a.apply(Timestamp::new(3), &[&put(0, 3), &put(1, 3)]);
+        std::sync::Arc::new(a)
+    }
+
+    /// A reader (enter, chunked authority read of two-version rows at 2, leave) against GC
+    /// (exclude the pin, compute the horizon, prune): the reader returns the exact snapshot or
+    /// `SnapshotTooOld`, never pruned data (Phase 10 spec, "Liveness of a snapshot"). Fails if
+    /// the leave check is removed (checked by hand).
+    #[test]
+    fn loom_excluded_reader_never_returns_pruned_data() {
+        model(|| {
+            let clock = SimClock::new();
+            let authority = two_version_rows();
+            let visible = Arc::new(AtomicU64::new(2));
+            let r = SnapshotRegistry::new();
+            let pin = Arc::new(SnapshotRegistry::pin_current(
+                &r,
+                &visible,
+                PinKind::ReadOnly,
+                &*clock,
+            ));
+            visible.store(3, Ordering::Release);
+            let (a, v, r2, p) = (authority.clone(), visible.clone(), r.clone(), pin.clone());
+            let gc = loom::thread::spawn(move || {
+                r2.exclude(&p, &v);
+                let h = r2.horizons(&v, MonoTime(0), Duration::MAX);
+                a.prune(h.version);
+            });
+            let read = || -> Result<Vec<(RowId, Row)>> {
+                pin.check_live()?; // enter
+                let rows = crate::authority::scan_in_chunks(&*authority, Timestamp::new(2), 1);
+                pin.check_live()?; // leave
+                Ok(rows)
+            };
+            match read() {
+                Ok(rows) => {
+                    let expected: Vec<(RowId, Row)> = (0..2)
+                        .map(|i| {
+                            (
+                                id(i),
+                                Row::new(vec![
+                                    Value::Int64(i64::try_from(i).unwrap()),
+                                    Value::Int64(0),
+                                ]),
+                            )
+                        })
+                        .collect();
+                    assert_eq!(rows, expected, "a live read is the snapshot at 2");
+                }
+                Err(e) => assert!(matches!(e, Error::SnapshotTooOld { .. }), "{e:?}"),
+            }
+            gc.join().unwrap();
+        });
+    }
+
+    /// Commit (lock, load the horizon, prune, liveness, validate) against GC (exclude the
+    /// expired pin, publish the conflict horizon) with a conflicting entry above `read_ts`: the
+    /// commit fails with `SnapshotTooOld` or `WriteConflict`, never succeeds. The table lives
+    /// behind the commit mutex only, and its prune asserts it runs inside the commit section.
+    /// Fails with liveness checked before the prune (checked by hand).
+    #[test]
+    fn loom_expired_commit_never_validates_against_a_pruned_table() {
+        model(|| {
+            let clock = SimClock::new();
+            let visible = Arc::new(AtomicU64::new(1));
+            let r = SnapshotRegistry::new();
+            let pin = SnapshotRegistry::pin_current(&r, &visible, PinKind::ReadWrite, &*clock);
+            // A commit at 2 changed row 0 after the transaction's read_ts 1.
+            let mut table = ConflictTable::default();
+            table.record(Timestamp::new(2), [(T, id(0), Value::Int64(0))]);
+            visible.store(2, Ordering::Release);
+            let section = Arc::new(Mutex::new(table));
+            let conflict_horizon = Arc::new(AtomicU64::new(1));
+            clock.advance(LIMIT * 2); // the pin expired; GC finds it first
+            let (r2, v2, h2, c2) = (
+                r.clone(),
+                visible.clone(),
+                conflict_horizon.clone(),
+                clock.clone(),
+            );
+            let gc = loom::thread::spawn(move || {
+                let h = r2.horizons(&v2, c2.now(), LIMIT);
+                h2.fetch_max(h.conflict.get(), Ordering::Release);
+            });
+            let outcome = {
+                let mut table = section.lock().unwrap();
+                let _flag = crate::locks::enter_commit_section();
+                prune_then_check_liveness(&mut table, &conflict_horizon, 1_024, || pin.check_live())
+                    .and_then(|()| {
+                        if table.row_changed_after(T, id(0), Timestamp::new(1)) {
+                            Err(Error::WriteConflict {
+                                table: T,
+                                target: ConflictTarget::Row(id(0)),
+                            })
+                        } else {
+                            Ok(())
+                        }
+                    })
+            };
+            assert!(
+                matches!(
+                    outcome,
+                    Err(Error::SnapshotTooOld { .. } | Error::WriteConflict { .. })
+                ),
+                "an expired commit validated against a pruned table: {outcome:?}"
+            );
+            gc.join().unwrap();
+        });
     }
 }

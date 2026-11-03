@@ -5,7 +5,9 @@
 
 use std::sync::Arc;
 
-use nexdb_core::{ColumnDef, ColumnId, DataType, Row, RowId, TableDefInput, TableId, Value};
+use nexdb_core::{
+    ColumnDef, ColumnId, DataType, Error, Row, RowId, TableDefInput, TableId, Timestamp, Value,
+};
 use nexdb_log::SimVfs;
 use nexdb_txn::{Engine, EngineConfig, Horizons, SimClock};
 
@@ -110,4 +112,117 @@ fn long_read_only_snapshot_does_not_hold_the_conflict_table() {
     drop(ro);
     e.gc();
     assert_eq!(e.version_count(t), ids.len(), "one version per row");
+}
+
+const LIMIT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+const NS: std::time::Duration = std::time::Duration::from_nanos(1);
+
+/// Matches `SnapshotTooOld` for `tx`'s snapshot, whatever the horizon.
+fn is_too_old<T: std::fmt::Debug>(r: &Result<T, Error>, read_ts: Timestamp) -> bool {
+    matches!(r, Err(Error::SnapshotTooOld { requested, .. }) if *requested == read_ts)
+}
+
+/// Exit criterion 3 (simulated clock): at age = limit a read-write transaction still works;
+/// 1 ns later its next read, write and commit fail with `SnapshotTooOld`.
+#[test]
+fn read_write_limit_on_reads_writes_and_commit() {
+    let (e, t, clock, ids) = sim_engine(3, EngineConfig::default());
+    assert_eq!(EngineConfig::default().pin_policy.read_write_limit, LIMIT);
+    // At the limit: everything works.
+    let mut tx = e.begin();
+    clock.advance(LIMIT);
+    assert_eq!(tx.scan(t).unwrap().len(), 3);
+    tx.update(t, ids[0], row(0, 1)).unwrap();
+    assert!(tx.commit().unwrap().is_some());
+    // One nanosecond past it: the next read fails, and so does everything after.
+    for op in 0..4 {
+        let mut tx = e.begin();
+        let read_ts = tx.snapshot().read_ts;
+        clock.advance(LIMIT + NS);
+        match op {
+            0 => assert!(is_too_old(&tx.get(t, ids[1]), read_ts)),
+            1 => assert!(is_too_old(&tx.update(t, ids[1], row(1, 9)), read_ts)),
+            2 => assert!(is_too_old(&tx.insert(t, row(7, 0)), read_ts)),
+            _ => assert!(is_too_old(&tx.delete(t, ids[1]), read_ts)),
+        }
+        assert!(!tx.has_writes(), "nothing buffered");
+        assert!(is_too_old(&tx.scan(t), read_ts), "excluded for good");
+        assert!(is_too_old(&tx.table("kv"), read_ts), "catalog reads too");
+        assert!(
+            is_too_old(&tx.commit(), read_ts),
+            "an empty commit checks the age"
+        );
+    }
+    // A write buffered in time, committed too late.
+    let mut tx = e.begin();
+    tx.update(t, ids[2], row(2, 5)).unwrap();
+    clock.advance(LIMIT + NS);
+    let read_ts = tx.snapshot().read_ts;
+    assert!(is_too_old(&tx.commit(), read_ts));
+    // A live read-write transaction with no writes commits to nothing.
+    assert_eq!(e.begin().commit(), Ok(None));
+    // Read-only transactions have no age limit.
+    let ro = e.begin_read_only();
+    clock.advance(LIMIT * 4);
+    assert_eq!(ro.scan(t).unwrap().len(), 3);
+}
+
+/// The age check precedes validation: an expired transaction that would also conflict
+/// reports `SnapshotTooOld` (not counted as a conflict).
+#[test]
+fn expired_commit_that_would_conflict_reports_too_old() {
+    let (e, t, clock, ids) = sim_engine(2, EngineConfig::default());
+    let mut old = e.begin();
+    old.update(t, ids[0], row(0, 1)).unwrap();
+    update(&e, t, ids[0], 0, 2); // conflicts with `old`
+    let mut fresh = e.begin();
+    fresh.update(t, ids[1], row(1, 1)).unwrap();
+    clock.advance(LIMIT + NS);
+    let read_ts = old.snapshot().read_ts;
+    assert!(is_too_old(&old.commit(), read_ts));
+    // Precedence among the live: a conflicting live transaction reports the conflict.
+    let mut a = e.begin();
+    a.update(t, ids[1], row(1, 7)).unwrap();
+    update(&e, t, ids[1], 1, 8);
+    assert!(matches!(a.commit(), Err(Error::WriteConflict { .. })));
+    let _ = fresh; // expired too: dropped without commit
+}
+
+/// GC after expiry excludes the pin: both horizons advance and old versions are reclaimed;
+/// the excluded transaction's next read fails although it never looked at the clock.
+#[test]
+fn gc_excludes_expired_read_write_pins() {
+    let (e, t, clock, ids) = sim_engine(4, EngineConfig::default());
+    let tx = e.begin();
+    let read_ts = tx.snapshot().read_ts;
+    for v in 1..=3 {
+        update(&e, t, ids[0], 0, v);
+    }
+    e.gc();
+    assert_eq!(e.horizons().conflict, read_ts, "held while young");
+    assert_eq!(e.version_count(t), 4 + 3);
+    clock.advance(LIMIT + NS);
+    let stats = e.gc();
+    assert_eq!(
+        e.horizons(),
+        Horizons {
+            version: e.visible_ts(),
+            conflict: e.visible_ts()
+        }
+    );
+    assert_eq!(stats.horizon, e.visible_ts());
+    assert_eq!(e.version_count(t), 4, "reclaimed");
+    assert_eq!(e.pin_count(), 0);
+    assert_eq!(
+        tx.get(t, ids[0]),
+        Err(Error::SnapshotTooOld {
+            requested: read_ts,
+            horizon: e.visible_ts()
+        })
+    );
+    // A read-only snapshot taken now is not limited.
+    let ro = e.begin_read_only();
+    clock.advance(LIMIT * 10);
+    e.gc();
+    assert_eq!(ro.get(t, ids[0]).unwrap(), Some(row(0, 3)));
 }
