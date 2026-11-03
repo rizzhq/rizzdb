@@ -117,9 +117,11 @@ impl V1Point {
 /// V1: `SUM(value) GROUP BY category`, forced row vs forced column, at delta fractions.
 pub fn v1(rows: i64, seed: u64) -> (Vec<V1Point>, Duration, Duration) {
     let engine = Engine::create(Arc::new(SimVfs::new(seed)), engine_config(None)).expect("create");
-    // Checks every committed record when dropped (Phase 10 spec, "Shadow validator").
-    let _validator = ShadowValidator::attach(&engine).expect("shadow validator");
+    // Checks every committed record (Phase 10 spec, "Shadow validator"), drained after each
+    // write phase so its queue does not grow inside the commit section.
+    let mut validator = ShadowValidator::attach(&engine).expect("shadow validator");
     setup(&engine, rows, seed);
+    validator.drain();
     let mut rng = ChaCha8Rng::seed_from_u64(seed + 1);
     let q = Query::table("items")
         .group_by(["category"])
@@ -135,6 +137,7 @@ pub fn v1(rows: i64, seed: u64) -> (Vec<V1Point>, Duration, Duration) {
         )]
         let n = (rows as f64 * fraction / 100.0) as usize;
         update_distinct(&engine, rows, n, &mut rng);
+        validator.drain();
         assert!(engine.wait_for_coverage(
             PROJECTION,
             engine.visible_ts(),
@@ -239,9 +242,11 @@ pub struct V3Point {
 /// V3: `category = c` lookups and counts, forced index vs forced column.
 pub fn v3(rows: i64, seed: u64) -> Vec<V3Point> {
     let engine = Engine::create(Arc::new(SimVfs::new(seed)), engine_config(None)).expect("create");
-    // Checks every committed record when dropped (Phase 10 spec, "Shadow validator").
-    let _validator = ShadowValidator::attach(&engine).expect("shadow validator");
+    // Checks every committed record (Phase 10 spec, "Shadow validator"); V3 writes only in
+    // `setup`, so one drain after it empties the queue.
+    let mut validator = ShadowValidator::attach(&engine).expect("shadow validator");
     setup(&engine, rows, seed);
+    validator.drain();
     let view = engine.read_at(engine.visible_ts()).expect("pin");
     let counts = execute(
         &view,
@@ -443,8 +448,9 @@ pub fn v2(
     assert!(engine.wait_for_coverage(PROJECTION, engine.visible_ts(), drain));
     assert!(engine.wait_for_index(INDEX, engine.visible_ts(), drain));
     std::thread::sleep(Duration::from_secs(1));
-    // Checks this window's commits when dropped (Phase 10 spec, "Shadow validator").
-    let _validator = ShadowValidator::attach(engine).expect("shadow validator");
+    // Checks this window's commits (Phase 10 spec, "Shadow validator"), drained by the control
+    // thread every 100 ms like the workload and latency runs.
+    let mut validator = ShadowValidator::attach(engine).expect("shadow validator");
     let published: Mutex<VecDeque<(Timestamp, Instant)>> = Mutex::new(VecDeque::new());
     let done = AtomicBool::new(false);
     let committed_rows = AtomicUsize::new(0);
@@ -489,6 +495,7 @@ pub fn v2(
             let mut last_compact = Instant::now();
             while !done.load(Ordering::Acquire) {
                 std::thread::sleep(Duration::from_millis(100));
+                validator.drain();
                 engine.gc();
                 if with_compaction && last_compact.elapsed() >= Duration::from_secs(10) {
                     engine.compact(PROJECTION);

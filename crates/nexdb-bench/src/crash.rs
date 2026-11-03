@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 
 use nexdb_core::query::{AccessPath, Query};
 use nexdb_core::{Error, Value};
-use nexdb_log::SimVfs;
+use nexdb_log::checkpoint::{CHECKPOINT_MAGIC, checkpoint_name};
+use nexdb_log::codec::Writer;
+use nexdb_log::{DurableState, SimVfs};
 use nexdb_query::execute;
 use nexdb_txn::testing::ShadowValidator;
 use nexdb_txn::{Engine, EngineConfig, EngineInner};
@@ -175,7 +177,21 @@ fn interleaving_hook(
             Err(Error::Poisoned | Error::Io { .. }) => {}
             Err(e) => panic!("interleaved commit: {e:?}"),
         }
+        // Only the checkpoint's maintenance pin keeps the versions its chunks read: a GC pass
+        // here prunes everything else up to the new commit (review of items 6b–10, finding 1).
+        engine.gc();
     })
+}
+
+/// The P0 checkpoint file of `state` (magic, then `DurableState::encode`), which the engine's
+/// checkpoint of the same state must equal byte for byte.
+fn checkpoint_bytes(state: &DurableState) -> Vec<u8> {
+    let mut w = Writer::new();
+    for b in CHECKPOINT_MAGIC {
+        w.u8(b);
+    }
+    state.encode(&mut w);
+    w.into_bytes()
 }
 
 /// Runs `iterations` crash/recover cycles on a `rows`-row database.
@@ -207,6 +223,11 @@ pub fn crash_loop(rows: i64, iterations: usize, seed: u64) -> CrashStats {
                 engine.gc();
             }
             if rng.random_bool(0.003) {
+                // The state the checkpoint must hold: the header is captured before the hook's
+                // first commit, so at the current `visible_ts`.
+                validator.drain();
+                let expected = checkpoint_bytes(validator.state());
+                let ts = engine.visible_ts();
                 let interleaved = Arc::new(std::sync::Mutex::new(Interleaved::default()));
                 engine.set_checkpoint_hook(Some(interleaving_hook(
                     next_id,
@@ -231,6 +252,10 @@ pub fn crash_loop(rows: i64, iterations: usize, seed: u64) -> CrashStats {
                 if result.is_err() {
                     break 'run;
                 }
+                assert!(
+                    vfs.durable_content(&checkpoint_name(ts)) == Some(expected),
+                    "checkpoint at {ts} differs from the state at its visible_ts"
+                );
                 stats.checkpoints += 1;
             }
             let mut tx = engine.begin();

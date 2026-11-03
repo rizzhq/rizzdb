@@ -1,6 +1,6 @@
 # Phase 10 — Locks and horizons
 
-- **Status:** Approved (2026-11-02, agent judgment; P1 delegated by the user 2026-11-02)
+- **Status:** Implemented (2026-11-03; approved 2026-11-02, agent judgment; P1 delegated by the user 2026-11-02)
 - **Plan section:** [P1 plan](../p1-plan.md), Phase 10; P1 exit criterion 4
 - **ADRs:** 0017 (two horizons, transaction kinds, pin policy, clock seam; accepted with this
   spec, amendments below), 0019 (lock-hold invariant; accepted with this spec, amendments
@@ -629,6 +629,7 @@ not take in Phase 10. Exempt work is recorded in the units named below (review f
 | Delta slot compaction | `Projection` | slots copied | Phase 11 (chunked append-only log) |
 | Projection scan merge (`scan_positions` → `merge_scan`, `fetch`) under one read hold | `Projection` | segment rows plus delta rows visited | Phase 11 (chunked reads of a published root) |
 | Copy-on-write clone of bitmaps or dirty set in pump and prune | `Index` | bitmap containers plus dirty entries copied | Phase 11 (persistent root) |
+| Index prune batch intersection (`apply_row_prune`: every value bitmap intersected with the batch, O(distinct values)) | `Index` | value bitmaps intersected | Phase 11 (per-row root) |
 
 With these exempt, the `Projection` CI assertion (`max_work ≤ 1 024`) measures the delta prune
 steps, the pump (records) and the coverage and lifecycle holds; the `Index` assertion measures
@@ -840,11 +841,11 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 | 4 | Reference authority change list and incremental GC (`prune(h, max) -> PruneStep`, GC mutex), `live_bytes`, `retained_bytes`, `row_len`; P0 full prune kept as oracle; proptests; read-guard loom model extended to a GC step | Part of 7 | 2, 3 | Reviewed | acdbda7, b388deb |
 | 5 | Retention budget and revocation: `PinPolicy` budget and guarantee, `revoke_horizon_holder`, GC budget loop, pending-compaction cancellation, per-purpose pin ages, `RetentionStats`; sim-clock RO and cancellation tests; retained-bytes proptest | Exit criterion 4 | 2, 4 | Reviewed | 2b3a467, b388deb |
 | 6a | `nexdb-log`: `DurableMeta`, row-free `Durable`, separate `Checkpointer::write_from` + `CheckpointSource`, `Opened`, `MirroredDurable`, recovery errors naming the record; log tests ported | Part of 6 | — | Reviewed | d4a5078 |
-| 6b | Engine checkpoint from a maintenance pin (checkpoint mutex, header capture, chunked source), engine built from `Opened::state`, `RefAuthority::apply` debug checks; shadow validator wired into the suites, crash loop, process-kill test, correctness run and bench; byte-equality, interleaving crash and concurrency tests; memory figure | Exit criterion 6 | 1, 3, 6a | Implemented | 08ce674 |
-| 7 | Incremental representation prunes: `DeltaStore` change list and `prune_step`, index `dirty_by_ts` and per-row prune with `retained_rows`, `retained_at` removed, `Timed::exempt_work` with units (incl. projection scan merge); proptests; loom index-prune port; read-guard loom model extended to prune steps | Exit criterion 7 | 2, 4 | Implemented | 7ec5916 |
-| 8 | One maintenance task per representation: task map, per-representation maintenance mutex, spawn on DDL, drop; manual-executor test | Exit criterion 8 | 3 | Implemented | 8a8cc73 |
-| 9 | Lock-hold invariant: `tests/work_bound.rs`; commit pipeline phases; latency run update (RO readers, single-row commit metric, p99.9 per class, exempt work, index lag); figures recorded against the targets | Exit criteria 9, 10 | 5, 6b, 7, 8 | Implemented | 547ebf4 |
-| 10 | Real-disk commit measurement (`commit-disk`, WAL sync timing, validity gate), decision by the rule, RFC question 8 and `p1-plan.md` updated | Exit criterion 11 | 9 | Implemented | fa1c395 |
+| 6b | Engine checkpoint from a maintenance pin (checkpoint mutex, header capture, chunked source), engine built from `Opened::state`, `RefAuthority::apply` debug checks; shadow validator wired into the suites, crash loop, process-kill test, correctness run and bench; byte-equality, interleaving crash and concurrency tests; memory figure | Exit criterion 6 | 1, 3, 6a | Reviewed | 08ce674, see review commit |
+| 7 | Incremental representation prunes: `DeltaStore` change list and `prune_step`, index `dirty_by_ts` and per-row prune with `retained_rows`, `retained_at` removed, `Timed::exempt_work` with units (incl. projection scan merge); proptests; loom index-prune port; read-guard loom model extended to prune steps | Exit criterion 7 | 2, 4 | Reviewed | 7ec5916, see review commit |
+| 8 | One maintenance task per representation: task map, per-representation maintenance mutex, spawn on DDL, drop; manual-executor test | Exit criterion 8 | 3 | Reviewed | 8a8cc73 |
+| 9 | Lock-hold invariant: `tests/work_bound.rs`; commit pipeline phases; latency run update (RO readers, single-row commit metric, p99.9 per class, exempt work, index lag); figures recorded against the targets | Exit criteria 9, 10 | 5, 6b, 7, 8 | Reviewed | 547ebf4, see review commit |
+| 10 | Real-disk commit measurement (`commit-disk`, WAL sync timing, validity gate), decision by the rule, RFC question 8 and `p1-plan.md` updated | Exit criterion 11 | 9 | Reviewed | fa1c395, see review commit |
 
 ## Implementation notes
 
@@ -1145,9 +1146,9 @@ judgment (delegated 2026-11-02):
   16 KiB rows, so the numeric gate passed; fsync share 92 %; about 7 100 commits/s at every
   W; B at 1 000 commits/s with `commit()` p99 5.28 ms. The literal rule would adopt group
   commit, but this device is the overlay/VM/write-cache class the gate exists to exclude
-  (a 113 µs flush on a write-back virtual disk is not evidence of durable media), and B's miss
-  (0.28 ms) comes from stalls (likely the checkpoint's file sync) rather than the per-commit
-  sync cost. The measurement is listed for the user's host in the P1 joint review; RFC
+  (a 113 µs flush on a write-back virtual disk is not evidence of durable media). (The
+  original note added that B's miss came from stalls, "likely the checkpoint's file sync";
+  the code review disproved that: see "Code review of items 6b–10", finding 2.) The measurement is listed for the user's host in the P1 joint review; RFC
   question 8 and `docs/p1-plan.md` record this. This deviates from the gate's numeric test and
   is flagged for the user.
 
@@ -1169,6 +1170,65 @@ judgment (delegated 2026-11-02):
 - `EngineInner::latest_versions` (finding 3) reads from a read-only pin; the trait's
   provided `latest()` is documented as unpinned (quiescent authorities, unit tests only).
 
+**Code review of items 6b–10** (fixes decided by agent judgment (delegated 2026-11-02)):
+
+- Checkpoint pin under GC (finding 1): the checkpoint hooks of the concurrency test, the
+  crash-at-every-operation interleaving and the crash loop run a GC pass after each commit,
+  so only the checkpoint's maintenance pin keeps the versions its chunks read. Recovery alone
+  cannot detect a lost pin (a row missing from the checkpoint is re-put by the replayed
+  update), so the crash loop now compares each checkpoint file byte for byte with the shadow
+  validator's state at the checkpoint's `visible_ts`. Seed 22 replaces 19 in the CI crash
+  loop (the extra GC passes moved the halts; 19 lost the `A + 1` path).
+- Index prune exempt work (finding 3): a new row in the exempt-work table; the hold reports
+  the value bitmaps it intersected (the batch rows stay its work).
+- Chains and keep-sets (finding 5): the reference authority's and the projection delta's
+  version chains are `VecDeque`s, so GC drops a prefix without moving the kept tail (the
+  change stayed inside the two files; the earlier note "`Vec::drain` still moves the kept
+  tail" no longer applies). `Authority::retained_rows` is replaced by
+  `retained_values(horizon, column, rows, max) -> RetainedBatch`: per row the distinct values
+  of the indexed column among its retained versions, its latest value and `settled`, without
+  cloning rows. Work is the versions walked (at least 1 per row); the authority examines a
+  prefix of the batch that stays within `max` (the first row always), and the index prune
+  continues after the prefix. A row whose retained chain is longer than `WORK_BOUND` (a hot
+  row under an old pin) is not walked: the prune leaves its bits and its dirty entry, which
+  keeps the superset invariant; a later pass handles it once GC shortens the chain.
+- Work-bound test (finding 6): `Authority`, `Projection`, `Index` and `Subscription` must
+  reach `max_work >= N`. `Store` reports 0 (store holds are map lookups, no items) and
+  `Registry` 0 in this workload (its work comes from exclusions and revocations, bounded by
+  the registry unit tests with 3 000 pins). **Known gap:** a pump counts a record as one item,
+  so a large record (the work-bound test's 3 089-mutation bulk insert) is applied to a
+  projection or index in one hold counted as 1; splitting records across holds is left to
+  Phase 11, whose representations replace the pump targets.
+- Index differential counters (finding 7): since the per-row prune, a prune batch holds only
+  rows last pumped at or below the horizon, so a bit is "kept for an older retained version"
+  only when the row changed after the horizon and the index has not pumped that change yet:
+  `bits_kept_for_older` and `prune_rounds_kept_for_older` now measure index lag during GC,
+  which explains the lowered minimums. `a_lagging_index_keeps_the_bit_of_the_version_at_the_horizon`
+  (`tests/index.rs`) covers the path deterministically by withholding the pump.
+- Partial revocation (finding 8): with more than `WORK_BOUND` read-only holders at the
+  version horizon `v`, `revoke_horizon_holder` removes them in several registry holds; a
+  young read-only pin registered by `read_at(v)` between two holds stops the loop. The pins
+  revoked before it stay revoked (each was older than the guarantee, so eligible) but free
+  nothing, the rest stay live, and the next call returns `HolderProtected`. Kept: it needs
+  more than N holders at one timestamp and a concurrent `read_at` of exactly that timestamp,
+  and no guarantee is broken; the comment that called the stop harmless is corrected.
+- Shadow validator in the bench (finding 4): `commit-disk` and V2 drain it from their control
+  threads every 100 ms, V1 and V3 after each write phase, as `workload::run` and the latency
+  run already did.
+- Real-disk attribution (finding 2): `commit-disk` gained per-run starvation evidence
+  (per-writer commit counts, calls ≥ 100 ms, longest call, mean commit-mutex wait, longest
+  section hold) and `--checkpoints 0`. A control run without checkpoints shows the same tails,
+  and at W = 16 single calls waited up to 3.4–4.3 s while no section exceeded 33 ms (one 131 ms
+  hold), with per-writer shares from 3 891 to 11 360: writer starvation on the unfair
+  `std::sync::Mutex` commit mutex, not the checkpoint's file sync (the item 10 note above is
+  superseded on this point). The "nothing decided" outcome stands but rests only on the
+  device-validity argument, which overrides the numeric gate; starvation is input to the
+  decision on the user's host (a group-commit queue, or at least a fair commit lock, removes
+  it). Figures in [phase-10-results.md](../experiments/phase-10-results.md).
+- Latency run re-run after the fixes: single-row `commit()` p99 453 µs, p99.9 holds `Store`
+  4 µs, `Authority` 64 µs, `Registry` 4 µs, `Subscription` 2 µs; `Projection` and `Index`
+  in the same buckets as before (expected misses). Every verdict stands.
+
 ## Review log
 
 One row per finding from `/code-review` or human review. Every row needs a resolution before
@@ -1189,7 +1249,32 @@ the work item becomes `Reviewed`.
 | 4 | agent code review | 1 (high) incremental GC hold grows with versions, not the batch: `prune_row` scans the chain backwards and drains an unbounded prefix (`reference.rs:86`, `:101`, `:397-421`); same reverse walk in `scan_chunk`/`key_range_chunk` | b388deb: binary search for the visible version; at most the step's budget of versions removed, counted as work; unfinished row keeps its entry; reads use binary search; hot-row test (`gc_of_a_hot_row_is_bounded_per_hold`) |
 | 5 | agent code review | 2 (low) `revoke_horizon_holder` collects every pin at the horizon under the registry lock and GC revokes one per call: O(K²) (`registry.rs:397-406`) | b388deb: all unprotected holders checked then revoked in one call, ≤ N pins per hold; test with 3 000 pins at one timestamp |
 | 3 | agent code review | 3 (low) `Authority::latest()` via `EngineInner::latest_versions` scans in chunks without a pin (`authority.rs:114`, `lib.rs:1160`) | b388deb: `latest_versions` reads from a read-only pin; trait `latest()` documented as unpinned (quiescent unit tests only) |
+| 6b | agent code review (items 6b–10) | 1 (medium) the checkpoint pin is never tested against concurrent GC (`lib.rs:1303` `capture_header`, `tests/checkpoint.rs:207`, `:496`, `crash.rs:148` `interleaving_hook`) | Review commit: the hooks of `commits_between_checkpoint_chunks`, the crash-at-every-operation interleaving and the crash loop run `gc()` after each commit; `commits_between_checkpoint_chunks` also creates a table in the hook (the header excludes it); the crash loop compares every checkpoint byte for byte with the validator's state at its `visible_ts`; the uncrashed interleaving run must checkpoint successfully. Dropping the pin before the chunk reads fails `commits_between_checkpoint_chunks` and the crash loop (checked by hand) |
+| 10 | agent code review (items 6b–10) | 2 (medium) results attribute the item 10 tail latency to checkpoint file syncs; ~142 commits ≥ 751 ms at W = 16 with flat throughput look like writer starvation on the unfair commit mutex (`phase-10-results.md`) | Review commit: `commit-disk` reports per-writer commit counts, calls ≥ 100 ms, the longest call, mean commit-mutex wait and the longest section hold, and takes `--checkpoints 0`. Re-run with and without checkpoints: same tails without checkpoints (W = 16 p99.9 863 ms, longest call 3.4 s) while no section exceeded 33 ms (one 131 ms), per-writer shares 3 891–11 360 at W = 16: writer starvation on the unfair `std::sync::Mutex`, not the checkpoint. Results doc corrected; the "not decided" outcome now rests only on the device-validity argument, which overrides the numeric gate; starvation recorded as input for the host decision (RFC question 8, `p1-plan.md`) |
+| 7 | agent code review (items 6b–10) | 3 (medium) the index prune hold is O(distinct values) (`index.rs:267` intersects every value bitmap) but reports only the batch (`:506`) | Review commit: `apply_row_prune` records the value bitmaps intersected as exempt work (none when no batch row is eligible); new exempt-table row, removed in Phase 11 (per-row root) |
+| 6b, 10 | agent code review (items 6b–10) | 4 (medium) the shadow validator is never drained during `commit-disk` and V1–V3: unbounded queue pushed inside the commit section (`disk.rs:210`; `experiments.rs:121`, `:243`, `:447`) | Review commit: the control threads of `commit-disk` and V2 drain the validator every 100 ms, V1 and V3 after each write phase. Affected runs: the three item 10 `commit-disk` runs (re-run after the fix: figures within run-to-run spread, the tails unchanged) and V1–V3 (not Phase 10 figures, not re-run); the latency run already drained (re-run anyway for findings 3 and 5: verdicts unchanged) |
+| 4, 7 | agent code review (items 6b–10) | 5 (low) `Vec::drain(..n)` shifts the kept tail (`reference.rs:115`, `delta.rs:202`); `retained_rows` clones every retained version per row but reports 1 item (`reference.rs:533-540`) | Review commit: reference-authority and delta chains are `VecDeque`s (dropping a prefix moves nothing; localized, so no known gap is needed); `retained_rows` replaced by `Authority::retained_values(horizon, column, rows, max)`: distinct values of the indexed column without row clones, work = versions walked, prefix bounded by `max` (first row always), a chain longer than `WORK_BOUND` not walked and left alone; unit test `retained_values_cost_the_versions_walked` |
+| 9 | agent code review (items 6b–10) | 6 (low) `work_bound.rs` asserts non-vacuity only for `Authority`; `Registry`/`Store` report 0; a large record in one pump hold counts 1 item | Review commit: `max_work >= N` asserted for `Authority`, `Projection`, `Index`, `Subscription`; spec notes the 0 for `Store`/`Registry` and the large-record pump as a known gap (implementation notes) |
+| 7 | agent code review (items 6b–10) | 7 (low) coverage minimums lowered in `index_differential.rs` (kept_for_older 18 500 → 150, rounds 11 000 → 140) | Review commit: spec states the counters now measure index lag; deterministic test `a_lagging_index_keeps_the_bit_of_the_version_at_the_horizon` withholds the pump |
+| 5 | agent code review (items 6b–10) | 8 (low) revocation can be partial when holders exceed `WORK_BOUND` and a young read-only pin registers at the horizon mid-way (`registry.rs:444-466`) | Kept (needs more than N holders at one timestamp and a concurrent `read_at` of exactly that timestamp; the revoked pins were eligible); misleading comment fixed; recorded in the implementation notes |
 
 ## Retro
 
-Filled in at phase close.
+- Tests that interleave work with a maintenance operation must also run the operation's
+  adversary (here GC against the checkpoint pin), and must compare the operation's own output,
+  not only the state after recovery: replay healed a checkpoint that had lost rows, so the
+  original interleaving tests passed with the pin dropped. "Delete the protection and watch a
+  test fail" belongs in every work item that adds one.
+- Harness support code is on the measured path: an undrained shadow validator pushed into an
+  unbounded queue inside the commit section during the item 10 measurement. Every bench
+  harness gets the same drain cadence (one helper or one checklist line), and a result is
+  attributed only after a control run that removes the suspected cause.
+- Attributions of tail latency need the run's own evidence (per-writer shares, the longest
+  section hold, a run without the suspected cause) before they go into a results document; a
+  plausible mechanism ("probably the checkpoint's sync") is a hypothesis, labelled as such.
+- Lowered coverage minimums need a sentence on what the counter measures after the change and
+  a deterministic test of the path; otherwise a minimum of 150 can hide a path that no longer
+  runs at all.
+- Work counters must count what the hold walks (versions, values intersected), not what the
+  caller asked for (rows of a batch); a review checklist item for every `work(..)` call:
+  "is this the loop bound of the hold?".

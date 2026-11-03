@@ -29,6 +29,20 @@ pub struct DiskRun {
     pub sync: [Duration; 3],
     /// Mean `sync_data` / mean commit-section hold.
     pub fsync_share: f64,
+    /// Longest `commit()` call.
+    pub commit_max: Duration,
+    /// `commit()` calls that took 100 ms or more.
+    pub slow_commits: usize,
+    /// Commits per writer, fewest and most (unequal shares under a saturated, unfair commit
+    /// mutex show writer starvation; review of items 6b–10, finding 2).
+    pub per_writer: [usize; 2],
+    /// Mean wait for the commit mutex (from asking to holding it).
+    pub commit_wait_mean: Duration,
+    /// Longest commit-section hold during the run (upper bound of its log2 bucket): a
+    /// `commit()` far longer than this waited through many other writers' sections.
+    pub section_max: Duration,
+    /// Checkpoints written during the run.
+    pub checkpoints: usize,
 }
 
 /// The real-disk commit measurement and its outcome.
@@ -75,12 +89,22 @@ fn disk_row(k: i64, v: i64, pad: &Arc<str>) -> nexdb_core::Row {
     ])
 }
 
+/// The environment of one [`disk_run`].
+struct DiskEnv<'a> {
+    engine: &'a Engine,
+    /// Drained every 100 ms by the control thread, so its queue (pushed inside the commit
+    /// section) stays short (review of items 6b–10, finding 4).
+    validator: Mutex<&'a mut ShadowValidator>,
+    /// Whether the control thread writes a checkpoint every 10 s.
+    checkpoints: bool,
+}
+
 /// Single-row updates on `table`'s keys `0..keys`, each writer its own key range (no
-/// conflicts), with GC every 100 ms and a checkpoint every 10 s; paced at `rate` commits/s in
-/// total if given.
+/// conflicts), with GC every 100 ms and a checkpoint every 10 s (if enabled); paced at `rate`
+/// commits/s in total if given.
 #[allow(clippy::cast_precision_loss)]
 fn disk_run(
-    engine: &Engine,
+    env: &DiskEnv<'_>,
     table: nexdb_core::TableId,
     keys: i64,
     writers: usize,
@@ -88,14 +112,17 @@ fn disk_run(
     rate: Option<f64>,
     pad: &Arc<str>,
 ) -> DiskRun {
+    let engine = env.engine;
     let locks0 = engine.lock_stats();
     let sync0 = engine.wal_sync_stats().expect("not poisoned");
     let done = AtomicBool::new(false);
     let samples: Mutex<Vec<Duration>> = Mutex::new(Vec::new());
+    let per_writer: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+    let checkpoints = std::sync::atomic::AtomicUsize::new(0);
     let started = Instant::now();
     std::thread::scope(|scope| {
         for w in 0..writers {
-            let (done, samples) = (&done, &samples);
+            let (done, samples, per_writer) = (&done, &samples, &per_writer);
             scope.spawn(move || {
                 let span = keys / writers as i64;
                 let lo = w as i64 * span;
@@ -128,16 +155,20 @@ fn disk_run(
                     tx.commit().expect("commit");
                     local.push(t.elapsed());
                 }
+                per_writer.lock().expect("per writer").push(local.len());
                 samples.lock().expect("samples").extend(local);
             });
         }
         scope.spawn(|| {
             let mut last_ckpt = Instant::now();
+            let mut validator = env.validator.lock().expect("validator");
             while started.elapsed() < window {
                 std::thread::sleep(Duration::from_millis(100));
+                validator.drain();
                 engine.gc();
-                if last_ckpt.elapsed() >= Duration::from_secs(10) {
+                if env.checkpoints && last_ckpt.elapsed() >= Duration::from_secs(10) {
                     engine.checkpoint().expect("checkpoint");
+                    checkpoints.fetch_add(1, Ordering::Relaxed);
                     last_ckpt = Instant::now();
                 }
             }
@@ -146,12 +177,11 @@ fn disk_run(
     });
     let elapsed = started.elapsed().as_secs_f64();
     let samples = samples.into_inner().expect("samples");
+    let per_writer = per_writer.into_inner().expect("per writer");
     let sync = engine.wal_sync_stats().expect("not poisoned").since(&sync0);
     let lines = lock_lines(&locks0, engine.lock_stats());
-    let section = lines
-        .iter()
-        .find(|l| l.class == "Commit")
-        .map_or([Duration::ZERO; 2], |l| [l.hold_mean, l.hold[1]]);
+    let commit_line = lines.iter().find(|l| l.class == "Commit");
+    let section = commit_line.map_or([Duration::ZERO; 2], |l| [l.hold_mean, l.hold[1]]);
     let fsync_share = sync.mean().as_secs_f64() / section[0].as_secs_f64().max(1e-12);
     DiskRun {
         writers,
@@ -164,6 +194,20 @@ fn disk_run(
         section,
         sync: [sync.quantile(0.5), sync.mean(), sync.quantile(0.99)],
         fsync_share,
+        commit_max: samples.iter().max().copied().unwrap_or_default(),
+        slow_commits: samples
+            .iter()
+            .filter(|d| **d >= Duration::from_millis(100))
+            .count(),
+        per_writer: [
+            per_writer.iter().min().copied().unwrap_or(0),
+            per_writer.iter().max().copied().unwrap_or(0),
+        ],
+        commit_wait_mean: commit_line.map_or(Duration::ZERO, |l| l.wait[0]),
+        section_max: commit_line
+            .and_then(|l| l.histogram.last())
+            .map_or(Duration::ZERO, |(us, _)| Duration::from_micros(*us)),
+        checkpoints: checkpoints.into_inner(),
     }
 }
 
@@ -193,21 +237,27 @@ fn environment(dir: &std::path::Path) -> String {
 /// The real-disk commit measurement (Phase 10 spec, "Group commit decision"): `StdVfs` in
 /// `dir` (a real directory, not tmpfs), a 100 000-row table; the validity gate first, then
 /// A (saturated, W in {1, 2, 4, 8, 16}, `seconds` each) and B (8 writers paced at 1 000
-/// commits/s, `paced_seconds`), and the decision rule.
+/// commits/s, `paced_seconds`), and the decision rule. With `checkpoints` false the control
+/// thread writes no checkpoint during the runs (the attribution run of review finding 2).
 ///
 /// # Panics
 ///
 /// On engine errors.
 #[cfg(unix)]
 #[allow(clippy::too_many_lines)]
-pub fn commit_disk(dir: &std::path::Path, seconds: u64, paced_seconds: u64) -> DiskReport {
+pub fn commit_disk(
+    dir: &std::path::Path,
+    seconds: u64,
+    paced_seconds: u64,
+    checkpoints: bool,
+) -> DiskReport {
     let vfs = Arc::new(nexdb_log::StdVfs::new(dir).expect("directory"));
     let config = nexdb_txn::EngineConfig {
         lock_stats: true,
         ..nexdb_txn::EngineConfig::default()
     };
     let engine = Engine::create(vfs, config).expect("create (the directory must be empty)");
-    let _validator = ShadowValidator::attach(&engine).expect("shadow validator");
+    let mut validator = ShadowValidator::attach(&engine).expect("shadow validator");
     let (items, _) = engine.create_table(disk_table("kv")).expect("table");
     let (padded, _) = engine.create_table(disk_table("padded")).expect("table");
     let small: Arc<str> = Arc::from("");
@@ -226,11 +276,17 @@ pub fn commit_disk(dir: &std::path::Path, seconds: u64, paced_seconds: u64) -> D
     }
     tx.commit().expect("load");
     engine.checkpoint().expect("checkpoint");
+    validator.drain();
+    let env = DiskEnv {
+        engine: &engine,
+        validator: Mutex::new(&mut validator),
+        checkpoints,
+    };
     let window = Duration::from_secs(seconds);
     // Validity gate (review finding 6): W = 1 with small rows, then with 16 KiB rows.
     let gate_window = Duration::from_secs(seconds.min(5));
-    let small_run = disk_run(&engine, items, ROWS, 1, gate_window, None, &small);
-    let big_run = disk_run(&engine, padded, 100, 1, gate_window, None, &big);
+    let small_run = disk_run(&env, items, ROWS, 1, gate_window, None, &small);
+    let big_run = disk_run(&env, padded, 100, 1, gate_window, None, &big);
     let mut report = DiskReport {
         environment: environment(dir),
         gate_sync_p50: [small_run.sync[0], big_run.sync[0]],
@@ -255,12 +311,12 @@ pub fn commit_disk(dir: &std::path::Path, seconds: u64, paced_seconds: u64) -> D
     };
     report.valid = report.gate_reason.is_none();
     for writers in [1, 2, 4, 8, 16] {
-        let run = disk_run(&engine, items, ROWS, writers, window, None, &small);
+        let run = disk_run(&env, items, ROWS, writers, window, None, &small);
         println!("A W={writers}: {run:?}");
         report.saturated.push(run);
     }
     report.paced = disk_run(
-        &engine,
+        &env,
         items,
         ROWS,
         8,

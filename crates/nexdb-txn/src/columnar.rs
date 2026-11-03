@@ -8,17 +8,19 @@
 //! `supports_updates` is false, so updates and deletes fail at operation time and never reach
 //! a commit. Every row has exactly one version, so `prune` reclaims nothing.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use std::ops::Bound;
 
 use nexdb_core::{
-    Column, ColumnVec, Dict, KeyRange, Row, RowChunk, RowId, SnapshotInterval, TableDef, Timestamp,
-    Value,
+    Column, ColumnId, ColumnVec, Dict, KeyRange, Row, RowChunk, RowId, SnapshotInterval, TableDef,
+    Timestamp, Value,
 };
 use nexdb_log::{MutationOp, RowMutation};
 
-use crate::authority::{Authority, assert_outside_commit_section};
+use crate::authority::{
+    Authority, RetainedBatch, RetainedValues, assert_outside_commit_section, retained_cost,
+};
 use crate::locks::{LockClass, LockStats, WORK_BOUND};
 use crate::store::{GcStats, PruneStep};
 use crate::sync::{AtomicU64, Ordering, RwLock};
@@ -279,22 +281,39 @@ impl Authority for AppendOnlyColumnar {
             .live_bytes
     }
 
-    fn retained_rows(
+    fn retained_values(
         &self,
-        _horizon: Timestamp,
+        horizon: Timestamp,
+        column: ColumnId,
         rows: &[RowId],
-    ) -> (Timestamp, Vec<(RowId, Vec<(Timestamp, Option<Row>)>)>) {
+        max: usize,
+    ) -> RetainedBatch {
         assert_outside_commit_section();
         let mut c = self.locks.read(&self.chunks, LockClass::Authority);
-        let retained: Vec<_> = rows
-            .iter()
-            .filter_map(|id| {
-                let slot = *c.slots.get(id)?;
-                Some((*id, vec![(c.commit_ts[slot], Some(c.row(slot)))]))
-            })
-            .collect();
-        c.work(rows.len()); // rows (ADR 0019)
-        (c.applied_through, retained)
+        let mut batch = RetainedBatch {
+            applied_through: c.applied_through,
+            ..RetainedBatch::default()
+        };
+        let mut work = 0;
+        // One version per row (no updates).
+        for id in rows {
+            let Some(cost) = retained_cost(batch.examined, work, 1, max) else {
+                break;
+            };
+            work += cost;
+            batch.examined += 1;
+            if let Some(&slot) = c.slots.get(id) {
+                let value = c.columns[column.index()].get(slot);
+                let retained = RetainedValues {
+                    values: BTreeSet::from([value.clone()]),
+                    latest: Some(value),
+                    settled: c.commit_ts[slot] <= horizon,
+                };
+                batch.rows.push((*id, Some(retained)));
+            }
+        }
+        c.work(work); // rows (ADR 0019)
+        batch
     }
 
     fn restore(&self, id: RowId, commit_ts: Timestamp, row: Row) {

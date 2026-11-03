@@ -468,8 +468,12 @@ with the Phase 7 method and threshold afterwards.
    1 000 commits/s with `commit()` p99 5.28 ms. The numeric validity gate passed, but the
    device is the overlay/VM/write-cache class the gate is meant to exclude, so **nothing is
    decided and group commit stays off**; the measurement is repeated on the user's host in the
-   P1 joint review (the rule would say "adopt" on these figures). The commit pipeline is split
-   into `prepare`, `validate_and_assign`, `write` and `publish` (Phase 10 item 9).
+   P1 joint review (the rule would say "adopt" on these figures; the outcome rests only on
+   the device-validity argument). The same runs show writer starvation on the unfair commit
+   mutex under saturation (single calls up to 4.3 s at 16 writers, with or without
+   checkpoints), which an ordered group-commit queue removes: input to the host decision.
+   The commit pipeline is split into `prepare`, `validate_and_assign`, `write` and `publish`
+   (Phase 10 item 9).
 9. ~~**Schema evolution scope.**~~ **Decided 2026-11-02: add, rename and drop column, all
    metadata-only; type changes later.** `ColumnId` becomes a stable identifier instead of a
    position before anything is persisted (section 8.8).

@@ -65,6 +65,31 @@ refusal counts are not a regression: readers at `visible_ts` are refused while t
 representation is a few commits behind and retry immediately (Phase 7 results showed the same
 pattern).
 
+### Re-run after the code review of items 6b–10
+
+The same command on the review fixes (index prune hold records the value bitmaps intersected
+as exempt work; keep-sets without row clones, costing the versions walked; `VecDeque`
+chains). The latency run already drained its shadow validator every 100 ms, so finding 4 did
+not affect it; the re-run checks the prune changes. Figures are within run-to-run noise of the
+run above, and every verdict stands:
+
+| Figure | Before the review | After |
+| --- | --- | --- |
+| Single-row `commit()` p50 / p99 / p99.9 | 7.3 µs / 515 µs / 679 µs | 8.2 µs / 453 µs / 663 µs (59 858 commits) |
+| p99.9 hold `Store` / `Authority` / `Registry` / `Subscription` | 8 / 128 / 4 / 2 µs | 4 / 64 / 4 / 2 µs |
+| p99.9 hold `Projection` / `Index` | 11.8 ms / 2.0 ms | 16.4 ms / 2.0 ms (expected misses) |
+| Max work `Authority` / `Projection` / `Index` / `Subscription` | 1 024 / 259 / 406 / 366 | 1 024 / 265 / 374 / 380 |
+| Max exempt work `Projection` / `Index` | 1 014 624 / 16 395 | 1 014 611 / 16 974 |
+| Index copy-on-write clones (bitmaps / dirty set) | 3 112 / 3 139 | 2 988 / 3 035 |
+| Commits/s; checkpoint p50 | 997; 109 ms | 997; 103 ms |
+| Index lag p99 with / without compaction (commits) | 2 / 2 | 2 / 2 |
+
+`Projection` p99.9 is the same `[8, 16)` ms bucket as before (16.4 ms is its upper bound:
+5 065 holds there, 1 415 in `[4, 8)` ms, one above 16 ms, 6 481 column aggregate scans); the
+exempt scan merge is unchanged. `Index` maximum exempt work now also counts the value bitmaps
+a prune batch intersects (+579 over the earlier maximum), small next to the copy-on-write
+clones.
+
 ## Lock-statistics overhead (Phase 8 open item)
 
 `nexdb-experiment latency --commit-rate 1000000 --seconds 10` (saturated), 1 M rows, ten
@@ -124,22 +149,86 @@ B (8 writers paced at 1 000 commits/s in total, 60 s): achieved 999.9 commits/s;
 p50 404 µs, **p99 5.28 ms**, p99.9 14.1 ms; section mean 389 µs; `sync_data` p50 303 µs, mean
 359 µs, p99 1.6 ms; fsync share 92 %.
 
-Reading: the commit section is almost entirely the WAL `fsync` (92 %), so throughput does not
-grow with writers (about 7 100 commits/s at every W, 3.5× the 2 000 commits/s headroom
-threshold). The tails grow with W (p99.9 42 ms at W = 2 to 751 ms at W = 16): one device stall
-(most likely the checkpoint's own file sync every 10 s competing with WAL syncs on the same
-device) delays every waiting writer. B misses the 5 ms p99 by 0.28 ms; paced syncs are slower
-than saturated ones (303 µs vs 117 µs p50: an idle virtual device), and the p99 is set by the
-same stalls.
+The runs above (the item 10 commit) never drained the shadow validator: its subscription queue,
+pushed inside the commit section, grew for the whole measurement (code review of items 6b–10,
+finding 4; V1–V3 had the same defect but are not Phase 10 figures and were not re-run; the
+latency run and the workload-based runs always drained). The fixed harness drains it every
+100 ms and also reports, per run, the longest
+`commit()` call, the calls of 100 ms or more, the fewest and most commits of one writer, the
+mean wait for the commit mutex and the longest section hold (upper bound of its log2 bucket);
+`--checkpoints 0` turns the checkpoints off. Two runs on the same VM after the fix
+(2026-11-03, gate again 117 / 152 µs, passed):
+
+A with checkpoints (as specified):
+
+| W | Commits/s | `commit()` p50 / p99 / p99.9 / max | Calls ≥ 100 ms | Commits per writer (min–max) | Mean commit-mutex wait | Longest section hold | fsync share |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | 7 014 | 124 µs / 285 µs / 603 µs / 22.8 ms | 0 | 140 942 | 5 ns | < 32.8 ms | 94 % |
+| 2 | 6 691 | 132 µs / 317 µs / 45.7 ms / 323 ms | 16 | 66 344–67 559 | 150 µs | < 32.8 ms | 92 % |
+| 4 | 6 476 | 135 µs / 315 µs / 150 ms / 1.06 s | 208 | 28 216–37 226 | 465 µs | < 16.4 ms | 92 % |
+| 8 | 5 998 | 141 µs / 355 µs / 373 ms / 1.48 s | 410 | 12 130–17 794 | 1.17 ms | < 16.4 ms | 92 % |
+| 16 | 6 105 | 139 µs / 349 µs / 775 ms / 4.31 s | 510 | 3 891–11 360 | 2.46 ms | < 16.4 ms | 92 % |
+
+A without checkpoints (`--checkpoints 0`, the control run):
+
+| W | Commits/s | `commit()` p50 / p99 / p99.9 / max | Calls ≥ 100 ms | Commits per writer (min–max) | Mean commit-mutex wait | Longest section hold |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | 5 709 | 140 µs / 365 µs / 726 µs / 14.0 ms | 0 | 114 767 | 0 | < 16.4 ms |
+| 2 | 6 797 | 131 µs / 319 µs / 46.7 ms / 290 ms | 24 | 65 254–70 936 | 147 µs | < 16.4 ms |
+| 4 | 6 650 | 134 µs / 287 µs / 144 ms / 800 ms | 199 | 31 883–35 179 | 451 µs | < 16.4 ms |
+| 8 | 6 150 | 139 µs / 343 µs / 372 ms / 1.85 s | 363 | 12 262–21 906 | 1.14 ms | < 131 ms |
+| 16 | 6 075 | 141 µs / 330 µs / 863 ms / 3.42 s | 442 | 4 690–11 683 | 2.47 ms | < 16.4 ms |
+
+B (8 writers paced at 1 000 commits/s): with checkpoints `commit()` p50 415 µs, p99 5.80 ms,
+p99.9 14.5 ms, max 27.9 ms, per writer 7 505–7 506; without checkpoints p99 5.75 ms, p99.9
+15.6 ms, max 59.9 ms, per writer 7 511–7 512. `sync_data` p50 336 µs, p99 1.4–1.5 ms in both.
+
+Reading:
+
+- The commit section is almost entirely the WAL `fsync` (92 %), so throughput does not grow
+  with writers (6 000–7 600 commits/s at every W across all runs, at least 3× the 2 000
+  commits/s headroom threshold).
+- **The validator backlog was not the cause** of the item 10 tails: after the fix the
+  saturated figures are within the run-to-run spread (6 000–7 000 commits/s here against
+  7 100 before; the W = 16 p99.9 775 ms against 751 ms; B's p99 5.80 ms against 5.28 ms).
+  The item 10 figures stay valid as recorded; the runs after the fix are the ones to compare
+  with the host.
+- **The checkpoint was not the cause either** (correcting the item 10 attribution): without
+  any checkpoint the tails are the same (W = 16 p99.9 863 ms, longest call 3.4 s, 442 calls
+  of 100 ms or more).
+- **Writer starvation on the commit mutex is.** The section stays short (p99 ≤ 512 µs, the
+  longest hold below 33 ms in every run but one, 131 ms once), yet single `commit()` calls
+  wait up to 4.3 s, the number of slow calls grows with W at flat throughput, and the shares become
+  unequal: at W = 16 one writer committed 3 891 times and another 11 360 (2.9×; 2.5× without
+  checkpoints), where each writer runs the same loop. A call that waits seconds while no
+  section lasts more than 16 ms waited through hundreds of other writers' sections: the
+  commit mutex is a `std::sync::Mutex`, which is not fair (a writer that releases it and
+  comes back within a few microseconds usually takes it again before a parked waiter is
+  scheduled). With W = 1 there is nobody to starve and the longest call is 14–23 ms. B is
+  paced (one commit per writer every 8 ms) and its shares are equal; its p99 is set by the
+  slow paced syncs (p50 336 µs, p99 1.4 ms on an idle virtual device) queueing behind each
+  other, not by starvation.
+- A group-commit queue serves waiting writers in arrival order and removes this starvation
+  (as would a fair lock); it would not change B's per-sync latency on this device, except by
+  batching syncs that queue.
 
 **Outcome (decided by agent judgment, delegated 2026-11-02): nothing is decided; group commit
-stays off.** Applied literally, the rule would say *adopt* (fsync share 92 % ≥ 50 % and B's
-p99 5.28 ms > 5 ms). But the device is exactly the class the gate exists to exclude (overlay
-file system, VM, write-back cache, named in the spec's gate): a 113 µs flush on a write-back
-virtual disk is not evidence that `fsync` reaches stable media, the numeric gate only failed to
-detect it, and the miss is marginal and caused by stalls rather than by the per-commit fsync
-cost that group commit amortizes. The measurement is listed for the user's host in the P1
-joint review (`nexdb-experiment commit-disk --dir <empty directory on a local SSD>`); it does
-not block Phase 11. If the host run confirms the rule's outcome, group commit gets its ADR,
-spec amendment and work item before Phase 11's commit-path work (the pipeline phases of item
-9 make it a change of `write` only).
+stays off.** Applied literally, the rule says *adopt* (fsync share 92 % ≥ 50 % and B's p99
+above 5 ms, in every run). The outcome rests **only on the device-validity argument**, which
+overrides the numeric gate: the device is the class the gate exists to exclude (overlay file
+system, VM, write-back cache, named in the spec's gate), and a 117 µs flush on a write-back
+virtual disk is not evidence that `fsync` reaches stable media; the numeric gate only failed
+to detect it. The earlier supporting argument that B's miss "comes from stalls rather than the
+per-commit fsync cost" is withdrawn: the stalls are starvation, which a group-commit queue
+removes. The measurement is listed for the user's host in the P1 joint review
+(`nexdb-experiment commit-disk --dir <empty directory on a local SSD>`, which now prints the
+per-writer shares and slow calls; `--checkpoints 0` for the control run); the starvation result
+is input to that decision: if the host shows the same unequal shares and multi-second calls
+under saturation, that is a reason for an ordered commit queue (group commit or at least a fair
+commit lock) independent of the fsync figures. It does not block Phase 11. If the host run
+confirms the rule's outcome, group commit gets its ADR, spec amendment and work item before
+Phase 11's commit-path work (the pipeline phases of item 9 make it a change of `write` only).
+
+## 10-minute correctness run
+
+- 10-minute correctness run: <to be filled by coordinator>

@@ -6,8 +6,10 @@ use nexdb_bench::crash::crash_loop;
 fn crash_loop_recovers_every_time() {
     // Seed 19 with 8 iterations covers both outcomes (observed 2026-11-02 with WAL format 2:
     // 6 recoveries at `A`, 2 at `A + 1`, 24 checkpoints before halts). Phase 9 changed the
-    // operation counts the halts land on, so seed 11 no longer reaches `A + 1`.
-    let stats = crash_loop(5_000, 8, 19);
+    // operation counts the halts land on, so seed 11 no longer reaches `A + 1`. The Phase 10
+    // review (a GC pass after each interleaved checkpoint commit) moved them again: seed 22
+    // gives 6 at `A`, 2 at `A + 1`, 10 checkpoints (observed 2026-11-03; seed 19 lost `A + 1`).
+    let stats = crash_loop(5_000, 8, 22);
     eprintln!("{stats:#?}");
     assert_eq!(stats.iterations, 8);
     assert!(stats.commits >= 50, "{stats:?}");

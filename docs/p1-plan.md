@@ -94,6 +94,10 @@ first depends on, and closes with a retro. Sizes are rough, for ordering only.
   decision-grade. Group commit stays off; `nexdb-experiment commit-disk --dir <local SSD>` is
   run on the user's host in the P1 joint review, and an "adopt" there adds the ADR, spec
   amendment and work item before Phase 11's commit-path work. It does not block Phase 11.
+  The same runs show writer starvation on the unfair commit mutex under saturation (W = 16:
+  single `commit()` calls up to 4.3 s while no section exceeded 33 ms, per-writer shares
+  3 891–11 360; unchanged without checkpoints), which an ordered group-commit queue removes:
+  input to the decision on the host.
 
 ### Phase 11 — synchronous maintenance
 
