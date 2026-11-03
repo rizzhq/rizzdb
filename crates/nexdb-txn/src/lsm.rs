@@ -2037,6 +2037,7 @@ impl Authority for LsmAuthority {
 
     fn scan_chunk(&self, ts: Timestamp, after: Option<RowId>, max: usize) -> Result<RowChunk> {
         assert_outside_commit_section();
+        crate::authority::check_chunk_max(max)?;
         self.check_covered(ts);
         let root = self.load();
         let from = after.map(|id| row_key(id.sequence));
