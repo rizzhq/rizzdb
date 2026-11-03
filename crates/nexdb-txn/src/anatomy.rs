@@ -59,7 +59,8 @@ pub enum CommitPhase {
     /// The commit-stream push.
     Subscription,
     /// Publishing `visible_ts`, and everything up to the release of the mutex not marked
-    /// otherwise.
+    /// otherwise, once the WAL write was marked (a commit that fails before it leaves its rest
+    /// unmarked).
     Publication,
 }
 
@@ -131,7 +132,10 @@ pub(crate) struct AnatomyStats {
 }
 
 impl AnatomyStats {
-    fn record(&self, a: &SectionAnatomy) {
+    /// Records a finished hold; called after the commit mutex was released (code review of
+    /// Phase 13b items 2a, 2b and 8, L1: the atomics and the window mutex are not part of the
+    /// hold).
+    pub(crate) fn record(&self, a: &SectionAnatomy) {
         self.holds.fetch_add(1, Relaxed);
         for (max, d) in self.phase_max_ns.iter().zip(a.phases) {
             max.fetch_max(nanos(d), Relaxed);
@@ -178,6 +182,9 @@ pub(crate) struct Recorder {
     started: Instant,
     last: Instant,
     anatomy: SectionAnatomy,
+    /// The WAL write was marked: only then is the rest of a commit's hold its publication
+    /// (a commit that failed before it leaves the rest unmarked; L2).
+    wal_marked: bool,
 }
 
 impl Recorder {
@@ -189,6 +196,7 @@ impl Recorder {
             started: now,
             last: now,
             anatomy: SectionAnatomy::default(),
+            wal_marked: false,
         }
     }
 
@@ -215,18 +223,20 @@ impl Recorder {
         self.anatomy.phases[CommitPhase::WalAppend as usize] += write - sync;
         self.anatomy.rollover |= last.rollover;
         self.last = now;
+        self.wal_marked = true;
     }
 
     /// Ends the hold just before the release: the rest goes to [`CommitPhase::Publication`]
-    /// for a commit, and the hold is recorded.
+    /// for a commit whose WAL write was marked (else it stays unmarked). The caller records
+    /// the result ([`AnatomyStats::record`]) after the release.
     #[allow(clippy::disallowed_methods)] // measurement only
-    pub(crate) fn finish(mut self, stats: &AnatomyStats) {
+    pub(crate) fn finish(mut self) -> SectionAnatomy {
         let now = Instant::now();
-        if self.anatomy.kind == SectionKind::Commit {
+        if self.anatomy.kind == SectionKind::Commit && self.wal_marked {
             self.anatomy.phases[CommitPhase::Publication as usize] += now - self.last;
         }
         self.anatomy.total = now - self.started;
-        stats.record(&self.anatomy);
+        self.anatomy
     }
 }
 
@@ -283,7 +293,7 @@ mod tests {
             sync: Duration::from_millis(1),
             rollover: true,
         });
-        r.finish(&s);
+        s.record(&r.finish());
         let a = s.take_window().longest.unwrap();
         assert!(a.rollover);
         assert_eq!(

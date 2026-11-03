@@ -870,10 +870,15 @@ impl<'e> Txn<'e> {
             decided,
         ) {
             Ok(record) => record,
-            Err(e) => return (Err(e), Some(decided)),
+            Err(e) => {
+                // A failed validation is validate time, not publication (L2).
+                section.mark(crate::anatomy::CommitPhase::Validate);
+                return (Err(e), Some(decided));
+            }
         };
         section.mark(crate::anatomy::CommitPhase::Validate);
         if let Err(e) = Self::write(engine, &mut section, &record) {
+            // The failed write's time stays unmarked (no WAL mark, so no publication).
             return (Err(e), Some(decided));
         }
         section.mark_wal();
