@@ -1059,19 +1059,17 @@ impl ComponentEdit {
                     .chain(e.keys.runs())
                     .map(|r| r.file.id)
                     .collect();
-                let rows: Vec<RunRef> = rows
-                    .iter()
-                    .filter(|r| !named.contains(&r.file.id))
-                    .cloned()
-                    .collect();
-                let keys: Vec<RunRef> = keys
-                    .iter()
-                    .filter(|r| !named.contains(&r.file.id))
-                    .cloned()
-                    .collect();
+                let old = e.replay_from;
+                // Below `replay_from` (a flush install moved the entry past `ts` between the
+                // checkpoint's write and its install), every run of the edit is already
+                // covered by the entry: named there, or compacted into other runs since
+                // (review of 13b item 5: a compaction after that flush removed it).
+                let covered =
+                    |r: &&RunRef| named.contains(&r.file.id) || (*ts < old && r.max_ts <= old);
+                let rows: Vec<RunRef> = rows.iter().filter(|r| !covered(r)).cloned().collect();
+                let keys: Vec<RunRef> = keys.iter().filter(|r| !covered(r)).cloned().collect();
                 // The runs hold exactly the records in `(old replay_from, ts]` (review of item
                 // 1): anything else would be replayed twice or lost.
-                let old = e.replay_from;
                 if *ts < old && !(rows.is_empty() && keys.is_empty()) {
                     return Err(format!(
                         "AddL0Runs of table {table} at {ts} below its replay_from {old}"
@@ -1127,8 +1125,46 @@ impl ComponentEdit {
             }
         };
         check_component(&next)?;
+        if let TableComponent::Lsm(e) = &next {
+            check_lsm_shape(e)?;
+        }
         Ok(next)
     }
+}
+
+/// The shape rules `nexdb_lsm::Levels` enforces when a version is built (Phase 13b item 4,
+/// note 2), checked before an edit is installed (review of 13b item 5): an install the
+/// in-memory build or a later recovery would reject is refused instead. Level 0 is strictly
+/// ordered by timestamps (each run's `min_ts` above the next, older, run's `max_ts`); levels
+/// ≥ 1 do not overlap (checked by [`check_tree`]); no run is named twice.
+fn check_lsm_shape(e: &LsmEntry) -> std::result::Result<(), String> {
+    let mut seen = std::collections::HashSet::new();
+    for (name, tree) in [("rows", &e.rows), ("keys", &e.keys)] {
+        if let Some(l0) = tree.levels.first() {
+            for pair in l0.windows(2) {
+                if pair[0].min_ts <= pair[1].max_ts {
+                    return Err(format!(
+                        "LSM table {} {name} tree: level 0 run {} (min_ts {}) not above run {} \
+                         (max_ts {})",
+                        e.table,
+                        pair[0].file.id.0,
+                        pair[0].min_ts,
+                        pair[1].file.id.0,
+                        pair[1].max_ts
+                    ));
+                }
+            }
+        }
+        for run in tree.runs() {
+            if !seen.insert(run.file.id) {
+                return Err(format!(
+                    "LSM table {}: run {} named twice",
+                    e.table, run.file.id.0
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -648,6 +648,47 @@ fn the_retained_log_coarsens_with_a_cap_of_8() {
     );
 }
 
+/// Review of 13b item 5: under a stuck horizon (a pin at 0) with more updating commits per GC
+/// pass than one prune step handles, `prune` reports more work until the coarsening ends, so
+/// a pass (prune until `!more`) leaves at most `cap` entries; the sweep removes the smallest
+/// deltas anywhere in the log, the newest entry stays exact and every other horizon is an
+/// undercount.
+#[test]
+fn the_retained_log_stays_bounded_under_a_stuck_horizon() {
+    let f = Fixture::new(roomy());
+    let lsm = f.lsm.with_retained_cap(8);
+    let reference = RefAuthority::new(def(), ts(0), 0, f.locks.clone());
+    let s = reference.allocate_sequence();
+    lsm.allocate_sequence();
+    commit(&[&lsm, &reference], &reference, ts(1), &[put(s, row(1, 1))]);
+    let mut t = 1;
+    for _pass in 0..10 {
+        for _ in 0..13 {
+            t += 1;
+            commit(&[&lsm, &reference], &reference, ts(t), &[put(s, row(1, t))]);
+        }
+        let mut steps = 0;
+        while lsm.prune(ts(0), 2).more {
+            steps += 1;
+            assert!(steps < 1_000, "a pass ends");
+        }
+        assert!(lsm.retained_len() <= 8, "{}", lsm.retained_len());
+        let exact = reference.retained_bytes(ts(0), ts(t));
+        assert_eq!(
+            lsm.retained_bytes(ts(0), ts(t)),
+            exact,
+            "the newest stays exact"
+        );
+        for x in 1..t {
+            let (a, e) = (
+                lsm.retained_bytes(ts(0), ts(x)),
+                reference.retained_bytes(ts(0), ts(x)),
+            );
+            assert!(a <= e, "an undercount at {x}");
+        }
+    }
+}
+
 /// Spec "Durability methods" (review of 13b item 1, finding 1): `dirty = needs_write ||
 /// frozen || uninstalled`: an empty entry-less table is dirty and gets an empty creating
 /// `Replace`; a table with an entry and nothing pending is clean; frozen memtables and

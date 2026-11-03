@@ -159,8 +159,8 @@ fn assert_only_referenced_runs(vfs: &SimVfs, e: &EngineInner) {
 /// (frozen at f2 > C) is flushed in memory as R2; the creating `Replace` at C cannot name R2.
 /// A later checkpoint at C2 with T otherwise clean must name R2 (`AddL0Runs { [R2], C2 }`);
 /// its cleanup truncates the WAL below C2; after a crash the reopen reads R2's rows from the
-/// manifest. (Hand-checked once: with uninstalled runs not making the ticket dirty, the rows
-/// committed at f2 are lost at the reopen.)
+/// manifest. The reopen is asserted first (review of 13b item 5; hand-checked: with
+/// uninstalled runs not making the ticket dirty, the rows committed at f2 are lost there).
 #[test]
 fn the_lost_run_scenario_end_to_end() {
     let vfs = SimVfs::new(2);
@@ -195,64 +195,105 @@ fn the_lost_run_scenario_end_to_end() {
     assert_eq!((status.frozen, status.active_since), (0, None));
     e.checkpoint().unwrap();
     let entry = lsm_entry(&e, t);
-    assert_eq!(entry.rows.levels[0].len(), 2, "C2 names R2");
-    assert_eq!(e.lsm_status(t).unwrap().uninstalled, 0);
-    // The WAL holding R2's commit is gone.
+    let uninstalled = e.lsm_status(t).unwrap().uninstalled;
+    // The WAL holding R2's commit is gone (checked whatever C2 named: the reopen below is
+    // the end-to-end assertion, review of 13b item 5).
     let segments = nexdb_log::wal::list_segments(&vfs).unwrap();
-    assert!(
-        segments[0].0 > entry.rows.levels[0][0].max_ts,
-        "{segments:?}"
-    );
-    assert_only_referenced_runs(&vfs, &e);
     drop(e);
     let crashed = vfs.crash(0);
     let e = Engine::open(shared(&crashed), config(RowStorage::Lsm, 1 << 20)).unwrap();
     let mut expected: Vec<i64> = (0..5).collect();
     expected.extend(100..110);
-    assert_eq!(keys_of(&e, t), expected);
+    assert_eq!(keys_of(&e, t), expected, "R2's rows survive the reopen");
+    assert_eq!(entry.rows.levels[0].len(), 2, "C2 names R2");
+    assert_eq!(uninstalled, 0);
+    assert!(
+        segments[0].0 > entry.rows.levels[0][0].max_ts,
+        "the WAL below C2 is gone: {segments:?}"
+    );
+    assert_only_referenced_runs(&crashed, &e);
 }
 
 /// The `installed` race (review of 13b item 1, finding 2): while the creating checkpoint's
 /// `installed` sits between its `Version` build and its swap (deterministic hook, manifest
-/// mutex held), another thread flushes the same table's newer frozen memtable; the flush waits
-/// for the manifest mutex, so the final root holds its runs, they are named by the manifest
-/// (a durable install after the entry exists) or uninstalled, and the rows survive a reopen.
+/// mutex held), another thread's flush of the same table's newer frozen memtable, whose job
+/// already finished (runs written, parked by the flush hook before its install), is released:
+/// it must wait for the manifest mutex at its install, so the final root holds its runs, they
+/// are named by the manifest (a durable install after the entry exists) and the rows survive
+/// a reopen. A full-state table written after the LSM table gives the checkpoint hook a point
+/// between the LSM table's write and the install. (Hand-checked, review of 13b item 5: with
+/// the step-0 decision and in-memory install taken without the manifest mutex the flush
+/// finishes inside the hook and the test fails.)
 #[test]
 fn a_flush_waits_for_installed_and_its_run_is_never_lost() {
+    type Parked = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
     let vfs = SimVfs::new(3);
-    let e = Arc::new(Engine::create(shared(&vfs), config(RowStorage::Lsm, 1 << 20)).unwrap());
+    let mut cfg = config(RowStorage::Lsm, 1 << 20);
+    cfg.columnar_tables = vec!["c".to_owned()];
+    let e = Arc::new(Engine::create(shared(&vfs), cfg.clone()).unwrap());
     let (t, _) = e.create_table(table("t")).unwrap();
+    let (c, _) = e.create_table(table("c")).unwrap();
     insert(&e, t, 0..5);
-    // Between the capture and the write: a memtable frozen at f2 > C, left frozen.
-    let once = Arc::new(AtomicBool::new(false));
-    let o = once.clone();
-    e.set_checkpoint_hook(Some(Arc::new(move |inner: &EngineInner| {
-        if !o.swap(true, Ordering::SeqCst) {
-            insert(inner, t, 100..105);
-            assert!(inner.lsm_freeze(t).unwrap());
-        }
-    })));
+    insert(&e, c, 0..3);
+    // The flush hook parks a flush once armed: it reports, then waits for the release.
+    let parked: Arc<std::sync::Mutex<Option<Parked>>> = Arc::default();
+    let p = parked.clone();
+    e.set_lsm_flush_hook(
+        t,
+        Some(Arc::new(move || {
+            let armed = p.lock().unwrap().take();
+            if let Some((report, release)) = armed {
+                report.send(()).unwrap();
+                release.recv().unwrap();
+            }
+        })),
+    )
+    .unwrap();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let release_tx: Arc<std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>> = Arc::default();
     let finished = Arc::new(AtomicBool::new(false));
     let handle = Arc::new(std::sync::Mutex::new(None));
-    let (engine, done, h) = (Arc::downgrade(&e), finished.clone(), handle.clone());
+    let (engine, n, rel, done, h) = (
+        Arc::downgrade(&e),
+        calls.clone(),
+        release_tx.clone(),
+        finished.clone(),
+        handle.clone(),
+    );
+    e.set_checkpoint_hook(Some(Arc::new(move |inner: &EngineInner| {
+        match n.fetch_add(1, Ordering::SeqCst) {
+            // Before t's write (and its flush mutex): a memtable frozen at f2 > C.
+            0 => {
+                insert(inner, t, 100..105);
+                assert!(inner.lsm_freeze(t).unwrap());
+            }
+            // After t's write, before the install: a flush of f2 runs to its install.
+            1 => {
+                let (report_tx, report_rx) = std::sync::mpsc::channel();
+                let (go_tx, go_rx) = std::sync::mpsc::channel();
+                *parked.lock().unwrap() = Some((report_tx, go_rx));
+                *rel.lock().unwrap() = Some(go_tx);
+                let engine = engine.upgrade().unwrap();
+                let thread_done = done.clone();
+                *h.lock().unwrap() = Some(std::thread::spawn(move || {
+                    let flushed = engine.lsm_flush(t);
+                    thread_done.store(true, Ordering::SeqCst);
+                    flushed
+                }));
+                report_rx.recv().unwrap();
+            }
+            _ => {}
+        }
+    })));
     let hooked = Arc::new(AtomicBool::new(false));
-    let hk = hooked.clone();
+    let (hk, rel, done) = (hooked.clone(), release_tx.clone(), finished.clone());
     e.set_lsm_install_hook(
         t,
         Some(Arc::new(move || {
             if hk.swap(true, Ordering::SeqCst) {
                 return;
             }
-            let engine = engine.upgrade().unwrap();
-            let thread_done = done.clone();
-            let (tx, rx) = std::sync::mpsc::channel();
-            *h.lock().unwrap() = Some(std::thread::spawn(move || {
-                tx.send(()).unwrap();
-                let flushed = engine.lsm_flush(t);
-                thread_done.store(true, Ordering::SeqCst);
-                flushed
-            }));
-            rx.recv().unwrap();
+            rel.lock().unwrap().take().unwrap().send(()).unwrap();
             std::thread::sleep(std::time::Duration::from_millis(100));
             assert!(
                 !done.load(Ordering::SeqCst),
@@ -263,24 +304,180 @@ fn a_flush_waits_for_installed_and_its_run_is_never_lost() {
     .unwrap();
     e.checkpoint().unwrap();
     assert!(hooked.load(Ordering::SeqCst));
+    assert!(calls.load(Ordering::SeqCst) >= 2);
     let thread = handle.lock().unwrap().take().unwrap();
     assert!(thread.join().unwrap().unwrap(), "the flush ran");
     e.set_lsm_install_hook(t, None).unwrap();
+    e.set_lsm_flush_hook(t, None).unwrap();
     e.set_checkpoint_hook(None);
     let status = e.lsm_status(t).unwrap();
     assert_eq!(status.frozen, 0);
     assert_eq!(status.row_runs[0], 2, "the final root holds both runs");
     let entry = lsm_entry(&e, t);
-    let named = entry.rows.levels[0].len() + status.uninstalled;
-    assert_eq!(named, 2, "R2 is named by the manifest or uninstalled");
+    assert_eq!(
+        (entry.rows.levels[0].len(), status.uninstalled),
+        (2, 0),
+        "R2 is named by its durable install"
+    );
     let mut expected: Vec<i64> = (0..5).collect();
     expected.extend(100..105);
     assert_eq!(keys_of(&e, t), expected);
-    e.checkpoint().unwrap();
     let e = Arc::into_inner(e).unwrap();
     drop(e);
-    let e = Engine::open(shared(&vfs), config(RowStorage::Lsm, 1 << 20)).unwrap();
+    let e = Engine::open(shared(&vfs.crash(5)), cfg).unwrap();
     assert_eq!(keys_of(&e, t), expected);
+}
+
+/// Rows of `t` by key with their `RowId`s.
+fn ids_of(e: &EngineInner, t: TableId) -> std::collections::BTreeMap<i64, RowId> {
+    let tx = e.begin_read_only();
+    tx.scan(t)
+        .unwrap()
+        .into_iter()
+        .map(|(id, r)| match r.values()[0] {
+            Value::Int64(k) => (k, id),
+            _ => panic!("int keys"),
+        })
+        .collect()
+}
+
+/// An entry-less table's creating checkpoint, with a run R2 flushed in memory between its
+/// capture and its install (so the table has an entry and `uninstalled = [R2]`).
+fn table_with_an_uninstalled_run(e: &EngineInner, t: TableId) {
+    insert(e, t, 0..5);
+    let fired = Arc::new(AtomicBool::new(false));
+    let f = fired.clone();
+    e.set_checkpoint_hook(Some(Arc::new(move |inner: &EngineInner| {
+        if !f.swap(true, Ordering::SeqCst) {
+            insert(inner, t, 100..110);
+            assert!(inner.lsm_freeze(t).unwrap());
+            assert!(inner.lsm_flush(t).unwrap());
+            assert!(inner.lsm_flush(t).unwrap());
+        }
+    })));
+    e.checkpoint().unwrap();
+    e.set_checkpoint_hook(None);
+    let status = e.lsm_status(t).unwrap();
+    assert!(status.has_entry);
+    assert_eq!(status.uninstalled, 1);
+}
+
+/// Review of 13b item 5: a checkpoint returns `AddL0Runs { [R2], ts: C2 }` for a table whose
+/// only pending state is the uninstalled R2; between that write and the install, a step-4
+/// flush names R2 (raising `replay_from` above C2) and a compaction merges R2 away. The
+/// install drops R2 as covered (it is at or below `replay_from`) instead of failing the
+/// checkpoint or re-adding a compacted run; the rows survive a reopen.
+#[test]
+fn a_checkpoint_after_a_flush_and_a_compaction_of_its_runs_installs() {
+    let vfs = SimVfs::new(6);
+    let mut cfg = config(RowStorage::Lsm, 1 << 20);
+    cfg.columnar_tables = vec!["c".to_owned()];
+    let e = Engine::create(shared(&vfs), cfg.clone()).unwrap();
+    let (t, _) = e.create_table(table("t")).unwrap();
+    let (c, _) = e.create_table(table("c")).unwrap();
+    table_with_an_uninstalled_run(&e, t);
+    insert(&e, c, 0..3);
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let n = calls.clone();
+    e.set_checkpoint_hook(Some(Arc::new(move |inner: &EngineInner| {
+        if n.fetch_add(1, Ordering::SeqCst) != 1 {
+            return;
+        }
+        // After t's write (AddL0Runs naming R2), before the install.
+        let ids = ids_of(inner, t);
+        let mut tx = inner.begin();
+        for k in 100..104 {
+            tx.update(
+                t,
+                ids[&k],
+                Row::new(vec![Value::Int64(k), Value::text("updated")]),
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        assert!(inner.lsm_freeze(t).unwrap());
+        assert!(inner.lsm_flush(t).unwrap(), "a step-4 flush names R2");
+        assert_eq!(inner.lsm_status(t).unwrap().uninstalled, 0);
+        assert!(
+            inner.lsm_compact(t).unwrap(),
+            "a merge of level 0 removes R2"
+        );
+    })));
+    e.checkpoint().unwrap();
+    assert!(calls.load(Ordering::SeqCst) >= 2);
+    e.set_checkpoint_hook(None);
+    let entry = lsm_entry(&e, t);
+    assert!(entry.rows.levels[0].is_empty(), "{entry:?}");
+    let expected = |e: &EngineInner| {
+        let tx = e.begin_read_only();
+        tx.scan(t).unwrap()
+    };
+    let before = expected(&e);
+    assert_eq!(before.len(), 15);
+    drop(e);
+    let e = Engine::open(shared(&vfs.crash(6)), cfg).unwrap();
+    assert_eq!(expected(&e), before);
+}
+
+/// Review of 13b item 5: checkpoints, flushes and compactions of one table run concurrently
+/// with commits (real threads); every acknowledged commit survives a crash and reopen, and
+/// exactly the referenced runs remain after the reopen's cleanup.
+#[test]
+fn checkpoints_flushes_and_compactions_run_concurrently() {
+    let vfs = SimVfs::new(7);
+    let cfg = config(RowStorage::Lsm, 4_096);
+    let e = Arc::new(Engine::create(shared(&vfs), cfg.clone()).unwrap());
+    let (t, _) = e.create_table(table("t")).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut workers = Vec::new();
+    for kind in 0..3 {
+        let (e, stop) = (e.clone(), stop.clone());
+        workers.push(std::thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                match kind {
+                    0 => {
+                        let _ = e.lsm_freeze(t).unwrap();
+                        while e.lsm_flush(t).unwrap() {}
+                    }
+                    1 => {
+                        e.lsm_compact(t).unwrap();
+                    }
+                    _ => e.checkpoint().unwrap(),
+                }
+                std::thread::yield_now();
+            }
+        }));
+    }
+    for round in 0..150 {
+        insert(&e, t, round * 4..round * 4 + 4);
+        if round % 3 == 2 {
+            let ids = ids_of(&e, t);
+            let mut tx = e.begin();
+            let k = round * 4 - 3;
+            tx.update(
+                t,
+                ids[&k],
+                Row::new(vec![Value::Int64(k), Value::text("u")]),
+            )
+            .unwrap();
+            tx.delete(t, ids[&(k - 1)]).unwrap();
+            tx.commit().unwrap();
+        }
+    }
+    stop.store(true, Ordering::SeqCst);
+    for w in workers {
+        w.join().unwrap();
+    }
+    let status = e.lsm_status(t).unwrap();
+    assert!(status.flushes > 0, "{status:?}");
+    let before = e.begin_read_only().scan(t).unwrap();
+    let e = Arc::into_inner(e).unwrap();
+    drop(e);
+    let crashed = vfs.crash(7);
+    let e = Engine::open(shared(&crashed), cfg).unwrap();
+    assert_eq!(e.begin_read_only().scan(t).unwrap(), before);
+    e.checkpoint().unwrap();
+    assert_only_referenced_runs(&crashed, &e);
 }
 
 /// Spec "Replay": a WAL tail longer than several memtables spills during replay (runs

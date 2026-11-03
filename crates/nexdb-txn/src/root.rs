@@ -25,27 +25,33 @@ use crate::sync::{Arc, AtomicU8, AtomicU32, AtomicU64, Mutex, Ordering};
 pub(crate) struct RootCell<T> {
     cell: Mutex<Arc<T>>,
     class: LockClass,
+    /// Ranked as root cells (`rank::ROOT`) whatever the class it is timed as.
+    rank: u8,
 }
 
 impl<T> RootCell<T> {
-    /// A cell publishing `root`, timed as `class`.
+    /// A cell publishing `root`, timed as `class`, ranked as a root cell.
     pub fn new(class: LockClass, root: Arc<T>) -> Self {
         Self {
             cell: Mutex::new(root),
             class,
+            rank: crate::locks::rank::ROOT,
         }
     }
 
     /// The current root (one `Arc` clone under the cell's mutex).
     pub fn load(&self, locks: &LockStats) -> Arc<T> {
-        locks.lock(&self.cell, self.class).clone()
+        locks.lock_ranked(&self.cell, self.class, self.rank).clone()
     }
 
     /// Publishes `root` (the mutex release orders every write the root covers before any
     /// reader's load); returns the previous root, which the caller drops outside every lock.
     #[must_use]
     pub fn swap(&self, locks: &LockStats, root: Arc<T>) -> Arc<T> {
-        std::mem::replace(&mut *locks.lock(&self.cell, self.class), root)
+        std::mem::replace(
+            &mut *locks.lock_ranked(&self.cell, self.class, self.rank),
+            root,
+        )
     }
 }
 

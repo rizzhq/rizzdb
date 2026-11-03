@@ -244,11 +244,13 @@ impl ReplayTarget for EngineReplay<'_> {
             // installed in memory only (named by the re-persist; no manifest mid-replay), while
             // the pre-replay lease has ids for it (two runs).
             if let Some(lsm) = &t.lsm {
-                let allowed = self.upgrading || {
-                    let (c, _rank) = lock_manifest(self.checkpointer);
-                    c.next_id().get().saturating_add(2) <= c.current().next_file_id.get()
+                let allowed = || {
+                    self.upgrading || {
+                        let (c, _rank) = lock_manifest(self.checkpointer);
+                        c.next_id().get().saturating_add(2) <= c.current().next_file_id.get()
+                    }
                 };
-                lsm.spill(self.checkpointer, allowed)?;
+                lsm.spill(self.checkpointer, &allowed)?;
             }
         }
         Ok(())

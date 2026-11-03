@@ -1275,6 +1275,16 @@ Clarifications made during implementation (added by implementation commits).
    their horizon.
 7. **`RowStorage` defaults to `Reference` until item 7**; test hooks (doc-hidden): `lsm_freeze`,
    `lsm_flush`, `lsm_compact`, `lsm_status`, `lsm_run_ids`, `set_lsm_install_hook`.
+8. **Review fixes** (agent code review of item 5). The retained log's coarsening sweeps the
+   whole log in windows of `2 × max` entries, removing the smallest-delta entries (never two
+   adjacent ones nor the newest) instead of always merging the front pair, and `prune` reports
+   `more` while it runs, so a GC pass ends with at most `RETAINED_CAP` entries under a stuck
+   horizon. `ComponentEdit::apply` checks the shape `nexdb_lsm::Levels` builds (level 0
+   strictly ordered by timestamps, no run named twice) before an install; an `AddL0Runs`
+   below the entry's `replay_from` drops its runs at or below it as covered (a flush install
+   named them, a compaction may have removed them since). Replay checks the id lease before
+   every spill flush. LSM root cells are ranked `ROOT` (9), the `install` mutex alone `LSM`
+   (8). New test hook `set_lsm_flush_hook` (after a flush's job, before its install).
 
 ## Review log
 
@@ -1332,6 +1342,13 @@ Clarifications made during implementation (added by implementation commits).
 | 4 | agent code review | (medium) `at_base` and `Levels::overlapping` scanned deeper levels linearly (`compact.rs:124-130`, `326-350`, `version.rs:249`), O(R) per run in GC picking | Fixed in be12169: `overlapping` and the new non-allocating `Levels::overlaps` binary-search levels ≥ 1; `at_base` is O(levels × log R) |
 | 4 | agent code review | (low) `LevelEdit::is_current` (`version.rs:453-459`) only checked the removed runs, not the base-level sources fixed at pick time | Fixed in be12169: the edit carries the `deep_fingerprint` of its pick (levels ≥ 1); `is_current` rejects it if they changed; one compaction per tree documented on `LevelEdit`; a fingerprint over a counter (agent judgment: the crate is pure and the manifest has none; run ids are never reused); test in `shapes_and_stale_edits_are_rejected` (level-0 additions keep it current) |
 | 4 | agent code review | (low) push-downs always rewrote even with nothing below in the next level | Fixed in be12169: a push-down without overlap in the next level is a trivial move, drops deferred to the base level (termination unchanged: entries move down); test `tombstones_are_pushed_down_level_by_level` |
+| 5 | agent code review | (high, test strength) `tests/lsm.rs` `a_flush_waits_for_installed_and_its_run_is_never_lost` was not must-fail: the flush blocked in `allocate → lock_manifest` before writing a run | Fixed in REVIEWHASH: flush hook between the job's end and `install_flush`; the flush's job finishes before the checkpoint's install (a full-state table written after the LSM table gives the point), it is released inside `installed`'s hook and waits at its install; `installed` adopts `component` and `uninstalled` after the hook (still under the manifest mutex). Hand-checked: the step-0 decision and in-memory install without the manifest mutex fail the test |
+| 5 | agent code review | (medium) retained log unbounded under a stuck horizon (`lsm.rs` `prune`/`coarsen`): coarsening at most `max` merges per pass, always at the front | Fixed in REVIEWHASH: `prune` reports `more` while the coarsening runs; the sweep removes the smallest-delta entries across the whole log (never adjacent, never the newest); test `the_retained_log_stays_bounded_under_a_stuck_horizon` |
+| 5 | agent code review | (medium) `ApplyLevelEdit` did not validate the shape `Levels` builds; a bad edit was installed durably, then `installed` panicked and recovery rejected the manifest; `installed`'s `open_run` fallback did I/O under the manifest mutex | Fixed in REVIEWHASH: `ComponentEdit::apply` checks level-0 strict timestamp order and runs named twice (levels ≥ 1 overlap was already checked) before the install; the fallback is a debug assertion plus `StorageCorrupted`; unit tests |
+| 5 | agent code review | (low-medium) the replay spill checked the id lease once per apply, not per flush (`recovery.rs`, `lsm.rs` `spill`) | Fixed in REVIEWHASH: `spill` checks the lease before every `flush_oldest` and stops (counted) when it is used up |
+| 5 | agent code review | (low) a checkpoint's `AddL0Runs` failed spuriously when a step-4 flush named its runs and a compaction removed them between its write and its install | Fixed in REVIEWHASH: below `replay_from`, runs at or below it are covered and dropped; test `a_checkpoint_after_a_flush_and_a_compaction_of_its_runs_installs` (fails without the rule) |
+| 5 | agent code review | (low, tests) no concurrent checkpoint/flush/compaction test; the lost-run test failed before its reopen check when the dirty term was removed | Fixed in REVIEWHASH: `checkpoints_flushes_and_compactions_run_concurrently` (real threads, crash, reopen, exact runs); the lost-run test asserts the reopen first (hand-checked: rows of f2 lost without the dirty term) |
+| 5 | agent code review | (low) `rank::LSM` allowed equal ranks for the root cell under `install` | Fixed in REVIEWHASH: root cells carry `rank::ROOT` (`LockStats::lock_ranked`); equal ranks are allowed only for `AUTHORITY` and `LEAF` |
 
 ## Retro
 

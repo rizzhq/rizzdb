@@ -209,6 +209,10 @@ pub(crate) struct RetainedLog {
     cap: usize,
     /// A coarsening started above `cap` and runs until `cap / 2`.
     coarsening: bool,
+    /// The coarsening sweep's position: the first entry not yet considered in this sweep.
+    cursor: usize,
+    /// Whether the entry before `cursor` absorbed a removed one in this sweep.
+    cursor_merged: bool,
 }
 
 /// The retained log's default cap (65 536 entries, ≤ 2 MiB per table).
@@ -221,6 +225,8 @@ impl RetainedLog {
             popped_cum: 0,
             cap: cap.max(2),
             coarsening: false,
+            cursor: 0,
+            cursor_merged: false,
         }
     }
 
@@ -251,6 +257,10 @@ impl RetainedLog {
                 Some(&(ts, cum)) if ts <= horizon => {
                     self.popped_cum = cum;
                     self.entries.pop_front();
+                    if self.cursor == 0 {
+                        self.cursor_merged = false;
+                    }
+                    self.cursor = self.cursor.saturating_sub(1);
                 }
                 _ => break,
             }
@@ -258,9 +268,14 @@ impl RetainedLog {
         self.entries.front().is_some_and(|e| e.0 <= horizon)
     }
 
-    /// Above the cap: merges adjacent pairs of the oldest entries (each keeps the later
-    /// timestamp and its `cum`), at most `max` merges, until at most `cap / 2` remain. An
-    /// undercount of at most one merged entry's bytes per horizon. Returns the merges done.
+    /// Above the cap: removes entries (each removed entry's bytes fold into its successor,
+    /// which keeps its timestamp and `cum`), at most `max` per hold, until at most `cap / 2`
+    /// remain. A sweep moves through the whole log in windows of `2 × max` entries, removing in
+    /// each window the entries with the **smallest** byte deltas, never two adjacent ones nor
+    /// the newest entry (review of 13b item 5: front-only merging made the oldest entry absorb
+    /// ever more bytes). So one sweep at most halves the log and adds at most one removed
+    /// entry's bytes to the undercount of any horizon, the smallest such deltas first; the
+    /// newest entry stays exact. Returns the entries removed.
     pub(crate) fn coarsen(&mut self, max: usize) -> usize {
         if self.entries.len() > self.cap {
             self.coarsening = true;
@@ -269,13 +284,67 @@ impl RetainedLog {
             self.coarsening = false;
             return 0;
         }
-        let excess = self.entries.len() - self.cap / 2;
-        let merges = excess.min(max.max(1)).min(self.entries.len() / 2);
-        let front: Vec<_> = self.entries.drain(..2 * merges).collect();
-        for e in front.into_iter().skip(1).step_by(2).rev() {
-            self.entries.push_front(e);
+        let n = self.entries.len();
+        if self.cursor + 1 >= n {
+            // Next sweep.
+            self.cursor = 0;
+            self.cursor_merged = false;
         }
-        merges
+        let start = self.cursor;
+        let end = (start + 2 * max.max(1)).min(n - 1); // the newest entry is never removed
+        let window: Vec<(Timestamp, u64)> = self.entries.range(start..end).copied().collect();
+        let mut prev = start
+            .checked_sub(1)
+            .map_or(self.popped_cum, |i| self.entries[i].1);
+        let deltas: Vec<u64> = window
+            .iter()
+            .map(|e| {
+                let d = e.1 - prev;
+                prev = e.1;
+                d
+            })
+            .collect();
+        let mut order: Vec<usize> = (0..window.len()).collect();
+        order.sort_by_key(|&j| (deltas[j], j));
+        let limit = (n - self.cap / 2)
+            .min(max.max(1))
+            .min(window.len().div_ceil(2));
+        let mut removed = vec![false; window.len()];
+        let mut count = 0;
+        for j in order {
+            if count == limit {
+                break;
+            }
+            // Never next to a removed entry (the successor of a removed one absorbed it).
+            let left = if j == 0 {
+                self.cursor_merged
+            } else {
+                removed[j - 1]
+            };
+            let right = removed.get(j + 1).copied().unwrap_or(false);
+            if left || right {
+                continue;
+            }
+            removed[j] = true;
+            count += 1;
+        }
+        let tail: Vec<(Timestamp, u64)> = self.entries.drain(start..).skip(window.len()).collect();
+        let mut kept = 0;
+        for (j, e) in window.iter().enumerate() {
+            if !removed[j] {
+                self.entries.push_back(*e);
+                kept += 1;
+            }
+        }
+        self.cursor_merged = removed.last().copied().unwrap_or(false);
+        self.entries.extend(tail);
+        self.cursor = start + kept;
+        count
+    }
+
+    /// Whether a coarsening is under way (`prune` reports more work until it ends).
+    pub(crate) fn coarsening(&self) -> bool {
+        self.coarsening && self.entries.len() > self.cap / 2
     }
 
     #[cfg(test)]
@@ -446,6 +515,9 @@ pub(crate) struct LsmAuthority {
     compactions: AtomicU64,
     spills_skipped: AtomicU64,
     install_hook: std::sync::Mutex<Option<InstallHook>>,
+    /// Test hook run by a flush after its job finished, before its install takes the
+    /// manifest mutex.
+    flush_hook: std::sync::Mutex<Option<InstallHook>>,
 }
 
 impl std::fmt::Debug for LsmAuthority {
@@ -568,6 +640,7 @@ impl LsmAuthority {
             compactions: AtomicU64::new(0),
             spills_skipped: AtomicU64::new(0),
             install_hook: std::sync::Mutex::new(None),
+            flush_hook: std::sync::Mutex::new(None),
         }
     }
 
@@ -652,6 +725,11 @@ impl LsmAuthority {
     /// **Test only:** a hook run inside `installed` between the `Version` build and the swap.
     pub(crate) fn set_install_hook(&self, hook: Option<InstallHook>) {
         *std_lock(&self.install_hook) = hook;
+    }
+
+    /// **Test only:** a hook run by a flush between its job's end and its install.
+    pub(crate) fn set_flush_hook(&self, hook: Option<InstallHook>) {
+        *std_lock(&self.flush_hook) = hook;
     }
 
     fn load(&self) -> crate::sync::Arc<LsmRoot> {
@@ -811,16 +889,17 @@ impl LsmAuthority {
     pub(crate) fn spill(
         &self,
         manifest: &std::sync::Mutex<Checkpointer>,
-        allowed: bool,
+        allowed: &dyn Fn() -> bool,
     ) -> Result<()> {
-        if self.load().frozen.is_empty() {
-            return Ok(());
+        // The lease is checked before every flush (review of 13b item 5): a spill never
+        // extends the lease mid-replay.
+        while !self.load().frozen.is_empty() {
+            if !allowed() {
+                self.spills_skipped.fetch_add(1, Ordering::Relaxed);
+                return Ok(());
+            }
+            self.flush_oldest(manifest)?;
         }
-        if !allowed {
-            self.spills_skipped.fetch_add(1, Ordering::Relaxed);
-            return Ok(());
-        }
-        while self.flush_oldest(manifest)? {}
         Ok(())
     }
 
@@ -875,6 +954,10 @@ impl LsmAuthority {
         let (_, job) = state.job.take().expect("done");
         let files = job.files().to_vec();
         let out = job.finish();
+        let hook = std_lock(&self.flush_hook).clone();
+        if let Some(hook) = hook {
+            hook();
+        }
         match self.install_flush(manifest, &f, out, &files) {
             Ok(()) => {
                 state.failures = 0;
@@ -1037,13 +1120,16 @@ impl LsmAuthority {
             .chain(entry.keys.runs())
             .map(|r| r.file.id)
             .collect();
-        let uninstalled = {
-            let mut d = std_lock(&self.durability);
-            d.component = Some(entry.clone());
-            d.uninstalled
-                .retain(|u| u.runs().any(|r| !named.contains(&r.file.id)));
-            d.uninstalled.clone()
-        };
+        // Everything here runs under the manifest mutex, which every change of `uninstalled`
+        // and `component` holds (flush step 0 included), so the list read now is the list
+        // adopted after the swap's build; the test hook below sits in that window.
+        let still = |u: &Uninstalled| u.runs().any(|r| !named.contains(&r.file.id));
+        let uninstalled: Vec<Uninstalled> = std_lock(&self.durability)
+            .uninstalled
+            .iter()
+            .filter(|u| still(u))
+            .cloned()
+            .collect();
         let cur = self.load();
         let id = self.def.id;
         let build = |tree: Tree| {
@@ -1063,8 +1149,13 @@ impl LsmAuthority {
                 if let Some(h) = fresh.iter().find(|h| h.id() == r.file.id) {
                     return Ok(h.clone());
                 }
-                // Not reached: every run an install names was opened before it.
-                self.env.open_run(r, tree, id)
+                // Every run an install names was opened before it (no I/O under the manifest
+                // mutex; review of 13b item 5).
+                debug_assert!(false, "engine bug: run {} installed unopened", r.file.id.0);
+                Err(corrupted(
+                    &format!("run {}", r.file.id.0),
+                    "installed without an open handle",
+                ))
             })
             .expect("engine bug: an installed LSM entry does not open")
         };
@@ -1073,6 +1164,16 @@ impl LsmAuthority {
         let hook = std_lock(&self.install_hook).clone();
         if let Some(hook) = hook {
             hook();
+        }
+        {
+            let mut d = std_lock(&self.durability);
+            d.component = Some(entry.clone());
+            d.uninstalled.retain(still);
+            debug_assert_eq!(
+                d.uninstalled.len(),
+                uninstalled.len(),
+                "manifest mutex held"
+            );
         }
         self.swap_version(version, remove, uninstalled.len());
     }
@@ -1387,17 +1488,20 @@ impl Authority for LsmAuthority {
             log.work(max.max(1));
             more
         };
-        {
+        let coarsening = {
             let mut log = self.locks.lock(&self.retained, LockClass::Authority);
             let merges = log.coarsen(max);
             log.work(merges);
-        }
+            log.coarsening()
+        };
         PruneStep {
             stats: GcStats {
                 horizon,
                 ..GcStats::default()
             },
-            more,
+            // GC keeps stepping (bounded steps) until the coarsening ends, so the log stays
+            // bounded under a stuck horizon (review of 13b item 5).
+            more: more || coarsening,
         }
     }
 

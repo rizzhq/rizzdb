@@ -933,6 +933,18 @@ impl EngineInner {
         Ok(())
     }
 
+    /// **Test only:** a hook run by every flush of `table` after its job finished (its runs
+    /// written), before its install takes the manifest mutex.
+    #[doc(hidden)]
+    pub fn set_lsm_flush_hook(
+        &self,
+        table: TableId,
+        hook: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    ) -> Result<()> {
+        self.lsm_table(table)?.set_flush_hook(hook);
+        Ok(())
+    }
+
     /// Read-locks the store, timed (ADR 0019).
     pub(crate) fn store_read(&self) -> locks::Timed<'_, crate::sync::RwLockReadGuard<'_, Store>> {
         self.locks.read(&self.store, LockClass::Store)
