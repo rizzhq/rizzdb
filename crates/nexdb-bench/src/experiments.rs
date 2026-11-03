@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use nexdb_core::query::{AccessPath, Query, col, count_star, lit, sum};
 use nexdb_core::{ColumnVec, DataType, Timestamp, Value};
 use nexdb_log::SimVfs;
-use nexdb_query::execute;
+use nexdb_query::{Trace, execute, execute_traced};
 use nexdb_txn::testing::ShadowValidator;
 use nexdb_txn::{Engine, ThreadExecutor};
 use rand::seq::SliceRandom;
@@ -237,6 +237,50 @@ pub struct V3Point {
     pub index_count: Duration,
     /// Median column-path time, count.
     pub column_count: Duration,
+    /// The index-path lookup's trace (one `execute_traced` call outside the timing; Phase 12).
+    pub index_trace: Trace,
+    /// The column-path lookup's trace.
+    pub column_trace: Trace,
+    /// Rows of the index-path lookup result.
+    pub index_result_rows: usize,
+    /// Rows of the column-path lookup result.
+    pub column_result_rows: usize,
+    /// Median `to_rows()` of the pre-built index and column lookup results (9 calls each,
+    /// after the timed pairs), for categories targeting ≤ 1 % selectivity (Phase 12,
+    /// reported only: the client row-assembly cost, ADR 0021).
+    pub to_rows: Option<(Duration, Duration)>,
+}
+
+impl V3Point {
+    /// Lookup speedup (column / index), the official figure.
+    pub fn lookup_speedup(&self) -> f64 {
+        self.column_rows.as_secs_f64() / self.index_rows.as_secs_f64()
+    }
+
+    /// Count speedup (column / index).
+    pub fn count_speedup(&self) -> f64 {
+        self.column_count.as_secs_f64() / self.index_count.as_secs_f64()
+    }
+
+    /// Lookup speedup including `to_rows()` on both paths, if measured:
+    /// `(column + to_rows_column) / (index + to_rows_index)`.
+    pub fn lookup_speedup_with_rows(&self) -> Option<f64> {
+        self.to_rows.map(|(ti, tc)| {
+            (self.column_rows + tc).as_secs_f64() / (self.index_rows + ti).as_secs_f64()
+        })
+    }
+}
+
+/// Median of 9 timed `to_rows()` calls on `result` (each including dropping the rows).
+fn to_rows_median(result: &nexdb_core::query::ResultSet) -> Duration {
+    let samples: Vec<Duration> = (0..9)
+        .map(|_| {
+            let t = Instant::now();
+            drop(std::hint::black_box(result.to_rows()));
+            t.elapsed()
+        })
+        .collect();
+    median(&samples)
 }
 
 /// V3: `category = c` lookups and counts, forced index vs forced column.
@@ -303,6 +347,18 @@ pub fn v3(rows: i64, seed: u64) -> Vec<V3Point> {
                 execute(&view, &forced(&count, AccessPath::Column)).expect("column");
             },
         );
+        // Phase 12 (reported only, outside the timing): the lookup traces and result sizes,
+        // then `to_rows()` on one pre-built result per path.
+        let (index_result, index_trace) =
+            execute_traced(&view, &forced(&lookup, AccessPath::Index)).expect("index");
+        let (column_result, column_trace) =
+            execute_traced(&view, &forced(&lookup, AccessPath::Column)).expect("column");
+        let to_rows = (target <= 1.0).then(|| {
+            (
+                to_rows_median(&index_result),
+                to_rows_median(&column_result),
+            )
+        });
         let Value::Text(name) = &category else {
             panic!("text")
         };
@@ -313,13 +369,36 @@ pub fn v3(rows: i64, seed: u64) -> Vec<V3Point> {
             column_rows,
             index_count,
             column_count,
+            index_trace,
+            column_trace,
+            index_result_rows: index_result.row_count(),
+            column_result_rows: column_result.row_count(),
+            to_rows,
         };
         println!(
             "V3 {} ({selectivity:.3}%): lookup index {index_rows:?} / column {column_rows:?} = {:.1}x; count index {index_count:?} / column {column_count:?} = {:.1}x",
             p.category,
-            column_rows.as_secs_f64() / index_rows.as_secs_f64(),
-            column_count.as_secs_f64() / index_count.as_secs_f64(),
+            p.lookup_speedup(),
+            p.count_speedup(),
         );
+        println!(
+            "V3 {} lookup: {} / {} result rows (index / column); traces index moved {} gathered {}, column moved {} gathered {}",
+            p.category,
+            p.index_result_rows,
+            p.column_result_rows,
+            index_trace.moved_columns,
+            index_trace.gathered_columns,
+            column_trace.moved_columns,
+            column_trace.gathered_columns,
+        );
+        if let (Some((ti, tc)), Some(with)) = (p.to_rows, p.lookup_speedup_with_rows()) {
+            println!(
+                "V3 {} to_rows: index {ti:?} / column {tc:?}; lookup with to_rows {:?} / {:?} = {with:.1}x",
+                p.category,
+                index_rows + ti,
+                column_rows + tc,
+            );
+        }
         points.push(p);
     }
     let stat = |f: fn(&nexdb_txn::IndexStats) -> &AtomicUsize| {
