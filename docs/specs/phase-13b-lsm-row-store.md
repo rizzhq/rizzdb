@@ -3,7 +3,8 @@
 - **Status:** Approved (2026-11-03, agent judgment; P1 delegated by the user 2026-11-02)
 - **Plan section:** [P1 plan](../p1-plan.md), Phase 13 (second half; manifest v2 and recovery v2
   are [Phase 13a](phase-13a-manifest-v2-and-recovery-v2.md)); P1 exit criteria 1, 2 and 8 for
-  row-primary tables; observation input to 4
+  row-primary tables; observation input to 4; exit criterion 5 (write amplification, work item
+  9, added after item 8 missed it)
 - **ADRs:** 0014 (LSM row store; accepted with this spec, amendments below); relies on 0018 as
   accepted by 13a (components, manifest, recovery v2), 0013 (authority trait, refined here),
   0017 and 0019 as amended by Phase 10, 0016 as amended by Phase 11 (memtable structures,
@@ -76,6 +77,12 @@ than memory.
     reference authority (full-state files) and new tables as LSM tables, and such **mixed
     databases** pass the differential suites and the crash tests. A CI job runs the whole workspace
     test suite, threaded stress tests included, with tiny LSM settings (`NEXDB_LSM_TINY=1`).
+11. **Write amplification with checkpoints (P1 exit criterion 5; work item 9).** The item 8
+    latency run with LSM tables and its 10-s harness checkpoints (`nexdb-experiment latency
+    --seconds 600 --storage lsm`, `LsmConfig::standard()`, release, three runs): (WAL + component
+    files + manifests) / logical bytes ≤ 10 × the WAL-only figure in every run; item 8's 60-s
+    command re-run and reported (see "Write amplification with checkpoints" for why the 600-s
+    window decides).
 
 ## Scope
 
@@ -471,7 +478,9 @@ Per tree, independently. Configuration (`LsmConfig`): `l0_trigger = 4`, `l0_stop
   compaction of that run into the next level) when its `tombstones ≥ entries / 4`, until it
   reaches a level where they are droppable or the bottom. Each GC compaction strictly decreases
   the droppable count it was picked for, and a push-down strictly increases the run's level, so
-  GC picking terminates without new writes (termination proptest).
+  GC picking terminates without new writes (termination proptest). **Amended by work item 9**
+  (rule B): no push-down of a level-0 run while the table has write traffic (memtable entries
+  or a frozen memtable); the level-0 score takes such runs down.
 - **Merge** of the inputs in `(key, ts desc)` order with the **compaction drop rule** (ADR 0014;
   LevelDB's against `smallest_snapshot`), `H` = the version horizon read once at compaction
   start (monotonic, so every snapshot that can still read is at or above it; no pin is needed:
@@ -566,7 +575,12 @@ working on both `Vfs` implementations without depending on unlink semantics.
   never takes. Exact enough: on a table with an entry the list only shrinks (installs name its
   runs), and the creating checkpoint's `installed` published it before the checkpoint-run mutex
   let the next capture start; a stale "non-empty" only makes `write_checkpoint` find nothing left
-  to name and return `RaiseReplayFrom`.
+  to name and return `RaiseReplayFrom`. **Amended by work item 9** ("Write amplification with
+  checkpoints", rule A): the active memtable is frozen only for an entry-less table, before the
+  storage starts, with uninstalled runs, or at `checkpoint_wal_bytes / 2` of WAL behind;
+  otherwise the ticket keeps the WAL (`keeps_wal`), is carried forward unchanged when clean, and
+  `write_checkpoint` returns the no-op `RaiseReplayFrom { ts: 0, next_sequence: 0 }` after its
+  frozen flushes instead of raising the entry to `C`.
 - `write_checkpoint(ticket, ..)` (under the `flush` mutex):
   - **Table with an entry, frozen memtables `≤ C`:** flush each, oldest first, with its own
     install (step 4, as the storage task's; its `AddL0Runs` names the uninstalled runs first);
@@ -698,7 +712,9 @@ so one corrupt table does not stall the others. Reads of other keys of the table
 - **Checkpoint task:** runs `checkpoint()` when the WAL bytes appended since the last checkpoint
   capture exceed `checkpoint_wal_bytes` (64 MiB; `Durable::appended_bytes()`, a counter of encoded
   frames) — ADR 0018's "checkpoint frequency follows WAL volume". Caller-driven `checkpoint()`
-  stays.
+  stays. Since work item 9 a checkpoint flushes an LSM memtable only past the WAL bound
+  (`checkpoint_wal_bytes / 2` behind) or in the cases listed there; the age rule and this bound
+  keep the WAL that memtables hold back below about `1.5 × checkpoint_wal_bytes`.
 - **The flushing rule** (ADR 0017, deferred by Phase 10 to here): in-memory parts retained for old
   pins are flushed and released. For this authority, memtables never grow because of pins (they are
   bounded by `memtable_bytes` and flushed with every version a pin needs, which the pin then reads
@@ -751,6 +767,136 @@ so one corrupt table does not stall the others. Reads of other keys of the table
   against an engine-wide memtable-bytes counter updated at every root publication (O(1)); only
   above the buffer are the tables scanned. The checkpoint task backs off after a failure
   (`rebuild_backoff × 2^(k−1)`). Stall time is counted (`LsmStats::stall_nanos`, histogram).
+
+### Write amplification with checkpoints (work item 9)
+
+Added after item 8 missed P1 exit criterion 5 (implementation note 6 of item 8). Decided by
+agent judgment (delegated 2026-11-02): the fix belongs to this phase (a spec amendment with
+its own review, below), not to Phase 17.
+
+**Analysis** (item 8's L1 run: `SimVfs`, 1 M rows, about 1 000 commits/s, 20 % inserts, 10 %
+deletes, random `RowId`s and keys, a harness checkpoint every 10 s; WAL ≈ 5.8 MB per 60 s, 2.34×
+the logical bytes). Run bytes were 44× the WAL bytes (total 43–45× the WAL-only figure, target
+10×); 90–96 % were level-0 compactions. Random keys make every level-0 run overlap the whole L1
+of its tree, so a level-0 compaction of `n` flushes of `f` bytes writes about `n·f + L1`
+(L1 ≈ its 32 MiB target in the row tree, a few tens of MB in the key tree), and costs
+`1 + L1/(n·f)` per flushed byte. Two rules made `n·f` small:
+
+1. **Every engine checkpoint froze and flushed every non-empty LSM memtable** (`begin_checkpoint`
+   froze at `C`; "a flush is a checkpoint", ADR 0014), so the 10-s checkpoints made flushes of
+   about 1.4 MB (both trees): four of them (`l0_trigger`) brought 5.5 MB into a compaction that
+   rewrote a 32 MiB L1, about 7 bytes per flushed byte in the row tree alone. Without harness
+   checkpoints (flushes by the 60-s age rule, 4.8 MB each) the same workload wrote 10.2 run bytes
+   per WAL byte (11.2× in total).
+2. **Level-0 tombstone push-downs** (GC picking, "Leveled compaction"): a run not at its base
+   level with `tombstones ≥ entries / 4` and `max_ts ≤ H` is pushed into the next level when no
+   score is due. Every flushed key-tree run of this workload is about a third tombstones (inserts
+   put, deletes tombstone, updates do not touch the key tree), so each was pushed into L1 at
+   once: a level-0 compaction of the key tree **per flush** (`n = 1`) instead of per four. Item
+   8 counted 4 push-downs among the 10 rewriting compactions of the 60-s run (and 4 of 8 in the
+   300-s run without harness checkpoints, about 40 % of its run bytes).
+
+Neither rule is needed for what it protected: the WAL keeps a small memtable as well as a run
+does (bounded below), and the score-picked level-0 compaction takes the tombstones down with
+the next flushes anyway (and drops them where they are at their base level).
+
+**Candidates considered.** (a) Checkpoints that do not flush a small memtable (chosen). (b) No
+level-0 push-down while the table has write traffic (chosen). (c) An L1 target sized to the
+level-0 inflow or a level-0 trigger by bytes (RocksDB's dynamic level bytes): with (a) and (b)
+the level-0 batches are four 60-s flushes, and a smaller L1 moves the cost to L1 → L2 (one L1
+run of a small L1 overlaps all of L2 under random keys); not needed for the target, not taken.
+(d) Partial L1 compactions by key range: a level-0 run of random keys spans the whole key range,
+so a key-range split of the L1 inputs only splits the same rewrite into steps; not taken.
+
+**Rule A — checkpoints keep small memtables in the WAL.** `begin_checkpoint(C)` freezes the
+active memtable at `C` only if it is non-empty and one of these holds:
+
+- the table has **no manifest entry** (its creating `Replace(LsmEntry)` at `C` must name runs
+  covering every commit `≤ C`, and `replay_from = C ≥ created_at` stays 13a's entry rule);
+- **storage has not started** (recovery's re-persist checkpoint: it names the replayed tail as
+  before, so a second open replays nothing);
+- the table has **uninstalled runs** (the edit naming them raises `replay_from` to `C`; rare: a
+  creating checkpoint's race, or spills before the re-persist);
+- the memtable holds back at least **`checkpoint_wal_bytes / 2` of WAL**: `MemWriter::first_wal`
+  is the engine's WAL appended-bytes counter (`Durable::appended_counter`, the checkpoint task's
+  counter; `LsmEnv::wal`) read when the memtable's first entry was applied, and the capture
+  compares it with the counter's current value (an atomic read: O(1) in the commit section).
+
+Otherwise the memtable stays active and the ticket **keeps the WAL**: new field
+`CheckpointTicket::keeps_wal` (`false` for full-state authorities). The capture records it with
+the token and live bytes. Effects:
+
+- A ticket that keeps the WAL is **clean** unless frozen memtables `≤ C` exist (frozen earlier by
+  the size, age or budget rules) or the table needs a write; the engine carries a clean one
+  forward **unchanged** (the edit `RaiseReplayFrom { ts: 0, next_sequence: 0 }`, a no-op under
+  its `max` rules) instead of raising `replay_from` to `C`. A dirty one's `write_checkpoint`
+  flushes its frozen memtables `≤ C` oldest first with their own installs (unchanged; each raises
+  `replay_from` to its `freeze_ts`) and then returns the same no-op edit instead of
+  `RaiseReplayFrom { ts: C }`.
+- The table's `replay_from` stays at the `freeze_ts` of its newest flushed memtable, so the
+  manifest's `min_replay_from` (13a: the WAL cleanup's bound) is below `C` and the WAL after it is
+  kept; the entry's rule "the WAL after `replay_from` holds exactly what the memtables held" is
+  unchanged. Recovery replays the held commits per table from its `replay_from` (13a recovery
+  v2 already replays tables behind the system entry; `plan` requires only `replay_from ≥
+  created_at`, which held entries meet because their entry was created at a `C ≥ created_at`
+  and `replay_from` never decreases).
+- **The no-op rule** (a checkpoint at the current manifest's `checkpoint_ts` with only clean
+  tickets installs nothing) is unchanged and stays exact: with no commit since that manifest, a
+  held table's state and entry are the ones it names.
+- **WAL retention bound.** After a checkpoint at `C`, every LSM table with an entry either was
+  frozen and flushed by it (`replay_from ≥` its memtable's freeze point `C`), or holds back less
+  than `checkpoint_wal_bytes / 2` of WAL before `C`. With the checkpoint task (a checkpoint every
+  `checkpoint_wal_bytes` of WAL), the WAL kept for LSM memtables is below `1.5 ×
+  checkpoint_wal_bytes` plus one segment (before: `checkpoint_wal_bytes` plus one segment), and the
+  age rule still flushes every memtable at most `max_memtable_age` after its first entry. Replay
+  memory is unchanged (one segment at a time, spills at `memtable_bytes`); 13a's pre-replay lease
+  is computed from the WAL bytes to replay, so it covers the longer tail.
+- **Caller-driven `checkpoint()`** no longer flushes an LSM table's small active memtable; tests
+  that need a checkpoint to flush freeze first (`lsm_freeze`) or set a small
+  `checkpoint_wal_bytes` (listed in the implementation notes). ADR 0014 "a memtable flush is a
+  checkpoint of this component" still holds: a flush is the only thing that moves an LSM table's
+  `replay_from`; an engine checkpoint is no longer always one.
+
+**Rule B — no level-0 push-down under write traffic.** GC picking (`Picker::pick_with(levels, H,
+config, traffic)`) skips the push-down of a **level-0** run while the table has write traffic:
+its active memtable holds an entry or a frozen memtable exists (read from the published root at
+pick time). Push-downs from levels ≥ 1, GC rewrites (all levels, level 0 included) and
+score-picked compactions are unchanged; `Picker::pick` is `pick_with(.., false)`.
+
+- **Base-level tombstone rule:** unchanged. Rule B only removes a compaction choice; every
+  compaction that runs applies the same drop rule with the same base-level check.
+- **GC termination:** with `traffic = false` picking is unchanged, so the termination argument
+  (module documentation of `compact.rs`: `Σ (LEVELS − level)` over entries strictly decreases)
+  holds as before. With `traffic = true` the candidates are a subset of the same ones, each
+  compaction still decreases the potential, so picking ends too (with level-0 tombstone-heavy runs
+  possibly left). When the writes stop, the age rule freezes the active memtable within
+  `max_memtable_age` and the storage task flushes it; then the table has no traffic and the
+  level-0 push-downs resume, so the settled state is the one before (proptest, below).
+- **Stall bounds:** level 0 is bounded by the score rule (`l0_trigger`) as before; a level-0 run a
+  push-down would have taken leaves with the next level-0 compaction, at most `l0_trigger − 1`
+  flushes later. `l0_stop` and the help path are unchanged.
+- **Space:** tombstones of level-0 runs wait for the next level-0 compaction (at most
+  `l0_trigger − 1` further flushes) instead of a push-down; they are a third of a key-tree flush,
+  a small fraction of the tree.
+
+**What does not change:** the run format, the manifest edits (no new `ComponentEdit`), flush and
+compaction steps and installs, the drop rules, recovery, the size, age and budget rules, the
+write stall and help, the lock order (the capture reads `durability` before taking the writer,
+not nested), and the commit section's work (one more atomic read and comparison per capture,
+one counter read per memtable's first apply).
+
+**Measurement (exit criterion 11).** Write amplification depends on whether a level-0
+compaction of a tree falls into the measured window: with rule A the L1 run flushes once per
+60 s (the age rule), so one level-0 compaction per tree comes every four minutes and costs about
+one L1 of its tree. A 60-s window holds zero, one or two of them. The criterion is therefore
+judged over windows that hold at least one level-0 cycle per tree: `nexdb-experiment latency
+--seconds 600 --storage lsm` (the item 8 harness and workload, 10-s harness checkpoints,
+`LsmConfig::standard()`, release), three runs, **(WAL + component files + manifests) / logical ≤
+10 × WAL / logical** in each. Item 8's command (`--seconds 60`, three runs) is re-run and reported
+beside it, and one 300-s run of the item 8 binary gives the before figure at a longer window.
+A prototype of rules A and B (not committed) measured 8.5× in a 300-s run and 5.9× in a 600-s
+run (4.9 run bytes per WAL byte; 10 age flushes, 7 merges, 5 trivial moves, no push-down), and
+17.7× in one 60-s run whose window held both trees' level-0 compactions after a single flush.
 
 ### Memory budget
 
@@ -899,6 +1045,19 @@ approval commit):
     **Conversion of existing tables is deferred** (later phase or P2; P1 joint-review item).
 11. **No I/O but the WAL in the commit section**, asserted by a checking `Vfs` in debug test builds.
 
+With work item 9 (agent judgment, delegated 2026-11-02; recorded in the ADR's amendment note):
+
+13. **Engine checkpoints do not force the flush of a small LSM memtable.** The WAL keeps it: the
+    table's `replay_from` stays at its newest flushed freeze point. A checkpoint freezes the
+    memtable only for a table without an entry, before the storage starts (recovery's
+    re-persist), with uninstalled runs, or when the memtable holds back `checkpoint_wal_bytes / 2`
+    of WAL. Amends amendment 9's reading of "a memtable flush is a checkpoint": a flush is still
+    the only thing that raises an LSM table's `replay_from`, but an engine checkpoint is no
+    longer always a flush.
+14. **No level-0 tombstone push-down under write traffic.** GC picking pushes a level-0 run down
+    only while the table's memtables are empty; under traffic the level-0 score takes it down
+    (amends amendment 4's GC compactions).
+
 ## Test plan
 
 | Test | Kind | Proves |
@@ -942,6 +1101,10 @@ approval commit):
 | Retained log coarsening with a cap of 8: bounded holds, the undercount bound | unit | 2 |
 | Corrupt tree: commits to that table fail fast with `StorageCorrupted`; other tables commit; the global write-buffer rule ignores it | integration | 4 |
 | Loom models 5 and 6 | loom | 7 |
+| Checkpoints keep small memtables (work item 9): after the storage starts, a checkpoint leaves a small active memtable of a table with an entry active (ticket clean, `keeps_wal`), carries the entry unchanged and keeps its WAL; it freezes when the table has no entry, has uninstalled runs, before the storage starts (the re-persist), and at `checkpoint_wal_bytes / 2` of WAL lag; a held table's frozen memtables `≤ C` are flushed with their own installs and the entry stays below `C`; a checkpoint at an unchanged state with a held table installs nothing; reopen after a held checkpoint equals the model; the age flush then raises `replay_from` and the next cleanup releases the WAL | unit + integration | 11, 4 |
+| WAL retention with held memtables: a trickling LSM table beside a heavily written one, with the checkpoint task: the WAL kept stays below `1.5 × checkpoint_wal_bytes` plus a segment | integration | 11 |
+| Crash at every operation of a checkpoint with a held table, a table frozen by the WAL bound and a clean table, with commits interleaved (checkpoint hook): recovery equals the model at the recovered `visible_ts`, every acknowledged commit present, a second recovery leaves exactly the referenced files | crash | 4, 11 |
+| No level-0 push-down under traffic (work item 9): the tree-level proptests with a random `traffic` flag per pick (reads equal the model; no level-0 push-down picked while `traffic`); GC termination with `traffic` (picking ends, only level-0 tombstone-heavy runs may remain), then without it (no candidate left); a deterministic case: a tombstone-heavy level-0 run over an older run is not pushed down under traffic, is merged by the level-0 score, and is pushed down once quiet; through the authority: a table with a tombstone-heavy flushed key run and a non-empty memtable picks no push-down, after the next flush with no writes it does | proptest + unit + integration | 2, 11 |
 
 The 4× run does not use the shadow validator (its `DurableState` would hold the whole table in
 memory); its row-level checking is replaced by the digest check and by recovery's validation at
@@ -1059,6 +1222,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer
 | 6 | Storage and checkpoint tasks (`storage.rs`), started only after the re-persist: steps, shared in-progress flush, checkpoint requests for entry-less tables, memtable run-merge installs, age and budget freezes, write stall (generation condvar) with bounded help and timeout, corrupt-table fast fail, `maintain_storage`; segment-size cap; `Durable::appended_bytes`; `CheckedVfs`; loom models 1–6 | Stall, help, age-rule, corrupt-tree, `CheckedVfs` and loom rows; **LSM-vs-reference engine differential on identical histories** (needs the storage tasks); **crash at every operation of a flush** (incl. a table without an entry, and its creating checkpoint) and of a replay spill with its re-persist (incl. a table created in the replayed tail); a run flushed in memory between a creating checkpoint's capture and its install is named by the next install (deterministic hook; reopen equals the model); the **lost-run scenario** end to end (entry-less T, capture C, in-memory flush R2 with `f2 > C`, `Replace` at C, a later checkpoint C2 with T otherwise clean, WAL truncated below C2, crash at every operation from C2's capture on → recovery reads R2's rows; must fail with C2's ticket clean); a **deterministic hook between `installed`'s `Version` build and its swap** that runs a step-0 in-memory flush of the same table on another thread: the flush waits for the manifest mutex, the final root holds R2 and `uninstalled = [R2]`, reads find its rows, the next install names it (must fail with the in-memory install outside the manifest mutex); **a failed checkpoint retires no installed run**: a table whose frozen memtable `write_checkpoint` flushed with its own install, then a later table's read fails → the run file survives the next cleanup and the table reads it; an entry-less table whose checkpoint flushes ran, then the checkpoint fails → its runs stay uninstalled and readable, the next checkpoint's `Replace` names them, and the directory holds exactly the referenced files after it; exit criteria 6, 7 | 5 | Reviewed | 2604807, 904b1f2 |
 | 7 | Test campaign: model differential suites with `RowStorage::Lsm`, mixed databases, compaction crash-at-every-op scenarios, crash loop `--storage lsm` with `ShadowValidator::state_at` and install content checks, process-kill with LSM, read-error and work-bound tests, default switched to `RowStorage::Lsm` (tests pinned to the reference listed in the notes), the `NEXDB_LSM_TINY=1` CI job, correctness run | Exit criteria 1, 3, 4, 6, 10 | 6 | Reviewed | fbe7f31..f9e8ca3, 096d184 |
 | 8 | Measurements: `larger-than-memory` (heap, metadata ceiling, reopen), `lsm-reads`, latency run `--storage lsm` with the anatomy of item 2a, help-path tail, write and read amplification; `docs/experiments/phase-13-results.md` | Exit criteria 5, 8, 9 | 7, 2a, 2b | Implemented | 82769b9..a8f29d2, c572656 (docs), 9921ee8 |
+| 9 | Write amplification with checkpoints (P1 exit criterion 5; design "Write amplification with checkpoints"): rule A (`CheckpointTicket::keeps_wal`, `MemWriter::first_wal`, `LsmEnv::wal`, `begin_checkpoint`/`write_checkpoint`, the engine's carry-forward), rule B (`Picker::pick_with`, the authority's traffic flag); tests adjusted where they relied on checkpoint flushes; re-measurement | The work item 9 rows of the test plan; existing suites, the crash loop `--storage lsm` (seeds 1–10, 20 iterations) and the `NEXDB_LSM_TINY=1` job pass; exit criterion 11; item 8's latency run (60 s) and help tail without regression; results in the Phase 13 results | 8 | Pending | |
 
 **Parallelism.** Items 2 and 3 touch disjoint files (2: `nexdb-lsm` `key`/`hash`/`bloom`/`run`
 and `nexdb-log` `vfs.rs`/`sim.rs`; 3: `nexdb-lsm` `cache`/`keylog` and `nexdb-column`) and need

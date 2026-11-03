@@ -96,3 +96,23 @@ Accepted with these clarifications ([Phase 13b spec](../specs/phase-13b-lsm-row-
     helper only tries the checkpoint-run mutex: while a checkpoint runs (also on the helper's own
     thread, a checkpoint hook's commit) it skips and waits for storage progress, and it re-checks
     the `l0_stop` rule under the mutex (agent code review of 13b item 7, 2026-11-03).
+
+### Amendment note (Phase 13b work item 9, 2026-11-03)
+
+Item 8 measured write amplification 43–45× the WAL-only figure in the L1 run (P1 exit criterion
+5: at most 10×). 90–96 % of the run bytes were level-0 compactions rewriting the whole L1 of a
+tree after small flushes. Decided by agent judgment (delegated 2026-11-02), specified in the
+[Phase 13b spec](../specs/phase-13b-lsm-row-store.md) ("Write amplification with checkpoints"):
+
+13. **Engine checkpoints do not force the flush of a small LSM memtable.** The WAL keeps it: the
+    table's `replay_from` stays at its newest flushed freeze point and the checkpoint carries the
+    entry forward unchanged. A checkpoint freezes the memtable only for a table without a
+    manifest entry, before the storage starts (recovery's re-persist), with uninstalled runs, or
+    when the memtable holds back `checkpoint_wal_bytes / 2` of WAL (so the WAL memtables hold back
+    stays below about `1.5 × checkpoint_wal_bytes`; the 60-s age rule is unchanged). This narrows
+    "a memtable flush is a checkpoint of this component": a flush is still the only thing that
+    raises an LSM table's `replay_from`, but an engine checkpoint is no longer always a flush.
+14. **No level-0 tombstone push-down under write traffic.** GC picking pushes a level-0 run down
+    only while the table's memtables are empty (amendment 4's GC compactions); under traffic the
+    level-0 score takes it down, at most `l0_trigger − 1` flushes later. The drop rule, its
+    base-level check and GC termination without writes are unchanged.
