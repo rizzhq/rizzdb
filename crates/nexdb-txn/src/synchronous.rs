@@ -111,6 +111,21 @@ pub(crate) fn injection_point() {
 pub struct SyncStats {
     /// Representations disconnected by a failed synchronous apply.
     pub disconnects: StdAtomicU64,
+    /// Representations that became `Failed` after `max_rebuilds` consecutive failures.
+    pub failed: StdAtomicU64,
+    /// Failed build attempts (a panic in the build, its catch-up or its attach tail).
+    pub build_failures: StdAtomicU64,
+    /// Builds restarted from step 1: subscription overflow, or an epoch change (rebuild
+    /// request) during the catch-up or at the attach.
+    pub build_restarts: StdAtomicU64,
+    /// Handover attaches.
+    pub attaches: StdAtomicU64,
+    /// Attaches retried because more than N records were queued (Phase 11 spec, step 5).
+    pub attach_retries: StdAtomicU64,
+    /// Most records an attach applied under the commit section (≤ N).
+    pub max_attach_records: StdAtomicU64,
+    /// Committers that waited for a maintenance install (maintenance priority).
+    pub priority_waits: StdAtomicU64,
 }
 
 /// The writers of attached synchronous representations (`CommitSection::sync`).
@@ -222,8 +237,10 @@ impl Drop for PoisonOnUnwind<'_> {
 /// of one table, in the order applied (Phase 11 spec, item 5a's test-only `SyncWriter`).
 #[cfg(test)]
 pub(crate) mod testing {
-    use nexdb_core::{TableId, Timestamp};
-    use nexdb_log::Record;
+    use std::collections::BTreeMap;
+
+    use nexdb_core::{TableId, Timestamp, Value};
+    use nexdb_log::{MutationOp, Record};
 
     use super::{Retired, SyncWriter, injection_point};
     use crate::locks::{LockClass, LockStats};
@@ -231,12 +248,17 @@ pub(crate) mod testing {
     use crate::root::{HasLower, RepControl, RepShared, Root};
     use crate::sync::Arc;
 
-    /// A published log root.
+    /// A published log root: the table's rows (column 0) at `lower`, then every mutation
+    /// above it as `(commit_ts, row sequence, value or None for a delete)`.
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub(crate) struct Log {
-        pub entries: std::sync::Arc<Vec<(Timestamp, u64)>>,
+        pub base: std::sync::Arc<BTreeMap<u64, i64>>,
+        pub entries: std::sync::Arc<Vec<Entry>>,
         pub lower: Timestamp,
     }
+
+    /// One logged mutation.
+    pub(crate) type Entry = (Timestamp, u64, Option<i64>);
 
     impl HasLower for Log {
         fn lower(&self) -> Timestamp {
@@ -249,9 +271,32 @@ pub(crate) mod testing {
         pub fn at(&self, ts: Timestamp) -> Vec<(Timestamp, u64)> {
             self.entries
                 .iter()
-                .copied()
-                .filter(|(t, _)| *t <= ts)
+                .filter(|(t, _, _)| *t <= ts)
+                .map(|(t, seq, _)| (*t, *seq))
                 .collect()
+        }
+
+        /// The rows `(sequence, column 0)` visible at `ts` (`ts ≥ lower`).
+        pub fn rows(&self, ts: Timestamp) -> Vec<(u64, i64)> {
+            let mut rows = (*self.base).clone();
+            for (_, seq, value) in self.entries.iter().filter(|(t, _, _)| *t <= ts) {
+                match value {
+                    Some(v) => rows.insert(*seq, *v),
+                    None => rows.remove(seq),
+                };
+            }
+            rows.into_iter().collect()
+        }
+    }
+
+    /// Column 0 of a put, `None` for a delete.
+    pub(crate) fn value(op: &MutationOp) -> Option<i64> {
+        match op {
+            MutationOp::Put(row) => match row.values()[0] {
+                Value::Int64(v) => Some(v),
+                _ => Some(0),
+            },
+            MutationOp::Delete => None,
         }
     }
 
@@ -271,7 +316,8 @@ pub(crate) mod testing {
         pub rep: RepId,
         pub table: TableId,
         pub shared: Arc<LogShared>,
-        pub entries: Vec<(Timestamp, u64)>,
+        pub base: std::sync::Arc<BTreeMap<u64, i64>>,
+        pub entries: Vec<Entry>,
         pub lower: Timestamp,
         /// Panics in the apply of this commit (loom models; engines use the injection hook).
         pub panic_at: Option<Timestamp>,
@@ -294,6 +340,7 @@ pub(crate) mod testing {
                 rep,
                 table,
                 shared,
+                base: std::sync::Arc::default(),
                 entries: Vec::new(),
                 lower,
                 panic_at: None,
@@ -303,6 +350,7 @@ pub(crate) mod testing {
 
         fn root(&self) -> Arc<Root<Log>> {
             Arc::new(Root::Live(Log {
+                base: self.base.clone(),
                 entries: std::sync::Arc::new(self.entries.clone()),
                 lower: self.lower,
             }))
@@ -331,21 +379,21 @@ pub(crate) mod testing {
             };
             let ts = c.commit_ts;
             assert!(
-                self.entries.last().is_none_or(|(t, _)| *t < ts),
+                self.entries.last().is_none_or(|(t, _, _)| *t < ts),
                 "records arrive in commit order"
             );
-            let mine: Vec<u64> = c
+            let mine: Vec<(u64, Option<i64>)> = c
                 .mutations
                 .iter()
                 .filter(|m| m.table == self.table)
-                .map(|m| m.row_id.sequence)
+                .map(|m| (m.row_id.sequence, value(&m.op)))
                 .collect();
-            for (i, seq) in mine.iter().enumerate() {
+            for (i, (seq, value)) in mine.iter().enumerate() {
                 if i == mine.len() / 2 {
                     injection_point();
                     assert!(self.panic_at != Some(ts), "{}", super::INJECTED_PANIC);
                 }
-                self.entries.push((ts, *seq));
+                self.entries.push((ts, *seq, *value));
             }
         }
 
