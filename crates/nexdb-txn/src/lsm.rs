@@ -765,6 +765,11 @@ pub struct LsmStatus {
     pub memtable_bytes: usize,
     /// Trees whose compaction met corrupt data and stopped (`[rows, keys]`).
     pub corrupt: [bool; 2],
+    /// Run metadata pinned by the published `Version` (index, filter and properties of every
+    /// run; the memory budget's quarter, Phase 13b "Memory budget").
+    pub metadata_bytes: usize,
+    /// Bytes of the run files the published `Version` names (both trees).
+    pub run_bytes: u64,
 }
 
 /// Test hook run inside `installed` between the `Version` build and the root swap.
@@ -1139,6 +1144,11 @@ impl LsmAuthority {
             active_bytes: root.mem.bytes,
             memtable_bytes: Self::memtables_of(&root),
             corrupt,
+            metadata_bytes: root.version.metadata_bytes(),
+            run_bytes: [root.version.rows(), root.version.keys()]
+                .iter()
+                .flat_map(|levels| (0..LEVELS).map(|l| levels.level_bytes(l)))
+                .sum(),
         }
     }
 
@@ -1378,11 +1388,16 @@ impl LsmAuthority {
         if let Some(hook) = hook {
             hook();
         }
+        let written = out.stats.bytes_written;
         match self.install_flush(manifest, &f, out, &files) {
             Ok(()) => {
                 state.failures = 0;
                 self.flushes.fetch_add(1, Ordering::Relaxed);
                 self.env.counters.flushes.fetch_add(1, Ordering::Relaxed);
+                self.env
+                    .counters
+                    .flush_bytes
+                    .fetch_add(written, Ordering::Relaxed);
                 Ok(FlushStep::Installed)
             }
             Err(e) => {
@@ -1778,6 +1793,10 @@ impl LsmAuthority {
             .counters
             .compactions
             .fetch_add(1, Ordering::Relaxed);
+        self.env
+            .counters
+            .compaction_bytes
+            .fetch_add(out.stats.bytes_written, Ordering::Relaxed);
         Ok(true)
     }
 

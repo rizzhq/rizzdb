@@ -347,6 +347,30 @@ impl<'e> Txn<'e> {
         self.guarded(Some(t), || self.scan_unguarded(t))
     }
 
+    /// One chunk of the snapshot's committed rows in `RowId` order: at most `max` rows after
+    /// `after` ([`Authority::scan_chunk`]; `resume_after` continues it). For bounded `RowId`
+    /// range reads of large tables (Phase 13b item 8); unlike [`Txn::scan`] it does not overlay
+    /// this transaction's own writes, so a transaction that wrote `t` gets
+    /// `Error::Unsupported`.
+    ///
+    /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
+    pub fn scan_chunk(
+        &self,
+        t: TableId,
+        after: Option<RowId>,
+        max: usize,
+    ) -> Result<nexdb_core::RowChunk> {
+        if self.writes.keys().any(|(w, _)| *w == t) {
+            return Err(Error::Unsupported {
+                message: "scan_chunk of a table this transaction wrote".to_owned(),
+            });
+        }
+        self.guarded(Some(t), || {
+            let ((), authority) = self.resolve(t, |_| Ok(()))?;
+            authority.scan_chunk(self.snapshot.read_ts, after, max)
+        })
+    }
+
     /// The overlaid rows with key in `range`, in key order (Phase 3).
     ///
     /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.

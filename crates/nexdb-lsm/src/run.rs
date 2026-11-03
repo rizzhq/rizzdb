@@ -1223,20 +1223,33 @@ impl RunHandle {
         hash: u64,
         at: Timestamp,
     ) -> Result<Option<(Timestamp, Option<RunValue>)>> {
-        if !self.may_contain(key, hash) {
+        if !(*self.props.min_key <= *key && *key <= *self.props.max_key) {
+            return Ok(None);
+        }
+        let passed = self.filter.may_contain(hash);
+        if let Some(cache) = &self.cache {
+            cache.count_filter_probe(passed);
+        }
+        if !passed {
             return Ok(None);
         }
         let seek = Seek::At(key, at);
         let before = seek.before();
-        let Some(b) = self.index.search(&before) else {
-            return Ok(None);
+        let found = match self.index.search(&before) {
+            None => None,
+            Some(b) => {
+                let block = self.block(b)?;
+                let i = block.search(&before);
+                (i < block.len() && block.key(i) == key)
+                    .then(|| (block.ts(i), block.value(i).cloned()))
+            }
         };
-        let block = self.block(b)?;
-        let i = block.search(&before);
-        Ok(
-            (i < block.len() && block.key(i) == key)
-                .then(|| (block.ts(i), block.value(i).cloned())),
-        )
+        if found.is_none()
+            && let Some(cache) = &self.cache
+        {
+            cache.count_filter_false_positive();
+        }
+        Ok(found)
     }
 }
 

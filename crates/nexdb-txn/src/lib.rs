@@ -1008,6 +1008,12 @@ impl EngineInner {
         Ok(n)
     }
 
+    /// **Measurement only:** the LSM block cache's counters (hits, misses, evictions, held
+    /// bytes, Bloom filter probes; Phase 13b exit criterion 9).
+    pub fn lsm_cache_stats(&self) -> nexdb_lsm::cache::CacheStats {
+        self.lsm_env.cache.stats()
+    }
+
     /// **Test only:** the LSM counters of `table` (`None`: not an LSM table).
     #[doc(hidden)]
     pub fn lsm_status(&self, table: TableId) -> Option<LsmStatus> {

@@ -123,3 +123,42 @@ fn latency_run_records_segment_size_and_anatomy() {
         "{commit:?}"
     );
 }
+
+/// The item 8 harnesses run at a tiny scale: LSM vs reference reads (with Bloom and cache
+/// counters), the help-path tail without an executor, and the larger-than-memory run with its
+/// digest verification after a reopen.
+#[test]
+#[allow(clippy::disallowed_methods)] // the harness test owns its scratch directory
+fn item_8_harnesses_complete_at_small_scale() {
+    for storage in [nexdb_txn::RowStorage::Reference, nexdb_txn::RowStorage::Lsm] {
+        let reports = experiments::lsm_reads(5_000, 200, 1, storage);
+        assert_eq!(reports.len(), 2);
+        for r in &reports {
+            let by_key = &r.reads["point by key"];
+            assert!((by_key.rows_per_op - 1.0).abs() < f64::EPSILON, "{r:?}");
+            assert!(r.reads["RowId range of 100"].rows_per_op > 50.0, "{r:?}");
+            if storage == nexdb_txn::RowStorage::Lsm {
+                assert!(by_key.blocks_per_op >= 1.0, "{r:?}");
+            }
+        }
+    }
+    let tail = experiments::help_tail(20_000, 1);
+    assert_eq!(tail.all.1, 20_000);
+    let dir = std::env::temp_dir().join(format!("nexdb-ltm-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let report = nexdb_bench::ltm::larger_than_memory(
+        &nexdb_bench::ltm::LtmOptions {
+            dir: dir.clone(),
+            budget: 4 << 20,
+            data: 4 << 20,
+            workload: Duration::from_secs(2),
+            commit_rate: 1_000.0,
+            seed: 1,
+        },
+        &|| 0,
+    );
+    assert!(report.load.1 >= 4 << 20);
+    assert_eq!(report.verified.1, report.verified.2);
+    assert!(report.workload.0 > 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}

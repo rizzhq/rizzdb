@@ -1058,3 +1058,63 @@ fn a_panicked_checkpoint_task_hands_its_checkpoints_to_the_storage_tasks() {
     assert_eq!(keys_of(&e, t).len(), rows + 300);
     assert_eq!(x.panics().len(), 1);
 }
+
+/// Item 8's read measurements: `Txn::scan_chunk` reads bounded `RowId` ranges (and refuses a
+/// table the transaction wrote), and point reads count Bloom probes, negatives and false
+/// positives in the block cache's counters; the status reports run metadata and run bytes.
+#[test]
+fn scan_chunk_and_bloom_counters() {
+    let engine = Engine::create(Arc::new(SimVfs::new(1)), config(4_096)).unwrap();
+    let (t, _) = engine.create_table(table("t")).unwrap();
+    for batch in 0..4 {
+        let mut tx = engine.begin();
+        for k in 0..100 {
+            tx.insert(t, row(batch * 1_000 + k * 2)).unwrap();
+        }
+        tx.commit().unwrap();
+        engine.checkpoint().unwrap(); // one flushed run per batch
+    }
+    let status = engine.lsm_status(t).unwrap();
+    assert!(
+        status.metadata_bytes > 0 && status.run_bytes > 0,
+        "{status:?}"
+    );
+    let before = engine.lsm_cache_stats();
+    let tx = engine.begin_read_only();
+    for k in 0..200 {
+        // Even keys of the first batch exist, odd ones fall in its run's key range only.
+        let got = tx.get_by_pk(t, &Value::Int64(k)).unwrap();
+        assert_eq!(got.is_some(), k % 2 == 0);
+    }
+    let after = engine.lsm_cache_stats();
+    let probes = after.filter_probes - before.filter_probes;
+    let negatives = after.filter_negatives - before.filter_negatives;
+    let fps = after.filter_false_positives - before.filter_false_positives;
+    assert!(
+        probes >= 199,
+        "every key in a run's range probes its filter: {probes}"
+    );
+    assert!(
+        negatives + fps >= 99,
+        "absent keys: {negatives} negatives, {fps} false positives"
+    );
+    let mut after_id = None;
+    let mut rows = 0;
+    loop {
+        let chunk = tx.scan_chunk(t, after_id, 7).unwrap();
+        assert!(chunk.rows.len() <= 7);
+        rows += chunk.rows.len();
+        match chunk.resume_after {
+            None => break,
+            next => after_id = next,
+        }
+    }
+    assert_eq!(rows, 400);
+    drop(tx);
+    let mut tx = engine.begin();
+    tx.insert(t, row(1)).unwrap();
+    assert!(matches!(
+        tx.scan_chunk(t, None, 10),
+        Err(Error::Unsupported { .. })
+    ));
+}
