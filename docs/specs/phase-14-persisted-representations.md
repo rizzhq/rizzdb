@@ -855,7 +855,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer
 
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
-| 1 | `nexdb-column`: FOR-packed row ids per block in `Segment`; `SegmentBuilder` (streaming, insertion-order Text codes remapped at `finish`); `Segment::build` via the builder; `Segment::heap_bytes`; `DeltaRoot::merge_cursor`. Engine builds stream: `ProjectionBuild`, compaction `build_segment`, `IndexBuild` without collecting rows | Builder and packed-row-id proptests; `merge_cursor` proptest; existing projection, swap and index tests unchanged; a 200 000-row handover build's transient heap ≤ final representation + 2 chunks (counting allocator in `nexdb-memory` self-test) | — | Pending | |
+| 1 | `nexdb-column`: FOR-packed row ids per block in `Segment`; `SegmentBuilder` (streaming, insertion-order Text codes remapped at `finish`); `Segment::build` via the builder; `Segment::heap_bytes`; `DeltaRoot::merge_cursor`. Engine builds stream: `ProjectionBuild`, compaction `build_segment`, `IndexBuild` without collecting rows | Builder and packed-row-id proptests; `merge_cursor` proptest; existing projection, swap and index tests unchanged; a 200 000-row handover build's transient heap ≤ final representation + 2 chunks (counting allocator in `nexdb-memory` self-test) | — | Implemented | `8f39846` |
 | 2 | Segment file format (`nexdb_column::file`): `write_segment_file` (two-pass Text, from a `MergeCursor`), `load_segment_file` with S1–S12; `nexdb-column` → `nexdb-log` path dependency | Segment-file round trip, corruption and decode-rule tests (exit 1, segment part) | 1, 3 | Pending | |
 | 3 | `nexdb-log`: manifest kind 5 (`DerivedState::Persisted`, decode rules), `min_replay_from`/`files()`/`retire_replaced` with derived files, `FileKind::Segment` and `FileKind::Index`, plan checks, `ReplayTarget::derived_replay_from` and replay routing, lease term, `RecoveryReport` fields; `FixtureBuilder` writes derived entries and files | Manifest tests (exit 1, manifest part); routing unit tests (record applied only to derived; validated only for tables); retention unit test (exit 4a) | — | Pending | |
 | 4 | Index file and writer reconstruction (`nexdb-txn`): write from `IndexRoot`, `IndexWriter::from_file` (X1–X10, inversion, `UNKNOWN`), replay-exact apply, end-of-replay settle (point reads and ordered-scan paths); `check_writer` strengthened (bits of a D row = its dirty codes; clean rows exact) and the debug assertion; index `heap_bytes` | Index-file round trip and corruption tests (exit 1, index part); replay-exact + settle proptest; settle-path equivalence | 3 | Pending | |
@@ -874,6 +874,58 @@ commits.
 ## Implementation notes
 
 Clarifications made during implementation (added by implementation commits).
+
+**Item 1** (`8f39846`). Each point below is decided by agent judgment (delegated 2026-11-02)
+unless the spec fixed it.
+
+- **Every column is stored per block**, not only the row ids: a block holds its row ids (`base`
+  plus FOR-packed offsets), and per column its validity (`Vec<bool>`) and data (`Int64` base +
+  packed offsets, `Text` packed codes, `Float64`/`Bool`/`Json` plain vectors); the sorted
+  dictionaries stay per column. The builder then seals a block without ever growing a
+  whole-column vector (no doubling slack, no reallocation copies during a build), and the
+  in-memory layout matches the file's blocks (item 2). Public signatures and results are
+  unchanged; `Segment::block_rows()` is new (for item 2's writer).
+- **The builder buffers typed values, not `Value`s:** per open block the row sequences, per
+  column a typed vector and validity; zone maps are updated on `push`. This is less than the
+  spec's "one block of values". `Text` codes are insertion-order codes of a per-column
+  `HashMap<Arc<str>, u64>`; `finish` sorts the dictionary and repacks each block's codes.
+  NULL slots keep code 0 and offset 0, as before.
+- **Partition 0 only:** `Segment::build` and `SegmentBuilder::push` assert partition 0 and
+  strictly ascending, unique ids (`build` sorts first). `position` of an id in another
+  partition is `None`, and its `insertion_point` is `len()`, since partition 0 sorts first. The
+  old `insertion_points_match_partition_points` test lost its partition-1 rows but keeps the
+  partition-1 and partition-2 probes.
+- **`MergeCursor::next_chunk(max)`** returns an empty vector only at the end (for `max ≥ 1`).
+  Its proptest lives in `generation.rs` because it reuses that module's swap helpers
+  (compactions at `max(H, t0)` and rewrites at `H`, swapped in through `GenerationBuild`).
+- **`scan_in_chunks` stays**, for `Authority::scan`, transaction scans and tests. No build uses
+  it any more.
+- **The build-transient self-test** (`nexdb-memory build-transient`, run by the `nexdb-bench`
+  test `handover_builds_stream_within_two_chunks`) loads 200 000 `items` rows. It warms the LSM
+  caches with one full chunked scan, then builds the projection `(id, category, value)` and the
+  index on `category` through the handover, with no executor and nothing committing. A thread
+  polls the counting allocator during each build. "Transient" is the peak minus the heap once
+  attached. "Chunk" is one `work_batch` scan chunk **including its rows** (`Arc<[Value]>` and
+  their strings), as an LSM read decodes them. The in-memory authority shares row values with a
+  chunk, so the allocator sees only the chunk's vector there (39 KiB, also printed). The full
+  chunk is 189 KiB, so the bound is 379 KiB.
+- **Measurements** (200 000 rows, release; the same self-test run on the code before this
+  item):
+
+  | Build | Before (collect-all) | After (streaming) |
+  | --- | --- | --- |
+  | Projection build transient | 29 087 KiB | 118 KiB |
+  | Index build transient | 8 192 KiB | 35 KiB |
+  | Projection segment after build | 11 881 KiB (59 B/row) | 1 914 KiB (9.6 B/row) |
+
+  The old segment was larger than its 16-byte `RowId`s explain. `Segment::build` collected
+  `row_ids` from `rows.into_iter()`, and that in-place collect reused the 40-byte-per-entry
+  buffer of the row vector (≈ 10 MiB at 262 144 capacity) without shrinking it. The builder
+  removes this.
+- **Must-fail checks** (by hand, reverted): (1) remapping `Text` codes to their insertion codes
+  in `finish` fails `segments_round_trip` and `builder_equals_the_unpacked_form`; (2) letting
+  the merge cursor take entries up to `ts + 1` fails `merge_cursor_equals_merge_scan`; (3) the
+  self-test on the pre-item code exceeds its bound (table above).
 
 ## Review log
 
