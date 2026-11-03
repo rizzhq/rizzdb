@@ -6,6 +6,8 @@
 
 #![allow(clippy::unwrap_used)]
 
+mod index;
+
 use nexdb_core::{Error, Result, Timestamp};
 
 use crate::clock::{MonoTime, SimClock};
@@ -71,29 +73,19 @@ pub(crate) fn exact_or_too_old<R>(outcome: Result<R>, exact: impl FnOnce(R)) {
     }
 }
 
-/// The Phase 10 model over the Phase 10 index and projection delta: a reader (index capture
-/// at 2; delta merge at 2 under the projection lock, refused below the pruned bound) against
-/// GC (per-row index prune, delta coverage raise and one-entry prune steps).
+/// The Phase 10 model over the Phase 10 projection delta: a reader (delta merge at 2 under the
+/// projection lock, refused below the pruned bound) against GC (delta coverage raise and
+/// one-entry prune steps). Its index half moved to `index.rs` with Phase 11 item 7.
 #[test]
 fn loom_excluded_reader_never_sees_pruned_representations() {
     use nexdb_column::{DeltaStore, Overlay, Segment};
     use nexdb_core::{DataType, PartitionId, RowId, Value};
-    use nexdb_log::Record;
 
-    use crate::index::loom_tests::{T, commit, setup};
-    use crate::index::{IndexStats, capture, row_keeps};
-    use crate::locks::LockStats;
     use crate::sync::{RwLock, read, write};
 
     let mut builder = loom::model::Builder::new();
     builder.preemption_bound = Some(3);
     builder.check(|| {
-        let (store, mut index, sub) = setup(); // row 0 = "a" at 2, index built at 2
-        let stats = std::sync::Arc::new(IndexStats::default());
-        let record = commit(3, "b");
-        store.apply_commit(&record);
-        sub.push(std::sync::Arc::new(Record::Commit(record)));
-        index.pump(8, &stats); // bits a and b, row 0 dirty since 3
         // A projection delta of row 0: values 2 at 2, 3 at 3, over an empty segment.
         let segment = Segment::build(Timestamp::new(1), &[DataType::Int64], 4, Vec::new());
         let mut delta = DeltaStore::for_segment(&segment);
@@ -105,26 +97,10 @@ fn loom_excluded_reader_never_sees_pruned_representations() {
             );
         }
         let projection = Arc::new(RwLock::new((delta, Timestamp::ZERO)));
-        let index = Arc::new(RwLock::new(index));
         let guarded = Guarded::new(2, 3);
-        let authority = store.authority(T).clone();
-        let (ix, pr, g, st) = (
-            index.clone(),
-            projection.clone(),
-            guarded.clone(),
-            stats.clone(),
-        );
+        let (pr, g) = (projection.clone(), guarded.clone());
         let gc = loom::thread::spawn(move || {
             let h = g.exclude_and_horizon();
-            let def = read(&ix).def.clone();
-            let epoch = write(&ix).begin_prune(h).unwrap();
-            let batch: Vec<u64> = read(&ix)
-                .prune_batch(h, None, 1)
-                .iter()
-                .map(|(_, s)| *s)
-                .collect();
-            let (applied, keep) = row_keeps(&*authority, &def, h, &batch);
-            write(&ix).apply_row_prune(epoch, h, applied, &batch, &keep, &st);
             {
                 let mut w = write(&pr);
                 w.1 = w.1.max(h);
@@ -133,26 +109,14 @@ fn loom_excluded_reader_never_sees_pruned_representations() {
         });
         let at = guarded.at();
         let outcome = guarded.read(|| {
-            let bit = capture(&LockStats::default(), &index, at).map(|c| {
-                c.bitmaps
-                    .get(&Value::text("a"))
-                    .is_some_and(|b| b.contains(0))
-            });
-            let rows = {
-                let p = read(&projection);
-                (p.1 <= at).then(|| {
-                    p.0.merge_scan(&segment, at, &[0], None, &Overlay::new())
-                        .0
-                        .rows()
-                })
-            };
-            (bit, rows)
+            let p = read(&projection);
+            (p.1 <= at).then(|| {
+                p.0.merge_scan(&segment, at, &[0], None, &Overlay::new())
+                    .0
+                    .rows()
+            })
         });
-        exact_or_too_old(outcome, |(bit, rows)| {
-            assert!(
-                bit.expect("covered while live"),
-                "row 0 = a at 2 has its bit"
-            );
+        exact_or_too_old(outcome, |rows| {
             assert_eq!(
                 rows.expect("covered while live"),
                 vec![(RowId::new(PartitionId::ZERO, 0), vec![Value::Int64(2)])],

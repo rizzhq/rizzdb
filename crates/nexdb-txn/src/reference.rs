@@ -545,6 +545,7 @@ impl Authority for RefAuthority {
         let column = column.index();
         let mut batch = RetainedBatch {
             applied_through: v.applied_through,
+            pruned_at: v.lower,
             ..RetainedBatch::default()
         };
         let mut work = 0;

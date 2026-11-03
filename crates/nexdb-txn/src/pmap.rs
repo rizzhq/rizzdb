@@ -7,10 +7,6 @@
 //! Nodes use `std::sync::Arc`, not the loom shim: they are immutable once published, and they
 //! reach readers only through a root cell, which is the synchronization point loom models.
 
-// Used by the index once it switches to the persistent root (Phase 11 item 7); until then
-// only the tests use these types.
-#![allow(dead_code)]
-
 use std::fmt;
 use std::ops::{Bound, RangeBounds};
 use std::sync::Arc;
@@ -265,6 +261,7 @@ impl<K, V> Default for PMap<K, V> {
 
 impl<K: Ord + Clone, V: Clone> PMap<K, V> {
     /// An empty map.
+    #[cfg_attr(not(test), allow(dead_code))] // map API; the index uses `default`
     pub fn new() -> Self {
         Self::default()
     }
@@ -378,6 +375,7 @@ impl<K: Ord + Clone, V: Clone> PMap<K, V> {
     }
 
     /// Whether the map is empty.
+    #[cfg_attr(not(test), allow(dead_code))] // map API; the index uses `len`
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }

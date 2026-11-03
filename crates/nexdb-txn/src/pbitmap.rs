@@ -4,10 +4,6 @@
 //! container (≤ 8 KiB). `RoaringTreemap` cannot share containers between bitmaps, hence this
 //! type (roaring-rs keeps them in a private `Vec`).
 
-// Used by the index once it switches to the persistent root (Phase 11 item 7); until then
-// only the tests use these types.
-#![allow(dead_code)]
-
 use std::fmt;
 use std::sync::Arc;
 

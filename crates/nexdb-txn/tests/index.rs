@@ -232,7 +232,10 @@ fn index_scan_fetches_from_a_projection_or_the_store() {
 fn lookup_and_facets_with_recheck_and_overlay() {
     let e = engine(1_000);
     insert(&e, &[(1, "a"), (2, "a"), (3, "b"), (4, "c")]);
-    assert_eq!(e.index_lifecycle(I), Some(nexdb_txn::Lifecycle::Registered));
+    assert_eq!(
+        e.index_lifecycle(I),
+        Some(nexdb_txn::SyncLifecycle::Registered)
+    );
     assert!(e.wait_for_index(I, e.visible_ts(), WAIT));
     set_cat(&e, 1, "b"); // stale bit 1 under "a"
     delete(&e, 4); // stale bit 4 under "c"
@@ -285,8 +288,11 @@ fn lookup_and_facets_with_recheck_and_overlay() {
     }
 }
 
+/// Before its first attach an index answers `NotCovered` at once (coverage `None`) and the scan
+/// path answers; once attached it is synchronous: every fresh snapshot is covered without
+/// waiting (Phase 11 exit criterion 1).
 #[test]
-fn lagging_index_is_not_covered_and_the_scan_path_answers() {
+fn an_unattached_index_is_not_covered_and_an_attached_one_covers_fresh_snapshots() {
     let e = engine(1_000);
     insert(&e, &[(1, "a")]);
     let tx = e.begin();
@@ -297,38 +303,42 @@ fn lagging_index_is_not_covered_and_the_scan_path_answers() {
     assert_eq!(tx.lookup_by_scan(I, &Value::text("a")).unwrap().len(), 1);
     drop(tx);
     assert!(e.wait_for_index(I, e.visible_ts(), WAIT));
-    insert(&e, &[(2, "a")]);
-    let tx = e.begin();
-    assert!(matches!(
-        tx.index_lookup(I, &Value::text("a")),
-        Err(Error::NotCovered {
-            coverage: Some(_),
-            ..
-        })
-    ));
-    drop(tx);
-    assert!(e.wait_for_index(I, e.visible_ts(), WAIT));
-    assert_eq!(e.index_lifecycle(I), Some(nexdb_txn::Lifecycle::Ready));
-    assert_same(&e, e.visible_ts());
+    assert_eq!(
+        e.index_lifecycle(I),
+        Some(nexdb_txn::SyncLifecycle::Attached)
+    );
+    for k in 2..20 {
+        let ts = insert(&e, &[(k, if k % 2 == 0 { "a" } else { "b" })]);
+        assert_eq!(
+            e.index_coverage(I).unwrap().upper,
+            ts,
+            "no maintenance step"
+        );
+        assert_same(&e, ts);
+    }
 }
 
+/// A rebuild request retires the writer: the index is `Registered` with an empty root until
+/// its task rebuilds it through the handover (whose subscription ends at the attach).
 #[test]
-fn rebuild_cancels_the_subscription_and_rebuilds() {
+fn rebuild_retires_the_writer_and_rebuilds() {
     let e = engine(1_000);
     insert(&e, &[(1, "a"), (2, "b")]);
     assert!(e.wait_for_index(I, e.visible_ts(), WAIT));
+    assert_eq!(e.subscription_count(), 0, "attached: no subscription");
     let old = e.read_at(e.visible_ts()).unwrap();
-    assert_eq!(e.subscription_count(), 1);
     e.rebuild_index(I);
-    assert_eq!(e.index_lifecycle(I), Some(nexdb_txn::Lifecycle::Registered));
-    insert(&e, &[(3, "a")]);
     assert_eq!(
-        e.subscription_count(),
-        0,
-        "the cancelled subscription is dropped"
+        e.index_lifecycle(I),
+        Some(nexdb_txn::SyncLifecycle::Registered)
     );
+    assert!(matches!(
+        old.index_lookup(I, &Value::text("a")),
+        Err(Error::NotCovered { coverage: None, .. })
+    ));
+    insert(&e, &[(3, "a")]);
     assert!(e.wait_for_index(I, e.visible_ts(), WAIT));
-    assert_eq!(e.subscription_count(), 1);
+    assert_eq!(e.subscription_count(), 0);
     assert!(
         !e.wait_for_index(I, old.snapshot().read_ts, WAIT),
         "below the rebuilt Tb: permanent"
@@ -339,11 +349,14 @@ fn rebuild_cancels_the_subscription_and_rebuilds() {
     ));
     assert_same(&e, e.visible_ts());
     assert_eq!(stat(&e, |s| &s.rebuilds), 1);
+    assert_eq!(stat(&e, |s| &s.resets), 1);
     assert_eq!(stat(&e, |s| &s.builds), 2);
 }
 
+/// An attached index is applied in the commit section: a full commit-stream queue (capacity 2)
+/// no longer disconnects it (Phase 11).
 #[test]
-fn disconnect_resets_and_rebuilds() {
+fn a_full_stream_does_not_disconnect_an_attached_index() {
     let e = engine(2);
     insert(&e, &[(1, "a")]);
     assert!(e.wait_for_index(I, e.visible_ts(), WAIT));
@@ -351,8 +364,11 @@ fn disconnect_resets_and_rebuilds() {
         insert(&e, &[(k, "b")]);
     }
     e.maintain();
-    assert_eq!(stat(&e, |s| &s.resets), 1);
-    assert!(e.wait_for_index(I, e.visible_ts(), WAIT));
+    assert_eq!(stat(&e, |s| &s.resets), 0);
+    assert_eq!(
+        e.index_lifecycle(I),
+        Some(nexdb_txn::SyncLifecycle::Attached)
+    );
     assert_same(&e, e.visible_ts());
 }
 
@@ -382,21 +398,43 @@ fn gc_prunes_bits_but_keeps_those_a_retained_version_needs() {
     assert_eq!(e.index_coverage(I).unwrap().lower, e.horizon());
 }
 
-/// Review of items 6b–10, finding 7: a dirty row whose change after the horizon is not pumped
-/// yet (the index lags) is in the prune batch, and its bit for the version visible at the
-/// horizon is kept although that value is not its latest ("kept for an older retained
-/// version"). Since the per-row prune, the differential suites reach this path only through
-/// index lag; here the pump is withheld deterministically.
+/// Sets a prune hook that, the first time it runs, updates row `key` to `cat` (between the
+/// batch selection and the keep-set capture); returns whether it fired.
+fn change_in_first_prune_step(
+    e: &Engine,
+    key: i64,
+    cat: &'static str,
+) -> Arc<std::sync::atomic::AtomicBool> {
+    let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let f = fired.clone();
+    e.set_index_prune_hook(
+        I,
+        Some(Box::new(move |e, _| {
+            if !f.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                let mut tx = e.begin();
+                let (rid, _) = tx.get_by_pk(T, &Value::Int64(key)).unwrap().unwrap();
+                tx.update(T, rid, row(key, cat)).unwrap();
+                tx.commit().unwrap();
+            }
+        })),
+    );
+    fired
+}
+
+/// Review of items 6b–10, finding 7, under synchronous apply: a dirty row selected for a prune
+/// batch (last touched at or below the horizon) that a commit changes before its keep-set is
+/// captured keeps its bit for the version visible at the horizon although that value is not
+/// its latest ("kept for an older retained version"); its newer bits stay and it stays dirty.
 #[test]
-fn a_lagging_index_keeps_the_bit_of_the_version_at_the_horizon() {
+fn a_row_changed_after_its_batch_keeps_the_bit_of_the_version_at_the_horizon() {
     let e = engine(1_000);
     insert(&e, &[(1, "a"), (2, "a")]);
     assert!(e.wait_for_index(I, e.visible_ts(), WAIT)); // built: exact bits
-    set_cat(&e, 1, "c");
-    assert!(e.wait_for_index(I, e.visible_ts(), WAIT)); // pumped: row 1 dirty, a and c
+    set_cat(&e, 1, "c"); // row 1 dirty: a and c
     let pin = e.read_at(e.visible_ts()).unwrap(); // the horizon: 1 = c
-    set_cat(&e, 1, "b"); // after the horizon; no pump (no executor, no maintain)
+    let fired = change_in_first_prune_step(&e, 1, "b"); // after the horizon
     e.gc();
+    assert!(fired.load(std::sync::atomic::Ordering::Relaxed));
     assert_eq!(
         stat(&e, |s| &s.bits_pruned),
         1,
@@ -409,9 +447,52 @@ fn a_lagging_index_keeps_the_bit_of_the_version_at_the_horizon() {
     );
     assert_eq!(stat(&e, |s| &s.prune_rounds_kept_for_older), 1);
     assert_same(&e, pin.snapshot().read_ts);
+    assert_same(&e, e.visible_ts());
     drop(pin);
-    assert!(e.wait_for_index(I, e.visible_ts(), WAIT));
+    e.set_index_prune_hook(I, None);
     e.gc();
+    assert_eq!(stat(&e, |s| &s.bits_pruned), 2, "then 1 under c");
+    assert_same(&e, e.visible_ts());
+}
+
+/// Phase 11 spec review 2, finding 2: a row whose versions `a`, `b` are at or below `H1` and
+/// `c` above it is pruned at `H1` (bits `x` and `a` removed; `b` and `c` kept, and their codes
+/// stay in the row's value set), then GC at `H2 ≥ ts(c)` removes `b` and settles the row;
+/// superset and exactness after each pass. `c` is committed between the batch selection and
+/// the keep-set capture of the first pass, so the row is in the `H1` batch. Fails if the
+/// first install drops the kept codes (`b` would stay set on a clean row).
+#[test]
+fn a_row_unsettled_across_two_passes_is_settled_by_the_second() {
+    let e = engine(1_000);
+    insert(&e, &[(1, "x"), (2, "x")]);
+    assert!(e.wait_for_index(I, e.visible_ts(), WAIT));
+    set_cat(&e, 1, "a");
+    set_cat(&e, 1, "b");
+    let h1 = e.read_at(e.visible_ts()).unwrap(); // 1 = b at H1
+    let fired = change_in_first_prune_step(&e, 1, "c");
+    e.gc();
+    assert!(fired.load(std::sync::atomic::Ordering::Relaxed));
+    e.set_index_prune_hook(I, None);
+    assert_eq!(
+        stat(&e, |s| &s.bits_pruned),
+        2,
+        "x and a: no retained version at H1 has them"
+    );
+    assert_same(&e, h1.snapshot().read_ts);
+    assert_same(&e, e.visible_ts());
+    drop(h1);
+    e.gc(); // H2 = visible: b goes, the row settles
+    assert_eq!(stat(&e, |s| &s.bits_pruned), 3, "then b");
+    let before = stat(&e, |s| &s.rechecked);
+    assert_eq!(
+        e.begin().facet_counts(I).unwrap(),
+        vec![(Value::text("c"), 1), (Value::text("x"), 1)]
+    );
+    assert_eq!(
+        stat(&e, |s| &s.rechecked),
+        before,
+        "the row left D: its count needs no recheck"
+    );
     assert_same(&e, e.visible_ts());
 }
 
@@ -424,7 +505,10 @@ fn indexes_survive_recovery_as_definitions() {
     insert(&e, &[(1, "a"), (2, "b")]);
     drop(e);
     let e = Engine::open(Arc::new(vfs.crash(1)), EngineConfig::default()).unwrap();
-    assert_eq!(e.index_lifecycle(I), Some(nexdb_txn::Lifecycle::Registered));
+    assert_eq!(
+        e.index_lifecycle(I),
+        Some(nexdb_txn::SyncLifecycle::Registered)
+    );
     assert!(e.wait_for_index(I, e.visible_ts(), WAIT));
     assert_same(&e, e.visible_ts());
 }

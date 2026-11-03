@@ -41,6 +41,8 @@ pub use registry::{
     SnapshotRegistry,
 };
 pub use repr::{RepId, Representation};
+/// The lifecycle of a synchronous representation (Phase 11; indexes since item 7).
+pub use root::Lifecycle as SyncLifecycle;
 pub use store::{GcStats, PruneStep};
 pub use stream::Subscription;
 pub use synchronous::SyncStats;
@@ -202,6 +204,11 @@ pub struct EngineConfig {
     /// registration) that is waiting for the commit mutex (default 2 ms, clock seam; ADR 0016
     /// amendment 10).
     pub maintenance_priority_wait: std::time::Duration,
+    /// **Test only:** distinct values one index may intern over its lifetime (default and
+    /// maximum `u32::MAX − 1`, Phase 11 spec `ValueCodes`); exceeding it is a failed apply,
+    /// which disconnects the index (or a failed build).
+    #[doc(hidden)]
+    pub max_index_codes: u32,
 }
 
 impl Default for EngineConfig {
@@ -225,6 +232,7 @@ impl Default for EngineConfig {
             rebuild_backoff: std::time::Duration::from_millis(10),
             max_rebuilds: 5,
             maintenance_priority_wait: std::time::Duration::from_millis(2),
+            max_index_codes: u32::MAX - 1,
         }
     }
 }
@@ -250,6 +258,7 @@ impl std::fmt::Debug for EngineConfig {
             .field("rebuild_backoff", &self.rebuild_backoff)
             .field("max_rebuilds", &self.max_rebuilds)
             .field("maintenance_priority_wait", &self.maintenance_priority_wait)
+            .field("max_index_codes", &self.max_index_codes)
             .finish()
     }
 }
@@ -394,10 +403,10 @@ pub struct EngineInner {
     pub(crate) projections: projection::Projections,
     /// Run-wide projection counters.
     pub(crate) projection_stats: ProjectionStats,
-    /// Bitmap index states (map lock is a leaf).
+    /// Bitmap indexes (map lock is a leaf).
     pub(crate) indexes: index::Indexes,
-    /// Run-wide index counters.
-    pub(crate) index_stats: IndexStats,
+    /// Run-wide index counters (shared with the index writers).
+    pub(crate) index_stats: std::sync::Arc<IndexStats>,
     /// Run-wide counters of the synchronous framework (Phase 11).
     pub(crate) sync_stats: SyncStats,
     /// Maintenance installs waiting for the commit mutex (maintenance priority, ADR 0016
@@ -524,10 +533,7 @@ impl EngineInner {
         let indexes = meta
             .indexes
             .values()
-            .map(|(def, _)| {
-                let state = index::IndexState::new(def.clone());
-                (def.id, Arc::new(RwLock::new(state)))
-            })
+            .map(|(def, _)| (def.id, Arc::new(index::IndexShared::new(def.clone()))))
             .collect();
         let inject_rep_panic = config.inject_rep_panic;
         let background = AtomicBool::new(config.executor.is_some());
@@ -548,7 +554,7 @@ impl EngineInner {
             projections: RwLock::new(projections),
             projection_stats: ProjectionStats::default(),
             indexes: RwLock::new(indexes),
-            index_stats: IndexStats::default(),
+            index_stats: std::sync::Arc::default(),
             sync_stats: SyncStats::default(),
             maintenance_waiting: std::sync::atomic::AtomicUsize::new(0),
             priority_gate: (std::sync::Mutex::new(()), std::sync::Condvar::new()),
@@ -878,14 +884,12 @@ impl EngineInner {
 
     /// An index's current coverage (`None` while not built).
     pub fn index_coverage(&self, i: IndexId) -> Option<nexdb_core::SnapshotInterval> {
-        let state = self.index_state(i)?;
-        self.locks.read(&state, LockClass::Index).coverage()
+        self.index_state(i)?.coverage(&self.locks)
     }
 
-    /// An index's lifecycle state.
-    pub fn index_lifecycle(&self, i: IndexId) -> Option<Lifecycle> {
-        let state = self.index_state(i)?;
-        Some(self.locks.read(&state, LockClass::Index).lifecycle)
+    /// An index's lifecycle state (Phase 11: synchronous).
+    pub fn index_lifecycle(&self, i: IndexId) -> Option<SyncLifecycle> {
+        Some(self.index_state(i)?.rep.lifecycle())
     }
 
     /// Run-wide index counters.
@@ -898,7 +902,8 @@ impl EngineInner {
         &self.sync_stats
     }
 
-    /// Resets an index (cancelling its subscription); maintenance rebuilds it. Not DDL.
+    /// Resets an index (its writer leaves the commit section); maintenance rebuilds it through
+    /// the handover; clears `Failed`. Not DDL.
     pub fn rebuild_index(&self, i: IndexId) {
         self.request_rebuild(i);
     }
@@ -942,8 +947,10 @@ impl EngineInner {
         self.wait_until_covered(
             RepId::Index(i),
             || {
+                // A `Failed` index is not rebuilt until requested: not coverable.
                 self.index_state(i)
-                    .map(|state| self.locks.read(&state, LockClass::Index).coverage())
+                    .filter(|s| s.rep.lifecycle() != SyncLifecycle::Failed)
+                    .map(|s| s.coverage(&self.locks))
             },
             ts,
             timeout,
@@ -1300,7 +1307,7 @@ impl EngineInner {
             Err(e) => panic!("engine bug: durable layer rejected a validated create_index: {e}"),
         }
         let id = def.id;
-        let state = index::IndexState::new(def.clone());
+        let shared = index::IndexShared::new(def.clone());
         let _poison = synchronous::PoisonOnUnwind(&self.poisoned);
         apply_ddl_and_publish(
             &self.locks,
@@ -1316,7 +1323,7 @@ impl EngineInner {
             },
             || {
                 // Inserted before publication, so a snapshot that sees the index finds it.
-                write(&self.indexes).insert(id, Arc::new(RwLock::new(state)));
+                write(&self.indexes).insert(id, Arc::new(shared));
                 section.sync.advance(commit_ts);
                 section.publish(&record);
             },
