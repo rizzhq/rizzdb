@@ -10,9 +10,6 @@
 //! engine ([`PoisonOnUnwind`]). Old roots and writers retired during a section are dropped
 //! after the commit mutex is released ([`Retired`]).
 
-// Items 6 and 7 add the production writers; until then only the tests attach one.
-#![allow(dead_code)]
-
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicU64 as StdAtomicU64;
@@ -126,6 +123,30 @@ pub struct SyncStats {
     pub max_attach_records: StdAtomicU64,
     /// Committers that waited for a maintenance install (maintenance priority).
     pub priority_waits: StdAtomicU64,
+    /// Generation swaps installed (compactions and rewrites; Phase 11 spec, "Generation
+    /// swaps").
+    pub swaps: StdAtomicU64,
+    /// Swaps abandoned: the source generation or the epoch changed, or the build was
+    /// cancelled.
+    pub swaps_abandoned: StdAtomicU64,
+    /// Catch-up rounds of generation builds, summed.
+    pub swap_rounds: StdAtomicU64,
+    /// Most catch-up rounds of one swap.
+    pub max_swap_rounds: StdAtomicU64,
+    /// Follower registrations (≤ N entries copied under the commit section each).
+    pub follower_registrations: StdAtomicU64,
+    /// Registrations retried because more than N entries were behind.
+    pub registration_retries: StdAtomicU64,
+    /// Most entries a follower registration copied under the commit section (≤ N).
+    pub max_follower_tail: StdAtomicU64,
+    /// Followers dropped after a panic in their append (the swap is retried later).
+    pub followers_dropped: StdAtomicU64,
+    /// Run merges installed.
+    pub run_merges: StdAtomicU64,
+    /// Most runs one run-merge install replaced (O(runs) under the commit section).
+    pub max_run_install: StdAtomicU64,
+    /// Most entries one tail seal sorted under the commit section (≤ N).
+    pub max_seal: StdAtomicU64,
     /// Index prune installs (Phase 11 item 7).
     pub prune_installs: StdAtomicU64,
     /// Codes handled by index prune installs, in total.
@@ -233,11 +254,6 @@ impl SyncReps {
     /// The attached writer of `rep`, for an install (downcast with `as_any_mut`).
     pub fn get_mut(&mut self, rep: RepId) -> Option<&mut (dyn SyncWriter + 'static)> {
         self.writers.get_mut(&rep).map(|w| &mut **w)
-    }
-
-    /// Whether `rep` has an attached writer.
-    pub fn contains(&self, rep: RepId) -> bool {
-        self.writers.contains_key(&rep)
     }
 
     /// Takes what was retired during the section (dropped after the commit mutex).

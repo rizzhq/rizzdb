@@ -10,9 +10,6 @@
 //! 2^(k−1)` on the clock seam; after `max_rebuilds` consecutive failures the representation is
 //! `Failed` until a rebuild request or a reopen.
 
-// Items 6 and 7 call the handover from their tasks; until then only the tests do.
-#![allow(dead_code)]
-
 use std::sync::atomic::Ordering as StdOrdering;
 
 use nexdb_core::Timestamp;
@@ -242,6 +239,7 @@ impl EngineInner {
             self.fail_attempt(ctl, epoch);
             return;
         };
+        debug_assert_eq!(writer.rep(), build.rep(), "a build makes its own writer");
         if ctl.epoch() != epoch {
             sub.cancel();
             self.restart(ctl, epoch);
@@ -342,6 +340,7 @@ impl EngineInner {
 /// A test-only build of the test writer ([`crate::synchronous::testing::LogWriter`]): its base
 /// is the table's rows at `Tb`, read in chunks from the authority.
 #[cfg(test)]
+#[cfg_attr(loom, allow(dead_code))] // used by the std tests only
 pub(crate) mod testing {
     use std::sync::atomic::{AtomicU32, Ordering};
 

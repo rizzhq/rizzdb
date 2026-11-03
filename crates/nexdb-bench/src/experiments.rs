@@ -455,7 +455,7 @@ pub fn v2(
     let done = AtomicBool::new(false);
     let committed_rows = AtomicUsize::new(0);
     let disconnects_before = engine.index_stats().disconnects.load(Ordering::Relaxed)
-        + engine.projection_stats().resets.load(Ordering::Relaxed);
+        + engine.sync_stats().disconnects.load(Ordering::Relaxed) as usize;
     let samples: Mutex<Vec<(Duration, Duration, Duration)>> = Mutex::new(Vec::new());
     let started = Instant::now();
     std::thread::scope(|scope| {
@@ -559,7 +559,7 @@ pub fn v2(
         ],
         growth: [growth(&at, &p, window), growth(&at, &i, window)],
         disconnects: engine.index_stats().disconnects.load(Ordering::Relaxed)
-            + engine.projection_stats().resets.load(Ordering::Relaxed)
+            + engine.sync_stats().disconnects.load(Ordering::Relaxed) as usize
             - disconnects_before,
         with_compaction,
     };

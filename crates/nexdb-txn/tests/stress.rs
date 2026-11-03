@@ -464,24 +464,27 @@ fn readers_never_see_a_partial_transfer() {
     );
 }
 
-/// Phase 4, exit criterion 6: with a real maintenance thread, concurrent writers and compaction
-/// requests, every answered column-path scan equals the row path at the same snapshot (the row
-/// path is itself verified against the model by `concurrent_transactions_match_the_model`).
+/// Phase 4, exit criterion 6, and Phase 11, exit criteria 1 and 7 (projections): with a real
+/// maintenance thread, 4 writers, GC every 2 ms (rewrites, `work_batch = 7`), compactions,
+/// run merges and checkpoints, 4 readers run forced column scans at fresh snapshots without
+/// waiting: once the projection is attached, every scan is answered and equals the row path at
+/// the same snapshot (the row path is itself verified against the model by
+/// `concurrent_transactions_match_the_model`).
 #[test]
 fn projection_scans_under_concurrency() {
     use nexdb_core::ColumnId;
     use nexdb_txn::ThreadExecutor;
-    let (mut answered, mut not_covered, mut compactions) = (0usize, 0usize, 0usize);
+    let (mut answered, mut compactions, mut rewrites, mut merges) = (0usize, 0usize, 0usize, 0u64);
     // At least 20 seeds, then more until the coverage asserted below is reached (capped): how
     // much maintenance runs between the writers' commits depends on the machine's load.
     for seed in 0..MAX_SEEDS {
-        if seed >= MIN_SEEDS && compactions >= 20 && answered >= 1_000 {
+        if seed >= MIN_SEEDS && compactions >= 20 && rewrites >= 20 && merges >= 20 {
             break;
         }
         let executor = ThreadExecutor::new();
         let config = EngineConfig {
-            stream_capacity: 64,
             block_rows: 8,
+            work_batch: 7,
             executor: Some(executor.clone()),
             ..config()
         };
@@ -491,8 +494,13 @@ fn projection_scans_under_concurrency() {
         let (p, _) = engine
             .create_projection("p", ITEMS, vec![ColumnId::ZERO, ColumnId::new(2)])
             .unwrap();
+        assert!(engine.wait_for_coverage(
+            p,
+            engine.visible_ts(),
+            std::time::Duration::from_secs(10)
+        ));
         let done = AtomicBool::new(false);
-        let (a, n) = std::thread::scope(|scope| {
+        let a = std::thread::scope(|scope| {
             let _stop = StopOnDrop(&done);
             for w in 0..4u64 {
                 let e = &engine;
@@ -510,60 +518,55 @@ fn projection_scans_under_concurrency() {
                             }
                         }
                         let _ = txn.commit();
-                        // Lets maintenance run between commits on a few busy cores.
                         std::thread::yield_now();
                     }
                 });
             }
             scope.spawn(|| {
+                let mut round = 0u32;
                 while !done.load(Ordering::Acquire) {
-                    engine.compact(p);
+                    if round.is_multiple_of(8) {
+                        engine.compact(p);
+                    }
+                    if round.is_multiple_of(16) {
+                        engine.checkpoint().unwrap();
+                    }
                     engine.gc();
+                    round += 1;
                     std::thread::sleep(std::time::Duration::from_millis(2));
                 }
             });
-            let readers: Vec<_> = (0..3)
+            let readers: Vec<_> = (0..4)
                 .map(|_| {
                     let e = &engine;
                     scope.spawn(move || {
-                        let (mut answered, mut not_covered) = (0, 0);
+                        let mut answered = 0;
                         for _ in 0..100 {
-                            let txn = e.begin();
+                            let txn = e.begin_read_only();
                             let ts = txn.snapshot().read_ts;
-                            if e.wait_for_coverage(p, ts, std::time::Duration::from_millis(200)) {
-                                match txn.scan_projection(p, None) {
-                                    Ok(batch) => {
-                                        assert_eq!(
-                                            batch,
-                                            txn.scan_projected(p, None).unwrap(),
-                                            "at {ts}"
-                                        );
-                                        answered += 1;
-                                    }
-                                    Err(nexdb_core::Error::NotCovered { .. }) => not_covered += 1,
-                                    Err(e) => panic!("{e:?}"),
-                                }
-                            } else {
-                                not_covered += 1;
-                            }
+                            let batch = txn
+                                .scan_projection(p, None)
+                                .unwrap_or_else(|err| panic!("fresh snapshot {ts}: {err:?}"));
+                            assert_eq!(batch, txn.scan_projected(p, None).unwrap(), "at {ts}");
+                            answered += 1;
+                            std::thread::yield_now();
                         }
-                        (answered, not_covered)
+                        answered
                     })
                 })
                 .collect();
-            let totals = readers
+            let total = readers
                 .into_iter()
                 .map(|h| h.join().unwrap())
-                .fold((0, 0), |(a, n), (x, y)| (a + x, n + y));
+                .sum::<usize>();
             done.store(true, Ordering::Release);
-            totals
+            total
         });
         answered += a;
-        not_covered += n;
-        compactions += engine
-            .projection_stats()
-            .compactions
-            .load(Ordering::Relaxed);
+        let st = engine.projection_stats();
+        compactions += st.compactions.load(Ordering::Relaxed);
+        rewrites += st.rewrites.load(Ordering::Relaxed);
+        merges += engine.sync_stats().run_merges.load(Ordering::Relaxed);
         drop(engine);
         assert!(
             executor.panics().is_empty(),
@@ -572,16 +575,14 @@ fn projection_scans_under_concurrency() {
         );
     }
     eprintln!(
-        "answered {answered}, not covered or timed out {not_covered}, compactions {compactions}"
+        "answered {answered}, compactions {compactions}, rewrites {rewrites}, run merges {merges}"
     );
     assert!(
         compactions >= 20,
         "compactions ran under concurrency: {compactions}"
     );
-    assert!(
-        answered >= 1_000,
-        "most concurrent scans are answered: {answered}"
-    );
+    assert!(rewrites >= 20, "rewrites ran under concurrency: {rewrites}");
+    assert!(merges >= 20, "run merges ran under concurrency: {merges}");
 }
 
 /// Phase 5, exit criterion 4: with a real maintenance thread, concurrent writers, GC and rebuild

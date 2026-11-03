@@ -51,7 +51,13 @@ fn scan(reader: &impl Reader, plan: &Plan) -> Result<Batch> {
         Scan::Column {
             projection,
             pushdown,
-        } => reader.scan_projection_columns(projection.id, &plan.needed, pushdown.as_ref())?,
+        } if plan.forced => {
+            reader.scan_projection_columns(projection.id, &plan.needed, pushdown.as_ref())?
+        }
+        Scan::Column {
+            projection,
+            pushdown,
+        } => reader.try_scan_projection_columns(projection.id, &plan.needed, pushdown.as_ref())?,
     })
 }
 

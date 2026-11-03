@@ -7,6 +7,7 @@
 #![allow(clippy::unwrap_used)]
 
 mod index;
+mod projection;
 
 use nexdb_core::{Error, Result, Timestamp};
 
@@ -78,7 +79,8 @@ pub(crate) fn exact_or_too_old<R>(outcome: Result<R>, exact: impl FnOnce(R)) {
 /// one-entry prune steps). Its index half moved to `index.rs` with Phase 11 item 7.
 #[test]
 fn loom_excluded_reader_never_sees_pruned_representations() {
-    use nexdb_column::{DeltaStore, Overlay, Segment};
+    use nexdb_column::oracle::DeltaStore;
+    use nexdb_column::{Overlay, Segment};
     use nexdb_core::{DataType, PartitionId, RowId, Value};
 
     use crate::sync::{RwLock, read, write};

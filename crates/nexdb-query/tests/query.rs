@@ -205,12 +205,13 @@ fn forced_paths_fail_instead_of_falling_back() {
         })
     );
     drop(tx);
-    // A lagging projection and an index being rebuilt (Phase 11: an attached index never
-    // lags): forced paths say NotCovered, auto falls back.
+    // A projection and an index being rebuilt (Phase 11: attached, both are synchronous and
+    // never lag): forced paths say NotCovered, auto falls back.
     let mut tx = e.begin();
     tx.insert(T, row(7, "books", Some(1.0))).unwrap();
     tx.commit().unwrap();
     e.rebuild_index(nexdb_core::IndexId::ZERO);
+    e.rebuild_projection(nexdb_core::ProjectionId::ZERO);
     let tx = e.begin();
     let q = Query::table("items")
         .filter(col("category").eq(lit("books")))

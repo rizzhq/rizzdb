@@ -32,6 +32,16 @@ pub trait Reader {
         columns: &[ColumnId],
         filter: Option<&ValueRange>,
     ) -> Result<Batch>;
+    /// [`Reader::scan_projection_columns`] for the automatic planner: `NotCovered` at once,
+    /// without the bounded wait a forced query makes for a projection being rebuilt (Phase 11).
+    fn try_scan_projection_columns(
+        &self,
+        p: ProjectionId,
+        columns: &[ColumnId],
+        filter: Option<&ValueRange>,
+    ) -> Result<Batch> {
+        self.scan_projection_columns(p, columns, filter)
+    }
     /// An index lookup.
     fn index_lookup(&self, i: IndexId, value: &Value) -> Result<Vec<(RowId, Row)>>;
     /// An index lookup as a batch of some table columns, in this order (Phase 7c spec).
@@ -70,6 +80,14 @@ impl Reader for Txn<'_> {
         filter: Option<&ValueRange>,
     ) -> Result<Batch> {
         Txn::scan_projection_columns(self, p, columns, filter)
+    }
+    fn try_scan_projection_columns(
+        &self,
+        p: ProjectionId,
+        columns: &[ColumnId],
+        filter: Option<&ValueRange>,
+    ) -> Result<Batch> {
+        Txn::try_scan_projection_columns(self, p, columns, filter)
     }
     fn index_lookup(&self, i: IndexId, value: &Value) -> Result<Vec<(RowId, Row)>> {
         Txn::index_lookup(self, i, value)

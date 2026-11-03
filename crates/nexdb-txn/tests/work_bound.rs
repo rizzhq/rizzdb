@@ -116,7 +116,7 @@ fn workload(work_batch: usize) -> BTreeMap<LockClass, LockStatsSnapshot> {
     read_everything(&middle);
     drop(middle);
     e.gc();
-    // Compaction (two maintenance steps), more GC.
+    // A compaction (one task step), more GC.
     e.compact(nexdb_core::ProjectionId::ZERO);
     maintain(&e);
     e.gc();
@@ -163,13 +163,10 @@ fn every_hold_outside_the_commit_section_is_bounded() {
     // items 6b–10, finding 6). `Store` and `Registry` report 0 here: store holds are map
     // lookups and report no items, and registry work comes only from exclusions and
     // revocations, which this workload does not trigger (the registry unit tests bound them
-    // with 3 000 pins). `Index` reports 0 since Phase 11 item 7: its holds are root-cell
-    // clones and swaps (O(1)); its prune installs are bounded in `hot_row_index_prune_is_bounded`.
-    for class in [
-        LockClass::Authority,
-        LockClass::Projection,
-        LockClass::Subscription,
-    ] {
+    // with 3 000 pins). `Projection` and `Index` report 0 since Phase 11 (items 6 and 7):
+    // their holds are root-cell clones and swaps (O(1)); index prune installs are bounded in
+    // `hot_row_index_prune_is_bounded`.
+    for class in [LockClass::Authority, LockClass::Subscription] {
         assert!(
             stats[&class].max_work >= N as u64,
             "{class:?}: full batches expected, max work {}",
