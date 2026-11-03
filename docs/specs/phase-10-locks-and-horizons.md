@@ -839,7 +839,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 | 3 | Chunked authority reads: `RowChunk`, `scan_chunk`, chunked `scan`/`scan_key_range`, `key_owner`, the all-builds `IN_COMMIT_SECTION` flag and the commit-section read assertion, O(1) counters, `work_batch`; builds read in chunks; loom `chunked_scan`; read-guard loom model extended to chunked scans once item 2 lands | Exit criterion 5; part of 9 | 1 | Implemented | 095f0c9 |
 | 4 | Reference authority change list and incremental GC (`prune(h, max) -> PruneStep`, GC mutex), `live_bytes`, `retained_bytes`, `row_len`; P0 full prune kept as oracle; proptests; read-guard loom model extended to a GC step | Part of 7 | 2, 3 | Implemented | acdbda7 |
 | 5 | Retention budget and revocation: `PinPolicy` budget and guarantee, `revoke_horizon_holder`, GC budget loop, pending-compaction cancellation, per-purpose pin ages, `RetentionStats`; sim-clock RO and cancellation tests; retained-bytes proptest | Exit criterion 4 | 2, 4 | Implemented | 2b3a467 |
-| 6a | `nexdb-log`: `DurableMeta`, row-free `Durable`, separate `Checkpointer::write_from` + `CheckpointSource`, `Opened`, `MirroredDurable`, recovery errors naming the record; log tests ported | Part of 6 | — | Pending | |
+| 6a | `nexdb-log`: `DurableMeta`, row-free `Durable`, separate `Checkpointer::write_from` + `CheckpointSource`, `Opened`, `MirroredDurable`, recovery errors naming the record; log tests ported | Part of 6 | — | Implemented | see branch |
 | 6b | Engine checkpoint from a maintenance pin (checkpoint mutex, header capture, chunked source), engine built from `Opened::state`, `RefAuthority::apply` debug checks; shadow validator wired into the suites, crash loop, process-kill test, correctness run and bench; byte-equality, interleaving crash and concurrency tests; memory figure | Exit criterion 6 | 1, 3, 6a | Pending | |
 | 7 | Incremental representation prunes: `DeltaStore` change list and `prune_step`, index `dirty_by_ts` and per-row prune with `retained_rows`, `retained_at` removed, `Timed::exempt_work` with units (incl. projection scan merge); proptests; loom index-prune port; read-guard loom model extended to prune steps | Exit criterion 7 | 2, 4 | Pending | |
 | 8 | One maintenance task per representation: task map, per-representation maintenance mutex, spawn on DDL, drop; manual-executor test | Exit criterion 8 | 3 | Pending | |
@@ -955,6 +955,36 @@ Clarifications made during implementation (added by implementation commits).
   bound) between partial and complete GC passes; the engine-level pins, revocations and
   budget are covered by the simulated-clock tests in `tests/horizons.rs`, which also check
   `retained_bytes` on a known history.
+
+**Item 6a** (`nexdb-log` split). Each point decided by agent judgment (delegated 2026-11-02):
+
+- `RowChunk` lives in `nexdb_core::chunk` (re-exported as `nexdb_core::RowChunk`), added by
+  6a because `nexdb-log` cannot depend on `nexdb-txn`; item 3's `scan_chunk` returns the same
+  type.
+- `Durable::commit` takes `&Record` (the spec sketch takes it by value): the caller keeps the
+  record for publication and the shadow validator without a clone. `MirroredDurable::commit`
+  keeps the P0 by-value signature.
+- The meta rules are one function shared by `DurableMeta::validate` and
+  `DurableState::validate` (a crate-private `CatalogView` trait), so both apply identical meta
+  rules with identical messages (tested); `DurableState::validate` adds the row-level rules.
+  `MirroredDurable` validates the full rules once and appends without re-running the meta rules
+  (debug-asserted).
+- Error naming: a mutation-level reason reads `table <id> "<name>", RowId(<p>:<seq>), key
+  <key>: <rule>` (a delete of a missing row has no key to name: `key unknown`; a changed key
+  also names the old one). Recovery prefixes the record: `commit record at commit_ts <ts> (txn
+  <id>, <n> mutations): …` or `catalog record at commit_ts <ts> (create table …): …`
+  (`Record::describe`, reusable by the shadow validator).
+- `write_from` checks the chunk contract while encoding (rows strictly ascending, each
+  `commit_ts` in `(created_at, visible_ts]`, a resume point at or after the chunk's last row and
+  strictly after the previous one) and fails with `CheckpointCorrupted` naming the file it was
+  about to write, before any file is created: a broken source never replaces a valid checkpoint
+  (recovery would reject such a file). Errors of the source itself are returned unchanged.
+- `Checkpointer::write(&DurableState)` stays as a wrapper over `write_from` (bootstrap,
+  recovery's re-persist, tests). `StateSource` is the `DurableState` source with a chosen chunk
+  size (default 1 024 rows; tests use 1–5); `impl CheckpointSource for DurableState` uses the
+  default.
+- Until item 6b the engine keeps the P0 behavior through `MirroredDurable`, imported as
+  `Durable` in `nexdb-txn` (a one-line change); 6b replaces it with `Durable` + `Checkpointer`.
 
 ## Review log
 

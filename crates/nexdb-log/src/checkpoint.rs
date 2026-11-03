@@ -2,9 +2,14 @@
 
 use std::sync::Arc;
 
-use nexdb_core::{Error, Result, Timestamp};
+use std::ops::Bound;
 
-use crate::codec::{Reader, Writer};
+use nexdb_core::{Error, Result, RowChunk, RowId, TableId, Timestamp};
+
+use crate::codec::{
+    Reader, Writer, put_index_def, put_projection_def, put_row, put_row_id, put_table_def,
+};
+use crate::meta::DurableMeta;
 use crate::probe::{Phase, PhaseProbe, mark};
 use crate::state::DurableState;
 use crate::vfs::Vfs;
@@ -142,6 +147,146 @@ pub fn load_checkpoint(vfs: &dyn Vfs, m: &Manifest) -> Result<DurableState> {
     Ok(state)
 }
 
+/// Rows for a checkpoint, read in bounded chunks (Phase 10 spec, "Checkpoints from a pinned
+/// snapshot"): the engine reads them from a maintenance pin, recovery and tests from a
+/// [`DurableState`].
+pub trait CheckpointSource {
+    /// Rows of `table` at the header's `visible_ts` after `after`, in `RowId` order.
+    fn next_chunk(&mut self, table: TableId, after: Option<RowId>) -> Result<RowChunk>;
+}
+
+/// Rows per chunk when a [`DurableState`] is the source.
+pub const STATE_CHUNK_ROWS: usize = 1024;
+
+/// A [`DurableState`] as a checkpoint source, at most `max_rows` rows per chunk.
+#[derive(Debug)]
+pub struct StateSource<'a> {
+    state: &'a DurableState,
+    max_rows: usize,
+}
+
+impl<'a> StateSource<'a> {
+    /// A source of `state` in chunks of [`STATE_CHUNK_ROWS`] rows.
+    pub fn new(state: &'a DurableState) -> Self {
+        Self::with_chunk_rows(state, STATE_CHUNK_ROWS)
+    }
+
+    /// A source of `state` in chunks of `max_rows` rows (at least 1).
+    pub fn with_chunk_rows(state: &'a DurableState, max_rows: usize) -> Self {
+        Self {
+            state,
+            max_rows: max_rows.max(1),
+        }
+    }
+}
+
+impl CheckpointSource for StateSource<'_> {
+    fn next_chunk(&mut self, table: TableId, after: Option<RowId>) -> Result<RowChunk> {
+        let rows = &self
+            .state
+            .tables
+            .get(&table)
+            .ok_or(Error::UnknownTable { table })?
+            .rows;
+        let lower = after.map_or(Bound::Unbounded, Bound::Excluded);
+        let mut chunk = RowChunk::default();
+        for (id, (ts, row)) in rows.range((lower, Bound::Unbounded)) {
+            if chunk.rows.len() == self.max_rows {
+                chunk.resume_after = chunk.rows.last().map(|(id, _, _)| *id);
+                break;
+            }
+            chunk.rows.push((*id, *ts, row.clone()));
+        }
+        Ok(chunk)
+    }
+}
+
+impl CheckpointSource for DurableState {
+    fn next_chunk(&mut self, table: TableId, after: Option<RowId>) -> Result<RowChunk> {
+        StateSource::new(self).next_chunk(table, after)
+    }
+}
+
+/// Why encoding from a source failed.
+enum SourceError {
+    /// The source returned an error.
+    Read(Error),
+    /// The source broke the chunk contract.
+    Contract(String),
+}
+
+/// Encodes a checkpoint file (magic, then the state) for `header` + `source`, byte-identical
+/// to [`DurableState::encode`] of the same state. A table's rows go into their own buffer
+/// while they are counted, because the count precedes the rows.
+fn encode_checkpoint(
+    header: &DurableMeta,
+    source: &mut dyn CheckpointSource,
+) -> std::result::Result<Vec<u8>, SourceError> {
+    let mut w = Writer::new();
+    for b in CHECKPOINT_MAGIC {
+        w.u8(b);
+    }
+    w.u64(header.visible_ts.get());
+    w.u64(header.catalog_version.get());
+    w.u64(header.next_txn_id.get());
+    w.len(header.tables.len());
+    for (&id, t) in &header.tables {
+        put_table_def(&mut w, &t.def);
+        w.u64(t.created_at.get());
+        w.u64(t.next_sequence);
+        let mut rows = Writer::new();
+        let mut count = 0usize;
+        let mut after: Option<RowId> = None;
+        loop {
+            let chunk = source.next_chunk(id, after).map_err(SourceError::Read)?;
+            let mut last = after;
+            for (row_id, ts, row) in &chunk.rows {
+                if last.is_some_and(|l| l >= *row_id) {
+                    return Err(SourceError::Contract(format!(
+                        "table {id}: {row_id:?} does not follow {last:?}"
+                    )));
+                }
+                if *ts <= t.created_at || *ts > header.visible_ts {
+                    return Err(SourceError::Contract(format!(
+                        "table {id}: {row_id:?} commit_ts {ts} outside the table's lifetime"
+                    )));
+                }
+                put_row_id(&mut rows, *row_id);
+                rows.u64(ts.get());
+                put_row(&mut rows, row);
+                count += 1;
+                last = Some(*row_id);
+            }
+            match chunk.resume_after {
+                None => break,
+                // The next chunk starts after every row of this one and strictly after the
+                // previous resume point, so the scan terminates.
+                Some(next) if last.is_none_or(|l| l <= next) && after.is_none_or(|a| a < next) => {
+                    after = Some(next);
+                }
+                Some(next) => {
+                    return Err(SourceError::Contract(format!(
+                        "table {id}: resume point {next:?} after {after:?} does not advance"
+                    )));
+                }
+            }
+        }
+        w.len(count);
+        w.raw(&rows.into_bytes());
+    }
+    w.len(header.projections.len());
+    for (def, created_at) in header.projections.values() {
+        put_projection_def(&mut w, def);
+        w.u64(created_at.get());
+    }
+    w.len(header.indexes.len());
+    for (def, created_at) in header.indexes.values() {
+        put_index_def(&mut w, def);
+        w.u64(created_at.get());
+    }
+    Ok(w.into_bytes())
+}
+
 /// Writes checkpoints and manifests; the only component that deletes durable files.
 pub struct Checkpointer {
     vfs: Arc<dyn Vfs>,
@@ -170,32 +315,51 @@ impl Checkpointer {
         self.current.as_ref()
     }
 
-    /// Writes a checkpoint of `state` and a manifest naming it (steps 1–2). Returns `false`
-    /// without doing anything if the current manifest already names a checkpoint at
-    /// `state.visible_ts`. On success the caller runs [`Checkpointer::cleanup`].
+    /// The timestamp of the current manifest's checkpoint.
+    pub fn checkpoint_ts(&self) -> Option<Timestamp> {
+        self.current.as_ref().map(|m| m.checkpoint_ts)
+    }
+
+    /// [`Checkpointer::write_from`] with `state` as both the header and the source.
     pub fn write(&mut self, state: &DurableState) -> Result<bool> {
-        if self
-            .current
-            .as_ref()
-            .is_some_and(|m| m.checkpoint_ts == state.visible_ts)
-        {
+        self.write_from(&state.meta(), &mut StateSource::new(state))
+    }
+
+    /// Steps 1–2 of ADR 0012 for the state `header` + `source`: writes the checkpoint at
+    /// `header.visible_ts` and a manifest naming it. Returns `false` without doing anything if
+    /// the current manifest already names a checkpoint at `header.visible_ts`. On success the
+    /// caller runs [`Checkpointer::cleanup`].
+    ///
+    /// The file is byte-identical to [`DurableState::encode`] of the same state (format
+    /// unchanged). Rows are read table by table in chunks; a source that breaks the chunk
+    /// contract (rows not strictly ascending, a row `commit_ts` outside the table's lifetime,
+    /// a resume point that does not advance) fails with `CheckpointCorrupted` before any file
+    /// is written, so it never replaces a valid checkpoint.
+    pub fn write_from(
+        &mut self,
+        header: &DurableMeta,
+        source: &mut dyn CheckpointSource,
+    ) -> Result<bool> {
+        let ts = header.visible_ts;
+        if self.checkpoint_ts() == Some(ts) {
             return Ok(false);
         }
         let vfs = self.vfs.as_ref();
         let names = vfs.list()?;
 
         mark(self.probe.as_ref(), Phase::CheckpointWrite);
-        let name = checkpoint_name(state.visible_ts);
+        let name = checkpoint_name(ts);
+        let bytes = encode_checkpoint(header, source).map_err(|e| match e {
+            SourceError::Read(e) => e,
+            SourceError::Contract(reason) => Error::CheckpointCorrupted {
+                file: name.clone(),
+                reason,
+            },
+        })?;
         let tmp = format!("{name}.tmp");
         if names.contains(&tmp) {
             vfs.remove(&tmp)?;
         }
-        let mut w = Writer::new();
-        for b in CHECKPOINT_MAGIC {
-            w.u8(b);
-        }
-        state.encode(&mut w);
-        let bytes = w.into_bytes();
         let mut file = vfs.create(&tmp)?;
         file.append(&bytes)?;
         file.sync()?;
@@ -212,7 +376,7 @@ impl Checkpointer {
         let manifest = Manifest {
             n,
             checkpoint: name,
-            checkpoint_ts: state.visible_ts,
+            checkpoint_ts: ts,
             checkpoint_len: bytes.len() as u64,
             checkpoint_crc: crc32c::crc32c(&bytes),
         };
@@ -491,5 +655,208 @@ mod tests {
         resalted.extend_from_slice(&data[HEADER_LEN..]);
         vfs.overwrite(&name, resalted);
         assert!(!holds_data(&vfs, &vfs.list().unwrap()).unwrap());
+    }
+
+    mod write_from {
+        use super::*;
+        use crate::codec::strategies::{row, table_def};
+        use crate::state::TableState;
+        use nexdb_core::{
+            CatalogVersion, ColumnId, IndexDef, IndexId, PartitionId, Row, TxnId, Value,
+        };
+        use proptest::prelude::*;
+
+        fn id(seq: u64) -> RowId {
+            RowId::new(PartitionId::ZERO, seq)
+        }
+
+        /// A state with arbitrary definitions and rows (not necessarily valid: the encoding
+        /// does not validate), whose row timestamps lie in each table's lifetime.
+        fn state() -> impl Strategy<Value = DurableState> {
+            let rows = prop::collection::btree_map(any::<u64>(), (1u64..5, row()), 0..12);
+            (
+                prop::collection::vec((table_def(), rows, any::<u64>()), 0..4),
+                0u64..3,
+                any::<u64>(),
+                any::<bool>(),
+            )
+                .prop_map(|(tables, extra, txn, index)| {
+                    let mut s = DurableState {
+                        visible_ts: Timestamp::new(10 + extra),
+                        catalog_version: CatalogVersion::new(tables.len() as u64),
+                        next_txn_id: TxnId::new(txn),
+                        ..DurableState::default()
+                    };
+                    for (i, (mut def, rows, next_sequence)) in tables.into_iter().enumerate() {
+                        let created = i as u64 + 1;
+                        def.id = TableId::new(i as u32);
+                        let mut t = TableState::new(def, Timestamp::new(created));
+                        t.next_sequence = next_sequence;
+                        for (seq, (age, row)) in rows {
+                            t.rows.insert(id(seq), (Timestamp::new(created + age), row));
+                        }
+                        s.tables.insert(t.def.id, t);
+                    }
+                    if index && !s.tables.is_empty() {
+                        let def = IndexDef {
+                            id: IndexId::ZERO,
+                            name: "i".to_owned(),
+                            table: TableId::ZERO,
+                            column: ColumnId::ZERO,
+                        };
+                        s.indexes.insert(IndexId::ZERO, (def, Timestamp::new(9)));
+                    }
+                    s
+                })
+        }
+
+        fn reference(s: &DurableState) -> Vec<u8> {
+            let mut w = Writer::new();
+            for b in CHECKPOINT_MAGIC {
+                w.u8(b);
+            }
+            s.encode(&mut w);
+            w.into_bytes()
+        }
+
+        fn encoded(header: &DurableMeta, source: &mut dyn CheckpointSource) -> Vec<u8> {
+            match encode_checkpoint(header, source) {
+                Ok(bytes) => bytes,
+                Err(SourceError::Read(e)) => panic!("{e}"),
+                Err(SourceError::Contract(reason)) => panic!("{reason}"),
+            }
+        }
+
+        proptest! {
+            /// The chunked encoding equals the P0 encoding of the same state, for every chunk
+            /// size (Phase 10 exit criterion 6: the checkpoint file is byte-identical).
+            #[test]
+            fn chunked_encoding_equals_state_encoding(s in state(), chunk in 1usize..6) {
+                let expected = reference(&s);
+                let header = s.meta();
+                prop_assert_eq!(
+                    &encoded(&header, &mut StateSource::with_chunk_rows(&s, chunk)),
+                    &expected
+                );
+                let mut whole = s.clone();
+                prop_assert_eq!(&encoded(&header, &mut whole), &expected);
+            }
+        }
+
+        /// A source that returns scripted chunks.
+        struct Scripted(Vec<Result<RowChunk>>);
+
+        impl CheckpointSource for Scripted {
+            fn next_chunk(&mut self, _: TableId, _: Option<RowId>) -> Result<RowChunk> {
+                if self.0.is_empty() {
+                    return Ok(RowChunk::default());
+                }
+                self.0.remove(0)
+            }
+        }
+
+        fn one_table_header(visible: u64) -> DurableMeta {
+            let s = DurableState {
+                visible_ts: Timestamp::new(visible),
+                catalog_version: CatalogVersion::new(1),
+                ..DurableState::default()
+            };
+            let mut meta = s.meta();
+            meta.tables.insert(
+                TableId::ZERO,
+                crate::meta::TableMeta {
+                    def: nexdb_core::TableDef {
+                        id: TableId::ZERO,
+                        name: "t".to_owned(),
+                        columns: vec![nexdb_core::ColumnDef {
+                            name: "k".to_owned(),
+                            data_type: nexdb_core::DataType::Int64,
+                            nullable: false,
+                        }],
+                        primary_key: ColumnId::ZERO,
+                    },
+                    created_at: Timestamp::new(1),
+                    next_sequence: 10,
+                },
+            );
+            meta
+        }
+
+        fn chunk(rows: &[(u64, u64)], resume_after: Option<u64>) -> Result<RowChunk> {
+            Ok(RowChunk {
+                rows: rows
+                    .iter()
+                    .map(|&(seq, ts)| {
+                        let key = Value::Int64(i64::try_from(seq).unwrap());
+                        (id(seq), Timestamp::new(ts), Row::new(vec![key]))
+                    })
+                    .collect(),
+                resume_after: resume_after.map(id),
+            })
+        }
+
+        #[test]
+        fn a_source_breaking_the_chunk_contract_writes_nothing() {
+            let cases: Vec<(Vec<Result<RowChunk>>, &str)> = vec![
+                (vec![chunk(&[(2, 3), (1, 3)], None)], "does not follow"),
+                (
+                    vec![chunk(&[(1, 3)], Some(1)), chunk(&[(1, 3)], None)],
+                    "does not follow",
+                ),
+                (vec![chunk(&[(1, 1)], None)], "lifetime"),
+                (vec![chunk(&[(1, 6)], None)], "lifetime"),
+                (vec![chunk(&[(4, 3)], Some(2))], "does not advance"),
+                (
+                    vec![chunk(&[], Some(2)), chunk(&[], Some(2))],
+                    "does not advance",
+                ),
+            ];
+            for (script, expected) in cases {
+                let vfs = SimVfs::new(1);
+                let mut c = bootstrap(Arc::new(vfs.clone()), None).unwrap();
+                let before = vfs.list().unwrap();
+                let err = c
+                    .write_from(&one_table_header(5), &mut Scripted(script))
+                    .unwrap_err();
+                assert!(
+                    matches!(&err, Error::CheckpointCorrupted { reason, .. } if reason.contains(expected)),
+                    "{err}, expected {expected:?}"
+                );
+                assert_eq!(vfs.list().unwrap(), before, "nothing written");
+                assert_eq!(c.checkpoint_ts(), Some(Timestamp::ZERO));
+            }
+            // A source error is returned as is.
+            let vfs = SimVfs::new(1);
+            let mut c = bootstrap(Arc::new(vfs.clone()), None).unwrap();
+            let failing = Err(Error::Poisoned);
+            assert_eq!(
+                c.write_from(&one_table_header(5), &mut Scripted(vec![failing])),
+                Err(Error::Poisoned)
+            );
+        }
+
+        #[test]
+        fn chunks_with_gaps_and_empty_chunks_are_accepted() {
+            let vfs = SimVfs::new(1);
+            let mut c = bootstrap(Arc::new(vfs.clone()), None).unwrap();
+            let script = vec![
+                chunk(&[(1, 2)], Some(3)),
+                chunk(&[], Some(5)),
+                chunk(&[(7, 5)], None),
+            ];
+            assert!(
+                c.write_from(&one_table_header(5), &mut Scripted(script))
+                    .unwrap()
+            );
+            assert_eq!(c.checkpoint_ts(), Some(Timestamp::new(5)));
+            let state = load_checkpoint(&vfs, c.manifest().unwrap()).unwrap();
+            let rows: Vec<RowId> = state.tables[&TableId::ZERO].rows.keys().copied().collect();
+            assert_eq!(rows, vec![id(1), id(7)]);
+            assert!(
+                !c.write_from(&one_table_header(5), &mut Scripted(vec![]))
+                    .unwrap(),
+                "no-op at the current checkpoint_ts"
+            );
+        }
     }
 }

@@ -13,8 +13,8 @@ use nexdb_log::checkpoint::{checkpoint_name, manifest_name};
 use nexdb_log::codec::encode_record;
 use nexdb_log::wal::{HEADER_LEN, SegmentHeader, list_segments, parse_segment_name};
 use nexdb_log::{
-    CatalogChange, CatalogRecord, CommitRecord, Durable, DurableConfig, MutationOp, Record,
-    RowMutation, SimVfs, Vfs,
+    CatalogChange, CatalogRecord, CommitRecord, Durable, DurableConfig, DurableState,
+    MirroredDurable, MutationOp, Record, RowMutation, SimVfs, StateSource, Vfs,
 };
 
 fn config(segment_size: u64) -> DurableConfig {
@@ -67,8 +67,8 @@ fn insert(ts: u64) -> Record {
 }
 
 /// A database with the table and inserts at timestamps 2..=last.
-fn database(vfs: &SimVfs, segment_size: u64, last: u64) -> Durable {
-    let mut db = Durable::create(Arc::new(vfs.clone()), config(segment_size)).unwrap();
+fn database(vfs: &SimVfs, segment_size: u64, last: u64) -> MirroredDurable {
+    let mut db = MirroredDurable::create(Arc::new(vfs.clone()), config(segment_size)).unwrap();
     db.commit(create_table()).unwrap();
     for ts in 2..=last {
         db.commit(insert(ts)).unwrap();
@@ -76,8 +76,8 @@ fn database(vfs: &SimVfs, segment_size: u64, last: u64) -> Durable {
     db
 }
 
-fn open(vfs: &SimVfs) -> Result<Durable, Error> {
-    Durable::open(Arc::new(vfs.clone()), config(256))
+fn open(vfs: &SimVfs) -> Result<MirroredDurable, Error> {
+    MirroredDurable::open(Arc::new(vfs.clone()), config(256))
 }
 
 /// File names and contents. Recovery recreates the empty segment after the recovered state
@@ -278,7 +278,7 @@ fn wal_with_invalid_header_without_manifest_is_manifest_missing() {
         );
         let files = snapshot(&vfs);
         assert!(matches!(
-            Durable::create(Arc::new(vfs.clone()), config(256)),
+            MirroredDurable::create(Arc::new(vfs.clone()), config(256)),
             Err(Error::DatabaseExists)
         ));
         assert_eq!(snapshot(&vfs), files, "nothing was deleted");
@@ -289,11 +289,11 @@ fn wal_with_invalid_header_without_manifest_is_manifest_missing() {
 fn bootstrap_leftovers_are_not_a_database_and_can_be_recreated() {
     let vfs = SimVfs::new(1);
     vfs.halt_after(5);
-    assert!(Durable::create(Arc::new(vfs.clone()), config(256)).is_err());
+    assert!(MirroredDurable::create(Arc::new(vfs.clone()), config(256)).is_err());
     let after = vfs.crash(3);
     match open(&after) {
         Err(Error::NotADatabase) => {
-            Durable::create(Arc::new(after.clone()), config(256)).unwrap();
+            MirroredDurable::create(Arc::new(after.clone()), config(256)).unwrap();
         }
         Ok(db) => assert_eq!(db.state().visible_ts, Timestamp::ZERO),
         Err(e) => panic!("unexpected {e:?}"),
@@ -400,7 +400,7 @@ fn create_refuses_a_directory_with_data() {
     let vfs = SimVfs::new(1);
     drop(database(&vfs, 256, 4));
     assert!(matches!(
-        Durable::create(Arc::new(vfs.clone()), config(256)),
+        MirroredDurable::create(Arc::new(vfs.clone()), config(256)),
         Err(Error::DatabaseExists)
     ));
     // Without manifests, WAL frames still mark the directory as a database.
@@ -411,7 +411,7 @@ fn create_refuses_a_directory_with_data() {
     }
     let files = snapshot(&vfs);
     assert!(matches!(
-        Durable::create(Arc::new(vfs.clone()), config(256)),
+        MirroredDurable::create(Arc::new(vfs.clone()), config(256)),
         Err(Error::DatabaseExists)
     ));
     assert_eq!(snapshot(&vfs), files, "nothing was deleted");
@@ -431,7 +431,7 @@ fn checkpoint_above_zero_without_manifest_is_manifest_missing() {
     }
     assert!(matches!(open(&vfs), Err(Error::ManifestMissing)));
     assert!(matches!(
-        Durable::create(Arc::new(vfs.clone()), config(256)),
+        MirroredDurable::create(Arc::new(vfs.clone()), config(256)),
         Err(Error::DatabaseExists)
     ));
 }
@@ -454,4 +454,132 @@ fn recovery_cleanup_removes_temporary_files() {
     let db = open(&vfs).unwrap();
     assert!(db.recovery_report().checkpointed);
     assert!(!vfs.list().unwrap().iter().any(|n| n.ends_with(".tmp")));
+}
+
+/// `insert(ts)` with its single mutation replaced by `op` on row `seq`.
+fn mutate(ts: u64, seq: u64, op: MutationOp) -> Record {
+    let mut record = insert(ts);
+    if let Record::Commit(c) = &mut record {
+        c.mutations[0].row_id = RowId::new(PartitionId::ZERO, seq);
+        c.mutations[0].op = op;
+    }
+    record
+}
+
+fn row(key: i64, text: &str) -> Row {
+    Row::new(vec![Value::Int64(key), Value::text(text)])
+}
+
+/// Phase 10 (review finding 1): the row-free `Durable` checks only the meta rules, so a record
+/// that breaks a row-level rule is appended and acknowledged; recovery then fails hard with
+/// `WalCorrupted`, naming the record (commit timestamp, kind) and the offending mutation
+/// (table, `RowId`, key) with the violated rule.
+#[test]
+fn replaying_a_row_level_violation_names_the_record() {
+    let cases = [
+        (
+            mutate(3, 3, MutationOp::Put(row(2, "dup"))),
+            ["RowId(0:3)", "key Int64(2)", "duplicate primary key"],
+        ),
+        (
+            mutate(3, 2, MutationOp::Put(row(9, "moved"))),
+            [
+                "RowId(0:2)",
+                "key Int64(9)",
+                "primary key changed (was Int64(2))",
+            ],
+        ),
+        (
+            mutate(3, 7, MutationOp::Delete),
+            ["RowId(0:7)", "key unknown", "delete of a missing row"],
+        ),
+    ];
+    for (bad, expected) in cases {
+        let vfs = SimVfs::new(1);
+        let (mut db, _checkpointer) = Durable::create(Arc::new(vfs.clone()), config(256)).unwrap();
+        db.commit(&create_table()).unwrap();
+        db.commit(&insert(2)).unwrap();
+        db.commit(&bad).unwrap();
+        assert_eq!(db.meta().visible_ts, Timestamp::new(3), "acknowledged");
+        drop(db);
+        let Err(Error::WalCorrupted { reason, .. }) = Durable::open(Arc::new(vfs), config(256))
+        else {
+            panic!("recovery must fail on {bad:?}");
+        };
+        let named = [
+            "commit record at commit_ts 3 (txn 3, 1 mutations)",
+            "table 0 \"t\"",
+        ];
+        for part in named.into_iter().chain(expected) {
+            assert!(reason.contains(part), "{reason:?} lacks {part:?}");
+        }
+    }
+    // Meta rules are still checked before the append.
+    let vfs = SimVfs::new(1);
+    let (mut db, _checkpointer) = Durable::create(Arc::new(vfs), config(256)).unwrap();
+    db.commit(&create_table()).unwrap();
+    assert!(matches!(
+        db.commit(&insert(3)),
+        Err(Error::InvalidRecord { reason }) if reason.contains("commit_ts")
+    ));
+}
+
+/// The split API (`Durable` + `Checkpointer::write_from` + a `CheckpointSource`) writes the
+/// same files as the P0 facade, and `Durable::open` hands over the recovered state once.
+#[test]
+fn split_durable_writes_the_same_checkpoints_as_the_mirror() {
+    let records: Vec<Record> = std::iter::once(create_table())
+        .chain((2..=6).map(insert))
+        .chain([
+            mutate(7, 2, MutationOp::Put(row(2, "updated"))),
+            mutate(8, 3, MutationOp::Delete),
+            mutate(9, 5, MutationOp::Delete),
+        ])
+        .collect();
+    let mirror_vfs = SimVfs::new(1);
+    let split_vfs = SimVfs::new(1);
+    let mut mirror = MirroredDurable::create(Arc::new(mirror_vfs.clone()), config(256)).unwrap();
+    let (mut durable, mut checkpointer) =
+        Durable::create(Arc::new(split_vfs.clone()), config(256)).unwrap();
+    let mut shadow = DurableState::default();
+    for (i, record) in records.iter().enumerate() {
+        mirror.commit(record.clone()).unwrap();
+        durable.commit(record).unwrap();
+        shadow.validate_and_apply(record).unwrap();
+        assert_eq!(durable.meta(), &shadow.meta());
+        if i % 3 == 2 {
+            mirror.checkpoint().unwrap();
+            let mut source = StateSource::with_chunk_rows(&shadow, 2);
+            assert!(
+                checkpointer
+                    .write_from(durable.meta(), &mut source)
+                    .unwrap()
+            );
+            checkpointer.cleanup();
+            assert_eq!(checkpointer.checkpoint_ts(), Some(shadow.visible_ts));
+            let name = checkpoint_name(shadow.visible_ts);
+            assert_eq!(
+                split_vfs.durable_content(&name).unwrap(),
+                mirror_vfs.durable_content(&name).unwrap(),
+                "checkpoint at {}",
+                shadow.visible_ts
+            );
+            let mut whole = shadow.clone();
+            assert!(
+                !checkpointer.write_from(durable.meta(), &mut whole).unwrap(),
+                "no-op at the same visible_ts"
+            );
+        }
+    }
+    drop((durable, checkpointer));
+    let opened = Durable::open(Arc::new(split_vfs), config(256)).unwrap();
+    assert_eq!(&opened.state, mirror.state());
+    assert_eq!(opened.durable.meta(), &mirror.state().meta());
+    assert_eq!(opened.checkpointer.checkpoint_ts(), Some(Timestamp::new(9)));
+    assert_eq!(
+        opened.durable.recovery_report().replayed,
+        0,
+        "checkpoint at the last record"
+    );
+    assert!(!opened.durable.poisoned());
 }

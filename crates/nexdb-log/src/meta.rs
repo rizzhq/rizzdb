@@ -1,0 +1,274 @@
+//! The row-free durable meta state (Phase 10 spec, "Checkpoints from a pinned snapshot"):
+//! catalog, high-water marks and `visible_ts`. It is what [`crate::Durable`] validates records
+//! against and the header of every checkpoint.
+
+use std::collections::BTreeMap;
+
+use nexdb_core::{
+    CatalogVersion, IndexDef, IndexId, PartitionId, ProjectionDef, ProjectionId, TableDef, TableId,
+    Timestamp, TxnId, Value,
+};
+
+use crate::record::{CatalogChange, MutationOp, Record, RowMutation};
+
+/// One table's meta state: everything of a [`crate::TableState`] except its rows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TableMeta {
+    /// Definition.
+    pub def: TableDef,
+    /// Commit timestamp of the `create_table`.
+    pub created_at: Timestamp,
+    /// Next `RowId` sequence of partition 0.
+    pub next_sequence: u64,
+}
+
+/// Catalog and counters at `visible_ts`, without rows; also the checkpoint header.
+///
+/// Validation keeps every record rule that needs no rows (dense `commit_ts`, catalog version,
+/// the catalog-record rules, known tables, partition 0, non-empty strictly sorted mutations,
+/// `check_row`). The row-level rules (delete of a missing row, changed or duplicate primary
+/// key) are checked only by [`crate::DurableState`]: at recovery, by the shadow validator and
+/// by [`crate::MirroredDurable`] (ADR 0017 amendment 8).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DurableMeta {
+    /// Last applied commit timestamp.
+    pub visible_ts: Timestamp,
+    /// Current catalog version.
+    pub catalog_version: CatalogVersion,
+    /// Next transaction id; 0 in the empty state.
+    pub next_txn_id: TxnId,
+    /// Tables by id.
+    pub tables: BTreeMap<TableId, TableMeta>,
+    /// Projection definitions with their creation timestamps.
+    pub projections: BTreeMap<ProjectionId, (ProjectionDef, Timestamp)>,
+    /// Index definitions with their creation timestamps.
+    pub indexes: BTreeMap<IndexId, (IndexDef, Timestamp)>,
+}
+
+impl DurableMeta {
+    /// Checks a record against the meta rules. The error names the offending mutation and the
+    /// violated rule.
+    pub fn validate(&self, record: &Record) -> Result<(), String> {
+        validate_meta(self, record)
+    }
+
+    /// Applies a record that passed [`DurableMeta::validate`]: `visible_ts`, the catalog,
+    /// `next_txn_id` and every mutated table's `next_sequence`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a mutation references a missing table (the record was not validated).
+    pub fn apply(&mut self, record: &Record) {
+        match record {
+            Record::Commit(c) => {
+                self.next_txn_id = self.next_txn_id.max(TxnId::new(c.txn_id.get() + 1));
+                for m in &c.mutations {
+                    let table = self.tables.get_mut(&m.table).expect("validated table");
+                    table.next_sequence = table.next_sequence.max(m.row_id.sequence + 1);
+                }
+            }
+            Record::Catalog(c) => {
+                self.catalog_version = c.catalog_version;
+                let ts = c.commit_ts;
+                match &c.change {
+                    CatalogChange::CreateTable(def) => {
+                        self.tables.insert(
+                            def.id,
+                            TableMeta {
+                                def: def.clone(),
+                                created_at: ts,
+                                next_sequence: 0,
+                            },
+                        );
+                    }
+                    CatalogChange::CreateProjection(def) => {
+                        self.projections.insert(def.id, (def.clone(), ts));
+                    }
+                    CatalogChange::CreateIndex(def) => {
+                        self.indexes.insert(def.id, (def.clone(), ts));
+                    }
+                }
+            }
+        }
+        self.visible_ts = record.commit_ts();
+    }
+
+    /// Validates then applies.
+    pub fn validate_and_apply(&mut self, record: &Record) -> Result<(), String> {
+        self.validate(record)?;
+        self.apply(record);
+        Ok(())
+    }
+}
+
+/// What meta validation reads; implemented by the meta state and the full state, so both
+/// apply the same rules.
+pub(crate) trait CatalogView {
+    fn visible_ts(&self) -> Timestamp;
+    fn catalog_version(&self) -> CatalogVersion;
+    fn table_count(&self) -> usize;
+    fn table(&self, id: TableId) -> Option<(&TableDef, Timestamp)>;
+    fn has_table_named(&self, name: &str) -> bool;
+    fn projections(&self) -> &BTreeMap<ProjectionId, (ProjectionDef, Timestamp)>;
+    fn indexes(&self) -> &BTreeMap<IndexId, (IndexDef, Timestamp)>;
+}
+
+impl CatalogView for DurableMeta {
+    fn visible_ts(&self) -> Timestamp {
+        self.visible_ts
+    }
+    fn catalog_version(&self) -> CatalogVersion {
+        self.catalog_version
+    }
+    fn table_count(&self) -> usize {
+        self.tables.len()
+    }
+    fn table(&self, id: TableId) -> Option<(&TableDef, Timestamp)> {
+        self.tables.get(&id).map(|t| (&t.def, t.created_at))
+    }
+    fn has_table_named(&self, name: &str) -> bool {
+        self.tables.values().any(|t| t.def.name == name)
+    }
+    fn projections(&self) -> &BTreeMap<ProjectionId, (ProjectionDef, Timestamp)> {
+        &self.projections
+    }
+    fn indexes(&self) -> &BTreeMap<IndexId, (IndexDef, Timestamp)> {
+        &self.indexes
+    }
+}
+
+/// Names a mutation for an error: table (id and name), `RowId` and key. `key` overrides the
+/// key read from a put's after-image (a delete carries none; the caller passes the old key if
+/// it knows it).
+pub(crate) fn mutation_at(def: &TableDef, m: &RowMutation, key: Option<&Value>) -> String {
+    let key = key.or(match &m.op {
+        MutationOp::Put(row) => row.get(def.primary_key),
+        MutationOp::Delete => None,
+    });
+    match key {
+        Some(key) => format!(
+            "table {} {:?}, {:?}, key {key:?}",
+            def.id, def.name, m.row_id
+        ),
+        None => format!(
+            "table {} {:?}, {:?}, key unknown",
+            def.id, def.name, m.row_id
+        ),
+    }
+}
+
+/// The meta rules shared by [`DurableMeta::validate`] and [`crate::DurableState::validate`].
+pub(crate) fn validate_meta(view: &impl CatalogView, record: &Record) -> Result<(), String> {
+    let ts = record.commit_ts();
+    let expected = view.visible_ts().next();
+    if ts != expected {
+        return Err(format!("commit_ts {ts}, expected {expected}"));
+    }
+    match record {
+        Record::Commit(c) => {
+            if c.catalog_version != view.catalog_version() {
+                return Err(format!(
+                    "catalog version {}, current {}",
+                    c.catalog_version,
+                    view.catalog_version()
+                ));
+            }
+            if c.mutations.is_empty() {
+                return Err("commit without mutations".to_owned());
+            }
+            if let Some(w) = c
+                .mutations
+                .windows(2)
+                .find(|w| (w[0].table, w[0].row_id) >= (w[1].table, w[1].row_id))
+            {
+                return Err(format!(
+                    "mutations not strictly sorted by (table, row_id): table {} {:?} before table {} {:?}",
+                    w[0].table, w[0].row_id, w[1].table, w[1].row_id
+                ));
+            }
+            for m in &c.mutations {
+                let (def, _) = view
+                    .table(m.table)
+                    .ok_or_else(|| format!("table {}, {:?}: unknown table", m.table, m.row_id))?;
+                if m.row_id.partition_id != PartitionId::ZERO {
+                    return Err(format!("{}: partition is not 0", mutation_at(def, m, None)));
+                }
+                if let MutationOp::Put(row) = &m.op {
+                    def.check_row(row)
+                        .map_err(|e| format!("{}: {e}", mutation_at(def, m, None)))?;
+                }
+            }
+            Ok(())
+        }
+        Record::Catalog(c) => {
+            let expected = view.catalog_version().next();
+            if c.catalog_version != expected {
+                return Err(format!(
+                    "catalog version {}, expected {expected}",
+                    c.catalog_version
+                ));
+            }
+            match &c.change {
+                CatalogChange::CreateTable(def) => {
+                    let next_id = u32::try_from(view.table_count())
+                        .map_err(|_| "too many tables".to_owned())?;
+                    if def.id != TableId::new(next_id) {
+                        return Err(format!("table id {}, expected {next_id}", def.id));
+                    }
+                    if view.has_table_named(&def.name) {
+                        return Err(format!("table {:?} exists", def.name));
+                    }
+                    def.validate().map_err(|e| e.to_string())
+                }
+                CatalogChange::CreateProjection(def) => validate_projection(view, def, None),
+                CatalogChange::CreateIndex(def) => validate_index(view, def, None),
+            }
+        }
+    }
+}
+
+/// Checks a projection definition (ids dense, names unique, table exists and was created
+/// before `created_at` if given).
+pub(crate) fn validate_projection(
+    view: &impl CatalogView,
+    def: &ProjectionDef,
+    created_at: Option<Timestamp>,
+) -> Result<(), String> {
+    let next_id =
+        u32::try_from(view.projections().len()).map_err(|_| "too many projections".to_owned())?;
+    if def.id != ProjectionId::new(next_id) {
+        return Err(format!("projection id {}, expected {next_id}", def.id));
+    }
+    if view.projections().values().any(|(p, _)| p.name == def.name) {
+        return Err(format!("projection {:?} exists", def.name));
+    }
+    let (table, table_created) = view
+        .table(def.table)
+        .ok_or_else(|| format!("unknown table {}", def.table))?;
+    if created_at.is_some_and(|ts| ts <= table_created) {
+        return Err(format!("projection {} created before its table", def.id));
+    }
+    def.validate(table).map_err(|e| e.to_string())
+}
+
+/// Checks an index definition (same rules as projections).
+pub(crate) fn validate_index(
+    view: &impl CatalogView,
+    def: &IndexDef,
+    created_at: Option<Timestamp>,
+) -> Result<(), String> {
+    let next_id = u32::try_from(view.indexes().len()).map_err(|_| "too many indexes".to_owned())?;
+    if def.id != IndexId::new(next_id) {
+        return Err(format!("index id {}, expected {next_id}", def.id));
+    }
+    if view.indexes().values().any(|(i, _)| i.name == def.name) {
+        return Err(format!("index {:?} exists", def.name));
+    }
+    let (table, table_created) = view
+        .table(def.table)
+        .ok_or_else(|| format!("unknown table {}", def.table))?;
+    if created_at.is_some_and(|ts| ts <= table_created) {
+        return Err(format!("index {} created before its table", def.id));
+    }
+    def.validate(table).map_err(|e| e.to_string())
+}
