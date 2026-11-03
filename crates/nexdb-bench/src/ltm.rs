@@ -56,6 +56,10 @@ pub struct LtmReport {
     pub segment_size: u64,
     /// Rows loaded, live bytes after the load, load time.
     pub load: (u64, u64, Duration),
+    /// On disk after the load (code review of items 2a, 2b and 8, L3; `load.1` is the
+    /// authority's `live_bytes`, the encoded rows the criterion counts): bytes of the runs the
+    /// published `Version` names, of every `.run` file, and of the WAL segments.
+    pub load_disk: (u64, u64, u64),
     /// Live bytes at the end of the workload, keys ever used.
     pub end: (u64, u64),
     /// At the end of the workload: bytes of the runs the published `Version` names (both
@@ -151,6 +155,27 @@ impl Digest {
         )
     }
 
+    /// The states of keys `key..key + n` (one read; slots past the end read 0).
+    fn states(&self, key: u64, n: u64) -> Vec<u64> {
+        let mut b = vec![0u8; usize::try_from(n * 16).expect("fits")];
+        let mut read = 0;
+        while read < b.len() {
+            let got = self
+                .0
+                .read_at(&mut b[read..], key * 16 + read as u64)
+                .expect("digest read");
+            if got == 0 {
+                break;
+            }
+            read += got;
+        }
+        b.as_chunks::<16>()
+            .0
+            .iter()
+            .map(|c| u64::from_le_bytes(c[..8].try_into().expect("8")))
+            .collect()
+    }
+
     fn set(&self, key: u64, state: u64) {
         let mut b = [0u8; 16];
         b[..8].copy_from_slice(&state.to_le_bytes());
@@ -163,37 +188,59 @@ fn present(state: u64) -> bool {
     state & VERSION != 0 && state & DELETED == 0
 }
 
-/// Checks a row read for `key` between digest states `d1` (before the snapshot) and `d2`
-/// (after the read). Each key has one writer with at most one commit in flight, and a writer
-/// stores the new state before it commits.
+/// Checks a row read for `key` between digest states `d1` (read before the snapshot was taken)
+/// and `d2` (after the read). Each key has one writer with at most one commit in flight, and a
+/// writer stores the new state before it commits, so the snapshot sees the state of version
+/// `ver(d1) − 1` (if `d1`'s commit was in flight), `ver(d1)`, any state between, or `ver(d2)`.
+///
+/// Absence is allowed only if one of those states is absent (code review of items 2a, 2b and
+/// 8, M3): `d1` or `d2` is absent, the state before `d1` was (`PREV_DELETED` of `d1`, or of
+/// `d2` when it directly follows `d1`), or a state between them is unknown (`ver(d2) >
+/// ver(d1) + 1`). A present row's version lies in `[ver(d1) − 1, ver(d2)]` and its content
+/// is the row of that version.
 fn check_read(key: u64, d1: u64, d2: u64, row: Option<&Row>) -> Result<(), String> {
     match row {
         None => {
+            let (v1, v2) = (d1 & VERSION, d2 & VERSION);
             let absent_ok = !present(d1)
                 || !present(d2)
                 || d1 & PREV_DELETED != 0
-                || d1 & VERSION != d2 & VERSION;
+                || (v2 == v1 + 1 && d2 & PREV_DELETED != 0)
+                || v2 > v1 + 1;
             if absent_ok {
                 Ok(())
             } else {
                 Err(format!("key {key} absent, digest {d1:#x}..{d2:#x}"))
             }
         }
-        Some(row) => {
-            let Value::Int64(v) = row.values()[1] else {
-                return Err(format!("key {key}: version column {:?}", row.values()[1]));
-            };
-            let v = u64::try_from(v).map_err(|e| e.to_string())?;
-            if *row != row_of(key, v) {
-                return Err(format!("key {key} version {v}: content differs"));
-            }
-            let lo = (d1 & VERSION).saturating_sub(1);
-            if v < lo || v > d2 & VERSION {
-                return Err(format!("key {key} version {v}, digest {d1:#x}..{d2:#x}"));
-            }
-            Ok(())
-        }
+        Some(row) => check_row(key, (d1 & VERSION).saturating_sub(1), d2, row),
     }
+}
+
+/// Checks a present row of `key`: its content is the row of its version, and the version is
+/// at least `lo` and at most `ver(d2)`.
+fn check_row(key: u64, lo: u64, d2: u64, row: &Row) -> Result<(), String> {
+    let Value::Int64(v) = row.values()[1] else {
+        return Err(format!("key {key}: version column {:?}", row.values()[1]));
+    };
+    let v = u64::try_from(v).map_err(|e| e.to_string())?;
+    if *row != row_of(key, v) {
+        return Err(format!("key {key} version {v}: content differs"));
+    }
+    if v < lo || v > d2 & VERSION {
+        return Err(format!(
+            "key {key} version {v}, expected {lo}..={}",
+            d2 & VERSION
+        ));
+    }
+    Ok(())
+}
+
+fn key_of(row: &Row) -> u64 {
+    let Value::Int64(k) = row.values()[0] else {
+        panic!("key column {:?}", row.values()[0])
+    };
+    u64::try_from(k).expect("key")
 }
 
 fn config(opts: &LtmOptions, executor: Option<Arc<ThreadExecutor>>) -> EngineConfig {
@@ -357,7 +404,12 @@ pub fn larger_than_memory(opts: &LtmOptions, live: &(dyn Fn() -> i128 + Sync)) -
         engine.retention().live_bytes,
         started.elapsed(),
     );
-    println!("load: {:?}", report.load);
+    report.load_disk = (
+        engine.lsm_status(T).expect("lsm table").run_bytes,
+        dir_bytes(&opts.dir, ".run", ""),
+        dir_bytes(&opts.dir, "", "wal-"),
+    );
+    println!("load: {:?}, on disk {:?}", report.load, report.load_disk);
 
     // Stage 1: the mixed workload.
     sampler.stage.store(1, Ordering::Relaxed);
@@ -451,7 +503,13 @@ pub fn larger_than_memory(opts: &LtmOptions, live: &(dyn Fn() -> i128 + Sync)) -
                     let key = rng.random_range(0..used);
                     let pk = Value::Int64(i64::try_from(key).expect("k"));
                     let kind = rng.random_range(0..10);
+                    // Digest states before the snapshot: the key's, or the range's.
                     let d1 = digest_ref.get(key).0;
+                    let d1s = if (6..8).contains(&kind) {
+                        digest_ref.states(key, 100)
+                    } else {
+                        Vec::new()
+                    };
                     let tx = engine_ref.begin_read_only();
                     match kind {
                         0..4 => {
@@ -462,13 +520,17 @@ pub fn larger_than_memory(opts: &LtmOptions, live: &(dyn Fn() -> i128 + Sync)) -
                             counters[4].fetch_add(1, Ordering::Relaxed);
                         }
                         4..6 => {
-                            if let Some((rid, row)) = tx.get_by_pk(T, &pk).expect("read") {
-                                let again = tx.get(T, rid).expect("read by RowId");
-                                assert_eq!(again.as_ref(), Some(&row), "by RowId = by key");
-                                let d2 = digest_ref.get(key).0;
-                                check_read(key, d1, d2, again.as_ref())
-                                    .expect("point read by RowId");
-                            }
+                            let got = tx.get_by_pk(T, &pk).expect("read");
+                            let again = match &got {
+                                Some((rid, row)) => {
+                                    let again = tx.get(T, *rid).expect("read by RowId");
+                                    assert_eq!(again.as_ref(), Some(row), "by RowId = by key");
+                                    again
+                                }
+                                None => None,
+                            };
+                            let d2 = digest_ref.get(key).0;
+                            check_read(key, d1, d2, again.as_ref()).expect("point read by RowId");
                             counters[5].fetch_add(1, Ordering::Relaxed);
                         }
                         6..8 => {
@@ -478,38 +540,56 @@ pub fn larger_than_memory(opts: &LtmOptions, live: &(dyn Fn() -> i128 + Sync)) -
                                 upper: std::ops::Bound::Excluded(hi),
                             };
                             let rows = tx.scan_range(T, &range).expect("key range");
+                            let d2s = digest_ref.states(key, 100);
+                            // Every key of the range: present rows in key order with their
+                            // digest bounds, absent keys allowed to be absent.
+                            let mut found = rows.iter().map(|(_, r)| (key_of(r), r)).peekable();
                             let mut last = None;
-                            for (_, row) in &rows {
-                                let Value::Int64(k) = row.values()[0] else {
-                                    panic!("key")
+                            for (i, k) in (key..key + 100).enumerate() {
+                                let row = match found.peek() {
+                                    Some((rk, _)) if *rk == k => found.next().map(|(_, r)| r),
+                                    _ => None,
                                 };
-                                let k = u64::try_from(k).expect("k");
-                                assert!(last < Some(k) && (key..key + 100).contains(&k));
-                                last = Some(k);
-                                let Value::Int64(v) = row.values()[1] else {
-                                    panic!("ver")
-                                };
-                                assert_eq!(*row, row_of(k, u64::try_from(v).expect("v")));
+                                if row.is_some() {
+                                    assert!(last < Some(k), "key order");
+                                    last = Some(k);
+                                }
+                                check_read(k, d1s[i], d2s[i], row).expect("key range row");
                             }
+                            assert!(
+                                found.next().is_none(),
+                                "rows outside the range or out of order"
+                            );
                             counters[6].fetch_add(1, Ordering::Relaxed);
                             counters[8].fetch_add(rows.len() as u64, Ordering::Relaxed);
                         }
                         _ => {
                             if let Some((rid, _)) = tx.get_by_pk(T, &pk).expect("read") {
-                                let chunk = tx.scan_chunk(T, Some(rid), 100).expect("chunk");
+                                // The chunk's keys are known only after a read: a first read
+                                // names them, their digest states are read, then a second
+                                // snapshot reads the chunk again and is checked against them.
+                                let first = tx.scan_chunk(T, Some(rid), 100).expect("chunk");
+                                let before: std::collections::HashMap<u64, u64> = first
+                                    .rows
+                                    .iter()
+                                    .map(|(_, _, r)| {
+                                        let k = key_of(r);
+                                        (k, digest_ref.get(k).0)
+                                    })
+                                    .collect();
+                                let tx2 = engine_ref.begin_read_only();
+                                let chunk = tx2.scan_chunk(T, Some(rid), 100).expect("chunk");
+                                let mut last = rid;
                                 for (id, _, row) in &chunk.rows {
-                                    assert!(*id > rid);
-                                    let Value::Int64(k) = row.values()[0] else {
-                                        panic!()
-                                    };
-                                    let Value::Int64(v) = row.values()[1] else {
-                                        panic!()
-                                    };
-                                    let (k, v) = (
-                                        u64::try_from(k).expect("k"),
-                                        u64::try_from(v).expect("v"),
-                                    );
-                                    assert_eq!(*row, row_of(k, v));
+                                    assert!(*id > last, "RowIds strictly increasing after {rid:?}");
+                                    last = *id;
+                                    let k = key_of(row);
+                                    let d2 = digest_ref.get(k).0;
+                                    // A key the first read did not name: only the upper bound.
+                                    let lo = before
+                                        .get(&k)
+                                        .map_or(0, |d1| (d1 & VERSION).saturating_sub(1));
+                                    check_row(k, lo, d2, row).expect("RowId chunk row");
                                 }
                                 counters[8].fetch_add(chunk.rows.len() as u64, Ordering::Relaxed);
                             }
@@ -663,6 +743,9 @@ pub struct OversizedReopen {
     pub reopen: Duration,
     /// Live heap before the reopen, and its peak during the reopen (sampled every 10 ms).
     pub heap: (u64, u64),
+    /// The reopen's own peak: `heap.1 − heap.0`, the figure comparable with the 4× run's
+    /// samples, which also subtract their base (code review of items 2a, 2b and 8, L3).
+    pub replay_peak: u64,
     /// The 4× run's ceiling at the reopen's budget (`budget + 64 MiB`).
     pub ceiling: u64,
 }
@@ -745,6 +828,37 @@ pub fn oversized_reopen(
         wal: (replayed, key),
         reopen,
         heap: (base, peak.load(Ordering::Relaxed)),
+        replay_peak: peak.load(Ordering::Relaxed) - base,
         ceiling: budget + (64 << 20),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Code review of items 2a, 2b and 8 (M3): absence is accepted only when a state the
+    /// snapshot may see is absent; a present row's version lies within the digest bounds.
+    #[test]
+    fn check_read_accepts_only_states_the_snapshot_may_see() {
+        let k = 7;
+        // Present at 3 before and after, or 3 then 4 (an update): absence is an error.
+        assert!(check_read(k, 3, 3, None).is_err());
+        assert!(check_read(k, 3, 4, None).is_err());
+        // The state before d1 was deleted (d1's insert may be in flight), d2 deleted, an
+        // unknown state between, or never written.
+        assert!(check_read(k, 3 | PREV_DELETED, 3 | PREV_DELETED, None).is_ok());
+        assert!(check_read(k, 3, 4 | DELETED, None).is_ok());
+        assert!(check_read(k, 3, 5, None).is_ok());
+        assert!(check_read(k, 0, 0, None).is_ok());
+        // Versions 2..=4 are visible between d1 = 3 and d2 = 4.
+        for v in 1..=5 {
+            let ok = check_read(k, 3, 4, Some(&row_of(k, v))).is_ok();
+            assert_eq!(ok, (2..=4).contains(&v), "version {v}");
+        }
+        assert!(
+            check_read(k, 3, 3, Some(&row_of(k + 1, 3))).is_err(),
+            "content"
+        );
     }
 }
