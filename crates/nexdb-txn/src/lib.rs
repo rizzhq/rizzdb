@@ -2033,6 +2033,25 @@ pub(crate) struct CheckpointCapture {
     pub tables: Vec<CapturedTable>,
 }
 
+impl CheckpointCapture {
+    /// The capture of recovery's re-persist (code review of item 5b): no maintenance pin,
+    /// which is sound only because the engine has not started yet (no commit, GC pass or
+    /// maintenance task can run against the authorities). Runtime checkpoints capture through
+    /// `EngineInner::checkpoint`, which always pins.
+    pub(crate) fn for_recovery(
+        header: DurableMeta,
+        history: std::sync::Arc<CatalogHistory>,
+        tables: Vec<CapturedTable>,
+    ) -> Self {
+        Self {
+            header,
+            history,
+            pin: None,
+            tables,
+        }
+    }
+}
+
 pub(crate) struct CapturedTable {
     pub id: TableId,
     pub authority: std::sync::Arc<dyn Authority>,
