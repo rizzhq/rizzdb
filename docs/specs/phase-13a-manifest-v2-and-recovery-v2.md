@@ -1108,6 +1108,50 @@ Clarifications made during implementation (added by implementation commits).
     engine: with the checkpoint pin dropped before the chunk reads,
     `commits_between_checkpoint_chunks` (content equality) fails.
 
+**Item 5a** (decided by agent judgment (delegated 2026-11-02)):
+
+1. **Trait and types** (`nexdb_txn::authority`): `Applied`/`Prev`, `CheckpointTicket` (`token`
+   is 0 for full-state authorities), `ComponentFiles` and the durability methods as specified;
+   `ComponentEdit`, `TableComponent` and `FullStateEntry` are re-exported from
+   `nexdb_log::manifest`. `end_replay` is 5b's (it replaces `finish_recovery`). Both
+   authorities share `DurableComponent` (installed entry in a rank-7 `std` mutex, O(1) holds;
+   `last_mutation_ts` set by `apply` for a non-empty slice) and `write_full_state` (allocate
+   first, then `TableFileWriter` over `scan_chunk` at the pin in chunks of `work_batch`).
+2. **`ComponentFiles`** also runs the test-only checkpoint hook before every chunk read
+   (`before_read`) and collects the writers' `max_buffered` for `CheckpointStats`; the
+   engine retires its `created` ids when the checkpoint fails before the install completes.
+3. **`Applied::prev`:** `WriteOp::Update(row, prev_len)` and `WriteOp::Delete(key,
+   prev_len)`; the length comes from the committed row the transaction read (an own update
+   carries it over, an own insert has none). `Txn::prepare` builds `OwnedPrev`s (a key clone
+   per update or delete, outside the commit section); `Store::apply_commit(record, prevs)`
+   borrows them as `Prev`s. The reference authority asserts length and key against its chain
+   in debug builds when its apply checks are on.
+4. **Incremental catalog history** lives in `CommitSection::history` (`Arc`, `make_mut` +
+   `push` after each DDL's WAL write). `DurableMeta` keeps its catalog maps (the "`CatalogView`
+   over the history" refactor of `nexdb-log` is not needed for the O(DDL) goal; the capture
+   clones the meta as Phase 10 did). Until 5b the engine seeds the history at open with
+   `CatalogHistory::from_meta` (exact for P1's create-only DDL).
+5. **Install** (`EngineInner::write_and_install`): the next manifest is built from the current
+   one's entries with each table's edit (`RaiseReplayFrom` for clean tickets), the system entry
+   at `C` and derived entries from the header; the release-mode install assertion is
+   `check_full_state_file` (a full-state entry's file is in the current manifest or was
+   created by this checkpoint), named after the next manifest. The no-op test also requires the
+   current manifest's system entry to have a file (an upgrade's synthesized manifest).
+6. **Transitional open until 5b:** each authority's component is the recovered checkpointer's
+   current entry for its table and `last_mutation_ts` starts at 0 (exact: recovery re-persists
+   whenever it replayed anything, so an entry below `visible_ts` has no later mutation).
+7. **Lock ranks:** `locks::rank` constants; the timed helpers push the class rank
+   (`LockClass::rank`: commit 4, store 5, authority 7, projection and index root cells 9,
+   registry and subscription 10); `locks::ranked` records the untimed checkpoint-run (1), GC
+   (2), maintenance (3, at `maintain_one`, `maintain_blocking`, `rewrite_projection`), manifest
+   (6) and component-cell (7) mutexes. Debug builds only, not under loom. `lock_manifest`
+   additionally asserts that no commit, store or authority rank is held (review 13a-8). The
+   GC passes' `try_lock` of maintenance mutexes are not ranked (non-blocking).
+8. **Test harness change:** the checkpoint WAL-interleaving test (`tests/checkpoint.rs`)
+   runs its hook commit on a scoped thread and waits for it: the file operation it
+   interrupts may be an install under the manifest mutex, which a committing thread never
+   holds (the rank check caught the same-thread commit).
+
 ## Review log
 
 | Item | Source | Finding (file:line) | Resolution |

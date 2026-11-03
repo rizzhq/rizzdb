@@ -1199,7 +1199,9 @@ impl Txn<'_> {
             .range((table, RowId::new(PartitionId::ZERO, 0))..)
             .take_while(|((t, _), _)| *t == table)
             .filter_map(|((_, id), op)| match op {
-                WriteOp::Insert(row) | WriteOp::Update(row) if row.values()[column] == *value => {
+                WriteOp::Insert(row) | WriteOp::Update(row, _)
+                    if row.values()[column] == *value =>
+                {
                     Some((*id, row))
                 }
                 _ => None,
@@ -1345,7 +1347,7 @@ impl Txn<'_> {
             if let Some(row) = authority.get(ts, *id) {
                 *counts.entry(row.values()[column].clone()).or_default() -= 1;
             }
-            if let WriteOp::Insert(row) | WriteOp::Update(row) = op {
+            if let WriteOp::Insert(row) | WriteOp::Update(row, _) = op {
                 *counts.entry(row.values()[column].clone()).or_default() += 1;
             }
         }
@@ -2203,7 +2205,7 @@ pub(crate) mod loom_tests {
         pub fn commit(&self, ts: u64, cat: &str) {
             let mut writer = lock(&self.section);
             let record = commit(ts, cat);
-            self.store.apply_commit(&record);
+            self.store.apply_test_commit(&record);
             let record = Record::Commit(record);
             let mut retired = Retired::default();
             writer.apply(&record, &self.locks, &mut retired);
@@ -2295,7 +2297,7 @@ pub(crate) mod loom_tests {
             },
             authority,
         );
-        store.apply_commit(&commit(2, "a"));
+        store.apply_test_commit(&commit(2, "a"));
         let def = IndexDef {
             id: IndexId::ZERO,
             name: "i".to_owned(),

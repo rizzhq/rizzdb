@@ -334,14 +334,22 @@ struct Shared {
 }
 
 impl Shared {
-    /// Runs the hook if armed and not already running (its own commits do I/O too).
+    /// Runs the hook if armed and not already running (its own commits do I/O too), on
+    /// another thread and waits for it: the operation it interrupts may hold the manifest
+    /// mutex, which a committing thread never holds (Phase 13a lock order; ADR 0011: a real
+    /// thread in a test).
+    #[allow(clippy::disallowed_methods)]
     fn fire(&self) {
         if !self.armed.load(Ordering::Acquire) || self.busy.swap(true, Ordering::AcqRel) {
             return;
         }
         let hook = self.hook.lock().unwrap().clone();
         if let Some(hook) = hook {
-            hook();
+            std::thread::scope(|scope| {
+                if let Err(panic) = scope.spawn(|| hook()).join() {
+                    std::panic::resume_unwind(panic);
+                }
+            });
         }
         self.busy.store(false, Ordering::Release);
     }
