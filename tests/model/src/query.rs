@@ -243,6 +243,7 @@ fn batched(columns: &[(String, DataType)], rows: &[Vec<Value>]) -> ResultSet {
         .map(|chunk| {
             let mut out: Vec<Column> = columns.iter().map(|(_, t)| Column::empty(*t)).collect();
             for row in chunk {
+                assert_eq!(row.len(), out.len(), "one value per output column");
                 for (col, v) in out.iter_mut().zip(row) {
                     col.push(v);
                 }

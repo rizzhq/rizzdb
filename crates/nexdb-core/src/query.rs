@@ -1069,7 +1069,9 @@ mod result_tests {
                 let (r, c) = (pick.0.index(rows.len()), pick.1);
                 let mut changed = rows.clone();
                 changed[r][c] = match changed[r][c] {
-                    Some(k) if c == 0 => Some(k ^ 1),
+                    // `Int64` and `Text` (`s{k % 10}`): `k ^ 1` always changes the value;
+                    // floats could map to −0.0 and 0.0, which are equal (ADR 0010).
+                    Some(k) if c < 2 => Some(k ^ 1),
                     Some(_) => None,
                     None => Some(1),
                 };

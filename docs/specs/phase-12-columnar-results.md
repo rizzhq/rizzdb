@@ -499,9 +499,9 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
-| 1 | Core result types: `Column::gather`, `Column::data_type`, `ResultBatch`, new `ResultSet` (private fields, `new`, `from_rows`, accessors, `rows()`/`RowView`/`Rows`, `to_rows`, logical `PartialEq`, logical `Debug`); exports. Mechanical migration so the workspace builds: `exec.rs` returns `ResultSet::from_rows` of its current rows (behavior-equal, temporary), the reference returns `from_rows`, `matches` (lockstep with the end-together check) and every caller read through `rows()`/`to_rows()`/`columns()`; the `tolerance` doc comment. Tests U1–U4 | EC 1, 3, 5; all existing tests pass | — | Pending | |
-| 2 | Columnar execution in `exec.rs`/`kernels.rs`: `project` (move or gather), `order_rows` with `cmp_slots`, LIMIT before gather, columnar `aggregate` output; no `Vec<Value>` per output row; `Trace::moved_columns`/`gathered_columns`. Tests U5, U6; D1 and D3 pass | EC 2; D1, D3 | 1 | Pending | |
-| 3 | Reference evaluator packs output into 3-row batches (`REFERENCE_BATCH_ROWS`); test D2 | EC 4 | 1 | Pending | |
+| 1 | Core result types: `Column::gather`, `Column::data_type`, `ResultBatch`, new `ResultSet` (private fields, `new`, `from_rows`, accessors, `rows()`/`RowView`/`Rows`, `to_rows`, logical `PartialEq`, logical `Debug`); exports. Mechanical migration so the workspace builds: `exec.rs` returns `ResultSet::from_rows` of its current rows (behavior-equal, temporary), the reference returns `from_rows`, `matches` (lockstep with the end-together check) and every caller read through `rows()`/`to_rows()`/`columns()`; the `tolerance` doc comment. Tests U1–U4 | EC 1, 3, 5; all existing tests pass | — | Reviewed | 886f9d5, review fix (this commit) |
+| 2 | Columnar execution in `exec.rs`/`kernels.rs`: `project` (move or gather), `order_rows` with `cmp_slots`, LIMIT before gather, columnar `aggregate` output; no `Vec<Value>` per output row; `Trace::moved_columns`/`gathered_columns`. Tests U5, U6; D1 and D3 pass | EC 2; D1, D3 | 1 | Reviewed | c2e250a, review fix (this commit) |
+| 3 | Reference evaluator packs output into 3-row batches (`REFERENCE_BATCH_ROWS`); test D2 | EC 4 | 1 | Reviewed | 834a149, review fix (this commit) |
 | 4 | V3 harness: per-path lookup `Trace`s and result row counts in `V3Point`, `to_rows()` medians on both paths for every category at ≤ 1 %, the B1 trace assertions; then the measurement from a separate commit: before/after worktrees (cherry-picked branch if needed), three alternating runs, count-median noise control; ten-minute correctness run (R1); "Phase 12 re-run" section and V3 verdict column in `docs/experiments/phase-7-results.md`; F2 update in `phase-7-findings.md`; ADR 0009 amendment note pointing to ADR 0021 (accepted with this spec) | EC 6, 7; B1 | 2, 3 | Pending | |
 
 **Order:** 2 and 3 are file-disjoint (`nexdb-query/src` vs `tests/model/src/query.rs`), but
@@ -512,6 +512,37 @@ the "after" build of the V3 re-run; its results commit comes after the measureme
 ## Implementation notes
 
 Clarifications made during implementation (added by implementation commits).
+
+**Review order.** Items 2 and 3 were implemented before item 1 was reviewed: under the P1
+delegation, items 1–3 were reviewed together as one batch (agent code review of
+886f9d5..834a149) instead of one item at a time. The implementation commits did not update
+this table or these notes; the review commit does (review log, finding 1).
+
+**Item 1** (decided by agent judgment (delegated 2026-11-02)):
+
+- `RowView` has a hand-written `Debug` printing its values (a derived one would print the
+  whole batch) and an `is_empty` (clippy `len_without_is_empty`); `Rows` is `Clone` without
+  `Debug`.
+- `ResultSet::from_rows` also asserts that each row has one value per output column (a silent
+  `zip` truncation would hide a shape bug).
+- Random test columns live in a shared `#[cfg(test)]` module, `nexdb_core::batch::testing`,
+  used by the batch and the result tests.
+
+**Item 2** (decided by agent judgment (delegated 2026-11-02)):
+
+- `project` and `aggregate` take the bound query and the layout instead of the plan (the
+  Algorithms sketch), so U5 runs them on a hand-built batch without a reader. The counters
+  travel in a private `Moves` through a private `run_counted`; `run` keeps its signature.
+- LIMIT alone (a strict prefix) gathers: the identity test is the spec's
+  (`order.len() == batch.len()`), so a prefix is not moved.
+- `cmp_slots` also orders `Json` like `Value` (unreachable through `bind`), so the comparator
+  is total over every variant.
+- `proptest` (already a workspace dependency) is a dev-dependency of `nexdb-query`, for U6.
+
+**Item 3** (decided by agent judgment (delegated 2026-11-02)):
+
+- `REFERENCE_BATCH_ROWS` is a public constant of `nexdb_model::query` so tests and docs can
+  name it; the chunking helper stays private.
 
 ## Review log
 
@@ -531,6 +562,10 @@ the work item becomes `Reviewed`.
 | spec | agent review 1 | 9 Item 3 duplicated item 1's `matches` change; items 2 and 3 "in parallel" on `main` unsafe; ADR 0021 acceptance placement | Item 3 narrowed to chunking and D2; 2 and 3 sequential or in separate worktrees; ADR 0021 accepted with this spec, item 4 keeps only the ADR 0009 note (Work items) |
 | spec | agent review 1 | 10 API table missed the `tolerance` doc comment (`tests/model/src/query.rs:17`) | Added to the API table and item 1 |
 | spec | agent review 1 | 11 `Column::gather` clones `Dict` extras whole | Documented as a known O(distinct extras) cost (Types) |
+| 1–3 | agent code review | 1 (note) Spec bookkeeping: the implementation commits left items 1–3 `Pending` without commits and did not copy their agent-judgment decisions into Implementation notes; items 2–3 were implemented before item 1 was reviewed | Fixed in the review commit: statuses and commits recorded, decisions copied to Implementation notes, the batched review recorded there |
+| 2 | agent code review | 2 (low) U5 had no aggregate whose input is all NULL: NULL SUM/AVG output under ORDER BY untested (`crates/nexdb-query/src/exec.rs`, `aggregate_output_moves_or_gathers`) | Fixed in the review commit: `f` is NULL in the only `zz` row; GROUP BY cat ORDER BY `sum(f)` and `avg(f)`, asc (NULL first) and desc (NULL last) |
+| 3 | agent code review | 3 (low) `batched` zipped each row with the columns, so a too-short or too-long reference row was silently truncated or padded short (`tests/model/src/query.rs:246`) | Fixed in the review commit: asserts each row's width equals the column count |
+| 1 | agent code review | 4 (low) U3's changed cell turned a text value into NULL only, never into another string, so equality's string comparison was not tested (`crates/nexdb-core/src/query.rs:1066-1078`) | Fixed in the review commit: `Int64` and `Text` cells change `k` to `k ^ 1` (always another value); floats keep `Some → None` (−0.0 and 0.0 are equal) |
 
 ## Retro
 
