@@ -112,19 +112,23 @@ pub struct LsmConfig {
     pub block_cache: bool,
 }
 
-/// The environment variable that makes every [`LsmConfig::default`] tiny (Phase 13b, exit
-/// criterion 10: the CI job running the whole workspace with `NEXDB_LSM_TINY=1`).
+/// The environment variable that makes every [`LsmConfig::default`] tiny in debug builds
+/// (Phase 13b, exit criterion 10: the CI job running the whole workspace's tests with
+/// `NEXDB_LSM_TINY=1`).
 pub const LSM_TINY_VAR: &str = "NEXDB_LSM_TINY";
 
-/// Whether [`LSM_TINY_VAR`] is set to `1` (read once per process).
+/// Whether [`LSM_TINY_VAR`] is set to `1` (read once per process) in a debug build. Release
+/// builds ignore it, so no measurement runs with tiny settings by accident (agent code review
+/// of item 7; decided by agent judgment (delegated 2026-11-02)).
 pub fn lsm_tiny() -> bool {
     static TINY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *TINY.get_or_init(|| std::env::var(LSM_TINY_VAR).is_ok_and(|v| v == "1"))
+    cfg!(debug_assertions)
+        && *TINY.get_or_init(|| std::env::var(LSM_TINY_VAR).is_ok_and(|v| v == "1"))
 }
 
 impl Default for LsmConfig {
-    /// The defaults of the spec's "Configuration"; with `NEXDB_LSM_TINY=1` the tiny settings
-    /// ([`LsmConfig::tiny`]).
+    /// The defaults of the spec's "Configuration"; with `NEXDB_LSM_TINY=1` in a debug build
+    /// the tiny settings ([`LsmConfig::tiny`]).
     fn default() -> Self {
         if lsm_tiny() {
             Self::tiny()
@@ -296,18 +300,27 @@ type Handle = std::sync::Arc<RunHandle>;
 /// The retained-bytes prefix log (Phase 13b, "Retained bytes"; ADR 0017 amendment 3).
 #[derive(Debug)]
 pub(crate) struct RetainedLog {
-    /// `(commit_ts, cumulative superseded bytes)`, ascending.
+    /// `(commit_ts, cumulative superseded bytes)`, ascending, except the **gap**
+    /// `[write, cursor)`: slots the current coarsening sweep emptied, which every reader skips
+    /// (agent code review of item 7: draining the gap in every hold moved O(n) entries per
+    /// hold; it now travels with the sweep and is drained where it is cheap).
     entries: VecDeque<(Timestamp, u64)>,
     /// `cum` of the last entry popped (or merged away at the front).
     popped_cum: u64,
     /// Coarsening starts above `cap` entries and ends at `cap / 2`.
     cap: usize,
-    /// A coarsening started above `cap` and runs until `cap / 2`.
+    /// A coarsening started above `cap` and runs until `cap / 2` (and its gap is closed).
     coarsening: bool,
-    /// The coarsening sweep's position: the first entry not yet considered in this sweep.
+    /// The coarsening sweep's position: the first entry not yet considered in this sweep (the
+    /// gap's end).
     cursor: usize,
+    /// The gap's start: where the sweep writes the next kept entry (`write ≤ cursor`).
+    write: usize,
     /// Whether the entry before `cursor` absorbed a removed one in this sweep.
     cursor_merged: bool,
+    /// Entries moved by coarsening holds and gap drains (tests: the per-hold bound).
+    #[cfg(test)]
+    moved: usize,
 }
 
 /// The retained log's default cap (65 536 entries, ≤ 2 MiB per table).
@@ -321,11 +334,20 @@ impl RetainedLog {
             cap: cap.max(2),
             coarsening: false,
             cursor: 0,
+            write: 0,
             cursor_merged: false,
+            #[cfg(test)]
+            moved: 0,
         }
     }
 
+    /// Entries, the gap excluded.
+    fn live(&self) -> usize {
+        self.entries.len() - (self.cursor - self.write)
+    }
+
     fn last_cum(&self) -> u64 {
+        // The newest entry is never in the gap (the sweep never considers it).
         self.entries.back().map_or(self.popped_cum, |e| e.1)
     }
 
@@ -338,16 +360,44 @@ impl RetainedLog {
         }
     }
 
-    /// `cum` of the last entry at or below `x`, else `popped_cum` (binary search).
+    /// The first physical index in `lo..hi` whose entry is above `x` (binary search).
+    fn above(&self, lo: usize, hi: usize, x: Timestamp) -> usize {
+        let (mut lo, mut hi) = (lo, hi);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.entries[mid].0 <= x {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
+    /// `cum` of the last entry at or below `x`, else `popped_cum` (binary search on both
+    /// sides of the gap).
     pub(crate) fn cum_at(&self, x: Timestamp) -> u64 {
-        let n = self.entries.partition_point(|e| e.0 <= x);
-        n.checked_sub(1)
+        let after = self.above(self.cursor, self.entries.len(), x);
+        if after > self.cursor {
+            return self.entries[after - 1].1;
+        }
+        self.above(0, self.write, x)
+            .checked_sub(1)
             .map_or(self.popped_cum, |i| self.entries[i].1)
+    }
+
+    /// Drains the gap if it is at the front (O(1): nothing before it moves).
+    fn drain_front_gap(&mut self) {
+        if self.write == 0 && self.cursor > 0 {
+            self.entries.drain(..self.cursor);
+            self.cursor = 0;
+        }
     }
 
     /// Pops at most `max` entries at or below `horizon`; whether some remain.
     pub(crate) fn pop(&mut self, horizon: Timestamp, max: usize) -> bool {
         for _ in 0..max.max(1) {
+            self.drain_front_gap();
             match self.entries.front() {
                 Some(&(ts, cum)) if ts <= horizon => {
                     self.popped_cum = cum;
@@ -356,11 +406,32 @@ impl RetainedLog {
                         self.cursor_merged = false;
                     }
                     self.cursor = self.cursor.saturating_sub(1);
+                    self.write = self.write.saturating_sub(1);
                 }
                 _ => break,
             }
         }
+        self.drain_front_gap();
         self.entries.front().is_some_and(|e| e.0 <= horizon)
+    }
+
+    /// Drains the gap if that moves at most `budget` entries (`VecDeque` shifts the shorter
+    /// side). Returns whether the gap is empty.
+    fn drain_gap_within(&mut self, budget: usize) -> bool {
+        if self.write == self.cursor {
+            return true;
+        }
+        let shifted = self.write.min(self.entries.len() - self.cursor);
+        if shifted > budget {
+            return false;
+        }
+        #[cfg(test)]
+        {
+            self.moved += shifted;
+        }
+        self.entries.drain(self.write..self.cursor);
+        self.cursor = self.write;
+        true
     }
 
     /// Above the cap: removes entries (each removed entry's bytes fold into its successor,
@@ -372,42 +443,68 @@ impl RetainedLog {
     /// entry's bytes to the undercount of any horizon, the smallest such deltas first; the
     /// newest entry stays exact. Across sweeps the bound compounds: an entry that absorbed a
     /// removed one may be removed by a later sweep, so a horizon's undercount can double per
-    /// sweep (still bounded by the bytes between two kept entries). Returns the entries
-    /// removed.
+    /// sweep (still bounded by the bytes between two kept entries). The kept entries of a
+    /// window move down to close the gap the sweep left so far, so a hold moves at most
+    /// `2 × max` entries and a sweep O(n) (agent code review of item 7); the gap is drained
+    /// once that moves at most `2 × max` entries (at the latest at the sweep's end, where only
+    /// the newest entries follow it). Returns the entries removed.
     pub(crate) fn coarsen(&mut self, max: usize) -> usize {
-        if self.entries.len() > self.cap {
+        let window_len = 2 * max.max(1);
+        if self.live() > self.cap {
             self.coarsening = true;
         }
-        if !self.coarsening || self.entries.len() <= self.cap / 2 {
+        if !self.coarsening {
+            return 0;
+        }
+        if self.live() <= self.cap / 2 {
+            // Done removing: close the gap (bounded moves per hold), then stop.
+            if !self.drain_gap_within(window_len) {
+                let end = (self.cursor + window_len).min(self.entries.len());
+                for i in self.cursor..end {
+                    self.entries[self.write] = self.entries[i];
+                    self.write += 1;
+                }
+                #[cfg(test)]
+                {
+                    self.moved += end - self.cursor;
+                }
+                self.cursor = end;
+                if !self.drain_gap_within(window_len) {
+                    return 0;
+                }
+            }
             self.coarsening = false;
             return 0;
         }
         let n = self.entries.len();
         if self.cursor + 1 >= n {
-            // Next sweep.
+            // Next sweep: the gap is followed by at most the newest entry (O(1) to drain).
+            self.drain_gap_within(usize::MAX);
             self.cursor = 0;
+            self.write = 0;
             self.cursor_merged = false;
         }
+        let n = self.entries.len();
         let start = self.cursor;
-        let end = (start + 2 * max.max(1)).min(n - 1); // the newest entry is never removed
-        let window: Vec<(Timestamp, u64)> = self.entries.range(start..end).copied().collect();
-        let mut prev = start
+        let end = (start + window_len).min(n - 1); // the newest entry is never removed
+        let mut prev = self
+            .write
             .checked_sub(1)
             .map_or(self.popped_cum, |i| self.entries[i].1);
-        let deltas: Vec<u64> = window
-            .iter()
-            .map(|e| {
-                let d = e.1 - prev;
-                prev = e.1;
+        let deltas: Vec<u64> = (start..end)
+            .map(|i| {
+                let c = self.entries[i].1;
+                let d = c - prev;
+                prev = c;
                 d
             })
             .collect();
-        let mut order: Vec<usize> = (0..window.len()).collect();
+        let mut order: Vec<usize> = (0..deltas.len()).collect();
         order.sort_by_key(|&j| (deltas[j], j));
-        let limit = (n - self.cap / 2)
+        let limit = (self.live() - self.cap / 2)
             .min(max.max(1))
-            .min(window.len().div_ceil(2));
-        let mut removed = vec![false; window.len()];
+            .min(deltas.len().div_ceil(2));
+        let mut removed = vec![false; deltas.len()];
         let mut count = 0;
         for j in order {
             if count == limit {
@@ -426,30 +523,44 @@ impl RetainedLog {
             removed[j] = true;
             count += 1;
         }
-        // Compacted in place within the window (agent code review of item 6: no copy of the
-        // tail): the kept entries move to the window's front, the gap is drained (VecDeque
-        // shifts the shorter side).
-        let mut kept = 0;
-        for (j, e) in window.iter().enumerate() {
-            if !removed[j] {
-                self.entries[start + kept] = *e;
-                kept += 1;
+        // The kept entries move down to the gap's start (`write ≤ start`: in order, never
+        // overwriting an unread entry); the gap grows by the removed ones.
+        for (j, &gone) in removed.iter().enumerate() {
+            if !gone {
+                self.entries[self.write] = self.entries[start + j];
+                self.write += 1;
+                #[cfg(test)]
+                {
+                    self.moved += 1;
+                }
             }
         }
-        self.entries.drain(start + kept..start + window.len());
         self.cursor_merged = removed.last().copied().unwrap_or(false);
-        self.cursor = start + kept;
+        self.cursor = end;
+        self.drain_gap_within(window_len);
         count
     }
 
     /// Whether a coarsening is under way (`prune` reports more work until it ends).
     pub(crate) fn coarsening(&self) -> bool {
-        self.coarsening && self.entries.len() > self.cap / 2
+        self.coarsening
     }
 
     #[cfg(all(test, not(loom)))]
     pub(crate) fn len(&self) -> usize {
-        self.entries.len()
+        self.live()
+    }
+
+    /// The entries, the gap excluded (tests).
+    #[cfg(all(test, not(loom)))]
+    pub(crate) fn kept(&self) -> Vec<(Timestamp, u64)> {
+        let (a, b) = (self.write, self.cursor);
+        self.entries
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i < a || *i >= b)
+            .map(|(_, e)| *e)
+            .collect()
     }
 }
 
@@ -551,9 +662,11 @@ struct Durability {
 #[derive(Debug, Default)]
 struct FlushState {
     job: Option<(u64, FlushJob)>,
-    /// Consecutive failed attempts: the storage task backs off (`backoff × 2^(k−1)`).
+    /// Consecutive failed attempts: the storage task and helpers back off
+    /// (`backoff × 2^(k−1)`).
     failures: u32,
-    /// The storage task retries no earlier (clock seam).
+    /// The storage task retries no earlier (clock seam), nor does a stalled committer's help
+    /// (`EngineInner::admit_lsm_write`).
     retry_at: MonoTime,
 }
 
@@ -1144,6 +1257,20 @@ impl LsmAuthority {
             return Ok(FlushStep::Nothing);
         }
         self.flush_step_locked(&mut state, manifest)
+    }
+
+    /// When the failed flush may be retried (clock seam), or `None` after a success.
+    pub(crate) fn flush_retry_at(&self) -> Option<MonoTime> {
+        let _rank = crate::locks::ranked(rank::MAINTENANCE);
+        let state = std_lock(&self.flush);
+        (state.failures > 0).then_some(state.retry_at)
+    }
+
+    /// When `tree`'s failed compaction may be retried (clock seam), or `None` after a success.
+    pub(crate) fn compaction_retry_at(&self, tree: Tree) -> Option<MonoTime> {
+        let _rank = crate::locks::ranked(rank::MAINTENANCE);
+        let state = std_lock(&self.compaction[tree_index(tree)]);
+        (state.failures > 0).then_some(state.retry_at)
     }
 
     /// Replay (Phase 13b, "Replay"): spills every frozen memtable to runs installed in memory

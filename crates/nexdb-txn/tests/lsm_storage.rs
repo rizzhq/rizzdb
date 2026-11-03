@@ -831,15 +831,32 @@ fn budget_help_flushes_the_largest_other_table() {
     assert_eq!(keys_of(&e, u).len(), 400);
 }
 
-/// A `Vfs` whose run-file creations fail while armed (a flush's I/O error).
+/// A `Vfs` whose run-file creations fail while armed (a flush's I/O error), counting them.
 struct FailRuns {
     inner: SimVfs,
     armed: std::sync::atomic::AtomicBool,
+    failed: std::sync::atomic::AtomicUsize,
+}
+
+impl FailRuns {
+    fn new(inner: SimVfs) -> Self {
+        Self {
+            inner,
+            armed: std::sync::atomic::AtomicBool::new(false),
+            failed: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn failed(&self) -> usize {
+        self.failed.load(std::sync::atomic::Ordering::SeqCst)
+    }
 }
 
 impl Vfs for FailRuns {
     fn create(&self, name: &str) -> nexdb_core::Result<Box<dyn nexdb_log::VfsFile>> {
         if name.ends_with(".run") && self.armed.load(std::sync::atomic::Ordering::SeqCst) {
+            self.failed
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             return Err(Error::Io {
                 op: "create",
                 file: name.to_owned(),
@@ -880,10 +897,7 @@ fn a_failing_help_flush_is_waited_out_until_the_timeout() {
     let clock = SimClock::new();
     let mut cfg = config(1 << 20);
     cfg.clock = clock.clone();
-    let vfs = Arc::new(FailRuns {
-        inner: SimVfs::new(25),
-        armed: std::sync::atomic::AtomicBool::new(false),
-    });
+    let vfs = Arc::new(FailRuns::new(SimVfs::new(25)));
     let e = Arc::new(Engine::create(vfs.clone(), cfg).unwrap());
     let (t, _) = e.create_table(table("t")).unwrap();
     for k in 0..2 {
@@ -898,7 +912,8 @@ fn a_failing_help_flush_is_waited_out_until_the_timeout() {
         tx.insert(t, row(-1)).unwrap();
         tx.commit()
     });
-    while e.lsm_stats().help_failures < 2 {
+    // The retry waits for the backoff (clock seam): one failure until the clock moves.
+    while e.lsm_stats().help_failures < 1 {
         std::thread::sleep(Duration::from_millis(1));
     }
     assert!(!committer.is_finished(), "the failure is waited out");
@@ -910,4 +925,136 @@ fn a_failing_help_flush_is_waited_out_until_the_timeout() {
     vfs.armed.store(false, std::sync::atomic::Ordering::SeqCst);
     insert(&e, t, 100..101);
     assert_eq!(keys_of(&e, t).len(), 9);
+}
+
+/// Waits (real time, at most 10 s) until `f` holds.
+fn eventually(what: &str, f: impl Fn() -> bool) {
+    let start = std::time::Instant::now();
+    while !f() {
+        assert!(start.elapsed() < Duration::from_secs(10), "{what}");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Agent code review of item 7 (M2): a stalled committer whose help flush fails helps again
+/// only after the flush's backoff (`rebuild_backoff × 2^(k−1)`, clock seam), not at every
+/// 10 ms wait slice; once the fault clears, the next help succeeds and the commit proceeds.
+#[test]
+fn a_failing_help_flush_is_retried_only_after_its_backoff() {
+    let clock = SimClock::new();
+    let mut cfg = config(1 << 20);
+    cfg.clock = clock.clone();
+    cfg.rebuild_backoff = Duration::from_millis(10);
+    let vfs = Arc::new(FailRuns::new(SimVfs::new(27)));
+    let e = Arc::new(Engine::create(vfs.clone(), cfg).unwrap());
+    let (t, _) = e.create_table(table("t")).unwrap();
+    for k in 0..2 {
+        insert(&e, t, k * 4..k * 4 + 4);
+        assert!(e.lsm_freeze(t).unwrap());
+    }
+    vfs.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    let e2 = e.clone();
+    let committer = std::thread::spawn(move || {
+        let mut tx = e2.begin();
+        tx.insert(t, row(-1)).unwrap();
+        tx.commit()
+    });
+    let quiet = |n: usize, what: &str| {
+        // Ten wait slices: a retry per slice would show here.
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(vfs.failed(), n, "{what}");
+    };
+    eventually("the first help flush", || vfs.failed() == 1);
+    quiet(1, "no retry before the first backoff (10 ms)");
+    clock.advance(Duration::from_millis(10));
+    eventually("the second attempt", || vfs.failed() == 2);
+    quiet(2, "no retry before the second backoff");
+    clock.advance(Duration::from_millis(10));
+    quiet(2, "the second delay is 20 ms");
+    clock.advance(Duration::from_millis(10));
+    eventually("the third attempt", || vfs.failed() == 3);
+    assert_eq!(e.lsm_stats().help_failures, 3);
+    vfs.armed.store(false, std::sync::atomic::Ordering::SeqCst);
+    clock.advance(Duration::from_millis(40));
+    assert!(committer.join().unwrap().is_ok(), "the commit proceeds");
+    assert_eq!(vfs.failed(), 3);
+    assert_eq!(keys_of(&e, t).len(), 9);
+}
+
+/// Agent code review of item 7 (LM1): a commit inside a running checkpoint (its hook) that
+/// stalls and helps an entry-less table to `l0_stop` uninstalled runs skips the helper
+/// checkpoint (the checkpoint-run mutex is held, by its own thread) instead of waiting for
+/// itself; the next checkpoint names the runs.
+#[test]
+fn a_helping_commit_inside_a_checkpoint_skips_the_helper_checkpoint() {
+    let mut cfg = config(1_024);
+    cfg.lsm.l0_stop = 2;
+    let e = Engine::create(Arc::new(SimVfs::new(28)), cfg).unwrap();
+    let (t, _) = e.create_table(table("t")).unwrap();
+    let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let f = fired.clone();
+    e.set_checkpoint_hook(Some(Arc::new(move |inner: &EngineInner| {
+        if !f.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            for k in 0..100 {
+                insert(inner, t, k * 3..k * 3 + 3);
+            }
+        }
+    })));
+    e.checkpoint().unwrap();
+    assert!(fired.load(std::sync::atomic::Ordering::SeqCst));
+    let s = e.lsm_stats();
+    assert!(s.stalls > 0 && s.help_calls > 0, "{s:?}");
+    assert_eq!(
+        s.help_checkpoints, 0,
+        "skipped while the checkpoint runs: {s:?}"
+    );
+    e.set_checkpoint_hook(None);
+    insert(&e, t, 1_000..1_003);
+    e.checkpoint().unwrap();
+    assert!(e.lsm_status(t).unwrap().has_entry);
+    assert_eq!(e.lsm_status(t).unwrap().uninstalled, 0);
+    assert_eq!(keys_of(&e, t).len(), 303);
+}
+
+/// Agent code review of item 7 (L7): a checkpoint task that panics is marked dead, and the
+/// storage tasks run the due checkpoints instead, so an entry-less table still gets its runs
+/// named (its entry created) and its WAL released.
+#[test]
+fn a_panicked_checkpoint_task_hands_its_checkpoints_to_the_storage_tasks() {
+    let x = nexdb_txn::ThreadExecutor::new();
+    let mut cfg = config(1_024);
+    cfg.executor = Some(x.clone());
+    let e = Engine::create(Arc::new(SimVfs::new(29)), cfg).unwrap();
+    let (t, _) = e.create_table(table("t")).unwrap();
+    let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let f = fired.clone();
+    e.set_checkpoint_hook(Some(Arc::new(move |_: &EngineInner| {
+        assert!(
+            f.swap(true, std::sync::atomic::Ordering::SeqCst),
+            "injected checkpoint task panic"
+        );
+    })));
+    let mut rows = 0;
+    for k in 0..100 {
+        insert(&e, t, k * 3..k * 3 + 3);
+        rows += 3;
+        if fired.load(std::sync::atomic::Ordering::SeqCst) {
+            break;
+        }
+    }
+    eventually("the checkpoint task panicked", || {
+        e.lsm_stats().checkpoint_task_dead
+    });
+    let panics = x.panics();
+    assert_eq!(panics.len(), 1, "{panics:?}");
+    assert!(panics[0].contains("injected"), "{panics:?}");
+    assert!(!e.lsm_status(t).unwrap().has_entry);
+    for k in 100..200 {
+        insert(&e, t, k * 3..k * 3 + 3);
+    }
+    eventually("a storage task checkpointed the entry-less table", || {
+        e.lsm_status(t).unwrap().has_entry
+    });
+    assert_eq!(keys_of(&e, t).len(), rows + 300);
+    assert_eq!(x.panics().len(), 1);
 }

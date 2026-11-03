@@ -254,6 +254,7 @@ pub fn commit_disk(
     let vfs = Arc::new(nexdb_log::StdVfs::new(dir).expect("directory"));
     let config = nexdb_txn::EngineConfig {
         lock_stats: true,
+        lsm: crate::workload::bench_lsm(),
         ..nexdb_txn::EngineConfig::default()
     };
     let engine = Engine::create(vfs, config).expect("create (the directory must be empty)");

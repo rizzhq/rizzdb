@@ -118,8 +118,27 @@ fn rows() -> i64 {
     i64::try_from(arg("--rows", 1_000_000)).expect("rows")
 }
 
+/// `--lsm standard|tiny` (default standard): the LSM settings of every engine of the run,
+/// printed with the results (agent code review of Phase 13b item 7).
+fn lsm_settings() {
+    let args: Vec<String> = std::env::args().collect();
+    let config = match args
+        .iter()
+        .position(|a| a == "--lsm")
+        .and_then(|i| args.get(i + 1))
+        .map(String::as_str)
+    {
+        None | Some("standard") => nexdb_txn::LsmConfig::standard(),
+        Some("tiny") => nexdb_txn::LsmConfig::tiny(),
+        Some(other) => panic!("--lsm standard|tiny, not {other}"),
+    };
+    assert!(nexdb_bench::workload::set_bench_lsm(config));
+    println!("lsm config: {:?}", nexdb_bench::workload::bench_lsm());
+}
+
 fn main() {
     use nexdb_bench::experiments;
+    lsm_settings();
     let seed = arg("--seed", 1);
     match std::env::args().nth(1).as_deref() {
         Some("v1") => {
@@ -202,7 +221,7 @@ fn main() {
         Some("recovery") => recovery(),
         _ => {
             eprintln!(
-                "usage: nexdb-experiment correctness|crash|recovery|v1|v2|v3|latency|commit-disk|new-values [--dir D] [--checkpoints 0|1] [--paced-seconds S] [--rate R] [--rows N] [--seconds S] [--iterations K] [--commit-rate R] [--seed X] [--storage lsm|reference] [--lock-stats 0|1] [--maintenance standard|heavy] [--representations 0|1]"
+                "usage: nexdb-experiment correctness|crash|recovery|v1|v2|v3|latency|commit-disk|new-values [--dir D] [--checkpoints 0|1] [--paced-seconds S] [--rate R] [--rows N] [--seconds S] [--iterations K] [--commit-rate R] [--seed X] [--storage lsm|reference] [--lsm standard|tiny] [--lock-stats 0|1] [--maintenance standard|heavy] [--representations 0|1]"
             );
             std::process::exit(2);
         }

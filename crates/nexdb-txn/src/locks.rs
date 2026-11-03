@@ -55,10 +55,14 @@ pub(crate) struct SectionGuard {
 impl Drop for SectionGuard {
     fn drop(&mut self) {
         SECTION.with(|s| s.set(self.previous));
+        #[cfg(not(loom))]
+        crate::checked_vfs::reset_rollover();
     }
 }
 
 fn enter(section: Section) -> SectionGuard {
+    #[cfg(not(loom))]
+    crate::checked_vfs::reset_rollover();
     SectionGuard {
         previous: SECTION.with(|s| s.replace(section)),
     }

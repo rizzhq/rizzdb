@@ -314,7 +314,23 @@ fn process_kill(test_name: &str, lsm: bool) {
 
         let acked = timestamps(&root.0.join("acked"));
         let started = timestamps(&root.0.join("started"));
-        let vfs = Arc::new(StdVfs::new(root.0.join("db")).unwrap());
+        let vfs: Arc<dyn nexdb_log::Vfs> = Arc::new(StdVfs::new(root.0.join("db")).unwrap());
+        if lsm {
+            // Runs the child's durable manifest names, read before the reopen (whose replay
+            // spills and re-persist add runs of the parent's own; agent code review of item 7).
+            let (manifest, _) = nexdb_log::testing::manifest_state_without_lsm_rows(&vfs).unwrap();
+            let named: usize = manifest
+                .tables
+                .values()
+                .map(|c| match c {
+                    nexdb_log::manifest::TableComponent::Lsm(e) => {
+                        e.rows.levels.iter().map(Vec::len).sum()
+                    }
+                    nexdb_log::manifest::TableComponent::FullState(_) => 0,
+                })
+                .sum();
+            runs_seen = runs_seen.max(named);
+        }
         let engine = Engine::open(vfs, config(lsm)).unwrap();
         let recovered = engine.visible_ts().get();
         eprintln!(
@@ -347,15 +363,16 @@ fn process_kill(test_name: &str, lsm: bool) {
             "state at {recovered}"
         );
         check_representations(&engine, t);
-        if lsm {
-            let status = engine.lsm_status(t).expect("an LSM table");
-            runs_seen = runs_seen.max(status.row_runs.iter().sum::<usize>());
-        }
         visible = recovered;
     }
     let elapsed = start.elapsed();
-    eprintln!("{ITERATIONS} iterations in {elapsed:?}, at most {runs_seen} row runs");
-    assert!(!lsm || runs_seen > 0, "the child flushed runs");
+    eprintln!(
+        "{ITERATIONS} iterations in {elapsed:?}, at most {runs_seen} row runs named by a child's manifest"
+    );
+    assert!(
+        !lsm || runs_seen > 0,
+        "the child flushed runs and named them durably"
+    );
     assert!(
         elapsed <= TIME_CAP,
         "time cap {TIME_CAP:?} exceeded: {elapsed:?}"

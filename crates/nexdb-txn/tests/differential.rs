@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use nexdb_core::{Error, TableId, Timestamp};
 use nexdb_log::{DurableConfig, SimVfs};
-use nexdb_model::history::{HistoryConfig, OpResult, execute, generate};
+use nexdb_model::history::{HistoryConfig, OpResult, execute, execute_steps, generate};
 use nexdb_model::{Model, seed};
 use nexdb_txn::{Engine, EngineConfig};
 use rand::{Rng, SeedableRng};
@@ -62,7 +62,7 @@ fn reference_engine_matches_model_on_2k_histories() {
 
 fn engine_matches_model(histories: usize, cfg: EngineConfig) {
     let lsm = cfg.row_storage == nexdb_txn::RowStorage::Lsm;
-    let (mut flushes, mut compactions) = (0, 0);
+    let (mut flushes, mut compactions, mut without_flush) = (0, 0, 0);
     seed::for_each_seed(histories, |s| {
         let ops = generate(s, &history_config());
         let expected = execute(&mut Model::new(), &ops);
@@ -82,6 +82,7 @@ fn engine_matches_model(histories: usize, cfg: EngineConfig) {
             let stats = engine.lsm_stats();
             flushes += stats.flushes;
             compactions += stats.compactions;
+            without_flush += usize::from(stats.flushes == 0);
         } else {
             assert_eq!(
                 engine.version_count(ITEMS),
@@ -90,11 +91,19 @@ fn engine_matches_model(histories: usize, cfg: EngineConfig) {
             );
         }
     });
-    eprintln!("flushes {flushes}, compactions {compactions}");
+    eprintln!(
+        "flushes {flushes}, compactions {compactions}, histories without a flush {without_flush}"
+    );
     if lsm && seed::env_seed().is_none() {
         assert!(
             flushes >= histories as u64 && compactions >= histories as u64 / 4,
             "storage work ran: {flushes} flushes, {compactions} compactions"
+        );
+        // Short histories may not fill a memtable: at most 2 % without a flush (about 1 %
+        // observed at 10 000 histories).
+        assert!(
+            without_flush * 50 <= histories,
+            "{without_flush} of {histories} histories without a flush"
         );
     }
 }
@@ -124,7 +133,25 @@ fn engine_recovers_after_crash_to_a_model_state() {
         let engine = Engine::create(Arc::new(vfs.clone()), config()).unwrap();
         // Leave room for create_table (append + sync), then halt somewhere in the commits.
         vfs.halt_after(rng.random_range(10..200));
-        let results = execute(&mut common::EngineTarget::new(&engine), &ops);
+        // Whether the halt had been reached after each operation.
+        let mut halted = Vec::with_capacity(ops.len());
+        let results = execute_steps(&mut common::EngineTarget::new(&engine), &ops, |_, _| {
+            halted.push(vfs.halted());
+        });
+        // Only the halt fails an operation with `Io`: an `Io` before it (a lost or deleted
+        // run file) is an engine bug, not the crash.
+        for (i, r) in results.iter().enumerate() {
+            if matches!(
+                r,
+                OpResult::Failed(Error::Io { .. }) | OpResult::CommitFailed(Error::Io { .. })
+            ) {
+                assert!(
+                    halted[i],
+                    "op {i} ({:?}) failed with {r:?} before the halt",
+                    ops[i]
+                );
+            }
+        }
         let acked = results
             .iter()
             .filter_map(|r| match r {

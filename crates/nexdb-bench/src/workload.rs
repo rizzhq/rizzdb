@@ -558,11 +558,28 @@ pub fn run(engine: &Engine, rows: i64, cfg: &WorkloadConfig, initial: Vec<Commit
     }
 }
 
-/// The engine configuration of every run (Phase 7 spec, "Data").
+/// The LSM settings every bench engine uses: [`nexdb_txn::LsmConfig::standard`] unless
+/// [`set_bench_lsm`] chose others (`nexdb-experiment --lsm tiny`), never
+/// `LsmConfig::default()`, so `NEXDB_LSM_TINY` cannot change a measurement (agent code review
+/// of Phase 13b item 7).
+pub fn bench_lsm() -> nexdb_txn::LsmConfig {
+    *BENCH_LSM.get_or_init(nexdb_txn::LsmConfig::standard)
+}
+
+static BENCH_LSM: std::sync::OnceLock<nexdb_txn::LsmConfig> = std::sync::OnceLock::new();
+
+/// Sets [`bench_lsm`] for this process (before the first engine). Returns `false` if it was
+/// already set (or read) to other settings.
+pub fn set_bench_lsm(config: nexdb_txn::LsmConfig) -> bool {
+    *BENCH_LSM.get_or_init(|| config) == config
+}
+
+/// The engine configuration of every run (Phase 7 spec, "Data"), with [`bench_lsm`].
 pub fn engine_config(
     executor: Option<std::sync::Arc<dyn nexdb_txn::Executor>>,
 ) -> nexdb_txn::EngineConfig {
     nexdb_txn::EngineConfig {
+        lsm: bench_lsm(),
         durable: nexdb_log::DurableConfig {
             segment_size: 4 << 20,
             phase_probe: None,

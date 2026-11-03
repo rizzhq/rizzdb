@@ -43,6 +43,14 @@ fn reference(config: EngineConfig) -> EngineConfig {
     }
 }
 
+/// An LSM table (the default storage, named explicitly).
+fn lsm(config: EngineConfig) -> EngineConfig {
+    EngineConfig {
+        row_storage: nexdb_txn::RowStorage::Lsm,
+        ..config
+    }
+}
+
 fn engine_with(config: EngineConfig) -> (Engine, TableId) {
     let e = Engine::create(Arc::new(SimVfs::new(1)), config).unwrap();
     let (t, _) = e.create_table(kv()).unwrap();
@@ -201,7 +209,19 @@ fn expired_commit_that_would_conflict_reports_too_old() {
 /// the excluded transaction's next read fails although it never looked at the clock.
 #[test]
 fn gc_excludes_expired_read_write_pins() {
-    let (e, t, clock, ids) = sim_engine(4, reference(EngineConfig::default()));
+    gc_excludes_expired_read_write_pins_on(reference(EngineConfig::default()));
+}
+
+/// The same on an LSM table (agent code review of 13b item 7): the horizons, the pin's
+/// exclusion and the reads; the physical reclamation is the reference's.
+#[test]
+fn gc_excludes_expired_read_write_pins_with_lsm() {
+    gc_excludes_expired_read_write_pins_on(lsm(EngineConfig::default()));
+}
+
+fn gc_excludes_expired_read_write_pins_on(config: EngineConfig) {
+    let physical = config.row_storage == nexdb_txn::RowStorage::Reference;
+    let (e, t, clock, ids) = sim_engine(4, config);
     let tx = e.begin();
     let read_ts = tx.snapshot().read_ts;
     for v in 1..=3 {
@@ -209,7 +229,9 @@ fn gc_excludes_expired_read_write_pins() {
     }
     e.gc();
     assert_eq!(e.horizons().conflict, read_ts, "held while young");
-    assert_eq!(e.version_count(t), 4 + 3);
+    if physical {
+        assert_eq!(e.version_count(t), 4 + 3);
+    }
     clock.advance(LIMIT + NS);
     let stats = e.gc();
     assert_eq!(
@@ -220,7 +242,9 @@ fn gc_excludes_expired_read_write_pins() {
         }
     );
     assert_eq!(stats.horizon, e.visible_ts());
-    assert_eq!(e.version_count(t), 4, "reclaimed");
+    if physical {
+        assert_eq!(e.version_count(t), 4, "reclaimed");
+    }
     assert_eq!(e.pin_count(), 0);
     assert_eq!(
         tx.get(t, ids[0]),
@@ -255,7 +279,19 @@ fn budget(bytes: u64) -> EngineConfig {
 /// revoked and its next read fails, while its earlier reads were exact.
 #[test]
 fn read_only_guarantee_then_revocation_over_budget() {
-    let (e, t, clock, ids) = sim_engine(5, reference(budget(3 * ROW_BYTES)));
+    read_only_guarantee_then_revocation_on(reference(budget(3 * ROW_BYTES)));
+}
+
+/// The same on an LSM table (agent code review of 13b item 7): its retained-bytes log decides
+/// the budget; the physical reclamation is the reference's.
+#[test]
+fn read_only_guarantee_then_revocation_over_budget_with_lsm() {
+    read_only_guarantee_then_revocation_on(lsm(budget(3 * ROW_BYTES)));
+}
+
+fn read_only_guarantee_then_revocation_on(config: EngineConfig) {
+    let physical = config.row_storage == nexdb_txn::RowStorage::Reference;
+    let (e, t, clock, ids) = sim_engine(5, config);
     e.gc();
     let ro = e.begin_read_only();
     let read_ts = ro.snapshot().read_ts;
@@ -281,7 +317,9 @@ fn read_only_guarantee_then_revocation_over_budget() {
     assert_eq!(stats.revocations, 1);
     assert_eq!(stats.retained_bytes, 0);
     assert_eq!(stats.horizons.version, e.visible_ts());
-    assert_eq!(e.version_count(t), 5, "its versions are reclaimed");
+    if physical {
+        assert_eq!(e.version_count(t), 5, "its versions are reclaimed");
+    }
     assert_eq!(
         ro.scan(t),
         Err(Error::SnapshotTooOld {
