@@ -1158,6 +1158,9 @@ Clarifications made during implementation (added by implementation commits).
   until item 8. `SyncStats` gains `prune_installs`, `prune_codes`, `max_prune_install`,
   `prune_containers`, `max_prune_containers`, `prune_nodes`; bytes (at most 8 KiB per
   container) and the histogram are left to item 8's latency outputs.
+- A panic in a prune install (an engine bug; the install changes only the writer's private
+  root before it publishes) disconnects the index like a failed apply instead of poisoning
+  the commit mutex, as the attach does since the code review of items 1–5b (finding 4).
 - `index_lifecycle` returns the synchronous `Lifecycle`, exported as `nexdb_txn::SyncLifecycle`
   until item 6 switches `nexdb_txn::Lifecycle` (both names then denote the same type).
 - The `Txn` index reads are the forced path (`covered_or_wait`); the query executor's automatic
