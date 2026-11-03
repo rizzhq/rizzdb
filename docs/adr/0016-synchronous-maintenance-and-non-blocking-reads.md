@@ -101,3 +101,14 @@ Accepted with these clarifications ([Phase 11 spec](../specs/phase-11-synchronou
     commit mutex, so these installs cannot starve (writer-vs-writer fairness is unchanged).
 11. **Empty root:** a disconnect stores `Disconnected`, then publishes `Root::Empty`, which is
     never covered, so the failed generation's memory is released.
+
+## Notes at Phase 11 item 8 (2026-11-03)
+
+- Amendments 3 and 10 are bounded further by the code review of items 6 and 7 (finding 2): a
+  follower registration and a handover attach retry at most twice and then copy the whole
+  remaining tail under the commit section (counted); index prune installs and run-merge
+  installs take the commit section with maintenance priority as well.
+- Measured ([Phase 11 results](../experiments/phase-11-results.md)): 0 forced-query refusals
+  after attach in both latency runs (amendment 8's guarantee); single-row `commit()` p99 about
+  0.5 ms with all maintenance at load; synchronous apply about 1.9 µs per mutation for a
+  projection and 7–11 µs for an index.

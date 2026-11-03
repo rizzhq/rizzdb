@@ -55,3 +55,22 @@ Accepted with these clarifications ([Phase 10 spec](../specs/phase-10-locks-and-
 5. As ADR 0017 amendment 8: row-level record validation moves to a shadow validator in every
    test and bench harness; recovery fails hard on a violating record; a skip option is a
    Phase 13 follow-up.
+
+## Amendments (Phase 11, item 8, 2026-11-03)
+
+Recorded at the close of the measurement item of the
+[Phase 11 spec](../specs/phase-11-synchronous-maintenance.md):
+
+1. **Phase 10 amendment 3 (exempt work) is closed:** `Timed::exempt_work` and its counters are
+   deleted; every row of the exempt-work table is gone. `Projection` and `Index` holds are
+   root-cell clones and swaps (O(1)), and their targets apply: p99.9 under 1 µs in both
+   Phase 11 latency runs ([results](../experiments/phase-11-results.md)).
+2. **Commit-section installs** of synchronous representations (handover tail, follower tail,
+   tail seal, run-merge install, prune install) are commit-section work, outside the
+   invariant, but bounded by N items each (64 containers for a prune install) and asserted in
+   `tests/work_bound.rs` (`SyncStats` maxima). **Exception** (code review of Phase 11 items 6
+   and 7, finding 2): when commits outrun a catch-up, the third follower registration attempt
+   and the third handover attach attempt copy the whole remaining tail, which can exceed N;
+   such forced installs are counted (`forced_registrations`, `forced_attaches`) and their
+   sizes recorded (`max_forced_tail`, `max_forced_attach_records`). None occurred in the
+   latency runs; the saturation test with 100-row commits produces them.
