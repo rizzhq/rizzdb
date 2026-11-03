@@ -1,0 +1,369 @@
+//! Published roots of synchronous representations (Phase 11 spec, "Publication: root cells,
+//! `applied_through`, lifecycle"; ADR 0016 amendments 4, 6, 7 and 11).
+//!
+//! A synchronous representation publishes immutable roots through a [`RootCell`]; readers load
+//! one root and hold no lock while they read it. Its coverage upper bound is a separate atomic
+//! ([`RepControl::applied`]) stored after the root it covers, and its [`Lifecycle`] says
+//! whether it answers queries at all. The orders are the protocol:
+//!
+//! - writer (commit section): data → [`RootCell::swap`] → `applied` (Release) → `visible_ts`;
+//! - reader ([`RepShared::covered`]): `read_ts` (Acquire of `visible_ts`) → `applied`
+//!   (Acquire) → root → `lifecycle` (Acquire);
+//! - disconnect and reset: `lifecycle` (Release) → swap in [`Root::Empty`] → `epoch += 1`;
+//! - attach and re-attach: swap in the new root → `lifecycle = Attached` → `applied`.
+//!
+//! An [`Root::Empty`] root is never covered, whatever `applied` and `lifecycle` say.
+
+// Items 6 and 7 switch projections and indexes to these types; until then only the
+// framework's tests construct them.
+#![allow(dead_code)]
+
+use nexdb_core::{SnapshotInterval, Timestamp};
+
+use crate::clock::{Clock, MonoTime};
+use crate::locks::{LockClass, LockStats};
+use crate::sync::{Arc, AtomicU8, AtomicU32, AtomicU64, Mutex, Ordering};
+
+/// One published root: a mutex held only to clone or swap the `Arc` (ADR 0016 reclamation;
+/// RFC question 5). A leaf lock, timed as its class; it reports no work (O(1)).
+pub(crate) struct RootCell<T> {
+    cell: Mutex<Arc<T>>,
+    class: LockClass,
+}
+
+impl<T> RootCell<T> {
+    /// A cell publishing `root`, timed as `class`.
+    pub fn new(class: LockClass, root: Arc<T>) -> Self {
+        Self {
+            cell: Mutex::new(root),
+            class,
+        }
+    }
+
+    /// The current root (one `Arc` clone under the cell's mutex).
+    pub fn load(&self, locks: &LockStats) -> Arc<T> {
+        locks.lock(&self.cell, self.class).clone()
+    }
+
+    /// Publishes `root` (the mutex release orders every write the root covers before any
+    /// reader's load); returns the previous root, which the caller drops outside every lock.
+    #[must_use]
+    pub fn swap(&self, locks: &LockStats, root: Arc<T>) -> Arc<T> {
+        std::mem::replace(&mut *locks.lock(&self.cell, self.class), root)
+    }
+}
+
+/// Lifecycle of a synchronous representation (replaces Phase 4's `Registered → CatchingUp →
+/// Ready` and ADR 0008's `CATCHING_UP → READY`; ADR 0016 amendment 7). Only `Attached`
+/// answers queries. `Failed` is terminal until an explicit rebuild request or a reopen.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lifecycle {
+    /// Waiting for a build (new, recovered, rebuild requested, or after a backoff).
+    Registered,
+    /// Building a private writer from a pinned snapshot.
+    Building,
+    /// Applying the commit stream to the private writer, outside the commit section.
+    CatchingUp,
+    /// Applied synchronously by every commit; answers queries.
+    Attached,
+    /// Its apply failed; waiting for its task to schedule a rebuild.
+    Disconnected,
+    /// `max_rebuilds` consecutive attempts failed; not rebuilt until requested.
+    Failed,
+}
+
+impl Lifecycle {
+    const ALL: [Lifecycle; 6] = [
+        Lifecycle::Registered,
+        Lifecycle::Building,
+        Lifecycle::CatchingUp,
+        Lifecycle::Attached,
+        Lifecycle::Disconnected,
+        Lifecycle::Failed,
+    ];
+
+    fn from_u8(v: u8) -> Self {
+        Self::ALL[usize::from(v)]
+    }
+
+    /// Whether a forced query waits for this state to end, given failed attempts: the
+    /// representation is being rebuilt after a failure (Phase 11 spec, "Queries during a
+    /// rebuild").
+    fn rebuilding(self, rebuilds: u32) -> bool {
+        rebuilds > 0
+            && matches!(
+                self,
+                Lifecycle::Disconnected
+                    | Lifecycle::Registered
+                    | Lifecycle::Building
+                    | Lifecycle::CatchingUp
+            )
+    }
+}
+
+/// Every published root. `Empty` (after a disconnect or a reset, and before the first attach)
+/// is never covered, so a failed generation's memory is released once its last reader drops
+/// it (ADR 0016 amendment 11).
+pub(crate) enum Root<T> {
+    /// No data.
+    Empty,
+    /// A published state.
+    Live(T),
+}
+
+/// The lower coverage bound a root answers from.
+pub(crate) trait HasLower {
+    /// Lowest answerable read timestamp of this root.
+    fn lower(&self) -> Timestamp;
+}
+
+/// A covered root: a `Live` root, dereferencing to its state. Readers keep it for one `Txn`
+/// call only (an old generation lives at most as long as one query).
+pub(crate) struct LiveRoot<T>(Arc<Root<T>>);
+
+impl<T> std::ops::Deref for LiveRoot<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        match &*self.0 {
+            Root::Live(t) => t,
+            Root::Empty => unreachable!("a LiveRoot is constructed from a Live root only"),
+        }
+    }
+}
+
+impl<T> LiveRoot<T> {
+    /// The published root itself (tests: `Weak` reclamation checks).
+    #[cfg(test)]
+    pub fn arc(&self) -> &Arc<Root<T>> {
+        &self.0
+    }
+}
+
+/// The part of a representation's shared state that does not depend on its root type: what
+/// the commit section, the handover and forced queries coordinate on.
+pub(crate) struct RepControl {
+    /// Coverage upper bound; stored (Release) after the root it covers is published.
+    pub applied: AtomicU64,
+    /// [`Lifecycle`], Release/Acquire; stored through [`RepControl::set_lifecycle`] only.
+    lifecycle: AtomicU8,
+    /// Bumped by every disconnect and rebuild request; builds and installs check it.
+    pub epoch: AtomicU64,
+    /// Failed attempts (disconnects, build panics) since the last attach: reattach wait,
+    /// backoff and `Failed`.
+    pub rebuilds: AtomicU32,
+    /// Clock-seam time before which the task does not start the next attempt (backoff).
+    pub retry_at: AtomicU64,
+    /// Notified on every lifecycle store (forced-query waits). A std pair: no loom model
+    /// waits on it, and it is held only for a check or a notify.
+    changed: (std::sync::Mutex<()>, std::sync::Condvar),
+}
+
+impl RepControl {
+    fn new() -> Self {
+        Self {
+            applied: AtomicU64::new(0),
+            lifecycle: AtomicU8::new(Lifecycle::Registered as u8),
+            epoch: AtomicU64::new(0),
+            rebuilds: AtomicU32::new(0),
+            retry_at: AtomicU64::new(0),
+            changed: (std::sync::Mutex::new(()), std::sync::Condvar::new()),
+        }
+    }
+
+    /// The current lifecycle (Acquire).
+    pub fn lifecycle(&self) -> Lifecycle {
+        Lifecycle::from_u8(self.lifecycle.load(Ordering::Acquire))
+    }
+
+    /// Stores the lifecycle (Release) and wakes forced queries waiting for a re-attach.
+    pub fn set_lifecycle(&self, lifecycle: Lifecycle) {
+        self.lifecycle.store(lifecycle as u8, Ordering::Release);
+        self.notify();
+    }
+
+    /// Wakes every forced query waiting on this representation, so it re-checks coverage and
+    /// its deadline (also the `SimClock` test hook after advancing the clock).
+    pub fn notify(&self) {
+        let _guard = self
+            .changed
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.changed.1.notify_all();
+    }
+
+    /// The coverage upper bound (Acquire).
+    pub fn applied(&self) -> Timestamp {
+        Timestamp::new(self.applied.load(Ordering::Acquire))
+    }
+
+    /// Advances coverage to `ts` after the root covering it was published (Release).
+    pub fn advance(&self, ts: Timestamp) {
+        self.applied.store(ts.get(), Ordering::Release);
+    }
+
+    /// The current epoch.
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+
+    /// Failed attempts since the last attach.
+    pub fn rebuilds(&self) -> u32 {
+        self.rebuilds.load(Ordering::Acquire)
+    }
+
+    /// The backoff deadline of the next attempt.
+    pub fn retry_at(&self) -> MonoTime {
+        MonoTime(self.retry_at.load(Ordering::Acquire))
+    }
+}
+
+/// What readers, tasks and the writer share for one synchronous representation. Derefs to its
+/// [`RepControl`] (`applied`, `lifecycle`, `epoch`, `rebuilds`).
+pub(crate) struct RepShared<T> {
+    /// The published root; [`Root::Empty`] until the first attach.
+    pub root: RootCell<Root<T>>,
+    ctl: RepControl,
+}
+
+impl<T> std::ops::Deref for RepShared<T> {
+    type Target = RepControl;
+    fn deref(&self) -> &RepControl {
+        &self.ctl
+    }
+}
+
+impl<T: HasLower> RepShared<T> {
+    /// A `Registered` representation with an empty root, timed as `class`.
+    pub fn new(class: LockClass) -> Self {
+        Self {
+            root: RootCell::new(class, Arc::new(Root::Empty)),
+            ctl: RepControl::new(),
+        }
+    }
+
+    /// The type-erased control part.
+    pub fn control(&self) -> &RepControl {
+        &self.ctl
+    }
+
+    /// Reader protocol: `applied` (Acquire), then the root, then `lifecycle` (Acquire).
+    /// `Err(coverage)` unless the root is `Live`, the representation `Attached` and `lower ≤
+    /// ts ≤ applied`; the coverage is `None` unless the root is `Live` and `Attached`.
+    pub fn covered(
+        &self,
+        locks: &LockStats,
+        ts: Timestamp,
+    ) -> Result<LiveRoot<T>, Option<SnapshotInterval>> {
+        let applied = self.applied();
+        let root = self.root.load(locks);
+        let lifecycle = self.lifecycle();
+        let Root::Live(live) = &*root else {
+            return Err(None); // never covered, by construction
+        };
+        if lifecycle != Lifecycle::Attached {
+            return Err(None);
+        }
+        let coverage = SnapshotInterval {
+            lower: live.lower(),
+            upper: applied,
+        };
+        if coverage.contains(ts) {
+            Ok(LiveRoot(root))
+        } else {
+            Err(Some(coverage))
+        }
+    }
+
+    /// [`RepShared::covered`] for a forced query: if the representation is being rebuilt after
+    /// a failure ([`RepControl::rebuilds`] `> 0`, lifecycle `Disconnected`, `Registered`,
+    /// `Building` or `CatchingUp`), waits for the re-attach until `wait` has passed on `clock`
+    /// (re-checking after every lifecycle store or [`RepControl::notify`]), then returns
+    /// `Err(None)`. Otherwise (never attached since create or open, `Failed`, attached but `ts`
+    /// outside) it answers at once (Phase 11 spec, "Queries during a rebuild").
+    pub fn covered_or_wait(
+        &self,
+        locks: &LockStats,
+        ts: Timestamp,
+        clock: &dyn Clock,
+        wait: std::time::Duration,
+    ) -> Result<LiveRoot<T>, Option<SnapshotInterval>> {
+        let first = match self.covered(locks, ts) {
+            Ok(root) => return Ok(root),
+            Err(coverage) => coverage,
+        };
+        if !self.lifecycle().rebuilding(self.rebuilds()) {
+            return Err(first);
+        }
+        let deadline = clock.now().saturating_add(wait);
+        let (mutex, condvar) = &self.ctl.changed;
+        let mut guard = mutex
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            // Checked under the mutex every lifecycle store notifies through: no lost wake-up.
+            let coverage = match self.covered(locks, ts) {
+                Ok(root) => return Ok(root),
+                Err(coverage) => coverage,
+            };
+            if !self.lifecycle().rebuilding(self.rebuilds()) {
+                return Err(coverage);
+            }
+            let now = clock.now();
+            if now >= deadline {
+                return Err(None);
+            }
+            guard = condvar
+                .wait_timeout(guard, deadline.saturating_since(now))
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .0;
+        }
+    }
+
+    /// Publishes `root` as an attached representation's first root (attach and re-attach,
+    /// commit section): root → `lifecycle = Attached` → `applied`, in that order; resets the
+    /// failed-attempt count. Returns the previous root (dropped outside the commit mutex).
+    #[must_use]
+    pub fn attach(
+        &self,
+        locks: &LockStats,
+        root: Arc<Root<T>>,
+        applied: Timestamp,
+    ) -> Arc<Root<T>> {
+        let old = self.root.swap(locks, root);
+        self.ctl.rebuilds.store(0, Ordering::Release);
+        self.ctl.retry_at.store(0, Ordering::Release);
+        self.set_lifecycle(Lifecycle::Attached);
+        self.advance(applied);
+        old
+    }
+
+    /// Disconnect after a failed apply (commit section): counts the failure, stores
+    /// `Disconnected`, then swaps in [`Root::Empty`], then `epoch += 1`. `applied` stays at
+    /// the last commit published. Returns the old root (dropped outside the commit mutex).
+    #[must_use]
+    pub fn disconnect(&self, locks: &LockStats) -> Arc<Root<T>> {
+        self.ctl.rebuilds.fetch_add(1, Ordering::AcqRel);
+        self.empty(locks, Lifecycle::Disconnected)
+    }
+
+    /// Rebuild request (commit section): stores `Registered`, then swaps in [`Root::Empty`],
+    /// then `epoch += 1`; a `Failed` representation gets a fresh set of attempts. Returns the
+    /// old root.
+    #[must_use]
+    pub fn reset(&self, locks: &LockStats) -> Arc<Root<T>> {
+        if self.lifecycle() == Lifecycle::Failed {
+            self.ctl.rebuilds.store(0, Ordering::Release);
+        }
+        self.ctl.retry_at.store(0, Ordering::Release);
+        self.empty(locks, Lifecycle::Registered)
+    }
+
+    fn empty(&self, locks: &LockStats, lifecycle: Lifecycle) -> Arc<Root<T>> {
+        self.set_lifecycle(lifecycle);
+        let old = self.root.swap(locks, Arc::new(Root::Empty));
+        self.ctl.epoch.fetch_add(1, Ordering::AcqRel);
+        old
+    }
+}

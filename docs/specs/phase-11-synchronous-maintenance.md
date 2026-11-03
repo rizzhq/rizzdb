@@ -963,7 +963,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
-| 1 | `PMap` (persistent B+tree) and `PBitmap` (new files `nexdb-txn/src/pmap.rs`, `pbitmap.rs`); copy counters; test-only `check_invariants`; proptests vs `BTreeMap`/`RoaringTreemap` | Part of exit criterion 4 | — | Pending | |
+| 1 | `PMap` (persistent B+tree) and `PBitmap` (new files `nexdb-txn/src/pmap.rs`, `pbitmap.rs`); copy counters; test-only `check_invariants`; proptests vs `BTreeMap`/`RoaringTreemap` | Part of exit criterion 4 | — | Implemented | 4696ea9 |
 | 2 | Delta log in `nexdb-column`: `sync.rs` shim (+ `cfg(loom)` dependency), `Chunk` (with `shadows` bits), `Arena`, `DeltaWriter` with sealing, `SortedRun`, `DeltaRoot` reads (`merge_scan`, `fetch`, shared `merge_segment`), `reclaimable_at`, tiered `merge_runs`/`install_merged_run`; `DeltaStore` moved to `oracle`; proptests vs the oracle | Exit criterion 3 (without swaps) | — | Pending | |
 | 3 | Generation build (`nexdb-column/src/generation.rs`): `GenerationBuild` start/catch-up/`into_follower` for compact and rewrite, text re-encoding, `Stale`; proptests | Part of exit criteria 3, 7 | 2 | Pending | |
 | 4 | Read-path split, no behavior change: projection and index read paths of `txn.rs` move to `impl Txn` blocks in `projection.rs` and `index.rs`; GC's representation steps behind `prune_projections`/`prune_indexes` | Existing tests unchanged | — | Implemented | c1b803d |
@@ -995,6 +995,19 @@ reviews items one at a time in the table's order):
 
 Clarifications made during implementation (added by implementation commits).
 
+**Item 1** (decided by agent judgment (delegated 2026-11-02)):
+
+- Copy counters are cumulative; callers diff them around a mutation.
+- `update` mutates in place for a present key and inserts on `Some(v)` for an absent one,
+  copying nothing for an absent key; removing or updating an absent key and a duplicate
+  `PBitmap` insert copy nothing.
+- The clone-copy test asserts at most 2 × height nodes copied by one mutation of a clone.
+- Nodes use `std::sync::Arc` (immutable once published; they reach readers only through the
+  root cell).
+- Separator keys are lower bounds and are not rewritten on removal.
+- An inverted `range` yields nothing.
+- `#![allow(dead_code)]` in both files until item 7 uses them.
+
 **Item 4** (read-path split; each point decided by agent judgment (delegated 2026-11-02)):
 
 - The public `Txn` methods (the read-guard wrappers and their docs) stay in `txn.rs`; their
@@ -1010,6 +1023,44 @@ Clarifications made during implementation (added by implementation commits).
 - GC's representation steps were already `prune_projections`/`prune_indexes`; the pending
   compaction cancellation (`cancel_compactions`) moved beside them into `projection.rs`, so
   item 6's asynchronous cancellation edits only the call sites in `gc()`.
+
+**Item 5a** (synchronous framework; each point decided by agent judgment (delegated
+2026-11-02)):
+
+- `RepShared<T>` is `{ root: RootCell<Root<T>>, ctl: RepControl }` and derefs to
+  `RepControl` (`applied`, `lifecycle`, `epoch`, `rebuilds`, plus `retry_at`, the backoff
+  deadline used by item 5b), so the handover and the commit section work on the
+  type-erased control part. `covered()` returns a `LiveRoot<T>` (an `Arc<Root<T>>` known to be
+  `Live`, dereferencing to `T`). `RepShared::{attach, disconnect, reset}` implement the store
+  orders of the spec; `disconnect` counts a failed attempt (`rebuilds += 1`), `reset` (a
+  rebuild request) does not, except that it gives a `Failed` representation a fresh set of
+  attempts. `changed` is a std `Mutex`/`Condvar` (no loom model waits on it; held only for a
+  check or a notify); `covered_or_wait` (the forced-query wait) is in place for item 5b.
+- `SyncWriter` gains `control()`, `apply_private` (private apply, no publication: the
+  handover catch-up and attach tail), `publish` and `attach`; `apply` is the provided
+  `apply_private` + `publish`. `SyncReps::{insert, retire, get_mut, contains, take_retired}`
+  serve the handover and the installs of items 6 and 7.
+- `inject_rep_panic` is honored through a thread-local flag `SyncReps::apply` sets around the
+  hooked writer's apply; writers call `synchronous::injection_point()` at their halfway point
+  (the test writer does). A second hidden hook, `EngineConfig::inject_authority_panic:
+  Option<Timestamp>`, panics in the authority apply for the poisoning test.
+- `PoisonOnUnwind` wraps the whole publication phase of a commit and of DDL (authority apply,
+  synchronous apply, subscription push, `visible_ts`): representation applies catch their own
+  unwinds, so only the authority or the publication itself can reach it.
+- `CommitGuard` holds the timed guard and the section flag as `Option`s; its `Drop` takes
+  `sync.retired`, releases the mutex, then the flag, then drops what was retired.
+- `SyncStats` has `disconnects` only; later items add their counters. `root.rs` and
+  `synchronous.rs` carry `#![allow(dead_code)]` until items 6 and 7 add production writers.
+- The read-guard model moved to `src/loom_read_guard/mod.rs` with the harness `Guarded`
+  (pin, exclude-then-horizon, enter/read/leave) and `exact_or_too_old`; it reuses the index
+  loom fixtures (`index::loom_tests::{setup, commit, T}` and `IndexState::pump` became
+  `pub(crate)`).
+- `loom_fresh_snapshot_is_covered` also reads at the loaded `applied` (as `read_at` may):
+  a reader that starts from `visible_ts` cannot observe `applied` stored before the root,
+  because `visible_ts` is stored after both. Must-fail checks by hand: the model fails with
+  `applied` advanced before the writers apply, and with `visible_ts` stored before the
+  synchronous apply; `loom_disconnect_never_claims_coverage` fails with `applied` advanced
+  before the apply's result is known.
 
 ## Review log
 
