@@ -969,8 +969,8 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 | 4 | Read-path split, no behavior change: projection and index read paths of `txn.rs` move to `impl Txn` blocks in `projection.rs` and `index.rs`; GC's representation steps behind `prune_projections`/`prune_indexes` | Existing tests unchanged | — | Reviewed | c1b803d |
 | 5a | Synchronous framework, failure semantics: `root.rs` (`RootCell`, `RepShared`, new `Lifecycle` incl. `Failed`), `synchronous.rs` (`SyncWriter` trait objects, `SyncReps` in `CommitSection`, `catch_unwind`, disconnect with empty root, `Retired` dropped after the mutex), `PoisonOnUnwind`, `SyncStats`, framework config (`inject_rep_panic`, `reattach_wait`, `rebuild_backoff`, `max_rebuilds`); read-guard loom model moved to `src/loom_read_guard/`; tested with a test-only `SyncWriter`; projections and indexes stay asynchronous; loom `fresh_snapshot_is_covered`, `disconnect_never_claims_coverage` | Exit criterion 5 (framework part) | 4 | Reviewed | 32463dc, 2d7b021 |
 | 5b | Handover, generic over a `SyncBuild` trait (build at `Tb`, catch up outside, attach ≤ N with the lifecycle-before-`applied` order), backoff and `Failed`, the bounded re-attach wait for forced queries; tested with the test-only writer; loom `handover_attach_misses_no_commit`, `reattach_never_mixes_roots` | Exit criterion 6 (framework part) | 5a | Reviewed | 5b9f66b, 2d7b021 |
-| 6 | Projections switch to synchronous on the delta log: `ProjectionShared`/`ProjectionWriter` (a `SyncWriter` + `SyncBuild`), root reads, tiered run merges in the task, compaction and rewrite swaps with follower registration and O(1) install, `reclaimable_at` rewrite trigger, `pin_at_or_above_horizon`, `EngineInner::version_horizon` (set by `gc()`), asynchronous cancellation flag, `Pending` removed, projection config (compaction threshold, `RunMergePolicy`), projection exempt work removed; fresh-snapshot differential (column), panic injection, swap, saturation, cancellation, reclamation and parked-reader tests; loom `delta_append_is_published_whole`, `generation_swap_loses_no_append`, `loom_read_guard/projection.rs` | Exit criteria 1, 2, 3, 5, 6, 7 (projections) | 3, 5b | Implemented | f4eb227, 4ae6d0d |
-| 7 | Indexes switch to synchronous on the persistent root: `IndexRoot`, `IndexShared`, `IndexWriter` (`ValueCodes`, `LatestValues`, sorted-set `dirty_values`), per-row prune (root batch, keep-sets, install ≤ N codes and ≤ 64 containers with in-row cursor), GC through the index maintenance mutex (`try_lock`) with yields, size-triggered prune at the fresh `version_horizon`, index exempt work removed; fresh-snapshot differential (index), panic injection, differential port, skip and hot-row tests, parked reader; loom `index_root_capture_is_atomic`, `per_row_prune_skips_rows_changed_after_capture`, `loom_read_guard/index.rs` | Exit criteria 1, 2, 4, 5, 6 (index) | 1, 5b; 6 for `version_horizon` | Implemented | 49d82f3, 3658c33, 5dd5a21 |
+| 6 | Projections switch to synchronous on the delta log: `ProjectionShared`/`ProjectionWriter` (a `SyncWriter` + `SyncBuild`), root reads, tiered run merges in the task, compaction and rewrite swaps with follower registration and O(1) install, `reclaimable_at` rewrite trigger, `pin_at_or_above_horizon`, `EngineInner::version_horizon` (set by `gc()`), asynchronous cancellation flag, `Pending` removed, projection config (compaction threshold, `RunMergePolicy`), projection exempt work removed; fresh-snapshot differential (column), panic injection, swap, saturation, cancellation, reclamation and parked-reader tests; loom `delta_append_is_published_whole`, `generation_swap_loses_no_append`, `loom_read_guard/projection.rs` | Exit criteria 1, 2, 3, 5, 6, 7 (projections) | 3, 5b | Reviewed | f4eb227, 4ae6d0d, 6ddf16f |
+| 7 | Indexes switch to synchronous on the persistent root: `IndexRoot`, `IndexShared`, `IndexWriter` (`ValueCodes`, `LatestValues`, sorted-set `dirty_values`), per-row prune (root batch, keep-sets, install ≤ N codes and ≤ 64 containers with in-row cursor), GC through the index maintenance mutex (`try_lock`) with yields, size-triggered prune at the fresh `version_horizon`, index exempt work removed; fresh-snapshot differential (index), panic injection, differential port, skip and hot-row tests, parked reader; loom `index_root_capture_is_atomic`, `per_row_prune_skips_rows_changed_after_capture`, `loom_read_guard/index.rs` | Exit criteria 1, 2, 4, 5, 6 (index) | 1, 5b; 6 for `version_horizon` | Reviewed | 49d82f3, 3658c33, 5dd5a21, 6ddf16f |
 | 8 | Lock-hold invariant and measurement: `exempt_work` API removed; `work_bound.rs` with `SyncStats` maxima (incl. hot row); stress test; both latency runs with outputs and control run; memory figure (`nexdb-memory`); crash loop, process-kill test, 10-minute correctness run; `docs/experiments/phase-11-results.md`; ADR 0016/0019 amendment notes | Exit criteria 8, 9, 10, 11 | 6, 7 | Pending | |
 
 **Parallelism** (file-disjoint sets; the review gate of development process step 3 still
@@ -1231,9 +1231,11 @@ Clarifications made during implementation (added by implementation commits).
   the commit mutex, as the attach does since the code review of items 1–5b (finding 4).
 - `index_lifecycle` returns the synchronous `Lifecycle`, exported as `nexdb_txn::SyncLifecycle`
   until item 6 switches `nexdb_txn::Lifecycle` (both names then denote the same type).
-- The `Txn` index reads are the forced path (`covered_or_wait`); the query executor's automatic
-  selection calls the same methods, so it too waits (at most `reattach_wait`) while an index is
-  rebuilt after a failure, instead of falling back at once.
+- The `Txn` index reads are the forced path (`covered_or_wait`). The automatic planner uses
+  `Txn::try_index_scan` (`try_index_lookup` beside it, `Reader::try_index_scan`), which return
+  `NotCovered` at once and fall back, as `try_scan_projection_columns` does (code review of
+  items 6 and 7, finding 5; this replaces the implementation's earlier deviation, where the
+  automatic path waited too).
 - Tests: the panic injection, `ValueCodes` capacity, hot-row (`work_batch` 7, and 1 024 with
   the container bound), parked-reader, skip and per-row differential tests are unit tests in
   `index.rs` (they inspect roots and the writer); the unsettled-across-two-passes and
@@ -1284,6 +1286,48 @@ the work item becomes `Reviewed`.
 | 5b | agent code review | 5 (low) `loom_reattach_never_mixes_roots` could not detect store-order mistakes (`handover.rs:948`) | Fixed in 2d7b021: a commit between disconnect and re-attach, rebuilt root with lower `Tb = 2` answering ts 1 wrongly if asked. Checked by hand: fails when `covered()` ignores the lower bound, and with `applied` stored before the root once the disconnect and reset keep the old root; with the empty root the attach's store order alone stays unobservable (a reader pairing the new `applied` with an earlier root sees `Empty`) |
 | 3 | agent code review | 6 (note) `GenerationBuild` detects `Stale` only by generation number (`generation.rs:134`) | Resolved in item 6: generation numbers are unique per projection for its lifetime (a counter never restarted by rebuilds or disconnects); installs also check the epoch |
 | 5b | agent code review | 7 (note) `subscribe_at_current` used the plain commit section (`lib.rs:713`) | Fixed in 2d7b021: maintenance priority (`maintenance_section`) |
+| 6, 7 | agent code review | 1 (medium-high) a row split across installs can leave D with a stale bit: codes kept by an earlier install are not judged against a later keep-set (`index.rs:549-556`, `:592`) | Fixed in 6ddf16f: clean only if the current keep-set keeps every remaining code; unit test `a_split_row_leaves_d_only_if_the_last_keep_set_keeps_every_code` (fails without the check). Not reachable through the protocol (implementation notes, code review of items 6 and 7): kept as defense in depth |
+| 6 | agent code review | 2 (high) follower registration can retry forever behind queued multi-row commits (`projection.rs:579-583`, `548-571`; inline in `gc()` at `672-674`) | Fixed in 6ddf16f: third attempt copies the whole tail (counted, `max_forced_tail`); catch-up rounds per attempt bounded (8); same for the handover attach; prune and run-merge installs with maintenance priority; at most 8 run merges per task step; saturation test with 100-row and 300-row commits, ≤ 3 attempts per swap, an index attach and prune installs under the load |
+| 7 | agent code review | 3 (medium) `ValueCodes` grows inside the commit section (`HashMap` rehash, `Vec` realloc) and stores each value twice (`index.rs:235-251`) | Fixed in 6ddf16f: values once in fixed pages, hash → code `BTreeMap` (no rehash); worst commit hold under a stream of new values measured in item 8 (Phase 11 results); freeing codes: known gap, Phase 17 |
+| 6 | agent code review | 4 (low) `wait_for_coverage` on a `Failed` projection panics (`lib.rs:943`, `1011-1017`) | Fixed in 6ddf16f: `Failed` filter as for indexes; test `waiting_for_a_failed_projection_returns_false` |
+| 7 | agent code review | 5 (low) the automatic index path waits for a re-attach (`index.rs:1034-1052`) | Fixed in 6ddf16f: `Txn::try_index_lookup`/`try_index_scan`, `Reader::try_index_scan` used by the automatic planner; tested in `panic_injection_disconnects_and_rebuilds_the_index`; item 7 note replaced |
+| 6, 7 | agent code review | 6 (medium) tests: attached representations must stay attached in panic-free differentials; saturation test; split-row test | Fixed in 6ddf16f: assertions in `fresh_snapshots_are_covered_{projection,index}` (index: only after `RebuildIndex`); tests of findings 1 and 2 |
+
+**Code review of items 6 and 7** (fixes; each point decided by agent judgment (delegated
+2026-11-02)):
+
+- Finding 1: the install cleans a row only if the current keep-set keeps every code left in
+  `dirty_values[r]` (codes kept by an earlier install of a split row are judged again). Through
+  the protocol the keep-set of a row cannot shrink between two installs of one pass: a row is
+  reselected by the in-row cursor only while its `dirty_since` (≤ H) is unchanged, so its
+  latest version is the one visible at H, and the authority's prune can remove it only if it
+  is a tombstone, which keeps no value; any commit to the row changes `dirty_since` and stops
+  the cursor. The check is therefore defense in depth, and its unit test drives
+  `install_prune` with a crafted keep-set (it fails without the check).
+- Finding 2: a follower registration retries at most `REGISTRATION_ATTEMPTS` = 3 times; the
+  third copies the whole remaining tail under the section (`SyncStats::forced_registrations`,
+  `max_forced_tail`; `max_follower_tail` keeps the ≤ N registrations, and
+  `max_registration_attempts` is asserted ≤ 3). Each attempt's catch-up also stops after 8
+  rounds (`CATCH_UP_ROUNDS`): with multi-row commits more than N entries arrive during every
+  round, so "until a round copied ≤ N" never ended (the strengthened saturation test hung
+  there). The handover got the same treatment: its catch-up stops once the backlog stopped
+  shrinking for 8 rounds, and its third attach attempt applies the whole queue
+  (`forced_attaches`, `max_forced_attach_records`). Index prune installs and run-merge
+  installs take the commit section with maintenance priority. A projection task step installs
+  at most 8 run merges (`MERGES_PER_STEP`): under saturation new runs kept arriving and the
+  merge loop never ended, starving the step's compaction (found by the same test). **These
+  forced tails are commit-section work above N** (ADR 0019 exempts only tails ≤ N); they occur
+  only when commits outrun the catch-up, and their sizes are reported (Phase 11 results).
+- Finding 3: `ValueCodes` stores each value once, in pages of 1 024 values (`Vec`s with fixed
+  capacity), with a `BTreeMap` from the value's hash to its code(s) instead of a `HashMap`, so
+  interning a new value inside the commit section allocates at most one page and one B-tree
+  node and never rehashes or reallocates the whole map. Freeing unused codes stays a known
+  gap for Phase 17.
+- Finding 4: `wait_for_coverage` returns `false` for a `Failed` projection (as
+  `wait_for_index` does).
+- Finding 6: the fresh-snapshot differentials assert that a representation, once attached,
+  stays `Attached` in these panic-free histories (the index may leave it only after a
+  `RebuildIndex` op).
 
 ## Retro
 
