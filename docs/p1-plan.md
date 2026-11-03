@@ -34,7 +34,11 @@ recovery, stable `RowId`, explicit coverage, safe reclamation, deterministic ind
    1 ms target applies from Phase 11
    ([results](experiments/phase-10-results.md)). Targets unchanged.
 5. Write amplification with checkpoints follows change, not database size (L1 run: at most 10×
-   the WAL-only figure, against 58× in P0).
+   the WAL-only figure, against 58× in P0). *Status (Phase 13b, decided by agent judgment (delegated
+   2026-11-02), flagged for the P1 joint review):* met at the L1 workload's rate (5.6–7.4×
+   debt-inclusive over 600 s with LSM tables); the rate dependence (100 commits/s: 36.5×) and
+   the size dependence (7.1× at 1 M → 8.7× at 2 M rows) are open for Phase 17
+   ([results](experiments/phase-13-results.md)).
 6. Recovery loads persisted representations instead of rebuilding them.
 7. V1–V4 re-run; V3 re-run after columnar results.
 8. No P0 regression: every P0 test and the 10-minute correctness run (0 divergences).

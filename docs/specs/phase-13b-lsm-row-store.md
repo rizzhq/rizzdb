@@ -892,9 +892,10 @@ WAL:
   reaches the checkpoint (before a backup, a shutdown, or a measurement that reopens and reads
   runs); `checkpoint()`'s documentation states the replay bound. Tests that need a checkpoint to
   flush use it (or `lsm_freeze`), and assert that the flush happened (`LsmStats::flushes`, run
-  ids), listed in the implementation notes. Item 8's `lsm-reads` setup and the 4× run's
-  post-load checkpoint use `checkpoint_flushing()`, so they still measure runs, not memtables
-  replayed at the reopen. The 4× run's workload phase has no harness checkpoints (the checkpoint
+  ids), listed in the implementation notes. Item 8's `lsm-reads` setup uses `checkpoint_flushing()`, so it still measures runs, not
+  memtables replayed at the reopen. (The 4× run has no post-load checkpoint, so nothing changes
+  there; the implementation changed the V4 memory run's post-load checkpoint instead, which
+  frees the loaded WAL; corrected in the code review of item 9.) The 4× run's workload phase has no harness checkpoints (the checkpoint
   task only), so the bound above applies to its reopen.
 - ADR 0014 (Decision, "Runs") "a memtable flush is a checkpoint of this component" still holds:
   a flush is the only thing that moves an LSM table's `replay_from` past data; an engine
@@ -944,8 +945,14 @@ owed. The harness therefore reports, besides item 8's figure, a **debt-inclusive
 the window it runs `checkpoint_flushing()`, compacts every level-0 run of both trees into L1
 whatever the score (doc-hidden `lsm_drain_level0`, `Picker::level0`), settles the storage until
 nothing is due and checkpoints, and adds every file and manifest byte written meanwhile to the
-numerator (logical bytes unchanged). That is an upper bound of the owed work: the window started
-with storage settled (no score due) but level 0 not drained. The criterion is judged on the
+numerator (logical bytes unchanged). That bounds the owed **level-0** work from above (the
+window started with storage settled, no score due, but level 0 not drained). It is not strictly
+an upper bound of all owed work (code review of item 9, M3): deeper levels' compactions are
+counted only once a score reaches 1 (the settle), so the amortized share of L1 → L2 and deeper
+merges that the window's bytes will cause later is not charged. **Start phase** (same review):
+after the setup's settle every run starts with three level-0 runs per tree, so the 600-s runs
+shared one point of the level-0 cycle; the latency run's `--l0-phase K` (K flushing rounds before
+the window) varies it, and the criterion is re-measured with K = 1, 2, 3. The criterion is judged on the
 debt-inclusive figure over 600-s windows (2.5 level-0 cycles per tree), `nexdb-experiment latency
 --seconds 600 --storage lsm` (the item 8 harness and workload, 10-s harness checkpoints,
 `LsmConfig::standard()`, release), three runs, each **≤ 10 × WAL / logical**. Item 8's 60-s
@@ -1293,7 +1300,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer
 | 6 | Storage and checkpoint tasks (`storage.rs`), started only after the re-persist: steps, shared in-progress flush, checkpoint requests for entry-less tables, memtable run-merge installs, age and budget freezes, write stall (generation condvar) with bounded help and timeout, corrupt-table fast fail, `maintain_storage`; segment-size cap; `Durable::appended_bytes`; `CheckedVfs`; loom models 1–6 | Stall, help, age-rule, corrupt-tree, `CheckedVfs` and loom rows; **LSM-vs-reference engine differential on identical histories** (needs the storage tasks); **crash at every operation of a flush** (incl. a table without an entry, and its creating checkpoint) and of a replay spill with its re-persist (incl. a table created in the replayed tail); a run flushed in memory between a creating checkpoint's capture and its install is named by the next install (deterministic hook; reopen equals the model); the **lost-run scenario** end to end (entry-less T, capture C, in-memory flush R2 with `f2 > C`, `Replace` at C, a later checkpoint C2 with T otherwise clean, WAL truncated below C2, crash at every operation from C2's capture on → recovery reads R2's rows; must fail with C2's ticket clean); a **deterministic hook between `installed`'s `Version` build and its swap** that runs a step-0 in-memory flush of the same table on another thread: the flush waits for the manifest mutex, the final root holds R2 and `uninstalled = [R2]`, reads find its rows, the next install names it (must fail with the in-memory install outside the manifest mutex); **a failed checkpoint retires no installed run**: a table whose frozen memtable `write_checkpoint` flushed with its own install, then a later table's read fails → the run file survives the next cleanup and the table reads it; an entry-less table whose checkpoint flushes ran, then the checkpoint fails → its runs stay uninstalled and readable, the next checkpoint's `Replace` names them, and the directory holds exactly the referenced files after it; exit criteria 6, 7 | 5 | Reviewed | 2604807, 904b1f2 |
 | 7 | Test campaign: model differential suites with `RowStorage::Lsm`, mixed databases, compaction crash-at-every-op scenarios, crash loop `--storage lsm` with `ShadowValidator::state_at` and install content checks, process-kill with LSM, read-error and work-bound tests, default switched to `RowStorage::Lsm` (tests pinned to the reference listed in the notes), the `NEXDB_LSM_TINY=1` CI job, correctness run | Exit criteria 1, 3, 4, 6, 10 | 6 | Reviewed | fbe7f31..f9e8ca3, 096d184 |
 | 8 | Measurements: `larger-than-memory` (heap, metadata ceiling, reopen), `lsm-reads`, latency run `--storage lsm` with the anatomy of item 2a, help-path tail, write and read amplification; `docs/experiments/phase-13-results.md` | Exit criteria 5, 8, 9 | 7, 2a, 2b | Reviewed | 82769b9..a8f29d2, c572656 (docs), 9921ee8; review f1385e8, a4b28bf, 4a136c0, docs commit "Phase 13b items 2a, 2b and 8 reviewed" |
-| 9 | Write amplification with checkpoints (P1 exit criterion 5; design "Write amplification with checkpoints"): rule A (`CheckpointTicket::keeps_wal`, `Frozen::freeze_wal`, `replay_wal`, `LsmEnv::wal`, `begin_checkpoint`/`write_checkpoint`/`installed`, the engine's carry-forward, `Engine::checkpoint_flushing`), rule B (`Picker::pick_with`, the authority's traffic flag); the harness's debt-inclusive figure (`Picker::level0`, `lsm_drain_level0`); `lsm-reads` and the 4× run's post-load checkpoint flushing; tests adjusted where they relied on checkpoint flushes (asserting the flushes); re-measurement | The work item 9 rows of the test plan; existing suites, the crash loop `--storage lsm` (seeds 1–10, 20 iterations) and the `NEXDB_LSM_TINY=1` job pass; exit criterion 11; item 8's latency run (60 s) and help tail without regression; results in the Phase 13 results | 8 | Implemented | 72f8261..4d4da8b |
+| 9 | Write amplification with checkpoints (P1 exit criterion 5; design "Write amplification with checkpoints"): rule A (`CheckpointTicket::keeps_wal`, `Frozen::freeze_wal`, `replay_wal`, `LsmEnv::wal`, `begin_checkpoint`/`write_checkpoint`/`installed`, the engine's carry-forward, `Engine::checkpoint_flushing`), rule B (`Picker::pick_with`, the authority's traffic flag); the harness's debt-inclusive figure (`Picker::level0`, `lsm_drain_level0`); `lsm-reads` and the post-load checkpoint (V4 memory run; the 4× run has none) flushing; tests adjusted where they relied on checkpoint flushes (asserting the flushes); re-measurement | The work item 9 rows of the test plan; existing suites, the crash loop `--storage lsm` (seeds 1–10, 20 iterations) and the `NEXDB_LSM_TINY=1` job pass; exit criterion 11; item 8's latency run (60 s) and help tail without regression; results in the Phase 13 results | 8 | Reviewed | 72f8261..4d4da8b, 2a0787a (docs); review e0d561a..7113fd6, docs commit "Phase 13b item 9 reviewed" |
 
 **Parallelism.** Items 2 and 3 touch disjoint files (2: `nexdb-lsm` `key`/`hash`/`bloom`/`run`
 and `nexdb-log` `vfs.rs`/`sim.rs`; 3: `nexdb-lsm` `cache`/`keylog` and `nexdb-column`) and need
@@ -1902,8 +1909,9 @@ Clarifications made during implementation (added by implementation commits).
    point; the later commits are held); `crash_loop.rs` pins seed 278 for the LSM loop (seed 10 no
    longer reaches the `A + 1` path in 8 iterations; the path is rare: before the change 1 of seeds
    10–49 reached it); the LSM differential suite (`engine_matches_model_on_10k_histories`) runs a
-   third of its histories each with the standard bound, 2 KiB and 8 KiB. `lsm-reads` and the 4×
-   run's post-load checkpoint use `checkpoint_flushing`.
+   third of its histories each with the standard bound, 2 KiB and 8 KiB. `lsm-reads` and the V4 memory run's
+   post-load checkpoint use `checkpoint_flushing` (the 4× run has none; the first version of
+   this note said "the 4× run's", corrected in the code review of item 9).
 6. **New tests:** `lsm::tests::checkpoints_keep_small_memtables_in_the_wal`,
    `held_tickets_keep_newer_flush_installs_and_measure_from_replay_from` (a flush install between
    capture and install; the late first write after a flush),
@@ -1938,6 +1946,19 @@ Clarifications made during implementation (added by implementation commits).
 9. **One agent review round** on the amendment (Review log, rows "9 (spec)"); no second round:
    the fixes changed a measurement point, a bound's base and test rows, not the design. The
    item's code goes to the agent code review of the commit range next (process step 3).
+10. **Code review of the item** (Review log, rows "9 (code)"): rule B's traffic flag is per tree;
+    the level-0 drain repeats until level 0 of both trees is empty (asserted by the harness);
+    `LsmEnv::wal` reuse is a hard error; `checkpoint_flushing`'s documentation and the WAL bound
+    are qualified (concurrent commits, frames in flight); new tests (a failed checkpoint with a
+    held ticket, a reopen after the bounded-WAL run, a trivial level-0 move under traffic, the
+    `A + 1` path deterministically, `LsmStats::wal_bound_freezes` asserted); the latency run's
+    `--l0-phase K` varies the window's level-0 start point. Re-measured (release `7113fd6`, K = 1,
+    2, 3): 5.55× / 5.64× / 5.71× debt-inclusive; with item 9's three K = 0 runs, 5.6–7.4× over
+    four start points. The debt-inclusive figure is not strictly an upper bound (deeper merges
+    are charged only when their score is due). **P1 exit criterion 5** (decided by agent
+    judgment (delegated 2026-11-02), flagged for the P1 joint review): met at the L1 workload's
+    rate; the rate dependence (100 commits/s: 36.5×) and the size dependence (7.1× at 1 M → 8.7×
+    at 2 M rows) are open for Phase 17 (results, P1 plan).
 
 ## Review log
 
@@ -2049,6 +2070,15 @@ Clarifications made during implementation (added by implementation commits).
 | 2a, 2b, 8 | agent code review | L4 (low) `a_panicked_checkpoint_task_hands_its_checkpoints_to_the_storage_tasks` inferred the hand-over | Fixed in a4b28bf (current state read: item 9's 6406361 had added the wait for the panic record): `LsmStats::storage_task_checkpoints` counts checkpoints storage tasks run for a dead checkpoint task; the test waits for it to reach 1 |
 | 2a, 2b, 8 | agent code review | L5 (low) anatomy windows can exceed 1 s when straddling a checkpoint | Docs commit: stated in the results (window = one sample; up to a checkpoint longer) |
 | 2a, 2b, 8 | agent code review | L6 (low) `Txn::scan_chunk` own-writes check was linear; doc did not say a chunk may hold fewer than `max` rows with `resume_after` set | Fixed in f1385e8: a `range` lookup on the write set; documented |
+| 9 (code) | agent code review | M1 (medium) rule B's traffic flag was per table (`lsm.rs` `compact_step`), so update-only traffic held a key-tree level-0 push-down back while writes continued (the key tree gets no flush); the "Stall bounds" bullet was false for such a tree | Verified and fixed in e0d561a: `LsmAuthority::tree_traffic` (the tree's part of the active or a frozen memtable holds entries); spec rule B, "Stall bounds" and ADR 0014 amendment 14 (refinement note) per tree; `lsm::tests::no_level_zero_push_down_while_the_tree_has_traffic` covers key-tree traffic (held back) and update-only traffic (pushed down; fails with the table-wide flag) |
+| 9 (code) | agent code review | M2 (medium) `lsm_drain_level0` could skip draining (a job in progress finished instead, a stale install), result ignored by the harness | Verified and fixed in 34b6aac: `compact_level0` finishes a job in progress and plans level 0 again after every install until it is empty (error after 64 rounds or with uninstalled runs or no entry); the harness asserts both trees' level 0 empty; test `the_level_zero_drain_empties_level_zero_of_both_trees` |
+| 9 (code) | agent code review | M3 (medium) the three 600-s runs shared one start phase (three level-0 runs per tree); the debt-inclusive figure is not strictly an upper bound; P1 criterion 5 wording | Verified; 7113fd6 adds `--l0-phase K`; re-measured K = 1, 2, 3 (release, standard config, after the timing runs of the items 2a/2b/8 review): 5.55× / 5.64× / 5.71× debt-inclusive (5.6–7.4× over four start points); the upper-bound caveat stated in the spec and results; P1 criterion 5 recorded in the spec, results and P1 plan as met at the L1 rate, rate and size dependence open for Phase 17, decided by agent judgment (delegated 2026-11-02), flagged for the joint review |
+| 9 (code) | agent code review | L1 (low) `checkpoint_flushing` doc overclaimed under concurrent commits | Fixed in 772972b by qualifying the doc (commits between a freeze and the capture land in a new memtable, which the checkpoint may keep); not by a forced freeze in the capture, decided by agent judgment (delegated 2026-11-02): the callers (setup, backup-style use) run it without concurrent commits, and a forced path would add a second freeze rule to the capture |
+| 9 (code) | agent code review | L2 (low) WAL bound statement omitted frames in flight (Relaxed engine-wide counter) | Fixed in 772972b: spec "WAL retention bound", "Storage tasks" and `checkpoint()` doc state the frames in flight |
+| 9 (code) | agent code review | L3 (low) `LsmEnv::wal` reuse only `debug_assert`ed | Fixed in 772972b: `assert!` in every build |
+| 9 (code) | agent code review | L4 (low) crash-loop seed 278 without observed stats; seed load-bearing for the `A + 1` path | Fixed in 818ebfa: stats recorded (7 at `A`, 1 at `A + 1`, 7 checkpoints, 1 252 commits, 699 flushes, 130 compactions, 676 components); `checkpoint.rs` crash-at-every-operation interleaving asserts the `A + 1` path deterministically (12 crash points reference, 14 LSM) |
+| 9 (code) | agent code review | L5 (low) test gaps: failed checkpoint with a held ticket; reopen after the bounded-WAL run; trivial level-0 move under traffic; WAL-bound freeze in tiny settings or the crash loop | Fixed in 1f3bafe: `a_failed_checkpoint_with_a_held_ticket_keeps_the_entry_and_the_wal`; `the_wal_held_back_stays_bounded` reopens and checks every row; `tree.rs` `under_traffic_a_trivial_level_zero_push_down_still_runs`; `LsmStats::wal_bound_freezes` asserted in the bounded-WAL test and in the crash-at-every-operation mixed checkpoint (deterministic, crash-tested) instead of tiny settings, decided by agent judgment (delegated 2026-11-02): a small `checkpoint_wal_bytes` in `LsmConfig::tiny()` was tried (the tiny job passed) but rarely reaches the bound with 4 KiB memtables, so it would change the whole job for little coverage |
+| 9 (code) | agent code review | (agent, found while fixing) the spec and item 9 notes said the 4× run's post-load checkpoint uses `checkpoint_flushing`; the 4× run has no post-load checkpoint (4d4da8b changed the V4 memory run's) | Docs commit: wording corrected (design, work-item row, note 5) |
 
 ## Retro
 

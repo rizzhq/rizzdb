@@ -147,7 +147,7 @@ run, oversized reopen), `82769b9` (help tail, saturated runs; their code is unch
 | 8: oversized reopen | reported with its replay heap peak | 128 MiB of 64 MiB segments (written with a 1 GiB budget) reopened with 64 MiB: peak 160.6 MB (first run; heap before the reopen not subtracted), 154.2 MB above the base (review re-run), above the 4× run's 128 MiB ceiling | Reported (no target) |
 | 8: `section_io` | 0 | 0 in every LSM run | **Met** |
 | 9: measurements | recorded | below | Done |
-| P1 5: write amplification | L1 run: (WAL + checkpoints + manifest) / logical ≤ 10 × WAL / logical | LSM **43–45×** (101.8–105.3 against 2.34); reference 57.4× (134.3–134.8); without the harness's 10 s checkpoints (one 300-s run) 11.2× | **Missed** in item 8; **met with item 9** (6.8–7.4× debt-inclusive over 600 s, [below](#item-9-write-amplification-with-checkpoints-p1-exit-criterion-5)) |
+| P1 5: write amplification | L1 run: (WAL + checkpoints + manifest) / logical ≤ 10 × WAL / logical | LSM **43–45×** (101.8–105.3 against 2.34); reference 57.4× (134.3–134.8); without the harness's 10 s checkpoints (one 300-s run) 11.2× | **Missed** in item 8; **met with item 9 at the L1 workload's rate** (5.6–7.4× debt-inclusive over 600 s at four level-0 start points, [below](#item-9-write-amplification-with-checkpoints-p1-exit-criterion-5)); rate and size dependence open (Phase 17) |
 
 ### Latency run with LSM tables (exit criterion 8)
 
@@ -389,8 +389,38 @@ and a settle (an upper bound of the owed work; spec "Measurement").
 
 WAL / logical bytes is 2.34 in every run, so the target is 23.4 (10×).
 
+**Re-measured after the code review of item 9** (findings M1–M3; release `7113fd6`, which
+includes the per-tree traffic flag of M1 and the repeated level-0 drain of M2; 2026-11-03
+21:32–22:03 UTC, same machine, one run at a time, load average 2.1–4.6 before each run, a
+read-only review agent idle). The three runs above all started their window with three
+level-0 runs per tree (the setup's settle leaves them; M3), so they measured one point of the
+level-0 cycle. `--l0-phase K` adds K flushing rounds of a mixed batch before the window:
+
+| Run (600 s, `--l0-phase K`) | Level 0 at the start (rows, keys) | (WAL + files + manifests) / logical | × WAL-only | Debt-inclusive | × WAL-only | Run bytes / WAL byte | Flushes / compactions (merge, trivial, GC, push-down) | Compaction bytes from L0 / L1 | Single-row `commit()` p50 / p99 / p99.9 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| K = 1 | 0, 0 | 10.71 | 4.58× | 12.97 | **5.55×** | 3.58 | 10 / 4, 2, 0, 1 | 158.7 MB / 0 | 39 / 239 / 731 µs |
+| K = 2 | 1, 1 | 10.87 | 4.65× | 13.18 | **5.64×** | 3.65 | 10 / 5, 1, 0, 1 | 154.0 MB / 8.6 MB | 37 / 232 / 723 µs |
+| K = 3 | 2, 2 | 11.75 | 5.03× | 13.35 | **5.71×** | 3.31 | 10 / 5, 0, 0, 0 | 127.5 MB / 16.1 MB | 33 / 190 / 585 µs |
+
+With K = 0 (the three runs above, item 9's binary) the window holds three level-0 compactions
+per tree (after the first, fifth and ninth flush), with K = 1–3 two, so K = 0 is the costly
+phase: across the four start points the debt-inclusive figure is 5.6–7.4× (target 10×). The two
+push-downs at K = 1, 2 are key-tree push-downs under update-only traffic, which M1's per-tree
+flag allows (the key tree gets no flush from updates). **The debt-inclusive figure is not
+strictly an upper bound** (M3): it drains level 0 and settles every due score, but the
+amortized cost of deeper merges (L1 → L2 and below) that the window's bytes will cause once
+those scores reach 1 is not charged (for scale: compactions out of L1 wrote 0–34.5 MB per
+600 s at 1 M rows and 92.8 MB at 2 M rows in the windows above, against 127–221 MB out of L0).
+
+**P1 exit criterion 5 (decided by agent judgment (delegated 2026-11-02); flagged for the P1
+joint review):** met at the L1 workload's rate (1 M rows, about 980 commits/s: 5.6–7.4×
+debt-inclusive over 600 s at four level-0 start points); the rate dependence (100 commits/s:
+36.5×, 46.1× debt-inclusive) and the size dependence (7.1× at 1 M rows → 8.7× at 2 M rows,
+debt-inclusive) stay open for Phase 17.
+
 - **Exit criterion 11 is met:** the debt-inclusive figure over 600 s is 6.8–7.4× the WAL-only
-  figure (target 10×), against 40.0× for the item 8 binary over the same window. The run bytes
+  figure (target 10×; 5.6–5.7× at the three other level-0 start points re-measured after the
+  review, above), against 40.0× for the item 8 binary over the same window. The run bytes
   per WAL byte fall from 39.0 to 4.7–5.3: 10 flushes of about 4.7 MB (the 60-s age rule; the
   10-s checkpoints flush nothing, checkpoint p50 0.26–0.30 ms against 10.3 ms), level-0 merges
   every four flushes per tree (about 221 MB in 600 s), no push-down (58 before).
