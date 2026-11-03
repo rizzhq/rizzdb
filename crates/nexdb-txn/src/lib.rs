@@ -33,7 +33,7 @@ pub use registry::{
     Horizons, MaintenancePurpose, PinAge, PinAges, PinKind, Revocation, SnapshotPin,
     SnapshotRegistry,
 };
-pub use repr::Representation;
+pub use repr::{RepId, Representation};
 pub use store::{GcStats, PruneStep};
 pub use stream::Subscription;
 pub use txn::{ReadTxn, Txn, TxnKind};
@@ -253,16 +253,13 @@ impl std::ops::DerefMut for CommitGuard<'_> {
 /// state and stop when the last handle is dropped.
 pub struct Engine {
     inner: std::sync::Arc<EngineInner>,
-    /// The maintenance task, owned here (not by the inner state) so it is stopped before the
-    /// inner state is released. Stopping it leaves the executor usable for other engines.
-    task: Option<TaskHandle>,
 }
 
 impl Drop for Engine {
+    /// Stops and drains every maintenance task before the inner state is released; the
+    /// executor stays usable for other engines.
     fn drop(&mut self) {
-        if let Some(task) = &mut self.task {
-            task.stop();
-        }
+        self.inner.stop_tasks();
     }
 }
 
@@ -280,20 +277,17 @@ impl std::fmt::Debug for Engine {
 }
 
 impl Engine {
+    /// Wraps the inner state (which keeps a weak reference to itself for the tasks it spawns)
+    /// and spawns one maintenance task per existing representation (Phase 10 spec, F4).
     fn start(mut inner: EngineInner) -> Self {
-        let executor = inner.config.executor.take();
-        let mut engine = Self {
-            inner: std::sync::Arc::new(inner),
-            task: None,
-        };
-        if let Some(executor) = executor {
-            let weak = std::sync::Arc::downgrade(&engine.inner);
-            engine.task = Some(executor.spawn(Box::new(move || match weak.upgrade() {
-                Some(inner) => inner.maintain(),
-                None => Step::Done,
-            })));
+        let inner = std::sync::Arc::new_cyclic(|weak| {
+            inner.weak = weak.clone();
+            inner
+        });
+        for rep in inner.rep_ids() {
+            inner.spawn_task(rep);
         }
-        engine
+        Self { inner }
     }
 
     /// Creates a database in an empty directory.
@@ -320,8 +314,18 @@ impl Engine {
 /// The engine's shared state; reached through [`Engine`].
 pub struct EngineInner {
     config: EngineConfig,
-    /// Serializes `maintain()`: it is the only structural writer of projections.
-    maintenance: std::sync::Mutex<()>,
+    /// The executor running one maintenance task per representation (taken from the config).
+    executor: Option<std::sync::Arc<dyn Executor>>,
+    /// This state itself, for the tasks it spawns (`Arc::new_cyclic`).
+    weak: std::sync::Weak<EngineInner>,
+    /// One maintenance task per representation (Phase 10 spec, F4); emptied by
+    /// `Engine::drop`, after which no task is spawned.
+    tasks: std::sync::Mutex<Option<std::collections::BTreeMap<RepId, TaskHandle>>>,
+    /// Per representation, the maintenance mutex (`try_lock`): a task and a caller of
+    /// `maintain()` never maintain the same representation at once; the only structural
+    /// writer of a projection or setter of index bits holds it.
+    maintenance:
+        std::sync::Mutex<std::collections::BTreeMap<RepId, std::sync::Arc<std::sync::Mutex<()>>>>,
     /// Column projection states (map lock is a leaf).
     pub(crate) projections: projection::Projections,
     /// Run-wide projection counters.
@@ -368,7 +372,7 @@ impl std::fmt::Debug for EngineInner {
 }
 
 impl EngineInner {
-    fn from_durable(opened: Opened, config: EngineConfig) -> Self {
+    fn from_durable(opened: Opened, mut config: EngineConfig) -> Self {
         let Opened {
             durable,
             checkpointer,
@@ -452,9 +456,20 @@ impl EngineInner {
             })
             .collect();
         let background = AtomicBool::new(config.executor.is_some());
+        let executor = config.executor.take();
+        let maintenance = meta
+            .projections
+            .keys()
+            .map(|p| RepId::Projection(*p))
+            .chain(meta.indexes.keys().map(|i| RepId::Index(*i)))
+            .map(|rep| (rep, std::sync::Arc::default()))
+            .collect();
         Self {
             config,
-            maintenance: std::sync::Mutex::new(()),
+            executor,
+            weak: std::sync::Weak::new(),
+            tasks: std::sync::Mutex::new(Some(std::collections::BTreeMap::new())),
+            maintenance: std::sync::Mutex::new(maintenance),
             projections: RwLock::new(projections),
             projection_stats: ProjectionStats::default(),
             indexes: RwLock::new(indexes),
@@ -559,38 +574,125 @@ impl EngineInner {
         Ok((pin.ts(), pin, sub))
     }
 
-    /// One maintenance step: advances every projection (Phase 4) and index (Phase 5). The only
-    /// code that changes a projection's structure or sets index bits.
+    /// One maintenance round without an executor: advances every projection (Phase 4) and
+    /// index (Phase 5), each under its own maintenance mutex; a representation another caller
+    /// (or its task) is maintaining is skipped. The only code that changes a projection's
+    /// structure or sets index bits.
     pub fn maintain(&self) -> Step {
-        let _guard = match self.maintenance.try_lock() {
+        let mut progress = false;
+        for rep in self.rep_ids() {
+            progress |= self.maintain_one(rep) == Step::Progress;
+        }
+        if progress { Step::Progress } else { Step::Idle }
+    }
+
+    /// One maintenance step of one representation (a task step, Phase 10 spec F4): `Idle` if
+    /// another caller holds its maintenance mutex or nothing was to be done.
+    pub fn maintain_one(&self, rep: RepId) -> Step {
+        let Some(mutex) = self.rep_mutex(rep) else {
+            return Step::Done; // unknown representation
+        };
+        let _guard = match mutex.try_lock() {
             Ok(guard) => guard,
             // A panicked step leaves every state consistent under its own lock; keep going.
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return Step::Idle, // another caller
+            Err(std::sync::TryLockError::WouldBlock) => return Step::Idle,
         };
-        self.maintain_round()
+        self.maintain_locked(rep)
     }
 
-    /// Like [`EngineInner::maintain`], but waits for a concurrent caller instead of returning
-    /// `Idle`, so `Idle` always means a genuine round without progress.
-    fn maintain_blocking(&self) -> Step {
-        let _guard = self
-            .maintenance
+    /// Like [`EngineInner::maintain_one`], but waits for a concurrent caller instead of
+    /// returning `Idle`, so `Idle` always means a genuine step without progress.
+    fn maintain_blocking(&self, rep: RepId) -> Step {
+        let Some(mutex) = self.rep_mutex(rep) else {
+            return Step::Done;
+        };
+        let _guard = mutex
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.maintain_round()
+        self.maintain_locked(rep)
     }
 
-    /// One round over every representation; the caller holds the maintenance mutex.
-    fn maintain_round(&self) -> Step {
-        let mut progress = false;
-        for state in self.projection_states() {
-            progress |= self.maintain_projection(&state);
-        }
-        for state in self.index_states() {
-            progress |= self.maintain_index(&state);
-        }
+    /// One step of `rep`; the caller holds its maintenance mutex.
+    fn maintain_locked(&self, rep: RepId) -> Step {
+        let progress = match rep {
+            RepId::Projection(p) => self
+                .projection_state(p)
+                .is_some_and(|state| self.maintain_projection(&state)),
+            RepId::Index(i) => self
+                .index_state(i)
+                .is_some_and(|state| self.maintain_index(&state)),
+        };
         if progress { Step::Progress } else { Step::Idle }
+    }
+
+    /// The maintenance mutex of `rep` (map lock: a leaf).
+    fn rep_mutex(&self, rep: RepId) -> Option<std::sync::Arc<std::sync::Mutex<()>>> {
+        self.maintenance
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&rep)
+            .cloned()
+    }
+
+    /// Every representation, projections first (map lock: a leaf).
+    fn rep_ids(&self) -> Vec<RepId> {
+        self.maintenance
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .keys()
+            .copied()
+            .collect()
+    }
+
+    /// Registers a new representation's maintenance mutex (before it is published).
+    fn add_rep(&self, rep: RepId) {
+        self.maintenance
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(rep, std::sync::Arc::default());
+    }
+
+    /// Spawns the maintenance task of `rep` if there is an executor and the engine is not
+    /// being dropped. A task step is `weak.upgrade().map_or(Done, |e| e.maintain_one(rep))`.
+    fn spawn_task(&self, rep: RepId) {
+        let Some(executor) = &self.executor else {
+            return;
+        };
+        let mut tasks = self
+            .tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(tasks) = tasks.as_mut() else {
+            return; // stopped
+        };
+        let weak = self.weak.clone();
+        let handle = executor.spawn(Box::new(move || {
+            weak.upgrade().map_or(Step::Done, |e| e.maintain_one(rep))
+        }));
+        tasks.insert(rep, handle);
+    }
+
+    /// Stops and drains every maintenance task (`Engine::drop`); no task is spawned after it.
+    fn stop_tasks(&self) {
+        let tasks = self
+            .tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        for (_, mut task) in tasks.into_iter().flatten() {
+            task.stop();
+        }
+    }
+
+    /// Number of running maintenance tasks (tests).
+    #[doc(hidden)]
+    pub fn task_count(&self) -> usize {
+        self.tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map_or(0, std::collections::BTreeMap::len)
     }
 
     /// A projection's current coverage (`None` while not built).
@@ -658,13 +760,13 @@ impl EngineInner {
         timeout: std::time::Duration,
     ) -> bool {
         self.wait_until_covered(
+            RepId::Projection(p),
             || {
                 self.projection_state(p)
                     .map(|state| self.locks.read(&state, LockClass::Projection).coverage())
             },
             ts,
             timeout,
-            &format!("projection {p}"),
         )
     }
 
@@ -675,23 +777,23 @@ impl EngineInner {
     /// As [`EngineInner::wait_for_coverage`].
     pub fn wait_for_index(&self, i: IndexId, ts: Timestamp, timeout: std::time::Duration) -> bool {
         self.wait_until_covered(
+            RepId::Index(i),
             || {
                 self.index_state(i)
                     .map(|state| self.locks.read(&state, LockClass::Index).coverage())
             },
             ts,
             timeout,
-            &format!("index {i}"),
         )
     }
 
     /// `coverage` returns `None` for an unknown representation, else its coverage.
     fn wait_until_covered(
         &self,
+        rep: RepId,
         coverage: impl Fn() -> Option<Option<nexdb_core::SnapshotInterval>>,
         ts: Timestamp,
         timeout: std::time::Duration,
-        what: &str,
     ) -> bool {
         let deadline = self.clock().now().saturating_add(timeout);
         let mut idle = 0;
@@ -714,12 +816,12 @@ impl EngineInner {
                 std::thread::yield_now();
                 continue;
             }
-            match self.maintain_blocking() {
+            match self.maintain_blocking(rep) {
                 Step::Idle => {
                     idle += 1;
                     assert!(
                         idle < 3,
-                        "{what} cannot cover {ts} although maintenance is idle"
+                        "{rep:?} cannot cover {ts} although maintenance is idle"
                     );
                 }
                 _ => idle = 0,
@@ -973,6 +1075,9 @@ impl EngineInner {
                 section.publish(&published);
             },
         );
+        drop(section);
+        self.add_rep(RepId::Projection(id));
+        self.spawn_task(RepId::Projection(id));
         Ok((id, commit_ts))
     }
 
@@ -1045,6 +1150,9 @@ impl EngineInner {
                 section.publish(&record);
             },
         );
+        drop(section);
+        self.add_rep(RepId::Index(id));
+        self.spawn_task(RepId::Index(id));
         Ok((id, commit_ts))
     }
 
@@ -1501,7 +1609,8 @@ mod tests {
         let held = std::sync::Barrier::new(2);
         std::thread::scope(|scope| {
             scope.spawn(|| {
-                let _guard = e.maintenance.lock().unwrap();
+                let mutex = e.rep_mutex(RepId::Projection(p)).unwrap();
+                let _guard = mutex.lock().unwrap();
                 held.wait();
                 std::thread::sleep(std::time::Duration::from_millis(50));
             });

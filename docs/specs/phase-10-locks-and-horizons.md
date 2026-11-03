@@ -1071,6 +1071,26 @@ Clarifications made during implementation (added by implementation commits).
   index capture and a delta merge against per-row index prune and delta prune steps; fails
   without the leave check, checked by hand).
 
+**Item 8** (one maintenance task per representation). Each point decided by agent judgment
+(delegated 2026-11-02):
+
+- The maintenance mutexes live in their own map, `EngineInner::maintenance: Mutex<BTreeMap<RepId,
+  Arc<Mutex<()>>>>` (a leaf lock, held only to clone an entry), instead of inside the
+  projection and index map values: the effect is the one specified (one `try_lock` mutex per
+  representation) without changing every `projection_state`/`index_state` caller. A new
+  representation's mutex is registered and its task spawned after the DDL's commit section
+  is released (it is already published; a `maintain()` round in between simply does not see
+  it yet).
+- `RepId` is public (`nexdb_txn::RepId`, beside `Representation`), and so is
+  `EngineInner::maintain_one(rep)` (the task step). `EngineInner::tasks` is an
+  `Option<BTreeMap<RepId, TaskHandle>>`: `Engine::drop` takes it (stopping and draining every
+  task), after which no task is spawned. `task_count()` is a `#[doc(hidden)]` test accessor.
+- `wait_until_covered` maintains only the representation it waits for (blocking on its
+  mutex); `maintain()` runs one round over all of them and skips the busy ones.
+- Test: `tests/maintenance.rs` with a manual executor (a projection compaction begun and never
+  stepped; the index's task covers `visible_ts` alone; DDL spawns a task; drop stops all;
+  reopen spawns one per existing representation).
+
 **Code review of items 1–6a** (fixes decided by agent judgment (delegated 2026-11-02)):
 
 - Incremental GC (finding 1): `prune_row` finds the version visible at the horizon by binary
