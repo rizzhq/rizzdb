@@ -109,6 +109,8 @@ pub(crate) struct StorageCounters {
     pub corrupt_trees: StdAtomicU64,
     pub age_freezes: StdAtomicU64,
     pub budget_freezes: StdAtomicU64,
+    /// Freezes by a checkpoint for the WAL bound alone (work item 9, rule A).
+    pub wal_bound_freezes: StdAtomicU64,
     pub checkpoint_requests: StdAtomicU64,
     pub task_checkpoints: StdAtomicU64,
     /// Checkpoints storage tasks ran for a dead checkpoint task.
@@ -200,6 +202,9 @@ pub struct LsmStats {
     pub age_freezes: u64,
     /// Freezes by the budget rule.
     pub budget_freezes: u64,
+    /// Active memtables a checkpoint froze because the table held back at least
+    /// `checkpoint_wal_bytes / 2` of WAL (work item 9, rule A; not for the other freeze cases).
+    pub wal_bound_freezes: u64,
     /// Checkpoints requested for tables without a manifest entry.
     pub checkpoint_requests: u64,
     /// Checkpoints run by the checkpoint task (or its step in `maintain`).
@@ -250,6 +255,7 @@ impl StorageCounters {
             corrupt_trees: self.corrupt_trees.load(RELAXED),
             age_freezes: self.age_freezes.load(RELAXED),
             budget_freezes: self.budget_freezes.load(RELAXED),
+            wal_bound_freezes: self.wal_bound_freezes.load(RELAXED),
             checkpoint_requests: self.checkpoint_requests.load(RELAXED),
             task_checkpoints: self.task_checkpoints.load(RELAXED),
             storage_task_checkpoints: self.storage_task_checkpoints.load(RELAXED),

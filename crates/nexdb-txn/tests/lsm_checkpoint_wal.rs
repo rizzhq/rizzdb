@@ -178,6 +178,7 @@ fn the_wal_held_back_stays_bounded() {
     let mut written = false;
     let mut max_wal = 0;
     let mut k = 0;
+    let mut trickled = Vec::new();
     for _ in 0..4_000 {
         insert(&e, heavy, k..k + 4);
         k += 4;
@@ -193,6 +194,7 @@ fn the_wal_held_back_stays_bounded() {
         // checkpoint, while the WAL it holds back starts at the previous one.
         if !written && vfs.appended_bytes("wal-") - mark >= BOUND * 6 / 10 {
             insert(&e, trickle, k..k + 1);
+            trickled.push(k);
             written = true;
         }
         max_wal = max_wal.max(wal_on_disk(&vfs));
@@ -209,7 +211,72 @@ fn the_wal_held_back_stays_bounded() {
     );
     let limit = BOUND * 3 / 2 + 3 * segment;
     assert!(max_wal <= limit, "WAL on disk {max_wal} > {limit}");
-    eprintln!("max WAL on disk {max_wal} (limit {limit}), {checkpoints} task checkpoints");
+    let bound_freezes = e.lsm_stats().wal_bound_freezes;
+    assert!(bound_freezes >= 1, "frozen by the WAL bound");
+    eprintln!(
+        "max WAL on disk {max_wal} (limit {limit}), {checkpoints} task checkpoints, \
+         {bound_freezes} WAL-bound freezes"
+    );
+    // A reopen after thousands of segment rollovers (code review of item 9, L5) replays the
+    // held memtables from the retained WAL: every row is there.
+    drop(e);
+    let e = Engine::open(shared(&vfs), config(BOUND, RowStorage::Lsm)).unwrap();
+    assert_eq!(keys_of(&e, heavy), (0..k).collect::<Vec<_>>());
+    assert_eq!(keys_of(&e, trickle), trickled);
+}
+
+/// Code review of item 9 (L5): a checkpoint whose ticket keeps a table's memtable in the WAL
+/// fails at another table's `write_checkpoint` (a read error): the held table's entry is
+/// unchanged, the WAL segments holding its memtable are kept, and a reopen equals the model.
+#[test]
+fn a_failed_checkpoint_with_a_held_ticket_keeps_the_entry_and_the_wal() {
+    let faults = nexdb_txn::testing::ReadFaults::new("z");
+    let mut cfg = config(64 << 20, RowStorage::Lsm);
+    cfg.read_faults = Some(faults.clone());
+    let vfs = SimVfs::new(4);
+    let e = Engine::create(shared(&vfs), cfg.clone()).unwrap();
+    let (held, _) = e.create_table(table("held")).unwrap();
+    let (z, _) = e.create_table(table("z")).unwrap();
+    insert(&e, held, 0..5);
+    insert(&e, z, 0..5);
+    e.checkpoint_flushing().unwrap();
+    let entry = e.current_manifest().tables[&held].clone();
+    // The held table's small memtable, spanning several segments.
+    for k in 5..105 {
+        insert(&e, held, k..k + 1);
+    }
+    let segments: Vec<String> = vfs
+        .list()
+        .unwrap()
+        .into_iter()
+        .filter(|n| n.starts_with("wal-"))
+        .collect();
+    assert!(segments.len() > 2, "{segments:?}");
+    // `z` frozen: dirty, so its `write_checkpoint` runs and fails.
+    insert(&e, z, 5..10);
+    assert!(e.lsm_freeze(z).unwrap());
+    let n = e.current_manifest().n;
+    faults.fail_reads(true);
+    assert!(e.checkpoint().is_err());
+    faults.fail_reads(false);
+    assert_eq!(e.current_manifest().n, n, "no manifest installed");
+    assert_eq!(
+        e.current_manifest().tables[&held],
+        entry,
+        "held entry unchanged"
+    );
+    let names = vfs.list().unwrap();
+    for s in &segments {
+        assert!(names.contains(s), "{s} kept");
+    }
+    assert!(
+        e.lsm_status(held).unwrap().active_since.is_some(),
+        "still held"
+    );
+    drop(e);
+    let e = Engine::open(shared(&vfs.crash(4)), cfg).unwrap();
+    assert_eq!(keys_of(&e, held), (0..105).collect::<Vec<_>>());
+    assert_eq!(keys_of(&e, z), (0..10).collect::<Vec<_>>());
 }
 
 /// A mixed database: a full-state table `r` (created under the reference authority), and LSM
@@ -255,7 +322,13 @@ fn a_checkpoint_with_a_held_table_crashed_at_every_operation() {
     let (vfs, e, [_, held, bound, clean, late], _) = mixed_fixture();
     let start = vfs.ops();
     let held_from = replay_from(&e, held);
+    let bound_freezes = e.lsm_stats().wal_bound_freezes;
     e.checkpoint().unwrap();
+    assert_eq!(
+        e.lsm_stats().wal_bound_freezes,
+        bound_freezes + 1,
+        "`bound` is frozen by the WAL bound (code review of item 9, L5)"
+    );
     let total = vfs.ops() - start;
     let c = e.current_manifest().checkpoint_ts;
     assert_eq!(c, e.visible_ts());

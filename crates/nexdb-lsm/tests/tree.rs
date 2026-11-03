@@ -1175,6 +1175,43 @@ fn under_traffic_level_zero_tombstones_wait_for_the_score() {
     h.check();
 }
 
+/// Work item 9 (code review of item 9, L5): under write traffic a level-0 push-down that is
+/// a trivial move (nothing overlaps in L1) still runs: it rewrites nothing.
+#[test]
+fn under_traffic_a_trivial_level_zero_push_down_still_runs() {
+    let config = CompactionConfig {
+        l0_trigger: 100,
+        ..tiny_config()
+    };
+    let mut h = Harness::new(config);
+    h.traffic = true;
+    // Below the level-0 run (so it is not at its base level) but not in L1.
+    put_run(&mut h, Tree::Keys, 2, &[(k(1), 1, owner(1))]);
+    put_run(
+        &mut h,
+        Tree::Keys,
+        0,
+        &[(k(1), 4, None), (k(2), 5, owner(5))],
+    );
+    h.horizon = 5;
+    assert!(!at_base(h.version.keys(), 0, 0));
+    let plan = Picker::new()
+        .pick_with(h.version.keys(), Timestamp::new(5), &config, true)
+        .expect("a push-down under traffic");
+    assert_eq!(plan.kind, CompactionKind::TrivialMove, "{plan:?}");
+    let moved = h.version.keys().level(0)[0].id();
+    let files = h.next_id;
+    h.compact_steps(Tree::Keys, 100);
+    assert!(h.version.keys().level(0).is_empty());
+    assert_eq!(
+        h.version.keys().level(1)[0].id(),
+        moved,
+        "moved, not rewritten"
+    );
+    assert_eq!(h.next_id, files, "no file written by the move");
+    h.check();
+}
+
 #[test]
 fn tombstones_are_pushed_down_level_by_level() {
     // Merges: L1 → L2 (the L2 run's key 2 is at its base level there: dropped), then L2 → L3

@@ -2283,6 +2283,13 @@ impl Authority for LsmAuthority {
                 && self.storage_started()
                 && lag < self.config.checkpoint_wal_bytes / 2;
             if !empty && !keep {
+                if !needs_write && !uninstalled && self.storage_started() {
+                    // Frozen by the WAL bound alone (code review of item 9, L5: counted).
+                    self.env
+                        .counters
+                        .wal_bound_freezes
+                        .fetch_add(1, Ordering::Relaxed);
+                }
                 self.freeze_locked(&mut w, ts);
             }
             keep
