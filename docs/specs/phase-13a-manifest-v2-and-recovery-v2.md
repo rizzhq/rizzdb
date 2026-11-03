@@ -1,6 +1,6 @@
 # Phase 13a — Manifest v2, components and recovery v2
 
-- **Status:** Draft (revision 3, after agent review 2)
+- **Status:** Approved (2026-11-03, agent judgment; P1 delegated by the user 2026-11-02)
 - **Plan section:** [P1 plan](../p1-plan.md), Phase 13 (first half; the LSM row store is
   [Phase 13b](phase-13b-lsm-row-store.md)); P1 exit criteria 1 and 8 (crash loop and no
   regression with the reference authority), groundwork for 2 and 6
@@ -112,8 +112,9 @@ the authority trait's durability methods; the split of the checkpoint mutex; cra
 - Persisted projections and indexes and WAL retention for them (Phase 14). In Phase 13 every
   derived representation is listed as `rebuild-required` and rebuilt after recovery through the
   Phase 11 handover, as today.
-- A persisted `storage` table option: no table option exists before column-primary tables
-  (Phase 15), which add it with a `CreateTable` `kind_version` 2.
+- A persisted `storage` table option: 13b records the storage kind in `CreateTable` with
+  `kind_version` 2 (review 13b-3.3); 13a writes `kind_version` 1 records, which mean the reference
+  authority.
 - Checkpoint frequency by WAL volume (13b's storage task); `Engine::checkpoint()` stays
   caller-driven in 13a.
 - Group commit (off; Phase 10 outcome, decided on the user's host).
@@ -657,7 +658,10 @@ pub fn finish(vfs: &Arc<dyn Vfs>, plan: RecoveryPlan, replayed: &Replayed,
    re-persist files) comes from this lease; no other manifest is written until the re-persist. If
    the lease runs out during replay anyway, spilling stops (the memtable grows past its bound),
    counted in `RecoveryReport::spill_lease_exhausted`, and replay continues correctly. On the
-   upgrade path the synthesized `next_file_id` is already above every id on disk and the first
+   upgrade path ids are allocated **in memory without a limit**, starting above every id on disk:
+   `allocate` performs no lease extension before the re-persist, whose manifest sets
+   `next_file_id` above the highest id used (review 13a-3.3); the synthesized `next_file_id` is
+   already above every id on disk and the first
    manifest written is the re-persist's, which names files for every entry (an extension there
    would durably write a format 2 manifest whose synthesized entries have no files, losing the P0
    data: review 13a-2.1).
@@ -893,8 +897,8 @@ None. Decided by agent judgment (P1 delegated by the user, 2026-11-02):
     encoding is replaced by content equality of decoded component files.
 16. **`Applied::prev`** (superseded length and key) passed to `apply`, computed outside the
     commit section; the reference cross-checks it, 13b needs it.
-17. **No `storage` table option** in Phase 13 (Phase 15 adds it with a `CreateTable`
-    `kind_version` 2).
+17. **No `storage` table option in 13a**; 13b adds the storage kind to `CreateTable`
+    (`kind_version` 2, third review), and Phase 15 adds `columnar` to it.
 18. **No new dependency** (`crc32c_append` of the existing `crc32c` crate streams CRCs).
 
 ## Work items
@@ -944,6 +948,8 @@ Clarifications made during implementation (added by implementation commits).
 | spec | agent review 2 | 13a-2.6 (medium) `NotFound` on remove left files queued; install assertion debug-only | `NotFound` counts as removed (then `sync_dir`); the assertion is a release-mode `CheckpointCorrupted` |
 | spec | agent review 2 | 13a-2.7 (low) lock ranks undefined | Total rank order with equal ranks only at 7 and 10; every mutex through the timed helpers |
 | spec | agent review 2 | 13a-2.8 (low) the segment cap does not bound existing segments | Stated in replay step 3; checked and reported by 13b's 4× reopen run |
+| spec | agent review 3 | 13a-3.3 (medium) upgrade path: `allocate` would extend a lease before any format 2 manifest exists | On the upgrade path ids are allocated in memory without a limit above every id on disk; no lease extension before the re-persist, whose manifest sets `next_file_id` above the highest id used |
+| spec | agent review 3 | 13a-3.2 (medium) re-persist gating (shared with 13b-3.2) | 13b's storage work starts only after the re-persist install; tested in 13b |
 
 ## Retro
 

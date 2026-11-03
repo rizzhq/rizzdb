@@ -1,6 +1,6 @@
 # 0018. WAL format 2, manifest v2 and storage I/O
 
-- **Status:** Accepted (WAL format 2 and storage I/O parts, Phase 9; manifest part pending Phase 13)
+- **Status:** Accepted (WAL format 2 and storage I/O parts with the Phase 9 spec; manifest part with the Phase 13a spec, 2026-11-03, amendments below)
 - **Date:** 2026-11-02
 - **Phase / spec:** P1 (RFC 0001 section 8.6, questions 6 and 10)
 - **Related:** amends ADR 0002, 0011, 0012
@@ -104,3 +104,32 @@ measurement.
 
 - Recovery handles components at different points; tests cover every mix.
 - Format 1 databases open and are rewritten to format 2 at their first checkpoint.
+
+## Amendments (Phase 13a spec, 2026-11-03)
+
+Manifest part accepted with these clarifications ([Phase 13a spec](../specs/phase-13a-manifest-v2-and-recovery-v2.md)):
+
+1. **Id lease:** `next_file_id` is the end of a lease of `FILE_ID_LEASE` ids, extended by a
+   manifest write before any id beyond it is used; hence every id-named file has an id below
+   some durable manifest's `next_file_id`, unreferenced ids below it are orphans, and ids at or
+   above it are reported and left. Recovery's allocations start above the highest id on disk.
+2. **Orphan deletion runs at recovery only**, after a manifest that recovery wrote, and not
+   while a manifest numbered above the chosen one exists (then the orphans are reported and kept
+   until the next recovery). At runtime, cleanup deletes only files retired by their owners.
+3. **Full-snapshot manifests** (one new `MANIFEST-n` per install; no edit log), as ADR 0012.
+4. **Id-named files are written in place**, synced, and made reachable only by a manifest.
+5. **Catalog history** = the catalog records with `commit_ts ≤` the system component's
+   `replay_from`, encoded with the WAL record codec; replayed catalog records at or below it are
+   checked against it.
+6. **Carry-forward:** a table component unchanged since its `replay_from` keeps its files and its
+   entry's `replay_from` is raised by the checkpoint.
+7. In Phase 13 every derived representation is listed as `rebuild-required` (persisted
+   representations arrive in Phase 14).
+8. **Row-level validation at recovery** reads the recovering authority at `commit_ts − 1`; no
+   full state is built.
+9. **Operator option** `InvalidRecordPolicy::StopBefore` (ADR 0017 amendment 8's follow-up),
+   with the WAL suffix moved to `lost-*.wal` after the re-persist; default `Fail`.
+10. **Replay streams** one segment at a time.
+11. A format 1 database always gets a format 2 manifest at its first recovery (forced
+    re-persist), after which its P0 files are deleted.
+12. The storage kind of a table is recorded in `CreateTable` (`kind_version` 2) from Phase 13b on; version 1 records mean the reference authority ([Phase 13b spec](../specs/phase-13b-lsm-row-store.md)).

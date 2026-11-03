@@ -24,11 +24,11 @@ never rewritten. To change a decision, write a new ADR and mark the old one as s
 | [0011](0011-deterministic-io-and-simulation.md) | Deterministic I/O seam and simulation testing | Accepted |
 | [0012](0012-catalog-ddl-and-manifest.md) | Catalog durability, DDL and the manifest | Accepted |
 | [0013](0013-authority-interface-and-table-storage.md) | Authority interface and per-table storage | Accepted |
-| [0014](0014-lsm-row-store.md) | LSM tree for the row-primary store | Proposed |
+| [0014](0014-lsm-row-store.md) | LSM tree for the row-primary store | Accepted |
 | [0015](0015-column-primary-tables.md) | Column-primary tables | Proposed |
 | [0016](0016-synchronous-maintenance-and-non-blocking-reads.md) | Synchronous maintenance of cheap representations and non-blocking reads | Accepted (Phase 11) |
 | [0017](0017-conflict-table-and-two-horizons.md) | Recent-change table for conflicts, and two horizons | Accepted (table part, Phase 8; horizons and pin policy, Phase 10) |
-| [0018](0018-wal-v2-manifest-v2-and-io.md) | WAL format 2, manifest v2 and storage I/O | Accepted (WAL format 2 and storage I/O parts, Phase 9; manifest part pending Phase 13) |
+| [0018](0018-wal-v2-manifest-v2-and-io.md) | WAL format 2, manifest v2 and storage I/O | Accepted |
 | [0019](0019-lock-hold-invariant.md) | Lock-hold invariant | Accepted (Phase 10) |
 | [0020](0020-stable-column-ids-and-schema-evolution.md) | Stable column identifiers and schema evolution | Accepted (identity part; DDL in Phase 16) |
 | [0021](0021-columnar-query-results.md) | Columnar query results | Accepted |

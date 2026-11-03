@@ -1,6 +1,6 @@
 # Phase 13b — The LSM row-primary store
 
-- **Status:** Draft (revision 3, after agent review 2)
+- **Status:** Approved (2026-11-03, agent judgment; P1 delegated by the user 2026-11-02)
 - **Plan section:** [P1 plan](../p1-plan.md), Phase 13 (second half; manifest v2 and recovery v2
   are [Phase 13a](phase-13a-manifest-v2-and-recovery-v2.md)); P1 exit criteria 1, 2 and 8 for
   row-primary tables; observation input to 4
@@ -377,18 +377,22 @@ outside ADR 0019's invariant; it reports hits, misses, evictions and bytes.
 Storage task (or a checkpoint, or replay), outside the commit section, holding the table's
 `flush` mutex:
 
-0. **Only tables the current manifest names flush** (review 13b-1): a table created after the
-   manifest's `checkpoint_ts` has no entry to edit; its first freeze sets `needs_checkpoint`, and
-   the storage task runs `checkpoint()` **before taking the `flush` mutex and holding no LSM lock**
-   (review 13b-2.3: the checkpoint itself takes the table's `flush` mutex in `write_checkpoint`;
-   lock order edge checkpoint-run → `flush`). That checkpoint writes the table's entry (its frozen
-   memtables `≤` the capture become L0 runs through `AddL0Runs`, below). Only then may flush
-   installs edit the entry.
+0. **Entry-less tables flush without an install** (review 13b-1, 13b-3.1): a table created after
+   the manifest's `checkpoint_ts` has no entry to edit. Its flushes run steps 1–3 as usual, but
+   step 4 is replaced by an **in-memory install only**, like a replay spill: the runs join the
+   `Version` (under `install`, O(1) swap) and the frozen memtable leaves the root, with no manifest
+   write. WAL retention is unaffected (no `replay_from` is raised, and the table has none: the WAL
+   from its `created_at` stays until a checkpoint names it). The uninstalled runs are orphans at
+   recovery, and the WAL replays their data. The next `checkpoint()` names them with one
+   `AddL0Runs` (all of them, oldest first, plus the flushes of its own capture), creating the entry.
+   Memory stays bounded as for any table; no checkpoint ever runs inside `commit()`; the storage
+   task requests a checkpoint when an entry-less table has `l0_trigger` uninstalled runs (that
+   checkpoint is started holding no LSM lock: edge checkpoint-run → `flush`, review 13b-2.3).
+   Compactions of an entry-less table wait for its entry.
 1. Take the oldest `Frozen` `f` of the current root (flushes run oldest first). The **in-progress
    flush** is shared state (`LsmShared::flush_state`, behind the `flush` mutex; review 13b-10):
    the stepped writer of `f`, its outputs and `f.token`. Whoever holds the `flush` mutex — the
-   storage task, a checkpoint's `write_checkpoint`, a stalled committer's help (never for a table
-   without an entry) — continues it
+   storage task, a checkpoint's `write_checkpoint`, a stalled committer's help — continues it
    from where it stopped and may drive it to completion; nobody restarts it.
 2. `H = min(version_horizon, f.freeze_ts)` (the engine's published version horizon, Acquire).
 3. Write at most two runs (rows, keys; a tree with no entries in `f` writes none) from
@@ -533,10 +537,10 @@ working on both `Vfs` implementations without depending on unlink semantics.
   returns `RaiseReplayFrom { ts: C, next_sequence }`. Freezes after the capture have `freeze_ts >
   C` and stay frozen. The checkpoint's single install then raises the entry to `C` (13a step 5).
   A clean LSM table is carried the same way. A table **without an entry** (created after the
-  current manifest) cannot take separate flush installs: its frozen memtables `≤ C` are written
-  without installs and `write_checkpoint` returns `AddL0Runs { runs, ts: C, .. }`, which the
-  checkpoint's install applies to an empty LSM entry it creates for the table (review 13b-1,
-  13b-2.1).
+  current manifest) takes no separate flush installs: its uninstalled runs (step 0) and its frozen
+  memtables `≤ C`, flushed without installs, are returned as one `AddL0Runs { runs, ts: C, .. }`,
+  which the checkpoint's install applies to an empty LSM entry it creates for the table (review
+  13b-1, 13b-2.1, 13b-3.1).
 - **`installed(entry)`** (manifest mutex held, after the manifest is durable; review 13b-2.4) is
   the only place an installed edit becomes visible in memory: it builds the new `Version` from the
   entry (O(runs), outside `install`), then swaps the root under `install` in O(1) and drops the
@@ -558,7 +562,14 @@ working on both `Vfs` implementations without depending on unlink semantics.
   bounded (one memtable plus the frozen being written).
 - **Mixed databases:** full-state tables (existing ones) and LSM tables (new ones) coexist in
   one manifest and one engine; each table's authority follows its component kind, so a database
-  opened with `RowStorage::Lsm` keeps its full-state tables on the reference authority. No
+  opened with `RowStorage::Lsm` keeps its full-state tables on the reference authority.
+- **Storage kind in the catalog** (review 13b-3.3): from 13b on, `CatalogChange::CreateTable`
+  records the table's storage kind (`TableStorage { Reference, Lsm }`, chosen from
+  `EngineConfig::row_storage` at creation) with `kind_version` 2 of the catalog record (Phase 9's
+  scheme; `nexdb-log` codec). A `CreateTable` with `kind_version` 1 (P0 and 13a WALs and system
+  files) means the reference authority. Replay of a `CreateTable` creates the authority its record
+  names, whatever the current configuration, so a table created in a replayed WAL tail keeps its
+  kind. The system file stores the records as written, so the kind survives checkpoints. No
   conversion in Phase 13 (deferred, see Scope).
 - `RowStorage::Reference` with an LSM entry at open → `Error::Unsupported { message: "table
   <name> is stored as an LSM tree" }`.
@@ -593,6 +604,12 @@ so one corrupt table does not stall the others. Reads of other keys of the table
 
 ### Storage tasks, stalls and the flushing rule
 
+- **Storage work starts only after recovery's re-persist** (review 13b-3.2): the storage and
+  checkpoint tasks are spawned, and `maintain_storage()` and help steps are allowed, only once the
+  re-persist install (or the decision that none is needed) is done; until then only replay's own
+  spills run. During replay **budget- and age-triggered freezes are disabled** (spills happen only
+  at `memtable_bytes` per table), so 13a's lease formula and the 4× reopen bound hold (review
+  13b-3.3).
 - **One storage task per LSM table** (`TaskId::Storage(TableId)`, beside Phase 10's one task per
   representation, on the same executor; spawned at `create_table` and open) and one engine
   **checkpoint task** (`TaskId::Checkpoint`). Without an executor, `maintain()` runs one step of
@@ -630,10 +647,8 @@ so one corrupt table does not stall the others. Reads of other keys of the table
   is reported separately in the measurements. **Cost of a help call:** at most one flush (one
   memtable, ≤ `memtable_bytes` of writes) plus the compaction steps of at most one L0 compaction
   (≤ `l0_stop × memtable_bytes` plus the overlapping L1 runs read and written). **A help call
-  never runs a checkpoint inside `commit()`:** if the picked table has no manifest entry yet, the
-  committer does not help but waits for the storage task's forced checkpoint (or, without an
-  executor, returns `WriteStalled` with that reason once the timeout passes; `maintain_storage()`
-  runs the checkpoint). **Waits observe the clock seam:** the condvar wait uses real-time slices
+  never runs a checkpoint inside `commit()`:** a table without a manifest entry is helped like any
+  other (its flush is an in-memory install, step 0), so it never stalls for lack of a checkpoint. **Waits observe the clock seam:** the condvar wait uses real-time slices
   of at most 10 ms and re-reads `EngineConfig::clock` after each, and `SimClock::advance` also
   notifies `storage_progress` through a registered hook, so `SimClock` tests time out
   deterministically. The total-bytes rule makes the storage task freeze
@@ -815,7 +830,10 @@ approval commit):
 | Replay spill: a long WAL tail spills runs during replay; `StopBefore` on a later bad record leaves the pre-recovery manifest until the re-persist; crash during replay → orphans only | integration + crash | 4 |
 | Mixed database: a P0 fixture and a 13a database opened with `RowStorage::Lsm`, new LSM tables beside the full-state ones; the model differential suite and the reference engine on identical histories; crash at every operation of a checkpoint that writes both kinds; reopen | differential + crash | 1, 4, 10 |
 | Spill → re-persist → reopen: a WAL tail longer than several memtables spills during replay; after the re-persist every spilled run is named in the manifest; a second reopen replays nothing and reads equal the model | integration | 4 |
-| Table without an entry: the storage task's forced checkpoint runs without the `flush` mutex (lock-rank assertion); a stalled committer on such a table waits or returns `WriteStalled`, never checkpoints | integration | 4, 5 |
+| Table without an entry, no executor: a freshly created table with tiny memtables takes thousands of commits without a stall (in-memory installs only; WAL retention unchanged); the next checkpoint names every uninstalled run in one `AddL0Runs`; crash at every operation before and during that naming checkpoint → recovery replays the data, uninstalled runs deleted as orphans | integration + crash | 4, 5 |
+| Re-persist gate: a crash at every operation between `end_replay` and the re-persist install; no storage step, task or help runs before it (assertion) | crash | 4 |
+| Storage kind: `CreateTable` round-trips `kind_version` 2 with both kinds; a `kind_version` 1 record replays as the reference authority; a table created in a replayed tail under `RowStorage::Reference` config keeps its LSM kind (and opens with `Unsupported` as stated) | unit + integration | 10 |
+| Replay freezes: budget and age triggers are off during replay; spills only at `memtable_bytes` | unit | 5 |
 | Compaction mutex: two storage steps (task and helper) on one tree continue one compaction, never two | integration | 2 |
 | `get_by_key` horizon load order: a deterministic hook runs a compaction between the miss and the horizon load | integration | 2 |
 | GC termination: after random histories with no further writes, repeated GC picking ends (no candidate) and every droppable tombstone at its base level is gone | proptest | 2 |
@@ -880,8 +898,8 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer
 | 2b | If item 2a confirms the hypothesis: `SimVfs` file contents in 64 KiB pages (`sim.rs`), anatomy re-run | No whole-file copies in `SimVfs` (unit test on allocation counts); the maxima re-measured | 2, 2a | Pending | |
 | 3 | `nexdb-lsm` `cache.rs` (block cache) and `keylog.rs`; `nexdb-column` delta-log additions (`newest_at`, `values`, `versions_of`, `cursor`, `heap_bytes`; `SetOnce`/`Arena` public) | Cache, delta-log and key-log rows | 13a/1 | Pending | |
 | 4 | `nexdb-lsm` `version.rs`, `iter.rs`, `flush.rs`, `compact.rs`: levels, source order checks, point and merge iterators, flush writer with the memtable drop rule, compaction picking (base-level tombstone counting, push-down), trivial move, GC compaction, stepped merge bounded by entries read and written, output splitting | Tree-level and GC-termination proptests | 2, 3 | Pending | |
-| 5 | `LsmAuthority` (`nexdb-txn/src/lsm.rs`): root, writer, `install` mutex (O(1) swaps, retired roots dropped outside), freeze (soft `max_frozen`), apply, reads (`get_by_key` on one root with the excluded-reader rule, `retained_values` capture order), retained log with coarsening, live bytes, durability methods (`AddL0Runs`, `installed` building the `Version`, tables without an entry), open from an entry, replay with spills, mixed databases, per-tree compaction state; `RowStorage`, `LsmConfig`, `LockClass::Lsm`; `new_authority` | Authority-equivalence proptest (driving freeze, flush and compaction through the authority's test hooks); `get_by_key`, frozen-count and retained-cap tests | 1, 4 | Pending | |
-| 6 | Storage and checkpoint tasks (`storage.rs`): steps, shared in-progress flush, forced checkpoint for tables without an entry, memtable run-merge installs, age and budget freezes, write stall (generation condvar) with bounded help and timeout, corrupt-table fast fail, `maintain_storage`; segment-size cap; `Durable::appended_bytes`; `CheckedVfs`; loom models 1–6 | Stall, help, age-rule, corrupt-tree, `CheckedVfs` and loom rows; **LSM-vs-reference engine differential on identical histories** (needs the storage tasks); **crash at every operation of a flush** (incl. a table without an entry) and of a replay spill with its re-persist; exit criteria 6, 7 | 5 | Pending | |
+| 5 | `LsmAuthority` (`nexdb-txn/src/lsm.rs`): root, writer, `install` mutex (O(1) swaps, retired roots dropped outside), freeze (soft `max_frozen`), apply, reads (`get_by_key` on one root with the excluded-reader rule, `retained_values` capture order), retained log with coarsening, live bytes, durability methods (`AddL0Runs`, `installed` building the `Version`, entry-less tables with in-memory installs), open from an entry, replay with spills (no budget or age freezes), mixed databases, per-tree compaction state; `RowStorage`, `LsmConfig`, `LockClass::Lsm`; `new_authority`; `CreateTable` storage kind with `kind_version` 2 (`nexdb-log` `codec.rs`, `record.rs`) | Authority-equivalence proptest (driving freeze, flush and compaction through the authority's test hooks); `get_by_key`, frozen-count and retained-cap tests | 1, 4 | Pending | |
+| 6 | Storage and checkpoint tasks (`storage.rs`), started only after the re-persist: steps, shared in-progress flush, checkpoint requests for entry-less tables, memtable run-merge installs, age and budget freezes, write stall (generation condvar) with bounded help and timeout, corrupt-table fast fail, `maintain_storage`; segment-size cap; `Durable::appended_bytes`; `CheckedVfs`; loom models 1–6 | Stall, help, age-rule, corrupt-tree, `CheckedVfs` and loom rows; **LSM-vs-reference engine differential on identical histories** (needs the storage tasks); **crash at every operation of a flush** (incl. a table without an entry) and of a replay spill with its re-persist; exit criteria 6, 7 | 5 | Pending | |
 | 7 | Test campaign: model differential suites with `RowStorage::Lsm`, mixed databases, compaction crash-at-every-op scenarios, crash loop `--storage lsm` with `ShadowValidator::state_at` and install content checks, process-kill with LSM, read-error and work-bound tests, default switched to `RowStorage::Lsm` (tests pinned to the reference listed in the notes), the `NEXDB_LSM_TINY=1` CI job, correctness run | Exit criteria 1, 3, 4, 6, 10 | 6 | Pending | |
 | 8 | Measurements: `larger-than-memory` (heap, metadata ceiling, reopen), `lsm-reads`, latency run `--storage lsm` with the anatomy of item 2a, help-path tail, write and read amplification; `docs/experiments/phase-13-results.md` | Exit criteria 5, 8, 9 | 7, 2a, 2b | Pending | |
 
@@ -932,6 +950,9 @@ Clarifications made during implementation (added by implementation commits).
 | spec | agent review 2 | 13b-2.8 (low-medium) help cost unstated; help could checkpoint in `commit()`; `SimClock` waits | Cost stated; never a checkpoint in `commit()` (wait or `WriteStalled`); waits in 10 ms slices re-reading the clock plus a `SimClock` notify hook |
 | spec | agent review 2 | 13b-2.9 (low) decoded index exceeds the metadata bound; push-down of young runs | Flat index blocks searched in place via an offset array; push-down requires `max_ts ≤ H` |
 | spec | agent review 2 | 13b-2.10 (medium) engine differential in item 5 lacks storage tasks; item 2a mixes independent work | Engine differential moved to item 6 (item 5 keeps the authority proptest with test hooks); 2a split into 2a (anatomy, early) and 2b (paging, after item 2) |
+| spec | agent review 3 | 13b-3.1 (high) entry-less LSM tables stall commits without an executor | Flushed like replay spills (in-memory install, no manifest write, `replay_from` unchanged); the next checkpoint names them with one `AddL0Runs`; no-executor and crash tests |
+| spec | agent review 3 | 13b-3.2 (medium) storage work could run between `end_replay` and the re-persist install | Tasks, `maintain_storage` and help start only after the re-persist; crash test in that window |
+| spec | agent review 3 | 13b-3.3 (medium) storage kind of tables created in a replayed tail; budget freezes during replay break the lease formula | `CreateTable` `kind_version` 2 records the storage kind (version 1 = reference); budget and age freezes disabled during replay; tests |
 
 ## Retro
 

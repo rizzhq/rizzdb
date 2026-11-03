@@ -1,6 +1,6 @@
 # 0014. LSM tree for the row-primary store
 
-- **Status:** Proposed
+- **Status:** Accepted (2026-11-03, with the Phase 13b spec, amendments below)
 - **Date:** 2026-11-02
 - **Phase / spec:** P1 (RFC 0001 section 8.2, question 1)
 - **Related:** ADR 0002, 0013, 0015, 0018; README open question 1
@@ -53,3 +53,31 @@ B+tree, writes as fast or faster).
   does not cover this. Phase 13 measures point reads, `RowId` ranges and key ranges against the
   P0 store; Phase 17 against a B+tree library baseline.
 - Compaction must respect the lock-hold invariant to avoid latency spikes.
+
+## Amendments (Phase 13b spec, 2026-11-03)
+
+Accepted with these clarifications ([Phase 13b spec](../specs/phase-13b-lsm-row-store.md)):
+
+1. **Two trees per table** (row and key) in one authority component, frozen, flushed and published
+   together, compacted independently; the key tree maps keys to `RowId`s (shared with Phase 15).
+2. **Memtable** = the Phase 11 delta log over an empty segment (row tree) and a key log with the
+   same single-writer discipline; one root per table published per commit; a root-publication
+   mutex (`install`) serializes the writer and the installers.
+3. **Entries** sorted by key ascending and `commit_ts` descending; runs with 4 KiB blocks carrying
+   CRCs, an index of last keys, one Bloom filter per run (in-house XXH64, 10 bits per key) and
+   properties; no compression in P1.
+4. **Leveled compaction** with L0 trigger 4 (stop 12), ratio 10, L1 32 MiB, 7 levels; an L0
+   compaction takes every L0 run; outputs split only between keys; trivial moves only for runs
+   without shadowed entries or tombstones; GC compactions for runs whose old versions no longer
+   move down.
+5. **Drop rule horizon** = the version horizon GC published, read once at flush or compaction
+   start; no maintenance pin.
+6. **Block cache** holds decoded data blocks; index, filter and properties are pinned per run.
+7. **Authority reads are fallible** (`StorageCorrupted`, `Io`); writes stall before the commit
+   section (`WriteStalled` after `stall_timeout`).
+8. **Retained bytes** from the superseded lengths the transaction knows, in a bucketed prefix log.
+9. **The flushing rule** of ADR 0017 is met by size- and age-based flushes (60 s).
+10. **The reference authority** stays an engine configuration and the oracle; new tables are LSM
+    tables; existing full-state tables stay on the reference authority (mixed databases).
+    **Conversion of existing tables is deferred** (later phase or P2; P1 joint-review item).
+11. **No I/O but the WAL in the commit section**, asserted by a checking `Vfs` in debug test builds.
