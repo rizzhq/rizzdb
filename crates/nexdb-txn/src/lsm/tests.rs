@@ -989,11 +989,13 @@ fn held_tickets_keep_newer_flush_installs_and_measure_from_replay_from() {
     assert!(f.lsm.begin_checkpoint(ts(3), 3).keeps_wal);
 }
 
-/// Work item 9, rule B through the authority: a tombstone-heavy flushed key-tree run over an
-/// L1 is not pushed down while the table has write traffic (an update in the active
-/// memtable), and is once the memtables are flushed and empty.
+/// Work item 9, rule B through the authority, per tree (code review of item 9, M1): a
+/// tombstone-heavy flushed key-tree run over an L1 is not pushed down while the key tree has
+/// write traffic (an insert in the active memtable, so a key-tree flush is coming), and is once
+/// that is flushed; an update-only memtable is row-tree traffic only and does not hold the key
+/// tree's push-down back (it gets no flush of its own).
 #[test]
-fn no_level_zero_push_down_while_the_table_has_traffic() {
+fn no_level_zero_push_down_while_the_tree_has_traffic() {
     let f = Fixture::new(roomy());
     let reference = RefAuthority::new(def(), ts(0), 0, f.locks.clone());
     f.checkpoint(0);
@@ -1004,25 +1006,37 @@ fn no_level_zero_push_down_while_the_table_has_traffic() {
         commit(&[&f.lsm, &reference], &reference, ts(t), &[m]);
         t
     };
-    for half in [0..5, 5..10] {
-        for k in half {
-            let s = reference.allocate_sequence();
-            f.lsm.allocate_sequence();
-            seqs.push(s);
-            commit_one(put(s, row(k, 1)));
+    let mut new_seq = |seqs: &mut Vec<u64>| {
+        let s = reference.allocate_sequence();
+        f.lsm.allocate_sequence();
+        seqs.push(s);
+        s
+    };
+    let tombstone_heavy_l0 = |seqs: &mut Vec<u64>,
+                              new_seq: &mut dyn FnMut(&mut Vec<u64>) -> u64,
+                              commit_one: &mut dyn FnMut(RowMutation) -> u64,
+                              base: i64| {
+        for half in [0..5, 5..10] {
+            for k in half {
+                let s = new_seq(seqs);
+                commit_one(put(s, row(base + k, 1)));
+            }
+            assert!(f.lsm.freeze());
+            assert!(f.lsm.flush_oldest(&f.manifest).unwrap());
+        }
+        assert!(f.lsm.compact(Tree::Keys, &f.manifest).unwrap(), "into L1");
+        assert!(f.lsm.status().key_runs[1] >= 1);
+        let n = seqs.len();
+        for &s in &seqs[n - 10..n - 6] {
+            commit_one(delete(s));
         }
         assert!(f.lsm.freeze());
         assert!(f.lsm.flush_oldest(&f.manifest).unwrap());
-    }
-    assert!(f.lsm.compact(Tree::Keys, &f.manifest).unwrap(), "into L1");
-    assert!(f.lsm.status().key_runs[1] >= 1);
-    for &s in &seqs[..4] {
-        commit_one(delete(s));
-    }
-    assert!(f.lsm.freeze());
-    assert!(f.lsm.flush_oldest(&f.manifest).unwrap());
-    // An update: row-tree traffic only (the key tree gets no entry).
-    let now = commit_one(put(seqs[5], row(5, 2)));
+    };
+    // Key-tree traffic: an insert in the active memtable.
+    tombstone_heavy_l0(&mut seqs, &mut new_seq, &mut commit_one, 0);
+    let s = new_seq(&mut seqs);
+    let now = commit_one(put(s, row(100, 1)));
     while f.lsm.prune(ts(now), 8).more {}
     assert_eq!(
         f.lsm.status().key_runs[0],
@@ -1031,17 +1045,37 @@ fn no_level_zero_push_down_while_the_table_has_traffic() {
     );
     assert!(
         !f.lsm.compact(Tree::Keys, &f.manifest).unwrap(),
-        "no push-down under traffic"
+        "no push-down under key-tree traffic"
     );
     assert_eq!(f.lsm.status().key_runs[0], 1);
     assert!(f.lsm.freeze());
     assert!(f.lsm.flush_oldest(&f.manifest).unwrap());
-    assert_eq!(f.lsm.status().key_runs[0], 1, "the update added no key run");
+    assert_eq!(
+        f.lsm.status().key_runs[0],
+        2,
+        "the insert flushed a key run"
+    );
     assert!(
         f.lsm.compact(Tree::Keys, &f.manifest).unwrap(),
-        "pushed down once quiet"
+        "pushed down once the key tree is quiet"
     );
     assert_eq!(f.lsm.status().key_runs[0], 0);
+    // Row-tree traffic only: an update in the active memtable.
+    tombstone_heavy_l0(&mut seqs, &mut new_seq, &mut commit_one, 200);
+    let now = commit_one(put(seqs[5], row(5, 2)));
+    while f.lsm.prune(ts(now), 8).more {}
+    assert_eq!(f.lsm.status().key_runs[0], 1);
+    // Other compactions of the key tree (its deeper levels) may come first.
+    for _ in 0..8 {
+        if f.lsm.status().key_runs[0] == 0 || !f.lsm.compact(Tree::Keys, &f.manifest).unwrap() {
+            break;
+        }
+    }
+    assert_eq!(
+        f.lsm.status().key_runs[0],
+        0,
+        "update-only traffic does not hold the key tree's push-down back"
+    );
     assert_reads_equal(&f.lsm, &reference, ts(now), seqs.len() as u64);
 }
 

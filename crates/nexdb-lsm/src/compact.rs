@@ -317,7 +317,8 @@ impl Picker {
     }
 
     /// The next compaction of `levels` at the version horizon `horizon`, if any. With
-    /// `traffic` (the table's memtables hold entries: writes arrived since its last flush),
+    /// `traffic` (this tree's part of the table's memtables holds entries: a flush into its
+    /// level 0 is coming),
     /// level 0 is not **pushed down** by GC picking (the push-down of a level-0 run is the
     /// compaction of every level-0 run) unless that is a trivial move (Phase 13b work item 9):
     /// the next score-picked level-0 compaction takes it down with the following flushes, so a
