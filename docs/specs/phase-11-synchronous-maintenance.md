@@ -1,6 +1,6 @@
 # Phase 11 — Synchronous maintenance on non-blocking structures
 
-- **Status:** Draft
+- **Status:** Draft (revision 2, after agent review 1; a focused second review follows)
 - **Plan section:** [P1 plan](../p1-plan.md), Phase 11; P1 exit criteria 3 and 4
 - **ADRs:** 0016 (synchronous maintenance and non-blocking reads; accepted with this spec,
   amendments below), which amends 0003, 0006, 0007, 0008; relies on 0017 and 0019 as amended
@@ -21,9 +21,14 @@ but `Commit` meets the ADR 0019 targets, including `Projection` and `Index`.
 
 1. **Fresh snapshots are covered (P1 exit criterion 3).** For a projection or index in state
    `Attached`, every snapshot taken at or after its attach (`begin`, `begin_read_only`,
-   `read_at`) that is not excluded is inside its coverage for as long as it stays `Attached`:
-   forced column and index queries at such a snapshot never return `NotCovered`, with no
-   `wait_for_coverage`. Proved deterministically (every step of the model differential suites
+   `read_at`) with `read_ts ≥ lower` that is not excluded is inside its coverage for as long as
+   it stays `Attached`: forced column and index queries at such a snapshot never return
+   `NotCovered`, with no `wait_for_coverage` (`read_at(ts)` with `ts` below the lower bound, for
+   example below a projection's `T0`, may return `NotCovered`, as in P0). **Narrowing of P1 exit
+   criterion 3** (ADR 0016 amendment 8, noted in `docs/p1-plan.md`): the guarantee holds while
+   the representation is `Attached`; after a disconnect, forced queries wait up to
+   `EngineConfig::reattach_wait` (default 100 ms) for the re-attach and then return
+   `NotCovered`. Proved deterministically (every step of the model differential suites
    runs forced column and index queries at a snapshot taken right after the commit, no wait),
    under concurrency (stress test with commits, GC, compactions, rewrites, run merges and
    checkpoints racing forced readers), by a loom model, and in the latency run (0 refusals
@@ -44,25 +49,35 @@ but `Commit` meets the ADR 0019 targets, including `Projection` and `Index`.
 5. **Failure semantics.** A panic injected in the middle of a projection or index apply (after
    part of the record was appended) leaves the commit durable and visible, the engine not
    poisoned, the authority and every other representation exact; the failed representation
-   is `Disconnected`, its queries return `NotCovered` (forced) or fall back (automatic), it is
-   rebuilt through the handover and then answers exactly. A panic in the authority apply
-   poisons the engine (`Poisoned` on every later commit and `poisoned() == true`).
+   is `Disconnected` with an empty root (its old generation is freed, `Weak` test), its forced
+   queries wait up to `reattach_wait` and then return `NotCovered` (automatic queries fall
+   back), it is rebuilt through the handover and then answers exactly. A panic in a build is
+   caught too; rebuild attempts back off and after `max_rebuilds` consecutive failures the
+   representation is `Failed` (terminal until `rebuild_*` or reopen). A panic in the authority
+   apply poisons the engine (`Poisoned` on every later commit and `poisoned() == true`).
 6. **Handover.** A new, recovered or rebuilt representation is built from a pinned snapshot,
    catches up from the commit stream outside the commit section and attaches under it with at
    most N = 1 024 records (`work_batch` in tests) applied there; commits concurrent with the
    build are neither lost nor applied twice; it is query-visible only once `Attached`.
 7. **Generation swaps.** Compactions and rewrites build generation `g+1` outside every lock,
-   catch up iteratively and copy at most N log entries under the commit section; a swap never
-   uncovers a live snapshot (the new lower bound is at most `max(old lower, version
-   horizon)`); a swap that does not converge within the round limit is abandoned and counted;
-   an old generation is freed when its last reader drops it (tested with `Weak`).
+   catch up until within N entries, copy at most N entries under the commit section and
+   register `g+1` as a **follower** that every commit appends to beside `g`; the swap itself
+   is then an O(1) install. A swap never uncovers a live snapshot (the new lower bound is
+   `max(T', old lower)` for a compaction and `max(old lower, H)` for a rewrite, with `T'` and
+   `H` at or below the version horizon at that time). Under saturation (W = 16 unpaced
+   writers) a requested compaction and a forced rewrite both install. An old generation is
+   freed when its last reader drops it (tested with `Weak`).
 8. **Lock-hold invariant (P1 exit criterion 4).** The exempt-work API and its five table rows
    are removed. `tests/work_bound.rs` asserts `max_work ≤ 1 024` for every class but `Commit`
-   and, new, that every commit-section install (handover tail, swap tail, tail seal, run-merge
-   install, prune install) handled at most N items.
+   and, new, that every commit-section install (handover tail, follower catch-up tail, tail
+   seal, run-merge install, prune install in codes and in containers copied) handled at most
+   N items, including for a hot row with 50 000 distinct indexed values.
 9. **Latency run.** `nexdb-experiment latency` (L1, `SimVfs`, 60 s): p99.9 hold ≤ 1 ms for every
    class but `Commit`, **including `Projection` and `Index`**; single-row `commit()` p99 ≤ 5 ms;
-   0 `NotCovered` refusals on the forced paths after attach. A missed target is attributed with
+   0 `NotCovered` refusals on the forced paths after attach. A second run (`--maintenance
+   heavy`) forces a rewrite and a compaction every second and an index prune pass every
+   100 ms, so commit p99 is measured while follower tails and prune installs run; the same
+   targets apply. A missed target is attributed with
    the run's own evidence (Phase 10 retro) and fixed in this phase; P1 exit criterion 4 allowed
    one revision, already used, so these targets are not revised.
 10. The loom models of the test plan pass, each with its must-fail check done once by hand.
@@ -124,9 +139,10 @@ loom models for every publication protocol.
 | Representation | Mode | Applied by | Readers load | Lock class of reader holds |
 | --- | --- | --- | --- | --- |
 | Projection delta (append, seal) | synchronous | commit section | `ProjectionRoot` | `Projection` (root cell, one clone) |
-| Projection generation swap, run merge | background build, install under the commit section (≤ N) | projection task or GC | — | — |
+| Projection generation swap | background build; follower registration (≤ N entries) and O(1) install under the commit section | projection task or GC | — | — |
+| Projection run merge | background merge, O(runs) install under the commit section | projection task | — | — |
 | Index bitmaps, D, dirty order | synchronous | commit section | `IndexRoot` | `Index` (root cell, one clone) |
-| Index per-row prune | keep-sets outside (authority hold ≤ N), install under the commit section (≤ N) | GC or index task | — | — |
+| Index per-row prune | keep-sets outside (authority hold ≤ N), install under the commit section (≤ N codes, ≤ `PRUNE_INSTALL_CONTAINERS` containers) | GC or index task | — | — |
 | Builds (handover) | asynchronous, attach under the commit section (≤ N records) | representation task | — | — |
 
 **Single-writer rule.** The published state of an attached synchronous representation (its
@@ -147,7 +163,8 @@ unchanged. `Txn::publish` (pipeline phase 4) becomes:
    next `commit_section()` returns `Poisoned` (ADR 0016: only an authority failure poisons);
 3. **synchronous apply**: `section.sync.apply(&record, ..)` — for each attached writer whose
    table the record touches, `catch_unwind(AssertUnwindSafe(|| writer.apply(..)))`; the writer
-   appends privately and publishes its new root as its last action; an unwind disconnects that
+   appends privately (to its generation and to its follower generation, if a swap registered
+   one) and publishes its new root as its last action; an unwind disconnects that
    representation (below). Then, for **every** attached writer, `applied.store(commit_ts,
    Release)` (unrelated commits and DDL advance coverage without a new root);
 4. push to the commit-stream subscriptions (handover catch-ups, shadow validator);
@@ -156,6 +173,29 @@ unchanged. `Txn::publish` (pipeline phase 4) becomes:
 After the guard is released, `CommitGuard::drop` drops the roots and writers retired during the
 section (`SyncReps::retired`, taken out before the mutex guard is dropped), so freeing an old
 generation or path-copied nodes never happens under the commit mutex.
+
+`SyncReps` holds writers as trait objects, so the framework (item 5a) never names the
+projection or index types and items 6 and 7 do not edit it:
+
+```rust
+// nexdb_txn::synchronous
+pub(crate) trait SyncWriter: Send {
+    fn rep(&self) -> RepId;
+    /// Whether `record` touches this representation's table (catalog records: never).
+    fn touches(&self, record: &Record) -> bool;
+    /// Applies privately, then publishes the new root; may unwind (caught by the caller).
+    fn apply(&mut self, record: &Record, locks: &LockStats, retired: &mut Retired);
+    /// Advances coverage (`applied.store`, Release) after every commit.
+    fn advance(&self, ts: Timestamp);
+    /// Disconnect: publish an empty root, `epoch += 1`, lifecycle `Disconnected`.
+    fn disconnect(&self, locks: &LockStats, retired: &mut Retired);
+    /// For installs: downcast to the concrete writer of item 6 or 7.
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any;
+}
+pub(crate) struct SyncReps { writers: BTreeMap<RepId, Box<dyn SyncWriter>>, retired: Retired }
+/// Old roots and writers, dropped after the commit mutex is released.
+pub(crate) struct Retired(Vec<Box<dyn std::any::Any + Send>>);
+```
 
 DDL (`apply_ddl_and_publish`) runs step 3 as "advance `applied_through` only". A
 `create_projection`/`create_index` publishes the new representation's shared handle in state
@@ -182,9 +222,10 @@ impl<T> RootCell<T> {
 }
 
 /// Lifecycle of a synchronous representation (replaces Phase 4's `Registered → CatchingUp →
-/// Ready` and ADR 0008's `CATCHING_UP → READY`).
+/// Ready` and ADR 0008's `CATCHING_UP → READY`). `Failed` is terminal until an explicit
+/// rebuild request or a reopen.
 #[repr(u8)]
-pub enum Lifecycle { Registered, Building, CatchingUp, Attached, Disconnected }
+pub enum Lifecycle { Registered, Building, CatchingUp, Attached, Disconnected, Failed }
 
 /// What readers, tasks and the writer share for one representation.
 pub(crate) struct RepShared<T> {
@@ -211,6 +252,13 @@ impl<T: HasLower> RepShared<T> {
   sees `applied = a` gets a root containing every commit `≤ a`, and a reader at `read_ts ≤
   visible_ts` of an attached representation sees `applied ≥ read_ts` (criterion 1; loom model
   `loom_fresh_snapshot_is_covered`).
+- **Attach and re-attach order:** root (`swap`) → `lifecycle = Attached` (Release) →
+  `applied.store` (Release). A rebuilt representation reuses its `applied` atomic, whose old
+  value `a_old` is at most the new root's attach point; a reader that loads the new `applied`
+  therefore also loads the new root and sees `Attached`, and a reader that loads `a_old`
+  answers from whichever root it loads, both containing every commit `≤ a_old` (loom
+  `loom_reattach_never_mixes_roots`). Disconnect order: empty root → `epoch += 1` →
+  `lifecycle = Disconnected`; `applied` is left alone.
 - A root may contain commits above the `applied` the reader loaded; reads filter by `ts`
   (delta) or are covered by D (index: those rows are dirty in that root), so this is safe.
 - Readers keep a root only for one `Txn` call; no `Txn` caches roots across calls, so an old
@@ -229,12 +277,24 @@ impl<T: HasLower> RepShared<T> {
   published length and publishes a new root at the end; the index writer path-copies into its
   own `IndexRoot` and publishes it at the end. An unwind before the publish leaves nothing
   visible.
-- **Disconnect** (`SyncReps::disconnect(rep)`, in the section): remove the writer (retired),
-  `epoch += 1`, `lifecycle = Disconnected` (Release), `SyncStats::disconnects += 1`. Its
-  `applied` stays at the last commit it published, so coverage never includes the failed
-  commit even before the lifecycle store is seen. Queries return `NotCovered { coverage:
-  None }` for any lifecycle but `Attached`; the automatic planner falls back to the authority.
-- The representation's task sees `Disconnected`, sets `Registered` and runs the handover.
+- **Disconnect** (`SyncWriter::disconnect`, in the section): swap in an **empty root** (no
+  segment, no delta, no bitmaps; the old generation is retired, so its memory is freed once the
+  last reader drops it), remove the writer (retired), `epoch += 1`, `lifecycle = Disconnected`
+  (Release), `SyncStats::disconnects += 1`. Its `applied` stays at the last commit it
+  published, so coverage never includes the failed commit even before the lifecycle store is
+  seen.
+- **Queries during a rebuild:** for any lifecycle but `Attached`, a forced query waits (clock
+  seam, `wait_until_covered`) up to `EngineConfig::reattach_wait` (default 100 ms) while the
+  lifecycle is `Disconnected`, `Registered`, `Building` or `CatchingUp`, then returns
+  `NotCovered { coverage: None }`; `Failed` returns at once. The automatic planner falls back
+  to the authority without waiting.
+- **Rebuild with backoff:** the representation's task sees `Disconnected`, sets `Registered`
+  and runs the handover. The build and catch-up run under `catch_unwind` as well; a panic there
+  counts as a failed attempt. Consecutive failed attempts (disconnect, build panic) wait
+  `rebuild_backoff × 2^(k−1)` (default 10 ms, clock seam) before the next attempt; after
+  `max_rebuilds` (default 5) the lifecycle becomes `Failed` (counter
+  `SyncStats::failed`), which `rebuild_index`/`rebuild_projection` or a reopen clears. A
+  successful attach resets the count.
 - **Test hook:** `EngineConfig::inject_rep_panic: Option<(RepId, Timestamp)>` (`#[doc(hidden)]`)
   panics inside that representation's apply of that commit after half of its mutations were
   appended (or, for an index, after the first path copy).
@@ -260,7 +320,8 @@ requested), under its maintenance mutex:
    release the section and go to 4 (counted in `SyncStats::attach_retries`). Otherwise apply
    the queued records (≤ N; `SyncStats::max_attach_records`), assert `writer.applied ==
    visible_ts`, remove `sub` from `section.subscriptions` and cancel it, publish the root,
-   `applied.store`, `lifecycle = Attached`, insert the writer into `section.sync`.
+   `lifecycle = Attached`, `applied.store` (this order, above), insert the writer into
+   `section.sync`.
 
 From then on every commit applies synchronously. `request_rebuild` (index) and a reset run
 in the commit section: retire the writer, `epoch += 1`, `lifecycle = Registered`. `Engine::open`
@@ -286,6 +347,7 @@ pub struct Chunk {
     row: Box<[AtomicU64]>,            // RowId.sequence (partition ZERO)
     ts: Box<[AtomicU64]>,             // commit_ts
     put: Box<[AtomicU64]>,            // bit per entry: 1 = row image, 0 = tombstone
+    shadows: Box<[AtomicU64]>,        // bit per entry: the row had an older entry in this generation
     columns: Box<[ChunkColumn]>,      // one per projected column
 }
 /// Typed values as u64: Int64 (`as u64`), Float64 (`to_bits`), Bool (0/1), Text (dictionary
@@ -306,8 +368,9 @@ pub struct DeltaRoot {
     sealed: usize,
     text: Arena<Arc<str>>, text_len: usize,    // overflow dictionary
     json: Arena<Json>, json_len: usize,
-    pub shadowing: u64,                        // entries that shadow an older entry of their row
-    pub oldest_shadowing: Option<Timestamp>,
+    /// Per full chunk, the cumulative number of entries that shadow an older entry of their
+    /// row (bit `shadows` in `Chunk`); see `reclaimable_at`.
+    shadow_prefix: Arc<[u64]>,
 }
 /// Sorted by (row, ts): (row, ts, entry index).
 pub struct SortedRun { entries: Box<[(u64, u64, u32)]> }
@@ -326,8 +389,8 @@ impl DeltaWriter {
     pub fn root(&self) -> DeltaRoot;            // O(1): Arc clones and lengths
     pub fn len(&self) -> usize;
     pub fn generation(&self) -> u64;
-    /// Replaces the prefix `merged.inputs` of the runs if it is still a prefix (`Arc::ptr_eq`)
-    /// and the generation matches; O(runs). Returns whether it installed.
+    /// Replaces the contiguous slice `merged.inputs` of the runs if it is still present
+    /// (`Arc::ptr_eq`) and the generation matches; O(runs). Returns whether it installed.
     pub fn install_merged_run(&mut self, merged: MergedRun) -> bool;
 }
 
@@ -341,8 +404,12 @@ impl DeltaRoot {
     pub fn fetch(&self, ts: Timestamp, ids: &[RowId], columns: &[usize]) -> Option<Batch>;
     /// Entries with `ts ≤ t` (binary search: the log is in ts order).
     pub fn entries_at_or_below(&self, t: Timestamp) -> usize;
-    /// Merges every run into one if there are more than `fan_in` (outside every lock).
-    pub fn merge_runs(&self, fan_in: usize) -> Option<MergedRun>;
+    /// Entries a rewrite at `h` would drop: entries whose shadowing successor has `ts ≤ h`,
+    /// i.e. the `shadows` entries with `ts ≤ h` (each drops exactly its predecessor).
+    /// O(log len + CHUNK_ENTRIES / 64): binary search, chunk prefix, popcount.
+    pub fn reclaimable_at(&self, h: Timestamp) -> usize;
+    /// The next merge of the tiered policy, if any (outside every lock).
+    pub fn merge_runs(&self, policy: RunMergePolicy) -> Option<MergedRun>;
     pub fn version_count(&self) -> usize;       // = len
 }
 ```
@@ -359,9 +426,14 @@ impl DeltaRoot {
   middle of a large commit). The segment merge part of `merge_scan` is shared with the oracle
   (refactored into `merge_segment(changed, ..)`), the delta part is new. Text output keeps
   segment codes and resolves overflow codes through the arena into `Dict::code_of`.
-- **Runs.** At most `ceil(len / N)` runs; the projection task merges them when there are more
-  than `run_merge_fan_in` (default 8) and installs the merged run under the commit section
-  (O(runs)). A fetch costs one binary search per run plus one pass over the tail.
+- **Runs, tiered merges.** A sealed run has tier 0 (N entries); a run of tier `t` holds about
+  `F^t × N` entries (`RunMergePolicy { fan_in: F }`, default 4). Runs are kept in log order;
+  whenever `F` adjacent runs have the same tier, the projection task merges them into one run
+  of the next tier (outside every lock, O(entries merged)) and installs it under the commit
+  section by replacing that contiguous slice (`Arc::ptr_eq` check, O(runs)). Each entry is
+  merged O(log_F(len / N)) times, and the run count stays ≤ `(F − 1) × (tiers + 1)` plus the
+  merges in flight (about 12 at 125 000 entries), instead of "merge everything when more than
+  8". A fetch costs one binary search per run plus one pass over the tail.
 - **Memory:** `AtomicU64` columns cost what `Vec<i64>` did; validity and tombstones are bits;
   overflow strings are stored once per generation. Reported by `nexdb-memory` (item 8).
 
@@ -377,7 +449,11 @@ pub(crate) struct ProjectionShared {
     pub cancel_build: AtomicBool,
 }
 pub(crate) type Projections = RwLock<BTreeMap<ProjectionId, Arc<ProjectionShared>>>; // leaf, untimed
-pub(crate) struct ProjectionWriter { shared: Arc<ProjectionShared>, delta: DeltaWriter, lower: Timestamp }
+pub(crate) struct ProjectionWriter {
+    shared: Arc<ProjectionShared>, delta: DeltaWriter, lower: Timestamp,
+    /// Generation `g+1` of a swap between follower registration and install (below).
+    follower: Option<(DeltaWriter, Timestamp /* its lower */, u64 /* epoch */)>,
+}
 ```
 
 - **Apply** (commit section): for each mutation of the projection's table, `delta.append(row,
@@ -393,8 +469,12 @@ Both kinds use one protocol; only the new generation's contents differ.
 
 | Kind | Trigger | New segment | New delta | New `lower` |
 | --- | --- | --- | --- | --- |
-| **Compact** at `T'` | `Engine::compact(p)`, or forced: `len > max(16 N, segment.len() / 8)` and `entries_at_or_below(H) ≥ len / 2` | built from the authority at `T'` | entries with `ts > T'`, re-encoded against the new dictionary | `T'` |
-| **Rewrite** at `H` | GC, if `shadowing ≥ max(N, len / 2)` and `oldest_shadowing ≤ H` | the same `Arc<Segment>` | per row: newest entry `≤ H` (tombstones kept, ADR 0007) and every entry `> H`; new overflow arena | `max(lower, H)` |
+| **Compact** at `T'` | `Engine::compact(p)`, or forced: `len > max(16 N, segment.len() / 8)` and `entries_at_or_below(H) ≥ len / 2` | built from the authority at `T'` | entries with `ts > T'`, re-encoded against the new dictionary | `max(T', old lower)` |
+| **Rewrite** at `H` | GC, if `reclaimable_at(H) ≥ max(N, len / 2)` | the same `Arc<Segment>` | per row: newest entry `≤ H` (tombstones kept, ADR 0007) and every entry `> H`; new overflow arena | `max(old lower, H)` |
+
+The rewrite trigger counts exactly what the rewrite would drop, so a horizon that creeps
+forward re-triggers only once half the log is reclaimable again (each rewrite at least halves
+the log), not on every GC pass.
 
 `H` is the version horizon; `T' = max(H, t0)` of the current generation, pinned atomically by a
 new registry call (a compaction cannot start below its own delta's `T0`, whose versions in
@@ -417,10 +497,11 @@ impl GenerationBuild {
         tail_bound: usize) -> Self;
     /// Copies `from[copied..from.len]`; returns the number copied.
     pub fn catch_up(&mut self, from: &DeltaRoot) -> Result<usize, Stale>;
-    /// Entries the final copy would take from the live writer.
+    /// Entries the follower registration would copy from the live writer.
     pub fn remaining(&self, from: &DeltaWriter) -> Result<usize, Stale>;
-    /// Under the commit section: copies the rest from the live writer; the new writer.
-    pub fn finish(self, from: &DeltaWriter) -> Result<DeltaWriter, Stale>;
+    /// Under the commit section: copies the rest from the live writer and returns the
+    /// follower, which from now on receives every append the live writer receives.
+    pub fn into_follower(self, from: &DeltaWriter) -> Result<DeltaWriter, Stale>;
 }
 ```
 
@@ -429,22 +510,37 @@ which GC takes with `try_lock` and skips when busy):
 
 1. Compact: `pin = pin_at_or_above_horizon(root.delta.segment.t0())`, `T' = pin.ts()`; build
    the segment from the authority at `T'` in chunks, checking `cancel_build` between chunks
-   (cancelled → drop, counted in `RetentionStats::cancelled_compactions`); drop the pin.
+   (cancelled → drop, see GC); drop the pin.
 2. `root0 = rep.root.load()`; `build = GenerationBuild::start(&root0.delta, T', kind, g + 1)`.
-3. Up to `swap_rounds` (default 8) times: `n = build.catch_up(&rep.root.load().delta)?`; stop
-   when `n ≤ N`.
-4. **Install** (commit section): `lifecycle == Attached`, `epoch` unchanged and
-   `writer.delta.generation() == g`, else `Stale`. If `build.remaining(&writer.delta) > N`,
-   release and go to 3 (the same round budget). Else `writer.delta = build.finish(..)?`,
-   `writer.lower = new lower`, publish the root; the old root and old writer are retired.
-   `SyncStats::max_swap_tail` records the entries copied here.
-5. Out of rounds → abandon (dropped, `SyncStats::swaps_abandoned`); a forced compaction is
-   retried at a later task step.
+3. Catch up outside the section: `n = build.catch_up(&rep.root.load().delta)?` until the last
+   round copied ≤ N entries. Copying is faster than appending, so each round shrinks the gap;
+   rounds are counted (`SyncStats::swap_rounds`, maximum reported) and the task yields between
+   them, but there is no abandon limit.
+4. **Register the follower** (commit section): `lifecycle == Attached`, `epoch` unchanged and
+   `writer.delta.generation() == g`, else `Stale`. If `build.remaining(&writer.delta) > N`
+   (commits arrived while the task waited for the mutex), release and go to 3. Else
+   `writer.follower = Some(build.into_follower(&writer.delta)?)` (≤ N entries copied;
+   `SyncStats::max_follower_tail`). From this commit on, `ProjectionWriter::apply` appends every
+   version to the live delta **and** to the follower (published root unchanged: readers still
+   use `g`). Because registration needs only one moment with ≤ N new entries since the last
+   round, a swap cannot starve behind an unfair commit mutex: the backlog it must copy under
+   the section is bounded by the commits that arrive during one mutex wait, and a retry
+   restarts only step 3's last round.
+5. **Install** (next commit section the task takes, O(1)): if the follower is still registered
+   and the epoch unchanged, `writer.delta = writer.follower.take()`, `writer.lower = new
+   lower`, publish the root; the old root and old delta are retired. A disconnect drops the
+   follower with the writer.
+
+A follower doubles the per-commit append cost of that projection between steps 4 and 5 (one
+task step). `SyncStats` counts swaps, rounds, registrations retried and installs. The
+saturation test runs W = 16 unpaced writers and asserts that a requested compaction and a
+forced rewrite both install within 10 s.
 
 **Why a swap never uncovers a live snapshot:** every live pin is `≥` the version horizon at
-any later time; the new lower bound is `T' = max(H, t0) ≤ max(H, old lower)` (compact) or
-`max(old lower, H)` (rewrite). Readers that loaded the old root keep reading the old
-generation through their `Arc` (excluded pins are handled by the read guard).
+any later time; the new lower bound is `max(T', old lower)` with `T' = max(H, t0)` (compact)
+or `max(old lower, H)` (rewrite), and `H` was the version horizon when the swap began.
+Readers that loaded the old root keep reading the old generation through their `Arc`
+(excluded pins are handled by the read guard).
 
 **Reclamation:** the old `ProjectionRoot`, `DeltaWriter` and segment are dropped by whoever
 holds the last `Arc`: after the install, outside the commit mutex (retired list), or by the
@@ -495,10 +591,15 @@ pub(crate) struct IndexWriter {
     codes: ValueCodes,                           // Value ↔ u32 (u32::MAX = none)
     latest: LatestValues,                        // seq → code of its latest value; pages of 4 096
     dirty_since: BTreeMap<u64, Timestamp>,
-    /// Per dirty row, the codes it may have bits for: its value when it became dirty plus
-    /// every value put since (bits of a clean row are exactly its latest value).
-    dirty_values: BTreeMap<u64, Vec<u32>>,
+    /// Per dirty row, the codes it may have bits for, as a sorted set (deduplicated): its
+    /// value when it became dirty plus every value put since (bits of a clean row are
+    /// exactly its latest value). Size ≤ the row's distinct values while dirty.
+    dirty_values: BTreeMap<u64, BTreeSet<u32>>,
 }
+/// Value ↔ u32 code, per index. Codes are never freed: an index can intern at most
+/// u32::MAX − 1 distinct values over its lifetime (a rebuild starts afresh); exceeding it is
+/// an assertion, i.e. a disconnect (failure semantics).
+pub(crate) struct ValueCodes { values: Vec<Value>, codes: HashMap<Value, u32> }
 ```
 
 - **Apply** of a mutation of row `r` at `ts` (commit section): `old = latest[r]`; if `r ∉ D`:
@@ -513,42 +614,67 @@ pub(crate) struct IndexWriter {
   bitmaps and D come from the same commit by construction (one load). Facet count per value:
   `len − and_len(D)` plus rechecks of `iter_and(D)` against the authority, then the overlay
   (unchanged rule).
-- **Per-row prune at `H`** (RFC 8.4 rule; GC, or the index task when `|D| > max(4 096,
-  bitmap rows / 8)` at the last horizon GC published, `EngineInner::version_horizon:
-  AtomicU64`):
+- **Per-row prune at `H`** (RFC 8.4 rule). Runs from GC, or from the index task when `|D| >
+  max(4 096, bitmap rows / 8)`. The task loads `EngineInner::version_horizon: AtomicU64` fresh
+  at the start of every pass (never a value cached from an earlier pass): GC stores there the
+  horizon it last pruned the authority at, after that prune, so the task's `H` is the
+  authority's current prune point (the review's `max(H, authority prune point)` clamp holds
+  by construction): keep-sets are never computed below the authority's prune point (where
+  chains were already shortened) nor above a horizon GC published. Both callers hold the index's maintenance mutex (GC by `try_lock`,
+  skipping a busy index). One pass:
   1. batch: `root = rep.root.load()`; up to N `(ts, seq)` from `root.dirty_by_ts` with `ts ≤ H`
-     after the cursor (no lock);
+     after the cursor `(ts, seq, code)` (no lock);
   2. keep-sets: `Authority::retained_values(H, column, rows, N)` → `(C, prefix, keeps)`
      (authority hold ≤ N versions; unchanged from Phase 10);
-  3. **install** (commit section): stop if `epoch` changed; `lower = max(lower, H)`; for each
-     prefix row with `dirty_since[r] ≤ C` (rows changed after `C` are skipped: their keep-sets
-     are stale), in order, while the codes handled stay ≤ N (the first row always): remove `r`
-     from `bitmaps[v]` for every `v ∈ dirty_values[r]` not in its keep-set (all of them if the
-     authority no longer holds `r`; none if its chain was not walked), keep the rest in
-     `dirty_values[r]`; if `r` is settled or reclaimed and `dirty_since[r] ≤ H`, remove it
-     from `D`, `dirty_by_ts`, `dirty_since`, `dirty_values`. Publish the root. The cursor
-     continues after the last row handled.
+  3. **install** (commit section): stop if `epoch` changed; `lower = max(lower, H)`; walk the
+     prefix rows with `dirty_since[r] ≤ C` (rows changed after `C` are skipped: their
+     keep-sets are stale) and, inside a row, its `dirty_values[r]` codes in order from the
+     in-row cursor, while **codes handled ≤ N and containers copied ≤
+     `PRUNE_INSTALL_CONTAINERS` (64, about 512 KiB)** (at least one code always): remove `r`
+     from `bitmaps[v]` for every handled code not in its keep-set (all codes if the authority
+     no longer holds `r`; none if its chain was not walked) and drop that code from
+     `dirty_values[r]`. When the bound stops inside a row, the cursor records `(ts, seq,
+     last code)` and the next install resumes there with a fresh keep-set (the row is
+     reselected in step 1). A row leaves `D` (and `dirty_by_ts`, `dirty_since`,
+     `dirty_values`) only after **all** its codes were handled in this pass, it is settled or
+     reclaimed, and `dirty_since[r] ≤ H`. Publish the root.
+  4. GC releases the commit mutex and yields (`std::thread::yield_now`) between installs.
   The O(distinct values) batch intersection of Phase 10 is gone: the install touches only the
-  bits it removes.
+  bits it removes, and a hot row with 50 000 distinct values is pruned across ≥ 49 installs of
+  ≤ 1 024 codes each (work-bound test). `SyncStats` records codes and containers (and bytes)
+  copied per install, maximum and histogram; the latency run reports the commit-mutex wait
+  attributable to GC installs (waits that overlap a GC-held section).
 - Indexes keep no generations: a prune publishes a new root like a commit.
 
 ### GC (Phase 11)
 
 `gc()` keeps steps 1–4 of Phase 10 (horizons, budget loop, conflict horizon, authority prune);
-it now also stores the version horizon in `EngineInner::version_horizon` (`fetch_max`), then:
+after the authority prune it stores the version horizon in `EngineInner::version_horizon`
+(`fetch_max`, Release), then:
 
-- **indexes:** the per-row prune passes above (GC mutex → commit mutex is a new edge; GC's
-  installs never touch the recent-change table, ADR 0017 amendment 6 stays true);
+- **indexes:** the per-row prune passes above (GC mutex → index maintenance mutex
+  (`try_lock`) → commit mutex is a new edge; GC's installs never touch the recent-change
+  table, ADR 0017 amendment 6 stays true);
 - **projections:** a rewrite per attached projection whose rule holds (maintenance mutex by
   `try_lock`);
-- **cancellation:** `cancel_compactions` sets `cancel_build` on projections whose compaction pin
-  is older than the read-only guarantee or holds the horizon over budget (the pin exists only
-  while a compaction build runs; `Pending` and its pin between steps are gone).
+- **cancellation (asynchronous):** in the budget loop, `cancel_compactions` sets `cancel_build`
+  on projections whose compaction pin is older than the read-only guarantee or holds the
+  horizon over budget. It returns, and `RetentionStats::cancelled_compactions` counts, only
+  `false → true` transitions (`swap`), so a build that has not yet seen its flag is not
+  counted twice. GC does **not** wait under the GC mutex for the build to drop its pin: the
+  loop treats a newly set flag as "nothing more to do this pass" and ends; the build checks
+  the flag between chunks and drops its pin, and the horizon advances on the **next** GC pass.
+  This deviates from Phase 10, where cancelling a `Pending` compaction dropped its pin
+  synchronously inside the loop (`Pending` and its pin between task steps are gone: the pin
+  exists only while a compaction build runs). Test: over budget with a compaction build parked
+  at a chunk boundary, pass 1 sets the flag (count 1, horizon unchanged), the build resumes and
+  cancels, pass 2 advances the horizon (count still 1).
 
 ### Lock order (complete, Phase 11)
 
 checkpoint mutex → commit mutex → store lock → authority lock; commit mutex → root cell
-(leaf); GC mutex → representation maintenance mutex (`try_lock`) → commit mutex; GC mutex →
+(leaf); GC mutex → representation maintenance mutex (`try_lock`, projections and indexes) →
+commit mutex; GC mutex →
 registry, authority (one at a time, released before the commit mutex); representation
 maintenance mutex → commit mutex (handover, swaps, run-merge installs). Leaves: registry lock,
 subscription queues, root cells, projection and index map locks. Readers take only leaves.
@@ -560,13 +686,14 @@ subscription queues, root cells, projection and index map locks. Readers take on
   and their call sites are deleted (the five rows: compaction finish, slot compaction, scan
   merge and fetch under one hold, copy-on-write clones, prune intersection).
 - `Projection` and `Index` lock classes now time root-cell holds only (O(1), no work). The
-  `Phase 10` "known gap" (a large record pumped in one hold counted as 1) is gone: catch-up
+  Phase 10 "known gap" (a large record pumped in one hold counted as 1) is gone: catch-up
   applies to private state, and the attach copies ≤ N records under the section.
 - **Commit-section installs** are outside the invariant (ADR 0019: the commit section,
   including tails of at most N it copies) but bounded deterministically, recorded in
-  `SyncStats` and asserted by the work-bound test: `max_attach_records`, `max_swap_tail`
-  (entries), `max_seal` (entries sorted), `max_run_install` (runs replaced), `max_prune_install`
-  (codes handled), each ≤ N (`work_batch`).
+  `SyncStats` and asserted by the work-bound test: `max_attach_records`, `max_follower_tail`
+  (entries; the swap install itself is O(1)), `max_seal` (entries sorted), `max_run_install`
+  (runs replaced), `max_prune_install` (codes handled), each ≤ N (`work_batch`), and
+  `max_prune_containers` ≤ `PRUNE_INSTALL_CONTAINERS`.
 - Item units unchanged otherwise (ADR 0019 amendment 1).
 
 ### Dependencies
@@ -597,21 +724,32 @@ approval commit):
 
 1. **Single writer under the commit mutex:** the writer state of synchronous representations
    lives in the commit section; background work installs through commit-section steps of at
-   most N items (handover tail, swap tail, tail seal, run-merge install, prune install).
+   most N items (handover tail, follower catch-up tail, tail seal, run-merge install, prune
+   install).
 2. **Tail sealing by the writer:** the tail is sorted into a run by the writer when it reaches
-   N entries (deterministic bound for readers, no coordination); run merges run in the
+   N entries (deterministic bound for readers, no coordination); tiered run merges run in the
    background and install in O(runs).
-3. **Swaps at the version horizon:** compactions pin `max(version horizon, T0)` and rewrites
-   (the delta prune) use the horizon, so no swap uncovers a live snapshot; derived projections
-   keep one generation in the root.
+3. **Swaps at the version horizon, through a follower:** compactions pin `max(version
+   horizon, T0)` and rewrites (the delta prune) use the horizon, so no swap uncovers a live
+   snapshot; the new generation becomes a synchronous follower (the handover's attach
+   mechanism) and the swap installs in O(1), so swaps cannot starve under sustained writes;
+   derived projections keep one generation in the root.
 4. **`applied_through` is an atomic beside the root**, stored after the root it covers;
    unrelated commits advance it without a new root.
 5. **Index old values from a writer-side latest-value table** (4 B per row) and per-dirty-row
    value lists, so the per-row prune touches only the bits it removes.
 6. **Root cell** = `Mutex<Arc<T>>` held for a clone or swap; retired roots are dropped outside
    the commit mutex.
-7. **Lifecycle** `Registered → Building → CatchingUp → Attached`, `Disconnected → Registered`;
-   only `Attached` answers queries.
+7. **Lifecycle** `Registered → Building → CatchingUp → Attached`, `Disconnected → Registered`,
+   `Failed` after `max_rebuilds` consecutive failed attempts (with backoff); only `Attached`
+   answers queries; attach stores the lifecycle before `applied`; a disconnect publishes an
+   empty root.
+8. **Fresh-snapshot coverage is guaranteed while `Attached`** (narrowing P1 exit criterion
+   3): during a rebuild after a disconnect, forced queries wait up to `reattach_wait` for the
+   re-attach and then return `NotCovered`; snapshots below the lower bound are not covered
+   (P0 rule).
+9. **Compaction cancellation is asynchronous:** GC sets a flag and the horizon advances on its
+   next pass (deviation from Phase 10's synchronous cancellation of `Pending`).
 
 ADR 0019's Phase 10 amendment 3 (exempt work) is closed: every row is removed and the
 `Projection` and `Index` targets apply (noted in its amendments at phase close, item 8).
@@ -621,22 +759,29 @@ ADR 0019's Phase 10 amendment 3 (exempt work) is closed: every row is removed an
 | Test | Kind | Proves |
 | --- | --- | --- |
 | `PMap` vs `BTreeMap` (insert, remove, update, range; random sizes 0–5 000, fanout edge cases); after `clone` + one mutation, nodes copied ≤ depth × fanout and the clone unchanged | proptest | 4 |
-| `PBitmap` vs `RoaringTreemap` (random u64 sets around chunk boundaries); one insert into a shared bitmap clones exactly one container | proptest | 4 |
-| `DeltaRoot` vs `oracle::DeltaStore`: random histories (puts, tombstones, Text with and without overflow, Json, NULLs), `chunk_entries` and `tail_bound` ∈ 1..=8, run merges at random points; `merge_scan` (with filters and overlays) and `fetch` equal at every `T` in coverage | proptest | 3 |
-| Generation build: `start` + `catch_up` + `finish` at random split points vs the oracle's `after(T')` (compact) and `prune(H)` (rewrite); `Stale` on a changed generation; `entries_at_or_below` | proptest | 3, 7 |
+| `PMap` structural invariants checked after **every** operation in the proptests (`check_invariants`, test-only): keys strictly sorted within and across nodes, separator keys correct, every non-root node between 8 and 16 entries, uniform leaf depth, cached `len` equal to the count | proptest | 4 |
+| `PBitmap` vs `RoaringTreemap` (random u64 sets around chunk boundaries, including removing the last value of a chunk: the chunk leaves the map, `len` stays exact); one insert into a shared bitmap clones exactly one container | proptest | 4 |
+| `DeltaRoot` vs `oracle::DeltaStore`: random histories (puts, tombstones, Text with and without overflow, Json, NULLs), `chunk_entries` and `tail_bound` ∈ 1..=8, tiered run merges at random points; `merge_scan` (with filters and overlays) and `fetch` equal at every `T` in coverage; run count within the tiered bound | proptest | 3 |
+| Generation build: `start` + `catch_up` + `into_follower` + follower appends at random split points vs the oracle's `after(T')` (compact) and `prune(H)` (rewrite); `Stale` on a changed generation; `entries_at_or_below`; `reclaimable_at(H)` equals the number of entries the oracle's `prune(H)` drops | proptest | 3, 7 |
+| Rewrite trigger: horizon advancing by one commit per GC pass over a hot row does not rewrite on every pass (rewrites ≤ log2 of the entries appended) | unit | 7 |
 | A root loaded before 100 appends, a seal, a run merge and a swap still answers as before | unit | 2, 3 |
 | Index: superset and exactness outside D after every commit and every prune install, at every pinned snapshot; D equals the P0 rule after complete passes without concurrent commits; `dirty_values` and `latest` agree with the authority (port of `per_row_prune_matches_p0_dirty_set`, `index_differential.rs`) | differential | 4 |
 | A row changed after its keep-set capture is skipped by the install (deterministic; must fail with the `dirty_since ≤ C` check removed) | unit | 4 |
+| Hot row: one row updated through 50 000 distinct indexed values under an old pin, then the pin released and GC run: every install ≤ N codes and ≤ `PRUNE_INSTALL_CONTAINERS` containers, the row stays in D until its last code is handled, superset and exactness hold after every install, D and the bitmaps equal the P0 rule at the end (in `work_bound.rs` and as a unit test with `work_batch = 7`) | CI / unit | 4, 8 |
+| `ValueCodes` capacity: a test-only cap of 4 codes makes the fifth distinct value disconnect the index (failure path), not poison | unit | 5 |
 | Fresh-snapshot coverage: model differential suite (`tests/differential.rs`) and query differential run forced column and index queries at `begin_read_only()` right after each commit, without waiting; 0 `NotCovered` | differential | 1 |
 | Stress: 4 writers, 4 forced readers, GC every few ms, explicit compactions, forced rewrites (`work_batch = 7`), run merges, checkpoints; every forced read succeeds and equals the authority at its snapshot | stress | 1, 7 |
 | Parked reader: holds a projection root and an index root while 10 000 commits, GC, a compaction and a rewrite complete; commit latency unaffected (no wait on any lock the reader holds — asserted by the lock statistics' wait times of `Projection`/`Index` being only root-cell waits ≤ 1 hold) | integration | 2 |
-| Panic injection (`inject_rep_panic`) for a projection and an index: commit `Ok`, `poisoned() == false`, other representations and the authority exact, failed one `Disconnected` → `NotCovered` forced / fallback automatic → rebuilt → exact; an injected authority panic poisons | integration | 5 |
+| Framework (item 5a, test-only `SyncWriter` that records what it applied): applies in commit order, `applied` advances on unrelated commits and DDL, a panic in `apply` disconnects only that writer, the retired list is dropped after the commit mutex (a `Drop` that asserts the mutex is free) | unit | 5 |
+| Panic injection (`inject_rep_panic`) for a projection and an index: commit `Ok`, `poisoned() == false`, other representations and the authority exact, failed one `Disconnected` with an empty root (`Weak` to the old generation dead once readers drop it) → forced query waits `reattach_wait` (`SimClock`) then `NotCovered`, automatic falls back → rebuilt → exact; an injected authority panic poisons | integration | 5 |
+| Rebuild backoff: a build that panics on every attempt (hook) backs off `10, 20, 40, 80` ms (`SimClock`) and is `Failed` after 5; forced queries on `Failed` return `NotCovered` at once; `rebuild_index` clears it | integration (`SimClock`) | 5 |
 | Handover: commits on 3 threads during a build with `work_batch = 3`; attach tail ≤ 3 records; attach retried when the queue is longer; subscription overflow restarts the build; `rebuild_index` during catch-up aborts the attach; reopen attaches every representation | integration | 6 |
-| Swaps: compaction and rewrite with commits between every catch-up round (deterministic hook); swap tail ≤ N; non-convergence (hook commits N + 1 entries per round) abandons after `swap_rounds`; no live pin loses coverage; `Weak` to the old generation is dead after the last reader drops its root | integration | 7 |
-| Compaction cancellation: a compaction build holding the horizon over budget is cancelled (`SimClock`), the horizon advances (port of the Phase 10 pending-compaction test) | integration (`SimClock`) | 7 |
-| Work bound (`tests/work_bound.rs`): Phase 10 workload plus rewrites, run merges and a handover under commits; `max_work ≤ 1 024` all classes but `Commit`; every `SyncStats` maximum ≤ N and ≥ 1 (exercised); with `work_batch = 7`, ≤ 7 | CI | 8 |
+| Swaps: compaction and rewrite with commits between every catch-up round and between follower registration and install (deterministic hooks); follower tail ≤ N; the follower holds every append made while registered; no live pin loses coverage; new lower `max(T', old lower)`; `Weak` to the old generation is dead after the last reader drops its root | integration | 7 |
+| Swap under saturation: W = 16 unpaced writers on one table (real threads, std mutex), a requested compaction and a forced rewrite both install within 10 s; `max_follower_tail ≤ N` | integration | 7 |
+| Compaction cancellation (asynchronous): over budget with a compaction build parked at a chunk boundary (hook), GC pass 1 sets the flag (`cancelled_compactions = 1`, horizon unchanged, GC returns without waiting), the build cancels, pass 2 advances the horizon, a third pass does not count again (`SimClock`) | integration (`SimClock`) | 7 |
+| Work bound (`tests/work_bound.rs`): Phase 10 workload plus rewrites, tiered run merges, a handover under commits and the hot-row prune; `max_work ≤ 1 024` all classes but `Commit`; every `SyncStats` maximum ≤ N (codes, entries, records, runs) and containers ≤ `PRUNE_INSTALL_CONTAINERS`, each ≥ 1 (exercised); with `work_batch = 7`, ≤ 7 | CI | 8 |
 | Existing suites, crash loop (20/20), process-kill test, 10-minute correctness run | existing | 11 |
-| Latency run | manual / nightly | 9 |
+| Latency runs (default and `--maintenance heavy`) | manual / nightly | 9 |
 
 **Loom models** (`--cfg loom`, in `nexdb-txn`, through the shims; tiny chunks, `N = 2`). Each
 lists the change that must make it fail, checked once by hand:
@@ -648,9 +793,10 @@ lists the change that must make it fail, checked once by hand:
   `applied`, `visible_ts`; reader: pin, `covered()`. Never `NotCovered`. *Fails with `applied`
   stored before the root, or `visible_ts` before `applied`.*
 - `loom_generation_swap_loses_no_append` — writer commits two appends; swapper builds `g+1`,
-  catches up and installs under the modelled commit mutex; reader at a pinned `T`: same answer
-  before and after the swap, and the final writer holds every append exactly once. *Fails if
-  the install skips the `remaining` copy.*
+  catches up, registers it as a follower and installs, both under the modelled commit mutex;
+  reader at a pinned `T`: same answer before and after the swap, and the final writer holds
+  every append exactly once. *Fails if registration skips the `remaining` copy, or if
+  `apply` does not append to the follower.*
 - `loom_index_root_capture_is_atomic` — commit puts a row (bitmap + D in one root); reader
   captures one root: the row is in the bitmap or not in D's covered snapshots; superset at
   `read_ts` (port of `loom_capture_is_atomic_with_coverage`). *Fails with two separate cells
@@ -666,8 +812,16 @@ lists the change that must make it fail, checked once by hand:
 - `loom_disconnect_never_claims_coverage` — the apply of commit `T` fails (modelled panic) and
   disconnects; a reader at `T` gets `NotCovered`, a reader at `T − 1` either an exact answer or
   `NotCovered`. *Fails if `applied` is stored before the apply's result is known.*
-- `loom_excluded_reader_never_sees_pruned_representations` extended to root loads of a
-  projection rewrite and an index prune install.
+- `loom_reattach_never_mixes_roots` — disconnect (empty root) → `request_rebuild` → re-attach
+  of a rebuilt root with the reused `applied` atomic, against a reader (`applied`, root,
+  `lifecycle`): the reader gets an exact answer from one root or `NotCovered`, never the empty
+  root claimed as covered nor the new `applied` with the old root. *Fails with `applied`
+  stored before `lifecycle` (or before the root) at attach.*
+- The read-guard model `loom_excluded_reader_never_sees_pruned_representations` moves (item 5a)
+  to its own module `src/loom_read_guard/mod.rs` with a shared harness; item 6 adds
+  `src/loom_read_guard/projection.rs` (root loads against a rewrite install) and item 7
+  `src/loom_read_guard/index.rs` (against a prune install), so the two items do not edit the
+  same file.
 
 **Latency run** (`nexdb-experiment latency --seconds 60 --lock-stats 1`, the Phase 10
 configuration: `SimVfs`, 1 M rows, 1 000 commits/s, 2 read-only readers with point reads,
@@ -676,9 +830,20 @@ checkpoint every 10 s, shadow validator drained every 100 ms). The harness waits
 representation is `Attached` before measuring. New outputs: refusals per forced path (target
 0); `Commit` hold p50/p99/p99.9 and mean, with the synchronous-apply share (ns per mutation per
 projection and per index, `lock_stats` only); index nodes and containers copied per commit;
-`SyncStats` maxima and counts (seals, run merges, swaps, rounds, abandoned, prune installs);
-`|D|` p99 and recheck volume per facet count; the Phase 10 figures beside the new ones. A
-control run without representations attributes the commit-latency delta (Phase 10 retro).
+`SyncStats` maxima and counts (seals, run merges per tier, swaps, rounds, follower
+registrations retried, prune installs with codes and containers/bytes copied); commit-mutex
+wait p99/p99.9 attributable to maintenance installs (GC prune installs, follower
+registrations, run-merge installs; a wait counts when the section it waited for was held by
+maintenance); `|D|` p99 and recheck volume per facet count; the Phase 10 figures beside the
+new ones. A control run without representations attributes the commit-latency delta (Phase 10
+retro).
+
+**Heavy-maintenance latency run** (`--maintenance heavy`, otherwise identical): a forced
+rewrite of the projection every second (hot keys: 10 % of updates go to 100 rows, so the
+rewrite rule fires), a compaction every second, an index prune pass every 100 ms over a dirty
+set kept above 10 000 rows. Same targets (p99.9 hold ≤ 1 ms per class but `Commit`,
+single-row `commit()` p99 ≤ 5 ms, 0 refusals); reports commit p99/p99.9 in windows with and
+without a follower registered or a prune install in progress.
 
 ## Open questions
 
@@ -701,8 +866,10 @@ None. Decided by agent judgment (P1 delegated by the user, 2026-11-02):
    swap never uncovers a live snapshot and criterion 1 holds under compaction without keeping
    old generations in the root.
 6. **Delta prune = rewrite generation** (same segment, retained versions) instead of in-place
-   removal, which the append-only log does not allow; triggered by shadowing counts so it
-   does not repeat while the horizon is stuck.
+   removal, which the append-only log does not allow; triggered by the exact number of
+   entries it would drop (`reclaimable_at(H)`, entries whose shadowing successor has `ts ≤
+   H`), so it neither repeats while the horizon is stuck nor while it creeps (review 1,
+   finding 4).
 7. **Writer-side latest-value table** (4 B per row) for the index instead of an authority read
    at prepare time (which would race DDL and add a read per mutation) or the Phase 10 batch
    intersection (O(distinct values) per hold).
@@ -711,8 +878,10 @@ None. Decided by agent judgment (P1 delegated by the user, 2026-11-02):
 9. **In-house `PMap`**, no new dependency (license, observability; see Dependencies).
 10. **`PBitmap` chunks of 2^16** sharing one-container `RoaringBitmap`s: a commit copies at most
     one 8 KiB container per touched value and one for D (RFC 8.4 cost model).
-11. **Swap round limit 8, then abandon**, instead of an unbounded catch-up or a large tail under
-    the section.
+11. **Swaps through a synchronous follower** (review 1, finding 2): once a generation build is
+    within N entries, it is registered as a follower that every commit appends to, and the
+    swap installs in O(1). This replaces "8 rounds, then abandon", which starved under
+    sustained writes on the unfair commit mutex; it reuses the handover's attach mechanism.
 12. **Panic semantics need `panic = "unwind"`**; under `abort` the process restarts and recovery
     rebuilds, which is documented rather than prevented.
 13. **The attach bound counts records** (ADR 0019 item for handover) and the swap bound counts
@@ -721,9 +890,23 @@ None. Decided by agent judgment (P1 delegated by the user, 2026-11-02):
     style); compactions, run merges, size-triggered prunes and handovers run in the
     representation's task.
 15. **`Pending` compactions removed**: a compaction pin lives only during its build within one
-    task step; cancellation becomes a flag the build checks between chunks.
+    task step; cancellation becomes a flag the build checks between chunks, counted on
+    `false → true` only, effective on the next GC pass (review 1, finding 3).
 16. **Loom models stay in `nexdb-txn`** (CI command unchanged); `nexdb-column` gets a loom shim
     and a `cfg(loom)` dependency so the models drive the real log types.
+17. **Narrowed fresh-snapshot guarantee** (review 1, finding 5): never `NotCovered` while
+    `Attached`; during a rebuild forced queries wait up to `reattach_wait` (100 ms), then
+    `NotCovered`; rebuilds back off (10 ms doubling) and stop at `Failed` after 5 attempts.
+    Making a rebuilt representation cover every snapshot immediately would need old
+    generations kept across a disconnect, which contradicts releasing the failed state.
+18. **Projections and indexes stay asynchronous until items 6 and 7** (review 1, finding 6):
+    the framework and the handover are tested with a test-only writer, so no interim state
+    puts commits behind representation `RwLock`s.
+19. **Prune installs bounded in codes and containers** (N codes, 64 containers ≈ 512 KiB),
+    with in-row cursors for rows with many values; GC yields between installs (review 1,
+    findings 1 and 8).
+20. **Tiered run merges** (fan-in 4) instead of "merge everything above 8 runs", so each entry
+    is merged O(log) times (review 1, finding 9).
 
 ## Work items
 
@@ -731,23 +914,30 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
-| 1 | `PMap` (persistent B+tree) and `PBitmap` (new files `nexdb-txn/src/pmap.rs`, `pbitmap.rs`); copy counters; proptests vs `BTreeMap`/`RoaringTreemap` | Part of exit criterion 4 | — | Pending | |
-| 2 | Delta log in `nexdb-column`: `sync.rs` shim (+ `cfg(loom)` dependency), `Chunk`, `Arena`, `DeltaWriter` with sealing, `SortedRun`, `DeltaRoot` reads (`merge_scan`, `fetch`, shared `merge_segment`), `merge_runs`/`install_merged_run`; `DeltaStore` moved to `oracle`; proptests vs the oracle | Exit criterion 3 (without swaps) | — | Pending | |
-| 3 | Generation build (`nexdb-column/src/generation.rs`): `GenerationBuild` start/catch-up/finish for compact and rewrite, text re-encoding, `Stale`; proptests | Part of exit criteria 3, 7 | 2 | Pending | |
+| 1 | `PMap` (persistent B+tree) and `PBitmap` (new files `nexdb-txn/src/pmap.rs`, `pbitmap.rs`); copy counters; test-only `check_invariants`; proptests vs `BTreeMap`/`RoaringTreemap` | Part of exit criterion 4 | — | Pending | |
+| 2 | Delta log in `nexdb-column`: `sync.rs` shim (+ `cfg(loom)` dependency), `Chunk` (with `shadows` bits), `Arena`, `DeltaWriter` with sealing, `SortedRun`, `DeltaRoot` reads (`merge_scan`, `fetch`, shared `merge_segment`), `reclaimable_at`, tiered `merge_runs`/`install_merged_run`; `DeltaStore` moved to `oracle`; proptests vs the oracle | Exit criterion 3 (without swaps) | — | Pending | |
+| 3 | Generation build (`nexdb-column/src/generation.rs`): `GenerationBuild` start/catch-up/`into_follower` for compact and rewrite, text re-encoding, `Stale`; proptests | Part of exit criteria 3, 7 | 2 | Pending | |
 | 4 | Read-path split, no behavior change: projection and index read paths of `txn.rs` move to `impl Txn` blocks in `projection.rs` and `index.rs`; GC's representation steps behind `prune_projections`/`prune_indexes` | Existing tests unchanged | — | Pending | |
-| 5 | Synchronous framework on the existing structures: `root.rs` (`RootCell`, `RepShared`, new `Lifecycle`), `synchronous.rs` (`SyncReps` in `CommitSection`, `catch_unwind`, disconnect, retired list), `PoisonOnUnwind`, handover (build, catch-up, attach ≤ N), `pin_at_or_above_horizon`, `version_horizon`, config fields (`inject_rep_panic`, `run_merge_fan_in`, `swap_rounds`, compaction and dirty-prune thresholds), `SyncStats`; existing `DeltaStore`/`IndexState` applied in the section (latency not checked until item 8); fresh-snapshot differential, panic injection, handover tests; loom models `fresh_snapshot_is_covered`, `handover_attach_misses_no_commit`, `disconnect_never_claims_coverage` | Exit criteria 1, 5, 6 | 4 | Pending | |
-| 6 | Projections on the delta log: `ProjectionShared`/`ProjectionWriter`, root reads, run merges in the task, compaction and rewrite swaps with the install protocol and round limit, GC rewrite trigger, cancellation flag, `Pending` removed, projection exempt work removed; swap, reclamation and parked-reader tests; loom `delta_append_is_published_whole`, `generation_swap_loses_no_append`, read-guard model extended | Exit criteria 2, 3, 7 (projections) | 3, 5 | Pending | |
-| 7 | Index on the persistent root: `IndexRoot`, `IndexShared`, `IndexWriter` (`ValueCodes`, `LatestValues`, `dirty_values`), per-row prune (root batch, keep-sets, install ≤ N), size-triggered prune, index exempt work removed; differential port, skip test, parked reader; loom `index_root_capture_is_atomic`, `per_row_prune_skips_rows_changed_after_capture`, read-guard model extended | Exit criteria 2, 4 (index) | 1, 5 | Pending | |
-| 8 | Lock-hold invariant and measurement: `exempt_work` API removed; `work_bound.rs` with `SyncStats` maxima; stress test; latency run outputs and control run; memory figure (`nexdb-memory`); crash loop, process-kill test, 10-minute correctness run; `docs/experiments/phase-11-results.md`; ADR 0016/0019 amendment notes and `p1-plan.md` | Exit criteria 8, 9, 10, 11 | 6, 7 | Pending | |
+| 5a | Synchronous framework, failure semantics: `root.rs` (`RootCell`, `RepShared`, new `Lifecycle` incl. `Failed`), `synchronous.rs` (`SyncWriter` trait objects, `SyncReps` in `CommitSection`, `catch_unwind`, disconnect with empty root, `Retired` dropped after the mutex), `PoisonOnUnwind`, `SyncStats`, framework config (`inject_rep_panic`, `reattach_wait`, `rebuild_backoff`, `max_rebuilds`); read-guard loom model moved to `src/loom_read_guard/`; tested with a test-only `SyncWriter`; projections and indexes stay asynchronous; loom `fresh_snapshot_is_covered`, `disconnect_never_claims_coverage` | Exit criterion 5 (framework part) | 4 | Pending | |
+| 5b | Handover, generic over a `SyncBuild` trait (build at `Tb`, catch up outside, attach ≤ N with the lifecycle-before-`applied` order), backoff and `Failed`, the bounded re-attach wait for forced queries; tested with the test-only writer; loom `handover_attach_misses_no_commit`, `reattach_never_mixes_roots` | Exit criterion 6 (framework part) | 5a | Pending | |
+| 6 | Projections switch to synchronous on the delta log: `ProjectionShared`/`ProjectionWriter` (a `SyncWriter` + `SyncBuild`), root reads, tiered run merges in the task, compaction and rewrite swaps with follower registration and O(1) install, `reclaimable_at` rewrite trigger, `pin_at_or_above_horizon`, `EngineInner::version_horizon` (set by `gc()`), asynchronous cancellation flag, `Pending` removed, projection config (compaction threshold, `RunMergePolicy`), projection exempt work removed; fresh-snapshot differential (column), panic injection, swap, saturation, cancellation, reclamation and parked-reader tests; loom `delta_append_is_published_whole`, `generation_swap_loses_no_append`, `loom_read_guard/projection.rs` | Exit criteria 1, 2, 3, 5, 6, 7 (projections) | 3, 5b | Pending | |
+| 7 | Indexes switch to synchronous on the persistent root: `IndexRoot`, `IndexShared`, `IndexWriter` (`ValueCodes`, `LatestValues`, sorted-set `dirty_values`), per-row prune (root batch, keep-sets, install ≤ N codes and ≤ 64 containers with in-row cursor), GC through the index maintenance mutex (`try_lock`) with yields, size-triggered prune at the fresh `version_horizon`, index exempt work removed; fresh-snapshot differential (index), panic injection, differential port, skip and hot-row tests, parked reader; loom `index_root_capture_is_atomic`, `per_row_prune_skips_rows_changed_after_capture`, `loom_read_guard/index.rs` | Exit criteria 1, 2, 4, 5, 6 (index) | 1, 5b; 6 for `version_horizon` | Pending | |
+| 8 | Lock-hold invariant and measurement: `exempt_work` API removed; `work_bound.rs` with `SyncStats` maxima (incl. hot row); stress test; both latency runs with outputs and control run; memory figure (`nexdb-memory`); crash loop, process-kill test, 10-minute correctness run; `docs/experiments/phase-11-results.md`; ADR 0016/0019 amendment notes | Exit criteria 8, 9, 10, 11 | 6, 7 | Pending | |
 
-**Parallelism.** Items 1, 2 and 4 touch disjoint files (new `pmap.rs`/`pbitmap.rs` plus a `mod`
-line; `nexdb-column` only; `txn.rs`/`projection.rs`/`index.rs`) and can be implemented in
-parallel; item 3 (`nexdb-column/src/generation.rs`) can run beside 4 and 5 once 2 is done.
-Items 6 and 7 are file-disjoint after item 5: item 5 adds every config field and the
-`SyncReps` dispatch arms (calling `ProjectionWriter::apply` and `IndexWriter::apply` in their
-modules), so 6 changes `projection.rs` and `nexdb-column`, 7 changes `index.rs`, `pmap.rs`,
-`pbitmap.rs`. The review gate (development process, step 3) still reviews items one at a time
-in the table's order.
+**Parallelism** (file-disjoint sets; the review gate of development process step 3 still
+reviews items one at a time in the table's order):
+
+- **1, 2 and 4** in parallel: new `pmap.rs`/`pbitmap.rs` plus one `mod` line in `lib.rs`;
+  `nexdb-column` only; `txn.rs`/`projection.rs`/`index.rs`.
+- **3** beside 4, 5a and 5b once 2 is done (`nexdb-column/src/generation.rs` only).
+- **5a → 5b** are sequential (same files: `root.rs`, `synchronous.rs`, `lib.rs`).
+- **6 and 7** in parallel after 5b: `SyncReps` holds trait objects and the read-guard models
+  live in separate files, so 6 touches `projection.rs`, `nexdb-column`,
+  `loom_read_guard/projection.rs`, `registry.rs` and `gc()`'s projection step; 7 touches
+  `index.rs`, `pmap.rs`, `pbitmap.rs`, `loom_read_guard/index.rs`. The one shared edit is
+  `EngineInner::version_horizon` (owned by item 6, two lines in `lib.rs`); item 7's
+  size-triggered prune is its last commit and lands after 6. Both add their own config fields
+  to `EngineConfig` (adjacent lines; a trivial rebase).
 
 ## Implementation notes
 
@@ -760,7 +950,18 @@ the work item becomes `Reviewed`.
 
 | Item | Source | Finding (file:line) | Resolution |
 | --- | --- | --- | --- |
-| | | | |
+| spec | agent review 1 | 1 (high) `dirty_values` unbounded and not deduplicated; the "first row always" install can exceed N (hot row with 50 000 distinct values) | Revision 2: `dirty_values` is a sorted set; installs bounded by N codes (and 64 containers) with an in-row cursor; a row leaves D only after all its codes are handled; hot-row test in `work_bound.rs` and as a unit test |
+| spec | agent review 1 | 2 (high) swaps starve under sustained writes: more than N entries arrive while the task waits on the unfair commit mutex; abandoned after 8 rounds | Revision 2: once within N, the new generation is registered as a synchronous follower in `SyncReps` (commits append to both), swap install O(1), no abandon limit; W = 16 saturation test asserts compaction and rewrite install |
+| spec | agent review 1 | 3 GC budget loop vs asynchronous cancellation (double counting, waiting under the GC mutex) | Revision 2: only `false → true` flag transitions counted; GC does not wait, the horizon advances on the next pass; test; recorded as a deviation from Phase 10 (ADR 0016 amendment 9) |
+| spec | agent review 1 | 4 rewrite trigger (`shadowing`, `oldest_shadowing ≤ H`) repeats whole-log rewrites as H creeps | Revision 2: trigger on `reclaimable_at(H)` = entries whose shadowing successor has `ts ≤ H` (per-entry `shadows` bit, chunk prefix counts, O(log)); creeping-horizon test |
+| spec | agent review 1 | 5 disconnect contradicts P1 exit criterion 3; no bound on rebuild attempts; build panics uncaught; disconnected generation kept alive | Revision 2: narrowing recorded (exit criterion 1, ADR 0016 amendment 8, note in `docs/p1-plan.md`): never `NotCovered` while `Attached`, bounded `reattach_wait` during a rebuild; backoff and terminal `Failed`; builds under `catch_unwind`; empty root swapped in on disconnect |
+| spec | agent review 1 | 6 item 5's interim state puts commits behind projection/index `RwLock`s and hides the regression | Revision 2: projections and indexes stay asynchronous until items 6 and 7 switch each over; item 5 split into 5a (framework, failure semantics) and 5b (handover), tested with a test-only writer; `pin_at_or_above_horizon` and `version_horizon` moved to item 6 |
+| spec | agent review 1 | 7 attach order lets a reader pair a new `applied` with a non-`Attached` lifecycle or mix roots on re-attach | Revision 2: attach stores root, then `lifecycle`, then `applied`; loom `loom_reattach_never_mixes_roots` |
+| spec | agent review 1 | 8 GC prune installs under the commit mutex are unbounded in bytes and contend with commits; the index task's horizon may be stale | Revision 2: installs record and bound containers/bytes copied (64 containers); GC yields between installs; latency run reports commit-mutex wait caused by maintenance; GC takes the index maintenance mutex by `try_lock`; the task loads `version_horizon` fresh (= the authority's prune point) |
+| spec | agent review 1 | 9 no latency run with maintenance at load; "merge every run when more than 8" is quadratic-ish | Revision 2: `--maintenance heavy` latency run with the same targets; tiered run merge policy (fan-in 4) |
+| spec | agent review 1 | 10 (low) items 6 and 7 not file-disjoint (dispatch arms, read-guard model) | Revision 2: `SyncWriter` trait objects (5a); read-guard model split into per-representation files; parallelism restated |
+| spec | agent review 1 | 11 (low) compaction lower bound stated as `T'`; exit criterion 1 silent on `read_ts < lower` | Revision 2: new lower `max(T', old lower)`; criterion 1 requires `read_ts ≥ lower` (`read_at` below `T0` may be `NotCovered`) |
+| spec | agent review 1 | 12 (low) `PMap` structural invariants unchecked; `PBitmap` empty-chunk removal untested; `ValueCodes` never frees codes | Revision 2: `check_invariants` after every proptest operation; empty-chunk case in the `PBitmap` proptest; `ValueCodes` capacity documented (u32 per index lifetime) with a capacity test |
 
 ## Retro
 

@@ -21,7 +21,11 @@ recovery, stable `RowId`, explicit coverage, safe reclamation, deterministic ind
    reference authority and against each other, and the crash loop (20/20) with each.
 2. Data at least 4× the configured memory budget works for both storages (real file system).
 3. Fresh snapshots are always covered by synchronous representations (forced column and index
-   queries at `visible_ts` never return `NotCovered`).
+   queries at `visible_ts` never return `NotCovered`). Narrowed by the Phase 11 spec (ADR 0016
+   amendment 8, agent judgment, 2026-11-03): the guarantee holds while the representation is
+   `Attached`, for snapshots at or above its lower bound; after a disconnect (a panic in its
+   apply), forced queries wait a bounded time (`reattach_wait`, 100 ms) for the rebuilt
+   representation to re-attach and then return `NotCovered`.
 4. Lock-hold invariant: CI work bound holds; latency run p99.9 hold ≤ 1 ms, single-row commit
    p99 ≤ 5 ms on `SimVfs` (values may be revised after Phase 10 with a recorded reason).
    Phase 10 measured single-row commit p99 515 µs and p99.9 hold ≤ 128 µs for `Store`,
