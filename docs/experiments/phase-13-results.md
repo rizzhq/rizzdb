@@ -106,4 +106,203 @@ reference authority, which LSM tables do not use). Single-row commit latency is 
 
 ## Item 8: LSM measurements
 
-(Pending.)
+All runs use `LsmConfig::standard()` (every run printed `lsm config: LsmConfig { memory_budget:
+268435456, block_bytes: 4096, bloom_bits_per_key: 10, run_target_bytes: 8388608,
+level_base_bytes: 33554432, level_ratio: 10, l0_trigger: 4, l0_stop: 12, max_frozen: 2, …,
+checkpoint_wal_bytes: 67108864, … }`; the 4× run changes only `memory_budget`), release builds,
+the same machine, one run at a time, 15:38–16:37 UTC. Binaries: `12917b5` (latency, reads, 4×
+run, oversized reopen), `82769b9` (help tail, saturated runs; their code is unchanged in
+`12917b5`), and `a8f29d2` (the compaction breakdown, which only adds counters; built from the tree before that commit was made, identical code).
+
+### Targets
+
+| Exit criterion | Target | Result (3 runs unless stated) | Verdict |
+| --- | --- | --- | --- |
+| 5: 4× memory, data | ≥ 256 MiB live encoded rows on `StdVfs`, budget 64 MiB | 268.7 MB loaded (1 186 000 rows), 274.6–274.8 MB after the workload | **Met** |
+| 5: heap | ≤ budget + 64 MiB = 128 MiB at every 1-s sample | max 67.7–67.8 MiB in the workload, 30.7–33.1 MiB in the load, 39.3–39.4 MiB in the verification; 0 of 324–326 samples above | **Met** |
+| 5: reopen heap | same bound during the replay | peak 22.6–24.9 MiB (sampled every 10 ms; 27 MB of WAL replayed in 103–112 ms) | **Met** |
+| 5: metadata | run metadata ≤ budget / 4 = 16 MiB | max 6.40–6.51 MiB | **Met** |
+| 5: reads | every read returns the expected row | 2.84–2.88 M reads checked during the workload (107–110 M rows in ranges), then every key (1.317 M) after the reopen against the digest file; a full `RowId` scan counts the present keys exactly (1.212 M) | **Met** |
+| 8: lock holds | p99.9 ≤ 1 ms for every class but `Commit` | ≤ 64 µs (`Authority`), `Lsm` 2 µs | **Met** |
+| 8: commit latency | single-row `commit()` p99 ≤ 5 ms | 648–679 µs (p50 33–37 µs, p99.9 915–950 µs) | **Met** |
+| 8: `Commit` maxima | attributed, fixed if engine or `SimVfs` code | Phase 11's 15–38 ms: attributed and fixed (items 2a, 2b). LSM runs: 2.0 / 5.3 / 4.7 ms, attributed to phases (`validate`, `sync_apply`, once `wal_append`), root cause below a phase not attributed | **Met** for the Phase 11 maxima; residual open (below) |
+| 8: segment size | recorded; LSM and reference compared at equal sizes | 4 MiB in every run of both storages (the bench's size, below the 16 MiB cap) | **Met** |
+| 8: oversized reopen | reported with its replay heap peak | 128 MiB of 64 MiB segments (written with a 1 GiB budget) reopened with 64 MiB: peak 160.6 MB, above the 4× run's 128 MiB ceiling | Reported (no target) |
+| 8: `section_io` | 0 | 0 in every LSM run | **Met** |
+| 9: measurements | recorded | below | Done |
+| P1 5: write amplification | L1 run: (WAL + checkpoints + manifest) / logical ≤ 10 × WAL / logical | LSM **43–45×** (101.8–105.3 against 2.34); reference 57.4× (134.3–134.8); without the harness's 10 s checkpoints (one 300-s run) 11.2× | **Missed** (below) |
+
+### Latency run with LSM tables (exit criterion 8)
+
+`nexdb-experiment latency --seconds 60 --storage lsm|reference`, three runs each, interleaved;
+the L1 workload as in Phases 10 and 11 (standard mode, `SimVfs`, 1 M rows, projection and
+index attached). With LSM tables the run first settles the storage (no flush or compaction due)
+so the load's work is not in the window; it made no difference here (identical counters).
+
+| Figure | LSM | Reference |
+| --- | --- | --- |
+| Single-row `commit()` p50 / p99 / p99.9 | 33–37 µs / 648–679 µs / 915–950 µs | 31–33 µs / 669–692 µs / 877–1 395 µs |
+| p99.9 hold: `Store` / `Authority` / `Lsm` / `Registry` / `Subscription` / `Projection` / `Index` | 16 / 32 / 2 / 16 / 16 / 1 / 1 µs | 16–32 / 256 / — / 16 / 4–8 / 1 / 1 µs |
+| `Commit` hold p50 / p99 / p99.9 / max | 32 / 512 / 1 024 µs / 2.0, 5.3, 4.7 ms | 32 / 512 / 512–1 024 µs / 15.8, 5.8, 17.4 ms |
+| Longest hold's largest part (three longest per run) | `sync_apply` 2.0–2.7 ms, `validate` 4.4–5.3 ms (t = 2–5 s and t = 58 s), `wal_append` 3.3 ms once | `validate` 17.3 ms (t = 1 s), `sync_apply` 13.1 ms, `wal_append` 5.6 ms, `authority` 4.8 ms |
+| Point read (readers) p50 / p95 | 40 µs / 124 µs | 3.2 µs / 5.3 µs |
+| Index facet count p50 / p95 | 171 µs / 2.4 ms | 155 µs / 2.4 ms |
+| Forced-path `NotCovered` after attach | 0 | 0 |
+| Checkpoint p50 / max | 9.6–10.5 ms / 31–35 ms | 72–79 ms / 86–97 ms |
+| Flushes / compactions / memtable run merges | 5 / 11 / 15 | — |
+| Stalls, help calls, `section_io` | 0, 0, 0 | — |
+| Run shape at the end (row tree; key tree) | L1 4, L2 6 runs; L1 3, L2 1 | — |
+
+**Residual `Commit` maxima (open, not attributed below the phase).** The longest holds of the
+LSM runs (2.0–5.3 ms) and the reference runs (5.8–17.4 ms) sit in `validate` (in the first
+seconds after the setup and once at t = 58 s), `sync_apply`, and once `wal_append`, with no
+`SimVfs` hold longer than 0.3 ms in their windows. In the 300-s LSM run without explicit
+checkpoints one hold of 43 ms had two slow phases at once (`validate` 7.7 ms, `wal_append`
+35.5 ms) while the longest `SimVfs` hold of its window was 6.8 ms: a stall of the committing
+thread, not of one pipeline step. Hypotheses: preemption on the VM (other single holds of
+1–6 ms in `Store`, `Registry`, `Index` in the same runs) and the recent-change table's prune of
+the setup's entries. None reaches a target (the commit section has none; commit p99 is met);
+recorded as an open finding for Phase 17, decided by agent judgment (delegated 2026-11-02).
+
+### Write and read amplification (exit criterion 9, P1 exit criterion 5)
+
+| Figure | LSM | Reference |
+| --- | --- | --- |
+| WAL / logical bytes | 2.34 | 2.34 |
+| (WAL + component files + manifests) / logical, 10-s checkpoints | 101.8–105.3 | 134.3–134.8 |
+| Same, no harness checkpoints (300 s; checkpoint task by WAL volume, age freezes) | 26.2 (one run) | — |
+| Run bytes written per WAL byte, 10-s checkpoints / none | 44.0 / 10.2 | — |
+| Flushed / compacted run bytes in 60 s | 6.8 MB / 246.6 MB | — |
+
+**Where the run bytes come from** (one run each with the per-kind counters, `a8f29d2`):
+
+| Run | Flushes (bytes) | Compactions: merge / trivial move / GC / push-down | Bytes written by compactions from L0 / from L1 |
+| --- | --- | --- | --- |
+| 60 s, 10-s checkpoints | 5 (6.8 MB) | 6 / 1 / 0 / 4 | 220.8 MB / 25.8 MB |
+| 300 s, no harness checkpoints | 5 (24.0 MB) | 4 / 4 / 0 / 4 | 233.5 MB / 8.6 MB |
+
+**Write amplification misses the P1 target** (L1 run: 43–45× the WAL-only figure against at
+most 10×; P0 58×, the reference authority today 57×). Cause, from the breakdown: 90–96 % of the
+run bytes are level-0 compactions, each of which rewrites the whole overlapping L1 of its tree
+(random keys overlap every L1 run; the row tree's L1 holds about its 32 MiB target):
+
+1. **The harness's checkpoint every 10 s makes every flush small** (1.4 MB; a checkpoint is a
+   flush, ADR 0014), so four flushes bring 5.5 MB into an L0 compaction that rewrites a
+   32 MiB L1. Without those checkpoints (memtables flushed by size and the 60-s age rule,
+   4.8 MB each) the same workload gives 10.2× run bytes per WAL byte and 11.2× in total.
+2. **Tombstone push-downs of L0 key-tree runs** (spec "GC compaction": a run whose tombstones
+   are ≥ a quarter of its entries and not at their base level is pushed down when no score is
+   due). Every flushed key-tree run of this workload is a third tombstones (20 % inserts, 10 %
+   deletes, updates do not touch the key tree), so it is pushed into L1 at once: an L0
+   compaction of the key tree per flush instead of per four (4 push-downs among the 10 rewriting compactions of the 60-s run).
+
+Not fixed in this phase, **decided by agent judgment (delegated 2026-11-02)**: both causes are
+specified compaction policy (ADR 0014 amendment 4's leveled parameters; the push-down rule
+from spec reviews 13b-4 and 13b-2.9, with tests asserting it), so a change belongs in a spec
+revision with its own review, not in a measurement item. Open finding for Phase 17, with
+candidate remedies to measure there: no push-down out of L0 while the tree has write traffic
+(the next L0 compaction drops the tombstones anyway), an L1 target sized to the L0 inflow
+(RocksDB's dynamic level bytes), and checkpoints of LSM tables that do not force a flush of a
+small memtable (raise `replay_from` only, keeping the WAL longer). The LSM figure is already
+below the reference's 57×, and without forced checkpoints near the target.
+
+### Reads: LSM against the reference authority (exit criterion 9)
+
+`nexdb-experiment lsm-reads --rows 1000000 --ops 20000 --seed 1|2|3`: the experiment table
+loaded through commits of 1 000 rows, every tenth key deleted (absent keys inside the runs'
+key ranges), checkpointed and settled (row tree: L1 3, L2 5–6 runs; key tree: L1 4, L2 0–1);
+for each kind the engine is reopened (cold: empty cache, 128 MiB), the kind's operations run
+once, then again (warm); single-threaded, `SimVfs`. Ranges of 10 000: 2 000 operations. Ranges
+are over the table's `RowId`s or keys starting at a random present key. Three seeds; the
+spread of every p50 is within ±8 % (the table shows seed 1, ranges in brackets where they
+differ more).
+
+| Read | Reference p50 / p99 | LSM cold p50 / p99 | LSM warm p50 / p99 | Blocks touched per read | Blocks read from the `Vfs` per read (cold / warm) |
+| --- | --- | --- | --- | --- | --- |
+| Point by key | 1.2 µs / 2.6–5.2 µs | 25.4–26.0 µs / 45–50 µs | 5.8–6.9 µs / 50–52 µs | 2.0 | 0.96–0.97 / 0.62–0.64 |
+| Point by absent key | 0.58 µs / 1–4 µs | 0.13–0.17 µs / 0.3–0.8 µs | 0.13–0.17 µs / 0.4–0.7 µs | 0.01–0.10 | 0.01 / 0.00 |
+| Point by `RowId` | 0.9 µs / 1.8–4.9 µs | 21.5 µs / 35–37 µs | 1.4–1.5 µs / 31–34 µs | 1.0 | 0.56–0.57 / 0.08–0.12 |
+| `RowId` range of 100 | 4.6 µs / 9–10 µs | 35–37 µs / 100–103 µs | 17–18 µs / 112–116 µs | 3.4–3.5 | 1.0 / 0.7–0.8 |
+| `RowId` range of 10 000 | 228–232 µs / 268–377 µs | 1.82–1.88 ms / 6.8–7.0 ms | 1.86–2.03 ms / 7.0–7.2 ms | 173–174 | 47–49 / 44–46 |
+| Key range of 100 (90 rows) | 9.9 µs / 18–21 µs | 96–98 µs / 173–186 µs | 97–98 µs / 197–203 µs | 91.8 | 1.9 / 1.6 |
+
+- **Bloom filter:** over the point reads by key (present and absent), 60 851–61 842 probes,
+  19 882–20 853 negatives, 153–175 false positives: **false-positive rate 0.76–0.83 %**
+  (expected about 0.8 % at 10 bits per key). Absent keys cost 0.13–0.17 µs (the key tree's
+  filter answers), less than the reference's 0.58 µs.
+- **Cache:** hit rate 91.8–92.1 % cold, 93.3–93.6 % warm over all kinds. Warm point reads still
+  miss 0.6 blocks per read: 20 000 random keys touch about 40 000 distinct blocks (key and row
+  tree), about 400 MB decoded, more than the 128 MiB cache.
+- **Read amplification:** a point read by key reads two blocks (key tree, then row tree), by
+  `RowId` one; a key range reads one row-tree block per key (ADR 0014: a key-tree scan plus a
+  lookup per row), so a key range of 100 costs about 92 block lookups; `RowId` ranges read
+  blocks sequentially (3.4 per 100 rows, 174 per 10 000).
+- **Cost:** a cache miss decodes the whole 4 KiB block into rows (about 20 µs: point by `RowId`
+  cold against warm), so LSM point reads are 5–20× and ranges 8–10× slower than the
+  reference authority's in-memory reads, as ADR 0014 expected for a store larger than memory.
+  Decoding only the requested entry and prefix compression are Phase 17 candidates (the spec
+  lists compression and prefix compression as measured-first, Phase 17).
+
+### Saturated commits
+
+`nexdb-experiment latency --commit-rate 1000000 --seconds 10 --storage lsm|reference` (two
+writers, each commit a point read plus one write; readers running), two runs each: LSM 18 330 /
+18 388 commits/s, reference 40 764 / 42 345. The writers' point read dominates (40 µs p50 with
+LSM against 3 µs, above). No stall in either LSM run. A Phase 17 item with the read cost above.
+
+### Help path without an executor (amendment 12)
+
+`nexdb-experiment help-tail --commits 3000000 --seed 1|2|3`: single-row inserts into a fresh
+LSM table, no executor, so stalled committers flush and (at `l0_stop` uninstalled runs)
+checkpoint themselves.
+
+| Figure | Seed 1 | Seed 2 | Seed 3 |
+| --- | --- | --- | --- |
+| All commits p50 / p99 / p99.9 / max | 2.5 / 10.9 / 35.5 µs / 269 ms | 2.5 / 9.9 / 31.7 µs / 280 ms | 2.7 / 11.7 / 36.2 µs / 292 ms |
+| Commits that helped (one flush of a 16 MiB memtable, 9.3 MB run): count, p50 / max | 31, 133 / 159 ms | 31, 134 / 158 ms | 31, 143 / 171 ms |
+| Commits whose help ran a checkpoint: count, time | 1, 269 ms | 1, 280 ms | 1, 292 ms |
+| Stalls, total help time, run time | 32, 4.43 s, 97.1 s | 32, 4.50 s, 94.8 s | 32, 4.66 s, 97.8 s |
+
+The helper checkpoint (amendment 12) costs about twice a plain help (it flushes and installs
+the table's first entry naming 12 uninstalled runs). One commit in 97 000 helps; the tail is
+one memtable flush. This workload inserts increasing keys, so the four compactions were
+trivial moves: a help call that merges L0 into L1 (at `l0_stop` 12 runs with overlapping keys)
+did not occur and is not measured here (open, Phase 17).
+
+### The 4× run (exit criterion 5)
+
+`nexdb-memory larger-than-memory --dir <empty dir> --budget-mib 64 --seconds 300 --seed
+1|2|3` (`StdVfs` on the overlay root file system, thread executor): table `big(k, ver, pad)`
+with 150–249-byte pads, 1 186 000 rows loaded in commits of 1 000 rows (12–13 s), then 300 s
+of two writers paced at 2 000 commits/s in total (67 % updates, 19 % inserts, 14 % deletes;
+600 000 commits) and two readers (point by key, by `RowId`, key ranges of 100, `RowId` chunks
+of 100; 2.84–2.88 M reads, 107.7–109.7 M rows checked in ranges), each checked against a digest
+file outside the database (16 bytes per key: version, deleted, previously deleted, check
+value); then the engine is dropped without a final checkpoint, reopened (replaying the WAL
+tail) and every key is verified.
+
+| Figure | Seed 1 | Seed 2 | Seed 3 |
+| --- | --- | --- | --- |
+| Live heap max: load / workload / reopen / verification (MiB) | 30.7 / 67.8 / 24.9 / 39.4 | 32.0 / 67.7 / 24.0 / 39.4 | 33.1 / 67.7 / 22.6 / 39.3 |
+| Samples above 128 MiB | 0 of 326 | 0 of 324 | 0 of 324 |
+| Run metadata max (MiB) | 6.45 | 6.51 | 6.40 |
+| Commit p50 / p99 / p99.9 / max (`StdVfs`, `fsync` per commit) | 233 µs / 629 µs / 7.7 ms / 81 ms | 247 µs / 595 µs / 7.6 ms / 87 ms | 240 µs / 563 µs / 7.5 ms / 85 ms |
+| Cache hit rate, Bloom false-positive rate | 77.6 %, 0.82 % | 77.6 %, 0.82 % | 77.7 %, 0.82 % |
+| Runs at the end (row tree L0/L1/L2; key tree L1/L2) | 2/4/42; 4/19 | 2/3/41; 4/19 | 2/4/38; 4/19 |
+| Run bytes named by the `Version` / all `.run` files in the directory | 388 / 823 MB | 388 / 874 MB | 381 / 857 MB |
+| Reopen: WAL replayed, time | 27.4 MB, 112 ms | 27.3 MB, 103 ms | 27.3 MB, 110 ms |
+| Verification: keys, present rows = full scan rows, time | 1 318 184, 1 213 456, 5.0 s | 1 317 762, 1 212 578, 5.0 s | 1 316 829, 1 212 152, 5.0 s |
+
+Write stalls: none. **Space:** the directory holds 2.1–2.3× the bytes the current `Version`
+names: compaction inputs are retired when their last root drops but deleted only by the next
+checkpoint's cleanup (the checkpoint task runs every 64 MiB of WAL). Not a criterion; recorded
+for Phase 17 (cleanup after compaction installs).
+
+**Oversized segments** (`nexdb-memory oversized-reopen --dir <dir> --written-budget-mib 1024
+--budget-mib 64 --wal-mib 128`): an LSM database written under a 1 GiB budget (segment cap
+64 MiB), 827 000 rows, no checkpoint after the table's creation; reopened with a 64 MiB budget
+(cap 4 MiB for new segments): 134 MB of WAL replayed in 483 ms, **replay heap peak 160.6 MB**,
+above the 128 MiB the 4× criterion allows at that budget. Recovery reads one segment at a time
+(13a), so a segment written before a smaller cap applied costs its whole size during replay;
+the cap protects only databases whose segments were written under it. Reported as the spec
+asks; streaming frames out of a segment is the fix if it matters (Phase 17).

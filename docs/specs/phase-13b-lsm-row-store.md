@@ -1058,7 +1058,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer
 | 5 | `LsmAuthority` (`nexdb-txn/src/lsm.rs`): root, writer, `install` mutex (O(1) swaps, retired roots dropped outside), freeze (soft `max_frozen`), apply, reads (`get_by_key` on one root with the excluded-reader rule, `retained_values` capture order), retained log with coarsening, live bytes, durability methods (`AddL0Runs` on existing entries only, the creating `Replace(LsmEntry)` for entry-less tables with `ComponentEdit::apply` changed accordingly, `installed` building the `Version` with the uninstalled runs, entry-less tables with in-memory installs), open from an entry, replay with spills (no budget or age freezes), mixed databases, per-tree compaction state; `RowStorage`, `LsmConfig`, `LockClass::Lsm`; `new_authority`; `CreateTable` storage kind with `kind_version` 2 (`nexdb-log` `codec.rs`, `record.rs`) | Authority-equivalence proptest (driving freeze, flush and compaction through the authority's test hooks); `get_by_key`, frozen-count and retained-cap tests; `ComponentEdit::apply` unit tests (`AddL0Runs` on a missing entry and `Replace(Lsm)` over an entry rejected; the creating `Replace` accepted; `AddL0Runs` skips runs the entry already names and keeps `live_bytes`/`next_sequence` at `ts <` the entry's `replay_from`); an entry-less table checkpointed, then reopened: `plan`'s entry checks pass; the dirty rule (`needs_write`, frozen, uninstalled; an empty entry-less table is dirty) and the **lost-run scenario** through the test hooks (entry-less T, capture C, in-memory flush R2 with `f2 > C`, `Replace` at C, checkpoint C2 with T otherwise clean returns `AddL0Runs { [R2], ts: C2 }`, reopen after WAL truncation reads R2's rows) | 1, 4 | Reviewed | 8c7c055, 3debe40 |
 | 6 | Storage and checkpoint tasks (`storage.rs`), started only after the re-persist: steps, shared in-progress flush, checkpoint requests for entry-less tables, memtable run-merge installs, age and budget freezes, write stall (generation condvar) with bounded help and timeout, corrupt-table fast fail, `maintain_storage`; segment-size cap; `Durable::appended_bytes`; `CheckedVfs`; loom models 1–6 | Stall, help, age-rule, corrupt-tree, `CheckedVfs` and loom rows; **LSM-vs-reference engine differential on identical histories** (needs the storage tasks); **crash at every operation of a flush** (incl. a table without an entry, and its creating checkpoint) and of a replay spill with its re-persist (incl. a table created in the replayed tail); a run flushed in memory between a creating checkpoint's capture and its install is named by the next install (deterministic hook; reopen equals the model); the **lost-run scenario** end to end (entry-less T, capture C, in-memory flush R2 with `f2 > C`, `Replace` at C, a later checkpoint C2 with T otherwise clean, WAL truncated below C2, crash at every operation from C2's capture on → recovery reads R2's rows; must fail with C2's ticket clean); a **deterministic hook between `installed`'s `Version` build and its swap** that runs a step-0 in-memory flush of the same table on another thread: the flush waits for the manifest mutex, the final root holds R2 and `uninstalled = [R2]`, reads find its rows, the next install names it (must fail with the in-memory install outside the manifest mutex); **a failed checkpoint retires no installed run**: a table whose frozen memtable `write_checkpoint` flushed with its own install, then a later table's read fails → the run file survives the next cleanup and the table reads it; an entry-less table whose checkpoint flushes ran, then the checkpoint fails → its runs stay uninstalled and readable, the next checkpoint's `Replace` names them, and the directory holds exactly the referenced files after it; exit criteria 6, 7 | 5 | Reviewed | 2604807, 904b1f2 |
 | 7 | Test campaign: model differential suites with `RowStorage::Lsm`, mixed databases, compaction crash-at-every-op scenarios, crash loop `--storage lsm` with `ShadowValidator::state_at` and install content checks, process-kill with LSM, read-error and work-bound tests, default switched to `RowStorage::Lsm` (tests pinned to the reference listed in the notes), the `NEXDB_LSM_TINY=1` CI job, correctness run | Exit criteria 1, 3, 4, 6, 10 | 6 | Reviewed | fbe7f31..f9e8ca3, 096d184 |
-| 8 | Measurements: `larger-than-memory` (heap, metadata ceiling, reopen), `lsm-reads`, latency run `--storage lsm` with the anatomy of item 2a, help-path tail, write and read amplification; `docs/experiments/phase-13-results.md` | Exit criteria 5, 8, 9 | 7, 2a, 2b | Pending | |
+| 8 | Measurements: `larger-than-memory` (heap, metadata ceiling, reopen), `lsm-reads`, latency run `--storage lsm` with the anatomy of item 2a, help-path tail, write and read amplification; `docs/experiments/phase-13-results.md` | Exit criteria 5, 8, 9 | 7, 2a, 2b | Implemented | 82769b9..a8f29d2, docs commit after it |
 
 **Parallelism.** Items 2 and 3 touch disjoint files (2: `nexdb-lsm` `key`/`hash`/`bloom`/`run`
 and `nexdb-log` `vfs.rs`/`sim.rs`; 3: `nexdb-lsm` `cache`/`keylog` and `nexdb-column`) and need
@@ -1569,6 +1569,47 @@ Clarifications made during implementation (added by implementation commits).
    Failed syncs (lost bytes), crash copies, `read_all` and `overwrite` still copy, as they did.
    `heap_bytes` counts a shared page once. The allocation test needs `stats_alloc` as a
    dev-dependency of `nexdb-log` (already in the workspace).
+
+**Item 8** (decided by agent judgment (delegated 2026-11-02); results in
+[Phase 13 results](../experiments/phase-13-results.md)):
+
+1. **The 4× run is `nexdb-memory larger-than-memory`**, not `nexdb-experiment`: it needs the
+   counting global allocator (`stats_alloc`), and putting that into `nexdb-experiment` would
+   add an atomic per allocation to every latency measurement. Its digest file holds 16 bytes
+   per key (version with deleted and previously-deleted flags, check value), read and written
+   with `pread`/`pwrite`; each key has one writer, which stores the new state before it
+   commits, so a reader accepts versions between its digest reads before and after the read.
+   The run drops the engine without a final checkpoint, so the reopen replays the WAL tail.
+2. **`Txn::scan_chunk(t, after, max)`** (new public read): bounded `RowId` ranges for the 4×
+   run and `lsm-reads`; it does not overlay the transaction's own writes and refuses a table
+   the transaction wrote (`Unsupported`).
+3. **Read counters:** the Bloom probes, negatives and false positives of runs that read through
+   a block cache are counted in the cache's `CacheStats` (one shared counter set per engine;
+   a "false positive" is a probe that passed but found no entry at or below the read
+   timestamp, an upper bound); `LsmStatus` gained `metadata_bytes` and `run_bytes`,
+   `LsmStats` `flush_bytes`, `compaction_bytes`, `compactions_by_kind` and
+   `compaction_bytes_by_level`; `Engine::lsm_cache_stats`.
+4. **`lsm-reads`** deletes every tenth key before settling (absent keys inside the runs' key
+   ranges, so the filter is probed), and reopens the engine per read kind for a cold pass,
+   then repeats it warm. **`help-tail`** measures single-row inserts without an executor;
+   insert-only keys make its compactions trivial moves, so a help call that merges L0 into L1
+   is not measured (open). **`oversized-reopen`** measures the replay heap of segments written
+   under a larger budget's cap.
+5. **Latency runs with LSM tables settle storage before the window** (no effect measured: the
+   setup already leaves nothing due) and accept `--checkpoint-seconds` (0: only the engine's
+   checkpoint task).
+6. **Missed target: P1 exit criterion 5** (write amplification 43–45× the WAL-only figure in
+   the L1 run, target 10×; reference 57×). Attributed to level-0 compactions rewriting the
+   whole L1 after small checkpoint-forced flushes, and to tombstone push-downs of every
+   flushed key-tree run. Not fixed here (specified compaction policy; a spec revision with its
+   own review): **open finding for Phase 17** with candidate remedies (results).
+7. **Other open findings for Phase 17:** residual `Commit` maxima of 2–5 ms (LSM) and 6–17 ms
+   (reference) attributed to phases (`validate`, `sync_apply`) but not below; a 43-ms hold in
+   a 300-s run with two slow phases at once (a thread stall); a reopen of segments written
+   under a larger cap peaks at 160.6 MB (above `budget + 64 MiB`); compaction inputs stay on
+   disk until the next checkpoint's cleanup (2.1–2.3× the named run bytes in the 4× run); LSM
+   point reads cost 5–20× the reference's (a miss decodes a whole block), saturated commits
+   18 k/s against 41 k/s.
 
 ## Review log
 
