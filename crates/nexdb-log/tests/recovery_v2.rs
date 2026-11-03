@@ -339,6 +339,22 @@ fn matrix() -> Vec<Case> {
             replayed: 7,
             torn: true,
         },
+        // Code review of item 4: with the system at the WAL's end, the re-persist must still
+        // write the lagging tables (the no-op test compares every component's point).
+        Case {
+            name: "system ahead, WAL ending at the system point",
+            builder: b().system_at(18).table_at(t(0), 12).table_at(t(1), 15),
+            visible: 18,
+            replayed: 6,
+            torn: false,
+        },
+        Case {
+            name: "lagging table, torn tail at the system point",
+            builder: b().system_at(17).table_at(t(0), 12).torn_tail(5),
+            visible: 17,
+            replayed: 5,
+            torn: true,
+        },
         Case {
             name: "empty tail",
             builder: b().system_at(18),
@@ -539,6 +555,45 @@ fn commit_context_validation_matches_the_full_state() {
     assert!(reason.ends_with(&rule), "{reason:?} vs {rule:?}");
 }
 
+/// Code review of item 4: one record whose mutations reach an applied table (with its own
+/// context: a delete freeing a key for an insert) and a skipped one (its component is above the
+/// record) validates and applies only the applied table's part; a duplicate in the applied
+/// part still fails.
+#[test]
+fn commit_context_with_a_skipped_table() {
+    let records = with_record_19(vec![del(0, 0), put(0, 60, 0, 1), put(1, 9, 9, 0)]);
+    let vfs = fixture(
+        &FixtureBuilder::new(records.clone())
+            .system_at(18)
+            .table_at(t(1), 19)
+            .wal_through(18),
+        1,
+    );
+    write_wal(&vfs, &records[18..], 4, SEGMENT_FORMAT, 0).unwrap();
+    let db = open(&vfs).unwrap();
+    assert_eq!(db.state(), &model(&records, 19));
+
+    let valid = with_record_19(vec![put(0, 60, 100, 0), put(1, 9, 9, 0)]);
+    let bad = with_record_19(vec![
+        put(0, 60, 100, 0),
+        put(0, 61, 100, 0),
+        put(1, 9, 9, 0),
+    ]);
+    let vfs = fixture(
+        &FixtureBuilder::new(valid)
+            .system_at(18)
+            .table_at(t(1), 19)
+            .wal_through(18),
+        1,
+    );
+    write_wal(&vfs, &bad[18..], 4, SEGMENT_FORMAT, 0).unwrap();
+    let reason = wal_corrupted(open(&vfs));
+    assert!(
+        reason.contains("RowId(0:61)") && reason.contains("duplicate primary key"),
+        "{reason:?}"
+    );
+}
+
 // ---------------------------------------------------------------------------------------------
 // The operator option
 // ---------------------------------------------------------------------------------------------
@@ -609,6 +664,34 @@ fn stop_before_truncates_reports_and_quarantines() {
     assert_eq!(db.state(), &model(&records, 18));
     assert_eq!(db.recovery_report().truncated, None);
     assert_eq!(db.recovery_report().lost_files, lost);
+}
+
+/// Code review of item 4: `StopBefore` with the system component at the recovered state and a
+/// lagging table whose acknowledged records share the bad record's segment: the re-persist
+/// writes the table before the quarantine, so the next open succeeds.
+#[test]
+fn stop_before_repersists_a_lagging_table_before_the_quarantine() {
+    let records = stop_records();
+    let vfs = fixture(
+        &FixtureBuilder::new(records.clone())
+            .system_at(18)
+            .table_at(t(0), 16)
+            .records_per_segment(3),
+        5,
+    );
+    let db = open_stop(&vfs).unwrap();
+    assert_eq!(db.state(), &model(&records, 18));
+    assert!(db.recovery_report().checkpointed);
+    assert_eq!(
+        db.recovery_report()
+            .truncated
+            .as_ref()
+            .map(|t| t.first_lost),
+        Some(Timestamp::new(19))
+    );
+    drop(db);
+    let db = open(&vfs).unwrap();
+    assert_eq!(db.state(), &model(&records, 18));
 }
 
 /// A failing record older than a durable component's replay point cannot be dropped: `StopBefore`
@@ -820,6 +903,36 @@ fn orphans_are_kept_while_a_newer_manifest_exists() {
     // writes a manifest treats the formerly newer file as an orphan too.
     assert_eq!(db.recovery_report().orphans_deleted, vec![orphan, newer]);
     assert!(!vfs.list().unwrap().contains(&manifest_name(9)));
+}
+
+/// Code review of item 4: without a newer manifest, a file at or above the chosen manifest's
+/// `next_file_id` is reported and left by the recovery that finds it (although its lease
+/// extension raised `next_file_id` above it), and deleted by the next one that writes a
+/// manifest.
+#[test]
+fn a_file_above_the_lease_is_left_by_the_recovery_that_finds_it() {
+    let records = history().records;
+    let vfs = fixture(
+        &FixtureBuilder::new(records[..16].to_vec()).system_at(10),
+        1,
+    );
+    let mut w = SmallFileWriter::create(&vfs, FileKind::Table, FileId(5_000)).unwrap();
+    w.append(b"x").unwrap();
+    w.finish(0).unwrap();
+    vfs.sync_dir().unwrap();
+    let newer = file_name(FileId(5_000), FileKind::Table);
+    let mut db = open(&vfs).unwrap();
+    let r = db.recovery_report().clone();
+    assert!(r.checkpointed);
+    assert_eq!(r.newer_files, vec![newer.clone()]);
+    assert!(!r.orphans_deleted.contains(&newer), "{r:?}");
+    assert!(vfs.list().unwrap().contains(&newer), "left");
+    db.commit(records[16].clone()).unwrap();
+    drop(db);
+    let db = open(&vfs).unwrap();
+    assert_eq!(db.state(), &model(&records, 17));
+    assert_eq!(db.recovery_report().orphans_deleted, vec![newer.clone()]);
+    assert!(!vfs.list().unwrap().contains(&newer));
 }
 
 // ---------------------------------------------------------------------------------------------
