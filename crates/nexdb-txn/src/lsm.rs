@@ -233,6 +233,12 @@ pub(crate) struct LsmEnv {
     pub progress: std::sync::Arc<StorageProgress>,
     /// Engine-wide storage counters (`LsmStats`).
     pub counters: std::sync::Arc<StorageCounters>,
+    /// The WAL's appended-bytes counter (`Durable::appended_counter`) of this engine open, set
+    /// once its WAL is open (an environment belongs to one open; during replay the position
+    /// reads 0, and the re-persist freezes every replayed memtable anyway). Freezes, captures
+    /// and installs record positions from it, and a checkpoint freezes a memtable once its table
+    /// holds back half of `checkpoint_wal_bytes` (work item 9).
+    pub wal: std::sync::OnceLock<std::sync::Arc<std::sync::atomic::AtomicU64>>,
 }
 
 impl std::fmt::Debug for LsmEnv {
@@ -281,7 +287,15 @@ impl LsmEnv {
             run_merge_policy: config.run_merge_policy,
             progress: std::sync::Arc::default(),
             counters,
+            wal: std::sync::OnceLock::new(),
         })
+    }
+
+    /// WAL bytes appended since the engine's WAL was opened (0 before, during replay).
+    pub(crate) fn wal_position(&self) -> u64 {
+        self.wal
+            .get()
+            .map_or(0, |c| c.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     /// Opens a run named by a manifest or just written: cached reads, retired on drop.
@@ -602,6 +616,9 @@ pub(crate) struct Frozen {
     next_sequence: u64,
     /// Live bytes at `freeze_ts`.
     live_bytes: u64,
+    /// [`LsmEnv::wal_position`] at the freeze: the table's WAL position once this memtable's
+    /// flush is installed (work item 9).
+    freeze_wal: u64,
     /// The flush's identity check at install.
     token: u64,
 }
@@ -653,8 +670,20 @@ struct Durability {
     component: Option<LsmEntry>,
     /// Oldest first.
     uninstalled: Vec<Uninstalled>,
-    /// The last capture's token and live bytes at its `C`.
-    capture: Option<(u64, u64)>,
+    /// The last capture.
+    capture: Option<Capture>,
+}
+
+/// What `begin_checkpoint` recorded for its ticket.
+#[derive(Clone, Copy, Debug)]
+struct Capture {
+    token: u64,
+    /// The checkpoint timestamp `C`.
+    ts: Timestamp,
+    /// Live bytes at `C`.
+    live: u64,
+    /// [`LsmEnv::wal_position`] at the capture (the entry's WAL position once raised to `C`).
+    wal: u64,
 }
 
 /// The in-progress flush (behind the `flush` mutex; review 13b-10): whoever holds the mutex
@@ -799,6 +828,11 @@ pub(crate) struct LsmAuthority {
     flush: std::sync::Mutex<FlushState>,
     compaction: [std::sync::Mutex<CompactionState>; 2],
     next_token: AtomicU64,
+    /// The WAL position ([`LsmEnv::wal_position`]) at which the installed entry's
+    /// `replay_from` was set: the WAL this table holds back starts there (work item 9). Raised
+    /// by durable flush installs (the frozen memtable's `freeze_wal`) and by checkpoint
+    /// installs that raise `replay_from` to their `C` (the capture's position).
+    replay_wal: AtomicU64,
     /// Durable flush installs are allowed (after recovery's re-persist, or at creation).
     storage: AtomicBool,
     flushes: AtomicU64,
@@ -933,6 +967,7 @@ impl LsmAuthority {
             flush: std::sync::Mutex::new(FlushState::default()),
             compaction: Default::default(),
             next_token: AtomicU64::new(1),
+            replay_wal: AtomicU64::new(0),
             storage: AtomicBool::new(false),
             flushes: AtomicU64::new(0),
             compactions: AtomicU64::new(0),
@@ -1099,6 +1134,7 @@ impl LsmAuthority {
             freeze_ts,
             next_sequence: self.committed_next.load(Ordering::Relaxed),
             live_bytes: self.live_bytes.load(Ordering::Relaxed),
+            freeze_wal: self.env.wal_position(),
             token: self.next_token.fetch_add(1, Ordering::Relaxed),
         });
         self.publish_mem(Self::mem_root(w), Some(frozen));
@@ -1499,6 +1535,7 @@ impl LsmAuthority {
                 live_bytes: f.live_bytes,
             };
             let entry = self.install_edit(&mut m, &edit)?;
+            self.replay_wal.fetch_max(f.freeze_wal, Ordering::Relaxed);
             self.installed_locked(&entry, &handles, Some(f.token));
         } else {
             // Step 0: in memory only; the runs join the `Version` in front of level 0.
@@ -1655,6 +1692,36 @@ impl LsmAuthority {
         }
     }
 
+    /// Compacts every level-0 run of `tree` into level 1 whatever the score, to completion
+    /// (measurement only, `EngineInner::lsm_drain_level0`): waits for the tree's compaction
+    /// mutex, finishes a compaction in progress first. Returns whether one was installed.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::compact`].
+    pub(crate) fn compact_level0(
+        &self,
+        tree: Tree,
+        manifest: &std::sync::Mutex<Checkpointer>,
+    ) -> Result<bool> {
+        {
+            let _rank = crate::locks::ranked(rank::MAINTENANCE);
+            let mut state = std_lock(&self.compaction[tree_index(tree)]);
+            if state.job.is_none() {
+                let root = self.load();
+                if root.uninstalled > 0 || std_lock(&self.durability).component.is_none() {
+                    return Ok(false);
+                }
+                let h = Timestamp::new(self.lower.load(Ordering::Acquire));
+                let Some(plan) = Picker::level0(root.version.tree(tree), h) else {
+                    return Ok(false);
+                };
+                state.job = Some(Compaction::new(plan, &self.config.compaction()));
+            }
+        }
+        self.compact(tree, manifest)
+    }
+
     /// One step of `tree`'s compaction (storage step 4; review 13b-2.5): continue the
     /// in-progress one, or pick one, or install it once done. Each step reads at most 1 024
     /// input entries and writes at most one block. A **task** step skips while another holder
@@ -1697,8 +1764,10 @@ impl LsmAuthority {
             }
             let h = Timestamp::new(self.lower.load(Ordering::Acquire));
             let levels = root.version.tree(tree).clone();
+            // Work item 9: writes since the last flush suppress level-0 push-downs.
+            let traffic = root.mem.first_ts.is_some() || !root.frozen.is_empty();
             drop(root);
-            let Some(plan) = state.picker.pick(&levels, h, &config) else {
+            let Some(plan) = state.picker.pick_with(&levels, h, &config, traffic) else {
                 return Ok(CompactStep::Nothing);
             };
             state.job = Some(Compaction::new(plan, &config));
@@ -2154,24 +2223,50 @@ impl Authority for LsmAuthority {
     }
 
     fn begin_checkpoint(&self, ts: Timestamp, next_sequence: u64) -> CheckpointTicket {
-        {
+        // Work item 9: the active memtable is frozen only if the table has no entry yet (its
+        // creating `Replace` must cover everything up to `C`), before the storage starts
+        // (recovery's re-persist names the replayed tail), if uninstalled runs exist (their
+        // naming edit raises `replay_from` to `C`), or if it holds back at least half of
+        // `checkpoint_wal_bytes` of WAL. Otherwise it stays active and the ticket keeps the
+        // WAL: `replay_from` is not raised past it.
+        let needs_write = std_lock(&self.durability).component.is_none();
+        let root = self.load();
+        let uninstalled = root.uninstalled > 0;
+        // The WAL the table holds back starts where its `replay_from` will be after this
+        // checkpoint's flushes: the newest frozen memtable's freeze point, else the entry's.
+        let base = root
+            .frozen
+            .first()
+            .map_or(self.replay_wal.load(Ordering::Relaxed), |f| f.freeze_wal);
+        drop(root);
+        let wal = self.env.wal_position();
+        let keeps_wal = {
             let mut w = self.locks.lock(&self.writer, LockClass::Authority);
             debug_assert_eq!(
                 self.applied.load(Ordering::Relaxed),
                 ts.get(),
                 "the capture is at the last applied commit"
             );
-            if !(w.rows.is_empty() && w.keys.is_empty()) {
+            let empty = w.rows.is_empty() && w.keys.is_empty();
+            let lag = wal.saturating_sub(base);
+            let keep = !empty
+                && !needs_write
+                && !uninstalled
+                && self.storage_started()
+                && lag < self.config.checkpoint_wal_bytes / 2;
+            if !empty && !keep {
                 self.freeze_locked(&mut w, ts);
             }
-        }
+            keep
+        };
         let token = self.next_token.fetch_add(1, Ordering::Relaxed);
         let live = self.live_bytes.load(Ordering::Relaxed);
-        let needs_write = {
-            let mut d = std_lock(&self.durability);
-            d.capture = Some((token, live));
-            d.component.is_none()
-        };
+        std_lock(&self.durability).capture = Some(Capture {
+            token,
+            ts,
+            live,
+            wal,
+        });
         // Uninstalled runs are read from the published root (review of 13b item 1, finding 1).
         let root = self.load();
         let dirty = needs_write || !root.frozen.is_empty() || root.uninstalled > 0;
@@ -2180,6 +2275,7 @@ impl Authority for LsmAuthority {
             next_sequence,
             dirty,
             token,
+            keeps_wal,
         }
     }
 
@@ -2208,12 +2304,22 @@ impl Authority for LsmAuthority {
         let (_m, _mrank) = lock_manifest(manifest);
         let d = std_lock(&self.durability);
         let live = match d.capture {
-            Some((token, live)) if token == ticket.token => live,
+            Some(c) if c.token == ticket.token => c.live,
             _ => {
                 debug_assert!(false, "engine bug: a ticket without its capture");
                 self.live_bytes.load(Ordering::Relaxed)
             }
         };
+        if ticket.keeps_wal {
+            // Work item 9: the active memtable was not frozen at `C`, so `replay_from` stays
+            // at the newest flushed freeze point (the flushes above installed their own). No
+            // uninstalled run existed at the capture, and a table with an entry gains none.
+            debug_assert!(d.component.is_some() && d.uninstalled.is_empty());
+            return Ok(ComponentEdit::RaiseReplayFrom {
+                ts: Timestamp::ZERO,
+                next_sequence: 0,
+            });
+        }
         let named: Vec<&Uninstalled> = d
             .uninstalled
             .iter()
@@ -2261,7 +2367,14 @@ impl Authority for LsmAuthority {
 
     fn installed(&self, entry: &TableComponent) {
         match entry {
-            TableComponent::Lsm(e) => self.installed_locked(e, &[], None),
+            TableComponent::Lsm(e) => {
+                // A checkpoint that raised the entry to its `C` moves the table's WAL position.
+                let capture = std_lock(&self.durability).capture;
+                if let Some(c) = capture.filter(|c| e.replay_from >= c.ts) {
+                    self.replay_wal.fetch_max(c.wal, Ordering::Relaxed);
+                }
+                self.installed_locked(e, &[], None);
+            }
             TableComponent::FullState(_) => {
                 unreachable!(
                     "engine bug: a full-state entry for LSM table {}",

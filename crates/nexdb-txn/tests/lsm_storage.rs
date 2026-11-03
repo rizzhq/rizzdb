@@ -294,7 +294,8 @@ fn a_fresh_table_with_tiny_memtables_takes_thousands_of_commits() {
         nexdb_log::wal::list_segments(&vfs).unwrap()[0].0 > first_segment,
         "the WAL is released"
     );
-    e.checkpoint().unwrap();
+    // Work item 9: a flushing checkpoint, so the reopen replays nothing.
+    e.checkpoint_flushing().unwrap();
     assert_eq!(e.lsm_status(t).unwrap().uninstalled, 0);
     drop(e);
     let e = Engine::open(shared(&vfs), cfg).unwrap();
@@ -336,10 +337,17 @@ fn the_age_rule_freezes_and_flushes_an_old_memtable() {
         insert(&e, TableId::ZERO, k * 10..k * 10 + 1);
     }
     e.checkpoint().unwrap();
+    // Work item 9: the checkpoint keeps the later commits' small memtable in the WAL, so the
+    // WAL is released up to the age flush's freeze point: no segment before the one holding
+    // the first later commit is kept.
     let segments = nexdb_log::wal::list_segments(&vfs).unwrap();
     assert!(
-        segments[0].0 > committed,
-        "the WAL holding the entry is released"
+        segments.len() < 2 || segments[1].0 > committed.next(),
+        "the WAL holding the entry is released: {segments:?}"
+    );
+    assert!(
+        lsm_entry(&e, t).replay_from < e.visible_ts(),
+        "the later commits are held"
     );
 }
 
@@ -637,6 +645,8 @@ fn a_failed_checkpoint_retires_no_durably_installed_run() {
     insert(&e, t, 0..20);
     insert(&e, z, 0..2);
     assert!(e.lsm_freeze(t).unwrap());
+    // Work item 9: frozen, so `z` is dirty and its `write_checkpoint` (which fails) runs.
+    assert!(e.lsm_freeze(z).unwrap());
     faults.fail_reads(true);
     assert!(e.checkpoint().is_err());
     faults.fail_reads(false);
@@ -1045,6 +1055,9 @@ fn a_panicked_checkpoint_task_hands_its_checkpoints_to_the_storage_tasks() {
     eventually("the checkpoint task panicked", || {
         e.lsm_stats().checkpoint_task_dead
     });
+    // The task marks itself dead before it resumes the panic, so the executor records the
+    // panic a moment later (a race found in work item 9's definition-of-done run).
+    eventually("the executor recorded the panic", || x.panics().len() == 1);
     let panics = x.panics();
     assert_eq!(panics.len(), 1, "{panics:?}");
     assert!(panics[0].contains("injected"), "{panics:?}");
