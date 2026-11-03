@@ -1248,12 +1248,33 @@ impl EngineInner {
         self.authority(table).map_or(0, |a| a.key_count())
     }
 
-    /// The latest committed version of every live row with its commit timestamp.
+    /// The latest committed version of every live row with its commit timestamp, at
+    /// `visible_ts`, read in chunks from a read-only pin (tests and measurements).
     pub fn latest_versions(
         &self,
         table: TableId,
     ) -> Vec<(nexdb_core::RowId, Timestamp, nexdb_core::Row)> {
-        self.authority(table).map_or_else(Vec::new, |a| a.latest())
+        let Some(authority) = self.authority(table) else {
+            return Vec::new();
+        };
+        // A read-only pin keeps the snapshot readable between chunks: an unpinned chunked scan
+        // could lose versions to a commit and a GC step in between (review finding 3).
+        let pin = SnapshotRegistry::pin_current(
+            &self.registry,
+            &self.visible_ts,
+            PinKind::ReadOnly,
+            &*self.config.clock,
+        );
+        let mut rows = Vec::new();
+        let mut after = None;
+        loop {
+            let chunk = authority.scan_chunk(pin.ts(), after, self.work_batch());
+            rows.extend(chunk.rows);
+            match chunk.resume_after {
+                Some(id) => after = Some(id),
+                None => return rows,
+            }
+        }
     }
 
     /// Number of versions held for a table (tests and measurements).
