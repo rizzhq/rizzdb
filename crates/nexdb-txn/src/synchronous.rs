@@ -127,6 +127,11 @@ pub struct SyncStats {
     pub forced_attaches: StdAtomicU64,
     /// Most records one such forced attach applied under the commit section.
     pub max_forced_attach_records: StdAtomicU64,
+    /// Handovers restarted (after `rebuild_backoff`) because the last attach attempt found more
+    /// than 4 N mutations queued (code review of item 8, finding 1).
+    pub attach_overflows: StdAtomicU64,
+    /// Most mutations one forced attach applied under the commit section (≤ 4 N).
+    pub max_forced_attach_mutations: StdAtomicU64,
     /// Committers that waited for a maintenance install (maintenance priority).
     pub priority_waits: StdAtomicU64,
     /// Generation swaps installed (compactions and rewrites; Phase 11 spec, "Generation
@@ -143,7 +148,8 @@ pub struct SyncStats {
     pub follower_registrations: StdAtomicU64,
     /// Registrations retried because more than N entries were behind.
     pub registration_retries: StdAtomicU64,
-    /// Most entries a follower registration copied under the commit section (≤ N).
+    /// Most entries a follower registration copied under the commit section (≤ N, except a
+    /// forced registration: see `max_forced_tail`).
     pub max_follower_tail: StdAtomicU64,
     /// Registrations that copied more than N entries: the last of
     /// `REGISTRATION_ATTEMPTS` (3) attempts copies the whole remaining tail, so a swap cannot
@@ -250,6 +256,25 @@ impl Drop for Episode<'_> {
 }
 
 impl SyncStats {
+    /// Resets the per-event maxima (measurement windows). `max_seal` is not reset: it
+    /// reports the writers' lifetime maxima.
+    pub fn reset_maxima(&self) {
+        for m in [
+            &self.max_attach_records,
+            &self.max_forced_attach_records,
+            &self.max_forced_attach_mutations,
+            &self.max_swap_rounds,
+            &self.max_follower_tail,
+            &self.max_forced_tail,
+            &self.max_registration_attempts,
+            &self.max_run_install,
+            &self.max_prune_install,
+            &self.max_prune_containers,
+        ] {
+            m.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     /// Records one index prune install: codes handled, containers and nodes copied.
     pub(crate) fn record_prune_install(&self, codes: usize, containers: u64, nodes: u64) {
         let relaxed = std::sync::atomic::Ordering::Relaxed;

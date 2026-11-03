@@ -7,7 +7,7 @@ use std::sync::Arc;
 use nexdb_log::Record;
 
 use crate::locks::{LockClass, LockStats, Timed};
-use crate::sync::{AtomicBool, Mutex, MutexGuard, Ordering};
+use crate::sync::{AtomicBool, AtomicU64, Mutex, MutexGuard, Ordering};
 
 /// One consumer's bounded queue. Pushed to inside the commit section; if it is full the
 /// subscription is disconnected and never receives anything again, and the committer never
@@ -17,6 +17,8 @@ pub struct Subscription {
     queue: Mutex<VecDeque<Arc<Record>>>,
     capacity: usize,
     disconnected: AtomicBool,
+    /// Mutations of the queued records (changed under the queue lock).
+    mutations: AtomicU64,
     /// Lock statistics of the owning engine (ADR 0019).
     locks: std::sync::Arc<LockStats>,
 }
@@ -34,6 +36,7 @@ impl Subscription {
             queue: Mutex::new(VecDeque::new()),
             capacity,
             disconnected: AtomicBool::new(false),
+            mutations: AtomicU64::new(0),
             locks,
         }
     }
@@ -51,8 +54,11 @@ impl Subscription {
         if queue.len() >= self.capacity {
             self.disconnected.store(true, Ordering::Release);
             queue.clear();
+            self.mutations.store(0, Ordering::Relaxed);
             return false;
         }
+        self.mutations
+            .fetch_add(mutations_of(&record), Ordering::Relaxed);
         queue.push_back(record);
         true
     }
@@ -62,13 +68,24 @@ impl Subscription {
         let mut queue = self.queue();
         let n = max.min(queue.len());
         queue.work(n);
-        queue.drain(..n).collect()
+        let taken: Vec<Arc<Record>> = queue.drain(..n).collect();
+        let m: u64 = taken.iter().map(|r| mutations_of(r)).sum();
+        self.mutations.fetch_sub(m, Ordering::Relaxed);
+        taken
+    }
+
+    /// Mutations of the queued records (the forced handover attach's cap).
+    pub(crate) fn queued_mutations(&self) -> u64 {
+        let _queue = self.queue();
+        self.mutations.load(Ordering::Relaxed)
     }
 
     /// Cancels the subscription: the next publish drops it (Phase 5, `rebuild_index`).
     pub(crate) fn cancel(&self) {
         self.disconnected.store(true, Ordering::Release);
-        self.queue().clear();
+        let mut queue = self.queue();
+        queue.clear();
+        self.mutations.store(0, Ordering::Relaxed);
     }
 
     /// Whether the subscription fell behind and was dropped, or was cancelled.
@@ -84,5 +101,13 @@ impl Subscription {
     /// Whether no records are queued.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+}
+
+/// Mutations of a record (catalog records: none).
+fn mutations_of(record: &Record) -> u64 {
+    match record {
+        Record::Commit(c) => u64::try_from(c.mutations.len()).unwrap_or(u64::MAX),
+        Record::Catalog(_) => 0,
     }
 }
