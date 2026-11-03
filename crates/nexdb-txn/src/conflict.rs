@@ -81,7 +81,13 @@ impl ConflictTable {
     /// Removes at most `max` entries recorded at or below `horizon`, oldest first; a row or key
     /// entry is removed only if it still holds that timestamp (a newer write stays). Returns the
     /// number of entries popped.
+    ///
+    /// Only the commit section prunes (ADR 0017 amendment 6; asserted in debug builds).
     pub fn prune(&mut self, horizon: Timestamp, max: usize) -> usize {
+        debug_assert!(
+            crate::locks::in_commit_section(),
+            "the recent-change table is pruned only inside the commit section"
+        );
         let mut popped = 0;
         while popped < max {
             let Some((ts, entries)) = self.by_ts.front_mut() else {
@@ -158,6 +164,7 @@ mod tests {
     /// Pruning removes an entry only if no newer write replaced it (spec review B2).
     #[test]
     fn prune_keeps_newer_writes() {
+        let _section = crate::locks::enter_commit_section();
         let mut c = ConflictTable::default();
         let k = Value::Int64(1);
         c.record(ts(2), [(T, r(0), k.clone())]);
@@ -172,6 +179,7 @@ mod tests {
     /// At most `max` entries per call, resuming inside a commit's entries.
     #[test]
     fn prune_is_bounded() {
+        let _section = crate::locks::enter_commit_section();
         let mut c = ConflictTable::default();
         let keys: Vec<Value> = (0..5).map(Value::Int64).collect();
         c.record(ts(2), (0..5).map(|i| (T, r(i), keys[i as usize].clone())));
@@ -186,6 +194,7 @@ mod tests {
     /// commit behind keeps the table at about two commits' entries (review finding 1).
     #[test]
     fn bulk_load_stays_bounded() {
+        let _section = crate::locks::enter_commit_section();
         let mut c = ConflictTable::default();
         let per_commit: u64 = 5_000;
         let budget = prune_budget(PRUNE_BATCH, 5_000);

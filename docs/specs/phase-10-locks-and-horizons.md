@@ -835,7 +835,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
 | 1 | Clock seam (`MonoTime`, `Clock`, `SystemClock`, `SimClock`), disallowed `Instant::now`/`SystemTime::now`; `TxnKind`, `PinKind`, `begin_read_only`, `ReadTxn` alias, `Error::ReadOnlyTransaction`; registry v2 entries with kind and creation time; `horizons()`; GC publishes the conflict horizon and prunes at the version horizon; maintenance pins | Exit criteria 1, 2 | — | Implemented | 904abac |
-| 2 | Read-write hard limit: `PinState`, exclusion (≤ N per registry hold), read guard (enter/leave) on every read and write, cross-check and coverage assertion under the guard, `expect`s replaced, commit order (prune → liveness → validate), `PinPolicy::read_write_limit`; loom models 1–3 (model 1 over chunked reads); sim-clock RW tests | Exit criterion 3 | 1, 3 | Pending | |
+| 2 | Read-write hard limit: `PinState`, exclusion (≤ N per registry hold), read guard (enter/leave) on every read and write, cross-check and coverage assertion under the guard, `expect`s replaced, commit order (prune → liveness → validate), `PinPolicy::read_write_limit`; loom models 1–3 (model 1 over chunked reads); sim-clock RW tests | Exit criterion 3 | 1, 3 | Implemented | |
 | 3 | Chunked authority reads: `RowChunk`, `scan_chunk`, chunked `scan`/`scan_key_range`, `key_owner`, the all-builds `IN_COMMIT_SECTION` flag and the commit-section read assertion, O(1) counters, `work_batch`; builds read in chunks; loom `chunked_scan`; read-guard loom model extended to chunked scans once item 2 lands | Exit criterion 5; part of 9 | 1 | Implemented | 095f0c9 |
 | 4 | Reference authority change list and incremental GC (`prune(h, max) -> PruneStep`, GC mutex), `live_bytes`, `retained_bytes`, `row_len`; P0 full prune kept as oracle; proptests; read-guard loom model extended to a GC step | Part of 7 | 2, 3 | Pending | |
 | 5 | Retention budget and revocation: `PinPolicy` budget and guarantee, `revoke_horizon_holder`, GC budget loop, pending-compaction cancellation, per-purpose pin ages, `RetentionStats`; sim-clock RO and cancellation tests; retained-bytes proptest | Exit criterion 4 | 2, 4 | Pending | |
@@ -895,6 +895,32 @@ Clarifications made during implementation (added by implementation commits).
   `scan_chunk` the chains walked; `scan_key_range` the keys walked per hold.
 - `retained_at` (removed by item 7) also asserts that it runs outside the commit section.
 - Under `--cfg loom` the flag is a `loom::thread_local!` (loom threads share an OS thread).
+
+**Item 2** (decided by agent judgment (delegated 2026-11-02)):
+
+- The read guard wraps every `Txn` method that returns a `Result` (reads, projection and
+  index paths, the scan references, `table`, `table_def`, and the writes). `projection`,
+  `index`, `projections_of` and `indexes_of` return `Option`/`Vec` and stay unguarded: the
+  catalog is never pruned, and a `Result` would ripple into the query crate's `Reader`
+  trait. Writes run their checks inside the guard and buffer only after the leave check
+  passed, so a write that fails as too old buffers nothing.
+- The lower-bound coverage assertion runs in `Txn::guarded` for the direct table reads
+  (`get`, `get_by_pk`, `scan`, `scan_range`), debug builds only, after a successful read;
+  both authorities' `check_covered` now assert only `ts <= applied_through`.
+- In debug builds the commit re-checks liveness right after the cross-check and fails with
+  `SnapshotTooOld` if the pin was excluded during it (the verdict is then skipped). Release
+  builds have no cross-check and no second check.
+- Commit steps 2–3 are `txn::prune_then_check_liveness`, shared by `commit_traced` and the
+  loom model; `ConflictTable::prune` debug-asserts that it runs inside the commit section.
+  In `loom_expired_commit_never_validates_against_a_pruned_table` GC excludes the expired
+  pin through `horizons()` and the commit's liveness only reads the exclusion (an owner that
+  has not looked at the clock, the case where the order matters). Both new models were
+  checked by hand to fail without the leave check and with liveness before the prune.
+- `Engine::horizons()` is the GC call (it excludes expired read-write pins too);
+  `SnapshotRegistry::horizon()` computes without excluding (only used by tests).
+- An exclusion batch stores, in each excluded pin, the version horizon computed after the
+  whole batch was removed.
+- `PinPolicy` is introduced with `read_write_limit`; item 5 adds the guarantee and budget.
 
 ## Review log
 

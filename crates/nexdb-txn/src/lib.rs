@@ -46,6 +46,23 @@ use crate::reference::RefAuthority;
 use crate::store::{CatalogEntry, IndexEntry, ProjectionEntry, Store, apply_ddl_and_publish};
 use crate::sync::{Arc, AtomicBool, AtomicU64, Ordering, RwLock, write};
 
+/// How long snapshots may live (ADR 0017, "Pin policy").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PinPolicy {
+    /// Hard age limit of a read-write transaction (default 15 minutes): past it, its next
+    /// operation and its commit fail with `SnapshotTooOld`, and GC excludes its pin from both
+    /// horizons.
+    pub read_write_limit: std::time::Duration,
+}
+
+impl Default for PinPolicy {
+    fn default() -> Self {
+        Self {
+            read_write_limit: std::time::Duration::from_secs(15 * 60),
+        }
+    }
+}
+
 /// Engine configuration.
 #[derive(Clone)]
 pub struct EngineConfig {
@@ -75,6 +92,8 @@ pub struct EngineConfig {
     /// prunes, checkpoint reads; default [`locks::WORK_BOUND`], ADR 0019); tests lower it.
     #[doc(hidden)]
     pub work_batch: usize,
+    /// Snapshot age limits (ADR 0017).
+    pub pin_policy: PinPolicy,
     /// Monotonic time for pin ages and timeouts (ADR 0017 clock seam); tests pass a
     /// [`SimClock`].
     pub clock: std::sync::Arc<dyn Clock>,
@@ -92,6 +111,7 @@ impl Default for EngineConfig {
             lock_stats: false,
             conflict_prune_batch: conflict::PRUNE_BATCH,
             work_batch: locks::WORK_BOUND,
+            pin_policy: PinPolicy::default(),
             clock: std::sync::Arc::new(SystemClock::new()),
         }
     }
@@ -109,6 +129,7 @@ impl std::fmt::Debug for EngineConfig {
             .field("lock_stats", &self.lock_stats)
             .field("conflict_prune_batch", &self.conflict_prune_batch)
             .field("work_batch", &self.work_batch)
+            .field("pin_policy", &self.pin_policy)
             .field("clock", &self.clock)
             .finish()
     }
@@ -234,14 +255,14 @@ pub struct EngineInner {
     pub(crate) visible_ts: AtomicU64,
     /// The highest conflict horizon GC published; commits prune the recent-change table up to
     /// it (ADR 0017). GC never takes the commit mutex.
-    pub(crate) conflict_horizon: std::sync::atomic::AtomicU64,
+    pub(crate) conflict_horizon: AtomicU64,
     /// The catalog and every table's authority (Phase 8: a catalog lock, not held across row
     /// work).
     pub(crate) store: RwLock<Store>,
     /// Lock wait and hold statistics (ADR 0019), shared with authorities, the registry and
     /// subscriptions.
     pub(crate) locks: std::sync::Arc<locks::LockStats>,
-    registry: Arc<SnapshotRegistry>,
+    pub(crate) registry: Arc<SnapshotRegistry>,
     next_txn_id: AtomicU64,
 }
 
@@ -346,7 +367,7 @@ impl EngineInner {
             }),
             poisoned: AtomicBool::new(false),
             visible_ts: AtomicU64::new(visible),
-            conflict_horizon: std::sync::atomic::AtomicU64::new(0),
+            conflict_horizon: AtomicU64::new(0),
             store: RwLock::new(store),
             registry: SnapshotRegistry::with_locks(locks.clone()),
             locks,
@@ -650,7 +671,11 @@ impl EngineInner {
 
     /// Both GC horizons, computed now (ADR 0017).
     pub fn horizons(&self) -> Horizons {
-        self.registry.horizons(&self.visible_ts)
+        self.registry.horizons(
+            &self.visible_ts,
+            self.clock().now(),
+            self.config.pin_policy.read_write_limit,
+        )
     }
 
     /// The version horizon (the oldest pin of any kind, or `visible_ts`).
@@ -921,7 +946,7 @@ impl EngineInner {
     /// Publishes the conflict horizon (commits prune the recent-change table up to it) and
     /// reclaims versions below the version horizon (ADR 0017).
     pub fn gc(&self) -> GcStats {
-        let horizons = self.registry.horizons(&self.visible_ts);
+        let horizons = self.horizons(); // excludes expired read-write pins
         self.conflict_horizon.fetch_max(
             horizons.conflict.get(),
             std::sync::atomic::Ordering::Release,

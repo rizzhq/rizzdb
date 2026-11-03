@@ -14,8 +14,8 @@ use std::time::Duration;
 use nexdb_core::{Error, Result, Timestamp};
 
 use crate::clock::{Clock, MonoTime};
-use crate::locks::{LockClass, LockStats};
-use crate::sync::{Arc, AtomicU64, Mutex, MutexGuard, Ordering};
+use crate::locks::{LockClass, LockStats, WORK_BOUND};
+use crate::sync::{Arc, AtomicBool, AtomicU64, Mutex, MutexGuard, Ordering};
 
 /// Why the engine pins a snapshot for itself (ADR 0017: maintenance pins).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -74,9 +74,20 @@ pub struct PinAges {
     pub checkpoint: PinAge,
 }
 
+/// Liveness of a pin, shared by the pin and its registry entry (Phase 10 spec, "Snapshot
+/// registry v2"). Set once, under the registry lock, when the pin is excluded.
+#[derive(Debug, Default)]
+pub(crate) struct PinState {
+    /// Set (Release) after `horizon`; read with Acquire.
+    excluded: AtomicBool,
+    /// The version horizon right after the exclusion.
+    horizon: AtomicU64,
+}
+
 #[derive(Debug)]
 struct Entry {
     created: MonoTime,
+    state: Arc<PinState>,
 }
 
 /// The pins, behind the registry mutex. Keys are `(ts, id)`; `begin` pins `visible_ts` and
@@ -99,12 +110,28 @@ impl Pins {
         }
     }
 
-    fn add(&mut self, ts: u64, kind: PinKind, created: MonoTime) -> u64 {
+    fn add(&mut self, ts: u64, kind: PinKind, created: MonoTime) -> (u64, Arc<PinState>) {
         let id = self.next_id;
         self.next_id += 1;
-        self.map(kind).insert((ts, id), Entry { created });
+        let state = Arc::new(PinState::default());
+        let entry = Entry {
+            created,
+            state: state.clone(),
+        };
+        self.map(kind).insert((ts, id), entry);
         self.by_age.entry(kind).or_default().insert((created, id));
-        id
+        (id, state)
+    }
+
+    /// Marks removed entries excluded: stores the version horizon computed after their
+    /// removal, then `excluded` (Release), so a reader that sees the flag sees the horizon.
+    fn mark_excluded(&self, excluded: &[Entry], visible: u64) -> Timestamp {
+        let horizon = self.horizons(visible).version;
+        for entry in excluded {
+            entry.state.horizon.store(horizon.get(), Ordering::Relaxed);
+            entry.state.excluded.store(true, Ordering::Release);
+        }
+        horizon
     }
 
     /// Removes the entry `(ts, id)` of `kind`, if present.
@@ -152,13 +179,16 @@ pub struct SnapshotRegistry {
     locks: std::sync::Arc<LockStats>,
 }
 
-/// Keeps a snapshot pinned until dropped.
+/// Keeps a snapshot pinned until dropped or excluded (an expired read-write pin, a revoked
+/// read-only pin). An excluded pin counts in neither horizon; its owner's reads fail with
+/// `SnapshotTooOld` (the read guard, Phase 10 spec).
 #[derive(Debug)]
 pub struct SnapshotPin {
     ts: Timestamp,
     id: u64,
     kind: PinKind,
     created: MonoTime,
+    state: Arc<PinState>,
     registry: Arc<SnapshotRegistry>,
 }
 
@@ -177,13 +207,35 @@ impl SnapshotPin {
     pub fn created(&self) -> MonoTime {
         self.created
     }
+
+    /// Whether the registry excluded the pin (Acquire: the prunes that relied on the exclusion
+    /// happen after it).
+    pub fn excluded(&self) -> bool {
+        self.state.excluded.load(Ordering::Acquire)
+    }
+
+    /// `Ok` while the pin is live, else `SnapshotTooOld` with the horizon stored at the
+    /// exclusion. Both ends of the read guard (Phase 10 spec, "Liveness of a snapshot").
+    pub fn check_live(&self) -> Result<()> {
+        if !self.excluded() {
+            return Ok(());
+        }
+        Err(Error::SnapshotTooOld {
+            requested: self.ts,
+            horizon: Timestamp::new(self.state.horizon.load(Ordering::Relaxed)),
+        })
+    }
 }
 
 impl Drop for SnapshotPin {
     fn drop(&mut self) {
+        // An excluded pin is no longer registered.
         let mut pins = self.registry.pins();
         let removed = pins.remove(self.kind, self.ts.get(), self.id);
-        debug_assert!(removed.is_some(), "a pin is registered until dropped");
+        debug_assert!(
+            removed.is_some() || self.excluded(),
+            "a live pin is registered"
+        );
     }
 }
 
@@ -216,12 +268,13 @@ impl SnapshotRegistry {
         let mut pins = this.pins();
         let ts = visible.load(Ordering::Acquire);
         let created = clock.now();
-        let id = pins.add(ts, kind, created);
+        let (id, state) = pins.add(ts, kind, created);
         SnapshotPin {
             ts: Timestamp::new(ts),
             id,
             kind,
             created,
+            state,
             registry: this.clone(),
         }
     }
@@ -251,25 +304,62 @@ impl SnapshotRegistry {
             });
         }
         let created = clock.now();
-        let id = pins.add(ts.get(), kind, created);
+        let (id, state) = pins.add(ts.get(), kind, created);
         Ok(SnapshotPin {
             ts,
             id,
             kind,
             created,
+            state,
             registry: this.clone(),
         })
     }
 
-    /// Both horizons, computed now.
-    pub fn horizons(&self, visible: &AtomicU64) -> Horizons {
-        let pins = self.pins();
-        pins.horizons(visible.load(Ordering::Acquire))
+    /// Excludes every read-write pin older than `limit` at `now`, then returns both horizons
+    /// (ADR 0017). Expired pins form a prefix of `read_write` (it is in creation order); at
+    /// most [`WORK_BOUND`] are excluded per registry hold, so a long prefix takes several
+    /// holds before the horizons are returned (ADR 0019).
+    pub fn horizons(&self, visible: &AtomicU64, now: MonoTime, limit: Duration) -> Horizons {
+        loop {
+            let mut pins = self.pins();
+            let visible = visible.load(Ordering::Acquire);
+            let expired: Vec<(u64, u64)> = pins
+                .read_write
+                .iter()
+                .take(WORK_BOUND)
+                .take_while(|(_, e)| now.saturating_since(e.created) > limit)
+                .map(|(key, _)| *key)
+                .collect();
+            let full = expired.len() == WORK_BOUND;
+            let removed: Vec<Entry> = expired
+                .iter()
+                .filter_map(|(ts, id)| pins.remove(PinKind::ReadWrite, *ts, *id))
+                .collect();
+            pins.mark_excluded(&removed, visible);
+            pins.work(removed.len());
+            if !full {
+                return pins.horizons(visible);
+            }
+        }
     }
 
-    /// The version horizon: the oldest pin of any kind, or `visible_ts` when nothing is pinned.
+    /// Excludes `pin` (its owner found it expired) if it is still registered; returns the
+    /// horizon stored at its exclusion.
+    pub fn exclude(&self, pin: &SnapshotPin, visible: &AtomicU64) -> Timestamp {
+        let mut pins = self.pins();
+        if let Some(entry) = pins.remove(pin.kind, pin.ts.get(), pin.id) {
+            let horizon = pins.mark_excluded(&[entry], visible.load(Ordering::Acquire));
+            pins.work(1);
+            return horizon;
+        }
+        Timestamp::new(pin.state.horizon.load(Ordering::Relaxed))
+    }
+
+    /// The version horizon without excluding anything: the oldest pin of any kind, or
+    /// `visible_ts` when nothing is pinned.
     pub fn horizon(&self, visible: &AtomicU64) -> Timestamp {
-        self.horizons(visible).version
+        let pins = self.pins();
+        pins.horizons(visible.load(Ordering::Acquire)).version
     }
 
     /// The oldest pin age and the pin count per kind and maintenance purpose.
@@ -367,13 +457,101 @@ mod tests {
             version: Timestamp::new(version),
             conflict: Timestamp::new(conflict),
         };
-        assert_eq!(r.horizons(&visible), h(2, 6));
+        assert_eq!(r.horizons(&visible, clock.now(), Duration::MAX), h(2, 6));
         drop(ro);
-        assert_eq!(r.horizons(&visible), h(4, 6));
+        assert_eq!(r.horizons(&visible, clock.now(), Duration::MAX), h(4, 6));
         drop(rw);
-        assert_eq!(r.horizons(&visible), h(4, 9));
+        assert_eq!(r.horizons(&visible, clock.now(), Duration::MAX), h(4, 9));
         drop(build);
-        assert_eq!(r.horizons(&visible), h(9, 9));
+        assert_eq!(r.horizons(&visible, clock.now(), Duration::MAX), h(9, 9));
+    }
+
+    const LIMIT: Duration = Duration::from_secs(10);
+
+    /// Expired read-write pins form a prefix and are excluded by `horizons`; read-only and
+    /// maintenance pins never expire; an excluded pin reports `SnapshotTooOld` with the horizon
+    /// after its exclusion, and dropping it is harmless.
+    #[test]
+    fn expired_read_write_pins_are_excluded() {
+        let clock = SimClock::new();
+        let visible = AtomicU64::new(2);
+        let r = SnapshotRegistry::new();
+        let old_rw = SnapshotRegistry::pin_current(&r, &visible, RW, &*clock);
+        let old_ro = SnapshotRegistry::pin_current(&r, &visible, RO, &*clock);
+        visible.store(4, Ordering::Release);
+        clock.advance(Duration::from_secs(5));
+        let young_rw = SnapshotRegistry::pin_current(&r, &visible, RW, &*clock);
+        visible.store(6, Ordering::Release);
+        clock.advance(LIMIT); // old pins are 15 s old, the young one exactly LIMIT
+        let h = r.horizons(&visible, clock.now(), LIMIT);
+        assert_eq!(
+            h,
+            Horizons {
+                version: Timestamp::new(2),
+                conflict: Timestamp::new(4)
+            },
+            "the read-only pin still holds the version horizon"
+        );
+        assert!(old_rw.excluded() && !young_rw.excluded() && !old_ro.excluded());
+        assert_eq!(
+            old_rw.check_live(),
+            Err(Error::SnapshotTooOld {
+                requested: Timestamp::new(2),
+                horizon: Timestamp::new(2)
+            })
+        );
+        assert_eq!(r.pin_count(), 2);
+        clock.advance(Duration::from_nanos(1));
+        drop(old_ro);
+        assert_eq!(
+            r.horizons(&visible, clock.now(), LIMIT),
+            Horizons {
+                version: Timestamp::new(6),
+                conflict: Timestamp::new(6)
+            }
+        );
+        assert!(young_rw.excluded());
+        // `exclude` on an excluded pin returns its stored horizon.
+        assert_eq!(r.exclude(&old_rw, &visible), Timestamp::new(2));
+        drop((old_rw, young_rw));
+        assert_eq!(r.pin_count(), 0);
+        assert!(SnapshotRegistry::pin_at(&r, Timestamp::new(5), &visible, RO, &*clock).is_err());
+    }
+
+    /// `exclude` removes a pin its owner found expired; the horizon moves past it.
+    #[test]
+    fn exclude_by_owner() {
+        let clock = SimClock::new();
+        let visible = AtomicU64::new(3);
+        let r = SnapshotRegistry::new();
+        let a = SnapshotRegistry::pin_current(&r, &visible, RW, &*clock);
+        visible.store(7, Ordering::Release);
+        assert_eq!(r.exclude(&a, &visible), Timestamp::new(7));
+        assert!(a.excluded());
+        assert_eq!(r.horizon(&visible), Timestamp::new(7));
+    }
+
+    /// 3 000 expired read-write pins are excluded in registry holds of at most 1 024
+    /// exclusions each (review finding 4a; ADR 0019).
+    #[test]
+    fn long_expired_prefix_is_excluded_in_bounded_holds() {
+        let clock = SimClock::new();
+        let visible = AtomicU64::new(1);
+        let locks = std::sync::Arc::new(LockStats::new(true));
+        let r = SnapshotRegistry::with_locks(locks.clone());
+        let pins: Vec<SnapshotPin> = (0..3_000)
+            .map(|i| {
+                visible.store(i / 10 + 1, Ordering::Release);
+                SnapshotRegistry::pin_current(&r, &visible, RW, &*clock)
+            })
+            .collect();
+        clock.advance(LIMIT * 2);
+        let h = r.horizons(&visible, clock.now(), LIMIT);
+        assert_eq!(h.conflict, Timestamp::new(300));
+        assert!(pins.iter().all(SnapshotPin::excluded));
+        assert_eq!(r.pin_count(), 0);
+        let stats: BTreeMap<_, _> = locks.snapshot().into_iter().collect();
+        assert_eq!(stats[&LockClass::Registry].max_work, WORK_BOUND as u64);
     }
 
     #[test]
@@ -407,30 +585,48 @@ mod loom_tests {
     use super::*;
     use crate::clock::SimClock;
 
+    const LIMIT: Duration = Duration::from_secs(1);
+
     fn model(f: impl Fn() + Sync + Send + 'static) {
         let mut builder = loom::model::Builder::new();
         builder.preemption_bound = Some(3);
         builder.check(f);
     }
 
+    /// A registry with an expired read-write pin at 1 (`visible_ts` 1, clock past the limit).
+    fn with_expired_pin() -> (
+        Arc<AtomicU64>,
+        Arc<SnapshotRegistry>,
+        std::sync::Arc<SimClock>,
+        SnapshotPin,
+    ) {
+        let clock = SimClock::new();
+        let visible = Arc::new(AtomicU64::new(1));
+        let r = SnapshotRegistry::new();
+        let expired = SnapshotRegistry::pin_current(&r, &visible, PinKind::ReadWrite, &*clock);
+        clock.advance(LIMIT * 2);
+        (visible, r, clock, expired)
+    }
+
     /// (a) A pin that stays registered is never below a horizon computed concurrently with it:
     /// either the horizon came first (it was `visible_ts`, and the pin loads a value at least as
-    /// large) or the pin came first (the horizon is at most the pin).
+    /// large) or the pin came first (the horizon is at most the pin). Extended (Phase 10) with
+    /// an expired read-write pin the concurrent `horizons()` excludes.
     #[test]
     fn loom_pin_never_below_concurrent_horizon() {
         model(|| {
-            let clock = SimClock::new();
-            let visible = Arc::new(AtomicU64::new(1));
-            let r = SnapshotRegistry::new();
+            let (visible, r, clock, expired) = with_expired_pin();
             let (v1, r1, c1) = (visible.clone(), r.clone(), clock.clone());
             let pinner = loom::thread::spawn(move || {
                 SnapshotRegistry::pin_current(&r1, &v1, PinKind::ReadWrite, &*c1)
             });
             let v2 = visible.clone();
             let publisher = loom::thread::spawn(move || v2.store(2, Ordering::Release));
-            let horizons = r.horizons(&visible);
+            let horizons = r.horizons(&visible, clock.now(), LIMIT);
             publisher.join().unwrap();
             let pin = pinner.join().unwrap();
+            assert!(expired.excluded(), "the expired pin was excluded");
+            assert!(!pin.excluded(), "the new pin is young");
             assert!(
                 pin.ts() >= horizons.conflict && pin.ts() >= horizons.version,
                 "pin {:?} below horizons {horizons:?}",
@@ -439,13 +635,13 @@ mod loom_tests {
         });
     }
 
-    /// (b) Successive horizons never decrease while a pin comes and goes and commits publish.
+    /// (b) Successive horizons never decrease while a pin comes and goes, commits publish and
+    /// an expired pin is excluded (by GC or by its owner).
     #[test]
     fn loom_horizon_is_monotonic() {
         model(|| {
-            let clock = SimClock::new();
-            let visible = Arc::new(AtomicU64::new(1));
-            let r = SnapshotRegistry::new();
+            let (visible, r, clock, expired) = with_expired_pin();
+            let expired = Arc::new(expired);
             let (v1, r1, c1) = (visible.clone(), r.clone(), clock.clone());
             let pinner = loom::thread::spawn(move || {
                 drop(SnapshotRegistry::pin_current(
@@ -455,15 +651,19 @@ mod loom_tests {
                     &*c1,
                 ))
             });
-            let v2 = visible.clone();
-            let publisher = loom::thread::spawn(move || v2.store(2, Ordering::Release));
-            let first = r.horizons(&visible);
-            let second = r.horizons(&visible);
+            let (v2, r2, e2) = (visible.clone(), r.clone(), expired.clone());
+            let owner = loom::thread::spawn(move || {
+                v2.store(2, Ordering::Release);
+                r2.exclude(&e2, &v2);
+            });
+            let first = r.horizons(&visible, clock.now(), LIMIT);
+            let second = r.horizons(&visible, clock.now(), LIMIT);
             assert!(second.version >= first.version && second.conflict >= first.conflict);
             pinner.join().unwrap();
-            publisher.join().unwrap();
-            let third = r.horizons(&visible);
+            owner.join().unwrap();
+            let third = r.horizons(&visible, clock.now(), LIMIT);
             assert!(third.version >= second.version && third.conflict >= second.conflict);
+            assert_eq!(third.version, Timestamp::new(2));
         });
     }
 }

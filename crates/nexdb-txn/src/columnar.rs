@@ -61,11 +61,12 @@ impl Chunks {
         self.keys.insert(key, id);
     }
 
+    /// As the reference authority: only `ts <= applied_through` is asserted (Phase 10).
     fn check_covered(&self, def: &TableDef, ts: Timestamp) {
         if cfg!(debug_assertions) {
             let coverage = self.coverage();
             assert!(
-                coverage.contains(ts),
+                ts <= coverage.upper,
                 "read of table {} at {ts} outside coverage {coverage:?}",
                 def.id
             );

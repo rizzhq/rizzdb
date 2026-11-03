@@ -41,12 +41,15 @@ fn visible_in(chain: &[Version], ts: Timestamp) -> Option<&Row> {
 }
 
 impl Versions {
-    /// Asserts (debug builds) that a read at `ts` is inside coverage (Phase 3 contract).
+    /// Asserts (debug builds) that a read at `ts` is at or below `applied_through` (Phase 3
+    /// contract). A read below the lower bound is safe but may be wrong: its reader's pin was
+    /// excluded, and the read guard discards the result (Phase 10 spec; `Txn` asserts the
+    /// lower bound for live pins).
     fn check_covered(&self, table: &TableDef, ts: Timestamp) {
         if cfg!(debug_assertions) {
             let coverage = self.coverage();
             assert!(
-                coverage.contains(ts),
+                ts <= coverage.upper,
                 "read of table {} at {ts} outside coverage {coverage:?}",
                 table.id
             );
@@ -603,6 +606,11 @@ mod tests {
         let a = RefAuthority::new(def, Timestamp::new(1), 0, std::sync::Arc::default());
         a.prune(Timestamp::new(5));
         a.apply(Timestamp::new(9), &[]);
-        let _ = a.get(Timestamp::new(3), RowId::new(PartitionId::ZERO, 0));
+        // Below the lower bound: safe (the read guard discards it); above the upper: a bug.
+        assert_eq!(
+            a.get(Timestamp::new(3), RowId::new(PartitionId::ZERO, 0)),
+            None
+        );
+        let _ = a.get(Timestamp::new(10), RowId::new(PartitionId::ZERO, 0));
     }
 }
