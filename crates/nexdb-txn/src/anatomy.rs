@@ -102,7 +102,7 @@ impl SectionAnatomy {
     }
 }
 
-/// The anatomy of one measurement window ([`AnatomyStats::take_window`]).
+/// The anatomy of one measurement window ([`crate::EngineInner::take_anatomy_window`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AnatomyWindow {
     /// The window's longest hold.
