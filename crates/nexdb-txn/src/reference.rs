@@ -541,6 +541,10 @@ mod tests {
         pub rng: ChaCha8Rng,
         live: BTreeMap<i64, RowId>,
         next_seq: u64,
+        /// Live rows, and per update or delete its commit and the superseded row's size (the
+        /// model of retained bytes).
+        rows: BTreeMap<RowId, Row>,
+        superseded: Vec<(Timestamp, u64)>,
     }
 
     impl History {
@@ -549,6 +553,8 @@ mod tests {
                 rng: ChaCha8Rng::seed_from_u64(seed),
                 live: BTreeMap::new(),
                 next_seq: 0,
+                rows: BTreeMap::new(),
+                superseded: Vec::new(),
             }
         }
 
@@ -590,9 +596,29 @@ mod tests {
                     op,
                 })
                 .collect();
+            for m in &mutations {
+                let previous = match &m.op {
+                    MutationOp::Put(row) => self.rows.insert(m.row_id, row.clone()),
+                    MutationOp::Delete => self.rows.remove(&m.row_id),
+                };
+                if let Some(previous) = previous {
+                    let size = nexdb_log::codec::row_len(&previous) as u64;
+                    self.superseded.push((ts, size));
+                }
+            }
             for a in authorities {
                 a.apply(ts, &mutations.iter().collect::<Vec<_>>());
             }
+        }
+
+        /// The model of retained bytes: superseded sizes of updates and deletes committed in
+        /// `(version, conflict]`.
+        pub fn retained(&self, version: Timestamp, conflict: Timestamp) -> u64 {
+            self.superseded
+                .iter()
+                .filter(|(ts, _)| version < *ts && *ts <= conflict)
+                .map(|(_, size)| size)
+                .sum()
         }
 
         /// Encoded bytes of the live rows (the model of `live_bytes`).
@@ -724,6 +750,37 @@ mod tests {
                 prop_assert_eq!(a.coverage(), oracle.coverage());
                 prop_assert_eq!(a.version_count(), versions_walked(&a));
                 prop_assert_eq!(a.live_bytes(), h.live_bytes(&a));
+            }
+        }
+
+        /// Retained and live bytes equal the model on random histories with random horizons and
+        /// partial and complete GC passes (ADR 0017 amendment 3; exit criterion 4).
+        #[test]
+        fn retained_and_live_bytes_match_the_model(seed in any::<u64>(), batch in 1usize..=5) {
+            let mut h = History::new(seed);
+            let a = authority(4);
+            for _ in 0..10 {
+                for _ in 0..h.rng.random_range(0..10) {
+                    h.commit(&a);
+                }
+                let c = a.coverage();
+                for _ in 0..5 {
+                    let version = h.rng.random_range(c.lower.get()..=c.upper.get());
+                    let conflict = h.rng.random_range(version..=c.upper.get());
+                    let (version, conflict) = (Timestamp::new(version), Timestamp::new(conflict));
+                    prop_assert_eq!(
+                        a.retained_bytes(version, conflict),
+                        h.retained(version, conflict),
+                        "retained in ({}, {}]", version, conflict
+                    );
+                }
+                prop_assert_eq!(a.live_bytes(), h.live_bytes(&a));
+                let horizon = h.rng.random_range(c.lower.get()..=c.upper.get());
+                for _ in 0..h.rng.random_range(0..4) {
+                    if !a.prune(Timestamp::new(horizon), batch).more {
+                        break;
+                    }
+                }
             }
         }
 

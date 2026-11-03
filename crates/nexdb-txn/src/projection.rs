@@ -33,7 +33,8 @@ pub enum Lifecycle {
 struct Pending {
     segment: Arc<Segment>,
     t0: Timestamp,
-    _pin: SnapshotPin,
+    /// Holds the version horizon at `t0` until installed or cancelled.
+    pin: SnapshotPin,
     epoch: u64,
 }
 
@@ -172,6 +173,23 @@ impl ProjectionState {
     }
 }
 
+/// Cancels the projection's pending compaction if `cancel(pin)` holds: drops it with its
+/// maintenance pin and clears the request (compaction is optional work, requested again
+/// later; Phase 10 spec, review finding 3). Returns whether it cancelled.
+pub(crate) fn cancel_pending(
+    locks: &crate::locks::LockStats,
+    state: &RwLock<ProjectionState>,
+    cancel: impl FnOnce(&SnapshotPin) -> bool,
+) -> bool {
+    let mut s = locks.write(state, LockClass::Projection);
+    if !s.pending.as_ref().is_some_and(|p| cancel(&p.pin)) {
+        return false;
+    }
+    s.pending = None;
+    s.compact_requested = false;
+    true
+}
+
 pub(crate) fn project(columns: &[ColumnId], row: &Row) -> Vec<Value> {
     columns
         .iter()
@@ -288,7 +306,7 @@ impl EngineInner {
                 s.pending = Some(Pending {
                     segment,
                     t0,
-                    _pin: pin,
+                    pin,
                     epoch,
                 });
             }
@@ -313,6 +331,7 @@ impl EngineInner {
     }
 
     /// Requests a compaction of `p` (performed by maintenance in two steps).
+    /// A cancelled compaction (see [`cancel_pending`]) must be requested again.
     pub(crate) fn request_compaction(&self, p: ProjectionId) {
         if let Some(state) = self.projection_state(p) {
             self.locks

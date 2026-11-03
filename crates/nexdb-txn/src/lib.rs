@@ -29,7 +29,8 @@ pub use index::IndexStats;
 pub use locks::{LockClass, LockStatsSnapshot};
 pub use projection::{Lifecycle, ProjectionStats};
 pub use registry::{
-    Horizons, MaintenancePurpose, PinAge, PinAges, PinKind, SnapshotPin, SnapshotRegistry,
+    Horizons, MaintenancePurpose, PinAge, PinAges, PinKind, Revocation, SnapshotPin,
+    SnapshotRegistry,
 };
 pub use repr::Representation;
 pub use store::{GcStats, PruneStep};
@@ -53,14 +54,76 @@ pub struct PinPolicy {
     /// operation and its commit fail with `SnapshotTooOld`, and GC excludes its pin from both
     /// horizons.
     pub read_write_limit: std::time::Duration,
+    /// A read-only snapshot at most this old (default 24 hours) is never revoked.
+    pub read_only_guarantee: std::time::Duration,
+    /// Retained bytes above which GC revokes read-only snapshots older than the guarantee.
+    pub retention_budget: RetentionBudget,
 }
 
 impl Default for PinPolicy {
     fn default() -> Self {
         Self {
             read_write_limit: std::time::Duration::from_secs(15 * 60),
+            read_only_guarantee: std::time::Duration::from_secs(24 * 60 * 60),
+            retention_budget: RetentionBudget::Auto { min_bytes: 1 << 30 },
         }
     }
+}
+
+/// The retention budget (ADR 0017).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RetentionBudget {
+    /// `max(live bytes of all authorities, min_bytes)`; default `min_bytes` = 1 GiB.
+    Auto {
+        /// The budget's floor.
+        min_bytes: u64,
+    },
+    /// A fixed number of bytes.
+    Fixed(u64),
+}
+
+impl RetentionBudget {
+    /// The budget for `live` bytes of live data.
+    pub fn bytes(self, live: u64) -> u64 {
+        match self {
+            RetentionBudget::Auto { min_bytes } => live.max(min_bytes),
+            RetentionBudget::Fixed(n) => n,
+        }
+    }
+}
+
+/// Retention metrics (ADR 0017; the engine has no logger, so over-budget is a flag and a
+/// counter).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RetentionStats {
+    /// Both horizons now.
+    pub horizons: Horizons,
+    /// Oldest pin ages per kind and maintenance purpose.
+    pub ages: PinAges,
+    /// Retained bytes between the horizons now (all authorities).
+    pub retained_bytes: u64,
+    /// Live data size now (all authorities).
+    pub live_bytes: u64,
+    /// The budget for that live size.
+    pub budget: u64,
+    /// The last GC ended over budget with nothing revocable (the guarantee won).
+    pub over_budget: bool,
+    /// Read-only snapshots revoked.
+    pub revocations: u64,
+    /// GC passes that ended over budget.
+    pub over_budget_passes: u64,
+    /// Read-write transactions excluded for their age.
+    pub expirations: u64,
+    /// Pending compactions cancelled with their pins.
+    pub cancelled_compactions: u64,
+}
+
+/// Counters behind [`RetentionStats`].
+#[derive(Debug, Default)]
+struct RetentionCounters {
+    over_budget: std::sync::atomic::AtomicBool,
+    over_budget_passes: std::sync::atomic::AtomicU64,
+    cancelled_compactions: std::sync::atomic::AtomicU64,
 }
 
 /// Engine configuration.
@@ -266,6 +329,7 @@ pub struct EngineInner {
     /// Serializes `gc()` (lock order: GC mutex, then one registry, authority, projection or
     /// index lock at a time).
     gc: std::sync::Mutex<()>,
+    retention: RetentionCounters,
     next_txn_id: AtomicU64,
 }
 
@@ -374,6 +438,7 @@ impl EngineInner {
             store: RwLock::new(store),
             registry: SnapshotRegistry::with_locks(locks.clone()),
             gc: std::sync::Mutex::new(()),
+            retention: RetentionCounters::default(),
             locks,
             next_txn_id: AtomicU64::new(next_txn),
         }
@@ -955,7 +1020,41 @@ impl EngineInner {
             .gc
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let horizons = self.horizons(); // excludes expired read-write pins
+        let policy = self.config.pin_policy;
+        // 1. Pending compactions older than the guarantee are cancelled with their pins.
+        let now = self.clock().now();
+        self.cancel_compactions(|age, _| age > policy.read_only_guarantee);
+        let mut horizons = self.horizons(); // excludes expired read-write pins
+        // 2. The budget loop (ADR 0017): revoke old read-only horizon holders while over.
+        let mut over_budget = false;
+        loop {
+            let retained = self.retained_bytes(horizons);
+            if retained <= policy.retention_budget.bytes(self.live_bytes()) {
+                break;
+            }
+            match self.registry.revoke_horizon_holder(
+                &self.visible_ts,
+                now,
+                policy.read_only_guarantee,
+            ) {
+                Revocation::Revoked { .. } => {}
+                Revocation::HolderProtected
+                    if self.cancel_compactions(|_, ts| ts == horizons.version) > 0 => {}
+                Revocation::HolderProtected => {
+                    over_budget = true;
+                    self.retention
+                        .over_budget_passes
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    break;
+                }
+                Revocation::NothingPinned => break,
+            }
+            horizons = self.horizons();
+        }
+        self.retention
+            .over_budget
+            .store(over_budget, std::sync::atomic::Ordering::Relaxed);
+        // 3. Publish the conflict horizon; commits prune the recent-change table up to it.
         self.conflict_horizon.fetch_max(
             horizons.conflict.get(),
             std::sync::atomic::Ordering::Release,
@@ -965,8 +1064,8 @@ impl EngineInner {
             horizon,
             ..GcStats::default()
         };
-        // Incremental: each step is one authority hold of at most `work_batch` change-list
-        // entries (ADR 0019).
+        // 4. Prune at the version horizon. Incremental: each step is one authority hold of at
+        // most `work_batch` change-list entries (ADR 0019).
         for authority in self.authorities() {
             loop {
                 let step = authority.prune(horizon, self.work_batch());
@@ -980,6 +1079,58 @@ impl EngineInner {
         self.prune_projections(horizon);
         self.prune_indexes(horizon);
         stats
+    }
+
+    /// Retained bytes of every authority between `horizons` (ADR 0017).
+    fn retained_bytes(&self, horizons: Horizons) -> u64 {
+        self.authorities()
+            .iter()
+            .map(|a| a.retained_bytes(horizons.version, horizons.conflict))
+            .sum()
+    }
+
+    /// Live data size of every authority.
+    fn live_bytes(&self) -> u64 {
+        self.authorities().iter().map(|a| a.live_bytes()).sum()
+    }
+
+    /// Cancels every pending compaction for which `cancel(pin age, pin ts)` holds, dropping
+    /// its maintenance pin (Phase 10 spec, review finding 3); returns how many.
+    fn cancel_compactions(&self, cancel: impl Fn(std::time::Duration, Timestamp) -> bool) -> u64 {
+        let now = self.clock().now();
+        let n = self
+            .projection_states()
+            .iter()
+            .filter(|state| {
+                projection::cancel_pending(&self.locks, state, |pin| {
+                    cancel(now.saturating_since(pin.created()), pin.ts())
+                })
+            })
+            .count() as u64;
+        self.retention
+            .cancelled_compactions
+            .fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+        n
+    }
+
+    /// Retention metrics now (ADR 0017).
+    pub fn retention(&self) -> RetentionStats {
+        let horizons = self.registry.current_horizons(&self.visible_ts);
+        let live_bytes = self.live_bytes();
+        let (expirations, revocations) = self.registry.exclusions();
+        let relaxed = std::sync::atomic::Ordering::Relaxed;
+        RetentionStats {
+            horizons,
+            ages: self.pin_ages(),
+            retained_bytes: self.retained_bytes(horizons),
+            live_bytes,
+            budget: self.config.pin_policy.retention_budget.bytes(live_bytes),
+            over_budget: self.retention.over_budget.load(relaxed),
+            revocations,
+            over_budget_passes: self.retention.over_budget_passes.load(relaxed),
+            expirations,
+            cancelled_compactions: self.retention.cancelled_compactions.load(relaxed),
+        }
     }
 
     /// Writes a checkpoint of the committed state.

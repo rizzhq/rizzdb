@@ -9,7 +9,7 @@ use nexdb_core::{
     ColumnDef, ColumnId, DataType, Error, Row, RowId, TableDefInput, TableId, Timestamp, Value,
 };
 use nexdb_log::SimVfs;
-use nexdb_txn::{Engine, EngineConfig, Horizons, SimClock};
+use nexdb_txn::{Engine, EngineConfig, Horizons, PinPolicy, RetentionBudget, SimClock};
 
 fn kv() -> TableDefInput {
     TableDefInput {
@@ -225,4 +225,163 @@ fn gc_excludes_expired_read_write_pins() {
     clock.advance(LIMIT * 10);
     e.gc();
     assert_eq!(ro.get(t, ids[0]).unwrap(), Some(row(0, 3)));
+}
+
+const HOUR: std::time::Duration = std::time::Duration::from_secs(3600);
+/// `row(k, v)`'s encoded size: count, two tagged `Int64`s.
+const ROW_BYTES: u64 = 4 + 9 + 9;
+
+fn budget(bytes: u64) -> EngineConfig {
+    EngineConfig {
+        pin_policy: PinPolicy {
+            retention_budget: RetentionBudget::Fixed(bytes),
+            ..PinPolicy::default()
+        },
+        ..EngineConfig::default()
+    }
+}
+
+/// Exit criterion 4 (simulated clock): over a fixed budget a 23 h 59 m old read-only
+/// snapshot is kept (the guarantee wins: `over_budget`, counter up); at 24 h + 1 ns it is
+/// revoked and its next read fails, while its earlier reads were exact.
+#[test]
+fn read_only_guarantee_then_revocation_over_budget() {
+    let (e, t, clock, ids) = sim_engine(5, budget(3 * ROW_BYTES));
+    e.gc();
+    let ro = e.begin_read_only();
+    let read_ts = ro.snapshot().read_ts;
+    let before = ro.scan(t).unwrap();
+    for (i, id) in ids.iter().enumerate() {
+        update(&e, t, *id, i64::try_from(i).unwrap(), 1);
+    }
+    clock.advance(23 * HOUR + 59 * 60 * std::time::Duration::from_secs(1));
+    e.gc();
+    let stats = e.retention();
+    assert_eq!(stats.retained_bytes, 5 * ROW_BYTES, "five superseded rows");
+    assert_eq!(stats.budget, 3 * ROW_BYTES);
+    assert!(stats.over_budget, "the guarantee wins");
+    assert_eq!((stats.over_budget_passes, stats.revocations), (1, 0));
+    assert_eq!(stats.ages.read_only.count, 1);
+    assert_eq!(ro.scan(t).unwrap(), before, "kept and exact");
+    clock.set(nexdb_txn::MonoTime(
+        u64::try_from((24 * HOUR).as_nanos()).unwrap() + 1,
+    ));
+    e.gc();
+    let stats = e.retention();
+    assert!(!stats.over_budget);
+    assert_eq!(stats.revocations, 1);
+    assert_eq!(stats.retained_bytes, 0);
+    assert_eq!(stats.horizons.version, e.visible_ts());
+    assert_eq!(e.version_count(t), 5, "its versions are reclaimed");
+    assert_eq!(
+        ro.scan(t),
+        Err(Error::SnapshotTooOld {
+            requested: read_ts,
+            horizon: e.visible_ts()
+        })
+    );
+    assert!(matches!(
+        ro.get(t, ids[0]),
+        Err(Error::SnapshotTooOld { .. })
+    ));
+}
+
+/// Under budget nothing is revoked, however old (the default budget is at least 1 GiB).
+#[test]
+fn under_budget_nothing_is_revoked() {
+    let (e, t, clock, ids) = sim_engine(5, EngineConfig::default());
+    let ro = e.begin_read_only();
+    let before = ro.scan(t).unwrap();
+    for (i, id) in ids.iter().enumerate() {
+        update(&e, t, *id, i64::try_from(i).unwrap(), 1);
+    }
+    clock.advance(48 * HOUR);
+    e.gc();
+    let stats = e.retention();
+    assert_eq!(stats.budget, 1 << 30);
+    assert!(!stats.over_budget);
+    assert_eq!(stats.revocations, 0);
+    assert_eq!(stats.ages.read_only.oldest, 48 * HOUR);
+    assert_eq!(ro.scan(t).unwrap(), before);
+}
+
+/// A young read-only pin or a maintenance pin at the version horizon blocks the revocation of
+/// an older-aged read-only pin above it: revoking that one would free nothing.
+#[test]
+fn protected_holder_blocks_revocation_above_it() {
+    let (e, t, clock, ids) = sim_engine(3, budget(0));
+    let anchor = e.begin_read_only(); // keeps the horizon low while the others are taken
+    update(&e, t, ids[0], 0, 1);
+    let low_ts = e.visible_ts();
+    let (_, build_pin, _sub) = e.subscribe_at_current().unwrap(); // maintenance pin at low_ts
+    update(&e, t, ids[1], 1, 1);
+    let old_above = e.begin_read_only(); // old: created at time 0
+    update(&e, t, ids[2], 2, 1);
+    clock.advance(25 * HOUR);
+    drop(anchor);
+    e.gc();
+    assert_eq!(e.horizons().version, low_ts, "held by the build pin");
+    assert!(e.retention().over_budget);
+    assert!(
+        old_above.scan(t).is_ok(),
+        "not revoked above a maintenance pin"
+    );
+    // The same with a young read-only pin at the horizon instead.
+    let young = e.read_at(low_ts).unwrap();
+    drop(build_pin);
+    e.gc();
+    assert_eq!(e.horizons().version, low_ts, "held by the young pin");
+    assert!(old_above.scan(t).is_ok(), "not revoked above a young pin");
+    assert_eq!(e.retention().revocations, 0);
+    // Once the young pin is gone, the old one holds the horizon and is revoked.
+    drop(young);
+    e.gc();
+    assert!(old_above.scan(t).is_err());
+    assert_eq!(e.retention().revocations, 1);
+}
+
+/// A pending compaction (requested, begun, never finished) holds a compaction pin; GC
+/// cancels it after the read-only guarantee, or at once when it holds the horizon over
+/// budget, and a later request succeeds (review finding 3).
+#[test]
+fn pending_compactions_are_cancelled() {
+    for over_budget in [false, true] {
+        let config = if over_budget {
+            budget(0)
+        } else {
+            EngineConfig::default()
+        };
+        let (e, t, clock, ids) = sim_engine(4, config);
+        let (p, _) = e.create_projection("p", t, vec![ColumnId::ZERO]).unwrap();
+        e.maintain(); // built
+        e.compact(p);
+        e.maintain(); // begun: pending with a compaction pin at visible_ts
+        let pinned = e.visible_ts();
+        assert_eq!(e.pin_ages().compaction.count, 1);
+        for (i, id) in ids.iter().enumerate() {
+            update(&e, t, *id, i64::try_from(i).unwrap(), 1);
+        }
+        if !over_budget {
+            e.gc();
+            assert_eq!(e.horizons().version, pinned, "held by the compaction pin");
+            clock.advance(24 * HOUR + NS);
+        }
+        e.gc();
+        let stats = e.retention();
+        assert_eq!(stats.cancelled_compactions, 1, "over budget: {over_budget}");
+        assert_eq!(stats.horizons.version, e.visible_ts());
+        assert_eq!(stats.ages.compaction.count, 0);
+        assert_eq!(stats.revocations, 0);
+        assert_eq!(e.version_count(t), 4, "reclaimed");
+        e.compact(p);
+        e.maintain();
+        e.maintain();
+        assert_eq!(
+            e.projection_stats()
+                .compactions
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "a later compaction request succeeds"
+        );
+    }
 }

@@ -86,8 +86,24 @@ pub(crate) struct PinState {
 
 #[derive(Debug)]
 struct Entry {
+    kind: PinKind,
     created: MonoTime,
     state: Arc<PinState>,
+}
+
+/// The outcome of [`SnapshotRegistry::revoke_horizon_holder`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Revocation {
+    /// The oldest read-only pin at the version horizon was revoked.
+    Revoked {
+        /// Its snapshot.
+        ts: Timestamp,
+    },
+    /// The horizon is held by a read-write, maintenance or guaranteed read-only pin: revoking
+    /// a pin above it would free nothing (ADR 0017 amendment 2).
+    HolderProtected,
+    /// No pin holds the version horizon.
+    NothingPinned,
 }
 
 /// The pins, behind the registry mutex. Keys are `(ts, id)`; `begin` pins `visible_ts` and
@@ -115,6 +131,7 @@ impl Pins {
         self.next_id += 1;
         let state = Arc::new(PinState::default());
         let entry = Entry {
+            kind,
             created,
             state: state.clone(),
         };
@@ -175,6 +192,10 @@ impl Pins {
 #[derive(Debug, Default)]
 pub struct SnapshotRegistry {
     pins: Mutex<Pins>,
+    /// Read-write pins excluded for their age (by GC or by their owner).
+    expirations: std::sync::atomic::AtomicU64,
+    /// Read-only pins revoked over budget.
+    revocations: std::sync::atomic::AtomicU64,
     /// Lock statistics of the owning engine (disabled for a standalone registry).
     locks: std::sync::Arc<LockStats>,
 }
@@ -249,6 +270,8 @@ impl SnapshotRegistry {
     pub(crate) fn with_locks(locks: std::sync::Arc<LockStats>) -> Arc<Self> {
         Arc::new(Self {
             pins: Mutex::default(),
+            expirations: std::sync::atomic::AtomicU64::new(0),
+            revocations: std::sync::atomic::AtomicU64::new(0),
             locks,
         })
     }
@@ -337,6 +360,8 @@ impl SnapshotRegistry {
                 .collect();
             pins.mark_excluded(&removed, visible);
             pins.work(removed.len());
+            self.expirations
+                .fetch_add(removed.len() as u64, std::sync::atomic::Ordering::Relaxed);
             if !full {
                 return pins.horizons(visible);
             }
@@ -350,9 +375,71 @@ impl SnapshotRegistry {
         if let Some(entry) = pins.remove(pin.kind, pin.ts.get(), pin.id) {
             let horizon = pins.mark_excluded(&[entry], visible.load(Ordering::Acquire));
             pins.work(1);
+            self.expirations
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return horizon;
         }
         Timestamp::new(pin.state.horizon.load(Ordering::Relaxed))
+    }
+
+    /// Revokes the read-only pin holding the version horizon if every pin at the horizon is a
+    /// read-only pin older than `guarantee`; the oldest-created such pin goes first (ADR 0017
+    /// amendment 2). Callers loop while over budget.
+    pub fn revoke_horizon_holder(
+        &self,
+        visible: &AtomicU64,
+        now: MonoTime,
+        guarantee: Duration,
+    ) -> Revocation {
+        let mut pins = self.pins();
+        let visible = visible.load(Ordering::Acquire);
+        let v = pins.horizons(visible).version.get();
+        let at = |map: &BTreeMap<(u64, u64), Entry>| {
+            map.range((v, 0)..=(v, u64::MAX))
+                .map(|((_, id), e)| (*id, e.kind, e.created))
+                .collect::<Vec<_>>()
+        };
+        let holders: Vec<(u64, PinKind, MonoTime)> = at(&pins.read_write)
+            .into_iter()
+            .chain(at(&pins.other))
+            .collect();
+        pins.work(holders.len());
+        if holders.is_empty() {
+            return Revocation::NothingPinned;
+        }
+        let protected = holders.iter().any(|(_, kind, created)| {
+            *kind != PinKind::ReadOnly || now.saturating_since(*created) <= guarantee
+        });
+        if protected {
+            return Revocation::HolderProtected;
+        }
+        let (id, _, _) = *holders
+            .iter()
+            .min_by_key(|(id, _, created)| (*created, *id))
+            .expect("non-empty");
+        let entry = pins
+            .remove(PinKind::ReadOnly, v, id)
+            .expect("a holder is registered");
+        pins.mark_excluded(&[entry], visible);
+        self.revocations
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Revocation::Revoked {
+            ts: Timestamp::new(v),
+        }
+    }
+
+    /// Read-write pins excluded for their age, and read-only pins revoked, so far.
+    pub fn exclusions(&self) -> (u64, u64) {
+        (
+            self.expirations.load(std::sync::atomic::Ordering::Relaxed),
+            self.revocations.load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
+    /// Both horizons without excluding anything (metrics).
+    pub fn current_horizons(&self, visible: &AtomicU64) -> Horizons {
+        let pins = self.pins();
+        pins.horizons(visible.load(Ordering::Acquire))
     }
 
     /// The version horizon without excluding anything: the oldest pin of any kind, or
@@ -552,6 +639,73 @@ mod tests {
         assert_eq!(r.pin_count(), 0);
         let stats: BTreeMap<_, _> = locks.snapshot().into_iter().collect();
         assert_eq!(stats[&LockClass::Registry].max_work, WORK_BOUND as u64);
+    }
+
+    /// Revocation outcomes (ADR 0017 amendment 2): only an old read-only pin at the version
+    /// horizon is revoked, oldest-created first; any other holder protects the pins above it.
+    #[test]
+    fn revocation_outcomes() {
+        const GUARANTEE: Duration = Duration::from_secs(100);
+        let clock = SimClock::new();
+        let visible = AtomicU64::new(2);
+        let r = SnapshotRegistry::new();
+        let revoke = |r: &SnapshotRegistry, clock: &SimClock| {
+            r.revoke_horizon_holder(&visible, clock.now(), GUARANTEE)
+        };
+        assert_eq!(revoke(&r, &clock), Revocation::NothingPinned);
+        let a = SnapshotRegistry::pin_current(&r, &visible, RO, &*clock);
+        clock.advance(Duration::from_secs(1));
+        let b = SnapshotRegistry::pin_current(&r, &visible, RO, &*clock);
+        visible.store(5, Ordering::Release);
+        let above = SnapshotRegistry::pin_current(&r, &visible, RO, &*clock);
+        clock.advance(GUARANTEE);
+        // `a` is older than the guarantee, `b` exactly at it: `b` protects the horizon.
+        assert_eq!(revoke(&r, &clock), Revocation::HolderProtected);
+        clock.advance(Duration::from_nanos(1));
+        assert_eq!(
+            revoke(&r, &clock),
+            Revocation::Revoked {
+                ts: Timestamp::new(2)
+            }
+        );
+        assert!(a.excluded() && !b.excluded(), "oldest-created first");
+        assert_eq!(
+            revoke(&r, &clock),
+            Revocation::Revoked {
+                ts: Timestamp::new(2)
+            }
+        );
+        assert!(b.excluded());
+        assert_eq!(
+            b.check_live().unwrap_err(),
+            Error::SnapshotTooOld {
+                requested: Timestamp::new(2),
+                horizon: Timestamp::new(5),
+            }
+        );
+        // A maintenance or read-write holder protects; so does a young read-only one.
+        let build = SnapshotRegistry::pin_at(
+            &r,
+            Timestamp::new(5),
+            &visible,
+            PinKind::Maintenance(MaintenancePurpose::Build),
+            &*clock,
+        )
+        .unwrap();
+        assert_eq!(revoke(&r, &clock), Revocation::HolderProtected);
+        drop(build);
+        let rw = SnapshotRegistry::pin_current(&r, &visible, RW, &*clock);
+        assert_eq!(revoke(&r, &clock), Revocation::HolderProtected);
+        drop(rw);
+        assert_eq!(
+            revoke(&r, &clock),
+            Revocation::Revoked {
+                ts: Timestamp::new(5)
+            }
+        );
+        assert!(above.excluded());
+        assert_eq!(r.exclusions(), (0, 3));
+        assert_eq!(r.pin_count(), 0);
     }
 
     #[test]
