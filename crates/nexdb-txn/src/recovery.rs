@@ -47,6 +47,8 @@ struct RecoveredTable {
 /// The engine's [`ReplayTarget`]: the authorities of every table, opened from their components.
 pub(crate) struct EngineReplay<'a> {
     config: &'a EngineConfig,
+    /// The chosen manifest's name (errors name it).
+    manifest: String,
     locks: &'a Arc<LockStats>,
     tables: BTreeMap<TableId, RecoveredTable>,
 }
@@ -98,15 +100,21 @@ impl<'a> EngineReplay<'a> {
         }
         Ok(Self {
             config,
+            manifest,
             locks,
             tables,
         })
     }
 
-    /// Recovery step 4: every authority's coverage becomes `[visible_ts, visible_ts]`.
+    /// Recovery step 4: every authority's coverage becomes `[visible_ts, visible_ts]`, and
+    /// every version replay superseded is pruned at `visible_ts` (code review of item 5b: no
+    /// pin exists before the engine starts, so nothing older is readable; without this the
+    /// versions stayed until the first GC pass), in steps of `work_batch` until none is left.
     pub(crate) fn end_replay(&self, visible_ts: Timestamp) {
+        let batch = self.config.work_batch.max(1);
         for t in self.tables.values() {
             t.authority.end_replay(visible_ts);
+            while t.authority.prune(visible_ts, batch).more {}
         }
     }
 
@@ -165,8 +173,17 @@ impl ReplayTarget for EngineReplay<'_> {
     /// (13a: `kind_version` 1, the reference authority or the configured columnar test
     /// authority), without a component (`needs_write`: the re-persist writes its file).
     fn create_table(&mut self, def: &TableDef, ts: Timestamp) -> Result<()> {
-        // `CatalogHistory::push` admits only the next table id.
-        debug_assert!(!self.tables.contains_key(&def.id), "table created twice");
+        // `CatalogHistory::push` admits only the next table id; checked in release builds too
+        // (code review of item 5b): replacing an authority would drop its rows silently.
+        if self.tables.contains_key(&def.id) {
+            return Err(corrupted(
+                &self.manifest,
+                format!(
+                    "replayed CreateTable at {ts} for table {} which already exists",
+                    def.id
+                ),
+            ));
+        }
         let authority = EngineInner::new_authority(self.config, self.locks, def, ts, 0, None);
         let table = RecoveredTable {
             def: def.clone(),
@@ -257,12 +274,7 @@ pub(crate) fn open(vfs: Arc<dyn Vfs>, config: EngineConfig) -> Result<EngineInne
                 }
             })
             .collect();
-        let capture = CheckpointCapture {
-            header,
-            history: history.clone(),
-            pin: None,
-            tables: captured,
-        };
+        let capture = CheckpointCapture::for_recovery(header, history.clone(), captured);
         write_and_install(&manifest, &vfs, &capture, None)?;
     }
     plan.report.checkpointed = needed;

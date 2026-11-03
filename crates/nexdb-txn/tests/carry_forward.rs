@@ -383,6 +383,10 @@ struct Faults {
     remove_prefix: Option<String>,
     sync_dir_failures: u32,
     halt_on_create: Option<String>,
+    /// `sync_dir` calls so far, and the index of the one call that fails (code review of item
+    /// 5b, finding 5).
+    sync_dir_calls: u32,
+    fail_sync_dir_call: Option<u32>,
 }
 
 impl FaultVfs {
@@ -440,6 +444,11 @@ impl Vfs for FaultVfs {
     }
     fn sync_dir(&self) -> nexdb_core::Result<()> {
         let mut f = self.faults();
+        let call = f.sync_dir_calls;
+        f.sync_dir_calls += 1;
+        if f.fail_sync_dir_call == Some(call) {
+            return Err(injected("sync_dir", ""));
+        }
         if f.sync_dir_failures > 0 {
             f.sync_dir_failures -= 1;
             return Err(injected("sync_dir", ""));
@@ -605,4 +614,77 @@ fn a_crash_before_the_install_leaves_orphans_for_the_reopen() {
     left.push(nexdb_log::wal::segment_name(r.visible_ts().next()));
     left.sort();
     assert_eq!(crashed.list().unwrap(), left, "exact directory");
+}
+
+/// Code review of item 5b (finding 5): one failing `sync_dir` at each point of a recovery
+/// (the pre-replay lease, the re-persist's file and manifest syncs, the quarantine-free
+/// finish), and a failing manifest sync: the failed open leaves a directory whose newest valid
+/// manifest decodes with every file it names (the chosen one, the lease extension or the
+/// re-persist's);
+/// reopening the same directory without faults opens the committed state, and the next
+/// recovery that writes a manifest leaves exactly the needed files.
+#[test]
+fn a_failed_sync_during_recovery_leaves_a_reopenable_directory() {
+    let fixture = || {
+        let sim = SimVfs::new(12);
+        let (_vfs, e, _t) = faulted_engine(&sim);
+        let expected = ShadowValidator::attach(&e).unwrap().state().clone();
+        let m0 = e.current_manifest().n;
+        drop(e);
+        (sim, expected, m0)
+    };
+    let (sim, _, _) = fixture();
+    let vfs = FaultVfs::new(&sim);
+    drop(Engine::open(Arc::new(vfs.clone()), config(&[])).unwrap());
+    let calls = vfs.faults().sync_dir_calls;
+    assert!(calls >= 3, "{calls} sync_dir calls");
+    let mut failed = 0;
+    for k in 0..=calls {
+        let (sim, expected, m0) = fixture();
+        let vfs = FaultVfs::new(&sim);
+        if k < calls {
+            vfs.faults().fail_sync_dir_call = Some(k);
+        } else {
+            sim.fail_syncs_matching("MANIFEST-");
+        }
+        let result = Engine::open(Arc::new(vfs.clone()), config(&[]));
+        sim.clear_faults();
+        vfs.faults().fail_sync_dir_call = None;
+        if let Ok(e) = result {
+            // A failure in finish's cleanup is ignored.
+            assert_eq!(ShadowValidator::attach(&e).unwrap().state(), &expected);
+            continue;
+        }
+        failed += 1;
+        let (m, _) = manifest_state(&shared(&sim)).unwrap();
+        assert!(m.n <= m0 + 2, "fault {k}: manifest {}", m.n);
+        let e = Engine::open(shared(&sim), config(&[])).unwrap();
+        assert_eq!(
+            ShadowValidator::attach(&e).unwrap().state(),
+            &expected,
+            "fault {k}"
+        );
+        insert(&e, TableId::ZERO, 100, 1);
+        drop(e);
+        let e = Engine::open(shared(&sim), config(&[])).unwrap();
+        assert!(e.recovery_report().checkpointed);
+        let m = e.current_manifest();
+        assert!(
+            unreferenced(&sim, &m).is_empty(),
+            "fault {k}: orphans deleted"
+        );
+        let mut left: Vec<String> = m
+            .files()
+            .map(|(k, f)| nexdb_log::files::file_name(f.id, k))
+            .collect();
+        left.push(manifest_name(m.n));
+        left.push(nexdb_log::wal::segment_name(e.visible_ts().next()));
+        left.sort();
+        assert_eq!(sim.list().unwrap(), left, "fault {k}: exact directory");
+    }
+    assert!(
+        failed >= 3,
+        "{failed} of {} faults failed the open",
+        calls + 1
+    );
 }

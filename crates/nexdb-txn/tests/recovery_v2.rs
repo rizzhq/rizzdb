@@ -648,6 +648,146 @@ fn insert_only_tables_reject_replayed_updates() {
     assert_eq!(state(&e), model(&records, 6));
 }
 
+/// Code review of item 5b (finding 3): `StopBefore` stopping at an insert-only violation (the
+/// engine's storage-kind rule, which `MirroredDurable` and the model do not have): record 8
+/// updates a row of the columnar test authority's table, so recovery stops before it with the
+/// exact loss.
+#[test]
+fn stop_before_at_an_insert_only_violation() {
+    let records = history();
+    let vfs = fixture(
+        &FixtureBuilder::new(records.clone())
+            .system_at(6)
+            .table_at(t(0), 6)
+            .records_per_segment(3),
+        2,
+    );
+    let e = Engine::open(
+        shared(&vfs),
+        config(InvalidRecordPolicy::StopBefore, &["t0"]),
+    )
+    .unwrap();
+    assert_eq!(state(&e), model(&records, 7));
+    assert_eq!(
+        e.recovery_report().truncated,
+        Some(Truncation {
+            first_lost: Timestamp::new(8),
+            last_lost: Timestamp::new(18),
+            records_lost: 11,
+            record: "commit record at commit_ts 8 (txn 108, 1 mutations)".to_owned(),
+            rule: "table 0 \"t0\", RowId(0:0), key Int64(0): update or delete of a row of an \
+                   insert-only table"
+                .to_owned(),
+        })
+    );
+    assert_eq!(
+        records[7].describe(),
+        e.recovery_report().truncated.clone().unwrap().record
+    );
+    drop(e);
+    let e = Engine::open(shared(&vfs), config(InvalidRecordPolicy::Fail, &["t0"])).unwrap();
+    assert_eq!(state(&e), model(&records, 7));
+    assert_eq!(e.recovery_report().truncated, None);
+}
+
+/// Code review of item 5b (finding 1): replay keeps no superseded version past `end_replay`:
+/// after reopening an update and delete tail, every table holds one version per live row, and
+/// key index, live bytes and retained bytes equal those of a checkpoint-then-reopen of the
+/// same state (whose authorities were loaded from files).
+#[test]
+fn replay_leaves_no_superseded_versions() {
+    let cfg = || config(InvalidRecordPolicy::Fail, &[]);
+    let vfs = SimVfs::new(21);
+    let e = Engine::create(shared(&vfs), cfg()).unwrap();
+    let input = TableDefInput {
+        name: "a".to_owned(),
+        columns: def(0).columns,
+        primary_key: ColumnId::ZERO,
+    };
+    let (a, _) = e.create_table(input).unwrap();
+    let mut tx = e.begin();
+    let ids: Vec<RowId> = (0..20)
+        .map(|k| {
+            tx.insert(a, Row::new(vec![Value::Int64(k), Value::Int64(0)]))
+                .unwrap()
+        })
+        .collect();
+    tx.commit().unwrap();
+    e.checkpoint().unwrap();
+    for round in 1..=3 {
+        for (k, id) in ids.iter().enumerate() {
+            let mut tx = e.begin();
+            let k = i64::try_from(k).unwrap();
+            tx.update(a, *id, Row::new(vec![Value::Int64(k), Value::Int64(round)]))
+                .unwrap();
+            tx.commit().unwrap();
+        }
+    }
+    let mut tx = e.begin();
+    for id in &ids[..5] {
+        tx.delete(a, *id).unwrap();
+    }
+    tx.commit().unwrap();
+    drop(e);
+    let stats = |e: &Engine| {
+        let r = e.retention();
+        (
+            e.version_count(a),
+            e.key_index_len(a),
+            r.live_bytes,
+            r.retained_bytes,
+        )
+    };
+    let e = open(&vfs).unwrap();
+    assert!(e.recovery_report().replayed > 60);
+    let replayed = stats(&e);
+    assert_eq!(
+        replayed.0,
+        e.latest_versions(a).len(),
+        "one version per live row"
+    );
+    assert_eq!(replayed.0, 15);
+    e.checkpoint().unwrap();
+    drop(e);
+    let e = open(&vfs).unwrap();
+    assert!(!e.recovery_report().checkpointed);
+    assert_eq!(replayed, stats(&e), "as loaded from files");
+}
+
+/// Code review of item 5b (finding 2), release-safe: replay raises an authority's sequence
+/// counter above every replayed `RowId` although its component's `next_sequence` lags (t0's
+/// entry at 2 has `next_sequence` 1; the tail inserts sequence 40), for both authorities.
+#[test]
+fn replay_raises_the_sequence_above_every_replayed_row() {
+    let mut records = history();
+    records.truncate(6); // t0, t1 and inserts only
+    records.push(commit(7, 2, vec![put(0, 40, 40, 0)]));
+    for columnar in [&[][..], &["t0"][..]] {
+        let vfs = fixture(
+            &FixtureBuilder::new(records.clone())
+                .system_at(4)
+                .table_at(t(0), 2),
+            1,
+        );
+        let e = Engine::open(shared(&vfs), config(InvalidRecordPolicy::Fail, columnar)).unwrap();
+        assert_eq!(state(&e), model(&records, 7), "{columnar:?}");
+        let mut tx = e.begin();
+        let id = tx
+            .insert(t(0), Row::new(vec![Value::Int64(41), Value::Int64(0)]))
+            .unwrap();
+        tx.commit().unwrap();
+        assert!(id.sequence >= 41, "{columnar:?}: {id:?}");
+        drop(e);
+        let e = Engine::open(shared(&vfs), config(InvalidRecordPolicy::Fail, columnar)).unwrap();
+        let mut tx = e.begin();
+        let next = tx
+            .insert(t(0), Row::new(vec![Value::Int64(42), Value::Int64(0)]))
+            .unwrap();
+        tx.commit().unwrap();
+        assert!(next.sequence > id.sequence, "{columnar:?}: {next:?}");
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // The operator option through the engine
 // ---------------------------------------------------------------------------------------------
