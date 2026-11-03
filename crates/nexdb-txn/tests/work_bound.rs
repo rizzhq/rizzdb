@@ -456,6 +456,18 @@ fn registry_exclusions_report_full_batches() {
 /// `Commit`, and the `Lsm` class (the `install` mutex) records holds within the bound.
 #[test]
 fn lsm_holds_are_bounded() {
+    lsm_holds_bounded_with(true);
+}
+
+/// Agent code review of item 6 (finding 5): the same with the block cache disabled, so every
+/// block read reaches the `Vfs` and `CheckedVfs` would flag any read inside the commit
+/// section.
+#[test]
+fn lsm_holds_are_bounded_without_the_block_cache() {
+    lsm_holds_bounded_with(false);
+}
+
+fn lsm_holds_bounded_with(block_cache: bool) {
     use nexdb_txn::{LsmConfig, RowStorage};
     let config = EngineConfig {
         lock_stats: true,
@@ -467,6 +479,7 @@ fn lsm_holds_are_bounded() {
             level_base_bytes: 16 << 10,
             l0_trigger: 2,
             memtable_bytes: Some(16 << 10),
+            block_cache,
             ..LsmConfig::default()
         },
         ..EngineConfig::default()

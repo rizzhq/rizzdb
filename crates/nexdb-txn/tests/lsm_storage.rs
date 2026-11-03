@@ -260,39 +260,42 @@ fn without_an_executor_stalled_committers_help() {
     assert_eq!(keys_of(&e, t), (0..600).collect::<Vec<_>>());
 }
 
-/// Review 13b-3.1 (test plan, "Table without an entry, no executor"): a freshly created table
-/// with tiny memtables takes thousands of commits without a timeout: stalled committers flush
-/// in memory (no manifest write, WAL retention unchanged) and never checkpoint; the next
-/// checkpoint creates the entry naming every uninstalled run, and a reopen reads every row.
+/// Review 13b-3.1 (test plan, "Table without an entry, no executor") and the agent code
+/// review of item 6 (finding 4): a freshly created table with tiny memtables takes thousands
+/// of commits without a timeout; stalled committers flush in memory, and once the table has
+/// `l0_stop` uninstalled runs the helper checkpoints (naming them), so uninstalled runs and
+/// the WAL stay bounded; a reopen reads every row.
 #[test]
 fn a_fresh_table_with_tiny_memtables_takes_thousands_of_commits() {
     let cfg = config(4_096);
+    let stop = cfg.lsm.l0_stop;
     let vfs = SimVfs::new(3);
     let e = Engine::create(shared(&vfs), cfg.clone()).unwrap();
     let (t, _) = e.create_table(table("t")).unwrap();
-    let checkpoint_ts = e.current_manifest().checkpoint_ts;
     let first_segment = nexdb_log::wal::list_segments(&vfs).unwrap()[0].0;
+    let mut max_uninstalled = 0;
     for k in 0..2_000 {
         insert(&e, t, k..k + 1);
+        max_uninstalled = max_uninstalled.max(e.lsm_status(t).unwrap().uninstalled);
     }
-    let status = e.lsm_status(t).unwrap();
-    assert!(!status.has_entry);
-    assert!(status.uninstalled > 10, "{status:?}");
-    // Manifests written meanwhile are id-lease extensions only.
-    let m = e.current_manifest();
-    assert!(m.checkpoint_ts == checkpoint_ts && !m.tables.contains_key(&t));
-    assert_eq!(
-        nexdb_log::wal::list_segments(&vfs).unwrap()[0].0,
-        first_segment,
-        "WAL retention unchanged"
+    assert!(
+        max_uninstalled <= stop,
+        "uninstalled runs stay bounded: {max_uninstalled}"
     );
+    let status = e.lsm_status(t).unwrap();
+    assert!(status.has_entry, "a helper's checkpoint created the entry");
     let stats = e.lsm_stats();
     assert_eq!((stats.stall_timeouts, stats.task_checkpoints), (0, 0));
-    assert!(stats.help_calls > 0);
+    assert!(
+        stats.help_calls > 0 && stats.help_checkpoints > 0,
+        "{stats:?}"
+    );
+    assert!(
+        nexdb_log::wal::list_segments(&vfs).unwrap()[0].0 > first_segment,
+        "the WAL is released"
+    );
     e.checkpoint().unwrap();
-    let entry = lsm_entry(&e, t);
     assert_eq!(e.lsm_status(t).unwrap().uninstalled, 0);
-    assert!(entry.rows.levels[0].len() > 10);
     drop(e);
     let e = Engine::open(shared(&vfs), cfg).unwrap();
     assert_eq!(keys_of(&e, t), (0..2_000).collect::<Vec<_>>());
@@ -698,4 +701,213 @@ fn a_failed_checkpoint_leaves_an_entry_less_tables_runs_uninstalled() {
     drop(e);
     let e = Engine::open(shared(&vfs), cfg).unwrap();
     assert_eq!(keys_of(&e, t), (0..20).collect::<Vec<_>>());
+}
+
+// ---------------------------------------------------------------------------------------------
+// Agent code review of item 6
+// ---------------------------------------------------------------------------------------------
+
+/// Finding 1: a frozen memtable whose flush does not run (here: only the other table's
+/// storage steps run, as when its flush backs off) makes the total exceed half the write
+/// buffer, but the budget rule compares the active memtables: the other table's tiny active
+/// memtable is not frozen at every step (it was, in a busy freeze/flush loop).
+#[test]
+fn a_slow_frozen_flush_does_not_make_the_budget_rule_freeze_tiny_memtables() {
+    let mut cfg = config(1 << 20);
+    // Write buffer 128 KiB, budget rule above 64 KiB (a fresh memtable's heap is ~25 KiB).
+    cfg.lsm.memory_budget = 512 << 10;
+    let e = Engine::create(Arc::new(SimVfs::new(21)), cfg).unwrap();
+    let (a, _) = e.create_table(table("a")).unwrap();
+    let (b, _) = e.create_table(table("b")).unwrap();
+    let mut k = 0;
+    while e.lsm_status(a).unwrap().active_bytes <= 64 << 10 {
+        insert(&e, a, k..k + 5);
+        k += 5;
+    }
+    let a_bytes = e.lsm_status(a).unwrap().active_bytes;
+    assert!(a_bytes < 96 << 10, "no stall: {a_bytes}");
+    assert!(e.lsm_freeze(a).unwrap());
+    for j in 0..5 {
+        insert(&e, b, j..j + 1);
+        e.maintain_storage_for(b);
+    }
+    let stats = e.lsm_stats();
+    assert_eq!((stats.budget_freezes, stats.stalls), (0, 0), "{stats:?}");
+    assert_eq!(e.lsm_status(b).unwrap().flushes, 0);
+    assert_eq!(e.lsm_status(a).unwrap().frozen, 1, "a's flush never ran");
+}
+
+/// Finding 2: a storage task that panics ends (the executor records the panic), and the
+/// table is marked so stalled committers help instead of waiting for it until the timeout.
+#[test]
+fn a_panicked_storage_task_makes_committers_help() {
+    let x = nexdb_txn::ThreadExecutor::new();
+    let mut cfg = config(1_024);
+    cfg.executor = Some(x.clone());
+    let e = Engine::create(Arc::new(SimVfs::new(22)), cfg).unwrap();
+    let (t, _) = e.create_table(table("t")).unwrap();
+    e.checkpoint().unwrap(); // an entry: the checkpoint task has nothing to do
+    let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let f = fired.clone();
+    e.set_lsm_flush_hook(
+        t,
+        Some(Arc::new(move || {
+            assert!(
+                f.swap(true, std::sync::atomic::Ordering::SeqCst),
+                "injected storage task panic"
+            );
+        })),
+    )
+    .unwrap();
+    for k in 0..300 {
+        insert(&e, t, k * 3..k * 3 + 3);
+    }
+    assert!(fired.load(std::sync::atomic::Ordering::SeqCst));
+    let panics = x.panics();
+    assert_eq!(panics.len(), 1, "{panics:?}");
+    assert!(panics[0].contains("injected"), "{panics:?}");
+    let stats = e.lsm_stats();
+    assert_eq!(stats.stall_timeouts, 0);
+    assert!(stats.help_calls > 0, "committers helped: {stats:?}");
+    assert_eq!(keys_of(&e, t), (0..900).collect::<Vec<_>>());
+}
+
+/// Finding 3: a checkpoint task whose checkpoints fail backs off `rebuild_backoff × 2^(k−1)`
+/// (clock seam) instead of retrying at every step.
+#[test]
+fn a_failing_checkpoint_task_backs_off() {
+    let clock = SimClock::new();
+    let faults = ReadFaults::new("z");
+    let mut cfg = config(1 << 20);
+    cfg.clock = clock.clone();
+    cfg.read_faults = Some(faults.clone());
+    cfg.rebuild_backoff = Duration::from_millis(10);
+    cfg.lsm.checkpoint_wal_bytes = 1;
+    let e = Engine::create(Arc::new(SimVfs::new(23)), cfg).unwrap();
+    let (z, _) = e.create_table(table("z")).unwrap();
+    insert(&e, z, 0..2);
+    faults.fail_reads(true);
+    let attempts = |e: &Engine| e.lsm_stats().task_checkpoint_failures;
+    e.maintain();
+    assert_eq!(attempts(&e), 1);
+    for _ in 0..10 {
+        e.maintain();
+    }
+    assert_eq!(attempts(&e), 1, "backing off");
+    clock.advance(Duration::from_millis(10));
+    e.maintain();
+    assert_eq!(attempts(&e), 2);
+    clock.advance(Duration::from_millis(10));
+    e.maintain();
+    assert_eq!(attempts(&e), 2, "the second delay is 20 ms");
+    clock.advance(Duration::from_millis(10));
+    e.maintain();
+    assert_eq!(attempts(&e), 3);
+    faults.fail_reads(false);
+    clock.advance(Duration::from_secs(1));
+    e.maintain();
+    assert_eq!(e.lsm_stats().task_checkpoints, 1);
+    assert!(e.lsm_status(z).unwrap().has_entry);
+}
+
+/// Missing test of the review: the budget rule's help is cross-table: a commit to a small
+/// table stalled by another table's memtable (all memtables above the write buffer) freezes
+/// and flushes that other table, then commits.
+#[test]
+fn budget_help_flushes_the_largest_other_table() {
+    let mut cfg = config(1 << 20);
+    cfg.lsm.memory_budget = 64 << 10; // write buffer 16 KiB
+    let e = Engine::create(Arc::new(SimVfs::new(24)), cfg).unwrap();
+    let (t, _) = e.create_table(table("t")).unwrap();
+    let (u, _) = e.create_table(table("u")).unwrap();
+    insert(&e, u, 0..400);
+    assert!(e.lsm_status(u).unwrap().memtable_bytes > 16 << 10);
+    insert(&e, t, 0..1);
+    let stats = e.lsm_stats();
+    assert!(stats.stalls >= 1 && stats.help_calls >= 1, "{stats:?}");
+    assert!(e.lsm_status(u).unwrap().flushes >= 1, "u was flushed");
+    assert_eq!(e.lsm_status(t).unwrap().flushes, 0);
+    assert_eq!(keys_of(&e, t), vec![0]);
+    assert_eq!(keys_of(&e, u).len(), 400);
+}
+
+/// A `Vfs` whose run-file creations fail while armed (a flush's I/O error).
+struct FailRuns {
+    inner: SimVfs,
+    armed: std::sync::atomic::AtomicBool,
+}
+
+impl Vfs for FailRuns {
+    fn create(&self, name: &str) -> nexdb_core::Result<Box<dyn nexdb_log::VfsFile>> {
+        if name.ends_with(".run") && self.armed.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(Error::Io {
+                op: "create",
+                file: name.to_owned(),
+                message: "injected".to_owned(),
+            });
+        }
+        self.inner.create(name)
+    }
+    fn open(&self, name: &str) -> nexdb_core::Result<Box<dyn nexdb_log::VfsFile>> {
+        self.inner.open(name)
+    }
+    fn open_read(&self, name: &str) -> nexdb_core::Result<Box<dyn nexdb_log::VfsReadFile>> {
+        self.inner.open_read(name)
+    }
+    fn list(&self) -> nexdb_core::Result<Vec<String>> {
+        self.inner.list()
+    }
+    fn rename(&self, from: &str, to: &str) -> nexdb_core::Result<()> {
+        self.inner.rename(from, to)
+    }
+    fn remove(&self, name: &str) -> nexdb_core::Result<()> {
+        self.inner.remove(name)
+    }
+    fn sync_dir(&self) -> nexdb_core::Result<()> {
+        self.inner.sync_dir()
+    }
+    fn random_u64(&self) -> u64 {
+        self.inner.random_u64()
+    }
+}
+
+/// Finding 8 and a missing test of the review: without an executor a stalled committer whose
+/// help flush fails waits the failure out (no `Io` from `commit()`), and with a `SimClock` it
+/// fails with `WriteStalled` once the clock passes `stall_timeout`; after the fault clears the
+/// next commit helps and succeeds.
+#[test]
+fn a_failing_help_flush_is_waited_out_until_the_timeout() {
+    let clock = SimClock::new();
+    let mut cfg = config(1 << 20);
+    cfg.clock = clock.clone();
+    let vfs = Arc::new(FailRuns {
+        inner: SimVfs::new(25),
+        armed: std::sync::atomic::AtomicBool::new(false),
+    });
+    let e = Arc::new(Engine::create(vfs.clone(), cfg).unwrap());
+    let (t, _) = e.create_table(table("t")).unwrap();
+    for k in 0..2 {
+        insert(&e, t, k * 4..k * 4 + 4);
+        assert!(e.lsm_freeze(t).unwrap());
+    }
+    vfs.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    let visible = e.visible_ts();
+    let e2 = e.clone();
+    let committer = std::thread::spawn(move || {
+        let mut tx = e2.begin();
+        tx.insert(t, row(-1)).unwrap();
+        tx.commit()
+    });
+    while e.lsm_stats().help_failures < 2 {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(!committer.is_finished(), "the failure is waited out");
+    clock.advance(Duration::from_secs(61));
+    let err = committer.join().unwrap().unwrap_err();
+    assert!(matches!(err, Error::WriteStalled { .. }), "{err:?}");
+    assert_eq!(e.visible_ts(), visible, "nothing was written");
+    assert_eq!(e.lsm_stats().stall_timeouts, 1);
+    vfs.armed.store(false, std::sync::atomic::Ordering::SeqCst);
+    insert(&e, t, 100..101);
+    assert_eq!(keys_of(&e, t).len(), 9);
 }

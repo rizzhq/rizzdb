@@ -106,6 +106,10 @@ pub struct LsmConfig {
     /// **Test only:** the memtable size, overriding `min(16 MiB, write_buffer / 4)`.
     #[doc(hidden)]
     pub memtable_bytes: Option<usize>,
+    /// **Test only:** `false` disables the block cache (every block read goes to the `Vfs`,
+    /// so `CheckedVfs` sees every read; agent code review of item 6).
+    #[doc(hidden)]
+    pub block_cache: bool,
 }
 
 impl Default for LsmConfig {
@@ -124,6 +128,7 @@ impl Default for LsmConfig {
             checkpoint_wal_bytes: 64 << 20,
             stall_timeout: std::time::Duration::from_secs(60),
             memtable_bytes: None,
+            block_cache: true,
         }
     }
 }
@@ -153,6 +158,9 @@ impl LsmConfig {
 
     /// The block cache capacity (half the budget).
     pub fn cache_bytes(&self) -> u64 {
+        if !self.block_cache {
+            return 0;
+        }
         self.memory_budget / 2
     }
 
@@ -224,7 +232,10 @@ impl LsmEnv {
         std::sync::Arc::new(Self {
             vfs,
             retire,
-            cache: std::sync::Arc::new(BlockCache::new(config.lsm.cache_bytes())),
+            cache: std::sync::Arc::new(
+                BlockCache::new(config.lsm.cache_bytes())
+                    .with_guard(crate::locks::in_commit_section),
+            ),
             clock: config.clock.clone(),
             backoff: config.rebuild_backoff,
             run_merge_policy: config.run_merge_policy,
@@ -323,7 +334,10 @@ impl RetainedLog {
     /// the newest entry (review of 13b item 5: front-only merging made the oldest entry absorb
     /// ever more bytes). So one sweep at most halves the log and adds at most one removed
     /// entry's bytes to the undercount of any horizon, the smallest such deltas first; the
-    /// newest entry stays exact. Returns the entries removed.
+    /// newest entry stays exact. Across sweeps the bound compounds: an entry that absorbed a
+    /// removed one may be removed by a later sweep, so a horizon's undercount can double per
+    /// sweep (still bounded by the bytes between two kept entries). Returns the entries
+    /// removed.
     pub(crate) fn coarsen(&mut self, max: usize) -> usize {
         if self.entries.len() > self.cap {
             self.coarsening = true;
@@ -376,16 +390,18 @@ impl RetainedLog {
             removed[j] = true;
             count += 1;
         }
-        let tail: Vec<(Timestamp, u64)> = self.entries.drain(start..).skip(window.len()).collect();
+        // Compacted in place within the window (agent code review of item 6: no copy of the
+        // tail): the kept entries move to the window's front, the gap is drained (VecDeque
+        // shifts the shorter side).
         let mut kept = 0;
         for (j, e) in window.iter().enumerate() {
             if !removed[j] {
-                self.entries.push_back(*e);
+                self.entries[start + kept] = *e;
                 kept += 1;
             }
         }
+        self.entries.drain(start + kept..start + window.len());
         self.cursor_merged = removed.last().copied().unwrap_or(false);
-        self.entries.extend(tail);
         self.cursor = start + kept;
         count
     }
@@ -516,7 +532,7 @@ struct CompactionState {
 }
 
 /// `backoff × 2^(failures − 1)` after `now`.
-fn retry_after(now: MonoTime, backoff: std::time::Duration, failures: u32) -> MonoTime {
+pub(crate) fn retry_after(now: MonoTime, backoff: std::time::Duration, failures: u32) -> MonoTime {
     let factor = 1u32 << failures.saturating_sub(1).min(16);
     now.saturating_add(backoff.saturating_mul(factor))
 }
@@ -642,6 +658,9 @@ pub(crate) struct LsmAuthority {
     /// compaction stops and commits to the table fail fast in `admit_write`.
     corrupt: std::sync::Mutex<[Option<Error>; 2]>,
     any_corrupt: AtomicBool,
+    /// The table's storage task panicked (agent code review of item 6): stalled committers
+    /// help as if there were no executor.
+    task_dead: AtomicBool,
 }
 
 impl std::fmt::Debug for LsmAuthority {
@@ -768,6 +787,7 @@ impl LsmAuthority {
             flush_hook: std::sync::Mutex::new(None),
             corrupt: std::sync::Mutex::new([None, None]),
             any_corrupt: AtomicBool::new(false),
+            task_dead: AtomicBool::new(false),
         }
     }
 
@@ -906,7 +926,10 @@ impl LsmAuthority {
     /// current frozen list (`install` held for O(frozen) work; the old root dropped after).
     fn publish_mem(&self, mem: MemRoot, frozen: Option<std::sync::Arc<Frozen>>) {
         let froze = frozen.is_some();
-        drop(self.publisher.publish_mem(&self.locks, mem, frozen));
+        let added = mem.bytes + frozen.as_ref().map_or(0, |f| f.mem.bytes);
+        let old = self.publisher.publish_mem(&self.locks, mem, frozen);
+        self.env.counters.memtable_delta(added, old.mem.bytes);
+        drop(old);
         if froze {
             self.env.progress.bump();
         }
@@ -1010,6 +1033,16 @@ impl LsmAuthority {
             return None;
         }
         std_lock(&self.corrupt).iter().flatten().next().cloned()
+    }
+
+    /// Marks the table's storage task dead (it panicked): committers help from now on.
+    pub(crate) fn mark_task_dead(&self) {
+        self.task_dead.store(true, Ordering::Release);
+    }
+
+    /// Whether the table's storage task panicked.
+    pub(crate) fn task_dead(&self) -> bool {
+        self.task_dead.load(Ordering::Acquire)
     }
 
     /// Whether storage work may run (after recovery's re-persist; review 13b-3.2).
@@ -1338,10 +1371,18 @@ impl LsmAuthority {
     /// removed: O(frozen) under `install`, the old root dropped after it; then bumps the
     /// storage progress generation (stalled committers re-check).
     fn swap_version(&self, version: Version, remove: Option<u64>, uninstalled: usize) {
-        drop(
-            self.publisher
-                .swap_version(&self.locks, version, remove, uninstalled),
-        );
+        let old = self
+            .publisher
+            .swap_version(&self.locks, version, remove, uninstalled);
+        let removed = remove.map_or(0, |t| {
+            old.frozen
+                .iter()
+                .filter(|f| f.token == t)
+                .map(|f| f.mem.bytes)
+                .sum()
+        });
+        self.env.counters.memtable_delta(0, removed);
+        drop(old);
         self.env.progress.bump();
     }
 

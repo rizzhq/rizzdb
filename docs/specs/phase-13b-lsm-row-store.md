@@ -717,18 +717,30 @@ so one corrupt table does not stall the others. Reads of other keys of the table
   13b-5, 13b-16, 13b-2.8): it runs `maintain_storage_for(table)` for the table the stall rule picked (the
   table it writes for the frozen and L0 rules, the largest memtable's table for the global rule),
   bounded per help call to completing one flush plus the compaction steps needed to bring that
-  tree below `l0_stop`, then re-checks; the timeout still applies across help calls. The help path
+  tree below `l0_stop`, then re-checks; the timeout still applies across help calls. Committers
+  also help when the table's storage task panicked (the task is marked dead), and a failed help
+  step (a flush's I/O error) is waited out: the commit fails only with `WriteStalled` at the
+  timeout (agent code review of item 6). The help path
   is documented on `EngineConfig::executor`, and its tail (commit latency of helping committers)
   is reported separately in the measurements. **Cost of a help call:** at most one flush (one
   memtable, ≤ `memtable_bytes` of writes) plus the compaction steps of at most one L0 compaction
   (≤ `l0_stop × memtable_bytes` plus the overlapping L1 runs read and written). **A help call
-  never runs a checkpoint inside `commit()`:** a table without a manifest entry is helped like any
-  other (its flush is an in-memory install, step 0), so it never stalls for lack of a checkpoint. **Waits observe the clock seam:** the condvar wait uses real-time slices
+  never waits for a checkpoint inside `commit()`:** a table without a manifest entry is helped like
+  any other (its flush is an in-memory install, step 0), so it never stalls for lack of a
+  checkpoint. **Amended (agent code review of item 6, ADR 0014 amendment 12):** once a help call
+  leaves its table with `l0_stop` uninstalled runs, the helper runs a checkpoint naming them (it
+  holds no lock), so without an executor the uninstalled runs and the WAL stay bounded; at most once
+  per `l0_stop` flushes, a recorded deviation from round 3's rule, its tail reported in item 8. **Waits observe the clock seam:** the condvar wait uses real-time slices
   of at most 10 ms and re-reads `EngineConfig::clock` after each, and `SimClock::advance` also
   notifies `storage_progress` through a registered hook, so `SimClock` tests time out
-  deterministically. The total-bytes rule makes the storage task freeze
-  the largest active memtable (commit-section step) when the total exceeds `write_buffer_bytes /
-  2`. Stall time is counted (`LsmStats::stall_nanos`, histogram).
+  deterministically. The budget rule makes the storage task freeze
+  the largest active memtable (commit-section step) when the **active** memtables exceed
+  `write_buffer_bytes / 2` (frozen bytes count for the stall only), and a candidate below a
+  quarter memtable only while nothing is frozen (agent code review of item 6: counting frozen
+  bytes made a slow flush freeze tiny memtables in a loop). The stall's total is checked first
+  against an engine-wide memtable-bytes counter updated at every root publication (O(1)); only
+  above the buffer are the tables scanned. The checkpoint task backs off after a failure
+  (`rebuild_backoff × 2^(k−1)`). Stall time is counted (`LsmStats::stall_nanos`, histogram).
 
 ### Memory budget
 

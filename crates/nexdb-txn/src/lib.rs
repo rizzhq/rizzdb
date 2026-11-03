@@ -1288,8 +1288,21 @@ impl EngineInner {
         let weak = self.weak.clone();
         let handle = executor.spawn(Box::new(move || {
             weak.upgrade().map_or(Step::Done, |e| {
-                e.lsm_of(table)
-                    .map_or(Step::Done, |lsm| e.storage_step(&lsm))
+                e.lsm_of(table).map_or(Step::Done, |lsm| {
+                    // A panicking step ends the task (the executor reports it); the table is
+                    // marked so stalled committers help instead of waiting for a task that
+                    // never runs again (agent code review of item 6).
+                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        e.storage_step(&lsm)
+                    })) {
+                        Ok(step) => step,
+                        Err(panic) => {
+                            lsm.mark_task_dead();
+                            e.lsm_env.progress.bump();
+                            std::panic::resume_unwind(panic)
+                        }
+                    }
+                })
             })
         }));
         tasks.insert(StorageTask::Table(table), handle);
