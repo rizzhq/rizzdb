@@ -1,0 +1,528 @@
+//! Run format (Phase 13b test plan, "Run format" and "`RunRef` cross-check"): random entry
+//! sets round-trip through the writer and the reader (point reads, cursors from every
+//! position, properties); every truncation and every bit flip is rejected with
+//! `StorageCorrupted` naming the check; the decoders are total; a `RunRef` that disagrees with
+//! the run fails `open`.
+
+// Helpers outside #[test] functions are not covered by allow-unwrap-in-tests.
+#![allow(clippy::unwrap_used)]
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use nexdb_core::{Error, Row, TableId, Timestamp, Value};
+use nexdb_log::files::{FileId, FileKind, file_name};
+use nexdb_log::manifest::RunRef;
+use nexdb_log::{SimVfs, Vfs};
+use nexdb_lsm::key::row_key;
+use nexdb_lsm::run::{encode_owner_value, encode_row_value};
+use nexdb_lsm::{
+    Block, Origin, RunCursor, RunHandle, RunOptions, RunProps, RunValue, RunWriter, Seek, Tree,
+    key_hash,
+};
+use proptest::prelude::*;
+
+const TABLE: TableId = TableId::new(7);
+
+/// A model entry: key, ts, value (`None`: tombstone), in entry order.
+type Entry = (Vec<u8>, u64, Option<RunValue>);
+
+fn encode(v: &RunValue) -> Vec<u8> {
+    match v {
+        RunValue::Row(r) => encode_row_value(r),
+        RunValue::Owner(o) => encode_owner_value(*o).to_vec(),
+    }
+}
+
+/// Sorts and dedups `(key, ts)`, newest first per key.
+fn sorted(raw: Vec<(Vec<u8>, u64, Option<RunValue>)>) -> Vec<Entry> {
+    let map: BTreeMap<(Vec<u8>, std::cmp::Reverse<u64>), Option<RunValue>> = raw
+        .into_iter()
+        .map(|(k, t, v)| ((k, std::cmp::Reverse(t)), v))
+        .collect();
+    map.into_iter().map(|((k, t), v)| (k, t.0, v)).collect()
+}
+
+fn write(vfs: &dyn Vfs, id: u64, tree: Tree, entries: &[Entry], block_bytes: usize) -> RunRef {
+    let options = RunOptions {
+        block_bytes,
+        origin: Origin::Compaction,
+        ..RunOptions::default()
+    };
+    let mut w = RunWriter::new(vfs, FileId(id), tree, TABLE, 3, options).unwrap();
+    for (k, t, v) in entries {
+        w.push(k, Timestamp::new(*t), v.as_ref().map(encode).as_deref())
+            .unwrap();
+    }
+    assert_eq!(w.entries(), entries.len() as u64);
+    w.finish().unwrap()
+}
+
+fn row(n: i64, s: &str) -> Row {
+    Row::new(vec![Value::Int64(n), Value::text(s), Value::Null])
+}
+
+fn key_entries() -> impl Strategy<Value = Vec<Entry>> {
+    prop::collection::vec(
+        (
+            "[a-c]{0,3}".prop_map(String::into_bytes),
+            1u64..20,
+            prop::option::weighted(0.75, any::<u64>().prop_map(RunValue::Owner)),
+        ),
+        1..120,
+    )
+    .prop_map(sorted)
+}
+
+fn row_entries() -> impl Strategy<Value = Vec<Entry>> {
+    prop::collection::vec(
+        (
+            (0u64..40).prop_map(|s| row_key(s).to_vec()),
+            1u64..20,
+            prop::option::weighted(
+                0.75,
+                (any::<i64>(), "[a-z]{0,40}").prop_map(|(n, s)| RunValue::Row(row(n, &s))),
+            ),
+        ),
+        1..120,
+    )
+    .prop_map(sorted)
+}
+
+/// The model's newest entry of `key` at or below `at`.
+fn model_get(entries: &[Entry], key: &[u8], at: u64) -> Option<(Timestamp, Option<RunValue>)> {
+    entries
+        .iter()
+        .find(|(k, t, _)| k == key && *t <= at)
+        .map(|(_, t, v)| (Timestamp::new(*t), v.clone()))
+}
+
+fn collect(mut c: RunCursor) -> Vec<Entry> {
+    let mut out = Vec::new();
+    while let Some(e) = c.entry() {
+        out.push((e.key.to_vec(), e.ts.get(), e.value.cloned()));
+        c.advance().unwrap();
+    }
+    out
+}
+
+fn expected_props(entries: &[Entry]) -> (u64, u64, u64, u64, u64) {
+    let distinct = entries
+        .iter()
+        .map(|(k, _, _)| k)
+        .collect::<std::collections::BTreeSet<_>>()
+        .len() as u64;
+    let tombstones = entries.iter().filter(|e| e.2.is_none()).count() as u64;
+    let max_shadow = entries
+        .windows(2)
+        .filter(|w| w[0].0 == w[1].0)
+        .map(|w| w[0].1)
+        .max()
+        .unwrap_or(0);
+    let data: u64 = entries
+        .iter()
+        .filter_map(|e| e.2.as_ref())
+        .map(|v| encode(v).len() as u64)
+        .sum();
+    (distinct, tombstones, max_shadow, data, entries.len() as u64)
+}
+
+fn check_round_trip(
+    tree: Tree,
+    entries: &[Entry],
+    block_bytes: usize,
+) -> Result<(), TestCaseError> {
+    let vfs = SimVfs::new(1);
+    let run = write(&vfs, 5, tree, entries, block_bytes);
+    let h = Arc::new(RunHandle::open(&vfs, &run, tree, TABLE).unwrap());
+    let (distinct, tombstones, max_shadow, data, n) = expected_props(entries);
+    let p: &RunProps = h.props();
+    prop_assert_eq!(
+        (p.entries, p.distinct_keys, p.tombstones, p.shadowed),
+        (n, distinct, tombstones, n - distinct)
+    );
+    prop_assert_eq!(p.max_shadow_ts.get(), max_shadow);
+    prop_assert_eq!(p.data_bytes, data);
+    prop_assert_eq!((p.schema_columns, p.origin), (3, Origin::Compaction));
+    prop_assert_eq!(&*p.min_key, &entries[0].0[..]);
+    prop_assert_eq!(&*p.max_key, &entries[entries.len() - 1].0[..]);
+    prop_assert_eq!(p.min_ts.get(), entries.iter().map(|e| e.1).min().unwrap());
+    prop_assert_eq!(p.max_ts.get(), entries.iter().map(|e| e.1).max().unwrap());
+    if block_bytes <= 64 && n > 4 {
+        prop_assert!(h.block_count() > 1, "small blocks split the run");
+    }
+    // Point reads of every key (present or not) at every snapshot.
+    let mut keys: Vec<Vec<u8>> = entries.iter().map(|e| e.0.clone()).collect();
+    keys.extend([
+        b"".to_vec(),
+        b"zz".to_vec(),
+        row_key(41).to_vec(),
+        b"b".to_vec(),
+    ]);
+    for k in &keys {
+        for at in 0..=21 {
+            prop_assert_eq!(
+                h.get(k, key_hash(k), Timestamp::new(at)).unwrap(),
+                model_get(entries, k, at),
+                "key {:?} at {}",
+                k,
+                at
+            );
+        }
+    }
+    // Cursors from every position.
+    prop_assert_eq!(
+        collect(RunCursor::seek(h.clone(), Seek::First).unwrap()),
+        entries.to_vec()
+    );
+    for (j, (k, t, _)) in entries.iter().enumerate() {
+        let c = RunCursor::seek(h.clone(), Seek::At(k, Timestamp::new(*t))).unwrap();
+        prop_assert_eq!(collect(c), entries[j..].to_vec());
+    }
+    for k in &keys {
+        for at in [0u64, 5, 10, 25] {
+            let from = entries
+                .iter()
+                .position(|(ek, et, _)| {
+                    (ek.as_slice(), std::cmp::Reverse(*et)) >= (k.as_slice(), std::cmp::Reverse(at))
+                })
+                .unwrap_or(entries.len());
+            let c = RunCursor::seek(h.clone(), Seek::At(k, Timestamp::new(at))).unwrap();
+            prop_assert_eq!(collect(c), entries[from..].to_vec());
+        }
+        let from = entries
+            .iter()
+            .position(|(ek, _, _)| ek > k)
+            .unwrap_or(entries.len());
+        let c = RunCursor::seek(h.clone(), Seek::AfterKey(k)).unwrap();
+        prop_assert_eq!(collect(c), entries[from..].to_vec());
+    }
+    Ok(())
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 128, ..nexdb_model::seed::proptest_config() })]
+
+    /// Key-tree runs round-trip: properties, point reads, cursors.
+    #[test]
+    fn key_runs_round_trip(entries in key_entries(), block_bytes in prop_oneof![Just(1usize), 16usize..200, Just(4096usize)]) {
+        check_round_trip(Tree::Keys, &entries, block_bytes)?;
+    }
+
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 48, ..nexdb_model::seed::proptest_config() })]
+
+    /// Row-tree runs round-trip, rows decoded once per block.
+    #[test]
+    fn row_runs_round_trip(entries in row_entries(), block_bytes in prop_oneof![Just(1usize), 16usize..400, Just(4096usize)]) {
+        check_round_trip(Tree::Rows, &entries, block_bytes)?;
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 128, ..nexdb_model::seed::proptest_config() })]
+
+    /// `Block::decode` and `RunProps::decode` are total on random bytes, and on random bodies
+    /// with a valid CRC and count.
+    #[test]
+    fn decoders_are_total(bytes in prop::collection::vec(any::<u8>(), 0..300), count in 0u32..40) {
+        let _ = Block::decode(&bytes, Tree::Rows);
+        let _ = Block::decode(&bytes, Tree::Keys);
+        let _ = RunProps::decode(&bytes);
+        let mut b = bytes.clone();
+        b.extend_from_slice(&count.to_le_bytes());
+        let crc = crc32c::crc32c(&b);
+        b.extend_from_slice(&crc.to_le_bytes());
+        let _ = Block::decode(&b, Tree::Rows);
+        let _ = Block::decode(&b, Tree::Keys);
+    }
+
+    /// A run whose block or meta region was changed and whose CRCs (block, meta, footer) were
+    /// recomputed, with the manifest's `footer_crc` updated, never panics: open and a full
+    /// scan return `Ok` or `StorageCorrupted`.
+    #[test]
+    fn semantic_decoders_are_total(
+        entries in key_entries(),
+        at in any::<prop::sample::Index>(),
+        byte in any::<u8>(),
+    ) {
+        let vfs = SimVfs::new(1);
+        let run = write(&vfs, 5, Tree::Keys, &entries, 48);
+        let data = content(&vfs);
+        let len = data.len();
+        let mut d = data.clone();
+        let i = at.index(len - 64);
+        d[i] = byte;
+        let (data_end, meta_end) = (u64_at(&d, len - 64) as usize, len - 64);
+        if i < data_end {
+            // Recompute the CRC of the block holding byte `i`.
+            let h = RunHandle::open(&vfs, &run, Tree::Keys, TABLE).unwrap();
+            let mut off = 24;
+            for b in 0..h.block_count() {
+                let blen = block_len(&h, b);
+                if (off..off + blen).contains(&i) {
+                    let crc = crc32c::crc32c(&d[off..off + blen - 4]);
+                    d[off + blen - 4..off + blen].copy_from_slice(&crc.to_le_bytes());
+                }
+                off += blen;
+            }
+        } else {
+            let crc = crc32c::crc32c(&d[data_end..meta_end]);
+            d[len - 24..len - 20].copy_from_slice(&crc.to_le_bytes());
+        }
+        let fcrc = crc32c::crc32c(&d[len - 64..len - 4]);
+        d[len - 4..].copy_from_slice(&fcrc.to_le_bytes());
+        let mut run = run;
+        run.file.footer_crc = fcrc;
+        let vfs = with_content(&d);
+        match RunHandle::open(&vfs, &run, Tree::Keys, TABLE) {
+            Ok(h) => {
+                let h = Arc::new(h);
+                if let Err(e) = scan(&h) {
+                    prop_assert!(matches!(e, Error::StorageCorrupted { .. }), "{:?}", e);
+                }
+            }
+            Err(e) => prop_assert!(matches!(e, Error::StorageCorrupted { .. }), "{:?}", e),
+        }
+    }
+}
+
+fn u64_at(b: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(b[at..at + 8].try_into().unwrap())
+}
+
+/// Length of block `b` on disk: the distance to the next block (or the index).
+fn block_len(h: &RunHandle, b: usize) -> usize {
+    // Blocks are contiguous from the header; reading each one tells its length.
+    let mut off = 24usize;
+    for i in 0..=b {
+        let len = h.read_block(i).unwrap().encoded_len();
+        if i == b {
+            return len;
+        }
+        off += len;
+    }
+    unreachable!("{off}")
+}
+
+/// The bytes of run 5.
+fn content(vfs: &SimVfs) -> Vec<u8> {
+    vfs.open(&file_name(FileId(5), FileKind::Run))
+        .unwrap()
+        .read_all()
+        .unwrap()
+}
+
+/// A file system holding only run 5 with `data`.
+fn with_content(data: &[u8]) -> SimVfs {
+    let vfs = SimVfs::new(2);
+    let mut f = vfs.create(&file_name(FileId(5), FileKind::Run)).unwrap();
+    f.append(data).unwrap();
+    vfs
+}
+
+/// Reads every entry.
+fn scan(h: &Arc<RunHandle>) -> nexdb_core::Result<usize> {
+    let mut c = RunCursor::seek(h.clone(), Seek::First)?;
+    let mut n = 0;
+    while c.entry().is_some() {
+        n += 1;
+        c.advance()?;
+    }
+    Ok(n)
+}
+
+fn fixture() -> (Vec<Entry>, Vec<u8>, RunRef) {
+    let raw = (0..40u64)
+        .flat_map(|k| {
+            (1..=(k % 3 + 1)).map(move |t| {
+                let v = (t + k) % 4 != 0;
+                (
+                    format!("key{k:02}").into_bytes(),
+                    t * 3,
+                    v.then_some(RunValue::Owner(k * 100 + t)),
+                )
+            })
+        })
+        .collect();
+    let entries = sorted(raw);
+    let vfs = SimVfs::new(1);
+    let run = write(&vfs, 5, Tree::Keys, &entries, 200);
+    let data = content(&vfs);
+    (entries, data, run)
+}
+
+fn reason(e: &Error) -> String {
+    match e {
+        Error::StorageCorrupted { reason, .. } => reason.clone(),
+        e => panic!("not StorageCorrupted: {e:?}"),
+    }
+}
+
+/// Every truncation fails `open`, whether the manifest's length is the original one (length
+/// check) or the truncated one (footer checks).
+#[test]
+fn every_truncation_is_rejected() {
+    let (_, data, run) = fixture();
+    for cut in 0..data.len() {
+        let vfs = with_content(&data[..cut]);
+        let e = RunHandle::open(&vfs, &run, Tree::Keys, TABLE).unwrap_err();
+        assert!(reason(&e).starts_with("length"), "cut {cut}: {e:?}");
+        let mut short = run.clone();
+        short.file.len = cut as u64;
+        let e = RunHandle::open(&vfs, &short, Tree::Keys, TABLE).unwrap_err();
+        assert!(!reason(&e).is_empty(), "cut {cut}");
+    }
+}
+
+/// Every single bit flip anywhere in the file is caught: by `open` (header, footer, meta
+/// region) or by reading the flipped block (its CRC), always as `StorageCorrupted` naming the
+/// check; the flipped block's offset is the error's.
+#[test]
+fn every_bit_flip_is_rejected() {
+    let (entries, data, run) = fixture();
+    let h = RunHandle::open(&with_content(&data), &run, Tree::Keys, TABLE).unwrap();
+    assert!(h.block_count() >= 4, "{} blocks", h.block_count());
+    drop(h);
+    let data_end = u64_at(&data, data.len() - 64) as usize;
+    for i in 0..data.len() {
+        for bit in 0..8 {
+            let mut d = data.clone();
+            d[i] ^= 1 << bit;
+            let vfs = with_content(&d);
+            let e = match RunHandle::open(&vfs, &run, Tree::Keys, TABLE) {
+                Err(e) => {
+                    assert!(
+                        i < 24 || i >= data_end,
+                        "byte {i}: a block flip caught at open"
+                    );
+                    e
+                }
+                Ok(h) => {
+                    assert!(
+                        (24..data_end).contains(&i),
+                        "byte {i} bit {bit} not caught at open"
+                    );
+                    let e = scan(&Arc::new(h)).unwrap_err();
+                    let Error::StorageCorrupted { offset, .. } = &e else {
+                        panic!("{e:?}")
+                    };
+                    assert!(*offset as usize <= i, "byte {i} reported at {offset}");
+                    e
+                }
+            };
+            assert!(!reason(&e).is_empty());
+        }
+    }
+    // The unmodified file still reads.
+    let h = Arc::new(RunHandle::open(&with_content(&data), &run, Tree::Keys, TABLE).unwrap());
+    assert_eq!(scan(&h).unwrap(), entries.len());
+}
+
+/// A manifest whose `RunRef` disagrees with the run's properties (or names another tree or
+/// table) fails `open`, naming the field.
+#[test]
+fn run_ref_cross_check() {
+    let (_, data, run) = fixture();
+    let vfs = with_content(&data);
+    assert!(RunHandle::open(&vfs, &run, Tree::Keys, TABLE).is_ok());
+    type Change = Box<dyn Fn(&mut RunRef)>;
+    let changes: Vec<(&str, Change)> = vec![
+        ("entries", Box::new(|r| r.entries += 1)),
+        ("data_bytes", Box::new(|r| r.data_bytes -= 1)),
+        ("min_ts", Box::new(|r| r.min_ts = Timestamp::new(1))),
+        ("max_ts", Box::new(|r| r.max_ts = r.max_ts.next())),
+        ("min_key", Box::new(|r| r.min_key = b"key".to_vec().into())),
+        (
+            "max_key",
+            Box::new(|r| r.max_key = b"key99".to_vec().into()),
+        ),
+        ("footer CRC", Box::new(|r| r.file.footer_crc ^= 1)),
+        ("length", Box::new(|r| r.file.len += 1)),
+    ];
+    for (field, change) in changes {
+        let mut bad = run.clone();
+        change(&mut bad);
+        let e = RunHandle::open(&vfs, &bad, Tree::Keys, TABLE).unwrap_err();
+        assert!(reason(&e).contains(field), "{field}: {e:?}");
+    }
+    let e = RunHandle::open(&vfs, &run, Tree::Rows, TABLE).unwrap_err();
+    assert!(reason(&e).contains("tree"), "{e:?}");
+    let e = RunHandle::open(&vfs, &run, Tree::Keys, TableId::new(8)).unwrap_err();
+    assert!(reason(&e).contains("table"), "{e:?}");
+    let mut other = run.clone();
+    other.file.id = FileId(6);
+    assert!(matches!(
+        RunHandle::open(&vfs, &other, Tree::Keys, TABLE),
+        Err(Error::Io {
+            op: "open_read",
+            ..
+        })
+    ));
+}
+
+/// The header carries the 13a envelope, the tree and the table; the footer the id and magic;
+/// a handle calls its retire hook once, with its id, when it drops.
+#[test]
+fn layout_and_retire_hook() {
+    let (_, data, run) = fixture();
+    assert_eq!(&data[..8], b"NXRUN\0\0\x01");
+    assert_eq!(u64_at(&data, 8), 5);
+    assert_eq!(&data[16..24], &[2, 0, 0, 0, 7, 0, 0, 0]);
+    let n = data.len();
+    assert_eq!(&data[n - 8..n - 4], b"NXRF");
+    assert_eq!(u64_at(&data, n - 16), 5);
+    assert_eq!(run.file.len, n as u64);
+    let retired = Arc::new(AtomicU64::new(0));
+    let seen = retired.clone();
+    let h = RunHandle::open(&with_content(&data), &run, Tree::Keys, TABLE)
+        .unwrap()
+        .on_drop(Arc::new(move |id: FileId| {
+            seen.fetch_add(id.get() * 10 + 1, Ordering::Relaxed);
+        }));
+    assert!(h.metadata_bytes() > 0);
+    assert_eq!(retired.load(Ordering::Relaxed), 0);
+    drop(h);
+    assert_eq!(retired.load(Ordering::Relaxed), 51);
+}
+
+/// A failed append poisons the writer: nothing is finished from unknown bytes.
+#[test]
+fn failed_append_poisons_the_writer() {
+    let vfs = SimVfs::new(9);
+    let mut w = RunWriter::new(
+        &vfs,
+        FileId(3),
+        Tree::Keys,
+        TABLE,
+        1,
+        RunOptions {
+            block_bytes: 16,
+            ..RunOptions::default()
+        },
+    )
+    .unwrap();
+    w.push(b"a", Timestamp::new(2), None).unwrap();
+    vfs.fail_writes(1.0);
+    assert!(
+        w.push(b"b", Timestamp::new(2), Some(&7u64.to_le_bytes()))
+            .is_err()
+    );
+    vfs.clear_faults();
+    assert!(w.push(b"c", Timestamp::new(2), None).is_err());
+    assert!(w.finish().is_err());
+}
+
+/// Entries out of order are a caller bug.
+#[test]
+#[should_panic(expected = "ts desc) order")]
+fn out_of_order_push_panics() {
+    let vfs = SimVfs::new(9);
+    let mut w =
+        RunWriter::new(&vfs, FileId(3), Tree::Keys, TABLE, 1, RunOptions::default()).unwrap();
+    w.push(b"a", Timestamp::new(2), None).unwrap();
+    w.push(b"a", Timestamp::new(3), None).unwrap();
+}

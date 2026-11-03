@@ -20,6 +20,18 @@ pub trait Vfs: Send + Sync {
     fn create(&self, name: &str) -> Result<Box<dyn VfsFile>>;
     /// Opens an existing file for reading and appending.
     fn open(&self, name: &str) -> Result<Box<dyn VfsFile>>;
+    /// Opens an existing file for reading only: a handle that threads share (`Sync`), for
+    /// immutable files such as LSM runs (Phase 13b spec, "Run file lifecycle"). It reads the
+    /// file's current content; whether it keeps working after the name is removed is not part
+    /// of the contract (callers delete a file only once no handle reads it).
+    ///
+    /// The default serializes the reads of one handle through a mutex over [`Vfs::open`];
+    /// [`StdVfs`] and [`crate::SimVfs`] return lock-free shared handles.
+    fn open_read(&self, name: &str) -> Result<Box<dyn VfsReadFile>> {
+        Ok(Box::new(LockedRead(std::sync::Mutex::new(
+            self.open(name)?,
+        ))))
+    }
     /// Lists file names, sorted.
     fn list(&self) -> Result<Vec<String>>;
     /// Renames a file, replacing `to` if it exists.
@@ -53,6 +65,40 @@ pub trait VfsFile: Send {
     /// Makes the content durable without forcing unrelated metadata (`fdatasync`); the length
     /// of appended data is included.
     fn sync_data(&mut self) -> Result<()>;
+}
+
+/// A shared read-only handle of an existing file (see [`Vfs::open_read`]).
+pub trait VfsReadFile: Send + Sync {
+    /// Current length.
+    fn len(&self) -> Result<u64>;
+    /// Whether the file is empty.
+    fn is_empty(&self) -> Result<bool> {
+        Ok(self.len()? == 0)
+    }
+    /// `len` bytes at `offset`, with [`VfsFile::read_at`]'s rules: short if the content ends
+    /// earlier, empty if `offset` is past the end, allocating only for the bytes available.
+    fn read_at(&self, offset: u64, len: usize) -> Result<Vec<u8>>;
+}
+
+/// The default [`Vfs::open_read`] handle: an appendable handle behind a mutex.
+struct LockedRead(std::sync::Mutex<Box<dyn VfsFile>>);
+
+impl LockedRead {
+    fn file(&self) -> std::sync::MutexGuard<'_, Box<dyn VfsFile>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl VfsReadFile for LockedRead {
+    fn len(&self) -> Result<u64> {
+        self.file().len()
+    }
+
+    fn read_at(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
+        self.file().read_at(offset, len)
+    }
 }
 
 pub(crate) fn io_error(op: &'static str, file: &str, e: impl std::fmt::Display) -> Error {
@@ -106,6 +152,14 @@ impl Vfs for StdVfs {
             .append(true)
             .open(self.path(name))
             .map_err(|e| io_error("open", name, e))?;
+        Ok(Box::new(StdFile {
+            name: name.to_owned(),
+            file,
+        }))
+    }
+
+    fn open_read(&self, name: &str) -> Result<Box<dyn VfsReadFile>> {
+        let file = File::open(self.path(name)).map_err(|e| io_error("open_read", name, e))?;
         Ok(Box::new(StdFile {
             name: name.to_owned(),
             file,
@@ -173,7 +227,7 @@ impl VfsFile for StdFile {
     }
 
     fn read_at(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
-        let available = self.len()?.saturating_sub(offset);
+        let available = VfsFile::len(self)?.saturating_sub(offset);
         let mut buf = vec![0; len.min(usize::try_from(available).unwrap_or(usize::MAX))];
         let mut filled = 0;
         while filled < buf.len() {
@@ -207,6 +261,18 @@ impl VfsFile for StdFile {
         self.file
             .sync_data()
             .map_err(|e| io_error("sync_data", &self.name, e))
+    }
+}
+
+// `File` reads through `&self` (`pread`), so one handle serves every thread.
+#[cfg(unix)]
+impl VfsReadFile for StdFile {
+    fn len(&self) -> Result<u64> {
+        VfsFile::len(self)
+    }
+
+    fn read_at(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
+        VfsFile::read_at(self, offset, len)
     }
 }
 

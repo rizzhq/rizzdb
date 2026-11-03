@@ -26,7 +26,7 @@ pub use sim::SimVfs;
 pub use state::{DurableState, TableState};
 #[cfg(unix)]
 pub use vfs::StdVfs;
-pub use vfs::{Vfs, VfsFile};
+pub use vfs::{Vfs, VfsFile, VfsReadFile};
 
 use std::sync::Arc;
 

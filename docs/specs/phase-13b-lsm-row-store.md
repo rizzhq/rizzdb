@@ -916,6 +916,48 @@ and the query crate's adapters, so it can run beside items 2–4 (not beside 2a:
 
 Clarifications made during implementation (added by implementation commits).
 
+**Item 2** (decided by agent judgment (delegated 2026-11-02)):
+
+1. **`Error::StorageCorrupted { file, offset, reason }` is added to `nexdb-core` with item 2**
+   (the run reader needs it); item 1 keeps the rest (`WriteStalled`, fallible reads). Every run
+   check failure is `StorageCorrupted`, including 13a's `FileRef` checks (length, footer CRC,
+   footer id: offset 0 or the footer's), as this spec's "Any failure" says; a missing file is the
+   `Io` error of `Vfs::open_read` (recovery checks presence against its listing).
+2. **`Vfs::open_read` has a default implementation** (a `Mutex` over `open`), so wrappers such as
+   test `Vfs`s keep compiling; `StdVfs` opens the file read-only and shares it (`pread`),
+   `SimVfs` returns a handle that counts as an operation (`open_read`) and keeps its file object
+   alive like any handle. The contract test covers both implementations and the default, with
+   four threads reading one handle. Reading after `remove` is not part of the contract.
+3. **Retire hook instead of `RetireQueue`:** 13a item 3 (the queue) is implemented in parallel,
+   so `RunHandle::on_drop(Retire)` takes `Retire = Arc<dyn Fn(FileId) + Send + Sync>`, called
+   once with the run's id when the handle drops; item 5 passes a closure that pushes to the
+   checkpointer's queue. Item 3 adds the cache eviction to the same `Drop`.
+4. **API for items 4–5:** `RunWriter::new(vfs, id, tree, table, schema_columns, RunOptions {
+   block_bytes, bloom_bits_per_key, origin })`, `push(key, ts, Option<&[u8]>)` (encoded values:
+   `encode_row_value`, `encode_owner_value`), `entries`, `bytes` (output splitting),
+   `blocks_written` (step accounting), `last_key`, `finish() -> RunRef`;
+   `RunHandle::open(vfs, &RunRef, tree, table)`, `get(key, key_hash(key), at) ->
+   Option<(Timestamp, Option<RunValue>)>` (the hash is passed so a lookup over many runs hashes
+   once), `may_contain`, `read_block`, `props`, `metadata_bytes`; `RunCursor::seek(Arc<RunHandle>,
+   Seek::{First, At(key, ts), AfterKey(key)})` with `entry()`/`advance()`. Decoded values are
+   `RunValue::{Row(Row), Owner(u64)}`: a row-tree value must decode with `get_row` consuming it
+   exactly, a key-tree value is exactly 8 bytes.
+5. **Format details the tables leave open:** footer bytes 24..28 (between `filter_len` and
+   `props_offset`) are reserved and must be 0; a block also ends at 1 024 entries
+   (`MAX_BLOCK_ENTRIES`, the step bound); `max_shadow_ts` is the largest `ts` of an entry
+   followed by an older entry of the same key (0 if none). The reader checks, beyond the CRCs:
+   the meta layout (`index_offset ≥ 24`, the three blocks contiguous, ending at the footer),
+   blocks contiguous from the header to the index, index last keys strictly ascending in entry
+   order, entries strictly ordered within a block, each block's last entry equal to its index
+   entry and its first entry after the previous block's last, `max_key` equal to the last index
+   key, and the properties' internal rules (`shadowed = entries − distinct_keys`, ...).
+6. **Writer misuse panics** (entries out of order or repeated `(key, ts)`, a row key that is not
+   8 bytes, an owner that is not 8 bytes, `finish` without entries): these are caller bugs.
+   A failed append or sync poisons the writer.
+7. **XXH64 vectors:** the `xxhsum` self-test vectors (sanity buffer, seeds 0 and `PRIME32`) and
+   further values of the C implementation; the implementation was also compared out of tree
+   with `twox-hash` 2.1.5 for every length 0–299 and four seeds (identical).
+
 ## Review log
 
 | Item | Source | Finding (file:line) | Resolution |

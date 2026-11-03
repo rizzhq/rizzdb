@@ -10,7 +10,8 @@
 //!    length between the durable and current length (at sector boundaries) with each differing
 //!    512-byte sector taken from either version. Everything that survives is durable.
 //! 5. Faults: [`SimVfs::fail_writes`], [`SimVfs::fail_syncs`]. `sync_data` is `sync` (the
-//!    model has no separate metadata); `read_at` reads the current content like `read_all`.
+//!    model has no separate metadata); `read_at` reads the current content like `read_all`,
+//!    and so do the shared handles of `open_read` (an operation, like `open`).
 //! 6. [`SimVfs::halt_after`] stops all operations after a number of calls.
 //! 7. A file object no directory entry (current or durable), pending operation or open handle
 //!    refers to is freed (Phase 7: long runs must not keep removed checkpoints and segments).
@@ -26,7 +27,7 @@ use nexdb_core::{Error, Result};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
-use crate::vfs::{Vfs, VfsFile};
+use crate::vfs::{Vfs, VfsFile, VfsReadFile};
 
 /// Sector size used for torn writes.
 pub const SECTOR: usize = 512;
@@ -418,6 +419,22 @@ impl Vfs for SimVfs {
         }))
     }
 
+    fn open_read(&self, name: &str) -> Result<Box<dyn VfsReadFile>> {
+        let mut inner = self.lock();
+        Self::begin(&mut inner, "open_read", name)?;
+        let id = *inner.current.get(name).ok_or_else(|| Error::Io {
+            op: "open_read",
+            file: name.to_owned(),
+            message: "not found".to_owned(),
+        })?;
+        *inner.handles.entry(id).or_default() += 1;
+        Ok(Box::new(SimFile {
+            vfs: self.clone(),
+            name: name.to_owned(),
+            id,
+        }))
+    }
+
     fn list(&self) -> Result<Vec<String>> {
         let mut inner = self.lock();
         Self::begin(&mut inner, "list", "")?;
@@ -542,6 +559,18 @@ impl VfsFile for SimFile {
 
     fn sync_data(&mut self) -> Result<()> {
         self.sync_as("sync_data")
+    }
+}
+
+// A read handle is a `SimFile` that is never appended to; it keeps its file object alive like
+// any open handle (rule 7) and reads the current content.
+impl VfsReadFile for SimFile {
+    fn len(&self) -> Result<u64> {
+        VfsFile::len(self)
+    }
+
+    fn read_at(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
+        VfsFile::read_at(self, offset, len)
     }
 }
 

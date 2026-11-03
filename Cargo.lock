@@ -336,6 +336,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "nexdb-lsm"
+version = "0.0.0"
+dependencies = [
+ "crc32c",
+ "loom",
+ "nexdb-column",
+ "nexdb-core",
+ "nexdb-log",
+ "nexdb-model",
+ "proptest",
+ "rand 0.9.5",
+ "rand_chacha",
+]
+
+[[package]]
 name = "nexdb-model"
 version = "0.0.0"
 dependencies = [
