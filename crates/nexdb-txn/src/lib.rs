@@ -1738,7 +1738,7 @@ impl EngineInner {
         let before_read = hook.map(|hook| move || hook(self));
         let before_read: Option<&dyn Fn()> = before_read.as_ref().map(|f| f as &dyn Fn());
         let result = write_and_install(&self.manifest, &self.vfs, &capture, before_read);
-        drop(capture.pin);
+        drop(capture); // the pin
         result
     }
 
@@ -1780,12 +1780,7 @@ impl EngineInner {
             .collect();
         drop(store);
         drop(section);
-        Ok(CheckpointCapture {
-            header,
-            history,
-            pin: Some(pin),
-            tables,
-        })
+        Ok(CheckpointCapture::pinned(header, history, pin, tables))
     }
 
     /// What the checkpointer wrote and deleted since open (bytes per file kind, installs,
@@ -1978,7 +1973,7 @@ fn install_capture(
     let c = capture.header.visible_ts;
     // Rows are read at the checkpoint pin (`= C`); recovery's re-persist has no pin: no
     // commit or GC runs before the engine starts.
-    let pin_ts = capture.pin.as_ref().map_or(c, SnapshotPin::ts);
+    let pin_ts = capture.pin_ts();
     debug_assert_eq!(pin_ts, c, "the pin is at the checkpoint timestamp");
     let id = files.allocate()?;
     let system = write_system_file(
@@ -2044,33 +2039,70 @@ fn install_capture(
     Ok(())
 }
 
-/// What a checkpoint captured in the commit section (or, for recovery's re-persist, from the
-/// recovered state).
-pub(crate) struct CheckpointCapture {
-    pub header: DurableMeta,
-    pub history: std::sync::Arc<CatalogHistory>,
-    /// The maintenance pin at `header.visible_ts`, dropped after the install; `None` for
-    /// recovery's re-persist (nothing commits or collects garbage before the engine starts).
-    pub pin: Option<SnapshotPin>,
-    /// Every table of `header` with its authority and ticket.
-    pub tables: Vec<CapturedTable>,
-}
+pub(crate) use capture::CheckpointCapture;
 
-impl CheckpointCapture {
-    /// The capture of recovery's re-persist (code review of item 5b): no maintenance pin,
-    /// which is sound only because the engine has not started yet (no commit, GC pass or
-    /// maintenance task can run against the authorities). Runtime checkpoints capture through
-    /// `EngineInner::checkpoint`, which always pins.
-    pub(crate) fn for_recovery(
-        header: DurableMeta,
-        history: std::sync::Arc<CatalogHistory>,
-        tables: Vec<CapturedTable>,
-    ) -> Self {
-        Self {
-            header,
-            history,
-            pin: None,
-            tables,
+/// The checkpoint capture in its own module so its `pin` is private: only the two
+/// constructors set it, and only [`CheckpointCapture::for_recovery`] leaves it empty (13a
+/// item 6 review).
+mod capture {
+    use nexdb_core::Timestamp;
+    use nexdb_log::{CatalogHistory, DurableMeta};
+
+    use crate::CapturedTable;
+    use crate::registry::SnapshotPin;
+
+    /// What a checkpoint captured in the commit section (or, for recovery's re-persist, from the
+    /// recovered state).
+    pub(crate) struct CheckpointCapture {
+        pub header: DurableMeta,
+        pub history: std::sync::Arc<CatalogHistory>,
+        /// The maintenance pin at `header.visible_ts`, dropped with the capture after the install;
+        /// `None` only for recovery's re-persist (nothing commits or collects garbage before the
+        /// engine starts). Private: set by the constructors only.
+        pin: Option<SnapshotPin>,
+        /// Every table of `header` with its authority and ticket.
+        pub tables: Vec<CapturedTable>,
+    }
+
+    impl CheckpointCapture {
+        /// A runtime checkpoint's capture, pinned at `header.visible_ts`.
+        pub(crate) fn pinned(
+            header: DurableMeta,
+            history: std::sync::Arc<CatalogHistory>,
+            pin: SnapshotPin,
+            tables: Vec<CapturedTable>,
+        ) -> Self {
+            debug_assert_eq!(pin.ts(), header.visible_ts, "pinned at the checkpoint");
+            Self {
+                header,
+                history,
+                pin: Some(pin),
+                tables,
+            }
+        }
+
+        /// The timestamp rows are read at: the pin's, or `C` for recovery's pinless capture.
+        pub(crate) fn pin_ts(&self) -> Timestamp {
+            self.pin
+                .as_ref()
+                .map_or(self.header.visible_ts, SnapshotPin::ts)
+        }
+
+        /// The capture of recovery's re-persist (code review of item 5b): no maintenance pin,
+        /// which is sound only because the engine has not started yet (no commit, GC pass or
+        /// maintenance task can run against the authorities). Runtime checkpoints capture through
+        /// `EngineInner::checkpoint`, which always pins.
+        pub(crate) fn for_recovery(
+            header: DurableMeta,
+            history: std::sync::Arc<CatalogHistory>,
+            tables: Vec<CapturedTable>,
+        ) -> Self {
+            Self {
+                header,
+                history,
+                pin: None,
+                tables,
+            }
         }
     }
 }
