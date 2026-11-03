@@ -483,8 +483,9 @@ Per tree, independently. Configuration (`LsmConfig`): `l0_trigger = 4`, `l0_stop
   reaches a level where they are droppable or the bottom. Each GC compaction strictly decreases
   the droppable count it was picked for, and a push-down strictly increases the run's level, so
   GC picking terminates without new writes (termination proptest). **Amended by work item 9**
-  (rule B): no push-down of level 0 while the table has write traffic (memtable entries or a
-  frozen memtable), unless it is a trivial move; the level-0 score takes such runs down.
+  (rule B): no push-down of level 0 while the tree has write traffic (entries of that tree in
+  the active or a frozen memtable; per tree since the review of item 9, M1), unless it is a
+  trivial move; the level-0 score takes such runs down.
 - **Merge** of the inputs in `(key, ts desc)` order with the **compaction drop rule** (ADR 0014;
   LevelDB's against `smallest_snapshot`), `H` = the version horizon read once at compaction
   start (monotonic, so every snapshot that can still read is at or above it; no pin is needed:
@@ -900,9 +901,12 @@ WAL:
 
 **Rule B — no level-0 push-down under write traffic.** GC picking (`Picker::pick_with(levels, H,
 config, traffic)`) skips the push-down of level 0 (the compaction of every level-0 run into L1,
-picked for a tombstone-heavy level-0 run) while the table has write traffic — its active memtable
-holds an entry or a frozen memtable exists, read from the published root at pick time — unless
-that push-down is a trivial move (nothing overlaps in L1: it rewrites nothing). Push-downs from
+picked for a tombstone-heavy level-0 run) while the **tree** has write traffic — the tree's part
+of the active memtable or of a frozen memtable holds an entry (row versions for the row tree, key
+entries for the key tree), read from the published root at pick time; amended by the code review
+of item 9 (M1): the first version read the table's flag for both trees, so update-only traffic,
+which flushes no key-tree run, held a key-tree push-down back indefinitely — unless that
+push-down is a trivial move (nothing overlaps in L1: it rewrites nothing). Push-downs from
 levels ≥ 1, GC rewrites (all levels, level 0 included) and score-picked compactions are
 unchanged; `Picker::pick` is `pick_with(.., false)`.
 
@@ -916,8 +920,11 @@ unchanged; `Picker::pick` is `pick_with(.., false)`.
   `max_memtable_age` and the storage task flushes it; then the table has no traffic and the
   level-0 push-downs resume, so the settled state is the one before (proptest, below).
 - **Stall bounds:** level 0 is bounded by the score rule (`l0_trigger`) as before; a level-0 run a
-  push-down would have taken leaves with the next level-0 compaction, at most `l0_trigger − 1`
-  flushes later. `l0_stop` and the help path are unchanged.
+  push-down would have taken leaves with the next level-0 compaction of its tree, at most
+  `l0_trigger − 1` flushes **of that tree** later, or by the push-down once the tree has no
+  traffic (a tree without flushes has no traffic, so it is never held back; when the writes
+  stop, the age rule's flush ends the traffic within `max_memtable_age`). `l0_stop` and the
+  help path are unchanged.
 - **Space:** tombstones of level-0 runs wait for the next level-0 compaction instead of a
   push-down; they are about a third of a key-tree flush, a small fraction of the tree.
 
@@ -1113,8 +1120,9 @@ With work item 9 (agent judgment, delegated 2026-11-02; recorded in the ADR's am
     thing that raises an LSM table's `replay_from` past data, but an engine checkpoint is no
     longer always a flush (with an ADR 0018 amendment note on "WAL retention").
 14. **No level-0 tombstone push-down under write traffic.** GC picking pushes level 0 down only
-    while the table's memtables are empty or when the push-down is a trivial move; under traffic
-    the level-0 score takes it down (amends amendment 4's GC compactions).
+    while the tree's part of the memtables is empty (per tree since the code review of item 9,
+    M1) or when the push-down is a trivial move; under traffic the level-0 score takes it down
+    (amends amendment 4's GC compactions).
 
 ## Test plan
 
@@ -1164,7 +1172,7 @@ With work item 9 (agent judgment, delegated 2026-11-02; recorded in the ADR's am
 | Crash at every operation of a checkpoint in a mixed database with a held LSM table (catalog records — a `CreateTable`, a `CreateIndex` — between its `replay_from` and the checkpoint), a table frozen by the WAL bound, a full-state table and a clean table, with commits interleaved (checkpoint hook): recovery equals the model at the recovered `visible_ts`, every acknowledged commit present, a second recovery leaves exactly the referenced files | crash | 4, 11 |
 | A record that fails validation between a held table's `replay_from` and the manifest's `checkpoint_ts` fails the open with `WalCorrupted` under `StopBefore` (not truncated): 13a's rule, tested at the log level (`stop_before_cannot_drop_a_record_a_component_holds`) | integration | 4, 11 |
 | The engine differential suites with a random small `checkpoint_wal_bytes` per history (held and WAL-bound checkpoints mixed) | differential | 1, 11 |
-| No level-0 push-down under traffic (work item 9): the tree-level proptests with a random `traffic` flag (reads equal the model; under traffic level 0 is rewritten into L1 only by its score); GC termination with `traffic` (picking ends, only level-0 tombstone-heavy runs may remain), then without it (no candidate left); a deterministic case: a tombstone-heavy level-0 run over an older run is not pushed down under traffic, is merged by the level-0 score (its tombstone dropped at the base level), and is pushed down once quiet; a level-0 push-down without L1 overlap is a trivial move also under traffic; through the authority: a table with a tombstone-heavy flushed key run and a non-empty memtable picks no push-down, after the next flush with no writes it does | proptest + unit + integration | 2, 11 |
+| No level-0 push-down under traffic (work item 9): the tree-level proptests with a random `traffic` flag (reads equal the model; under traffic level 0 is rewritten into L1 only by its score); GC termination with `traffic` (picking ends, only level-0 tombstone-heavy runs may remain), then without it (no candidate left); a deterministic case: a tombstone-heavy level-0 run over an older run is not pushed down under traffic, is merged by the level-0 score (its tombstone dropped at the base level), and is pushed down once quiet; a level-0 push-down without L1 overlap is a trivial move also under traffic; through the authority: a table with a tombstone-heavy flushed key run and key entries in its memtable picks no push-down, after the next flush with no writes it does, and an update-only memtable (row-tree traffic) does not hold the key tree's push-down back (review of item 9, M1) | proptest + unit + integration | 2, 11 |
 
 The 4× run does not use the shadow validator (its `DurableState` would hold the whole table in
 memory); its row-level checking is replaced by the digest check and by recovery's validation at
@@ -1871,7 +1879,9 @@ Clarifications made during implementation (added by implementation commits).
    and the capture land in new memtables, which the checkpoint may keep.
 3. **Rule B** (`compact.rs`): `Picker::pick_with(.., traffic)`; under traffic a level-0
    push-down candidate is skipped unless its plan is a trivial move. The authority's traffic
-   flag is "the root's active memtable has a first entry, or a frozen memtable exists".
+   flag is "the root's active memtable has a first entry, or a frozen memtable exists";
+   since the code review of item 9 (M1) it is per tree (`LsmAuthority::tree_traffic`: row
+   versions, or key entries, in the active or a frozen memtable).
 4. **Debt-inclusive figure** (`experiments.rs` `Latencies::write_amplification_with_debt`):
    after the window, `checkpoint_flushing()`, `lsm_drain_level0` (both trees, `Picker::level0`:
    every level-0 run into L1, a merge or a trivial move by the usual rule), `settle_storage`,
@@ -1894,7 +1904,7 @@ Clarifications made during implementation (added by implementation commits).
 6. **New tests:** `lsm::tests::checkpoints_keep_small_memtables_in_the_wal`,
    `held_tickets_keep_newer_flush_installs_and_measure_from_replay_from` (a flush install between
    capture and install; the late first write after a flush),
-   `no_level_zero_push_down_while_the_table_has_traffic`; `tests/lsm_checkpoint_wal.rs`
+   `no_level_zero_push_down_while_the_tree_has_traffic`; `tests/lsm_checkpoint_wal.rs`
    (`checkpoints_keep_small_memtables_and_follow_idle_tables`, `the_wal_held_back_stays_bounded`
    with the checkpoint task, `SimClock` and a write 0.6 of the bound after every checkpoint,
    `a_checkpoint_with_a_held_table_crashed_at_every_operation`: a mixed database, a held table

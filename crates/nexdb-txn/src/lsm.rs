@@ -1722,6 +1722,16 @@ impl LsmAuthority {
         self.compact(tree, manifest)
     }
 
+    /// Rule B's traffic flag of `tree` (work item 9): this tree's part of the active or a
+    /// frozen memtable holds an entry, so a flush into its level 0 is coming.
+    fn tree_traffic(root: &LsmRoot, tree: Tree) -> bool {
+        let mems = std::iter::once(&root.mem).chain(root.frozen.iter().map(|f| &f.mem));
+        match tree {
+            Tree::Rows => mems.into_iter().any(|m| m.rows.version_count() > 0),
+            Tree::Keys => mems.into_iter().any(|m| !m.keys.is_empty()),
+        }
+    }
+
     /// One step of `tree`'s compaction (storage step 4; review 13b-2.5): continue the
     /// in-progress one, or pick one, or install it once done. Each step reads at most 1 024
     /// input entries and writes at most one block. A **task** step skips while another holder
@@ -1764,8 +1774,11 @@ impl LsmAuthority {
             }
             let h = Timestamp::new(self.lower.load(Ordering::Acquire));
             let levels = root.version.tree(tree).clone();
-            // Work item 9: writes since the last flush suppress level-0 push-downs.
-            let traffic = root.mem.first_ts.is_some() || !root.frozen.is_empty();
+            // Work item 9: writes since the last flush suppress level-0 push-downs, per tree:
+            // only entries of this tree's part of the memtables (active or frozen) flush into
+            // its level 0 (code review of item 9, M1: update-only traffic gives the key tree no
+            // flush, so its level-0 tombstones must still be pushed down).
+            let traffic = Self::tree_traffic(&root, tree);
             drop(root);
             let Some(plan) = state.picker.pick_with(&levels, h, &config, traffic) else {
                 return Ok(CompactStep::Nothing);

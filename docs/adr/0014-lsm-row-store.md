@@ -120,4 +120,7 @@ tree after small flushes. Decided by agent judgment (delegated 2026-11-02), spec
     while the table's memtables are empty or when the push-down is a trivial move (amendment 4's
     GC compactions); under traffic the
     level-0 score takes it down, at most `l0_trigger − 1` flushes later. The drop rule, its
-    base-level check and GC termination without writes are unchanged.
+    base-level check and GC termination without writes are unchanged. *Refined by the code review
+    of Phase 13b item 9 (M1):* traffic is per tree (the tree's part of the memtables holds
+    entries), and "at most `l0_trigger − 1` flushes" counts the tree's own flushes; a tree
+    without flushes has no traffic and is pushed down as before.
