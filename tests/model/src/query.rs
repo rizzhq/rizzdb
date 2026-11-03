@@ -14,7 +14,7 @@ use nexdb_core::{DataType, Error, Row, RowId, Value};
 pub struct Expected {
     /// The result.
     pub result: ResultSet,
-    /// Tolerance per cell, same shape as `result.rows`.
+    /// Tolerance per cell: one entry per logical row of `result`, one per output column.
     pub tolerance: Vec<Vec<f64>>,
 }
 
@@ -225,31 +225,43 @@ pub fn evaluate(q: &BoundQuery, mut rows: Vec<(RowId, Row)>) -> Result<Expected,
     }
     let (rows, tolerance) = out.into_iter().unzip();
     Ok(Expected {
-        result: ResultSet {
-            columns: q.output.clone(),
-            rows,
-        },
+        result: ResultSet::from_rows(q.output.clone(), rows),
         tolerance,
     })
 }
 
 /// Whether `actual` matches the reference: same columns and row count; cells equal, or within
-/// the tolerance for floats (`0` = exact, infinite = any float).
+/// the tolerance for floats (`0` = exact, infinite = any float). Walks both row views in
+/// lockstep and checks that both end together.
 pub fn matches(expected: &Expected, actual: &ResultSet) -> Result<(), String> {
     let e = &expected.result;
-    if e.columns != actual.columns || e.rows.len() != actual.rows.len() {
+    if e.columns() != actual.columns() || e.row_count() != actual.row_count() {
         return Err(format!(
             "shape: expected {} rows of {:?}, got {} rows of {:?}",
-            e.rows.len(),
-            e.columns,
-            actual.rows.len(),
-            actual.columns
+            e.row_count(),
+            e.columns(),
+            actual.row_count(),
+            actual.columns()
         ));
     }
-    for (r, (er, ar)) in e.rows.iter().zip(&actual.rows).enumerate() {
-        for (c, (ev, av)) in er.iter().zip(ar).enumerate() {
+    let width = e.columns().len();
+    let (mut expected_rows, mut actual_rows) = (e.rows(), actual.rows());
+    let mut r = 0;
+    loop {
+        let (er, ar) = match (expected_rows.next(), actual_rows.next()) {
+            (None, None) => break,
+            (Some(er), Some(ar)) => (er, ar),
+            (er, _) => {
+                return Err(format!(
+                    "row iterators end apart: the {} side ended after {r} rows",
+                    if er.is_none() { "expected" } else { "actual" }
+                ));
+            }
+        };
+        for c in 0..width {
+            let (ev, av) = (er.get(c), ar.get(c));
             let tol = expected.tolerance[r][c];
-            let ok = match (ev, av) {
+            let ok = match (&ev, &av) {
                 _ if tol == 0.0 => ev == av,
                 (Value::Float64(_), Value::Float64(_)) if tol.is_infinite() => true,
                 (Value::Float64(x), Value::Float64(y)) => {
@@ -263,6 +275,7 @@ pub fn matches(expected: &Expected, actual: &ResultSet) -> Result<(), String> {
                 ));
             }
         }
+        r += 1;
     }
     Ok(())
 }
@@ -308,7 +321,7 @@ mod tests {
     }
 
     fn run(q: Query, data: &[(i64, Option<&str>, Option<f64>)]) -> Result<Vec<Vec<Value>>, Error> {
-        evaluate(&q.bind(&table()).unwrap(), rows(data)).map(|e| e.result.rows)
+        evaluate(&q.bind(&table()).unwrap(), rows(data)).map(|e| e.result.to_rows())
     }
 
     const DATA: &[(i64, Option<&str>, Option<f64>)] = &[
@@ -443,10 +456,10 @@ mod tests {
     fn output_shapes_by_hand() {
         // Default select is every column, in table order.
         let e = evaluate(&Query::table("t").bind(&table()).unwrap(), rows(DATA)).unwrap();
-        let names: Vec<_> = e.result.columns.iter().map(|(n, _)| n.as_str()).collect();
+        let names: Vec<_> = e.result.columns().iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(names, ["id", "cat", "f"]);
         assert_eq!(
-            e.result.rows[1],
+            e.result.to_rows()[1],
             vec![Value::Int64(2), Value::Null, Value::Null]
         );
         // ORDER BY an aggregate output, then a group column descending.
@@ -475,13 +488,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            e.result.columns,
+            e.result.columns(),
             vec![
                 ("cat".to_owned(), DataType::Text),
                 ("avg(id)".to_owned(), DataType::Float64)
             ]
         );
-        assert_eq!(e.result.rows[0][1], Value::float(3.5));
+        assert_eq!(e.result.to_rows()[0][1], Value::float(3.5));
     }
 
     fn rows_of(data: &[(i64, Option<&str>, Option<f64>)]) -> Vec<(RowId, Row)> {
@@ -505,17 +518,19 @@ mod tests {
             (3, None, Some(0.3)),
         ];
         let e = evaluate(&q.bind(&table()).unwrap(), rows(data)).unwrap();
-        let mut actual = e.result.clone();
-        actual.rows[0][0] = Value::float(0.6 + 1e-12);
-        assert!(matches(&e, &actual).is_ok());
-        actual.rows[0][0] = Value::float(0.61);
-        assert!(matches(&e, &actual).is_err());
+        assert!(matches(&e, &with_cell(&e.result, 0, 0, Value::float(0.6 + 1e-12))).is_ok());
+        assert!(matches(&e, &with_cell(&e.result, 0, 0, Value::float(0.61))).is_err());
         // A non-finite expected sum must match exactly.
         let data = &[(1, None, Some(f64::INFINITY)), (2, None, Some(1.0))];
         let e = evaluate(&q.bind(&table()).unwrap(), rows(data)).unwrap();
-        let mut actual = e.result.clone();
-        assert!(matches(&e, &actual).is_ok());
-        actual.rows[0][0] = Value::float(1e308);
-        assert!(matches(&e, &actual).is_err());
+        assert!(matches(&e, &e.result.clone()).is_ok());
+        assert!(matches(&e, &with_cell(&e.result, 0, 0, Value::float(1e308))).is_err());
+    }
+
+    /// `result` with cell (`r`, `c`) replaced, as one batch.
+    fn with_cell(result: &ResultSet, r: usize, c: usize, v: Value) -> ResultSet {
+        let mut rows = result.to_rows();
+        rows[r][c] = v;
+        ResultSet::from_rows(result.columns().to_vec(), rows)
     }
 }

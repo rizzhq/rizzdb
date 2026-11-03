@@ -1,4 +1,5 @@
-//! Column batches (ADR 0009) and single-column filters (Phase 4 spec).
+//! Column batches (ADR 0009), result batches (ADR 0021) and single-column filters (Phase 4
+//! spec).
 
 use std::collections::HashMap;
 use std::ops::Bound;
@@ -215,6 +216,53 @@ impl Column {
     }
 }
 
+impl Column {
+    /// The column's logical type ([`ColumnVec::Dict`] is [`DataType::Text`]).
+    pub fn data_type(&self) -> DataType {
+        match &self.data {
+            ColumnVec::Int64(_) => DataType::Int64,
+            ColumnVec::Float64(_) => DataType::Float64,
+            ColumnVec::Bool(_) => DataType::Bool,
+            ColumnVec::Text(_) | ColumnVec::Dict(_) => DataType::Text,
+            ColumnVec::Json(_) => DataType::Json,
+        }
+    }
+
+    /// A new column with the values at `rows`, in that order (repeats allowed). Typed copy:
+    /// `Int64`/`Float64`/`Bool` copy values, `Text`/`Json` clone `Arc`s, `Dict` gathers codes
+    /// and shares `dict` (the `Arc`), with `extra`/`extra_codes` cloned. Logically equal to
+    /// pushing `self.get(r)` for each `r`. Known cost: O(distinct extras) per gather of a
+    /// `Dict` column (the extras are cloned whole, also when `rows` uses none of them); extras
+    /// are rare (text outside the segment dictionary: delta and own-write rows).
+    ///
+    /// # Panics
+    ///
+    /// Panics if an index is out of bounds.
+    pub fn gather(&self, rows: &[usize]) -> Column {
+        fn pick<T: Clone>(v: &[T], rows: &[usize]) -> Vec<T> {
+            rows.iter().map(|&r| v[r].clone()).collect()
+        }
+        let data = match &self.data {
+            ColumnVec::Int64(v) => ColumnVec::Int64(pick(v, rows)),
+            ColumnVec::Float64(v) => ColumnVec::Float64(pick(v, rows)),
+            ColumnVec::Bool(v) => ColumnVec::Bool(pick(v, rows)),
+            ColumnVec::Text(v) => ColumnVec::Text(pick(v, rows)),
+            ColumnVec::Json(v) => ColumnVec::Json(pick(v, rows)),
+            // A NULL slot's code is copied as is (unspecified either way).
+            ColumnVec::Dict(d) => ColumnVec::Dict(Dict {
+                dict: d.dict.clone(),
+                extra: d.extra.clone(),
+                codes: pick(&d.codes, rows),
+                extra_codes: d.extra_codes.clone(),
+            }),
+        };
+        Column {
+            data,
+            validity: pick(&self.validity, rows),
+        }
+    }
+}
+
 impl PartialEq for Column {
     fn eq(&self, other: &Self) -> bool {
         // NULL slots may hold any value; compare the valid ones.
@@ -287,6 +335,65 @@ impl Batch {
     }
 }
 
+/// Rows of a query result, stored by column (ADR 0021). Unlike [`Batch`], it has no `row_ids`:
+/// projections and aggregates have no row identity.
+///
+/// Invariant (checked by [`ResultBatch::new`]): at least one column; all columns have the same
+/// length.
+#[derive(Clone, Debug)]
+pub struct ResultBatch {
+    columns: Vec<Column>,
+}
+
+impl ResultBatch {
+    /// A batch of equally long columns.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `columns` is empty or the lengths differ.
+    pub fn new(columns: Vec<Column>) -> Self {
+        assert!(
+            !columns.is_empty(),
+            "a result batch has at least one column"
+        );
+        let n = columns[0].len();
+        assert!(
+            columns.iter().all(|c| c.len() == n),
+            "result batch columns differ in length"
+        );
+        Self { columns }
+    }
+
+    /// Number of rows.
+    pub fn len(&self) -> usize {
+        self.columns[0].len()
+    }
+
+    /// Whether the batch has no rows.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The columns, in output order.
+    pub fn columns(&self) -> &[Column] {
+        &self.columns
+    }
+
+    /// Column `i`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `i` is out of bounds.
+    pub fn column(&self, i: usize) -> &Column {
+        &self.columns[i]
+    }
+
+    /// The columns, by value.
+    pub fn into_columns(self) -> Vec<Column> {
+        self.columns
+    }
+}
+
 /// A filter on one column: non-NULL values of the column's type inside the bounds (SQL
 /// three-valued logic: NULL never matches).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -349,10 +456,172 @@ impl ValueRange {
     }
 }
 
+/// Random columns of every variant for the result tests (Phase 12 test plan U1, U3, U4).
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::*;
+    use proptest::prelude::*;
+
+    /// Column kinds: the five types, then `Text` stored as `Dict` (kind 5).
+    pub const KINDS: usize = 6;
+
+    /// The logical type of a kind.
+    pub fn data_type(kind: usize) -> DataType {
+        [
+            DataType::Int64,
+            DataType::Float64,
+            DataType::Bool,
+            DataType::Text,
+            DataType::Json,
+            DataType::Text,
+        ][kind]
+    }
+
+    /// The value of a kind for a small seed, so values repeat (extremes, NaN, ±0.0, ±inf).
+    pub fn value(kind: usize, k: u8) -> Value {
+        match kind {
+            0 => match k {
+                0 => Value::Int64(i64::MIN),
+                255 => Value::Int64(i64::MAX),
+                _ => Value::Int64(i64::from(k % 16) - 8),
+            },
+            1 => Value::float(
+                [
+                    f64::NAN,
+                    -0.0,
+                    0.0,
+                    f64::INFINITY,
+                    f64::NEG_INFINITY,
+                    1.5,
+                    -2.25,
+                    1e300,
+                ][usize::from(k % 8)],
+            ),
+            2 => Value::Bool(k % 2 == 1),
+            3 | 5 => Value::text(&format!("s{}", k % 10)),
+            _ => Value::Json(Json::parse(&format!("[{}]", k % 5)).expect("valid JSON")),
+        }
+    }
+
+    /// The sorted dictionary of `Dict` columns: `s0, s2, s4, s6` (other strings are extras).
+    pub fn dict() -> Arc<[Arc<str>]> {
+        ["s0", "s2", "s4", "s6"]
+            .into_iter()
+            .map(Arc::from)
+            .collect()
+    }
+
+    /// A column of a kind: `None` is NULL, `Some(k)` is `value(kind, k)`. NULL slots hold the
+    /// payload `junk` (a code near `u32::MAX` for `Dict`, out of range), which every reader
+    /// must ignore.
+    pub fn column(kind: usize, seeds: &[Option<u8>], junk: u8) -> Column {
+        let mut col = if kind == 5 {
+            Column {
+                data: ColumnVec::Dict(Dict::new(dict())),
+                validity: Vec::new(),
+            }
+        } else {
+            Column::empty(data_type(kind))
+        };
+        for s in seeds {
+            col.push(&s.map_or(Value::Null, |k| value(kind, k)));
+        }
+        for (i, _) in seeds.iter().enumerate().filter(|(_, s)| s.is_none()) {
+            match &mut col.data {
+                ColumnVec::Int64(v) => v[i] = i64::from(junk),
+                ColumnVec::Float64(v) => v[i] = F64::new(f64::from(junk)),
+                ColumnVec::Bool(v) => v[i] = junk % 2 == 1,
+                ColumnVec::Text(v) => v[i] = Arc::from(format!("junk{junk}")),
+                ColumnVec::Json(v) => v[i] = Json::parse(&junk.to_string()).expect("valid"),
+                ColumnVec::Dict(d) => d.codes[i] = u32::MAX - u32::from(junk),
+            }
+        }
+        col
+    }
+
+    /// Seeds for up to 24 slots, about one in five NULL.
+    pub fn seeds() -> impl Strategy<Value = Vec<Option<u8>>> {
+        prop::collection::vec(prop::option::weighted(0.8, any::<u8>()), 0..24)
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::testing::{KINDS, column, data_type, seeds};
     use super::*;
     use crate::ids::PartitionId;
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(nexdb_model::seed::proptest_config())]
+
+        /// U1: a gather equals pushing the values (repeats and empty selections included);
+        /// a `Dict` gather shares the dictionary.
+        #[test]
+        fn gather_equals_pushing_values(
+            kind in 0..KINDS,
+            seeds in seeds(),
+            junk in any::<u8>(),
+            picks in prop::collection::vec(any::<prop::sample::Index>(), 0..40),
+        ) {
+            let col = column(kind, &seeds, junk);
+            let rows: Vec<usize> = if seeds.is_empty() {
+                Vec::new()
+            } else {
+                picks.iter().map(|i| i.index(seeds.len())).collect()
+            };
+            let gathered = col.gather(&rows);
+            let mut expected = Column::empty(data_type(kind));
+            for &r in &rows {
+                expected.push(&col.get(r));
+            }
+            prop_assert_eq!(gathered.len(), rows.len());
+            prop_assert_eq!(gathered.data_type(), data_type(kind));
+            prop_assert_eq!(&gathered, &expected);
+            match (&gathered.data, &col.data) {
+                (ColumnVec::Dict(g), ColumnVec::Dict(c)) => {
+                    prop_assert!(Arc::ptr_eq(&g.dict, &c.dict));
+                    prop_assert_eq!(g.extra(), c.extra());
+                    // `extra_codes` came along: a known extra keeps its code.
+                    let mut g = g.clone();
+                    for s in c.extra() {
+                        let code = c.extra_codes[s];
+                        prop_assert_eq!(g.code_of(s), code);
+                    }
+                }
+                (ColumnVec::Dict(_), _) | (_, ColumnVec::Dict(_)) => prop_assert!(false, "variant"),
+                _ => {}
+            }
+        }
+    }
+
+    /// U2: the logical type of every variant.
+    #[test]
+    fn column_data_types() {
+        for kind in 0..KINDS {
+            assert_eq!(
+                column(kind, &[Some(1), None], 3).data_type(),
+                data_type(kind)
+            );
+        }
+        assert_eq!(
+            column(5, &[], 0).data_type(),
+            DataType::Text,
+            "Dict is Text"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "at least one column")]
+    fn result_batch_needs_a_column() {
+        let _ = ResultBatch::new(Vec::new());
+    }
+
+    #[test]
+    #[should_panic(expected = "differ in length")]
+    fn result_batch_columns_have_equal_lengths() {
+        let _ = ResultBatch::new(vec![column(0, &[Some(1)], 0), column(3, &[], 0)]);
+    }
 
     #[test]
     fn batch_round_trips_rows_with_nulls() {

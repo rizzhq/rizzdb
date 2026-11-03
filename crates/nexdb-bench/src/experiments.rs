@@ -258,13 +258,12 @@ pub fn v3(rows: i64, seed: u64) -> Vec<V3Point> {
     .expect("counts");
     #[allow(clippy::cast_precision_loss)]
     let shares: Vec<(Value, f64)> = counts
-        .rows
-        .into_iter()
+        .rows()
         .map(|r| {
-            let Value::Int64(n) = r[1] else {
+            let Value::Int64(n) = r.get(1) else {
                 panic!("count")
             };
-            (r[0].clone(), n as f64 * 100.0 / rows as f64)
+            (r.get(0), n as f64 * 100.0 / rows as f64)
         })
         .collect();
     let mut points = Vec::new();
