@@ -139,12 +139,26 @@ fn main() {
             let lock_stats = arg("--lock-stats", 1) != 0;
             experiments::latency(rows(), seconds("--seconds", 60), rate, seed, lock_stats);
         }
+        Some("commit-disk") => {
+            let args: Vec<String> = std::env::args().collect();
+            let dir = args
+                .iter()
+                .position(|a| a == "--dir")
+                .and_then(|i| args.get(i + 1))
+                .expect("--dir <empty directory on a real disk>");
+            let report = nexdb_bench::disk::commit_disk(
+                std::path::Path::new(dir),
+                arg("--seconds", 20),
+                arg("--paced-seconds", 60),
+            );
+            println!("commit-disk: {report:#?}");
+        }
         Some("correctness") => correctness(),
         Some("crash") => crash(),
         Some("recovery") => recovery(),
         _ => {
             eprintln!(
-                "usage: nexdb-experiment correctness|crash|recovery|v1|v2|v3|latency [--rate R] [--rows N] [--seconds S] [--iterations K] [--commit-rate R] [--seed X] [--lock-stats 0|1]"
+                "usage: nexdb-experiment correctness|crash|recovery|v1|v2|v3|latency|commit-disk [--dir D] [--paced-seconds S] [--rate R] [--rows N] [--seconds S] [--iterations K] [--commit-rate R] [--seed X] [--lock-stats 0|1]"
             );
             std::process::exit(2);
         }

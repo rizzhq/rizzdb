@@ -1126,6 +1126,31 @@ judgment (delegated 2026-11-02):
   gap grew mostly because the uninstrumented path got 37 % faster. Recorded, not pursued;
   `lock_stats` stays off by default.
 
+**Item 10** (real-disk commit measurement). Each point decided by agent judgment (delegated
+2026-11-02):
+
+- `WalWriter` times each `sync_data` into `nexdb_log::wal::SyncStats` (count, total, max and a
+  log2 histogram with 16 linear sub-buckets per power of two, so the gate's 10 % comparison
+  is meaningful; quantiles within about 6 %), exposed as `Durable::wal_sync_stats` and
+  `EngineInner::wal_sync_stats()` (takes the commit mutex).
+- `nexdb-experiment commit-disk --dir <dir> [--seconds 20] [--paced-seconds 60]`
+  (`nexdb_bench::disk`): a `kv(k, v, pad)` table of 100 000 rows plus a 100-row table with
+  16 KiB pads for the gate's control run (so checkpoints stay small); the gate's two W = 1
+  runs last `min(seconds, 5)` s; one engine serves all runs, figures are deltas per run; paced
+  writers start staggered by `interval / W` (the first runs without the stagger arrived in
+  bursts of 8). The report prints the CPU count and the mount of the directory.
+- **Outcome: nothing decided, group commit stays off** (details in
+  [phase-10-results.md](../experiments/phase-10-results.md)). Three runs on the agent's VM
+  (overlay root on a write-back virtio disk): `sync_data` p50 117 µs at W = 1 and 152 µs with
+  16 KiB rows, so the numeric gate passed; fsync share 92 %; about 7 100 commits/s at every
+  W; B at 1 000 commits/s with `commit()` p99 5.28 ms. The literal rule would adopt group
+  commit, but this device is the overlay/VM/write-cache class the gate exists to exclude
+  (a 113 µs flush on a write-back virtual disk is not evidence of durable media), and B's miss
+  (0.28 ms) comes from stalls (likely the checkpoint's file sync) rather than the per-commit
+  sync cost. The measurement is listed for the user's host in the P1 joint review; RFC
+  question 8 and `docs/p1-plan.md` record this. This deviates from the gate's numeric test and
+  is flagged for the user.
+
 **Code review of items 1–6a** (fixes decided by agent judgment (delegated 2026-11-02)):
 
 - Incremental GC (finding 1): `prune_row` finds the version visible at the horizon by binary

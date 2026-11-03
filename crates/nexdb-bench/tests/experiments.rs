@@ -19,3 +19,21 @@ fn measurement_runs_complete_at_small_scale() {
     drop(engine);
     assert!(executor.panics().is_empty());
 }
+
+/// The real-disk commit measurement runs end to end (1 s windows; its figures are not checked:
+/// a temporary directory may not honor `fsync`).
+#[cfg(unix)]
+#[test]
+#[allow(clippy::disallowed_methods)] // the harness owns its temporary directory
+fn commit_disk_completes_at_small_scale() {
+    let dir = std::env::temp_dir().join(format!("nexdb-commit-disk-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let report = nexdb_bench::disk::commit_disk(&dir, 1, 1);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(report.saturated.len(), 5);
+    assert!(report.saturated.iter().all(|r| r.commits_per_s > 0.0));
+    assert!(report.paced.commits_per_s > 0.0);
+    assert!(!report.outcome.is_empty());
+    assert_eq!(report.valid, report.gate_reason.is_none());
+}

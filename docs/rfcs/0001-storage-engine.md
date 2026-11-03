@@ -384,7 +384,8 @@ attaching (review finding 8).
 - **Group commit** (open question 8): the WAL `fsync` already happens under the commit mutex,
   and synchronous maintenance lengthens the section further; batching the `fsync` of several
   commits keeps throughput, at the cost of a more complex commit protocol. Decided with the
-  step 3 measurements.
+  step 3 measurements; the Phase 10 measurement was not decision-grade (question 8) and is
+  repeated on a real host in the P1 joint review.
 
 ### 8.6 Manifest v2, persisted representations and WAL retention
 
@@ -461,6 +462,14 @@ with the Phase 7 method and threshold afterwards.
    if needed, group commit comes before step 4. The commit pipeline is designed now with
    separate phases (validate and assign timestamp, write and confirm, publish) so it can be
    added without a rewrite.
+   **Phase 10 measurement (2026-11-03, [results](../experiments/phase-10-results.md)):** on the
+   agent's VM (overlay root on a write-back virtio disk) `sync_data` p50 117 µs, fsync share
+   of the commit section 92 %, about 7 100 commits/s saturated at every writer count, paced
+   1 000 commits/s with `commit()` p99 5.28 ms. The numeric validity gate passed, but the
+   device is the overlay/VM/write-cache class the gate is meant to exclude, so **nothing is
+   decided and group commit stays off**; the measurement is repeated on the user's host in the
+   P1 joint review (the rule would say "adopt" on these figures). The commit pipeline is split
+   into `prepare`, `validate_and_assign`, `write` and `publish` (Phase 10 item 9).
 9. ~~**Schema evolution scope.**~~ **Decided 2026-11-02: add, rename and drop column, all
    metadata-only; type changes later.** `ColumnId` becomes a stable identifier instead of a
    position before anything is persisted (section 8.8).

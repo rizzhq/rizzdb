@@ -94,3 +94,52 @@ reads and a few relaxed atomic updates per timed hold, inherent to timing sub-mi
 holds; `lock_stats` stays off by default and the bench turns it on explicitly. Items 7 and 8
 themselves did not reduce the per-hold cost; they bound the long holds, which the saturated
 throughput does not see.
+
+## Real-disk commit measurement (exit criterion 11, RFC question 8)
+
+`nexdb-experiment commit-disk --dir /home/agent/nexdb-commit-disk` (release, `StdVfs`): a
+100 000-row table, single-row updates, each writer its own key range, GC every 100 ms, a
+checkpoint every 10 s, lock statistics and the shadow validator on. Environment: 10 CPUs
+(aarch64) in a VM; the directory is on the root file system, an **overlay** whose upper layer
+is on a virtio block device with a **write-back** cache (`/sys/block/vd*/queue/write_cache`).
+Three runs; the third (below) staggers the paced writers' start times (the first two started
+all eight writers on the same pacing grid, so they arrived in bursts of 8; B's p50 was then
+0.95 ms instead of 0.40 ms, its p99 the same 5.3 ms). The saturated figures of the three runs
+agree within 3 %.
+
+Validity gate: `sync_data` p50 at W = 1 is 117 µs (≥ 50 µs), and with 16 KiB rows 152 µs
+(+30 %, outside 10 %): the numeric gate **passes**.
+
+A (saturated, 20 s each):
+
+| W | Commits/s | `commit()` p50 / p99 / p99.9 | Section mean / p99 | `sync_data` p50 / mean / p99 | fsync share |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 7 563 | 122 µs / 242 µs / 478 µs | 129 µs / 256 µs | 113 / 122 / 217 µs | 94 % |
+| 2 | 7 213 | 128 µs / 280 µs / 42.7 ms | 135 µs / 256 µs | 117 / 125 / 209 µs | 92 % |
+| 4 | 7 051 | 130 µs / 280 µs / 138 ms | 139 µs / 256 µs | 117 / 127 / 225 µs | 92 % |
+| 8 | 7 073 | 130 µs / 262 µs / 332 ms | 138 µs / 256 µs | 121 / 127 / 225 µs | 92 % |
+| 16 | 7 083 | 131 µs / 263 µs / 751 ms | 138 µs / 256 µs | 121 / 127 / 217 µs | 92 % |
+
+B (8 writers paced at 1 000 commits/s in total, 60 s): achieved 999.9 commits/s; `commit()`
+p50 404 µs, **p99 5.28 ms**, p99.9 14.1 ms; section mean 389 µs; `sync_data` p50 303 µs, mean
+359 µs, p99 1.6 ms; fsync share 92 %.
+
+Reading: the commit section is almost entirely the WAL `fsync` (92 %), so throughput does not
+grow with writers (about 7 100 commits/s at every W, 3.5× the 2 000 commits/s headroom
+threshold). The tails grow with W (p99.9 42 ms at W = 2 to 751 ms at W = 16): one device stall
+(most likely the checkpoint's own file sync every 10 s competing with WAL syncs on the same
+device) delays every waiting writer. B misses the 5 ms p99 by 0.28 ms; paced syncs are slower
+than saturated ones (303 µs vs 117 µs p50: an idle virtual device), and the p99 is set by the
+same stalls.
+
+**Outcome (decided by agent judgment, delegated 2026-11-02): nothing is decided; group commit
+stays off.** Applied literally, the rule would say *adopt* (fsync share 92 % ≥ 50 % and B's
+p99 5.28 ms > 5 ms). But the device is exactly the class the gate exists to exclude (overlay
+file system, VM, write-back cache, named in the spec's gate): a 113 µs flush on a write-back
+virtual disk is not evidence that `fsync` reaches stable media, the numeric gate only failed to
+detect it, and the miss is marginal and caused by stalls rather than by the per-commit fsync
+cost that group commit amortizes. The measurement is listed for the user's host in the P1
+joint review (`nexdb-experiment commit-disk --dir <empty directory on a local SSD>`); it does
+not block Phase 11. If the host run confirms the rule's outcome, group commit gets its ADR,
+spec amendment and work item before Phase 11's commit-path work (the pipeline phases of item
+9 make it a change of `write` only).
