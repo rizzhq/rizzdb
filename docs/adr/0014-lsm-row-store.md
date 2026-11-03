@@ -108,11 +108,16 @@ tree after small flushes. Decided by agent judgment (delegated 2026-11-02), spec
     table's `replay_from` stays at its newest flushed freeze point and the checkpoint carries the
     entry forward unchanged. A checkpoint freezes the memtable only for a table without a
     manifest entry, before the storage starts (recovery's re-persist), with uninstalled runs, or
-    when the memtable holds back `checkpoint_wal_bytes / 2` of WAL (so the WAL memtables hold back
-    stays below about `1.5 × checkpoint_wal_bytes`; the 60-s age rule is unchanged). This narrows
-    "a memtable flush is a checkpoint of this component": a flush is still the only thing that
-    raises an LSM table's `replay_from`, but an engine checkpoint is no longer always a flush.
-14. **No level-0 tombstone push-down under write traffic.** GC picking pushes a level-0 run down
-    only while the table's memtables are empty (amendment 4's GC compactions); under traffic the
+    when the table holds back `checkpoint_wal_bytes / 2` of WAL (measured from where its
+    `replay_from` stands; with the checkpoint task the WAL memtables hold back stays below `1.5 ×
+    checkpoint_wal_bytes` plus a segment; the 60-s age rule is unchanged);
+    `Engine::checkpoint_flushing()` flushes every memtable. This narrows the Decision's "a
+    memtable flush is a checkpoint of this component" ("Runs"): a flush is still the only thing
+    that raises an LSM table's `replay_from` past data, but an engine checkpoint is no longer
+    always a flush (ADR 0018 amendment note). Known limitation: at low write rates the 60-s
+    flushes stay small, so write amplification still follows the L1 size there (Phase 17).
+14. **No level-0 tombstone push-down under write traffic.** GC picking pushes level 0 down only
+    while the table's memtables are empty or when the push-down is a trivial move (amendment 4's
+    GC compactions); under traffic the
     level-0 score takes it down, at most `l0_trigger − 1` flushes later. The drop rule, its
     base-level check and GC termination without writes are unchanged.

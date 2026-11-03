@@ -120,7 +120,8 @@ first depends on, and closes with a retro. Sizes are rough, for ordering only.
 
 - Manifest v2 components, `rebuild-required`, recovery v2.
 - LSM: memtable (Phase 11 structures), runs with Bloom filters and block index, leveled
-  compaction in bounded steps, key index LSM, decoded-block cache, checkpoints as flushes.
+  compaction in bounded steps, key index LSM, decoded-block cache, checkpoints as flushes
+  (since 13b work item 9 a checkpoint keeps a small memtable in the WAL, ADR 0014 amendment 13).
 - Exit: crash loop 20/20 with LSM tables; data 4× the memory budget; differential suite.
 - Split into [13a](specs/phase-13a-manifest-v2-and-recovery-v2.md) (manifest v2, recovery v2,
   reference authority) and [13b](specs/phase-13b-lsm-row-store.md) (LSM), agent judgment,
