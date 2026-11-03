@@ -31,7 +31,7 @@ never rewritten. To change a decision, write a new ADR and mark the old one as s
 | [0018](0018-wal-v2-manifest-v2-and-io.md) | WAL format 2, manifest v2 and storage I/O | Accepted (WAL format 2 and storage I/O parts, Phase 9; manifest part pending Phase 13) |
 | [0019](0019-lock-hold-invariant.md) | Lock-hold invariant | Accepted (Phase 10) |
 | [0020](0020-stable-column-ids-and-schema-evolution.md) | Stable column identifiers and schema evolution | Accepted (identity part; DDL in Phase 16) |
-| [0021](0021-columnar-query-results.md) | Columnar query results | Proposed |
+| [0021](0021-columnar-query-results.md) | Columnar query results | Accepted |
 | [0022](0022-persisted-representations.md) | Persisted secondary representations | Proposed |
 
 ## Reviews
