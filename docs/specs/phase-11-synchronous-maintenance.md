@@ -964,8 +964,8 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
 | 1 | `PMap` (persistent B+tree) and `PBitmap` (new files `nexdb-txn/src/pmap.rs`, `pbitmap.rs`); copy counters; test-only `check_invariants`; proptests vs `BTreeMap`/`RoaringTreemap` | Part of exit criterion 4 | — | Implemented | 4696ea9 |
-| 2 | Delta log in `nexdb-column`: `sync.rs` shim (+ `cfg(loom)` dependency), `Chunk` (with `shadows` bits), `Arena`, `DeltaWriter` with sealing, `SortedRun`, `DeltaRoot` reads (`merge_scan`, `fetch`, shared `merge_segment`), `reclaimable_at`, tiered `merge_runs`/`install_merged_run`; `DeltaStore` moved to `oracle`; proptests vs the oracle | Exit criterion 3 (without swaps) | — | Pending | |
-| 3 | Generation build (`nexdb-column/src/generation.rs`): `GenerationBuild` start/catch-up/`into_follower` for compact and rewrite, text re-encoding, `Stale`; proptests | Part of exit criteria 3, 7 | 2 | Pending | |
+| 2 | Delta log in `nexdb-column`: `sync.rs` shim (+ `cfg(loom)` dependency), `Chunk` (with `shadows` bits), `Arena`, `DeltaWriter` with sealing, `SortedRun`, `DeltaRoot` reads (`merge_scan`, `fetch`, shared `merge_segment`), `reclaimable_at`, tiered `merge_runs`/`install_merged_run`; `DeltaStore` moved to `oracle`; proptests vs the oracle | Exit criterion 3 (without swaps) | — | Implemented | cd5beb6 |
+| 3 | Generation build (`nexdb-column/src/generation.rs`): `GenerationBuild` start/catch-up/`into_follower` for compact and rewrite, text re-encoding, `Stale`; proptests | Part of exit criteria 3, 7 | 2 | Implemented | 952bd11 |
 | 4 | Read-path split, no behavior change: projection and index read paths of `txn.rs` move to `impl Txn` blocks in `projection.rs` and `index.rs`; GC's representation steps behind `prune_projections`/`prune_indexes` | Existing tests unchanged | — | Implemented | c1b803d |
 | 5a | Synchronous framework, failure semantics: `root.rs` (`RootCell`, `RepShared`, new `Lifecycle` incl. `Failed`), `synchronous.rs` (`SyncWriter` trait objects, `SyncReps` in `CommitSection`, `catch_unwind`, disconnect with empty root, `Retired` dropped after the mutex), `PoisonOnUnwind`, `SyncStats`, framework config (`inject_rep_panic`, `reattach_wait`, `rebuild_backoff`, `max_rebuilds`); read-guard loom model moved to `src/loom_read_guard/`; tested with a test-only `SyncWriter`; projections and indexes stay asynchronous; loom `fresh_snapshot_is_covered`, `disconnect_never_claims_coverage` | Exit criterion 5 (framework part) | 4 | Implemented | 32463dc |
 | 5b | Handover, generic over a `SyncBuild` trait (build at `Tb`, catch up outside, attach ≤ N with the lifecycle-before-`applied` order), backoff and `Failed`, the bounded re-attach wait for forced queries; tested with the test-only writer; loom `handover_attach_misses_no_commit`, `reattach_never_mixes_roots` | Exit criterion 6 (framework part) | 5a | Pending | |
@@ -1007,6 +1007,27 @@ Clarifications made during implementation (added by implementation commits).
 - Separator keys are lower bounds and are not rewritten on removal.
 - An inverted `range` yields nothing.
 - `#![allow(dead_code)]` in both files until item 7 uses them.
+
+**Items 2–3** (decided by agent judgment (delegated 2026-11-02)):
+
+- `Chunk`, `ChunkColumn` and `Arena` are crate-private.
+- The segment merge shared with the oracle lives in a private `merge.rs` (`merge_segment`
+  generic over `Stored`); `Overlay` and `ScanStats` moved there and are still exported.
+- `SortedRun` carries its tier.
+- An overflow text code is the dictionary length plus an index into one arena shared by all
+  text columns.
+- Reads ignore entries at or below `t0`, as the oracle does.
+- One loom smoke model lives in `nexdb-column`; the publication models stay with items 6
+  and 7.
+- `GenerationBuild::catch_up` returns the entries handled.
+- An entry at or below the horizon arriving after `start` is kept by a rewrite and skipped by
+  a compaction (exact; the protocol never produces it). The follower keeps the source chunk
+  size. `Stale` implements `Display` and `Error`.
+- The old `DeltaStore` is the oracle at `nexdb_column::oracle`, still re-exported
+  (`#[doc(hidden)]`) at the crate root until item 6 drops it.
+- **Against the test plan's claim:** the creeping-horizon test's bound "rewrites ≤ log2 of the
+  entries appended" holds only with cold inserts; a hot row alone gives about entries / N
+  rewrites (each rewrite drops all but one entry of the row, so the log only refills to N).
 
 **Item 4** (read-path split; each point decided by agent judgment (delegated 2026-11-02)):
 
@@ -1061,6 +1082,46 @@ Clarifications made during implementation (added by implementation commits).
   `applied` advanced before the writers apply, and with `visible_ts` stored before the
   synchronous apply; `loom_disconnect_never_claims_coverage` fails with `applied` advanced
   before the apply's result is known.
+
+**Item 5b** (handover; each point decided by agent judgment (delegated 2026-11-02)):
+
+- The handover lives in `handover.rs`: `SyncBuild { rep, control, build(engine, Tb),
+  before_attach (test hook) }`, `EngineInner::handover_step(&dyn SyncBuild) -> Step` (the task
+  step; the caller holds the maintenance mutex), the shared steps `catch_up` and `try_attach`
+  (also driven by the loom model with a modelled commit section; `lib::publish_to` is the
+  section's subscription push, shared likewise), and `EngineInner::request_sync_rebuild`
+  (commit section: retire the writer, `RepShared::reset`). Items 6 and 7 call
+  `handover_step` from `maintain_locked`.
+- One attempt runs steps 1–5 within one task step (the catch-up loops until at most N
+  records are behind; a retried attach goes back to it). A restart (subscription overflow, or
+  an epoch change after the build, during the catch-up or at the attach) is counted in
+  `SyncStats::build_restarts` and puts the lifecycle back to `Registered` for the next step.
+- Failures: a disconnect counts itself (`rebuilds += 1` in `RepShared::disconnect`); a panic
+  in the build, the catch-up or the attach tail is a failed attempt (`build_failures`). After
+  the `k`-th consecutive failure the task stores `retry_at = now + rebuild_backoff × 2^(k−1)`
+  (clock seam) and `Registered`, or `Failed` once `k ≥ max_rebuilds`; a step before
+  `retry_at` is `Idle` (no sleep inside the step, so `SimClock` tests drive it). A successful
+  attach resets `rebuilds` and `retry_at`.
+- Maintenance priority is implemented here (the handover attach uses it; item 6 reuses it for
+  follower registration): `EngineInner::maintenance_section()` and
+  `committer_section()` (used by `Txn::commit` and the three DDL calls), the counter
+  `maintenance_waiting`, a std `Mutex`/`Condvar` gate, `EngineConfig::
+  maintenance_priority_wait` (2 ms) and `SyncStats::priority_waits`. The counter is
+  decremented as soon as the install holds the mutex.
+- The forced-query wait is `RepShared::covered_or_wait(locks, ts, clock, reattach_wait)`;
+  items 6 and 7 call it on their forced paths.
+- `SyncStats` gains `failed`, `build_failures`, `build_restarts`, `attaches`,
+  `attach_retries`, `max_attach_records` and `priority_waits`.
+- The test writer's root now holds the table's rows at `Tb` plus a log of mutations, so a
+  rebuilt representation is compared with the authority at every snapshot of its coverage.
+  The "reopen attaches every representation" case of the handover test needs engine-owned
+  representations and moves to items 6 and 7.
+- Must-fail checks by hand: `loom_handover_attach_misses_no_commit` fails when the attach does
+  not apply the queued tail; `loom_reattach_never_mixes_roots` fails with `applied` stored
+  before the root at attach only if the disconnect and the reset also leave the old root in
+  place: each protection (the store order, the empty root) alone keeps it passing, so the
+  model cannot fail on either one alone. "`covered()` accepting `Empty`" cannot be expressed
+  (an `Empty` root has no state to answer from: `LiveRoot` is constructed from `Live` only).
 
 ## Review log
 

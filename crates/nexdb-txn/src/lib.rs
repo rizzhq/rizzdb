@@ -11,6 +11,7 @@ pub mod clock;
 mod columnar;
 mod conflict;
 mod executor;
+mod handover;
 mod index;
 pub mod locks;
 #[cfg(all(test, loom))]
@@ -197,6 +198,10 @@ pub struct EngineConfig {
     /// Consecutive failed attempts (disconnects, build panics) after which a representation
     /// is `Failed` until a rebuild request or a reopen (default 5).
     pub max_rebuilds: u32,
+    /// The longest a committer waits for a maintenance install (handover attach, follower
+    /// registration) that is waiting for the commit mutex (default 2 ms, clock seam; ADR 0016
+    /// amendment 10).
+    pub maintenance_priority_wait: std::time::Duration,
 }
 
 impl Default for EngineConfig {
@@ -219,6 +224,7 @@ impl Default for EngineConfig {
             reattach_wait: std::time::Duration::from_millis(100),
             rebuild_backoff: std::time::Duration::from_millis(10),
             max_rebuilds: 5,
+            maintenance_priority_wait: std::time::Duration::from_millis(2),
         }
     }
 }
@@ -243,6 +249,7 @@ impl std::fmt::Debug for EngineConfig {
             .field("reattach_wait", &self.reattach_wait)
             .field("rebuild_backoff", &self.rebuild_backoff)
             .field("max_rebuilds", &self.max_rebuilds)
+            .field("maintenance_priority_wait", &self.maintenance_priority_wait)
             .finish()
     }
 }
@@ -261,12 +268,18 @@ pub(crate) struct CommitSection {
 impl CommitSection {
     /// Pushes a published record to every subscription; a full queue disconnects it.
     pub fn publish(&mut self, record: &Record) {
-        if self.subscriptions.is_empty() {
-            return;
-        }
-        let record = std::sync::Arc::new(record.clone());
-        self.subscriptions.retain(|s| s.push(record.clone()));
+        publish_to(&mut self.subscriptions, record);
     }
+}
+
+/// Pushes `record` to every subscription, dropping the disconnected and cancelled ones (the
+/// commit section's publication; also driven by the handover loom model).
+pub(crate) fn publish_to(subscriptions: &mut Vec<std::sync::Arc<Subscription>>, record: &Record) {
+    if subscriptions.is_empty() {
+        return;
+    }
+    let record = std::sync::Arc::new(record.clone());
+    subscriptions.retain(|s| s.push(record.clone()));
 }
 
 /// The commit-section guard: the timed commit mutex guard plus the thread's in-section flag
@@ -387,6 +400,11 @@ pub struct EngineInner {
     pub(crate) index_stats: IndexStats,
     /// Run-wide counters of the synchronous framework (Phase 11).
     pub(crate) sync_stats: SyncStats,
+    /// Maintenance installs waiting for the commit mutex (maintenance priority, ADR 0016
+    /// amendment 10); committers wait on `priority_gate` while it is nonzero.
+    pub(crate) maintenance_waiting: std::sync::atomic::AtomicUsize,
+    /// Notified when a waiting maintenance install got the commit mutex.
+    priority_gate: (std::sync::Mutex<()>, std::sync::Condvar),
     /// Whether a background executor runs maintenance.
     background: AtomicBool,
     /// The commit section; a plain std mutex (not modelled by loom).
@@ -529,6 +547,8 @@ impl EngineInner {
             indexes: RwLock::new(indexes),
             index_stats: IndexStats::default(),
             sync_stats: SyncStats::default(),
+            maintenance_waiting: std::sync::atomic::AtomicUsize::new(0),
+            priority_gate: (std::sync::Mutex::new(()), std::sync::Condvar::new()),
             background,
             commit: std::sync::Mutex::new(CommitSection {
                 durable,
@@ -590,6 +610,68 @@ impl EngineInner {
             timed: Some(timed),
             flag: Some(flag),
         })
+    }
+
+    /// The commit section for a committer (a transaction's commit, DDL): while a maintenance
+    /// install waits for the commit mutex, first waits for it up to
+    /// `maintenance_priority_wait` (clock seam), then proceeds regardless (ADR 0016 amendment
+    /// 10). `None` if the mutex is poisoned.
+    pub(crate) fn committer_section(&self) -> Option<CommitGuard<'_>> {
+        if self
+            .maintenance_waiting
+            .load(std::sync::atomic::Ordering::Acquire)
+            > 0
+        {
+            self.sync_stats
+                .priority_waits
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let deadline = self
+                .clock()
+                .now()
+                .saturating_add(self.config.maintenance_priority_wait);
+            let (mutex, condvar) = &self.priority_gate;
+            let mut guard = mutex
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            while self
+                .maintenance_waiting
+                .load(std::sync::atomic::Ordering::Acquire)
+                > 0
+            {
+                let now = self.clock().now();
+                if now >= deadline {
+                    break;
+                }
+                guard = condvar
+                    .wait_timeout(guard, deadline.saturating_since(now))
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .0;
+            }
+        }
+        self.commit_section()
+    }
+
+    /// The commit section for a maintenance install of at most N items (handover attach,
+    /// follower registration): signals committers to let it pass, takes the mutex, then wakes
+    /// them. `None` if the mutex is poisoned.
+    pub(crate) fn maintenance_section(&self) -> Option<CommitGuard<'_>> {
+        self.maintenance_waiting
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let section = self.commit_section();
+        self.maintenance_waiting
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        self.notify_priority_gate();
+        section
+    }
+
+    /// Wakes committers waiting for a maintenance install (also the `SimClock` test hook).
+    pub(crate) fn notify_priority_gate(&self) {
+        let _guard = self
+            .priority_gate
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.priority_gate.1.notify_all();
     }
 
     /// Records a maintenance step pumps per representation: `pump_batch`, at most
@@ -994,7 +1076,7 @@ impl EngineInner {
 
     /// Creates a table (auto-commit DDL).
     pub fn create_table(&self, input: TableDefInput) -> Result<(TableId, Timestamp)> {
-        let Some(mut section) = self.commit_section() else {
+        let Some(mut section) = self.committer_section() else {
             return Err(Error::Poisoned);
         };
         if self.poisoned.load(Ordering::Acquire) {
@@ -1074,7 +1156,7 @@ impl EngineInner {
         table: TableId,
         columns: Vec<ColumnId>,
     ) -> Result<(ProjectionId, Timestamp)> {
-        let Some(mut section) = self.commit_section() else {
+        let Some(mut section) = self.committer_section() else {
             return Err(Error::Poisoned);
         };
         if self.poisoned.load(Ordering::Acquire) {
@@ -1170,7 +1252,7 @@ impl EngineInner {
         table: TableId,
         column: ColumnId,
     ) -> Result<(IndexId, Timestamp)> {
-        let Some(mut section) = self.commit_section() else {
+        let Some(mut section) = self.committer_section() else {
             return Err(Error::Poisoned);
         };
         if self.poisoned.load(Ordering::Acquire) {

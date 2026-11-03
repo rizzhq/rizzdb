@@ -718,7 +718,7 @@ impl<'e> Txn<'e> {
         // if adopted, changes only how `write` is batched.
         let prepared = self.prepare();
         let engine = self.engine;
-        let Some(mut section) = engine.commit_section() else {
+        let Some(mut section) = engine.committer_section() else {
             return (Err(Error::Poisoned), None);
         };
         if engine.poisoned.load(Ordering::Acquire) {
