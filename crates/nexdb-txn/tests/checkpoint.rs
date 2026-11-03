@@ -489,6 +489,15 @@ fn interleaving(halt: Option<u64>) -> (SimVfs, BTreeMap<i64, i64>, Timestamp, Lo
     };
     let engine = Arc::new(Engine::create(vfs, config).unwrap());
     let (t, _) = engine.create_table(table("kv")).unwrap();
+    // Code review of item 5a: a second table, written by a first checkpoint and clean during
+    // the interleaved one (carried forward at every crash point).
+    let (idle, _) = engine.create_table(table("idle")).unwrap();
+    let mut tx = engine.begin();
+    for k in 0..IDLE_KEYS {
+        tx.insert(idle, row(k, k)).unwrap();
+    }
+    tx.commit().unwrap();
+    engine.checkpoint().unwrap();
     let mut model = BTreeMap::new();
     let mut tx = engine.begin();
     for k in 0..KEYS {
@@ -582,5 +591,22 @@ fn crash_at_every_operation_of_a_checkpoint_wal_interleaving() {
             })
             .collect();
         assert_eq!(contents, model, "halt {halt}: contents at {recovered}");
+        let idle: BTreeMap<i64, i64> = tx
+            .scan(TableId::new(1))
+            .unwrap()
+            .into_iter()
+            .map(|(_, r)| match r.values() {
+                [Value::Int64(k), Value::Int64(v)] => (*k, *v),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            idle,
+            (0..IDLE_KEYS).map(|k| (k, k)).collect(),
+            "halt {halt}: the carried table"
+        );
     }
 }
+
+/// Rows of the always-clean table of [`interleaving`].
+const IDLE_KEYS: i64 = 5;

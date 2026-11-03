@@ -298,13 +298,18 @@ pub(crate) struct CommitSection {
     pub subscriptions: Vec<std::sync::Arc<Subscription>>,
     /// Writers of attached synchronous representations (Phase 11 spec, "Single-writer rule").
     pub sync: synchronous::SyncReps,
-    /// The catalog history (Phase 13a, review 13a-10): replaced copy-on-write (O(DDL)) by every
-    /// DDL commit after its WAL write; a checkpoint's capture clones the `Arc`.
+    /// The catalog history (Phase 13a, review 13a-10): extended by every DDL commit after its
+    /// WAL write (`Arc::make_mut`); a checkpoint's capture clones the `Arc`. A DDL commit while
+    /// a checkpoint still holds the captured `Arc` deep-copies the history inside the commit
+    /// section: O(DDL records), bounded by the catalog's size, not by rows (accepted for P1,
+    /// code review of item 5a; an append-only shared form is a later optimization if DDL
+    /// volume grows). Otherwise the push is in place.
     pub history: std::sync::Arc<CatalogHistory>,
 }
 
 impl CommitSection {
-    /// Adds a durably committed catalog record to the history.
+    /// Adds a durably committed catalog record to the history (in place, or after one copy if a
+    /// checkpoint's capture still shares it).
     fn push_history(&mut self, record: &Record) {
         if let Record::Catalog(c) = record {
             std::sync::Arc::make_mut(&mut self.history)
