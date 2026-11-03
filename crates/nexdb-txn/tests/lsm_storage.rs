@@ -1071,6 +1071,12 @@ fn a_panicked_checkpoint_task_hands_its_checkpoints_to_the_storage_tasks() {
     eventually("a storage task checkpointed the entry-less table", || {
         e.lsm_status(t).unwrap().has_entry
     });
+    // The hand-over itself (code review of items 2a, 2b and 8, L4): the checkpoints after the
+    // panic were run by storage tasks, counted apart from the checkpoint task's own.
+    // The counter is bumped after the checkpoint returns, so after the entry appears.
+    eventually("a storage task counted its checkpoint", || {
+        e.lsm_stats().storage_task_checkpoints >= 1
+    });
     assert_eq!(keys_of(&e, t).len(), rows + 300);
     assert_eq!(x.panics().len(), 1);
 }

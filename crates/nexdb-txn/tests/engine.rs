@@ -767,3 +767,36 @@ fn gc_steps_respect_work_batch() {
         "full GC steps of 7"
     );
 }
+
+/// Code review of Phase 13b items 2a, 2b and 8 (L2): a commit that fails in validation
+/// attributes its section time to `validate`, not to `publication`.
+#[test]
+fn a_failed_validation_is_validate_time_in_the_anatomy() {
+    use nexdb_txn::anatomy::{CommitPhase, SectionKind};
+    let config = EngineConfig {
+        lock_stats: true,
+        ..config()
+    };
+    let e = Engine::create(Arc::new(SimVfs::new(1)), config).unwrap();
+    let (t, _) = e.create_table(kv("kv")).unwrap();
+    let mut tx = e.begin();
+    let a = tx.insert(t, row(1, "a")).unwrap();
+    tx.commit().unwrap();
+    let mut x = e.begin();
+    let mut y = e.begin();
+    x.update(t, a, row(1, "x")).unwrap();
+    y.update(t, a, row(1, "y")).unwrap();
+    x.commit().unwrap();
+    e.take_anatomy_window();
+    assert!(matches!(y.commit(), Err(Error::WriteConflict { .. })));
+    let w = e.take_anatomy_window();
+    assert_eq!(w.holds, 1, "{w:?}");
+    let hold = w.longest.unwrap();
+    assert_eq!(hold.kind, SectionKind::Commit);
+    assert!(hold.phases[CommitPhase::Validate as usize] > std::time::Duration::ZERO);
+    assert_eq!(
+        hold.phases[CommitPhase::Publication as usize],
+        std::time::Duration::ZERO,
+        "{hold:?}"
+    );
+}

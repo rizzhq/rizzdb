@@ -375,8 +375,8 @@ pub(crate) struct CommitGuard<'a> {
     /// `SyncStats::maintenance_holds` when a maintenance install holds the section: made even
     /// again before the mutex is released.
     maintenance: Option<&'a std::sync::atomic::AtomicU64>,
-    /// The hold's anatomy while lock statistics are on (Phase 13b item 2a), recorded into the
-    /// engine's counters just before the release.
+    /// The hold's anatomy while lock statistics are on (Phase 13b item 2a), ended just before
+    /// the release and recorded into the engine's counters just after it.
     anatomy: Option<(anatomy::Recorder, &'a anatomy::AnatomyStats)>,
 }
 
@@ -430,11 +430,17 @@ impl Drop for CommitGuard<'_> {
         if let Some(holds) = self.maintenance.take() {
             holds.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         }
-        if let Some((recorder, stats)) = self.anatomy.take() {
-            recorder.finish(stats);
-        }
+        // The hold ends here (its clock read before the release); it is recorded after the
+        // release, so the recording is not part of the section (L1).
+        let anatomy = self
+            .anatomy
+            .take()
+            .map(|(recorder, stats)| (recorder.finish(), stats));
         drop(self.timed.take());
         drop(self.flag.take());
+        if let Some((anatomy, stats)) = anatomy {
+            stats.record(&anatomy);
+        }
         drop(retired);
     }
 }

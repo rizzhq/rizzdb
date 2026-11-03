@@ -111,6 +111,8 @@ pub(crate) struct StorageCounters {
     pub budget_freezes: StdAtomicU64,
     pub checkpoint_requests: StdAtomicU64,
     pub task_checkpoints: StdAtomicU64,
+    /// Checkpoints storage tasks ran for a dead checkpoint task.
+    pub storage_task_checkpoints: StdAtomicU64,
     pub stalls: StdAtomicU64,
     pub stall_timeouts: StdAtomicU64,
     pub stall_nanos: StdAtomicU64,
@@ -202,6 +204,9 @@ pub struct LsmStats {
     pub checkpoint_requests: u64,
     /// Checkpoints run by the checkpoint task (or its step in `maintain`).
     pub task_checkpoints: u64,
+    /// Of `task_checkpoints`, those a storage task ran because the checkpoint task is dead
+    /// (`checkpoint_task_dead`).
+    pub storage_task_checkpoints: u64,
     /// Failed checkpoints of the checkpoint task (retried with backoff).
     pub task_checkpoint_failures: u64,
     /// Checkpoints run by stalled helpers for tables with `l0_stop` uninstalled runs.
@@ -247,6 +252,7 @@ impl StorageCounters {
             budget_freezes: self.budget_freezes.load(RELAXED),
             checkpoint_requests: self.checkpoint_requests.load(RELAXED),
             task_checkpoints: self.task_checkpoints.load(RELAXED),
+            storage_task_checkpoints: self.storage_task_checkpoints.load(RELAXED),
             task_checkpoint_failures: self.task_checkpoint_failures.load(RELAXED),
             help_checkpoints: self.help_checkpoints.load(RELAXED),
             help_failures: self.help_failures.load(RELAXED),
@@ -427,6 +433,10 @@ impl EngineInner {
             && self.executor.is_some()
             && self.checkpoint_step() == Step::Progress
         {
+            self.lsm_env
+                .counters
+                .storage_task_checkpoints
+                .fetch_add(1, RELAXED);
             return Ok(true);
         }
         // (4) One step of a compaction (row tree, then key tree).
