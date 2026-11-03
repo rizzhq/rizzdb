@@ -24,8 +24,10 @@ changed the column path and the shared grouping; the Phase 7c re-run
 846e95f) made the delta columnar and index answers exact. Their figures are in
 [Phase 7b re-run](#phase-7b-re-run) and [Phase 7c re-run](#phase-7c-re-run). The Phase 12
 re-run ([spec](../specs/phase-12-columnar-results.md)) made query results columnar and re-ran
-V3 only, against a same-session baseline: [Phase 12 re-run](#phase-12-re-run). The Phase 7
-sections below are kept as measured.
+V3 only, against a same-session baseline: [Phase 12 re-run](#phase-12-re-run). A bisect of
+the Phase 8–11 slowdown it found and the two fixes are in
+[Post-Phase-12 fix (bisect)](#post-phase-12-fix-bisect). The Phase 7 sections below are kept
+as measured.
 
 ## Correctness (exit criteria 1–3)
 
@@ -446,3 +448,128 @@ without client row assembly is an item for the P1 joint review.
   a8ea3e4; its log records only the output, not the commit or the command:
   **20/20** recoveries, 19 on the last acknowledged commit and 1 including the in-flight
   commit, 9 921 commits, 22 checkpoints, 1 476 commits interleaved with checkpoint reads.
+
+## Post-Phase-12 fix (bisect)
+
+2026-11-03, same machine, `release` profile, `nexdb-experiment v3` with defaults (`--rows
+1000000 --seed 1`), same method as the Phase 12 re-run (2 warm-up and 9 interleaved pairs per
+figure, medians; three alternating runs per build, verdicts from the median of the per-run
+speedups). Fixes on the branch after c7434fa: 23a287b (`fix(column)`) and 9de2f58
+(`fix(bench)`), both `Work-Item: phase-11/bisect`.
+
+### Bisect
+
+`846e95f..514d209` (Phases 8–11), each commit built in its own worktree and target directory,
+five V3 runs each (medians; ranges for the dirty variant), then seven alternating runs of the
+commits around each step. Index-path figures (ms):
+
+| Commit | Change | Dirty variant (c0013, 5 % updated) | c0013 lookup (0.97 %, clean) |
+| --- | --- | --- | --- |
+| a13c6e1 | Phase 8 | 2.45 | 0.795 |
+| fa1c395 | real-disk commit measurement (bench) | 2.41 (7 runs: 2.50, 2.39–2.58) | 0.791 (7 runs: 0.790) |
+| b95b2a2 | code review of Phase 10 items 6b–10: V3 keeps a shadow validator drained after setup | 2.71 (7 runs: 2.72) | 1.243 (7 runs: **1.204**, 1.160–1.544) |
+| 49d82f3 | Phase 11: bitmap indexes on a persistent root | 2.63–2.70 | 1.24–1.40 |
+| 5dd5a21 | Phase 11: size-triggered index prune | 2.70 (7 runs: 2.61, 2.57–2.64) | 1.252 |
+| 4ae6d0d | Phase 11: synchronous projections on the delta log | 12.36–12.87 (7 runs: **12.22**, 12.12–12.79) | 1.25–1.61 |
+| 9c73c92 | code review of Phase 11 item 8 | 12.98 | 1.50 |
+
+Two culprits:
+
+1. **4ae6d0d, the dirty variant (2.6 → 12.2 ms).** `DeltaRoot::fetch` binary-searched the
+   sorted tail and every sorted run for every id. About 95 % of the fetched ids have no entry
+   in the delta (5 % of rows updated), and V3 has 48 tier-0 runs because it runs no executor
+   and nothing merged them: 49 searches per absent id. A trace prototype confirmed it, and
+   two prototypes measured the fix space at 48 runs (bisect session, five runs each, index
+   path): unchanged 12.42–12.61 ms; one k-way merge of the delta plus a merge join with the ids
+   4.37–4.58 ms; run merges only (`maintain` before the timing) 3.10–3.56 ms; both 3.30–3.61 ms.
+2. **b95b2a2, the clean 0.97 % lookup (0.79 → 1.21 ms).** The only V3 change in it is a
+   shadow validator (a full copy of the table fed from a subscription) that stays alive, drained
+   once after setup, through the timed section. It touches nothing on the lookup's path; the
+   shift is attributed to allocator and memory state (hypothesis, not profiled).
+
+### Fixes
+
+- **Engine (23a287b):** the delta log keeps a `RowSet` per generation, a bit per row with an
+  entry, in pages of atomic words under a sorted page directory, published with the root (it
+  replaces the writer's `rows: HashSet<u64>`). The single writer sets a row's bit before it
+  publishes a root covering the row's first entry; a reader may see later bits, which only
+  send it to its own root's exact tail and runs. A fetched id without an entry costs one
+  row-set test, whatever the run count; the tail is sorted only once an id has an entry. Chosen
+  over the merge join (4.4 ms at 48 runs in the prototype, against 2.2 ms here; with merged
+  runs 3.3–3.6 ms against 1.8–1.9 ms; different sessions, both measuring 12.4–12.7 ms for the
+unchanged code): **decided by agent judgment (delegated 2026-11-02)**.
+  Tests: a proptest with rows over many row-set pages against the oracle and a loom model of a
+  fetch racing appends across two pages (both fail when the bit is not set, checked by hand).
+- **Harness (9de2f58):** (a) after the coverage waits of the 5 % update phase, the projection's
+  maintenance steps until idle, as its task would (the index is not stepped, so its dirty set
+  stays: 5 203 rechecked as before); the log line reports 50 000 delta entries and **48 → 3
+  runs** (tail 848) in every run. (b) The shadow validator still checks every record of setup,
+  then is dropped (drained, unsubscribed, its state freed) before anything is timed; the 5 %
+  update phase is therefore not shadow-validated any more.
+
+### V3 (post-fix)
+
+Builds: **before** = c7434fa (`origin/main` tip the branch started from; every log's first
+line is the build's `git rev-parse HEAD`: c7434fa68b73…), **engine only** = 23a287b
+(23a287bf293b…, old harness: 48 runs, validator alive), **after** = 9de2f58 (9de2f58a6c81…).
+Command per log: `nexdb-experiment v3` (defaults, `release`), binaries built with
+`cargo build --release -p nexdb-bench --bin nexdb-experiment` per commit. Session 1 alternated
+before, engine only, after (three rounds, 07:27–07:28 UTC, load 1.3–1.4); session 2, before and
+after (three rounds, 07:29, load 0.9–1.6).
+
+| Category | Selectivity | Build | Session 1: lookup index / column | Speedup (runs → median) | Session 2: lookup | Speedup |
+| --- | --- | --- | --- | --- | --- | --- |
+| c0002 | 5.357 % | before | 2.56 / 8.76 ms | 3.4, 3.5, 3.3 → 3.4× | 2.40 / 8.57 ms | 3.6× |
+| | | engine only | 2.46 / 8.55 ms | 3.5× | | |
+| | | after | 2.50 / 8.81 ms | 3.5, 3.4, 3.5 → 3.5× | 2.17 / 8.51 ms | 3.9× |
+| c0013 | 0.972 % | before | 0.734 / 6.94 ms | 9.4, 9.1, 9.4 → 9.4× | 0.600 / 6.37 ms | 9.3, 10.6, 15.5 → 10.6× |
+| | | engine only | 0.672 / 6.75 ms | 10.2, 7.9, 10.0 → 10.0× | | |
+| | | after | 0.662 / 6.86 ms | 9.8, 8.9, 11.0 → **9.8×** | 0.543 / 6.50 ms | 11.0, 12.0, 14.0 → **12.0×** |
+| c0025 | 0.504 % | before | 0.360 / 6.31 ms | 17.2× | 0.364 / 6.23 ms | 17.6× |
+| | | engine only | 0.357 / 6.36 ms | 18.2× | | |
+| | | after | 0.343 / 6.19 ms | 18.1× | 0.242 / 6.00 ms | 24.8× |
+| c0116 | 0.100 % | before | 0.095 / 5.88 ms | 63.2× | 0.093 / 5.78 ms | 61.9× |
+| | | engine only | 0.086 / 5.84 ms | 66.7× | | |
+| | | after | 0.074 / 5.89 ms | 79.9× | 0.066 / 5.68 ms | 86.3× |
+
+Counts (session 1 / session 2, median speedups): before 14.3 / 13.9×, 52.3 / 54.4×,
+84.2 / 94.2×, 229.6 / 272.0×; after 14.3 / 13.9×, 50.0 / 54.7×, 93.9 / 85.5×, 202.3 / 302.0×.
+Counters, every run of every build: 1 733 350 candidates, 0 rechecked, 52 projection fetches, 0
+store fetches.
+
+The clean lookups do not use the changed code (setup compacts, so the delta is empty and has
+no runs), and the validator drop moves them by less than the noise: before → after −10 % at
+0.97 % in both sessions, but the run-to-run spread is as large (session 2: 9.3–15.5× for
+before). **The b95b2a2 shift does not reproduce at c7434fa** (before, validator alive: 0.73 /
+0.60 ms, not 1.2 ms); it changed between 9c73c92 and c7434fa (Phase 12 or later), not
+bisected. These lookups are also slower than in the Phase 12 re-run (after: 0.467 ms at 0.97 %,
+13.5×) on the same code path; today's machine state (another agent building on the same
+machine, a full disk) is the likely cause, not measured. The Phase 12 verdict is therefore
+not re-judged from these figures: they are a same-session comparison, and the fixes do not
+change the clean path.
+
+Reported only, c0013 after 5 % of rows were updated (index / column, ms; speedup per run →
+median; rechecked / candidates in every run 5 203 / 106 898 dirty, 0 / 106 898 after GC):
+
+| State | Build | Session 1 | Speedup | Session 2 | Speedup |
+| --- | --- | --- | --- | --- | --- |
+| dirty | before | 12.50–12.72 / 13.57–13.88 | 1.1× | 11.23–12.23 / 12.65–13.62 | 1.1× |
+| | engine only (48 runs) | 2.18–2.40 / 13.41–13.50 | 5.6, 6.2, 6.2 → 6.2× | | |
+| | after (3 runs) | 1.72–2.06 / 11.95–12.94 | 7.0, 6.3, 6.6 → **6.6×** | 1.54–2.00 / 11.32–12.52 | 6.3, 6.8, 7.3 → **6.8×** |
+| after GC | before | 11.36–11.98 / 13.72–13.89 | 1.2× | 10.51–11.19 / 12.56–13.51 | 1.2× |
+| | engine only (48 runs) | 1.37–1.43 / 13.29–13.58 | 9.3, 9.9, 9.8 → 9.8× | | |
+| | after (3 runs) | 0.85–1.22 / 11.28–12.90 | 13.2, 10.6, 12.1 → **12.1×** | 0.80–1.10 / 11.45–12.50 | 11.9, 11.4, 14.3 → **11.9×** |
+
+The dirty variant's index path goes from 12.2–12.7 ms to 1.8–1.9 ms (medians), below 7c's
+2.66 ms (4.3×; 2.49 ms re-measured in the Phase 12 session) and the bisect's pre-4ae6d0d
+2.4–2.7 ms; after GC 1.0 ms (7c: 3.13 ms, 4.0×). The row set alone does most of it (12.7 →
+2.2 ms with 48 runs still there); the harness commit (merged runs and the validator dropped,
+not separated) takes another 0.3 ms dirty and 0.3 ms after GC, and about 1 ms off the column
+path (13.4 → 12.3 ms dirty; its merge reads 3 runs instead of 48).
+
+**Noise control** (count medians, before → after, ±10 % required): column counts pass in both
+sessions (−3.7 % to +6.0 %). Index counts: c0002 −0.4 / +0.7 %, c0013 +4.6 / −3.0 %, c0025
+−12.3 / +5.9 %, c0116 +15.8 / −11.7 %: the two smallest (12–19 µs) fail, c0025 in session 1
+only and c0116 in both sessions with opposite signs, so at that scale they measure timer
+noise, not a shift (neither fix touches the count path). The dirty-variant and after-GC
+changes (6× and 11×) are far outside it.

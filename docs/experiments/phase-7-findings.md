@@ -61,6 +61,20 @@ invests in the hybrid design, and today it measures the query path, not the repr
 
 ## F2: index wins are bounded by row materialization
 
+*Post-Phase-12 fix (bisect, 2026-11-03):* the Phases 8–11 slowdown is bisected to two
+commits. 4ae6d0d (Phase 11 delta-log projections) made the dirty-variant index lookup 2.6 →
+12.2 ms: `DeltaRoot::fetch` searched the tail and every sorted run per id (48 unmerged tier-0
+runs in V3, which runs no executor), although about 95 % of the ids have no delta entry.
+b95b2a2 kept a shadow validator alive through V3's timed section (0.97 % lookup 0.79 → 1.21
+ms; no longer reproducible at c7434fa). Fixes: a per-generation row set published with the
+delta root, so an absent id costs one bit test whatever the run count (23a287b; chosen over a
+merge join by agent judgment, delegated 2026-11-02), and a V3 harness that merges the runs
+until idle (48 → 3) and drops the validator after validating setup (9de2f58). Dirty variant
+now 1.8–1.9 ms, 6.6–6.8× (Phase 12: 12.2 ms, 1.1×; 7c: 2.66 ms, 4.3×); after GC 1.0 ms,
+11.9–12.1× (7c: 4.0×). Clean lookups are unchanged by the fixes (9.8–12.0× at 0.97 % in two
+noisy sessions on a busier machine than the Phase 12 re-run). See
+[Post-Phase-12 fix](phase-7-results.md#post-phase-12-fix-bisect).
+
 *Phase 12 update:* results are columnar (ADR 0021): the V3 lookup moves the fetched columns
 into the result instead of building a `Vec<Value>` per row, saving 0.87 ms at 0.97 % on both
 paths. Against a same-session baseline (514d209: 5.4×), lookups reach 13.5× / 28.2× / 133.8×

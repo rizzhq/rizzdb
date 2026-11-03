@@ -1299,6 +1299,7 @@ the work item becomes `Reviewed`.
 | 8, review | agent code review | 5 (medium) latency maxima were since engine start, not windowed (`experiments.rs:889-905`) | Fixed in 9c73c92 (`Engine::reset_maxima` at run start) and in the closing docs commit: every latency mode re-run 3 times, medians with min–max reported; the 50 ms `Commit` maximum is stated as a hypothesis |
 | 8, review | agent code review | 6 (low) single runs per mode not disclosed | Resolved with 5: three runs per mode, counts disclosed |
 | 8, review | agent code review | 7 (low) RSS "allocator retention" stated as a finding | Fixed in the closing docs commit: worded as a hypothesis (different builds, no allocator statistics); Phase 17 |
+| 2, post-close | bisect, 2026-11-03 | (high, performance) `DeltaRoot::fetch` binary-searched the tail and every sorted run per id (`view.rs:170-215`), so absent ids cost O(runs): V3's dirty-variant index lookup 2.6 → 12.2 ms at 4ae6d0d with 48 unmerged runs ("A fetch costs one binary search per run" above) | Fixed in 23a287b: per-generation `RowSet` (bit per row with an entry, pages of atomics, published with the root under the slot rule; replaces `rows: HashSet`), an absent id costs one bit test; proptest over sparse rows vs the oracle and loom model `loom_fetch_sees_the_row_set_of_its_root`. V3 harness merges runs until idle (9de2f58). Figures: [Post-Phase-12 fix](../experiments/phase-7-results.md#post-phase-12-fix-bisect) |
 
 **Item 8** (lock-hold invariant and measurement; each point decided by agent judgment
 (delegated 2026-11-02)):
