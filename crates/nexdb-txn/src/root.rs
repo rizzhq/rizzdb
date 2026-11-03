@@ -98,6 +98,8 @@ impl Lifecycle {
                     | Lifecycle::Registered
                     | Lifecycle::Building
                     | Lifecycle::CatchingUp
+                    // During a re-attach: `rebuilds` is reset after `applied` is stored.
+                    | Lifecycle::Attached
             )
     }
 }
@@ -289,12 +291,13 @@ impl<T: HasLower> RepShared<T> {
         clock: &dyn Clock,
         wait: std::time::Duration,
     ) -> Result<LiveRoot<T>, Option<SnapshotInterval>> {
-        let first = match self.covered(locks, ts) {
-            Ok(root) => return Ok(root),
-            Err(coverage) => coverage,
-        };
+        if let Ok(root) = self.covered(locks, ts) {
+            return Ok(root);
+        }
         if !self.lifecycle().rebuilding(self.rebuilds()) {
-            return Err(first);
+            // An attach may have completed after the check above: `rebuilds = 0` is stored
+            // after `applied`, so checking again sees its coverage.
+            return self.covered(locks, ts);
         }
         let deadline = clock.now().saturating_add(wait);
         let (mutex, condvar) = &self.ctl.changed;
@@ -308,7 +311,7 @@ impl<T: HasLower> RepShared<T> {
                 Err(coverage) => coverage,
             };
             if !self.lifecycle().rebuilding(self.rebuilds()) {
-                return Err(coverage);
+                return self.covered(locks, ts).map_err(|_| coverage);
             }
             let now = clock.now();
             if now >= deadline {
@@ -322,8 +325,10 @@ impl<T: HasLower> RepShared<T> {
     }
 
     /// Publishes `root` as an attached representation's first root (attach and re-attach,
-    /// commit section): root → `lifecycle = Attached` → `applied`, in that order; resets the
-    /// failed-attempt count. Returns the previous root (dropped outside the commit mutex).
+    /// commit section): root → `lifecycle = Attached` → `applied`, in that order; then resets
+    /// the failed-attempt count and wakes forced queries waiting for the re-attach (they wait
+    /// while `rebuilds > 0`, so they see `applied` once they see the reset; code review of
+    /// items 1–5b, finding 3). Returns the previous root (dropped outside the commit mutex).
     #[must_use]
     pub fn attach(
         &self,
@@ -332,10 +337,11 @@ impl<T: HasLower> RepShared<T> {
         applied: Timestamp,
     ) -> Arc<Root<T>> {
         let old = self.root.swap(locks, root);
-        self.ctl.rebuilds.store(0, Ordering::Release);
-        self.ctl.retry_at.store(0, Ordering::Release);
         self.set_lifecycle(Lifecycle::Attached);
         self.advance(applied);
+        self.ctl.retry_at.store(0, Ordering::Release);
+        self.ctl.rebuilds.store(0, Ordering::Release);
+        self.notify();
         old
     }
 
