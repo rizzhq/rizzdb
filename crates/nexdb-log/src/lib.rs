@@ -1,5 +1,6 @@
-//! Durability for NexDB (ADR 0002, 0011, 0012): the `Vfs` I/O seam, a simulated file system,
-//! the logical WAL, checkpoints, manifests and recovery.
+//! Durability for NexDB (ADR 0002, 0011, 0012, 0018): the `Vfs` I/O seam, a simulated file
+//! system, the logical WAL, component files, manifests (format 2; format 1 read for the
+//! upgrade), the checkpointer and recovery v2.
 
 pub mod checkpoint;
 pub mod codec;
@@ -10,9 +11,10 @@ pub mod manifest;
 pub mod meta;
 pub mod probe;
 pub mod record;
-mod recovery;
+pub mod recovery;
 pub mod sim;
 pub mod state;
+pub mod testing;
 pub mod vfs;
 pub mod wal;
 
@@ -21,7 +23,7 @@ pub use history::CatalogHistory;
 pub use meta::{DurableMeta, TableMeta};
 pub use probe::{Phase, PhaseProbe};
 pub use record::{CatalogChange, CatalogRecord, CommitRecord, MutationOp, Record, RowMutation};
-pub use recovery::RecoveryReport;
+pub use recovery::{InvalidRecordPolicy, RecoveryReport, Truncation};
 pub use sim::SimVfs;
 pub use state::{DurableState, TableState};
 #[cfg(unix)]
@@ -33,6 +35,7 @@ use std::sync::Arc;
 use nexdb_core::{Error, Result, Timestamp};
 
 use crate::checkpoint::bootstrap;
+use crate::recovery::recover_full_state;
 use crate::wal::WalWriter;
 
 /// Configuration of a [`Durable`] database.
@@ -42,6 +45,9 @@ pub struct DurableConfig {
     pub segment_size: u64,
     /// Test instrumentation; `None` in production.
     pub phase_probe: Option<PhaseProbe>,
+    /// What recovery does with a WAL record that fails validation (default `Fail`; see
+    /// [`InvalidRecordPolicy::StopBefore`] for the operator option, which loses commits).
+    pub invalid_record: InvalidRecordPolicy,
 }
 
 impl Default for DurableConfig {
@@ -49,6 +55,7 @@ impl Default for DurableConfig {
         Self {
             segment_size: 64 * 1024 * 1024,
             phase_probe: None,
+            invalid_record: InvalidRecordPolicy::Fail,
         }
     }
 }
@@ -68,7 +75,8 @@ pub struct Durable {
 }
 
 /// A recovered database: the WAL writer, the checkpointer, and the recovered full state, which
-/// is handed over once (the caller builds its row store from it and drops it).
+/// is handed over once (the caller builds its row store from it and drops it). Transitional
+/// until Phase 13a item 5b (the engine opens its authorities from the components).
 pub struct Opened {
     /// WAL writer and meta state.
     pub durable: Durable,
@@ -80,7 +88,8 @@ pub struct Opened {
 
 impl Durable {
     /// Creates a database in an empty directory (or one holding only leftovers of an
-    /// interrupted `create`).
+    /// interrupted `create`): `<1>.sys` and `MANIFEST-1` in format 2 (Phase 13a exit criterion
+    /// 1) and the first WAL segment.
     pub fn create(vfs: Arc<dyn Vfs>, config: DurableConfig) -> Result<(Durable, Checkpointer)> {
         let probe = config.phase_probe;
         let checkpointer = bootstrap(vfs.clone(), probe.clone())?;
@@ -94,19 +103,33 @@ impl Durable {
         Ok((durable, checkpointer))
     }
 
-    /// Opens and recovers an existing database (Phase 1 recovery, unchanged).
+    /// Opens and recovers an existing database of either manifest format with the full-state
+    /// recovery driver (Phase 13a spec, "Recovery v2", with a
+    /// [`recovery::FullStateTarget`]): every table's rows are loaded and the WAL replayed into
+    /// them; a format 1 database is upgraded (re-persisted in format 2). Transitional: the
+    /// engine drives the recovery steps itself from Phase 13a item 5b on.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`recovery::plan`], [`recovery::replay`] and [`recovery::finish`].
     pub fn open(vfs: Arc<dyn Vfs>, config: DurableConfig) -> Result<Opened> {
-        let r = recovery::recover(vfs, config.segment_size, config.phase_probe)?;
-        let durable = Self {
-            meta: r.state.meta(),
-            wal: r.wal,
-            report: r.report,
-        };
+        let r = recover_full_state(
+            &vfs,
+            config.segment_size,
+            config.invalid_record,
+            config.phase_probe.as_ref(),
+        )?;
         Ok(Opened {
-            durable,
+            durable: Self::from_recovered(r.meta, r.wal, r.report),
             checkpointer: r.checkpointer,
             state: r.state,
         })
+    }
+
+    /// The durable layer of a recovered database: its meta state at the recovered
+    /// `visible_ts`, the WAL writer on the fresh segment ([`recovery::finish`]) and the report.
+    pub fn from_recovered(meta: DurableMeta, wal: WalWriter, report: RecoveryReport) -> Self {
+        Self { meta, wal, report }
     }
 
     /// The meta state at the last committed record; also the header of a checkpoint at its
@@ -157,9 +180,10 @@ impl Durable {
 }
 
 /// The P0 facade: [`Durable`], a full [`DurableState`] mirror and checkpoints written from the
-/// mirror under the caller's lock. Kept for `nexdb-log`'s own tests and as the reference of the
-/// checkpoint byte-equality test (Phase 10 spec). It validates every record against the full
-/// state, row-level rules included, before the append.
+/// mirror under the caller's lock, as full-state components for every table (no carry-forward:
+/// it has no dirty tracking). Kept for `nexdb-log`'s own tests. It validates every record
+/// against the full state, row-level rules included, before the append; recovery replays into
+/// a [`recovery::FullStateTarget`].
 pub struct MirroredDurable {
     durable: Durable,
     checkpointer: Checkpointer,

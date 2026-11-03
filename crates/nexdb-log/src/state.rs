@@ -9,13 +9,14 @@ use nexdb_core::{
 
 use crate::codec::{
     DecodeResult, Reader, Writer, get_index_def, get_projection_def, get_row, get_row_id,
-    get_table_def, put_index_def, put_projection_def, put_row, put_row_id, put_table_def,
+    get_table_def, put_index_def, put_projection_def, put_row, put_row_id, put_table_def, row_len,
 };
 use crate::meta::{
     CatalogView, DurableMeta, TableMeta, mutation_at, validate_index, validate_meta,
     validate_projection,
 };
-use crate::record::{CatalogChange, MutationOp, Record, RowMutation};
+use crate::record::{CatalogChange, CommitRecord, MutationOp, Record, RowMutation};
+use crate::recovery::OwnedPrev;
 
 /// One table's durable state.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,6 +47,18 @@ impl TableState {
     /// The row holding `key`, if any.
     pub fn row_by_key(&self, key: &Value) -> Option<RowId> {
         self.pk.get(key).copied()
+    }
+
+    /// Loads a row read from a component file (recovery). Returns `false`, changing nothing,
+    /// if the `RowId` or the primary key is already present.
+    pub(crate) fn load_row(&mut self, id: RowId, ts: Timestamp, row: Row) -> bool {
+        let key = self.def.key_of(&row).clone();
+        if self.rows.contains_key(&id) || self.pk.contains_key(&key) {
+            return false;
+        }
+        self.pk.insert(key, id);
+        self.rows.insert(id, (ts, row));
+        true
     }
 }
 
@@ -165,11 +178,34 @@ impl DurableState {
         let Record::Commit(c) = record else {
             return Ok(());
         };
+        self.validate_rows(c, |_| true).map(|_| ())
+    }
+
+    /// The row-level rules of [`DurableState::validate`] for the mutations of `c` whose table
+    /// `applies`, against this state with the record's own context (review 13a-3: a key freed
+    /// by a delete in the record may be inserted by another of its mutations; two puts of one
+    /// new key are a duplicate). The meta rules must have passed. Returns, per mutation, the
+    /// superseded version (`None` for an insert or a skipped table).
+    pub(crate) fn validate_rows(
+        &self,
+        c: &CommitRecord,
+        applies: impl Fn(TableId) -> bool,
+    ) -> Result<Vec<Option<OwnedPrev>>, String> {
+        let mut prevs = Vec::with_capacity(c.mutations.len());
         let mut removed: BTreeMap<TableId, BTreeSet<&Value>> = BTreeMap::new();
         let mut added: Vec<(&TableState, &RowMutation, &Value)> = Vec::new();
         for m in &c.mutations {
+            if !applies(m.table) {
+                prevs.push(None);
+                continue;
+            }
             let table = &self.tables[&m.table];
             let existing = table.rows.get(&m.row_id);
+            let prev = existing.map(|(_, old)| OwnedPrev {
+                len: u32::try_from(row_len(old)).unwrap_or(u32::MAX),
+                key: table.def.key_of(old).clone(),
+            });
+            prevs.push(prev);
             match (&m.op, existing) {
                 (MutationOp::Put(row), existing) => {
                     let key = table.def.key_of(row);
@@ -210,7 +246,7 @@ impl DurableState {
                 ));
             }
         }
-        Ok(())
+        Ok(prevs)
     }
 
     /// Applies a record that passed [`DurableState::validate`].
@@ -223,26 +259,7 @@ impl DurableState {
         match record {
             Record::Commit(c) => {
                 self.next_txn_id = self.next_txn_id.max(TxnId::new(c.txn_id.get() + 1));
-                for m in &c.mutations {
-                    let table = self.tables.get_mut(&m.table).expect("validated table");
-                    table.next_sequence = table.next_sequence.max(m.row_id.sequence + 1);
-                    let key_of = |row: &Row| table.def.key_of(row).clone();
-                    match &m.op {
-                        MutationOp::Put(row) => {
-                            if let Some((_, old)) = table.rows.insert(m.row_id, (ts, row.clone())) {
-                                let old_key = key_of(&old);
-                                table.pk.remove(&old_key);
-                            }
-                            let key = key_of(row);
-                            table.pk.insert(key, m.row_id);
-                        }
-                        MutationOp::Delete => {
-                            let (_, old) = table.rows.remove(&m.row_id).expect("validated row");
-                            let old_key = key_of(&old);
-                            table.pk.remove(&old_key);
-                        }
-                    }
-                }
+                self.apply_rows(c, |_| true);
             }
             Record::Catalog(c) => {
                 self.catalog_version = c.catalog_version;
@@ -260,6 +277,36 @@ impl DurableState {
             }
         }
         self.visible_ts = ts;
+    }
+
+    /// Applies the mutations of `c` whose table `applies` (rows and `next_sequence`), after
+    /// [`DurableState::validate_rows`] passed for them.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a mutation references a missing table or row (it was not validated).
+    pub(crate) fn apply_rows(&mut self, c: &CommitRecord, applies: impl Fn(TableId) -> bool) {
+        let ts = c.commit_ts;
+        for m in c.mutations.iter().filter(|m| applies(m.table)) {
+            let table = self.tables.get_mut(&m.table).expect("validated table");
+            table.next_sequence = table.next_sequence.max(m.row_id.sequence + 1);
+            let key_of = |row: &Row| table.def.key_of(row).clone();
+            match &m.op {
+                MutationOp::Put(row) => {
+                    if let Some((_, old)) = table.rows.insert(m.row_id, (ts, row.clone())) {
+                        let old_key = key_of(&old);
+                        table.pk.remove(&old_key);
+                    }
+                    let key = key_of(row);
+                    table.pk.insert(key, m.row_id);
+                }
+                MutationOp::Delete => {
+                    let (_, old) = table.rows.remove(&m.row_id).expect("validated row");
+                    let old_key = key_of(&old);
+                    table.pk.remove(&old_key);
+                }
+            }
+        }
     }
 
     /// Validates then applies.

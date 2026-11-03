@@ -1,0 +1,417 @@
+//! Test support (Phase 13a spec, test plan and review 13a-9): the [`FixtureBuilder`] that
+//! writes format 2 databases with chosen components at chosen replay points, the test-only
+//! format 1 (P0) writers for upgrade fixtures, WAL segment writers of either format, the
+//! model state of a record list, and the decoded state of a manifest (content equality).
+//! Not used by the database itself.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use nexdb_core::{Error, Result, RowChunk, TableId, Timestamp};
+
+use crate::checkpoint::CHECKPOINT_MAGIC;
+use crate::codec::{FORMAT_1, Writer, encode_record_as};
+use crate::components::{TableFileHeader, TableFileWriter, write_system_file};
+use crate::files::{FILE_ID_LEASE, FileId, corrupted};
+use crate::history::CatalogHistory;
+use crate::manifest::{
+    DerivedState, FullStateEntry, Manifest, ManifestV2, RepKey, SystemEntry, TableComponent,
+    checkpoint_name, manifest_name,
+};
+use crate::record::Record;
+use crate::recovery::{FullStateTarget, plan};
+use crate::state::DurableState;
+use crate::vfs::Vfs;
+use crate::wal::{SEGMENT_FORMAT, SegmentHeader, segment_name};
+
+/// The state after applying the records with `commit_ts ≤ ts` of `records` (dense from 1),
+/// each validated with every rule ([`DurableState::validate_and_apply`]).
+///
+/// # Errors
+///
+/// `InvalidRecord` naming the first record that fails.
+pub fn model_at(records: &[Record], ts: Timestamp) -> Result<DurableState> {
+    let mut state = DurableState::default();
+    for r in records.iter().take_while(|r| r.commit_ts() <= ts) {
+        state
+            .validate_and_apply(r)
+            .map_err(|reason| Error::InvalidRecord {
+                reason: format!("{}: {reason}", r.describe()),
+            })?;
+    }
+    Ok(state)
+}
+
+/// Writes the P0 checkpoint file of `state` (`checkpoint-<visible_ts>.ckpt`: magic, then
+/// [`DurableState::encode`], synced) and returns the format 1 manifest naming it, numbered
+/// `n` (not written; see [`write_manifest_v1`]).
+///
+/// # Errors
+///
+/// I/O errors.
+pub fn write_p0_checkpoint(vfs: &dyn Vfs, n: u64, state: &DurableState) -> Result<Manifest> {
+    let mut w = Writer::new();
+    for b in CHECKPOINT_MAGIC {
+        w.u8(b);
+    }
+    state.encode(&mut w);
+    let bytes = w.into_bytes();
+    let name = checkpoint_name(state.visible_ts);
+    let mut file = vfs.create(&name)?;
+    file.append(&bytes)?;
+    file.sync()?;
+    vfs.sync_dir()?;
+    Ok(Manifest {
+        n,
+        checkpoint: name,
+        checkpoint_ts: state.visible_ts,
+        checkpoint_len: bytes.len() as u64,
+        checkpoint_crc: crc32c::crc32c(&bytes),
+    })
+}
+
+/// Writes `MANIFEST-<n>` in format 1 (synced, directory synced).
+///
+/// # Errors
+///
+/// I/O errors.
+pub fn write_manifest_v1(vfs: &dyn Vfs, m: &Manifest) -> Result<()> {
+    let mut file = vfs.create(&manifest_name(m.n))?;
+    file.append(&m.encode())?;
+    file.sync()?;
+    vfs.sync_dir()
+}
+
+/// Writes one WAL segment named after its first record holding `records` (dense), in
+/// `format` 1 or 2, synced; with `cut > 0` the last `cut` bytes are left out (a torn tail).
+/// `previous_salt` is avoided for format 2. Returns the name and the salt.
+///
+/// # Errors
+///
+/// I/O errors; `InvalidRecord` for an empty record list.
+pub fn write_segment(
+    vfs: &dyn Vfs,
+    records: &[Record],
+    format: u8,
+    cut: usize,
+    previous_salt: Option<u64>,
+) -> Result<(String, u64)> {
+    let first = records.first().ok_or_else(|| Error::InvalidRecord {
+        reason: "a segment needs a record".to_owned(),
+    })?;
+    let first_ts = first.commit_ts();
+    let header = if format == FORMAT_1 {
+        SegmentHeader {
+            format: FORMAT_1,
+            first_commit_ts: first_ts,
+            salt: 0,
+        }
+    } else {
+        let mut salt = vfs.random_u64();
+        while Some(salt) == previous_salt {
+            salt = vfs.random_u64();
+        }
+        SegmentHeader::new(first_ts, salt)
+    };
+    let mut bytes = header.encode();
+    for r in records {
+        bytes.extend_from_slice(&header.frame(&encode_record_as(r, format)));
+    }
+    bytes.truncate(bytes.len().saturating_sub(cut));
+    let name = segment_name(first_ts);
+    let mut file = vfs.create(&name)?;
+    file.append(&bytes)?;
+    file.sync()?;
+    vfs.sync_dir()?;
+    Ok((name, header.salt))
+}
+
+/// Writes `records` as segments of at most `per_segment` records each (format 1 or 2), the
+/// last one cut by `cut` bytes. Returns the segment names.
+///
+/// # Errors
+///
+/// I/O errors.
+pub fn write_wal(
+    vfs: &dyn Vfs,
+    records: &[Record],
+    per_segment: usize,
+    format: u8,
+    cut: usize,
+) -> Result<Vec<String>> {
+    let chunks: Vec<&[Record]> = records.chunks(per_segment.max(1)).collect();
+    let mut names = Vec::new();
+    let mut salt = None;
+    for (i, chunk) in chunks.iter().enumerate() {
+        let cut = if i + 1 == chunks.len() { cut } else { 0 };
+        let (name, s) = write_segment(vfs, chunk, format, cut, salt)?;
+        salt = Some(s);
+        names.push(name);
+    }
+    Ok(names)
+}
+
+/// The newest valid manifest of `vfs` and the state its components hold (Phase 13a spec,
+/// "Content equality replaces byte equality"): the catalog and counters at `checkpoint_ts`,
+/// every table's rows read from its file (a carried table's file holds its state at its raised
+/// `replay_from`). A format 1 manifest yields its synthesized format 2 manifest and the P0
+/// checkpoint's state.
+///
+/// # Errors
+///
+/// The errors of [`crate::recovery::plan`] and of loading the component files.
+pub fn manifest_state(vfs: &Arc<dyn Vfs>) -> Result<(ManifestV2, DurableState)> {
+    let mut p = plan(vfs)?;
+    let manifest = p.manifest.clone();
+    let target = FullStateTarget::open(&mut p, vfs.as_ref())?;
+    Ok((manifest, target.into_loaded()))
+}
+
+/// Writes format 2 databases whose components sit at chosen replay points, with their files
+/// and WAL segments from a record list (review 13a-9): the recovery matrix's fixtures.
+///
+/// `records[i]` must have `commit_ts == i + 1`. The system component is at `system_at`; every
+/// table created at or before it is at `system_at` unless set otherwise
+/// ([`FixtureBuilder::table_at`], [`FixtureBuilder::table_carried`]); its file holds the
+/// table's rows at `written_at` and its entry the `next_sequence` at `replay_from`. The WAL
+/// holds the records from `min_replay_from + 1` (or [`FixtureBuilder::wal_from`]) to the
+/// end (or [`FixtureBuilder::wal_through`]). Records beyond every component's point are
+/// written as they are, valid or not (bad-record fixtures).
+#[derive(Clone, Debug)]
+pub struct FixtureBuilder {
+    records: Vec<Record>,
+    system_at: u64,
+    /// `table → (written_at, replay_from)`.
+    tables: BTreeMap<TableId, (u64, u64)>,
+    wal_from: Option<u64>,
+    wal_through: Option<u64>,
+    per_segment: usize,
+    cut: usize,
+    wal_format: u8,
+    manifest_n: u64,
+}
+
+impl FixtureBuilder {
+    /// A fixture of `records` with the system component at 0 and 4 records per segment.
+    pub fn new(records: Vec<Record>) -> Self {
+        Self {
+            records,
+            system_at: 0,
+            tables: BTreeMap::new(),
+            wal_from: None,
+            wal_through: None,
+            per_segment: 4,
+            cut: 0,
+            wal_format: SEGMENT_FORMAT,
+            manifest_n: 1,
+        }
+    }
+
+    /// The system component's `replay_from` (the manifest's `checkpoint_ts`).
+    #[must_use]
+    pub fn system_at(mut self, ts: u64) -> Self {
+        self.system_at = ts;
+        self
+    }
+
+    /// `table`'s component at `replay_from`, its file written there.
+    #[must_use]
+    pub fn table_at(mut self, table: TableId, replay_from: u64) -> Self {
+        self.tables.insert(table, (replay_from, replay_from));
+        self
+    }
+
+    /// `table`'s component carried forward: its file written at `written_at`, its entry
+    /// raised to `replay_from` (no mutation of the table may lie in between).
+    #[must_use]
+    pub fn table_carried(mut self, table: TableId, written_at: u64, replay_from: u64) -> Self {
+        self.tables.insert(table, (written_at, replay_from));
+        self
+    }
+
+    /// The first record written to the WAL (default `min_replay_from + 1`).
+    #[must_use]
+    pub fn wal_from(mut self, ts: u64) -> Self {
+        self.wal_from = Some(ts);
+        self
+    }
+
+    /// The last record written to the WAL (default: the last record).
+    #[must_use]
+    pub fn wal_through(mut self, ts: u64) -> Self {
+        self.wal_through = Some(ts);
+        self
+    }
+
+    /// Records per WAL segment.
+    #[must_use]
+    pub fn records_per_segment(mut self, n: usize) -> Self {
+        self.per_segment = n.max(1);
+        self
+    }
+
+    /// Cuts the last `bytes` bytes of the last segment (a torn tail).
+    #[must_use]
+    pub fn torn_tail(mut self, bytes: usize) -> Self {
+        self.cut = bytes;
+        self
+    }
+
+    /// The WAL segment format (1 or 2, default 2).
+    #[must_use]
+    pub fn wal_format(mut self, format: u8) -> Self {
+        self.wal_format = format;
+        self
+    }
+
+    /// The manifest number (default 1).
+    #[must_use]
+    pub fn manifest_number(mut self, n: u64) -> Self {
+        self.manifest_n = n;
+        self
+    }
+
+    /// Writes the fixture into the empty `vfs`, everything synced; returns its manifest.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidRecord` for records that are not dense from 1, a record up to a component's
+    /// point that fails validation, a table point before its creation, or a carried table
+    /// mutated between its two points; I/O errors.
+    pub fn write(&self, vfs: &dyn Vfs) -> Result<ManifestV2> {
+        let invalid = |reason: String| Error::InvalidRecord { reason };
+        if let Some((i, r)) = self
+            .records
+            .iter()
+            .enumerate()
+            .find(|(i, r)| r.commit_ts().get() != *i as u64 + 1)
+        {
+            return Err(invalid(format!("record {i} at {}", r.commit_ts())));
+        }
+        let ts = Timestamp::new;
+        let system = model_at(&self.records, ts(self.system_at))?;
+        let mut points: BTreeMap<TableId, (u64, u64)> = system
+            .tables
+            .keys()
+            .map(|t| (*t, (self.system_at, self.system_at)))
+            .collect();
+        points.extend(self.tables.iter().map(|(t, p)| (*t, *p)));
+        let mut models: BTreeMap<u64, DurableState> = BTreeMap::new();
+        for &(w, r) in points.values() {
+            for at in [w, r] {
+                if let std::collections::btree_map::Entry::Vacant(e) = models.entry(at) {
+                    e.insert(model_at(&self.records, ts(at))?);
+                }
+            }
+        }
+
+        let mut history = CatalogHistory::default();
+        for r in &self.records {
+            if let Record::Catalog(c) = r
+                && c.commit_ts <= ts(self.system_at)
+            {
+                history.push(c).map_err(invalid)?;
+            }
+        }
+        let mut next_id = 1u64;
+        let mut allocate = || {
+            let id = FileId(next_id);
+            next_id += 1;
+            id
+        };
+        let system_file = write_system_file(
+            vfs,
+            allocate(),
+            ts(self.system_at),
+            system.next_txn_id,
+            &history,
+        )?;
+
+        let mut tables = BTreeMap::new();
+        for (&table, &(written_at, replay_from)) in &points {
+            let written = &models[&written_at];
+            let raised = &models[&replay_from];
+            let Some(at_write) = written.tables.get(&table) else {
+                return Err(invalid(format!(
+                    "table {table} does not exist at {written_at}"
+                )));
+            };
+            let at_replay = &raised.tables[&table];
+            if at_write.rows != at_replay.rows || at_write.next_sequence != at_replay.next_sequence
+            {
+                return Err(invalid(format!(
+                    "table {table} changes between {written_at} and {replay_from}"
+                )));
+            }
+            let id = allocate();
+            let mut writer = TableFileWriter::new(
+                vfs,
+                id,
+                TableFileHeader {
+                    table,
+                    created_at: at_write.created_at,
+                    written_at: ts(written_at),
+                    next_sequence: at_write.next_sequence,
+                },
+            )?;
+            let chunk = RowChunk {
+                rows: at_write
+                    .rows
+                    .iter()
+                    .map(|(id, (t, row))| (*id, *t, row.clone()))
+                    .collect(),
+                resume_after: None,
+            };
+            writer.push_chunk(&chunk)?;
+            let file = writer.finish()?;
+            let entry = FullStateEntry {
+                table,
+                replay_from: ts(replay_from),
+                next_sequence: at_replay.next_sequence,
+                file: Some(file),
+            };
+            tables.insert(table, TableComponent::FullState(entry));
+        }
+        vfs.sync_dir()?;
+
+        let catalog = history.meta_at(ts(self.system_at));
+        let derived: BTreeMap<RepKey, DerivedState> = catalog
+            .projections
+            .keys()
+            .map(|&id| RepKey::Projection(id))
+            .chain(catalog.indexes.keys().map(|&id| RepKey::Index(id)))
+            .map(|k| (k, DerivedState::RebuildRequired))
+            .collect();
+        let manifest = ManifestV2 {
+            n: self.manifest_n,
+            checkpoint_ts: ts(self.system_at),
+            next_file_id: FileId(1 + FILE_ID_LEASE),
+            system: SystemEntry {
+                replay_from: ts(self.system_at),
+                file: Some(system_file),
+            },
+            tables,
+            derived,
+        };
+        let name = manifest_name(manifest.n);
+        let bytes = manifest.encode().map_err(|rule| corrupted(&name, rule))?;
+        let mut file = vfs.create(&name)?;
+        file.append(&bytes)?;
+        file.sync()?;
+        vfs.sync_dir()?;
+
+        let from = self
+            .wal_from
+            .unwrap_or_else(|| manifest.min_replay_from().get() + 1)
+            .max(1);
+        let through = self.wal_through.unwrap_or(self.records.len() as u64);
+        let wal: Vec<Record> = self
+            .records
+            .iter()
+            .filter(|r| (from..=through).contains(&r.commit_ts().get()))
+            .cloned()
+            .collect();
+        write_wal(vfs, &wal, self.per_segment, self.wal_format, self.cut)?;
+        Ok(manifest)
+    }
+}

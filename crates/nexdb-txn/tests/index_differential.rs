@@ -22,6 +22,7 @@ fn config(capacity: usize) -> EngineConfig {
         durable: DurableConfig {
             segment_size: 4096,
             phase_probe: None,
+            ..DurableConfig::default()
         },
         stream_capacity: capacity,
         ..EngineConfig::default()

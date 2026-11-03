@@ -1,0 +1,913 @@
+//! Recovery v2 at log level (Phase 13a item 4; exit criteria 3–6 for `nexdb-log`): the
+//! recovery matrix on `FixtureBuilder` fixtures (components at different points), replay
+//! contiguity and history checks, row-level and commit-context validation, the operator option
+//! (`StopBefore`) with a crash at every operation of its recovery, the pre-replay lease, orphans
+//! with a newer manifest, and the upgrade from P0 fixtures (format 1 manifest and checkpoint,
+//! WAL format 1 and 2) with a crash at every operation of the upgrading recovery.
+
+// Helpers outside #[test] functions are not covered by allow-unwrap-in-tests.
+#![allow(clippy::unwrap_used)]
+
+use std::sync::Arc;
+
+use nexdb_core::{
+    CatalogVersion, ColumnDef, ColumnId, DataType, Error, IndexDef, IndexId, PartitionId,
+    ProjectionDef, ProjectionId, Row, RowId, TableDef, TableId, Timestamp, TxnId, Value,
+};
+use nexdb_log::checkpoint::{manifest_name, newest_valid_manifest, parse_manifest_name};
+use nexdb_log::codec::FORMAT_1;
+use nexdb_log::files::{FILE_ID_LEASE, FileId, FileKind, SmallFileWriter, file_name};
+use nexdb_log::manifest::AnyManifest;
+use nexdb_log::recovery::{self, lost_segment_name, report_name};
+use nexdb_log::testing::{
+    FixtureBuilder, manifest_state, model_at, write_manifest_v1, write_p0_checkpoint, write_wal,
+};
+use nexdb_log::wal::{SEGMENT_FORMAT, list_segments, segment_name};
+use nexdb_log::{
+    CatalogChange, CatalogRecord, CommitRecord, Durable, DurableConfig, DurableState,
+    InvalidRecordPolicy, MirroredDurable, MutationOp, Record, RowMutation, SimVfs, Truncation, Vfs,
+};
+
+// ---------------------------------------------------------------------------------------------
+// Record lists
+// ---------------------------------------------------------------------------------------------
+
+fn def(id: u32) -> TableDef {
+    TableDef {
+        id: TableId::new(id),
+        name: format!("t{id}"),
+        columns: vec![
+            ColumnDef {
+                name: "k".to_owned(),
+                data_type: DataType::Int64,
+                nullable: false,
+            },
+            ColumnDef {
+                name: "v".to_owned(),
+                data_type: DataType::Int64,
+                nullable: false,
+            },
+        ],
+        primary_key: ColumnId::ZERO,
+    }
+}
+
+fn t(id: u32) -> TableId {
+    TableId::new(id)
+}
+
+fn rid(seq: u64) -> RowId {
+    RowId::new(PartitionId::ZERO, seq)
+}
+
+fn put(table: u32, seq: u64, k: i64, v: i64) -> RowMutation {
+    RowMutation {
+        table: t(table),
+        row_id: rid(seq),
+        op: MutationOp::Put(Row::new(vec![Value::Int64(k), Value::Int64(v)])),
+    }
+}
+
+fn del(table: u32, seq: u64) -> RowMutation {
+    RowMutation {
+        table: t(table),
+        row_id: rid(seq),
+        op: MutationOp::Delete,
+    }
+}
+
+/// A record list built in commit order (`records[i].commit_ts == i + 1`).
+#[derive(Clone, Default)]
+struct Log {
+    records: Vec<Record>,
+    version: u64,
+    tables: u32,
+    projections: u32,
+    indexes: u32,
+}
+
+impl Log {
+    fn ts(&self) -> Timestamp {
+        Timestamp::new(self.records.len() as u64 + 1)
+    }
+
+    fn catalog(&mut self, change: CatalogChange) {
+        self.version += 1;
+        let r = CatalogRecord {
+            commit_ts: self.ts(),
+            catalog_version: CatalogVersion::new(self.version),
+            change,
+        };
+        self.records.push(Record::Catalog(r));
+    }
+
+    fn table(&mut self) {
+        let id = self.tables;
+        self.tables += 1;
+        self.catalog(CatalogChange::CreateTable(def(id)));
+    }
+
+    fn index(&mut self, table: u32) {
+        let id = self.indexes;
+        self.indexes += 1;
+        self.catalog(CatalogChange::CreateIndex(IndexDef {
+            id: IndexId::new(id),
+            name: format!("i{id}"),
+            table: t(table),
+            column: ColumnId::new(1),
+        }));
+    }
+
+    fn projection(&mut self, table: u32) {
+        let id = self.projections;
+        self.projections += 1;
+        self.catalog(CatalogChange::CreateProjection(ProjectionDef {
+            id: ProjectionId::new(id),
+            name: format!("p{id}"),
+            table: t(table),
+            columns: vec![ColumnId::new(1)],
+        }));
+    }
+
+    fn commit(&mut self, mutations: Vec<RowMutation>) {
+        self.records
+            .push(commit(self.ts().get(), self.version, mutations));
+    }
+}
+
+fn commit(ts: u64, version: u64, mutations: Vec<RowMutation>) -> Record {
+    Record::Commit(CommitRecord {
+        commit_ts: Timestamp::new(ts),
+        txn_id: TxnId::new(100 + ts),
+        catalog_version: CatalogVersion::new(version),
+        mutations,
+    })
+}
+
+/// 18 records over three tables, an index and a projection (the matrix history):
+/// t0 at 1, t1 at 4, index on t0 at 7, projection on t1 at 11, t2 at 13.
+fn history() -> Log {
+    let mut log = Log::default();
+    log.table(); // 1
+    log.commit(vec![put(0, 0, 0, 0)]); // 2
+    log.commit(vec![put(0, 1, 1, 0)]); // 3
+    log.table(); // 4
+    log.commit(vec![put(1, 0, 0, 0)]); // 5
+    log.commit(vec![put(0, 2, 2, 0), put(1, 1, 1, 0)]); // 6
+    log.index(0); // 7
+    log.commit(vec![put(0, 0, 0, 9)]); // 8
+    log.commit(vec![put(1, 2, 2, 0)]); // 9
+    log.commit(vec![del(0, 1)]); // 10
+    log.projection(1); // 11
+    log.commit(vec![put(0, 3, 3, 0), del(1, 0)]); // 12
+    log.table(); // 13
+    log.commit(vec![put(2, 0, 0, 0)]); // 14
+    log.commit(vec![put(1, 3, 3, 0)]); // 15
+    log.commit(vec![put(0, 4, 4, 0)]); // 16
+    log.commit(vec![put(0, 5, 5, 0)]); // 17
+    log.commit(vec![put(1, 4, 4, 0)]); // 18
+    log
+}
+
+// ---------------------------------------------------------------------------------------------
+// Opening
+// ---------------------------------------------------------------------------------------------
+
+fn shared(vfs: &SimVfs) -> Arc<dyn Vfs> {
+    Arc::new(vfs.clone())
+}
+
+fn config(policy: InvalidRecordPolicy) -> DurableConfig {
+    DurableConfig {
+        segment_size: 512,
+        invalid_record: policy,
+        ..DurableConfig::default()
+    }
+}
+
+fn open(vfs: &SimVfs) -> Result<MirroredDurable, Error> {
+    MirroredDurable::open(shared(vfs), config(InvalidRecordPolicy::Fail))
+}
+
+fn open_stop(vfs: &SimVfs) -> Result<MirroredDurable, Error> {
+    MirroredDurable::open(shared(vfs), config(InvalidRecordPolicy::StopBefore))
+}
+
+fn model(records: &[Record], ts: u64) -> DurableState {
+    model_at(records, Timestamp::new(ts)).unwrap()
+}
+
+fn fixture(builder: &FixtureBuilder, seed: u64) -> SimVfs {
+    let vfs = SimVfs::new(seed);
+    builder.write(&vfs).unwrap();
+    vfs
+}
+
+fn newest(vfs: &SimVfs) -> AnyManifest {
+    newest_valid_manifest(vfs, &vfs.list().unwrap())
+        .unwrap()
+        .unwrap()
+}
+
+/// Every manifest number in the directory.
+fn manifest_numbers(vfs: &SimVfs) -> Vec<u64> {
+    vfs.list()
+        .unwrap()
+        .iter()
+        .filter_map(|n| parse_manifest_name(n))
+        .collect()
+}
+
+/// Crashes the first recovery of `make()` at every operation (two crash seeds each) and
+/// checks that the crashed directory then recovers to `expected` and is idempotent.
+fn crash_every_operation(
+    make: impl Fn() -> SimVfs,
+    open_first: impl Fn(&SimVfs) -> Result<MirroredDurable, Error>,
+    expected: &DurableState,
+) -> u64 {
+    let vfs = make();
+    let start = vfs.ops();
+    drop(open_first(&vfs).unwrap());
+    let total = vfs.ops() - start;
+    assert!(total > 5);
+    for k in 0..total {
+        for seed in [k, k + 7_919] {
+            let vfs = make();
+            vfs.halt_after(k);
+            assert!(open_first(&vfs).is_err(), "op {k} of {total} halts");
+            let crashed = vfs.crash(seed);
+            let db = open_first(&crashed).unwrap();
+            assert_eq!(db.state(), expected, "op {k}, seed {seed}");
+            let again = open_first(&crashed.crash(seed)).unwrap();
+            assert_eq!(again.state(), expected, "op {k}: second recovery");
+            assert!(!again.recovery_report().checkpointed, "op {k}: idempotent");
+        }
+    }
+    total
+}
+
+// ---------------------------------------------------------------------------------------------
+// Both formats
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn create_writes_a_format_2_manifest_and_an_empty_system_file() {
+    let vfs = SimVfs::new(1);
+    drop(MirroredDurable::create(shared(&vfs), config(InvalidRecordPolicy::Fail)).unwrap());
+    assert_eq!(
+        vfs.list().unwrap(),
+        vec![
+            file_name(FileId(1), FileKind::System),
+            manifest_name(1),
+            segment_name(Timestamp::new(1)),
+        ]
+    );
+    let AnyManifest::V2(m) = newest(&vfs) else {
+        panic!("format 2 expected")
+    };
+    assert_eq!(m.n, 1);
+    assert_eq!(m.next_file_id, FileId(1 + FILE_ID_LEASE));
+    assert!(m.tables.is_empty());
+    let db = open(&vfs).unwrap();
+    assert_eq!(db.state(), &DurableState::default());
+    let r = db.recovery_report();
+    assert!(!r.upgraded && !r.checkpointed);
+    assert_eq!(r.components, 1);
+    assert_eq!(
+        manifest_numbers(&vfs),
+        vec![1],
+        "a clean open writes nothing"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// The recovery matrix
+// ---------------------------------------------------------------------------------------------
+
+/// A matrix case: the fixture, the expected `visible_ts`, records replayed, torn tail.
+struct Case {
+    name: &'static str,
+    builder: FixtureBuilder,
+    visible: u64,
+    replayed: usize,
+    torn: bool,
+}
+
+fn matrix() -> Vec<Case> {
+    let r = history().records;
+    let b = || FixtureBuilder::new(r.clone());
+    vec![
+        Case {
+            name: "system ahead of every table",
+            builder: b().system_at(12).table_at(t(0), 6).table_at(t(1), 9),
+            visible: 18,
+            replayed: 12,
+            torn: false,
+        },
+        Case {
+            name: "two tables at different points",
+            builder: b().system_at(10).table_at(t(0), 3).table_at(t(1), 8),
+            visible: 18,
+            replayed: 15,
+            torn: false,
+        },
+        Case {
+            name: "table created after the manifest",
+            builder: b().system_at(10).records_per_segment(3),
+            visible: 18,
+            replayed: 8,
+            torn: false,
+        },
+        Case {
+            name: "idle carried table",
+            builder: b().system_at(16).table_carried(t(2), 14, 16),
+            visible: 18,
+            replayed: 2,
+            torn: false,
+        },
+        Case {
+            name: "table ahead of the system",
+            builder: b().system_at(9).table_at(t(1), 15),
+            visible: 18,
+            replayed: 9,
+            torn: false,
+        },
+        Case {
+            name: "torn tail",
+            builder: b().system_at(10).torn_tail(5),
+            visible: 17,
+            replayed: 7,
+            torn: true,
+        },
+        Case {
+            name: "empty tail",
+            builder: b().system_at(18),
+            visible: 18,
+            replayed: 0,
+            torn: false,
+        },
+    ]
+}
+
+/// Exit criterion 3 (log level): components at every mix of points recover to the model at
+/// the recovered `visible_ts`, with the report's fields, and a second open changes nothing.
+#[test]
+fn recovery_matrix_matches_the_model() {
+    let records = history().records;
+    for case in matrix() {
+        let vfs = fixture(&case.builder, 1);
+        let AnyManifest::V2(chosen) = newest(&vfs) else {
+            panic!()
+        };
+        let db = open(&vfs).unwrap();
+        let expected = model(&records, case.visible);
+        assert_eq!(db.state(), &expected, "{}", case.name);
+        let r = db.recovery_report();
+        assert_eq!(r.replayed, case.replayed, "{}", case.name);
+        assert_eq!(r.torn_tail, case.torn, "{}", case.name);
+        assert_eq!(
+            r.checkpointed,
+            case.replayed > 0 || case.torn,
+            "{}",
+            case.name
+        );
+        assert_eq!(r.min_replay_from, chosen.min_replay_from(), "{}", case.name);
+        assert_eq!(r.components, 1 + chosen.tables.len(), "{}", case.name);
+        assert!(!r.upgraded && r.truncated.is_none(), "{}", case.name);
+        drop(db);
+        // The re-persisted manifest holds exactly the recovered state; nothing else remains.
+        let (m, state) = manifest_state(&shared(&vfs)).unwrap();
+        assert_eq!(m.checkpoint_ts.get(), case.visible, "{}", case.name);
+        assert_eq!(state, expected, "{}", case.name);
+        if case.replayed > 0 || case.torn {
+            let mut left: Vec<String> = m.files().map(|(k, f)| file_name(f.id, k)).collect();
+            left.push(manifest_name(m.n));
+            left.push(segment_name(Timestamp::new(case.visible + 1)));
+            left.sort();
+            assert_eq!(vfs.list().unwrap(), left, "{}: exact directory", case.name);
+        }
+        let files = vfs.list().unwrap();
+        let again = open(&vfs).unwrap();
+        assert_eq!(again.state(), &expected, "{}", case.name);
+        assert!(!again.recovery_report().checkpointed);
+        assert_eq!(vfs.list().unwrap(), files, "{}: second open", case.name);
+    }
+}
+
+/// The matrix cases with a crash at every operation of their recovery.
+#[test]
+fn recovery_matrix_crash_at_every_operation() {
+    let records = history().records;
+    for case in matrix() {
+        let expected = model(&records, case.visible);
+        crash_every_operation(|| fixture(&case.builder, 3), open, &expected);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Replay contiguity and history checks
+// ---------------------------------------------------------------------------------------------
+
+fn wal_corrupted(result: Result<MirroredDurable, Error>) -> String {
+    match result {
+        Err(Error::WalCorrupted { reason, .. }) => reason,
+        Err(e) => panic!("expected WalCorrupted, got {e:?}"),
+        Ok(db) => panic!("expected WalCorrupted, opened at {}", db.state().visible_ts),
+    }
+}
+
+#[test]
+fn replay_rejects_gaps_short_wals_and_history_mismatches() {
+    let records = history().records;
+    let b = || FixtureBuilder::new(records.clone());
+    // A gap after min_replay_from.
+    let vfs = fixture(&b().system_at(10).wal_from(12), 1);
+    assert!(wal_corrupted(open(&vfs)).contains("expected <= 11"));
+    // The WAL ends before a component's replay point.
+    let vfs = fixture(&b().system_at(12).table_at(t(0), 6).wal_through(9), 1);
+    let reason = wal_corrupted(open(&vfs));
+    assert!(
+        reason.contains("the WAL ends at 9 before component system's replay point 12"),
+        "{reason}"
+    );
+    // A catalog record at or below the system component's point that differs from it.
+    let vfs = fixture(&b().system_at(12).table_at(t(0), 6).wal_through(0), 1);
+    let mut changed = records[6..].to_vec();
+    if let Record::Catalog(c) = &mut changed[0]
+        && let CatalogChange::CreateIndex(d) = &mut c.change
+    {
+        d.name = "renamed".to_owned();
+    }
+    write_wal(&vfs, &changed, 4, SEGMENT_FORMAT, 0).unwrap();
+    let reason = wal_corrupted(open(&vfs));
+    assert!(
+        reason.contains("catalog record at commit_ts 7")
+            && reason.contains("catalog record differs from the system component"),
+        "{reason}"
+    );
+    // A commit with a wrong catalog_version (a meta rule).
+    let vfs = fixture(&b().system_at(10).wal_through(0), 1);
+    let mut changed = records[10..].to_vec();
+    if let Record::Commit(c) = &mut changed[1] {
+        c.catalog_version = CatalogVersion::new(9);
+    }
+    write_wal(&vfs, &changed, 4, SEGMENT_FORMAT, 0).unwrap();
+    let reason = wal_corrupted(open(&vfs));
+    assert!(
+        reason.contains("commit record at commit_ts 12") && reason.contains("catalog version 9"),
+        "{reason}"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Row-level and commit-context validation
+// ---------------------------------------------------------------------------------------------
+
+/// `history()` with `extra` appended at 19 (the catalog version stays 5).
+fn with_record_19(mutations: Vec<RowMutation>) -> Vec<Record> {
+    let mut records = history().records;
+    records.push(commit(19, 5, mutations));
+    records
+}
+
+/// A fixture at 18 whose WAL holds record 19 only.
+fn bad_fixture(records: &[Record]) -> SimVfs {
+    fixture(&FixtureBuilder::new(records.to_vec()).system_at(18), 1)
+}
+
+/// Exit criterion 4 (log level): a delete of a missing row, a changed key and a duplicate key
+/// fail recovery naming the record, the table, the `RowId`, the key and the rule; the same
+/// record is skipped (recovery succeeds) for a table whose component is above it.
+#[test]
+fn row_level_violations_fail_naming_the_mutation() {
+    let cases = [
+        (
+            del(0, 99),
+            "RowId(0:99), key unknown: delete of a missing row",
+        ),
+        (
+            put(0, 0, 77, 0),
+            "RowId(0:0), key Int64(77): primary key changed (was Int64(0))",
+        ),
+        (
+            put(0, 50, 2, 0),
+            "RowId(0:50), key Int64(2): duplicate primary key",
+        ),
+    ];
+    for (bad, expected) in cases {
+        let records = with_record_19(vec![bad.clone()]);
+        let reason = wal_corrupted(open(&bad_fixture(&records)));
+        for part in [
+            "commit record at commit_ts 19 (txn 119, 1 mutations)",
+            "table 0 \"t0\"",
+            expected,
+        ] {
+            assert!(reason.contains(part), "{reason:?} lacks {part:?}");
+        }
+        // The same record against the full state gives the same verdict.
+        let rule = model(&records, 18).validate(&records[18]).unwrap_err();
+        assert!(reason.ends_with(&rule), "{reason:?} vs {rule:?}");
+
+        // Table 0's component is above 19 (its file holds a valid record 19): skipped.
+        let valid = with_record_19(vec![put(0, 0, 0, 1)]);
+        let vfs = fixture(
+            &FixtureBuilder::new(valid.clone())
+                .system_at(18)
+                .table_at(t(0), 19)
+                .wal_through(18),
+            1,
+        );
+        write_wal(&vfs, &records[18..], 4, SEGMENT_FORMAT, 0).unwrap();
+        let db = open(&vfs).unwrap();
+        assert_eq!(db.state(), &model(&valid, 19), "{expected}: skipped");
+    }
+}
+
+/// Review 13a-3: validation uses the record's own context.
+#[test]
+fn commit_context_validation_matches_the_full_state() {
+    // A delete frees key 0 for an insert of another row in the same record.
+    let records = with_record_19(vec![del(0, 0), put(0, 60, 0, 1)]);
+    assert_eq!(model(&records, 18).validate(&records[18]), Ok(()));
+    let db = open(&bad_fixture(&records)).unwrap();
+    assert_eq!(db.state(), &model(&records, 19));
+    // Two inserts of one new key: a duplicate, naming the second.
+    let records = with_record_19(vec![put(0, 60, 100, 0), put(0, 61, 100, 0)]);
+    let rule = model(&records, 18).validate(&records[18]).unwrap_err();
+    assert!(rule.contains("RowId(0:61)") && rule.contains("duplicate primary key"));
+    let reason = wal_corrupted(open(&bad_fixture(&records)));
+    assert!(reason.ends_with(&rule), "{reason:?} vs {rule:?}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// The operator option
+// ---------------------------------------------------------------------------------------------
+
+/// `history()` plus a bad record at 19 (a delete of a missing row) and two more at 20, 21; the
+/// fixture at 16 has segments [17, 18], [19, 20], [21].
+fn stop_records() -> Vec<Record> {
+    let mut records = with_record_19(vec![del(0, 99)]);
+    records.push(commit(20, 5, vec![put(0, 70, 70, 0)]));
+    records.push(commit(21, 5, vec![put(0, 71, 71, 0)]));
+    records
+}
+
+fn stop_fixture() -> SimVfs {
+    fixture(
+        &FixtureBuilder::new(stop_records())
+            .system_at(16)
+            .records_per_segment(2),
+        5,
+    )
+}
+
+fn expected_truncation() -> Truncation {
+    Truncation {
+        first_lost: Timestamp::new(19),
+        last_lost: Timestamp::new(21),
+        records_lost: 3,
+        record: stop_records()[18].describe(),
+        rule: "table 0 \"t0\", RowId(0:99), key unknown: delete of a missing row".to_owned(),
+    }
+}
+
+/// Exit criterion 5 (log level): `StopBefore` recovers the state at `ts − 1`, reports the exact
+/// loss, re-persists, keeps the report and moves the suffix aside; `Fail` then opens it; the
+/// default is `Fail`.
+#[test]
+fn stop_before_truncates_reports_and_quarantines() {
+    assert_eq!(
+        DurableConfig::default().invalid_record,
+        InvalidRecordPolicy::Fail
+    );
+    let records = stop_records();
+    let vfs = stop_fixture();
+    assert!(wal_corrupted(open(&vfs)).contains("delete of a missing row"));
+    let db = open_stop(&vfs).unwrap();
+    assert_eq!(db.state(), &model(&records, 18));
+    let r = db.recovery_report().clone();
+    assert_eq!(r.truncated, Some(expected_truncation()));
+    assert!(r.checkpointed);
+    let first = Timestamp::new(19);
+    let lost = vec![
+        report_name(first, 0, "done"),
+        lost_segment_name(first, Timestamp::new(19), 0),
+        lost_segment_name(first, Timestamp::new(21), 0),
+    ];
+    assert_eq!(r.lost_files, lost);
+    let names = vfs.list().unwrap();
+    assert!(lost.iter().all(|n| names.contains(n)));
+    let segments: Vec<String> = list_segments(&vfs)
+        .unwrap()
+        .into_iter()
+        .map(|(_, n)| n)
+        .collect();
+    assert_eq!(segments, vec![segment_name(first)], "fresh segment only");
+    drop(db);
+    // Reopen with `Fail`: the truncated state; the acknowledged loss is listed, not reported.
+    let db = open(&vfs).unwrap();
+    assert_eq!(db.state(), &model(&records, 18));
+    assert_eq!(db.recovery_report().truncated, None);
+    assert_eq!(db.recovery_report().lost_files, lost);
+}
+
+/// A failing record older than a durable component's replay point cannot be dropped: `StopBefore`
+/// fails as `Fail` does.
+#[test]
+fn stop_before_cannot_drop_a_record_a_component_holds() {
+    let valid = with_record_19(vec![put(1, 9, 9, 0)]);
+    let vfs = fixture(
+        &FixtureBuilder::new(valid)
+            .system_at(18)
+            .table_at(t(1), 19)
+            .wal_through(18),
+        1,
+    );
+    let bad = with_record_19(vec![del(0, 99)]);
+    write_wal(&vfs, &bad[18..], 4, SEGMENT_FORMAT, 0).unwrap();
+    assert!(wal_corrupted(open_stop(&vfs)).contains("delete of a missing row"));
+}
+
+/// A crash at every operation of the stop-before recovery (the re-persist, the side file, each
+/// rename, the acknowledgement, the fresh segment, cleanup): `StopBefore` then yields the same
+/// truncated state; `Fail` either the same `WalCorrupted` (the bad segment not yet moved) or
+/// the truncated state; the loss is reported from the side file once it is durable.
+#[test]
+fn stop_before_crash_at_every_operation() {
+    let records = stop_records();
+    let expected = model(&records, 18);
+    let truncation = expected_truncation();
+    let vfs = stop_fixture();
+    let start = vfs.ops();
+    drop(open_stop(&vfs).unwrap());
+    let total = vfs.ops() - start;
+    let (mut failed, mut opened, mut pending_seen) = (0, 0, 0);
+    for k in 0..total {
+        for seed in [k, k + 4_099] {
+            let vfs = stop_fixture();
+            vfs.halt_after(k);
+            assert!(open_stop(&vfs).is_err(), "op {k} halts");
+            let crashed = vfs.crash(seed);
+            let names = crashed.list().unwrap();
+            let pending = names.iter().any(|n| n.ends_with(".report"));
+            let done = names.iter().any(|n| n.ends_with(".done"));
+            pending_seen += usize::from(pending);
+            // `Fail` on one copy.
+            match open(&crashed.crash(seed)) {
+                Err(Error::WalCorrupted { reason, .. }) => {
+                    assert!(reason.contains("delete of a missing row"), "op {k}");
+                    failed += 1;
+                }
+                Ok(db) => {
+                    assert_eq!(
+                        db.state(),
+                        &expected,
+                        "op {k}: Fail opens the truncated state"
+                    );
+                    let reported = db.recovery_report().truncated.clone();
+                    assert_eq!(reported, pending.then(|| truncation.clone()), "op {k}");
+                    opened += 1;
+                }
+                Err(e) => panic!("op {k}: {e:?}"),
+            }
+            // `StopBefore` on another.
+            let db = open_stop(&crashed).unwrap();
+            assert_eq!(db.state(), &expected, "op {k}");
+            let reported = db.recovery_report().truncated.clone();
+            assert_eq!(reported, (!done).then(|| truncation.clone()), "op {k}");
+            drop(db);
+            let db = open(&crashed).unwrap();
+            assert_eq!(db.state(), &expected, "op {k}: settled");
+            assert_eq!(db.recovery_report().truncated, None, "op {k}: acknowledged");
+        }
+    }
+    assert!(
+        failed > 0 && opened > 0 && pending_seen > 0,
+        "{failed} {opened} {pending_seen}"
+    );
+}
+
+/// Two truncations at the same `first_lost` (the second after new commits reached the WAL
+/// again) produce distinct report and quarantine names.
+#[test]
+fn successive_truncations_use_distinct_names() {
+    let vfs = stop_fixture();
+    drop(open_stop(&vfs).unwrap());
+    // The row-free durable layer checks only meta rules: the bad record is acknowledged again.
+    let opened = Durable::open(shared(&vfs), config(InvalidRecordPolicy::Fail)).unwrap();
+    let mut durable = opened.durable;
+    durable.commit(&commit(19, 5, vec![del(0, 98)])).unwrap();
+    durable
+        .commit(&commit(20, 5, vec![put(0, 80, 80, 0)]))
+        .unwrap();
+    drop(durable);
+    let db = open_stop(&vfs).unwrap();
+    let t = db.recovery_report().truncated.clone().unwrap();
+    assert_eq!(
+        (t.first_lost.get(), t.last_lost.get(), t.records_lost),
+        (19, 20, 2)
+    );
+    let first = Timestamp::new(19);
+    let names = vfs.list().unwrap();
+    for n in [
+        report_name(first, 0, "done"),
+        report_name(first, 1, "done"),
+        lost_segment_name(first, first, 0),
+        lost_segment_name(first, first, 1),
+    ] {
+        assert!(names.contains(&n), "{n} in {names:?}");
+    }
+    assert_eq!(db.state(), &model(&stop_records(), 18));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Lease, newer manifests and orphans
+// ---------------------------------------------------------------------------------------------
+
+/// Review 13a-2.4: the pre-replay lease extension is written once, before replay, and sized
+/// for the spills; recovery's ids are above every id on disk; no record bytes, no extension.
+#[test]
+fn the_pre_replay_lease_is_written_once_before_replay() {
+    let builder = FixtureBuilder::new(history().records).system_at(10);
+    let vfs = fixture(&builder, 1);
+    // A file of an earlier, uninstalled checkpoint with a high id inside the lease.
+    let orphan = FileId(700);
+    let mut w = SmallFileWriter::create(&vfs, FileKind::Table, orphan).unwrap();
+    w.append(b"x").unwrap();
+    w.finish(0).unwrap();
+    vfs.sync_dir().unwrap();
+    let plan = recovery::plan(&shared(&vfs)).unwrap();
+    let bytes = plan.replay_bytes();
+    assert!(bytes > 0);
+    assert_eq!(plan.pre_replay_lease(None), Some(FILE_ID_LEASE));
+    assert_eq!(
+        plan.pre_replay_lease(Some(64)),
+        Some(FILE_ID_LEASE + 4 * bytes.div_ceil(64))
+    );
+    let db = open(&vfs).unwrap();
+    // MANIFEST-1 (chosen), MANIFEST-2 (the extension), MANIFEST-3 (the re-persist).
+    let AnyManifest::V2(m) = newest(&vfs) else {
+        panic!()
+    };
+    assert_eq!(m.n, 3);
+    assert!(
+        m.files().all(|(_, f)| f.id > orphan),
+        "allocations above the disk"
+    );
+    assert!(m.next_file_id.0 >= 701 + FILE_ID_LEASE);
+    assert_eq!(
+        db.recovery_report().orphans_deleted,
+        vec![file_name(orphan, FileKind::Table)]
+    );
+    drop(db);
+    // Nothing to replay: no manifest at all.
+    drop(open(&vfs).unwrap());
+    assert_eq!(manifest_numbers(&vfs), vec![3]);
+    // The upgrade path never extends (no plan lease).
+    let p0 = p0_fixture(2, 1);
+    assert_eq!(
+        recovery::plan(&shared(&p0)).unwrap().pre_replay_lease(None),
+        None
+    );
+}
+
+/// Exit criterion 7 (recovery part): with a manifest numbered above the chosen one, recovery
+/// deletes no orphan (reported as kept) and the process keeps that manifest; a later recovery
+/// that writes a manifest deletes them. Files at or above `next_file_id` are reported and
+/// left by that process (one restart of inspection, ADR 0012).
+#[test]
+fn orphans_are_kept_while_a_newer_manifest_exists() {
+    let records = history().records;
+    let vfs = fixture(
+        &FixtureBuilder::new(records[..16].to_vec()).system_at(10),
+        1,
+    );
+    let write = |id: u64| {
+        let mut w = SmallFileWriter::create(&vfs, FileKind::Table, FileId(id)).unwrap();
+        w.append(b"x").unwrap();
+        w.finish(0).unwrap();
+    };
+    write(600); // an orphan
+    write(5_000); // at or above next_file_id: not from this protocol
+    vfs.create(&manifest_name(9))
+        .unwrap()
+        .append(b"torn")
+        .unwrap();
+    vfs.sync_dir().unwrap();
+    let orphan = file_name(FileId(600), FileKind::Table);
+    let newer = file_name(FileId(5_000), FileKind::Table);
+    let mut db = open(&vfs).unwrap();
+    let r = db.recovery_report().clone();
+    assert_eq!(r.newer_files, vec![newer.clone(), manifest_name(9)]);
+    assert!(r.orphans_deleted.is_empty());
+    assert!(r.orphans_kept.contains(&orphan));
+    assert!(vfs.list().unwrap().contains(&manifest_name(9)));
+    db.commit(records[16].clone()).unwrap();
+    db.checkpoint().unwrap();
+    assert!(
+        vfs.list().unwrap().contains(&manifest_name(9)),
+        "kept by this process"
+    );
+    db.commit(records[17].clone()).unwrap();
+    drop(db);
+    assert!(
+        vfs.list().unwrap().contains(&newer),
+        "left by the first process"
+    );
+    let db = open(&vfs).unwrap();
+    assert_eq!(db.state(), &model(&records, 18));
+    // The first recovery's lease started above every id on disk, so the next recovery that
+    // writes a manifest treats the formerly newer file as an orphan too.
+    assert_eq!(db.recovery_report().orphans_deleted, vec![orphan, newer]);
+    assert!(!vfs.list().unwrap().contains(&manifest_name(9)));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Upgrade from P0 fixtures
+// ---------------------------------------------------------------------------------------------
+
+/// A P0 database of `history()`: the bootstrap's empty checkpoint and `MANIFEST-1`, a P0
+/// checkpoint at 8 named by `MANIFEST-<n>`, WAL format 1 for records 1..=12 and format 2 for
+/// 13..=18 (`wal_format_2_from` moves the boundary), and a leftover id-named file of an
+/// interrupted earlier upgrade.
+fn p0_fixture(n: u64, seed: u64) -> SimVfs {
+    let records = history().records;
+    let vfs = SimVfs::new(seed);
+    let empty = write_p0_checkpoint(&vfs, 1, &DurableState::default()).unwrap();
+    write_manifest_v1(&vfs, &empty).unwrap();
+    if n > 1 {
+        let m = write_p0_checkpoint(&vfs, n, &model(&records, 8)).unwrap();
+        write_manifest_v1(&vfs, &m).unwrap();
+    }
+    write_wal(&vfs, &records[..12], 3, FORMAT_1, 0).unwrap();
+    write_wal(&vfs, &records[12..], 3, SEGMENT_FORMAT, 0).unwrap();
+    let mut w = SmallFileWriter::create(&vfs, FileKind::Table, FileId(3)).unwrap();
+    w.append(b"leftover").unwrap();
+    w.finish(0).unwrap();
+    vfs.sync_dir().unwrap();
+    vfs
+}
+
+/// Exit criterion 6 (log level): a format 1 database (P0 checkpoint, WAL format 1 then 2,
+/// tables, an index and a projection) opens with the same state, is re-persisted in format 2
+/// by exactly one manifest (no lease extension on the upgrade path), and its P0 files and the
+/// leftover are deleted.
+#[test]
+fn a_p0_database_is_upgraded() {
+    let records = history().records;
+    let expected = model(&records, 18);
+    for n in [1, 2] {
+        let vfs = p0_fixture(n, 1);
+        assert!(matches!(newest(&vfs), AnyManifest::V1(_)));
+        let db = open(&vfs).unwrap();
+        assert_eq!(db.state(), &expected, "manifest {n}");
+        let r = db.recovery_report().clone();
+        assert!(r.upgraded && r.checkpointed);
+        assert_eq!(r.replayed, if n == 1 { 18 } else { 10 });
+        assert_eq!(
+            r.orphans_deleted,
+            vec![file_name(FileId(3), FileKind::Table)]
+        );
+        drop(db);
+        let AnyManifest::V2(m) = newest(&vfs) else {
+            panic!("format 2 after the upgrade")
+        };
+        assert_eq!(m.n, n + 1, "exactly one manifest written");
+        assert_eq!(m.derived.len(), 2);
+        let names = vfs.list().unwrap();
+        assert!(
+            !names.iter().any(|x| x.starts_with("checkpoint-")),
+            "{names:?}"
+        );
+        assert_eq!(manifest_numbers(&vfs), vec![n + 1]);
+        assert_eq!(manifest_state(&shared(&vfs)).unwrap().1, expected);
+        let again = open(&vfs).unwrap();
+        assert_eq!(again.state(), &expected);
+        assert!(!again.recovery_report().upgraded);
+        assert!(!again.recovery_report().checkpointed);
+    }
+}
+
+/// A crash at every operation of the upgrading recovery reopens to the same state, still
+/// format 1 or already format 2; no format 2 manifest without files is ever chosen.
+#[test]
+fn upgrade_crash_at_every_operation() {
+    let expected = model(&history().records, 18);
+    let total = crash_every_operation(|| p0_fixture(2, 9), open, &expected);
+    for k in 0..total {
+        let vfs = p0_fixture(2, 9);
+        vfs.halt_after(k);
+        let _ = open(&vfs);
+        let crashed = vfs.crash(k);
+        match newest(&crashed) {
+            AnyManifest::V1(m) => assert_eq!(m.n, 2, "op {k}"),
+            AnyManifest::V2(m) => {
+                assert_eq!(
+                    m.n, 3,
+                    "op {k}: the re-persist is the first format 2 manifest"
+                );
+                assert_eq!(m.checkpoint_ts, Timestamp::new(18));
+            }
+        }
+    }
+}

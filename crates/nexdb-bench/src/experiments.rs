@@ -1124,7 +1124,7 @@ pub fn latency(
     ];
     let zipf = Zipf::default();
     let wal0 = vfs.appended_bytes("wal-");
-    let ckpt0 = vfs.appended_bytes("checkpoint-");
+    let ckpt0 = vfs.appended_bytes("0"); // id-named component files (Phase 13a)
     let manifest0 = vfs.appended_bytes("MANIFEST-");
     let built0 = (
         engine.projection_stats().builds.load(Ordering::Relaxed),
@@ -1414,7 +1414,7 @@ pub fn latency(
     {
         let logical = logical.load(Ordering::Relaxed).max(1) as f64;
         let wal = (vfs.appended_bytes("wal-") - wal0) as f64;
-        let ckpt = (vfs.appended_bytes("checkpoint-") - ckpt0) as f64;
+        let ckpt = (vfs.appended_bytes("0") - ckpt0) as f64;
         let manifest = (vfs.appended_bytes("MANIFEST-") - manifest0) as f64;
         out.write_amplification = [wal / logical, (wal + ckpt + manifest) / logical];
         let stats = engine.projection_stats();

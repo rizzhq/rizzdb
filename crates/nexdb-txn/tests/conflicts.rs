@@ -45,6 +45,7 @@ fn config(variant: Variant) -> EngineConfig {
         durable: DurableConfig {
             segment_size: 4096,
             phase_probe: None,
+            ..DurableConfig::default()
         },
         ..EngineConfig::default()
     };
@@ -323,6 +324,7 @@ fn bulk_load_keeps_conflict_table_bounded() {
             durable: DurableConfig {
                 segment_size: 1 << 22,
                 phase_probe: None,
+                ..DurableConfig::default()
             },
             ..EngineConfig::default()
         },

@@ -190,6 +190,7 @@ fn config(segment_size: u64, probe: Option<PhaseProbe>) -> DurableConfig {
     DurableConfig {
         segment_size,
         phase_probe: probe,
+        ..DurableConfig::default()
     }
 }
 

@@ -22,6 +22,7 @@ fn config() -> EngineConfig {
         durable: DurableConfig {
             segment_size: 4096,
             phase_probe: None,
+            ..DurableConfig::default()
         },
         ..EngineConfig::default()
     }

@@ -1,4 +1,5 @@
-//! Recovery and corruption tests (Phase 1 spec, exit criteria 2, 4, 5).
+//! Recovery and corruption tests (Phase 1 spec, exit criteria 2, 4, 5), on format 2 databases
+//! since Phase 13a item 4 (`MirroredDurable` writes full-state components).
 
 // Helpers outside #[test] functions are not covered by allow-unwrap-in-tests.
 #![allow(clippy::unwrap_used)]
@@ -9,9 +10,11 @@ use nexdb_core::{
     CatalogVersion, ColumnDef, ColumnId, DataType, Error, PartitionId, Row, RowId, TableDef,
     TableId, Timestamp, TxnId, Value,
 };
-use nexdb_log::checkpoint::{checkpoint_name, manifest_name};
+use nexdb_log::checkpoint::manifest_name;
 use nexdb_log::codec::encode_record;
-use nexdb_log::wal::{HEADER_LEN, SegmentHeader, list_segments, parse_segment_name};
+use nexdb_log::files::file_name;
+use nexdb_log::testing::manifest_state;
+use nexdb_log::wal::{HEADER_LEN, SegmentHeader, WalWriter, list_segments, parse_segment_name};
 use nexdb_log::{
     CatalogChange, CatalogRecord, CommitRecord, Durable, DurableConfig, DurableState,
     MirroredDurable, MutationOp, Record, RowMutation, SimVfs, StateSource, Vfs,
@@ -21,6 +24,7 @@ fn config(segment_size: u64) -> DurableConfig {
     DurableConfig {
         segment_size,
         phase_probe: None,
+        ..DurableConfig::default()
     }
 }
 
@@ -94,6 +98,13 @@ fn snapshot(vfs: &SimVfs) -> Vec<(String, Vec<u8>)> {
             (n, data)
         })
         .collect()
+}
+
+/// The name of table 0's full-state file in the newest manifest.
+fn table_file(vfs: &SimVfs) -> String {
+    let (m, _) = manifest_state(&(Arc::new(vfs.clone()) as Arc<dyn Vfs>)).unwrap();
+    let (kind, f) = m.tables[&TableId::ZERO].files().next().unwrap();
+    file_name(f.id, kind)
 }
 
 #[test]
@@ -205,7 +216,7 @@ fn corrupt_checkpoint_is_detected() {
     let mut db = database(&vfs, 256, 5);
     db.checkpoint().unwrap();
     drop(db);
-    corrupt(&vfs, &checkpoint_name(Timestamp::new(5)), |len| len / 2);
+    corrupt(&vfs, &table_file(&vfs), |len| len / 2);
     assert!(matches!(open(&vfs), Err(Error::CheckpointCorrupted { .. })));
 }
 
@@ -237,10 +248,27 @@ fn torn_newer_manifest_is_reported_and_does_not_block_checkpoints() {
     vfs.create(&torn).unwrap().append(b"NXMAN").unwrap();
     let mut db = open(&vfs).unwrap();
     assert_eq!(db.recovery_report().newer_files, vec![torn.clone()]);
+    assert!(db.recovery_report().orphans_deleted.is_empty());
     db.commit(insert(5)).unwrap();
     db.checkpoint().unwrap();
-    assert!(vfs.list().unwrap().contains(&manifest_name(10)));
-    assert_eq!(open(&vfs).unwrap().state().visible_ts, Timestamp::new(5));
+    let names = vfs.list().unwrap();
+    let newest = names
+        .iter()
+        .filter_map(|n| nexdb_log::checkpoint::parse_manifest_name(n))
+        .max()
+        .unwrap();
+    assert!(newest > 9, "numbered above the torn manifest");
+    assert!(
+        names.contains(&torn),
+        "this process never deletes it (review 13a-7)"
+    );
+    drop(db);
+    let mut db = open(&vfs).unwrap();
+    assert_eq!(db.state().visible_ts, Timestamp::new(5));
+    // The next process treats it as an older manifest.
+    db.commit(insert(6)).unwrap();
+    db.checkpoint().unwrap();
+    assert!(!vfs.list().unwrap().contains(&torn));
 }
 
 #[test]
@@ -335,19 +363,25 @@ fn invalid_record_writes_nothing() {
 
 #[test]
 fn recovery_does_not_clean_up_after_an_unsynced_manifest() {
-    // Directory A: commits up to 8, no checkpoint (MANIFEST-1, checkpoint 0, wal-1).
+    // Directory A: commits up to 8, no checkpoint (MANIFEST-1, the empty system file, wal-1),
+    // and the empty segment 9 a recovery at 8 would create (so nothing is left to replay).
     let vfs = SimVfs::new(1);
     drop(database(&vfs, 1 << 20, 8));
-    // A twin database provides a valid checkpoint at 8 and a manifest naming it.
+    WalWriter::create(Arc::new(vfs.clone()), Timestamp::new(9), 1 << 20, None).unwrap();
+    // A twin database provides valid component files at 8 and a manifest naming them.
     let twin = SimVfs::new(2);
     let mut db = database(&twin, 1 << 20, 8);
     db.checkpoint().unwrap();
     drop(db);
-    let checkpoint = checkpoint_name(Timestamp::new(8));
-    let mut f = vfs.create(&checkpoint).unwrap();
-    f.append(&twin.open(&checkpoint).unwrap().read_all().unwrap())
-        .unwrap();
-    f.sync().unwrap();
+    let (m, _) = manifest_state(&(Arc::new(twin.clone()) as Arc<dyn Vfs>)).unwrap();
+    assert_eq!(m.n, 2);
+    for (kind, file) in m.files() {
+        let name = file_name(file.id, kind);
+        let mut f = vfs.create(&name).unwrap();
+        f.append(&twin.open(&name).unwrap().read_all().unwrap())
+            .unwrap();
+        f.sync().unwrap();
+    }
     vfs.sync_dir().unwrap();
     // MANIFEST-2 is readable and valid but neither synced nor in a synced directory.
     let manifest = twin.open(&manifest_name(2)).unwrap().read_all().unwrap();
@@ -361,8 +395,12 @@ fn recovery_does_not_clean_up_after_an_unsynced_manifest() {
         !db.recovery_report().checkpointed,
         "nothing replayed: no-op checkpoint"
     );
+    assert!(
+        vfs.list().unwrap().contains(&manifest_name(1)),
+        "no cleanup without a manifest this recovery wrote"
+    );
     drop(db);
-    // The fallback (MANIFEST-1, checkpoint 0, wal-1) must still exist after any crash.
+    // The fallback (MANIFEST-1, the system file, wal-1) must still exist after any crash.
     for seed in 0..30 {
         assert_eq!(
             open(&vfs.crash(seed)).unwrap().state().visible_ts,
@@ -378,7 +416,7 @@ fn checkpoint_crc_catches_corruption_that_decodes() {
         let mut db = database(&vfs, 256, 5);
         db.checkpoint().unwrap();
         drop(db);
-        let name = checkpoint_name(Timestamp::new(5));
+        let name = table_file(&vfs);
         let mut data = vfs.open(&name).unwrap().read_all().unwrap();
         match damage {
             "flip text byte" => {
@@ -451,6 +489,7 @@ fn recovery_cleanup_removes_temporary_files() {
     drop(database(&vfs, 256, 4));
     vfs.create("checkpoint-00000000000000000099.ckpt.tmp")
         .unwrap();
+    vfs.create("x.tmp").unwrap();
     let db = open(&vfs).unwrap();
     assert!(db.recovery_report().checkpointed);
     assert!(!vfs.list().unwrap().iter().any(|n| n.ends_with(".tmp")));
@@ -525,7 +564,9 @@ fn replaying_a_row_level_violation_names_the_record() {
 }
 
 /// The split API (`Durable` + `Checkpointer::write_from` + a `CheckpointSource`) writes the
-/// same files as the P0 facade, and `Durable::open` hands over the recovered state once.
+/// same component files as the P0 facade (byte-identical: same ids, same encoders), whose
+/// contents are the shadow state at the checkpoint (content equality, Phase 13a), and
+/// `Durable::open` hands over the recovered state once.
 #[test]
 fn split_durable_writes_the_same_checkpoints_as_the_mirror() {
     let records: Vec<Record> = std::iter::once(create_table())
@@ -556,14 +597,19 @@ fn split_durable_writes_the_same_checkpoints_as_the_mirror() {
                     .unwrap()
             );
             checkpointer.cleanup();
-            assert_eq!(checkpointer.checkpoint_ts(), Some(shadow.visible_ts));
-            let name = checkpoint_name(shadow.visible_ts);
-            assert_eq!(
-                split_vfs.durable_content(&name).unwrap(),
-                mirror_vfs.durable_content(&name).unwrap(),
-                "checkpoint at {}",
-                shadow.visible_ts
-            );
+            assert_eq!(checkpointer.current().checkpoint_ts, shadow.visible_ts);
+            let split = Arc::new(split_vfs.clone()) as Arc<dyn Vfs>;
+            let (m, state) = manifest_state(&split).unwrap();
+            assert_eq!(state, shadow, "content at {}", shadow.visible_ts);
+            for (kind, f) in m.files() {
+                let name = file_name(f.id, kind);
+                assert_eq!(
+                    split_vfs.durable_content(&name).unwrap(),
+                    mirror_vfs.durable_content(&name).unwrap(),
+                    "{name} at {}",
+                    shadow.visible_ts
+                );
+            }
             let mut whole = shadow.clone();
             assert!(
                 !checkpointer.write_from(durable.meta(), &mut whole).unwrap(),
@@ -575,7 +621,10 @@ fn split_durable_writes_the_same_checkpoints_as_the_mirror() {
     let opened = Durable::open(Arc::new(split_vfs), config(256)).unwrap();
     assert_eq!(&opened.state, mirror.state());
     assert_eq!(opened.durable.meta(), &mirror.state().meta());
-    assert_eq!(opened.checkpointer.checkpoint_ts(), Some(Timestamp::new(9)));
+    assert_eq!(
+        opened.checkpointer.current().checkpoint_ts,
+        Timestamp::new(9)
+    );
     assert_eq!(
         opened.durable.recovery_report().replayed,
         0,

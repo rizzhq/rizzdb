@@ -55,6 +55,7 @@ fn engine(capacity: usize) -> Engine {
         durable: DurableConfig {
             segment_size: 1 << 16,
             phase_probe: None,
+            ..DurableConfig::default()
         },
         stream_capacity: capacity,
         block_rows: 2,

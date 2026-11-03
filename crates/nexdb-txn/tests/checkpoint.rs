@@ -1,5 +1,6 @@
-//! Phase 10 item 6b: checkpoints from a maintenance pin (exit criterion 6). Byte equality with
-//! the P0 encoding of the validated state, commits interleaved with a checkpoint's chunk reads
+//! Phase 10 item 6b: checkpoints from a maintenance pin (exit criterion 6). Content equality
+//! (Phase 13a: decoding the manifest's component files gives the validated state; it replaced
+//! byte equality with the P0 encoding), commits interleaved with a checkpoint's chunk reads
 //! and file operations (with a crash at every operation of that interleaving), the commit
 //! section's share of a checkpoint, and the shadow validator.
 
@@ -14,8 +15,7 @@ use nexdb_core::{
     ColumnDef, ColumnId, DataType, Error, Result, Row, RowId, TableDefInput, TableId, Timestamp,
     Value,
 };
-use nexdb_log::checkpoint::{CHECKPOINT_MAGIC, checkpoint_name};
-use nexdb_log::codec::Writer;
+use nexdb_log::testing::manifest_state;
 use nexdb_log::{DurableConfig, DurableState, SimVfs, Vfs, VfsFile};
 use nexdb_model::seed::for_each_seed;
 use nexdb_txn::testing::ShadowValidator;
@@ -46,18 +46,15 @@ fn row(k: i64, v: i64) -> Row {
     Row::new(vec![Value::Int64(k), Value::Int64(v)])
 }
 
-/// The P0 checkpoint file of `state`: magic, then `DurableState::encode`.
-fn encoded(state: &DurableState) -> Vec<u8> {
-    let mut w = Writer::new();
-    for b in CHECKPOINT_MAGIC {
-        w.u8(b);
-    }
-    state.encode(&mut w);
-    w.into_bytes()
-}
-
-fn checkpoint_file(vfs: &dyn Vfs, ts: Timestamp) -> Vec<u8> {
-    vfs.open(&checkpoint_name(ts)).unwrap().read_all().unwrap()
+/// The state the newest manifest's component files hold (content equality, Phase 13a); its
+/// `checkpoint_ts` must be `ts`.
+fn checkpoint_state(vfs: &SimVfs, ts: Timestamp) -> DurableState {
+    let (m, state) = manifest_state(&(Arc::new(vfs.clone()) as Arc<dyn Vfs>)).unwrap();
+    assert_eq!(
+        m.checkpoint_ts, ts,
+        "manifest at the checkpoint's visible_ts"
+    );
+    state
 }
 
 /// Every table's rows in the engine equal the state's (contents and commit timestamps).
@@ -111,6 +108,7 @@ fn checkpoint_files_equal_the_validated_state() {
             durable: DurableConfig {
                 segment_size: 2_048,
                 phase_probe: None,
+                ..DurableConfig::default()
             },
             ..EngineConfig::default()
         };
@@ -158,8 +156,8 @@ fn checkpoint_files_equal_the_validated_state() {
                     let ts = engine.visible_ts();
                     assert_eq!(validator.state().visible_ts, ts);
                     assert_eq!(
-                        checkpoint_file(&vfs, ts),
-                        encoded(validator.state()),
+                        &checkpoint_state(&vfs, ts),
+                        validator.state(),
                         "checkpoint at {ts}"
                     );
                     checkpoints += 1;
@@ -232,8 +230,8 @@ fn commits_between_checkpoint_chunks() {
     assert!(n.load(Ordering::Relaxed) >= 7, "one commit per chunk");
     assert!(engine.visible_ts() > ts0);
     assert_eq!(
-        checkpoint_file(&vfs, ts0),
-        encoded(&before),
+        checkpoint_state(&vfs, ts0),
+        before,
         "the state at the checkpoint's visible_ts"
     );
     validator.drain();
@@ -477,6 +475,7 @@ fn interleaving(halt: Option<u64>) -> (SimVfs, BTreeMap<i64, i64>, Timestamp, Lo
         durable: DurableConfig {
             segment_size: 256,
             phase_probe: None,
+            ..DurableConfig::default()
         },
         ..EngineConfig::default()
     };
@@ -499,7 +498,7 @@ fn interleaving(halt: Option<u64>) -> (SimVfs, BTreeMap<i64, i64>, Timestamp, Lo
             commit_one(&engine, t, &l);
             // GC does no I/O; only the checkpoint's pin keeps the versions it reads. (Recovery
             // cannot tell: a row the checkpoint lost is re-put by the replayed update; the
-            // byte comparisons above and in the crash loop can.)
+            // content comparisons above and in the crash loop can.)
             engine.gc();
         }
     }));

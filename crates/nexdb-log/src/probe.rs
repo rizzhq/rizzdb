@@ -15,7 +15,7 @@ pub enum Phase {
     Append,
     /// Creating a new segment.
     Rollover,
-    /// Checkpoint step 1: writing the checkpoint file.
+    /// Checkpoint step 1: writing the component files.
     CheckpointWrite,
     /// Checkpoint step 2: writing the manifest.
     ManifestWrite,
