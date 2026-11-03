@@ -123,7 +123,7 @@ fn engine_recovers_after_crash_to_a_model_state() {
         );
         let expected = model.versions_at(ITEMS, Timestamp::new(k)).unwrap();
         assert_eq!(
-            recovered.latest_versions(ITEMS),
+            recovered.latest_versions(ITEMS).unwrap(),
             expected,
             "rows with their commit timestamps"
         );

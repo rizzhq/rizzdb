@@ -946,7 +946,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer
 
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
-| 1 | Fallible authority reads (`Result` on every read method and caller: `txn.rs`, `authority.rs`, `reference.rs`, `columnar.rs`, `handover.rs`, `index.rs`, `projection.rs`, `lib.rs`, query crate adapters), `Error::StorageCorrupted`, `Error::WriteStalled` in `nexdb-core`; `Txn::prepare`'s error paths | Existing tests pass; a test authority that fails a read surfaces the error through `Txn`, a build and an index prune without poisoning | 13a/6 | Pending | |
+| 1 | Fallible authority reads (`Result` on every read method and caller: `txn.rs`, `authority.rs`, `reference.rs`, `columnar.rs`, `handover.rs`, `index.rs`, `projection.rs`, `lib.rs`, query crate adapters), `Error::StorageCorrupted`, `Error::WriteStalled` in `nexdb-core`; `Txn::prepare`'s error paths | Existing tests pass; a test authority that fails a read surfaces the error through `Txn`, a build and an index prune without poisoning | 13a/6 | Implemented | |
 | 2 | `nexdb-lsm` crate: `key.rs`, `hash.rs` (XXH64), `bloom.rs`, `run.rs` (writer, reader, `RunHandle` with pinned meta), `Vfs::open_read` on both `Vfs` implementations with the contract test (`nexdb-log` `vfs.rs`, `sim.rs`, `tests/vfs_contract.rs`) | Key, hash, Bloom and run-format rows of the test plan | 13a/1 | Reviewed | db81f75, 6e9220c |
 | 2a | Commit-section anatomy (longest hold per window, per pipeline phase) in the commit guard and the latency run; latency runs record the segment size; the `SimVfs` reallocation hypothesis tested with a 1 MiB-segment control run on the reference authority | The Phase 11 `Commit` maxima attributed with evidence (or the hypothesis rejected with it), recorded in the results draft | 13a/6 | Pending | |
 | 2b | If item 2a confirms the hypothesis: `SimVfs` file contents in 64 KiB pages (`sim.rs`), anatomy re-run | No whole-file copies in `SimVfs` (unit test on allocation counts); the maxima re-measured | 2, 2a | Pending | |
@@ -1011,6 +1011,41 @@ Clarifications made during implementation (added by implementation commits).
 7. **XXH64 vectors:** the `xxhsum` self-test vectors (sanity buffer, seeds 0 and `PRIME32`) and
    further values of the C implementation; the implementation was also compared out of tree
    with `twox-hash` 2.1.5 for every length 0–299 and four seeds (identical).
+
+**Item 1** (decided by agent judgment (delegated 2026-11-02)):
+
+1. **Fallible reads:** `get`, `get_by_key`, `key_owner`, `scan_chunk`, `scan` and `latest`
+   (provided), `scan_key_range` and `retained_values` return `Result`; `scan_in_chunks` and
+   `Engine::latest_versions` propagate. `changed_after`/`key_changed_after` stay infallible
+   (debug cross-check only; the cross-check treats a read error as "cannot answer").
+2. **Callers:** `Txn` reads and the write checks (`insert`'s `key_owner`, `update`/`delete`'s
+   read) return the error after the read guard's leave check (`guarded`, `check_live` before
+   the checked result), so an excluded pin reports `SnapshotTooOld` first and nothing is
+   buffered. Index paths (`committed_matches`, rechecks, `fetch_from_store`, facets, the scan
+   fallbacks) and the projection scan fallback propagate. `SyncBuild::build` returns
+   `Result`: an error is a failed attempt exactly like a panic (`build_failures`, backoff,
+   `max_rebuilds`). A projection compaction whose build fails is abandoned and re-requested
+   (new `ProjectionStats::failed_builds`). An index prune pass ends at a keep-set read error
+   (new `IndexStats::prune_read_errors`; the next pass reselects the batch). The checkpoint
+   source and `write_full_state` propagate (the checkpoint fails, its files are retired).
+   Recovery's `RowLookup::Error` is `nexdb_core::Error`: a validation read error fails
+   `Engine::open` with it whatever the invalid-record policy (13a's outer error). The query
+   crate reads only through `Txn`, whose methods already returned `Result`: no change there.
+3. **`Txn::prepare` returns `Result`** and runs a new `Authority::admit_write()` (default
+   `Ok`) for every written table before building the record; `commit` returns its error before
+   the commit mutex is taken (no timestamp, nothing written, nothing poisoned; the
+   transaction's writes are discarded with it and the caller retries with a new transaction,
+   as after `WriteConflict`). Item 6 implements the corrupt-tree fast fail in the LSM
+   authority's `admit_write` and adds the stall wait and help step to `prepare` beside it.
+4. **`Error::WriteStalled { table, reason }`** is added (unused until item 6).
+5. **Test authority:** `testing::ReadFaults` (`EngineConfig::read_faults`, doc-hidden) wraps the
+   named table's authority at creation and at recovery; armed, it fails every read with
+   `StorageCorrupted` (and `write_checkpoint`, after allocating an id) and `admit_write` with
+   `Io`, with an optional hook inside the failing read. Tests: `tests/read_errors.rs` (Txn
+   reads and writes, excluded reader, admission, builds, checkpoint, recovery) and
+   `index::tests::a_read_error_ends_an_index_prune_pass`. GC passes read no reference or
+   columnar authority, so with faults armed `gc()` runs (asserted); the LSM's flush and
+   compaction reads come with items 4–6.
 
 **Item 3** (decided by agent judgment (delegated 2026-11-02)):
 

@@ -180,6 +180,18 @@ pub enum Error {
         /// What is wrong.
         reason: String,
     },
+    /// A commit waited `stall_timeout` for a write stall of an LSM table to clear (too many
+    /// frozen memtables or L0 runs, or the write buffer full; Phase 13b spec, "Storage tasks,
+    /// stalls and the flushing rule"). Raised by `Txn::commit` before the commit section:
+    /// nothing was written, the transaction is unchanged and may be retried; nothing is
+    /// poisoned.
+    #[error("write stalled on table {table}: {reason}")]
+    WriteStalled {
+        /// The table whose stall did not clear.
+        table: TableId,
+        /// Which stall rule held.
+        reason: String,
+    },
     /// WAL segments with valid frames exist, but no valid manifest.
     #[error("no valid manifest, but the WAL holds records")]
     ManifestMissing,

@@ -131,11 +131,11 @@ fn columnar_authority_recovers() {
         tx.insert(t, row(k, &format!("v{}", k % 2))).unwrap();
         tx.commit().unwrap();
     }
-    let before = e.latest_versions(t);
+    let before = e.latest_versions(t).unwrap();
     let visible = e.visible_ts();
     drop(e);
     let e = Engine::open(Arc::new(vfs.crash(1)), config(&["kv"])).unwrap();
-    assert_eq!(e.latest_versions(t), before);
+    assert_eq!(e.latest_versions(t).unwrap(), before);
     assert_eq!(
         e.coverage(t),
         Some(SnapshotInterval {

@@ -24,7 +24,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use nexdb_core::{Result, RowId, TableDef, TableId, Timestamp, Value};
+use nexdb_core::{Error, Result, RowId, TableDef, TableId, Timestamp, Value};
 use nexdb_log::files::corrupted;
 use nexdb_log::recovery::{
     self, OwnedPrev, RecoveryPlan, ReplayTarget, RowLookup, extend_lease_before_replay,
@@ -130,8 +130,9 @@ impl<'a> EngineReplay<'a> {
 }
 
 impl RowLookup for EngineReplay<'_> {
-    // Authority reads are infallible in 13a (13b makes them return `Result`).
-    type Error = std::convert::Infallible;
+    // Authority reads are fallible (Phase 13b): a validation read error fails recovery with
+    // it, whatever the invalid-record policy (13a's `ReplayTarget::validate`, outer error).
+    type Error = Error;
 
     fn def(&self, table: TableId) -> &TableDef {
         &self.table(table).def
@@ -147,7 +148,7 @@ impl RowLookup for EngineReplay<'_> {
     ) -> std::result::Result<Option<OwnedPrev>, Self::Error> {
         let t = self.table(table);
         let at = t.authority.coverage().upper;
-        Ok(t.authority.get(at, id).map(|old| OwnedPrev {
+        Ok(t.authority.get(at, id)?.map(|old| OwnedPrev {
             len: u32::try_from(nexdb_log::codec::row_len(&old)).unwrap_or(u32::MAX),
             key: t.def.key_of(&old).clone(),
         }))
@@ -156,7 +157,7 @@ impl RowLookup for EngineReplay<'_> {
     fn key_taken(&self, table: TableId, key: &Value) -> std::result::Result<bool, Self::Error> {
         let t = self.table(table);
         let at = t.authority.coverage().upper;
-        Ok(t.authority.key_owner(at, key).is_some())
+        Ok(t.authority.key_owner(at, key)?.is_some())
     }
 
     fn supports_updates(&self, table: TableId) -> bool {
@@ -199,8 +200,7 @@ impl ReplayTarget for EngineReplay<'_> {
         ts: Timestamp,
         record: &CommitRecord,
     ) -> Result<std::result::Result<Vec<Option<OwnedPrev>>, String>> {
-        let Ok(verdict) = validate_commit_rows(record, self.applies(ts), &*self);
-        Ok(verdict)
+        validate_commit_rows(record, self.applies(ts), &*self)
     }
 
     fn apply(&mut self, record: &CommitRecord, prevs: &[Option<OwnedPrev>]) -> Result<()> {

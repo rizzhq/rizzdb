@@ -110,7 +110,8 @@ pub struct SyncStats {
     pub disconnects: StdAtomicU64,
     /// Representations that became `Failed` after `max_rebuilds` consecutive failures.
     pub failed: StdAtomicU64,
-    /// Failed build attempts (a panic in the build, its catch-up or its attach tail).
+    /// Failed build attempts (a panic or an authority read error in the build, a panic in
+    /// its catch-up or its attach tail).
     pub build_failures: StdAtomicU64,
     /// Builds restarted from step 1: subscription overflow, or an epoch change (rebuild
     /// request) during the catch-up or at the attach.

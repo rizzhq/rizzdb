@@ -231,6 +231,10 @@ pub struct EngineConfig {
     /// `max(compaction_threshold, segment rows / 8)` entries, at least half of them at or
     /// below the version horizon (default 16 × 1 024; `usize::MAX` disables it).
     pub compaction_threshold: usize,
+    /// **Test only:** read-error injection for one table ([`testing::ReadFaults`], Phase 13b
+    /// item 1); `None` (the default) injects nothing.
+    #[doc(hidden)]
+    pub read_faults: Option<std::sync::Arc<testing::ReadFaults>>,
 }
 
 impl Default for EngineConfig {
@@ -257,6 +261,7 @@ impl Default for EngineConfig {
             max_index_codes: u32::MAX - 1,
             run_merge_policy: nexdb_column::RunMergePolicy::default(),
             compaction_threshold: 16 * locks::WORK_BOUND,
+            read_faults: None,
         }
     }
 }
@@ -285,6 +290,7 @@ impl std::fmt::Debug for EngineConfig {
             .field("max_index_codes", &self.max_index_codes)
             .field("run_merge_policy", &self.run_merge_policy)
             .field("compaction_threshold", &self.compaction_threshold)
+            .field("read_faults", &self.read_faults)
             .finish()
     }
 }
@@ -661,8 +667,10 @@ impl EngineInner {
         next_sequence: u64,
         component: Option<TableComponent>,
     ) -> std::sync::Arc<dyn Authority> {
+        let name = def.name.clone();
         let (def, locks) = (def.clone(), locks.clone());
-        if config.columnar_tables.contains(&def.name) {
+        let authority: std::sync::Arc<dyn Authority> = if config.columnar_tables.contains(&def.name)
+        {
             std::sync::Arc::new(
                 columnar::AppendOnlyColumnar::new(def, created_at, next_sequence, locks)
                     .with_batch(config.work_batch)
@@ -675,7 +683,8 @@ impl EngineInner {
                     .with_apply_checks(!config.break_uniqueness)
                     .with_component(component),
             )
-        }
+        };
+        testing::ReadFaults::wrap(config.read_faults.as_ref(), &name, authority)
     }
 
     /// Recovery (Phase 13a spec, "Authority trait", `open`): the authority of a table whose
@@ -721,7 +730,12 @@ impl EngineInner {
                 .with_component(Some(component.clone()))
                 .opened_at(at);
             load(&|id, ts, row| a.load_row(id, ts, row))?;
-            Ok(std::sync::Arc::new(a))
+            let a: std::sync::Arc<dyn Authority> = std::sync::Arc::new(a);
+            Ok(testing::ReadFaults::wrap(
+                config.read_faults.as_ref(),
+                &def.name,
+                a,
+            ))
         } else {
             let a = RefAuthority::new(d, created_at, entry.next_sequence, l)
                 .with_batch(config.work_batch)
@@ -729,7 +743,12 @@ impl EngineInner {
                 .with_component(Some(component.clone()))
                 .opened_at(at);
             load(&|id, ts, row| a.load_row(id, ts, row))?;
-            Ok(std::sync::Arc::new(a))
+            let a: std::sync::Arc<dyn Authority> = std::sync::Arc::new(a);
+            Ok(testing::ReadFaults::wrap(
+                config.read_faults.as_ref(),
+                &def.name,
+                a,
+            ))
         }
     }
 
@@ -1834,12 +1853,16 @@ impl EngineInner {
 
     /// The latest committed version of every live row with its commit timestamp, at
     /// `visible_ts`, read in chunks from a read-only pin (tests and measurements).
+    ///
+    /// # Errors
+    ///
+    /// An authority read error (Phase 13b).
     pub fn latest_versions(
         &self,
         table: TableId,
-    ) -> Vec<(nexdb_core::RowId, Timestamp, nexdb_core::Row)> {
+    ) -> Result<Vec<(nexdb_core::RowId, Timestamp, nexdb_core::Row)>> {
         let Some(authority) = self.authority(table) else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         // A read-only pin keeps the snapshot readable between chunks: an unpinned chunked scan
         // could lose versions to a commit and a GC step in between (review finding 3).
@@ -1852,11 +1875,11 @@ impl EngineInner {
         let mut rows = Vec::new();
         let mut after = None;
         loop {
-            let chunk = authority.scan_chunk(pin.ts(), after, self.work_batch());
+            let chunk = authority.scan_chunk(pin.ts(), after, self.work_batch())?;
             rows.extend(chunk.rows);
             match chunk.resume_after {
                 Some(id) => after = Some(id),
-                None => return rows,
+                None => return Ok(rows),
             }
         }
     }
@@ -2108,7 +2131,7 @@ impl CheckpointSource for EngineSource<'_> {
             .engine
             .authority(table)
             .ok_or(Error::UnknownTable { table })?;
-        Ok(authority.scan_chunk(self.ts, after, self.engine.work_batch()))
+        authority.scan_chunk(self.ts, after, self.engine.work_batch())
     }
 }
 
@@ -2212,15 +2235,22 @@ mod tests {
             let _check = locks::enter_cross_check();
             assert!(!locks::in_commit_section());
             assert_eq!(
-                authority.get(
-                    e.visible_ts(),
-                    nexdb_core::RowId::new(nexdb_core::PartitionId::ZERO, 0)
-                ),
+                authority
+                    .get(
+                        e.visible_ts(),
+                        nexdb_core::RowId::new(nexdb_core::PartitionId::ZERO, 0)
+                    )
+                    .unwrap(),
                 None
             );
         }
         assert!(!locks::in_commit_section());
-        assert_eq!(authority.key_owner(e.visible_ts(), &Value::Int64(1)), None);
+        assert_eq!(
+            authority
+                .key_owner(e.visible_ts(), &Value::Int64(1))
+                .unwrap(),
+            None
+        );
     }
 
     /// `wait_until_covered`'s timeout runs on the engine clock (review finding 9): with a
@@ -2358,7 +2388,7 @@ mod tests {
                 }
             );
             assert_eq!(a.component(), Some(valid.clone()));
-            assert_eq!(a.scan(ts(3)).len(), 2);
+            assert_eq!(a.scan(ts(3)).unwrap().len(), 2);
             assert_eq!(a.allocate_sequence(), 10);
         }
     }

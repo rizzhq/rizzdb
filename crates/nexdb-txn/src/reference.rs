@@ -515,35 +515,37 @@ impl Authority for RefAuthority {
         }
     }
 
-    fn get(&self, ts: Timestamp, id: RowId) -> Option<Row> {
+    fn get(&self, ts: Timestamp, id: RowId) -> Result<Option<Row>> {
         assert_outside_commit_section();
         let mut v = self.locks.read(&self.versions, LockClass::Authority);
         v.check_covered(&self.def, ts);
         v.work(1);
-        visible_in(v.rows.get(&id)?, ts).cloned()
+        Ok(v.rows
+            .get(&id)
+            .and_then(|chain| visible_in(chain, ts).cloned()))
     }
 
-    fn get_by_key(&self, ts: Timestamp, key: &Value) -> Option<(RowId, Row)> {
+    fn get_by_key(&self, ts: Timestamp, key: &Value) -> Result<Option<(RowId, Row)>> {
         assert_outside_commit_section();
         let mut v = self.locks.read(&self.versions, LockClass::Authority);
         v.check_covered(&self.def, ts);
         let (owner, walked) = v.owner(ts, key);
         let owner = owner.map(|(id, row)| (id, row.clone()));
         v.work(walked);
-        owner
+        Ok(owner)
     }
 
-    fn key_owner(&self, ts: Timestamp, key: &Value) -> Option<RowId> {
+    fn key_owner(&self, ts: Timestamp, key: &Value) -> Result<Option<RowId>> {
         assert_outside_commit_section();
         let mut v = self.locks.read(&self.versions, LockClass::Authority);
         v.check_covered(&self.def, ts);
         let (owner, walked) = v.owner(ts, key);
         let owner = owner.map(|(id, _)| id);
         v.work(walked);
-        owner
+        Ok(owner)
     }
 
-    fn scan_chunk(&self, ts: Timestamp, after: Option<RowId>, max: usize) -> RowChunk {
+    fn scan_chunk(&self, ts: Timestamp, after: Option<RowId>, max: usize) -> Result<RowChunk> {
         assert_outside_commit_section();
         let mut v = self.locks.read(&self.versions, LockClass::Authority);
         v.check_covered(&self.def, ts);
@@ -563,13 +565,13 @@ impl Authority for RefAuthority {
             }
         }
         v.work(walked);
-        RowChunk {
+        Ok(RowChunk {
             rows,
             resume_after: if walked == max { last } else { None },
-        }
+        })
     }
 
-    fn scan_key_range(&self, ts: Timestamp, range: &KeyRange) -> Vec<(RowId, Row)> {
+    fn scan_key_range(&self, ts: Timestamp, range: &KeyRange) -> Result<Vec<(RowId, Row)>> {
         let mut rows = Vec::new();
         let mut after = None;
         loop {
@@ -577,7 +579,7 @@ impl Authority for RefAuthority {
             rows.extend(chunk);
             match resume {
                 Some(key) => after = Some(key),
-                None => return rows,
+                None => return Ok(rows),
             }
         }
     }
@@ -632,7 +634,7 @@ impl Authority for RefAuthority {
         column: ColumnId,
         rows: &[RowId],
         max: usize,
-    ) -> RetainedBatch {
+    ) -> Result<RetainedBatch> {
         assert_outside_commit_section();
         let mut v = self.locks.read(&self.versions, LockClass::Authority);
         let column = column.index();
@@ -678,7 +680,7 @@ impl Authority for RefAuthority {
             batch.rows.push((*id, Some(retained)));
         }
         v.work(work); // retained versions walked (ADR 0019)
-        batch
+        Ok(batch)
     }
 
     fn component(&self) -> Option<TableComponent> {
@@ -869,6 +871,7 @@ mod tests {
         /// Encoded bytes of the live rows (the model of `live_bytes`).
         pub fn live_bytes(&self, a: &RefAuthority) -> u64 {
             a.latest()
+                .expect("the reference authority never fails a read")
                 .iter()
                 .map(|(_, _, row)| nexdb_log::codec::row_len(row) as u64)
                 .sum()
@@ -916,9 +919,9 @@ mod tests {
                 lower: Bound::Included(Value::Int64(h.rng.random_range(0..6))),
                 upper: Bound::Excluded(Value::Int64(h.rng.random_range(6..13))),
             };
-            let expected = scan_in_chunks(&a, t, usize::MAX);
+            let expected = scan_in_chunks(&a, t, usize::MAX).unwrap();
             let expected_range = a.key_range_chunk(t, &range, None, usize::MAX).0;
-            prop_assert_eq!(expected_range.clone(), a.scan_key_range(t, &range));
+            prop_assert_eq!(expected_range.clone(), a.scan_key_range(t, &range).unwrap());
 
             let interleave = |h: &mut History| {
                 for _ in 0..h.rng.random_range(0..3) {
@@ -930,7 +933,7 @@ mod tests {
             };
             let (mut rows, mut after) = (Vec::new(), None);
             loop {
-                let chunk = a.scan_chunk(t, after, batch);
+                let chunk = a.scan_chunk(t, after, batch).unwrap();
                 prop_assert!(chunk.rows.len() <= batch);
                 rows.extend(chunk.rows.into_iter().map(|(id, _, row)| (id, row)));
                 interleave(&mut h);
@@ -954,9 +957,9 @@ mod tests {
             prop_assert_eq!(a.version_count(), versions_walked(&a));
             let live = a.key_range_chunk(a.coverage().upper, &all_keys(), None, usize::MAX).0;
             let mut latest: Vec<(RowId, Row)> =
-                a.latest().into_iter().map(|(id, _, row)| (id, row)).collect();
+                a.latest().unwrap().into_iter().map(|(id, _, row)| (id, row)).collect();
             latest.sort_by(|x, y| x.1.values()[0].cmp(&y.1.values()[0]));
-            prop_assert_eq!(live, latest, "latest() and the key index agree");
+            prop_assert_eq!(live, latest, "latest().unwrap() and the key index agree");
         }
 
         /// Incremental GC equals P0's full walk (kept as the oracle): equal version maps after
@@ -1029,7 +1032,7 @@ mod tests {
             }
         }
 
-        /// `key_owner` answers like `get_by_key(..).map(id)` at every covered snapshot.
+        /// `key_owner` answers like `get_by_key(..).unwrap().map(id)` at every covered snapshot.
         #[test]
         fn key_owner_matches_get_by_key(seed in any::<u64>()) {
             let mut h = History::new(seed);
@@ -1047,8 +1050,8 @@ mod tests {
                 for k in 0..12 {
                     let key = Value::Int64(k);
                     prop_assert_eq!(
-                        a.key_owner(ts, &key),
-                        a.get_by_key(ts, &key).map(|(id, _)| id)
+                        a.key_owner(ts, &key).unwrap(),
+                        a.get_by_key(ts, &key).unwrap().map(|(id, _)| id)
                     );
                 }
             }
@@ -1074,7 +1077,8 @@ mod tests {
         a.apply(Timestamp::new(9), &[]);
         // Below the lower bound: safe (the read guard discards it); above the upper: a bug.
         assert_eq!(
-            a.get(Timestamp::new(3), RowId::new(PartitionId::ZERO, 0)),
+            a.get(Timestamp::new(3), RowId::new(PartitionId::ZERO, 0))
+                .unwrap(),
             None
         );
         let _ = a.get(Timestamp::new(10), RowId::new(PartitionId::ZERO, 0));
@@ -1152,7 +1156,9 @@ mod tests {
         }
         let h = Timestamp::new(4);
         let column = ColumnId::new(1);
-        let all = a.retained_values(h, column, &[id(0), id(1), id(2), id(9)], usize::MAX);
+        let all = a
+            .retained_values(h, column, &[id(0), id(1), id(2), id(9)], usize::MAX)
+            .unwrap();
         assert_eq!(all.examined, 4);
         assert_eq!(
             all.rows,
@@ -1178,10 +1184,25 @@ mod tests {
             "row 9 is not held"
         );
         // Row 0 costs 3 versions: with `max = 3` the prefix ends before row 1.
-        assert_eq!(a.retained_values(h, column, &[id(0), id(1)], 3).examined, 1);
+        assert_eq!(
+            a.retained_values(h, column, &[id(0), id(1)], 3)
+                .unwrap()
+                .examined,
+            1
+        );
         // The first row is examined even above `max`.
-        assert_eq!(a.retained_values(h, column, &[id(0), id(1)], 2).examined, 1);
+        assert_eq!(
+            a.retained_values(h, column, &[id(0), id(1)], 2)
+                .unwrap()
+                .examined,
+            1
+        );
         // An unwalked row costs 1.
-        assert_eq!(a.retained_values(h, column, &[id(2), id(1)], 2).examined, 2);
+        assert_eq!(
+            a.retained_values(h, column, &[id(2), id(1)], 2)
+                .unwrap()
+                .examined,
+            2
+        );
     }
 }

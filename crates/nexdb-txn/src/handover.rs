@@ -31,7 +31,13 @@ pub(crate) trait SyncBuild: Send + Sync {
     fn control(&self) -> &RepControl;
     /// Builds a private writer from the authority at `tb` (the caller holds a maintenance pin
     /// at `tb`; outside every lock, reading in chunks); may unwind (a failed attempt).
-    fn build(&self, engine: &EngineInner, tb: Timestamp) -> Box<dyn SyncWriter>;
+    ///
+    /// # Errors
+    ///
+    /// An authority read error (Phase 13b: `Io`, `StorageCorrupted`): a failed attempt,
+    /// retried after the backoff like a panic; nothing is poisoned.
+    fn build(&self, engine: &EngineInner, tb: Timestamp)
+    -> nexdb_core::Result<Box<dyn SyncWriter>>;
     /// **Test hook:** runs before every attach attempt takes the commit section.
     fn before_attach(&self, _engine: &EngineInner) {}
 }
@@ -293,7 +299,9 @@ impl EngineInner {
         let built =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| build.build(self, tb)));
         drop(pin);
-        let Ok(mut writer) = built else {
+        // A panic and a read error are both a failed attempt (Phase 13b spec, "Fallible reads
+        // and errors": builds count an error as a failed attempt, Phase 11 backoff).
+        let Ok(Ok(mut writer)) = built else {
             sub.cancel();
             self.fail_attempt(ctl, epoch);
             return;
@@ -486,7 +494,11 @@ pub(crate) mod testing {
             self.shared.control()
         }
 
-        fn build(&self, engine: &EngineInner, tb: Timestamp) -> Box<dyn SyncWriter> {
+        fn build(
+            &self,
+            engine: &EngineInner,
+            tb: Timestamp,
+        ) -> nexdb_core::Result<Box<dyn SyncWriter>> {
             Self::run(&self.during_build, engine, tb);
             let panics = self.panics.load(Ordering::Acquire);
             if panics > 0 {
@@ -496,7 +508,7 @@ pub(crate) mod testing {
                 panic!("{}", crate::synchronous::INJECTED_PANIC);
             }
             let authority = engine.authority(self.table).expect("table exists");
-            let base = crate::authority::scan_in_chunks(&*authority, tb, engine.work_batch())
+            let base = crate::authority::scan_in_chunks(&*authority, tb, engine.work_batch())?
                 .into_iter()
                 .map(|(id, row)| match row.values()[0] {
                     Value::Int64(v) => (id.sequence, v),
@@ -506,7 +518,7 @@ pub(crate) mod testing {
             let mut writer = LogWriter::new(self.rep, self.table, self.shared.clone(), tb);
             writer.base = std::sync::Arc::new(base);
             writer.attach_panic = self.attach_panics.swap(false, Ordering::AcqRel);
-            Box::new(writer)
+            Ok(Box::new(writer))
         }
 
         fn before_attach(&self, engine: &EngineInner) {

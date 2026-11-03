@@ -141,6 +141,9 @@ pub struct IndexStats {
     pub apply_containers: AtomicUsize,
     /// Prune installs abandoned because the index was rebuilt or disconnected meanwhile.
     pub prunes_skipped: AtomicUsize,
+    /// Prune passes ended by an authority read error in the keep-set capture (Phase 13b);
+    /// the next pass retries.
+    pub prune_read_errors: AtomicUsize,
     /// Batch rows a prune install skipped because a commit changed them after their keep-set
     /// was captured (RFC 8.4 per-row rule).
     pub prune_rows_skipped: AtomicUsize,
@@ -192,13 +195,13 @@ pub(crate) fn row_keeps_bounded(
     horizon: Timestamp,
     batch: &[u64],
     max: usize,
-) -> Keeps {
+) -> Result<Keeps> {
     let ids: Vec<RowId> = batch
         .iter()
         .map(|seq| RowId::new(PartitionId::ZERO, *seq))
         .collect();
-    let retained = authority.retained_values(horizon, def.column, &ids, max);
-    Keeps {
+    let retained = authority.retained_values(horizon, def.column, &ids, max)?;
+    Ok(Keeps {
         captured: retained.applied_through,
         pruned_at: retained.pruned_at,
         examined: retained.examined,
@@ -207,7 +210,7 @@ pub(crate) fn row_keeps_bounded(
             .into_iter()
             .map(|(id, keep)| (id.sequence, keep))
             .collect(),
-    }
+    })
 }
 
 /// Values per page of [`ValueCodes`].
@@ -789,7 +792,7 @@ impl SyncBuild for IndexBuild {
         self.shared.rep.control()
     }
 
-    fn build(&self, engine: &EngineInner, tb: Timestamp) -> Box<dyn SyncWriter> {
+    fn build(&self, engine: &EngineInner, tb: Timestamp) -> Result<Box<dyn SyncWriter>> {
         let def = &self.shared.def;
         let authority = engine.authority(def.table).expect("indexed table exists");
         let mut writer = IndexWriter::new(
@@ -800,12 +803,12 @@ impl SyncBuild for IndexBuild {
             tb,
         );
         let column = def.column.index();
-        for (id, row) in crate::authority::scan_in_chunks(&*authority, tb, engine.work_batch()) {
+        for (id, row) in crate::authority::scan_in_chunks(&*authority, tb, engine.work_batch())? {
             debug_assert_eq!(id.partition_id, PartitionId::ZERO);
             writer.load(id.sequence, &row.values()[column]);
         }
         bump(&self.stats.builds, 1);
-        Box::new(writer)
+        Ok(Box::new(writer))
     }
 }
 
@@ -913,7 +916,12 @@ impl EngineInner {
                 hook(self, &seqs);
             }
             // 2. Keep-sets (at most `work_batch` versions walked: possibly only a prefix).
-            let keeps = row_keeps_bounded(&*authority, &shared.def, horizon, &seqs, max);
+            // A read error ends the pass (Phase 13b spec, "Fallible reads and errors"): nothing
+            // of this batch was installed; the next pass selects it again.
+            let Ok(keeps) = row_keeps_bounded(&*authority, &shared.def, horizon, &seqs, max) else {
+                bump(&self.index_stats.prune_read_errors, 1);
+                return pruned;
+            };
             debug_assert!(keeps.examined >= 1, "a non-empty batch makes progress");
             let rows = &batch[..keeps.examined.clamp(1, batch.len())];
             // 3. The install.
@@ -1150,12 +1158,12 @@ impl Txn<'_> {
         captured: &IndexRoot,
         value: &Value,
         authority: &dyn Authority,
-    ) -> Vec<RowId> {
+    ) -> Result<Vec<RowId>> {
         let column = def.column.index();
         let ts = self.snapshot.read_ts;
         let Some(bits) = captured.bitmaps.get(value) else {
             self.count_index_scan(0, 0, 0);
-            return Vec::new();
+            return Ok(Vec::new());
         };
         let (mut rechecked, mut false_positives) = (0, 0);
         let mut ids = Vec::with_capacity(usize::try_from(bits.len()).unwrap_or(0));
@@ -1166,7 +1174,7 @@ impl Txn<'_> {
             }
             if captured.dirty.contains(seq) {
                 rechecked += 1;
-                match authority.get(ts, id) {
+                match authority.get(ts, id)? {
                     Some(row) if row.values()[column] == *value => ids.push(id),
                     _ => false_positives += 1,
                 }
@@ -1179,7 +1187,7 @@ impl Txn<'_> {
             rechecked,
             false_positives,
         );
-        ids
+        Ok(ids)
     }
 
     fn count_index_scan(&self, candidates: usize, rechecked: usize, false_positives: usize) {
@@ -1224,9 +1232,9 @@ impl Txn<'_> {
         let ts = self.snapshot.read_ts;
         let authority = self.authority_of(def.table);
         let committed: Vec<(RowId, Row)> = self
-            .committed_matches(&def, &captured, value, &*authority)
+            .committed_matches(&def, &captured, value, &*authority)?
             .into_iter()
-            .map(|id| match authority.get(ts, id) {
+            .map(|id| match authority.get(ts, id)? {
                 Some(row) => Ok((id, row)),
                 None => self.missing_index_row(id).map(|row| (id, row)),
             })
@@ -1260,7 +1268,7 @@ impl Txn<'_> {
         // there is none, the authority pass that rechecks also fetches the values.
         let covering = projections.iter().any(|p| self.projection_covers(p.id));
         let authority = self.authority_of(def.table);
-        let ids = self.committed_matches(&def, &captured, value, &*authority);
+        let ids = self.committed_matches(&def, &captured, value, &*authority)?;
         // No columns: the exact ids are the answer.
         let from_store = (!covering || columns.is_empty())
             .then(|| self.fetch_from_store(&*authority, &table, &ids, columns));
@@ -1302,7 +1310,7 @@ impl Txn<'_> {
             })
             .collect();
         for id in ids {
-            let row = match authority.get(ts, *id) {
+            let row = match authority.get(ts, *id)? {
                 Some(row) => row,
                 None => self.missing_index_row(*id)?,
             };
@@ -1332,7 +1340,7 @@ impl Txn<'_> {
             let mut n = i64::try_from(bits.len() - bits.and_len(&captured.dirty)).expect("fits");
             for seq in bits.iter_and(&captured.dirty) {
                 rechecked += 1;
-                match authority.get(ts, RowId::new(PartitionId::ZERO, seq)) {
+                match authority.get(ts, RowId::new(PartitionId::ZERO, seq))? {
                     Some(row) if row.values()[column] == *value => n += 1,
                     _ => false_positives += 1,
                 }
@@ -1344,7 +1352,7 @@ impl Txn<'_> {
             .range((def.table, RowId::new(PartitionId::ZERO, 0))..)
             .take_while(|((t, _), _)| *t == def.table)
         {
-            if let Some(row) = authority.get(ts, *id) {
+            if let Some(row) = authority.get(ts, *id)? {
                 *counts.entry(row.values()[column].clone()).or_default() -= 1;
             }
             if let WriteOp::Insert(row) | WriteOp::Update(row, _) = op {
@@ -1372,7 +1380,7 @@ impl Txn<'_> {
         let def = self.index_query(i, Some(value))?;
         let column = def.column.index();
         let committed: Vec<(RowId, Row)> = self
-            .scan_committed(&*self.authority_of(def.table))
+            .scan_committed(&*self.authority_of(def.table))?
             .into_iter()
             .filter(|(_, row)| row.values()[column] == *value)
             .collect();
@@ -1384,7 +1392,7 @@ impl Txn<'_> {
     /// The facet counts computed from the row store: the reference and fallback path.
     pub(crate) fn facets_by_scan_unguarded(&self, i: IndexId) -> Result<Vec<(Value, usize)>> {
         let def = self.index_query(i, None)?;
-        let committed = self.scan_committed(&*self.authority_of(def.table));
+        let committed = self.scan_committed(&*self.authority_of(def.table))?;
         let rows = overlay(committed, &self.writes, def.table, |_| true);
         Ok(facets(&rows, def.column.index()))
     }
@@ -1462,7 +1470,13 @@ mod tests {
         let Ok(root) = shared(e).rep.covered(&e.locks, ts) else {
             return false;
         };
-        let committed: BTreeMap<_, _> = e.authority(T).unwrap().scan(ts).into_iter().collect();
+        let committed: BTreeMap<_, _> = e
+            .authority(T)
+            .unwrap()
+            .scan(ts)
+            .unwrap()
+            .into_iter()
+            .collect();
         for (id, row) in &committed {
             let value = &row.values()[1];
             assert!(
@@ -1502,6 +1516,7 @@ mod tests {
             .authority(T)
             .unwrap()
             .scan(ts)
+            .unwrap()
             .into_iter()
             .map(|(id, row)| (id.sequence, row.values()[1].clone()))
             .collect();
@@ -1652,7 +1667,8 @@ mod tests {
                             horizon,
                             &all,
                             usize::MAX,
-                        );
+                        )
+                        .unwrap();
                         let expected: BTreeMap<u64, Timestamp> = before
                             .into_iter()
                             .filter(|(seq, since)| {
@@ -1701,7 +1717,8 @@ mod tests {
         drop(root);
         assert_eq!(batch.len(), 1);
         let seqs: Vec<u64> = batch.iter().map(|(_, s)| *s).collect();
-        let keeps = row_keeps_bounded(&*e.authority(T).unwrap(), &s.def, horizon, &seqs, 8);
+        let keeps =
+            row_keeps_bounded(&*e.authority(T).unwrap(), &s.def, horizon, &seqs, 8).unwrap();
         put(&e, 1, 2); // after C, applied before the install
         let (_, done) = with_writer(&e, |w| {
             w.install_prune(
@@ -1759,7 +1776,8 @@ mod tests {
         let batch = select_batch(&root, horizon, &PruneCursor::default(), 8);
         drop(root);
         let seq = batch[0].1;
-        let keeps = row_keeps_bounded(&*e.authority(T).unwrap(), &s.def, horizon, &[seq], 8);
+        let keeps =
+            row_keeps_bounded(&*e.authority(T).unwrap(), &s.def, horizon, &[seq], 8).unwrap();
         let (cursor, done) = with_writer(&e, |w| {
             w.install_prune(horizon, &batch, &keeps, PruneCursor::default(), 1, 64)
         });
@@ -1989,6 +2007,38 @@ mod tests {
     /// A panic in a prune install (after it removed a bit from its private root) disconnects
     /// the index like a failed apply: the engine is not poisoned, the index has an empty root
     /// and its task rebuilds it exactly.
+    /// Phase 13b item 1: an authority read error in the keep-set capture ends the prune pass
+    /// (`prune_read_errors`): nothing is installed, the index stays attached and exact, the
+    /// engine is not poisoned, GC runs; the next pass after the fault prunes as usual.
+    #[test]
+    fn a_read_error_ends_an_index_prune_pass() {
+        let faults = crate::testing::ReadFaults::new("t");
+        let e = engine_with(EngineConfig {
+            stream_capacity: 8,
+            read_faults: Some(faults.clone()),
+            ..EngineConfig::default()
+        });
+        put(&e, 1, 0);
+        attach(&e);
+        put(&e, 1, 1); // dirty: bits 0 and 1
+        put(&e, 2, 2);
+        let dirty = e.index_dirty_len(I).unwrap();
+        assert!(dirty >= 1);
+        faults.fail_reads(true);
+        prune_pass(&e, e.visible_ts(), || {});
+        assert_eq!(e.index_stats.prune_read_errors.load(StdRelaxed), 1);
+        assert_eq!(e.index_dirty_len(I), Some(dirty), "nothing installed");
+        assert_eq!(e.index_lifecycle(I), Some(Lifecycle::Attached));
+        e.gc();
+        assert!(!e.poisoned());
+        faults.fail_reads(false);
+        check_superset(&e, e.visible_ts());
+        prune_pass(&e, e.visible_ts(), || {});
+        assert_eq!(e.index_dirty_len(I), Some(0), "settled rows left D");
+        check_superset(&e, e.visible_ts());
+        check_writer(&e);
+    }
+
     #[test]
     fn a_panic_in_a_prune_install_disconnects_the_index() {
         crate::synchronous::testing::quiet_injected_panics();
@@ -2235,7 +2285,8 @@ pub(crate) mod loom_tests {
                 horizon,
                 &seqs,
                 8,
-            );
+            )
+            .unwrap();
             let mut writer = lock(&self.section);
             let mut retired = Retired::default();
             let (_, done) = writer.install_prune(
@@ -2258,6 +2309,7 @@ pub(crate) mod loom_tests {
             self.store
                 .authority(T)
                 .get(ts, RowId::new(PartitionId::ZERO, 0))
+                .expect("the reference authority never fails a read")
                 .map(|row| row.values()[1].clone())
         }
     }

@@ -219,33 +219,37 @@ impl Authority for AppendOnlyColumnar {
         }
     }
 
-    fn get(&self, ts: Timestamp, id: RowId) -> Option<Row> {
+    fn get(&self, ts: Timestamp, id: RowId) -> Result<Option<Row>> {
         assert_outside_commit_section();
         let mut c = self.locks.read(&self.chunks, LockClass::Authority);
         c.check_covered(&self.def, ts);
         c.work(1);
-        c.visible(*c.slots.get(&id)?, ts)
+        Ok(c.slots.get(&id).and_then(|&slot| c.visible(slot, ts)))
     }
 
-    fn get_by_key(&self, ts: Timestamp, key: &Value) -> Option<(RowId, Row)> {
+    fn get_by_key(&self, ts: Timestamp, key: &Value) -> Result<Option<(RowId, Row)>> {
         assert_outside_commit_section();
         let mut c = self.locks.read(&self.chunks, LockClass::Authority);
         c.check_covered(&self.def, ts);
         c.work(1);
-        let id = *c.keys.get(key)?;
-        c.visible(c.slots[&id], ts).map(|row| (id, row))
+        let Some(&id) = c.keys.get(key) else {
+            return Ok(None);
+        };
+        Ok(c.visible(c.slots[&id], ts).map(|row| (id, row)))
     }
 
-    fn key_owner(&self, ts: Timestamp, key: &Value) -> Option<RowId> {
+    fn key_owner(&self, ts: Timestamp, key: &Value) -> Result<Option<RowId>> {
         assert_outside_commit_section();
         let mut c = self.locks.read(&self.chunks, LockClass::Authority);
         c.check_covered(&self.def, ts);
         c.work(1);
-        let id = *c.keys.get(key)?;
-        (c.commit_ts[c.slots[&id]] <= ts).then_some(id)
+        let Some(&id) = c.keys.get(key) else {
+            return Ok(None);
+        };
+        Ok((c.commit_ts[c.slots[&id]] <= ts).then_some(id))
     }
 
-    fn scan_chunk(&self, ts: Timestamp, after: Option<RowId>, max: usize) -> RowChunk {
+    fn scan_chunk(&self, ts: Timestamp, after: Option<RowId>, max: usize) -> Result<RowChunk> {
         assert_outside_commit_section();
         let mut c = self.locks.read(&self.chunks, LockClass::Authority);
         c.check_covered(&self.def, ts);
@@ -263,13 +267,13 @@ impl Authority for AppendOnlyColumnar {
             }
         }
         c.work(walked);
-        RowChunk {
+        Ok(RowChunk {
             rows,
             resume_after: if walked == max { last } else { None },
-        }
+        })
     }
 
-    fn scan_key_range(&self, ts: Timestamp, range: &KeyRange) -> Vec<(RowId, Row)> {
+    fn scan_key_range(&self, ts: Timestamp, range: &KeyRange) -> Result<Vec<(RowId, Row)>> {
         assert_outside_commit_section();
         let mut rows = Vec::new();
         let mut after: Option<Value> = None;
@@ -296,7 +300,7 @@ impl Authority for AppendOnlyColumnar {
             drop(c);
             match resume {
                 Some(key) => after = Some(key),
-                None => return rows,
+                None => return Ok(rows),
             }
         }
     }
@@ -331,7 +335,7 @@ impl Authority for AppendOnlyColumnar {
         column: ColumnId,
         rows: &[RowId],
         max: usize,
-    ) -> RetainedBatch {
+    ) -> Result<RetainedBatch> {
         assert_outside_commit_section();
         let mut c = self.locks.read(&self.chunks, LockClass::Authority);
         let mut batch = RetainedBatch {
@@ -358,7 +362,7 @@ impl Authority for AppendOnlyColumnar {
             }
         }
         c.work(work); // rows (ADR 0019)
-        batch
+        Ok(batch)
     }
 
     fn component(&self) -> Option<TableComponent> {
@@ -474,17 +478,26 @@ mod tests {
                 .map(|(id, _)| id.sequence)
                 .collect::<Vec<_>>()
         };
-        assert_eq!(ids(a.scan(Timestamp::new(3))), vec![1]);
-        assert_eq!(ids(a.scan(Timestamp::new(4))), vec![0, 1, 2]);
+        assert_eq!(ids(a.scan(Timestamp::new(3)).unwrap()), vec![1]);
+        assert_eq!(ids(a.scan(Timestamp::new(4)).unwrap()), vec![0, 1, 2]);
         let range = KeyRange {
             lower: std::ops::Bound::Included(Value::Int64(2)),
             upper: std::ops::Bound::Unbounded,
         };
-        assert_eq!(ids(a.scan_key_range(Timestamp::new(4), &range)), vec![0, 2]);
-        assert_eq!(a.get_by_key(Timestamp::new(3), &Value::Int64(2)), None);
-        assert_eq!(a.key_owner(Timestamp::new(3), &Value::Int64(2)), None);
         assert_eq!(
-            a.key_owner(Timestamp::new(4), &Value::Int64(2)),
+            ids(a.scan_key_range(Timestamp::new(4), &range).unwrap()),
+            vec![0, 2]
+        );
+        assert_eq!(
+            a.get_by_key(Timestamp::new(3), &Value::Int64(2)).unwrap(),
+            None
+        );
+        assert_eq!(
+            a.key_owner(Timestamp::new(3), &Value::Int64(2)).unwrap(),
+            None
+        );
+        assert_eq!(
+            a.key_owner(Timestamp::new(4), &Value::Int64(2)).unwrap(),
             Some(RowId::new(PartitionId::ZERO, 0))
         );
         // One key per hold: the same rows (Phase 10, chunked key ranges).
@@ -497,15 +510,24 @@ mod tests {
             Timestamp::new(4),
             &[Applied::insert(&early), Applied::insert(&third)],
         );
-        assert_eq!(ids(b.scan_key_range(Timestamp::new(4), &range)), vec![0, 2]);
         assert_eq!(
-            b.scan_chunk(Timestamp::new(4), None, 2).resume_after,
+            ids(b.scan_key_range(Timestamp::new(4), &range).unwrap()),
+            vec![0, 2]
+        );
+        assert_eq!(
+            b.scan_chunk(Timestamp::new(4), None, 2)
+                .unwrap()
+                .resume_after,
             Some(RowId::new(PartitionId::ZERO, 1))
         );
-        let (_, row) = a.get_by_key(Timestamp::new(4), &Value::Int64(2)).unwrap();
+        let (_, row) = a
+            .get_by_key(Timestamp::new(4), &Value::Int64(2))
+            .unwrap()
+            .unwrap();
         assert_eq!(row.values()[1], Value::Null);
         assert_eq!(
-            a.get(Timestamp::new(2), RowId::new(PartitionId::ZERO, 1)),
+            a.get(Timestamp::new(2), RowId::new(PartitionId::ZERO, 1))
+                .unwrap(),
             match &late.op {
                 MutationOp::Put(r) => Some(r.clone()),
                 MutationOp::Delete => None,
