@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use nexdb_core::{ColumnDef, ColumnId, DataType, Row, TableDefInput, TableId, Value};
 use nexdb_log::SimVfs;
-use nexdb_txn::{Engine, EngineConfig, Executor, Lifecycle, Step, SyncLifecycle, TaskHandle};
+use nexdb_txn::{Engine, EngineConfig, Executor, Lifecycle, Step, TaskHandle};
 
 type Task = Box<dyn FnMut() -> Step + Send>;
 
@@ -80,9 +80,9 @@ fn run_until_idle(x: &Manual, i: usize, limit: usize) {
     panic!("task {i} still busy after {limit} steps");
 }
 
-/// A projection compaction requested and never finished (its task is not stepped) does not
-/// stop the index's task from catching up and covering `visible_ts`; DDL spawns a task for
-/// the new representation; dropping the engine stops every task.
+/// A projection whose task is not stepped stays synchronous, and does not stop the index's
+/// task from catching up and covering `visible_ts`; DDL spawns a task for the new
+/// representation; dropping the engine stops every task.
 #[test]
 fn each_representation_has_its_own_task() {
     let x = Arc::new(Manual::default());
@@ -108,29 +108,34 @@ fn each_representation_has_its_own_task() {
     let (projection_task, index_task) = (0, 1);
     run_until_idle(&x, projection_task, 10);
     run_until_idle(&x, index_task, 10);
-    assert_eq!(e.projection_lifecycle(p), Some(Lifecycle::Ready));
-    assert_eq!(e.index_lifecycle(i), Some(SyncLifecycle::Attached));
+    assert_eq!(e.projection_lifecycle(p), Some(Lifecycle::Attached));
+    assert_eq!(e.index_lifecycle(i), Some(Lifecycle::Attached));
 
-    // The projection's task begins a compaction (a pending segment holding a compaction pin)
-    // and is never stepped again.
-    e.compact(p);
-    assert_eq!(x.step(projection_task), Step::Progress);
-    assert_eq!(e.pin_ages().compaction.count, 1, "a compaction is pending");
+    // The projection's task is never stepped again: the projection stays synchronous
+    // (Phase 11), and the index's task catches up alone.
     for n in 0..10 {
         insert(&e, 100 + n * 10..110 + n * 10);
     }
     let visible = e.visible_ts();
     assert!(
+        e.projection_coverage(p).unwrap().contains(visible),
+        "synchronous without its task"
+    );
+    run_until_idle(&x, index_task, 100);
+    assert!(
         e.index_coverage(i).unwrap().contains(visible),
         "the index is synchronous (Phase 11)"
     );
-    assert!(
-        !e.projection_coverage(p).unwrap().contains(visible),
-        "the projection did not move"
-    );
     // `maintain()` (a caller) and the tasks share the per-representation mutexes.
+    e.compact(p);
     assert_eq!(e.maintain(), Step::Progress);
     while e.maintain() == Step::Progress {}
+    assert_eq!(
+        e.projection_stats()
+            .compactions
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
     assert!(e.projection_coverage(p).unwrap().contains(visible));
 
     // New DDL gets its own task.
@@ -173,6 +178,6 @@ fn reopen_spawns_a_task_per_existing_representation() {
     }
     assert_eq!(
         e.index_lifecycle(nexdb_core::IndexId::new(1)),
-        Some(SyncLifecycle::Attached)
+        Some(Lifecycle::Attached)
     );
 }

@@ -333,7 +333,10 @@ impl<'e> Txn<'e> {
     }
 
     /// Projection scan through the column path (ADR 0007); `NotCovered` if the projection cannot
-    /// answer this snapshot. Rows in `RowId` order, with the write-set overlay.
+    /// answer this snapshot. Rows in `RowId` order, with the write-set overlay. While the
+    /// projection is attached, every snapshot at or above its lower bound is covered; while it
+    /// is rebuilt after a failure, this forced path waits up to `EngineConfig::reattach_wait`
+    /// for the re-attach (Phase 11 spec, ADR 0016 amendment 8).
     ///
     /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
     pub fn scan_projection(&self, p: ProjectionId, filter: Option<&ValueRange>) -> Result<Batch> {
@@ -351,7 +354,23 @@ impl<'e> Txn<'e> {
         filter: Option<&ValueRange>,
     ) -> Result<Batch> {
         self.guarded(None, || {
-            self.scan_projection_columns_unguarded(p, columns, filter)
+            self.scan_projection_columns_unguarded(p, columns, filter, true)
+        })
+    }
+
+    /// [`Txn::scan_projection_columns`] without the re-attach wait: `NotCovered` at once while
+    /// the projection does not cover the snapshot (the automatic planner, which then falls back
+    /// to the row store; Phase 11 spec, "Queries during a rebuild").
+    ///
+    /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
+    pub fn try_scan_projection_columns(
+        &self,
+        p: ProjectionId,
+        columns: &[ColumnId],
+        filter: Option<&ValueRange>,
+    ) -> Result<Batch> {
+        self.guarded(None, || {
+            self.scan_projection_columns_unguarded(p, columns, filter, false)
         })
     }
 

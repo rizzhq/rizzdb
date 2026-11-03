@@ -22,8 +22,8 @@ pub struct Subscription {
 }
 
 impl Subscription {
-    /// A subscription without lock statistics (tests).
-    #[cfg(test)]
+    /// A subscription without lock statistics (loom models).
+    #[cfg(all(test, loom))]
     pub(crate) fn new(capacity: usize) -> Self {
         Self::with_locks(capacity, std::sync::Arc::default())
     }

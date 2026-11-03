@@ -272,8 +272,23 @@ fn historical_reads_match_model() {
     }
 }
 
+// About 25 % of the counts observed on 2026-11-03 (Phase 11 item 6).
+const REWRITES: usize = 13;
+const COMPACTIONS: usize = 18_000;
+const RUN_MERGES: usize = 375;
+
+/// The projection histories' engine: small batches, so the delta log seals, merges runs and
+/// rewrites (Phase 11).
+fn projection_config() -> EngineConfig {
+    EngineConfig {
+        block_rows: 4,
+        work_batch: 4,
+        ..config()
+    }
+}
+
 /// Phase 4, exit criterion 1: projection scans (column path) equal the model across maintenance,
-/// compactions, GC and disconnects.
+/// compactions, rewrites, run merges and GC.
 #[test]
 fn projection_scans_match_model_on_10k_histories() {
     use std::sync::atomic::Ordering::Relaxed;
@@ -287,12 +302,7 @@ fn projection_scans_match_model_on_10k_histories() {
     seed::for_each_seed(10_000, |s| {
         let ops = generate(s, &cfg);
         let expected = execute(&mut Model::new(), &ops);
-        let config = EngineConfig {
-            stream_capacity: 3,
-            block_rows: 4,
-            ..config()
-        };
-        let engine = Engine::create(Arc::new(SimVfs::new(s)), config).unwrap();
+        let engine = Engine::create(Arc::new(SimVfs::new(s)), projection_config()).unwrap();
         let mut target = common::EngineTarget::new(&engine);
         let actual = execute(&mut target, &ops);
         for (i, (a, b)) in actual.iter().zip(&expected).enumerate() {
@@ -301,10 +311,11 @@ fn projection_scans_match_model_on_10k_histories() {
         column += target.column_scans;
         fallback += target.fallback_scans;
         let st = engine.projection_stats();
+        let sync = engine.sync_stats();
         for (slot, v) in totals.iter_mut().zip([
-            st.resets.load(Relaxed),
+            st.rewrites.load(Relaxed),
             st.compactions.load(Relaxed),
-            st.discarded_compactions.load(Relaxed),
+            usize::try_from(sync.run_merges.load(Relaxed)).unwrap(),
             st.merged_scans.load(Relaxed),
             st.post_compaction_scans.load(Relaxed),
             st.pruned_scans.load(Relaxed),
@@ -315,9 +326,9 @@ fn projection_scans_match_model_on_10k_histories() {
         }
     });
     let [
-        resets,
+        rewrites,
         compactions,
-        discarded,
+        run_merges,
         merged,
         post_compaction,
         pruned,
@@ -325,22 +336,23 @@ fn projection_scans_match_model_on_10k_histories() {
         builds,
     ] = totals;
     eprintln!(
-        "column {column}, fallback {fallback}, resets {resets}, compactions {compactions}, discarded {discarded}, merged {merged}, post-compaction {post_compaction}, pruned {pruned}, hidden {hidden}, builds {builds}"
+        "column {column}, fallback {fallback}, rewrites {rewrites}, compactions {compactions}, run merges {run_merges}, merged {merged}, post-compaction {post_compaction}, pruned {pruned}, hidden {hidden}, builds {builds}"
     );
     if seed::env_seed().is_some() {
         return;
     }
-    // About 25 % of the counts observed on 2026-11-01 (spec Implementation notes); the column
-    // share observed was 93.6 % against the 90 % target.
+    // About 25 % of the counts observed (Phase 4 notes; Phase 11 item 6 for rewrites,
+    // compactions and run merges); the column share observed was 99.8 % (93.6 % before
+    // Phase 11) against the 90 % target.
     assert!(
         column * 100 >= (column + fallback) * 85,
         "column-path share {column}/{}",
         column + fallback
     );
     for (name, actual, minimum) in [
-        ("disconnect resets", resets, 450),
-        ("finished compactions", compactions, 17_000),
-        ("compactions discarded by a reset", discarded, 25),
+        ("rewrites", rewrites, REWRITES),
+        ("finished compactions", compactions, COMPACTIONS),
+        ("run merges", run_merges, RUN_MERGES),
         ("merged scans", merged, 7_000),
         ("post-compaction scans", post_compaction, 8_000),
         ("scans with pruned blocks", pruned, 3_700),
@@ -350,6 +362,56 @@ fn projection_scans_match_model_on_10k_histories() {
             actual >= minimum,
             "coverage: {name} = {actual}, expected at least {minimum}"
         );
+    }
+}
+
+/// Phase 11, exit criterion 1 (projections): every step of the model histories runs a forced
+/// column query at a snapshot taken right after it, without waiting: once the projection is
+/// attached, it is never `NotCovered` and equals the row store.
+#[test]
+fn fresh_snapshots_are_covered_projection() {
+    use nexdb_model::history::execute_steps;
+    use nexdb_txn::Lifecycle;
+    let cfg = HistoryConfig {
+        gc_ratio: 0.05,
+        projection_ratio: 0.3,
+        ..HistoryConfig::default()
+    };
+    let mut checked = 0usize;
+    seed::for_each_seed(1_000, |s| {
+        let ops = generate(s, &cfg);
+        let engine = Engine::create(Arc::new(SimVfs::new(s)), projection_config()).unwrap();
+        let p = common::ITEMS_PROJECTION;
+        let filter = nexdb_core::ValueRange {
+            column: nexdb_core::ColumnId::new(2),
+            lower: std::ops::Bound::Included(nexdb_core::Value::float(3.0)),
+            upper: std::ops::Bound::Unbounded,
+        };
+        execute_steps(
+            &mut common::EngineTarget::new(&engine),
+            &ops,
+            |target, i| {
+                let e = target.engine;
+                if e.projection_lifecycle(p) != Some(Lifecycle::Attached) {
+                    return;
+                }
+                let view = e.begin_read_only();
+                let column = view
+                    .scan_projection(p, None)
+                    .unwrap_or_else(|err| panic!("op {i}: {err:?}"));
+                assert_eq!(column, view.scan_projected(p, None).unwrap(), "op {i}");
+                checked += 1;
+                assert_eq!(
+                    view.scan_projection(p, Some(&filter)).unwrap(),
+                    view.scan_projected(p, Some(&filter)).unwrap(),
+                    "op {i}"
+                );
+            },
+        );
+    });
+    eprintln!("fresh snapshots checked {checked}");
+    if seed::env_seed().is_none() {
+        assert!(checked >= 100_000, "fresh snapshots checked: {checked}");
     }
 }
 
@@ -368,11 +430,7 @@ fn projections_rebuild_after_crash() {
         let mut model = Model::new();
         execute(&mut model, &ops);
         let vfs = SimVfs::new(rng.random());
-        let config = EngineConfig {
-            stream_capacity: 3,
-            block_rows: 4,
-            ..config()
-        };
+        let config = projection_config();
         let engine = Engine::create(Arc::new(vfs.clone()), config.clone()).unwrap();
         vfs.halt_after(rng.random_range(20..200));
         execute(&mut common::EngineTarget::new(&engine), &ops);

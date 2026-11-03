@@ -23,8 +23,3 @@ pub use view::DeltaRoot;
 pub mod oracle {
     pub use crate::delta::{DeltaStore, DeltaVersion, PruneProgress};
 }
-
-// Until projections switch to the delta log (Phase 11, item 6), `nexdb-txn` still uses the P0
-// delta store from the crate root.
-#[doc(hidden)]
-pub use delta::{DeltaStore, PruneProgress};

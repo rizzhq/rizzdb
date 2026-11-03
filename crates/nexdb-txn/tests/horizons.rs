@@ -340,51 +340,8 @@ fn protected_holder_blocks_revocation_above_it() {
     assert_eq!(e.retention().revocations, 1);
 }
 
-/// A pending compaction (requested, begun, never finished) holds a compaction pin; GC
-/// cancels it after the read-only guarantee, or at once when it holds the horizon over
-/// budget, and a later request succeeds (review finding 3).
-#[test]
-fn pending_compactions_are_cancelled() {
-    for over_budget in [false, true] {
-        let config = if over_budget {
-            budget(0)
-        } else {
-            EngineConfig::default()
-        };
-        let (e, t, clock, ids) = sim_engine(4, config);
-        let (p, _) = e.create_projection("p", t, vec![ColumnId::ZERO]).unwrap();
-        e.maintain(); // built
-        e.compact(p);
-        e.maintain(); // begun: pending with a compaction pin at visible_ts
-        let pinned = e.visible_ts();
-        assert_eq!(e.pin_ages().compaction.count, 1);
-        for (i, id) in ids.iter().enumerate() {
-            update(&e, t, *id, i64::try_from(i).unwrap(), 1);
-        }
-        if !over_budget {
-            e.gc();
-            assert_eq!(e.horizons().version, pinned, "held by the compaction pin");
-            clock.advance(24 * HOUR + NS);
-        }
-        e.gc();
-        let stats = e.retention();
-        assert_eq!(stats.cancelled_compactions, 1, "over budget: {over_budget}");
-        assert_eq!(stats.horizons.version, e.visible_ts());
-        assert_eq!(stats.ages.compaction.count, 0);
-        assert_eq!(stats.revocations, 0);
-        assert_eq!(e.version_count(t), 4, "reclaimed");
-        e.compact(p);
-        e.maintain();
-        e.maintain();
-        assert_eq!(
-            e.projection_stats()
-                .compactions
-                .load(std::sync::atomic::Ordering::Relaxed),
-            1,
-            "a later compaction request succeeds"
-        );
-    }
-}
+// The asynchronous cancellation of compaction builds (Phase 11, ADR 0016 amendment 9) is
+// tested in `src/projection_tests.rs` (it needs a hook at a chunk boundary of the build).
 
 /// Review finding 1: GC of a single hot row with many versions holds the authority lock for
 /// at most `work_batch` versions, even when an old pin released while a younger one stays

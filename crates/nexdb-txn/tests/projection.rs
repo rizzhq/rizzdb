@@ -176,63 +176,55 @@ fn build_and_scan_with_overlay() {
     );
 }
 
+/// Phase 11, exit criterion 1: once attached, every fresh snapshot is covered without any
+/// maintenance step, and older pinned snapshots stay exact.
 #[test]
-fn lagging_projection_is_not_covered_never_stale() {
+fn fresh_snapshots_are_covered_without_maintenance() {
     let e = engine(1_000);
     insert(&e, &[(1, Some(1.0)), (2, Some(2.0))]);
     assert!(e.wait_for_coverage(P, e.visible_ts(), WAIT));
-    let built = e.visible_ts();
-    let mut pins = vec![e.read_at(built).unwrap()];
+    assert_eq!(e.projection_lifecycle(P), Some(Lifecycle::Attached));
+    let mut pins = vec![e.read_at(e.visible_ts()).unwrap()];
     for k in 0..20 {
         let ts = match k % 3 {
             0 => insert(&e, &[(10 + k, Some(k as f64))]),
             1 => update(&e, 1, Some(k as f64)),
             _ => delete(&e, 10 + k - 2),
         };
+        assert_eq!(e.projection_coverage(P).unwrap().upper, ts);
+        let fresh = e.begin_read_only();
+        assert_eq!(fresh.snapshot().read_ts, ts);
+        assert_eq!(
+            fresh.scan_projection(P, None).unwrap(),
+            fresh.scan_projected(P, None).unwrap()
+        );
         pins.push(e.read_at(ts).unwrap());
     }
-    // Nothing pumped: every snapshot above complete_through is NotCovered, never stale.
-    let coverage = e.projection_coverage(P).unwrap();
-    assert_eq!(coverage.upper, built);
-    for view in &pins[1..] {
-        assert!(matches!(
-            view.scan_projection(P, None),
-            Err(Error::NotCovered { .. })
-        ));
-    }
-    assert_same(&e, built, None);
-    // Pump partially, then fully.
-    e.maintain();
-    for view in &pins {
-        match view.scan_projection(P, None) {
-            Ok(batch) => assert_eq!(batch, view.scan_projected(P, None).unwrap()),
-            Err(Error::NotCovered { .. }) => {
-                assert!(view.snapshot().read_ts > e.projection_coverage(P).unwrap().upper)
-            }
-            Err(other) => panic!("{other:?}"),
-        }
-    }
-    assert!(e.wait_for_coverage(P, e.visible_ts(), WAIT));
     for view in &pins {
         assert_eq!(
             view.scan_projection(P, None).unwrap(),
             view.scan_projected(P, None).unwrap()
         );
     }
-    assert_eq!(e.projection_lifecycle(P), Some(Lifecycle::Ready));
 }
 
+/// A rebuild request empties the root; the task rebuilds the projection at a new `T0`, below
+/// which snapshots are permanently not covered (the fallback still answers).
 #[test]
-fn disconnect_resets_and_rebuilds() {
-    let e = engine(3);
+fn a_rebuild_request_rebuilds() {
+    let e = engine(1_000);
     insert(&e, &[(1, Some(1.0))]);
     assert!(e.wait_for_coverage(P, e.visible_ts(), WAIT));
     let old = e.read_at(e.visible_ts()).unwrap();
+    e.rebuild_projection(P);
+    assert_eq!(e.projection_lifecycle(P), Some(Lifecycle::Registered));
+    assert!(matches!(
+        old.scan_projection(P, None),
+        Err(Error::NotCovered { coverage: None, .. })
+    ));
     for k in 2..8 {
         insert(&e, &[(k, Some(k as f64))]);
     }
-    e.maintain(); // finds the disconnect, resets
-    assert_eq!(e.projection_stats().resets.load(Ordering::Relaxed), 1);
     assert!(e.wait_for_coverage(P, e.visible_ts(), WAIT));
     assert!(
         !e.wait_for_coverage(P, old.snapshot().read_ts, WAIT),
@@ -250,106 +242,114 @@ fn disconnect_resets_and_rebuilds() {
     assert_same(&e, e.visible_ts(), None);
 }
 
+/// A compaction swaps at `T' = max(version horizon, T0)`: a live pin is never uncovered; once
+/// the pin is gone, the next compaction raises the lower bound to the new horizon.
 #[test]
-fn two_step_compaction() {
+fn compaction_never_uncovers_a_live_snapshot() {
     let e = engine(1_000);
     insert(&e, &[(1, Some(1.0)), (2, Some(2.0)), (3, Some(3.0))]);
     assert!(e.wait_for_coverage(P, e.visible_ts(), WAIT));
+    let t0 = e.projection_coverage(P).unwrap().lower;
     let before = e.read_at(e.visible_ts()).unwrap();
     update(&e, 1, Some(10.0));
     delete(&e, 2);
-    e.maintain();
     e.compact(P);
-    e.maintain(); // Begin: builds at T0' = visible_ts
-    let t0 = e.visible_ts();
-    insert(&e, &[(4, Some(4.0))]);
-    update(&e, 3, None);
-    let between = e.read_at(e.visible_ts()).unwrap();
-    assert!(e.wait_for_coverage(P, between.snapshot().read_ts, WAIT));
-    assert_eq!(
-        between.scan_projection(P, None).unwrap(),
-        between.scan_projected(P, None).unwrap(),
-        "between Begin and Finish"
-    );
-    e.maintain(); // Finish (if Begin happened in the earlier step) or later
     e.maintain();
     assert_eq!(e.projection_stats().compactions.load(Ordering::Relaxed), 1);
     let coverage = e.projection_coverage(P).unwrap();
-    assert_eq!(coverage.lower, t0, "coverage starts at T0'");
-    assert!(
-        matches!(
-            before.scan_projection(P, None),
-            Err(Error::NotCovered { .. })
-        ),
-        "below T0'"
-    );
     assert_eq!(
-        before.scan_projected(P, None).unwrap().len(),
-        3,
-        "fallback is still correct"
+        coverage.lower,
+        before.snapshot().read_ts.max(t0),
+        "T' is the horizon held by the pin"
     );
-    assert!(e.wait_for_coverage(P, e.visible_ts(), WAIT));
+    assert_eq!(coverage.upper, e.visible_ts());
+    assert_same(&e, before.snapshot().read_ts, None);
+    let between = e.read_at(e.visible_ts()).unwrap();
+    insert(&e, &[(4, Some(4.0))]);
+    update(&e, 3, None);
+    drop(before);
+    e.compact(P);
+    e.maintain();
+    assert_eq!(e.projection_stats().compactions.load(Ordering::Relaxed), 2);
+    let coverage = e.projection_coverage(P).unwrap();
+    assert_eq!(
+        coverage.lower,
+        between.snapshot().read_ts,
+        "held by the second pin"
+    );
     assert_same(&e, between.snapshot().read_ts, None);
+    drop(between);
+    e.compact(P);
+    e.maintain();
+    assert_eq!(e.projection_coverage(P).unwrap().lower, e.visible_ts());
+    assert!(
+        e.projection_stats()
+            .post_compaction_scans
+            .load(Ordering::Relaxed)
+            == 0
+    );
+    insert(&e, &[(5, None)]);
+    assert_same(&e, e.visible_ts(), None);
     assert_same(
         &e,
         e.visible_ts(),
         Some(&range(Bound::Included(2.0), Bound::Unbounded)),
     );
-}
-
-#[test]
-fn reset_between_begin_and_finish_discards_and_retries() {
-    let e = engine(2);
-    insert(&e, &[(1, Some(1.0))]);
-    assert!(e.wait_for_coverage(P, e.visible_ts(), WAIT));
-    e.compact(P);
-    e.maintain(); // Begin
-    for k in 2..6 {
-        insert(&e, &[(k, None)]); // overflows the stream
-    }
-    e.maintain(); // reset: pending discarded
-    assert_eq!(
+    assert!(
         e.projection_stats()
-            .discarded_compactions
-            .load(Ordering::Relaxed),
-        1
+            .post_compaction_scans
+            .load(Ordering::Relaxed)
+            > 0
     );
-    for _ in 0..4 {
-        e.maintain(); // rebuild, then the retained request: Begin, Finish
-    }
-    assert_eq!(
-        e.projection_stats().compactions.load(Ordering::Relaxed),
-        1,
-        "the request survived the reset"
-    );
-    assert!(e.wait_for_coverage(P, e.visible_ts(), WAIT));
-    assert_same(&e, e.visible_ts(), None);
 }
 
+/// GC rewrites the delta once at least `max(N, len / 2)` entries are reclaimable at the
+/// horizon: the lower bound rises to the horizon, never above a live pin.
 #[test]
-fn gc_prunes_delta_and_raises_coverage() {
-    let e = engine(1_000);
+fn gc_rewrites_the_delta_and_raises_coverage() {
+    let config = EngineConfig {
+        block_rows: 2,
+        work_batch: 2,
+        ..EngineConfig::default()
+    };
+    let e = Engine::create(Arc::new(SimVfs::new(1)), config).unwrap();
+    e.create_table(table()).unwrap();
+    e.create_projection("p", T, vec![ColumnId::ZERO, ColumnId::new(2)])
+        .unwrap();
     insert(&e, &[(1, Some(1.0)), (2, Some(2.0))]);
     assert!(e.wait_for_coverage(P, e.visible_ts(), WAIT));
+    let t0 = e.projection_coverage(P).unwrap().lower;
     let pin = e.read_at(e.visible_ts()).unwrap();
     for v in 0..5 {
         update(&e, 1, Some(f64::from(v)));
     }
     delete(&e, 2);
-    assert!(e.wait_for_coverage(P, e.visible_ts(), WAIT));
+    assert_eq!(e.projection_delta_len(P), Some(6));
     e.gc();
+    assert_eq!(
+        e.projection_stats().rewrites.load(Ordering::Relaxed),
+        0,
+        "pinned"
+    );
+    assert_eq!(e.projection_coverage(P).unwrap().lower, t0);
     assert_same(&e, pin.snapshot().read_ts, None);
-    let pinned = pin.snapshot().read_ts;
     drop(pin);
     let h = e.gc().horizon;
-    let coverage = e.projection_coverage(P).unwrap();
+    assert_eq!(e.projection_stats().rewrites.load(Ordering::Relaxed), 1);
     assert_eq!(
-        coverage.lower,
-        h.max(pinned),
-        "lower bound is max(T0, horizon)"
+        e.projection_delta_len(P),
+        Some(2),
+        "newest per row at the horizon"
     );
-    assert!(!e.wait_for_coverage(P, pinned, WAIT) || pinned >= h);
+    let coverage = e.projection_coverage(P).unwrap();
+    assert_eq!(coverage.lower, h, "lower bound is max(T0, horizon)");
     assert_same(&e, e.visible_ts(), None);
+    e.gc();
+    assert_eq!(
+        e.projection_stats().rewrites.load(Ordering::Relaxed),
+        1,
+        "nothing more to reclaim"
+    );
 }
 
 #[test]
@@ -386,7 +386,7 @@ fn commits_to_other_tables_advance_coverage() {
     let ts = tx.commit().unwrap().unwrap();
     assert!(e.wait_for_coverage(P, ts, WAIT));
     assert_eq!(e.projection_coverage(P).unwrap().upper, e.visible_ts());
-    assert_eq!(e.projection_lifecycle(P), Some(Lifecycle::Ready));
+    assert_eq!(e.projection_lifecycle(P), Some(Lifecycle::Attached));
 }
 
 #[test]
@@ -421,9 +421,10 @@ fn an_executor_survives_reopening() {
     assert!(executor.panics().is_empty());
 }
 
-/// Phase 4, exit criterion 2 as a property: with one record per pump step, at every pinned
-/// snapshot the column path either answers exactly the row path or reports `NotCovered`, never
-/// a stale result.
+/// Phase 4, exit criterion 2 as a property, with random maintenance, compactions and GC: at
+/// every pinned snapshot the column path either answers exactly the row path or reports
+/// `NotCovered`, never a stale result; once attached, a snapshot at or above the lower bound
+/// is always answered (Phase 11).
 #[test]
 fn partial_pumps_are_never_stale() {
     use rand::{Rng, SeedableRng};
@@ -431,9 +432,8 @@ fn partial_pumps_are_never_stale() {
     for seed in 0..100 {
         let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed);
         let config = EngineConfig {
-            stream_capacity: 6,
             block_rows: 2,
-            pump_batch: 1,
+            work_batch: 2,
             ..EngineConfig::default()
         };
         let e = Engine::create(Arc::new(SimVfs::new(seed)), config).unwrap();
@@ -478,7 +478,12 @@ fn partial_pumps_are_never_stale() {
                             assert_eq!(batch, view.scan_projected(P, f).unwrap());
                             answered += 1;
                         }
-                        Err(Error::NotCovered { .. }) => not_covered += 1,
+                        Err(Error::NotCovered { .. }) => {
+                            if let Some(c) = e.projection_coverage(P) {
+                                assert!(view.snapshot().read_ts < c.lower, "attached");
+                            }
+                            not_covered += 1;
+                        }
                         Err(e) => panic!("{e:?}"),
                     }
                 }
@@ -487,7 +492,7 @@ fn partial_pumps_are_never_stale() {
     }
     eprintln!("answered {answered}, not covered {not_covered}");
     assert!(
-        answered > 1_000 && not_covered > 1_000,
+        answered > 1_000 && not_covered > 100,
         "{answered} / {not_covered}"
     );
 }

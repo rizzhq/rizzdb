@@ -445,6 +445,7 @@ impl<G> Timed<'_, G> {
     /// Reports `n` units of exempt work done under this hold (Phase 10 spec, "Exempt work":
     /// whole-structure projection and index operations, removed in Phase 11); recorded as
     /// [`LockStatsSnapshot::max_exempt_work`], not as work. Nothing inside the commit section.
+    #[cfg_attr(any(not(test), loom), allow(dead_code))] // no exempt work since Phase 11; removed by item 8
     pub fn exempt_work(&mut self, n: usize) {
         if self.stats.is_none() || !reports_work() {
             return;

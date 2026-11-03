@@ -14,10 +14,6 @@
 //!
 //! An [`Root::Empty`] root is never covered, whatever `applied` and `lifecycle` say.
 
-// Items 6 and 7 switch projections and indexes to these types; until then only the
-// framework's tests construct them.
-#![allow(dead_code)]
-
 use nexdb_core::{SnapshotInterval, Timestamp};
 
 use crate::clock::{Clock, MonoTime};
@@ -136,7 +132,7 @@ impl<T> std::ops::Deref for LiveRoot<T> {
 
 impl<T> LiveRoot<T> {
     /// The published root itself (tests: `Weak` reclamation checks).
-    #[cfg(test)]
+    #[cfg(all(test, not(loom)))]
     pub fn arc(&self) -> &Arc<Root<T>> {
         &self.0
     }
@@ -276,6 +272,29 @@ impl<T: HasLower> RepShared<T> {
         } else {
             Err(Some(coverage))
         }
+    }
+
+    /// The current coverage `[lower, applied]` (same load order as [`RepShared::covered`]);
+    /// `None` unless the root is `Live` and the representation `Attached`. May be empty.
+    pub fn coverage(&self, locks: &LockStats) -> Option<SnapshotInterval> {
+        let applied = self.applied();
+        let root = self.root.load(locks);
+        let lifecycle = self.lifecycle();
+        match &*root {
+            Root::Live(live) if lifecycle == Lifecycle::Attached => Some(SnapshotInterval {
+                lower: live.lower(),
+                upper: applied,
+            }),
+            _ => None,
+        }
+    }
+
+    /// The published root if it is `Live` and the representation `Attached`, whatever the
+    /// snapshot (maintenance: run merges, generation builds, triggers).
+    pub fn attached_root(&self, locks: &LockStats) -> Option<LiveRoot<T>> {
+        let root = self.root.load(locks);
+        (matches!(&*root, Root::Live(_)) && self.lifecycle() == Lifecycle::Attached)
+            .then(|| LiveRoot(root))
     }
 
     /// [`RepShared::covered`] for a forced query: if the representation is being rebuilt after

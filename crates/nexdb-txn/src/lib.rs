@@ -35,13 +35,15 @@ pub use clock::{Clock, MonoTime, SimClock, SystemClock};
 pub use executor::{Executor, Step, TaskHandle, ThreadExecutor};
 pub use index::IndexStats;
 pub use locks::{LockClass, LockStatsSnapshot};
-pub use projection::{Lifecycle, ProjectionStats};
+pub use projection::ProjectionStats;
 pub use registry::{
     Horizons, MaintenancePurpose, PinAge, PinAges, PinKind, Revocation, SnapshotPin,
     SnapshotRegistry,
 };
 pub use repr::{RepId, Representation};
-/// The lifecycle of a synchronous representation (Phase 11; indexes since item 7).
+pub use root::Lifecycle;
+/// The lifecycle of a synchronous representation: the same type as [`Lifecycle`] (kept for
+/// callers of Phase 11 item 7).
 pub use root::Lifecycle as SyncLifecycle;
 pub use store::{GcStats, PruneStep};
 pub use stream::Subscription;
@@ -149,7 +151,9 @@ pub struct EngineConfig {
     pub stream_capacity: usize,
     /// Rows per column segment block (Phase 4).
     pub block_rows: usize,
-    /// Records a maintenance step applies per projection.
+    /// Records a maintenance step applies per representation. Unused since Phase 11 (every
+    /// representation is synchronous; handover catch-ups take `work_batch` records); kept for
+    /// configuration compatibility.
     pub pump_batch: usize,
     /// Runs the maintenance task in the background; `None` means callers run `maintain()`.
     pub executor: Option<std::sync::Arc<dyn Executor>>,
@@ -209,6 +213,12 @@ pub struct EngineConfig {
     /// which disconnects the index (or a failed build).
     #[doc(hidden)]
     pub max_index_codes: u32,
+    /// The tiered merge policy of projection delta runs (Phase 11 spec, "Delta log").
+    pub run_merge_policy: nexdb_column::RunMergePolicy,
+    /// A projection is compacted without a request once its delta holds more than
+    /// `max(compaction_threshold, segment rows / 8)` entries, at least half of them at or
+    /// below the version horizon (default 16 × 1 024; `usize::MAX` disables it).
+    pub compaction_threshold: usize,
 }
 
 impl Default for EngineConfig {
@@ -233,6 +243,8 @@ impl Default for EngineConfig {
             max_rebuilds: 5,
             maintenance_priority_wait: std::time::Duration::from_millis(2),
             max_index_codes: u32::MAX - 1,
+            run_merge_policy: nexdb_column::RunMergePolicy::default(),
+            compaction_threshold: 16 * locks::WORK_BOUND,
         }
     }
 }
@@ -259,6 +271,8 @@ impl std::fmt::Debug for EngineConfig {
             .field("max_rebuilds", &self.max_rebuilds)
             .field("maintenance_priority_wait", &self.maintenance_priority_wait)
             .field("max_index_codes", &self.max_index_codes)
+            .field("run_merge_policy", &self.run_merge_policy)
+            .field("compaction_threshold", &self.compaction_threshold)
             .finish()
     }
 }
@@ -408,7 +422,7 @@ pub struct EngineInner {
     /// Run-wide index counters (shared with the index writers).
     pub(crate) index_stats: std::sync::Arc<IndexStats>,
     /// Run-wide counters of the synchronous framework (Phase 11).
-    pub(crate) sync_stats: SyncStats,
+    pub(crate) sync_stats: std::sync::Arc<SyncStats>,
     /// Maintenance installs waiting for the commit mutex (maintenance priority, ADR 0016
     /// amendment 10); committers wait on `priority_gate` while it is nonzero.
     pub(crate) maintenance_waiting: std::sync::atomic::AtomicUsize,
@@ -524,10 +538,7 @@ impl EngineInner {
             let table = &meta.tables[&def.table].def;
             projections.insert(
                 def.id,
-                Arc::new(RwLock::new(projection::ProjectionState::new(
-                    def.clone(),
-                    table,
-                ))),
+                std::sync::Arc::new(projection::ProjectionShared::new(def.clone(), table)),
             );
         }
         let indexes = meta
@@ -555,7 +566,7 @@ impl EngineInner {
             projection_stats: ProjectionStats::default(),
             indexes: RwLock::new(indexes),
             index_stats: std::sync::Arc::default(),
-            sync_stats: SyncStats::default(),
+            sync_stats: std::sync::Arc::default(),
             maintenance_waiting: std::sync::atomic::AtomicUsize::new(0),
             priority_gate: (std::sync::Mutex::new(()), std::sync::Condvar::new()),
             background,
@@ -682,12 +693,6 @@ impl EngineInner {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.priority_gate.1.notify_all();
-    }
-
-    /// Records a maintenance step pumps per representation: `pump_batch`, at most
-    /// `work_batch` (ADR 0019: a record is one item).
-    pub(crate) fn pump_batch(&self) -> usize {
-        self.config.pump_batch.min(self.config.work_batch).max(1)
     }
 
     /// The batch size of bounded operations (`EngineConfig::work_batch`).
@@ -859,22 +864,35 @@ impl EngineInner {
             .map_or(0, std::collections::BTreeMap::len)
     }
 
-    /// A projection's current coverage (`None` while not built).
+    /// A projection's current coverage `[lower, applied]` (`None` while not attached).
     pub fn projection_coverage(&self, p: ProjectionId) -> Option<nexdb_core::SnapshotInterval> {
-        let state = self.projection_state(p)?;
-        self.locks.read(&state, LockClass::Projection).coverage()
+        self.projection_interval(p)?
     }
 
-    /// Number of rows with delta versions in a projection (Phase 7 measurements).
+    /// Number of entries (versions) in a projection's delta log (Phase 7 measurements; 0
+    /// while not attached).
     pub fn projection_delta_len(&self, p: ProjectionId) -> Option<usize> {
-        let state = self.projection_state(p)?;
-        Some(self.locks.read(&state, LockClass::Projection).delta.rows())
+        let shared = self.projection_state(p)?;
+        Some(
+            shared
+                .rep
+                .attached_root(&self.locks)
+                .map_or(0, |root| root.delta.version_count()),
+        )
     }
 
     /// A projection's lifecycle state.
     pub fn projection_lifecycle(&self, p: ProjectionId) -> Option<Lifecycle> {
-        let state = self.projection_state(p)?;
-        Some(self.locks.read(&state, LockClass::Projection).lifecycle)
+        Some(self.projection_state(p)?.rep.lifecycle())
+    }
+
+    /// Requests a rebuild of a projection (also clears `Failed`); its task rebuilds it through
+    /// the handover. Not DDL.
+    pub fn rebuild_projection(&self, p: ProjectionId) {
+        if let Some(shared) = self.projection_state(p) {
+            // Poisoned: nothing to rebuild for.
+            let _ = self.request_sync_rebuild(RepId::Projection(p), &shared.rep);
+        }
     }
 
     /// Run-wide projection counters.
@@ -888,7 +906,7 @@ impl EngineInner {
     }
 
     /// An index's lifecycle state (Phase 11: synchronous).
-    pub fn index_lifecycle(&self, i: IndexId) -> Option<SyncLifecycle> {
+    pub fn index_lifecycle(&self, i: IndexId) -> Option<Lifecycle> {
         Some(self.index_state(i)?.rep.lifecycle())
     }
 
@@ -908,7 +926,8 @@ impl EngineInner {
         self.request_rebuild(i);
     }
 
-    /// Requests a compaction of a projection; maintenance performs it in two steps.
+    /// Requests a compaction of a projection; its task performs it at its next step
+    /// (a generation swap at `max(version horizon, T0)`, Phase 11).
     pub fn compact(&self, p: ProjectionId) {
         self.request_compaction(p);
     }
@@ -929,10 +948,7 @@ impl EngineInner {
     ) -> bool {
         self.wait_until_covered(
             RepId::Projection(p),
-            || {
-                self.projection_state(p)
-                    .map(|state| self.locks.read(&state, LockClass::Projection).coverage())
-            },
+            || self.projection_interval(p),
             ts,
             timeout,
         )
@@ -949,7 +965,7 @@ impl EngineInner {
             || {
                 // A `Failed` index is not rebuilt until requested: not coverable.
                 self.index_state(i)
-                    .filter(|s| s.rep.lifecycle() != SyncLifecycle::Failed)
+                    .filter(|s| s.rep.lifecycle() != Lifecycle::Failed)
                     .map(|s| s.coverage(&self.locks))
             },
             ts,
@@ -987,6 +1003,13 @@ impl EngineInner {
                 continue;
             }
             match self.maintain_blocking(rep) {
+                Step::Idle if self.backing_off(rep) => {
+                    // A rebuild waits for its backoff (clock seam): idle until then.
+                    if self.clock().now() >= deadline {
+                        return false;
+                    }
+                    std::thread::yield_now();
+                }
                 Step::Idle => {
                     idle += 1;
                     assert!(
@@ -996,6 +1019,23 @@ impl EngineInner {
                 }
                 _ => idle = 0,
             }
+        }
+    }
+
+    /// Whether `rep`'s next rebuild attempt waits for its backoff deadline.
+    fn backing_off(&self, rep: RepId) -> bool {
+        let backoff = |ctl: &root::RepControl| {
+            ctl.lifecycle() == Lifecycle::Registered
+                && ctl.rebuilds() > 0
+                && self.clock().now() < ctl.retry_at()
+        };
+        match rep {
+            RepId::Projection(p) => self
+                .projection_state(p)
+                .is_some_and(|s| backoff(s.rep.control())),
+            RepId::Index(i) => self
+                .index_state(i)
+                .is_some_and(|s| backoff(s.rep.control())),
         }
     }
 
@@ -1217,7 +1257,7 @@ impl EngineInner {
             }
         }
         let id = def.id;
-        let state = projection::ProjectionState::new(
+        let state = projection::ProjectionShared::new(
             def.clone(),
             &self
                 .store_read()
@@ -1246,7 +1286,7 @@ impl EngineInner {
             },
             || {
                 // Inserted before publication, so a snapshot that sees the projection finds it.
-                write(&self.projections).insert(id, Arc::new(RwLock::new(state)));
+                write(&self.projections).insert(id, std::sync::Arc::new(state));
                 section.sync.advance(commit_ts);
                 section.publish(&published);
             },
@@ -1343,7 +1383,8 @@ impl EngineInner {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let policy = self.config.pin_policy;
-        // 1. Pending compactions older than the guarantee are cancelled with their pins.
+        // 1. Compaction builds whose pins are older than the guarantee are cancelled
+        // (asynchronously: they drop their pins at their next chunk boundary).
         let now = self.clock().now();
         self.cancel_compactions(|age, _| age > policy.read_only_guarantee);
         let mut horizons = self.horizons(); // excludes expired read-write pins
@@ -1361,7 +1402,13 @@ impl EngineInner {
             ) {
                 Revocation::Revoked { .. } => {}
                 Revocation::HolderProtected
-                    if self.cancel_compactions(|_, ts| ts == horizons.version) > 0 => {}
+                    if self.cancel_compactions(|_, ts| ts == horizons.version) > 0 =>
+                {
+                    // Asynchronous (Phase 11, ADR 0016 amendment 9): the build drops its pin
+                    // at its next chunk boundary and the horizon advances on the next pass;
+                    // GC does not wait for it under the GC mutex.
+                    break;
+                }
                 Revocation::HolderProtected => {
                     over_budget = true;
                     self.retention
