@@ -1470,7 +1470,8 @@ mod loom_tests {
             let gc = loom::thread::spawn(move || {
                 r2.exclude(&p, &v);
                 let h = r2.horizons(&v, MonoTime(0), Duration::MAX);
-                a.prune(h.version);
+                // Incremental GC: one change-list entry per step (Phase 10, item 4).
+                while a.prune(h.version, 1).more {}
             });
             let read = || -> Result<Vec<(RowId, Row)>> {
                 pin.check_live()?; // enter

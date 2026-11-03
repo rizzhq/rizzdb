@@ -32,7 +32,7 @@ pub use registry::{
     Horizons, MaintenancePurpose, PinAge, PinAges, PinKind, SnapshotPin, SnapshotRegistry,
 };
 pub use repr::Representation;
-pub use store::GcStats;
+pub use store::{GcStats, PruneStep};
 pub use stream::Subscription;
 pub use txn::{ReadTxn, Txn, TxnKind};
 
@@ -263,6 +263,9 @@ pub struct EngineInner {
     /// subscriptions.
     pub(crate) locks: std::sync::Arc<locks::LockStats>,
     pub(crate) registry: Arc<SnapshotRegistry>,
+    /// Serializes `gc()` (lock order: GC mutex, then one registry, authority, projection or
+    /// index lock at a time).
+    gc: std::sync::Mutex<()>,
     next_txn_id: AtomicU64,
 }
 
@@ -370,6 +373,7 @@ impl EngineInner {
             conflict_horizon: AtomicU64::new(0),
             store: RwLock::new(store),
             registry: SnapshotRegistry::with_locks(locks.clone()),
+            gc: std::sync::Mutex::new(()),
             locks,
             next_txn_id: AtomicU64::new(next_txn),
         }
@@ -946,6 +950,11 @@ impl EngineInner {
     /// Publishes the conflict horizon (commits prune the recent-change table up to it) and
     /// reclaims versions below the version horizon (ADR 0017).
     pub fn gc(&self) -> GcStats {
+        // Serialized: concurrent callers wait (Phase 10 spec, "GC, retention budget").
+        let _gc = self
+            .gc
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let horizons = self.horizons(); // excludes expired read-write pins
         self.conflict_horizon.fetch_max(
             horizons.conflict.get(),
@@ -956,10 +965,17 @@ impl EngineInner {
             horizon,
             ..GcStats::default()
         };
+        // Incremental: each step is one authority hold of at most `work_batch` change-list
+        // entries (ADR 0019).
         for authority in self.authorities() {
-            let s = authority.prune(horizon);
-            stats.versions_removed += s.versions_removed;
-            stats.rows_removed += s.rows_removed;
+            loop {
+                let step = authority.prune(horizon, self.work_batch());
+                stats.versions_removed += step.stats.versions_removed;
+                stats.rows_removed += step.stats.rows_removed;
+                if !step.more {
+                    break;
+                }
+            }
         }
         self.prune_projections(horizon);
         self.prune_indexes(horizon);
