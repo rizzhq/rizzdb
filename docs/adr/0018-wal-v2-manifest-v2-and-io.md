@@ -133,3 +133,6 @@ Manifest part accepted with these clarifications ([Phase 13a spec](../specs/phas
 11. A format 1 database always gets a format 2 manifest at its first recovery (forced
     re-persist), after which its P0 files are deleted.
 12. The storage kind of a table is recorded in `CreateTable` (`kind_version` 2) from Phase 13b on; version 1 records mean the reference authority ([Phase 13b spec](../specs/phase-13b-lsm-row-store.md)).
+13. A CRC-valid manifest with an unknown format byte, entry kind or `kind_version` is
+    unsupported: recovery fails with `Unsupported` instead of falling back past a manifest a
+    newer binary wrote (Phase 13a code review of item 1).
