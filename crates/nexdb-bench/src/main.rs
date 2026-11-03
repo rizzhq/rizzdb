@@ -137,7 +137,27 @@ fn main() {
             #[allow(clippy::cast_precision_loss)]
             let rate = arg("--commit-rate", 1_000) as f64;
             let lock_stats = arg("--lock-stats", 1) != 0;
-            experiments::latency(rows(), seconds("--seconds", 60), rate, seed, lock_stats);
+            let args: Vec<String> = std::env::args().collect();
+            let value = |name: &str| {
+                args.iter()
+                    .position(|a| a == name)
+                    .and_then(|i| args.get(i + 1))
+                    .map(String::as_str)
+            };
+            let mode = match (value("--maintenance"), arg("--representations", 1)) {
+                (_, 0) => experiments::LatencyMode::Control,
+                (Some("heavy"), _) => experiments::LatencyMode::Heavy,
+                (None | Some("standard"), _) => experiments::LatencyMode::Standard,
+                (Some(other), _) => panic!("--maintenance standard|heavy, not {other}"),
+            };
+            experiments::latency(
+                rows(),
+                seconds("--seconds", 60),
+                rate,
+                seed,
+                lock_stats,
+                mode,
+            );
         }
         Some("commit-disk") => {
             let args: Vec<String> = std::env::args().collect();
@@ -154,12 +174,16 @@ fn main() {
             );
             println!("commit-disk: {report:#?}");
         }
+        Some("new-values") => {
+            let n = i64::try_from(arg("--commits", 1_000_000)).expect("commits");
+            experiments::new_values(n);
+        }
         Some("correctness") => correctness(),
         Some("crash") => crash(),
         Some("recovery") => recovery(),
         _ => {
             eprintln!(
-                "usage: nexdb-experiment correctness|crash|recovery|v1|v2|v3|latency|commit-disk [--dir D] [--checkpoints 0|1] [--paced-seconds S] [--rate R] [--rows N] [--seconds S] [--iterations K] [--commit-rate R] [--seed X] [--lock-stats 0|1]"
+                "usage: nexdb-experiment correctness|crash|recovery|v1|v2|v3|latency|commit-disk|new-values [--dir D] [--checkpoints 0|1] [--paced-seconds S] [--rate R] [--rows N] [--seconds S] [--iterations K] [--commit-rate R] [--seed X] [--lock-stats 0|1] [--maintenance standard|heavy] [--representations 0|1]"
             );
             std::process::exit(2);
         }

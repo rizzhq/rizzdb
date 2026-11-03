@@ -47,7 +47,7 @@ pub use root::Lifecycle;
 pub use root::Lifecycle as SyncLifecycle;
 pub use store::{GcStats, PruneStep};
 pub use stream::Subscription;
-pub use synchronous::SyncStats;
+pub use synchronous::{SyncStats, WaitHistogram};
 pub use txn::{ReadTxn, Txn, TxnKind};
 
 use nexdb_core::{
@@ -312,6 +312,9 @@ pub(crate) struct CommitGuard<'a> {
     /// Always `Some` until dropped.
     timed: Option<locks::Timed<'a, std::sync::MutexGuard<'a, CommitSection>>>,
     flag: Option<locks::SectionGuard>,
+    /// `SyncStats::maintenance_holds` when a maintenance install holds the section: made even
+    /// again before the mutex is released.
+    maintenance: Option<&'a std::sync::atomic::AtomicU64>,
 }
 
 impl std::ops::Deref for CommitGuard<'_> {
@@ -330,6 +333,9 @@ impl std::ops::DerefMut for CommitGuard<'_> {
 impl Drop for CommitGuard<'_> {
     fn drop(&mut self) {
         let retired = self.timed.as_mut().map(|t| t.sync.take_retired());
+        if let Some(holds) = self.maintenance.take() {
+            holds.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
         drop(self.timed.take());
         drop(self.flag.take());
         drop(retired);
@@ -630,7 +636,20 @@ impl EngineInner {
         Some(CommitGuard {
             timed: Some(timed),
             flag: Some(flag),
+            maintenance: None,
         })
+    }
+
+    /// The commit section for a maintenance install (through
+    /// [`EngineInner::maintenance_section`]): marks it in `SyncStats::maintenance_holds` while
+    /// held, so committers' waits behind it are attributed to maintenance (latency run).
+    /// `None` if the mutex is poisoned.
+    fn install_section(&self) -> Option<CommitGuard<'_>> {
+        let mut section = self.commit_section()?;
+        let holds = &self.sync_stats.maintenance_holds;
+        holds.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        section.maintenance = Some(holds);
+        Some(section)
     }
 
     /// The commit section for a committer (a transaction's commit, DDL): while a maintenance
@@ -669,7 +688,28 @@ impl EngineInner {
                     .0;
             }
         }
-        self.commit_section()
+        if !self.locks.enabled() {
+            return self.commit_section();
+        }
+        self.timed_committer_section()
+    }
+
+    /// [`EngineInner::commit_section`] for a committer, recording its wait for the commit
+    /// mutex, and separately the waits that overlapped a maintenance install's section
+    /// (`maintenance_holds` odd before the wait, or changed during it; measurement only).
+    #[allow(clippy::disallowed_methods)] // measurement only (Phase 10 spec, "Clock seam")
+    fn timed_committer_section(&self) -> Option<CommitGuard<'_>> {
+        let holds = &self.sync_stats.maintenance_holds;
+        let before = holds.load(std::sync::atomic::Ordering::Acquire);
+        let started = std::time::Instant::now();
+        let section = self.commit_section();
+        let wait = started.elapsed();
+        let after = holds.load(std::sync::atomic::Ordering::Acquire);
+        self.sync_stats.commit_waits.record(wait);
+        if before % 2 == 1 || after != before {
+            self.sync_stats.maintenance_waits.record(wait);
+        }
+        section
     }
 
     /// The commit section for a maintenance install (handover attach, follower registration
@@ -678,7 +718,7 @@ impl EngineInner {
     pub(crate) fn maintenance_section(&self) -> Option<CommitGuard<'_>> {
         self.maintenance_waiting
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        let section = self.commit_section();
+        let section = self.install_section();
         self.maintenance_waiting
             .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
         self.notify_priority_gate();
@@ -908,6 +948,32 @@ impl EngineInner {
     /// An index's lifecycle state (Phase 11: synchronous).
     pub fn index_lifecycle(&self, i: IndexId) -> Option<Lifecycle> {
         Some(self.index_state(i)?.rep.lifecycle())
+    }
+
+    /// The number of rows in an index's dirty set D (`None` while not attached; measurement).
+    pub fn index_dirty_len(&self, i: IndexId) -> Option<u64> {
+        let root = self.index_state(i)?.rep.attached_root(&self.locks)?;
+        Some(root.dirty.len())
+    }
+
+    /// **Measurement only:** rewrites projection `p` now at the version horizon GC last pruned
+    /// the authorities at (a generation swap, Phase 11 spec), whatever the rewrite rule says;
+    /// waits for its task's maintenance mutex. Returns whether the swap installed. The heavy
+    /// latency run forces one every second.
+    #[doc(hidden)]
+    pub fn rewrite_projection(&self, p: ProjectionId) -> bool {
+        let Some(shared) = self.projection_state(p) else {
+            return false;
+        };
+        let Some(mutex) = self.rep_mutex(RepId::Projection(p)) else {
+            return false;
+        };
+        let _guard = mutex
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let horizon = Timestamp::new(self.version_horizon.load(Ordering::Acquire));
+        shared.rep.lifecycle() == Lifecycle::Attached
+            && self.swap_projection(&shared, projection::SwapRequest::Rewrite(horizon))
     }
 
     /// Run-wide index counters.

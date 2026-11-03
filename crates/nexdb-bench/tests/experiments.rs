@@ -37,3 +37,28 @@ fn commit_disk_completes_at_small_scale() {
     assert!(!report.outcome.is_empty());
     assert_eq!(report.valid, report.gate_reason.is_none());
 }
+
+/// The latency runs (Phase 11: standard, heavy maintenance, control) complete at a tiny scale;
+/// the forced paths are never refused once attached (exit criterion 1).
+#[test]
+fn latency_runs_complete_at_small_scale() {
+    use experiments::LatencyMode;
+    for mode in [
+        LatencyMode::Standard,
+        LatencyMode::Heavy,
+        LatencyMode::Control,
+    ] {
+        let r = experiments::latency(5_000, Duration::from_secs(2), 1_000.0, 1, true, mode);
+        assert!(r.commits_per_s > 0.0, "{mode:?}");
+        assert!(r.single_row_commit.1 > 0, "{mode:?}");
+        assert_eq!(r.not_covered.values().sum::<usize>(), 0, "{mode:?}");
+        if mode == LatencyMode::Control {
+            assert_eq!(r.sync.applies, [0, 0]);
+        } else {
+            assert!(r.sync.applies.iter().all(|n| *n > 0), "{mode:?}");
+        }
+        if mode == LatencyMode::Heavy {
+            assert!(r.swaps[1] >= 1, "forced rewrites installed");
+        }
+    }
+}

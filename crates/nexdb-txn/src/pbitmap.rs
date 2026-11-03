@@ -174,7 +174,7 @@ impl fmt::Debug for PBitmap {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 impl PBitmap {
     /// Asserts the invariants: the chunk map's own, no empty chunk, values within a chunk
     /// `< 2^16`, and the cached `len` equal to the number of values.
