@@ -31,3 +31,20 @@ jobs:
       - run: cargo doc --workspace --no-deps
         env:
           RUSTDOCFLAGS: -D warnings
+
+  # Phase 13b exit criterion 10: the whole workspace with tiny LSM settings (every
+  # `LsmConfig::default()` tiny: memtable 4 KiB, run target 16 KiB, L0 trigger 2), threaded
+  # stress tests included.
+  lsm-tiny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - run: cargo nextest run --workspace
+        env:
+          NEXDB_LSM_TINY: "1"

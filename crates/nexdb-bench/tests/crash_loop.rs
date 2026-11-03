@@ -1,6 +1,10 @@
 //! Phase 7 exit criterion 3 at CI scale: deterministic crash/recover/continue cycles.
 
-use nexdb_bench::crash::crash_loop;
+use nexdb_bench::crash::{crash_loop, crash_loop_with};
+
+/// Observed 2026-11-03 (Phase 13b item 7): 7 recoveries at `A`, 1 at `A + 1`, 7 checkpoints,
+/// 579 installed LSM components checked.
+const SEED_LSM: u64 = 10;
 
 #[test]
 fn crash_loop_recovers_every_time() {
@@ -27,5 +31,24 @@ fn crash_loop_recovers_every_time() {
     assert!(
         stats.repersists >= 1,
         "a recovery re-persisted (content checked): {stats:?}"
+    );
+}
+
+/// Phase 13b exit criterion 3 at CI scale: the crash loop with an LSM table (tiny settings:
+/// flushes, compactions, lease extensions and checkpoints interleaved with commits and GC),
+/// the install content check after every install, both recovery outcomes.
+#[test]
+fn crash_loop_recovers_every_time_with_lsm() {
+    let stats = crash_loop_with(5_000, 8, SEED_LSM, nexdb_txn::RowStorage::Lsm);
+    eprintln!("{stats:#?}");
+    assert_eq!(stats.iterations, 8);
+    assert!(stats.commits >= 50, "{stats:?}");
+    assert!(stats.at_acknowledged >= 1, "{stats:?}");
+    assert!(stats.with_in_flight >= 1, "the A + 1 path ran: {stats:?}");
+    assert!(stats.checkpoints >= 1, "{stats:?}");
+    assert!(stats.flushes > 0 && stats.compactions > 0, "{stats:?}");
+    assert!(
+        stats.lsm_components_checked >= 10,
+        "installed LSM components were checked: {stats:?}"
     );
 }

@@ -17,6 +17,9 @@ use rand_chacha::ChaCha8Rng;
 
 const ITEMS: TableId = TableId::ZERO;
 
+/// The suites' engine (Phase 13b exit criterion 1): LSM tables with tiny settings (memtable
+/// 4 KiB, run target 16 KiB, L0 trigger 2), so every history freezes, flushes and compacts;
+/// `EngineTarget` runs `maintain_storage()` after random commits.
 fn config() -> EngineConfig {
     EngineConfig {
         durable: DurableConfig {
@@ -24,7 +27,17 @@ fn config() -> EngineConfig {
             phase_probe: None,
             ..DurableConfig::default()
         },
+        row_storage: nexdb_txn::RowStorage::Lsm,
+        lsm: nexdb_txn::LsmConfig::tiny(),
         ..EngineConfig::default()
+    }
+}
+
+/// The reference authority (the oracle): suites that assert its physical GC effects.
+fn reference_config() -> EngineConfig {
+    EngineConfig {
+        row_storage: nexdb_txn::RowStorage::Reference,
+        ..config()
     }
 }
 
@@ -37,10 +50,23 @@ fn history_config() -> HistoryConfig {
 
 #[test]
 fn engine_matches_model_on_10k_histories() {
-    seed::for_each_seed(10_000, |s| {
+    engine_matches_model(10_000, config());
+}
+
+/// The same on the reference authority, which also leaves exactly one version per live row
+/// after a GC without pins (a physical effect the LSM leaves to its compactions).
+#[test]
+fn reference_engine_matches_model_on_2k_histories() {
+    engine_matches_model(2_000, reference_config());
+}
+
+fn engine_matches_model(histories: usize, cfg: EngineConfig) {
+    let lsm = cfg.row_storage == nexdb_txn::RowStorage::Lsm;
+    let (mut flushes, mut compactions) = (0, 0);
+    seed::for_each_seed(histories, |s| {
         let ops = generate(s, &history_config());
         let expected = execute(&mut Model::new(), &ops);
-        let engine = Engine::create(Arc::new(SimVfs::new(s)), config()).unwrap();
+        let engine = Engine::create(Arc::new(SimVfs::new(s)), cfg.clone()).unwrap();
         let actual = execute(&mut common::EngineTarget::new(&engine), &ops);
         for (i, (a, b)) in actual.iter().zip(&expected).enumerate() {
             assert_eq!(a, b, "op {i}: {:?}", ops[i]);
@@ -52,12 +78,25 @@ fn engine_matches_model_on_10k_histories() {
         );
         engine.gc();
         let live: usize = engine.begin().scan(ITEMS).unwrap().len();
-        assert_eq!(
-            engine.version_count(ITEMS),
-            live,
-            "GC without pins leaves one version per live row"
-        );
+        if lsm {
+            let stats = engine.lsm_stats();
+            flushes += stats.flushes;
+            compactions += stats.compactions;
+        } else {
+            assert_eq!(
+                engine.version_count(ITEMS),
+                live,
+                "GC without pins leaves one version per live row"
+            );
+        }
     });
+    eprintln!("flushes {flushes}, compactions {compactions}");
+    if lsm && seed::env_seed().is_none() {
+        assert!(
+            flushes >= histories as u64 && compactions >= histories as u64 / 4,
+            "storage work ran: {flushes} flushes, {compactions} compactions"
+        );
+    }
 }
 
 #[test]
@@ -166,7 +205,18 @@ fn range_scans_match_model_on_10k_histories() {
 /// timestamp, after more commits and GC.
 #[test]
 fn historical_reads_match_model() {
+    historical_reads(config());
+}
+
+/// The same on the reference authority, which also reclaims versions once pins are released.
+#[test]
+fn reference_historical_reads_match_model() {
+    historical_reads(reference_config());
+}
+
+fn historical_reads(cfg: EngineConfig) {
     use nexdb_core::{RowId, Value};
+    let lsm = cfg.row_storage == nexdb_txn::RowStorage::Lsm;
     use nexdb_model::history::{execute_steps, gen_range, key_range};
     use std::collections::{BTreeMap, BTreeSet};
 
@@ -179,7 +229,7 @@ fn historical_reads_match_model() {
         let ops = generate(s, &range_config());
         let mut model = Model::new();
         execute(&mut model, &ops);
-        let engine = Engine::create(Arc::new(SimVfs::new(s)), config()).unwrap();
+        let engine = Engine::create(Arc::new(SimVfs::new(s)), cfg.clone()).unwrap();
         let mut views = Vec::new();
         let mut reclaimed = false;
         execute_steps(
@@ -263,7 +313,7 @@ fn historical_reads_match_model() {
             "most views are non-empty and historical"
         );
         assert!(
-            gc_after_release * 10 >= histories, // observed about 21 %; margin for the random master seed
+            lsm || gc_after_release * 10 >= histories, // observed about 21 %; margin for the random master seed
             "GC reclaims after pins are released"
         );
         assert!(

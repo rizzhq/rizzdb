@@ -89,6 +89,8 @@ fn each_representation_has_its_own_task() {
     let config = EngineConfig {
         executor: Some(x.clone()),
         pump_batch: 4,
+        // Representation tasks only (LSM tables add storage and checkpoint tasks).
+        row_storage: nexdb_txn::RowStorage::Reference,
         ..EngineConfig::default()
     };
     let e = Engine::create(Arc::new(SimVfs::new(1)), config).unwrap();
@@ -155,7 +157,12 @@ fn each_representation_has_its_own_task() {
 #[test]
 fn reopen_spawns_a_task_per_existing_representation() {
     let vfs = SimVfs::new(2);
-    let e = Engine::create(Arc::new(vfs.clone()), EngineConfig::default()).unwrap();
+    // Representation tasks only (LSM tables add storage and checkpoint tasks).
+    let reference = EngineConfig {
+        row_storage: nexdb_txn::RowStorage::Reference,
+        ..EngineConfig::default()
+    };
+    let e = Engine::create(Arc::new(vfs.clone()), reference).unwrap();
     e.create_table(items()).unwrap();
     e.create_projection("p", TableId::ZERO, vec![ColumnId::ZERO])
         .unwrap();

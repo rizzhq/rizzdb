@@ -244,7 +244,7 @@ fn crashes_around_index_ddl_and_checkpoints() {
             mtx.insert(&mut model, TableId::ZERO, row).unwrap();
             model.commit(mtx).unwrap();
         }
-        vfs.halt_after(rng.random_range(0..40));
+        vfs.halt_after(rng.random_range(0..60));
         if checkpoint_first {
             let _ = engine.checkpoint();
         }

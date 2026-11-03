@@ -49,6 +49,21 @@ fn config() -> EngineConfig {
     }
 }
 
+/// Tests of the reference authority's physical GC and chunking (version counts, GC steps per
+/// hold) pin it (Phase 13b item 7).
+fn reference() -> EngineConfig {
+    EngineConfig {
+        row_storage: nexdb_txn::RowStorage::Reference,
+        ..config()
+    }
+}
+
+fn reference_engine(vfs: &SimVfs) -> (Engine, TableId) {
+    let e = Engine::create(Arc::new(vfs.clone()), reference()).unwrap();
+    let (t, _) = e.create_table(kv("kv")).unwrap();
+    (e, t)
+}
+
 fn engine(vfs: &SimVfs) -> (Engine, TableId) {
     let e = Engine::create(Arc::new(vfs.clone()), config()).unwrap();
     let (t, _) = e.create_table(kv("kv")).unwrap();
@@ -229,7 +244,7 @@ fn histories_match_the_model() {
 #[test]
 fn gc_without_pins_keeps_one_version_per_live_row() {
     let vfs = SimVfs::new(1);
-    let (e, t) = engine(&vfs);
+    let (e, t) = reference_engine(&vfs);
     let mut tx = e.begin();
     let a = tx.insert(t, row(1, "a")).unwrap();
     let b = tx.insert(t, row(2, "b")).unwrap();
@@ -265,7 +280,7 @@ fn gc_without_pins_keeps_one_version_per_live_row() {
 #[test]
 fn pinned_snapshots_survive_gc_and_later_commits() {
     let vfs = SimVfs::new(1);
-    let (e, t) = engine(&vfs);
+    let (e, t) = reference_engine(&vfs);
     let mut tx = e.begin();
     let a = tx.insert(t, row(1, "v1")).unwrap();
     tx.commit().unwrap();
@@ -303,7 +318,7 @@ fn pinned_snapshots_survive_gc_and_later_commits() {
 #[test]
 fn open_transaction_pins_the_horizon() {
     let vfs = SimVfs::new(1);
-    let (e, t) = engine(&vfs);
+    let (e, t) = reference_engine(&vfs);
     let mut tx = e.begin();
     let a = tx.insert(t, row(1, "v1")).unwrap();
     tx.commit().unwrap();
@@ -680,7 +695,7 @@ fn chunked_reads_respect_work_batch() {
         EngineConfig {
             lock_stats: true,
             work_batch: 7,
-            ..config()
+            ..reference()
         },
     )
     .unwrap();
@@ -723,7 +738,7 @@ fn gc_steps_respect_work_batch() {
         EngineConfig {
             lock_stats: true,
             work_batch: 7,
-            ..config()
+            ..reference()
         },
     )
     .unwrap();

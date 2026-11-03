@@ -533,6 +533,10 @@ fn swaps_install_under_saturation() {
     const KEYS: i64 = 16 * 100 + 300;
     let e = engine(EngineConfig {
         work_batch: 64,
+        // Commit-mutex saturation: with tiny LSM memtables (`NEXDB_LSM_TINY=1`) the writers
+        // mostly wait in the write stall before the mutex, so the yield this test waits for
+        // does not arise (Phase 13b item 7: pinned to the reference authority).
+        row_storage: crate::RowStorage::Reference,
         ..EngineConfig::default()
     });
     let mut tx = e.begin();

@@ -167,6 +167,19 @@ pub fn manifest_state(vfs: &Arc<dyn Vfs>) -> Result<(ManifestV2, DurableState)> 
     Ok((manifest, target.into_loaded()))
 }
 
+/// [`manifest_state`] for a manifest that may name LSM entries (Phase 13b): their tables are
+/// loaded without rows (catalog entry and counters only); the caller reads their runs.
+///
+/// # Errors
+///
+/// As [`manifest_state`], except `Unsupported` for LSM entries.
+pub fn manifest_state_without_lsm_rows(vfs: &Arc<dyn Vfs>) -> Result<(ManifestV2, DurableState)> {
+    let mut p = plan(vfs)?;
+    let manifest = p.manifest.clone();
+    let target = FullStateTarget::open_with(&mut p, vfs.as_ref(), true)?;
+    Ok((manifest, target.into_loaded()))
+}
+
 /// Writes format 2 databases whose components sit at chosen replay points, with their files
 /// and WAL segments from a record list (review 13a-9): the recovery matrix's fixtures.
 ///

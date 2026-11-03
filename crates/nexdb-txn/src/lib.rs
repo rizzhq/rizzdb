@@ -42,7 +42,7 @@ pub use clock::{Clock, MonoTime, SimClock, SystemClock};
 pub use executor::{Executor, Step, TaskHandle, ThreadExecutor};
 pub use index::IndexStats;
 pub use locks::{LockClass, LockStatsSnapshot};
-pub use lsm::{LsmConfig, LsmStatus, RowStorage};
+pub use lsm::{LSM_TINY_VAR, LsmConfig, LsmStatus, RowStorage, lsm_tiny};
 pub use projection::ProjectionStats;
 pub use registry::{
     Horizons, MaintenancePurpose, PinAge, PinAges, PinKind, Revocation, SnapshotPin,
@@ -248,8 +248,8 @@ pub struct EngineConfig {
     /// item 1); `None` (the default) injects nothing.
     #[doc(hidden)]
     pub read_faults: Option<std::sync::Arc<testing::ReadFaults>>,
-    /// How new tables store their rows (Phase 13b; default `Reference` until item 7 switches
-    /// it). A database's existing tables keep their kind (mixed databases).
+    /// How new tables store their rows (Phase 13b; default [`RowStorage::Lsm`] since item 7).
+    /// A database's existing tables keep their kind (mixed databases).
     pub row_storage: RowStorage,
     /// LSM settings (Phase 13b).
     pub lsm: LsmConfig,
@@ -948,6 +948,23 @@ impl EngineInner {
             return Ok(true);
         }
         lsm.compact(nexdb_lsm::Tree::Keys, &self.manifest)
+    }
+
+    /// **Test only:** allocates (and discards) the ids left in the durable id lease, so the
+    /// next allocation extends it (a lease extension inside a flush or compaction; Phase 13b
+    /// item 7). Returns how many it used. The ids name no file (gaps are allowed).
+    ///
+    /// # Errors
+    ///
+    /// An allocation's error.
+    #[doc(hidden)]
+    pub fn use_up_file_id_lease(&self) -> Result<u64> {
+        let (mut m, _rank) = lock_manifest(&self.manifest);
+        let n = m.lease_remaining();
+        for _ in 0..n {
+            m.allocate()?;
+        }
+        Ok(n)
     }
 
     /// **Test only:** the LSM counters of `table` (`None`: not an LSM table).
@@ -2706,7 +2723,10 @@ mod tests {
             rows: LsmTree::default(),
             keys: LsmTree::default(),
         });
-        let config = EngineConfig::default();
+        let config = EngineConfig {
+            row_storage: RowStorage::Reference,
+            ..EngineConfig::default()
+        };
         let open = |c: &EngineConfig, component: &TableComponent| {
             let names = vfs.list().unwrap();
             let env = lsm::LsmEnv::new(
@@ -2782,7 +2802,10 @@ mod tests {
     fn the_install_assertion_rejects_entries_without_a_written_file() {
         use nexdb_log::files::{FileId, FileRef};
         use nexdb_log::manifest::FullStateEntry;
-        let e = engine_with_table(EngineConfig::default());
+        let e = engine_with_table(EngineConfig {
+            row_storage: RowStorage::Reference,
+            ..EngineConfig::default()
+        });
         e.checkpoint().unwrap();
         let current = e.current_manifest();
         let TableComponent::FullState(carried) = current.tables[&TableId::ZERO] else {
@@ -2818,7 +2841,10 @@ mod tests {
     #[test]
     fn dirty_tracking_follows_mutations_and_installs() {
         use nexdb_log::manifest::FullStateEntry;
-        let e = engine_with_table(EngineConfig::default());
+        let e = engine_with_table(EngineConfig {
+            row_storage: RowStorage::Reference,
+            ..EngineConfig::default()
+        });
         let a = e.authority(TableId::ZERO).unwrap();
         assert_eq!(a.component(), None);
         assert!(a.needs_write());

@@ -485,6 +485,11 @@ impl Checkpointer {
         Ok(id)
     }
 
+    /// Ids left in the durable lease before the next allocation extends it (tests).
+    pub fn lease_remaining(&self) -> u64 {
+        self.current.next_file_id.0.saturating_sub(self.allocated)
+    }
+
     /// Installs a manifest equal to the current one with `next_file_id = max(next_file_id,
     /// next id) + ids` (a lease extension). Recovery calls it before replay with a lease sized
     /// for its spills (review 13a-2.4); [`Checkpointer::allocate`] calls it with
