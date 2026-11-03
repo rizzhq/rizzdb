@@ -925,7 +925,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer
 | 4 | Recovery v2 driver: `plan` (both formats, `newer_manifest_exists`, `newer_files`, system load, upgrade synthesis), segment-iterator replay with history and meta checks, `ReplayTarget`, `InvalidRecordPolicy` and `Truncation`, `finish` (side file, newest-first quarantine, fresh segment, orphan cleanup), commit-context `validate`; `DurableState` as `ReplayTarget`; `MirroredDurable` ported; test-only format 1 manifest writer and `FixtureBuilder` (`recovery.rs`, `wal.rs` iterator, `lib.rs`, `testing.rs`) | Exit criteria 4, 5 at log level; `nexdb-log` tests pass | 3 | Reviewed | b277c8e, ded1783 |
 | 5a | Engine checkpoint v2 (`nexdb-txn`): trait durability methods (`component`, `begin_checkpoint`, `write_checkpoint`, `installed`), `Applied`/`Prev` from `Txn::prepare` (`WriteOp` gains `prev_len`), dirty tracking with `needs_write`, checkpoint-run and manifest mutexes, carry-forward (`written_at`), incremental catalog history, lock-rank debug assertion, derived entries; reference and columnar authorities write full-state files | Exit criterion 2; work-bound test | 4 | Reviewed | 3efa725, e5b86f4 |
 | 5b | Engine recovery v2: authority `open` from components (streamed load), `ReplayTarget` over authorities (validation reads at `ts − 1`, `create_table`, apply with `prev`s), `end_replay`, re-persist, `finish`; `restore`/`finish_recovery`/`Opened::state` removed; `DurableConfig::invalid_record` surfaced | Exit criteria 3, 4, 5, 6 | 5a | Reviewed | 26b248d, dc76939 |
-| 6 | Crash and upgrade campaign: recovery matrix on `FixtureBuilder` fixtures, checkpoint crash-at-every-op with second-recovery directory check and torn-newer case, stop-before crash test, P0 fixture upgrade tests, content-equality checks in the crash loop and interleaving tests (replacing byte equality), crash loop 20/20, process-kill 20/20, correctness run | Exit criteria 3, 5, 6, 7, 10 | 5b | Implemented | e5cf868, 75c2fd4 |
+| 6 | Crash and upgrade campaign: recovery matrix on `FixtureBuilder` fixtures, checkpoint crash-at-every-op with second-recovery directory check and torn-newer case, stop-before crash test, P0 fixture upgrade tests, content-equality checks in the crash loop and interleaving tests (replacing byte equality), crash loop 20/20, process-kill 20/20, correctness run | Exit criteria 3, 5, 6, 7, 10 | 5b | Reviewed | e5cf868, 75c2fd4 |
 
 **Parallelism.** Items 1–4 are sequential in `nexdb-log` but touch different files after item 1
 (2: `history.rs`, `components.rs`; 3: `checkpoint.rs`; 4: `recovery.rs`, `wal.rs`), so 2 and the
@@ -1214,8 +1214,9 @@ Clarifications made during implementation (added by implementation commits).
    nothing writes no manifest, so its checkpointer's first id is the chosen `next_file_id` and
    the first checkpoint extends the lease (test `a_lease_extending_checkpoint_crashed_at_every_operation`).
 5. **Crash-loop harness fix** (75c2fd4): `checkpoint_holds` read the live `SimVfs`, whose halt
-   budget its own reads used up when the halt fell inside the checkpoint's cleanup (errors
-   ignored, so the checkpoint succeeded); `crash --iterations 20` failed at seeds 5, 6 and 10
+   budget counted the check's own reads (seed 5: the halt fell inside the checkpoint's cleanup,
+   errors ignored, so the checkpoint succeeded; seeds 6 and 10: budget was left after the
+   checkpoint and the check's reads used it up); `crash --iterations 20` failed at seeds 5, 6 and 10
    with "checkpoint differs" (`manifest_state`: halted). It now reads `vfs.crash(0)`, the
    durable state the manifest and its files must be in. Not an engine defect. The CI crash
    loop's seed moved from 1 to 6 (seed 1 lost the `A + 1` path).
@@ -1228,7 +1229,7 @@ Commands and logs on `main`; harness HEADs as stated (`git rev-parse HEAD` recor
 
 | Run | HEAD | Result |
 | --- | --- | --- |
-| Crash loop `nexdb-experiment crash --iterations 20 --seed S`, `release-checked`, 20 000 rows, projection and index checked after every recovery, content equality after every checkpoint and re-persist | c534025 | **20/20 for each of seeds 1–10** (200 recoveries): 191 at the last acknowledged commit, 9 including the in-flight one; 7 991–10 593 commits, 11–31 checkpoints and 700–2 008 interleaved commits per seed; every recovery re-persisted (`repersists` 20). About 3 s per run |
+| Crash loop `nexdb-experiment crash --iterations 20 --seed S`, `release-checked`, 20 000 rows, projection and index checked after every recovery, content equality after every checkpoint and re-persist | c534025 | **20/20 for each of seeds 1–10** (200 recoveries): 191 at the last acknowledged commit, 9 including the in-flight one; 6 997–10 593 commits, 11–31 checkpoints and 700–2 008 interleaved commits per seed; every recovery re-persisted (`repersists` 20). About 3 s per run |
 | Process-kill `process_kill_keeps_acknowledged_commits` (20 `SIGKILL`s on `StdVfs`, projection and index checked) | c534025 | **20/20**, debug and `--release`, default seed and `NEXDB_SEED` 1, 2, 3; 1.6–1.9 s per run |
 | Correctness `nexdb-experiment correctness --rows 1000000 --seconds 600 --commit-rate 2000`, `release-checked`, shadow validator | e5cf868 (later commits change recovery and test harnesses only; this run never reopens) | 1 165 892 commits, 5 200 292 rows written, 19 checkpoints, 31 conflicts; shadow oracle 19 861 observations, **0 divergences**, exit 0; 0 `fetch_fallbacks`; forced column executions 8 050 answered, 0 refused; index 5 947 answered, 65 refused during the 9 requested rebuilds (as Phase 11). RSS 2 253 MiB (63 s) → 2 859 MiB (544 s), max 3 093 MiB: the Phase 11 trend, unchanged |
 | Full suite and DoD (`cargo nextest run --workspace` and the rest of the definition of done) | c534025 | 553 tests pass (76–103 s; the slower run shared the machine with the correctness run) |
@@ -1302,6 +1303,9 @@ The hand check "content equality fails with the checkpoint pin dropped" was done
 | 5b | agent code review | (low) `AddL0Runs` "creating an entry for a table without one" conflicts with `check_entries`/`EngineReplay::open`, which iterate the catalog at `checkpoint_ts` | Recorded for 13b (its spec, "Open items carried from 13a"): entry creation only through a checkpoint install, as the round-3 fix for entry-less tables intends |
 | 5b | agent code review | (low, tests) no fault test of a failed sync during the re-persist | `FaultVfs` test `a_failed_sync_during_recovery_leaves_a_reopenable_directory`: one failing `sync_dir` at every point of a recovery and a failing manifest sync, then the same directory reopens and the next manifest-writing recovery leaves exactly the needed files — dc76939 |
 | 2–3 | agent code review | (medium) `CheckpointerV2::recovered` started with `durable = true`, so `cleanup()` and `remove_orphans()` could delete files before recovery's first install, while the chosen manifest may still not be durable (`checkpoint.rs`, `with`/`recovered`, `cleanup`, `remove_orphans`); nothing else found in items 2–3 | Enforced by type: every checkpointer but bootstrap's starts with `durable = false`, set only by `write_manifest`; the full-state no-op checks the lease mode; test `a_recovered_checkpointer_deletes_nothing_before_its_first_install` — 6ad7151 |
+| 6 | agent code review | 1 (low) crash-loop commit range in the Results table (seed 8 has 6 997) | Range corrected |
+| 6 | agent code review | 2 (low) note 5 said the halt always fell inside cleanup | Reworded: the check's own reads count against the halt budget |
+| 6 | agent code review | 3 (low) `CheckpointCapture` fields settable anywhere in the crate | Fixed with 13b item 1 (private fields / runtime assertion) |
 
 ## Retro
 
