@@ -1217,6 +1217,11 @@ pub struct LsmLine {
     /// Block cache hits, misses, filter probes, filter negatives, filter false positives
     /// (deltas).
     pub cache: [u64; 5],
+    /// Compactions per kind (merge, trivial move, GC rewrite, push-down) and bytes written per
+    /// input level (deltas).
+    pub compactions_by_kind: [u64; 4],
+    /// See `compactions_by_kind`.
+    pub compaction_bytes_by_level: [u64; 7],
 }
 
 impl LsmLine {
@@ -1282,6 +1287,12 @@ impl LsmLine {
                 status.memtable_bytes,
             ),
             cache: std::array::from_fn(|i| cache[i] - before_cache[i]),
+            compactions_by_kind: std::array::from_fn(|i| {
+                a.compactions_by_kind[i] - before.compactions_by_kind[i]
+            }),
+            compaction_bytes_by_level: std::array::from_fn(|i| {
+                a.compaction_bytes_by_level[i] - before.compaction_bytes_by_level[i]
+            }),
         }
     }
 }

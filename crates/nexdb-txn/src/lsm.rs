@@ -1752,6 +1752,7 @@ impl LsmAuthority {
         job: Compaction,
     ) -> Result<bool> {
         let files = job.files().to_vec();
+        let (kind, level) = (job.plan().kind, job.plan().level);
         let out = job.finish();
         let id = self.def.id;
         let mut handles = Vec::new();
@@ -1797,6 +1798,9 @@ impl LsmAuthority {
             .counters
             .compaction_bytes
             .fetch_add(out.stats.bytes_written, Ordering::Relaxed);
+        self.env
+            .counters
+            .record_compaction(kind, level, out.stats.bytes_written);
         Ok(true)
     }
 
