@@ -357,7 +357,7 @@ pub fn execute(reader: &impl Reader, query: &Query) -> Result<ResultSet> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nexdb_core::query::{count_star, max, sum};
+    use nexdb_core::query::{avg, count_star, max, sum};
     use nexdb_core::{ColumnDef, ColumnId, Dict, PartitionId, TableDef, TableId};
     use std::sync::Arc;
 
@@ -379,7 +379,8 @@ mod tests {
         }
     }
 
-    /// Scan batch of `needed` columns: ids 0..8, `cat` as `Dict` with an extra and NULLs.
+    /// Scan batch of `needed` columns: ids 0..8, `cat` as `Dict` with an extra and NULLs, `f`
+    /// = i / 2 except NULL in row 3 (the only `zz` row, so group `zz` has no non-NULL `f`).
     fn scan_batch(needed: &[ColumnId]) -> Batch {
         let cats = [
             Some("b"),
@@ -412,7 +413,13 @@ mod tests {
                 _ => {
                     let mut col = Column::empty(DataType::Float64);
                     #[allow(clippy::cast_precision_loss)]
-                    (0..8).for_each(|i| col.push(&Value::float(i as f64 / 2.0)));
+                    (0..8).for_each(|i| {
+                        col.push(&if i == 3 {
+                            Value::Null
+                        } else {
+                            Value::float(i as f64 / 2.0)
+                        });
+                    });
                     col
                 }
             })
@@ -521,7 +528,7 @@ mod tests {
     fn aggregate_output_moves_or_gathers() {
         let total = Query::table("t").agg(count_star()).agg(sum("f"));
         let (r, m, _) = run_on(&total, None);
-        assert_eq!(r.to_rows(), vec![vec![Value::Int64(8), Value::float(14.0)]]);
+        assert_eq!(r.to_rows(), vec![vec![Value::Int64(8), Value::float(12.5)]]);
         assert_eq!(
             m,
             Moves {
@@ -557,6 +564,45 @@ mod tests {
                 vec![Value::Null, Value::Int64(9)],
             ]
         );
+        // A group whose `f` values are all NULL (`zz`): SUM and AVG are NULL and sort first
+        // ascending, last descending, like any NULL (ADR 0010).
+        let cat = |s: Option<&str>| s.map_or(Value::Null, Value::text);
+        for (agg, name, asc) in [
+            (
+                sum("f"),
+                "sum(f)",
+                [
+                    (Some("zz"), None),
+                    (Some("b"), Some(2.0)),
+                    (None, Some(3.0)),
+                    (Some("c"), Some(3.5)),
+                    (Some("a"), Some(4.0)),
+                ],
+            ),
+            (
+                avg("f"),
+                "avg(f)",
+                [
+                    (Some("zz"), None),
+                    (Some("b"), Some(1.0)),
+                    (None, Some(1.5)),
+                    (Some("a"), Some(2.0)),
+                    (Some("c"), Some(3.5)),
+                ],
+            ),
+        ] {
+            let expected: Vec<Vec<Value>> = asc
+                .iter()
+                .map(|(c, f)| vec![cat(*c), f.map_or(Value::Null, Value::float)])
+                .collect();
+            let q = Query::table("t").group_by(["cat"]).agg(agg);
+            let (r, _, _) = run_on(&q.clone().order_by(name, Order::Asc), None);
+            assert_eq!(r.to_rows(), expected, "{name} asc");
+            let (r, _, _) = run_on(&q.order_by(name, Order::Desc), None);
+            let mut desc = expected;
+            desc.reverse();
+            assert_eq!(r.to_rows(), desc, "{name} desc");
+        }
         // GROUP BY over no rows: no batch.
         let (r, m, _) = run_on(
             &Query::table("t").group_by(["cat"]).agg(count_star()),
