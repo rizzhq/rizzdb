@@ -24,7 +24,7 @@ use nexdb_lsm::key::row_key;
 use nexdb_lsm::{
     BlockCache, Compaction, CompactionConfig, CompactionKind, FlushJob, KeyLogRoot, KeyLogWriter,
     LEVELS, LevelEdit, Levels, Mem, MergeCursor, Origin, Picker, RunCursor, RunHandle, RunOptions,
-    RunValue, RunWriter, Seek, StepWork, Tree, Version, point_read,
+    RunValue, RunWriter, Seek, StepWork, Tree, Version, deep_fingerprint, point_read,
 };
 use proptest::prelude::*;
 
@@ -54,7 +54,7 @@ const TREES: [Tree; 2] = [Tree::Rows, Tree::Keys];
 fn key_of(tree: Tree, k: u64) -> Vec<u8> {
     match tree {
         Tree::Rows => row_key(k).to_vec(),
-        Tree::Keys => format!("key-{k:02}").into_bytes(),
+        Tree::Keys => format!("key-{k:04}").into_bytes(),
     }
 }
 
@@ -84,6 +84,54 @@ fn tiny_config() -> CompactionConfig {
         run_target_bytes: 700,
         block_bytes: 160,
         bloom_bits_per_key: 10,
+    }
+}
+
+/// Keys of random writes in deep trees.
+const DEEP_KEYS: u64 = 48;
+/// Key space of deep trees (appends above `DEEP_KEYS`).
+const DEEP_SPACE: u64 = 160;
+
+/// Levels small enough that random histories reach L3 and below (review of item 4).
+fn deep_config() -> CompactionConfig {
+    CompactionConfig {
+        level_base_bytes: 256,
+        run_target_bytes: 400,
+        ..tiny_config()
+    }
+}
+
+/// The deepest non-empty level of either tree.
+fn depth(h: &Harness) -> usize {
+    TREES
+        .iter()
+        .filter_map(|t| {
+            let levels = h.version.tree(*t);
+            (0..LEVELS).rev().find(|l| !levels.level(*l).is_empty())
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// No GC or push-down candidate is left at `h`'s horizon.
+fn assert_no_candidates(h: &Harness) {
+    let horizon = Timestamp::new(h.horizon);
+    for tree in TREES {
+        let levels = h.version.tree(tree);
+        for l in 0..LEVELS {
+            for (i, r) in levels.level(l).iter().enumerate() {
+                let p = r.props();
+                let d = droppable(levels, l, i, horizon);
+                assert!(d == 0 || d * 4 < p.entries, "GC candidate left: {p:?}");
+                let heavy =
+                    p.tombstones > 0 && p.tombstones * 4 >= p.entries && p.max_ts <= horizon;
+                // A tombstone-heavy old run would be GC'd at its base level or pushed down.
+                assert!(!heavy, "tombstone-heavy run left at L{l}: {p:?}");
+                if l + 1 == LEVELS {
+                    assert!(at_base(levels, l, i));
+                }
+            }
+        }
     }
 }
 
@@ -161,6 +209,10 @@ struct Harness {
     flush: Option<FlushJob>,
     compactions: [Option<Running>; 2],
     config: CompactionConfig,
+    /// Keys of random writes (`0..keys`).
+    keys_n: u64,
+    /// Appends use `keys_n..space`; checks read `0..space`.
+    space: u64,
     horizon: u64,
     now: u64,
     fresh: u64,
@@ -170,6 +222,10 @@ struct Harness {
 
 impl Harness {
     fn new(config: CompactionConfig) -> Self {
+        Self::with_space(config, KEYS, SPACE)
+    }
+
+    fn with_space(config: CompactionConfig, keys_n: u64, space: u64) -> Self {
         let (rows, keys) = mem_writers();
         Self {
             vfs: SimVfs::new(1),
@@ -184,9 +240,11 @@ impl Harness {
             flush: None,
             compactions: [None, None],
             config,
+            keys_n,
+            space,
             horizon: 0,
             now: 0,
-            fresh: KEYS,
+            fresh: keys_n,
             models: [Model::new(), Model::new()],
             kinds: BTreeMap::new(),
         }
@@ -370,8 +428,15 @@ impl Harness {
         self.count(&format!("{:?}", plan.kind));
         // The rule's output of the inputs, with the test's own base check over the pick-time
         // levels.
+        self.count(&format!("{:?}@L{}", plan.kind, plan.level));
         if plan.kind == CompactionKind::TrivialMove {
-            assert_eq!(edit.added, vec![plan.inputs[0].run().clone()]);
+            let mut moved: Vec<RunRef> = plan.inputs.iter().map(|r| r.run().clone()).collect();
+            moved.sort_by(|a, b| a.min_key.cmp(&b.min_key));
+            assert_eq!(edit.added, moved, "the same runs, moved");
+            for pair in moved.windows(2) {
+                assert!(pair[0].max_key < pair[1].min_key, "moved runs key-disjoint");
+            }
+            assert!(plan.overlaps.is_empty(), "a trivial move overlaps nothing");
         } else {
             let mut inputs: Vec<_> = plan
                 .inputs
@@ -468,7 +533,7 @@ impl Harness {
             };
             for &at in &ts {
                 let at_ts = Timestamp::new(at);
-                for k in 0..SPACE {
+                for k in 0..self.space {
                     let key = key_of(tree, k);
                     // A tombstone and no entry both read as absent (a tombstone at its base
                     // level may be dropped).
@@ -481,8 +546,8 @@ impl Harness {
                 // A scan from the start and one from a middle key.
                 for from in [
                     Bound::Unbounded,
-                    Bound::Excluded(key_of(tree, KEYS / 2)),
-                    Bound::Included(key_of(tree, KEYS + 3)),
+                    Bound::Excluded(key_of(tree, self.keys_n / 2)),
+                    Bound::Included(key_of(tree, self.keys_n + 3)),
                 ] {
                     let bound = match &from {
                         Bound::Unbounded => Bound::Unbounded,
@@ -497,7 +562,7 @@ impl Harness {
                         }
                     }
                     let mut expected = Vec::new();
-                    for k in 0..SPACE {
+                    for k in 0..self.space {
                         let key = key_of(tree, k);
                         let before = match &from {
                             Bound::Excluded(b) => key <= *b,
@@ -555,6 +620,7 @@ impl Harness {
             }
         }
         let h = self.horizon;
+        let space = self.space;
         for (key, value) in &physical {
             assert_eq!(
                 model.get(key),
@@ -562,7 +628,7 @@ impl Harness {
                 "{tree:?}: entry {key:?} invented"
             );
         }
-        for k in 0..SPACE {
+        for k in 0..space {
             let key = key_of(tree, k);
             let mut newest_le_h_seen = false;
             for ((_, t), v) in
@@ -628,7 +694,11 @@ enum Op {
 }
 
 fn ops() -> impl Strategy<Value = Vec<Op>> {
-    let write = (0..KEYS, prop::option::weighted(0.7, 0u64..1_000));
+    ops_with(KEYS, 1..140)
+}
+
+fn ops_with(keys: u64, len: std::ops::Range<usize>) -> impl Strategy<Value = Vec<Op>> {
+    let write = (0..keys, prop::option::weighted(0.7, 0u64..1_000));
     prop::collection::vec(
         prop_oneof![
             6 => prop::collection::vec(write, 1..5).prop_map(Op::Commit),
@@ -639,7 +709,7 @@ fn ops() -> impl Strategy<Value = Vec<Op>> {
             2 => (0u64..8).prop_map(Op::Horizon),
             1 => Just(Op::Check),
         ],
-        1..140,
+        len,
     )
 }
 
@@ -648,7 +718,7 @@ fn run_ops(h: &mut Harness, ops: &[Op]) {
         match op {
             Op::Commit(w) => h.commit(w),
             Op::Append(n) => {
-                let to = (h.fresh + n).min(SPACE);
+                let to = (h.fresh + n).min(h.space);
                 let w: Vec<_> = (h.fresh..to).map(|k| (k, Some(k))).collect();
                 h.fresh = to;
                 if !w.is_empty() {
@@ -686,25 +756,57 @@ proptest! {
         h.horizon = if to_now { h.now } else { h.now.saturating_sub(back).max(h.horizon) };
         h.settle();
         h.check();
-        let horizon = Timestamp::new(h.horizon);
-        for tree in TREES {
-            let levels = h.version.tree(tree);
-            for l in 0..LEVELS {
-                for (i, r) in levels.level(l).iter().enumerate() {
-                    let p = r.props();
-                    let d = droppable(levels, l, i, horizon);
-                    prop_assert!(d == 0 || d * 4 < p.entries, "GC candidate left: {:?}", p);
-                    let heavy = p.tombstones > 0 && p.tombstones * 4 >= p.entries
-                        && p.max_ts <= horizon;
-                    // A tombstone-heavy old run would be GC'd at its base level or pushed down.
-                    prop_assert!(!heavy, "tombstone-heavy run left at L{l}: {:?}", p);
-                    if l + 1 == LEVELS {
-                        prop_assert!(at_base(levels, l, i));
-                    }
-                }
-            }
-        }
+        assert_no_candidates(&h);
     }
+}
+
+/// The tree-level and termination properties on deep trees: with a 256-byte L1 target, a
+/// larger key space and longer histories, most cases reach L3 or below, where the per-key base
+/// check must look past the first older level and push-downs chain over several levels.
+#[test]
+fn deep_trees_read_equal_the_model_and_settle() {
+    use std::cell::Cell;
+    let config = ProptestConfig {
+        cases: 32,
+        ..nexdb_model::seed::proptest_config()
+    };
+    let mut runner = proptest::test_runner::TestRunner::new(config);
+    let (cases, deep) = (Cell::new(0u32), Cell::new(0u32));
+    runner
+        .run(
+            &(ops_with(DEEP_KEYS, 150..360), any::<bool>()),
+            |(ops, to_now)| {
+                let mut h = Harness::with_space(deep_config(), DEEP_KEYS, DEEP_SPACE);
+                run_ops(&mut h, &ops);
+                h.check();
+                if depth(&h) >= 3 {
+                    deep.set(deep.get() + 1);
+                }
+                h.freeze();
+                h.horizon = if to_now {
+                    h.now
+                } else {
+                    h.horizon.max(h.now / 2)
+                };
+                h.settle();
+                h.check();
+                assert_no_candidates(&h);
+                cases.set(cases.get() + 1);
+                Ok(())
+            },
+        )
+        .unwrap();
+    eprintln!(
+        "depth ≥ 3 before settling in {} of {} cases",
+        deep.get(),
+        cases.get()
+    );
+    assert!(
+        deep.get() * 2 >= cases.get(),
+        "depth ≥ 3 in only {} of {} cases",
+        deep.get(),
+        cases.get()
+    );
 }
 
 /// A run of `entries` (in entry order) written straight into `tree`'s level `level`.
@@ -914,6 +1016,178 @@ fn a_level_zero_gc_rewrite_keeps_tombstones_over_older_level_zero_runs() {
 }
 
 #[test]
+fn a_merge_into_l2_keeps_a_tombstone_over_a_value_deeper_than_l3() {
+    // The per-key base check must look at every level below the output, not only the first:
+    // a tombstone at L1 over a value only at L3, L4 or L5 (the levels between empty) survives
+    // the L1 → L2 merge, else the value would reappear.
+    let config = CompactionConfig {
+        l0_trigger: 100,
+        level_base_bytes: 1,
+        level_ratio: 1_000_000,
+        ..tiny_config()
+    };
+    for deep in 3..=5 {
+        let mut h = Harness::new(config);
+        put_run(&mut h, Tree::Keys, deep, &[(k(1), 1, owner(1))]);
+        put_run(&mut h, Tree::Keys, 2, &[(k(2), 2, owner(2))]);
+        put_run(
+            &mut h,
+            Tree::Keys,
+            1,
+            &[(k(1), 4, None), (k(2), 5, owner(5))],
+        );
+        h.horizon = 5;
+        let plan = h.pickers[1]
+            .clone()
+            .pick(h.version.keys(), Timestamp::new(5), &config)
+            .unwrap();
+        assert_eq!(
+            (plan.kind, plan.level, plan.output_level),
+            (CompactionKind::Merge, 1, 2)
+        );
+        assert!(!plan.at_base(&k(1)), "L{deep} holds key 1");
+        assert!(plan.at_base(&k(2)));
+        h.compact_steps(Tree::Keys, 100);
+        let l2 = h.version.keys().level(2);
+        assert_eq!(l2.len(), 1);
+        assert_eq!(
+            entries_of(&l2[0]),
+            vec![(k(1), 4, None), (k(2), 5, owner(5))]
+        );
+        h.check();
+    }
+}
+
+#[test]
+fn a_level_zero_tombstone_over_an_older_level_zero_run_is_pushed_down_not_collected() {
+    // At pick time the base-level check of a level-0 run includes the older level-0 runs: the
+    // tombstone hides the older run, so it is not droppable in place; the run is pushed down
+    // (the level-0 compaction), whose output is the base level and drops it.
+    let config = CompactionConfig {
+        l0_trigger: 100,
+        ..tiny_config()
+    };
+    let mut h = Harness::new(config);
+    put_run(&mut h, Tree::Keys, 0, &[(k(1), 1, owner(1))]);
+    put_run(
+        &mut h,
+        Tree::Keys,
+        0,
+        &[(k(1), 4, None), (k(2), 5, owner(5))],
+    );
+    h.horizon = 5;
+    assert!(!at_base(h.version.keys(), 0, 0));
+    assert_eq!(droppable(h.version.keys(), 0, 0, Timestamp::new(5)), 0);
+    let plan = Picker::new()
+        .pick(h.version.keys(), Timestamp::new(5), &config)
+        .unwrap();
+    assert_eq!(plan.kind, CompactionKind::PushDown);
+    assert_eq!(plan.inputs.len(), 2);
+    h.settle();
+    let keys = h.version.keys();
+    assert_eq!(keys.run_count(), 1);
+    assert_eq!(entries_of(&keys.level(1)[0]), vec![(k(2), 5, owner(5))]);
+    h.check();
+}
+
+#[test]
+fn tombstones_are_pushed_down_level_by_level() {
+    // Merges: L1 → L2 (the L2 run's key 2 is at its base level there: dropped), then L2 → L3
+    // (key 1's base level: dropped).
+    let config = CompactionConfig {
+        level_base_bytes: 1 << 30,
+        ..tiny_config()
+    };
+    let mut h = Harness::new(config);
+    put_run(&mut h, Tree::Keys, 3, &[(k(1), 1, owner(1))]);
+    put_run(&mut h, Tree::Keys, 2, &[(k(2), 2, owner(2))]);
+    put_run(&mut h, Tree::Keys, 1, &[(k(1), 5, None), (k(2), 6, None)]);
+    h.horizon = 6;
+    h.compact_steps(Tree::Keys, 100);
+    assert!(h.version.keys().level(1).is_empty());
+    assert_eq!(
+        entries_of(&h.version.keys().level(2)[0]),
+        vec![(k(1), 5, None)],
+        "key 2 dropped at its base level, key 1's tombstone kept over L3"
+    );
+    h.check();
+    h.settle();
+    assert_eq!(h.version.keys().run_count(), 0);
+    assert_eq!(h.kinds.get("PushDown@L1"), Some(&1));
+    assert_eq!(h.kinds.get("PushDown@L2"), Some(&1));
+    h.check();
+    // Without overlap below, the push-down is a trivial move (drops deferred to the base
+    // level): L1 → L2 → L3 by edits, then the merge into L4 drops everything.
+    let mut h = Harness::new(config);
+    put_run(&mut h, Tree::Keys, 4, &[(k(1), 1, owner(1))]);
+    put_run(&mut h, Tree::Keys, 1, &[(k(1), 5, None), (k(2), 6, None)]);
+    let moved = h.version.keys().level(1)[0].id();
+    h.horizon = 6;
+    let files = h.next_id;
+    for l in 2..=3 {
+        h.compact_steps(Tree::Keys, 100);
+        assert_eq!(h.version.keys().level(l)[0].id(), moved, "moved to L{l}");
+        h.check();
+    }
+    assert_eq!(h.next_id, files, "no file written by the moves");
+    h.settle();
+    assert_eq!(h.version.keys().run_count(), 0);
+    for kind in ["TrivialMove@L1", "TrivialMove@L2", "PushDown@L3"] {
+        assert_eq!(h.kinds.get(kind), Some(&1), "{kind}: {:?}", h.kinds);
+    }
+    h.check();
+}
+
+#[test]
+fn key_disjoint_level_zero_runs_move_together() {
+    // Insert-only flushes of increasing keys: the level-0 compaction moves every run by an
+    // edit (key-disjoint, no garbage, nothing below); an overlapping run makes it a merge.
+    let mut h = Harness::new(tiny_config());
+    for batch in 0..2u64 {
+        let w: Vec<_> = (0..4).map(|i| (KEYS + batch * 4 + i, Some(i))).collect();
+        h.commit(&w);
+        h.freeze();
+        h.flush_steps(1_000);
+    }
+    let files = h.next_id;
+    for tree in TREES {
+        let l0: Vec<FileId> = h
+            .version
+            .tree(tree)
+            .level(0)
+            .iter()
+            .map(|r| r.id())
+            .collect();
+        assert_eq!(l0.len(), 2);
+        let plan = Picker::new()
+            .pick(h.version.tree(tree), Timestamp::ZERO, &h.config)
+            .unwrap();
+        assert_eq!(plan.kind, CompactionKind::TrivialMove, "{tree:?}");
+        assert_eq!(plan.inputs.len(), 2);
+        h.compact_steps(tree, 1);
+        let levels = h.version.tree(tree);
+        assert!(levels.level(0).is_empty());
+        let l1: Vec<FileId> = levels.level(1).iter().map(|r| r.id()).collect();
+        assert_eq!(l1, vec![l0[1], l0[0]], "the same files, by key");
+    }
+    assert_eq!(h.next_id, files, "no file written");
+    h.check();
+    // Two more flushes, the second overlapping the first: merged.
+    h.commit(&[(KEYS + 8, Some(1)), (KEYS + 10, Some(1))]);
+    h.freeze();
+    h.flush_steps(1_000);
+    h.commit(&[(KEYS + 9, Some(2))]);
+    h.freeze();
+    h.flush_steps(1_000);
+    let plan = Picker::new()
+        .pick(h.version.keys(), Timestamp::ZERO, &h.config)
+        .unwrap();
+    assert_eq!(plan.kind, CompactionKind::Merge);
+    h.compact_steps(Tree::Keys, 1_000);
+    h.check();
+}
+
+#[test]
 fn steps_are_bounded_by_entries_read_over_garbage() {
     // 3 000 versions of one key: a flush at H = now writes one entry, in steps of ≤ 1 024
     // entries read.
@@ -1005,13 +1279,35 @@ fn shapes_and_stale_edits_are_rejected() {
     // A run of another tree.
     let err = Levels::new(Tree::Rows, TABLE, vec![vec![a.clone()]]).unwrap_err();
     assert!(matches!(err, Error::StorageCorrupted { .. }), "{err:?}");
-    // A stale edit.
+    // A stale edit: an input left the tree.
     let edit = LevelEdit {
         removed: vec![(1, FileId(999))],
         level: 2,
         added: vec![],
+        deep: deep_fingerprint(&h.manifest[1]),
     };
     assert!(!edit.is_current(&h.manifest[1]));
+    assert!(edit.apply(&h.manifest[1]).is_err());
+    // A stale edit: its inputs are there, but a level ≥ 1 changed since the pick (a run
+    // added below the output level could hold a value its tombstones must hide).
+    let config = CompactionConfig {
+        level_base_bytes: 1,
+        level_ratio: 1_000_000,
+        ..tiny_config()
+    };
+    let plan = Picker::new()
+        .pick(h.version.keys(), Timestamp::ZERO, &config)
+        .unwrap();
+    let edit = plan.edit(vec![]);
+    assert_eq!(edit.deep, h.version.keys().deep_fingerprint());
+    assert!(edit.is_current(&h.manifest[1]));
+    put_run(&mut h, Tree::Keys, 0, &[(k(9), 9, owner(9))]);
+    assert!(
+        edit.is_current(&h.manifest[1]),
+        "level-0 additions keep it current"
+    );
+    put_run(&mut h, Tree::Keys, 4, &[(k(1), 0, owner(0))]);
+    assert!(!edit.is_current(&h.manifest[1]), "a level ≥ 1 changed");
     assert!(edit.apply(&h.manifest[1]).is_err());
 }
 
@@ -1051,17 +1347,25 @@ fn every_kind_occurs_in_random_histories() {
     eprintln!("seed={seed} reproduce: NEXDB_SEED={seed} cargo nextest run every_kind_occurs");
     let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed);
     let mut total: BTreeMap<String, u64> = BTreeMap::new();
-    for _ in 0..30 {
-        let mut h = Harness::new(tiny_config());
+    for round in 0..30 {
+        // Every other history on deep trees (a larger key space, longer), so kinds occur below
+        // L1 too.
+        let deep = round % 2 == 1;
+        let (keys, len) = if deep { (DEEP_KEYS, 300) } else { (KEYS, 150) };
+        let mut h = if deep {
+            Harness::with_space(deep_config(), DEEP_KEYS, DEEP_SPACE)
+        } else {
+            Harness::new(tiny_config())
+        };
         let mut ops = Vec::new();
-        for _ in 0..150 {
+        for _ in 0..len {
             let op = match rng.random_range(0..11) {
                 10 => Op::Append(rng.random_range(1..6)),
                 0..=4 => Op::Commit(
                     (0..rng.random_range(1..4))
                         .map(|_| {
                             let v = rng.random_range(0..1_000);
-                            (rng.random_range(0..KEYS), rng.random_bool(0.6).then_some(v))
+                            (rng.random_range(0..keys), rng.random_bool(0.6).then_some(v))
                         })
                         .collect(),
                 ),
@@ -1074,6 +1378,13 @@ fn every_kind_occurs_in_random_histories() {
         }
         run_ops(&mut h, &ops);
         h.freeze();
+        if deep {
+            // Settled at a lagging horizon first: the second settle at `now` finds the garbage
+            // the merges had to keep, in every level, with no score left (GC rewrites).
+            h.horizon = h.horizon.max(h.now.saturating_sub(20));
+            h.settle();
+            h.check();
+        }
         h.horizon = h.now;
         h.settle();
         h.check();
@@ -1088,4 +1399,17 @@ fn every_kind_occurs_in_random_histories() {
             "{kind} never ran: {total:?}"
         );
     }
+    // Per level: push-downs from L ≥ 1, GC rewrites at L ≥ 2, merges and moves below L1.
+    let at = |kind: &str, from: usize| -> u64 {
+        (from..LEVELS)
+            .map(|l| total.get(&format!("{kind}@L{l}")).copied().unwrap_or(0))
+            .sum()
+    };
+    assert!(at("PushDown", 1) > 0, "no push-down from L ≥ 1: {total:?}");
+    assert!(at("Gc", 2) > 0, "no GC rewrite at L ≥ 2: {total:?}");
+    assert!(at("Merge", 2) > 0, "no merge from L ≥ 2: {total:?}");
+    assert!(
+        at("TrivialMove", 1) > 0,
+        "no trivial move from L ≥ 1: {total:?}"
+    );
 }

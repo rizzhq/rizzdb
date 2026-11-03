@@ -33,6 +33,33 @@ pub struct Levels {
     table: TableId,
     /// Exactly [`LEVELS`] levels; level 0 newest first, levels ≥ 1 by key.
     levels: Vec<Vec<Arc<RunHandle>>>,
+    /// Run id → (level, index): [`Levels::find`] in O(1), so a rebuild resolving every run of
+    /// the manifest through the current version is O(runs), not O(runs²) (it runs under the
+    /// manifest mutex).
+    index: HashMap<FileId, (usize, usize)>,
+}
+
+/// The fingerprint of the levels ≥ 1 of a tree given as `(level, run id)` pairs in level
+/// order: XXH64 over the pairs. Run ids are never reused, so two trees with the same runs at
+/// the same deep levels, and only those, share it (up to a 64-bit collision).
+fn fingerprint<'a>(deep: impl Iterator<Item = (usize, &'a FileId)>) -> u64 {
+    let mut bytes = Vec::new();
+    for (l, id) in deep {
+        bytes.extend_from_slice(&(l as u64).to_le_bytes());
+        bytes.extend_from_slice(&id.0.to_le_bytes());
+    }
+    crate::hash::xxh64(&bytes, 0x13b4)
+}
+
+/// The fingerprint of the levels ≥ 1 of a manifest tree (see [`LevelEdit::deep`]).
+pub fn deep_fingerprint(tree: &LsmTree) -> u64 {
+    fingerprint(
+        tree.levels
+            .iter()
+            .enumerate()
+            .skip(1)
+            .flat_map(|(l, runs)| runs.iter().map(move |r| (l, &r.file.id))),
+    )
 }
 
 /// A shape violation: the offending run and the rule.
@@ -92,6 +119,7 @@ impl Levels {
             tree,
             table,
             levels: vec![Vec::new(); LEVELS],
+            index: HashMap::new(),
         }
     }
 
@@ -134,10 +162,16 @@ impl Levels {
             return Err(named(&levels, (h.id(), reason)));
         }
         levels.resize_with(LEVELS, Vec::new);
+        let index = levels
+            .iter()
+            .enumerate()
+            .flat_map(|(l, runs)| runs.iter().enumerate().map(move |(i, h)| (h.id(), (l, i))))
+            .collect();
         Ok(Self {
             tree,
             table,
             levels,
+            index,
         })
     }
 
@@ -207,9 +241,20 @@ impl Levels {
         self.levels.iter().map(Vec::len).sum()
     }
 
-    /// The handle of run `id`, if this tree names it.
+    /// The handle of run `id`, if this tree names it (O(1)).
     pub fn find(&self, id: FileId) -> Option<&Arc<RunHandle>> {
-        self.levels.iter().flatten().find(|h| h.id() == id)
+        self.index.get(&id).map(|&(l, i)| &self.levels[l][i])
+    }
+
+    /// The fingerprint of the levels ≥ 1 (equal to [`deep_fingerprint`] of [`Levels::to_tree`]).
+    pub fn deep_fingerprint(&self) -> u64 {
+        fingerprint(
+            self.levels
+                .iter()
+                .enumerate()
+                .skip(1)
+                .flat_map(|(l, runs)| runs.iter().map(move |r| (l, &r.run().file.id))),
+        )
     }
 
     /// On-disk bytes of level `l` (compaction scores).
@@ -244,14 +289,40 @@ impl Levels {
         (i < runs.len() && *runs[i].props().min_key <= *key).then_some(i)
     }
 
-    /// The runs of level `l` whose key ranges intersect `[min, max]` (level 0: in list order;
-    /// levels ≥ 1: a contiguous range, by key).
+    /// The index range of the runs of level `l` whose key ranges intersect `[min, max]`:
+    /// binary searches for levels ≥ 1 (sorted by key, disjoint); `None` for level 0.
+    fn overlap_range(&self, l: usize, min: &[u8], max: &[u8]) -> Option<std::ops::Range<usize>> {
+        if l == 0 {
+            return None;
+        }
+        let runs = &self.levels[l];
+        let from = runs.partition_point(|r| *r.props().max_key < *min);
+        let to = runs.partition_point(|r| *r.props().min_key <= *max);
+        Some(from..to.max(from))
+    }
+
+    /// The runs of level `l` whose key ranges intersect `[min, max]` (level 0: in list order,
+    /// a linear scan; levels ≥ 1: a contiguous range by key, found by binary search).
     pub fn overlapping(&self, l: usize, min: &[u8], max: &[u8]) -> Vec<Arc<RunHandle>> {
-        self.levels[l]
-            .iter()
-            .filter(|r| *r.props().min_key <= *max && *min <= *r.props().max_key)
-            .cloned()
-            .collect()
+        match self.overlap_range(l, min, max) {
+            Some(range) => self.levels[l][range].to_vec(),
+            None => self.levels[l]
+                .iter()
+                .filter(|r| *r.props().min_key <= *max && *min <= *r.props().max_key)
+                .cloned()
+                .collect(),
+        }
+    }
+
+    /// Whether a run of level `l` intersects `[min, max]` (levels ≥ 1: O(log runs), nothing
+    /// allocated).
+    pub fn overlaps(&self, l: usize, min: &[u8], max: &[u8]) -> bool {
+        match self.overlap_range(l, min, max) {
+            Some(range) => !range.is_empty(),
+            None => self.levels[l]
+                .iter()
+                .any(|r| *r.props().min_key <= *max && *min <= *r.props().max_key),
+        }
     }
 
     /// The point read of the runs: the newest entry of `key` with `ts ≤ at` in the first run
@@ -436,6 +507,13 @@ impl Version {
 
 /// A change of one tree's levels: remove runs, add runs to one level (a compaction's or a trivial
 /// move's install). Applied to the manifest entry current at install time.
+///
+/// **One compaction per tree** (the authority's per-tree compaction mutex): between a
+/// compaction's pick and its install only flushes and spills change the tree, and they add
+/// level-0 runs in front (newer sources, which the drop rule needs not check). The edit records
+/// the [`deep_fingerprint`] of the tree when picked; any change of a level ≥ 1 since (another
+/// edit, which the assumption excludes) makes it stale, since the drop rule's base-level
+/// sources were fixed at pick time.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LevelEdit {
     /// Runs removed, with their levels.
@@ -445,17 +523,20 @@ pub struct LevelEdit {
     /// Runs added (by key for levels ≥ 1; for level 0 a GC rewrite's output, which takes its
     /// input's place).
     pub added: Vec<RunRef>,
+    /// The [`deep_fingerprint`] of the tree the edit was planned on.
+    pub deep: u64,
 }
 
 impl LevelEdit {
-    /// Whether every removed run is still at its level in `tree` (else the edit is stale: its
-    /// outputs are retired).
+    /// Whether the levels ≥ 1 of `tree` are those the edit was planned on and every removed
+    /// run is still at its level (else the edit is stale: its outputs are retired). O(runs).
     pub fn is_current(&self, tree: &LsmTree) -> bool {
-        self.removed.iter().all(|(l, id)| {
-            tree.levels
-                .get(*l)
-                .is_some_and(|runs| runs.iter().any(|r| r.file.id == *id))
-        })
+        deep_fingerprint(tree) == self.deep
+            && self.removed.iter().all(|(l, id)| {
+                tree.levels
+                    .get(*l)
+                    .is_some_and(|runs| runs.iter().any(|r| r.file.id == *id))
+            })
     }
 
     /// `tree` with the edit applied: the removed runs taken out; the added runs put in their
@@ -468,7 +549,7 @@ impl LevelEdit {
     /// level shape (an engine bug).
     pub fn apply(&self, tree: &LsmTree) -> std::result::Result<LsmTree, String> {
         if !self.is_current(tree) {
-            return Err("stale edit: an input run left the tree".to_owned());
+            return Err("stale edit: an input run left the tree or a level ≥ 1 changed".to_owned());
         }
         if self.level >= LEVELS {
             return Err(format!("output level {} beyond {}", self.level, LEVELS - 1));
