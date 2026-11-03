@@ -672,8 +672,8 @@ impl EngineInner {
         self.commit_section()
     }
 
-    /// The commit section for a maintenance install of at most N items (handover attach,
-    /// follower registration): signals committers to let it pass, takes the mutex, then wakes
+    /// The commit section for a maintenance install (handover attach, follower registration
+    /// and swap install, run-merge install, index prune install): signals committers to let it pass, takes the mutex, then wakes
     /// them. `None` if the mutex is poisoned.
     pub(crate) fn maintenance_section(&self) -> Option<CommitGuard<'_>> {
         self.maintenance_waiting
@@ -948,7 +948,13 @@ impl EngineInner {
     ) -> bool {
         self.wait_until_covered(
             RepId::Projection(p),
-            || self.projection_interval(p),
+            || {
+                // A `Failed` projection is not rebuilt until requested: not coverable (code
+                // review of items 6 and 7, finding 4).
+                self.projection_state(p)
+                    .filter(|s| s.rep.lifecycle() != Lifecycle::Failed)
+                    .map(|s| s.rep.coverage(&self.locks))
+            },
             ts,
             timeout,
         )

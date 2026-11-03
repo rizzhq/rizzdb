@@ -47,7 +47,10 @@ fn scan(reader: &impl Reader, plan: &Plan) -> Result<Batch> {
         Scan::RowRange { range } if range.is_empty() => rows_to_batch(plan, Vec::new()),
         Scan::RowRange { range } => rows_to_batch(plan, reader.scan_range(t, range)?),
         Scan::RowFull => rows_to_batch(plan, reader.scan(t)?),
-        Scan::Index { index, value } => reader.index_scan(index.id, value, &plan.needed)?,
+        Scan::Index { index, value } if plan.forced => {
+            reader.index_scan(index.id, value, &plan.needed)?
+        }
+        Scan::Index { index, value } => reader.try_index_scan(index.id, value, &plan.needed)?,
         Scan::Column {
             projection,
             pushdown,

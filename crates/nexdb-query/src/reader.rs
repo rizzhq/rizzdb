@@ -46,6 +46,11 @@ pub trait Reader {
     fn index_lookup(&self, i: IndexId, value: &Value) -> Result<Vec<(RowId, Row)>>;
     /// An index lookup as a batch of some table columns, in this order (Phase 7c spec).
     fn index_scan(&self, i: IndexId, value: &Value, columns: &[ColumnId]) -> Result<Batch>;
+    /// [`Reader::index_scan`] for the automatic planner: `NotCovered` at once, without the
+    /// bounded wait a forced query makes for an index being rebuilt (Phase 11).
+    fn try_index_scan(&self, i: IndexId, value: &Value, columns: &[ColumnId]) -> Result<Batch> {
+        self.index_scan(i, value, columns)
+    }
 }
 
 impl Reader for Txn<'_> {
@@ -94,5 +99,8 @@ impl Reader for Txn<'_> {
     }
     fn index_scan(&self, i: IndexId, value: &Value, columns: &[ColumnId]) -> Result<Batch> {
         Txn::index_scan(self, i, value, columns)
+    }
+    fn try_index_scan(&self, i: IndexId, value: &Value, columns: &[ColumnId]) -> Result<Batch> {
+        Txn::try_index_scan(self, i, value, columns)
     }
 }
