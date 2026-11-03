@@ -353,6 +353,7 @@ dependencies = [
  "nexdb-log",
  "nexdb-model",
  "nexdb-txn",
+ "proptest",
  "rand 0.9.5",
  "rand_chacha",
 ]

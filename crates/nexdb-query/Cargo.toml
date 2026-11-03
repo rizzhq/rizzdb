@@ -13,6 +13,7 @@ nexdb-txn.workspace = true
 [dev-dependencies]
 nexdb-log.workspace = true
 nexdb-model.workspace = true
+proptest.workspace = true
 rand.workspace = true
 rand_chacha.workspace = true
 
