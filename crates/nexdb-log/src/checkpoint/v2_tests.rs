@@ -861,6 +861,167 @@ fn retention_follows_the_oldest_replay_point() {
     assert_eq!(all(&vfs), vec![13]);
 }
 
+/// A synthetic derived file of `kind` (segment files are not small files): header, the tag, a
+/// footer of zeros with its last four bytes the CRC of the first 28.
+fn synth_derived(vfs: &dyn Vfs, kind: FileKind, id: FileId, tag: u64) -> FileRef {
+    if kind.is_small() {
+        return synth_file(vfs, kind, id, tag).unwrap();
+    }
+    let mut footer = [0u8; 32];
+    let crc = crc32c::crc32c(&footer[..28]);
+    footer[28..].copy_from_slice(&crc.to_le_bytes());
+    let mut f = vfs.create(&file_name(id, kind)).unwrap();
+    f.append(&crate::files::encode_header(kind, id)).unwrap();
+    f.append(&tag.to_le_bytes()).unwrap();
+    f.append(&footer).unwrap();
+    f.sync().unwrap();
+    FileRef {
+        id,
+        len: 16 + 8 + 32,
+        footer_crc: crc,
+    }
+}
+
+fn persisted_at(at: u64, file: FileRef) -> DerivedState {
+    DerivedState::Persisted(crate::manifest::DerivedEntry {
+        replay_from: ts(at),
+        file,
+    })
+}
+
+/// Phase 14 exit criterion 4a: a WAL segment is deleted only when the system, every table and
+/// every **persisted** derived component have `replay_from` at or past its last record;
+/// `rebuild-required` entries never hold it. Derived files go through the install check, are
+/// counted per kind, and are retired and deleted when their entry turns `rebuild-required`.
+#[test]
+fn persisted_derived_entries_hold_the_wal_and_rebuild_required_ones_do_not() {
+    let vfs = SimVfs::new(1);
+    let mut c = bootstrap(shared(&vfs), None).unwrap();
+    segments(&vfs, &[1, 5, 9, 13]);
+    let all = |v: &SimVfs| -> Vec<u64> {
+        list_segments(v)
+            .unwrap()
+            .into_iter()
+            .map(|(t, _)| t.get())
+            .collect()
+    };
+    let p0 = RepKey::Projection(ProjectionId::ZERO);
+    let i0 = RepKey::Index(IndexId::ZERO);
+    let i1 = RepKey::Index(IndexId::new(1));
+    let mut log = Vec::new();
+
+    // System and both tables at 12; the projection persisted at 4, index 1 at 8, index 0
+    // rebuild-required.
+    let previous = c.current().clone();
+    let mut created = Vec::new();
+    let mut next = write_synthetic(&mut c, 12, &[0, 1], false, &mut created, &mut log).unwrap();
+    let seg_id = c.allocate().unwrap();
+    let seg = synth_derived(&vfs, FileKind::Segment, seg_id, 4);
+    let idx_id = c.allocate().unwrap();
+    let idx = synth_derived(&vfs, FileKind::Index, idx_id, 8);
+    vfs.sync_dir().unwrap();
+    next.derived.insert(p0, persisted_at(4, seg));
+    next.derived.insert(i0, DerivedState::RebuildRequired);
+    next.derived.insert(i1, persisted_at(8, idx));
+
+    // The install check covers derived files: not allocated here, or allocated but missing.
+    let foreign = synth_derived(&vfs, FileKind::Segment, FileId(900), 4);
+    let mut bad = next.clone();
+    bad.derived.insert(p0, persisted_at(4, foreign));
+    assert!(matches!(
+        c.install(bad),
+        Err(Error::CheckpointCorrupted { reason, .. }) if reason.contains("not allocated")
+    ));
+    vfs.remove(&file_name(FileId(900), FileKind::Segment))
+        .unwrap();
+    let ghost = c.allocate().unwrap();
+    let mut bad = next.clone();
+    bad.derived.insert(
+        i1,
+        persisted_at(
+            8,
+            FileRef {
+                id: ghost,
+                len: 56,
+                footer_crc: 0,
+            },
+        ),
+    );
+    assert!(matches!(
+        c.install(bad),
+        Err(Error::CheckpointCorrupted { reason, .. }) if reason.contains("missing")
+    ));
+
+    let before = *c.stats();
+    c.install(next).unwrap();
+    c.retire_replaced(&previous);
+    c.cleanup();
+    assert_eq!(c.stats().segment_bytes - before.segment_bytes, seg.len);
+    assert_eq!(c.stats().index_bytes - before.index_bytes, idx.len);
+    assert_eq!(c.current().min_replay_from(), ts(4));
+    assert_eq!(
+        all(&vfs),
+        vec![5, 9, 13],
+        "the projection holds records 5.."
+    );
+    assert_exact(&vfs, c.current());
+
+    // The projection raised to 12 (same file): index 1 at 8 holds segment 9 only.
+    let previous = c.current().clone();
+    let mut next = previous.clone();
+    next.derived.insert(p0, persisted_at(12, seg));
+    c.install(next).unwrap();
+    c.retire_replaced(&previous);
+    c.cleanup();
+    assert_eq!(c.current().min_replay_from(), ts(8));
+    assert_eq!(all(&vfs), vec![9, 13]);
+    assert_exact(&vfs, c.current());
+
+    // Index 1 turns rebuild-required: its file is retired and deleted, and it releases the
+    // WAL in the same install's cleanup (exit criterion 4b at log level).
+    let previous = c.current().clone();
+    let mut next = previous.clone();
+    next.derived.insert(i1, DerivedState::RebuildRequired);
+    c.install(next).unwrap();
+    c.retire_replaced(&previous);
+    c.cleanup();
+    assert_eq!(c.current().min_replay_from(), ts(12));
+    assert_eq!(all(&vfs), vec![13]);
+    assert!(
+        !vfs.list()
+            .unwrap()
+            .contains(&file_name(idx_id, FileKind::Index))
+    );
+    assert_exact(&vfs, c.current());
+    // The segment file is still referenced; a later rewrite replaces and deletes it.
+    let previous = c.current().clone();
+    let mut next = previous.clone();
+    let seg2_id = c.allocate().unwrap();
+    let seg2 = synth_derived(&vfs, FileKind::Segment, seg2_id, 12);
+    vfs.sync_dir().unwrap();
+    next.derived.insert(p0, persisted_at(12, seg2));
+    c.install(next).unwrap();
+    c.retire_replaced(&previous);
+    c.cleanup();
+    assert_exact(&vfs, c.current());
+    assert!(
+        !vfs.list()
+            .unwrap()
+            .contains(&file_name(seg_id, FileKind::Segment))
+    );
+
+    // A recovered checkpointer's orphan scan sees derived files: an unreferenced `.seg`
+    // below `next_file_id` is an orphan, the referenced one is not.
+    let stray = synth_derived(&vfs, FileKind::Segment, FileId(seg2_id.0 - 1), 1);
+    vfs.sync_dir().unwrap();
+    let names = vfs.list().unwrap();
+    let r = Checkpointer::recovered(shared(&vfs), v2(&vfs), &names, None);
+    assert_eq!(
+        r.orphans().unwrap(),
+        vec![file_name(stray.id, FileKind::Segment)]
+    );
+}
+
 // ---------------------------------------------------------------------------------------------
 // Upgrade mode
 // ---------------------------------------------------------------------------------------------

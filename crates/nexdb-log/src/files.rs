@@ -4,8 +4,8 @@
 //! Every data file of a format 2 database is named `<id:020>.<ext>` by a [`FileId`] that is
 //! never reused, starts with a 16-byte header (the kind's magic and the id) and is referenced
 //! by a manifest through a [`FileRef`] (id, length, footer CRC). System and table files end
-//! with the 32-byte [`SmallFooter`]; run files (Phase 13b) have their own footer with the same
-//! role. A file no durable manifest references is an orphan: id-named files are written in
+//! with the 32-byte [`SmallFooter`], as do index files (Phase 14); run files (Phase 13b) and
+//! segment files (Phase 14) have their own footers with the same role. A file no durable manifest references is an orphan: id-named files are written in
 //! place, synced, and only a manifest makes them reachable.
 
 use nexdb_core::{Error, Result};
@@ -34,11 +34,23 @@ pub enum FileKind {
     Table,
     /// An LSM run (`.run`, Phase 13b).
     Run,
+    /// A persisted projection (`.seg`, Phase 14): block-structured, with its own 32-byte
+    /// footer (magic `NXSF`).
+    Segment,
+    /// A persisted bitmap index (`.idx`, Phase 14): a small file (envelope and
+    /// [`SmallFooter`]).
+    Index,
 }
 
 impl FileKind {
     /// Every kind.
-    pub const ALL: [FileKind; 3] = [FileKind::System, FileKind::Table, FileKind::Run];
+    pub const ALL: [FileKind; 5] = [
+        FileKind::System,
+        FileKind::Table,
+        FileKind::Run,
+        FileKind::Segment,
+        FileKind::Index,
+    ];
 
     /// The file name extension.
     pub const fn ext(self) -> &'static str {
@@ -46,7 +58,15 @@ impl FileKind {
             FileKind::System => "sys",
             FileKind::Table => "tbl",
             FileKind::Run => "run",
+            FileKind::Segment => "seg",
+            FileKind::Index => "idx",
         }
+    }
+
+    /// Whether files of this kind end with the [`SmallFooter`] (system, table and index
+    /// files); runs and segments have their own footers.
+    pub const fn is_small(self) -> bool {
+        matches!(self, FileKind::System | FileKind::Table | FileKind::Index)
     }
 
     /// The header magic (bytes 0..8 of the file; the last byte is the format version).
@@ -55,6 +75,8 @@ impl FileKind {
             FileKind::System => *b"NXSYS\0\0\x01",
             FileKind::Table => *b"NXTBL\0\0\x01",
             FileKind::Run => *b"NXRUN\0\0\x01",
+            FileKind::Segment => *b"NXSEG\0\0\x01",
+            FileKind::Index => *b"NXIDX\0\0\x01",
         }
     }
 }
@@ -201,9 +223,9 @@ impl SmallFileWriter {
     ///
     /// # Panics
     ///
-    /// For [`FileKind::Run`] (runs have their own footer, Phase 13b).
+    /// For [`FileKind::Run`] and [`FileKind::Segment`] (their own footers, Phases 13b and 14).
     pub fn create(vfs: &dyn Vfs, kind: FileKind, id: FileId) -> Result<Self> {
-        assert!(kind != FileKind::Run, "runs are not small files");
+        assert!(kind.is_small(), "{kind:?} files are not small files");
         let name = file_name(id, kind);
         let mut file = vfs.create(&name)?;
         let header = encode_header(kind, id);
@@ -333,7 +355,7 @@ pub fn open_small_file(
     kind: FileKind,
     r: &FileRef,
 ) -> Result<VerifiedSmallFile> {
-    assert!(kind != FileKind::Run, "runs are not small files");
+    assert!(kind.is_small(), "{kind:?} files are not small files");
     let name = file_name(r.id, kind);
     if names.binary_search(&name).is_err() {
         return Err(corrupted(&name, "file missing"));
@@ -550,6 +572,43 @@ mod tests {
             reason(open_and_read(&vfs, kind, &r).unwrap_err()),
             "body CRC"
         );
+    }
+
+    /// Phase 14: `.seg` and `.idx` names and magics; index files are small files, segment
+    /// files are not.
+    #[test]
+    fn segment_and_index_kinds() {
+        assert_eq!(
+            parse_file_name("00000000000000000042.seg"),
+            Some((FileId(42), FileKind::Segment))
+        );
+        assert_eq!(
+            parse_file_name("00000000000000000043.idx"),
+            Some((FileId(43), FileKind::Index))
+        );
+        assert_eq!(FileKind::Segment.magic(), *b"NXSEG\0\0\x01");
+        assert_eq!(FileKind::Index.magic(), *b"NXIDX\0\0\x01");
+        let small: Vec<FileKind> = FileKind::ALL.into_iter().filter(|k| k.is_small()).collect();
+        assert_eq!(small, [FileKind::System, FileKind::Table, FileKind::Index]);
+        let vfs = SimVfs::new(0);
+        let r = write(&vfs, FileKind::Index, 11, b"bitmaps", 2);
+        let (footer, body) = open_and_read(&vfs, FileKind::Index, &r).unwrap();
+        assert_eq!((footer.count, body.as_slice()), (2, b"bitmaps".as_slice()));
+        // An index file under a table's name fails the header check.
+        let copy = vfs
+            .open(&file_name(FileId(11), FileKind::Index))
+            .unwrap()
+            .read_all()
+            .unwrap();
+        rewrite(&vfs, &file_name(FileId(11), FileKind::Table), &copy);
+        assert_eq!(
+            reason(open_and_read(&vfs, FileKind::Table, &r).unwrap_err()),
+            "header magic"
+        );
+        let segment = std::panic::catch_unwind(|| {
+            SmallFileWriter::create(&SimVfs::new(0), FileKind::Segment, FileId(1)).map(|_| ())
+        });
+        assert!(segment.is_err(), "segment files are not small files");
     }
 
     #[test]

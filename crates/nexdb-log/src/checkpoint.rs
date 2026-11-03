@@ -192,6 +192,11 @@ pub struct CheckpointStats {
     pub table_bytes: u64,
     /// Bytes of run files first referenced by an install (13b).
     pub run_bytes: u64,
+    /// Bytes of segment files (persisted projections) first referenced by an install (Phase
+    /// 14).
+    pub segment_bytes: u64,
+    /// Bytes of index files (persisted indexes) first referenced by an install (Phase 14).
+    pub index_bytes: u64,
     /// The largest buffer a component writer reported ([`Checkpointer::note_buffered`]).
     pub max_buffered: usize,
     /// Files deleted by cleanup and the orphan scan.
@@ -204,6 +209,8 @@ impl CheckpointStats {
             FileKind::System => self.system_bytes += len,
             FileKind::Table => self.table_bytes += len,
             FileKind::Run => self.run_bytes += len,
+            FileKind::Segment => self.segment_bytes += len,
+            FileKind::Index => self.index_bytes += len,
         }
     }
 }
@@ -526,8 +533,8 @@ impl Checkpointer {
     ///
     /// Checked before anything is written (release builds too, review 13a-2.6): the system
     /// entry and every full-state entry name a file; a file the current manifest references
-    /// keeps its reference; every other file was allocated by this checkpointer and is listed;
-    /// `checkpoint_ts` does not go back.
+    /// keeps its reference; every other file (derived segment and index files included, Phase
+    /// 14) was allocated by this checkpointer and is listed; `checkpoint_ts` does not go back.
     ///
     /// # Errors
     ///
@@ -652,8 +659,8 @@ impl Checkpointer {
     /// manifest mutex; a retired id it references stays queued); manifests numbered below the
     /// current one except `kept_manifests`; P0 `checkpoint-*.ckpt` files; `.tmp` files; WAL
     /// segments whose successor starts at or below `min_replay_from + 1` (ADR 0018: every
-    /// component's `replay_from` is at or past their last record; derived entries never hold
-    /// the WAL). A retired file leaves the queue only after its `remove` (or a "not found")
+    /// component's `replay_from` is at or past their last record; persisted derived entries
+    /// hold the WAL, `rebuild-required` ones never do: Phase 14 invariant P2). A retired file leaves the queue only after its `remove` (or a "not found")
     /// and the following `sync_dir` succeeded. Errors are not returned: the failed file stays
     /// queued and deletions are suspended until the next successful install (review 13a-5).
     pub fn cleanup(&mut self) {
