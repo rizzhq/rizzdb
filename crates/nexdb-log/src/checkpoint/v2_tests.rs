@@ -649,9 +649,48 @@ fn failed_install_whose_removal_fails_strands_its_files() {
     );
     assert!(c.remove_orphans().unwrap().is_empty(), "never at runtime");
     let mut r = CheckpointerV2::recovered(shared(&sim), v2(&sim), &names, None);
+    // Recovery deletes orphans only after its own install made a manifest durable.
+    r.extend_lease(1).unwrap();
+    r.cleanup();
     let orphans = r.remove_orphans().unwrap();
     assert_eq!(orphans.len(), created.len());
     assert_exact(&sim, r.current());
+}
+
+/// Review of items 2–3: the manifest recovery chose may be readable but not durable, so a
+/// recovered checkpointer deletes nothing (cleanup or orphan scan) before its first install.
+#[test]
+fn a_recovered_checkpointer_deletes_nothing_before_its_first_install() {
+    let vfs = SimVfs::new(9);
+    let mut c = bootstrap_v2(shared(&vfs), None).unwrap();
+    let mut log = Vec::new();
+    segments(&vfs, &[1, 4]);
+    checkpoint(&mut c, 2, &[0], false, &mut log).unwrap();
+    checkpoint(&mut c, 5, &[0], false, &mut log).unwrap();
+    // Garbage every deletion path would remove: an orphan, an older manifest, a `.tmp`, a
+    // covered segment and a retired id.
+    segments(&vfs, &[6]);
+    let orphan = c.allocate().unwrap();
+    synth_file(&vfs, FileKind::Table, orphan, 0).unwrap();
+    vfs.create(&manifest_name(1)).unwrap();
+    vfs.create("x.tmp").unwrap();
+    vfs.sync_dir().unwrap();
+    let names = vfs.list().unwrap();
+    let mut r = CheckpointerV2::recovered(shared(&vfs), v2(&vfs), &names, None);
+    r.retire_queue().retire(orphan);
+    r.cleanup();
+    assert_eq!(r.remove_orphans().unwrap(), Vec::<String>::new());
+    assert_eq!(vfs.list().unwrap(), names, "nothing deleted");
+    assert_eq!(r.stats().deleted, 0);
+    // At the chosen manifest's timestamp a full-state write is still a no-op (P0 rule).
+    let mut files = SyntheticFiles::default();
+    assert!(!r.write(&wrapper_state(5, 1), &mut files).unwrap());
+    // After the first install, both run.
+    r.extend_lease(1).unwrap();
+    r.cleanup(); // deletes the retired orphan among the rest
+    assert_eq!(r.remove_orphans().unwrap(), Vec::<String>::new());
+    assert!(r.stats().deleted >= 4);
+    assert_exact(&vfs, r.current());
 }
 
 // ---------------------------------------------------------------------------------------------

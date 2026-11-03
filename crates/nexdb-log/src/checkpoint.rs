@@ -505,8 +505,11 @@ enum Lease {
 pub struct CheckpointerV2 {
     vfs: Arc<dyn Vfs>,
     current: ManifestV2,
-    /// Whether `current` is durable (false only for the synthesized manifest of an upgrade
-    /// until the re-persist installs a format 2 manifest: nothing may be deleted before).
+    /// Whether `current` is known to be durable: this process wrote and synced it (bootstrap
+    /// or an install). False for the manifest recovery chose (it may be readable but not
+    /// durable, P0 rule) and for the synthesized manifest of an upgrade, until the first
+    /// install: [`CheckpointerV2::cleanup`] and [`CheckpointerV2::remove_orphans`] delete
+    /// nothing before.
     durable: bool,
     /// The next id to hand out.
     allocated: u64,
@@ -560,7 +563,7 @@ impl CheckpointerV2 {
         let first_id = first_id.max(1);
         Self {
             vfs,
-            durable: lease == Lease::Durable,
+            durable: false,
             current,
             allocated: first_id,
             first_id,
@@ -577,7 +580,8 @@ impl CheckpointerV2 {
     /// The checkpointer of a recovered format 2 database whose chosen (durable) manifest is
     /// `current`, with the directory listing `names`. Allocations start at `max(next_file_id,
     /// highest id on disk + 1)`, so the first one extends the lease above every file on disk
-    /// (ADR 0018 amendment 1).
+    /// (ADR 0018 amendment 1). Nothing is deleted before the first install of this
+    /// checkpointer: the chosen manifest may be readable but not durable (P0 rule).
     pub fn recovered(
         vfs: Arc<dyn Vfs>,
         current: ManifestV2,
@@ -971,7 +975,7 @@ impl CheckpointerV2 {
     /// the directory, and installs a manifest of full-state components at `header.visible_ts`
     /// with a `rebuild-required` derived entry per projection and index. Then retires the files
     /// the previous manifest referenced. Returns `false` without doing anything if the current
-    /// (durable) manifest is already at `header.visible_ts`. The caller runs
+    /// manifest (not an upgrade's synthesized one) is already at `header.visible_ts`. The caller runs
     /// [`CheckpointerV2::cleanup`] afterwards.
     ///
     /// # Errors
@@ -986,7 +990,9 @@ impl CheckpointerV2 {
         files: &mut dyn FullStateFiles,
     ) -> Result<bool> {
         let ts = header.visible_ts;
-        if self.durable && self.current.checkpoint_ts == ts {
+        // A no-op at the current manifest's timestamp, unless it is an upgrade's synthesized
+        // manifest (no files yet: the re-persist must write them).
+        if self.lease == Lease::Durable && self.current.checkpoint_ts == ts {
             return Ok(false);
         }
         mark(self.probe.as_ref(), Phase::CheckpointWrite);
@@ -1120,6 +1126,7 @@ pub fn bootstrap_v2(vfs: Arc<dyn Vfs>, probe: Option<PhaseProbe>) -> Result<Chec
     vfs.sync_dir()?;
     drop(file);
     let mut checkpointer = CheckpointerV2::with(vfs, manifest, 2, Lease::Durable, probe);
+    checkpointer.durable = true;
     checkpointer.stats.system_bytes = system.len;
     checkpointer.stats.manifest_bytes = bytes.len() as u64;
     checkpointer.stats.installs = 1;
