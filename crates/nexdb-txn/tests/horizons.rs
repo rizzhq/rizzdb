@@ -385,3 +385,42 @@ fn pending_compactions_are_cancelled() {
         );
     }
 }
+
+/// Review finding 1: GC of a single hot row with many versions holds the authority lock for
+/// at most `work_batch` versions, even when an old pin released while a younger one stays
+/// makes a long prefix of the chain reclaimable at once; reads at the young pin stay exact.
+#[test]
+fn gc_of_a_hot_row_is_bounded_per_hold() {
+    let (e, t) = engine_with(EngineConfig {
+        lock_stats: true,
+        work_batch: 7,
+        ..EngineConfig::default()
+    });
+    let mut tx = e.begin();
+    let id = tx.insert(t, row(1, 0)).unwrap();
+    tx.commit().unwrap();
+    let old = e.begin_read_only();
+    for v in 1..=100 {
+        update(&e, t, id, 1, v);
+    }
+    let young = e.begin_read_only();
+    for v in 101..=200 {
+        update(&e, t, id, 1, v);
+    }
+    assert_eq!(e.version_count(t), 201);
+    e.gc(); // the old pin holds everything
+    assert_eq!(e.version_count(t), 201);
+    drop(old);
+    let stats = e.gc();
+    assert_eq!(
+        stats.versions_removed, 100,
+        "all but the version visible at the young pin"
+    );
+    assert_eq!(e.version_count(t), 101);
+    assert_eq!(young.get(t, id).unwrap(), Some(row(1, 100)));
+    let locks: std::collections::BTreeMap<_, _> = e.lock_stats().into_iter().collect();
+    assert_eq!(locks[&nexdb_txn::LockClass::Authority].max_work, 7);
+    drop(young);
+    e.gc();
+    assert_eq!(e.version_count(t), 1);
+}

@@ -1032,6 +1032,24 @@ Clarifications made during implementation (added by implementation commits).
   (authorities plus the `DurableState` mirror) → 795 B/row after (−156 B/row, −16 %);
   projection 48 B/row and index 3 B/row unchanged; V4 ratio 1.065.
 
+**Code review of items 1–6a** (fixes decided by agent judgment (delegated 2026-11-02)):
+
+- Incremental GC (finding 1): `prune_row` finds the version visible at the horizon by binary
+  search and removes at most the step's remaining budget; a step's work is the versions
+  removed per entry visited (at least 1 per entry), capped at `max`. A row not finished in a
+  step keeps its change-list entry at the front. A chain left with only its tombstone drops
+  its key-set entry at once (the key cannot be read from it later; no snapshot at or above
+  the horizon sees the row). `Vec::drain` still moves the kept tail (a memory move, not
+  items walked). Reads (`get`, keys, `scan_chunk`, `key_range_chunk`) find the visible
+  version by binary search too.
+- Revocation (finding 2): `revoke_horizon_holder` revokes **every** read-only pin at the
+  version horizon in one call (revoking only some frees nothing), after checking all of them
+  for protection, both in registry holds of at most `WORK_BOUND` pins. This replaces "the
+  entry with the smallest `created`" of the design section: the order among pins at one
+  timestamp no longer matters.
+- `EngineInner::latest_versions` (finding 3) reads from a read-only pin; the trait's
+  provided `latest()` is documented as unpinned (quiescent authorities, unit tests only).
+
 ## Review log
 
 One row per finding from `/code-review` or human review. Every row needs a resolution before

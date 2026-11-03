@@ -57,9 +57,15 @@ fn size(row: Option<&Row>) -> u64 {
     row.map_or(0, |r| nexdb_log::codec::row_len(r) as u64)
 }
 
-/// The visible version of a chain at `ts`, `None` if absent or a tombstone.
+/// The version of a chain visible at `ts` (a tombstone included), by binary search: chains
+/// are strictly ascending in `commit_ts`, so a lookup costs O(log n), not the chain's length.
+fn version_at(chain: &[Version], ts: Timestamp) -> Option<&Version> {
+    chain[..chain.partition_point(|v| v.commit_ts <= ts)].last()
+}
+
+/// The visible row of a chain at `ts`, `None` if absent or a tombstone.
 fn visible_in(chain: &[Version], ts: Timestamp) -> Option<&Row> {
-    chain.iter().rev().find(|v| v.commit_ts <= ts)?.row.as_ref()
+    version_at(chain, ts)?.row.as_ref()
 }
 
 impl Versions {
@@ -72,46 +78,59 @@ impl Versions {
 
     /// P0's per-row rule at `horizon` (ADR 0006): keeps the version visible at the horizon
     /// unless it is a tombstone, and everything newer; a chain that becomes empty is removed
-    /// with its key-set entry. Idempotent.
+    /// with its key-set entry. Idempotent. Removes at most `max` versions (the oldest first,
+    /// so reads at or above `horizon` are unaffected by a partial step) and returns how many
+    /// it removed and whether reclaimable versions remain (review finding 1: the hold is
+    /// bounded by versions removed, not by the chain's length).
     fn prune_row(
         &mut self,
         def: &TableDef,
         row_id: RowId,
         horizon: Timestamp,
+        max: usize,
         stats: &mut GcStats,
-    ) {
+    ) -> (usize, bool) {
         let Some(chain) = self.rows.get_mut(&row_id) else {
-            return; // reclaimed by an earlier entry of the same row
+            return (0, false); // reclaimed by an earlier entry of the same row
         };
-        let visible = chain.iter().rposition(|v| v.commit_ts <= horizon);
-        let mut first_kept = visible.unwrap_or(0);
+        // The version visible at the horizon: binary search (chains are strictly ascending).
+        let visible = chain
+            .partition_point(|v| v.commit_ts <= horizon)
+            .checked_sub(1);
+        let mut reclaimable = visible.unwrap_or(0);
         if let Some(i) = visible
             && chain[i].row.is_none()
         {
-            first_kept = i + 1; // a tombstone visible at the horizon hides nothing
+            reclaimable = i + 1; // a tombstone visible at the horizon hides nothing
         }
-        if first_kept == 0 {
-            return;
+        if reclaimable == 0 {
+            return (0, false);
         }
+        let n = reclaimable.min(max.max(1));
         let key = chain
             .iter()
             .find_map(|v| v.row.as_ref())
             .map(|r| def.key_of(r).clone());
-        stats.versions_removed += first_kept;
-        chain.drain(..first_kept);
-        self.version_count -= first_kept;
+        stats.versions_removed += n;
+        chain.drain(..n);
+        self.version_count -= n;
+        // A chain left with only its tombstone (a partial step) no longer holds the key for
+        // any snapshot at or above the horizon, and the key could not be read from it later.
+        let holds_key = chain.iter().any(|v| v.row.is_some());
         if chain.is_empty() {
             self.rows.remove(&row_id);
             stats.rows_removed += 1;
-            if let Some(key) = key
-                && let Some(set) = self.keys.get_mut(&key)
-            {
-                set.remove(&row_id);
-                if set.is_empty() {
-                    self.keys.remove(&key);
-                }
+        }
+        if !holds_key
+            && let Some(key) = key
+            && let Some(set) = self.keys.get_mut(&key)
+        {
+            set.remove(&row_id);
+            if set.is_empty() {
+                self.keys.remove(&key);
             }
         }
+        (n, n < reclaimable)
     }
 
     /// Asserts (debug builds) that a read at `ts` is at or below `applied_through` (Phase 3
@@ -316,7 +335,7 @@ impl RefAuthority {
         };
         let ids: Vec<RowId> = v.rows.keys().copied().collect();
         for id in ids {
-            v.prune_row(&self.def, id, horizon, &mut stats);
+            v.prune_row(&self.def, id, horizon, usize::MAX, &mut stats);
         }
         stats
     }
@@ -427,7 +446,7 @@ impl Authority for RefAuthority {
             }
             walked += 1;
             last = Some(*id);
-            if let Some(version) = chain.iter().rev().find(|v| v.commit_ts <= ts)
+            if let Some(version) = version_at(chain, ts)
                 && let Some(row) = &version.row
             {
                 rows.push((*id, version.commit_ts, row.clone()));
@@ -461,21 +480,28 @@ impl Authority for RefAuthority {
             horizon,
             ..GcStats::default()
         };
-        let mut popped = 0;
-        while popped < max {
+        // Work: each entry visited costs the versions it removed, at least 1 (ADR 0019 items:
+        // change-list entries and versions removed); at most `max` per step.
+        let max = max.max(1);
+        let mut work = 0;
+        while work < max {
             let Some(change) = v.changes.front().copied() else {
                 break;
             };
             if change.commit_ts > horizon {
                 break; // carried over to a later horizon
             }
+            let (removed, left) =
+                v.prune_row(&self.def, change.row, horizon, max - work, &mut stats);
+            work += removed.max(1);
+            if left {
+                break; // the entry stays: the next step continues this row
+            }
             v.changes.pop_front();
             v.popped_cum = change.cum;
-            popped += 1;
-            v.prune_row(&self.def, change.row, horizon, &mut stats);
         }
         let more = v.changes.front().is_some_and(|c| c.commit_ts <= horizon);
-        guard.work(popped); // change-list entries (ADR 0019)
+        guard.work(work);
         PruneStep { stats, more }
     }
 

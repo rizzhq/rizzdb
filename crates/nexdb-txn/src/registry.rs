@@ -382,47 +382,89 @@ impl SnapshotRegistry {
         Timestamp::new(pin.state.horizon.load(Ordering::Relaxed))
     }
 
-    /// Revokes the read-only pin holding the version horizon if every pin at the horizon is a
-    /// read-only pin older than `guarantee`; the oldest-created such pin goes first (ADR 0017
-    /// amendment 2). Callers loop while over budget.
+    /// Revokes the read-only pins holding the version horizon if every pin at the horizon is a
+    /// read-only pin older than `guarantee` (ADR 0017 amendment 2). All of them go in one call
+    /// (revoking only some frees nothing), in registry holds of at most [`WORK_BOUND`] pins:
+    /// first the holders are checked (a protected one ends the call with `HolderProtected`
+    /// and nothing revoked), then removed (review finding 2: O(K) for K holders, not O(K²)).
+    /// Callers loop while over budget.
     pub fn revoke_horizon_holder(
         &self,
         visible: &AtomicU64,
         now: MonoTime,
         guarantee: Duration,
     ) -> Revocation {
-        let mut pins = self.pins();
-        let visible = visible.load(Ordering::Acquire);
-        let v = pins.horizons(visible).version.get();
-        let at = |map: &BTreeMap<(u64, u64), Entry>| {
-            map.range((v, 0)..=(v, u64::MAX))
-                .map(|((_, id), e)| (*id, e.kind, e.created))
-                .collect::<Vec<_>>()
-        };
-        let holders: Vec<(u64, PinKind, MonoTime)> = at(&pins.read_write)
-            .into_iter()
-            .chain(at(&pins.other))
-            .collect();
-        pins.work(holders.len());
-        if holders.is_empty() {
-            return Revocation::NothingPinned;
+        let protected =
+            |e: &Entry| e.kind != PinKind::ReadOnly || now.saturating_since(e.created) <= guarantee;
+        // Check, at most WORK_BOUND holders per hold, resuming after the last id checked.
+        let mut v = 0;
+        let mut after: Option<u64> = None;
+        loop {
+            let mut pins = self.pins();
+            let h = pins.horizons(visible.load(Ordering::Acquire)).version.get();
+            if after.is_some() && h != v {
+                after = None; // the horizon moved (holders dropped): check again
+            }
+            v = h;
+            if after.is_none() {
+                if pins
+                    .read_write
+                    .range((v, 0)..=(v, u64::MAX))
+                    .next()
+                    .is_some()
+                {
+                    pins.work(1);
+                    return Revocation::HolderProtected;
+                }
+                if pins.other.range((v, 0)..=(v, u64::MAX)).next().is_none() {
+                    pins.work(1);
+                    return Revocation::NothingPinned;
+                }
+            }
+            let start = after.map_or(0, |id| id.saturating_add(1));
+            let (mut checked, mut more) = (0, false);
+            for ((_, id), e) in pins.other.range((v, start)..=(v, u64::MAX)) {
+                if checked == WORK_BOUND {
+                    more = true;
+                    break;
+                }
+                checked += 1;
+                if protected(e) {
+                    pins.work(checked);
+                    return Revocation::HolderProtected;
+                }
+                after = Some(*id);
+            }
+            pins.work(checked.max(1));
+            if !more {
+                break;
+            }
         }
-        let protected = holders.iter().any(|(_, kind, created)| {
-            *kind != PinKind::ReadOnly || now.saturating_since(*created) <= guarantee
-        });
-        if protected {
-            return Revocation::HolderProtected;
+        // Revoke, at most WORK_BOUND per hold.
+        loop {
+            let mut pins = self.pins();
+            let visible = visible.load(Ordering::Acquire);
+            let window: Vec<(u64, bool)> = pins
+                .other
+                .range((v, 0)..=(v, u64::MAX))
+                .take(WORK_BOUND)
+                .map(|((_, id), e)| (*id, protected(e)))
+                .collect();
+            let entries: Vec<Entry> = window
+                .iter()
+                .filter(|(_, p)| !p)
+                .filter_map(|(id, _)| pins.remove(PinKind::ReadOnly, v, *id))
+                .collect();
+            pins.work(window.len().max(1));
+            pins.mark_excluded(&entries, visible);
+            self.revocations
+                .fetch_add(entries.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            // Done when the window was the last one, or a pin registered at `v` since the check
+            // is protected (it stays; revoking more would free nothing).
+            if window.len() < WORK_BOUND || entries.len() < window.len() {
+                break;
+            }
         }
-        let (id, _, _) = *holders
-            .iter()
-            .min_by_key(|(id, _, created)| (*created, *id))
-            .expect("non-empty");
-        let entry = pins
-            .remove(PinKind::ReadOnly, v, id)
-            .expect("a holder is registered");
-        pins.mark_excluded(&[entry], visible);
-        self.revocations
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Revocation::Revoked {
             ts: Timestamp::new(v),
         }
@@ -641,8 +683,9 @@ mod tests {
         assert_eq!(stats[&LockClass::Registry].max_work, WORK_BOUND as u64);
     }
 
-    /// Revocation outcomes (ADR 0017 amendment 2): only an old read-only pin at the version
-    /// horizon is revoked, oldest-created first; any other holder protects the pins above it.
+    /// Revocation outcomes (ADR 0017 amendment 2): only old read-only pins at the version
+    /// horizon are revoked, all of them at once; any other holder protects them and the pins
+    /// above them.
     #[test]
     fn revocation_outcomes() {
         const GUARANTEE: Duration = Duration::from_secs(100);
@@ -668,14 +711,10 @@ mod tests {
                 ts: Timestamp::new(2)
             }
         );
-        assert!(a.excluded() && !b.excluded(), "oldest-created first");
-        assert_eq!(
-            revoke(&r, &clock),
-            Revocation::Revoked {
-                ts: Timestamp::new(2)
-            }
+        assert!(
+            a.excluded() && b.excluded(),
+            "every holder at the horizon in one call (review finding 2)"
         );
-        assert!(b.excluded());
         assert_eq!(
             b.check_live().unwrap_err(),
             Error::SnapshotTooOld {
@@ -706,6 +745,41 @@ mod tests {
         assert!(above.excluded());
         assert_eq!(r.exclusions(), (0, 3));
         assert_eq!(r.pin_count(), 0);
+    }
+
+    /// 3 000 read-only holders at one timestamp are checked and revoked in one call, in
+    /// registry holds of at most 1 024 pins (review finding 2); a single young holder among
+    /// them protects all of them.
+    #[test]
+    fn many_holders_at_one_timestamp_are_revoked_in_bounded_holds() {
+        const GUARANTEE: Duration = Duration::from_secs(100);
+        let clock = SimClock::new();
+        let visible = AtomicU64::new(1);
+        let locks = std::sync::Arc::new(LockStats::new(true));
+        let r = SnapshotRegistry::with_locks(locks.clone());
+        let pins: Vec<SnapshotPin> = (0..3_000)
+            .map(|_| SnapshotRegistry::pin_current(&r, &visible, RO, &*clock))
+            .collect();
+        clock.advance(GUARANTEE * 2);
+        let young = SnapshotRegistry::pin_current(&r, &visible, RO, &*clock);
+        visible.store(4, Ordering::Release);
+        assert_eq!(
+            r.revoke_horizon_holder(&visible, clock.now(), GUARANTEE),
+            Revocation::HolderProtected
+        );
+        assert!(pins.iter().all(|p| !p.excluded()), "nothing revoked");
+        drop(young);
+        assert_eq!(
+            r.revoke_horizon_holder(&visible, clock.now(), GUARANTEE),
+            Revocation::Revoked {
+                ts: Timestamp::new(1)
+            }
+        );
+        assert!(pins.iter().all(SnapshotPin::excluded));
+        assert_eq!(r.pin_count(), 0);
+        assert_eq!(r.exclusions(), (0, 3_000));
+        let stats: BTreeMap<_, _> = locks.snapshot().into_iter().collect();
+        assert_eq!(stats[&LockClass::Registry].max_work, WORK_BOUND as u64);
     }
 
     #[test]

@@ -110,7 +110,9 @@ pub trait Authority: Send + Sync {
     /// Sets coverage to `[visible_ts, visible_ts]` after recovery.
     fn finish_recovery(&self, visible_ts: Timestamp);
     /// The latest committed version of every live row with its commit timestamp, in `RowId`
-    /// order (tests and measurements), read in chunks at `applied_through`.
+    /// order, read in chunks at `applied_through`. Unpinned: only for an authority no commit
+    /// or GC step changes meanwhile (unit tests); the engine's `latest_versions` reads from a
+    /// pin instead (review finding 3).
     fn latest(&self) -> Vec<(RowId, Timestamp, Row)> {
         let ts = self.coverage().upper;
         let mut rows = Vec::new();
