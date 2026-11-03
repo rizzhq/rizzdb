@@ -838,20 +838,28 @@ impl<'e> Txn<'e> {
         (Ok(Some(commit_ts)), Some(decided))
     }
 
-    /// Pipeline phase 1, outside the commit section: each written table's admission check
-    /// ([`Authority::admit_write`]), then the record's mutations and each write's key (at the
-    /// snapshot's catalog version, which the transaction's checks used).
+    /// Pipeline phase 1, outside the commit section: the liveness check, each written table's
+    /// admission check ([`Authority::admit_write`]), the liveness check again (an admission
+    /// may wait, item 6's write stall: a transaction that expired meanwhile fails before it
+    /// queues for the commit mutex; the commit section checks once more), then the record's
+    /// mutations and each write's key (at the snapshot's catalog version, which the
+    /// transaction's checks used).
     ///
     /// # Errors
     ///
-    /// An admission check's error (Phase 13b: `StorageCorrupted` for a table with a corrupt
-    /// tree, `Io`, and from item 6 `WriteStalled`). Nothing was written and the commit mutex
-    /// was not taken: the database is unchanged, and `Io` and `WriteStalled` are retryable.
+    /// `SnapshotTooOld` if the pin is excluded or past the read-write age limit, before or
+    /// after the admissions (so an expired transaction never reports an admission error); an
+    /// admission check's error (Phase 13b: `StorageCorrupted` for a table with a corrupt tree,
+    /// `Io`, and from item 6 `WriteStalled`). Nothing was written and the commit mutex was
+    /// not taken: the database is unchanged; after `Io` or `WriteStalled` the caller may retry
+    /// with a new transaction.
     fn prepare(&self) -> Result<Prepared> {
+        self.enter()?;
         let tables: BTreeSet<TableId> = self.writes.keys().map(|(t, _)| *t).collect();
         for t in tables {
             self.authority_of(t).admit_write()?;
         }
+        self.enter()?;
         let keys: Vec<Value> = {
             let store = self.engine.store_read();
             self.writes

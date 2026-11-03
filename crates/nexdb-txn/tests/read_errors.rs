@@ -11,7 +11,8 @@ use std::sync::Arc;
 use nexdb_core::{
     ColumnDef, ColumnId, DataType, Error, KeyRange, Row, RowId, TableDefInput, TableId, Value,
 };
-use nexdb_log::SimVfs;
+use nexdb_log::files::{file_name, parse_file_name};
+use nexdb_log::{SimVfs, Vfs};
 use nexdb_txn::testing::ReadFaults;
 use nexdb_txn::{Engine, EngineConfig, Lifecycle, SimClock};
 
@@ -66,12 +67,25 @@ fn config(faults: &Arc<ReadFaults>, clock: &Arc<SimClock>) -> EngineConfig {
 }
 
 fn setup() -> Setup {
+    setup_ordered(false)
+}
+
+/// `other_first`: `other` gets the lower `TableId`, so a checkpoint writes its file before it
+/// reads the faulted table.
+fn setup_ordered(other_first: bool) -> Setup {
     let vfs = Arc::new(SimVfs::new(13));
     let faults = ReadFaults::new(FAULTY);
     let clock = SimClock::new();
     let engine = Engine::create(vfs.clone(), config(&faults, &clock)).unwrap();
-    let (faulty, _) = engine.create_table(kv(FAULTY)).unwrap();
-    let (other, _) = engine.create_table(kv(OTHER)).unwrap();
+    let (faulty, other) = if other_first {
+        let (other, _) = engine.create_table(kv(OTHER)).unwrap();
+        let (faulty, _) = engine.create_table(kv(FAULTY)).unwrap();
+        (faulty, other)
+    } else {
+        let (faulty, _) = engine.create_table(kv(FAULTY)).unwrap();
+        let (other, _) = engine.create_table(kv(OTHER)).unwrap();
+        (faulty, other)
+    };
     let mut tx = engine.begin();
     let faulty_ids = (0..3)
         .map(|k| tx.insert(faulty, row(k, k)).unwrap())
@@ -133,30 +147,221 @@ fn txn_reads_and_writes_surface_the_read_error() {
     assert_eq!(tx.get(o, s.other_ids[0]).unwrap(), Some(row(0, 7)));
 }
 
-/// A pin excluded while its read fails reports `SnapshotTooOld`, not the read error: `Txn`
-/// reads return an error only after the read guard's leave check.
-#[test]
-fn an_excluded_reader_reports_snapshot_too_old_before_the_read_error() {
-    let s = Arc::new(setup());
-    let weak = Arc::downgrade(&s);
-    s.faults.set_on_read(Some(Arc::new(move || {
-        // The read-write age limit passes during the read, and GC's horizon computation
-        // excludes the pin.
+/// A hook that passes the read-write age limit and lets GC's horizon computation exclude
+/// every pin older than that (run inside a faulted read or an admission check).
+fn excluding_hook(s: &Arc<Setup>) -> nexdb_txn::testing::ReadHook {
+    let weak = Arc::downgrade(s);
+    Arc::new(move || {
         if let Some(s) = weak.upgrade() {
             let limit = EngineConfig::default().pin_policy.read_write_limit;
             s.clock.advance(limit + std::time::Duration::from_nanos(1));
             let _ = s.engine.horizons();
         }
-    })));
-    s.faults.fail_reads(true);
-    let tx = s.engine.begin();
-    let read_ts = tx.snapshot().read_ts;
-    match tx.get(s.faulty, s.faulty_ids[0]) {
+    })
+}
+
+fn assert_too_old<T: std::fmt::Debug>(r: Result<T, Error>, read_ts: nexdb_core::Timestamp) {
+    match r {
         Err(Error::SnapshotTooOld { requested, .. }) => assert_eq!(requested, read_ts),
         other => panic!("expected SnapshotTooOld, got {other:?}"),
     }
+}
+
+/// A pin excluded while its read fails reports `SnapshotTooOld`, not the read error: `Txn`
+/// reads, and the writes that read (insert's uniqueness check, update, delete), return an
+/// error only after the read guard's leave check, and a failed write buffers nothing.
+#[test]
+fn an_excluded_reader_reports_snapshot_too_old_before_the_read_error() {
+    let s = Arc::new(setup());
+    s.faults.set_on_read(Some(excluding_hook(&s)));
+    s.faults.fail_reads(true);
+    let (f, ids) = (s.faulty, &s.faulty_ids);
+    // A fresh transaction per operation: each pin is excluded inside its own failing read.
+    for op in 0..4 {
+        let mut tx = s.engine.begin();
+        let read_ts = tx.snapshot().read_ts;
+        match op {
+            0 => assert_too_old(tx.get(f, ids[0]), read_ts),
+            1 => assert_too_old(tx.insert(f, row(9, 9)), read_ts),
+            2 => assert_too_old(tx.update(f, ids[0], row(0, 7)), read_ts),
+            _ => assert_too_old(tx.delete(f, ids[1]), read_ts),
+        }
+        assert!(!tx.has_writes(), "op {op}: nothing buffered");
+    }
     s.faults.set_on_read(None);
     assert!(!s.engine.poisoned());
+}
+
+/// `prepare` checks liveness before the admission checks and again after them (an admission
+/// may wait, item 6's stall): an expired transaction reports `SnapshotTooOld`, never the
+/// admission's error, and a pin excluded during the admission is not committed.
+#[test]
+fn prepare_checks_liveness_around_the_admission() {
+    let s = Arc::new(setup());
+    let (f, o) = (s.faulty, s.other);
+    let limit = EngineConfig::default().pin_policy.read_write_limit;
+    // Expired before commit, admission armed: SnapshotTooOld, not Io.
+    s.faults.fail_admit(true);
+    let mut tx = s.engine.begin();
+    let read_ts = tx.snapshot().read_ts;
+    tx.insert(f, row(20, 20)).unwrap();
+    s.clock.advance(limit + std::time::Duration::from_nanos(1));
+    let before = s.engine.visible_ts();
+    assert_too_old(tx.commit(), read_ts);
+    s.faults.fail_admit(false);
+    // Excluded during the admission (which succeeds): SnapshotTooOld, nothing committed.
+    s.faults.set_on_admit(Some(excluding_hook(&s)));
+    let mut tx = s.engine.begin();
+    let read_ts = tx.snapshot().read_ts;
+    tx.insert(f, row(21, 21)).unwrap();
+    tx.update(o, s.other_ids[0], row(0, 8)).unwrap();
+    assert_too_old(tx.commit(), read_ts);
+    s.faults.set_on_admit(None);
+    assert_eq!(s.engine.visible_ts(), before, "nothing committed");
+    let tx = s.engine.begin();
+    assert_eq!(tx.get_by_pk(f, &Value::Int64(20)).unwrap(), None);
+    assert_eq!(tx.get_by_pk(f, &Value::Int64(21)).unwrap(), None);
+    assert_eq!(tx.get(o, s.other_ids[0]).unwrap(), Some(row(0, 0)));
+    assert!(!s.engine.poisoned());
+}
+
+/// Index queries over the faulted table: a dirty candidate's recheck (`index_lookup`,
+/// `facet_counts`) and the row-store fetch of an index scan without a covering projection
+/// (`fetch_from_store`) return the read error; an id-only scan needs no read and answers;
+/// nothing is poisoned and the answers are exact once the fault is gone.
+#[test]
+fn index_queries_surface_read_errors_of_rechecks_and_fetches() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let s = setup();
+    let (e, f) = (&s.engine, s.faulty);
+    let (i, _) = e.create_index("i", f, ColumnId::new(1)).unwrap();
+    for _ in 0..16 {
+        if e.index_lifecycle(i) == Some(Lifecycle::Attached) {
+            break;
+        }
+        e.maintain();
+    }
+    assert_eq!(e.index_lifecycle(i), Some(Lifecycle::Attached));
+    // Row 0 moves from v = 0 to v = 5: dirty (a candidate of both values, rechecked).
+    let mut tx = e.begin();
+    tx.update(f, s.faulty_ids[0], row(0, 5)).unwrap();
+    tx.commit().unwrap();
+    s.faults.fail_reads(true);
+    let tx = e.begin_read_only();
+    let failures = s.faults.failures();
+    let rechecked = e.index_stats().rechecked.load(Relaxed);
+    assert!(is_injected(
+        &tx.index_lookup(i, &Value::Int64(0)).unwrap_err()
+    ));
+    assert!(is_injected(&tx.facet_counts(i).unwrap_err()));
+    assert_eq!(
+        s.faults.failures(),
+        failures + 2,
+        "one failing recheck each"
+    );
+    // v = 1 has a clean candidate only: no recheck; the fetch of its values fails.
+    let fetches = e.index_stats().store_fetches.load(Relaxed);
+    assert!(is_injected(
+        &tx.index_scan(i, &Value::Int64(1), &[ColumnId::ZERO])
+            .unwrap_err()
+    ));
+    assert_eq!(
+        e.index_stats().store_fetches.load(Relaxed),
+        fetches + 1,
+        "the error came from the row-store fetch"
+    );
+    assert_eq!(
+        tx.index_scan(i, &Value::Int64(1), &[]).unwrap().row_ids,
+        vec![s.faulty_ids[1]],
+        "exact ids without a read"
+    );
+    assert_eq!(s.faults.failures(), failures + 3);
+    assert_eq!(e.index_stats().rechecked.load(Relaxed), rechecked);
+    assert!(!e.poisoned());
+    drop(tx);
+    s.faults.fail_reads(false);
+    let tx = e.begin_read_only();
+    assert!(tx.index_lookup(i, &Value::Int64(0)).unwrap().is_empty());
+    assert_eq!(
+        tx.index_lookup(i, &Value::Int64(5)).unwrap(),
+        vec![(s.faulty_ids[0], row(0, 5))]
+    );
+    assert_eq!(
+        tx.facet_counts(i).unwrap(),
+        vec![
+            (Value::Int64(1), 1),
+            (Value::Int64(2), 1),
+            (Value::Int64(5), 1)
+        ]
+    );
+    assert_eq!(
+        tx.index_scan(i, &Value::Int64(1), &[ColumnId::ZERO])
+            .unwrap()
+            .row_ids,
+        vec![s.faulty_ids[1]]
+    );
+}
+
+/// A projection compaction whose build fails with a read error is not retried at once: the
+/// task step reports no progress (no busy loop on `Progress`), the next attempt waits for
+/// `rebuild_backoff × 2^(k−1)` (clock seam), and the compaction installs once reads succeed.
+#[test]
+fn a_failed_projection_compaction_backs_off() {
+    use nexdb_txn::Step;
+    use std::sync::atomic::Ordering::Relaxed;
+    let s = setup();
+    let (e, f) = (&s.engine, s.faulty);
+    let (p, _) = e
+        .create_projection("p", f, vec![ColumnId::ZERO, ColumnId::new(1)])
+        .unwrap();
+    for _ in 0..16 {
+        if e.projection_lifecycle(p) == Some(Lifecycle::Attached) {
+            break;
+        }
+        e.maintain();
+    }
+    assert_eq!(e.projection_lifecycle(p), Some(Lifecycle::Attached));
+    while e.maintain() == Step::Progress {}
+    let stats = e.projection_stats();
+    let compactions = stats.compactions.load(Relaxed);
+    let backoff = EngineConfig::default().rebuild_backoff;
+    s.faults.fail_reads(true);
+    e.compact(p);
+    assert_eq!(e.maintain(), Step::Idle, "a failed build is no progress");
+    assert_eq!(stats.failed_builds.load(Relaxed), 1);
+    for _ in 0..100 {
+        assert_eq!(e.maintain(), Step::Idle, "backing off");
+    }
+    assert_eq!(
+        stats.failed_builds.load(Relaxed),
+        1,
+        "no retry before the backoff"
+    );
+    // The k-th consecutive failure waits rebuild_backoff × 2^(k−1).
+    s.clock.advance(backoff);
+    assert_eq!(e.maintain(), Step::Idle);
+    assert_eq!(stats.failed_builds.load(Relaxed), 2);
+    s.clock.advance(backoff);
+    assert_eq!(e.maintain(), Step::Idle);
+    assert_eq!(stats.failed_builds.load(Relaxed), 2, "doubled backoff");
+    s.clock.advance(backoff);
+    assert_eq!(e.maintain(), Step::Idle);
+    assert_eq!(stats.failed_builds.load(Relaxed), 3);
+    assert!(!e.poisoned());
+    // The projection keeps answering from its delta meanwhile.
+    assert_eq!(
+        e.begin_read_only()
+            .scan_projection(p, None)
+            .unwrap()
+            .row_ids,
+        s.faulty_ids
+    );
+    s.faults.fail_reads(false);
+    s.clock.advance(backoff * 4);
+    assert_eq!(e.maintain(), Step::Progress, "the pending request runs");
+    assert_eq!(stats.compactions.load(Relaxed), compactions + 1);
+    assert_eq!(stats.failed_builds.load(Relaxed), 3);
+    assert_eq!(e.maintain(), Step::Idle);
 }
 
 /// `Txn::commit`'s `prepare` fails before the commit mutex: nothing is written (no
@@ -268,33 +473,85 @@ fn builds_count_a_read_error_as_a_failed_attempt() {
     assert_eq!(tx.scan_projection(p, None).unwrap().row_ids.len(), 3);
 }
 
-/// A checkpoint whose table read fails returns the error and installs nothing; the next one
-/// succeeds and a reopen reads the data back. GC runs with the faulted table (its passes do
-/// not read the reference authority).
-#[test]
-fn a_checkpoint_read_error_installs_nothing() {
-    let s = setup();
+/// The id-named files in the directory.
+fn id_files(vfs: &SimVfs) -> std::collections::BTreeSet<String> {
+    vfs.list()
+        .unwrap()
+        .into_iter()
+        .filter(|n| parse_file_name(n).is_some())
+        .collect()
+}
+
+/// The id-named files `engine`'s current manifest references.
+fn referenced(engine: &Engine) -> std::collections::BTreeSet<String> {
+    engine
+        .current_manifest()
+        .files()
+        .map(|(k, f)| file_name(f.id, k))
+        .collect()
+}
+
+/// A checkpoint whose table read fails returns the error and installs nothing; the files the
+/// attempt created are retired and deleted by the next checkpoint's cleanup (the directory
+/// then holds exactly the referenced id-named files); a reopen reads the data back. GC runs
+/// with the faulted table (its passes do not read the reference authority). `other_first`:
+/// the mixed case, where the other table's file was written before the faulted table's read
+/// failed.
+fn checkpoint_read_error_installs_nothing(other_first: bool) {
+    let s = setup_ordered(other_first);
     let e = &s.engine;
+    let mut tx = e.begin();
+    tx.update(s.other, s.other_ids[0], row(0, 3)).unwrap();
+    tx.commit().unwrap();
     let manifest = e.current_manifest();
+    let before = id_files(&s.vfs);
     s.faults.fail_reads(true);
     assert!(is_injected(&e.checkpoint().unwrap_err()));
     assert_eq!(e.current_manifest(), manifest, "nothing installed");
+    let attempt: Vec<String> = id_files(&s.vfs).difference(&before).cloned().collect();
+    assert!(
+        attempt.iter().any(|n| n.ends_with(".sys")),
+        "the system file was written: {attempt:?}"
+    );
+    assert_eq!(
+        attempt.iter().filter(|n| n.ends_with(".tbl")).count(),
+        usize::from(other_first),
+        "the other table's file is written only before the failing read: {attempt:?}"
+    );
     assert!(!e.poisoned());
     e.gc();
     s.faults.fail_reads(false);
     e.checkpoint().unwrap();
     assert!(e.current_manifest().checkpoint_ts > manifest.checkpoint_ts);
+    let now = id_files(&s.vfs);
+    for f in &attempt {
+        assert!(!now.contains(f), "{f} of the failed attempt deleted");
+    }
+    assert_eq!(now, referenced(e), "exactly the referenced files");
     let Setup {
         vfs,
         faults,
         clock,
         engine,
         faulty,
+        other,
+        other_ids,
         ..
     } = s;
     drop(engine);
     let e = Engine::open(vfs, config(&faults, &clock)).unwrap();
     assert_eq!(e.begin().scan(faulty).unwrap().len(), 3);
+    assert_eq!(e.begin().get(other, other_ids[0]).unwrap(), Some(row(0, 3)));
+}
+
+#[test]
+fn a_checkpoint_read_error_installs_nothing() {
+    checkpoint_read_error_installs_nothing(false);
+}
+
+#[test]
+fn a_checkpoint_failing_after_another_tables_file_retires_it() {
+    checkpoint_read_error_installs_nothing(true);
 }
 
 /// Recovery's validation reads (an update replayed from the WAL reads the superseded row):

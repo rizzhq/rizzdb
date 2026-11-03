@@ -183,8 +183,8 @@ pub enum Error {
     /// A commit waited `stall_timeout` for a write stall of an LSM table to clear (too many
     /// frozen memtables or L0 runs, or the write buffer full; Phase 13b spec, "Storage tasks,
     /// stalls and the flushing rule"). Raised by `Txn::commit` before the commit section:
-    /// nothing was written, the transaction is unchanged and may be retried; nothing is
-    /// poisoned.
+    /// nothing was written and nothing is poisoned; `commit` consumed the transaction, so a
+    /// retry runs the work again in a new transaction (as after `WriteConflict`).
     #[error("write stalled on table {table}: {reason}")]
     WriteStalled {
         /// The table whose stall did not clear.

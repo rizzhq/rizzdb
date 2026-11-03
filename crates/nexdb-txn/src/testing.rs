@@ -111,6 +111,7 @@ pub struct ReadFaults {
     admit: std::sync::atomic::AtomicBool,
     failures: std::sync::atomic::AtomicU64,
     on_read: std::sync::Mutex<Option<ReadHook>>,
+    on_admit: std::sync::Mutex<Option<ReadHook>>,
 }
 
 /// Runs inside a faulted read, before it fails (deterministic interleavings).
@@ -136,7 +137,17 @@ impl ReadFaults {
             admit: std::sync::atomic::AtomicBool::new(false),
             failures: std::sync::atomic::AtomicU64::new(0),
             on_read: std::sync::Mutex::new(None),
+            on_admit: std::sync::Mutex::new(None),
         })
+    }
+
+    /// Sets a hook that runs inside every admission check of the table, armed or not
+    /// (stands in for a wait in `admit_write`, such as item 6's write stall).
+    pub fn set_on_admit(&self, hook: Option<ReadHook>) {
+        *self
+            .on_admit
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
     }
 
     /// Sets a hook that runs inside every faulted read, before it fails.
@@ -232,6 +243,15 @@ mod faulty {
             self.inner.supports_updates()
         }
         fn admit_write(&self) -> Result<()> {
+            let hook = self
+                .faults
+                .on_admit
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            if let Some(hook) = hook {
+                hook();
+            }
             if self.faults.admit.load(std::sync::atomic::Ordering::SeqCst) {
                 self.faults
                     .failures

@@ -658,13 +658,16 @@ A read error never poisons the engine. New `nexdb_core::Error` variants:
   again; a compaction that meets it stops for that tree (`LsmStats::corrupt_trees`) so it never
   rewrites around it.
 - `WriteStalled { table: TableId, reason: String }`: a commit waited `stall_timeout` for a stall to
-  clear (below). Nothing was written; the transaction may be retried.
+  clear (below). Nothing was written; `commit()` consumed the transaction, so a retry runs the
+  work again in a new transaction (as after `WriteConflict`).
 
 **`Txn::prepare` gains error paths** (review 13b-19): the stall wait (`WriteStalled`), the
 corrupt-table check (`StorageCorrupted`, below) and a help step's I/O (`Io`). All run before the
-commit mutex is taken and before anything is written: the transaction is unchanged, `commit()`
-returns the error, `Io` and `WriteStalled` are retryable, nothing is poisoned (no
-`CommitOutcomeUnknown`).
+commit mutex is taken and before anything is written: the database is unchanged, `commit()`
+returns the error (its transaction is consumed), `Io` and `WriteStalled` are retryable with a new
+transaction, nothing is poisoned (no `CommitOutcomeUnknown`). The liveness check runs before
+the admission checks and again after them (they may wait), so an expired or excluded
+transaction reports `SnapshotTooOld`, never an admission error.
 
 **Corrupt trees** (review 13b-11): once a table's tree is in `corrupt_trees`, commits that write
 that table fail fast in `prepare` with its `StorageCorrupted` (its memtables could never be
@@ -1099,15 +1102,21 @@ Clarifications made during implementation (added by implementation commits).
    buffered. Index paths (`committed_matches`, rechecks, `fetch_from_store`, facets, the scan
    fallbacks) and the projection scan fallback propagate. `SyncBuild::build` returns
    `Result`: an error is a failed attempt exactly like a panic (`build_failures`, backoff,
-   `max_rebuilds`). A projection compaction whose build fails is abandoned and re-requested
-   (new `ProjectionStats::failed_builds`). An index prune pass ends at a keep-set read error
+   `max_rebuilds`). A projection compaction whose build fails is abandoned, stays requested and
+   **backs off** (new `ProjectionStats::failed_builds`; review of item 1): the `k`-th consecutive
+   failure delays the next attempt by `rebuild_backoff × 2^(k−1)` (clock seam, no terminal
+   state: compaction is optional and the projection answers from its delta), and the task step
+   reports no progress while it backs off, so a permanent read error never makes the executor
+   loop on `Step::Progress`. An index prune pass ends at a keep-set read error
    (new `IndexStats::prune_read_errors`; the next pass reselects the batch). The checkpoint
    source and `write_full_state` propagate (the checkpoint fails, its files are retired).
    Recovery's `RowLookup::Error` is `nexdb_core::Error`: a validation read error fails
    `Engine::open` with it whatever the invalid-record policy (13a's outer error). The query
    crate reads only through `Txn`, whose methods already returned `Result`: no change there.
-3. **`Txn::prepare` returns `Result`** and runs a new `Authority::admit_write()` (default
-   `Ok`) for every written table before building the record; `commit` returns its error before
+3. **`Txn::prepare` returns `Result`**: the liveness check (`enter`: excluded or past the
+   read-write age limit → `SnapshotTooOld`), a new `Authority::admit_write()` (default `Ok`) for
+   every written table, the liveness check again (review of item 1: an admission may wait, item
+   6's stall; the commit section checks once more), then the record; `commit` returns its error before
    the commit mutex is taken (no timestamp, nothing written, nothing poisoned; the
    transaction's writes are discarded with it and the caller retries with a new transaction,
    as after `WriteConflict`). Item 6 implements the corrupt-tree fast fail in the LSM
@@ -1116,8 +1125,11 @@ Clarifications made during implementation (added by implementation commits).
 5. **Test authority:** `testing::ReadFaults` (`EngineConfig::read_faults`, doc-hidden) wraps the
    named table's authority at creation and at recovery; armed, it fails every read with
    `StorageCorrupted` (and `write_checkpoint`, after allocating an id) and `admit_write` with
-   `Io`, with an optional hook inside the failing read. Tests: `tests/read_errors.rs` (Txn
-   reads and writes, excluded reader, admission, builds, checkpoint, recovery) and
+   `Io`, with optional hooks inside the failing read and inside every admission check. Tests:
+   `tests/read_errors.rs` (Txn reads and writes, the excluded reader for reads, insert, update
+   and delete, liveness around the admission, admission, builds, the projection compaction's
+   backoff, index rechecks and row-store fetches, checkpoint failures with the attempt's files
+   deleted by the next cleanup, also after another table's file was written, recovery) and
    `index::tests::a_read_error_ends_an_index_prune_pass`. GC passes read no reference or
    columnar authority, so with faults armed `gc()` runs (asserted); the LSM's flush and
    compaction reads come with items 4–6.
