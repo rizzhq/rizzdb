@@ -1,4 +1,5 @@
-//! Column projection lifecycle and maintenance (Phase 4 spec, "Lifecycle", "Compaction").
+//! Column projection lifecycle and maintenance (Phase 4 spec, "Lifecycle", "Compaction"), and
+//! the projection read paths of [`Txn`] (Phase 11 item 4).
 //!
 //! `maintain()` is the only code that changes a projection's structure. Locks: the projection map
 //! is a leaf; the store lock and a projection lock are never held together.
@@ -6,10 +7,10 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicUsize;
 
-use nexdb_column::{DeltaStore, Segment};
+use nexdb_column::{DeltaStore, Overlay, Segment};
 use nexdb_core::{
-    ColumnId, DataType, ProjectionDef, ProjectionId, Row, RowId, SnapshotInterval, TableDef,
-    Timestamp, Value,
+    Batch, ColumnId, DataType, Error, PartitionId, ProjectionDef, ProjectionId, Result, Row, RowId,
+    SnapshotInterval, TableDef, Timestamp, Value, ValueRange,
 };
 use nexdb_log::{MutationOp, Record};
 
@@ -18,6 +19,7 @@ use crate::locks::LockClass;
 use crate::registry::SnapshotPin;
 use crate::stream::Subscription;
 use crate::sync::{Arc, Ordering, RwLock, read};
+use crate::txn::{Txn, WriteOp};
 
 /// Lifecycle of a projection (shared with Phase 5 indexes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -352,6 +354,28 @@ impl EngineInner {
         }
     }
 
+    /// Cancels every pending compaction for which `cancel(pin age, pin ts)` holds, dropping
+    /// its maintenance pin (Phase 10 spec, review finding 3); returns how many.
+    pub(crate) fn cancel_compactions(
+        &self,
+        cancel: impl Fn(std::time::Duration, Timestamp) -> bool,
+    ) -> u64 {
+        let now = self.clock().now();
+        let n = self
+            .projection_states()
+            .iter()
+            .filter(|state| {
+                cancel_pending(&self.locks, state, |pin| {
+                    cancel(now.saturating_since(pin.created()), pin.ts())
+                })
+            })
+            .count() as u64;
+        self.retention
+            .cancelled_compactions
+            .fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+        n
+    }
+
     /// Requests a compaction of `p` (performed by maintenance in two steps).
     /// A cancelled compaction (see [`cancel_pending`]) must be requested again.
     pub(crate) fn request_compaction(&self, p: ProjectionId) {
@@ -370,6 +394,246 @@ impl EngineInner {
     pub(crate) fn projection_state(&self, p: ProjectionId) -> Option<Arc<RwLock<ProjectionState>>> {
         // The map lock is not an ADR 0019 subject: untimed.
         read(&self.projections).get(&p).cloned()
+    }
+}
+
+/// Projection read paths of [`Txn`] (Phase 11 item 4: split out of `txn.rs`, unchanged).
+impl Txn<'_> {
+    /// Resolves and validates a projection scan: projection in the snapshot's catalog, then the
+    /// filter column (must be projected) and its type.
+    fn projection_query(
+        &self,
+        p: ProjectionId,
+        filter: Option<&ValueRange>,
+    ) -> Result<(ProjectionDef, Vec<DataType>, Option<usize>)> {
+        let store = self.engine.store_read();
+        let def = store
+            .catalog
+            .projection_def(self.snapshot.catalog_version, p)?
+            .clone();
+        let table = store
+            .catalog
+            .table_def(self.snapshot.catalog_version, def.table)?;
+        let types = def
+            .columns
+            .iter()
+            .map(|c| table.columns[c.index()].data_type)
+            .collect();
+        let position = match filter {
+            None => None,
+            Some(f) => {
+                let pos = def
+                    .columns
+                    .iter()
+                    .position(|c| *c == f.column)
+                    .ok_or_else(|| Error::InvalidSchema {
+                        message: "filter column is not in the projection".to_owned(),
+                    })?;
+                f.validate(table.columns[f.column.index()].data_type)?;
+                Some(pos)
+            }
+        };
+        Ok((def, types, position))
+    }
+
+    /// The write-set overlay for projected rows: own rows of the table are removed, then own
+    /// inserted and updated rows are added projected and filtered.
+    fn overlay_projected(
+        &self,
+        def: &ProjectionDef,
+        rows: Vec<(RowId, Vec<Value>)>,
+        filter: Option<(usize, &ValueRange)>,
+    ) -> Vec<(RowId, Vec<Value>)> {
+        let mut out: BTreeMap<RowId, Vec<Value>> = rows.into_iter().collect();
+        for ((t, id), op) in &self.writes {
+            if *t != def.table {
+                continue;
+            }
+            out.remove(id);
+            if let WriteOp::Insert(row) | WriteOp::Update(row) = op {
+                let values = project(&def.columns, row);
+                if filter.is_none_or(|(c, f)| f.matches(&values[c])) {
+                    out.insert(*id, values);
+                }
+            }
+        }
+        out.into_iter().collect()
+    }
+
+    /// The transaction's own writes to the projection's table, projected (Phase 7b spec).
+    fn projected_overlay(&self, def: &ProjectionDef) -> Overlay {
+        self.writes
+            .range((def.table, RowId::new(PartitionId::ZERO, 0))..)
+            .take_while(|((t, _), _)| *t == def.table)
+            .map(|((_, id), op)| {
+                let values = match op {
+                    WriteOp::Insert(row) | WriteOp::Update(row) => Some(project(&def.columns, row)),
+                    WriteOp::Delete(_) => None,
+                };
+                (*id, values)
+            })
+            .collect()
+    }
+
+    /// Projection scan through the column path (ADR 0007); `NotCovered` if the projection cannot
+    /// answer this snapshot. Rows in `RowId` order, with the write-set overlay.
+    pub(crate) fn scan_projection_unguarded(
+        &self,
+        p: ProjectionId,
+        filter: Option<&ValueRange>,
+    ) -> Result<Batch> {
+        let (def, _, position) = self.projection_query(p, filter)?;
+        let all: Vec<usize> = (0..def.columns.len()).collect();
+        self.scan_positions(p, &def, &all, position.zip(filter))
+    }
+
+    /// [`Txn::scan_projection`] returning only `columns` (projected columns, in this order;
+    /// Phase 7b spec, "Transaction API"); only they are decoded.
+    pub(crate) fn scan_projection_columns_unguarded(
+        &self,
+        p: ProjectionId,
+        columns: &[ColumnId],
+        filter: Option<&ValueRange>,
+    ) -> Result<Batch> {
+        let (def, _, position) = self.projection_query(p, filter)?;
+        let positions = columns
+            .iter()
+            .map(|c| {
+                def.columns
+                    .iter()
+                    .position(|x| x == c)
+                    .ok_or_else(|| Error::InvalidSchema {
+                        message: "column is not in the projection".to_owned(),
+                    })
+            })
+            .collect::<Result<Vec<usize>>>()?;
+        self.scan_positions(p, &def, &positions, position.zip(filter))
+    }
+
+    fn scan_positions(
+        &self,
+        p: ProjectionId,
+        def: &ProjectionDef,
+        positions: &[usize],
+        filter: Option<(usize, &ValueRange)>,
+    ) -> Result<Batch> {
+        let overlay = self.projected_overlay(def);
+        let state = self
+            .engine
+            .projection_state(p)
+            .ok_or(Error::UnknownProjection { projection: p })?;
+        let ts = self.snapshot.read_ts;
+        let mut s = self.engine.locks.read(&state, LockClass::Projection);
+        let coverage = s.coverage();
+        let Some(segment) = s
+            .segment
+            .clone()
+            .filter(|_| coverage.is_some_and(|c| c.contains(ts)))
+        else {
+            return Err(Error::NotCovered {
+                table: def.table,
+                requested: ts,
+                coverage,
+            });
+        };
+        let (batch, stats) = s
+            .delta
+            .merge_scan(&segment, ts, positions, filter, &overlay);
+        // Exempt work until Phase 11 (Phase 10 spec): segment rows plus delta rows visited.
+        let visited = segment.len() + s.delta.rows();
+        s.exempt_work(visited);
+        let counters = &self.engine.projection_stats;
+        counters.column_scans.fetch_add(1, Ordering::Relaxed);
+        if !segment.is_empty() && stats.delta_rows > 0 {
+            counters.merged_scans.fetch_add(1, Ordering::Relaxed);
+        }
+        if s.from_compaction && ts > segment.t0() {
+            counters
+                .post_compaction_scans
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        if stats.pruned_blocks > 0 {
+            counters.pruned_scans.fetch_add(1, Ordering::Relaxed);
+        }
+        counters
+            .hidden_by_tombstone
+            .fetch_add(stats.hidden_by_tombstone, Ordering::Relaxed);
+        Ok(batch)
+    }
+
+    /// The projection scan computed from the row store: the reference and fallback path.
+    pub(crate) fn scan_projected_unguarded(
+        &self,
+        p: ProjectionId,
+        filter: Option<&ValueRange>,
+    ) -> Result<Batch> {
+        let (def, types, position) = self.projection_query(p, filter)?;
+        let rows: Vec<(RowId, Vec<Value>)> = self
+            .scan_committed(&*self.authority_of(def.table))
+            .into_iter()
+            .map(|(id, row)| (id, project(&def.columns, &row)))
+            .filter(|(_, values)| {
+                position
+                    .zip(filter)
+                    .is_none_or(|(c, f)| f.matches(&values[c]))
+            })
+            .collect();
+        Ok(Batch::from_rows(
+            &types,
+            self.overlay_projected(&def, rows, position.zip(filter)),
+        ))
+    }
+
+    /// Values of `ids` from the first projection that covers `read_ts`; `None` if none does
+    /// (or, counted in `fetch_fallbacks`, if the projection lacks a row).
+    pub(crate) fn fetch_from_projections(
+        &self,
+        projections: &[ProjectionDef],
+        ids: &[RowId],
+        columns: &[ColumnId],
+    ) -> Option<Batch> {
+        let ts = self.snapshot.read_ts;
+        let stats = &self.engine.index_stats;
+        for p in projections {
+            let Some(state) = self.engine.projection_state(p.id) else {
+                continue;
+            };
+            let mut s = self.engine.locks.read(&state, LockClass::Projection);
+            let Some(segment) = s
+                .segment
+                .clone()
+                .filter(|_| s.coverage().is_some_and(|c| c.contains(ts)))
+            else {
+                continue;
+            };
+            // Exempt work until Phase 11 (Phase 10 spec, projection reads): rows fetched.
+            s.exempt_work(ids.len());
+            let positions: Vec<usize> = columns
+                .iter()
+                .map(|c| p.columns.iter().position(|x| x == c).expect("projected"))
+                .collect();
+            return match s.delta.fetch(&segment, ts, ids, &positions) {
+                Some(batch) => {
+                    stats.projection_fetches.fetch_add(1, Ordering::Relaxed);
+                    Some(batch)
+                }
+                None => {
+                    debug_assert!(false, "projection {} lacks an index row", p.id);
+                    stats.fetch_fallbacks.fetch_add(1, Ordering::Relaxed);
+                    None
+                }
+            };
+        }
+        None
+    }
+
+    /// Whether projection `p` covers the snapshot now (checked under its lock, released).
+    pub(crate) fn projection_covers(&self, p: ProjectionId) -> bool {
+        self.engine.projection_state(p).is_some_and(|state| {
+            let s = self.engine.locks.read(&state, LockClass::Projection);
+            s.coverage()
+                .is_some_and(|c| c.contains(self.snapshot.read_ts))
+        })
     }
 }
 

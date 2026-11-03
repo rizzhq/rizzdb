@@ -995,6 +995,22 @@ reviews items one at a time in the table's order):
 
 Clarifications made during implementation (added by implementation commits).
 
+**Item 4** (read-path split; each point decided by agent judgment (delegated 2026-11-02)):
+
+- The public `Txn` methods (the read-guard wrappers and their docs) stay in `txn.rs`; their
+  `*_unguarded` bodies and helpers moved unchanged into `impl Txn<'_>` blocks in
+  `projection.rs` (`projection_query`, `overlay_projected`, `projected_overlay`,
+  `scan_positions`, `fetch_from_projections`, ...) and `index.rs` (`index_query`,
+  `index_capture`, `committed_matches`, `fetch_from_store`, facet counts, scan references,
+  `merge_by_id`, `merge_batch`, `facets`). `Txn`'s `engine`, `pin`, `snapshot` and `writes`,
+  `WriteOp` and `overlay` became `pub(crate)` for that.
+- The index scan's "does a projection cover this snapshot" check is
+  `Txn::projection_covers` in `projection.rs`, so item 6 changes projection reads without
+  touching `index.rs`.
+- GC's representation steps were already `prune_projections`/`prune_indexes`; the pending
+  compaction cancellation (`cancel_compactions`) moved beside them into `projection.rs`, so
+  item 6's asynchronous cancellation edits only the call sites in `gc()`.
+
 ## Review log
 
 One row per finding from `/code-review` or human review. Every row needs a resolution before

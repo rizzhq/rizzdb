@@ -1250,25 +1250,6 @@ impl EngineInner {
         self.authorities().iter().map(|a| a.live_bytes()).sum()
     }
 
-    /// Cancels every pending compaction for which `cancel(pin age, pin ts)` holds, dropping
-    /// its maintenance pin (Phase 10 spec, review finding 3); returns how many.
-    fn cancel_compactions(&self, cancel: impl Fn(std::time::Duration, Timestamp) -> bool) -> u64 {
-        let now = self.clock().now();
-        let n = self
-            .projection_states()
-            .iter()
-            .filter(|state| {
-                projection::cancel_pending(&self.locks, state, |pin| {
-                    cancel(now.saturating_since(pin.created()), pin.ts())
-                })
-            })
-            .count() as u64;
-        self.retention
-            .cancelled_compactions
-            .fetch_add(n, std::sync::atomic::Ordering::Relaxed);
-        n
-    }
-
     /// Retention metrics now (ADR 0017).
     pub fn retention(&self) -> RetentionStats {
         let horizons = self.registry.current_horizons(&self.visible_ts);
