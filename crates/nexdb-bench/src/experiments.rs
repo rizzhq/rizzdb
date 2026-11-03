@@ -1154,6 +1154,12 @@ pub struct Latencies {
     /// WAL bytes / logical bytes, and (WAL + checkpoint + manifest) / logical bytes, with a
     /// checkpoint every 10 s.
     pub write_amplification: [f64; 2],
+    /// LSM tables only (Phase 13b work item 9, exit criterion 11): the second figure of
+    /// `write_amplification` plus the work the window left owed, over the same logical bytes:
+    /// the bytes written after the window by a flushing checkpoint, a level-0 drain of both
+    /// trees and the storage settling until nothing is due (an upper bound: the window started
+    /// with level 0 settled, not drained). `None` for the reference authority.
+    pub write_amplification_with_debt: Option<f64>,
     /// Segment rows built per second during the run.
     pub compaction_rows_per_s: f64,
     /// Mean duration of a segment build (compaction) during the run.
@@ -1840,6 +1846,20 @@ pub fn latency_with(
             &engine,
             vfs.appended_bytes("wal-") - wal0,
         ));
+        // The window's owed work (exit criterion 11): flush the memtables, drain level 0,
+        // settle; the files and manifests written meanwhile count against the window.
+        let files0 = vfs.appended_bytes("0") + vfs.appended_bytes("MANIFEST-");
+        engine.checkpoint_flushing().expect("flushing checkpoint");
+        engine.lsm_drain_level0(ITEMS).expect("level-0 drain");
+        settle_storage(&engine);
+        engine.checkpoint().expect("checkpoint");
+        let debt = vfs.appended_bytes("0") + vfs.appended_bytes("MANIFEST-") - files0;
+        #[allow(clippy::cast_precision_loss)]
+        {
+            let logical = logical.load(Ordering::Relaxed).max(1) as f64;
+            out.write_amplification_with_debt =
+                Some(out.write_amplification[1] + debt as f64 / logical);
+        }
     }
     out.locks = lock_lines(&locks0, engine.lock_stats());
     out.sync = SyncCounters::take(&engine).line_since(&sync0, &engine);
@@ -2043,11 +2063,13 @@ pub fn lsm_reads(
         }
         tx.commit().expect("delete commit");
     }
-    engine.checkpoint().expect("checkpoint");
+    // Flushing checkpoints (work item 9: a plain one keeps small memtables in the WAL), so
+    // the reads below read runs.
+    engine.checkpoint_flushing().expect("checkpoint");
     engine.gc();
     if storage == nexdb_txn::RowStorage::Lsm {
         settle_storage(&engine);
-        engine.checkpoint().expect("checkpoint");
+        engine.checkpoint_flushing().expect("checkpoint");
     }
     drop(engine);
     assert!(executor.panics().is_empty());

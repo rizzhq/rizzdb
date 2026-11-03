@@ -147,7 +147,7 @@ fn main() {
             vfs.resident_bytes()
         );
     }
-    engine.checkpoint().expect("checkpoint"); // drops the loaded WAL from the file system
+    engine.checkpoint_flushing().expect("checkpoint"); // drops the loaded WAL from the file system
     engine.gc();
     if debug {
         println!(
