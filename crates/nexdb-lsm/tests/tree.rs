@@ -115,6 +115,12 @@ fn depth(h: &Harness) -> usize {
 
 /// No GC or push-down candidate is left at `h`'s horizon.
 fn assert_no_candidates(h: &Harness) {
+    assert_no_candidates_but(h, false);
+}
+
+/// No GC or push-down candidate is left at `h`'s horizon, except level-0 push-downs if
+/// `traffic` (work item 9: GC picking under write traffic leaves those).
+fn assert_no_candidates_but(h: &Harness, traffic: bool) {
     let horizon = Timestamp::new(h.horizon);
     for tree in TREES {
         let levels = h.version.tree(tree);
@@ -123,8 +129,10 @@ fn assert_no_candidates(h: &Harness) {
                 let p = r.props();
                 let d = droppable(levels, l, i, horizon);
                 assert!(d == 0 || d * 4 < p.entries, "GC candidate left: {p:?}");
-                let heavy =
-                    p.tombstones > 0 && p.tombstones * 4 >= p.entries && p.max_ts <= horizon;
+                let heavy = p.tombstones > 0
+                    && p.tombstones * 4 >= p.entries
+                    && p.max_ts <= horizon
+                    && !(traffic && l == 0 && !at_base(levels, l, i));
                 // A tombstone-heavy old run would be GC'd at its base level or pushed down.
                 assert!(!heavy, "tombstone-heavy run left at L{l}: {p:?}");
                 if l + 1 == LEVELS {
@@ -218,6 +226,8 @@ struct Harness {
     fresh: u64,
     models: [Model; 2],
     kinds: BTreeMap<String, u64>,
+    /// Picks see write traffic (work item 9: no level-0 push-down).
+    traffic: bool,
 }
 
 impl Harness {
@@ -247,6 +257,7 @@ impl Harness {
             fresh: keys_n,
             models: [Model::new(), Model::new()],
             kinds: BTreeMap::new(),
+            traffic: false,
         }
     }
 
@@ -396,11 +407,24 @@ impl Harness {
         let t = tree_index(tree);
         if self.compactions[t].is_none() {
             let levels = self.version.tree(tree).clone();
-            let Some(plan) =
-                self.pickers[t].pick(&levels, Timestamp::new(self.horizon), &self.config)
-            else {
+            let Some(plan) = self.pickers[t].pick_with(
+                &levels,
+                Timestamp::new(self.horizon),
+                &self.config,
+                self.traffic,
+            ) else {
                 return;
             };
+            if self.traffic
+                && plan.level == 0
+                && !matches!(plan.kind, CompactionKind::Gc | CompactionKind::TrivialMove)
+            {
+                // Work item 9: under traffic level 0 is rewritten into L1 only by its score.
+                assert!(
+                    levels.level(0).len() >= self.config.l0_trigger,
+                    "a level-0 push-down under traffic: {plan:?}"
+                );
+            }
             self.compactions[t] = Some(Running {
                 job: Compaction::new(plan, &self.config),
                 at_pick: levels,
@@ -666,7 +690,12 @@ impl Harness {
                 if self.compactions[t].is_none() {
                     let levels = self.version.tree(tree).clone();
                     if self.pickers[t]
-                        .pick(&levels, Timestamp::new(self.horizon), &self.config)
+                        .pick_with(
+                            &levels,
+                            Timestamp::new(self.horizon),
+                            &self.config,
+                            self.traffic,
+                        )
                         .is_none()
                     {
                         break;
@@ -690,6 +719,8 @@ enum Op {
     Flush(usize),
     Compact(bool, usize),
     Horizon(u64),
+    /// Picks from now on see write traffic or not (work item 9).
+    Traffic(bool),
     Check,
 }
 
@@ -707,6 +738,7 @@ fn ops_with(keys: u64, len: std::ops::Range<usize>) -> impl Strategy<Value = Vec
             3 => (1usize..6).prop_map(Op::Flush),
             3 => (any::<bool>(), 1usize..6).prop_map(|(t, n)| Op::Compact(t, n)),
             2 => (0u64..8).prop_map(Op::Horizon),
+            1 => any::<bool>().prop_map(Op::Traffic),
             1 => Just(Op::Check),
         ],
         len,
@@ -729,6 +761,7 @@ fn run_ops(h: &mut Harness, ops: &[Op]) {
             Op::Flush(n) => h.flush_steps(*n),
             Op::Compact(t, n) => h.compact_steps(if *t { Tree::Rows } else { Tree::Keys }, *n),
             Op::Horizon(d) => h.raise_horizon(*d),
+            Op::Traffic(t) => h.traffic = *t,
             Op::Check => h.check(),
         }
     }
@@ -754,6 +787,13 @@ proptest! {
         run_ops(&mut h, &ops);
         h.freeze();
         h.horizon = if to_now { h.now } else { h.now.saturating_sub(back).max(h.horizon) };
+        // Work item 9: picking under traffic ends too (it leaves only level-0 push-downs);
+        // once the traffic stops, the settled state is the one without the rule.
+        h.traffic = true;
+        h.settle();
+        h.check();
+        assert_no_candidates_but(&h, true);
+        h.traffic = false;
         h.settle();
         h.check();
         assert_no_candidates(&h);
@@ -1078,6 +1118,12 @@ fn a_level_zero_tombstone_over_an_older_level_zero_run_is_pushed_down_not_collec
     h.horizon = 5;
     assert!(!at_base(h.version.keys(), 0, 0));
     assert_eq!(droppable(h.version.keys(), 0, 0, Timestamp::new(5)), 0);
+    // Work item 9: not under write traffic (the level-0 score takes it down later).
+    assert!(
+        Picker::new()
+            .pick_with(h.version.keys(), Timestamp::new(5), &config, true)
+            .is_none()
+    );
     let plan = Picker::new()
         .pick(h.version.keys(), Timestamp::new(5), &config)
         .unwrap();
@@ -1087,6 +1133,45 @@ fn a_level_zero_tombstone_over_an_older_level_zero_run_is_pushed_down_not_collec
     let keys = h.version.keys();
     assert_eq!(keys.run_count(), 1);
     assert_eq!(entries_of(&keys.level(1)[0]), vec![(k(2), 5, owner(5))]);
+    h.check();
+}
+
+/// Work item 9: under write traffic a tombstone-heavy level-0 run waits for the level-0 score
+/// (no push-down of its own), then leaves with the other level-0 runs and its tombstone drops
+/// at the base level.
+#[test]
+fn under_traffic_level_zero_tombstones_wait_for_the_score() {
+    let config = CompactionConfig {
+        l0_trigger: 3,
+        ..tiny_config()
+    };
+    let mut h = Harness::new(config);
+    h.traffic = true;
+    put_run(&mut h, Tree::Keys, 0, &[(k(1), 1, owner(1))]);
+    put_run(
+        &mut h,
+        Tree::Keys,
+        0,
+        &[(k(1), 4, None), (k(2), 5, owner(5))],
+    );
+    h.horizon = 6;
+    let pick = |h: &Harness, traffic| {
+        Picker::new().pick_with(h.version.keys(), Timestamp::new(6), &config, traffic)
+    };
+    assert!(pick(&h, true).is_none(), "no push-down under traffic");
+    assert_eq!(pick(&h, false).unwrap().kind, CompactionKind::PushDown);
+    put_run(&mut h, Tree::Keys, 0, &[(k(3), 6, owner(6))]);
+    let plan = pick(&h, true).unwrap();
+    assert_eq!(plan.kind, CompactionKind::Merge, "the level-0 score");
+    assert_eq!(plan.inputs.len(), 3);
+    h.settle();
+    let keys = h.version.keys();
+    assert_eq!(keys.run_count(), 1);
+    assert_eq!(
+        entries_of(&keys.level(1)[0]),
+        vec![(k(2), 5, owner(5)), (k(3), 6, owner(6))],
+        "the tombstone and the value it hides dropped at the base level"
+    );
     h.check();
 }
 
