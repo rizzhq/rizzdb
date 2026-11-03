@@ -28,4 +28,4 @@ pub use run::{
     Block, EntryRef, Origin, Retire, RunCursor, RunHandle, RunOptions, RunProps, RunValue,
     RunWriter, Seek, Tree,
 };
-pub use version::{LEVELS, LevelEdit, Levels, Version};
+pub use version::{LEVELS, LevelEdit, Levels, Version, deep_fingerprint};

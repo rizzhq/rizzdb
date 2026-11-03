@@ -10,8 +10,10 @@
 //!    level_ratio^(i−1))`. The highest score ≥ 1 is compacted (ties: the lower level). Inputs:
 //!    L0 — every L0 run plus the L1 runs overlapping their key hull; `Li` — the first run after
 //!    the level's round-robin cursor (by `min_key`, wrapping) plus the overlapping `Li+1` runs.
-//!    Output level `i + 1`. A single input without overlap, shadowed entries or tombstones is a
-//!    **trivial move** (an edit only).
+//!    Output level `i + 1`. Inputs without overlap in the output level, pairwise key-disjoint
+//!    (several L0 runs, e.g. insert-only flushes of increasing keys) and without shadowed
+//!    entries or tombstones are a **trivial move** (an edit only; key-disjoint inputs keep the
+//!    source order in one level).
 //! 2. **GC** (no score ≥ 1): a run's *droppable* count ([`droppable`]) is a lower bound of what
 //!    rewriting it drops: its shadowed entries if `max_shadow_ts ≤ H`, and its tombstones if it
 //!    is **at its base level** ([`at_base`]: no older run overlaps its key range) and `max_ts ≤
@@ -19,7 +21,9 @@
 //!    and `droppable ≥ entries / 4` is rewritten in place (**GC compaction**, one output). A run
 //!    not at its base level with `max_ts ≤ H` and `tombstones > 0`, `tombstones ≥ entries / 4`
 //!    is **pushed down** (a merge into the next level; from L0 the L0 compaction), until its
-//!    tombstones are at their base level or at the bottom.
+//!    tombstones are at their base level or at the bottom. A push-down whose inputs have no
+//!    overlap in the next level is a trivial move even with garbage: a rewrite could drop only
+//!    shadowed entries there, and the drops are deferred to the base level.
 //!
 //! **Termination without new writes:** every compaction moves entries to deeper levels or drops
 //! them, and drops never add entries, so `Σ over entries of (LEVELS − level)` strictly
@@ -27,6 +31,10 @@
 //! rewrite (it drops `droppable > 0` entries). A GC rewrite leaves `droppable = 0` for its output
 //! at the same `H` (every shadowed entry kept is shadowed by an entry `> H`; a base-level run
 //! with `max_ts ≤ H` keeps no tombstone).
+//!
+//! **One compaction per tree:** the plan fixes the base-level sources at pick time; its edit
+//! carries the [`Levels::deep_fingerprint`] and is stale ([`LevelEdit::is_current`]) if a level
+//! ≥ 1 changed before the install.
 //!
 //! **Compaction drop rule** at `H` (read once when the compaction is planned; inputs are
 //! immutable): for each key keep every entry with `ts > H` and the newest entry with `ts ≤ H`,
@@ -90,7 +98,7 @@ impl Default for CompactionConfig {
 pub enum CompactionKind {
     /// A score-picked merge into the next level.
     Merge,
-    /// A run moved to the next level by an edit only.
+    /// Runs moved to the next level by an edit only.
     TrivialMove,
     /// A run rewritten in its level to drop garbage.
     Gc,
@@ -126,7 +134,8 @@ pub fn at_base(levels: &Levels, l: usize, i: usize) -> bool {
     let (min, max) = (&*p.min_key, &*p.max_key);
     let overlaps = |r: &Arc<RunHandle>| *r.props().min_key <= *max && *min <= *r.props().max_key;
     let older_l0 = l == 0 && levels.level(0)[i + 1..].iter().any(overlaps);
-    !older_l0 && (l + 1..LEVELS).all(|d| levels.overlapping(d, min, max).is_empty())
+    // Binary searches per deeper level (`Levels::overlaps`): O(levels × log runs).
+    !older_l0 && (l + 1..LEVELS).all(|d| !levels.overlaps(d, min, max))
 }
 
 /// The GC count of run `i` of level `l` at `horizon`: a lower bound of the entries a rewrite in
@@ -152,7 +161,7 @@ pub fn droppable(levels: &Levels, l: usize, i: usize, horizon: Timestamp) -> u64
 pub struct CompactionPlan {
     /// The tree.
     pub tree: Tree,
-    /// What it does.
+    /// What it does (a push-down without overlap is a [`CompactionKind::TrivialMove`]).
     pub kind: CompactionKind,
     /// The input level.
     pub level: usize,
@@ -168,6 +177,8 @@ pub struct CompactionPlan {
     older_l0: Vec<Arc<RunHandle>>,
     /// The levels below the output level, each sorted by key.
     older_levels: Vec<Vec<Arc<RunHandle>>>,
+    /// [`Levels::deep_fingerprint`] when picked (the edit's staleness check).
+    deep: u64,
 }
 
 impl CompactionPlan {
@@ -197,11 +208,14 @@ impl CompactionPlan {
             older_levels: (output_level + 1..LEVELS)
                 .map(|d| levels.level(d).to_vec())
                 .collect(),
+            deep: levels.deep_fingerprint(),
         }
     }
 
     /// A merge (or trivial move) of `inputs` of `level` with the overlapping runs of the next
-    /// level.
+    /// level. Trivial if nothing overlaps in the next level, the inputs are pairwise
+    /// key-disjoint and either free of garbage or pushed down (drops deferred to the base
+    /// level).
     fn down(
         levels: &Levels,
         kind: CompactionKind,
@@ -222,10 +236,12 @@ impl CompactionPlan {
             .expect("inputs")
             .clone();
         let overlaps = levels.overlapping(level + 1, &min, &max);
-        let trivial = inputs.len() == 1
-            && overlaps.is_empty()
-            && inputs[0].props().shadowed == 0
-            && inputs[0].props().tombstones == 0;
+        let trivial = overlaps.is_empty()
+            && key_disjoint(&inputs)
+            && (kind == CompactionKind::PushDown
+                || inputs
+                    .iter()
+                    .all(|r| r.props().shadowed == 0 && r.props().tombstones == 0));
         let kind = if trivial {
             CompactionKind::TrivialMove
         } else {
@@ -249,7 +265,7 @@ impl CompactionPlan {
     }
 
     /// The edit that installs `outputs`: inputs and overlaps removed, outputs added to the
-    /// output level.
+    /// output level; stale if a level ≥ 1 changes before its install.
     pub fn edit(&self, added: Vec<RunRef>) -> LevelEdit {
         LevelEdit {
             removed: self
@@ -260,8 +276,18 @@ impl CompactionPlan {
                 .collect(),
             level: self.output_level,
             added,
+            deep: self.deep,
         }
     }
+}
+
+/// Whether the runs' key ranges are pairwise disjoint.
+fn key_disjoint(runs: &[Arc<RunHandle>]) -> bool {
+    let mut sorted: Vec<&Arc<RunHandle>> = runs.iter().collect();
+    sorted.sort_by(|a, b| a.props().min_key.cmp(&b.props().min_key));
+    sorted
+        .windows(2)
+        .all(|w| w[0].props().max_key < w[1].props().min_key)
 }
 
 /// Picks compactions of one tree; holds the per-level round-robin cursors (in memory).
@@ -598,7 +624,7 @@ impl Compaction {
         }
     }
 
-    /// The edit installing the outputs (or the moved run).
+    /// The edit installing the outputs (or the moved runs, by key).
     ///
     /// # Panics
     ///
@@ -606,7 +632,9 @@ impl Compaction {
     pub fn finish(self) -> CompactionOutput {
         assert!(self.is_done(), "finish a done compaction");
         let added = if self.plan.kind == CompactionKind::TrivialMove {
-            vec![self.plan.inputs[0].run().clone()]
+            let mut moved: Vec<RunRef> = self.plan.inputs.iter().map(|r| r.run().clone()).collect();
+            moved.sort_by(|a, b| a.min_key.cmp(&b.min_key));
+            moved
         } else {
             self.outputs
         };
