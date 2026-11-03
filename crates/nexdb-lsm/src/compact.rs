@@ -1,0 +1,618 @@
+//! Leveled compaction in bounded steps (Phase 13b spec, "Leveled compaction in bounded steps";
+//! LevelDB `version_set.cc` `Finalize`/`PickCompaction`/`IsTrivialMove`, `db_impl.cc`
+//! `DoCompactionWork`). Pure: runs in, runs out; the authority (items 5–6) owns the per-tree
+//! compaction mutex holding a [`Compaction`], the install of its [`LevelEdit`] and the retire of
+//! stale or failed outputs. Per tree, independently.
+//!
+//! **Picking** ([`Picker::pick`]), from the in-memory [`Levels`] and the version horizon `H`:
+//!
+//! 1. **Score:** L0 `runs / l0_trigger`; `Li` (1 ≤ i < 6) `bytes(Li) / (level_base_bytes ×
+//!    level_ratio^(i−1))`. The highest score ≥ 1 is compacted (ties: the lower level). Inputs:
+//!    L0 — every L0 run plus the L1 runs overlapping their key hull; `Li` — the first run after
+//!    the level's round-robin cursor (by `min_key`, wrapping) plus the overlapping `Li+1` runs.
+//!    Output level `i + 1`. A single input without overlap, shadowed entries or tombstones is a
+//!    **trivial move** (an edit only).
+//! 2. **GC** (no score ≥ 1): a run's *droppable* count ([`droppable`]) is a lower bound of what
+//!    rewriting it drops: its shadowed entries if `max_shadow_ts ≤ H`, and its tombstones if it
+//!    is **at its base level** ([`at_base`]: no older run overlaps its key range) and `max_ts ≤
+//!    H`; the two sets may overlap, so the larger of the two counts. A run with `droppable > 0`
+//!    and `droppable ≥ entries / 4` is rewritten in place (**GC compaction**, one output). A run
+//!    not at its base level with `max_ts ≤ H` and `tombstones > 0`, `tombstones ≥ entries / 4`
+//!    is **pushed down** (a merge into the next level; from L0 the L0 compaction), until its
+//!    tombstones are at their base level or at the bottom.
+//!
+//! **Termination without new writes:** every compaction moves entries to deeper levels or drops
+//! them, and drops never add entries, so `Σ over entries of (LEVELS − level)` strictly
+//! decreases with every merge, push-down and trivial move (entries move down) and every GC
+//! rewrite (it drops `droppable > 0` entries). A GC rewrite leaves `droppable = 0` for its output
+//! at the same `H` (every shadowed entry kept is shadowed by an entry `> H`; a base-level run
+//! with `max_ts ≤ H` keeps no tombstone).
+//!
+//! **Compaction drop rule** at `H` (read once when the compaction is planned; inputs are
+//! immutable): for each key keep every entry with `ts > H` and the newest entry with `ts ≤ H`,
+//! unless that one is a tombstone and the key is at its base level (no run older than the
+//! output — levels below the output level, and for a level-0 GC rewrite the older level-0 runs —
+//! has `min_key ≤ k ≤ max_key`), in which case it is dropped too; drop every older entry.
+//! Sources newer than the inputs hold only newer entries (source order invariant), so they need
+//! no check. Hence no snapshot at or above `H` loses a version it reads (Invariant 6).
+//!
+//! **Steps** read at most [`MAX_BLOCK_ENTRIES`] input entries **and** write at most one output
+//! block (review 13b-16: dropped entries count). Outputs of merges split when the current one
+//! reaches `run_target_bytes`, only between two keys; a GC rewrite has one output.
+
+use std::sync::Arc;
+
+use nexdb_core::{Result, Timestamp};
+use nexdb_log::Vfs;
+use nexdb_log::files::FileId;
+use nexdb_log::manifest::RunRef;
+
+use crate::flush::{StepWork, WriteStats, encode_value, failed_earlier};
+use crate::iter::MergeCursor;
+use crate::run::{
+    DEFAULT_BLOCK_BYTES, DEFAULT_BLOOM_BITS_PER_KEY, MAX_BLOCK_ENTRIES, Origin, RunHandle,
+    RunOptions, RunWriter, Tree,
+};
+use crate::version::{LEVELS, LevelEdit, Levels};
+
+/// Compaction settings (`LsmConfig`'s compaction part).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CompactionConfig {
+    /// L0 runs that give L0 a score of 1 (4).
+    pub l0_trigger: usize,
+    /// Target bytes of L1 (32 MiB).
+    pub level_base_bytes: u64,
+    /// Growth of the target per level (10).
+    pub level_ratio: u64,
+    /// An output run is closed at the next key once it reaches this size (8 MiB).
+    pub run_target_bytes: u64,
+    /// Data block target of outputs.
+    pub block_bytes: usize,
+    /// Bloom density of outputs.
+    pub bloom_bits_per_key: u32,
+}
+
+impl Default for CompactionConfig {
+    fn default() -> Self {
+        Self {
+            l0_trigger: 4,
+            level_base_bytes: 32 << 20,
+            level_ratio: 10,
+            run_target_bytes: 8 << 20,
+            block_bytes: DEFAULT_BLOCK_BYTES,
+            bloom_bits_per_key: DEFAULT_BLOOM_BITS_PER_KEY,
+        }
+    }
+}
+
+/// What a compaction does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CompactionKind {
+    /// A score-picked merge into the next level.
+    Merge,
+    /// A run moved to the next level by an edit only.
+    TrivialMove,
+    /// A run rewritten in its level to drop garbage.
+    Gc,
+    /// A tombstone-heavy run merged into the next level (GC picking).
+    PushDown,
+}
+
+/// A score as a fraction `num / den`.
+type Score = (u128, u128);
+
+/// The score of level `l` (L0: runs over `l0_trigger`; `Li`, 1 ≤ i < 6: bytes over the
+/// level's target); `None` for the last level.
+pub fn score(levels: &Levels, l: usize, config: &CompactionConfig) -> Option<(u128, u128)> {
+    if l + 1 >= LEVELS {
+        return None;
+    }
+    if l == 0 {
+        return Some((
+            levels.level(0).len() as u128,
+            config.l0_trigger.max(1) as u128,
+        ));
+    }
+    let exp = u32::try_from(l - 1).expect("few levels");
+    let target = u128::from(config.level_base_bytes.max(1))
+        .saturating_mul(u128::from(config.level_ratio.max(1)).saturating_pow(exp));
+    Some((u128::from(levels.level_bytes(l)), target))
+}
+
+/// Whether run `i` of level `l` is at its base level: no older run (later level-0 runs for
+/// `l = 0`, every run of the deeper levels) overlaps its key range.
+pub fn at_base(levels: &Levels, l: usize, i: usize) -> bool {
+    let p = levels.level(l)[i].props();
+    let (min, max) = (&*p.min_key, &*p.max_key);
+    let overlaps = |r: &Arc<RunHandle>| *r.props().min_key <= *max && *min <= *r.props().max_key;
+    let older_l0 = l == 0 && levels.level(0)[i + 1..].iter().any(overlaps);
+    !older_l0 && (l + 1..LEVELS).all(|d| levels.overlapping(d, min, max).is_empty())
+}
+
+/// The GC count of run `i` of level `l` at `horizon`: a lower bound of the entries a rewrite in
+/// place drops (see the module documentation).
+pub fn droppable(levels: &Levels, l: usize, i: usize, horizon: Timestamp) -> u64 {
+    let p = levels.level(l)[i].props();
+    let shadowed = if p.max_shadow_ts <= horizon {
+        p.shadowed
+    } else {
+        0
+    };
+    let tombstones = if p.tombstones > 0 && p.max_ts <= horizon && at_base(levels, l, i) {
+        p.tombstones
+    } else {
+        0
+    };
+    shadowed.max(tombstones)
+}
+
+/// A planned compaction: its inputs, output level and the drop rule's horizon and base-level
+/// sources, fixed when picked.
+#[derive(Clone, Debug)]
+pub struct CompactionPlan {
+    /// The tree.
+    pub tree: Tree,
+    /// What it does.
+    pub kind: CompactionKind,
+    /// The input level.
+    pub level: usize,
+    /// The output level (`level` for a GC rewrite, else `level + 1`).
+    pub output_level: usize,
+    /// Input runs of `level` (level 0: newest first).
+    pub inputs: Vec<Arc<RunHandle>>,
+    /// Input runs of the output level (sorted by key; none for a GC rewrite).
+    pub overlaps: Vec<Arc<RunHandle>>,
+    /// The drop rule's horizon (the version horizon when picked).
+    pub horizon: Timestamp,
+    /// Older level-0 runs than the output (a level-0 GC rewrite).
+    older_l0: Vec<Arc<RunHandle>>,
+    /// The levels below the output level, each sorted by key.
+    older_levels: Vec<Vec<Arc<RunHandle>>>,
+}
+
+impl CompactionPlan {
+    fn new(
+        levels: &Levels,
+        kind: CompactionKind,
+        level: usize,
+        inputs: Vec<Arc<RunHandle>>,
+        overlaps: Vec<Arc<RunHandle>>,
+        horizon: Timestamp,
+        older_l0: Vec<Arc<RunHandle>>,
+    ) -> Self {
+        let output_level = if kind == CompactionKind::Gc {
+            level
+        } else {
+            level + 1
+        };
+        Self {
+            tree: levels.tree(),
+            kind,
+            level,
+            output_level,
+            inputs,
+            overlaps,
+            horizon,
+            older_l0,
+            older_levels: (output_level + 1..LEVELS)
+                .map(|d| levels.level(d).to_vec())
+                .collect(),
+        }
+    }
+
+    /// A merge (or trivial move) of `inputs` of `level` with the overlapping runs of the next
+    /// level.
+    fn down(
+        levels: &Levels,
+        kind: CompactionKind,
+        level: usize,
+        inputs: Vec<Arc<RunHandle>>,
+        horizon: Timestamp,
+    ) -> Self {
+        let min = inputs
+            .iter()
+            .map(|r| &r.props().min_key)
+            .min()
+            .expect("inputs")
+            .clone();
+        let max = inputs
+            .iter()
+            .map(|r| &r.props().max_key)
+            .max()
+            .expect("inputs")
+            .clone();
+        let overlaps = levels.overlapping(level + 1, &min, &max);
+        let trivial = inputs.len() == 1
+            && overlaps.is_empty()
+            && inputs[0].props().shadowed == 0
+            && inputs[0].props().tombstones == 0;
+        let kind = if trivial {
+            CompactionKind::TrivialMove
+        } else {
+            kind
+        };
+        Self::new(levels, kind, level, inputs, overlaps, horizon, Vec::new())
+    }
+
+    /// Whether `key` is at its base level for this compaction's output: no older run's key
+    /// range contains it.
+    pub fn at_base(&self, key: &[u8]) -> bool {
+        let contains =
+            |r: &Arc<RunHandle>| *r.props().min_key <= *key && *key <= *r.props().max_key;
+        if self.older_l0.iter().any(contains) {
+            return false;
+        }
+        self.older_levels.iter().all(|runs| {
+            let i = runs.partition_point(|r| *r.props().max_key < *key);
+            !(i < runs.len() && contains(&runs[i]))
+        })
+    }
+
+    /// The edit that installs `outputs`: inputs and overlaps removed, outputs added to the
+    /// output level.
+    pub fn edit(&self, added: Vec<RunRef>) -> LevelEdit {
+        LevelEdit {
+            removed: self
+                .inputs
+                .iter()
+                .map(|r| (self.level, r.id()))
+                .chain(self.overlaps.iter().map(|r| (self.output_level, r.id())))
+                .collect(),
+            level: self.output_level,
+            added,
+        }
+    }
+}
+
+/// Picks compactions of one tree; holds the per-level round-robin cursors (in memory).
+#[derive(Clone, Debug, Default)]
+pub struct Picker {
+    cursors: Vec<Option<Box<[u8]>>>,
+}
+
+impl Picker {
+    /// A picker with every cursor at the start.
+    pub fn new() -> Self {
+        Self {
+            cursors: vec![None; LEVELS],
+        }
+    }
+
+    /// The next compaction of `levels` at the version horizon `horizon`, if any (see the module
+    /// documentation for the rules).
+    pub fn pick(
+        &mut self,
+        levels: &Levels,
+        horizon: Timestamp,
+        config: &CompactionConfig,
+    ) -> Option<CompactionPlan> {
+        self.cursors.resize(LEVELS, None);
+        let mut best: Option<(usize, Score)> = None;
+        for l in 0..LEVELS {
+            let Some((num, den)) = score(levels, l, config) else {
+                continue;
+            };
+            if num == 0 || num < den {
+                continue;
+            }
+            // Strictly higher wins, so ties keep the lower level.
+            if best.is_none_or(|(_, (bn, bd))| num * bd > bn * den) {
+                best = Some((l, (num, den)));
+            }
+        }
+        if let Some((l, _)) = best {
+            let inputs = if l == 0 {
+                levels.level(0).to_vec()
+            } else {
+                let runs = levels.level(l);
+                let i = match &self.cursors[l] {
+                    Some(c) => {
+                        let i = runs.partition_point(|r| *r.props().min_key <= **c);
+                        if i == runs.len() { 0 } else { i }
+                    }
+                    None => 0,
+                };
+                self.cursors[l] = Some(runs[i].props().min_key.clone());
+                vec![runs[i].clone()]
+            };
+            return Some(CompactionPlan::down(
+                levels,
+                CompactionKind::Merge,
+                l,
+                inputs,
+                horizon,
+            ));
+        }
+        for l in 0..LEVELS {
+            for (i, run) in levels.level(l).iter().enumerate() {
+                let p = run.props();
+                let d = droppable(levels, l, i, horizon);
+                if d > 0 && d.saturating_mul(4) >= p.entries {
+                    let older_l0 = if l == 0 {
+                        levels.level(0)[i + 1..].to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                    return Some(CompactionPlan::new(
+                        levels,
+                        CompactionKind::Gc,
+                        l,
+                        vec![run.clone()],
+                        Vec::new(),
+                        horizon,
+                        older_l0,
+                    ));
+                }
+                let push = l + 1 < LEVELS
+                    && p.tombstones > 0
+                    && p.tombstones.saturating_mul(4) >= p.entries
+                    && p.max_ts <= horizon
+                    && !at_base(levels, l, i);
+                if push {
+                    let inputs = if l == 0 {
+                        levels.level(0).to_vec()
+                    } else {
+                        vec![run.clone()]
+                    };
+                    return Some(CompactionPlan::down(
+                        levels,
+                        CompactionKind::PushDown,
+                        l,
+                        inputs,
+                        horizon,
+                    ));
+                }
+            }
+        }
+        None
+    }
+}
+
+/// What a finished compaction installs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompactionOutput {
+    /// The edit of the tree (its `added` runs are the outputs, or the moved run).
+    pub edit: LevelEdit,
+    /// Counters.
+    pub stats: WriteStats,
+}
+
+/// A compaction in progress: the input cursors, the current output writer and the outputs so
+/// far. Every file it creates is listed by [`Compaction::files`] (retired by the caller if the
+/// compaction fails, is cancelled or its install is stale). After a step's error the
+/// compaction is failed: further steps return an error.
+pub struct Compaction {
+    plan: CompactionPlan,
+    options: RunOptions,
+    run_target_bytes: u64,
+    schema_columns: u32,
+    cursor: Option<MergeCursor>,
+    writer: Option<RunWriter>,
+    outputs: Vec<RunRef>,
+    files: Vec<FileId>,
+    key: Option<Box<[u8]>>,
+    kept_at_or_below: bool,
+    synced: bool,
+    failed: bool,
+    stats: WriteStats,
+}
+
+impl std::fmt::Debug for Compaction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Compaction")
+            .field("plan", &self.plan)
+            .field("outputs", &self.outputs)
+            .field("files", &self.files)
+            .field("stats", &self.stats)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Compaction {
+    /// A compaction of `plan`, writing with `config`'s block and Bloom settings. A trivial move
+    /// is done at once. Outputs record the largest `schema_columns` of the inputs (ADR 0020:
+    /// rows keep their own slot counts, and the newest schema among them covers every row).
+    pub fn new(plan: CompactionPlan, config: &CompactionConfig) -> Self {
+        let schema_columns = plan
+            .inputs
+            .iter()
+            .chain(&plan.overlaps)
+            .map(|r| r.props().schema_columns)
+            .max()
+            .unwrap_or(0);
+        let synced = plan.kind == CompactionKind::TrivialMove;
+        Self {
+            plan,
+            options: RunOptions {
+                block_bytes: config.block_bytes,
+                bloom_bits_per_key: config.bloom_bits_per_key,
+                origin: Origin::Compaction,
+            },
+            run_target_bytes: config.run_target_bytes,
+            schema_columns,
+            cursor: None,
+            writer: None,
+            outputs: Vec::new(),
+            files: Vec::new(),
+            key: None,
+            kept_at_or_below: false,
+            synced,
+            failed: false,
+            stats: WriteStats::default(),
+        }
+    }
+
+    /// The plan.
+    pub fn plan(&self) -> &CompactionPlan {
+        &self.plan
+    }
+
+    /// Every file the compaction created so far (finished or not).
+    pub fn files(&self) -> &[FileId] {
+        &self.files
+    }
+
+    /// Whether every output is written and synced and the directory synced.
+    pub fn is_done(&self) -> bool {
+        self.synced
+    }
+
+    /// One step: at most [`MAX_BLOCK_ENTRIES`] input entries read and at most one output block
+    /// written (or the final directory sync). `allocate` gives the ids of new runs. A step on a
+    /// done compaction does nothing.
+    ///
+    /// # Errors
+    ///
+    /// `StorageCorrupted` or `Io` of an input block (the tree's compaction stops, spec
+    /// "Corrupt trees"), `Io` of an output or of `allocate`; the compaction is failed
+    /// afterwards.
+    pub fn step(
+        &mut self,
+        vfs: &dyn Vfs,
+        allocate: &mut dyn FnMut() -> Result<FileId>,
+    ) -> Result<StepWork> {
+        if self.failed {
+            return Err(failed_earlier("compaction"));
+        }
+        let r = self.step_inner(vfs, allocate);
+        match &r {
+            Ok(w) => {
+                self.stats.steps += 1;
+                self.stats.entries_read += w.entries_read as u64;
+            }
+            Err(_) => self.failed = true,
+        }
+        r
+    }
+
+    fn open(&self) -> Result<MergeCursor> {
+        let p = &self.plan;
+        if p.level == 0 {
+            MergeCursor::over_runs(&p.inputs, std::slice::from_ref(&p.overlaps))
+        } else {
+            MergeCursor::over_runs(&[], &[p.inputs.clone(), p.overlaps.clone()])
+        }
+    }
+
+    fn finish_output(&mut self) -> Result<()> {
+        if let Some(w) = self.writer.take() {
+            let run = w.finish()?;
+            self.stats.bytes_written += run.file.len;
+            self.outputs.push(run);
+        }
+        Ok(())
+    }
+
+    fn step_inner(
+        &mut self,
+        vfs: &dyn Vfs,
+        allocate: &mut dyn FnMut() -> Result<FileId>,
+    ) -> Result<StepWork> {
+        let mut work = StepWork::default();
+        if self.synced {
+            return Ok(work);
+        }
+        if self.cursor.is_none() {
+            self.cursor = Some(self.open()?);
+        }
+        let split = self.plan.kind != CompactionKind::Gc;
+        let h = self.plan.horizon;
+        loop {
+            let cursor = self.cursor.as_mut().expect("opened above");
+            let Some(e) = cursor.entry() else {
+                if self.writer.is_some() {
+                    self.finish_output()?;
+                    work.blocks_written += 1;
+                    return Ok(work);
+                }
+                if !self.files.is_empty() {
+                    vfs.sync_dir()?;
+                }
+                self.synced = true;
+                return Ok(work);
+            };
+            if work.entries_read == MAX_BLOCK_ENTRIES {
+                return Ok(work);
+            }
+            let new_key = self.key.as_deref() != Some(e.key);
+            if new_key
+                && split
+                && self
+                    .writer
+                    .as_ref()
+                    .is_some_and(|w| w.bytes() >= self.run_target_bytes)
+            {
+                // Outputs split only between keys; the entry is read by the next step.
+                self.finish_output()?;
+                work.blocks_written += 1;
+                return Ok(work);
+            }
+            work.entries_read += 1;
+            if new_key {
+                self.key = Some(e.key.into());
+                self.kept_at_or_below = false;
+            }
+            let keep = if e.ts > h {
+                true
+            } else if self.kept_at_or_below {
+                false
+            } else {
+                self.kept_at_or_below = true;
+                let drop_tombstone = e.value.is_none() && self.plan.at_base(e.key);
+                if drop_tombstone {
+                    self.stats.tombstones_dropped += 1;
+                }
+                !drop_tombstone
+            };
+            if !keep {
+                self.stats.entries_dropped += 1;
+                cursor.advance()?;
+                continue;
+            }
+            if self.writer.is_none() {
+                let id = allocate()?;
+                self.files.push(id);
+                let table = self.plan.inputs[0].table();
+                self.writer = Some(RunWriter::new(
+                    vfs,
+                    id,
+                    self.plan.tree,
+                    table,
+                    self.schema_columns,
+                    self.options,
+                )?);
+            }
+            let cursor = self.cursor.as_mut().expect("opened above");
+            let e = cursor.entry().expect("the entry above");
+            let w = self.writer.as_mut().expect("created above");
+            let before = w.blocks_written();
+            let value = e.value.map(encode_value);
+            w.push(e.key, e.ts, value.as_deref())?;
+            self.stats.entries_written += 1;
+            let wrote = w.blocks_written() > before;
+            cursor.advance()?;
+            if wrote {
+                work.blocks_written += 1;
+                return Ok(work);
+            }
+        }
+    }
+
+    /// The edit installing the outputs (or the moved run).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the compaction is not done.
+    pub fn finish(self) -> CompactionOutput {
+        assert!(self.is_done(), "finish a done compaction");
+        let added = if self.plan.kind == CompactionKind::TrivialMove {
+            vec![self.plan.inputs[0].run().clone()]
+        } else {
+            self.outputs
+        };
+        CompactionOutput {
+            edit: self.plan.edit(added),
+            stats: self.stats,
+        }
+    }
+}

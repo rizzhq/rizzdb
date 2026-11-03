@@ -1089,6 +1089,72 @@ Clarifications made during implementation (added by implementation commits).
    seen whole) is added and runs with `cargo test -p nexdb-lsm --release --lib loom` under
    `--cfg loom`.
 
+**Item 4** (decided by agent judgment (delegated 2026-11-02)):
+
+1. **API for item 5.** `version`: `Levels` (one tree: `empty`, `new(tree, table, Vec<Vec<Arc<RunHandle>>>)`,
+   `from_tree(tree, table, &LsmTree, resolve)` where `resolve` returns an existing handle of the
+   current version (`find(id)`) or opens one, `to_tree`, `level(l)`, `runs`, `find`,
+   `level_bytes`, `max_ts`, `entries`, `metadata_bytes`, `get(key, hash, at)`, `versions(key,
+   hash)`, `verify_source_order` (reads every block; tests)); `Version` (`empty(table)`,
+   `new(rows, keys)`, `tree`, `rows`, `keys`, `with_tree`, `find`, `metadata_bytes`); `LevelEdit
+   { removed: [(level, FileId)], level, added: [RunRef] }` with `is_current(&LsmTree)` (the stale
+   check) and `apply(&LsmTree) -> LsmTree`. 13a's `ComponentEdit` has no compaction variant: item
+   5 applies a `LevelEdit` to the table's LSM entry under the manifest mutex (a new edit variant
+   or a direct entry rewrite is item 5's call). `iter`: `Mem::{Rows(&DeltaRoot), Keys(&KeyLogRoot)}`
+   (`newest_at`, `versions`, `cursor`), `point_read(mems, levels, key, at)`, `versions(mems,
+   levels, key)`, `MergeCursor::new(mems, levels, Bound)` with `next_key(at) -> KeyVersion { key,
+   version }` (one key per call: `scan_chunk`'s keys visited) and `entry`/`advance`;
+   `MergeCursor::over_runs` and `LevelCursor` for compactions. Values are `RunValue` from every
+   source (a row memtable entry becomes `Row::new(values(e))`). `flush`: `FlushJob::new(table,
+   schema_columns, &DeltaRoot, &KeyLogRoot, freeze_ts, version_horizon, RunOptions)` (`H =
+   min(version_horizon, freeze_ts)`; `origin` Flush or Spill), `step(vfs, allocate) ->
+   StepWork`, `is_done`, `files` (every file created, to retire on failure), `finish() ->
+   FlushOutput { rows, keys: Option<RunRef>, stats }`. `compact`: `CompactionConfig` (`l0_trigger`,
+   `level_base_bytes`, `level_ratio`, `run_target_bytes`, `block_bytes`, `bloom_bits_per_key`),
+   `Picker::pick(&Levels, H, &config) -> Option<CompactionPlan>` (the picker holds the
+   round-robin cursors: one per tree in `LsmShared`), `Compaction::new(plan, &config)`,
+   `step`, `is_done`, `files`, `finish() -> CompactionOutput { edit, stats }`; `score`,
+   `at_base`, `droppable` are public for statistics and tests. A step after an error returns an
+   error (the job is failed; the caller retires `files()`).
+2. **Level 0 is strictly ordered by timestamps:** `min_ts` of each L0 run is above `max_ts` of
+   the next (older) one, stronger than 13a's non-increasing `max_ts`; flushes and spills cover
+   consecutive freeze intervals and a GC rewrite keeps its place, so it always holds. `Levels::new`
+   rejects a violation (and overlapping runs in a level ≥ 1, a run of another tree or table, a run
+   named twice) with `StorageCorrupted` naming the run.
+3. **GC rewrites** have exactly one output (none if everything drops) that takes its input's
+   place, also in level 0; for a level-0 rewrite the base-level check includes the older L0 runs.
+   The **push-down of an L0 run** is the L0 compaction (every L0 run), so an L0 compaction still
+   takes every L0 run.
+4. **GC counting** (the props have no per-timestamp tombstone count): shadowed entries count if
+   `max_shadow_ts ≤ H`, tombstones if the run is at its base level and its `max_ts ≤ H`; the two
+   sets overlap (a shadowed tombstone), so `droppable = max(both)`, a lower bound of what the
+   rewrite drops; a candidate needs `droppable > 0` and `droppable ≥ entries / 4` (without the `>
+   0`, runs of fewer than four entries would be rewritten forever). Termination: `Σ (LEVELS −
+   level)` over all entries strictly decreases with every compaction (module documentation of
+   `compact.rs`). The termination proptest asserts that no GC or push-down candidate is left
+   (tombstones below the quarter threshold stay until a merge passes them).
+5. **Base level by key range only** (the spec's rule), at pick time for counting and per key in
+   the merge, over the runs older than the output fixed at pick time (one compaction per tree).
+6. **Scores** use the runs' file lengths; the round-robin cursor of a level is the picked run's
+   `min_key`. Compaction outputs record the largest `schema_columns` of their inputs (rows keep
+   their own slot counts, ADR 0020). A trivial move's edit re-adds the same `RunRef` (the handle
+   is reused by `from_tree`).
+7. **Step accounting:** a step reads at most 1 024 entries (dropped ones included) and writes at
+   most one block; finishing a run (its last block and meta region) counts as the step's block,
+   and an output split happens at a key boundary before the next key's first entry is read.
+   `MergeCursor` takes a linear minimum over its sources (at most a few dozen).
+8. **Tests** (`crates/nexdb-lsm/tests/tree.rs`): the tree-level proptest (both trees, random
+   commits including put/tombstone mixes and increasing-key appends, freezes, stepped flushes
+   and compactions, horizons; after every install the full source order invariant; at every
+   check point reads and three scans at up to eight `T ∈ [H, now]` against the model; the
+   physical entries are a subset of the model with every entry `> H` and every newest `≤ H`
+   present unless a dropped tombstone; each finished flush and compaction equals the drop rule
+   applied to its inputs with the test's own base check), the GC-termination proptest, and
+   deterministic tests for trivial moves, tombstone push-down and base-level drops, a level-0 GC
+   rewrite over an older L0 run, step bounds over 3 000 versions of one key, output splitting,
+   shape and stale-edit rejection, scores and round robin, and a seeded run asserting that every
+   compaction kind occurs.
+
 ## Review log
 
 | Item | Source | Finding (file:line) | Resolution |

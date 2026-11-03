@@ -1,0 +1,507 @@
+//! Levels and versions (Phase 13b spec, "The table's manifest entry", "Read paths", "Leveled
+//! compaction"): the open runs of a table's two trees, shaped as the manifest's levels.
+//!
+//! Level 0 lists runs **newest first**, with disjoint timestamp ranges (`min_ts` of a run above
+//! `max_ts` of the next one: flushes and spills cover consecutive freeze intervals, and a GC
+//! rewrite keeps its run's place); levels ≥ 1 hold runs sorted by key with disjoint key ranges.
+//! Together with the memtables these shapes carry the **source order invariant**: for every
+//! key, every entry in a newer source has a larger `commit_ts` than every entry of that key in
+//! an older source, in the order active memtable → frozen memtables → L0 (newest first) → L1 →
+//! … → L6. The shapes are checked whenever levels are built ([`Levels::new`],
+//! [`Levels::from_tree`], [`LevelEdit::apply`]); the full invariant, which needs the entries,
+//! by [`Levels::verify_source_order`] (tests).
+//!
+//! A [`Version`] is immutable and shared (`Arc`) by every root that names it; installs build a
+//! new one (O(runs), outside the root-publication mutex, review 13b-9).
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use nexdb_core::{Error, Result, TableId, Timestamp};
+use nexdb_log::files::FileId;
+use nexdb_log::manifest::{LsmTree, MAX_LSM_LEVELS, RunRef};
+
+use crate::run::{RunCursor, RunHandle, RunValue, Seek, Tree};
+
+/// Levels of a tree (L0–L6).
+pub const LEVELS: usize = MAX_LSM_LEVELS;
+
+/// The open runs of one tree, level by level.
+#[derive(Clone, Debug)]
+pub struct Levels {
+    tree: Tree,
+    table: TableId,
+    /// Exactly [`LEVELS`] levels; level 0 newest first, levels ≥ 1 by key.
+    levels: Vec<Vec<Arc<RunHandle>>>,
+}
+
+/// A shape violation: the offending run and the rule.
+type ShapeError = (FileId, String);
+
+/// Checks the level shapes over the runs' references: at most [`LEVELS`] levels; every run's
+/// key and timestamp range ordered; level 0 newest first with disjoint timestamp ranges; levels
+/// ≥ 1 sorted by key without overlap; no file named twice.
+fn check_shape(levels: &[Vec<&RunRef>]) -> std::result::Result<(), ShapeError> {
+    let first = || {
+        levels
+            .iter()
+            .flatten()
+            .next()
+            .map_or(FileId(0), |r| r.file.id)
+    };
+    if levels.len() > LEVELS {
+        return Err((
+            first(),
+            format!("{} levels, at most {LEVELS}", levels.len()),
+        ));
+    }
+    let mut seen = HashMap::new();
+    for (l, level) in levels.iter().enumerate() {
+        for run in level {
+            if seen.insert(run.file.id, l).is_some() {
+                return Err((run.file.id, "run named twice".to_owned()));
+            }
+            if run.min_key > run.max_key || run.min_ts > run.max_ts {
+                return Err((run.file.id, format!("level {l}: run range inverted")));
+            }
+        }
+        for pair in level.windows(2) {
+            if l == 0 {
+                if pair[0].min_ts <= pair[1].max_ts {
+                    return Err((
+                        pair[0].file.id,
+                        "level 0: timestamps not newer than the next run's (source order)"
+                            .to_owned(),
+                    ));
+                }
+            } else if pair[0].max_key >= pair[1].min_key {
+                return Err((
+                    pair[1].file.id,
+                    format!("level {l}: runs not sorted by key or overlapping"),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+impl Levels {
+    /// A tree without runs.
+    pub fn empty(tree: Tree, table: TableId) -> Self {
+        Self {
+            tree,
+            table,
+            levels: vec![Vec::new(); LEVELS],
+        }
+    }
+
+    /// Levels of open runs (level 0 first; fewer than [`LEVELS`] are padded with empty ones).
+    ///
+    /// # Errors
+    ///
+    /// `StorageCorrupted` naming the offending run if the shapes break the rules above, a run
+    /// belongs to another tree or table, or there are more than [`LEVELS`] levels.
+    pub fn new(tree: Tree, table: TableId, mut levels: Vec<Vec<Arc<RunHandle>>>) -> Result<Self> {
+        let refs: Vec<Vec<&RunRef>> = levels
+            .iter()
+            .map(|l| l.iter().map(|h| h.run()).collect())
+            .collect();
+        let named = |levels: &[Vec<Arc<RunHandle>>], (id, reason): ShapeError| {
+            let file = levels
+                .iter()
+                .flatten()
+                .find(|h| h.id() == id)
+                .map_or_else(|| format!("{}.run", id.0), |h| h.name().to_owned());
+            Error::StorageCorrupted {
+                file,
+                offset: 0,
+                reason,
+            }
+        };
+        if let Err(e) = check_shape(&refs) {
+            return Err(named(&levels, e));
+        }
+        if let Some(h) = levels
+            .iter()
+            .flatten()
+            .find(|h| h.tree() != tree || h.table() != table)
+        {
+            let reason = format!(
+                "run of {:?} table {} in {tree:?} of table {table}",
+                h.tree(),
+                h.table()
+            );
+            return Err(named(&levels, (h.id(), reason)));
+        }
+        levels.resize_with(LEVELS, Vec::new);
+        Ok(Self {
+            tree,
+            table,
+            levels,
+        })
+    }
+
+    /// The levels of a manifest tree, each run's handle given by `resolve` (an existing handle
+    /// of the current version, or a newly opened one).
+    ///
+    /// # Errors
+    ///
+    /// `resolve`'s error, or [`Levels::new`]'s.
+    pub fn from_tree(
+        tree: Tree,
+        table: TableId,
+        levels: &LsmTree,
+        mut resolve: impl FnMut(&RunRef) -> Result<Arc<RunHandle>>,
+    ) -> Result<Self> {
+        let mut out = Vec::with_capacity(levels.levels.len());
+        for level in &levels.levels {
+            out.push(level.iter().map(&mut resolve).collect::<Result<Vec<_>>>()?);
+        }
+        Self::new(tree, table, out)
+    }
+
+    /// The manifest form: every level up to the deepest non-empty one (at least level 0).
+    pub fn to_tree(&self) -> LsmTree {
+        let depth = self
+            .levels
+            .iter()
+            .rposition(|l| !l.is_empty())
+            .map_or(1, |d| d + 1);
+        LsmTree {
+            levels: self.levels[..depth]
+                .iter()
+                .map(|l| l.iter().map(|h| h.run().clone()).collect())
+                .collect(),
+        }
+    }
+
+    /// The tree.
+    pub fn tree(&self) -> Tree {
+        self.tree
+    }
+
+    /// The table.
+    pub fn table(&self) -> TableId {
+        self.table
+    }
+
+    /// The runs of level `l` (level 0 newest first, others by key).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `l ≥ LEVELS`.
+    pub fn level(&self, l: usize) -> &[Arc<RunHandle>] {
+        &self.levels[l]
+    }
+
+    /// Every run with its level, level by level.
+    pub fn runs(&self) -> impl Iterator<Item = (usize, &Arc<RunHandle>)> + '_ {
+        self.levels
+            .iter()
+            .enumerate()
+            .flat_map(|(l, runs)| runs.iter().map(move |r| (l, r)))
+    }
+
+    /// Number of runs.
+    pub fn run_count(&self) -> usize {
+        self.levels.iter().map(Vec::len).sum()
+    }
+
+    /// The handle of run `id`, if this tree names it.
+    pub fn find(&self, id: FileId) -> Option<&Arc<RunHandle>> {
+        self.levels.iter().flatten().find(|h| h.id() == id)
+    }
+
+    /// On-disk bytes of level `l` (compaction scores).
+    pub fn level_bytes(&self, l: usize) -> u64 {
+        self.levels[l].iter().map(|h| h.run().file.len).sum()
+    }
+
+    /// The largest `ts` of any run (`Timestamp::ZERO` without runs): every memtable entry of
+    /// the tree must be newer (the source order invariant between memtables and runs; checked
+    /// at installs in debug builds).
+    pub fn max_ts(&self) -> Timestamp {
+        self.runs()
+            .map(|(_, h)| h.props().max_ts)
+            .max()
+            .unwrap_or(Timestamp::ZERO)
+    }
+
+    /// Entries in all runs (`version_count`, physical).
+    pub fn entries(&self) -> u64 {
+        self.runs().map(|(_, h)| h.props().entries).sum()
+    }
+
+    /// Pinned run metadata in bytes (`LsmStats::metadata_bytes`).
+    pub fn metadata_bytes(&self) -> usize {
+        self.runs().map(|(_, h)| h.metadata_bytes()).sum()
+    }
+
+    /// The index of the run of level `l ≥ 1` whose key range contains `key`.
+    fn covering(&self, l: usize, key: &[u8]) -> Option<usize> {
+        let runs = &self.levels[l];
+        let i = runs.partition_point(|r| *r.props().max_key < *key);
+        (i < runs.len() && *runs[i].props().min_key <= *key).then_some(i)
+    }
+
+    /// The runs of level `l` whose key ranges intersect `[min, max]` (level 0: in list order;
+    /// levels ≥ 1: a contiguous range, by key).
+    pub fn overlapping(&self, l: usize, min: &[u8], max: &[u8]) -> Vec<Arc<RunHandle>> {
+        self.levels[l]
+            .iter()
+            .filter(|r| *r.props().min_key <= *max && *min <= *r.props().max_key)
+            .cloned()
+            .collect()
+    }
+
+    /// The point read of the runs: the newest entry of `key` with `ts ≤ at` in the first run
+    /// that has one (level 0 newest first, then the one covering run of each level ≥ 1; by the
+    /// source order invariant it is the newest of the tree). `None` = no entry, `Some((t,
+    /// None))` = a tombstone. `hash` is [`crate::key_hash`]`(key)`.
+    ///
+    /// # Errors
+    ///
+    /// A block's `StorageCorrupted` or `Io`.
+    pub fn get(
+        &self,
+        key: &[u8],
+        hash: u64,
+        at: Timestamp,
+    ) -> Result<Option<(Timestamp, Option<RunValue>)>> {
+        for run in &self.levels[0] {
+            if let Some(found) = run.get(key, hash, at)? {
+                return Ok(Some(found));
+            }
+        }
+        for l in 1..LEVELS {
+            if let Some(i) = self.covering(l, key)
+                && let Some(found) = self.levels[l][i].get(key, hash, at)?
+            {
+                return Ok(Some(found));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Every entry of `key` in the runs, newest first (`retained_values`); runs whose filter or
+    /// key range excludes `key` are skipped.
+    ///
+    /// # Errors
+    ///
+    /// A block's `StorageCorrupted` or `Io`.
+    pub fn versions(&self, key: &[u8], hash: u64) -> Result<Vec<(Timestamp, Option<RunValue>)>> {
+        let mut out = Vec::new();
+        let mut collect = |run: &Arc<RunHandle>| -> Result<()> {
+            if !run.may_contain(key, hash) {
+                return Ok(());
+            }
+            let mut c = RunCursor::seek(run.clone(), Seek::At(key, Timestamp::new(u64::MAX)))?;
+            while let Some(e) = c.entry() {
+                if e.key != key {
+                    break;
+                }
+                out.push((e.ts, e.value.cloned()));
+                c.advance()?;
+            }
+            Ok(())
+        };
+        for run in &self.levels[0] {
+            collect(run)?;
+        }
+        for l in 1..LEVELS {
+            if let Some(i) = self.covering(l, key) {
+                collect(&self.levels[l][i])?;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Checks the full source order invariant over the runs: for every key, every entry of a
+    /// newer run (level 0 in list order, then by level) has a larger `ts` than every entry of
+    /// that key in an older run, and runs are internally ordered. Reads every block: for tests
+    /// and debug checks only. `Ok(Err(reason))` names the first violation.
+    ///
+    /// # Errors
+    ///
+    /// A block's `StorageCorrupted` or `Io`.
+    pub fn verify_source_order(&self) -> Result<std::result::Result<(), String>> {
+        // Per key, the smallest ts seen in newer sources.
+        let mut oldest_newer: HashMap<Box<[u8]>, Timestamp> = HashMap::new();
+        let sources: Vec<Vec<&Arc<RunHandle>>> = self.levels[0]
+            .iter()
+            .map(|r| vec![r])
+            .chain(self.levels[1..].iter().map(|l| l.iter().collect()))
+            .collect();
+        for (s, runs) in sources.iter().enumerate() {
+            let mut here: HashMap<Box<[u8]>, Timestamp> = HashMap::new();
+            for run in runs {
+                let mut c = RunCursor::seek((*run).clone(), Seek::First)?;
+                while let Some(e) = c.entry() {
+                    if let Some(newer) = oldest_newer.get(e.key)
+                        && e.ts >= *newer
+                    {
+                        return Ok(Err(format!(
+                            "source {s} ({}): key {:?} at {} not older than {newer} in a newer source",
+                            run.name(),
+                            e.key,
+                            e.ts
+                        )));
+                    }
+                    let slot = here.entry(e.key.into()).or_insert(e.ts);
+                    *slot = (*slot).min(e.ts);
+                    c.advance()?;
+                }
+            }
+            for (k, t) in here {
+                let slot = oldest_newer.entry(k).or_insert(t);
+                *slot = (*slot).min(t);
+            }
+        }
+        Ok(Ok(()))
+    }
+}
+
+/// The runs of both trees of a table: what a reader's root names besides the memtables.
+#[derive(Clone, Debug)]
+pub struct Version {
+    rows: Levels,
+    keys: Levels,
+}
+
+impl Version {
+    /// Both trees without runs.
+    pub fn empty(table: TableId) -> Self {
+        Self {
+            rows: Levels::empty(Tree::Rows, table),
+            keys: Levels::empty(Tree::Keys, table),
+        }
+    }
+
+    /// A version of two trees.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `rows` is not a row tree, `keys` not a key tree, or their tables differ.
+    pub fn new(rows: Levels, keys: Levels) -> Self {
+        assert_eq!(rows.tree(), Tree::Rows, "the row tree");
+        assert_eq!(keys.tree(), Tree::Keys, "the key tree");
+        assert_eq!(rows.table(), keys.table(), "one table");
+        Self { rows, keys }
+    }
+
+    /// The tree `tree`.
+    pub fn tree(&self, tree: Tree) -> &Levels {
+        match tree {
+            Tree::Rows => &self.rows,
+            Tree::Keys => &self.keys,
+        }
+    }
+
+    /// This version with `levels` in place of its tree of the same kind.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `levels` is of another table.
+    #[must_use]
+    pub fn with_tree(&self, levels: Levels) -> Self {
+        assert_eq!(levels.table(), self.rows.table(), "one table");
+        let mut v = self.clone();
+        match levels.tree() {
+            Tree::Rows => v.rows = levels,
+            Tree::Keys => v.keys = levels,
+        }
+        v
+    }
+
+    /// The row tree.
+    pub fn rows(&self) -> &Levels {
+        &self.rows
+    }
+
+    /// The key tree.
+    pub fn keys(&self) -> &Levels {
+        &self.keys
+    }
+
+    /// The handle of run `id` in either tree.
+    pub fn find(&self, id: FileId) -> Option<&Arc<RunHandle>> {
+        self.rows.find(id).or_else(|| self.keys.find(id))
+    }
+
+    /// Pinned run metadata of both trees.
+    pub fn metadata_bytes(&self) -> usize {
+        self.rows.metadata_bytes() + self.keys.metadata_bytes()
+    }
+}
+
+/// A change of one tree's levels: remove runs, add runs to one level (a compaction's or a trivial
+/// move's install). Applied to the manifest entry current at install time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LevelEdit {
+    /// Runs removed, with their levels.
+    pub removed: Vec<(usize, FileId)>,
+    /// The level the runs are added to.
+    pub level: usize,
+    /// Runs added (by key for levels ≥ 1; for level 0 a GC rewrite's output, which takes its
+    /// input's place).
+    pub added: Vec<RunRef>,
+}
+
+impl LevelEdit {
+    /// Whether every removed run is still at its level in `tree` (else the edit is stale: its
+    /// outputs are retired).
+    pub fn is_current(&self, tree: &LsmTree) -> bool {
+        self.removed.iter().all(|(l, id)| {
+            tree.levels
+                .get(*l)
+                .is_some_and(|runs| runs.iter().any(|r| r.file.id == *id))
+        })
+    }
+
+    /// `tree` with the edit applied: the removed runs taken out; the added runs put in their
+    /// level by key (levels ≥ 1) or at the place of the first removed level-0 run (level 0,
+    /// the front if none). Trailing empty levels are dropped (at least level 0 stays).
+    ///
+    /// # Errors
+    ///
+    /// The reason, if the edit is stale ([`LevelEdit::is_current`]) or the result breaks a
+    /// level shape (an engine bug).
+    pub fn apply(&self, tree: &LsmTree) -> std::result::Result<LsmTree, String> {
+        if !self.is_current(tree) {
+            return Err("stale edit: an input run left the tree".to_owned());
+        }
+        if self.level >= LEVELS {
+            return Err(format!("output level {} beyond {}", self.level, LEVELS - 1));
+        }
+        let mut levels = tree.levels.clone();
+        levels.resize_with(LEVELS, Vec::new);
+        let mut l0_at = None;
+        for (l, id) in &self.removed {
+            let runs = &mut levels[*l];
+            let i = runs
+                .iter()
+                .position(|r| r.file.id == *id)
+                .ok_or_else(|| "a removed run is missing".to_owned())?;
+            runs.remove(i);
+            if *l == 0 {
+                l0_at = Some(l0_at.map_or(i, |a: usize| a.min(i)));
+            }
+        }
+        let target = &mut levels[self.level];
+        if self.level == 0 {
+            let at = l0_at.unwrap_or(0);
+            target.splice(at..at, self.added.iter().cloned());
+        } else {
+            target.extend(self.added.iter().cloned());
+            target.sort_by(|a, b| a.min_key.cmp(&b.min_key));
+        }
+        let depth = levels
+            .iter()
+            .rposition(|l| !l.is_empty())
+            .map_or(1, |d| d + 1);
+        levels.truncate(depth);
+        let refs: Vec<Vec<&RunRef>> = levels.iter().map(|l| l.iter().collect()).collect();
+        check_shape(&refs).map_err(|(id, reason)| format!("run {}: {reason}", id.0))?;
+        Ok(LsmTree { levels })
+    }
+}
