@@ -34,4 +34,6 @@ fn main() {
     let _ = thread::spawn(|| ()).join();
     let _ = thread::Builder::new().spawn(|| ());
     thread::scope(|_| ());
+    let _ = std::time::Instant::now();
+    let _ = std::time::SystemTime::now();
 }

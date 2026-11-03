@@ -2,7 +2,8 @@
 //!
 //! Runs: `correctness --rows N --seconds S`.
 
-#![allow(clippy::print_stdout, clippy::print_stderr)]
+// The bench measures with `Instant::now` (Phase 10 spec, "Clock seam": measurement code).
+#![allow(clippy::print_stdout, clippy::print_stderr, clippy::disallowed_methods)]
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};

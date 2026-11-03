@@ -190,6 +190,7 @@ impl EngineInner {
         types: &[DataType],
         ts: Timestamp,
     ) -> Arc<Segment> {
+        #[allow(clippy::disallowed_methods)] // Phase 10 spec, "Clock seam": build_nanos only
         let started = std::time::Instant::now();
         let authority = self.authority(def.table).expect("projected table exists");
         let rows: Vec<(RowId, Vec<Value>)> = authority
@@ -272,8 +273,14 @@ impl EngineInner {
             }
             progress = true;
         } else if requested {
-            let pin =
-                crate::registry::SnapshotRegistry::pin_current(&self.registry, &self.visible_ts);
+            let pin = crate::registry::SnapshotRegistry::pin_current(
+                &self.registry,
+                &self.visible_ts,
+                crate::registry::PinKind::Maintenance(
+                    crate::registry::MaintenancePurpose::Compaction,
+                ),
+                self.clock(),
+            );
             let t0 = pin.ts();
             let segment = self.build_segment(&def, &types, t0);
             let mut s = self.locks.write(state, LockClass::Projection);

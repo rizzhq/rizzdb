@@ -1,6 +1,7 @@
 allow-unwrap-in-tests = true
 
-# ADR 0011: engine code does I/O only through Vfs and runs concurrency only through Executor.
+# ADR 0011: engine code does I/O only through Vfs and runs concurrency only through Executor;
+# ADR 0017 (amends 0011): monotonic time only through the engine's Clock.
 disallowed-methods = [
   { path = "std::fs::File::open", reason = "use Vfs (ADR 0011)" },
   { path = "std::fs::File::create", reason = "use Vfs (ADR 0011)" },
@@ -26,6 +27,8 @@ disallowed-methods = [
   { path = "std::thread::spawn", reason = "use Executor (ADR 0011)" },
   { path = "std::thread::Builder::spawn", reason = "use Executor (ADR 0011)" },
   { path = "std::thread::scope", reason = "use Executor (ADR 0011)" },
+  { path = "std::time::Instant::now", reason = "use EngineConfig::clock; allowed only in measurement code (ADR 0017, Phase 10 spec)" },
+  { path = "std::time::SystemTime::now", reason = "use EngineConfig::clock; wall-clock time decides nothing (ADR 0017, Phase 10 spec)" },
 ]
 
 # ADR 0011: OS randomness only through Vfs::random_u64 (StdVfs).

@@ -834,7 +834,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
-| 1 | Clock seam (`MonoTime`, `Clock`, `SystemClock`, `SimClock`), disallowed `Instant::now`/`SystemTime::now`; `TxnKind`, `PinKind`, `begin_read_only`, `ReadTxn` alias, `Error::ReadOnlyTransaction`; registry v2 entries with kind and creation time; `horizons()`; GC publishes the conflict horizon and prunes at the version horizon; maintenance pins | Exit criteria 1, 2 | — | Pending | |
+| 1 | Clock seam (`MonoTime`, `Clock`, `SystemClock`, `SimClock`), disallowed `Instant::now`/`SystemTime::now`; `TxnKind`, `PinKind`, `begin_read_only`, `ReadTxn` alias, `Error::ReadOnlyTransaction`; registry v2 entries with kind and creation time; `horizons()`; GC publishes the conflict horizon and prunes at the version horizon; maintenance pins | Exit criteria 1, 2 | — | Implemented | |
 | 2 | Read-write hard limit: `PinState`, exclusion (≤ N per registry hold), read guard (enter/leave) on every read and write, cross-check and coverage assertion under the guard, `expect`s replaced, commit order (prune → liveness → validate), `PinPolicy::read_write_limit`; loom models 1–3 (model 1 over chunked reads); sim-clock RW tests | Exit criterion 3 | 1, 3 | Pending | |
 | 3 | Chunked authority reads: `RowChunk`, `scan_chunk`, chunked `scan`/`scan_key_range`, `key_owner`, the all-builds `IN_COMMIT_SECTION` flag and the commit-section read assertion, O(1) counters, `work_batch`; builds read in chunks; loom `chunked_scan`; read-guard loom model extended to chunked scans once item 2 lands | Exit criterion 5; part of 9 | 1 | Pending | |
 | 4 | Reference authority change list and incremental GC (`prune(h, max) -> PruneStep`, GC mutex), `live_bytes`, `retained_bytes`, `row_len`; P0 full prune kept as oracle; proptests; read-guard loom model extended to a GC step | Part of 7 | 2, 3 | Pending | |
@@ -849,6 +849,30 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 ## Implementation notes
 
 Clarifications made during implementation (added by implementation commits).
+
+**Item 1** (decided by agent judgment (delegated 2026-11-02)):
+
+- `PinKind::Maintenance` carries its purpose: `PinKind::Maintenance(MaintenancePurpose)` with
+  `MaintenancePurpose { Build, Compaction, Checkpoint }`, so the per-purpose ages need no
+  second field. `PinAges` has one `PinAge { oldest, count }` per kind and purpose
+  (`read_write`, `read_only`, `build`, `compaction`, `checkpoint`); the registry keeps a
+  per-kind `(created, id)` index so `ages()` is O(log n) under the registry lock rather than a
+  walk over every pin. `EngineInner::pin_ages()` reports it now; `RetentionStats` (item 5)
+  embeds it.
+- The registry's pin methods take `clock: &dyn Clock` (the spec's "clock reference") and
+  read it under the registry lock. Item 1's `horizons(visible)` has no `now`/`limit` yet;
+  item 2 adds them with the exclusion.
+- `begin_read_only` and `read_at` use `TxnId::ZERO` (read-only transactions never commit a
+  record), as `read_at` did in P0.
+- The model differential suites run read-only history transactions through
+  `begin_read_only` without changing `Op` (whose `Debug` form is hashed by
+  `range_ratio_zero_keeps_existing_histories`): `HistoryTarget::begin_read_only` (default
+  `begin`) is used by `execute` for every transaction of the history that has no `Insert`,
+  `Update` or `Delete`. This includes the generator's read-only transactions and read-write
+  ones that happen not to write; both are read-only by behavior.
+- The bench binary `nexdb-experiment` gets a crate-level `allow(clippy::disallowed_methods)`
+  like the bench library already had (measurement code); `Instant::now` in the lock
+  statistics and `ProjectionStats::build_nanos` carry local `allow`s naming this spec.
 
 ## Review log
 

@@ -3,7 +3,7 @@
 //! A history is one fully deterministic interleaving of transactions on the `items` table.
 //! Phase 2 replays the same [`Op`]s against the engine and compares [`OpResult`]s.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::{Bound, Range};
 use std::sync::Arc;
 
@@ -667,6 +667,12 @@ pub trait HistoryTarget {
     fn create_table(&mut self, def: TableDefInput) -> Result<(TableId, Timestamp), Error>;
     /// Begins a transaction.
     fn begin(&mut self) -> Self::Txn;
+    /// Begins a transaction that only reads: [`execute`] uses it for every transaction of the
+    /// history without `Insert`, `Update` or `Delete` (Phase 10: the engine's
+    /// `begin_read_only`). Defaults to [`HistoryTarget::begin`].
+    fn begin_read_only(&mut self) -> Self::Txn {
+        self.begin()
+    }
     /// The transaction's snapshot.
     fn snapshot(&self, txn: &Self::Txn) -> Snapshot;
     /// Inserts a row.
@@ -894,6 +900,14 @@ pub fn execute_steps<T: HistoryTarget>(
     if uses_index {
         target.create_items_index();
     }
+    // Transactions that write; the others begin read-only.
+    let writers: HashSet<u32> = ops
+        .iter()
+        .filter_map(|op| match op {
+            Op::Insert { txn, .. } | Op::Update { txn, .. } | Op::Delete { txn, .. } => Some(*txn),
+            _ => None,
+        })
+        .collect();
     let mut open: HashMap<u32, T::Txn> = HashMap::new();
     let mut results = Vec::with_capacity(ops.len());
     for op in ops {
@@ -910,7 +924,11 @@ pub fn execute_steps<T: HistoryTarget>(
         };
         let result = match op {
             Op::Begin { .. } => {
-                let txn = target.begin();
+                let txn = if writers.contains(&id) {
+                    target.begin()
+                } else {
+                    target.begin_read_only()
+                };
                 let snapshot = target.snapshot(&txn);
                 assert!(open.insert(id, txn).is_none(), "txn {id} begun twice");
                 OpResult::Begun { snapshot }
