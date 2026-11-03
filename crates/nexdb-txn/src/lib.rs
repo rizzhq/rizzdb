@@ -20,6 +20,7 @@ pub mod repr;
 mod store;
 mod stream;
 mod sync;
+pub mod testing;
 mod txn;
 
 pub use authority::Authority;
@@ -41,10 +42,9 @@ use nexdb_core::{
     CatalogVersion, ColumnId, Error, IndexDef, IndexId, ProjectionDef, ProjectionId, Result,
     TableDef, TableDefInput, TableId, Timestamp, TxnId,
 };
-// The P0 facade (full-state mirror, checkpoints from the mirror) until Phase 10 item 6b moves
-// checkpoints to a maintenance pin and the engine to the row-free `nexdb_log::Durable`.
 use nexdb_log::{
-    CatalogChange, CatalogRecord, DurableConfig, MirroredDurable as Durable, Record, Vfs,
+    CatalogChange, CatalogRecord, CheckpointSource, Checkpointer, Durable, DurableConfig,
+    DurableMeta, DurableState, Opened, Record, Vfs,
 };
 
 use crate::reference::RefAuthority;
@@ -164,6 +164,11 @@ pub struct EngineConfig {
     /// Monotonic time for pin ages and timeouts (ADR 0017 clock seam); tests pass a
     /// [`SimClock`].
     pub clock: std::sync::Arc<dyn Clock>,
+    /// **Test only:** skips the insert-time uniqueness check and the reference authority's
+    /// apply checks, so a test can commit a record that breaks a row-level rule (the shadow
+    /// validator test, Phase 10 spec).
+    #[doc(hidden)]
+    pub break_uniqueness: bool,
 }
 
 impl Default for EngineConfig {
@@ -180,6 +185,7 @@ impl Default for EngineConfig {
             work_batch: locks::WORK_BOUND,
             pin_policy: PinPolicy::default(),
             clock: std::sync::Arc::new(SystemClock::new()),
+            break_uniqueness: false,
         }
     }
 }
@@ -198,11 +204,13 @@ impl std::fmt::Debug for EngineConfig {
             .field("work_batch", &self.work_batch)
             .field("pin_policy", &self.pin_policy)
             .field("clock", &self.clock)
+            .field("break_uniqueness", &self.break_uniqueness)
             .finish()
     }
 }
 
 pub(crate) struct CommitSection {
+    /// The WAL writer and the row-free meta state (Phase 10 item 6b: no row mirror).
     pub durable: Durable,
     /// The recent-change table commit validation reads (ADR 0017); empty after recovery.
     pub conflicts: conflict::ConflictTable,
@@ -290,14 +298,22 @@ impl Engine {
 
     /// Creates a database in an empty directory.
     pub fn create(vfs: std::sync::Arc<dyn Vfs>, config: EngineConfig) -> Result<Self> {
-        let durable = Durable::create(vfs, config.durable.clone())?;
-        Ok(Self::start(EngineInner::from_durable(durable, config)))
+        let (durable, checkpointer) = Durable::create(vfs, config.durable.clone())?;
+        Ok(Self::start(EngineInner::from_durable(
+            Opened {
+                durable,
+                checkpointer,
+                state: DurableState::default(),
+            },
+            config,
+        )))
     }
 
-    /// Opens and recovers a database.
+    /// Opens and recovers a database. The authorities are built from the recovered state,
+    /// which is then dropped: the engine keeps no second copy of the rows (Phase 10 spec).
     pub fn open(vfs: std::sync::Arc<dyn Vfs>, config: EngineConfig) -> Result<Self> {
-        let durable = Durable::open(vfs, config.durable.clone())?;
-        Ok(Self::start(EngineInner::from_durable(durable, config)))
+        let opened = Durable::open(vfs, config.durable.clone())?;
+        Ok(Self::start(EngineInner::from_durable(opened, config)))
     }
 }
 
@@ -318,6 +334,12 @@ pub struct EngineInner {
     background: AtomicBool,
     /// The commit section; a plain std mutex (not modelled by loom).
     pub(crate) commit: std::sync::Mutex<CommitSection>,
+    /// The checkpoint mutex (ADR 0012's single checkpoint writer; lock order: checkpoint
+    /// mutex, then commit mutex). Checkpoints read rows from a maintenance pin outside the
+    /// commit section (Phase 10 spec, "Checkpoints from a pinned snapshot").
+    checkpointer: std::sync::Mutex<Checkpointer>,
+    /// **Test only:** runs before every checkpoint chunk read (deterministic interleaving).
+    checkpoint_hook: std::sync::Mutex<Option<CheckpointHook>>,
     pub(crate) poisoned: AtomicBool,
     pub(crate) visible_ts: AtomicU64,
     /// The highest conflict horizon GC published; commits prune the recent-change table up to
@@ -346,34 +368,41 @@ impl std::fmt::Debug for EngineInner {
 }
 
 impl EngineInner {
-    fn from_durable(durable: Durable, config: EngineConfig) -> Self {
+    fn from_durable(opened: Opened, config: EngineConfig) -> Self {
+        let Opened {
+            durable,
+            checkpointer,
+            state,
+        } = opened;
         let locks = std::sync::Arc::new(locks::LockStats::new(config.lock_stats));
-        let state = durable.state();
+        let meta = durable.meta();
+        debug_assert_eq!(state.meta(), *meta, "recovered state and meta agree");
         let mut store = Store::default();
         // Catalog versions follow DDL order: sort all DDL timestamps (distinct, checked by the
         // durable layer).
-        let mut ddl: Vec<Timestamp> = state.tables.values().map(|t| t.created_at).collect();
-        ddl.extend(state.projections.values().map(|(_, ts)| *ts));
-        ddl.extend(state.indexes.values().map(|(_, ts)| *ts));
+        let mut ddl: Vec<Timestamp> = meta.tables.values().map(|t| t.created_at).collect();
+        ddl.extend(meta.projections.values().map(|(_, ts)| *ts));
+        ddl.extend(meta.indexes.values().map(|(_, ts)| *ts));
         ddl.sort();
         let version_of = |ts: Timestamp| {
             CatalogVersion::new(ddl.binary_search(&ts).expect("DDL timestamp") as u64 + 1)
         };
-        for (def, created_at) in state.indexes.values() {
+        for (def, created_at) in meta.indexes.values() {
             store.catalog.add_index(IndexEntry {
                 commit_ts: *created_at,
                 version: version_of(*created_at),
                 def: def.clone(),
             });
         }
-        for (def, created_at) in state.projections.values() {
+        for (def, created_at) in meta.projections.values() {
             store.catalog.add_projection(ProjectionEntry {
                 commit_ts: *created_at,
                 version: version_of(*created_at),
                 def: def.clone(),
             });
         }
-        for table in state.tables.values() {
+        // The recovered rows move into the authorities; the state is gone afterwards.
+        for table in state.tables.into_values() {
             let version = version_of(table.created_at);
             let authority = Self::new_authority(
                 &config,
@@ -382,30 +411,30 @@ impl EngineInner {
                 table.created_at,
                 table.next_sequence,
             );
-            for (id, (ts, row)) in &table.rows {
-                authority.restore(*id, *ts, row.clone());
+            for (id, (ts, row)) in table.rows {
+                authority.restore(id, ts, row);
             }
             // Only the latest versions exist after recovery (ADR 0006).
-            authority.finish_recovery(state.visible_ts);
+            authority.finish_recovery(meta.visible_ts);
             store.add_table(
                 CatalogEntry {
                     commit_ts: table.created_at,
                     version,
-                    def: table.def.clone(),
+                    def: table.def,
                 },
                 authority,
             );
         }
-        let visible = state.visible_ts.get();
+        let visible = meta.visible_ts.get();
         debug_assert_eq!(
-            state.catalog_version,
+            meta.catalog_version,
             CatalogVersion::new(ddl.len() as u64),
             "P0 catalog versions count DDL records"
         );
-        let next_txn = state.next_txn_id.get();
+        let next_txn = meta.next_txn_id.get();
         let mut projections = std::collections::BTreeMap::new();
-        for (def, _) in state.projections.values() {
-            let table = &state.tables[&def.table].def;
+        for (def, _) in meta.projections.values() {
+            let table = &meta.tables[&def.table].def;
             projections.insert(
                 def.id,
                 Arc::new(RwLock::new(projection::ProjectionState::new(
@@ -414,7 +443,7 @@ impl EngineInner {
                 ))),
             );
         }
-        let indexes = state
+        let indexes = meta
             .indexes
             .values()
             .map(|(def, _)| {
@@ -436,6 +465,8 @@ impl EngineInner {
                 conflicts: conflict::ConflictTable::default(),
                 subscriptions: Vec::new(),
             }),
+            checkpointer: std::sync::Mutex::new(checkpointer),
+            checkpoint_hook: std::sync::Mutex::new(None),
             poisoned: AtomicBool::new(false),
             visible_ts: AtomicU64::new(visible),
             conflict_horizon: AtomicU64::new(0),
@@ -467,7 +498,8 @@ impl EngineInner {
         } else {
             std::sync::Arc::new(
                 RefAuthority::new(def, created_at, next_sequence, locks)
-                    .with_batch(config.work_batch),
+                    .with_batch(config.work_batch)
+                    .with_apply_checks(!config.break_uniqueness),
             )
         }
     }
@@ -811,13 +843,13 @@ impl EngineInner {
             (def, store.catalog.latest_catalog_version().next())
         };
         let id = def.id;
-        let commit_ts = section.durable.state().visible_ts.next();
+        let commit_ts = section.durable.meta().visible_ts.next();
         let record = CatalogRecord {
             commit_ts,
             catalog_version: version,
             change: CatalogChange::CreateTable(def.clone()),
         };
-        match section.durable.commit(Record::Catalog(record)) {
+        match section.durable.commit(&Record::Catalog(record)) {
             Ok(()) => {}
             Err(Error::CommitOutcomeUnknown) => {
                 self.poisoned.store(true, Ordering::Release);
@@ -891,13 +923,13 @@ impl EngineInner {
             }
             (def, latest.next())
         };
-        let commit_ts = section.durable.state().visible_ts.next();
+        let commit_ts = section.durable.meta().visible_ts.next();
         let record = CatalogRecord {
             commit_ts,
             catalog_version: version,
             change: CatalogChange::CreateProjection(def.clone()),
         };
-        match section.durable.commit(Record::Catalog(record)) {
+        match section.durable.commit(&Record::Catalog(record)) {
             Ok(()) => {}
             Err(Error::CommitOutcomeUnknown) => {
                 self.poisoned.store(true, Ordering::Release);
@@ -978,13 +1010,13 @@ impl EngineInner {
             }
             (def, latest.next())
         };
-        let commit_ts = section.durable.state().visible_ts.next();
+        let commit_ts = section.durable.meta().visible_ts.next();
         let record = Record::Catalog(CatalogRecord {
             commit_ts,
             catalog_version: version,
             change: CatalogChange::CreateIndex(def.clone()),
         });
-        match section.durable.commit(record.clone()) {
+        match section.durable.commit(&record) {
             Ok(()) => {}
             Err(Error::CommitOutcomeUnknown) => {
                 self.poisoned.store(true, Ordering::Release);
@@ -1137,18 +1169,78 @@ impl EngineInner {
         }
     }
 
-    /// Writes a checkpoint of the committed state.
+    /// Writes a checkpoint of the committed state (Phase 10 spec, "Checkpoints from a pinned
+    /// snapshot"): the commit section is held only to capture the header (catalog, counters,
+    /// `visible_ts`) and a maintenance pin at `visible_ts`; the rows are read from that pin in
+    /// chunks of at most `work_batch` rows per authority hold, and encoding and file I/O run
+    /// without engine locks. Checkpoints are serialized by the checkpoint mutex. An I/O error
+    /// leaves the engine usable and the previous manifest in force (ADR 0012).
     pub fn checkpoint(&self) -> Result<()> {
+        let mut checkpointer = self
+            .checkpointer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (header, pin, _) = self.capture_header(MaintenancePurpose::Checkpoint, false)?;
+        let hook = self
+            .checkpoint_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let mut source = EngineSource {
+            engine: self,
+            ts: pin.ts(),
+            hook,
+        };
+        if checkpointer.write_from(&header, &mut source)? {
+            checkpointer.cleanup();
+        }
+        drop(pin);
+        Ok(())
+    }
+
+    /// Under the commit section (O(catalog), no rows): the durable meta state as a checkpoint
+    /// header, a maintenance pin at its `visible_ts`, and with `subscribe` a commit-stream
+    /// subscription of unbounded capacity whose first record is `visible_ts + 1`.
+    pub(crate) fn capture_header(
+        &self,
+        purpose: MaintenancePurpose,
+        subscribe: bool,
+    ) -> Result<(
+        DurableMeta,
+        SnapshotPin,
+        Option<std::sync::Arc<Subscription>>,
+    )> {
         let Some(mut section) = self.commit_section() else {
             return Err(Error::Poisoned);
         };
-        if self.poisoned.load(Ordering::Acquire) {
+        if self.poisoned.load(Ordering::Acquire) || section.durable.poisoned() {
             return Err(Error::Poisoned);
         }
-        // The commit section reports no work (ADR 0019 amendment 2); item 6b moves the rows
-        // out of it.
-        section.durable.checkpoint_rows()?;
-        Ok(())
+        let header = section.durable.meta().clone();
+        let pin = SnapshotRegistry::pin_current(
+            &self.registry,
+            &self.visible_ts,
+            PinKind::Maintenance(purpose),
+            &*self.config.clock,
+        );
+        debug_assert_eq!(pin.ts(), header.visible_ts, "published under the section");
+        let subscription = subscribe.then(|| {
+            let sub = std::sync::Arc::new(Subscription::with_locks(usize::MAX, self.locks.clone()));
+            section.subscriptions.push(sub.clone());
+            sub
+        });
+        Ok((header, pin, subscription))
+    }
+
+    /// **Test only:** sets a hook that runs before every checkpoint chunk read, with the
+    /// checkpoint mutex held and no other engine lock (Phase 10 spec, checkpoint interleaving
+    /// tests: the hook may commit).
+    #[doc(hidden)]
+    pub fn set_checkpoint_hook(&self, hook: Option<CheckpointHook>) {
+        *self
+            .checkpoint_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
     }
 
     /// Number of keys in a table's key index (tests and measurements).
@@ -1177,6 +1269,34 @@ impl EngineInner {
     /// Every table's authority (store lock released on return).
     pub(crate) fn authorities(&self) -> Vec<std::sync::Arc<dyn Authority>> {
         self.store_read().tables.values().cloned().collect()
+    }
+}
+
+/// A test hook run before every checkpoint chunk read ([`EngineInner::set_checkpoint_hook`]).
+pub type CheckpointHook = std::sync::Arc<dyn Fn(&EngineInner) + Send + Sync>;
+
+/// A checkpoint's rows: each table's authority read at the checkpoint pin, one chunk of at most
+/// `work_batch` row chains per authority hold (ADR 0019).
+pub(crate) struct EngineSource<'a> {
+    pub engine: &'a EngineInner,
+    pub ts: Timestamp,
+    pub hook: Option<CheckpointHook>,
+}
+
+impl CheckpointSource for EngineSource<'_> {
+    fn next_chunk(
+        &mut self,
+        table: TableId,
+        after: Option<nexdb_core::RowId>,
+    ) -> Result<nexdb_core::RowChunk> {
+        if let Some(hook) = &self.hook {
+            hook(self.engine);
+        }
+        let authority = self
+            .engine
+            .authority(table)
+            .ok_or(Error::UnknownTable { table })?;
+        Ok(authority.scan_chunk(self.ts, after, self.engine.work_batch()))
     }
 }
 

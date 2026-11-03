@@ -1106,7 +1106,8 @@ impl<'e> Txn<'e> {
         let key = &row.values()[pk.index()];
         let committed = authority
             .key_owner(self.snapshot.read_ts, key)
-            .filter(|id| !self.writes.contains_key(&(t, *id)));
+            .filter(|id| !self.writes.contains_key(&(t, *id)))
+            .filter(|_| !self.engine.config.break_uniqueness);
         let own = self
             .writes
             .range((t, RowId::new(PartitionId::ZERO, 0))..)
@@ -1350,19 +1351,19 @@ impl<'e> Txn<'e> {
             .collect();
 
         // Durable append.
-        let commit_ts = section.durable.state().visible_ts.next();
+        let commit_ts = section.durable.meta().visible_ts.next();
         assert_eq!(
             commit_ts,
             decided.next(),
             "durable and published timestamps agree"
         );
-        let record = CommitRecord {
+        let record = Record::Commit(CommitRecord {
             commit_ts,
             txn_id: self.txn_id,
             catalog_version,
             mutations,
-        };
-        match section.durable.commit(Record::Commit(record.clone())) {
+        });
+        match section.durable.commit(&record) {
             Ok(()) => {}
             Err(Error::CommitOutcomeUnknown) => {
                 engine.poisoned.store(true, Ordering::Release);
@@ -1385,8 +1386,12 @@ impl<'e> Txn<'e> {
             &engine.store,
             &engine.visible_ts,
             commit_ts,
-            |store| store.apply_commit(&record),
-            || section.publish(&Record::Commit(record.clone())),
+            |store| {
+                if let Record::Commit(c) = &record {
+                    store.apply_commit(c);
+                }
+            },
+            || section.publish(&record),
         );
         drop(section);
         drop(self.pin);

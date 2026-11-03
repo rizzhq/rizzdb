@@ -11,6 +11,7 @@ use nexdb_core::query::{AccessPath, Query, col, count_star, lit, sum};
 use nexdb_core::{Error, IndexId, ProjectionId, Timestamp, Value};
 use nexdb_query::{Reader, execute, execute_traced};
 use nexdb_txn::Engine;
+use nexdb_txn::testing::ShadowValidator;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
@@ -460,6 +461,9 @@ pub fn run(engine: &Engine, rows: i64, cfg: &WorkloadConfig, initial: Vec<Commit
         // Control thread: GC, compaction, rebuilds, checkpoints, rolling history pin.
         scope.spawn(|| {
             let _stop = StopOnPanic(&done);
+            // Every committed record is checked against the row-level rules (Phase 10 spec,
+            // "Shadow validator").
+            let mut validator = ShadowValidator::attach(engine).expect("shadow validator");
             let mut history = engine.read_at(engine.visible_ts()).expect("pin");
             let (mut last_pin, mut last_compact, mut last_rebuild, mut last_ckpt) = (
                 Instant::now(),
@@ -496,6 +500,7 @@ pub fn run(engine: &Engine, rows: i64, cfg: &WorkloadConfig, initial: Vec<Commit
             };
             while !finished() && !done.load(Ordering::Acquire) {
                 std::thread::sleep(cfg.gc_every);
+                validator.drain();
                 if last_oracle.elapsed() >= cfg.oracle_every {
                     oracle_round(&shadow);
                     last_oracle = Instant::now();

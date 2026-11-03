@@ -10,6 +10,7 @@ use nexdb_core::query::{AccessPath, Query, col, count_star, lit, sum};
 use nexdb_core::{ColumnVec, DataType, Timestamp, Value};
 use nexdb_log::SimVfs;
 use nexdb_query::execute;
+use nexdb_txn::testing::ShadowValidator;
 use nexdb_txn::{Engine, ThreadExecutor};
 use rand::seq::SliceRandom;
 use rand::{Rng, SeedableRng};
@@ -116,6 +117,8 @@ impl V1Point {
 /// V1: `SUM(value) GROUP BY category`, forced row vs forced column, at delta fractions.
 pub fn v1(rows: i64, seed: u64) -> (Vec<V1Point>, Duration, Duration) {
     let engine = Engine::create(Arc::new(SimVfs::new(seed)), engine_config(None)).expect("create");
+    // Checks every committed record when dropped (Phase 10 spec, "Shadow validator").
+    let _validator = ShadowValidator::attach(&engine).expect("shadow validator");
     setup(&engine, rows, seed);
     let mut rng = ChaCha8Rng::seed_from_u64(seed + 1);
     let q = Query::table("items")
@@ -236,6 +239,8 @@ pub struct V3Point {
 /// V3: `category = c` lookups and counts, forced index vs forced column.
 pub fn v3(rows: i64, seed: u64) -> Vec<V3Point> {
     let engine = Engine::create(Arc::new(SimVfs::new(seed)), engine_config(None)).expect("create");
+    // Checks every committed record when dropped (Phase 10 spec, "Shadow validator").
+    let _validator = ShadowValidator::attach(&engine).expect("shadow validator");
     setup(&engine, rows, seed);
     let view = engine.read_at(engine.visible_ts()).expect("pin");
     let counts = execute(
@@ -438,6 +443,8 @@ pub fn v2(
     assert!(engine.wait_for_coverage(PROJECTION, engine.visible_ts(), drain));
     assert!(engine.wait_for_index(INDEX, engine.visible_ts(), drain));
     std::thread::sleep(Duration::from_secs(1));
+    // Checks this window's commits when dropped (Phase 10 spec, "Shadow validator").
+    let _validator = ShadowValidator::attach(engine).expect("shadow validator");
     let published: Mutex<VecDeque<(Timestamp, Instant)>> = Mutex::new(VecDeque::new());
     let done = AtomicBool::new(false);
     let committed_rows = AtomicUsize::new(0);
@@ -830,12 +837,15 @@ pub fn latency(
             });
         }
         scope.spawn(|| {
+            // Every committed record is checked against the row-level rules (Phase 10 spec).
+            let mut validator = ShadowValidator::attach(&engine).expect("shadow validator");
             let now = Instant::now();
             let (mut last_compact, mut last_sample, mut last_versions, mut last_ckpt) =
                 (now, now, now, now);
             while started.elapsed() < window {
                 std::thread::sleep(Duration::from_millis(10));
                 if last_sample.elapsed() >= Duration::from_millis(100) {
+                    validator.drain();
                     engine.gc();
                     let delta = engine.projection_delta_len(PROJECTION).unwrap_or(0);
                     backlogs.lock().expect("backlogs").0.push(delta);

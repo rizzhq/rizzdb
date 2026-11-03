@@ -740,6 +740,13 @@ mod tests {
                 );
                 let mut whole = s.clone();
                 prop_assert_eq!(&encoded(&header, &mut whole), &expected);
+                // The state a validator starts from holds exactly these rows.
+                let rebuilt = DurableState::from_source(
+                    &header,
+                    &mut StateSource::with_chunk_rows(&s, chunk),
+                )
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+                prop_assert_eq!(&reference(&rebuilt), &expected);
             }
         }
 

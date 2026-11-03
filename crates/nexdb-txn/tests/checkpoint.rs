@@ -1,0 +1,561 @@
+//! Phase 10 item 6b: checkpoints from a maintenance pin (exit criterion 6). Byte equality with
+//! the P0 encoding of the validated state, commits interleaved with a checkpoint's chunk reads
+//! and file operations (with a crash at every operation of that interleaving), the commit
+//! section's share of a checkpoint, and the shadow validator.
+
+#![allow(clippy::unwrap_used)]
+
+use std::collections::BTreeMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+
+use nexdb_core::{
+    ColumnDef, ColumnId, DataType, Error, Result, Row, RowId, TableDefInput, TableId, Timestamp,
+    Value,
+};
+use nexdb_log::checkpoint::{CHECKPOINT_MAGIC, checkpoint_name};
+use nexdb_log::codec::Writer;
+use nexdb_log::{DurableConfig, DurableState, SimVfs, Vfs, VfsFile};
+use nexdb_model::seed::for_each_seed;
+use nexdb_txn::testing::ShadowValidator;
+use nexdb_txn::{Engine, EngineConfig, EngineInner, LockClass};
+use rand::{Rng, SeedableRng};
+use rand_chacha::ChaCha8Rng;
+
+fn table(name: &str) -> TableDefInput {
+    TableDefInput {
+        name: name.to_owned(),
+        columns: vec![
+            ColumnDef {
+                name: "k".to_owned(),
+                data_type: DataType::Int64,
+                nullable: false,
+            },
+            ColumnDef {
+                name: "v".to_owned(),
+                data_type: DataType::Int64,
+                nullable: false,
+            },
+        ],
+        primary_key: ColumnId::ZERO,
+    }
+}
+
+fn row(k: i64, v: i64) -> Row {
+    Row::new(vec![Value::Int64(k), Value::Int64(v)])
+}
+
+/// The P0 checkpoint file of `state`: magic, then `DurableState::encode`.
+fn encoded(state: &DurableState) -> Vec<u8> {
+    let mut w = Writer::new();
+    for b in CHECKPOINT_MAGIC {
+        w.u8(b);
+    }
+    state.encode(&mut w);
+    w.into_bytes()
+}
+
+fn checkpoint_file(vfs: &dyn Vfs, ts: Timestamp) -> Vec<u8> {
+    vfs.open(&checkpoint_name(ts)).unwrap().read_all().unwrap()
+}
+
+/// Every table's rows in the engine equal the state's (contents and commit timestamps).
+fn assert_rows_equal(engine: &Engine, state: &DurableState) {
+    for (id, t) in &state.tables {
+        let rows: BTreeMap<RowId, (Timestamp, Row)> = engine
+            .latest_versions(*id)
+            .into_iter()
+            .map(|(rid, ts, row)| (rid, (ts, row)))
+            .collect();
+        assert_eq!(rows, t.rows, "table {id}");
+    }
+}
+
+/// One random write transaction on a random table: inserts, updates and deletes.
+fn random_txn(engine: &Engine, rng: &mut ChaCha8Rng, tables: u32, next_key: &mut i64) {
+    let t = TableId::new(rng.random_range(0..tables));
+    let mut tx = engine.begin();
+    for _ in 0..rng.random_range(1..=4) {
+        let key = rng.random_range(0..(*next_key).max(1));
+        let result = match rng.random_range(0..10) {
+            0..=3 => {
+                *next_key += 1;
+                tx.insert(t, row(*next_key, rng.random_range(0..100)))
+                    .map(|_| ())
+            }
+            4..=7 => match tx.get_by_pk(t, &Value::Int64(key)).unwrap() {
+                Some((rid, _)) => tx.update(t, rid, row(key, rng.random_range(0..100))),
+                None => Ok(()),
+            },
+            _ => match tx.get_by_pk(t, &Value::Int64(key)).unwrap() {
+                Some((rid, _)) => tx.delete(t, rid),
+                None => Ok(()),
+            },
+        };
+        result.unwrap();
+    }
+    tx.commit().unwrap();
+}
+
+/// Exit criterion 6: on random histories (DDL, updates, deletes, GC with pins, reopen after a
+/// crash), every checkpoint file equals the P0 encoding of the state the shadow validator
+/// built from the commit stream at the checkpoint's timestamp, for every chunk size; after
+/// recovery the engine holds exactly that state.
+#[test]
+fn checkpoint_files_equal_the_validated_state() {
+    for_each_seed(16, |seed| {
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        let config = EngineConfig {
+            work_batch: rng.random_range(1..=5),
+            durable: DurableConfig {
+                segment_size: 2_048,
+                phase_probe: None,
+            },
+            ..EngineConfig::default()
+        };
+        let mut vfs = SimVfs::new(seed);
+        let mut engine = Engine::create(Arc::new(vfs.clone()), config.clone()).unwrap();
+        let mut validator = ShadowValidator::attach(&engine).unwrap();
+        engine.create_table(table("t0")).unwrap();
+        let mut tables = 1;
+        let mut next_key = 0;
+        let (mut projection, mut index, mut checkpoints, mut reopens) = (false, false, 0, 0);
+        for _ in 0..300 {
+            match rng.random_range(0..100) {
+                0..=59 => random_txn(&engine, &mut rng, tables, &mut next_key),
+                60..=62 if tables < 3 => {
+                    engine.create_table(table(&format!("t{tables}"))).unwrap();
+                    tables += 1;
+                }
+                63 if !projection => {
+                    let columns = vec![ColumnId::ZERO, ColumnId::new(1)];
+                    engine
+                        .create_projection("p", TableId::ZERO, columns)
+                        .unwrap();
+                    projection = true;
+                }
+                64 if !index => {
+                    engine
+                        .create_index("i", TableId::ZERO, ColumnId::new(1))
+                        .unwrap();
+                    index = true;
+                }
+                65..=74 => {
+                    // GC while an older read-only snapshot is pinned, commits after it.
+                    let pin = engine.begin_read_only();
+                    random_txn(&engine, &mut rng, tables, &mut next_key);
+                    engine.gc();
+                    if rng.random_bool(0.5) {
+                        engine.checkpoint().unwrap();
+                    }
+                    drop(pin);
+                    engine.gc();
+                }
+                75..=89 => {
+                    engine.checkpoint().unwrap();
+                    validator.drain();
+                    let ts = engine.visible_ts();
+                    assert_eq!(validator.state().visible_ts, ts);
+                    assert_eq!(
+                        checkpoint_file(&vfs, ts),
+                        encoded(validator.state()),
+                        "checkpoint at {ts}"
+                    );
+                    checkpoints += 1;
+                }
+                90..=93 => {
+                    validator.drain();
+                    let state = validator.state().clone();
+                    drop(validator);
+                    drop(engine);
+                    vfs = vfs.crash(rng.random());
+                    engine = Engine::open(Arc::new(vfs.clone()), config.clone()).unwrap();
+                    assert_rows_equal(&engine, &state);
+                    validator = ShadowValidator::attach(&engine).unwrap();
+                    assert_eq!(validator.state(), &state, "recovered state");
+                    reopens += 1;
+                }
+                _ => {}
+            }
+        }
+        assert!(checkpoints > 0 && reopens > 0);
+    });
+}
+
+/// Exit criterion 6: commits interleave between the chunks of a checkpoint (`work_batch = 3`);
+/// the file still equals the state at its `visible_ts`, and recovery after it equals the
+/// state with every interleaved commit.
+#[test]
+fn commits_between_checkpoint_chunks() {
+    let vfs = SimVfs::new(3);
+    let config = EngineConfig {
+        work_batch: 3,
+        ..EngineConfig::default()
+    };
+    let engine = Engine::create(Arc::new(vfs.clone()), config.clone()).unwrap();
+    let mut validator = ShadowValidator::attach(&engine).unwrap();
+    let (t, _) = engine.create_table(table("kv")).unwrap();
+    let mut tx = engine.begin();
+    let ids: Vec<RowId> = (0..20).map(|k| tx.insert(t, row(k, 0)).unwrap()).collect();
+    tx.commit().unwrap();
+    validator.drain();
+    let before = validator.state().clone();
+    let ts0 = engine.visible_ts();
+    let n = Arc::new(AtomicUsize::new(0));
+    let counter = n.clone();
+    engine.set_checkpoint_hook(Some(Arc::new(move |e: &EngineInner| {
+        let i = counter.fetch_add(1, Ordering::Relaxed);
+        let mut tx = e.begin();
+        // Rows ahead of and behind the chunk cursor change; a new row lands after it.
+        let k = (i * 7 % 20) as i64;
+        tx.update(t, ids[k as usize], row(k, i as i64 + 1)).unwrap();
+        tx.insert(t, row(100 + i as i64, 0)).unwrap();
+        if i % 3 == 2 {
+            let gone = 19 - (i / 3) as i64;
+            let (rid, _) = tx.get_by_pk(t, &Value::Int64(gone)).unwrap().unwrap();
+            tx.delete(t, rid).unwrap();
+        }
+        tx.commit().unwrap();
+    })));
+    engine.checkpoint().unwrap();
+    engine.set_checkpoint_hook(None);
+    assert!(n.load(Ordering::Relaxed) >= 7, "one commit per chunk");
+    assert!(engine.visible_ts() > ts0);
+    assert_eq!(
+        checkpoint_file(&vfs, ts0),
+        encoded(&before),
+        "the state at the checkpoint's visible_ts"
+    );
+    validator.drain();
+    let after = validator.state().clone();
+    drop(validator);
+    drop(engine);
+    let engine = Engine::open(Arc::new(vfs.crash(1)), config).unwrap();
+    assert_rows_equal(&engine, &after);
+    assert_eq!(ShadowValidator::attach(&engine).unwrap().state(), &after);
+}
+
+/// The commit section's share of a checkpoint is the header (no row work); the rows are read
+/// in authority holds of at most `work_batch` row chains.
+#[test]
+fn checkpoint_rows_are_read_outside_the_commit_section() {
+    let engine = Engine::create(
+        Arc::new(SimVfs::new(1)),
+        EngineConfig {
+            lock_stats: true,
+            work_batch: 7,
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
+    let (t, _) = engine.create_table(table("kv")).unwrap();
+    let mut tx = engine.begin();
+    for k in 0..100 {
+        tx.insert(t, row(k, k)).unwrap();
+    }
+    tx.commit().unwrap();
+    engine.checkpoint().unwrap();
+    let stats: BTreeMap<LockClass, _> = engine.lock_stats().into_iter().collect();
+    assert_eq!(stats[&LockClass::Commit].max_work, 0);
+    assert_eq!(stats[&LockClass::Authority].max_work, 7, "full chunks of 7");
+}
+
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+        .unwrap_or_default()
+}
+
+/// Review finding 1: a commit that breaks a row-level rule (here a duplicate key, committed
+/// through a test hook that skips the uniqueness check) makes the shadow validator panic
+/// naming the record, and recovery of such a WAL fails hard with `WalCorrupted` naming the
+/// commit timestamp, record kind, table, `RowId` and key.
+#[test]
+fn shadow_validator_and_recovery_name_a_broken_commit() {
+    let vfs = SimVfs::new(1);
+    let config = EngineConfig {
+        break_uniqueness: true,
+        ..EngineConfig::default()
+    };
+    let engine = Engine::create(Arc::new(vfs.clone()), config).unwrap();
+    let mut validator = ShadowValidator::attach(&engine).unwrap();
+    let (t, _) = engine.create_table(table("kv")).unwrap();
+    for v in 0..2 {
+        let mut tx = engine.begin();
+        tx.insert(t, row(1, v)).unwrap();
+        tx.commit().unwrap();
+    }
+    let panic = catch_unwind(AssertUnwindSafe(|| validator.drain())).unwrap_err();
+    let message = panic_message(&*panic);
+    eprintln!("{message}");
+    assert!(
+        message.contains("shadow validator: commit record at commit_ts 3"),
+        "{message}"
+    );
+    assert!(message.contains("duplicate"), "{message}");
+    drop(validator);
+    drop(engine);
+    match Engine::open(Arc::new(vfs.crash(1)), EngineConfig::default()) {
+        Err(Error::WalCorrupted { reason, .. }) => {
+            eprintln!("{reason}");
+            for part in [
+                "commit record at commit_ts 3",
+                "table 0 \"kv\"",
+                "RowId(",
+                "key",
+            ] {
+                assert!(reason.contains(part), "{part:?} in {reason}");
+            }
+        }
+        other => panic!("expected WalCorrupted, got {other:?}"),
+    }
+}
+
+// ---- Checkpoint/WAL interleaving with a crash at every operation ----
+
+type Hook = Arc<dyn Fn() + Send + Sync>;
+
+/// What a [`HookVfs`] and its files share.
+#[derive(Default)]
+struct Shared {
+    hook: Mutex<Option<Hook>>,
+    armed: AtomicBool,
+    busy: AtomicBool,
+}
+
+impl Shared {
+    /// Runs the hook if armed and not already running (its own commits do I/O too).
+    fn fire(&self) {
+        if !self.armed.load(Ordering::Acquire) || self.busy.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let hook = self.hook.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+        self.busy.store(false, Ordering::Release);
+    }
+}
+
+/// A `Vfs` that runs a hook before each operation while armed, so commits land between a
+/// checkpoint's file operations and inside its cleanup (deterministic interleaving hook).
+struct HookVfs {
+    inner: SimVfs,
+    shared: Arc<Shared>,
+}
+
+struct HookFile {
+    inner: Box<dyn VfsFile>,
+    shared: Arc<Shared>,
+}
+
+impl Vfs for HookVfs {
+    fn create(&self, name: &str) -> Result<Box<dyn VfsFile>> {
+        self.shared.fire();
+        let inner = self.inner.create(name)?;
+        Ok(Box::new(HookFile {
+            inner,
+            shared: self.shared.clone(),
+        }))
+    }
+    fn open(&self, name: &str) -> Result<Box<dyn VfsFile>> {
+        self.shared.fire();
+        let inner = self.inner.open(name)?;
+        Ok(Box::new(HookFile {
+            inner,
+            shared: self.shared.clone(),
+        }))
+    }
+    fn list(&self) -> Result<Vec<String>> {
+        self.shared.fire();
+        self.inner.list()
+    }
+    fn rename(&self, from: &str, to: &str) -> Result<()> {
+        self.shared.fire();
+        self.inner.rename(from, to)
+    }
+    fn remove(&self, name: &str) -> Result<()> {
+        self.shared.fire();
+        self.inner.remove(name)
+    }
+    fn sync_dir(&self) -> Result<()> {
+        self.shared.fire();
+        self.inner.sync_dir()
+    }
+    fn random_u64(&self) -> u64 {
+        self.inner.random_u64()
+    }
+}
+
+impl VfsFile for HookFile {
+    fn len(&self) -> Result<u64> {
+        self.inner.len()
+    }
+    fn read_all(&self) -> Result<Vec<u8>> {
+        self.inner.read_all()
+    }
+    fn read_at(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
+        self.inner.read_at(offset, len)
+    }
+    fn append(&mut self, data: &[u8]) -> Result<()> {
+        self.shared.fire();
+        self.inner.append(data)
+    }
+    fn sync(&mut self) -> Result<()> {
+        self.shared.fire();
+        self.inner.sync()
+    }
+    fn sync_data(&mut self) -> Result<()> {
+        self.shared.fire();
+        self.inner.sync_data()
+    }
+}
+
+const KEYS: i64 = 12;
+
+/// Commits acknowledged during the interleaved phase, and one with an unknown outcome.
+#[derive(Default)]
+struct Log {
+    acknowledged: Vec<(Timestamp, i64, i64)>,
+    in_flight: Option<(Timestamp, i64, i64)>,
+    stopped: bool,
+}
+
+/// Commits a single-row update (`key = commits so far % KEYS`, value = its commit timestamp)
+/// unless an earlier commit failed.
+fn commit_one(engine: &EngineInner, t: TableId, log: &Mutex<Log>) {
+    let mut log = log.lock().unwrap();
+    if log.stopped {
+        return;
+    }
+    let key = log.acknowledged.len() as i64 % KEYS;
+    let ts = engine.visible_ts().next();
+    let value = ts.get() as i64;
+    let mut tx = engine.begin();
+    let (rid, _) = tx.get_by_pk(t, &Value::Int64(key)).unwrap().unwrap();
+    tx.update(t, rid, row(key, value)).unwrap();
+    match tx.commit() {
+        Ok(Some(done)) => {
+            assert_eq!(done, ts);
+            log.acknowledged.push((ts, key, value));
+        }
+        Err(Error::CommitOutcomeUnknown) => {
+            log.in_flight = Some((ts, key, value));
+            log.stopped = true;
+        }
+        Err(Error::Poisoned | Error::Io { .. }) => log.stopped = true,
+        other => panic!("commit: {other:?}"),
+    }
+}
+
+/// The scenario: a loaded database with tiny WAL segments; then (from operation `halt`, if
+/// given, every file operation fails) a checkpoint during which a commit runs before every
+/// chunk read and every file operation (so rollovers land inside its cleanup), then three more
+/// commits. Returns the file system, the contents and timestamp before the interleaved phase,
+/// the log, and how many file operations the phase made.
+fn interleaving(halt: Option<u64>) -> (SimVfs, BTreeMap<i64, i64>, Timestamp, Log, u64) {
+    let sim = SimVfs::new(5);
+    let shared = Arc::new(Shared::default());
+    let vfs = Arc::new(HookVfs {
+        inner: sim.clone(),
+        shared: shared.clone(),
+    });
+    let config = EngineConfig {
+        work_batch: 2,
+        durable: DurableConfig {
+            segment_size: 256,
+            phase_probe: None,
+        },
+        ..EngineConfig::default()
+    };
+    let engine = Arc::new(Engine::create(vfs, config).unwrap());
+    let (t, _) = engine.create_table(table("kv")).unwrap();
+    let mut model = BTreeMap::new();
+    let mut tx = engine.begin();
+    for k in 0..KEYS {
+        tx.insert(t, row(k, 0)).unwrap();
+        model.insert(k, 0);
+    }
+    tx.commit().unwrap();
+    let before = engine.visible_ts();
+
+    let log = Arc::new(Mutex::new(Log::default()));
+    let (weak, l) = (Arc::downgrade(&engine), log.clone());
+    let weak: Weak<Engine> = weak;
+    *shared.hook.lock().unwrap() = Some(Arc::new(move || {
+        if let Some(engine) = weak.upgrade() {
+            commit_one(&engine, t, &l);
+        }
+    }));
+    // Chunk reads go through the same non-reentrant hook (a commit's own WAL operations must
+    // not commit again).
+    let s = shared.clone();
+    engine.set_checkpoint_hook(Some(Arc::new(move |_: &EngineInner| s.fire())));
+    let ops0 = sim.ops();
+    if let Some(n) = halt {
+        sim.halt_after(n);
+    }
+    shared.armed.store(true, Ordering::Release);
+    let _ = engine.checkpoint();
+    shared.armed.store(false, Ordering::Release);
+    engine.set_checkpoint_hook(None);
+    for _ in 0..3 {
+        commit_one(&engine, t, &log);
+    }
+    let ops = sim.ops() - ops0;
+    *shared.hook.lock().unwrap() = None;
+    drop(engine);
+    let log = std::mem::take(&mut *log.lock().unwrap());
+    (sim, model, before, log, ops)
+}
+
+/// Review finding 5: the WAL writer and the checkpointer run interleaved (commits between
+/// every chunk read and every checkpoint file operation, rollovers inside cleanup), and a
+/// crash at every operation index of that interleaving recovers every acknowledged commit and
+/// nothing beyond the one in flight.
+#[test]
+fn crash_at_every_operation_of_a_checkpoint_wal_interleaving() {
+    let (_, _, _, log, total) = interleaving(None);
+    eprintln!(
+        "{total} file operations, {} commits interleaved",
+        log.acknowledged.len()
+    );
+    assert!(
+        log.acknowledged.len() >= 15,
+        "{} commits",
+        log.acknowledged.len()
+    );
+    for halt in 0..=total {
+        let (sim, mut model, before, log, _) = interleaving(Some(halt));
+        let mut acknowledged = before;
+        for (ts, k, v) in &log.acknowledged {
+            assert_eq!(*ts, acknowledged.next());
+            acknowledged = *ts;
+            model.insert(*k, *v);
+        }
+        let engine = Engine::open(Arc::new(sim.crash(halt)), EngineConfig::default())
+            .unwrap_or_else(|e| panic!("halt {halt}: recovery failed: {e:?}"));
+        let recovered = engine.visible_ts();
+        if recovered != acknowledged {
+            let (ts, k, v) = log.in_flight.unwrap_or_else(|| {
+                panic!("halt {halt}: recovered {recovered}, acked {acknowledged}")
+            });
+            assert_eq!(recovered, ts, "halt {halt}: beyond the in-flight commit");
+            model.insert(k, v);
+        }
+        let tx = engine.begin();
+        let contents: BTreeMap<i64, i64> = tx
+            .scan(TableId::ZERO)
+            .unwrap()
+            .into_iter()
+            .map(|(_, r)| match r.values() {
+                [Value::Int64(k), Value::Int64(v)] => (*k, *v),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(contents, model, "halt {halt}: contents at {recovered}");
+    }
+}
