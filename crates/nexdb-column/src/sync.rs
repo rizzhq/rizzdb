@@ -7,17 +7,24 @@ pub(crate) use loom::sync::atomic::{AtomicU64, Ordering};
 pub(crate) use std::sync::atomic::{AtomicU64, Ordering};
 
 /// A slot written at most once by the single writer, before the root that covers it is
-/// published: `std::sync::OnceLock` normally, a mutex under loom.
-pub(crate) struct SetOnce<T> {
+/// published: `std::sync::OnceLock` normally, a mutex under loom. Public since Phase 13b (the
+/// key log of `nexdb-lsm` uses the delta log's discipline).
+pub struct SetOnce<T> {
     #[cfg(not(loom))]
     cell: std::sync::OnceLock<T>,
     #[cfg(loom)]
     cell: loom::sync::Mutex<Option<T>>,
 }
 
+impl<T: Clone> Default for SetOnce<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl<T: Clone> SetOnce<T> {
     /// An unset slot.
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             #[cfg(not(loom))]
             cell: std::sync::OnceLock::new(),
@@ -31,7 +38,7 @@ impl<T: Clone> SetOnce<T> {
     /// # Panics
     ///
     /// Panics if the slot is already set (the writer sets each slot once).
-    pub(crate) fn set(&self, value: T) {
+    pub fn set(&self, value: T) {
         #[cfg(not(loom))]
         let fresh = self.cell.set(value).is_ok();
         #[cfg(loom)]
@@ -48,7 +55,7 @@ impl<T: Clone> SetOnce<T> {
     }
 
     /// The value, if set.
-    pub(crate) fn get(&self) -> Option<T> {
+    pub fn get(&self) -> Option<T> {
         #[cfg(not(loom))]
         return self.cell.get().cloned();
         #[cfg(loom)]

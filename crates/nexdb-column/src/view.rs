@@ -1,6 +1,7 @@
 //! What a reader loads: an immutable view of one generation of the delta log (Phase 11 spec,
 //! "Delta log", reads).
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use nexdb_core::{
@@ -39,6 +40,8 @@ pub struct DeltaRoot {
     /// Rows that may have an entry below `len` (a superset; exact for absent rows): the
     /// writer's [`RowSet`] shared, see its publication rule.
     pub(crate) rows: RowSet,
+    /// Bytes of the overflow strings and JSON texts below the arenas' lengths.
+    pub(crate) value_bytes: usize,
 }
 
 impl std::fmt::Debug for DeltaRoot {
@@ -263,6 +266,109 @@ impl DeltaRoot {
         next_merge(&self.runs, self.generation, policy)
     }
 
+    /// The newest entry of row `seq` (partition `ZERO`) with `t0 < ts ≤ at` (Phase 13b, the
+    /// tri-state an LSM source needs): `None` = no entry, `Some((t, None))` = a tombstone (the
+    /// search stops in older sources), `Some((t, Some(e)))` = entry `e` (see
+    /// [`DeltaRoot::values`]). An absent row costs one row-set test; else one pass over the
+    /// tail (at most `tail_bound` entries) and one binary search per run, newest first.
+    pub fn newest_at(&self, seq: u64, at: Timestamp) -> Option<(Timestamp, Option<u32>)> {
+        if !self.rows.contains(seq) {
+            return None;
+        }
+        let (t0, at) = (self.segment.t0().get(), at.get());
+        let in_tail = (self.sealed..self.len)
+            .filter_map(|i| {
+                let (row, ts) = self.entry(i);
+                (row == seq && t0 < ts && ts <= at).then_some((ts, i))
+            })
+            .max();
+        // Log order = ts order: the tail is newer than every run, later runs newer than
+        // earlier ones.
+        let newest = in_tail.or_else(|| {
+            self.runs.iter().rev().find_map(|r| {
+                r.newest(seq, at)
+                    .filter(|(_, ts, _)| *ts > t0)
+                    .map(|(_, ts, i)| (ts, i as usize))
+            })
+        })?;
+        let (ts, i) = newest;
+        // Entry indexes fit in u32 (asserted by the writer).
+        #[allow(clippy::cast_possible_truncation)]
+        let entry = self.put(i).then_some(i as u32);
+        Some((Timestamp::new(ts), entry))
+    }
+
+    /// Every column of entry `entry` (a put of this root, from [`DeltaRoot::newest_at`],
+    /// [`DeltaRoot::versions_of`] or a [`DeltaCursor`]) as values; a `Row` is built from them.
+    pub fn values(&self, entry: u32) -> Vec<Value> {
+        let i = entry as usize;
+        debug_assert!(self.put(i), "values of a put");
+        (0..self.segment.types().len())
+            .map(|c| self.value(c, i))
+            .collect()
+    }
+
+    /// Every entry of row `seq` with `ts > t0`, newest first: `(ts, None)` for a tombstone,
+    /// `(ts, Some(entry))` for a put (`retained_values`).
+    pub fn versions_of(&self, seq: u64) -> Vec<(Timestamp, Option<u32>)> {
+        if !self.rows.contains(seq) {
+            return Vec::new();
+        }
+        let t0 = self.segment.t0().get();
+        let mut out: Vec<(u64, u32)> = self
+            .runs
+            .iter()
+            .flat_map(|r| {
+                let e = r.entries();
+                let from = e.partition_point(|x| x.0 < seq);
+                e[from..]
+                    .iter()
+                    .take_while(|x| x.0 == seq)
+                    .map(|x| (x.1, x.2))
+            })
+            .collect();
+        out.extend((self.sealed..self.len).filter_map(|i| {
+            let (row, ts) = self.entry(i);
+            // Entry indexes fit in u32 (asserted by the writer).
+            #[allow(clippy::cast_possible_truncation)]
+            (row == seq).then_some((ts, i as u32))
+        }));
+        out.retain(|(ts, _)| *ts > t0);
+        out.sort_unstable_by(|a, b| b.cmp(a));
+        out.into_iter()
+            .map(|(ts, i)| (Timestamp::new(ts), self.put(i as usize).then_some(i)))
+            .collect()
+    }
+
+    /// The entries with `ts > t0` of the rows after `after` (all rows for `None`), in `(row
+    /// ascending, ts descending)` order: a k-way merge of the runs and a sorted copy of the tail
+    /// (flushes and LSM scans).
+    pub fn cursor(&self, after: Option<u64>) -> DeltaCursor {
+        DeltaCursor::new(self.clone(), after)
+    }
+
+    /// Heap bytes of this root's structures (Phase 13b: counted against the write buffer): the
+    /// chunks, the overflow arenas and their values, the runs, the tail, the row set and the
+    /// shadow prefix. An estimate from slot sizes and lengths, O(1) in the entries; the writer's
+    /// interning map is counted as one 32-byte slot per overflow string.
+    pub fn heap_bytes(&self) -> usize {
+        let ce = self.chunk_entries;
+        let words = ce.div_ceil(64);
+        let columns = self.segment.types().len();
+        let chunk = 16 * ce + 16 * words + columns * (8 * ce + 8 * words);
+        let arena_slot = std::mem::size_of::<crate::sync::SetOnce<Arc<str>>>()
+            .max(std::mem::size_of::<crate::sync::SetOnce<Json>>());
+        let arenas = (self.text.chunks() + self.json.chunks()) * ce * arena_slot
+            + self.value_bytes
+            + 32 * self.text_len;
+        let entry = std::mem::size_of::<RunEntry>();
+        self.chunks.len() * chunk
+            + arenas
+            + self.len * entry
+            + self.rows.heap_bytes()
+            + 8 * self.shadow_prefix.len()
+    }
+
     /// Number of entries (= versions held).
     pub fn version_count(&self) -> usize {
         self.len
@@ -276,6 +382,89 @@ impl DeltaRoot {
     /// Entries not yet sealed into a run.
     pub fn tail_len(&self) -> usize {
         self.len - self.sealed
+    }
+}
+
+/// A cursor over a root's entries in `(row ascending, ts descending)` order (see
+/// [`DeltaRoot::cursor`]), yielding `(row sequence, ts, entry)` with `entry` `None` for a
+/// tombstone. Owns its root (a clone) and a sorted copy of the tail.
+pub struct DeltaCursor {
+    root: DeltaRoot,
+    tail: Box<[RunEntry]>,
+    /// Per source (the runs, then the tail), the position of its next entry.
+    pos: Vec<usize>,
+    /// The current row's entries, newest first.
+    pending: VecDeque<(u64, u64, u32)>,
+}
+
+impl DeltaCursor {
+    fn new(root: DeltaRoot, after: Option<u64>) -> Self {
+        let tail: Box<[RunEntry]> = root.sorted_tail(|_| true).into();
+        let start = |e: &[RunEntry]| after.map_or(0, |a| e.partition_point(|x| x.0 <= a));
+        let mut pos: Vec<usize> = root.runs.iter().map(|r| start(r.entries())).collect();
+        pos.push(start(&tail));
+        Self {
+            root,
+            tail,
+            pos,
+            pending: VecDeque::new(),
+        }
+    }
+
+    fn source(&self, s: usize) -> &[RunEntry] {
+        match self.root.runs.get(s) {
+            Some(r) => r.entries(),
+            None => &self.tail,
+        }
+    }
+
+    /// Gathers the next row's entries into `pending`; false at the end.
+    fn fill(&mut self) -> bool {
+        let t0 = self.root.segment.t0().get();
+        while self.pending.is_empty() {
+            let row = (0..self.pos.len())
+                .filter_map(|s| self.source(s).get(self.pos[s]).map(|e| e.0))
+                .min();
+            let Some(row) = row else {
+                return false;
+            };
+            let mut entries = Vec::new();
+            for s in 0..self.pos.len() {
+                let src = self.source(s);
+                let from = self.pos[s];
+                let n = src[from..].iter().take_while(|e| e.0 == row).count();
+                entries.extend(src[from..from + n].iter().filter(|e| e.1 > t0).copied());
+                self.pos[s] = from + n;
+            }
+            entries.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
+            self.pending.extend(entries);
+        }
+        true
+    }
+}
+
+impl Iterator for DeltaCursor {
+    type Item = (u64, Timestamp, Option<u32>);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if !self.fill() {
+            return None;
+        }
+        let (row, ts, i) = self.pending.pop_front()?;
+        Some((
+            row,
+            Timestamp::new(ts),
+            self.root.put(i as usize).then_some(i),
+        ))
+    }
+}
+
+impl std::fmt::Debug for DeltaCursor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeltaCursor")
+            .field("root", &self.root)
+            .field("pos", &self.pos)
+            .finish_non_exhaustive()
     }
 }
 
@@ -591,6 +780,116 @@ pub(crate) mod tests {
             prop_assert!(w.seal_stats().max_sorted <= tail_bound);
             prop_assert!(w.root().tail_len() < tail_bound);
         }
+    }
+
+    /// Phase 13b item 3: `newest_at`, `values`, `versions_of` and `cursor` of `root` equal the
+    /// oracle `d` (versions after the segment's `t0`) for every row and snapshot.
+    fn check_lsm_reads(root: &DeltaRoot, d: &DeltaStore, last: u64) -> Result<(), TestCaseError> {
+        let chains: BTreeMap<u64, Vec<crate::oracle::DeltaVersion>> =
+            d.versions().map(|(r, chain)| (r.sequence, chain)).collect();
+        let resolve = |v: Option<u32>| v.map(|e| root.values(e));
+        for r in 0..42u64 {
+            let chain = chains.get(&r).cloned().unwrap_or_default();
+            for t in 0..=last + 1 {
+                let expected = chain.iter().rev().find(|(vts, _)| vts.get() <= t).cloned();
+                let got = root.newest_at(r, ts(t)).map(|(vt, e)| (vt, resolve(e)));
+                prop_assert_eq!(got, expected, "row {} at {}", r, t);
+            }
+            let versions: Vec<_> = root
+                .versions_of(r)
+                .into_iter()
+                .map(|(vt, e)| (vt, resolve(e)))
+                .collect();
+            let expected: Vec<_> = chain.iter().rev().cloned().collect();
+            prop_assert_eq!(versions, expected, "versions of {}", r);
+        }
+        let flat: Vec<(u64, Timestamp, Option<Vec<Value>>)> = chains
+            .iter()
+            .flat_map(|(r, chain)| chain.iter().rev().map(move |(vt, v)| (*r, *vt, v.clone())))
+            .collect();
+        for after in std::iter::once(None).chain((0..43).map(Some)) {
+            let got: Vec<_> = root
+                .cursor(after)
+                .map(|(r, vt, e)| (r, vt, resolve(e)))
+                .collect();
+            let expected: Vec<_> = flat
+                .iter()
+                .filter(|(r, _, _)| after.is_none_or(|a| *r > a))
+                .cloned()
+                .collect();
+            prop_assert_eq!(got, expected, "cursor after {:?}", after);
+        }
+        Ok(())
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 64, ..nexdb_model::seed::proptest_config() })]
+
+        /// Phase 13b item 3: the delta-log read additions answer like the oracle on random
+        /// histories with seals and tiered run merges at random points, over an empty segment
+        /// at `t0 = 0` (the LSM memtable) and over a segment with rows at `t0 = 5`, from the
+        /// final root and from roots loaded earlier; `heap_bytes` grows with the log.
+        #[test]
+        fn lsm_reads_equal_the_oracle(
+            with_base in any::<bool>(),
+            base in prop::collection::vec(row("[a-d]{0,2}"), 0..20),
+            chunk_entries in 1usize..=8,
+            tail_bound in 1usize..=8,
+            fan_in in 2usize..=4,
+            commits in commits(),
+            steps in prop::collection::vec(0u8..5, 30),
+        ) {
+            let seg = if with_base { segment(base, 4) } else { segment_at(0, Vec::new(), 4) };
+            let mut w = DeltaWriter::new(seg.clone(), 0, chunk_entries, tail_bound);
+            let mut d = DeltaStore::for_segment(&seg);
+            let policy = RunMergePolicy { fan_in };
+            let mut saved = Vec::new();
+            let mut last = 5;
+            let mut heap = w.root().heap_bytes();
+            for (k, commit) in commits.iter().enumerate() {
+                last = 6 + k as u64;
+                for (r, v) in commit {
+                    w.append(id(*r), ts(last), v.as_deref());
+                    d.apply(id(*r), ts(last), v.as_deref());
+                }
+                let now = w.root().heap_bytes();
+                prop_assert!(now >= heap, "heap bytes {} after {}", now, heap);
+                heap = now;
+                match steps[k] {
+                    0 | 1 => {
+                        if let Some(m) = w.root().merge_runs(policy) {
+                            prop_assert!(w.install_merged_run(m));
+                        }
+                    }
+                    2 => saved.push((w.root(), d.clone(), last)),
+                    _ => {}
+                }
+            }
+            check_lsm_reads(&w.root(), &d, last)?;
+            for (root, d, last) in &saved {
+                check_lsm_reads(root, d, *last)?;
+            }
+            drain_merges(&mut w, policy)?;
+            check_lsm_reads(&w.root(), &d, last)?;
+        }
+    }
+
+    /// `heap_bytes` follows real sizes: 10 000 entries of five columns with distinct overflow
+    /// strings cost at least the chunk slots and the strings, and at most a few times that.
+    #[test]
+    fn heap_bytes_is_proportional() {
+        let seg = segment_at(0, Vec::new(), 4);
+        let mut w = DeltaWriter::new(seg, 0, 1_024, 1_024);
+        let empty = w.root().heap_bytes();
+        for n in 0..10_000u64 {
+            let mut v = image(n);
+            v[1] = Value::text(&format!("text value number {n:08}"));
+            w.append(id(n), ts(6 + n), Some(&v));
+        }
+        let h = w.root().heap_bytes() - empty;
+        // Per entry: row, ts (16 B), five columns (40 B), a 25-byte string, a run entry (24 B).
+        let floor = 10_000 * (16 + 40 + 25 + 24);
+        assert!(h >= floor && h <= 4 * floor, "{h} vs {floor}");
     }
 
     /// Row `r` spread over many `RowSet` pages (64 rows each in tests); ascending in `r`.
