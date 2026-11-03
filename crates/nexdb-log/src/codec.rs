@@ -225,6 +225,23 @@ pub fn put_row(w: &mut Writer, row: &Row) {
     }
 }
 
+/// The length [`put_value`] writes for `v`, without encoding it.
+pub fn value_len(v: &Value) -> usize {
+    1 + match v {
+        Value::Null => 0,
+        Value::Bool(_) => 1,
+        Value::Int64(_) | Value::Float64(_) => 8,
+        Value::Text(s) => 4 + s.len(),
+        Value::Json(j) => 4 + j.as_str().len(),
+    }
+}
+
+/// The length [`put_row`] writes for `row`, without encoding it (Phase 10: retained and live
+/// bytes are measured in encoded sizes).
+pub fn row_len(row: &Row) -> usize {
+    4 + row.values().iter().map(value_len).sum::<usize>()
+}
+
 /// Decodes a row.
 pub fn get_row(r: &mut Reader<'_>) -> DecodeResult<Row> {
     let n = r.count(1)?;
@@ -610,6 +627,14 @@ mod tests {
 
     proptest! {
         #![proptest_config(nexdb_model::seed::proptest_config())]
+
+        #[test]
+        fn row_len_is_the_encoded_length(values in prop::collection::vec(value(), 0..6)) {
+            let row = Row::new(values);
+            let mut w = Writer::new();
+            put_row(&mut w, &row);
+            prop_assert_eq!(row_len(&row), w.into_bytes().len());
+        }
 
         #[test]
         fn value_round_trip(v in value()) {

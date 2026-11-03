@@ -19,7 +19,7 @@ use nexdb_core::{KeyRange, Row, RowChunk, RowId, SnapshotInterval, Timestamp, Va
 use nexdb_log::RowMutation;
 
 use crate::locks::WORK_BOUND;
-use crate::store::GcStats;
+use crate::store::PruneStep;
 
 /// Every row visible at `ts`, in `RowId` order, read in chunks of at most `batch` row chains
 /// per authority lock hold.
@@ -79,9 +79,19 @@ pub trait Authority: Send + Sync {
     /// Chunked internally: at most the authority's batch of keys walked per hold, resumed
     /// after the last key.
     fn scan_key_range(&self, ts: Timestamp, range: &KeyRange) -> Vec<(RowId, Row)>;
-    /// Reclaims versions no snapshot at or above `horizon` can see (ADR 0006) and raises the
-    /// coverage lower bound to `horizon`.
-    fn prune(&self, horizon: Timestamp) -> GcStats;
+    /// One GC step at `horizon` (ADR 0006, Phase 10 incremental GC): raises the coverage
+    /// lower bound to `horizon`, then processes at most `max` change-list entries at or below
+    /// it under one lock hold, reclaiming versions no snapshot at or above `horizon` can see.
+    /// `more`: entries at or below `horizon` remain. Steps until `more` is false equal P0's
+    /// full prune at `horizon`.
+    fn prune(&self, horizon: Timestamp, max: usize) -> PruneStep;
+    /// ADR 0017 retained bytes between the horizons (`version <= conflict`): the encoded
+    /// sizes of the versions a prune at `conflict` would remove but a prune at `version`
+    /// keeps. O(log n).
+    fn retained_bytes(&self, version: Timestamp, conflict: Timestamp) -> u64;
+    /// Encoded bytes of the latest version of every live row (the retention budget's live
+    /// data size).
+    fn live_bytes(&self) -> u64;
 
     // Transitional (replaced in the phase named).
 

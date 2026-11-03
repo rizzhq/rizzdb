@@ -49,6 +49,15 @@ pub struct GcStats {
     pub rows_removed: usize,
 }
 
+/// One GC step of an authority (Phase 10 spec, "Authority trait changes").
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PruneStep {
+    /// What the step reclaimed.
+    pub stats: GcStats,
+    /// Change-list entries at or below the horizon remain (step again).
+    pub more: bool,
+}
+
 /// The catalog history: every DDL step with its commit timestamp and catalog version
 /// (Phase 2 spec, "Catalog history"), unchanged from P0.
 #[derive(Debug, Default)]
@@ -615,7 +624,7 @@ mod loom_tests {
             });
             let gc_authority = authority.clone();
             let gc = loom::thread::spawn(move || {
-                gc_authority.prune(Timestamp::new(2));
+                gc_authority.prune(Timestamp::new(2), usize::MAX);
             });
             let rows = crate::authority::scan_in_chunks(&*authority, Timestamp::new(2), 1);
             let expected: Vec<(RowId, Row)> = (0..2)

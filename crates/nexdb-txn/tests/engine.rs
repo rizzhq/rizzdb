@@ -706,3 +706,43 @@ fn chunked_reads_respect_work_batch() {
     let authority = &stats[&LockClass::Authority];
     assert_eq!(authority.max_work, 7, "full chunks of 7");
 }
+
+/// Phase 10 item 4: authority GC runs in steps of at most `work_batch` change-list entries,
+/// one hold each, and a complete pass reclaims everything below the horizon.
+#[test]
+fn gc_steps_respect_work_batch() {
+    use nexdb_txn::LockClass;
+    let e = Engine::create(
+        Arc::new(SimVfs::new(1)),
+        EngineConfig {
+            lock_stats: true,
+            work_batch: 7,
+            ..config()
+        },
+    )
+    .unwrap();
+    let (t, _) = e.create_table(kv("kv")).unwrap();
+    let mut tx = e.begin();
+    let ids: Vec<_> = (0..50)
+        .map(|k| tx.insert(t, row(k, "a")).unwrap())
+        .collect();
+    tx.commit().unwrap();
+    for v in ["b", "c"] {
+        let mut tx = e.begin();
+        for (k, id) in ids.iter().enumerate() {
+            tx.update(t, *id, row(i64::try_from(k).unwrap(), v))
+                .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    assert_eq!(e.version_count(t), 150);
+    let stats = e.gc();
+    assert_eq!((stats.versions_removed, stats.rows_removed), (100, 0));
+    assert_eq!(e.version_count(t), 50);
+    let locks: std::collections::BTreeMap<_, _> = e.lock_stats().into_iter().collect();
+    assert_eq!(
+        locks[&LockClass::Authority].max_work,
+        7,
+        "full GC steps of 7"
+    );
+}

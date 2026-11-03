@@ -837,7 +837,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 | 1 | Clock seam (`MonoTime`, `Clock`, `SystemClock`, `SimClock`), disallowed `Instant::now`/`SystemTime::now`; `TxnKind`, `PinKind`, `begin_read_only`, `ReadTxn` alias, `Error::ReadOnlyTransaction`; registry v2 entries with kind and creation time; `horizons()`; GC publishes the conflict horizon and prunes at the version horizon; maintenance pins | Exit criteria 1, 2 | — | Implemented | 904abac |
 | 2 | Read-write hard limit: `PinState`, exclusion (≤ N per registry hold), read guard (enter/leave) on every read and write, cross-check and coverage assertion under the guard, `expect`s replaced, commit order (prune → liveness → validate), `PinPolicy::read_write_limit`; loom models 1–3 (model 1 over chunked reads); sim-clock RW tests | Exit criterion 3 | 1, 3 | Implemented | 8a11329 |
 | 3 | Chunked authority reads: `RowChunk`, `scan_chunk`, chunked `scan`/`scan_key_range`, `key_owner`, the all-builds `IN_COMMIT_SECTION` flag and the commit-section read assertion, O(1) counters, `work_batch`; builds read in chunks; loom `chunked_scan`; read-guard loom model extended to chunked scans once item 2 lands | Exit criterion 5; part of 9 | 1 | Implemented | 095f0c9 |
-| 4 | Reference authority change list and incremental GC (`prune(h, max) -> PruneStep`, GC mutex), `live_bytes`, `retained_bytes`, `row_len`; P0 full prune kept as oracle; proptests; read-guard loom model extended to a GC step | Part of 7 | 2, 3 | Pending | |
+| 4 | Reference authority change list and incremental GC (`prune(h, max) -> PruneStep`, GC mutex), `live_bytes`, `retained_bytes`, `row_len`; P0 full prune kept as oracle; proptests; read-guard loom model extended to a GC step | Part of 7 | 2, 3 | Implemented | |
 | 5 | Retention budget and revocation: `PinPolicy` budget and guarantee, `revoke_horizon_holder`, GC budget loop, pending-compaction cancellation, per-purpose pin ages, `RetentionStats`; sim-clock RO and cancellation tests; retained-bytes proptest | Exit criterion 4 | 2, 4 | Pending | |
 | 6a | `nexdb-log`: `DurableMeta`, row-free `Durable`, separate `Checkpointer::write_from` + `CheckpointSource`, `Opened`, `MirroredDurable`, recovery errors naming the record; log tests ported | Part of 6 | — | Pending | |
 | 6b | Engine checkpoint from a maintenance pin (checkpoint mutex, header capture, chunked source), engine built from `Opened::state`, `RefAuthority::apply` debug checks; shadow validator wired into the suites, crash loop, process-kill test, correctness run and bench; byte-equality, interleaving crash and concurrency tests; memory figure | Exit criterion 6 | 1, 3, 6a | Pending | |
@@ -921,6 +921,20 @@ Clarifications made during implementation (added by implementation commits).
 - An exclusion batch stores, in each excluded pin, the version horizon computed after the
   whole batch was removed.
 - `PinPolicy` is introduced with `read_write_limit`; item 5 adds the guarantee and budget.
+
+**Item 4** (decided by agent judgment (delegated 2026-11-02)):
+
+- `nexdb_log::codec::row_len` (with `value_len`) computes `put_row`'s length without
+  encoding; a proptest checks it against `put_row`. It is the only `nexdb-log` change.
+- `PruneStep` lives beside `GcStats` in `store.rs` and is re-exported. The P0 full walk is
+  kept as the test-only `RefAuthority::prune_full`, sharing the per-row rule
+  (`Versions::prune_row`) with the incremental step.
+- The GC mutex is `EngineInner::gc`; `Engine::gc()` steps every authority with
+  `work_batch` entries per step until `more` is false. Projection and index prunes are still
+  P0's whole-structure prunes until item 7.
+- The read-guard loom model's GC now prunes in steps of one change-list entry.
+- The `apply` debug checks moved from the durable layer stay with item 6b (they replace the
+  mirror's validation, which item 6b removes).
 
 ## Review log
 

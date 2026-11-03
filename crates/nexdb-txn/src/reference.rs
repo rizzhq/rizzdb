@@ -2,7 +2,7 @@
 //! map (version chains, key map, `next_sequence`) behind one `RwLock` per table, with the P0
 //! algorithms unchanged. The production authority until Phase 13, the reference afterwards.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Bound;
 
 use nexdb_core::{KeyRange, Row, RowChunk, RowId, SnapshotInterval, TableDef, Timestamp, Value};
@@ -10,10 +10,10 @@ use nexdb_log::{MutationOp, RowMutation};
 
 use crate::authority::{Authority, assert_outside_commit_section};
 use crate::locks::{LockClass, LockStats, WORK_BOUND};
-use crate::store::GcStats;
+use crate::store::{GcStats, PruneStep};
 use crate::sync::{AtomicU64, Ordering, RwLock};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Version {
     commit_ts: Timestamp,
     /// `None` is a tombstone.
@@ -33,6 +33,28 @@ struct Versions {
     keys: BTreeMap<Value, BTreeSet<RowId>>,
     /// Number of versions in `rows` (O(1) `version_count`).
     version_count: usize,
+    /// Updates and deletes in commit order (Phase 10 spec, "change list"): the rows that can
+    /// have a reclaimable version. Inserts create single-version chains, so a bulk load adds
+    /// nothing. Empty after recovery.
+    changes: VecDeque<Change>,
+    /// `cum` of the last entry popped (prefix sums continue across pops).
+    popped_cum: u64,
+    /// Encoded bytes of the latest version of every live row.
+    live_bytes: u64,
+}
+
+/// One update or delete of `row` at `commit_ts`; `cum` = the encoded sizes of every version
+/// superseded so far (this one's predecessor included).
+#[derive(Clone, Copy, Debug)]
+struct Change {
+    commit_ts: Timestamp,
+    row: RowId,
+    cum: u64,
+}
+
+/// Encoded size of a version (`row_len`; a tombstone is 0).
+fn size(row: Option<&Row>) -> u64 {
+    row.map_or(0, |r| nexdb_log::codec::row_len(r) as u64)
 }
 
 /// The visible version of a chain at `ts`, `None` if absent or a tombstone.
@@ -41,6 +63,57 @@ fn visible_in(chain: &[Version], ts: Timestamp) -> Option<&Row> {
 }
 
 impl Versions {
+    /// `cum` after the last change committed at or before `ts` (binary search).
+    fn cum_at(&self, ts: Timestamp) -> u64 {
+        let n = self.changes.partition_point(|c| c.commit_ts <= ts);
+        n.checked_sub(1)
+            .map_or(self.popped_cum, |i| self.changes[i].cum)
+    }
+
+    /// P0's per-row rule at `horizon` (ADR 0006): keeps the version visible at the horizon
+    /// unless it is a tombstone, and everything newer; a chain that becomes empty is removed
+    /// with its key-set entry. Idempotent.
+    fn prune_row(
+        &mut self,
+        def: &TableDef,
+        row_id: RowId,
+        horizon: Timestamp,
+        stats: &mut GcStats,
+    ) {
+        let Some(chain) = self.rows.get_mut(&row_id) else {
+            return; // reclaimed by an earlier entry of the same row
+        };
+        let visible = chain.iter().rposition(|v| v.commit_ts <= horizon);
+        let mut first_kept = visible.unwrap_or(0);
+        if let Some(i) = visible
+            && chain[i].row.is_none()
+        {
+            first_kept = i + 1; // a tombstone visible at the horizon hides nothing
+        }
+        if first_kept == 0 {
+            return;
+        }
+        let key = chain
+            .iter()
+            .find_map(|v| v.row.as_ref())
+            .map(|r| def.key_of(r).clone());
+        stats.versions_removed += first_kept;
+        chain.drain(..first_kept);
+        self.version_count -= first_kept;
+        if chain.is_empty() {
+            self.rows.remove(&row_id);
+            stats.rows_removed += 1;
+            if let Some(key) = key
+                && let Some(set) = self.keys.get_mut(&key)
+            {
+                set.remove(&row_id);
+                if set.is_empty() {
+                    self.keys.remove(&key);
+                }
+            }
+        }
+    }
+
     /// Asserts (debug builds) that a read at `ts` is at or below `applied_through` (Phase 3
     /// contract). A read below the lower bound is safe but may be wrong: its reader's pin was
     /// excluded, and the read guard discards the result (Phase 10 spec; `Txn` asserts the
@@ -122,6 +195,9 @@ impl RefAuthority {
                 rows: BTreeMap::new(),
                 keys: BTreeMap::new(),
                 version_count: 0,
+                changes: VecDeque::new(),
+                popped_cum: 0,
+                live_bytes: 0,
             }),
         }
     }
@@ -170,6 +246,38 @@ impl RefAuthority {
     }
 }
 
+#[cfg(test)]
+impl RefAuthority {
+    /// P0's full-walk prune at `horizon` (every chain, one hold): the test oracle of the
+    /// incremental prune. Leaves the change list alone.
+    pub(crate) fn prune_full(&self, horizon: Timestamp) -> GcStats {
+        let mut guard = self.locks.write(&self.versions, LockClass::Authority);
+        let v = &mut **guard;
+        v.lower = v.lower.max(horizon);
+        let mut stats = GcStats {
+            horizon,
+            ..GcStats::default()
+        };
+        let ids: Vec<RowId> = v.rows.keys().copied().collect();
+        for id in ids {
+            v.prune_row(&self.def, id, horizon, &mut stats);
+        }
+        stats
+    }
+
+    /// The version chains and key sets (test comparisons).
+    #[allow(clippy::type_complexity)]
+    fn maps(
+        &self,
+    ) -> (
+        BTreeMap<RowId, Vec<Version>>,
+        BTreeMap<Value, BTreeSet<RowId>>,
+    ) {
+        let v = crate::sync::read(&self.versions);
+        (v.rows.clone(), v.keys.clone())
+    }
+}
+
 impl Authority for RefAuthority {
     fn coverage(&self) -> SnapshotInterval {
         self.locks
@@ -199,11 +307,23 @@ impl Authority for RefAuthority {
                 }
                 MutationOp::Delete => None,
             };
-            v.rows
-                .entry(m.row_id)
-                .or_default()
-                .push(Version { commit_ts, row });
+            let new = size(row.as_ref());
+            let chain = v.rows.entry(m.row_id).or_default();
+            // An update or delete supersedes the row's live version (a `RowId` is never
+            // reused after a delete, so the previous version is a row).
+            let previous = chain.last().map(|p| size(p.row.as_ref()));
+            chain.push(Version { commit_ts, row });
             v.version_count += 1;
+            v.live_bytes += new;
+            if let Some(previous) = previous {
+                v.live_bytes -= previous;
+                let cum = v.changes.back().map_or(v.popped_cum, |c| c.cum) + previous;
+                v.changes.push_back(Change {
+                    commit_ts,
+                    row: m.row_id,
+                    cum,
+                });
+            }
         }
     }
 
@@ -274,52 +394,41 @@ impl Authority for RefAuthority {
         }
     }
 
-    fn prune(&self, horizon: Timestamp) -> GcStats {
+    fn prune(&self, horizon: Timestamp, max: usize) -> PruneStep {
         let mut guard = self.locks.write(&self.versions, LockClass::Authority);
-        let rows_seen = guard.rows.len();
         let v = &mut **guard;
         v.lower = v.lower.max(horizon);
         let mut stats = GcStats {
             horizon,
             ..GcStats::default()
         };
-        let mut emptied = Vec::new();
-        for (row_id, chain) in &mut v.rows {
-            // The version visible at the horizon, and everything newer, is retained.
-            let visible = chain.iter().rposition(|v| v.commit_ts <= horizon);
-            let mut first_kept = visible.unwrap_or(0);
-            if let Some(i) = visible
-                && chain[i].row.is_none()
-            {
-                first_kept = i + 1; // a tombstone visible at the horizon hides nothing
+        let mut popped = 0;
+        while popped < max {
+            let Some(change) = v.changes.front().copied() else {
+                break;
+            };
+            if change.commit_ts > horizon {
+                break; // carried over to a later horizon
             }
-            if first_kept > 0 {
-                let key = chain
-                    .iter()
-                    .find_map(|v| v.row.as_ref())
-                    .map(|r| self.def.key_of(r).clone());
-                stats.versions_removed += first_kept;
-                chain.drain(..first_kept);
-                v.version_count -= first_kept;
-                if chain.is_empty() {
-                    emptied.push((*row_id, key));
-                }
-            }
+            v.changes.pop_front();
+            v.popped_cum = change.cum;
+            popped += 1;
+            v.prune_row(&self.def, change.row, horizon, &mut stats);
         }
-        for (row_id, key) in emptied {
-            v.rows.remove(&row_id);
-            stats.rows_removed += 1;
-            if let Some(key) = key
-                && let Some(set) = v.keys.get_mut(&key)
-            {
-                set.remove(&row_id);
-                if set.is_empty() {
-                    v.keys.remove(&key);
-                }
-            }
-        }
-        guard.work(rows_seen); // GC rows (ADR 0019)
-        stats
+        let more = v.changes.front().is_some_and(|c| c.commit_ts <= horizon);
+        guard.work(popped); // change-list entries (ADR 0019)
+        PruneStep { stats, more }
+    }
+
+    fn retained_bytes(&self, version: Timestamp, conflict: Timestamp) -> u64 {
+        let v = self.locks.read(&self.versions, LockClass::Authority);
+        v.cum_at(conflict).saturating_sub(v.cum_at(version))
+    }
+
+    fn live_bytes(&self) -> u64 {
+        self.locks
+            .read(&self.versions, LockClass::Authority)
+            .live_bytes
     }
 
     fn retained_at(
@@ -361,6 +470,7 @@ impl Authority for RefAuthority {
         );
         debug_assert!(previous.is_none(), "{id:?} restored twice");
         v.version_count += 1;
+        v.live_bytes += size(v.rows[&id][0].row.as_ref());
     }
 
     fn finish_recovery(&self, visible_ts: Timestamp) {
@@ -444,7 +554,12 @@ mod tests {
 
         /// One commit at `applied_through + 1` with 1–3 mutations.
         pub fn commit(&mut self, a: &RefAuthority) {
-            let ts = a.coverage().upper.next();
+            self.commit_to(&[a]);
+        }
+
+        /// The same commit applied to several authorities with equal histories.
+        pub fn commit_to(&mut self, authorities: &[&RefAuthority]) {
+            let ts = authorities[0].coverage().upper.next();
             let mut mutations: BTreeMap<RowId, MutationOp> = BTreeMap::new();
             for _ in 0..self.rng.random_range(1..=3) {
                 let k = self.rng.random_range(0..12i64);
@@ -475,7 +590,17 @@ mod tests {
                     op,
                 })
                 .collect();
-            a.apply(ts, &mutations.iter().collect::<Vec<_>>());
+            for a in authorities {
+                a.apply(ts, &mutations.iter().collect::<Vec<_>>());
+            }
+        }
+
+        /// Encoded bytes of the live rows (the model of `live_bytes`).
+        pub fn live_bytes(&self, a: &RefAuthority) -> u64 {
+            a.latest()
+                .iter()
+                .map(|(_, _, row)| nexdb_log::codec::row_len(row) as u64)
+                .sum()
         }
     }
 
@@ -515,7 +640,7 @@ mod tests {
             }
             let t = a.coverage().upper;
             let lower = h.rng.random_range(a.coverage().lower.get()..=t.get());
-            a.prune(Timestamp::new(lower));
+            a.prune(Timestamp::new(lower), 2);
             let range = KeyRange {
                 lower: Bound::Included(Value::Int64(h.rng.random_range(0..6))),
                 upper: Bound::Excluded(Value::Int64(h.rng.random_range(6..13))),
@@ -530,7 +655,7 @@ mod tests {
                 }
                 let c = a.coverage();
                 let horizon = h.rng.random_range(c.lower.get()..=t.get());
-                a.prune(Timestamp::new(horizon));
+                a.prune(Timestamp::new(horizon), 2);
             };
             let (mut rows, mut after) = (Vec::new(), None);
             loop {
@@ -563,6 +688,45 @@ mod tests {
             prop_assert_eq!(live, latest, "latest() and the key index agree");
         }
 
+        /// Incremental GC equals P0's full walk (kept as the oracle): equal version maps after
+        /// a complete pass, and every read at or above the horizon equal after each partial
+        /// step (Phase 10 spec test plan; exit criterion 7).
+        #[test]
+        fn incremental_gc_equals_the_full_walk(seed in any::<u64>(), batch in 1usize..=5) {
+            let mut h = History::new(seed);
+            let (a, oracle) = (authority(4), authority(4));
+            for _ in 0..6 {
+                for _ in 0..h.rng.random_range(0..15) {
+                    h.commit_to(&[&a, &oracle]);
+                }
+                let c = a.coverage();
+                let horizon = Timestamp::new(h.rng.random_range(c.lower.get()..=c.upper.get()));
+                let full = oracle.prune_full(horizon);
+                let (mut versions, mut rows) = (0, 0);
+                loop {
+                    let step = a.prune(horizon, batch);
+                    versions += step.stats.versions_removed;
+                    rows += step.stats.rows_removed;
+                    for ts in horizon.get()..=c.upper.get() {
+                        let ts = Timestamp::new(ts);
+                        prop_assert_eq!(
+                            scan_in_chunks(&a, ts, usize::MAX),
+                            scan_in_chunks(&oracle, ts, usize::MAX),
+                            "read at {} during a pass at {}", ts, horizon
+                        );
+                    }
+                    if !step.more {
+                        break;
+                    }
+                }
+                prop_assert_eq!((versions, rows), (full.versions_removed, full.rows_removed));
+                prop_assert_eq!(a.maps(), oracle.maps(), "complete pass at {}", horizon);
+                prop_assert_eq!(a.coverage(), oracle.coverage());
+                prop_assert_eq!(a.version_count(), versions_walked(&a));
+                prop_assert_eq!(a.live_bytes(), h.live_bytes(&a));
+            }
+        }
+
         /// `key_owner` answers like `get_by_key(..).map(id)` at every covered snapshot.
         #[test]
         fn key_owner_matches_get_by_key(seed in any::<u64>()) {
@@ -572,7 +736,7 @@ mod tests {
                 h.commit(&a);
                 if h.rng.random_bool(0.2) {
                     let c = a.coverage();
-                    a.prune(Timestamp::new(h.rng.random_range(c.lower.get()..=c.upper.get())));
+                    a.prune(Timestamp::new(h.rng.random_range(c.lower.get()..=c.upper.get())), 2);
                 }
             }
             let c = a.coverage();
@@ -604,7 +768,7 @@ mod tests {
             primary_key: ColumnId::ZERO,
         };
         let a = RefAuthority::new(def, Timestamp::new(1), 0, std::sync::Arc::default());
-        a.prune(Timestamp::new(5));
+        a.prune(Timestamp::new(5), 2);
         a.apply(Timestamp::new(9), &[]);
         // Below the lower bound: safe (the read guard discards it); above the upper: a bug.
         assert_eq!(

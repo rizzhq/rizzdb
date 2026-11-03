@@ -20,7 +20,7 @@ use nexdb_log::{MutationOp, RowMutation};
 
 use crate::authority::{Authority, assert_outside_commit_section};
 use crate::locks::{LockClass, LockStats, WORK_BOUND};
-use crate::store::GcStats;
+use crate::store::{GcStats, PruneStep};
 use crate::sync::{AtomicU64, Ordering, RwLock};
 
 #[derive(Debug)]
@@ -36,6 +36,8 @@ struct Chunks {
     slots: BTreeMap<RowId, usize>,
     /// Key → row (rows are never deleted, so a key has one row forever).
     keys: BTreeMap<Value, RowId>,
+    /// Encoded bytes of every row (all live).
+    live_bytes: u64,
 }
 
 impl Chunks {
@@ -59,6 +61,7 @@ impl Chunks {
         self.row_ids.push(id);
         self.commit_ts.push(commit_ts);
         self.keys.insert(key, id);
+        self.live_bytes += nexdb_log::codec::row_len(row) as u64;
     }
 
     /// As the reference authority: only `ts <= applied_through` is asserted (Phase 10).
@@ -127,6 +130,7 @@ impl AppendOnlyColumnar {
                 commit_ts: Vec::new(),
                 slots: BTreeMap::new(),
                 keys: BTreeMap::new(),
+                live_bytes: 0,
             }),
         }
     }
@@ -251,15 +255,28 @@ impl Authority for AppendOnlyColumnar {
         }
     }
 
-    fn prune(&self, horizon: Timestamp) -> GcStats {
+    fn prune(&self, horizon: Timestamp, _max: usize) -> PruneStep {
         // No old versions; only the coverage lower bound follows the horizon, as in the
         // reference authority.
         let mut c = self.locks.write(&self.chunks, LockClass::Authority);
         c.lower = c.lower.max(horizon);
-        GcStats {
-            horizon,
-            ..GcStats::default()
+        PruneStep {
+            stats: GcStats {
+                horizon,
+                ..GcStats::default()
+            },
+            more: false,
         }
+    }
+
+    fn retained_bytes(&self, _version: Timestamp, _conflict: Timestamp) -> u64 {
+        0 // no updates: nothing is superseded
+    }
+
+    fn live_bytes(&self) -> u64 {
+        self.locks
+            .read(&self.chunks, LockClass::Authority)
+            .live_bytes
     }
 
     fn retained_at(
@@ -388,7 +405,7 @@ mod tests {
             }
         );
         assert_eq!(a.coverage().upper, Timestamp::new(4));
-        assert_eq!(a.prune(Timestamp::new(3)).versions_removed, 0);
+        assert_eq!(a.prune(Timestamp::new(3), 1).stats.versions_removed, 0);
         assert_eq!(a.coverage().lower, Timestamp::new(3));
         assert_eq!((a.version_count(), a.key_count()), (3, 3));
         assert!(!a.supports_updates());
