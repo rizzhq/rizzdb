@@ -112,3 +112,10 @@ Accepted with these clarifications ([Phase 11 spec](../specs/phase-11-synchronou
   after attach in both latency runs (amendment 8's guarantee); single-row `commit()` p99 about
   0.5 ms with all maintenance at load; synchronous apply about 1.9 µs per mutation for a
   projection and 7–11 µs for an index.
+
+## Note at the Phase 14 spec (2026-11-03)
+
+A representation loaded from its persisted component at recovery is attached at open, before
+the first commit, without the handover (amendment 7's lifecycle gains `Attached` at open); the
+handover stays the path for new and rebuilt representations ([Phase 14
+spec](../specs/phase-14-persisted-representations.md), ADR 0022 amendment 6).
