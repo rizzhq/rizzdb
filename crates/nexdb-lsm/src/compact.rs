@@ -305,12 +305,30 @@ impl Picker {
     }
 
     /// The next compaction of `levels` at the version horizon `horizon`, if any (see the module
-    /// documentation for the rules).
+    /// documentation for the rules), for a tree without write traffic: [`Picker::pick_with`]
+    /// with `traffic = false`.
     pub fn pick(
         &mut self,
         levels: &Levels,
         horizon: Timestamp,
         config: &CompactionConfig,
+    ) -> Option<CompactionPlan> {
+        self.pick_with(levels, horizon, config, false)
+    }
+
+    /// The next compaction of `levels` at the version horizon `horizon`, if any. With
+    /// `traffic` (the table's memtables hold entries: writes arrived since its last flush),
+    /// level 0 is not **pushed down** by GC picking (the push-down of a level-0 run is the
+    /// compaction of every level-0 run) unless that is a trivial move (Phase 13b work item 9):
+    /// the next score-picked level-0 compaction takes it down with the following flushes, so a
+    /// tombstone-heavy flush does not rewrite the overlapping level 1 on its own. Every other
+    /// rule is unchanged.
+    pub fn pick_with(
+        &mut self,
+        levels: &Levels,
+        horizon: Timestamp,
+        config: &CompactionConfig,
+        traffic: bool,
     ) -> Option<CompactionPlan> {
         self.cursors.resize(LEVELS, None);
         let mut best: Option<(usize, Score)> = None;
@@ -380,17 +398,30 @@ impl Picker {
                     } else {
                         vec![run.clone()]
                     };
-                    return Some(CompactionPlan::down(
-                        levels,
-                        CompactionKind::PushDown,
-                        l,
-                        inputs,
-                        horizon,
-                    ));
+                    let plan =
+                        CompactionPlan::down(levels, CompactionKind::PushDown, l, inputs, horizon);
+                    // Work item 9: under traffic level 0 is pushed down only when that is a
+                    // trivial move (no rewrite); else the level-0 score takes it down.
+                    if traffic && l == 0 && plan.kind != CompactionKind::TrivialMove {
+                        continue;
+                    }
+                    return Some(plan);
                 }
             }
         }
         None
+    }
+}
+
+impl Picker {
+    /// The compaction of every level-0 run into level 1 whatever the score (a merge, or a
+    /// trivial move under the usual rule), if level 0 holds a run. Measurement only: the
+    /// latency harness drains level 0 after its window to count the compaction work the window
+    /// left owed (Phase 13b work item 9, exit criterion 11).
+    pub fn level0(levels: &Levels, horizon: Timestamp) -> Option<CompactionPlan> {
+        let inputs = levels.level(0).to_vec();
+        (!inputs.is_empty())
+            .then(|| CompactionPlan::down(levels, CompactionKind::Merge, 0, inputs, horizon))
     }
 }
 

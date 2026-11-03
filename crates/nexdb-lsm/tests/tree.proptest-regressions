@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 1adc2c229670aa707a2a32f7c5a1675264e6826715e5c40cf789bf61e6fa9860 # shrinks to ops = [Commit([(0, None)]), Freeze, Commit([(1, None)]), Freeze, Flush(3), Flush(3), Commit([(0, None), (0, None)]), Compact(false, 1)], to_now = false, back = 0
+cc 3a7e395126f4b31dd4351310d0801ae94b9c0b60fb120dd4e55f222a26a7489f # shrinks to ops = [Commit([(0, None)]), Freeze, Commit([(0, None)]), Commit([(0, None)]), Commit([(0, None)]), Commit([(0, None)]), Freeze, Commit([(1, Some(0))]), Freeze, Commit([(0, None), (1, None)]), Freeze, Commit([(0, None)]), Commit([(0, None)]), Flush(3), Horizon(6), Flush(1), Flush(2), Flush(3), Compact(false, 1), Horizon(1), Compact(true, 2), Flush(3), Traffic(true), Compact(true, 1)]
