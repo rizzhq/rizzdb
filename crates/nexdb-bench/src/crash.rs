@@ -9,10 +9,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use nexdb_core::query::{AccessPath, Query};
-use nexdb_core::{Error, Value};
-use nexdb_log::checkpoint::{CHECKPOINT_MAGIC, checkpoint_name};
-use nexdb_log::codec::Writer;
-use nexdb_log::{DurableState, SimVfs};
+use nexdb_core::{Error, Timestamp, Value};
+use nexdb_log::checkpoint::manifest_name;
+use nexdb_log::files::file_name;
+use nexdb_log::testing::manifest_state;
+use nexdb_log::{DurableState, SimVfs, Vfs};
 use nexdb_query::execute;
 use nexdb_txn::testing::ShadowValidator;
 use nexdb_txn::{Engine, EngineConfig, EngineInner};
@@ -182,15 +183,21 @@ fn interleaving_hook(
     })
 }
 
-/// The P0 checkpoint file of `state` (magic, then `DurableState::encode`), which the engine's
-/// checkpoint of the same state must equal byte for byte.
-fn checkpoint_bytes(state: &DurableState) -> Vec<u8> {
-    let mut w = Writer::new();
-    for b in CHECKPOINT_MAGIC {
-        w.u8(b);
-    }
-    state.encode(&mut w);
-    w.into_bytes()
+/// Whether the newest manifest is at `ts`, it and the component files it names are durable,
+/// and decoding them gives exactly `expected` (content equality, Phase 13a; it replaced byte
+/// equality with the P0 encoding).
+fn checkpoint_holds(vfs: &SimVfs, ts: Timestamp, expected: &DurableState) -> bool {
+    let shared: Arc<dyn Vfs> = Arc::new(vfs.clone());
+    let Ok((m, state)) = manifest_state(&shared) else {
+        return false;
+    };
+    let durable = std::iter::once(manifest_name(m.n))
+        .chain(m.files().map(|(kind, f)| file_name(f.id, kind)))
+        .all(|name| {
+            let current = shared.open(&name).and_then(|f| f.read_all()).ok();
+            current.is_some() && vfs.durable_content(&name) == current
+        });
+    m.checkpoint_ts == ts && durable && &state == expected
 }
 
 /// Runs `iterations` crash/recover cycles on a `rows`-row database.
@@ -225,7 +232,7 @@ pub fn crash_loop(rows: i64, iterations: usize, seed: u64) -> CrashStats {
                 // The state the checkpoint must hold: the header is captured before the hook's
                 // first commit, so at the current `visible_ts`.
                 validator.drain();
-                let expected = checkpoint_bytes(validator.state());
+                let expected = validator.state().clone();
                 let ts = engine.visible_ts();
                 let interleaved = Arc::new(std::sync::Mutex::new(Interleaved::default()));
                 engine.set_checkpoint_hook(Some(interleaving_hook(
@@ -252,7 +259,7 @@ pub fn crash_loop(rows: i64, iterations: usize, seed: u64) -> CrashStats {
                     break 'run;
                 }
                 assert!(
-                    vfs.durable_content(&checkpoint_name(ts)) == Some(expected),
+                    checkpoint_holds(&vfs, ts, &expected),
                     "checkpoint at {ts} differs from the state at its visible_ts"
                 );
                 stats.checkpoints += 1;

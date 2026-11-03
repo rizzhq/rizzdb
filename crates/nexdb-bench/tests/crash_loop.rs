@@ -9,7 +9,9 @@ fn crash_loop_recovers_every_time() {
     // operation counts the halts land on, so seed 11 no longer reaches `A + 1`. The Phase 10
     // review (a GC pass after each interleaved checkpoint commit) moved them again: seed 22
     // gives 6 at `A`, 2 at `A + 1`, 10 checkpoints (observed 2026-11-03; seed 19 lost `A + 1`).
-    let stats = crash_loop(5_000, 8, 22);
+    // Phase 13a item 4 (format 2 checkpoints, recovery v2) moved them again: seed 1 gives 6 at
+    // `A`, 2 at `A + 1`, 11 checkpoints (observed 2026-11-03; seed 22 lost `A + 1`).
+    let stats = crash_loop(5_000, 8, 1);
     eprintln!("{stats:#?}");
     assert_eq!(stats.iterations, 8);
     assert!(stats.commits >= 50, "{stats:?}");

@@ -263,110 +263,244 @@ pub struct WalScan {
 }
 
 /// Reads all records with `commit_ts > after` from segments of either format (format 1 only
-/// before format 2).
+/// before format 2): every segment of a [`WalReader`], collected.
 pub fn read_wal(vfs: &dyn Vfs, after: Timestamp) -> Result<WalScan> {
-    let segments = list_segments(vfs)?;
+    let mut reader = WalReader::new(vfs, after)?;
     let mut scan = WalScan::default();
-    let mut expected = after.next();
-    let mut first_read = true;
-    let mut format_2_read = false;
-    for (i, (name_ts, name)) in segments.iter().enumerate() {
-        let last = i + 1 == segments.len();
-        if !last && segments[i + 1].0 <= after.next() {
-            continue; // every record here is <= after
-        }
-        let data = vfs.open(name)?.read_all()?;
-        let header = SegmentHeader::parse(&data).filter(|h| h.first_commit_ts == *name_ts);
-        if *name_ts == Timestamp::ZERO {
-            return Err(corrupted(name, 0, "segments start at timestamp 1"));
-        }
-        // Contiguity by name is checked before a torn header is accepted, so a missing segment
-        // cannot hide behind a torn last segment.
-        if first_read {
-            if *name_ts > expected {
-                return Err(corrupted(
-                    name,
-                    0,
-                    format!("segment starts at {name_ts}, expected <= {expected}"),
-                ));
-            }
-        } else if *name_ts != expected {
-            return Err(corrupted(
-                name,
-                0,
-                format!("segment starts at {name_ts}, expected {expected}"),
-            ));
-        }
-        let Some(header) = header else {
-            // A torn header is followed only by zeros; anything else (a corrupted salt, say)
-            // could hide acknowledged commits behind a "torn tail".
-            if last && torn_header(&data) {
-                scan.torn_tail = true;
-                break;
-            }
-            return Err(corrupted(name, 0, "invalid segment header"));
-        };
-        // Without a CRC a format 1 header cannot detect a corrupted format byte itself; a
-        // format 2 header read as format 1 would fail every (unsalted) frame CRC and turn its
-        // acknowledged commits into a "torn tail".
-        if header.format == FORMAT_1 && disguised_format_2(&data) {
-            return Err(corrupted(name, 7, "format byte 1 on a format 2 header"));
-        }
-        // A database continues in format 2 from its first segment after an upgrade; it never
-        // goes back.
-        if header.format == FORMAT_1 && format_2_read {
-            return Err(corrupted(
-                name,
-                0,
-                "format 1 segment after a format 2 segment",
-            ));
-        }
-        format_2_read |= header.format != FORMAT_1;
-        first_read = false;
-        let mut seg_next = *name_ts;
-        let mut pos = header.header_len();
-        while pos < data.len() {
-            match frame_at(&data, pos, &header) {
-                Some((record, len)) => {
-                    let ts = record.commit_ts();
-                    if ts != seg_next {
-                        return Err(corrupted(
-                            name,
-                            pos,
-                            format!("record {ts}, expected {seg_next}"),
-                        ));
-                    }
-                    seg_next = ts.next();
-                    if ts > after {
-                        expected = ts.next();
-                        scan.entries.push(WalEntry {
-                            record,
-                            file: name.clone(),
-                            offset: pos as u64,
-                        });
-                    }
-                    pos += len;
-                }
-                None => {
-                    let last_ts = Timestamp::new(seg_next.get().saturating_sub(1));
-                    if last && !valid_frame_after(&data, pos + 1, last_ts, &header) {
-                        scan.torn_tail = true;
-                        break;
-                    }
-                    return Err(corrupted(name, pos, "invalid frame"));
-                }
-            }
-        }
-        if !last && seg_next <= after {
-            // A read segment must reach past `after`, or its successor would have been skipped.
-            return Err(corrupted(
-                name,
-                data.len(),
-                "segment ends before the checkpoint",
-            ));
-        }
+    while let Some(segment) = reader.next_segment()? {
+        scan.entries.extend(segment.entries);
+        scan.torn_tail |= segment.torn_tail;
     }
     Ok(scan)
+}
+
+/// One segment as read by a [`WalReader`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WalSegment {
+    /// The segment's file name.
+    pub name: String,
+    /// The `first_commit_ts` of its name.
+    pub first_commit_ts: Timestamp,
+    /// Its records with `commit_ts > after`, dense and continuing the previous segment's.
+    pub entries: Vec<WalEntry>,
+    /// The segment is the last one and ended in a torn frame or a torn header.
+    pub torn_tail: bool,
+}
+
+/// The WAL as a segment iterator (Phase 13a spec, recovery step 3: replay memory is one
+/// segment): the Phase 1/9 header, frame, density, torn-tail and format rules of [`read_wal`],
+/// applied one segment at a time. Segments whose every record is at or below `after` are
+/// skipped unread.
+pub struct WalReader<'a> {
+    vfs: &'a dyn Vfs,
+    after: Timestamp,
+    segments: Vec<(Timestamp, String)>,
+    /// Index of the next segment to look at.
+    next: usize,
+    /// The next record timestamp a read segment must reach.
+    expected: Timestamp,
+    first_read: bool,
+    format_2_read: bool,
+    done: bool,
+}
+
+impl<'a> WalReader<'a> {
+    /// A reader of the records after `after` over the segments listed now.
+    ///
+    /// # Errors
+    ///
+    /// The listing's I/O error.
+    pub fn new(vfs: &'a dyn Vfs, after: Timestamp) -> Result<Self> {
+        Ok(Self {
+            vfs,
+            after,
+            segments: list_segments(vfs)?,
+            next: 0,
+            expected: after.next(),
+            first_read: true,
+            format_2_read: false,
+            done: false,
+        })
+    }
+
+    /// The next segment holding (or able to hold) records after `after`; `None` after the last
+    /// one or a torn tail.
+    ///
+    /// # Errors
+    ///
+    /// `WalCorrupted` for a rule violation (missing or misnamed segment, invalid header that is
+    /// not a torn tail, invalid frame before a valid one, a gap, a format 1 segment after a
+    /// format 2 one); I/O errors. After an error the reader yields nothing more.
+    pub fn next_segment(&mut self) -> Result<Option<WalSegment>> {
+        if self.done {
+            return Ok(None);
+        }
+        let result = self.read_next();
+        if !matches!(&result, Ok(Some(s)) if !s.torn_tail) {
+            self.done = true;
+        }
+        result
+    }
+
+    fn read_next(&mut self) -> Result<Option<WalSegment>> {
+        let after = self.after;
+        while self.next < self.segments.len() {
+            let i = self.next;
+            self.next += 1;
+            let last = i + 1 == self.segments.len();
+            if !last && self.segments[i + 1].0 <= after.next() {
+                continue; // every record here is <= after
+            }
+            let (name_ts, name) = self.segments[i].clone();
+            let data = self.vfs.open(&name)?.read_all()?;
+            let header = SegmentHeader::parse(&data).filter(|h| h.first_commit_ts == name_ts);
+            if name_ts == Timestamp::ZERO {
+                return Err(corrupted(&name, 0, "segments start at timestamp 1"));
+            }
+            // Contiguity by name is checked before a torn header is accepted, so a missing
+            // segment cannot hide behind a torn last segment.
+            let expected = self.expected;
+            if self.first_read {
+                if name_ts > expected {
+                    return Err(corrupted(
+                        &name,
+                        0,
+                        format!("segment starts at {name_ts}, expected <= {expected}"),
+                    ));
+                }
+            } else if name_ts != expected {
+                return Err(corrupted(
+                    &name,
+                    0,
+                    format!("segment starts at {name_ts}, expected {expected}"),
+                ));
+            }
+            let mut segment = WalSegment {
+                name: name.clone(),
+                first_commit_ts: name_ts,
+                entries: Vec::new(),
+                torn_tail: false,
+            };
+            let Some(header) = header else {
+                // A torn header is followed only by zeros; anything else (a corrupted salt,
+                // say) could hide acknowledged commits behind a "torn tail".
+                if last && torn_header(&data) {
+                    segment.torn_tail = true;
+                    return Ok(Some(segment));
+                }
+                return Err(corrupted(&name, 0, "invalid segment header"));
+            };
+            // Without a CRC a format 1 header cannot detect a corrupted format byte itself; a
+            // format 2 header read as format 1 would fail every (unsalted) frame CRC and turn
+            // its acknowledged commits into a "torn tail".
+            if header.format == FORMAT_1 && disguised_format_2(&data) {
+                return Err(corrupted(&name, 7, "format byte 1 on a format 2 header"));
+            }
+            // A database continues in format 2 from its first segment after an upgrade; it
+            // never goes back.
+            if header.format == FORMAT_1 && self.format_2_read {
+                return Err(corrupted(
+                    &name,
+                    0,
+                    "format 1 segment after a format 2 segment",
+                ));
+            }
+            self.format_2_read |= header.format != FORMAT_1;
+            self.first_read = false;
+            let mut seg_next = name_ts;
+            let mut pos = header.header_len();
+            while pos < data.len() {
+                match frame_at(&data, pos, &header) {
+                    Some((record, len)) => {
+                        let ts = record.commit_ts();
+                        if ts != seg_next {
+                            return Err(corrupted(
+                                &name,
+                                pos,
+                                format!("record {ts}, expected {seg_next}"),
+                            ));
+                        }
+                        seg_next = ts.next();
+                        if ts > after {
+                            self.expected = ts.next();
+                            segment.entries.push(WalEntry {
+                                record,
+                                file: name.clone(),
+                                offset: pos as u64,
+                            });
+                        }
+                        pos += len;
+                    }
+                    None => {
+                        let last_ts = Timestamp::new(seg_next.get().saturating_sub(1));
+                        if last && !valid_frame_after(&data, pos + 1, last_ts, &header) {
+                            segment.torn_tail = true;
+                            return Ok(Some(segment));
+                        }
+                        return Err(corrupted(&name, pos, "invalid frame"));
+                    }
+                }
+            }
+            if !last && seg_next <= after {
+                // A read segment must reach past `after`, or its successor would have been
+                // skipped.
+                return Err(corrupted(
+                    &name,
+                    data.len(),
+                    "segment ends before the checkpoint",
+                ));
+            }
+            return Ok(Some(segment));
+        }
+        Ok(None)
+    }
+
+    /// The operator option's loss scan (Phase 13a spec, "The operator option"): over the
+    /// segments not yet returned, counts the CRC-valid frames (no decode beyond the timestamp)
+    /// up to the first invalid frame of each segment, returning the count and the highest
+    /// timestamp seen. A segment with an invalid header counts nothing. The reader yields
+    /// nothing afterwards.
+    ///
+    /// # Errors
+    ///
+    /// I/O errors.
+    pub fn count_remaining_frames(&mut self) -> Result<(u64, Option<Timestamp>)> {
+        self.done = true;
+        let (mut count, mut last) = (0u64, None::<Timestamp>);
+        while self.next < self.segments.len() {
+            let name = self.segments[self.next].1.clone();
+            self.next += 1;
+            let data = self.vfs.open(&name)?.read_all()?;
+            let Some(header) = SegmentHeader::parse(&data) else {
+                continue;
+            };
+            let mut pos = header.header_len();
+            while let Some((ts, len)) = frame_ts_at(&data, pos, &header) {
+                count += 1;
+                last = last.max(Some(ts));
+                pos += len;
+            }
+        }
+        Ok((count, last))
+    }
+}
+
+/// The timestamp and total length of a CRC-valid frame at `pos`, without decoding the record
+/// beyond its timestamp (format 1: payload offset 2, format 2: offset 3).
+fn frame_ts_at(data: &[u8], pos: usize, header: &SegmentHeader) -> Option<(Timestamp, usize)> {
+    let frame_header = data.get(pos..pos.checked_add(FRAME_HEADER)?)?;
+    let len = u32::from_le_bytes(frame_header[..4].try_into().ok()?) as usize;
+    if len == 0 || len > MAX_RECORD {
+        return None;
+    }
+    let payload = data.get(pos + FRAME_HEADER..pos + FRAME_HEADER + len)?;
+    let crc = u32::from_le_bytes(frame_header[4..8].try_into().ok()?);
+    if header.frame_crc(&frame_header[..4], payload) != crc {
+        return None;
+    }
+    let at = if header.format == FORMAT_1 { 2 } else { 3 };
+    let ts = u64::from_le_bytes(payload.get(at..at + 8)?.try_into().ok()?);
+    Some((Timestamp::new(ts), FRAME_HEADER + len))
 }
 
 /// Sub-buckets per power of two of [`SyncStats`]'s histogram.
@@ -674,6 +808,38 @@ mod tests {
             Some(Timestamp::new(7))
         );
         assert_eq!(parse_segment_name("wal-7.log"), None);
+    }
+
+    /// The segment iterator yields one segment at a time (covered ones skipped unread) whose
+    /// entries concatenate to `read_wal`'s; the loss scan counts the frames of the segments not
+    /// yet returned.
+    #[test]
+    fn segment_iterator_and_frame_count() {
+        let (vfs, _) = setup(400, 10);
+        let segments = list_segments(&vfs).unwrap();
+        let mut reader = WalReader::new(&vfs, Timestamp::new(6)).unwrap();
+        let mut seen = Vec::new();
+        let mut first = None;
+        while let Some(s) = reader.next_segment().unwrap() {
+            assert!(!s.torn_tail);
+            assert_eq!(segment_name(s.first_commit_ts), s.name);
+            first.get_or_insert(s.first_commit_ts);
+            seen.extend(s.entries.iter().map(|e| e.record.commit_ts().get()));
+        }
+        assert_eq!(seen, (7..=10).collect::<Vec<_>>());
+        assert!(first.unwrap() > segments[0].0, "covered segments skipped");
+        let mut reader = WalReader::new(&vfs, Timestamp::ZERO).unwrap();
+        let s = reader.next_segment().unwrap().unwrap();
+        let rest = reader.count_remaining_frames().unwrap();
+        assert_eq!(
+            rest,
+            (10 - s.entries.len() as u64, Some(Timestamp::new(10)))
+        );
+        assert_eq!(
+            reader.next_segment().unwrap(),
+            None,
+            "nothing after the scan"
+        );
     }
 
     #[test]
@@ -1425,6 +1591,7 @@ mod tests {
         let config = || DurableConfig {
             segment_size: 1 << 20,
             phase_probe: None,
+            ..DurableConfig::default()
         };
         let create = Record::Catalog(crate::record::CatalogRecord {
             commit_ts: Timestamp::new(1),

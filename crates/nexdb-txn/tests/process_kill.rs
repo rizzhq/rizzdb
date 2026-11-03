@@ -46,6 +46,7 @@ fn config() -> EngineConfig {
             // Small segments, so kills also land in rollovers.
             segment_size: 1024,
             phase_probe: None,
+            ..DurableConfig::default()
         },
         ..EngineConfig::default()
     }
