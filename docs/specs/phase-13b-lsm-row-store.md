@@ -381,7 +381,13 @@ Storage task (or a checkpoint, or replay), outside the commit section, holding t
    the manifest's `checkpoint_ts` has no entry to edit. Its flushes run steps 1–3 as usual, but
    step 4 is replaced by an **in-memory install only**, like a replay spill: the runs join the
    `Version` (under `install`, O(1) swap) and the frozen memtable leaves the root, with no manifest
-   write. WAL retention is unaffected (no `replay_from` is raised, and the table has none: the WAL
+   write. **The in-memory install takes the manifest mutex** (lock order `flush` → manifest →
+   `install`, as step 4; review 13b item 1/spec, finding 2): under it the flush decides "the table
+   has an entry → step 4 (`AddL0Runs`), else in-memory", appends its outputs to
+   `LsmShared::uninstalled`, builds the new `Version` (O(runs)) and swaps the root under `install`
+   (O(1)). So an in-memory install never interleaves with `installed` (below), which runs under the
+   same mutex: neither can publish a `Version` built from an `uninstalled` list the other changed,
+   and no run is decided in memory after the creating entry was installed. WAL retention is unaffected (no `replay_from` is raised, and the table has none: the WAL
    from its `created_at` stays until a checkpoint names it). The uninstalled runs are orphans at
    recovery, and the WAL replays their data. The next `checkpoint()` at a `C ≥ created_at`
    creates the entry with `Replace(LsmEntry)` naming the uninstalled runs with `freeze_ts ≤ C`
@@ -402,8 +408,14 @@ Storage task (or a checkpoint, or replay), outside the commit section, holding t
    `f.mem`'s cursors in `(key, ts desc)` order, applying the **memtable drop rule**: for each key,
    keep every entry with `ts > H` and the newest entry with `ts ≤ H`; drop older ones. Tombstones
    are kept (older entries of the key may be in runs). Steps of at most one block (≤ 1 024 entries
-   and ≤ `block_bytes`); between steps the task yields. Ids from `ComponentFiles::allocate`.
-   `sync()` each run, `sync_dir`.
+   and ≤ `block_bytes`); between steps the task yields. **Ids are allocated by the flush itself**
+   (the checkpointer's allocation under the manifest mutex, recorded in `flush_state`, not in any
+   checkpoint's `ComponentFiles::created`; review 13b item 1/spec, finding 3): the flush owns its
+   outputs until an install (durable in step 4, or in memory in step 0) hands them to the `Version`,
+   and only the flush's own error path (step 5) retires them. A checkpoint's `write_checkpoint`
+   that drives a flush therefore never records its run ids, and a failed checkpoint never retires
+   a run that a flush installed (13a's "retire the files this attempt created" stays exact: it
+   covers the system file and full-state files only). `sync()` each run, `sync_dir`.
 4. **Install** (manifest mutex): check that `f.token` is still the oldest frozen memtable of the
    current root (else an engine bug: debug assertion, release: retire the outputs and restart);
    `next = current` with 13a's edit `AddL0Runs { rows, keys, ts: f.freeze_ts, next_sequence:
@@ -414,13 +426,17 @@ Storage task (or a checkpoint, or replay), outside the commit section, holding t
    front of L0: they are newer than every L0 run already listed and older than any L0 run added
    later, because flushes and spill installs run oldest first; `replay_from = max(replay_from,
    ts)`); `install(next)`; then, still under the manifest
-   mutex: build the new `Version` (O(runs), outside `install`); lock `install`; publish `LsmRoot {
+   mutex, publish **through `installed`** (below; the same routine, with `f` to remove): build the
+   new `Version` from the installed entry plus the runs still in `uninstalled` (O(runs), outside
+   `install`), drop the runs the entry names from `uninstalled`; lock `install`; publish `LsmRoot {
    mem: current.mem, frozen: current.frozen − f, version: new }` (O(frozen) `Arc` clones); move
    the swapped-out root into a local retired list; unlock; drop the retired root (and with it
    possibly the last reference to `f`'s memory) after `install` is released (review 13b-9);
-   advance and notify `storage_progress` (stalled committers).
-5. On an error in 3 or 4: retire the outputs; `f` stays frozen; the attempt is counted and retried
-   with backoff (`rebuild_backoff` doubling, clock seam).
+   advance and notify `storage_progress` (stalled committers). `installed` is the **only** place
+   runs leave `uninstalled` (step 4, a checkpoint's install, compaction installs alike).
+5. On an error in 3 or 4 (before the install is durable): the flush retires its own outputs; `f`
+   stays frozen; the attempt is counted and retried with backoff (`rebuild_backoff` doubling,
+   clock seam).
 
 | Crash point | Recovery |
 | --- | --- |
@@ -535,26 +551,68 @@ working on both `Vfs` implementations without depending on unlink semantics.
 ### Durability methods (13a's trait)
 
 - `component()`: the last installed LSM entry (kept by `installed`), `None` for a table created
-  after the current manifest (13a); `needs_write()` is true then (13b-1).
-- `begin_checkpoint(C, next_sequence)` (commit section): if the active memtable is non-empty,
-  freeze it at `C` (`= applied`); `dirty = frozen list non-empty`.
-- `write_checkpoint(ticket, ..)`: under the `flush` mutex, flush every frozen memtable with
-  `freeze_ts ≤ ticket.ts`, oldest first (each with its own install, as the storage task's);
-  returns `RaiseReplayFrom { ts: C, next_sequence }`. Freezes after the capture have `freeze_ts >
-  C` and stay frozen. The checkpoint's single install then raises the entry to `C` (13a step 5).
-  A clean LSM table is carried the same way. A table **without an entry** (created after the
-  current manifest) takes no separate flush installs: its uninstalled runs (step 0) with
-  `freeze_ts ≤ C` and its frozen memtables `≤ C`, flushed without installs, are returned as
-  `Replace(TableComponent::Lsm(LsmEntry { replay_from: C, next_sequence, live_bytes at C, rows,
-  keys }))` (L0 only, newest first), which the checkpoint's install applies to the missing entry
-  (review 13b-1, 13b-2.1, 13b-3.1; the 13a open item's resolution). `C ≥ created_at` holds
-  because the capture's header at `C` lists the table.
+  after the current manifest (13a); `needs_write()` is true exactly then (13b-1).
+- `begin_checkpoint(C, next_sequence)` (commit section, O(1) plus a freeze's O(frozen)): if the
+  active memtable is non-empty, freeze it at `C` (`= applied`); records the live bytes at `C`
+  under the ticket's `token`; **`dirty = needs_write() || !frozen.is_empty() ||
+  !uninstalled.is_empty()`** (review 13b item 1/spec, finding 1). So an entry-less table is
+  always dirty (`needs_write`), also when it is empty (its `Replace` has empty levels), and a table
+  whose only pending state is uninstalled runs is dirty too. The capture reads "uninstalled runs
+  exist" from the published root (its `Version` marks the uninstalled runs; root cell, a leaf), not
+  from `LsmShared::uninstalled`, which changes only under the manifest mutex the commit section
+  never takes. Exact enough: on a table with an entry the list only shrinks (installs name its
+  runs), and the creating checkpoint's `installed` published it before the checkpoint-run mutex
+  let the next capture start; a stale "non-empty" only makes `write_checkpoint` find nothing left
+  to name and return `RaiseReplayFrom`.
+- `write_checkpoint(ticket, ..)` (under the `flush` mutex):
+  - **Table with an entry, frozen memtables `≤ C`:** flush each, oldest first, with its own
+    install (step 4, as the storage task's; its `AddL0Runs` names the uninstalled runs first);
+    returns `RaiseReplayFrom { ts: C, next_sequence }`. Freezes after the capture have `freeze_ts >
+    C` and stay frozen. The checkpoint's single install then raises the entry to `C` (13a step 5).
+  - **Table with an entry, uninstalled runs, nothing frozen `≤ C`:** returns `AddL0Runs { rows,
+    keys: the uninstalled runs with freeze_ts ≤ C (oldest first), ts: C, next_sequence, live_bytes:
+    the value recorded at C }`. Without it the table would be carried forward as clean, its
+    `replay_from` raised past the runs' data while no manifest names them: after the WAL is
+    truncated a crash loses them (the scenario below). Between this `write_checkpoint` and the
+    checkpoint's install a flush of the same table may install and name the same runs, so 13a's
+    `AddL0Runs` apply (item 5) **skips runs the current entry already names** (by `FileId`) and
+    sets `live_bytes` and `next_sequence` only if `ts ≥` the current entry's `replay_from` (a
+    newer flush install already moved them). Uninstalled runs exist on a table with an entry
+    only after a creating `Replace` that could not name them (step 0) or a re-persist's spill
+    list; their `freeze_ts ≤ C` holds for every capture after the in-memory install, because a
+    flushed memtable was frozen before it.
+  - **Clean tickets** (no entry missing, nothing frozen, nothing uninstalled) are not called: they
+    are carried with `RaiseReplayFrom` as in 13a.
+  - **Table without an entry** (created after the current manifest): no durable flush installs.
+    Its frozen memtables `≤ C` are flushed as step 0 flushes (in-memory installs under the
+    manifest mutex, so their runs join `uninstalled` and the `Version` at once); then it returns
+    `Replace(TableComponent::Lsm(LsmEntry { replay_from: C, next_sequence, live_bytes at C, rows,
+    keys }))` naming every uninstalled run with `freeze_ts ≤ C` (L0 only, newest first), which the
+    checkpoint's install applies to the missing entry (review 13b-1, 13b-2.1, 13b-3.1; the 13a
+    open item's resolution). `C ≥ created_at` holds because the capture's header at `C` lists the
+    table. **If the checkpoint fails** (this table's write or a later table's, or the install),
+    nothing is retired: the runs were installed in memory, are read through the `Version`, stay in
+    `uninstalled`, and the next checkpoint's `Replace` names them; a crash before that leaves them
+    orphans whose data the WAL from `created_at` replays (finding 3). A flush interrupted by an
+    error inside `write_checkpoint` retires its own outputs (step 5) and `f` stays frozen.
 - **`installed(entry)`** (manifest mutex held, after the manifest is durable; review 13b-2.4) is
-  the only place an installed edit becomes visible in memory: it builds the new `Version` from the
-  entry plus the runs still uninstalled (in front of L0: they are newer than every named run), and
-  drops the named ones from `uninstalled` (O(runs), outside `install`), then swaps the root under `install` in O(1) and drops the
-  swapped-out root after releasing it. 13a's "O(1)" for `installed` is restated accordingly
-  (O(runs) under the manifest mutex, O(1) under `install`).
+  the only place an installed edit becomes visible in memory and the only place runs leave
+  `uninstalled`: it drops the runs the entry names from `uninstalled`, builds the new `Version` from
+  the entry plus the runs still uninstalled (in front of L0: they are newer than every named run)
+  (O(runs), outside `install`), removes the frozen memtable of a step-4 flush if one is given, then
+  swaps the root under `install` in O(1) and drops the swapped-out root after releasing it. Step 4,
+  the checkpoint's install and compaction installs all publish through it. Because step 0's
+  in-memory installs take the same manifest mutex, no run appended to `uninstalled` between its
+  `Version` build and its swap can be lost from the root (finding 2). 13a's "O(1)" for `installed`
+  is restated accordingly (O(runs) under the manifest mutex, O(1) under `install`).
+- **The lost-run scenario** (finding 1; acceptance of items 5 and 6): an entry-less table T;
+  checkpoint capture at C (T dirty by `needs_write`); between capture and install, T's storage
+  task freezes and flushes R2 in memory (`f2 > C`, so `uninstalled = [R2]`); the install applies
+  `Replace` at C, which cannot name R2; a later checkpoint at `C2 > f2` with T otherwise clean
+  (active memtable empty, nothing frozen) must be dirty and return `AddL0Runs { [R2], ts: C2 }`;
+  the WAL is then truncated below C2, the engine crashes, and recovery must read R2's rows from the
+  manifest. Before this fix T was clean at C2, `RaiseReplayFrom(C2)` dropped the WAL that held R2's
+  data, and R2 was an orphan.
 - **Open** (`new_authority` at recovery): an LSM entry → `RunHandle::open` for every run, a
   `Version` from the levels (invariant checked), empty memtables, `applied = lower = replay_from`,
   `next_sequence` and `live_bytes` from the entry.
@@ -686,7 +744,9 @@ the registry, the catalog and transient I/O buffers, which the 4× run's 64 MiB 
 **Lock order (complete, 13b; ranks of 13a's total order):** checkpoint-run mutex → commit mutex
 (capture) → store lock → authority lock (`LsmShared::writer`) → `LsmShared::install` → root cell
 (leaf); checkpoint-run mutex → table `flush` mutex (one at a time) → manifest mutex → `install` →
-root cell; storage task: `flush` mutex → manifest mutex (as above), and a forced checkpoint is
+root cell; storage task: `flush` mutex → manifest mutex → `install` → root cell for **every**
+flush install (step 4's durable install and step 0's in-memory install alike; review 13b item
+1/spec, finding 2) and for a flush's id allocation, and a forced checkpoint is
 started **without** any `flush`, compaction or LSM lock held (checkpoint-run → `flush`, never the
 reverse); compaction: per-tree compaction mutex → manifest mutex → `install` → root cell (the
 compaction and `flush` mutexes share a rank and are never held together); maintenance-priority commit-section steps (freeze by age or budget,
@@ -935,7 +995,22 @@ None. Decided by agent judgment (P1 delegated by the user, 2026-11-02):
     `LsmShared::uninstalled`, and the table's next install (a flush's `AddL0Runs`, or the next
     checkpoint's) names it before its own runs, oldest first. Without this, a flush raising
     `replay_from` past it would lose its data at recovery. Compactions still wait until the table
-    has an entry **and** no uninstalled runs.
+    has an entry **and** no uninstalled runs. Three rules close the window (agent code review of
+    13b item 1 and this resolution, decided by agent judgment, delegated 2026-11-02; details in
+    "Durability methods"):
+    1. **Uninstalled runs make a ticket dirty** (`dirty = needs_write() || !frozen.is_empty() ||
+       !uninstalled.is_empty()`), and a dirty table with an entry and nothing frozen `≤ C` returns
+       `AddL0Runs { uninstalled ≤ C, ts: C }`; so a later checkpoint never carries such a table
+       forward as clean past runs no manifest names. `AddL0Runs` skips runs the entry already
+       names and moves `live_bytes`/`next_sequence` only at `ts ≥ replay_from` (a flush of the
+       table may install between that checkpoint's write and install).
+    2. **Step 0's in-memory installs take the manifest mutex** and decide "entry → `AddL0Runs`,
+       else in memory" under it, so they never interleave with `installed`; `installed` is the
+       only place runs leave `uninstalled`.
+    3. **Flush outputs are allocated and owned by the flush** (`flush_state`), never recorded in a
+       checkpoint's `ComponentFiles::created`; a failed checkpoint therefore never retires a run a
+       flush installed (durably or in memory), and an entry-less table's runs flushed by a failed
+       checkpoint stay uninstalled for the next one.
   - **Replay spills** of a table created in the replayed tail are named by the re-persist's
     `Replace` at `visible_ts`; spills of tables with entries by `AddL0Runs` (unchanged).
 
@@ -952,8 +1027,8 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer
 | 2b | If item 2a confirms the hypothesis: `SimVfs` file contents in 64 KiB pages (`sim.rs`), anatomy re-run | No whole-file copies in `SimVfs` (unit test on allocation counts); the maxima re-measured | 2, 2a | Pending | |
 | 3 | `nexdb-lsm` `cache.rs` (block cache) and `keylog.rs`; `nexdb-column` delta-log additions (`newest_at`, `values`, `versions_of`, `cursor`, `heap_bytes`; `SetOnce`/`Arena` public) | Cache, delta-log and key-log rows | 13a/1 | Reviewed | e87ac31..04a4f25, 6e9220c |
 | 4 | `nexdb-lsm` `version.rs`, `iter.rs`, `flush.rs`, `compact.rs`: levels, source order checks, point and merge iterators, flush writer with the memtable drop rule, compaction picking (base-level tombstone counting, push-down), trivial move, GC compaction, stepped merge bounded by entries read and written, output splitting | Tree-level and GC-termination proptests | 2, 3 | Implemented | 269b1d1 |
-| 5 | `LsmAuthority` (`nexdb-txn/src/lsm.rs`): root, writer, `install` mutex (O(1) swaps, retired roots dropped outside), freeze (soft `max_frozen`), apply, reads (`get_by_key` on one root with the excluded-reader rule, `retained_values` capture order), retained log with coarsening, live bytes, durability methods (`AddL0Runs` on existing entries only, the creating `Replace(LsmEntry)` for entry-less tables with `ComponentEdit::apply` changed accordingly, `installed` building the `Version` with the uninstalled runs, entry-less tables with in-memory installs), open from an entry, replay with spills (no budget or age freezes), mixed databases, per-tree compaction state; `RowStorage`, `LsmConfig`, `LockClass::Lsm`; `new_authority`; `CreateTable` storage kind with `kind_version` 2 (`nexdb-log` `codec.rs`, `record.rs`) | Authority-equivalence proptest (driving freeze, flush and compaction through the authority's test hooks); `get_by_key`, frozen-count and retained-cap tests; `ComponentEdit::apply` unit tests (`AddL0Runs` on a missing entry and `Replace(Lsm)` over an entry rejected; the creating `Replace` accepted); an entry-less table checkpointed, then reopened: `plan`'s entry checks pass | 1, 4 | Pending | |
-| 6 | Storage and checkpoint tasks (`storage.rs`), started only after the re-persist: steps, shared in-progress flush, checkpoint requests for entry-less tables, memtable run-merge installs, age and budget freezes, write stall (generation condvar) with bounded help and timeout, corrupt-table fast fail, `maintain_storage`; segment-size cap; `Durable::appended_bytes`; `CheckedVfs`; loom models 1–6 | Stall, help, age-rule, corrupt-tree, `CheckedVfs` and loom rows; **LSM-vs-reference engine differential on identical histories** (needs the storage tasks); **crash at every operation of a flush** (incl. a table without an entry, and its creating checkpoint) and of a replay spill with its re-persist (incl. a table created in the replayed tail); a run flushed in memory between a creating checkpoint's capture and its install is named by the next install (deterministic hook; reopen equals the model); exit criteria 6, 7 | 5 | Pending | |
+| 5 | `LsmAuthority` (`nexdb-txn/src/lsm.rs`): root, writer, `install` mutex (O(1) swaps, retired roots dropped outside), freeze (soft `max_frozen`), apply, reads (`get_by_key` on one root with the excluded-reader rule, `retained_values` capture order), retained log with coarsening, live bytes, durability methods (`AddL0Runs` on existing entries only, the creating `Replace(LsmEntry)` for entry-less tables with `ComponentEdit::apply` changed accordingly, `installed` building the `Version` with the uninstalled runs, entry-less tables with in-memory installs), open from an entry, replay with spills (no budget or age freezes), mixed databases, per-tree compaction state; `RowStorage`, `LsmConfig`, `LockClass::Lsm`; `new_authority`; `CreateTable` storage kind with `kind_version` 2 (`nexdb-log` `codec.rs`, `record.rs`) | Authority-equivalence proptest (driving freeze, flush and compaction through the authority's test hooks); `get_by_key`, frozen-count and retained-cap tests; `ComponentEdit::apply` unit tests (`AddL0Runs` on a missing entry and `Replace(Lsm)` over an entry rejected; the creating `Replace` accepted; `AddL0Runs` skips runs the entry already names and keeps `live_bytes`/`next_sequence` at `ts <` the entry's `replay_from`); an entry-less table checkpointed, then reopened: `plan`'s entry checks pass; the dirty rule (`needs_write`, frozen, uninstalled; an empty entry-less table is dirty) and the **lost-run scenario** through the test hooks (entry-less T, capture C, in-memory flush R2 with `f2 > C`, `Replace` at C, checkpoint C2 with T otherwise clean returns `AddL0Runs { [R2], ts: C2 }`, reopen after WAL truncation reads R2's rows) | 1, 4 | Pending | |
+| 6 | Storage and checkpoint tasks (`storage.rs`), started only after the re-persist: steps, shared in-progress flush, checkpoint requests for entry-less tables, memtable run-merge installs, age and budget freezes, write stall (generation condvar) with bounded help and timeout, corrupt-table fast fail, `maintain_storage`; segment-size cap; `Durable::appended_bytes`; `CheckedVfs`; loom models 1–6 | Stall, help, age-rule, corrupt-tree, `CheckedVfs` and loom rows; **LSM-vs-reference engine differential on identical histories** (needs the storage tasks); **crash at every operation of a flush** (incl. a table without an entry, and its creating checkpoint) and of a replay spill with its re-persist (incl. a table created in the replayed tail); a run flushed in memory between a creating checkpoint's capture and its install is named by the next install (deterministic hook; reopen equals the model); the **lost-run scenario** end to end (entry-less T, capture C, in-memory flush R2 with `f2 > C`, `Replace` at C, a later checkpoint C2 with T otherwise clean, WAL truncated below C2, crash at every operation from C2's capture on → recovery reads R2's rows; must fail with C2's ticket clean); a **deterministic hook between `installed`'s `Version` build and its swap** that runs a step-0 in-memory flush of the same table on another thread: the flush waits for the manifest mutex, the final root holds R2 and `uninstalled = [R2]`, reads find its rows, the next install names it (must fail with the in-memory install outside the manifest mutex); **a failed checkpoint retires no installed run**: a table whose frozen memtable `write_checkpoint` flushed with its own install, then a later table's read fails → the run file survives the next cleanup and the table reads it; an entry-less table whose checkpoint flushes ran, then the checkpoint fails → its runs stay uninstalled and readable, the next checkpoint's `Replace` names them, and the directory holds exactly the referenced files after it; exit criteria 6, 7 | 5 | Pending | |
 | 7 | Test campaign: model differential suites with `RowStorage::Lsm`, mixed databases, compaction crash-at-every-op scenarios, crash loop `--storage lsm` with `ShadowValidator::state_at` and install content checks, process-kill with LSM, read-error and work-bound tests, default switched to `RowStorage::Lsm` (tests pinned to the reference listed in the notes), the `NEXDB_LSM_TINY=1` CI job, correctness run | Exit criteria 1, 3, 4, 6, 10 | 6 | Pending | |
 | 8 | Measurements: `larger-than-memory` (heap, metadata ceiling, reopen), `lsm-reads`, latency run `--storage lsm` with the anatomy of item 2a, help-path tail, write and read amplification; `docs/experiments/phase-13-results.md` | Exit criteria 5, 8, 9 | 7, 2a, 2b | Pending | |
 
@@ -1198,6 +1273,9 @@ Clarifications made during implementation (added by implementation commits).
 | 3 | agent code review | (medium) block-cache charge = 2 × encoded length (`cache.rs:25`) underestimated wide, NULL, bool and short-text rows ~4× | Fixed in 6e9220c: `Block::decode` computes the charge from the decoded sizes (`Arc<Block>`, key/offset/ts/value arrays, each row's `Arc<[Value]>` and text/JSON `Arc<str>`s); `tests/block_charge.rs` adds wide all-NULL, bool and short-text rows: decoded/charge 0.98–1.00 for all six shapes |
 | 2 | agent code review | (low-medium) open-time checks did not tie the skipping properties to the data (`run.rs:994-1022`) | Fixed in 6e9220c: `read_block(0)` checks its first key is `min_key` (the last key is `max_key` through the index, checked at open); open checks `blocks ≤ entries ≤ blocks × 1 024` and `filter.bits() ≥ distinct_keys`; debug builds check a full scan's entry count against `props.entries`; all `StorageCorrupted`; test `properties_are_tied_to_the_data` with CRC-valid recrafted runs |
 | 3 | agent code review | (low) the key-log loom model (`keylog.rs:629-657`) explored almost nothing | Fixed in 6e9220c: chunks of 2 slots, a root published mid-chunk, an append into the shared chunk after it, then a new chunk and a seal; the reader loads two roots and checks both against the model; hand-checked: fails (unset slot) when a root covering an entry is published before the append |
+| spec | agent code review (13b item 1 / spec) | (high) a run flushed in memory between a creating checkpoint's capture and its install can be lost: `begin_checkpoint`'s `dirty = frozen list non-empty` makes the table clean at the next checkpoint C2, whose `RaiseReplayFrom(C2)` drops the WAL holding the run's data while no manifest names it; also `needs_write` (entry-less) did not imply `dirty` | Specified (agent judgment): `dirty = needs_write() \|\| !frozen.is_empty() \|\| !uninstalled.is_empty()` (read from the root); with an entry and nothing frozen `≤ C`, `write_checkpoint` returns `AddL0Runs { uninstalled ≤ C, ts: C }` (`Replace` for an entry-less table); `AddL0Runs` skips runs already named and moves `live_bytes`/`next_sequence` only at `ts ≥ replay_from`; the scenario added to items 5 and 6 acceptance |
+| spec | agent code review (13b item 1 / spec) | (high) step 0's in-memory install (no manifest mutex) races `installed`: a `Version` built before the in-memory install appended a run is swapped in after it, so the run leaves the root while staying in `uninstalled`, or a flush decides "in memory" after the creating entry was installed | Specified: step 0's in-memory installs take the manifest mutex (`flush` → manifest → `install`, lock order updated) and decide "entry → `AddL0Runs`, else in memory" under it; step 4 publishes through `installed`, the only place runs leave `uninstalled`; deterministic hook test between `installed`'s `Version` build and swap in item 6 acceptance |
+| spec | agent code review (13b item 1 / spec) | (medium-high) a failed checkpoint retires every id in `ComponentFiles::created`, including runs that `write_checkpoint`'s flushes installed durably or in memory, so cleanup could delete files the manifest will name or a root reads | Specified: flush outputs are allocated and owned by the flush (`flush_state`), never recorded in a checkpoint's `created` (only system and full-state files are); only the flush's own error path retires them; an entry-less table's checkpoint flushes are in-memory installs that survive a failed checkpoint and are named by the next one; failure tests in item 6 acceptance |
 
 ## Retro
 
