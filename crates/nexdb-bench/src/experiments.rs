@@ -1867,6 +1867,12 @@ pub fn latency_with(
         let files0 = vfs.appended_bytes("0") + vfs.appended_bytes("MANIFEST-");
         engine.checkpoint_flushing().expect("flushing checkpoint");
         engine.lsm_drain_level0(ITEMS).expect("level-0 drain");
+        let drained = engine.lsm_status(ITEMS).expect("LSM table");
+        assert_eq!(
+            (drained.row_runs[0], drained.key_runs[0]),
+            (0, 0),
+            "level 0 of both trees drained"
+        );
         settle_storage(&engine);
         engine.checkpoint().expect("checkpoint");
         let debt = vfs.appended_bytes("0") + vfs.appended_bytes("MANIFEST-") - files0;

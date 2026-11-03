@@ -1002,12 +1002,14 @@ impl EngineInner {
     }
 
     /// **Measurement only** (Phase 13b work item 9, exit criterion 11): compacts every
-    /// level-0 run of both trees of `table` into level 1 whatever the score, to completion.
-    /// Returns whether a compaction was installed.
+    /// level-0 run of both trees of `table` into level 1 whatever the score, until level 0 of
+    /// both trees is empty (a compaction in progress is finished first; a stale install is
+    /// planned again). Returns whether a compaction was installed.
     ///
     /// # Errors
     ///
-    /// `Unsupported` for a table that is not an LSM table; the compactions' errors.
+    /// `Unsupported` for a table that is not an LSM table, or with uninstalled runs or no
+    /// entry while level 0 holds runs; the compactions' errors.
     #[doc(hidden)]
     pub fn lsm_drain_level0(&self, table: TableId) -> Result<bool> {
         let lsm = self.lsm_table(table)?;

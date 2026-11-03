@@ -1692,34 +1692,48 @@ impl LsmAuthority {
         }
     }
 
-    /// Compacts every level-0 run of `tree` into level 1 whatever the score, to completion
-    /// (measurement only, `EngineInner::lsm_drain_level0`): waits for the tree's compaction
-    /// mutex, finishes a compaction in progress first. Returns whether one was installed.
+    /// Compacts every level-0 run of `tree` into level 1 whatever the score, until level 0 is
+    /// empty (measurement only, `EngineInner::lsm_drain_level0`): waits for the tree's
+    /// compaction mutex, finishes a compaction in progress first, and plans level 0 again after
+    /// every install, also after a stale one (code review of item 9, M2: one plan could leave
+    /// level 0 non-empty). Returns whether one was installed.
     ///
     /// # Errors
     ///
-    /// As [`Self::compact`].
+    /// As [`Self::compact`]; `Unsupported` if the table has no entry or uninstalled runs (no
+    /// compaction may run then) while level 0 holds runs, or if level 0 is not empty after 64
+    /// rounds.
     pub(crate) fn compact_level0(
         &self,
         tree: Tree,
         manifest: &std::sync::Mutex<Checkpointer>,
     ) -> Result<bool> {
-        {
-            let _rank = crate::locks::ranked(rank::MAINTENANCE);
-            let mut state = std_lock(&self.compaction[tree_index(tree)]);
-            if state.job.is_none() {
-                let root = self.load();
-                if root.uninstalled > 0 || std_lock(&self.durability).component.is_none() {
-                    return Ok(false);
+        let mut installed = false;
+        for _ in 0..64 {
+            {
+                let _rank = crate::locks::ranked(rank::MAINTENANCE);
+                let mut state = std_lock(&self.compaction[tree_index(tree)]);
+                if state.job.is_none() {
+                    let root = self.load();
+                    let h = Timestamp::new(self.lower.load(Ordering::Acquire));
+                    let Some(plan) = Picker::level0(root.version.tree(tree), h) else {
+                        return Ok(installed); // level 0 is empty
+                    };
+                    if root.uninstalled > 0 || std_lock(&self.durability).component.is_none() {
+                        return Err(Error::Unsupported {
+                            message: "level-0 drain of a table with uninstalled runs or no entry"
+                                .to_owned(),
+                        });
+                    }
+                    state.job = Some(Compaction::new(plan, &self.config.compaction()));
                 }
-                let h = Timestamp::new(self.lower.load(Ordering::Acquire));
-                let Some(plan) = Picker::level0(root.version.tree(tree), h) else {
-                    return Ok(false);
-                };
-                state.job = Some(Compaction::new(plan, &self.config.compaction()));
             }
+            // The job set above, or one in progress (a storage task's): run it to its install.
+            installed |= self.compact(tree, manifest)?;
         }
-        self.compact(tree, manifest)
+        Err(Error::Unsupported {
+            message: "level 0 not drained after 64 compactions".to_owned(),
+        })
     }
 
     /// Rule B's traffic flag of `tree` (work item 9): this tree's part of the active or a

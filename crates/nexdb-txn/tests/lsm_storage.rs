@@ -1140,3 +1140,33 @@ fn scan_chunk_and_bloom_counters() {
         Err(Error::Unsupported { .. })
     ));
 }
+
+/// Code review of item 9 (M2): the harness's level-0 drain empties level 0 of both trees, also
+/// when a level-0 compaction installs more than once or a score-picked one could interleave.
+#[test]
+fn the_level_zero_drain_empties_level_zero_of_both_trees() {
+    let e = Engine::create(Arc::new(SimVfs::new(31)), config(1 << 20)).unwrap();
+    let (t, _) = e.create_table(table("t")).unwrap();
+    e.checkpoint().unwrap(); // the table's entry
+    // Three flushes (no executor: no compaction), interleaved keys: three runs per tree.
+    for round in 0..3 {
+        let mut tx = e.begin();
+        for i in 0..20 {
+            tx.insert(t, row(i * 3 + round)).unwrap();
+        }
+        tx.commit().unwrap();
+        e.checkpoint_flushing().unwrap();
+    }
+    let before = e.lsm_status(t).unwrap();
+    assert_eq!(
+        (before.row_runs[0], before.key_runs[0]),
+        (3, 3),
+        "{before:?}"
+    );
+    assert!(e.lsm_drain_level0(t).unwrap());
+    let after = e.lsm_status(t).unwrap();
+    assert_eq!((after.row_runs[0], after.key_runs[0]), (0, 0), "{after:?}");
+    assert!(after.row_runs[1] > 0 && after.key_runs[1] > 0, "{after:?}");
+    assert!(!e.lsm_drain_level0(t).unwrap(), "nothing left to drain");
+    assert_eq!(keys_of(&e, t).len(), 60);
+}
