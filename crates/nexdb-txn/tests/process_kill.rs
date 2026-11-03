@@ -123,6 +123,8 @@ fn child(root: &Path, seed: u64) -> ! {
         Err(Error::NotADatabase) => Engine::create(vfs, config()).unwrap(),
         Err(e) => panic!("open: {e:?}"),
     };
+    // The shadow validator checks every committed record (Phase 10 spec, review finding 1).
+    let mut validator = nexdb_txn::testing::ShadowValidator::attach(&engine).unwrap();
     let t = match engine.begin().table("kv") {
         Ok(t) => t,
         Err(_) => engine.create_table(kv()).unwrap().0,
@@ -151,6 +153,7 @@ fn child(root: &Path, seed: u64) -> ! {
             "dense commits"
         );
         append_ts(&mut acked, ts);
+        validator.drain();
         if ts % CHECKPOINT_EVERY == 0 {
             engine.checkpoint().unwrap();
         }

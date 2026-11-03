@@ -131,6 +131,52 @@ impl Versions {
 
     /// The row of `key` visible at `ts` among the rows that held it, with the number of
     /// `RowId`s walked (the work items).
+    /// The row-level record rules the durable layer no longer checks at runtime (ADR 0017
+    /// amendment 8; debug builds): a delete or update finds a live row, an update keeps the
+    /// key, and an inserted key has no live owner.
+    fn check_record_rules(&self, def: &TableDef, m: &RowMutation) {
+        let live = self
+            .rows
+            .get(&m.row_id)
+            .and_then(|chain| chain.last())
+            .and_then(|v| v.row.as_ref());
+        match (&m.op, live) {
+            (MutationOp::Delete, live) => assert!(
+                live.is_some(),
+                "engine bug: table {} delete of {:?}, which is not live",
+                def.id,
+                m.row_id
+            ),
+            (MutationOp::Put(row), Some(old)) => assert!(
+                def.key_of(row) == def.key_of(old),
+                "engine bug: table {} update of {:?} changes its key",
+                def.id,
+                m.row_id
+            ),
+            (MutationOp::Put(row), None) => {
+                assert!(
+                    !self.rows.contains_key(&m.row_id),
+                    "engine bug: table {} insert of {:?}, which existed",
+                    def.id,
+                    m.row_id
+                );
+                let key = def.key_of(row);
+                let owner = self.keys.get(key).into_iter().flatten().find(|id| {
+                    self.rows
+                        .get(id)
+                        .and_then(|chain| chain.last())
+                        .is_some_and(|v| v.row.is_some())
+                });
+                assert!(
+                    owner.is_none(),
+                    "engine bug: table {} insert of {:?} with key {key:?}, held by {owner:?}",
+                    def.id,
+                    m.row_id
+                );
+            }
+        }
+    }
+
     fn owner(&self, ts: Timestamp, key: &Value) -> (Option<(RowId, &Row)>, usize) {
         let Some(ids) = self.keys.get(key) else {
             return (None, 0);
@@ -170,6 +216,9 @@ pub(crate) struct RefAuthority {
     next_sequence: AtomicU64,
     /// Keys walked per lock hold by `scan_key_range` (`EngineConfig::work_batch`).
     batch: usize,
+    /// Debug-asserts the row-level record rules in `apply` (off only in the shadow validator
+    /// test, which commits a record breaking them on purpose).
+    apply_checks: bool,
     versions: RwLock<Versions>,
 }
 
@@ -189,6 +238,7 @@ impl RefAuthority {
             locks,
             next_sequence: AtomicU64::new(next_sequence),
             batch: WORK_BOUND,
+            apply_checks: true,
             versions: RwLock::new(Versions {
                 lower: created_at,
                 applied_through: created_at,
@@ -205,6 +255,12 @@ impl RefAuthority {
     /// Walks at most `batch` keys per lock hold in `scan_key_range` (tests lower it).
     pub fn with_batch(mut self, batch: usize) -> Self {
         self.batch = batch.max(1);
+        self
+    }
+
+    /// Turns the debug checks of the row-level record rules in `apply` on or off.
+    pub(crate) fn with_apply_checks(mut self, on: bool) -> Self {
+        self.apply_checks = on;
         self
     }
 
@@ -299,6 +355,9 @@ impl Authority for RefAuthority {
         v.applied_through = commit_ts;
         for m in mutations {
             debug_assert_eq!(m.table, self.def.id, "mutation of another table");
+            if cfg!(debug_assertions) && self.apply_checks {
+                v.check_record_rules(&self.def, m);
+            }
             let row = match &m.op {
                 MutationOp::Put(row) => {
                     let key = self.def.key_of(row).clone();

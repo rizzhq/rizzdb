@@ -12,7 +12,8 @@ use nexdb_core::query::{AccessPath, Query};
 use nexdb_core::{Error, Value};
 use nexdb_log::SimVfs;
 use nexdb_query::execute;
-use nexdb_txn::Engine;
+use nexdb_txn::testing::ShadowValidator;
+use nexdb_txn::{Engine, EngineConfig, EngineInner};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
@@ -35,6 +36,8 @@ pub struct CrashStats {
     pub commits: usize,
     /// Checkpoints written before a halt.
     pub checkpoints: usize,
+    /// Commits made between the chunk reads of a checkpoint.
+    pub interleaved_commits: usize,
 }
 
 type Contents = HashMap<i64, (Arc<str>, Option<i64>)>;
@@ -120,6 +123,61 @@ fn check_representations(engine: &Engine, expected: &Contents) {
     }
 }
 
+/// The crash loop's engine: small WAL segments, so rollovers (and segment deletions by
+/// checkpoint cleanup) happen often, and checkpoints read in chunks of 64 rows, so commits
+/// interleave with them (Phase 10 spec, checkpoint/WAL interleaving).
+fn crash_config() -> EngineConfig {
+    let mut config = engine_config(None);
+    config.durable.segment_size = 16 << 10;
+    config.work_batch = 64;
+    config
+}
+
+/// What the checkpoint hook committed while a checkpoint read its chunks.
+#[derive(Default)]
+struct Interleaved {
+    /// Acknowledged commits, in order.
+    acknowledged: Vec<Commit>,
+    /// A commit with an unknown outcome (the engine is poisoned afterwards).
+    in_flight: Option<Commit>,
+}
+
+/// A checkpoint hook that, before some chunk reads, commits a single-row update of a random
+/// existing key below `keys` (Phase 10 spec: commits between a checkpoint's chunks, and WAL
+/// rollovers while its cleanup runs).
+fn interleaving_hook(
+    keys: i64,
+    seed: u64,
+    out: Arc<std::sync::Mutex<Interleaved>>,
+) -> nexdb_txn::CheckpointHook {
+    let rng = std::sync::Mutex::new(ChaCha8Rng::seed_from_u64(seed));
+    Arc::new(move |engine: &EngineInner| {
+        let mut rng = rng.lock().expect("rng");
+        let mut out = out.lock().expect("interleaved");
+        if out.in_flight.is_some() || engine.poisoned() || !rng.random_bool(0.2) {
+            return;
+        }
+        let key = rng.random_range(0..keys);
+        let mut tx = engine.begin();
+        let Some((rid, old)) = tx.get_by_pk(ITEMS, &Value::Int64(key)).expect("read") else {
+            return;
+        };
+        let mut values = old.values().to_vec();
+        values[2] = Value::Int64(rng.random_range(0..1_000_000));
+        let row = nexdb_core::Row::new(values);
+        let changes = vec![change_of(&row)];
+        tx.update(ITEMS, rid, row).expect("update");
+        let ts = engine.visible_ts().next();
+        match tx.commit() {
+            Ok(Some(ts)) => out.acknowledged.push(Commit { ts, changes }),
+            Ok(None) => unreachable!("a write was made"),
+            Err(Error::CommitOutcomeUnknown) => out.in_flight = Some(Commit { ts, changes }),
+            Err(Error::Poisoned | Error::Io { .. }) => {}
+            Err(e) => panic!("interleaved commit: {e:?}"),
+        }
+    })
+}
+
 /// Runs `iterations` crash/recover cycles on a `rows`-row database.
 ///
 /// # Panics
@@ -129,7 +187,8 @@ pub fn crash_loop(rows: i64, iterations: usize, seed: u64) -> CrashStats {
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
     let zipf = Zipf::default();
     let mut vfs = SimVfs::new(seed);
-    let mut engine = Engine::create(Arc::new(vfs.clone()), engine_config(None)).expect("create");
+    let mut engine = Engine::create(Arc::new(vfs.clone()), crash_config()).expect("create");
+    let mut validator = ShadowValidator::attach(&engine).expect("validator");
     let mut contents = Contents::new();
     for c in setup(&engine, rows, seed) {
         apply(&mut contents, &c.changes);
@@ -148,7 +207,28 @@ pub fn crash_loop(rows: i64, iterations: usize, seed: u64) -> CrashStats {
                 engine.gc();
             }
             if rng.random_bool(0.003) {
-                if engine.checkpoint().is_err() {
+                let interleaved = Arc::new(std::sync::Mutex::new(Interleaved::default()));
+                engine.set_checkpoint_hook(Some(interleaving_hook(
+                    next_id,
+                    rng.random(),
+                    interleaved.clone(),
+                )));
+                let result = engine.checkpoint();
+                engine.set_checkpoint_hook(None);
+                let interleaved = std::mem::take(&mut *interleaved.lock().expect("interleaved"));
+                for commit in interleaved.acknowledged {
+                    assert_eq!(commit.ts, acknowledged.next(), "dense commits");
+                    acknowledged = commit.ts;
+                    apply(&mut contents, &commit.changes);
+                    stats.commits += 1;
+                    stats.interleaved_commits += 1;
+                }
+                if let Some(commit) = interleaved.in_flight {
+                    stats.unknown_outcomes += 1;
+                    in_flight = Some(commit);
+                    break 'run;
+                }
+                if result.is_err() {
                     break 'run;
                 }
                 stats.checkpoints += 1;
@@ -206,9 +286,12 @@ pub fn crash_loop(rows: i64, iterations: usize, seed: u64) -> CrashStats {
                 Err(e) => panic!("commit: {e:?}"),
             }
         }
+        validator.drain();
+        drop(validator);
         drop(engine);
         vfs = vfs.crash(rng.random());
-        engine = Engine::open(Arc::new(vfs.clone()), engine_config(None)).expect("recover");
+        engine = Engine::open(Arc::new(vfs.clone()), crash_config()).expect("recover");
+        validator = ShadowValidator::attach(&engine).expect("validator");
         let recovered = engine.visible_ts();
         if recovered == acknowledged {
             stats.at_acknowledged += 1;

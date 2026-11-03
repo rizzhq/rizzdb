@@ -8,6 +8,7 @@ use nexdb_core::{
     Timestamp, Value, ValueRange,
 };
 use nexdb_model::history::{HistoryTarget, OpResult};
+use nexdb_txn::testing::ShadowValidator;
 use nexdb_txn::{Engine, Txn};
 
 /// Drives an engine with Phase 0 histories.
@@ -23,6 +24,8 @@ pub struct EngineTarget<'e> {
     pub index_fallbacks: usize,
     /// Runs `Op::Query` (set by the query crate's tests, which can depend on `nexdb-query`).
     pub query_hook: Option<QueryHook<'e>>,
+    /// Checks every committed record against the full row-level rules (Phase 10 spec).
+    pub validator: ShadowValidator,
 }
 
 /// Runs a logical query in a transaction.
@@ -37,6 +40,7 @@ impl<'e> EngineTarget<'e> {
             index_scans: 0,
             index_fallbacks: 0,
             query_hook: None,
+            validator: ShadowValidator::attach(engine).unwrap(),
         }
     }
 
@@ -109,7 +113,9 @@ impl<'e> HistoryTarget for EngineTarget<'e> {
         txn.scan_range(table, range)
     }
     fn commit(&mut self, txn: Txn<'e>) -> Result<Option<Timestamp>, Error> {
-        txn.commit()
+        let result = txn.commit();
+        self.validator.drain();
+        result
     }
     fn abort(&mut self, txn: Txn<'e>) {
         txn.abort();

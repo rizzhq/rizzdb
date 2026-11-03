@@ -986,6 +986,52 @@ Clarifications made during implementation (added by implementation commits).
 - Until item 6b the engine keeps the P0 behavior through `MirroredDurable`, imported as
   `Durable` in `nexdb-txn` (a one-line change); 6b replaces it with `Durable` + `Checkpointer`.
 
+**Item 6b** (engine checkpoints from a maintenance pin). Each point decided by agent judgment
+(delegated 2026-11-02):
+
+- The engine holds `nexdb_log::Durable` in the commit section and the `Checkpointer` behind
+  `EngineInner::checkpointer` (the checkpoint mutex). `EngineInner::capture_header` is the
+  commit-section hold of the protocol (poison checks, `durable.meta().clone()`, a maintenance
+  pin at `visible_ts`, optionally a subscription); the checkpoint and the shadow validator
+  share it. `EngineSource` resolves the table's authority (store read hold) and calls
+  `scan_chunk(ts, after, work_batch)` per chunk. `Engine::open` moves the recovered rows into
+  the authorities (`Opened::state` is consumed, not cloned).
+- `RefAuthority::apply` debug-asserts the three row-level rules in `Versions::check_record_rules`
+  (a delete or update finds a live row, an update keeps the key, an inserted key has no live
+  owner). The columnar test authority does not repeat them.
+- **Shadow validator seeding.** `ShadowValidator::attach(&engine)` seeds its `DurableState`
+  from the engine itself, not from `Opened::state` (which the engine consumes): under the
+  commit section it captures the header and subscribes (capacity `usize::MAX`), then reads
+  the rows from a maintenance pin through the checkpoint source. After recovery the
+  authorities hold exactly the recovered state, so this is the same seed. New in `nexdb-log`:
+  `DurableState::from_source(header, source)` (the state a checkpoint of `header` + `source`
+  holds; tested against the P0 encoding in the chunked-encoding proptest).
+- The validator is pull-based: harnesses call `drain()` (each history commit, each control
+  loop round of the bench, each crash-loop iteration, each child commit of the process-kill
+  test); dropping it drains once more and cancels the subscription. A violation panics with
+  `Record::describe()` and the rule. Wired into: the model differential suites and the
+  conflict suite (through `EngineTarget`), the stress tests, the crash loop, the process-kill
+  child, `workload::run` (correctness, memory and bench workloads), the latency run and
+  V1–V3. Not into `bulk_load_keeps_conflict_table_bounded` (a bulk-load bound test).
+- Test hooks: `EngineConfig::break_uniqueness` (`#[doc(hidden)]`; skips the insert-time
+  `key_owner` check and the reference authority's apply checks) and
+  `EngineInner::set_checkpoint_hook` (`#[doc(hidden)]`; runs before every chunk read with only
+  the checkpoint mutex held). The hook between `write_from`'s file operations and inside
+  `cleanup` is a test-side `Vfs` wrapper (`tests/checkpoint.rs`, `HookVfs`), so `nexdb-log`
+  needs no hook.
+- **Crash-loop interleaving.** Rather than separate extra iterations, every checkpoint of the
+  crash loop now runs with a hook that commits a single-row update before a chunk read with
+  probability 0.2, with `work_batch = 64` and 16 KiB WAL segments (rollovers, and segment
+  deletions by cleanup, are frequent). The dedicated crash-at-every-operation test is
+  `crash_at_every_operation_of_a_checkpoint_wal_interleaving` (256-byte segments,
+  `work_batch = 2`, a commit before every chunk read and every checkpoint file operation:
+  127 file operations, 27 interleaved commits, a crash at each of the 128 halt points).
+- Figures (2026-11-03): `nexdb-experiment crash --iterations 20` (release): 20/20, 18
+  recoveries at `A`, 2 at `A + 1`, 8 251 commits of which 965 interleaved with 14
+  checkpoints. Memory (`nexdb-memory --rows 1000000`, release): row store 951 B/row before
+  (authorities plus the `DurableState` mirror) → 795 B/row after (−156 B/row, −16 %);
+  projection 48 B/row and index 3 B/row unchanged; V4 ratio 1.065.
+
 ## Review log
 
 One row per finding from `/code-review` or human review. Every row needs a resolution before

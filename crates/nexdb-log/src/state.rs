@@ -114,6 +114,48 @@ impl DurableState {
         }
     }
 
+    /// The state a checkpoint of `header` and `source` holds: the header's catalog and
+    /// counters with every table's rows read from `source` in chunks (Phase 10 spec, "Shadow
+    /// validator": a validator attached to a running engine starts from it).
+    ///
+    /// # Errors
+    ///
+    /// Errors of the source, unchanged.
+    pub fn from_source(
+        header: &DurableMeta,
+        source: &mut dyn crate::CheckpointSource,
+    ) -> nexdb_core::Result<Self> {
+        let mut tables = BTreeMap::new();
+        for (&id, meta) in &header.tables {
+            let mut table = TableState::new(meta.def.clone(), meta.created_at);
+            table.next_sequence = meta.next_sequence;
+            let mut after = None;
+            loop {
+                let chunk = source.next_chunk(id, after)?;
+                for (row_id, ts, row) in chunk.rows {
+                    // `get`: the source is not validated (an invalid row has no key).
+                    if let Some(key) = row.values().get(table.def.primary_key.index()) {
+                        table.pk.insert(key.clone(), row_id);
+                    }
+                    table.rows.insert(row_id, (ts, row));
+                }
+                match chunk.resume_after {
+                    Some(next) => after = Some(next),
+                    None => break,
+                }
+            }
+            tables.insert(id, table);
+        }
+        Ok(Self {
+            visible_ts: header.visible_ts,
+            catalog_version: header.catalog_version,
+            tables,
+            next_txn_id: header.next_txn_id,
+            projections: header.projections.clone(),
+            indexes: header.indexes.clone(),
+        })
+    }
+
     /// Checks a record against this state: the meta rules of [`DurableMeta::validate`] plus
     /// the row-level rules (no delete of a missing row, no primary key change, no duplicate
     /// primary key). The error names the offending mutation (table, `RowId`, key) and the

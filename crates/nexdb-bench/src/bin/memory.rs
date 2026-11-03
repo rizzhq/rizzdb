@@ -146,7 +146,7 @@ fn main() {
     let per_row = |b: i128| b / i128::from(rows);
     println!("V4 rows {rows}");
     println!(
-        "  row store (incl. durable state): {row_store} B ({} B/row)",
+        "  row store (authorities and durable meta state): {row_store} B ({} B/row)",
         per_row(row_store)
     );
     println!(

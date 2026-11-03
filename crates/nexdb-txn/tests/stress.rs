@@ -310,6 +310,7 @@ fn concurrent_transactions_match_the_model() {
             let threads = rng.random_range(4..=8);
             let vfs = SimVfs::new(s);
             let engine = Engine::create(Arc::new(vfs), config()).unwrap();
+            let _validator = nexdb_txn::testing::ShadowValidator::attach(&engine).unwrap();
             engine.create_table(items_table()).unwrap();
             let done = AtomicBool::new(false);
             let start = Barrier::new(threads);
@@ -403,6 +404,7 @@ fn concurrent_transactions_match_the_model() {
 #[test]
 fn readers_never_see_a_partial_transfer() {
     let engine = Engine::create(Arc::new(SimVfs::new(1)), config()).unwrap();
+    let _validator = nexdb_txn::testing::ShadowValidator::attach(&engine).unwrap();
     engine.create_table(items_table()).unwrap();
     let mut txn = engine.begin();
     let row = |key: i64, value: f64| {
@@ -484,6 +486,7 @@ fn projection_scans_under_concurrency() {
             ..config()
         };
         let engine = Engine::create(Arc::new(SimVfs::new(seed)), config).unwrap();
+        let _validator = nexdb_txn::testing::ShadowValidator::attach(&engine).unwrap();
         engine.create_table(items_table()).unwrap();
         let (p, _) = engine
             .create_projection("p", ITEMS, vec![ColumnId::ZERO, ColumnId::new(2)])
@@ -609,6 +612,7 @@ fn index_queries_under_concurrency() {
             ..config()
         };
         let engine = Engine::create(Arc::new(SimVfs::new(seed)), config).unwrap();
+        let _validator = nexdb_txn::testing::ShadowValidator::attach(&engine).unwrap();
         engine.create_table(items_table()).unwrap();
         let (i, _) = engine.create_index("i", ITEMS, ColumnId::new(1)).unwrap();
         // A projection holding the scanned columns: index_scan fetches from it when it covers
