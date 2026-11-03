@@ -1,6 +1,6 @@
 # Phase 13b — The LSM row-primary store
 
-- **Status:** Draft (revision 2, after agent review 1)
+- **Status:** Draft (revision 3, after agent review 2)
 - **Plan section:** [P1 plan](../p1-plan.md), Phase 13 (second half; manifest v2 and recovery v2
   are [Phase 13a](phase-13a-manifest-v2-and-recovery-v2.md)); P1 exit criteria 1, 2 and 8 for
   row-primary tables; observation input to 4
@@ -41,7 +41,7 @@ than memory.
 4. **Crash at every operation.** A `SimVfs` crash at every operation index of a flush, a
    compaction (merge and trivial move), a GC compaction, a checkpoint with frozen memtables, a
    flush of a table created after the current manifest (which forces a checkpoint first), a
-   recovery that spills during replay, and an opt-in converting open: recovery
+   recovery that spills during replay and installs the spills at its re-persist: recovery
    equals the model at the recovered `visible_ts`, every acknowledged commit is present, and a
    second recovery leaves exactly the referenced files (13a's directory check).
 5. **Data at least 4× the memory budget (P1 exit criterion 2, row-primary part).** On `StdVfs`
@@ -61,7 +61,10 @@ than memory.
 8. **Latency run with LSM tables** (`nexdb-experiment latency --storage lsm`, the L1 workload,
    `SimVfs`, 60 s, three runs): p99.9 hold ≤ 1 ms for every class but `Commit`; single-row
    `commit()` p99 ≤ 5 ms; and the `Commit` hold maxima attributed with the run's own evidence
-   (commit-section anatomy, below) and fixed if their cause is engine or `SimVfs` code.
+   (commit-section anatomy, below) and fixed if their cause is engine or `SimVfs` code. **Every
+   latency run records its WAL segment size** (the LSM cap lowers it), and LSM and reference runs
+   are compared only at equal segment sizes (review 13b-2.6); a reopen with segments larger than
+   the cap (written before it applied) is reported with its replay heap peak.
 9. **Measurements recorded** in `docs/experiments/phase-13-results.md`: point reads by key and by
    `RowId`, `RowId` ranges and key ranges, LSM against the reference authority (ADR 0014's
    consequence), with read amplification (blocks read per lookup), Bloom false-positive rate,
@@ -69,8 +72,9 @@ than memory.
 10. **No regression (P1 exit criterion 8):** with `RowStorage::Lsm` as the default, every
     existing test passes in what it asserts (tests that assert reference-specific physical
     counters pin `RowStorage::Reference`, listed in the implementation notes), the 10-minute
-    correctness run shows 0 divergences; a P0 database opens (its tables stay full-state) and, with
-    `LsmConfig::convert_full_state`, is converted to LSM tables. A CI job runs the whole workspace
+    correctness run shows 0 divergences; a P0 or 13a database opens with its existing tables on the
+    reference authority (full-state files) and new tables as LSM tables, and such **mixed
+    databases** pass the differential suites and the crash tests. A CI job runs the whole workspace
     test suite, threaded stress tests included, with tiny LSM settings (`NEXDB_LSM_TINY=1`).
 
 ## Scope
@@ -79,7 +83,7 @@ than memory.
 block cache, key log, levels, read paths, flush and compaction); delta-log read additions in
 `nexdb-column`; `LsmAuthority` in `nexdb-txn` with its root, writer, freeze, flush-as-checkpoint,
 retained and live bytes; fallible authority reads; storage tasks, write stalls, the flushing
-rule; conversion of full-state components at open; `RowStorage` and `LsmConfig`; the checking
+rule; mixed databases (full-state and LSM tables); `RowStorage` and `LsmConfig`; the checking
 `Vfs`; crash, differential, memory and latency runs; the Phase 11 `Commit`-maxima open item.
 
 **Out:**
@@ -94,8 +98,11 @@ rule; conversion of full-state components at open; `RowStorage` and `LsmConfig`;
   read mitigations; measured first, Phase 17).
 - Group commit (off), direct I/O and `mmap` (ADR 0018: buffered I/O only).
 - Multiple partitions (partition 0 only, RFC section 7).
-- Converting an LSM table back to a full-state component (open with `RowStorage::Reference` of a
-  database with LSM tables fails with `Unsupported`).
+- **Conversion between component kinds, in either direction** (decided with the second review,
+  agent judgment): existing full-state tables (13a databases, upgraded P0 tables) stay on the
+  reference authority; only tables created with `RowStorage::Lsm` are LSM tables. Converting
+  existing tables is deferred to a later phase or P2 and listed for the P1 joint review. Opening a
+  database with LSM tables with `RowStorage::Reference` fails with `Unsupported`.
 
 ## References studied
 
@@ -241,9 +248,9 @@ All integers little-endian. A run holds entries of one tree of one table, sorted
 | --- | --- |
 | Header (24 bytes) | 13a envelope (`NXRUN\0\0\x01`, `file_id: u64`) \| `tree: u8` (1 row, 2 key) \| 3 bytes 0 \| `table: u32` |
 | Data blocks | consecutive; target size `block_bytes` (4 KiB) of encoded entries; a block holds at least one entry (a larger entry forms its own block); all versions of a key may span blocks |
-| Index block | `count: u32` (= blocks) then per block: `last_key: u32 len + bytes` \| `last_ts: u64` \| `offset: u64` \| `len: u32` (block length including its trailer) |
+| Index block | `count: u32` (= blocks) \| `count × u32` entry offsets (relative to the block) \| per block: `last_key: u32 len + bytes` \| `last_ts: u64` \| `offset: u64` \| `len: u32` (block length including its trailer). Kept in memory as the raw bytes and binary-searched in place through the offset array (no per-entry allocation), so the pinned metadata is the bytes on disk (review 13b-2.9) |
 | Filter block | `k: u8` \| `bits: u64` (a multiple of 64, ≥ 64) \| `bits / 64` words `u64` |
-| Properties block | `entries: u64` \| `distinct_keys: u64` \| `tombstones: u64` \| `shadowed: u64` (entries with a newer entry of the same key in this run) \| `max_shadow_ts: u64` (largest `ts` of an entry that shadows one) \| `min_ts: u64` \| `max_ts: u64` \| `min_key`, `max_key` (u32 len + bytes) \| `data_bytes: u64` (sum of encoded values) \| `schema_columns: u32` (column slots of the `TableDef` the rows were encoded with, ADR 0020's schema version) \| `origin: u8` (1 flush, 2 compaction, 3 conversion) |
+| Properties block | `entries: u64` \| `distinct_keys: u64` \| `tombstones: u64` \| `shadowed: u64` (entries with a newer entry of the same key in this run) \| `max_shadow_ts: u64` (largest `ts` of an entry that shadows one) \| `min_ts: u64` \| `max_ts: u64` \| `min_key`, `max_key` (u32 len + bytes) \| `data_bytes: u64` (sum of encoded values) \| `schema_columns: u32` (column slots of the `TableDef` the rows were encoded with, ADR 0020's schema version) \| `origin: u8` (1 flush, 2 compaction, 3 replay spill) |
 | Footer (64 bytes, at `len − 64`) | below |
 
 Entry encoding inside a data block (no `value_len` and value for a tombstone):
@@ -329,8 +336,9 @@ impl Authority for LsmAuthority {
 - `get_by_key`: **one root load for both trees** (review 13b-6); the key tree gives `seq`
   visible at `T`; the row tree read in the same root at `T` must find a put (both trees receive
   every commit in the same apply and are published in one root). A miss can happen legitimately
-  only if the reader's pin was excluded and a compaction dropped versions below `T`: if `T ≥`
-  the published `version_horizon`, the miss is corruption (`StorageCorrupted` naming the table and
+  only if the reader's pin was excluded and a compaction dropped versions below `T`. **After** the
+  miss, the authority loads `version_horizon` (Acquire; review 13b-2.7: loaded before the read it
+  could predate the compaction's drop): if `T ≥` it, the miss is corruption (`StorageCorrupted` naming the table and
   key; debug assertion); else the authority returns `Err(SnapshotTooOld { requested: T, horizon })`,
   which the read guard's leave check confirms (the pin is excluded) and reports as usual.
 - `scan_chunk(ts, after, max)`: one root load; a merging iterator over every source positioned
@@ -371,13 +379,16 @@ Storage task (or a checkpoint, or replay), outside the commit section, holding t
 
 0. **Only tables the current manifest names flush** (review 13b-1): a table created after the
    manifest's `checkpoint_ts` has no entry to edit; its first freeze sets `needs_checkpoint`, and
-   the storage task runs `checkpoint()` (which writes the table's entry: an LSM entry with no runs
-   and `replay_from` = its capture, after flushing its frozen memtables ≤ the capture as part of
-   that checkpoint's install) before any flush install of that table.
+   the storage task runs `checkpoint()` **before taking the `flush` mutex and holding no LSM lock**
+   (review 13b-2.3: the checkpoint itself takes the table's `flush` mutex in `write_checkpoint`;
+   lock order edge checkpoint-run → `flush`). That checkpoint writes the table's entry (its frozen
+   memtables `≤` the capture become L0 runs through `AddL0Runs`, below). Only then may flush
+   installs edit the entry.
 1. Take the oldest `Frozen` `f` of the current root (flushes run oldest first). The **in-progress
    flush** is shared state (`LsmShared::flush_state`, behind the `flush` mutex; review 13b-10):
    the stepped writer of `f`, its outputs and `f.token`. Whoever holds the `flush` mutex — the
-   storage task, a checkpoint's `write_checkpoint`, a stalled committer's help — continues it
+   storage task, a checkpoint's `write_checkpoint`, a stalled committer's help (never for a table
+   without an entry) — continues it
    from where it stopped and may drive it to completion; nobody restarts it.
 2. `H = min(version_horizon, f.freeze_ts)` (the engine's published version horizon, Acquire).
 3. Write at most two runs (rows, keys; a tree with no entries in `f` writes none) from
@@ -388,9 +399,11 @@ Storage task (or a checkpoint, or replay), outside the commit section, holding t
    `sync()` each run, `sync_dir`.
 4. **Install** (manifest mutex): check that `f.token` is still the oldest frozen memtable of the
    current root (else an engine bug: debug assertion, release: retire the outputs and restart);
-   `next = current` with this table's LSM entry edited: the new runs
-   at the front of L0, `replay_from = max(replay_from, f.freeze_ts)`, `next_sequence = max(..,
-   f.next_sequence)`, `live_bytes = f.live_bytes`; `install(next)`; then, still under the manifest
+   `next = current` with 13a's edit `AddL0Runs { rows, keys, ts: f.freeze_ts, next_sequence:
+   f.next_sequence, live_bytes: f.live_bytes }` applied to this table's entry (the runs go to the
+   front of L0: they are newer than every L0 run already listed and older than any L0 run added
+   later, because flushes and spill installs run oldest first; `replay_from = max(replay_from,
+   ts)`); `install(next)`; then, still under the manifest
    mutex: build the new `Version` (O(runs), outside `install`); lock `install`; publish `LsmRoot {
    mem: current.mem, frozen: current.frozen − f, version: new }` (O(frozen) `Arc` clones); move
    the swapped-out root into a local retired list; unlock; drop the retired root (and with it
@@ -423,7 +436,9 @@ Per tree, independently. Configuration (`LsmConfig`): `l0_trigger = 4`, `l0_stop
   drop (review 13b-4): shadowed entries (`max_shadow_ts ≤ H`), plus tombstones `≤ H` **only if
   the run is at its base level** for its whole key range (no run in a deeper level overlaps it;
   decided at pick time). A run with `droppable ≥ entries / 4` is rewritten into the same level.
-  A run whose tombstones are not at their base level is instead **pushed down** (a normal
+  A run whose tombstones are not at their base level and whose `max_ts ≤ H` (review 13b-2.9: a
+  push-down cannot drop anything newer than `H`, so pushing younger runs gains nothing) is instead
+  **pushed down** (a normal
   compaction of that run into the next level) when its `tombstones ≥ entries / 4`, until it
   reaches a level where they are droppable or the bottom. Each GC compaction strictly decreases
   the droppable count it was picked for, and a push-down strictly increases the run's level, so
@@ -439,8 +454,11 @@ Per tree, independently. Configuration (`LsmConfig`): `l0_trigger = 4`, `l0_stop
 - **Outputs** are split when the current output reaches `run_target_bytes`, only between two
   keys. Each step reads at most 1 024 input entries **and** writes at most one output block
   (review 13b-16: dropped entries count, so a step over garbage is bounded too); the compaction's state
-  (input cursors, current writer, outputs so far) lives in the storage task between steps; a
-  `cancel` flag (engine drop, a stale base detected early) is checked per step.
+  (input cursors, current writer, outputs so far) is **per tree**, behind a mutex
+  (`LsmShared::compaction[tree]`, like `flush_state`; review 13b-2.5): at most one compaction per
+  tree runs at a time, and whoever holds the mutex continues it; a `cancel` flag (engine drop, a
+  stale base detected early) is checked per step. Lock order: compaction mutex → manifest mutex
+  (install); never together with the `flush` mutex.
 - **Install** (manifest mutex): if every input run is still in the current entry (by `FileId`),
   `next` = the entry with the inputs removed and the outputs inserted in the output level (key
   order); `install(next)`; then build the new `Version` under the manifest mutex (O(runs), at
@@ -516,8 +534,14 @@ working on both `Vfs` implementations without depending on unlink semantics.
   C` and stay frozen. The checkpoint's single install then raises the entry to `C` (13a step 5).
   A clean LSM table is carried the same way. A table **without an entry** (created after the
   current manifest) cannot take separate flush installs: its frozen memtables `≤ C` are written
-  without installs and `write_checkpoint` returns `Replace(LsmEntry { runs: those L0 runs,
-  replay_from: C, .. })`, which the checkpoint's install adds (review 13b-1).
+  without installs and `write_checkpoint` returns `AddL0Runs { runs, ts: C, .. }`, which the
+  checkpoint's install applies to an empty LSM entry it creates for the table (review 13b-1,
+  13b-2.1).
+- **`installed(entry)`** (manifest mutex held, after the manifest is durable; review 13b-2.4) is
+  the only place an installed edit becomes visible in memory: it builds the new `Version` from the
+  entry (O(runs), outside `install`), then swaps the root under `install` in O(1) and drops the
+  swapped-out root after releasing it. 13a's "O(1)" for `installed` is restated accordingly
+  (O(runs) under the manifest mutex, O(1) under `install`).
 - **Open** (`new_authority` at recovery): an LSM entry → `RunHandle::open` for every run, a
   `Version` from the levels (invariant checked), empty memtables, `applied = lower = replay_from`,
   `next_sequence` and `live_bytes` from the entry.
@@ -525,23 +549,17 @@ working on both `Vfs` implementations without depending on unlink semantics.
   `prev` used by apply; apply as in the commit section; a memtable that reaches `memtable_bytes`
   during replay is frozen and **spilled**: written to L0 runs that are **not installed** during
   replay (review 13b-2). The runs join the in-memory `Version` (so validation reads see them) and
-  are installed by recovery's re-persist checkpoint, which raises the entry to `visible_ts`. No
+  are installed by recovery's re-persist checkpoint: `write_checkpoint` returns `AddL0Runs` for
+  the spilled runs (oldest first, then the final memtable's flush) with `ts = visible_ts`, so the
+  re-persist names every spilled run (review 13b-2.1). Their ids come from 13a's pre-replay lease
+  extension, which is sized for them. No
   manifest is written mid-replay, so a `StopBefore` truncation and a crash during replay both leave
   the pre-recovery manifest in force; spilled runs are orphans until the re-persist. Memory stays
   bounded (one memtable plus the frozen being written).
-- **Conversion is opt-in** (review 13b-3, 13b-18): with `RowStorage::Lsm` new tables are LSM
-  tables; existing full-state tables (13a databases, upgraded P0 tables) stay full-state on the
-  reference authority unless `LsmConfig::convert_full_state` is set, because the conversion is
-  irreversible (no LSM → full-state export in 13b). A converting open converts **before replay**:
-  stream the `.tbl` rows (a P0 table: the rows of `RecoveryPlan::legacy`, so the upgrade needs no
-  intermediate `.tbl`; RowId order) into row-tree runs of the bottom level (L6), split at
-  `run_target_bytes`; collect
-  `(encoded key, ts = the row's commit_ts, seq)` into sorted chunks of at most `write_buffer_bytes
-  / 2`, each written as a temporary key run, then k-way merged into bottom-level key runs (the
-  temporary runs retired). The entry becomes an LSM entry with the full-state entry's
-  `replay_from` and `next_sequence` and is **installed (one manifest, preceded by 13a's lease
-  extension) before replay starts**; replay then applies to the LSM authority. A crash before that
-  install leaves the full-state entry (or the format 1 database) in force; the runs are orphans.
+- **Mixed databases:** full-state tables (existing ones) and LSM tables (new ones) coexist in
+  one manifest and one engine; each table's authority follows its component kind, so a database
+  opened with `RowStorage::Lsm` keeps its full-state tables on the reference authority. No
+  conversion in Phase 13 (deferred, see Scope).
 - `RowStorage::Reference` with an LSM entry at open → `Error::Unsupported { message: "table
   <name> is stored as an LSM tree" }`.
 
@@ -604,12 +622,21 @@ so one corrupt table does not stall the others. Reads of other keys of the table
   reads the generation, re-checks the stall rule, and sleeps only while the generation is
   unchanged; every flush, compaction and freeze install increments it and notifies all (no lost
   wake-up; loom model 5; review 13b-12). Without an executor the committer **helps** (review
-  13b-5, 13b-16): it runs `maintain_storage_for(table)` for the table the stall rule picked (the
+  13b-5, 13b-16, 13b-2.8): it runs `maintain_storage_for(table)` for the table the stall rule picked (the
   table it writes for the frozen and L0 rules, the largest memtable's table for the global rule),
   bounded per help call to completing one flush plus the compaction steps needed to bring that
   tree below `l0_stop`, then re-checks; the timeout still applies across help calls. The help path
   is documented on `EngineConfig::executor`, and its tail (commit latency of helping committers)
-  is reported separately in the measurements. The total-bytes rule makes the storage task freeze
+  is reported separately in the measurements. **Cost of a help call:** at most one flush (one
+  memtable, ≤ `memtable_bytes` of writes) plus the compaction steps of at most one L0 compaction
+  (≤ `l0_stop × memtable_bytes` plus the overlapping L1 runs read and written). **A help call
+  never runs a checkpoint inside `commit()`:** if the picked table has no manifest entry yet, the
+  committer does not help but waits for the storage task's forced checkpoint (or, without an
+  executor, returns `WriteStalled` with that reason once the timeout passes; `maintain_storage()`
+  runs the checkpoint). **Waits observe the clock seam:** the condvar wait uses real-time slices
+  of at most 10 ms and re-reads `EngineConfig::clock` after each, and `SimClock::advance` also
+  notifies `storage_progress` through a registered hook, so `SimClock` tests time out
+  deterministically. The total-bytes rule makes the storage task freeze
   the largest active memtable (commit-section step) when the total exceeds `write_buffer_bytes /
   2`. Stall time is counted (`LsmStats::stall_nanos`, histogram).
 
@@ -630,11 +657,13 @@ the registry, the catalog and transient I/O buffers, which the 4× run's 64 MiB 
 
 ### Concurrency
 
-**Lock order (complete, 13b):** checkpoint-run mutex → commit mutex (capture) → store lock →
-authority lock (`LsmShared::writer`) → `LsmShared::install` → root cell (leaf);
-checkpoint-run mutex → table `flush` mutex (one at a time) → manifest mutex → `install` → root
-cell; storage task: `flush` mutex → manifest mutex (as above); compaction install: manifest mutex
-→ `install` → root cell; maintenance-priority commit-section steps (freeze by age or budget,
+**Lock order (complete, 13b; ranks of 13a's total order):** checkpoint-run mutex → commit mutex
+(capture) → store lock → authority lock (`LsmShared::writer`) → `LsmShared::install` → root cell
+(leaf); checkpoint-run mutex → table `flush` mutex (one at a time) → manifest mutex → `install` →
+root cell; storage task: `flush` mutex → manifest mutex (as above), and a forced checkpoint is
+started **without** any `flush`, compaction or LSM lock held (checkpoint-run → `flush`, never the
+reverse); compaction: per-tree compaction mutex → manifest mutex → `install` → root cell (the
+compaction and `flush` mutexes share a rank and are never held together); maintenance-priority commit-section steps (freeze by age or budget,
 memtable run-merge install): commit mutex → writer → `install`. Leaves: root cells, cache shards,
 retire queue. Nothing that holds the manifest mutex or a `flush` mutex takes the commit mutex; the
 commit section takes `install` only for O(frozen) work.
@@ -683,7 +712,7 @@ reports no work). Cache shards and the retire queue are untimed leaves.
   (`current` and `durable`), so appending to a 64 MiB WAL segment reallocates and copies up to
   32 MiB inside the WAL append, and a sync extends `durable` the same way; if the anatomy puts the
   maxima in the append or sync and a run with 1 MiB segments removes them, `SimVfs` stores file
-  contents in fixed 64 KiB pages (no whole-file copies), a `nexdb-log` change made in item 2a. Other
+  contents in fixed 64 KiB pages (no whole-file copies), a `nexdb-log` change made in item 2b. Other
   causes found by the anatomy are fixed if they are engine code, else recorded with their evidence.
 - **Forced follower-registration tail** (projections; Phase 11 measured at most 3 300 entries,
   test bound 20 400): unchanged here. The LSM authority has no generation swaps, followers or
@@ -707,7 +736,6 @@ pub struct LsmConfig {                                 // EngineConfig::lsm
     pub max_memtable_age: Duration,    // 60 s
     pub checkpoint_wal_bytes: u64,     // 64 MiB
     pub stall_timeout: Duration,       // 60 s
-    pub convert_full_state: bool,      // false: existing full-state tables stay on the reference
     #[doc(hidden)] pub memtable_bytes: Option<usize>,   // tests: override the derived value
 }
 ```
@@ -753,8 +781,8 @@ approval commit):
 8. **Retained bytes** from the superseded lengths the transaction knows, in a bucketed prefix log.
 9. **The flushing rule** of ADR 0017 is met by size- and age-based flushes (60 s).
 10. **The reference authority** stays an engine configuration and the oracle; new tables are LSM
-    tables; existing full-state tables are converted only on request (`convert_full_state`), before
-    replay; the reverse is unsupported.
+    tables; existing full-state tables stay on the reference authority (mixed databases).
+    **Conversion of existing tables is deferred** (later phase or P2; P1 joint-review item).
 11. **No I/O but the WAL in the commit section**, asserted by a checking `Vfs` in debug test builds.
 
 ## Test plan
@@ -770,7 +798,7 @@ approval commit):
 | Tree level: random puts and tombstones, freezes, flushes, compactions (merge, trivial move, GC compaction) at random points with random horizons; every point read and cursor at every `T ≥ H` equals a model of versions; the source order invariant holds after every install; dropped entries are exactly those the rule allows | proptest | 2 |
 | Authority equivalence (`LsmAuthority` vs `RefAuthority`, exit criterion 2) | proptest | 2 |
 | Model differential suites (row and query) with `RowStorage::Lsm` and tiny settings, with random `maintain_storage` steps; LSM engine vs reference engine on identical histories | differential | 1 |
-| Crash at every operation of: a flush; a compaction (merge, trivial move, GC); a checkpoint with frozen memtables and one clean table; a recovery that spills during replay; an opt-in converting open; a lease extension under compaction (`SimVfs`, tiny settings); then a second recovery and the directory check | crash | 4 |
+| Crash at every operation of: a flush; a compaction (merge, trivial move, GC); a checkpoint with frozen memtables and one clean table; a recovery that spills during replay and its re-persist; a lease extension under compaction (`SimVfs`, tiny settings); then a second recovery and the directory check | crash | 4 |
 | Crash loop `--storage lsm` (20 iterations; memtable 4 KiB, run target 16 KiB, L0 trigger 2), with the shadow validator, the interleaving hook (commits and GC between checkpoint chunks and between flush and compaction steps) and, after every install, the content check: the installed runs alone (no memtable) read at the entry's `replay_from` equal the validator's state there (the validator keeps per-row version chains in this harness, `ShadowValidator::state_at`) | crash | 3 |
 | Process-kill test with LSM tables (tiny settings so flushes and compactions run constantly), 20 iterations | crash | 3 |
 | Read errors: a block corrupted on disk → `get` returns `StorageCorrupted`, the engine is not poisoned, other tables answer, the tree's compaction stops (`corrupt_trees`); a build reading it backs off | integration | 4 |
@@ -779,14 +807,17 @@ approval commit):
 | `CheckedVfs`: a test-only hook that reads a run in the commit section panics in debug builds; every other test runs with the wrapper | unit + all | 6 |
 | Work bound with LSM tables (flushes, compactions, run merges, a checkpoint, reopen): `max_work ≤ 1 024` for every class but `Commit`; `Lsm` install work ≤ N; freezes O(frozen) | CI | 6 |
 | Loom models 1–4 | loom | 7 |
-| Conversion: a P0 fixture and a 13a full-state database open as LSM tables; state equal; crash at every operation of the converting open | integration + crash | 4, 10 |
 | Larger than memory (`nexdb-experiment larger-than-memory --dir <dir> --budget 64MiB`): rows are a deterministic function of `(key, version)`, so the expected row of every read is recomputed (a 16-byte digest per key in a file outside the database for deletions and versions, streamed, not in memory); heap sampled every second; reopen and full verification | manual + nightly | 5 |
 | Latency run `--storage lsm` (three runs, commit anatomy) | manual + nightly | 8 |
 | LSM vs reference reads (`nexdb-experiment lsm-reads`): point by key and by `RowId`, `RowId` ranges of 100 and 10 000, key ranges of 100, warm and cold cache | manual | 9 |
 | Existing suites with `RowStorage::Lsm` default; correctness run (10 min); CI job with `NEXDB_LSM_TINY=1` (every `LsmConfig::default()` tiny: memtable 4 KiB, run target 16 KiB, L0 trigger 2) over the whole workspace, threaded stress tests included | existing + CI | 10 |
 | Table created after the manifest: freeze it, crash at every operation of the forced checkpoint and its flush; no flush install edits a missing entry | crash | 4 |
 | Replay spill: a long WAL tail spills runs during replay; `StopBefore` on a later bad record leaves the pre-recovery manifest until the re-persist; crash during replay → orphans only | integration + crash | 4 |
-| Conversion opt-in: without `convert_full_state` a 13a or P0 database keeps full-state tables and new tables are LSM; with it, conversion happens before replay (P0 from `legacy`), crash at every operation | integration + crash | 4, 10 |
+| Mixed database: a P0 fixture and a 13a database opened with `RowStorage::Lsm`, new LSM tables beside the full-state ones; the model differential suite and the reference engine on identical histories; crash at every operation of a checkpoint that writes both kinds; reopen | differential + crash | 1, 4, 10 |
+| Spill → re-persist → reopen: a WAL tail longer than several memtables spills during replay; after the re-persist every spilled run is named in the manifest; a second reopen replays nothing and reads equal the model | integration | 4 |
+| Table without an entry: the storage task's forced checkpoint runs without the `flush` mutex (lock-rank assertion); a stalled committer on such a table waits or returns `WriteStalled`, never checkpoints | integration | 4, 5 |
+| Compaction mutex: two storage steps (task and helper) on one tree continue one compaction, never two | integration | 2 |
+| `get_by_key` horizon load order: a deterministic hook runs a compaction between the miss and the horizon load | integration | 2 |
 | GC termination: after random histories with no further writes, repeated GC picking ends (no candidate) and every droppable tombstone at its base level is gone | proptest | 2 |
 | Stall help: without an executor, a committer stalled by L0 runs completes after a bounded help; with a held task, `WriteStalled` after the timeout; help-path latency recorded | integration | 5 |
 | `get_by_key` under an excluded pin: a compaction drops the row version below `T` → `SnapshotTooOld`, never `StorageCorrupted`; with a live pin a crafted miss → `StorageCorrupted` | integration | 2 |
@@ -827,7 +858,8 @@ None. Decided by agent judgment (P1 delegated by the user, 2026-11-02):
 12. **Flushing rule** satisfied by size and age flushes (no pin-driven flush is needed).
 13. **One storage task per table** plus a checkpoint task by WAL volume; GC stays caller-driven.
 14. **`RowStorage::Lsm` default for new tables**, the reference kept as configuration and oracle;
-    converting existing full-state tables is opt-in (irreversible, review 13b-18).
+    **no conversion of existing tables in Phase 13** (second review: scope cut; mixed databases
+    supported and tested). Deferred to a later phase or P2 and listed for the P1 joint review.
 15. **`Vfs::open_read`** for shared read handles, and deferred file deletion through the retire
     queue (no reliance on unlink semantics).
 16. **`CheckedVfs`** to make "no I/O but the WAL in the commit section" a tested invariant.
@@ -844,21 +876,23 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer
 | --- | --- | --- | --- | --- | --- |
 | 1 | Fallible authority reads (`Result` on every read method and caller: `txn.rs`, `authority.rs`, `reference.rs`, `columnar.rs`, `handover.rs`, `index.rs`, `projection.rs`, `lib.rs`, query crate adapters), `Error::StorageCorrupted`, `Error::WriteStalled` in `nexdb-core`; `Txn::prepare`'s error paths | Existing tests pass; a test authority that fails a read surfaces the error through `Txn`, a build and an index prune without poisoning | 13a/6 | Pending | |
 | 2 | `nexdb-lsm` crate: `key.rs`, `hash.rs` (XXH64), `bloom.rs`, `run.rs` (writer, reader, `RunHandle` with pinned meta), `Vfs::open_read` on both `Vfs` implementations with the contract test (`nexdb-log` `vfs.rs`, `sim.rs`, `tests/vfs_contract.rs`) | Key, hash, Bloom and run-format rows of the test plan | 13a/1 | Pending | |
-| 2a | Commit-section anatomy (longest hold per window, per pipeline phase) in the commit guard and the latency run; the `SimVfs` reallocation hypothesis tested with a 1 MiB-segment control run on the reference authority; if confirmed, `SimVfs` file contents in 64 KiB pages (`sim.rs`, after item 2's `open_read`) | The Phase 11 `Commit` maxima attributed with evidence (or the hypothesis rejected with it), recorded in the results draft | 2 | Pending | |
+| 2a | Commit-section anatomy (longest hold per window, per pipeline phase) in the commit guard and the latency run; latency runs record the segment size; the `SimVfs` reallocation hypothesis tested with a 1 MiB-segment control run on the reference authority | The Phase 11 `Commit` maxima attributed with evidence (or the hypothesis rejected with it), recorded in the results draft | 13a/6 | Pending | |
+| 2b | If item 2a confirms the hypothesis: `SimVfs` file contents in 64 KiB pages (`sim.rs`), anatomy re-run | No whole-file copies in `SimVfs` (unit test on allocation counts); the maxima re-measured | 2, 2a | Pending | |
 | 3 | `nexdb-lsm` `cache.rs` (block cache) and `keylog.rs`; `nexdb-column` delta-log additions (`newest_at`, `values`, `versions_of`, `cursor`, `heap_bytes`; `SetOnce`/`Arena` public) | Cache, delta-log and key-log rows | 13a/1 | Pending | |
 | 4 | `nexdb-lsm` `version.rs`, `iter.rs`, `flush.rs`, `compact.rs`: levels, source order checks, point and merge iterators, flush writer with the memtable drop rule, compaction picking (base-level tombstone counting, push-down), trivial move, GC compaction, stepped merge bounded by entries read and written, output splitting | Tree-level and GC-termination proptests | 2, 3 | Pending | |
-| 5 | `LsmAuthority` (`nexdb-txn/src/lsm.rs`): root, writer, `install` mutex (O(1) swaps, retired roots dropped outside), freeze (soft `max_frozen`), apply, reads (`get_by_key` on one root with the excluded-reader rule, `retained_values` capture order), retained log with coarsening, live bytes, durability methods (incl. tables without an entry), open from an entry, replay with spills, opt-in conversion before replay (P0 from `legacy`); `RowStorage`, `LsmConfig`, `LockClass::Lsm`; `new_authority` | Authority-equivalence proptest; **LSM-vs-reference engine differential on identical histories**; conversion, `get_by_key`, frozen-count and retained-cap tests | 1, 4 | Pending | |
-| 6 | Storage and checkpoint tasks (`storage.rs`): steps, shared in-progress flush, forced checkpoint for tables without an entry, memtable run-merge installs, age and budget freezes, write stall (generation condvar) with bounded help and timeout, corrupt-table fast fail, `maintain_storage`; segment-size cap; `Durable::appended_bytes`; `CheckedVfs`; loom models 1–6 | Stall, help, age-rule, corrupt-tree, `CheckedVfs` and loom rows; **crash at every operation of a flush** (incl. a table without an entry) and of a replay spill; exit criteria 6, 7 | 5 | Pending | |
-| 7 | Test campaign: model differential suites with `RowStorage::Lsm`, compaction and conversion crash-at-every-op scenarios, crash loop `--storage lsm` with `ShadowValidator::state_at` and install content checks, process-kill with LSM, read-error and work-bound tests, default switched to `RowStorage::Lsm` (tests pinned to the reference listed in the notes), the `NEXDB_LSM_TINY=1` CI job, correctness run | Exit criteria 1, 3, 4, 6, 10 | 6 | Pending | |
-| 8 | Measurements: `larger-than-memory` (heap, metadata ceiling, reopen), `lsm-reads`, latency run `--storage lsm` with the anatomy of item 2a, help-path tail, write and read amplification; `docs/experiments/phase-13-results.md` | Exit criteria 5, 8, 9 | 7, 2a | Pending | |
+| 5 | `LsmAuthority` (`nexdb-txn/src/lsm.rs`): root, writer, `install` mutex (O(1) swaps, retired roots dropped outside), freeze (soft `max_frozen`), apply, reads (`get_by_key` on one root with the excluded-reader rule, `retained_values` capture order), retained log with coarsening, live bytes, durability methods (`AddL0Runs`, `installed` building the `Version`, tables without an entry), open from an entry, replay with spills, mixed databases, per-tree compaction state; `RowStorage`, `LsmConfig`, `LockClass::Lsm`; `new_authority` | Authority-equivalence proptest (driving freeze, flush and compaction through the authority's test hooks); `get_by_key`, frozen-count and retained-cap tests | 1, 4 | Pending | |
+| 6 | Storage and checkpoint tasks (`storage.rs`): steps, shared in-progress flush, forced checkpoint for tables without an entry, memtable run-merge installs, age and budget freezes, write stall (generation condvar) with bounded help and timeout, corrupt-table fast fail, `maintain_storage`; segment-size cap; `Durable::appended_bytes`; `CheckedVfs`; loom models 1–6 | Stall, help, age-rule, corrupt-tree, `CheckedVfs` and loom rows; **LSM-vs-reference engine differential on identical histories** (needs the storage tasks); **crash at every operation of a flush** (incl. a table without an entry) and of a replay spill with its re-persist; exit criteria 6, 7 | 5 | Pending | |
+| 7 | Test campaign: model differential suites with `RowStorage::Lsm`, mixed databases, compaction crash-at-every-op scenarios, crash loop `--storage lsm` with `ShadowValidator::state_at` and install content checks, process-kill with LSM, read-error and work-bound tests, default switched to `RowStorage::Lsm` (tests pinned to the reference listed in the notes), the `NEXDB_LSM_TINY=1` CI job, correctness run | Exit criteria 1, 3, 4, 6, 10 | 6 | Pending | |
+| 8 | Measurements: `larger-than-memory` (heap, metadata ceiling, reopen), `lsm-reads`, latency run `--storage lsm` with the anatomy of item 2a, help-path tail, write and read amplification; `docs/experiments/phase-13-results.md` | Exit criteria 5, 8, 9 | 7, 2a, 2b | Pending | |
 
 **Parallelism.** Items 2 and 3 touch disjoint files (2: `nexdb-lsm` `key`/`hash`/`bloom`/`run`
 and `nexdb-log` `vfs.rs`/`sim.rs`; 3: `nexdb-lsm` `cache`/`keylog` and `nexdb-column`) and need
-only 13a item 1, so they can run beside 13a items 2–6. Item 2a touches the commit guard
-(`nexdb-txn` `lib.rs`, `locks.rs`), the bench's latency run and `sim.rs` after item 2; it is
-early so that its finding (a `SimVfs` artifact or not) is known before the LSM latency runs. Item
-1 touches only `nexdb-txn`, `nexdb-core` and the query crate's adapters, so it can run beside
-items 2–4 once 13a is done (not beside 2a: both touch `lib.rs`). Items 5–8 are sequential.
+only 13a item 1, so they can run beside 13a items 2–6. Item 2a (anatomy) touches only the commit
+guard (`nexdb-txn` `lib.rs`, `locks.rs`) and the bench's latency run and needs no LSM code; it
+runs first after 13a, so its finding (a `SimVfs` artifact or not) is known before the LSM
+latency runs. Item 2b touches `sim.rs` after item 2. Item 1 touches `nexdb-txn`, `nexdb-core`
+and the query crate's adapters, so it can run beside items 2–4 (not beside 2a: both touch
+`lib.rs`). Items 5–8 are sequential.
 
 ## Implementation notes
 
@@ -888,6 +922,16 @@ Clarifications made during implementation (added by implementation commits).
 | spec | agent review 1 | 13b-18 (medium) automatic conversion at open is irreversible | New tables default to LSM; converting existing full-state and P0 tables is opt-in (`LsmConfig::convert_full_state`); no LSM → full-state export in 13b (agent's call) |
 | spec | agent review 1 | 13b-19 (low-medium) `Txn::prepare`'s new error paths unstated | Stated: stall, corrupt table, help I/O; nothing written, `Io`/`WriteStalled` retryable, no poisoning |
 | spec | agent review 1 | 13b-20 (medium) tests for the findings; acceptance placement; anatomy investigation late | Test rows added; LSM-vs-reference differential in item 5 and flush crash-at-every-op in item 6 acceptance; anatomy and `SimVfs` paging split into early item 2a |
+| spec | agent review 2 | 13b-2.1 (critical) spilled replay runs were not named by the re-persist (lost on reopen) | 13a's `ComponentEdit::AddL0Runs`; re-persist adds every spilled run; spill → re-persist → reopen test |
+| spec | agent review 2 | 13b-2.2 / 13b-2.9 (partial) P0 conversion before replay; no export | Conversion dropped from Phase 13 (scope decision): existing tables stay full-state, mixed databases supported and tested; deferred, joint-review item |
+| spec | agent review 2 | 13b-2.3 (high) flush step 0 could deadlock (forced checkpoint under the `flush` mutex) | Forced checkpoint started without any LSM lock; edge checkpoint-run → `flush`; lock-rank test |
+| spec | agent review 2 | 13b-2.4 (medium-high) a `Replace` result published outside the manifest mutex | Only `installed()` publishes, under the manifest mutex; `Version` built outside `install`, O(1) swap; 13a wording updated |
+| spec | agent review 2 | 13b-2.5 (medium-high) compaction state per storage step, two compactions of one tree possible | Per-tree compaction mutex holding the state; one compaction per tree; test |
+| spec | agent review 2 | 13b-2.6 (medium) the segment cap changes latency runs silently | Every latency run records its segment size; comparisons at equal sizes; oversized-segment reopen reported |
+| spec | agent review 2 | 13b-2.7 (low-medium) `get_by_key` horizon loaded before the miss | Loaded (Acquire) after the miss; deterministic hook test |
+| spec | agent review 2 | 13b-2.8 (low-medium) help cost unstated; help could checkpoint in `commit()`; `SimClock` waits | Cost stated; never a checkpoint in `commit()` (wait or `WriteStalled`); waits in 10 ms slices re-reading the clock plus a `SimClock` notify hook |
+| spec | agent review 2 | 13b-2.9 (low) decoded index exceeds the metadata bound; push-down of young runs | Flat index blocks searched in place via an offset array; push-down requires `max_ts ≤ H` |
+| spec | agent review 2 | 13b-2.10 (medium) engine differential in item 5 lacks storage tasks; item 2a mixes independent work | Engine differential moved to item 6 (item 5 keeps the authority proptest with test hooks); 2a split into 2a (anatomy, early) and 2b (paging, after item 2) |
 
 ## Retro
 
