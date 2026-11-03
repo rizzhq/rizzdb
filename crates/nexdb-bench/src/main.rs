@@ -192,6 +192,7 @@ fn main() {
                 storage: storage(),
                 segment_size: value("--segment-size").map(|v| v.parse().expect("bytes")),
                 checkpoint_every: seconds("--checkpoint-seconds", 10),
+                l0_phase: usize::try_from(arg("--l0-phase", 0)).expect("phase"),
             };
             experiments::latency_with(
                 rows(),
@@ -237,7 +238,7 @@ fn main() {
         Some("recovery") => recovery(),
         _ => {
             eprintln!(
-                "usage: nexdb-experiment correctness|crash|recovery|v1|v2|v3|latency|commit-disk|new-values|lsm-reads|help-tail [--ops N] [--commits N] [--dir D] [--checkpoints 0|1] [--paced-seconds S] [--rate R] [--rows N] [--seconds S] [--iterations K] [--commit-rate R] [--seed X] [--storage lsm|reference] [--lsm standard|tiny] [--lock-stats 0|1] [--maintenance standard|heavy] [--representations 0|1] [--segment-size BYTES] [--checkpoint-seconds S]"
+                "usage: nexdb-experiment correctness|crash|recovery|v1|v2|v3|latency|commit-disk|new-values|lsm-reads|help-tail [--ops N] [--commits N] [--dir D] [--checkpoints 0|1] [--paced-seconds S] [--rate R] [--rows N] [--seconds S] [--iterations K] [--commit-rate R] [--seed X] [--storage lsm|reference] [--lsm standard|tiny] [--lock-stats 0|1] [--maintenance standard|heavy] [--representations 0|1] [--segment-size BYTES] [--checkpoint-seconds S] [--l0-phase K]"
             );
             std::process::exit(2);
         }

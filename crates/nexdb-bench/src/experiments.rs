@@ -759,6 +759,11 @@ pub struct LatencyOptions {
     /// Seconds between the harness's explicit checkpoints (`--checkpoint-seconds`; default 10,
     /// the Phase 10 workload; 0: none, only the engine's own checkpoint task by WAL volume).
     pub checkpoint_every: Duration,
+    /// LSM only (`--l0-phase K`): after the setup's settle, `K` rounds of a mixed batch (200
+    /// inserts, 100 deletes, 700 updates) each followed by a flushing checkpoint and a settle,
+    /// so the window starts at another point of the level-0 cycle (code review of work item 9,
+    /// M3: with `K = 0` every run starts with three level-0 runs per tree).
+    pub l0_phase: usize,
 }
 
 impl Default for LatencyOptions {
@@ -767,6 +772,7 @@ impl Default for LatencyOptions {
             storage: nexdb_txn::RowStorage::Reference,
             segment_size: None,
             checkpoint_every: Duration::from_secs(10),
+            l0_phase: 0,
         }
     }
 }
@@ -1484,9 +1490,44 @@ pub fn latency_with(
     let heavy = mode == LatencyMode::Heavy;
     let (engine, executor, vfs) =
         background_engine_for(rows, seed, lock_stats, representations, opts);
+    let mut first_new_id = rows;
     if opts.storage == nexdb_txn::RowStorage::Lsm {
         // The load's flush and compaction debt is not the workload's (Phase 13b item 8).
         settle_storage(&engine);
+        // Another start point of the level-0 cycle (one flush per tree per round).
+        let mut rng = ChaCha8Rng::seed_from_u64(seed * 13 + 5);
+        let zipf = Zipf::default();
+        for _ in 0..opts.l0_phase {
+            let mut tx = engine.begin();
+            for _ in 0..200 {
+                tx.insert(ITEMS, gen_row(&mut rng, &zipf, first_new_id))
+                    .expect("insert");
+                first_new_id += 1;
+            }
+            for i in 0..800 {
+                let key = rng.random_range(0..rows);
+                if let Some((rid, old)) = tx.get_by_pk(ITEMS, &Value::Int64(key)).expect("read") {
+                    if i < 100 {
+                        tx.delete(ITEMS, rid).expect("delete");
+                    } else {
+                        let mut values = old.values().to_vec();
+                        values[2] = Value::Int64(rng.random_range(0..1_000_000));
+                        tx.update(ITEMS, rid, nexdb_core::Row::new(values))
+                            .expect("update");
+                    }
+                }
+            }
+            tx.commit().expect("phase commit");
+            engine.checkpoint_flushing().expect("flushing checkpoint");
+            settle_storage(&engine);
+        }
+        if opts.l0_phase > 0 {
+            let s = engine.lsm_status(ITEMS).expect("LSM table");
+            println!(
+                "l0 phase {}: level 0 at the window's start: rows {}, keys {}",
+                opts.l0_phase, s.row_runs[0], s.key_runs[0]
+            );
+        }
     }
     if representations {
         // The harness measures attached representations only (Phase 11 spec).
@@ -1547,7 +1588,7 @@ pub fn latency_with(
     // Index lag samples: (during a compaction, without); dirty-set sizes.
     let lags: Mutex<(Vec<u64>, Vec<u64>)> = Mutex::new((Vec::new(), Vec::new()));
     let dirty: Mutex<Vec<u64>> = Mutex::new(Vec::new());
-    let next_id = std::sync::atomic::AtomicI64::new(rows);
+    let next_id = std::sync::atomic::AtomicI64::new(first_new_id);
     let started = Instant::now();
     let record = |name: &'static str, d: Duration| {
         samples

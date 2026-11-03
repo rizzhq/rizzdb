@@ -97,6 +97,8 @@ fn latency_run_records_segment_size_and_anatomy() {
         storage: nexdb_txn::RowStorage::Lsm,
         segment_size: Some(1 << 20),
         checkpoint_every: Duration::from_secs(10),
+        // Two flushing rounds before the window (code review of item 9, M3).
+        l0_phase: 2,
     };
     let r = experiments::latency_with(
         5_000,
