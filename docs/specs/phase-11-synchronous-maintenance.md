@@ -1,6 +1,6 @@
 # Phase 11 — Synchronous maintenance on non-blocking structures
 
-- **Status:** Draft (revision 2, after agent review 1; a focused second review follows)
+- **Status:** Approved (2026-11-03, agent judgment; P1 delegated by the user 2026-11-02; revision 3 after agent reviews 1 and 2)
 - **Plan section:** [P1 plan](../p1-plan.md), Phase 11; P1 exit criteria 3 and 4
 - **ADRs:** 0016 (synchronous maintenance and non-blocking reads; accepted with this spec,
   amendments below), which amends 0003, 0006, 0007, 0008; relies on 0017 and 0019 as amended
@@ -187,7 +187,7 @@ pub(crate) trait SyncWriter: Send {
     fn apply(&mut self, record: &Record, locks: &LockStats, retired: &mut Retired);
     /// Advances coverage (`applied.store`, Release) after every commit.
     fn advance(&self, ts: Timestamp);
-    /// Disconnect: publish an empty root, `epoch += 1`, lifecycle `Disconnected`.
+    /// Disconnect: lifecycle `Disconnected`, then `Root::Empty`, then `epoch += 1`.
     fn disconnect(&self, locks: &LockStats, retired: &mut Retired);
     /// For installs: downcast to the concrete writer of item 6 or 7.
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any;
@@ -235,6 +235,10 @@ pub(crate) struct RepShared<T> {
     pub lifecycle: AtomicU8,          // `Lifecycle`, Release/Acquire
     /// Bumped by every disconnect and rebuild request; builds and installs check it.
     pub epoch: AtomicU64,
+    /// Failed attempts since the last attach (reattach wait, backoff, `Failed`).
+    pub rebuilds: AtomicU32,
+    /// Notified on every lifecycle store (forced-query waits).
+    pub changed: (Mutex<()>, Condvar),
 }
 
 pub(crate) trait HasLower { fn lower(&self) -> Timestamp; }
@@ -244,6 +248,8 @@ impl<T: HasLower> RepShared<T> {
     pub fn covered(&self, locks: &LockStats, ts: Timestamp)
         -> Result<Arc<T>, Option<SnapshotInterval>>;
 }
+/// Every published root; `Empty` (after a disconnect or reset) is never covered.
+pub(crate) enum Root<T> { Empty, Live(T) }
 ```
 
 - **Writer order:** data (log slots, path-copied nodes) → `root.swap` (mutex release) →
@@ -252,13 +258,19 @@ impl<T: HasLower> RepShared<T> {
   sees `applied = a` gets a root containing every commit `≤ a`, and a reader at `read_ts ≤
   visible_ts` of an attached representation sees `applied ≥ read_ts` (criterion 1; loom model
   `loom_fresh_snapshot_is_covered`).
-- **Attach and re-attach order:** root (`swap`) → `lifecycle = Attached` (Release) →
+- **The empty root is uncoverable by construction.** Roots are `enum Root<T> { Empty, Live(T)
+  }`; `covered()` returns `Err(None)` for `Empty` whatever `applied` and `lifecycle` say.
+  Disconnect and reset store `lifecycle = Disconnected` (Release) **before** swapping in
+  `Empty`, then `epoch += 1`; `applied` is left alone.
+- **Attach and re-attach order:** root (`swap` to `Live`) → `lifecycle = Attached` (Release) →
   `applied.store` (Release). A rebuilt representation reuses its `applied` atomic, whose old
-  value `a_old` is at most the new root's attach point; a reader that loads the new `applied`
-  therefore also loads the new root and sees `Attached`, and a reader that loads `a_old`
-  answers from whichever root it loads, both containing every commit `≤ a_old` (loom
-  `loom_reattach_never_mixes_roots`). Disconnect order: empty root → `epoch += 1` →
-  `lifecycle = Disconnected`; `applied` is left alone.
+  value `a_old` is at most the new root's attach point. Cases for a reader (`applied`, root,
+  `lifecycle`): it loads the new `applied` ⇒ it loads the new `Live` root and sees `Attached`;
+  it loads `a_old` and the new `Live` root ⇒ that root contains every commit `≤ a_old`;
+  it loads `a_old` and `Empty` ⇒ `NotCovered`; it loads `a_old` and the **old** `Live` root ⇒
+  that root contains every commit `≤ a_old` (it was published before the disconnect), and the
+  answer is exact. No interleaving pairs `Empty` with a covered answer (loom
+  `loom_reattach_never_mixes_roots`, including the disconnect and re-attach interleavings).
 - A root may contain commits above the `applied` the reader loaded; reads filter by `ts`
   (delta) or are covered by D (index: those rows are dirty in that root), so this is safe.
 - Readers keep a root only for one `Txn` call; no `Txn` caches roots across calls, so an old
@@ -277,17 +289,21 @@ impl<T: HasLower> RepShared<T> {
   published length and publishes a new root at the end; the index writer path-copies into its
   own `IndexRoot` and publishes it at the end. An unwind before the publish leaves nothing
   visible.
-- **Disconnect** (`SyncWriter::disconnect`, in the section): swap in an **empty root** (no
-  segment, no delta, no bitmaps; the old generation is retired, so its memory is freed once the
-  last reader drops it), remove the writer (retired), `epoch += 1`, `lifecycle = Disconnected`
-  (Release), `SyncStats::disconnects += 1`. Its `applied` stays at the last commit it
+- **Disconnect** (`SyncWriter::disconnect`, in the section): `lifecycle = Disconnected`
+  (Release), then swap in `Root::Empty` (the old generation is retired, so its memory is freed
+  once the last reader drops it), remove the writer (retired), `epoch += 1`, `SyncStats::disconnects += 1`. Its `applied` stays at the last commit it
   published, so coverage never includes the failed commit even before the lifecycle store is
   seen.
-- **Queries during a rebuild:** for any lifecycle but `Attached`, a forced query waits (clock
-  seam, `wait_until_covered`) up to `EngineConfig::reattach_wait` (default 100 ms) while the
-  lifecycle is `Disconnected`, `Registered`, `Building` or `CatchingUp`, then returns
-  `NotCovered { coverage: None }`; `Failed` returns at once. The automatic planner falls back
-  to the authority without waiting.
+- **Queries during a rebuild:** a forced query on a representation that is not `Attached`
+  waits only if it is being **rebuilt after a disconnect** (`RepShared::rebuilds > 0` since
+  the last attach, lifecycle `Disconnected`, `Registered`, `Building` or `CatchingUp`): it
+  waits on `RepShared::changed: Condvar` (notified by every lifecycle store) with a deadline of
+  `EngineConfig::reattach_wait` (default 100 ms) on the clock seam, re-checking `covered()`
+  after each wake-up, then returns `NotCovered { coverage: None }`. A representation that was
+  never attached since create or open (`rebuilds == 0`) and `Failed` return `NotCovered` at
+  once, as before Phase 11. `SimClock` tests advance the clock from the test thread and call
+  `RepShared::notify` (test hook) so the waiter re-checks its deadline. The automatic planner
+  falls back to the authority without waiting.
 - **Rebuild with backoff:** the representation's task sees `Disconnected`, sets `Registered`
   and runs the handover. The build and catch-up run under `catch_unwind` as well; a panic there
   counts as a failed attempt. Consecutive failed attempts (disconnect, build panic) wait
@@ -522,19 +538,37 @@ which GC takes with `try_lock` and skips when busy):
    `writer.follower = Some(build.into_follower(&writer.delta)?)` (≤ N entries copied;
    `SyncStats::max_follower_tail`). From this commit on, `ProjectionWriter::apply` appends every
    version to the live delta **and** to the follower (published root unchanged: readers still
-   use `g`). Because registration needs only one moment with ≤ N new entries since the last
-   round, a swap cannot starve behind an unfair commit mutex: the backlog it must copy under
-   the section is bounded by the commits that arrive during one mutex wait, and a retry
-   restarts only step 3's last round.
+   use `g`). The follower append runs under its own `catch_unwind`: a panic there drops only
+   the follower (retired; `SyncStats::followers_dropped`), the live generation and the commit
+   are unaffected, and the swap is retried at a later task step. Registration and the
+   handover attach use **maintenance priority** (below), so they cannot starve behind the
+   unfair commit mutex. Between catch-up rounds the task releases and reacquires the
+   projection's maintenance mutex, so run merges and GC rewrites (`try_lock`) are not blocked
+   by a long catch-up (each round re-checks `epoch` and the source generation).
 5. **Install** (next commit section the task takes, O(1)): if the follower is still registered
    and the epoch unchanged, `writer.delta = writer.follower.take()`, `writer.lower = new
    lower`, publish the root; the old root and old delta are retired. A disconnect drops the
    follower with the writer.
 
+**Maintenance priority** (`EngineInner::maintenance_waiting: AtomicUsize` plus a
+`Mutex<()>`/`Condvar` gate): a task about to take the commit mutex for a follower
+registration or a handover attach increments the counter, takes the mutex, installs (≤ N),
+decrements and notifies. A committer, before taking the commit mutex, checks the counter;
+while it is nonzero it waits on the condvar up to `maintenance_priority_wait` (default 2 ms,
+measured with the clock seam; `SimClock` tests advance the clock from the test thread and
+notify the condvar through a test hook) and then proceeds regardless. So a waiting install
+gets the mutex within one section plus at most the commits already queued, and commits are
+delayed at most 2 ms (counted in `SyncStats::priority_waits`, reported in the latency runs).
+This removes starvation of maintenance installs only; starvation **between writers** on the
+unfair commit mutex (Phase 10 results) is unchanged and stays with the group-commit decision
+on the user's host.
+
 A follower doubles the per-commit append cost of that projection between steps 4 and 5 (one
 task step). `SyncStats` counts swaps, rounds, registrations retried and installs. The
-saturation test runs W = 16 unpaced writers and asserts that a requested compaction and a
-forced rewrite both install within 10 s.
+saturation test runs W = 16 unpaced writers and asserts that a requested compaction, a
+forced rewrite and a handover attach each install within a bound derived from the protocol
+(one catch-up round plus `maintenance_priority_wait` plus one section), not by luck: the test
+also asserts `priority_waits > 0` and that registration took at most 2 attempts.
 
 **Why a swap never uncovers a live snapshot:** every live pin is `≥` the version horizon at
 any later time; the new lower bound is `max(T', old lower)` with `T' = max(H, t0)` (compact)
@@ -616,11 +650,13 @@ pub(crate) struct ValueCodes { values: Vec<Value>, codes: HashMap<Value, u32> }
   (unchanged rule).
 - **Per-row prune at `H`** (RFC 8.4 rule). Runs from GC, or from the index task when `|D| >
   max(4 096, bitmap rows / 8)`. The task loads `EngineInner::version_horizon: AtomicU64` fresh
-  at the start of every pass (never a value cached from an earlier pass): GC stores there the
-  horizon it last pruned the authority at, after that prune, so the task's `H` is the
-  authority's current prune point (the review's `max(H, authority prune point)` clamp holds
-  by construction): keep-sets are never computed below the authority's prune point (where
-  chains were already shortened) nor above a horizon GC published. Both callers hold the index's maintenance mutex (GC by `try_lock`,
+  at the start of every pass (never a value cached from an earlier pass); GC stores there the
+  horizon it last pruned the authority at, after that prune. `Authority::retained_values` also
+  returns the authority's prune point at capture (`RetainedBatch::pruned_at`), and the install
+  uses `H' = max(H, pruned_at)` for the "settled" and `dirty_since ≤ H'` rules. **Guarantee:**
+  keep-sets are never interpreted below the authority's prune point (where chains were already
+  shortened), and `H'` never exceeds a version horizon GC computed, so no live snapshot is
+  below it. Both callers hold the index's maintenance mutex (GC by `try_lock`,
   skipping a busy index). One pass:
   1. batch: `root = rep.root.load()`; up to N `(ts, seq)` from `root.dirty_by_ts` with `ts ≤ H`
      after the cursor `(ts, seq, code)` (no lock);
@@ -632,16 +668,21 @@ pub(crate) struct ValueCodes { values: Vec<Value>, codes: HashMap<Value, u32> }
      in-row cursor, while **codes handled ≤ N and containers copied ≤
      `PRUNE_INSTALL_CONTAINERS` (64, about 512 KiB)** (at least one code always): remove `r`
      from `bitmaps[v]` for every handled code not in its keep-set (all codes if the authority
-     no longer holds `r`; none if its chain was not walked) and drop that code from
-     `dirty_values[r]`. When the bound stops inside a row, the cursor records `(ts, seq,
-     last code)` and the next install resumes there with a fresh keep-set (the row is
-     reselected in step 1). A row leaves `D` (and `dirty_by_ts`, `dirty_since`,
-     `dirty_values`) only after **all** its codes were handled in this pass, it is settled or
-     reclaimed, and `dirty_since[r] ≤ H`. Publish the root.
+     no longer holds `r`; none if its chain was not walked) and remove from `dirty_values[r]`
+     **only those codes whose bits were removed**; codes in the keep-set stay in
+     `dirty_values[r]` (their bits stay and a later pass must reconsider them). When the bound
+     stops inside a row, the cursor records `(ts, seq, last code)` and the next install
+     resumes there with a fresh keep-set (the row is reselected in step 1). **All codes
+     handled** means: the in-row cursor reached the end of `dirty_values[r]` in this pass and
+     `dirty_since[r]` is unchanged since the row's first install in this pass (a commit to the
+     row in between restarts its cursor at the next pass). A row leaves `D` (and
+     `dirty_by_ts`, `dirty_since`, `dirty_values`) only when all its codes were handled, it is
+     settled or reclaimed, and `dirty_since[r] ≤ H`. Publish the root.
   4. GC releases the commit mutex and yields (`std::thread::yield_now`) between installs.
   The O(distinct values) batch intersection of Phase 10 is gone: the install touches only the
-  bits it removes, and a hot row with 50 000 distinct values is pruned across ≥ 49 installs of
-  ≤ 1 024 codes each (work-bound test). `SyncStats` records codes and containers (and bytes)
+  bits it removes, and a hot row with 50 000 distinct values is pruned across about 780
+  installs (each removal from a distinct value's bitmap copies one container, so the
+  64-container bound, not the 1 024-code bound, limits each install; work-bound test). `SyncStats` records codes and containers (and bytes)
   copied per install, maximum and histogram; the latency run reports the commit-mutex wait
   attributable to GC installs (waits that overlap a GC-held section).
 - Indexes keep no generations: a prune publishes a new root like a commit.
@@ -750,6 +791,11 @@ approval commit):
    (P0 rule).
 9. **Compaction cancellation is asynchronous:** GC sets a flag and the horizon advances on its
    next pass (deviation from Phase 10's synchronous cancellation of `Pending`).
+10. **Maintenance priority:** follower registrations and handover attaches signal a waiting
+    install; committers wait at most `maintenance_priority_wait` (2 ms) before taking the
+    commit mutex, so these installs cannot starve (writer-vs-writer fairness is unchanged).
+11. **Empty root:** a disconnect stores `Disconnected`, then publishes `Root::Empty`, which is
+    never covered, so the failed generation's memory is released.
 
 ADR 0019's Phase 10 amendment 3 (exempt work) is closed: every row is removed and the
 `Projection` and `Index` targets apply (noted in its amendments at phase close, item 8).
@@ -767,6 +813,7 @@ ADR 0019's Phase 10 amendment 3 (exempt work) is closed: every row is removed an
 | A root loaded before 100 appends, a seal, a run merge and a swap still answers as before | unit | 2, 3 |
 | Index: superset and exactness outside D after every commit and every prune install, at every pinned snapshot; D equals the P0 rule after complete passes without concurrent commits; `dirty_values` and `latest` agree with the authority (port of `per_row_prune_matches_p0_dirty_set`, `index_differential.rs`) | differential | 4 |
 | A row changed after its keep-set capture is skipped by the install (deterministic; must fail with the `dirty_since ≤ C` check removed) | unit | 4 |
+| Unsettled across two passes: a row with versions `a` (≤ H₁), `b`, `c` (> H₁) is pruned at H₁ (bits `a` removed, `b`, `c` kept, codes `b`, `c` stay in `dirty_values`), then GC at H₂ ≥ ts(`c`) removes `b` and settles the row; superset and exactness after each pass (must fail if kept codes are dropped at H₁) | differential | 4 |
 | Hot row: one row updated through 50 000 distinct indexed values under an old pin, then the pin released and GC run: every install ≤ N codes and ≤ `PRUNE_INSTALL_CONTAINERS` containers, the row stays in D until its last code is handled, superset and exactness hold after every install, D and the bitmaps equal the P0 rule at the end (in `work_bound.rs` and as a unit test with `work_batch = 7`) | CI / unit | 4, 8 |
 | `ValueCodes` capacity: a test-only cap of 4 codes makes the fifth distinct value disconnect the index (failure path), not poison | unit | 5 |
 | Fresh-snapshot coverage: model differential suite (`tests/differential.rs`) and query differential run forced column and index queries at `begin_read_only()` right after each commit, without waiting; 0 `NotCovered` | differential | 1 |
@@ -812,11 +859,13 @@ lists the change that must make it fail, checked once by hand:
 - `loom_disconnect_never_claims_coverage` — the apply of commit `T` fails (modelled panic) and
   disconnects; a reader at `T` gets `NotCovered`, a reader at `T − 1` either an exact answer or
   `NotCovered`. *Fails if `applied` is stored before the apply's result is known.*
-- `loom_reattach_never_mixes_roots` — disconnect (empty root) → `request_rebuild` → re-attach
-  of a rebuilt root with the reused `applied` atomic, against a reader (`applied`, root,
-  `lifecycle`): the reader gets an exact answer from one root or `NotCovered`, never the empty
-  root claimed as covered nor the new `applied` with the old root. *Fails with `applied`
-  stored before `lifecycle` (or before the root) at attach.*
+- `loom_reattach_never_mixes_roots` — disconnect (`Disconnected`, `Empty`) → `request_rebuild`
+  → re-attach of a rebuilt root with the reused `applied` atomic, against readers (`applied`,
+  root, `lifecycle`) placed before, between and after each store of both the disconnect and
+  the re-attach: every reader gets an exact answer from one `Live` root or `NotCovered`, never
+  `Empty` claimed as covered nor the new `applied` with the old root. *Fails with `applied`
+  stored before `lifecycle` (or before the root) at attach, or with `covered()` accepting
+  `Empty`.*
 - The read-guard model `loom_excluded_reader_never_sees_pruned_representations` moves (item 5a)
   to its own module `src/loom_read_guard/mod.rs` with a shared harness; item 6 adds
   `src/loom_read_guard/projection.rs` (root loads against a rewrite install) and item 7
@@ -937,7 +986,10 @@ reviews items one at a time in the table's order):
   `index.rs`, `pmap.rs`, `pbitmap.rs`, `loom_read_guard/index.rs`. The one shared edit is
   `EngineInner::version_horizon` (owned by item 6, two lines in `lib.rs`); item 7's
   size-triggered prune is its last commit and lands after 6. Both add their own config fields
-  to `EngineConfig` (adjacent lines; a trivial rebase).
+  to `EngineConfig` (adjacent lines; a trivial rebase). Both also add cases to
+  `tests/differential.rs` (fresh-snapshot forced queries) and to the panic-injection test:
+  each item adds **separate test functions** (`..._projection`, `..._index`) and the second
+  to land rebases on conflict.
 
 ## Implementation notes
 
@@ -962,6 +1014,14 @@ the work item becomes `Reviewed`.
 | spec | agent review 1 | 10 (low) items 6 and 7 not file-disjoint (dispatch arms, read-guard model) | Revision 2: `SyncWriter` trait objects (5a); read-guard model split into per-representation files; parallelism restated |
 | spec | agent review 1 | 11 (low) compaction lower bound stated as `T'`; exit criterion 1 silent on `read_ts < lower` | Revision 2: new lower `max(T', old lower)`; criterion 1 requires `read_ts ≥ lower` (`read_at` below `T0` may be `NotCovered`) |
 | spec | agent review 1 | 12 (low) `PMap` structural invariants unchecked; `PBitmap` empty-chunk removal untested; `ValueCodes` never frees codes | Revision 2: `check_invariants` after every proptest operation; empty-chunk case in the `PBitmap` proptest; `ValueCodes` capacity documented (u32 per index lifetime) with a capacity test |
+| spec | agent review 2 | 1 (high) a reader can pair `a_old` and `lifecycle = Attached` with the empty root after a disconnect or during a re-attach and claim coverage | Revision 3: `Root::Empty` is rejected by `covered()` by construction; `Disconnected` stored before the swap; case analysis fixed; empty-root interleavings in `loom_reattach_never_mixes_roots` |
+| spec | agent review 2 | 2 (high) the prune install dropped kept codes from `dirty_values`, losing values a later pass must reconsider | Revision 3: only codes whose bits were removed leave `dirty_values`; differential case with a row unsettled across two passes |
+| spec | agent review 2 | 3 follower registration and handover attach can still starve on the unfair commit mutex; catch-up holds the maintenance mutex across rounds | Revision 3: maintenance priority (committers wait ≤ `maintenance_priority_wait` while an install waits); maintenance mutex released between rounds; saturation test asserts a protocol-derived bound; note that writer-vs-writer starvation stays with the group-commit decision |
+| spec | agent review 2 | 4 `reattach_wait` also delayed never-attached representations; wait mechanism unspecified | Revision 3: waits only while rebuilding after a disconnect (`rebuilds > 0`); condvar notified on lifecycle stores, clock-seam deadline, `SimClock` notify hook |
+| spec | agent review 2 | 5 (low) the task's horizon guarantee relied on GC ordering only | Revision 3: `RetainedBatch::pruned_at`; install uses `max(H, pruned_at)`; guarantee restated |
+| spec | agent review 2 | 6 (low) a panic in the follower append disconnected the live generation | Revision 3: follower append under its own `catch_unwind`; drops only the follower (counted) |
+| spec | agent review 2 | 7 (low) items 6 and 7 both edit `tests/differential.rs` and the panic-injection test; hot-row install count wrong | Revision 3: separate test functions, rebase on conflict; about 780 installs at 64 containers |
+| spec | agent review 2 | 8 (low) "all codes handled" undefined | Revision 3: cursor reached the end with `dirty_since` unchanged since the row's first install in the pass |
 
 ## Retro
 

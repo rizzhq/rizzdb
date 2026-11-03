@@ -1,6 +1,6 @@
 # 0016. Synchronous maintenance of cheap representations and non-blocking reads
 
-- **Status:** Proposed
+- **Status:** Accepted (2026-11-03, with the Phase 11 spec, amendments below)
 - **Date:** 2026-11-02
 - **Phase / spec:** P1 (RFC 0001 section 8.4, question 5)
 - **Related:** amends ADR 0003, 0006, 0007, 0008; README invariants 2, 5, 7
@@ -63,3 +63,41 @@ locks would make commits wait for scans and whole-bitmap copies.
   confirm durably; apply and publish), so group commit can batch the middle phase later
   without changing the others.
 - Loom models are required for the generation swap and the root publication.
+
+## Amendments (Phase 11 spec, 2026-11-03)
+
+Accepted with these clarifications ([Phase 11 spec](../specs/phase-11-synchronous-maintenance.md)):
+
+1. **Single writer under the commit mutex:** the writer state of synchronous representations
+   lives in the commit section; background work installs through commit-section steps of at
+   most N items (handover tail, follower catch-up tail, tail seal, run-merge install, prune
+   install).
+2. **Tail sealing by the writer:** the tail is sorted into a run by the writer when it reaches
+   N entries (deterministic bound for readers, no coordination); tiered run merges run in the
+   background and install in O(runs).
+3. **Swaps at the version horizon, through a follower:** compactions pin `max(version
+   horizon, T0)` and rewrites (the delta prune) use the horizon, so no swap uncovers a live
+   snapshot; the new generation becomes a synchronous follower (the handover's attach
+   mechanism) and the swap installs in O(1), so swaps cannot starve under sustained writes;
+   derived projections keep one generation in the root.
+4. **`applied_through` is an atomic beside the root**, stored after the root it covers;
+   unrelated commits advance it without a new root.
+5. **Index old values from a writer-side latest-value table** (4 B per row) and per-dirty-row
+   value lists, so the per-row prune touches only the bits it removes.
+6. **Root cell** = `Mutex<Arc<T>>` held for a clone or swap; retired roots are dropped outside
+   the commit mutex.
+7. **Lifecycle** `Registered → Building → CatchingUp → Attached`, `Disconnected → Registered`,
+   `Failed` after `max_rebuilds` consecutive failed attempts (with backoff); only `Attached`
+   answers queries; attach stores the lifecycle before `applied`; a disconnect publishes an
+   empty root.
+8. **Fresh-snapshot coverage is guaranteed while `Attached`** (narrowing P1 exit criterion
+   3): during a rebuild after a disconnect, forced queries wait up to `reattach_wait` for the
+   re-attach and then return `NotCovered`; snapshots below the lower bound are not covered
+   (P0 rule).
+9. **Compaction cancellation is asynchronous:** GC sets a flag and the horizon advances on its
+   next pass (deviation from Phase 10's synchronous cancellation of `Pending`).
+10. **Maintenance priority:** follower registrations and handover attaches signal a waiting
+    install; committers wait at most `maintenance_priority_wait` (2 ms) before taking the
+    commit mutex, so these installs cannot starve (writer-vs-writer fairness is unchanged).
+11. **Empty root:** a disconnect stores `Disconnected`, then publishes `Root::Empty`, which is
+    never covered, so the failed generation's memory is released.
