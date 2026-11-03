@@ -71,6 +71,9 @@ pub(crate) enum Attach {
     Aborted,
     /// The attach tail panicked: a failed attempt.
     Failed,
+    /// The attach itself panicked (after the tail): the representation was disconnected
+    /// (empty root, `rebuilds += 1`), so no root it may have published claims coverage.
+    Disconnected,
 }
 
 /// Step 5 of the handover, under the commit section (`sync` and `subscriptions` are the
@@ -113,8 +116,18 @@ pub(crate) fn try_attach(
         u64::try_from(records.len()).unwrap_or(u64::MAX),
         StdOrdering::Relaxed,
     );
-    assert_eq!(applied, visible, "the attach tail reaches visible_ts");
-    writer.attach(locks, &mut sync.retired, applied);
+    // A panic here may come after the root was published: disconnect (code review of items
+    // 1–5b, finding 4) instead of unwinding into the commit section, which would poison.
+    let attached = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        assert_eq!(applied, visible, "the attach tail reaches visible_ts");
+        writer.attach(locks, &mut sync.retired, applied);
+    }));
+    if attached.is_err() {
+        writer.disconnect(locks, &mut sync.retired);
+        sync.retired.push(writer);
+        stats.disconnects.fetch_add(1, StdOrdering::Relaxed);
+        return Attach::Disconnected;
+    }
     sync.insert(writer);
     stats.attaches.fetch_add(1, StdOrdering::Relaxed);
     Attach::Attached
@@ -137,8 +150,15 @@ impl EngineInner {
         match ctl.lifecycle() {
             Lifecycle::Attached | Lifecycle::Failed => return Step::Idle,
             Lifecycle::Disconnected => {
-                // The disconnect counted the failure; schedule the next attempt.
-                self.schedule_retry(ctl);
+                // The disconnect counted the failure; schedule the next attempt, unless a
+                // rebuild request moved the lifecycle meanwhile (checked under the commit
+                // section, where requests and disconnects run).
+                let Some(_section) = self.commit_section() else {
+                    return Step::Idle; // poisoned
+                };
+                if ctl.lifecycle() == Lifecycle::Disconnected {
+                    self.schedule_retry(ctl);
+                }
                 return Step::Progress;
             }
             Lifecycle::Registered | Lifecycle::Building | Lifecycle::CatchingUp => {}
@@ -168,8 +188,20 @@ impl EngineInner {
         ctl.set_lifecycle(Lifecycle::Registered);
     }
 
-    /// A failed attempt (build, catch-up or attach-tail panic).
-    fn fail_attempt(&self, ctl: &RepControl) {
+    /// A failed attempt (build, catch-up or attach-tail panic) that began at `epoch`. If a
+    /// rebuild request changed the epoch meanwhile, it is a restart instead: not counted, and
+    /// the request's lifecycle stays (code review of items 1–5b, finding 2). Checked and
+    /// stored under the commit section, where rebuild requests run.
+    fn fail_attempt(&self, ctl: &RepControl, epoch: u64) {
+        let Some(_section) = self.commit_section() else {
+            return; // poisoned
+        };
+        if ctl.epoch() != epoch {
+            self.sync_stats
+                .build_restarts
+                .fetch_add(1, StdOrdering::Relaxed);
+            return;
+        }
         ctl.rebuilds.fetch_add(1, crate::sync::Ordering::AcqRel);
         self.sync_stats
             .build_failures
@@ -178,11 +210,15 @@ impl EngineInner {
     }
 
     /// A restart from step 1 (overflow or epoch change); the lifecycle goes back to
-    /// `Registered` unless a rebuild request already moved it.
+    /// `Registered` unless a rebuild request already moved it (checked under the commit
+    /// section).
     fn restart(&self, ctl: &RepControl, epoch: u64) {
         self.sync_stats
             .build_restarts
             .fetch_add(1, StdOrdering::Relaxed);
+        let Some(_section) = self.commit_section() else {
+            return; // poisoned
+        };
         if ctl.epoch() == epoch {
             ctl.set_lifecycle(Lifecycle::Registered);
         }
@@ -203,7 +239,7 @@ impl EngineInner {
         drop(pin);
         let Ok(mut writer) = built else {
             sub.cancel();
-            self.fail_attempt(ctl);
+            self.fail_attempt(ctl, epoch);
             return;
         };
         if ctl.epoch() != epoch {
@@ -228,7 +264,7 @@ impl EngineInner {
                 }));
                 if caught.is_err() {
                     sub.cancel();
-                    self.fail_attempt(ctl);
+                    self.fail_attempt(ctl, epoch);
                     return;
                 }
                 let behind = self.visible_ts().get().saturating_sub(applied.get());
@@ -243,19 +279,23 @@ impl EngineInner {
                 return; // poisoned
             };
             let visible = self.visible_ts();
-            let section = &mut *section;
-            match try_attach(
-                &mut section.sync,
-                &mut section.subscriptions,
-                writer,
-                applied,
-                &sub,
-                visible,
-                epoch,
-                max,
-                &self.locks,
-                &self.sync_stats,
-            ) {
+            let attach = {
+                let section = &mut *section;
+                try_attach(
+                    &mut section.sync,
+                    &mut section.subscriptions,
+                    writer,
+                    applied,
+                    &sub,
+                    visible,
+                    epoch,
+                    max,
+                    &self.locks,
+                    &self.sync_stats,
+                )
+            };
+            drop(section);
+            match attach {
                 Attach::Attached => return,
                 Attach::Retry(w, a) => {
                     (writer, applied) = (w, a);
@@ -268,7 +308,14 @@ impl EngineInner {
                     return;
                 }
                 Attach::Failed => {
-                    self.fail_attempt(ctl);
+                    self.fail_attempt(ctl, epoch);
+                    return;
+                }
+                Attach::Disconnected => {
+                    // Counted by the disconnect; the next step schedules the retry.
+                    self.sync_stats
+                        .build_failures
+                        .fetch_add(1, StdOrdering::Relaxed);
                     return;
                 }
             }
@@ -320,6 +367,8 @@ pub(crate) mod testing {
         pub during_build: std::sync::Mutex<Option<Hook>>,
         /// Runs before every attach attempt.
         pub before_attach: std::sync::Mutex<Option<Hook>>,
+        /// The next built writer panics in its attach, after publishing its root.
+        pub attach_panics: std::sync::atomic::AtomicBool,
     }
 
     impl LogBuild {
@@ -331,6 +380,7 @@ pub(crate) mod testing {
                 panics: AtomicU32::new(0),
                 during_build: std::sync::Mutex::new(None),
                 before_attach: std::sync::Mutex::new(None),
+                attach_panics: std::sync::atomic::AtomicBool::new(false),
             }
         }
 
@@ -369,6 +419,7 @@ pub(crate) mod testing {
                 .collect();
             let mut writer = LogWriter::new(self.rep, self.table, self.shared.clone(), tb);
             writer.base = std::sync::Arc::new(base);
+            writer.attach_panic = self.attach_panics.swap(false, Ordering::AcqRel);
             Box::new(writer)
         }
 
@@ -721,6 +772,69 @@ mod tests {
         assert_exact(&e, &b);
     }
 
+    /// A rebuild request racing a failing build attempt is not lost: the failure is not
+    /// counted and the lifecycle stays `Registered` (code review of items 1–5b, finding 2).
+    #[test]
+    fn a_rebuild_request_during_a_failing_build_is_kept() {
+        quiet_injected_panics();
+        let e = engine(EngineConfig::default());
+        let _hold = e.begin_read_only(); // keeps every snapshot readable
+        put(&e, 1);
+        let b = std::sync::Arc::new(LogBuild::new(rep(), A));
+        b.panics.store(1, Relaxed);
+        let shared = b.shared.clone();
+        let mut first = true;
+        *b.during_build.lock().unwrap() = Some(Box::new(move |e, _| {
+            if std::mem::take(&mut first) {
+                e.request_sync_rebuild(rep(), &shared).unwrap();
+            }
+        }));
+        assert_eq!(e.handover_step(&*b), Step::Progress);
+        assert_eq!(b.shared.lifecycle(), Lifecycle::Registered);
+        assert_eq!(b.shared.rebuilds(), 0, "not counted as a failure");
+        assert_eq!(b.shared.retry_at(), crate::clock::MonoTime(0), "no backoff");
+        let s = e.sync_stats();
+        assert_eq!(stat(&s.build_failures), 0);
+        assert_eq!(stat(&s.build_restarts), 1);
+        attach(&e, &b, 1);
+        assert_exact(&e, &b);
+    }
+
+    /// A panic in the attach itself (after its root was published) disconnects the
+    /// representation instead of poisoning the engine; it is rebuilt after the backoff
+    /// (code review of items 1–5b, finding 4).
+    #[test]
+    fn a_panic_in_the_attach_disconnects_instead_of_poisoning() {
+        quiet_injected_panics();
+        let clock = SimClock::new();
+        let e = engine(EngineConfig {
+            clock: clock.clone(),
+            ..EngineConfig::default()
+        });
+        let _hold = e.begin_read_only(); // keeps every snapshot readable
+        put(&e, 1);
+        let b = LogBuild::new(rep(), A);
+        b.attach_panics.store(true, Relaxed);
+        assert_eq!(e.handover_step(&b), Step::Progress);
+        assert!(!e.poisoned());
+        assert_eq!(b.shared.lifecycle(), Lifecycle::Disconnected);
+        assert!(matches!(
+            &*b.shared.root.load(&e.locks),
+            crate::root::Root::Empty
+        ));
+        assert!(b.shared.covered(&e.locks, e.visible_ts()).is_err());
+        assert_eq!(b.shared.rebuilds(), 1);
+        let s = e.sync_stats();
+        assert_eq!(stat(&s.build_failures), 1);
+        assert_eq!(stat(&s.disconnects), 1);
+        put(&e, 2); // commits keep working; the failed writer is not attached
+        assert_eq!(e.handover_step(&b), Step::Progress); // schedules the retry
+        assert_eq!(e.handover_step(&b), Step::Idle, "backing off");
+        clock.advance(e.config.rebuild_backoff);
+        attach(&e, &b, 1);
+        assert_exact(&e, &b);
+    }
+
     /// Maintenance priority: while an install waits for the commit mutex, a committer waits
     /// for it, at most `maintenance_priority_wait` on the clock seam.
     #[test]
@@ -885,7 +999,7 @@ mod loom_tests {
                 ) {
                     Attach::Attached => break,
                     Attach::Retry(w, a) => (writer, applied) = (w, a),
-                    Attach::Aborted | Attach::Failed => unreachable!(),
+                    Attach::Aborted | Attach::Failed | Attach::Disconnected => unreachable!(),
                 }
             }
             assert!(
@@ -939,12 +1053,30 @@ mod loom_tests {
         }
     }
 
-    /// Disconnect (`Disconnected`, `Empty`) → rebuild request → re-attach of a rebuilt root
-    /// with the reused `applied` atomic, against readers (`applied`, root, `lifecycle`) before,
-    /// between and after each store: every answer is exact from one `Live` root, or
-    /// `NotCovered`. Checked by hand: fails with `applied` stored before the root at attach
-    /// once the disconnect and the reset leave the old root in place; either protection
-    /// alone (the store order, or the empty root) keeps it passing.
+    /// The root rebuilt at `Tb = 2` after commit 3 was caught up: the rows at 2 as its base,
+    /// lower 2. Asked at 1 it would answer the rows at 2, which differ from the old root.
+    fn rebuilt() -> Arc<Root<Log>> {
+        let mut w = LogWriter::new(rep(), T, shared(), Timestamp::new(2));
+        w.base = std::sync::Arc::new([(1, 1), (2, 2)].into_iter().collect());
+        let mut applied = Timestamp::new(2);
+        catch_up(&mut w, &mut applied, &[std::sync::Arc::new(record(3))]);
+        Arc::new(Root::Live(Log {
+            base: w.base.clone(),
+            entries: std::sync::Arc::new(w.entries.clone()),
+            lower: Timestamp::new(2),
+        }))
+    }
+
+    /// Disconnect (`Disconnected`, `Empty`) → rebuild request → commit 3 (without the
+    /// representation) → re-attach of a root rebuilt at `Tb = 2` (lower 2, catching up commit
+    /// 3) with the reused `applied` atomic, against readers (`applied`, root, `lifecycle`) at
+    /// 1, 2 and 3 before, between and after each store: every answer is exact from one `Live`
+    /// root, or `NotCovered` (code review of items 1–5b, finding 5: the rebuilt root answers
+    /// ts 1 wrongly if asked). Checked by hand: fails when `covered()` ignores the root's lower
+    /// bound, or with `applied` stored before the root at attach once the disconnect and the
+    /// reset leave the old root in place; with the empty root, the attach's store order alone
+    /// cannot be observed (a reader pairing the new `applied` with an earlier root sees
+    /// `Empty`).
     #[test]
     fn loom_reattach_never_mixes_roots() {
         let mut builder = loom::model::Builder::new();
@@ -960,15 +1092,20 @@ mod loom_tests {
                 // Commit 2's apply fails: disconnect; `applied` stays 1.
                 drop(s.disconnect(&locks));
                 drop(s.reset(&locks)); // rebuild request
-                // Rebuilt at 2 and re-attached.
-                drop(s.attach(&locks, live(2), Timestamp::new(2)));
+                // Rebuilt at 2; commit 3 caught up; re-attached at 3.
+                drop(s.attach(&locks, rebuilt(), Timestamp::new(3)));
             });
+            read(&shared, 1);
+            read(&shared, 3);
             read(&shared, 2);
             read(&shared, 1);
-            read(&shared, 2);
             rebuilder.join().unwrap();
-            let root = shared.covered(&locks, Timestamp::new(2)).unwrap();
-            assert_eq!(root.rows(Timestamp::new(2)).len(), 2);
+            let root = shared.covered(&locks, Timestamp::new(3)).unwrap();
+            assert_eq!(root.rows(Timestamp::new(3)).len(), 3);
+            assert!(
+                shared.covered(&locks, Timestamp::new(1)).is_err(),
+                "below Tb"
+            );
         });
     }
 }

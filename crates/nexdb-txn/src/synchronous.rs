@@ -323,6 +323,8 @@ pub(crate) mod testing {
         pub panic_at: Option<Timestamp>,
         /// Retired with every old root; runs when the retired list is dropped.
         pub probe: Option<ProbeCheck>,
+        /// Panics in `attach`, after publishing the root (handover tests).
+        pub attach_panic: bool,
     }
 
     /// Runs its check when dropped.
@@ -345,6 +347,7 @@ pub(crate) mod testing {
                 lower,
                 panic_at: None,
                 probe: None,
+                attach_panic: false,
             }
         }
 
@@ -410,6 +413,7 @@ pub(crate) mod testing {
 
         fn attach(&mut self, locks: &LockStats, retired: &mut Retired, applied: Timestamp) {
             retired.push(self.shared.attach(locks, self.root(), applied));
+            assert!(!self.attach_panic, "{}", super::INJECTED_PANIC);
         }
 
         fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
@@ -541,8 +545,18 @@ mod tests {
             );
         }
         let (_, ddl) = e.create_table(table("c")).unwrap();
-        assert_eq!(s.applied(), ddl, "DDL advances coverage");
-        assert_eq!(entries(&e, &s, ddl), expected);
+        assert_eq!(s.applied(), ddl, "create_table advances coverage");
+        let (_, ddl) = e.create_projection("p", B, vec![ColumnId::ZERO]).unwrap();
+        assert_eq!(s.applied(), ddl, "create_projection advances coverage");
+        let (_, ddl) = e.create_index("i", B, ColumnId::ZERO).unwrap();
+        assert_eq!(s.applied(), ddl, "create_index advances coverage");
+        let snapshot = e.begin_read_only().snapshot().read_ts;
+        assert_eq!(snapshot, ddl);
+        assert_eq!(
+            entries(&e, &s, ddl),
+            expected,
+            "fresh snapshot after DDL covered"
+        );
         assert_eq!(s.lifecycle(), Lifecycle::Attached);
         // An older snapshot sees exactly the commits at or below it.
         assert_eq!(entries(&e, &s, expected[1].0), expected[..2].to_vec());

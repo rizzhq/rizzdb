@@ -710,11 +710,12 @@ impl EngineInner {
 
     /// Subscribes to the commit stream at the current snapshot: returns `Tb = visible_ts`, a pin
     /// at `Tb`, and a subscription whose first record is `Tb + 1`. Taken under the commit lock,
-    /// so no record is published between choosing `Tb` and registering (ADR 0003).
+    /// so no record is published between choosing `Tb` and registering (ADR 0003); with
+    /// maintenance priority, so a handover cannot starve before its build starts.
     pub fn subscribe_at_current(
         &self,
     ) -> Result<(Timestamp, SnapshotPin, std::sync::Arc<Subscription>)> {
-        let Some(mut section) = self.commit_section() else {
+        let Some(mut section) = self.maintenance_section() else {
             return Err(Error::Poisoned);
         };
         let pin = SnapshotRegistry::pin_current(
@@ -1146,7 +1147,6 @@ impl EngineInner {
             },
             || {
                 section.sync.advance(commit_ts);
-                section.sync.advance(commit_ts);
                 section.publish(&published);
             },
         );
@@ -1240,6 +1240,7 @@ impl EngineInner {
             || {
                 // Inserted before publication, so a snapshot that sees the projection finds it.
                 write(&self.projections).insert(id, Arc::new(RwLock::new(state)));
+                section.sync.advance(commit_ts);
                 section.publish(&published);
             },
         );
