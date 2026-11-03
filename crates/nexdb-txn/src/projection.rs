@@ -47,8 +47,9 @@ pub struct ProjectionStats {
     pub rewrites: AtomicUsize,
     /// Compaction builds cancelled by GC (asynchronous cancellation, Phase 11).
     pub cancelled_builds: AtomicUsize,
-    /// Compaction builds stopped by an authority read error (Phase 13b; the compaction is
-    /// requested again).
+    /// Compaction builds stopped by an authority read error (Phase 13b). The compaction is
+    /// retried after a backoff (`rebuild_backoff × 2^(k−1)` after the `k`-th consecutive
+    /// failure, clock seam); until then the projection's task step reports no progress.
     pub failed_builds: AtomicUsize,
     /// Column-path scans answered.
     pub column_scans: AtomicUsize,
@@ -131,6 +132,11 @@ pub(crate) struct ProjectionShared {
     /// The pin timestamp of the last cancelled compaction: a forced compaction is not
     /// retried until the version horizon passed it.
     cancelled_at: StdAtomicU64,
+    /// Consecutive compaction builds that failed with a read error (reset by a successful
+    /// build), and the clock time before which no compaction is attempted (Phase 13b: a
+    /// permanent read error must not make the task busy-loop).
+    compaction_failures: StdAtomicU64,
+    compaction_retry_at: StdAtomicU64,
     /// The next generation number: unique for the projection's lifetime (never restarted by
     /// rebuilds), so a generation build never mistakes another log for its source.
     next_generation: StdAtomicU64,
@@ -154,6 +160,8 @@ impl ProjectionShared {
             cancel_build: AtomicBool::new(false),
             compaction_pin: std::sync::Mutex::new(None),
             cancelled_at: StdAtomicU64::new(0),
+            compaction_failures: StdAtomicU64::new(0),
+            compaction_retry_at: StdAtomicU64::new(0),
             next_generation: StdAtomicU64::new(0),
             #[cfg(test)]
             hooks: Hooks::default(),
@@ -446,12 +454,36 @@ impl EngineInner {
             return self.handover_step(&build) == crate::executor::Step::Progress;
         }
         let mut progress = self.merge_projection_runs(shared);
+        if self.compaction_backing_off(shared) {
+            // After a failed build (a read error): a request stays pending until the backoff
+            // ends, and the step reports only its merges, so a permanent error never makes
+            // the task loop on `Progress`.
+            return progress;
+        }
         let requested = shared.compact_requested.swap(false, StdOrdering::AcqRel);
         if requested || self.compaction_due(shared) {
             self.swap_projection(shared, SwapRequest::Compact { requested });
-            progress = true;
+            // A build that just failed made no progress (its backoff started).
+            progress |= !self.compaction_backing_off(shared);
         }
         progress
+    }
+
+    /// Whether a compaction waits for the backoff of its last failed build.
+    fn compaction_backing_off(&self, shared: &ProjectionShared) -> bool {
+        self.clock().now().0 < shared.compaction_retry_at.load(Relaxed)
+    }
+
+    /// A compaction build failed with a read error: the `k`-th consecutive failure delays the
+    /// next attempt by `rebuild_backoff × 2^(k−1)` (as rebuilds, without a terminal state:
+    /// compaction is optional work and the projection keeps answering from its delta).
+    fn compaction_failed(&self, shared: &ProjectionShared) {
+        self.projection_stats.failed_builds.fetch_add(1, Relaxed);
+        let k = shared.compaction_failures.fetch_add(1, Relaxed) + 1;
+        let shift = u32::try_from(k - 1).unwrap_or(u32::MAX).min(20);
+        let backoff = self.config.rebuild_backoff.saturating_mul(1u32 << shift);
+        let at = self.clock().now().saturating_add(backoff);
+        shared.compaction_retry_at.store(at.0, Relaxed);
     }
 
     /// The forced-compaction rule (Phase 11 spec): the delta holds more than
@@ -562,10 +594,11 @@ impl EngineInner {
                     Ok(segment) => segment,
                     // A read error (Phase 13b): optional work, abandoned and requested again.
                     Err(_) => {
-                        self.projection_stats.failed_builds.fetch_add(1, Relaxed);
+                        self.compaction_failed(shared);
                         return abandon(requested);
                     }
                 };
+                shared.compaction_failures.store(0, Relaxed);
                 let Some(segment) = segment else {
                     // Cancelled by GC: optional work, requested again later.
                     shared.cancelled_at.fetch_max(t.get(), Relaxed);
