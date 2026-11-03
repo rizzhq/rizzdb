@@ -31,6 +31,13 @@ fn nanos(d: Duration) -> u64 {
 pub trait Clock: Send + Sync + std::fmt::Debug {
     /// Monotonic: a later call never returns less (invariant 6 relies on it for pin ages).
     fn now(&self) -> MonoTime;
+
+    /// Registers `wake`, called after every move of a test clock (Phase 13b: waits in real-time
+    /// slices re-read the clock, and [`SimClock`] wakes them at once so they time out
+    /// deterministically). The system clock never calls it; dropped hooks are forgotten.
+    fn on_advance(&self, wake: std::sync::Weak<dyn Fn() + Send + Sync>) {
+        let _ = wake;
+    }
 }
 
 /// `Instant` elapsed since construction: the only engine use of `Instant::now` that decides
@@ -64,10 +71,19 @@ impl Clock for SystemClock {
 }
 
 /// A deterministic clock for tests: starts at 0 and moves only through [`SimClock::advance`]
-/// and [`SimClock::set`].
-#[derive(Debug, Default)]
+/// and [`SimClock::set`], each of which then calls the registered wake hooks.
+#[derive(Default)]
 pub struct SimClock {
     now: AtomicU64,
+    wakes: std::sync::Mutex<Vec<std::sync::Weak<dyn Fn() + Send + Sync>>>,
+}
+
+impl std::fmt::Debug for SimClock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SimClock")
+            .field("now", &self.now)
+            .finish_non_exhaustive()
+    }
 }
 
 impl SimClock {
@@ -79,6 +95,22 @@ impl SimClock {
     /// Moves the clock forward by `d`.
     pub fn advance(&self, d: Duration) {
         self.now.fetch_add(nanos(d), Ordering::AcqRel);
+        self.wake();
+    }
+
+    /// Calls every live wake hook (outside the hook list's lock).
+    fn wake(&self) {
+        let live: Vec<_> = {
+            let mut wakes = self
+                .wakes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            wakes.retain(|w| w.strong_count() > 0);
+            wakes.iter().filter_map(std::sync::Weak::upgrade).collect()
+        };
+        for wake in live {
+            wake();
+        }
     }
 
     /// Sets the clock to `t`.
@@ -92,12 +124,20 @@ impl SimClock {
             previous <= t.0,
             "SimClock::set({t:?}) below the current time {previous} ns"
         );
+        self.wake();
     }
 }
 
 impl Clock for SimClock {
     fn now(&self) -> MonoTime {
         MonoTime(self.now.load(Ordering::Acquire))
+    }
+
+    fn on_advance(&self, wake: std::sync::Weak<dyn Fn() + Send + Sync>) {
+        self.wakes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(wake);
     }
 }
 
@@ -117,6 +157,27 @@ mod tests {
             Duration::from_nanos(5)
         );
         assert_eq!(MonoTime(1).saturating_since(MonoTime(4)), Duration::ZERO);
+    }
+
+    #[test]
+    fn sim_clock_calls_its_live_wake_hooks() {
+        let c = SimClock::new();
+        let calls = Arc::new(AtomicU64::new(0));
+        let n = calls.clone();
+        let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            n.fetch_add(1, Ordering::Relaxed);
+        });
+        c.on_advance(Arc::downgrade(&hook));
+        c.advance(Duration::from_secs(1));
+        c.set(MonoTime(5_000_000_000));
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        drop(hook);
+        c.advance(Duration::from_secs(1));
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            2,
+            "a dropped hook is forgotten"
+        );
     }
 
     #[test]

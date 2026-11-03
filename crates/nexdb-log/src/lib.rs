@@ -145,6 +145,18 @@ impl Durable {
     pub fn wal_sync_stats(&self) -> &wal::SyncStats {
         self.wal.sync_stats()
     }
+
+    /// Encoded WAL frame bytes appended since open (Phase 13b: ADR 0018's "checkpoint
+    /// frequency follows WAL volume").
+    pub fn appended_bytes(&self) -> u64 {
+        self.wal.appended_bytes()
+    }
+
+    /// The shared counter behind [`Durable::appended_bytes`], readable without the commit
+    /// section.
+    pub fn appended_counter(&self) -> Arc<std::sync::atomic::AtomicU64> {
+        self.wal.appended_counter()
+    }
 }
 
 /// The P0 facade: [`Durable`], a full [`DurableState`] mirror and checkpoints written from the

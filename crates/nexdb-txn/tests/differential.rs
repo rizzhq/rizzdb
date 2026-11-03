@@ -554,3 +554,61 @@ fn fresh_snapshots_are_covered_index() {
         assert!(checked >= 100_000, "fresh snapshots checked: {checked}");
     }
 }
+
+/// Phase 13b item 6 (exit criterion 1's engine part, review 13b-2.10): an LSM engine with
+/// tiny settings (memtable 4 KiB, run target 8 KiB, L0 trigger 2) and random storage work
+/// between operations (`maintain_storage`, freezes) returns exactly what a reference engine
+/// fed the same history returns, for every operation (results, errors, `RowId`s), with range
+/// scans and GC; both equal the model.
+#[test]
+fn lsm_engine_matches_the_reference_engine_on_identical_histories() {
+    use nexdb_model::history::execute_steps;
+    use nexdb_txn::{LsmConfig, RowStorage};
+    let lsm_config = || EngineConfig {
+        row_storage: RowStorage::Lsm,
+        work_batch: 5,
+        lsm: LsmConfig {
+            memory_budget: 1 << 20,
+            block_bytes: 512,
+            run_target_bytes: 8 << 10,
+            level_base_bytes: 16 << 10,
+            l0_trigger: 2,
+            memtable_bytes: Some(4 << 10),
+            ..LsmConfig::default()
+        },
+        ..config()
+    };
+    let history = HistoryConfig {
+        transactions: 200,
+        ..range_config()
+    };
+    let mut kinds = (0, 0);
+    seed::for_each_seed(150, |s| {
+        let ops = generate(s, &history);
+        let expected = execute(&mut Model::new(), &ops);
+        let reference = Engine::create(Arc::new(SimVfs::new(s)), config()).unwrap();
+        let by_reference = execute(&mut common::EngineTarget::new(&reference), &ops);
+        let lsm = Engine::create(Arc::new(SimVfs::new(s)), lsm_config()).unwrap();
+        let rng = std::cell::RefCell::new(ChaCha8Rng::seed_from_u64(s));
+        let by_lsm = execute_steps(&mut common::EngineTarget::new(&lsm), &ops, |t, _| {
+            let mut rng = rng.borrow_mut();
+            match rng.random_range(0..10) {
+                0 => {
+                    t.engine.maintain_storage();
+                }
+                1 => {
+                    let _ = t.engine.lsm_freeze(ITEMS).unwrap();
+                }
+                _ => {}
+            }
+        });
+        for (i, ((l, r), m)) in by_lsm.iter().zip(&by_reference).zip(&expected).enumerate() {
+            assert_eq!(l, r, "seed {s} op {i}: {:?}", ops[i]);
+            assert_eq!(r, m, "seed {s} op {i}: {:?}", ops[i]);
+        }
+        let stats = lsm.lsm_stats();
+        kinds.0 += stats.flushes;
+        kinds.1 += stats.compactions;
+    });
+    assert!(kinds.0 > 100 && kinds.1 > 10, "storage work ran: {kinds:?}");
+}

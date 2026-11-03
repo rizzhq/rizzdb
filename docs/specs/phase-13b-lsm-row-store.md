@@ -1286,6 +1286,58 @@ Clarifications made during implementation (added by implementation commits).
    every spill flush. LSM root cells are ranked `ROOT` (9), the `install` mutex alone `LSM`
    (8). New test hook `set_lsm_flush_hook` (after a flush's job, before its install).
 
+**Item 6** (decided by agent judgment (delegated 2026-11-02)):
+
+1. **Storage module** (`nexdb-txn/src/storage.rs`): `StorageProgress` (generation + condvar,
+   bumped by every flush, compaction and freeze install and by a corrupt-tree discovery),
+   `LsmStats` (`EngineInner::lsm_stats`: flushes, compactions, run merges, age and budget
+   freezes, checkpoint requests and task checkpoints, stalls, timeouts, stall and help time
+   with histograms, `section_io`), `EngineInner::{maintain_storage, maintain_storage_for}`.
+   A storage step is the spec's order (flush step, memtable run merge, age rule, then the
+   budget rule, then a compaction step of the row tree, else the key tree). Task steps
+   `try_lock` the `flush` and compaction mutexes (another holder continues the same shared
+   job) and respect the backoff (`rebuild_backoff × 2^(k−1)` after `k` consecutive failures,
+   clock seam, for flushes and for compactions that failed with anything but
+   `StorageCorrupted`); a helper waits for the mutex and ignores the backoff (its error goes
+   to the committer).
+2. **The `l0_stop` stall counts only trees a compaction can reduce** (a table with an entry
+   and no uninstalled runs). An entry-less table accumulates uninstalled level-0 runs until a
+   checkpoint names them; the storage step requests one at `l0_trigger` uninstalled runs (the
+   checkpoint task, or `maintain()` / `maintain_storage()` without an executor), never a help
+   call. Without an executor and without checkpoints each in-memory flush rebuilds the
+   `Version` in O(runs), so the help tail grows with the uninstalled runs (measured: about
+   8 ms per help at 2 000 runs of 1 KiB memtables); item 8 reports the help-path tail.
+3. **Help** (no executor): frozen rule → one flush of the table; level-0 rule → steps of one
+   compaction of that tree until it is below `l0_stop` or the compaction finished; budget rule
+   → the table with the most memtable bytes: a freeze if it has nothing frozen, then one
+   flush. Corrupt tables are skipped by the budget rules (stall and freeze).
+4. **The age rule's clock**: the writer records a clock reading (`first_at`) once per
+   memtable, at its first apply; `MemRoot::first_at` carries it to the storage step.
+5. **The checkpoint task is spawned with the first LSM table** (`TaskId` order: checkpoint,
+   then the table's storage task); `maintain()` steps storage and checkpoint only when LSM
+   tables exist, so reference-only databases keep 13a's caller-driven checkpoints and their
+   task counts. WAL volume: `WalWriter`/`Durable::appended_bytes` (encoded frames, a shared
+   atomic `appended_counter`), the mark taken at each checkpoint capture.
+6. **`Clock::on_advance(Weak<dyn Fn>)`** (default no-op): `SimClock::advance`/`set` call
+   the registered hooks; the engine's hook bumps `StorageProgress`. Stall time is measured on
+   the clock seam.
+7. **`CheckedVfs`** (`checked_vfs.rs`) wraps the engine's `Vfs` at create and open, and every
+   file and read handle it returns; allowed in the commit section: files named `wal-*`,
+   `sync_dir` (the rollover's) and `random_u64`.
+8. **Segment cap**: `LsmConfig::segment_cap() = max(1 MiB, memory_budget / 16)`, applied at
+   create with `RowStorage::Lsm` and at recovery when LSM tables exist or are configured;
+   `EngineInner::wal_segment_size()` reports the size in use.
+9. **Loom**: the root publication protocol is a generic `lsm::publish::Publisher` shared by
+   `LsmAuthority` and models 1–4 and 6 (abstract sources); model 5 drives the real
+   `StorageProgress`. Each model has a `should_panic` twin with the named protocol break
+   (two swaps; a root loaded before `install`; no leave check; `Drop` deleting directly, in
+   a trivial move whose installer opened a second handle of the moved run; the root loaded
+   before `applied`; a waiter without the generation, which reports the lost wake-up through
+   the generation as oracle since loom cannot unwind from the deadlock), so the must-fail
+   checks run with every loom pass.
+10. **Hooks** (doc-hidden): `lsm_freeze`, `lsm_flush`, `lsm_compact` stay; tests drive the
+    storage through `maintain()`, `maintain_storage()` and a manual executor.
+
 ## Review log
 
 | Item | Source | Finding (file:line) | Resolution |

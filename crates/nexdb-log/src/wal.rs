@@ -621,6 +621,9 @@ pub struct WalWriter {
     poisoned: bool,
     probe: Option<PhaseProbe>,
     sync: SyncStats,
+    /// Encoded frame bytes appended since this writer was created (Phase 13b: the checkpoint
+    /// task's WAL-volume rule); shared so it can be read without the commit section.
+    appended: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl WalWriter {
@@ -644,7 +647,18 @@ impl WalWriter {
             poisoned: false,
             probe,
             sync: SyncStats::default(),
+            appended: Arc::default(),
         })
+    }
+
+    /// Encoded frame bytes appended so far (headers of new segments not counted).
+    pub fn appended_bytes(&self) -> u64 {
+        self.appended.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The shared counter behind [`WalWriter::appended_bytes`] (read without the writer).
+    pub fn appended_counter(&self) -> Arc<std::sync::atomic::AtomicU64> {
+        self.appended.clone()
     }
 
     /// Replaces the phase probe.
@@ -701,6 +715,8 @@ impl WalWriter {
         self.sync.record(started.elapsed());
         self.len += framed.len() as u64;
         self.frames += 1;
+        self.appended
+            .fetch_add(framed.len() as u64, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 }
@@ -769,6 +785,24 @@ mod tests {
     use crate::record::{CommitRecord, MutationOp, RowMutation};
     use crate::sim::SimVfs;
     use nexdb_core::{CatalogVersion, PartitionId, Row, RowId, TableId, TxnId, Value};
+
+    /// `appended_bytes` counts every encoded frame (rollovers included), not segment headers.
+    #[test]
+    fn appended_bytes_count_encoded_frames() {
+        let vfs = SimVfs::new(3);
+        let shared: Arc<dyn Vfs> = Arc::new(vfs.clone());
+        let mut w = WalWriter::create(shared, Timestamp::new(1), 300, None).unwrap();
+        let counter = w.appended_counter();
+        let mut expected = 0;
+        for ts in 1..=6 {
+            let r = rec(ts, 100);
+            expected += (FRAME_HEADER + encode_record(&r).len()) as u64;
+            w.append(&r).unwrap();
+        }
+        assert!(list_segments(&vfs).unwrap().len() > 1, "rolled over");
+        assert_eq!(w.appended_bytes(), expected);
+        assert_eq!(counter.load(std::sync::atomic::Ordering::Relaxed), expected);
+    }
 
     fn rec(ts: u64, size: usize) -> Record {
         Record::Commit(CommitRecord {

@@ -10,6 +10,7 @@
 //! projection or index lock; the pin keeps `read_ts` readable.
 
 pub mod authority;
+mod checked_vfs;
 pub mod clock;
 mod columnar;
 mod conflict;
@@ -28,6 +29,7 @@ mod reference;
 pub mod registry;
 pub mod repr;
 mod root;
+mod storage;
 mod store;
 mod stream;
 mod sync;
@@ -51,6 +53,7 @@ pub use root::Lifecycle;
 /// The lifecycle of a synchronous representation: the same type as [`Lifecycle`] (kept for
 /// callers of Phase 11 item 7).
 pub use root::Lifecycle as SyncLifecycle;
+pub use storage::LsmStats;
 pub use store::{GcStats, PruneStep};
 pub use stream::Subscription;
 pub use synchronous::{SyncStats, WaitHistogram};
@@ -436,14 +439,24 @@ impl Engine {
         for rep in inner.rep_ids() {
             inner.spawn_task(rep);
         }
+        // After recovery's re-persist (review 13b-3.2): one storage task per LSM table.
+        for lsm in inner.lsm_list() {
+            inner.spawn_storage_task(lsm.table());
+        }
         Self { inner }
     }
 
     /// Creates a database in an empty directory.
-    pub fn create(vfs: std::sync::Arc<dyn Vfs>, config: EngineConfig) -> Result<Self> {
+    pub fn create(vfs: std::sync::Arc<dyn Vfs>, mut config: EngineConfig) -> Result<Self> {
+        let counters = std::sync::Arc::<storage::StorageCounters>::default();
+        let vfs = checked_vfs::CheckedVfs::wrap(vfs, counters.section_io.clone());
+        if config.row_storage == RowStorage::Lsm {
+            config.durable.segment_size = config.durable.segment_size.min(config.lsm.segment_cap());
+        }
         let (durable, checkpointer) = Durable::create(vfs.clone(), config.durable.clone())?;
         let locks = std::sync::Arc::new(locks::LockStats::new(config.lock_stats));
-        let env = lsm::LsmEnv::new(vfs.clone(), checkpointer.retire_queue(), &config.lsm);
+        let env =
+            lsm::LsmEnv::with_engine(vfs.clone(), checkpointer.retire_queue(), &config, counters);
         Ok(Self::start(EngineInner::from_parts(
             durable,
             checkpointer,
@@ -543,9 +556,28 @@ pub struct EngineInner {
     recovery: RecoveryReport,
     /// What the LSM authorities share (directory, retire queue, block cache).
     pub(crate) lsm_env: std::sync::Arc<lsm::LsmEnv>,
-    /// The LSM tables' authorities, typed (test hooks; item 6's storage tasks). A leaf lock.
-    lsm_tables:
+    /// The LSM tables' authorities, typed (storage tasks, stalls, test hooks). A leaf lock.
+    pub(crate) lsm_tables:
         std::sync::RwLock<std::collections::BTreeMap<TableId, std::sync::Arc<LsmAuthority>>>,
+    /// The storage tasks (one per LSM table) and the checkpoint task (spawned with the first
+    /// LSM table); emptied by `Engine::drop`.
+    storage_tasks: std::sync::Mutex<Option<std::collections::BTreeMap<StorageTask, TaskHandle>>>,
+    /// The WAL's appended-bytes counter (`Durable::appended_counter`).
+    pub(crate) wal_appended: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// `wal_appended` at the last checkpoint capture (the checkpoint task's WAL-volume rule).
+    pub(crate) checkpoint_wal_mark: std::sync::atomic::AtomicU64,
+    /// Registered with the clock (`Clock::on_advance`): a `SimClock` move wakes stalled
+    /// committers so they re-read the clock.
+    _clock_wake: std::sync::Arc<dyn Fn() + Send + Sync>,
+}
+
+/// A storage-side task (Phase 13b).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum StorageTask {
+    /// The storage task of an LSM table.
+    Table(TableId),
+    /// The engine's checkpoint task.
+    Checkpoint,
 }
 
 /// A table's authority as the engine holds it: the trait object (possibly wrapped by the
@@ -594,6 +626,13 @@ impl EngineInner {
                 .collect();
         let meta = durable.meta().clone();
         let recovery = durable.recovery_report().clone();
+        let wal_appended = durable.appended_counter();
+        let progress = lsm_env.progress.clone();
+        let clock_wake: std::sync::Arc<dyn Fn() + Send + Sync> =
+            std::sync::Arc::new(move || progress.bump());
+        config
+            .clock
+            .on_advance(std::sync::Arc::downgrade(&clock_wake));
         debug_assert_eq!(
             history.version_at(meta.visible_ts),
             meta.catalog_version,
@@ -696,6 +735,10 @@ impl EngineInner {
             recovery,
             lsm_env,
             lsm_tables: std::sync::RwLock::new(lsm_tables),
+            storage_tasks: std::sync::Mutex::new(Some(std::collections::BTreeMap::new())),
+            wal_appended,
+            checkpoint_wal_mark: std::sync::atomic::AtomicU64::new(0),
+            _clock_wake: clock_wake,
         }
     }
 
@@ -1123,6 +1166,14 @@ impl EngineInner {
         for rep in self.rep_ids() {
             progress |= self.maintain_one(rep) == Step::Progress;
         }
+        // Phase 13b: one step of each storage task and of the checkpoint task.
+        let lsm = self.lsm_list();
+        for table in &lsm {
+            progress |= self.storage_step(table) == Step::Progress;
+        }
+        if !lsm.is_empty() {
+            progress |= self.checkpoint_step() == Step::Progress;
+        }
         if progress { Step::Progress } else { Step::Idle }
     }
 
@@ -1215,7 +1266,37 @@ impl EngineInner {
         tasks.insert(rep, handle);
     }
 
-    /// Stops and drains every maintenance task (`Engine::drop`); no task is spawned after it.
+    /// Spawns the storage task of LSM table `table` (and the checkpoint task with the first
+    /// LSM table) if there is an executor and the engine is not being dropped (Phase 13b).
+    pub(crate) fn spawn_storage_task(&self, table: TableId) {
+        let Some(executor) = &self.executor else {
+            return;
+        };
+        let mut tasks = self
+            .storage_tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(tasks) = tasks.as_mut() else {
+            return; // stopped
+        };
+        tasks.entry(StorageTask::Checkpoint).or_insert_with(|| {
+            let weak = self.weak.clone();
+            executor.spawn(Box::new(move || {
+                weak.upgrade().map_or(Step::Done, |e| e.checkpoint_step())
+            }))
+        });
+        let weak = self.weak.clone();
+        let handle = executor.spawn(Box::new(move || {
+            weak.upgrade().map_or(Step::Done, |e| {
+                e.lsm_of(table)
+                    .map_or(Step::Done, |lsm| e.storage_step(&lsm))
+            })
+        }));
+        tasks.insert(StorageTask::Table(table), handle);
+    }
+
+    /// Stops and drains every maintenance and storage task (`Engine::drop`); no task is
+    /// spawned after it.
     fn stop_tasks(&self) {
         let tasks = self
             .tasks
@@ -1225,16 +1306,37 @@ impl EngineInner {
         for (_, mut task) in tasks.into_iter().flatten() {
             task.stop();
         }
+        let storage = self
+            .storage_tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        for (_, mut task) in storage.into_iter().flatten() {
+            task.stop();
+        }
     }
 
     /// Number of running maintenance tasks (tests).
     #[doc(hidden)]
     pub fn task_count(&self) -> usize {
+        let storage = self
+            .storage_tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map_or(0, std::collections::BTreeMap::len);
         self.tasks
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
             .map_or(0, std::collections::BTreeMap::len)
+            + storage
+    }
+
+    /// The WAL segment size in use (Phase 13b: capped at `LsmConfig::segment_cap` with LSM
+    /// tables; every latency run records it, review 13b-2.6).
+    pub fn wal_segment_size(&self) -> u64 {
+        self.config.durable.segment_size
     }
 
     /// A projection's current coverage `[lower, applied]` (`None` while not attached).
@@ -1602,6 +1704,7 @@ impl EngineInner {
             None,
         )
         .expect("the configuration chose the table's storage kind");
+        let is_lsm = lsm.is_some();
         if let Some(lsm) = lsm {
             lsm.start_storage();
             self.lsm_tables
@@ -1630,6 +1733,10 @@ impl EngineInner {
                 section.publish(&published);
             },
         );
+        drop(section);
+        if is_lsm {
+            self.spawn_storage_task(id);
+        }
         Ok((id, commit_ts))
     }
 
@@ -1970,6 +2077,10 @@ impl EngineInner {
             return Err(Error::Poisoned);
         }
         let header = section.durable.meta().clone();
+        self.checkpoint_wal_mark.store(
+            self.wal_appended.load(std::sync::atomic::Ordering::Relaxed),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         let history = section.history.clone();
         debug_assert_eq!(
             history.version_at(header.visible_ts),

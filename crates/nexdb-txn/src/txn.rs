@@ -858,6 +858,8 @@ impl<'e> Txn<'e> {
         let tables: BTreeSet<TableId> = self.writes.keys().map(|(t, _)| *t).collect();
         for t in tables {
             self.authority_of(t).admit_write()?;
+            // Phase 13b: the write stall (and, without an executor, its bounded help).
+            self.engine.admit_lsm_write(t)?;
         }
         self.enter()?;
         let keys: Vec<Value> = {

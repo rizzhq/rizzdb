@@ -258,7 +258,9 @@ impl ReplayTarget for EngineReplay<'_> {
 }
 
 /// `Engine::open`'s recovery (the steps in the module documentation).
-pub(crate) fn open(vfs: Arc<dyn Vfs>, config: EngineConfig) -> Result<EngineInner> {
+pub(crate) fn open(vfs: Arc<dyn Vfs>, mut config: EngineConfig) -> Result<EngineInner> {
+    let counters = Arc::<crate::storage::StorageCounters>::default();
+    let vfs = crate::checked_vfs::CheckedVfs::wrap(vfs, counters.section_io.clone());
     let probe = config.durable.phase_probe.clone();
     let mark = |phase| {
         if let Some(p) = &probe {
@@ -269,7 +271,7 @@ pub(crate) fn open(vfs: Arc<dyn Vfs>, config: EngineConfig) -> Result<EngineInne
     let locks = Arc::new(LockStats::new(config.lock_stats));
     let mut plan = recovery::plan(&vfs)?;
     let checkpointer = plan.checkpointer(vfs.clone(), None);
-    let env = LsmEnv::new(vfs.clone(), checkpointer.retire_queue(), &config.lsm);
+    let env = LsmEnv::with_engine(vfs.clone(), checkpointer.retire_queue(), &config, counters);
     let manifest = std::sync::Mutex::new(checkpointer);
     let mut target = EngineReplay::open(&mut plan, &config, &locks, &env, &manifest, vfs.as_ref())?;
     // Phase 13b: with LSM tables replay spills; the lease counts a quarter memtable of WAL
@@ -278,6 +280,14 @@ pub(crate) fn open(vfs: Arc<dyn Vfs>, config: EngineConfig) -> Result<EngineInne
     // cannot cover is skipped (the memtable stays frozen; `LsmStatus::spills_skipped`).
     let spilling = config.row_storage == crate::RowStorage::Lsm
         || target.tables.values().any(|t| t.lsm.is_some());
+    // Replay reads one segment at a time: with LSM tables new segments are capped so a
+    // reopen's memory stays within the budget (review 13b-14; older, larger segments are read
+    // as written).
+    let segment_size = if spilling {
+        config.durable.segment_size.min(config.lsm.segment_cap())
+    } else {
+        config.durable.segment_size
+    };
     let spill_unit = spilling.then(|| (config.lsm.memtable_bytes() as u64 / 4).max(1));
     let leased = {
         let (mut c, _rank) = lock_manifest(&manifest);
@@ -339,9 +349,10 @@ pub(crate) fn open(vfs: Arc<dyn Vfs>, config: EngineConfig) -> Result<EngineInne
         plan,
         &replayed,
         &mut checkpointer,
-        config.durable.segment_size,
+        segment_size,
         leased || needed,
     )?;
+    config.durable.segment_size = segment_size;
     let durable = Durable::from_recovered(replayed.meta, wal.with_probe(probe), report);
     Ok(EngineInner::from_parts(
         durable,
