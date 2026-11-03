@@ -231,4 +231,13 @@ Phase 11's commit-path work (the pipeline phases of item 9 make it a change of `
 
 ## 10-minute correctness run
 
-- 10-minute correctness run: <to be filled by coordinator>
+`nexdb-experiment correctness --rows 1000000 --seconds 600 --commit-rate 2000` on 92f5e5d
+(before the review fixes), `release-checked` profile, shadow validator wired in:
+
+- 1 166 428 commits, 5 206 583 rows written, 26 conflicts, 19 checkpoints, 6 `SnapshotTooOld`.
+- Shadow oracle: 24 599 observations checked, **0 divergences**; the run exited 0 (the shadow
+  validator would have aborted it on any rejected commit).
+- RSS rose from 2 273 MiB (t = 61 s) to 2 710 MiB (t = 540 s). Part of the level over P0's
+  1.2–1.8 GB is the shadow validator's full state copy; whether the rise is a trend or
+  retention noise is not decided by a 10-minute run and is an open observation for Phase 17
+  (memory measurement with and without the validator).
