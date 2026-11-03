@@ -1,15 +1,13 @@
-//! The delta store and merge-on-read by `RowId` (ADR 0007; Phase 4 spec, "Delta store and
-//! merge", "Delta retention").
+//! The P0 delta store and merge-on-read by `RowId` (ADR 0007; Phase 4 spec, "Delta store and
+//! merge", "Delta retention"). Since Phase 11 the test oracle of the delta log
+//! ([`crate::DeltaRoot`]); the segment merge is shared (`merge.rs`).
 
 use std::collections::{BTreeMap, VecDeque};
 
 use nexdb_core::{Batch, Column, ColumnVec, DataType, Dict, RowId, Timestamp, Value, ValueRange};
 
+use crate::merge::{Overlay, ScanStats, Stored, merge_segment};
 use crate::segment::Segment;
-
-/// A transaction's own writes, projected (`None` removes the row); they win over every
-/// committed version.
-pub type Overlay = BTreeMap<RowId, Option<Vec<Value>>>;
 
 /// One projected version: commit timestamp and values (`None` is a delete).
 pub type DeltaVersion = (Timestamp, Option<Vec<Value>>);
@@ -43,17 +41,6 @@ pub struct PruneProgress {
     pub more: bool,
 }
 
-/// What a merge scan did (for run-wide test statistics).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ScanStats {
-    /// Segment blocks skipped by zone maps.
-    pub pruned_blocks: usize,
-    /// Rows answered from the delta store.
-    pub delta_rows: usize,
-    /// Segment rows hidden by a delta tombstone.
-    pub hidden_by_tombstone: usize,
-}
-
 /// An empty column of the same type, sharing a `Dict`'s dictionary.
 fn empty_like(col: &Column) -> Column {
     match &col.data {
@@ -67,13 +54,6 @@ fn empty_like(col: &Column) -> Column {
         ColumnVec::Text(_) => Column::empty(DataType::Text),
         ColumnVec::Json(_) => Column::empty(DataType::Json),
     }
-}
-
-/// Where an extra row's values come from.
-#[derive(Clone, Copy)]
-enum Source<'a> {
-    Slot(u32),
-    Own(&'a [Value]),
 }
 
 impl DeltaStore {
@@ -323,117 +303,31 @@ impl DeltaStore {
         overlay: &Overlay,
     ) -> (Batch, ScanStats) {
         let t0 = segment.t0();
-        let mut stats = ScanStats::default();
-        let keep = |source: &Source<'_>| {
-            filter.is_none_or(|(c, range)| match source {
-                Source::Slot(s) => range.matches(&self.values[c].get(*s as usize)),
-                Source::Own(values) => range.matches(&values[c]),
+        // Rows whose newest version in (T0, ts] lives in the delta, in RowId order.
+        let changed = self
+            .versions
+            .iter()
+            .filter_map(|(id, chain)| {
+                chain
+                    .iter()
+                    .rev()
+                    .find(|(vts, _)| *vts > t0 && *vts <= ts)
+                    .map(|(_, slot)| (*id, *slot))
             })
-        };
-        // Rows whose newest version in (T0, ts] lives in the delta, in RowId order, each with
-        // the segment position it sorts in at and whether the segment holds it.
-        let held = |id: RowId, p: usize| p < segment.len() && segment.row_id(p) == id;
-        let mut changed: Vec<(RowId, Option<Source<'_>>, usize)> = Vec::new();
-        let mut from = 0;
-        for (id, chain) in &self.versions {
-            if let Some((_, slot)) = chain.iter().rev().find(|(vts, _)| *vts > t0 && *vts <= ts) {
-                from = segment.insertion_point(*id, from);
-                // Statistics count committed versions only, before the overlay.
-                stats.delta_rows += usize::from(slot.is_some());
-                stats.hidden_by_tombstone += usize::from(slot.is_none() && held(*id, from));
-                changed.push((*id, slot.map(Source::Slot), from));
-            }
-        }
-        if !overlay.is_empty() {
-            // The transaction's own writes win.
-            let mut merged: BTreeMap<RowId, (Option<Source<'_>>, usize)> =
-                changed.into_iter().map(|(id, v, p)| (id, (v, p))).collect();
-            for (id, v) in overlay {
-                let source = v.as_deref().map(Source::Own);
-                merged.insert(*id, (source, segment.insertion_point(*id, 0)));
-            }
-            changed = merged.into_iter().map(|(id, (v, p))| (id, v, p)).collect();
-        }
-        // Segment positions they hide, ascending.
-        let hidden: Vec<usize> = changed
-            .iter()
-            .filter(|(id, _, p)| held(*id, *p))
-            .map(|(_, _, p)| *p)
             .collect();
-        // Rows to add, each with the segment position it sorts in before, ascending.
-        let extras: Vec<(usize, RowId, Source<'_>)> = changed
-            .iter()
-            .filter_map(|(id, v, p)| v.filter(|v| keep(v)).map(|v| (*p, *id, v)))
-            .collect();
-        let push_extra = |out: &mut [Column], source: Source<'_>| {
-            for (col, c) in out.iter_mut().zip(columns) {
-                match source {
-                    Source::Slot(s) => col.push_from(&self.values[*c], s as usize),
-                    Source::Own(values) => col.push(&values[*c]),
-                }
-            }
-        };
-        let prepared = filter.map(|(c, range)| segment.prepare_filter(c, range));
-        let capacity = segment.len() + extras.len();
-        let mut out: Vec<Column> = columns
-            .iter()
-            .map(|c| segment.empty_column(*c, capacity))
-            .collect();
-        let mut row_ids = Vec::with_capacity(capacity);
-        let mut hidden = hidden.into_iter().peekable();
-        let mut extras = extras.into_iter().peekable();
-        let mut keep_rows = Vec::new();
-        for b in 0..segment.block_count() {
-            let block = segment.block(b);
-            keep_rows.clear();
-            keep_rows.resize(block.len(), true);
-            while let Some(p) = hidden.next_if(|p| *p < block.end) {
-                keep_rows[p - block.start] = false;
-            }
-            if let (Some((c, range)), Some(prepared)) = (filter, &prepared) {
-                let z = segment.zone(b, c);
-                let may = match (&z.min, &z.max) {
-                    (Some(min), Some(max)) => range.may_match(min, max),
-                    _ => false,
-                };
-                if may {
-                    segment.filter_block(prepared, b, &mut keep_rows);
-                } else {
-                    stats.pruned_blocks += 1;
-                    keep_rows.fill(false);
-                }
-            }
-            // Decode the block in parts, adding each extra row where it sorts in.
-            let mut from = 0;
-            loop {
-                let next = extras.next_if(|(p, _, _)| *p < block.end);
-                let to = next.map_or(block.len(), |(p, _, _)| p - block.start);
-                for (col, c) in out.iter_mut().zip(columns) {
-                    segment.decode_part(*c, b, &keep_rows, from..to, col);
-                }
-                row_ids.extend(
-                    (from..to)
-                        .filter(|j| keep_rows[*j])
-                        .map(|j| segment.row_id(block.start + j)),
-                );
-                from = to;
-                let Some((_, id, source)) = next else { break };
-                push_extra(&mut out, source);
-                row_ids.push(id);
-            }
-        }
-        // Rows after the last segment row.
-        for (_, id, source) in extras {
-            push_extra(&mut out, source);
-            row_ids.push(id);
-        }
-        (
-            Batch {
-                row_ids,
-                columns: out,
-            },
-            stats,
-        )
+        merge_segment(segment, self, changed, columns, filter, overlay)
+    }
+}
+
+impl Stored for DeltaStore {
+    type Slot = u32;
+
+    fn matches(&self, slot: u32, c: usize, range: &ValueRange) -> bool {
+        range.matches(&self.values[c].get(slot as usize))
+    }
+
+    fn push(&self, slot: u32, c: usize, out: &mut Column) {
+        out.push_from(&self.values[c], slot as usize);
     }
 }
 

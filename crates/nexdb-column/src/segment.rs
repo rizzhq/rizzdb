@@ -327,6 +327,14 @@ impl Segment {
         lo + ids[lo..hi].partition_point(|x| *x < id)
     }
 
+    /// The sorted dictionary of column `c`, if it is a `Text` column.
+    pub fn dictionary(&self, c: usize) -> Option<&Arc<[Arc<str>]>> {
+        match &self.columns[c].data {
+            Encoded::Text { dict, .. } => Some(dict),
+            _ => None,
+        }
+    }
+
     /// An empty batch column for column `c`; `Text` becomes a [`Dict`] over the segment's
     /// dictionary, so [`Segment::decode`] copies codes.
     pub fn empty_column(&self, c: usize, capacity: usize) -> Column {
