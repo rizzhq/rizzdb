@@ -1,4 +1,5 @@
-//! Bitmap index lifecycle, maintenance and pruning (Phase 5 spec, "Index state", ADR 0008).
+//! Bitmap index lifecycle, maintenance and pruning (Phase 5 spec, "Index state", ADR 0008), and
+//! the index read paths of [`Txn`] (Phase 11 item 4).
 //!
 //! Maintenance is the only code that sets bits; pruning only removes bits. Locks: the index map
 //! is a leaf; the store lock and an index lock are never held together.
@@ -6,7 +7,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::AtomicUsize;
 
-use nexdb_core::{IndexDef, IndexId, PartitionId, RowId, SnapshotInterval, Timestamp, Value};
+use nexdb_core::{
+    Batch, ColumnId, Error, IndexDef, IndexId, PartitionId, ProjectionDef, Result, Row, RowId,
+    SnapshotInterval, TableId, Timestamp, Value,
+};
 use nexdb_log::{MutationOp, Record};
 use roaring::RoaringTreemap;
 
@@ -16,6 +20,7 @@ use crate::locks::{LockClass, LockStats};
 use crate::projection::Lifecycle;
 use crate::stream::Subscription;
 use crate::sync::{Arc, Ordering, RwLock, read};
+use crate::txn::{Txn, WriteOp, overlay};
 
 /// Value → `RowId.sequence` of every row that may hold it (a superset).
 pub(crate) type Bitmaps = BTreeMap<Value, RoaringTreemap>;
@@ -546,6 +551,364 @@ impl EngineInner {
     pub(crate) fn index_state(&self, i: IndexId) -> Option<Arc<RwLock<IndexState>>> {
         // The map lock is not an ADR 0019 subject: untimed.
         read(&self.indexes).get(&i).cloned()
+    }
+}
+
+/// Counts rows per value of `column`, in value order (zero counts never appear).
+fn facets(rows: &[(RowId, Row)], column: usize) -> Vec<(Value, usize)> {
+    let mut counts: BTreeMap<Value, usize> = BTreeMap::new();
+    for (_, row) in rows {
+        *counts.entry(row.values()[column].clone()).or_default() += 1;
+    }
+    counts.into_iter().collect()
+}
+
+/// Two-way merge of committed and own rows by `RowId` (they never share an id).
+fn merge_by_id(
+    committed: Vec<(RowId, Row)>,
+    own: impl Iterator<Item = (RowId, Row)>,
+) -> Vec<(RowId, Row)> {
+    let mut own = own.peekable();
+    let mut out = Vec::with_capacity(committed.len());
+    for (id, row) in committed {
+        while let Some(o) = own.next_if(|(o, _)| *o < id) {
+            out.push(o);
+        }
+        out.push((id, row));
+    }
+    out.extend(own);
+    out
+}
+
+/// Merges own rows (their values pushed) into a committed batch by `RowId`.
+fn merge_batch(
+    committed: Batch,
+    own: &[(RowId, &Row)],
+    table: &nexdb_core::TableDef,
+    columns: &[ColumnId],
+) -> Batch {
+    if own.is_empty() {
+        return committed;
+    }
+    let n = committed.len() + own.len();
+    // Dictionary columns stay dictionary columns, so committed codes are copied.
+    let mut out: Vec<nexdb_core::Column> = columns
+        .iter()
+        .zip(&committed.columns)
+        .map(|(c, src)| match &src.data {
+            nexdb_core::ColumnVec::Dict(d) => nexdb_core::Column {
+                data: nexdb_core::ColumnVec::Dict(nexdb_core::Dict::new(d.dict.clone())),
+                validity: Vec::with_capacity(n),
+            },
+            _ => nexdb_core::Column::with_capacity(table.columns[c.index()].data_type, n),
+        })
+        .collect();
+    let mut row_ids = Vec::with_capacity(n);
+    let mut own = own.iter().peekable();
+    let push_own = |out: &mut Vec<nexdb_core::Column>, row: &Row| {
+        for (col, c) in out.iter_mut().zip(columns) {
+            col.push(&row.values()[c.index()]);
+        }
+    };
+    for (i, id) in committed.row_ids.iter().enumerate() {
+        while let Some((o, row)) = own.next_if(|(o, _)| o < id) {
+            push_own(&mut out, row);
+            row_ids.push(*o);
+        }
+        for (col, src) in out.iter_mut().zip(&committed.columns) {
+            col.push_from(src, i);
+        }
+        row_ids.push(*id);
+    }
+    for (o, row) in own {
+        push_own(&mut out, row);
+        row_ids.push(*o);
+    }
+    Batch {
+        row_ids,
+        columns: out,
+    }
+}
+
+/// Index read paths of [`Txn`] (Phase 11 item 4: split out of `txn.rs`, unchanged).
+impl Txn<'_> {
+    /// Resolves and validates an index query: index in the snapshot's catalog, then the value
+    /// type (`Null` is a mismatch). The scan references perform the same checks.
+    fn index_query(&self, i: IndexId, value: Option<&Value>) -> Result<IndexDef> {
+        let store = self.engine.store_read();
+        let def = store
+            .catalog
+            .index_def(self.snapshot.catalog_version, i)?
+            .clone();
+        if let Some(value) = value {
+            let table = store
+                .catalog
+                .table_def(self.snapshot.catalog_version, def.table)?;
+            if value.data_type() != Some(table.columns[def.column.index()].data_type) {
+                return Err(Error::TypeMismatch { column: def.column });
+            }
+        }
+        Ok(def)
+    }
+
+    /// Checks coverage and clones the bitmaps under one index read lock (ADR 0008: atomic
+    /// capture), so a concurrent reset cannot hand a covered query empty bitmaps.
+    fn index_capture(&self, def: &IndexDef) -> Result<crate::index::Captured> {
+        let state = self
+            .engine
+            .index_state(def.id)
+            .ok_or(Error::UnknownIndex { index: def.id })?;
+        let ts = self.snapshot.read_ts;
+        crate::index::capture(&self.engine.locks, &state, ts).map_err(|coverage| {
+            Error::NotCovered {
+                table: def.table,
+                requested: ts,
+                coverage,
+            }
+        })
+    }
+
+    /// Committed rows holding `value` at `read_ts`, ascending, without the rows this
+    /// transaction wrote (Phase 7c spec, "Exact candidates"): candidates outside the dirty set
+    /// are exact; dirty ones are rechecked against the authority.
+    fn committed_matches(
+        &self,
+        def: &IndexDef,
+        captured: &crate::index::Captured,
+        value: &Value,
+        authority: &dyn Authority,
+    ) -> Vec<RowId> {
+        let column = def.column.index();
+        let ts = self.snapshot.read_ts;
+        let Some(bits) = captured.bitmaps.get(value) else {
+            self.count_index_scan(0, 0, 0);
+            return Vec::new();
+        };
+        let (mut rechecked, mut false_positives) = (0, 0);
+        let mut ids = Vec::with_capacity(usize::try_from(bits.len()).unwrap_or(0));
+        for seq in bits {
+            let id = RowId::new(PartitionId::ZERO, seq);
+            if self.writes.contains_key(&(def.table, id)) {
+                continue; // the own write wins
+            }
+            if captured.dirty.contains(seq) {
+                rechecked += 1;
+                match authority.get(ts, id) {
+                    Some(row) if row.values()[column] == *value => ids.push(id),
+                    _ => false_positives += 1,
+                }
+            } else {
+                ids.push(id);
+            }
+        }
+        self.count_index_scan(
+            usize::try_from(bits.len()).unwrap_or(usize::MAX),
+            rechecked,
+            false_positives,
+        );
+        ids
+    }
+
+    fn count_index_scan(&self, candidates: usize, rechecked: usize, false_positives: usize) {
+        let stats = &self.engine.index_stats;
+        stats.index_scans.fetch_add(1, Ordering::Relaxed);
+        stats.candidates.fetch_add(candidates, Ordering::Relaxed);
+        stats.rechecked.fetch_add(rechecked, Ordering::Relaxed);
+        stats
+            .false_positives
+            .fetch_add(false_positives, Ordering::Relaxed);
+    }
+
+    /// The transaction's own inserted and updated rows of `table` holding `value` in `column`,
+    /// in `RowId` order.
+    fn own_matches(&self, table: TableId, column: usize, value: &Value) -> Vec<(RowId, &Row)> {
+        self.writes
+            .range((table, RowId::new(PartitionId::ZERO, 0))..)
+            .take_while(|((t, _), _)| *t == table)
+            .filter_map(|((_, id), op)| match op {
+                WriteOp::Insert(row) | WriteOp::Update(row) if row.values()[column] == *value => {
+                    Some((*id, row))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Rows whose current value in the indexed column equals `value`, in `RowId` order, through
+    /// the bitmap index (ADR 0008); `NotCovered` if the index cannot answer this snapshot.
+    pub(crate) fn index_lookup_unguarded(
+        &self,
+        i: IndexId,
+        value: &Value,
+    ) -> Result<Vec<(RowId, Row)>> {
+        let def = self.index_query(i, Some(value))?;
+        let captured = self.index_capture(&def)?;
+        let ts = self.snapshot.read_ts;
+        let authority = self.authority_of(def.table);
+        let committed: Vec<(RowId, Row)> = self
+            .committed_matches(&def, &captured, value, &*authority)
+            .into_iter()
+            .map(|id| match authority.get(ts, id) {
+                Some(row) => Ok((id, row)),
+                None => self.missing_index_row(id).map(|row| (id, row)),
+            })
+            .collect::<Result<_>>()?;
+        let own = self.own_matches(def.table, def.column.index(), value);
+        Ok(merge_by_id(
+            committed,
+            own.into_iter().map(|(id, r)| (id, r.clone())),
+        ))
+    }
+
+    /// The rows of [`Txn::index_lookup`] as a batch of `columns` (table columns, in this order)
+    /// (Phase 7c spec, "Index scan returning a batch"): values come from a projection that
+    /// covers the snapshot and holds every column, else from the row store; no row is cloned.
+    pub(crate) fn index_scan_unguarded(
+        &self,
+        i: IndexId,
+        value: &Value,
+        columns: &[ColumnId],
+    ) -> Result<Batch> {
+        let def = self.index_query(i, Some(value))?;
+        let captured = self.index_capture(&def)?;
+        let table = self.table_def(def.table)?;
+        let projections: Vec<ProjectionDef> = self
+            .projections_of(def.table)
+            .into_iter()
+            .filter(|p| columns.iter().all(|c| p.columns.contains(c)))
+            .collect();
+        // A projection that covers the snapshot now (checked under its lock, released): if
+        // there is none, the authority pass that rechecks also fetches the values.
+        let covering = projections.iter().any(|p| self.projection_covers(p.id));
+        let authority = self.authority_of(def.table);
+        let ids = self.committed_matches(&def, &captured, value, &*authority);
+        // No columns: the exact ids are the answer.
+        let from_store = (!covering || columns.is_empty())
+            .then(|| self.fetch_from_store(&*authority, &table, &ids, columns));
+        let committed = match from_store {
+            Some(batch) => batch?,
+            None => match self.fetch_from_projections(&projections, &ids, columns) {
+                Some(batch) => batch,
+                None => self.fetch_from_store(&*authority, &table, &ids, columns)?,
+            },
+        };
+        debug_assert_eq!(committed.row_ids, ids);
+        let own = self.own_matches(def.table, def.column.index(), value);
+        Ok(merge_batch(committed, &own, &table, columns))
+    }
+
+    /// Values of `ids` (visible at `read_ts`) from the authority, typed.
+    fn fetch_from_store(
+        &self,
+        authority: &dyn Authority,
+        table: &nexdb_core::TableDef,
+        ids: &[RowId],
+        columns: &[ColumnId],
+    ) -> Result<Batch> {
+        if columns.is_empty() {
+            return Ok(Batch {
+                row_ids: ids.to_vec(),
+                columns: Vec::new(),
+            });
+        }
+        self.engine
+            .index_stats
+            .store_fetches
+            .fetch_add(1, Ordering::Relaxed);
+        let ts = self.snapshot.read_ts;
+        let mut out: Vec<nexdb_core::Column> = columns
+            .iter()
+            .map(|c| {
+                nexdb_core::Column::with_capacity(table.columns[c.index()].data_type, ids.len())
+            })
+            .collect();
+        for id in ids {
+            let row = match authority.get(ts, *id) {
+                Some(row) => row,
+                None => self.missing_index_row(*id)?,
+            };
+            for (col, c) in out.iter_mut().zip(columns) {
+                col.push(&row.values()[c.index()]);
+            }
+        }
+        Ok(Batch {
+            row_ids: ids.to_vec(),
+            columns: out,
+        })
+    }
+
+    /// Number of visible rows per value of the indexed column (no zeros), in value order,
+    /// through the bitmap index (Phase 7c spec, "Facet counts"): cardinalities for clean rows,
+    /// rechecks for dirty ones, then the transaction's own writes.
+    pub(crate) fn facet_counts_unguarded(&self, i: IndexId) -> Result<Vec<(Value, usize)>> {
+        let def = self.index_query(i, None)?;
+        let captured = self.index_capture(&def)?;
+        let column = def.column.index();
+        let ts = self.snapshot.read_ts;
+        let authority = self.authority_of(def.table);
+        let mut counts: BTreeMap<Value, i64> = BTreeMap::new();
+        let (mut candidates, mut rechecked, mut false_positives) = (0u64, 0, 0);
+        for (value, bits) in captured.bitmaps.iter() {
+            candidates += bits.len();
+            let dirty = bits & captured.dirty.as_ref();
+            let mut n = i64::try_from(bits.len() - dirty.len()).expect("fits");
+            for seq in &dirty {
+                rechecked += 1;
+                match authority.get(ts, RowId::new(PartitionId::ZERO, seq)) {
+                    Some(row) if row.values()[column] == *value => n += 1,
+                    _ => false_positives += 1,
+                }
+            }
+            *counts.entry(value.clone()).or_default() += n;
+        }
+        for ((_, id), op) in self
+            .writes
+            .range((def.table, RowId::new(PartitionId::ZERO, 0))..)
+            .take_while(|((t, _), _)| *t == def.table)
+        {
+            if let Some(row) = authority.get(ts, *id) {
+                *counts.entry(row.values()[column].clone()).or_default() -= 1;
+            }
+            if let WriteOp::Insert(row) | WriteOp::Update(row) = op {
+                *counts.entry(row.values()[column].clone()).or_default() += 1;
+            }
+        }
+        self.count_index_scan(
+            usize::try_from(candidates).unwrap_or(usize::MAX),
+            rechecked,
+            false_positives,
+        );
+        Ok(counts
+            .into_iter()
+            .filter(|(_, n)| *n > 0)
+            .map(|(v, n)| (v, usize::try_from(n).expect("positive")))
+            .collect())
+    }
+
+    /// The index lookup computed from the row store: the reference and fallback path.
+    pub(crate) fn lookup_by_scan_unguarded(
+        &self,
+        i: IndexId,
+        value: &Value,
+    ) -> Result<Vec<(RowId, Row)>> {
+        let def = self.index_query(i, Some(value))?;
+        let column = def.column.index();
+        let committed: Vec<(RowId, Row)> = self
+            .scan_committed(&*self.authority_of(def.table))
+            .into_iter()
+            .filter(|(_, row)| row.values()[column] == *value)
+            .collect();
+        Ok(overlay(committed, &self.writes, def.table, |row| {
+            row.values()[column] == *value
+        }))
+    }
+
+    /// The facet counts computed from the row store: the reference and fallback path.
+    pub(crate) fn facets_by_scan_unguarded(&self, i: IndexId) -> Result<Vec<(Value, usize)>> {
+        let def = self.index_query(i, None)?;
+        let committed = self.scan_committed(&*self.authority_of(def.table));
+        let rows = overlay(committed, &self.writes, def.table, |_| true);
+        Ok(facets(&rows, def.column.index()))
     }
 }
 

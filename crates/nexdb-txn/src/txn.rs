@@ -4,9 +4,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use nexdb_column::Overlay;
 use nexdb_core::{
-    Batch, ColumnId, ConflictTarget, DataType, Error, IndexDef, IndexId, KeyRange, PartitionId,
+    Batch, ColumnId, ConflictTarget, Error, IndexDef, IndexId, KeyRange, PartitionId,
     ProjectionDef, ProjectionId, Result, Row, RowId, Snapshot, TableId, Timestamp, TxnId, Value,
     ValueRange,
 };
@@ -17,12 +16,11 @@ use crate::authority::Authority;
 use crate::registry::{PinKind, SnapshotPin};
 use crate::store::apply_and_publish;
 
-use crate::locks::LockClass;
 use crate::sync::Ordering;
 
 /// Net effect of a transaction's writes to one row.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum WriteOp {
+pub(crate) enum WriteOp {
     Insert(Row),
     Update(Row),
     /// Carries the key of the deleted row, read when the transaction saw it (ADR 0017).
@@ -42,12 +40,12 @@ pub enum TxnKind {
 /// A transaction. Dropping it without committing aborts it.
 #[derive(Debug)]
 pub struct Txn<'e> {
-    engine: &'e EngineInner,
-    pin: SnapshotPin,
+    pub(crate) engine: &'e EngineInner,
+    pub(crate) pin: SnapshotPin,
     kind: TxnKind,
-    snapshot: Snapshot,
+    pub(crate) snapshot: Snapshot,
     txn_id: TxnId,
-    writes: BTreeMap<(TableId, RowId), WriteOp>,
+    pub(crate) writes: BTreeMap<(TableId, RowId), WriteOp>,
 }
 
 /// Kept so existing callers compile; the kind is a runtime property ([`Txn::kind`]).
@@ -116,19 +114,10 @@ fn unsupported(authority: &dyn Authority, t: TableId, op: &str) -> Result<()> {
     })
 }
 
-/// Counts rows per value of `column`, in value order (zero counts never appear).
-fn facets(rows: &[(RowId, Row)], column: usize) -> Vec<(Value, usize)> {
-    let mut counts: BTreeMap<Value, usize> = BTreeMap::new();
-    for (_, row) in rows {
-        *counts.entry(row.values()[column].clone()).or_default() += 1;
-    }
-    counts.into_iter().collect()
-}
-
 /// The one write-set overlay every access path uses (ADR 0005, Phase 3 spec): removes committed
 /// rows the transaction updated or deleted, adds its inserted and updated rows for which `keep`
 /// holds, and returns rows in `RowId` order.
-fn overlay(
+pub(crate) fn overlay(
     committed: Vec<(RowId, Row)>,
     writes: &BTreeMap<(TableId, RowId), WriteOp>,
     table: TableId,
@@ -147,73 +136,6 @@ fn overlay(
         }
     }
     rows.into_iter().collect()
-}
-
-/// Two-way merge of committed and own rows by `RowId` (they never share an id).
-fn merge_by_id(
-    committed: Vec<(RowId, Row)>,
-    own: impl Iterator<Item = (RowId, Row)>,
-) -> Vec<(RowId, Row)> {
-    let mut own = own.peekable();
-    let mut out = Vec::with_capacity(committed.len());
-    for (id, row) in committed {
-        while let Some(o) = own.next_if(|(o, _)| *o < id) {
-            out.push(o);
-        }
-        out.push((id, row));
-    }
-    out.extend(own);
-    out
-}
-
-/// Merges own rows (their values pushed) into a committed batch by `RowId`.
-fn merge_batch(
-    committed: Batch,
-    own: &[(RowId, &Row)],
-    table: &nexdb_core::TableDef,
-    columns: &[ColumnId],
-) -> Batch {
-    if own.is_empty() {
-        return committed;
-    }
-    let n = committed.len() + own.len();
-    // Dictionary columns stay dictionary columns, so committed codes are copied.
-    let mut out: Vec<nexdb_core::Column> = columns
-        .iter()
-        .zip(&committed.columns)
-        .map(|(c, src)| match &src.data {
-            nexdb_core::ColumnVec::Dict(d) => nexdb_core::Column {
-                data: nexdb_core::ColumnVec::Dict(nexdb_core::Dict::new(d.dict.clone())),
-                validity: Vec::with_capacity(n),
-            },
-            _ => nexdb_core::Column::with_capacity(table.columns[c.index()].data_type, n),
-        })
-        .collect();
-    let mut row_ids = Vec::with_capacity(n);
-    let mut own = own.iter().peekable();
-    let push_own = |out: &mut Vec<nexdb_core::Column>, row: &Row| {
-        for (col, c) in out.iter_mut().zip(columns) {
-            col.push(&row.values()[c.index()]);
-        }
-    };
-    for (i, id) in committed.row_ids.iter().enumerate() {
-        while let Some((o, row)) = own.next_if(|(o, _)| o < id) {
-            push_own(&mut out, row);
-            row_ids.push(*o);
-        }
-        for (col, src) in out.iter_mut().zip(&committed.columns) {
-            col.push_from(src, i);
-        }
-        row_ids.push(*id);
-    }
-    for (o, row) in own {
-        push_own(&mut out, row);
-        row_ids.push(*o);
-    }
-    Batch {
-        row_ids,
-        columns: out,
-    }
 }
 
 impl<'e> Txn<'e> {
@@ -284,7 +206,7 @@ impl<'e> Txn<'e> {
     }
 
     /// The table's definition in the snapshot's catalog.
-    fn table_def_unguarded(&self, t: TableId) -> Result<nexdb_core::TableDef> {
+    pub(crate) fn table_def_unguarded(&self, t: TableId) -> Result<nexdb_core::TableDef> {
         self.engine
             .store_read()
             .catalog
@@ -374,7 +296,7 @@ impl<'e> Txn<'e> {
 
     /// `SnapshotTooOld` if the pin was excluded, else a panic: an engine bug (rows an index
     /// names are visible under a live pin).
-    fn missing_index_row(&self, id: RowId) -> Result<Row> {
+    pub(crate) fn missing_index_row(&self, id: RowId) -> Result<Row> {
         self.pin.check_live()?;
         panic!(
             "engine bug: index row {id:?} is not visible at {}",
@@ -508,7 +430,7 @@ impl<'e> Txn<'e> {
 
     /// The authority of a table already resolved in the snapshot's catalog (tables are never
     /// dropped).
-    fn authority_of(&self, t: TableId) -> Arc<dyn Authority> {
+    pub(crate) fn authority_of(&self, t: TableId) -> Arc<dyn Authority> {
         self.engine.store_read().authority(t).clone()
     }
 
@@ -551,7 +473,7 @@ impl<'e> Txn<'e> {
     }
 
     /// Every committed row visible at `read_ts`, read in chunks of `work_batch` rows (ADR 0019).
-    fn scan_committed(&self, authority: &dyn Authority) -> Vec<(RowId, Row)> {
+    pub(crate) fn scan_committed(&self, authority: &dyn Authority) -> Vec<(RowId, Row)> {
         crate::authority::scan_in_chunks(authority, self.snapshot.read_ts, self.engine.work_batch())
     }
 
@@ -590,513 +512,6 @@ impl<'e> Txn<'e> {
         });
         rows.sort_by(|a, b| a.1.values()[pk].cmp(&b.1.values()[pk]));
         Ok(rows)
-    }
-
-    /// Resolves and validates a projection scan: projection in the snapshot's catalog, then the
-    /// filter column (must be projected) and its type.
-    fn projection_query(
-        &self,
-        p: ProjectionId,
-        filter: Option<&ValueRange>,
-    ) -> Result<(ProjectionDef, Vec<DataType>, Option<usize>)> {
-        let store = self.engine.store_read();
-        let def = store
-            .catalog
-            .projection_def(self.snapshot.catalog_version, p)?
-            .clone();
-        let table = store
-            .catalog
-            .table_def(self.snapshot.catalog_version, def.table)?;
-        let types = def
-            .columns
-            .iter()
-            .map(|c| table.columns[c.index()].data_type)
-            .collect();
-        let position = match filter {
-            None => None,
-            Some(f) => {
-                let pos = def
-                    .columns
-                    .iter()
-                    .position(|c| *c == f.column)
-                    .ok_or_else(|| Error::InvalidSchema {
-                        message: "filter column is not in the projection".to_owned(),
-                    })?;
-                f.validate(table.columns[f.column.index()].data_type)?;
-                Some(pos)
-            }
-        };
-        Ok((def, types, position))
-    }
-
-    /// The write-set overlay for projected rows: own rows of the table are removed, then own
-    /// inserted and updated rows are added projected and filtered.
-    fn overlay_projected(
-        &self,
-        def: &ProjectionDef,
-        rows: Vec<(RowId, Vec<Value>)>,
-        filter: Option<(usize, &ValueRange)>,
-    ) -> Vec<(RowId, Vec<Value>)> {
-        let mut out: BTreeMap<RowId, Vec<Value>> = rows.into_iter().collect();
-        for ((t, id), op) in &self.writes {
-            if *t != def.table {
-                continue;
-            }
-            out.remove(id);
-            if let WriteOp::Insert(row) | WriteOp::Update(row) = op {
-                let values = crate::projection::project(&def.columns, row);
-                if filter.is_none_or(|(c, f)| f.matches(&values[c])) {
-                    out.insert(*id, values);
-                }
-            }
-        }
-        out.into_iter().collect()
-    }
-
-    /// The transaction's own writes to the projection's table, projected (Phase 7b spec).
-    fn projected_overlay(&self, def: &ProjectionDef) -> Overlay {
-        self.writes
-            .range((def.table, RowId::new(PartitionId::ZERO, 0))..)
-            .take_while(|((t, _), _)| *t == def.table)
-            .map(|((_, id), op)| {
-                let values = match op {
-                    WriteOp::Insert(row) | WriteOp::Update(row) => {
-                        Some(crate::projection::project(&def.columns, row))
-                    }
-                    WriteOp::Delete(_) => None,
-                };
-                (*id, values)
-            })
-            .collect()
-    }
-
-    /// Projection scan through the column path (ADR 0007); `NotCovered` if the projection cannot
-    /// answer this snapshot. Rows in `RowId` order, with the write-set overlay.
-    fn scan_projection_unguarded(
-        &self,
-        p: ProjectionId,
-        filter: Option<&ValueRange>,
-    ) -> Result<Batch> {
-        let (def, _, position) = self.projection_query(p, filter)?;
-        let all: Vec<usize> = (0..def.columns.len()).collect();
-        self.scan_positions(p, &def, &all, position.zip(filter))
-    }
-
-    /// [`Txn::scan_projection`] returning only `columns` (projected columns, in this order;
-    /// Phase 7b spec, "Transaction API"); only they are decoded.
-    fn scan_projection_columns_unguarded(
-        &self,
-        p: ProjectionId,
-        columns: &[ColumnId],
-        filter: Option<&ValueRange>,
-    ) -> Result<Batch> {
-        let (def, _, position) = self.projection_query(p, filter)?;
-        let positions = columns
-            .iter()
-            .map(|c| {
-                def.columns
-                    .iter()
-                    .position(|x| x == c)
-                    .ok_or_else(|| Error::InvalidSchema {
-                        message: "column is not in the projection".to_owned(),
-                    })
-            })
-            .collect::<Result<Vec<usize>>>()?;
-        self.scan_positions(p, &def, &positions, position.zip(filter))
-    }
-
-    fn scan_positions(
-        &self,
-        p: ProjectionId,
-        def: &ProjectionDef,
-        positions: &[usize],
-        filter: Option<(usize, &ValueRange)>,
-    ) -> Result<Batch> {
-        let overlay = self.projected_overlay(def);
-        let state = self
-            .engine
-            .projection_state(p)
-            .ok_or(Error::UnknownProjection { projection: p })?;
-        let ts = self.snapshot.read_ts;
-        let mut s = self.engine.locks.read(&state, LockClass::Projection);
-        let coverage = s.coverage();
-        let Some(segment) = s
-            .segment
-            .clone()
-            .filter(|_| coverage.is_some_and(|c| c.contains(ts)))
-        else {
-            return Err(Error::NotCovered {
-                table: def.table,
-                requested: ts,
-                coverage,
-            });
-        };
-        let (batch, stats) = s
-            .delta
-            .merge_scan(&segment, ts, positions, filter, &overlay);
-        // Exempt work until Phase 11 (Phase 10 spec): segment rows plus delta rows visited.
-        let visited = segment.len() + s.delta.rows();
-        s.exempt_work(visited);
-        let counters = &self.engine.projection_stats;
-        counters.column_scans.fetch_add(1, Ordering::Relaxed);
-        if !segment.is_empty() && stats.delta_rows > 0 {
-            counters.merged_scans.fetch_add(1, Ordering::Relaxed);
-        }
-        if s.from_compaction && ts > segment.t0() {
-            counters
-                .post_compaction_scans
-                .fetch_add(1, Ordering::Relaxed);
-        }
-        if stats.pruned_blocks > 0 {
-            counters.pruned_scans.fetch_add(1, Ordering::Relaxed);
-        }
-        counters
-            .hidden_by_tombstone
-            .fetch_add(stats.hidden_by_tombstone, Ordering::Relaxed);
-        Ok(batch)
-    }
-
-    /// The projection scan computed from the row store: the reference and fallback path.
-    fn scan_projected_unguarded(
-        &self,
-        p: ProjectionId,
-        filter: Option<&ValueRange>,
-    ) -> Result<Batch> {
-        let (def, types, position) = self.projection_query(p, filter)?;
-        let rows: Vec<(RowId, Vec<Value>)> = self
-            .scan_committed(&*self.authority_of(def.table))
-            .into_iter()
-            .map(|(id, row)| (id, crate::projection::project(&def.columns, &row)))
-            .filter(|(_, values)| {
-                position
-                    .zip(filter)
-                    .is_none_or(|(c, f)| f.matches(&values[c]))
-            })
-            .collect();
-        Ok(Batch::from_rows(
-            &types,
-            self.overlay_projected(&def, rows, position.zip(filter)),
-        ))
-    }
-
-    /// Resolves and validates an index query: index in the snapshot's catalog, then the value
-    /// type (`Null` is a mismatch). The scan references perform the same checks.
-    fn index_query(&self, i: IndexId, value: Option<&Value>) -> Result<IndexDef> {
-        let store = self.engine.store_read();
-        let def = store
-            .catalog
-            .index_def(self.snapshot.catalog_version, i)?
-            .clone();
-        if let Some(value) = value {
-            let table = store
-                .catalog
-                .table_def(self.snapshot.catalog_version, def.table)?;
-            if value.data_type() != Some(table.columns[def.column.index()].data_type) {
-                return Err(Error::TypeMismatch { column: def.column });
-            }
-        }
-        Ok(def)
-    }
-
-    /// Checks coverage and clones the bitmaps under one index read lock (ADR 0008: atomic
-    /// capture), so a concurrent reset cannot hand a covered query empty bitmaps.
-    fn index_capture(&self, def: &IndexDef) -> Result<crate::index::Captured> {
-        let state = self
-            .engine
-            .index_state(def.id)
-            .ok_or(Error::UnknownIndex { index: def.id })?;
-        let ts = self.snapshot.read_ts;
-        crate::index::capture(&self.engine.locks, &state, ts).map_err(|coverage| {
-            Error::NotCovered {
-                table: def.table,
-                requested: ts,
-                coverage,
-            }
-        })
-    }
-
-    /// Committed rows holding `value` at `read_ts`, ascending, without the rows this
-    /// transaction wrote (Phase 7c spec, "Exact candidates"): candidates outside the dirty set
-    /// are exact; dirty ones are rechecked against the authority.
-    fn committed_matches(
-        &self,
-        def: &IndexDef,
-        captured: &crate::index::Captured,
-        value: &Value,
-        authority: &dyn Authority,
-    ) -> Vec<RowId> {
-        let column = def.column.index();
-        let ts = self.snapshot.read_ts;
-        let Some(bits) = captured.bitmaps.get(value) else {
-            self.count_index_scan(0, 0, 0);
-            return Vec::new();
-        };
-        let (mut rechecked, mut false_positives) = (0, 0);
-        let mut ids = Vec::with_capacity(usize::try_from(bits.len()).unwrap_or(0));
-        for seq in bits {
-            let id = RowId::new(PartitionId::ZERO, seq);
-            if self.writes.contains_key(&(def.table, id)) {
-                continue; // the own write wins
-            }
-            if captured.dirty.contains(seq) {
-                rechecked += 1;
-                match authority.get(ts, id) {
-                    Some(row) if row.values()[column] == *value => ids.push(id),
-                    _ => false_positives += 1,
-                }
-            } else {
-                ids.push(id);
-            }
-        }
-        self.count_index_scan(
-            usize::try_from(bits.len()).unwrap_or(usize::MAX),
-            rechecked,
-            false_positives,
-        );
-        ids
-    }
-
-    fn count_index_scan(&self, candidates: usize, rechecked: usize, false_positives: usize) {
-        let stats = &self.engine.index_stats;
-        stats.index_scans.fetch_add(1, Ordering::Relaxed);
-        stats.candidates.fetch_add(candidates, Ordering::Relaxed);
-        stats.rechecked.fetch_add(rechecked, Ordering::Relaxed);
-        stats
-            .false_positives
-            .fetch_add(false_positives, Ordering::Relaxed);
-    }
-
-    /// The transaction's own inserted and updated rows of `table` holding `value` in `column`,
-    /// in `RowId` order.
-    fn own_matches(&self, table: TableId, column: usize, value: &Value) -> Vec<(RowId, &Row)> {
-        self.writes
-            .range((table, RowId::new(PartitionId::ZERO, 0))..)
-            .take_while(|((t, _), _)| *t == table)
-            .filter_map(|((_, id), op)| match op {
-                WriteOp::Insert(row) | WriteOp::Update(row) if row.values()[column] == *value => {
-                    Some((*id, row))
-                }
-                _ => None,
-            })
-            .collect()
-    }
-
-    /// Rows whose current value in the indexed column equals `value`, in `RowId` order, through
-    /// the bitmap index (ADR 0008); `NotCovered` if the index cannot answer this snapshot.
-    fn index_lookup_unguarded(&self, i: IndexId, value: &Value) -> Result<Vec<(RowId, Row)>> {
-        let def = self.index_query(i, Some(value))?;
-        let captured = self.index_capture(&def)?;
-        let ts = self.snapshot.read_ts;
-        let authority = self.authority_of(def.table);
-        let committed: Vec<(RowId, Row)> = self
-            .committed_matches(&def, &captured, value, &*authority)
-            .into_iter()
-            .map(|id| match authority.get(ts, id) {
-                Some(row) => Ok((id, row)),
-                None => self.missing_index_row(id).map(|row| (id, row)),
-            })
-            .collect::<Result<_>>()?;
-        let own = self.own_matches(def.table, def.column.index(), value);
-        Ok(merge_by_id(
-            committed,
-            own.into_iter().map(|(id, r)| (id, r.clone())),
-        ))
-    }
-
-    /// The rows of [`Txn::index_lookup`] as a batch of `columns` (table columns, in this order)
-    /// (Phase 7c spec, "Index scan returning a batch"): values come from a projection that
-    /// covers the snapshot and holds every column, else from the row store; no row is cloned.
-    fn index_scan_unguarded(
-        &self,
-        i: IndexId,
-        value: &Value,
-        columns: &[ColumnId],
-    ) -> Result<Batch> {
-        let def = self.index_query(i, Some(value))?;
-        let captured = self.index_capture(&def)?;
-        let table = self.table_def(def.table)?;
-        let projections: Vec<ProjectionDef> = self
-            .projections_of(def.table)
-            .into_iter()
-            .filter(|p| columns.iter().all(|c| p.columns.contains(c)))
-            .collect();
-        // A projection that covers the snapshot now (checked under its lock, released): if
-        // there is none, the authority pass that rechecks also fetches the values.
-        let covering = projections.iter().any(|p| {
-            self.engine.projection_state(p.id).is_some_and(|state| {
-                let s = self.engine.locks.read(&state, LockClass::Projection);
-                s.coverage()
-                    .is_some_and(|c| c.contains(self.snapshot.read_ts))
-            })
-        });
-        let authority = self.authority_of(def.table);
-        let ids = self.committed_matches(&def, &captured, value, &*authority);
-        // No columns: the exact ids are the answer.
-        let from_store = (!covering || columns.is_empty())
-            .then(|| self.fetch_from_store(&*authority, &table, &ids, columns));
-        let committed = match from_store {
-            Some(batch) => batch?,
-            None => match self.fetch_from_projections(&projections, &ids, columns) {
-                Some(batch) => batch,
-                None => self.fetch_from_store(&*authority, &table, &ids, columns)?,
-            },
-        };
-        debug_assert_eq!(committed.row_ids, ids);
-        let own = self.own_matches(def.table, def.column.index(), value);
-        Ok(merge_batch(committed, &own, &table, columns))
-    }
-
-    /// Values of `ids` (visible at `read_ts`) from the authority, typed.
-    fn fetch_from_store(
-        &self,
-        authority: &dyn Authority,
-        table: &nexdb_core::TableDef,
-        ids: &[RowId],
-        columns: &[ColumnId],
-    ) -> Result<Batch> {
-        if columns.is_empty() {
-            return Ok(Batch {
-                row_ids: ids.to_vec(),
-                columns: Vec::new(),
-            });
-        }
-        self.engine
-            .index_stats
-            .store_fetches
-            .fetch_add(1, Ordering::Relaxed);
-        let ts = self.snapshot.read_ts;
-        let mut out: Vec<nexdb_core::Column> = columns
-            .iter()
-            .map(|c| {
-                nexdb_core::Column::with_capacity(table.columns[c.index()].data_type, ids.len())
-            })
-            .collect();
-        for id in ids {
-            let row = match authority.get(ts, *id) {
-                Some(row) => row,
-                None => self.missing_index_row(*id)?,
-            };
-            for (col, c) in out.iter_mut().zip(columns) {
-                col.push(&row.values()[c.index()]);
-            }
-        }
-        Ok(Batch {
-            row_ids: ids.to_vec(),
-            columns: out,
-        })
-    }
-
-    /// Values of `ids` from the first projection that covers `read_ts`; `None` if none does
-    /// (or, counted in `fetch_fallbacks`, if the projection lacks a row).
-    fn fetch_from_projections(
-        &self,
-        projections: &[ProjectionDef],
-        ids: &[RowId],
-        columns: &[ColumnId],
-    ) -> Option<Batch> {
-        let ts = self.snapshot.read_ts;
-        let stats = &self.engine.index_stats;
-        for p in projections {
-            let Some(state) = self.engine.projection_state(p.id) else {
-                continue;
-            };
-            let mut s = self.engine.locks.read(&state, LockClass::Projection);
-            let Some(segment) = s
-                .segment
-                .clone()
-                .filter(|_| s.coverage().is_some_and(|c| c.contains(ts)))
-            else {
-                continue;
-            };
-            // Exempt work until Phase 11 (Phase 10 spec, projection reads): rows fetched.
-            s.exempt_work(ids.len());
-            let positions: Vec<usize> = columns
-                .iter()
-                .map(|c| p.columns.iter().position(|x| x == c).expect("projected"))
-                .collect();
-            return match s.delta.fetch(&segment, ts, ids, &positions) {
-                Some(batch) => {
-                    stats.projection_fetches.fetch_add(1, Ordering::Relaxed);
-                    Some(batch)
-                }
-                None => {
-                    debug_assert!(false, "projection {} lacks an index row", p.id);
-                    stats.fetch_fallbacks.fetch_add(1, Ordering::Relaxed);
-                    None
-                }
-            };
-        }
-        None
-    }
-
-    /// Number of visible rows per value of the indexed column (no zeros), in value order,
-    /// through the bitmap index (Phase 7c spec, "Facet counts"): cardinalities for clean rows,
-    /// rechecks for dirty ones, then the transaction's own writes.
-    fn facet_counts_unguarded(&self, i: IndexId) -> Result<Vec<(Value, usize)>> {
-        let def = self.index_query(i, None)?;
-        let captured = self.index_capture(&def)?;
-        let column = def.column.index();
-        let ts = self.snapshot.read_ts;
-        let authority = self.authority_of(def.table);
-        let mut counts: BTreeMap<Value, i64> = BTreeMap::new();
-        let (mut candidates, mut rechecked, mut false_positives) = (0u64, 0, 0);
-        for (value, bits) in captured.bitmaps.iter() {
-            candidates += bits.len();
-            let dirty = bits & captured.dirty.as_ref();
-            let mut n = i64::try_from(bits.len() - dirty.len()).expect("fits");
-            for seq in &dirty {
-                rechecked += 1;
-                match authority.get(ts, RowId::new(PartitionId::ZERO, seq)) {
-                    Some(row) if row.values()[column] == *value => n += 1,
-                    _ => false_positives += 1,
-                }
-            }
-            *counts.entry(value.clone()).or_default() += n;
-        }
-        for ((_, id), op) in self
-            .writes
-            .range((def.table, RowId::new(PartitionId::ZERO, 0))..)
-            .take_while(|((t, _), _)| *t == def.table)
-        {
-            if let Some(row) = authority.get(ts, *id) {
-                *counts.entry(row.values()[column].clone()).or_default() -= 1;
-            }
-            if let WriteOp::Insert(row) | WriteOp::Update(row) = op {
-                *counts.entry(row.values()[column].clone()).or_default() += 1;
-            }
-        }
-        self.count_index_scan(
-            usize::try_from(candidates).unwrap_or(usize::MAX),
-            rechecked,
-            false_positives,
-        );
-        Ok(counts
-            .into_iter()
-            .filter(|(_, n)| *n > 0)
-            .map(|(v, n)| (v, usize::try_from(n).expect("positive")))
-            .collect())
-    }
-
-    /// The index lookup computed from the row store: the reference and fallback path.
-    fn lookup_by_scan_unguarded(&self, i: IndexId, value: &Value) -> Result<Vec<(RowId, Row)>> {
-        let def = self.index_query(i, Some(value))?;
-        let column = def.column.index();
-        let committed: Vec<(RowId, Row)> = self
-            .scan_committed(&*self.authority_of(def.table))
-            .into_iter()
-            .filter(|(_, row)| row.values()[column] == *value)
-            .collect();
-        Ok(overlay(committed, &self.writes, def.table, |row| {
-            row.values()[column] == *value
-        }))
-    }
-
-    /// The facet counts computed from the row store: the reference and fallback path.
-    fn facets_by_scan_unguarded(&self, i: IndexId) -> Result<Vec<(Value, usize)>> {
-        let def = self.index_query(i, None)?;
-        let committed = self.scan_committed(&*self.authority_of(def.table));
-        let rows = overlay(committed, &self.writes, def.table, |_| true);
-        Ok(facets(&rows, def.column.index()))
     }
 
     /// Inserts a row, allocating a new `RowId` once every check passed.
