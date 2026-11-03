@@ -136,3 +136,15 @@ Manifest part accepted with these clarifications ([Phase 13a spec](../specs/phas
 13. A CRC-valid manifest with an unknown format byte, entry kind or `kind_version` is
     unsupported: recovery fails with `Unsupported` instead of falling back past a manifest a
     newer binary wrote (Phase 13a code review of item 1).
+
+### Amendment note (Phase 13b work item 9, 2026-11-03)
+
+"When authorities hold back retention, the checkpointer checkpoints them" (WAL retention) is read
+for LSM tables as: a checkpoint flushes an LSM memtable once its table holds back
+`checkpoint_wal_bytes / 2` of WAL (and in the cases ADR 0014 amendment 13 lists); below that the
+memtable stays in the WAL and the table's `replay_from` stays below the manifest's
+`checkpoint_ts`. With the checkpoint task the WAL held back for LSM memtables stays below `1.5 ×
+checkpoint_wal_bytes` plus a segment. Carry-forward (amendment 6) raises `replay_from` only for
+components whose ticket does not keep the WAL. Decided by agent judgment (delegated
+2026-11-02), [Phase 13b spec](../specs/phase-13b-lsm-row-store.md) "Write amplification with
+checkpoints".
