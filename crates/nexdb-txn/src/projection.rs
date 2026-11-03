@@ -340,6 +340,17 @@ fn writer_of(sync: &mut SyncReps, p: ProjectionId) -> Option<&mut ProjectionWrit
         .downcast_mut::<ProjectionWriter>()
 }
 
+/// Follower registration attempts of one swap; the last copies the whole remaining tail under
+/// the commit section (code review of items 6 and 7, finding 2).
+pub(crate) const REGISTRATION_ATTEMPTS: u32 = 3;
+
+/// Run merges one projection task step installs at most.
+const MERGES_PER_STEP: usize = 8;
+
+/// Catch-up rounds of one registration attempt before it registers anyway (see
+/// [`REGISTRATION_ATTEMPTS`]).
+const CATCH_UP_ROUNDS: u32 = 8;
+
 /// The two generation swaps (Phase 11 spec, "Generation swaps").
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SwapRequest {
@@ -457,7 +468,10 @@ impl EngineInner {
     /// installed in O(runs) under the commit section. Returns whether one was installed.
     fn merge_projection_runs(&self, shared: &ProjectionShared) -> bool {
         let mut progress = false;
-        loop {
+        // At most `MERGES_PER_STEP` per task step: under sustained writes new runs keep
+        // arriving, and an unbounded loop would starve the step's compaction (found by the
+        // strengthened saturation test, code review of items 6 and 7, finding 2).
+        for _ in 0..MERGES_PER_STEP {
             let Some(root) = shared.rep.attached_root(&self.locks) else {
                 return progress;
             };
@@ -466,7 +480,9 @@ impl EngineInner {
             };
             drop(root);
             let inputs = u64::try_from(merged.inputs()).unwrap_or(u64::MAX);
-            let Some(mut section) = self.commit_section() else {
+            // Maintenance priority, as follower registrations (code review of items 6 and 7,
+            // finding 2): the install cannot starve behind the unfair commit mutex.
+            let Some(mut section) = self.maintenance_section() else {
                 return progress;
             };
             let mut retired = Retired::default();
@@ -486,6 +502,7 @@ impl EngineInner {
             self.sync_stats.max_run_install.fetch_max(inputs, Relaxed);
             progress = true;
         }
+        progress
     }
 
     /// One generation swap (Phase 11 spec, "Generation swaps", steps 1–5; the caller holds
@@ -549,10 +566,12 @@ impl EngineInner {
             GenerationBuild::start(&root0.delta, horizon, kind, shared.next_generation(), n);
         drop(root0);
         let mut rounds = 0u64;
+        let mut attempts = 0u32;
         let tail = loop {
             // 3. Catch up outside the section until a round copied at most N entries. No
             // commit-section step between rounds (a run-merge install there could wait long
             // on the unfair commit mutex while the gap grows); merges resume after the swap.
+            let mut attempt_rounds = 0u32;
             loop {
                 if shared.rep.epoch() != epoch {
                     return abandon(requested);
@@ -567,7 +586,12 @@ impl EngineInner {
                 rounds += 1;
                 #[cfg(test)]
                 Hooks::run(&shared.hooks.after_round, self);
-                if copied <= n {
+                attempt_rounds += 1;
+                // Also stop after `CATCH_UP_ROUNDS` rounds: when more than N entries arrive
+                // during every round (multi-row commits), the gap never falls to N, and the
+                // registration's last attempt copies what is left (code review of items 6
+                // and 7, finding 2).
+                if copied <= n || attempt_rounds >= CATCH_UP_ROUNDS {
                     break;
                 }
                 std::thread::yield_now();
@@ -586,16 +610,28 @@ impl EngineInner {
                 drop(section);
                 return abandon(requested);
             }
+            attempts += 1;
             match build.remaining(&w.delta) {
                 Err(_) => {
                     drop(section);
                     return abandon(requested);
                 }
-                Ok(behind) if behind > n => {
+                // After `REGISTRATION_ATTEMPTS - 1` attempts found more than N entries behind
+                // (commits already queued behind the waiting install can hold far more than N
+                // entries), the last attempt copies the whole remaining tail under the section
+                // so the swap cannot retry forever (code review of items 6 and 7, finding 2);
+                // its size is recorded apart (`max_forced_tail`).
+                Ok(behind) if behind > n && attempts < REGISTRATION_ATTEMPTS => {
                     drop(section);
                     stats.registration_retries.fetch_add(1, Relaxed);
                 }
                 Ok(behind) => {
+                    if behind > n {
+                        stats.forced_registrations.fetch_add(1, Relaxed);
+                        stats
+                            .max_forced_tail
+                            .fetch_max(u64::try_from(behind).unwrap_or(u64::MAX), Relaxed);
+                    }
                     let Ok(delta) = build.into_follower(&w.delta) else {
                         drop(section);
                         return abandon(requested);
@@ -611,8 +647,13 @@ impl EngineInner {
         };
         stats.follower_registrations.fetch_add(1, Relaxed);
         stats
-            .max_follower_tail
-            .fetch_max(u64::try_from(tail).unwrap_or(u64::MAX), Relaxed);
+            .max_registration_attempts
+            .fetch_max(u64::from(attempts), Relaxed);
+        if tail <= n {
+            stats
+                .max_follower_tail
+                .fetch_max(u64::try_from(tail).unwrap_or(u64::MAX), Relaxed);
+        }
         stats.swap_rounds.fetch_add(rounds, Relaxed);
         stats.max_swap_rounds.fetch_max(rounds, Relaxed);
         #[cfg(test)]

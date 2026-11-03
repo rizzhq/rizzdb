@@ -377,11 +377,12 @@ fn fresh_snapshots_are_covered_projection() {
         projection_ratio: 0.3,
         ..HistoryConfig::default()
     };
-    let mut checked = 0usize;
+    let (mut checked, mut unattached) = (0usize, 0usize);
     seed::for_each_seed(1_000, |s| {
         let ops = generate(s, &cfg);
         let engine = Engine::create(Arc::new(SimVfs::new(s)), projection_config()).unwrap();
         let p = common::ITEMS_PROJECTION;
+        let mut attached = false;
         let filter = nexdb_core::ValueRange {
             column: nexdb_core::ColumnId::new(2),
             lower: std::ops::Bound::Included(nexdb_core::Value::float(3.0)),
@@ -393,8 +394,14 @@ fn fresh_snapshots_are_covered_projection() {
             |target, i| {
                 let e = target.engine;
                 if e.projection_lifecycle(p) != Some(Lifecycle::Attached) {
+                    // Panic-free histories: once attached, a projection stays attached (code
+                    // review of items 6 and 7, finding 6); only steps before its first attach
+                    // are skipped.
+                    assert!(!attached, "op {i}: the projection left Attached, seed {s}");
+                    unattached += 1;
                     return;
                 }
+                attached = true;
                 let view = e.begin_read_only();
                 let column = view
                     .scan_projection(p, None)
@@ -409,7 +416,7 @@ fn fresh_snapshots_are_covered_projection() {
             },
         );
     });
-    eprintln!("fresh snapshots checked {checked}");
+    eprintln!("fresh snapshots checked {checked}, steps before attach {unattached}");
     if seed::env_seed().is_none() {
         assert!(checked >= 100_000, "fresh snapshots checked: {checked}");
     }
@@ -477,21 +484,39 @@ fn fresh_snapshots_are_covered_index() {
         index_ratio: 0.3,
         ..HistoryConfig::default()
     };
-    let (mut checked, mut unattached) = (0usize, 0usize);
+    let (mut checked, mut unattached, mut rebuilding) = (0usize, 0usize, 0usize);
     seed::for_each_seed(1_000, |s| {
         let ops = generate(s, &cfg);
         let mut model = Model::new();
         execute(&mut model, &ops);
         let engine = Engine::create(Arc::new(SimVfs::new(s)), config()).unwrap();
+        // Attached once, and whether a `RebuildIndex` since the last attached step explains
+        // a step that is not attached.
+        let (mut attached, mut rebuild_requested) = (false, false);
         execute_steps(
             &mut common::EngineTarget::new(&engine),
             &ops,
-            |target, _| {
+            |target, i| {
                 let e = target.engine;
+                if matches!(ops[i], nexdb_model::history::Op::RebuildIndex) {
+                    rebuild_requested = true;
+                }
                 if e.index_lifecycle(common::ITEMS_INDEX) != Some(SyncLifecycle::Attached) {
-                    unattached += 1;
+                    // Panic-free histories: once attached, the index leaves `Attached` only
+                    // after a rebuild request (code review of items 6 and 7, finding 6).
+                    if attached {
+                        assert!(
+                            rebuild_requested,
+                            "op {i}: the index left Attached without a rebuild request, seed {s}"
+                        );
+                        rebuilding += 1;
+                    } else {
+                        unattached += 1;
+                    }
                     return;
                 }
+                attached = true;
+                rebuild_requested = false;
                 let tx = e.begin_read_only();
                 let ts = tx.snapshot().read_ts;
                 let rows = model.scan_at(ITEMS, ts).unwrap();
@@ -521,7 +546,9 @@ fn fresh_snapshots_are_covered_index() {
             },
         );
     });
-    eprintln!("fresh snapshots checked {checked}, steps before attach {unattached}");
+    eprintln!(
+        "fresh snapshots checked {checked}, steps before attach {unattached}, during a requested rebuild {rebuilding}"
+    );
     if seed::env_seed().is_none() {
         assert!(checked >= 100_000, "fresh snapshots checked: {checked}");
     }

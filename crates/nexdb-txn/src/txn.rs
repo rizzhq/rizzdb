@@ -386,7 +386,16 @@ impl<'e> Txn<'e> {
     ///
     /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
     pub fn index_lookup(&self, i: IndexId, value: &Value) -> Result<Vec<(RowId, Row)>> {
-        self.guarded(None, || self.index_lookup_unguarded(i, value))
+        self.guarded(None, || self.index_lookup_unguarded(i, value, true))
+    }
+
+    /// [`Txn::index_lookup`] without the re-attach wait: `NotCovered` at once while the index
+    /// does not cover the snapshot (the automatic planner, which then falls back to the row
+    /// store; Phase 11 spec, "Queries during a rebuild").
+    ///
+    /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
+    pub fn try_index_lookup(&self, i: IndexId, value: &Value) -> Result<Vec<(RowId, Row)>> {
+        self.guarded(None, || self.index_lookup_unguarded(i, value, false))
     }
 
     /// The rows of [`Txn::index_lookup`] as a batch of `columns` (table columns, in this order)
@@ -394,7 +403,15 @@ impl<'e> Txn<'e> {
     ///
     /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
     pub fn index_scan(&self, i: IndexId, value: &Value, columns: &[ColumnId]) -> Result<Batch> {
-        self.guarded(None, || self.index_scan_unguarded(i, value, columns))
+        self.guarded(None, || self.index_scan_unguarded(i, value, columns, true))
+    }
+
+    /// [`Txn::index_scan`] without the re-attach wait (the automatic planner; see
+    /// [`Txn::try_index_lookup`]).
+    ///
+    /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
+    pub fn try_index_scan(&self, i: IndexId, value: &Value, columns: &[ColumnId]) -> Result<Batch> {
+        self.guarded(None, || self.index_scan_unguarded(i, value, columns, false))
     }
 
     /// Number of visible rows per value of the indexed column (no zeros), in value order,

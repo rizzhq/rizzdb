@@ -121,6 +121,12 @@ pub struct SyncStats {
     pub attach_retries: StdAtomicU64,
     /// Most records an attach applied under the commit section (≤ N).
     pub max_attach_records: StdAtomicU64,
+    /// Attaches that applied more than N records: the last of 3 attach attempts applies the
+    /// whole queue, so a handover cannot retry forever behind queued commits (code review of
+    /// items 6 and 7, finding 2).
+    pub forced_attaches: StdAtomicU64,
+    /// Most records one such forced attach applied under the commit section.
+    pub max_forced_attach_records: StdAtomicU64,
     /// Committers that waited for a maintenance install (maintenance priority).
     pub priority_waits: StdAtomicU64,
     /// Generation swaps installed (compactions and rewrites; Phase 11 spec, "Generation
@@ -139,6 +145,14 @@ pub struct SyncStats {
     pub registration_retries: StdAtomicU64,
     /// Most entries a follower registration copied under the commit section (≤ N).
     pub max_follower_tail: StdAtomicU64,
+    /// Registrations that copied more than N entries: the last of
+    /// `REGISTRATION_ATTEMPTS` (3) attempts copies the whole remaining tail, so a swap cannot
+    /// retry forever behind queued multi-row commits (code review of items 6 and 7, finding 2).
+    pub forced_registrations: StdAtomicU64,
+    /// Most entries one such forced registration copied under the commit section.
+    pub max_forced_tail: StdAtomicU64,
+    /// Most registration attempts one swap took (≤ 3).
+    pub max_registration_attempts: StdAtomicU64,
     /// Followers dropped after a panic in their append (the swap is retried later).
     pub followers_dropped: StdAtomicU64,
     /// Run merges installed.

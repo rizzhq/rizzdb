@@ -58,6 +58,13 @@ pub(crate) fn catch_up(
     }
 }
 
+/// Attach attempts of one handover attempt; the last applies the whole queue (code review of
+/// items 6 and 7, finding 2).
+const ATTACH_ATTEMPTS: u32 = 3;
+
+/// Catch-up rounds without a shrinking backlog after which the handover tries to attach.
+const STALLED_ROUNDS: u32 = 8;
+
 /// The outcome of [`try_attach`].
 pub(crate) enum Attach {
     /// Attached: the writer is in the commit section.
@@ -74,7 +81,8 @@ pub(crate) enum Attach {
 }
 
 /// Step 5 of the handover, under the commit section (`sync` and `subscriptions` are the
-/// section's): if `epoch` is current and at most `max` records are queued, applies them,
+/// section's): if `epoch` is current and at most `max` records are queued, applies them
+/// (more than `bound`, N, only on a handover's last attempt: counted as a forced attach),
 /// publishes the root, stores `Attached`, then `applied` (= `visible`), cancels the
 /// subscription and inserts the writer. Removes and cancels `sub` unless it returns
 /// [`Attach::Retry`].
@@ -88,6 +96,7 @@ pub(crate) fn try_attach(
     visible: Timestamp,
     epoch: u64,
     max: usize,
+    bound: usize,
     locks: &LockStats,
     stats: &SyncStats,
 ) -> Attach {
@@ -101,6 +110,7 @@ pub(crate) fn try_attach(
         return Attach::Retry(writer, applied);
     }
     let records = sub.take(max);
+    let stats_bound = bound;
     drop_subscription(subscriptions, sub);
     let tail = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         catch_up(&mut *writer, &mut applied, &records);
@@ -109,10 +119,15 @@ pub(crate) fn try_attach(
         sync.retired.push(writer);
         return Attach::Failed;
     }
-    stats.max_attach_records.fetch_max(
-        u64::try_from(records.len()).unwrap_or(u64::MAX),
-        StdOrdering::Relaxed,
-    );
+    let n = u64::try_from(records.len()).unwrap_or(u64::MAX);
+    if n > u64::try_from(stats_bound).unwrap_or(u64::MAX) {
+        stats.forced_attaches.fetch_add(1, StdOrdering::Relaxed);
+        stats
+            .max_forced_attach_records
+            .fetch_max(n, StdOrdering::Relaxed);
+    } else {
+        stats.max_attach_records.fetch_max(n, StdOrdering::Relaxed);
+    }
     // A panic here may come after the root was published: disconnect (code review of items
     // 1–5b, finding 4) instead of unwinding into the commit section, which would poison.
     let attached = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -248,8 +263,13 @@ impl EngineInner {
         ctl.set_lifecycle(Lifecycle::CatchingUp);
         let max = self.work_batch();
         let mut applied = tb;
+        let mut attempts = 0u32;
         loop {
-            // 4. Catch up outside the section until at most N records are behind.
+            // 4. Catch up outside the section until at most N records are behind, or the
+            // backlog stopped shrinking for `STALLED_ROUNDS` rounds (commits arrive as fast as
+            // the catch-up applies them; the last attach attempt takes what is left).
+            let mut last_behind = u64::MAX;
+            let mut stalled = 0u32;
             loop {
                 if sub.disconnected() || ctl.epoch() != epoch {
                     sub.cancel();
@@ -269,7 +289,25 @@ impl EngineInner {
                 if behind <= u64::try_from(max).unwrap_or(u64::MAX) {
                     break;
                 }
+                stalled = if behind >= last_behind {
+                    stalled + 1
+                } else {
+                    0
+                };
+                last_behind = behind;
+                if stalled >= STALLED_ROUNDS {
+                    break;
+                }
             }
+            attempts += 1;
+            // The last attempt applies the whole queue under the section, so the attach
+            // cannot retry forever behind queued commits (code review of items 6 and 7,
+            // finding 2, applied to the handover).
+            let limit = if attempts >= ATTACH_ATTEMPTS {
+                usize::MAX
+            } else {
+                max
+            };
             // 5. Attach under the commit section, with maintenance priority.
             build.before_attach(self);
             let Some(mut section) = self.maintenance_section() else {
@@ -287,6 +325,7 @@ impl EngineInner {
                     &sub,
                     visible,
                     epoch,
+                    limit,
                     max,
                     &self.locks,
                     &self.sync_stats,
@@ -992,6 +1031,7 @@ mod loom_tests {
                     &sub,
                     visible,
                     0,
+                    1,
                     1,
                     &locks,
                     &stats,

@@ -18,7 +18,7 @@
 //! keep-sets from the authority outside every other lock, and installs under the commit section
 //! (at most `work_batch` codes and [`PRUNE_INSTALL_CONTAINERS`] containers).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 use std::sync::atomic::AtomicUsize;
 
@@ -208,22 +208,54 @@ pub(crate) fn row_keeps_bounded(
     }
 }
 
+/// Values per page of [`ValueCodes`].
+const VALUE_PAGE: usize = 1_024;
+
 /// Value ↔ `u32` code, per index. Codes are never freed: an index interns at most `limit`
 /// distinct values over its lifetime (a rebuild starts afresh); exceeding it is an assertion,
-/// i.e. a disconnect (failure semantics).
+/// i.e. a disconnect (failure semantics). Freeing unused codes is a known gap (Phase 17).
+///
+/// Each value is stored once, in fixed pages of [`VALUE_PAGE`] (the commit section never
+/// reallocates value data, only the page table); the reverse map is a `BTreeMap` from the
+/// value's hash to its code(s), which grows by one node at a time instead of rehashing the
+/// whole map inside the commit section (code review of items 6 and 7, finding 3).
 pub(crate) struct ValueCodes {
-    values: Vec<Value>,
-    codes: HashMap<Value, u32>,
+    pages: Vec<Vec<Value>>,
+    len: u32,
+    by_hash: BTreeMap<u64, Codes>,
     limit: u32,
+}
+
+/// The codes of the values with one hash (more than one only on a collision).
+enum Codes {
+    One(u32),
+    Many(Vec<u32>),
+}
+
+/// A fixed-key hash of `v` (deterministic; collisions are resolved by comparing values).
+fn value_hash(v: &Value) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::hash::DefaultHasher::new();
+    v.hash(&mut h);
+    h.finish()
 }
 
 impl ValueCodes {
     /// No codes; at most `limit` (all below `u32::MAX`, the "none" code of [`LatestValues`]).
     pub fn new(limit: u32) -> Self {
         Self {
-            values: Vec::new(),
-            codes: HashMap::new(),
+            pages: Vec::new(),
+            len: 0,
+            by_hash: BTreeMap::new(),
             limit,
+        }
+    }
+
+    /// The code of `v`, if interned.
+    pub fn code_of(&self, v: &Value) -> Option<u32> {
+        match self.by_hash.get(&value_hash(v))? {
+            Codes::One(c) => (self.value(*c) == v).then_some(*c),
+            Codes::Many(cs) => cs.iter().copied().find(|c| self.value(*c) == v),
         }
     }
 
@@ -233,11 +265,11 @@ impl ValueCodes {
     ///
     /// If `limit` distinct values are interned already (caught as a failed apply or build).
     pub fn intern(&mut self, v: &Value) -> u32 {
-        if let Some(code) = self.codes.get(v) {
-            return *code;
+        if let Some(code) = self.code_of(v) {
+            return code;
         }
-        let code = u32::try_from(self.values.len())
-            .ok()
+        let hash = value_hash(v);
+        let code = Some(self.len)
             .filter(|c| *c < self.limit)
             .unwrap_or_else(|| {
                 panic!(
@@ -245,14 +277,33 @@ impl ValueCodes {
                     self.limit
                 )
             });
-        self.values.push(v.clone());
-        self.codes.insert(v.clone(), code);
+        if self.pages.last().is_none_or(|p| p.len() == VALUE_PAGE) {
+            self.pages.push(Vec::with_capacity(VALUE_PAGE));
+        }
+        self.pages
+            .last_mut()
+            .expect("a page with room")
+            .push(v.clone());
+        self.len += 1;
+        match self.by_hash.entry(hash) {
+            std::collections::btree_map::Entry::Vacant(e) => {
+                e.insert(Codes::One(code));
+            }
+            std::collections::btree_map::Entry::Occupied(mut e) => {
+                let codes = e.get_mut();
+                *codes = match codes {
+                    Codes::One(c) => Codes::Many(vec![*c, code]),
+                    Codes::Many(cs) => Codes::Many(cs.iter().copied().chain([code]).collect()),
+                };
+            }
+        }
         code
     }
 
     /// The value of `code`.
     pub fn value(&self, code: u32) -> &Value {
-        &self.values[code as usize]
+        let code = code as usize;
+        &self.pages[code / VALUE_PAGE][code % VALUE_PAGE]
     }
 }
 
@@ -589,7 +640,16 @@ impl IndexWriter {
                     crate::synchronous::INJECTED_PANIC
                 );
             }
-            let clean = since <= interpret_at && (reclaimed || keep.settled) && !stopped;
+            // Codes kept by an earlier install of this pass (the in-row cursor split the row)
+            // were judged against an older keep-set: the row is clean only if this keep-set
+            // keeps every code still listed (code review of items 6 and 7, finding 1).
+            let codes = &self.codes;
+            let all_kept = self
+                .dirty_values
+                .get(&seq)
+                .is_none_or(|left| left.iter().all(|c| keep.values.contains(codes.value(*c))));
+            let clean =
+                since <= interpret_at && (reclaimed || keep.settled) && all_kept && !stopped;
             if clean && items > 0 && done.containers >= max_containers {
                 stopped = true; // the D removal goes to the next install
             }
@@ -834,7 +894,8 @@ impl EngineInner {
             debug_assert!(keeps.examined >= 1, "a non-empty batch makes progress");
             let rows = &batch[..keeps.examined.clamp(1, batch.len())];
             // 3. The install.
-            let Some(mut guard) = self.commit_section() else {
+            // Maintenance priority (code review of items 6 and 7, finding 2).
+            let Some(mut guard) = self.maintenance_section() else {
                 return pruned; // poisoned
             };
             let section = &mut *guard;
@@ -1031,25 +1092,27 @@ impl Txn<'_> {
     /// commit). The forced path: while the index is being rebuilt after a failure, waits up to
     /// `EngineConfig::reattach_wait` for the re-attach (Phase 11 spec, "Queries during a
     /// rebuild"), else `NotCovered` at once.
-    fn index_capture(&self, def: &IndexDef) -> Result<LiveRoot<IndexRoot>> {
+    fn index_capture(&self, def: &IndexDef, wait: bool) -> Result<LiveRoot<IndexRoot>> {
         let shared = self
             .engine
             .index_state(def.id)
             .ok_or(Error::UnknownIndex { index: def.id })?;
         let ts = self.snapshot.read_ts;
-        shared
-            .rep
-            .covered_or_wait(
+        let covered = if wait {
+            shared.rep.covered_or_wait(
                 &self.engine.locks,
                 ts,
                 self.engine.clock(),
                 self.engine.config.reattach_wait,
             )
-            .map_err(|coverage| Error::NotCovered {
-                table: def.table,
-                requested: ts,
-                coverage,
-            })
+        } else {
+            shared.rep.covered(&self.engine.locks, ts)
+        };
+        covered.map_err(|coverage| Error::NotCovered {
+            table: def.table,
+            requested: ts,
+            coverage,
+        })
     }
 
     /// Committed rows holding `value` at `read_ts`, ascending, without the rows this
@@ -1120,13 +1183,16 @@ impl Txn<'_> {
 
     /// Rows whose current value in the indexed column equals `value`, in `RowId` order, through
     /// the bitmap index (ADR 0008); `NotCovered` if the index cannot answer this snapshot.
+    /// `wait`: a forced query waits for a re-attach after a failure (`reattach_wait`); the
+    /// automatic planner does not (Phase 11 spec, "Queries during a rebuild").
     pub(crate) fn index_lookup_unguarded(
         &self,
         i: IndexId,
         value: &Value,
+        wait: bool,
     ) -> Result<Vec<(RowId, Row)>> {
         let def = self.index_query(i, Some(value))?;
-        let captured = self.index_capture(&def)?;
+        let captured = self.index_capture(&def, wait)?;
         let ts = self.snapshot.read_ts;
         let authority = self.authority_of(def.table);
         let committed: Vec<(RowId, Row)> = self
@@ -1152,9 +1218,10 @@ impl Txn<'_> {
         i: IndexId,
         value: &Value,
         columns: &[ColumnId],
+        wait: bool,
     ) -> Result<Batch> {
         let def = self.index_query(i, Some(value))?;
-        let captured = self.index_capture(&def)?;
+        let captured = self.index_capture(&def, wait)?;
         let table = self.table_def(def.table)?;
         let projections: Vec<ProjectionDef> = self
             .projections_of(def.table)
@@ -1226,7 +1293,7 @@ impl Txn<'_> {
     /// rechecks for dirty ones, then the transaction's own writes.
     pub(crate) fn facet_counts_unguarded(&self, i: IndexId) -> Result<Vec<(Value, usize)>> {
         let def = self.index_query(i, None)?;
-        let captured = self.index_capture(&def)?;
+        let captured = self.index_capture(&def, true)?;
         let column = def.column.index();
         let ts = self.snapshot.read_ts;
         let authority = self.authority_of(def.table);
@@ -1430,7 +1497,7 @@ mod tests {
             for (value, bits) in w.root.bitmaps.iter() {
                 for seq in bits.iter() {
                     if let Some(codes) = w.dirty_values.get(&seq) {
-                        let code = w.codes.codes[value];
+                        let code = w.codes.code_of(value).unwrap();
                         assert!(
                             codes.contains(&code),
                             "row {seq}: bit {value:?} not in codes"
@@ -1643,6 +1710,60 @@ mod tests {
     }
 
     use std::sync::atomic::Ordering::Relaxed as StdRelaxed;
+
+    /// Code review of items 6 and 7, finding 1: a row whose codes are split across two
+    /// installs of one pass (one code per install) keeps code `11` in the first install; if the
+    /// second install's keep-set no longer keeps `11` (here a crafted keep-set that reports the
+    /// row reclaimed), the row must stay in D with its bit, for a later pass to judge the code
+    /// again (fails without the "every remaining code is kept" check). Through the protocol
+    /// the keep-set of an unchanged row cannot shrink between installs (see the review log),
+    /// so this drives `install_prune` directly.
+    #[test]
+    fn a_split_row_leaves_d_only_if_the_last_keep_set_keeps_every_code() {
+        let e = engine(1);
+        attach(&e);
+        put(&e, 1, 11); // code 0
+        put(&e, 1, 10); // code 1
+        put(&e, 1, 11); // codes {0, 1}, latest 11
+        let horizon = e.visible_ts();
+        let s = shared(&e);
+        let root = s.rep.covered(&e.locks, horizon).unwrap();
+        let batch = select_batch(&root, horizon, &PruneCursor::default(), 8);
+        drop(root);
+        let seq = batch[0].1;
+        let keeps = row_keeps_bounded(&*e.authority(T).unwrap(), &s.def, horizon, &[seq], 8);
+        let (cursor, done) = with_writer(&e, |w| {
+            w.install_prune(horizon, &batch, &keeps, PruneCursor::default(), 1, 64)
+        });
+        assert_eq!(done.codes, 1, "code 0 (11) kept");
+        assert!(cursor.in_row.is_some(), "split inside the row");
+        let reclaimed = Keeps {
+            captured: keeps.captured,
+            pruned_at: keeps.pruned_at,
+            examined: 1,
+            rows: BTreeMap::new(),
+        };
+        let (_, done) = with_writer(&e, |w| {
+            w.install_prune(horizon, &batch, &reclaimed, cursor, 1, 64)
+        });
+        assert_eq!(done.codes, 1, "code 1 (10) removed");
+        with_writer(&e, |w| {
+            assert!(w.root.dirty.contains(seq), "11 is not in the last keep-set");
+            assert!(
+                w.root
+                    .bitmaps
+                    .get(&Value::Int64(11))
+                    .is_some_and(|b| b.contains(seq))
+            );
+            assert!(w.root.bitmaps.get(&Value::Int64(10)).is_none());
+        });
+        // The next pass, with the real keep-sets, settles the row.
+        prune_pass(&e, e.visible_ts(), || {});
+        assert!(check_superset(&e, e.visible_ts()));
+        check_writer(&e);
+        let root = s.rep.covered(&e.locks, e.visible_ts()).unwrap();
+        assert!(!root.dirty.contains(seq));
+    }
 
     /// Hot row: one row updated through `values` distinct indexed values under a pin, then the
     /// pin released and GC run: every install handles at most `work_batch` codes and copies at
@@ -1929,7 +2050,17 @@ mod tests {
             forced,
             Err(Error::NotCovered { coverage: None, .. })
         ));
+        // The automatic planner's variants do not wait (the clock is not advanced here: a
+        // wait would never end; code review of items 6 and 7, finding 5).
         let tx = e.begin_read_only();
+        assert!(matches!(
+            tx.try_index_lookup(I, &Value::Int64(2)),
+            Err(Error::NotCovered { coverage: None, .. })
+        ));
+        assert!(matches!(
+            tx.try_index_scan(I, &Value::Int64(2), &[ColumnId::ZERO]),
+            Err(Error::NotCovered { coverage: None, .. })
+        ));
         assert_eq!(tx.lookup_by_scan(I, &Value::Int64(2)).unwrap().len(), 2);
         drop(tx);
         // The task schedules the rebuild after the backoff (10 ms), then rebuilds.

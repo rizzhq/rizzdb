@@ -521,31 +521,43 @@ fn compaction_builds_are_cancelled_asynchronously() {
     }
 }
 
-/// Exit criterion 7 (saturation): with W = 16 unpaced writers on one table, a requested
-/// compaction and a forced rewrite both install, each within one registration retry, with
-/// committers yielding to the waiting install (maintenance priority); the follower tail stays
-/// within N.
+/// Exit criterion 7 (saturation), strengthened by the code review of items 6 and 7 (finding
+/// 2): W = 16 unpaced writers committing 100-row updates (N = 64 here, so every commit holds
+/// more than N entries) plus one writer committing 300-row updates; a requested compaction
+/// and a forced rewrite both install, each within `REGISTRATION_ATTEMPTS` (3) registration
+/// attempts (the last copies the whole tail), with committers yielding to the waiting install
+/// (maintenance priority). An index created under the same load attaches through the
+/// handover, and GC's prune installs run against the writers.
 #[test]
 fn swaps_install_under_saturation() {
+    const KEYS: i64 = 16 * 100 + 300;
     let e = engine(EngineConfig {
         work_batch: 64,
         ..EngineConfig::default()
     });
-    for k in 0..64 {
-        put(&e, k, 0);
+    let mut tx = e.begin();
+    for k in 0..KEYS {
+        tx.insert(T, row(k, 0)).unwrap();
     }
+    tx.commit().unwrap();
     attach(&e);
     let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let writers: Vec<_> = (0..16)
+    let writers: Vec<_> = (0..17i64)
         .map(|w| {
             let (inner, done) = (e.inner.clone(), done.clone());
             std::thread::spawn(move || {
+                let keys = if w < 16 {
+                    w * 100..(w + 1) * 100
+                } else {
+                    1_600..KEYS
+                };
                 let mut v = 0;
                 while !done.load(Relaxed) {
                     let mut tx = inner.begin();
-                    let k = (w * 4 + v % 4) % 64;
-                    if let Some((id, _)) = tx.get_by_pk(T, &Value::Int64(k)).unwrap() {
-                        tx.update(T, id, row(k, v)).unwrap();
+                    for k in keys.clone() {
+                        if let Some((id, _)) = tx.get_by_pk(T, &Value::Int64(k)).unwrap() {
+                            tx.update(T, id, row(k, v)).unwrap();
+                        }
                     }
                     let _ = tx.commit();
                     v += 1;
@@ -553,28 +565,39 @@ fn swaps_install_under_saturation() {
             })
         })
         .collect();
-    while e.visible_ts().get() < 2_000 {
+    while e.visible_ts().get() < 200 {
         std::thread::yield_now();
     }
     let s = shared(&e);
     let started = std::time::Instant::now();
+    let deadline = |what: &str| {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{what} starved under saturation"
+        );
+    };
     // Compactions until a committer was seen yielding to a waiting install (the window is
     // short), then a forced rewrite; every swap installs.
     let mut compactions = 0;
     while compactions == 0 || stat(&e.sync_stats().priority_waits) == 0 {
         assert!(e.swap_projection(&s, SwapRequest::Compact { requested: true }));
         compactions += 1;
-        assert!(
-            started.elapsed() < Duration::from_secs(10),
-            "no priority wait"
-        );
+        deadline("compaction");
     }
     while e.projection_stats().rewrites.load(Relaxed) == 0 {
         e.gc(); // the rewrite rule fires once half the log is reclaimable
-        assert!(
-            started.elapsed() < Duration::from_secs(10),
-            "rewrite starved"
-        );
+        deadline("rewrite");
+        std::thread::yield_now();
+    }
+    // A handover attach under the same load, then GC prune installs.
+    let (i, _) = e.create_index("i", T, ColumnId::ZERO).unwrap();
+    while e.index_lifecycle(i) != Some(RepLifecycle::Attached) {
+        e.maintain();
+        deadline("index attach");
+    }
+    while stat(&e.sync_stats().prune_installs) == 0 {
+        e.gc();
+        deadline("index prune");
         std::thread::yield_now();
     }
     done.store(true, Relaxed);
@@ -582,21 +605,36 @@ fn swaps_install_under_saturation() {
         w.join().unwrap();
     }
     let st = e.sync_stats();
-    assert_eq!(e.projection_stats().compactions.load(Relaxed), compactions);
-    assert_eq!(stat(&st.swaps), compactions as u64 + 1);
+    // `maintain()` (for the index attach) may also run the forced compaction rule.
+    let installed = e.projection_stats().compactions.load(Relaxed);
+    assert!(installed >= compactions);
+    assert_eq!(
+        stat(&st.swaps),
+        (installed + e.projection_stats().rewrites.load(Relaxed)) as u64
+    );
     assert_eq!(stat(&st.swaps_abandoned), 0);
     assert!(
-        stat(&st.registration_retries) <= stat(&st.swaps),
-        "at most 2 attempts each"
+        stat(&st.max_registration_attempts) <= u64::from(REGISTRATION_ATTEMPTS),
+        "at most 3 attempts per swap"
     );
     assert!(stat(&st.max_follower_tail) <= 64);
+    assert!(stat(&st.attaches) >= 2, "projection and index attached");
     eprintln!(
-        "compactions {compactions}, retries {}, max rounds {}, priority waits {}",
+        "compactions {compactions}, retries {}, forced registrations {} (max tail {}), max rounds {}, priority waits {}, attach retries {}, prune installs {}",
         stat(&st.registration_retries),
+        stat(&st.forced_registrations),
+        stat(&st.max_forced_tail),
         stat(&st.max_swap_rounds),
-        stat(&st.priority_waits)
+        stat(&st.priority_waits),
+        stat(&st.attach_retries),
+        stat(&st.prune_installs),
     );
     assert_exact_at(&e, e.visible_ts());
+    let tx = e.begin_read_only();
+    assert_eq!(
+        tx.index_lookup(i, &Value::Int64(7)).unwrap(),
+        tx.lookup_by_scan(i, &Value::Int64(7)).unwrap()
+    );
 }
 
 /// Without an executor, `wait_for_coverage` right after a disconnect waits out the rebuild
@@ -613,6 +651,28 @@ fn waiting_after_a_disconnect_waits_out_the_backoff() {
     let failed = put(&e, 1, 1);
     assert_eq!(failed, Timestamp::new(4));
     assert_eq!(shared(&e).rep.lifecycle(), RepLifecycle::Disconnected);
+    attach(&e);
+    assert_exact_at(&e, e.visible_ts());
+}
+
+/// Code review of items 6 and 7, finding 4: waiting for coverage of a `Failed` projection
+/// returns `false` (it is not rebuilt until requested) instead of panicking as if idle
+/// maintenance could not cover; `rebuild_projection` makes it coverable again.
+#[test]
+fn waiting_for_a_failed_projection_returns_false() {
+    quiet_injected_panics();
+    let e = engine(EngineConfig {
+        inject_rep_panic: Some((RepId::Projection(P), Timestamp::new(4))),
+        max_rebuilds: 1,
+        ..EngineConfig::default()
+    });
+    put(&e, 0, 0); // commit 3
+    attach(&e);
+    assert_eq!(put(&e, 1, 1), Timestamp::new(4));
+    while e.maintain() == crate::Step::Progress {}
+    assert_eq!(shared(&e).rep.lifecycle(), RepLifecycle::Failed);
+    assert!(!e.wait_for_coverage(P, e.visible_ts(), Duration::from_secs(5)));
+    e.rebuild_projection(P);
     attach(&e);
     assert_exact_at(&e, e.visible_ts());
 }
