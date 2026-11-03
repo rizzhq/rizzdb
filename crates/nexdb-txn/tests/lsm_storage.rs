@@ -1048,7 +1048,10 @@ fn a_panicked_checkpoint_task_hands_its_checkpoints_to_the_storage_tasks() {
     let panics = x.panics();
     assert_eq!(panics.len(), 1, "{panics:?}");
     assert!(panics[0].contains("injected"), "{panics:?}");
-    assert!(!e.lsm_status(t).unwrap().has_entry);
+    // No assertion that the table is still entry-less here: a storage task may already have
+    // run the due checkpoint the dead task left (the hand-over under test), which made this
+    // assertion fail about once in 30 runs with tiny settings (found in Phase 13b item 8's
+    // definition-of-done run).
     for k in 100..200 {
         insert(&e, t, k * 3..k * 3 + 3);
     }

@@ -1610,6 +1610,12 @@ Clarifications made during implementation (added by implementation commits).
    disk until the next checkpoint's cleanup (2.1–2.3× the named run bytes in the 4× run); LSM
    point reads cost 5–20× the reference's (a miss decodes a whole block), saturated commits
    18 k/s against 41 k/s.
+8. **Test race fixed:** `lsm_storage.rs`
+   `a_panicked_checkpoint_task_hands_its_checkpoints_to_the_storage_tasks` asserted the table
+   still entry-less right after the checkpoint task's panic, but a storage task may already
+   have run the handed-over checkpoint (1 failure in 30 runs with `NEXDB_LSM_TINY=1`, found in
+   this item's definition-of-done run); the assertion is removed, the hand-over is still
+   asserted (30/30 after the fix).
 
 ## Review log
 
