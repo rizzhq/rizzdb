@@ -654,7 +654,7 @@ pub struct LockLine {
 }
 
 /// The lock statistics accumulated between `before` and `after` (maxima are since start).
-fn lock_lines(
+pub(crate) fn lock_lines(
     before: &[(nexdb_txn::LockClass, nexdb_txn::LockStatsSnapshot)],
     after: Vec<(nexdb_txn::LockClass, nexdb_txn::LockStatsSnapshot)>,
 ) -> Vec<LockLine> {

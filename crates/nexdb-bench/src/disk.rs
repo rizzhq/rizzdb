@@ -1,0 +1,296 @@
+//! The real-disk commit measurement (Phase 10 spec, "Group commit decision"; RFC question 8):
+//! `StdVfs` on a real directory, saturated and paced single-row commits, the validity gate
+//! and the decision rule.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use nexdb_core::{DataType, Value};
+use nexdb_txn::Engine;
+use nexdb_txn::testing::ShadowValidator;
+use rand::{Rng, SeedableRng};
+use rand_chacha::ChaCha8Rng;
+
+use crate::experiments::{lock_lines, percentile};
+
+/// One run of the real-disk commit measurement (Phase 10 spec, "Group commit decision").
+#[derive(Debug, Default, Clone)]
+pub struct DiskRun {
+    /// Writer threads.
+    pub writers: usize,
+    /// Commits per second achieved.
+    pub commits_per_s: f64,
+    /// `commit()` call p50 / p99 / p99.9.
+    pub commit: [Duration; 3],
+    /// Commit-section hold mean and p99 (log2 bucket upper bound).
+    pub section: [Duration; 2],
+    /// `sync_data` p50 / mean / p99.
+    pub sync: [Duration; 3],
+    /// Mean `sync_data` / mean commit-section hold.
+    pub fsync_share: f64,
+}
+
+/// The real-disk commit measurement and its outcome.
+#[derive(Debug, Default)]
+pub struct DiskReport {
+    /// CPU, and the device and file system of the directory (from `/proc/mounts`).
+    pub environment: String,
+    /// Validity gate: `sync_data` p50 at W = 1 with small rows, and with 16 KiB rows.
+    pub gate_sync_p50: [Duration; 2],
+    /// Whether the device seems to honor `fsync` (gate passed).
+    pub valid: bool,
+    /// Why the gate tripped, if it did.
+    pub gate_reason: Option<String>,
+    /// A: saturated runs, W in {1, 2, 4, 8, 16}.
+    pub saturated: Vec<DiskRun>,
+    /// B: 8 writers paced at 1 000 commits/s in total.
+    pub paced: DiskRun,
+    /// The outcome of the decision rule.
+    pub outcome: String,
+}
+
+fn disk_table(name: &str) -> nexdb_core::TableDefInput {
+    let col = |name: &str, data_type| nexdb_core::ColumnDef {
+        name: name.to_owned(),
+        data_type,
+        nullable: false,
+    };
+    nexdb_core::TableDefInput {
+        name: name.to_owned(),
+        columns: vec![
+            col("k", DataType::Int64),
+            col("v", DataType::Int64),
+            col("pad", DataType::Text),
+        ],
+        primary_key: nexdb_core::ColumnId::ZERO,
+    }
+}
+
+fn disk_row(k: i64, v: i64, pad: &Arc<str>) -> nexdb_core::Row {
+    nexdb_core::Row::new(vec![
+        Value::Int64(k),
+        Value::Int64(v),
+        Value::Text(pad.clone()),
+    ])
+}
+
+/// Single-row updates on `table`'s keys `0..keys`, each writer its own key range (no
+/// conflicts), with GC every 100 ms and a checkpoint every 10 s; paced at `rate` commits/s in
+/// total if given.
+#[allow(clippy::cast_precision_loss)]
+fn disk_run(
+    engine: &Engine,
+    table: nexdb_core::TableId,
+    keys: i64,
+    writers: usize,
+    window: Duration,
+    rate: Option<f64>,
+    pad: &Arc<str>,
+) -> DiskRun {
+    let locks0 = engine.lock_stats();
+    let sync0 = engine.wal_sync_stats().expect("not poisoned");
+    let done = AtomicBool::new(false);
+    let samples: Mutex<Vec<Duration>> = Mutex::new(Vec::new());
+    let started = Instant::now();
+    std::thread::scope(|scope| {
+        for w in 0..writers {
+            let (done, samples) = (&done, &samples);
+            scope.spawn(move || {
+                let span = keys / writers as i64;
+                let lo = w as i64 * span;
+                let mut rng = ChaCha8Rng::seed_from_u64(w as u64);
+                let interval = rate.map(|r| Duration::from_secs_f64(writers as f64 / r));
+                // Paced writers start staggered by `interval / writers`, so the total rate
+                // arrives evenly instead of in bursts of `writers` commits.
+                let mut intended = Instant::now()
+                    + interval.map_or(Duration::ZERO, |i| i.mul_f64(w as f64 / writers as f64));
+                let mut local = Vec::new();
+                while !done.load(Ordering::Acquire) {
+                    if let Some(interval) = interval {
+                        intended += interval;
+                        if let Some(wait) = intended.checked_duration_since(Instant::now()) {
+                            std::thread::sleep(wait);
+                        }
+                    }
+                    let k = lo + rng.random_range(0..span.max(1));
+                    let mut tx = engine.begin();
+                    let (rid, old) = tx
+                        .get_by_pk(table, &Value::Int64(k))
+                        .expect("read")
+                        .expect("loaded");
+                    let Value::Int64(v) = old.values()[1] else {
+                        panic!("v")
+                    };
+                    tx.update(table, rid, disk_row(k, v + 1, pad))
+                        .expect("update");
+                    let t = Instant::now();
+                    tx.commit().expect("commit");
+                    local.push(t.elapsed());
+                }
+                samples.lock().expect("samples").extend(local);
+            });
+        }
+        scope.spawn(|| {
+            let mut last_ckpt = Instant::now();
+            while started.elapsed() < window {
+                std::thread::sleep(Duration::from_millis(100));
+                engine.gc();
+                if last_ckpt.elapsed() >= Duration::from_secs(10) {
+                    engine.checkpoint().expect("checkpoint");
+                    last_ckpt = Instant::now();
+                }
+            }
+            done.store(true, Ordering::Release);
+        });
+    });
+    let elapsed = started.elapsed().as_secs_f64();
+    let samples = samples.into_inner().expect("samples");
+    let sync = engine.wal_sync_stats().expect("not poisoned").since(&sync0);
+    let lines = lock_lines(&locks0, engine.lock_stats());
+    let section = lines
+        .iter()
+        .find(|l| l.class == "Commit")
+        .map_or([Duration::ZERO; 2], |l| [l.hold_mean, l.hold[1]]);
+    let fsync_share = sync.mean().as_secs_f64() / section[0].as_secs_f64().max(1e-12);
+    DiskRun {
+        writers,
+        commits_per_s: samples.len() as f64 / elapsed,
+        commit: [
+            percentile(&samples, 50.0),
+            percentile(&samples, 99.0),
+            percentile(&samples, 99.9),
+        ],
+        section,
+        sync: [sync.quantile(0.5), sync.mean(), sync.quantile(0.99)],
+        fsync_share,
+    }
+}
+
+/// CPU count and architecture, and the mount (device, file system, options) holding `dir`.
+#[allow(clippy::disallowed_methods)] // the harness reads /proc, not engine code
+fn environment(dir: &std::path::Path) -> String {
+    let cpus = std::thread::available_parallelism().map_or(0, std::num::NonZero::get);
+    let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let mount = std::fs::read_to_string("/proc/mounts")
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            (f.len() >= 4 && dir.starts_with(f[1])).then(|| {
+                let options: String = f[3].chars().take(60).collect();
+                (
+                    f[1].len(),
+                    format!("{} on {} type {} ({options})", f[0], f[1], f[2]),
+                )
+            })
+        })
+        .max_by_key(|(len, _)| *len)
+        .map_or_else(|| "unknown mount".to_owned(), |(_, m)| m);
+    format!("{cpus} CPUs ({}), {mount}", std::env::consts::ARCH)
+}
+
+/// The real-disk commit measurement (Phase 10 spec, "Group commit decision"): `StdVfs` in
+/// `dir` (a real directory, not tmpfs), a 100 000-row table; the validity gate first, then
+/// A (saturated, W in {1, 2, 4, 8, 16}, `seconds` each) and B (8 writers paced at 1 000
+/// commits/s, `paced_seconds`), and the decision rule.
+///
+/// # Panics
+///
+/// On engine errors.
+#[cfg(unix)]
+#[allow(clippy::too_many_lines)]
+pub fn commit_disk(dir: &std::path::Path, seconds: u64, paced_seconds: u64) -> DiskReport {
+    let vfs = Arc::new(nexdb_log::StdVfs::new(dir).expect("directory"));
+    let config = nexdb_txn::EngineConfig {
+        lock_stats: true,
+        ..nexdb_txn::EngineConfig::default()
+    };
+    let engine = Engine::create(vfs, config).expect("create (the directory must be empty)");
+    let _validator = ShadowValidator::attach(&engine).expect("shadow validator");
+    let (items, _) = engine.create_table(disk_table("kv")).expect("table");
+    let (padded, _) = engine.create_table(disk_table("padded")).expect("table");
+    let small: Arc<str> = Arc::from("");
+    let big: Arc<str> = Arc::from("x".repeat(16 << 10));
+    const ROWS: i64 = 100_000;
+    for chunk in 0..ROWS / 1_000 {
+        let mut tx = engine.begin();
+        for k in chunk * 1_000..(chunk + 1) * 1_000 {
+            tx.insert(items, disk_row(k, 0, &small)).expect("insert");
+        }
+        tx.commit().expect("load");
+    }
+    let mut tx = engine.begin();
+    for k in 0..100 {
+        tx.insert(padded, disk_row(k, 0, &big)).expect("insert");
+    }
+    tx.commit().expect("load");
+    engine.checkpoint().expect("checkpoint");
+    let window = Duration::from_secs(seconds);
+    // Validity gate (review finding 6): W = 1 with small rows, then with 16 KiB rows.
+    let gate_window = Duration::from_secs(seconds.min(5));
+    let small_run = disk_run(&engine, items, ROWS, 1, gate_window, None, &small);
+    let big_run = disk_run(&engine, padded, 100, 1, gate_window, None, &big);
+    let mut report = DiskReport {
+        environment: environment(dir),
+        gate_sync_p50: [small_run.sync[0], big_run.sync[0]],
+        ..DiskReport::default()
+    };
+    let (p_small, p_big) = (
+        small_run.sync[0].as_secs_f64(),
+        big_run.sync[0].as_secs_f64(),
+    );
+    report.gate_reason = if small_run.sync[0] < Duration::from_micros(50) {
+        Some(format!(
+            "sync_data p50 at W = 1 is {:?} < 50 µs",
+            small_run.sync[0]
+        ))
+    } else if (p_big - p_small).abs() <= 0.1 * p_small {
+        Some(format!(
+            "16 KiB rows: sync_data p50 {:?} within 10 % of {:?}",
+            big_run.sync[0], small_run.sync[0]
+        ))
+    } else {
+        None
+    };
+    report.valid = report.gate_reason.is_none();
+    for writers in [1, 2, 4, 8, 16] {
+        let run = disk_run(&engine, items, ROWS, writers, window, None, &small);
+        println!("A W={writers}: {run:?}");
+        report.saturated.push(run);
+    }
+    report.paced = disk_run(
+        &engine,
+        items,
+        ROWS,
+        8,
+        Duration::from_secs(paced_seconds),
+        Some(1_000.0),
+        &small,
+    );
+    println!("B: {:?}", report.paced);
+    report.outcome = if report.valid {
+        let w8 = &report.saturated[3];
+        let b = &report.paced;
+        let b_misses = b.commits_per_s < 950.0 || b.commit[1] > Duration::from_millis(5);
+        let low_headroom = w8.commits_per_s < 2_000.0;
+        let mut outcome = if w8.fsync_share >= 0.5 && (b_misses || low_headroom) {
+            "adopt group commit (ADR, spec amendment and a work item before Phase 11)".to_owned()
+        } else if b_misses {
+            "do not adopt: B misses the target but the fsync share is below 50 %; record a \
+             finding with the attribution"
+                .to_owned()
+        } else {
+            "do not adopt: the target is met with headroom".to_owned()
+        };
+        if w8.sync[2] > Duration::from_millis(5) {
+            outcome.push_str("; sync_data p99 alone exceeds 5 ms (hardware limit)");
+        }
+        outcome
+    } else {
+        "nothing decided: the device does not seem to honor fsync; group commit stays off and \
+         the measurement is repeated on the user's host (P1 joint review)"
+            .to_owned()
+    };
+    report
+}

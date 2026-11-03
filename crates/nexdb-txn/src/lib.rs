@@ -550,6 +550,12 @@ impl EngineInner {
         self.locks.snapshot()
     }
 
+    /// Durations of the WAL's `sync_data` calls since open (measurement; Phase 10 spec,
+    /// "Group commit decision"). Takes the commit mutex; `None` if it is poisoned.
+    pub fn wal_sync_stats(&self) -> Option<nexdb_log::wal::SyncStats> {
+        Some(self.commit_section()?.durable.wal_sync_stats().clone())
+    }
+
     /// **Test only:** the rows and keys in the recent-change table (ADR 0017). Takes the
     /// commit mutex; `None` if it is poisoned.
     #[doc(hidden)]

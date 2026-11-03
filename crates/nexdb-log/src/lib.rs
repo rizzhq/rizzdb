@@ -143,6 +143,12 @@ impl Durable {
     pub fn recovery_report(&self) -> &RecoveryReport {
         &self.report
     }
+
+    /// Durations of the WAL's `sync_data` calls since open (measurement; Phase 10 spec,
+    /// "Group commit decision").
+    pub fn wal_sync_stats(&self) -> &wal::SyncStats {
+        self.wal.sync_stats()
+    }
 }
 
 /// The P0 facade: [`Durable`], a full [`DurableState`] mirror and checkpoints written from the

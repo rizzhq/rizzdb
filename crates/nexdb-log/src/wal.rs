@@ -1,6 +1,7 @@
 //! WAL segments: writer and reader (ADR 0002, 0018; Phase 1 spec, "WAL"; Phase 9 spec).
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use nexdb_core::{Error, Result, Timestamp};
 
@@ -368,6 +369,110 @@ pub fn read_wal(vfs: &dyn Vfs, after: Timestamp) -> Result<WalScan> {
     Ok(scan)
 }
 
+/// Sub-buckets per power of two of [`SyncStats`]'s histogram.
+const SYNC_SUB: usize = 16;
+/// Powers of two of [`SyncStats`]'s histogram (nanoseconds up to about 69 s).
+const SYNC_OCTAVES: usize = 36;
+
+/// Durations of the WAL's `sync_data` calls (Phase 10 spec, "Group commit decision"):
+/// count, total and a log2 histogram in nanoseconds with 16 linear sub-buckets per power of
+/// two (quantiles within about 4 %). Measurement only.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SyncStats {
+    /// Number of syncs.
+    pub count: u64,
+    /// Sum of their durations.
+    pub total: Duration,
+    /// Longest sync.
+    pub max: Duration,
+    histogram: Vec<u64>,
+}
+
+impl Default for SyncStats {
+    fn default() -> Self {
+        Self {
+            count: 0,
+            total: Duration::ZERO,
+            max: Duration::ZERO,
+            histogram: vec![0; SYNC_OCTAVES * SYNC_SUB],
+        }
+    }
+}
+
+impl SyncStats {
+    fn bucket(ns: u64) -> usize {
+        if ns < SYNC_SUB as u64 {
+            return ns as usize;
+        }
+        let octave = 63 - ns.leading_zeros() as usize; // ns >= 2^octave
+        let sub = ((ns >> (octave - 4)) & (SYNC_SUB as u64 - 1)) as usize;
+        ((octave - 3) * SYNC_SUB + sub).min(SYNC_OCTAVES * SYNC_SUB - 1)
+    }
+
+    /// The midpoint of a bucket in nanoseconds.
+    fn midpoint(bucket: usize) -> u64 {
+        if bucket < SYNC_SUB {
+            return bucket as u64;
+        }
+        let octave = bucket / SYNC_SUB + 3;
+        let sub = (bucket % SYNC_SUB) as u64;
+        let width = 1u64 << (octave - 4);
+        (1u64 << octave) + sub * width + width / 2
+    }
+
+    /// Records one sync.
+    pub fn record(&mut self, d: Duration) {
+        let ns = u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
+        self.count += 1;
+        self.total += d;
+        self.max = self.max.max(d);
+        self.histogram[Self::bucket(ns)] += 1;
+    }
+
+    /// Mean sync duration (zero without syncs).
+    pub fn mean(&self) -> Duration {
+        self.total
+            .checked_div(u32::try_from(self.count).unwrap_or(u32::MAX))
+            .unwrap_or_default()
+    }
+
+    /// Quantile `q` (0..=1) of the sync durations (bucket midpoint; zero without syncs).
+    pub fn quantile(&self, q: f64) -> Duration {
+        if self.count == 0 {
+            return Duration::ZERO;
+        }
+        #[allow(
+            clippy::cast_precision_loss,
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss
+        )]
+        let rank = ((self.count as f64 * q.clamp(0.0, 1.0)).ceil() as u64).max(1);
+        let mut seen = 0;
+        for (i, n) in self.histogram.iter().enumerate() {
+            seen += n;
+            if seen >= rank {
+                return Duration::from_nanos(Self::midpoint(i)).min(self.max);
+            }
+        }
+        self.max
+    }
+
+    /// The syncs recorded since `earlier` (a snapshot of the same writer); `max` is kept.
+    pub fn since(&self, earlier: &SyncStats) -> SyncStats {
+        SyncStats {
+            count: self.count - earlier.count,
+            total: self.total.saturating_sub(earlier.total),
+            max: self.max,
+            histogram: self
+                .histogram
+                .iter()
+                .zip(&earlier.histogram)
+                .map(|(a, b)| a - b)
+                .collect(),
+        }
+    }
+}
+
 /// Appends records to segments this writer created (ADR 0002).
 pub struct WalWriter {
     vfs: Arc<dyn Vfs>,
@@ -378,6 +483,7 @@ pub struct WalWriter {
     frames: u64,
     poisoned: bool,
     probe: Option<PhaseProbe>,
+    sync: SyncStats,
 }
 
 impl WalWriter {
@@ -400,6 +506,7 @@ impl WalWriter {
             frames: 0,
             poisoned: false,
             probe,
+            sync: SyncStats::default(),
         })
     }
 
@@ -413,6 +520,11 @@ impl WalWriter {
     /// Whether an earlier failure poisoned the writer.
     pub fn poisoned(&self) -> bool {
         self.poisoned
+    }
+
+    /// Durations of this writer's `sync_data` calls (measurement).
+    pub fn sync_stats(&self) -> &SyncStats {
+        &self.sync
     }
 
     /// Appends a record and syncs it. `Ok` means the record is durable.
@@ -446,7 +558,10 @@ impl WalWriter {
         let framed = self.header.frame(payload);
         mark(self.probe.as_ref(), Phase::Append);
         self.file.append(&framed)?;
+        #[allow(clippy::disallowed_methods)] // Phase 10 spec, "Clock seam": WAL sync timing only
+        let started = std::time::Instant::now();
         self.file.sync_data()?;
+        self.sync.record(started.elapsed());
         self.len += framed.len() as u64;
         self.frames += 1;
         Ok(())
@@ -488,6 +603,32 @@ fn previous_salt(vfs: &dyn Vfs, first_commit_ts: Timestamp) -> Result<Option<u64
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The sync histogram's quantiles are within one sub-bucket (about 6 %) of the true value
+    /// at every scale, and `since` subtracts an earlier snapshot.
+    #[test]
+    fn sync_stats_quantiles_and_deltas() {
+        let mut s = SyncStats::default();
+        assert_eq!(s.quantile(0.5), Duration::ZERO);
+        for ns in [3u64, 15, 16, 17, 999, 50_000, 1_234_567, 9_000_000_000] {
+            let mut one = SyncStats::default();
+            one.record(Duration::from_nanos(ns));
+            let q = one.quantile(0.5).as_nanos() as f64;
+            assert!((q - ns as f64).abs() <= ns as f64 * 0.07 + 1.0, "{ns}: {q}");
+        }
+        for us in 1..=100 {
+            s.record(Duration::from_micros(us));
+        }
+        let before = s.clone();
+        let p50 = s.quantile(0.5).as_nanos() as f64;
+        assert!((p50 - 50_000.0).abs() < 50_000.0 * 0.07, "{p50}");
+        assert_eq!(s.mean(), Duration::from_nanos(50_500));
+        s.record(Duration::from_millis(7));
+        let delta = s.since(&before);
+        assert_eq!(delta.count, 1);
+        assert_eq!(delta.total, Duration::from_millis(7));
+        assert!(delta.quantile(0.5) > Duration::from_micros(6_500));
+    }
     use crate::record::{CommitRecord, MutationOp, RowMutation};
     use crate::sim::SimVfs;
     use nexdb_core::{CatalogVersion, PartitionId, Row, RowId, TableId, TxnId, Value};
