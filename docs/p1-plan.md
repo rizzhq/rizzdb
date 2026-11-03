@@ -122,12 +122,19 @@ first depends on, and closes with a retro. Sizes are rough, for ordering only.
 - LSM: memtable (Phase 11 structures), runs with Bloom filters and block index, leveled
   compaction in bounded steps, key index LSM, decoded-block cache, checkpoints as flushes.
 - Exit: crash loop 20/20 with LSM tables; data 4× the memory budget; differential suite.
+- Split into [13a](specs/phase-13a-manifest-v2-and-recovery-v2.md) (manifest v2, recovery v2,
+  reference authority) and [13b](specs/phase-13b-lsm-row-store.md) (LSM), agent judgment,
+  2026-11-03. **Narrowing of exit criterion 2 for Phase 13** (13b review finding 15): the 4×
+  memory run covers the LSM authority's data without projections or indexes, which stay in
+  memory until Phase 14; Phase 14 repeats the run with one projection and one index.
 
 ### Phase 14 — persisted representations
 
 - Projection segments and index bitmaps as manifest components; WAL retention across
   components; `rebuild-required` for laggards.
-- Exit: recovery loads representations (exit criterion 6); WAL retention tests.
+- Exit: recovery loads representations (exit criterion 6); WAL retention tests; the Phase 13b
+  4× memory run (real file system) repeated with one projection and one index on the LSM table
+  (completes P1 exit criterion 2 for row-primary tables).
 
 ### Phase 15 — column-primary tables
 

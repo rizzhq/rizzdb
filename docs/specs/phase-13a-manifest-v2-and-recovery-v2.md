@@ -1,6 +1,6 @@
 # Phase 13a — Manifest v2, components and recovery v2
 
-- **Status:** Draft
+- **Status:** Draft (revision 2, after agent review 1)
 - **Plan section:** [P1 plan](../p1-plan.md), Phase 13 (first half; the LSM row store is
   [Phase 13b](phase-13b-lsm-row-store.md)); P1 exit criteria 1 and 8 (crash loop and no
   regression with the reference authority), groundwork for 2 and 6
@@ -70,9 +70,12 @@ Checkpoint I/O follows changed tables, not the database.
    `DurableConfig::invalid_record = InvalidRecordPolicy::StopBefore`, recovery stops before the
    first record that fails validation, recovers the state at `commit_ts − 1`, reports the loss
    (`RecoveryReport::truncated`: first and last lost timestamp, records lost, the record and the
-   rule), re-persists, and moves the WAL suffix aside (`lost-<first_ts>.wal`, never read again).
-   A crash at every operation of this path recovers either to the same truncated state (policy
-   set again) or fails with the same `WalCorrupted` (policy `Fail`). The default is `Fail`.
+   rule), re-persists, and moves the WAL suffix aside (`lost-<first_lost>-<segment_ts>-<k>.wal`, never read again).
+   A crash at every operation of this path recovers to the same truncated state under
+   `StopBefore`; under `Fail` it either fails with the same `WalCorrupted` (the bad record's
+   segment not yet moved aside) or opens the truncated state (already moved), and the loss is
+   reported from the durable `lost-<first_lost>.report` side file in both cases. The default is
+   `Fail`.
 6. **P0 upgrade.** A database with a format 1 manifest (P0 and Phases 9–12) and WAL format 1 or
    2 opens with the same state as before, writes a format 2 manifest at recovery, and deletes the
    P0 checkpoint and manifest after that manifest is durable. A `SimVfs` crash at every operation
@@ -240,6 +243,11 @@ impl CatalogHistory {
 }
 ```
 
+The engine keeps the history **incrementally** (review 13a-10): `CommitSection` holds an
+`Arc<CatalogHistory>` replaced (copy-on-write, O(DDL)) by every DDL commit after the WAL write, and
+`DurableMeta`'s catalog part is a `CatalogView` over it; the checkpoint capture clones the `Arc`.
+`from_meta` remains for the format 1 upgrade and for `MirroredDurable`.
+
 ### Full-state table file (`<id>.tbl`)
 
 The durable form of the reference authority and the columnar test authority (ADR 0013: "a
@@ -248,11 +256,12 @@ full-state checkpoint wrapped as one component"). Body:
 ```text
 table_id        u32
 created_at      u64
-replay_from     u64      must equal the manifest entry's replay_from
-next_sequence   u64      must equal the manifest entry's next_sequence
+written_at      u64      the checkpoint timestamp the file was written at; a carried-forward
+                         entry keeps the file, so the rule is written_at ≤ entry.replay_from
+next_sequence   u64      at written_at; rule: ≤ entry.next_sequence
 count × {                // the footer's count
   row_id        u32 partition (0) | u64 sequence
-  commit_ts     u64      created_at < commit_ts ≤ replay_from
+  commit_ts     u64      created_at < commit_ts ≤ written_at
   row           put_row encoding
 }                        // strictly ascending RowId; live rows only, latest version
 ```
@@ -380,6 +389,17 @@ impl Checkpointer {
   `sync_dir` → `current = next`. On an error after the create, the file is removed and the
   directory synced (best effort, P0 rule: a restart must not choose a manifest whose bytes may
   not be durable), `current` is unchanged, the error is returned; nothing is poisoned.
+- **Manifest numbers** come from the directory listing at each install (ADR 0012: one more than
+  the highest `MANIFEST-*` name, valid or not), never from `current.n + 1` alone (review 13a-5).
+- **A retired file leaves the retire queue only after its `remove` and the following `sync_dir`
+  both succeeded.** On an error, the file stays queued and cleanup **suspends deletions** (of
+  retired files, manifests and segments) until a later `install` succeeds, so a failing device
+  never accumulates half-deleted state and no deletion is attempted before a manifest that no
+  longer names the file is durable (review 13a-5).
+- **Manifests numbered above the chosen one at recovery** (fixed in `RecoveryPlan` at plan time:
+  `kept_manifests`) are never deleted by that recovery's cleanup nor by runtime cleanup of the same
+  process; the next recovery treats them as older manifests (ADR 0012 unchanged: files newer than
+  the chosen manifest stay for inspection until a restart; review 13a-7).
 - **Cleanup never deletes a referenced file**: it re-checks against `current` immediately before
   each `remove`, under the manifest mutex, so a retired id that a later install references again
   (none does by protocol; checked) is kept.
@@ -416,10 +436,14 @@ pub trait Authority: Send + Sync {
     // 13b makes them return `Result`).
     fn apply(&self, commit_ts: Timestamp, mutations: &[Applied<'_>]);
 
-    /// The manifest entry this authority is durable as (its last installed component).
-    fn component(&self) -> TableComponent;
+    /// The manifest entry this authority is durable as (its last installed component); `None`
+    /// for a table created after the current manifest (no entry yet).
+    fn component(&self) -> Option<TableComponent>;
+    /// Whether the next checkpoint must write files even if no mutation was applied: no entry,
+    /// or an entry without a file (an upgraded P0 table's synthesized entry, review 13a-2).
+    fn needs_write(&self) -> bool;
     /// Commit section, O(1), no I/O: a checkpoint at `ts` (= `visible_ts`). `dirty`: a mutation
-    /// was applied after `component().replay_from`.
+    /// was applied after `component().replay_from`, or `needs_write()`.
     fn begin_checkpoint(&self, ts: Timestamp, next_sequence: u64) -> CheckpointTicket;
     /// Outside every engine lock (may do I/O): writes the component's files for the ticket,
     /// reading rows at `pin_ts` (the checkpoint's maintenance pin, = `ticket.ts`) in chunks of
@@ -456,8 +480,11 @@ impl ComponentFiles<'_> { pub fn allocate(&mut self) -> Result<FileId>; pub fn v
   `AppendOnlyColumnar::load_row`, crate-private) with coverage `[replay_from, replay_from]` and
   `applied_through = replay_from`.
 - **Dirty tracking:** each authority keeps `last_mutation_ts` (set in `apply` when its slice is
-  non-empty); `dirty = last_mutation_ts > component().replay_from`. Read in the commit section,
-  so it is exact for the captured `ts`.
+  non-empty); `dirty = needs_write() || last_mutation_ts > component().replay_from`. Read in the
+  commit section, so it is exact for the captured `ts`. A new empty table and an idle upgraded P0
+  table are therefore written at the next checkpoint; the install asserts that every full-state
+  entry of `next` names a file that exists in the current manifest or was written by this
+  checkpoint (review 13a-2).
 - **`Applied::prev`** is computed in `Txn::prepare` (outside the section) from the row the
   transaction read (`WriteOp::Update` and `WriteOp::Delete` gain `prev_len`; `Delete` already has
   the key). The reference authority debug-asserts it against its chain (a cross-check of the
@@ -482,10 +509,12 @@ compactions install manifests while a checkpoint writes files, so the mutex is s
 1. Lock checkpoint-run.
 2. **Capture** (commit section, O(tables + catalog), no I/O): poisoned → `Poisoned`; `header =
    durable.meta().clone()`; a maintenance pin (`Checkpoint`) at `C = header.visible_ts`; per
-   table, `ticket = authority.begin_checkpoint(C, header.tables[t].next_sequence)`. Release.
+   table, `ticket = authority.begin_checkpoint(C, header.tables[t].next_sequence)`; the catalog
+   history (an `Arc` clone). Release.
 3. If the current manifest's `checkpoint_ts == C` and no ticket is dirty → done (no-op, as P0).
 4. **Write** (no engine lock but the manifest mutex in short holds for `allocate`): the system
-   file at `C` from `CatalogHistory::from_meta(&header)` and `header.next_txn_id`; for every
+   file at `C` from the engine's catalog history (captured in step 2 with the header) and
+   `header.next_txn_id`; for every
    dirty ticket, `write_checkpoint(ticket, C, files)`. Each writer syncs its file; then one
    `sync_dir`.
 5. **Install** (manifest mutex): `next = current` with the new system entry (`replay_from = C`),
@@ -505,7 +534,11 @@ dirty by construction (its component is "none": `write_checkpoint` writes an emp
 
 **Lock order (complete, 13a):** checkpoint-run mutex → commit mutex (capture only) → store lock
 → authority lock; checkpoint-run mutex → manifest mutex; manifest mutex → authority (only
-`installed`, O(1)) → retire queue (leaf). The commit section never waits for the checkpoint-run
+`installed`, O(1)) → retire queue (leaf). **`allocate` (and therefore every lease extension) is
+never called while a store or authority lock is held**: writers allocate before taking any engine
+lock and between chunk reads (review 13a-8). Debug builds check the order with lock ranks: a
+thread-local stack of held ranks in the timed lock helpers, asserting each acquisition ranks above
+the top. The commit section never waits for the checkpoint-run
 or manifest mutex. GC, representation and registry edges unchanged (Phase 11).
 
 **Crash points of a checkpoint** (each tested at every `SimVfs` operation index, test plan):
@@ -532,6 +565,7 @@ pub struct RecoveryPlan {
     pub next_txn_id: TxnId,                // from the system file
     pub legacy: Option<DurableState>,      // format 1: the P0 checkpoint's state (rows included)
     pub newer_manifest_exists: bool,       // a MANIFEST-* numbered above the chosen one
+    pub kept_manifests: Vec<String>,       // those names; this process never deletes them
     pub report: RecoveryReport,            // filled as recovery proceeds
 }
 /// Steps 1–2 of ADR 0018's recovery: choose the manifest, load and verify the system file.
@@ -543,12 +577,15 @@ pub trait ReplayTarget {
     /// A replayed `CreateTable` at `ts` for a table the manifest does not name: create an empty
     /// component with `replay_from = ts` (ADR 0018).
     fn create_table(&mut self, def: &TableDef, ts: Timestamp) -> Result<()>;
-    /// Row-level rules of `m` against the table's state at `ts − 1` (delete of a missing row,
-    /// changed primary key, duplicate primary key). Outer error: the read itself failed (I/O,
-    /// corruption; recovery fails with it, whatever the policy). Inner: `Ok(prev)` with the
-    /// superseded version's length and key, or `Err(rule)` for a violation.
-    fn validate(&mut self, ts: Timestamp, m: &RowMutation)
-        -> Result<std::result::Result<Option<OwnedPrev>, String>>;
+    /// Row-level rules of the mutations of `record` whose table has `replay_from < ts`, against
+    /// the table state at `ts − 1` **with the record's own context** (review 13a-3): the same
+    /// `removed`/`seen` bookkeeping as `DurableState::validate` — a key freed by a delete in this
+    /// record may be inserted by another mutation of it; two puts of one new key in one record are a
+    /// duplicate even though neither is visible at `ts − 1`. Outer error: a read failed (I/O,
+    /// corruption; recovery fails with it, whatever the policy). Inner: `Ok(prevs)` (one per
+    /// mutation, `None` for skipped tables and inserts), or `Err(rule)` naming the mutation.
+    fn validate(&mut self, ts: Timestamp, record: &CommitRecord)
+        -> Result<std::result::Result<Vec<Option<OwnedPrev>>, String>>;
     /// Applies the mutations of `record` that belong to tables whose `replay_from < ts`
     /// (13b's LSM target may flush inline here, hence `Result`).
     fn apply(&mut self, record: &CommitRecord, prevs: &[Option<OwnedPrev>]) -> Result<()>;
@@ -595,8 +632,8 @@ pub fn finish(vfs: &Arc<dyn Vfs>, plan: RecoveryPlan, replayed: &Replayed,
      (else `WalCorrupted`, "catalog record differs from the system component"); with `ts >
      checkpoint_ts` it is pushed to the history and, for `CreateTable`, `create_table` is called;
    - a **commit record**: for each mutation whose table has `replay_from < ts` (a table created
-     after the manifest has `replay_from = created_at < ts`), `validate(ts, m)`; then `apply`
-     with the collected `prev`s. Mutations of tables with `replay_from ≥ ts` are skipped (their
+     after the manifest has `replay_from = created_at < ts`), `validate(ts, record)` once for the
+     record; then `apply` with the returned `prev`s. Mutations of tables with `replay_from ≥ ts` are skipped (their
      component already holds them).
    - `next_txn_id = max(next_txn_id, txn_id + 1)` for **every** replayed commit, and each
      table's `next_sequence = max(component's, row_id.sequence + 1)` for every applied mutation
@@ -612,17 +649,25 @@ pub fn finish(vfs: &Arc<dyn Vfs>, plan: RecoveryPlan, replayed: &Replayed,
      `meta` = history at `visible_ts` with `next_txn_id` and every table's `next_sequence`.
 4. **End replay** (engine): `end_replay(visible_ts)` on every authority.
 5. **Re-persist** (engine): if anything was replayed, the tail was torn, the database was
-   upgraded or truncated, run the engine checkpoint (above) at `visible_ts` (every component is
+   upgraded or truncated, first install a **lease-extension manifest** (the chosen manifest with
+   `next_file_id = max(next_file_id, highest id on disk + 1) + FILE_ID_LEASE`; review 13a-6), so
+   every id recovery allocates is below a durable `next_file_id` and no orphan on disk can collide
+   with or be mistaken for one; then run the engine checkpoint (above) at `visible_ts` (every component is
    then at `visible_ts`, so every older segment is covered). Else no manifest is written (P0
    rule: a checkpoint at an unchanged state is a no-op).
 6. **Finish** (`finish`):
-   1. truncated: every segment holding a record `≥ first_lost` (the segment containing it and
-      all later ones) is renamed `lost-<first_ts:020>.wal` (a name `list_segments` never
-      matches), then `sync_dir`;
+   1. truncated (review 13a-4): first the `Truncation` is written to a side file
+      `lost-<first_lost:020>.report` (create, append, `sync`, `sync_dir`); then every segment
+      holding a record `≥ first_lost` (the segment containing it and all later ones) is renamed,
+      **newest segment first**, each rename followed by its own `sync_dir`, to
+      `lost-<first_lost:020>-<segment_ts:020>-<k>.wal` with the smallest `k ≥ 0` not in use (a
+      name `list_segments` never matches; unique across repeated truncations). Renaming newest
+      first keeps the remaining `wal-*` segments a contiguous prefix after a crash at any point;
    2. remove `wal-<visible_ts + 1>.log` if it exists, create the fresh segment (P0 step 4, Phase 9
       salt rule);
    3. **orphan cleanup**, only if this recovery wrote a manifest (P0 rule) **and**
-      `!newer_manifest_exists`: delete id-named files with id `< next_file_id` that the current
+      `!newer_manifest_exists` (the `kept_manifests` fixed at plan time are never deleted by this
+      process, see the checkpointer): delete id-named files with id `< next_file_id` that the current
       manifest does not reference, `.tmp` files, the P0 checkpoint (format 2 current), older
       manifests, covered segments (`Checkpointer::cleanup` plus the orphan scan). Deleted names go
       to `RecoveryReport::orphans_deleted`; with a newer manifest, to `orphans_kept`.
@@ -634,9 +679,13 @@ pub fn finish(vfs: &Arc<dyn Vfs>, plan: RecoveryPlan, replayed: &Replayed,
 beyond the timestamp) for `last_lost` and `records_lost`; fill `Truncation`. If `ts − 1` is below
 some component's `replay_from` (the bad record is older than a durable component), recovery
 fails with `WalCorrupted` as under `Fail`: stopping there cannot produce a consistent state. Then
-steps 4–6 as above (re-persist is mandatory). A crash between the re-persist and the rename
-leaves the bad record in the WAL behind components at `ts − 1`: the next recovery meets it again
-and the policy decides again (idempotent). Lost commits were acknowledged: the option exists for
+steps 4–6 as above (re-persist is mandatory). After a crash during the quarantine, the remaining
+`wal-*` segments are a contiguous prefix: if the segment holding the bad record is still among
+them, the next recovery meets it again and the policy decides again (`StopBefore`: the same
+truncated state; `Fail`: the same `WalCorrupted`); if it was already renamed, recovery finds no
+record `≥ first_lost` and opens the truncated state under either policy. In both cases plan reads
+any `lost-*.report` side file and reports it in `RecoveryReport::truncated` (the loss is never
+silent). Lost commits were acknowledged: the option exists for
 an operator who accepts that loss to get a database that opens; it is documented as such on
 `InvalidRecordPolicy`, and the report is the only record of it besides the `lost-*.wal` files.
 
@@ -737,10 +786,14 @@ section in the approval commit):
 | Lease: 3 × `FILE_ID_LEASE` allocations write exactly 3 extension manifests; a crash at every operation of an extension: no file with an unleased id; recovery's first id is above every id on disk | unit + crash | 7 |
 | Carry-forward: two tables, one idle across 10 checkpoints (file id unchanged, `replay_from` = each checkpoint, bytes written = changed table + system file); a table created after the last checkpoint is written at the next one | integration | 2 |
 | Retention: components at different `replay_from` → only fully covered segments deleted; `rebuild-required` entries ignored | unit | 8 |
-| Recovery matrix (engine, `SimVfs`): for each of {system ahead of every table, two tables at different points, table created after the manifest, idle carried table, torn tail, empty tail}, crash and recover; state equals the model at the recovered `visible_ts`; `RecoveryReport` fields as expected | integration | 3 |
+| Commit-context validation: a record deleting a row and inserting another row with the same key replays (positive); a record inserting two rows with one new key fails naming the second (negative); both against `DurableState::validate`'s verdicts | integration | 4 |
+| New empty table and idle upgraded P0 table: the next checkpoint writes their `.tbl` files; the install assertion fires for a crafted entry without a file | integration | 2, 6 |
+| Carried-forward table: its file's `written_at` stays below the raised `replay_from`, the decode checks accept it, a reopen loads it | integration | 2, 3 |
+| Retire semantics: a `remove` or `sync_dir` failure (`SimVfs` faults) keeps the file queued and suspends deletions until the next successful install; manifests above the chosen one survive the recovery and the process | unit | 7 |
+| Recovery matrix (engine, `SimVfs`; fixtures from the test-only `FixtureBuilder` in `nexdb-log::testing`, which writes a `ManifestV2` with chosen components at chosen `replay_from`s, their files and WAL segments from a record list, review 13a-9): for each of {system ahead of every table, two tables at different points, table created after the manifest, idle carried table, torn tail, empty tail}, crash and recover; state equals the model at the recovered `visible_ts`; `RecoveryReport` fields as expected | integration | 3 |
 | Replay contiguity: a gap after `min_replay_from`, a WAL ending before a component's `replay_from`, a catalog record differing from the history, a commit with a wrong `catalog_version` → `WalCorrupted` with the reason | unit | 3, 4 |
 | Row-level validation: WALs with a delete of a missing row, a changed key, a duplicate key (written with `break_uniqueness` or crafted) → `WalCorrupted` naming ts, kind, table, `RowId`, key, rule; the same records replayed into a table whose `replay_from` is above them are skipped and recovery succeeds | integration | 4 |
-| Operator option: the bad-record WAL with `StopBefore` → state at `ts − 1`, `Truncation` exact (first, last, count, rule), `lost-*.wal` present, reopen with `Fail` succeeds; a bad record older than a component's `replay_from` → `WalCorrupted` even with `StopBefore`; crash at every operation of the stop-before recovery → reopen yields the same truncated state (policy set) or the same `WalCorrupted` (policy `Fail`) | integration + crash | 5 |
+| Operator option: the bad-record WAL with `StopBefore` → state at `ts − 1`, `Truncation` exact (first, last, count, rule), `lost-*.wal` present, reopen with `Fail` succeeds; a bad record older than a component's `replay_from` → `WalCorrupted` even with `StopBefore`; crash at every operation of the stop-before recovery (including each rename and the side file) → reopen with `StopBefore` yields the same truncated state; with `Fail` either the same `WalCorrupted` (bad segment not yet renamed) or the truncated state (renamed), always with `truncated` reported from the side file once it is durable; two successive truncations produce distinct `lost-*` names | integration + crash | 5 |
 | Upgrade: fixtures written by test-only format 1 writers (`write_manifest_v1` + the P0 checkpoint encoder kept in tests, format 1 and format 2 WAL segments, tables, projections, indexes): open → state equal to the model; manifest format 2; P0 files gone after cleanup; representations rebuilt; crash at every operation of the upgrading recovery → reopen gives the same state | integration + crash | 6 |
 | Checkpoint crash at every operation (`SimVfs`, 3 tables of which 1 idle, a projection, an index, `work_batch = 2`, 256-byte segments, a commit and a GC before every chunk read and file operation, Phase 10's interleaving harness): recovery equals the model at the recovered `visible_ts`, every acknowledged commit present; a **second** recovery leaves exactly the referenced files, the current manifest and the needed segments; with a torn newer manifest the first recovery deletes nothing (`orphans_kept`) and the second does | crash | 3, 7 |
 | Content equality replaces byte equality: after every checkpoint of the crash loop and of the interleaving tests, decoding the manifest's system and table files gives exactly the shadow validator's state at `checkpoint_ts` (for carried tables: their file equals the state at the new `replay_from`). Must fail with the checkpoint pin dropped before the chunk reads (checked once by hand, Phase 10 retro) | differential | 2, 10 |
@@ -801,10 +854,10 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer
 | 1 | `nexdb-log` formats: `FileId`, `FileKind`, `FileRef`, names, envelope and small-file footer; manifest format 2 codec with every entry kind (incl. LSM `Tree`/`RunRef`, derived) and the decode rules, `AnyManifest`, `newest_valid_manifest` over both formats; proptests. New files `files.rs`, `manifest.rs` | Exit criterion 1; codec rows of the test plan | — | Pending | |
 | 2 | `nexdb-log` components: `CatalogHistory` (`history.rs`); system file codec; streaming `TableFileWriter`/`TableFileReader` with the chunk contract and `max_buffered` (`components.rs`) | Exit criterion 9; history and table-file tests | 1 | Pending | |
 | 3 | `Checkpointer` v2: current `ManifestV2`, `allocate` with lease extension, `install`, `RetireQueue`, `cleanup` (retired, manifests, P0 files, segments by `min_replay_from`), bootstrap in format 2, extended `holds_data`; `write`/`write_from` as full-state wrappers; crash-at-every-op unit tests with synthetic components (`checkpoint.rs`) | Exit criteria 7 (lease part), 8 | 1, 2 | Pending | |
-| 4 | Recovery v2 driver: `plan` (both formats, `newer_manifest_exists`, `newer_files`, system load, upgrade synthesis), segment-iterator replay with history and meta checks, `ReplayTarget`, `InvalidRecordPolicy` and `Truncation`, `finish` (quarantine, fresh segment, orphan cleanup); `DurableState` as `ReplayTarget`; `MirroredDurable` ported; test-only format 1 manifest writer (`recovery.rs`, `wal.rs` iterator, `lib.rs`) | Exit criteria 4, 5 at log level; `nexdb-log` tests pass | 3 | Pending | |
-| 5a | Engine checkpoint v2 (`nexdb-txn`): trait durability methods (`component`, `begin_checkpoint`, `write_checkpoint`, `installed`), `Applied`/`Prev` from `Txn::prepare` (`WriteOp` gains `prev_len`), dirty tracking, checkpoint-run and manifest mutexes, carry-forward, derived entries; reference and columnar authorities write full-state files | Exit criterion 2; work-bound test | 4 | Pending | |
+| 4 | Recovery v2 driver: `plan` (both formats, `newer_manifest_exists`, `newer_files`, system load, upgrade synthesis), segment-iterator replay with history and meta checks, `ReplayTarget`, `InvalidRecordPolicy` and `Truncation`, `finish` (side file, newest-first quarantine, fresh segment, orphan cleanup), commit-context `validate`; `DurableState` as `ReplayTarget`; `MirroredDurable` ported; test-only format 1 manifest writer and `FixtureBuilder` (`recovery.rs`, `wal.rs` iterator, `lib.rs`, `testing.rs`) | Exit criteria 4, 5 at log level; `nexdb-log` tests pass | 3 | Pending | |
+| 5a | Engine checkpoint v2 (`nexdb-txn`): trait durability methods (`component`, `begin_checkpoint`, `write_checkpoint`, `installed`), `Applied`/`Prev` from `Txn::prepare` (`WriteOp` gains `prev_len`), dirty tracking with `needs_write`, checkpoint-run and manifest mutexes, carry-forward (`written_at`), incremental catalog history, lock-rank debug assertion, derived entries; reference and columnar authorities write full-state files | Exit criterion 2; work-bound test | 4 | Pending | |
 | 5b | Engine recovery v2: authority `open` from components (streamed load), `ReplayTarget` over authorities (validation reads at `ts − 1`, `create_table`, apply with `prev`s), `end_replay`, re-persist, `finish`; `restore`/`finish_recovery`/`Opened::state` removed; `DurableConfig::invalid_record` surfaced | Exit criteria 3, 4, 5, 6 | 5a | Pending | |
-| 6 | Crash and upgrade campaign: recovery matrix, checkpoint crash-at-every-op with second-recovery directory check and torn-newer case, stop-before crash test, P0 fixture upgrade tests, content-equality checks in the crash loop and interleaving tests (replacing byte equality), crash loop 20/20, process-kill 20/20, correctness run | Exit criteria 3, 5, 6, 7, 10 | 5b | Pending | |
+| 6 | Crash and upgrade campaign: recovery matrix on `FixtureBuilder` fixtures, checkpoint crash-at-every-op with second-recovery directory check and torn-newer case, stop-before crash test, P0 fixture upgrade tests, content-equality checks in the crash loop and interleaving tests (replacing byte equality), crash loop 20/20, process-kill 20/20, correctness run | Exit criteria 3, 5, 6, 7, 10 | 5b | Pending | |
 
 **Parallelism.** Items 1–4 are sequential in `nexdb-log` but touch different files after item 1
 (2: `history.rs`, `components.rs`; 3: `checkpoint.rs`; 4: `recovery.rs`, `wal.rs`), so 2 and the
@@ -820,7 +873,16 @@ Clarifications made during implementation (added by implementation commits).
 
 | Item | Source | Finding (file:line) | Resolution |
 | --- | --- | --- | --- |
-| | | | |
+| spec | agent review 1 | 13a-1 (high) a carried-forward `.tbl` fails the `replay_from` equality check at the next open | Body field `written_at` with `written_at ≤ entry.replay_from`, file `next_sequence ≤` entry's; commit `commit_ts ≤ written_at`; test row |
+| spec | agent review 1 | 13a-2 (high) a clean ticket for an entry without a file (idle upgraded P0 table, new empty table) carries a non-existent file | `component() -> Option`, `needs_write` forces dirty; install asserts every full-state entry names a written file; tests for both cases |
+| spec | agent review 1 | 13a-3 (high) per-mutation validation loses the record's context (delete and reinsert of a key, two inserts of one key) | `validate(ts, &CommitRecord)` with `DurableState::validate`'s `removed`/`seen` logic; positive and negative tests |
+| spec | agent review 1 | 13a-4 (high) `StopBefore` quarantine not crash-idempotent; name collisions; test expectation wrong | Durable `lost-<first_lost>.report` side file first; renames newest first with a `sync_dir` each; unique `lost-<first_lost>-<segment_ts>-<k>.wal`; exit criterion 5 and the test row corrected |
+| spec | agent review 1 | 13a-5 (medium) files retired although `remove`/`sync_dir` failed; manifest numbering from `current.n` | Retire only after both succeed, else deletions suspended until a later install succeeds; numbers from the listing (ADR 0012) |
+| spec | agent review 1 | 13a-6 (medium) recovery allocations could collide with orphans on disk before a durable lease covers them | Re-persist first installs a lease-extension manifest above the highest id on disk |
+| spec | agent review 1 | 13a-7 (medium) the same recovery's cleanup could delete manifests numbered above the chosen one | `kept_manifests` fixed at plan time, never deleted by this process; ADR 0012 unchanged |
+| spec | agent review 1 | 13a-8 (medium) `allocate` (a manifest write) could run under a store or authority lock | Rule and lock-order edge stated; debug lock-rank assertion in the timed helpers |
+| spec | agent review 1 | 13a-9 (medium) the recovery matrix needs fixtures with components at different points | Test-only `FixtureBuilder` (`nexdb-log::testing`), named in items 4 and 6 |
+| spec | agent review 1 | 13a-10 (low) catalog history rebuilt from `DurableMeta` at each checkpoint | Kept incrementally in the commit section (`Arc<CatalogHistory>`, pushed per DDL); `CatalogView` over it |
 
 ## Retro
 
