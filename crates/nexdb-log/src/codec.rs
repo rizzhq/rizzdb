@@ -69,6 +69,10 @@ impl Writer {
     pub fn len(&mut self, n: usize) {
         self.u32(u32::try_from(n).unwrap_or(u32::MAX));
     }
+    /// Appends bytes another [`Writer`] encoded.
+    pub fn raw(&mut self, bytes: &[u8]) {
+        self.buf.extend_from_slice(bytes);
+    }
     /// Writes a string.
     pub fn str(&mut self, s: &str) {
         self.len(s.len());

@@ -3,6 +3,7 @@
 
 pub mod checkpoint;
 pub mod codec;
+pub mod meta;
 pub mod probe;
 pub mod record;
 mod recovery;
@@ -11,6 +12,8 @@ pub mod state;
 pub mod vfs;
 pub mod wal;
 
+pub use checkpoint::{CheckpointSource, Checkpointer, StateSource};
+pub use meta::{DurableMeta, TableMeta};
 pub use probe::{Phase, PhaseProbe};
 pub use record::{CatalogChange, CatalogRecord, CommitRecord, MutationOp, Record, RowMutation};
 pub use recovery::RecoveryReport;
@@ -24,7 +27,7 @@ use std::sync::Arc;
 
 use nexdb_core::{Error, Result, Timestamp};
 
-use crate::checkpoint::{Checkpointer, bootstrap};
+use crate::checkpoint::bootstrap;
 use crate::wal::WalWriter;
 
 /// Configuration of a [`Durable`] database.
@@ -45,38 +48,135 @@ impl Default for DurableConfig {
     }
 }
 
-/// The durable layer: validated records in, durable state out (Phase 1 spec, "Durable facade").
+/// The WAL writer of a durable database and its row-free meta state (Phase 10 spec,
+/// "Checkpoints from a pinned snapshot"). Checkpoints are written by a separate
+/// [`Checkpointer`], which the caller locks on its own: the two touch disjoint files except
+/// for cleanup, which deletes only rolled-over segments the writer never reopens.
+///
+/// [`Durable::commit`] checks only the meta rules ([`DurableMeta::validate`]); the row-level
+/// rules are the caller's (ADR 0017 amendment 8) and are checked again by recovery, which fails
+/// hard on a violating record.
 pub struct Durable {
-    state: DurableState,
+    meta: DurableMeta,
     wal: WalWriter,
-    checkpointer: Checkpointer,
     report: RecoveryReport,
+}
+
+/// A recovered database: the WAL writer, the checkpointer, and the recovered full state, which
+/// is handed over once (the caller builds its row store from it and drops it).
+pub struct Opened {
+    /// WAL writer and meta state.
+    pub durable: Durable,
+    /// The checkpointer, based on the manifest recovery chose or wrote.
+    pub checkpointer: Checkpointer,
+    /// The recovered state at `durable.meta().visible_ts`.
+    pub state: DurableState,
 }
 
 impl Durable {
     /// Creates a database in an empty directory (or one holding only leftovers of an
     /// interrupted `create`).
-    pub fn create(vfs: Arc<dyn Vfs>, config: DurableConfig) -> Result<Self> {
+    pub fn create(vfs: Arc<dyn Vfs>, config: DurableConfig) -> Result<(Durable, Checkpointer)> {
         let probe = config.phase_probe;
         let checkpointer = bootstrap(vfs.clone(), probe.clone())?;
         let wal =
             WalWriter::create(vfs, Timestamp::new(1), config.segment_size, None)?.with_probe(probe);
-        Ok(Self {
-            state: DurableState::default(),
+        let durable = Self {
+            meta: DurableMeta::default(),
             wal,
-            checkpointer,
             report: RecoveryReport::default(),
+        };
+        Ok((durable, checkpointer))
+    }
+
+    /// Opens and recovers an existing database (Phase 1 recovery, unchanged).
+    pub fn open(vfs: Arc<dyn Vfs>, config: DurableConfig) -> Result<Opened> {
+        let r = recovery::recover(vfs, config.segment_size, config.phase_probe)?;
+        let durable = Self {
+            meta: r.state.meta(),
+            wal: r.wal,
+            report: r.report,
+        };
+        Ok(Opened {
+            durable,
+            checkpointer: r.checkpointer,
+            state: r.state,
         })
     }
 
-    /// Opens and recovers an existing database.
-    pub fn open(vfs: Arc<dyn Vfs>, config: DurableConfig) -> Result<Self> {
-        let r = recovery::recover(vfs, config.segment_size, config.phase_probe)?;
+    /// The meta state at the last committed record; also the header of a checkpoint at its
+    /// `visible_ts`.
+    pub fn meta(&self) -> &DurableMeta {
+        &self.meta
+    }
+
+    /// Validates a record against the meta state, appends it durably, then applies it to the
+    /// meta state. The caller assigns `commit_ts = meta().visible_ts + 1`.
+    ///
+    /// # Errors
+    ///
+    /// `Poisoned` after an earlier I/O failure, `InvalidRecord` naming the violated meta rule,
+    /// or the WAL's append errors.
+    pub fn commit(&mut self, record: &Record) -> Result<()> {
+        if self.wal.poisoned() {
+            return Err(Error::Poisoned);
+        }
+        self.meta
+            .validate(record)
+            .map_err(|reason| Error::InvalidRecord { reason })?;
+        self.append_validated(record)
+    }
+
+    /// Appends a record that passed validation and applies it to the meta state.
+    fn append_validated(&mut self, record: &Record) -> Result<()> {
+        self.wal.append(record)?;
+        self.meta.apply(record);
+        Ok(())
+    }
+
+    /// Whether an earlier WAL failure poisoned the database (restart required).
+    pub fn poisoned(&self) -> bool {
+        self.wal.poisoned()
+    }
+
+    /// What the last recovery found (default after `create`).
+    pub fn recovery_report(&self) -> &RecoveryReport {
+        &self.report
+    }
+}
+
+/// The P0 facade: [`Durable`], a full [`DurableState`] mirror and checkpoints written from the
+/// mirror under the caller's lock. Kept for `nexdb-log`'s own tests and as the reference of the
+/// checkpoint byte-equality test (Phase 10 spec). It validates every record against the full
+/// state, row-level rules included, before the append.
+pub struct MirroredDurable {
+    durable: Durable,
+    checkpointer: Checkpointer,
+    state: DurableState,
+}
+
+impl MirroredDurable {
+    /// Creates a database in an empty directory (see [`Durable::create`]).
+    pub fn create(vfs: Arc<dyn Vfs>, config: DurableConfig) -> Result<Self> {
+        let (durable, checkpointer) = Durable::create(vfs, config)?;
         Ok(Self {
-            state: r.state,
-            wal: r.wal,
-            checkpointer: r.checkpointer,
-            report: r.report,
+            durable,
+            checkpointer,
+            state: DurableState::default(),
+        })
+    }
+
+    /// Opens and recovers an existing database (see [`Durable::open`]).
+    pub fn open(vfs: Arc<dyn Vfs>, config: DurableConfig) -> Result<Self> {
+        let Opened {
+            durable,
+            checkpointer,
+            state,
+        } = Durable::open(vfs, config)?;
+        Ok(Self {
+            durable,
+            checkpointer,
+            state,
         })
     }
 
@@ -85,16 +185,23 @@ impl Durable {
         &self.state
     }
 
-    /// Validates a record, appends it durably, then applies it. The caller assigns
-    /// `commit_ts = state().visible_ts + 1`.
+    /// The meta state (equal to `state().meta()`).
+    pub fn meta(&self) -> &DurableMeta {
+        self.durable.meta()
+    }
+
+    /// Validates a record against the full state, appends it durably, then applies it. The
+    /// caller assigns `commit_ts = state().visible_ts + 1`.
     pub fn commit(&mut self, record: Record) -> Result<()> {
-        if self.wal.poisoned() {
+        if self.durable.poisoned() {
             return Err(Error::Poisoned);
         }
         self.state
             .validate(&record)
             .map_err(|reason| Error::InvalidRecord { reason })?;
-        self.wal.append(&record)?;
+        // The full rules include the meta rules.
+        debug_assert_eq!(self.durable.meta.validate(&record), Ok(()));
+        self.durable.append_validated(&record)?;
         self.state.apply(&record);
         Ok(())
     }
@@ -104,21 +211,31 @@ impl Durable {
         self.checkpoint_rows().map(|_| ())
     }
 
-    /// [`Durable::checkpoint`], returning the number of rows written (0 when nothing changed
-    /// since the last checkpoint): the work done under the caller's commit lock (ADR 0019).
+    /// [`MirroredDurable::checkpoint`], returning the number of rows written (0 when nothing
+    /// changed since the last checkpoint): the work done under the caller's commit lock (ADR
+    /// 0019).
     pub fn checkpoint_rows(&mut self) -> Result<usize> {
-        if self.wal.poisoned() {
+        if self.durable.poisoned() {
             return Err(Error::Poisoned);
         }
-        if self.checkpointer.write(&self.state)? {
+        let header = self.durable.meta();
+        if self
+            .checkpointer
+            .write_from(header, &mut StateSource::new(&self.state))?
+        {
             self.checkpointer.cleanup();
             return Ok(self.state.tables.values().map(|t| t.rows.len()).sum());
         }
         Ok(0)
     }
 
+    /// Whether an earlier WAL failure poisoned the database.
+    pub fn poisoned(&self) -> bool {
+        self.durable.poisoned()
+    }
+
     /// What the last recovery found (default after `create`).
     pub fn recovery_report(&self) -> &RecoveryReport {
-        &self.report
+        self.durable.recovery_report()
     }
 }

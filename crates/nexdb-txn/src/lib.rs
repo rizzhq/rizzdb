@@ -41,7 +41,11 @@ use nexdb_core::{
     CatalogVersion, ColumnId, Error, IndexDef, IndexId, ProjectionDef, ProjectionId, Result,
     TableDef, TableDefInput, TableId, Timestamp, TxnId,
 };
-use nexdb_log::{CatalogChange, CatalogRecord, Durable, DurableConfig, Record, Vfs};
+// The P0 facade (full-state mirror, checkpoints from the mirror) until Phase 10 item 6b moves
+// checkpoints to a maintenance pin and the engine to the row-free `nexdb_log::Durable`.
+use nexdb_log::{
+    CatalogChange, CatalogRecord, DurableConfig, MirroredDurable as Durable, Record, Vfs,
+};
 
 use crate::reference::RefAuthority;
 use crate::store::{CatalogEntry, IndexEntry, ProjectionEntry, Store, apply_ddl_and_publish};

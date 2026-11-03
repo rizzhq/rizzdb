@@ -1279,7 +1279,7 @@ mod tests {
     /// format 2 from its next segment; the mixed WAL replays again.
     #[test]
     fn p0_database_opens_and_continues_in_format_2() {
-        use crate::{Durable, DurableConfig};
+        use crate::{DurableConfig, MirroredDurable};
         use nexdb_core::{ColumnDef, ColumnId, DataType, TableDef};
         let config = || DurableConfig {
             segment_size: 1 << 20,
@@ -1312,10 +1312,10 @@ mod tests {
             })
         };
         let vfs = SimVfs::new(1);
-        drop(Durable::create(Arc::new(vfs.clone()), config()).unwrap());
+        drop(MirroredDurable::create(Arc::new(vfs.clone()), config()).unwrap());
         vfs.remove(&segment_name(Timestamp::new(1))).unwrap();
         write_format_1(&vfs, 1, &[create, commit(2), commit(3)]);
-        let mut db = Durable::open(Arc::new(vfs.clone()), config()).unwrap();
+        let mut db = MirroredDurable::open(Arc::new(vfs.clone()), config()).unwrap();
         assert_eq!(db.state().visible_ts, Timestamp::new(3));
         db.commit(commit(4)).unwrap();
         drop(db);
@@ -1326,7 +1326,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(last.format, SEGMENT_FORMAT);
-        let db = Durable::open(Arc::new(vfs.clone()), config()).unwrap();
+        let db = MirroredDurable::open(Arc::new(vfs.clone()), config()).unwrap();
         assert_eq!(db.state().visible_ts, Timestamp::new(4));
         assert_eq!(db.state().tables[&TableId::ZERO].rows.len(), 3);
     }

@@ -21,6 +21,34 @@ impl Record {
             Record::Catalog(c) => c.commit_ts,
         }
     }
+
+    /// Names the record for error messages: commit timestamp and kind (with the transaction id
+    /// and mutation count of a commit, or the DDL statement and its object).
+    pub fn describe(&self) -> String {
+        match self {
+            Record::Commit(c) => format!(
+                "commit record at commit_ts {} (txn {}, {} mutations)",
+                c.commit_ts,
+                c.txn_id,
+                c.mutations.len()
+            ),
+            Record::Catalog(c) => {
+                let change = match &c.change {
+                    CatalogChange::CreateTable(d) => format!("create table {} {:?}", d.id, d.name),
+                    CatalogChange::CreateProjection(d) => {
+                        format!(
+                            "create projection {} {:?} on table {}",
+                            d.id, d.name, d.table
+                        )
+                    }
+                    CatalogChange::CreateIndex(d) => {
+                        format!("create index {} {:?} on table {}", d.id, d.name, d.table)
+                    }
+                };
+                format!("catalog record at commit_ts {} ({change})", c.commit_ts)
+            }
+        }
+    }
 }
 
 /// A committed transaction.

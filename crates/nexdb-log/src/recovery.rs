@@ -59,7 +59,11 @@ pub(crate) fn recover(
         .cloned()
         .collect();
 
-    // 2–3. Load the checkpoint and replay the WAL.
+    // 2–3. Load the checkpoint and replay the WAL. Every replayed record is validated against
+    // the full recovered state, row-level rules included (the durable layer checks only the
+    // meta rules before appending, ADR 0017 amendment 8). A violation fails recovery hard,
+    // naming the record (commit timestamp, kind) and the offending mutation (table, `RowId`,
+    // key) with the rule.
     let mut state = load_checkpoint(vfs.as_ref(), &manifest)?;
     let scan = read_wal(vfs.as_ref(), manifest.checkpoint_ts)?;
     for entry in &scan.entries {
@@ -68,7 +72,7 @@ pub(crate) fn recover(
             .map_err(|reason| Error::WalCorrupted {
                 file: entry.file.clone(),
                 offset: entry.offset,
-                reason,
+                reason: format!("{}: {reason}", entry.record.describe()),
             })?;
     }
 

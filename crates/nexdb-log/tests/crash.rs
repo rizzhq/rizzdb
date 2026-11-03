@@ -15,7 +15,7 @@ use nexdb_core::{
     TxnId,
 };
 use nexdb_log::{
-    CatalogChange, CatalogRecord, CommitRecord, Durable, DurableConfig, MutationOp, Phase,
+    CatalogChange, CatalogRecord, CommitRecord, DurableConfig, MirroredDurable, MutationOp, Phase,
     PhaseProbe, Record, RowMutation, SimVfs,
 };
 use nexdb_model::history::{HistoryConfig, Op, OpResult, execute, generate, items_table};
@@ -133,7 +133,7 @@ impl Workload {
     }
 
     /// Checks the recovered state at `k`.
-    fn check(&self, db: &Durable) {
+    fn check(&self, db: &MirroredDurable) {
         let state = db.state();
         let k = state.visible_ts.get();
         let tables = u64::from(k >= 1) + u64::from(self.extra_at.is_some_and(|j| k >= j));
@@ -194,11 +194,11 @@ fn config(segment_size: u64, probe: Option<PhaseProbe>) -> DurableConfig {
 }
 
 /// Opens a crashed directory, or re-creates it if bootstrap never completed.
-fn reopen(vfs: &SimVfs, segment_size: u64, created: bool) -> Durable {
-    match Durable::open(Arc::new(vfs.clone()), config(segment_size, None)) {
+fn reopen(vfs: &SimVfs, segment_size: u64, created: bool) -> MirroredDurable {
+    match MirroredDurable::open(Arc::new(vfs.clone()), config(segment_size, None)) {
         Ok(db) => db,
         Err(Error::NotADatabase) if !created => {
-            Durable::create(Arc::new(vfs.clone()), config(segment_size, None)).unwrap()
+            MirroredDurable::create(Arc::new(vfs.clone()), config(segment_size, None)).unwrap()
         }
         Err(e) => panic!("recovery failed: {e:?}"),
     }
@@ -213,7 +213,7 @@ fn run_seed(seed: u64, coverage: &mut BTreeMap<Phase, u64>) {
     // Every acknowledged commit must survive; nothing beyond the last written one may appear.
     let (mut acked, mut written) = (0usize, 0usize);
     let mut next = 0usize; // index of the next record to commit
-    let verify = |db: &Durable, acked: usize, written: usize| -> usize {
+    let verify = |db: &MirroredDurable, acked: usize, written: usize| -> usize {
         let k = db.state().visible_ts.get() as usize;
         assert!(
             acked <= k && k <= written,
@@ -223,9 +223,10 @@ fn run_seed(seed: u64, coverage: &mut BTreeMap<Phase, u64>) {
         k
     };
     // Idempotent recovery: opening a recovered directory again changes nothing.
-    let check_idempotent = |vfs: &SimVfs, db: &Durable| {
+    let check_idempotent = |vfs: &SimVfs, db: &MirroredDurable| {
         let files = vfs_files(vfs);
-        let again = Durable::open(Arc::new(vfs.clone()), config(segment_size, None)).unwrap();
+        let again =
+            MirroredDurable::open(Arc::new(vfs.clone()), config(segment_size, None)).unwrap();
         assert_eq!(again.state(), db.state(), "second open changed the state");
         assert_eq!(vfs_files(vfs), files, "second open changed files");
     };
@@ -241,12 +242,12 @@ fn run_seed(seed: u64, coverage: &mut BTreeMap<Phase, u64>) {
         };
         // Open directly on the crashed directory, so halts also hit recovery steps 4 and 5.
         let opened = if created {
-            Durable::open(
+            MirroredDurable::open(
                 Arc::new(vfs.clone()),
                 config(segment_size, Some(probe.clone())),
             )
         } else {
-            Durable::create(
+            MirroredDurable::create(
                 Arc::new(vfs.clone()),
                 config(segment_size, Some(probe.clone())),
             )
@@ -309,7 +310,7 @@ fn run_seed(seed: u64, coverage: &mut BTreeMap<Phase, u64>) {
         }
         if !created {
             // Bootstrap never completed: the directory is not a database or an empty one.
-            match Durable::open(Arc::new(vfs.clone()), config(segment_size, None)) {
+            match MirroredDurable::open(Arc::new(vfs.clone()), config(segment_size, None)) {
                 Err(Error::NotADatabase) => {}
                 Ok(db) => {
                     assert_eq!(db.state().visible_ts, Timestamp::ZERO);
@@ -385,7 +386,7 @@ fn run_fault_seed(seed: u64) {
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
     let w = Workload::new(seed, &mut rng);
     let vfs = SimVfs::new(rng.random());
-    let mut db = Durable::create(Arc::new(vfs.clone()), config(1024, None)).unwrap();
+    let mut db = MirroredDurable::create(Arc::new(vfs.clone()), config(1024, None)).unwrap();
     let fault_at = rng.random_range(0..w.records.len());
     let fault_in_checkpoint = rng.random_bool(0.3);
     let mut next = 0;
@@ -434,7 +435,7 @@ fn run_fault_seed(seed: u64) {
     } else {
         vfs.crash(rng.random())
     };
-    let mut db = Durable::open(Arc::new(vfs.clone()), config(1024, None)).unwrap();
+    let mut db = MirroredDurable::open(Arc::new(vfs.clone()), config(1024, None)).unwrap();
     let k = db.state().visible_ts.get() as usize;
     assert!(
         acked <= k && k <= written,
@@ -452,7 +453,7 @@ fn run_fault_seed(seed: u64) {
     drop(db);
     for crash_seed in 0..3 {
         let after = vfs.crash(rng.random::<u64>() ^ crash_seed);
-        let db = Durable::open(Arc::new(after), config(1024, None)).unwrap();
+        let db = MirroredDurable::open(Arc::new(after), config(1024, None)).unwrap();
         assert_eq!(
             db.state().visible_ts.get() as usize,
             next,
