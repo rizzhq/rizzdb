@@ -173,6 +173,80 @@ pub struct SyncStats {
     pub max_prune_containers: StdAtomicU64,
     /// Persistent-map nodes prune installs copied, in total.
     pub prune_nodes: StdAtomicU64,
+    /// Tails sealed into sorted runs by projection writers (each ≤ N entries sorted).
+    pub seals: StdAtomicU64,
+    /// Run merges installed, by the tier of the merged run (tier 7 counts tiers ≥ 7).
+    pub run_merges_by_tier: [StdAtomicU64; 8],
+    /// Synchronous applies under the commit section, per kind (`[projection, index]`;
+    /// measurement only: counted with `EngineConfig::lock_stats` on).
+    pub applies: [StdAtomicU64; 2],
+    /// Mutations of the records those applies received, per kind (lock statistics only).
+    pub apply_mutations: [StdAtomicU64; 2],
+    /// Time spent in those applies, per kind, in nanoseconds (lock statistics only).
+    pub apply_nanos: [StdAtomicU64; 2],
+    /// Commit-section holds by maintenance installs (handover attach, follower registration,
+    /// swap install, run-merge install, index prune install): incremented when one takes the
+    /// section and again when it releases it, so it is odd while one holds it.
+    pub maintenance_holds: StdAtomicU64,
+    /// Committers' waits for the commit mutex (lock statistics only).
+    pub commit_waits: WaitHistogram,
+    /// The subset of `commit_waits` that overlapped a section held by a maintenance install
+    /// (the commit-mutex wait attributable to maintenance; Phase 11 spec, latency run).
+    pub maintenance_waits: WaitHistogram,
+    /// Maintenance episodes in progress: a projection follower registered and not yet
+    /// installed, or an index prune pass with at least one install (latency windows).
+    pub maintenance_active: StdAtomicU64,
+    /// Maintenance episodes started (with `maintenance_active`, tells whether a commit
+    /// overlapped one).
+    pub maintenance_episodes: StdAtomicU64,
+}
+
+/// A log2 histogram of durations (bucket `i > 0` counts `[2^(i-1), 2^i)` µs, as the lock
+/// statistics).
+#[derive(Debug, Default)]
+pub struct WaitHistogram {
+    buckets: [StdAtomicU64; crate::locks::BUCKETS],
+}
+
+impl WaitHistogram {
+    /// Records one duration.
+    pub(crate) fn record(&self, d: std::time::Duration) {
+        self.buckets[crate::locks::bucket(d)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The counts per bucket.
+    pub fn counts(&self) -> [u64; crate::locks::BUCKETS] {
+        std::array::from_fn(|i| self.buckets[i].load(std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+/// Which `SyncStats` per-kind slot a representation uses (`[projection, index]`).
+fn kind_slot(rep: RepId) -> usize {
+    match rep {
+        RepId::Projection(_) => 0,
+        _ => 1,
+    }
+}
+
+/// Counts one maintenance episode while it lives (`SyncStats::maintenance_active`).
+pub(crate) struct Episode<'a>(&'a SyncStats);
+
+impl<'a> Episode<'a> {
+    /// Starts an episode.
+    pub fn start(stats: &'a SyncStats) -> Self {
+        let relaxed = std::sync::atomic::Ordering::Relaxed;
+        stats.maintenance_episodes.fetch_add(1, relaxed);
+        stats.maintenance_active.fetch_add(1, relaxed);
+        Self(stats)
+    }
+}
+
+impl Drop for Episode<'_> {
+    fn drop(&mut self) {
+        self.0
+            .maintenance_active
+            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 impl SyncStats {
@@ -211,19 +285,34 @@ impl SyncReps {
     /// Step 3 of `Txn::publish`: applies `record` to every writer whose table it touches,
     /// each under `catch_unwind` (an unwind disconnects only that representation), then
     /// advances every attached writer's coverage to the record's `commit_ts`.
+    #[allow(clippy::disallowed_methods)] // measurement only (Phase 10 spec, "Clock seam")
     pub fn apply(&mut self, record: &Record, locks: &LockStats, stats: &SyncStats) {
         let ts = record.commit_ts();
         let mut failed = Vec::new();
+        let timed = locks.enabled();
         for (rep, writer) in &mut self.writers {
             if !writer.touches(record) {
                 continue;
             }
             let inject = self.inject == Some((*rep, ts));
             let retired = &mut self.retired;
+            let started = timed.then(std::time::Instant::now);
             let applied = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let _inject = InjectGuard::set(inject);
                 writer.apply(record, locks, retired);
             }));
+            if let Some(started) = started {
+                let relaxed = std::sync::atomic::Ordering::Relaxed;
+                let slot = kind_slot(*rep);
+                let nanos = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                let mutations = match record {
+                    Record::Commit(c) => u64::try_from(c.mutations.len()).unwrap_or(u64::MAX),
+                    Record::Catalog(_) => 0,
+                };
+                stats.applies[slot].fetch_add(1, relaxed);
+                stats.apply_mutations[slot].fetch_add(mutations, relaxed);
+                stats.apply_nanos[slot].fetch_add(nanos, relaxed);
+            }
             if applied.is_err() {
                 failed.push(*rep);
             }

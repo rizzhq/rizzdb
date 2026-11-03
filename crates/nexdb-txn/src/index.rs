@@ -37,7 +37,7 @@ use crate::pmap::PMap;
 use crate::repr::RepId;
 use crate::root::{HasLower, Lifecycle, LiveRoot, RepControl, RepShared, Root};
 use crate::sync::{Arc, Ordering, RwLock, read};
-use crate::synchronous::{Retired, SyncWriter, injection_point};
+use crate::synchronous::{Episode, Retired, SyncWriter, injection_point};
 use crate::txn::{Txn, WriteOp, overlay};
 
 /// Most bitmap containers one prune install copies (about 512 KiB; Phase 11 spec, "Per-row
@@ -132,9 +132,13 @@ pub struct IndexStats {
     pub bits_kept_for_older: AtomicUsize,
     /// Prune installs in which at least one bit was kept only for an older version.
     pub prune_rounds_kept_for_older: AtomicUsize,
-    /// Always 0 since Phase 11: no copy-on-write clone of the bitmaps exists (kept for the
-    /// latency output until Phase 11 item 8).
-    pub bitmap_clones: AtomicUsize,
+    /// Commits applied synchronously to an attached index (with the handover's catch-up and
+    /// attach tail).
+    pub apply_commits: AtomicUsize,
+    /// `PMap` nodes those applies path-copied (bitmaps map, D's chunk map, D's order).
+    pub apply_nodes: AtomicUsize,
+    /// Bitmap containers those applies copied (value bitmaps and D; each at most 8 KiB).
+    pub apply_containers: AtomicUsize,
     /// Prune installs abandoned because the index was rebuilt or disconnected meanwhile.
     pub prunes_skipped: AtomicUsize,
     /// Batch rows a prune install skipped because a commit changed them after their keep-set
@@ -148,8 +152,6 @@ pub struct IndexStats {
     pub rows_cleaned: AtomicUsize,
     /// Candidates in the dirty set, rechecked against the row store (Phase 7c).
     pub rechecked: AtomicUsize,
-    /// Always 0 since Phase 11 (see `bitmap_clones`).
-    pub dirty_clones: AtomicUsize,
     /// Index scans whose columns came from a projection.
     pub projection_fetches: AtomicUsize,
     /// Index scans whose columns came from the row store.
@@ -384,21 +386,23 @@ pub(crate) struct IndexWriter {
 }
 
 /// Sets `seq`'s bit for `v` (a path copy and at most one container if it was absent).
-fn insert_bit(bitmaps: &mut PMap<Value, PBitmap>, v: &Value, seq: u64) {
+/// Returns the containers copied.
+fn insert_bit(bitmaps: &mut PMap<Value, PBitmap>, v: &Value, seq: u64) -> u64 {
     if bitmaps.get(v).is_some_and(|b| b.contains(seq)) {
-        return;
+        return 0;
     }
     bitmaps.update(v.clone(), |b| match b {
         Some(b) => {
+            let before = b.copies().containers;
             b.insert(seq);
-            (None, ())
+            (None, b.copies().containers - before)
         }
         None => {
             let mut b = PBitmap::new();
             b.insert(seq);
-            (Some(b), ())
+            (Some(b), 0)
         }
-    });
+    })
 }
 
 /// Clears `seq`'s bit for `v`; an emptied bitmap leaves the map. Returns the containers
@@ -510,13 +514,17 @@ impl IndexWriter {
     /// Applies one mutation of a commit at `ts` (Phase 11 spec, "Apply"): the row joins D with
     /// its old value's code, moves to `ts` in the dirty order, and a put sets its bit and adds
     /// the code.
-    fn apply_mutation(&mut self, ts: Timestamp, m: &RowMutation) {
+    /// Returns the containers copied.
+    fn apply_mutation(&mut self, ts: Timestamp, m: &RowMutation) -> u64 {
         debug_assert_eq!(m.row_id.partition_id, PartitionId::ZERO);
         let seq = m.row_id.sequence;
+        let mut containers = 0;
         if !self.dirty_since.contains_key(&seq) {
             let old: BTreeSet<u32> = self.latest.get(seq).into_iter().collect();
             self.dirty_values.insert(seq, old);
+            let before = self.root.dirty.copies().containers;
             self.root.dirty.insert(seq);
+            containers += self.root.dirty.copies().containers - before;
         }
         if let Some(previous) = self.dirty_since.insert(seq, ts) {
             self.root.dirty_by_ts.remove(&(previous, seq));
@@ -526,7 +534,7 @@ impl IndexWriter {
             MutationOp::Put(row) => {
                 let value = &row.values()[self.column];
                 let code = self.codes.intern(value);
-                insert_bit(&mut self.root.bitmaps, value, seq);
+                containers += insert_bit(&mut self.root.bitmaps, value, seq);
                 self.dirty_values
                     .get_mut(&seq)
                     .expect("a dirty row has a value set")
@@ -536,6 +544,7 @@ impl IndexWriter {
             MutationOp::Delete => self.latest.set(seq, None),
         }
         self.root.rows = self.latest.rows();
+        containers
     }
 
     /// The root to publish.
@@ -724,13 +733,24 @@ impl SyncWriter for IndexWriter {
         let ts = c.commit_ts;
         let mut first = true;
         let table = self.table;
+        let nodes = self.node_copies();
+        let mut containers = 0;
         for m in c.mutations.iter().filter(|m| m.table == table) {
-            self.apply_mutation(ts, m);
+            containers += self.apply_mutation(ts, m);
             if first {
                 injection_point(); // after the first path copy (`inject_rep_panic`)
                 first = false;
             }
         }
+        bump(&self.stats.apply_commits, 1);
+        bump(
+            &self.stats.apply_nodes,
+            usize::try_from(self.node_copies() - nodes).unwrap_or(usize::MAX),
+        );
+        bump(
+            &self.stats.apply_containers,
+            usize::try_from(containers).unwrap_or(usize::MAX),
+        );
     }
 
     fn publish(&mut self, locks: &LockStats, retired: &mut Retired) {
@@ -868,6 +888,9 @@ impl EngineInner {
         let mut pruned = false;
         let max = self.work_batch();
         let mut cursor = PruneCursor::default();
+        // A prune install in progress, from the first install to the pass's end (latency
+        // windows).
+        let mut episode = None;
         loop {
             // 1. The batch, from a root.
             let batch = {
@@ -894,6 +917,9 @@ impl EngineInner {
             debug_assert!(keeps.examined >= 1, "a non-empty batch makes progress");
             let rows = &batch[..keeps.examined.clamp(1, batch.len())];
             // 3. The install.
+            if episode.is_none() {
+                episode = Some(Episode::start(&self.sync_stats));
+            }
             // Maintenance priority (code review of items 6 and 7, finding 2).
             let Some(mut guard) = self.maintenance_section() else {
                 return pruned; // poisoned

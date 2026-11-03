@@ -591,6 +591,16 @@ pub fn background_engine_with(
     seed: u64,
     lock_stats: bool,
 ) -> (Engine, Arc<ThreadExecutor>, Arc<SimVfs>) {
+    background_engine_opts(rows, seed, lock_stats, true)
+}
+
+/// [`background_engine_with`], with or without the projection and the index.
+pub fn background_engine_opts(
+    rows: i64,
+    seed: u64,
+    lock_stats: bool,
+    representations: bool,
+) -> (Engine, Arc<ThreadExecutor>, Arc<SimVfs>) {
     let executor = ThreadExecutor::new();
     let vfs = Arc::new(SimVfs::new(seed));
     let config = nexdb_txn::EngineConfig {
@@ -598,8 +608,216 @@ pub fn background_engine_with(
         ..engine_config(Some(executor.clone()))
     };
     let engine = Engine::create(vfs.clone(), config).expect("create");
-    setup(&engine, rows, seed);
+    crate::workload::setup_with(&engine, rows, seed, representations);
     (engine, executor, vfs)
+}
+
+/// Which latency run (Phase 10 spec, latency run; Phase 11 spec, "Latency run").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LatencyMode {
+    /// The standard run: compaction and checkpoint every 10 s, GC every 100 ms.
+    Standard,
+    /// `--maintenance heavy`: additionally a forced projection rewrite and a compaction every
+    /// second, 10 % of updates on 100 hot rows, and read-only pins rolled every second and
+    /// kept 20 s (with 12 000 rows updated under the first one before the run) so the index's
+    /// dirty set stays above 10 000 rows while GC's prune passes run every 100 ms.
+    Heavy,
+    /// The control run: no projection and no index (readers do point reads only), to
+    /// attribute the commit-latency delta of the synchronous representations.
+    Control,
+}
+
+/// The synchronous framework's figures over the latency run (Phase 11 spec, "Latency run").
+#[derive(Debug, Default)]
+pub struct SyncLine {
+    /// Synchronous apply cost under the commit section, ns per mutation: `[projection,
+    /// index]` (lock statistics only).
+    pub apply_ns_per_mutation: [f64; 2],
+    /// Synchronous applies during the run: `[projection, index]`.
+    pub applies: [u64; 2],
+    /// Index `PMap` nodes and bitmap containers copied per applied commit.
+    pub index_copies_per_commit: [f64; 2],
+    /// Tails sealed into runs; most entries one seal sorted (since start).
+    pub seals: (u64, u64),
+    /// Run merges installed by tier of the merged run; most runs one install replaced.
+    pub run_merges: ([u64; 8], u64),
+    /// Swaps installed, abandoned; catch-up rounds summed and most of one swap.
+    pub swaps: [u64; 4],
+    /// Follower registrations, registrations retried, most entries one registration copied.
+    pub followers: [u64; 3],
+    /// Handover attaches, attach retries, most records one attach applied (since start).
+    pub attaches: [u64; 3],
+    /// Index prune installs, codes handled, containers copied (≤ 8 KiB each), nodes copied.
+    pub prune_installs: [u64; 4],
+    /// Most codes and most containers one prune install handled (since start).
+    pub max_prune_install: [u64; 2],
+    /// Committers that waited for a maintenance install (maintenance priority).
+    pub priority_waits: u64,
+    /// Disconnects of synchronous representations (expected 0).
+    pub disconnects: u64,
+    /// Committers' commit-mutex waits: p50 / p99 / p99.9 (bucket upper bounds) and count.
+    pub commit_wait: ([Duration; 3], u64),
+    /// The committer waits that overlapped a maintenance install's section: p50 / p99 /
+    /// p99.9 among them and their count.
+    pub maintenance_wait: ([Duration; 3], u64),
+    /// The p99 / p99.9 of all committer waits when only waits overlapping a maintenance
+    /// install count (the others as zero): the tail share maintenance installs cause.
+    pub attributable_wait: [Duration; 2],
+}
+
+/// The upper bound of the bucket holding quantile `q` of a log2 µs histogram.
+fn histogram_quantile(h: &[u64], q: f64) -> Duration {
+    let count: u64 = h.iter().sum();
+    if count == 0 {
+        return Duration::ZERO;
+    }
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )]
+    let rank = ((count as f64 * q).ceil() as u64).max(1);
+    let mut seen = 0;
+    for (i, n) in h.iter().enumerate() {
+        seen += n;
+        if seen >= rank {
+            return if i == 0 {
+                Duration::from_micros(1)
+            } else {
+                Duration::from_micros(1u64 << i)
+            };
+        }
+    }
+    Duration::from_micros(1u64 << (h.len() - 1))
+}
+
+/// A snapshot of the counters [`SyncLine`] reports as deltas.
+struct SyncCounters {
+    applies: [u64; 2],
+    mutations: [u64; 2],
+    nanos: [u64; 2],
+    index: [usize; 3],
+    seals: u64,
+    run_merges: [u64; 8],
+    swaps: [u64; 3],
+    followers: [u64; 2],
+    prune: [u64; 4],
+    priority_waits: u64,
+    disconnects: u64,
+    commit_waits: [u64; nexdb_txn::locks::BUCKETS],
+    maintenance_waits: [u64; nexdb_txn::locks::BUCKETS],
+}
+
+impl SyncCounters {
+    fn take(engine: &Engine) -> Self {
+        let s = engine.sync_stats();
+        let i = engine.index_stats();
+        let l = |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Relaxed);
+        let u = |a: &AtomicUsize| a.load(Ordering::Relaxed);
+        Self {
+            applies: [l(&s.applies[0]), l(&s.applies[1])],
+            mutations: [l(&s.apply_mutations[0]), l(&s.apply_mutations[1])],
+            nanos: [l(&s.apply_nanos[0]), l(&s.apply_nanos[1])],
+            index: [
+                u(&i.apply_commits),
+                u(&i.apply_nodes),
+                u(&i.apply_containers),
+            ],
+            seals: l(&s.seals),
+            run_merges: std::array::from_fn(|t| l(&s.run_merges_by_tier[t])),
+            swaps: [l(&s.swaps), l(&s.swaps_abandoned), l(&s.swap_rounds)],
+            followers: [l(&s.follower_registrations), l(&s.registration_retries)],
+            prune: [
+                l(&s.prune_installs),
+                l(&s.prune_codes),
+                l(&s.prune_containers),
+                l(&s.prune_nodes),
+            ],
+            priority_waits: l(&s.priority_waits),
+            disconnects: l(&s.disconnects),
+            commit_waits: s.commit_waits.counts(),
+            maintenance_waits: s.maintenance_waits.counts(),
+        }
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    fn line_since(&self, before: &Self, engine: &Engine) -> SyncLine {
+        let s = engine.sync_stats();
+        let l = |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Relaxed);
+        let d2 = |a: [u64; 2], b: [u64; 2]| [a[0] - b[0], a[1] - b[1]];
+        let applies = d2(self.applies, before.applies);
+        let mutations = d2(self.mutations, before.mutations);
+        let nanos = d2(self.nanos, before.nanos);
+        let per = |n: u64, d: u64| if d == 0 { 0.0 } else { n as f64 / d as f64 };
+        let index_commits = (self.index[0] - before.index[0]) as f64;
+        let per_commit = |k: usize| {
+            if index_commits == 0.0 {
+                0.0
+            } else {
+                (self.index[k] - before.index[k]) as f64 / index_commits
+            }
+        };
+        let commit_waits: Vec<u64> = self
+            .commit_waits
+            .iter()
+            .zip(&before.commit_waits)
+            .map(|(a, b)| a - b)
+            .collect();
+        let maintenance_waits: Vec<u64> = self
+            .maintenance_waits
+            .iter()
+            .zip(&before.maintenance_waits)
+            .map(|(a, b)| a - b)
+            .collect();
+        let all: u64 = commit_waits.iter().sum();
+        let attributed: u64 = maintenance_waits.iter().sum();
+        // All waits, with the non-attributable ones counted in bucket 0.
+        let mut attributable = maintenance_waits.clone();
+        attributable[0] += all - attributed;
+        let q3 = |h: &[u64]| {
+            [
+                histogram_quantile(h, 0.5),
+                histogram_quantile(h, 0.99),
+                histogram_quantile(h, 0.999),
+            ]
+        };
+        SyncLine {
+            apply_ns_per_mutation: [per(nanos[0], mutations[0]), per(nanos[1], mutations[1])],
+            applies,
+            index_copies_per_commit: [per_commit(1), per_commit(2)],
+            seals: (self.seals - before.seals, l(&s.max_seal)),
+            run_merges: (
+                std::array::from_fn(|t| self.run_merges[t] - before.run_merges[t]),
+                l(&s.max_run_install),
+            ),
+            swaps: [
+                self.swaps[0] - before.swaps[0],
+                self.swaps[1] - before.swaps[1],
+                self.swaps[2] - before.swaps[2],
+                l(&s.max_swap_rounds),
+            ],
+            followers: [
+                self.followers[0] - before.followers[0],
+                self.followers[1] - before.followers[1],
+                l(&s.max_follower_tail),
+            ],
+            attaches: [
+                l(&s.attaches),
+                l(&s.attach_retries),
+                l(&s.max_attach_records),
+            ],
+            prune_installs: std::array::from_fn(|k| self.prune[k] - before.prune[k]),
+            max_prune_install: [l(&s.max_prune_install), l(&s.max_prune_containers)],
+            priority_waits: self.priority_waits - before.priority_waits,
+            disconnects: self.disconnects - before.disconnects,
+            commit_wait: (q3(&commit_waits), all),
+            maintenance_wait: (q3(&maintenance_waits), attributed),
+            attributable_wait: [
+                histogram_quantile(&attributable, 0.99),
+                histogram_quantile(&attributable, 0.999),
+            ],
+        }
+    }
 }
 
 /// Latency-run results.
@@ -607,7 +825,8 @@ pub fn background_engine_with(
 pub struct Latencies {
     /// Per operation: p50, p95, p99, count.
     pub ops: BTreeMap<&'static str, ([Duration; 3], usize)>,
-    /// Per forced-path operation: executions refused with `NotCovered` (not in `ops`).
+    /// Per forced-path operation: executions refused with `NotCovered` (not in `ops`; target
+    /// 0 since Phase 11).
     pub not_covered: BTreeMap<&'static str, usize>,
     /// Reader snapshot lifetimes p50 / p99.
     pub pins: [Duration; 2],
@@ -630,12 +849,21 @@ pub struct Latencies {
     /// Single-row commit latency (Phase 10 spec): duration of the `commit()` call of
     /// transactions with one mutation, p50 / p99 / p99.9, and the count.
     pub single_row_commit: ([Duration; 3], usize),
+    /// Single-row `commit()` p50 / p99 / p99.9 and count, for calls that overlapped a
+    /// maintenance episode (a projection follower registered, or an index prune pass
+    /// installing) and for the others.
+    pub single_row_commit_windows: [([Duration; 3], usize); 2],
     /// Index lag behind `visible_ts` in commits, sampled every 10 ms: p50 / p99 / max while
     /// a projection compaction was in progress, and while none was (F4), with sample counts.
     pub index_lag: [([u64; 3], usize); 2],
-    /// Index pumps and prunes that copied the bitmaps / the dirty set because a query held
-    /// them (copy-on-write; exempt work, the attribution of long `Index` holds).
-    pub index_clones: [usize; 2],
+    /// The index's dirty set D, sampled every 10 ms: p50 / p99 / max rows.
+    pub dirty_rows: [u64; 3],
+    /// Dirty candidates rechecked against the row store per answered index query.
+    pub rechecks_per_index_query: f64,
+    /// The synchronous framework's figures (Phase 11).
+    pub sync: SyncLine,
+    /// Projection compactions and rewrites installed during the run.
+    pub swaps: [usize; 2],
 }
 
 /// One lock class of the latency run (Phase 8 exit criterion 5).
@@ -653,8 +881,6 @@ pub struct LockLine {
     pub wait: [Duration; 2],
     /// Maximum work (rows) per hold since engine start.
     pub max_work: u64,
-    /// Maximum exempt work per hold since engine start (Phase 10 spec, "Exempt work").
-    pub max_exempt_work: u64,
     /// The hold-time histogram during the run, as (bucket upper bound in µs, holds), non-empty
     /// buckets only.
     pub histogram: Vec<(u64, u64)>,
@@ -694,7 +920,6 @@ pub(crate) fn lock_lines(
                     d.wait_max,
                 ],
                 max_work: d.max_work,
-                max_exempt_work: d.max_exempt_work,
                 histogram: d
                     .histogram
                     .iter()
@@ -718,8 +943,25 @@ fn logical_bytes(row: Option<&nexdb_core::Row>) -> usize {
     }
 }
 
-/// The latency run: paced writers, readers doing point reads, index lookups and column
-/// aggregates (no row-path full scans), GC and compaction in the background.
+/// Nearest-rank p50 / p99 / max of `v` (sorted in place).
+fn p50_p99_max<T: Copy + Ord + Default>(v: &mut [T]) -> [T; 3] {
+    v.sort_unstable();
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
+    let at = |q: f64| {
+        v.get(((v.len().max(1) - 1) as f64 * q) as usize)
+            .copied()
+            .unwrap_or_default()
+    };
+    [at(0.5), at(0.99), v.last().copied().unwrap_or_default()]
+}
+
+/// The latency run: paced writers, readers doing point reads, forced index facet counts and
+/// forced column aggregates (no row-path full scans), GC, compaction and checkpoints in the
+/// background; `mode` adds heavy maintenance or removes the representations (control run).
 #[allow(clippy::too_many_lines)]
 pub fn latency(
     rows: i64,
@@ -727,9 +969,41 @@ pub fn latency(
     commit_rate: f64,
     seed: u64,
     lock_stats: bool,
+    mode: LatencyMode,
 ) -> Latencies {
-    let (engine, executor, vfs) = background_engine_with(rows, seed, lock_stats);
+    let representations = mode != LatencyMode::Control;
+    let heavy = mode == LatencyMode::Heavy;
+    let (engine, executor, vfs) = background_engine_opts(rows, seed, lock_stats, representations);
+    if representations {
+        // The harness measures attached representations only (Phase 11 spec).
+        assert_eq!(
+            engine.projection_lifecycle(PROJECTION),
+            Some(nexdb_txn::Lifecycle::Attached)
+        );
+        assert_eq!(
+            engine.index_lifecycle(INDEX),
+            Some(nexdb_txn::Lifecycle::Attached)
+        );
+    }
+    // Heavy: the first rolling pin, with 12 000 rows updated under it (index dirty set).
+    let mut rolling: VecDeque<(Instant, nexdb_txn::Txn<'_>)> = VecDeque::new();
+    if heavy {
+        rolling.push_back((Instant::now(), engine.begin_read_only()));
+        let mut rng = ChaCha8Rng::seed_from_u64(seed * 7 + 3);
+        let n = usize::try_from(rows.min(12_000)).expect("fits");
+        update_distinct(&engine, rows, n, &mut rng);
+        engine.gc();
+    }
     let locks0 = engine.lock_stats();
+    let sync0 = SyncCounters::take(&engine);
+    let rechecked0 = engine.index_stats().rechecked.load(Ordering::Relaxed);
+    let swaps0 = [
+        engine
+            .projection_stats()
+            .compactions
+            .load(Ordering::Relaxed),
+        engine.projection_stats().rewrites.load(Ordering::Relaxed),
+    ];
     let zipf = Zipf::default();
     let wal0 = vfs.appended_bytes("wal-");
     let ckpt0 = vfs.appended_bytes("checkpoint-");
@@ -749,8 +1023,9 @@ pub fn latency(
     let not_covered: Mutex<BTreeMap<&'static str, usize>> = Mutex::new(BTreeMap::new());
     let pins: Mutex<Vec<Duration>> = Mutex::new(Vec::new());
     let backlogs: Mutex<(Vec<usize>, Vec<usize>)> = Mutex::new((Vec::new(), Vec::new()));
-    // Index lag samples: (during a compaction, without).
+    // Index lag samples: (during a compaction, without); dirty-set sizes.
     let lags: Mutex<(Vec<u64>, Vec<u64>)> = Mutex::new((Vec::new(), Vec::new()));
+    let dirty: Mutex<Vec<u64>> = Mutex::new(Vec::new());
     let next_id = std::sync::atomic::AtomicI64::new(rows);
     let started = Instant::now();
     let record = |name: &'static str, d: Duration| {
@@ -761,6 +1036,7 @@ pub fn latency(
             .or_default()
             .push(d);
     };
+    let sync_stats = engine.sync_stats();
     std::thread::scope(|scope| {
         for w in 0..2u64 {
             let (record, done, logical, commits, zipf, next_id) =
@@ -778,7 +1054,10 @@ pub fn latency(
                     let mut tx = engine.begin();
                     let mut bytes = 0;
                     let kind = rng.random_range(0..10);
-                    let key = rng.random_range(0..next_id.load(Ordering::Relaxed));
+                    let mut key = rng.random_range(0..next_id.load(Ordering::Relaxed));
+                    if heavy && kind >= 3 && rng.random_bool(0.1) {
+                        key = rng.random_range(0..100); // hot rows
+                    }
                     if kind < 2 {
                         let row = gen_row(&mut rng, zipf, next_id.fetch_add(1, Ordering::Relaxed));
                         bytes += logical_bytes(Some(&row));
@@ -798,15 +1077,27 @@ pub fn latency(
                         }
                     }
                     let single_row = bytes > 0; // exactly one mutation
+                    let active = sync_stats.maintenance_active.load(Ordering::Relaxed);
+                    let episodes = sync_stats.maintenance_episodes.load(Ordering::Relaxed);
                     let t = Instant::now();
                     let result = tx.commit();
                     let commit_call = t.elapsed();
+                    let during = active > 0
+                        || sync_stats.maintenance_episodes.load(Ordering::Relaxed) != episodes;
                     if let Ok(Some(_)) = result {
                         logical.fetch_add(bytes, Ordering::Relaxed);
                         commits.fetch_add(1, Ordering::Relaxed);
                         record("write txn (from intended start)", intended.elapsed());
                         if single_row {
                             record("single-row commit() call", commit_call);
+                            record(
+                                if during {
+                                    "single-row commit() call, maintenance episode"
+                                } else {
+                                    "single-row commit() call, no maintenance episode"
+                                },
+                                commit_call,
+                            );
                         }
                     }
                 }
@@ -835,12 +1126,7 @@ pub fn latency(
                     let tx = engine.begin_read_only();
                     let t = Instant::now();
                     match rng.random_range(0..10) {
-                        0..=6 => {
-                            let key = rng.random_range(0..next_id.load(Ordering::Relaxed));
-                            tx.get_by_pk(ITEMS, &Value::Int64(key)).expect("read");
-                            record("point read", t.elapsed());
-                        }
-                        7..=8 => {
+                        7..=8 if representations => {
                             let c = zipf.name(zipf.sample(&mut rng)).clone();
                             let q = Query::table("items")
                                 .filter(col("category").eq(lit(Value::Text(c))))
@@ -851,16 +1137,37 @@ pub fn latency(
                                 execute(&tx, &q.force_access_path(AccessPath::Index)),
                             );
                         }
-                        _ => {
+                        9 if representations => {
                             let q = Query::table("items")
                                 .group_by(["category"])
                                 .agg(sum("value"))
                                 .force_access_path(AccessPath::Column);
                             timed("column aggregate scan", t, execute(&tx, &q));
                         }
+                        _ => {
+                            let key = rng.random_range(0..next_id.load(Ordering::Relaxed));
+                            tx.get_by_pk(ITEMS, &Value::Int64(key)).expect("read");
+                            record("point read", t.elapsed());
+                        }
                     }
                     drop(tx);
                     pins.lock().expect("pins").push(pinned.elapsed());
+                }
+            });
+        }
+        if heavy {
+            // A forced rewrite and a compaction request every second (the rewrite runs in
+            // this thread, waiting for the projection's task when it is compacting).
+            let (engine, done) = (&engine, &done);
+            scope.spawn(move || {
+                let mut next = Instant::now();
+                while !done.load(Ordering::Acquire) {
+                    next += Duration::from_secs(1);
+                    if let Some(wait) = next.checked_duration_since(Instant::now()) {
+                        std::thread::sleep(wait);
+                    }
+                    engine.compact(PROJECTION);
+                    engine.rewrite_projection(PROJECTION);
                 }
             });
         }
@@ -870,9 +1177,10 @@ pub fn latency(
             let now = Instant::now();
             let (mut last_compact, mut last_sample, mut last_versions, mut last_ckpt) =
                 (now, now, now, now);
+            let mut last_pin = now;
             while started.elapsed() < window {
                 std::thread::sleep(Duration::from_millis(10));
-                {
+                if representations {
                     let compacting = engine.pin_ages().compaction.count > 0;
                     let visible = engine.visible_ts().get();
                     let upper = engine.index_coverage(INDEX).map_or(0, |c| c.upper.get());
@@ -883,6 +1191,19 @@ pub fn latency(
                     } else {
                         l.1.push(lag)
                     }
+                    if let Some(d) = engine.index_dirty_len(INDEX) {
+                        dirty.lock().expect("dirty").push(d);
+                    }
+                }
+                if heavy && last_pin.elapsed() >= Duration::from_secs(1) {
+                    rolling.push_back((Instant::now(), engine.begin_read_only()));
+                    while rolling
+                        .front()
+                        .is_some_and(|(t, _)| t.elapsed() > Duration::from_secs(20))
+                    {
+                        rolling.pop_front();
+                    }
+                    last_pin = Instant::now();
                 }
                 if last_sample.elapsed() >= Duration::from_millis(100) {
                     validator.drain();
@@ -900,7 +1221,7 @@ pub fn latency(
                     backlogs.lock().expect("backlogs").1.push(versions);
                     last_versions = Instant::now();
                 }
-                if last_compact.elapsed() >= Duration::from_secs(10) {
+                if representations && last_compact.elapsed() >= Duration::from_secs(10) {
                     engine.compact(PROJECTION);
                     last_compact = Instant::now();
                 }
@@ -914,38 +1235,41 @@ pub fn latency(
             done.store(true, Ordering::Release);
         });
     });
+    drop(rolling);
     let elapsed = started.elapsed().as_secs_f64();
     let lag_line = |mut v: Vec<u64>| {
-        v.sort_unstable();
-        #[allow(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            clippy::cast_precision_loss
-        )]
-        let at = |q: f64| {
-            v.get(((v.len().max(1) - 1) as f64 * q) as usize)
-                .copied()
-                .unwrap_or(0)
-        };
-        ([at(0.5), at(0.99), v.last().copied().unwrap_or(0)], v.len())
+        let n = v.len();
+        (p50_p99_max(&mut v), n)
     };
     let (during, without) = lags.into_inner().expect("lags");
     let index_lag = [lag_line(during), lag_line(without)];
     let mut out = Latencies {
         not_covered: not_covered.into_inner().expect("not covered"),
         index_lag,
+        dirty_rows: p50_p99_max(&mut dirty.into_inner().expect("dirty")),
         ..Latencies::default()
     };
+    let p3 = |v: &[Duration]| {
+        [
+            percentile(v, 50.0),
+            percentile(v, 99.0),
+            percentile(v, 99.9),
+        ]
+    };
     for (name, v) in samples.into_inner().expect("samples") {
-        if name == "single-row commit() call" {
-            out.single_row_commit = (
-                [
-                    percentile(&v, 50.0),
-                    percentile(&v, 99.0),
-                    percentile(&v, 99.9),
-                ],
-                v.len(),
-            );
+        match name {
+            "single-row commit() call" => out.single_row_commit = (p3(&v), v.len()),
+            "single-row commit() call, maintenance episode" => {
+                out.single_row_commit_windows[0] = (p3(&v), v.len());
+            }
+            "single-row commit() call, no maintenance episode" => {
+                out.single_row_commit_windows[1] = (p3(&v), v.len());
+                continue;
+            }
+            _ => {}
+        }
+        if name.starts_with("single-row commit() call,") {
+            continue;
         }
         out.ops.insert(
             name,
@@ -961,23 +1285,13 @@ pub fn latency(
     }
     let pins = pins.into_inner().expect("pins");
     out.pins = [percentile(&pins, 50.0), percentile(&pins, 99.0)];
-    let (delta, versions) = backlogs.into_inner().expect("backlogs");
-    let max_p99 = |v: &[usize]| {
-        let mut s = v.to_vec();
-        s.sort_unstable();
-        #[allow(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            clippy::cast_precision_loss
-        )]
-        let p99 = s
-            .get(((s.len().max(1) - 1) as f64 * 0.99) as usize)
-            .copied()
-            .unwrap_or(0);
-        [s.last().copied().unwrap_or(0), p99]
+    let (mut delta, mut versions) = backlogs.into_inner().expect("backlogs");
+    let max_p99 = |v: &mut [usize]| {
+        let [_, p99, max] = p50_p99_max(v);
+        [max, p99]
     };
-    out.delta_backlog = max_p99(&delta);
-    out.version_backlog = max_p99(&versions);
+    out.delta_backlog = max_p99(&mut delta);
+    out.version_backlog = max_p99(&mut versions);
     #[allow(clippy::cast_precision_loss)]
     {
         let logical = logical.load(Ordering::Relaxed).max(1) as f64;
@@ -993,16 +1307,82 @@ pub fn latency(
         out.compaction_mean =
             Duration::from_nanos(nanos / u64::try_from(builds.max(1)).expect("fits"));
         out.commits_per_s = commits.load(Ordering::Relaxed) as f64 / elapsed;
+        let answered = out
+            .ops
+            .get("index facet count (Zipf category)")
+            .map_or(0, |(_, n)| *n);
+        let rechecked = engine.index_stats().rechecked.load(Ordering::Relaxed) - rechecked0;
+        out.rechecks_per_index_query = rechecked as f64 / answered.max(1) as f64;
     }
     out.locks = lock_lines(&locks0, engine.lock_stats());
-    out.index_clones = [
-        engine.index_stats().bitmap_clones.load(Ordering::Relaxed),
-        engine.index_stats().dirty_clones.load(Ordering::Relaxed),
+    out.sync = SyncCounters::take(&engine).line_since(&sync0, &engine);
+    out.swaps = [
+        engine
+            .projection_stats()
+            .compactions
+            .load(Ordering::Relaxed)
+            - swaps0[0],
+        engine.projection_stats().rewrites.load(Ordering::Relaxed) - swaps0[1],
     ];
     drop(engine);
     assert!(executor.panics().is_empty(), "{:?}", executor.panics());
-    println!("latency run: {out:#?}");
+    println!("latency run ({mode:?}): {out:#?}");
     out
+}
+
+/// Commit holds while every commit interns a new value in an index (code review of Phase 11
+/// items 6 and 7, finding 3): `n` single-row inserts, each with a distinct indexed value, on a
+/// table with one index (no executor; the index attaches before the inserts). Returns the
+/// `Commit` hold p99 / p99.9 / max and the `commit()` call p99.9 / max.
+pub fn new_values(n: i64) -> ([Duration; 3], [Duration; 2]) {
+    use nexdb_core::{ColumnDef, ColumnId, TableDefInput};
+    let config = nexdb_txn::EngineConfig {
+        lock_stats: true,
+        ..engine_config(None)
+    };
+    let engine = Engine::create(Arc::new(SimVfs::new(1)), config).expect("create");
+    let col = |name: &str| ColumnDef {
+        name: name.to_owned(),
+        data_type: DataType::Int64,
+        nullable: false,
+    };
+    engine
+        .create_table(TableDefInput {
+            name: "t".to_owned(),
+            columns: vec![col("k"), col("v")],
+            primary_key: ColumnId::ZERO,
+        })
+        .expect("table");
+    let (index, _) = engine
+        .create_index("t_v", nexdb_core::TableId::ZERO, ColumnId::new(1))
+        .expect("index");
+    assert!(engine.wait_for_index(index, engine.visible_ts(), Duration::from_secs(10)));
+    let locks0 = engine.lock_stats();
+    let mut calls = Vec::with_capacity(usize::try_from(n).unwrap_or(0));
+    for k in 0..n {
+        let mut tx = engine.begin();
+        tx.insert(
+            nexdb_core::TableId::ZERO,
+            nexdb_core::Row::new(vec![Value::Int64(k), Value::Int64(k)]),
+        )
+        .expect("insert");
+        let t = Instant::now();
+        tx.commit().expect("commit");
+        calls.push(t.elapsed());
+    }
+    let commit = lock_lines(&locks0, engine.lock_stats())
+        .into_iter()
+        .find(|l| l.class == "Commit")
+        .expect("commit holds");
+    let holds = [commit.hold[1], commit.hold[2], commit.hold[3]];
+    let call = [
+        percentile(&calls, 99.9),
+        calls.iter().max().copied().unwrap_or_default(),
+    ];
+    println!(
+        "new values: {n} commits, Commit hold p99 / p99.9 / max {holds:?}, commit() p99.9 / max {call:?}"
+    );
+    (holds, call)
 }
 
 #[cfg(test)]

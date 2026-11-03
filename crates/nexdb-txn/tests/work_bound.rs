@@ -1,9 +1,13 @@
-//! The lock-hold invariant in CI (ADR 0019; Phase 10 spec, exit criterion 9): over a workload
-//! that exercises every bounded operation on a table larger than 3 N rows, no hold outside
-//! the commit section reports more than N = 1 024 work items, for every lock class but
-//! `Commit`. Deterministic, no executor.
+//! The lock-hold invariant in CI (ADR 0019; Phase 10 spec, exit criterion 9; Phase 11 spec,
+//! exit criterion 8): over a workload that exercises every bounded operation on a table larger
+//! than 3 N rows, no hold outside the commit section reports more than N = 1 024 work items,
+//! for every lock class but `Commit`, and every commit-section install of the synchronous
+//! representations (handover tail, follower tail, tail seal, run-merge install, prune
+//! install) handles at most N items, each exercised. No executor; one phase commits from a
+//! second thread so handovers and swaps meet concurrent commits (ADR 0011: real threads in
+//! tests).
 
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, clippy::disallowed_methods)]
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -61,8 +65,131 @@ fn read_everything(tx: &nexdb_txn::Txn<'_>) {
     tx.facet_counts(i).unwrap();
 }
 
-/// The workload of the spec's CI assertion; returns the lock statistics.
-fn workload(work_batch: usize) -> BTreeMap<LockClass, LockStatsSnapshot> {
+/// The `SyncStats` maxima of commit-section installs (Phase 11 spec, "Lock-hold invariant").
+#[derive(Debug, Default, Clone, Copy)]
+struct Installs {
+    attach_records: u64,
+    follower_tail: u64,
+    seal: u64,
+    run_install: u64,
+    prune_codes: u64,
+    prune_containers: u64,
+    /// Forced (more than N) registrations and attaches (code review of items 6 and 7,
+    /// finding 2): expected 0 at this pace.
+    forced: u64,
+}
+
+impl Installs {
+    fn of(e: &Engine) -> Self {
+        let s = e.sync_stats();
+        let l = |a: &std::sync::atomic::AtomicU64| a.load(std::sync::atomic::Ordering::Relaxed);
+        Self {
+            attach_records: l(&s.max_attach_records),
+            follower_tail: l(&s.max_follower_tail),
+            seal: l(&s.max_seal),
+            run_install: l(&s.max_run_install),
+            prune_codes: l(&s.max_prune_install),
+            prune_containers: l(&s.max_prune_containers),
+            forced: l(&s.forced_registrations) + l(&s.forced_attaches),
+        }
+    }
+
+    fn max(self, o: Self) -> Self {
+        Self {
+            attach_records: self.attach_records.max(o.attach_records),
+            follower_tail: self.follower_tail.max(o.follower_tail),
+            seal: self.seal.max(o.seal),
+            run_install: self.run_install.max(o.run_install),
+            prune_codes: self.prune_codes.max(o.prune_codes),
+            prune_containers: self.prune_containers.max(o.prune_containers),
+            forced: self.forced + o.forced,
+        }
+    }
+
+    /// Every maximum is in `1..=bound` (containers: `1..=64`) and nothing was forced.
+    fn assert_bounded(&self, bound: u64) {
+        for (name, v) in [
+            ("attach records", self.attach_records),
+            ("follower tail", self.follower_tail),
+            ("seal", self.seal),
+            ("run-merge install", self.run_install),
+            ("prune install codes", self.prune_codes),
+        ] {
+            assert!((1..=bound).contains(&v), "{name}: {v} (bound {bound})");
+        }
+        assert!(
+            (1..=64).contains(&self.prune_containers),
+            "prune install containers: {}",
+            self.prune_containers
+        );
+        assert_eq!(self.forced, 0, "forced registrations or attaches");
+    }
+}
+
+/// Runs maintenance steps until `done` holds (at most 10 000 steps).
+fn maintain_until(e: &Engine, mut done: impl FnMut() -> bool) {
+    for _ in 0..10_000 {
+        if done() {
+            return;
+        }
+        e.maintain();
+    }
+    panic!("maintenance did not get there");
+}
+
+/// While a second thread commits single-row updates: index rebuilds (handover attach with a
+/// tail), compactions and forced rewrites (follower registrations with a tail), and GC, until
+/// both tails were nonempty at least once.
+fn under_commits(e: &Engine, ids: &[RowId]) {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut round = 10;
+            while !stop.load(Relaxed) {
+                for (k, id) in ids
+                    .iter()
+                    .enumerate()
+                    .step_by(7)
+                    .filter(|(k, _)| k % 3 != 0)
+                {
+                    if stop.load(Relaxed) {
+                        break;
+                    }
+                    let mut tx = e.begin();
+                    tx.update(T, *id, row(k as i64, round)).unwrap();
+                    tx.commit().unwrap();
+                }
+                round += 1;
+            }
+        });
+        let p = nexdb_core::ProjectionId::ZERO;
+        let i = nexdb_core::IndexId::ZERO;
+        let attached = |e: &Engine| e.index_lifecycle(i) == Some(nexdb_txn::Lifecycle::Attached);
+        for _ in 0..200 {
+            let s = Installs::of(e);
+            if s.attach_records > 0 && s.follower_tail > 0 {
+                break;
+            }
+            e.rebuild_index(i);
+            maintain_until(e, || attached(e));
+            let before = e.projection_stats().compactions.load(Relaxed);
+            e.compact(p);
+            maintain_until(e, || {
+                e.projection_stats().compactions.load(Relaxed) > before
+            });
+            e.gc();
+            assert!(e.rewrite_projection(p), "a forced rewrite installs");
+        }
+        stop.store(true, Relaxed);
+    });
+    let s = Installs::of(e);
+    assert!(s.attach_records > 0 && s.follower_tail > 0, "{s:?}");
+}
+
+/// The workload of the spec's CI assertion; returns the lock statistics and the
+/// commit-section install maxima.
+fn workload(work_batch: usize) -> (BTreeMap<LockClass, LockStatsSnapshot>, Installs) {
     let vfs = SimVfs::new(9);
     let config = EngineConfig {
         lock_stats: true,
@@ -121,9 +248,15 @@ fn workload(work_batch: usize) -> BTreeMap<LockClass, LockStatsSnapshot> {
     maintain(&e);
     e.gc();
     read_everything(&e.begin_read_only());
+    // Handovers, swaps and rewrites under concurrent commits (tails), then a final GC.
+    under_commits(&e, &ids);
+    maintain(&e);
+    e.gc();
+    read_everything(&e.begin_read_only());
     e.checkpoint().unwrap();
     drop(validator);
     let mut stats: BTreeMap<LockClass, LockStatsSnapshot> = e.lock_stats().into_iter().collect();
+    let mut installs = Installs::of(&e);
     drop(e);
     // Reopen and a second checkpoint.
     let e = Engine::open(Arc::new(vfs), config).unwrap();
@@ -138,19 +271,19 @@ fn workload(work_batch: usize) -> BTreeMap<LockClass, LockStatsSnapshot> {
         entry.max_work = entry.max_work.max(s.max_work);
         entry.count += s.count;
     }
-    stats
+    installs = installs.max(Installs::of(&e));
+    (stats, installs)
 }
 
 /// Exit criterion 9 (ADR 0019): at most N items per hold for every class but `Commit`; the
 /// authority's batches were full (the test exercises the bound).
 #[test]
 fn every_hold_outside_the_commit_section_is_bounded() {
-    let stats = workload(N);
+    let (stats, installs) = workload(N);
+    eprintln!("{installs:?}");
+    installs.assert_bounded(N as u64);
     for (class, s) in &stats {
-        eprintln!(
-            "{class:?}: holds {}, max work {}, max exempt {}",
-            s.count, s.max_work, s.max_exempt_work
-        );
+        eprintln!("{class:?}: holds {}, max work {}", s.count, s.max_work);
         if *class != LockClass::Commit {
             assert!(
                 s.max_work <= N as u64,
@@ -160,12 +293,12 @@ fn every_hold_outside_the_commit_section_is_bounded() {
         }
     }
     // Non-vacuity: the bounded operations of these classes ran with full batches (review of
-    // items 6b–10, finding 6). `Store` and `Registry` report 0 here: store holds are map
-    // lookups and report no items, and registry work comes only from exclusions and
-    // revocations, which this workload does not trigger (the registry unit tests bound them
-    // with 3 000 pins). `Projection` and `Index` report 0 since Phase 11 (items 6 and 7):
-    // their holds are root-cell clones and swaps (O(1)); index prune installs are bounded in
-    // `hot_row_index_prune_is_bounded`.
+    // items 6b–10, finding 6). `Store` reports 0: store holds are map lookups and report no
+    // items. `Registry` work comes only from exclusions and revocations, which this workload
+    // does not trigger: `registry_exclusions_report_full_batches` covers it. `Projection`
+    // and `Index` report 0 since Phase 11 (items 6 and 7): their holds are root-cell clones
+    // and swaps (O(1)); their commit-section installs are the `Installs` asserted above and
+    // in `hot_row_index_prune_is_bounded`.
     for class in [LockClass::Authority, LockClass::Subscription] {
         assert!(
             stats[&class].max_work >= N as u64,
@@ -176,10 +309,12 @@ fn every_hold_outside_the_commit_section_is_bounded() {
 }
 
 /// With `work_batch = 7` every bounded operation of the authority, the projection and the
-/// index uses batches of at most 7 items.
+/// index uses batches of at most 7 items, and every commit-section install handles at most 7.
 #[test]
 fn a_lower_work_batch_bounds_every_batch() {
-    let stats = workload(7);
+    let (stats, installs) = workload(7);
+    eprintln!("{installs:?}");
+    installs.assert_bounded(7);
     for class in [
         LockClass::Authority,
         LockClass::Projection,
@@ -268,4 +403,29 @@ fn hot_row_index_prune_is_bounded() {
         rechecked,
         "the hot row left D"
     );
+}
+
+/// Non-vacuity of the `Registry` class: GC excluding more than N expired read-write pins does
+/// so in registry holds of exactly N (ADR 0019), with the clock seam.
+#[test]
+fn registry_exclusions_report_full_batches() {
+    let clock = nexdb_txn::SimClock::new();
+    let config = EngineConfig {
+        lock_stats: true,
+        clock: clock.clone(),
+        pin_policy: nexdb_txn::PinPolicy {
+            read_write_limit: std::time::Duration::from_secs(1),
+            ..nexdb_txn::PinPolicy::default()
+        },
+        ..EngineConfig::default()
+    };
+    let e = Engine::create(Arc::new(SimVfs::new(3)), config).unwrap();
+    e.create_table(items()).unwrap();
+    let txns: Vec<_> = (0..N + 5).map(|_| e.begin()).collect();
+    clock.advance(std::time::Duration::from_secs(2));
+    e.gc();
+    let stats: BTreeMap<LockClass, LockStatsSnapshot> = e.lock_stats().into_iter().collect();
+    assert_eq!(stats[&LockClass::Registry].max_work, N as u64);
+    assert_eq!(e.retention().expirations, (N + 5) as u64);
+    drop(txns);
 }

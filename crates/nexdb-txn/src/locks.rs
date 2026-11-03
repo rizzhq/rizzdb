@@ -134,8 +134,8 @@ fn stripe() -> usize {
     STRIPE.with(|s| *s)
 }
 
-/// The histogram bucket of a hold time.
-fn bucket(d: Duration) -> usize {
+/// The histogram bucket of a hold (or wait) time.
+pub(crate) fn bucket(d: Duration) -> usize {
     let micros = u64::try_from(d.as_micros()).unwrap_or(u64::MAX);
     let b = 64 - micros.leading_zeros() as usize;
     b.min(BUCKETS - 1)
@@ -153,8 +153,6 @@ struct ClassStats {
     wait_total_ns: AtomicU64,
     wait_max_ns: AtomicU64,
     histogram: [AtomicU64; BUCKETS],
-    /// Most exempt work under one hold (rarely written: after the hot counters).
-    max_exempt_work: AtomicU64,
 }
 
 impl Default for ClassStats {
@@ -166,7 +164,6 @@ impl Default for ClassStats {
             wait_total_ns: AtomicU64::new(0),
             wait_max_ns: AtomicU64::new(0),
             histogram: std::array::from_fn(|_| AtomicU64::new(0)),
-            max_exempt_work: AtomicU64::new(0),
         }
     }
 }
@@ -185,7 +182,7 @@ fn raise(max: &AtomicU64, v: u64) {
 impl ClassStats {
     /// Records one hold. Maxima are read first and written only when exceeded, and a zero
     /// wait writes nothing, so a typical hold costs two uncontended additions.
-    fn record(&self, wait: Duration, hold: Duration, work: u64, exempt: u64) {
+    fn record(&self, wait: Duration, hold: Duration, work: u64) {
         let hold_ns = nanos(hold);
         self.histogram[bucket(hold)].fetch_add(1, Relaxed);
         self.hold_total_ns.fetch_add(hold_ns, Relaxed);
@@ -196,9 +193,6 @@ impl ClassStats {
             raise(&self.wait_max_ns, wait_ns);
         }
         raise(&self.max_work, work);
-        if exempt > 0 {
-            raise(&self.max_exempt_work, exempt);
-        }
     }
 
     /// Adds this stripe's counters to `out`.
@@ -217,7 +211,6 @@ impl ClassStats {
             .wait_max
             .max(Duration::from_nanos(self.wait_max_ns.load(Relaxed)));
         out.max_work = out.max_work.max(self.max_work.load(Relaxed));
-        out.max_exempt_work = out.max_exempt_work.max(self.max_exempt_work.load(Relaxed));
     }
 
     #[cfg(all(test, not(loom)))]
@@ -245,10 +238,6 @@ pub struct LockStatsSnapshot {
     pub wait_max: Duration,
     /// Most work items (rows) reported under one hold (ADR 0019).
     pub max_work: u64,
-    /// Most exempt work under one hold: whole-structure operations on projection and index
-    /// locks, which the commit does not take in Phase 10 (ADR 0019 amendment, Phase 10 spec
-    /// "Exempt work"), in the units of the exempt-work table. Not in `max_work`.
-    pub max_exempt_work: u64,
 }
 
 impl LockStatsSnapshot {
@@ -309,6 +298,12 @@ impl LockStats {
         }
     }
 
+    /// Whether holds are recorded (`EngineConfig::lock_stats`, never under loom); the other
+    /// measurement-only timings of the engine follow it.
+    pub fn enabled(&self) -> bool {
+        self.enabled
+    }
+
     /// The counters of every class.
     pub fn snapshot(&self) -> Vec<(LockClass, LockStatsSnapshot)> {
         LockClass::ALL
@@ -338,7 +333,6 @@ impl LockStats {
                 guard: Some(acquire()),
                 stats: None,
                 work: 0,
-                exempt: 0,
             };
         }
         // No clock read inside the hold: an uncontended acquisition reuses the time taken
@@ -360,7 +354,6 @@ impl LockStats {
                 acquired,
             )),
             work: 0,
-            exempt: 0,
         }
     }
 
@@ -407,7 +400,6 @@ impl LockStats {
                 guard: Some(guard),
                 stats: timed.stats.take(),
                 work: 0,
-                exempt: 0,
             }),
             _ => {
                 // Poisoned while waiting: no hold to record.
@@ -427,7 +419,6 @@ pub(crate) struct Timed<'a, G> {
     /// The class counters, the wait and the acquisition time; `None` when not recording.
     stats: Option<(&'a ClassStats, Duration, std::time::Instant)>,
     work: u64,
-    exempt: u64,
 }
 
 impl<G> Timed<'_, G> {
@@ -439,19 +430,6 @@ impl<G> Timed<'_, G> {
         }
         self.work = self
             .work
-            .saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
-    }
-
-    /// Reports `n` units of exempt work done under this hold (Phase 10 spec, "Exempt work":
-    /// whole-structure projection and index operations, removed in Phase 11); recorded as
-    /// [`LockStatsSnapshot::max_exempt_work`], not as work. Nothing inside the commit section.
-    #[cfg_attr(any(not(test), loom), allow(dead_code))] // no exempt work since Phase 11; removed by item 8
-    pub fn exempt_work(&mut self, n: usize) {
-        if self.stats.is_none() || !reports_work() {
-            return;
-        }
-        self.exempt = self
-            .exempt
             .saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
     }
 }
@@ -474,7 +452,7 @@ impl<G> Drop for Timed<'_, G> {
         if let Some((stats, wait, acquired)) = self.stats.take() {
             drop(self.guard.take()); // release first: no clock read inside the hold
             let hold = acquired.elapsed();
-            stats.record(wait, hold, self.work, self.exempt);
+            stats.record(wait, hold, self.work);
         }
     }
 }
@@ -496,15 +474,14 @@ mod tests {
     #[test]
     fn records_count_max_histogram_and_work() {
         let s = ClassStats::default();
-        s.record(Duration::from_micros(5), Duration::from_micros(3), 10, 0);
-        s.record(Duration::ZERO, Duration::from_micros(700), 2, 40);
-        s.record(Duration::ZERO, Duration::from_nanos(10), 0, 0);
+        s.record(Duration::from_micros(5), Duration::from_micros(3), 10);
+        s.record(Duration::ZERO, Duration::from_micros(700), 2);
+        s.record(Duration::ZERO, Duration::from_nanos(10), 0);
         let snap = s.snapshot();
         assert_eq!(snap.count, 3);
         assert_eq!(snap.hold_max, Duration::from_micros(700));
         assert_eq!(snap.wait_max, Duration::from_micros(5));
         assert_eq!(snap.max_work, 10);
-        assert_eq!(snap.max_exempt_work, 40, "exempt work is recorded apart");
         assert_eq!(snap.histogram[0], 1);
         assert_eq!(snap.histogram[2], 1);
         assert_eq!(snap.histogram[10], 1);
@@ -522,13 +499,11 @@ mod tests {
             let mut g = on.write(&l, LockClass::Index);
             **g = 2;
             g.work(7);
-            g.exempt_work(500);
         }
         assert_eq!(**on.read(&l, LockClass::Store), 2);
         let snap: std::collections::BTreeMap<_, _> = on.snapshot().into_iter().collect();
         assert_eq!(snap[&LockClass::Index].count, 1);
         assert_eq!(snap[&LockClass::Index].max_work, 7);
-        assert_eq!(snap[&LockClass::Index].max_exempt_work, 500);
         assert_eq!(snap[&LockClass::Store].count, 1);
         assert_eq!(snap[&LockClass::Commit].count, 0);
         let off = LockStats::new(false);

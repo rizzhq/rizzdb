@@ -464,21 +464,28 @@ fn readers_never_see_a_partial_transfer() {
     );
 }
 
-/// Phase 4, exit criterion 6, and Phase 11, exit criteria 1 and 7 (projections): with a real
-/// maintenance thread, 4 writers, GC every 2 ms (rewrites, `work_batch = 7`), compactions,
-/// run merges and checkpoints, 4 readers run forced column scans at fresh snapshots without
-/// waiting: once the projection is attached, every scan is answered and equals the row path at
-/// the same snapshot (the row path is itself verified against the model by
+/// Phase 4, exit criterion 6, and Phase 11, exit criteria 1 and 7: with a real maintenance
+/// thread, 4 writers, GC every 2 ms (rewrites and index prune installs, `work_batch = 7`),
+/// compactions, run merges and checkpoints, 4 readers run forced column scans and forced index
+/// lookups and facet counts at fresh snapshots without waiting: once the projection and the
+/// index are attached, every forced read is answered and equals the row path at the same
+/// snapshot (the row path is itself verified against the model by
 /// `concurrent_transactions_match_the_model`).
 #[test]
 fn projection_scans_under_concurrency() {
     use nexdb_core::ColumnId;
     use nexdb_txn::ThreadExecutor;
     let (mut answered, mut compactions, mut rewrites, mut merges) = (0usize, 0usize, 0usize, 0u64);
+    let (mut index_answered, mut prune_installs) = (0usize, 0u64);
     // At least 20 seeds, then more until the coverage asserted below is reached (capped): how
     // much maintenance runs between the writers' commits depends on the machine's load.
     for seed in 0..MAX_SEEDS {
-        if seed >= MIN_SEEDS && compactions >= 20 && rewrites >= 20 && merges >= 20 {
+        if seed >= MIN_SEEDS
+            && compactions >= 20
+            && rewrites >= 20
+            && merges >= 20
+            && prune_installs >= 20
+        {
             break;
         }
         let executor = ThreadExecutor::new();
@@ -494,13 +501,15 @@ fn projection_scans_under_concurrency() {
         let (p, _) = engine
             .create_projection("p", ITEMS, vec![ColumnId::ZERO, ColumnId::new(2)])
             .unwrap();
+        let (i, _) = engine.create_index("i", ITEMS, ColumnId::new(1)).unwrap();
         assert!(engine.wait_for_coverage(
             p,
             engine.visible_ts(),
             std::time::Duration::from_secs(10)
         ));
+        assert!(engine.wait_for_index(i, engine.visible_ts(), std::time::Duration::from_secs(10)));
         let done = AtomicBool::new(false);
-        let a = std::thread::scope(|scope| {
+        let (a, ia) = std::thread::scope(|scope| {
             let _stop = StopOnDrop(&done);
             for w in 0..4u64 {
                 let e = &engine;
@@ -509,7 +518,9 @@ fn projection_scans_under_concurrency() {
                     for _ in 0..150 {
                         let mut txn = e.begin();
                         let key = rng.random_range(0..32);
-                        let row = spec(&mut rng).to_row(key);
+                        let mut spec = spec(&mut rng);
+                        spec.category = Arc::from(["a", "b", "c"][rng.random_range(0..3)]);
+                        let row = spec.to_row(key);
                         match txn.get_by_pk(ITEMS, &Value::Int64(key)).unwrap() {
                             Some((id, _)) if rng.random_bool(0.3) => txn.delete(ITEMS, id).unwrap(),
                             Some((id, _)) => txn.update(ITEMS, id, row).unwrap(),
@@ -540,8 +551,8 @@ fn projection_scans_under_concurrency() {
                 .map(|_| {
                     let e = &engine;
                     scope.spawn(move || {
-                        let mut answered = 0;
-                        for _ in 0..100 {
+                        let (mut answered, mut index_answered) = (0, 0);
+                        for round in 0..100 {
                             let txn = e.begin_read_only();
                             let ts = txn.snapshot().read_ts;
                             let batch = txn
@@ -549,20 +560,32 @@ fn projection_scans_under_concurrency() {
                                 .unwrap_or_else(|err| panic!("fresh snapshot {ts}: {err:?}"));
                             assert_eq!(batch, txn.scan_projected(p, None).unwrap(), "at {ts}");
                             answered += 1;
+                            let v = Value::text(["a", "b", "c"][round % 3]);
+                            let rows = txn
+                                .index_lookup(i, &v)
+                                .unwrap_or_else(|err| panic!("index at {ts}: {err:?}"));
+                            assert_eq!(rows, txn.lookup_by_scan(i, &v).unwrap(), "at {ts}");
+                            let facets = txn
+                                .facet_counts(i)
+                                .unwrap_or_else(|err| panic!("facets at {ts}: {err:?}"));
+                            assert_eq!(facets, txn.facets_by_scan(i).unwrap(), "at {ts}");
+                            index_answered += 1;
                             std::thread::yield_now();
                         }
-                        answered
+                        (answered, index_answered)
                     })
                 })
                 .collect();
             let total = readers
                 .into_iter()
                 .map(|h| h.join().unwrap())
-                .sum::<usize>();
+                .fold((0, 0), |(a, b), (x, y)| (a + x, b + y));
             done.store(true, Ordering::Release);
             total
         });
         answered += a;
+        index_answered += ia;
+        prune_installs += engine.sync_stats().prune_installs.load(Ordering::Relaxed);
         let st = engine.projection_stats();
         compactions += st.compactions.load(Ordering::Relaxed);
         rewrites += st.rewrites.load(Ordering::Relaxed);
@@ -575,7 +598,11 @@ fn projection_scans_under_concurrency() {
         );
     }
     eprintln!(
-        "answered {answered}, compactions {compactions}, rewrites {rewrites}, run merges {merges}"
+        "answered {answered} (index {index_answered}), compactions {compactions}, rewrites {rewrites}, run merges {merges}, prune installs {prune_installs}"
+    );
+    assert!(
+        prune_installs >= 20,
+        "index prune installs ran under concurrency: {prune_installs}"
     );
     assert!(
         compactions >= 20,

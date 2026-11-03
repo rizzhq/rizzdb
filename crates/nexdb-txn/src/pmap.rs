@@ -261,7 +261,7 @@ impl<K, V> Default for PMap<K, V> {
 
 impl<K: Ord + Clone, V: Clone> PMap<K, V> {
     /// An empty map.
-    #[cfg_attr(not(test), allow(dead_code))] // map API; the index uses `default`
+    #[cfg_attr(any(not(test), loom), allow(dead_code))] // map API; the index uses `default`
     pub fn new() -> Self {
         Self::default()
     }
@@ -375,7 +375,7 @@ impl<K: Ord + Clone, V: Clone> PMap<K, V> {
     }
 
     /// Whether the map is empty.
-    #[cfg_attr(not(test), allow(dead_code))] // map API; the index uses `len`
+    #[cfg_attr(any(not(test), loom), allow(dead_code))] // map API; the index uses `len`
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
@@ -488,7 +488,7 @@ impl<'a, K: Ord, V> Iterator for Range<'a, K, V> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 impl<K: Ord + Clone + fmt::Debug, V: Clone> PMap<K, V> {
     /// Asserts the structural invariants (Phase 11 spec, test plan): keys strictly sorted
     /// within and across nodes, separators correct, every non-root node between
@@ -533,7 +533,7 @@ impl<K: Ord + Clone + fmt::Debug, V: Clone> PMap<K, V> {
 }
 
 /// Checks `node` and its subtree, whose keys must lie in `[lo, hi)`.
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 fn check_node<K: Ord + fmt::Debug, V>(
     node: &Node<K, V>,
     lo: Option<&K>,

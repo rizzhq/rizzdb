@@ -33,7 +33,7 @@ use crate::registry::{MaintenancePurpose, PinKind, SnapshotRegistry};
 use crate::repr::RepId;
 use crate::root::{HasLower, Lifecycle as RepLifecycle, RepControl, RepShared, Root};
 use crate::sync::{Arc, RwLock, read};
-use crate::synchronous::{Retired, SyncReps, SyncStats, SyncWriter, injection_point};
+use crate::synchronous::{Episode, Retired, SyncReps, SyncStats, SyncWriter, injection_point};
 use crate::txn::{Txn, WriteOp};
 
 /// Run-wide projection counters for tests and measurements.
@@ -249,12 +249,16 @@ impl SyncWriter for ProjectionWriter {
                 (m.row_id, values)
             })
             .collect();
+        let seals = self.delta.seal_stats().seals;
         for (i, (row, values)) in versions.iter().enumerate() {
             if i == versions.len() / 2 {
                 injection_point();
             }
             self.delta.append(*row, ts, values.as_deref());
         }
+        self.stats
+            .seals
+            .fetch_add(self.delta.seal_stats().seals - seals, Relaxed);
         self.stats.max_seal.fetch_max(
             u64::try_from(self.delta.seal_stats().max_sorted).unwrap_or(u64::MAX),
             Relaxed,
@@ -480,6 +484,7 @@ impl EngineInner {
             };
             drop(root);
             let inputs = u64::try_from(merged.inputs()).unwrap_or(u64::MAX);
+            let tier = usize::try_from(merged.tier()).unwrap_or(usize::MAX).min(7);
             // Maintenance priority, as follower registrations (code review of items 6 and 7,
             // finding 2): the install cannot starve behind the unfair commit mutex.
             let Some(mut section) = self.maintenance_section() else {
@@ -499,6 +504,7 @@ impl EngineInner {
                 return progress;
             }
             self.sync_stats.run_merges.fetch_add(1, Relaxed);
+            self.sync_stats.run_merges_by_tier[tier].fetch_add(1, Relaxed);
             self.sync_stats.max_run_install.fetch_max(inputs, Relaxed);
             progress = true;
         }
@@ -645,6 +651,8 @@ impl EngineInner {
                 }
             }
         };
+        // A follower is registered until the install below (latency windows).
+        let _episode = Episode::start(stats);
         stats.follower_registrations.fetch_add(1, Relaxed);
         stats
             .max_registration_attempts

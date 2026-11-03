@@ -338,7 +338,7 @@ impl RefAuthority {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 impl RefAuthority {
     /// P0's full-walk prune at `horizon` (every chain, one hold): the test oracle of the
     /// incremental prune. Leaves the change list alone.

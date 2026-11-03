@@ -581,12 +581,26 @@ pub fn engine_config(
 ///
 /// On engine errors or if the representations do not catch up within ten minutes.
 pub fn setup(engine: &Engine, rows: i64, seed: u64) -> Vec<Commit> {
+    setup_with(engine, rows, seed, true)
+}
+
+/// [`setup`], creating the projection and the index only if `representations` (the latency
+/// run's control run has none).
+///
+/// # Panics
+///
+/// As [`setup`].
+pub fn setup_with(engine: &Engine, rows: i64, seed: u64, representations: bool) -> Vec<Commit> {
     use nexdb_core::ColumnId;
     engine
         .create_table(crate::data::items_table())
         .expect("table");
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
     let commits = crate::data::load(engine, &mut rng, &Zipf::default(), rows, 1_000).expect("load");
+    if !representations {
+        engine.gc();
+        return commits;
+    }
     engine
         .create_projection(
             "items_p",
