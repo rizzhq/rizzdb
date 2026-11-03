@@ -12,10 +12,14 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use nexdb_core::{
-    ColumnDef, ColumnId, DataType, Error, Result, Row, RowId, TableDefInput, TableId, Timestamp,
-    Value,
+    ColumnDef, ColumnId, DataType, Error, IndexId, ProjectionId, Result, Row, RowId, TableDefInput,
+    TableId, Timestamp, Value,
 };
+use nexdb_log::checkpoint::{manifest_name, newest_valid_manifest, parse_manifest_name};
+use nexdb_log::files::file_name;
+use nexdb_log::manifest::AnyManifest;
 use nexdb_log::testing::manifest_state;
+use nexdb_log::wal::segment_name;
 use nexdb_log::{DurableConfig, DurableState, SimVfs, Vfs, VfsFile};
 use nexdb_model::seed::for_each_seed;
 use nexdb_txn::testing::ShadowValidator;
@@ -492,9 +496,17 @@ fn interleaving(halt: Option<u64>) -> (SimVfs, BTreeMap<i64, i64>, Timestamp, Lo
     // Code review of item 5a: a second table, written by a first checkpoint and clean during
     // the interleaved one (carried forward at every crash point).
     let (idle, _) = engine.create_table(table("idle")).unwrap();
+    // Phase 13a item 6 (test plan: 3 tables of which 1 idle, a projection, an index): a third
+    // table, dirty at the interleaved checkpoint but not written by the hook's commits.
+    let (other, _) = engine.create_table(table("other")).unwrap();
+    engine
+        .create_projection("p", t, vec![ColumnId::ZERO, ColumnId::new(1)])
+        .unwrap();
+    engine.create_index("i", t, ColumnId::new(1)).unwrap();
     let mut tx = engine.begin();
     for k in 0..IDLE_KEYS {
         tx.insert(idle, row(k, k)).unwrap();
+        tx.insert(other, row(k, 0)).unwrap();
     }
     tx.commit().unwrap();
     engine.checkpoint().unwrap();
@@ -504,8 +516,15 @@ fn interleaving(halt: Option<u64>) -> (SimVfs, BTreeMap<i64, i64>, Timestamp, Lo
         tx.insert(t, row(k, 0)).unwrap();
         model.insert(k, 0);
     }
+    for k in 0..IDLE_KEYS {
+        let (rid, _) = tx.get_by_pk(other, &Value::Int64(k)).unwrap().unwrap();
+        tx.update(other, rid, row(k, OTHER_VALUE)).unwrap();
+    }
     tx.commit().unwrap();
     let before = engine.visible_ts();
+    // The state the interleaved checkpoint must hold: its header is captured before the hook's
+    // first commit, so at `before` (content equality, Phase 13a).
+    let at_before = ShadowValidator::attach(&engine).unwrap().state().clone();
 
     let log = Arc::new(Mutex::new(Log::default()));
     let (weak, l) = (Arc::downgrade(&engine), log.clone());
@@ -531,8 +550,14 @@ fn interleaving(halt: Option<u64>) -> (SimVfs, BTreeMap<i64, i64>, Timestamp, Lo
     let checkpointed = engine.checkpoint();
     if halt.is_none() {
         // Without a crash the checkpoint must succeed (its chunk checks reject versions
-        // newer than the header, which a GC past the pin would expose).
+        // newer than the header, which a GC past the pin would expose), and decoding the
+        // manifest's files gives exactly the state at its `visible_ts`.
         checkpointed.unwrap();
+        assert_eq!(
+            checkpoint_state(&sim, before),
+            at_before,
+            "content equality"
+        );
     }
     shared.armed.store(false, Ordering::Release);
     engine.set_checkpoint_hook(None);
@@ -550,6 +575,13 @@ fn interleaving(halt: Option<u64>) -> (SimVfs, BTreeMap<i64, i64>, Timestamp, Lo
 /// every chunk read and every checkpoint file operation, rollovers inside cleanup), and a
 /// crash at every operation index of that interleaving recovers every acknowledged commit and
 /// nothing beyond the one in flight.
+///
+/// Phase 13a item 6 (exit criteria 3 and 7; three tables of which one idle, a projection and
+/// an index): the re-persist's files decode to the recovered state; when a manifest numbered
+/// above the chosen one survived the crash (torn or unsynced), the first recovery deletes no
+/// orphan and keeps that manifest; the next recovery that writes a manifest deletes the kept
+/// orphans and leaves exactly the referenced files, the current manifest and the needed
+/// segment.
 #[test]
 fn crash_at_every_operation_of_a_checkpoint_wal_interleaving() {
     let (_, _, _, log, total) = interleaving(None);
@@ -562,6 +594,7 @@ fn crash_at_every_operation_of_a_checkpoint_wal_interleaving() {
         "{} commits",
         log.acknowledged.len()
     );
+    let (mut torn_newer, mut kept_orphans) = (0, 0);
     for halt in 0..=total {
         let (sim, mut model, before, log, _) = interleaving(Some(halt));
         let mut acknowledged = before;
@@ -570,8 +603,39 @@ fn crash_at_every_operation_of_a_checkpoint_wal_interleaving() {
             acknowledged = *ts;
             model.insert(*k, *v);
         }
-        let engine = Engine::open(Arc::new(sim.crash(halt)), EngineConfig::default())
+        let crashed = sim.crash(halt);
+        // A torn or unsynced manifest numbered above the one recovery chooses.
+        let names = crashed.list().unwrap();
+        let chosen = match newest_valid_manifest(&crashed, &names).unwrap().unwrap() {
+            AnyManifest::V2(m) => m.n,
+            AnyManifest::V1(m) => panic!("halt {halt}: format 1 manifest {}", m.n),
+        };
+        let newer: Vec<String> = names
+            .iter()
+            .filter(|n| parse_manifest_name(n).is_some_and(|x| x > chosen))
+            .cloned()
+            .collect();
+        let engine = Engine::open(Arc::new(crashed.clone()), EngineConfig::default())
             .unwrap_or_else(|e| panic!("halt {halt}: recovery failed: {e:?}"));
+        let report = engine.recovery_report().clone();
+        if !newer.is_empty() {
+            // Exit criterion 7: with a newer manifest the first recovery deletes no orphan
+            // (reported as kept) and keeps that manifest.
+            torn_newer += 1;
+            assert!(report.orphans_deleted.is_empty(), "halt {halt}: {report:?}");
+            let names = crashed.list().unwrap();
+            assert!(newer.iter().all(|n| names.contains(n)), "halt {halt}: kept");
+            kept_orphans += usize::from(!report.orphans_kept.is_empty());
+        }
+        if report.checkpointed {
+            // The re-persist's component files hold exactly the recovered state.
+            let shared: Arc<dyn Vfs> = Arc::new(crashed.clone());
+            assert_eq!(
+                &manifest_state(&shared).unwrap().1,
+                ShadowValidator::attach(&engine).unwrap().state(),
+                "halt {halt}: re-persist content"
+            );
+        }
         let recovered = engine.visible_ts();
         if recovered != acknowledged {
             let (ts, k, v) = log.in_flight.unwrap_or_else(|| {
@@ -605,8 +669,74 @@ fn crash_at_every_operation_of_a_checkpoint_wal_interleaving() {
             (0..IDLE_KEYS).map(|k| (k, k)).collect(),
             "halt {halt}: the carried table"
         );
+        let other: BTreeMap<i64, i64> = tx
+            .scan(TableId::new(2))
+            .unwrap()
+            .into_iter()
+            .map(|(_, r)| match r.values() {
+                [Value::Int64(k), Value::Int64(v)] => (*k, *v),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            other,
+            (0..IDLE_KEYS).map(|k| (k, OTHER_VALUE)).collect(),
+            "halt {halt}: the dirty table the hook does not write"
+        );
+        drop(tx);
+        // Exit criterion 7: after one more commit, the next recovery (which writes a manifest,
+        // Implementation notes, item 4, note 8) leaves exactly the files its manifest
+        // references, that manifest and the fresh segment; a newer manifest kept by the first
+        // recovery is gone.
+        let mut tx = engine.begin();
+        tx.insert(TableId::new(2), row(1_000, 0)).unwrap();
+        tx.commit().unwrap();
+        drop(engine);
+        let engine = Engine::open(Arc::new(crashed.clone()), EngineConfig::default()).unwrap();
+        let r = engine.recovery_report();
+        assert!(
+            r.checkpointed && r.orphans_kept.is_empty(),
+            "halt {halt}: {r:?}"
+        );
+        for kept in &report.orphans_kept {
+            assert!(
+                r.orphans_deleted.contains(kept),
+                "halt {halt}: {kept} deleted"
+            );
+        }
+        let m = engine.current_manifest();
+        assert_eq!(m.min_replay_from(), engine.visible_ts());
+        let mut needed: Vec<String> = m.files().map(|(k, f)| file_name(f.id, k)).collect();
+        needed.push(manifest_name(m.n));
+        needed.push(segment_name(engine.visible_ts().next()));
+        needed.sort();
+        assert_eq!(
+            crashed.list().unwrap(),
+            needed,
+            "halt {halt}: exact directory"
+        );
+        if halt % 16 == 0 {
+            let ts = engine.visible_ts();
+            let wait = std::time::Duration::from_secs(10);
+            assert!(engine.wait_for_coverage(ProjectionId::new(0), ts, wait));
+            assert!(engine.wait_for_index(IndexId::new(0), ts, wait));
+            let tx = engine.begin_read_only();
+            let p = ProjectionId::new(0);
+            assert_eq!(
+                tx.scan_projection(p, None).unwrap(),
+                tx.scan_projected(p, None).unwrap()
+            );
+        }
     }
+    eprintln!("{torn_newer} crash points with a newer manifest, {kept_orphans} with kept orphans");
+    assert!(
+        torn_newer > 0 && kept_orphans > 0,
+        "the torn-newer case ran"
+    );
 }
+
+/// The value the interleaved phase's load gives every row of table `other`.
+const OTHER_VALUE: i64 = 7;
 
 /// Rows of the always-clean table of [`interleaving`].
 const IDLE_KEYS: i64 = 5;

@@ -7,6 +7,13 @@
 //! `StopBefore` through `EngineConfig`; mixed databases (a P0 database upgraded, then new tables
 //! beside the upgraded ones, the columnar test authority beside the reference); reopen
 //! equivalence against a shadow model of a random workload with checkpoints and crashes.
+//!
+//! Item 6 (the crash and upgrade campaign): every matrix case crashed at every operation of
+//! its recovery, the `StopBefore` recovery crashed at every operation under both policies, both
+//! P0 shapes upgraded and crashed at every operation (representations rebuilt), a
+//! lease-extending checkpoint crashed at every operation; after each, the next recovery that
+//! writes a manifest leaves exactly the needed files (exit criterion 7) and its components
+//! decode to the engine's state (content equality).
 
 #![allow(clippy::unwrap_used)]
 
@@ -19,7 +26,7 @@ use nexdb_core::{
 };
 use nexdb_log::checkpoint::{manifest_name, newest_valid_manifest, parse_manifest_name};
 use nexdb_log::codec::FORMAT_1;
-use nexdb_log::files::file_name;
+use nexdb_log::files::{file_name, parse_file_name};
 use nexdb_log::manifest::AnyManifest;
 use nexdb_log::recovery::{lost_segment_name, report_name};
 use nexdb_log::testing::{
@@ -223,11 +230,48 @@ fn crash_every_operation(
         let e = open_first(&crashed).unwrap();
         assert_eq!(&state(&e), expected, "op {k}");
         drop(e);
-        let again = open_first(&crashed.crash(k + 1)).unwrap();
+        let crashed = crashed.crash(k + 1);
+        let again = open_first(&crashed).unwrap();
         assert_eq!(&state(&again), expected, "op {k}: second recovery");
         assert!(!again.recovery_report().checkpointed, "op {k}: idempotent");
+        settle(&crashed, again, &open_first, &format!("op {k}"));
     }
     total
+}
+
+/// Exit criterion 7 after a crashed recovery: one more commit, then a recovery that writes a
+/// manifest (Implementation notes, item 4, note 8: orphans are deleted by a recovery that
+/// writes one) leaves exactly the files its manifest references, that manifest and the fresh
+/// WAL segment (and the listed-only `lost-*` files of a truncation); its components decode to
+/// the engine's state (content equality).
+fn settle(vfs: &SimVfs, e: Engine, reopen: &impl Fn(&SimVfs) -> Result<Engine, Error>, what: &str) {
+    let mut tx = e.begin();
+    tx.insert(t(0), Row::new(vec![Value::Int64(10_000), Value::Int64(1)]))
+        .unwrap();
+    tx.commit().unwrap();
+    let expected = state(&e);
+    drop(e);
+    let e = reopen(vfs).unwrap();
+    assert_eq!(state(&e), expected, "{what}: settled");
+    let r = e.recovery_report().clone();
+    assert!(r.checkpointed && r.orphans_kept.is_empty(), "{what}: {r:?}");
+    assert_exact_directory(vfs, &e, what);
+    assert_eq!(manifest_state(&shared(vfs)).unwrap().1, expected, "{what}");
+}
+
+/// The directory holds exactly what the engine's current manifest needs: its files, the
+/// manifest itself and the WAL segment after `visible_ts` (every component is at
+/// `visible_ts` after a re-persist), plus `lost-*` files (listed, never deleted).
+fn assert_exact_directory(vfs: &SimVfs, e: &Engine, what: &str) {
+    let m = e.current_manifest();
+    assert_eq!(m.min_replay_from(), e.visible_ts(), "{what}");
+    let names = vfs.list().unwrap();
+    let mut left: Vec<String> = m.files().map(|(k, f)| file_name(f.id, k)).collect();
+    left.push(manifest_name(m.n));
+    left.push(segment_name(e.visible_ts().next()));
+    left.extend(names.iter().filter(|n| n.starts_with("lost-")).cloned());
+    left.sort();
+    assert_eq!(names, left, "{what}: exact directory");
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -240,6 +284,9 @@ struct Case {
     visible: u64,
     replayed: usize,
     torn: bool,
+    /// `RecoveryReport::min_replay_from` and `components` (system and table entries).
+    min_replay_from: u64,
+    components: usize,
 }
 
 fn matrix() -> Vec<Case> {
@@ -251,6 +298,8 @@ fn matrix() -> Vec<Case> {
             visible: 18,
             replayed: 12,
             torn: false,
+            min_replay_from: 6,
+            components: 3,
         },
         Case {
             name: "two tables at different points",
@@ -258,6 +307,8 @@ fn matrix() -> Vec<Case> {
             visible: 18,
             replayed: 15,
             torn: false,
+            min_replay_from: 3,
+            components: 3,
         },
         Case {
             name: "table created after the manifest",
@@ -265,6 +316,8 @@ fn matrix() -> Vec<Case> {
             visible: 18,
             replayed: 8,
             torn: false,
+            min_replay_from: 10,
+            components: 3,
         },
         Case {
             name: "idle carried table",
@@ -272,6 +325,8 @@ fn matrix() -> Vec<Case> {
             visible: 18,
             replayed: 2,
             torn: false,
+            min_replay_from: 16,
+            components: 4,
         },
         Case {
             name: "table ahead of the system",
@@ -279,6 +334,8 @@ fn matrix() -> Vec<Case> {
             visible: 18,
             replayed: 9,
             torn: false,
+            min_replay_from: 9,
+            components: 3,
         },
         Case {
             name: "torn tail",
@@ -286,6 +343,8 @@ fn matrix() -> Vec<Case> {
             visible: 17,
             replayed: 7,
             torn: true,
+            min_replay_from: 10,
+            components: 3,
         },
         Case {
             name: "system ahead, WAL ending at the system point",
@@ -293,6 +352,8 @@ fn matrix() -> Vec<Case> {
             visible: 18,
             replayed: 6,
             torn: false,
+            min_replay_from: 12,
+            components: 4,
         },
         Case {
             name: "empty tail",
@@ -300,6 +361,8 @@ fn matrix() -> Vec<Case> {
             visible: 18,
             replayed: 0,
             torn: false,
+            min_replay_from: 18,
+            components: 4,
         },
     ]
 }
@@ -327,15 +390,27 @@ fn engine_recovery_matrix_matches_the_model() {
             case.name
         );
         assert!(!r.upgraded && r.truncated.is_none(), "{}", case.name);
+        assert_eq!(
+            (r.min_replay_from.get(), r.components),
+            (case.min_replay_from, case.components),
+            "{}",
+            case.name
+        );
+        assert!(
+            r.newer_files.is_empty() && r.orphans_kept.is_empty(),
+            "{r:?}"
+        );
         // Every component at `visible_ts`; the directory holds exactly what it names.
         let m = e.current_manifest();
         assert_eq!(m.min_replay_from().get(), case.visible, "{}", case.name);
         if r.checkpointed {
-            let mut left: Vec<String> = m.files().map(|(k, f)| file_name(f.id, k)).collect();
-            left.push(manifest_name(m.n));
-            left.push(segment_name(Timestamp::new(case.visible + 1)));
-            left.sort();
-            assert_eq!(vfs.list().unwrap(), left, "{}: exact directory", case.name);
+            assert_exact_directory(&vfs, &e, case.name);
+            assert_eq!(
+                manifest_state(&shared(&vfs)).unwrap().1,
+                expected,
+                "{}",
+                case.name
+            );
         }
         // Representations are rebuilt; the engine accepts commits and checkpoints.
         let mut tx = e.begin();
@@ -357,22 +432,105 @@ fn engine_recovery_matrix_matches_the_model() {
     }
 }
 
-/// The matrix with a crash at every operation of the engine's recovery (a subset of cases: the
-/// carried table, a table created after the manifest, the torn tail).
+/// The whole matrix with a crash at every operation of the engine's recovery (pre-replay
+/// lease, re-persist, finish): the crashed directory recovers to the model, a second recovery
+/// writes nothing, and the next recovery that writes a manifest leaves exactly the needed
+/// files (exit criteria 3 and 7).
 #[test]
 fn engine_recovery_crash_at_every_operation() {
     let records = history();
-    for case in matrix().into_iter().filter(|c| {
-        [
-            "idle carried table",
-            "table created after the manifest",
-            "torn tail",
-        ]
-        .contains(&c.name)
-    }) {
+    let mut ops = 0;
+    for case in matrix() {
         let expected = model(&records, case.visible);
-        crash_every_operation(|| fixture(&case.builder, 3), open, &expected);
+        ops += crash_every_operation(|| fixture(&case.builder, 3), open, &expected);
     }
+    eprintln!("{ops} crash points over {} cases", matrix().len());
+}
+
+/// A two-table database closed after a checkpoint: a reopen replays nothing and writes no
+/// manifest, so its checkpointer's first id is the chosen `next_file_id` and the first
+/// checkpoint after it extends the lease (one manifest) before writing any file.
+fn lease_fixture() -> SimVfs {
+    let vfs = SimVfs::new(11);
+    let e = Engine::create(shared(&vfs), config(InvalidRecordPolicy::Fail, &[])).unwrap();
+    let input = |name: &str| TableDefInput {
+        name: name.to_owned(),
+        columns: def(0).columns,
+        primary_key: ColumnId::ZERO,
+    };
+    let (a, _) = e.create_table(input("a")).unwrap();
+    let (b, _) = e.create_table(input("b")).unwrap();
+    let mut tx = e.begin();
+    for k in 0..6 {
+        tx.insert(a, Row::new(vec![Value::Int64(k), Value::Int64(k)]))
+            .unwrap();
+        tx.insert(b, Row::new(vec![Value::Int64(k), Value::Int64(k)]))
+            .unwrap();
+    }
+    tx.commit().unwrap();
+    e.checkpoint().unwrap();
+    drop(e);
+    vfs
+}
+
+/// Exit criterion 7 (lease extension at runtime): a checkpoint whose first allocation extends
+/// the id lease, crashed at every operation (extension manifest, table and system files,
+/// install, cleanup). No id-named file has an id at or above the newest valid manifest's
+/// `next_file_id` (no file of an unleased id exists); recovery yields every acknowledged
+/// commit; the next recovery that writes a manifest leaves exactly the needed files.
+#[test]
+fn a_lease_extending_checkpoint_crashed_at_every_operation() {
+    let reopen = |vfs: &SimVfs| {
+        let e = open(vfs).unwrap();
+        assert!(
+            !e.recovery_report().checkpointed,
+            "a clean reopen writes nothing"
+        );
+        let mut tx = e.begin();
+        tx.insert(t(0), Row::new(vec![Value::Int64(50), Value::Int64(0)]))
+            .unwrap();
+        tx.commit().unwrap();
+        let expected = state(&e);
+        (e, expected)
+    };
+    let vfs = lease_fixture();
+    let (e, _) = reopen(&vfs);
+    let start = vfs.ops();
+    e.checkpoint().unwrap();
+    let total = vfs.ops() - start;
+    assert_eq!(e.checkpoint_stats().lease_extensions, 1);
+    assert_eq!(
+        e.checkpoint_stats().installs,
+        2,
+        "the extension and the checkpoint"
+    );
+    drop(e);
+    let mut failures = 0;
+    for k in 0..total {
+        let vfs = lease_fixture();
+        let (e, expected) = reopen(&vfs);
+        vfs.halt_after(k);
+        // Fails, unless the halt lands in the cleanup after the install (errors ignored).
+        let failed = e.checkpoint().is_err();
+        failures += usize::from(failed);
+        drop(e);
+        let crashed = vfs.crash(k);
+        let names = crashed.list().unwrap();
+        let AnyManifest::V2(m) = newest_valid_manifest(&crashed, &names).unwrap().unwrap() else {
+            panic!("format 2")
+        };
+        for (id, _) in names.iter().filter_map(|n| parse_file_name(n)) {
+            assert!(
+                id < m.next_file_id,
+                "op {k}: {id:?} beyond the durable lease"
+            );
+        }
+        let e = open(&crashed).unwrap();
+        assert_eq!(state(&e), expected, "op {k}");
+        settle(&crashed, e, &open, &format!("op {k}"));
+    }
+    eprintln!("{total} crash points of a lease-extending checkpoint, {failures} failed it");
+    assert!(failures > 10);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -559,29 +717,158 @@ fn stop_before_through_the_engine() {
     assert_eq!(e.recovery_report().truncated, None);
 }
 
-/// A crash at every operation of the stop-before engine recovery: reopening with `StopBefore`
-/// yields the same truncated state.
+/// Exit criterion 5 through the engine: a crash at every operation of the stop-before
+/// recovery (the lease, the re-persist, the side file, each newest-first rename, the
+/// acknowledgement, the fresh segment, cleanup), two crash seeds each. Reopening with
+/// `StopBefore` yields the same truncated state and reports the loss until it is acknowledged;
+/// with `Fail` either the same `WalCorrupted` (the bad record's segment not yet moved aside) or
+/// the truncated state, reported from the pending side file once that is durable; afterwards
+/// the loss is acknowledged and the next recovery that writes a manifest leaves exactly the
+/// needed files and the `lost-*` files.
 #[test]
 fn stop_before_crash_at_every_operation_through_the_engine() {
-    let expected = model(&stop_records(), 18);
-    crash_every_operation(stop_fixture, open_stop, &expected);
+    let records = stop_records();
+    let expected = model(&records, 18);
+    let vfs = stop_fixture();
+    let start = vfs.ops();
+    let truncation = open_stop(&vfs)
+        .unwrap()
+        .recovery_report()
+        .truncated
+        .clone()
+        .unwrap();
+    let total = vfs.ops() - start;
+    let (mut failed, mut opened, mut pending_seen) = (0, 0, 0);
+    for k in 0..total {
+        for seed in [k, k + 4_099] {
+            let vfs = stop_fixture();
+            vfs.halt_after(k);
+            assert!(open_stop(&vfs).is_err(), "op {k} of {total} halts");
+            let crashed = vfs.crash(seed);
+            let names = crashed.list().unwrap();
+            let pending = names.iter().any(|n| n.ends_with(".report"));
+            let done = names.iter().any(|n| n.ends_with(".done"));
+            pending_seen += usize::from(pending);
+            // `Fail` on one copy of the crashed directory.
+            match open(&crashed.crash(seed)) {
+                Err(Error::WalCorrupted { reason, .. }) => {
+                    assert!(
+                        reason.contains("delete of a missing row"),
+                        "op {k}: {reason}"
+                    );
+                    failed += 1;
+                }
+                Ok(e) => {
+                    assert_eq!(
+                        state(&e),
+                        expected,
+                        "op {k}: Fail opens the truncated state"
+                    );
+                    let reported = e.recovery_report().truncated.clone();
+                    assert_eq!(reported, pending.then(|| truncation.clone()), "op {k}");
+                    opened += 1;
+                }
+                Err(e) => panic!("op {k}: {e:?}"),
+            }
+            // `StopBefore` on another.
+            let e = open_stop(&crashed).unwrap();
+            assert_eq!(state(&e), expected, "op {k}, seed {seed}");
+            let reported = e.recovery_report().truncated.clone();
+            assert_eq!(reported, (!done).then(|| truncation.clone()), "op {k}");
+            drop(e);
+            let e = open(&crashed).unwrap();
+            assert_eq!(state(&e), expected, "op {k}: settled");
+            assert_eq!(e.recovery_report().truncated, None, "op {k}: acknowledged");
+            settle(&crashed, e, &open, &format!("op {k}, seed {seed}"));
+        }
+    }
+    eprintln!(
+        "{total} crash points: Fail failed {failed}, opened {opened}; pending {pending_seen}"
+    );
+    assert!(
+        failed > 0 && opened > 0 && pending_seen > 0,
+        "{failed} {opened} {pending_seen}"
+    );
 }
 
 // ---------------------------------------------------------------------------------------------
 // Mixed old and new databases
 // ---------------------------------------------------------------------------------------------
 
-/// A P0 database: a format 1 manifest naming a P0 checkpoint at 8, WAL format 1 then 2.
-fn p0_fixture(seed: u64) -> SimVfs {
+/// A P0 database: the bootstrap's empty P0 checkpoint named by `MANIFEST-1`, with `n = 2` a
+/// P0 checkpoint at 8 (tables t0 and t1, the index) named by `MANIFEST-2`; WAL format 1 for
+/// records 1..=12 (the projection's creation among them) and format 2 for 13..=18.
+fn p0_fixture_n(n: u64, seed: u64) -> SimVfs {
     let records = history();
     let vfs = SimVfs::new(seed);
     let empty = write_p0_checkpoint(&vfs, 1, &DurableState::default()).unwrap();
     write_manifest_v1(&vfs, &empty).unwrap();
-    let m = write_p0_checkpoint(&vfs, 2, &model(&records, 8)).unwrap();
-    write_manifest_v1(&vfs, &m).unwrap();
+    if n > 1 {
+        let m = write_p0_checkpoint(&vfs, n, &model(&records, 8)).unwrap();
+        write_manifest_v1(&vfs, &m).unwrap();
+    }
     write_wal(&vfs, &records[..12], 3, FORMAT_1, 0).unwrap();
     write_wal(&vfs, &records[12..], 3, SEGMENT_FORMAT, 0).unwrap();
     vfs
+}
+
+fn p0_fixture(seed: u64) -> SimVfs {
+    p0_fixture_n(2, seed)
+}
+
+/// The rebuilt projection (`p0` on t1) and index (`i0` on t0) answer like the row store at
+/// `visible_ts` (exit criterion 6: representations rebuilt after an upgrade).
+fn check_representations(e: &Engine) {
+    let ts = e.visible_ts();
+    let wait = std::time::Duration::from_secs(10);
+    assert!(
+        e.wait_for_coverage(ProjectionId::new(0), ts, wait),
+        "projection rebuilt"
+    );
+    assert!(e.wait_for_index(IndexId::new(0), ts, wait), "index rebuilt");
+    let tx = e.begin_read_only();
+    let p = ProjectionId::new(0);
+    assert_eq!(
+        tx.scan_projection(p, None).unwrap(),
+        tx.scan_projected(p, None).unwrap()
+    );
+    for v in 0..10 {
+        let v = Value::Int64(v);
+        let i = IndexId::new(0);
+        assert_eq!(
+            tx.index_lookup(i, &v).unwrap(),
+            tx.lookup_by_scan(i, &v).unwrap(),
+            "index lookup of {v:?}"
+        );
+    }
+}
+
+/// Exit criterion 6 for both P0 shapes (bootstrap only: everything replayed from WAL formats 1
+/// and 2; a P0 checkpoint at 8): the engine opens the model state, writes exactly one format 2
+/// manifest, deletes the P0 files, leaves exactly the needed files, rebuilds the
+/// representations, and a reopen is a no-op.
+#[test]
+fn p0_databases_upgrade_through_the_engine() {
+    let expected = model(&history(), 18);
+    for n in [1, 2] {
+        let vfs = p0_fixture_n(n, 4);
+        let e = open(&vfs).unwrap();
+        assert_eq!(state(&e), expected, "manifest {n}");
+        let r = e.recovery_report().clone();
+        assert!(r.upgraded && r.checkpointed, "{r:?}");
+        assert_eq!(r.replayed, if n == 1 { 18 } else { 10 });
+        assert_eq!(e.current_manifest().n, n + 1, "one manifest");
+        assert_eq!(e.current_manifest().derived.len(), 2);
+        assert_exact_directory(&vfs, &e, "upgraded");
+        assert_eq!(manifest_state(&shared(&vfs)).unwrap().1, expected);
+        check_representations(&e);
+        drop(e);
+        let again = open(&vfs).unwrap();
+        assert_eq!(state(&again), expected);
+        let r = again.recovery_report();
+        assert!(!r.upgraded && !r.checkpointed, "{r:?}");
+        check_representations(&again);
+    }
 }
 
 /// Exit criterion 6 through the engine, and a mixed database: a P0 database opens with the
@@ -655,20 +942,46 @@ fn p0_database_upgrades_and_mixes_with_new_tables() {
     assert_eq!(e.recovery_report().replayed, 1);
 }
 
-/// A crash at every operation of the engine's upgrading recovery reopens to the model state.
+/// A crash at every operation of the engine's upgrading recovery reopens to the model state
+/// (both P0 shapes); every crashed directory is still format 1 or already has the re-persist's
+/// format 2 manifest (never a format 2 manifest without files); the representations are
+/// rebuilt after the crashed upgrade.
 #[test]
 fn upgrade_crash_at_every_operation_through_the_engine() {
     let expected = model(&history(), 18);
-    crash_every_operation(|| p0_fixture(9), open, &expected);
-    // The crashed directories are format 1 or the re-persist's format 2 manifest.
-    let vfs = p0_fixture(9);
-    vfs.halt_after(3);
-    let _ = open(&vfs);
-    let crashed = vfs.crash(3);
-    let m = newest_valid_manifest(&crashed, &crashed.list().unwrap())
-        .unwrap()
-        .unwrap();
-    assert!(matches!(m, AnyManifest::V1(_)));
+    for n in [1, 2] {
+        let total = crash_every_operation(|| p0_fixture_n(n, 9), open, &expected);
+        let (mut v1, mut v2) = (0, 0);
+        for k in 0..total {
+            let vfs = p0_fixture_n(n, 9);
+            vfs.halt_after(k);
+            let _ = open(&vfs);
+            let crashed = vfs.crash(k);
+            match newest_valid_manifest(&crashed, &crashed.list().unwrap())
+                .unwrap()
+                .unwrap()
+            {
+                AnyManifest::V1(m) => {
+                    assert_eq!(m.n, n, "op {k}");
+                    v1 += 1;
+                }
+                AnyManifest::V2(m) => {
+                    assert_eq!(m.n, n + 1, "op {k}: the re-persist is the first format 2");
+                    assert_eq!(m.checkpoint_ts, Timestamp::new(18));
+                    v2 += 1;
+                }
+            }
+            if k % 8 == 0 {
+                let e = open(&crashed).unwrap();
+                assert_eq!(state(&e), expected, "op {k}");
+                check_representations(&e);
+            }
+        }
+        assert!(
+            v1 > 0 && v2 > 0,
+            "manifest {n}: {v1} format 1, {v2} format 2"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

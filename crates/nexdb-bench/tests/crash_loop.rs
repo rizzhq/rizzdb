@@ -21,4 +21,8 @@ fn crash_loop_recovers_every_time() {
         stats.checkpoints >= 1,
         "a checkpoint preceded a halt: {stats:?}"
     );
+    assert!(
+        stats.repersists >= 1,
+        "a recovery re-persisted (content checked): {stats:?}"
+    );
 }

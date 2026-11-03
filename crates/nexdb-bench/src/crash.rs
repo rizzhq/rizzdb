@@ -41,6 +41,8 @@ pub struct CrashStats {
     pub checkpoints: usize,
     /// Commits made between the chunk reads of a checkpoint.
     pub interleaved_commits: usize,
+    /// Recoveries that re-persisted (each checked for content equality like a checkpoint).
+    pub repersists: usize,
 }
 
 type Contents = HashMap<i64, (Arc<str>, Option<i64>)>;
@@ -324,6 +326,14 @@ pub fn crash_loop(rows: i64, iterations: usize, seed: u64) -> CrashStats {
         engine = Engine::open(Arc::new(vfs.clone()), crash_config()).expect("recover");
         validator = ShadowValidator::attach(&engine).expect("validator");
         let recovered = engine.visible_ts();
+        if engine.recovery_report().checkpointed {
+            // The re-persist is a checkpoint too: its durable files hold the recovered state.
+            assert!(
+                checkpoint_holds(&vfs, recovered, validator.state()),
+                "re-persist at {recovered} differs from the recovered state"
+            );
+            stats.repersists += 1;
+        }
         if recovered == acknowledged {
             stats.at_acknowledged += 1;
         } else {
