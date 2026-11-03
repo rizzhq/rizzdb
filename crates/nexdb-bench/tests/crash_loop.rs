@@ -7,7 +7,12 @@ use nexdb_bench::crash::{crash_loop, crash_loop_with};
 /// memtables in the WAL) changed the operation counts, and seed 10 no longer reaches the
 /// `A + 1` path in 8 iterations. That path is rare at this scale (before the change 1 of seeds
 /// 10–49 reached it in debug builds), so a seed that does is pinned: 278 (the first of a
-/// debug-build search from 221).
+/// debug-build search from 221). Observed 2026-11-03 (code review of item 9, L4; debug):
+/// 7 recoveries at `A`, 1 at `A + 1`, 7 checkpoints, 1 252 commits, 699 flushes, 130
+/// compactions, 676 installed LSM components checked. The `A + 1` path with LSM tables is
+/// also covered deterministically by `nexdb-txn` `checkpoint.rs`
+/// `crash_at_every_operation_of_a_checkpoint_wal_interleaving_with_lsm` (14 crash points), so
+/// this seed is not the only test of it.
 const SEED_LSM: u64 = 278;
 
 #[test]
