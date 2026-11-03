@@ -922,7 +922,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer
 | 1 | `nexdb-log` formats: `FileId`, `FileKind`, `FileRef`, names, envelope and small-file footer; manifest format 2 codec with every entry kind (incl. LSM `Tree`/`RunRef`, derived) and the decode rules, `AnyManifest`, `newest_valid_manifest` over both formats; proptests. New files `files.rs`, `manifest.rs` | Exit criterion 1; codec rows of the test plan | — | Reviewed | e83011d, e934256 |
 | 2 | `nexdb-log` components: `CatalogHistory` (`history.rs`); system file codec; streaming `TableFileWriter`/`TableFileReader` with the chunk contract and `max_buffered` (`components.rs`) | Exit criterion 9; history and table-file tests | 1 | Reviewed | 96f1eb6, dc062ed |
 | 3 | `Checkpointer` v2: current `ManifestV2`, `allocate` with lease extension, `install`, `RetireQueue`, `cleanup` (retired, manifests, P0 files, segments by `min_replay_from`), bootstrap in format 2, extended `holds_data`; `write`/`write_from` as full-state wrappers; crash-at-every-op unit tests with synthetic components (`checkpoint.rs`) | Exit criteria 7 (lease part), 8 | 1, 2 | Reviewed | cf51619, dc062ed |
-| 4 | Recovery v2 driver: `plan` (both formats, `newer_manifest_exists`, `newer_files`, system load, upgrade synthesis), segment-iterator replay with history and meta checks, `ReplayTarget`, `InvalidRecordPolicy` and `Truncation`, `finish` (side file, newest-first quarantine, fresh segment, orphan cleanup), commit-context `validate`; `DurableState` as `ReplayTarget`; `MirroredDurable` ported; test-only format 1 manifest writer and `FixtureBuilder` (`recovery.rs`, `wal.rs` iterator, `lib.rs`, `testing.rs`) | Exit criteria 4, 5 at log level; `nexdb-log` tests pass | 3 | Pending | |
+| 4 | Recovery v2 driver: `plan` (both formats, `newer_manifest_exists`, `newer_files`, system load, upgrade synthesis), segment-iterator replay with history and meta checks, `ReplayTarget`, `InvalidRecordPolicy` and `Truncation`, `finish` (side file, newest-first quarantine, fresh segment, orphan cleanup), commit-context `validate`; `DurableState` as `ReplayTarget`; `MirroredDurable` ported; test-only format 1 manifest writer and `FixtureBuilder` (`recovery.rs`, `wal.rs` iterator, `lib.rs`, `testing.rs`) | Exit criteria 4, 5 at log level; `nexdb-log` tests pass | 3 | Implemented | f918edd |
 | 5a | Engine checkpoint v2 (`nexdb-txn`): trait durability methods (`component`, `begin_checkpoint`, `write_checkpoint`, `installed`), `Applied`/`Prev` from `Txn::prepare` (`WriteOp` gains `prev_len`), dirty tracking with `needs_write`, checkpoint-run and manifest mutexes, carry-forward (`written_at`), incremental catalog history, lock-rank debug assertion, derived entries; reference and columnar authorities write full-state files | Exit criterion 2; work-bound test | 4 | Pending | |
 | 5b | Engine recovery v2: authority `open` from components (streamed load), `ReplayTarget` over authorities (validation reads at `ts − 1`, `create_table`, apply with `prev`s), `end_replay`, re-persist, `finish`; `restore`/`finish_recovery`/`Opened::state` removed; `DurableConfig::invalid_record` surfaced | Exit criteria 3, 4, 5, 6 | 5a | Pending | |
 | 6 | Crash and upgrade campaign: recovery matrix on `FixtureBuilder` fixtures, checkpoint crash-at-every-op with second-recovery directory check and torn-newer case, stop-before crash test, P0 fixture upgrade tests, content-equality checks in the crash loop and interleaving tests (replacing byte equality), crash loop 20/20, process-kill 20/20, correctness run | Exit criteria 3, 5, 6, 7, 10 | 5b | Pending | |
@@ -1035,6 +1035,66 @@ Clarifications made during implementation (added by implementation commits).
    the count, exact body length and body CRC are checked before `next_row` returns `None`.
    Primary-key uniqueness is left to the loading authority (it needs every key). A row cut by a
    slice boundary is completed from the next slice; a partial row above `MAX_RECORD` is corrupt.
+
+**Item 4** (decided by agent judgment (delegated 2026-11-02)):
+
+1. **P0 writer removed, v2 renamed, `create` switched** (item 3's note 1): the format 1
+   `Checkpointer`, its bootstrap and the chunked P0 encoder are gone; `CheckpointerV2` and
+   `bootstrap_v2` are now `Checkpointer` and `bootstrap`; `Durable::create` writes `<1>.sys` and
+   `MANIFEST-1` in format 2. `load_checkpoint`, `CHECKPOINT_MAGIC` and the format 1 manifest
+   decoder stay for the upgrade; the P0 writers are test-only (`nexdb_log::testing::
+   write_p0_checkpoint`, `write_manifest_v1`). `write`/`write_from` use `ComponentFileWriters`
+   (item 2's system file, from `CatalogHistory::from_meta(header)` until 5a keeps the history
+   incrementally, and `TableFileWriter`); `write_with`/`write_from_with` take an encoder (tests).
+2. **Transitional engine path until 5a/5b:** `Durable::open` keeps `Opened { durable,
+   checkpointer, state }` and drives `plan` → `FullStateTarget::open` → pre-replay lease →
+   `replay` → re-persist (`Checkpointer::write`) → `finish` (`recovery::recover_full_state`,
+   shared with `MirroredDurable`), so `nexdb-txn` is unchanged except its tests: the engine
+   opens format 2 databases from a full state and checkpoints every table through the
+   full-state wrapper (no carry-forward before 5a). `Durable::from_recovered(meta, wal, report)`
+   is the constructor 5b uses. The byte-equality checks (`nexdb-txn` `tests/checkpoint.rs`,
+   the bench crash loop) became content equality (`testing::manifest_state`; the crash loop also
+   checks the manifest and its files are durable); the crash loop's seed moved from 22 to 1
+   (operation counts changed); the write-amplification experiment counts id-named files.
+3. **`DurableState` as `ReplayTarget`** is the wrapper `recovery::FullStateTarget` (the state
+   plus each table's `replay_from`): a state loaded from components at different points has no
+   single `visible_ts`. Its `validate` is `DurableState::validate`'s row part restricted to the
+   tables with `replay_from < ts` (`validate_rows`, which also returns the `prev`s), so the
+   commit-context rules (review 13a-3) are literally the same code.
+4. **Pre-replay lease only when replay reads record bytes** (`RecoveryPlan::replay_bytes`: the
+   bytes after the headers of the segments replay reads; `pre_replay_lease(spill_unit)` returns
+   `None` for 0 and on the upgrade path): a clean reopen writes nothing (P0 idempotence, the
+   existing "second open changes nothing" tests). The extension counts as a manifest this
+   recovery wrote for `finish`'s cleanup: it makes the chosen state durable, and the files it
+   names were synced before the chosen manifest was created. `spill_unit` is `None` in 13a.
+5. **`plan` does step 2's catalog checks** once for every caller: every table of the history at
+   `checkpoint_ts` has an entry with `replay_from ≥ created_at`, every entry is such a table,
+   and derived entries match the history's projections and indexes in both directions.
+6. **Replay bookkeeping:** one running meta (catalog at `ts − 1`) instead of `meta_at` per
+   record; `next_txn_id` is raised for every replayed commit, `next_sequence` only for applied
+   mutations (spec); a commit record at `ts ≤ checkpoint_ts` where the history has a catalog
+   record fails ("commit record where the system component has a catalog record").
+7. **Operator option details:** the loss scan reads the rest of the stopping segment from its
+   decoded entries and later segments by frames only (`WalReader::count_remaining_frames`);
+   `Replayed::lost_segment` is where the quarantine starts. The side file is `NXLOST\0\x01`,
+   `first_lost`, `last_lost`, `records_lost`, `record`, `rule`, crc32c; a pending report that
+   does not decode (a crash while writing it, before any rename) is removed by `finish`; `k` is
+   the smallest unused over `.report` and `.done`. `RecoveryReport::truncated` prefers a pending
+   side file's content (the original loss) over the replay's. `RecoveryReport::lost_files` lists
+   `.done` reports and `lost-*.wal` segments. `finish` refuses to quarantine without a manifest
+   this recovery wrote (the state at `first_lost − 1` must be durable first).
+8. **Orphans:** when recovery may not delete (no manifest written, or a newer manifest), the
+   would-be orphans are reported in `orphans_kept` (`Checkpointer::orphans()` lists without
+   deleting). "The next recovery deletes them" holds for the next recovery that writes a
+   manifest (P0 rule). A file at or above the chosen `next_file_id` is reported and left by the
+   recovery that finds it; its lease starts above that file, so the next recovery that writes a
+   manifest deletes it as an ordinary orphan (one restart of inspection, as the torn manifest).
+9. **Smaller API decisions:** `RecoveryPlan::upgrading()` is fixed at plan time (`legacy` is
+   taken by the loader); `RecoveryReport` also has `lost_files` and `spill_lease_exhausted`
+   (always 0 in 13a); `DurableConfig::invalid_record` exists at log level (the engine's
+   `EngineConfig::durable` carries it; 5b wires it into `Engine::open`); `finish` reports its
+   cleanup as `RecoveryCleanup` to the checkpointer's probe (`Checkpointer::take_probe`); the WAL
+   reader is `wal::WalReader` (`next_segment`), `read_wal` collects it.
 
 ## Review log
 
