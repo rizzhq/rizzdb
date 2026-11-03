@@ -516,20 +516,20 @@ impl Authority for RefAuthority {
             .live_bytes
     }
 
-    fn retained_at(
+    fn retained_rows(
         &self,
         horizon: Timestamp,
+        rows: &[RowId],
     ) -> (Timestamp, Vec<(RowId, Vec<(Timestamp, Option<Row>)>)>) {
         assert_outside_commit_section();
         let mut v = self.locks.read(&self.versions, LockClass::Authority);
-        let rows: Vec<_> = v
-            .rows
+        let retained: Vec<_> = rows
             .iter()
-            .filter_map(|(id, chain)| {
+            .filter_map(|id| {
+                let chain = v.rows.get(id)?;
                 let start = chain
-                    .iter()
-                    .rposition(|v| v.commit_ts <= horizon)
-                    .unwrap_or(0);
+                    .partition_point(|v| v.commit_ts <= horizon)
+                    .saturating_sub(1);
                 let versions: Vec<(Timestamp, Option<Row>)> = chain[start..]
                     .iter()
                     .map(|v| (v.commit_ts, v.row.clone()))
@@ -537,9 +537,8 @@ impl Authority for RefAuthority {
                 (!versions.is_empty()).then_some((*id, versions))
             })
             .collect();
-        let n = v.rows.len();
-        v.work(n); // keep-set rows (ADR 0019)
-        (v.applied_through, rows)
+        v.work(rows.len()); // row chains (ADR 0019)
+        (v.applied_through, retained)
     }
 
     fn restore(&self, id: RowId, commit_ts: Timestamp, row: Row) {

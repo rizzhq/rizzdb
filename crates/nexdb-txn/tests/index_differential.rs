@@ -131,15 +131,18 @@ fn index_queries_match_model_with_long_lived_bitmaps() {
     assert_minimums(&[
         ("false positives", t.false_positives, 1_000),
         ("pruned bits", t.bits_pruned, 4_500),
+        // Phase 10 per-row prune: only dirty rows last touched at or below the horizon are
+        // visited, so these count far less than P0's whole-table rounds (observed 762 and 728
+        // on 2026-11-03; minimums about 20 %).
         (
             "bits kept for a pinned older version",
             t.kept_for_older,
-            18_500,
+            150,
         ),
         (
             "prune rounds keeping such bits",
             t.rounds_kept_for_older,
-            11_000,
+            140,
         ),
     ]);
 }

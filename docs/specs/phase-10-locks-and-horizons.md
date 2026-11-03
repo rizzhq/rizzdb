@@ -1032,6 +1032,45 @@ Clarifications made during implementation (added by implementation commits).
   (authorities plus the `DurableState` mirror) → 795 B/row after (−156 B/row, −16 %);
   projection 48 B/row and index 3 B/row unchanged; V4 ratio 1.065.
 
+**Item 7** (incremental representation prunes). Each point decided by agent judgment
+(delegated 2026-11-02):
+
+- `DeltaStore::prune_step(horizon, max) -> PruneProgress { work, more }` (the spec sketch
+  returns `bool`): as for the authority after review finding 1, an entry costs the versions
+  it removes (at least 1), at most `max` per step, and a row not finished keeps its entry.
+  The version visible at the horizon is found by binary search. Slot compaction is split out
+  as `DeltaStore::compact_slots` (returns slots copied); `prune` (the oracle) still compacts.
+  `DeltaStore::after` rebuilds `shadowed` through `apply`.
+- `EngineInner::prune_projections`: a write hold raising `pruned`, steps of `work_batch`, then
+  one write hold for `compact_slots` (exempt). Exempt work recorded: compaction finish
+  (delta versions copied), slot compaction (slots copied), projection scan merge (segment
+  rows plus delta rows of the scan, an upper bound of the rows visited) and
+  `fetch_from_projections` (rows fetched; the same projection read under one hold), index
+  copy-on-write clones in pump and prune (bitmap containers via roaring's
+  `statistics().n_containers`, plus dirty entries).
+- The index prune is `begin_prune` (write hold: `pruned`, epoch), `prune_batch` (read hold:
+  up to `work_batch` `(ts, seq)` from `dirty_by_ts` with `ts <= H` after a cursor),
+  `row_keeps` (authority hold: `retained_rows`) and `apply_row_prune` (write hold). Rows the
+  authority no longer holds have no keep-set: all their bits go and they leave D. Only
+  removed bits are written (copy-on-write only if something is removed).
+- Consequence for the counters: rows changed after the horizon wait for a later pass, so
+  `bits_kept_for_older` and `prune_rounds_kept_for_older` count far less than P0's
+  whole-table rounds. The coverage minimums of `index_queries_match_model_with_long_lived_bitmaps`
+  and of `superset_invariant_holds_through_commits_pumps_and_prunes` were lowered to about
+  20–35 % of the counts observed on 2026-11-03 (762 bits / 728 rounds; 86), and
+  `gc_prunes_bits_but_keeps_those_a_retained_version_needs` now expects 0 kept bits for rows
+  changed after the horizon. `prunes_skipped` now counts batches skipped by a reset.
+- `Authority::retained_rows` reports one item per requested row; `retained_at` and
+  `KeepSets` are gone.
+- Tests: `prune_steps_equal_the_full_prune` (proptest, `nexdb-column`; reads at and above
+  the horizon unchanged after every step), `per_row_prune_matches_p0_dirty_set` (60 seeds,
+  batches 1–3, superset and exactness after every step at every pin, D equal to P0's rule
+  after every complete pass), `a_row_pumped_after_its_keep_set_is_skipped`, the ported loom
+  model `loom_prune_never_removes_a_bit_set_by_a_newer_pump`, and
+  `loom_excluded_reader_never_sees_pruned_representations` (the read-guard model over an
+  index capture and a delta merge against per-row index prune and delta prune steps; fails
+  without the leave check, checked by hand).
+
 **Code review of items 1–6a** (fixes decided by agent judgment (delegated 2026-11-02)):
 
 - Incremental GC (finding 1): `prune_row` finds the version visible at the horizon by binary

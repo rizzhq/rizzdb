@@ -93,17 +93,20 @@ pub trait Authority: Send + Sync {
     /// data size).
     fn live_bytes(&self) -> u64;
 
-    // Transitional (replaced in the phase named).
-
-    /// Each row's retained versions at `horizon` (the version visible at `horizon`, then all
-    /// newer ones, oldest first; `None` is a tombstone), with the `applied_through` they
-    /// reflect, captured under one lock hold. For index keep-sets; Phase 11 replaces it with a
-    /// per-row prune.
+    /// The retained versions at `horizon` of `rows` (at most the batch size of the caller):
+    /// per row the version visible at `horizon`, then all newer ones, oldest first (`None` is a
+    /// tombstone), with the `applied_through` they reflect, under one lock hold (one item per
+    /// row). Rows the authority no longer holds are omitted. For per-row index prunes (Phase 10
+    /// spec, "Incremental representation prunes").
     #[allow(clippy::type_complexity)]
-    fn retained_at(
+    fn retained_rows(
         &self,
         horizon: Timestamp,
+        rows: &[RowId],
     ) -> (Timestamp, Vec<(RowId, Vec<(Timestamp, Option<Row>)>)>);
+
+    // Transitional (replaced in the phase named).
+
     /// Adds one version per live row at recovery; then [`Authority::finish_recovery`]
     /// (Phase 13 component recovery replaces both).
     fn restore(&self, id: RowId, commit_ts: Timestamp, row: Row);

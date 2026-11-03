@@ -1,7 +1,7 @@
 //! The delta store and merge-on-read by `RowId` (ADR 0007; Phase 4 spec, "Delta store and
 //! merge", "Delta retention").
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use nexdb_core::{Batch, Column, ColumnVec, DataType, Dict, RowId, Timestamp, Value, ValueRange};
 
@@ -28,6 +28,19 @@ pub struct DeltaStore {
     values: Vec<Column>,
     /// Slots no version refers to any more.
     dead: usize,
+    /// `(ts, row)` of every version applied to a non-empty chain, in commit order: the only
+    /// rows whose chains can lose a version (Phase 10 spec, "Incremental representation
+    /// prunes"). Entries of rows dropped since are skipped.
+    shadowed: VecDeque<(Timestamp, RowId)>,
+}
+
+/// What one [`DeltaStore::prune_step`] did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PruneProgress {
+    /// Work items: change-list entries visited plus versions removed beyond one per entry.
+    pub work: usize,
+    /// Entries at or below the horizon remain.
+    pub more: bool,
 }
 
 /// What a merge scan did (for run-wide test statistics).
@@ -80,6 +93,7 @@ impl DeltaStore {
             versions: BTreeMap::new(),
             values,
             dead: 0,
+            shadowed: VecDeque::new(),
         }
     }
 
@@ -91,6 +105,7 @@ impl DeltaStore {
                 .map(|c| segment.empty_column(c, 0))
                 .collect(),
             dead: 0,
+            shadowed: VecDeque::new(),
         }
     }
 
@@ -112,6 +127,9 @@ impl DeltaStore {
             chain.last().is_none_or(|(last, _)| *last < ts),
             "delta versions ascend"
         );
+        if !chain.is_empty() {
+            self.shadowed.push_back((ts, id));
+        }
         chain.push((ts, slot));
     }
 
@@ -154,23 +172,76 @@ impl DeltaStore {
                 self.dead += chain.drain(..i).filter(|(_, slot)| slot.is_some()).count();
             }
         }
+        self.compact_slots();
+    }
+
+    /// One incremental prune step at `horizon` (Phase 10 spec): visits change-list entries at
+    /// or below `horizon` and trims each row's chain to the newest version at or below it and
+    /// later ones (the rule of [`DeltaStore::prune`]), removing at most `max` versions; an
+    /// entry costs the versions it removed, at least 1. A row not finished keeps its entry.
+    /// Entries above the horizon are carried over. Slot compaction is separate
+    /// ([`DeltaStore::compact_slots`]). Steps until `more` is false equal `prune(horizon)`
+    /// without its slot compaction.
+    pub fn prune_step(&mut self, horizon: Timestamp, max: usize) -> PruneProgress {
+        let max = max.max(1);
+        let mut work = 0;
+        while work < max {
+            let Some(&(ts, id)) = self.shadowed.front() else {
+                break;
+            };
+            if ts > horizon {
+                break;
+            }
+            let (removed, left) = match self.versions.get_mut(&id) {
+                Some(chain) => {
+                    // Versions before the one visible at the horizon (binary search).
+                    let reclaimable = chain
+                        .partition_point(|(vts, _)| *vts <= horizon)
+                        .saturating_sub(1);
+                    let n = reclaimable.min(max - work);
+                    self.dead += chain.drain(..n).filter(|(_, slot)| slot.is_some()).count();
+                    (n, n < reclaimable)
+                }
+                None => (0, false),
+            };
+            work += removed.max(1);
+            if left {
+                break;
+            }
+            self.shadowed.pop_front();
+        }
+        let more = self.shadowed.front().is_some_and(|(ts, _)| *ts <= horizon);
+        PruneProgress { work, more }
+    }
+
+    /// Rewrites the typed columns without dead slots when they exceed `max(1024, live)`;
+    /// returns the slots copied (exempt work in Phase 10, replaced by a chunked log in
+    /// Phase 11).
+    pub fn compact_slots(&mut self) -> usize {
         let live = self.slots() - self.dead;
-        if self.dead > live.max(1024) {
-            let mut values: Vec<Column> = self.values.iter().map(empty_like).collect();
-            for chain in self.versions.values_mut() {
-                for (_, slot) in chain.iter_mut() {
-                    if let Some(s) = slot {
-                        let next = u32::try_from(values[0].len()).expect("fits");
-                        for (out, col) in values.iter_mut().zip(&self.values) {
-                            out.push_from(col, *s as usize);
-                        }
-                        *s = next;
+        if self.dead <= live.max(1024) {
+            return 0;
+        }
+        let mut values: Vec<Column> = self.values.iter().map(empty_like).collect();
+        for chain in self.versions.values_mut() {
+            for (_, slot) in chain.iter_mut() {
+                if let Some(s) = slot {
+                    let next = u32::try_from(values[0].len()).expect("fits");
+                    for (out, col) in values.iter_mut().zip(&self.values) {
+                        out.push_from(col, *s as usize);
                     }
+                    *s = next;
                 }
             }
-            self.values = values;
-            self.dead = 0;
         }
+        self.values = values;
+        self.dead = 0;
+        live
+    }
+
+    /// Number of versions held (tests, exempt-work units of compaction).
+    pub fn version_count(&self) -> usize {
+        self.versions.values().map(Vec::len).sum()
     }
 
     /// The versions committed after `t0`, re-encoded for `segment` (compaction keeps these for
@@ -650,6 +721,54 @@ mod tests {
                 // A row that is not visible is refused.
                 if let Some(gone) = (0..400).map(id).find(|r| ids.binary_search(r).is_err()) {
                     prop_assert!(d.fetch(&seg, ts(at), &[gone], &columns).is_none());
+                }
+            }
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig { cases: 64, ..nexdb_model::seed::proptest_config() })]
+
+            /// Phase 10 exit criterion 7: incremental prune steps (any batch, interleaved with
+            /// applies above the horizon) equal the P0 full prune after a complete pass, and
+            /// never change a read at or above the horizon after any partial step.
+            #[test]
+            fn prune_steps_equal_the_full_prune(
+                changes in prop::collection::vec((0u64..20, version()), 1..120),
+                horizons in prop::collection::vec(0usize..120, 1..4),
+                batch in 1usize..=5,
+            ) {
+                let seg = Segment::build(ts(1), &TYPES, 4, Vec::new());
+                let mut incremental = DeltaStore::for_segment(&seg);
+                let mut full = DeltaStore::for_segment(&seg);
+                let mut horizons = horizons;
+                horizons.sort_unstable();
+                let mut horizon = 1;
+                for (i, (row, v)) in changes.iter().enumerate() {
+                    let t = ts(i as u64 + 2);
+                    incremental.apply(id(*row), t, v.as_deref());
+                    full.apply(id(*row), t, v.as_deref());
+                    if horizons.contains(&i) {
+                        horizon = (i as u64 + 2).max(horizon);
+                        let h = ts(horizon);
+                        let latest = ts(i as u64 + 2);
+                        let before = incremental.merge_scan(&seg, latest, &[0, 1], None, &Overlay::new()).0;
+                        let at_h = incremental.merge_scan(&seg, h, &[0, 1], None, &Overlay::new()).0;
+                        loop {
+                            let step = incremental.prune_step(h, batch);
+                            prop_assert!(step.work <= batch);
+                            let now = incremental.merge_scan(&seg, latest, &[0, 1], None, &Overlay::new()).0;
+                            prop_assert_eq!(&now, &before);
+                            let now_h = incremental.merge_scan(&seg, h, &[0, 1], None, &Overlay::new()).0;
+                            prop_assert_eq!(&now_h, &at_h);
+                            if !step.more {
+                                break;
+                            }
+                        }
+                        full.prune(h);
+                        let a: Vec<_> = incremental.versions().collect();
+                        let b: Vec<_> = full.versions().collect();
+                        prop_assert_eq!(a, b);
+                    }
                 }
             }
         }

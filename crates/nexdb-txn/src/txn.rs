@@ -710,11 +710,11 @@ impl<'e> Txn<'e> {
             .projection_state(p)
             .ok_or(Error::UnknownProjection { projection: p })?;
         let ts = self.snapshot.read_ts;
-        let s = self.engine.locks.read(&state, LockClass::Projection);
+        let mut s = self.engine.locks.read(&state, LockClass::Projection);
         let coverage = s.coverage();
         let Some(segment) = s
             .segment
-            .as_ref()
+            .clone()
             .filter(|_| coverage.is_some_and(|c| c.contains(ts)))
         else {
             return Err(Error::NotCovered {
@@ -723,7 +723,12 @@ impl<'e> Txn<'e> {
                 coverage,
             });
         };
-        let (batch, stats) = s.delta.merge_scan(segment, ts, positions, filter, &overlay);
+        let (batch, stats) = s
+            .delta
+            .merge_scan(&segment, ts, positions, filter, &overlay);
+        // Exempt work until Phase 11 (Phase 10 spec): segment rows plus delta rows visited.
+        let visited = segment.len() + s.delta.rows();
+        s.exempt_work(visited);
         let counters = &self.engine.projection_stats;
         counters.column_scans.fetch_add(1, Ordering::Relaxed);
         if !segment.is_empty() && stats.delta_rows > 0 {
@@ -987,19 +992,21 @@ impl<'e> Txn<'e> {
             let Some(state) = self.engine.projection_state(p.id) else {
                 continue;
             };
-            let s = self.engine.locks.read(&state, LockClass::Projection);
+            let mut s = self.engine.locks.read(&state, LockClass::Projection);
             let Some(segment) = s
                 .segment
-                .as_ref()
+                .clone()
                 .filter(|_| s.coverage().is_some_and(|c| c.contains(ts)))
             else {
                 continue;
             };
+            // Exempt work until Phase 11 (Phase 10 spec, projection reads): rows fetched.
+            s.exempt_work(ids.len());
             let positions: Vec<usize> = columns
                 .iter()
                 .map(|c| p.columns.iter().position(|x| x == c).expect("projected"))
                 .collect();
-            return match s.delta.fetch(segment, ts, ids, &positions) {
+            return match s.delta.fetch(&segment, ts, ids, &positions) {
                 Some(batch) => {
                     stats.projection_fetches.fetch_add(1, Ordering::Relaxed);
                     Some(batch)
