@@ -19,6 +19,7 @@ mod index;
 pub mod locks;
 #[cfg(all(test, loom))]
 mod loom_read_guard;
+mod lsm;
 mod pbitmap;
 mod pmap;
 mod projection;
@@ -39,6 +40,7 @@ pub use clock::{Clock, MonoTime, SimClock, SystemClock};
 pub use executor::{Executor, Step, TaskHandle, ThreadExecutor};
 pub use index::IndexStats;
 pub use locks::{LockClass, LockStatsSnapshot};
+pub use lsm::{LsmConfig, LsmStatus, RowStorage};
 pub use projection::ProjectionStats;
 pub use registry::{
     Horizons, MaintenancePurpose, PinAge, PinAges, PinKind, Revocation, SnapshotPin,
@@ -71,7 +73,15 @@ use nexdb_log::{
 pub use nexdb_log::{InvalidRecordPolicy, Truncation};
 
 use crate::authority::{CheckpointTicket, ComponentEdit, ComponentFiles, lock_manifest};
+use crate::lsm::LsmAuthority;
 use crate::reference::RefAuthority;
+
+/// `Unsupported` for an LSM table opened or created under `RowStorage::Reference`.
+fn lsm_unsupported(name: &str) -> Error {
+    Error::Unsupported {
+        message: format!("table {name} is stored as an LSM tree"),
+    }
+}
 use crate::store::{CatalogEntry, IndexEntry, ProjectionEntry, Store, apply_ddl_and_publish};
 use crate::sync::{Arc, AtomicBool, AtomicU64, Ordering, RwLock, write};
 
@@ -235,6 +245,11 @@ pub struct EngineConfig {
     /// item 1); `None` (the default) injects nothing.
     #[doc(hidden)]
     pub read_faults: Option<std::sync::Arc<testing::ReadFaults>>,
+    /// How new tables store their rows (Phase 13b; default `Reference` until item 7 switches
+    /// it). A database's existing tables keep their kind (mixed databases).
+    pub row_storage: RowStorage,
+    /// LSM settings (Phase 13b).
+    pub lsm: LsmConfig,
 }
 
 impl Default for EngineConfig {
@@ -262,6 +277,8 @@ impl Default for EngineConfig {
             run_merge_policy: nexdb_column::RunMergePolicy::default(),
             compaction_threshold: 16 * locks::WORK_BOUND,
             read_faults: None,
+            row_storage: RowStorage::default(),
+            lsm: LsmConfig::default(),
         }
     }
 }
@@ -291,6 +308,8 @@ impl std::fmt::Debug for EngineConfig {
             .field("run_merge_policy", &self.run_merge_policy)
             .field("compaction_threshold", &self.compaction_threshold)
             .field("read_faults", &self.read_faults)
+            .field("row_storage", &self.row_storage)
+            .field("lsm", &self.lsm)
             .finish()
     }
 }
@@ -424,6 +443,7 @@ impl Engine {
     pub fn create(vfs: std::sync::Arc<dyn Vfs>, config: EngineConfig) -> Result<Self> {
         let (durable, checkpointer) = Durable::create(vfs.clone(), config.durable.clone())?;
         let locks = std::sync::Arc::new(locks::LockStats::new(config.lock_stats));
+        let env = lsm::LsmEnv::new(vfs.clone(), checkpointer.retire_queue(), &config.lsm);
         Ok(Self::start(EngineInner::from_parts(
             durable,
             checkpointer,
@@ -432,6 +452,7 @@ impl Engine {
             locks,
             config,
             vfs,
+            env,
         )))
     }
 
@@ -520,6 +541,18 @@ pub struct EngineInner {
     next_txn_id: AtomicU64,
     /// What the recovery that opened the engine found and did (default after `create`).
     recovery: RecoveryReport,
+    /// What the LSM authorities share (directory, retire queue, block cache).
+    pub(crate) lsm_env: std::sync::Arc<lsm::LsmEnv>,
+    /// The LSM tables' authorities, typed (test hooks; item 6's storage tasks). A leaf lock.
+    lsm_tables:
+        std::sync::RwLock<std::collections::BTreeMap<TableId, std::sync::Arc<LsmAuthority>>>,
+}
+
+/// A table's authority as the engine holds it: the trait object (possibly wrapped by the
+/// read-fault test authority) and, for an LSM table, the typed handle.
+pub(crate) struct TableAuthority {
+    pub authority: std::sync::Arc<dyn Authority>,
+    pub lsm: Option<std::sync::Arc<LsmAuthority>>,
 }
 
 impl std::fmt::Debug for EngineInner {
@@ -534,15 +567,31 @@ impl EngineInner {
     /// The engine state of a created or recovered database: the durable layer (its meta state
     /// at `visible_ts`), the checkpointer, the catalog history at `visible_ts`, every table's
     /// authority (opened, replayed and ended, or created), the lock statistics they record to.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_parts(
         durable: Durable,
         checkpointer: Checkpointer,
         history: std::sync::Arc<CatalogHistory>,
-        mut authorities: std::collections::BTreeMap<TableId, std::sync::Arc<dyn Authority>>,
+        authorities: std::collections::BTreeMap<TableId, TableAuthority>,
         locks: std::sync::Arc<locks::LockStats>,
         mut config: EngineConfig,
         vfs: std::sync::Arc<dyn Vfs>,
+        lsm_env: std::sync::Arc<lsm::LsmEnv>,
     ) -> Self {
+        // Recovery's re-persist is done (or the database was just created): durable flush
+        // installs may start (Phase 13b, review 13b-3.2).
+        let mut lsm_tables = std::collections::BTreeMap::new();
+        let mut authorities: std::collections::BTreeMap<TableId, std::sync::Arc<dyn Authority>> =
+            authorities
+                .into_iter()
+                .map(|(id, t)| {
+                    if let Some(l) = t.lsm {
+                        l.start_storage();
+                        lsm_tables.insert(id, l);
+                    }
+                    (id, t.authority)
+                })
+                .collect();
         let meta = durable.meta().clone();
         let recovery = durable.recovery_report().clone();
         debug_assert_eq!(
@@ -645,6 +694,8 @@ impl EngineInner {
             locks,
             next_txn_id: AtomicU64::new(next_txn),
             recovery,
+            lsm_env,
+            lsm_tables: std::sync::RwLock::new(lsm_tables),
         }
     }
 
@@ -655,20 +706,49 @@ impl EngineInner {
         &self.recovery
     }
 
-    /// Constructs the authority of a table (the only place that names an authority type).
-    /// The columnar test authority if `config.columnar_tables` names the table, else the
-    /// reference authority; `component` is its installed manifest entry (`None` for a table
-    /// without one).
+    /// Constructs the authority of a table (the only place that names an authority type),
+    /// by the storage kind its definition records: an LSM authority for
+    /// [`TableStorage::Lsm`](nexdb_core::TableStorage), else the columnar test authority if
+    /// `config.columnar_tables` names the table, else the reference authority. `component` is
+    /// a full-state authority's installed manifest entry (`None` for a table without one; an
+    /// LSM table is created without one).
+    ///
+    /// # Errors
+    ///
+    /// `Unsupported` for an LSM table under `RowStorage::Reference` (Phase 13b: a table created
+    /// in a replayed tail keeps its kind, and the reference configuration cannot open it).
     pub(crate) fn new_authority(
         config: &EngineConfig,
         locks: &std::sync::Arc<locks::LockStats>,
+        env: &std::sync::Arc<lsm::LsmEnv>,
         def: &TableDef,
         created_at: Timestamp,
         next_sequence: u64,
         component: Option<TableComponent>,
-    ) -> std::sync::Arc<dyn Authority> {
+    ) -> Result<TableAuthority> {
         let name = def.name.clone();
         let (def, locks) = (def.clone(), locks.clone());
+        if def.storage == nexdb_core::TableStorage::Lsm {
+            if config.row_storage == RowStorage::Reference {
+                return Err(lsm_unsupported(&name));
+            }
+            let a = std::sync::Arc::new(
+                LsmAuthority::new(
+                    def,
+                    created_at,
+                    next_sequence,
+                    &config.lsm,
+                    env.clone(),
+                    locks,
+                )
+                .with_batch(config.work_batch),
+            );
+            let authority: std::sync::Arc<dyn Authority> = a.clone();
+            return Ok(TableAuthority {
+                authority: testing::ReadFaults::wrap(config.read_faults.as_ref(), &name, authority),
+                lsm: Some(a),
+            });
+        }
         let authority: std::sync::Arc<dyn Authority> = if config.columnar_tables.contains(&def.name)
         {
             std::sync::Arc::new(
@@ -684,38 +764,63 @@ impl EngineInner {
                     .with_component(component),
             )
         };
-        testing::ReadFaults::wrap(config.read_faults.as_ref(), &name, authority)
+        Ok(TableAuthority {
+            authority: testing::ReadFaults::wrap(config.read_faults.as_ref(), &name, authority),
+            lsm: None,
+        })
     }
 
     /// Recovery (Phase 13a spec, "Authority trait", `open`): the authority of a table whose
-    /// component is `component`, chosen as in [`EngineInner::new_authority`] (13a's
-    /// `CreateTable` records have `kind_version` 1: the reference authority, or the columnar
-    /// test authority for a table `config.columnar_tables` names). A full-state entry's rows are
-    /// streamed from its `.tbl` file ([`TableFileReader`]: file and row checks, `body_crc`
-    /// before the authority is returned), or taken from `legacy` (an upgraded P0 table, whose
-    /// synthesized entry has no file); coverage `[replay_from, replay_from]`, `next_sequence`
-    /// from the entry, `component()` the entry.
+    /// component is `component`. A full-state entry (13a's `CreateTable` records have
+    /// `kind_version` 1: the reference authority, or the columnar test authority for a table
+    /// `config.columnar_tables` names) streams its rows from its `.tbl` file
+    /// ([`TableFileReader`]: file and row checks, `body_crc` before the authority is returned),
+    /// or takes them from `legacy` (an upgraded P0 table, whose synthesized entry has no file);
+    /// coverage `[replay_from, replay_from]`, `next_sequence` from the entry, `component()` the
+    /// entry. An LSM entry (Phase 13b) opens every run it names.
     ///
     /// # Errors
     ///
     /// `CheckpointCorrupted` naming the file and the check (a duplicate primary key included);
-    /// `Unsupported` for an LSM entry (Phase 13b); I/O errors.
+    /// for an LSM entry `StorageCorrupted` naming the run, and `Unsupported` under
+    /// `RowStorage::Reference`; I/O errors.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn open_authority(
         config: &EngineConfig,
         locks: &std::sync::Arc<locks::LockStats>,
+        env: &std::sync::Arc<lsm::LsmEnv>,
         def: &TableDef,
         created_at: Timestamp,
         component: &TableComponent,
         legacy: Option<std::collections::BTreeMap<nexdb_core::RowId, (Timestamp, nexdb_core::Row)>>,
         vfs: &dyn Vfs,
         names: &[String],
-    ) -> Result<std::sync::Arc<dyn Authority>> {
+    ) -> Result<TableAuthority> {
         let entry = match component {
             TableComponent::FullState(e) => *e,
-            TableComponent::Lsm(_) => {
-                return Err(Error::Unsupported {
-                    message: format!("table {} is stored as an LSM tree", def.name),
+            TableComponent::Lsm(e) => {
+                if config.row_storage == RowStorage::Reference {
+                    return Err(lsm_unsupported(&def.name));
+                }
+                let a = std::sync::Arc::new(
+                    LsmAuthority::open(
+                        def.clone(),
+                        created_at,
+                        e,
+                        &config.lsm,
+                        env.clone(),
+                        locks.clone(),
+                    )?
+                    .with_batch(config.work_batch),
+                );
+                let authority: std::sync::Arc<dyn Authority> = a.clone();
+                return Ok(TableAuthority {
+                    authority: testing::ReadFaults::wrap(
+                        config.read_faults.as_ref(),
+                        &def.name,
+                        authority,
+                    ),
+                    lsm: Some(a),
                 });
             }
         };
@@ -724,18 +829,14 @@ impl EngineInner {
         let load = |load_row: &dyn Fn(nexdb_core::RowId, Timestamp, nexdb_core::Row) -> bool| {
             load_component_rows(&entry, def, created_at, legacy, vfs, names, load_row)
         };
-        if config.columnar_tables.contains(&def.name) {
+        let authority: std::sync::Arc<dyn Authority> = if config.columnar_tables.contains(&def.name)
+        {
             let a = columnar::AppendOnlyColumnar::new(d, created_at, entry.next_sequence, l)
                 .with_batch(config.work_batch)
                 .with_component(Some(component.clone()))
                 .opened_at(at);
             load(&|id, ts, row| a.load_row(id, ts, row))?;
-            let a: std::sync::Arc<dyn Authority> = std::sync::Arc::new(a);
-            Ok(testing::ReadFaults::wrap(
-                config.read_faults.as_ref(),
-                &def.name,
-                a,
-            ))
+            std::sync::Arc::new(a)
         } else {
             let a = RefAuthority::new(d, created_at, entry.next_sequence, l)
                 .with_batch(config.work_batch)
@@ -743,13 +844,93 @@ impl EngineInner {
                 .with_component(Some(component.clone()))
                 .opened_at(at);
             load(&|id, ts, row| a.load_row(id, ts, row))?;
-            let a: std::sync::Arc<dyn Authority> = std::sync::Arc::new(a);
-            Ok(testing::ReadFaults::wrap(
-                config.read_faults.as_ref(),
-                &def.name,
-                a,
-            ))
+            std::sync::Arc::new(a)
+        };
+        Ok(TableAuthority {
+            authority: testing::ReadFaults::wrap(config.read_faults.as_ref(), &def.name, authority),
+            lsm: None,
+        })
+    }
+
+    /// The typed LSM authority of `table`, if it is an LSM table.
+    fn lsm_table(&self, table: TableId) -> Result<std::sync::Arc<LsmAuthority>> {
+        self.lsm_tables
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&table)
+            .cloned()
+            .ok_or_else(|| Error::Unsupported {
+                message: format!("table {table} is not an LSM table"),
+            })
+    }
+
+    /// **Test only** (Phase 13b item 5's hooks; item 6's storage task drives the same steps):
+    /// a commit-section step that freezes `table`'s active memtable at the last commit if it
+    /// is non-empty. Returns whether it froze.
+    ///
+    /// # Errors
+    ///
+    /// `Unsupported` for a table that is not an LSM table; `Poisoned`.
+    #[doc(hidden)]
+    pub fn lsm_freeze(&self, table: TableId) -> Result<bool> {
+        let lsm = self.lsm_table(table)?;
+        let Some(_section) = self.maintenance_section() else {
+            return Err(Error::Poisoned);
+        };
+        Ok(lsm.freeze())
+    }
+
+    /// **Test only:** flushes `table`'s oldest frozen memtable to completion and installs it
+    /// (durably if the table has a manifest entry, else in memory). Returns whether there was
+    /// one.
+    ///
+    /// # Errors
+    ///
+    /// `Unsupported` for a table that is not an LSM table; the flush's errors.
+    #[doc(hidden)]
+    pub fn lsm_flush(&self, table: TableId) -> Result<bool> {
+        self.lsm_table(table)?.flush_oldest(&self.manifest)
+    }
+
+    /// **Test only:** runs one compaction of `table` (row tree first, else key tree) to
+    /// completion. Returns whether one was installed.
+    ///
+    /// # Errors
+    ///
+    /// `Unsupported` for a table that is not an LSM table; the compaction's errors.
+    #[doc(hidden)]
+    pub fn lsm_compact(&self, table: TableId) -> Result<bool> {
+        let lsm = self.lsm_table(table)?;
+        if lsm.compact(nexdb_lsm::Tree::Rows, &self.manifest)? {
+            return Ok(true);
         }
+        lsm.compact(nexdb_lsm::Tree::Keys, &self.manifest)
+    }
+
+    /// **Test only:** the LSM counters of `table` (`None`: not an LSM table).
+    #[doc(hidden)]
+    pub fn lsm_status(&self, table: TableId) -> Option<LsmStatus> {
+        self.lsm_table(table).ok().map(|l| l.status())
+    }
+
+    /// **Test only:** the run files the published root of `table` names.
+    #[doc(hidden)]
+    pub fn lsm_run_ids(&self, table: TableId) -> Vec<nexdb_log::files::FileId> {
+        self.lsm_table(table)
+            .map(|l| l.run_ids().into_iter().collect())
+            .unwrap_or_default()
+    }
+
+    /// **Test only:** a hook run inside `table`'s `installed` between the `Version` build and
+    /// the root swap (manifest mutex held).
+    #[doc(hidden)]
+    pub fn set_lsm_install_hook(
+        &self,
+        table: TableId,
+        hook: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    ) -> Result<()> {
+        self.lsm_table(table)?.set_install_hook(hook);
+        Ok(())
     }
 
     /// Read-locks the store, timed (ADR 0019).
@@ -1355,11 +1536,21 @@ impl EngineInner {
                     message: "too many tables".to_owned(),
                 }
             })?);
+            // Chosen at creation from the configuration (Phase 13b, review 13b-3.3); the
+            // columnar test authority's tables stay full-state.
+            let storage = if self.config.row_storage == RowStorage::Lsm
+                && !self.config.columnar_tables.contains(&input.name)
+            {
+                nexdb_core::TableStorage::Lsm
+            } else {
+                nexdb_core::TableStorage::Reference
+            };
             let def = TableDef {
                 id,
                 name: input.name,
                 columns: input.columns,
                 primary_key: input.primary_key,
+                storage,
             };
             def.validate()?;
             if store.catalog.tables.iter().any(|e| e.def.name == def.name) {
@@ -1389,7 +1580,23 @@ impl EngineInner {
             change: CatalogChange::CreateTable(def.clone()),
         });
         section.push_history(&published);
-        let authority = Self::new_authority(&self.config, &self.locks, &def, commit_ts, 0, None);
+        let TableAuthority { authority, lsm } = Self::new_authority(
+            &self.config,
+            &self.locks,
+            &self.lsm_env,
+            &def,
+            commit_ts,
+            0,
+            None,
+        )
+        .expect("the configuration chose the table's storage kind");
+        if let Some(lsm) = lsm {
+            lsm.start_storage();
+            self.lsm_tables
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(id, lsm);
+        }
         let _poison = synchronous::PoisonOnUnwind(&self.poisoned);
         apply_ddl_and_publish(
             &self.locks,
@@ -2336,6 +2543,7 @@ mod tests {
             name: "t".to_owned(),
             columns: vec![col("k"), col("v")],
             primary_key: ColumnId::ZERO,
+            storage: Default::default(),
         }
     }
 
@@ -2365,7 +2573,13 @@ mod tests {
         let config = EngineConfig::default();
         let open = |c: &EngineConfig, component: &TableComponent| {
             let names = vfs.list().unwrap();
-            EngineInner::open_authority(c, &locks, &def, ts(1), component, None, &vfs, &names)
+            let env = lsm::LsmEnv::new(
+                std::sync::Arc::new(vfs.clone()),
+                nexdb_log::checkpoint::RetireQueue::default(),
+                &c.lsm,
+            );
+            EngineInner::open_authority(c, &locks, &env, &def, ts(1), component, None, &vfs, &names)
+                .map(|t| t.authority)
         };
         assert!(matches!(
             open(&config, &lsm),

@@ -107,6 +107,9 @@ pub mod rank {
     pub const MANIFEST: u8 = 6;
     /// An authority's lock (and its component cell).
     pub const AUTHORITY: u8 = 7;
+    /// An LSM authority's `install` mutex and its root cell (Phase 13b, `LockClass::Lsm`;
+    /// equal ranks allowed: the root cell is taken under `install`).
+    pub const LSM: u8 = 8;
     /// Root cells of the representations.
     pub const ROOT: u8 = 9;
     /// Leaves: registry, subscription queues, retire queue, representation map locks.
@@ -122,6 +125,7 @@ impl LockClass {
             LockClass::Authority => rank::AUTHORITY,
             LockClass::Projection | LockClass::Index => rank::ROOT,
             LockClass::Registry | LockClass::Subscription => rank::LEAF,
+            LockClass::Lsm => rank::LSM,
         }
     }
 }
@@ -150,7 +154,9 @@ pub(crate) fn ranked(r: u8) -> RankGuard {
             let mut held = held.borrow_mut();
             if let Some(&top) = held.iter().max() {
                 assert!(
-                    r > top || (r == top && (r == rank::AUTHORITY || r == rank::LEAF)),
+                    r > top
+                        || (r == top
+                            && (r == rank::AUTHORITY || r == rank::LSM || r == rank::LEAF)),
                     "engine bug: lock of rank {r} taken while holding rank {top} (held: {held:?})"
                 );
             }
@@ -217,11 +223,14 @@ pub enum LockClass {
     Registry,
     /// A commit-stream subscription queue.
     Subscription,
+    /// An LSM authority's root publication: its `install` mutex and root cell (Phase 13b; work:
+    /// runs or frozen memtables copied per install).
+    Lsm,
 }
 
 impl LockClass {
     /// Every class, in declaration order.
-    pub const ALL: [LockClass; 7] = [
+    pub const ALL: [LockClass; 8] = [
         LockClass::Commit,
         LockClass::Store,
         LockClass::Authority,
@@ -229,6 +238,7 @@ impl LockClass {
         LockClass::Index,
         LockClass::Registry,
         LockClass::Subscription,
+        LockClass::Lsm,
     ];
 }
 

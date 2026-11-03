@@ -10,6 +10,7 @@ publish.workspace = true
 nexdb-core.workspace = true
 nexdb-log.workspace = true
 nexdb-column.workspace = true
+nexdb-lsm.workspace = true
 roaring.workspace = true
 
 [dev-dependencies]

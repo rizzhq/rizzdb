@@ -1,0 +1,1650 @@
+//! The LSM authority (ADR 0014; Phase 13b spec, "Memtable", "Read paths", "Flush", "Leveled
+//! compaction", "`LsmAuthority`", "Durability methods"): a table's rows as a row tree (`RowId →
+//! row image`) and a key tree (primary key → `RowId`), each a memtable plus levels of runs
+//! (`nexdb-lsm`), published together in one root per table.
+//!
+//! **Publication.** Readers load one [`LsmRoot`] (one root-cell clone) and read it without a
+//! lock: the active memtable, the frozen memtables (newest first) and the [`Version`] of runs.
+//! Every root publication takes the `install` mutex ([`LockClass::Lsm`]) and is an O(1) swap
+//! built from the root current under it (the commit's apply and freeze, flush and compaction
+//! installs); swapped-out roots are dropped after `install` is released (review 13b-9). Writer
+//! order (Phase 11): memtable data → root → `applied` (Release) → `visible_ts`.
+//!
+//! **Durability.** `installed` (manifest mutex held) is the only place an installed entry
+//! becomes visible in memory and the only place runs leave the **uninstalled** list: runs a
+//! flush installed in memory only (a table without a manifest entry, flush step 0; recovery's
+//! spills before the re-persist), which the next install names. Flush installs, durable or in
+//! memory, run under the manifest mutex (lock order `flush` → manifest → `install` → root
+//! cell). Flush outputs are allocated and owned by the flush, never by a checkpoint's
+//! `ComponentFiles` (review of 13b item 1, finding 3).
+//!
+//! **Horizon.** Flushes and compactions drop versions below `H` = the authority's coverage
+//! lower bound, which GC raises in `prune` only after `horizons()` excluded every pin below it
+//! (so it is at most the engine's published version horizon, and the read-guard argument of
+//! the spec holds unchanged); `get_by_key`'s excluded-reader rule loads the same bound after a
+//! miss (decided by agent judgment (delegated 2026-11-02): the authority needs no handle on
+//! the engine's atomic, and the bound never exceeds it).
+//!
+//! Storage tasks, write stalls, memtable run merges and the age and budget freezes are item 6;
+//! here flushes and compactions are driven by [`LsmAuthority::flush_oldest`],
+//! [`LsmAuthority::compact`] and the engine's test hooks.
+
+use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::ops::Bound;
+
+use nexdb_column::{DeltaRoot, DeltaWriter, Segment};
+use nexdb_core::{
+    ColumnId, Error, KeyRange, PartitionId, Result, Row, RowChunk, RowId, SnapshotInterval,
+    TableDef, Timestamp, Value,
+};
+use nexdb_log::checkpoint::RetireQueue;
+use nexdb_log::files::{FileId, corrupted};
+use nexdb_log::manifest::{LsmEntry, LsmTree, LsmTreeKind, RunRef};
+use nexdb_log::{Checkpointer, MutationOp, Vfs};
+use nexdb_lsm::key::{encode_pk, row_key};
+use nexdb_lsm::{
+    BlockCache, Compaction, CompactionConfig, FlushJob, FlushOutput, KeyLogRoot, KeyLogWriter,
+    LEVELS, Levels, Mem, MergeCursor, Origin, Picker, RunHandle, RunOptions, RunValue, Tree,
+    Version, point_read, versions,
+};
+
+use crate::authority::{
+    Applied, Authority, CheckpointTicket, ComponentEdit, ComponentFiles, RetainedBatch,
+    RetainedValues, TableComponent, assert_outside_commit_section, lock_manifest, retained_cost,
+};
+use crate::locks::{LockClass, LockStats, WORK_BOUND, rank};
+use crate::root::RootCell;
+use crate::store::{GcStats, PruneStep};
+use crate::sync::{AtomicBool, AtomicU64, Mutex, Ordering};
+
+/// How tables store their rows (Phase 13b, "Configuration"; `EngineConfig::row_storage`).
+/// Applies to tables created from now on; a table keeps the kind its `CreateTable` record names.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RowStorage {
+    /// New tables are LSM tables (the P1 default from item 7 on).
+    Lsm,
+    /// New tables use the reference authority. Opening a database with LSM tables fails with
+    /// `Unsupported`.
+    #[default]
+    Reference,
+}
+
+/// LSM settings (Phase 13b, "Configuration" and "Memory budget"; `EngineConfig::lsm`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LsmConfig {
+    /// Memory for all LSM tables: 1/4 write buffer (memtables), 1/2 block cache, 1/4 run
+    /// metadata (reported, not enforced). Default 256 MiB.
+    pub memory_budget: u64,
+    /// Data block target size (4 KiB).
+    pub block_bytes: usize,
+    /// Bloom filter density (10 bits per key).
+    pub bloom_bits_per_key: u32,
+    /// An output run is closed at the next key once it reaches this size (8 MiB).
+    pub run_target_bytes: u64,
+    /// Target bytes of L1 (32 MiB).
+    pub level_base_bytes: u64,
+    /// Growth of the level target (10).
+    pub level_ratio: u64,
+    /// L0 runs that trigger an L0 compaction (4).
+    pub l0_trigger: usize,
+    /// L0 runs that stall writes (12; item 6).
+    pub l0_stop: usize,
+    /// Frozen memtables that stall writes (2; a soft limit, review 13b-8).
+    pub max_frozen: usize,
+    /// Age after which an active memtable is frozen (60 s; item 6).
+    pub max_memtable_age: std::time::Duration,
+    /// WAL bytes after which the checkpoint task checkpoints (64 MiB; item 6).
+    pub checkpoint_wal_bytes: u64,
+    /// The longest a stalled commit waits (60 s; item 6).
+    pub stall_timeout: std::time::Duration,
+    /// **Test only:** the memtable size, overriding `min(16 MiB, write_buffer / 4)`.
+    #[doc(hidden)]
+    pub memtable_bytes: Option<usize>,
+}
+
+impl Default for LsmConfig {
+    fn default() -> Self {
+        Self {
+            memory_budget: 256 << 20,
+            block_bytes: nexdb_lsm::run::DEFAULT_BLOCK_BYTES,
+            bloom_bits_per_key: nexdb_lsm::run::DEFAULT_BLOOM_BITS_PER_KEY,
+            run_target_bytes: 8 << 20,
+            level_base_bytes: 32 << 20,
+            level_ratio: 10,
+            l0_trigger: 4,
+            l0_stop: 12,
+            max_frozen: 2,
+            max_memtable_age: std::time::Duration::from_secs(60),
+            checkpoint_wal_bytes: 64 << 20,
+            stall_timeout: std::time::Duration::from_secs(60),
+            memtable_bytes: None,
+        }
+    }
+}
+
+impl LsmConfig {
+    /// The write buffer: every memtable of every LSM table, active and frozen.
+    pub fn write_buffer_bytes(&self) -> u64 {
+        self.memory_budget / 4
+    }
+
+    /// The memtable size at which apply freezes (`min(16 MiB, write_buffer / 4)`, at least 1
+    /// KiB, or the test override).
+    pub fn memtable_bytes(&self) -> usize {
+        self.memtable_bytes.unwrap_or_else(|| {
+            let derived = (16u64 << 20)
+                .min(self.write_buffer_bytes() / 4)
+                .max(1 << 10);
+            usize::try_from(derived).unwrap_or(usize::MAX)
+        })
+    }
+
+    /// The block cache capacity (half the budget).
+    pub fn cache_bytes(&self) -> u64 {
+        self.memory_budget / 2
+    }
+
+    fn compaction(&self) -> CompactionConfig {
+        CompactionConfig {
+            l0_trigger: self.l0_trigger.max(1),
+            level_base_bytes: self.level_base_bytes.max(1),
+            level_ratio: self.level_ratio.max(1),
+            run_target_bytes: self.run_target_bytes.max(1),
+            block_bytes: self.block_bytes.max(1),
+            bloom_bits_per_key: self.bloom_bits_per_key,
+        }
+    }
+}
+
+/// What every LSM authority of an engine shares: the database directory, the checkpointer's
+/// retire queue (run handles retire their file when they drop) and the block cache.
+pub(crate) struct LsmEnv {
+    pub vfs: std::sync::Arc<dyn Vfs>,
+    pub retire: RetireQueue,
+    pub cache: std::sync::Arc<BlockCache>,
+}
+
+impl std::fmt::Debug for LsmEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LsmEnv")
+            .field("cache", &self.cache)
+            .finish_non_exhaustive()
+    }
+}
+
+impl LsmEnv {
+    pub(crate) fn new(
+        vfs: std::sync::Arc<dyn Vfs>,
+        retire: RetireQueue,
+        config: &LsmConfig,
+    ) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            vfs,
+            retire,
+            cache: std::sync::Arc::new(BlockCache::new(config.cache_bytes())),
+        })
+    }
+
+    /// Opens a run named by a manifest or just written: cached reads, retired on drop.
+    fn open_run(&self, run: &RunRef, tree: Tree, table: nexdb_core::TableId) -> Result<Handle> {
+        let retire = self.retire.clone();
+        Ok(std::sync::Arc::new(
+            RunHandle::open(&*self.vfs, run, tree, table)?
+                .with_cache(self.cache.clone())
+                .on_drop(std::sync::Arc::new(move |id| retire.retire(id))),
+        ))
+    }
+}
+
+type Handle = std::sync::Arc<RunHandle>;
+
+/// The retained-bytes prefix log (Phase 13b, "Retained bytes"; ADR 0017 amendment 3).
+#[derive(Debug)]
+pub(crate) struct RetainedLog {
+    /// `(commit_ts, cumulative superseded bytes)`, ascending.
+    entries: VecDeque<(Timestamp, u64)>,
+    /// `cum` of the last entry popped (or merged away at the front).
+    popped_cum: u64,
+    /// Coarsening starts above `cap` entries and ends at `cap / 2`.
+    cap: usize,
+    /// A coarsening started above `cap` and runs until `cap / 2`.
+    coarsening: bool,
+}
+
+/// The retained log's default cap (65 536 entries, ≤ 2 MiB per table).
+pub(crate) const RETAINED_CAP: usize = 65_536;
+
+impl RetainedLog {
+    pub(crate) fn new(cap: usize) -> Self {
+        Self {
+            entries: VecDeque::new(),
+            popped_cum: 0,
+            cap: cap.max(2),
+            coarsening: false,
+        }
+    }
+
+    fn last_cum(&self) -> u64 {
+        self.entries.back().map_or(self.popped_cum, |e| e.1)
+    }
+
+    /// An update or delete at `ts` superseded `len` bytes (O(1); the commit section).
+    pub(crate) fn push(&mut self, ts: Timestamp, len: u64) {
+        let cum = self.last_cum() + len;
+        match self.entries.back_mut() {
+            Some(last) if last.0 == ts => last.1 = cum,
+            _ => self.entries.push_back((ts, cum)),
+        }
+    }
+
+    /// `cum` of the last entry at or below `x`, else `popped_cum` (binary search).
+    pub(crate) fn cum_at(&self, x: Timestamp) -> u64 {
+        let n = self.entries.partition_point(|e| e.0 <= x);
+        n.checked_sub(1)
+            .map_or(self.popped_cum, |i| self.entries[i].1)
+    }
+
+    /// Pops at most `max` entries at or below `horizon`; whether some remain.
+    pub(crate) fn pop(&mut self, horizon: Timestamp, max: usize) -> bool {
+        for _ in 0..max.max(1) {
+            match self.entries.front() {
+                Some(&(ts, cum)) if ts <= horizon => {
+                    self.popped_cum = cum;
+                    self.entries.pop_front();
+                }
+                _ => break,
+            }
+        }
+        self.entries.front().is_some_and(|e| e.0 <= horizon)
+    }
+
+    /// Above the cap: merges adjacent pairs of the oldest entries (each keeps the later
+    /// timestamp and its `cum`), at most `max` merges, until at most `cap / 2` remain. An
+    /// undercount of at most one merged entry's bytes per horizon. Returns the merges done.
+    pub(crate) fn coarsen(&mut self, max: usize) -> usize {
+        if self.entries.len() > self.cap {
+            self.coarsening = true;
+        }
+        if !self.coarsening || self.entries.len() <= self.cap / 2 {
+            self.coarsening = false;
+            return 0;
+        }
+        let excess = self.entries.len() - self.cap / 2;
+        let merges = excess.min(max.max(1)).min(self.entries.len() / 2);
+        let front: Vec<_> = self.entries.drain(..2 * merges).collect();
+        for e in front.into_iter().skip(1).step_by(2).rev() {
+            self.entries.push_front(e);
+        }
+        merges
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+/// The active memtable's writers (commit section only).
+struct MemWriter {
+    rows: DeltaWriter,
+    keys: KeyLogWriter,
+    first_ts: Option<Timestamp>,
+}
+
+/// A published memtable of both trees.
+#[derive(Clone)]
+pub(crate) struct MemRoot {
+    rows: DeltaRoot,
+    keys: KeyLogRoot,
+    /// Heap bytes (`heap_bytes` of both).
+    bytes: usize,
+    /// The oldest entry's timestamp (item 6's age rule).
+    first_ts: Option<Timestamp>,
+}
+
+impl MemRoot {
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.rows.version_count() == 0 && self.keys.is_empty()
+    }
+}
+
+/// A frozen memtable: immutable, flushed oldest first.
+pub(crate) struct Frozen {
+    mem: MemRoot,
+    /// Every commit of the table at or below it is in this or an older memtable.
+    freeze_ts: Timestamp,
+    /// The table's next row sequence at `freeze_ts` (committed rows).
+    next_sequence: u64,
+    /// Live bytes at `freeze_ts`.
+    live_bytes: u64,
+    /// The flush's identity check at install.
+    token: u64,
+}
+
+/// What a reader loads.
+#[derive(Clone)]
+pub(crate) struct LsmRoot {
+    mem: MemRoot,
+    /// Newest first.
+    frozen: std::sync::Arc<[std::sync::Arc<Frozen>]>,
+    version: std::sync::Arc<Version>,
+    /// Uninstalled flushes (their runs are in `version`; `begin_checkpoint`'s dirty rule).
+    uninstalled: usize,
+}
+
+impl LsmRoot {
+    fn row_mems(&self) -> Vec<Mem<'_>> {
+        std::iter::once(Mem::Rows(&self.mem.rows))
+            .chain(self.frozen.iter().map(|f| Mem::Rows(&f.mem.rows)))
+            .collect()
+    }
+
+    fn key_mems(&self) -> Vec<Mem<'_>> {
+        std::iter::once(Mem::Keys(&self.mem.keys))
+            .chain(self.frozen.iter().map(|f| Mem::Keys(&f.mem.keys)))
+            .collect()
+    }
+}
+
+/// A flush installed in memory only (flush step 0, a replay spill): its runs are in the
+/// `Version` and named by the table's next install.
+#[derive(Clone, Debug)]
+struct Uninstalled {
+    freeze_ts: Timestamp,
+    rows: Option<RunRef>,
+    keys: Option<RunRef>,
+}
+
+impl Uninstalled {
+    fn runs(&self) -> impl Iterator<Item = &RunRef> {
+        self.rows.iter().chain(&self.keys)
+    }
+}
+
+/// Durability state, changed only under the manifest mutex (`component`, `uninstalled`) or by
+/// the capture (`capture`, commit section). A rank-7 mutex held O(1) or O(uninstalled).
+#[derive(Debug, Default)]
+struct Durability {
+    component: Option<LsmEntry>,
+    /// Oldest first.
+    uninstalled: Vec<Uninstalled>,
+    /// The last capture's token and live bytes at its `C`.
+    capture: Option<(u64, u64)>,
+}
+
+/// The in-progress flush (behind the `flush` mutex; review 13b-10): whoever holds the mutex
+/// continues it.
+#[derive(Debug, Default)]
+struct FlushState {
+    job: Option<(u64, FlushJob)>,
+    /// Consecutive failed attempts (item 6's backoff).
+    failures: u32,
+}
+
+/// One tree's compaction state (behind its mutex; review 13b-2.5).
+#[derive(Debug, Default)]
+struct CompactionState {
+    picker: Picker,
+    job: Option<Compaction>,
+}
+
+/// Counters of an LSM authority (tests and measurements).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LsmStatus {
+    /// Frozen memtables.
+    pub frozen: usize,
+    /// Flushes installed in memory only, not yet named by a manifest.
+    pub uninstalled: usize,
+    /// Runs per level of the row tree.
+    pub row_runs: [usize; LEVELS],
+    /// Runs per level of the key tree.
+    pub key_runs: [usize; LEVELS],
+    /// Whether the table has a manifest entry.
+    pub has_entry: bool,
+    /// The timestamp of the active memtable's oldest entry (item 6's age rule).
+    pub active_since: Option<Timestamp>,
+    /// Flushes completed (in memory or durable).
+    pub flushes: u64,
+    /// Compactions installed.
+    pub compactions: u64,
+    /// Replay spills skipped because the pre-replay lease was used up.
+    pub spills_skipped: u64,
+}
+
+/// Test hook run inside `installed` between the `Version` build and the root swap.
+pub(crate) type InstallHook = std::sync::Arc<dyn Fn() + Send + Sync>;
+
+/// The LSM authority of one table.
+pub(crate) struct LsmAuthority {
+    def: TableDef,
+    config: LsmConfig,
+    env: std::sync::Arc<LsmEnv>,
+    locks: std::sync::Arc<LockStats>,
+    /// Keys per root load in `scan_key_range` (`EngineConfig::work_batch`).
+    batch: usize,
+    segment: std::sync::Arc<Segment>,
+    chunk_entries: usize,
+    /// Allocator of `RowId` sequences.
+    next_sequence: AtomicU64,
+    /// One above the largest committed sequence (the durable meta's value).
+    committed_next: AtomicU64,
+    applied: AtomicU64,
+    lower: AtomicU64,
+    live_bytes: AtomicU64,
+    root: RootCell<LsmRoot>,
+    install: Mutex<()>,
+    writer: Mutex<MemWriter>,
+    retained: Mutex<RetainedLog>,
+    durability: std::sync::Mutex<Durability>,
+    flush: std::sync::Mutex<FlushState>,
+    compaction: [std::sync::Mutex<CompactionState>; 2],
+    next_token: AtomicU64,
+    /// Durable flush installs are allowed (after recovery's re-persist, or at creation).
+    storage: AtomicBool,
+    flushes: AtomicU64,
+    compactions: AtomicU64,
+    spills_skipped: AtomicU64,
+    install_hook: std::sync::Mutex<Option<InstallHook>>,
+}
+
+impl std::fmt::Debug for LsmAuthority {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LsmAuthority")
+            .field("table", &self.def.id)
+            .field("status", &self.status())
+            .finish_non_exhaustive()
+    }
+}
+
+fn tree_index(tree: Tree) -> usize {
+    match tree {
+        Tree::Rows => 0,
+        Tree::Keys => 1,
+    }
+}
+
+fn tree_kind(tree: Tree) -> LsmTreeKind {
+    match tree {
+        Tree::Rows => LsmTreeKind::Rows,
+        Tree::Keys => LsmTreeKind::Keys,
+    }
+}
+
+fn entry_tree(entry: &LsmEntry, tree: Tree) -> &LsmTree {
+    match tree {
+        Tree::Rows => &entry.rows,
+        Tree::Keys => &entry.keys,
+    }
+}
+
+fn row_id(sequence: u64) -> RowId {
+    RowId::new(PartitionId::ZERO, sequence)
+}
+
+fn std_lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn bound_key(b: Bound<&Value>) -> Bound<Vec<u8>> {
+    match b {
+        Bound::Included(v) => Bound::Included(encode_pk(v)),
+        Bound::Excluded(v) => Bound::Excluded(encode_pk(v)),
+        Bound::Unbounded => Bound::Unbounded,
+    }
+}
+
+fn as_ref_bound(b: &Bound<Vec<u8>>) -> Bound<&[u8]> {
+    match b {
+        Bound::Included(k) => Bound::Included(k),
+        Bound::Excluded(k) => Bound::Excluded(k),
+        Bound::Unbounded => Bound::Unbounded,
+    }
+}
+
+impl LsmAuthority {
+    fn build(
+        def: TableDef,
+        created_at: Timestamp,
+        config: &LsmConfig,
+        env: std::sync::Arc<LsmEnv>,
+        locks: std::sync::Arc<LockStats>,
+        version: Version,
+        component: Option<LsmEntry>,
+    ) -> Self {
+        let types: Vec<_> = def.columns.iter().map(|c| c.data_type).collect();
+        let segment =
+            std::sync::Arc::new(Segment::build(Timestamp::ZERO, &types, 1_024, Vec::new()));
+        // Chunks scale with the memtable: a tiny test memtable is not frozen by one chunk's
+        // slots, a large one copies few chunk pointers per new chunk.
+        let chunk_entries = (config.memtable_bytes() / 4_096).clamp(16, WORK_BOUND);
+        let (next_sequence, replay_from, live) =
+            component.as_ref().map_or((0, created_at, 0), |e| {
+                (e.next_sequence, e.replay_from, e.live_bytes)
+            });
+        let writer = MemWriter {
+            rows: DeltaWriter::new(segment.clone(), 0, chunk_entries, chunk_entries),
+            keys: KeyLogWriter::new(chunk_entries, chunk_entries),
+            first_ts: None,
+        };
+        let mem = MemRoot {
+            rows: writer.rows.root(),
+            keys: writer.keys.root(),
+            bytes: 0,
+            first_ts: None,
+        };
+        let root = LsmRoot {
+            mem,
+            frozen: std::sync::Arc::new([]),
+            version: std::sync::Arc::new(version),
+            uninstalled: 0,
+        };
+        Self {
+            def,
+            config: *config,
+            env,
+            locks,
+            batch: WORK_BOUND,
+            segment,
+            chunk_entries,
+            next_sequence: AtomicU64::new(next_sequence),
+            committed_next: AtomicU64::new(next_sequence),
+            applied: AtomicU64::new(replay_from.get()),
+            lower: AtomicU64::new(replay_from.get()),
+            live_bytes: AtomicU64::new(live),
+            root: RootCell::new(LockClass::Lsm, crate::sync::Arc::new(root)),
+            install: Mutex::new(()),
+            writer: Mutex::new(writer),
+            retained: Mutex::new(RetainedLog::new(RETAINED_CAP)),
+            durability: std::sync::Mutex::new(Durability {
+                component,
+                ..Durability::default()
+            }),
+            flush: std::sync::Mutex::new(FlushState::default()),
+            compaction: Default::default(),
+            next_token: AtomicU64::new(1),
+            storage: AtomicBool::new(false),
+            flushes: AtomicU64::new(0),
+            compactions: AtomicU64::new(0),
+            spills_skipped: AtomicU64::new(0),
+            install_hook: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// An empty table created at `created_at` (no manifest entry: `needs_write`); coverage
+    /// `[created_at, created_at]`.
+    pub(crate) fn new(
+        def: TableDef,
+        created_at: Timestamp,
+        next_sequence: u64,
+        config: &LsmConfig,
+        env: std::sync::Arc<LsmEnv>,
+        locks: std::sync::Arc<LockStats>,
+    ) -> Self {
+        let id = def.id;
+        let a = Self::build(
+            def,
+            created_at,
+            config,
+            env,
+            locks,
+            Version::empty(id),
+            None,
+        );
+        a.next_sequence.store(next_sequence, Ordering::Relaxed);
+        a.committed_next.store(next_sequence, Ordering::Relaxed);
+        a
+    }
+
+    /// Recovery (Phase 13b, "Open"): every run of `entry` opened (`RunHandle::open`: the
+    /// manifest checks), a `Version` from the levels (shape checked), empty memtables, coverage
+    /// `[replay_from, replay_from]`, `next_sequence` and live bytes from the entry.
+    ///
+    /// # Errors
+    ///
+    /// `StorageCorrupted` naming the run and the check; `Io` for a missing run.
+    pub(crate) fn open(
+        def: TableDef,
+        created_at: Timestamp,
+        entry: &LsmEntry,
+        config: &LsmConfig,
+        env: std::sync::Arc<LsmEnv>,
+        locks: std::sync::Arc<LockStats>,
+    ) -> Result<Self> {
+        let id = def.id;
+        let open = |tree| {
+            Levels::from_tree(tree, id, entry_tree(entry, tree), |r| {
+                env.open_run(r, tree, id)
+            })
+        };
+        let version = Version::new(open(Tree::Rows)?, open(Tree::Keys)?);
+        Ok(Self::build(
+            def,
+            created_at,
+            config,
+            env.clone(),
+            locks,
+            version,
+            Some(entry.clone()),
+        ))
+    }
+
+    /// Keys walked per root load in `scan_key_range` (tests lower it).
+    pub(crate) fn with_batch(mut self, batch: usize) -> Self {
+        self.batch = batch.max(1);
+        self
+    }
+
+    /// **Tests:** the retained log's cap.
+    #[cfg(test)]
+    pub(crate) fn with_retained_cap(self, cap: usize) -> Self {
+        *crate::sync::lock(&self.retained) = RetainedLog::new(cap);
+        self
+    }
+
+    /// After recovery's re-persist (or at creation): flush installs of a table with an entry
+    /// are durable from now on. Before it (replay spills, the re-persist's own flushes) every
+    /// flush is installed in memory and named by the re-persist (no manifest mid-replay).
+    pub(crate) fn start_storage(&self) {
+        self.storage.store(true, Ordering::Release);
+    }
+
+    /// **Test only:** a hook run inside `installed` between the `Version` build and the swap.
+    pub(crate) fn set_install_hook(&self, hook: Option<InstallHook>) {
+        *std_lock(&self.install_hook) = hook;
+    }
+
+    fn load(&self) -> crate::sync::Arc<LsmRoot> {
+        self.root.load(&self.locks)
+    }
+
+    fn tuning_options(&self, origin: Origin) -> RunOptions {
+        RunOptions {
+            block_bytes: self.config.block_bytes.max(1),
+            bloom_bits_per_key: self.config.bloom_bits_per_key,
+            origin,
+        }
+    }
+
+    fn schema_columns(&self) -> u32 {
+        u32::try_from(self.def.columns.len()).unwrap_or(u32::MAX)
+    }
+
+    fn fresh_writer(&self) -> MemWriter {
+        MemWriter {
+            rows: DeltaWriter::new(
+                self.segment.clone(),
+                0,
+                self.chunk_entries,
+                self.chunk_entries,
+            ),
+            keys: KeyLogWriter::new(self.chunk_entries, self.chunk_entries),
+            first_ts: None,
+        }
+    }
+
+    fn mem_root(w: &MemWriter) -> MemRoot {
+        let rows = w.rows.root();
+        let keys = w.keys.root();
+        let bytes = rows.heap_bytes() + keys.heap_bytes();
+        MemRoot {
+            rows,
+            keys,
+            bytes,
+            first_ts: w.first_ts,
+        }
+    }
+
+    /// Publishes a root with `mem` as the active memtable and `frozen` pushed in front of the
+    /// current frozen list (`install` held for O(frozen) work; the old root dropped after).
+    fn publish_mem(&self, mem: MemRoot, frozen: Option<std::sync::Arc<Frozen>>) {
+        let old = {
+            let mut guard = self.locks.lock(&self.install, LockClass::Lsm);
+            let cur = self.load();
+            let list: std::sync::Arc<[std::sync::Arc<Frozen>]> = match frozen {
+                Some(f) => {
+                    guard.work(cur.frozen.len() + 1);
+                    std::iter::once(f)
+                        .chain(cur.frozen.iter().cloned())
+                        .collect()
+                }
+                None => cur.frozen.clone(),
+            };
+            debug_assert!(list.len() <= WORK_BOUND, "the frozen list stays bounded");
+            let next = LsmRoot {
+                mem,
+                frozen: list,
+                version: cur.version.clone(),
+                uninstalled: cur.uninstalled,
+            };
+            (
+                self.root.swap(&self.locks, crate::sync::Arc::new(next)),
+                cur,
+            )
+        };
+        drop(old);
+    }
+
+    /// Freezes the writer's memtable at `freeze_ts` (writer held; commit section): empty
+    /// writers replace it, and a root with the frozen memtable in front is published.
+    fn freeze_locked(&self, w: &mut MemWriter, freeze_ts: Timestamp) {
+        let mem = Self::mem_root(w);
+        *w = self.fresh_writer();
+        let frozen = std::sync::Arc::new(Frozen {
+            mem,
+            freeze_ts,
+            next_sequence: self.committed_next.load(Ordering::Relaxed),
+            live_bytes: self.live_bytes.load(Ordering::Relaxed),
+            token: self.next_token.fetch_add(1, Ordering::Relaxed),
+        });
+        self.publish_mem(Self::mem_root(w), Some(frozen));
+    }
+
+    /// A commit-section step (the caller holds the commit mutex): freezes the active memtable
+    /// at `applied` if it is non-empty. Returns whether it froze.
+    pub(crate) fn freeze(&self) -> bool {
+        let mut w = self.locks.lock(&self.writer, LockClass::Authority);
+        if w.rows.is_empty() && w.keys.is_empty() {
+            return false;
+        }
+        let at = Timestamp::new(self.applied.load(Ordering::Relaxed));
+        self.freeze_locked(&mut w, at);
+        true
+    }
+
+    /// Counters.
+    pub(crate) fn status(&self) -> LsmStatus {
+        let root = self.load();
+        let mut row_runs = [0; LEVELS];
+        let mut key_runs = [0; LEVELS];
+        for (l, n) in row_runs.iter_mut().enumerate() {
+            *n = root.version.rows().level(l).len();
+        }
+        for (l, n) in key_runs.iter_mut().enumerate() {
+            *n = root.version.keys().level(l).len();
+        }
+        LsmStatus {
+            frozen: root.frozen.len(),
+            uninstalled: root.uninstalled,
+            row_runs,
+            key_runs,
+            has_entry: std_lock(&self.durability).component.is_some(),
+            active_since: root.mem.first_ts,
+            flushes: self.flushes.load(Ordering::Relaxed),
+            compactions: self.compactions.load(Ordering::Relaxed),
+            spills_skipped: self.spills_skipped.load(Ordering::Relaxed),
+        }
+    }
+
+    /// The `FileId`s of the runs the published root names (tests).
+    pub(crate) fn run_ids(&self) -> BTreeSet<FileId> {
+        let root = self.load();
+        root.version
+            .rows()
+            .runs()
+            .chain(root.version.keys().runs())
+            .map(|(_, h)| h.id())
+            .collect()
+    }
+
+    fn allocate(manifest: &std::sync::Mutex<Checkpointer>) -> Result<FileId> {
+        let (mut m, _rank) = lock_manifest(manifest);
+        m.allocate()
+    }
+
+    /// Flushes the oldest frozen memtable to completion and installs it (step 4 if the table
+    /// has an entry and storage runs, else in memory, step 0). Returns whether there was one.
+    ///
+    /// # Errors
+    ///
+    /// The flush's I/O errors and install errors; the outputs are retired and the memtable
+    /// stays frozen (step 5).
+    pub(crate) fn flush_oldest(&self, manifest: &std::sync::Mutex<Checkpointer>) -> Result<bool> {
+        let _rank = crate::locks::ranked(rank::MAINTENANCE);
+        let mut state = std_lock(&self.flush);
+        self.flush_locked(&mut state, manifest)
+    }
+
+    /// Replay (Phase 13b, "Replay"): spills every frozen memtable to runs installed in memory
+    /// (named by the re-persist), if `allowed` (the pre-replay lease has ids left); else the
+    /// memtables stay frozen and the skip is counted.
+    pub(crate) fn spill(
+        &self,
+        manifest: &std::sync::Mutex<Checkpointer>,
+        allowed: bool,
+    ) -> Result<()> {
+        if self.load().frozen.is_empty() {
+            return Ok(());
+        }
+        if !allowed {
+            self.spills_skipped.fetch_add(1, Ordering::Relaxed);
+            return Ok(());
+        }
+        while self.flush_oldest(manifest)? {}
+        Ok(())
+    }
+
+    fn retire(&self, ids: impl IntoIterator<Item = FileId>) {
+        self.env.retire.retire_all(ids);
+    }
+
+    fn flush_locked(
+        &self,
+        state: &mut FlushState,
+        manifest: &std::sync::Mutex<Checkpointer>,
+    ) -> Result<bool> {
+        let root = self.load();
+        let Some(f) = root.frozen.last().cloned() else {
+            return Ok(false);
+        };
+        drop(root);
+        if state.job.as_ref().is_some_and(|(t, _)| *t != f.token) {
+            // Engine bug: the in-progress flush is not of the oldest frozen memtable.
+            debug_assert!(false, "engine bug: a flush of a memtable no longer frozen");
+            if let Some((_, job)) = state.job.take() {
+                self.retire(job.files().iter().copied());
+            }
+        }
+        if state.job.is_none() {
+            let origin = if self.storage.load(Ordering::Acquire) {
+                Origin::Flush
+            } else {
+                Origin::Spill
+            };
+            let h = Timestamp::new(self.lower.load(Ordering::Acquire));
+            let job = FlushJob::new(
+                self.def.id,
+                self.schema_columns(),
+                &f.mem.rows,
+                &f.mem.keys,
+                f.freeze_ts,
+                h,
+                self.tuning_options(origin),
+            );
+            state.job = Some((f.token, job));
+        }
+        let (_, job) = state.job.as_mut().expect("set above");
+        while !job.is_done() {
+            if let Err(e) = job.step(&*self.env.vfs, &mut || Self::allocate(manifest)) {
+                let (_, job) = state.job.take().expect("in progress");
+                self.retire(job.files().iter().copied());
+                state.failures += 1;
+                return Err(e);
+            }
+        }
+        let (_, job) = state.job.take().expect("done");
+        let files = job.files().to_vec();
+        let out = job.finish();
+        match self.install_flush(manifest, &f, out, &files) {
+            Ok(()) => {
+                state.failures = 0;
+                self.flushes.fetch_add(1, Ordering::Relaxed);
+                Ok(true)
+            }
+            Err(e) => {
+                state.failures += 1;
+                Err(e)
+            }
+        }
+    }
+
+    /// Step 4 (durable) or step 0 (in memory) under the manifest mutex. On an error the outputs
+    /// are retired (their handles' drop, or explicitly before they were opened).
+    fn install_flush(
+        &self,
+        manifest: &std::sync::Mutex<Checkpointer>,
+        f: &Frozen,
+        out: FlushOutput,
+        files: &[FileId],
+    ) -> Result<()> {
+        let id = self.def.id;
+        let mut handles = Vec::new();
+        for (run, tree) in [(&out.rows, Tree::Rows), (&out.keys, Tree::Keys)] {
+            if let Some(run) = run {
+                match self.env.open_run(run, tree, id) {
+                    Ok(h) => handles.push(h),
+                    Err(e) => {
+                        let opened: HashSet<FileId> = handles.iter().map(|h| h.id()).collect();
+                        self.retire(files.iter().copied().filter(|f| !opened.contains(f)));
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        let (mut m, _rank) = lock_manifest(manifest);
+        let root = self.load();
+        if root.frozen.last().map(|o| o.token) != Some(f.token) {
+            debug_assert!(
+                false,
+                "engine bug: the flushed memtable is not the oldest frozen"
+            );
+            return Err(Error::Unsupported {
+                message: format!(
+                    "table {}: flush of a memtable no longer frozen",
+                    self.def.name
+                ),
+            });
+        }
+        drop(root);
+        let mut d = std_lock(&self.durability);
+        if d.component.is_some() && self.storage.load(Ordering::Acquire) {
+            // Step 4: name the uninstalled runs (oldest first), then this flush's outputs.
+            let rows = d
+                .uninstalled
+                .iter()
+                .filter_map(|u| u.rows.clone())
+                .chain(out.rows.clone())
+                .collect();
+            let keys = d
+                .uninstalled
+                .iter()
+                .filter_map(|u| u.keys.clone())
+                .chain(out.keys.clone())
+                .collect();
+            drop(d);
+            let edit = ComponentEdit::AddL0Runs {
+                rows,
+                keys,
+                ts: f.freeze_ts,
+                next_sequence: f.next_sequence,
+                live_bytes: f.live_bytes,
+            };
+            let entry = self.install_edit(&mut m, &edit)?;
+            self.installed_locked(&entry, &handles, Some(f.token));
+        } else {
+            // Step 0: in memory only; the runs join the `Version` in front of level 0.
+            d.uninstalled.push(Uninstalled {
+                freeze_ts: f.freeze_ts,
+                rows: out.rows.clone(),
+                keys: out.keys.clone(),
+            });
+            let uninstalled = d.uninstalled.len();
+            drop(d);
+            let cur = self.load();
+            let mut trees = Vec::new();
+            for tree in [Tree::Rows, Tree::Keys] {
+                let levels = cur.version.tree(tree);
+                let mut runs: Vec<Vec<Handle>> =
+                    (0..LEVELS).map(|l| levels.level(l).to_vec()).collect();
+                runs[0].splice(0..0, handles.iter().filter(|h| h.tree() == tree).cloned());
+                trees.push(
+                    Levels::new(tree, id, runs).expect("engine bug: a flush breaks L0 order"),
+                );
+            }
+            let keys = trees.pop().expect("two trees");
+            let rows = trees.pop().expect("two trees");
+            self.swap_version(Version::new(rows, keys), Some(f.token), uninstalled);
+        }
+        drop(m);
+        Ok(())
+    }
+
+    /// Applies `edit` to this table's entry of the current manifest and installs the result
+    /// (manifest mutex held); returns the installed entry.
+    fn install_edit(&self, m: &mut Checkpointer, edit: &ComponentEdit) -> Result<LsmEntry> {
+        let id = self.def.id;
+        let mut next = m.current().clone();
+        let name = nexdb_log::checkpoint::manifest_name(next.n + 1);
+        let entry = edit
+            .apply(id, next.tables.get(&id))
+            .map_err(|reason| corrupted(&name, format!("table {id}: {reason}")))?;
+        next.tables.insert(id, entry);
+        m.install(next)?;
+        match &m.current().tables[&id] {
+            TableComponent::Lsm(e) => Ok(e.clone()),
+            TableComponent::FullState(_) => unreachable!("an LSM edit yields an LSM entry"),
+        }
+    }
+
+    /// Publishes `version` (built under the manifest mutex) with the frozen memtable `token`
+    /// removed: O(frozen) under `install`, the old root dropped after it.
+    fn swap_version(&self, version: Version, remove: Option<u64>, uninstalled: usize) {
+        let old = {
+            let mut guard = self.locks.lock(&self.install, LockClass::Lsm);
+            let cur = self.load();
+            let frozen: std::sync::Arc<[std::sync::Arc<Frozen>]> = match remove {
+                Some(t) => cur
+                    .frozen
+                    .iter()
+                    .filter(|f| f.token != t)
+                    .cloned()
+                    .collect(),
+                None => cur.frozen.clone(),
+            };
+            guard.work(frozen.len() + 1);
+            let next = LsmRoot {
+                mem: cur.mem.clone(),
+                frozen,
+                version: std::sync::Arc::new(version),
+                uninstalled,
+            };
+            (
+                self.root.swap(&self.locks, crate::sync::Arc::new(next)),
+                cur,
+            )
+        };
+        drop(old);
+    }
+
+    /// `installed` (manifest mutex held): adopt `entry`, drop the runs it names from the
+    /// uninstalled list, build the `Version` from the entry plus the runs still uninstalled (in
+    /// front of level 0) outside `install`, remove the frozen memtable `remove` of a step-4
+    /// flush, swap in O(1).
+    fn installed_locked(&self, entry: &LsmEntry, fresh: &[Handle], remove: Option<u64>) {
+        let named: HashSet<FileId> = entry
+            .rows
+            .runs()
+            .chain(entry.keys.runs())
+            .map(|r| r.file.id)
+            .collect();
+        let uninstalled = {
+            let mut d = std_lock(&self.durability);
+            d.component = Some(entry.clone());
+            d.uninstalled
+                .retain(|u| u.runs().any(|r| !named.contains(&r.file.id)));
+            d.uninstalled.clone()
+        };
+        let cur = self.load();
+        let id = self.def.id;
+        let build = |tree: Tree| {
+            let mut t = entry_tree(entry, tree).clone();
+            if t.levels.is_empty() {
+                t.levels.push(Vec::new());
+            }
+            let extra = uninstalled.iter().rev().filter_map(|u| match tree {
+                Tree::Rows => u.rows.clone(),
+                Tree::Keys => u.keys.clone(),
+            });
+            t.levels[0].splice(0..0, extra);
+            Levels::from_tree(tree, id, &t, |r| {
+                if let Some(h) = cur.version.find(r.file.id) {
+                    return Ok(h.clone());
+                }
+                if let Some(h) = fresh.iter().find(|h| h.id() == r.file.id) {
+                    return Ok(h.clone());
+                }
+                // Not reached: every run an install names was opened before it.
+                self.env.open_run(r, tree, id)
+            })
+            .expect("engine bug: an installed LSM entry does not open")
+        };
+        let version = Version::new(build(Tree::Rows), build(Tree::Keys));
+        drop(cur);
+        let hook = std_lock(&self.install_hook).clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+        self.swap_version(version, remove, uninstalled.len());
+    }
+
+    /// Runs one compaction of `tree` to completion (picking one if none is in progress) and
+    /// installs it. Compactions wait until the table has an entry and no uninstalled runs.
+    /// Returns whether one was installed (a stale install retires its outputs: `false`).
+    ///
+    /// # Errors
+    ///
+    /// A read error of an input (`StorageCorrupted`, `Io`), an output's I/O or the install's
+    /// errors; the outputs are retired.
+    pub(crate) fn compact(
+        &self,
+        tree: Tree,
+        manifest: &std::sync::Mutex<Checkpointer>,
+    ) -> Result<bool> {
+        let _rank = crate::locks::ranked(rank::MAINTENANCE);
+        let mut state = std_lock(&self.compaction[tree_index(tree)]);
+        let config = self.config.compaction();
+        if state.job.is_none() {
+            let root = self.load();
+            if root.uninstalled > 0 || std_lock(&self.durability).component.is_none() {
+                return Ok(false);
+            }
+            let h = Timestamp::new(self.lower.load(Ordering::Acquire));
+            let levels = root.version.tree(tree).clone();
+            drop(root);
+            let Some(plan) = state.picker.pick(&levels, h, &config) else {
+                return Ok(false);
+            };
+            state.job = Some(Compaction::new(plan, &config));
+        }
+        let job = state.job.as_mut().expect("set above");
+        while !job.is_done() {
+            if let Err(e) = job.step(&*self.env.vfs, &mut || Self::allocate(manifest)) {
+                let job = state.job.take().expect("in progress");
+                self.retire(job.files().iter().copied());
+                return Err(e);
+            }
+        }
+        let job = state.job.take().expect("done");
+        let files = job.files().to_vec();
+        let out = job.finish();
+        let id = self.def.id;
+        let mut handles = Vec::new();
+        {
+            let root = self.load();
+            for run in &out.edit.added {
+                if root.version.find(run.file.id).is_some() {
+                    continue; // a trivial move keeps its handle
+                }
+                match self.env.open_run(run, tree, id) {
+                    Ok(h) => handles.push(h),
+                    Err(e) => {
+                        let opened: HashSet<FileId> = handles.iter().map(|h| h.id()).collect();
+                        self.retire(files.iter().copied().filter(|f| !opened.contains(f)));
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        let (mut m, _rank) = lock_manifest(manifest);
+        let current = match m.current().tables.get(&id) {
+            Some(TableComponent::Lsm(e)) => e.clone(),
+            _ => return Ok(false),
+        };
+        if !out.edit.is_current(entry_tree(&current, tree)) {
+            return Ok(false); // stale: the outputs' handles drop and retire them
+        }
+        let edit = ComponentEdit::ApplyLevelEdit {
+            tree: tree_kind(tree),
+            removed: out.edit.removed.clone(),
+            level: out.edit.level,
+            added: out.edit.added.clone(),
+        };
+        let entry = self.install_edit(&mut m, &edit)?;
+        self.installed_locked(&entry, &handles, None);
+        drop(m);
+        self.compactions.fetch_add(1, Ordering::Relaxed);
+        Ok(true)
+    }
+
+    /// The row of `seq` visible at `ts` in `root`.
+    fn row_in(root: &LsmRoot, seq: u64, ts: Timestamp) -> Result<Option<(Timestamp, Row)>> {
+        let found = point_read(&root.row_mems(), root.version.rows(), &row_key(seq), ts)?;
+        Ok(match found {
+            Some((t, Some(RunValue::Row(row)))) => Some((t, row)),
+            _ => None,
+        })
+    }
+
+    /// The owner of `key` visible at `ts` in `root`.
+    fn owner_in(root: &LsmRoot, key: &[u8], ts: Timestamp) -> Result<Option<u64>> {
+        let found = point_read(&root.key_mems(), root.version.keys(), key, ts)?;
+        Ok(match found {
+            Some((_, Some(RunValue::Owner(seq)))) => Some(seq),
+            _ => None,
+        })
+    }
+
+    /// A key-tree entry without its row at `ts`: `SnapshotTooOld` if the reader is below the
+    /// horizon loaded **after** the miss (its pin was excluded; review 13b-2.7), else
+    /// corruption.
+    fn missing_row(&self, ts: Timestamp, key: &Value, seq: u64) -> Error {
+        let horizon = Timestamp::new(self.lower.load(Ordering::Acquire));
+        if ts < horizon {
+            return Error::SnapshotTooOld {
+                requested: ts,
+                horizon,
+            };
+        }
+        Error::StorageCorrupted {
+            file: format!("table {}", self.def.name),
+            offset: 0,
+            reason: format!("key {key:?} names row {seq}, which has no row at {ts}"),
+        }
+    }
+
+    fn check_covered(&self, ts: Timestamp) {
+        debug_assert!(
+            ts.get() <= self.applied.load(Ordering::Acquire),
+            "read of table {} at {ts} above its coverage",
+            self.def.id
+        );
+    }
+}
+
+impl Authority for LsmAuthority {
+    fn coverage(&self) -> SnapshotInterval {
+        // `applied` first: the lower bound only rises.
+        let upper = Timestamp::new(self.applied.load(Ordering::Acquire));
+        SnapshotInterval {
+            lower: Timestamp::new(self.lower.load(Ordering::Acquire)),
+            upper,
+        }
+    }
+
+    fn allocate_sequence(&self) -> u64 {
+        self.next_sequence.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn supports_updates(&self) -> bool {
+        true
+    }
+
+    fn apply(&self, commit_ts: Timestamp, mutations: &[Applied<'_>]) {
+        if mutations.is_empty() {
+            self.applied.store(commit_ts.get(), Ordering::Release);
+            return;
+        }
+        let mut w = self.locks.lock(&self.writer, LockClass::Authority);
+        debug_assert!(
+            commit_ts.get() > self.applied.load(Ordering::Relaxed),
+            "commits apply in order"
+        );
+        let mut retained = None;
+        for a in mutations {
+            let m = a.mutation;
+            debug_assert_eq!(m.table, self.def.id, "mutation of another table");
+            let seq = m.row_id.sequence;
+            self.next_sequence.fetch_max(seq + 1, Ordering::Relaxed);
+            self.committed_next.fetch_max(seq + 1, Ordering::Relaxed);
+            let prev = a.prev.map_or(0, |p| u64::from(p.len));
+            match &m.op {
+                MutationOp::Put(row) => {
+                    w.rows.append(m.row_id, commit_ts, Some(row.values()));
+                    if a.prev.is_none() {
+                        let key: std::sync::Arc<[u8]> = encode_pk(self.def.key_of(row)).into();
+                        w.keys.append(key, commit_ts, Some(seq));
+                    }
+                    let new = nexdb_log::codec::row_len(row) as u64;
+                    self.live_bytes.fetch_add(new, Ordering::Relaxed);
+                }
+                MutationOp::Delete => {
+                    w.rows.append(m.row_id, commit_ts, None);
+                    debug_assert!(a.prev.is_some(), "a delete supersedes a live row");
+                    if let Some(p) = a.prev {
+                        w.keys.append(encode_pk(p.key).into(), commit_ts, None);
+                    }
+                }
+            }
+            if a.prev.is_some() {
+                self.live_bytes.fetch_sub(prev, Ordering::Relaxed);
+                retained
+                    .get_or_insert_with(|| self.locks.lock(&self.retained, LockClass::Authority))
+                    .push(commit_ts, prev);
+            }
+        }
+        drop(retained);
+        w.first_ts.get_or_insert(commit_ts);
+        let mem = Self::mem_root(&w);
+        if mem.bytes >= self.config.memtable_bytes() {
+            // One large transaction lands in one memtable; the freeze follows its apply.
+            self.freeze_locked(&mut w, commit_ts);
+        } else {
+            self.publish_mem(mem, None);
+        }
+        drop(w);
+        self.applied.store(commit_ts.get(), Ordering::Release);
+    }
+
+    fn get(&self, ts: Timestamp, id: RowId) -> Result<Option<Row>> {
+        assert_outside_commit_section();
+        self.check_covered(ts);
+        let root = self.load();
+        Ok(Self::row_in(&root, id.sequence, ts)?.map(|(_, r)| r))
+    }
+
+    fn get_by_key(&self, ts: Timestamp, key: &Value) -> Result<Option<(RowId, Row)>> {
+        assert_outside_commit_section();
+        self.check_covered(ts);
+        // One root for both trees (review 13b-6).
+        let root = self.load();
+        let Some(seq) = Self::owner_in(&root, &encode_pk(key), ts)? else {
+            return Ok(None);
+        };
+        match Self::row_in(&root, seq, ts)? {
+            Some((_, row)) => Ok(Some((row_id(seq), row))),
+            None => Err(self.missing_row(ts, key, seq)),
+        }
+    }
+
+    fn key_owner(&self, ts: Timestamp, key: &Value) -> Result<Option<RowId>> {
+        assert_outside_commit_section();
+        self.check_covered(ts);
+        let root = self.load();
+        Ok(Self::owner_in(&root, &encode_pk(key), ts)?.map(row_id))
+    }
+
+    fn scan_chunk(&self, ts: Timestamp, after: Option<RowId>, max: usize) -> Result<RowChunk> {
+        assert_outside_commit_section();
+        self.check_covered(ts);
+        let root = self.load();
+        let from = after.map(|id| row_key(id.sequence));
+        let bound = from
+            .as_ref()
+            .map_or(Bound::Unbounded, |k| Bound::Excluded(&k[..]));
+        let mut cursor = MergeCursor::new(&root.row_mems(), root.version.rows(), bound)?;
+        let mut rows = Vec::new();
+        let (mut visited, mut last) = (0, None);
+        while visited < max {
+            let Some(kv) = cursor.next_key(ts)? else {
+                break;
+            };
+            visited += 1;
+            let seq = nexdb_lsm::key::row_sequence(&kv.key).expect("row keys are 8 bytes");
+            last = Some(row_id(seq));
+            if let Some((t, Some(RunValue::Row(row)))) = kv.version {
+                rows.push((row_id(seq), t, row));
+            }
+        }
+        Ok(RowChunk {
+            rows,
+            resume_after: if visited == max { last } else { None },
+        })
+    }
+
+    fn scan_key_range(&self, ts: Timestamp, range: &KeyRange) -> Result<Vec<(RowId, Row)>> {
+        assert_outside_commit_section();
+        self.check_covered(ts);
+        let upper = bound_key(range.upper.as_ref());
+        let below_upper = |k: &[u8]| match &upper {
+            Bound::Included(u) => k <= &u[..],
+            Bound::Excluded(u) => k < &u[..],
+            Bound::Unbounded => true,
+        };
+        let mut from = bound_key(range.lower.as_ref());
+        let mut out = Vec::new();
+        loop {
+            // One root per chunk of `batch` keys (each chunk may load a newer root; the pin
+            // keeps `ts` readable).
+            let root = self.load();
+            let mut cursor =
+                MergeCursor::new(&root.key_mems(), root.version.keys(), as_ref_bound(&from))?;
+            let mut walked = 0;
+            let mut last = None;
+            while walked < self.batch {
+                let Some(kv) = cursor.next_key(ts)? else {
+                    return Ok(out);
+                };
+                if !below_upper(&kv.key) {
+                    return Ok(out);
+                }
+                walked += 1;
+                if let Some(RunValue::Owner(seq)) = kv.visible() {
+                    let seq = *seq;
+                    match Self::row_in(&root, seq, ts)? {
+                        Some((_, row)) => out.push((row_id(seq), row)),
+                        None => {
+                            let key = self.def.columns[self.def.primary_key.index()].data_type;
+                            let value =
+                                nexdb_lsm::key::decode_pk(&kv.key, key).unwrap_or(Value::Null);
+                            return Err(self.missing_row(ts, &value, seq));
+                        }
+                    }
+                }
+                last = Some(kv.key);
+            }
+            match last {
+                Some(k) => from = Bound::Excluded(k.into_vec()),
+                None => return Ok(out),
+            }
+        }
+    }
+
+    fn prune(&self, horizon: Timestamp, max: usize) -> PruneStep {
+        self.lower.fetch_max(horizon.get(), Ordering::AcqRel);
+        let more = {
+            let mut log = self.locks.lock(&self.retained, LockClass::Authority);
+            let more = log.pop(horizon, max);
+            log.work(max.max(1));
+            more
+        };
+        {
+            let mut log = self.locks.lock(&self.retained, LockClass::Authority);
+            let merges = log.coarsen(max);
+            log.work(merges);
+        }
+        PruneStep {
+            stats: GcStats {
+                horizon,
+                ..GcStats::default()
+            },
+            more,
+        }
+    }
+
+    fn retained_bytes(&self, version: Timestamp, conflict: Timestamp) -> u64 {
+        let log = self.locks.lock(&self.retained, LockClass::Authority);
+        log.cum_at(conflict).saturating_sub(log.cum_at(version))
+    }
+
+    fn live_bytes(&self) -> u64 {
+        self.live_bytes.load(Ordering::Relaxed)
+    }
+
+    fn retained_values(
+        &self,
+        horizon: Timestamp,
+        column: ColumnId,
+        rows: &[RowId],
+        max: usize,
+    ) -> Result<RetainedBatch> {
+        assert_outside_commit_section();
+        // `applied` before the root (review 13b-7): the root covers it.
+        let applied = Timestamp::new(self.applied.load(Ordering::Acquire));
+        let root = self.load();
+        let lower = Timestamp::new(self.lower.load(Ordering::Acquire));
+        let mut batch = RetainedBatch {
+            applied_through: applied,
+            pruned_at: lower,
+            ..RetainedBatch::default()
+        };
+        let column = column.index();
+        let mems = root.row_mems();
+        let mut work = 0;
+        for id in rows {
+            let all = versions(&mems, root.version.rows(), &row_key(id.sequence))?;
+            // The version visible at the horizon and every newer one.
+            let mut retained: Vec<_> = Vec::new();
+            for (t, v) in all {
+                let at_or_below = t <= horizon;
+                retained.push((t, v));
+                if at_or_below {
+                    break;
+                }
+            }
+            // A row deleted at or below the pruned point is reclaimed (as the reference's
+            // prune removes its chain).
+            if let [(t, None)] = retained.as_slice()
+                && *t <= lower
+            {
+                retained.clear();
+            }
+            let len = retained.len();
+            let Some(cost) = retained_cost(batch.examined, work, len, max) else {
+                break;
+            };
+            work += cost;
+            batch.examined += 1;
+            if len == 0 {
+                continue;
+            }
+            if len > WORK_BOUND {
+                batch.rows.push((*id, None));
+                continue;
+            }
+            let value = |v: &Option<RunValue>| match v {
+                Some(RunValue::Row(r)) => Some(r.values()[column].clone()),
+                _ => None,
+            };
+            let values: BTreeSet<Value> = retained.iter().filter_map(|(_, v)| value(v)).collect();
+            let r = RetainedValues {
+                values,
+                latest: value(&retained[0].1),
+                settled: len == 1 && retained[0].0 <= horizon,
+            };
+            batch.rows.push((*id, Some(r)));
+        }
+        Ok(batch)
+    }
+
+    fn component(&self) -> Option<TableComponent> {
+        std_lock(&self.durability)
+            .component
+            .clone()
+            .map(TableComponent::Lsm)
+    }
+
+    fn needs_write(&self) -> bool {
+        std_lock(&self.durability).component.is_none()
+    }
+
+    fn begin_checkpoint(&self, ts: Timestamp, next_sequence: u64) -> CheckpointTicket {
+        {
+            let mut w = self.locks.lock(&self.writer, LockClass::Authority);
+            debug_assert_eq!(
+                self.applied.load(Ordering::Relaxed),
+                ts.get(),
+                "the capture is at the last applied commit"
+            );
+            if !(w.rows.is_empty() && w.keys.is_empty()) {
+                self.freeze_locked(&mut w, ts);
+            }
+        }
+        let token = self.next_token.fetch_add(1, Ordering::Relaxed);
+        let live = self.live_bytes.load(Ordering::Relaxed);
+        let needs_write = {
+            let mut d = std_lock(&self.durability);
+            d.capture = Some((token, live));
+            d.component.is_none()
+        };
+        // Uninstalled runs are read from the published root (review of 13b item 1, finding 1).
+        let root = self.load();
+        let dirty = needs_write || !root.frozen.is_empty() || root.uninstalled > 0;
+        CheckpointTicket {
+            ts,
+            next_sequence,
+            dirty,
+            token,
+        }
+    }
+
+    fn write_checkpoint(
+        &self,
+        ticket: &CheckpointTicket,
+        _pin_ts: Timestamp,
+        files: &mut ComponentFiles<'_>,
+    ) -> Result<ComponentEdit> {
+        // The test-only checkpoint hook (deterministic interleaving), before the flush mutex.
+        files.before_read();
+        let manifest = files.manifest();
+        let c = ticket.ts;
+        let _rank = crate::locks::ranked(rank::MAINTENANCE);
+        let mut state = std_lock(&self.flush);
+        // Frozen memtables at or below `C`, oldest first, each with its own install.
+        loop {
+            let oldest = self.load().frozen.last().map(|f| f.freeze_ts);
+            match oldest {
+                Some(f) if f <= c => {
+                    self.flush_locked(&mut state, manifest)?;
+                }
+                _ => break,
+            }
+        }
+        let (_m, _mrank) = lock_manifest(manifest);
+        let d = std_lock(&self.durability);
+        let live = match d.capture {
+            Some((token, live)) if token == ticket.token => live,
+            _ => {
+                debug_assert!(false, "engine bug: a ticket without its capture");
+                self.live_bytes.load(Ordering::Relaxed)
+            }
+        };
+        let named: Vec<&Uninstalled> = d
+            .uninstalled
+            .iter()
+            .take_while(|u| u.freeze_ts <= c)
+            .collect();
+        let oldest_first = |tree: Tree| -> Vec<RunRef> {
+            named
+                .iter()
+                .filter_map(|u| match tree {
+                    Tree::Rows => u.rows.clone(),
+                    Tree::Keys => u.keys.clone(),
+                })
+                .collect()
+        };
+        Ok(match &d.component {
+            Some(_) if named.is_empty() => ComponentEdit::RaiseReplayFrom {
+                ts: c,
+                next_sequence: ticket.next_sequence,
+            },
+            Some(_) => ComponentEdit::AddL0Runs {
+                rows: oldest_first(Tree::Rows),
+                keys: oldest_first(Tree::Keys),
+                ts: c,
+                next_sequence: ticket.next_sequence,
+                live_bytes: live,
+            },
+            None => {
+                // The creating entry (13a open item's resolution): level 0 newest first.
+                let newest_first = |tree| {
+                    let mut runs = oldest_first(tree);
+                    runs.reverse();
+                    LsmTree { levels: vec![runs] }
+                };
+                ComponentEdit::Replace(TableComponent::Lsm(LsmEntry {
+                    table: self.def.id,
+                    replay_from: c,
+                    next_sequence: ticket.next_sequence,
+                    live_bytes: live,
+                    rows: newest_first(Tree::Rows),
+                    keys: newest_first(Tree::Keys),
+                }))
+            }
+        })
+    }
+
+    fn installed(&self, entry: &TableComponent) {
+        match entry {
+            TableComponent::Lsm(e) => self.installed_locked(e, &[], None),
+            TableComponent::FullState(_) => {
+                unreachable!(
+                    "engine bug: a full-state entry for LSM table {}",
+                    self.def.id
+                )
+            }
+        }
+    }
+
+    fn end_replay(&self, visible_ts: Timestamp) {
+        debug_assert!(
+            self.applied.load(Ordering::Relaxed) <= visible_ts.get(),
+            "replay ends at the last record"
+        );
+        self.applied.store(visible_ts.get(), Ordering::Release);
+        self.lower.fetch_max(visible_ts.get(), Ordering::AcqRel);
+    }
+
+    fn version_count(&self) -> usize {
+        let root = self.load();
+        let mem: usize = std::iter::once(&root.mem)
+            .chain(root.frozen.iter().map(|f| &f.mem))
+            .map(|m| m.rows.version_count())
+            .sum();
+        mem + usize::try_from(root.version.rows().entries()).unwrap_or(usize::MAX)
+    }
+
+    fn key_count(&self) -> usize {
+        let root = self.load();
+        let mem: usize = std::iter::once(&root.mem)
+            .chain(root.frozen.iter().map(|f| &f.mem))
+            .map(|m| m.keys.len())
+            .sum();
+        mem + usize::try_from(root.version.keys().entries()).unwrap_or(usize::MAX)
+    }
+}
+
+#[cfg(test)]
+impl LsmAuthority {
+    /// Whether the active memtable is empty (tests).
+    pub(crate) fn active_is_empty(&self) -> bool {
+        self.load().mem.is_empty()
+    }
+
+    /// Retained-log entries (tests).
+    pub(crate) fn retained_len(&self) -> usize {
+        crate::sync::lock(&self.retained).len()
+    }
+}
+
+#[cfg(all(test, not(loom)))]
+mod tests;

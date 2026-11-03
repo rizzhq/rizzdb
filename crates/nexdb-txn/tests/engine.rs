@@ -649,6 +649,11 @@ fn lock_stats_cover_every_class() {
             continue;
         }
         for (class, s) in &stats {
+            if *class == LockClass::Lsm {
+                // No LSM table here (`RowStorage::Reference`): covered by
+                // `tests/lsm.rs::lsm_holds_are_recorded`.
+                continue;
+            }
             assert!(s.count > 0, "{class:?} recorded no hold");
             assert_eq!(s.histogram.iter().sum::<u64>(), s.count, "{class:?}");
             assert!(s.hold_max >= s.hold_quantile(0.5), "{class:?}");

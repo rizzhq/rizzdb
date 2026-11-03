@@ -45,6 +45,21 @@ pub struct TableDef {
     pub columns: Vec<ColumnDef>,
     /// The single-column primary key: NOT NULL, of type `Int64`, `Text` or `Bool`.
     pub primary_key: ColumnId,
+    /// How the table's authority stores its rows (Phase 13b, "Storage kind in the catalog"):
+    /// chosen at creation and recorded in its `CreateTable` record, never changed.
+    pub storage: TableStorage,
+}
+
+/// The storage kind of a table's authority (Phase 13b; ADR 0013, 0014). Recorded in the
+/// table's `CreateTable` record (`kind_version` 2 for [`TableStorage::Lsm`]; a version 1 record
+/// means [`TableStorage::Reference`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TableStorage {
+    /// The reference authority (full-state files): every P0 and 13a table.
+    #[default]
+    Reference,
+    /// The LSM row store (runs named in the manifest).
+    Lsm,
 }
 
 impl TableDef {
@@ -255,6 +270,7 @@ mod tests {
                 col("value", DataType::Float64, true),
             ],
             primary_key: ColumnId::ZERO,
+            storage: Default::default(),
         }
     }
 

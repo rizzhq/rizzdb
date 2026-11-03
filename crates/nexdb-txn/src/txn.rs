@@ -1066,6 +1066,7 @@ mod loom_tests {
             name: "t".to_owned(),
             columns: vec![col("k"), col("v")],
             primary_key: ColumnId::ZERO,
+            storage: Default::default(),
         };
         let a = RefAuthority::new(def, Timestamp::new(1), 2, std::sync::Arc::default());
         a.apply_rows(Timestamp::new(2), &[&put(0, 0), &put(1, 0)]);

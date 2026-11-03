@@ -30,11 +30,14 @@ use nexdb_log::recovery::{
     self, OwnedPrev, RecoveryPlan, ReplayTarget, RowLookup, extend_lease_before_replay,
     validate_commit_rows,
 };
-use nexdb_log::{CommitRecord, Durable, Phase, Vfs};
+use nexdb_log::{Checkpointer, CommitRecord, Durable, Phase, Vfs};
 
-use crate::authority::{Applied, Authority, Prev};
+use crate::authority::{Applied, Authority, Prev, lock_manifest};
 use crate::locks::LockStats;
-use crate::{CapturedTable, CheckpointCapture, EngineConfig, EngineInner, write_and_install};
+use crate::lsm::{LsmAuthority, LsmEnv};
+use crate::{
+    CapturedTable, CheckpointCapture, EngineConfig, EngineInner, TableAuthority, write_and_install,
+};
 
 /// One recovered table: its definition, its component's replay point (the creation timestamp
 /// for a table created in the replayed tail) and its authority.
@@ -42,6 +45,8 @@ struct RecoveredTable {
     def: TableDef,
     replay_from: Timestamp,
     authority: Arc<dyn Authority>,
+    /// The typed handle of an LSM table (replay spills).
+    lsm: Option<Arc<LsmAuthority>>,
 }
 
 /// The engine's [`ReplayTarget`]: the authorities of every table, opened from their components.
@@ -50,6 +55,11 @@ pub(crate) struct EngineReplay<'a> {
     /// The chosen manifest's name (errors name it).
     manifest: String,
     locks: &'a Arc<LockStats>,
+    env: &'a Arc<LsmEnv>,
+    /// The recovery's checkpointer: spill ids come from the pre-replay lease.
+    checkpointer: &'a std::sync::Mutex<Checkpointer>,
+    /// The upgrade path has no durable lease (its ids are leased by the re-persist).
+    upgrading: bool,
     tables: BTreeMap<TableId, RecoveredTable>,
 }
 
@@ -65,6 +75,8 @@ impl<'a> EngineReplay<'a> {
         plan: &mut RecoveryPlan,
         config: &'a EngineConfig,
         locks: &'a Arc<LockStats>,
+        env: &'a Arc<LsmEnv>,
+        checkpointer: &'a std::sync::Mutex<Checkpointer>,
         vfs: &dyn Vfs,
     ) -> Result<Self> {
         let catalog = plan.history.meta_at(plan.manifest.checkpoint_ts);
@@ -81,9 +93,10 @@ impl<'a> EngineReplay<'a> {
                 .as_mut()
                 .and_then(|s| s.tables.remove(&id))
                 .map(|t| t.rows);
-            let authority = EngineInner::open_authority(
+            let TableAuthority { authority, lsm } = EngineInner::open_authority(
                 config,
                 locks,
+                env,
                 &meta.def,
                 meta.created_at,
                 component,
@@ -95,6 +108,7 @@ impl<'a> EngineReplay<'a> {
                 def: meta.def.clone(),
                 replay_from: component.replay_from(),
                 authority,
+                lsm,
             };
             tables.insert(id, table);
         }
@@ -102,6 +116,9 @@ impl<'a> EngineReplay<'a> {
             config,
             manifest,
             locks,
+            env,
+            checkpointer,
+            upgrading: plan.upgrading(),
             tables,
         })
     }
@@ -185,11 +202,13 @@ impl ReplayTarget for EngineReplay<'_> {
                 ),
             ));
         }
-        let authority = EngineInner::new_authority(self.config, self.locks, def, ts, 0, None);
+        let TableAuthority { authority, lsm } =
+            EngineInner::new_authority(self.config, self.locks, self.env, def, ts, 0, None)?;
         let table = RecoveredTable {
             def: def.clone(),
             replay_from: ts,
             authority,
+            lsm,
         };
         self.tables.insert(def.id, table);
         Ok(())
@@ -219,7 +238,18 @@ impl ReplayTarget for EngineReplay<'_> {
             });
         }
         for (table, applied) in by_table {
-            self.table(table).authority.apply(ts, &applied);
+            let t = self.table(table);
+            t.authority.apply(ts, &applied);
+            // Phase 13b, "Replay": a memtable apply froze at `memtable_bytes` is spilled to runs
+            // installed in memory only (named by the re-persist; no manifest mid-replay), while
+            // the pre-replay lease has ids for it (two runs).
+            if let Some(lsm) = &t.lsm {
+                let allowed = self.upgrading || {
+                    let (c, _rank) = lock_manifest(self.checkpointer);
+                    c.next_id().get().saturating_add(2) <= c.current().next_file_id.get()
+                };
+                lsm.spill(self.checkpointer, allowed)?;
+            }
         }
         Ok(())
     }
@@ -236,10 +266,21 @@ pub(crate) fn open(vfs: Arc<dyn Vfs>, config: EngineConfig) -> Result<EngineInne
     mark(Phase::RecoveryRead);
     let locks = Arc::new(LockStats::new(config.lock_stats));
     let mut plan = recovery::plan(&vfs)?;
-    let mut checkpointer = plan.checkpointer(vfs.clone(), None);
-    let mut target = EngineReplay::open(&mut plan, &config, &locks, vfs.as_ref())?;
-    // 13a has no spilling component (`spill_unit` is 13b's smallest memtable size).
-    let leased = extend_lease_before_replay(&plan, &mut checkpointer, None)?;
+    let checkpointer = plan.checkpointer(vfs.clone(), None);
+    let env = LsmEnv::new(vfs.clone(), checkpointer.retire_queue(), &config.lsm);
+    let manifest = std::sync::Mutex::new(checkpointer);
+    let mut target = EngineReplay::open(&mut plan, &config, &locks, &env, &manifest, vfs.as_ref())?;
+    // Phase 13b: with LSM tables replay spills; the lease counts a quarter memtable of WAL
+    // bytes per spill unit (4 ids each: two runs, with slack for memtables whose heap exceeds
+    // their WAL bytes; decided by agent judgment (delegated 2026-11-02)). A spill the lease
+    // cannot cover is skipped (the memtable stays frozen; `LsmStatus::spills_skipped`).
+    let spilling = config.row_storage == crate::RowStorage::Lsm
+        || target.tables.values().any(|t| t.lsm.is_some());
+    let spill_unit = spilling.then(|| (config.lsm.memtable_bytes() as u64 / 4).max(1));
+    let leased = {
+        let (mut c, _rank) = lock_manifest(&manifest);
+        extend_lease_before_replay(&plan, &mut c, spill_unit)?
+    };
     let replayed = recovery::replay(
         vfs.as_ref(),
         &mut plan,
@@ -255,22 +296,29 @@ pub(crate) fn open(vfs: Arc<dyn Vfs>, config: EngineConfig) -> Result<EngineInne
         || replayed.torn_tail
         || plan.upgrading()
         || replayed.truncated.is_some();
-    let tables: BTreeMap<TableId, Arc<dyn Authority>> = target
+    let tables: BTreeMap<TableId, TableAuthority> = target
         .tables
         .into_iter()
-        .map(|(id, t)| (id, t.authority))
+        .map(|(id, t)| {
+            let table = TableAuthority {
+                authority: t.authority,
+                lsm: t.lsm,
+            };
+            (id, table)
+        })
         .collect();
-    let manifest = std::sync::Mutex::new(checkpointer);
     if needed {
         let header = replayed.meta.clone();
         let captured = tables
             .iter()
-            .map(|(&id, authority)| {
+            .map(|(&id, t)| {
                 let next_sequence = header.tables.get(&id).map_or(0, |t| t.next_sequence);
                 CapturedTable {
                     id,
-                    authority: authority.clone(),
-                    ticket: authority.begin_checkpoint(header.visible_ts, next_sequence),
+                    authority: t.authority.clone(),
+                    ticket: t
+                        .authority
+                        .begin_checkpoint(header.visible_ts, next_sequence),
                 }
             })
             .collect();
@@ -301,5 +349,6 @@ pub(crate) fn open(vfs: Arc<dyn Vfs>, config: EngineConfig) -> Result<EngineInne
         locks,
         config,
         vfs,
+        env,
     ))
 }

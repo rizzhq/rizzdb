@@ -7,7 +7,8 @@ use std::sync::Arc;
 
 use nexdb_core::{
     CatalogVersion, ColumnDef, ColumnId, DataType, F64, IndexDef, IndexId, Json, PartitionId,
-    ProjectionDef, ProjectionId, Row, RowId, TableDef, TableId, Timestamp, TxnId, Value,
+    ProjectionDef, ProjectionId, Row, RowId, TableDef, TableId, TableStorage, Timestamp, TxnId,
+    Value,
 };
 
 use crate::record::{CatalogChange, CatalogRecord, CommitRecord, MutationOp, Record, RowMutation};
@@ -19,6 +20,12 @@ pub const FORMAT_VERSION: u8 = 2;
 pub const FORMAT_1: u8 = 1;
 /// Version of the record kinds' field layout, after the kind byte in format 2.
 pub const KIND_VERSION: u8 = 1;
+/// Version 2 of the catalog record kind (Phase 13b, "Storage kind in the catalog"): a
+/// `CreateTable` is followed by its storage kind (`1` reference, `2` LSM). Written only for a
+/// table stored as an LSM tree, so a database without LSM tables stays byte-identical to 13a's
+/// (decided by agent judgment (delegated 2026-11-02)); the other catalog changes keep version 1
+/// and decode under either version.
+pub const CATALOG_KIND_VERSION_2: u8 = 2;
 /// Record kind tag of a commit record.
 pub const KIND_COMMIT: u8 = 1;
 /// Record kind tag of a catalog record.
@@ -276,7 +283,16 @@ fn data_type_tag(t: DataType) -> u8 {
     }
 }
 
-/// Encodes a table definition.
+/// The catalog record's tag of a storage kind.
+fn storage_tag(storage: TableStorage) -> u8 {
+    match storage {
+        TableStorage::Reference => 1,
+        TableStorage::Lsm => 2,
+    }
+}
+
+/// Encodes a table definition (without its storage kind, which only a version 2 catalog
+/// record carries).
 pub fn put_table_def(w: &mut Writer, def: &TableDef) {
     w.u32(def.id.get());
     w.str(&def.name);
@@ -316,6 +332,7 @@ pub fn get_table_def(r: &mut Reader<'_>) -> DecodeResult<TableDef> {
         name,
         columns,
         primary_key: ColumnId::new(r.u16()?),
+        storage: Default::default(),
     })
 }
 
@@ -375,15 +392,15 @@ pub fn encode_record(record: &Record) -> Vec<u8> {
 pub(crate) fn encode_record_as(record: &Record, format: u8) -> Vec<u8> {
     let mut w = Writer::new();
     w.u8(format);
-    let kind_version = |w: &mut Writer| {
+    let kind_version = |w: &mut Writer, version: u8| {
         if format != FORMAT_1 {
-            w.u8(KIND_VERSION);
+            w.u8(version);
         }
     };
     match record {
         Record::Commit(c) => {
             w.u8(KIND_COMMIT);
-            kind_version(&mut w);
+            kind_version(&mut w, KIND_VERSION);
             w.u64(c.commit_ts.get());
             w.u64(c.txn_id.get());
             w.u64(c.catalog_version.get());
@@ -402,13 +419,25 @@ pub(crate) fn encode_record_as(record: &Record, format: u8) -> Vec<u8> {
         }
         Record::Catalog(c) => {
             w.u8(KIND_CATALOG);
-            kind_version(&mut w);
+            let lsm = format != FORMAT_1
+                && matches!(&c.change, CatalogChange::CreateTable(d) if d.storage == TableStorage::Lsm);
+            kind_version(
+                &mut w,
+                if lsm {
+                    CATALOG_KIND_VERSION_2
+                } else {
+                    KIND_VERSION
+                },
+            );
             w.u64(c.commit_ts.get());
             w.u64(c.catalog_version.get());
             match &c.change {
                 CatalogChange::CreateTable(def) => {
                     w.u8(0);
                     put_table_def(&mut w, def);
+                    if lsm {
+                        w.u8(storage_tag(def.storage));
+                    }
                 }
                 CatalogChange::CreateProjection(def) => {
                     w.u8(1);
@@ -438,9 +467,12 @@ pub fn decode_record(data: &[u8], expected_format: u8) -> DecodeResult<Record> {
         ));
     }
     let kind = r.u8()?;
+    let mut kind_version = KIND_VERSION;
     if version != FORMAT_1 {
-        let kind_version = r.u8()?;
-        if kind_version != KIND_VERSION {
+        kind_version = r.u8()?;
+        let known = kind_version == KIND_VERSION
+            || (kind == KIND_CATALOG && kind_version == CATALOG_KIND_VERSION_2);
+        if !known {
             return Err(format!(
                 "unknown version {kind_version} of record kind {kind}"
             ));
@@ -474,7 +506,17 @@ pub fn decode_record(data: &[u8], expected_format: u8) -> DecodeResult<Record> {
             let commit_ts = Timestamp::new(r.u64()?);
             let catalog_version = CatalogVersion::new(r.u64()?);
             let change = match r.u8()? {
-                0 => CatalogChange::CreateTable(get_table_def(&mut r)?),
+                0 => {
+                    let mut def = get_table_def(&mut r)?;
+                    if kind_version == CATALOG_KIND_VERSION_2 {
+                        def.storage = match r.u8()? {
+                            1 => TableStorage::Reference,
+                            2 => TableStorage::Lsm,
+                            t => return Err(format!("invalid storage kind {t}")),
+                        };
+                    }
+                    CatalogChange::CreateTable(def)
+                }
                 1 => CatalogChange::CreateProjection(get_projection_def(&mut r)?),
                 2 => CatalogChange::CreateIndex(get_index_def(&mut r)?),
                 t => return Err(format!("invalid catalog change tag {t}")),
@@ -544,6 +586,7 @@ pub(crate) mod strategies {
                 name,
                 columns,
                 primary_key: ColumnId::new(pk),
+                storage: Default::default(),
             })
     }
 
@@ -739,6 +782,7 @@ mod tests {
                 name: "t".to_owned(),
                 columns: vec![],
                 primary_key: ColumnId::ZERO,
+                storage: Default::default(),
             }),
         });
         let mut bytes = encode_record(&rec);
@@ -803,6 +847,7 @@ mod tests {
                     nullable: true,
                 }],
                 primary_key: ColumnId::ZERO,
+                storage: Default::default(),
             }),
         });
         let mut expected = vec![2, 2, 1];
@@ -843,6 +888,71 @@ mod tests {
                 .unwrap_err()
                 .contains("unknown format version 3")
         );
+    }
+
+    /// Phase 13b, "Storage kind in the catalog": an LSM table's `CreateTable` is written with
+    /// catalog `kind_version` 2 and its storage byte and round-trips; a reference table's stays
+    /// version 1 and byte-identical; a version 1 record decodes as the reference authority; a
+    /// version 2 record with a reference byte is accepted, an unknown byte rejected, and
+    /// version 2 of a commit record stays unknown.
+    #[test]
+    fn create_table_records_the_storage_kind() {
+        let def = |storage| TableDef {
+            id: TableId::new(4),
+            name: "t".to_owned(),
+            columns: vec![ColumnDef {
+                name: "k".to_owned(),
+                data_type: DataType::Int64,
+                nullable: false,
+            }],
+            primary_key: ColumnId::ZERO,
+            storage,
+        };
+        let rec = |storage| {
+            Record::Catalog(CatalogRecord {
+                commit_ts: Timestamp::new(1),
+                catalog_version: CatalogVersion::new(1),
+                change: CatalogChange::CreateTable(def(storage)),
+            })
+        };
+        let reference = encode_record(&rec(TableStorage::Reference));
+        assert_eq!(reference[2], KIND_VERSION);
+        let lsm = encode_record(&rec(TableStorage::Lsm));
+        assert_eq!(lsm[2], CATALOG_KIND_VERSION_2);
+        assert_eq!(lsm.len(), reference.len() + 1);
+        assert_eq!(*lsm.last().unwrap(), 2);
+        assert_eq!(&lsm[3..lsm.len() - 1], &reference[3..]);
+        assert_eq!(
+            decode_record(&lsm, FORMAT_VERSION),
+            Ok(rec(TableStorage::Lsm))
+        );
+        assert_eq!(
+            decode_record(&reference, FORMAT_VERSION),
+            Ok(rec(TableStorage::Reference))
+        );
+        let mut explicit = lsm.clone();
+        *explicit.last_mut().unwrap() = 1;
+        assert_eq!(
+            decode_record(&explicit, FORMAT_VERSION),
+            Ok(rec(TableStorage::Reference))
+        );
+        *explicit.last_mut().unwrap() = 3;
+        assert!(
+            decode_record(&explicit, FORMAT_VERSION)
+                .unwrap_err()
+                .contains("invalid storage kind 3")
+        );
+        let mut truncated = lsm.clone();
+        truncated.pop();
+        assert!(decode_record(&truncated, FORMAT_VERSION).is_err());
+        let mut commit = encode_record(&Record::Commit(CommitRecord {
+            commit_ts: Timestamp::new(7),
+            txn_id: TxnId::new(8),
+            catalog_version: CatalogVersion::new(1),
+            mutations: vec![],
+        }));
+        commit[2] = CATALOG_KIND_VERSION_2;
+        assert!(decode_record(&commit, FORMAT_VERSION).is_err());
     }
 
     #[test]

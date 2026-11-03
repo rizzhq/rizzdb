@@ -17,5 +17,7 @@ pub use ids::{
     SnapshotInterval, TableId, Timestamp, TxnId,
 };
 pub use range::KeyRange;
-pub use schema::{ColumnDef, DataType, IndexDef, ProjectionDef, Row, TableDef, TableDefInput};
+pub use schema::{
+    ColumnDef, DataType, IndexDef, ProjectionDef, Row, TableDef, TableDefInput, TableStorage,
+};
 pub use value::{F64, Json, Value};

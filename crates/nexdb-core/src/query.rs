@@ -910,6 +910,7 @@ mod tests {
                 c("payload", DataType::Json, true),
             ],
             primary_key: ColumnId::ZERO,
+            storage: Default::default(),
         }
     }
 

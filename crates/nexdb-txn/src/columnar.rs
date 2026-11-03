@@ -445,6 +445,7 @@ mod tests {
                 col("f", DataType::Float64, true),
             ],
             primary_key: ColumnId::ZERO,
+            storage: Default::default(),
         }
     }
 

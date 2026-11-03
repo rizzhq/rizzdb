@@ -382,6 +382,7 @@ dependencies = [
  "nexdb-column",
  "nexdb-core",
  "nexdb-log",
+ "nexdb-lsm",
  "nexdb-model",
  "proptest",
  "rand 0.9.5",

@@ -347,6 +347,7 @@ mod tests {
                 })
                 .collect(),
             primary_key: ColumnId::ZERO,
+            storage: Default::default(),
         }
     }
 
@@ -425,6 +426,7 @@ mod loom_tests {
                     nullable: false,
                 }],
                 primary_key: ColumnId::ZERO,
+                storage: Default::default(),
             };
             let authority = Arc::new(RefAuthority::new(
                 def.clone(),
@@ -566,6 +568,7 @@ mod loom_tests {
                         nullable: false,
                     }],
                     primary_key: ColumnId::ZERO,
+                    storage: Default::default(),
                 };
                 let authority = Arc::new(RefAuthority::new(
                     def.clone(),
