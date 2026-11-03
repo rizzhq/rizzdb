@@ -976,6 +976,41 @@ Clarifications made during implementation (added by implementation commits).
    `SmallFileWriter` is poisoned by a failed append; `open_small_file` takes the listing sorted
    (`binary_search`); `files()` yields `(FileKind, FileRef)`.
 
+**Item 2** (decided by agent judgment (delegated 2026-11-02)):
+
+1. **`CatalogHistory::from_meta` returns `Result<Self, String>`**: it pushes the synthesized
+   records through `push`, so a format 1 meta whose catalog is not a valid DDL sequence (two
+   objects at one timestamp, an object after `visible_ts`, `catalog_version` not the DDL count)
+   is an error instead of a silently wrong history. `push` validates with `validate_meta` against
+   the catalog after the last record seen at `commit_ts − 1`, so commit records may fill the gaps.
+   The history keeps the current catalog next to the records (derived, O(1) `table_at`); the
+   catalog at `ts` is that catalog restricted to objects created at or before `ts` (P1 DDL only
+   creates). `meta_at(ts)` sets `visible_ts = ts`. Added helpers: `records_through(ts)`,
+   `record_at(ts)` (replay's "catalog record equals the history's"), `last_ts()`.
+2. **System file API** (`nexdb_log::components`): `encode_system_body`/`decode_system_body`
+   (pure), `write_system_file(vfs, id, replay_from, next_txn_id, &history) -> FileRef` (writes the
+   records with `commit_ts ≤ replay_from`, a prefix of the history) and
+   `read_system_file(vfs, names, &FileRef, checkpoint_ts) -> SystemFile { replay_from,
+   next_txn_id, history }`. Decode also rejects a commit record in the body and an impossible
+   footer `count` before looping.
+3. **`TableFileWriter`**: `new(vfs, id, TableFileHeader { table, created_at, written_at,
+   next_sequence })` (rejects `created_at > written_at` before creating the file),
+   `push_chunk(&RowChunk) -> Option<RowId>` (the next chunk's start, `None` after the last
+   chunk), `push_all(|resume_after| next_chunk)`, `resume_after()`, `is_done()`, `rows()`,
+   `max_buffered()`, `finish() -> FileRef` (fails unless the last chunk was pushed). The chunk
+   contract adds to Phase 10's rules: rows after the chunk's start (the previous resume point),
+   partition 0, `sequence < next_sequence` (all three are decode rules, so a file the reader
+   would reject is never finished). Every error poisons the writer. `CheckpointStats` is item 3's:
+   the writer exposes `max_buffered()` (encoded bytes, at most `WRITE_BUFFER` (1 MiB) plus one
+   row, exit criterion 9) for the checkpointer to record.
+4. **`TableFileReader::open(vfs, names, &FullStateEntry, &TableDef, created_at)`** checks the
+   body's fixed fields against the entry and the catalog (table id, `created_at`, `created_at ≤
+   written_at ≤ replay_from`, `next_sequence ≤` the entry's, a count that fits the body) and
+   `next_row()` checks every row (order, partition, sequence, lifetime, `TableDef::check_row`);
+   the count, exact body length and body CRC are checked before `next_row` returns `None`.
+   Primary-key uniqueness is left to the loading authority (it needs every key). A row cut by a
+   slice boundary is completed from the next slice; a partial row above `MAX_RECORD` is corrupt.
+
 ## Review log
 
 | Item | Source | Finding (file:line) | Resolution |
