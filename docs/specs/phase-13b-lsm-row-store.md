@@ -1051,8 +1051,8 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer
 | --- | --- | --- | --- | --- | --- |
 | 1 | Fallible authority reads (`Result` on every read method and caller: `txn.rs`, `authority.rs`, `reference.rs`, `columnar.rs`, `handover.rs`, `index.rs`, `projection.rs`, `lib.rs`, query crate adapters), `Error::StorageCorrupted`, `Error::WriteStalled` in `nexdb-core`; `Txn::prepare`'s error paths | Existing tests pass; a test authority that fails a read surfaces the error through `Txn`, a build and an index prune without poisoning | 13a/6 | Reviewed | 8f3f042, b3834e2 |
 | 2 | `nexdb-lsm` crate: `key.rs`, `hash.rs` (XXH64), `bloom.rs`, `run.rs` (writer, reader, `RunHandle` with pinned meta), `Vfs::open_read` on both `Vfs` implementations with the contract test (`nexdb-log` `vfs.rs`, `sim.rs`, `tests/vfs_contract.rs`) | Key, hash, Bloom and run-format rows of the test plan | 13a/1 | Reviewed | db81f75, 6e9220c |
-| 2a | Commit-section anatomy (longest hold per window, per pipeline phase) in the commit guard and the latency run; latency runs record the segment size; the `SimVfs` reallocation hypothesis tested with a 1 MiB-segment control run on the reference authority | The Phase 11 `Commit` maxima attributed with evidence (or the hypothesis rejected with it), recorded in the results draft | 13a/6 | Pending | |
-| 2b | If item 2a confirms the hypothesis: `SimVfs` file contents in 64 KiB pages (`sim.rs`), anatomy re-run | No whole-file copies in `SimVfs` (unit test on allocation counts); the maxima re-measured | 2, 2a | Pending | |
+| 2a | Commit-section anatomy (longest hold per window, per pipeline phase) in the commit guard and the latency run; latency runs record the segment size; the `SimVfs` reallocation hypothesis tested with a 1 MiB-segment control run on the reference authority | The Phase 11 `Commit` maxima attributed with evidence (or the hypothesis rejected with it), recorded in the results draft | 13a/6 | Implemented | 2798e1d, docs in the item 2b docs commit |
+| 2b | If item 2a confirms the hypothesis: `SimVfs` file contents in 64 KiB pages (`sim.rs`), anatomy re-run | No whole-file copies in `SimVfs` (unit test on allocation counts); the maxima re-measured | 2, 2a | Implemented | 07587dd |
 | 3 | `nexdb-lsm` `cache.rs` (block cache) and `keylog.rs`; `nexdb-column` delta-log additions (`newest_at`, `values`, `versions_of`, `cursor`, `heap_bytes`; `SetOnce`/`Arena` public) | Cache, delta-log and key-log rows | 13a/1 | Reviewed | e87ac31..04a4f25, 6e9220c |
 | 4 | `nexdb-lsm` `version.rs`, `iter.rs`, `flush.rs`, `compact.rs`: levels, source order checks, point and merge iterators, flush writer with the memtable drop rule, compaction picking (base-level tombstone counting, push-down), trivial move, GC compaction, stepped merge bounded by entries read and written, output splitting | Tree-level and GC-termination proptests | 2, 3 | Reviewed | 269b1d1, be12169 |
 | 5 | `LsmAuthority` (`nexdb-txn/src/lsm.rs`): root, writer, `install` mutex (O(1) swaps, retired roots dropped outside), freeze (soft `max_frozen`), apply, reads (`get_by_key` on one root with the excluded-reader rule, `retained_values` capture order), retained log with coarsening, live bytes, durability methods (`AddL0Runs` on existing entries only, the creating `Replace(LsmEntry)` for entry-less tables with `ComponentEdit::apply` changed accordingly, `installed` building the `Version` with the uninstalled runs, entry-less tables with in-memory installs), open from an entry, replay with spills (no budget or age freezes), mixed databases, per-tree compaction state; `RowStorage`, `LsmConfig`, `LockClass::Lsm`; `new_authority`; `CreateTable` storage kind with `kind_version` 2 (`nexdb-log` `codec.rs`, `record.rs`) | Authority-equivalence proptest (driving freeze, flush and compaction through the authority's test hooks); `get_by_key`, frozen-count and retained-cap tests; `ComponentEdit::apply` unit tests (`AddL0Runs` on a missing entry and `Replace(Lsm)` over an entry rejected; the creating `Replace` accepted; `AddL0Runs` skips runs the entry already names and keeps `live_bytes`/`next_sequence` at `ts <` the entry's `replay_from`); an entry-less table checkpointed, then reopened: `plan`'s entry checks pass; the dirty rule (`needs_write`, frozen, uninstalled; an empty entry-less table is dirty) and the **lost-run scenario** through the test hooks (entry-less T, capture C, in-memory flush R2 with `f2 > C`, `Replace` at C, checkpoint C2 with T otherwise clean returns `AddL0Runs { [R2], ts: C2 }`, reopen after WAL truncation reads R2's rows) | 1, 4 | Reviewed | 8c7c055, 3debe40 |
@@ -1535,6 +1535,40 @@ Clarifications made during implementation (added by implementation commits).
    649/649 each. The review's fixes changed engine behavior only in the help path (backoff,
    try-locked helper checkpoint), the dead checkpoint task and the retained log's coarsening;
    none of the review's findings was a correctness bug in recovery or reads.
+
+**Items 2a and 2b** (decided by agent judgment (delegated 2026-11-02); results in
+[Phase 13 results](../experiments/phase-13-results.md)):
+
+1. **Anatomy** (`nexdb-txn` `anatomy.rs`, the commit guard): recorded only with lock statistics
+   on (a `Recorder` in the guard; one branch per mark otherwise). Phases: `validate`,
+   `wal_append`, `wal_sync`, `record` (recent-change table, split from the spec's "publication"),
+   `authority`, `sync_apply`, `subscription`, `publication`; each hold also carries its kind
+   (`Commit`, `Ddl`, `Maintenance`, `Checkpoint` capture, `Other`), because the longest hold of
+   a window need not be a transaction's. The WAL keeps its last sync duration and rollover
+   (`WalWriter::last_write`, `Durable::wal_last_write`), so the split needs no extra clock
+   read. `Engine::take_anatomy_window` (doc-hidden measurement API) returns and resets the
+   window: its longest hold, each phase's and each kind's maximum. Overhead: none measurable
+   with lock statistics off or on (saturated pairs, results).
+2. **`SimVfs::measure_holds`/`take_longest_hold`** (measurement only): times every hold of the
+   simulated file system's mutex and names the longest (operation, file, length). Without it
+   the anatomy could say "the WAL append" but not why.
+3. **Latency run options:** `--storage lsm|reference` (default reference, the Phase 10/11
+   harness) and `--segment-size`; every run prints `storage`, `segment_size` and the anatomy
+   (the ten longest windows, one line each, plus per-phase and per-kind maxima).
+4. **Verdict** (results, item 2a): the maxima are transaction commits held in `wal_append` at
+   every checkpoint (every 10 s), behind `SimVfs` whole-file work under its one mutex (the
+   checkpoint's 65 MB `.tbl` sync copying into the durable `Vec`, and WAL appends stalling
+   while those buffers are copied and freed). The stated hypothesis (the WAL segment's own
+   reallocation) is **rejected**: 1 MiB segments leave the maxima in place. Item 2b ran anyway,
+   because the cause is `SimVfs` code (exit criterion 8) and paging removes it; re-measured,
+   the `wal_append` maxima are gone (`Commit` maxima 1.5–7.2 ms, all in the reference
+   authority's apply).
+5. **Pages** (`sim.rs` rule 9): 64 KiB full pages behind `Arc`, shared by current and durable
+   content, and an owned tail (grown by doubling within the first page, a whole page at once
+   after it); a sync of an append-only file shares new pages and copies the tail's new bytes.
+   Failed syncs (lost bytes), crash copies, `read_all` and `overwrite` still copy, as they did.
+   `heap_bytes` counts a shared page once. The allocation test needs `stats_alloc` as a
+   dev-dependency of `nexdb-log` (already in the workspace).
 
 ## Review log
 
