@@ -134,6 +134,10 @@ first depends on, and closes with a retro. Sizes are rough, for ordering only.
   memory until Phase 14; Phase 14 repeats the run with one projection and one index.
 - 13a implemented 2026-11-03 (crash loop 20/20 over 10 seeds, process-kill 20/20, 10-minute
   correctness run 0 divergences; results in its spec). 13b's engine items may start.
+- 13b implemented 2026-11-03 (all work items reviewed): LSM is the default for new tables; crash
+  loop 20/20 over 10 seeds with LSM; data 4× the memory budget met; write amplification
+  5.6–7.4× over 600-s windows (work item 9); results in
+  [phase-13-results](experiments/phase-13-results.md), open items listed in the 13b retro.
 
 ### Phase 14 — persisted representations
 

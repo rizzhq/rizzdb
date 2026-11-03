@@ -1,7 +1,7 @@
 # Phase 13b — The LSM row-primary store
 
-- **Status:** Approved (2026-11-03, agent judgment; P1 delegated by the user 2026-11-02);
-  amended with work item 9 (2026-11-03, agent judgment; one agent review round, Review log)
+- **Status:** Implemented (2026-11-03; all work items reviewed; approved 2026-11-03, agent
+  judgment; P1 delegated by the user 2026-11-02); amended with work item 9 (2026-11-03, agent judgment; one agent review round, Review log)
 - **Plan section:** [P1 plan](../p1-plan.md), Phase 13 (second half; manifest v2 and recovery v2
   are [Phase 13a](phase-13a-manifest-v2-and-recovery-v2.md)); P1 exit criteria 1, 2 and 8 for
   row-primary tables; observation input to 4; exit criterion 5 (write amplification, work item
@@ -2082,4 +2082,37 @@ Clarifications made during implementation (added by implementation commits).
 
 ## Retro
 
-Filled in at phase close.
+- **Measure exit criteria before the last item, not in it.** Write amplification (P1 exit
+  criterion 5) was first measured in item 8 and missed at 43–45×; the fix needed a policy
+  amendment, a review round and a new work item (9). The cause (forced small flushes, L0
+  push-down of tombstone-heavy runs) was visible from the design; a quick estimate of the
+  per-flush rewrite cost (`1 + L1/(n·f)`) in the spec would have caught it.
+- **A measurement window must cover the cycle it measures.** The 60-s window was shorter than one
+  L0 compaction cycle (~240 s), so its figure was either 0 or a whole L1 rewrite. Phase 17 and
+  later specs state the window against the cycle length and vary the start phase
+  (`--l0-phase`).
+- **Instrumentation needs its own review.** `SimVfs` hold timing counted lock waits as holds
+  (2a review H1), which produced a wrong mechanism and a page-fault hypothesis in the results
+  draft; the conclusion survived only by luck. Timing code gets a multi-threaded test that a
+  waiter's wait is excluded.
+- **Harness reads must be checked against an oracle, not only for consistency.** The 4× run's
+  range and chunk reads were internally consistent but not digest-checked (8 review M3); now
+  every read is checked with before/after version bounds.
+- **Error paths in test harnesses hide bugs.** Accepting any `Io` as "the halt" (7 review M1)
+  could mask a deleted run file; the rule is now "only after `halted()`", for every harness.
+- **Per-table flags for per-tree state** (rule B traffic, 9 review M1) were a recurring shape
+  of bug; the tree is the unit for L0 decisions.
+- **One writer on `main`, reviewers read commits** worked: reviews ran concurrently with
+  implementation or measurements without disturbing either, and fixes were queued to the
+  single writer.
+- **The crash-loop CI seed moved again (10 → 278)**; the A+1 path now also has a deterministic
+  test, so the seed no longer carries it alone.
+- **Open for Phase 17:** LSM point reads 5–20× and ranges 8–10× slower than the reference;
+  saturated throughput 18k vs 41k commits/s; residual `Commit` hold maxima of 1–11 ms
+  (validate, authority, sync apply, WAL appends outside checkpoint windows); write
+  amplification's rate dependence (100 commits/s: 36.5×) and size dependence (8.7× at 2 M
+  rows); retired runs stay on disk until the next checkpoint's cleanup (2.1–2.3×); oversized
+  reopen heap 154 MB with 64 MiB segments; the help-path tail for an L0→L1 merge help was not
+  measured (insert-only workload).
+- **CI note:** `engine_recovers_after_crash_to_a_model_state` takes 420–480 s under
+  `NEXDB_LSM_TINY=1` on the agent VM; watch the CI timeout.
