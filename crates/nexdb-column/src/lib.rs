@@ -3,6 +3,7 @@
 //! by `RowId`.
 
 mod delta;
+pub mod generation;
 mod log;
 mod merge;
 mod runs;
@@ -10,6 +11,7 @@ pub mod segment;
 mod sync;
 mod view;
 
+pub use generation::{GenerationBuild, Stale, SwapKind};
 pub use log::{CHUNK_ENTRIES, DeltaWriter, SealStats};
 pub use merge::{Overlay, ScanStats};
 pub use runs::{MergedRun, RunMergePolicy, SortedRun};
