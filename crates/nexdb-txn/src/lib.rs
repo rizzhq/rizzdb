@@ -71,6 +71,10 @@ pub struct EngineConfig {
     /// 1 024, ADR 0019); tests lower it so prunes stop inside a commit's entries.
     #[doc(hidden)]
     pub conflict_prune_batch: usize,
+    /// **Test only:** the batch size of every bounded operation (chunked reads, GC steps,
+    /// prunes, checkpoint reads; default [`locks::WORK_BOUND`], ADR 0019); tests lower it.
+    #[doc(hidden)]
+    pub work_batch: usize,
     /// Monotonic time for pin ages and timeouts (ADR 0017 clock seam); tests pass a
     /// [`SimClock`].
     pub clock: std::sync::Arc<dyn Clock>,
@@ -87,6 +91,7 @@ impl Default for EngineConfig {
             columnar_tables: Vec::new(),
             lock_stats: false,
             conflict_prune_batch: conflict::PRUNE_BATCH,
+            work_batch: locks::WORK_BOUND,
             clock: std::sync::Arc::new(SystemClock::new()),
         }
     }
@@ -103,6 +108,7 @@ impl std::fmt::Debug for EngineConfig {
             .field("columnar_tables", &self.columnar_tables)
             .field("lock_stats", &self.lock_stats)
             .field("conflict_prune_batch", &self.conflict_prune_batch)
+            .field("work_batch", &self.work_batch)
             .field("clock", &self.clock)
             .finish()
     }
@@ -124,6 +130,26 @@ impl CommitSection {
         }
         let record = std::sync::Arc::new(record.clone());
         self.subscriptions.retain(|s| s.push(record.clone()));
+    }
+}
+
+/// The commit-section guard: the timed commit mutex guard plus the thread's in-section flag
+/// (released in that order).
+pub(crate) struct CommitGuard<'a> {
+    timed: locks::Timed<'a, std::sync::MutexGuard<'a, CommitSection>>,
+    _flag: locks::SectionGuard,
+}
+
+impl std::ops::Deref for CommitGuard<'_> {
+    type Target = CommitSection;
+    fn deref(&self) -> &CommitSection {
+        &self.timed
+    }
+}
+
+impl std::ops::DerefMut for CommitGuard<'_> {
+    fn deref_mut(&mut self) -> &mut CommitSection {
+        &mut self.timed
     }
 }
 
@@ -340,14 +366,15 @@ impl EngineInner {
     ) -> std::sync::Arc<dyn Authority> {
         let (def, locks) = (def.clone(), locks.clone());
         if config.columnar_tables.contains(&def.name) {
-            std::sync::Arc::new(columnar::AppendOnlyColumnar::new(
-                def,
-                created_at,
-                next_sequence,
-                locks,
-            ))
+            std::sync::Arc::new(
+                columnar::AppendOnlyColumnar::new(def, created_at, next_sequence, locks)
+                    .with_batch(config.work_batch),
+            )
         } else {
-            std::sync::Arc::new(RefAuthority::new(def, created_at, next_sequence, locks))
+            std::sync::Arc::new(
+                RefAuthority::new(def, created_at, next_sequence, locks)
+                    .with_batch(config.work_batch),
+            )
         }
     }
 
@@ -356,11 +383,18 @@ impl EngineInner {
         self.locks.read(&self.store, LockClass::Store)
     }
 
-    /// Locks the commit section, timed; `None` if the mutex is poisoned.
-    pub(crate) fn commit_section(
-        &self,
-    ) -> Option<locks::Timed<'_, std::sync::MutexGuard<'_, CommitSection>>> {
-        self.locks.lock_std(&self.commit, LockClass::Commit)
+    /// Locks the commit section, timed; `None` if the mutex is poisoned. While the guard
+    /// lives, this thread is inside the commit section: its holds report no work and
+    /// authority reads are engine bugs (ADR 0019 amendment 2).
+    pub(crate) fn commit_section(&self) -> Option<CommitGuard<'_>> {
+        let flag = locks::enter_commit_section();
+        let timed = self.locks.lock_std(&self.commit, LockClass::Commit)?;
+        Some(CommitGuard { timed, _flag: flag })
+    }
+
+    /// The batch size of bounded operations (`EngineConfig::work_batch`).
+    pub(crate) fn work_batch(&self) -> usize {
+        self.config.work_batch.max(1)
     }
 
     /// Per lock class: hold-time histogram, maximum hold, maximum work per hold, and wait
@@ -915,9 +949,9 @@ impl EngineInner {
         if self.poisoned.load(Ordering::Acquire) {
             return Err(Error::Poisoned);
         }
-        // Checkpoint rows are work under the commit mutex (ADR 0019).
-        let rows = section.durable.checkpoint_rows()?;
-        section.work(rows);
+        // The commit section reports no work (ADR 0019 amendment 2); item 6b moves the rows
+        // out of it.
+        section.durable.checkpoint_rows()?;
         Ok(())
     }
 
@@ -1025,6 +1059,40 @@ mod tests {
         let mut rw = e.begin();
         rw.insert(TableId::ZERO, row).unwrap();
         assert_eq!(rw.commit(), Err(Error::Poisoned));
+    }
+
+    /// The commit section never reads an authority (Phase 10 spec, exit criterion 5): a read
+    /// inside it panics in debug builds.
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "the commit section read an authority")]
+    fn an_authority_read_in_the_commit_section_panics() {
+        let e = engine_with_table(EngineConfig::default());
+        let authority = e.authority(TableId::ZERO).unwrap();
+        let _section = e.commit_section().unwrap();
+        let _ = authority.key_owner(e.visible_ts(), &Value::Int64(1));
+    }
+
+    /// The flag is per thread and ends with the guard: reads after the section, and the debug
+    /// cross-check inside it, are allowed.
+    #[test]
+    fn the_commit_section_flag_ends_with_its_guard() {
+        let e = engine_with_table(EngineConfig::default());
+        let authority = e.authority(TableId::ZERO).unwrap();
+        {
+            let _section = e.commit_section().unwrap();
+            let _check = locks::enter_cross_check();
+            assert!(!locks::in_commit_section());
+            assert_eq!(
+                authority.get(
+                    e.visible_ts(),
+                    nexdb_core::RowId::new(nexdb_core::PartitionId::ZERO, 0)
+                ),
+                None
+            );
+        }
+        assert!(!locks::in_commit_section());
+        assert_eq!(authority.key_owner(e.visible_ts(), &Value::Int64(1)), None);
     }
 
     /// `wait_until_covered`'s timeout runs on the engine clock (review finding 9): with a

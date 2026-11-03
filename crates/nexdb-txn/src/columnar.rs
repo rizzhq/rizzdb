@@ -10,13 +10,16 @@
 
 use std::collections::BTreeMap;
 
+use std::ops::Bound;
+
 use nexdb_core::{
-    Column, ColumnVec, Dict, KeyRange, Row, RowId, SnapshotInterval, TableDef, Timestamp, Value,
+    Column, ColumnVec, Dict, KeyRange, Row, RowChunk, RowId, SnapshotInterval, TableDef, Timestamp,
+    Value,
 };
 use nexdb_log::{MutationOp, RowMutation};
 
-use crate::authority::Authority;
-use crate::locks::{LockClass, LockStats};
+use crate::authority::{Authority, assert_outside_commit_section};
+use crate::locks::{LockClass, LockStats, WORK_BOUND};
 use crate::store::GcStats;
 use crate::sync::{AtomicU64, Ordering, RwLock};
 
@@ -84,6 +87,8 @@ pub(crate) struct AppendOnlyColumnar {
     /// The engine's lock statistics (ADR 0019).
     locks: std::sync::Arc<LockStats>,
     next_sequence: AtomicU64,
+    /// Keys walked per lock hold by `scan_key_range` (`EngineConfig::work_batch`).
+    batch: usize,
     chunks: RwLock<Chunks>,
 }
 
@@ -112,6 +117,7 @@ impl AppendOnlyColumnar {
             def,
             locks,
             next_sequence: AtomicU64::new(next_sequence),
+            batch: WORK_BOUND,
             chunks: RwLock::new(Chunks {
                 lower: created_at,
                 applied_through: created_at,
@@ -122,6 +128,14 @@ impl AppendOnlyColumnar {
                 keys: BTreeMap::new(),
             }),
         }
+    }
+}
+
+impl AppendOnlyColumnar {
+    /// Walks at most `batch` keys per lock hold in `scan_key_range`.
+    pub fn with_batch(mut self, batch: usize) -> Self {
+        self.batch = batch.max(1);
+        self
     }
 }
 
@@ -155,41 +169,85 @@ impl Authority for AppendOnlyColumnar {
     }
 
     fn get(&self, ts: Timestamp, id: RowId) -> Option<Row> {
-        let c = self.locks.read(&self.chunks, LockClass::Authority);
+        assert_outside_commit_section();
+        let mut c = self.locks.read(&self.chunks, LockClass::Authority);
         c.check_covered(&self.def, ts);
+        c.work(1);
         c.visible(*c.slots.get(&id)?, ts)
     }
 
     fn get_by_key(&self, ts: Timestamp, key: &Value) -> Option<(RowId, Row)> {
-        let c = self.locks.read(&self.chunks, LockClass::Authority);
+        assert_outside_commit_section();
+        let mut c = self.locks.read(&self.chunks, LockClass::Authority);
         c.check_covered(&self.def, ts);
+        c.work(1);
         let id = *c.keys.get(key)?;
         c.visible(c.slots[&id], ts).map(|row| (id, row))
     }
 
-    fn scan(&self, ts: Timestamp) -> Vec<(RowId, Row)> {
+    fn key_owner(&self, ts: Timestamp, key: &Value) -> Option<RowId> {
+        assert_outside_commit_section();
         let mut c = self.locks.read(&self.chunks, LockClass::Authority);
         c.check_covered(&self.def, ts);
-        let rows: Vec<(RowId, Row)> = c
-            .slots
-            .iter()
-            .filter_map(|(id, slot)| c.visible(*slot, ts).map(|row| (*id, row)))
-            .collect();
-        let n = c.slots.len();
-        c.work(n);
-        rows
+        c.work(1);
+        let id = *c.keys.get(key)?;
+        (c.commit_ts[c.slots[&id]] <= ts).then_some(id)
+    }
+
+    fn scan_chunk(&self, ts: Timestamp, after: Option<RowId>, max: usize) -> RowChunk {
+        assert_outside_commit_section();
+        let mut c = self.locks.read(&self.chunks, LockClass::Authority);
+        c.check_covered(&self.def, ts);
+        let lower = after.map_or(Bound::Unbounded, Bound::Excluded);
+        let mut rows = Vec::new();
+        let (mut walked, mut last) = (0, None);
+        for (id, slot) in c.slots.range((lower, Bound::Unbounded)) {
+            if walked == max {
+                break;
+            }
+            walked += 1;
+            last = Some(*id);
+            if c.commit_ts[*slot] <= ts {
+                rows.push((*id, c.commit_ts[*slot], c.row(*slot)));
+            }
+        }
+        c.work(walked);
+        RowChunk {
+            rows,
+            resume_after: if walked == max { last } else { None },
+        }
     }
 
     fn scan_key_range(&self, ts: Timestamp, range: &KeyRange) -> Vec<(RowId, Row)> {
-        let mut c = self.locks.read(&self.chunks, LockClass::Authority);
-        c.check_covered(&self.def, ts);
-        let rows: Vec<(RowId, Row)> = c
-            .keys
-            .range::<Value, _>(range.bounds())
-            .filter_map(|(_, id)| c.visible(c.slots[id], ts).map(|row| (*id, row)))
-            .collect();
-        c.work(rows.len());
-        rows
+        assert_outside_commit_section();
+        let mut rows = Vec::new();
+        let mut after: Option<Value> = None;
+        loop {
+            let mut c = self.locks.read(&self.chunks, LockClass::Authority);
+            c.check_covered(&self.def, ts);
+            let lower = match &after {
+                Some(key) => Bound::Excluded(key),
+                None => range.lower.as_ref(),
+            };
+            let (mut walked, mut last) = (0, None);
+            for (key, id) in c.keys.range::<Value, _>((lower, range.upper.as_ref())) {
+                if walked == self.batch {
+                    break;
+                }
+                walked += 1;
+                last = Some(key);
+                if let Some(row) = c.visible(c.slots[id], ts) {
+                    rows.push((*id, row));
+                }
+            }
+            let resume = (walked == self.batch).then(|| last.cloned()).flatten();
+            c.work(walked);
+            drop(c);
+            match resume {
+                Some(key) => after = Some(key),
+                None => return rows,
+            }
+        }
     }
 
     fn prune(&self, horizon: Timestamp) -> GcStats {
@@ -207,6 +265,7 @@ impl Authority for AppendOnlyColumnar {
         &self,
         _horizon: Timestamp,
     ) -> (Timestamp, Vec<(RowId, Vec<(Timestamp, Option<Row>)>)>) {
+        assert_outside_commit_section();
         let mut c = self.locks.read(&self.chunks, LockClass::Authority);
         let rows: Vec<_> = c
             .slots
@@ -229,14 +288,6 @@ impl Authority for AppendOnlyColumnar {
         c.applied_through = visible_ts;
     }
 
-    fn latest(&self) -> Vec<(RowId, Timestamp, Row)> {
-        let c = self.locks.read(&self.chunks, LockClass::Authority);
-        c.slots
-            .iter()
-            .map(|(id, slot)| (*id, c.commit_ts[*slot], c.row(*slot)))
-            .collect()
-    }
-
     fn version_count(&self) -> usize {
         self.locks
             .read(&self.chunks, LockClass::Authority)
@@ -255,6 +306,7 @@ impl Authority for AppendOnlyColumnar {
 #[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
+
     use nexdb_core::{ColumnDef, ColumnId, DataType, PartitionId, TableId};
 
     fn def() -> TableDef {
@@ -309,6 +361,22 @@ mod tests {
         };
         assert_eq!(ids(a.scan_key_range(Timestamp::new(4), &range)), vec![0, 2]);
         assert_eq!(a.get_by_key(Timestamp::new(3), &Value::Int64(2)), None);
+        assert_eq!(a.key_owner(Timestamp::new(3), &Value::Int64(2)), None);
+        assert_eq!(
+            a.key_owner(Timestamp::new(4), &Value::Int64(2)),
+            Some(RowId::new(PartitionId::ZERO, 0))
+        );
+        // One key per hold: the same rows (Phase 10, chunked key ranges).
+        let b = AppendOnlyColumnar::new(def(), Timestamp::new(1), 0, std::sync::Arc::default())
+            .with_batch(1);
+        b.apply(Timestamp::new(2), &[&late]);
+        b.apply(Timestamp::new(3), &[]);
+        b.apply(Timestamp::new(4), &[&early, &put(3, 2, Some("x"))]);
+        assert_eq!(ids(b.scan_key_range(Timestamp::new(4), &range)), vec![0, 2]);
+        assert_eq!(
+            b.scan_chunk(Timestamp::new(4), None, 2).resume_after,
+            Some(RowId::new(PartitionId::ZERO, 1))
+        );
         let (_, row) = a.get_by_key(Timestamp::new(4), &Value::Int64(2)).unwrap();
         assert_eq!(row.values()[1], Value::Null);
         assert_eq!(

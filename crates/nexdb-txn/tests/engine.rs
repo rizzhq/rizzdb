@@ -613,7 +613,8 @@ fn engine_with_thread_executor_shuts_down_cleanly() {
 }
 
 /// Phase 8 exit criterion 5: per lock class, holds, the maximum hold and the maximum work per
-/// hold are recorded (GC rows, keep-set rows, checkpoint rows); nothing with recording off.
+/// hold are recorded (GC rows, keep-set rows); nothing with recording off. Since Phase 10, holds
+/// inside the commit section report no work.
 #[test]
 fn lock_stats_cover_every_class() {
     use nexdb_txn::LockClass;
@@ -655,6 +656,53 @@ fn lock_stats_cover_every_class() {
             stats[&LockClass::Authority].max_work >= 50,
             "scan, GC, keep-set rows"
         );
-        assert!(stats[&LockClass::Commit].max_work >= 50, "checkpoint rows");
+        assert_eq!(
+            stats[&LockClass::Commit].max_work,
+            0,
+            "the commit section reports no work (ADR 0019 amendment 2)"
+        );
     }
+}
+
+/// Phase 10 (part of exit criterion 9): with `work_batch = 7`, reads and builds hold the
+/// authority lock for at most 7 items: chunked scans, key ranges, point and key reads.
+#[test]
+fn chunked_reads_respect_work_batch() {
+    use nexdb_txn::LockClass;
+    let e = Engine::create(
+        Arc::new(SimVfs::new(1)),
+        EngineConfig {
+            lock_stats: true,
+            work_batch: 7,
+            ..config()
+        },
+    )
+    .unwrap();
+    let (t, _) = e.create_table(kv("kv")).unwrap();
+    let mut tx = e.begin();
+    for k in 0..50 {
+        tx.insert(t, row(k, "x")).unwrap();
+    }
+    tx.commit().unwrap();
+    e.create_projection("p", t, vec![ColumnId::ZERO]).unwrap();
+    e.create_index("i", t, ColumnId::ZERO).unwrap();
+    e.maintain();
+    let ro = e.begin_read_only();
+    assert_eq!(ro.scan(t).unwrap().len(), 50);
+    let all = nexdb_core::KeyRange {
+        lower: std::ops::Bound::Unbounded,
+        upper: std::ops::Bound::Unbounded,
+    };
+    assert_eq!(ro.scan_range(t, &all).unwrap().len(), 50);
+    assert!(ro.get_by_pk(t, &Value::Int64(3)).unwrap().is_some());
+    let mut tx = e.begin();
+    assert_eq!(
+        tx.insert(t, row(3, "dup")),
+        Err(Error::DuplicateKey { table: t })
+    );
+    tx.insert(t, row(99, "new")).unwrap();
+    tx.commit().unwrap();
+    let stats: std::collections::BTreeMap<_, _> = e.lock_stats().into_iter().collect();
+    let authority = &stats[&LockClass::Authority];
+    assert_eq!(authority.max_work, 7, "full chunks of 7");
 }

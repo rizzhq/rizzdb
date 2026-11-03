@@ -7,13 +7,48 @@
 //! slice for commits that do not touch its table), so its `applied_through` always equals the
 //! last published commit. All methods take `&self`; implementations synchronize internally,
 //! and an authority lock is never held together with a projection or index lock.
+//!
+//! Lock-hold invariant (ADR 0019, Phase 10): every read holds the authority lock for a bounded
+//! number of items (a row chain, or a key's `RowId`); scans are chunked, releasing the lock
+//! between chunks. Chunked reads are consistent: the reader's pin keeps `ts` at or above the
+//! version horizon, apply never changes versions at or below `ts`, and GC keeps the version
+//! visible at any horizon at or below `ts`. The commit section never calls a read method
+//! (asserted in debug builds; Phase 10 spec, "Key uniqueness outside the commit section").
 
-use nexdb_core::{KeyRange, Row, RowId, SnapshotInterval, Timestamp, Value};
+use nexdb_core::{KeyRange, Row, RowChunk, RowId, SnapshotInterval, Timestamp, Value};
 use nexdb_log::RowMutation;
 
+use crate::locks::WORK_BOUND;
 use crate::store::GcStats;
 
-/// One table's authoritative rows (ADR 0013), in its Phase 8 shape.
+/// Every row visible at `ts`, in `RowId` order, read in chunks of at most `batch` row chains
+/// per authority lock hold.
+pub(crate) fn scan_in_chunks(
+    authority: &(impl Authority + ?Sized),
+    ts: Timestamp,
+    batch: usize,
+) -> Vec<(RowId, Row)> {
+    let mut rows = Vec::new();
+    let mut after = None;
+    loop {
+        let chunk = authority.scan_chunk(ts, after, batch);
+        rows.extend(chunk.rows.into_iter().map(|(id, _, row)| (id, row)));
+        match chunk.resume_after {
+            Some(id) => after = Some(id),
+            None => return rows,
+        }
+    }
+}
+
+/// Asserts (debug builds) that the commit section does not read an authority (Phase 10 spec).
+pub(crate) fn assert_outside_commit_section() {
+    debug_assert!(
+        !crate::locks::in_commit_section(),
+        "engine bug: the commit section read an authority"
+    );
+}
+
+/// One table's authoritative rows (ADR 0013), in its Phase 10 shape.
 pub trait Authority: Send + Sync {
     /// `[lower, applied_through]`; `lower` never above the GC horizon (ADR 0017).
     fn coverage(&self) -> SnapshotInterval;
@@ -29,9 +64,20 @@ pub trait Authority: Send + Sync {
     fn get(&self, ts: Timestamp, id: RowId) -> Option<Row>;
     /// The row holding `key` visible at a covered snapshot `ts`.
     fn get_by_key(&self, ts: Timestamp, key: &Value) -> Option<(RowId, Row)>;
-    /// Every row visible at a covered snapshot `ts`, in `RowId` order.
-    fn scan(&self, ts: Timestamp) -> Vec<(RowId, Row)>;
+    /// The row holding `key` visible at covered snapshot `ts` (uniqueness at insert time,
+    /// without cloning the row).
+    fn key_owner(&self, ts: Timestamp, key: &Value) -> Option<RowId>;
+    /// Walks at most `max` row chains after `after` (in `RowId` order) under one lock hold
+    /// (`max` items) and returns the rows visible at covered snapshot `ts`.
+    fn scan_chunk(&self, ts: Timestamp, after: Option<RowId>, max: usize) -> RowChunk;
+    /// Every row visible at a covered snapshot `ts`, in `RowId` order: [`Authority::scan_chunk`]
+    /// in chunks of [`WORK_BOUND`], releasing the lock between chunks.
+    fn scan(&self, ts: Timestamp) -> Vec<(RowId, Row)> {
+        scan_in_chunks(self, ts, WORK_BOUND)
+    }
     /// Rows visible at a covered snapshot `ts` with key in a non-empty `range`, in key order.
+    /// Chunked internally: at most the authority's batch of keys walked per hold, resumed
+    /// after the last key.
     fn scan_key_range(&self, ts: Timestamp, range: &KeyRange) -> Vec<(RowId, Row)>;
     /// Reclaims versions no snapshot at or above `horizon` can see (ADR 0006) and raises the
     /// coverage lower bound to `horizon`.
@@ -54,11 +100,23 @@ pub trait Authority: Send + Sync {
     /// Sets coverage to `[visible_ts, visible_ts]` after recovery.
     fn finish_recovery(&self, visible_ts: Timestamp);
     /// The latest committed version of every live row with its commit timestamp, in `RowId`
-    /// order (tests and measurements).
-    fn latest(&self) -> Vec<(RowId, Timestamp, Row)>;
-    /// Number of versions held (tests and measurements).
+    /// order (tests and measurements), read in chunks at `applied_through`.
+    fn latest(&self) -> Vec<(RowId, Timestamp, Row)> {
+        let ts = self.coverage().upper;
+        let mut rows = Vec::new();
+        let mut after = None;
+        loop {
+            let chunk = self.scan_chunk(ts, after, WORK_BOUND);
+            rows.extend(chunk.rows);
+            match chunk.resume_after {
+                Some(id) => after = Some(id),
+                None => return rows,
+            }
+        }
+    }
+    /// Number of versions held (tests and measurements; an O(1) counter).
     fn version_count(&self) -> usize;
-    /// Number of keys in the key index (tests and measurements).
+    /// Number of keys in the key index (tests and measurements; O(1)).
     fn key_count(&self) -> usize;
     /// P0's `changed_after`: whether row `id` has a version committed after `ts`; `None` if
     /// the authority cannot answer it. Kept for the debug cross-check of the recent-change

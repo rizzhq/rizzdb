@@ -1,6 +1,7 @@
 //! Shared identifiers, schema, values and errors for NexDB.
 
 pub mod batch;
+pub mod chunk;
 pub mod error;
 pub mod ids;
 pub mod query;
@@ -9,6 +10,7 @@ pub mod schema;
 pub mod value;
 
 pub use batch::{Batch, Column, ColumnVec, Dict, ValueRange};
+pub use chunk::RowChunk;
 pub use error::{ConflictTarget, Error, Result};
 pub use ids::{
     CatalogVersion, ColumnId, IndexId, PartitionId, ProjectionId, RowId, Snapshot,
