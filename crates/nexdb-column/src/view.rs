@@ -353,13 +353,19 @@ impl DeltaRoot {
     /// (k-way merge of the runs and one sorted copy of the tail, at most `tail_bound` entries)
     /// beside a segment position: no per-chunk work in the delta's size and no vector of every
     /// changed row. Concatenated chunks equal [`DeltaRoot::merge_scan`] of every column at `ts`
-    /// without filter or overlay. `ts` must be covered (at or above the root's lower bound).
+    /// without filter or overlay. `ts` must be covered (at or above the root's lower bound,
+    /// which is at or above the segment's `t0`).
     pub fn merge_cursor(&self, ts: Timestamp) -> MergeCursor {
+        debug_assert!(
+            ts >= self.segment.t0(),
+            "a merge cursor below its segment's t0"
+        );
         MergeCursor {
             root: self.clone(),
-            delta: self.cursor(None).peekable(),
+            delta: self.cursor(None),
             at: ts.get(),
             change: None,
+            decided: None,
             delta_done: false,
             pos: 0,
         }
@@ -413,6 +419,8 @@ pub struct DeltaCursor {
     pos: Vec<usize>,
     /// The current row's entries, newest first.
     pending: VecDeque<(u64, u64, u32)>,
+    /// Entries passed over so far (yielded or skipped at or below `t0`): the work done.
+    visited: usize,
 }
 
 impl DeltaCursor {
@@ -426,6 +434,7 @@ impl DeltaCursor {
             tail,
             pos,
             pending: VecDeque::new(),
+            visited: 0,
         }
     }
 
@@ -436,28 +445,45 @@ impl DeltaCursor {
         }
     }
 
-    /// Gathers the next row's entries into `pending`; false at the end.
-    fn fill(&mut self) -> bool {
+    /// Gathers the next row's entries above `t0` into `pending` (none if every entry of the
+    /// row is at or below `t0`); false at the end. Visits that row's entries only.
+    fn gather(&mut self) -> bool {
         let t0 = self.root.segment.t0().get();
-        while self.pending.is_empty() {
-            let row = (0..self.pos.len())
-                .filter_map(|s| self.source(s).get(self.pos[s]).map(|e| e.0))
-                .min();
-            let Some(row) = row else {
-                return false;
-            };
-            let mut entries = Vec::new();
-            for s in 0..self.pos.len() {
-                let src = self.source(s);
-                let from = self.pos[s];
-                let n = src[from..].iter().take_while(|e| e.0 == row).count();
-                entries.extend(src[from..from + n].iter().filter(|e| e.1 > t0).copied());
-                self.pos[s] = from + n;
-            }
-            entries.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
-            self.pending.extend(entries);
+        let row = (0..self.pos.len())
+            .filter_map(|s| self.source(s).get(self.pos[s]).map(|e| e.0))
+            .min();
+        let Some(row) = row else {
+            return false;
+        };
+        let mut entries = Vec::new();
+        for s in 0..self.pos.len() {
+            let src = self.source(s);
+            let from = self.pos[s];
+            let n = src[from..].iter().take_while(|e| e.0 == row).count();
+            entries.extend(src[from..from + n].iter().filter(|e| e.1 > t0).copied());
+            self.pos[s] = from + n;
+            self.visited += n;
         }
+        entries.sort_unstable_by_key(|e| std::cmp::Reverse(e.1));
+        self.pending.extend(entries);
         true
+    }
+
+    /// One bounded step: the next entry (`Some(Some(_))`), a row whose entries are all at or
+    /// below `t0` passed over (`Some(None)`), or the end (`None`).
+    fn step(&mut self) -> Option<Option<<Self as Iterator>::Item>> {
+        if self.pending.is_empty() && !self.gather() {
+            return None;
+        }
+        Some(self.pending.pop_front().map(|e| self.item(e)))
+    }
+
+    fn item(&self, (row, ts, i): (u64, u64, u32)) -> <Self as Iterator>::Item {
+        (
+            row,
+            Timestamp::new(ts),
+            self.root.put(i as usize).then_some(i),
+        )
     }
 }
 
@@ -465,15 +491,11 @@ impl Iterator for DeltaCursor {
     type Item = (u64, Timestamp, Option<u32>);
 
     fn next(&mut self) -> Option<Self::Item> {
-        if !self.fill() {
-            return None;
+        loop {
+            if let Some(item) = self.step()? {
+                return Some(item);
+            }
         }
-        let (row, ts, i) = self.pending.pop_front()?;
-        Some((
-            row,
-            Timestamp::new(ts),
-            self.root.put(i as usize).then_some(i),
-        ))
     }
 }
 
@@ -490,36 +512,51 @@ impl std::fmt::Debug for DeltaCursor {
 /// [`DeltaRoot::merge_cursor`]). Owns its root (a clone).
 pub struct MergeCursor {
     root: DeltaRoot,
-    delta: std::iter::Peekable<DeltaCursor>,
+    delta: DeltaCursor,
     at: u64,
     /// The next changed row and its newest version at `at` (`None`: a tombstone).
     change: Option<(u64, Option<u32>)>,
+    /// The last changed row decided: its older entries are passed over.
+    decided: Option<u64>,
     delta_done: bool,
     /// The next segment position.
     pos: usize,
 }
 
 impl MergeCursor {
-    /// The next changed row (ascending) with its newest entry at or below `at`.
-    fn next_change(&mut self) -> Option<(u64, Option<u32>)> {
-        loop {
-            let (row, ts, entry) = self.delta.next()?;
-            // A row's entries come newest first: the first one at or below `at` decides.
-            if ts.get() <= self.at {
-                while self.delta.next_if(|(r, _, _)| *r == row).is_some() {}
-                return Some((row, entry));
-            }
-        }
+    /// Whether every row was returned: the next [`MergeCursor::next_chunk`] is empty.
+    pub fn is_done(&self) -> bool {
+        self.delta_done && self.change.is_none() && self.pos >= self.root.segment.len()
     }
 
-    /// Up to `max` next rows with every column's value; empty once the cursor is done (and
-    /// only then, for `max ≥ 1`).
+    /// Up to `max` next rows with every column's value, in O(`max`) work (review of Phase 14
+    /// item 1, L3): the call stops once it returned `max` rows or its steps plus the delta
+    /// entries it gathered reach `max`. A step passes one segment row (returned or hidden by
+    /// a change) or one delta entry (returned, a tombstone, a version newer than the snapshot
+    /// or older than the row's deciding one); gathering takes one row's entries from every
+    /// run at once (those at or below `t0` are dropped there), so a call may exceed `max` by
+    /// one row's entries. A chunk may therefore be shorter than `max`, even empty, before the
+    /// end (a run of tombstones or hidden versions); the end is [`MergeCursor::is_done`].
+    /// With `max ≥ 1` every call makes progress.
     pub fn next_chunk(&mut self, max: usize) -> Vec<(RowId, Vec<Value>)> {
         let mut out = Vec::with_capacity(max.min(4_096));
-        while out.len() < max {
+        let visited = self.delta.visited;
+        let mut steps = 0usize;
+        while out.len() < max && steps + (self.delta.visited - visited) < max {
+            steps += 1;
             if self.change.is_none() && !self.delta_done {
-                self.change = self.next_change();
-                self.delta_done = self.change.is_none();
+                match self.delta.step() {
+                    None => self.delta_done = true,
+                    // A row's entries come newest first: the first one at or below `at`
+                    // decides; the newer ones and the older ones are passed over.
+                    Some(Some((row, ts, entry)))
+                        if self.decided != Some(row) && ts.get() <= self.at =>
+                    {
+                        self.decided = Some(row);
+                        self.change = Some((row, entry));
+                    }
+                    Some(_) => continue,
+                }
             }
             let segment = &self.root.segment;
             let seg_next = (self.pos < segment.len()).then(|| segment.row_id(self.pos));
@@ -1154,6 +1191,42 @@ pub(crate) mod tests {
             Value::Bool(n.is_multiple_of(2)),
             Value::Json(Json::parse("[1]").unwrap()),
         ]
+    }
+
+    /// Review of Phase 14 item 1 (L3): tombstones and versions newer than the snapshot count
+    /// toward a `next_chunk` call's work, so a stretch of them returns short (even empty)
+    /// chunks before the end instead of one call passing the whole delta.
+    #[test]
+    fn merge_cursor_calls_are_bounded_by_max() {
+        let seg = segment((0..1_000).map(image).collect(), 64);
+        let mut live = DeltaWriter::new(seg, 0, 64, 256);
+        // Rows 0, 2, .., 1 998 (the segment) deleted at 6; 400 inserts at 7, above the snapshot.
+        for n in 0..1_000 {
+            live.append(id(2 * n), ts(6), None);
+        }
+        for n in 0..400 {
+            live.append(id(1 + 2 * n), ts(7), Some(&image(n)));
+        }
+        let root = live.root();
+        let mut cursor = root.merge_cursor(ts(6));
+        let mut calls = 0;
+        while !cursor.is_done() {
+            assert!(
+                cursor.next_chunk(10).is_empty(),
+                "every row is deleted at 6"
+            );
+            calls += 1;
+        }
+        // 1 000 segment rows, 1 000 tombstones and 400 newer versions, at most 10 per call.
+        assert!(calls >= 240, "{calls} calls");
+        let mut cursor = root.merge_cursor(ts(7));
+        let mut got = Vec::new();
+        while !cursor.is_done() {
+            let chunk = cursor.next_chunk(10);
+            assert!(chunk.len() <= 10);
+            got.extend(chunk);
+        }
+        assert_eq!(got.len(), 400);
     }
 
     /// A root loaded before 100 appends, seals and run merges still answers as before.

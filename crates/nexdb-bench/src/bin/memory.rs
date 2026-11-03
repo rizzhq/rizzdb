@@ -7,10 +7,14 @@
 //! `nexdb-memory oversized-reopen --dir D [--written-budget-mib 1024] [--budget-mib 64]
 //! [--wal-mib 128]`: the replay heap peak of a reopen with segments above the budget's cap.
 //!
-//! `nexdb-memory build-transient [--rows N]`: the Phase 14 item 1 self-test. A handover build of
-//! a projection and of an index over `N` rows (default 200 000) in an otherwise idle engine; a
-//! sampler thread polls the live heap during each build. Asserts that the build's transient heap
-//! (peak minus the heap once attached) stays within two scan chunks (streaming builds).
+//! `nexdb-memory build-transient [--rows N]`: the Phase 14 item 1 self-test. Handover builds of
+//! the `items` projection `(id, category, value)`, the `items` index on `category` and a
+//! high-cardinality Text projection `tags (id, name)` (every name distinct) in an otherwise idle
+//! engine with no executor, at `N / 4` and `N` rows (default 200 000); a sampler thread polls
+//! the live heap during each build. Asserts that each build's transient heap (peak minus the
+//! heap once attached) stays within two measured scan chunks plus
+//! `Segment::builder_transient_bound` (open block, block vector, Text interning), and that the
+//! low-cardinality builds' transients do not grow with `N` beyond their bound's growth.
 //!
 //! `nexdb-memory --workload S [--rows N]`: runs the correctness workload for `S` seconds and
 //! samples live heap, simulated file system bytes and the projection delta every 30 s, to tell
@@ -24,9 +28,10 @@ use std::alloc::System;
 use std::sync::Arc;
 use std::time::Duration;
 
-use nexdb_bench::data::{ITEMS, Zipf, items_table, load};
+use nexdb_bench::data::{CATEGORIES, ITEMS, Zipf, items_table, load};
 use nexdb_bench::workload::{INDEX, PROJECTION, WorkloadConfig, engine_config, setup};
-use nexdb_core::{ColumnId, Value};
+use nexdb_column::Segment;
+use nexdb_core::{ColumnDef, ColumnId, DataType, ProjectionId, Row, TableDefInput, TableId, Value};
 use nexdb_log::SimVfs;
 use nexdb_txn::{Engine, ThreadExecutor};
 use rand::SeedableRng;
@@ -103,100 +108,170 @@ fn peak_during<T>(f: impl FnOnce() -> T) -> (i128, T) {
     })
 }
 
-/// `build-transient`: see the module docs. Returns whether both builds stayed within bounds.
-fn build_transient(rows: i64) -> bool {
-    let vfs = Arc::new(SimVfs::new(1));
-    let config = engine_config(None);
-    let work_batch = config.work_batch;
-    let engine = Engine::create(vfs, config).expect("create");
-    engine.create_table(items_table()).expect("table");
-    let mut rng = ChaCha8Rng::seed_from_u64(1);
-    drop(load(&engine, &mut rng, &Zipf::default(), rows, 1_000).expect("load"));
-    engine.checkpoint_flushing().expect("checkpoint");
-    engine.gc();
-    // A full chunked scan first, so the LSM caches are warm and their growth is not counted.
-    {
-        let tx = engine.begin_read_only();
-        let mut after = None;
-        while let Some(id) = tx
-            .scan_chunk(ITEMS, after, work_batch)
-            .expect("chunk")
-            .resume_after
-        {
-            after = Some(id);
+/// The `tags(id Int64 PK, name Text NOT NULL)` table of `build-transient`: one distinct name
+/// per row (a high-cardinality Text projection, review of Phase 14 item 1, M1).
+const TAGS: TableId = TableId::new(1);
+
+/// The largest live-heap growth of holding one `scan_chunk` of `work_batch` rows of `table`,
+/// over a full chunked scan (a chunk's rows share their values with the warm LSM caches here,
+/// so the allocator sees the chunk's vector; a chunk decoded from cold runs would own its rows
+/// too, which this self-test does not measure).
+fn max_chunk(engine: &Engine, table: TableId, work_batch: usize) -> i128 {
+    let tx = engine.begin_read_only();
+    let mut after = None;
+    let mut max = 0;
+    loop {
+        let before = live();
+        let chunk = tx.scan_chunk(table, after, work_batch).expect("chunk");
+        max = max.max(live() - before);
+        match chunk.resume_after {
+            Some(id) => after = Some(id),
+            None => return max,
         }
     }
-    // One scan chunk of `work_batch` rows, as a build reads it. The in-memory authority shares
-    // each row's values with the chunk, so the allocator sees only the chunk's vector; a chunk
-    // decoded from LSM runs also owns every row (`Arc<[Value]>`) and its strings. The bound
-    // uses the latter (both are printed).
-    let (chunk_shared, chunk) = {
-        let before = live();
-        let tx = engine.begin_read_only();
-        let c = tx.scan_chunk(ITEMS, None, work_batch).expect("chunk");
-        let shared = live() - before;
-        let owned: usize = c
-            .rows
-            .iter()
-            .map(|(_, _, row)| {
-                16 + std::mem::size_of_val(row.values())
-                    + row
-                        .values()
-                        .iter()
-                        .map(|v| match v {
-                            Value::Text(s) => 16 + s.len(),
-                            Value::Json(j) => 16 + j.as_str().len(),
-                            _ => 0,
-                        })
-                        .sum::<usize>()
-            })
-            .sum();
-        drop(c);
-        drop(tx);
-        (shared, shared + i128::try_from(owned).expect("fits"))
-    };
-    let wait = Duration::from_secs(600);
-    let mut ok = true;
-    let mut report = |what: &str, base: i128, peak: i128, after: i128| {
-        let (rep, transient) = (after - base, peak - after);
-        let within = transient <= 2 * chunk;
-        ok &= within;
-        println!(
-            "  {what}: representation {} KiB, peak {} KiB above the base, transient {} KiB \
-             (bound 2 chunks = {} KiB): {}",
-            rep >> 10,
-            (peak - base) >> 10,
-            transient >> 10,
-            (2 * chunk) >> 10,
-            if within { "ok" } else { "EXCEEDED" }
-        );
-    };
-    println!(
-        "build-transient rows {rows}, one chunk {} KiB with its rows ({} KiB sharing them)",
-        chunk >> 10,
-        chunk_shared >> 10
+}
+
+/// One build's transient heap and its bound.
+#[derive(Clone, Copy, Debug)]
+struct Transient {
+    transient: i128,
+    bound: i128,
+    /// The largest scan chunk of the build's table.
+    chunk: i128,
+}
+
+/// `build-transient` at `rows` rows: see the module docs. Returns the transient heap of the
+/// `items` projection, the `items` index and the `tags` projection builds, each with its bound.
+fn build_transient(rows: i64) -> [Transient; 3] {
+    let vfs = Arc::new(SimVfs::new(1));
+    let config = engine_config(None);
+    let (work_batch, block_rows) = (config.work_batch, config.block_rows);
+    let engine = Engine::create(vfs, config).expect("create");
+    engine.create_table(items_table()).expect("table");
+    let (tags, _) = engine
+        .create_table(TableDefInput {
+            name: "tags".to_owned(),
+            columns: vec![
+                ColumnDef {
+                    name: "id".to_owned(),
+                    data_type: DataType::Int64,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "name".to_owned(),
+                    data_type: DataType::Text,
+                    nullable: false,
+                },
+            ],
+            primary_key: ColumnId::ZERO,
+        })
+        .expect("tags");
+    assert_eq!(tags, TAGS);
+    let mut rng = ChaCha8Rng::seed_from_u64(1);
+    drop(load(&engine, &mut rng, &Zipf::default(), rows, 1_000).expect("load"));
+    for from in (0..rows).step_by(1_000) {
+        let mut tx = engine.begin();
+        for k in from..(from + 1_000).min(rows) {
+            // Distinct, not in key order (the dictionary sort and the remap do real work).
+            let name = format!(
+                "tag-{:016x}",
+                (k as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            );
+            tx.insert(TAGS, Row::new(vec![Value::Int64(k), Value::text(&name)]))
+                .expect("insert");
+        }
+        tx.commit().expect("commit");
+    }
+    engine.checkpoint_flushing().expect("checkpoint");
+    engine.gc();
+    // A full chunked scan of each table first, so the LSM caches are warm and their growth is
+    // not counted; the second scan measures the chunks.
+    max_chunk(&engine, ITEMS, work_batch);
+    max_chunk(&engine, TAGS, work_batch);
+    let (items_chunk, tags_chunk) = (
+        max_chunk(&engine, ITEMS, work_batch),
+        max_chunk(&engine, TAGS, work_batch),
     );
-    let base = live();
-    let (peak, ()) = peak_during(|| {
-        engine
-            .create_projection(
-                "items_p",
-                ITEMS,
-                vec![ColumnId::ZERO, ColumnId::new(1), ColumnId::new(2)],
-            )
-            .expect("projection");
-        assert!(engine.wait_for_coverage(PROJECTION, engine.visible_ts(), wait));
-    });
-    report("projection", base, peak, live());
-    let base = live();
-    let (peak, ()) = peak_during(|| {
-        engine
-            .create_index("items_category", ITEMS, ColumnId::new(1))
-            .expect("index");
-        assert!(engine.wait_for_index(INDEX, engine.visible_ts(), wait));
-    });
-    report("index", base, peak, live());
-    ok
+    let n = usize::try_from(rows).expect("rows");
+    let builder = |types: &[DataType], distinct: &[usize]| {
+        i128::try_from(Segment::builder_transient_bound(
+            types, block_rows, n, distinct,
+        ))
+        .expect("fits")
+    };
+    let bounds = [
+        (
+            "items projection (id, category, value)",
+            2 * items_chunk,
+            builder(
+                &[DataType::Int64, DataType::Text, DataType::Int64],
+                &[0, CATEGORIES, 0],
+            ),
+        ),
+        ("items index (category)", 2 * items_chunk, 0),
+        (
+            "tags projection (id, name), every name distinct",
+            2 * tags_chunk,
+            builder(&[DataType::Int64, DataType::Text], &[0, n]),
+        ),
+    ];
+    println!(
+        "build-transient rows {rows}: largest chunk {} KiB (items), {} KiB (tags)",
+        items_chunk >> 10,
+        tags_chunk >> 10
+    );
+    let wait = Duration::from_secs(600);
+    let builds: [&dyn Fn(); 3] = [
+        &|| {
+            engine
+                .create_projection(
+                    "items_p",
+                    ITEMS,
+                    vec![ColumnId::ZERO, ColumnId::new(1), ColumnId::new(2)],
+                )
+                .expect("projection");
+            assert!(engine.wait_for_coverage(PROJECTION, engine.visible_ts(), wait));
+        },
+        &|| {
+            engine
+                .create_index("items_category", ITEMS, ColumnId::new(1))
+                .expect("index");
+            assert!(engine.wait_for_index(INDEX, engine.visible_ts(), wait));
+        },
+        &|| {
+            engine
+                .create_projection("tags_p", TAGS, vec![ColumnId::ZERO, ColumnId::new(1)])
+                .expect("projection");
+            assert!(engine.wait_for_coverage(ProjectionId::new(1), engine.visible_ts(), wait));
+        },
+    ];
+    let mut out = [Transient {
+        transient: 0,
+        bound: 0,
+        chunk: 0,
+    }; 3];
+    for (k, ((what, chunks, terms), build)) in bounds.iter().zip(builds).enumerate() {
+        let base = live();
+        let (peak, ()) = peak_during(build);
+        let after = live();
+        let (rep, transient, bound) = (after - base, peak - after, chunks + terms);
+        out[k] = Transient {
+            transient,
+            bound,
+            chunk: chunks / 2,
+        };
+        println!(
+            "  {what}: representation {} KiB, transient {} KiB (bound {} KiB = 2 chunks {} KiB \
+             + builder terms {} KiB): {}",
+            rep >> 10,
+            transient >> 10,
+            bound >> 10,
+            chunks >> 10,
+            terms >> 10,
+            if transient <= bound { "ok" } else { "EXCEEDED" }
+        );
+    }
+    out
 }
 
 fn main() {
@@ -249,7 +324,30 @@ fn main() {
         return;
     }
     if args.get(1).map(String::as_str) == Some("build-transient") {
-        let ok = build_transient(flag("--rows").map_or(200_000, |v| v.parse().expect("rows")));
+        let rows = flag("--rows").map_or(200_000, |v| v.parse().expect("rows"));
+        // At rows / 4 and at rows: each build within its bound, and the transient of the
+        // low-cardinality builds does not grow with the row count (review M2).
+        let small = build_transient(rows / 4);
+        let large = build_transient(rows);
+        let mut ok = small.iter().chain(&large).all(|t| t.transient <= t.bound);
+        for (k, what) in ["items projection", "items index"].iter().enumerate() {
+            let (a, b) = (small[k].transient, large[k].transient);
+            // The computed bound grows with the rows only by the builder's block vector. A
+            // sampler descheduled under CPU contention can miss up to one chunk's lifetime, so
+            // a transient may be under-measured by a chunk.
+            let slack = large[k].bound - small[k].bound + large[k].chunk;
+            let flat = b <= a + slack;
+            ok &= flat;
+            println!(
+                "  {what}: transient {} KiB at {} rows, {} KiB at {rows} rows (flat within {} \
+                 KiB: the bound's growth + one chunk): {}",
+                a >> 10,
+                rows / 4,
+                b >> 10,
+                slack >> 10,
+                if flat { "ok" } else { "GROWS" }
+            );
+        }
         println!(
             "verdict: {}",
             if ok {
@@ -258,7 +356,10 @@ fn main() {
                 "BOUND EXCEEDED"
             }
         );
-        assert!(ok, "a build's transient heap exceeded two chunks");
+        assert!(
+            ok,
+            "a build's transient heap exceeded its bound or grew with the rows"
+        );
         return;
     }
     if let Some(seconds) = flag("--workload") {

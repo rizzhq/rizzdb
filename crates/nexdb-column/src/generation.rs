@@ -200,7 +200,7 @@ impl GenerationBuild {
 mod tests {
     use std::collections::BTreeMap;
 
-    use nexdb_core::Value;
+    use nexdb_core::{RowId, Value};
     use proptest::prelude::*;
 
     use super::*;
@@ -337,13 +337,14 @@ mod tests {
         let (expected, _) = root.merge_scan(ts(t), &all, None, &Overlay::new());
         let mut cursor = root.merge_cursor(ts(t));
         let mut got = Vec::new();
-        loop {
+        // Every call makes progress, so the calls are bounded by the rows and entries.
+        let mut calls = 0;
+        while !cursor.is_done() {
             let chunk = cursor.next_chunk(size);
             prop_assert!(chunk.len() <= size);
-            if chunk.is_empty() {
-                break;
-            }
             got.extend(chunk);
+            calls += 1;
+            prop_assert!(calls <= 2 * (root.segment.len() + root.version_count()) + 1);
         }
         prop_assert!(cursor.next_chunk(size).is_empty(), "done stays done");
         prop_assert_eq!(
@@ -362,7 +363,9 @@ mod tests {
         /// Phase 14 item 1: `merge_cursor` chunks concatenated equal `merge_scan` at every
         /// covered snapshot and random chunk sizes, over random histories with run merges,
         /// compactions and rewrites (swapped in at random points), from the final root and
-        /// from roots loaded earlier.
+        /// from roots loaded earlier; and cursors opened mid-history, read one chunk per
+        /// later step while the writer appends, merges runs and swaps generations, equal the
+        /// `merge_scan` of their root taken when they were opened (review L4).
         #[test]
         fn merge_cursor_equals_merge_scan(
             base in prop::collection::vec(row("[a-d]{0,2}"), 0..40),
@@ -380,9 +383,16 @@ mod tests {
             // Covered snapshots start at the lower bound (raised by every swap).
             let mut lower = 5;
             let mut saved: Vec<(DeltaRoot, u64, u64)> = Vec::new();
+            let all: Vec<usize> = (0..TYPES.len()).collect();
+            // Open cursors: the cursor, its chunk size, the rows read so far, the expected rows.
+            type Open = (crate::MergeCursor, usize, Vec<(RowId, Vec<Value>)>, Vec<(RowId, Vec<Value>)>);
+            let mut open: Vec<Open> = Vec::new();
             for (k, commit) in commits.iter().enumerate() {
                 let last = 6 + k as u64;
                 apply(&mut live, &mut d, commit, last);
+                for (cursor, size, got, _) in &mut open {
+                    got.extend(cursor.next_chunk(*size));
+                }
                 let (step, h) = steps[k];
                 let h = ts(h.min(last));
                 let generation = live.generation() + 1;
@@ -412,8 +422,23 @@ mod tests {
                         lower = lower.max(h.get());
                     }
                     4 => saved.push((live.root(), lower, last)),
+                    5 | 6 => {
+                        let root = live.root();
+                        let t = ts(lower + steps[k].1 % (last + 2 - lower));
+                        let (expected, _) = root.merge_scan(t, &all, None, &Overlay::new());
+                        let size = sizes[k % sizes.len()];
+                        let mut cursor = root.merge_cursor(t);
+                        let got = cursor.next_chunk(size);
+                        open.push((cursor, size, got, expected.rows()));
+                    }
                     _ => {}
                 }
+            }
+            for (mut cursor, size, mut got, expected) in open {
+                while !cursor.is_done() {
+                    got.extend(cursor.next_chunk(size));
+                }
+                prop_assert_eq!(got, expected);
             }
             let last = 5 + commits.len() as u64;
             saved.push((live.root(), lower, last));

@@ -217,10 +217,15 @@ impl ProjectionWriter {
 
 /// The projected values of `row`.
 pub(crate) fn project(columns: &[ColumnId], row: &Row) -> Vec<Value> {
-    columns
-        .iter()
-        .map(|c| row.values()[c.index()].clone())
-        .collect()
+    let mut out = Vec::with_capacity(columns.len());
+    project_into(columns, row, &mut out);
+    out
+}
+
+/// [`project`] into a reused vector (cleared first).
+pub(crate) fn project_into(columns: &[ColumnId], row: &Row, out: &mut Vec<Value>) {
+    out.clear();
+    out.extend(columns.iter().map(|c| row.values()[c.index()].clone()));
 }
 
 impl SyncWriter for ProjectionWriter {
@@ -418,8 +423,7 @@ impl EngineInner {
             }
             let chunk = authority.scan_chunk(ts, after, self.work_batch())?;
             for (id, _, row) in &chunk.rows {
-                projected.clear();
-                projected.extend(def.columns.iter().map(|c| row.values()[c.index()].clone()));
+                project_into(&def.columns, row, &mut projected);
                 builder.push(*id, &projected);
             }
             drop(chunk.rows);
