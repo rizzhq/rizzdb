@@ -896,13 +896,16 @@ pub enum ComponentEdit {
         /// The table's next row sequence at `ts`.
         next_sequence: u64,
     },
-    /// LSM entries only (13b; review 13a-2.5): the runs are put at the **front** of their
-    /// trees' level 0, `replay_from = max(replay_from, ts)`, `next_sequence = max(..,
-    /// next_sequence)`, `live_bytes` = the given value. Within one edit, `rows` and `keys` list
-    /// runs **oldest first** (freeze order), so the newest ends up first in level 0; edits of
-    /// one table are applied in freeze order too. Applied to a missing entry it creates an LSM
-    /// entry with empty trees (and `replay_from = 0`) first. Every added run must lie in
-    /// `(replay_from, ts]` (`min_ts > replay_from`, `max_ts ≤ ts`) and `ts ≥ replay_from`.
+    /// An existing LSM entry only (13b; review 13a-2.5; 13b's resolution of the 13a open
+    /// item: a table without an entry gets its first entry only from a checkpoint's
+    /// `Replace(TableComponent::Lsm)`). Runs the entry already names (by `FileId`) are skipped
+    /// (a flush install may have named them between the checkpoint's write and its install);
+    /// the others are put at the **front** of their trees' level 0, and must lie in
+    /// `(replay_from, ts]` (`min_ts > replay_from`, `max_ts ≤ ts`). Within one edit, `rows` and
+    /// `keys` list runs **oldest first** (freeze order), so the newest ends up first in level
+    /// 0. If `ts ≥ replay_from`: `replay_from = ts`, `next_sequence = max(.., next_sequence)`,
+    /// `live_bytes` = the given value; below it (a newer flush install already moved them)
+    /// the three are kept, which requires every run to be skipped.
     AddL0Runs {
         /// New row-tree runs, oldest first.
         rows: Vec<RunRef>,
@@ -915,6 +918,76 @@ pub enum ComponentEdit {
         /// The authority's live bytes at `ts`.
         live_bytes: u64,
     },
+    /// An existing LSM entry only (13b compactions and trivial moves, item 5): in tree `tree`,
+    /// the `removed` runs (with their levels) are taken out and `added` is put into `level` (by
+    /// key for levels ≥ 1; for level 0 at the place of the first removed level-0 run, the front
+    /// if none). `replay_from`, `next_sequence` and `live_bytes` are kept. Stale (a removed run
+    /// is not at its level) is an error; the caller also checks `nexdb_lsm`'s deeper staleness
+    /// rule (`LevelEdit::is_current`) under the same manifest mutex.
+    ApplyLevelEdit {
+        /// The tree.
+        tree: LsmTreeKind,
+        /// Runs removed, with their levels.
+        removed: Vec<(usize, FileId)>,
+        /// The level the runs are added to.
+        level: usize,
+        /// Runs added.
+        added: Vec<RunRef>,
+    },
+}
+
+/// One of an LSM entry's two trees.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LsmTreeKind {
+    /// The row tree (`RowId → row`).
+    Rows,
+    /// The key tree (primary key → `RowId`).
+    Keys,
+}
+
+/// `tree` with a level edit applied (see [`ComponentEdit::ApplyLevelEdit`]).
+fn apply_level_edit(
+    tree: &LsmTree,
+    removed: &[(usize, FileId)],
+    level: usize,
+    added: &[RunRef],
+) -> std::result::Result<LsmTree, String> {
+    if level >= MAX_LSM_LEVELS {
+        return Err(format!(
+            "output level {level} beyond {}",
+            MAX_LSM_LEVELS - 1
+        ));
+    }
+    let mut levels = tree.levels.clone();
+    levels.resize_with(MAX_LSM_LEVELS, Vec::new);
+    let mut l0_at: Option<usize> = None;
+    for (l, id) in removed {
+        let runs = levels
+            .get_mut(*l)
+            .ok_or_else(|| format!("stale edit: removed level {l} beyond the tree"))?;
+        let i = runs
+            .iter()
+            .position(|r| r.file.id == *id)
+            .ok_or_else(|| format!("stale edit: run {} is not in level {l}", id.0))?;
+        runs.remove(i);
+        if *l == 0 {
+            l0_at = Some(l0_at.map_or(i, |a| a.min(i)));
+        }
+    }
+    let target = &mut levels[level];
+    if level == 0 {
+        let at = l0_at.unwrap_or(0);
+        target.splice(at..at, added.iter().cloned());
+    } else {
+        target.extend(added.iter().cloned());
+        target.sort_by(|a, b| a.min_key.cmp(&b.min_key));
+    }
+    let depth = levels
+        .iter()
+        .rposition(|l| !l.is_empty())
+        .map_or(1, |d| d + 1);
+    levels.truncate(depth);
+    Ok(LsmTree { levels })
 }
 
 impl ComponentEdit {
@@ -940,13 +1013,15 @@ impl ComponentEdit {
                         c.table()
                     ));
                 }
-                if !matches!(c, TableComponent::FullState(_)) {
-                    return Err(format!(
-                        "Replace of table {table} with a non-full-state entry"
-                    ));
-                }
                 if matches!(current, Some(TableComponent::Lsm(_))) {
                     return Err(format!("Replace of LSM table {table}"));
+                }
+                // 13b: an LSM table's first entry is a checkpoint's creating `Replace`; an
+                // existing entry is only ever edited.
+                if matches!(c, TableComponent::Lsm(_)) && current.is_some() {
+                    return Err(format!(
+                        "Replace of table {table} with an LSM entry over an existing entry"
+                    ));
                 }
                 c.clone()
             }
@@ -970,28 +1045,39 @@ impl ComponentEdit {
                 live_bytes,
             } => {
                 let mut e = match current {
-                    None => LsmEntry {
-                        table,
-                        replay_from: Timestamp::ZERO,
-                        next_sequence: 0,
-                        live_bytes: 0,
-                        rows: LsmTree::default(),
-                        keys: LsmTree::default(),
-                    },
+                    None => {
+                        return Err(format!("AddL0Runs of table {table} without an entry"));
+                    }
                     Some(TableComponent::Lsm(e)) => e.clone(),
                     Some(TableComponent::FullState(_)) => {
                         return Err(format!("AddL0Runs to full-state table {table}"));
                     }
                 };
+                let named: std::collections::HashSet<FileId> = e
+                    .rows
+                    .runs()
+                    .chain(e.keys.runs())
+                    .map(|r| r.file.id)
+                    .collect();
+                let rows: Vec<RunRef> = rows
+                    .iter()
+                    .filter(|r| !named.contains(&r.file.id))
+                    .cloned()
+                    .collect();
+                let keys: Vec<RunRef> = keys
+                    .iter()
+                    .filter(|r| !named.contains(&r.file.id))
+                    .cloned()
+                    .collect();
                 // The runs hold exactly the records in `(old replay_from, ts]` (review of item
                 // 1): anything else would be replayed twice or lost.
                 let old = e.replay_from;
-                if *ts < old {
+                if *ts < old && !(rows.is_empty() && keys.is_empty()) {
                     return Err(format!(
                         "AddL0Runs of table {table} at {ts} below its replay_from {old}"
                     ));
                 }
-                for run in rows.iter().chain(keys) {
+                for run in rows.iter().chain(&keys) {
                     if run.max_ts > *ts {
                         return Err(format!(
                             "AddL0Runs of table {table}: run {} max_ts {} above {ts}",
@@ -1005,15 +1091,38 @@ impl ComponentEdit {
                         ));
                     }
                 }
-                for (tree, added) in [(&mut e.rows, rows), (&mut e.keys, keys)] {
+                for (tree, added) in [(&mut e.rows, &rows), (&mut e.keys, &keys)] {
                     if tree.levels.is_empty() {
                         tree.levels.push(Vec::new());
                     }
                     tree.levels[0].splice(0..0, added.iter().rev().cloned());
                 }
-                e.replay_from = e.replay_from.max(*ts);
-                e.next_sequence = e.next_sequence.max(*next_sequence);
-                e.live_bytes = *live_bytes;
+                if *ts >= old {
+                    e.replay_from = *ts;
+                    e.next_sequence = e.next_sequence.max(*next_sequence);
+                    e.live_bytes = *live_bytes;
+                }
+                TableComponent::Lsm(e)
+            }
+            ComponentEdit::ApplyLevelEdit {
+                tree,
+                removed,
+                level,
+                added,
+            } => {
+                let mut e = match current {
+                    Some(TableComponent::Lsm(e)) => e.clone(),
+                    Some(TableComponent::FullState(_)) => {
+                        return Err(format!("level edit of full-state table {table}"));
+                    }
+                    None => return Err(format!("level edit of table {table} without an entry")),
+                };
+                let t = match tree {
+                    LsmTreeKind::Rows => &mut e.rows,
+                    LsmTreeKind::Keys => &mut e.keys,
+                };
+                *t = apply_level_edit(t, removed, *level, added)
+                    .map_err(|r| format!("table {table} {tree:?} tree: {r}"))?;
                 TableComponent::Lsm(e)
             }
         };

@@ -6,7 +6,8 @@ use std::time::Duration;
 use nexdb_core::{Error, Result, Timestamp};
 
 use crate::codec::{
-    FORMAT_1, KIND_CATALOG, KIND_COMMIT, KIND_VERSION, decode_record, encode_record,
+    CATALOG_KIND_VERSION_2, FORMAT_1, KIND_CATALOG, KIND_COMMIT, KIND_VERSION, decode_record,
+    encode_record,
 };
 use crate::probe::{Phase, PhaseProbe, mark};
 use crate::record::Record;
@@ -209,7 +210,9 @@ fn plausible_frame(data: &[u8], pos: usize, last_ts: Timestamp, header: &Segment
         && pos + FRAME_HEADER + len <= data.len()
         && p[0] == header.format
         && (p[1] == KIND_COMMIT || p[1] == KIND_CATALOG)
-        && (header.format == FORMAT_1 || p[2] == KIND_VERSION)
+        && (header.format == FORMAT_1
+            || p[2] == KIND_VERSION
+            || (p[1] == KIND_CATALOG && p[2] == CATALOG_KIND_VERSION_2))
         && u64::from_le_bytes(ts) > last_ts.get()
 }
 
@@ -1605,6 +1608,7 @@ mod tests {
                     nullable: false,
                 }],
                 primary_key: ColumnId::ZERO,
+                storage: Default::default(),
             }),
         });
         let commit = |ts: u64| {

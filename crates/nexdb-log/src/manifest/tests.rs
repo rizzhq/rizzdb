@@ -844,17 +844,44 @@ fn edits_apply_to_the_current_entry() {
     assert_eq!(edit.apply(t, None), Ok(full.clone()));
     assert_eq!(edit.apply(t, Some(&full)), Ok(full.clone()));
     assert!(edit.apply(TableId::new(5), None).is_err());
-    let lsm = ComponentEdit::AddL0Runs {
-        rows: vec![],
-        keys: vec![],
-        ts: Timestamp::new(3),
-        next_sequence: 1,
+    // 13b: an LSM entry is created only by a `Replace(Lsm)` on a missing entry.
+    let lsm = TableComponent::Lsm(LsmEntry {
+        table: t,
+        replay_from: Timestamp::ZERO,
+        next_sequence: 0,
         live_bytes: 0,
-    }
-    .apply(t, None)
-    .unwrap();
+        rows: LsmTree::default(),
+        keys: LsmTree::default(),
+    });
+    assert_eq!(
+        ComponentEdit::Replace(lsm.clone()).apply(t, None),
+        Ok(lsm.clone())
+    );
     assert!(edit.apply(t, Some(&lsm)).is_err());
-    assert!(ComponentEdit::Replace(lsm.clone()).apply(t, None).is_err());
+    assert!(
+        ComponentEdit::Replace(lsm.clone())
+            .apply(t, Some(&lsm))
+            .unwrap_err()
+            .contains("Replace of LSM table")
+    );
+    assert!(
+        ComponentEdit::Replace(lsm.clone())
+            .apply(t, Some(&full))
+            .unwrap_err()
+            .contains("over an existing entry")
+    );
+    assert!(
+        ComponentEdit::AddL0Runs {
+            rows: vec![],
+            keys: vec![],
+            ts: Timestamp::new(3),
+            next_sequence: 1,
+            live_bytes: 0,
+        }
+        .apply(t, None)
+        .unwrap_err()
+        .contains("without an entry")
+    );
 
     // RaiseReplayFrom: max of both fields, files kept; needs an entry.
     let raise = |ts, next_sequence| ComponentEdit::RaiseReplayFrom {
@@ -875,8 +902,8 @@ fn edits_apply_to_the_current_entry() {
     );
     assert!(raise(8, 6).apply(t, None).is_err());
 
-    // AddL0Runs: creates the entry, runs listed oldest first end up newest first; a later edit
-    // goes in front of the earlier one.
+    // AddL0Runs on the created entry: runs listed oldest first end up newest first; a later
+    // edit goes in front of the earlier one.
     let add = |rows: Vec<RunRef>, keys: Vec<RunRef>, ts| ComponentEdit::AddL0Runs {
         rows,
         keys,
@@ -889,7 +916,7 @@ fn edits_apply_to_the_current_entry() {
         vec![run_ref(3, 2, 4)],
         4,
     )
-    .apply(t, None)
+    .apply(t, Some(&lsm))
     .unwrap();
     let second = add(vec![run_ref(4, 5, 6)], vec![], 6)
         .apply(t, Some(&first))
@@ -911,7 +938,14 @@ fn edits_apply_to_the_current_entry() {
         |edit: ComponentEdit, current: &TableComponent| edit.apply(t, Some(current)).unwrap_err();
     assert!(err(add(vec![run_ref(5, 7, 7)], vec![], 6), &second).contains("max_ts 7 above 6"));
     assert!(err(add(vec![], vec![run_ref(5, 7, 8)], 7), &second).contains("max_ts 8 above 7"));
-    assert!(err(add(vec![], vec![], 5), &second).contains("at 5 below its replay_from 6"));
+    assert!(
+        err(add(vec![run_ref(5, 7, 7)], vec![], 5), &second)
+            .contains("at 5 below its replay_from 6")
+    );
+    assert_eq!(
+        add(vec![], vec![], 5).apply(t, Some(&second)),
+        Ok(second.clone())
+    );
     assert!(
         err(add(vec![run_ref(5, 6, 7)], vec![], 7), &second)
             .contains("min_ts 6 not above replay_from 6")
@@ -927,6 +961,104 @@ fn edits_apply_to_the_current_entry() {
     );
     assert!(add(vec![], vec![], 6).apply(t, Some(&second)).is_ok());
     assert!(err(add(vec![run_ref(5, 1, 3)], vec![], 6), &full).contains("full-state"));
+    // Runs the entry already names are skipped (a flush install named them between a
+    // checkpoint's write and its install); below `replay_from` with nothing left to add the
+    // edit keeps `replay_from`, `next_sequence` and `live_bytes`.
+    let stale = add(vec![run_ref(2, 1, 4)], vec![run_ref(3, 2, 4)], 4)
+        .apply(t, Some(&second))
+        .unwrap();
+    assert_eq!(stale, second);
+    let mixed = add(vec![run_ref(4, 5, 6), run_ref(6, 7, 8)], vec![], 8)
+        .apply(t, Some(&second))
+        .unwrap();
+    let TableComponent::Lsm(m) = &mixed else {
+        panic!("not LSM")
+    };
+    assert_eq!(ids(&m.rows.levels[0]), [6, 4, 2, 1]);
+    assert_eq!((m.replay_from, m.live_bytes), (Timestamp::new(8), 800));
+    assert!(
+        err(
+            add(vec![run_ref(4, 5, 6), run_ref(7, 7, 7)], vec![], 5),
+            &second
+        )
+        .contains("at 5 below its replay_from 6")
+    );
+
+    // ApplyLevelEdit: removes inputs, adds outputs by key (levels ≥ 1) or at the first removed
+    // level-0 place; stale and full-state edits are rejected; the other tree is untouched.
+    let keyed = |id, min: &[u8], max: &[u8]| RunRef {
+        min_key: min.into(),
+        max_key: max.into(),
+        ..run_ref(id, 1, 4)
+    };
+    let level_edit =
+        |tree, removed: Vec<(usize, u64)>, level, added| ComponentEdit::ApplyLevelEdit {
+            tree,
+            removed: removed.into_iter().map(|(l, id)| (l, FileId(id))).collect(),
+            level,
+            added,
+        };
+    let compacted = level_edit(
+        LsmTreeKind::Rows,
+        vec![(0, 4), (0, 2), (0, 1)],
+        1,
+        vec![keyed(11, b"m", b"z"), keyed(10, b"a", b"l")],
+    )
+    .apply(t, Some(&second))
+    .unwrap();
+    let TableComponent::Lsm(c) = &compacted else {
+        panic!("not LSM")
+    };
+    assert!(c.rows.levels[0].is_empty());
+    assert_eq!(ids(&c.rows.levels[1]), [10, 11]);
+    assert_eq!(c.keys, e.keys);
+    assert_eq!(
+        (c.replay_from, c.next_sequence, c.live_bytes),
+        (e.replay_from, e.next_sequence, e.live_bytes)
+    );
+    let gc = level_edit(LsmTreeKind::Rows, vec![(0, 2)], 0, vec![run_ref(12, 1, 4)])
+        .apply(t, Some(&second))
+        .unwrap();
+    let TableComponent::Lsm(g) = &gc else {
+        panic!("not LSM")
+    };
+    assert_eq!(ids(&g.rows.levels[0]), [4, 12, 1]);
+    let moved = level_edit(LsmTreeKind::Keys, vec![(0, 3)], 2, vec![run_ref(3, 2, 4)])
+        .apply(t, Some(&second))
+        .unwrap();
+    let TableComponent::Lsm(mv) = &moved else {
+        panic!("not LSM")
+    };
+    assert_eq!(mv.keys.levels.len(), 3);
+    assert_eq!(ids(&mv.keys.levels[2]), [3]);
+    assert!(
+        err(
+            level_edit(LsmTreeKind::Keys, vec![(0, 2)], 1, vec![]),
+            &second
+        )
+        .contains("stale")
+    );
+    assert!(err(level_edit(LsmTreeKind::Rows, vec![], 7, vec![]), &second).contains("beyond"));
+    assert!(err(level_edit(LsmTreeKind::Rows, vec![], 1, vec![]), &full).contains("full-state"));
+    assert!(
+        level_edit(LsmTreeKind::Rows, vec![], 1, vec![])
+            .apply(t, None)
+            .unwrap_err()
+            .contains("without an entry")
+    );
+    // A result breaking a level rule (overlapping runs in level 1) is rejected.
+    assert!(
+        err(
+            level_edit(
+                LsmTreeKind::Rows,
+                vec![],
+                1,
+                vec![keyed(10, b"a", b"m"), keyed(11, b"k", b"z")]
+            ),
+            &second
+        )
+        .contains("overlapping")
+    );
 
     // The applied entries encode in a manifest.
     let m = ManifestV2 {

@@ -1,0 +1,803 @@
+//! `LsmAuthority` unit tests (Phase 13b test plan, item 5): the authority-equivalence proptest
+//! against the reference authority, driven through the test hooks (freeze, flush, compaction,
+//! checkpoints, GC prunes); `get_by_key`'s excluded-reader rule; more than `max_frozen` frozen
+//! memtables; the retained log's coarsening; the dirty rule; the lost-run scenario.
+
+// Helpers outside #[test] functions are not covered by allow-unwrap-in-tests.
+#![allow(clippy::unwrap_used)]
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use nexdb_core::{ColumnDef, DataType, TableId, TableStorage};
+use nexdb_log::{RowMutation, SimVfs};
+use proptest::prelude::*;
+use rand::{Rng, SeedableRng};
+use rand_chacha::ChaCha8Rng;
+
+use super::*;
+use crate::authority::{Prev, scan_in_chunks};
+use crate::reference::RefAuthority;
+
+const KEYS: i64 = 12;
+
+fn def() -> TableDef {
+    TableDef {
+        id: TableId::new(3),
+        name: "t".to_owned(),
+        columns: vec![
+            ColumnDef {
+                name: "k".to_owned(),
+                data_type: DataType::Int64,
+                nullable: false,
+            },
+            ColumnDef {
+                name: "v".to_owned(),
+                data_type: DataType::Text,
+                nullable: true,
+            },
+        ],
+        primary_key: ColumnId::ZERO,
+        storage: TableStorage::Lsm,
+    }
+}
+
+fn tiny() -> LsmConfig {
+    LsmConfig {
+        memory_budget: 1 << 20,
+        block_bytes: 128,
+        run_target_bytes: 512,
+        level_base_bytes: 1_024,
+        level_ratio: 2,
+        l0_trigger: 2,
+        memtable_bytes: Some(2_048),
+        ..LsmConfig::default()
+    }
+}
+
+/// `tiny` with memtables that never freeze on their own (deterministic tests).
+fn roomy() -> LsmConfig {
+    LsmConfig {
+        memtable_bytes: Some(1 << 20),
+        ..tiny()
+    }
+}
+
+fn ts(t: u64) -> Timestamp {
+    Timestamp::new(t)
+}
+
+fn row(k: i64, v: u64) -> Row {
+    let text = if v.is_multiple_of(5) {
+        Value::Null
+    } else {
+        Value::text(&"x".repeat((v % 9) as usize))
+    };
+    Row::new(vec![Value::Int64(k), text])
+}
+
+/// An LSM authority and its manifest over a fresh `SimVfs` database.
+struct Fixture {
+    vfs: Arc<dyn Vfs>,
+    manifest: std::sync::Mutex<Checkpointer>,
+    lsm: LsmAuthority,
+    env: Arc<LsmEnv>,
+    locks: Arc<LockStats>,
+    config: LsmConfig,
+}
+
+impl Fixture {
+    fn new(config: LsmConfig) -> Self {
+        let vfs: Arc<dyn Vfs> = Arc::new(SimVfs::new(7));
+        let checkpointer = nexdb_log::checkpoint::bootstrap(vfs.clone(), None).unwrap();
+        let env = LsmEnv::new(vfs.clone(), checkpointer.retire_queue(), &config);
+        let locks = Arc::new(LockStats::new(false));
+        let lsm =
+            LsmAuthority::new(def(), ts(0), 0, &config, env.clone(), locks.clone()).with_batch(3);
+        lsm.start_storage();
+        Self {
+            vfs,
+            manifest: std::sync::Mutex::new(checkpointer),
+            lsm,
+            env,
+            locks,
+            config,
+        }
+    }
+
+    /// The engine checkpoint's protocol for this one table at `c` (= `applied`): capture,
+    /// `write_checkpoint` for a dirty ticket (its runs are never the checkpoint's files), the
+    /// edit applied to the current entry, install, `installed`. Returns the edit.
+    fn checkpoint(&self, next_sequence: u64) -> ComponentEdit {
+        let c = self.lsm.coverage().upper;
+        let ticket = self.lsm.begin_checkpoint(c, next_sequence);
+        let edit = if ticket.dirty {
+            let mut files = ComponentFiles::new(&self.manifest, &*self.vfs, None);
+            let edit = self.lsm.write_checkpoint(&ticket, c, &mut files).unwrap();
+            assert!(files.created().is_empty(), "flush outputs are the flush's");
+            edit
+        } else {
+            ComponentEdit::RaiseReplayFrom {
+                ts: c,
+                next_sequence,
+            }
+        };
+        self.install(&edit);
+        edit
+    }
+
+    fn install(&self, edit: &ComponentEdit) {
+        let id = self.lsm.def.id;
+        let (mut m, _rank) = lock_manifest(&self.manifest);
+        let mut next = m.current().clone();
+        let entry = edit.apply(id, next.tables.get(&id)).unwrap();
+        next.tables.insert(id, entry);
+        m.install(next).unwrap();
+        self.lsm.installed(&m.current().tables[&id]);
+    }
+
+    fn entry(&self) -> Option<LsmEntry> {
+        match lock_manifest(&self.manifest)
+            .0
+            .current()
+            .tables
+            .get(&self.lsm.def.id)
+        {
+            Some(TableComponent::Lsm(e)) => Some(e.clone()),
+            _ => None,
+        }
+    }
+
+    /// A recovery-style open of the current manifest entry.
+    fn reopen(&self) -> LsmAuthority {
+        let entry = self.entry().expect("an entry");
+        LsmAuthority::open(
+            def(),
+            ts(0),
+            &entry,
+            &self.config,
+            self.env.clone(),
+            self.locks.clone(),
+        )
+        .unwrap()
+    }
+}
+
+/// Applies one commit to both authorities with the `prev`s read from the reference.
+fn commit(
+    authorities: &[&dyn Authority],
+    reference: &RefAuthority,
+    at: Timestamp,
+    mutations: &[RowMutation],
+) {
+    let now = reference.coverage().upper;
+    let prevs: Vec<Option<(u32, Value)>> = mutations
+        .iter()
+        .map(|m| {
+            let old = reference.get(now, m.row_id).unwrap()?;
+            let len = u32::try_from(nexdb_log::codec::row_len(&old)).unwrap();
+            Some((len, old.values()[0].clone()))
+        })
+        .collect();
+    let applied: Vec<Applied<'_>> = mutations
+        .iter()
+        .zip(&prevs)
+        .map(|(m, p)| Applied {
+            mutation: m,
+            prev: p.as_ref().map(|(len, key)| Prev { len: *len, key }),
+        })
+        .collect();
+    for a in authorities {
+        a.apply(at, &applied);
+    }
+}
+
+fn put(seq: u64, row: Row) -> RowMutation {
+    RowMutation {
+        table: TableId::new(3),
+        row_id: row_id(seq),
+        op: MutationOp::Put(row),
+    }
+}
+
+fn delete(seq: u64) -> RowMutation {
+    RowMutation {
+        table: TableId::new(3),
+        row_id: row_id(seq),
+        op: MutationOp::Delete,
+    }
+}
+
+/// Every read of exit criterion 2 at `t`, equal on both authorities.
+fn assert_reads_equal(lsm: &dyn Authority, reference: &RefAuthority, t: Timestamp, seqs: u64) {
+    for s in 0..seqs {
+        assert_eq!(
+            lsm.get(t, row_id(s)).unwrap(),
+            reference.get(t, row_id(s)).unwrap(),
+            "get({s}) at {t}"
+        );
+    }
+    for k in -1..=KEYS {
+        let key = Value::Int64(k);
+        assert_eq!(
+            lsm.key_owner(t, &key).unwrap(),
+            reference.key_owner(t, &key).unwrap(),
+            "key_owner({k}) at {t}"
+        );
+        assert_eq!(
+            lsm.get_by_key(t, &key).unwrap(),
+            reference.get_by_key(t, &key).unwrap(),
+            "get_by_key({k}) at {t}"
+        );
+    }
+    for max in 1..=5 {
+        assert_eq!(
+            scan_in_chunks(lsm, t, max).unwrap(),
+            scan_in_chunks(reference, t, max).unwrap(),
+            "scan in chunks of {max} at {t}"
+        );
+    }
+    // Every chunk returns only visible rows in RowId order, and resumes after its last key.
+    let first = lsm.scan_chunk(t, None, 2).unwrap();
+    assert!(first.rows.windows(2).all(|w| w[0].0 < w[1].0));
+    let ranges = [
+        KeyRange::all(),
+        KeyRange {
+            lower: Bound::Included(Value::Int64(3)),
+            upper: Bound::Excluded(Value::Int64(9)),
+        },
+        KeyRange {
+            lower: Bound::Excluded(Value::Int64(5)),
+            upper: Bound::Unbounded,
+        },
+        KeyRange {
+            lower: Bound::Unbounded,
+            upper: Bound::Included(Value::Int64(4)),
+        },
+    ];
+    for r in &ranges {
+        assert_eq!(
+            lsm.scan_key_range(t, r).unwrap(),
+            reference.scan_key_range(t, r).unwrap(),
+            "scan_key_range({r:?}) at {t}"
+        );
+    }
+}
+
+fn assert_gc_state_equal(
+    lsm: &dyn Authority,
+    reference: &RefAuthority,
+    seqs: u64,
+    horizon: Timestamp,
+) {
+    let ids: Vec<RowId> = (0..seqs).map(row_id).collect();
+    for max in [1, 3, 1_000] {
+        assert_eq!(
+            lsm.retained_values(horizon, ColumnId::new(1), &ids, max)
+                .unwrap(),
+            reference
+                .retained_values(horizon, ColumnId::new(1), &ids, max)
+                .unwrap(),
+            "retained_values at {horizon} max {max}"
+        );
+    }
+    let c = lsm.coverage();
+    assert_eq!(c, reference.coverage());
+    for (v, k) in [(c.lower, c.upper), (c.lower, horizon), (horizon, c.upper)] {
+        assert_eq!(
+            lsm.retained_bytes(v, k),
+            reference.retained_bytes(v, k),
+            "retained_bytes({v}, {k})"
+        );
+    }
+    assert_eq!(lsm.live_bytes(), reference.live_bytes());
+}
+
+/// One random history: commits (inserts, updates, deletes, a delete and an insert of one key in
+/// one commit), freezes, flushes, compactions of either tree, checkpoints, GC prunes; after
+/// every step every read at three covered snapshots and the GC-dependent results are equal.
+fn run_equivalence(seed: u64, steps: usize) -> BTreeMap<&'static str, usize> {
+    let mut rng = ChaCha8Rng::seed_from_u64(seed);
+    let f = Fixture::new(tiny());
+    let reference = RefAuthority::new(def(), ts(0), 0, f.locks.clone()).with_batch(3);
+    let mut now = 0u64;
+    let mut kinds = BTreeMap::<&str, usize>::new();
+    for step in 0..steps {
+        let roll = rng.random_range(0..100);
+        let kind = match roll {
+            0..60 => {
+                now += 1;
+                let t = ts(now);
+                let prev = ts(now - 1);
+                let mut muts = Vec::new();
+                let mut touched = std::collections::BTreeSet::new();
+                for _ in 0..rng.random_range(1..=3) {
+                    let k = rng.random_range(0..KEYS);
+                    let key = Value::Int64(k);
+                    let owner = reference.get_by_key(prev, &key).unwrap();
+                    match owner {
+                        Some((id, _)) if touched.contains(&id.sequence) => {}
+                        Some((id, _)) => {
+                            touched.insert(id.sequence);
+                            match rng.random_range(0..3) {
+                                0 => muts.push(put(id.sequence, row(k, rng.random()))),
+                                1 => muts.push(delete(id.sequence)),
+                                _ => {
+                                    // Delete and re-insert the key in one commit.
+                                    muts.push(delete(id.sequence));
+                                    let s = reference.allocate_sequence();
+                                    assert_eq!(f.lsm.allocate_sequence(), s);
+                                    touched.insert(s);
+                                    muts.push(put(s, row(k, rng.random())));
+                                }
+                            }
+                        }
+                        None => {
+                            if muts.iter().any(|m: &RowMutation| {
+                                matches!(&m.op, MutationOp::Put(r) if r.values()[0] == key)
+                            }) {
+                                continue;
+                            }
+                            let s = reference.allocate_sequence();
+                            assert_eq!(f.lsm.allocate_sequence(), s);
+                            touched.insert(s);
+                            muts.push(put(s, row(k, rng.random())));
+                        }
+                    }
+                }
+                muts.sort_by_key(|m| m.row_id);
+                commit(&[&f.lsm, &reference], &reference, t, &muts);
+                "commit"
+            }
+            60..68 => {
+                // A commit that does not touch the table.
+                now += 1;
+                f.lsm.apply(ts(now), &[]);
+                reference.apply(ts(now), &[]);
+                "empty"
+            }
+            68..76 => {
+                f.lsm.freeze();
+                "freeze"
+            }
+            76..84 => {
+                f.lsm.flush_oldest(&f.manifest).unwrap();
+                "flush"
+            }
+            84..90 => {
+                let tree = if rng.random() { Tree::Rows } else { Tree::Keys };
+                if f.lsm.compact(tree, &f.manifest).unwrap() {
+                    "compaction"
+                } else {
+                    "no compaction"
+                }
+            }
+            90..94 => {
+                f.checkpoint(f.lsm.committed_next.load(Ordering::Relaxed));
+                "checkpoint"
+            }
+            _ => {
+                let lower = f.lsm.coverage().lower.get();
+                let h = ts(rng.random_range(lower..=now));
+                while f.lsm.prune(h, 3).more {}
+                while reference.prune(h, 3).more {}
+                "gc"
+            }
+        };
+        *kinds.entry(kind).or_default() += 1;
+        let c = f.lsm.coverage();
+        let seqs = reference.allocate_sequence();
+        f.lsm.allocate_sequence();
+        for t in [
+            c.lower,
+            ts(rng.random_range(c.lower.get()..=c.upper.get())),
+            c.upper,
+        ] {
+            assert_reads_equal(&f.lsm, &reference, t, seqs);
+        }
+        assert_gc_state_equal(&f.lsm, &reference, seqs, c.lower);
+        let h = ts(rng.random_range(c.lower.get()..=c.upper.get()));
+        assert_gc_state_equal(&f.lsm, &reference, seqs, h);
+        let _ = step;
+    }
+    // The run reached every interesting kind.
+    for k in ["commit", "freeze", "flush", "checkpoint", "gc"] {
+        assert!(kinds.contains_key(k), "seed {seed}: no {k} in {kinds:?}");
+    }
+    // A reopen from the final manifest entry reads what the authority reads at the entry's
+    // replay point once the memtables are flushed: checkpoint (flushing every frozen memtable),
+    // then compare the reopened authority at the checkpoint.
+    f.checkpoint(f.lsm.committed_next.load(Ordering::Relaxed));
+    let reopened = f.reopen();
+    let c = f.lsm.coverage().upper;
+    assert_eq!(reopened.coverage().upper, c);
+    assert_eq!(
+        scan_in_chunks(&reopened, c, 4).unwrap(),
+        scan_in_chunks(&reference, c, 4).unwrap()
+    );
+    assert_eq!(reopened.live_bytes(), reference.live_bytes());
+    kinds
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 24,
+        ..nexdb_model::seed::proptest_config()
+    })]
+
+    /// Exit criterion 2 (authority equivalence), through the authority's test hooks.
+    #[test]
+    fn lsm_authority_equals_the_reference(seed in any::<u64>()) {
+        run_equivalence(seed, 100);
+    }
+}
+
+/// A seeded long run in which compactions do happen (the proptest's runs may be too short).
+#[test]
+fn a_long_history_compacts_and_stays_equal() {
+    let mut compactions = 0;
+    for seed in 0..2 {
+        compactions += run_equivalence(seed, 300)
+            .get("compaction")
+            .copied()
+            .unwrap_or(0);
+    }
+    assert!(compactions > 0, "the long runs compact");
+    // Compactions occur at these settings: drive one deterministically.
+    let f = Fixture::new(tiny());
+    let reference = RefAuthority::new(def(), ts(0), 0, f.locks.clone());
+    f.checkpoint(0); // the creating entry
+    for t in 1..=40u64 {
+        let s = reference.allocate_sequence();
+        f.lsm.allocate_sequence();
+        commit(
+            &[&f.lsm, &reference],
+            &reference,
+            ts(t),
+            &[put(s, row(i64::try_from(t).unwrap(), t))],
+        );
+        if t % 10 == 0 {
+            f.lsm.freeze();
+            f.lsm.flush_oldest(&f.manifest).unwrap();
+        }
+    }
+    assert!(f.lsm.compact(Tree::Rows, &f.manifest).unwrap());
+    assert_eq!(f.lsm.status().compactions, 1);
+    assert_reads_equal(&f.lsm, &reference, ts(40), 41);
+    // The compaction's install edited the durable entry: the inputs are gone from level 0.
+    let entry = f.entry().unwrap();
+    assert!(entry.rows.levels.len() > 1);
+}
+
+/// Spec "Read paths", review 13b-6/13b-2.7: a reader whose pin was excluded (below the
+/// horizon) and whose row version a flush dropped gets `SnapshotTooOld`, never corruption; a
+/// key-tree entry without its row at or above the horizon is `StorageCorrupted`.
+#[test]
+fn get_by_key_reports_an_excluded_reader_and_corruption() {
+    let f = Fixture::new(roomy());
+    let reference = RefAuthority::new(def(), ts(0), 0, f.locks.clone());
+    let s = reference.allocate_sequence();
+    f.lsm.allocate_sequence();
+    for t in 1..=3u64 {
+        commit(
+            &[&f.lsm, &reference],
+            &reference,
+            ts(t),
+            &[put(s, row(1, t))],
+        );
+    }
+    // GC at 3, then a flush drops the versions at 1 and 2 (memtable drop rule, H = 3).
+    while f.lsm.prune(ts(3), 8).more {}
+    assert!(f.lsm.freeze());
+    assert!(f.lsm.flush_oldest(&f.manifest).unwrap());
+    let key = Value::Int64(1);
+    assert_eq!(f.lsm.key_owner(ts(1), &key).unwrap(), Some(row_id(s)));
+    assert!(matches!(
+        f.lsm.get_by_key(ts(1), &key),
+        Err(Error::SnapshotTooOld { requested, horizon }) if requested == ts(1) && horizon == ts(3)
+    ));
+    assert_eq!(
+        f.lsm.get_by_key(ts(3), &key).unwrap(),
+        Some((row_id(s), row(1, 3)))
+    );
+    // A crafted miss: a delete whose `prev` names another key leaves key 1 owned by a
+    // tombstoned row.
+    let m = delete(s);
+    let other = Value::Int64(99);
+    f.lsm.apply(
+        ts(4),
+        &[Applied {
+            mutation: &m,
+            prev: Some(Prev {
+                len: 3,
+                key: &other,
+            }),
+        }],
+    );
+    let Err(Error::StorageCorrupted { file, reason, .. }) = f.lsm.get_by_key(ts(4), &key) else {
+        panic!("a key without its row at or above the horizon is corruption");
+    };
+    assert_eq!(file, "table t");
+    assert!(reason.contains("has no row at 4"), "{reason}");
+    assert!(matches!(
+        f.lsm.scan_key_range(ts(4), &KeyRange::all()),
+        Err(Error::StorageCorrupted { .. })
+    ));
+}
+
+/// Review 13b-8: more than `max_frozen` frozen memtables (the limit is soft): reads stay exact,
+/// flushes take the oldest first and leave level 0 newest first.
+#[test]
+fn more_frozen_memtables_than_max_frozen_read_exactly_and_flush_oldest_first() {
+    let f = Fixture::new(roomy());
+    let reference = RefAuthority::new(def(), ts(0), 0, f.locks.clone());
+    let mut t = 0;
+    for round in 0..5 {
+        for k in 0..3 {
+            t += 1;
+            let s = reference.allocate_sequence();
+            f.lsm.allocate_sequence();
+            commit(
+                &[&f.lsm, &reference],
+                &reference,
+                ts(t),
+                &[put(s, row(round * 3 + k, t))],
+            );
+        }
+        assert!(f.lsm.freeze());
+    }
+    assert_eq!(f.lsm.status().frozen, 5);
+    assert!(f.lsm.status().frozen > f.config.max_frozen);
+    assert_reads_equal(&f.lsm, &reference, ts(t), 15);
+    let mut flushed = Vec::new();
+    while f.lsm.flush_oldest(&f.manifest).unwrap() {
+        let d = std_lock(&f.lsm.durability);
+        flushed.push(d.uninstalled.last().unwrap().freeze_ts);
+        drop(d);
+        assert_reads_equal(&f.lsm, &reference, ts(t), 15);
+    }
+    assert_eq!(flushed, [ts(3), ts(6), ts(9), ts(12), ts(15)]);
+    let status = f.lsm.status();
+    assert_eq!(
+        (status.frozen, status.row_runs[0], status.key_runs[0]),
+        (0, 5, 5)
+    );
+    let l0: Vec<Timestamp> = f
+        .lsm
+        .load()
+        .version
+        .rows()
+        .level(0)
+        .iter()
+        .map(|h| h.props().max_ts)
+        .collect();
+    assert_eq!(l0, [ts(15), ts(12), ts(9), ts(6), ts(3)]);
+    // The creating checkpoint names all five, newest first.
+    let ComponentEdit::Replace(TableComponent::Lsm(e)) = f.checkpoint(15) else {
+        panic!("an entry-less table's checkpoint creates its entry")
+    };
+    assert_eq!(e.rows.levels[0].len(), 5);
+    assert_eq!(f.lsm.status().uninstalled, 0);
+}
+
+/// Spec "Retained bytes" (review 13b-13): with a cap of 8, `prune` coarsens the oldest entries
+/// pairwise, at most `max` merges per hold, down to `cap / 2`; every `cum_at(x)` equals the
+/// exact value at the newest kept timestamp at or below `x` (an undercount of at most the
+/// merged entries' bytes), and the newest entry stays exact.
+#[test]
+fn the_retained_log_coarsens_with_a_cap_of_8() {
+    let mut log = RetainedLog::new(8);
+    let mut exact = Vec::new();
+    let mut cum = 0;
+    for t in 1..=20u64 {
+        log.push(ts(t), t);
+        log.push(ts(t), 1); // one commit, two superseded versions
+        cum += t + 1;
+        exact.push((ts(t), cum));
+    }
+    assert_eq!(log.len(), 20);
+    let mut holds = 0;
+    loop {
+        let merged = log.coarsen(3);
+        assert!(merged <= 3, "at most `max` merges per hold");
+        if merged == 0 {
+            break;
+        }
+        holds += 1;
+    }
+    assert!(holds > 1, "coarsening is spread over holds");
+    assert!(log.len() <= 4, "{}", log.len());
+    let kept: Vec<Timestamp> = log.entries.iter().map(|e| e.0).collect();
+    let exact_at = |x: Timestamp| exact.iter().rev().find(|e| e.0 <= x).map_or(0, |e| e.1);
+    for x in 0..=21u64 {
+        let k = kept.iter().rev().find(|k| **k <= ts(x));
+        let expected = k.map_or(log.popped_cum, |k| exact_at(*k));
+        assert_eq!(log.cum_at(ts(x)), expected, "cum_at({x})");
+        assert!(log.cum_at(ts(x)) <= exact_at(ts(x)));
+    }
+    assert_eq!(log.cum_at(ts(20)), cum);
+    // Popping below a horizon still works after coarsening.
+    assert!(!log.pop(ts(20), 100));
+    assert_eq!(log.cum_at(ts(20)), cum);
+    assert_eq!(log.len(), 0);
+
+    // Through the authority: the cap applies in `prune`, outside the commit section.
+    let f = Fixture::new(roomy());
+    let lsm = f.lsm.with_retained_cap(8);
+    let reference = RefAuthority::new(def(), ts(0), 0, f.locks.clone());
+    let s = reference.allocate_sequence();
+    lsm.allocate_sequence();
+    commit(&[&lsm, &reference], &reference, ts(1), &[put(s, row(1, 1))]);
+    for t in 2..=30u64 {
+        commit(&[&lsm, &reference], &reference, ts(t), &[put(s, row(1, t))]);
+    }
+    assert_eq!(lsm.retained_len(), 29);
+    assert_eq!(
+        lsm.retained_bytes(ts(0), ts(30)),
+        reference.retained_bytes(ts(0), ts(30))
+    );
+    for _ in 0..20 {
+        lsm.prune(ts(0), 4);
+    }
+    assert!(lsm.retained_len() <= 4);
+    let r = reference.retained_bytes(ts(0), ts(30));
+    assert_eq!(
+        lsm.retained_bytes(ts(0), ts(30)),
+        r,
+        "the newest entry stays exact"
+    );
+}
+
+/// Spec "Durability methods" (review of 13b item 1, finding 1): `dirty = needs_write ||
+/// frozen || uninstalled`: an empty entry-less table is dirty and gets an empty creating
+/// `Replace`; a table with an entry and nothing pending is clean; frozen memtables and
+/// uninstalled runs (the re-persist window, before storage starts) make it dirty.
+#[test]
+fn the_dirty_rule_follows_entries_frozen_and_uninstalled_runs() {
+    let f = Fixture::new(roomy());
+    assert!(f.lsm.needs_write());
+    let ticket = f.lsm.begin_checkpoint(ts(0), 0);
+    assert!(ticket.dirty, "an empty entry-less table is dirty");
+    let mut files = ComponentFiles::new(&f.manifest, &*f.vfs, None);
+    let edit = f.lsm.write_checkpoint(&ticket, ts(0), &mut files).unwrap();
+    let ComponentEdit::Replace(TableComponent::Lsm(e)) = &edit else {
+        panic!("{edit:?}")
+    };
+    assert_eq!(e.rows, LsmTree::default());
+    f.install(&edit);
+    assert!(!f.lsm.needs_write());
+    assert!(
+        !f.lsm.begin_checkpoint(ts(0), 0).dirty,
+        "nothing pending: clean"
+    );
+
+    let reference = RefAuthority::new(def(), ts(0), 0, f.locks.clone());
+    let s = reference.allocate_sequence();
+    f.lsm.allocate_sequence();
+    commit(
+        &[&f.lsm, &reference],
+        &reference,
+        ts(1),
+        &[put(s, row(1, 1))],
+    );
+    assert!(f.lsm.freeze());
+    assert!(f.lsm.begin_checkpoint(ts(1), 1).dirty, "a frozen memtable");
+
+    // A recovering authority (storage not started) installs flushes in memory only.
+    let g = Fixture::new(roomy());
+    g.checkpoint(0);
+    g.lsm.storage.store(false, Ordering::Release);
+    let reference = RefAuthority::new(def(), ts(0), 0, g.locks.clone());
+    let s = reference.allocate_sequence();
+    g.lsm.allocate_sequence();
+    commit(
+        &[&g.lsm, &reference],
+        &reference,
+        ts(1),
+        &[put(s, row(1, 1))],
+    );
+    assert!(g.lsm.freeze());
+    assert!(g.lsm.flush_oldest(&g.manifest).unwrap());
+    assert_eq!(g.lsm.status().uninstalled, 1);
+    assert!(g.lsm.active_is_empty());
+    let ticket = g.lsm.begin_checkpoint(ts(1), 1);
+    assert!(ticket.dirty, "uninstalled runs alone make the table dirty");
+    let mut files = ComponentFiles::new(&g.manifest, &*g.vfs, None);
+    let edit = g.lsm.write_checkpoint(&ticket, ts(1), &mut files).unwrap();
+    let ComponentEdit::AddL0Runs {
+        rows, keys, ts: at, ..
+    } = &edit
+    else {
+        panic!("{edit:?}")
+    };
+    assert_eq!((rows.len(), keys.len(), *at), (1, 1, ts(1)));
+    g.install(&edit);
+    assert_eq!(g.lsm.status().uninstalled, 0);
+    assert_eq!(g.reopen().get(ts(1), row_id(s)).unwrap(), Some(row(1, 1)));
+}
+
+/// The lost-run scenario (review of 13b item 1, finding 1; item 5 acceptance) through the
+/// hooks: an entry-less table, a capture at `C`, an in-memory flush of R2 frozen at `f2 > C`
+/// between the capture and the install, the creating `Replace` at `C` (cannot name R2); a
+/// later checkpoint at `C2 > f2` with the table otherwise clean must be dirty and return
+/// `AddL0Runs { [R2], ts: C2 }`, so the manifest names R2 and an authority opened from it
+/// alone (no WAL) reads R2's rows. (End to end with WAL truncation and a crash:
+/// `tests/lsm.rs`.)
+#[test]
+fn the_lost_run_scenario() {
+    let f = Fixture::new(roomy());
+    let reference = RefAuthority::new(def(), ts(0), 0, f.locks.clone());
+    let seq = || {
+        f.lsm.allocate_sequence();
+        reference.allocate_sequence()
+    };
+    let (a, b) = (seq(), seq());
+    commit(
+        &[&f.lsm, &reference],
+        &reference,
+        ts(1),
+        &[put(a, row(1, 1))],
+    );
+    // Capture at C = 1 (freezes R1's memtable).
+    let ticket = f.lsm.begin_checkpoint(ts(1), 1);
+    assert!(ticket.dirty);
+    // Between capture and install: a commit, a freeze at f2 = 2, both memtables flushed in
+    // memory (no entry yet).
+    commit(
+        &[&f.lsm, &reference],
+        &reference,
+        ts(2),
+        &[put(b, row(2, 2))],
+    );
+    assert!(f.lsm.freeze());
+    assert!(f.lsm.flush_oldest(&f.manifest).unwrap());
+    assert!(f.lsm.flush_oldest(&f.manifest).unwrap());
+    assert_eq!(f.lsm.status().uninstalled, 2);
+    let mut files = ComponentFiles::new(&f.manifest, &*f.vfs, None);
+    let edit = f.lsm.write_checkpoint(&ticket, ts(1), &mut files).unwrap();
+    let ComponentEdit::Replace(TableComponent::Lsm(e)) = &edit else {
+        panic!("{edit:?}")
+    };
+    assert_eq!(
+        e.rows.levels[0].len(),
+        1,
+        "R2 (f2 > C) cannot be named at C"
+    );
+    f.install(&edit);
+    assert_eq!(f.lsm.status().uninstalled, 1);
+    // A later commit of another table only; the table is otherwise clean at C2 = 3.
+    f.lsm.apply(ts(3), &[]);
+    reference.apply(ts(3), &[]);
+    assert!(f.lsm.active_is_empty() && f.lsm.status().frozen == 0);
+    let ticket = f.lsm.begin_checkpoint(ts(3), 2);
+    assert!(ticket.dirty, "uninstalled runs make the ticket dirty");
+    let mut files = ComponentFiles::new(&f.manifest, &*f.vfs, None);
+    let edit = f.lsm.write_checkpoint(&ticket, ts(3), &mut files).unwrap();
+    let ComponentEdit::AddL0Runs { rows, ts: at, .. } = &edit else {
+        panic!("{edit:?}")
+    };
+    assert_eq!((rows.len(), *at), (1, ts(3)));
+    f.install(&edit);
+    let entry = f.entry().unwrap();
+    assert_eq!(entry.replay_from, ts(3));
+    assert_eq!(entry.rows.levels[0].len(), 2);
+    // Recovery from the manifest alone reads R2's row.
+    let reopened = f.reopen();
+    assert_eq!(reopened.get(ts(3), row_id(b)).unwrap(), Some(row(2, 2)));
+    assert_eq!(reopened.get(ts(3), row_id(a)).unwrap(), Some(row(1, 1)));
+}
+
+/// The configuration's derived sizes (spec "Memory budget").
+#[test]
+fn the_configuration_derives_its_sizes() {
+    let c = LsmConfig::default();
+    assert_eq!(c.write_buffer_bytes(), 64 << 20);
+    assert_eq!(c.memtable_bytes(), 16 << 20);
+    assert_eq!(c.cache_bytes(), 128 << 20);
+    let small = LsmConfig {
+        memory_budget: 64 << 20,
+        ..LsmConfig::default()
+    };
+    assert_eq!(small.memtable_bytes(), 4 << 20);
+    assert_eq!(tiny().memtable_bytes(), 2_048);
+}

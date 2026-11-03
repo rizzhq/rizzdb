@@ -144,6 +144,13 @@ impl<'a> ComponentFiles<'a> {
         Ok(id)
     }
 
+    /// The manifest mutex, for an LSM authority's flushes inside `write_checkpoint` (Phase 13b):
+    /// they allocate and install through it themselves, so their runs are never recorded as
+    /// this checkpoint's files (review of 13b item 1, finding 3).
+    pub(crate) fn manifest(&self) -> &'a std::sync::Mutex<Checkpointer> {
+        self.manifest
+    }
+
     /// The file system the component files are written to.
     pub fn vfs(&self) -> &dyn Vfs {
         self.vfs

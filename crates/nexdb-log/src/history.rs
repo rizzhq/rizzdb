@@ -233,6 +233,7 @@ mod tests {
                 },
             ],
             primary_key: ColumnId::new(0),
+            storage: Default::default(),
         }
     }
 

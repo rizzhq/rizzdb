@@ -49,6 +49,7 @@ fn def(id: u32) -> TableDef {
             },
         ],
         primary_key: ColumnId::ZERO,
+        storage: Default::default(),
     }
 }
 
