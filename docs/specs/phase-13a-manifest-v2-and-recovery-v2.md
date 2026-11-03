@@ -926,6 +926,40 @@ touch no 13a file and depend only on item 1's `FileRef` and envelope.
 
 Clarifications made during implementation (added by implementation commits).
 
+**Item 1** (decided by agent judgment (delegated 2026-11-02)):
+
+1. **Placement.** The format 1 `Manifest`, `manifest_name`/`parse_manifest_name`,
+   `checkpoint_name`/`parse_checkpoint_name` and `newest_valid_manifest` moved to
+   `nexdb_log::manifest` (re-exported from `checkpoint` so existing paths keep working).
+   `newest_valid_manifest` returns `AnyManifest`; until item 4 the P1 recovery path returns
+   `Unsupported` for a format 2 manifest (unreachable: nothing writes one before item 3).
+   `newest_valid_manifest` skips a manifest longer than 64 MiB without reading it.
+2. **`ManifestV2::encode` returns `Result<Vec<u8>, String>`**: it refuses an entry without a file
+   (review 13a-2.1) and every other in-memory rule, using the same rule function as
+   `decode_checked`, so nothing `decode` would reject is ever written.
+3. **`SystemEntry::file` is `Option<FileRef>`**, like `FullStateEntry::file`: the synthesized
+   upgrade manifest has no system file either (`None` is never encoded).
+4. **Canonical entry order:** system, then table entries (kinds 2 and 3, strictly ascending by
+   table id), then derived entries; a table entry after a derived entry is invalid ("table entry
+   after a derived entry"). The spec ordered entries within each group only; this makes the
+   encoding of a manifest unique.
+5. **Id 0 is invalid for every `FileRef`**, run files included (the spec states it for system and
+   full-state entries; no file is ever named 0).
+6. **`ComponentEdit` lives in `nexdb_log::manifest`** with `apply(table, current) ->
+   Result<TableComponent, String>`: it is pure entry logic shared by the engine (item 5a) and
+   13b's `nexdb-lsm`. Within one `AddL0Runs`, `rows` and `keys` list runs **oldest first** (13b's
+   freeze order), so the newest ends up first in level 0. `apply` rejects a `Replace` with another
+   table, with an LSM entry or over an LSM entry, a `RaiseReplayFrom` without an entry, and
+   `AddL0Runs` on a full-state entry, and re-checks the entry's rules (for example a run's
+   `max_ts` above the new `replay_from`). `LsmTree::default()` is one empty level 0.
+7. **Envelope API** (`nexdb_log::files`): `encode_header`/`check_header`, `SmallFooter`
+   (`encode`/`decode`; the reserved bytes must be 0), `SmallFileWriter` (header, body appends with
+   an incremental `body_crc`, footer, `sync`; it buffers nothing, item 2's `TableFileWriter`
+   buffers), `open_small_file(vfs, names, kind, &FileRef)` (the checks in the spec's order, then
+   `len == 16 + body_len + 32`) returning a `VerifiedSmallFile` with `read_body` (whole body,
+   `body_crc` checked) and `read_body_at` plus `header_crc` for the streaming reader. Every
+   failure is `CheckpointCorrupted { file, reason }` naming the check.
+
 ## Review log
 
 | Item | Source | Finding (file:line) | Resolution |

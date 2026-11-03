@@ -1,0 +1,920 @@
+//! Manifest files: format 1 (P0, one checkpoint) and format 2 (components; Phase 13a spec,
+//! "Manifest format 2"; ADR 0012, ADR 0018 as amended).
+//!
+//! A manifest is `MANIFEST-<n:020>`; `n` is one more than the highest number of any
+//! `MANIFEST-*` name, and recovery uses the highest **valid** one (ADR 0012). A format 2
+//! manifest is valid only if its CRC matches and it satisfies every structural rule of
+//! [`ManifestV2::decode_checked`], so a semantically broken newest manifest falls back to the
+//! previous one like a torn one. Format 1 manifests stay decodable forever (P1 compatibility).
+
+use std::collections::BTreeMap;
+
+use nexdb_core::{IndexId, ProjectionId, Result, TableId, Timestamp};
+
+use crate::codec::{Reader, Writer};
+use crate::files::{FileId, FileRef};
+use crate::vfs::Vfs;
+
+/// Format 1 manifest magic (last byte = format version).
+pub const MANIFEST_MAGIC: [u8; 8] = *b"NXMAN\0\0\x01";
+/// Format 2 manifest magic.
+pub const MANIFEST_V2_MAGIC: [u8; 8] = *b"NXMAN\0\0\x02";
+/// The `kind_version` of every format 2 entry kind written by this binary.
+pub const ENTRY_KIND_VERSION: u8 = 1;
+/// Largest valid format 2 manifest.
+pub const MAX_MANIFEST_LEN: usize = 64 << 20;
+/// Largest `level_count` of an LSM tree.
+pub const MAX_LSM_LEVELS: usize = 7;
+
+const KIND_SYSTEM: u8 = 1;
+const KIND_FULL_STATE: u8 = 2;
+const KIND_LSM: u8 = 3;
+const KIND_DERIVED: u8 = 4;
+/// Fixed part of a manifest: magic, `n`, `checkpoint_ts`, `next_file_id`, `entry_count`.
+const FIXED_LEN: usize = 8 + 8 + 8 + 8 + 4;
+const FILE_REF_LEN: usize = 8 + 8 + 4;
+/// Smallest encoded `RunRef`: a `FileRef`, four `u64`s and two empty keys.
+const MIN_RUN_REF_LEN: usize = FILE_REF_LEN + 4 * 8 + 2 * 4;
+
+/// File name of manifest `n`.
+pub fn manifest_name(n: u64) -> String {
+    format!("MANIFEST-{n:020}")
+}
+
+/// The number in a manifest file name.
+pub fn parse_manifest_name(name: &str) -> Option<u64> {
+    parse_number(name.strip_prefix("MANIFEST-")?)
+}
+
+/// File name of the P0 checkpoint at `ts`.
+pub fn checkpoint_name(ts: Timestamp) -> String {
+    format!("checkpoint-{:020}.ckpt", ts.get())
+}
+
+/// The timestamp in a P0 checkpoint file name.
+pub fn parse_checkpoint_name(name: &str) -> Option<Timestamp> {
+    parse_number(name.strip_prefix("checkpoint-")?.strip_suffix(".ckpt")?).map(Timestamp::new)
+}
+
+fn parse_number(digits: &str) -> Option<u64> {
+    (digits.len() == 20 && digits.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| digits.parse().ok())
+        .flatten()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Format 1
+// ---------------------------------------------------------------------------------------------
+
+/// A decoded, checksum-verified format 1 manifest (P0 and Phases 9–12): one checkpoint file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Manifest {
+    /// Manifest number.
+    pub n: u64,
+    /// Checkpoint file name.
+    pub checkpoint: String,
+    /// Checkpoint timestamp.
+    pub checkpoint_ts: Timestamp,
+    /// Checkpoint file length.
+    pub checkpoint_len: u64,
+    /// CRC32C of the checkpoint file.
+    pub checkpoint_crc: u32,
+}
+
+impl Manifest {
+    /// The format 1 encoding (written only by P0 binaries and test fixtures from Phase 13a on).
+    pub(crate) fn encode(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.raw(&MANIFEST_MAGIC);
+        w.u64(self.n);
+        w.str(&self.checkpoint);
+        w.u64(self.checkpoint_ts.get());
+        w.u64(self.checkpoint_len);
+        w.u32(self.checkpoint_crc);
+        seal(w)
+    }
+
+    /// Decodes a format 1 manifest file; `None` if it is torn or invalid for `name`.
+    pub fn decode(name: &str, data: &[u8]) -> Option<Self> {
+        let body = check_crc(data)?;
+        let mut r = Reader::new(body);
+        if r.bytes(8).ok()? != MANIFEST_MAGIC {
+            return None;
+        }
+        let m = Manifest {
+            n: r.u64().ok()?,
+            checkpoint: r.str().ok()?,
+            checkpoint_ts: Timestamp::new(r.u64().ok()?),
+            checkpoint_len: r.u64().ok()?,
+            checkpoint_crc: r.u32().ok()?,
+        };
+        r.finish().ok()?;
+        let consistent = parse_manifest_name(name) == Some(m.n)
+            && parse_checkpoint_name(&m.checkpoint) == Some(m.checkpoint_ts);
+        consistent.then_some(m)
+    }
+}
+
+/// Appends the CRC of everything written.
+fn seal(w: Writer) -> Vec<u8> {
+    let mut bytes = w.into_bytes();
+    let crc = crc32c::crc32c(&bytes);
+    bytes.extend_from_slice(&crc.to_le_bytes());
+    bytes
+}
+
+/// The bytes before a valid trailing CRC.
+fn check_crc(data: &[u8]) -> Option<&[u8]> {
+    let (body, crc) = data.split_at_checked(data.len().checked_sub(4)?)?;
+    (crc32c::crc32c(body).to_le_bytes() == crc).then_some(body)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Format 2
+// ---------------------------------------------------------------------------------------------
+
+/// The system component's entry: the catalog history and `next_txn_id` as of `replay_from`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SystemEntry {
+    /// Equals the manifest's `checkpoint_ts`.
+    pub replay_from: Timestamp,
+    /// The `.sys` file. `None` only in the manifest recovery synthesizes for a format 1
+    /// database (in memory, never encoded).
+    pub file: Option<FileRef>,
+}
+
+/// A full-state table component (the reference and columnar test authorities): one `.tbl`
+/// file holding the table's live rows at `written_at ≤ replay_from`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FullStateEntry {
+    /// The table.
+    pub table: TableId,
+    /// WAL records with `commit_ts > replay_from` are replayed into the component.
+    pub replay_from: Timestamp,
+    /// The table's next row sequence at `replay_from`.
+    pub next_sequence: u64,
+    /// `None` only in the manifest recovery synthesizes for a format 1 database (in memory,
+    /// never encoded: review 13a-2.1); a decoded entry always has one.
+    pub file: Option<FileRef>,
+}
+
+/// One run of an LSM tree as the manifest records it (Phase 13b, "Run file"): its file and a
+/// copy of the run's properties, so a manifest can be checked and compactions planned without
+/// opening files.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunRef {
+    /// The `.run` file.
+    pub file: FileRef,
+    /// Entries in the run.
+    pub entries: u64,
+    /// Sum of the encoded values.
+    pub data_bytes: u64,
+    /// Smallest entry timestamp.
+    pub min_ts: Timestamp,
+    /// Largest entry timestamp (`≤` the entry's `replay_from`).
+    pub max_ts: Timestamp,
+    /// Smallest key.
+    pub min_key: Box<[u8]>,
+    /// Largest key (`≥ min_key`).
+    pub max_key: Box<[u8]>,
+}
+
+/// The levels of one LSM tree. Level 0 lists runs newest first (non-increasing `max_ts`);
+/// levels ≥ 1 hold non-overlapping runs sorted by key. Between 1 and [`MAX_LSM_LEVELS`]
+/// levels; the default is one empty level 0.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LsmTree {
+    /// Levels, level 0 first.
+    pub levels: Vec<Vec<RunRef>>,
+}
+
+impl Default for LsmTree {
+    fn default() -> Self {
+        Self {
+            levels: vec![Vec::new()],
+        }
+    }
+}
+
+impl LsmTree {
+    /// Every run, level by level.
+    pub fn runs(&self) -> impl Iterator<Item = &RunRef> + '_ {
+        self.levels.iter().flatten()
+    }
+}
+
+/// An LSM table component (Phase 13b, "The table's manifest entry").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LsmEntry {
+    /// The table.
+    pub table: TableId,
+    /// The `freeze_ts` of the newest flushed memtable, or a checkpoint's `C`.
+    pub replay_from: Timestamp,
+    /// The table's next row sequence at `replay_from`.
+    pub next_sequence: u64,
+    /// The authority's live bytes at `replay_from`.
+    pub live_bytes: u64,
+    /// The row tree.
+    pub rows: LsmTree,
+    /// The key tree.
+    pub keys: LsmTree,
+}
+
+/// A table's component.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TableComponent {
+    /// Kind 2: one full-state file.
+    FullState(FullStateEntry),
+    /// Kind 3: LSM runs (Phase 13b).
+    Lsm(LsmEntry),
+}
+
+impl TableComponent {
+    /// The table.
+    pub fn table(&self) -> TableId {
+        match self {
+            TableComponent::FullState(e) => e.table,
+            TableComponent::Lsm(e) => e.table,
+        }
+    }
+
+    /// The component's replay point.
+    pub fn replay_from(&self) -> Timestamp {
+        match self {
+            TableComponent::FullState(e) => e.replay_from,
+            TableComponent::Lsm(e) => e.replay_from,
+        }
+    }
+
+    /// The table's next row sequence at `replay_from`.
+    pub fn next_sequence(&self) -> u64 {
+        match self {
+            TableComponent::FullState(e) => e.next_sequence,
+            TableComponent::Lsm(e) => e.next_sequence,
+        }
+    }
+
+    /// Every file the component references.
+    pub fn files(&self) -> Box<dyn Iterator<Item = FileRef> + '_> {
+        match self {
+            TableComponent::FullState(e) => Box::new(e.file.into_iter()),
+            TableComponent::Lsm(e) => Box::new(e.rows.runs().chain(e.keys.runs()).map(|r| r.file)),
+        }
+    }
+}
+
+/// A derived representation (Phase 13: projections and indexes, rebuilt after recovery).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RepKey {
+    /// `rep = 1`.
+    Projection(ProjectionId),
+    /// `rep = 2`.
+    Index(IndexId),
+}
+
+impl RepKey {
+    fn encode(self) -> (u8, u32) {
+        match self {
+            RepKey::Projection(id) => (1, id.get()),
+            RepKey::Index(id) => (2, id.get()),
+        }
+    }
+}
+
+/// The durable state of a derived representation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DerivedState {
+    /// No persisted state: rebuilt through the Phase 11 handover after recovery (`state = 1`).
+    /// Such entries never hold the WAL.
+    RebuildRequired,
+}
+
+/// A format 2 manifest: the database's components with their files and replay points.
+///
+/// Invariants (checked by [`ManifestV2::encode`] and [`ManifestV2::decode_checked`]): the
+/// system entry's `replay_from` is `checkpoint_ts`; every encoded system and full-state entry
+/// names a file; every file id is in `1..next_file_id` and referenced once; LSM trees satisfy
+/// the level rules.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ManifestV2 {
+    /// Manifest number (equals the file name's).
+    pub n: u64,
+    /// The system component's `replay_from`: the timestamp of the last `Engine::checkpoint()`.
+    pub checkpoint_ts: Timestamp,
+    /// End of the id lease: every id-named file written under this manifest has a lower id.
+    pub next_file_id: FileId,
+    /// The system component.
+    pub system: SystemEntry,
+    /// Table components by table id.
+    pub tables: BTreeMap<TableId, TableComponent>,
+    /// Derived representations.
+    pub derived: BTreeMap<RepKey, DerivedState>,
+}
+
+/// A decoded manifest of either format.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AnyManifest {
+    /// Format 1 (P0 and Phases 9–12).
+    V1(Manifest),
+    /// Format 2.
+    V2(ManifestV2),
+}
+
+impl AnyManifest {
+    /// Decodes either format by its magic; `None` if torn or invalid.
+    pub fn decode(name: &str, data: &[u8]) -> Option<Self> {
+        if data.starts_with(&MANIFEST_V2_MAGIC) {
+            ManifestV2::decode(name, data).map(AnyManifest::V2)
+        } else {
+            Manifest::decode(name, data).map(AnyManifest::V1)
+        }
+    }
+
+    /// The manifest number.
+    pub fn n(&self) -> u64 {
+        match self {
+            AnyManifest::V1(m) => m.n,
+            AnyManifest::V2(m) => m.n,
+        }
+    }
+
+    /// The checkpoint timestamp (format 2: the system component's `replay_from`).
+    pub fn checkpoint_ts(&self) -> Timestamp {
+        match self {
+            AnyManifest::V1(m) => m.checkpoint_ts,
+            AnyManifest::V2(m) => m.checkpoint_ts,
+        }
+    }
+}
+
+/// The valid manifest (either format) with the highest number, if any. Invalid ones (torn,
+/// CRC, a broken format 2 rule, longer than [`MAX_MANIFEST_LEN`]) are skipped.
+pub fn newest_valid_manifest(vfs: &dyn Vfs, names: &[String]) -> Result<Option<AnyManifest>> {
+    let mut manifests: Vec<_> = names
+        .iter()
+        .filter_map(|n| parse_manifest_name(n).map(|k| (k, n)))
+        .collect();
+    manifests.sort();
+    for (_, name) in manifests.into_iter().rev() {
+        let file = vfs.open(name)?;
+        if file.len()? > MAX_MANIFEST_LEN as u64 {
+            continue;
+        }
+        if let Some(m) = AnyManifest::decode(name, &file.read_all()?) {
+            return Ok(Some(m));
+        }
+    }
+    Ok(None)
+}
+
+fn put_file_ref(w: &mut Writer, f: &FileRef) {
+    w.u64(f.id.0);
+    w.u64(f.len);
+    w.u32(f.footer_crc);
+}
+
+fn get_file_ref(r: &mut Reader<'_>) -> std::result::Result<FileRef, String> {
+    Ok(FileRef {
+        id: FileId(r.u64()?),
+        len: r.u64()?,
+        footer_crc: r.u32()?,
+    })
+}
+
+fn put_key(w: &mut Writer, key: &[u8]) {
+    w.len(key.len());
+    w.raw(key);
+}
+
+fn get_key(r: &mut Reader<'_>) -> std::result::Result<Box<[u8]>, String> {
+    let n = r.count(1)?;
+    Ok(r.bytes(n)?.into())
+}
+
+fn put_tree(w: &mut Writer, tree: &LsmTree) {
+    w.u8(u8::try_from(tree.levels.len()).unwrap_or(u8::MAX));
+    for level in &tree.levels {
+        w.len(level.len());
+        for run in level {
+            put_file_ref(w, &run.file);
+            w.u64(run.entries);
+            w.u64(run.data_bytes);
+            w.u64(run.min_ts.get());
+            w.u64(run.max_ts.get());
+            put_key(w, &run.min_key);
+            put_key(w, &run.max_key);
+        }
+    }
+}
+
+fn get_tree(r: &mut Reader<'_>) -> std::result::Result<LsmTree, String> {
+    let level_count = usize::from(r.u8()?);
+    if !(1..=MAX_LSM_LEVELS).contains(&level_count) {
+        return Err(format!("level_count {level_count} outside 1..=7"));
+    }
+    let mut levels = Vec::with_capacity(level_count);
+    for _ in 0..level_count {
+        let runs = r.count(MIN_RUN_REF_LEN)?;
+        let mut level = Vec::with_capacity(runs);
+        for _ in 0..runs {
+            level.push(RunRef {
+                file: get_file_ref(r)?,
+                entries: r.u64()?,
+                data_bytes: r.u64()?,
+                min_ts: Timestamp::new(r.u64()?),
+                max_ts: Timestamp::new(r.u64()?),
+                min_key: get_key(r)?,
+                max_key: get_key(r)?,
+            });
+        }
+        levels.push(level);
+    }
+    Ok(LsmTree { levels })
+}
+
+/// One encoded entry: `kind | kind_version | body_len: u32 | body`.
+fn put_entry(w: &mut Writer, kind: u8, kind_version: u8, body: &[u8]) {
+    w.u8(kind);
+    w.u8(kind_version);
+    w.len(body.len());
+    w.raw(body);
+}
+
+/// Checks the rules of one LSM tree of an entry at `replay_from`.
+fn check_tree(tree: &LsmTree, replay_from: Timestamp) -> std::result::Result<(), String> {
+    if !(1..=MAX_LSM_LEVELS).contains(&tree.levels.len()) {
+        return Err(format!("level_count {} outside 1..=7", tree.levels.len()));
+    }
+    for (l, level) in tree.levels.iter().enumerate() {
+        for run in level {
+            if run.min_key > run.max_key {
+                return Err(format!(
+                    "level {l}: run {} min_key above max_key",
+                    run.file.id.0
+                ));
+            }
+            if run.min_ts > run.max_ts {
+                return Err(format!(
+                    "level {l}: run {} min_ts above max_ts",
+                    run.file.id.0
+                ));
+            }
+            if run.max_ts > replay_from {
+                return Err(format!(
+                    "level {l}: run {} max_ts above replay_from",
+                    run.file.id.0
+                ));
+            }
+        }
+        for pair in level.windows(2) {
+            if l == 0 {
+                if pair[1].max_ts > pair[0].max_ts {
+                    return Err("level 0: max_ts increases (not newest first)".to_owned());
+                }
+            } else if pair[0].max_key >= pair[1].min_key {
+                return Err(format!(
+                    "level {l}: runs not sorted by key or overlapping (max_key ≥ next min_key)"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Checks the rules local to one table component.
+fn check_component(c: &TableComponent) -> std::result::Result<(), String> {
+    match c {
+        TableComponent::FullState(e) => {
+            if e.file.is_none() {
+                return Err(format!(
+                    "full-state entry of table {} without a file",
+                    e.table
+                ));
+            }
+            Ok(())
+        }
+        TableComponent::Lsm(e) => {
+            check_tree(&e.rows, e.replay_from)
+                .map_err(|r| format!("LSM table {} rows tree: {r}", e.table))?;
+            check_tree(&e.keys, e.replay_from)
+                .map_err(|r| format!("LSM table {} keys tree: {r}", e.table))
+        }
+    }
+}
+
+impl ManifestV2 {
+    /// The format 2 encoding.
+    ///
+    /// # Errors
+    ///
+    /// The violated rule if the manifest breaks one (an entry without a file — the in-memory
+    /// manifest of an upgrade, review 13a-2.1 —, a file id outside `1..next_file_id` or
+    /// referenced twice, a broken LSM tree), or if the encoding exceeds [`MAX_MANIFEST_LEN`].
+    pub fn encode(&self) -> std::result::Result<Vec<u8>, String> {
+        self.validate()?;
+        let bytes = self.serialize();
+        if bytes.len() > MAX_MANIFEST_LEN {
+            return Err(format!("length {} above 64 MiB", bytes.len()));
+        }
+        Ok(bytes)
+    }
+
+    /// The encoding without any rule check.
+    fn serialize(&self) -> Vec<u8> {
+        let mut w = Writer::new();
+        w.raw(&MANIFEST_V2_MAGIC);
+        w.u64(self.n);
+        w.u64(self.checkpoint_ts.get());
+        w.u64(self.next_file_id.0);
+        w.len(1 + self.tables.len() + self.derived.len());
+        let mut body = Writer::new();
+        body.u64(self.system.replay_from.get());
+        put_file_ref(
+            &mut body,
+            &self.system.file.unwrap_or(FileRef {
+                id: FileId(0),
+                len: 0,
+                footer_crc: 0,
+            }),
+        );
+        put_entry(&mut w, KIND_SYSTEM, ENTRY_KIND_VERSION, &body.into_bytes());
+        for c in self.tables.values() {
+            let mut body = Writer::new();
+            let kind = match c {
+                TableComponent::FullState(e) => {
+                    body.u32(e.table.get());
+                    body.u64(e.replay_from.get());
+                    body.u64(e.next_sequence);
+                    put_file_ref(
+                        &mut body,
+                        &e.file.unwrap_or(FileRef {
+                            id: FileId(0),
+                            len: 0,
+                            footer_crc: 0,
+                        }),
+                    );
+                    KIND_FULL_STATE
+                }
+                TableComponent::Lsm(e) => {
+                    body.u32(e.table.get());
+                    body.u64(e.replay_from.get());
+                    body.u64(e.next_sequence);
+                    body.u64(e.live_bytes);
+                    put_tree(&mut body, &e.rows);
+                    put_tree(&mut body, &e.keys);
+                    KIND_LSM
+                }
+            };
+            put_entry(&mut w, kind, ENTRY_KIND_VERSION, &body.into_bytes());
+        }
+        for (key, state) in &self.derived {
+            let (rep, id) = key.encode();
+            let mut body = Writer::new();
+            body.u8(rep);
+            body.u32(id);
+            body.u8(match state {
+                DerivedState::RebuildRequired => 1,
+            });
+            put_entry(&mut w, KIND_DERIVED, ENTRY_KIND_VERSION, &body.into_bytes());
+        }
+        seal(w)
+    }
+
+    /// Decodes a format 2 manifest file; `None` if it is torn, fails its CRC or breaks a rule.
+    pub fn decode(name: &str, data: &[u8]) -> Option<Self> {
+        Self::decode_checked(name, data).ok()
+    }
+
+    /// [`ManifestV2::decode`], naming the violated rule (Phase 13a spec, "Manifest decode
+    /// rules"): length ≤ 64 MiB; magic and CRC; `n` equals the name; known kind and
+    /// `kind_version`; entries consumed exactly; exactly one system entry, first, with
+    /// `replay_from == checkpoint_ts`; table entries (kinds 2 and 3) before derived entries,
+    /// tables strictly ascending by id, derived strictly ascending by `(rep, id)`; every system
+    /// and full-state entry names a file; every file id in `1..next_file_id` and referenced
+    /// once; LSM trees: `level_count` in `1..=7`, level 0 `max_ts` non-increasing, levels ≥ 1
+    /// sorted by `min_key` with `max_key[i] < min_key[i+1]`, every run `min_key ≤ max_key` and
+    /// `min_ts ≤ max_ts ≤ replay_from`.
+    pub fn decode_checked(name: &str, data: &[u8]) -> std::result::Result<Self, String> {
+        if data.len() > MAX_MANIFEST_LEN {
+            return Err(format!("length {} above 64 MiB", data.len()));
+        }
+        if data.len() < FIXED_LEN + 4 {
+            return Err("torn: shorter than the fixed part".to_owned());
+        }
+        let body = check_crc(data).ok_or("CRC mismatch")?;
+        let mut r = Reader::new(body);
+        if r.bytes(8)? != MANIFEST_V2_MAGIC {
+            return Err("magic".to_owned());
+        }
+        let n = r.u64()?;
+        if parse_manifest_name(name) != Some(n) {
+            return Err(format!("number {n} differs from the name {name:?}"));
+        }
+        let checkpoint_ts = Timestamp::new(r.u64()?);
+        let next_file_id = FileId(r.u64()?);
+        let entry_count = r.u32()?;
+        let mut system = None;
+        let mut tables: BTreeMap<TableId, TableComponent> = BTreeMap::new();
+        let mut derived: BTreeMap<RepKey, DerivedState> = BTreeMap::new();
+        for i in 0..entry_count {
+            let at = |e: String| format!("entry {i}: {e}");
+            let kind = r.u8().map_err(at)?;
+            let kind_version = r.u8().map_err(at)?;
+            let len = r.u32().map_err(at)? as usize;
+            let bytes = r
+                .bytes(len)
+                .map_err(|_| at("body_len exceeds the manifest".to_owned()))?;
+            if !(KIND_SYSTEM..=KIND_DERIVED).contains(&kind) {
+                return Err(at(format!("unknown kind {kind}")));
+            }
+            if kind_version != ENTRY_KIND_VERSION {
+                return Err(at(format!(
+                    "unknown kind_version {kind_version} of kind {kind}"
+                )));
+            }
+            let mut b = Reader::new(bytes);
+            let consumed = |b: &Reader<'_>| {
+                b.finish()
+                    .map_err(|e| at(format!("body not consumed exactly ({e})")))
+            };
+            match kind {
+                KIND_SYSTEM => {
+                    if system.is_some() {
+                        return Err(at("more than one system entry".to_owned()));
+                    }
+                    if i != 0 {
+                        return Err(at("system entry not first".to_owned()));
+                    }
+                    let replay_from = Timestamp::new(b.u64().map_err(at)?);
+                    let file = get_file_ref(&mut b).map_err(at)?;
+                    consumed(&b)?;
+                    system = Some(SystemEntry {
+                        replay_from,
+                        file: Some(file),
+                    });
+                }
+                KIND_FULL_STATE | KIND_LSM => {
+                    let table = TableId::new(b.u32().map_err(at)?);
+                    let replay_from = Timestamp::new(b.u64().map_err(at)?);
+                    let next_sequence = b.u64().map_err(at)?;
+                    let c = if kind == KIND_FULL_STATE {
+                        TableComponent::FullState(FullStateEntry {
+                            table,
+                            replay_from,
+                            next_sequence,
+                            file: Some(get_file_ref(&mut b).map_err(at)?),
+                        })
+                    } else {
+                        let live_bytes = b.u64().map_err(at)?;
+                        let rows = get_tree(&mut b)
+                            .map_err(|e| at(format!("LSM table {table} rows tree: {e}")))?;
+                        let keys = get_tree(&mut b)
+                            .map_err(|e| at(format!("LSM table {table} keys tree: {e}")))?;
+                        TableComponent::Lsm(LsmEntry {
+                            table,
+                            replay_from,
+                            next_sequence,
+                            live_bytes,
+                            rows,
+                            keys,
+                        })
+                    };
+                    consumed(&b)?;
+                    if system.is_none() {
+                        return Err(at("system entry not first".to_owned()));
+                    }
+                    if !derived.is_empty() {
+                        return Err(at("table entry after a derived entry".to_owned()));
+                    }
+                    if tables.last_key_value().is_some_and(|(&t, _)| t >= table) {
+                        return Err(at(format!(
+                            "table entries not strictly ascending by table id ({table})"
+                        )));
+                    }
+                    tables.insert(table, c);
+                }
+                _ => {
+                    let rep = b.u8().map_err(at)?;
+                    let id = b.u32().map_err(at)?;
+                    let state = b.u8().map_err(at)?;
+                    consumed(&b)?;
+                    let key = match rep {
+                        1 => RepKey::Projection(ProjectionId::new(id)),
+                        2 => RepKey::Index(IndexId::new(id)),
+                        _ => return Err(at(format!("derived entry: unknown rep {rep}"))),
+                    };
+                    let state = match state {
+                        1 => DerivedState::RebuildRequired,
+                        _ => return Err(at(format!("derived entry: unknown state {state}"))),
+                    };
+                    if system.is_none() {
+                        return Err(at("system entry not first".to_owned()));
+                    }
+                    if derived.last_key_value().is_some_and(|(&k, _)| k >= key) {
+                        return Err(at(format!(
+                            "derived entries not strictly ascending by (rep, id) ({key:?})"
+                        )));
+                    }
+                    derived.insert(key, state);
+                }
+            }
+        }
+        if r.remaining() != 0 {
+            return Err(format!(
+                "{} bytes after the last entry (entries not consumed exactly)",
+                r.remaining()
+            ));
+        }
+        let system = system.ok_or("system entry missing")?;
+        let m = ManifestV2 {
+            n,
+            checkpoint_ts,
+            next_file_id,
+            system,
+            tables,
+            derived,
+        };
+        m.validate()?;
+        Ok(m)
+    }
+
+    /// The rules an in-memory manifest can break (every rule but the byte-level ones).
+    fn validate(&self) -> std::result::Result<(), String> {
+        if self.system.replay_from != self.checkpoint_ts {
+            return Err(format!(
+                "system replay_from {} differs from checkpoint_ts {}",
+                self.system.replay_from, self.checkpoint_ts
+            ));
+        }
+        if self.system.file.is_none() {
+            return Err("system entry without a file".to_owned());
+        }
+        for (&t, c) in &self.tables {
+            if c.table() != t {
+                return Err(format!("table entry {} keyed as table {t}", c.table()));
+            }
+            check_component(c)?;
+        }
+        let mut seen = std::collections::HashSet::new();
+        for f in self.files() {
+            if f.id.0 == 0 {
+                return Err("file id 0".to_owned());
+            }
+            if f.id >= self.next_file_id {
+                return Err(format!(
+                    "file id {} not below next_file_id {}",
+                    f.id.0, self.next_file_id.0
+                ));
+            }
+            if !seen.insert(f.id) {
+                return Err(format!("file id {} referenced twice", f.id.0));
+            }
+        }
+        Ok(())
+    }
+
+    /// The oldest replay point over the system and table components: WAL replay starts after
+    /// it, and segments are retained back to it. Derived `rebuild-required` entries never hold
+    /// the WAL (ADR 0018).
+    pub fn min_replay_from(&self) -> Timestamp {
+        self.tables
+            .values()
+            .map(TableComponent::replay_from)
+            .fold(self.system.replay_from, Timestamp::min)
+    }
+
+    /// Every file the manifest references: system, full-state and run files.
+    pub fn files(&self) -> impl Iterator<Item = FileRef> + '_ {
+        self.system
+            .file
+            .into_iter()
+            .chain(self.tables.values().flat_map(TableComponent::files))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Edits
+// ---------------------------------------------------------------------------------------------
+
+/// How a checkpoint (or a 13b flush or compaction) changes one table's entry. Edits, not whole
+/// entries: 13b's flushes and compactions install the same table's entry while a checkpoint
+/// writes files, and applying an edit to the entry current at install time never undoes their
+/// installs (Phase 13a spec, "Authority trait").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ComponentEdit {
+    /// Full-state: the new entry (only checkpoints write full-state files).
+    Replace(TableComponent),
+    /// `replay_from = max(replay_from, ts)` and `next_sequence = max(next_sequence, n)`; files
+    /// kept. Clean tables (carried forward) and 13b's LSM tables after their memtables up to
+    /// `ts` were flushed.
+    RaiseReplayFrom {
+        /// The checkpoint timestamp.
+        ts: Timestamp,
+        /// The table's next row sequence at `ts`.
+        next_sequence: u64,
+    },
+    /// LSM entries only (13b; review 13a-2.5): the runs are put at the **front** of their
+    /// trees' level 0, `replay_from = max(replay_from, ts)`, `next_sequence = max(..,
+    /// next_sequence)`, `live_bytes` = the given value. Within one edit, `rows` and `keys` list
+    /// runs **oldest first** (freeze order), so the newest ends up first in level 0; edits of
+    /// one table are applied in freeze order too. Applied to a missing entry it creates an LSM
+    /// entry with empty trees first.
+    AddL0Runs {
+        /// New row-tree runs, oldest first.
+        rows: Vec<RunRef>,
+        /// New key-tree runs, oldest first.
+        keys: Vec<RunRef>,
+        /// The freeze point the runs cover.
+        ts: Timestamp,
+        /// The table's next row sequence at `ts`.
+        next_sequence: u64,
+        /// The authority's live bytes at `ts`.
+        live_bytes: u64,
+    },
+}
+
+impl ComponentEdit {
+    /// The entry of `table` after applying the edit to `current` (the entry in the manifest
+    /// current at install time; `None` for a table without one).
+    ///
+    /// # Errors
+    ///
+    /// The reason, if the edit does not fit `current` (a `Replace` with another table or a
+    /// non-full-state entry, or over an LSM entry; a raise of a missing entry; L0 runs for a
+    /// full-state entry) or the result breaks a component rule (for example a run's `max_ts`
+    /// above the new `replay_from`).
+    pub fn apply(
+        &self,
+        table: TableId,
+        current: Option<&TableComponent>,
+    ) -> std::result::Result<TableComponent, String> {
+        let next = match self {
+            ComponentEdit::Replace(c) => {
+                if c.table() != table {
+                    return Err(format!(
+                        "Replace of table {table} names table {}",
+                        c.table()
+                    ));
+                }
+                if !matches!(c, TableComponent::FullState(_)) {
+                    return Err(format!(
+                        "Replace of table {table} with a non-full-state entry"
+                    ));
+                }
+                if matches!(current, Some(TableComponent::Lsm(_))) {
+                    return Err(format!("Replace of LSM table {table}"));
+                }
+                c.clone()
+            }
+            ComponentEdit::RaiseReplayFrom { ts, next_sequence } => {
+                let mut c = current
+                    .ok_or_else(|| format!("RaiseReplayFrom of table {table} without an entry"))?
+                    .clone();
+                let (replay_from, seq) = match &mut c {
+                    TableComponent::FullState(e) => (&mut e.replay_from, &mut e.next_sequence),
+                    TableComponent::Lsm(e) => (&mut e.replay_from, &mut e.next_sequence),
+                };
+                *replay_from = (*replay_from).max(*ts);
+                *seq = (*seq).max(*next_sequence);
+                c
+            }
+            ComponentEdit::AddL0Runs {
+                rows,
+                keys,
+                ts,
+                next_sequence,
+                live_bytes,
+            } => {
+                let mut e = match current {
+                    None => LsmEntry {
+                        table,
+                        replay_from: Timestamp::ZERO,
+                        next_sequence: 0,
+                        live_bytes: 0,
+                        rows: LsmTree::default(),
+                        keys: LsmTree::default(),
+                    },
+                    Some(TableComponent::Lsm(e)) => e.clone(),
+                    Some(TableComponent::FullState(_)) => {
+                        return Err(format!("AddL0Runs to full-state table {table}"));
+                    }
+                };
+                for (tree, added) in [(&mut e.rows, rows), (&mut e.keys, keys)] {
+                    if tree.levels.is_empty() {
+                        tree.levels.push(Vec::new());
+                    }
+                    tree.levels[0].splice(0..0, added.iter().rev().cloned());
+                }
+                e.replay_from = e.replay_from.max(*ts);
+                e.next_sequence = e.next_sequence.max(*next_sequence);
+                e.live_bytes = *live_bytes;
+                TableComponent::Lsm(e)
+            }
+        };
+        check_component(&next)?;
+        Ok(next)
+    }
+}
+
+#[cfg(test)]
+mod tests;
