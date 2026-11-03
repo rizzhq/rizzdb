@@ -63,7 +63,7 @@ pub struct LtmReport {
     /// next checkpoint's cleanup deletes).
     pub run_bytes: (u64, u64),
     /// Heap ceiling (`budget + 64 MiB`) and the highest 1-second sample in the load, the
-    /// workload, the reopen (sampled every 100 ms) and the verification.
+    /// workload, the reopen (sampled every 10 ms) and the verification.
     pub heap_max: [u64; 4],
     /// Samples above the ceiling (expected 0), and samples taken.
     pub heap_violations: (u64, u64),
@@ -554,7 +554,7 @@ pub fn larger_than_memory(opts: &LtmOptions, live: &(dyn Fn() -> i128 + Sync)) -
     println!("workload: {:?}", report.workload);
 
     // Stage 2: drop without a final checkpoint, reopen (replay of the WAL tail), sampled
-    // every 100 ms.
+    // every 10 ms.
     drop(engine);
     assert!(executor.panics().is_empty(), "{:?}", executor.panics());
     sampler.stage.store(2, Ordering::Relaxed);
@@ -567,7 +567,7 @@ pub fn larger_than_memory(opts: &LtmOptions, live: &(dyn Fn() -> i128 + Sync)) -
         s.spawn(move || {
             while !done_ref.load(Ordering::Acquire) {
                 sampler_ref.sample(None);
-                std::thread::sleep(Duration::from_millis(100));
+                std::thread::sleep(Duration::from_millis(10));
             }
         });
         let engine =
@@ -650,4 +650,101 @@ pub fn larger_than_memory(opts: &LtmOptions, live: &(dyn Fn() -> i128 + Sync)) -
     assert!(executor.panics().is_empty(), "{:?}", executor.panics());
     let _ = std::fs::remove_file(digest_path);
     report
+}
+
+/// What [`oversized_reopen`] measured.
+#[derive(Debug, Default)]
+pub struct OversizedReopen {
+    /// Segment size the database was written with, and the one the reopen's budget allows.
+    pub segment_sizes: (u64, u64),
+    /// WAL bytes replayed (the `wal-*` files before the reopen), rows written.
+    pub wal: (u64, u64),
+    /// Reopen time.
+    pub reopen: Duration,
+    /// Live heap before the reopen, and its peak during the reopen (sampled every 10 ms).
+    pub heap: (u64, u64),
+    /// The 4× run's ceiling at the reopen's budget (`budget + 64 MiB`).
+    pub ceiling: u64,
+}
+
+/// A reopen whose WAL segments are larger than the budget's cap (Phase 13b exit criterion 8:
+/// "reported with its replay heap peak"): an LSM database written with `written_budget`
+/// (segments of its cap) and no checkpoint after the table's creation, reopened with `budget`.
+///
+/// # Panics
+///
+/// On engine errors.
+pub fn oversized_reopen(
+    dir: &Path,
+    written_budget: u64,
+    budget: u64,
+    wal_bytes: u64,
+    live: &(dyn Fn() -> i128 + Sync),
+) -> OversizedReopen {
+    assert!(
+        !dir.exists() || std::fs::read_dir(dir).expect("dir").next().is_none(),
+        "{} must be empty",
+        dir.display()
+    );
+    let config = |b: u64| {
+        let lsm = LsmConfig {
+            memory_budget: b,
+            checkpoint_wal_bytes: u64::MAX,
+            ..LsmConfig::standard()
+        };
+        EngineConfig {
+            row_storage: RowStorage::Lsm,
+            lsm,
+            durable: nexdb_log::DurableConfig {
+                segment_size: lsm.segment_cap(),
+                ..nexdb_log::DurableConfig::default()
+            },
+            ..EngineConfig::default()
+        }
+    };
+    let vfs = Arc::new(StdVfs::new(dir).expect("dir"));
+    let engine = Engine::create(vfs.clone(), config(written_budget)).expect("create");
+    let written_segment = engine.wal_segment_size();
+    engine.create_table(table()).expect("table");
+    let mut key = 0;
+    while dir_bytes(dir, "", "wal-") < wal_bytes {
+        let mut tx = engine.begin();
+        for _ in 0..1_000 {
+            tx.insert(T, row_of(key, 1)).expect("insert");
+            key += 1;
+        }
+        tx.commit().expect("commit");
+    }
+    drop(engine); // no checkpoint: the reopen replays every segment
+    let replayed = dir_bytes(dir, "", "wal-");
+    let base = u64::try_from(live()).unwrap_or(0);
+    let peak = AtomicU64::new(base);
+    let done = AtomicBool::new(false);
+    let started = Instant::now();
+    let engine = std::thread::scope(|s| {
+        let _stop = SetOnDrop(&done);
+        s.spawn(|| {
+            while !done.load(Ordering::Acquire) {
+                peak.fetch_max(u64::try_from(live()).unwrap_or(0), Ordering::Relaxed);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        Engine::open(vfs.clone(), config(budget)).expect("reopen")
+    });
+    let reopen = started.elapsed();
+    let reopened_segment = engine.wal_segment_size();
+    let tx = engine.begin_read_only();
+    for k in [0, key / 2, key - 1] {
+        let got = tx.get_by_pk(T, &Value::Int64(i64::try_from(k).expect("k")));
+        assert_eq!(got.expect("read").map(|(_, r)| r), Some(row_of(k, 1)));
+    }
+    drop(tx);
+    drop(engine);
+    OversizedReopen {
+        segment_sizes: (written_segment, reopened_segment),
+        wal: (replayed, key),
+        reopen,
+        heap: (base, peak.load(Ordering::Relaxed)),
+        ceiling: budget + (64 << 20),
+    }
 }

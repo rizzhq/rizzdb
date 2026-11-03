@@ -756,6 +756,9 @@ pub struct LatencyOptions {
     /// The WAL segment size (`--segment-size`; default the bench's 4 MiB, lowered by the LSM
     /// cap if larger).
     pub segment_size: Option<u64>,
+    /// Seconds between the harness's explicit checkpoints (`--checkpoint-seconds`; default 10,
+    /// the Phase 10 workload; 0: none, only the engine's own checkpoint task by WAL volume).
+    pub checkpoint_every: Duration,
 }
 
 impl Default for LatencyOptions {
@@ -763,6 +766,7 @@ impl Default for LatencyOptions {
         Self {
             storage: nexdb_txn::RowStorage::Reference,
             segment_size: None,
+            checkpoint_every: Duration::from_secs(10),
         }
     }
 }
@@ -1282,6 +1286,26 @@ impl LsmLine {
     }
 }
 
+/// Runs storage steps (beside the storage tasks) until no flush or compaction is due and the
+/// counters stay unchanged for half a second (at most ten minutes), so a measurement window
+/// starts without the load's compaction debt.
+pub fn settle_storage(engine: &Engine) {
+    let started = Instant::now();
+    let mut quiet_since = Instant::now();
+    let mut last = (u64::MAX, u64::MAX);
+    while started.elapsed() < Duration::from_secs(600) {
+        let busy = engine.maintain_storage();
+        let s = engine.lsm_stats();
+        if busy || (s.flushes, s.compactions) != last {
+            last = (s.flushes, s.compactions);
+            quiet_since = Instant::now();
+        } else if quiet_since.elapsed() >= Duration::from_millis(500) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 fn cache_counters(engine: &Engine) -> [u64; 5] {
     let c = engine.lsm_cache_stats();
     [
@@ -1427,6 +1451,10 @@ pub fn latency_with(
     let heavy = mode == LatencyMode::Heavy;
     let (engine, executor, vfs) =
         background_engine_for(rows, seed, lock_stats, representations, opts);
+    if opts.storage == nexdb_txn::RowStorage::Lsm {
+        // The load's flush and compaction debt is not the workload's (Phase 13b item 8).
+        settle_storage(&engine);
+    }
     if representations {
         // The harness measures attached representations only (Phase 11 spec).
         assert_eq!(
@@ -1694,7 +1722,8 @@ pub fn latency_with(
                     engine.compact(PROJECTION);
                     last_compact = Instant::now();
                 }
-                if last_ckpt.elapsed() >= Duration::from_secs(10) {
+                if !opts.checkpoint_every.is_zero() && last_ckpt.elapsed() >= opts.checkpoint_every
+                {
                     let t = Instant::now();
                     engine.checkpoint().expect("checkpoint");
                     record("checkpoint", t.elapsed());
@@ -1934,31 +1963,40 @@ pub struct ReadLine {
     pub reads_per_op: f64,
     /// Rows returned per operation.
     pub rows_per_op: f64,
+    /// Bloom filter probes, negatives and false positives (counted from above) per
+    /// operation.
+    pub bloom_per_op: [f64; 3],
 }
 
 /// [`lsm_reads`] results for one storage and cache state.
 #[derive(Debug, Default)]
 pub struct ReadsReport {
-    /// `Lsm` or `Reference`, and `warm` or `cold` (a freshly reopened engine: empty cache).
+    /// `Lsm` or `Reference`, and `cold` (the first pass of a kind on an engine just reopened:
+    /// empty block cache) or `warm` (the same operations again right after).
     pub run: String,
     /// Per read kind.
     pub reads: BTreeMap<&'static str, ReadLine>,
-    /// Bloom filter probes, negatives, false positives (counted from above) and the
-    /// false-positive rate `fp / (negatives + fp)` over this run.
+    /// Bloom filter probes, negatives, false positives over the run's point reads by key
+    /// (present and absent keys), and the false-positive rate `fp / (negatives + fp)`.
     pub bloom: ([u64; 3], f64),
     /// Cache hit rate over this run.
     pub cache_hit_rate: f64,
+    /// The row tree's and the key tree's runs per level (LSM).
+    pub shape: ([usize; 7], [usize; 7]),
 }
 
-/// Point reads by key and by `RowId`, `RowId` ranges of 100 and 10 000 and key ranges of 100
-/// (Phase 13b exit criterion 9, test plan "LSM vs reference reads"): `rows` rows of the
-/// experiment table loaded, checkpointed and settled, then `ops` operations of each kind,
-/// single-threaded, on an engine just reopened (cold: empty block cache) and again after that
-/// pass (warm). Returns the cold and warm reports.
+/// Point reads by key (present and absent) and by `RowId`, `RowId` ranges of 100 and 10 000
+/// and key ranges of 100 (Phase 13b exit criterion 9, test plan "LSM vs reference reads"):
+/// `rows` rows of the experiment table loaded, every tenth deleted (absent keys inside the
+/// runs' key ranges, for the Bloom filter), checkpointed and settled. For each read kind the
+/// engine is reopened (empty block cache), the kind's `ops` operations run once (cold) and
+/// again (warm), single-threaded (a tenth as many ranges of 10 000). Returns the cold and the
+/// warm report.
 ///
 /// # Panics
 ///
 /// On engine errors.
+#[allow(clippy::too_many_lines)]
 pub fn lsm_reads(
     rows: i64,
     ops: usize,
@@ -1983,121 +2021,210 @@ pub fn lsm_reads(
         .expect("table");
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
     drop(crate::data::load(&engine, &mut rng, &Zipf::default(), rows, 1_000).expect("load"));
-    // Settle: a checkpoint flushes the memtables; wait until no compaction is due.
+    for start in (0..rows).step_by(10_000) {
+        let mut tx = engine.begin();
+        for k in (start..(start + 10_000).min(rows)).step_by(10) {
+            let (rid, _) = tx
+                .get_by_pk(ITEMS, &Value::Int64(k))
+                .expect("read")
+                .expect("loaded");
+            tx.delete(ITEMS, rid).expect("delete");
+        }
+        tx.commit().expect("delete commit");
+    }
     engine.checkpoint().expect("checkpoint");
     engine.gc();
     if storage == nexdb_txn::RowStorage::Lsm {
-        let t = Instant::now();
-        while engine.maintain_storage() && t.elapsed() < Duration::from_secs(600) {}
+        settle_storage(&engine);
         engine.checkpoint().expect("checkpoint");
     }
     drop(engine);
     assert!(executor.panics().is_empty());
-    let (cfg, executor) = config();
-    let engine = Engine::open(vfs.clone(), cfg).expect("reopen");
-    let mut out = Vec::new();
-    for pass in ["cold", "warm"] {
-        let mut rng = ChaCha8Rng::seed_from_u64(seed * 13 + 1);
-        let cache0 = cache_counters(&engine);
-        let mut report = ReadsReport {
-            run: format!("{storage:?} {pass}"),
+    let mut reports = [
+        ReadsReport {
+            run: format!("{storage:?} cold"),
             ..ReadsReport::default()
-        };
-        let tx = engine.begin_read_only();
-        // RowIds of the keys read below, gathered by key reads outside the timed loops.
-        let keys: Vec<i64> = (0..ops).map(|_| rng.random_range(0..rows)).collect();
-        let mut measure = |name: &'static str, f: &mut dyn FnMut(usize) -> usize| {
-            let before = cache_counters(&engine);
-            let mut lat = Vec::with_capacity(ops);
-            let mut returned = 0;
-            for i in 0..ops {
-                let t = Instant::now();
-                returned += f(i);
-                lat.push(t.elapsed());
+        },
+        ReadsReport {
+            run: format!("{storage:?} warm"),
+            ..ReadsReport::default()
+        },
+    ];
+    let mut cache_totals = [[0u64; 2]; 2];
+    let mut key_rng = ChaCha8Rng::seed_from_u64(seed * 13 + 1);
+    let present: Vec<i64> = (0..ops)
+        .map(|_| {
+            loop {
+                let k = key_rng.random_range(0..rows);
+                if k % 10 != 0 {
+                    break k;
+                }
             }
-            let after = cache_counters(&engine);
-            #[allow(clippy::cast_precision_loss)]
-            let per = |n: u64| n as f64 / ops as f64;
-            #[allow(clippy::cast_precision_loss)]
-            report.reads.insert(
-                name,
-                ReadLine {
-                    latency: [percentile(&lat, 50.0), percentile(&lat, 99.0)],
-                    ops,
-                    blocks_per_op: per((after[0] + after[1]) - (before[0] + before[1])),
-                    reads_per_op: per(after[1] - before[1]),
-                    rows_per_op: returned as f64 / ops as f64,
-                },
-            );
-        };
-        let mut rids = Vec::with_capacity(ops);
-        measure("point by key", &mut |i| {
-            let got = tx.get_by_pk(ITEMS, &Value::Int64(keys[i])).expect("read");
-            rids.push(got.as_ref().map(|(rid, _)| *rid));
-            usize::from(got.is_some())
-        });
-        let rids: Vec<_> = rids.into_iter().flatten().collect();
-        measure("point by RowId", &mut |i| {
-            usize::from(tx.get(ITEMS, rids[i % rids.len()]).expect("read").is_some())
-        });
-        measure("RowId range of 100", &mut |i| {
-            tx.scan_chunk(ITEMS, Some(rids[i % rids.len()]), 100)
-                .expect("chunk")
-                .rows
-                .len()
-        });
-        measure("key range of 100", &mut |i| {
-            let range = nexdb_core::KeyRange {
-                lower: std::ops::Bound::Included(Value::Int64(keys[i])),
-                upper: std::ops::Bound::Excluded(Value::Int64(keys[i] + 100)),
-            };
-            tx.scan_range(ITEMS, &range).expect("range").len()
-        });
-        // Ranges of 10 000: a tenth of the operations (each reads 100 times more rows).
-        let long = (ops / 10).max(1);
-        let mut lat = Vec::with_capacity(long);
-        let before = cache_counters(&engine);
+        })
+        .collect();
+    let absent: Vec<i64> = (0..ops)
+        .map(|_| key_rng.random_range(0..rows / 10) * 10)
+        .collect();
+    type Op<'a> = Box<dyn Fn(&nexdb_txn::Txn<'_>, usize, &[nexdb_core::RowId]) -> usize + 'a>;
+    let kinds: Vec<(&'static str, usize, Op<'_>)> = vec![
+        (
+            "point by key",
+            ops,
+            Box::new(|tx, i, _| {
+                usize::from(
+                    tx.get_by_pk(ITEMS, &Value::Int64(present[i]))
+                        .expect("read")
+                        .is_some(),
+                )
+            }),
+        ),
+        (
+            "point by absent key",
+            ops,
+            Box::new(|tx, i, _| {
+                usize::from(
+                    tx.get_by_pk(ITEMS, &Value::Int64(absent[i]))
+                        .expect("read")
+                        .is_some(),
+                )
+            }),
+        ),
+        (
+            "point by RowId",
+            ops,
+            Box::new(|tx, i, rids| usize::from(tx.get(ITEMS, rids[i]).expect("read").is_some())),
+        ),
+        (
+            "RowId range of 100",
+            ops,
+            Box::new(|tx, i, rids| {
+                tx.scan_chunk(ITEMS, Some(rids[i]), 100)
+                    .expect("chunk")
+                    .rows
+                    .len()
+            }),
+        ),
+        (
+            "RowId range of 10 000",
+            (ops / 10).max(1),
+            Box::new(|tx, i, rids| {
+                tx.scan_chunk(ITEMS, Some(rids[i]), 10_000)
+                    .expect("chunk")
+                    .rows
+                    .len()
+            }),
+        ),
+        (
+            "key range of 100",
+            ops,
+            Box::new(|tx, i, _| {
+                let range = nexdb_core::KeyRange {
+                    lower: std::ops::Bound::Included(Value::Int64(present[i])),
+                    upper: std::ops::Bound::Excluded(Value::Int64(present[i] + 100)),
+                };
+                tx.scan_range(ITEMS, &range).expect("range").len()
+            }),
+        ),
+    ];
+    // RowIds of the present keys, read before any timed pass.
+    let rids: Vec<nexdb_core::RowId> = {
+        let (cfg, executor) = config();
+        let engine = Engine::open(vfs.clone(), cfg).expect("reopen");
+        let tx = engine.begin_read_only();
+        let rids = present
+            .iter()
+            .map(|k| {
+                tx.get_by_pk(ITEMS, &Value::Int64(*k))
+                    .expect("read")
+                    .expect("present")
+                    .0
+            })
+            .collect();
+        drop(tx);
+        drop(engine);
+        assert!(executor.panics().is_empty());
+        rids
+    };
+    let mut bloom_totals = [[0u64; 3]; 2];
+    for (name, n, op) in &kinds {
+        let (cfg, executor) = config();
+        let engine = Engine::open(vfs.clone(), cfg).expect("reopen");
+        measure_kind(
+            &engine,
+            name,
+            *n,
+            op,
+            &rids,
+            &mut reports,
+            &mut cache_totals,
+            &mut bloom_totals,
+        );
+        if storage == nexdb_txn::RowStorage::Lsm {
+            let status = engine.lsm_status(ITEMS).unwrap_or_default();
+            for r in &mut reports {
+                r.shape = (status.row_runs, status.key_runs);
+            }
+        }
+        drop(engine);
+        assert!(executor.panics().is_empty());
+    }
+    #[allow(clippy::cast_precision_loss)]
+    for (pass, r) in reports.iter_mut().enumerate() {
+        let [hits, misses] = cache_totals[pass];
+        r.cache_hit_rate = hits as f64 / (hits + misses).max(1) as f64;
+        let b = bloom_totals[pass];
+        r.bloom = (b, b[2] as f64 / (b[1] + b[2]).max(1) as f64);
+        println!("{r:#?}");
+    }
+    reports.into_iter().collect()
+}
+
+/// One kind of [`lsm_reads`] on a freshly opened engine: a cold pass, then a warm one.
+#[allow(clippy::too_many_arguments)]
+fn measure_kind(
+    engine: &Engine,
+    name: &'static str,
+    n: usize,
+    op: &dyn Fn(&nexdb_txn::Txn<'_>, usize, &[nexdb_core::RowId]) -> usize,
+    rids: &[nexdb_core::RowId],
+    reports: &mut [ReadsReport; 2],
+    cache_totals: &mut [[u64; 2]; 2],
+    bloom_totals: &mut [[u64; 3]; 2],
+) {
+    for (pass, report) in reports.iter_mut().enumerate() {
+        let tx = engine.begin_read_only();
+        let before = cache_counters(engine);
+        let mut lat = Vec::with_capacity(n);
         let mut returned = 0;
-        for i in 0..long {
+        for i in 0..n {
             let t = Instant::now();
-            returned += tx
-                .scan_chunk(ITEMS, Some(rids[i % rids.len()]), 10_000)
-                .expect("chunk")
-                .rows
-                .len();
+            returned += op(&tx, i, rids);
             lat.push(t.elapsed());
         }
-        let after = cache_counters(&engine);
+        let after = cache_counters(engine);
+        let d: [u64; 5] = std::array::from_fn(|k| after[k] - before[k]);
+        cache_totals[pass][0] += d[0];
+        cache_totals[pass][1] += d[1];
+        if name.starts_with("point by") && name.ends_with("key") {
+            for k in 0..3 {
+                bloom_totals[pass][k] += d[2 + k];
+            }
+        }
         #[allow(clippy::cast_precision_loss)]
-        let per = |n: u64| n as f64 / long as f64;
+        let per = |x: u64| x as f64 / n as f64;
         #[allow(clippy::cast_precision_loss)]
         report.reads.insert(
-            "RowId range of 10 000",
+            name,
             ReadLine {
                 latency: [percentile(&lat, 50.0), percentile(&lat, 99.0)],
-                ops: long,
-                blocks_per_op: per((after[0] + after[1]) - (before[0] + before[1])),
-                reads_per_op: per(after[1] - before[1]),
-                rows_per_op: returned as f64 / long as f64,
+                ops: n,
+                blocks_per_op: per(d[0] + d[1]),
+                reads_per_op: per(d[1]),
+                rows_per_op: returned as f64 / n as f64,
+                bloom_per_op: [per(d[2]), per(d[3]), per(d[4])],
             },
         );
-        drop(tx);
-        let end = cache_counters(&engine);
-        let d: [u64; 5] = std::array::from_fn(|i| end[i] - cache0[i]);
-        #[allow(clippy::cast_precision_loss)]
-        {
-            report.bloom = (
-                [d[2], d[3], d[4]],
-                d[4] as f64 / (d[3] + d[4]).max(1) as f64,
-            );
-            report.cache_hit_rate = d[0] as f64 / (d[0] + d[1]).max(1) as f64;
-        }
-        println!("{report:#?}");
-        out.push(report);
     }
-    drop(engine);
-    assert!(executor.panics().is_empty());
-    out
 }
 
 /// The help path's tail (Phase 13b item 8, ADR 0014 amendment 12): single-row inserts into a

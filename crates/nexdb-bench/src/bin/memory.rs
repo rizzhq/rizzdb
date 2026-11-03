@@ -4,6 +4,9 @@
 //! `nexdb-memory larger-than-memory --dir D [--budget-mib 64] [--data-mib 256] [--seconds 300]
 //! [--commit-rate R] [--seed X]`: the Phase 13b 4× memory run ([`nexdb_bench::ltm`]).
 //!
+//! `nexdb-memory oversized-reopen --dir D [--written-budget-mib 1024] [--budget-mib 64]
+//! [--wal-mib 128]`: the replay heap peak of a reopen with segments above the budget's cap.
+//!
 //! `nexdb-memory --workload S [--rows N]`: runs the correctness workload for `S` seconds and
 //! samples live heap, simulated file system bytes and the projection delta every 30 s, to tell
 //! heap growth from allocator fragmentation in long runs.
@@ -109,6 +112,21 @@ fn main() {
                 "BOUND EXCEEDED"
             }
         );
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("oversized-reopen") {
+        let mib = |name: &str, default: u64| {
+            flag(name).map_or(default, |v| v.parse::<u64>().expect("MiB")) << 20
+        };
+        let dir: std::path::PathBuf = flag("--dir").expect("--dir <empty directory>").into();
+        let report = nexdb_bench::ltm::oversized_reopen(
+            &dir,
+            mib("--written-budget-mib", 1_024),
+            mib("--budget-mib", 64),
+            mib("--wal-mib", 128),
+            &live,
+        );
+        println!("oversized reopen: {report:#?}");
         return;
     }
     if let Some(seconds) = flag("--workload") {
