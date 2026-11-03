@@ -11,7 +11,7 @@ use nexdb_core::{ColumnVec, DataType, Timestamp, Value};
 use nexdb_log::SimVfs;
 use nexdb_query::{Trace, execute, execute_traced};
 use nexdb_txn::testing::ShadowValidator;
-use nexdb_txn::{Engine, ThreadExecutor};
+use nexdb_txn::{Engine, RepId, Step, ThreadExecutor};
 use rand::seq::SliceRandom;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -286,11 +286,14 @@ fn to_rows_median(result: &nexdb_core::query::ResultSet) -> Duration {
 /// V3: `category = c` lookups and counts, forced index vs forced column.
 pub fn v3(rows: i64, seed: u64) -> Vec<V3Point> {
     let engine = Engine::create(Arc::new(SimVfs::new(seed)), engine_config(None)).expect("create");
-    // Checks every committed record (Phase 10 spec, "Shadow validator"); V3 writes only in
-    // `setup`, so one drain after it empties the queue.
-    let mut validator = ShadowValidator::attach(&engine).expect("shadow validator");
+    // Checks every committed record of `setup` (Phase 10 spec, "Shadow validator"), then is
+    // dropped (drained once more, unsubscribed, its state freed) before anything is timed:
+    // kept alive, its full copy of the table shared the measurement window and moved the
+    // 0.97 % lookup from 0.79 to 1.21 ms (bisect of 2026-11-03, b95b2a2). The 5 % update
+    // phase below is therefore not shadow-validated.
+    let validator = ShadowValidator::attach(&engine).expect("shadow validator");
     setup(&engine, rows, seed);
-    validator.drain();
+    drop(validator);
     let view = engine.read_at(engine.visible_ts()).expect("pin");
     let counts = execute(
         &view,
@@ -425,6 +428,24 @@ pub fn v3(rows: i64, seed: u64) -> Vec<V3Point> {
     let ts = engine.visible_ts();
     assert!(engine.wait_for_index(INDEX, ts, Duration::from_secs(600)));
     assert!(engine.wait_for_coverage(PROJECTION, ts, Duration::from_secs(600)));
+    // V3 runs no executor, so nothing merged the delta log's runs (48 tier-0 runs, bisect of
+    // 2026-11-03): the projection's maintenance steps until idle, as its task would. Only the
+    // projection: it merges runs (the delta is below the compaction trigger); the index's
+    // dirty set stays as it is.
+    let runs_before = engine
+        .projection_delta_runs(PROJECTION)
+        .expect("projection");
+    while engine.maintain_one(RepId::Projection(PROJECTION)) == Step::Progress {}
+    let runs = engine
+        .projection_delta_runs(PROJECTION)
+        .expect("projection");
+    println!(
+        "V3 delta log after 5 % rows updated: {} entries, runs {} → {} after maintenance (tail {})",
+        engine.projection_delta_len(PROJECTION).expect("projection"),
+        runs_before.0,
+        runs.0,
+        runs.1,
+    );
     let lookup = Query::table("items")
         .filter(col("category").eq(lit(category)))
         .select(["id", "category", "value"]);
