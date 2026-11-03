@@ -9,6 +9,7 @@
 //! commit, store or authority lock held. An authority lock is never held together with a
 //! projection or index lock; the pin keeps `read_ts` readable.
 
+pub mod anatomy;
 pub mod authority;
 mod checked_vfs;
 pub mod clock;
@@ -374,6 +375,40 @@ pub(crate) struct CommitGuard<'a> {
     /// `SyncStats::maintenance_holds` when a maintenance install holds the section: made even
     /// again before the mutex is released.
     maintenance: Option<&'a std::sync::atomic::AtomicU64>,
+    /// The hold's anatomy while lock statistics are on (Phase 13b item 2a), recorded into the
+    /// engine's counters just before the release.
+    anatomy: Option<(anatomy::Recorder, &'a anatomy::AnatomyStats)>,
+}
+
+impl CommitGuard<'_> {
+    /// Labels the hold for the anatomy (no-op with lock statistics off).
+    pub(crate) fn set_kind(&mut self, kind: anatomy::SectionKind) {
+        if let Some((r, _)) = &mut self.anatomy {
+            r.set_kind(kind);
+        }
+    }
+
+    /// Attributes the time since the previous mark to `phase` (no-op with lock statistics
+    /// off).
+    pub(crate) fn mark(&mut self, phase: anatomy::CommitPhase) {
+        if let Some((r, _)) = &mut self.anatomy {
+            r.mark(phase);
+        }
+    }
+
+    /// Marks the WAL write just done, split into append and sync (no-op with lock statistics
+    /// off).
+    pub(crate) fn mark_wal(&mut self) {
+        if let Some((r, _)) = &mut self.anatomy {
+            let last = self
+                .timed
+                .as_ref()
+                .expect("held until dropped")
+                .durable
+                .wal_last_write();
+            r.mark_wal(last);
+        }
+    }
 }
 
 impl std::ops::Deref for CommitGuard<'_> {
@@ -394,6 +429,9 @@ impl Drop for CommitGuard<'_> {
         let retired = self.timed.as_mut().map(|t| t.sync.take_retired());
         if let Some(holds) = self.maintenance.take() {
             holds.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
+        if let Some((recorder, stats)) = self.anatomy.take() {
+            recorder.finish(stats);
         }
         drop(self.timed.take());
         drop(self.flag.take());
@@ -511,6 +549,8 @@ pub struct EngineInner {
     pub(crate) index_stats: std::sync::Arc<IndexStats>,
     /// Run-wide counters of the synchronous framework (Phase 11).
     pub(crate) sync_stats: std::sync::Arc<SyncStats>,
+    /// Commit-section anatomy (Phase 13b item 2a; recorded with lock statistics on).
+    anatomy: anatomy::AnatomyStats,
     /// Maintenance installs waiting for the commit mutex (maintenance priority, ADR 0016
     /// amendment 10); committers wait on `priority_gate` while it is nonzero.
     pub(crate) maintenance_waiting: std::sync::atomic::AtomicUsize,
@@ -708,6 +748,7 @@ impl EngineInner {
             indexes: RwLock::new(indexes),
             index_stats: std::sync::Arc::default(),
             sync_stats: std::sync::Arc::default(),
+            anatomy: anatomy::AnatomyStats::default(),
             maintenance_waiting: std::sync::atomic::AtomicUsize::new(0),
             priority_gate: (std::sync::Mutex::new(()), std::sync::Condvar::new()),
             background,
@@ -1016,10 +1057,15 @@ impl EngineInner {
     pub(crate) fn commit_section(&self) -> Option<CommitGuard<'_>> {
         let flag = locks::enter_commit_section();
         let timed = self.locks.lock_std(&self.commit, LockClass::Commit)?;
+        let anatomy = self
+            .locks
+            .enabled()
+            .then(|| (anatomy::Recorder::start(), &self.anatomy));
         Some(CommitGuard {
             timed: Some(timed),
             flag: Some(flag),
             maintenance: None,
+            anatomy,
         })
     }
 
@@ -1029,6 +1075,7 @@ impl EngineInner {
     /// `None` if the mutex is poisoned.
     fn install_section(&self) -> Option<CommitGuard<'_>> {
         let mut section = self.commit_section()?;
+        section.set_kind(anatomy::SectionKind::Maintenance);
         let holds = &self.sync_stats.maintenance_holds;
         holds.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         section.maintenance = Some(holds);
@@ -1129,6 +1176,14 @@ impl EngineInner {
     pub fn reset_maxima(&self) {
         self.locks.reset_maxima();
         self.sync_stats.reset_maxima();
+    }
+
+    /// **Measurement only:** the commit-section anatomy of the window since the previous call
+    /// (or since open): its longest hold taken apart into pipeline phases, each phase's
+    /// maximum and each section kind's longest hold (Phase 13b item 2a). Empty with lock
+    /// statistics off.
+    pub fn take_anatomy_window(&self) -> anatomy::AnatomyWindow {
+        self.anatomy.take_window()
     }
 
     /// Per lock class: hold-time histogram, maximum hold, maximum work per hold, and wait
@@ -1686,6 +1741,7 @@ impl EngineInner {
         let Some(mut section) = self.committer_section() else {
             return Err(Error::Poisoned);
         };
+        section.set_kind(anatomy::SectionKind::Ddl);
         if self.poisoned.load(Ordering::Acquire) {
             return Err(Error::Poisoned);
         }
@@ -1797,6 +1853,7 @@ impl EngineInner {
         let Some(mut section) = self.committer_section() else {
             return Err(Error::Poisoned);
         };
+        section.set_kind(anatomy::SectionKind::Ddl);
         if self.poisoned.load(Ordering::Acquire) {
             return Err(Error::Poisoned);
         }
@@ -1895,6 +1952,7 @@ impl EngineInner {
         let Some(mut section) = self.committer_section() else {
             return Err(Error::Poisoned);
         };
+        section.set_kind(anatomy::SectionKind::Ddl);
         if self.poisoned.load(Ordering::Acquire) {
             return Err(Error::Poisoned);
         }
@@ -2141,9 +2199,10 @@ impl EngineInner {
 
     /// Checkpoint step 2 (commit section, O(tables + catalog), no I/O and no row work).
     fn capture_checkpoint(&self) -> Result<CheckpointCapture> {
-        let Some(section) = self.commit_section() else {
+        let Some(mut section) = self.commit_section() else {
             return Err(Error::Poisoned);
         };
+        section.set_kind(anatomy::SectionKind::Checkpoint);
         if self.poisoned.load(Ordering::Acquire) || section.durable.poisoned() {
             return Err(Error::Poisoned);
         }

@@ -87,3 +87,39 @@ fn latency_runs_complete_at_small_scale() {
         }
     }
 }
+
+/// The latency run records its storage and WAL segment size and the commit-section anatomy
+/// (Phase 13b item 2a): with LSM tables and 1 MiB segments every second yields a window, and
+/// the commit holds are taken apart.
+#[test]
+fn latency_run_records_segment_size_and_anatomy() {
+    let opts = experiments::LatencyOptions {
+        storage: nexdb_txn::RowStorage::Lsm,
+        segment_size: Some(1 << 20),
+    };
+    let r = experiments::latency_with(
+        5_000,
+        Duration::from_secs(3),
+        1_000.0,
+        1,
+        true,
+        experiments::LatencyMode::Control,
+        &opts,
+    );
+    assert_eq!(r.storage, "Lsm");
+    assert_eq!(r.segment_size, 1 << 20);
+    assert!(r.anatomy.windows >= 3, "{:?}", r.anatomy);
+    assert!(r.anatomy.kind_max_us[0] > 0, "commit holds recorded");
+    let commit = r
+        .anatomy
+        .top
+        .iter()
+        .find(|l| l.kind == nexdb_txn::anatomy::SectionKind::Commit)
+        .expect("a window's longest hold is a commit");
+    // Each part is truncated to whole µs.
+    let parts = commit.phases_us.iter().sum::<u64>() + commit.unmarked_us;
+    assert!(
+        parts + 9 >= commit.total_us && parts <= commit.total_us,
+        "{commit:?}"
+    );
+}

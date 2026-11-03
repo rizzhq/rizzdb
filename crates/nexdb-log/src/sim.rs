@@ -21,7 +21,9 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use nexdb_core::{Error, Result};
 use rand::{Rng, SeedableRng};
@@ -107,6 +109,43 @@ struct Inner {
     handles: HashMap<FileId, usize>,
     /// Bytes ever appended, per file name.
     appended: BTreeMap<String, u64>,
+    /// Hold measurement (Phase 13b item 2a, [`SimVfs::measure_holds`]): the operation in
+    /// progress and the longest hold of the file system's mutex since the last take.
+    holds: HoldLog,
+}
+
+/// The longest hold of the [`SimVfs`] mutex (measurement only).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SimHold {
+    /// How long the mutex was held.
+    pub duration: Duration,
+    /// The operation (`append`, `sync_data`, `close`, ...; `other` for helpers).
+    pub op: &'static str,
+    /// The file it was on (empty for directory operations).
+    pub file: String,
+    /// The file's current length after the operation (0 if none).
+    pub len: usize,
+}
+
+#[derive(Debug, Default)]
+struct HoldLog {
+    /// Labels are recorded only while measuring.
+    on: bool,
+    op: &'static str,
+    file: String,
+    len: usize,
+    longest: SimHold,
+}
+
+impl HoldLog {
+    fn label(&mut self, op: &'static str, file: &str) {
+        if self.on {
+            self.op = op;
+            self.file.clear();
+            self.file.push_str(file);
+            self.len = 0;
+        }
+    }
 }
 
 impl Inner {
@@ -132,6 +171,45 @@ impl Inner {
 #[derive(Clone, Debug)]
 pub struct SimVfs {
     inner: Arc<Mutex<Inner>>,
+    /// [`SimVfs::measure_holds`]: read before taking the mutex.
+    measure: Arc<AtomicBool>,
+}
+
+/// The file system's mutex guard; while measuring, records the hold when dropped (before the
+/// release).
+struct Held<'a> {
+    guard: MutexGuard<'a, Inner>,
+    started: Option<Instant>,
+}
+
+impl std::ops::Deref for Held<'_> {
+    type Target = Inner;
+    fn deref(&self) -> &Inner {
+        &self.guard
+    }
+}
+
+impl std::ops::DerefMut for Held<'_> {
+    fn deref_mut(&mut self) -> &mut Inner {
+        &mut self.guard
+    }
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        if let Some(started) = self.started {
+            let duration = started.elapsed();
+            let log = &mut self.guard.holds;
+            if log.on && duration > log.longest.duration {
+                log.longest = SimHold {
+                    duration,
+                    op: log.op,
+                    file: log.file.clone(),
+                    len: log.len,
+                };
+            }
+        }
+    }
 }
 
 impl SimVfs {
@@ -152,19 +230,45 @@ impl SimVfs {
             halt_after: None,
             handles: HashMap::new(),
             appended: BTreeMap::new(),
+            holds: HoldLog::default(),
         })
     }
 
     fn from_inner(inner: Inner) -> Self {
         Self {
             inner: Arc::new(Mutex::new(inner)),
+            measure: Arc::default(),
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, Inner> {
-        self.inner
+    #[allow(clippy::disallowed_methods)] // measurement only (Phase 10 spec, "Clock seam")
+    fn lock(&self) -> Held<'_> {
+        let started = self.measure.load(Relaxed).then(Instant::now);
+        let mut guard = self
+            .inner
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if started.is_some() {
+            guard.holds.label("other", "");
+        }
+        Held { guard, started }
+    }
+
+    /// **Measurement only** (Phase 13b item 2a): times every hold of the file system's mutex
+    /// while on, keeping the longest ([`SimVfs::take_longest_hold`]). Every operation of every
+    /// file serializes on that one mutex, so a long hold delays every other file's operations,
+    /// the WAL's included.
+    pub fn measure_holds(&self, on: bool) {
+        self.lock().holds.on = on;
+        self.measure.store(on, Relaxed);
+    }
+
+    /// The longest hold since the previous call (or since [`SimVfs::measure_holds`]), and
+    /// resets it.
+    pub fn take_longest_hold(&self) -> SimHold {
+        let mut held = self.lock();
+        held.started = None; // this hold is not measured
+        std::mem::take(&mut held.holds.longest)
     }
 
     /// Makes `append` fail with probability `p` (after writing a random prefix).
@@ -249,6 +353,7 @@ impl SimVfs {
             halt_after: None,
             handles: HashMap::new(),
             appended: BTreeMap::new(),
+            holds: HoldLog::default(),
         })
     }
 
@@ -322,6 +427,7 @@ impl SimVfs {
 
     /// Counts a call and fails if halted.
     fn begin(inner: &mut Inner, op: &'static str, file: &str) -> Result<()> {
+        inner.holds.label(op, file);
         inner.ops += 1;
         if inner.halt_after.is_some_and(|h| inner.ops > h) {
             return Err(Error::Io {
@@ -548,6 +654,8 @@ impl VfsFile for SimFile {
             }
             None => {
                 file.current.extend_from_slice(data);
+                let len = file.current.len();
+                inner.holds.len = len;
                 Ok(())
             }
         }
@@ -611,6 +719,8 @@ impl SimFile {
         } else {
             file.durable = file.persistable();
         }
+        let len = file.current.len();
+        inner.holds.len = len;
         Ok(())
     }
 }
@@ -618,6 +728,7 @@ impl SimFile {
 impl Drop for SimFile {
     fn drop(&mut self) {
         let mut inner = self.vfs.lock();
+        inner.holds.label("close", &self.name);
         if let Some(n) = inner.handles.get_mut(&self.id) {
             *n -= 1;
             if *n == 0 {
@@ -672,6 +783,28 @@ mod tests {
             0,
             "unsynced data and names are not durable"
         );
+    }
+
+    #[test]
+    fn measured_holds_name_the_longest_operation() {
+        let vfs = SimVfs::new(1);
+        write(&vfs, "a", &[1; 10], true);
+        assert_eq!(
+            vfs.take_longest_hold(),
+            SimHold::default(),
+            "off by default"
+        );
+        vfs.measure_holds(true);
+        let mut f = vfs.create("big.tbl").unwrap();
+        f.append(&vec![7; 1 << 20]).unwrap();
+        let hold = vfs.take_longest_hold();
+        assert!(hold.duration > Duration::ZERO);
+        assert_eq!(hold.file, "big.tbl", "{hold:?}");
+        assert_eq!((hold.op, hold.len), ("append", 1 << 20));
+        assert_eq!(vfs.take_longest_hold().duration, Duration::ZERO, "taken");
+        vfs.measure_holds(false);
+        f.sync().unwrap();
+        assert_eq!(vfs.take_longest_hold(), SimHold::default());
     }
 
     #[test]
