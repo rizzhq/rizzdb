@@ -12,11 +12,12 @@ mod sync;
 mod view;
 
 pub use generation::{GenerationBuild, Stale, SwapKind};
-pub use log::{CHUNK_ENTRIES, DeltaWriter, SealStats};
+pub use log::{Arena, ArenaWriter, CHUNK_ENTRIES, DeltaWriter, SealStats};
 pub use merge::{Overlay, ScanStats};
 pub use runs::{MergedRun, RunMergePolicy, SortedRun};
 pub use segment::{BLOCK_ROWS, BlockFilter, Segment, ZoneMap};
-pub use view::DeltaRoot;
+pub use sync::SetOnce;
+pub use view::{DeltaCursor, DeltaRoot};
 
 /// The P0 delta store, kept as the test oracle of the delta log (Phase 11 spec, "Delta log").
 #[doc(hidden)]

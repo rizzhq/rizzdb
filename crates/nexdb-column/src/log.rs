@@ -83,8 +83,9 @@ type RowLeaf = Arc<[SetOnce<RowPage>]>;
 #[derive(Clone, Default)]
 pub(crate) struct RowSet {
     top: Arc<[SetOnce<RowLeaf>]>,
-    /// Pages allocated (writer statistic, tests).
+    /// Pages and leaves allocated (writer statistics: tests, heap accounting).
     pages: usize,
+    leaves: usize,
 }
 
 /// Leaf index and page slot of `row`'s page, and the row's bit in the page.
@@ -118,6 +119,7 @@ impl RowSet {
         let leaf = self.top[leaf].get().unwrap_or_else(|| {
             let l: RowLeaf = (0..LEAF_PAGES).map(|_| SetOnce::new()).collect();
             self.top[leaf].set(l.clone());
+            self.leaves += 1;
             l
         });
         let words = leaf[slot].get().unwrap_or_else(|| {
@@ -142,6 +144,15 @@ impl RowSet {
             .and_then(SetOnce::get)
             .and_then(|leaf| leaf[slot].get())
             .is_some_and(|words| bit(&words, b))
+    }
+
+    /// Heap bytes of the top array, leaves and pages (an estimate: slot sizes, no allocator
+    /// overhead).
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let slot = std::mem::size_of::<SetOnce<RowLeaf>>();
+        self.top.len() * slot
+            + self.leaves * LEAF_PAGES as usize * std::mem::size_of::<SetOnce<RowPage>>()
+            + self.pages * ROW_PAGE_WORDS * 8
     }
 
     /// Number of pages allocated (tests).
@@ -221,9 +232,11 @@ impl Chunk {
     }
 }
 
-/// Append-only, set-once slots in fixed chunks (overflow strings, JSON values): what a root
-/// holds. Readers read only indexes below the root's length.
-pub(crate) struct Arena<T> {
+/// Append-only, set-once slots in fixed chunks (overflow strings, JSON values; the key log's
+/// entries in `nexdb-lsm`): what a root holds. Readers read only indexes below the length
+/// published with the root (the single writer sets a slot before it publishes a root covering
+/// it, so the publication's release orders the slot).
+pub struct Arena<T> {
     chunks: Arc<[Arc<[SetOnce<T>]>]>,
     chunk_entries: usize,
 }
@@ -244,21 +257,37 @@ impl<T: Clone> Arena<T> {
     ///
     /// Panics if the slot is not set: the root covering `i` was published before it was
     /// written, an engine bug (memory stays safe).
-    pub(crate) fn get(&self, i: usize) -> T {
+    pub fn get(&self, i: usize) -> T {
         let slot = self.chunks[i / self.chunk_entries][i % self.chunk_entries].get();
         debug_assert!(slot.is_some(), "arena slot {i} set before its root");
         slot.expect("arena slot set before the root that covers it")
     }
+
+    /// Slots per chunk.
+    pub fn chunk_entries(&self) -> usize {
+        self.chunk_entries
+    }
+
+    /// Chunks allocated (heap accounting: each holds `chunk_entries` slots).
+    pub fn chunks(&self) -> usize {
+        self.chunks.len()
+    }
 }
 
-/// The writer side of an [`Arena`].
-struct ArenaWriter<T> {
+/// The writer side of an [`Arena`] (single writer).
+pub struct ArenaWriter<T> {
     arena: Arena<T>,
     len: usize,
 }
 
 impl<T: Clone> ArenaWriter<T> {
-    fn new(chunk_entries: usize) -> Self {
+    /// An empty arena of chunks of `chunk_entries` slots.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `chunk_entries` is 0.
+    pub fn new(chunk_entries: usize) -> Self {
+        assert!(chunk_entries > 0, "chunks hold at least one slot");
         Self {
             arena: Arena {
                 chunks: Arc::new([]),
@@ -268,8 +297,9 @@ impl<T: Clone> ArenaWriter<T> {
         }
     }
 
-    /// Appends `value`; returns its index.
-    fn push(&mut self, value: T) -> usize {
+    /// Appends `value`; returns its index. Readers see it once a root taken after this call
+    /// (with [`ArenaWriter::arena`] and [`ArenaWriter::len`]) is published.
+    pub fn push(&mut self, value: T) -> usize {
         let ce = self.arena.chunk_entries;
         if self.len.is_multiple_of(ce) {
             let chunk: Arc<[SetOnce<T>]> = (0..ce).map(|_| SetOnce::new()).collect();
@@ -279,6 +309,21 @@ impl<T: Clone> ArenaWriter<T> {
         self.arena.chunks[self.len / ce][self.len % ce].set(value);
         self.len += 1;
         self.len - 1
+    }
+
+    /// The arena (cheap: `Arc` clones), to publish with [`ArenaWriter::len`].
+    pub fn arena(&self) -> Arena<T> {
+        self.arena.clone()
+    }
+
+    /// Slots written.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether no slot was written.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
     }
 }
 
@@ -311,6 +356,8 @@ pub struct DeltaWriter {
     /// Overflow strings interned: arena index.
     text_codes: HashMap<Arc<str>, u64>,
     json: ArenaWriter<Json>,
+    /// Bytes of the overflow strings and JSON texts stored (heap accounting).
+    value_bytes: usize,
     /// Rows with an entry in this generation (published with the root).
     rows: RowSet,
     /// Per full chunk, the cumulative number of shadowing entries (leading 0).
@@ -355,6 +402,7 @@ impl DeltaWriter {
             text: ArenaWriter::new(chunk_entries),
             text_codes: HashMap::new(),
             json: ArenaWriter::new(chunk_entries),
+            value_bytes: 0,
             rows: RowSet::default(),
             shadow_prefix: Arc::new([0]),
             shadows_open: 0,
@@ -408,6 +456,7 @@ impl DeltaWriter {
                     }
                     DataType::Json => {
                         let j = from.json_value(raw);
+                        self.value_bytes += j.as_str().len();
                         self.json.push(j) as u64
                     }
                     DataType::Int64 | DataType::Float64 | DataType::Bool => raw,
@@ -428,7 +477,10 @@ impl DeltaWriter {
             (DataType::Float64, Value::Float64(x)) => Some(x.get().to_bits()),
             (DataType::Bool, Value::Bool(x)) => Some(u64::from(*x)),
             (DataType::Text, Value::Text(s)) => Some(self.text_code(c, s)),
-            (DataType::Json, Value::Json(j)) => Some(self.json.push(j.clone()) as u64),
+            (DataType::Json, Value::Json(j)) => {
+                self.value_bytes += j.as_str().len();
+                Some(self.json.push(j.clone()) as u64)
+            }
             (t, v) => panic!("{v:?} does not fit column {c} of type {t:?}"),
         }
     }
@@ -444,6 +496,7 @@ impl DeltaWriter {
         let index = match self.text_codes.get(s) {
             Some(i) => *i,
             None => {
+                self.value_bytes += s.len();
                 let i = self.text.push(s.clone()) as u64;
                 self.text_codes.insert(s.clone(), i);
                 i
@@ -517,6 +570,7 @@ impl DeltaWriter {
             json_len: self.json.len,
             shadow_prefix: self.shadow_prefix.clone(),
             rows: self.rows.clone(),
+            value_bytes: self.value_bytes,
         }
     }
 
