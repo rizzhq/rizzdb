@@ -1281,7 +1281,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer
 | 6 | Storage and checkpoint tasks (`storage.rs`), started only after the re-persist: steps, shared in-progress flush, checkpoint requests for entry-less tables, memtable run-merge installs, age and budget freezes, write stall (generation condvar) with bounded help and timeout, corrupt-table fast fail, `maintain_storage`; segment-size cap; `Durable::appended_bytes`; `CheckedVfs`; loom models 1–6 | Stall, help, age-rule, corrupt-tree, `CheckedVfs` and loom rows; **LSM-vs-reference engine differential on identical histories** (needs the storage tasks); **crash at every operation of a flush** (incl. a table without an entry, and its creating checkpoint) and of a replay spill with its re-persist (incl. a table created in the replayed tail); a run flushed in memory between a creating checkpoint's capture and its install is named by the next install (deterministic hook; reopen equals the model); the **lost-run scenario** end to end (entry-less T, capture C, in-memory flush R2 with `f2 > C`, `Replace` at C, a later checkpoint C2 with T otherwise clean, WAL truncated below C2, crash at every operation from C2's capture on → recovery reads R2's rows; must fail with C2's ticket clean); a **deterministic hook between `installed`'s `Version` build and its swap** that runs a step-0 in-memory flush of the same table on another thread: the flush waits for the manifest mutex, the final root holds R2 and `uninstalled = [R2]`, reads find its rows, the next install names it (must fail with the in-memory install outside the manifest mutex); **a failed checkpoint retires no installed run**: a table whose frozen memtable `write_checkpoint` flushed with its own install, then a later table's read fails → the run file survives the next cleanup and the table reads it; an entry-less table whose checkpoint flushes ran, then the checkpoint fails → its runs stay uninstalled and readable, the next checkpoint's `Replace` names them, and the directory holds exactly the referenced files after it; exit criteria 6, 7 | 5 | Reviewed | 2604807, 904b1f2 |
 | 7 | Test campaign: model differential suites with `RowStorage::Lsm`, mixed databases, compaction crash-at-every-op scenarios, crash loop `--storage lsm` with `ShadowValidator::state_at` and install content checks, process-kill with LSM, read-error and work-bound tests, default switched to `RowStorage::Lsm` (tests pinned to the reference listed in the notes), the `NEXDB_LSM_TINY=1` CI job, correctness run | Exit criteria 1, 3, 4, 6, 10 | 6 | Reviewed | fbe7f31..f9e8ca3, 096d184 |
 | 8 | Measurements: `larger-than-memory` (heap, metadata ceiling, reopen), `lsm-reads`, latency run `--storage lsm` with the anatomy of item 2a, help-path tail, write and read amplification; `docs/experiments/phase-13-results.md` | Exit criteria 5, 8, 9 | 7, 2a, 2b | Implemented | 82769b9..a8f29d2, c572656 (docs), 9921ee8 |
-| 9 | Write amplification with checkpoints (P1 exit criterion 5; design "Write amplification with checkpoints"): rule A (`CheckpointTicket::keeps_wal`, `Frozen::freeze_wal`, `replay_wal`, `LsmEnv::wal`, `begin_checkpoint`/`write_checkpoint`/`installed`, the engine's carry-forward, `Engine::checkpoint_flushing`), rule B (`Picker::pick_with`, the authority's traffic flag); the harness's debt-inclusive figure (`Picker::level0`, `lsm_drain_level0`); `lsm-reads` and the 4× run's post-load checkpoint flushing; tests adjusted where they relied on checkpoint flushes (asserting the flushes); re-measurement | The work item 9 rows of the test plan; existing suites, the crash loop `--storage lsm` (seeds 1–10, 20 iterations) and the `NEXDB_LSM_TINY=1` job pass; exit criterion 11; item 8's latency run (60 s) and help tail without regression; results in the Phase 13 results | 8 | Pending | |
+| 9 | Write amplification with checkpoints (P1 exit criterion 5; design "Write amplification with checkpoints"): rule A (`CheckpointTicket::keeps_wal`, `Frozen::freeze_wal`, `replay_wal`, `LsmEnv::wal`, `begin_checkpoint`/`write_checkpoint`/`installed`, the engine's carry-forward, `Engine::checkpoint_flushing`), rule B (`Picker::pick_with`, the authority's traffic flag); the harness's debt-inclusive figure (`Picker::level0`, `lsm_drain_level0`); `lsm-reads` and the 4× run's post-load checkpoint flushing; tests adjusted where they relied on checkpoint flushes (asserting the flushes); re-measurement | The work item 9 rows of the test plan; existing suites, the crash loop `--storage lsm` (seeds 1–10, 20 iterations) and the `NEXDB_LSM_TINY=1` job pass; exit criterion 11; item 8's latency run (60 s) and help tail without regression; results in the Phase 13 results | 8 | Implemented | 72f8261..4d4da8b |
 
 **Parallelism.** Items 2 and 3 touch disjoint files (2: `nexdb-lsm` `key`/`hash`/`bloom`/`run`
 and `nexdb-log` `vfs.rs`/`sim.rs`; 3: `nexdb-lsm` `cache`/`keylog` and `nexdb-column`) and need
@@ -1824,8 +1824,13 @@ Clarifications made during implementation (added by implementation commits).
 6. **Missed target: P1 exit criterion 5** (write amplification 43–45× the WAL-only figure in
    the L1 run, target 10×; reference 57×). Attributed to level-0 compactions rewriting the
    whole L1 after small checkpoint-forced flushes, and to tombstone push-downs of every
-   flushed key-tree run. Not fixed here (specified compaction policy; a spec revision with its
-   own review): **open finding for Phase 17** with candidate remedies (results).
+   flushed key-tree run. Not fixed in item 8 (specified compaction policy; a spec revision with
+   its own review). **Updated:** fixed in this phase by work item 9 (decided by agent judgment,
+   delegated 2026-11-02; amendment reviewed, Review log): 6.8–7.4× debt-inclusive over 600 s
+   (exit criterion 11, met; the item 8 binary 40.0× over the same window); item 8's 60-s
+   command gives 17.6× (its window holds both trees' level-0 compactions after one flush;
+   recorded for the P1 joint review); at 100 commits/s 36.5× remains (rate dependence, open for
+   Phase 17).
 7. **Other open findings for Phase 17:** residual `Commit` maxima of 2–5 ms (LSM) and 6–17 ms
    (reference) attributed to phases (`validate`, `sync_apply`) but not below; a 43-ms hold in
    a 300-s run with two slow phases at once (a thread stall); a reopen of segments written
@@ -1902,6 +1907,16 @@ Clarifications made during implementation (added by implementation commits).
    panic list right after the task's dead flag, but the task sets the flag before it resumes the
    panic, so the executor records it a moment later (1 failure in this item's
    definition-of-done run); the test now waits for the record.
+8. **Results** ([Phase 13 results](../experiments/phase-13-results.md), item 9; release
+   `4d4da8b`): debt-inclusive write amplification over 600 s 7.43× / 6.82× / 7.13× (plain 6.34 /
+   5.73 / 6.04×; target 10×; the item 8 binary 40.0×); 60 s 17.6–17.7× (plain), 27.1×
+   (debt-inclusive); 2 M rows 8.72×; 100 commits/s 46.1× (limitation). Latency (60 s): commit
+   p99 414–663 µs, p99.9 holds unchanged, no stall, `section_io` 0; help tail seed 1 within about
+   10 % of item 8; crash loop `--storage lsm` seeds 1–10 × 20: 20/20 each. Definition of done
+   (all eight commands) green at `4d4da8b` before the push.
+9. **One agent review round** on the amendment (Review log, rows "9 (spec)"); no second round:
+   the fixes changed a measurement point, a bound's base and test rows, not the design. The
+   item's code goes to the agent code review of the commit range next (process step 3).
 
 ## Review log
 

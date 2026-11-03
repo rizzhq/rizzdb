@@ -1,8 +1,9 @@
 # Phase 13 results (draft)
 
 Measurements of Phase 13b ([spec](../specs/phase-13b-lsm-row-store.md)): item 2a (commit-section
-anatomy, the Phase 11 `Commit` maxima), item 2b (`SimVfs` pages) and item 8 (LSM
-measurements, exit criteria 5, 8 and 9). Draft: the phase is not closed; the joint review reads
+anatomy, the Phase 11 `Commit` maxima), item 2b (`SimVfs` pages), item 8 (LSM
+measurements, exit criteria 5, 8 and 9) and item 9 (write amplification with checkpoints, exit
+criterion 11, P1 exit criterion 5). Draft: the phase is not closed; the joint review reads
 it first.
 
 **Machine (every run below):** 10 cores (aarch64, 16 KiB pages), 15 GB RAM, Linux 7.0.14 in a
@@ -130,7 +131,7 @@ run, oversized reopen), `82769b9` (help tail, saturated runs; their code is unch
 | 8: oversized reopen | reported with its replay heap peak | 128 MiB of 64 MiB segments (written with a 1 GiB budget) reopened with 64 MiB: peak 160.6 MB, above the 4× run's 128 MiB ceiling | Reported (no target) |
 | 8: `section_io` | 0 | 0 in every LSM run | **Met** |
 | 9: measurements | recorded | below | Done |
-| P1 5: write amplification | L1 run: (WAL + checkpoints + manifest) / logical ≤ 10 × WAL / logical | LSM **43–45×** (101.8–105.3 against 2.34); reference 57.4× (134.3–134.8); without the harness's 10 s checkpoints (one 300-s run) 11.2× | **Missed** (below) |
+| P1 5: write amplification | L1 run: (WAL + checkpoints + manifest) / logical ≤ 10 × WAL / logical | LSM **43–45×** (101.8–105.3 against 2.34); reference 57.4× (134.3–134.8); without the harness's 10 s checkpoints (one 300-s run) 11.2× | **Missed** in item 8; **met with item 9** (6.8–7.4× debt-inclusive over 600 s, [below](#item-9-write-amplification-with-checkpoints-p1-exit-criterion-5)) |
 
 ### Latency run with LSM tables (exit criterion 8)
 
@@ -196,7 +197,8 @@ run bytes are level-0 compactions, each of which rewrites the whole overlapping 
    deletes, updates do not touch the key tree), so it is pushed into L1 at once: an L0
    compaction of the key tree per flush instead of per four (4 push-downs among the 10 rewriting compactions of the 60-s run).
 
-Not fixed in this phase, **decided by agent judgment (delegated 2026-11-02)**: both causes are
+*Superseded by item 9 (below), which fixes both causes in this phase.* Item 8's decision was:
+not fixed in this phase, **decided by agent judgment (delegated 2026-11-02)**: both causes are
 specified compaction policy (ADR 0014 amendment 4's leveled parameters; the push-down rule
 from spec reviews 13b-4 and 13b-2.9, with tests asserting it), so a change belongs in a spec
 revision with its own review, not in a measurement item. Open finding for Phase 17, with
@@ -306,3 +308,69 @@ above the 128 MiB the 4× criterion allows at that budget. Recovery reads one se
 (13a), so a segment written before a smaller cap applied costs its whole size during replay;
 the cap protects only databases whose segments were written under it. Reported as the spec
 asks; streaming frames out of a segment is the fix if it matters (Phase 17).
+
+## Item 9: write amplification with checkpoints (P1 exit criterion 5)
+
+Spec "Write amplification with checkpoints (work item 9)": checkpoints keep small LSM memtables
+in the WAL (rule A: frozen only for entry-less tables, before the storage starts, with
+uninstalled runs, or once the table holds back `checkpoint_wal_bytes / 2` of WAL), and no
+level-0 push-down while the table has write traffic unless it is a trivial move (rule B).
+Decided by agent judgment (delegated 2026-11-02).
+
+**Runs** (2026-11-03, 19:20–20:27 UTC, same machine and conditions as item 8, sequential, from
+copies of the release binaries): `nexdb-experiment latency --seconds 600|60 --storage lsm`
+(`LsmConfig::standard()`, every run printed the same `lsm config` as item 8; the L1 workload,
+`SimVfs`, 1 M rows, about 980 commits/s, 4 MiB segments, the harness's checkpoint every 10 s).
+After binary `4d4da8b`; before binary `7879348` (item 8's code). The **debt-inclusive** figure
+adds the bytes written after the window by a flushing checkpoint, a level-0 drain of both trees
+and a settle (an upper bound of the owed work; spec "Measurement").
+
+| Run | (WAL + files + manifests) / logical | × WAL-only | Debt-inclusive | × WAL-only | Run bytes / WAL byte | Flushes / compactions (merge, trivial, GC, push-down) | Compaction bytes from L0 / L1 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| **after, 600 s, run 1** | 14.82 | 6.34× | 17.37 | **7.43×** | 5.34 | 10 / 10, 2, 0, 0 | 221.2 MB / 34.5 MB |
+| **after, 600 s, run 2** | 13.40 | 5.73× | 15.95 | **6.82×** | 4.73 | 10 / 6, 6, 0, 0 | 221.1 MB / 0 |
+| **after, 600 s, run 3** | 14.12 | 6.04× | 16.67 | **7.13×** | 5.03 | 10 / 8, 4, 0, 0 | 221.2 MB / 17.2 MB |
+| before (item 8 binary), 600 s | 93.54 | 40.0× | — | — | 39.0 | 59 / 21, 2, 0, 58 | 2 106.4 MB / 54.6 MB |
+| after, 60 s, runs 1–3 | 41.26–41.44 | 17.6–17.7× | 63.4–63.7 | 27.1× | 16.6–16.7 | 1 / 2, 4, 0, 0 | 89.0 MB / 0 |
+| before (item 8), 60 s | 101.8–105.3 | 43–45× | — | — | 44.0 | 5 / 6, 1, 0, 4 | 220.8 MB / 25.8 MB |
+| after, 600 s, 2 M rows (no target) | 18.08 | 7.73× | 20.40 | 8.72× | 6.72 | 10 / 12, 3, 0, 0 | 241.9 MB / 92.8 MB |
+| after, 600 s, 100 commits/s (no target) | 85.42 | 36.5× | 108.0 | 46.1× | 35.5 | 10 / 5, 4, 0, 1 | 197.1 MB / 0 |
+
+WAL / logical bytes is 2.34 in every run, so the target is 23.4 (10×).
+
+- **Exit criterion 11 is met:** the debt-inclusive figure over 600 s is 6.8–7.4× the WAL-only
+  figure (target 10×), against 40.0× for the item 8 binary over the same window. The run bytes
+  per WAL byte fall from 39.0 to 4.7–5.3: 10 flushes of about 4.7 MB (the 60-s age rule; the
+  10-s checkpoints flush nothing, checkpoint p50 0.26–0.30 ms against 10.3 ms), level-0 merges
+  every four flushes per tree (about 221 MB in 600 s), no push-down (58 before).
+- **The 60-s command misses 10× (17.6×), and says little:** every 60-s window starts after the
+  setup's settle with three level-0 runs per tree, so its single age flush completes four and
+  both trees' level-0 compactions (89 MB, one L1 rewrite per tree) land in one minute of writes.
+  The windows are identical across runs. Its debt-inclusive figure (27×) charges a whole
+  level-0 drain to one minute. Recorded for the P1 joint review: the criterion is judged over
+  600 s (spec, exit criterion 11).
+- **Database size:** at 2 M rows (L1 and L2 larger, the row tree's L2 at 19 runs) the same
+  workload gives 8.7× debt-inclusive, below the target, with more L1 → L2 bytes.
+- **Write rate (known limitation, open for Phase 17):** at 100 commits/s the 60-s flushes are a
+  tenth of the size and each level-0 compaction still rewrites the L1 of its tree: 36.5×
+  (46.1× debt-inclusive). In bytes per second this is small (197 MB of compactions in 600 s), but
+  the ratio follows the L1 size, not the change, at low rates (spec "Known limitation"). No
+  before figure was measured at this rate.
+- **Latency regression check** (the 60-s runs, against item 8): single-row `commit()` p50 / p99 /
+  p99.9 30–36 µs / 414–663 µs / 718–920 µs (item 8: 33–37 / 648–679 / 915–950 µs); p99.9 holds
+  `Store` 16, `Authority` 32, `Lsm` 2, `Registry` 8–16, `Subscription` 16 µs (unchanged); `Commit`
+  max 3.6–6.1 ms (item 8: 2.0–5.3 ms; the residual open finding); stalls, help calls and
+  `section_io` 0. The 600-s runs: commit p99 196–220 µs, p99.9 657–746 µs, `Commit` max 12.9–29.4
+  ms (one hold per run, also 12.5 ms in the before binary's 600-s run: the residual maxima, not
+  attributed here).
+- **Help tail** (`help-tail --commits 3000000 --seed 1`, one run): all commits p50 / p99 / p99.9
+  2.8 / 12.6 / 39.4 µs, max 305 ms (item 8 seed 1: 2.5 / 10.9 / 35.5 µs, 269 ms); 31 commits
+  helped, p50 145 ms, max 154 ms (133 / 159 ms); one helper checkpoint, 305 ms (269 ms); 100.6 s
+  (97.1 s). Within about 10 % of item 8; the helper checkpoint of an entry-less table still
+  freezes and flushes (rule A's first case).
+- **Crash loop** (`nexdb-experiment crash --storage lsm --iterations 20 --seed 1..10`, release
+  `4d4da8b`): 20/20 recoveries in every seed, every content check equal; 630–1 237 commits,
+  1–5 checkpoints and 15–20 re-persists per seed, 478–919 installs and 493–937 LSM components
+  checked, 504–965 flushes and 85–171 compactions; all recoveries at `A` (as in item 7: the
+  `A + 1` path is rare at this scale; the CI test pins a seed that reaches it).
+
