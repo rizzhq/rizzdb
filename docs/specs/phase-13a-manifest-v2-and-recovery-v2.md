@@ -1,6 +1,6 @@
 # Phase 13a — Manifest v2, components and recovery v2
 
-- **Status:** Approved (2026-11-03, agent judgment; P1 delegated by the user 2026-11-02)
+- **Status:** Implemented (2026-11-03; approved 2026-11-03, agent judgment; P1 delegated by the user 2026-11-02)
 - **Plan section:** [P1 plan](../p1-plan.md), Phase 13 (first half; the LSM row store is
   [Phase 13b](phase-13b-lsm-row-store.md)); P1 exit criteria 1 and 8 (crash loop and no
   regression with the reference authority), groundwork for 2 and 6
@@ -925,7 +925,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer
 | 4 | Recovery v2 driver: `plan` (both formats, `newer_manifest_exists`, `newer_files`, system load, upgrade synthesis), segment-iterator replay with history and meta checks, `ReplayTarget`, `InvalidRecordPolicy` and `Truncation`, `finish` (side file, newest-first quarantine, fresh segment, orphan cleanup), commit-context `validate`; `DurableState` as `ReplayTarget`; `MirroredDurable` ported; test-only format 1 manifest writer and `FixtureBuilder` (`recovery.rs`, `wal.rs` iterator, `lib.rs`, `testing.rs`) | Exit criteria 4, 5 at log level; `nexdb-log` tests pass | 3 | Reviewed | b277c8e, ded1783 |
 | 5a | Engine checkpoint v2 (`nexdb-txn`): trait durability methods (`component`, `begin_checkpoint`, `write_checkpoint`, `installed`), `Applied`/`Prev` from `Txn::prepare` (`WriteOp` gains `prev_len`), dirty tracking with `needs_write`, checkpoint-run and manifest mutexes, carry-forward (`written_at`), incremental catalog history, lock-rank debug assertion, derived entries; reference and columnar authorities write full-state files | Exit criterion 2; work-bound test | 4 | Reviewed | 3efa725, e5b86f4 |
 | 5b | Engine recovery v2: authority `open` from components (streamed load), `ReplayTarget` over authorities (validation reads at `ts − 1`, `create_table`, apply with `prev`s), `end_replay`, re-persist, `finish`; `restore`/`finish_recovery`/`Opened::state` removed; `DurableConfig::invalid_record` surfaced | Exit criteria 3, 4, 5, 6 | 5a | Reviewed | 26b248d, dc76939 |
-| 6 | Crash and upgrade campaign: recovery matrix on `FixtureBuilder` fixtures, checkpoint crash-at-every-op with second-recovery directory check and torn-newer case, stop-before crash test, P0 fixture upgrade tests, content-equality checks in the crash loop and interleaving tests (replacing byte equality), crash loop 20/20, process-kill 20/20, correctness run | Exit criteria 3, 5, 6, 7, 10 | 5b | Pending | |
+| 6 | Crash and upgrade campaign: recovery matrix on `FixtureBuilder` fixtures, checkpoint crash-at-every-op with second-recovery directory check and torn-newer case, stop-before crash test, P0 fixture upgrade tests, content-equality checks in the crash loop and interleaving tests (replacing byte equality), crash loop 20/20, process-kill 20/20, correctness run | Exit criteria 3, 5, 6, 7, 10 | 5b | Implemented | e5cf868, 75c2fd4 |
 
 **Parallelism.** Items 1–4 are sequential in `nexdb-log` but touch different files after item 1
 (2: `history.rs`, `components.rs`; 3: `checkpoint.rs`; 4: `recovery.rs`, `wal.rs`), so 2 and the
@@ -1194,6 +1194,68 @@ Clarifications made during implementation (added by implementation commits).
    `CatalogHistory::from_meta` is no longer used by the engine (only the format 1 upgrade in
    `plan`), so open cannot fail after recovery changed the directory (5a review, finding 4).
 
+**Item 6** (decided by agent judgment (delegated 2026-11-02)):
+
+1. **Where the campaign lives.** The log-level matrix, stop-before, lease and upgrade crash tests
+   of item 4 (`nexdb-log/tests/recovery_v2.rs`) and the checkpointer crash tests of item 3 were
+   already complete; item 6 extends the **engine-level** tests (`nexdb-txn/tests/recovery_v2.rs`,
+   `checkpoint.rs`, `carry_forward.rs`) and the bench crash loop rather than duplicating them.
+2. **"Second recovery" means the next recovery that writes a manifest** (item 4, note 8): a
+   recovery that writes none deletes nothing. Every engine crash-at-every-operation test
+   therefore commits one row after the crashed recovery and reopens; that recovery must
+   re-persist, keep no orphan, leave exactly the referenced files, the manifest, the fresh
+   segment (and listed-only `lost-*` files), and its components must decode to the engine's
+   state. The idempotence check (a second plain reopen writes nothing) stays before it.
+3. **Torn-newer case** is detected per crash point of the checkpoint/WAL interleaving (a
+   `MANIFEST-*` numbered above the one `newest_valid_manifest` chooses); the test asserts that
+   such points occur (8 of 278, all with kept orphans), that the first recovery deletes nothing
+   and keeps the newer manifest, and that the next one deletes every kept orphan.
+4. **Lease extension at runtime** is reached without 1 024 allocations: a reopen that replays
+   nothing writes no manifest, so its checkpointer's first id is the chosen `next_file_id` and
+   the first checkpoint extends the lease (test `a_lease_extending_checkpoint_crashed_at_every_operation`).
+5. **Crash-loop harness fix** (75c2fd4): `checkpoint_holds` read the live `SimVfs`, whose halt
+   budget its own reads used up when the halt fell inside the checkpoint's cleanup (errors
+   ignored, so the checkpoint succeeded); `crash --iterations 20` failed at seeds 5, 6 and 10
+   with "checkpoint differs" (`manifest_state`: halted). It now reads `vfs.crash(0)`, the
+   durable state the manifest and its files must be in. Not an engine defect. The CI crash
+   loop's seed moved from 1 to 6 (seed 1 lost the `A + 1` path).
+6. The crash loop also checks every re-persisting recovery like a checkpoint (content equality
+   and durability of the manifest and its files; `CrashStats::repersists`).
+
+## Results (item 6; exit criteria)
+
+Commands and logs on `main`; harness HEADs as stated (`git rev-parse HEAD` recorded in each log).
+
+| Run | HEAD | Result |
+| --- | --- | --- |
+| Crash loop `nexdb-experiment crash --iterations 20 --seed S`, `release-checked`, 20 000 rows, projection and index checked after every recovery, content equality after every checkpoint and re-persist | c534025 | **20/20 for each of seeds 1–10** (200 recoveries): 191 at the last acknowledged commit, 9 including the in-flight one; 7 991–10 593 commits, 11–31 checkpoints and 700–2 008 interleaved commits per seed; every recovery re-persisted (`repersists` 20). About 3 s per run |
+| Process-kill `process_kill_keeps_acknowledged_commits` (20 `SIGKILL`s on `StdVfs`, projection and index checked) | c534025 | **20/20**, debug and `--release`, default seed and `NEXDB_SEED` 1, 2, 3; 1.6–1.9 s per run |
+| Correctness `nexdb-experiment correctness --rows 1000000 --seconds 600 --commit-rate 2000`, `release-checked`, shadow validator | e5cf868 (later commits change recovery and test harnesses only; this run never reopens) | 1 165 892 commits, 5 200 292 rows written, 19 checkpoints, 31 conflicts; shadow oracle 19 861 observations, **0 divergences**, exit 0; 0 `fetch_fallbacks`; forced column executions 8 050 answered, 0 refused; index 5 947 answered, 65 refused during the 9 requested rebuilds (as Phase 11). RSS 2 253 MiB (63 s) → 2 859 MiB (544 s), max 3 093 MiB: the Phase 11 trend, unchanged |
+| Full suite and DoD (`cargo nextest run --workspace` and the rest of the definition of done) | c534025 | 553 tests pass (76–103 s; the slower run shared the machine with the correctness run) |
+
+Crash-point coverage of the engine-level campaign (debug, single run):
+
+| Test | Crash points | Time |
+| --- | --- | --- |
+| `engine_recovery_crash_at_every_operation` (all 8 matrix cases, then the manifest-writing recovery and directory check) | 668 | 2.7 s |
+| `crash_at_every_operation_of_a_checkpoint_wal_interleaving` (3 tables of which 1 idle, a projection, an index, `work_batch` 2, 256-byte segments, a commit and a GC before every chunk read and file operation) | 278 (8 with a newer manifest) | 2.1 s |
+| `stop_before_crash_at_every_operation_through_the_engine` (2 crash seeds each; `Fail`: 195 `WalCorrupted`, 25 opened truncated) | 110 × 2 | 1.3 s |
+| `upgrade_crash_at_every_operation_through_the_engine` (both P0 shapes; format 1 or 2 checked at every point) | every operation of both upgrades | 0.8 s |
+| `a_lease_extending_checkpoint_crashed_at_every_operation` | 25 | 0.1 s |
+| `a_failed_sync_during_recovery_leaves_a_reopenable_directory` (5b review) | every `sync_dir` of a recovery + a manifest sync | < 0.1 s |
+
+Exit criteria: 1 — codec proptests and decode-rule tests (item 1); 2 — `carry_forward.rs`
+(item 5a); 3 — the log- and engine-level matrices with crashes at every operation; 4 —
+`row_level_violations_fail_naming_the_mutation`, `engine_replay_validates_against_the_authorities`,
+the commit-context tests; 5 — the stop-before tests at both levels (crash at every operation,
+both policies, side-file reporting, distinct names); 6 — `a_p0_database_is_upgraded`,
+`p0_databases_upgrade_through_the_engine` (representations rebuilt) and the upgrade crash tests;
+7 — the exact-directory checks after every crash point above, the torn-newer case, the lease
+tests (items 3, 4 and this item); 8 — the retention unit test (item 3); 9 — the 100 000-row
+`max_buffered` test (item 2); 10 — the runs in the table above, every existing test passing.
+The hand check "content equality fails with the checkpoint pin dropped" was done in item 4
+(note 10).
+
 ## Review log
 
 | Item | Source | Finding (file:line) | Resolution |
@@ -1243,4 +1305,19 @@ Clarifications made during implementation (added by implementation commits).
 
 ## Retro
 
-Filled in at phase close.
+- **Run the crash loop over several seeds at phase close, not only the CI seed.** The
+  crash-loop harness bug (item 6, note 5) was invisible at seed 1 and failed 3 of 10 seeds:
+  test checks that read a live `SimVfs` after an operation "succeeded" spend its halt budget.
+  Checks of durable state should read a crash view.
+- **Compare structure, not only contents, in recovery equivalence tests.** Every recovery test
+  compared row contents, so the 5b review's finding (replay kept every superseded version until
+  the first GC) went unnoticed; version counts and live/retained bytes against a
+  checkpoint-then-reopen now catch it.
+- **The `FixtureBuilder` (review 13a-9) paid for itself**: extending the matrix to every case
+  under crashes, adding the insert-only `StopBefore` case and the lease fixture took minutes.
+- **Spec wording for multi-step recovery checks should name the trigger**: "a second recovery
+  leaves exactly…" needed implementation notes (item 4 note 8, item 6 note 2) to say "the next
+  recovery that writes a manifest". Future specs: state such conditions in the test plan row.
+- **Reviewing item N while item N+1 is implemented worked** with fixes folded in as a separate
+  commit; it requires the implementer to keep the reviewer's commit separate and re-run the
+  full DoD, which cost one extra DoD cycle.

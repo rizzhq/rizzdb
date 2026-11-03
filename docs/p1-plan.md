@@ -127,6 +127,8 @@ first depends on, and closes with a retro. Sizes are rough, for ordering only.
   2026-11-03. **Narrowing of exit criterion 2 for Phase 13** (13b review finding 15): the 4×
   memory run covers the LSM authority's data without projections or indexes, which stay in
   memory until Phase 14; Phase 14 repeats the run with one projection and one index.
+- 13a implemented 2026-11-03 (crash loop 20/20 over 10 seeds, process-kill 20/20, 10-minute
+  correctness run 0 divergences; results in its spec). 13b's engine items may start.
 
 ### Phase 14 — persisted representations
 
