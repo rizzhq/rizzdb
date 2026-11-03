@@ -1070,6 +1070,17 @@ impl FullStateTarget {
     /// `CheckpointCorrupted` naming the file and the check; `Unsupported` for an LSM entry
     /// (13b); I/O errors.
     pub fn open(plan: &mut RecoveryPlan, vfs: &dyn Vfs) -> Result<Self> {
+        Self::open_with(plan, vfs, false)
+    }
+
+    /// [`FullStateTarget::open`]; with `skip_lsm` an LSM entry's table is loaded without rows
+    /// (its catalog entry and counters only) instead of failing (test support: the caller
+    /// reads the LSM runs itself, `nexdb_txn::testing`).
+    pub(crate) fn open_with(
+        plan: &mut RecoveryPlan,
+        vfs: &dyn Vfs,
+        skip_lsm: bool,
+    ) -> Result<Self> {
         let replay_from = plan
             .manifest
             .tables
@@ -1104,6 +1115,7 @@ impl FullStateTarget {
                         }
                     }
                 }
+                TableComponent::Lsm(_) if skip_lsm => {}
                 TableComponent::Lsm(_) => {
                     return Err(Error::Unsupported {
                         message: format!("table {t}: an LSM component (Phase 13b)"),

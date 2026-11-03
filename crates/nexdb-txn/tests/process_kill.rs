@@ -27,11 +27,12 @@ use nexdb_core::{
 };
 use nexdb_log::{DurableConfig, StdVfs};
 use nexdb_model::seed;
-use nexdb_txn::{Engine, EngineConfig};
+use nexdb_txn::{Engine, EngineConfig, LsmConfig, RowStorage, ThreadExecutor};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
 const TEST_NAME: &str = "process_kill_keeps_acknowledged_commits";
+const TEST_NAME_LSM: &str = "process_kill_keeps_acknowledged_commits_with_lsm";
 const ROLE_VAR: &str = "NEXDB_PROCESS_KILL_CHILD";
 const ITERATIONS: usize = 20;
 /// A normal run takes about 2 s; reaching the cap fails the test.
@@ -40,13 +41,27 @@ const KEYS: u64 = 64;
 /// The child checkpoints after every this many commits.
 const CHECKPOINT_EVERY: u64 = 7;
 
-fn config() -> EngineConfig {
+/// The engine of the child and of the parent's reopen. With `lsm` (Phase 13b exit criterion
+/// 3): an LSM table with tiny settings and a thread executor, so flushes, compactions and
+/// checkpoints of the storage tasks run constantly beside the commits and kills land in them.
+fn config(lsm: bool) -> EngineConfig {
     EngineConfig {
         durable: DurableConfig {
             // Small segments, so kills also land in rollovers.
             segment_size: 1024,
             phase_probe: None,
             ..DurableConfig::default()
+        },
+        row_storage: if lsm {
+            RowStorage::Lsm
+        } else {
+            RowStorage::Reference
+        },
+        lsm: LsmConfig {
+            memtable_bytes: Some(4 << 10),
+            run_target_bytes: 16 << 10,
+            l0_trigger: 2,
+            ..LsmConfig::default()
         },
         ..EngineConfig::default()
     }
@@ -149,11 +164,15 @@ fn append_ts(file: &mut File, ts: u64) {
 /// The child: opens (or creates) the database and commits until it is killed. Before each
 /// commit it records the timestamp in `started`; after `commit()` returns it records it in
 /// `acked`. No sync is needed: `SIGKILL` keeps the page cache.
-fn child(root: &Path, seed: u64) -> ! {
+fn child(root: &Path, seed: u64, lsm: bool) -> ! {
     let vfs = Arc::new(StdVfs::new(root.join("db")).unwrap());
-    let engine = match Engine::open(vfs.clone(), config()) {
+    let mut cfg = config(lsm);
+    if lsm {
+        cfg.executor = Some(ThreadExecutor::new());
+    }
+    let engine = match Engine::open(vfs.clone(), cfg.clone()) {
         Ok(engine) => engine,
-        Err(Error::NotADatabase) => Engine::create(vfs, config()).unwrap(),
+        Err(Error::NotADatabase) => Engine::create(vfs, cfg).unwrap(),
         Err(e) => panic!("open: {e:?}"),
     };
     // The shadow validator checks every committed record (Phase 10 spec, review finding 1).
@@ -224,20 +243,35 @@ impl Drop for TempDir {
 
 #[test]
 fn process_kill_keeps_acknowledged_commits() {
+    process_kill(TEST_NAME, false);
+}
+
+/// Phase 13b exit criterion 3: the same with an LSM table (tiny settings, storage tasks on a
+/// thread executor), so kills land in flushes, compactions, run-merge installs and
+/// checkpoints on a real directory.
+#[test]
+fn process_kill_keeps_acknowledged_commits_with_lsm() {
+    process_kill(TEST_NAME_LSM, true);
+}
+
+fn process_kill(test_name: &str, lsm: bool) {
     if let Ok(raw) = std::env::var(ROLE_VAR) {
         let (seed, root) = raw.split_once(':').unwrap();
-        child(Path::new(root), seed.parse().unwrap());
+        child(Path::new(root), seed.parse().unwrap(), lsm);
     }
     let seed = seed::history_seeds(1)[0];
-    eprintln!("seed={seed} reproduce: NEXDB_SEED={seed} cargo nextest run {TEST_NAME}");
+    eprintln!("seed={seed} reproduce: NEXDB_SEED={seed} cargo nextest run {test_name}");
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
-    let root = TempDir(
-        std::env::temp_dir().join(format!("nexdb-process-kill-{}-{seed}", std::process::id())),
-    );
+    let root = TempDir(std::env::temp_dir().join(format!(
+        "nexdb-process-kill-{}-{seed}-{}",
+        std::process::id(),
+        if lsm { "lsm" } else { "ref" }
+    )));
     let _ = fs::remove_dir_all(&root.0);
     fs::create_dir_all(&root.0).unwrap();
     let start = Instant::now();
     let mut visible = 0;
+    let mut runs_seen = 0;
     for iteration in 0..ITERATIONS {
         assert!(
             start.elapsed() <= TIME_CAP,
@@ -249,7 +283,7 @@ fn process_kill_keeps_acknowledged_commits() {
         let stderr = File::create(root.0.join("child.stderr")).unwrap();
         let mut proc = ChildGuard(
             Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", TEST_NAME, "--nocapture"])
+                .args(["--exact", test_name, "--nocapture"])
                 .env(ROLE_VAR, format!("{seed}:{}", root.0.display()))
                 .stdout(Stdio::null())
                 .stderr(stderr)
@@ -281,7 +315,7 @@ fn process_kill_keeps_acknowledged_commits() {
         let acked = timestamps(&root.0.join("acked"));
         let started = timestamps(&root.0.join("started"));
         let vfs = Arc::new(StdVfs::new(root.0.join("db")).unwrap());
-        let engine = Engine::open(vfs, config()).unwrap();
+        let engine = Engine::open(vfs, config(lsm)).unwrap();
         let recovered = engine.visible_ts().get();
         eprintln!(
             "iteration {iteration}: delay {delay:?}, acknowledged up to {:?}, visible_ts {recovered}",
@@ -313,10 +347,15 @@ fn process_kill_keeps_acknowledged_commits() {
             "state at {recovered}"
         );
         check_representations(&engine, t);
+        if lsm {
+            let status = engine.lsm_status(t).expect("an LSM table");
+            runs_seen = runs_seen.max(status.row_runs.iter().sum::<usize>());
+        }
         visible = recovered;
     }
     let elapsed = start.elapsed();
-    eprintln!("{ITERATIONS} iterations in {elapsed:?}");
+    eprintln!("{ITERATIONS} iterations in {elapsed:?}, at most {runs_seen} row runs");
+    assert!(!lsm || runs_seen > 0, "the child flushed runs");
     assert!(
         elapsed <= TIME_CAP,
         "time cap {TIME_CAP:?} exceeded: {elapsed:?}"

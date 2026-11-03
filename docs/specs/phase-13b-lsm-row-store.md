@@ -1350,6 +1350,82 @@ Clarifications made during implementation (added by implementation commits).
 10. **Hooks** (doc-hidden): `lsm_freeze`, `lsm_flush`, `lsm_compact` stay; tests drive the
     storage through `maintain()`, `maintain_storage()` and a manual executor.
 
+**Item 7** (decided by agent judgment (delegated 2026-11-02)):
+
+1. **Default switched:** `RowStorage::Lsm` is the default for new tables. `LsmConfig::standard()`
+   holds the spec's defaults, `LsmConfig::tiny()` the tiny settings (memtable 4 KiB, run target
+   16 KiB, L0 trigger 2, plus 1 KiB blocks and a 64 KiB L1 so deeper levels occur), and
+   `LsmConfig::default()` is `tiny()` when `NEXDB_LSM_TINY=1` (read once per process,
+   `nexdb_txn::lsm_tiny`). Tests whose seeds or sizes are tuned to the standard settings use
+   `standard()` explicitly (the crash loop's config, the configuration test).
+2. **Tests pinned to `RowStorage::Reference`** (they assert the reference authority's physical
+   effects or 13a's full-state component, not behavior): `carry_forward.rs` and `checkpoint.rs`
+   (whole files: full-state files, entries, chunked checkpoint reads, `manifest_state`);
+   `engine.rs` `gc_without_pins_keeps_one_version_per_live_row`,
+   `pinned_snapshots_survive_gc_and_later_commits`, `open_transaction_pins_the_horizon`,
+   `gc_steps_respect_work_batch`, `chunked_reads_respect_work_batch` (version counts, GC and
+   chunk holds); `horizons.rs` `gc_excludes_expired_read_write_pins`,
+   `read_only_guarantee_then_revocation_over_budget`, `gc_of_a_hot_row_is_bounded_per_hold`,
+   `long_read_only_snapshot_does_not_hold_the_conflict_table` (versions reclaimed);
+   `maintenance.rs` `each_representation_has_its_own_task`,
+   `reopen_spawns_a_task_per_existing_representation` (task counts: LSM tables add storage and
+   checkpoint tasks); `recovery_v2.rs` `a_lease_extending_checkpoint_crashed_at_every_operation`
+   (manifest counts: an LSM configuration sizes the pre-replay lease for spills) and
+   `replay_leaves_no_superseded_versions`; `read_errors.rs`
+   `a_checkpoint_failing_after_another_tables_file_retires_it` (the attempt's `.tbl` file; an
+   LSM flush output survives a failed checkpoint by design); the `lib.rs` unit tests
+   `open_authority_checks_the_component`, `dirty_tracking_follows_mutations_and_installs`,
+   `the_install_assertion_rejects_entries_without_a_written_file` (full-state entries); and
+   `projection::tests::swaps_install_under_saturation` (commit-mutex saturation: under tiny LSM
+   settings the writers wait in the write stall instead). The model differential suites assert
+   the reference's physical GC effects in separate reference runs
+   (`reference_engine_matches_model_on_2k_histories`, `reference_historical_reads_match_model`).
+   `index_differential.rs` `crashes_around_index_ddl_and_checkpoints` halts in `0..60` operations
+   (was `0..40`): an LSM checkpoint does more operations, so fewer halts landed after it.
+3. **Model differential suites with LSM** (exit criterion 1): `differential.rs` and the query
+   crate's `differential.rs` run on `RowStorage::Lsm` with `LsmConfig::tiny()`; `EngineTarget`
+   runs `maintain_storage()` after a deterministic 10 % of commits. The 10k suites assert that
+   storage work ran (at least one flush per history, a compaction per four). The model's history
+   executor now returns a read's error as the operation's result (`OpResult::Failed`) instead of
+   unwrapping it: after a crash halt an LSM read of a run fails with `Io` (the reference
+   authority read memory), which only crash histories meet.
+4. **Crash loop `--storage lsm`** (`nexdb-experiment crash --storage lsm|reference`, default
+   reference): tiny settings (memtable 4 KiB, run target 16 KiB, L0 trigger 2), `maintain()` and
+   `maintain_storage()` steps between commits (so commits and GC land between flush and
+   compaction steps; the checkpoint hook still commits between a checkpoint's tables), stall
+   timeout 1 s (after a halt every help step fails and is waited out), a halt budget of
+   `20..20 000` operations (LSM commits do about ten times the operations). **Install content
+   check:** after every driver step that installed a manifest (flushes, compactions, lease
+   extensions, checkpoints) and at every re-persist, the newest durable manifest of a crash copy is
+   read with `nexdb_txn::testing::manifest_contents` (full-state files; an LSM entry's runs alone,
+   without memtable or WAL, at its `replay_from`, checking also that no run holds an entry above
+   it and that the key tree maps exactly the visible rows' keys) and each table equals
+   `ShadowValidator::state_at(replay_from)` (the validator keeps per-row version chains from its
+   attach point, `attach_with_history`); checkpoints also compare catalog and counters. Reads that
+   fail with `Io` after the halt end the iteration like a failed commit. CI runs 8 iterations of
+   seed 10 (`crash_loop_recovers_every_time_with_lsm`).
+5. **Process kill with LSM** (`process_kill_keeps_acknowledged_commits_with_lsm`): the child
+   runs tiny LSM settings with a `ThreadExecutor` (storage and checkpoint tasks beside the
+   commits); the parent asserts the reopened table has runs.
+6. **Campaign tests** (`tests/lsm_campaign.rs`): crash at every operation of a merge compaction,
+   a trivial move, a GC rewrite, a checkpoint with two frozen memtables beside a clean table, a
+   compaction whose first output allocation extends the id lease (new doc-hidden hook
+   `EngineInner::use_up_file_id_lease`, `Checkpointer::lease_remaining`), and a checkpoint of a
+   mixed database writing a full-state file and an LSM flush; each recovers the fixture's rows and
+   a second recovery leaves exactly the referenced files. The model differential suite on a mixed
+   database (a reference engine's full-state table, the history's table an LSM table) equals the
+   model and a reference engine on the same base. A run block corrupted on disk fails the reads
+   of its rows with `StorageCorrupted` naming the file (not poisoned), the other table answers,
+   the compaction stops (`corrupt_trees`) and an index build fails (`build_failures`) without
+   attaching. The re-persist gate's crash test is `a_spilling_recovery_crashed_at_every_operation`
+   (item 6, every operation of `Engine::open`) with the storage-step assertion; a P0 database
+   opened with `RowStorage::Lsm` and new LSM tables beside the upgraded ones is
+   `recovery_v2.rs` `p0_database_upgrades_and_mixes_with_new_tables` (its new tables are LSM
+   tables now). The work-bound row is item 6's `lsm_holds_are_bounded` (with and without the
+   block cache).
+7. **CI:** a job `lsm-tiny` runs `cargo nextest run --workspace` with `NEXDB_LSM_TINY=1`, and the
+   definition of done in `AGENTS.md` lists it.
+
 ## Review log
 
 | Item | Source | Finding (file:line) | Resolution |

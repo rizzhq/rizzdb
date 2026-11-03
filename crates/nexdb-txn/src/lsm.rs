@@ -67,11 +67,11 @@ use publish::{Publisher, Sources, Tokened};
 /// Applies to tables created from now on; a table keeps the kind its `CreateTable` record names.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RowStorage {
-    /// New tables are LSM tables (the P1 default from item 7 on).
-    Lsm,
-    /// New tables use the reference authority. Opening a database with LSM tables fails with
-    /// `Unsupported`.
+    /// New tables are LSM tables (the P1 default, Phase 13b item 7).
     #[default]
+    Lsm,
+    /// New tables use the reference authority (the oracle). Opening a database with LSM
+    /// tables fails with `Unsupported`.
     Reference,
 }
 
@@ -112,8 +112,32 @@ pub struct LsmConfig {
     pub block_cache: bool,
 }
 
+/// The environment variable that makes every [`LsmConfig::default`] tiny (Phase 13b, exit
+/// criterion 10: the CI job running the whole workspace with `NEXDB_LSM_TINY=1`).
+pub const LSM_TINY_VAR: &str = "NEXDB_LSM_TINY";
+
+/// Whether [`LSM_TINY_VAR`] is set to `1` (read once per process).
+pub fn lsm_tiny() -> bool {
+    static TINY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *TINY.get_or_init(|| std::env::var(LSM_TINY_VAR).is_ok_and(|v| v == "1"))
+}
+
 impl Default for LsmConfig {
+    /// The defaults of the spec's "Configuration"; with `NEXDB_LSM_TINY=1` the tiny settings
+    /// ([`LsmConfig::tiny`]).
     fn default() -> Self {
+        if lsm_tiny() {
+            Self::tiny()
+        } else {
+            Self::standard()
+        }
+    }
+}
+
+impl LsmConfig {
+    /// The spec's defaults (256 MiB budget, 4 KiB blocks, 8 MiB runs, L1 32 MiB, L0 trigger
+    /// 4, stop 12), whatever `NEXDB_LSM_TINY` says.
+    pub fn standard() -> Self {
         Self {
             memory_budget: 256 << 20,
             block_bytes: nexdb_lsm::run::DEFAULT_BLOCK_BYTES,
@@ -131,9 +155,21 @@ impl Default for LsmConfig {
             block_cache: true,
         }
     }
-}
 
-impl LsmConfig {
+    /// Settings small enough that every history freezes, flushes and compacts (Phase 13b exit
+    /// criteria 1 and 10): memtable 4 KiB, run target 16 KiB, L0 trigger 2, 1 KiB blocks, L1
+    /// 64 KiB; the rest standard.
+    pub fn tiny() -> Self {
+        Self {
+            block_bytes: 1 << 10,
+            run_target_bytes: 16 << 10,
+            level_base_bytes: 64 << 10,
+            l0_trigger: 2,
+            memtable_bytes: Some(4 << 10),
+            ..Self::standard()
+        }
+    }
+
     /// The write buffer: every memtable of every LSM table, active and frozen.
     pub fn write_buffer_bytes(&self) -> u64 {
         self.memory_budget / 4

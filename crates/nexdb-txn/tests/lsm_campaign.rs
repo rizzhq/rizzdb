@@ -1,0 +1,558 @@
+//! Phase 13b item 7, the test campaign: crash at every operation of compactions (merge,
+//! trivial move, GC rewrite), of a checkpoint with frozen memtables beside a clean table, of a
+//! compaction whose output allocation extends the id lease, and of a checkpoint that writes
+//! both component kinds in a mixed database; the model differential suite on a mixed database
+//! (and the reference engine on the same histories); read errors from a run block corrupted
+//! on disk.
+
+#![allow(clippy::unwrap_used)]
+
+mod common;
+
+use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
+
+use nexdb_core::{ColumnDef, ColumnId, DataType, Error, Row, TableDefInput, TableId, Value};
+use nexdb_log::manifest::{LsmEntry, TableComponent};
+use nexdb_log::{DurableConfig, SimVfs, Vfs};
+use nexdb_model::history::{HistoryConfig, execute, generate};
+use nexdb_model::{Model, seed};
+use nexdb_txn::{Engine, EngineConfig, EngineInner, LsmConfig, RowStorage};
+
+fn table(name: &str) -> TableDefInput {
+    TableDefInput {
+        name: name.to_owned(),
+        columns: vec![
+            ColumnDef {
+                name: "k".to_owned(),
+                data_type: DataType::Int64,
+                nullable: false,
+            },
+            ColumnDef {
+                name: "v".to_owned(),
+                data_type: DataType::Text,
+                nullable: true,
+            },
+        ],
+        primary_key: ColumnId::ZERO,
+    }
+}
+
+fn row(k: i64, v: &str) -> Row {
+    Row::new(vec![Value::Int64(k), Value::text(v)])
+}
+
+fn config(storage: RowStorage) -> EngineConfig {
+    EngineConfig {
+        work_batch: 3,
+        row_storage: storage,
+        durable: DurableConfig {
+            segment_size: 1_024,
+            ..DurableConfig::default()
+        },
+        lsm: LsmConfig {
+            memory_budget: 1 << 20,
+            block_bytes: 256,
+            run_target_bytes: 2_048,
+            level_base_bytes: 4_096,
+            l0_trigger: 2,
+            memtable_bytes: Some(1 << 20),
+            ..LsmConfig::default()
+        },
+        ..EngineConfig::default()
+    }
+}
+
+fn shared(vfs: &SimVfs) -> Arc<dyn Vfs> {
+    Arc::new(vfs.clone())
+}
+
+fn insert(e: &EngineInner, t: TableId, keys: impl IntoIterator<Item = i64>, v: &str) {
+    let mut tx = e.begin();
+    for k in keys {
+        tx.insert(t, row(k, v)).unwrap();
+    }
+    tx.commit().unwrap();
+}
+
+/// Updates (`Some`) or deletes (`None`) the rows of `keys`.
+fn change(e: &EngineInner, t: TableId, keys: impl IntoIterator<Item = i64>, v: Option<&str>) {
+    let mut tx = e.begin();
+    for k in keys {
+        let (id, _) = tx.get_by_pk(t, &Value::Int64(k)).unwrap().unwrap();
+        match v {
+            Some(v) => tx.update(t, id, row(k, v)).unwrap(),
+            None => tx.delete(t, id).unwrap(),
+        }
+    }
+    tx.commit().unwrap();
+}
+
+/// Every row of `t` as `(k, v)`.
+fn rows_of(e: &EngineInner, t: TableId) -> Vec<(i64, Value)> {
+    e.begin_read_only()
+        .scan(t)
+        .unwrap()
+        .into_iter()
+        .map(|(_, r)| match r.values() {
+            [Value::Int64(k), v] => (*k, v.clone()),
+            other => panic!("{other:?}"),
+        })
+        .collect()
+}
+
+fn lsm_entry(e: &EngineInner, t: TableId) -> LsmEntry {
+    match &e.current_manifest().tables[&t] {
+        TableComponent::Lsm(entry) => entry.clone(),
+        TableComponent::FullState(_) => panic!("an LSM entry expected"),
+    }
+}
+
+/// Exactly the id-named files the manifest references remain (13a's directory check), and
+/// every table still reads.
+fn assert_exact_directory(vfs: &SimVfs, e: &EngineInner, what: &str) {
+    let referenced: std::collections::BTreeSet<String> = e
+        .current_manifest()
+        .files()
+        .map(|(kind, f)| nexdb_log::files::file_name(f.id, kind))
+        .collect();
+    for name in vfs.list().unwrap() {
+        if nexdb_log::files::parse_file_name(&name).is_some() {
+            assert!(
+                referenced.contains(&name),
+                "{what}: unreferenced file {name}"
+            );
+        }
+    }
+}
+
+type Expected = Vec<(TableId, Vec<(i64, Value)>)>;
+
+/// The second recovery of a crash test: one more commit per table, a reopen, the same rows,
+/// and exactly the referenced files.
+fn settle(vfs: &SimVfs, e: Engine, tables: &[TableId], cfg: &EngineConfig, what: &str) {
+    for t in tables {
+        insert(&e, *t, [1_000_000], "settle");
+    }
+    let expected: Vec<_> = tables.iter().map(|t| rows_of(&e, *t)).collect();
+    drop(e);
+    let e = Engine::open(shared(vfs), cfg.clone()).unwrap();
+    for (t, rows) in tables.iter().zip(&expected) {
+        assert_eq!(&rows_of(&e, *t), rows, "{what}: settled");
+    }
+    e.checkpoint().unwrap();
+    assert_exact_directory(vfs, &e, what);
+}
+
+/// Runs `op` on a fresh `fixture()` with a halt after every operation index (and once
+/// without), crashes, recovers (open config `cfg`), and checks every table's rows (the model
+/// at the recovered state: `op` changes no rows, so it is the fixture's) and the second
+/// recovery. Returns the operation count.
+fn crash_at_every_operation(
+    what: &str,
+    cfg: &EngineConfig,
+    fixture: &dyn Fn() -> (SimVfs, Engine, Expected),
+    op: &dyn Fn(&Engine),
+    check: &dyn Fn(&Engine),
+) -> u64 {
+    let (vfs, e, _) = fixture();
+    let start = vfs.ops();
+    op(&e);
+    let total = vfs.ops() - start;
+    check(&e);
+    drop(e);
+    assert!(total >= 3, "{what}: {total} operations");
+    for k in 0..=total {
+        let (vfs, e, expected) = fixture();
+        vfs.halt_after(k);
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| op(&e)));
+        assert!(r.is_ok(), "{what}: op {k} panicked");
+        drop(e);
+        let crashed = vfs.crash(k);
+        let e = Engine::open(shared(&crashed), cfg.clone()).unwrap();
+        for (t, rows) in &expected {
+            assert_eq!(&rows_of(&e, *t), rows, "{what}: op {k}");
+        }
+        let tables: Vec<TableId> = expected.iter().map(|(t, _)| *t).collect();
+        settle(&crashed, e, &tables, cfg, &format!("{what}: op {k}"));
+    }
+    eprintln!("{what}: {total} crash points");
+    total
+}
+
+/// A table with an entry and two flushed level-0 runs from `first` and `second` (each a
+/// closure run on the engine, then frozen and flushed).
+fn two_runs(
+    seed: u64,
+    first: &dyn Fn(&EngineInner, TableId),
+    second: &dyn Fn(&EngineInner, TableId),
+) -> (SimVfs, Engine, TableId) {
+    let vfs = SimVfs::new(seed);
+    let e = Engine::create(shared(&vfs), config(RowStorage::Lsm)).unwrap();
+    let (t, _) = e.create_table(table("t")).unwrap();
+    e.checkpoint().unwrap();
+    for f in [first, second] {
+        f(&e, t);
+        assert!(e.lsm_freeze(t).unwrap());
+        assert!(e.lsm_flush(t).unwrap());
+    }
+    assert_eq!(e.lsm_status(t).unwrap().row_runs[0], 2);
+    (vfs, e, t)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Compactions crashed at every operation (exit criterion 4)
+// ---------------------------------------------------------------------------------------------
+
+/// A merge compaction of two overlapping level-0 runs (inserts; then updates, deletes and new
+/// keys), with tombstones dropped at the base level.
+#[test]
+fn a_merge_compaction_crashed_at_every_operation() {
+    let cfg = config(RowStorage::Lsm);
+    let fixture = || {
+        let (vfs, e, t) = two_runs(31, &|e, t| insert(e, t, 0..40, "a"), &|e, t| {
+            change(e, t, 0..10, Some("b"));
+            change(e, t, 10..20, None);
+            insert(e, t, 40..45, "c");
+        });
+        let expected = vec![(t, rows_of(&e, t))];
+        (vfs, e, expected)
+    };
+    crash_at_every_operation(
+        "merge compaction",
+        &cfg,
+        &fixture,
+        &|e| {
+            let _ = e.lsm_compact(TableId::ZERO);
+        },
+        &|e| {
+            let s = e.lsm_status(TableId::ZERO).unwrap();
+            assert_eq!(s.row_runs[0], 0, "merged into level 1: {s:?}");
+            assert!(s.row_runs[1] >= 1);
+        },
+    );
+}
+
+/// A trivial move: key-disjoint insert-only level-0 runs move to level 1 by a manifest edit
+/// only (no run is written).
+#[test]
+fn a_trivial_move_crashed_at_every_operation() {
+    let cfg = config(RowStorage::Lsm);
+    let fixture = || {
+        let (vfs, e, t) = two_runs(32, &|e, t| insert(e, t, 0..20, "a"), &|e, t| {
+            insert(e, t, 20..40, "b")
+        });
+        let expected = vec![(t, rows_of(&e, t))];
+        (vfs, e, expected)
+    };
+    let runs = std::cell::RefCell::new(Vec::new());
+    crash_at_every_operation(
+        "trivial move",
+        &cfg,
+        &fixture,
+        &|e| {
+            runs.borrow_mut().clone_from(&e.lsm_run_ids(TableId::ZERO));
+            let _ = e.lsm_compact(TableId::ZERO);
+        },
+        &|e| {
+            let s = e.lsm_status(TableId::ZERO).unwrap();
+            assert_eq!((s.row_runs[0], s.row_runs[1]), (0, 2), "{s:?}");
+            assert!(
+                e.lsm_run_ids(TableId::ZERO)
+                    .iter()
+                    .all(|id| runs.borrow().contains(id)),
+                "moved, not rewritten"
+            );
+        },
+    );
+}
+
+/// A GC rewrite: one level-0 run whose shadowed versions were kept for a pin (the flush's
+/// horizon was below them) and are droppable once the pin is gone and GC raised the horizon.
+#[test]
+fn a_gc_compaction_crashed_at_every_operation() {
+    let cfg = config(RowStorage::Lsm);
+    let fixture = || {
+        let vfs = SimVfs::new(33);
+        let e = Engine::create(shared(&vfs), cfg.clone()).unwrap();
+        let (t, _) = e.create_table(table("t")).unwrap();
+        e.checkpoint().unwrap();
+        insert(&e, t, 0..20, "v0");
+        {
+            let pin = e.begin_read_only();
+            for round in 1..4 {
+                change(&e, t, 0..20, Some(&format!("v{round}")));
+            }
+            assert!(e.lsm_freeze(t).unwrap());
+            assert!(e.lsm_flush(t).unwrap());
+            drop(pin);
+        }
+        e.gc();
+        let s = e.lsm_status(t).unwrap();
+        assert_eq!((s.row_runs[0], s.row_runs[1]), (1, 0), "{s:?}");
+        let expected = vec![(t, rows_of(&e, t))];
+        (vfs, e, expected)
+    };
+    crash_at_every_operation(
+        "GC compaction",
+        &cfg,
+        &fixture,
+        &|e| {
+            let _ = e.lsm_compact(TableId::ZERO);
+        },
+        &|e| {
+            let entry = lsm_entry(e, TableId::ZERO);
+            let run = &entry.rows.levels[0][0];
+            assert_eq!(
+                run.entries, 20,
+                "rewritten in place without the shadowed versions"
+            );
+        },
+    );
+}
+
+/// A checkpoint with frozen memtables (flushed by its `write_checkpoint`, each with its own
+/// install) beside a clean table (carried forward) and an LSM table without changes.
+#[test]
+fn a_checkpoint_with_frozen_memtables_and_a_clean_table_crashed_at_every_operation() {
+    let mut cfg = config(RowStorage::Lsm);
+    cfg.lsm.max_frozen = 10; // no stall help flushes the frozen memtables first
+    let fixture = || {
+        let vfs = SimVfs::new(34);
+        let e = Engine::create(shared(&vfs), cfg.clone()).unwrap();
+        let (t, _) = e.create_table(table("t")).unwrap();
+        let (u, _) = e.create_table(table("u")).unwrap();
+        insert(&e, u, 0..10, "u");
+        e.checkpoint().unwrap();
+        for round in 0..2 {
+            insert(&e, t, round * 10..round * 10 + 10, "t");
+            assert!(e.lsm_freeze(t).unwrap());
+        }
+        insert(&e, t, 20..25, "active");
+        assert_eq!(e.lsm_status(t).unwrap().frozen, 2);
+        let expected = vec![(t, rows_of(&e, t)), (u, rows_of(&e, u))];
+        (vfs, e, expected)
+    };
+    crash_at_every_operation(
+        "checkpoint with frozen memtables",
+        &cfg,
+        &fixture,
+        &|e| {
+            let _ = e.checkpoint();
+        },
+        &|e| {
+            assert_eq!(e.lsm_status(TableId::ZERO).unwrap().frozen, 0);
+            assert_eq!(lsm_entry(e, TableId::ZERO).replay_from, e.visible_ts());
+        },
+    );
+}
+
+/// A compaction whose first output allocation needs a new id lease: the lease extension (a
+/// manifest install) happens inside the compaction, crashed at every operation.
+#[test]
+fn a_lease_extension_under_compaction_crashed_at_every_operation() {
+    let cfg = config(RowStorage::Lsm);
+    let fixture = || {
+        let (vfs, e, t) = two_runs(35, &|e, t| insert(e, t, 0..20, "a"), &|e, t| {
+            change(e, t, 5..15, Some("b"))
+        });
+        assert!(e.use_up_file_id_lease().unwrap() > 0);
+        let expected = vec![(t, rows_of(&e, t))];
+        (vfs, e, expected)
+    };
+    let manifests = std::cell::Cell::new(0);
+    crash_at_every_operation(
+        "lease extension under compaction",
+        &cfg,
+        &fixture,
+        &|e| {
+            let before = e.current_manifest();
+            let _ = e.lsm_compact(TableId::ZERO);
+            let after = e.current_manifest();
+            manifests.set(after.n - before.n);
+            if after.next_file_id > before.next_file_id {
+                manifests.set(manifests.get() + 100);
+            }
+        },
+        &|_| {
+            assert!(
+                manifests.get() >= 102,
+                "the compaction extended the lease and installed: {}",
+                manifests.get()
+            );
+        },
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Mixed databases (exit criterion 10)
+// ---------------------------------------------------------------------------------------------
+
+/// A 13a-style database (a full-state table written by a reference engine), reopened with
+/// `RowStorage::Lsm`, with a new LSM table; a checkpoint that writes both kinds (the full-state
+/// file, the LSM flush and its entry) crashed at every operation.
+#[test]
+fn a_mixed_checkpoint_crashed_at_every_operation() {
+    let cfg = config(RowStorage::Lsm);
+    let fixture = || {
+        let vfs = SimVfs::new(36);
+        let e = Engine::create(shared(&vfs), config(RowStorage::Reference)).unwrap();
+        let (a, _) = e.create_table(table("a")).unwrap();
+        insert(&e, a, 0..20, "old");
+        e.checkpoint().unwrap();
+        drop(e);
+        let e = Engine::open(shared(&vfs), cfg.clone()).unwrap();
+        let (b, _) = e.create_table(table("b")).unwrap();
+        e.checkpoint().unwrap();
+        change(&e, a, 0..5, Some("new"));
+        insert(&e, b, 0..20, "lsm");
+        assert!(e.lsm_freeze(b).unwrap());
+        insert(&e, b, 20..25, "active");
+        assert!(
+            e.lsm_status(a).is_none(),
+            "a stays on the reference authority"
+        );
+        let expected = vec![(a, rows_of(&e, a)), (b, rows_of(&e, b))];
+        (vfs, e, expected)
+    };
+    crash_at_every_operation(
+        "mixed checkpoint",
+        &cfg,
+        &fixture,
+        &|e| {
+            let _ = e.checkpoint();
+        },
+        &|e| {
+            let m = e.current_manifest();
+            assert!(matches!(
+                m.tables[&TableId::ZERO],
+                TableComponent::FullState(_)
+            ));
+            assert!(matches!(m.tables[&TableId::new(1)], TableComponent::Lsm(_)));
+        },
+    );
+}
+
+/// The model differential suite on a mixed database: a reference engine's database (a
+/// full-state table with rows) reopened with tiny LSM settings, where the history's table is
+/// an LSM table; and the same base reopened with `RowStorage::Reference` fed the same history:
+/// both equal the model for every operation, and the full-state table is untouched.
+#[test]
+fn mixed_databases_match_the_model_and_the_reference_engine() {
+    let history = HistoryConfig {
+        gc_ratio: 0.05,
+        range_ratio: 0.3,
+        ..HistoryConfig::default()
+    };
+    let lsm_config = EngineConfig {
+        lsm: LsmConfig::tiny(),
+        ..config(RowStorage::Lsm)
+    };
+    let mut storage_steps = 0;
+    seed::for_each_seed(200, |s| {
+        let base = || {
+            let vfs = SimVfs::new(s);
+            let e = Engine::create(shared(&vfs), config(RowStorage::Reference)).unwrap();
+            let (legacy, _) = e.create_table(table("legacy")).unwrap();
+            insert(&e, legacy, 0..30, "legacy");
+            e.checkpoint().unwrap();
+            drop(e);
+            vfs.crash(s)
+        };
+        let ops = generate(s, &history);
+        // The model with the same prefix: the legacy table and its one commit.
+        let mut model = Model::new();
+        model.create_table(table("legacy")).unwrap();
+        let mut mtx = model.begin();
+        for k in 0..30 {
+            mtx.insert(&mut model, TableId::ZERO, row(k, "legacy"))
+                .unwrap();
+        }
+        model.commit(mtx).unwrap();
+        let expected = execute(&mut model, &ops);
+        let mut results = Vec::new();
+        for cfg in [lsm_config.clone(), config(RowStorage::Reference)] {
+            let e = Engine::open(Arc::new(base()), cfg.clone()).unwrap();
+            let legacy = rows_of(&e, TableId::ZERO);
+            let mut target = common::EngineTarget::new(&e);
+            let actual = execute(&mut target, &ops);
+            storage_steps += target.storage_steps;
+            drop(target);
+            for (i, (a, b)) in actual.iter().zip(&expected).enumerate() {
+                assert_eq!(a, b, "{:?} op {i}: {:?}", cfg.row_storage, ops[i]);
+            }
+            assert_eq!(rows_of(&e, TableId::ZERO), legacy);
+            let items = TableId::new(1);
+            assert_eq!(
+                e.lsm_status(items).is_some(),
+                cfg.row_storage == RowStorage::Lsm
+            );
+            results.push(actual);
+        }
+        assert_eq!(results[0], results[1]);
+    });
+    if seed::env_seed().is_none() {
+        assert!(storage_steps > 100, "storage work ran: {storage_steps}");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Read errors (exit criterion 4)
+// ---------------------------------------------------------------------------------------------
+
+/// A run block corrupted on disk: reads of its rows return `StorageCorrupted` (not poisoned,
+/// nothing else fails), another table answers, the tree's compaction stops (`corrupt_trees`),
+/// and an index build reading it fails and backs off; a key whose newest version is in another
+/// run still reads.
+#[test]
+fn a_corrupt_run_block_fails_reads_compactions_and_builds() {
+    let mut cfg = config(RowStorage::Lsm);
+    cfg.lsm.l0_trigger = 100;
+    let vfs = SimVfs::new(37);
+    let e = Engine::create(shared(&vfs), cfg.clone()).unwrap();
+    let (t, _) = e.create_table(table("t")).unwrap();
+    let (u, _) = e.create_table(table("u")).unwrap();
+    e.checkpoint().unwrap();
+    insert(&e, t, 0..20, "a");
+    insert(&e, u, 0..5, "u");
+    assert!(e.lsm_freeze(t).unwrap());
+    assert!(e.lsm_flush(t).unwrap());
+    change(&e, t, 0..20, Some("b"));
+    assert!(e.lsm_freeze(t).unwrap());
+    assert!(e.lsm_flush(t).unwrap());
+    let newest = lsm_entry(&e, t).rows.levels[0][0].clone();
+    drop(e);
+    let name = nexdb_log::files::file_name(newest.file.id, nexdb_log::files::FileKind::Run);
+    let mut bytes = vfs.open(&name).unwrap().read_all().unwrap();
+    bytes[40] ^= 0xff; // inside the first data block
+    vfs.remove(&name).unwrap();
+    let mut f = vfs.create(&name).unwrap();
+    f.append(&bytes).unwrap();
+    f.sync().unwrap();
+    vfs.sync_dir().unwrap();
+    cfg.lsm.l0_trigger = 2;
+    let e = Engine::open(shared(&vfs), cfg).unwrap();
+    let read = e.begin_read_only().get_by_pk(t, &Value::Int64(0));
+    assert!(
+        matches!(read, Err(Error::StorageCorrupted { ref file, .. }) if file.contains(&name)),
+        "{read:?}"
+    );
+    assert!(!e.poisoned());
+    assert!(matches!(
+        e.begin_read_only().scan(t),
+        Err(Error::StorageCorrupted { .. })
+    ));
+    assert_eq!(rows_of(&e, u).len(), 5, "the other table answers");
+    insert(&e, u, 5..6, "u");
+    e.maintain_storage();
+    assert_eq!(e.lsm_stats().corrupt_trees, 1, "the compaction stopped");
+    assert!(e.lsm_status(t).unwrap().corrupt[0]);
+    // An index build scans the table: it fails and backs off (no attach, counted).
+    let (i, _) = e.create_index("t_k", t, ColumnId::ZERO).unwrap();
+    for _ in 0..20 {
+        e.maintain();
+    }
+    assert_ne!(e.index_lifecycle(i), Some(nexdb_txn::Lifecycle::Attached));
+    assert!(e.sync_stats().build_failures.load(Relaxed) >= 1);
+    assert!(!e.poisoned());
+}

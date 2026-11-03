@@ -179,6 +179,22 @@ fn open(vfs: &SimVfs) -> Result<Engine, Error> {
     Engine::open(shared(vfs), config(InvalidRecordPolicy::Fail, &[]))
 }
 
+/// [`open`] with `RowStorage::Reference` (tests counting manifests and versions of the
+/// reference authority; Phase 13b item 7).
+fn open_reference(vfs: &SimVfs) -> Result<Engine, Error> {
+    Engine::open(
+        shared(vfs),
+        reference(config(InvalidRecordPolicy::Fail, &[])),
+    )
+}
+
+fn reference(config: EngineConfig) -> EngineConfig {
+    EngineConfig {
+        row_storage: nexdb_txn::RowStorage::Reference,
+        ..config
+    }
+}
+
 fn open_stop(vfs: &SimVfs) -> Result<Engine, Error> {
     Engine::open(shared(vfs), config(InvalidRecordPolicy::StopBefore, &[]))
 }
@@ -453,7 +469,11 @@ fn engine_recovery_crash_at_every_operation() {
 /// checkpoint after it extends the lease (one manifest) before writing any file.
 fn lease_fixture() -> SimVfs {
     let vfs = SimVfs::new(11);
-    let e = Engine::create(shared(&vfs), config(InvalidRecordPolicy::Fail, &[])).unwrap();
+    let e = Engine::create(
+        shared(&vfs),
+        reference(config(InvalidRecordPolicy::Fail, &[])),
+    )
+    .unwrap();
     let input = |name: &str| TableDefInput {
         name: name.to_owned(),
         columns: def(0).columns,
@@ -482,7 +502,7 @@ fn lease_fixture() -> SimVfs {
 #[test]
 fn a_lease_extending_checkpoint_crashed_at_every_operation() {
     let reopen = |vfs: &SimVfs| {
-        let e = open(vfs).unwrap();
+        let e = open_reference(vfs).unwrap();
         assert!(
             !e.recovery_report().checkpointed,
             "a clean reopen writes nothing"
@@ -526,7 +546,7 @@ fn a_lease_extending_checkpoint_crashed_at_every_operation() {
                 "op {k}: {id:?} beyond the durable lease"
             );
         }
-        let e = open(&crashed).unwrap();
+        let e = open_reference(&crashed).unwrap();
         assert_eq!(state(&e), expected, "op {k}");
         settle(&crashed, e, &open, &format!("op {k}"));
     }
@@ -697,7 +717,7 @@ fn stop_before_at_an_insert_only_violation() {
 /// same state (whose authorities were loaded from files).
 #[test]
 fn replay_leaves_no_superseded_versions() {
-    let cfg = || config(InvalidRecordPolicy::Fail, &[]);
+    let cfg = || reference(config(InvalidRecordPolicy::Fail, &[]));
     let vfs = SimVfs::new(21);
     let e = Engine::create(shared(&vfs), cfg()).unwrap();
     let input = TableDefInput {

@@ -23,7 +23,17 @@ use nexdb_log::wal::segment_name;
 use nexdb_log::{DurableConfig, DurableState, SimVfs, Vfs, VfsFile};
 use nexdb_model::seed::for_each_seed;
 use nexdb_txn::testing::ShadowValidator;
-use nexdb_txn::{Engine, EngineConfig, EngineInner, LockClass};
+use nexdb_txn::{Engine, EngineConfig, EngineInner, LockClass, RowStorage};
+
+/// The full-state checkpoint's tests (13a: table files, chunked reads, content equality)
+/// pin the reference authority (Phase 13b item 7); the LSM checkpoint is tested in
+/// `lsm.rs`, `lsm_storage.rs` and the crash loop.
+fn reference() -> EngineConfig {
+    EngineConfig {
+        row_storage: RowStorage::Reference,
+        ..Default::default()
+    }
+}
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
@@ -115,7 +125,7 @@ fn checkpoint_files_equal_the_validated_state() {
                 phase_probe: None,
                 ..DurableConfig::default()
             },
-            ..EngineConfig::default()
+            ..reference()
         };
         let mut vfs = SimVfs::new(seed);
         let mut engine = Engine::create(Arc::new(vfs.clone()), config.clone()).unwrap();
@@ -197,7 +207,7 @@ fn commits_between_checkpoint_chunks() {
     let vfs = SimVfs::new(3);
     let config = EngineConfig {
         work_batch: 3,
-        ..EngineConfig::default()
+        ..reference()
     };
     let engine = Engine::create(Arc::new(vfs.clone()), config.clone()).unwrap();
     let mut validator = ShadowValidator::attach(&engine).unwrap();
@@ -257,7 +267,7 @@ fn checkpoint_rows_are_read_outside_the_commit_section() {
         EngineConfig {
             lock_stats: true,
             work_batch: 7,
-            ..EngineConfig::default()
+            ..reference()
         },
     )
     .unwrap();
@@ -290,7 +300,7 @@ fn shadow_validator_and_recovery_name_a_broken_commit() {
     let vfs = SimVfs::new(1);
     let config = EngineConfig {
         break_uniqueness: true,
-        ..EngineConfig::default()
+        ..reference()
     };
     let engine = Engine::create(Arc::new(vfs.clone()), config).unwrap();
     let mut validator = ShadowValidator::attach(&engine).unwrap();
@@ -310,7 +320,7 @@ fn shadow_validator_and_recovery_name_a_broken_commit() {
     assert!(message.contains("duplicate"), "{message}");
     drop(validator);
     drop(engine);
-    match Engine::open(Arc::new(vfs.crash(1)), EngineConfig::default()) {
+    match Engine::open(Arc::new(vfs.crash(1)), reference()) {
         Err(Error::WalCorrupted { reason, .. }) => {
             eprintln!("{reason}");
             for part in [
@@ -490,7 +500,7 @@ fn interleaving(halt: Option<u64>) -> (SimVfs, BTreeMap<i64, i64>, Timestamp, Lo
             phase_probe: None,
             ..DurableConfig::default()
         },
-        ..EngineConfig::default()
+        ..reference()
     };
     let engine = Arc::new(Engine::create(vfs, config).unwrap());
     let (t, _) = engine.create_table(table("kv")).unwrap();
@@ -616,7 +626,7 @@ fn crash_at_every_operation_of_a_checkpoint_wal_interleaving() {
             .filter(|n| parse_manifest_name(n).is_some_and(|x| x > chosen))
             .cloned()
             .collect();
-        let engine = Engine::open(Arc::new(crashed.clone()), EngineConfig::default())
+        let engine = Engine::open(Arc::new(crashed.clone()), reference())
             .unwrap_or_else(|e| panic!("halt {halt}: recovery failed: {e:?}"));
         let report = engine.recovery_report().clone();
         if !newer.is_empty() {
@@ -693,7 +703,7 @@ fn crash_at_every_operation_of_a_checkpoint_wal_interleaving() {
         tx.insert(TableId::new(2), row(1_000, 0)).unwrap();
         tx.commit().unwrap();
         drop(engine);
-        let engine = Engine::open(Arc::new(crashed.clone()), EngineConfig::default()).unwrap();
+        let engine = Engine::open(Arc::new(crashed.clone()), reference()).unwrap();
         let r = engine.recovery_report();
         assert!(
             r.checkpointed && r.orphans_kept.is_empty(),

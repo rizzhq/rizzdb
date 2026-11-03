@@ -1,8 +1,11 @@
 //! Test and bench support (Phase 10 spec, "Checkpoints from a pinned snapshot", review
 //! finding 1). Not used by the engine itself.
 
-use nexdb_core::Result;
-use nexdb_log::DurableState;
+use std::collections::BTreeMap;
+
+use nexdb_core::{Error, Result, Row, RowId, TableId, Timestamp};
+use nexdb_log::manifest::{LsmEntry, ManifestV2, TableComponent};
+use nexdb_log::{DurableState, MutationOp, Record, Vfs};
 
 use crate::registry::MaintenancePurpose;
 use crate::stream::Subscription;
@@ -21,7 +24,32 @@ pub struct ShadowValidator {
     state: DurableState,
     subscription: std::sync::Arc<Subscription>,
     records: u64,
+    history: Option<History>,
 }
+
+/// Per-row version chains kept by a validator (Phase 13b, the crash loop's install content
+/// check: [`ShadowValidator::state_at`]).
+#[derive(Debug)]
+struct History {
+    /// The state's `visible_ts` at attach: `state_at` answers at or above it.
+    since: Timestamp,
+    /// `(table, row) → [(commit_ts, image or delete)]`, ascending.
+    chains: BTreeMap<(TableId, RowId), Chain>,
+}
+
+/// One row's versions: `(commit_ts, image or delete)`, ascending.
+type Chain = Vec<(Timestamp, Option<Row>)>;
+
+/// What a manifest holds ([`manifest_contents`]): the manifest, its catalog and counters, and
+/// every table's replay point with its rows there.
+pub type ManifestContents = (
+    ManifestV2,
+    DurableState,
+    BTreeMap<TableId, (Timestamp, TableRows)>,
+);
+
+/// Rows of one table: `RowId → (commit_ts, row)` (as in `TableState::rows`).
+pub type TableRows = BTreeMap<RowId, (Timestamp, Row)>;
 
 impl ShadowValidator {
     /// Attaches to `engine` at its current state (after `create`, or after recovery: the
@@ -45,7 +73,85 @@ impl ShadowValidator {
             state,
             subscription,
             records: 0,
+            history: None,
         })
+    }
+
+    /// [`ShadowValidator::attach`], keeping every row's version chain from the attach point on
+    /// (for [`ShadowValidator::state_at`]).
+    ///
+    /// # Errors
+    ///
+    /// `Poisoned` if the engine is poisoned.
+    pub fn attach_with_history(engine: &EngineInner) -> Result<Self> {
+        let mut v = Self::attach(engine)?;
+        let mut chains = BTreeMap::new();
+        for (t, table) in &v.state.tables {
+            for (id, (ts, row)) in &table.rows {
+                chains.insert((*t, *id), vec![(*ts, Some(row.clone()))]);
+            }
+        }
+        v.history = Some(History {
+            since: v.state.visible_ts,
+            chains,
+        });
+        Ok(v)
+    }
+
+    /// Every table's rows at `ts` (`visible_ts` of the attach ≤ `ts` ≤ the last drained
+    /// record); `None` if the validator keeps no history or `ts` is below its start.
+    pub fn state_at(&self, ts: Timestamp) -> Option<BTreeMap<TableId, TableRows>> {
+        let h = self.history.as_ref()?;
+        if ts < h.since || ts > self.state.visible_ts {
+            return None;
+        }
+        let mut out: BTreeMap<TableId, TableRows> = self
+            .state
+            .tables
+            .keys()
+            .map(|t| (*t, TableRows::new()))
+            .collect();
+        for ((t, id), chain) in &h.chains {
+            let n = chain.partition_point(|(v, _)| *v <= ts);
+            if let Some((v, Some(row))) = n.checked_sub(1).map(|i| &chain[i]) {
+                out.entry(*t).or_default().insert(*id, (*v, row.clone()));
+            }
+        }
+        Some(out)
+    }
+
+    /// Forgets versions no `state_at(≥ ts)` needs (memory of long runs).
+    pub fn prune_history(&mut self, ts: Timestamp) {
+        let Some(h) = self.history.as_mut() else {
+            return;
+        };
+        if ts <= h.since {
+            return;
+        }
+        h.chains.retain(|_, chain| {
+            let n = chain.partition_point(|(v, _)| *v <= ts);
+            if n > 1 {
+                chain.drain(..n - 1);
+            }
+            !(chain.len() == 1 && chain[0].1.is_none() && chain[0].0 <= ts)
+        });
+        h.since = ts;
+    }
+
+    fn record_history(&mut self, record: &Record) {
+        let (Some(h), Record::Commit(c)) = (self.history.as_mut(), record) else {
+            return;
+        };
+        for m in &c.mutations {
+            let image = match &m.op {
+                MutationOp::Put(row) => Some(row.clone()),
+                MutationOp::Delete => None,
+            };
+            h.chains
+                .entry((m.table, m.row_id))
+                .or_default()
+                .push((c.commit_ts, image));
+        }
     }
 
     /// Validates and applies every record published since the last call; returns how many.
@@ -71,6 +177,7 @@ impl ShadowValidator {
                         record.describe()
                     );
                 }
+                self.record_history(&record);
                 n += 1;
                 self.records += 1;
             }
@@ -348,4 +455,101 @@ mod faulty {
             self.inner.key_changed_after(key, ts)
         }
     }
+}
+
+/// What the newest valid manifest of `vfs` holds (Phase 13b, the crash loop's install content
+/// check): the manifest, its catalog and counters (a [`DurableState`] whose LSM tables have no
+/// rows), and every table's rows at its component's replay point with that point — read from
+/// the full-state file, or from the LSM entry's runs alone (no memtable, no WAL) at its
+/// `replay_from`. The LSM read also checks that no run holds an entry above `replay_from`
+/// and that the key tree at `replay_from` maps exactly the visible rows' primary keys to
+/// their `RowId`s.
+///
+/// # Errors
+///
+/// The manifest and file errors of recovery's plan and of the run reads; `StorageCorrupted`
+/// naming the table for a content mismatch between the trees or a run beyond its entry.
+pub fn manifest_contents(vfs: &std::sync::Arc<dyn Vfs>) -> Result<ManifestContents> {
+    let (manifest, state) = nexdb_log::testing::manifest_state_without_lsm_rows(vfs)?;
+    let mut tables = BTreeMap::new();
+    for (t, component) in &manifest.tables {
+        let rows = match component {
+            TableComponent::FullState(_) => state
+                .tables
+                .get(t)
+                .map(|ts| ts.rows.clone())
+                .unwrap_or_default(),
+            TableComponent::Lsm(entry) => {
+                let def = &state
+                    .tables
+                    .get(t)
+                    .ok_or(Error::UnknownTable { table: *t })?
+                    .def;
+                lsm_rows(vfs.as_ref(), entry, def)?
+            }
+        };
+        tables.insert(*t, (component.replay_from(), rows));
+    }
+    Ok((manifest, state, tables))
+}
+
+/// The rows an LSM entry's runs hold at its `replay_from` (see [`manifest_contents`]).
+fn lsm_rows(vfs: &dyn Vfs, entry: &LsmEntry, def: &nexdb_core::TableDef) -> Result<TableRows> {
+    use nexdb_lsm::{Levels, MergeCursor, RunHandle, RunValue, Tree};
+    let table = entry.table;
+    let bad = |reason: String| Error::StorageCorrupted {
+        file: format!("table {table}"),
+        offset: 0,
+        reason,
+    };
+    let at = entry.replay_from;
+    let open = |tree: Tree, levels: &nexdb_log::manifest::LsmTree| {
+        Levels::from_tree(tree, table, levels, |run| {
+            if run.max_ts > at {
+                return Err(bad(format!(
+                    "run {:?} holds entries up to {} above replay_from {at}",
+                    run.file.id, run.max_ts
+                )));
+            }
+            Ok(std::sync::Arc::new(RunHandle::open(vfs, run, tree, table)?))
+        })
+    };
+    let row_levels = open(Tree::Rows, &entry.rows)?;
+    let key_levels = open(Tree::Keys, &entry.keys)?;
+    let mut rows = TableRows::new();
+    let mut cursor = MergeCursor::new(&[], &row_levels, std::ops::Bound::Unbounded)?;
+    while let Some(kv) = cursor.next_key(at)? {
+        let Some((ts, Some(value))) = kv.version else {
+            continue;
+        };
+        let (Some(seq), RunValue::Row(row)) = (nexdb_lsm::key::row_sequence(&kv.key), value) else {
+            return Err(bad("a row-tree entry that is not a row".to_owned()));
+        };
+        rows.insert(RowId::new(nexdb_core::PartitionId::ZERO, seq), (ts, row));
+    }
+    let mut expected: BTreeMap<Vec<u8>, u64> = rows
+        .iter()
+        .map(|(id, (_, row))| (nexdb_lsm::key::encode_pk(def.key_of(row)), id.sequence))
+        .collect();
+    let mut cursor = MergeCursor::new(&[], &key_levels, std::ops::Bound::Unbounded)?;
+    while let Some(kv) = cursor.next_key(at)? {
+        let Some((_, Some(value))) = kv.version else {
+            continue;
+        };
+        let RunValue::Owner(seq) = value else {
+            return Err(bad("a key-tree entry that is not an owner".to_owned()));
+        };
+        if expected.remove(&kv.key[..]) != Some(seq) {
+            return Err(bad(format!(
+                "key {:?} maps to sequence {seq}, which does not hold it at {at}",
+                kv.key
+            )));
+        }
+    }
+    if let Some((key, seq)) = expected.into_iter().next() {
+        return Err(bad(format!(
+            "row {seq}'s key {key:?} is missing from the key tree at {at}"
+        )));
+    }
+    Ok(rows)
 }

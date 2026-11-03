@@ -3,6 +3,15 @@
 //! Each recovery must land on the last acknowledged commit `A`, or on `A + 1` when the commit in
 //! flight had an unknown outcome; contents are compared by key (RowIds of lost inserts may
 //! differ), and the rebuilt projection and index must answer like the row store.
+//!
+//! With `--storage lsm` (Phase 13b exit criterion 3) the table is an LSM table with tiny
+//! settings (memtable 4 KiB, run target 16 KiB, L0 trigger 2), the driver also runs storage
+//! steps (`maintain`, `maintain_storage`; commits and GC land between flush and compaction
+//! steps), and after **every install** (each new durable manifest: flushes, compactions,
+//! lease extensions, checkpoints, re-persists) the content check reads what a crash keeps:
+//! every table's rows from its component alone (a full-state file, or an LSM entry's runs
+//! without memtable or WAL) at its replay point must equal the shadow validator's state there
+//! (`ShadowValidator::state_at`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -12,11 +21,10 @@ use nexdb_core::query::{AccessPath, Query};
 use nexdb_core::{Error, Timestamp, Value};
 use nexdb_log::checkpoint::manifest_name;
 use nexdb_log::files::file_name;
-use nexdb_log::testing::manifest_state;
 use nexdb_log::{DurableState, SimVfs, Vfs};
 use nexdb_query::execute;
-use nexdb_txn::testing::ShadowValidator;
-use nexdb_txn::{Engine, EngineConfig, EngineInner};
+use nexdb_txn::testing::{ShadowValidator, manifest_contents};
+use nexdb_txn::{Engine, EngineConfig, EngineInner, LsmConfig, RowStorage};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
@@ -27,6 +35,14 @@ use crate::workload::{INDEX, PROJECTION, engine_config, setup};
 /// Outcomes of a crash loop.
 #[derive(Debug, Default)]
 pub struct CrashStats {
+    /// Installs whose durable content was checked (every new manifest).
+    pub installs_checked: usize,
+    /// Installed LSM components checked against the validator (runs read at `replay_from`).
+    pub lsm_components_checked: usize,
+    /// Flushes and compactions (LSM storage only).
+    pub flushes: u64,
+    /// Compactions installed (LSM storage only).
+    pub compactions: u64,
     /// Crash/recover iterations.
     pub iterations: usize,
     /// Recoveries that landed on the last acknowledged commit.
@@ -130,10 +146,21 @@ fn check_representations(engine: &Engine, expected: &Contents) {
 /// The crash loop's engine: small WAL segments, so rollovers (and segment deletions by
 /// checkpoint cleanup) happen often, and checkpoints read in chunks of 64 rows, so commits
 /// interleave with them (Phase 10 spec, checkpoint/WAL interleaving).
-fn crash_config() -> EngineConfig {
+fn crash_config(storage: RowStorage) -> EngineConfig {
     let mut config = engine_config(None);
     config.durable.segment_size = 16 << 10;
     config.work_batch = 64;
+    config.row_storage = storage;
+    config.lsm = LsmConfig {
+        run_target_bytes: 16 << 10,
+        l0_trigger: 2,
+        memtable_bytes: Some(4 << 10),
+        // After the halt every help step fails (`Io`) and is waited out until the timeout:
+        // keep it short (a `WriteStalled` ends the run like a failed commit).
+        stall_timeout: Duration::from_secs(1),
+        // Not `default()`: the tuned seeds stay valid under `NEXDB_LSM_TINY=1`.
+        ..LsmConfig::standard()
+    };
     config
 }
 
@@ -163,14 +190,17 @@ fn interleaving_hook(
         }
         let key = rng.random_range(0..keys);
         let mut tx = engine.begin();
-        let Some((rid, old)) = tx.get_by_pk(ITEMS, &Value::Int64(key)).expect("read") else {
+        // An LSM table's run read after a halt fails with `Io`: no interleaved commit then.
+        let Ok(Some((rid, old))) = tx.get_by_pk(ITEMS, &Value::Int64(key)) else {
             return;
         };
         let mut values = old.values().to_vec();
         values[2] = Value::Int64(rng.random_range(0..1_000_000));
         let row = nexdb_core::Row::new(values);
         let changes = vec![change_of(&row)];
-        tx.update(ITEMS, rid, row).expect("update");
+        if tx.update(ITEMS, rid, row).is_err() {
+            return;
+        }
         let ts = engine.visible_ts().next();
         match tx.commit() {
             Ok(Some(ts)) => out.acknowledged.push(Commit { ts, changes }),
@@ -185,25 +215,88 @@ fn interleaving_hook(
     })
 }
 
-/// Whether the newest manifest is at `ts`, it and the component files it names are durable,
-/// and decoding them gives exactly `expected` (content equality, Phase 13a; it replaced byte
-/// equality with the P0 encoding).
-fn checkpoint_holds(vfs: &SimVfs, ts: Timestamp, expected: &DurableState) -> bool {
+/// The install content check (Phase 13a's content equality, extended by Phase 13b): reads
+/// what a crash now keeps (the newest durable manifest; its files and the manifest itself
+/// durable), and compares every table's rows read from its component alone at the
+/// component's replay point with the validator's state there; with `checkpoint_ts`, the
+/// manifest must be that checkpoint and its catalog and counters the validator's state.
+/// Returns the manifest number and how many LSM components were compared, or why it failed.
+fn durable_holds(
+    vfs: &SimVfs,
+    validator: &ShadowValidator,
+    checkpoint: Option<(Timestamp, &DurableState)>,
+) -> Result<(u64, usize), String> {
     // Reads what a crash now keeps (the manifest and its files were synced, directory
     // included, before the install returned), not the live file system: these reads must not
     // use up the halt budget (a halt inside the checkpoint's cleanup, whose errors are
     // ignored, lets the checkpoint succeed while later operations fail).
     let shared: Arc<dyn Vfs> = Arc::new(vfs.crash(0));
-    let Ok((m, state)) = manifest_state(&shared) else {
-        return false;
-    };
+    let (m, state, tables) = manifest_contents(&shared).map_err(|e| format!("{e:?}"))?;
     let durable = std::iter::once(manifest_name(m.n))
         .chain(m.files().map(|(kind, f)| file_name(f.id, kind)))
         .all(|name| {
             let current = shared.open(&name).and_then(|f| f.read_all()).ok();
             current.is_some() && vfs.durable_content(&name) == current
         });
-    m.checkpoint_ts == ts && durable && &state == expected
+    if !durable {
+        return Err(format!(
+            "manifest {} or a file it names is not durable",
+            m.n
+        ));
+    }
+    if let Some((ts, v)) = checkpoint
+        && (m.checkpoint_ts != ts
+            || state.visible_ts != ts
+            || state.catalog_version != v.catalog_version
+            || state.next_txn_id != v.next_txn_id
+            || state.projections != v.projections
+            || state.indexes != v.indexes)
+    {
+        return Err(format!(
+            "manifest {} at {} is not the checkpoint at {ts}",
+            m.n, m.checkpoint_ts
+        ));
+    }
+
+    let mut lsm = 0;
+    for (t, (at, rows)) in &tables {
+        let Some(expected) = validator.state_at(*at) else {
+            continue; // below the validator's history (before the last recovery)
+        };
+        let want = expected.get(t).cloned().unwrap_or_default();
+        if rows != &want {
+            return Err(format!(
+                "manifest {}: table {t} at its replay point {at}: {} rows, the validator {}",
+                m.n,
+                rows.len(),
+                want.len()
+            ));
+        }
+        if matches!(m.tables[t], nexdb_log::manifest::TableComponent::Lsm(_)) {
+            lsm += 1;
+        }
+    }
+    Ok((m.n, lsm))
+}
+
+/// Checks the durable content if a new manifest was installed since `checked`.
+fn check_installs(
+    engine: &Engine,
+    vfs: &SimVfs,
+    validator: &mut ShadowValidator,
+    checked: &mut u64,
+    stats: &mut CrashStats,
+) {
+    let n = engine.current_manifest().n;
+    if n == *checked {
+        return;
+    }
+    validator.drain();
+    let (durable_n, lsm) = durable_holds(vfs, validator, None)
+        .unwrap_or_else(|e| panic!("install content check: {e}"));
+    *checked = n.max(durable_n);
+    stats.installs_checked += 1;
+    stats.lsm_components_checked += lsm;
 }
 
 /// Runs `iterations` crash/recover cycles on a `rows`-row database.
@@ -212,34 +305,64 @@ fn checkpoint_holds(vfs: &SimVfs, ts: Timestamp, expected: &DurableState) -> boo
 ///
 /// On any recovery or content divergence.
 pub fn crash_loop(rows: i64, iterations: usize, seed: u64) -> CrashStats {
+    crash_loop_with(rows, iterations, seed, RowStorage::Reference)
+}
+
+/// [`crash_loop`] with the table stored as `storage` (`--storage lsm|reference`).
+///
+/// # Panics
+///
+/// On any recovery or content divergence.
+pub fn crash_loop_with(rows: i64, iterations: usize, seed: u64, storage: RowStorage) -> CrashStats {
+    let lsm = storage == RowStorage::Lsm;
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
     let zipf = Zipf::default();
     let mut vfs = SimVfs::new(seed);
-    let mut engine = Engine::create(Arc::new(vfs.clone()), crash_config()).expect("create");
-    let mut validator = ShadowValidator::attach(&engine).expect("validator");
+    let mut engine = Engine::create(Arc::new(vfs.clone()), crash_config(storage)).expect("create");
+    let mut validator = ShadowValidator::attach_with_history(&engine).expect("validator");
     let mut contents = Contents::new();
     for c in setup(&engine, rows, seed) {
         apply(&mut contents, &c.changes);
     }
     let mut next_id = rows;
     let mut stats = CrashStats::default();
+    let mut checked = 0;
+    check_installs(&engine, &vfs, &mut validator, &mut checked, &mut stats);
     for _ in 0..iterations {
-        vfs.halt_after(rng.random_range(20..2_000));
+        // LSM storage does many more operations per commit (flushes, compactions): a
+        // longer budget gives each iteration a comparable number of commits.
+        let budget = if lsm { 20_000 } else { 2_000 };
+        vfs.halt_after(rng.random_range(20..budget));
         let mut acknowledged = engine.visible_ts();
         let mut in_flight: Option<Commit> = None;
         'run: loop {
             if rng.random_bool(0.05) {
                 engine.maintain();
             }
+            if lsm && rng.random_bool(0.02) {
+                engine.maintain_storage();
+            }
             if rng.random_bool(0.01) {
                 engine.gc();
+            }
+            if lsm && !engine.poisoned() {
+                check_installs(&engine, &vfs, &mut validator, &mut checked, &mut stats);
             }
             if rng.random_bool(0.003) {
                 // The state the checkpoint must hold: the header is captured before the hook's
                 // first commit, so at the current `visible_ts`.
                 validator.drain();
-                let expected = validator.state().clone();
                 let ts = engine.visible_ts();
+                // The catalog and counters at `ts` (rows come from the history).
+                let v = validator.state();
+                let meta = DurableState {
+                    visible_ts: v.visible_ts,
+                    catalog_version: v.catalog_version,
+                    next_txn_id: v.next_txn_id,
+                    projections: v.projections.clone(),
+                    indexes: v.indexes.clone(),
+                    ..DurableState::default()
+                };
                 let interleaved = Arc::new(std::sync::Mutex::new(Interleaved::default()));
                 engine.set_checkpoint_hook(Some(interleaving_hook(
                     next_id,
@@ -264,10 +387,13 @@ pub fn crash_loop(rows: i64, iterations: usize, seed: u64) -> CrashStats {
                 if result.is_err() {
                     break 'run;
                 }
-                assert!(
-                    checkpoint_holds(&vfs, ts, &expected),
-                    "checkpoint at {ts} differs from the state at its visible_ts"
-                );
+                // The interleaved commits are drained: the validator answers at `ts`.
+                validator.drain();
+                if let Err(e) = durable_holds(&vfs, &validator, Some((ts, &meta))) {
+                    panic!("checkpoint at {ts} differs from the state at its visible_ts: {e}");
+                }
+                checked = engine.current_manifest().n;
+                stats.installs_checked += 1;
                 stats.checkpoints += 1;
             }
             let mut tx = engine.begin();
@@ -280,13 +406,17 @@ pub fn crash_loop(rows: i64, iterations: usize, seed: u64) -> CrashStats {
                     changes.push(change_of(&row));
                     tx.insert(ITEMS, row).map(|_| ())
                 } else {
-                    match tx.get_by_pk(ITEMS, &Value::Int64(key)).expect("read") {
-                        None => Ok(()),
-                        Some((rid, _)) if rng.random_bool(0.15) => {
+                    match tx.get_by_pk(ITEMS, &Value::Int64(key)) {
+                        // An LSM table's run read after the halt (the reference authority
+                        // reads memory): the run ends like a failed commit.
+                        Err(Error::Io { .. }) => break 'run,
+                        Err(e) => panic!("read: {e:?}"),
+                        Ok(None) => Ok(()),
+                        Ok(Some((rid, _))) if rng.random_bool(0.15) => {
                             changes.push((key, None));
                             tx.delete(ITEMS, rid)
                         }
-                        Some((rid, old)) => {
+                        Ok(Some((rid, old))) => {
                             let mut values = old.values().to_vec();
                             values[2] = Value::Int64(rng.random_range(0..1_000_000));
                             if rng.random_bool(0.3) {
@@ -298,12 +428,20 @@ pub fn crash_loop(rows: i64, iterations: usize, seed: u64) -> CrashStats {
                         }
                     }
                 };
-                result.expect("single driver: no conflicts");
+                match result {
+                    Ok(()) => {}
+                    Err(Error::Io { .. }) => break 'run, // a write check's read (LSM)
+                    Err(e) => panic!("single driver: no conflicts: {e:?}"),
+                }
             }
             if changes.is_empty() {
                 continue;
             }
-            match tx.commit() {
+            let committed = tx.commit();
+            if lsm && !engine.poisoned() {
+                check_installs(&engine, &vfs, &mut validator, &mut checked, &mut stats);
+            }
+            match committed {
                 Ok(Some(ts)) => {
                     assert_eq!(ts, acknowledged.next(), "dense commits");
                     acknowledged = ts;
@@ -319,25 +457,31 @@ pub fn crash_loop(rows: i64, iterations: usize, seed: u64) -> CrashStats {
                     });
                     break 'run;
                 }
-                Err(Error::Poisoned | Error::Io { .. }) => break 'run,
+                // A stalled commit's help (LSM) does I/O: a halt fails it with `Io`.
+                Err(Error::Poisoned | Error::Io { .. } | Error::WriteStalled { .. }) => break 'run,
                 Err(e) => panic!("commit: {e:?}"),
             }
         }
         validator.drain();
         drop(validator);
+        if lsm {
+            let s = engine.lsm_stats();
+            stats.flushes += s.flushes;
+            stats.compactions += s.compactions;
+        }
         drop(engine);
         vfs = vfs.crash(rng.random());
-        engine = Engine::open(Arc::new(vfs.clone()), crash_config()).expect("recover");
-        validator = ShadowValidator::attach(&engine).expect("validator");
+        engine = Engine::open(Arc::new(vfs.clone()), crash_config(storage)).expect("recover");
+        validator = ShadowValidator::attach_with_history(&engine).expect("validator");
         let recovered = engine.visible_ts();
         if engine.recovery_report().checkpointed {
             // The re-persist is a checkpoint too: its durable files hold the recovered state.
-            assert!(
-                checkpoint_holds(&vfs, recovered, validator.state()),
-                "re-persist at {recovered} differs from the recovered state"
-            );
+            if let Err(e) = durable_holds(&vfs, &validator, Some((recovered, validator.state()))) {
+                panic!("re-persist at {recovered} differs from the recovered state: {e}");
+            }
             stats.repersists += 1;
         }
+        checked = engine.current_manifest().n;
         if recovered == acknowledged {
             stats.at_acknowledged += 1;
         } else {

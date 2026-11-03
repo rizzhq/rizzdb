@@ -34,6 +34,15 @@ fn row(k: i64, v: i64) -> Row {
     Row::new(vec![Value::Int64(k), Value::Int64(v)])
 }
 
+/// Tests asserting the reference authority's physical reclamation (versions removed, one
+/// version per row) pin it (Phase 13b item 7).
+fn reference(config: EngineConfig) -> EngineConfig {
+    EngineConfig {
+        row_storage: nexdb_txn::RowStorage::Reference,
+        ..config
+    }
+}
+
 fn engine_with(config: EngineConfig) -> (Engine, TableId) {
     let e = Engine::create(Arc::new(SimVfs::new(1)), config).unwrap();
     let (t, _) = e.create_table(kv()).unwrap();
@@ -64,7 +73,7 @@ fn update(e: &Engine, t: TableId, id: RowId, k: i64, v: i64) {
 /// writes after the oldest read-write `read_ts`, and the snapshot's reads stay exact.
 #[test]
 fn long_read_only_snapshot_does_not_hold_the_conflict_table() {
-    let (e, t, _clock, ids) = sim_engine(50, EngineConfig::default());
+    let (e, t, _clock, ids) = sim_engine(50, reference(EngineConfig::default()));
     e.gc(); // publishes the bulk load's timestamp as the conflict horizon
     let ro = e.begin_read_only();
     let ro_ts = ro.snapshot().read_ts;
@@ -192,7 +201,7 @@ fn expired_commit_that_would_conflict_reports_too_old() {
 /// the excluded transaction's next read fails although it never looked at the clock.
 #[test]
 fn gc_excludes_expired_read_write_pins() {
-    let (e, t, clock, ids) = sim_engine(4, EngineConfig::default());
+    let (e, t, clock, ids) = sim_engine(4, reference(EngineConfig::default()));
     let tx = e.begin();
     let read_ts = tx.snapshot().read_ts;
     for v in 1..=3 {
@@ -246,7 +255,7 @@ fn budget(bytes: u64) -> EngineConfig {
 /// revoked and its next read fails, while its earlier reads were exact.
 #[test]
 fn read_only_guarantee_then_revocation_over_budget() {
-    let (e, t, clock, ids) = sim_engine(5, budget(3 * ROW_BYTES));
+    let (e, t, clock, ids) = sim_engine(5, reference(budget(3 * ROW_BYTES)));
     e.gc();
     let ro = e.begin_read_only();
     let read_ts = ro.snapshot().read_ts;
@@ -348,11 +357,11 @@ fn protected_holder_blocks_revocation_above_it() {
 /// makes a long prefix of the chain reclaimable at once; reads at the young pin stay exact.
 #[test]
 fn gc_of_a_hot_row_is_bounded_per_hold() {
-    let (e, t) = engine_with(EngineConfig {
+    let (e, t) = engine_with(reference(EngineConfig {
         lock_stats: true,
         work_batch: 7,
         ..EngineConfig::default()
-    });
+    }));
     let mut tx = e.begin();
     let id = tx.insert(t, row(1, 0)).unwrap();
     tx.commit().unwrap();

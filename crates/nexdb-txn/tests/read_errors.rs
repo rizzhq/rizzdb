@@ -76,7 +76,14 @@ fn setup_ordered(other_first: bool) -> Setup {
     let vfs = Arc::new(SimVfs::new(13));
     let faults = ReadFaults::new(FAULTY);
     let clock = SimClock::new();
-    let engine = Engine::create(vfs.clone(), config(&faults, &clock)).unwrap();
+    let mut cfg = config(&faults, &clock);
+    if other_first {
+        // The attempt's full-state table file is retired by the failed checkpoint; an LSM
+        // table's flush outputs survive it by design (`lsm_storage.rs`): pinned to the
+        // reference authority (Phase 13b item 7).
+        cfg.row_storage = nexdb_txn::RowStorage::Reference;
+    }
+    let engine = Engine::create(vfs.clone(), cfg).unwrap();
     let (faulty, other) = if other_first {
         let (other, _) = engine.create_table(kv(OTHER)).unwrap();
         let (faulty, _) = engine.create_table(kv(FAULTY)).unwrap();

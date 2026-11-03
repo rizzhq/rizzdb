@@ -46,6 +46,9 @@ fn config(columnar: &[&str]) -> EngineConfig {
             ..DurableConfig::default()
         },
         columnar_tables: columnar.iter().map(|s| (*s).to_owned()).collect(),
+        // 13a's full-state component: files, entries and carry-forward (Phase 13b item 7:
+        // pinned to the reference authority).
+        row_storage: nexdb_txn::RowStorage::Reference,
         ..EngineConfig::default()
     }
 }

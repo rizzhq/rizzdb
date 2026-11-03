@@ -943,9 +943,12 @@ pub fn execute_steps<T: HistoryTarget>(
             }
             Op::Update { key, row, .. } => {
                 let txn = open.get_mut(&id).unwrap();
-                match target.get_by_pk(txn, table, &Value::Int64(*key)).unwrap() {
-                    None => OpResult::KeyNotVisible,
-                    Some((row_id, _)) => {
+                // A read error (an LSM table's run read after a crash halt, Phase 13b) is the
+                // operation's result; the model never fails a read.
+                match target.get_by_pk(txn, table, &Value::Int64(*key)) {
+                    Err(e) => OpResult::Failed(e),
+                    Ok(None) => OpResult::KeyNotVisible,
+                    Ok(Some((row_id, _))) => {
                         match target.update(txn, table, row_id, row.to_row(*key)) {
                             Ok(()) => OpResult::Done,
                             Err(e) => OpResult::Failed(e),
@@ -955,35 +958,40 @@ pub fn execute_steps<T: HistoryTarget>(
             }
             Op::Delete { key, .. } => {
                 let txn = open.get_mut(&id).unwrap();
-                match target.get_by_pk(txn, table, &Value::Int64(*key)).unwrap() {
-                    None => OpResult::KeyNotVisible,
-                    Some((row_id, _)) => match target.delete(txn, table, row_id) {
+                match target.get_by_pk(txn, table, &Value::Int64(*key)) {
+                    Err(e) => OpResult::Failed(e),
+                    Ok(None) => OpResult::KeyNotVisible,
+                    Ok(Some((row_id, _))) => match target.delete(txn, table, row_id) {
                         Ok(()) => OpResult::Done,
                         Err(e) => OpResult::Failed(e),
                     },
                 }
             }
-            Op::GetByPk { key, .. } => OpResult::Row(
-                target
-                    .get_by_pk(&open[&id], table, &Value::Int64(*key))
-                    .unwrap(),
-            ),
-            Op::Scan { .. } => OpResult::Rows(target.scan(&open[&id], table).unwrap()),
+            Op::GetByPk { key, .. } => target
+                .get_by_pk(&open[&id], table, &Value::Int64(*key))
+                .map_or_else(OpResult::Failed, OpResult::Row),
+            Op::Scan { .. } => target
+                .scan(&open[&id], table)
+                .map_or_else(OpResult::Failed, OpResult::Rows),
             Op::ScanProjection { filter, .. } => {
                 let filter = filter.map(|(l, u)| value_filter(l, u));
-                OpResult::Projected(target.scan_projection(&open[&id], filter.as_ref()).unwrap())
+                target
+                    .scan_projection(&open[&id], filter.as_ref())
+                    .map_or_else(OpResult::Failed, OpResult::Projected)
             }
             Op::IndexLookup { category, .. } => {
                 let category = Value::text(CATEGORIES[usize::from(*category)]);
-                OpResult::Rows(target.index_lookup(&open[&id], &category).unwrap())
-            }
-            Op::Facets { .. } => OpResult::Facets(target.facet_counts(&open[&id]).unwrap()),
-            Op::Query { query, .. } => target.query(&open[&id], query),
-            Op::ScanRange { lower, upper, .. } => OpResult::Rows(
                 target
-                    .scan_range(&open[&id], table, &key_range(*lower, *upper))
-                    .unwrap(),
-            ),
+                    .index_lookup(&open[&id], &category)
+                    .map_or_else(OpResult::Failed, OpResult::Rows)
+            }
+            Op::Facets { .. } => target
+                .facet_counts(&open[&id])
+                .map_or_else(OpResult::Failed, OpResult::Facets),
+            Op::Query { query, .. } => target.query(&open[&id], query),
+            Op::ScanRange { lower, upper, .. } => target
+                .scan_range(&open[&id], table, &key_range(*lower, *upper))
+                .map_or_else(OpResult::Failed, OpResult::Rows),
             Op::Commit { .. } => {
                 let txn = open.remove(&id).unwrap();
                 match target.commit(txn) {

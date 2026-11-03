@@ -842,15 +842,25 @@ fn the_lost_run_scenario() {
 /// The configuration's derived sizes (spec "Memory budget").
 #[test]
 fn the_configuration_derives_its_sizes() {
-    let c = LsmConfig::default();
+    let c = LsmConfig::standard();
     assert_eq!(c.write_buffer_bytes(), 64 << 20);
     assert_eq!(c.memtable_bytes(), 16 << 20);
     assert_eq!(c.cache_bytes(), 128 << 20);
     let small = LsmConfig {
         memory_budget: 64 << 20,
-        ..LsmConfig::default()
+        ..LsmConfig::standard()
     };
     assert_eq!(small.memtable_bytes(), 4 << 20);
+    // `NEXDB_LSM_TINY=1` makes `default()` tiny (exit criterion 10's CI job).
+    assert_eq!(
+        LsmConfig::default(),
+        if crate::lsm_tiny() {
+            LsmConfig::tiny()
+        } else {
+            LsmConfig::standard()
+        }
+    );
+    assert_eq!(LsmConfig::tiny().memtable_bytes(), 4 << 10);
     assert_eq!(tiny().memtable_bytes(), 2_048);
 }
 

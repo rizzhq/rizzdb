@@ -22,6 +22,7 @@ cargo nextest run --workspace
 cargo test --doc --workspace
 RUSTFLAGS="--cfg loom" CARGO_TARGET_DIR=target/loom cargo test -p nexdb-txn -p nexdb-column -p nexdb-lsm --release --lib loom
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+NEXDB_LSM_TINY=1 cargo nextest run --workspace   # tiny LSM settings everywhere (CI job lsm-tiny)
 ```
 
 Reproduce a randomized failure: `NEXDB_SEED=<seed> cargo nextest run <test>`.

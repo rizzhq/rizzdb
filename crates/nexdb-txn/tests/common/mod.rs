@@ -26,6 +26,13 @@ pub struct EngineTarget<'e> {
     pub query_hook: Option<QueryHook<'e>>,
     /// Checks every committed record against the full row-level rules (Phase 10 spec).
     pub validator: ShadowValidator,
+    /// Random storage work after commits (Phase 13b exit criterion 1: with LSM tables every
+    /// history freezes, flushes and compacts between its operations): `maintain_storage()`
+    /// with this probability, from a deterministic sequence. 0 disables it.
+    pub storage_ratio: f64,
+    storage_rng: u64,
+    /// `maintain_storage()` calls that did work.
+    pub storage_steps: usize,
 }
 
 /// Runs a logical query in a transaction.
@@ -41,7 +48,25 @@ impl<'e> EngineTarget<'e> {
             index_fallbacks: 0,
             query_hook: None,
             validator: ShadowValidator::attach(engine).unwrap(),
+            storage_ratio: 0.1,
+            storage_rng: 0x9e37_79b9_7f4a_7c15,
+            storage_steps: 0,
         }
+    }
+
+    /// Whether to run storage work now (splitmix64 of a counter: deterministic per history).
+    fn storage_roll(&mut self) -> bool {
+        if self.storage_ratio <= 0.0 {
+            return false;
+        }
+        self.storage_rng = self.storage_rng.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.storage_rng;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        #[allow(clippy::cast_precision_loss)]
+        let u = (z >> 11) as f64 / (1u64 << 53) as f64;
+        u < self.storage_ratio
     }
 
     /// Whether the index path can answer at `ts` (waiting for maintenance); counts the outcome.
@@ -115,6 +140,9 @@ impl<'e> HistoryTarget for EngineTarget<'e> {
     fn commit(&mut self, txn: Txn<'e>) -> Result<Option<Timestamp>, Error> {
         let result = txn.commit();
         self.validator.drain();
+        if self.storage_roll() && self.engine.maintain_storage() {
+            self.storage_steps += 1;
+        }
         result
     }
     fn abort(&mut self, txn: Txn<'e>) {

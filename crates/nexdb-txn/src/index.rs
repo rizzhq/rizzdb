@@ -1983,6 +1983,8 @@ mod tests {
         // Only the 100 rows changed at or below the held horizon are prunable.
         assert_eq!(e.maintain(), crate::Step::Progress);
         assert_eq!(dirty(&e), (rows - 100) as u64);
+        // `maintain()` also steps LSM storage (Phase 13b): settle it first.
+        e.maintain_storage();
         assert_eq!(
             e.maintain(),
             crate::Step::Idle,
@@ -1999,6 +2001,7 @@ mod tests {
         update(&e, 0..100, 2);
         gc_without_the_index(&e);
         let passes = e.index_stats.size_prunes.load(StdRelaxed);
+        e.maintain_storage();
         assert_eq!(e.maintain(), crate::Step::Idle);
         assert_eq!(e.index_stats.size_prunes.load(StdRelaxed), passes);
         assert_eq!(dirty(&e), 100);

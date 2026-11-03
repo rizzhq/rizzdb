@@ -77,12 +77,31 @@ fn correctness() {
     );
 }
 
+/// `--storage lsm|reference` (default: reference, the P0 harness's storage).
+fn storage() -> nexdb_txn::RowStorage {
+    let args: Vec<String> = std::env::args().collect();
+    match args
+        .iter()
+        .position(|a| a == "--storage")
+        .and_then(|i| args.get(i + 1))
+        .map(String::as_str)
+    {
+        None | Some("reference") => nexdb_txn::RowStorage::Reference,
+        Some("lsm") => nexdb_txn::RowStorage::Lsm,
+        Some(other) => panic!("--storage lsm|reference, not {other}"),
+    }
+}
+
 fn crash() {
     let rows = i64::try_from(arg("--rows", 20_000)).expect("rows");
     let iterations = usize::try_from(arg("--iterations", 20)).expect("iterations");
+    let storage = storage();
     let t = Instant::now();
-    let stats = nexdb_bench::crash::crash_loop(rows, iterations, arg("--seed", 1));
-    println!("crash loop ({rows} rows) in {:?}: {stats:#?}", t.elapsed());
+    let stats = nexdb_bench::crash::crash_loop_with(rows, iterations, arg("--seed", 1), storage);
+    println!(
+        "crash loop ({rows} rows, {storage:?}) in {:?}: {stats:#?}",
+        t.elapsed()
+    );
 }
 
 fn recovery() {
@@ -183,7 +202,7 @@ fn main() {
         Some("recovery") => recovery(),
         _ => {
             eprintln!(
-                "usage: nexdb-experiment correctness|crash|recovery|v1|v2|v3|latency|commit-disk|new-values [--dir D] [--checkpoints 0|1] [--paced-seconds S] [--rate R] [--rows N] [--seconds S] [--iterations K] [--commit-rate R] [--seed X] [--lock-stats 0|1] [--maintenance standard|heavy] [--representations 0|1]"
+                "usage: nexdb-experiment correctness|crash|recovery|v1|v2|v3|latency|commit-disk|new-values [--dir D] [--checkpoints 0|1] [--paced-seconds S] [--rate R] [--rows N] [--seconds S] [--iterations K] [--commit-rate R] [--seed X] [--storage lsm|reference] [--lock-stats 0|1] [--maintenance standard|heavy] [--representations 0|1]"
             );
             std::process::exit(2);
         }
