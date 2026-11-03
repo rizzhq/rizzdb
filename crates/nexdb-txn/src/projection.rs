@@ -657,11 +657,9 @@ impl EngineInner {
         stats
             .max_registration_attempts
             .fetch_max(u64::from(attempts), Relaxed);
-        if tail <= n {
-            stats
-                .max_follower_tail
-                .fetch_max(u64::try_from(tail).unwrap_or(u64::MAX), Relaxed);
-        }
+        stats
+            .max_follower_tail
+            .fetch_max(u64::try_from(tail).unwrap_or(u64::MAX), Relaxed);
         stats.swap_rounds.fetch_add(rounds, Relaxed);
         stats.max_swap_rounds.fetch_max(rounds, Relaxed);
         #[cfg(test)]

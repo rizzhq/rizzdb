@@ -304,6 +304,16 @@ impl LockStats {
         self.enabled
     }
 
+    /// Resets the maxima (longest hold, longest wait, most work) of every class, so a
+    /// measurement window reports its own maxima.
+    pub fn reset_maxima(&self) {
+        for c in &self.classes {
+            c.hold_max_ns.store(0, Relaxed);
+            c.wait_max_ns.store(0, Relaxed);
+            c.max_work.store(0, Relaxed);
+        }
+    }
+
     /// The counters of every class.
     pub fn snapshot(&self) -> Vec<(LockClass, LockStatsSnapshot)> {
         LockClass::ALL

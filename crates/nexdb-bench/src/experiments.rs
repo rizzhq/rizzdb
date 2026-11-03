@@ -637,7 +637,7 @@ pub struct SyncLine {
     pub applies: [u64; 2],
     /// Index `PMap` nodes and bitmap containers copied per applied commit.
     pub index_copies_per_commit: [f64; 2],
-    /// Tails sealed into runs; most entries one seal sorted (since start).
+    /// Tails sealed into runs; most entries one seal sorted (the writers' lifetime maxima).
     pub seals: (u64, u64),
     /// Run merges installed by tier of the merged run; most runs one install replaced.
     pub run_merges: ([u64; 8], u64),
@@ -645,11 +645,16 @@ pub struct SyncLine {
     pub swaps: [u64; 4],
     /// Follower registrations, registrations retried, most entries one registration copied.
     pub followers: [u64; 3],
-    /// Handover attaches, attach retries, most records one attach applied (since start).
+    /// Forced registrations (third attempt, whole tail), most entries one copied, most
+    /// registration attempts of one swap.
+    pub forced_registrations: [u64; 3],
+    /// Handover attaches and attach retries since start; most records one attach applied.
     pub attaches: [u64; 3],
+    /// Forced attaches, most mutations one applied, restarts over the 4 N cap.
+    pub forced_attaches: [u64; 3],
     /// Index prune installs, codes handled, containers copied (≤ 8 KiB each), nodes copied.
     pub prune_installs: [u64; 4],
-    /// Most codes and most containers one prune install handled (since start).
+    /// Most codes and most containers one prune install handled.
     pub max_prune_install: [u64; 2],
     /// Committers that waited for a maintenance install (maintenance priority).
     pub priority_waits: u64,
@@ -806,6 +811,16 @@ impl SyncCounters {
                 l(&s.attach_retries),
                 l(&s.max_attach_records),
             ],
+            forced_registrations: [
+                l(&s.forced_registrations),
+                l(&s.max_forced_tail),
+                l(&s.max_registration_attempts),
+            ],
+            forced_attaches: [
+                l(&s.forced_attaches),
+                l(&s.max_forced_attach_mutations),
+                l(&s.attach_overflows),
+            ],
             prune_installs: std::array::from_fn(|k| self.prune[k] - before.prune[k]),
             max_prune_install: [l(&s.max_prune_install), l(&s.max_prune_containers)],
             priority_waits: self.priority_waits - before.priority_waits,
@@ -879,14 +894,16 @@ pub struct LockLine {
     pub hold_mean: Duration,
     /// Mean and maximum wait.
     pub wait: [Duration; 2],
-    /// Maximum work (rows) per hold since engine start.
+    /// Maximum work (rows) per hold since the last `Engine::reset_maxima` (the latency run
+    /// resets at its start).
     pub max_work: u64,
     /// The hold-time histogram during the run, as (bucket upper bound in µs, holds), non-empty
     /// buckets only.
     pub histogram: Vec<(u64, u64)>,
 }
 
-/// The lock statistics accumulated between `before` and `after` (maxima are since start).
+/// The lock statistics accumulated between `before` and `after` (maxima are since the last
+/// `Engine::reset_maxima`, which the latency run calls at its start).
 pub(crate) fn lock_lines(
     before: &[(nexdb_txn::LockClass, nexdb_txn::LockStatsSnapshot)],
     after: Vec<(nexdb_txn::LockClass, nexdb_txn::LockStatsSnapshot)>,
@@ -994,6 +1011,8 @@ pub fn latency(
         update_distinct(&engine, rows, n, &mut rng);
         engine.gc();
     }
+    // Maxima are windowed: the run reports its own (code review of item 8, finding 5).
+    engine.reset_maxima();
     let locks0 = engine.lock_stats();
     let sync0 = SyncCounters::take(&engine);
     let rechecked0 = engine.index_stats().rechecked.load(Ordering::Relaxed);

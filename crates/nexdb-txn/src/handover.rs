@@ -62,8 +62,12 @@ pub(crate) fn catch_up(
 /// items 6 and 7, finding 2).
 const ATTACH_ATTEMPTS: u32 = 3;
 
-/// Catch-up rounds without a shrinking backlog after which the handover tries to attach.
-const STALLED_ROUNDS: u32 = 8;
+/// Catch-up rounds of one attach attempt (a round applies what was queued when it started).
+const CATCH_UP_ROUNDS: u32 = 8;
+
+/// The forced (last) attach applies at most this many times N mutations; more restarts the
+/// handover (code review of item 8, finding 1).
+const FORCED_ATTACH_FACTOR: usize = 4;
 
 /// The outcome of [`try_attach`].
 pub(crate) enum Attach {
@@ -71,6 +75,9 @@ pub(crate) enum Attach {
     Attached,
     /// More than N records are queued: catch up outside the section and try again.
     Retry(Box<dyn SyncWriter>, Timestamp),
+    /// The last attempt found more than `FORCED_ATTACH_FACTOR × N` mutations queued: start
+    /// over after a backoff.
+    Overflow,
     /// The epoch changed (rebuild request) or the subscription overflowed: start over.
     Aborted,
     /// The attach tail panicked: a failed attempt.
@@ -82,7 +89,8 @@ pub(crate) enum Attach {
 
 /// Step 5 of the handover, under the commit section (`sync` and `subscriptions` are the
 /// section's): if `epoch` is current and at most `max` records are queued, applies them
-/// (more than `bound`, N, only on a handover's last attempt: counted as a forced attach),
+/// (more than `bound`, N, only on a handover's last attempt: counted as a forced attach,
+/// and refused with [`Attach::Overflow`] above `FORCED_ATTACH_FACTOR × bound` mutations),
 /// publishes the root, stores `Attached`, then `applied` (= `visible`), cancels the
 /// subscription and inserts the writer. Removes and cancels `sub` unless it returns
 /// [`Attach::Retry`].
@@ -109,6 +117,11 @@ pub(crate) fn try_attach(
     if sub.len() > max {
         return Attach::Retry(writer, applied);
     }
+    let cap = u64::try_from(bound.saturating_mul(FORCED_ATTACH_FACTOR)).unwrap_or(u64::MAX);
+    if sub.len() > bound && sub.queued_mutations() > cap {
+        sync.retired.push(writer);
+        return Attach::Overflow; // the caller cancels `sub` and restarts after a backoff
+    }
     let records = sub.take(max);
     let stats_bound = bound;
     drop_subscription(subscriptions, sub);
@@ -125,6 +138,17 @@ pub(crate) fn try_attach(
         stats
             .max_forced_attach_records
             .fetch_max(n, StdOrdering::Relaxed);
+        let mutations: usize = records
+            .iter()
+            .map(|r| match &**r {
+                Record::Commit(c) => c.mutations.len(),
+                Record::Catalog(_) => 0,
+            })
+            .sum();
+        stats.max_forced_attach_mutations.fetch_max(
+            u64::try_from(mutations).unwrap_or(u64::MAX),
+            StdOrdering::Relaxed,
+        );
     } else {
         stats.max_attach_records.fetch_max(n, StdOrdering::Relaxed);
     }
@@ -224,6 +248,26 @@ impl EngineInner {
     /// A restart from step 1 (overflow or epoch change); the lifecycle goes back to
     /// `Registered` unless a rebuild request already moved it (checked under the commit
     /// section).
+    /// The last attach attempt found more than `FORCED_ATTACH_FACTOR × N` mutations queued:
+    /// start over after `rebuild_backoff` (not a failed attempt: it does not count towards
+    /// `Failed`), counted in `SyncStats::attach_overflows`.
+    fn restart_after_overflow(&self, ctl: &RepControl, epoch: u64) {
+        self.sync_stats
+            .attach_overflows
+            .fetch_add(1, StdOrdering::Relaxed);
+        let Some(_section) = self.commit_section() else {
+            return; // poisoned
+        };
+        if ctl.epoch() == epoch {
+            let at = self
+                .clock()
+                .now()
+                .saturating_add(self.config.rebuild_backoff);
+            ctl.retry_at.store(at.0, crate::sync::Ordering::Release);
+            ctl.set_lifecycle(Lifecycle::Registered);
+        }
+    }
+
     fn restart(&self, ctl: &RepControl, epoch: u64) {
         self.sync_stats
             .build_restarts
@@ -265,44 +309,43 @@ impl EngineInner {
         let mut applied = tb;
         let mut attempts = 0u32;
         loop {
-            // 4. Catch up outside the section until at most N records are behind, or the
-            // backlog stopped shrinking for `STALLED_ROUNDS` rounds (commits arrive as fast as
-            // the catch-up applies them; the last attach attempt takes what is left).
-            let mut last_behind = u64::MAX;
-            let mut stalled = 0u32;
-            loop {
-                if sub.disconnected() || ctl.epoch() != epoch {
-                    sub.cancel();
-                    self.restart(ctl, epoch);
-                    return;
-                }
-                let records = sub.take(max);
-                let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    catch_up(&mut *writer, &mut applied, &records);
-                }));
-                if caught.is_err() {
-                    sub.cancel();
-                    self.fail_attempt(ctl, epoch);
-                    return;
+            // 4. Catch up outside the section until at most N records are behind, in rounds
+            // (a round applies what was queued when it started), at most `CATCH_UP_ROUNDS`
+            // per attempt: when commits arrive as fast as the catch-up applies them the gap
+            // never falls to N, and the attach takes what is left (code review of item 8,
+            // finding 2: a fixed cap, not "until the backlog stops shrinking").
+            for _ in 0..CATCH_UP_ROUNDS {
+                let mut round = sub.len().max(1);
+                while round > 0 {
+                    if sub.disconnected() || ctl.epoch() != epoch {
+                        sub.cancel();
+                        self.restart(ctl, epoch);
+                        return;
+                    }
+                    let records = sub.take(max.min(round));
+                    if records.is_empty() {
+                        break;
+                    }
+                    round -= records.len();
+                    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        catch_up(&mut *writer, &mut applied, &records);
+                    }));
+                    if caught.is_err() {
+                        sub.cancel();
+                        self.fail_attempt(ctl, epoch);
+                        return;
+                    }
                 }
                 let behind = self.visible_ts().get().saturating_sub(applied.get());
                 if behind <= u64::try_from(max).unwrap_or(u64::MAX) {
                     break;
                 }
-                stalled = if behind >= last_behind {
-                    stalled + 1
-                } else {
-                    0
-                };
-                last_behind = behind;
-                if stalled >= STALLED_ROUNDS {
-                    break;
-                }
             }
             attempts += 1;
-            // The last attempt applies the whole queue under the section, so the attach
-            // cannot retry forever behind queued commits (code review of items 6 and 7,
-            // finding 2, applied to the handover).
+            // The last attempt applies the whole queue under the section, if it holds at most
+            // `FORCED_ATTACH_FACTOR × N` mutations; otherwise the handover restarts after a
+            // backoff (code review of items 6 and 7, finding 2; of item 8, finding 1), so the
+            // commit section never applies more than 4 N mutations for an attach.
             let limit = if attempts >= ATTACH_ATTEMPTS {
                 usize::MAX
             } else {
@@ -339,6 +382,11 @@ impl EngineInner {
                     self.sync_stats
                         .attach_retries
                         .fetch_add(1, StdOrdering::Relaxed);
+                }
+                Attach::Overflow => {
+                    sub.cancel();
+                    self.restart_after_overflow(ctl, epoch);
+                    return;
                 }
                 Attach::Aborted => {
                     self.restart(ctl, epoch);
@@ -642,6 +690,81 @@ mod tests {
                 .len(),
             12
         );
+    }
+
+    /// Commits `rows` single-column rows (keys from `k`) in one transaction.
+    fn put_many(e: &EngineInner, k: i64, rows: i64) {
+        let mut tx = e.begin();
+        for i in 0..rows {
+            tx.insert(A, Row::new(vec![Value::Int64(k + i)])).unwrap();
+        }
+        tx.commit().unwrap();
+    }
+
+    /// Code review of item 8, finding 1: three attach attempts each find more than N records
+    /// queued (the hook commits before every attempt); the third applies the whole queue under
+    /// the section because it holds at most 4 N mutations. The representation is exact.
+    #[test]
+    fn the_third_attach_attempt_applies_a_queue_within_the_cap() {
+        let e = engine(EngineConfig {
+            work_batch: 3,
+            ..EngineConfig::default()
+        });
+        let _hold = e.begin_read_only(); // keeps every snapshot readable
+        put(&e, 1);
+        let b = LogBuild::new(rep(), A);
+        let mut next = 100;
+        *b.before_attach.lock().unwrap() = Some(Box::new(move |e, _| {
+            for _ in 0..4 {
+                put(e, next); // 4 records > N = 3, 4 mutations ≤ 4 N
+                next += 1;
+            }
+        }));
+        assert_eq!(e.handover_step(&b), Step::Progress);
+        assert_eq!(b.shared.lifecycle(), Lifecycle::Attached);
+        let s = e.sync_stats();
+        assert_eq!(stat(&s.attach_retries), 2);
+        assert_eq!(stat(&s.forced_attaches), 1);
+        assert_eq!(stat(&s.max_forced_attach_records), 4);
+        assert_eq!(stat(&s.max_forced_attach_mutations), 4);
+        assert_eq!(stat(&s.attach_overflows), 0);
+        assert_exact(&e, &b);
+    }
+
+    /// Code review of item 8, finding 1: when the third attempt finds more than 4 N mutations
+    /// queued, the handover does not force them through the section: it restarts after
+    /// `rebuild_backoff` (not counted as a failure), and then attaches exactly.
+    #[test]
+    fn an_attach_queue_over_the_cap_restarts_the_handover() {
+        let clock = SimClock::new();
+        let e = engine(EngineConfig {
+            work_batch: 3,
+            clock: clock.clone(),
+            ..EngineConfig::default()
+        });
+        let _hold = e.begin_read_only(); // keeps every snapshot readable
+        put(&e, 1);
+        let b = LogBuild::new(rep(), A);
+        let mut next = 100;
+        *b.before_attach.lock().unwrap() = Some(Box::new(move |e, _| {
+            for _ in 0..4 {
+                put_many(e, next, 4); // 4 records > N, 16 mutations > 4 N = 12
+                next += 4;
+            }
+        }));
+        assert_eq!(e.handover_step(&b), Step::Progress);
+        let s = e.sync_stats();
+        assert_eq!(stat(&s.attach_retries), 2);
+        assert_eq!(stat(&s.attach_overflows), 1);
+        assert_eq!(stat(&s.forced_attaches), 0);
+        assert_eq!(b.shared.lifecycle(), Lifecycle::Registered);
+        assert_eq!(b.shared.rebuilds(), 0, "not a failed attempt");
+        assert_eq!(e.handover_step(&b), Step::Idle, "backing off");
+        *b.before_attach.lock().unwrap() = None;
+        clock.advance(std::time::Duration::from_millis(10));
+        attach(&e, &b, 10);
+        assert_eq!(stat(&s.attaches), 1);
+        assert_exact(&e, &b);
     }
 
     /// A subscription that overflows during the build restarts it.
@@ -1038,7 +1161,9 @@ mod loom_tests {
                 ) {
                     Attach::Attached => break,
                     Attach::Retry(w, a) => (writer, applied) = (w, a),
-                    Attach::Aborted | Attach::Failed | Attach::Disconnected => unreachable!(),
+                    Attach::Aborted | Attach::Failed | Attach::Disconnected | Attach::Overflow => {
+                        unreachable!()
+                    }
                 }
             }
             assert!(

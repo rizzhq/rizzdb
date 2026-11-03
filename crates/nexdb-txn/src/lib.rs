@@ -740,6 +740,14 @@ impl EngineInner {
         self.config.work_batch.max(1)
     }
 
+    /// **Measurement only:** resets the maxima of the lock statistics and of [`SyncStats`], so
+    /// a measurement window (the latency run) reports its own maxima.
+    #[doc(hidden)]
+    pub fn reset_maxima(&self) {
+        self.locks.reset_maxima();
+        self.sync_stats.reset_maxima();
+    }
+
     /// Per lock class: hold-time histogram, maximum hold, maximum work per hold, and wait
     /// times (ADR 0019; all zero with `EngineConfig::lock_stats` off).
     pub fn lock_stats(&self) -> Vec<(LockClass, LockStatsSnapshot)> {

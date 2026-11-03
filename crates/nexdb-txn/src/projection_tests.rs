@@ -589,6 +589,26 @@ fn swaps_install_under_saturation() {
         deadline("rewrite");
         std::thread::yield_now();
     }
+    // A forced registration on purpose: before every attempt the hook commits 100 inserts
+    // (more than N = 64 entries behind), so the third attempt copies the whole tail.
+    let forced_before = stat(&e.sync_stats().forced_registrations);
+    let mut next = 100_000;
+    *s.hooks.before_register.lock().unwrap() = Some(Box::new(move |e| {
+        let mut tx = e.begin();
+        for k in next..next + 100 {
+            tx.insert(T, row(k, 0)).unwrap(); // new keys: no conflict with the writers
+        }
+        tx.commit().unwrap();
+        next += 100;
+    }));
+    assert!(e.swap_projection(&s, SwapRequest::Compact { requested: true }));
+    compactions += 1;
+    *s.hooks.before_register.lock().unwrap() = None;
+    assert!(
+        stat(&e.sync_stats().forced_registrations) > forced_before,
+        "the third attempt was forced"
+    );
+    deadline("forced compaction");
     // A handover attach under the same load, then GC prune installs.
     let (i, _) = e.create_index("i", T, ColumnId::ZERO).unwrap();
     while e.index_lifecycle(i) != Some(RepLifecycle::Attached) {
@@ -617,7 +637,14 @@ fn swaps_install_under_saturation() {
         stat(&st.max_registration_attempts) <= u64::from(REGISTRATION_ATTEMPTS),
         "at most 3 attempts per swap"
     );
-    assert!(stat(&st.max_follower_tail) <= 64);
+    // A forced tail is what arrived during the last catch-up round and the wait for the
+    // section: generously, four commits of every writer (17 writers, at most 300 rows each).
+    let bound = 17 * 300 * 4;
+    assert!(
+        stat(&st.max_forced_tail) <= bound,
+        "forced tail within {bound}"
+    );
+    assert!(stat(&st.max_follower_tail) <= bound);
     assert!(stat(&st.attaches) >= 2, "projection and index attached");
     eprintln!(
         "compactions {compactions}, retries {}, forced registrations {} (max tail {}), max rounds {}, priority waits {}, attach retries {}, prune installs {}",
