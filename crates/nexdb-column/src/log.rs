@@ -285,6 +285,33 @@ impl DeltaWriter {
         self.scratch = scratch;
     }
 
+    /// Appends entry `i` of `from` (any generation over any segment with the same column
+    /// types), re-encoding text against this generation's dictionary and arenas.
+    pub(crate) fn copy_entry(&mut self, from: &DeltaRoot, i: usize) {
+        let (row, ts) = from.entry(i);
+        let put = from.put(i);
+        let mut scratch = std::mem::take(&mut self.scratch);
+        scratch.clear();
+        if put {
+            for c in 0..self.types.len() {
+                let raw = from.raw(c, i).map(|raw| match self.types[c] {
+                    DataType::Text => {
+                        let s = from.text(c, raw);
+                        self.text_code(c, &s)
+                    }
+                    DataType::Json => {
+                        let j = from.json_value(raw);
+                        self.json.push(j) as u64
+                    }
+                    DataType::Int64 | DataType::Float64 | DataType::Bool => raw,
+                });
+                scratch.push(raw);
+            }
+        }
+        self.push(row, Timestamp::new(ts), put, &scratch);
+        self.scratch = scratch;
+    }
+
     /// The raw value of `v` in column `c`.
     fn encode(&mut self, c: usize, v: &Value) -> Option<u64> {
         match (self.types[c], v) {
