@@ -101,6 +101,10 @@ pub(crate) struct StorageCounters {
     pub flush_bytes: StdAtomicU64,
     /// Bytes of the run files installed compactions wrote (trivial moves write none).
     pub compaction_bytes: StdAtomicU64,
+    /// Installed compactions per kind (`Merge`, `TrivialMove`, `Gc`, `PushDown`).
+    pub compactions_by_kind: [StdAtomicU64; 4],
+    /// Bytes installed compactions wrote, per input level.
+    pub compaction_bytes_by_level: [StdAtomicU64; 7],
     pub run_merges: StdAtomicU64,
     pub corrupt_trees: StdAtomicU64,
     pub age_freezes: StdAtomicU64,
@@ -138,6 +142,24 @@ pub(crate) struct StorageCounters {
 }
 
 impl StorageCounters {
+    /// Counts an installed compaction of `kind` from input `level` that wrote `bytes`.
+    pub(crate) fn record_compaction(
+        &self,
+        kind: nexdb_lsm::compact::CompactionKind,
+        level: usize,
+        bytes: u64,
+    ) {
+        use nexdb_lsm::compact::CompactionKind;
+        let k = match kind {
+            CompactionKind::Merge => 0,
+            CompactionKind::TrivialMove => 1,
+            CompactionKind::Gc => 2,
+            CompactionKind::PushDown => 3,
+        };
+        self.compactions_by_kind[k].fetch_add(1, RELAXED);
+        self.compaction_bytes_by_level[level.min(6)].fetch_add(bytes, RELAXED);
+    }
+
     /// A root publication replaced `removed` memtable bytes by `added`.
     pub(crate) fn memtable_delta(&self, added: usize, removed: usize) {
         let d =
@@ -164,6 +186,10 @@ pub struct LsmStats {
     pub flush_bytes: u64,
     /// Bytes of the run files installed compactions wrote (trivial moves write none).
     pub compaction_bytes: u64,
+    /// Installed compactions per kind: merge, trivial move, GC rewrite, push-down.
+    pub compactions_by_kind: [u64; 4],
+    /// Bytes installed compactions wrote, per input level (L0 → L1 at index 0).
+    pub compaction_bytes_by_level: [u64; 7],
     /// Memtable run merges installed.
     pub run_merges: u64,
     /// Trees whose compaction met corrupt data and stopped (`corrupt_trees`).
@@ -211,6 +237,10 @@ impl StorageCounters {
             compactions: self.compactions.load(RELAXED),
             flush_bytes: self.flush_bytes.load(RELAXED),
             compaction_bytes: self.compaction_bytes.load(RELAXED),
+            compactions_by_kind: std::array::from_fn(|i| self.compactions_by_kind[i].load(RELAXED)),
+            compaction_bytes_by_level: std::array::from_fn(|i| {
+                self.compaction_bytes_by_level[i].load(RELAXED)
+            }),
             run_merges: self.run_merges.load(RELAXED),
             corrupt_trees: self.corrupt_trees.load(RELAXED),
             age_freezes: self.age_freezes.load(RELAXED),
