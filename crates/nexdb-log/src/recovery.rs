@@ -8,6 +8,7 @@ use crate::checkpoint::{
     Checkpointer, holds_data, load_checkpoint, newest_valid_manifest, parse_checkpoint_name,
     parse_manifest_name,
 };
+use crate::manifest::AnyManifest;
 use crate::probe::{Phase, PhaseProbe, mark};
 use crate::state::DurableState;
 use crate::vfs::Vfs;
@@ -44,11 +45,17 @@ pub(crate) fn recover(
 
     // 1. Choose the manifest.
     let names = vfs.list()?;
-    let Some(manifest) = newest_valid_manifest(vfs.as_ref(), &names)? else {
-        if holds_data(vfs.as_ref(), &names)? {
-            return Err(Error::ManifestMissing);
+    let manifest = match newest_valid_manifest(vfs.as_ref(), &names)? {
+        Some(AnyManifest::V1(m)) => m,
+        // Transitional until recovery v2 (Phase 13a item 4): this binary writes no format 2
+        // manifest yet.
+        Some(AnyManifest::V2(_)) => {
+            return Err(Error::Unsupported {
+                message: "manifest format 2 (recovery v2 is not implemented yet)".to_owned(),
+            });
         }
-        return Err(Error::NotADatabase);
+        None if holds_data(vfs.as_ref(), &names)? => return Err(Error::ManifestMissing),
+        None => return Err(Error::NotADatabase),
     };
     let newer_files: Vec<String> = names
         .iter()

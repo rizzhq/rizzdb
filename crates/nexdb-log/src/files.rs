@@ -1,0 +1,533 @@
+//! File ids, id-named data files and their common envelope (Phase 13a spec, "File ids and
+//! id-named files"; ADR 0018 as amended).
+//!
+//! Every data file of a format 2 database is named `<id:020>.<ext>` by a [`FileId`] that is
+//! never reused, starts with a 16-byte header (the kind's magic and the id) and is referenced
+//! by a manifest through a [`FileRef`] (id, length, footer CRC). System and table files end
+//! with the 32-byte [`SmallFooter`]; run files (Phase 13b) have their own footer with the same
+//! role. A file no durable manifest references is an orphan: id-named files are written in
+//! place, synced, and only a manifest makes them reachable.
+
+use nexdb_core::{Error, Result};
+
+use crate::vfs::{Vfs, VfsFile};
+
+/// A data file's identity; the file is named `<id:020>.<ext>`. Ids are never reused, and every
+/// id-named file that exists has an id below the `next_file_id` of a durable manifest (the id
+/// lease, ADR 0018 amendment 1). Id 0 names no file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FileId(pub u64);
+
+impl FileId {
+    /// The raw id.
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+/// The kind of an id-named file, which fixes its extension and header magic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FileKind {
+    /// The system component (`.sys`): catalog history and `next_txn_id`.
+    System,
+    /// A full-state table component (`.tbl`).
+    Table,
+    /// An LSM run (`.run`, Phase 13b).
+    Run,
+}
+
+impl FileKind {
+    /// Every kind.
+    pub const ALL: [FileKind; 3] = [FileKind::System, FileKind::Table, FileKind::Run];
+
+    /// The file name extension.
+    pub const fn ext(self) -> &'static str {
+        match self {
+            FileKind::System => "sys",
+            FileKind::Table => "tbl",
+            FileKind::Run => "run",
+        }
+    }
+
+    /// The header magic (bytes 0..8 of the file; the last byte is the format version).
+    pub const fn magic(self) -> [u8; 8] {
+        match self {
+            FileKind::System => *b"NXSYS\0\0\x01",
+            FileKind::Table => *b"NXTBL\0\0\x01",
+            FileKind::Run => *b"NXRUN\0\0\x01",
+        }
+    }
+}
+
+/// The name of file `id` of `kind`: `<id:020>.<ext>`.
+pub fn file_name(id: FileId, kind: FileKind) -> String {
+    format!("{:020}.{}", id.0, kind.ext())
+}
+
+/// The id and kind in an id-named file's name: exactly 20 decimal digits, `.`, a known
+/// extension. Any other name (manifests, WAL segments, P0 checkpoints, `.tmp`) is `None`.
+pub fn parse_file_name(name: &str) -> Option<(FileId, FileKind)> {
+    let (digits, ext) = name.split_once('.')?;
+    if digits.len() != 20 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let kind = FileKind::ALL.into_iter().find(|k| k.ext() == ext)?;
+    Some((FileId(digits.parse().ok()?), kind))
+}
+
+/// What a manifest records about a file: enough to detect a missing, truncated or replaced
+/// file without reading its body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FileRef {
+    /// The file's id (its name).
+    pub id: FileId,
+    /// The file's length in bytes.
+    pub len: u64,
+    /// The CRC stored in the file's footer (for small files [`SmallFooter`]'s `footer_crc`).
+    pub footer_crc: u32,
+}
+
+/// Ids a manifest leases at a time: `next_file_id` is the end of the lease, and the
+/// checkpointer writes a manifest extending it before handing out an id beyond it.
+pub const FILE_ID_LEASE: u64 = 1_024;
+
+/// Length of the common header: magic (8 bytes) and id (u64 LE).
+pub const HEADER_LEN: usize = 16;
+/// Length of the small-file footer.
+pub const SMALL_FOOTER_LEN: usize = 32;
+/// Magic of the small-file footer.
+pub const SMALL_FOOTER_MAGIC: [u8; 4] = *b"NXFT";
+
+/// The common 16-byte header of an id-named file.
+pub fn encode_header(kind: FileKind, id: FileId) -> [u8; HEADER_LEN] {
+    let mut out = [0; HEADER_LEN];
+    out[..8].copy_from_slice(&kind.magic());
+    out[8..].copy_from_slice(&id.0.to_le_bytes());
+    out
+}
+
+/// Checks a header against the expected kind and id; the error names the failed check.
+pub fn check_header(bytes: &[u8], kind: FileKind, id: FileId) -> std::result::Result<(), String> {
+    if bytes.len() < HEADER_LEN {
+        return Err("header truncated".to_owned());
+    }
+    if bytes[..8] != kind.magic() {
+        return Err("header magic".to_owned());
+    }
+    let found = u64::from_le_bytes(bytes[8..16].try_into().expect("8 bytes"));
+    if found != id.0 {
+        return Err(format!(
+            "header id {found} does not match the file id {}",
+            id.0
+        ));
+    }
+    Ok(())
+}
+
+/// The footer of system and table files (32 bytes at `len − 32`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SmallFooter {
+    /// Bytes between the header and the footer: `len = 16 + body_len + 32`.
+    pub body_len: u64,
+    /// System: catalog records; table: rows.
+    pub count: u64,
+    /// crc32c(header ‖ body).
+    pub body_crc: u32,
+}
+
+impl SmallFooter {
+    /// The footer bytes; the last four are the footer CRC over the first 28.
+    pub fn encode(&self) -> [u8; SMALL_FOOTER_LEN] {
+        let mut out = [0; SMALL_FOOTER_LEN];
+        out[0..8].copy_from_slice(&self.body_len.to_le_bytes());
+        out[8..16].copy_from_slice(&self.count.to_le_bytes());
+        out[16..20].copy_from_slice(&self.body_crc.to_le_bytes());
+        // 20..24 reserved, 0.
+        out[24..28].copy_from_slice(&SMALL_FOOTER_MAGIC);
+        let crc = crc32c::crc32c(&out[..28]);
+        out[28..32].copy_from_slice(&crc.to_le_bytes());
+        out
+    }
+
+    /// Decodes a footer, returning it with its `footer_crc`; the error names the failed check.
+    pub fn decode(bytes: &[u8]) -> std::result::Result<(SmallFooter, u32), String> {
+        let bytes: &[u8; SMALL_FOOTER_LEN] = bytes
+            .try_into()
+            .map_err(|_| "footer truncated".to_owned())?;
+        if bytes[24..28] != SMALL_FOOTER_MAGIC {
+            return Err("footer magic".to_owned());
+        }
+        let crc = u32::from_le_bytes(bytes[28..32].try_into().expect("4 bytes"));
+        if crc32c::crc32c(&bytes[..28]) != crc {
+            return Err("footer CRC".to_owned());
+        }
+        if bytes[20..24] != [0; 4] {
+            return Err("footer reserved bytes".to_owned());
+        }
+        let footer = SmallFooter {
+            body_len: u64::from_le_bytes(bytes[0..8].try_into().expect("8 bytes")),
+            count: u64::from_le_bytes(bytes[8..16].try_into().expect("8 bytes")),
+            body_crc: u32::from_le_bytes(bytes[16..20].try_into().expect("4 bytes")),
+        };
+        Ok((footer, crc))
+    }
+}
+
+/// The error for a referenced file that is not what its manifest recorded (Phase 13a spec: the
+/// name `CheckpointCorrupted` is kept for every component file).
+pub fn corrupted(file: &str, reason: impl Into<String>) -> Error {
+    Error::CheckpointCorrupted {
+        file: file.to_owned(),
+        reason: reason.into(),
+    }
+}
+
+/// Writes a small id-named file (system or table) in place: header, body, footer, `sync`.
+/// The caller syncs the directory before a manifest references the file. The body CRC is
+/// computed incrementally; the writer itself buffers nothing (callers append encoded chunks).
+pub struct SmallFileWriter {
+    file: Box<dyn VfsFile>,
+    name: String,
+    id: FileId,
+    body_len: u64,
+    crc: u32,
+}
+
+impl SmallFileWriter {
+    /// Creates `<id>.<ext>` and writes its header.
+    ///
+    /// # Panics
+    ///
+    /// For [`FileKind::Run`] (runs have their own footer, Phase 13b).
+    pub fn create(vfs: &dyn Vfs, kind: FileKind, id: FileId) -> Result<Self> {
+        assert!(kind != FileKind::Run, "runs are not small files");
+        let name = file_name(id, kind);
+        let mut file = vfs.create(&name)?;
+        let header = encode_header(kind, id);
+        file.append(&header)?;
+        Ok(Self {
+            file,
+            name,
+            id,
+            body_len: 0,
+            crc: crc32c::crc32c(&header),
+        })
+    }
+
+    /// The file's name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Appends body bytes.
+    pub fn append(&mut self, body: &[u8]) -> Result<()> {
+        self.file.append(body)?;
+        self.crc = crc32c::crc32c_append(self.crc, body);
+        self.body_len += body.len() as u64;
+        Ok(())
+    }
+
+    /// Appends the footer with `count`, syncs the file (metadata included: it is new) and
+    /// returns the reference a manifest records.
+    pub fn finish(mut self, count: u64) -> Result<FileRef> {
+        let footer = SmallFooter {
+            body_len: self.body_len,
+            count,
+            body_crc: self.crc,
+        };
+        let bytes = footer.encode();
+        self.file.append(&bytes)?;
+        self.file.sync()?;
+        Ok(FileRef {
+            id: self.id,
+            len: (HEADER_LEN + SMALL_FOOTER_LEN) as u64 + self.body_len,
+            footer_crc: u32::from_le_bytes(bytes[28..32].try_into().expect("4 bytes")),
+        })
+    }
+}
+
+/// A small file whose reference, footer and header were verified; the body is not read yet.
+pub struct VerifiedSmallFile {
+    /// The open file.
+    pub file: Box<dyn VfsFile>,
+    /// Its name.
+    pub name: String,
+    /// Its footer.
+    pub footer: SmallFooter,
+    header_crc: u32,
+}
+
+impl VerifiedSmallFile {
+    /// Reads the whole body and checks `body_crc` (system files; table files stream with
+    /// [`VerifiedSmallFile::read_body_at`] and check the CRC at the end).
+    pub fn read_body(&self) -> Result<Vec<u8>> {
+        let len = usize::try_from(self.footer.body_len)
+            .map_err(|_| corrupted(&self.name, "body length"))?;
+        let body = self.read_body_at(0, len)?;
+        let crc = crc32c::crc32c_append(self.header_crc(), &body);
+        if crc != self.footer.body_crc {
+            return Err(corrupted(&self.name, "body CRC"));
+        }
+        Ok(body)
+    }
+
+    /// Reads `len` body bytes at body offset `offset` (no CRC check).
+    pub fn read_body_at(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
+        if offset.saturating_add(len as u64) > self.footer.body_len {
+            return Err(corrupted(&self.name, "body read beyond its length"));
+        }
+        self.file.read_at(HEADER_LEN as u64 + offset, len)
+    }
+
+    /// The CRC of the header, the seed of `body_crc` for a streaming check.
+    pub fn header_crc(&self) -> u32 {
+        self.header_crc
+    }
+}
+
+/// Opens a small file a manifest references and checks, in order (Phase 13a spec): present in
+/// the listing `names`, `len` equal, footer magic and `footer_crc` valid and equal to the
+/// reference, header magic and id, and `16 + body_len + 32 == len`. Every failure is
+/// `CheckpointCorrupted` naming the file and the check.
+pub fn open_small_file(
+    vfs: &dyn Vfs,
+    names: &[String],
+    kind: FileKind,
+    r: &FileRef,
+) -> Result<VerifiedSmallFile> {
+    assert!(kind != FileKind::Run, "runs are not small files");
+    let name = file_name(r.id, kind);
+    if !names.contains(&name) {
+        return Err(corrupted(&name, "file missing"));
+    }
+    let file = vfs.open(&name)?;
+    let len = file.len()?;
+    if len != r.len {
+        return Err(corrupted(
+            &name,
+            format!("length {len}, manifest says {}", r.len),
+        ));
+    }
+    let min = (HEADER_LEN + SMALL_FOOTER_LEN) as u64;
+    if len < min {
+        return Err(corrupted(&name, "shorter than header and footer"));
+    }
+    let footer_bytes = file.read_at(len - SMALL_FOOTER_LEN as u64, SMALL_FOOTER_LEN)?;
+    let (footer, footer_crc) =
+        SmallFooter::decode(&footer_bytes).map_err(|e| corrupted(&name, e))?;
+    if footer_crc != r.footer_crc {
+        return Err(corrupted(&name, "footer CRC does not match the manifest"));
+    }
+    let header = file.read_at(0, HEADER_LEN)?;
+    check_header(&header, kind, r.id).map_err(|e| corrupted(&name, e))?;
+    if footer.body_len != len - min {
+        return Err(corrupted(&name, "footer body length"));
+    }
+    Ok(VerifiedSmallFile {
+        file,
+        name,
+        footer,
+        header_crc: crc32c::crc32c(&header),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sim::SimVfs;
+    use proptest::prelude::*;
+
+    #[test]
+    fn names_round_trip_and_reject_others() {
+        for kind in FileKind::ALL {
+            for id in [0, 1, 1_024, u64::MAX] {
+                let name = file_name(FileId(id), kind);
+                assert_eq!(name.len(), 24);
+                assert_eq!(parse_file_name(&name), Some((FileId(id), kind)));
+            }
+        }
+        for bad in [
+            "MANIFEST-00000000000000000001",
+            "wal-00000000000000000001.log",
+            "checkpoint-00000000000000000001.ckpt",
+            "0000000000000000001.sys",
+            "000000000000000000001.sys",
+            "00000000000000000001.ckpt",
+            "00000000000000000001.sys.tmp",
+            "0000000000000000000x.tbl",
+            "+0000000000000000001.tbl",
+            "99999999999999999999.run",
+        ] {
+            assert_eq!(parse_file_name(bad), None, "{bad}");
+        }
+    }
+
+    fn write(vfs: &SimVfs, kind: FileKind, id: u64, body: &[u8], count: u64) -> FileRef {
+        let mut w = SmallFileWriter::create(vfs, kind, FileId(id)).unwrap();
+        // Two appends: the CRC is incremental.
+        let (a, b) = body.split_at(body.len() / 2);
+        w.append(a).unwrap();
+        w.append(b).unwrap();
+        w.finish(count).unwrap()
+    }
+
+    fn open_and_read(vfs: &SimVfs, kind: FileKind, r: &FileRef) -> Result<(SmallFooter, Vec<u8>)> {
+        let f = open_small_file(vfs, &vfs.list()?, kind, r)?;
+        let body = f.read_body()?;
+        Ok((f.footer, body))
+    }
+
+    fn reason(e: Error) -> String {
+        match e {
+            Error::CheckpointCorrupted { reason, .. } => reason,
+            other => panic!("expected CheckpointCorrupted, got {other:?}"),
+        }
+    }
+
+    /// Replaces file `name`'s bytes.
+    fn rewrite(vfs: &SimVfs, name: &str, bytes: &[u8]) {
+        if vfs.list().unwrap().iter().any(|n| n == name) {
+            vfs.overwrite(name, bytes.to_vec());
+        } else {
+            let mut f = vfs.create(name).unwrap();
+            f.append(bytes).unwrap();
+            f.sync().unwrap();
+        }
+    }
+
+    proptest! {
+        #![proptest_config(nexdb_model::seed::proptest_config())]
+
+        /// System and table envelopes round-trip any body; every truncation and every
+        /// single-bit flip is detected (`CheckpointCorrupted`).
+        #[test]
+        fn envelope_round_trip_truncation_and_bit_flips(
+            body in prop::collection::vec(any::<u8>(), 0..64),
+            count in any::<u64>(),
+            id in 1u64..5_000,
+            table in any::<bool>(),
+        ) {
+            let kind = if table { FileKind::Table } else { FileKind::System };
+            let vfs = SimVfs::new(0);
+            let r = write(&vfs, kind, id, &body, count);
+            let name = file_name(FileId(id), kind);
+            prop_assert_eq!(r.len, (16 + body.len() + 32) as u64);
+            let (footer, read) = open_and_read(&vfs, kind, &r).unwrap();
+            prop_assert_eq!(footer.count, count);
+            prop_assert_eq!(&read, &body);
+            let bytes = vfs.open(&name).unwrap().read_all().unwrap();
+            for cut in 0..bytes.len() {
+                rewrite(&vfs, &name, &bytes[..cut]);
+                let detected = matches!(
+                    open_and_read(&vfs, kind, &r),
+                    Err(Error::CheckpointCorrupted { .. })
+                );
+                prop_assert!(detected, "cut {} undetected", cut);
+            }
+            for bit in 0..bytes.len() * 8 {
+                let mut flipped = bytes.clone();
+                flipped[bit / 8] ^= 1 << (bit % 8);
+                rewrite(&vfs, &name, &flipped);
+                let detected = matches!(
+                    open_and_read(&vfs, kind, &r),
+                    Err(Error::CheckpointCorrupted { .. })
+                );
+                prop_assert!(detected, "bit {} undetected", bit);
+            }
+        }
+    }
+
+    #[test]
+    fn each_check_is_named() {
+        let vfs = SimVfs::new(0);
+        let kind = FileKind::Table;
+        let r = write(&vfs, kind, 7, b"some body bytes", 3);
+        let name = file_name(FileId(7), kind);
+        let good = vfs.open(&name).unwrap().read_all().unwrap();
+
+        // Missing.
+        let other = FileRef { id: FileId(8), ..r };
+        assert_eq!(
+            reason(open_and_read(&vfs, kind, &other).unwrap_err()),
+            "file missing"
+        );
+        // Wrong kind: the name differs, so the file is missing.
+        assert_eq!(
+            reason(open_and_read(&vfs, FileKind::System, &r).unwrap_err()),
+            "file missing"
+        );
+        // Length.
+        let longer = FileRef {
+            len: r.len + 1,
+            ..r
+        };
+        assert!(reason(open_and_read(&vfs, kind, &longer).unwrap_err()).starts_with("length"));
+        // Footer CRC differs from the reference (a replaced file).
+        let replaced = FileRef {
+            footer_crc: r.footer_crc ^ 1,
+            ..r
+        };
+        assert_eq!(
+            reason(open_and_read(&vfs, kind, &replaced).unwrap_err()),
+            "footer CRC does not match the manifest"
+        );
+        // Footer magic and CRC.
+        let mut bad = good.clone();
+        let at = bad.len() - 8;
+        bad[at] ^= 1;
+        rewrite(&vfs, &name, &bad);
+        assert_eq!(
+            reason(open_and_read(&vfs, kind, &r).unwrap_err()),
+            "footer magic"
+        );
+        let mut bad = good.clone();
+        let at = bad.len() - 32;
+        bad[at] ^= 1;
+        rewrite(&vfs, &name, &bad);
+        assert_eq!(
+            reason(open_and_read(&vfs, kind, &r).unwrap_err()),
+            "footer CRC"
+        );
+        // Wrong id in the header: a file copied under another id's name, its footer intact.
+        let mut copy = good.clone();
+        rewrite(&vfs, &name, &copy);
+        let renamed = file_name(FileId(9), kind);
+        rewrite(&vfs, &renamed, &copy);
+        let as_nine = FileRef { id: FileId(9), ..r };
+        assert!(
+            reason(open_and_read(&vfs, kind, &as_nine).unwrap_err())
+                .starts_with("header id 7 does not match the file id 9")
+        );
+        // Header magic: a table file under a system name.
+        let sys = file_name(FileId(7), FileKind::System);
+        rewrite(&vfs, &sys, &copy);
+        assert_eq!(
+            reason(open_and_read(&vfs, FileKind::System, &r).unwrap_err()),
+            "header magic"
+        );
+        // Body CRC.
+        copy[HEADER_LEN] ^= 1;
+        rewrite(&vfs, &name, &copy);
+        assert_eq!(
+            reason(open_and_read(&vfs, kind, &r).unwrap_err()),
+            "body CRC"
+        );
+    }
+
+    #[test]
+    fn footer_decode_rejects_reserved_bytes() {
+        let mut bytes = SmallFooter {
+            body_len: 1,
+            count: 2,
+            body_crc: 3,
+        }
+        .encode();
+        bytes[20] = 1;
+        let crc = crc32c::crc32c(&bytes[..28]);
+        bytes[28..].copy_from_slice(&crc.to_le_bytes());
+        assert_eq!(
+            SmallFooter::decode(&bytes),
+            Err("footer reserved bytes".to_owned())
+        );
+    }
+}

@@ -9,6 +9,10 @@ use nexdb_core::{Error, Result, RowChunk, RowId, TableId, Timestamp};
 use crate::codec::{
     Reader, Writer, put_index_def, put_projection_def, put_row, put_row_id, put_table_def,
 };
+pub use crate::manifest::{
+    MANIFEST_MAGIC, Manifest, checkpoint_name, manifest_name, newest_valid_manifest,
+    parse_checkpoint_name, parse_manifest_name,
+};
 use crate::meta::DurableMeta;
 use crate::probe::{Phase, PhaseProbe, mark};
 use crate::state::DurableState;
@@ -17,106 +21,6 @@ use crate::wal::{list_segments, segment_holds_data};
 
 /// Checkpoint file magic (last byte = format version).
 pub const CHECKPOINT_MAGIC: [u8; 8] = *b"NXCKP\0\0\x01";
-/// Manifest file magic (last byte = format version).
-pub const MANIFEST_MAGIC: [u8; 8] = *b"NXMAN\0\0\x01";
-
-/// File name of the checkpoint at `ts`.
-pub fn checkpoint_name(ts: Timestamp) -> String {
-    format!("checkpoint-{:020}.ckpt", ts.get())
-}
-
-/// The timestamp in a checkpoint file name.
-pub fn parse_checkpoint_name(name: &str) -> Option<Timestamp> {
-    parse_number(name.strip_prefix("checkpoint-")?.strip_suffix(".ckpt")?).map(Timestamp::new)
-}
-
-/// File name of manifest `n`.
-pub fn manifest_name(n: u64) -> String {
-    format!("MANIFEST-{n:020}")
-}
-
-/// The number in a manifest file name.
-pub fn parse_manifest_name(name: &str) -> Option<u64> {
-    parse_number(name.strip_prefix("MANIFEST-")?)
-}
-
-fn parse_number(digits: &str) -> Option<u64> {
-    (digits.len() == 20 && digits.bytes().all(|b| b.is_ascii_digit()))
-        .then(|| digits.parse().ok())
-        .flatten()
-}
-
-/// A decoded, checksum-verified manifest.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Manifest {
-    /// Manifest number.
-    pub n: u64,
-    /// Checkpoint file name.
-    pub checkpoint: String,
-    /// Checkpoint timestamp.
-    pub checkpoint_ts: Timestamp,
-    /// Checkpoint file length.
-    pub checkpoint_len: u64,
-    /// CRC32C of the checkpoint file.
-    pub checkpoint_crc: u32,
-}
-
-impl Manifest {
-    fn encode(&self) -> Vec<u8> {
-        let mut w = Writer::new();
-        for b in MANIFEST_MAGIC {
-            w.u8(b);
-        }
-        w.u64(self.n);
-        w.str(&self.checkpoint);
-        w.u64(self.checkpoint_ts.get());
-        w.u64(self.checkpoint_len);
-        w.u32(self.checkpoint_crc);
-        let mut bytes = w.into_bytes();
-        let crc = crc32c::crc32c(&bytes);
-        bytes.extend_from_slice(&crc.to_le_bytes());
-        bytes
-    }
-
-    /// Decodes a manifest file; `None` if it is torn or invalid for `name`.
-    pub fn decode(name: &str, data: &[u8]) -> Option<Self> {
-        let (body, crc) = data.split_at_checked(data.len().checked_sub(4)?)?;
-        if crc32c::crc32c(body).to_le_bytes() != crc {
-            return None;
-        }
-        let mut r = Reader::new(body);
-        if r.bytes(8).ok()? != MANIFEST_MAGIC {
-            return None;
-        }
-        let m = Manifest {
-            n: r.u64().ok()?,
-            checkpoint: r.str().ok()?,
-            checkpoint_ts: Timestamp::new(r.u64().ok()?),
-            checkpoint_len: r.u64().ok()?,
-            checkpoint_crc: r.u32().ok()?,
-        };
-        r.finish().ok()?;
-        let consistent = parse_manifest_name(name) == Some(m.n)
-            && parse_checkpoint_name(&m.checkpoint) == Some(m.checkpoint_ts);
-        consistent.then_some(m)
-    }
-}
-
-/// The valid manifest with the highest number, if any.
-pub fn newest_valid_manifest(vfs: &dyn Vfs, names: &[String]) -> Result<Option<Manifest>> {
-    let mut manifests: Vec<_> = names
-        .iter()
-        .filter_map(|n| parse_manifest_name(n).map(|k| (k, n)))
-        .collect();
-    manifests.sort();
-    for (_, name) in manifests.into_iter().rev() {
-        if let Some(m) = Manifest::decode(name, &vfs.open(name)?.read_all()?) {
-            return Ok(Some(m));
-        }
-    }
-    Ok(None)
-}
-
 /// Loads and validates the checkpoint a manifest names.
 pub fn load_checkpoint(vfs: &dyn Vfs, m: &Manifest) -> Result<DurableState> {
     let corrupted = |reason: String| Error::CheckpointCorrupted {
@@ -532,9 +436,11 @@ mod tests {
                 segment_name(Timestamp::new(5))
             ]
         );
-        let m = newest_valid_manifest(&vfs, &vfs.list().unwrap())
-            .unwrap()
-            .unwrap();
+        let Some(crate::manifest::AnyManifest::V1(m)) =
+            newest_valid_manifest(&vfs, &vfs.list().unwrap()).unwrap()
+        else {
+            panic!("expected a format 1 manifest")
+        };
         assert_eq!(load_checkpoint(&vfs, &m).unwrap(), state_at(4));
         assert!(names_durable(&vfs));
     }

@@ -3,6 +3,8 @@
 
 pub mod checkpoint;
 pub mod codec;
+pub mod files;
+pub mod manifest;
 pub mod meta;
 pub mod probe;
 pub mod record;

@@ -1,0 +1,795 @@
+//! Manifest codec tests (Phase 13a test plan, "Manifest v2 codec").
+
+use super::*;
+use crate::sim::SimVfs;
+use proptest::collection::{btree_map, btree_set, vec};
+use proptest::prelude::*;
+
+// ---- strategies ------------------------------------------------------------------------------
+
+const NO_FILE: FileRef = FileRef {
+    id: FileId(0),
+    len: 0,
+    footer_crc: 0,
+};
+
+fn key(large: bool) -> BoxedStrategy<Vec<u8>> {
+    if large {
+        prop_oneof![
+            3 => vec(any::<u8>(), 0..6),
+            1 => vec(any::<u8>(), 1_000..1_100),
+        ]
+        .boxed()
+    } else {
+        vec(any::<u8>(), 0..6).boxed()
+    }
+}
+
+/// A run with `min_ts ≤ max_ts ≤ replay_from` and `min_key ≤ max_key`; its file id is assigned
+/// later.
+fn run(replay_from: u64, large: bool) -> impl Strategy<Value = RunRef> {
+    (
+        any::<u64>(),
+        any::<u64>(),
+        0..=replay_from,
+        0..=replay_from,
+        key(large),
+        key(large),
+        any::<u64>(),
+        any::<u32>(),
+    )
+        .prop_map(|(entries, data_bytes, a, b, k1, k2, len, crc)| RunRef {
+            file: FileRef {
+                id: FileId(0),
+                len,
+                footer_crc: crc,
+            },
+            entries,
+            data_bytes,
+            min_ts: Timestamp::new(a.min(b)),
+            max_ts: Timestamp::new(a.max(b)),
+            min_key: k1.clone().min(k2.clone()).into(),
+            max_key: k1.max(k2).into(),
+        })
+}
+
+/// A level ≥ 1: runs sorted by key, non-overlapping; some runs hold one key (`min == max`).
+fn deep_level(
+    replay_from: u64,
+    large: bool,
+    max_runs: usize,
+) -> impl Strategy<Value = Vec<RunRef>> {
+    (
+        btree_set(key(large), 0..2 * max_runs + 1),
+        vec(any::<bool>(), 2 * max_runs + 1),
+        vec(run(replay_from, large), 2 * max_runs + 1),
+    )
+        .prop_map(|(keys, singles, runs)| {
+            let keys: Vec<_> = keys.into_iter().collect();
+            let mut level = Vec::new();
+            let mut i = 0;
+            while i < keys.len() {
+                let mut r = runs[level.len()].clone();
+                let width = if singles[level.len()] || i + 1 == keys.len() {
+                    1
+                } else {
+                    2
+                };
+                r.min_key = keys[i].clone().into();
+                r.max_key = keys[i + width - 1].clone().into();
+                level.push(r);
+                i += width;
+            }
+            level
+        })
+}
+
+fn tree(replay_from: u64, large: bool, max_runs: usize) -> impl Strategy<Value = LsmTree> {
+    (1..=MAX_LSM_LEVELS).prop_flat_map(move |levels| {
+        let l0 = vec(run(replay_from, large), 0..=max_runs).prop_map(|mut v| {
+            v.sort_by_key(|r| std::cmp::Reverse(r.max_ts));
+            v
+        });
+        let deeper = vec(deep_level(replay_from, large, max_runs), levels - 1);
+        (l0, deeper).prop_map(|(l0, deeper)| LsmTree {
+            levels: std::iter::once(l0).chain(deeper).collect(),
+        })
+    })
+}
+
+fn component(large: bool, max_runs: usize) -> impl Strategy<Value = TableComponent> {
+    let full = (0u64..1_000, any::<u64>(), any::<u64>(), any::<u32>()).prop_map(
+        |(replay_from, next_sequence, len, crc)| {
+            TableComponent::FullState(FullStateEntry {
+                table: TableId::ZERO,
+                replay_from: Timestamp::new(replay_from),
+                next_sequence,
+                file: Some(FileRef {
+                    id: FileId(0),
+                    len,
+                    footer_crc: crc,
+                }),
+            })
+        },
+    );
+    let lsm = (0u64..1_000).prop_flat_map(move |replay_from| {
+        (
+            any::<u64>(),
+            any::<u64>(),
+            tree(replay_from, large, max_runs),
+            tree(replay_from, large, max_runs),
+        )
+            .prop_map(move |(next_sequence, live_bytes, rows, keys)| {
+                TableComponent::Lsm(LsmEntry {
+                    table: TableId::ZERO,
+                    replay_from: Timestamp::new(replay_from),
+                    next_sequence,
+                    live_bytes,
+                    rows,
+                    keys,
+                })
+            })
+    });
+    prop_oneof![full, lsm]
+}
+
+fn file_refs_mut(m: &mut ManifestV2) -> Vec<&mut FileRef> {
+    let mut out: Vec<&mut FileRef> = m.system.file.iter_mut().collect();
+    for c in m.tables.values_mut() {
+        match c {
+            TableComponent::FullState(e) => out.extend(e.file.iter_mut()),
+            TableComponent::Lsm(e) => out.extend(
+                e.rows
+                    .levels
+                    .iter_mut()
+                    .chain(e.keys.levels.iter_mut())
+                    .flatten()
+                    .map(|r| &mut r.file),
+            ),
+        }
+    }
+    out
+}
+
+/// A valid manifest of every entry kind; file ids are assigned in order from 1 with gaps.
+fn manifest(large: bool, max_tables: usize, max_runs: usize) -> impl Strategy<Value = ManifestV2> {
+    (
+        1u64..1_000_000,
+        0u64..1_000,
+        any::<u64>(),
+        any::<u32>(),
+        btree_map(0u32..64, component(large, max_runs), 0..=max_tables),
+        btree_map(
+            (any::<bool>(), 0u32..64),
+            Just(DerivedState::RebuildRequired),
+            0..5,
+        ),
+        vec(0u64..4, 1_000),
+        0u64..2_000,
+    )
+        .prop_map(
+            |(n, checkpoint_ts, sys_len, sys_crc, tables, derived, gaps, lease)| {
+                let mut m = ManifestV2 {
+                    n,
+                    checkpoint_ts: Timestamp::new(checkpoint_ts),
+                    next_file_id: FileId(0),
+                    system: SystemEntry {
+                        replay_from: Timestamp::new(checkpoint_ts),
+                        file: Some(FileRef {
+                            id: FileId(0),
+                            len: sys_len,
+                            footer_crc: sys_crc,
+                        }),
+                    },
+                    tables: tables
+                        .into_iter()
+                        .map(|(t, mut c)| {
+                            let t = TableId::new(t);
+                            match &mut c {
+                                TableComponent::FullState(e) => e.table = t,
+                                TableComponent::Lsm(e) => e.table = t,
+                            }
+                            (t, c)
+                        })
+                        .collect(),
+                    derived: derived
+                        .into_iter()
+                        .map(|((index, id), s)| {
+                            let k = if index {
+                                RepKey::Index(IndexId::new(id))
+                            } else {
+                                RepKey::Projection(ProjectionId::new(id))
+                            };
+                            (k, s)
+                        })
+                        .collect(),
+                };
+                let mut next = 1;
+                for (i, f) in file_refs_mut(&mut m).into_iter().enumerate() {
+                    next += gaps[i % gaps.len()];
+                    f.id = FileId(next);
+                    next += 1;
+                }
+                m.next_file_id = FileId(next + lease);
+                m
+            },
+        )
+}
+
+fn name(m: &ManifestV2) -> String {
+    manifest_name(m.n)
+}
+
+fn small_config(cases: u32) -> ProptestConfig {
+    ProptestConfig {
+        cases,
+        ..nexdb_model::seed::proptest_config()
+    }
+}
+
+proptest! {
+    #![proptest_config(nexdb_model::seed::proptest_config())]
+
+    /// Every kind (system, full-state, LSM trees with 1–7 levels and empty and large keys,
+    /// derived) round-trips; `AnyManifest` dispatches on the magic.
+    #[test]
+    fn manifest_v2_round_trips(m in manifest(true, 6, 4)) {
+        let bytes = m.encode().map_err(TestCaseError::fail)?;
+        prop_assert_eq!(ManifestV2::decode_checked(&name(&m), &bytes), Ok(m.clone()));
+        prop_assert_eq!(AnyManifest::decode(&name(&m), &bytes), Some(AnyManifest::V2(m.clone())));
+        prop_assert_eq!(ManifestV2::decode(&manifest_name(m.n + 1), &bytes), None);
+        let files: Vec<_> = m.files().collect();
+        prop_assert_eq!(files.len(), file_refs_mut(&mut m.clone()).len());
+        let min = m.tables.values().map(TableComponent::replay_from).chain([m.checkpoint_ts]).min();
+        prop_assert_eq!(Some(m.min_replay_from()), min);
+    }
+}
+
+proptest! {
+    #![proptest_config(small_config(24))]
+
+    /// Every truncation and every single-bit flip of a manifest is rejected.
+    #[test]
+    fn manifest_v2_truncations_and_bit_flips_are_rejected(m in manifest(false, 3, 2)) {
+        let bytes = m.encode().map_err(TestCaseError::fail)?;
+        let name = name(&m);
+        for cut in 0..bytes.len() {
+            prop_assert_eq!(AnyManifest::decode(&name, &bytes[..cut]), None, "cut {}", cut);
+        }
+        for bit in 0..bytes.len() * 8 {
+            let mut flipped = bytes.clone();
+            flipped[bit / 8] ^= 1 << (bit % 8);
+            prop_assert_eq!(AnyManifest::decode(&name, &flipped), None, "bit {}", bit);
+        }
+    }
+}
+
+// ---- crafted rule violations -----------------------------------------------------------------
+
+/// A small valid manifest: system, one full-state table, one LSM table with two levels, and two
+/// derived entries.
+fn base() -> ManifestV2 {
+    let run = |id: u64, min_ts: u64, max_ts: u64, min_key: &[u8], max_key: &[u8]| RunRef {
+        file: FileRef {
+            id: FileId(id),
+            len: 100,
+            footer_crc: 7,
+        },
+        entries: 3,
+        data_bytes: 30,
+        min_ts: Timestamp::new(min_ts),
+        max_ts: Timestamp::new(max_ts),
+        min_key: min_key.into(),
+        max_key: max_key.into(),
+    };
+    let lsm = LsmEntry {
+        table: TableId::new(4),
+        replay_from: Timestamp::new(20),
+        next_sequence: 9,
+        live_bytes: 500,
+        rows: LsmTree {
+            levels: vec![
+                vec![run(3, 15, 20, b"b", b"x"), run(4, 1, 14, b"a", b"z")],
+                vec![run(5, 1, 5, b"a", b"c"), run(6, 1, 5, b"d", b"f")],
+            ],
+        },
+        keys: LsmTree::default(),
+    };
+    ManifestV2 {
+        n: 5,
+        checkpoint_ts: Timestamp::new(10),
+        next_file_id: FileId(100),
+        system: SystemEntry {
+            replay_from: Timestamp::new(10),
+            file: Some(FileRef {
+                id: FileId(1),
+                len: 48,
+                footer_crc: 1,
+            }),
+        },
+        tables: BTreeMap::from([
+            (
+                TableId::new(2),
+                TableComponent::FullState(FullStateEntry {
+                    table: TableId::new(2),
+                    replay_from: Timestamp::new(8),
+                    next_sequence: 4,
+                    file: Some(FileRef {
+                        id: FileId(2),
+                        len: 48,
+                        footer_crc: 2,
+                    }),
+                }),
+            ),
+            (TableId::new(4), TableComponent::Lsm(lsm)),
+        ]),
+        derived: BTreeMap::from([
+            (
+                RepKey::Projection(ProjectionId::new(1)),
+                DerivedState::RebuildRequired,
+            ),
+            (
+                RepKey::Index(IndexId::new(0)),
+                DerivedState::RebuildRequired,
+            ),
+        ]),
+    }
+}
+
+/// The fixed part and the entries of a serialized manifest.
+struct Parts {
+    fixed: Vec<u8>,
+    entries: Vec<(u8, u8, Vec<u8>)>,
+}
+
+fn split(m: &ManifestV2) -> Parts {
+    let bytes = m.serialize();
+    let fixed = bytes[..FIXED_LEN].to_vec();
+    let mut r = Reader::new(&bytes[FIXED_LEN..bytes.len() - 4]);
+    let mut entries = Vec::new();
+    while r.remaining() > 0 {
+        let kind = r.u8().unwrap();
+        let version = r.u8().unwrap();
+        let len = r.u32().unwrap() as usize;
+        entries.push((kind, version, r.bytes(len).unwrap().to_vec()));
+    }
+    Parts { fixed, entries }
+}
+
+/// Reassembles parts with `entry_count = entries.len()` and a valid CRC.
+fn join(p: &Parts) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.raw(&p.fixed[..FIXED_LEN - 4]);
+    w.len(p.entries.len());
+    for (kind, version, body) in &p.entries {
+        put_entry(&mut w, *kind, *version, body);
+    }
+    seal(w)
+}
+
+fn resealed(mut bytes: Vec<u8>) -> Vec<u8> {
+    bytes.truncate(bytes.len() - 4);
+    let crc = crc32c::crc32c(&bytes);
+    bytes.extend_from_slice(&crc.to_le_bytes());
+    bytes
+}
+
+#[track_caller]
+fn rejects(bytes: &[u8], rule: &str) {
+    let name = manifest_name(5);
+    match ManifestV2::decode_checked(&name, bytes) {
+        Ok(_) => panic!("accepted; expected {rule:?}"),
+        Err(e) => assert!(e.contains(rule), "rule {e:?}, expected {rule:?}"),
+    }
+    assert_eq!(ManifestV2::decode(&name, bytes), None);
+    assert_eq!(AnyManifest::decode(&name, bytes), None);
+}
+
+/// Serializes a manifest that breaks an in-memory rule, bypassing `encode`'s check.
+#[track_caller]
+fn rejects_struct(m: &ManifestV2, rule: &str) {
+    let err = m.encode().expect_err("encode must refuse");
+    assert!(err.contains(rule), "encode rule {err:?}, expected {rule:?}");
+    rejects(&m.serialize(), rule);
+}
+
+fn lsm_mut(m: &mut ManifestV2) -> &mut LsmEntry {
+    match m.tables.get_mut(&TableId::new(4)) {
+        Some(TableComponent::Lsm(e)) => e,
+        _ => unreachable!(),
+    }
+}
+
+#[test]
+fn base_is_valid() {
+    let m = base();
+    let bytes = m.encode().unwrap();
+    assert_eq!(
+        ManifestV2::decode_checked(&manifest_name(5), &bytes),
+        Ok(m.clone())
+    );
+    let p = split(&m);
+    assert_eq!(join(&p), bytes);
+    assert_eq!(p.entries.len(), 5);
+    assert_eq!(m.min_replay_from(), Timestamp::new(8));
+    let ids: Vec<u64> = m.files().map(|f| f.id.0).collect();
+    assert_eq!(ids, [1, 2, 3, 4, 5, 6]);
+}
+
+#[test]
+fn byte_level_rules_are_named() {
+    let m = base();
+    let good = m.encode().unwrap();
+
+    rejects(&vec![0; MAX_MANIFEST_LEN + 1], "above 64 MiB");
+    rejects(&good[..FIXED_LEN], "torn");
+    let mut bad = good.clone();
+    *bad.last_mut().unwrap() ^= 1;
+    rejects(&bad, "CRC mismatch");
+    let mut bad = good.clone();
+    bad[7] = 3;
+    rejects(&resealed(bad), "magic");
+    assert_eq!(
+        ManifestV2::decode_checked(&manifest_name(6), &good).unwrap_err(),
+        "number 5 differs from the name \"MANIFEST-00000000000000000006\""
+    );
+
+    let mut p = split(&m);
+    p.entries[1].0 = 5;
+    rejects(&join(&p), "entry 1: unknown kind 5");
+    let mut p = split(&m);
+    p.entries[1].1 = 2;
+    rejects(&join(&p), "entry 1: unknown kind_version 2 of kind 2");
+    let mut p = split(&m);
+    p.entries[2].2.push(0);
+    rejects(&join(&p), "entry 2: body not consumed exactly");
+    let mut p = split(&m);
+    p.entries[4].2.pop();
+    rejects(&join(&p), "entry 4: unexpected end of input");
+    // body_len past the end: the last entry claims one byte more.
+    let mut bad = good.clone();
+    bad.truncate(bad.len() - 4);
+    let last = split(&m).entries[4].2.len();
+    let at = bad.len() - last - 4;
+    bad[at..at + 4].copy_from_slice(&(last as u32 + 1).to_le_bytes());
+    rejects(&seal_raw(bad), "entry 4: body_len exceeds the manifest");
+    // entry_count one less than the entries present.
+    let mut bad = good.clone();
+    bad[32..36].copy_from_slice(&4u32.to_le_bytes());
+    rejects(&resealed(bad), "bytes after the last entry");
+
+    // System entry: missing, not first, twice.
+    let mut p = split(&m);
+    p.entries.clear();
+    rejects(&join(&p), "system entry missing");
+    let mut p = split(&m);
+    p.entries.swap(0, 1);
+    rejects(&join(&p), "entry 0: system entry not first");
+    let mut p = split(&m);
+    p.entries.retain(|e| e.0 != KIND_SYSTEM);
+    rejects(&join(&p), "system entry not first");
+    let mut p = split(&m);
+    let sys = p.entries[0].clone();
+    p.entries.insert(1, sys);
+    rejects(&join(&p), "entry 1: more than one system entry");
+
+    // Order of tables and derived entries.
+    let mut p = split(&m);
+    p.entries.swap(1, 2);
+    rejects(
+        &join(&p),
+        "entry 2: table entries not strictly ascending by table id",
+    );
+    let mut p = split(&m);
+    let t = p.entries[1].clone();
+    p.entries.insert(2, t);
+    rejects(
+        &join(&p),
+        "entry 2: table entries not strictly ascending by table id",
+    );
+    let mut p = split(&m);
+    p.entries.swap(3, 4);
+    rejects(
+        &join(&p),
+        "entry 4: derived entries not strictly ascending by (rep, id)",
+    );
+    let mut p = split(&m);
+    let d = p.entries[3].clone();
+    p.entries.insert(4, d);
+    rejects(
+        &join(&p),
+        "entry 4: derived entries not strictly ascending by (rep, id)",
+    );
+    let mut p = split(&m);
+    let t = p.entries.remove(2);
+    p.entries.push(t);
+    rejects(&join(&p), "entry 4: table entry after a derived entry");
+    let mut p = split(&m);
+    p.entries[3].2[0] = 3;
+    rejects(&join(&p), "entry 3: derived entry: unknown rep 3");
+    let mut p = split(&m);
+    p.entries[3].2[5] = 0;
+    rejects(&join(&p), "entry 3: derived entry: unknown state 0");
+
+    // A level count outside 1..=7 cannot be built through `LsmTree` encoding of the struct for
+    // 8+ levels in the reader (it stops at the count): patch the byte.
+    let mut p = split(&m);
+    let lsm_body = &mut p.entries[2].2;
+    let level_count_at = 4 + 8 + 8 + 8;
+    assert_eq!(lsm_body[level_count_at], 2);
+    lsm_body[level_count_at] = 0;
+    rejects(
+        &join(&p),
+        "LSM table 4 rows tree: level_count 0 outside 1..=7",
+    );
+    let mut p = split(&m);
+    p.entries[2].2[level_count_at] = 8;
+    rejects(
+        &join(&p),
+        "LSM table 4 rows tree: level_count 8 outside 1..=7",
+    );
+}
+
+fn seal_raw(bytes: Vec<u8>) -> Vec<u8> {
+    let crc = crc32c::crc32c(&bytes);
+    let mut out = bytes;
+    out.extend_from_slice(&crc.to_le_bytes());
+    out
+}
+
+#[test]
+fn structural_rules_are_named() {
+    let mut m = base();
+    m.system.replay_from = Timestamp::new(9);
+    rejects_struct(&m, "system replay_from 9 differs from checkpoint_ts 10");
+
+    // Review 13a-2.1: entries without a file are never encoded, and id 0 is invalid.
+    let mut m = base();
+    m.system.file = None;
+    assert_eq!(m.encode().unwrap_err(), "system entry without a file");
+    rejects(&m.serialize(), "file id 0");
+    let mut m = base();
+    if let Some(TableComponent::FullState(e)) = m.tables.get_mut(&TableId::new(2)) {
+        e.file = None;
+    }
+    assert_eq!(
+        m.encode().unwrap_err(),
+        "full-state entry of table 2 without a file"
+    );
+    rejects(&m.serialize(), "file id 0");
+    let mut m = base();
+    m.system.file = Some(NO_FILE);
+    rejects_struct(&m, "file id 0");
+    let mut m = base();
+    lsm_mut(&mut m).rows.levels[1][0].file.id = FileId(0);
+    rejects_struct(&m, "file id 0");
+
+    let mut m = base();
+    m.next_file_id = FileId(6);
+    rejects_struct(&m, "file id 6 not below next_file_id 6");
+    let mut m = base();
+    lsm_mut(&mut m).keys.levels[0].push(lsm_mut(&mut base()).rows.levels[0][0].clone());
+    rejects_struct(&m, "file id 3 referenced twice");
+    let mut m = base();
+    if let Some(TableComponent::FullState(e)) = m.tables.get_mut(&TableId::new(2)) {
+        e.file.as_mut().unwrap().id = FileId(1);
+    }
+    rejects_struct(&m, "file id 1 referenced twice");
+
+    // LSM trees.
+    let mut m = base();
+    lsm_mut(&mut m).rows.levels[0].swap(0, 1);
+    rejects_struct(&m, "LSM table 4 rows tree: level 0: max_ts increases");
+    let mut m = base();
+    lsm_mut(&mut m).rows.levels[1].swap(0, 1);
+    rejects_struct(
+        &m,
+        "LSM table 4 rows tree: level 1: runs not sorted by key or overlapping",
+    );
+    let mut m = base();
+    lsm_mut(&mut m).rows.levels[1][0].max_key = b"d".as_slice().into();
+    rejects_struct(
+        &m,
+        "LSM table 4 rows tree: level 1: runs not sorted by key or overlapping",
+    );
+    let mut m = base();
+    lsm_mut(&mut m).rows.levels[1][1].min_key = b"g".as_slice().into();
+    rejects_struct(
+        &m,
+        "LSM table 4 rows tree: level 1: run 6 min_key above max_key",
+    );
+    let mut m = base();
+    lsm_mut(&mut m).rows.levels[0][1].min_ts = Timestamp::new(15);
+    rejects_struct(
+        &m,
+        "LSM table 4 rows tree: level 0: run 4 min_ts above max_ts",
+    );
+    let mut m = base();
+    lsm_mut(&mut m).replay_from = Timestamp::new(19);
+    rejects_struct(
+        &m,
+        "LSM table 4 rows tree: level 0: run 3 max_ts above replay_from",
+    );
+    let mut m = base();
+    lsm_mut(&mut m).keys.levels.clear();
+    rejects_struct(&m, "LSM table 4 keys tree: level_count 0 outside 1..=7");
+    let mut m = base();
+    lsm_mut(&mut m).keys.levels = vec![Vec::new(); 8];
+    rejects_struct(&m, "LSM table 4 keys tree: level_count 8 outside 1..=7");
+
+    // Empty and equal keys are valid; a full-state `replay_from` above `checkpoint_ts` too
+    // (13b flushes raise LSM entries past it; no rule bounds it).
+    let mut m = base();
+    lsm_mut(&mut m).rows.levels[1][0].min_key = Box::default();
+    lsm_mut(&mut m).rows.levels[1][1].min_key = b"f".as_slice().into();
+    let bytes = m.encode().unwrap();
+    assert_eq!(ManifestV2::decode(&manifest_name(5), &bytes), Some(m));
+}
+
+#[test]
+fn newest_valid_manifest_spans_both_formats() {
+    let vfs = SimVfs::new(0);
+    let write = |n: u64, bytes: &[u8]| {
+        let mut f = vfs.create(&manifest_name(n)).unwrap();
+        f.append(bytes).unwrap();
+    };
+    let v1 = Manifest {
+        n: 1,
+        checkpoint: checkpoint_name(Timestamp::new(3)),
+        checkpoint_ts: Timestamp::new(3),
+        checkpoint_len: 10,
+        checkpoint_crc: 4,
+    };
+    write(1, &v1.encode());
+    let mut v2 = base();
+    v2.n = 2;
+    write(2, &v2.encode().unwrap());
+    // 3: valid CRC, broken rule; 4: torn.
+    let mut broken = base();
+    broken.n = 3;
+    broken.next_file_id = FileId(2);
+    write(3, &broken.serialize());
+    let mut torn = base();
+    torn.n = 4;
+    let bytes = torn.encode().unwrap();
+    write(4, &bytes[..bytes.len() - 1]);
+
+    let found = |vfs: &SimVfs| newest_valid_manifest(vfs, &vfs.list().unwrap()).unwrap();
+    let m = found(&vfs).unwrap();
+    assert_eq!(m, AnyManifest::V2(v2.clone()));
+    assert_eq!((m.n(), m.checkpoint_ts()), (2, Timestamp::new(10)));
+    vfs.remove(&manifest_name(2)).unwrap();
+    let m = found(&vfs).unwrap();
+    assert_eq!(m, AnyManifest::V1(v1));
+    assert_eq!((m.n(), m.checkpoint_ts()), (1, Timestamp::new(3)));
+    vfs.remove(&manifest_name(1)).unwrap();
+    assert_eq!(found(&vfs), None);
+}
+
+// ---- edits -----------------------------------------------------------------------------------
+
+fn run_ref(id: u64, max_ts: u64) -> RunRef {
+    RunRef {
+        file: FileRef {
+            id: FileId(id),
+            len: 64,
+            footer_crc: 0,
+        },
+        entries: 1,
+        data_bytes: 1,
+        min_ts: Timestamp::new(1),
+        max_ts: Timestamp::new(max_ts),
+        min_key: b"k".as_slice().into(),
+        max_key: b"k".as_slice().into(),
+    }
+}
+
+#[test]
+fn edits_apply_to_the_current_entry() {
+    let t = TableId::new(4);
+    let full = TableComponent::FullState(FullStateEntry {
+        table: t,
+        replay_from: Timestamp::new(5),
+        next_sequence: 7,
+        file: Some(FileRef {
+            id: FileId(9),
+            len: 48,
+            footer_crc: 0,
+        }),
+    });
+
+    // Replace: full-state only, same table, never over an LSM entry.
+    let edit = ComponentEdit::Replace(full.clone());
+    assert_eq!(edit.apply(t, None), Ok(full.clone()));
+    assert_eq!(edit.apply(t, Some(&full)), Ok(full.clone()));
+    assert!(edit.apply(TableId::new(5), None).is_err());
+    let lsm = ComponentEdit::AddL0Runs {
+        rows: vec![],
+        keys: vec![],
+        ts: Timestamp::new(3),
+        next_sequence: 1,
+        live_bytes: 0,
+    }
+    .apply(t, None)
+    .unwrap();
+    assert!(edit.apply(t, Some(&lsm)).is_err());
+    assert!(ComponentEdit::Replace(lsm.clone()).apply(t, None).is_err());
+
+    // RaiseReplayFrom: max of both fields, files kept; needs an entry.
+    let raise = |ts, next_sequence| ComponentEdit::RaiseReplayFrom {
+        ts: Timestamp::new(ts),
+        next_sequence,
+    };
+    let raised = raise(8, 6).apply(t, Some(&full)).unwrap();
+    assert_eq!(raised.replay_from(), Timestamp::new(8));
+    assert_eq!(raised.next_sequence(), 7);
+    assert_eq!(
+        raised.files().collect::<Vec<_>>(),
+        full.files().collect::<Vec<_>>()
+    );
+    let lowered = raise(2, 9).apply(t, Some(&full)).unwrap();
+    assert_eq!(
+        (lowered.replay_from(), lowered.next_sequence()),
+        (Timestamp::new(5), 9)
+    );
+    assert!(raise(8, 6).apply(t, None).is_err());
+
+    // AddL0Runs: creates the entry, runs listed oldest first end up newest first; a later edit
+    // goes in front of the earlier one.
+    let add = |rows: Vec<RunRef>, keys: Vec<RunRef>, ts| ComponentEdit::AddL0Runs {
+        rows,
+        keys,
+        ts: Timestamp::new(ts),
+        next_sequence: ts * 10,
+        live_bytes: ts * 100,
+    };
+    let first = add(vec![run_ref(1, 3), run_ref(2, 4)], vec![run_ref(3, 4)], 4)
+        .apply(t, None)
+        .unwrap();
+    let second = add(vec![run_ref(4, 6)], vec![], 6)
+        .apply(t, Some(&first))
+        .unwrap();
+    let TableComponent::Lsm(e) = &second else {
+        panic!("not LSM")
+    };
+    let ids = |level: &[RunRef]| level.iter().map(|r| r.file.id.0).collect::<Vec<_>>();
+    assert_eq!(ids(&e.rows.levels[0]), [4, 2, 1]);
+    assert_eq!(ids(&e.keys.levels[0]), [3]);
+    assert_eq!(
+        (e.replay_from, e.next_sequence, e.live_bytes),
+        (Timestamp::new(6), 60, 600)
+    );
+    assert!(raise(9, 0).apply(t, Some(&second)).is_ok());
+    // A run newer than the edit's point breaks the tree rule; L0 runs never go to full-state.
+    assert!(
+        add(vec![run_ref(5, 7)], vec![], 6)
+            .apply(t, Some(&second))
+            .is_err()
+    );
+    assert!(
+        add(vec![run_ref(5, 3)], vec![], 6)
+            .apply(t, Some(&full))
+            .is_err()
+    );
+
+    // The applied entries encode in a manifest.
+    let m = ManifestV2 {
+        n: 1,
+        checkpoint_ts: Timestamp::ZERO,
+        next_file_id: FileId(10),
+        system: SystemEntry {
+            replay_from: Timestamp::ZERO,
+            file: Some(FileRef {
+                id: FileId(8),
+                len: 48,
+                footer_crc: 0,
+            }),
+        },
+        tables: BTreeMap::from([(t, second)]),
+        derived: BTreeMap::new(),
+    };
+    assert_eq!(
+        ManifestV2::decode(&manifest_name(1), &m.encode().unwrap()),
+        Some(m)
+    );
+}
