@@ -341,8 +341,15 @@ fn a_checkpoint_with_frozen_memtables_and_a_clean_table_crashed_at_every_operati
             let _ = e.checkpoint();
         },
         &|e| {
-            assert_eq!(e.lsm_status(TableId::ZERO).unwrap().frozen, 0);
-            assert_eq!(lsm_entry(e, TableId::ZERO).replay_from, e.visible_ts());
+            let status = e.lsm_status(TableId::ZERO).unwrap();
+            assert_eq!(status.frozen, 0);
+            // Work item 9: the small active memtable (one commit after the second freeze)
+            // stays in the WAL; the entry stands at the second freeze point.
+            assert!(status.active_since.is_some());
+            assert_eq!(
+                lsm_entry(e, TableId::ZERO).replay_from.get(),
+                e.visible_ts().get() - 1
+            );
         },
     );
 }

@@ -72,6 +72,12 @@ pub struct CheckpointTicket {
     /// Opaque to the engine; the authority's own capture identity (full-state authorities:
     /// 0; 13b: the frozen memtable).
     pub token: u64,
+    /// The component's active memtable holds commits at or below `C` that only the WAL has
+    /// (Phase 13b work item 9: a checkpoint does not force the flush of a small LSM memtable).
+    /// The checkpoint must not raise its `replay_from` to `C`: a clean ticket is carried
+    /// forward unchanged, and a dirty one's `write_checkpoint` returns an edit that keeps it.
+    /// Full-state authorities: always `false`.
+    pub keeps_wal: bool,
 }
 
 /// Id allocation through the manifest mutex for a component writer, and the record of the
@@ -254,6 +260,7 @@ impl DurableComponent {
             next_sequence,
             dirty,
             token: 0,
+            keeps_wal: false,
         }
     }
 

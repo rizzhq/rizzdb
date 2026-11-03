@@ -116,6 +116,12 @@ impl Fixture {
             let edit = self.lsm.write_checkpoint(&ticket, c, &mut files).unwrap();
             assert!(files.created().is_empty(), "flush outputs are the flush's");
             edit
+        } else if ticket.keeps_wal {
+            // The engine's carry-forward of a ticket that keeps the WAL (work item 9).
+            ComponentEdit::RaiseReplayFrom {
+                ts: Timestamp::ZERO,
+                next_sequence: 0,
+            }
         } else {
             ComponentEdit::RaiseReplayFrom {
                 ts: c,
@@ -416,8 +422,10 @@ fn run_equivalence(seed: u64, steps: usize) -> BTreeMap<&'static str, usize> {
         assert!(kinds.contains_key(k), "seed {seed}: no {k} in {kinds:?}");
     }
     // A reopen from the final manifest entry reads what the authority reads at the entry's
-    // replay point once the memtables are flushed: checkpoint (flushing every frozen memtable),
-    // then compare the reopened authority at the checkpoint.
+    // replay point once the memtables are flushed: freeze (a checkpoint keeps a small active
+    // memtable in the WAL, work item 9), checkpoint (flushing every frozen memtable), then
+    // compare the reopened authority at the checkpoint.
+    f.lsm.freeze();
     f.checkpoint(f.lsm.committed_next.load(Ordering::Relaxed));
     let reopened = f.reopen();
     let c = f.lsm.coverage().upper;
@@ -815,6 +823,218 @@ fn the_dirty_rule_follows_entries_frozen_and_uninstalled_runs() {
     g.install(&edit);
     assert_eq!(g.lsm.status().uninstalled, 0);
     assert_eq!(g.reopen().get(ts(1), row_id(s)).unwrap(), Some(row(1, 1)));
+}
+
+/// Work item 9 ("Write amplification with checkpoints", rule A): after the storage starts, a
+/// checkpoint leaves a small active memtable of a table with an entry active and carries the
+/// entry unchanged (the WAL keeps the memtable); frozen memtables at or below `C` are still
+/// flushed with their own installs; the memtable is frozen at the WAL bound, for an entry-less
+/// table and before the storage starts.
+#[test]
+fn checkpoints_keep_small_memtables_in_the_wal() {
+    let f = Fixture::new(roomy());
+    let wal = Arc::new(std::sync::atomic::AtomicU64::new(1_000));
+    f.env.wal.set(wal.clone()).unwrap();
+    let reference = RefAuthority::new(def(), ts(0), 0, f.locks.clone());
+    let put_at = |t: u64, k: i64| {
+        let s = reference.allocate_sequence();
+        f.lsm.allocate_sequence();
+        commit(
+            &[&f.lsm, &reference],
+            &reference,
+            ts(t),
+            &[put(s, row(k, t))],
+        );
+        s
+    };
+    // An entry-less table freezes its memtable at the creating checkpoint.
+    let s1 = put_at(1, 1);
+    let ticket = f.lsm.begin_checkpoint(ts(1), 1);
+    assert!(ticket.dirty && !ticket.keeps_wal, "{ticket:?}");
+    assert_eq!(f.lsm.status().frozen, 1);
+    let mut files = ComponentFiles::new(&f.manifest, &*f.vfs, None);
+    let edit = f.lsm.write_checkpoint(&ticket, ts(1), &mut files).unwrap();
+    f.install(&edit);
+    assert_eq!(f.entry().unwrap().replay_from, ts(1));
+
+    // A small active memtable stays active: the ticket is clean and keeps the WAL.
+    let s2 = put_at(2, 2);
+    let ticket = f.lsm.begin_checkpoint(ts(2), 2);
+    assert!(!ticket.dirty && ticket.keeps_wal, "{ticket:?}");
+    assert_eq!(f.lsm.status().frozen, 0);
+    assert!(!f.lsm.active_is_empty());
+    f.checkpoint(2);
+    assert_eq!(
+        f.entry().unwrap().replay_from,
+        ts(1),
+        "not raised past the memtable"
+    );
+    assert_eq!(f.reopen().get(ts(1), row_id(s1)).unwrap(), Some(row(1, 1)));
+
+    // A frozen memtable (the age rule) is flushed with its own install; the active one stays.
+    assert!(f.lsm.freeze());
+    let s3 = put_at(3, 3);
+    let ticket = f.lsm.begin_checkpoint(ts(3), 3);
+    assert!(ticket.dirty && ticket.keeps_wal, "{ticket:?}");
+    let mut files = ComponentFiles::new(&f.manifest, &*f.vfs, None);
+    let edit = f.lsm.write_checkpoint(&ticket, ts(3), &mut files).unwrap();
+    assert_eq!(
+        edit,
+        ComponentEdit::RaiseReplayFrom {
+            ts: Timestamp::ZERO,
+            next_sequence: 0
+        }
+    );
+    f.install(&edit);
+    assert_eq!(
+        f.entry().unwrap().replay_from,
+        ts(2),
+        "the flushed freeze point"
+    );
+    let reopened = f.reopen();
+    assert_eq!(reopened.get(ts(2), row_id(s2)).unwrap(), Some(row(2, 2)));
+    assert_eq!(
+        reopened.get(ts(2), row_id(s3)).unwrap(),
+        None,
+        "in the WAL only"
+    );
+
+    // At half of `checkpoint_wal_bytes` of WAL behind, the checkpoint freezes and raises.
+    wal.fetch_add(f.config.checkpoint_wal_bytes / 2, Ordering::Relaxed);
+    let ticket = f.lsm.begin_checkpoint(ts(3), 3);
+    assert!(ticket.dirty && !ticket.keeps_wal, "{ticket:?}");
+    let mut files = ComponentFiles::new(&f.manifest, &*f.vfs, None);
+    let edit = f.lsm.write_checkpoint(&ticket, ts(3), &mut files).unwrap();
+    f.install(&edit);
+    assert_eq!(f.entry().unwrap().replay_from, ts(3));
+    assert!(f.lsm.active_is_empty() && f.lsm.status().frozen == 0);
+    assert_eq!(f.reopen().get(ts(3), row_id(s3)).unwrap(), Some(row(3, 3)));
+
+    // Below the bound again, but before the storage starts (recovery's re-persist): frozen.
+    let s4 = put_at(4, 4);
+    f.lsm.storage.store(false, Ordering::Release);
+    let ticket = f.lsm.begin_checkpoint(ts(4), 4);
+    assert!(!ticket.keeps_wal, "{ticket:?}");
+    assert_eq!(f.lsm.status().frozen, 1);
+    f.lsm.storage.store(true, Ordering::Release);
+    let mut files = ComponentFiles::new(&f.manifest, &*f.vfs, None);
+    let edit = f.lsm.write_checkpoint(&ticket, ts(4), &mut files).unwrap();
+    f.install(&edit);
+    assert_eq!(f.entry().unwrap().replay_from, ts(4));
+    assert_eq!(f.reopen().get(ts(4), row_id(s4)).unwrap(), Some(row(4, 4)));
+}
+
+/// Work item 9: a flush install of a held table between the capture and the install (the
+/// storage task) moves the entry; the checkpoint's no-op edit keeps the newer entry. The WAL
+/// bound is measured from where `replay_from` stands: a memtable whose first entry comes late
+/// after a checkpoint is frozen once the table holds back half the bound, however young the
+/// memtable.
+#[test]
+fn held_tickets_keep_newer_flush_installs_and_measure_from_replay_from() {
+    let f = Fixture::new(roomy());
+    let wal = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    f.env.wal.set(wal.clone()).unwrap();
+    let reference = RefAuthority::new(def(), ts(0), 0, f.locks.clone());
+    let put_at = |t: u64, k: i64| {
+        let s = reference.allocate_sequence();
+        f.lsm.allocate_sequence();
+        commit(
+            &[&f.lsm, &reference],
+            &reference,
+            ts(t),
+            &[put(s, row(k, t))],
+        );
+        s
+    };
+    f.checkpoint(0); // the creating entry at 0, WAL position 0
+    let s1 = put_at(1, 1);
+    let ticket = f.lsm.begin_checkpoint(ts(1), 1);
+    assert!(ticket.keeps_wal && !ticket.dirty);
+    // The storage task flushes the table before the checkpoint installs.
+    assert!(f.lsm.freeze());
+    assert!(f.lsm.flush_oldest(&f.manifest).unwrap());
+    assert_eq!(f.entry().unwrap().replay_from, ts(1));
+    f.install(&ComponentEdit::RaiseReplayFrom {
+        ts: Timestamp::ZERO,
+        next_sequence: 0,
+    });
+    f.lsm.installed(&TableComponent::Lsm(f.entry().unwrap()));
+    assert_eq!(
+        f.entry().unwrap().replay_from,
+        ts(1),
+        "the newer entry kept"
+    );
+    assert_eq!(f.reopen().get(ts(1), row_id(s1)).unwrap(), Some(row(1, 1)));
+
+    // The table's WAL position is the flush's freeze point (0). Much later in the WAL, a
+    // first write: young, but the table holds back the WAL from its `replay_from`.
+    wal.store(f.config.checkpoint_wal_bytes / 2, Ordering::Relaxed);
+    put_at(2, 2);
+    let ticket = f.lsm.begin_checkpoint(ts(2), 2);
+    assert!(!ticket.keeps_wal && ticket.dirty, "{ticket:?}");
+    let mut files = ComponentFiles::new(&f.manifest, &*f.vfs, None);
+    let edit = f.lsm.write_checkpoint(&ticket, ts(2), &mut files).unwrap();
+    f.install(&edit);
+    assert_eq!(f.entry().unwrap().replay_from, ts(2));
+    // Now the position is the capture's: a write right after is held again.
+    put_at(3, 3);
+    assert!(f.lsm.begin_checkpoint(ts(3), 3).keeps_wal);
+}
+
+/// Work item 9, rule B through the authority: a tombstone-heavy flushed key-tree run over an
+/// L1 is not pushed down while the table has write traffic (an update in the active
+/// memtable), and is once the memtables are flushed and empty.
+#[test]
+fn no_level_zero_push_down_while_the_table_has_traffic() {
+    let f = Fixture::new(roomy());
+    let reference = RefAuthority::new(def(), ts(0), 0, f.locks.clone());
+    f.checkpoint(0);
+    let mut seqs = Vec::new();
+    let mut t = 0;
+    let mut commit_one = |m: RowMutation| {
+        t += 1;
+        commit(&[&f.lsm, &reference], &reference, ts(t), &[m]);
+        t
+    };
+    for half in [0..5, 5..10] {
+        for k in half {
+            let s = reference.allocate_sequence();
+            f.lsm.allocate_sequence();
+            seqs.push(s);
+            commit_one(put(s, row(k, 1)));
+        }
+        assert!(f.lsm.freeze());
+        assert!(f.lsm.flush_oldest(&f.manifest).unwrap());
+    }
+    assert!(f.lsm.compact(Tree::Keys, &f.manifest).unwrap(), "into L1");
+    assert!(f.lsm.status().key_runs[1] >= 1);
+    for &s in &seqs[..4] {
+        commit_one(delete(s));
+    }
+    assert!(f.lsm.freeze());
+    assert!(f.lsm.flush_oldest(&f.manifest).unwrap());
+    // An update: row-tree traffic only (the key tree gets no entry).
+    let now = commit_one(put(seqs[5], row(5, 2)));
+    while f.lsm.prune(ts(now), 8).more {}
+    assert_eq!(
+        f.lsm.status().key_runs[0],
+        1,
+        "one tombstone-heavy level-0 run"
+    );
+    assert!(
+        !f.lsm.compact(Tree::Keys, &f.manifest).unwrap(),
+        "no push-down under traffic"
+    );
+    assert_eq!(f.lsm.status().key_runs[0], 1);
+    assert!(f.lsm.freeze());
+    assert!(f.lsm.flush_oldest(&f.manifest).unwrap());
+    assert_eq!(f.lsm.status().key_runs[0], 1, "the update added no key run");
+    assert!(
+        f.lsm.compact(Tree::Keys, &f.manifest).unwrap(),
+        "pushed down once quiet"
+    );
+    assert_eq!(f.lsm.status().key_runs[0], 0);
+    assert_reads_equal(&f.lsm, &reference, ts(now), seqs.len() as u64);
 }
 
 /// The lost-run scenario (review of 13b item 1, finding 1; item 5 acceptance) through the

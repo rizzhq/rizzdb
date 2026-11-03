@@ -66,7 +66,13 @@ fn engine_matches_model(histories: usize, cfg: EngineConfig) {
     seed::for_each_seed(histories, |s| {
         let ops = generate(s, &history_config());
         let expected = execute(&mut Model::new(), &ops);
-        let engine = Engine::create(Arc::new(SimVfs::new(s)), cfg.clone()).unwrap();
+        let mut cfg = cfg.clone();
+        // Work item 9: checkpoints that keep small memtables in the WAL (the standard bound),
+        // and small bounds, so held and bound-frozen memtables mix (and the checkpoint task
+        // runs every few KiB of WAL).
+        cfg.lsm.checkpoint_wal_bytes =
+            [cfg.lsm.checkpoint_wal_bytes, 2_048, 8_192][(s % 3) as usize];
+        let engine = Engine::create(Arc::new(SimVfs::new(s)), cfg).unwrap();
         let actual = execute(&mut common::EngineTarget::new(&engine), &ops);
         for (i, (a, b)) in actual.iter().zip(&expected).enumerate() {
             assert_eq!(a, b, "op {i}: {:?}", ops[i]);

@@ -1161,7 +1161,7 @@ With work item 9 (agent judgment, delegated 2026-11-02; recorded in the ADR's am
 | Checkpoints keep small memtables (work item 9): after the storage starts, a checkpoint leaves a small active memtable of a table with an entry active (ticket clean, `keeps_wal`), carries the entry unchanged and keeps its WAL; it freezes when the table has no entry, has uninstalled runs, before the storage starts (the re-persist), and once the table holds back `checkpoint_wal_bytes / 2` of WAL measured from its `replay_from`'s position (also when the memtable's first entry came late after a flush); an empty memtable never keeps the WAL (an idle table's `replay_from` follows the checkpoints); a held table's frozen memtables `≤ C` are flushed with their own installs and the entry stays below `C`; a flush install between a held ticket's capture and install (the no-op edit applied to the newer entry); a failed checkpoint with a held ticket leaves the entry and the WAL; a checkpoint at an unchanged state with a held table installs nothing; reopen after a held checkpoint equals the model; `checkpoint_flushing()` raises every LSM entry to `C` | unit + integration | 11, 4 |
 | WAL retention with held memtables: with the checkpoint task and `SimClock` (no age flush), a table whose first write comes just after a checkpoint beside a heavily written one: the WAL kept stays below `1.5 × checkpoint_wal_bytes` plus a segment and the frames of one checkpoint | integration | 11 |
 | Crash at every operation of a checkpoint in a mixed database with a held LSM table (catalog records — a `CreateTable`, a `CreateIndex` — between its `replay_from` and the checkpoint), a table frozen by the WAL bound, a full-state table and a clean table, with commits interleaved (checkpoint hook): recovery equals the model at the recovered `visible_ts`, every acknowledged commit present, a second recovery leaves exactly the referenced files | crash | 4, 11 |
-| A CRC-damaged record below the manifest's `checkpoint_ts` but above a held table's `replay_from` fails the open with `WalCorrupted` under `StopBefore` (not truncated) | integration | 4, 11 |
+| A record that fails validation between a held table's `replay_from` and the manifest's `checkpoint_ts` fails the open with `WalCorrupted` under `StopBefore` (not truncated): 13a's rule, tested at the log level (`stop_before_cannot_drop_a_record_a_component_holds`) | integration | 4, 11 |
 | The engine differential suites with a random small `checkpoint_wal_bytes` per history (held and WAL-bound checkpoints mixed) | differential | 1, 11 |
 | No level-0 push-down under traffic (work item 9): the tree-level proptests with a random `traffic` flag (reads equal the model; under traffic level 0 is rewritten into L1 only by its score); GC termination with `traffic` (picking ends, only level-0 tombstone-heavy runs may remain), then without it (no candidate left); a deterministic case: a tombstone-heavy level-0 run over an older run is not pushed down under traffic, is merged by the level-0 score (its tombstone dropped at the base level), and is pushed down once quiet; a level-0 push-down without L1 overlap is a trivial move also under traffic; through the authority: a table with a tombstone-heavy flushed key run and a non-empty memtable picks no push-down, after the next flush with no writes it does | proptest + unit + integration | 2, 11 |
 
@@ -1840,6 +1840,69 @@ Clarifications made during implementation (added by implementation commits).
    this item's definition-of-done run); the assertion is removed, the hand-over is still
    asserted (30/30 after the fix).
 
+**Item 9** (decided by agent judgment (delegated 2026-11-02); results in
+[Phase 13 results](../experiments/phase-13-results.md)):
+
+1. **Rule A** (`lsm.rs`): `begin_checkpoint` reads the entry, the root's uninstalled count and
+   newest frozen memtable before taking the writer; `keeps_wal` iff the active memtable is
+   non-empty, the table has an entry and no uninstalled runs, the storage has started and
+   `wal_position − base < checkpoint_wal_bytes / 2`. `Frozen::freeze_wal` is read at every freeze;
+   `replay_wal` is raised by a durable flush install (step 4) to its memtable's `freeze_wal` and by
+   `installed` when the installed entry's `replay_from` reached the last capture's `C` (the
+   capture records its token, `C`, live bytes and WAL position). `LsmEnv::wal` is a `OnceLock`
+   set by `EngineInner::from_parts` (debug-asserted to be set once per environment). The
+   engine's carry-forward of a clean ticket that keeps the WAL is `RaiseReplayFrom { ts: 0,
+   next_sequence: 0 }`; `write_checkpoint` returns the same after its frozen flushes.
+2. **`Engine::checkpoint_flushing`** freezes each LSM table in its own maintenance-priority
+   commit section (`lsm_freeze`'s path), then runs `checkpoint()`; commits between the freezes
+   and the capture land in new memtables, which the checkpoint may keep.
+3. **Rule B** (`compact.rs`): `Picker::pick_with(.., traffic)`; under traffic a level-0
+   push-down candidate is skipped unless its plan is a trivial move. The authority's traffic
+   flag is "the root's active memtable has a first entry, or a frozen memtable exists".
+4. **Debt-inclusive figure** (`experiments.rs` `Latencies::write_amplification_with_debt`):
+   after the window, `checkpoint_flushing()`, `lsm_drain_level0` (both trees, `Picker::level0`:
+   every level-0 run into L1, a merge or a trivial move by the usual rule), `settle_storage`,
+   `checkpoint()`; the bytes appended to id-named files and manifests meanwhile are added to the
+   window's numerator.
+5. **Tests adjusted** (they relied on a checkpoint flushing a small memtable; each still
+   asserts what it was written for): `lsm::tests::lsm_authority_equals_the_reference` (freezes
+   before its final checkpoint; the fixture's carry-forward mirrors the engine's);
+   `lsm_campaign.rs` `a_checkpoint_with_frozen_memtables_and_a_clean_table_crashed_at_every_operation`
+   (the post-check asserts the active memtable held and the entry at the second freeze point);
+   `lsm_storage.rs` `a_failed_checkpoint_retires_no_durably_installed_run` (the failing table is
+   frozen, so its `write_checkpoint` runs and fails), `a_fresh_table_with_tiny_memtables_takes_thousands_of_commits`
+   (`checkpoint_flushing` before the reopen that must replay nothing),
+   `the_age_rule_freezes_and_flushes_an_old_memtable` (the WAL is released up to the age flush's
+   point; the later commits are held); `crash_loop.rs` pins seed 278 for the LSM loop (seed 10 no
+   longer reaches the `A + 1` path in 8 iterations; the path is rare: before the change 1 of seeds
+   10–49 reached it); the LSM differential suite (`engine_matches_model_on_10k_histories`) runs a
+   third of its histories each with the standard bound, 2 KiB and 8 KiB. `lsm-reads` and the 4×
+   run's post-load checkpoint use `checkpoint_flushing`.
+6. **New tests:** `lsm::tests::checkpoints_keep_small_memtables_in_the_wal`,
+   `held_tickets_keep_newer_flush_installs_and_measure_from_replay_from` (a flush install between
+   capture and install; the late first write after a flush),
+   `no_level_zero_push_down_while_the_table_has_traffic`; `tests/lsm_checkpoint_wal.rs`
+   (`checkpoints_keep_small_memtables_and_follow_idle_tables`, `the_wal_held_back_stays_bounded`
+   with the checkpoint task, `SimClock` and a write 0.6 of the bound after every checkpoint,
+   `a_checkpoint_with_a_held_table_crashed_at_every_operation`: a mixed database, a held table
+   with a `CreateIndex` and a `CreateTable` after its `replay_from`, a table frozen by the bound,
+   a full-state and a clean table; no checkpoint-hook commits here: the existing
+   `checkpoint.rs` `…_with_lsm` interleaving test now runs with held memtables); `tree.rs`
+   (`traffic` in the harness and the op mix, the termination proptest under traffic then
+   without, `under_traffic_level_zero_tombstones_wait_for_the_score`). The recovery row (a bad
+   record between a held table's `replay_from` and `checkpoint_ts`) is 13a's rule, already tested
+   at the log level by `nexdb-log` `recovery_v2.rs`
+   `stop_before_cannot_drop_a_record_a_component_holds`; no new path. Hand-checked must-fail:
+   the picker ignoring `traffic` fails four `tree.rs` tests; the authority's flag forced off fails
+   the authority test; the WAL bound disabled fails the bound, unit and crash tests; the engine
+   carrying a held ticket with `RaiseReplayFrom(C)` fails the end-to-end, crash and age-rule
+   tests.
+7. **Test race fixed:** `lsm_storage.rs`
+   `a_panicked_checkpoint_task_hands_its_checkpoints_to_the_storage_tasks` read the executor's
+   panic list right after the task's dead flag, but the task sets the flag before it resumes the
+   panic, so the executor records it a moment later (1 failure in this item's
+   definition-of-done run); the test now waits for the record.
+
 ## Review log
 
 | Item | Source | Finding (file:line) | Resolution |
@@ -1935,7 +1998,7 @@ Clarifications made during implementation (added by implementation commits).
 | 9 (spec) | agent review | 5 (medium) the criterion silently moves from 60 s to 600 s; one database size; WA under rule A depends on the write rate | Window change recorded as a decision for the P1 joint review; one run at 2 M rows and one at 100 commits/s reported (no target); rate dependence recorded as a known limitation (spec, ADR 0014 amendment 13) for Phase 17; candidate (c) noted as not removing it |
 | 9 (spec) | agent review | 6 (medium) `lsm-reads`, the 4× run and adjusted tests assumed checkpoint flushes | Fixed: `lsm-reads` setup and the 4× run's post-load checkpoint use `checkpoint_flushing()`; the 4× workload has only the checkpoint task (bound applies); adjusted tests assert the flushes |
 | 9 (spec) | agent review | 7 (medium) no way to force a full flush | Fixed: public `Engine::checkpoint_flushing()`; `checkpoint()` documents the replay bound |
-| 9 (spec) | agent review | 8 (low-medium) records in `(min_replay_from, max replay_from]` must stay intact longer | Stated in the amendment ("Recovery reads more WAL"); recovery test row added |
+| 9 (spec) | agent review | 8 (low-medium) records in `(min_replay_from, max replay_from]` must stay intact longer | Stated in the amendment ("Recovery reads more WAL"); the test row names 13a's log-level test of the rule (`stop_before_cannot_drop_a_record_a_component_holds`), the engine path is unchanged |
 | 9 (spec) | agent review | 9 (low) WAL counter source underspecified (an env reused across opens) | Specified: one counter per engine open, set when its WAL is ready (debug-asserted single set); replayed memtables read 0 and are frozen by the re-persist |
 | 9 (spec) | agent review | 10 (low) test gaps: mixed database and catalog records in the crash row, a flush between capture and install, a failed held checkpoint, randomized `checkpoint_wal_bytes`, adversarial retention timing | Fixed: test-plan rows extended accordingly |
 | 9 (spec) | agent review | 11 (low) rule B also blocked trivial (free) push-downs; "level-0 push-down" ambiguous | Fixed: a level-0 push-down that is a trivial move is allowed under traffic; stated that it is the compaction of every level-0 run |

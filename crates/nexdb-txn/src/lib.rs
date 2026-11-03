@@ -667,6 +667,10 @@ impl EngineInner {
         let meta = durable.meta().clone();
         let recovery = durable.recovery_report().clone();
         let wal_appended = durable.appended_counter();
+        // The LSM authorities measure the WAL they hold back on this open's counter (work
+        // item 9); every open builds its own environment.
+        let fresh = lsm_env.wal.set(wal_appended.clone()).is_ok();
+        debug_assert!(fresh, "an LSM environment serves one engine open");
         let progress = lsm_env.progress.clone();
         let clock_wake: std::sync::Arc<dyn Fn() + Send + Sync> =
             std::sync::Arc::new(move || progress.bump());
@@ -989,6 +993,21 @@ impl EngineInner {
             return Ok(true);
         }
         lsm.compact(nexdb_lsm::Tree::Keys, &self.manifest)
+    }
+
+    /// **Measurement only** (Phase 13b work item 9, exit criterion 11): compacts every
+    /// level-0 run of both trees of `table` into level 1 whatever the score, to completion.
+    /// Returns whether a compaction was installed.
+    ///
+    /// # Errors
+    ///
+    /// `Unsupported` for a table that is not an LSM table; the compactions' errors.
+    #[doc(hidden)]
+    pub fn lsm_drain_level0(&self, table: TableId) -> Result<bool> {
+        let lsm = self.lsm_table(table)?;
+        let rows = lsm.compact_level0(nexdb_lsm::Tree::Rows, &self.manifest)?;
+        let keys = lsm.compact_level0(nexdb_lsm::Tree::Keys, &self.manifest)?;
+        Ok(rows || keys)
     }
 
     /// **Test only:** allocates (and discards) the ids left in the durable id lease, so the
@@ -2146,7 +2165,11 @@ impl EngineInner {
     /// **dirty** table are written outside every engine lock (rows read from the pin in chunks
     /// of at most `work_batch` per authority hold; ids from short holds of the manifest mutex);
     /// the install, under the manifest mutex, applies each table's edit to its current entry
-    /// (clean tables are carried forward: their files kept, `replay_from` raised to `C`). A
+    /// (clean tables are carried forward: their files kept, `replay_from` raised to `C`, except
+    /// LSM tables whose small active memtable the checkpoint keeps in the WAL, Phase 13b work
+    /// item 9: their entry is unchanged, so a reopen replays their memtable — at most about
+    /// `1.5 × LsmConfig::checkpoint_wal_bytes` of WAL with the checkpoint task, plus at most
+    /// `max_memtable_age` of commits; [`Self::checkpoint_flushing`] flushes every memtable). A
     /// no-op when the current manifest is at `C` and no table is dirty. An error leaves the
     /// engine usable and the previous manifest in force (ADR 0012); the files the attempt
     /// created are retired.
@@ -2157,6 +2180,34 @@ impl EngineInner {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.checkpoint_holding_run()
+    }
+
+    /// [`Self::checkpoint`] that first freezes the active memtable of every LSM table (one
+    /// maintenance-priority commit-section step each), so the checkpoint flushes them all and
+    /// every component's `replay_from` reaches the checkpoint: a reopen right after it replays
+    /// no LSM memtable from the WAL. A plain checkpoint keeps small memtables in the WAL
+    /// (Phase 13b work item 9; a reopen then replays at most about `1.5 ×
+    /// LsmConfig::checkpoint_wal_bytes` of WAL for them, plus at most `max_memtable_age` of
+    /// commits).
+    ///
+    /// # Errors
+    ///
+    /// `Poisoned` if the engine is poisoned; the checkpoint's errors.
+    pub fn checkpoint_flushing(&self) -> Result<()> {
+        let tables: Vec<_> = self
+            .lsm_tables
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect();
+        for lsm in tables {
+            let Some(_section) = self.maintenance_section() else {
+                return Err(Error::Poisoned);
+            };
+            lsm.freeze();
+        }
+        self.checkpoint()
     }
 
     /// A stalled helper's checkpoint (ADR 0014 amendment 12): runs only if the checkpoint-run
@@ -2482,14 +2533,23 @@ fn install_capture(
             .collect(),
     };
     for t in &capture.tables {
-        // Carried forward: no mutation of the table committed in `(replay_from, C]` and
-        // `next_sequence` moves only with committed mutations, so its file is its state.
-        let edit = edits
-            .remove(&t.id)
-            .unwrap_or(ComponentEdit::RaiseReplayFrom {
+        // Carried forward: for a full-state table no mutation was committed in
+        // `(replay_from, C]` and `next_sequence` moves only with committed mutations, so its
+        // file is its state; for an LSM table every commit `≤ C` is in its runs. A ticket that
+        // keeps the WAL (an LSM table whose active memtable was not frozen at `C`,
+        // Phase 13b work item 9) is carried forward unchanged: the WAL after its
+        // `replay_from` still holds that memtable.
+        let edit = edits.remove(&t.id).unwrap_or(if t.ticket.keeps_wal {
+            ComponentEdit::RaiseReplayFrom {
+                ts: Timestamp::ZERO,
+                next_sequence: 0,
+            }
+        } else {
+            ComponentEdit::RaiseReplayFrom {
                 ts: c,
                 next_sequence: t.ticket.next_sequence,
-            });
+            }
+        });
         let entry = edit
             .apply(t.id, previous.tables.get(&t.id))
             .map_err(|reason| corrupted(&name, format!("table {}: {reason}", t.id)))?;
