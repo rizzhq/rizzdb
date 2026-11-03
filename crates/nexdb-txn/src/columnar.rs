@@ -13,13 +13,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 
 use nexdb_core::{
-    Column, ColumnId, ColumnVec, Dict, KeyRange, Row, RowChunk, RowId, SnapshotInterval, TableDef,
-    Timestamp, Value,
+    Column, ColumnId, ColumnVec, Dict, KeyRange, Result, Row, RowChunk, RowId, SnapshotInterval,
+    TableDef, Timestamp, Value,
 };
-use nexdb_log::{MutationOp, RowMutation};
+use nexdb_log::MutationOp;
 
 use crate::authority::{
-    Authority, RetainedBatch, RetainedValues, assert_outside_commit_section, retained_cost,
+    Applied, Authority, CheckpointTicket, ComponentEdit, ComponentFiles, DurableComponent,
+    RetainedBatch, RetainedValues, TableComponent, assert_outside_commit_section, retained_cost,
+    write_full_state,
 };
 use crate::locks::{LockClass, LockStats, WORK_BOUND};
 use crate::store::{GcStats, PruneStep};
@@ -95,6 +97,10 @@ pub(crate) struct AppendOnlyColumnar {
     next_sequence: AtomicU64,
     /// Keys walked per lock hold by `scan_key_range` (`EngineConfig::work_batch`).
     batch: usize,
+    /// `created_at` (the table file's header).
+    created_at: Timestamp,
+    /// The installed component and dirty tracking (Phase 13a).
+    durable: DurableComponent,
     chunks: RwLock<Chunks>,
 }
 
@@ -124,6 +130,8 @@ impl AppendOnlyColumnar {
             locks,
             next_sequence: AtomicU64::new(next_sequence),
             batch: WORK_BOUND,
+            created_at,
+            durable: DurableComponent::default(),
             chunks: RwLock::new(Chunks {
                 lower: created_at,
                 applied_through: created_at,
@@ -144,6 +152,12 @@ impl AppendOnlyColumnar {
         self.batch = batch.max(1);
         self
     }
+
+    /// The authority's last installed component (`None`: no manifest entry yet).
+    pub(crate) fn with_component(mut self, component: Option<TableComponent>) -> Self {
+        self.durable = DurableComponent::new(component);
+        self
+    }
 }
 
 impl Authority for AppendOnlyColumnar {
@@ -161,11 +175,16 @@ impl Authority for AppendOnlyColumnar {
         false
     }
 
-    fn apply(&self, commit_ts: Timestamp, mutations: &[&RowMutation]) {
+    fn apply(&self, commit_ts: Timestamp, mutations: &[Applied<'_>]) {
         let mut c = self.locks.write(&self.chunks, LockClass::Authority);
         debug_assert!(commit_ts > c.applied_through, "commits apply in order");
         c.applied_through = commit_ts;
-        for m in mutations {
+        if !mutations.is_empty() {
+            self.durable.note_mutation(commit_ts);
+        }
+        for applied in mutations {
+            let m = applied.mutation;
+            debug_assert!(applied.prev.is_none(), "an insert supersedes nothing");
             match &m.op {
                 MutationOp::Put(row) => c.push(&self.def, m.row_id, commit_ts, row),
                 MutationOp::Delete => {
@@ -317,6 +336,39 @@ impl Authority for AppendOnlyColumnar {
         batch
     }
 
+    fn component(&self) -> Option<TableComponent> {
+        self.durable.component()
+    }
+
+    fn needs_write(&self) -> bool {
+        self.durable.needs_write()
+    }
+
+    fn begin_checkpoint(&self, ts: Timestamp, next_sequence: u64) -> CheckpointTicket {
+        self.durable.begin_checkpoint(ts, next_sequence)
+    }
+
+    fn write_checkpoint(
+        &self,
+        ticket: &CheckpointTicket,
+        pin_ts: Timestamp,
+        files: &mut ComponentFiles<'_>,
+    ) -> Result<ComponentEdit> {
+        write_full_state(
+            self,
+            &self.def,
+            self.created_at,
+            ticket,
+            pin_ts,
+            self.batch,
+            files,
+        )
+    }
+
+    fn installed(&self, entry: &TableComponent) {
+        self.durable.installed(entry);
+    }
+
     fn restore(&self, id: RowId, commit_ts: Timestamp, row: Row) {
         self.locks
             .write(&self.chunks, LockClass::Authority)
@@ -347,6 +399,7 @@ impl Authority for AppendOnlyColumnar {
 #[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
+    use nexdb_log::RowMutation;
 
     use nexdb_core::{ColumnDef, ColumnId, DataType, PartitionId, TableId};
 
@@ -386,9 +439,13 @@ mod tests {
     fn reads_follow_commit_ts_and_row_id_order() {
         let a = AppendOnlyColumnar::new(def(), Timestamp::new(1), 0, std::sync::Arc::default());
         let (late, early) = (put(1, 1, Some("x")), put(2, 0, None));
-        a.apply(Timestamp::new(2), &[&late]);
+        a.apply(Timestamp::new(2), &[Applied::insert(&late)]);
         a.apply(Timestamp::new(3), &[]);
-        a.apply(Timestamp::new(4), &[&early, &put(3, 2, Some("x"))]);
+        let third = put(3, 2, Some("x"));
+        a.apply(
+            Timestamp::new(4),
+            &[Applied::insert(&early), Applied::insert(&third)],
+        );
         let ids = |rows: Vec<(RowId, Row)>| {
             rows.into_iter()
                 .map(|(id, _)| id.sequence)
@@ -410,9 +467,13 @@ mod tests {
         // One key per hold: the same rows (Phase 10, chunked key ranges).
         let b = AppendOnlyColumnar::new(def(), Timestamp::new(1), 0, std::sync::Arc::default())
             .with_batch(1);
-        b.apply(Timestamp::new(2), &[&late]);
+        b.apply(Timestamp::new(2), &[Applied::insert(&late)]);
         b.apply(Timestamp::new(3), &[]);
-        b.apply(Timestamp::new(4), &[&early, &put(3, 2, Some("x"))]);
+        let third = put(3, 2, Some("x"));
+        b.apply(
+            Timestamp::new(4),
+            &[Applied::insert(&early), Applied::insert(&third)],
+        );
         assert_eq!(ids(b.scan_key_range(Timestamp::new(4), &range)), vec![0, 2]);
         assert_eq!(
             b.scan_chunk(Timestamp::new(4), None, 2).resume_after,

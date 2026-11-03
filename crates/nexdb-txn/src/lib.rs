@@ -2,9 +2,12 @@
 //! [`Authority`] trait, the serialized commit section on top of the durable layer, snapshot
 //! pins and version GC.
 //!
-//! Locks (Phase 2 spec, "Locks"; Phase 8 spec, "Catalog and tables"): commit mutex → store
-//! lock → authority lock; the registry lock is a leaf. An authority lock is never held
-//! together with a projection or index lock; the pin keeps `read_ts` readable.
+//! Locks (Phase 2 spec, "Locks"; Phase 8 spec, "Catalog and tables"; Phase 13a spec, "Lock
+//! order"): checkpoint-run mutex → GC mutex → maintenance mutexes → commit mutex → store lock →
+//! manifest mutex → authority lock → root cells → leaves (registry, subscription queues), as
+//! ranks checked in debug builds ([`locks::rank`]); the manifest mutex is never taken with a
+//! commit, store or authority lock held. An authority lock is never held together with a
+//! projection or index lock; the pin keeps `read_ts` readable.
 
 pub mod authority;
 pub mod clock;
@@ -54,11 +57,16 @@ use nexdb_core::{
     CatalogVersion, ColumnId, Error, IndexDef, IndexId, ProjectionDef, ProjectionId, Result,
     TableDef, TableDefInput, TableId, Timestamp, TxnId,
 };
+use nexdb_log::checkpoint::{CheckpointStats, manifest_name};
+use nexdb_log::components::write_system_file;
+use nexdb_log::files::corrupted;
+use nexdb_log::manifest::{DerivedState, ManifestV2, RepKey, SystemEntry, TableComponent};
 use nexdb_log::{
-    CatalogChange, CatalogRecord, CheckpointSource, Checkpointer, Durable, DurableConfig,
-    DurableMeta, DurableState, Opened, Record, Vfs,
+    CatalogChange, CatalogHistory, CatalogRecord, CheckpointSource, Checkpointer, Durable,
+    DurableConfig, DurableMeta, DurableState, Opened, Record, Vfs,
 };
 
+use crate::authority::{CheckpointTicket, ComponentEdit, ComponentFiles, lock_manifest};
 use crate::reference::RefAuthority;
 use crate::store::{CatalogEntry, IndexEntry, ProjectionEntry, Store, apply_ddl_and_publish};
 use crate::sync::{Arc, AtomicBool, AtomicU64, Ordering, RwLock, write};
@@ -286,6 +294,20 @@ pub(crate) struct CommitSection {
     pub subscriptions: Vec<std::sync::Arc<Subscription>>,
     /// Writers of attached synchronous representations (Phase 11 spec, "Single-writer rule").
     pub sync: synchronous::SyncReps,
+    /// The catalog history (Phase 13a, review 13a-10): replaced copy-on-write (O(DDL)) by every
+    /// DDL commit after its WAL write; a checkpoint's capture clones the `Arc`.
+    pub history: std::sync::Arc<CatalogHistory>,
+}
+
+impl CommitSection {
+    /// Adds a durably committed catalog record to the history.
+    fn push_history(&mut self, record: &Record) {
+        if let Record::Catalog(c) = record {
+            std::sync::Arc::make_mut(&mut self.history)
+                .push(c)
+                .expect("engine bug: a validated DDL record does not extend the history");
+        }
+    }
 }
 
 impl CommitSection {
@@ -385,7 +407,7 @@ impl Engine {
 
     /// Creates a database in an empty directory.
     pub fn create(vfs: std::sync::Arc<dyn Vfs>, config: EngineConfig) -> Result<Self> {
-        let (durable, checkpointer) = Durable::create(vfs, config.durable.clone())?;
+        let (durable, checkpointer) = Durable::create(vfs.clone(), config.durable.clone())?;
         Ok(Self::start(EngineInner::from_durable(
             Opened {
                 durable,
@@ -393,14 +415,15 @@ impl Engine {
                 state: DurableState::default(),
             },
             config,
-        )))
+            vfs,
+        )?))
     }
 
     /// Opens and recovers a database. The authorities are built from the recovered state,
     /// which is then dropped: the engine keeps no second copy of the rows (Phase 10 spec).
     pub fn open(vfs: std::sync::Arc<dyn Vfs>, config: EngineConfig) -> Result<Self> {
-        let opened = Durable::open(vfs, config.durable.clone())?;
-        Ok(Self::start(EngineInner::from_durable(opened, config)))
+        let opened = Durable::open(vfs.clone(), config.durable.clone())?;
+        Ok(Self::start(EngineInner::from_durable(opened, config, vfs)?))
     }
 }
 
@@ -438,10 +461,16 @@ pub struct EngineInner {
     background: AtomicBool,
     /// The commit section; a plain std mutex (not modelled by loom).
     pub(crate) commit: std::sync::Mutex<CommitSection>,
-    /// The checkpoint mutex (ADR 0012's single checkpoint writer; lock order: checkpoint
-    /// mutex, then commit mutex). Checkpoints read rows from a maintenance pin outside the
-    /// commit section (Phase 10 spec, "Checkpoints from a pinned snapshot").
-    checkpointer: std::sync::Mutex<Checkpointer>,
+    /// The checkpoint-run mutex (rank 1, Phase 13a spec, "Engine checkpoint"): serializes
+    /// `checkpoint()` calls for their whole duration; taken by nothing else. Checkpoints read
+    /// rows from a maintenance pin outside the commit section (Phase 10 spec).
+    checkpoint_run: std::sync::Mutex<()>,
+    /// The manifest mutex (rank 6; ADR 0012's single writer of manifests): held for id
+    /// allocation, an install and cleanup, never while a commit, store or authority lock is
+    /// held; the commit section never takes it.
+    manifest: std::sync::Mutex<Checkpointer>,
+    /// The database directory (component files are written in place).
+    vfs: std::sync::Arc<dyn Vfs>,
     /// **Test only:** runs before every checkpoint chunk read (deterministic interleaving).
     checkpoint_hook: std::sync::Mutex<Option<CheckpointHook>>,
     pub(crate) poisoned: AtomicBool,
@@ -475,12 +504,24 @@ impl std::fmt::Debug for EngineInner {
 }
 
 impl EngineInner {
-    fn from_durable(opened: Opened, mut config: EngineConfig) -> Self {
+    fn from_durable(
+        opened: Opened,
+        mut config: EngineConfig,
+        vfs: std::sync::Arc<dyn Vfs>,
+    ) -> Result<Self> {
         let Opened {
             durable,
             checkpointer,
             state,
         } = opened;
+        // Transitional until item 5b: the history of the recovered catalog (P1 DDL only
+        // creates, so it is exactly the history of the DDL records).
+        let history = CatalogHistory::from_meta(durable.meta()).map_err(|reason| {
+            Error::CheckpointCorrupted {
+                file: manifest_name(checkpointer.current().n),
+                reason: format!("recovered catalog: {reason}"),
+            }
+        })?;
         let locks = std::sync::Arc::new(locks::LockStats::new(config.lock_stats));
         let meta = durable.meta();
         debug_assert_eq!(state.meta(), *meta, "recovered state and meta agree");
@@ -517,6 +558,7 @@ impl EngineInner {
                 &table.def,
                 table.created_at,
                 table.next_sequence,
+                checkpointer.current().tables.get(&table.def.id).cloned(),
             );
             for (id, (ts, row)) in table.rows {
                 authority.restore(id, ts, row);
@@ -562,7 +604,7 @@ impl EngineInner {
             .chain(meta.indexes.keys().map(|i| RepId::Index(*i)))
             .map(|rep| (rep, std::sync::Arc::default()))
             .collect();
-        Self {
+        Ok(Self {
             config,
             executor,
             weak: std::sync::Weak::new(),
@@ -581,8 +623,11 @@ impl EngineInner {
                 conflicts: conflict::ConflictTable::default(),
                 subscriptions: Vec::new(),
                 sync: synchronous::SyncReps::new(inject_rep_panic),
+                history: std::sync::Arc::new(history),
             }),
-            checkpointer: std::sync::Mutex::new(checkpointer),
+            checkpoint_run: std::sync::Mutex::new(()),
+            manifest: std::sync::Mutex::new(checkpointer),
+            vfs,
             checkpoint_hook: std::sync::Mutex::new(None),
             poisoned: AtomicBool::new(false),
             visible_ts: AtomicU64::new(visible),
@@ -594,30 +639,34 @@ impl EngineInner {
             retention: RetentionCounters::default(),
             locks,
             next_txn_id: AtomicU64::new(next_txn),
-        }
+        })
     }
 
     /// Constructs the authority of a table (the only place that names an authority type).
     /// The columnar test authority if `config.columnar_tables` names the table, else the
-    /// reference authority.
+    /// reference authority; `component` is its installed manifest entry (`None` for a table
+    /// without one).
     fn new_authority(
         config: &EngineConfig,
         locks: &std::sync::Arc<locks::LockStats>,
         def: &TableDef,
         created_at: Timestamp,
         next_sequence: u64,
+        component: Option<TableComponent>,
     ) -> std::sync::Arc<dyn Authority> {
         let (def, locks) = (def.clone(), locks.clone());
         if config.columnar_tables.contains(&def.name) {
             std::sync::Arc::new(
                 columnar::AppendOnlyColumnar::new(def, created_at, next_sequence, locks)
-                    .with_batch(config.work_batch),
+                    .with_batch(config.work_batch)
+                    .with_component(component),
             )
         } else {
             std::sync::Arc::new(
                 RefAuthority::new(def, created_at, next_sequence, locks)
                     .with_batch(config.work_batch)
-                    .with_apply_checks(!config.break_uniqueness),
+                    .with_apply_checks(!config.break_uniqueness)
+                    .with_component(component),
             )
         }
     }
@@ -809,6 +858,7 @@ impl EngineInner {
         let Some(mutex) = self.rep_mutex(rep) else {
             return Step::Done; // unknown representation
         };
+        let _rank = locks::ranked(locks::rank::MAINTENANCE);
         let _guard = match mutex.try_lock() {
             Ok(guard) => guard,
             // A panicked step leaves every state consistent under its own lock; keep going.
@@ -824,6 +874,7 @@ impl EngineInner {
         let Some(mutex) = self.rep_mutex(rep) else {
             return Step::Done;
         };
+        let _rank = locks::ranked(locks::rank::MAINTENANCE);
         let _guard = mutex
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -976,6 +1027,7 @@ impl EngineInner {
         let Some(mutex) = self.rep_mutex(RepId::Projection(p)) else {
             return false;
         };
+        let _rank = locks::ranked(locks::rank::MAINTENANCE);
         let _guard = mutex
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1255,7 +1307,8 @@ impl EngineInner {
             catalog_version: version,
             change: CatalogChange::CreateTable(def.clone()),
         });
-        let authority = Self::new_authority(&self.config, &self.locks, &def, commit_ts, 0);
+        section.push_history(&published);
+        let authority = Self::new_authority(&self.config, &self.locks, &def, commit_ts, 0, None);
         let _poison = synchronous::PoisonOnUnwind(&self.poisoned);
         apply_ddl_and_publish(
             &self.locks,
@@ -1351,6 +1404,7 @@ impl EngineInner {
             catalog_version: version,
             change: CatalogChange::CreateProjection(def.clone()),
         });
+        section.push_history(&published);
         let _poison = synchronous::PoisonOnUnwind(&self.poisoned);
         apply_ddl_and_publish(
             &self.locks,
@@ -1426,6 +1480,7 @@ impl EngineInner {
             Err(e @ Error::TransactionTooLarge { .. }) => return Err(e),
             Err(e) => panic!("engine bug: durable layer rejected a validated create_index: {e}"),
         }
+        section.push_history(&record);
         let id = def.id;
         let shared = index::IndexShared::new(def.clone());
         let _poison = synchronous::PoisonOnUnwind(&self.poisoned);
@@ -1458,6 +1513,7 @@ impl EngineInner {
     /// reclaims versions below the version horizon (ADR 0017).
     pub fn gc(&self) -> GcStats {
         // Serialized: concurrent callers wait (Phase 10 spec, "GC, retention budget").
+        let _rank = locks::ranked(locks::rank::GC);
         let _gc = self
             .gc
             .lock()
@@ -1565,33 +1621,184 @@ impl EngineInner {
         }
     }
 
-    /// Writes a checkpoint of the committed state (Phase 10 spec, "Checkpoints from a pinned
-    /// snapshot"): the commit section is held only to capture the header (catalog, counters,
-    /// `visible_ts`) and a maintenance pin at `visible_ts`; the rows are read from that pin in
-    /// chunks of at most `work_batch` rows per authority hold, and encoding and file I/O run
-    /// without engine locks. Checkpoints are serialized by the checkpoint mutex. An I/O error
-    /// leaves the engine usable and the previous manifest in force (ADR 0012).
+    /// Writes a checkpoint of the committed state (Phase 13a spec, "Engine checkpoint",
+    /// amending Phase 10's protocol): under the checkpoint-run mutex, the commit section is
+    /// held only to capture the header, the catalog history, a maintenance pin at `C =
+    /// visible_ts` and one O(1) ticket per table; then the system file and the files of every
+    /// **dirty** table are written outside every engine lock (rows read from the pin in chunks
+    /// of at most `work_batch` per authority hold; ids from short holds of the manifest mutex);
+    /// the install, under the manifest mutex, applies each table's edit to its current entry
+    /// (clean tables are carried forward: their files kept, `replay_from` raised to `C`). A
+    /// no-op when the current manifest is at `C` and no table is dirty. An error leaves the
+    /// engine usable and the previous manifest in force (ADR 0012); the files the attempt
+    /// created are retired.
     pub fn checkpoint(&self) -> Result<()> {
-        let mut checkpointer = self
-            .checkpointer
+        let _rank = locks::ranked(locks::rank::CHECKPOINT_RUN);
+        let _run = self
+            .checkpoint_run
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (header, pin, _) = self.capture_header(MaintenancePurpose::Checkpoint, false)?;
+        let capture = self.capture_checkpoint()?;
+        {
+            let (manifest, _rank) = lock_manifest(&self.manifest);
+            let current = manifest.current();
+            if current.checkpoint_ts == capture.header.visible_ts
+                && current.system.file.is_some()
+                && capture.tables.iter().all(|t| !t.ticket.dirty)
+            {
+                return Ok(()); // P0 rule: a checkpoint at an unchanged state is a no-op
+            }
+        }
         let hook = self
             .checkpoint_hook
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        let mut source = EngineSource {
-            engine: self,
-            ts: pin.ts(),
-            hook,
-        };
-        if checkpointer.write_from(&header, &mut source)? {
-            checkpointer.cleanup();
+        let before_read = hook.map(|hook| move || hook(self));
+        let before_read: Option<&dyn Fn()> = before_read.as_ref().map(|f| f as &dyn Fn());
+        let mut files = ComponentFiles::new(&self.manifest, self.vfs.as_ref(), before_read);
+        let result = self.write_and_install(&capture, &mut files);
+        if result.is_err() {
+            let (manifest, _rank) = lock_manifest(&self.manifest);
+            manifest
+                .retire_queue()
+                .retire_all(files.created().iter().copied());
         }
-        drop(pin);
+        drop(capture.pin);
+        result
+    }
+
+    /// Checkpoint step 2 (commit section, O(tables + catalog), no I/O and no row work).
+    fn capture_checkpoint(&self) -> Result<CheckpointCapture> {
+        let Some(section) = self.commit_section() else {
+            return Err(Error::Poisoned);
+        };
+        if self.poisoned.load(Ordering::Acquire) || section.durable.poisoned() {
+            return Err(Error::Poisoned);
+        }
+        let header = section.durable.meta().clone();
+        let history = section.history.clone();
+        debug_assert_eq!(
+            history.version_at(header.visible_ts),
+            header.catalog_version,
+            "the history follows the catalog"
+        );
+        let pin = SnapshotRegistry::pin_current(
+            &self.registry,
+            &self.visible_ts,
+            PinKind::Maintenance(MaintenancePurpose::Checkpoint),
+            &*self.config.clock,
+        );
+        debug_assert_eq!(pin.ts(), header.visible_ts, "published under the section");
+        let store = self.store_read();
+        let tables = header
+            .tables
+            .iter()
+            .map(|(&id, meta)| {
+                let authority = store.authority(id).clone();
+                let ticket = authority.begin_checkpoint(header.visible_ts, meta.next_sequence);
+                CapturedTable {
+                    id,
+                    authority,
+                    ticket,
+                }
+            })
+            .collect();
+        drop(store);
+        drop(section);
+        Ok(CheckpointCapture {
+            header,
+            history,
+            pin,
+            tables,
+        })
+    }
+
+    /// Checkpoint steps 4–5: write the system file and the dirty tables' files, sync the
+    /// directory, install the next manifest, then (manifest mutex still held) `installed` for
+    /// every table, retire the replaced files and clean up.
+    fn write_and_install(
+        &self,
+        capture: &CheckpointCapture,
+        files: &mut ComponentFiles<'_>,
+    ) -> Result<()> {
+        let c = capture.header.visible_ts;
+        let pin_ts = capture.pin.ts();
+        let id = files.allocate()?;
+        let system = write_system_file(
+            files.vfs(),
+            id,
+            c,
+            capture.header.next_txn_id,
+            &capture.history,
+        )?;
+        let mut edits = std::collections::BTreeMap::new();
+        for t in capture.tables.iter().filter(|t| t.ticket.dirty) {
+            edits.insert(
+                t.id,
+                t.authority.write_checkpoint(&t.ticket, pin_ts, files)?,
+            );
+        }
+        self.vfs.sync_dir()?;
+
+        let (mut manifest, _rank) = lock_manifest(&self.manifest);
+        manifest.note_buffered(files.max_buffered());
+        let previous = manifest.current().clone();
+        let name = manifest_name(previous.n + 1);
+        let created: std::collections::BTreeSet<_> = files.created().iter().copied().collect();
+        let mut next = ManifestV2 {
+            n: 0,
+            checkpoint_ts: c,
+            next_file_id: previous.next_file_id,
+            system: SystemEntry {
+                replay_from: c,
+                file: Some(system),
+            },
+            tables: std::collections::BTreeMap::new(),
+            derived: capture
+                .header
+                .projections
+                .keys()
+                .map(|&id| RepKey::Projection(id))
+                .chain(capture.header.indexes.keys().map(|&id| RepKey::Index(id)))
+                .map(|key| (key, DerivedState::RebuildRequired))
+                .collect(),
+        };
+        for t in &capture.tables {
+            // Carried forward: no mutation of the table committed in `(replay_from, C]` and
+            // `next_sequence` moves only with committed mutations, so its file is its state.
+            let edit = edits
+                .remove(&t.id)
+                .unwrap_or(ComponentEdit::RaiseReplayFrom {
+                    ts: c,
+                    next_sequence: t.ticket.next_sequence,
+                });
+            let entry = edit
+                .apply(t.id, previous.tables.get(&t.id))
+                .map_err(|reason| corrupted(&name, format!("table {}: {reason}", t.id)))?;
+            check_full_state_file(&name, t.id, &entry, &previous, &created)?;
+            next.tables.insert(t.id, entry);
+        }
+        manifest.install(next)?;
+        for t in &capture.tables {
+            t.authority.installed(&manifest.current().tables[&t.id]);
+        }
+        manifest.retire_replaced(&previous);
+        manifest.cleanup();
         Ok(())
+    }
+
+    /// What the checkpointer wrote and deleted since open (bytes per file kind, installs,
+    /// `max_buffered`; Phase 13a exit criteria 2 and 9). Takes the manifest mutex.
+    pub fn checkpoint_stats(&self) -> CheckpointStats {
+        *lock_manifest(&self.manifest).0.stats()
+    }
+
+    /// **Test only:** the current manifest (the last one installed or chosen at recovery).
+    /// Takes the manifest mutex.
+    #[doc(hidden)]
+    pub fn current_manifest(&self) -> ManifestV2 {
+        lock_manifest(&self.manifest).0.current().clone()
     }
 
     /// Under the commit section (O(catalog), no rows): the durable meta state as a checkpoint
@@ -1691,6 +1898,51 @@ impl EngineInner {
 
 /// A test hook run before every checkpoint chunk read ([`EngineInner::set_checkpoint_hook`]).
 pub type CheckpointHook = std::sync::Arc<dyn Fn(&EngineInner) + Send + Sync>;
+
+/// What a checkpoint captured in the commit section.
+struct CheckpointCapture {
+    header: DurableMeta,
+    history: std::sync::Arc<CatalogHistory>,
+    /// The maintenance pin at `header.visible_ts`; dropped after the install.
+    pin: SnapshotPin,
+    /// Every table of `header` with its authority and ticket.
+    tables: Vec<CapturedTable>,
+}
+
+struct CapturedTable {
+    id: TableId,
+    authority: std::sync::Arc<dyn Authority>,
+    ticket: CheckpointTicket,
+}
+
+/// The install assertion (review 13a-2, 13a-2.6; release builds too): a full-state entry names
+/// a file that the current manifest references or that this checkpoint wrote.
+fn check_full_state_file(
+    manifest: &str,
+    table: TableId,
+    entry: &TableComponent,
+    current: &ManifestV2,
+    created: &std::collections::BTreeSet<nexdb_log::files::FileId>,
+) -> Result<()> {
+    let TableComponent::FullState(e) = entry else {
+        return Ok(());
+    };
+    match e.file {
+        None => Err(corrupted(
+            manifest,
+            format!("table {table}: full-state entry without a file"),
+        )),
+        Some(f) if created.contains(&f.id) || current.files().any(|(_, g)| g == f) => Ok(()),
+        Some(f) => Err(corrupted(
+            manifest,
+            format!(
+                "table {table}: file {} neither in the current manifest nor written by this \
+                 checkpoint",
+                f.id.0
+            ),
+        )),
+    }
+}
 
 /// A checkpoint's rows: each table's authority read at the checkpoint pin, one chunk of at most
 /// `work_batch` row chains per authority hold (ADR 0019).
@@ -1866,6 +2118,112 @@ mod tests {
             clock.advance(std::time::Duration::from_secs(3601));
             assert!(!waiter.join().unwrap(), "timed out");
         });
+    }
+
+    /// Review 13a-2, 13a-2.6: the install assertion (release builds too) rejects a full-state
+    /// entry without a file and one naming a file neither in the current manifest nor written
+    /// by the checkpoint; it accepts a carried file and a new one.
+    #[test]
+    fn the_install_assertion_rejects_entries_without_a_written_file() {
+        use nexdb_log::files::{FileId, FileRef};
+        use nexdb_log::manifest::FullStateEntry;
+        let e = engine_with_table(EngineConfig::default());
+        e.checkpoint().unwrap();
+        let current = e.current_manifest();
+        let TableComponent::FullState(carried) = current.tables[&TableId::ZERO] else {
+            panic!("full-state")
+        };
+        let entry = |file| TableComponent::FullState(FullStateEntry { file, ..carried });
+        let created = std::collections::BTreeSet::from([FileId(9_999)]);
+        let check = |c: &TableComponent| {
+            check_full_state_file("MANIFEST-x", TableId::ZERO, c, &current, &created)
+        };
+        let reason = |r: Result<()>| match r {
+            Err(Error::CheckpointCorrupted { reason, .. }) => reason,
+            other => panic!("{other:?}"),
+        };
+        assert!(reason(check(&entry(None))).contains("without a file"));
+        let stranger = FileRef {
+            id: FileId(777),
+            len: 48,
+            footer_crc: 1,
+        };
+        assert!(reason(check(&entry(Some(stranger)))).contains("neither in the current"));
+        assert_eq!(check(&entry(carried.file)), Ok(()));
+        let new = FileRef {
+            id: FileId(9_999),
+            ..stranger
+        };
+        assert_eq!(check(&entry(Some(new))), Ok(()));
+    }
+
+    /// Dirty tracking (Phase 13a spec): a table without an entry or with an entry without a
+    /// file (an upgraded P0 table's synthesized entry) is dirty without mutations; after an
+    /// install it is clean until a mutation is applied above its `replay_from`.
+    #[test]
+    fn dirty_tracking_follows_mutations_and_installs() {
+        use nexdb_log::manifest::FullStateEntry;
+        let e = engine_with_table(EngineConfig::default());
+        let a = e.authority(TableId::ZERO).unwrap();
+        assert_eq!(a.component(), None);
+        assert!(a.needs_write());
+        e.checkpoint().unwrap();
+        let installed = a.component().unwrap();
+        assert_eq!(installed.replay_from(), e.visible_ts());
+        assert!(!a.needs_write());
+        let ts = e.visible_ts();
+        let section = e.commit_section().unwrap();
+        assert!(!a.begin_checkpoint(ts, 0).dirty);
+        drop(section);
+        let mut tx = e.begin();
+        tx.insert(TableId::ZERO, Row::new(vec![Value::Int64(1)]))
+            .unwrap();
+        let committed = tx.commit().unwrap().unwrap();
+        assert!(a.begin_checkpoint(committed, 1).dirty);
+        // A synthesized entry without a file needs a write although nothing was applied.
+        let TableComponent::FullState(entry) = installed else {
+            panic!()
+        };
+        let without = TableComponent::FullState(FullStateEntry {
+            file: None,
+            replay_from: committed,
+            ..entry
+        });
+        a.installed(&without);
+        assert!(a.needs_write());
+        assert!(a.begin_checkpoint(committed, 1).dirty);
+    }
+
+    /// Lock ranks (review 13a-2.7): an acquisition below the highest held rank panics in debug
+    /// builds, an equal one only at the authority and leaf ranks is allowed; the manifest mutex
+    /// is never taken with a store lock held (review 13a-8).
+    #[test]
+    #[cfg(debug_assertions)]
+    fn lock_ranks_are_checked_in_debug_builds() {
+        use crate::locks::{rank, ranked};
+        {
+            let _a = ranked(rank::AUTHORITY);
+            let _b = ranked(rank::AUTHORITY);
+            let _leaf = ranked(rank::LEAF);
+        }
+        let e = engine_with_table(EngineConfig::default());
+        let below = std::panic::catch_unwind(|| {
+            let _store = ranked(rank::STORE);
+            let _commit = ranked(rank::COMMIT);
+        });
+        assert!(below.is_err(), "rank 4 after rank 5");
+        let equal = std::panic::catch_unwind(|| {
+            let _a = ranked(rank::STORE);
+            let _b = ranked(rank::STORE);
+        });
+        assert!(equal.is_err(), "equal rank 5");
+        let manifest = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _store = e.store_read();
+            let _ = crate::authority::lock_manifest(&e.manifest);
+        }));
+        assert!(manifest.is_err(), "manifest mutex under the store lock");
+        // The stack is empty again after the unwinds: a normal checkpoint works.
+        e.checkpoint().unwrap();
     }
 
     /// `gc()` publishes the version horizon it pruned the authorities at (Phase 11 spec, GC);

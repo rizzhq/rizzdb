@@ -9,6 +9,7 @@ use nexdb_core::{
     ProjectionDef, ProjectionId, Result, Row, RowId, Snapshot, TableId, Timestamp, TxnId, Value,
     ValueRange,
 };
+use nexdb_log::recovery::OwnedPrev;
 use nexdb_log::{CommitRecord, MutationOp, Record, RowMutation};
 
 use crate::EngineInner;
@@ -22,9 +23,27 @@ use crate::sync::Ordering;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum WriteOp {
     Insert(Row),
-    Update(Row),
-    /// Carries the key of the deleted row, read when the transaction saw it (ADR 0017).
-    Delete(Value),
+    /// The new row and the encoded length of the committed version it supersedes (the one
+    /// the transaction read at `read_ts`; Phase 13a, `Applied::prev`).
+    Update(Row, u32),
+    /// Carries the key of the deleted row, read when the transaction saw it (ADR 0017), and
+    /// the encoded length of the committed version it supersedes.
+    Delete(Value, u32),
+}
+
+impl WriteOp {
+    /// The encoded length of the committed version this write supersedes (`None`: an insert).
+    fn prev_len(&self) -> Option<u32> {
+        match self {
+            WriteOp::Insert(_) => None,
+            WriteOp::Update(_, len) | WriteOp::Delete(_, len) => Some(*len),
+        }
+    }
+}
+
+/// The encoded length of a committed row (`row_len`; rows are bounded by the record size).
+fn encoded_len(row: &Row) -> u32 {
+    u32::try_from(nexdb_log::codec::row_len(row)).expect("a row fits a WAL record")
 }
 
 /// The kind of a transaction, fixed at begin (ADR 0017).
@@ -84,6 +103,9 @@ struct Prepared {
     keys: Vec<Value>,
     /// The record's mutations, in write-set order.
     mutations: Vec<RowMutation>,
+    /// Per mutation, the superseded version (`None` for inserts): what the authorities'
+    /// `apply` receives as `Applied::prev`.
+    prevs: Vec<Option<OwnedPrev>>,
 }
 
 /// Commit steps 2–3 (Phase 10 spec, "Two horizons and the commit section"; the order is the
@@ -129,7 +151,7 @@ pub(crate) fn overlay(
             break;
         }
         rows.remove(id);
-        if let WriteOp::Insert(row) | WriteOp::Update(row) = op
+        if let WriteOp::Insert(row) | WriteOp::Update(row, _) = op
             && keep(row)
         {
             rows.insert(*id, row.clone());
@@ -473,9 +495,31 @@ impl<'e> Txn<'e> {
     /// The overlaid row with this id.
     fn overlaid(&self, authority: &dyn Authority, t: TableId, id: RowId) -> Option<Row> {
         match self.writes.get(&(t, id)) {
-            Some(WriteOp::Insert(row) | WriteOp::Update(row)) => Some(row.clone()),
-            Some(WriteOp::Delete(_)) => None,
+            Some(WriteOp::Insert(row) | WriteOp::Update(row, _)) => Some(row.clone()),
+            Some(WriteOp::Delete(..)) => None,
             None => authority.get(self.snapshot.read_ts, id),
+        }
+    }
+
+    /// [`Txn::overlaid`] with the encoded length of the committed version a write to the row
+    /// would supersede: the version read at `read_ts` (first-committer-wins makes it the one
+    /// the commit supersedes), carried over from an earlier own update; `None` for an own
+    /// insert.
+    fn overlaid_with_prev(
+        &self,
+        authority: &dyn Authority,
+        t: TableId,
+        id: RowId,
+    ) -> Option<(Row, Option<u32>)> {
+        match self.writes.get(&(t, id)) {
+            Some(WriteOp::Insert(row)) => Some((row.clone(), None)),
+            Some(WriteOp::Update(row, len)) => Some((row.clone(), Some(*len))),
+            Some(WriteOp::Delete(..)) => None,
+            None => {
+                let row = authority.get(self.snapshot.read_ts, id)?;
+                let len = encoded_len(&row);
+                Some((row, Some(len)))
+            }
         }
     }
 
@@ -497,7 +541,9 @@ impl<'e> Txn<'e> {
             .range((t, RowId::new(PartitionId::ZERO, 0))..)
             .take_while(|((wt, _), _)| *wt == t)
             .find_map(|((_, id), op)| match op {
-                WriteOp::Insert(row) | WriteOp::Update(row) if row.values()[pk.index()] == *key => {
+                WriteOp::Insert(row) | WriteOp::Update(row, _)
+                    if row.values()[pk.index()] == *key =>
+                {
                     Some((*id, row.clone()))
                 }
                 _ => None,
@@ -579,7 +625,7 @@ impl<'e> Txn<'e> {
             .range((t, RowId::new(PartitionId::ZERO, 0))..)
             .take_while(|((wt, _), _)| *wt == t)
             .any(|(_, op)| {
-                matches!(op, WriteOp::Insert(r) | WriteOp::Update(r) if r.values()[pk.index()] == *key)
+                matches!(op, WriteOp::Insert(r) | WriteOp::Update(r, _) if r.values()[pk.index()] == *key)
             });
         if committed.is_some() || own {
             return Err(Error::DuplicateKey { table: t });
@@ -593,29 +639,30 @@ impl<'e> Txn<'e> {
         self.enter()?;
         let checked = self.update_check(t, id, &row);
         self.pin.check_live()?; // the read guard's leave, before anything is buffered
-        checked?;
-        let op = match self.writes.get(&(t, id)) {
-            Some(WriteOp::Insert(_)) => WriteOp::Insert(row),
-            _ => WriteOp::Update(row),
+        let prev_len = checked?;
+        let op = match prev_len {
+            None => WriteOp::Insert(row),
+            Some(len) => WriteOp::Update(row, len),
         };
         self.writes.insert((t, id), op);
         Ok(())
     }
 
-    /// The checks of [`Txn::update`].
-    fn update_check(&self, t: TableId, id: RowId, row: &Row) -> Result<()> {
+    /// The checks of [`Txn::update`]; returns the superseded committed version's length
+    /// (`None` if the row is the transaction's own insert).
+    fn update_check(&self, t: TableId, id: RowId, row: &Row) -> Result<Option<u32>> {
         // The row check runs under the catalog hold; its error comes after `RowNotFound`.
         let ((pk, checked), authority) =
             self.resolve(t, |def| Ok((def.primary_key.index(), def.check_row(row))))?;
         unsupported(&*authority, t, "update")?;
-        let Some(current) = self.overlaid(&*authority, t, id) else {
+        let Some((current, prev_len)) = self.overlaid_with_prev(&*authority, t, id) else {
             return Err(Error::RowNotFound { table: t, row: id });
         };
         checked?;
         if row.values()[pk] != current.values()[pk] {
             return Err(Error::PrimaryKeyChanged { table: t, row: id });
         }
-        Ok(())
+        Ok(prev_len)
     }
 
     /// Deletes a visible row.
@@ -624,23 +671,26 @@ impl<'e> Txn<'e> {
         self.enter()?;
         let checked = self.delete_check(t, id);
         self.pin.check_live()?; // the read guard's leave, before anything is buffered
-        let key = checked?;
-        if let Some(WriteOp::Insert(_)) = self.writes.get(&(t, id)) {
-            self.writes.remove(&(t, id));
-        } else {
-            self.writes.insert((t, id), WriteOp::Delete(key));
+        match checked? {
+            (_, None) => {
+                self.writes.remove(&(t, id));
+            }
+            (key, Some(len)) => {
+                self.writes.insert((t, id), WriteOp::Delete(key, len));
+            }
         }
         Ok(())
     }
 
-    /// The checks of [`Txn::delete`]; returns the key of the visible row.
-    fn delete_check(&self, t: TableId, id: RowId) -> Result<Value> {
+    /// The checks of [`Txn::delete`]; returns the key of the visible row and the superseded
+    /// committed version's length (`None`: the transaction's own insert).
+    fn delete_check(&self, t: TableId, id: RowId) -> Result<(Value, Option<u32>)> {
         let (pk, authority) = self.resolve(t, |def| Ok(def.primary_key.index()))?;
         unsupported(&*authority, t, "delete")?;
-        let Some(current) = self.overlaid(&*authority, t, id) else {
+        let Some((current, prev_len)) = self.overlaid_with_prev(&*authority, t, id) else {
             return Err(Error::RowNotFound { table: t, row: id });
         };
-        Ok(current.values()[pk].clone())
+        Ok((current.values()[pk].clone(), prev_len))
     }
 
     /// The first conflict of the write set against the recent-change table: row conflicts of
@@ -653,7 +703,7 @@ impl<'e> Txn<'e> {
     ) -> Option<(TableId, ConflictTarget)> {
         let read_ts = self.snapshot.read_ts;
         for ((t, id), op) in &self.writes {
-            let rewrites = matches!(op, WriteOp::Update(_) | WriteOp::Delete(_));
+            let rewrites = matches!(op, WriteOp::Update(..) | WriteOp::Delete(..));
             if rewrites && conflicts.row_changed_after(*t, *id, read_ts) {
                 return Some((*t, ConflictTarget::Row(*id)));
             }
@@ -689,7 +739,7 @@ impl<'e> Txn<'e> {
             reclaimed: None,
         };
         for ((t, id), op) in &self.writes {
-            if matches!(op, WriteOp::Update(_) | WriteOp::Delete(_)) {
+            if matches!(op, WriteOp::Update(..) | WriteOp::Delete(..)) {
                 if verdict.reclaimed.is_none() && authorities[t].get(read_ts, *id).is_none() {
                     verdict.reclaimed = Some(*id);
                 }
@@ -774,7 +824,7 @@ impl<'e> Txn<'e> {
             return (Err(e), Some(decided));
         }
         let commit_ts = record.commit_ts();
-        self.publish(&mut section, record, prepared.keys);
+        self.publish(&mut section, record, prepared.keys, &prepared.prevs);
         drop(section);
         drop(self.pin);
         (Ok(Some(commit_ts)), Some(decided))
@@ -788,14 +838,14 @@ impl<'e> Txn<'e> {
             self.writes
                 .iter()
                 .map(|((t, _), op)| match op {
-                    WriteOp::Insert(row) | WriteOp::Update(row) => {
+                    WriteOp::Insert(row) | WriteOp::Update(row, _) => {
                         let def = store
                             .catalog
                             .table_def(self.snapshot.catalog_version, *t)
                             .expect("validated table");
                         def.key_of(row).clone()
                     }
-                    WriteOp::Delete(key) => key.clone(),
+                    WriteOp::Delete(key, _) => key.clone(),
                 })
                 .collect()
         };
@@ -806,12 +856,27 @@ impl<'e> Txn<'e> {
                 table: *t,
                 row_id: *id,
                 op: match op {
-                    WriteOp::Insert(row) | WriteOp::Update(row) => MutationOp::Put(row.clone()),
-                    WriteOp::Delete(_) => MutationOp::Delete,
+                    WriteOp::Insert(row) | WriteOp::Update(row, _) => MutationOp::Put(row.clone()),
+                    WriteOp::Delete(..) => MutationOp::Delete,
                 },
             })
             .collect();
-        Prepared { keys, mutations }
+        let prevs = self
+            .writes
+            .values()
+            .zip(&keys)
+            .map(|(op, key)| {
+                op.prev_len().map(|len| OwnedPrev {
+                    len,
+                    key: key.clone(),
+                })
+            })
+            .collect();
+        Prepared {
+            keys,
+            mutations,
+            prevs,
+        }
     }
 
     /// Pipeline phase 2, in the commit section: prune the recent-change table, check liveness,
@@ -884,7 +949,13 @@ impl<'e> Txn<'e> {
     /// recent-change table, apply to the authorities (an unwind poisons), apply to the
     /// attached synchronous representations (an unwind disconnects only that one) and advance
     /// their coverage, push to the commit stream, publish `visible_ts`.
-    fn publish(&self, section: &mut crate::CommitGuard<'_>, record: Record, keys: Vec<Value>) {
+    fn publish(
+        &self,
+        section: &mut crate::CommitGuard<'_>,
+        record: Record,
+        keys: Vec<Value>,
+        prevs: &[Option<OwnedPrev>],
+    ) {
         let engine = self.engine;
         let commit_ts = record.commit_ts();
         section.conflicts.record(
@@ -908,7 +979,7 @@ impl<'e> Txn<'e> {
                     "injected authority panic"
                 );
                 if let Record::Commit(c) = &record {
-                    store.apply_commit(c);
+                    store.apply_commit(c, prevs);
                 }
             },
             || {
@@ -970,8 +1041,8 @@ mod loom_tests {
             primary_key: ColumnId::ZERO,
         };
         let a = RefAuthority::new(def, Timestamp::new(1), 2, std::sync::Arc::default());
-        a.apply(Timestamp::new(2), &[&put(0, 0), &put(1, 0)]);
-        a.apply(Timestamp::new(3), &[&put(0, 3), &put(1, 3)]);
+        a.apply_rows(Timestamp::new(2), &[&put(0, 0), &put(1, 0)]);
+        a.apply_rows(Timestamp::new(3), &[&put(0, 3), &put(1, 3)]);
         std::sync::Arc::new(a)
     }
 

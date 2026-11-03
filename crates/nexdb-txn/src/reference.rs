@@ -6,12 +6,14 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Bound;
 
 use nexdb_core::{
-    ColumnId, KeyRange, Row, RowChunk, RowId, SnapshotInterval, TableDef, Timestamp, Value,
+    ColumnId, KeyRange, Result, Row, RowChunk, RowId, SnapshotInterval, TableDef, Timestamp, Value,
 };
 use nexdb_log::{MutationOp, RowMutation};
 
 use crate::authority::{
-    Authority, RetainedBatch, RetainedValues, assert_outside_commit_section, retained_cost,
+    Applied, Authority, CheckpointTicket, ComponentEdit, ComponentFiles, DurableComponent, Prev,
+    RetainedBatch, RetainedValues, TableComponent, assert_outside_commit_section, retained_cost,
+    write_full_state,
 };
 use crate::locks::{LockClass, LockStats, WORK_BOUND};
 use crate::store::{GcStats, PruneStep};
@@ -170,12 +172,21 @@ impl Versions {
     /// The row-level record rules the durable layer no longer checks at runtime (ADR 0017
     /// amendment 8; debug builds): a delete or update finds a live row, an update keeps the
     /// key, and an inserted key has no live owner.
-    fn check_record_rules(&self, def: &TableDef, m: &RowMutation) {
+    fn check_record_rules(&self, def: &TableDef, m: &RowMutation, prev: Option<Prev<'_>>) {
         let live = self
             .rows
             .get(&m.row_id)
             .and_then(VecDeque::back)
             .and_then(|v| v.row.as_ref());
+        // The engine's bookkeeping of the superseded version (Phase 13a, `Applied::prev`).
+        let expected = live.map(|old| (size(Some(old)), def.key_of(old)));
+        assert_eq!(
+            prev.map(|p| (u64::from(p.len), p.key)),
+            expected,
+            "engine bug: table {} {:?}: Applied::prev differs from the chain",
+            def.id,
+            m.row_id
+        );
         match (&m.op, live) {
             (MutationOp::Delete, live) => assert!(
                 live.is_some(),
@@ -255,6 +266,10 @@ pub(crate) struct RefAuthority {
     /// Debug-asserts the row-level record rules in `apply` (off only in the shadow validator
     /// test, which commits a record breaking them on purpose).
     apply_checks: bool,
+    /// `created_at` (the table file's header).
+    created_at: Timestamp,
+    /// The installed component and dirty tracking (Phase 13a).
+    durable: DurableComponent,
     versions: RwLock<Versions>,
 }
 
@@ -275,6 +290,8 @@ impl RefAuthority {
             next_sequence: AtomicU64::new(next_sequence),
             batch: WORK_BOUND,
             apply_checks: true,
+            created_at,
+            durable: DurableComponent::default(),
             versions: RwLock::new(Versions {
                 lower: created_at,
                 applied_through: created_at,
@@ -291,6 +308,12 @@ impl RefAuthority {
     /// Walks at most `batch` keys per lock hold in `scan_key_range` (tests lower it).
     pub fn with_batch(mut self, batch: usize) -> Self {
         self.batch = batch.max(1);
+        self
+    }
+
+    /// The authority's last installed component (`None`: no manifest entry yet).
+    pub(crate) fn with_component(mut self, component: Option<TableComponent>) -> Self {
+        self.durable = DurableComponent::new(component);
         self
     }
 
@@ -335,6 +358,34 @@ impl RefAuthority {
         let resume = (walked == max).then(|| last.cloned()).flatten();
         v.work(walked);
         (rows, resume)
+    }
+}
+
+#[cfg(test)]
+impl RefAuthority {
+    /// **Tests:** [`Authority::apply`] with each mutation's `prev` read from the chains (what
+    /// `Txn::prepare` computes from the transaction's reads).
+    pub(crate) fn apply_rows(&self, commit_ts: Timestamp, mutations: &[&RowMutation]) {
+        let prevs: Vec<Option<(u32, Value)>> = {
+            let v = crate::sync::read(&self.versions);
+            mutations
+                .iter()
+                .map(|m| {
+                    let old = v.rows.get(&m.row_id)?.back()?.row.as_ref()?;
+                    let len = u32::try_from(size(Some(old))).expect("row length fits u32");
+                    Some((len, self.def.key_of(old).clone()))
+                })
+                .collect()
+        };
+        let applied: Vec<Applied<'_>> = mutations
+            .iter()
+            .zip(&prevs)
+            .map(|(m, p)| Applied {
+                mutation: m,
+                prev: p.as_ref().map(|(len, key)| Prev { len: *len, key }),
+            })
+            .collect();
+        self.apply(commit_ts, &applied);
     }
 }
 
@@ -385,14 +436,18 @@ impl Authority for RefAuthority {
         true
     }
 
-    fn apply(&self, commit_ts: Timestamp, mutations: &[&RowMutation]) {
+    fn apply(&self, commit_ts: Timestamp, mutations: &[Applied<'_>]) {
         let mut v = self.locks.write(&self.versions, LockClass::Authority);
         debug_assert!(commit_ts > v.applied_through, "commits apply in order");
         v.applied_through = commit_ts;
-        for m in mutations {
+        if !mutations.is_empty() {
+            self.durable.note_mutation(commit_ts);
+        }
+        for applied in mutations {
+            let m = applied.mutation;
             debug_assert_eq!(m.table, self.def.id, "mutation of another table");
             if cfg!(debug_assertions) && self.apply_checks {
-                v.check_record_rules(&self.def, m);
+                v.check_record_rules(&self.def, m, applied.prev);
             }
             let row = match &m.op {
                 MutationOp::Put(row) => {
@@ -588,6 +643,39 @@ impl Authority for RefAuthority {
         batch
     }
 
+    fn component(&self) -> Option<TableComponent> {
+        self.durable.component()
+    }
+
+    fn needs_write(&self) -> bool {
+        self.durable.needs_write()
+    }
+
+    fn begin_checkpoint(&self, ts: Timestamp, next_sequence: u64) -> CheckpointTicket {
+        self.durable.begin_checkpoint(ts, next_sequence)
+    }
+
+    fn write_checkpoint(
+        &self,
+        ticket: &CheckpointTicket,
+        pin_ts: Timestamp,
+        files: &mut ComponentFiles<'_>,
+    ) -> Result<ComponentEdit> {
+        write_full_state(
+            self,
+            &self.def,
+            self.created_at,
+            ticket,
+            pin_ts,
+            self.batch,
+            files,
+        )
+    }
+
+    fn installed(&self, entry: &TableComponent) {
+        self.durable.installed(entry);
+    }
+
     fn restore(&self, id: RowId, commit_ts: Timestamp, row: Row) {
         let mut v = self.locks.write(&self.versions, LockClass::Authority);
         let key = self.def.key_of(&row).clone();
@@ -738,7 +826,7 @@ mod tests {
                 }
             }
             for a in authorities {
-                a.apply(ts, &mutations.iter().collect::<Vec<_>>());
+                a.apply_rows(ts, &mutations.iter().collect::<Vec<_>>());
             }
         }
 
@@ -966,6 +1054,50 @@ mod tests {
         let _ = a.get(Timestamp::new(10), RowId::new(PartitionId::ZERO, 0));
     }
 
+    /// Phase 13a: `apply` cross-checks `Applied::prev` against the chain (debug builds): an
+    /// update with the superseded version's length and key passes, a wrong length panics.
+    #[test]
+    #[cfg(debug_assertions)]
+    fn apply_cross_checks_the_superseded_version() {
+        let a = authority(WORK_BOUND);
+        let id = RowId::new(PartitionId::ZERO, 0);
+        let put = |v: i64| RowMutation {
+            table: TableId::ZERO,
+            row_id: id,
+            op: MutationOp::Put(Row::new(vec![Value::Int64(0), Value::Int64(v)])),
+        };
+        let first = put(1);
+        a.apply(Timestamp::new(2), &[Applied::insert(&first)]);
+        let len = u32::try_from(size(Some(&Row::new(vec![
+            Value::Int64(0),
+            Value::Int64(1),
+        ]))))
+        .unwrap();
+        let key = Value::Int64(0);
+        let second = put(2);
+        a.apply(
+            Timestamp::new(3),
+            &[Applied {
+                mutation: &second,
+                prev: Some(Prev { len, key: &key }),
+            }],
+        );
+        let third = put(3);
+        let wrong = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            a.apply(
+                Timestamp::new(4),
+                &[Applied {
+                    mutation: &third,
+                    prev: Some(Prev {
+                        len: len + 1,
+                        key: &key,
+                    }),
+                }],
+            );
+        }));
+        assert!(wrong.is_err(), "a wrong prev is an engine bug");
+    }
+
     /// Review of items 6b–10, finding 5: `retained_values` collects the distinct values of the
     /// retained versions (no row clones), costs the versions walked, ends the prefix before a
     /// row that would exceed `max` (the first row is always examined), and leaves a chain
@@ -982,7 +1114,7 @@ mod tests {
                 row_id: id(seq),
                 op: MutationOp::Put(Row::new(vec![Value::Int64(seq as i64), Value::Int64(v)])),
             };
-            a.apply(Timestamp::new(ts), &[&m]);
+            a.apply_rows(Timestamp::new(ts), &[&m]);
         };
         put(0, 0); // ts 2
         put(1, 7); // ts 3

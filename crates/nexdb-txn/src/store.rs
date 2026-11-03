@@ -8,9 +8,12 @@ use nexdb_core::{
     CatalogVersion, Error, IndexDef, IndexId, ProjectionDef, ProjectionId, Result, TableDef,
     TableId, Timestamp,
 };
-use nexdb_log::{CommitRecord, RowMutation};
+use nexdb_log::CommitRecord;
+#[cfg(all(test, loom))]
+use nexdb_log::RowMutation;
+use nexdb_log::recovery::OwnedPrev;
 
-use crate::authority::Authority;
+use crate::authority::{Applied, Authority, Prev};
 use crate::locks::{LockClass, LockStats};
 use crate::sync::{AtomicU64, Ordering, RwLock};
 
@@ -228,11 +231,19 @@ impl Store {
     }
 
     /// Commit step 5: applies a commit to every table's authority, an empty slice for tables
-    /// it does not touch (ADR 0013: every commit reaches every authority).
-    pub fn apply_commit(&self, record: &CommitRecord) {
-        let mut by_table: BTreeMap<TableId, Vec<&RowMutation>> = BTreeMap::new();
-        for m in &record.mutations {
-            by_table.entry(m.table).or_default().push(m);
+    /// it does not touch (ADR 0013: every commit reaches every authority). `prevs[i]` is the
+    /// version mutation `i` supersedes (`Applied::prev`).
+    pub fn apply_commit(&self, record: &CommitRecord, prevs: &[Option<OwnedPrev>]) {
+        debug_assert_eq!(record.mutations.len(), prevs.len(), "one prev per mutation");
+        let mut by_table: BTreeMap<TableId, Vec<Applied<'_>>> = BTreeMap::new();
+        for (m, p) in record.mutations.iter().zip(prevs) {
+            by_table.entry(m.table).or_default().push(Applied {
+                mutation: m,
+                prev: p.as_ref().map(|p| Prev {
+                    len: p.len,
+                    key: &p.key,
+                }),
+            });
         }
         debug_assert!(
             by_table.keys().all(|t| self.tables.contains_key(t)),
@@ -242,6 +253,32 @@ impl Store {
             let mutations = by_table.get(table).map_or(&[][..], Vec::as_slice);
             authority.apply(record.commit_ts, mutations);
         }
+    }
+
+    /// **Tests:** [`Store::apply_commit`] with each mutation's `prev` read from its authority
+    /// at `applied_through` (what `Txn::prepare` computes from the transaction's reads).
+    #[cfg(all(test, loom))]
+    pub fn apply_test_commit(&self, record: &CommitRecord) {
+        let prevs: Vec<Option<OwnedPrev>> = record
+            .mutations
+            .iter()
+            .map(|m| {
+                let authority = &self.tables[&m.table];
+                let row = authority.get(authority.coverage().upper, m.row_id)?;
+                let def = self
+                    .catalog
+                    .tables
+                    .iter()
+                    .find(|e| e.def.id == m.table)
+                    .map(|e| &e.def)
+                    .expect("table in the catalog");
+                Some(OwnedPrev {
+                    len: u32::try_from(nexdb_log::codec::row_len(&row)).expect("row fits"),
+                    key: def.key_of(&row).clone(),
+                })
+            })
+            .collect();
+        self.apply_commit(record, &prevs);
     }
 
     /// Advances every authority over a DDL commit (no mutations).
@@ -448,7 +485,7 @@ mod loom_tests {
                     &s1,
                     &v1,
                     Timestamp::new(2),
-                    |s| s.apply_commit(&record),
+                    |s| s.apply_test_commit(&record),
                     || (),
                 );
             });
@@ -480,7 +517,7 @@ mod loom_tests {
                     &s1,
                     &v1,
                     Timestamp::new(2),
-                    |s| s.apply_commit(&record),
+                    |s| s.apply_test_commit(&record),
                     || (),
                 );
             });
@@ -590,7 +627,7 @@ mod loom_tests {
         builder.preemption_bound = Some(3);
         builder.check(|| {
             let store = store_with_tables(1);
-            store.apply_commit(&commit_2(&[0], 2));
+            store.apply_test_commit(&commit_2(&[0], 2));
             let store = crate::sync::Arc::new(RwLock::new(store));
             let visible = crate::sync::Arc::new(AtomicU64::new(2));
             let authority = read(&store).authority(TableId::ZERO).clone();
@@ -618,7 +655,7 @@ mod loom_tests {
                     &s1,
                     &v1,
                     Timestamp::new(3),
-                    |s| s.apply_commit(&record),
+                    |s| s.apply_test_commit(&record),
                     || (),
                 );
             });

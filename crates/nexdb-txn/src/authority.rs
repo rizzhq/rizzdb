@@ -17,11 +17,284 @@
 
 use std::collections::BTreeSet;
 
-use nexdb_core::{ColumnId, KeyRange, Row, RowChunk, RowId, SnapshotInterval, Timestamp, Value};
-use nexdb_log::RowMutation;
+use nexdb_core::{
+    ColumnId, KeyRange, Result, Row, RowChunk, RowId, SnapshotInterval, TableDef, Timestamp, Value,
+};
+use nexdb_log::components::{TableFileHeader, TableFileWriter};
+use nexdb_log::files::FileId;
+pub use nexdb_log::manifest::{ComponentEdit, FullStateEntry, TableComponent};
+use nexdb_log::{Checkpointer, RowMutation, Vfs};
 
-use crate::locks::WORK_BOUND;
+use crate::locks::{WORK_BOUND, rank};
 use crate::store::PruneStep;
+
+/// One mutation as applied, with what the engine knows about the version it supersedes
+/// (Phase 13a spec, "Authority trait").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Applied<'a> {
+    /// The mutation.
+    pub mutation: &'a RowMutation,
+    /// `None` for an insert; for an update or delete, the superseded version's encoded length
+    /// (`row_len`) and its primary key. Exact: first-committer-wins guarantees the version the
+    /// transaction read at `read_ts` is the one it supersedes (computed in `Txn::prepare`).
+    pub prev: Option<Prev<'a>>,
+}
+
+impl<'a> Applied<'a> {
+    /// An insert (no superseded version).
+    pub fn insert(mutation: &'a RowMutation) -> Self {
+        Self {
+            mutation,
+            prev: None,
+        }
+    }
+}
+
+/// The version an update or delete supersedes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Prev<'a> {
+    /// Its encoded length (`row_len`).
+    pub len: u32,
+    /// Its primary key.
+    pub key: &'a Value,
+}
+
+/// What a checkpoint captured for one table in the commit section (no I/O).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CheckpointTicket {
+    /// The checkpoint timestamp `C` (= `visible_ts` at the capture).
+    pub ts: Timestamp,
+    /// The table's next row sequence at `C` (`durable.meta().tables[t].next_sequence`).
+    pub next_sequence: u64,
+    /// A mutation was applied after the component's `replay_from`, or
+    /// [`Authority::needs_write`]: the checkpoint must write the table's files.
+    pub dirty: bool,
+    /// Opaque to the engine; the authority's own capture identity (full-state authorities:
+    /// 0; 13b: the frozen memtable).
+    pub token: u64,
+}
+
+/// Id allocation through the manifest mutex for a component writer, and the record of the
+/// files it created (retired by the engine if the checkpoint fails). Also runs the test-only
+/// checkpoint hook before every chunk read.
+pub struct ComponentFiles<'a> {
+    manifest: &'a std::sync::Mutex<Checkpointer>,
+    vfs: &'a dyn Vfs,
+    created: Vec<FileId>,
+    max_buffered: usize,
+    before_read: Option<&'a (dyn Fn() + 'a)>,
+}
+
+impl std::fmt::Debug for ComponentFiles<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ComponentFiles")
+            .field("created", &self.created)
+            .field("max_buffered", &self.max_buffered)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Locks the manifest mutex (rank 6). Debug builds assert that no commit, store or authority
+/// lock is held (review 13a-8: an `allocate` may write a lease-extension manifest).
+pub(crate) fn lock_manifest(
+    manifest: &std::sync::Mutex<Checkpointer>,
+) -> (
+    std::sync::MutexGuard<'_, Checkpointer>,
+    crate::locks::RankGuard,
+) {
+    crate::locks::assert_not_held(
+        &[rank::COMMIT, rank::STORE, rank::AUTHORITY],
+        "manifest mutex taken",
+    );
+    let rank = crate::locks::ranked(rank::MANIFEST);
+    let guard = manifest
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    (guard, rank)
+}
+
+impl<'a> ComponentFiles<'a> {
+    /// Files of one checkpoint, allocated from `manifest`'s checkpointer, written to `vfs`;
+    /// `before_read` runs before every chunk read.
+    pub(crate) fn new(
+        manifest: &'a std::sync::Mutex<Checkpointer>,
+        vfs: &'a dyn Vfs,
+        before_read: Option<&'a (dyn Fn() + 'a)>,
+    ) -> Self {
+        Self {
+            manifest,
+            vfs,
+            created: Vec::new(),
+            max_buffered: 0,
+            before_read,
+        }
+    }
+
+    /// The next file id (a short hold of the manifest mutex; may write a lease-extension
+    /// manifest). Never call it with a store or authority lock held (asserted in debug
+    /// builds). The id is recorded as created by this checkpoint.
+    ///
+    /// # Errors
+    ///
+    /// The lease extension's error.
+    pub fn allocate(&mut self) -> Result<FileId> {
+        let (mut checkpointer, _rank) = lock_manifest(self.manifest);
+        let id = checkpointer.allocate()?;
+        self.created.push(id);
+        Ok(id)
+    }
+
+    /// The file system the component files are written to.
+    pub fn vfs(&self) -> &dyn Vfs {
+        self.vfs
+    }
+
+    /// Runs before every chunk read of a component writer (the test-only checkpoint hook,
+    /// which may commit and run GC; no engine lock but the checkpoint-run mutex is held).
+    pub fn before_read(&self) {
+        if let Some(hook) = self.before_read {
+            hook();
+        }
+    }
+
+    /// Records a writer's largest buffer (`CheckpointStats::max_buffered`).
+    pub fn note_buffered(&mut self, bytes: usize) {
+        self.max_buffered = self.max_buffered.max(bytes);
+    }
+
+    /// The ids allocated through these files, in allocation order.
+    pub(crate) fn created(&self) -> &[FileId] {
+        &self.created
+    }
+
+    /// The largest buffer noted.
+    pub(crate) fn max_buffered(&self) -> usize {
+        self.max_buffered
+    }
+}
+
+/// The durability state every full-state authority keeps (Phase 13a spec, "Dirty
+/// tracking"): its installed component and the timestamp of the last applied mutation. The
+/// component cell is a mutex of rank 7 held O(1) (read by the capture in the commit section,
+/// replaced by `installed` under the manifest mutex); not a publication protocol, so plain
+/// `std` types also under loom.
+#[derive(Debug, Default)]
+pub(crate) struct DurableComponent {
+    component: std::sync::Mutex<Option<TableComponent>>,
+    /// `commit_ts` of the last `apply` with a non-empty slice (0: none since open).
+    last_mutation_ts: std::sync::atomic::AtomicU64,
+}
+
+impl DurableComponent {
+    /// The state of an authority whose last installed component is `component` (`None`: a
+    /// table without a manifest entry).
+    pub(crate) fn new(component: Option<TableComponent>) -> Self {
+        Self {
+            component: std::sync::Mutex::new(component),
+            last_mutation_ts: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    fn cell(
+        &self,
+    ) -> (
+        std::sync::MutexGuard<'_, Option<TableComponent>>,
+        crate::locks::RankGuard,
+    ) {
+        let rank = crate::locks::ranked(rank::AUTHORITY);
+        let guard = self
+            .component
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (guard, rank)
+    }
+
+    /// Called by `apply` with a non-empty slice (inside the commit section).
+    pub(crate) fn note_mutation(&self, commit_ts: Timestamp) {
+        self.last_mutation_ts
+            .store(commit_ts.get(), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(crate) fn component(&self) -> Option<TableComponent> {
+        self.cell().0.clone()
+    }
+
+    /// No entry, or a full-state entry without a file (an upgraded P0 table's synthesized
+    /// entry, review 13a-2).
+    pub(crate) fn needs_write(&self) -> bool {
+        Self::entry_needs_write(self.cell().0.as_ref())
+    }
+
+    fn entry_needs_write(entry: Option<&TableComponent>) -> bool {
+        matches!(
+            entry,
+            None | Some(TableComponent::FullState(FullStateEntry { file: None, .. }))
+        )
+    }
+
+    /// O(1), no I/O (commit section): `dirty = needs_write || last_mutation_ts >
+    /// replay_from`. Exact for `ts`: `apply` runs only in the commit section, which the
+    /// caller holds.
+    pub(crate) fn begin_checkpoint(&self, ts: Timestamp, next_sequence: u64) -> CheckpointTicket {
+        let (cell, _rank) = self.cell();
+        let last = self
+            .last_mutation_ts
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let dirty = Self::entry_needs_write(cell.as_ref())
+            || cell.as_ref().is_some_and(|c| last > c.replay_from().get());
+        CheckpointTicket {
+            ts,
+            next_sequence,
+            dirty,
+            token: 0,
+        }
+    }
+
+    pub(crate) fn installed(&self, entry: &TableComponent) {
+        *self.cell().0 = Some(entry.clone());
+    }
+}
+
+/// The full-state `write_checkpoint` of the reference and columnar test authorities: one
+/// `.tbl` file with the rows visible at `pin_ts`, read in chunks of `batch` row chains (one
+/// authority hold each, outside the commit section; the checkpoint's maintenance pin keeps
+/// them readable). The id is allocated before any read, so no authority lock is held then.
+pub(crate) fn write_full_state(
+    authority: &(impl Authority + ?Sized),
+    def: &TableDef,
+    created_at: Timestamp,
+    ticket: &CheckpointTicket,
+    pin_ts: Timestamp,
+    batch: usize,
+    files: &mut ComponentFiles<'_>,
+) -> Result<ComponentEdit> {
+    debug_assert_eq!(pin_ts, ticket.ts, "rows are read at the checkpoint's pin");
+    let id = files.allocate()?;
+    let mut writer = TableFileWriter::new(
+        files.vfs(),
+        id,
+        TableFileHeader {
+            table: def.id,
+            created_at,
+            written_at: ticket.ts,
+            next_sequence: ticket.next_sequence,
+        },
+    )?;
+    writer.push_all(|after| {
+        files.before_read();
+        Ok(authority.scan_chunk(pin_ts, after, batch))
+    })?;
+    files.note_buffered(writer.max_buffered());
+    let file = writer.finish()?;
+    Ok(ComponentEdit::Replace(TableComponent::FullState(
+        FullStateEntry {
+            table: def.id,
+            replay_from: ticket.ts,
+            next_sequence: ticket.next_sequence,
+            file: Some(file),
+        },
+    )))
+}
 
 /// Every row visible at `ts`, in `RowId` order, read in chunks of at most `batch` row chains
 /// per authority lock hold.
@@ -103,8 +376,9 @@ pub trait Authority: Send + Sync {
     /// `Txn::delete` fail with `Error::Unsupported` at operation time.
     fn supports_updates(&self) -> bool;
     /// Applies one table's mutations of a commit (possibly none), in commit order, and
-    /// advances `applied_through` to `commit_ts`. Infallible.
-    fn apply(&self, commit_ts: Timestamp, mutations: &[&RowMutation]);
+    /// advances `applied_through` to `commit_ts`. Infallible. Each mutation carries the
+    /// superseded version's length and key ([`Applied::prev`]).
+    fn apply(&self, commit_ts: Timestamp, mutations: &[Applied<'_>]);
     /// The row `id` visible at a covered snapshot `ts`.
     fn get(&self, ts: Timestamp, id: RowId) -> Option<Row>;
     /// The row holding `key` visible at a covered snapshot `ts`.
@@ -154,6 +428,38 @@ pub trait Authority: Send + Sync {
         rows: &[RowId],
         max: usize,
     ) -> RetainedBatch;
+
+    // Durability (Phase 13a spec, "Authority trait"; ADR 0013).
+
+    /// The manifest entry this authority is durable as (its last installed component);
+    /// `None` for a table created after the current manifest (no entry yet).
+    fn component(&self) -> Option<TableComponent>;
+    /// Whether the next checkpoint must write files even if no mutation was applied: no
+    /// entry, or an entry without a file (an upgraded P0 table's synthesized entry).
+    fn needs_write(&self) -> bool;
+    /// Commit section, O(1), no I/O: a checkpoint at `ts` (= `visible_ts`). `dirty`: a
+    /// mutation was applied after `component().replay_from`, or [`Authority::needs_write`].
+    fn begin_checkpoint(&self, ts: Timestamp, next_sequence: u64) -> CheckpointTicket;
+    /// Outside every engine lock (may do I/O): writes the component's files for the ticket,
+    /// reading rows at `pin_ts` (the checkpoint's maintenance pin, `= ticket.ts`) in chunks of
+    /// `work_batch`; returns the edit the checkpoint's install applies to the **current**
+    /// manifest entry of the table. Not called for a clean ticket (the engine carries the
+    /// entry forward with `ComponentEdit::RaiseReplayFrom`). Ids come from
+    /// [`ComponentFiles::allocate`], never with an authority lock held.
+    ///
+    /// # Errors
+    ///
+    /// I/O errors and `CheckpointCorrupted` for a broken chunk contract; the files created
+    /// are retired by the engine and the previous component stays in force.
+    fn write_checkpoint(
+        &self,
+        ticket: &CheckpointTicket,
+        pin_ts: Timestamp,
+        files: &mut ComponentFiles<'_>,
+    ) -> Result<ComponentEdit>;
+    /// After the manifest naming `entry` is durable (manifest mutex held): adopt it; the only
+    /// place an installed edit becomes visible in memory. Full-state: O(1).
+    fn installed(&self, entry: &TableComponent);
 
     // Transitional (replaced in the phase named).
 

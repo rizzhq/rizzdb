@@ -86,6 +86,116 @@ fn reports_work() -> bool {
     SECTION.with(|s| s.get() == Section::Outside)
 }
 
+/// Lock ranks (Phase 13a spec, "Lock order", review 13a-2.7): a thread takes locks in
+/// non-decreasing rank; equal ranks are allowed only at [`rank::AUTHORITY`] (a debug
+/// cross-check may read one authority while another's guard is alive) and [`rank::LEAF`].
+/// Debug builds check the order with a thread-local stack of held ranks, pushed by the timed
+/// helpers (and by `ranked` for the untimed mutexes) and popped when the guard drops.
+pub mod rank {
+    /// `EngineInner::checkpoint_run`.
+    pub const CHECKPOINT_RUN: u8 = 1;
+    /// The GC mutex.
+    pub const GC: u8 = 2;
+    /// A representation's maintenance mutex (and 13b's compaction and `flush` mutexes).
+    pub const MAINTENANCE: u8 = 3;
+    /// The commit mutex.
+    pub const COMMIT: u8 = 4;
+    /// The store lock.
+    pub const STORE: u8 = 5;
+    /// The manifest mutex (`EngineInner::manifest`): never taken while a commit, store or
+    /// authority lock is held.
+    pub const MANIFEST: u8 = 6;
+    /// An authority's lock (and its component cell).
+    pub const AUTHORITY: u8 = 7;
+    /// Root cells of the representations.
+    pub const ROOT: u8 = 9;
+    /// Leaves: registry, subscription queues, retire queue, representation map locks.
+    pub const LEAF: u8 = 10;
+}
+
+impl LockClass {
+    /// The class's rank ([`rank`]).
+    pub fn rank(self) -> u8 {
+        match self {
+            LockClass::Commit => rank::COMMIT,
+            LockClass::Store => rank::STORE,
+            LockClass::Authority => rank::AUTHORITY,
+            LockClass::Projection | LockClass::Index => rank::ROOT,
+            LockClass::Registry | LockClass::Subscription => rank::LEAF,
+        }
+    }
+}
+
+#[cfg(all(debug_assertions, not(loom)))]
+std::thread_local! {
+    static HELD: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A held rank on this thread's stack (debug builds; nothing in release builds and under
+/// loom). Dropped after the lock it stands for is released.
+#[derive(Debug)]
+#[must_use]
+pub(crate) struct RankGuard {
+    #[cfg(all(debug_assertions, not(loom)))]
+    rank: u8,
+}
+
+/// Records that this thread takes a lock of rank `r`; panics (debug builds) if that breaks
+/// the rank order: a rank below the highest held one, or an equal one other than
+/// [`rank::AUTHORITY`] and [`rank::LEAF`].
+pub(crate) fn ranked(r: u8) -> RankGuard {
+    #[cfg(all(debug_assertions, not(loom)))]
+    {
+        HELD.with(|held| {
+            let mut held = held.borrow_mut();
+            if let Some(&top) = held.iter().max() {
+                assert!(
+                    r > top || (r == top && (r == rank::AUTHORITY || r == rank::LEAF)),
+                    "engine bug: lock of rank {r} taken while holding rank {top} (held: {held:?})"
+                );
+            }
+            held.push(r);
+        });
+        RankGuard { rank: r }
+    }
+    #[cfg(not(all(debug_assertions, not(loom))))]
+    {
+        let _ = r;
+        RankGuard {}
+    }
+}
+
+/// Asserts (debug builds) that this thread holds no lock of a rank in `ranks` (the manifest
+/// mutex is taken with no commit, store or authority lock held, review 13a-8).
+pub(crate) fn assert_not_held(ranks: &[u8], what: &str) {
+    #[cfg(all(debug_assertions, not(loom)))]
+    HELD.with(|held| {
+        let held = held.borrow();
+        assert!(
+            !held.iter().any(|r| ranks.contains(r)),
+            "engine bug: {what} while holding ranks {held:?}"
+        );
+    });
+    #[cfg(not(all(debug_assertions, not(loom))))]
+    let _ = (ranks, what);
+}
+
+impl Drop for RankGuard {
+    fn drop(&mut self) {
+        #[cfg(all(debug_assertions, not(loom)))]
+        {
+            let r = self.rank;
+            // `try_with`: a guard dropped during thread teardown records nothing.
+            let _ = HELD.try_with(|held| {
+                let mut held = held.borrow_mut();
+                if let Some(i) = held.iter().rposition(|h| *h == r) {
+                    held.remove(i);
+                }
+            });
+        }
+    }
+}
+
 /// Number of histogram buckets: bucket 0 counts holds under 1 µs, bucket `i > 0` holds in
 /// `[2^(i-1), 2^i)` µs, the last bucket everything longer.
 pub const BUCKETS: usize = 32;
@@ -338,11 +448,13 @@ impl LockStats {
         try_acquire: impl FnOnce() -> Option<G>,
         acquire: impl FnOnce() -> G,
     ) -> Timed<'a, G> {
+        let rank = ranked(class.rank());
         if !self.enabled {
             return Timed {
                 guard: Some(acquire()),
                 stats: None,
                 work: 0,
+                _rank: Some(rank),
             };
         }
         // No clock read inside the hold: an uncontended acquisition reuses the time taken
@@ -364,6 +476,7 @@ impl LockStats {
                 acquired,
             )),
             work: 0,
+            _rank: Some(rank),
         }
     }
 
@@ -410,6 +523,7 @@ impl LockStats {
                 guard: Some(guard),
                 stats: timed.stats.take(),
                 work: 0,
+                _rank: timed._rank.take(),
             }),
             _ => {
                 // Poisoned while waiting: no hold to record.
@@ -429,6 +543,8 @@ pub(crate) struct Timed<'a, G> {
     /// The class counters, the wait and the acquisition time; `None` when not recording.
     stats: Option<(&'a ClassStats, Duration, std::time::Instant)>,
     work: u64,
+    /// This hold's rank on the thread's stack; dropped after `guard` (field order).
+    _rank: Option<RankGuard>,
 }
 
 impl<G> Timed<'_, G> {

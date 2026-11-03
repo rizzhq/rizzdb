@@ -199,6 +199,19 @@ fn workload(work_batch: usize) -> (BTreeMap<LockClass, LockStatsSnapshot>, Insta
     let e = Engine::create(Arc::new(vfs.clone()), config.clone()).unwrap();
     let validator = ShadowValidator::attach(&e).unwrap();
     e.create_table(items()).unwrap();
+    // An idle table: written by the first checkpoint, carried forward by the second
+    // (Phase 13a: carried and dirty tables in one checkpoint).
+    let (idle, _) = e
+        .create_table(TableDefInput {
+            name: "idle".to_owned(),
+            ..items()
+        })
+        .unwrap();
+    let mut tx = e.begin();
+    for k in 0..10 {
+        tx.insert(idle, row(k, 0)).unwrap();
+    }
+    tx.commit().unwrap();
     let mut tx = e.begin();
     let ids: Vec<RowId> = (0..ROWS)
         .map(|k| tx.insert(T, row(k, 0)).unwrap())
@@ -265,7 +278,14 @@ fn workload(work_batch: usize) -> (BTreeMap<LockClass, LockStatsSnapshot>, Insta
     let mut tx = e.begin();
     tx.update(T, ids[1], row(1, 3)).unwrap();
     tx.commit().unwrap();
+    let carried = e.current_manifest().tables[&idle].clone();
     e.checkpoint().unwrap();
+    let after = e.current_manifest();
+    assert_eq!(
+        after.tables[&idle].files().collect::<Vec<_>>(),
+        carried.files().collect::<Vec<_>>(),
+        "the idle table is carried forward"
+    );
     for (class, s) in e.lock_stats() {
         let entry = stats.entry(class).or_default();
         entry.max_work = entry.max_work.max(s.max_work);
