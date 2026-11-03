@@ -1,12 +1,13 @@
 //! The reference query evaluator (Phase 6 spec, "Reference evaluator"): row at a time over a
 //! snapshot's rows, with the ADR 0010 semantics, written independently of the engine's batch
-//! operators. Also the result comparison with the float tolerance.
+//! operators. Its results are batches of at most [`REFERENCE_BATCH_ROWS`] rows (ADR 0021).
+//! Also the result comparison with the float tolerance.
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use nexdb_core::query::{AggFunc, BoundAgg, BoundExpr, BoundQuery, Order, ResultSet};
-use nexdb_core::{DataType, Error, Row, RowId, Value};
+use nexdb_core::{Column, DataType, Error, ResultBatch, Row, RowId, Value};
 
 /// A reference result: the result set and, per cell, the allowed absolute error (`0` = exact,
 /// infinite = unchecked).
@@ -223,11 +224,33 @@ pub fn evaluate(q: &BoundQuery, mut rows: Vec<(RowId, Row)>) -> Result<Expected,
     if let Some(n) = q.limit {
         out.truncate(n);
     }
-    let (rows, tolerance) = out.into_iter().unzip();
+    let (rows, tolerance): (Vec<Vec<Value>>, _) = out.into_iter().unzip();
     Ok(Expected {
-        result: ResultSet::from_rows(q.output.clone(), rows),
+        result: batched(&q.output, &rows),
         tolerance,
     })
+}
+
+/// Rows per batch of a reference result. The engine emits one batch per non-empty result, so
+/// every differential comparison crosses batch boundaries and physical text forms on the
+/// expected side (Phase 12 spec, "Reference evaluator").
+pub const REFERENCE_BATCH_ROWS: usize = 3;
+
+/// The rows as consecutive batches of at most [`REFERENCE_BATCH_ROWS`] rows, plain `Text`.
+fn batched(columns: &[(String, DataType)], rows: &[Vec<Value>]) -> ResultSet {
+    let batches = rows
+        .chunks(REFERENCE_BATCH_ROWS)
+        .map(|chunk| {
+            let mut out: Vec<Column> = columns.iter().map(|(_, t)| Column::empty(*t)).collect();
+            for row in chunk {
+                for (col, v) in out.iter_mut().zip(row) {
+                    col.push(v);
+                }
+            }
+            ResultBatch::new(out)
+        })
+        .collect();
+    ResultSet::new(columns.to_vec(), batches)
 }
 
 /// Whether `actual` matches the reference: same columns and row count; cells equal, or within
@@ -532,5 +555,55 @@ mod tests {
         let mut rows = result.to_rows();
         rows[r][c] = v;
         ResultSet::from_rows(result.columns().to_vec(), rows)
+    }
+
+    /// D2: a 7-row reference result is batched 3, 3, 1 and matches the same rows as one
+    /// engine-shaped batch (text as `Dict` with an extra); one changed cell in the last batch
+    /// fails.
+    #[test]
+    fn reference_batches_cross_boundaries() {
+        let data: Vec<(i64, Option<&str>, Option<f64>)> = (0..7)
+            .map(|i| {
+                let cat = [Some("a"), None, Some("b"), Some("x")][i % 4];
+                (i as i64, cat, Some(i as f64 / 4.0))
+            })
+            .collect();
+        let e = evaluate(&Query::table("t").bind(&table()).unwrap(), rows(&data)).unwrap();
+        let lengths: Vec<usize> = e.result.batches().iter().map(|b| b.len()).collect();
+        assert_eq!(lengths, [3, 3, 1]);
+        assert!(e.result.batches().iter().all(|b| {
+            b.columns()
+                .iter()
+                .all(|c| !matches!(c.data, nexdb_core::ColumnVec::Dict(_)))
+        }));
+        let engine = |last_id: i64| {
+            let dict: std::sync::Arc<[std::sync::Arc<str>]> =
+                ["a", "b"].into_iter().map(std::sync::Arc::from).collect();
+            let mut cat = Column {
+                data: nexdb_core::ColumnVec::Dict(nexdb_core::Dict::new(dict)),
+                validity: Vec::new(),
+            };
+            let (mut id, mut f) = (
+                Column::empty(DataType::Int64),
+                Column::empty(DataType::Float64),
+            );
+            for (i, (k, c, x)) in data.iter().enumerate() {
+                id.push(&Value::Int64(if i == 6 { last_id } else { *k }));
+                cat.push(&c.map_or(Value::Null, Value::text));
+                f.push(&x.map_or(Value::Null, Value::float));
+            }
+            ResultSet::new(
+                e.result.columns().to_vec(),
+                vec![ResultBatch::new(vec![id, cat, f])],
+            )
+        };
+        let same = engine(6);
+        assert_eq!(same.batches().len(), 1);
+        assert_eq!(matches(&e, &same), Ok(()));
+        assert_eq!(e.result, same, "logical equality agrees");
+        let changed = engine(60);
+        let err = matches(&e, &changed).unwrap_err();
+        assert!(err.contains("row 6 column 0"), "{err}");
+        assert_ne!(e.result, changed);
     }
 }
