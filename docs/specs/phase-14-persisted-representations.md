@@ -1,0 +1,914 @@
+# Phase 14 — Persisted representations and WAL retention
+
+- **Status:** Approved (2026-11-03, agent judgment; P1 delegated by the user 2026-11-02; two
+  agent review rounds, Review log)
+- **Plan section:** [P1 plan](../p1-plan.md), Phase 14; P1 exit criteria 6 (recovery loads
+  representations) and 2 (data 4× the memory budget, row-primary tables, with a projection and
+  an index: completes the Phase 13 narrowing); input to 5 (write amplification with persisted
+  representations) and 4 (lock holds); 1 and 8 kept
+- **ADRs:** 0022 (persisted representations; accepted with this spec, amendments below); relies
+  on 0018 as accepted by 13a and amended by 13b item 9 (components, manifest, recovery v2, WAL
+  retention), 0016 as amended by Phase 11 (single writer, root cells, lifecycle, handover),
+  0014 as amended by 13b (LSM tables, rule A: held memtables), 0008 with its Phase 7c amendment
+  (superset, dirty set D, exactness outside D), 0007 (segment at `T0` plus delta), 0019 (lock
+  holds), 0020 (stable `ColumnId`s, schema version in persisted formats)
+- **RFC:** [0001](../rfcs/0001-storage-engine.md) section 8.6
+- **Inputs:** specs of [Phase 11](phase-11-synchronous-maintenance.md) (delta log, generation
+  swaps, index root, handover), [13a](phase-13a-manifest-v2-and-recovery-v2.md) (manifest v2,
+  derived kind 4, recovery v2, re-persist, lease) and [13b](phase-13b-lsm-row-store.md)
+  (LSM, rule A, 4× run, write amplification, retro);
+  [Phase 13 results](../experiments/phase-13-results.md); code in `crates/nexdb-txn/src/`
+  (`synchronous.rs`, `handover.rs`, `projection.rs`, `index.rs`, `pbitmap.rs`, `recovery.rs`,
+  `lib.rs`), `crates/nexdb-log/src/` (`components.rs`, `manifest.rs`, `checkpoint.rs`,
+  `recovery.rs`, `files.rs`), `crates/nexdb-column/src/` (`segment.rs`, `log.rs`, `view.rs`)
+- **Size:** L (ten work items, 1–9 with 5 split; the P1 plan's M was set before the format and streaming-build
+  work was known, review finding 7)
+
+## Goal and exit criteria
+
+Projections of row-primary tables and bitmap indexes become **manifest components** with their
+own files and `replay_from`. A checkpoint persists an attached representation from its own
+covered root at the checkpoint timestamp; recovery loads the files, replays the WAL after each
+component's `replay_from` into it and attaches it at open, so no representation with a
+persisted entry is rebuilt. WAL retention covers the persisted components and composes with the
+LSM tables' held memtables (13b item 9); a representation that is not attached at a checkpoint
+drops out of retention as `rebuild-required`.
+
+Every measured criterion carries a back-of-envelope estimate, made before implementation (13b
+retro: "measure exit criteria before the last item"; item 7 measures each one once before the
+crash campaign).
+
+1. **Formats.** The segment file (`<id>.seg`), the index file (`<id>.idx`) and manifest entry
+   kind 5 round-trip (proptests over random projections of every data type, empty and
+   one-row segments, Text columns with empty and 64 KiB strings, indexes with 0–10 000 values
+   and dirty sets); every truncation and every single-bit flip of a file is rejected naming the
+   check (`CheckpointCorrupted { file, reason }`); every decode rule below is violated once by a
+   crafted file or manifest with valid CRCs and rejected naming the rule. A 13b manifest (derived
+   entries kind 4 only) decodes unchanged.
+2. **Checkpoints persist attached representations by rule.** For each projection and index in
+   the catalog at the checkpoint timestamp `C`, the installed manifest's entry is exactly the
+   decision table under "Checkpoint decisions" (write, raise, keep, rebuild-required), tested
+   case by case. **Content equality** (13a's check, extended): after every checkpoint of the
+   crash loop and the interleaving tests, decoding a written segment file gives exactly the
+   projection of the shadow state at its `written_at`, and decoding a written index file gives
+   bitmaps that hold every row's value at `written_at`, exact for every row outside its D, and
+   every row of D has a committed mutation at or below `written_at` in the shadow history. Must fail when the capture takes
+   the root outside the commit section (checked once by hand, recorded in the implementation
+   notes).
+3. **Recovery loads representations (P1 exit criterion 6).** After `Engine::open`, every
+   projection and index whose entry is persisted and whose file passes its checks is
+   `Attached` **when `open` returns**, with `applied = visible_ts`; `ProjectionStats::builds`
+   and `IndexStats::builds` stay 0 across the open; forced projection and index queries at
+   `visible_ts` answer at once (no `NotCovered` window after open) and equal the authority.
+   Representations with `rebuild-required` entries, created in the replayed tail, whose file
+   fails its checks, or whose replay panicked are rebuilt through the Phase 11 handover and
+   listed in `RecoveryReport::derived_rebuilt` with the reason; the open succeeds in every one
+   of these cases. **Measured** (`nexdb-experiment recovery --storage lsm --rows 1000000`, `SimVfs`,
+   the L1 table with its projection and index, three runs each; the database is closed after
+   `checkpoint_flushing()`, so nothing is replayed and no re-persist runs in the timed path):
+   time from `open` until both representations cover `visible_ts`, loaded against forced
+   rebuild (same database with `EngineConfig::load_representations = false`, doc-hidden).
+   Target: loaded ≤ 0.5 × rebuild. The report also gives `|D|` loaded and the settle time.
+   *Estimate:* loading reads a ~7 MB segment and a ~2 MB index file and decodes them (≤ 50 ms);
+   `|D|` after `checkpoint_flushing` is what the last GC prune left (≤ a few thousand rows,
+   each one authority read at about 40 µs ≈ ≤ 0.1 s; a full-scan settle above the threshold
+   below); total ≤ 0.15 s. A rebuild scans the 1 M-row LSM table once per representation
+   (13b: full scans at about 1–2 µs per row) ≈ 1–4 s. Expected ratio ≤ 0.15. One extra run
+   with a read-only snapshot held across the workload (so D holds every changed row) reports
+   the settle cost with a large D (no target).
+4. **WAL retention across components.** (a) A WAL segment is deleted only when the system,
+   every table and every **persisted** derived component have `replay_from` at or past its last
+   record; `rebuild-required` entries never hold it (unit test with components at different
+   points). (b) A representation not `Attached` at a checkpoint's capture becomes
+   `rebuild-required` at that install, and the WAL it held is released by that install's cleanup
+   (test without an executor, so the handover cannot re-attach first: disconnect by injected
+   panic, checkpoint, segment count drops). (c) **Bound:** with the
+   checkpoint task, the WAL an attached representation holds back stays below `max(1.5 ×
+   checkpoint_wal_bytes, F + checkpoint_wal_bytes)` plus one segment, the frames appended during
+   one checkpoint and the frames in flight when a position is read (`F` = its current file's
+   length; 13b's bound terms), measured in a single-writer test that writes 4 ×
+   `checkpoint_wal_bytes` with tiny settings and asserts the held bytes at every checkpoint. (d) **Composition with LSM rule A:** both orders —
+   an LSM table held below a representation's `replay_from`, and a representation held below
+   its table's — retain exactly the WAL after the minimum and recover to the model (recovery
+   matrix cases).
+5. **Crash safety.** A `SimVfs` crash at every operation index of: a checkpoint that writes a
+   segment and an index file; a checkpoint that turns a representation `rebuild-required`; a
+   checkpoint that raises a representation's `replay_from` without writing; a recovery that
+   loads both files, replays, settles and re-persists. Recovery equals the model at the
+   recovered `visible_ts`, every acknowledged commit is present, the representations answer
+   forced queries equal to the model, `derived_rebuilt` has no entry with reason "file check",
+   "replay panic" or "settle read error" (a crash never leaves a referenced file corrupt: files
+   are synced before the manifest names them; "rebuild-required" and "created in the tail" are
+   expected), and the next
+   recovery that writes a manifest leaves exactly the referenced files. The crash loop
+   (`nexdb-experiment crash --storage lsm --iterations 20`) passes 20/20 for each of seeds 1–10
+   with the projection and index **loaded** after every recovery that found persisted entries
+   (asserted), and the process-kill test passes 20/20.
+6. **Data 4× the memory budget with a projection and an index (completes P1 exit criterion 2 for
+   row-primary tables).** The 13b 4× run (`nexdb-memory larger-than-memory --budget-mib 64
+   --seconds 300 --representations`, `StdVfs`, real directory, three seeds) with the projection
+   `big_p (k, ver)` and the index `big_ver (ver)` created **after the load** (so the streaming
+   handover builds run at full size), then the workload, the reopen and the verification. Live
+   encoded row data ≥ 256 MiB as in 13b. **Live heap ≤ `memory_budget + 96 MiB` = 160 MiB at
+   every sample**, in every stage (load, build, workload, reopen, verification); the
+   representations' reported heap is recorded at every sample. Every read is checked against
+   the digest (13b retro), including the new forced projection range scans and forced index
+   lookups (below). The reopen loads both representations (`builds` 0 across the open) and the
+   verification checks them completely. *Estimate* (table under "Memory"): workload ≈ 90–99
+   MiB typical and ≈ 126 MiB with a projection swap, a reader holding the old generation and a
+   checkpoint write in flight; build ≈ 47 MiB; reopen ≤ 60 MiB; verification ≈ 72 MiB. Margin
+   ≥ 34 MiB.
+7. **Write amplification with persisted representations (P1 exit criterion 5 kept).** The 13b
+   item 9 command (`nexdb-experiment latency --seconds 600 --storage lsm`, the L1 workload with
+   its projection and index, 10-s harness checkpoints, three runs, `--l0-phase` 1, 2, 3):
+   debt-inclusive ≤ 10 × the WAL-only figure in every run, with the representation file bytes
+   reported separately; the debt step's `checkpoint_flushing()` also writes every changed
+   representation, so the owed representation write is charged. *Estimate:* the L1 projection
+   file `F_p` ≈ 7 MB (row ids 1.4 MB, `id` 1.4 MB, `category` codes 1.25 MB, `value` 2.5 MB,
+   validity 0.4 MB) and the index file `F_i` ≈ 2 MB; both are below `checkpoint_wal_bytes / 2` =
+   32 MiB, so each is rewritten once per 32 MiB of WAL: the 600-s window appends ≈ 58 MB, so one
+   rewrite each in the window plus one in the debt step, ≈ 18 MB. Logical ≈ 24.8 MB, so the
+   numerator grows by ≈ 0.73 and the figure by ≈ 0.31 WAL-only units: 13b's 5.55–5.71× at
+   `--l0-phase` 1–3 becomes **≈ 5.9–6.0×** (and its 6.8–7.4× at phase 0, ≈ 7.1–7.8×). With K ≥ 1
+   the setup's `checkpoint_flushing()` writes both representations before the window, so the
+   window starts at the beginning of a representation cycle. The window (600 s) covers 1.8
+   representation cycles (32 MiB at ≈ 0.1 MB/s); the debt step closes the last one. The
+   harness counts component bytes by the id-name prefix `"0"` (`appended_bytes("0")`), which
+   `<id>.seg` and `<id>.idx` match (20-digit ids).
+8. **Lock holds and latency.** `tests/work_bound.rs` with persisted representations asserts that
+   the checkpoint capture reports no row work and holds the commit section for O(tables +
+   representations) steps, and that nothing new runs under the commit section during a
+   representation write; the latency run (`nexdb-experiment latency --seconds 60 --storage lsm`,
+   three runs) keeps p99.9 hold ≤ 1 ms for every class but `Commit` and single-row `commit()`
+   p99 ≤ 5 ms. *Estimate:* the capture adds one root load (≈ 50–100 ns) per representation;
+   writes run outside every lock: p99 unchanged from 13b's 648–679 µs.
+9. **No regression (P1 exit criteria 1 and 8).** Every existing test passes in what it asserts,
+   also with `NEXDB_LSM_TINY=1`; the model differential suites gain reopen steps and pass with
+   loaded representations; the 10-minute correctness run shows 0 divergences; a 13b database
+   (derived entries kind 4) opens, rebuilds its representations through the handover, and its
+   next checkpoint persists them (kind 5).
+
+## Scope
+
+**In:** the segment file format and its streaming writer and loader; FOR-packed row ids in
+segments; a streaming segment builder for handover builds and compactions (no full row set in
+memory); streaming index builds; the index file format and the index writer's reconstruction
+from it; manifest entry kind 5 and the derived replay points in recovery v2 (`min_replay_from`,
+replay routing, lease, plan checks); checkpoint decisions and installs for derived components;
+`rebuild-required` for laggards; recovery loading, replay into representations, the index's
+end-of-replay settle, attach at open; WAL retention tests; the 4× run with representations; the
+recovery-time, write-amplification and latency re-runs.
+
+**Out:**
+
+- **Paging of representations.** A loaded segment and an index root are resident in memory, as
+  today; their memory is reported (`Engine::representation_bytes()`), not part of
+  `LsmConfig::memory_budget`. The segment file is block-structured with per-block CRCs and a
+  block index so that a paged reader can be added later (Phase 15's column-primary segments are
+  the first candidate); Phase 14 reads it whole. Recorded for the P1 joint review (decision 2).
+- Persisting the delta (ADR 0022: the WAL is replayed into it).
+- Column-primary tables (Phase 15), schema evolution (Phase 16): the files record `ColumnId`s
+  and `schema_columns` (ADR 0020) so Phase 16 can tell a stale projection; dropping a
+  projected column is Phase 16's problem.
+- `DROP PROJECTION`/`DROP INDEX` (the catalog has no drops in P1).
+- Changes to the generation-swap protocol, the prune, the handover or the follower tail (Phase
+  11). The 13b note "Phase 14 rewrites the projection build path and revisits the
+  follower-registration cap" is answered here: the build path becomes streaming but the swap
+  protocol is unchanged (persisted files are decoupled from swaps, decision 1), so the cap
+  stays; the 4× and latency runs report `max_follower_tail`.
+
+## References studied
+
+- **ADR 0022 and RFC 8.6** (the decision being refined), **13b "Write amplification with
+  checkpoints"** (rule A: hold a component's state in the WAL until it holds back enough WAL; the
+  retention bound; `checkpoint_flushing`) — the derived rule below is the same shape.
+- **TiFlash** `dbms/src/Storages/KVStore/MultiRaft/Persistence.cpp` (`canFlushRegionDataImpl`): a
+  learner persists a region's applied data, which lets the Raft log be compacted, when its
+  in-memory rows or bytes or the **applied-log gap** pass thresholds; the derived components here
+  persist on a WAL-gap trigger too, scaled by their file size so the rewrite cost is amortized
+  (decision 4).
+- **roaring-rs** `roaring/src/bitmap/serialization.rs` (`serialize_into`, `deserialize_from`,
+  `serialized_size`: the portable Roaring format): the container encoding of the index file;
+  already a dependency.
+- **LevelDB** `doc/table_format.md` (data blocks with trailers, meta and index blocks, a
+  fixed-size footer with a magic) and NexDB's own run format (13b): the segment file layout
+  (per-block CRC, meta region, footer).
+- **DuckDB** `src/storage/checkpoint_manager.cpp` (row groups written by a checkpoint;
+  unchanged data reused by pointer): the "raise" decision (an unchanged representation keeps its
+  file; 13a's carry-forward).
+
+## Design
+
+### Overview
+
+| Component | Kind | Files | `replay_from` | Written by | Recovered by |
+| --- | --- | --- | --- | --- | --- |
+| Projection | 5 (rep 1) | one `<id>.seg` | the `C` of the checkpoint that wrote or raised it | a checkpoint, from the projection's root at `C` | loaded as generation `T0 = replay_from`, empty delta, WAL replayed into the delta |
+| Index | 5 (rep 2) | one `<id>.idx` | as above | a checkpoint, from the index root at `C` | writer reconstructed from the file, WAL replayed exactly, D settled at the end of replay |
+| Either, laggard or new | 4 | none | none (`rebuild-required`) | a checkpoint, for a representation not `Attached` at the capture | the Phase 11 handover after open |
+
+Invariants (cited by the code as `// Phase 14 invariant P<n>`):
+
+- **P1 — a derived file is a valid state at its entry's `replay_from`.** Decoding it gives a
+  representation that answers every snapshot `T = replay_from` as ADR 0007 (projection) and
+  ADR 0008 with its Phase 7c amendment (index: superset; exact outside D) require; together with
+  the WAL after `replay_from` it gives the representation at any later point.
+- **P2 — persisted entries hold the WAL; `rebuild-required` entries do not** (ADR 0018 as
+  amended below).
+- **P3 — derived components never fail an open on their own content.** A derived file that
+  fails its checks or a replay apply that panics makes that representation rebuild instead
+  (reported). Manifest-structure violations (a persisted entry for a representation the catalog
+  lacks, `replay_from` before its creation) stay `CheckpointCorrupted` of the manifest, and WAL
+  gaps or truncations stay as 13a decides them: a kind 5 `replay_from` is at most
+  `checkpoint_ts` (= the system component's `replay_from`), so any record at or below it is also
+  at or below the system's, which 13a already treats as non-droppable (review finding 3).
+- **P4 — a loaded representation is attached before the first commit** and needs no handover
+  (no commit can be missed: `open` has not returned).
+
+### Decisions taken by agent judgment (delegated 2026-11-02)
+
+Each one is decided by agent judgment (delegated 2026-11-02); those marked † are listed for the
+P1 joint review.
+
+1. **Persist at the checkpoint timestamp from the covered root, not the in-memory segment at
+   `T0`.** ADR 0022 said "the current segment at its `T0`; compaction writes a new segment
+   file". A projection's `T0` advances only with compactions, which are bounded below by the
+   version horizon (Phase 11: `T' = max(H, T0)`), and read-only snapshots are guaranteed 24
+   hours (Phase 10). A `T0`-bound file would hold the WAL for a day behind one long reader, or
+   force the representation to `rebuild-required` under every long read. Instead a checkpoint
+   **materializes** the representation at `C` from its own root (segment ⊕ delta at `C`, or the
+   index root at `C`), which is covered because the representation is attached. In-memory
+   compactions, rewrites, run merges and follower swaps stay as Phase 11 built them, with no
+   I/O and no manifest install: no new crash points in the swap protocol, and the persisted
+   point is independent of the horizon.
+2. **Resident in P1.** † A loaded segment is decoded into the in-memory `Segment`; an index file
+   into `IndexRoot` and the writer tables. Paging projections needs fallible segment reads on
+   every query path (`value`, `position`, `decode` are infallible today) and a cache shared
+   with the LSM's; Phase 15 needs a paged segment reader for column-primary tables anyway, so
+   the format is made pageable now (per-block CRCs, block index) and the reader comes with or
+   after Phase 15. The 4× criterion therefore bounds the heap with the representations'
+   memory counted on top of the budget (criterion 6, "Memory").
+3. **The index file holds the published root only** (bitmaps, D as row
+   sequences, lower bound, row count). The writer's tables (value codes, latest values, per-row
+   dirty codes) are reconstructed at load: for a row outside D its bits are exactly its latest
+   value (Phase 11 writer invariant), and for a row in D its bits are exactly its dirty code set
+   (`dirty_values[r]` gains a code exactly when a bit is set and loses one exactly when the
+   prune removes the bit; item 4 extends the test helper `check_writer`, which today asserts
+   only bits ⊆ dirty codes, to assert equality and the clean-row rule, and adds a debug
+   assertion of both for the rows each apply and prune install touches). Only the
+   latest value of a row in D is not in the root; it is resolved at the end of replay (from the
+   replayed records, else from the authority at `visible_ts`). D is stored as a set of row
+   sequences only: after the settle (decision 9) nothing reads a loaded row's last-change
+   timestamp. This keeps the capture O(1) (one root load) and the file free of writer
+   internals.
+4. **Rewrite rule: a changed, attached representation is rewritten when it holds back at least
+   `max(checkpoint_wal_bytes / 2, F)` of WAL** (`F` = its current file's length). Between two
+   rewrites at least `max(cwb/2, F)` WAL bytes are appended, so rewrites cost at most
+   `min(1, F / (cwb/2))` bytes per WAL byte per representation, whatever the database size:
+   write amplification follows change (P1 exit criterion 5) even for representations larger
+   than 32 MiB, at the price of retaining up to `F + cwb` of WAL for them. The `cwb / 2` term is
+   13b's rule A threshold, so small representations and LSM memtables are persisted on the
+   same cadence. An unchanged representation (no mutation of its **table** since its entry's
+   `replay_from`, and the same incarnation that the entry was installed for) is **raised** (13a
+   carry-forward) and never rewritten. "Unchanged" is read from the table's last-mutation
+   timestamp, which the commit section maintains for every commit whatever the
+   representations' lifecycles, and the incarnation from the representation's `epoch` (Phase
+   11: bumped by every disconnect and rebuild request): a representation that disconnected and
+   was rebuilt from the authority at some `Tb` since its entry never received the commits in
+   between through its writer, so a "no change seen by the writer" test cannot vouch for them
+   (review finding 1, critical).
+5. **Laggard = not `Attached` at the capture → `rebuild-required`.** An attached representation
+   is covered at every `C` (synchronous, `applied = visible_ts`), so it can always be persisted;
+   only a representation that is building, catching up, disconnected or failed cannot. Keeping
+   its old file would retain the WAL for the whole rebuild and replay records into a state that
+   disconnected (possibly on those very records). Its entry becomes `rebuild-required`, its old
+   file is retired, and the next checkpoint after it re-attaches writes it again.
+6. **Derived content failures rebuild instead of failing the open** (P3). Representations are
+   derivable from the authority; a corrupt `.seg` or `.idx` must not make a database
+   unopenable. Tests assert `derived_rebuilt` is empty wherever no corruption was injected, so
+   the fallback cannot hide crash bugs (13b retro: harness error paths accepted only after
+   `halted()`).
+7. **Loaded representations attach at open without the handover** (P4); ADR 0016's handover
+   stays the path for new and rebuilt ones.
+8. **Recovery's re-persist writes every changed representation** (forced, like 13b's re-persist
+   freezes every memtable): every component reaches `visible_ts`, so the torn last segment is
+   covered and a second open replays nothing. Cost: one write of each representation per
+   recovery that replayed anything (≈ 9 MB at the L1 size; reported in `RecoveryReport`).
+9. **Index replay is exact, D is settled at the end of replay.** ADR 0022 said "rows touched
+   during replay are dirty until a prune settles them". After recovery no snapshot below
+   `visible_ts` exists (the registry starts at `visible_ts`; authorities end replay pruned at
+   it), so replay applies mutations exactly (old bit removed) and the end of replay settles the
+   loaded D to the latest values: the open starts with an empty D, the replay costs no D memory,
+   and the re-persisted index file has no dirty rows. The settle costs one authority read per
+   loaded D row whose latest value replay did not resolve, or one ordered scan of the table
+   when there are many (threshold under "Recovery"); `|D|` is small while GC prunes (thousands
+   of rows in the runs here) but grows to every changed row under a long-held snapshot, which
+   the measurement reports.
+10. **Streaming builds and packed row ids.** The memory estimate (below) shows that today's
+    builds (`scan_in_chunks` and `Segment::build` collect every row: ≈ 300 MB at the 4× size)
+    and the 16-byte `RowId` per segment row (19 MB at 1.2 M rows) would break criterion 6, so
+    both change: builds stream chunks into a `SegmentBuilder` or the index writer, and segments
+    store row ids as frame-of-reference packed sequences per block (≈ 11 bits per row; P1 tables
+    have partition 0 only, RFC section 7).
+11. **Manifest kind 5** (`persisted derived`) beside kind 4 (`rebuild-required`), rather than a
+    `kind_version` 2 of kind 4: a 13b binary meets kind 5 as unknown and refuses the manifest as
+    `Unsupported` (ADR 0018 amendment 13), and 13b manifests decode unchanged.
+12. **4× run shape:** † projection `(k, ver)`, index on `ver` (low cardinality: ≈ 10 values; an
+    index on the unique `k` would hold 1.2 M one-row bitmaps, ≈ 250 MB resident under decision
+    2), both created after the load; heap ceiling `budget + 96 MiB` (13b's 64 MiB allowance plus
+    32 MiB for resident representations, from the estimate).
+13. **No new dependency** (`roaring` serialization, `crc32c`, the 13a envelope and the 13b
+    run-style footer are reused; `nexdb-column` gains a path dependency on `nexdb-log` for `Vfs`
+    and the file envelope, as `nexdb-lsm` has).
+14. **Exit criterion 6 target** (loaded ≤ 0.5 × rebuild) is deliberately loose against the
+    estimate (≤ 0.1), because SimVfs I/O costs nothing and the re-persist write is included.
+
+### Types and interfaces
+
+```rust
+// nexdb_log::files — two new kinds, envelope and naming as 13a
+pub enum FileKind { System, Table, Run, Segment, Index }   // "sys", "tbl", "run", "seg", "idx"
+
+// nexdb_log::manifest
+pub enum DerivedState {
+    RebuildRequired,                 // kind 4 (13a), unchanged
+    Persisted(DerivedEntry),         // kind 5 (this phase)
+}
+pub struct DerivedEntry { pub replay_from: Timestamp, pub file: FileRef }
+impl ManifestV2 {
+    /// Over the system, table and **persisted derived** components (P2).
+    pub fn min_replay_from(&self) -> Timestamp;
+    /// Every referenced file with its kind, derived files included (cleanup, retire_replaced,
+    /// the orphan scan and the 13a "referenced once" rule see them).
+    pub fn files(&self) -> impl Iterator<Item = (FileKind, FileRef)> + '_;
+}
+
+// nexdb_log::recovery — ReplayTarget gains one method (default `None`, so MirroredDurable and
+// the 13a test targets are unchanged)
+pub trait ReplayTarget {
+    /// The lowest `replay_from` of the persisted derived components over `table`, if any.
+    fn derived_replay_from(&self, table: TableId) -> Option<Timestamp> { None }
+    // existing methods unchanged
+}
+```
+
+**Replay routing** (`nexdb_log::recovery::replay`, 13a step 3 amended): a commit record at `ts`
+is **validated** (`target.validate`) iff some mutation's table has `replay_from < ts` (as 13a),
+and **applied** (`target.apply`) iff that holds or some mutation's table has
+`derived_replay_from < ts`; with no table applying, `prevs` are all `None` (nothing is
+validated: every such record is at or below its table's `replay_from`, so it was validated
+when its table applied it, at commit or in an earlier recovery). `next_sequence` still rises
+only for table-applied mutations. The "WAL ends before a component's replay point" check and the
+`visible_ts = max(last replayed, max replay_from)` rule include persisted derived entries.
+`StopBefore` (13a) is unchanged: a truncation at `ts` with `ts − 1` below `max_replay_from`
+fails, and since every kind 5 `replay_from ≤ checkpoint_ts`, which is part of that maximum, no
+truncation can drop a record a derived file holds (P3).
+
+```rust
+// nexdb_column::segment — row ids packed, streaming builder
+impl Segment {
+    /// Rows must arrive in strictly ascending `RowId` order, in chunks; memory is the final
+    /// segment plus one block of values plus a Text column's interning map (distinct values).
+    pub fn builder(t0: Timestamp, types: &[DataType], block_rows: usize) -> SegmentBuilder;
+    /// Heap bytes of the encoded segment (exact up to allocator overhead).
+    pub fn heap_bytes(&self) -> usize;
+}
+pub struct SegmentBuilder { /* encoded blocks so far, per Text column an insertion-order map */ }
+impl SegmentBuilder {
+    pub fn push(&mut self, id: RowId, values: &[Value]);     // panics on order or type misuse
+    /// Sorts each Text column's dictionary and remaps its packed codes block by block.
+    pub fn finish(self) -> Segment;
+}
+// `Segment::build` stays (tests, oracle) and is implemented with the builder.
+
+// nexdb_column::view — a stateful merge in RowId order (the checkpoint's source)
+impl DeltaRoot {
+    /// The rows visible at `ts` (segment rows without a newer delta version in `(t0, ts]`,
+    /// plus each changed row's newest version unless a tombstone), in ascending `RowId` order.
+    /// Built on `DeltaCursor` (k-way merge of the runs and one sorted copy of the tail, at most
+    /// N entries) and a segment position: no per-chunk O(delta) work and no `newest(ts)`
+    /// vector (review finding 5). Concatenated chunks equal `merge_scan`.
+    pub fn merge_cursor(&self, ts: Timestamp) -> MergeCursor;
+}
+impl MergeCursor { pub fn next_chunk(&mut self, max: usize) -> Vec<(RowId, Vec<Value>)>; }
+
+// nexdb_column::file — segment files (needs nexdb-log: Vfs, FileId, envelope, crc32c)
+pub struct SegmentFileHeader { pub written_at: Timestamp, pub projection: ProjectionId,
+    pub table: TableId, pub columns: Vec<(ColumnId, DataType)>, pub schema_columns: u32,
+    pub block_rows: u32 }
+/// Pass 1 (Text columns only): the sorted dictionaries; pass 2: blocks streamed to the file.
+pub fn write_segment_file(vfs: &dyn Vfs, id: FileId, header: &SegmentFileHeader,
+    source: &dyn Fn() -> MergeCursor)        // called once per pass
+    -> Result<(FileRef, SegmentWriteStats)>;
+/// Every check below; the result's `t0` is the caller's (the entry's `replay_from`).
+pub fn load_segment_file(vfs: &dyn Vfs, names: &[String], file: &FileRef,
+    expect: &SegmentFileHeader /* written_at not compared */, t0: Timestamp) -> Result<Segment>;
+```
+
+```rust
+// nexdb_txn — shared per representation (beside RepShared), all atomics, no lock
+/// Describes the representation's entry in the **current manifest**; written only under the
+/// manifest mutex (installs, and the engine start after recovery), read by the capture.
+pub(crate) struct RepPersist {
+    /// The persisted entry's replay_from (0: none, i.e. kind 4 or never written).
+    pub replay_from: AtomicU64,
+    /// Its file's length (`F` of decision 4).
+    pub file_bytes: AtomicU64,
+    /// WAL appended-bytes position at which `replay_from` was set (this open's counter, as
+    /// 13b's `replay_wal`; 0 after recovery).
+    pub replay_wal: AtomicU64,
+    /// The representation's `epoch` (Phase 11 `RepShared::epoch`) **at the capture** whose
+    /// install wrote or raised the entry: the incarnation the entry vouches for.
+    pub epoch: AtomicU64,
+}
+// The table's last-mutation timestamp: one `AtomicU64` per table beside its authority in the
+// store, stored (Relaxed) in the commit section by every commit that mutates the table, read by
+// the capture in the commit section (exact). Generalizes the full-state authorities'
+// `last_mutation_ts` (13a) to every authority kind.
+
+/// What the checkpoint capture decided for one representation (commit section, O(1) each),
+/// with the `epoch` it read.
+pub(crate) enum RepCapture {
+    /// Write a file at `C` from this root (projection: `ProjectionRoot`; index: `IndexRoot`).
+    Write(LiveRoot),
+    /// Unchanged since the entry's replay_from: raise it to `C`, keep the file.
+    Raise,
+    /// Changed but holding less than the rewrite threshold: entry unchanged.
+    Keep,
+    /// Not attached: `rebuild-required`.
+    RebuildRequired,
+}
+
+impl Engine {
+    /// Heap of every projection and index (segments, delta logs, index roots and writer tables;
+    /// estimates from slot sizes, O(representations)). Checked against the counting allocator
+    /// (test plan).
+    pub fn representation_bytes(&self) -> RepresentationBytes;
+}
+pub struct RecoveryReport { /* 13a/13b fields, plus: */
+    pub derived_loaded: Vec<RepKey>,
+    pub derived_rebuilt: Vec<(RepKey, String)>,      // reason: rebuild-required, created in the
+                                                     // tail, file check, replay panic, settle read error
+    pub derived_bytes_read: u64, pub derived_bytes_written: u64,
+    pub settle_rows: u64,                            // loaded D rows settled
+    pub load_nanos: u64, pub settle_nanos: u64,      // timing of the new recovery steps
+}
+```
+
+`EngineConfig::load_representations: bool` (doc-hidden, default `true`; `false` treats every
+derived entry as `rebuild-required`, for criterion 3's comparison). `CheckpointStats` counts
+bytes written per file kind, `Segment` and `Index` included.
+
+### Data formats
+
+**Segment file `<id>.seg`.** 13a envelope header (16 bytes, magic `NXSEG\0\0\x01`, the file id),
+then the data blocks, the meta region and a 32-byte footer. Little-endian, `nexdb_log::codec`
+primitives.
+
+```text
+data block b (rows_b = block_rows, the last one may be shorter):
+  row ids    base: u64 | width: u8 | words: ⌈rows_b × width / 64⌉ × u64     // sequence − base
+  per column c (projection order):
+    validity  ⌈rows_b / 8⌉ bytes, bit i = row i is not NULL
+    data      Int64:   base: i64 | width: u8 | words                        // value − base
+              Text:    width: u8 | words                                    // codes into dict_c
+              Float64: rows_b × u64 (canonical bits)   Bool: ⌈rows_b / 8⌉ bytes
+              Json:    rows_b × (u32 len | canonical text)                  // NULL slots: len 0
+  crc32c: u32 of the block's bytes above
+meta region:
+  written_at u64 | projection u32 | table u32 | next_sequence u64 | block_rows u32 | rows u64 | schema_columns u32
+  column_count u16 | column_count × (ColumnId u32 | DataType u8)
+  per Text column: dict_len u32 | dict_len × (u32 len | utf-8), strictly ascending
+  block_count u32 | block_count × (offset u64 | len u32 | rows u32 |
+                    per column: null_count u32 | has_values u8 (0: all NULL, no min/max) |
+                                [min Value | max Value])                // codec tagged values
+footer (32 bytes at len − 32):
+  meta_offset u64 | meta_len u64 | meta_crc u32 | reserved u32 (0) | magic "NXSF" | footer_crc u32
+```
+
+The manifest's `FileRef::footer_crc` is `footer_crc` (crc32c of footer bytes 0..28).
+**Segment decode rules** (S1–S12, in order; each fails with `CheckpointCorrupted { file, reason
+}` naming its rule, and each has a crafted-file test with valid CRCs where a CRC could hide it):
+
+- S1 13a's `FileRef` checks (listed, `len`, footer magic, `footer_crc` equal to the reference);
+- S2 header magic and the id equal to the name's;
+- S3 `meta_offset + meta_len == len − 32` (no byte outside a CRC) and `meta_crc`;
+- S4 meta fully consumed; `projection` and `table` equal the manifest entry's representation;
+- S5 column ids and types equal the projection's definition in the catalog; `schema_columns`
+  ≤ the table's column slots (ADR 0020);
+- S6 `written_at ≤` the entry's `replay_from`; `block_rows ≥ 1`;
+- S7 block offsets contiguous from 16 and ending at `meta_offset`; every block `rows` in
+  `1..=block_rows`, every block but the last exactly `block_rows`; rows summing to `rows`;
+- S8 each Text dictionary strictly ascending, valid UTF-8;
+- S9 per block: its CRC; consumed exactly; `width ≤ 64`;
+- S10 row ids strictly ascending within and across blocks, below the file's `next_sequence` (the
+  table's at `written_at`, from the capture's header; the table component's own value may be
+  lower when rule A holds the table below the representation); after replay, the file's
+  `next_sequence` must be ≤ the recovered table's (else the file is dropped to rebuild, P3);
+- S11 Text codes `< dict_len`; Bool and validity padding bits zero; Json valid canonical text;
+  a NULL slot's Json length 0;
+- S12 zone maps (recomputed from the decoded block) equal the stored ones; `has_values == 0` iff
+  `null_count == rows`.
+
+The loader reads one block at a time (`read_at`), so its transient memory is one block plus the
+segment being filled. A Phase 15 paged reader would keep the meta region and read blocks on
+demand; nothing in the layout needs the whole file.
+
+**In-memory row ids.** `Segment::row_ids: Vec<RowId>` becomes per block `(base: u64, Packed)`
+(partition 0, asserted at `push`); `row_id(i)`, `position(id)` (binary search over block bases,
+then within the block over the monotone packed values) and `insertion_point` keep their
+signatures and results (proptest against the old representation).
+
+**Index file `<id>.idx`.** 13a envelope (magic `NXIDX\0\0\x01`) and small-file footer (`count` =
+number of values; `body_crc` over header and body). Body:
+
+```text
+written_at u64 | index u32 | table u32 | next_sequence u64 | column ColumnId u32 | type u8 | schema_columns u32
+lower u64            ≤ written_at
+rows u64             the root's row count (rows whose latest version is a row)
+value_count u32 = footer count, then value_count × {            // strictly ascending values
+  value                codec tagged Value of the column's type (NULL allowed, ADR 0008)
+  bitmap               PBitmap: chunk_count u32 | chunk_count × (key u64 | len u32 | portable Roaring bytes)
+}
+dirty                  PBitmap of the D row sequences (no timestamps: decision 3)
+```
+
+A `PBitmap` chunk key is `seq >> 16`; its Roaring bitmap holds `seq & 0xFFFF` (one container,
+`pbitmap.rs`). **Index decode rules** (X1–X10, each named and tested like S1–S12):
+
+- X1 13a's `FileRef` and small-file checks (footer, `body_crc`, header magic and id);
+- X2 body consumed exactly; `count == value_count`;
+- X3 `index`, `table`, `column`, `type` equal the manifest entry's index and its catalog
+  definition; `schema_columns` ≤ the table's column slots;
+- X4 `written_at ≤` the entry's `replay_from`; `lower ≤ written_at`;
+- X5 values strictly ascending, each of the column's type or NULL;
+- X6 `value_count ≤` the index's code limit (`max_index_codes`): checked before interning, so
+  the load returns an error instead of hitting `ValueCodes::intern`'s assertion;
+- X7 every value's bitmap has `chunk_count ≥ 1` (the live root never holds an empty one); every
+  bitmap and D: chunk keys strictly ascending, every chunk non-empty and every value in
+  it `< 2^16`, Roaring bytes consumed exactly (`deserialize_from` on the slice, length
+  checked);
+- X8 every row sequence (bitmaps and D) below the file's `next_sequence` (as S10, including the
+  after-replay check);
+- X9 a row outside D in at most one bitmap (inversion, below);
+- X10 `clean rows with a bit ≤ rows ≤ clean rows with a bit + |D|`.
+
+**Load** (`IndexWriter::from_file`, streaming reads of 1 MiB slices as 13a's table reader): codes
+interned in value order (so the loaded writer's codes are the values that have bits; the
+original writer may also hold codes of values whose bits were all pruned, which nothing reads);
+each value's `PBitmap` rebuilt from its chunks; D from the dirty bitmap; then the **inversion**,
+one pass over every bitmap: a row outside D with a bit gets `latest = code` (X9); a row in D gets
+the code added to `dirty_values[r]`; a row in D without any bit gets `dirty_values[r] = ∅`.
+`dirty_since` and `dirty_by_ts` stay empty for loaded D rows (nothing reads them before the
+settle: replay-exact apply, below, does not use them for rows already in D). The latest value of
+a row in D is **unresolved**: `LatestValues` gains the sentinel `UNKNOWN = u32::MAX − 1` (beside
+`NONE = u32::MAX`; `ValueCodes` never hands out either), which only a loaded writer before the
+settle holds; `LatestValues::rows` counts known codes only, and `root.rows` keeps the file's
+value until the settle recomputes it. Memory: the root plus 4 B per row (latest) plus the dirty
+code sets; no second copy of the bitmaps.
+
+**Manifest entry kind 5** (13a table extended; `kind_version` 1):
+
+| Kind | Body |
+| --- | --- |
+| 5 persisted derived | `rep: u8` (1 projection, 2 index) \| `id: u32` \| `replay_from: u64` \| `file: FileRef` |
+
+Decode rules (added to 13a's list; a violation makes the manifest invalid, `decode_checked`
+names it): derived entries of kinds 4 and 5 together in ascending `(rep, id)`, each key once;
+kind 5 `replay_from ≤ checkpoint_ts`; its `FileRef` id ≥ 1, below `next_file_id`, referenced
+once in the whole manifest. `plan` checks against the catalog history at `checkpoint_ts` (13a
+step 2, extended; a violation is `CheckpointCorrupted` of the manifest): every projection and
+index of the catalog has exactly one derived entry (kind 4 or 5); a kind 5 entry's
+`replay_from` ≥ the representation's creation timestamp.
+
+### Checkpoint decisions
+
+The checkpoint capture (13a step 2, commit section) gains, after the table tickets, one decision
+per projection and index of `header` (catalog at `C`), O(1) each, no I/O and no new lock: the
+capture iterates the attached writers in `section.sync` (a representation is attached exactly
+while its writer is there: the handover inserts it at attach, a disconnect or rebuild request
+removes it), takes each writer's current root through a new `SyncWriter` method
+`fn persist_root(&self) -> Option<RepRoot>` (`RepRoot::{Projection(Arc<ProjectionRoot>),
+Index(Arc<IndexRoot>)}`; `None` for test writers; the root it last published, at `applied =
+visible_ts = C`) and reads its `RepShared::epoch`, its
+`RepPersist` atomics and its table's last-mutation timestamp `last_mut`:
+
+| Condition at the capture (in this order) | Decision | Installed entry |
+| --- | --- | --- |
+| no writer in `section.sync` (not attached; also a representation of `header` that has no state yet). Recovery's re-persist does not use this table: it decides by recovery step 5 | `RebuildRequired` | kind 4; the old file (if any) retired after the install |
+| no persisted entry (`replay_from` = 0) | `Write(root)` | kind 5 at `C` with the new file |
+| `epoch ≠ RepPersist::epoch` (rebuilt since the entry: review finding 1) | `Write(root)` | kind 5 at `C`, new file |
+| `last_mut ≤ replay_from` (table unchanged since the entry) | `Raise` | kind 5, `replay_from = C`, same file |
+| `checkpoint_flushing()` | `Write(root)` | kind 5 at `C`, new file |
+| `wal_now − replay_wal ≥ max(checkpoint_wal_bytes / 2, file_bytes)` | `Write(root)` | kind 5 at `C`, new file |
+| otherwise | `Keep` | the previous kind 5 entry, unchanged |
+
+- **Why `Keep` is sound across incarnations and `Raise` is not:** a kept entry names a file valid
+  at its own `replay_from` (P1) and the WAL after it is retained, so recovery rebuilds the state
+  from history whatever happened in memory since. A raise asserts that nothing in `(replay_from,
+  C]` changed the representation's answers; that is a fact about the **table** (no mutation),
+  read from `last_mut`, which every commit that mutates the table stores in the commit section
+  whatever the representations' lifecycles. The epoch check is a second guard: the entry's
+  incarnation is the one the capture saw (it never makes a raise unsafe to skip: a mismatch only
+  forces a write).
+- `root` holds exactly the commits `≤ C` (Phase 11 publication order; prune installs only raise
+  `lower ≤ H ≤ C`). The `Arc` keeps that generation alive until the write ends (memory: at most
+  one extra generation per representation during a checkpoint that overlaps a swap, and for an
+  index the containers that commits path-copy meanwhile; counted in the estimate).
+- `wal_now` is the engine's WAL appended-bytes counter (13b `Durable::appended_counter`), read
+  once per capture.
+- **Write** (step 4, outside every engine lock but the manifest mutex in short holds for
+  `allocate`, the checkpoint pin held): projection — `write_segment_file` with `written_at = C`,
+  the source `root.delta.merge_cursor(C)` read in chunks of `work_batch`; two passes when the
+  projection has Text columns (dictionaries, then blocks), one otherwise; buffer ≤ 1 MiB plus
+  one chunk plus the cursor's sorted tail copy (≤ N entries). Index — the index file from the
+  `IndexRoot`: values in `PMap` order, each `PBitmap`'s chunks serialized with `serialize_into`,
+  D's `PBitmap` the same way (already ordered by sequence; no sort, no timestamps). No authority
+  read, no root cell or writer access. Each writer syncs its file; the checkpoint's one
+  `sync_dir` covers them.
+- **Install** (step 5, manifest mutex): the derived map of `next` is built from the decisions as
+  in the table, applied to the entries **current at install time** (a concurrent install never
+  changes derived entries: only checkpoints write them, and checkpoints are serialized by the
+  checkpoint-run mutex). 13a's install check extends to derived entries: every kind 5 entry of
+  `next` names a file that the current manifest references or this checkpoint created (release
+  builds too; `CheckpointCorrupted` before the manifest is written). After `install`, still
+  under the manifest mutex, `RepPersist` is set to describe the installed entry: `Write` →
+  `{replay_from = C, file_bytes, replay_wal = the capture's wal_now, epoch = the capture's
+  epoch}`; `Raise` → `replay_from = C`, `replay_wal = wal_now`, `epoch` = the capture's;
+  `Keep` → unchanged; `RebuildRequired` → `replay_from = 0`. If the representation was rebuilt
+  between capture and install, the stored epoch is the old one, so the next capture writes
+  (never raises). `retire_replaced(&previous)` retires replaced and dropped derived files with
+  the rest (13a), `cleanup()` follows.
+- **No-op rule** (13a step 3, extended): a checkpoint at the current manifest's `checkpoint_ts`
+  installs nothing iff every table ticket is clean and every representation's decision is
+  `Raise` or `Keep` with an unchanged entry or `RebuildRequired` with a kind 4 entry already.
+  So a representation that attached since the last manifest is persisted by the next
+  checkpoint even without commits.
+- **On error** (a write or the install): the files this attempt created are retired (13a), the
+  previous manifest stays in force, `RepPersist` is unchanged.
+- `Engine::checkpoint_flushing()` (13b) also forces `Write` for every changed attached
+  representation (doc updated: "every component's `replay_from` reaches the checkpoint").
+- **`written_at` and `replay_from`.** A raised entry keeps a file written at an earlier
+  `written_at < replay_from`; the file is still the representation's state at `replay_from`
+  because no mutation of its table committed in between (prune installs and in-memory swaps
+  change the root but not the answered state: P1 holds for the old file at the new point).
+
+**Laggards and composition with LSM rule A.** Retention is the minimum over every component (P2);
+an LSM table held by rule A and a representation held by decision 4 are independent minima, and
+recovery replays from the lower one, each component skipping records at or below its own
+`replay_from` (13a; 13b's forward note "keep `replay_from < checkpoint_ts` working" holds: a
+derived entry may be below `checkpoint_ts` like a held LSM table). **Retention bound** (criterion
+4c): after an install, an attached changed representation holds back less than `max(cwb/2, F)`
+of WAL measured from its `replay_wal`; with the checkpoint task (a checkpoint every `cwb` of
+appended WAL) the WAL it holds stays below `max(1.5 × cwb, F + cwb)` plus one segment, the
+frames appended during one checkpoint and the frames in flight when a position is read (13b's
+bound, same derivation). A representation that is not attached is `rebuild-required` at the
+next checkpoint and holds nothing.
+
+### Recovery
+
+13a's steps, amended (`crates/nexdb-txn/src/recovery.rs`; names other than the trait methods are
+the implementer's). The order follows the code (review finding 2): the re-persist runs on the
+recovered state before `recovery::finish`, which creates the WAL that `from_parts` needs, and a
+truncated recovery's quarantine requires `min_replay_from ≥ visible_ts`, derived entries
+included, before it runs.
+
+1. **Plan** (`nexdb-log`): kind 5 decoded; the catalog checks above; `RecoveryReport::components`
+   counts persisted derived entries. **Lease** (13a's pre-replay extension):
+   `FILE_ID_LEASE + 4 × ⌈replay bytes / spill_unit⌉ + (persisted derived entries)` — the
+   re-persist writes one file per representation.
+2. **Open components**: tables as 13a/13b; then, unless `load_representations` is off, every kind
+   5 entry: projection → `load_segment_file(.., t0 = replay_from)` → a private `DeltaWriter`
+   over it (generation `shared.next_generation()`, empty delta), `lower = replay_from`; index → `IndexWriter::from_file`,
+   `lower` from the file. A failing check makes that representation **rebuild** (P3, reason
+   recorded). Each loaded writer is held by `EngineReplay` with its `replay_from` and a flag
+   "replayed a mutation".
+3. **Replay** (routing above): `EngineReplay::apply` gives each loaded writer of the record's
+   tables with `replay_from < ts` the record, **under `catch_unwind`** (Phase 11's apply
+   discipline; a panic drops that writer and rebuilds the representation, reason "replay
+   panic"). Projection: the commit-section apply into the private writer (delta append; seals
+   at N; nothing published). Index: **replay-exact apply** — for a row outside D, a put of `v`
+   removes the bit of its latest value (if any, and ≠ `v`), sets `v`'s bit and `latest = v`; a
+   delete removes the latest bit and clears `latest`; a row in D (loaded dirty) gets the bit and
+   the dirty code added and `latest` set (resolved), without `dirty_since`/`dirty_by_ts`. No
+   row enters D during replay. `StopBefore` is unchanged (P3: no truncation can reach a derived
+   `replay_from`).
+4. **End replay**: authorities first (13a/13b: coverage `[visible_ts, visible_ts]`, pruned at it);
+   then every loaded index gets `lower = visible_ts` and `rows`/`root.rows` recomputed from
+   `latest` (also with an empty loaded D: replay-exact apply makes it inexact below the last
+   replayed commit), and each index writer **settles** its loaded D: the rows whose latest is still `UNKNOWN` are
+   resolved from the authority at `visible_ts` — by `get` in ascending `RowId` order when they
+   are at most `max(work_batch, rows / 64)`, otherwise by one ordered `scan_chunk` pass over the
+   table (chunks of `work_batch`) merged with them; then every row of D keeps only its latest
+   value's bit; D and the dirty maps are cleared; `lower = visible_ts`; `rows` and
+   `root.rows` are recomputed from `latest`. `RecoveryReport::settle_rows` and `settle_nanos`
+   record it. A read error rebuilds that index (reason recorded, the error reported, the open
+   continues, P3). Each loaded projection merges its delta runs on the private writer
+   (`merge_runs` until none is due), since replay seals runs without the task that merges them
+   (up to ≈ 330 k replayed entries at the 4× reopen). Projections keep their delta; `lower`
+   stays `replay_from` (snapshots below
+   `visible_ts` never exist after open; Phase 11 rewrites reclaim the delta as the horizon
+   moves).
+5. **Re-persist** (13a step 5 at `visible_ts`, when 13a requires one): the recovery capture
+   (`CheckpointCapture::for_recovery`) carries one `RepCapture` per representation of the
+   catalog: a loaded writer that replayed a mutation → `Write` from its private root at
+   `visible_ts` (the root it would publish); one that replayed none → `Raise`; every other
+   representation (kind 4, created in the tail, dropped by P3) → `RebuildRequired`. So after the
+   re-persist every persisted component is at `visible_ts` and `finish`'s quarantine
+   precondition holds. Without a re-persist the chosen manifest's derived entries stay.
+6. **Finish** (13a): quarantine, fresh segment, orphan cleanup (derived files included through
+   `files()`).
+7. **Engine start** (`from_parts`): every loaded writer is inserted into `section.sync`, its root
+   published, lifecycle `Attached`, `applied = visible_ts` (Phase 11 attach order: root →
+   lifecycle → applied); its `RepPersist` describes its entry in the manifest now current (the
+   re-persist's, else the chosen one) with `replay_wal = 0` and `epoch` = its current epoch; the
+   tables' last-mutation timestamps start at the last replayed commit that mutated them (0 if
+   none). Every representation **not loaded** at open (P3 drop, `load_representations = false`,
+   kind 4, created in the tail) starts with `RepPersist::replay_from = 0`, whatever the manifest
+   names, so its first attached capture writes (never raises a file that was not loaded).
+   Representations to rebuild start `Registered` (handover, unchanged). Nothing can
+   commit yet (P4), so no subscription and no catch-up.
+
+**Upgrade and older databases:** a format 1 database and a 13a/13b database have only kind 4
+derived entries: every representation is rebuilt after open (as today) and persisted by the
+first checkpoint after it attaches.
+
+### Builds (handover and compaction), streaming
+
+- `ProjectionBuild::build` and the compaction's `build_segment` push each `scan_chunk` into a
+  `SegmentBuilder` (no `Vec` of all rows); `IndexBuild::build` calls `writer.load` per row of
+  each chunk (no `scan_in_chunks` collection). `scan_in_chunks` remains for tests only (or is
+  removed). Their transient memory becomes one chunk plus the result.
+- `SegmentBuilder` encodes each block when it is full: `Int64` frame of reference immediately,
+  `Text` codes in insertion order of a per-column interning map (`HashMap<Arc<str>, u32>`), the
+  rest plain; `finish` sorts each dictionary and remaps the block codes (re-packing, one block at
+  a time). Peak: the final segment + the interning maps (distinct values, which the dictionary
+  holds anyway) + one block of values.
+
+### Memory (estimates for criterion 6)
+
+The 4× run: 1.19 M rows loaded (`k` = sequence order, 150–249-byte pads), 2 000 commits/s for
+300 s (67 % updates, 19 % inserts, 14 % deletes), GC every 100 ms; 13b measured live heap 30.7–
+33.1 MiB in the load, 67.7–67.8 MiB in the workload, 22.6–24.9 MiB at the reopen. All sizes in
+MiB.
+
+| Part | Size (MiB) | Basis |
+| --- | --- | --- |
+| Segment `(k, ver)` | ≈ 6.2 | row ids 1.2 M × 11 bits = 1.6; `k` FOR 11 bits = 1.6; `ver` 3 bits = 0.4; validity `Vec<bool>` 2 × 1.15; zone maps 0.2 (16-byte `RowId`s would add 18.5: decision 10) |
+| Projection delta | 8.6–17.2 | compaction when `len > max(16 N, rows / 8 = 150 k)` and half reclaimable: 150–300 k entries × ≈ 60 B (chunk slots 16 + 2 × 8 B + run entry 24 B + row set) |
+| Swap transient | + 6.2 segment + ≤ 17.2 follower | a compaction or rewrite while readers hold the old generation |
+| Index on `ver` | ≈ 7.6 | latest values 1.32 M × 4 B = 5.0; ≈ 10 values, 1.2 M bits as Roaring ≈ 1–2; D after 100-ms GC passes ≈ 2–4 k rows × ≈ 200 B < 1 |
+| Checkpoint write | + ≈ 3.5 | one chunk (≈ 0.3), ≤ 1 MiB buffer, the cursor's tail copy (≤ N entries), containers path-copied by commits while the write holds the old index root (≤ one bitmap ≈ 2) |
+| Build stage | ≈ 13.4 | final segment + one chunk (≈ 6.5) and the index writer (≈ 6.9); streaming builds |
+| Reopen | ≈ 32 | segment 6.2 + index 7.6 + delta from at most `max(1.5 × cwb, F + cwb)` ≈ 96 MiB of WAL ≈ 330 k records ≈ 19; replay-exact index: no D growth |
+
+Workload: 67.8 + 22.4–31.0 ≈ **90–99 MiB** steady, **≈ 126 MiB** at a swap with a checkpoint
+write in flight. Build stage: 33.1 + 13.4 ≈ **47 MiB**. Reopen: 24.9 + 32 ≈ **57 MiB** (≤ 60 with
+the re-persist's buffers). Verification: 39.4 + 31 + one range scan result (65 536 rows × 2
+Int64 ≈ 1) ≈ **72 MiB**. Ceiling 160 MiB: margin ≥ 34 MiB at the worst estimated point. Under
+the 13b ceiling (128 MiB) the worst point would leave 2 MiB, which is why the ceiling grows
+(decision 12).
+
+### Concurrency
+
+- **Commit section:** per commit, one Relaxed store of the last-mutation timestamp per table it
+  mutates (the full-state authorities' `last_mutation_ts` generalized). The checkpoint capture
+  iterates `section.sync` (already owned by the section) and adds one root clone (the writer's
+  own `Arc`, no root-cell lock), one epoch load and four atomic loads per representation
+  (O(representations), no row work; work-bound test).
+- **Writes** of segment and index files run with no engine lock (the root is an immutable `Arc`);
+  readers, commits, swaps and prunes proceed. The manifest mutex is taken only for `allocate`
+  and the install (13a).
+- **Lock order:** unchanged from 13b; no new edge (the capture reads the writers the section
+  owns; the install writes `RepPersist` atomics under the manifest mutex).
+- **Recovery** is single-threaded until `open` returns; the attach at open publishes in the
+  Phase 11 order before any reader exists.
+- **Publication protocols:** none new (the capture reads writer state inside the section; the
+  attach at open has no concurrent reader). The existing loom models pass; no new model.
+
+### ADR amendments on acceptance
+
+ADR 0022 is accepted with these clarifications (recorded in its `Amendments` section in the
+approval commit):
+
+1. **Persisted at the checkpoint timestamp from the covered root** (decision 1): a checkpoint
+   materializes an attached representation at `C` (segment ⊕ delta, or the index root); the
+   in-memory segment's `T0`, compactions and swaps stay in memory without files. Replaces
+   "the current segment at its `T0`" and "compaction writes a new segment file and installs it
+   through the checkpointer".
+2. **Index file = the published root** (bitmaps, D as row sequences, lower, rows);
+   the writer's tables are reconstructed at load; replay is exact and D is settled at the end
+   of replay (decisions 3, 9). Replaces "rows touched during replay are dirty until a prune
+   settles them".
+3. **Rewrite rule** `max(checkpoint_wal_bytes / 2, F)` for changed representations; unchanged
+   ones are raised; re-persist and `checkpoint_flushing` force a write (decisions 4, 8).
+4. **Laggard** = not attached at a capture → `rebuild-required` at that install (decision 5).
+5. **Derived content failures rebuild** (file checks, replay panic); manifest-structure
+   violations, WAL gaps and truncations are decided as for the other components (decision 6,
+   P3).
+6. **Loaded representations attach at open** without the handover (decision 7).
+7. **Resident in P1** (decision 2); the segment format is pageable; paging is later.
+8. Formats: `<id>.seg` (blocks with CRCs, meta region, footer), `<id>.idx` (small-file envelope,
+   portable Roaring), manifest kind 5; `ColumnId`s and `schema_columns` recorded (ADR 0020).
+
+ADR 0018 gets an amendment note: persisted derived components hold the WAL (`min_replay_from`
+includes them); the retention bound of decision 4; `rebuild-required` stays the only state that
+does not hold it. ADR 0016 gets an amendment note: a representation loaded at recovery attaches
+at open without the handover (amendment 7's lifecycle gains the path `Attached` at open).
+
+## Test plan
+
+| Test | Kind | Proves |
+| --- | --- | --- |
+| `SegmentBuilder` vs `Segment::build` on random rows of every type (Text with duplicates, NULLs, empty, 64 KiB values; 0, 1, 1 023–1 025, 10 000 rows); packed row ids: `row_id`, `position`, `insertion_point` equal the unpacked form | proptest | 1, 6 |
+| `DeltaRoot::merge_cursor` chunks concatenated equal `merge_scan` at random `ts` and chunk sizes over random histories with swaps, rewrites and run merges | proptest | 2 |
+| Segment file: round trip (written from a root, loaded, equal rows at `written_at` and equal `Segment`); every truncation, every bit flip, wrong id, wrong `FileRef`, each rule S1–S12 crafted with valid CRCs → `CheckpointCorrupted` naming the rule | proptest + unit | 1 |
+| Index file: round trip from random index histories (puts, deletes, prune installs at random horizons): the loaded writer equals the original in bitmaps, D, `dirty_values`, `latest` outside D, and codes restricted to values that have bits (the original keeps codes of fully pruned values); every rule X1–X10 violated by a crafted file; truncations and bit flips | proptest + unit | 1 |
+| Manifest kind 5: codec round trip with kinds 4 and 5 mixed; decode rules (order, duplicates across kinds, `replay_from > checkpoint_ts`, file id rules); a 13b manifest decodes unchanged; `min_replay_from` and `files()` include kind 5 only | proptest + unit | 1, 4 |
+| Index replay-exact apply then settle equals a fresh build from the model at `visible_ts` (bits exact, D empty, `rows` exact), for loaded writers with random D, including `UNKNOWN` latest values resolved by authority reads | proptest | 3 |
+| Decision table: one test per row (not attached; no entry; epoch changed; unchanged → raise with the file kept and `written_at < replay_from` accepted at reopen; forced by `checkpoint_flushing`; threshold reached with tiny `checkpoint_wal_bytes`; below it → keep); the no-op rule with a newly attached representation | integration | 2 |
+| Content equality after every checkpoint of the crash loop and the interleaving tests (segment rows = projection of the shadow state at `written_at`; index bitmaps ⊇ values, exact outside D); hand check: capture outside the section fails it | integration | 2 |
+| Re-persist decisions (recovery step 5): a loaded representation that replayed a mutation is written, one that replayed none is raised, every other one is kind 4; a representation dropped by P3 on a clean reopen (no re-persist) writes at its first attached checkpoint instead of raising its corrupt file | integration | 3 |
+| Exit 6 at open: persisted entries → `Attached` when `open` returns, `builds` 0, forced queries at `visible_ts` equal the model with no wait; kind 4 entries, tail-created representations, a corrupted `.seg`, a corrupted `.idx`, a missing file, a replay panic (`inject_rep_panic` at a replayed ts), a settle read error (read-fault authority) → rebuilt, reported with the reason, open succeeds | integration | 3 |
+| Raise across incarnations (review finding 1): without an executor, persist at `C1`; commit to the table; inject a disconnect; drive the handover to rebuild and re-attach with commits before and after `Tb`; checkpoint (must `Write`, not `Raise`); crash; reopen → loaded content equals the model. Same with the rebuild between a capture and its install (checkpoint hook): the install stores the old epoch and the next checkpoint writes. Must fail with the epoch check and `last_mut` replaced by a writer-side change mark (hand check) | integration + crash | 2, 3 |
+| Settle paths: point reads (small D) and the ordered-scan merge (D above the threshold) give the same result; a large-D recovery (read-only snapshot held across the workload) is measured once | proptest + measurement | 3 |
+| Recovery matrix (13a `FixtureBuilder` extended with derived entries and files): {derived ahead of its LSM table (rule A held), derived behind its table, derived behind the system, derived at `checkpoint_ts`, kind 4, representation created after the manifest, two representations on one table at different points} × {empty tail, torn tail}; each equals the model, representations loaded where persisted | integration + crash | 3, 4 |
+| Retention: segments deleted only past every persisted `replay_from`; a disconnected representation becomes kind 4 at the next checkpoint and its WAL is released by that cleanup; the bound test (4 × `cwb` with tiny settings, held bytes asserted at every checkpoint); both rule-A orders | unit + integration | 4 |
+| Crash at every `SimVfs` operation: checkpoint writing `.seg` and `.idx`; checkpoint turning one kind 4; checkpoint raising; recovery that loads, replays, settles, re-persists (with a held LSM table); then the second recovery's exact-directory check; `derived_rebuilt` empty throughout | crash | 5 |
+| Crash loop `--storage lsm --iterations 20 --seed 1..10` (`release-checked`), representations checked and asserted loaded after every recovery with persisted entries; process-kill 20/20 (debug and release); harness accepts an error only after `halted()` | crash | 5 |
+| Differential suites with reopen steps (row and query suites; tiny LSM settings): loaded representations answer like the model and like a rebuilt engine | proptest | 3, 9 |
+| `representation_bytes()` against the counting allocator: building one projection and one index of 100 000 rows in an otherwise idle engine, reported within ±25 % of the allocator delta (`nexdb-memory` self-test, 13b retro: instrumentation reviewed); `CheckpointStats` bytes per kind equal the sizes of the files on disk after checkpoints taken while two threads commit | unit + integration | 6, 7 |
+| Work bound with representations (capture: no row work, O(tables + representations) steps) | CI | 8 |
+| 4× run with `--representations`: build stage sampled; a third reader issuing forced projection range scans (`k` in a range of 100, `(k, ver)`) and forced index lookups (`ver = v` for `v ≥ 4`, small sets), each row checked against the digest with before/after version bounds (13b's key-range rule); verification: projection scanned in ranges of 65 536 keys and every index value's row set compared exactly with the digest (no writers) | measurement | 6 |
+| Recovery times loaded vs rebuild (`--storage lsm`, 1 M rows); write amplification 600 s × 3 at `--l0-phase` 1–3 with representation bytes reported; latency 60 s × 3 | measurement | 3, 7, 8 |
+| 10-minute correctness run; full DoD; `NEXDB_LSM_TINY=1` suite; a 13b database fixture opens, rebuilds, then persists at the next checkpoint | regression | 9 |
+
+## Open questions
+
+None. Decided by agent judgment (delegated 2026-11-02): decisions 1–14 under "Decisions taken by
+agent judgment" (2, 12 flagged for the P1 joint review).
+
+## Work items
+
+Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer
+`Work-Item: phase-14/<#>`.
+
+| # | Item | Acceptance criteria | Depends on | Status | Commits |
+| --- | --- | --- | --- | --- | --- |
+| 1 | `nexdb-column`: FOR-packed row ids per block in `Segment`; `SegmentBuilder` (streaming, insertion-order Text codes remapped at `finish`); `Segment::build` via the builder; `Segment::heap_bytes`; `DeltaRoot::merge_cursor`. Engine builds stream: `ProjectionBuild`, compaction `build_segment`, `IndexBuild` without collecting rows | Builder and packed-row-id proptests; `merge_cursor` proptest; existing projection, swap and index tests unchanged; a 200 000-row handover build's transient heap ≤ final representation + 2 chunks (counting allocator in `nexdb-memory` self-test) | — | Pending | |
+| 2 | Segment file format (`nexdb_column::file`): `write_segment_file` (two-pass Text, from a `MergeCursor`), `load_segment_file` with S1–S12; `nexdb-column` → `nexdb-log` path dependency | Segment-file round trip, corruption and decode-rule tests (exit 1, segment part) | 1, 3 | Pending | |
+| 3 | `nexdb-log`: manifest kind 5 (`DerivedState::Persisted`, decode rules), `min_replay_from`/`files()`/`retire_replaced` with derived files, `FileKind::Segment` and `FileKind::Index`, plan checks, `ReplayTarget::derived_replay_from` and replay routing, lease term, `RecoveryReport` fields; `FixtureBuilder` writes derived entries and files | Manifest tests (exit 1, manifest part); routing unit tests (record applied only to derived; validated only for tables); retention unit test (exit 4a) | — | Pending | |
+| 4 | Index file and writer reconstruction (`nexdb-txn`): write from `IndexRoot`, `IndexWriter::from_file` (X1–X10, inversion, `UNKNOWN`), replay-exact apply, end-of-replay settle (point reads and ordered-scan paths); `check_writer` strengthened (bits of a D row = its dirty codes; clean rows exact) and the debug assertion; index `heap_bytes` | Index-file round trip and corruption tests (exit 1, index part); replay-exact + settle proptest; settle-path equivalence | 3 | Pending | |
+| 5a | Engine checkpoint decisions and install: per-table last-mutation timestamps, `RepPersist` with epoch, the capture over `section.sync`, the decision table, install of the derived map (install check, `RepPersist` update, retirement), no-op rule, `checkpoint_flushing` | Decision-table tests (exit 2) with stub writes; work-bound test (exit 8, CI part); retention tests 4b, 4c | 3 | Pending | |
+| 5b | Representation file writes in the checkpoint (projection from `merge_cursor`, index file), `CheckpointStats` per kind, `Engine::representation_bytes`, content-equality hook in the interleaving tests | Content equality (exit 2); `CheckpointStats` vs files on disk with concurrent commits; `representation_bytes` vs the counting allocator | 2, 4, 5a | Pending | |
+| 6 | Engine recovery: open derived components (load, P3 fallbacks, `load_representations`), replay into private loaded writers under `catch_unwind`, end-replay order (authorities, then index settle), re-persist `RepCapture`s before `finish`, attach at engine start, report fields | Exit-3 open tests (every fallback case); raise-across-incarnations test; recovery matrix with derived fixtures, including retention 4d (both rule-A orders); differential suites with reopen steps | 5b | Pending | |
+| 7 | Harnesses and first measurement of every measured criterion (one run each, before the campaign): `nexdb-memory larger-than-memory --representations` (build stage, third reader, verification of representations, `representation_bytes` per sample), `nexdb-experiment recovery --storage lsm` loaded vs rebuild (plus the large-D run), write amplification 600 s, latency 60 s; results compared with the spec's estimates in the implementation notes (a miss stops the phase for a spec amendment, 13b retro) | One run of each with figures and the estimate comparison recorded | 6 | Pending | |
+| 8 | Crash and retention campaign: crash at every operation (exit 5 cases), crash-loop harness asserting loaded representations and content equality, crash loop 20/20 over seeds 1–10, process-kill 20/20, `NEXDB_LSM_TINY` suite, 13b-database fixture test | Exit 4, 5, 9 (crash and regression parts) | 6 | Pending | |
+| 9 | Final measurements and close: 4× run × 3 seeds, recovery times × 3, write amplification 600 s × 3 at `--l0-phase` 1–3, latency × 3, 10-minute correctness run; `docs/experiments/phase-14-results.md`; spec results and retro; P1 plan and README | Exit 3, 6, 7, 8, 9 (measured parts) | 7, 8 | Pending | |
+
+**Parallelism.** Items 1 and 3 touch different crates and may run in parallel; 2 after 1; 4
+after 3 (it needs `FileKind::Index`; item 2 needs `FileKind::Segment` from 3 as well, otherwise only `index.rs` and a new `index_file.rs`); 5a after
+3, in parallel with 1, 2 and 4; 5b joins them. Reviews of item N may run while N+1 is implemented (13a retro), with fixes as separate
+commits.
+
+## Implementation notes
+
+Clarifications made during implementation (added by implementation commits).
+
+## Review log
+
+| Item | Source | Finding (file:line) | Resolution |
+| --- | --- | --- | --- |
+| spec | agent review 1 | 14-1 (critical) `Raise` unsound across a disconnect and re-attach between checkpoints: `last_change` was written only by the attached writer, so commits in `(C1, Tb]` of a rebuilt representation were invisible and a stale file was raised (`root.rs:374`, handover) | "Unchanged" now reads the **table's** last-mutation timestamp (commit section, every commit); `RepPersist::epoch` records the incarnation at the capture whose install wrote the entry, and an epoch mismatch forces `Write`; the install stores the capture's epoch, so a rebuild between capture and install also forces the next write; decision 4, decision table, test "Raise across incarnations" with a must-fail hand check |
+| spec | agent review 1 | 14-2 (high) recovery order contradicted the code: `finish` creates the WAL `from_parts` needs, and the quarantine requires `min_replay_from ≥ visible_ts` with derived entries included (`nexdb-txn/src/recovery.rs:316`, `nexdb-log/src/recovery.rs:965`) | Recovery reordered: re-persist from the private loaded writers via `RepCapture`s in the recovery capture, then `finish`, then `from_parts` attaches; `RepPersist` and last-mutation initialization specified |
+| spec | agent review 1 | 14-3 (medium) the derived `StopBefore` clause was unreachable (kind 5 `replay_from ≤ checkpoint_ts = system replay_from`, `nexdb-log/src/recovery.rs:631`) | Clause and its test removed; P3 states why derived points never exceed the system's; WAL gaps stay corruption as for other components |
+| spec | agent review 1 | 14-4 (medium) settle cost unestimated; D not bounded by the prune trigger under long snapshots | Settle by point reads up to `max(work_batch, rows/64)` rows, else one ordered scan merged with D; `settle_rows`/`settle_nanos` reported; criterion 3 estimate includes it; a large-D run (snapshot held) is measured; the "bounded by the prune trigger" claim removed |
+| spec | agent review 1 | 14-5 (medium) a stateless `scan_chunk` over `newest(ts)` makes the checkpoint write quadratic (`view.rs:141`) | Replaced by a stateful `DeltaRoot::merge_cursor` over `DeltaCursor`; memory restated |
+| spec | agent review 1 | 14-6 (medium) decode rules incomplete: index identity, types, chunk values `< 2^16`, sequences `< next_sequence`, code limit (panicking `intern`), no `schema_columns` in the index file (ADR 0020); segment bytes between meta and footer outside every CRC; ids vs entry; block rows; all-NULL zones | Enumerated rules S1–S12 and X1–X10, each tested; `schema_columns` added to the index file; `meta_offset + meta_len == len − 32`; `has_values` flag for all-NULL zones; the code limit checked before interning |
+| spec | agent review 1 | 14-7 (medium) item 5 depended on recovery (test 4d) and was too large; size M understated | 4d moved to item 6; item 5 split into 5a (decisions, install) and 5b (file writes, stats); size L |
+| spec | agent review 1 | 14-8 (medium-low) `UNKNOWN` encoding and `rows` unspecified; codes cannot compare equal after prunes (`index.rs:315`) | Sentinel `u32::MAX − 1`, `rows` counts known codes, `root.rows` recomputed at the settle; round-trip compares codes restricted to values with bits |
+| spec | agent review 1 | 14-9 (low-medium) D re-sorted by `seq` "in chunks" needs all of D in memory; `since` unused after the settle | D stored as a `PBitmap` of sequences (already ordered); loaded D rows get no `dirty_since`/`dirty_by_ts` |
+| spec | agent review 1 | 14-10 (low) criterion 7 baseline taken from the phase-0 runs; setup flush and debt prefix not stated (`experiments.rs:1521, 1571`) | Baseline 5.55–5.71× at `--l0-phase` 1–3 → estimate ≈ 5.9–6.0×; setup's `checkpoint_flushing` and the `"0"` prefix stated |
+| spec | agent review 1 | 14-11 (low) criterion 3 estimate inconsistent about replay and re-persist | Measured after `checkpoint_flushing()`: nothing replayed, no re-persist in the timed path; estimate restated |
+| spec | agent review 1 | 14-12 (low) memory estimate omitted the checkpoint write and index container copies; MB/MiB mixed | Added (+3.5 MiB); all in MiB; worst point ≈ 126 MiB, margin ≥ 34 MiB |
+| spec | agent review 1 | 14-13 (low) criterion 4c and the design disagreed on the bound's terms | Both name one segment, the frames appended during one checkpoint and those in flight; the test is single-writer |
+| spec | agent review 1 | 14-14 (low) "D ⊆ rows changed after the last settled point" undefined; test 4b racy with an executor | Defined against the shadow history; 4b runs without an executor |
+| spec | agent review 1 | 14-15 (low) P1 exit criterion 2 effectively narrowed (resident representations, heap allowance) but only flagged | Recorded in `p1-plan.md` (Phase 14 section) as the Phase 13 narrowing was |
+| spec | agent review 1 | 14-16 (low) capture lookups unspecified (representation without state; map lock edge) | The capture iterates `section.sync`; a representation of `header` without a writer is `RebuildRequired`; no new lock edge |
+| spec | agent review 2 | 14-17 (high) S10/X8 rejected valid files when rule A holds the table below the representation (the component's `next_sequence` is at the table's `replay_from`, `manifest.rs:155`) | Both files store the table's `next_sequence` at `written_at`; row ids are checked against it, and after replay it must be ≤ the recovered table's |
+| spec | agent review 2 | 14-18 (medium) `RepPersist` unspecified for representations not loaded at open: a rebuilt one could raise a corrupt file | Every representation not loaded at open starts with `replay_from = 0` (first capture writes); test added |
+| spec | agent review 2 | 14-19 (medium) criterion 5's "`derived_rebuilt` empty" contradicts expected kind 4 and tail-created rebuilds | Criterion 5 forbids only the reasons file check, replay panic, settle read error |
+| spec | agent review 2 | 14-20 (medium) the decision table's re-persist row is not the rule recovery uses | Row removed; the table points to recovery step 5; re-persist decisions tested with recovery |
+| spec | agent review 2 | 14-21 (low-medium) stale "truncation" reason | Replaced by "settle read error" |
+| spec | agent review 2 | 14-22 (low) stale "D with last-change timestamps" (ADR amendment 2) | "D as row sequences" |
+| spec | agent review 2 | 14-23 (low) bound term misnamed in the Reopen memory row | `max(1.5 × cwb, F + cwb)` ≈ 96 MiB |
+| spec | agent review 2 | 14-24 (low) index `lower` tied to the settle | `lower = visible_ts` and `rows` recomputed for every loaded index at end of replay |
+| spec | agent review 2 | 14-25 (low) "generation 1" could collide with `next_generation` (`projection.rs:140`) | Loaded writer takes `shared.next_generation()` |
+| spec | agent review 2 | 14-26 (low) `SyncWriter` cannot expose roots (`synchronous.rs:26`) | New method `persist_root(&self) -> Option<RepRoot>` |
+| spec | agent review 2 | 14-27 (low) `FileKind::Segment` needed by item 3; test 4a listed twice | Both kinds in item 3 (item 2 depends on 3); 4a only in item 3 |
+| spec | agent review 2 | 14-28 (low) replay seals delta runs without merging them (`projection.rs:521`) | Loaded projections merge runs at end of replay |
+| spec | agent review 2 | 14-29 (low) X7 accepted a value with zero chunks | `chunk_count ≥ 1` per value |
+
+## Retro
+
+Filled in at phase close.

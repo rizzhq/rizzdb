@@ -148,3 +148,14 @@ checkpoint_wal_bytes` plus a segment. Carry-forward (amendment 6) raises `replay
 components whose ticket does not keep the WAL. Decided by agent judgment (delegated
 2026-11-02), [Phase 13b spec](../specs/phase-13b-lsm-row-store.md) "Write amplification with
 checkpoints".
+
+### Amendment note (Phase 14 spec, 2026-11-03)
+
+Persisted derived components (manifest entry kind 5, ADR 0022 as amended) hold the WAL:
+`min_replay_from` covers the system, table and persisted derived components; `rebuild-required`
+(kind 4) stays the only state that does not hold it. A changed, attached representation is
+rewritten once it holds back `max(checkpoint_wal_bytes / 2, F)` of WAL (`F` its file's length),
+so with the checkpoint task the WAL it holds stays below `max(1.5 × checkpoint_wal_bytes, F +
+checkpoint_wal_bytes)` plus a segment and the frames in flight; a representation not attached at
+a checkpoint becomes `rebuild-required` at that install. Decided by agent judgment (delegated
+2026-11-02), [Phase 14 spec](../specs/phase-14-persisted-representations.md).

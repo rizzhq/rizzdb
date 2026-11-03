@@ -59,7 +59,7 @@ first depends on, and closes with a retro. Sizes are rough, for ordering only.
 | 11 | Synchronous maintenance on non-blocking structures | 0016 | L |
 | 12 | Columnar query results; V3 re-run | 0021 | S |
 | 13 | Manifest v2, recovery v2 and the LSM row-primary store | 0014, 0018 (manifest part) | XL |
-| 14 | Persisted representations and WAL retention | 0022 | M |
+| 14 | Persisted representations and WAL retention | 0022 | L |
 | 15 | Column-primary tables (15a append-only, 15b updates and deletes) | 0015 | XL |
 | 16 | Schema evolution: add, rename, drop column | 0020 (DDL part) | M |
 | 17 | P1 measurements, findings and review brief | — | M |
@@ -146,6 +146,13 @@ first depends on, and closes with a retro. Sizes are rough, for ordering only.
 - Exit: recovery loads representations (exit criterion 6); WAL retention tests; the Phase 13b
   4× memory run (real file system) repeated with one projection and one index on the LSM table
   (completes P1 exit criterion 2 for row-primary tables).
+- Spec: [Phase 14](specs/phase-14-persisted-representations.md) (approved 2026-11-03, agent
+  judgment; size L). **Narrowing of exit criterion 2 for representations** (decided by agent
+  judgment (delegated 2026-11-02), flagged for the P1 joint review): projections and indexes stay
+  resident in memory in P1 (their files are loaded whole; paging comes with or after Phase 15's
+  segment reader), so their memory is O(rows) and outside `memory_budget`; the Phase 14 4× run
+  uses a projection `(k, ver)` and a low-cardinality index on `ver` and bounds the heap at
+  `memory_budget + 96 MiB` (13b's 64 MiB allowance plus 32 MiB for the representations).
 
 ### Phase 15 — column-primary tables
 

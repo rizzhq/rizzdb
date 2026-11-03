@@ -1,6 +1,6 @@
 # 0022. Persisted secondary representations
 
-- **Status:** Proposed
+- **Status:** Accepted (2026-11-03, with the Phase 14 spec, amendments below)
 - **Date:** 2026-11-02
 - **Phase / spec:** P1 (RFC 0001 section 8.6; prototype plan sections 1.1 and 7)
 - **Related:** amends ADR 0002, 0007, 0008, 0012; ADR 0018
@@ -46,3 +46,28 @@ representations with recovery reconciliation the first P1 item.
 
 - Recovery time follows the WAL since the last representation checkpoint, not the data size.
 - Every representation needs a stable on-disk format with a version byte.
+
+## Amendments (Phase 14 spec, 2026-11-03)
+
+Accepted with these clarifications ([Phase 14 spec](../specs/phase-14-persisted-representations.md);
+decided by agent judgment, delegated 2026-11-02):
+
+1. **Persisted at the checkpoint timestamp from the covered root** (decision 1): a checkpoint
+   materializes an attached representation at `C` (segment ⊕ delta, or the index root); the
+   in-memory segment's `T0`, compactions and swaps stay in memory without files. Replaces
+   "the current segment at its `T0`" and "compaction writes a new segment file and installs it
+   through the checkpointer".
+2. **Index file = the published root** (bitmaps, D as row sequences, lower, rows);
+   the writer's tables are reconstructed at load; replay is exact and D is settled at the end
+   of replay (decisions 3, 9). Replaces "rows touched during replay are dirty until a prune
+   settles them".
+3. **Rewrite rule** `max(checkpoint_wal_bytes / 2, F)` for changed representations; unchanged
+   ones are raised; re-persist and `checkpoint_flushing` force a write (decisions 4, 8).
+4. **Laggard** = not attached at a capture → `rebuild-required` at that install (decision 5).
+5. **Derived content failures rebuild** (file checks, replay panic); manifest-structure
+   violations, WAL gaps and truncations are decided as for the other components (decision 6,
+   P3).
+6. **Loaded representations attach at open** without the handover (decision 7).
+7. **Resident in P1** (decision 2); the segment format is pageable; paging is later.
+8. Formats: `<id>.seg` (blocks with CRCs, meta region, footer), `<id>.idx` (small-file envelope,
+   portable Roaring), manifest kind 5; `ColumnId`s and `schema_columns` recorded (ADR 0020).
