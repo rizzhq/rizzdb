@@ -1,0 +1,769 @@
+//! What a reader loads: an immutable view of one generation of the delta log (Phase 11 spec,
+//! "Delta log", reads).
+
+use std::sync::Arc;
+
+use nexdb_core::{
+    Batch, Column, ColumnVec, DataType, Json, PartitionId, RowId, Timestamp, Value, ValueRange,
+};
+
+use crate::log::{Arena, Chunk, float_of};
+use crate::merge::{Overlay, ScanStats, Stored, merge_segment};
+use crate::runs::{MergedRun, RunEntry, RunMergePolicy, SortedRun, merge_sorted, next_merge};
+use crate::segment::Segment;
+
+/// An immutable view of one generation of the delta log: the entries below `len` of the
+/// writer's chunks, the runs indexing `[0, sealed)` and the overflow arenas up to their
+/// lengths. Cheap to clone (`Arc`s); never changes, whatever the writer appends later.
+#[derive(Clone)]
+pub struct DeltaRoot {
+    /// The generation (a compaction or rewrite starts the next one).
+    pub generation: u64,
+    /// The segment; `t0 = segment.t0()`.
+    pub segment: Arc<Segment>,
+    pub(crate) chunk_entries: usize,
+    pub(crate) chunks: Arc<[Arc<Chunk>]>,
+    /// Entries published.
+    pub(crate) len: usize,
+    /// Index over the entries `[0, sealed)`, in log order.
+    pub(crate) runs: Arc<[Arc<SortedRun>]>,
+    pub(crate) sealed: usize,
+    /// Overflow dictionary (strings not in the segment dictionary).
+    pub(crate) text: Arena<Arc<str>>,
+    pub(crate) text_len: usize,
+    pub(crate) json: Arena<Json>,
+    pub(crate) json_len: usize,
+    /// Per full chunk, the cumulative number of entries that shadow an older entry of their
+    /// row (bit `shadows` in `Chunk`); see [`DeltaRoot::reclaimable_at`].
+    pub(crate) shadow_prefix: Arc<[u64]>,
+}
+
+impl std::fmt::Debug for DeltaRoot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeltaRoot")
+            .field("generation", &self.generation)
+            .field("t0", &self.segment.t0())
+            .field("len", &self.len)
+            .field("sealed", &self.sealed)
+            .field("runs", &self.runs.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl DeltaRoot {
+    fn chunk(&self, i: usize) -> (&Chunk, usize) {
+        debug_assert!(i < self.len, "entry {i} published");
+        (&self.chunks[i / self.chunk_entries], i % self.chunk_entries)
+    }
+
+    /// `(row sequence, ts)` of entry `i`.
+    pub(crate) fn entry(&self, i: usize) -> (u64, u64) {
+        let (chunk, j) = self.chunk(i);
+        (chunk.row(j), chunk.ts(j))
+    }
+
+    /// Whether entry `i` is a row image (not a tombstone).
+    pub(crate) fn put(&self, i: usize) -> bool {
+        let (chunk, j) = self.chunk(i);
+        chunk.put(j)
+    }
+
+    /// The raw value of column `c` of entry `i` (`None`: NULL).
+    pub(crate) fn raw(&self, c: usize, i: usize) -> Option<u64> {
+        let (chunk, j) = self.chunk(i);
+        chunk.value(c, j)
+    }
+
+    fn dict_len(&self, c: usize) -> u64 {
+        self.segment.dictionary(c).map_or(0, |d| d.len() as u64)
+    }
+
+    /// The string of `Text` code `code` in column `c`.
+    pub(crate) fn text(&self, c: usize, code: u64) -> Arc<str> {
+        match self.segment.dictionary(c) {
+            Some(d) if code < d.len() as u64 => d[code as usize].clone(),
+            _ => {
+                let i = (code - self.dict_len(c)) as usize;
+                debug_assert!(i < self.text_len, "overflow code {code} published");
+                self.text.get(i)
+            }
+        }
+    }
+
+    /// The JSON value of arena index `raw`.
+    pub(crate) fn json_value(&self, raw: u64) -> Json {
+        debug_assert!((raw as usize) < self.json_len, "JSON {raw} published");
+        self.json.get(raw as usize)
+    }
+
+    /// Column `c` of entry `i` as a value.
+    fn value(&self, c: usize, i: usize) -> Value {
+        let Some(raw) = self.raw(c, i) else {
+            return Value::Null;
+        };
+        match self.segment.types()[c] {
+            // Two's complement of the appended value.
+            #[allow(clippy::cast_possible_wrap)]
+            DataType::Int64 => Value::Int64(raw as i64),
+            DataType::Float64 => Value::Float64(float_of(raw)),
+            DataType::Bool => Value::Bool(raw != 0),
+            DataType::Text => Value::Text(self.text(c, raw)),
+            DataType::Json => Value::Json(self.json_value(raw)),
+        }
+    }
+
+    /// The tail `[sealed, len)` filtered by `keep` and sorted by `(row, ts, index)`.
+    fn sorted_tail(&self, keep: impl Fn(&RunEntry) -> bool) -> Vec<RunEntry> {
+        let mut tail: Vec<RunEntry> = (self.sealed..self.len)
+            .map(|i| {
+                let (row, ts) = self.entry(i);
+                // Entry indexes fit in u32 (asserted by the writer).
+                #[allow(clippy::cast_possible_truncation)]
+                (row, ts, i as u32)
+            })
+            .filter(keep)
+            .collect();
+        tail.sort_unstable();
+        tail
+    }
+
+    /// Each row's newest entry in `(t0, ts]`, ascending row: `(row sequence, entry index)`.
+    fn newest(&self, ts: Timestamp) -> Vec<(u64, u32)> {
+        let (t0, at) = (self.segment.t0().get(), ts.get());
+        let visible = |e: &RunEntry| t0 < e.1 && e.1 <= at;
+        let tail = self.sorted_tail(visible);
+        let mut sources: Vec<&[RunEntry]> = self.runs.iter().map(|r| r.entries()).collect();
+        sources.push(&tail);
+        let mut out: Vec<(u64, u32)> = Vec::new();
+        // Within a row, entries come in (ts, index) order: the last one is the newest.
+        merge_sorted(&sources, visible, |(row, _, i)| match out.last_mut() {
+            Some(last) if last.0 == row => last.1 = i,
+            _ => out.push((row, i)),
+        });
+        out
+    }
+
+    /// ADR 0007 merge: segment rows without a visible delta version in `(t0, ts]`, plus each
+    /// row's newest such version unless a tombstone, plus the overlay; zone maps prune segment
+    /// blocks only. Same output as `oracle::DeltaStore::merge_scan`.
+    pub fn merge_scan(
+        &self,
+        ts: Timestamp,
+        columns: &[usize],
+        filter: Option<(usize, &ValueRange)>,
+        overlay: &Overlay,
+    ) -> (Batch, ScanStats) {
+        let changed = self
+            .newest(ts)
+            .into_iter()
+            .map(|(row, i)| {
+                let id = RowId::new(PartitionId::ZERO, row);
+                (id, self.put(i as usize).then_some(i))
+            })
+            .collect();
+        merge_segment(&self.segment, self, changed, columns, filter, overlay)
+    }
+
+    /// Values of `ids` (ascending, each visible at `ts`) at `ts`, from the delta or the
+    /// segment; `None` if one is in neither (as the oracle; the caller then reads the row
+    /// store). One binary search per run plus one pass over the tail.
+    pub fn fetch(&self, ts: Timestamp, ids: &[RowId], columns: &[usize]) -> Option<Batch> {
+        let (t0, at) = (self.segment.t0().get(), ts.get());
+        let tail = self.sorted_tail(|e| e.1 <= at);
+        let tail = SortedRun::new(tail.into(), 0);
+        let segment = &self.segment;
+        let mut out: Vec<Column> = columns
+            .iter()
+            .map(|c| segment.empty_column(*c, ids.len()))
+            .collect();
+        let mut from = 0;
+        for id in ids {
+            // The newest source holding the row decides (log order = ts order).
+            let newest = (id.partition_id == PartitionId::ZERO)
+                .then(|| {
+                    std::iter::once(&tail)
+                        .chain(self.runs.iter().rev().map(|r| &**r))
+                        .find_map(|r| r.newest(id.sequence, at))
+                })
+                .flatten()
+                .filter(|(_, ts, _)| *ts > t0);
+            match newest {
+                Some((_, _, i)) if self.put(i as usize) => {
+                    for (col, c) in out.iter_mut().zip(columns) {
+                        Stored::push(self, i, *c, col);
+                    }
+                }
+                Some(_) => return None,
+                None => {
+                    from = segment.insertion_point(*id, from);
+                    if from == segment.len() || segment.row_id(from) != *id {
+                        return None;
+                    }
+                    for (col, c) in out.iter_mut().zip(columns) {
+                        segment.copy_slot(*c, from, col);
+                    }
+                }
+            }
+        }
+        Some(Batch {
+            row_ids: ids.to_vec(),
+            columns: out,
+        })
+    }
+
+    /// Entries with `ts ≤ t` (binary search: the log is in ts order).
+    pub fn entries_at_or_below(&self, t: Timestamp) -> usize {
+        let (mut lo, mut hi) = (0, self.len);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.entry(mid).1 <= t.get() {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
+    /// Entries a rewrite at `h` would drop: entries whose shadowing successor has `ts ≤ h`,
+    /// i.e. the `shadows` entries with `ts ≤ h` (each drops exactly its predecessor).
+    /// O(log len + `CHUNK_ENTRIES` / 64): binary search, chunk prefix, popcount.
+    pub fn reclaimable_at(&self, h: Timestamp) -> usize {
+        let e = self.entries_at_or_below(h);
+        let (full, rest) = (e / self.chunk_entries, e % self.chunk_entries);
+        let mut n = self.shadow_prefix[full];
+        if rest > 0 {
+            n += self.chunks[full].shadows_below(rest);
+        }
+        usize::try_from(n).expect("entry counts fit in usize")
+    }
+
+    /// The next merge of the tiered policy, if any: the first `fan_in` adjacent runs of one
+    /// tier, merged (outside every lock, O(entries merged)).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `policy.fan_in < 2`.
+    pub fn merge_runs(&self, policy: RunMergePolicy) -> Option<MergedRun> {
+        next_merge(&self.runs, self.generation, policy)
+    }
+
+    /// Number of entries (= versions held).
+    pub fn version_count(&self) -> usize {
+        self.len
+    }
+
+    /// Tiers of the runs, in log order (statistics and tests).
+    pub fn run_tiers(&self) -> Vec<u32> {
+        self.runs.iter().map(|r| r.tier()).collect()
+    }
+
+    /// Entries not yet sealed into a run.
+    pub fn tail_len(&self) -> usize {
+        self.len - self.sealed
+    }
+}
+
+impl Stored for DeltaRoot {
+    /// An entry index.
+    type Slot = u32;
+
+    fn matches(&self, slot: u32, c: usize, range: &ValueRange) -> bool {
+        range.matches(&self.value(c, slot as usize))
+    }
+
+    fn push(&self, slot: u32, c: usize, out: &mut Column) {
+        let i = slot as usize;
+        let Some(raw) = self.raw(c, i) else {
+            out.push(&Value::Null);
+            return;
+        };
+        match &mut out.data {
+            #[allow(clippy::cast_possible_wrap)]
+            ColumnVec::Int64(v) => v.push(raw as i64),
+            ColumnVec::Float64(v) => v.push(float_of(raw)),
+            ColumnVec::Bool(v) => v.push(raw != 0),
+            // Segment codes stay; overflow strings get a code of the output column.
+            #[allow(clippy::cast_possible_truncation)]
+            ColumnVec::Dict(d) if raw < d.dict.len() as u64 => d.codes.push(raw as u32),
+            ColumnVec::Dict(d) => {
+                let code = d.code_of(&self.text(c, raw));
+                d.codes.push(code);
+            }
+            ColumnVec::Text(_) | ColumnVec::Json(_) => {
+                out.push(&self.value(c, i));
+                return;
+            }
+        }
+        out.validity.push(true);
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::collections::BTreeMap;
+    use std::ops::Bound;
+
+    use nexdb_core::{ColumnId, PartitionId};
+    use proptest::prelude::*;
+
+    use super::*;
+    use crate::log::DeltaWriter;
+    use crate::oracle::DeltaStore;
+
+    pub(crate) const TYPES: [DataType; 5] = [
+        DataType::Int64,
+        DataType::Text,
+        DataType::Float64,
+        DataType::Bool,
+        DataType::Json,
+    ];
+
+    pub(crate) fn id(n: u64) -> RowId {
+        RowId::new(PartitionId::ZERO, n)
+    }
+
+    pub(crate) fn ts(n: u64) -> Timestamp {
+        Timestamp::new(n)
+    }
+
+    /// Values of a column type; `text` is the alphabet of `Text` values (segment strings use
+    /// `a-d`, delta strings `a-f`, so some delta strings overflow the segment dictionary).
+    fn value_of(t: DataType, text: &'static str) -> BoxedStrategy<Value> {
+        let v = match t {
+            DataType::Int64 => prop_oneof![-4i64..4, Just(i64::MIN), Just(i64::MAX)]
+                .prop_map(Value::Int64)
+                .boxed(),
+            DataType::Text => text.prop_map(|s| Value::text(&s)).boxed(),
+            DataType::Float64 => prop_oneof![-2.0f64..2.0, Just(f64::NAN), Just(-0.0)]
+                .prop_map(Value::float)
+                .boxed(),
+            DataType::Bool => any::<bool>().prop_map(Value::Bool).boxed(),
+            DataType::Json => prop_oneof![Just("1"), Just("[true]"), Just("{\"a\":2}")]
+                .prop_map(|j| Value::Json(Json::parse(j).unwrap()))
+                .boxed(),
+        };
+        prop_oneof![1 => Just(Value::Null), 4 => v].boxed()
+    }
+
+    /// A row of the five types; `text` as in `value_of`.
+    pub(crate) fn row(text: &'static str) -> impl Strategy<Value = Vec<Value>> {
+        TYPES.iter().map(|t| value_of(*t, text)).collect::<Vec<_>>()
+    }
+
+    pub(crate) fn version() -> impl Strategy<Value = Option<Vec<Value>>> {
+        prop_oneof![1 => Just(None), 3 => row("[a-f]{0,2}").prop_map(Some)]
+    }
+
+    pub(crate) fn filter() -> impl Strategy<Value = Option<(usize, ValueRange)>> {
+        let bound = |v: BoxedStrategy<Value>| {
+            prop_oneof![
+                Just(Bound::Unbounded),
+                v.clone().prop_map(Bound::Included),
+                v.prop_map(Bound::Excluded),
+            ]
+        };
+        let non_null = |t: DataType| {
+            value_of(t, "[a-f]{0,2}")
+                .prop_filter("bound", |v| *v != Value::Null)
+                .boxed()
+        };
+        let on = |c: usize, t: DataType| {
+            (bound(non_null(t)), bound(non_null(t))).prop_map(move |(lower, upper)| {
+                Some((
+                    c,
+                    ValueRange {
+                        column: ColumnId::new(c as u16),
+                        lower,
+                        upper,
+                    },
+                ))
+            })
+        };
+        prop_oneof![
+            Just(None),
+            on(0, DataType::Int64),
+            on(1, DataType::Text),
+            on(2, DataType::Float64),
+            on(3, DataType::Bool),
+        ]
+    }
+
+    /// A segment at `t0` over rows with even sequence numbers.
+    pub(crate) fn segment_at(t0: u64, base: Vec<Vec<Value>>, block: usize) -> Arc<Segment> {
+        Arc::new(Segment::build(
+            ts(t0),
+            &TYPES,
+            block,
+            base.into_iter()
+                .enumerate()
+                .map(|(i, v)| (id(2 * i as u64), v))
+                .collect(),
+        ))
+    }
+
+    fn segment(base: Vec<Vec<Value>>, block: usize) -> Arc<Segment> {
+        segment_at(5, base, block)
+    }
+
+    /// One commit per element, at ts 6, 7, ...: distinct rows, each a version.
+    pub(crate) fn commits() -> impl Strategy<Value = Vec<BTreeMap<u64, Option<Vec<Value>>>>> {
+        prop::collection::vec(
+            prop::collection::btree_map(0u64..40, version(), 0..5),
+            0..30,
+        )
+    }
+
+    /// Checks `root` against the oracle `d` (over `seg`, which may differ from the root's
+    /// segment after a compaction) at every `T` from `from` to `last + 1`: merge scans with
+    /// `columns`, `filter` and `overlay` (rows, and statistics if `stats`), fetches of the
+    /// visible rows and a refused fetch.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn check_reads(
+        root: &DeltaRoot,
+        d: &DeltaStore,
+        seg: &Segment,
+        (from, last): (u64, u64),
+        columns: &[usize],
+        filter: Option<(usize, &ValueRange)>,
+        overlay: &Overlay,
+        stats: bool,
+    ) -> Result<(), TestCaseError> {
+        for t in from..=last + 1 {
+            let (expected, expected_stats) = d.merge_scan(seg, ts(t), columns, filter, overlay);
+            let (batch, got_stats) = root.merge_scan(ts(t), columns, filter, overlay);
+            prop_assert_eq!(batch.rows(), expected.rows(), "scan at {}", t);
+            if stats {
+                prop_assert_eq!(got_stats, expected_stats);
+            }
+            let all: Vec<usize> = (0..TYPES.len()).collect();
+            let (visible, _) = d.merge_scan(seg, ts(t), &all, None, &Overlay::new());
+            let fetched = root.fetch(ts(t), &visible.row_ids, columns);
+            prop_assert_eq!(
+                fetched.map(|b| b.rows()),
+                d.fetch(seg, ts(t), &visible.row_ids, columns)
+                    .map(|b| b.rows())
+            );
+            if let Some(gone) = (0..42)
+                .map(id)
+                .find(|r| visible.row_ids.binary_search(r).is_err())
+            {
+                prop_assert!(root.fetch(ts(t), &[gone], columns).is_none());
+            }
+        }
+        Ok(())
+    }
+
+    /// [`check_reads`] from `T0` with statistics, plus the counts: `version_count`,
+    /// `entries_at_or_below` and `reclaimable_at` (the entries the oracle's prune drops).
+    fn check(
+        root: &DeltaRoot,
+        d: &DeltaStore,
+        last: u64,
+        columns: &[usize],
+        filter: Option<(usize, &ValueRange)>,
+        overlay: &Overlay,
+    ) -> Result<(), TestCaseError> {
+        prop_assert_eq!(root.version_count(), d.version_count());
+        check_reads(
+            root,
+            d,
+            &root.segment,
+            (5, last),
+            columns,
+            filter,
+            overlay,
+            true,
+        )?;
+        for t in 0..=last + 1 {
+            let at_or_below = d
+                .versions()
+                .flat_map(|(_, chain)| chain)
+                .filter(|(vts, _)| vts.get() <= t)
+                .count();
+            prop_assert_eq!(root.entries_at_or_below(ts(t)), at_or_below);
+            let mut pruned = d.clone();
+            pruned.prune(ts(t));
+            prop_assert_eq!(
+                root.reclaimable_at(ts(t)),
+                d.version_count() - pruned.version_count(),
+                "reclaimable at {}",
+                t
+            );
+        }
+        Ok(())
+    }
+
+    /// Applies every merge the policy offers; checks the tiered bound: at most `F − 1` runs
+    /// per tier, tiers non-increasing in log order.
+    pub(crate) fn drain_merges(
+        w: &mut DeltaWriter,
+        policy: RunMergePolicy,
+    ) -> Result<(), TestCaseError> {
+        while let Some(m) = w.root().merge_runs(policy) {
+            prop_assert!(w.install_merged_run(m));
+        }
+        let tiers = w.root().run_tiers();
+        prop_assert!(tiers.windows(2).all(|t| t[0] >= t[1]), "{:?}", tiers);
+        for t in &tiers {
+            let n = tiers.iter().filter(|x| *x == t).count();
+            prop_assert!(n < policy.fan_in, "tier {} has {} runs: {:?}", t, n, tiers);
+        }
+        let levels = tiers.first().map_or(1, |t| *t as usize + 1);
+        prop_assert!(tiers.len() <= (policy.fan_in - 1) * levels);
+        Ok(())
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 64, ..nexdb_model::seed::proptest_config() })]
+
+        /// Phase 11 exit criterion 3 (without swaps): the delta log answers every scan and
+        /// fetch like the oracle on random histories with seals and tiered run merges at
+        /// random points (installed at once, later, or never), for every snapshot, from the
+        /// final root and from roots loaded earlier.
+        #[test]
+        fn delta_log_equals_the_oracle(
+            base in prop::collection::vec(row("[a-d]{0,2}"), 0..60),
+            block in prop_oneof![Just(1usize), Just(4), Just(1024)],
+            chunk_entries in 1usize..=8,
+            tail_bound in 1usize..=8,
+            fan_in in 2usize..=4,
+            commits in commits(),
+            steps in prop::collection::vec(0u8..6, 30),
+            columns in prop::collection::vec(0usize..5, 0..6),
+            filter in filter(),
+            own in prop::collection::btree_map(0u64..42, version(), 0..6),
+        ) {
+            let seg = segment(base, block);
+            let mut w = DeltaWriter::new(seg.clone(), 0, chunk_entries, tail_bound);
+            let mut d = DeltaStore::for_segment(&seg);
+            let policy = RunMergePolicy { fan_in };
+            let mut saved: Vec<(DeltaRoot, DeltaStore, u64)> = Vec::new();
+            let mut pending: Vec<MergedRun> = Vec::new();
+            let mut last = 5;
+            for (k, commit) in commits.iter().enumerate() {
+                last = 6 + k as u64;
+                for (r, v) in commit {
+                    w.append(id(*r), ts(last), v.as_deref());
+                    d.apply(id(*r), ts(last), v.as_deref());
+                }
+                match steps[k] {
+                    // Merge now.
+                    0 | 1 => {
+                        if let Some(m) = w.root().merge_runs(policy) {
+                            prop_assert!(w.install_merged_run(m));
+                        }
+                    }
+                    // Merge from this root, install after later commits (or never).
+                    2 => pending.extend(w.root().merge_runs(policy)),
+                    3 => {
+                        for m in pending.drain(..) {
+                            w.install_merged_run(m);
+                        }
+                    }
+                    4 => saved.push((w.root(), d.clone(), last)),
+                    _ => {}
+                }
+            }
+            let overlay: Overlay = own.into_iter().map(|(r, v)| (id(r), v)).collect();
+            let f = filter.as_ref().map(|(c, r)| (*c, r));
+            check(&w.root(), &d, last, &columns, f, &overlay)?;
+            for (root, d, last) in &saved {
+                check(root, d, *last, &columns, f, &overlay)?;
+            }
+            drain_merges(&mut w, policy)?;
+            check(&w.root(), &d, last, &columns, f, &Overlay::new())?;
+            prop_assert!(w.seal_stats().max_sorted <= tail_bound);
+            prop_assert!(w.root().tail_len() < tail_bound);
+        }
+    }
+
+    pub(crate) fn image(n: u64) -> Vec<Value> {
+        vec![
+            Value::Int64(n as i64),
+            Value::text(&format!("s{}", n % 5)),
+            Value::float(0.5),
+            Value::Bool(n.is_multiple_of(2)),
+            Value::Json(Json::parse("[1]").unwrap()),
+        ]
+    }
+
+    /// A root loaded before 100 appends, seals and run merges still answers as before.
+    #[test]
+    fn a_root_does_not_change_when_the_writer_moves_on() {
+        let seg = segment(
+            (0..10)
+                .map(|n| {
+                    let mut r = vec![Value::Null; 5];
+                    r[0] = Value::Int64(n);
+                    r
+                })
+                .collect(),
+            4,
+        );
+        let mut w = DeltaWriter::new(seg.clone(), 7, 4, 3);
+        let mut d = DeltaStore::for_segment(&seg);
+        for t in 6..20u64 {
+            let values = (t % 3 != 0).then(|| image(t));
+            w.append(id(t % 7), ts(t), values.as_deref());
+            d.apply(id(t % 7), ts(t), values.as_deref());
+        }
+        let root = w.root();
+        let all = [0, 1, 2, 3, 4];
+        let before: Vec<_> = (5..21)
+            .map(|t| root.merge_scan(ts(t), &all, None, &Overlay::new()).0)
+            .collect();
+        for t in 20..120u64 {
+            w.append(id(t % 13), ts(t), Some(&image(t * 3)));
+            if let Some(m) = w.root().merge_runs(RunMergePolicy { fan_in: 2 }) {
+                assert!(w.install_merged_run(m));
+            }
+        }
+        assert!(w.seal_stats().seals > 30);
+        assert!(w.root().run_tiers().iter().any(|t| *t > 1), "merged");
+        for (t, expected) in (5..21).zip(&before) {
+            let (now, _) = root.merge_scan(ts(t), &all, None, &Overlay::new());
+            assert_eq!(&now, expected, "at {t}");
+            let (oracle, _) = d.merge_scan(&seg, ts(t), &all, None, &Overlay::new());
+            assert_eq!(now.rows(), oracle.rows());
+        }
+        assert_eq!(root.version_count(), 14);
+        assert_eq!(root.generation, 7);
+    }
+
+    /// A merge installs only if its inputs are still present and the generation matches.
+    #[test]
+    fn stale_merges_are_refused() {
+        let seg = segment(Vec::new(), 4);
+        let mut w = DeltaWriter::new(seg.clone(), 1, 2, 1);
+        for t in 6..10 {
+            w.append(id(t), ts(t), None);
+        }
+        let policy = RunMergePolicy { fan_in: 2 };
+        let first = w.root().merge_runs(policy).unwrap();
+        let again = w.root().merge_runs(policy).unwrap();
+        assert_eq!((first.inputs(), first.len(), first.tier()), (2, 2, 1));
+        assert!(w.install_merged_run(first));
+        assert!(!w.install_merged_run(again), "inputs replaced already");
+        assert_eq!(w.root().run_tiers(), vec![1, 0, 0]);
+        let mut other = DeltaWriter::new(seg, 2, 2, 1);
+        for t in 6..8 {
+            other.append(id(t), ts(t), None);
+        }
+        let foreign = other.root().merge_runs(policy).unwrap();
+        assert!(!w.install_merged_run(foreign), "another generation");
+        assert_eq!(w.root().run_tiers(), vec![1, 0, 0]);
+    }
+
+    /// `reclaimable_at` counts exactly the entries a prune at the horizon drops, across chunk
+    /// boundaries, and `entries_at_or_below` follows the timestamps.
+    #[test]
+    fn reclaimable_entries_follow_the_horizon() {
+        let seg = segment(Vec::new(), 4);
+        let mut w = DeltaWriter::new(seg, 0, 3, 8);
+        // Row 1 at 6, 7, 9; row 2 at 7, 8; row 3 at 9.
+        for (r, t) in [(1, 6), (1, 7), (2, 7), (2, 8), (1, 9), (3, 9)] {
+            w.append(id(r), ts(t), None);
+        }
+        let root = w.root();
+        let at = |t| (root.entries_at_or_below(ts(t)), root.reclaimable_at(ts(t)));
+        assert_eq!(at(5), (0, 0));
+        assert_eq!(at(6), (1, 0));
+        assert_eq!(at(7), (3, 1));
+        assert_eq!(at(8), (4, 2));
+        assert_eq!(at(9), (6, 3));
+        assert_eq!(at(100), (6, 3));
+    }
+
+    /// Rows outside partition `ZERO` are never in the log; text overflow strings are stored
+    /// once per generation.
+    #[test]
+    fn overflow_strings_are_interned() {
+        let seg = segment(
+            vec![vec![
+                Value::Null,
+                Value::text("a"),
+                Value::Null,
+                Value::Null,
+                Value::Null,
+            ]],
+            4,
+        );
+        let mut w = DeltaWriter::new(seg, 0, 2, 4);
+        let text = |s: &str| {
+            vec![
+                Value::Null,
+                Value::text(s),
+                Value::Null,
+                Value::Null,
+                Value::Null,
+            ]
+        };
+        for (t, s) in [(6, "a"), (7, "zz"), (8, "zz"), (9, "y")] {
+            w.append(id(t), ts(t), Some(&text(s)));
+        }
+        let root = w.root();
+        assert_eq!(root.text_len, 2, "zz and y");
+        let (batch, _) = root.merge_scan(ts(9), &[1], None, &Overlay::new());
+        assert_eq!(
+            batch
+                .rows()
+                .into_iter()
+                .map(|(_, v)| v[0].clone())
+                .collect::<Vec<_>>(),
+            ["a", "a", "zz", "zz", "y"].map(Value::text)
+        );
+        let other = RowId::new(PartitionId::new(1), 6);
+        assert!(root.fetch(ts(9), &[other], &[1]).is_none());
+    }
+}
+
+/// Loom smoke model of the `crate::sync` shim (the publication models drive these types from
+/// `nexdb-txn`, Phase 11 items 6 and 7).
+#[cfg(all(test, loom))]
+mod loom_tests {
+    use std::sync::Arc;
+
+    use loom::sync::Mutex;
+    use nexdb_core::{DataType, PartitionId, RowId, Timestamp, Value};
+
+    use crate::{DeltaWriter, Overlay, Segment};
+
+    /// A two-entry commit (crossing a chunk boundary, sealed, with two overflow strings)
+    /// published through a mutex is seen whole or not at all, and never as an unset slot.
+    #[test]
+    fn loom_root_publishes_whole_commits() {
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = Some(3);
+        builder.check(|| {
+            let types = [DataType::Int64, DataType::Text];
+            let segment = Arc::new(Segment::build(Timestamp::new(1), &types, 4, Vec::new()));
+            let mut writer = DeltaWriter::new(segment, 0, 1, 2);
+            let cell = Arc::new(Mutex::new(writer.root()));
+            let published = cell.clone();
+            let thread = loom::thread::spawn(move || {
+                for (row, text) in [(1, "x"), (2, "y")] {
+                    let values = [Value::Int64(row as i64), Value::text(text)];
+                    writer.append(
+                        RowId::new(PartitionId::ZERO, row),
+                        Timestamp::new(2),
+                        Some(&values),
+                    );
+                }
+                *published.lock().unwrap() = writer.root();
+            });
+            let root = cell.lock().unwrap().clone();
+            let (batch, _) = root.merge_scan(Timestamp::new(2), &[0, 1], None, &Overlay::new());
+            let rows = batch.rows();
+            assert!(rows.is_empty() || rows.len() == 2, "{rows:?}");
+            for (id, values) in rows {
+                let text = if id.sequence == 1 { "x" } else { "y" };
+                assert_eq!(
+                    values,
+                    [Value::Int64(id.sequence as i64), Value::text(text)]
+                );
+            }
+            thread.join().unwrap();
+        });
+    }
+}

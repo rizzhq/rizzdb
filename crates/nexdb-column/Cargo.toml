@@ -9,6 +9,11 @@ publish.workspace = true
 [dependencies]
 nexdb-core.workspace = true
 
+# Phase 11: the delta log's atomics and set-once slots go through `crate::sync`, so the loom
+# models in `nexdb-txn` drive the real log types.
+[target.'cfg(loom)'.dependencies]
+loom.workspace = true
+
 [dev-dependencies]
 nexdb-model.workspace = true
 proptest.workspace = true
