@@ -1,6 +1,6 @@
 # 0021. Columnar query results
 
-- **Status:** Proposed
+- **Status:** Accepted (2026-11-03, with the [Phase 12 spec](../specs/phase-12-columnar-results.md); agent judgment, P1 delegated by the user 2026-11-02)
 - **Date:** 2026-11-02
 - **Phase / spec:** P1 (RFC 0001 section 8.7; P0 review decision 1)
 - **Related:** amends ADR 0009
@@ -17,8 +17,10 @@
   no row identity. This amends ADR 0009's "every batch carries `row_ids`" for results only;
   scan batches keep them. A stream instead of a `Vec` comes with the wire protocol.
 - Rows are assembled only at an API boundary that needs them (a row iterator on the result).
-- The reference evaluator produces the same batches. Result equality is logical: same rows in
-  the same order, regardless of batch boundaries (ADR 0009 `Column` equality).
+- The reference evaluator produces results of the same type (batches of `Column`s), with its
+  own batch boundaries and plain `Text` columns (Phase 12: chunks of at most 3 rows). Result
+  equality is logical: same rows in the same order, regardless of batch boundaries and of
+  text's physical form (ADR 0009 `Column` equality).
 - V3 is re-run with the Phase 7 method and threshold after the change.
 
 ## Alternatives considered
