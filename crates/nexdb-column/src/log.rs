@@ -6,9 +6,11 @@
 //! covers it; readers read only the entries below the root's length, so the release of the
 //! root cell that publishes the root orders every slot a reader reads. Overflow strings and
 //! JSON values live in append-only set-once [`Arena`]s. The tail of unsorted entries is sealed
-//! into a [`SortedRun`] whenever it reaches `tail_bound` entries.
+//! into a [`SortedRun`] whenever it reaches `tail_bound` entries. A [`RowSet`] (a bit per row
+//! with an entry in the generation, set before the root covering the entry is published) lets
+//! a fetch skip the runs for rows the log does not hold.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use nexdb_core::{DataType, F64, Json, PartitionId, RowId, Timestamp, Value};
@@ -48,6 +50,103 @@ fn count_bits(words: &[AtomicU64], n: usize) -> u64 {
         count += u64::from((words[full].load(Ordering::Relaxed) & mask).count_ones());
     }
     count
+}
+
+/// Words per [`RowSet`] page (64 rows each): 1 024 rows in production, 64 in this crate's
+/// tests and loom models, so test histories span several pages.
+const ROW_PAGE_WORDS: usize = if cfg!(any(test, loom)) { 1 } else { 16 };
+const ROW_PAGE_ROWS: u64 = ROW_PAGE_WORDS as u64 * 64;
+
+/// One page of a [`RowSet`]: its number (`row / ROW_PAGE_ROWS`) and its bits.
+type RowPage = (u64, Arc<[AtomicU64]>);
+
+/// The rows with an entry in one generation: a bit per row sequence, in pages of atomic words
+/// that are never reallocated, under a sorted page directory that the writer replaces (a new
+/// `Arc<[..]>`, O(pages)) when it adds a page, as it does for chunks. Added after the bisect of
+/// 2026-11-03: without it a fetch searched every run for every id.
+///
+/// Publication (as for chunk slots): the single writer adds a row's page and sets its bit
+/// (Relaxed) before it publishes a root covering the row's first entry, so the bit of every
+/// row with an entry below a root's `len` is visible to a reader of that root. A reader may
+/// also see bits set after its root (a set bit is never cleared), so a set bit means "may have
+/// an entry" and the reader then searches its own root's tail and runs, which are exact. A
+/// clear bit, or a page missing from the root's directory, means no entry below `len`.
+#[derive(Clone, Default)]
+pub(crate) struct RowSet {
+    /// Ascending page numbers.
+    pages: Arc<[RowPage]>,
+}
+
+impl RowSet {
+    /// Adds `row`; returns whether it was absent (writer only: exact for the writer).
+    fn insert(&mut self, row: u64) -> bool {
+        let n = row / ROW_PAGE_ROWS;
+        let i = self
+            .pages
+            .binary_search_by_key(&n, |p| p.0)
+            .unwrap_or_else(|i| {
+                let page: Arc<[AtomicU64]> = atomics(ROW_PAGE_WORDS).into();
+                self.pages = self.pages[..i]
+                    .iter()
+                    .cloned()
+                    .chain([(n, page)])
+                    .chain(self.pages[i..].iter().cloned())
+                    .collect();
+                i
+            });
+        // Below ROW_PAGE_ROWS.
+        #[allow(clippy::cast_possible_truncation)]
+        let b = (row % ROW_PAGE_ROWS) as usize;
+        let words = &self.pages[i].1;
+        let absent = !bit(words, b);
+        if absent {
+            set_bit(words, b);
+        }
+        absent
+    }
+
+    /// A cursor for lookups in ascending row order.
+    pub(crate) fn cursor(&self) -> RowCursor<'_> {
+        RowCursor {
+            set: self,
+            at: 0,
+            last: 0,
+        }
+    }
+
+    /// Number of pages (tests).
+    #[cfg(test)]
+    pub(crate) fn pages(&self) -> usize {
+        self.pages.len()
+    }
+}
+
+/// Lookups in a [`RowSet`] in ascending row order: each searches only the pages from the
+/// previous lookup's page on.
+pub(crate) struct RowCursor<'a> {
+    set: &'a RowSet,
+    /// Page index of the previous lookup (or where its page would go).
+    at: usize,
+    /// The previous lookup's row (checks the order).
+    last: u64,
+}
+
+impl RowCursor<'_> {
+    /// Whether `row` may have an entry (see the [`RowSet`] publication rule); `row` must not
+    /// be below the previous lookup's row. O(log pages).
+    pub(crate) fn contains(&mut self, row: u64) -> bool {
+        let n = row / ROW_PAGE_ROWS;
+        let pages = &self.set.pages;
+        debug_assert!(row >= self.last, "ascending lookups");
+        self.last = row;
+        self.at += pages[self.at..].partition_point(|p| p.0 < n);
+        // Below ROW_PAGE_ROWS.
+        #[allow(clippy::cast_possible_truncation)]
+        let b = (row % ROW_PAGE_ROWS) as usize;
+        pages
+            .get(self.at)
+            .is_some_and(|(page, words)| *page == n && bit(words, b))
+    }
 }
 
 /// One projected column of a chunk: typed values as `u64` (Int64 `as u64`, Float64
@@ -204,8 +303,8 @@ pub struct DeltaWriter {
     /// Overflow strings interned: arena index.
     text_codes: HashMap<Arc<str>, u64>,
     json: ArenaWriter<Json>,
-    /// Rows with an entry in this generation.
-    rows: HashSet<u64>,
+    /// Rows with an entry in this generation (published with the root).
+    rows: RowSet,
     /// Per full chunk, the cumulative number of shadowing entries (leading 0).
     shadow_prefix: Arc<[u64]>,
     /// Shadowing entries in the chunk being filled.
@@ -248,7 +347,7 @@ impl DeltaWriter {
             text: ArenaWriter::new(chunk_entries),
             text_codes: HashMap::new(),
             json: ArenaWriter::new(chunk_entries),
-            rows: HashSet::new(),
+            rows: RowSet::default(),
             shadow_prefix: Arc::new([0]),
             shadows_open: 0,
             last_ts: Timestamp::ZERO,
@@ -367,6 +466,7 @@ impl DeltaWriter {
                 }
             }
         }
+        // Before the root covering this entry is published (`RowSet` publication rule).
         if !self.rows.insert(row) {
             set_bit(&chunk.shadows, i);
             self.shadows_open += 1;
@@ -408,6 +508,7 @@ impl DeltaWriter {
             json: self.json.arena.clone(),
             json_len: self.json.len,
             shadow_prefix: self.shadow_prefix.clone(),
+            rows: self.rows.clone(),
         }
     }
 

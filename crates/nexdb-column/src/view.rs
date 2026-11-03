@@ -7,7 +7,7 @@ use nexdb_core::{
     Batch, Column, ColumnVec, DataType, Json, PartitionId, RowId, Timestamp, Value, ValueRange,
 };
 
-use crate::log::{Arena, Chunk, float_of};
+use crate::log::{Arena, Chunk, RowSet, float_of};
 use crate::merge::{Overlay, ScanStats, Stored, merge_segment};
 use crate::runs::{MergedRun, RunEntry, RunMergePolicy, SortedRun, merge_sorted, next_merge};
 use crate::segment::Segment;
@@ -36,6 +36,9 @@ pub struct DeltaRoot {
     /// Per full chunk, the cumulative number of entries that shadow an older entry of their
     /// row (bit `shadows` in `Chunk`); see [`DeltaRoot::reclaimable_at`].
     pub(crate) shadow_prefix: Arc<[u64]>,
+    /// Rows that may have an entry below `len` (a superset; exact for absent rows): the
+    /// writer's [`RowSet`] shared, see its publication rule.
+    pub(crate) rows: RowSet,
 }
 
 impl std::fmt::Debug for DeltaRoot {
@@ -166,11 +169,13 @@ impl DeltaRoot {
 
     /// Values of `ids` (ascending, each visible at `ts`) at `ts`, from the delta or the
     /// segment; `None` if one is in neither (as the oracle; the caller then reads the row
-    /// store). One binary search per run plus one pass over the tail.
+    /// store). An id without an entry in the generation costs one row-set test (O(log
+    /// pages)), whatever the number of runs; an id with one, one binary search per run plus,
+    /// on the first such id, one pass over the tail.
     pub fn fetch(&self, ts: Timestamp, ids: &[RowId], columns: &[usize]) -> Option<Batch> {
         let (t0, at) = (self.segment.t0().get(), ts.get());
-        let tail = self.sorted_tail(|e| e.1 <= at);
-        let tail = SortedRun::new(tail.into(), 0);
+        let mut tail: Option<SortedRun> = None;
+        let mut rows = self.rows.cursor();
         let segment = &self.segment;
         let mut out: Vec<Column> = columns
             .iter()
@@ -178,10 +183,14 @@ impl DeltaRoot {
             .collect();
         let mut from = 0;
         for id in ids {
-            // The newest source holding the row decides (log order = ts order).
-            let newest = (id.partition_id == PartitionId::ZERO)
+            // The newest source holding the row decides (log order = ts order). `ids` ascend,
+            // so the cursor sees the sequences of partition `ZERO` in ascending order.
+            let newest = (id.partition_id == PartitionId::ZERO && rows.contains(id.sequence))
                 .then(|| {
-                    std::iter::once(&tail)
+                    let tail = tail.get_or_insert_with(|| {
+                        SortedRun::new(self.sorted_tail(|e| e.1 <= at).into(), 0)
+                    });
+                    std::iter::once(&*tail)
                         .chain(self.runs.iter().rev().map(|r| &**r))
                         .find_map(|r| r.newest(id.sequence, at))
                 })
@@ -578,6 +587,67 @@ pub(crate) mod tests {
         }
     }
 
+    /// Row `r` spread over many `RowSet` pages (64 rows each in tests); ascending in `r`.
+    fn spread(r: u64) -> u64 {
+        r * r * 13 + r
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 64, ..nexdb_model::seed::proptest_config() })]
+
+        /// Bisect fix (2026-11-03): with rows spread over many row-set pages (added out of
+        /// order), scans and fetches equal the oracle at every snapshot, from the final root
+        /// (after run merges) and from a root loaded halfway, and the row set holds exactly
+        /// the rows with an entry.
+        #[test]
+        fn sparse_rows_equal_the_oracle(
+            base in prop::collection::vec(row("[a-d]{0,2}"), 0..30),
+            chunk_entries in 1usize..=4,
+            tail_bound in 1usize..=4,
+            commits in commits(),
+            columns in prop::collection::vec(0usize..5, 0..6),
+        ) {
+            let seg = Arc::new(Segment::build(
+                ts(5),
+                &TYPES,
+                4,
+                base.into_iter()
+                    .enumerate()
+                    .map(|(i, v)| (id(spread(2 * i as u64)), v))
+                    .collect(),
+            ));
+            let mut w = DeltaWriter::new(seg.clone(), 0, chunk_entries, tail_bound);
+            let mut d = DeltaStore::for_segment(&seg);
+            let mut saved = None;
+            let mut last = 5;
+            for (k, commit) in commits.iter().enumerate() {
+                last = 6 + k as u64;
+                for (r, v) in commit {
+                    w.append(id(spread(*r)), ts(last), v.as_deref());
+                    d.apply(id(spread(*r)), ts(last), v.as_deref());
+                }
+                if k == commits.len() / 2 {
+                    saved = Some((w.root(), d.clone(), last));
+                }
+            }
+            drain_merges(&mut w, RunMergePolicy { fan_in: 2 })?;
+            let root = w.root();
+            let held: std::collections::BTreeSet<u64> =
+                d.versions().map(|(r, _)| r.sequence).collect();
+            for r in 0..42 {
+                prop_assert_eq!(
+                    root.rows.cursor().contains(spread(r)),
+                    held.contains(&spread(r))
+                );
+            }
+            prop_assert!(root.rows.pages() <= held.len());
+            check_reads(&root, &d, &seg, (5, last), &columns, None, &Overlay::new(), true)?;
+            if let Some((root, d, last)) = saved {
+                check_reads(&root, &d, &seg, (5, last), &columns, None, &Overlay::new(), true)?;
+            }
+        }
+    }
+
     pub(crate) fn image(n: u64) -> Vec<Value> {
         vec![
             Value::Int64(n as i64),
@@ -763,6 +833,58 @@ mod loom_tests {
                     [Value::Int64(id.sequence as i64), Value::text(text)]
                 );
             }
+            thread.join().unwrap();
+        });
+    }
+
+    /// `RowSet` publication (bisect fix, 2026-11-03): writer ∥ reader fetching rows 1 and 70
+    /// (two row-set pages under loom, so the second append replaces the page directory) from
+    /// a root taken from the mutex while the writer may still be appending. The empty root
+    /// answers both segment values even when it sees the bits the writer set after it; the
+    /// root of the two entries answers both new values, not the third append's, which comes
+    /// after it. Checked by hand: fails when `RowSet::insert` does not set the bit.
+    #[test]
+    fn loom_fetch_sees_the_row_set_of_its_root() {
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = Some(3);
+        builder.check(|| {
+            let types = [DataType::Int64];
+            let id = |n| RowId::new(PartitionId::ZERO, n);
+            let base = vec![
+                (id(1), vec![Value::Int64(-1)]),
+                (id(70), vec![Value::Int64(-70)]),
+            ];
+            let segment = Arc::new(Segment::build(Timestamp::new(1), &types, 4, base));
+            let mut writer = DeltaWriter::new(segment, 0, 1, 1);
+            let cell = Arc::new(Mutex::new(writer.root()));
+            let published = cell.clone();
+            let thread = loom::thread::spawn(move || {
+                for row in [1u64, 70] {
+                    writer.append(
+                        id(row),
+                        Timestamp::new(2),
+                        Some(&[Value::Int64(row as i64)]),
+                    );
+                }
+                *published.lock().unwrap() = writer.root();
+                // An append after the publication, which no published root covers.
+                writer.append(id(1), Timestamp::new(3), Some(&[Value::Int64(100)]));
+            });
+            let root = cell.lock().unwrap().clone();
+            let batch = root
+                .fetch(Timestamp::new(3), &[id(1), id(70)], &[0])
+                .expect("both rows visible");
+            let values: Vec<Value> = batch
+                .rows()
+                .into_iter()
+                .map(|(_, v)| v[0].clone())
+                .collect();
+            let expected = if root.version_count() == 0 {
+                [Value::Int64(-1), Value::Int64(-70)]
+            } else {
+                [Value::Int64(1), Value::Int64(70)]
+            };
+            assert_eq!(values, expected, "root of {} entries", root.version_count());
             thread.join().unwrap();
         });
     }

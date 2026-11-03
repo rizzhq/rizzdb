@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc c61664741a84d147b4925d86f7414575da1d41327eabca9d7be17f55b0587bc5 # shrinks to base = [], chunk_entries = 1, tail_bound = 1, commits = [{0: None}], columns = []
+cc 0bbff21ce9fd85803a7ead129453c283acdbaa5ab06f4d1c0555e399d7ad7b54 # shrinks to base = [], block = 1, chunk_entries = 1, tail_bound = 1, fan_in = 2, commits = [{0: Some([Null, Null, Null, Null, Null])}], steps = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], columns = [], filter = None, own = {}
