@@ -16,9 +16,47 @@ pub(crate) type Tri = Option<bool>;
 pub(crate) struct Layout<'a>(pub &'a [ColumnId]);
 
 impl Layout<'_> {
+    /// The batch position of a needed column.
+    pub fn position(&self, c: ColumnId) -> usize {
+        self.0.iter().position(|x| *x == c).expect("needed column")
+    }
+
     pub fn column<'b>(&self, batch: &'b Batch, c: ColumnId) -> &'b Column {
-        let i = self.0.iter().position(|x| *x == c).expect("needed column");
-        &batch.columns[i]
+        &batch.columns[self.position(c)]
+    }
+}
+
+/// Compares slot `i` with slot `j` of one column in the total value order (NULL first), equal
+/// to `col.get(i).cmp(&col.get(j))` without building values (Phase 12 spec, "Typed
+/// comparator").
+///
+/// Validity first: no code or value of a NULL slot is read (a NULL slot's `Dict` code is
+/// unspecified). `Dict` codes below `dict.len()` compare as codes, which relies on the `Dict`
+/// invariant that `dict` is sorted and distinct (`Dict::new` debug-asserts it); extras compare
+/// by string.
+pub(crate) fn cmp_slots(col: &Column, i: usize, j: usize) -> Ordering {
+    match (col.validity[i], col.validity[j]) {
+        (false, false) => return Ordering::Equal,
+        (false, true) => return Ordering::Less,
+        (true, false) => return Ordering::Greater,
+        (true, true) => {}
+    }
+    match &col.data {
+        ColumnVec::Int64(v) => v[i].cmp(&v[j]),
+        ColumnVec::Float64(v) => v[i].cmp(&v[j]),
+        ColumnVec::Bool(v) => v[i].cmp(&v[j]),
+        ColumnVec::Text(v) => v[i].as_ref().cmp(v[j].as_ref()),
+        // `bind` rejects ORDER BY on JSON; compared like `Value` for totality.
+        ColumnVec::Json(v) => v[i].cmp(&v[j]),
+        ColumnVec::Dict(d) => {
+            let (a, b) = (d.codes[i], d.codes[j]);
+            let n = d.dict.len();
+            if (a as usize) < n && (b as usize) < n {
+                a.cmp(&b)
+            } else {
+                d.string(a).as_ref().cmp(d.string(b).as_ref())
+            }
+        }
     }
 }
 
@@ -468,5 +506,89 @@ mod tests {
             cmp_typed(&empty, CmpOp::Eq, &Value::text("x")),
             Some(vec![None, None])
         );
+    }
+
+    /// A random orderable column (Phase 12 test U6): kind 0 `Int64`, 1 `Float64` (NaN, ±0.0,
+    /// ±inf), 2 `Bool`, 3 `Text`, 4 `Dict` over `b, d, f` (other strings are extras), 5 `Dict`
+    /// over an empty dictionary (extras only). NULL slots get garbage payloads, `u32::MAX` codes
+    /// for `Dict`.
+    fn orderable_column(kind: usize, seeds: &[Option<u8>]) -> Column {
+        let mut col = match kind {
+            4 => Column {
+                data: ColumnVec::Dict(Dict::new(
+                    ["b", "d", "f"].into_iter().map(Arc::from).collect(),
+                )),
+                validity: Vec::new(),
+            },
+            5 => Column {
+                data: ColumnVec::Dict(Dict::new(Vec::new().into())),
+                validity: Vec::new(),
+            },
+            _ => Column::empty(
+                [
+                    DataType::Int64,
+                    DataType::Float64,
+                    DataType::Bool,
+                    DataType::Text,
+                ][kind],
+            ),
+        };
+        for s in seeds {
+            let v = s.map_or(Value::Null, |k| match kind {
+                0 => Value::Int64([i64::MIN, -1, 0, 1, i64::MAX][usize::from(k % 5)]),
+                1 => Value::float(
+                    [
+                        f64::NAN,
+                        -0.0,
+                        0.0,
+                        f64::INFINITY,
+                        f64::NEG_INFINITY,
+                        -1.5,
+                        2.0,
+                    ][usize::from(k % 7)],
+                ),
+                2 => Value::Bool(k % 2 == 0),
+                _ => Value::text(["a", "b", "c", "d", "e", "f", "g", ""][usize::from(k % 8)]),
+            });
+            col.push(&v);
+        }
+        for (i, s) in seeds.iter().enumerate() {
+            if s.is_none() {
+                match &mut col.data {
+                    ColumnVec::Int64(v) => v[i] = 42,
+                    ColumnVec::Float64(v) => v[i] = nexdb_core::F64::new(f64::NAN),
+                    ColumnVec::Bool(v) => v[i] = true,
+                    ColumnVec::Text(v) => v[i] = Arc::from("junk"),
+                    ColumnVec::Dict(d) => d.codes[i] = u32::MAX,
+                    ColumnVec::Json(_) => unreachable!("not orderable"),
+                }
+            }
+        }
+        col
+    }
+
+    proptest::proptest! {
+        #![proptest_config(nexdb_model::seed::proptest_config())]
+
+        /// U6: the typed slot comparator equals `Value::cmp` on every pair of slots.
+        #[test]
+        fn cmp_slots_equals_value_order(
+            kind in 0..6usize,
+            seeds in proptest::collection::vec(
+                proptest::option::weighted(0.8, proptest::prelude::any::<u8>()),
+                0..16,
+            ),
+        ) {
+            let col = orderable_column(kind, &seeds);
+            for i in 0..col.len() {
+                for j in 0..col.len() {
+                    proptest::prop_assert_eq!(
+                        cmp_slots(&col, i, j),
+                        col.get(i).cmp(&col.get(j)),
+                        "slots {} and {}", i, j
+                    );
+                }
+            }
+        }
     }
 }
