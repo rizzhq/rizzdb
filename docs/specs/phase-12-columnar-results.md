@@ -544,6 +544,18 @@ this table or these notes; the review commit does (review log, finding 1).
 - `REFERENCE_BATCH_ROWS` is a public constant of `nexdb_model::query` so tests and docs can
   name it; the chunking helper stays private.
 
+**Item 4, harness** (decided by agent judgment (delegated 2026-11-02)):
+
+- "Categories at ≤ 1 %" are the categories chosen for the 1 %, 0.5 % and 0.1 % targets (at 1M
+  rows, seed 1, their measured shares are below 1 %; at 3 000 rows the 1 % one measures exactly
+  1.000 %), so the B1 test sees `to_rows` on the same three categories as the measurement.
+- A timed `to_rows()` call includes dropping the rows (as a timed `execute` includes dropping
+  its result), behind `std::hint::black_box`.
+- The traced lookups run after the timed pairs and before `to_rows`; their four index-path
+  calls add to the index counters line (the 7c line's 48 projection fetches become 52).
+- B1 also asserts the traces' `path` (forced, no fallback) and equal, non-empty result row
+  counts on both paths.
+
 ## Review log
 
 One row per finding from `/code-review` or human review. Every row needs a resolution before

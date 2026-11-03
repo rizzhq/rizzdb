@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use nexdb_bench::experiments;
+use nexdb_core::query::AccessPath;
 
 #[test]
 fn measurement_runs_complete_at_small_scale() {
@@ -12,7 +13,31 @@ fn measurement_runs_complete_at_small_scale() {
         points[2].delta_rows >= 140,
         "delta fraction is reached: {points:?}"
     );
-    assert_eq!(experiments::v3(3_000, 1).len(), 4);
+    let v3 = experiments::v3(3_000, 1);
+    assert_eq!(v3.len(), 4);
+    for p in &v3 {
+        // B1 (Phase 12): both forced lookups take the zero-copy path (pushdown exactness).
+        for (path, t) in [
+            (AccessPath::Index, p.index_trace),
+            (AccessPath::Column, p.column_trace),
+        ] {
+            assert_eq!(t.path, path, "{p:?}");
+            assert!(!t.fallback, "{p:?}");
+            assert_eq!(
+                (t.moved_columns, t.gathered_columns),
+                (3, 0),
+                "{} on {path:?}: {t:?}",
+                p.category
+            );
+        }
+        assert!(p.index_result_rows > 0, "{p:?}");
+        assert_eq!(p.index_result_rows, p.column_result_rows, "{p:?}");
+    }
+    assert!(v3[0].to_rows.is_none(), "5 % category: no to_rows");
+    assert!(
+        v3[1..].iter().all(|p| p.to_rows.is_some()),
+        "≤ 1 %: to_rows"
+    );
     let (engine, executor, _vfs) = experiments::background_engine(3_000, 1);
     let r = experiments::v2(&engine, 3_000, 2_000.0, Duration::from_secs(1), false, 1);
     assert!(r.achieved_rows_per_s > 0.0);
