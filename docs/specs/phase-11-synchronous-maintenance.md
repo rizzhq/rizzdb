@@ -1158,6 +1158,10 @@ Clarifications made during implementation (added by implementation commits).
   until item 8. `SyncStats` gains `prune_installs`, `prune_codes`, `max_prune_install`,
   `prune_containers`, `max_prune_containers`, `prune_nodes`; bytes (at most 8 KiB per
   container) and the histogram are left to item 8's latency outputs.
+- Size-triggered prune: an index task step that finds the index attached and `|D| > max(4 096,
+  rows / 8)` runs one pass at `EngineInner::version_horizon` (loaded fresh per step) and
+  reports progress only if a bit was removed or a row left D, so a held horizon does not make
+  the task spin (`IndexStats::size_prunes` counts the passes).
 - A panic in a prune install (an engine bug; the install changes only the writer's private
   root before it publishes) disconnects the index like a failed apply instead of poisoning
   the commit mutex, as the attach does since the code review of items 1–5b (finding 4).

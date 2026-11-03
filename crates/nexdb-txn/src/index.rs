@@ -44,6 +44,9 @@ use crate::txn::{Txn, WriteOp, overlay};
 /// prune at `H`").
 pub(crate) const PRUNE_INSTALL_CONTAINERS: u64 = 64;
 
+/// The size trigger of the index task's prune: `|D|` above `max(this, rows / 8)`.
+pub(crate) const PRUNE_TRIGGER_MIN: u64 = 4_096;
+
 /// What readers load: one index state, published by one commit or prune install.
 #[derive(Clone, Default)]
 pub(crate) struct IndexRoot {
@@ -139,6 +142,8 @@ pub struct IndexStats {
     pub prune_rows_skipped: AtomicUsize,
     /// Prune passes GC skipped because the index's task held its maintenance mutex.
     pub prunes_busy: AtomicUsize,
+    /// Prune passes the index task ran because D was large (the size trigger).
+    pub size_prunes: AtomicUsize,
     /// Rows that left D in a prune install.
     pub rows_cleaned: AtomicUsize,
     /// Candidates in the dirty set, rechecked against the row store (Phase 7c).
@@ -412,6 +417,8 @@ pub(crate) struct Installed {
     pub nodes: u64,
     /// Whether anything changed (a new root must be published).
     pub changed: bool,
+    /// Whether a bit was removed or a row left D (the index task's progress).
+    pub pruned: bool,
 }
 
 impl IndexWriter {
@@ -574,6 +581,7 @@ impl IndexWriter {
                 }
                 bump(&stats.bits_pruned, 1);
                 done.changed = true;
+                done.pruned = true;
                 #[cfg(test)]
                 assert!(
                     !self.install_panic,
@@ -605,6 +613,7 @@ impl IndexWriter {
                 self.dirty_values.remove(&seq);
                 bump(&stats.rows_cleaned, 1);
                 done.changed = true;
+                done.pruned = true;
             }
             after = Some(key);
         }
@@ -725,14 +734,35 @@ pub(crate) type Indexes = RwLock<BTreeMap<IndexId, Arc<IndexShared>>>;
 
 impl EngineInner {
     /// One task step of an index (the caller holds its maintenance mutex): the handover while
-    /// not attached; returns whether it made progress.
+    /// not attached; once attached, a per-row prune pass when D is large (`|D| > max(4 096,
+    /// rows / 8)`) at the version horizon GC last pruned the authorities at, loaded fresh
+    /// (Phase 11 spec, "Per-row prune at `H`"). Returns whether it made progress (a prune
+    /// that removed nothing, e.g. while the horizon is held, is no progress).
     pub(crate) fn maintain_index(&self, shared: &Arc<IndexShared>) -> bool {
         let build = IndexBuild {
             shared: shared.clone(),
             stats: self.index_stats.clone(),
             limit: self.config.max_index_codes,
         };
-        self.handover_step(&build) == crate::Step::Progress
+        if self.handover_step(&build) == crate::Step::Progress {
+            return true;
+        }
+        if shared.rep.lifecycle() != Lifecycle::Attached {
+            return false;
+        }
+        let large = {
+            let root = shared.rep.root.load(&self.locks);
+            match &*root {
+                Root::Live(r) => r.dirty.len() > PRUNE_TRIGGER_MIN.max(r.rows / 8),
+                Root::Empty => false,
+            }
+        };
+        if !large {
+            return false;
+        }
+        bump(&self.index_stats.size_prunes, 1);
+        let horizon = Timestamp::new(self.version_horizon.load(Ordering::Acquire));
+        self.prune_index(shared, horizon, &mut std::thread::yield_now)
     }
 
     /// GC's index step (Phase 11 spec, "GC"): a per-row prune pass at `horizon` over every
@@ -760,21 +790,22 @@ impl EngineInner {
     /// last touched at or below `horizon`, from a root (no lock); (2) their keep-sets at
     /// `horizon` (one authority hold of at most `work_batch` versions); (3) the install under
     /// the commit section, which stops if the index was rebuilt or disconnected; then
-    /// `between` runs (GC yields).
+    /// `between` runs (GC yields). Returns whether it removed a bit or a row left D.
     pub(crate) fn prune_index(
         &self,
         shared: &IndexShared,
         horizon: Timestamp,
         between: &mut dyn FnMut(),
-    ) {
+    ) -> bool {
         let rep = RepId::Index(shared.def.id);
         let epoch = shared.rep.epoch();
         if shared.rep.lifecycle() != Lifecycle::Attached {
-            return;
+            return false;
         }
         let Some(authority) = self.authority(shared.def.table) else {
-            return;
+            return false;
         };
+        let mut pruned = false;
         let max = self.work_batch();
         let mut cursor = PruneCursor::default();
         loop {
@@ -782,12 +813,12 @@ impl EngineInner {
             let batch = {
                 let root = shared.rep.root.load(&self.locks);
                 let Root::Live(root) = &*root else {
-                    return;
+                    return pruned;
                 };
                 select_batch(root, horizon, &cursor, max)
             };
             if batch.is_empty() {
-                return;
+                return pruned;
             }
             let seqs: Vec<u64> = batch.iter().map(|(_, seq)| *seq).collect();
             if let Some(hook) = shared
@@ -804,7 +835,7 @@ impl EngineInner {
             let rows = &batch[..keeps.examined.clamp(1, batch.len())];
             // 3. The install.
             let Some(mut guard) = self.commit_section() else {
-                return; // poisoned
+                return pruned; // poisoned
             };
             let section = &mut *guard;
             let mut retired = section.sync.take_retired();
@@ -834,7 +865,7 @@ impl EngineInner {
                 Ok(None) => {
                     section.sync.retired = retired;
                     bump(&self.index_stats.prunes_skipped, 1);
-                    return; // rebuilt or disconnected meanwhile: the rebuild starts clean
+                    return pruned; // rebuilt or disconnected meanwhile: the rebuild starts clean
                 }
                 Err(_) => {
                     if let Some(writer) = section.sync.get_mut(rep) {
@@ -845,10 +876,11 @@ impl EngineInner {
                     self.sync_stats
                         .disconnects
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    return;
+                    return pruned;
                 }
             };
             section.sync.retired = retired;
+            pruned |= done.pruned;
             self.sync_stats
                 .record_prune_install(done.codes, done.containers, done.nodes);
             drop(guard); // retired roots are dropped here, outside the commit mutex
@@ -1730,6 +1762,79 @@ mod tests {
                 .values()[1],
             Value::Int64(9)
         );
+    }
+
+    /// The index task prunes when D is large (`|D| > max(4 096, rows / 8)`), at the version
+    /// horizon GC last pruned the authorities at, loaded fresh at every pass: here GC skipped
+    /// the index (its maintenance mutex was held) after publishing the horizon. Below the
+    /// trigger, and when nothing is prunable, the step is idle.
+    #[test]
+    fn the_index_task_prunes_a_large_dirty_set_at_the_version_horizon() {
+        let e = engine(1_024);
+        let rows = 5_000;
+        {
+            let mut tx = e.begin();
+            for k in 0..rows {
+                tx.insert(T, Row::new(vec![Value::Int64(k), Value::Int64(0)]))
+                    .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        attach(&e);
+        let update = |e: &Engine, keys: std::ops::Range<i64>, cat: i64| {
+            let mut tx = e.begin();
+            for k in keys {
+                let (rid, _) = tx.get_by_pk(T, &Value::Int64(k)).unwrap().unwrap();
+                tx.update(T, rid, Row::new(vec![Value::Int64(k), Value::Int64(cat)]))
+                    .unwrap();
+            }
+            tx.commit().unwrap();
+        };
+        let dirty = |e: &Engine| {
+            shared(e)
+                .rep
+                .covered(&e.locks, e.visible_ts())
+                .unwrap()
+                .dirty
+                .len()
+        };
+        update(&e, 0..100, 1);
+        let held = e.read_at(e.visible_ts()).unwrap();
+        update(&e, 100..rows, 1);
+        assert_eq!(dirty(&e), rows as u64);
+        let gc_without_the_index = |e: &Engine| {
+            let mutex = e.rep_mutex(RepId::Index(I)).unwrap();
+            let _busy = mutex.lock().unwrap();
+            e.gc(); // publishes the version horizon, skips the busy index
+        };
+        gc_without_the_index(&e);
+        assert_eq!(e.index_stats.prunes_busy.load(StdRelaxed), 1);
+        assert_eq!(
+            e.version_horizon.load(Ordering::Acquire),
+            held.snapshot().read_ts.get()
+        );
+        // Only the 100 rows changed at or below the held horizon are prunable.
+        assert_eq!(e.maintain(), crate::Step::Progress);
+        assert_eq!(dirty(&e), (rows - 100) as u64);
+        assert_eq!(
+            e.maintain(),
+            crate::Step::Idle,
+            "nothing more at this horizon"
+        );
+        assert!(check_superset(&e, held.snapshot().read_ts));
+        drop(held);
+        gc_without_the_index(&e);
+        assert_eq!(e.maintain(), crate::Step::Progress, "the fresh horizon");
+        assert_eq!(dirty(&e), 0);
+        assert!(check_superset(&e, e.visible_ts()));
+        check_writer(&e);
+        // Below the trigger: no pass.
+        update(&e, 0..100, 2);
+        gc_without_the_index(&e);
+        let passes = e.index_stats.size_prunes.load(StdRelaxed);
+        assert_eq!(e.maintain(), crate::Step::Idle);
+        assert_eq!(e.index_stats.size_prunes.load(StdRelaxed), passes);
+        assert_eq!(dirty(&e), 100);
     }
 
     /// A panic in a prune install (after it removed a bit from its private root) disconnects
