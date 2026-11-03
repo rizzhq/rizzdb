@@ -14,7 +14,7 @@ use nexdb_log::{CommitRecord, MutationOp, Record, RowMutation};
 
 use crate::EngineInner;
 use crate::authority::Authority;
-use crate::registry::SnapshotPin;
+use crate::registry::{PinKind, SnapshotPin};
 use crate::store::apply_and_publish;
 
 use crate::locks::LockClass;
@@ -29,98 +29,29 @@ enum WriteOp {
     Delete(Value),
 }
 
-/// A read-write transaction. Dropping it without committing aborts it.
+/// The kind of a transaction, fixed at begin (ADR 0017).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TxnKind {
+    /// `begin()`: reads and writes; holds the conflict horizon; limited in age.
+    ReadWrite,
+    /// `begin_read_only()` and `read_at(ts)`: rejects writes with
+    /// `Error::ReadOnlyTransaction`; holds only the version horizon.
+    ReadOnly,
+}
+
+/// A transaction. Dropping it without committing aborts it.
 #[derive(Debug)]
 pub struct Txn<'e> {
     engine: &'e EngineInner,
     pin: SnapshotPin,
+    kind: TxnKind,
     snapshot: Snapshot,
     txn_id: TxnId,
     writes: BTreeMap<(TableId, RowId), WriteOp>,
 }
 
-/// A read-only view at a historical timestamp.
-#[derive(Debug)]
-pub struct ReadTxn<'e>(Txn<'e>);
-
-impl<'e> ReadTxn<'e> {
-    pub(crate) fn new(txn: Txn<'e>) -> Self {
-        Self(txn)
-    }
-    /// The snapshot.
-    pub fn snapshot(&self) -> Snapshot {
-        self.0.snapshot()
-    }
-    /// Resolves a table name in the snapshot's catalog.
-    pub fn table(&self, name: &str) -> Result<TableId> {
-        self.0.table(name)
-    }
-    /// The table's definition in the snapshot's catalog.
-    pub fn table_def(&self, t: TableId) -> Result<nexdb_core::TableDef> {
-        self.0.table_def(t)
-    }
-    /// The table's projections in the snapshot's catalog.
-    pub fn projections_of(&self, t: TableId) -> Vec<ProjectionDef> {
-        self.0.projections_of(t)
-    }
-    /// The table's indexes in the snapshot's catalog.
-    pub fn indexes_of(&self, t: TableId) -> Vec<IndexDef> {
-        self.0.indexes_of(t)
-    }
-    /// The row with this id.
-    pub fn get(&self, t: TableId, id: RowId) -> Result<Option<Row>> {
-        self.0.get(t, id)
-    }
-    /// The row with this primary key.
-    pub fn get_by_pk(&self, t: TableId, key: &Value) -> Result<Option<(RowId, Row)>> {
-        self.0.get_by_pk(t, key)
-    }
-    /// All rows, in `RowId` order.
-    pub fn scan(&self, t: TableId) -> Result<Vec<(RowId, Row)>> {
-        self.0.scan(t)
-    }
-    /// Projection scan through the column path.
-    pub fn scan_projection(&self, p: ProjectionId, filter: Option<&ValueRange>) -> Result<Batch> {
-        self.0.scan_projection(p, filter)
-    }
-    /// Projection scan of some projected columns through the column path.
-    pub fn scan_projection_columns(
-        &self,
-        p: ProjectionId,
-        columns: &[ColumnId],
-        filter: Option<&ValueRange>,
-    ) -> Result<Batch> {
-        self.0.scan_projection_columns(p, columns, filter)
-    }
-    /// The same result computed from the row store.
-    pub fn scan_projected(&self, p: ProjectionId, filter: Option<&ValueRange>) -> Result<Batch> {
-        self.0.scan_projected(p, filter)
-    }
-    /// Rows with key in `range`, in key order.
-    pub fn scan_range(&self, t: TableId, range: &KeyRange) -> Result<Vec<(RowId, Row)>> {
-        self.0.scan_range(t, range)
-    }
-    /// Index lookup through the bitmap index.
-    pub fn index_lookup(&self, i: IndexId, value: &Value) -> Result<Vec<(RowId, Row)>> {
-        self.0.index_lookup(i, value)
-    }
-    /// Facet counts through the bitmap index.
-    pub fn facet_counts(&self, i: IndexId) -> Result<Vec<(Value, usize)>> {
-        self.0.facet_counts(i)
-    }
-    /// Index lookup as a batch of some table columns.
-    pub fn index_scan(&self, i: IndexId, value: &Value, columns: &[ColumnId]) -> Result<Batch> {
-        self.0.index_scan(i, value, columns)
-    }
-    /// The lookup computed from the row store.
-    pub fn lookup_by_scan(&self, i: IndexId, value: &Value) -> Result<Vec<(RowId, Row)>> {
-        self.0.lookup_by_scan(i, value)
-    }
-    /// The facet counts computed from the row store.
-    pub fn facets_by_scan(&self, i: IndexId) -> Result<Vec<(Value, usize)>> {
-        self.0.facets_by_scan(i)
-    }
-}
+/// Kept so existing callers compile; the kind is a runtime property ([`Txn::kind`]).
+pub type ReadTxn<'e> = Txn<'e>;
 
 /// `Error::Unsupported` if the table's authority does not apply updates and deletes (checked
 /// at operation time, so nothing reaches the commit).
@@ -236,10 +167,16 @@ fn merge_batch(
 impl<'e> Txn<'e> {
     pub(crate) fn new(engine: &'e EngineInner, pin: SnapshotPin, txn_id: TxnId) -> Self {
         let read_ts = pin.ts();
+        let kind = match pin.kind() {
+            PinKind::ReadWrite => TxnKind::ReadWrite,
+            PinKind::ReadOnly => TxnKind::ReadOnly,
+            PinKind::Maintenance(_) => unreachable!("a transaction never holds a maintenance pin"),
+        };
         let catalog_version = engine.store_read().catalog.catalog_version_at(read_ts);
         Self {
             engine,
             pin,
+            kind,
             snapshot: Snapshot {
                 read_ts,
                 catalog_version,
@@ -252,6 +189,20 @@ impl<'e> Txn<'e> {
     /// The transaction's snapshot.
     pub fn snapshot(&self) -> Snapshot {
         self.snapshot
+    }
+
+    /// The transaction's kind (ADR 0017).
+    pub fn kind(&self) -> TxnKind {
+        self.kind
+    }
+
+    /// `Error::ReadOnlyTransaction` for a read-only transaction: checked before anything else
+    /// by every write, which then buffers nothing.
+    fn writable(&self) -> Result<()> {
+        match self.kind {
+            TxnKind::ReadWrite => Ok(()),
+            TxnKind::ReadOnly => Err(Error::ReadOnlyTransaction),
+        }
     }
 
     /// The transaction's id.
@@ -906,6 +857,7 @@ impl<'e> Txn<'e> {
 
     /// Inserts a row, allocating a new `RowId` once every check passed.
     pub fn insert(&mut self, t: TableId, row: Row) -> Result<RowId> {
+        self.writable()?;
         let (pk, authority) = self.resolve(t, |def| {
             def.check_row(&row)?;
             Ok(def.primary_key)
@@ -923,6 +875,7 @@ impl<'e> Txn<'e> {
 
     /// Replaces a visible row; the primary key must not change.
     pub fn update(&mut self, t: TableId, id: RowId, row: Row) -> Result<()> {
+        self.writable()?;
         // The row check runs under the catalog hold; its error comes after `RowNotFound`.
         let ((pk, checked), authority) =
             self.resolve(t, |def| Ok((def.primary_key.index(), def.check_row(&row))))?;
@@ -944,6 +897,7 @@ impl<'e> Txn<'e> {
 
     /// Deletes a visible row.
     pub fn delete(&mut self, t: TableId, id: RowId) -> Result<()> {
+        self.writable()?;
         let (pk, authority) = self.resolve(t, |def| Ok(def.primary_key.index()))?;
         unsupported(&*authority, t, "delete")?;
         let Some(current) = self.overlaid(&*authority, t, id) else {
@@ -1045,7 +999,8 @@ impl<'e> Txn<'e> {
     /// Aborts the transaction.
     pub fn abort(self) {}
 
-    /// Commits. `Ok(None)` for a transaction whose net write set is empty.
+    /// Commits. `Ok(None)` for a transaction whose net write set is empty, and for every
+    /// read-only transaction, which never takes the commit mutex (ADR 0005, 0017).
     pub fn commit(self) -> Result<Option<Timestamp>> {
         self.commit_traced().0
     }
@@ -1053,7 +1008,8 @@ impl<'e> Txn<'e> {
     /// Like [`Txn::commit`], also returning the `visible_ts` the commit was validated against
     /// (`None` if no validation happened). Test instrumentation for the stress test.
     pub fn commit_traced(self) -> (Result<Option<Timestamp>>, Option<Timestamp>) {
-        if self.writes.is_empty() {
+        if self.kind == TxnKind::ReadOnly || self.writes.is_empty() {
+            debug_assert!(self.kind == TxnKind::ReadWrite || self.writes.is_empty());
             return (Ok(None), None);
         }
         let engine = self.engine;

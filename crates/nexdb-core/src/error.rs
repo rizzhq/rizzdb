@@ -211,6 +211,10 @@ pub enum Error {
         /// What is not supported.
         message: String,
     },
+    /// A write in a read-only transaction (ADR 0017: the kind is fixed at begin). Raised at
+    /// operation time; nothing is buffered.
+    #[error("write in a read-only transaction")]
+    ReadOnlyTransaction,
 }
 
 /// What a [`Error::WriteConflict`] conflicted on.

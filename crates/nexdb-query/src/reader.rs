@@ -5,9 +5,9 @@ use nexdb_core::{
     Batch, ColumnId, IndexDef, IndexId, KeyRange, ProjectionDef, ProjectionId, Result, Row, RowId,
     TableDef, TableId, Value, ValueRange,
 };
-use nexdb_txn::{ReadTxn, Txn};
+use nexdb_txn::Txn;
 
-/// A snapshot to query: a read-write or read-only transaction.
+/// A snapshot to query: a read-write or read-only transaction (one type, ADR 0017).
 pub trait Reader {
     /// Resolves a table name.
     fn table_id(&self, name: &str) -> Result<TableId>;
@@ -38,54 +38,43 @@ pub trait Reader {
     fn index_scan(&self, i: IndexId, value: &Value, columns: &[ColumnId]) -> Result<Batch>;
 }
 
-macro_rules! impl_reader {
-    ($t:ty) => {
-        impl Reader for $t {
-            fn table_id(&self, name: &str) -> Result<TableId> {
-                self.table(name)
-            }
-            fn table_def(&self, t: TableId) -> Result<TableDef> {
-                <$t>::table_def(self, t)
-            }
-            fn projections_of(&self, t: TableId) -> Vec<ProjectionDef> {
-                <$t>::projections_of(self, t)
-            }
-            fn indexes_of(&self, t: TableId) -> Vec<IndexDef> {
-                <$t>::indexes_of(self, t)
-            }
-            fn scan(&self, t: TableId) -> Result<Vec<(RowId, Row)>> {
-                <$t>::scan(self, t)
-            }
-            fn get_by_pk(&self, t: TableId, key: &Value) -> Result<Option<(RowId, Row)>> {
-                <$t>::get_by_pk(self, t, key)
-            }
-            fn scan_range(&self, t: TableId, range: &KeyRange) -> Result<Vec<(RowId, Row)>> {
-                <$t>::scan_range(self, t, range)
-            }
-            fn scan_projection(
-                &self,
-                p: ProjectionId,
-                filter: Option<&ValueRange>,
-            ) -> Result<Batch> {
-                <$t>::scan_projection(self, p, filter)
-            }
-            fn scan_projection_columns(
-                &self,
-                p: ProjectionId,
-                columns: &[ColumnId],
-                filter: Option<&ValueRange>,
-            ) -> Result<Batch> {
-                <$t>::scan_projection_columns(self, p, columns, filter)
-            }
-            fn index_lookup(&self, i: IndexId, value: &Value) -> Result<Vec<(RowId, Row)>> {
-                <$t>::index_lookup(self, i, value)
-            }
-            fn index_scan(&self, i: IndexId, value: &Value, columns: &[ColumnId]) -> Result<Batch> {
-                <$t>::index_scan(self, i, value, columns)
-            }
-        }
-    };
+impl Reader for Txn<'_> {
+    fn table_id(&self, name: &str) -> Result<TableId> {
+        self.table(name)
+    }
+    fn table_def(&self, t: TableId) -> Result<TableDef> {
+        Txn::table_def(self, t)
+    }
+    fn projections_of(&self, t: TableId) -> Vec<ProjectionDef> {
+        Txn::projections_of(self, t)
+    }
+    fn indexes_of(&self, t: TableId) -> Vec<IndexDef> {
+        Txn::indexes_of(self, t)
+    }
+    fn scan(&self, t: TableId) -> Result<Vec<(RowId, Row)>> {
+        Txn::scan(self, t)
+    }
+    fn get_by_pk(&self, t: TableId, key: &Value) -> Result<Option<(RowId, Row)>> {
+        Txn::get_by_pk(self, t, key)
+    }
+    fn scan_range(&self, t: TableId, range: &KeyRange) -> Result<Vec<(RowId, Row)>> {
+        Txn::scan_range(self, t, range)
+    }
+    fn scan_projection(&self, p: ProjectionId, filter: Option<&ValueRange>) -> Result<Batch> {
+        Txn::scan_projection(self, p, filter)
+    }
+    fn scan_projection_columns(
+        &self,
+        p: ProjectionId,
+        columns: &[ColumnId],
+        filter: Option<&ValueRange>,
+    ) -> Result<Batch> {
+        Txn::scan_projection_columns(self, p, columns, filter)
+    }
+    fn index_lookup(&self, i: IndexId, value: &Value) -> Result<Vec<(RowId, Row)>> {
+        Txn::index_lookup(self, i, value)
+    }
+    fn index_scan(&self, i: IndexId, value: &Value, columns: &[ColumnId]) -> Result<Batch> {
+        Txn::index_scan(self, i, value, columns)
+    }
 }
-
-impl_reader!(Txn<'_>);
-impl_reader!(ReadTxn<'_>);

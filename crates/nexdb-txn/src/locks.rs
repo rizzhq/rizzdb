@@ -243,6 +243,7 @@ impl LockStats {
 
     /// Acquires a lock through `try_acquire` (no wait) or else `acquire` (timing the wait),
     /// recording as `class` when enabled.
+    #[allow(clippy::disallowed_methods)] // Phase 10 spec, "Clock seam": measurement only
     fn acquire<'a, G>(
         &'a self,
         class: LockClass,

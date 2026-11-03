@@ -68,6 +68,9 @@ impl<'e> HistoryTarget for EngineTarget<'e> {
     fn begin(&mut self) -> Txn<'e> {
         self.engine.begin()
     }
+    fn begin_read_only(&mut self) -> Txn<'e> {
+        self.engine.begin_read_only()
+    }
     fn snapshot(&self, txn: &Txn<'e>) -> Snapshot {
         txn.snapshot()
     }

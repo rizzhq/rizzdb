@@ -7,6 +7,7 @@
 //! together with a projection or index lock; the pin keeps `read_ts` readable.
 
 pub mod authority;
+pub mod clock;
 mod columnar;
 mod conflict;
 mod executor;
@@ -22,15 +23,18 @@ mod sync;
 mod txn;
 
 pub use authority::Authority;
+pub use clock::{Clock, MonoTime, SimClock, SystemClock};
 pub use executor::{Executor, Step, TaskHandle, ThreadExecutor};
 pub use index::IndexStats;
 pub use locks::{LockClass, LockStatsSnapshot};
 pub use projection::{Lifecycle, ProjectionStats};
-pub use registry::{SnapshotPin, SnapshotRegistry};
+pub use registry::{
+    Horizons, MaintenancePurpose, PinAge, PinAges, PinKind, SnapshotPin, SnapshotRegistry,
+};
 pub use repr::Representation;
 pub use store::GcStats;
 pub use stream::Subscription;
-pub use txn::{ReadTxn, Txn};
+pub use txn::{ReadTxn, Txn, TxnKind};
 
 use nexdb_core::{
     CatalogVersion, ColumnId, Error, IndexDef, IndexId, ProjectionDef, ProjectionId, Result,
@@ -67,6 +71,9 @@ pub struct EngineConfig {
     /// 1 024, ADR 0019); tests lower it so prunes stop inside a commit's entries.
     #[doc(hidden)]
     pub conflict_prune_batch: usize,
+    /// Monotonic time for pin ages and timeouts (ADR 0017 clock seam); tests pass a
+    /// [`SimClock`].
+    pub clock: std::sync::Arc<dyn Clock>,
 }
 
 impl Default for EngineConfig {
@@ -80,6 +87,7 @@ impl Default for EngineConfig {
             columnar_tables: Vec::new(),
             lock_stats: false,
             conflict_prune_batch: conflict::PRUNE_BATCH,
+            clock: std::sync::Arc::new(SystemClock::new()),
         }
     }
 }
@@ -95,6 +103,7 @@ impl std::fmt::Debug for EngineConfig {
             .field("columnar_tables", &self.columnar_tables)
             .field("lock_stats", &self.lock_stats)
             .field("conflict_prune_batch", &self.conflict_prune_batch)
+            .field("clock", &self.clock)
             .finish()
     }
 }
@@ -197,8 +206,8 @@ pub struct EngineInner {
     pub(crate) commit: std::sync::Mutex<CommitSection>,
     pub(crate) poisoned: AtomicBool,
     pub(crate) visible_ts: AtomicU64,
-    /// The highest horizon GC used; commits prune the recent-change table up to it (ADR 0017,
-    /// one horizon until Phase 10). GC never takes the commit mutex.
+    /// The highest conflict horizon GC published; commits prune the recent-change table up to
+    /// it (ADR 0017). GC never takes the commit mutex.
     pub(crate) conflict_horizon: std::sync::atomic::AtomicU64,
     /// The catalog and every table's authority (Phase 8: a catalog lock, not held across row
     /// work).
@@ -376,7 +385,12 @@ impl EngineInner {
         let Some(mut section) = self.commit_section() else {
             return Err(Error::Poisoned);
         };
-        let pin = SnapshotRegistry::pin_current(&self.registry, &self.visible_ts);
+        let pin = SnapshotRegistry::pin_current(
+            &self.registry,
+            &self.visible_ts,
+            PinKind::Maintenance(MaintenancePurpose::Build),
+            &*self.config.clock,
+        );
         let sub = std::sync::Arc::new(Subscription::with_locks(
             self.config.stream_capacity,
             self.locks.clone(),
@@ -519,7 +533,7 @@ impl EngineInner {
         timeout: std::time::Duration,
         what: &str,
     ) -> bool {
-        let deadline = std::time::Instant::now() + timeout;
+        let deadline = self.clock().now().saturating_add(timeout);
         let mut idle = 0;
         loop {
             if self.poisoned() || ts > self.visible_ts() {
@@ -534,7 +548,7 @@ impl EngineInner {
                 _ => {}
             }
             if self.background.load(Ordering::Acquire) {
-                if std::time::Instant::now() >= deadline {
+                if self.clock().now() >= deadline {
                     return false;
                 }
                 std::thread::yield_now();
@@ -563,22 +577,61 @@ impl EngineInner {
         self.poisoned.load(Ordering::Acquire) || self.commit.is_poisoned()
     }
 
-    /// Begins a transaction at the current snapshot.
+    /// Begins a read-write transaction at the current snapshot (ADR 0017).
     pub fn begin(&self) -> Txn<'_> {
-        let pin = SnapshotRegistry::pin_current(&self.registry, &self.visible_ts);
+        let pin = SnapshotRegistry::pin_current(
+            &self.registry,
+            &self.visible_ts,
+            PinKind::ReadWrite,
+            &*self.config.clock,
+        );
         let txn_id = TxnId::new(self.next_txn_id.fetch_add(1, Ordering::Relaxed));
         Txn::new(self, pin, txn_id)
     }
 
-    /// A read-only view at a historical timestamp, pinned while it lives.
-    pub fn read_at(&self, ts: Timestamp) -> Result<ReadTxn<'_>> {
-        let pin = SnapshotRegistry::pin_at(&self.registry, ts, &self.visible_ts)?;
-        Ok(ReadTxn::new(Txn::new(self, pin, TxnId::ZERO)))
+    /// Begins a read-only transaction at the current snapshot (ADR 0017): it holds only the
+    /// version horizon, rejects writes and never takes the commit mutex.
+    pub fn begin_read_only(&self) -> Txn<'_> {
+        let pin = SnapshotRegistry::pin_current(
+            &self.registry,
+            &self.visible_ts,
+            PinKind::ReadOnly,
+            &*self.config.clock,
+        );
+        Txn::new(self, pin, TxnId::ZERO)
     }
 
-    /// The current GC horizon (lowest pin, or `visible_ts`).
+    /// A read-only transaction at a historical timestamp, pinned while it lives. `ts` must be
+    /// at or above the version horizon.
+    pub fn read_at(&self, ts: Timestamp) -> Result<ReadTxn<'_>> {
+        let pin = SnapshotRegistry::pin_at(
+            &self.registry,
+            ts,
+            &self.visible_ts,
+            PinKind::ReadOnly,
+            &*self.config.clock,
+        )?;
+        Ok(Txn::new(self, pin, TxnId::ZERO))
+    }
+
+    /// Both GC horizons, computed now (ADR 0017).
+    pub fn horizons(&self) -> Horizons {
+        self.registry.horizons(&self.visible_ts)
+    }
+
+    /// The version horizon (the oldest pin of any kind, or `visible_ts`).
     pub fn horizon(&self) -> Timestamp {
-        self.registry.horizon(&self.visible_ts)
+        self.horizons().version
+    }
+
+    /// The oldest pin age and the pin count per kind and maintenance purpose (ADR 0017).
+    pub fn pin_ages(&self) -> PinAges {
+        self.registry.ages(self.clock().now())
+    }
+
+    /// The engine's clock (ADR 0017 clock seam).
+    pub(crate) fn clock(&self) -> &dyn Clock {
+        &*self.config.clock
     }
 
     /// The coverage of a table's authority.
@@ -831,11 +884,15 @@ impl EngineInner {
         Ok((id, commit_ts))
     }
 
-    /// Reclaims versions below the GC horizon.
+    /// Publishes the conflict horizon (commits prune the recent-change table up to it) and
+    /// reclaims versions below the version horizon (ADR 0017).
     pub fn gc(&self) -> GcStats {
-        let horizon = self.registry.horizon(&self.visible_ts);
-        self.conflict_horizon
-            .fetch_max(horizon.get(), std::sync::atomic::Ordering::Release);
+        let horizons = self.registry.horizons(&self.visible_ts);
+        self.conflict_horizon.fetch_max(
+            horizons.conflict.get(),
+            std::sync::atomic::Ordering::Release,
+        );
+        let horizon = horizons.version;
         let mut stats = GcStats {
             horizon,
             ..GcStats::default()
@@ -898,6 +955,117 @@ impl EngineInner {
 mod tests {
     use super::*;
     use nexdb_core::{ColumnDef, DataType, Row, Value};
+
+    fn engine_with_table(config: EngineConfig) -> Engine {
+        let e = Engine::create(std::sync::Arc::new(nexdb_log::SimVfs::new(1)), config).unwrap();
+        e.create_table(TableDefInput {
+            name: "t".to_owned(),
+            columns: vec![ColumnDef {
+                name: "k".to_owned(),
+                data_type: DataType::Int64,
+                nullable: false,
+            }],
+            primary_key: ColumnId::ZERO,
+        })
+        .unwrap();
+        e
+    }
+
+    /// Exit criterion 1: writes in a read-only transaction fail before any other check and
+    /// buffer nothing; its commit never takes the commit mutex, so it still answers after the
+    /// mutex was poisoned.
+    #[test]
+    fn read_only_transactions_reject_writes_and_skip_the_commit_mutex() {
+        let e = engine_with_table(EngineConfig::default());
+        let mut tx = e.begin();
+        let id = tx
+            .insert(TableId::ZERO, Row::new(vec![Value::Int64(1)]))
+            .unwrap();
+        tx.commit().unwrap();
+        let mut ro = e.begin_read_only();
+        assert_eq!(ro.kind(), TxnKind::ReadOnly);
+        let row = Row::new(vec![Value::Int64(2)]);
+        assert_eq!(
+            ro.insert(TableId::ZERO, row.clone()),
+            Err(Error::ReadOnlyTransaction)
+        );
+        // Before any other check: an unknown table and a missing row still report this.
+        assert_eq!(
+            ro.insert(TableId::new(9), row.clone()),
+            Err(Error::ReadOnlyTransaction)
+        );
+        assert_eq!(
+            ro.update(TableId::ZERO, id, row.clone()),
+            Err(Error::ReadOnlyTransaction)
+        );
+        assert_eq!(
+            ro.delete(TableId::ZERO, id),
+            Err(Error::ReadOnlyTransaction)
+        );
+        assert!(!ro.has_writes(), "nothing buffered");
+        let mut at = e.read_at(e.visible_ts()).unwrap();
+        assert_eq!(at.kind(), TxnKind::ReadOnly);
+        assert_eq!(
+            at.delete(TableId::ZERO, id),
+            Err(Error::ReadOnlyTransaction)
+        );
+        assert_eq!(e.begin().kind(), TxnKind::ReadWrite);
+        // Poison the commit mutex.
+        std::thread::scope(|scope| {
+            let handle = scope.spawn(|| {
+                let _section = e.commit.lock().unwrap();
+                panic!("poison the commit mutex");
+            });
+            assert!(handle.join().is_err());
+        });
+        assert!(e.commit.is_poisoned());
+        assert_eq!(ro.scan(TableId::ZERO).unwrap().len(), 1);
+        assert_eq!(ro.commit(), Ok(None), "no commit mutex taken");
+        assert_eq!(e.begin_read_only().commit(), Ok(None));
+        let mut rw = e.begin();
+        rw.insert(TableId::ZERO, row).unwrap();
+        assert_eq!(rw.commit(), Err(Error::Poisoned));
+    }
+
+    /// `wait_until_covered`'s timeout runs on the engine clock (review finding 9): with a
+    /// background executor that never steps, it returns `false` once the `SimClock` passes the
+    /// deadline.
+    #[test]
+    fn wait_until_covered_times_out_on_sim_clock() {
+        #[derive(Default)]
+        struct Never;
+        impl Executor for Never {
+            fn spawn(&self, _task: Box<dyn FnMut() -> Step + Send>) -> TaskHandle {
+                TaskHandle::new(|| ())
+            }
+            fn shutdown(&self) {}
+        }
+        let clock = SimClock::new();
+        let e = engine_with_table(EngineConfig {
+            executor: Some(std::sync::Arc::new(Never)),
+            clock: clock.clone(),
+            ..EngineConfig::default()
+        });
+        let (p, _) = e
+            .create_projection("p", TableId::ZERO, vec![ColumnId::ZERO])
+            .unwrap();
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| {
+                let covered =
+                    e.wait_for_coverage(p, e.visible_ts(), std::time::Duration::from_secs(3600));
+                done.store(true, Ordering::Release);
+                covered
+            });
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            assert!(
+                !done.load(Ordering::Acquire),
+                "real time does not time it out"
+            );
+            clock.advance(std::time::Duration::from_secs(3601));
+            assert!(!waiter.join().unwrap(), "timed out");
+        });
+    }
 
     /// Waiting while another caller holds the maintenance mutex must wait for it instead of
     /// counting the busy mutex as idle maintenance (Phase 4 code review).
