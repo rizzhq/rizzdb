@@ -251,6 +251,7 @@ impl Authority for AppendOnlyColumnar {
 
     fn scan_chunk(&self, ts: Timestamp, after: Option<RowId>, max: usize) -> Result<RowChunk> {
         assert_outside_commit_section();
+        crate::authority::check_chunk_max(max)?;
         let mut c = self.locks.read(&self.chunks, LockClass::Authority);
         c.check_covered(&self.def, ts);
         let lower = after.map_or(Bound::Unbounded, Bound::Excluded);

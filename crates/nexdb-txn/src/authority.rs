@@ -312,6 +312,17 @@ pub(crate) fn write_full_state(
 
 /// Every row visible at `ts`, in `RowId` order, read in chunks of at most `batch` row chains
 /// per authority lock hold.
+/// `Unsupported` for a chunk of no row chains: its `resume_after` would be `None`, which
+/// means the end of the table (code review of Phase 13b item 8, M2).
+pub(crate) fn check_chunk_max(max: usize) -> Result<()> {
+    if max == 0 {
+        return Err(nexdb_core::Error::Unsupported {
+            message: "scan_chunk with max 0".to_owned(),
+        });
+    }
+    Ok(())
+}
+
 pub(crate) fn scan_in_chunks(
     authority: &(impl Authority + ?Sized),
     ts: Timestamp,
@@ -434,11 +445,13 @@ pub trait Authority: Send + Sync {
     /// As [`Authority::get`].
     fn key_owner(&self, ts: Timestamp, key: &Value) -> Result<Option<RowId>>;
     /// Walks at most `max` row chains after `after` (in `RowId` order) under one lock hold
-    /// (`max` items) and returns the rows visible at covered snapshot `ts`.
+    /// (`max` items: callers pass at most `work_batch`, ADR 0019) and returns the rows visible
+    /// at covered snapshot `ts`; `resume_after` is the last chain walked when `max` chains were
+    /// walked, `None` at the end of the table.
     ///
     /// # Errors
     ///
-    /// As [`Authority::get`].
+    /// `Unsupported` for `max == 0`; as [`Authority::get`] otherwise.
     fn scan_chunk(&self, ts: Timestamp, after: Option<RowId>, max: usize) -> Result<RowChunk>;
     /// Every row visible at a covered snapshot `ts`, in `RowId` order: [`Authority::scan_chunk`]
     /// in chunks of [`WORK_BOUND`], releasing the lock between chunks.

@@ -246,6 +246,14 @@ fn assert_reads_equal(lsm: &dyn Authority, reference: &RefAuthority, t: Timestam
     // Every chunk returns only visible rows in RowId order, and resumes after its last key.
     let first = lsm.scan_chunk(t, None, 2).unwrap();
     assert!(first.rows.windows(2).all(|w| w[0].0 < w[1].0));
+    // A chunk of no chains is refused: `resume_after: None` would read as the end of the
+    // table (code review of item 8, M2).
+    for a in [lsm, reference as &dyn Authority] {
+        assert!(matches!(
+            a.scan_chunk(t, None, 0),
+            Err(Error::Unsupported { .. })
+        ));
+    }
     let ranges = [
         KeyRange::all(),
         KeyRange {

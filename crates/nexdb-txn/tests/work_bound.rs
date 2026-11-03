@@ -450,6 +450,53 @@ fn registry_exclusions_report_full_batches() {
     drop(txns);
 }
 
+/// Code review of Phase 13b item 8 (M1, M2): `Txn::scan_chunk` with a `max` above the engine's
+/// `work_batch` walks at most `work_batch` chains under one `Authority` hold on the reference
+/// authority (ADR 0019), so a chunk may stop early with `resume_after` set; the chunks still
+/// cover the table. `max == 0` is refused (its `resume_after` would read as the end of the
+/// table).
+#[test]
+fn scan_chunk_is_clamped_to_the_work_batch() {
+    for work_batch in [N, 7] {
+        let config = EngineConfig {
+            lock_stats: true,
+            work_batch,
+            row_storage: nexdb_txn::RowStorage::Reference,
+            ..EngineConfig::default()
+        };
+        let e = Engine::create(Arc::new(SimVfs::new(4)), config).unwrap();
+        e.create_table(items()).unwrap();
+        let mut tx = e.begin();
+        for k in 0..ROWS {
+            tx.insert(T, row(k, 0)).unwrap();
+        }
+        tx.commit().unwrap();
+        e.reset_maxima();
+        let tx = e.begin_read_only();
+        let first = tx.scan_chunk(T, None, 10 * N).unwrap();
+        assert_eq!(first.rows.len(), work_batch, "clamped to the work batch");
+        assert!(first.resume_after.is_some(), "not the end of the table");
+        let (mut rows, mut after) = (first.rows.len(), first.resume_after);
+        while let Some(id) = after {
+            let chunk = tx.scan_chunk(T, Some(id), usize::MAX).unwrap();
+            assert!(chunk.rows.len() <= work_batch);
+            rows += chunk.rows.len();
+            after = chunk.resume_after;
+        }
+        assert_eq!(rows, ROWS as usize);
+        let stats: BTreeMap<LockClass, LockStatsSnapshot> = e.lock_stats().into_iter().collect();
+        assert_eq!(
+            stats[&LockClass::Authority].max_work,
+            work_batch as u64,
+            "one hold walks at most work_batch chains"
+        );
+        assert!(matches!(
+            tx.scan_chunk(T, None, 0),
+            Err(nexdb_core::Error::Unsupported { .. })
+        ));
+    }
+}
+
 /// Phase 13b exit criterion 6 (item 6): with LSM tables (tiny memtables, so freezes, flushes,
 /// memtable run merges and compactions run constantly, help included), checkpoints and a
 /// reopen, every hold outside the commit section reports at most N items for every class but

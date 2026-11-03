@@ -2213,10 +2213,16 @@ pub fn lsm_reads(
             "RowId range of 10 000",
             (ops / 10).max(1),
             Box::new(|tx, i, rids| {
-                tx.scan_chunk(ITEMS, Some(rids[i]), 10_000)
-                    .expect("chunk")
-                    .rows
-                    .len()
+                // `Txn::scan_chunk` walks at most `work_batch` (the default `WORK_BOUND`)
+                // chains per call (code review of item 8, M1): 10 000 chains in ten chunks.
+                let (mut rows, mut left, mut after) = (0, 10_000, Some(rids[i]));
+                while let Some(from) = after {
+                    let chunk = tx.scan_chunk(ITEMS, Some(from), left).expect("chunk");
+                    rows += chunk.rows.len();
+                    left = left.saturating_sub(nexdb_txn::locks::WORK_BOUND);
+                    after = chunk.resume_after.filter(|_| left > 0);
+                }
+                rows
             }),
         ),
         (

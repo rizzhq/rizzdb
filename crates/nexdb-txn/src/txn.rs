@@ -347,11 +347,22 @@ impl<'e> Txn<'e> {
         self.guarded(Some(t), || self.scan_unguarded(t))
     }
 
-    /// One chunk of the snapshot's committed rows in `RowId` order: at most `max` rows after
-    /// `after` ([`Authority::scan_chunk`]; `resume_after` continues it). For bounded `RowId`
-    /// range reads of large tables (Phase 13b item 8); unlike [`Txn::scan`] it does not overlay
-    /// this transaction's own writes, so a transaction that wrote `t` gets
+    /// One chunk of the snapshot's committed rows in `RowId` order: the rows of at most `max`
+    /// row chains after `after` ([`Authority::scan_chunk`]; `resume_after` continues it). For
+    /// bounded `RowId` range reads of large tables (Phase 13b item 8); unlike [`Txn::scan`] it
+    /// does not overlay this transaction's own writes, so a transaction that wrote `t` gets
     /// `Error::Unsupported`.
+    ///
+    /// `max` is clamped to the engine's `work_batch` (ADR 0019: the reference authority walks
+    /// the chains under one hold of its lock, at most `work_batch` items; code review of Phase
+    /// 13b item 8, M1). A chunk holds the visible rows among the chains walked, so it may hold
+    /// fewer than `max` rows (even none) while `resume_after` is `Some`; only `None` means the
+    /// end of the table.
+    ///
+    /// # Errors
+    ///
+    /// `Unsupported` for `max == 0` (a chunk of no chains could not tell where to resume) and
+    /// for a table this transaction wrote; as [`Authority::scan_chunk`] otherwise.
     ///
     /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
     pub fn scan_chunk(
@@ -360,11 +371,19 @@ impl<'e> Txn<'e> {
         after: Option<RowId>,
         max: usize,
     ) -> Result<nexdb_core::RowChunk> {
-        if self.writes.keys().any(|(w, _)| *w == t) {
+        crate::authority::check_chunk_max(max)?;
+        let first = RowId::new(PartitionId::ZERO, 0);
+        if self
+            .writes
+            .range((t, first)..)
+            .next()
+            .is_some_and(|((w, _), _)| *w == t)
+        {
             return Err(Error::Unsupported {
                 message: "scan_chunk of a table this transaction wrote".to_owned(),
             });
         }
+        let max = max.min(self.engine.work_batch());
         self.guarded(Some(t), || {
             let ((), authority) = self.resolve(t, |_| Ok(()))?;
             authority.scan_chunk(self.snapshot.read_ts, after, max)
