@@ -56,96 +56,104 @@ fn count_bits(words: &[AtomicU64], n: usize) -> u64 {
 /// tests and loom models, so test histories span several pages.
 const ROW_PAGE_WORDS: usize = if cfg!(any(test, loom)) { 1 } else { 16 };
 const ROW_PAGE_ROWS: u64 = ROW_PAGE_WORDS as u64 * 64;
+/// Page slots per [`RowSet`] leaf: 1 024 pages (1 Mi rows) in production, 2 in tests and loom
+/// models, so test histories span several leaves and grow the top array.
+const LEAF_PAGES: u64 = if cfg!(any(test, loom)) { 2 } else { 1_024 };
 
-/// One page of a [`RowSet`]: its number (`row / ROW_PAGE_ROWS`) and its bits.
-type RowPage = (u64, Arc<[AtomicU64]>);
+/// One page of a [`RowSet`]: a bit per row of `ROW_PAGE_ROWS` consecutive sequences.
+type RowPage = Arc<[AtomicU64]>;
+/// One leaf of a [`RowSet`]: `LEAF_PAGES` set-once page slots.
+type RowLeaf = Arc<[SetOnce<RowPage>]>;
 
-/// The rows with an entry in one generation: a bit per row sequence, in pages of atomic words
-/// that are never reallocated, under a sorted page directory that the writer replaces (a new
-/// `Arc<[..]>`, O(pages)) when it adds a page, as it does for chunks. Added after the bisect of
-/// 2026-11-03: without it a fetch searched every run for every id.
+/// The rows with an entry in one generation: a bit per row sequence, in a two-level radix of
+/// set-once slots that are never reallocated: a top array of leaves, each leaf
+/// `LEAF_PAGES` page slots, each page `ROW_PAGE_ROWS` bits. Lookups and inserts are O(1); the
+/// writer replaces the top array (a copy of its leaf pointers, doubled) only when a row lies
+/// beyond it, so the copies are amortized O(1) per leaf (review of the bisect fix, 2026-11-03:
+/// the first version rebuilt a sorted page directory per new page). Sizes follow the largest
+/// sequence, which is dense (`allocate_sequence`): 16 B per Mi rows of top array.
 ///
-/// Publication (as for chunk slots): the single writer adds a row's page and sets its bit
-/// (Relaxed) before it publishes a root covering the row's first entry, so the bit of every
+/// Publication (as for chunk slots): the single writer sets a row's leaf and page slots and its
+/// bit (Relaxed) before it publishes a root covering the row's first entry, so the bit of every
 /// row with an entry below a root's `len` is visible to a reader of that root. A reader may
-/// also see bits set after its root (a set bit is never cleared), so a set bit means "may have
-/// an entry" and the reader then searches its own root's tail and runs, which are exact. A
-/// clear bit, or a page missing from the root's directory, means no entry below `len`.
+/// also see bits, pages and leaves set after its root (nothing is ever cleared), so a set bit
+/// means "may have an entry" and the reader then searches its own root's tail and runs, which
+/// are exact. A clear bit, or an unset page or leaf, or a leaf beyond the root's top array,
+/// means no entry below `len`.
 #[derive(Clone, Default)]
 pub(crate) struct RowSet {
-    /// Ascending page numbers.
-    pages: Arc<[RowPage]>,
+    top: Arc<[SetOnce<RowLeaf>]>,
+    /// Pages allocated (writer statistic, tests).
+    pages: usize,
+}
+
+/// Leaf index and page slot of `row`'s page, and the row's bit in the page.
+fn row_place(row: u64) -> (u64, usize, usize) {
+    let page = row / ROW_PAGE_ROWS;
+    // Both below their (small) moduli.
+    #[allow(clippy::cast_possible_truncation)]
+    let (slot, b) = ((page % LEAF_PAGES) as usize, (row % ROW_PAGE_ROWS) as usize);
+    (page / LEAF_PAGES, slot, b)
 }
 
 impl RowSet {
     /// Adds `row`; returns whether it was absent (writer only: exact for the writer).
     fn insert(&mut self, row: u64) -> bool {
-        let n = row / ROW_PAGE_ROWS;
-        let i = self
-            .pages
-            .binary_search_by_key(&n, |p| p.0)
-            .unwrap_or_else(|i| {
-                let page: Arc<[AtomicU64]> = atomics(ROW_PAGE_WORDS).into();
-                self.pages = self.pages[..i]
-                    .iter()
-                    .cloned()
-                    .chain([(n, page)])
-                    .chain(self.pages[i..].iter().cloned())
-                    .collect();
-                i
-            });
-        // Below ROW_PAGE_ROWS.
-        #[allow(clippy::cast_possible_truncation)]
-        let b = (row % ROW_PAGE_ROWS) as usize;
-        let words = &self.pages[i].1;
-        let absent = !bit(words, b);
+        let (leaf, slot, b) = row_place(row);
+        let leaf = usize::try_from(leaf).expect("row sequences are dense");
+        if leaf >= self.top.len() {
+            // Geometric growth: copy the leaf pointers into a top array at least twice as long.
+            let len = (leaf + 1).max(2 * self.top.len());
+            let top: Arc<[SetOnce<RowLeaf>]> = (0..len)
+                .map(|i| {
+                    let cell = SetOnce::new();
+                    if let Some(l) = self.top.get(i).and_then(SetOnce::get) {
+                        cell.set(l);
+                    }
+                    cell
+                })
+                .collect();
+            self.top = top;
+        }
+        let leaf = self.top[leaf].get().unwrap_or_else(|| {
+            let l: RowLeaf = (0..LEAF_PAGES).map(|_| SetOnce::new()).collect();
+            self.top[leaf].set(l.clone());
+            l
+        });
+        let words = leaf[slot].get().unwrap_or_else(|| {
+            let page: RowPage = atomics(ROW_PAGE_WORDS).into();
+            leaf[slot].set(page.clone());
+            self.pages += 1;
+            page
+        });
+        let absent = !bit(&words, b);
         if absent {
-            set_bit(words, b);
+            set_bit(&words, b);
         }
         absent
     }
 
-    /// A cursor for lookups in ascending row order.
-    pub(crate) fn cursor(&self) -> RowCursor<'_> {
-        RowCursor {
-            set: self,
-            at: 0,
-            last: 0,
-        }
+    /// Whether `row` may have an entry (see the publication rule). O(1), in any order.
+    pub(crate) fn contains(&self, row: u64) -> bool {
+        let (leaf, slot, b) = row_place(row);
+        usize::try_from(leaf)
+            .ok()
+            .and_then(|l| self.top.get(l))
+            .and_then(SetOnce::get)
+            .and_then(|leaf| leaf[slot].get())
+            .is_some_and(|words| bit(&words, b))
     }
 
-    /// Number of pages (tests).
+    /// Number of pages allocated (tests).
     #[cfg(test)]
     pub(crate) fn pages(&self) -> usize {
-        self.pages.len()
+        self.pages
     }
-}
 
-/// Lookups in a [`RowSet`] in ascending row order: each searches only the pages from the
-/// previous lookup's page on.
-pub(crate) struct RowCursor<'a> {
-    set: &'a RowSet,
-    /// Page index of the previous lookup (or where its page would go).
-    at: usize,
-    /// The previous lookup's row (checks the order).
-    last: u64,
-}
-
-impl RowCursor<'_> {
-    /// Whether `row` may have an entry (see the [`RowSet`] publication rule); `row` must not
-    /// be below the previous lookup's row. O(log pages).
-    pub(crate) fn contains(&mut self, row: u64) -> bool {
-        let n = row / ROW_PAGE_ROWS;
-        let pages = &self.set.pages;
-        debug_assert!(row >= self.last, "ascending lookups");
-        self.last = row;
-        self.at += pages[self.at..].partition_point(|p| p.0 < n);
-        // Below ROW_PAGE_ROWS.
-        #[allow(clippy::cast_possible_truncation)]
-        let b = (row % ROW_PAGE_ROWS) as usize;
-        pages
-            .get(self.at)
-            .is_some_and(|(page, words)| *page == n && bit(words, b))
+    /// Length of the top array (tests).
+    #[cfg(test)]
+    pub(crate) fn top_len(&self) -> usize {
+        self.top.len()
     }
 }
 

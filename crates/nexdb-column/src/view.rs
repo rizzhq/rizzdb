@@ -167,25 +167,31 @@ impl DeltaRoot {
         merge_segment(&self.segment, self, changed, columns, filter, overlay)
     }
 
-    /// Values of `ids` (ascending, each visible at `ts`) at `ts`, from the delta or the
-    /// segment; `None` if one is in neither (as the oracle; the caller then reads the row
-    /// store). An id without an entry in the generation costs one row-set test (O(log
-    /// pages)), whatever the number of runs; an id with one, one binary search per run plus,
-    /// on the first such id, one pass over the tail.
+    /// Values of `ids` (each visible at `ts`) at `ts`, from the delta or the segment; `None`
+    /// if one is in neither (as the oracle; the caller then reads the row store). Ascending
+    /// ids are the cheap case (the segment search gallops forward); ids out of order are
+    /// answered the same, restarting the segment search. An id without an entry in the
+    /// generation costs one row-set test (O(1)), whatever the number of runs; an id with one,
+    /// one binary search per run plus, on the first such id, one pass over the tail.
     pub fn fetch(&self, ts: Timestamp, ids: &[RowId], columns: &[usize]) -> Option<Batch> {
         let (t0, at) = (self.segment.t0().get(), ts.get());
         let mut tail: Option<SortedRun> = None;
-        let mut rows = self.rows.cursor();
         let segment = &self.segment;
         let mut out: Vec<Column> = columns
             .iter()
             .map(|c| segment.empty_column(*c, ids.len()))
             .collect();
         let mut from = 0;
+        let mut prev: Option<RowId> = None;
         for id in ids {
-            // The newest source holding the row decides (log order = ts order). `ids` ascend,
-            // so the cursor sees the sequences of partition `ZERO` in ascending order.
-            let newest = (id.partition_id == PartitionId::ZERO && rows.contains(id.sequence))
+            // Ids out of order restart the segment search (the documented order is a cost
+            // contract only; the answer never depends on it).
+            if prev.is_some_and(|p| *id < p) {
+                from = 0;
+            }
+            prev = Some(*id);
+            // The newest source holding the row decides (log order = ts order).
+            let newest = (id.partition_id == PartitionId::ZERO && self.rows.contains(id.sequence))
                 .then(|| {
                     let tail = tail.get_or_insert_with(|| {
                         SortedRun::new(self.sorted_tail(|e| e.1 <= at).into(), 0)
@@ -636,7 +642,7 @@ pub(crate) mod tests {
                 d.versions().map(|(r, _)| r.sequence).collect();
             for r in 0..42 {
                 prop_assert_eq!(
-                    root.rows.cursor().contains(spread(r)),
+                    root.rows.contains(spread(r)),
                     held.contains(&spread(r))
                 );
             }
@@ -646,6 +652,64 @@ pub(crate) mod tests {
                 check_reads(&root, &d, &seg, (5, last), &columns, None, &Overlay::new(), true)?;
             }
         }
+    }
+
+    /// Review of the bisect fix (2026-11-03): a fetch answers ids in any order like the
+    /// ascending fetch (the old row-set cursor assumed ascending ids and could return stale
+    /// segment values otherwise), and the row set grows its top array geometrically over many
+    /// leaves (2 pages of 64 rows per leaf in tests) with one page per touched 64 rows.
+    #[test]
+    fn fetch_in_any_order_and_row_set_growth() {
+        let base: Vec<Vec<Value>> = (0..200)
+            .map(|n| {
+                let mut r = vec![Value::Null; 5];
+                r[0] = Value::Int64(-n);
+                r
+            })
+            .collect();
+        // Segment rows 0, 2, ..., 398.
+        let seg = segment(base, 4);
+        let mut w = DeltaWriter::new(seg, 0, 4, 3);
+        let mut d = DeltaStore::for_segment(&w.root().segment);
+        let mut t = 6;
+        // Leaves 0, 1, 1, 3, ...: the top array grows 1 → 2 → 4.
+        for r in [0u64, 130, 200, 398, 64, 2, 396] {
+            w.append(id(r), ts(t), Some(&image(r)));
+            d.apply(id(r), ts(t), Some(&image(r)));
+            t += 1;
+        }
+        let root = w.root();
+        // Rows 0..=398 span 7 pages, rows 0, 2, 64, 130, 200, 396, 398 touch pages 0, 1, 2, 3, 6.
+        assert_eq!(root.rows.pages(), 5);
+        assert_eq!(root.rows.top_len(), 4, "grown to the leaf of page 6");
+        for r in 0..450 {
+            assert_eq!(
+                root.rows.contains(r),
+                [0, 2, 64, 130, 200, 396, 398].contains(&r),
+                "row {r}"
+            );
+        }
+        let all = [0, 1, 2, 3, 4];
+        let ascending: Vec<RowId> = [0u64, 2, 4, 64, 130, 200, 202, 396, 398]
+            .into_iter()
+            .map(id)
+            .collect();
+        let expected = root.fetch(ts(t), &ascending, &all).unwrap();
+        assert_eq!(
+            expected.rows(),
+            d.fetch(&root.segment, ts(t), &ascending, &all)
+                .unwrap()
+                .rows()
+        );
+        let shuffled: Vec<RowId> = [398u64, 4, 200, 0, 396, 130, 2, 202, 64]
+            .into_iter()
+            .map(id)
+            .collect();
+        let got = root.fetch(ts(t), &shuffled, &all).unwrap();
+        let mut rows = got.rows();
+        rows.sort_by_key(|(i, _)| *i);
+        assert_eq!(rows, expected.rows());
+        assert_eq!(got.row_ids, shuffled);
     }
 
     pub(crate) fn image(n: u64) -> Vec<Value> {
@@ -837,12 +901,15 @@ mod loom_tests {
         });
     }
 
-    /// `RowSet` publication (bisect fix, 2026-11-03): writer ∥ reader fetching rows 1 and 70
-    /// (two row-set pages under loom, so the second append replaces the page directory) from
-    /// a root taken from the mutex while the writer may still be appending. The empty root
-    /// answers both segment values even when it sees the bits the writer set after it; the
-    /// root of the two entries answers both new values, not the third append's, which comes
-    /// after it. Checked by hand: fails when `RowSet::insert` does not set the bit.
+    /// `RowSet` publication (bisect fix, 2026-11-03; model strengthened by its review): the
+    /// writer appends row 1, publishes root R, then appends rows 2 (row 1's page) and 70 (a new
+    /// page and, under loom, a new leaf that grows the top array) after the publication. A
+    /// reader takes a root from the mutex while the writer may still be appending and fetches
+    /// rows 1, 2 and 70 (out of order too): the empty root answers the three segment values;
+    /// R answers the new value of row 1 and the segment values of rows 2 and 70, even when it
+    /// sees the bits, page and leaf the writer set after it. Checked by hand: fails when
+    /// `RowSet::insert` skips `set_bit`, and when `fetch` treats a set bit as an entry
+    /// (`contains` true → no tail/run search → value taken as absent).
     #[test]
     fn loom_fetch_sees_the_row_set_of_its_root() {
         let mut builder = loom::model::Builder::new();
@@ -852,6 +919,7 @@ mod loom_tests {
             let id = |n| RowId::new(PartitionId::ZERO, n);
             let base = vec![
                 (id(1), vec![Value::Int64(-1)]),
+                (id(2), vec![Value::Int64(-2)]),
                 (id(70), vec![Value::Int64(-70)]),
             ];
             let segment = Arc::new(Segment::build(Timestamp::new(1), &types, 4, base));
@@ -859,32 +927,33 @@ mod loom_tests {
             let cell = Arc::new(Mutex::new(writer.root()));
             let published = cell.clone();
             let thread = loom::thread::spawn(move || {
-                for row in [1u64, 70] {
-                    writer.append(
-                        id(row),
-                        Timestamp::new(2),
-                        Some(&[Value::Int64(row as i64)]),
-                    );
-                }
+                writer.append(id(1), Timestamp::new(2), Some(&[Value::Int64(1)]));
                 *published.lock().unwrap() = writer.root();
-                // An append after the publication, which no published root covers.
-                writer.append(id(1), Timestamp::new(3), Some(&[Value::Int64(100)]));
+                // Appends after the publication, which no published root covers.
+                writer.append(id(2), Timestamp::new(3), Some(&[Value::Int64(2)]));
+                writer.append(id(70), Timestamp::new(3), Some(&[Value::Int64(70)]));
             });
             let root = cell.lock().unwrap().clone();
-            let batch = root
-                .fetch(Timestamp::new(3), &[id(1), id(70)], &[0])
-                .expect("both rows visible");
-            let values: Vec<Value> = batch
-                .rows()
-                .into_iter()
-                .map(|(_, v)| v[0].clone())
-                .collect();
-            let expected = if root.version_count() == 0 {
-                [Value::Int64(-1), Value::Int64(-70)]
-            } else {
-                [Value::Int64(1), Value::Int64(70)]
-            };
-            assert_eq!(values, expected, "root of {} entries", root.version_count());
+            let first = if root.version_count() == 0 { -1 } else { 1 };
+            for order in [[1u64, 2, 70], [70, 1, 2]] {
+                let ids: Vec<RowId> = order.into_iter().map(id).collect();
+                let batch = root
+                    .fetch(Timestamp::new(3), &ids, &[0])
+                    .expect("all rows visible");
+                for (row, values) in batch.rows() {
+                    let expected = match row.sequence {
+                        1 => first,
+                        n => -(n as i64),
+                    };
+                    assert_eq!(
+                        values[0],
+                        Value::Int64(expected),
+                        "row {} from a root of {} entries",
+                        row.sequence,
+                        root.version_count()
+                    );
+                }
+            }
             thread.join().unwrap();
         });
     }
