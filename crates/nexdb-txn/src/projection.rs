@@ -776,6 +776,20 @@ impl EngineInner {
     pub(crate) fn projection_interval(&self, p: ProjectionId) -> Option<Option<SnapshotInterval>> {
         Some(self.projection_state(p)?.rep.coverage(&self.locks))
     }
+
+    /// Sorted runs and unsealed tail entries of a projection's delta log (measurements; `(0,
+    /// 0)` while not attached; `None` for an unknown projection).
+    pub fn projection_delta_runs(&self, p: ProjectionId) -> Option<(usize, usize)> {
+        let shared = self.projection_state(p)?;
+        Some(
+            shared
+                .rep
+                .attached_root(&self.locks)
+                .map_or((0, 0), |root| {
+                    (root.delta.run_tiers().len(), root.delta.tail_len())
+                }),
+        )
+    }
 }
 
 /// Projection read paths of [`Txn`]: one root load, no lock held while reading.
