@@ -17,8 +17,10 @@ use nexdb_core::{
 use nexdb_log::checkpoint::{manifest_name, newest_valid_manifest, parse_manifest_name};
 use nexdb_log::codec::FORMAT_1;
 use nexdb_log::files::{FILE_ID_LEASE, FileId, FileKind, SmallFileWriter, file_name};
-use nexdb_log::manifest::AnyManifest;
-use nexdb_log::recovery::{self, lost_segment_name, report_name};
+use nexdb_log::manifest::{AnyManifest, DerivedState, RepKey};
+use nexdb_log::recovery::{
+    self, FullStateTarget, OwnedPrev, ReplayTarget, lost_segment_name, report_name,
+};
 use nexdb_log::testing::{
     FixtureBuilder, manifest_state, model_at, write_manifest_v1, write_p0_checkpoint, write_wal,
 };
@@ -363,8 +365,46 @@ fn matrix() -> Vec<Case> {
             replayed: 0,
             torn: false,
         },
+        // Phase 14: persisted derived entries hold the WAL; a `MirroredDurable` (no derived
+        // components) replays from their point, skips every record its tables hold, and its
+        // re-persist turns them `rebuild-required` and deletes their files.
+        Case {
+            name: "derived behind its table",
+            builder: b().system_at(14).derived_at(I0, 9),
+            visible: 18,
+            replayed: 9,
+            torn: false,
+        },
+        Case {
+            name: "derived at checkpoint_ts",
+            builder: b().system_at(12).derived_at(P0, 12),
+            visible: 18,
+            replayed: 6,
+            torn: false,
+        },
+        Case {
+            name: "derived ahead of its table",
+            builder: b().system_at(14).table_at(t(0), 8).derived_at(I0, 12),
+            visible: 18,
+            replayed: 10,
+            torn: false,
+        },
+        Case {
+            name: "two derived at different points, torn tail",
+            builder: b()
+                .system_at(14)
+                .derived_at(I0, 9)
+                .derived_carried(P0, 12, 14)
+                .torn_tail(5),
+            visible: 17,
+            replayed: 8,
+            torn: true,
+        },
     ]
 }
+
+const I0: RepKey = RepKey::Index(IndexId::new(0));
+const P0: RepKey = RepKey::Projection(ProjectionId::new(0));
 
 /// Exit criterion 3 (log level): components at every mix of points recover to the model at
 /// the recovered `visible_ts`, with the report's fields, and a second open changes nothing.
@@ -389,7 +429,12 @@ fn recovery_matrix_matches_the_model() {
             case.name
         );
         assert_eq!(r.min_replay_from, chosen.min_replay_from(), "{}", case.name);
-        assert_eq!(r.components, 1 + chosen.tables.len(), "{}", case.name);
+        assert_eq!(
+            r.components,
+            1 + chosen.tables.len() + chosen.persisted_derived().count(),
+            "{}",
+            case.name
+        );
         assert!(!r.upgraded && r.truncated.is_none(), "{}", case.name);
         drop(db);
         // The re-persisted manifest holds exactly the recovered state; nothing else remains.
@@ -1024,4 +1069,278 @@ fn upgrade_crash_at_every_operation() {
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Persisted derived entries (Phase 14 work item 3)
+// ---------------------------------------------------------------------------------------------
+
+/// The fixture of the routing tests: the system and every table at 14, the index on t0
+/// persisted at 9, the projection on t1 persisted at 12.
+fn derived_fixture() -> FixtureBuilder {
+    FixtureBuilder::new(history().records)
+        .system_at(14)
+        .derived_at(I0, 9)
+        .derived_at(P0, 12)
+}
+
+#[test]
+fn fixture_builder_writes_persisted_derived_entries_and_files() {
+    let vfs = fixture(&derived_fixture(), 1);
+    let AnyManifest::V2(m) = newest(&vfs) else {
+        panic!("format 2 expected")
+    };
+    let points: Vec<(RepKey, Option<u64>)> = m
+        .derived
+        .iter()
+        .map(|(k, s)| (*k, s.replay_from().map(Timestamp::get)))
+        .collect();
+    assert_eq!(points, [(P0, Some(12)), (I0, Some(9))]);
+    assert_eq!(m.min_replay_from(), Timestamp::new(9));
+    let names = vfs.list().unwrap();
+    for (key, e) in m.persisted_derived() {
+        let name = file_name(e.file.id, key.file_kind());
+        assert!(names.contains(&name), "{name}");
+        assert_eq!(vfs.open(&name).unwrap().len().unwrap(), e.file.len);
+    }
+    // The WAL starts after the lowest point, the index's.
+    assert_eq!(list_segments(&vfs).unwrap()[0].0, Timestamp::new(10));
+
+    // Invalid derived points are refused.
+    let refused = |b: FixtureBuilder| match b.write(&SimVfs::new(1)) {
+        Err(Error::InvalidRecord { reason }) => reason,
+        other => panic!("expected InvalidRecord, got {other:?}"),
+    };
+    let b = || FixtureBuilder::new(history().records).system_at(14);
+    assert!(refused(b().derived_carried(P0, 11, 13)).contains("changes between 11 and 13"));
+    assert!(refused(b().derived_at(P0, 10)).contains("does not exist at 10"));
+    assert!(refused(b().derived_at(I0, 15)).contains("system at 14"));
+    assert!(refused(b().derived_carried(I0, 9, 8)).contains("written at 9, replay_from 8"));
+}
+
+/// Plan (recovery step 1): the catalog checks of kind 5 entries, `components` and the
+/// pre-replay lease's derived term.
+#[test]
+fn plan_checks_and_counts_persisted_entries() {
+    let vfs = fixture(&derived_fixture(), 1);
+    let p = recovery::plan(&shared(&vfs)).unwrap();
+    assert_eq!(p.report.components, 1 + 3 + 2);
+    assert_eq!(p.report.min_replay_from, Timestamp::new(9));
+    assert_eq!(p.pre_replay_lease(None), Some(FILE_ID_LEASE + 2));
+    assert_eq!(
+        p.pre_replay_lease(Some(1 << 40)),
+        Some(FILE_ID_LEASE + 4 + 2)
+    );
+
+    // A manifest whose kind 5 entry predates its representation, or that lacks an entry for
+    // a representation of the catalog, is a corrupted manifest (P3: a structure violation,
+    // not a derived content failure).
+    let AnyManifest::V2(chosen) = newest(&vfs) else {
+        panic!()
+    };
+    let install = |m: &nexdb_log::manifest::ManifestV2| {
+        let vfs = fixture(&derived_fixture(), 1);
+        let mut f = vfs.create(&manifest_name(m.n)).unwrap();
+        f.append(&m.encode().unwrap()).unwrap();
+        f.sync().unwrap();
+        vfs.sync_dir().unwrap();
+        match recovery::plan(&shared(&vfs)) {
+            Err(Error::CheckpointCorrupted { file, reason }) => {
+                assert_eq!(file, manifest_name(m.n));
+                reason
+            }
+            other => panic!("expected CheckpointCorrupted, got {:?}", other.map(|_| ())),
+        }
+    };
+    let mut early = chosen.clone();
+    early.n = 2;
+    let Some(DerivedState::Persisted(e)) = early.derived.get_mut(&I0) else {
+        panic!()
+    };
+    e.replay_from = Timestamp::new(6);
+    assert_eq!(
+        install(&early),
+        "derived entry Index(IndexId(0)): replay_from 6 before its creation at 7"
+    );
+    let mut stranger = chosen.clone();
+    stranger.n = 2;
+    let entry = stranger.derived.remove(&I0).unwrap();
+    stranger
+        .derived
+        .insert(RepKey::Index(IndexId::new(5)), entry);
+    assert!(install(&stranger).contains("of the catalog has no derived entry"));
+    // At its creation exactly is valid.
+    let mut at_creation = chosen;
+    at_creation.n = 2;
+    let Some(DerivedState::Persisted(e)) = at_creation.derived.get_mut(&I0) else {
+        panic!()
+    };
+    e.replay_from = Timestamp::new(7);
+    let vfs = fixture(&derived_fixture(), 1);
+    let mut f = vfs.create(&manifest_name(2)).unwrap();
+    f.append(&at_creation.encode().unwrap()).unwrap();
+    f.sync().unwrap();
+    vfs.sync_dir().unwrap();
+    assert_eq!(
+        recovery::plan(&shared(&vfs))
+            .unwrap()
+            .manifest
+            .min_replay_from(),
+        Timestamp::new(7)
+    );
+}
+
+/// A [`FullStateTarget`] with persisted derived components at given points per table,
+/// recording what replay validated and applied.
+struct Routing {
+    inner: FullStateTarget,
+    derived: Vec<(TableId, Timestamp)>,
+    validated: Vec<u64>,
+    /// `(ts, prevs all None)`.
+    applied: Vec<(u64, bool)>,
+}
+
+impl ReplayTarget for Routing {
+    fn replay_from(&self, table: TableId) -> Option<Timestamp> {
+        self.inner.replay_from(table)
+    }
+
+    fn derived_replay_from(&self, table: TableId) -> Option<Timestamp> {
+        self.derived
+            .iter()
+            .filter(|(t, _)| *t == table)
+            .map(|(_, r)| *r)
+            .min()
+    }
+
+    fn create_table(&mut self, def: &TableDef, ts: Timestamp) -> Result<(), Error> {
+        self.inner.create_table(def, ts)
+    }
+
+    fn validate(
+        &mut self,
+        ts: Timestamp,
+        record: &CommitRecord,
+    ) -> Result<Result<Vec<Option<OwnedPrev>>, String>, Error> {
+        self.validated.push(ts.get());
+        self.inner.validate(ts, record)
+    }
+
+    fn apply(&mut self, record: &CommitRecord, prevs: &[Option<OwnedPrev>]) -> Result<(), Error> {
+        assert_eq!(prevs.len(), record.mutations.len());
+        self.applied
+            .push((record.commit_ts.get(), prevs.iter().all(Option::is_none)));
+        self.inner.apply(record, prevs)
+    }
+}
+
+fn route(vfs: &SimVfs, derived: Vec<(TableId, Timestamp)>) -> (Routing, recovery::Replayed) {
+    let mut p = recovery::plan(&shared(vfs)).unwrap();
+    let inner = FullStateTarget::open(&mut p, vfs).unwrap();
+    let mut target = Routing {
+        inner,
+        derived,
+        validated: Vec::new(),
+        applied: Vec::new(),
+    };
+    let replayed = recovery::replay(vfs, &mut p, &mut target, InvalidRecordPolicy::Fail).unwrap();
+    (target, replayed)
+}
+
+/// Replay routing (Phase 14 spec): a record is validated only when one of its tables applies
+/// it, and applied when a table or a persisted derived component over one of its tables
+/// needs it; a derived-only record carries `prevs` that are all `None`; the WAL is read from
+/// the lowest derived point; the meta state (`next_sequence` rises only for table-applied
+/// mutations) equals the model's.
+#[test]
+fn replay_routes_records_to_derived_components() {
+    let records = history().records;
+    let expected = model(&records, 18);
+    let vfs = fixture(&derived_fixture(), 1);
+    let (target, replayed) = route(
+        &vfs,
+        vec![(t(0), Timestamp::new(9)), (t(1), Timestamp::new(12))],
+    );
+    // 10 (t0) and 12 (t0, t1) only for the index on t0 (the projection on t1 is at 12); 14
+    // (t2, its table at 14) nowhere; 15–18 for their tables.
+    assert_eq!(target.validated, [15, 16, 17, 18]);
+    let derived_only: Vec<u64> = target
+        .applied
+        .iter()
+        .filter(|a| !target.validated.contains(&a.0))
+        .map(|a| a.0)
+        .collect();
+    assert_eq!(derived_only, [10, 12]);
+    assert_eq!(
+        target.applied.iter().map(|a| a.0).collect::<Vec<_>>(),
+        [10, 12, 15, 16, 17, 18]
+    );
+    // 10 and 12 delete rows (validated, their `prevs` would name them): not validated, all
+    // `None`.
+    assert!(target.applied[..2].iter().all(|a| a.1), "prevs all None");
+    assert_eq!(replayed.replayed, 9, "records 10..=18");
+    assert_eq!(replayed.visible_ts, Timestamp::new(18));
+    assert_eq!(replayed.meta, expected.meta());
+    assert_eq!(target.inner.into_state(&replayed), expected);
+
+    // The default `derived_replay_from` (no derived components): the same WAL is read, the
+    // tables apply what they need, nothing else is applied.
+    let (target, replayed) = route(&vfs, Vec::new());
+    assert_eq!(target.validated, [15, 16, 17, 18]);
+    assert_eq!(
+        target.applied.iter().map(|a| a.0).collect::<Vec<_>>(),
+        [15, 16, 17, 18]
+    );
+    assert_eq!(replayed.meta, expected.meta());
+
+    // A derived component ahead of its table: records the table applies are validated once,
+    // whatever the derived point.
+    let vfs = fixture(
+        &FixtureBuilder::new(records.clone())
+            .system_at(14)
+            .table_at(t(0), 8)
+            .derived_at(I0, 12),
+        1,
+    );
+    let (target, replayed) = route(&vfs, vec![(t(0), Timestamp::new(12))]);
+    assert_eq!(target.validated, [10, 12, 15, 16, 17, 18]);
+    assert_eq!(
+        target.applied.iter().map(|a| a.0).collect::<Vec<_>>(),
+        [10, 12, 15, 16, 17, 18]
+    );
+    assert_eq!(replayed.meta, expected.meta());
+}
+
+/// A `MirroredDurable` over a database with persisted derived entries recovers the model,
+/// re-persists them as `rebuild-required` and deletes their files; a crash at every operation
+/// of that recovery recovers the same state.
+#[test]
+fn a_full_state_recovery_releases_persisted_derived_entries() {
+    let records = history().records;
+    let vfs = fixture(&derived_fixture(), 1);
+    let db = open(&vfs).unwrap();
+    assert_eq!(db.state(), &model(&records, 18));
+    assert!(db.recovery_report().checkpointed);
+    assert!(db.recovery_report().derived_loaded.is_empty());
+    drop(db);
+    let AnyManifest::V2(m) = newest(&vfs) else {
+        panic!()
+    };
+    assert!(
+        m.derived
+            .values()
+            .all(|s| *s == DerivedState::RebuildRequired)
+    );
+    assert!(
+        vfs.list()
+            .unwrap()
+            .iter()
+            .all(|n| !n.ends_with(".seg") && !n.ends_with(".idx")),
+        "derived files deleted"
+    );
+    crash_every_operation(
+        || fixture(&derived_fixture(), 5),
+        open,
+        &model(&records, 18),
+    );
 }

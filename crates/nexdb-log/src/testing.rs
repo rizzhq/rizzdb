@@ -12,11 +12,14 @@ use nexdb_core::{Error, Result, RowChunk, TableId, Timestamp};
 use crate::checkpoint::CHECKPOINT_MAGIC;
 use crate::codec::{FORMAT_1, Writer, encode_record_as};
 use crate::components::{TableFileHeader, TableFileWriter, write_system_file};
-use crate::files::{FILE_ID_LEASE, FileId, corrupted};
+use crate::files::{
+    FILE_ID_LEASE, FileId, FileKind, FileRef, HEADER_LEN, SMALL_FOOTER_LEN, SmallFooter, corrupted,
+    encode_header, file_name,
+};
 use crate::history::CatalogHistory;
 use crate::manifest::{
-    DerivedState, FullStateEntry, Manifest, ManifestV2, RepKey, SystemEntry, TableComponent,
-    checkpoint_name, manifest_name,
+    DerivedEntry, DerivedState, FullStateEntry, Manifest, ManifestV2, RepKey, SystemEntry,
+    TableComponent, checkpoint_name, manifest_name,
 };
 use crate::record::Record;
 use crate::recovery::{FullStateTarget, plan};
@@ -180,22 +183,104 @@ pub fn manifest_state_without_lsm_rows(vfs: &Arc<dyn Vfs>) -> Result<(ManifestV2
     Ok((manifest, target.into_loaded()))
 }
 
+/// Writes the file of a persisted derived entry for a [`FixtureBuilder`] (Phase 14): file `id`
+/// of kind [`RepKey::file_kind`] for representation `key`, from `state`, the model at the
+/// entry's `written_at` (`state.visible_ts`), which holds the representation's definition and
+/// its table's rows. The file is synced; the builder syncs the directory. The real encoders
+/// (segment and index files) live above `nexdb-log`, which passes them in; the default is
+/// [`write_placeholder_derived_file`].
+pub type DerivedFileFn =
+    dyn Fn(&dyn Vfs, FileId, RepKey, &DurableState) -> Result<FileRef> + Send + Sync;
+
+/// The derived file writer of a [`FixtureBuilder`].
+#[derive(Clone)]
+struct DerivedFiles(Arc<DerivedFileFn>);
+
+impl std::fmt::Debug for DerivedFiles {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DerivedFiles(..)")
+    }
+}
+
+/// A placeholder derived file (fixtures that exercise `nexdb-log` only, which never decodes
+/// derived files): the 16-byte header of the key's kind, a body of `written_at` and the
+/// representation id, and a 32-byte footer whose last four bytes are the CRC of the first 28
+/// (the `FileRef::footer_crc`): a [`crate::files::SmallFooter`] for an index file, the
+/// segment footer's layout (`meta_offset | meta_len | meta_crc | reserved | "NXSF" |
+/// footer_crc`, the body as its meta region) for a segment file. Synced.
+///
+/// # Errors
+///
+/// I/O errors.
+pub fn write_placeholder_derived_file(
+    vfs: &dyn Vfs,
+    id: FileId,
+    key: RepKey,
+    state: &DurableState,
+) -> Result<FileRef> {
+    let kind = key.file_kind();
+    let mut body = Writer::new();
+    body.u64(state.visible_ts.get());
+    body.u32(match key {
+        RepKey::Projection(p) => p.get(),
+        RepKey::Index(i) => i.get(),
+    });
+    let body = body.into_bytes();
+    let header = encode_header(kind, id);
+    let footer: [u8; SMALL_FOOTER_LEN] = match kind {
+        FileKind::Index => SmallFooter {
+            body_len: body.len() as u64,
+            count: 0,
+            body_crc: crc32c::crc32c_append(crc32c::crc32c(&header), &body),
+        }
+        .encode(),
+        _ => {
+            let mut f = [0u8; SMALL_FOOTER_LEN];
+            f[0..8].copy_from_slice(&(HEADER_LEN as u64).to_le_bytes());
+            f[8..16].copy_from_slice(&(body.len() as u64).to_le_bytes());
+            f[16..20].copy_from_slice(&crc32c::crc32c(&body).to_le_bytes());
+            f[24..28].copy_from_slice(b"NXSF");
+            let crc = crc32c::crc32c(&f[..28]);
+            f[28..32].copy_from_slice(&crc.to_le_bytes());
+            f
+        }
+    };
+    let mut file = vfs.create(&file_name(id, kind))?;
+    file.append(&header)?;
+    file.append(&body)?;
+    file.append(&footer)?;
+    file.sync()?;
+    Ok(FileRef {
+        id,
+        len: (HEADER_LEN + body.len() + SMALL_FOOTER_LEN) as u64,
+        footer_crc: u32::from_le_bytes(footer[28..32].try_into().expect("4 bytes")),
+    })
+}
+
 /// Writes format 2 databases whose components sit at chosen replay points, with their files
 /// and WAL segments from a record list (review 13a-9): the recovery matrix's fixtures.
 ///
 /// `records[i]` must have `commit_ts == i + 1`. The system component is at `system_at`; every
 /// table created at or before it is at `system_at` unless set otherwise
 /// ([`FixtureBuilder::table_at`], [`FixtureBuilder::table_carried`]); its file holds the
-/// table's rows at `written_at` and its entry the `next_sequence` at `replay_from`. The WAL
-/// holds the records from `min_replay_from + 1` (or [`FixtureBuilder::wal_from`]) to the
-/// end (or [`FixtureBuilder::wal_through`]). Records beyond every component's point are
-/// written as they are, valid or not (bad-record fixtures).
+/// table's rows at `written_at` and its entry the `next_sequence` at `replay_from`. Every
+/// projection and index of the catalog at `system_at` is `rebuild-required` (kind 4) unless
+/// persisted ([`FixtureBuilder::derived_at`], [`FixtureBuilder::derived_carried`], Phase 14):
+/// then its entry is kind 5 at `replay_from` with a file written from the model at
+/// `written_at` by [`FixtureBuilder::derived_files`]' writer. The WAL holds the records from
+/// `min_replay_from + 1` (persisted derived entries included, or
+/// [`FixtureBuilder::wal_from`]) to the end (or [`FixtureBuilder::wal_through`]). Records
+/// beyond every component's point are written as they are, valid or not (bad-record
+/// fixtures).
 #[derive(Clone, Debug)]
 pub struct FixtureBuilder {
     records: Vec<Record>,
     system_at: u64,
     /// `table → (written_at, replay_from)`.
     tables: BTreeMap<TableId, (u64, u64)>,
+    /// Persisted derived entries: `key → (written_at, replay_from)`.
+    derived: BTreeMap<RepKey, (u64, u64)>,
+    derived_files: DerivedFiles,
     wal_from: Option<u64>,
     wal_through: Option<u64>,
     per_segment: usize,
@@ -211,6 +296,8 @@ impl FixtureBuilder {
             records,
             system_at: 0,
             tables: BTreeMap::new(),
+            derived: BTreeMap::new(),
+            derived_files: DerivedFiles(Arc::new(write_placeholder_derived_file)),
             wal_from: None,
             wal_through: None,
             per_segment: 4,
@@ -239,6 +326,30 @@ impl FixtureBuilder {
     #[must_use]
     pub fn table_carried(mut self, table: TableId, written_at: u64, replay_from: u64) -> Self {
         self.tables.insert(table, (written_at, replay_from));
+        self
+    }
+
+    /// Representation `key` persisted (kind 5) at `replay_from`, its file written there
+    /// (Phase 14).
+    #[must_use]
+    pub fn derived_at(mut self, key: RepKey, replay_from: u64) -> Self {
+        self.derived.insert(key, (replay_from, replay_from));
+        self
+    }
+
+    /// Representation `key` persisted with its entry raised: its file written at
+    /// `written_at`, its entry at `replay_from` (no mutation of its table may lie in between;
+    /// Phase 14's `Raise`).
+    #[must_use]
+    pub fn derived_carried(mut self, key: RepKey, written_at: u64, replay_from: u64) -> Self {
+        self.derived.insert(key, (written_at, replay_from));
+        self
+    }
+
+    /// The writer of persisted derived files (default [`write_placeholder_derived_file`]).
+    #[must_use]
+    pub fn derived_files(mut self, writer: Arc<DerivedFileFn>) -> Self {
+        self.derived_files = DerivedFiles(writer);
         self
     }
 
@@ -290,7 +401,9 @@ impl FixtureBuilder {
     ///
     /// `InvalidRecord` for records that are not dense from 1, a record up to a component's
     /// point that fails validation, a table point before its creation, or a carried table
-    /// mutated between its two points; I/O errors.
+    /// mutated between its two points; a derived point before its representation's creation,
+    /// above `system_at`, with `written_at > replay_from`, or with its table mutated in between;
+    /// the derived file writer's and I/O errors.
     pub fn write(&self, vfs: &dyn Vfs) -> Result<ManifestV2> {
         let invalid = |reason: String| Error::InvalidRecord { reason };
         if let Some((i, r)) = self
@@ -310,7 +423,7 @@ impl FixtureBuilder {
             .collect();
         points.extend(self.tables.iter().map(|(t, p)| (*t, *p)));
         let mut models: BTreeMap<u64, DurableState> = BTreeMap::new();
-        for &(w, r) in points.values() {
+        for &(w, r) in points.values().chain(self.derived.values()) {
             for at in [w, r] {
                 if let std::collections::btree_map::Entry::Vacant(e) = models.entry(at) {
                     e.insert(model_at(&self.records, ts(at))?);
@@ -385,16 +498,46 @@ impl FixtureBuilder {
             };
             tables.insert(table, TableComponent::FullState(entry));
         }
-        vfs.sync_dir()?;
 
         let catalog = history.meta_at(ts(self.system_at));
-        let derived: BTreeMap<RepKey, DerivedState> = catalog
+        let mut derived: BTreeMap<RepKey, DerivedState> = catalog
             .projections
             .keys()
             .map(|&id| RepKey::Projection(id))
             .chain(catalog.indexes.keys().map(|&id| RepKey::Index(id)))
             .map(|k| (k, DerivedState::RebuildRequired))
             .collect();
+        for (&key, &(written_at, replay_from)) in &self.derived {
+            if written_at > replay_from || replay_from > self.system_at {
+                return Err(invalid(format!(
+                    "{key:?}: written at {written_at}, replay_from {replay_from}, system at {}",
+                    self.system_at
+                )));
+            }
+            let written = &models[&written_at];
+            let table = match key {
+                RepKey::Projection(p) => written.projections.get(&p).map(|(d, _)| d.table),
+                RepKey::Index(i) => written.indexes.get(&i).map(|(d, _)| d.table),
+            }
+            .ok_or_else(|| invalid(format!("{key:?} does not exist at {written_at}")))?;
+            let at_replay = &models[&replay_from].tables[&table];
+            let at_write = &written.tables[&table];
+            if at_write.rows != at_replay.rows || at_write.next_sequence != at_replay.next_sequence
+            {
+                return Err(invalid(format!(
+                    "{key:?}: table {table} changes between {written_at} and {replay_from}"
+                )));
+            }
+            let file = (self.derived_files.0)(vfs, allocate(), key, written)?;
+            derived.insert(
+                key,
+                DerivedState::Persisted(DerivedEntry {
+                    replay_from: ts(replay_from),
+                    file,
+                }),
+            );
+        }
+        vfs.sync_dir()?;
         let manifest = ManifestV2 {
             n: self.manifest_n,
             checkpoint_ts: ts(self.system_at),

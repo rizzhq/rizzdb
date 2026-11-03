@@ -30,6 +30,11 @@ const KIND_SYSTEM: u8 = 1;
 const KIND_FULL_STATE: u8 = 2;
 const KIND_LSM: u8 = 3;
 const KIND_DERIVED: u8 = 4;
+/// Kind 5, persisted derived (Phase 14 spec, "Manifest entry kind 5"): a 13b binary refuses it
+/// as unknown (`Unsupported`).
+const KIND_PERSISTED: u8 = 5;
+/// The highest entry kind this binary knows.
+const KIND_LAST: u8 = KIND_PERSISTED;
 /// Fixed part of a manifest: magic, `n`, `checkpoint_ts`, `next_file_id`, `entry_count`.
 const FIXED_LEN: usize = 8 + 8 + 8 + 8 + 4;
 const FILE_REF_LEN: usize = 8 + 8 + 4;
@@ -270,7 +275,8 @@ impl TableComponent {
     }
 }
 
-/// A derived representation (Phase 13: projections and indexes, rebuilt after recovery).
+/// A derived representation (projections and indexes; Phase 13: rebuilt after recovery,
+/// Phase 14: persisted or rebuilt).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RepKey {
     /// `rep = 1`.
@@ -286,22 +292,69 @@ impl RepKey {
             RepKey::Index(id) => (2, id.get()),
         }
     }
+
+    fn decode(rep: u8, id: u32) -> std::result::Result<Self, String> {
+        match rep {
+            1 => Ok(RepKey::Projection(ProjectionId::new(id))),
+            2 => Ok(RepKey::Index(IndexId::new(id))),
+            _ => Err(format!("derived entry: unknown rep {rep}")),
+        }
+    }
+
+    /// The kind of the representation's persisted file: a segment file for a projection, an
+    /// index file for an index (Phase 14).
+    pub const fn file_kind(self) -> FileKind {
+        match self {
+            RepKey::Projection(_) => FileKind::Segment,
+            RepKey::Index(_) => FileKind::Index,
+        }
+    }
+}
+
+/// A persisted derived component (kind 5, Phase 14): its file is a valid state of the
+/// representation at `replay_from` (Phase 14 invariant P1), and the WAL after `replay_from`
+/// is retained for it (P2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DerivedEntry {
+    /// WAL records with `commit_ts > replay_from` are replayed into the representation; at
+    /// most the manifest's `checkpoint_ts`.
+    pub replay_from: Timestamp,
+    /// The `.seg` (projection) or `.idx` (index) file.
+    pub file: FileRef,
 }
 
 /// The durable state of a derived representation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DerivedState {
-    /// No persisted state: rebuilt through the Phase 11 handover after recovery (`state = 1`).
-    /// Such entries never hold the WAL.
+    /// Kind 4: no persisted state; rebuilt through the Phase 11 handover after recovery
+    /// (`state = 1`). Such entries never hold the WAL (Phase 14 invariant P2).
     RebuildRequired,
+    /// Kind 5 (Phase 14): a persisted file and its replay point; holds the WAL (P2).
+    Persisted(DerivedEntry),
+}
+
+impl DerivedState {
+    /// The persisted entry, if any.
+    pub const fn persisted(&self) -> Option<&DerivedEntry> {
+        match self {
+            DerivedState::RebuildRequired => None,
+            DerivedState::Persisted(e) => Some(e),
+        }
+    }
+
+    /// The persisted entry's `replay_from`; `None` for `rebuild-required`.
+    pub fn replay_from(&self) -> Option<Timestamp> {
+        self.persisted().map(|e| e.replay_from)
+    }
 }
 
 /// A format 2 manifest: the database's components with their files and replay points.
 ///
 /// Invariants (checked by [`ManifestV2::encode`] and [`ManifestV2::decode_checked`]): the
 /// system entry's `replay_from` is `checkpoint_ts`; every encoded system and full-state entry
-/// names a file; every file id is in `1..next_file_id` and referenced once; LSM trees satisfy
-/// the level rules.
+/// names a file; every file id (derived files included) is in `1..next_file_id` and
+/// referenced once; LSM trees satisfy the level rules; a persisted derived entry's
+/// `replay_from` is at most `checkpoint_ts` (Phase 14 invariant P3).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ManifestV2 {
     /// Manifest number (equals the file name's).
@@ -406,7 +459,7 @@ fn unsupported_entry(body: &[u8]) -> Option<String> {
         let kind_version = r.u8().ok()?;
         let len = r.u32().ok()? as usize;
         r.bytes(len).ok()?;
-        if !(KIND_SYSTEM..=KIND_DERIVED).contains(&kind) {
+        if !(KIND_SYSTEM..=KIND_LAST).contains(&kind) {
             return Some(format!("entry {i}: unknown kind {kind}"));
         }
         if kind_version != ENTRY_KIND_VERSION {
@@ -654,10 +707,18 @@ impl ManifestV2 {
             let mut body = Writer::new();
             body.u8(rep);
             body.u32(id);
-            body.u8(match state {
-                DerivedState::RebuildRequired => 1,
-            });
-            put_entry(&mut w, KIND_DERIVED, ENTRY_KIND_VERSION, &body.into_bytes());
+            let kind = match state {
+                DerivedState::RebuildRequired => {
+                    body.u8(1);
+                    KIND_DERIVED
+                }
+                DerivedState::Persisted(e) => {
+                    body.u64(e.replay_from.get());
+                    put_file_ref(&mut body, &e.file);
+                    KIND_PERSISTED
+                }
+            };
+            put_entry(&mut w, kind, ENTRY_KIND_VERSION, &body.into_bytes());
         }
         seal(w)
     }
@@ -671,11 +732,13 @@ impl ManifestV2 {
     /// rules"): length ≤ 64 MiB; magic and CRC; `n` equals the name; known kind and
     /// `kind_version`; entries consumed exactly; exactly one system entry, first, with
     /// `replay_from == checkpoint_ts`; table entries (kinds 2 and 3) before derived entries,
-    /// tables strictly ascending by id, derived strictly ascending by `(rep, id)`; every system
-    /// and full-state entry names a file; every file id in `1..next_file_id` and referenced
-    /// once; LSM trees: `level_count` in `1..=7`, level 0 `max_ts` non-increasing, levels ≥ 1
+    /// tables strictly ascending by id, derived entries (kinds 4 and 5 together) strictly
+    /// ascending by `(rep, id)`, so each key once; every system and full-state entry names a
+    /// file; every file id (derived files included) in `1..next_file_id` and referenced once;
+    /// LSM trees: `level_count` in `1..=7`, level 0 `max_ts` non-increasing, levels ≥ 1
     /// sorted by `min_key` with `max_key[i] < min_key[i+1]`, every run `min_key ≤ max_key` and
-    /// `min_ts ≤ max_ts ≤ replay_from`.
+    /// `min_ts ≤ max_ts ≤ replay_from`; a kind 5 entry's `replay_from ≤ checkpoint_ts`
+    /// (Phase 14 spec, "Manifest entry kind 5").
     pub fn decode_checked(name: &str, data: &[u8]) -> std::result::Result<Self, String> {
         if data.len() > MAX_MANIFEST_LEN {
             return Err(format!("length {} above 64 MiB", data.len()));
@@ -706,7 +769,7 @@ impl ManifestV2 {
             let bytes = r
                 .bytes(len)
                 .map_err(|_| at("body_len exceeds the manifest".to_owned()))?;
-            if !(KIND_SYSTEM..=KIND_DERIVED).contains(&kind) {
+            if !(KIND_SYSTEM..=KIND_LAST).contains(&kind) {
                 return Err(at(format!("unknown kind {kind}")));
             }
             if kind_version != ENTRY_KIND_VERSION {
@@ -778,17 +841,19 @@ impl ManifestV2 {
                 _ => {
                     let rep = b.u8().map_err(at)?;
                     let id = b.u32().map_err(at)?;
-                    let state = b.u8().map_err(at)?;
+                    let state = if kind == KIND_DERIVED {
+                        match b.u8().map_err(at)? {
+                            1 => DerivedState::RebuildRequired,
+                            s => return Err(at(format!("derived entry: unknown state {s}"))),
+                        }
+                    } else {
+                        DerivedState::Persisted(DerivedEntry {
+                            replay_from: Timestamp::new(b.u64().map_err(at)?),
+                            file: get_file_ref(&mut b).map_err(at)?,
+                        })
+                    };
                     consumed(&b)?;
-                    let key = match rep {
-                        1 => RepKey::Projection(ProjectionId::new(id)),
-                        2 => RepKey::Index(IndexId::new(id)),
-                        _ => return Err(at(format!("derived entry: unknown rep {rep}"))),
-                    };
-                    let state = match state {
-                        1 => DerivedState::RebuildRequired,
-                        _ => return Err(at(format!("derived entry: unknown state {state}"))),
-                    };
+                    let key = RepKey::decode(rep, id).map_err(at)?;
                     if system.is_none() {
                         return Err(at("system entry not first".to_owned()));
                     }
@@ -837,6 +902,18 @@ impl ManifestV2 {
             }
             check_component(c)?;
         }
+        // Phase 14 invariant P3: a derived point never exceeds the system's, so no truncation
+        // can drop a record a derived file needs.
+        for (key, state) in &self.derived {
+            if let Some(r) = state.replay_from()
+                && r > self.checkpoint_ts
+            {
+                return Err(format!(
+                    "derived entry {key:?}: replay_from {r} above checkpoint_ts {}",
+                    self.checkpoint_ts
+                ));
+            }
+        }
         let mut seen = std::collections::HashSet::new();
         for (_, f) in self.files() {
             if f.id.0 == 0 {
@@ -855,23 +932,50 @@ impl ManifestV2 {
         Ok(())
     }
 
-    /// The oldest replay point over the system and table components: WAL replay starts after
-    /// it, and segments are retained back to it. Derived `rebuild-required` entries never hold
-    /// the WAL (ADR 0018).
+    /// The oldest replay point over the system, table and **persisted** derived components:
+    /// WAL replay starts after it, and segments are retained back to it. Derived
+    /// `rebuild-required` entries never hold the WAL (ADR 0018 as amended by Phase 14;
+    /// Phase 14 invariant P2).
     pub fn min_replay_from(&self) -> Timestamp {
         self.tables
             .values()
             .map(TableComponent::replay_from)
+            .chain(self.derived.values().filter_map(DerivedState::replay_from))
             .fold(self.system.replay_from, Timestamp::min)
     }
 
-    /// Every file the manifest references with its kind: system, full-state and run files.
+    /// The highest replay point over the system, table and persisted derived components: a
+    /// record at or below it is held by some durable component and cannot be dropped (13a's
+    /// `StopBefore` rule; derived points never exceed `checkpoint_ts`, so including them
+    /// changes nothing, Phase 14 invariant P3).
+    pub fn max_replay_from(&self) -> Timestamp {
+        self.tables
+            .values()
+            .map(TableComponent::replay_from)
+            .chain(self.derived.values().filter_map(DerivedState::replay_from))
+            .fold(self.system.replay_from, Timestamp::max)
+    }
+
+    /// The persisted derived entries (kind 5) with their keys.
+    pub fn persisted_derived(&self) -> impl Iterator<Item = (RepKey, &DerivedEntry)> + '_ {
+        self.derived
+            .iter()
+            .filter_map(|(k, s)| s.persisted().map(|e| (*k, e)))
+    }
+
+    /// Every file the manifest references with its kind: system, full-state and run files, and
+    /// the segment and index files of persisted derived entries (Phase 14: cleanup,
+    /// `retire_replaced`, the orphan scan and the "referenced once" rule see them).
     pub fn files(&self) -> impl Iterator<Item = (FileKind, FileRef)> + '_ {
         self.system
             .file
             .into_iter()
             .map(|f| (FileKind::System, f))
             .chain(self.tables.values().flat_map(TableComponent::files))
+            .chain(
+                self.persisted_derived()
+                    .map(|(k, e)| (k.file_kind(), e.file)),
+            )
     }
 }
 

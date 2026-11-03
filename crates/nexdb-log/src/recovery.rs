@@ -56,7 +56,9 @@ pub struct RecoveryReport {
     pub upgraded: bool,
     /// The oldest replay point of the chosen manifest's components.
     pub min_replay_from: Timestamp,
-    /// Components of the chosen manifest: the system component and the table components.
+    /// Components of the chosen manifest: the system component, the table components and the
+    /// persisted derived components (kind 5, Phase 14; `rebuild-required` entries are not
+    /// components with state).
     pub components: usize,
     /// Orphans (unreferenced id-named files below `next_file_id`) recovery deleted.
     pub orphans_deleted: Vec<String>,
@@ -73,6 +75,23 @@ pub struct RecoveryReport {
     /// Spills skipped during replay because the pre-replay lease ran out (13b; always 0 in
     /// 13a, which has no spilling component).
     pub spill_lease_exhausted: u64,
+    /// Representations loaded from their persisted files and attached at open (Phase 14,
+    /// recovery steps 2 and 7). Filled by the engine.
+    pub derived_loaded: Vec<RepKey>,
+    /// Representations rebuilt through the handover after open, with the reason:
+    /// "rebuild-required", "created in the tail", "file check", "replay panic" or "settle
+    /// read error" (Phase 14 invariant P3). Filled by the engine.
+    pub derived_rebuilt: Vec<(RepKey, String)>,
+    /// Bytes of segment and index files read by the loads.
+    pub derived_bytes_read: u64,
+    /// Bytes of segment and index files written by the re-persist.
+    pub derived_bytes_written: u64,
+    /// Loaded dirty-set rows of indexes settled at the end of replay (Phase 14 decision 9).
+    pub settle_rows: u64,
+    /// Time spent loading derived files, in nanoseconds.
+    pub load_nanos: u64,
+    /// Time spent settling loaded dirty sets, in nanoseconds.
+    pub settle_nanos: u64,
 }
 
 /// What a stop-before recovery lost (Phase 13a spec, "The operator option").
@@ -233,9 +252,23 @@ pub fn validate_commit_rows<L: RowLookup + ?Sized>(
 }
 
 /// The receiver of replayed records: the engine's authorities, or a [`FullStateTarget`].
+///
+/// **Routing** (Phase 14 spec, "Replay routing"): a commit record at `ts` is validated iff
+/// some mutation's table has `replay_from < ts`, and applied iff that holds or some
+/// mutation's table has [`ReplayTarget::derived_replay_from`] `< ts`; a record applied only for
+/// derived components gets `prevs` that are all `None` (each of its records is at or below its
+/// table's `replay_from`, so it was validated when the table applied it).
 pub trait ReplayTarget {
     /// The `replay_from` of `table`'s component, or `None` if it has none yet.
     fn replay_from(&self, table: TableId) -> Option<Timestamp>;
+
+    /// The lowest `replay_from` of the persisted derived components (projections and indexes
+    /// loaded from kind 5 entries) over `table`, if any (Phase 14). The default, `None`, is for
+    /// targets without derived components ([`FullStateTarget`], test targets).
+    fn derived_replay_from(&self, table: TableId) -> Option<Timestamp> {
+        let _ = table;
+        None
+    }
 
     /// A replayed `CreateTable` at `ts` for a table the manifest does not name: create an empty
     /// component with `replay_from = ts` (ADR 0018).
@@ -262,7 +295,9 @@ pub trait ReplayTarget {
     ) -> Result<std::result::Result<Vec<Option<OwnedPrev>>, String>>;
 
     /// Applies the mutations of `record` that belong to tables whose `replay_from < ts`
-    /// (13b's LSM target may flush inline here, hence `Result`).
+    /// (13b's LSM target may flush inline here, hence `Result`), and gives the record to the
+    /// derived components whose `replay_from < ts` (Phase 14; `prevs` are all `None` when no
+    /// table applies).
     ///
     /// # Errors
     ///
@@ -342,10 +377,11 @@ impl RecoveryPlan {
         c
     }
 
-    /// The size of the pre-replay lease (review 13a-2.4): `FILE_ID_LEASE + 4 × ⌈replay_bytes /
-    /// spill_unit⌉` (`FILE_ID_LEASE` alone without a spilling component), or `None` when no
-    /// extension is written: on the upgrade path, or when replay reads no record bytes (a
-    /// clean reopen writes nothing).
+    /// The size of the pre-replay lease (review 13a-2.4; Phase 14 recovery step 1):
+    /// `FILE_ID_LEASE + 4 × ⌈replay_bytes / spill_unit⌉ + (persisted derived entries)`
+    /// (the spill term only with a spilling component; the re-persist writes at most one file
+    /// per persisted representation), or `None` when no extension is written: on the upgrade
+    /// path, or when replay reads no record bytes (a clean reopen writes nothing).
     pub fn pre_replay_lease(&self, spill_unit: Option<u64>) -> Option<u64> {
         if self.upgrading() || self.replay_bytes == 0 {
             return None;
@@ -353,7 +389,8 @@ impl RecoveryPlan {
         let spills = spill_unit
             .filter(|u| *u > 0)
             .map_or(0, |u| self.replay_bytes.div_ceil(u).saturating_mul(4));
-        Some(FILE_ID_LEASE.saturating_add(spills))
+        let derived = self.manifest.persisted_derived().count() as u64;
+        Some(FILE_ID_LEASE.saturating_add(spills).saturating_add(derived))
     }
 
     /// The meta state at the chosen manifest's `checkpoint_ts`: the history's catalog there,
@@ -375,8 +412,9 @@ impl RecoveryPlan {
 /// file (`FileRef` checks, `body_crc`, decode rules, `replay_from == checkpoint_ts`) and checks
 /// the entries against the history: every table the history created at or before
 /// `checkpoint_ts` has a table entry with `replay_from` at or above its creation, every table
-/// entry is such a table, and every projection and index has a derived entry (and no other
-/// derived entry exists). For format 1 it loads the P0 checkpoint into `legacy` and
+/// entry is such a table, and every projection and index has exactly one derived entry, kind 4
+/// or 5 (and no other derived entry exists), a kind 5 entry with `replay_from` at or above
+/// the representation's creation (Phase 14). For format 1 it loads the P0 checkpoint into `legacy` and
 /// synthesizes the format 2 manifest ("Upgrade"). Pending loss reports are read.
 ///
 /// # Errors
@@ -440,7 +478,7 @@ pub fn plan(vfs: &Arc<dyn Vfs>) -> Result<RecoveryPlan> {
         newer_files,
         upgraded: legacy_present,
         min_replay_from: manifest.min_replay_from(),
-        components: 1 + manifest.tables.len(),
+        components: 1 + manifest.tables.len() + manifest.persisted_derived().count(),
         truncated: pending.first().map(|p| p.truncation.clone()),
         lost_files,
         ..RecoveryReport::default()
@@ -484,19 +522,35 @@ fn check_entries(m: &ManifestV2, history: &CatalogHistory) -> Result<()> {
             "entry for table {t}, which the catalog does not have"
         ));
     }
-    let reps: BTreeSet<RepKey> = catalog
+    // Every representation of the catalog with its creation timestamp.
+    let reps: BTreeMap<RepKey, Timestamp> = catalog
         .projections
-        .keys()
-        .map(|&id| RepKey::Projection(id))
-        .chain(catalog.indexes.keys().map(|&id| RepKey::Index(id)))
+        .iter()
+        .map(|(&id, (_, created))| (RepKey::Projection(id), *created))
+        .chain(
+            catalog
+                .indexes
+                .iter()
+                .map(|(&id, (_, created))| (RepKey::Index(id), *created)),
+        )
         .collect();
-    if let Some(r) = reps.iter().find(|r| !m.derived.contains_key(r)) {
+    if let Some(r) = reps.keys().find(|r| !m.derived.contains_key(r)) {
         return fail(format!("{r:?} of the catalog has no derived entry"));
     }
-    if let Some(r) = m.derived.keys().find(|r| !reps.contains(r)) {
+    if let Some(r) = m.derived.keys().find(|r| !reps.contains_key(r)) {
         return fail(format!(
             "derived entry {r:?}, which the catalog does not have"
         ));
+    }
+    // Phase 14: a persisted state cannot predate its representation (P3: a manifest-structure
+    // violation, not a derived content failure).
+    for (key, e) in m.persisted_derived() {
+        if e.replay_from < reps[&key] {
+            return fail(format!(
+                "derived entry {key:?}: replay_from {} before its creation at {}",
+                e.replay_from, reps[&key]
+            ));
+        }
     }
     Ok(())
 }
@@ -608,10 +662,13 @@ enum RecordFailure {
 /// stand where the history has one); a later catalog record is pushed to the history and a
 /// `CreateTable` creates the target's component; a commit record is validated by the target
 /// once (if any mutation's table has `replay_from < ts`) and applied with the returned
-/// `prev`s. `next_txn_id` is raised for every replayed commit, a table's `next_sequence` for
-/// every applied mutation (ADR 0018: above every replayed `RowId`). After the
-/// last record every component's `replay_from` must be at or below it (or equal to the start
-/// if nothing was replayed).
+/// `prev`s, or, if no table needs it but a persisted derived component over one of its tables
+/// does ([`ReplayTarget::derived_replay_from`] `< ts`, Phase 14), applied unvalidated with
+/// `prev`s all `None`. `next_txn_id` is raised for every replayed commit, a table's
+/// `next_sequence` for every table-applied mutation (ADR 0018: above every replayed `RowId`).
+/// The start is the manifest's `min_replay_from`, persisted derived entries included. After
+/// the last record every component's `replay_from` (persisted derived entries included) must
+/// be at or below it (or equal to the start if nothing was replayed).
 ///
 /// # Errors
 ///
@@ -627,13 +684,9 @@ pub fn replay(
 ) -> Result<Replayed> {
     let from = plan.manifest.min_replay_from();
     let checkpoint_ts = plan.manifest.checkpoint_ts;
-    // The highest durable replay point: a record at or below it cannot be dropped.
-    let max_replay_from = plan
-        .manifest
-        .tables
-        .values()
-        .map(TableComponent::replay_from)
-        .fold(plan.manifest.system.replay_from, Timestamp::max);
+    // The highest durable replay point: a record at or below it cannot be dropped. Persisted
+    // derived points are at most `checkpoint_ts` (P3), so `StopBefore` is unchanged by them.
+    let max_replay_from = plan.manifest.max_replay_from();
     let mut meta = plan.history.meta_at(from);
     meta.next_txn_id = plan.next_txn_id;
     for (t, c) in &plan.manifest.tables {
@@ -702,6 +755,11 @@ pub fn replay(
                 .tables
                 .iter()
                 .map(|(t, c)| (format!("table {t}"), c.replay_from())),
+        )
+        .chain(
+            plan.manifest
+                .persisted_derived()
+                .map(|(k, e)| (format!("{k:?}"), e.replay_from)),
         );
     for (component, replay_from) in components {
         if replay_from > end {
@@ -780,6 +838,16 @@ fn replay_record(
                     .validate(ts, c)
                     .map_err(RecordFailure::Fatal)?
                     .map_err(RecordFailure::Rule)?;
+                target.apply(c, &prevs).map_err(RecordFailure::Fatal)?;
+            } else if c
+                .mutations
+                .iter()
+                .any(|m| target.derived_replay_from(m.table).is_some_and(|r| r < ts))
+            {
+                // Phase 14 replay routing: only derived components need the record. Every
+                // table holds it already, so it was validated when they applied it (at commit
+                // or in an earlier recovery); nothing is validated and `prevs` are all `None`.
+                let prevs = vec![None; c.mutations.len()];
                 target.apply(c, &prevs).map_err(RecordFailure::Fatal)?;
             }
             // `next_txn_id` for every replayed commit, `next_sequence` for every applied
