@@ -971,7 +971,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 | 5b | Handover, generic over a `SyncBuild` trait (build at `Tb`, catch up outside, attach ≤ N with the lifecycle-before-`applied` order), backoff and `Failed`, the bounded re-attach wait for forced queries; tested with the test-only writer; loom `handover_attach_misses_no_commit`, `reattach_never_mixes_roots` | Exit criterion 6 (framework part) | 5a | Reviewed | 5b9f66b, 2d7b021 |
 | 6 | Projections switch to synchronous on the delta log: `ProjectionShared`/`ProjectionWriter` (a `SyncWriter` + `SyncBuild`), root reads, tiered run merges in the task, compaction and rewrite swaps with follower registration and O(1) install, `reclaimable_at` rewrite trigger, `pin_at_or_above_horizon`, `EngineInner::version_horizon` (set by `gc()`), asynchronous cancellation flag, `Pending` removed, projection config (compaction threshold, `RunMergePolicy`), projection exempt work removed; fresh-snapshot differential (column), panic injection, swap, saturation, cancellation, reclamation and parked-reader tests; loom `delta_append_is_published_whole`, `generation_swap_loses_no_append`, `loom_read_guard/projection.rs` | Exit criteria 1, 2, 3, 5, 6, 7 (projections) | 3, 5b | Reviewed | f4eb227, 4ae6d0d, 6ddf16f |
 | 7 | Indexes switch to synchronous on the persistent root: `IndexRoot`, `IndexShared`, `IndexWriter` (`ValueCodes`, `LatestValues`, sorted-set `dirty_values`), per-row prune (root batch, keep-sets, install ≤ N codes and ≤ 64 containers with in-row cursor), GC through the index maintenance mutex (`try_lock`) with yields, size-triggered prune at the fresh `version_horizon`, index exempt work removed; fresh-snapshot differential (index), panic injection, differential port, skip and hot-row tests, parked reader; loom `index_root_capture_is_atomic`, `per_row_prune_skips_rows_changed_after_capture`, `loom_read_guard/index.rs` | Exit criteria 1, 2, 4, 5, 6 (index) | 1, 5b; 6 for `version_horizon` | Reviewed | 49d82f3, 3658c33, 5dd5a21, 6ddf16f |
-| 8 | Lock-hold invariant and measurement: `exempt_work` API removed; `work_bound.rs` with `SyncStats` maxima (incl. hot row); stress test; both latency runs with outputs and control run; memory figure (`nexdb-memory`); crash loop, process-kill test, 10-minute correctness run; `docs/experiments/phase-11-results.md`; ADR 0016/0019 amendment notes | Exit criteria 8, 9, 10, 11 | 6, 7 | Pending | |
+| 8 | Lock-hold invariant and measurement: `exempt_work` API removed; `work_bound.rs` with `SyncStats` maxima (incl. hot row); stress test; both latency runs with outputs and control run; memory figure (`nexdb-memory`); crash loop, process-kill test, 10-minute correctness run; `docs/experiments/phase-11-results.md`; ADR 0016/0019 amendment notes | Exit criteria 8, 9, 10, 11 | 6, 7 | Implemented | 4f57745, 477b3de |
 
 **Parallelism** (file-disjoint sets; the review gate of development process step 3 still
 reviews items one at a time in the table's order):
@@ -1292,6 +1292,53 @@ the work item becomes `Reviewed`.
 | 6 | agent code review | 4 (low) `wait_for_coverage` on a `Failed` projection panics (`lib.rs:943`, `1011-1017`) | Fixed in 6ddf16f: `Failed` filter as for indexes; test `waiting_for_a_failed_projection_returns_false` |
 | 7 | agent code review | 5 (low) the automatic index path waits for a re-attach (`index.rs:1034-1052`) | Fixed in 6ddf16f: `Txn::try_index_lookup`/`try_index_scan`, `Reader::try_index_scan` used by the automatic planner; tested in `panic_injection_disconnects_and_rebuilds_the_index`; item 7 note replaced |
 | 6, 7 | agent code review | 6 (medium) tests: attached representations must stay attached in panic-free differentials; saturation test; split-row test | Fixed in 6ddf16f: assertions in `fresh_snapshots_are_covered_{projection,index}` (index: only after `RebuildIndex`); tests of findings 1 and 2 |
+
+**Item 8** (lock-hold invariant and measurement; each point decided by agent judgment
+(delegated 2026-11-02)):
+
+- `Timed::exempt_work`, the exempt counters and `LockStatsSnapshot::max_exempt_work` are
+  deleted; the bench's `LockLine` lost its exempt column.
+- `tests/work_bound.rs` asserts every `SyncStats` install maximum (`max_attach_records`,
+  `max_follower_tail`, `max_seal`, `max_run_install`, `max_prune_install`) in `1..=N` and
+  `max_prune_containers` in `1..=64`, with N = 1 024 and with `work_batch = 7`, and no forced
+  registration or attach. The handover tail and the follower tail are non-empty only when
+  commits race the install, so one phase of the workload commits single-row updates from a
+  second thread while the main thread rebuilds the index, compacts and forces rewrites,
+  until both tails were non-empty at least once (not deterministic, bounded to 200 rounds).
+  `Registry` non-vacuity has its own test (more than N expired read-write pins excluded by
+  GC under a `SimClock`: full batches of N). The hot-row test was already there (item 7).
+- The stress test of exit criteria 1 and 7 is `projection_scans_under_concurrency`, now with
+  an index on the category column (writers change categories) and forced index lookups and
+  facet counts beside the forced column scans at every fresh snapshot; it also requires 20
+  prune installs. The index stress test with rebuild requests stays as it was.
+- Measurement hooks (lock statistics on only, clock reads allowed as measurement):
+  `SyncStats::{applies, apply_mutations, apply_nanos}` per kind (`[projection, index]`; the
+  mutations are the record's, one table in the bench), `seals`, `run_merges_by_tier`,
+  `commit_waits` and `maintenance_waits` (log2 histograms of committers' commit-mutex waits;
+  a wait is attributed to maintenance when `maintenance_holds`, odd while an install holds the
+  section, was odd before the wait or changed during it), and `maintenance_active` /
+  `maintenance_episodes` (a follower registered until its install; an index prune pass from
+  its first install), which the latency run reads around each `commit()` to split commit
+  latency into windows. `IndexStats::{apply_commits, apply_nodes, apply_containers}`
+  replace the Phase 10 `bitmap_clones`/`dirty_clones`.
+- `Engine::index_dirty_len` (public) and `Engine::rewrite_projection` (hidden: a rewrite at
+  the version horizon GC last pruned at, whatever the rule says; the heavy run forces one per
+  second and the work-bound test uses it under commits).
+- Heavy run (`--maintenance heavy`): besides the spec's rewrite and compaction every second
+  and 10 % hot updates, read-only pins are rolled every second and kept 20 s, and 12 000 rows
+  are updated under the first pin before the run, so D stays above 10 000 rows (at 1 M rows
+  the size trigger `max(4 096, rows / 8)` never fires, so GC's 100 ms passes are the prune
+  passes). Control run: `--representations 0` (no projection, no index; readers do point
+  reads only).
+- `nexdb-experiment new-values --commits N`: single-row inserts with a new indexed value each,
+  for finding 3 of the code review of items 6 and 7.
+- The process-kill test's child now creates a projection and an index (timestamps 2 and 3)
+  and waits for both to attach in every run, and the parent checks the rebuilt
+  representations after every recovery: before item 8 it had none, although the spec's
+  recovery section says the test exercises attached representations. The crash loop already
+  had both.
+- Results: [Phase 11 results](../experiments/phase-11-results.md). Every target is met;
+  the memory rise of the correctness run persists (see the results).
 
 **Code review of items 6 and 7** (fixes; each point decided by agent judgment (delegated
 2026-11-02)):
