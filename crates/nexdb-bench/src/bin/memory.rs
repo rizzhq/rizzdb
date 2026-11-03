@@ -1,6 +1,9 @@
 //! `nexdb-memory [--rows N]`: V4 (Phase 7 spec, "Memory (V4)"). Live heap bytes from a counting
 //! global allocator, minus the simulated file system's bytes, after each stage.
 //!
+//! `nexdb-memory larger-than-memory --dir D [--budget-mib 64] [--data-mib 256] [--seconds 300]
+//! [--commit-rate R] [--seed X]`: the Phase 13b 4× memory run ([`nexdb_bench::ltm`]).
+//!
 //! `nexdb-memory --workload S [--rows N]`: runs the correctness workload for `S` seconds and
 //! samples live heap, simulated file system bytes and the projection delta every 30 s, to tell
 //! heap growth from allocator fragmentation in long runs.
@@ -82,6 +85,32 @@ fn main() {
             .and_then(|i| args.get(i + 1))
     };
     let rows: i64 = flag("--rows").map_or(1_000_000, |v| v.parse().expect("rows"));
+    if args.get(1).map(String::as_str) == Some("larger-than-memory") {
+        let mib = |name: &str, default: u64| {
+            flag(name).map_or(default, |v| v.parse::<u64>().expect("MiB")) << 20
+        };
+        let budget = mib("--budget-mib", 64);
+        let opts = nexdb_bench::ltm::LtmOptions {
+            dir: flag("--dir").expect("--dir <empty directory>").into(),
+            budget,
+            data: flag("--data-mib").map_or(4 * budget, |v| v.parse::<u64>().expect("MiB") << 20),
+            workload: Duration::from_secs(flag("--seconds").map_or(300, |v| v.parse().expect("s"))),
+            commit_rate: flag("--commit-rate").map_or(2_000.0, |v| v.parse().expect("rate")),
+            seed: flag("--seed").map_or(1, |v| v.parse().expect("seed")),
+        };
+        let report = nexdb_bench::ltm::larger_than_memory(&opts, &live);
+        println!("larger-than-memory {opts:?}: {report:#?}");
+        let ok = report.heap_violations.0 == 0 && report.metadata_max.1 <= report.metadata_max.0;
+        println!(
+            "verdict: {}",
+            if ok {
+                "within bounds"
+            } else {
+                "BOUND EXCEEDED"
+            }
+        );
+        return;
+    }
     if let Some(seconds) = flag("--workload") {
         workload(rows, seconds.parse().expect("seconds"));
         return;

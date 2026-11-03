@@ -97,6 +97,10 @@ pub(crate) struct StorageCounters {
     pub flushes: StdAtomicU64,
     pub flush_failures: StdAtomicU64,
     pub compactions: StdAtomicU64,
+    /// Bytes of the run files installed flushes wrote (measurement: write amplification).
+    pub flush_bytes: StdAtomicU64,
+    /// Bytes of the run files installed compactions wrote (trivial moves write none).
+    pub compaction_bytes: StdAtomicU64,
     pub run_merges: StdAtomicU64,
     pub corrupt_trees: StdAtomicU64,
     pub age_freezes: StdAtomicU64,
@@ -156,6 +160,10 @@ pub struct LsmStats {
     pub flush_failures: u64,
     /// Compactions installed.
     pub compactions: u64,
+    /// Bytes of the run files installed flushes wrote (exit criterion 9: write amplification).
+    pub flush_bytes: u64,
+    /// Bytes of the run files installed compactions wrote (trivial moves write none).
+    pub compaction_bytes: u64,
     /// Memtable run merges installed.
     pub run_merges: u64,
     /// Trees whose compaction met corrupt data and stopped (`corrupt_trees`).
@@ -201,6 +209,8 @@ impl StorageCounters {
             flushes: self.flushes.load(RELAXED),
             flush_failures: self.flush_failures.load(RELAXED),
             compactions: self.compactions.load(RELAXED),
+            flush_bytes: self.flush_bytes.load(RELAXED),
+            compaction_bytes: self.compaction_bytes.load(RELAXED),
             run_merges: self.run_merges.load(RELAXED),
             corrupt_trees: self.corrupt_trees.load(RELAXED),
             age_freezes: self.age_freezes.load(RELAXED),

@@ -221,12 +221,22 @@ fn main() {
             let n = i64::try_from(arg("--commits", 1_000_000)).expect("commits");
             experiments::new_values(n);
         }
+        Some("lsm-reads") => {
+            let ops = usize::try_from(arg("--ops", 20_000)).expect("ops");
+            for storage in [nexdb_txn::RowStorage::Reference, nexdb_txn::RowStorage::Lsm] {
+                experiments::lsm_reads(rows(), ops, seed, storage);
+            }
+        }
+        Some("help-tail") => {
+            let n = usize::try_from(arg("--commits", 3_000_000)).expect("commits");
+            experiments::help_tail(n, seed);
+        }
         Some("correctness") => correctness(),
         Some("crash") => crash(),
         Some("recovery") => recovery(),
         _ => {
             eprintln!(
-                "usage: nexdb-experiment correctness|crash|recovery|v1|v2|v3|latency|commit-disk|new-values [--dir D] [--checkpoints 0|1] [--paced-seconds S] [--rate R] [--rows N] [--seconds S] [--iterations K] [--commit-rate R] [--seed X] [--storage lsm|reference] [--lsm standard|tiny] [--lock-stats 0|1] [--maintenance standard|heavy] [--representations 0|1] [--segment-size BYTES]"
+                "usage: nexdb-experiment correctness|crash|recovery|v1|v2|v3|latency|commit-disk|new-values|lsm-reads|help-tail [--ops N] [--commits N] [--dir D] [--checkpoints 0|1] [--paced-seconds S] [--rate R] [--rows N] [--seconds S] [--iterations K] [--commit-rate R] [--seed X] [--storage lsm|reference] [--lsm standard|tiny] [--lock-stats 0|1] [--maintenance standard|heavy] [--representations 0|1] [--segment-size BYTES]"
             );
             std::process::exit(2);
         }

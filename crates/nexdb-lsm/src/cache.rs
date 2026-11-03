@@ -71,6 +71,15 @@ pub struct CacheStats {
     pub bytes: u64,
     /// Blocks held.
     pub blocks: u64,
+    /// Point lookups of the runs reading through this cache whose key was inside a run's key
+    /// range, so its Bloom filter was probed (exit criterion 9).
+    pub filter_probes: u64,
+    /// Probes the filter answered "absent" (the run was skipped).
+    pub filter_negatives: u64,
+    /// Probes the filter passed but the run had no entry of the key at or below the read
+    /// timestamp: the false positives, counted from above (a key whose only versions are newer
+    /// than the read also counts).
+    pub filter_false_positives: u64,
 }
 
 /// A sharded LRU cache of decoded data blocks with byte charges.
@@ -81,6 +90,9 @@ pub struct BlockCache {
     misses: AtomicU64,
     evictions: AtomicU64,
     inserts: AtomicU64,
+    filter_probes: AtomicU64,
+    filter_negatives: AtomicU64,
+    filter_false_positives: AtomicU64,
     /// Returns true where a lookup is forbidden (the engine's commit section; debug builds
     /// assert it is false at every `get` and `insert`).
     forbidden: Option<fn() -> bool>,
@@ -116,6 +128,9 @@ impl BlockCache {
             misses: AtomicU64::new(0),
             evictions: AtomicU64::new(0),
             inserts: AtomicU64::new(0),
+            filter_probes: AtomicU64::new(0),
+            filter_negatives: AtomicU64::new(0),
+            filter_false_positives: AtomicU64::new(0),
             forbidden: None,
         }
     }
@@ -220,7 +235,23 @@ impl BlockCache {
             inserts: self.inserts.load(Ordering::Relaxed),
             bytes,
             blocks,
+            filter_probes: self.filter_probes.load(Ordering::Relaxed),
+            filter_negatives: self.filter_negatives.load(Ordering::Relaxed),
+            filter_false_positives: self.filter_false_positives.load(Ordering::Relaxed),
         }
+    }
+
+    /// Counts a Bloom filter probe of a run reading through this cache (measurement).
+    pub(crate) fn count_filter_probe(&self, passed: bool) {
+        self.filter_probes.fetch_add(1, Ordering::Relaxed);
+        if !passed {
+            self.filter_negatives.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Counts a probe that passed the filter but found no entry (measurement).
+    pub(crate) fn count_filter_false_positive(&self) {
+        self.filter_false_positives.fetch_add(1, Ordering::Relaxed);
     }
 
     /// The capacity of one shard in charged bytes.
