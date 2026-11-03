@@ -66,6 +66,7 @@ fn assert_rows_equal(engine: &Engine, state: &DurableState) {
     for (id, t) in &state.tables {
         let rows: BTreeMap<RowId, (Timestamp, Row)> = engine
             .latest_versions(*id)
+            .unwrap()
             .into_iter()
             .map(|(rid, ts, row)| (rid, (ts, row)))
             .collect();

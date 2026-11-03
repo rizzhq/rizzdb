@@ -282,7 +282,7 @@ pub(crate) fn write_full_state(
     )?;
     writer.push_all(|after| {
         files.before_read();
-        Ok(authority.scan_chunk(pin_ts, after, batch))
+        authority.scan_chunk(pin_ts, after, batch)
     })?;
     files.note_buffered(writer.max_buffered());
     let file = writer.finish()?;
@@ -302,15 +302,15 @@ pub(crate) fn scan_in_chunks(
     authority: &(impl Authority + ?Sized),
     ts: Timestamp,
     batch: usize,
-) -> Vec<(RowId, Row)> {
+) -> Result<Vec<(RowId, Row)>> {
     let mut rows = Vec::new();
     let mut after = None;
     loop {
-        let chunk = authority.scan_chunk(ts, after, batch);
+        let chunk = authority.scan_chunk(ts, after, batch)?;
         rows.extend(chunk.rows.into_iter().map(|(id, _, row)| (id, row)));
         match chunk.resume_after {
             Some(id) => after = Some(id),
-            None => return rows,
+            None => return Ok(rows),
         }
     }
 }
@@ -367,6 +367,14 @@ pub(crate) fn assert_outside_commit_section() {
 }
 
 /// One table's authoritative rows (ADR 0013), in its Phase 10 shape.
+///
+/// **Reads are fallible** (Phase 13b, item 1): `get`, `get_by_key`, `key_owner`, `scan_chunk`,
+/// `scan`, `scan_key_range`, `retained_values` and `latest` return `Result`. An LSM authority
+/// reads run files and fails with `Error::Io` or `Error::StorageCorrupted`; the reference and
+/// columnar authorities never fail. A read error never poisons the engine: callers propagate it
+/// (a `Txn` read after its read guard's leave check, so an excluded pin still reports
+/// `SnapshotTooOld` first), count it as a failed build attempt, end an index prune pass at it,
+/// or fail the checkpoint with it.
 pub trait Authority: Send + Sync {
     /// `[lower, applied_through]`; `lower` never above the GC horizon (ADR 0017).
     fn coverage(&self) -> SnapshotInterval;
@@ -375,29 +383,66 @@ pub trait Authority: Send + Sync {
     /// Whether the authority applies updates and deletes; when it does not, `Txn::update` and
     /// `Txn::delete` fail with `Error::Unsupported` at operation time.
     fn supports_updates(&self) -> bool;
+    /// The admission check of a commit that writes this table, run by `Txn::commit`'s
+    /// `prepare` before the commit mutex is taken (Phase 13b spec, "Fallible reads and
+    /// errors", review 13b-19): an error fails the commit with nothing written and nothing
+    /// poisoned. The LSM authority fails fast with `StorageCorrupted` once a tree of the table
+    /// is corrupt (13b item 6). Default: always admitted.
+    ///
+    /// # Errors
+    ///
+    /// Why the commit cannot proceed (`StorageCorrupted`, `Io`, `WriteStalled`).
+    fn admit_write(&self) -> Result<()> {
+        Ok(())
+    }
     /// Applies one table's mutations of a commit (possibly none), in commit order, and
     /// advances `applied_through` to `commit_ts`. Infallible. Each mutation carries the
     /// superseded version's length and key ([`Applied::prev`]).
     fn apply(&self, commit_ts: Timestamp, mutations: &[Applied<'_>]);
     /// The row `id` visible at a covered snapshot `ts`.
-    fn get(&self, ts: Timestamp, id: RowId) -> Option<Row>;
+    ///
+    /// # Errors
+    ///
+    /// A storage read failed (`Io`, `StorageCorrupted`); see the trait documentation.
+    fn get(&self, ts: Timestamp, id: RowId) -> Result<Option<Row>>;
     /// The row holding `key` visible at a covered snapshot `ts`.
-    fn get_by_key(&self, ts: Timestamp, key: &Value) -> Option<(RowId, Row)>;
+    ///
+    /// # Errors
+    ///
+    /// As [`Authority::get`]; an LSM authority also returns `SnapshotTooOld` for a reader
+    /// whose versions a compaction dropped (Phase 13b spec, "Read paths").
+    fn get_by_key(&self, ts: Timestamp, key: &Value) -> Result<Option<(RowId, Row)>>;
     /// The row holding `key` visible at covered snapshot `ts` (uniqueness at insert time,
     /// without cloning the row).
-    fn key_owner(&self, ts: Timestamp, key: &Value) -> Option<RowId>;
+    ///
+    /// # Errors
+    ///
+    /// As [`Authority::get`].
+    fn key_owner(&self, ts: Timestamp, key: &Value) -> Result<Option<RowId>>;
     /// Walks at most `max` row chains after `after` (in `RowId` order) under one lock hold
     /// (`max` items) and returns the rows visible at covered snapshot `ts`.
-    fn scan_chunk(&self, ts: Timestamp, after: Option<RowId>, max: usize) -> RowChunk;
+    ///
+    /// # Errors
+    ///
+    /// As [`Authority::get`].
+    fn scan_chunk(&self, ts: Timestamp, after: Option<RowId>, max: usize) -> Result<RowChunk>;
     /// Every row visible at a covered snapshot `ts`, in `RowId` order: [`Authority::scan_chunk`]
     /// in chunks of [`WORK_BOUND`], releasing the lock between chunks.
-    fn scan(&self, ts: Timestamp) -> Vec<(RowId, Row)> {
+    ///
+    /// # Errors
+    ///
+    /// The first error of a chunk read.
+    fn scan(&self, ts: Timestamp) -> Result<Vec<(RowId, Row)>> {
         scan_in_chunks(self, ts, WORK_BOUND)
     }
     /// Rows visible at a covered snapshot `ts` with key in a non-empty `range`, in key order.
     /// Chunked internally: at most the authority's batch of keys walked per hold, resumed
     /// after the last key.
-    fn scan_key_range(&self, ts: Timestamp, range: &KeyRange) -> Vec<(RowId, Row)>;
+    ///
+    /// # Errors
+    ///
+    /// As [`Authority::get`].
+    fn scan_key_range(&self, ts: Timestamp, range: &KeyRange) -> Result<Vec<(RowId, Row)>>;
     /// One GC step at `horizon` (ADR 0006, Phase 10 incremental GC): raises the coverage
     /// lower bound to `horizon`, then processes at most `max` change-list entries at or below
     /// it under one lock hold, reclaiming versions no snapshot at or above `horizon` can see.
@@ -421,13 +466,17 @@ pub trait Authority: Send + Sync {
     /// (`None`, 1 item): the caller leaves it alone. Rows the authority no longer holds are
     /// omitted from [`RetainedBatch::rows`] (1 item each). No row is cloned (review of items
     /// 6b–10, finding 5).
+    ///
+    /// # Errors
+    ///
+    /// As [`Authority::get`].
     fn retained_values(
         &self,
         horizon: Timestamp,
         column: ColumnId,
         rows: &[RowId],
         max: usize,
-    ) -> RetainedBatch;
+    ) -> Result<RetainedBatch>;
 
     // Durability (Phase 13a spec, "Authority trait"; ADR 0013).
 
@@ -471,16 +520,20 @@ pub trait Authority: Send + Sync {
     /// order, read in chunks at `applied_through`. Unpinned: only for an authority no commit
     /// or GC step changes meanwhile (unit tests); the engine's `latest_versions` reads from a
     /// pin instead (review finding 3).
-    fn latest(&self) -> Vec<(RowId, Timestamp, Row)> {
+    ///
+    /// # Errors
+    ///
+    /// The first error of a chunk read.
+    fn latest(&self) -> Result<Vec<(RowId, Timestamp, Row)>> {
         let ts = self.coverage().upper;
         let mut rows = Vec::new();
         let mut after = None;
         loop {
-            let chunk = self.scan_chunk(ts, after, WORK_BOUND);
+            let chunk = self.scan_chunk(ts, after, WORK_BOUND)?;
             rows.extend(chunk.rows);
             match chunk.resume_after {
                 Some(id) => after = Some(id),
-                None => return rows,
+                None => return Ok(rows),
             }
         }
     }

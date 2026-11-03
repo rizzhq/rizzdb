@@ -493,10 +493,10 @@ impl<'e> Txn<'e> {
     }
 
     /// The overlaid row with this id.
-    fn overlaid(&self, authority: &dyn Authority, t: TableId, id: RowId) -> Option<Row> {
+    fn overlaid(&self, authority: &dyn Authority, t: TableId, id: RowId) -> Result<Option<Row>> {
         match self.writes.get(&(t, id)) {
-            Some(WriteOp::Insert(row) | WriteOp::Update(row, _)) => Some(row.clone()),
-            Some(WriteOp::Delete(..)) => None,
+            Some(WriteOp::Insert(row) | WriteOp::Update(row, _)) => Ok(Some(row.clone())),
+            Some(WriteOp::Delete(..)) => Ok(None),
             None => authority.get(self.snapshot.read_ts, id),
         }
     }
@@ -510,17 +510,16 @@ impl<'e> Txn<'e> {
         authority: &dyn Authority,
         t: TableId,
         id: RowId,
-    ) -> Option<(Row, Option<u32>)> {
-        match self.writes.get(&(t, id)) {
+    ) -> Result<Option<(Row, Option<u32>)>> {
+        Ok(match self.writes.get(&(t, id)) {
             Some(WriteOp::Insert(row)) => Some((row.clone(), None)),
             Some(WriteOp::Update(row, len)) => Some((row.clone(), Some(*len))),
             Some(WriteOp::Delete(..)) => None,
-            None => {
-                let row = authority.get(self.snapshot.read_ts, id)?;
+            None => authority.get(self.snapshot.read_ts, id)?.map(|row| {
                 let len = encoded_len(&row);
-                Some((row, Some(len)))
-            }
-        }
+                (row, Some(len))
+            }),
+        })
     }
 
     /// The overlaid row holding `key` in primary-key column `pk`: the committed row holding it
@@ -532,9 +531,9 @@ impl<'e> Txn<'e> {
         t: TableId,
         pk: ColumnId,
         key: &Value,
-    ) -> Option<(RowId, Row)> {
+    ) -> Result<Option<(RowId, Row)>> {
         let committed = authority
-            .get_by_key(self.snapshot.read_ts, key)
+            .get_by_key(self.snapshot.read_ts, key)?
             .filter(|(id, _)| !self.writes.contains_key(&(t, *id)));
         let own = self
             .writes
@@ -548,33 +547,33 @@ impl<'e> Txn<'e> {
                 }
                 _ => None,
             });
-        match (committed, own) {
+        Ok(match (committed, own) {
             (Some(c), Some(o)) => Some(if c.0 < o.0 { c } else { o }),
             (c, o) => c.or(o),
-        }
+        })
     }
 
     /// Every committed row visible at `read_ts`, read in chunks of `work_batch` rows (ADR 0019).
-    pub(crate) fn scan_committed(&self, authority: &dyn Authority) -> Vec<(RowId, Row)> {
+    pub(crate) fn scan_committed(&self, authority: &dyn Authority) -> Result<Vec<(RowId, Row)>> {
         crate::authority::scan_in_chunks(authority, self.snapshot.read_ts, self.engine.work_batch())
     }
 
     /// The overlaid row with this id.
     fn get_unguarded(&self, t: TableId, id: RowId) -> Result<Option<Row>> {
         let ((), authority) = self.resolve(t, |_| Ok(()))?;
-        Ok(self.overlaid(&*authority, t, id))
+        self.overlaid(&*authority, t, id)
     }
 
     /// The overlaid row with this primary key.
     fn get_by_pk_unguarded(&self, t: TableId, key: &Value) -> Result<Option<(RowId, Row)>> {
         let (pk, authority) = self.resolve(t, |def| Ok(def.primary_key))?;
-        Ok(self.overlaid_by_key(&*authority, t, pk, key))
+        self.overlaid_by_key(&*authority, t, pk, key)
     }
 
     /// The overlaid view of a table, in `RowId` order.
     fn scan_unguarded(&self, t: TableId) -> Result<Vec<(RowId, Row)>> {
         let ((), authority) = self.resolve(t, |_| Ok(()))?;
-        let committed = self.scan_committed(&*authority);
+        let committed = self.scan_committed(&*authority)?;
         Ok(overlay(committed, &self.writes, t, |_| true))
     }
 
@@ -588,7 +587,7 @@ impl<'e> Txn<'e> {
         if range.is_empty() {
             return Ok(Vec::new());
         }
-        let committed = authority.scan_key_range(self.snapshot.read_ts, range);
+        let committed = authority.scan_key_range(self.snapshot.read_ts, range)?;
         let mut rows = overlay(committed, &self.writes, t, |row| {
             range.contains(&row.values()[pk])
         });
@@ -617,7 +616,7 @@ impl<'e> Txn<'e> {
         })?;
         let key = &row.values()[pk.index()];
         let committed = authority
-            .key_owner(self.snapshot.read_ts, key)
+            .key_owner(self.snapshot.read_ts, key)?
             .filter(|id| !self.writes.contains_key(&(t, *id)))
             .filter(|_| !self.engine.config.break_uniqueness);
         let own = self
@@ -655,7 +654,7 @@ impl<'e> Txn<'e> {
         let ((pk, checked), authority) =
             self.resolve(t, |def| Ok((def.primary_key.index(), def.check_row(row))))?;
         unsupported(&*authority, t, "update")?;
-        let Some((current, prev_len)) = self.overlaid_with_prev(&*authority, t, id) else {
+        let Some((current, prev_len)) = self.overlaid_with_prev(&*authority, t, id)? else {
             return Err(Error::RowNotFound { table: t, row: id });
         };
         checked?;
@@ -687,7 +686,7 @@ impl<'e> Txn<'e> {
     fn delete_check(&self, t: TableId, id: RowId) -> Result<(Value, Option<u32>)> {
         let (pk, authority) = self.resolve(t, |def| Ok(def.primary_key.index()))?;
         unsupported(&*authority, t, "delete")?;
-        let Some((current, prev_len)) = self.overlaid_with_prev(&*authority, t, id) else {
+        let Some((current, prev_len)) = self.overlaid_with_prev(&*authority, t, id)? else {
             return Err(Error::RowNotFound { table: t, row: id });
         };
         Ok((current.values()[pk].clone(), prev_len))
@@ -740,7 +739,11 @@ impl<'e> Txn<'e> {
         };
         for ((t, id), op) in &self.writes {
             if matches!(op, WriteOp::Update(..) | WriteOp::Delete(..)) {
-                if verdict.reclaimed.is_none() && authorities[t].get(read_ts, *id).is_none() {
+                // A read error cannot answer the reclaimed check (the commit itself does not
+                // depend on it).
+                if verdict.reclaimed.is_none()
+                    && matches!(authorities[t].get(read_ts, *id), Ok(None))
+                {
                     verdict.reclaimed = Some(*id);
                 }
                 match authorities[t].changed_after(*id, read_ts) {
@@ -802,7 +805,12 @@ impl<'e> Txn<'e> {
         // The commit pipeline (Phase 10 spec, RFC question 8): `prepare` outside the commit
         // section, then `validate_and_assign`, `write` and `publish` inside it. Group commit,
         // if adopted, changes only how `write` is batched.
-        let prepared = self.prepare();
+        // `prepare` fails before the commit mutex is taken and before anything is written
+        // (Phase 13b spec, review 13b-19): the error is returned as is, nothing is poisoned.
+        let prepared = match self.prepare() {
+            Ok(prepared) => prepared,
+            Err(e) => return (Err(e), None),
+        };
         let engine = self.engine;
         let Some(mut section) = engine.committer_section() else {
             return (Err(Error::Poisoned), None);
@@ -830,9 +838,20 @@ impl<'e> Txn<'e> {
         (Ok(Some(commit_ts)), Some(decided))
     }
 
-    /// Pipeline phase 1, outside the commit section: the record's mutations and each write's
-    /// key (at the snapshot's catalog version, which the transaction's checks used).
-    fn prepare(&self) -> Prepared {
+    /// Pipeline phase 1, outside the commit section: each written table's admission check
+    /// ([`Authority::admit_write`]), then the record's mutations and each write's key (at the
+    /// snapshot's catalog version, which the transaction's checks used).
+    ///
+    /// # Errors
+    ///
+    /// An admission check's error (Phase 13b: `StorageCorrupted` for a table with a corrupt
+    /// tree, `Io`, and from item 6 `WriteStalled`). Nothing was written and the commit mutex
+    /// was not taken: the database is unchanged, and `Io` and `WriteStalled` are retryable.
+    fn prepare(&self) -> Result<Prepared> {
+        let tables: BTreeSet<TableId> = self.writes.keys().map(|(t, _)| *t).collect();
+        for t in tables {
+            self.authority_of(t).admit_write()?;
+        }
         let keys: Vec<Value> = {
             let store = self.engine.store_read();
             self.writes
@@ -872,11 +891,11 @@ impl<'e> Txn<'e> {
                 })
             })
             .collect();
-        Prepared {
+        Ok(Prepared {
             keys,
             mutations,
             prevs,
-        }
+        })
     }
 
     /// Pipeline phase 2, in the commit section: prune the recent-change table, check liveness,
@@ -1073,7 +1092,7 @@ mod loom_tests {
             });
             let read = || -> Result<Vec<(RowId, Row)>> {
                 pin.check_live()?; // enter
-                let rows = crate::authority::scan_in_chunks(&*authority, Timestamp::new(2), 1);
+                let rows = crate::authority::scan_in_chunks(&*authority, Timestamp::new(2), 1)?;
                 pin.check_live()?; // leave
                 Ok(rows)
             };

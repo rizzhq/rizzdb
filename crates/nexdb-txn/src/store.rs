@@ -264,7 +264,9 @@ impl Store {
             .iter()
             .map(|m| {
                 let authority = &self.tables[&m.table];
-                let row = authority.get(authority.coverage().upper, m.row_id)?;
+                let row = authority
+                    .get(authority.coverage().upper, m.row_id)
+                    .expect("the reference authority never fails a read")?;
                 let def = self
                     .catalog
                     .tables
@@ -465,7 +467,10 @@ mod loom_tests {
     /// row work runs after it is released.
     fn rows_at(store: &RwLock<Store>, table: u32, ts: Timestamp) -> usize {
         let authority = read(store).authority(TableId::new(table)).clone();
-        authority.scan(ts).len()
+        authority
+            .scan(ts)
+            .expect("the reference authority never fails a read")
+            .len()
     }
 
     /// (c) A reader that pinned `T` (loaded `visible_ts`) never observes a version with
@@ -663,7 +668,8 @@ mod loom_tests {
             let gc = loom::thread::spawn(move || {
                 gc_authority.prune(Timestamp::new(2), usize::MAX);
             });
-            let rows = crate::authority::scan_in_chunks(&*authority, Timestamp::new(2), 1);
+            let rows = crate::authority::scan_in_chunks(&*authority, Timestamp::new(2), 1)
+                .expect("the reference authority never fails a read");
             let expected: Vec<(RowId, Row)> = (0..2)
                 .map(|i| {
                     (

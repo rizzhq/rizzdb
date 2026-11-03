@@ -743,7 +743,7 @@ fn replay_leaves_no_superseded_versions() {
     let replayed = stats(&e);
     assert_eq!(
         replayed.0,
-        e.latest_versions(a).len(),
+        e.latest_versions(a).unwrap().len(),
         "one version per live row"
     );
     assert_eq!(replayed.0, 15);
@@ -1156,7 +1156,7 @@ fn reopen_equals_the_model_across_checkpoints_and_crashes() {
                 let mut tx = engine.begin();
                 for _ in 0..rng.random_range(1..4) {
                     let table = t(rng.random_range(0..3));
-                    let rows = engine.latest_versions(table);
+                    let rows = engine.latest_versions(table).unwrap();
                     let existing = (!rows.is_empty() && rng.random_bool(0.5))
                         .then(|| rows[rng.random_range(0..rows.len())].clone());
                     match existing {

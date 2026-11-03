@@ -229,6 +229,7 @@ fn updates_and_deletes_dirty_a_table_and_the_system_file_holds_the_history() {
     assert_eq!(sys.next_txn_id, state.next_txn_id);
     let rows: BTreeMap<RowId, (Timestamp, Row)> = e
         .latest_versions(t)
+        .unwrap()
         .into_iter()
         .map(|(id, ts, r)| (id, (ts, r)))
         .collect();
@@ -253,10 +254,10 @@ fn the_columnar_test_authority_writes_full_state_files() {
         file_id(&m0, c),
         "carried"
     );
-    let expected = e.latest_versions(c);
+    let expected = e.latest_versions(c).unwrap();
     drop(e);
     let e = Engine::open(shared(&vfs.crash(1)), config(&["c"])).unwrap();
-    assert_eq!(e.latest_versions(c), expected);
+    assert_eq!(e.latest_versions(c).unwrap(), expected);
 }
 
 /// A checkpoint that fails while writing a table file returns the error, keeps the previous

@@ -47,6 +47,9 @@ pub struct ProjectionStats {
     pub rewrites: AtomicUsize,
     /// Compaction builds cancelled by GC (asynchronous cancellation, Phase 11).
     pub cancelled_builds: AtomicUsize,
+    /// Compaction builds stopped by an authority read error (Phase 13b; the compaction is
+    /// requested again).
+    pub failed_builds: AtomicUsize,
     /// Column-path scans answered.
     pub column_scans: AtomicUsize,
     /// Column-path scans that merged a non-empty segment with delta rows.
@@ -315,9 +318,9 @@ impl SyncBuild for ProjectionBuild {
         self.shared.rep.control()
     }
 
-    fn build(&self, engine: &EngineInner, tb: Timestamp) -> Box<dyn SyncWriter> {
+    fn build(&self, engine: &EngineInner, tb: Timestamp) -> Result<Box<dyn SyncWriter>> {
         let segment = engine
-            .build_segment(&self.shared, tb, false)
+            .build_segment(&self.shared, tb, false)?
             .expect("a handover build is never cancelled");
         let delta = DeltaWriter::new(
             segment,
@@ -325,7 +328,7 @@ impl SyncBuild for ProjectionBuild {
             engine.chunk_entries(),
             engine.work_batch(),
         );
-        Box::new(ProjectionWriter {
+        Ok(Box::new(ProjectionWriter {
             shared: self.shared.clone(),
             delta,
             lower: tb,
@@ -333,7 +336,7 @@ impl SyncBuild for ProjectionBuild {
             follower: None,
             dropped: None,
             stats: self.stats.clone(),
-        })
+        }))
     }
 }
 
@@ -378,12 +381,16 @@ impl EngineInner {
     /// Builds a segment of the projection from the authority at `ts` (the caller holds a pin
     /// at `ts`), in chunks of `work_batch` rows with no lock held between them. A compaction
     /// (`cancellable`) checks `cancel_build` before every chunk and returns `None` once set.
+    ///
+    /// # Errors
+    ///
+    /// An authority read error (Phase 13b): the build stops; nothing was published.
     fn build_segment(
         &self,
         shared: &ProjectionShared,
         ts: Timestamp,
         cancellable: bool,
-    ) -> Option<std::sync::Arc<Segment>> {
+    ) -> Result<Option<std::sync::Arc<Segment>>> {
         #[allow(clippy::disallowed_methods)] // Phase 10 spec, "Clock seam": build_nanos only
         let started = std::time::Instant::now();
         let def = &shared.def;
@@ -395,10 +402,10 @@ impl EngineInner {
                 #[cfg(test)]
                 Hooks::run(&shared.hooks.compaction_chunk, self);
                 if shared.cancel_build.load(StdOrdering::Acquire) {
-                    return None;
+                    return Ok(None);
                 }
             }
-            let chunk = authority.scan_chunk(ts, after, self.work_batch());
+            let chunk = authority.scan_chunk(ts, after, self.work_batch())?;
             rows.extend(
                 chunk
                     .rows
@@ -424,7 +431,7 @@ impl EngineInner {
             u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
             Relaxed,
         );
-        Some(segment)
+        Ok(Some(segment))
     }
 
     /// One task step of a projection (the caller holds its maintenance mutex): the handover
@@ -551,6 +558,14 @@ impl EngineInner {
                 let segment = self.build_segment(shared, t, true);
                 shared.set_compaction_pin(None);
                 drop(pin);
+                let segment = match segment {
+                    Ok(segment) => segment,
+                    // A read error (Phase 13b): optional work, abandoned and requested again.
+                    Err(_) => {
+                        self.projection_stats.failed_builds.fetch_add(1, Relaxed);
+                        return abandon(requested);
+                    }
+                };
                 let Some(segment) = segment else {
                     // Cancelled by GC: optional work, requested again later.
                     shared.cancelled_at.fetch_max(t.get(), Relaxed);
@@ -968,7 +983,7 @@ impl Txn<'_> {
     ) -> Result<Batch> {
         let (def, types, position) = self.projection_query(p, filter)?;
         let rows: Vec<(RowId, Vec<Value>)> = self
-            .scan_committed(&*self.authority_of(def.table))
+            .scan_committed(&*self.authority_of(def.table))?
             .into_iter()
             .map(|(id, row)| (id, project(&def.columns, &row)))
             .filter(|(_, values)| {
