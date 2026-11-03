@@ -857,7 +857,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer
 | --- | --- | --- | --- | --- | --- |
 | 1 | `nexdb-column`: FOR-packed row ids per block in `Segment`; `SegmentBuilder` (streaming, insertion-order Text codes remapped at `finish`); `Segment::build` via the builder; `Segment::heap_bytes`; `DeltaRoot::merge_cursor`. Engine builds stream: `ProjectionBuild`, compaction `build_segment`, `IndexBuild` without collecting rows | Builder and packed-row-id proptests; `merge_cursor` proptest; existing projection, swap and index tests unchanged; a 200 000-row handover build's transient heap ≤ final representation + 2 chunks (counting allocator in `nexdb-memory` self-test) | — | Implemented | `8f39846` |
 | 2 | Segment file format (`nexdb_column::file`): `write_segment_file` (two-pass Text, from a `MergeCursor`), `load_segment_file` with S1–S12; `nexdb-column` → `nexdb-log` path dependency | Segment-file round trip, corruption and decode-rule tests (exit 1, segment part) | 1, 3 | Pending | |
-| 3 | `nexdb-log`: manifest kind 5 (`DerivedState::Persisted`, decode rules), `min_replay_from`/`files()`/`retire_replaced` with derived files, `FileKind::Segment` and `FileKind::Index`, plan checks, `ReplayTarget::derived_replay_from` and replay routing, lease term, `RecoveryReport` fields; `FixtureBuilder` writes derived entries and files | Manifest tests (exit 1, manifest part); routing unit tests (record applied only to derived; validated only for tables); retention unit test (exit 4a) | — | Pending | |
+| 3 | `nexdb-log`: manifest kind 5 (`DerivedState::Persisted`, decode rules), `min_replay_from`/`files()`/`retire_replaced` with derived files, `FileKind::Segment` and `FileKind::Index`, plan checks, `ReplayTarget::derived_replay_from` and replay routing, lease term, `RecoveryReport` fields; `FixtureBuilder` writes derived entries and files | Manifest tests (exit 1, manifest part); routing unit tests (record applied only to derived; validated only for tables); retention unit test (exit 4a) | — | Implemented | `14ebff1` |
 | 4 | Index file and writer reconstruction (`nexdb-txn`): write from `IndexRoot`, `IndexWriter::from_file` (X1–X10, inversion, `UNKNOWN`), replay-exact apply, end-of-replay settle (point reads and ordered-scan paths); `check_writer` strengthened (bits of a D row = its dirty codes; clean rows exact) and the debug assertion; index `heap_bytes` | Index-file round trip and corruption tests (exit 1, index part); replay-exact + settle proptest; settle-path equivalence | 3 | Pending | |
 | 5a | Engine checkpoint decisions and install: per-table last-mutation timestamps, `RepPersist` with epoch, the capture over `section.sync`, the decision table, install of the derived map (install check, `RepPersist` update, retirement), no-op rule, `checkpoint_flushing` | Decision-table tests (exit 2) with stub writes; work-bound test (exit 8, CI part); retention tests 4b, 4c | 3 | Pending | |
 | 5b | Representation file writes in the checkpoint (projection from `merge_cursor`, index file), `CheckpointStats` per kind, `Engine::representation_bytes`, content-equality hook in the interleaving tests | Content equality (exit 2); `CheckpointStats` vs files on disk with concurrent commits; `representation_bytes` vs the counting allocator | 2, 4, 5a | Pending | |
@@ -926,6 +926,64 @@ unless the spec fixed it.
   in `finish` fails `segments_round_trip` and `builder_equals_the_unpacked_form`; (2) letting
   the merge cursor take entries up to `ts + 1` fails `merge_cursor_equals_merge_scan`; (3) the
   self-test on the pre-item code exceeds its bound (table above).
+
+**Item 3** (`14ebff1`). Each point below is decided by agent judgment (delegated 2026-11-02)
+unless the spec fixed it.
+
+- **`FileKind::is_small()`** (system, table, index): `SmallFileWriter::create` and
+  `open_small_file` refuse `Segment` as they refuse `Run` (the segment file has its own
+  `NXSF` footer). `FileKind::ALL` has five kinds, so cleanup of retired ids, the orphan scan
+  and `holds_data` see `.seg` and `.idx` files without further change.
+- **Manifest API beside the spec's:** `DerivedEntry` and `DerivedState::Persisted` are `Copy`;
+  `DerivedState::{persisted, replay_from}`, `RepKey::file_kind` (projection → `Segment`, index →
+  `Index`), `ManifestV2::persisted_derived()` and `ManifestV2::max_replay_from()` (used by
+  `StopBefore`; its value is unchanged by derived entries, P3). `files()` lists derived files
+  after the table files, in key order. The kind 5 rule `replay_from ≤ checkpoint_ts` is checked
+  by `validate`, so `encode` refuses such a manifest too; the file id rules come from the
+  existing check over `files()`. Kind 6 and above are `Unsupported`.
+- **Install check:** no new code. `Checkpointer::install` already checks every file of
+  `next.files()` (referenced unchanged, or allocated by this checkpointer and listed), which now
+  includes derived files; `retire_replaced` retires a derived file whose entry was rewritten or
+  turned `rebuild-required`. `CheckpointStats::{segment_bytes, index_bytes}` are counted by the
+  install (the `add_file` match is exhaustive); item 5b tests them against the files on disk.
+- **Routing:** a record with a table-applied mutation is validated and applied once, as in 13a,
+  with `prevs` from `validate` (`None` for tables that skip it); the target routes each mutation
+  to its tables and loaded derived writers. Only when no table applies and some
+  `derived_replay_from(table) < ts` is `apply` called with `prevs` all `None` and no
+  validation. The "WAL ends before a component's replay point" check names derived components
+  as `Projection(..)`/`Index(..)`. Since a kind 5 point is at most the system's, the system
+  check always fires first, so the derived clause is a guard, not a separate test.
+- **Lease term:** added only where 13a writes a lease (some replay bytes, not the upgrade
+  path). `RecoveryReport::components` is `1 + tables + persisted derived entries`.
+- **`RecoveryReport` fields** are defined here and stay empty or 0 in `nexdb-log`
+  (`MirroredDurable` has no derived components); item 6 fills them.
+- **The full-state wrapper** (`Checkpointer::write_from_with`, `MirroredDurable`) still writes
+  kind 4 for every representation. When it recovers a database with kind 5 entries, it replays
+  from their point (its tables skip the records they hold), turns them `rebuild-required` and
+  deletes their files (`a_full_state_recovery_releases_persisted_derived_entries`, with a crash
+  at every operation).
+- **`FixtureBuilder`:** `derived_at(key, replay_from)`, `derived_carried(key, written_at,
+  replay_from)` and `derived_files(Arc<DerivedFileFn>)`. The writer gets the file id, the key and
+  the model at `written_at`, so it can build a real segment or index from the rows; items 2, 4
+  and 6 pass the real encoders. The default `write_placeholder_derived_file` writes a header,
+  a tag and a footer of the kind's layout, which `nexdb-log` never decodes. Derived files get
+  ids after the table files. The builder refuses `written_at > replay_from`, `replay_from >
+  system_at`, a representation that does not exist at `written_at`, and a table that changes
+  between the two points. The log-level recovery matrix gained four derived cases (behind its
+  table, at `checkpoint_ts`, ahead of its table, two at different points with a torn tail), which
+  also run with a crash at every operation.
+- **Tests:** manifest codec proptests now draw kinds 4 and 5 mixed (round trip, truncations, bit
+  flips; `min_replay_from`, `max_replay_from` and `files()` include kind 5 only).
+  `persisted_rules_are_named` crafts every kind 5 rule; `a_13b_manifest_decodes_unchanged`
+  pins the kind 4 bytes. `persisted_derived_entries_hold_the_wal_and_rebuild_required_ones_do_not`
+  covers exit 4a and the log-level part of 4b. `plan_checks_and_counts_persisted_entries` covers
+  the creation check, `components` and the lease. `replay_routes_records_to_derived_components`
+  is the routing test: delete records applied only for a derived component are not validated
+  and carry `prevs` all `None`; table records are validated once.
+- **Must-fail checks** (by hand, reverted): (1) disabling the derived-only apply branch fails
+  `replay_routes_records_to_derived_components` (derived-only records `[]` instead of `[10,
+  12]`); (2) leaving derived entries out of `min_replay_from` fails seven tests, among them the
+  retention test, the routing test and the recovery matrix.
 
 ## Review log
 
