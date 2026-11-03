@@ -1047,7 +1047,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer
 | 4 | `nexdb-lsm` `version.rs`, `iter.rs`, `flush.rs`, `compact.rs`: levels, source order checks, point and merge iterators, flush writer with the memtable drop rule, compaction picking (base-level tombstone counting, push-down), trivial move, GC compaction, stepped merge bounded by entries read and written, output splitting | Tree-level and GC-termination proptests | 2, 3 | Reviewed | 269b1d1, be12169 |
 | 5 | `LsmAuthority` (`nexdb-txn/src/lsm.rs`): root, writer, `install` mutex (O(1) swaps, retired roots dropped outside), freeze (soft `max_frozen`), apply, reads (`get_by_key` on one root with the excluded-reader rule, `retained_values` capture order), retained log with coarsening, live bytes, durability methods (`AddL0Runs` on existing entries only, the creating `Replace(LsmEntry)` for entry-less tables with `ComponentEdit::apply` changed accordingly, `installed` building the `Version` with the uninstalled runs, entry-less tables with in-memory installs), open from an entry, replay with spills (no budget or age freezes), mixed databases, per-tree compaction state; `RowStorage`, `LsmConfig`, `LockClass::Lsm`; `new_authority`; `CreateTable` storage kind with `kind_version` 2 (`nexdb-log` `codec.rs`, `record.rs`) | Authority-equivalence proptest (driving freeze, flush and compaction through the authority's test hooks); `get_by_key`, frozen-count and retained-cap tests; `ComponentEdit::apply` unit tests (`AddL0Runs` on a missing entry and `Replace(Lsm)` over an entry rejected; the creating `Replace` accepted; `AddL0Runs` skips runs the entry already names and keeps `live_bytes`/`next_sequence` at `ts <` the entry's `replay_from`); an entry-less table checkpointed, then reopened: `plan`'s entry checks pass; the dirty rule (`needs_write`, frozen, uninstalled; an empty entry-less table is dirty) and the **lost-run scenario** through the test hooks (entry-less T, capture C, in-memory flush R2 with `f2 > C`, `Replace` at C, checkpoint C2 with T otherwise clean returns `AddL0Runs { [R2], ts: C2 }`, reopen after WAL truncation reads R2's rows) | 1, 4 | Reviewed | 8c7c055, 3debe40 |
 | 6 | Storage and checkpoint tasks (`storage.rs`), started only after the re-persist: steps, shared in-progress flush, checkpoint requests for entry-less tables, memtable run-merge installs, age and budget freezes, write stall (generation condvar) with bounded help and timeout, corrupt-table fast fail, `maintain_storage`; segment-size cap; `Durable::appended_bytes`; `CheckedVfs`; loom models 1–6 | Stall, help, age-rule, corrupt-tree, `CheckedVfs` and loom rows; **LSM-vs-reference engine differential on identical histories** (needs the storage tasks); **crash at every operation of a flush** (incl. a table without an entry, and its creating checkpoint) and of a replay spill with its re-persist (incl. a table created in the replayed tail); a run flushed in memory between a creating checkpoint's capture and its install is named by the next install (deterministic hook; reopen equals the model); the **lost-run scenario** end to end (entry-less T, capture C, in-memory flush R2 with `f2 > C`, `Replace` at C, a later checkpoint C2 with T otherwise clean, WAL truncated below C2, crash at every operation from C2's capture on → recovery reads R2's rows; must fail with C2's ticket clean); a **deterministic hook between `installed`'s `Version` build and its swap** that runs a step-0 in-memory flush of the same table on another thread: the flush waits for the manifest mutex, the final root holds R2 and `uninstalled = [R2]`, reads find its rows, the next install names it (must fail with the in-memory install outside the manifest mutex); **a failed checkpoint retires no installed run**: a table whose frozen memtable `write_checkpoint` flushed with its own install, then a later table's read fails → the run file survives the next cleanup and the table reads it; an entry-less table whose checkpoint flushes ran, then the checkpoint fails → its runs stay uninstalled and readable, the next checkpoint's `Replace` names them, and the directory holds exactly the referenced files after it; exit criteria 6, 7 | 5 | Reviewed | 2604807, 904b1f2 |
-| 7 | Test campaign: model differential suites with `RowStorage::Lsm`, mixed databases, compaction crash-at-every-op scenarios, crash loop `--storage lsm` with `ShadowValidator::state_at` and install content checks, process-kill with LSM, read-error and work-bound tests, default switched to `RowStorage::Lsm` (tests pinned to the reference listed in the notes), the `NEXDB_LSM_TINY=1` CI job, correctness run | Exit criteria 1, 3, 4, 6, 10 | 6 | Pending | |
+| 7 | Test campaign: model differential suites with `RowStorage::Lsm`, mixed databases, compaction crash-at-every-op scenarios, crash loop `--storage lsm` with `ShadowValidator::state_at` and install content checks, process-kill with LSM, read-error and work-bound tests, default switched to `RowStorage::Lsm` (tests pinned to the reference listed in the notes), the `NEXDB_LSM_TINY=1` CI job, correctness run | Exit criteria 1, 3, 4, 6, 10 | 6 | Implemented | fbe7f31..f9e8ca3 |
 | 8 | Measurements: `larger-than-memory` (heap, metadata ceiling, reopen), `lsm-reads`, latency run `--storage lsm` with the anatomy of item 2a, help-path tail, write and read amplification; `docs/experiments/phase-13-results.md` | Exit criteria 5, 8, 9 | 7, 2a, 2b | Pending | |
 
 **Parallelism.** Items 2 and 3 touch disjoint files (2: `nexdb-lsm` `key`/`hash`/`bloom`/`run`
@@ -1425,6 +1425,53 @@ Clarifications made during implementation (added by implementation commits).
    block cache).
 7. **CI:** a job `lsm-tiny` runs `cargo nextest run --workspace` with `NEXDB_LSM_TINY=1`, and the
    definition of done in `AGENTS.md` lists it.
+
+8. **Results** (2026-11-03; `SimVfs`; release builds of `f9e8ca3`, the crash loops at
+   `f9e8ca31e8fdf84a1180636a1511b9c4a8e7428e`). Crash loops, seeds 1–10, 20 iterations each, 20 000
+   rows: `nexdb-experiment crash --storage lsm|reference --iterations 20 --seed <s>`. Every run
+   recovered 20/20, with every content check equal (columns: recoveries at `A` / at `A + 1`,
+   acknowledged commits, checkpoints before a halt, re-persists, installs whose durable content
+   was checked, LSM components compared with `state_at`, flushes / compactions):
+
+   | storage | seed | recovered | `A` / `A + 1` | commits | checkpoints | re-persists | installs checked | LSM components | flushes / compactions |
+   | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+   | lsm | 1 | 20/20 | 20 / 0 | 630 | 1 | 15 | 478 | 477 | 504 / 85 |
+   | lsm | 2 | 20/20 | 20 / 0 | 1171 | 2 | 19 | 881 | 879 | 925 / 167 |
+   | lsm | 3 | 20/20 | 20 / 0 | 925 | 1 | 18 | 667 | 666 | 705 / 124 |
+   | lsm | 4 | 20/20 | 20 / 0 | 926 | 2 | 18 | 673 | 671 | 708 / 127 |
+   | lsm | 5 | 20/20 | 20 / 0 | 948 | 2 | 19 | 712 | 710 | 752 / 140 |
+   | lsm | 6 | 20/20 | 20 / 0 | 1052 | 4 | 19 | 774 | 770 | 809 / 139 |
+   | lsm | 7 | 20/20 | 20 / 0 | 1050 | 1 | 19 | 775 | 774 | 806 / 139 |
+   | lsm | 8 | 20/20 | 20 / 0 | 1108 | 4 | 20 | 815 | 811 | 862 / 161 |
+   | lsm | 9 | 20/20 | 20 / 0 | 1235 | 5 | 18 | 919 | 914 | 965 / 171 |
+   | lsm | 10 | 20/20 | 20 / 0 | 855 | 5 | 17 | 612 | 607 | 648 / 118 |
+   | reference | 1 | 20/20 | 20 / 0 | 9622 | 16 | 20 | 17 | 0 | 0 / 0 |
+   | reference | 2 | 20/20 | 20 / 0 | 8266 | 22 | 20 | 23 | 0 | 0 / 0 |
+   | reference | 3 | 20/20 | 20 / 0 | 10064 | 31 | 20 | 32 | 0 | 0 / 0 |
+   | reference | 4 | 20/20 | 19 / 1 | 10593 | 30 | 20 | 31 | 0 | 0 / 0 |
+   | reference | 5 | 20/20 | 17 / 3 | 8977 | 19 | 20 | 20 | 0 | 0 / 0 |
+   | reference | 6 | 20/20 | 19 / 1 | 9767 | 15 | 20 | 16 | 0 | 0 / 0 |
+   | reference | 7 | 20/20 | 20 / 0 | 9769 | 24 | 20 | 25 | 0 | 0 / 0 |
+   | reference | 8 | 20/20 | 18 / 2 | 6997 | 11 | 20 | 12 | 0 | 0 / 0 |
+   | reference | 9 | 20/20 | 18 / 2 | 7116 | 16 | 20 | 17 | 0 | 0 / 0 |
+   | reference | 10 | 20/20 | 20 / 0 | 8594 | 16 | 20 | 17 | 0 | 0 / 0 |
+
+   The LSM runs take 34–52 s each (about 20 s of it the 1 s stall timeouts after halts); none
+   reached `A + 1` at this scale (a halt rarely lands in the WAL append among the flush and
+   compaction operations); the CI test (`crash_loop_recovers_every_time_with_lsm`, 5 000 rows,
+   8 iterations, seed 10) does: 7 at `A`, 1 at `A + 1`. Process kill with LSM
+   (`cargo nextest run -p nexdb-txn --test process_kill
+   process_kill_keeps_acknowledged_commits_with_lsm`, three runs at `f9e8ca3`, random seeds
+   2016139139569477977, 2527814409160893086, 7357304002572288515): 20/20 each, 1.9–2.2 s, the
+   reopened table holding 4–5 row runs. Correctness run (exit criterion 10, LSM tables by default,
+   standard settings, thread executor): `nexdb-experiment correctness --seconds 600` (1 M rows,
+   commit rate 2 000/s) on the item-7 tree before `fbe7f31` (same engine code; only test hooks
+   were added after): 1 181 766 commits, 1 624 shadow-oracle observations, **0 divergences**, 18
+   checkpoints, no maintenance panic. Full definition of done and `NEXDB_LSM_TINY=1 cargo nextest
+   run --workspace` at `f9e8ca3`: 640/640 each. Items 6–7 found **no engine bug**; the fixes in
+   this item are test harness and test-tuning changes (listed above, and `ae09c72`: the crash
+   loop accepted `WriteStalled` from an interleaved commit only after the halt; `f9e8ca3`: an index
+   test settles LSM storage before asserting an idle `maintain()`).
 
 ## Review log
 
