@@ -81,6 +81,9 @@ pub struct BlockCache {
     misses: AtomicU64,
     evictions: AtomicU64,
     inserts: AtomicU64,
+    /// Returns true where a lookup is forbidden (the engine's commit section; debug builds
+    /// assert it is false at every `get` and `insert`).
+    forbidden: Option<fn() -> bool>,
 }
 
 impl std::fmt::Debug for BlockCache {
@@ -113,7 +116,23 @@ impl BlockCache {
             misses: AtomicU64::new(0),
             evictions: AtomicU64::new(0),
             inserts: AtomicU64::new(0),
+            forbidden: None,
         }
+    }
+
+    /// Sets the check run (debug builds) at every lookup and insert: `forbidden()` must be
+    /// false (the engine passes "inside the commit section", which never reads).
+    #[must_use]
+    pub fn with_guard(mut self, forbidden: fn() -> bool) -> Self {
+        self.forbidden = Some(forbidden);
+        self
+    }
+
+    fn check_allowed(&self) {
+        debug_assert!(
+            !self.forbidden.is_some_and(|f| f()),
+            "engine bug: a block-cache access where reads are forbidden (the commit section)"
+        );
     }
 
     fn shard(&self, key: &Key) -> MutexGuard<'_, Shard> {
@@ -131,6 +150,7 @@ impl BlockCache {
 
     /// The block at `offset` of `file`, if cached (it becomes the most recently used).
     pub fn get(&self, file: FileId, offset: u64) -> Option<Arc<Block>> {
+        self.check_allowed();
         let found = self.shard(&(file, offset)).touch((file, offset));
         let counter = if found.is_some() {
             &self.hits
@@ -145,6 +165,7 @@ impl BlockCache {
     /// shard until the shard is within its capacity. Evicted blocks are dropped by the shard
     /// only after the lock is released.
     pub fn insert(&self, file: FileId, offset: u64, block: Arc<Block>) {
+        self.check_allowed();
         let c = charge(&block);
         if c > self.shard_capacity {
             return;

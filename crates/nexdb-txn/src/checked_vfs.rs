@@ -17,16 +17,36 @@ struct Check {
     counter: Arc<AtomicU64>,
 }
 
+std::thread_local! {
+    /// Whether this thread's last checked operation inside the commit section was on a WAL
+    /// file: a directory sync is allowed only right after one (the rollover creates the new
+    /// segment, writes and syncs its header, then syncs the directory; agent code review of
+    /// item 6).
+    static LAST_WAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 impl Check {
+    /// `name` is the file operated on; `None` is the directory sync.
     fn op(&self, op: &str, name: Option<&str>) {
-        if !crate::locks::in_commit_section() || name.is_none_or(|n| n.starts_with("wal-")) {
+        if !crate::locks::in_commit_section() {
+            return;
+        }
+        let allowed = match name {
+            Some(n) => {
+                let wal = n.starts_with("wal-");
+                LAST_WAL.with(|c| c.set(wal));
+                wal
+            }
+            None => LAST_WAL.with(std::cell::Cell::get),
+        };
+        if allowed {
             return;
         }
         self.counter.fetch_add(1, Ordering::Relaxed);
         #[cfg(debug_assertions)]
         panic!(
             "engine bug: {op} of {} inside the commit section (only the WAL is written there)",
-            name.unwrap_or_default()
+            name.unwrap_or("the directory (not after a WAL operation)")
         );
         #[cfg(not(debug_assertions))]
         let _ = op;
@@ -94,7 +114,8 @@ impl Vfs for CheckedVfs {
     }
 
     fn sync_dir(&self) -> Result<()> {
-        // The WAL rollover syncs the directory inside the commit section.
+        // The WAL rollover syncs the directory inside the commit section, right after the new
+        // segment's header sync; any other directory sync there is a bug.
         self.check.op("sync_dir", None);
         self.inner.sync_dir()
     }
@@ -207,5 +228,21 @@ mod tests {
         let _section = crate::locks::enter_commit_section();
         let _ = handle.read_at(0, 4);
         assert_eq!(counter.load(Ordering::Relaxed), 1);
+    }
+
+    /// A directory sync inside the commit section that does not follow a WAL operation (the
+    /// rollover's) is an engine bug.
+    #[test]
+    #[cfg_attr(debug_assertions, should_panic(expected = "the directory"))]
+    fn a_directory_sync_not_after_the_wal_is_an_engine_bug() {
+        let (vfs, counter) = vfs();
+        let _section = crate::locks::enter_commit_section();
+        let mut w = vfs.create("wal-00000000000000000001.log").unwrap();
+        w.sync().unwrap();
+        vfs.sync_dir().unwrap(); // the rollover's: allowed
+        let _ = vfs.list(); // flagged
+        assert_eq!(counter.load(Ordering::Relaxed), 1);
+        vfs.sync_dir().unwrap(); // not after a WAL operation: flagged
+        assert_eq!(counter.load(Ordering::Relaxed), 2);
     }
 }

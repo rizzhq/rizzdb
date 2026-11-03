@@ -562,6 +562,17 @@ fn fresh_snapshots_are_covered_index() {
 /// scans and GC; both equal the model.
 #[test]
 fn lsm_engine_matches_the_reference_engine_on_identical_histories() {
+    lsm_matches_reference(150, true);
+}
+
+/// Agent code review of item 6 (finding 5): the same with the block cache disabled, so every
+/// block read reaches the `Vfs` and `CheckedVfs` would flag any read inside the commit section.
+#[test]
+fn lsm_engine_matches_the_reference_engine_without_the_block_cache() {
+    lsm_matches_reference(40, false);
+}
+
+fn lsm_matches_reference(seeds: usize, block_cache: bool) {
     use nexdb_model::history::execute_steps;
     use nexdb_txn::{LsmConfig, RowStorage};
     let lsm_config = || EngineConfig {
@@ -574,6 +585,7 @@ fn lsm_engine_matches_the_reference_engine_on_identical_histories() {
             level_base_bytes: 16 << 10,
             l0_trigger: 2,
             memtable_bytes: Some(4 << 10),
+            block_cache,
             ..LsmConfig::default()
         },
         ..config()
@@ -583,7 +595,7 @@ fn lsm_engine_matches_the_reference_engine_on_identical_histories() {
         ..range_config()
     };
     let mut kinds = (0, 0);
-    seed::for_each_seed(150, |s| {
+    seed::for_each_seed(seeds, |s| {
         let ops = generate(s, &history);
         let expected = execute(&mut Model::new(), &ops);
         let reference = Engine::create(Arc::new(SimVfs::new(s)), config()).unwrap();
@@ -610,5 +622,8 @@ fn lsm_engine_matches_the_reference_engine_on_identical_histories() {
         kinds.0 += stats.flushes;
         kinds.1 += stats.compactions;
     });
-    assert!(kinds.0 > 100 && kinds.1 > 10, "storage work ran: {kinds:?}");
+    assert!(
+        kinds.0 > seeds as u64 && kinds.1 > seeds as u64 / 15,
+        "storage work ran: {kinds:?}"
+    );
 }

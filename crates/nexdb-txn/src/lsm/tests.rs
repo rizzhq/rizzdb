@@ -303,7 +303,18 @@ fn run_equivalence(seed: u64, steps: usize) -> BTreeMap<&'static str, usize> {
     let mut now = 0u64;
     let mut kinds = BTreeMap::<&str, usize>::new();
     for step in 0..steps {
-        let roll = rng.random_range(0..100);
+        // Every interesting kind at least once (a random history of ~100 steps missed the 4 %
+        // checkpoint about 2 % of the time, so the coverage assertion below was flaky).
+        let forced = [
+            (steps / 5, 70),
+            (steps / 4, 80),
+            (steps / 3, 91),
+            (steps / 2, 96),
+        ];
+        let roll = forced
+            .iter()
+            .find(|(at, _)| *at == step)
+            .map_or_else(|| rng.random_range(0..100), |(_, roll)| *roll);
         let kind = match roll {
             0..60 => {
                 now += 1;

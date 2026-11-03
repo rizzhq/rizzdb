@@ -487,7 +487,10 @@ fn checkpoints_flushes_and_compactions_run_concurrently() {
 #[test]
 fn replay_spills_are_named_by_the_re_persist() {
     let vfs = SimVfs::new(4);
-    let e = Engine::create(shared(&vfs), config(RowStorage::Lsm, 2_048)).unwrap();
+    // No helper checkpoint (at `l0_stop` uninstalled runs of u): the WAL tail stays long.
+    let mut cfg = config(RowStorage::Lsm, 2_048);
+    cfg.lsm.l0_stop = 1_000;
+    let e = Engine::create(shared(&vfs), cfg).unwrap();
     let (t, _) = e.create_table(table("t")).unwrap();
     e.checkpoint().unwrap(); // t has an entry
     for k in 0..40 {

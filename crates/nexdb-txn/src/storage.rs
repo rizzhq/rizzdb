@@ -17,17 +17,24 @@
 //!   compacted, or all memtables exceed the write buffer; on [`StorageProgress`] (a condvar with
 //!   a generation counter: no lost wake-up), in real-time slices of at most 10 ms re-reading the
 //!   clock, until `stall_timeout` (`WriteStalled`). Without an executor the committer **helps**,
-//!   bounded per call to one flush, or the steps of one compaction of the tree over `l0_stop`;
-//!   a help call never runs a checkpoint (a table without an entry flushes in memory).
+//!   bounded per call to one flush, or the steps of one compaction of the tree over `l0_stop`; a
+//!   table without an entry flushes in memory, and once it has `l0_stop` uninstalled runs the
+//!   helper runs a checkpoint that names them (agent code review of item 6). Committers also
+//!   help when the table's storage task panicked. A failed help step is waited out until
+//!   `stall_timeout`.
 
-use std::sync::atomic::{AtomicBool as StdAtomicBool, AtomicU64 as StdAtomicU64};
+use std::sync::atomic::{
+    AtomicBool as StdAtomicBool, AtomicI64 as StdAtomicI64, AtomicU32 as StdAtomicU32,
+    AtomicU64 as StdAtomicU64,
+};
 use std::time::Duration;
 
 use nexdb_core::{Error, Result, TableId};
 use nexdb_lsm::Tree;
 
+use crate::clock::MonoTime;
 use crate::executor::Step;
-use crate::lsm::{CompactStep, FlushStep, LsmAuthority, StorageView};
+use crate::lsm::{CompactStep, FlushStep, LsmAuthority, StorageView, retry_after};
 use crate::sync::{Condvar, Mutex};
 use crate::synchronous::WaitHistogram;
 use crate::{EngineInner, locks};
@@ -108,6 +115,34 @@ pub(crate) struct StorageCounters {
     pub section_io: std::sync::Arc<StdAtomicU64>,
     /// A checkpoint was requested (an entry-less table with `l0_trigger` uninstalled runs).
     pub checkpoint_requested: StdAtomicBool,
+    /// Heap bytes of every LSM table's memtables (active and frozen, corrupt tables
+    /// included), updated at every root publication: the stall rule's O(1) fast check
+    /// (agent code review of item 6).
+    pub memtable_total: StdAtomicI64,
+    /// Consecutive failed checkpoints of the checkpoint task (backoff).
+    pub checkpoint_failures: StdAtomicU32,
+    /// The checkpoint task retries no earlier than this after a failure.
+    pub checkpoint_retry_at: std::sync::Mutex<Option<MonoTime>>,
+    /// Failed checkpoints of the checkpoint task (or its step in `maintain`).
+    pub task_checkpoint_failures: StdAtomicU64,
+    /// Checkpoints run by stalled helpers for tables with `l0_stop` uninstalled runs.
+    pub help_checkpoints: StdAtomicU64,
+    /// Help steps that failed and were waited out (the commit fails only at the timeout).
+    pub help_failures: StdAtomicU64,
+}
+
+impl StorageCounters {
+    /// A root publication replaced `removed` memtable bytes by `added`.
+    pub(crate) fn memtable_delta(&self, added: usize, removed: usize) {
+        let d =
+            i64::try_from(added).unwrap_or(i64::MAX) - i64::try_from(removed).unwrap_or(i64::MAX);
+        self.memtable_total.fetch_add(d, RELAXED);
+    }
+
+    /// The memtable bytes of every LSM table (the fast check's value).
+    pub(crate) fn memtable_total(&self) -> u64 {
+        u64::try_from(self.memtable_total.load(RELAXED)).unwrap_or(0)
+    }
 }
 
 /// Engine-wide LSM storage counters (Phase 13b; tests and measurements).
@@ -131,6 +166,12 @@ pub struct LsmStats {
     pub checkpoint_requests: u64,
     /// Checkpoints run by the checkpoint task (or its step in `maintain`).
     pub task_checkpoints: u64,
+    /// Failed checkpoints of the checkpoint task (retried with backoff).
+    pub task_checkpoint_failures: u64,
+    /// Checkpoints run by stalled helpers for tables with `l0_stop` uninstalled runs.
+    pub help_checkpoints: u64,
+    /// Failed help steps that were waited out.
+    pub help_failures: u64,
     /// Commits that stalled.
     pub stalls: u64,
     /// Stalls that ended with `WriteStalled`.
@@ -162,6 +203,9 @@ impl StorageCounters {
             budget_freezes: self.budget_freezes.load(RELAXED),
             checkpoint_requests: self.checkpoint_requests.load(RELAXED),
             task_checkpoints: self.task_checkpoints.load(RELAXED),
+            task_checkpoint_failures: self.task_checkpoint_failures.load(RELAXED),
+            help_checkpoints: self.help_checkpoints.load(RELAXED),
+            help_failures: self.help_failures.load(RELAXED),
             stalls: self.stalls.load(RELAXED),
             stall_timeouts: self.stall_timeouts.load(RELAXED),
             stall_nanos: self.stall_nanos.load(RELAXED),
@@ -186,6 +230,13 @@ pub(crate) enum Stall {
 }
 
 impl Stall {
+    /// The table whose storage work clears the stall.
+    fn table(self) -> TableId {
+        match self {
+            Stall::Frozen(t) | Stall::LevelZero(t, _) | Stall::Budget(t) => t,
+        }
+    }
+
     fn describe(self) -> String {
         match self {
             Stall::Frozen(t) => format!("table {t} has the maximum of frozen memtables"),
@@ -269,20 +320,34 @@ impl EngineInner {
             self.lsm_env.counters.age_freezes.fetch_add(1, RELAXED);
             return Ok(true);
         }
-        if view.active_bytes > 0 && !view.corrupt {
+        // The budget rule compares the **active** memtables with half the write buffer
+        // (agent code review of item 6: counting frozen bytes made a slow flush freeze tiny
+        // active memtables in a busy loop); frozen bytes count only for the stall. A candidate
+        // smaller than a quarter memtable is frozen only while nothing is frozen anywhere
+        // (else the frozen flushes free the memory first).
+        if view.active_bytes > 0
+            && !view.corrupt
+            && self.lsm_env.counters.memtable_total() > config.write_buffer_bytes() / 2
+        {
             let tables = self.lsm_list();
             let views: Vec<(TableId, StorageView)> = tables
                 .iter()
                 .map(|t| (t.table(), t.storage_view()))
                 .filter(|(_, v)| !v.corrupt)
                 .collect();
-            let total: u64 = views.iter().map(|(_, v)| v.memtable_bytes as u64).sum();
+            let active: u64 = views.iter().map(|(_, v)| v.active_bytes as u64).sum();
+            let frozen: u64 = views
+                .iter()
+                .map(|(_, v)| (v.memtable_bytes - v.active_bytes) as u64)
+                .sum();
             let largest = views
                 .iter()
                 .max_by_key(|(id, v)| (v.active_bytes, std::cmp::Reverse(*id)))
                 .map(|(id, _)| *id);
-            if total > config.write_buffer_bytes() / 2
+            let big_enough = view.active_bytes.saturating_mul(4) >= config.memtable_bytes();
+            if active > config.write_buffer_bytes() / 2
                 && largest == Some(lsm.table())
+                && (big_enough || frozen == 0)
                 && self.freeze_step(lsm)
             {
                 self.lsm_env.counters.budget_freezes.fetch_add(1, RELAXED);
@@ -339,20 +404,58 @@ impl EngineInner {
     }
 
     /// One step of the checkpoint task: a checkpoint if one is due.
+    /// After a failure it backs off `rebuild_backoff × 2^(k−1)` (clock seam; agent code
+    /// review of item 6: it re-polled every millisecond), keeping a request pending.
     pub(crate) fn checkpoint_step(&self) -> Step {
         if !self.checkpoint_due() {
             return Step::Idle;
         }
-        self.lsm_env
-            .counters
+        let counters = &self.lsm_env.counters;
+        let now = self.config.clock.now();
+        {
+            let retry = counters
+                .checkpoint_retry_at
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if retry.is_some_and(|at| now < at) {
+                return Step::Idle;
+            }
+        }
+        let requested = counters
             .checkpoint_requested
-            .store(false, std::sync::atomic::Ordering::Release);
+            .swap(false, std::sync::atomic::Ordering::AcqRel);
+        let mark = self.checkpoint_wal_mark.load(RELAXED);
         match self.checkpoint() {
             Ok(()) => {
-                self.lsm_env.counters.task_checkpoints.fetch_add(1, RELAXED);
+                counters.task_checkpoints.fetch_add(1, RELAXED);
+                counters.checkpoint_failures.store(0, RELAXED);
+                *counters
+                    .checkpoint_retry_at
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
                 Step::Progress
             }
-            Err(_) => Step::Idle,
+            Err(_) => {
+                counters.task_checkpoint_failures.fetch_add(1, RELAXED);
+                // The failed capture moved the WAL mark: restore it, so the volume rule
+                // stays due (retried after the backoff).
+                self.checkpoint_wal_mark.store(mark, RELAXED);
+                if requested {
+                    counters
+                        .checkpoint_requested
+                        .store(true, std::sync::atomic::Ordering::Release);
+                }
+                let failures = counters.checkpoint_failures.fetch_add(1, RELAXED) + 1;
+                *counters
+                    .checkpoint_retry_at
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(retry_after(
+                    self.config.clock.now(),
+                    self.config.rebuild_backoff,
+                    failures,
+                ));
+                Step::Idle
+            }
         }
     }
 
@@ -389,6 +492,11 @@ impl EngineInner {
         any
     }
 
+    /// Whether the storage task of the table that clears `stall` died (it panicked).
+    fn storage_task_dead(&self, stall: Stall) -> bool {
+        self.lsm_of(stall.table()).is_some_and(|l| l.task_dead())
+    }
+
     /// Whether the engine has no LSM table (map lock: a leaf).
     pub(crate) fn lsm_tables_empty(&self) -> bool {
         self.lsm_tables
@@ -417,6 +525,12 @@ impl EngineInner {
                     return Some(Stall::LevelZero(lsm.table(), tree));
                 }
             }
+        }
+        // O(1) fast check (agent code review of item 6): the engine-wide counter includes
+        // corrupt tables, so it is at least the rule's total; only above the buffer are the
+        // tables scanned (to exclude corrupt ones and pick the largest).
+        if self.lsm_env.counters.memtable_total() <= config.write_buffer_bytes() {
+            return None;
         }
         let tables = self.lsm_list();
         let mut total = 0u64;
@@ -462,7 +576,6 @@ impl EngineInner {
             counters.stall_times.record(d);
         };
         let progress = self.lsm_env.progress.clone();
-        let background = self.executor.is_some();
         loop {
             let seen = progress.generation();
             let Some(stall) = self.stall_of(&lsm) else {
@@ -481,13 +594,25 @@ impl EngineInner {
                     reason: stall.describe(),
                 });
             }
-            if !background {
+            // Without an executor, or when the stalled table's storage task died (it
+            // panicked; agent code review of item 6), the committer helps.
+            if self.executor.is_none() || self.storage_task_dead(stall) {
                 match self.help(stall) {
                     Ok(true) => continue,
                     Ok(false) => {}
-                    Err(e) => {
+                    // A failed help step (a flush's I/O error, retried with backoff by the
+                    // next one) is waited out: the commit fails only at `stall_timeout`
+                    // (agent code review of item 6).
+                    Err(Error::Poisoned) => {
+                        record();
+                        return Err(Error::Poisoned);
+                    }
+                    Err(e @ Error::StorageCorrupted { .. }) => {
                         record();
                         return Err(e);
+                    }
+                    Err(_) => {
+                        counters.help_failures.fetch_add(1, RELAXED);
                     }
                 }
             }
@@ -504,7 +629,23 @@ impl EngineInner {
         let counters = &self.lsm_env.counters;
         counters.help_calls.fetch_add(1, RELAXED);
         let started = self.config.clock.now();
-        let result = self.help_inner(stall);
+        let mut result = self.help_inner(stall);
+        // A table without an executor's checkpoints accumulates uninstalled runs (and keeps
+        // its WAL) until a checkpoint names them: at `l0_stop` of them the helper runs the
+        // checkpoint itself (agent code review of item 6, decided by agent judgment
+        // (delegated 2026-11-02); a recorded deviation from round 3's "never a checkpoint in
+        // `commit()`", at most once per `l0_stop` flushes). The helper holds no lock here
+        // (`prepare`, before the commit mutex); a failed checkpoint is retried at the next
+        // such help and never fails the commit.
+        if result.is_ok()
+            && let Some(lsm) = self.lsm_of(stall.table())
+            && lsm.storage_view().uninstalled >= lsm.config().l0_stop.max(1)
+        {
+            counters.help_checkpoints.fetch_add(1, RELAXED);
+            if self.checkpoint().is_ok() {
+                result = Ok(true);
+            }
+        }
         let d = self.config.clock.now().saturating_since(started);
         counters.help_nanos.fetch_add(nanos(d), RELAXED);
         counters.help_times.record(d);

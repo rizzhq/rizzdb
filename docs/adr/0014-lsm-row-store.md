@@ -81,3 +81,13 @@ Accepted with these clarifications ([Phase 13b spec](../specs/phase-13b-lsm-row-
     tables; existing full-state tables stay on the reference authority (mixed databases).
     **Conversion of existing tables is deferred** (later phase or P2; P1 joint-review item).
 11. **No I/O but the WAL in the commit section**, asserted by a checking `Vfs` in debug test builds.
+
+### Amendment note (agent code review of 13b item 6, 2026-11-03)
+
+12. **A stalled helper may checkpoint.** Without an executor, a table without a manifest entry
+    accumulates uninstalled level-0 runs (and keeps its WAL) until a checkpoint names them. When a
+    stalled committer's help leaves its table with `l0_stop` uninstalled runs, the helper runs
+    the checkpoint itself (it holds no lock: `Txn::prepare`, before the commit mutex). This
+    deviates from the 13b spec's round-3 rule "a help call never runs a checkpoint inside
+    `commit()`"; it happens at most once per `l0_stop` flushes, and the help-path tail it adds is
+    reported with the Phase 13 measurements (decided by agent judgment, delegated 2026-11-02).
