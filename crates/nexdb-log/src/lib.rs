@@ -74,18 +74,6 @@ pub struct Durable {
     report: RecoveryReport,
 }
 
-/// A recovered database: the WAL writer, the checkpointer, and the recovered full state, which
-/// is handed over once (the caller builds its row store from it and drops it). Transitional
-/// until Phase 13a item 5b (the engine opens its authorities from the components).
-pub struct Opened {
-    /// WAL writer and meta state.
-    pub durable: Durable,
-    /// The checkpointer, based on the manifest recovery chose or wrote.
-    pub checkpointer: Checkpointer,
-    /// The recovered state at `durable.meta().visible_ts`.
-    pub state: DurableState,
-}
-
 impl Durable {
     /// Creates a database in an empty directory (or one holding only leftovers of an
     /// interrupted `create`): `<1>.sys` and `MANIFEST-1` in format 2 (Phase 13a exit criterion
@@ -103,31 +91,11 @@ impl Durable {
         Ok((durable, checkpointer))
     }
 
-    /// Opens and recovers an existing database of either manifest format with the full-state
-    /// recovery driver (Phase 13a spec, "Recovery v2", with a
-    /// [`recovery::FullStateTarget`]): every table's rows are loaded and the WAL replayed into
-    /// them; a format 1 database is upgraded (re-persisted in format 2). Transitional: the
-    /// engine drives the recovery steps itself from Phase 13a item 5b on.
-    ///
-    /// # Errors
-    ///
-    /// The errors of [`recovery::plan`], [`recovery::replay`] and [`recovery::finish`].
-    pub fn open(vfs: Arc<dyn Vfs>, config: DurableConfig) -> Result<Opened> {
-        let r = recover_full_state(
-            &vfs,
-            config.segment_size,
-            config.invalid_record,
-            config.phase_probe.as_ref(),
-        )?;
-        Ok(Opened {
-            durable: Self::from_recovered(r.meta, r.wal, r.report),
-            checkpointer: r.checkpointer,
-            state: r.state,
-        })
-    }
-
     /// The durable layer of a recovered database: its meta state at the recovered
     /// `visible_ts`, the WAL writer on the fresh segment ([`recovery::finish`]) and the report.
+    /// Recovery itself is driven by the caller (Phase 13a spec, "Recovery v2": the engine opens
+    /// its authorities from the components; [`MirroredDurable::open`] uses a
+    /// [`recovery::FullStateTarget`]).
     pub fn from_recovered(meta: DurableMeta, wal: WalWriter, report: RecoveryReport) -> Self {
         Self { meta, wal, report }
     }
@@ -201,18 +169,37 @@ impl MirroredDurable {
         })
     }
 
-    /// Opens and recovers an existing database (see [`Durable::open`]).
+    /// Opens and recovers an existing database of either manifest format with the full-state
+    /// recovery driver (Phase 13a spec, "Recovery v2", with a [`recovery::FullStateTarget`]):
+    /// every table's rows are loaded and the WAL replayed into them; a format 1 database is
+    /// upgraded (re-persisted in format 2).
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`recovery::plan`], [`recovery::replay`] and [`recovery::finish`].
     pub fn open(vfs: Arc<dyn Vfs>, config: DurableConfig) -> Result<Self> {
-        let Opened {
-            durable,
-            checkpointer,
-            state,
-        } = Durable::open(vfs, config)?;
+        let r = recover_full_state(
+            &vfs,
+            config.segment_size,
+            config.invalid_record,
+            config.phase_probe.as_ref(),
+        )?;
         Ok(Self {
-            durable,
-            checkpointer,
-            state,
+            durable: Durable::from_recovered(r.meta, r.wal, r.report),
+            checkpointer: r.checkpointer,
+            state: r.state,
         })
+    }
+
+    /// The checkpointer (tests: its current manifest).
+    pub fn checkpointer(&self) -> &Checkpointer {
+        &self.checkpointer
+    }
+
+    /// The row-free durable layer, its checkpointer and the mirror, separated (tests: commit a
+    /// record that only the meta rules check).
+    pub fn into_parts(self) -> (Durable, Checkpointer, DurableState) {
+        (self.durable, self.checkpointer, self.state)
     }
 
     /// The durable state.

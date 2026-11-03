@@ -1,0 +1,293 @@
+//! Engine recovery v2 (Phase 13a spec, "Recovery v2", item 5b; ADR 0013, 0018): `nexdb-log`
+//! plans and replays, the engine opens its authorities from the manifest's components, replays
+//! the WAL into them through [`EngineReplay`] (a [`ReplayTarget`] validating every record
+//! against the authorities at `commit_ts − 1`), ends the replay, re-persists through the engine
+//! checkpoint and finishes. No full `DurableState` is built: the authorities hold the only copy
+//! of the rows.
+//!
+//! The steps (the spec's `Engine::open` sketch):
+//!
+//! 1. `recovery::plan`: the chosen manifest, the system component (catalog history,
+//!    `next_txn_id`), the entry checks, the upgrade synthesis for a format 1 database;
+//! 2. [`EngineReplay::open`]: every table's authority from its component
+//!    ([`EngineInner::open_authority`], rows streamed from its file, or a P0 table's rows from
+//!    the legacy checkpoint); then the pre-replay lease extension (format 2 only);
+//! 3. `recovery::replay` into the authorities, under `config.durable.invalid_record`;
+//! 4. `end_replay(visible_ts)` on every authority;
+//! 5. the re-persist: if anything was replayed, the tail was torn, or the database was
+//!    upgraded or truncated, the engine checkpoint at `visible_ts` (every component then at
+//!    `visible_ts`); dirty tables are written, clean ones carried forward;
+//! 6. `recovery::finish` (loss report and quarantine, the fresh WAL segment, orphan cleanup),
+//!    then the engine starts with the catalog history the replay extended (not rebuilt from
+//!    the meta state).
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use nexdb_core::{Result, RowId, TableDef, TableId, Timestamp, Value};
+use nexdb_log::files::corrupted;
+use nexdb_log::recovery::{
+    self, OwnedPrev, RecoveryPlan, ReplayTarget, RowLookup, extend_lease_before_replay,
+    validate_commit_rows,
+};
+use nexdb_log::{CommitRecord, Durable, Phase, Vfs};
+
+use crate::authority::{Applied, Authority, Prev};
+use crate::locks::LockStats;
+use crate::{CapturedTable, CheckpointCapture, EngineConfig, EngineInner, write_and_install};
+
+/// One recovered table: its definition, its component's replay point (the creation timestamp
+/// for a table created in the replayed tail) and its authority.
+struct RecoveredTable {
+    def: TableDef,
+    replay_from: Timestamp,
+    authority: Arc<dyn Authority>,
+}
+
+/// The engine's [`ReplayTarget`]: the authorities of every table, opened from their components.
+pub(crate) struct EngineReplay<'a> {
+    config: &'a EngineConfig,
+    locks: &'a Arc<LockStats>,
+    tables: BTreeMap<TableId, RecoveredTable>,
+}
+
+impl<'a> EngineReplay<'a> {
+    /// Recovery step 2: opens the authority of every table of the catalog at the chosen
+    /// manifest's `checkpoint_ts` from its component (`plan` checked that each has one); a
+    /// format 1 database's rows are taken from `plan.legacy`.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`EngineInner::open_authority`].
+    pub(crate) fn open(
+        plan: &mut RecoveryPlan,
+        config: &'a EngineConfig,
+        locks: &'a Arc<LockStats>,
+        vfs: &dyn Vfs,
+    ) -> Result<Self> {
+        let catalog = plan.history.meta_at(plan.manifest.checkpoint_ts);
+        let mut legacy = plan.legacy.take();
+        let manifest = nexdb_log::checkpoint::manifest_name(plan.manifest.n);
+        let mut tables = BTreeMap::new();
+        for (&id, meta) in &catalog.tables {
+            let component = plan
+                .manifest
+                .tables
+                .get(&id)
+                .ok_or_else(|| corrupted(&manifest, format!("table {id} has no entry")))?;
+            let rows = legacy
+                .as_mut()
+                .and_then(|s| s.tables.remove(&id))
+                .map(|t| t.rows);
+            let authority = EngineInner::open_authority(
+                config,
+                locks,
+                &meta.def,
+                meta.created_at,
+                component,
+                rows,
+                vfs,
+                plan.names(),
+            )?;
+            let table = RecoveredTable {
+                def: meta.def.clone(),
+                replay_from: component.replay_from(),
+                authority,
+            };
+            tables.insert(id, table);
+        }
+        Ok(Self {
+            config,
+            locks,
+            tables,
+        })
+    }
+
+    /// Recovery step 4: every authority's coverage becomes `[visible_ts, visible_ts]`.
+    pub(crate) fn end_replay(&self, visible_ts: Timestamp) {
+        for t in self.tables.values() {
+            t.authority.end_replay(visible_ts);
+        }
+    }
+
+    fn applies(&self, ts: Timestamp) -> impl Fn(TableId) -> bool + '_ {
+        move |t| self.tables.get(&t).is_some_and(|r| r.replay_from < ts)
+    }
+
+    fn table(&self, id: TableId) -> &RecoveredTable {
+        self.tables
+            .get(&id)
+            .expect("the meta rules admit only tables of the catalog")
+    }
+}
+
+impl RowLookup for EngineReplay<'_> {
+    // Authority reads are infallible in 13a (13b makes them return `Result`).
+    type Error = std::convert::Infallible;
+
+    fn def(&self, table: TableId) -> &TableDef {
+        &self.table(table).def
+    }
+
+    /// Read at the authority's `applied_through`: every replayed record below `ts` touching the
+    /// table was applied and none at or above it, so that is the table's state at `ts − 1`
+    /// (reading at `ts − 1` itself would be above the coverage the authority asserts).
+    fn live(
+        &self,
+        table: TableId,
+        id: RowId,
+    ) -> std::result::Result<Option<OwnedPrev>, Self::Error> {
+        let t = self.table(table);
+        let at = t.authority.coverage().upper;
+        Ok(t.authority.get(at, id).map(|old| OwnedPrev {
+            len: u32::try_from(nexdb_log::codec::row_len(&old)).unwrap_or(u32::MAX),
+            key: t.def.key_of(&old).clone(),
+        }))
+    }
+
+    fn key_taken(&self, table: TableId, key: &Value) -> std::result::Result<bool, Self::Error> {
+        let t = self.table(table);
+        let at = t.authority.coverage().upper;
+        Ok(t.authority.key_owner(at, key).is_some())
+    }
+
+    fn supports_updates(&self, table: TableId) -> bool {
+        self.table(table).authority.supports_updates()
+    }
+}
+
+impl ReplayTarget for EngineReplay<'_> {
+    fn replay_from(&self, table: TableId) -> Option<Timestamp> {
+        self.tables.get(&table).map(|t| t.replay_from)
+    }
+
+    /// A table created in the replayed tail: an empty authority of the kind the record names
+    /// (13a: `kind_version` 1, the reference authority or the configured columnar test
+    /// authority), without a component (`needs_write`: the re-persist writes its file).
+    fn create_table(&mut self, def: &TableDef, ts: Timestamp) -> Result<()> {
+        // `CatalogHistory::push` admits only the next table id.
+        debug_assert!(!self.tables.contains_key(&def.id), "table created twice");
+        let authority = EngineInner::new_authority(self.config, self.locks, def, ts, 0, None);
+        let table = RecoveredTable {
+            def: def.clone(),
+            replay_from: ts,
+            authority,
+        };
+        self.tables.insert(def.id, table);
+        Ok(())
+    }
+
+    fn validate(
+        &mut self,
+        ts: Timestamp,
+        record: &CommitRecord,
+    ) -> Result<std::result::Result<Vec<Option<OwnedPrev>>, String>> {
+        let Ok(verdict) = validate_commit_rows(record, self.applies(ts), &*self);
+        Ok(verdict)
+    }
+
+    fn apply(&mut self, record: &CommitRecord, prevs: &[Option<OwnedPrev>]) -> Result<()> {
+        let ts = record.commit_ts;
+        let mut by_table: BTreeMap<TableId, Vec<Applied<'_>>> = BTreeMap::new();
+        for (m, p) in record.mutations.iter().zip(prevs) {
+            if !self.applies(ts)(m.table) {
+                continue;
+            }
+            by_table.entry(m.table).or_default().push(Applied {
+                mutation: m,
+                prev: p.as_ref().map(|p| Prev {
+                    len: p.len,
+                    key: &p.key,
+                }),
+            });
+        }
+        for (table, applied) in by_table {
+            self.table(table).authority.apply(ts, &applied);
+        }
+        Ok(())
+    }
+}
+
+/// `Engine::open`'s recovery (the steps in the module documentation).
+pub(crate) fn open(vfs: Arc<dyn Vfs>, config: EngineConfig) -> Result<EngineInner> {
+    let probe = config.durable.phase_probe.clone();
+    let mark = |phase| {
+        if let Some(p) = &probe {
+            p.set(phase);
+        }
+    };
+    mark(Phase::RecoveryRead);
+    let locks = Arc::new(LockStats::new(config.lock_stats));
+    let mut plan = recovery::plan(&vfs)?;
+    let mut checkpointer = plan.checkpointer(vfs.clone(), None);
+    let mut target = EngineReplay::open(&mut plan, &config, &locks, vfs.as_ref())?;
+    // 13a has no spilling component (`spill_unit` is 13b's smallest memtable size).
+    let leased = extend_lease_before_replay(&plan, &mut checkpointer, None)?;
+    let replayed = recovery::replay(
+        vfs.as_ref(),
+        &mut plan,
+        &mut target,
+        config.durable.invalid_record,
+    )?;
+    target.end_replay(replayed.visible_ts);
+    let history = Arc::new(std::mem::take(&mut plan.history));
+
+    // Step 5: the engine checkpoint at `visible_ts` (no pin: nothing runs concurrently).
+    mark(Phase::RecoveryRepersist);
+    let needed = replayed.replayed > 0
+        || replayed.torn_tail
+        || plan.upgrading()
+        || replayed.truncated.is_some();
+    let tables: BTreeMap<TableId, Arc<dyn Authority>> = target
+        .tables
+        .into_iter()
+        .map(|(id, t)| (id, t.authority))
+        .collect();
+    let manifest = std::sync::Mutex::new(checkpointer);
+    if needed {
+        let header = replayed.meta.clone();
+        let captured = tables
+            .iter()
+            .map(|(&id, authority)| {
+                let next_sequence = header.tables.get(&id).map_or(0, |t| t.next_sequence);
+                CapturedTable {
+                    id,
+                    authority: authority.clone(),
+                    ticket: authority.begin_checkpoint(header.visible_ts, next_sequence),
+                }
+            })
+            .collect();
+        let capture = CheckpointCapture {
+            header,
+            history: history.clone(),
+            pin: None,
+            tables: captured,
+        };
+        write_and_install(&manifest, &vfs, &capture, None)?;
+    }
+    plan.report.checkpointed = needed;
+    mark(Phase::RecoveryRepersist);
+
+    let mut checkpointer = manifest
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    checkpointer.set_probe(probe.clone());
+    let (wal, report) = recovery::finish(
+        &vfs,
+        plan,
+        &replayed,
+        &mut checkpointer,
+        config.durable.segment_size,
+        leased || needed,
+    )?;
+    let durable = Durable::from_recovered(replayed.meta, wal.with_probe(probe), report);
+    Ok(EngineInner::from_parts(
+        durable,
+        checkpointer,
+        history,
+        tables,
+        locks,
+        config,
+        vfs,
+    ))
+}

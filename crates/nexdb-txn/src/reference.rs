@@ -317,6 +317,40 @@ impl RefAuthority {
         self
     }
 
+    /// Recovery (Phase 13a spec, `open`): the authority of a component at `replay_from`, before
+    /// its rows are loaded ([`RefAuthority::load_row`]); coverage `[replay_from, replay_from]`.
+    pub(crate) fn opened_at(self, replay_from: Timestamp) -> Self {
+        {
+            let mut v = crate::sync::write(&self.versions);
+            v.lower = replay_from;
+            v.applied_through = replay_from;
+        }
+        self
+    }
+
+    /// Recovery: loads one row of the component's file (its latest version, committed at
+    /// `commit_ts`). Returns `false`, changing nothing, if the `RowId` is present or a live row
+    /// holds its primary key (the file is corrupt).
+    pub(crate) fn load_row(&self, id: RowId, commit_ts: Timestamp, row: Row) -> bool {
+        let mut guard = self.locks.write(&self.versions, LockClass::Authority);
+        let v = &mut **guard;
+        let key = self.def.key_of(&row);
+        if v.rows.contains_key(&id) || v.owner(v.applied_through, key).0.is_some() {
+            return false;
+        }
+        v.keys.entry(key.clone()).or_default().insert(id);
+        v.version_count += 1;
+        v.live_bytes += size(Some(&row));
+        v.rows.insert(
+            id,
+            VecDeque::from([Version {
+                commit_ts,
+                row: Some(row),
+            }]),
+        );
+        true
+    }
+
     /// Turns the debug checks of the row-level record rules in `apply` on or off.
     pub(crate) fn with_apply_checks(mut self, on: bool) -> Self {
         self.apply_checks = on;
@@ -446,6 +480,10 @@ impl Authority for RefAuthority {
         for applied in mutations {
             let m = applied.mutation;
             debug_assert_eq!(m.table, self.def.id, "mutation of another table");
+            // Replay raises the counter above every replayed `RowId` (ADR 0018); at runtime
+            // the sequence was allocated here, so this changes nothing.
+            self.next_sequence
+                .fetch_max(m.row_id.sequence + 1, Ordering::Relaxed);
             if cfg!(debug_assertions) && self.apply_checks {
                 v.check_record_rules(&self.def, m, applied.prev);
             }
@@ -676,24 +714,12 @@ impl Authority for RefAuthority {
         self.durable.installed(entry);
     }
 
-    fn restore(&self, id: RowId, commit_ts: Timestamp, row: Row) {
+    fn end_replay(&self, visible_ts: Timestamp) {
         let mut v = self.locks.write(&self.versions, LockClass::Authority);
-        let key = self.def.key_of(&row).clone();
-        v.keys.entry(key).or_default().insert(id);
-        let previous = v.rows.insert(
-            id,
-            VecDeque::from([Version {
-                commit_ts,
-                row: Some(row),
-            }]),
+        debug_assert!(
+            v.applied_through <= visible_ts,
+            "replay ends at the last record"
         );
-        debug_assert!(previous.is_none(), "{id:?} restored twice");
-        v.version_count += 1;
-        v.live_bytes += size(v.rows[&id][0].row.as_ref());
-    }
-
-    fn finish_recovery(&self, visible_ts: Timestamp) {
-        let mut v = self.locks.write(&self.versions, LockClass::Authority);
         v.lower = visible_ts;
         v.applied_through = visible_ts;
     }

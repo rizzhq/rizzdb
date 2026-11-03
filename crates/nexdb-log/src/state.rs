@@ -1,6 +1,6 @@
 //! The durable state: catalog, latest committed rows and high-water marks (ADR 0001, 0004).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use nexdb_core::{
     CatalogVersion, IndexDef, IndexId, PartitionId, ProjectionDef, ProjectionId, Row, RowId,
@@ -12,11 +12,10 @@ use crate::codec::{
     get_table_def, put_index_def, put_projection_def, put_row, put_row_id, put_table_def, row_len,
 };
 use crate::meta::{
-    CatalogView, DurableMeta, TableMeta, mutation_at, validate_index, validate_meta,
-    validate_projection,
+    CatalogView, DurableMeta, TableMeta, validate_index, validate_meta, validate_projection,
 };
-use crate::record::{CatalogChange, CommitRecord, MutationOp, Record, RowMutation};
-use crate::recovery::OwnedPrev;
+use crate::record::{CatalogChange, CommitRecord, MutationOp, Record};
+use crate::recovery::{OwnedPrev, RowLookup, validate_commit_rows};
 
 /// One table's durable state.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -77,6 +76,28 @@ pub struct DurableState {
     pub projections: BTreeMap<ProjectionId, (ProjectionDef, Timestamp)>,
     /// Index definitions with their creation timestamps (bitmaps are never persisted).
     pub indexes: BTreeMap<IndexId, (IndexDef, Timestamp)>,
+}
+
+/// The live rows of a [`DurableState`] as the row reads of [`validate_commit_rows`] (the state
+/// is at `ts − 1` for every table the record applies to).
+impl RowLookup for DurableState {
+    type Error = std::convert::Infallible;
+
+    fn def(&self, table: TableId) -> &TableDef {
+        &self.tables[&table].def
+    }
+
+    fn live(&self, table: TableId, id: RowId) -> Result<Option<OwnedPrev>, Self::Error> {
+        let t = &self.tables[&table];
+        Ok(t.rows.get(&id).map(|(_, old)| OwnedPrev {
+            len: u32::try_from(row_len(old)).unwrap_or(u32::MAX),
+            key: t.def.key_of(old).clone(),
+        }))
+    }
+
+    fn key_taken(&self, table: TableId, key: &Value) -> Result<bool, Self::Error> {
+        Ok(self.tables[&table].pk.contains_key(key))
+    }
 }
 
 impl CatalogView for DurableState {
@@ -191,62 +212,8 @@ impl DurableState {
         c: &CommitRecord,
         applies: impl Fn(TableId) -> bool,
     ) -> Result<Vec<Option<OwnedPrev>>, String> {
-        let mut prevs = Vec::with_capacity(c.mutations.len());
-        let mut removed: BTreeMap<TableId, BTreeSet<&Value>> = BTreeMap::new();
-        let mut added: Vec<(&TableState, &RowMutation, &Value)> = Vec::new();
-        for m in &c.mutations {
-            if !applies(m.table) {
-                prevs.push(None);
-                continue;
-            }
-            let table = &self.tables[&m.table];
-            let existing = table.rows.get(&m.row_id);
-            let prev = existing.map(|(_, old)| OwnedPrev {
-                len: u32::try_from(row_len(old)).unwrap_or(u32::MAX),
-                key: table.def.key_of(old).clone(),
-            });
-            prevs.push(prev);
-            match (&m.op, existing) {
-                (MutationOp::Put(row), existing) => {
-                    let key = table.def.key_of(row);
-                    match existing {
-                        Some((_, old)) if table.def.key_of(old) != key => {
-                            return Err(format!(
-                                "{}: primary key changed (was {:?})",
-                                mutation_at(&table.def, m, None),
-                                table.def.key_of(old)
-                            ));
-                        }
-                        Some(_) => {}
-                        None => added.push((table, m, key)),
-                    }
-                }
-                (MutationOp::Delete, Some((_, old))) => {
-                    removed
-                        .entry(m.table)
-                        .or_default()
-                        .insert(table.def.key_of(old));
-                }
-                (MutationOp::Delete, None) => {
-                    return Err(format!(
-                        "{}: delete of a missing row",
-                        mutation_at(&table.def, m, None)
-                    ));
-                }
-            }
-        }
-        let mut seen = BTreeSet::new();
-        for (table, m, key) in added {
-            let taken = table.pk.contains_key(key)
-                && !removed.get(&m.table).is_some_and(|r| r.contains(key));
-            if taken || !seen.insert((m.table, key)) {
-                return Err(format!(
-                    "{}: duplicate primary key",
-                    mutation_at(&table.def, m, None)
-                ));
-            }
-        }
-        Ok(prevs)
+        let Ok(verdict) = validate_commit_rows(c, applies, self);
+        verdict
     }
 
     /// Applies a record that passed [`DurableState::validate`].

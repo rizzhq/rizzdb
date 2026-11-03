@@ -24,8 +24,8 @@ use nexdb_log::testing::{
 };
 use nexdb_log::wal::{SEGMENT_FORMAT, list_segments, segment_name};
 use nexdb_log::{
-    CatalogChange, CatalogRecord, CommitRecord, Durable, DurableConfig, DurableState,
-    InvalidRecordPolicy, MirroredDurable, MutationOp, Record, RowMutation, SimVfs, Truncation, Vfs,
+    CatalogChange, CatalogRecord, CommitRecord, DurableConfig, DurableState, InvalidRecordPolicy,
+    MirroredDurable, MutationOp, Record, RowMutation, SimVfs, Truncation, Vfs,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -777,8 +777,8 @@ fn successive_truncations_use_distinct_names() {
     let vfs = stop_fixture();
     drop(open_stop(&vfs).unwrap());
     // The row-free durable layer checks only meta rules: the bad record is acknowledged again.
-    let opened = Durable::open(shared(&vfs), config(InvalidRecordPolicy::Fail)).unwrap();
-    let mut durable = opened.durable;
+    let opened = MirroredDurable::open(shared(&vfs), config(InvalidRecordPolicy::Fail)).unwrap();
+    let (mut durable, _, _) = opened.into_parts();
     durable.commit(&commit(19, 5, vec![del(0, 98)])).unwrap();
     durable
         .commit(&commit(20, 5, vec![put(0, 80, 80, 0)]))

@@ -460,14 +460,13 @@ pub trait Authority: Send + Sync {
     /// After the manifest naming `entry` is durable (manifest mutex held): adopt it; the only
     /// place an installed edit becomes visible in memory. Full-state: O(1).
     fn installed(&self, entry: &TableComponent);
+    /// Recovery: the replay of the records above `component().replay_from` ended at
+    /// `visible_ts` (Phase 13a spec, "Recovery v2", step 4); coverage becomes `[visible_ts,
+    /// visible_ts]` (ADR 0006: only latest versions are needed). Records replayed into the
+    /// authority are applied with [`Authority::apply`] (only those touching its table, so
+    /// `applied_through` may lag `visible_ts` until this call).
+    fn end_replay(&self, visible_ts: Timestamp);
 
-    // Transitional (replaced in the phase named).
-
-    /// Adds one version per live row at recovery; then [`Authority::finish_recovery`]
-    /// (Phase 13 component recovery replaces both).
-    fn restore(&self, id: RowId, commit_ts: Timestamp, row: Row);
-    /// Sets coverage to `[visible_ts, visible_ts]` after recovery.
-    fn finish_recovery(&self, visible_ts: Timestamp);
     /// The latest committed version of every live row with its commit timestamp, in `RowId`
     /// order, read in chunks at `applied_through`. Unpinned: only for an authority no commit
     /// or GC step changes meanwhile (unit tests); the engine's `latest_versions` reads from a
