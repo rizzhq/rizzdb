@@ -316,7 +316,13 @@ target directory):
 
 Three runs of each, alternating before, after, before, …; per category and figure the
 verdict uses the median of the three per-run speedups. Times below are medians of the three
-runs' medians.
+runs' medians. Only the after build runs the traced lookups and the `to_rows()` calls (outside
+the timing, between one category's timed pairs and the next category's); any effect of that
+extra work on the following category's timings is bounded by the noise control below.
+
+A second session (same day, after the first and after the correctness run) ran the 7c harness
+build 846e95f and before (514d209) alternately, three runs each, same parameters, to test
+whether the slower before build is code or machine (see "Before vs 7c").
 
 ### V3 (Phase 12)
 
@@ -331,11 +337,22 @@ runs' medians.
 | c0116 | 0.100 % | 1 001 | before | 0.094 / 5.73 ms | 58.5, 61.2, 62.1 → 61.2× | 0.0117 / 3.68 ms | 308.6, 322.1, 314.9 → 314.9× |
 | | | | after | 0.043 / 5.62 ms | 131.7, 135.3, 133.8 → **133.8×** | 0.0118 / 3.63 ms | 313.3, 308.0, 304.7 → 308.0× |
 
-The before build is slower than 7c on the index lookup (1.33 vs 0.82 ms at 0.97 %; 5.4× vs
-8.2×): the read paths changed in Phases 8–11 (delta log, persistent index roots, read guard),
-which is why the baseline was re-measured. At 0.97 % the columnar result saves 0.87 ms on the
-index path and 0.87 ms on the column path (the same absolute amount, as expected: both paths
-built the same 9 718-row result).
+Saved by the columnar result (before − after, medians):
+
+| Category | Result rows | Index path | Column path | `to_rows()` (after, index / column) |
+| --- | --- | --- | --- | --- |
+| c0002 | 53 570 | 3.14 ms | 2.83 ms | not measured |
+| c0013 | 9 718 | 0.866 ms | 0.866 ms | 0.442 / 0.432 ms |
+| c0025 | 5 045 | 0.387 ms | 0.636 ms | 0.245 / 0.229 ms |
+| c0116 | 1 001 | 0.051 ms | 0.104 ms | 0.038 / 0.038 ms |
+
+The two paths save the same amount only at 0.97 %; at 0.5 % and 0.1 % the column path saves
+more, and at 5 % the index path does. **Unexplained:** the saving is about twice the
+measured `to_rows()` cost (0.87 vs 0.44 ms at 0.97 %), although the before build's row
+building (`get` per cell, a `Vec` per row, dropped inside the timed call) is the same work.
+Not measured; one hypothesis is that `to_rows()` runs nine times on a warm, pre-built result
+while the before build assembles rows right after the fetch with colder caches and another
+allocator state. Recorded for Phase 17, not attributed further.
 
 **Noise control** (count medians, which this phase does not change; ±10 % required): every
 category passes in the first session, so no session was repeated.
@@ -344,14 +361,14 @@ category passes in the first session, so no session was repeated.
 | --- | --- | --- | --- | --- |
 | c0002 | 0.3853 / 0.3815 ms | −1.0 % | 5.162 / 5.113 ms | −1.0 % |
 | c0013 | 0.0710 / 0.0705 ms | −0.6 % | 3.951 / 3.893 ms | −1.5 % |
-| c0025 | 0.0399 / 0.0385 ms | −3.5 % | 3.833 / 3.760 ms | −1.9 % |
+| c0025 | 0.0399 / 0.0385 ms | −3.6 % | 3.833 / 3.760 ms | −1.9 % |
 | c0116 | 0.0117 / 0.0118 ms | +0.4 % | 3.677 / 3.630 ms | −1.3 % |
 
 **Client row assembly** (after only, reported only): `to_rows()` on one pre-built lookup
 result per path, median of 9 calls (each including dropping the rows), and the lookup speedup
 with it, `(column + to_rows_column) / (index + to_rows_index)`, per run → median.
 
-| Category | `to_rows()` index / column | Lookup with `to_rows()`: index / column | Speedup with `to_rows()` | Official speedup |
+| Category | `to_rows()` index / column | Lookup + `to_rows()`, median + median: index / column | Speedup with `to_rows()` (per-run sums) | Official speedup |
 | --- | --- | --- | --- | --- |
 | c0013 (0.972 %) | 0.442 / 0.432 ms | 0.909 / 6.76 ms | 7.39, 7.35, 7.60 → 7.4× | 13.5× |
 | c0025 (0.504 %) | 0.245 / 0.229 ms | 0.460 / 6.25 ms | 13.87, 13.63, 13.26 → 13.6× | 28.2× |
@@ -375,9 +392,32 @@ Reported only, the ~1 % category (c0013) after 5 % of rows were updated and pump
 | after GC (dirty set empty) | before | 11.83–11.97 / 14.09–14.27 ms | 1.2× | 0 / 106 898 |
 | | after | 10.69–10.71 / 12.86–13.03 ms | 1.2× | 0 / 106 898 |
 
-The dirty variant was 4.3× / 4.0× in 7c; both Phase 12 builds give 1.1–1.2×, so the drop
-comes from Phases 8–11 (the projection fetch through the Phase 11 delta log with 50 000
-updated rows), not from this phase. Not a V3 criterion; recorded for Phase 17.
+The dirty variant was 4.3× / 4.0× in 7c; both Phase 12 builds give 1.1–1.2×, so the drop is
+not from this phase. In both builds the index path takes about 11–12 ms (7c: 2.66 ms)
+while the column path slowed far less (12.6–13.5 ms; 7c: 11.33 ms).
+
+### Before vs 7c (session 2)
+
+846e95f (the 7c harness commit) and 514d209 (before), alternating, three runs each, medians
+of the run medians, speedup as median of per-run speedups:
+
+| Figure | 846e95f (7c) | 514d209 (before) |
+| --- | --- | --- |
+| c0002 lookup, index / column | 4.33 / 10.36 ms, 2.4× | 5.12 / 11.27 ms, 2.2× |
+| c0013 lookup | 0.811 / 6.65 ms, **8.1×** (8.1, 7.6, 8.3) | 1.256 / 7.18 ms, **5.7×** (5.7, 5.9, 5.6) |
+| c0025 lookup | 0.388 / 6.07 ms, 15.7× | 0.613 / 6.41 ms, 10.5× |
+| c0116 lookup | 0.077 / 5.64 ms, 72.9× | 0.100 / 5.72 ms, 57.6× |
+| counts c0002 / c0013 / c0025 / c0116 | 14.1×, 54.2×, 95.0×, 277.3× | 13.5×, 55.6×, 99.4×, 315.8× |
+| c0013 after 5 % updates, dirty, index / column | 2.49 / 10.91 ms, **4.4×** | 12.18 / 13.20 ms, **1.1×** |
+| same, after GC | 2.88 / 12.17 ms, 4.2× | 11.81 / 14.04 ms, 1.2× |
+
+The 7c build reproduces its recorded figures on this machine today (8.1× vs 8.2× at 0.97 %;
+4.4× / 4.2× vs 4.3× / 4.0× dirty), and before's figures repeat session 1 (5.7× vs 5.4×). So
+the slower lookup (8.1× → 5.7× at 0.97 %) and the dirty-variant drop (4.4× → 1.1×, the
+index path 2.5 → 12.2 ms) are **code changes between 846e95f and 514d209 (Phases 8–11), not
+the machine**. Which change causes them was not bisected; that the projection fetch through
+the Phase 11 delta log is the cause is a hypothesis, not measured. A Phase 17 item: bisect
+846e95f..514d209 and profile the dirty-variant index lookup.
 
 **Verdict: confirmed** under the Phase 7 rule (index ≥ 10× column at every category ≤ 1 %,
 for lookups and counts): lookups 13.5× at 0.97 %, 28.2× at 0.5 %, 133.8× at 0.1 %; counts
@@ -391,13 +431,18 @@ without client row assembly is an item for the P1 joint review.
 ### Correctness and crash loop (Phase 12)
 
 - **Ten-minute correctness run** (`nexdb-experiment correctness --rows 1000000 --seconds 600
-  --commit-rate 2000`, `release-checked`) on a8ea3e4 (`main` with item 4's harness): 1 166 331
+  --commit-rate 2000`, `release-checked`) on a8ea3e4 (`main` with item 4's harness; the run
+  script printed `git rev-parse --short HEAD` = a8ea3e4 and built the `release-checked`
+  profile before the run, and the log's `/usr/bin/time` line names
+  `target/release-checked/nexdb-experiment correctness …`): 1 166 331
   commits, 5 203 502 rows written, 24 conflicts, 19 checkpoints, 118 compaction and 9 index
   rebuild requests, 4 592 historical reads (6 `SnapshotTooOld`). Shadow oracle: **23 282
   observations checked, 0 divergences**; exit 0. Forced column executions 9 436 answered, 0
-  refused; forced index 6 988 answered, 60 refused (during the 9 requested rebuilds, as in
-  Phase 11); automatic path fell back 61 times; `fetch_fallbacks` 0. Peak RSS 3.0 GiB
+  refused; forced index 6 988 answered, 60 refused (Phase 11 traced its 64 to the requested
+  index rebuilds; not checked in this run); automatic path fell back 61 times; `fetch_fallbacks` 0. Peak RSS 3.0 GiB
   (2 259 MiB at 62 s, 2 787 MiB at 541 s; the Phase 11 trend).
-- **Crash loop** (`nexdb-experiment crash --iterations 20`, `release-checked`, 20 000 rows):
+- **Crash loop** (`nexdb-experiment crash --iterations 20`, 20 000 rows): run by the same
+  script right after the correctness run, with the same `target/release-checked` binary at
+  a8ea3e4; its log records only the output, not the commit or the command:
   **20/20** recoveries, 19 on the last acknowledged commit and 1 including the in-flight
   commit, 9 921 commits, 22 checkpoints, 1 476 commits interleaved with checkpoint reads.

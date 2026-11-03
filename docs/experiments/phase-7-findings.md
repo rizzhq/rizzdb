@@ -66,9 +66,12 @@ into the result instead of building a `Vec<Value>` per row, saving 0.87 ms at 0.
 paths. Against a same-session baseline (514d209: 5.4×), lookups reach 13.5× / 28.2× / 133.8×
 at 0.97 / 0.5 / 0.1 % and counts 55–308×: **V3 confirmed**, excluding client row assembly.
 With `to_rows()` on both paths the 0.97 % lookup is 7.4× (assembling 9 718 rows costs 0.44 ms,
-about as much as the index lookup itself), a P1 joint-review item. With 5 % of rows updated
-the lookup is now 1.1–1.2× (7c: 4×), unchanged by Phase 12 (the Phase 11 delta log's
-projection fetch); see [Phase 12 re-run](phase-7-results.md#phase-12-re-run).
+about as much as the index lookup itself), a P1 joint-review item. Re-measured in the
+same session, the 7c build 846e95f gives 8.1× at 0.97 % and 4.4× with 5 % of rows updated,
+the Phase 11 build 514d209 5.7× and 1.1×: Phases 8–11 code slowed the index lookup (dirty
+variant: index path 2.5 → 12.2 ms), not the machine and not Phase 12. The cause is not
+bisected; the Phase 11 delta-log projection fetch is a hypothesis. Phase 17 item; see
+[Phase 12 re-run](phase-7-results.md#phase-12-re-run).
 
 *Phase 7c update:* resolved for clean rows: the index keeps a dirty set (rows touched since the
 last settling prune) and answers other candidates from the bitmap alone; values come from a
