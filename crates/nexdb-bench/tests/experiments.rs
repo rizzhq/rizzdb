@@ -165,3 +165,22 @@ fn item_8_harnesses_complete_at_small_scale() {
     assert!(report.workload.0 > 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Phase 14 item 1 acceptance: the `nexdb-memory build-transient` self-test (a 200 000-row
+/// handover build of a projection and of an index, the live heap sampled by the counting
+/// allocator during each) finds each build's transient heap within two scan chunks of the
+/// final representation (streaming builds; the binary asserts it).
+#[test]
+#[allow(clippy::disallowed_methods)] // runs the measurement binary
+fn handover_builds_stream_within_two_chunks() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_nexdb-memory"))
+        .arg("build-transient")
+        .output()
+        .expect("nexdb-memory runs");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && stdout.contains("verdict: within bounds"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

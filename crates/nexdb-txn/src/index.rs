@@ -803,9 +803,19 @@ impl SyncBuild for IndexBuild {
             tb,
         );
         let column = def.column.index();
-        for (id, row) in crate::authority::scan_in_chunks(&*authority, tb, engine.work_batch())? {
-            debug_assert_eq!(id.partition_id, PartitionId::ZERO);
-            writer.load(id.sequence, &row.values()[column]);
+        // Phase 14 item 1: rows stream into the writer chunk by chunk (the transient heap is
+        // one chunk; no collected row set).
+        let mut after = None;
+        loop {
+            let chunk = authority.scan_chunk(tb, after, engine.work_batch())?;
+            for (id, _, row) in &chunk.rows {
+                debug_assert_eq!(id.partition_id, PartitionId::ZERO);
+                writer.load(id.sequence, &row.values()[column]);
+            }
+            match chunk.resume_after {
+                Some(id) => after = Some(id),
+                None => break,
+            }
         }
         bump(&self.stats.builds, 1);
         Ok(Box::new(writer))

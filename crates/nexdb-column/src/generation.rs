@@ -330,6 +330,103 @@ mod tests {
         }
     }
 
+    /// Concatenates `root.merge_cursor(t)` read in chunks of `size` and compares it with
+    /// `merge_scan` of every column at `t`.
+    fn check_merge_cursor(root: &DeltaRoot, t: u64, size: usize) -> Result<(), TestCaseError> {
+        let all: Vec<usize> = (0..TYPES.len()).collect();
+        let (expected, _) = root.merge_scan(ts(t), &all, None, &Overlay::new());
+        let mut cursor = root.merge_cursor(ts(t));
+        let mut got = Vec::new();
+        loop {
+            let chunk = cursor.next_chunk(size);
+            prop_assert!(chunk.len() <= size);
+            if chunk.is_empty() {
+                break;
+            }
+            got.extend(chunk);
+        }
+        prop_assert!(cursor.next_chunk(size).is_empty(), "done stays done");
+        prop_assert_eq!(
+            got,
+            expected.rows(),
+            "merge cursor at {} in chunks of {}",
+            t,
+            size
+        );
+        Ok(())
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 64, ..nexdb_model::seed::proptest_config() })]
+
+        /// Phase 14 item 1: `merge_cursor` chunks concatenated equal `merge_scan` at every
+        /// covered snapshot and random chunk sizes, over random histories with run merges,
+        /// compactions and rewrites (swapped in at random points), from the final root and
+        /// from roots loaded earlier.
+        #[test]
+        fn merge_cursor_equals_merge_scan(
+            base in prop::collection::vec(row("[a-d]{0,2}"), 0..40),
+            block in prop_oneof![Just(1usize), Just(4), Just(1024)],
+            chunk_entries in 1usize..=8,
+            tail_bound in 1usize..=8,
+            commits in commits(),
+            steps in prop::collection::vec((0u8..8, 0u64..40), 30),
+            sizes in prop::collection::vec(1usize..12, 1..4),
+        ) {
+            let seg = segment_at(5, base, block);
+            let mut live = DeltaWriter::new(seg, 0, chunk_entries, tail_bound);
+            let mut d = DeltaStore::for_segment(&live.root().segment);
+            let policy = RunMergePolicy { fan_in: 2 };
+            // Covered snapshots start at the lower bound (raised by every swap).
+            let mut lower = 5;
+            let mut saved: Vec<(DeltaRoot, u64, u64)> = Vec::new();
+            for (k, commit) in commits.iter().enumerate() {
+                let last = 6 + k as u64;
+                apply(&mut live, &mut d, commit, last);
+                let (step, h) = steps[k];
+                let h = ts(h.min(last));
+                let generation = live.generation() + 1;
+                match step {
+                    0 | 1 => {
+                        if let Some(m) = live.root().merge_runs(policy) {
+                            live.install_merged_run(m);
+                        }
+                    }
+                    // Compaction at T' = max(H, t0).
+                    2 => {
+                        let root = live.root();
+                        let t = h.max(root.segment.t0());
+                        let new_seg = segment_from(&d, &root.segment, t, block);
+                        let build = GenerationBuild::start(
+                            &root, t, SwapKind::Compact { segment: new_seg.clone() }, generation, tail_bound,
+                        );
+                        live = build.into_follower(&live).unwrap();
+                        d = d.after(t, &new_seg);
+                        lower = lower.max(t.get());
+                    }
+                    // Rewrite at H.
+                    3 => {
+                        let build = GenerationBuild::start(&live.root(), h, SwapKind::Rewrite, generation, tail_bound);
+                        live = build.into_follower(&live).unwrap();
+                        d.prune(h);
+                        lower = lower.max(h.get());
+                    }
+                    4 => saved.push((live.root(), lower, last)),
+                    _ => {}
+                }
+            }
+            let last = 5 + commits.len() as u64;
+            saved.push((live.root(), lower, last));
+            for (root, lower, last) in &saved {
+                for t in *lower..=*last + 1 {
+                    for size in &sizes {
+                        check_merge_cursor(root, t, *size)?;
+                    }
+                }
+            }
+        }
+    }
+
     /// `catch_up`, `remaining` and `into_follower` refuse another generation.
     #[test]
     fn a_changed_generation_is_stale() {
