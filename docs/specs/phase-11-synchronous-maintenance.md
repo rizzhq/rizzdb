@@ -1,6 +1,6 @@
 # Phase 11 — Synchronous maintenance on non-blocking structures
 
-- **Status:** Approved (2026-11-03, agent judgment; P1 delegated by the user 2026-11-02; revision 3 after agent reviews 1 and 2)
+- **Status:** Implemented (2026-11-03; approved 2026-11-03, agent judgment; P1 delegated by the user 2026-11-02)
 - **Plan section:** [P1 plan](../p1-plan.md), Phase 11; P1 exit criteria 3 and 4
 - **ADRs:** 0016 (synchronous maintenance and non-blocking reads; accepted with this spec,
   amendments below), which amends 0003, 0006, 0007, 0008; relies on 0017 and 0019 as amended
@@ -971,7 +971,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer `W
 | 5b | Handover, generic over a `SyncBuild` trait (build at `Tb`, catch up outside, attach ≤ N with the lifecycle-before-`applied` order), backoff and `Failed`, the bounded re-attach wait for forced queries; tested with the test-only writer; loom `handover_attach_misses_no_commit`, `reattach_never_mixes_roots` | Exit criterion 6 (framework part) | 5a | Reviewed | 5b9f66b, 2d7b021 |
 | 6 | Projections switch to synchronous on the delta log: `ProjectionShared`/`ProjectionWriter` (a `SyncWriter` + `SyncBuild`), root reads, tiered run merges in the task, compaction and rewrite swaps with follower registration and O(1) install, `reclaimable_at` rewrite trigger, `pin_at_or_above_horizon`, `EngineInner::version_horizon` (set by `gc()`), asynchronous cancellation flag, `Pending` removed, projection config (compaction threshold, `RunMergePolicy`), projection exempt work removed; fresh-snapshot differential (column), panic injection, swap, saturation, cancellation, reclamation and parked-reader tests; loom `delta_append_is_published_whole`, `generation_swap_loses_no_append`, `loom_read_guard/projection.rs` | Exit criteria 1, 2, 3, 5, 6, 7 (projections) | 3, 5b | Reviewed | f4eb227, 4ae6d0d, 6ddf16f |
 | 7 | Indexes switch to synchronous on the persistent root: `IndexRoot`, `IndexShared`, `IndexWriter` (`ValueCodes`, `LatestValues`, sorted-set `dirty_values`), per-row prune (root batch, keep-sets, install ≤ N codes and ≤ 64 containers with in-row cursor), GC through the index maintenance mutex (`try_lock`) with yields, size-triggered prune at the fresh `version_horizon`, index exempt work removed; fresh-snapshot differential (index), panic injection, differential port, skip and hot-row tests, parked reader; loom `index_root_capture_is_atomic`, `per_row_prune_skips_rows_changed_after_capture`, `loom_read_guard/index.rs` | Exit criteria 1, 2, 4, 5, 6 (index) | 1, 5b; 6 for `version_horizon` | Reviewed | 49d82f3, 3658c33, 5dd5a21, 6ddf16f |
-| 8 | Lock-hold invariant and measurement: `exempt_work` API removed; `work_bound.rs` with `SyncStats` maxima (incl. hot row); stress test; both latency runs with outputs and control run; memory figure (`nexdb-memory`); crash loop, process-kill test, 10-minute correctness run; `docs/experiments/phase-11-results.md`; ADR 0016/0019 amendment notes | Exit criteria 8, 9, 10, 11 | 6, 7 | Implemented | 4f57745, 477b3de |
+| 8 | Lock-hold invariant and measurement: `exempt_work` API removed; `work_bound.rs` with `SyncStats` maxima (incl. hot row); stress test; both latency runs with outputs and control run; memory figure (`nexdb-memory`); crash loop, process-kill test, 10-minute correctness run; `docs/experiments/phase-11-results.md`; ADR 0016/0019 amendment notes | Exit criteria 8, 9, 10, 11 | 6, 7 | Reviewed | 4f57745, 477b3de, 9c73c92 |
 
 **Parallelism** (file-disjoint sets; the review gate of development process step 3 still
 reviews items one at a time in the table's order):
@@ -1292,6 +1292,13 @@ the work item becomes `Reviewed`.
 | 6 | agent code review | 4 (low) `wait_for_coverage` on a `Failed` projection panics (`lib.rs:943`, `1011-1017`) | Fixed in 6ddf16f: `Failed` filter as for indexes; test `waiting_for_a_failed_projection_returns_false` |
 | 7 | agent code review | 5 (low) the automatic index path waits for a re-attach (`index.rs:1034-1052`) | Fixed in 6ddf16f: `Txn::try_index_lookup`/`try_index_scan`, `Reader::try_index_scan` used by the automatic planner; tested in `panic_injection_disconnects_and_rebuilds_the_index`; item 7 note replaced |
 | 6, 7 | agent code review | 6 (medium) tests: attached representations must stay attached in panic-free differentials; saturation test; split-row test | Fixed in 6ddf16f: assertions in `fresh_snapshots_are_covered_{projection,index}` (index: only after `RebuildIndex`); tests of findings 1 and 2 |
+| 8, review | agent code review | 1 (medium) the forced handover attach was untested and bounded only by `stream_capacity` (`handover.rs:306`, `:109`, `:113-130`) | Fixed in 9c73c92: the forced (third) attach applies at most 4 N mutations, above that the handover restarts after `rebuild_backoff` (`attach_overflows`, not a failed attempt); tests `the_third_attach_attempt_applies_a_queue_within_the_cap` and `an_attach_queue_over_the_cap_restarts_the_handover` (generic test writer, compared with the row store at every snapshot) |
+| 8, review | agent code review | 2 (medium) the handover catch-up stop rule reset on any decrease of the backlog; a sawtooth never stopped (`handover.rs:292-300`) | Fixed in 9c73c92: at most 8 rounds per attach attempt (`CATCH_UP_ROUNDS`), a round applying what was queued at its start |
+| 8, review | agent code review | 3 (medium) ADR 0019 amendment 2 vague about the forced-install limits and claimed `work_bound.rs` asserts them | Fixed in the closing docs commit: limits stated (attach ≤ 4 N mutations; registration tail = entries arriving during the last round plus the section wait, measured maximum 3 300, test bound 20 400); `work_bound.rs` asserts only that no forced install happened in its workload |
+| 8, review | agent code review | 4 (medium) saturation asserts that could not fail; `max_follower_tail` recorded only tails ≤ N (`projection_tests.rs:617`, `:620`, `projection.rs:660`) | Fixed in 9c73c92: one swap is forced on purpose (hook commits 100 inserts before every attempt) and `forced_registrations` must grow; `max_forced_tail` and `max_follower_tail` ≤ 20 400; every tail recorded |
+| 8, review | agent code review | 5 (medium) latency maxima were since engine start, not windowed (`experiments.rs:889-905`) | Fixed in 9c73c92 (`Engine::reset_maxima` at run start) and in the closing docs commit: every latency mode re-run 3 times, medians with min–max reported; the 50 ms `Commit` maximum is stated as a hypothesis |
+| 8, review | agent code review | 6 (low) single runs per mode not disclosed | Resolved with 5: three runs per mode, counts disclosed |
+| 8, review | agent code review | 7 (low) RSS "allocator retention" stated as a finding | Fixed in the closing docs commit: worded as a hypothesis (different builds, no allocator statistics); Phase 17 |
 
 **Item 8** (lock-hold invariant and measurement; each point decided by agent judgment
 (delegated 2026-11-02)):
@@ -1357,9 +1364,11 @@ the work item becomes `Reviewed`.
   `max_registration_attempts` is asserted ≤ 3). Each attempt's catch-up also stops after 8
   rounds (`CATCH_UP_ROUNDS`): with multi-row commits more than N entries arrive during every
   round, so "until a round copied ≤ N" never ended (the strengthened saturation test hung
-  there). The handover got the same treatment: its catch-up stops once the backlog stopped
-  shrinking for 8 rounds, and its third attach attempt applies the whole queue
-  (`forced_attaches`, `max_forced_attach_records`). Index prune installs and run-merge
+  there). The handover got the same treatment: its catch-up runs at most 8 rounds per attach
+  attempt (a round applies what was queued at its start), and its third attach attempt
+  applies the whole queue if it holds at most 4 N mutations, else the handover restarts after
+  `rebuild_backoff` (`forced_attaches`, `max_forced_attach_mutations`, `attach_overflows`;
+  the cap and the fixed round count are from the code review of item 8, findings 1 and 2). Index prune installs and run-merge
   installs take the commit section with maintenance priority. A projection task step installs
   at most 8 run merges (`MERGES_PER_STEP`): under saturation new runs kept arriving and the
   merge loop never ended, starving the step's compaction (found by the same test). **These
@@ -1378,4 +1387,19 @@ the work item becomes `Reviewed`.
 
 ## Retro
 
-Filled in at phase close.
+- "Bounded by N" needs a bound on every loop around the install, not only on the install:
+  three liveness bugs (registration retries, catch-up rounds, the run-merge loop) hid behind
+  bounded installs and appeared only when a saturation test used multi-row commits. Every
+  retry loop gets an explicit cap and a test that drives it past the cap.
+- A protection whose trigger cannot be reached through the protocol (review finding 1 of items
+  6 and 7) still gets a written argument why it is unreachable; the defensive check is kept,
+  but the review log says it is not a reproduced bug.
+- Measurement windows must reset maxima and every latency figure needs repeated runs with a
+  spread before it goes into a results document; the first results draft quoted since-start
+  maxima from single runs. The control run (no representations) is what attributed the commit
+  median to the synchronous apply, and showed that the 50 ms commit-section maxima are not
+  Phase 11's.
+- Statistics recorded only on the good path (`max_follower_tail` for tails ≤ N) made a test
+  assertion vacuous; record every value and assert the bound separately.
+- Tests that need a race (handover and follower tails) are made deterministic with hooks where
+  possible; `work_bound.rs` still uses a committing thread for its tails, bounded to 200 rounds.

@@ -67,10 +67,19 @@ Recorded at the close of the measurement item of the
    Phase 11 latency runs ([results](../experiments/phase-11-results.md)).
 2. **Commit-section installs** of synchronous representations (handover tail, follower tail,
    tail seal, run-merge install, prune install) are commit-section work, outside the
-   invariant, but bounded by N items each (64 containers for a prune install) and asserted in
-   `tests/work_bound.rs` (`SyncStats` maxima). **Exception** (code review of Phase 11 items 6
-   and 7, finding 2): when commits outrun a catch-up, the third follower registration attempt
-   and the third handover attach attempt copy the whole remaining tail, which can exceed N;
-   such forced installs are counted (`forced_registrations`, `forced_attaches`) and their
-   sizes recorded (`max_forced_tail`, `max_forced_attach_records`). None occurred in the
-   latency runs; the saturation test with 100-row commits produces them.
+   invariant, but bounded: at most N records (attach), N entries (follower registration, tail
+   seal), O(runs) (run merge), N codes and 64 containers (prune install). `tests/work_bound.rs`
+   asserts these maxima, including that no forced install happened in its workload; it does
+   not exercise the forced paths below. **Exceptions** (code reviews of Phase 11 items 6–8),
+   both counted and reported:
+   - **Forced handover attach:** the third attach attempt applies the whole queue if it holds
+     at most 4 N mutations (`forced_attaches`, `max_forced_attach_mutations`); above that the
+     handover restarts after `rebuild_backoff` (`attach_overflows`). Tested deterministically
+     in `handover.rs` (both paths).
+   - **Forced follower registration:** the third registration attempt copies every entry still
+     behind: what arrived during the attempt's last catch-up round (at most 8 rounds per
+     attempt) plus what arrived while it waited for the commit section (maintenance priority
+     bounds each committer's yield to 2 ms). There is no fixed cap: the tail grows with the
+     commit rate in entries. Measured maximum 3 300 entries in the W = 16 saturation test with
+     100-row commits (debug build), which asserts at most 20 400 (`max_forced_tail`); no
+     forced registration in the Phase 11 latency runs.
