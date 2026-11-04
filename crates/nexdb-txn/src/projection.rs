@@ -315,6 +315,10 @@ impl SyncWriter for ProjectionWriter {
         self
     }
 
+    fn persists(&self) -> bool {
+        true
+    }
+
     /// The live generation as `publish` last published it (`Arc` clones; a follower is not
     /// part of the published root).
     fn persist_root(&self) -> Option<crate::persist::RepRoot> {

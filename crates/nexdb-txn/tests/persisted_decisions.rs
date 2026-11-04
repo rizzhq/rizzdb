@@ -439,50 +439,115 @@ fn a_disconnected_representation_releases_the_wal() {
     assert!(left <= 2, "{held} segments before, {left} after");
 }
 
-/// Exit criterion 4c: with the checkpoint task's rule (a checkpoint once more than
-/// `checkpoint_wal_bytes` was appended since the last capture, run here by the single writer)
-/// and one extra checkpoint `0.45 × cwb` after each write of the projection (it keeps the
-/// entry, and restarts the task's count: the worst case of the bound), the WAL an attached,
-/// changing projection holds back stays below `max(1.5 × cwb, F + cwb)` plus one segment and
-/// the frames of one commit (`F`, the placeholder's size, is far below `cwb / 2`); asserted
-/// before and after every checkpoint over 8 × `cwb` of writes.
+/// Exit criterion 4c (code review of item 5a, M2): with the checkpoint task's rule (a
+/// checkpoint once more than `cwb = checkpoint_wal_bytes` was appended since the last capture,
+/// run here by the single writer) and extra checkpoints that keep the entry and restart the
+/// task's count — at random points and at the **worst** one, the last commit after a write
+/// that still keeps `since < max(cwb / 2, F)` — the WAL an attached, changing projection holds
+/// back stays at most `max(cwb / 2, F) + cwb` plus one segment and the frames of one commit
+/// (the spec's `max(1.5 × cwb, F + cwb)` with its terms: the segment that holds the entry's
+/// position is kept whole, the task notices the volume one commit late; a single writer
+/// appends nothing during a checkpoint). `F` is the current file's length. Asserted after
+/// every commit, with a small projection (`F < cwb / 2`) and one whose file is larger than
+/// `cwb / 2` (the `F + cwb` term), over 8 × `cwb` of writes each, at 3 seeds.
 #[test]
 fn the_wal_an_attached_representation_holds_stays_bounded() {
-    const CWB: u64 = 8 << 10;
+    nexdb_model::seed::for_each_seed(3, |seed| {
+        let small = bounded_run(seed, 8 << 10, 10);
+        assert!(small.f < (8 << 10) / 2, "small file: {small:?}");
+        let large = bounded_run(seed, 2 << 10, 400);
+        assert!(large.f > (2 << 10) / 2, "file above cwb / 2: {large:?}");
+    });
+}
+
+/// What [`bounded_run`] saw.
+#[derive(Debug)]
+#[allow(dead_code)] // printed
+struct BoundRun {
+    writes: usize,
+    keeps: usize,
+    worst_keeps: usize,
+    /// The largest held WAL and the bound at that point.
+    max_held: (u64, u64),
+    /// The largest `held / bound` seen.
+    closest: f64,
+    /// The last file's length.
+    f: u64,
+}
+
+/// One run of the bound test: a table of `rows` rows with the projection, `cwb`, upserts of one
+/// row per commit.
+fn bounded_run(seed: u64, cwb: u64, rows: i64) -> BoundRun {
+    use rand::{Rng, SeedableRng};
+    let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed);
     let vfs = SimVfs::new(8);
-    let (e, t, _u) = fixture_without_index(&vfs, config(CWB));
+    let e = Engine::create(shared(&vfs), config(cwb)).unwrap();
+    let (t, _) = e.create_table(table("t")).unwrap();
+    for from in (0..rows).step_by(100) {
+        put(&e, t, from..(from + 100).min(rows), 0);
+    }
+    e.create_projection("p", t, vec![ColumnId::ZERO, ColumnId::new(1)])
+        .unwrap();
     attach(&e);
-    e.checkpoint().unwrap();
+    e.checkpoint_flushing().unwrap();
     let segment = e.wal_segment_size();
-    let limit = CWB * 3 / 2 + 2 * segment + 512;
     let start = vfs.appended_bytes("wal-");
+    // `captured`: the WAL position of the last capture (the task's mark); `written`: the
+    // entry's (`RepPersist::replay_wal`).
     let (mut captured, mut written) = (start, start);
-    let mut extra_done = false;
-    let (mut writes, mut keeps, mut max_held) = (0, 0, 0);
+    let mut worst_done = false;
+    let (mut writes, mut keeps, mut worst_keeps) = (0, 0, 0);
+    let (mut max_held, mut closest) = ((0, 0), 0.0_f64);
+    let mut max_commit = 0;
     let mut k = 0;
-    while vfs.appended_bytes("wal-") - start < 8 * CWB {
-        put(&e, t, k % 10..k % 10 + 1, k);
+    let mut v = 1;
+    while vfs.appended_bytes("wal-") - start < 8 * cwb {
+        let before = vfs.appended_bytes("wal-");
+        put(&e, t, k % rows..k % rows + 1, v);
         k += 1;
+        v += 1;
         let now = vfs.appended_bytes("wal-");
-        let task = now - captured > CWB;
-        let extra = !extra_done && now - written >= CWB * 45 / 100;
-        if !(task || extra) {
+        let last_commit = now - before;
+        max_commit = max_commit.max(last_commit);
+        let f = persisted(&e, KP).file.len;
+        let threshold = (cwb / 2).max(f);
+        let bound = threshold + cwb + segment + max_commit;
+        let held = wal_on_disk(&vfs);
+        if held > max_held.0 {
+            max_held = (held, bound);
+        }
+        #[allow(clippy::cast_precision_loss)]
+        {
+            closest = closest.max(held as f64 / bound as f64);
+        }
+        assert!(
+            held <= bound,
+            "seed {seed}, cwb {cwb}: {held} > {bound} (F = {f})"
+        );
+        let since = now - written;
+        let task = now - captured > cwb;
+        // The worst point: this commit keeps `since` below the threshold, the next one (of
+        // the same size) would not.
+        let worst = !worst_done && since < threshold && since + last_commit >= threshold;
+        let random = since < threshold && rng.random_bool(0.02);
+        if !(task || worst || random) {
             continue;
         }
-        let held = wal_on_disk(&vfs);
-        max_held = max_held.max(held);
-        assert!(held <= limit, "before checkpoint: {held} > {limit}");
-        let before = persisted(&e, KP);
+        let entry = persisted(&e, KP);
         e.checkpoint().unwrap();
         captured = vfs.appended_bytes("wal-");
-        if persisted(&e, KP) == before {
-            assert!(!task || now - written < CWB / 2, "a task checkpoint writes");
+        if persisted(&e, KP) == entry {
+            assert!(since < threshold, "kept below the threshold only");
             keeps += 1;
-            extra_done = true;
+            if worst && !task {
+                worst_keeps += 1;
+                worst_done = true;
+            }
         } else {
+            assert!(since >= threshold, "written at the threshold");
             writes += 1;
             written = captured;
-            extra_done = false;
+            worst_done = false;
         }
         assert_eq!(
             e.current_manifest().min_replay_from(),
@@ -490,9 +555,24 @@ fn the_wal_an_attached_representation_holds_stays_bounded() {
             "the projection is the oldest component"
         );
         let held = wal_on_disk(&vfs);
-        assert!(held <= limit, "after checkpoint: {held} > {limit}");
+        assert!(
+            held <= bound,
+            "seed {seed}, cwb {cwb}: after: {held} > {bound}"
+        );
     }
-    eprintln!("{writes} writes, {keeps} keeps, max held {max_held} (limit {limit})");
-    assert!(writes >= 4 && keeps >= 4, "{writes} writes, {keeps} keeps");
-    assert!(max_held > CWB * 5 / 4, "near the bound: {max_held}");
+    let run = BoundRun {
+        writes,
+        keeps,
+        worst_keeps,
+        max_held,
+        closest,
+        f: persisted(&e, KP).file.len,
+    };
+    eprintln!("seed {seed}, cwb {cwb}, {rows} rows: {run:?} (commits ≤ {max_commit} B)");
+    assert!(
+        run.writes >= 3 && run.worst_keeps >= 2,
+        "the worst point was reached: {run:?}"
+    );
+    assert!(run.closest > 0.8, "near the bound: {run:?}");
+    run
 }

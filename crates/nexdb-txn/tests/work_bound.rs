@@ -268,10 +268,14 @@ fn workload(work_batch: usize) -> (BTreeMap<LockClass, LockStatsSnapshot>, Insta
     read_everything(&e.begin_read_only());
     e.checkpoint().unwrap();
     // Phase 14 exit criterion 8 (CI part): the capture decided the attached projection and
-    // index in the commit section in O(tables + representations) steps, with no row work
-    // (`Commit` holds report none: `checkpoint_rows_are_read_outside_the_commit_section`),
-    // and their files were written outside it. Both are persisted (written by this checkpoint
-    // or, with tiny LSM settings, by an earlier helper or task checkpoint and kept since).
+    // index in the commit section, one step per table and representation (the count of
+    // decisions; that a step's cost does not depend on the data is checked by allocation
+    // counts in `nexdb-bench/tests/capture_bound.rs`, code review of item 5a, L1), with no
+    // row work (`Commit` holds report none:
+    // `checkpoint_rows_are_read_outside_the_commit_section`), and their files were written
+    // outside it (`checkpoint.rs`: the test hook commits before each file write). Both are
+    // persisted (written by this checkpoint or, with tiny LSM settings, by an earlier helper
+    // or task checkpoint and kept since).
     assert_eq!(
         e.checkpoint_capture_steps(),
         2 + 2,
