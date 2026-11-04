@@ -1241,6 +1241,13 @@ impl SyncWriter for IndexWriter {
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
         self
     }
+
+    /// The root as `publish` last published it (persistent maps: an O(1) clone).
+    fn persist_root(&self) -> Option<crate::persist::RepRoot> {
+        Some(crate::persist::RepRoot::Index(std::sync::Arc::new(
+            self.root.clone(),
+        )))
+    }
 }
 
 /// The handover build of an index: bitmaps and the latest-value table from the authority at

@@ -9,11 +9,15 @@ use nexdb_bench::crash::{crash_loop, crash_loop_with};
 /// 10–49 reached it in debug builds), so a seed that does is pinned: 278 (the first of a
 /// debug-build search from 221). Observed 2026-11-03 (code review of item 9, L4; debug):
 /// 7 recoveries at `A`, 1 at `A + 1`, 7 checkpoints, 1 252 commits, 699 flushes, 130
-/// compactions, 676 installed LSM components checked. The `A + 1` path with LSM tables is
+/// compactions, 676 installed LSM components checked. Phase 14 item 5a (checkpoints write the
+/// attached projection's and index's files) changed the counts again: seeds 278–314 recover
+/// only at `A`; 315 (the first of a debug-build search from 278) reaches `A + 1`. Observed
+/// 2026-11-04 (debug): 7 recoveries at `A`, 1 at `A + 1`, 2 checkpoints, 794 installed LSM
+/// components checked. The `A + 1` path with LSM tables is
 /// also covered deterministically by `nexdb-txn` `checkpoint.rs`
 /// `crash_at_every_operation_of_a_checkpoint_wal_interleaving_with_lsm` (14 crash points), so
 /// this seed is not the only test of it.
-const SEED_LSM: u64 = 278;
+const SEED_LSM: u64 = 315;
 
 #[test]
 fn crash_loop_recovers_every_time() {

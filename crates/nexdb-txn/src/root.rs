@@ -161,6 +161,10 @@ pub(crate) struct RepControl {
     /// Notified on every lifecycle store (forced-query waits). A std pair: no loom model
     /// waits on it, and it is held only for a check or a notify.
     changed: (std::sync::Mutex<()>, std::sync::Condvar),
+    /// The representation's entry in the current manifest (Phase 14, work item 5a): written
+    /// under the manifest mutex, read by checkpoint captures. Lives as long as the
+    /// representation (rebuilds keep it; the epoch tells incarnations apart).
+    pub persist: std::sync::Arc<crate::persist::RepPersist>,
 }
 
 impl RepControl {
@@ -172,6 +176,7 @@ impl RepControl {
             rebuilds: AtomicU32::new(0),
             retry_at: AtomicU64::new(0),
             changed: (std::sync::Mutex::new(()), std::sync::Condvar::new()),
+            persist: std::sync::Arc::default(),
         }
     }
 
