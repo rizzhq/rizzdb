@@ -8,6 +8,9 @@ publish.workspace = true
 
 [dependencies]
 nexdb-core.workspace = true
+# Phase 14: segment files use the Vfs, the 13a file envelope and the codec.
+nexdb-log.workspace = true
+crc32c.workspace = true
 
 # Phase 11: the delta log's atomics and set-once slots go through `crate::sync`, so the loom
 # models in `nexdb-txn` drive the real log types.

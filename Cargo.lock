@@ -307,8 +307,10 @@ dependencies = [
 name = "nexdb-column"
 version = "0.0.0"
 dependencies = [
+ "crc32c",
  "loom",
  "nexdb-core",
+ "nexdb-log",
  "nexdb-model",
  "proptest",
 ]

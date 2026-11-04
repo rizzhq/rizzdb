@@ -3,6 +3,7 @@
 //! by `RowId`.
 
 mod delta;
+pub mod file;
 pub mod generation;
 mod log;
 mod merge;

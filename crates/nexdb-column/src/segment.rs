@@ -22,14 +22,15 @@ pub const BLOCK_ROWS: usize = 1024;
 
 /// Bit-packed unsigned offsets from a base.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Packed {
-    width: u32,
-    len: usize,
-    words: Vec<u64>,
+pub(crate) struct Packed {
+    pub(crate) width: u32,
+    pub(crate) len: usize,
+    pub(crate) words: Vec<u64>,
 }
 
 impl Packed {
-    fn pack(values: &[u64]) -> Self {
+    /// Packs `values` at the smallest width that holds the largest one.
+    pub(crate) fn pack(values: &[u64]) -> Self {
         let max = values.iter().copied().max().unwrap_or(0);
         let width = 64 - max.leading_zeros();
         let mut words = vec![0u64; (values.len() * width as usize).div_ceil(64)];
@@ -50,7 +51,7 @@ impl Packed {
         }
     }
 
-    fn get(&self, i: usize) -> u64 {
+    pub(crate) fn get(&self, i: usize) -> u64 {
         if self.width == 0 {
             return 0;
         }
@@ -89,7 +90,7 @@ impl Packed {
 
 /// One column of one block.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum BlockData {
+pub(crate) enum BlockData {
     /// Minimum and offsets from it.
     Int64(i64, Packed),
     /// Codes into the column's sorted dictionary.
@@ -111,18 +112,18 @@ pub struct ZoneMap {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct BlockColumn {
-    validity: Vec<bool>,
-    data: BlockData,
+pub(crate) struct BlockColumn {
+    pub(crate) validity: Vec<bool>,
+    pub(crate) data: BlockData,
 }
 
 /// One block: row ids (`base` plus packed offsets, ascending), columns and zone maps.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Block {
-    base: u64,
-    rows: Packed,
-    columns: Vec<BlockColumn>,
-    zones: Vec<ZoneMap>,
+pub(crate) struct Block {
+    pub(crate) base: u64,
+    pub(crate) rows: Packed,
+    pub(crate) columns: Vec<BlockColumn>,
+    pub(crate) zones: Vec<ZoneMap>,
 }
 
 impl Block {
@@ -186,14 +187,9 @@ impl Segment {
             len: 0,
             last: None,
             blocks: Vec::new(),
-            pending_rows: Vec::with_capacity(block_rows),
-            pending: types
-                .iter()
-                .map(|t| PendingColumn::new(*t, block_rows))
-                .collect(),
+            encoder: BlockEncoder::new(types, block_rows),
             interned: types.iter().map(|_| HashMap::new()).collect(),
             scratch: Vec::with_capacity(block_rows),
-            null_json: Json::parse("null").expect("valid JSON"),
         }
     }
 
@@ -249,6 +245,34 @@ impl Segment {
             .map(|(_, d)| intern(*d))
             .sum();
         open + blocks + text
+    }
+
+    /// A segment from decoded parts (the segment file loader, `crate::file`): every block but
+    /// the last holds `block_rows` rows, `len` in all, and `dicts[c]` is the sorted dictionary
+    /// of each `Text` column.
+    pub(crate) fn from_parts(
+        t0: Timestamp,
+        block_rows: usize,
+        types: Vec<DataType>,
+        len: usize,
+        dicts: Vec<Option<Arc<[Arc<str>]>>>,
+        blocks: Vec<Block>,
+    ) -> Self {
+        debug_assert_eq!(blocks.iter().map(|b| b.rows.len).sum::<usize>(), len);
+        Self {
+            t0,
+            block_rows,
+            types,
+            len,
+            dicts,
+            blocks,
+        }
+    }
+
+    /// The encoded blocks (the segment file writer's tests).
+    #[cfg(test)]
+    pub(crate) fn blocks(&self) -> &[Block] {
+        &self.blocks
     }
 
     /// The snapshot the segment was built at.
@@ -584,7 +608,8 @@ impl Segment {
 /// Values of one column of the block being filled.
 enum Pending {
     Int64(Vec<i64>),
-    /// Insertion-order codes (remapped to dictionary codes at [`SegmentBuilder::finish`]).
+    /// Codes: insertion-order codes in a [`SegmentBuilder`] (remapped to dictionary codes at
+    /// [`SegmentBuilder::finish`]), dictionary codes in the segment file writer.
     Text(Vec<u32>),
     Float64(Vec<F64>),
     Bool(Vec<bool>),
@@ -628,81 +653,57 @@ fn take<T>(v: &mut Vec<T>) -> Vec<T> {
     out
 }
 
-/// Streams rows in ascending `RowId` order into a [`Segment`] ([`Segment::builder`]): each
-/// block is encoded when full (`Int64` frame of reference at once, `Text` codes in insertion
-/// order of a per-column interning map, the rest plain); [`SegmentBuilder::finish`] sorts each
-/// dictionary and remaps the packed codes block by block.
-pub struct SegmentBuilder {
-    t0: Timestamp,
+/// Encodes rows into blocks, one block at a time: the row sequences frame-of-reference packed,
+/// per column the validity, the data (`Int64` frame of reference, `Text` packed codes, the
+/// rest plain) and the zone map. Shared by [`SegmentBuilder`] (insertion-order `Text` codes)
+/// and the segment file writer (`crate::file`, dictionary codes), so a block of a segment
+/// file is encoded exactly as the block of the segment built from the same rows.
+pub(crate) struct BlockEncoder {
     block_rows: usize,
-    types: Vec<DataType>,
-    len: usize,
-    last: Option<RowId>,
-    blocks: Vec<Block>,
     /// Row sequences of the block being filled.
     pending_rows: Vec<u64>,
     /// Per column, the block being filled.
     pending: Vec<PendingColumn>,
-    /// Per column, string → insertion code (`Text` columns only). The key is the `Arc` the
-    /// dictionary and the zone maps keep.
-    interned: Vec<HashMap<Arc<str>, u32>>,
     /// Packing scratch (one block).
     scratch: Vec<u64>,
     null_json: Json,
 }
 
-impl std::fmt::Debug for SegmentBuilder {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SegmentBuilder")
-            .field("t0", &self.t0)
-            .field("len", &self.len)
-            .field("blocks", &self.blocks.len())
-            .finish_non_exhaustive()
-    }
-}
-
-impl SegmentBuilder {
-    /// Appends a row (values in projection column order).
-    ///
-    /// # Panics
-    ///
-    /// Panics if `id` is not above the previous row's or not in partition 0, or a value does
-    /// not match its column type (NULL fits every column).
-    pub fn push(&mut self, id: RowId, values: &[Value]) {
-        assert_eq!(
-            id.partition_id,
-            PartitionId::ZERO,
-            "segments hold partition 0"
-        );
-        assert!(
-            self.last.is_none_or(|l| l < id),
-            "rows in strictly ascending RowId order: {id:?} after {:?}",
-            self.last
-        );
-        assert_eq!(values.len(), self.types.len(), "one value per column");
-        for (t, v) in self.types.iter().zip(values) {
-            assert!(
-                v.data_type().is_none_or(|vt| vt == *t),
-                "{v:?} does not fit a {t:?} column"
-            );
+impl BlockEncoder {
+    pub(crate) fn new(types: &[DataType], block_rows: usize) -> Self {
+        Self {
+            block_rows,
+            pending_rows: Vec::with_capacity(block_rows),
+            pending: types
+                .iter()
+                .map(|t| PendingColumn::new(*t, block_rows))
+                .collect(),
+            scratch: Vec::with_capacity(block_rows),
+            null_json: Json::parse("null").expect("valid JSON"),
         }
-        self.last = Some(id);
-        self.pending_rows.push(id.sequence);
-        for ((col, interned), v) in self.pending.iter_mut().zip(&mut self.interned).zip(values) {
-            // A Text zone value is the interned key, so it shares the dictionary's string.
-            let mut key: Option<&Arc<str>> = None;
+    }
+
+    /// Rows in the block being filled.
+    pub(crate) fn pending(&self) -> usize {
+        self.pending_rows.len()
+    }
+
+    /// Appends a row whose values the caller checked against the column types (NULL fits
+    /// every column). `text(c, s)` gives the code of `Text` value `s` in column `c` and the
+    /// `Arc` its zone map keeps. Returns whether the block is full ([`BlockEncoder::seal`]).
+    pub(crate) fn push(
+        &mut self,
+        sequence: u64,
+        values: &[Value],
+        mut text: impl FnMut(usize, &Arc<str>) -> (u32, Arc<str>),
+    ) -> bool {
+        self.pending_rows.push(sequence);
+        for (c, (col, v)) in self.pending.iter_mut().zip(values).enumerate() {
+            let mut key: Option<Arc<str>> = None;
             match (&mut col.values, v) {
                 (Pending::Int64(p), Value::Int64(x)) => p.push(*x),
                 (Pending::Text(p), Value::Text(s)) => {
-                    let (k, code) = match interned.get_key_value(&**s) {
-                        Some((k, c)) => (k, *c),
-                        None => {
-                            let c =
-                                u32::try_from(interned.len()).expect("dictionary codes fit in u32");
-                            interned.insert(s.clone(), c);
-                            (s, c)
-                        }
-                    };
+                    let (code, k) = text(c, s);
                     p.push(code);
                     key = Some(k);
                 }
@@ -718,7 +719,8 @@ impl SegmentBuilder {
             let valid = *v != Value::Null;
             col.validity.push(valid);
             if valid {
-                let zone = || key.map_or_else(|| v.clone(), |k| Value::Text(k.clone()));
+                // A Text zone value is the given key, so it shares the dictionary's string.
+                let zone = || key.clone().map_or_else(|| v.clone(), Value::Text);
                 if col.min.as_ref().is_none_or(|m| v < m) {
                     col.min = Some(zone());
                 }
@@ -729,17 +731,12 @@ impl SegmentBuilder {
                 col.nulls += 1;
             }
         }
-        self.len += 1;
-        if self.pending_rows.len() == self.block_rows {
-            self.seal();
-        }
+        self.pending_rows.len() == self.block_rows
     }
 
-    /// Encodes the block being filled.
-    fn seal(&mut self) {
-        let Some(&base) = self.pending_rows.first() else {
-            return;
-        };
+    /// Encodes the block being filled (`None` if it is empty).
+    pub(crate) fn seal(&mut self) -> Option<Block> {
+        let &base = self.pending_rows.first()?;
         self.scratch.clear();
         self.scratch
             .extend(self.pending_rows.iter().map(|s| s - base));
@@ -784,12 +781,94 @@ impl SegmentBuilder {
             });
             columns.push(BlockColumn { validity, data });
         }
-        self.blocks.push(Block {
+        Some(Block {
             base,
             rows,
             columns,
             zones,
+        })
+    }
+}
+
+/// Streams rows in ascending `RowId` order into a [`Segment`] ([`Segment::builder`]): each
+/// block is encoded when full (`Int64` frame of reference at once, `Text` codes in insertion
+/// order of a per-column interning map, the rest plain); [`SegmentBuilder::finish`] sorts each
+/// dictionary and remaps the packed codes block by block.
+pub struct SegmentBuilder {
+    t0: Timestamp,
+    block_rows: usize,
+    types: Vec<DataType>,
+    len: usize,
+    last: Option<RowId>,
+    blocks: Vec<Block>,
+    /// The block being filled.
+    encoder: BlockEncoder,
+    /// Per column, string → insertion code (`Text` columns only). The key is the `Arc` the
+    /// dictionary and the zone maps keep.
+    interned: Vec<HashMap<Arc<str>, u32>>,
+    /// Remapping scratch (one block).
+    scratch: Vec<u64>,
+}
+
+impl std::fmt::Debug for SegmentBuilder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SegmentBuilder")
+            .field("t0", &self.t0)
+            .field("len", &self.len)
+            .field("blocks", &self.blocks.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl SegmentBuilder {
+    /// Appends a row (values in projection column order).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `id` is not above the previous row's or not in partition 0, or a value does
+    /// not match its column type (NULL fits every column).
+    pub fn push(&mut self, id: RowId, values: &[Value]) {
+        assert_eq!(
+            id.partition_id,
+            PartitionId::ZERO,
+            "segments hold partition 0"
+        );
+        assert!(
+            self.last.is_none_or(|l| l < id),
+            "rows in strictly ascending RowId order: {id:?} after {:?}",
+            self.last
+        );
+        assert_eq!(values.len(), self.types.len(), "one value per column");
+        for (t, v) in self.types.iter().zip(values) {
+            assert!(
+                v.data_type().is_none_or(|vt| vt == *t),
+                "{v:?} does not fit a {t:?} column"
+            );
+        }
+        self.last = Some(id);
+        let interned = &mut self.interned;
+        let full = self.encoder.push(id.sequence, values, |c, s| {
+            let map = &mut interned[c];
+            match map.get_key_value(&**s) {
+                Some((k, code)) => (*code, k.clone()),
+                None => {
+                    let code = u32::try_from(map.len()).expect("dictionary codes fit in u32");
+                    map.insert(s.clone(), code);
+                    (code, s.clone())
+                }
+            }
         });
+        self.len += 1;
+        if full {
+            self.seal();
+        }
+    }
+
+    /// Encodes the block being filled.
+    fn seal(&mut self) {
+        if let Some(block) = self.encoder.seal() {
+            self.blocks.push(block);
+        }
     }
 
     /// Rows pushed so far.
@@ -924,13 +1003,13 @@ enum FilterKind {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use nexdb_core::{ColumnId, PartitionId, ValueRange};
     use proptest::prelude::*;
     use std::ops::Bound;
 
-    const TYPES: [DataType; 5] = [
+    pub(crate) const TYPES: [DataType; 5] = [
         DataType::Int64,
         DataType::Text,
         DataType::Float64,
@@ -938,7 +1017,7 @@ mod tests {
         DataType::Json,
     ];
 
-    fn value_of(t: DataType) -> BoxedStrategy<Value> {
+    pub(crate) fn value_of(t: DataType) -> BoxedStrategy<Value> {
         let v = match t {
             DataType::Int64 => prop_oneof![any::<i64>(), Just(i64::MIN), Just(i64::MAX), -5i64..5]
                 .prop_map(Value::Int64)
@@ -1009,7 +1088,7 @@ mod tests {
     }
 
     /// A 64 KiB string, shared by every row that uses it.
-    fn big_text() -> Value {
+    pub(crate) fn big_text() -> Value {
         thread_local! {
             static BIG: Value = Value::text(&format!("{}z", "x".repeat(64 * 1024 - 1)));
         }
@@ -1017,7 +1096,7 @@ mod tests {
     }
 
     /// Values for the builder test: `Text` with duplicates, NULLs, empty and 64 KiB strings.
-    fn builder_value(t: DataType) -> BoxedStrategy<Value> {
+    pub(crate) fn builder_value(t: DataType) -> BoxedStrategy<Value> {
         match t {
             DataType::Text => prop_oneof![
                 1 => Just(Value::Null),
@@ -1050,7 +1129,7 @@ mod tests {
             })
     }
 
-    fn builder_rows() -> impl Strategy<Value = Vec<(RowId, Vec<Value>)>> {
+    pub(crate) fn builder_rows() -> impl Strategy<Value = Vec<(RowId, Vec<Value>)>> {
         let n = prop_oneof![
             Just(0usize),
             Just(1),
