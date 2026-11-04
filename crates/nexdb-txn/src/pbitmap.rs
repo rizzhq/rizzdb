@@ -157,7 +157,9 @@ impl PBitmap {
     /// # Panics
     ///
     /// If `key` is not above every chunk key, `chunk` is empty or holds a value `≥ 2^16`: the
-    /// loader checks these (rule X7) before calling.
+    /// loader checks these (rule X7) before calling. The `≥ 2^16` check reads `max()`, which is
+    /// only the chunk's maximum when it is one container of key 0: the loader checks that on
+    /// the serialized bytes (X7, `index_file::one_container_of_key_zero`).
     pub fn push_chunk(&mut self, key: u64, chunk: RoaringBitmap) {
         assert!(
             self.chunks.range(key..).next().is_none(),
