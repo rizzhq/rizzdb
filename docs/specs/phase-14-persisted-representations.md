@@ -874,7 +874,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
 | 1 | `nexdb-column`: FOR-packed row ids per block in `Segment`; `SegmentBuilder` (streaming, insertion-order Text codes remapped at `finish`); `Segment::build` via the builder; `Segment::heap_bytes`; `DeltaRoot::merge_cursor`. Engine builds stream: `ProjectionBuild`, compaction `build_segment`, `IndexBuild` without collecting rows | Builder and packed-row-id proptests; `merge_cursor` proptest; existing projection, swap and index tests unchanged; a 200 000-row handover build's transient heap ≤ final representation + 2 chunks (counting allocator in `nexdb-memory` self-test; after the review: 2 measured chunks + the builder's computed terms, also for a high-cardinality Text projection, flat in `N`) | — | Reviewed | `8f39846`, `fba2b86` (docs); review `701c199`, docs commit "Phase 14 item 1 reviewed" |
-| 2 | Segment file format (`nexdb_column::file`): `write_segment_file` (two-pass Text, from a `MergeCursor`), `load_segment_file` with S1–S12; `nexdb-column` → `nexdb-log` path dependency | Segment-file round trip, corruption and decode-rule tests (exit 1, segment part) | 1, 3 | Pending | |
+| 2 | Segment file format (`nexdb_column::file`): `write_segment_file` (two-pass Text, from a `MergeCursor`), `load_segment_file` with S1–S12; `nexdb-column` → `nexdb-log` path dependency | Segment-file round trip, corruption and decode-rule tests (exit 1, segment part) | 1, 3 | Implemented | `8519714`, docs commit "Phase 14 item 2 implemented" |
 | 3 | `nexdb-log`: manifest kind 5 (`DerivedState::Persisted`, decode rules), `min_replay_from`/`files()`/`retire_replaced` with derived files, `FileKind::Segment` and `FileKind::Index`, plan checks, `ReplayTarget::derived_replay_from` and replay routing, lease term, `RecoveryReport` fields; `FixtureBuilder` writes derived entries and files | Manifest tests (exit 1, manifest part); routing unit tests (record applied only to derived; validated only for tables); retention unit test (exit 4a) | — | Implemented | `14ebff1` |
 | 4 | Index file and writer reconstruction (`nexdb-txn`): write from `IndexRoot`, `IndexWriter::from_file` (X1–X10, inversion, `UNKNOWN`), replay-exact apply, end-of-replay settle (point reads and ordered-scan paths); `check_writer` strengthened (bits of a D row = its dirty codes; clean rows exact) and the debug assertion; index `heap_bytes` | Index-file round trip and corruption tests (exit 1, index part); replay-exact + settle proptest; settle-path equivalence | 3 | Implemented | `0997e19` |
 | 5a | Engine checkpoint decisions and install: per-table last-mutation timestamps, `RepPersist` with epoch, the capture over `section.sync`, the decision table, install of the derived map (install check, `RepPersist` update, retirement), no-op rule, `checkpoint_flushing` | Decision-table tests (exit 2) with stub writes; work-bound test (exit 8, CI part); retention tests 4b, 4c | 3 | Pending | |
@@ -985,6 +985,88 @@ unless the spec fixed it.
   size (25 bytes × 262 144 buckets = 6 400 KiB), net of the dictionary that `finish`
   allocates only after the map is freed. The bound adds the previous table of the last
   resize (the sampler did not catch that moment).
+
+**Item 2** (`8519714`). Each point below is decided by agent judgment (delegated 2026-11-02)
+unless the spec fixed it.
+
+- **Interface beside the spec's:** `SegmentFileHeader` gains `next_sequence` (the meta field,
+  from the capture's header; the spec's struct lacked it). `load_segment_file` returns
+  `LoadedSegment { segment, header }`, `header` holding the file's `written_at`,
+  `next_sequence`, `block_rows` and `schema_columns`, so item 6 can make S10's after-replay
+  check. `SegmentFileHeader::for_projection(def, table)` builds the loader's expectation from
+  the catalog. `SegmentWriteStats { rows, blocks, bytes, passes, dict_values }`. The loader
+  compares `projection`, `table`, `columns` and `schema_columns` of `expect` (S4, S5) and
+  ignores its `written_at`, `block_rows` and `next_sequence`; the loaded segment takes the
+  file's `block_rows`. `nexdb-column` depends on `nexdb-log` and `crc32c` (both workspace
+  crates already; no new dependency).
+- **One block encoder for both:** the block encoding of `SegmentBuilder` moved into a
+  `pub(crate) BlockEncoder` (row-id frame of reference, per-column validity, data and zone
+  map), which the builder feeds insertion-order codes and the writer feeds final dictionary
+  codes. A file block is therefore byte-for-byte the encoding of the in-memory block built
+  from the same rows (asserted in the crafting bench), and the loaded segment equals
+  `Segment::build` of the rows (round-trip proptests). NULL slots hold zero (offset, code,
+  float bits, `false`; JSON length 0, loaded as the builder's `null` JSON).
+- **Writer:** pass 1 (only with Text columns) collects a `BTreeSet<Arc<str>>` per Text column
+  (transient linear in the distinct values, like the builder's interning); pass 2 looks codes
+  up by binary search. The cursor is read in chunks that fill the block being encoded
+  (`block_rows − pending`), not in chunks of `work_batch`: no lock is held, and the value
+  buffer is then one block; both passes loop on `is_done()` (short or empty chunks, item 1
+  review L3). Encoded blocks are buffered and appended at 1 MiB. A source that breaks the
+  contract (order, partition, `next_sequence`, types, a Text value missing from pass 1)
+  panics, as `SegmentBuilder::push` does: it is a caller bug, and the writer never writes a
+  file its loader would reject.
+- **Rule names and order:** every reason starts with `"S<n>: "`; block rules add `"block b: "`.
+  S1–S8 run on the footer, header and meta region; then each block runs S9–S12 before the next
+  block is read.
+- **Rule details the spec left open:** S1 also checks the footer's own CRC, its reserved word
+  (0) and a length of at least 48 bytes. S3 also requires `meta_offset ≥ 16`. S4 covers every
+  parse failure of the meta region (counts beyond the region, `has_values` not 0 or 1, invalid
+  zone values), as "meta fully consumed"; changing the column count fails the zone parse (S4).
+  Column type tags are kept raw, so an unknown tag fails S5. S9 includes a block shorter than
+  its CRC and widths above 64 for the row ids, `Int64` and `Text`; S10 includes a sequence that
+  overflows `u64`. **S11 is extended** so that an accepted file decodes to exactly one segment:
+  packed padding bits zero (row ids, `Int64`, `Text`), NULL slots zero, `Float64` canonical bits
+  (the format says "canonical"), and `Int64` base + offset ≤ `i64::MAX` (`Segment::value` wraps
+  while `filter_block` compares in `i128`, so an overflowing offset would make reads and
+  filters disagree). S12 checks `has_values` against `null_count` first, then compares the
+  zone recomputed from the decoded block (Text zone values are the dictionary's `Arc`s, as in
+  a built segment).
+- **Fixtures:** `nexdb_column::file::write_fixture_derived_file` (doc-hidden) is a
+  `DerivedFileFn` for `FixtureBuilder::derived_files`: a real segment file for a projection
+  (from the model's rows at `written_at`), the placeholder for an index (item 4's writer can
+  be composed with it for item 6's recovery matrix).
+- **Tests** (`crates/nexdb-column/src/file/tests.rs`): `written_from_a_root_round_trips`
+  (segment ⊕ delta with random histories, cursor at a random `ts`, `t0` above `written_at`;
+  rows, `Segment` equality, header, stats); `segments_of_every_type_round_trip` (the item 1
+  builder strategy: every type, Text with duplicates, NULLs, empty and 64 KiB strings, 0, 1,
+  1 023–1 025, up to 2 500 and 10 000 rows, id gaps up to 2^40); `truncations_and_bit_flips_are_rejected`
+  (every cut → S1 length; every bit flip → S2 header, S9 block, S3 meta, S1 footer);
+  `empty_and_one_row_segments_round_trip`, `one_pass_without_text_columns`; one test per rule
+  `s1_…` to `s12_…` with crafted files whose CRCs are valid (except where the CRC is the check),
+  among them a copied file under another id (S2), a byte between meta and footer (S3), trailing
+  meta bytes (S4), `written_at > replay_from` and a raised `written_at < replay_from` that
+  loads (S6), and every S11 slot rule on hand-built one-column blocks;
+  `fixture_derived_files_are_real_segments` (plan names the file, it loads as the model's
+  projection at `written_at`).
+- **Must-fail checks** (by hand, reverted; a script disabled one check at a time): removing the
+  footer-reference check, the header check, the meta layout check, the meta `finish`, the
+  representation check, the column check, the `written_at` check, the block offset and row-sum
+  checks, the dictionary order check, the block CRC check, the row-id order and
+  `next_sequence` checks, the Text code check, the JSON canonical check and the zone
+  comparison each fails exactly its rule's test (`s1_` … `s12_`); a writer that writes
+  dictionaries in reverse order or JSON text into NULL slots fails the round-trip proptests.
+- **Measured** (release, `SimVfs`, block rows 1 024; one run, a temporary ignored test):
+
+  | Projection | Rows | File | Heap after load | Write | Load |
+  | --- | --- | --- | --- | --- | --- |
+  | 4× run `(k, ver)` | 1.2 M | 4.0 MB (3.3 B/row) | 6.1 MiB | 128 ms (1 pass) | 37 ms |
+  | L1-like `(id, category /1 000 values/, value < 10^6)` | 1 M | 6.75 MB (6.75 B/row) | 9.3 MiB | 450 ms (2 passes) | 71 ms |
+
+  Against the estimates: the L1 file `F_p ≈ 7 MB` (criterion 7) holds; the `(k, ver)` heap
+  6.1 MiB matches the memory table's 6.2 MiB (the file is smaller because validity is a bit per
+  row on disk and a byte per row in memory); loading is within criterion 3's "≤ 50 ms" for the
+  4× projection and above it (71 ms) for the L1 shape with a dictionary, still far below the
+  1–4 s rebuild.
 
 **Item 3** (`14ebff1`). Each point below is decided by agent judgment (delegated 2026-11-02)
 unless the spec fixed it.
