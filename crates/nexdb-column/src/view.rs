@@ -539,6 +539,28 @@ impl MergeCursor {
     /// end (a run of tombstones or hidden versions); the end is [`MergeCursor::is_done`].
     /// With `max ≥ 1` every call makes progress.
     pub fn next_chunk(&mut self, max: usize) -> Vec<(RowId, Vec<Value>)> {
+        self.chunk(max, None)
+    }
+
+    /// [`MergeCursor::next_chunk`] with only the values of `columns`, in that order (the
+    /// segment file writer's dictionary pass reads its `Text` columns only).
+    pub(crate) fn next_chunk_of(
+        &mut self,
+        max: usize,
+        columns: &[usize],
+    ) -> Vec<(RowId, Vec<Value>)> {
+        self.chunk(max, Some(columns))
+    }
+
+    fn chunk(&mut self, max: usize, columns: Option<&[usize]>) -> Vec<(RowId, Vec<Value>)> {
+        let segment_row = |root: &DeltaRoot, pos: usize| match columns {
+            None => root.segment.row(pos),
+            Some(cs) => cs.iter().map(|c| root.segment.value(*c, pos)).collect(),
+        };
+        let delta_row = |root: &DeltaRoot, e: u32| match columns {
+            None => root.values(e),
+            Some(cs) => cs.iter().map(|c| root.value(*c, e as usize)).collect(),
+        };
         let mut out = Vec::with_capacity(max.min(4_096));
         let visited = self.delta.visited;
         let mut steps = 0usize;
@@ -563,11 +585,11 @@ impl MergeCursor {
             match (seg_next, self.change) {
                 (None, None) => break,
                 (Some(id), None) => {
-                    out.push((id, segment.row(self.pos)));
+                    out.push((id, segment_row(&self.root, self.pos)));
                     self.pos += 1;
                 }
                 (Some(id), Some((row, _))) if id.sequence < row => {
-                    out.push((id, segment.row(self.pos)));
+                    out.push((id, segment_row(&self.root, self.pos)));
                     self.pos += 1;
                 }
                 (seg_next, Some((row, entry))) => {
@@ -577,7 +599,7 @@ impl MergeCursor {
                     }
                     self.change = None;
                     if let Some(e) = entry {
-                        out.push((RowId::new(PartitionId::ZERO, row), self.root.values(e)));
+                        out.push((RowId::new(PartitionId::ZERO, row), delta_row(&self.root, e)));
                     }
                 }
             }
