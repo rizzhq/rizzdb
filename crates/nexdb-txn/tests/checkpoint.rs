@@ -18,11 +18,12 @@ use nexdb_core::{
 use nexdb_log::checkpoint::{manifest_name, newest_valid_manifest, parse_manifest_name};
 use nexdb_log::files::file_name;
 use nexdb_log::manifest::AnyManifest;
+use nexdb_log::manifest::RepKey;
 use nexdb_log::testing::manifest_state;
 use nexdb_log::wal::segment_name;
 use nexdb_log::{DurableConfig, DurableState, SimVfs, Vfs, VfsFile};
 use nexdb_model::seed::for_each_seed;
-use nexdb_txn::testing::ShadowValidator;
+use nexdb_txn::testing::{ShadowValidator, check_derived_files};
 use nexdb_txn::{Engine, EngineConfig, EngineInner, LockClass, RowStorage};
 
 /// The full-state checkpoint's tests (13a: table files, chunked reads, content equality)
@@ -138,6 +139,7 @@ fn random_txn(engine: &Engine, rng: &mut ChaCha8Rng, tables: u32, next_key: &mut
 /// recovery the engine holds exactly that state.
 #[test]
 fn checkpoint_files_equal_the_validated_state() {
+    let totals = Mutex::new(Checked::default());
     for_each_seed(16, |seed| {
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
         let config = EngineConfig {
@@ -151,11 +153,12 @@ fn checkpoint_files_equal_the_validated_state() {
         };
         let mut vfs = SimVfs::new(seed);
         let mut engine = Engine::create(Arc::new(vfs.clone()), config.clone()).unwrap();
-        let mut validator = ShadowValidator::attach(&engine).unwrap();
+        let mut validator = ShadowValidator::attach_with_history(&engine).unwrap();
         engine.create_table(table("t0")).unwrap();
         let mut tables = 1;
         let mut next_key = 0;
         let (mut projection, mut index, mut checkpoints, mut reopens) = (false, false, 0, 0);
+        let mut derived = Checked::default();
         for _ in 0..300 {
             match rng.random_range(0..100) {
                 0..=59 => random_txn(&engine, &mut rng, tables, &mut next_key),
@@ -183,12 +186,23 @@ fn checkpoint_files_equal_the_validated_state() {
                     engine.gc();
                     if rng.random_bool(0.5) {
                         engine.checkpoint().unwrap();
+                        validator.drain();
+                        derived.check(&vfs, &config, &validator);
                     }
                     drop(pin);
                     engine.gc();
                 }
                 75..=89 => {
-                    engine.checkpoint().unwrap();
+                    // Maintenance (no executor) attaches the representations, so checkpoints
+                    // write, raise and keep their files (Phase 14 content equality).
+                    for _ in 0..rng.random_range(0..4) {
+                        engine.maintain();
+                    }
+                    if rng.random_bool(0.3) {
+                        engine.checkpoint_flushing().unwrap();
+                    } else {
+                        engine.checkpoint().unwrap();
+                    }
                     validator.drain();
                     let ts = engine.visible_ts();
                     assert_eq!(validator.state().visible_ts, ts);
@@ -197,6 +211,7 @@ fn checkpoint_files_equal_the_validated_state() {
                         validator.state(),
                         "checkpoint at {ts}"
                     );
+                    derived.check(&vfs, &config, &validator);
                     checkpoints += 1;
                 }
                 90..=93 => {
@@ -207,7 +222,7 @@ fn checkpoint_files_equal_the_validated_state() {
                     vfs = vfs.crash(rng.random());
                     engine = Engine::open(Arc::new(vfs.clone()), config.clone()).unwrap();
                     assert_rows_equal(&engine, &state);
-                    validator = ShadowValidator::attach(&engine).unwrap();
+                    validator = ShadowValidator::attach_with_history(&engine).unwrap();
                     assert_eq!(validator.state(), &state, "recovered state");
                     reopens += 1;
                 }
@@ -215,7 +230,49 @@ fn checkpoint_files_equal_the_validated_state() {
             }
         }
         assert!(checkpoints > 0 && reopens > 0);
+        totals.lock().unwrap().add(&derived);
     });
+    let totals = totals.lock().unwrap();
+    eprintln!("derived files checked: {totals:?}");
+    assert!(
+        totals.segments > 10 && totals.indexes > 10 && totals.raised > 0,
+        "content equality is not vacuous: {totals:?}"
+    );
+}
+
+/// Phase 14 content equality over a run: segment and index files checked, and entries whose
+/// file was written before their `replay_from` (raised or kept).
+#[derive(Debug, Default)]
+struct Checked {
+    segments: usize,
+    indexes: usize,
+    raised: usize,
+}
+
+impl Checked {
+    /// Checks every persisted derived file of the newest manifest against the validator's
+    /// state at the file's `written_at` (exit criterion 2).
+    fn check(&mut self, vfs: &SimVfs, config: &EngineConfig, validator: &ShadowValidator) {
+        let vfs: Arc<dyn Vfs> = Arc::new(vfs.clone());
+        let checked =
+            check_derived_files(&vfs, config.block_rows, &|ts| validator.state_at(ts)).unwrap();
+        let m = nexdb_log::testing::manifest_state(&vfs).unwrap().0;
+        for (key, written_at, _) in checked {
+            match key {
+                RepKey::Projection(_) => self.segments += 1,
+                RepKey::Index(_) => self.indexes += 1,
+            }
+            if m.derived[&key].replay_from() > Some(written_at) {
+                self.raised += 1;
+            }
+        }
+    }
+
+    fn add(&mut self, other: &Checked) {
+        self.segments += other.segments;
+        self.indexes += other.indexes;
+        self.raised += other.raised;
+    }
 }
 
 /// Exit criterion 6: commits interleave between the chunks of a checkpoint (`work_batch = 3`),
@@ -235,8 +292,21 @@ fn commits_between_checkpoint_chunks() {
     let mut validator = ShadowValidator::attach(&engine).unwrap();
     let (t, _) = engine.create_table(table("kv")).unwrap();
     let mut tx = engine.begin();
-    let ids: Vec<RowId> = (0..20).map(|k| tx.insert(t, row(k, 0)).unwrap()).collect();
+    let ids: Vec<RowId> = (0..20)
+        .map(|k| tx.insert(t, row(k, k % 3)).unwrap())
+        .collect();
     tx.commit().unwrap();
+    // Phase 14: an attached projection and index, written by the checkpoint from the roots it
+    // captured while the hook commits, collects garbage and runs their maintenance before each
+    // file write (so the files are read outside the commit section: a commit from the hook
+    // would deadlock otherwise).
+    engine
+        .create_projection("p", t, vec![ColumnId::ZERO, ColumnId::new(1)])
+        .unwrap();
+    engine.create_index("i", t, ColumnId::new(1)).unwrap();
+    let wait = std::time::Duration::from_secs(10);
+    assert!(engine.wait_for_coverage(ProjectionId::ZERO, engine.visible_ts(), wait));
+    assert!(engine.wait_for_index(IndexId::ZERO, engine.visible_ts(), wait));
     validator.drain();
     let before = validator.state().clone();
     let ts0 = engine.visible_ts();
@@ -246,7 +316,7 @@ fn commits_between_checkpoint_chunks() {
         let i = counter.fetch_add(1, Ordering::Relaxed);
         let mut tx = e.begin();
         // Rows ahead of and behind the chunk cursor change; a new row lands after it.
-        let k = (i * 7 % 20) as i64;
+        let k = (i * 7 % 12) as i64; // rows 12.. are deleted from 19 down
         tx.update(t, ids[k as usize], row(k, i as i64 + 1)).unwrap();
         tx.insert(t, row(100 + i as i64, 0)).unwrap();
         if i % 3 == 2 {
@@ -261,15 +331,46 @@ fn commits_between_checkpoint_chunks() {
         }
         // Without the checkpoint's pin this GC would prune the versions visible at `ts0`.
         e.gc();
+        e.maintain();
     })));
     engine.checkpoint().unwrap();
     engine.set_checkpoint_hook(None);
-    assert!(n.load(Ordering::Relaxed) >= 7, "one commit per chunk");
+    assert!(
+        n.load(Ordering::Relaxed) >= 9,
+        "one commit per chunk and file"
+    );
     assert!(engine.visible_ts() > ts0);
     assert_eq!(
         checkpoint_state(&vfs, ts0),
         before,
         "the state at the checkpoint's visible_ts"
+    );
+    // Content equality (Phase 14 exit criterion 2): both files hold the state at `ts0`.
+    let rows = |ts: Timestamp| {
+        (ts == ts0).then(|| {
+            before
+                .tables
+                .iter()
+                .map(|(id, t)| (*id, t.rows.clone()))
+                .collect()
+        })
+    };
+    let checked = check_derived_files(
+        &(Arc::new(vfs.clone()) as Arc<dyn Vfs>),
+        config.block_rows,
+        &rows,
+    )
+    .unwrap();
+    assert_eq!(
+        checked
+            .iter()
+            .map(|(k, at, _)| (*k, *at))
+            .collect::<Vec<_>>(),
+        [
+            (RepKey::Projection(ProjectionId::ZERO), ts0),
+            (RepKey::Index(IndexId::ZERO), ts0)
+        ],
+        "both written at the checkpoint"
     );
     validator.drain();
     let after = validator.state().clone();

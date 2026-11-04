@@ -192,3 +192,22 @@ fn handover_builds_stream_within_two_chunks() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+/// Phase 14 item 5b acceptance: `Engine::representation_bytes` against the counting allocator
+/// (`nexdb-memory rep-bytes`): building the `items` projection and then its index over 100 000
+/// rows in an otherwise idle engine, the reported growth of each is within ±25 % of the live
+/// heap growth (the binary asserts it).
+#[test]
+#[allow(clippy::disallowed_methods)] // runs the measurement binary
+fn representation_bytes_match_the_allocator() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_nexdb-memory"))
+        .args(["rep-bytes", "--rows", "100000"])
+        .output()
+        .expect("nexdb-memory runs");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && stdout.contains("verdict: within bounds"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

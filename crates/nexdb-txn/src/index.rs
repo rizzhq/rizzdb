@@ -71,6 +71,24 @@ impl HasLower for IndexRoot {
     }
 }
 
+impl IndexRoot {
+    /// Heap bytes of the root (estimate, Phase 14 `representation_bytes`): the value map's
+    /// nodes (values and bitmap heads inline), per value its string and its bitmap
+    /// ([`PBitmap::heap_bytes`]); D and its timestamp map's nodes. One pass over the value
+    /// map, the chunk maps and the nodes: O(values + chunks), no lock.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let bitmaps: usize = self
+            .bitmaps
+            .iter()
+            .map(|(v, b)| b.heap_bytes() + value_heap(v))
+            .sum();
+        self.bitmaps.node_bytes()
+            + bitmaps
+            + self.dirty.heap_bytes()
+            + self.dirty_by_ts.node_bytes()
+    }
+}
+
 /// Per-index hook run by the prune between the batch selection and the keep-set capture.
 pub type PruneHook = Box<dyn FnMut(&EngineInner, &[u64]) + Send>;
 
@@ -82,6 +100,9 @@ pub(crate) struct IndexShared {
     pub rep: RepShared<IndexRoot>,
     /// **Test only:** runs between a prune batch's selection and its keep-set capture.
     prune_hook: std::sync::Mutex<Option<PruneHook>>,
+    /// [`IndexWriter::tables_bytes`] at the last publication (`Engine::representation_bytes`;
+    /// Relaxed, an estimate).
+    pub tables_bytes: std::sync::atomic::AtomicU64,
 }
 
 impl IndexShared {
@@ -91,6 +112,7 @@ impl IndexShared {
             def,
             rep: RepShared::new(LockClass::Index),
             prune_hook: std::sync::Mutex::new(None),
+            tables_bytes: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -269,7 +291,6 @@ impl ValueCodes {
         }
     }
 
-    #[cfg_attr(not(test), allow(dead_code))] // recovery and checkpoints (Phase 14 items 5b, 6)
     /// Heap bytes (estimate): value pages, strings, and about 64 bytes per hash-map entry.
     pub fn heap_bytes(&self) -> usize {
         self.pages.len() * VALUE_PAGE * std::mem::size_of::<Value>()
@@ -421,7 +442,6 @@ impl LatestValues {
         self.rows
     }
 
-    #[cfg_attr(not(test), allow(dead_code))] // recovery and checkpoints (Phase 14 items 5b, 6)
     /// Heap bytes: the pages and the page map (about 32 bytes per entry).
     pub fn heap_bytes(&self) -> usize {
         self.pages.len() * (PAGE * 4 + 32)
@@ -656,8 +676,13 @@ impl IndexWriter {
         containers
     }
 
-    /// The root to publish.
+    /// The root to publish; also stores the writer tables' heap estimate beside it
+    /// ([`IndexShared::tables_bytes`], O(1)).
     fn live_root(&self) -> Arc<Root<IndexRoot>> {
+        self.shared.tables_bytes.store(
+            u64::try_from(self.tables_bytes()).unwrap_or(u64::MAX),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         Arc::new(Root::Live(self.root.clone()))
     }
 
@@ -1020,26 +1045,21 @@ impl IndexWriter {
         })
     }
 
-    #[cfg_attr(not(test), allow(dead_code))] // recovery and checkpoints (Phase 14 items 5b, 6)
     /// Heap bytes of the writer and its root (estimate, Phase 14 `representation_bytes`):
-    /// latest-value pages, interned values, bitmaps (containers' serialized sizes plus slot
-    /// overheads) and D with its writer maps (about 64 bytes per map entry, 4 per code). One
-    /// pass over the value map and the chunk maps: O(values + chunks).
+    /// [`IndexRoot::heap_bytes`] plus [`Self::tables_bytes`]. O(values + chunks).
     pub(crate) fn heap_bytes(&self) -> usize {
-        let bitmaps: usize = self
-            .root
-            .bitmaps
-            .iter()
-            .map(|(v, b)| b.heap_bytes() + std::mem::size_of::<Value>() + value_heap(v) + 32)
-            .sum();
-        let dirty = self.root.dirty.heap_bytes() + self.root.dirty_by_ts.len() * 64;
-        let writer_d = self.dirty_since.len() * 64
-            + self
-                .dirty_values
-                .values()
-                .map(|codes| 96 + 4 * codes.len())
-                .sum::<usize>();
-        self.latest.heap_bytes() + self.codes.heap_bytes() + bitmaps + dirty + writer_d
+        self.root.heap_bytes() + self.tables_bytes()
+    }
+
+    /// Heap bytes of the writer's own tables (estimate, O(1)): latest-value pages, interned
+    /// values, and D's writer maps at about 64 bytes per `dirty_since` entry and 100 per
+    /// `dirty_values` entry (its set counted with one code; Phase 14 item 5b: computed at
+    /// every publication, so it may not walk D).
+    pub(crate) fn tables_bytes(&self) -> usize {
+        self.latest.heap_bytes()
+            + self.codes.heap_bytes()
+            + self.dirty_since.len() * 64
+            + self.dirty_values.len() * 100
     }
 
     #[cfg_attr(not(test), allow(dead_code))] // recovery and checkpoints (Phase 14 items 5b, 6)

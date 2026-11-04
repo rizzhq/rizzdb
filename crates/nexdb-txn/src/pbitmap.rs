@@ -173,13 +173,20 @@ impl PBitmap {
         self.chunks.insert(key, Arc::new(chunk));
     }
 
-    /// Heap bytes (estimate): the containers' serialized sizes plus about 48 bytes per chunk
-    /// for its `Arc` and map slot.
+    /// Heap bytes (estimate, Phase 14 `representation_bytes`): the chunk map's nodes, and per
+    /// chunk its `Arc<RoaringBitmap>` allocation, its container vector (about 32 bytes per
+    /// container slot, at least four slots as a vector grows) and its containers' stores
+    /// (array stores by capacity, 2 bytes per slot; bitmap stores 8 KiB). O(chunks).
     pub fn heap_bytes(&self) -> usize {
-        self.chunks
-            .iter()
-            .map(|(_, c)| c.serialized_size() + 48)
-            .sum()
+        let chunk = |c: &RoaringBitmap| {
+            let s = c.statistics();
+            // roaring 0.10 reports array-store capacity × 4 bytes and bitmap stores in bits.
+            let stores = s.n_bytes_array_containers / 2 + s.n_bytes_bitset_containers / 8;
+            16 + std::mem::size_of::<RoaringBitmap>()
+                + 32 * (s.n_containers as usize).max(4)
+                + usize::try_from(stores).unwrap_or(usize::MAX)
+        };
+        self.chunks.node_bytes() + self.chunks.iter().map(|(_, c)| chunk(c)).sum::<usize>()
     }
 
     /// Nodes and containers copied on write so far by mutations of this bitmap and of the

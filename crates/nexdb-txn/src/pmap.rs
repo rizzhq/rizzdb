@@ -249,6 +249,30 @@ pub(crate) struct PMap<K, V> {
     copies: u64,
 }
 
+impl<K, V> PMap<K, V> {
+    /// Heap bytes of the map's nodes (Phase 14 `representation_bytes`): per node its `Arc`
+    /// allocation (two counters and the node) and its key and value (or child) vectors by
+    /// capacity, so the entries' inline sizes are counted; their own heap is not. A node shared
+    /// with another map is counted in both. O(nodes).
+    pub fn node_bytes(&self) -> usize {
+        fn walk<K, V>(node: &Node<K, V>) -> usize {
+            let own = 16 + std::mem::size_of::<Node<K, V>>();
+            match node {
+                Node::Leaf(l) => {
+                    own + l.keys.capacity() * std::mem::size_of::<K>()
+                        + l.vals.capacity() * std::mem::size_of::<V>()
+                }
+                Node::Internal(n) => {
+                    own + n.keys.capacity() * std::mem::size_of::<K>()
+                        + n.children.capacity() * std::mem::size_of::<Arc<Node<K, V>>>()
+                        + n.children.iter().map(|c| walk(c)).sum::<usize>()
+                }
+            }
+        }
+        self.root.as_deref().map_or(0, walk)
+    }
+}
+
 impl<K, V> Default for PMap<K, V> {
     fn default() -> Self {
         Self {

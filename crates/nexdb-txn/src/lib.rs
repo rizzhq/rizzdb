@@ -2402,7 +2402,13 @@ impl EngineInner {
             r.persist = self.rep_persist(r.key);
         }
         Ok(CheckpointCapture::pinned(
-            header, history, pin, tables, reps, wal_now,
+            header,
+            history,
+            pin,
+            tables,
+            reps,
+            wal_now,
+            self.config.block_rows,
         ))
     }
 
@@ -2424,6 +2430,32 @@ impl EngineInner {
     pub fn checkpoint_capture_steps(&self) -> u64 {
         self.capture_steps
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Heap of every attached projection and index (Phase 14 spec, "Out": representations are
+    /// resident, reported here and not part of `LsmConfig::memory_budget`): per projection its
+    /// published segment and delta log ([`nexdb_column::Segment::heap_bytes`],
+    /// [`nexdb_column::DeltaRoot::heap_bytes`]), per index its published root and the writer's
+    /// tables as of its last publication. Estimates from slot sizes and lengths. Loads each
+    /// published root (a root-cell hold of an `Arc` clone each) and reads it with no lock:
+    /// O(representations + segment blocks + index values and chunks), no row work. Not
+    /// counted: a representation that is not attached (its build), a swap's follower
+    /// generation, and old generations readers still hold.
+    pub fn representation_bytes(&self) -> RepresentationBytes {
+        let mut out = RepresentationBytes::default();
+        for p in self.projection_states() {
+            if let root::Root::Live(r) = &*p.rep.root.load(&self.locks) {
+                out.segments += r.delta.segment.heap_bytes();
+                out.deltas += r.delta.heap_bytes();
+            }
+        }
+        for i in self.index_states() {
+            if let root::Root::Live(r) = &*i.rep.root.load(&self.locks) {
+                let tables = i.tables_bytes.load(std::sync::atomic::Ordering::Relaxed);
+                out.indexes += r.heap_bytes() + usize::try_from(tables).unwrap_or(usize::MAX);
+            }
+        }
+        out
     }
 
     /// What the checkpointer wrote and deleted since open (bytes per file kind, installs,
@@ -2581,6 +2613,26 @@ fn load_component_rows(
     }
 }
 
+/// The heap of the attached projections and indexes ([`EngineInner::representation_bytes`],
+/// estimates; Phase 14).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RepresentationBytes {
+    /// The projections' published segments.
+    pub segments: usize,
+    /// The projections' published delta logs (chunks, arenas, runs, row sets).
+    pub deltas: usize,
+    /// The indexes' published roots (bitmaps, D) and their writers' tables (latest values,
+    /// interned values, D maps).
+    pub indexes: usize,
+}
+
+impl RepresentationBytes {
+    /// The sum of every part.
+    pub fn total(&self) -> usize {
+        self.segments + self.deltas + self.indexes
+    }
+}
+
 /// A test hook run before every checkpoint chunk read ([`EngineInner::set_checkpoint_hook`]).
 pub type CheckpointHook = std::sync::Arc<dyn Fn(&EngineInner) + Send + Sync>;
 
@@ -2637,14 +2689,22 @@ fn install_capture(
     }
     // Phase 14 "Write": outside every engine lock but the manifest mutex's short `allocate`
     // holds; the captured root keeps its generation alive until the write ends.
+    // The test hook runs before each representation write too, so commits, swaps and prunes
+    // interleave with it (the content-equality tests).
     let mut written = std::collections::BTreeMap::new();
     for r in &capture.reps {
         if let RepCapture::Write(root) = &r.decision {
             let id = files.allocate()?;
-            written.insert(
+            files.before_read();
+            let file = persist::write_rep_file(
+                files.vfs(),
+                id,
                 r.key,
-                persist::write_rep_file(files.vfs(), id, r.key, c, root)?,
-            );
+                &capture.header,
+                capture.block_rows,
+                root,
+            )?;
+            written.insert(r.key, file);
         }
     }
     vfs.sync_dir()?;
@@ -2831,6 +2891,8 @@ mod capture {
         pub reps: Vec<CapturedRep>,
         /// The WAL appended-bytes counter at the capture (`RepPersist::replay_wal`).
         pub wal_now: u64,
+        /// The engine's `block_rows` (segment files, rule S6).
+        pub block_rows: usize,
     }
 
     impl CheckpointCapture {
@@ -2842,6 +2904,7 @@ mod capture {
             tables: Vec<CapturedTable>,
             reps: Vec<CapturedRep>,
             wal_now: u64,
+            block_rows: usize,
         ) -> Self {
             debug_assert_eq!(pin.ts(), header.visible_ts, "pinned at the checkpoint");
             Self {
@@ -2851,6 +2914,7 @@ mod capture {
                 tables,
                 reps,
                 wal_now,
+                block_rows,
             }
         }
 
@@ -2870,6 +2934,7 @@ mod capture {
             history: std::sync::Arc<CatalogHistory>,
             tables: Vec<CapturedTable>,
             reps: Vec<CapturedRep>,
+            block_rows: usize,
         ) -> Self {
             Self {
                 header,
@@ -2878,6 +2943,7 @@ mod capture {
                 tables,
                 reps,
                 wal_now: 0,
+                block_rows,
             }
         }
     }
