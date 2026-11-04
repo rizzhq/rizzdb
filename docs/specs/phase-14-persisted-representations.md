@@ -456,11 +456,14 @@ pub(crate) enum RepCapture {
 }
 
 impl Engine {
-    /// Heap of every projection and index (segments, delta logs, index roots and writer tables;
-    /// estimates from slot sizes, O(representations)). Checked against the counting allocator
-    /// (test plan).
+    /// Heap of every attached projection and index (segments, delta logs, index roots and
+    /// writer tables; estimates from slot sizes and capacities, read from the published roots
+    /// with no lock: O(representations + segment blocks + index values and chunks), no row
+    /// work; item 5b). Checked against the counting allocator (test plan).
     pub fn representation_bytes(&self) -> RepresentationBytes;
 }
+pub struct RepresentationBytes { pub segments: usize, pub deltas: usize, pub indexes: usize }
+// + `fn total(&self) -> usize`
 pub struct RecoveryReport { /* 13a/13b fields, plus: */
     pub derived_loaded: Vec<RepKey>,
     pub derived_rebuilt: Vec<(RepKey, String)>,      // reason: rebuild-required, created in the
@@ -908,7 +911,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer
 | 3 | `nexdb-log`: manifest kind 5 (`DerivedState::Persisted`, decode rules), `min_replay_from`/`files()`/`retire_replaced` with derived files, `FileKind::Segment` and `FileKind::Index`, plan checks, `ReplayTarget::derived_replay_from` and replay routing, lease term, `RecoveryReport` fields; `FixtureBuilder` writes derived entries and files | Manifest tests (exit 1, manifest part); routing unit tests (record applied only to derived; validated only for tables); retention unit test (exit 4a) | — | Implemented | `14ebff1` |
 | 4 | Index file and writer reconstruction (`nexdb-txn`): write from `IndexRoot`, `IndexWriter::from_file` (X1–X10, inversion, `UNKNOWN`), replay-exact apply, end-of-replay settle (point reads and ordered-scan paths); `check_writer` strengthened (bits of a D row = its dirty codes; clean rows exact) and the debug assertion; index `heap_bytes` | Index-file round trip and corruption tests (exit 1, index part); replay-exact + settle proptest; settle-path equivalence | 3 | Reviewed | `0997e19`; review `9f1b7ef`, docs commit "Phase 14 item 4 reviewed" |
 | 5a | Engine checkpoint decisions and install: per-table last-mutation timestamps, `RepPersist` with epoch, the capture over `section.sync`, the decision table, install of the derived map (install check, `RepPersist` update, retirement), no-op rule, `checkpoint_flushing` | Decision-table tests (exit 2) with stub writes; work-bound test (exit 8, CI part); retention tests 4b, 4c | 3 | Reviewed | `04428c2`, `b515649`, docs commit "Phase 14 item 5a implemented" (item 3 review fixes: `1ea4e4a`); review `7c9d8b6`, docs commit "Phase 14 item 5a reviewed" |
-| 5b | Representation file writes in the checkpoint (projection from `merge_cursor`, index file), `CheckpointStats` per kind, `Engine::representation_bytes`, content-equality hook in the interleaving tests | Content equality (exit 2); `CheckpointStats` vs files on disk with concurrent commits; `representation_bytes` vs the counting allocator | 2, 4, 5a | Pending | |
+| 5b | Representation file writes in the checkpoint (projection from `merge_cursor`, index file), `CheckpointStats` per kind, `Engine::representation_bytes`, content-equality hook in the interleaving tests | Content equality (exit 2); `CheckpointStats` vs files on disk with concurrent commits; `representation_bytes` vs the counting allocator | 2, 4, 5a | Implemented | `57b6a46`, docs commit "Phase 14 item 5b implemented" (item 5a review fixes: `7c9d8b6`) |
 | 6 | Engine recovery: open derived components (load, P3 fallbacks, `load_representations`), replay into private loaded writers under `catch_unwind`, end-replay order (authorities, then index settle), re-persist `RepCapture`s before `finish`, attach at engine start, report fields | Exit-3 open tests (every fallback case); raise-across-incarnations test; recovery matrix with derived fixtures, including retention 4d (both rule-A orders); differential suites with reopen steps | 5b | Pending | |
 | 7 | Harnesses and first measurement of every measured criterion (one run each, before the campaign): `nexdb-memory larger-than-memory --representations` (build stage, third reader, verification of representations, `representation_bytes` per sample), `nexdb-experiment recovery --storage lsm` loaded vs rebuild (plus the large-D run), write amplification 600 s, latency 60 s; results compared with the spec's estimates in the implementation notes (a miss stops the phase for a spec amendment, 13b retro) | One run of each with figures and the estimate comparison recorded | 6 | Pending | |
 | 8 | Crash and retention campaign: crash at every operation (exit 5 cases), crash-loop harness asserting loaded representations and content equality, crash loop 20/20 over seeds 1–10, process-kill 20/20, `NEXDB_LSM_TINY` suite, 13b-database fixture test | Exit 4, 5, 9 (crash and regression parts) | 6 | Pending | |
@@ -1532,6 +1535,102 @@ unless the spec fixed it.
     `.idx`; `LatencyReport::representation_file_bytes` gives the segment and index file bytes
     of the window and with the debt step (from `CheckpointStats`), for criterion 7's separate
     report.
+
+**Item 5b** (`57b6a46`). Each point below is decided by agent judgment (delegated 2026-11-02)
+unless the spec fixed it.
+
+- **Writes:** `persist::write_rep_file(vfs, id, key, &header, block_rows, &root)` replaces the
+  5a placeholder: a projection's file is `write_segment_file(vfs, id,
+  &SegmentFileExpect::for_projection(def, &table.def, block_rows).header(C, next_sequence),
+  &root.delta)` (item 2 review, M2), an index's `write_index_file` from its `IndexRoot`, the
+  definitions and `next_sequence` from the capture's header (catalog at `C`).
+  `CheckpointCapture` carries `EngineConfig::block_rows` (S6). The writes run in step 4 after
+  the table files, each after a short `allocate`, with no engine lock; every error retires
+  the attempt's files through the 5a path (`ComponentFiles::created`). The checkpoint test
+  hook (`before_read`) now also runs before each representation write, so tests commit,
+  collect garbage and run maintenance (swaps, prunes) between the capture and each write.
+- **A projection file does not depend on when the root is taken after `C`**, only an index
+  file does: `merge_cursor(C)` filters delta entries newer than `C`, and the checkpoint pin
+  keeps compactions at `t0 ≤ C`, while an index root has no timestamps outside D. The hand
+  check therefore needed both directions (below).
+- **`Engine::representation_bytes`** (`RepresentationBytes { segments, deltas, indexes }`,
+  `total()`): per attached projection `Segment::heap_bytes` and `DeltaRoot::heap_bytes` of the
+  published root; per index `IndexRoot::heap_bytes` of the published root plus
+  `IndexShared::tables_bytes`, an O(1) estimate of the writer's tables (latest-value pages,
+  interned values, D maps at 64 / 100 bytes per entry) that the writer stores at every
+  publication (`live_root`). Not counted: representations that are not attached (their
+  builds), a swap's follower and old generations held by readers. The first index estimate
+  (serialized container sizes + 48 bytes per chunk) reported 0.65 of the allocator's figure:
+  a chunk costs its `Arc<RoaringBitmap>`, a container vector of at least four 32-byte slots
+  and array stores by capacity, and every bitmap has its own `PMap` node. `PBitmap::heap_bytes`
+  now counts those (from `RoaringBitmap::statistics`, whose byte figures are corrected for
+  roaring 0.10's units) and `PMap::node_bytes` walks the nodes (capacities, entries inline).
+  `IndexWriter::heap_bytes` (item 4) is now `IndexRoot::heap_bytes + tables_bytes`, so its
+  D-map term is the O(1) estimate (one code per row of D) instead of a walk.
+- **Self-test** `nexdb-memory rep-bytes [--rows N]` (`nexdb-bench` test
+  `representation_bytes_match_the_allocator`, 100 000 rows, ≈ 12 s in debug): idle engine, no
+  executor, warm caches; the reported growth of each build against the live-heap growth:
+
+  | Build | 100 000 rows: reported / allocator | 1 M rows |
+  | --- | --- | --- |
+  | projection `(id, category, value)` | 985 / 969 KiB (1.017) | 9 527 / 9 536 KiB (0.999) |
+  | index on `category` | 1 327 / 1 309 KiB (1.014) | 9 369 / 9 378 KiB (0.999) |
+
+  Must-fail: the item 4 bitmap estimate gives 850 / 1 309 KiB (0.649) and fails ±25 %.
+- **Content equality** (`nexdb_txn::testing::check_derived_files(vfs, block_rows, rows_at)`,
+  doc-hidden): for every kind 5 entry of the newest manifest, a segment file is loaded with
+  S1–S12 and its rows in `RowId` order must equal the projection of the table's rows at the
+  file's `written_at` (`rows_at`, e.g. `ShadowValidator::state_at`); an index file is read
+  with X1–X8 and must have, at `written_at`, a bit of every live row's value, exactly the
+  live value's bit for every row outside D, every row of D below the file's `next_sequence`
+  (inserted, so mutated, at or below `written_at`), and `rows` equal to the live rows; then
+  `LoadedIndexWriter::from_loaded` must accept it (X9, X10). Used in
+  `checkpoint_files_equal_the_validated_state` (16 seeds: random histories with DDL, GC under
+  pins, crashes and reopens; the representations attach through `maintain()`; plain and
+  flushing checkpoints; a validator with history; the run must check more than 10 segment and
+  10 index files and at least one raised or kept entry: one run checked 587 segment and 628
+  index files, 303 with `written_at < replay_from`), `commits_between_checkpoint_chunks`
+  (projection and index attached; the hook commits, collects garbage and runs maintenance
+  before every chunk read and before each file write: both files hold the state at the
+  checkpoint's `C`, which also shows that no file write holds the commit section, since the
+  hook's commits would deadlock) and the `CheckpointStats` test below (after every checkpoint,
+  with two threads committing). The crash loop and recovery checks are items 6 and 8.
+- **Hand check "capture outside the commit section"** (exit criterion 2, deferred from 5a; by
+  hand, reverted): (1) the capture takes the roots after leaving its commit section, after
+  the checkpoint hook committed once (a commit that raced in), in a second commit section:
+  `commits_between_checkpoint_chunks` fails on the index file (`X8: bitmap of value 0: chunk 0
+  holds a row at or above next_sequence 20`: the inserted row is in the root but not in the
+  header); the projection file still equals the state at `C` (above). (2) The projection's
+  root taken before the capture's section, with one commit in between (a temporary test with
+  a validator with history): `rows at written_at 4 differ: 10 in the file, 11 in the state`.
+- **`CheckpointStats` per kind** (`tests/persisted_writes.rs`,
+  `checkpoint_stats_equal_the_files_on_disk_while_two_threads_commit`): `t (k, v, s Text)` with
+  the projection of every column (two writer passes) and an index on `v`, reference tables,
+  two threads committing upserts and deletes throughout 24 checkpoints (every third
+  flushing); after each, the bytes counted per kind since the previous one equal the on-disk
+  lengths of the files the new manifest names for the first time (each also equal to its
+  `FileRef::len`), and every derived file passes content equality (more than 30 checked).
+  One run: `seg` 6 499, `idx` 30 111, `sys` 5 040, `tbl` 182 242 bytes. Must-fail: segment
+  bytes counted as run bytes fails at checkpoint 0 (`run: 557` against `seg: 557`). A failed
+  assertion stops the committers (a drop guard), so the test cannot hang.
+  `representation_bytes_report_the_attached_representations` checks the parts' presence and
+  the delta's growth.
+- **Fixtures:** `nexdb_txn::testing::write_derived_file` now writes real segment files for
+  projections too (through `nexdb_column::file::write_fixture_derived_file`, with
+  `nexdb_column::BLOCK_ROWS`), so item 6's recovery matrix gets real files of both kinds.
+- **Measured** (release, `SimVfs`, the L1 setup of 1 M rows with its projection `(id,
+  category, value)` and index on `category`, `checkpoint_flushing` after 50 changed rows; a
+  temporary harness timing the hook before each write; min–max of 4 rounds, two invocations,
+  the second on a quiet machine):
+
+  | Representation | File | Write (quiet) | Write (machine load ≈ 11) |
+  | --- | --- | --- | --- |
+  | projection (1 M rows, 2 passes, 1 000-value dictionary) | 6 750 376 B (6.75 B/row) | 314–365 ms | 485–635 ms |
+  | index (1 000 values) | 2 188 961 B | ≈ 4 ms (with `sync_dir` and the install) | 4–20 ms |
+
+  The file sizes match criterion 7's estimates (`F_p` ≈ 7 MB, `F_i` ≈ 2 MB); the projection
+  write matches item 2's 311–342 ms for a segment of this shape (the delta of 50 entries adds
+  nothing measurable). Both run outside every engine lock.
 
 ## Review log
 
