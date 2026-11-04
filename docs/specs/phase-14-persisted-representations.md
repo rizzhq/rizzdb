@@ -569,14 +569,20 @@ A `PBitmap` chunk key is `seq >> 16`; its Roaring bitmap holds `seq & 0xFFFF` (o
   the load returns an error instead of hitting `ValueCodes::intern`'s assertion;
 - X7 every value's bitmap has `chunk_count ≥ 1` (the live root never holds an empty one); every
   bitmap and D: chunk keys strictly ascending, every chunk non-empty and every value in
-  it `< 2^16`, Roaring bytes consumed exactly (`deserialize_from` on the slice, length
-  checked);
+  it `< 2^16`, every chunk exactly one Roaring container of key 0 (checked on the serialized
+  header: roaring's `deserialize_from` checks neither the order nor the uniqueness of
+  container keys, and `max()` reads only the last container; item 4 review, M1), Roaring
+  bytes consumed exactly (`deserialize_from` on the slice, length checked);
 - X8 every row sequence (bitmaps and D) below the file's `next_sequence` (as S10, including the
-  after-replay check);
+  after-replay check). The bound is the file's own; the loader's memory does not depend on
+  it, since the latest-value table is sparse in pages (one page per page that holds a row;
+  item 4 review, L2);
 - X9 a row outside D in at most one bitmap (inversion, below);
 - X10 `clean rows with a bit ≤ rows ≤ clean rows with a bit + |D|`.
 
-**Load** (`IndexWriter::from_file`, streaming reads of 1 MiB slices as 13a's table reader): codes
+**Load** (`IndexWriter::from_file`, implemented as `LoadedIndexWriter::from_file`: a type of
+its own that allows only replay-exact apply and the settle, which consumes it into the
+`IndexWriter` that is attached; item 4 review, L1; streaming reads of 1 MiB slices as 13a's table reader): codes
 interned in value order (so the loaded writer's codes are the values that have bits; the
 original writer may also hold codes of values whose bits were all pruned, which nothing reads);
 each value's `PBitmap` rebuilt from its chunks; D from the dirty bitmap; then the **inversion**,
@@ -587,8 +593,8 @@ settle: replay-exact apply, below, does not use them for rows already in D). The
 a row in D is **unresolved**: `LatestValues` gains the sentinel `UNKNOWN = u32::MAX − 1` (beside
 `NONE = u32::MAX`; `ValueCodes` never hands out either), which only a loaded writer before the
 settle holds; `LatestValues::rows` counts known codes only, and `root.rows` keeps the file's
-value until the settle recomputes it. Memory: the root plus 4 B per row (latest) plus the dirty
-code sets; no second copy of the bitmaps.
+value until the settle recomputes it. Memory: the root plus 4 B per row (latest, in pages of
+4 096 that exist only where a row is) plus the dirty code sets; no second copy of the bitmaps.
 
 **Manifest entry kind 5** (13a table extended; `kind_version` 1):
 
@@ -1276,8 +1282,9 @@ unless the spec fixed it.
   `scan_chunk` pass merged with them, which stops once every unresolved row is passed), keeps
   only each D row's latest bit (and sets it, idempotently, so a settled row is exact whatever
   the file held), clears D and the writer maps, and sets `lower = visible_ts` and `rows`. A
-  `SettlePath` argument forces either path for tests. Item 6 has to treat a panic in it (the
-  code limit, if the authority returns a value never interned) like a replay panic.
+  `SettlePath` argument forces either path for tests. At the code limit (the authority returns a
+  value never interned) it returns an error since the review (L3), which item 6 treats like a
+  settle read error.
 - **Writer row rules:** `IndexWriter::check_rules` (test only) asserts for every row: the bits
   of a row of D = its dirty codes (which include its known latest value), the bits of a clean
   row = its latest value. `check_writer` in the index tests calls it (equality, was ⊆). The
@@ -1295,10 +1302,10 @@ unless the spec fixed it.
   written_at`, `next_sequence` and `schema_columns` from the model); projection entries get
   the `nexdb-log` placeholder (item 2's `write_fixture_derived_file` covers them; item 6 can
   compose the two). `fixture_index_files_load_as_the_model` loads one.
-- **Not checked at load (known):** X8 bounds sequences by the file's own `next_sequence`, so a
-  crafted file with valid CRCs that names a huge sequence makes the loader allocate
-  latest-value pages up to it. The comparison with the recovered table after replay is item
-  6's.
+- **Not checked at load (known):** X8 bounds sequences by the file's own `next_sequence`; the
+  comparison with the recovered table after replay is item 6's. (Before the review, a crafted
+  file naming a huge sequence made the loader allocate latest-value pages up to it; the pages
+  are sparse since, review L2.)
 - `crc32c` became a dependency of `nexdb-txn` (the streaming body CRC; already a workspace
   dependency of `nexdb-log` and `nexdb-lsm`). `nexdb_log::codec::data_type_tag` is public and
   gained `data_type_from_tag`.
@@ -1322,6 +1329,61 @@ unless the spec fixed it.
   `a_split_row_leaves_d_only_if_the_last_keep_set_keeps_every_code` through `check_writer`
   with the debug assertion off (`row 0 of D: bits = dirty codes`; the old ⊆ check accepted
   it) and through the debug assertion with it on (`row 0: code 1 has no bit`).
+- **Review fixes** (code review of item 4, each decided by agent judgment, delegated
+  2026-11-02; rows in the Review log):
+  - **X7, one container of key 0 (M1):** `index_file::one_container_of_key_zero` checks the
+    portable Roaring header of every chunk after `deserialize_from` (cookie 12346: `size = 1`
+    and the first key 0; cookie 12347: `cookie >> 16 = 0` and the key after the one run-flag
+    byte 0); the `max() < 2^16` check runs before it, so a single container of key ≥ 1 reports
+    its maximum. `PBitmap::push_chunk` documents that its `max()` check relies on it.
+  - **`LoadedIndexWriter` (L1):** `from_file`/`from_loaded` return a `LoadedIndexWriter` with
+    only `apply_replay`, `settle(self, ..) -> (IndexWriter, Settled)`, `root` and
+    `heap_bytes`; it does not implement `SyncWriter`, and `IndexWriter` has no replay-exact
+    apply or settle (private `replay_exact`/`settle_loaded`). Type-level, so no runtime
+    assertion; item 6 holds `LoadedIndexWriter`s in `EngineReplay` and attaches what the
+    settle returns.
+  - **Sparse latest-value pages (L2):** `LatestValues` keeps its 4 096-row pages in a
+    `BTreeMap` by page number instead of a dense `Vec`, so memory is bounded by the rows
+    present (≤ one 16 KiB page per row, which the writer of a file also held), not by the
+    highest sequence. Decided over an upper bound before load because none is known then:
+    under rule A the table component's `next_sequence` may be below the file's, and the
+    recovered table's is known only after replay. The cost is an O(log pages) lookup per
+    apply instead of an index (≈ 3 node levels at 1 M rows); live writers no longer allocate pages
+    below their lowest row.
+  - **Settle at the code limit (L3):** `ValueCodes::try_intern` (`intern` panics through it);
+    the settle returns `Unsupported` ("engine limit: index … interns at most … distinct
+    values (end-of-replay settle)"), which item 6 treats like a settle read error (rebuild;
+    the rebuild then hits the limit and disconnects as today). `apply_replay` still panics at
+    the limit; replay runs under `catch_unwind` (reason "replay panic"), so item 6 needs that
+    as specified.
+  - **Global bit count (L4):** the writer counts `bits` (every bit change goes through
+    `set_bit`/`clear_bit`) and `expected_bits` (per row of D its dirty codes, per other row 1
+    if it has a latest value; updated per touched row by `touched`, recomputed at load and
+    settle); `debug_check_row` asserts them equal for any index size, so an extra bit is
+    caught even where the per-row walk is skipped (> 256 values).
+  - **Tests (L5):** NULL values are not reachable from engine histories (indexed columns are
+    NOT NULL, ADR 0008, `schema.rs:218`), so `null_values_round_trip_and_replay` covers them
+    on a crafted root (round trip, replayed NULL puts on a clean row and a row of D, settle);
+    the replay proptest asserts `scanned == (resolved > max(work_batch, rows / 64))` for
+    `Auto`, `resolved` = the D rows replay left unresolved, and `scanned == (scan_chunks > 0)`
+    (`Settled::scan_chunks` added); `replay_cases_are_not_vacuous` runs 24 fixed seeds of the
+    same case and requires D rows resolved by the authority (525), by replayed puts (417) and
+    deletes (102), and ordered scans of several chunks (69);
+    `x7_a_chunk_is_one_roaring_container_of_key_zero` (keys `[1, 0]`, `[0, 0]`,
+    `[0xFFFF, 0]`, run-format `[1]` and `[1, 0, 0]`, in value bitmaps and D, each accepted by
+    `deserialize_from`; a run container of key 0 loads); `a_row_far_above_the_others_costs_one_page`;
+    `a_settle_past_the_code_limit_is_an_error` (both paths); `a_settled_writer_applies_commits_like_a_built_one`;
+    `the_global_bit_count_catches_an_extra_bit_in_a_large_index` (`index.rs`, debug only).
+  - **Must-fail checks** (by hand, reverted): (1) without the one-container check,
+    `x7_a_chunk_…` fails (`[1, 0]`: "the file loaded"); (2) dense pages (every page below the
+    row allocated) with the far row at `2^24` fail `a_row_far_…` (67 281 640 heap bytes; at
+    `2^40` it would allocate 4 TiB, so the check uses `2^24`); (3) a settle through `intern`
+    panics in `a_settle_past_the_code_limit_is_an_error`; (4) without the global assertion,
+    `the_global_bit_count_…` does not panic; (5) an `Auto` threshold of `2 × limit` fails the
+    replay proptest (`path Auto`) and `replay_cases_are_not_vacuous` (the old assertion
+    `Auto => settled.scanned` was a tautology); (6) a history without deletes fails
+    `replay_cases_are_not_vacuous` (`d_delete: 0`); (7) calling `apply_private` on a
+    `LoadedIndexWriter` does not compile (E0599).
 
 **Item 5a** (`04428c2`, `b515649`). Each point below is decided by agent judgment (delegated
 2026-11-02) unless the spec fixed it.

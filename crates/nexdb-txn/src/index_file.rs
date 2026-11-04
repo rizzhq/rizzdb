@@ -2,7 +2,7 @@
 //! the published [`IndexRoot`] of an attached index at a checkpoint timestamp — bitmaps in value
 //! order, D as row sequences, `lower` and `rows` — in the 13a small-file envelope (magic
 //! `NXIDX\0\0\x01`, footer `count` = number of values, `body_crc` over header and body). The
-//! writer's tables are not in the file: [`IndexWriter::from_file`] reconstructs them
+//! writer's tables are not in the file: [`LoadedIndexWriter::from_file`] reconstructs them
 //! (inversion, `UNKNOWN` latest values for the rows of D).
 //!
 //! Body (little-endian, `nexdb_log::codec` primitives):
@@ -30,7 +30,7 @@ use nexdb_log::files::{
 };
 use roaring::RoaringBitmap;
 
-use crate::index::{IndexRoot, IndexShared, IndexStats, IndexWriter};
+use crate::index::{IndexRoot, IndexShared, IndexStats, LoadedIndexWriter};
 use crate::pbitmap::PBitmap;
 use crate::sync::Arc;
 
@@ -52,6 +52,11 @@ pub(crate) struct IndexFileHeader {
     pub table: TableId,
     /// The table's `next_sequence` at `written_at` (rule X8; after replay it must be at most
     /// the recovered table's, which the recovery checks).
+    ///
+    /// The loader bounds sequences only by this value of the file itself; its memory does not
+    /// depend on it: the latest-value table is sparse in pages (`LatestValues`), so a crafted
+    /// file naming a sequence near `2^64` costs one page per row present (code review of
+    /// item 4, L2).
     pub next_sequence: u64,
     /// The indexed column.
     pub column: ColumnId,
@@ -145,6 +150,34 @@ pub(crate) fn write_index_file(
     put_bitmap(&mut buf, &root.dirty);
     file.append(&buf)?;
     file.finish(root.bitmaps.len() as u64)
+}
+
+/// Rule X7: portable Roaring bytes that deserialized hold exactly one container, of key 0
+/// (values `< 2^16`). roaring 0.10.12's `deserialize_from` checks neither that container keys
+/// ascend nor that they are unique, and `max()` reads only the last container, so a chunk with
+/// containers keyed `[1, 0]`, `[0xFFFF, 0]` or `[0, 0]` would pass the other checks and yield
+/// sequences beyond its chunk (code review of item 4, M1). The header is checked on the bytes:
+/// without run containers (cookie 12346) `size: u32 = 1` and the first key `0`; with them
+/// (cookie 12347 in the low half) `cookie >> 16 = size − 1 = 0`, one byte of run flags, then
+/// the key `0`.
+fn one_container_of_key_zero(bytes: &[u8]) -> bool {
+    const NO_RUNS: u32 = 12_346;
+    const RUNS: u32 = 12_347;
+    let u16_at = |i: usize| {
+        bytes
+            .get(i..i + 2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+    };
+    let u32_at = |i: usize| {
+        bytes
+            .get(i..i + 4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    match u32_at(0) {
+        Some(NO_RUNS) => u32_at(4) == Some(1) && u16_at(8) == Some(0),
+        Some(cookie) if cookie & 0xFFFF == RUNS => cookie >> 16 == 0 && u16_at(5) == Some(0),
+        _ => false,
+    }
 }
 
 /// The body of a verified small file, read in slices of [`READ_SLICE`] with a running CRC.
@@ -257,6 +290,7 @@ impl Body {
             let mut slice = bytes;
             let chunk = RoaringBitmap::deserialize_from(&mut slice);
             let consumed = slice.is_empty();
+            let one_container = one_container_of_key_zero(bytes);
             let chunk = match chunk {
                 Ok(c) if consumed => c,
                 Ok(_) => {
@@ -273,6 +307,12 @@ impl Body {
             };
             if max >= 1 << 16 {
                 return Err(self.fail(format!("X7: {what}: chunk {key} holds {max} ≥ 2^16")));
+            }
+            // `max()` above is the chunk's maximum only for one container (of key 0).
+            if !one_container {
+                return Err(self.fail(format!(
+                    "X7: {what}: chunk {key}: not one Roaring container of key 0"
+                )));
             }
             let top = key
                 .checked_mul(1 << 16)
@@ -302,7 +342,7 @@ impl Body {
 }
 
 /// Reads and checks index file `file` of the entry `expect` describes (rules X1–X8 in order,
-/// streaming 1 MiB slices; X9 and X10 are checked by [`IndexWriter::from_loaded`]).
+/// streaming 1 MiB slices; X9 and X10 are checked by [`LoadedIndexWriter::from_loaded`]).
 ///
 /// # Errors
 ///
@@ -429,13 +469,16 @@ pub(crate) fn read_index_file(
     })
 }
 
-impl IndexWriter {
-    /// `IndexWriter::from_file` (Phase 14 item 4): reads index file `file` (rules X1–X8,
-    /// [`read_index_file`]) and reconstructs the writer from it (inversion, X9, X10;
-    /// [`IndexWriter::from_loaded`]). The writer is private (not attached, nothing published):
-    /// recovery replays into it ([`IndexWriter::apply_replay`]) and settles it
-    /// ([`IndexWriter::settle`]). Returns the file's fixed fields with it (the caller checks
-    /// `next_sequence` against the recovered table after replay, X8).
+impl LoadedIndexWriter {
+    /// `IndexWriter::from_file` of the spec (Phase 14 item 4): reads index file `file` (rules
+    /// X1–X8, [`read_index_file`]) and reconstructs the writer from it (inversion, X9, X10;
+    /// [`LoadedIndexWriter::from_loaded`]). The writer is private (not attached, nothing
+    /// published) and of its own type, so it can only be replayed into
+    /// ([`LoadedIndexWriter::apply_replay`]) and settled ([`LoadedIndexWriter::settle`], which
+    /// returns the [`IndexWriter`](crate::index::IndexWriter) to attach; code review of item
+    /// 4, L1). Returns the file's
+    /// fixed fields with it (the caller checks `next_sequence` against the recovered table
+    /// after replay, X8).
     ///
     /// # Errors
     ///

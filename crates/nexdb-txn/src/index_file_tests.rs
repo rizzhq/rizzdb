@@ -14,17 +14,20 @@ use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
 use super::*;
-use crate::index::{SettlePath, WriterImage, exact_root};
+use crate::index::{IndexWriter, SettlePath, WriterImage, exact_root};
 use crate::repr::RepId;
 use crate::{Engine, EngineConfig, ReadTxn};
 
 const T: TableId = TableId::ZERO;
-/// The indexes: on `cat` (Int64), `tag` (Text), `flag` (Bool).
+/// The indexes: on `cat` (Int64), `tag` (Text), `flag` (Bool). Indexed columns are NOT NULL
+/// (ADR 0008), so NULL index values are covered by `null_values_round_trip_and_replay`.
 const INDEXES: [(IndexId, usize, DataType); 3] = [
     (IndexId::new(0), 1, DataType::Int64),
     (IndexId::new(1), 2, DataType::Text),
     (IndexId::new(2), 3, DataType::Bool),
 ];
+/// The table's column slots.
+const SLOTS: u32 = 4;
 
 fn engine(vfs: &std::sync::Arc<SimVfs>, work_batch: usize) -> Engine {
     let e = Engine::create(
@@ -161,7 +164,7 @@ fn header(e: &Engine, i: IndexId, data_type: DataType, next_sequence: u64) -> In
         next_sequence,
         column: def.column,
         data_type,
-        schema_columns: 4,
+        schema_columns: SLOTS,
     }
 }
 
@@ -169,7 +172,7 @@ fn expect(e: &Engine, i: IndexId, data_type: DataType, replay_from: Timestamp) -
     IndexFileExpect {
         def: e.index_state(i).unwrap().def.clone(),
         data_type,
-        column_slots: 4,
+        column_slots: SLOTS,
         replay_from,
         max_codes: u32::MAX - 1,
     }
@@ -237,8 +240,8 @@ fn load(
     data_type: DataType,
     file: &FileRef,
     replay_from: Timestamp,
-) -> Result<(IndexWriter, IndexFileHeader)> {
-    IndexWriter::from_file(
+) -> Result<(LoadedIndexWriter, IndexFileHeader)> {
+    LoadedIndexWriter::from_file(
         e.index_state(i).unwrap(),
         e.index_stats.clone(),
         files,
@@ -303,60 +306,137 @@ proptest! {
     /// then the settle, equals a fresh build from the authority at `visible_ts` (bits exact,
     /// D empty, `rows` exact), for loaded writers with random D, including unresolved latest
     /// values read from the authority; the point-read and ordered-scan settles agree (settle
-    /// paths).
+    /// paths). `replay_cases_are_not_vacuous` shows the cases reach every branch.
     #[test]
     fn replay_exact_then_settle_equals_a_fresh_build(
         seed in any::<u64>(),
         before in 0_usize..100,
         after in 0_usize..60,
     ) {
-        let vfs = std::sync::Arc::new(SimVfs::new(1));
-        let work_batch = 1 + (seed % 4) as usize;
-        let e = engine(&vfs, work_batch);
-        let mut h = History::new(seed);
-        let mut pins = Vec::new();
-        for _ in 0..before {
-            h.step(&e, &mut pins);
-        }
-        let files = SimVfs::new(2);
-        let at = e.visible_ts();
-        let persisted = persist_all(&e, &files, h.next_sequence);
-        for _ in 0..after {
-            h.step(&e, &mut pins);
-        }
-        let ts = e.visible_ts();
-        let records: Vec<_> = nexdb_log::wal::read_wal(&*vfs, at)
-            .unwrap()
-            .entries
-            .into_iter()
-            .map(|entry| entry.record)
-            .collect();
-        prop_assert_eq!(records.len() as u64, ts.get() - at.get());
-        let authority = e.authority(T).unwrap();
-        for (&(i, column, data_type), (_, file, _)) in INDEXES.iter().zip(&persisted) {
-            let expected = fresh_image(&e, column, ts, h.next_sequence);
-            let mut images = Vec::new();
-            for path in [SettlePath::Auto, SettlePath::Points, SettlePath::Scan] {
-                let (mut w, _) = load(&e, &files, i, data_type, file, at).unwrap();
-                for record in &records {
-                    w.apply_replay(record);
-                }
-                w.check_rules(h.next_sequence);
-                let settled = w.settle(&*authority, ts, work_batch, path).unwrap();
-                prop_assert_eq!(settled.scanned, match path {
-                    SettlePath::Points => false,
-                    SettlePath::Scan => settled.resolved > 0,
-                    SettlePath::Auto => settled.scanned,
-                });
-                w.check_rules(h.next_sequence);
-                prop_assert_eq!(&w.image(h.next_sequence).bitmaps, &expected.bitmaps);
-                let image = w.image(h.next_sequence);
-                prop_assert_eq!(&image, &expected, "index {} path {:?}", i, path);
-                images.push(image);
-            }
-            prop_assert_eq!(&images[1], &images[2], "settle paths agree");
-        }
+        replay_case(seed, before, after);
     }
+}
+
+/// What one [`replay_case`] exercised (code review of item 4, L5c).
+#[derive(Clone, Copy, Debug, Default)]
+struct Coverage {
+    /// Loaded rows of D whose latest value replay did not resolve, read from the authority.
+    resolved_by_authority: u64,
+    /// Loaded rows of D resolved by a replayed put.
+    d_put: u64,
+    /// Loaded rows of D resolved by a replayed delete.
+    d_delete: u64,
+    /// Ordered-scan settles that read more than one chunk.
+    multi_chunk_scans: u64,
+}
+
+impl Coverage {
+    fn add(&mut self, other: Coverage) {
+        self.resolved_by_authority += other.resolved_by_authority;
+        self.d_put += other.d_put;
+        self.d_delete += other.d_delete;
+        self.multi_chunk_scans += other.multi_chunk_scans;
+    }
+}
+
+/// One case of `replay_exact_then_settle_equals_a_fresh_build`: `before` history steps, every
+/// index written at `C`, `after` more steps, the WAL after `C` replayed into each loaded writer,
+/// settled by every path and compared with a fresh build at `visible_ts`.
+fn replay_case(seed: u64, before: usize, after: usize) -> Coverage {
+    let vfs = std::sync::Arc::new(SimVfs::new(1));
+    let work_batch = 1 + (seed % 4) as usize;
+    let e = engine(&vfs, work_batch);
+    let mut h = History::new(seed);
+    let mut pins = Vec::new();
+    for _ in 0..before {
+        h.step(&e, &mut pins);
+    }
+    let files = SimVfs::new(2);
+    let at = e.visible_ts();
+    let persisted = persist_all(&e, &files, h.next_sequence);
+    for _ in 0..after {
+        h.step(&e, &mut pins);
+    }
+    let ts = e.visible_ts();
+    let records: Vec<_> = nexdb_log::wal::read_wal(&*vfs, at)
+        .unwrap()
+        .entries
+        .into_iter()
+        .map(|entry| entry.record)
+        .collect();
+    assert_eq!(records.len() as u64, ts.get() - at.get());
+    let authority = e.authority(T).unwrap();
+    let mut coverage = Coverage::default();
+    for (&(i, column, data_type), (_, file, _)) in INDEXES.iter().zip(&persisted) {
+        let expected = fresh_image(&e, column, ts, h.next_sequence);
+        let mut images = Vec::new();
+        for path in [SettlePath::Auto, SettlePath::Points, SettlePath::Scan] {
+            let (mut w, _) = load(&e, &files, i, data_type, file, at).unwrap();
+            let file_rows = w.root().rows;
+            let mut unresolved: std::collections::BTreeSet<u64> =
+                w.image(h.next_sequence).unknown.into_iter().collect();
+            let (mut d_put, mut d_delete) = (0, 0);
+            for record in &records {
+                if let nexdb_log::Record::Commit(c) = record {
+                    for m in c.mutations.iter().filter(|m| m.table == T) {
+                        if unresolved.remove(&m.row_id.sequence) {
+                            match m.op {
+                                nexdb_log::MutationOp::Put(_) => d_put += 1,
+                                nexdb_log::MutationOp::Delete => d_delete += 1,
+                            }
+                        }
+                    }
+                }
+                w.apply_replay(record);
+            }
+            w.check_rules(h.next_sequence);
+            assert_eq!(
+                w.image(h.next_sequence).unknown,
+                unresolved.iter().copied().collect::<Vec<_>>(),
+                "replay resolves exactly the D rows it touches"
+            );
+            let (w, settled) = w.settle(&*authority, ts, work_batch, path).unwrap();
+            assert_eq!(settled.resolved, unresolved.len() as u64);
+            let limit = work_batch.max(usize::try_from(file_rows / 64).unwrap()) as u64;
+            let want_scan = match path {
+                SettlePath::Points => false,
+                SettlePath::Scan => settled.resolved > 0,
+                SettlePath::Auto => settled.resolved > limit,
+            };
+            assert_eq!(settled.scanned, want_scan, "path {path:?}");
+            assert_eq!(settled.scanned, settled.scan_chunks > 0);
+            w.check_rules(h.next_sequence);
+            let image = w.image(h.next_sequence);
+            assert_eq!(&image, &expected, "index {i} path {path:?}");
+            if path == SettlePath::Scan {
+                coverage.add(Coverage {
+                    resolved_by_authority: settled.resolved,
+                    d_put,
+                    d_delete,
+                    multi_chunk_scans: u64::from(settled.scan_chunks > 1),
+                });
+            }
+            images.push(image);
+        }
+        assert_eq!(&images[1], &images[2], "settle paths agree");
+    }
+    coverage
+}
+
+/// The replay proptest is not vacuous (code review of item 4, L5c): over fixed seeds, its
+/// cases resolve loaded D rows from the authority, by replayed puts and by replayed deletes,
+/// and run ordered-scan settles of several chunks.
+#[test]
+fn replay_cases_are_not_vacuous() {
+    let mut total = Coverage::default();
+    for seed in 0..24 {
+        total.add(replay_case(seed, 90, 50));
+    }
+    eprintln!("replay coverage: {total:?}");
+    assert!(total.resolved_by_authority > 0, "{total:?}");
+    assert!(total.d_put > 0, "{total:?}");
+    assert!(total.d_delete > 0, "{total:?}");
+    assert!(total.multi_chunk_scans > 0, "{total:?}");
 }
 
 /// A large index (10 000 values of 150-byte text, 20 000 rows, a D with extra bits): the body
@@ -479,7 +559,7 @@ fn valid() -> Craft {
         next_sequence: 3,
         column: 2,
         type_tag: data_type_tag(DataType::Text),
-        schema_columns: 4,
+        schema_columns: SLOTS,
         lower: 4,
         rows: 3,
         value_count: None,
@@ -532,7 +612,7 @@ impl Craft {
 }
 
 /// Loads `craft` as index 1's file at `replay_from` 6.
-fn load_craft(e: &Engine, craft: &Craft) -> Result<(IndexWriter, IndexFileHeader)> {
+fn load_craft(e: &Engine, craft: &Craft) -> Result<(LoadedIndexWriter, IndexFileHeader)> {
     let files = SimVfs::new(3);
     let file = craft.write(&files);
     load(
@@ -578,7 +658,7 @@ fn x1_envelope_and_file_reference() {
     let file = valid().write(&files);
     let expect = expect(&e, IndexId::new(1), DataType::Text, Timestamp::new(6));
     let open = |file: &FileRef, names: &[String]| {
-        IndexWriter::from_file(
+        LoadedIndexWriter::from_file(
             e.index_state(IndexId::new(1)).unwrap(),
             e.index_stats.clone(),
             &files,
@@ -836,7 +916,7 @@ fn x6_the_code_limit_is_checked_before_interning() {
     let e = test_engine();
     let files = SimVfs::new(3);
     let file = valid().write(&files);
-    let result = IndexWriter::from_file(
+    let result = LoadedIndexWriter::from_file(
         e.index_state(IndexId::new(1)).unwrap(),
         e.index_stats.clone(),
         &files,
@@ -890,6 +970,266 @@ fn x7_bitmap_structure() {
     let mut c = valid();
     c.dirty = raw_bitmap(&[(0, vec![1, 2, 3, 4, 5])]);
     rejects(load_craft(&e, &c), "X7: D: chunk 0:");
+}
+
+/// Portable Roaring bytes without run containers (cookie 12346) from `(key, values)`
+/// containers in the given order, keys not checked (crafted chunks, M1).
+fn roaring_no_runs(containers: &[(u16, &[u16])]) -> Vec<u8> {
+    let mut out = 12_346_u32.to_le_bytes().to_vec();
+    out.extend_from_slice(&(containers.len() as u32).to_le_bytes());
+    for (key, values) in containers {
+        out.extend_from_slice(&key.to_le_bytes());
+        out.extend_from_slice(&((values.len() - 1) as u16).to_le_bytes());
+    }
+    let mut offset = 8 + containers.len() * 8;
+    for (_, values) in containers {
+        out.extend_from_slice(&(offset as u32).to_le_bytes());
+        offset += values.len() * 2;
+    }
+    for (_, values) in containers {
+        for v in *values {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    out
+}
+
+/// Portable Roaring bytes with run containers (cookie 12347; fewer than 4 containers, so no
+/// offsets): each container one run `[start, start + len]`.
+fn roaring_runs(containers: &[(u16, u16, u16)]) -> Vec<u8> {
+    let n = containers.len();
+    assert!((1..4).contains(&n));
+    let mut out = (12_347_u32 | ((n as u32 - 1) << 16)).to_le_bytes().to_vec();
+    out.push((1_u8 << n) - 1); // every container is a run container
+    for (key, _, len) in containers {
+        out.extend_from_slice(&key.to_le_bytes());
+        out.extend_from_slice(&len.to_le_bytes());
+    }
+    for (_, start, len) in containers {
+        out.extend_from_slice(&1_u16.to_le_bytes());
+        out.extend_from_slice(&start.to_le_bytes());
+        out.extend_from_slice(&len.to_le_bytes());
+    }
+    out
+}
+
+/// M1 (code review of item 4): Roaring bytes that `deserialize_from` accepts with container
+/// keys out of order, duplicated or above 0 are rejected as X7, in value bitmaps and in D,
+/// in both container formats; one run container of key 0 still loads.
+#[test]
+fn x7_a_chunk_is_one_roaring_container_of_key_zero() {
+    let e = test_engine();
+    let crafted = [
+        ("[1, 0]", roaring_no_runs(&[(1, &[0]), (0, &[0, 2])])),
+        ("[0, 0]", roaring_no_runs(&[(0, &[0]), (0, &[2])])),
+        (
+            "[0xFFFF, 0]",
+            roaring_no_runs(&[(0xFFFF, &[1]), (0, &[0, 2])]),
+        ),
+        ("runs [1]", roaring_runs(&[(1, 0, 0)])),
+        (
+            "runs [1, 0]",
+            roaring_runs(&[(1, 0, 0), (0, 0, 0), (0, 2, 0)]),
+        ),
+    ];
+    for (name, bytes) in crafted {
+        // The hazard: roaring accepts the bytes, and every crafted chunk but `runs [1]` passes
+        // the `max() < 2^16` check and the X8 bound (`max()` reads the last container only).
+        let mut slice = &bytes[..];
+        let chunk = RoaringBitmap::deserialize_from(&mut slice).unwrap();
+        assert!(slice.is_empty(), "{name}");
+        if name != "runs [1]" {
+            assert!(chunk.max().unwrap() < 3, "{name}");
+        }
+        // `runs [1]` is caught by its maximum (65 536), the others by the container check.
+        let reason = if name == "runs [1]" {
+            " holds 65536"
+        } else {
+            ": not one Roaring container of key 0"
+        };
+        let mut c = valid();
+        c.values[0].1 = raw_bitmap(&[(0, bytes.clone())]);
+        rejects(
+            load_craft(&e, &c),
+            &format!("X7: bitmap of value 0: chunk 0{reason}"),
+        );
+        let mut c = valid();
+        c.dirty = raw_bitmap(&[(0, bytes)]);
+        rejects(load_craft(&e, &c), &format!("X7: D: chunk 0{reason}"));
+    }
+    // One run container of key 0 holding row 2: a valid D.
+    let mut c = valid();
+    c.dirty = raw_bitmap(&[(0, roaring_runs(&[(0, 2, 0)]))]);
+    let (w, _) = load_craft(&e, &c).unwrap();
+    assert_eq!(w.image(3).unknown, vec![2]);
+}
+
+/// L2 (code review of item 4): a crafted file naming a row at `2^40` (below its own
+/// `next_sequence`, so X8 passes) costs one latest-value page, not pages up to it.
+#[test]
+fn a_row_far_above_the_others_costs_one_page() {
+    let e = test_engine();
+    let far = 1_u64 << 40;
+    let mut c = valid();
+    c.next_sequence = far + 1;
+    c.dirty = bitmap(&[(0, &[2]), (far >> 16, &[0])]);
+    let (w, _) = load_craft(&e, &c).unwrap();
+    let heap = w.heap_bytes();
+    assert!(heap < 64 * 1024, "{heap} heap bytes");
+}
+
+/// Inserts rows 0, 1, 2 (`tag` "a", "b", `tag2`) into `e`'s table.
+fn three_rows(e: &Engine, tag2: &str) {
+    for (key, tag) in [(0, "a"), (1, "b"), (2, tag2)] {
+        let mut tx = e.begin();
+        tx.insert(
+            T,
+            Row::new(vec![
+                Value::Int64(key),
+                Value::Int64(0),
+                Value::text(tag),
+                Value::Bool(false),
+            ]),
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+}
+
+/// L3 (code review of item 4): a settle whose authority read needs a code past the limit
+/// returns an error (both paths) instead of panicking.
+#[test]
+fn a_settle_past_the_code_limit_is_an_error() {
+    let e = test_engine();
+    three_rows(&e, "zzz");
+    let authority = e.authority(T).unwrap();
+    for path in [SettlePath::Points, SettlePath::Scan] {
+        let (mut w, _) = load_craft(&e, &valid()).unwrap();
+        w.set_code_limit(2); // "a" and "b" are interned; row 2 reads "zzz"
+        match w.settle(&*authority, e.visible_ts(), 4, path) {
+            Err(Error::Unsupported { message }) => {
+                assert!(message.starts_with("engine limit"), "{message}");
+            }
+            Err(other) => panic!("{other:?}"),
+            Ok(_) => panic!("settled past the code limit"),
+        }
+    }
+    // With room for one more code the same settle succeeds.
+    let (mut w, _) = load_craft(&e, &valid()).unwrap();
+    w.set_code_limit(3);
+    let (w, settled) = w
+        .settle(&*authority, e.visible_ts(), 4, SettlePath::Points)
+        .unwrap();
+    assert_eq!(settled.resolved, 1);
+    w.check_rules(3);
+}
+
+/// L1 (code review of item 4): only the settle turns a loaded writer into an
+/// [`IndexWriter`] (a `LoadedIndexWriter` has no commit apply, prune install, publish or
+/// attach); the settled writer then applies commits like an attached one.
+#[test]
+fn a_settled_writer_applies_commits_like_a_built_one() {
+    use crate::synchronous::SyncWriter;
+    let e = test_engine();
+    three_rows(&e, "a");
+    let authority = e.authority(T).unwrap();
+    let (w, _) = load_craft(&e, &valid()).unwrap();
+    let (mut w, _): (IndexWriter, _) = w
+        .settle(&*authority, e.visible_ts(), 4, SettlePath::Points)
+        .unwrap();
+    w.check_rules(3);
+    assert!(w.image(3).dirty.is_empty());
+    let commit = nexdb_log::Record::Commit(nexdb_log::CommitRecord {
+        commit_ts: e.visible_ts().next(),
+        txn_id: nexdb_core::TxnId::new(100),
+        catalog_version: nexdb_core::CatalogVersion::new(1),
+        mutations: vec![nexdb_log::RowMutation {
+            table: T,
+            row_id: RowId::new(PartitionId::ZERO, 0),
+            op: nexdb_log::MutationOp::Put(Row::new(vec![
+                Value::Int64(0),
+                Value::Int64(0),
+                Value::text("b"),
+                Value::Bool(false),
+            ])),
+        }],
+    });
+    w.apply_private(&commit);
+    w.check_rules(3);
+    let image = w.image(3);
+    assert_eq!(image.dirty, vec![0]);
+    let both: std::collections::BTreeSet<Value> =
+        [Value::text("a"), Value::text("b")].into_iter().collect();
+    assert_eq!(image.dirty_values[&0], both);
+}
+
+/// NULL index values (code review of item 4, L5a). Indexed columns are NOT NULL (ADR 0008,
+/// `TableDef` validation), so no engine history holds one; the format allows NULL (X5), so a
+/// root with a NULL bitmap (here on a row of D and a clean row) round trips, and replayed NULL
+/// puts resolve rows of D and move clean rows, as for any other value.
+#[test]
+fn null_values_round_trip_and_replay() {
+    let e = test_engine();
+    let mut c = valid();
+    c.values.insert(0, (Value::Null, bitmap(&[(0, &[2])])));
+    let (w, header) = load_craft(&e, &c).unwrap();
+    w.check_rules(3);
+    // Round trip through the writer: written from the loaded root, loaded back equal.
+    let files = SimVfs::new(4);
+    let file = write_index_file(&files, FileId(11), &header, w.root()).unwrap();
+    let (mut w2, _) = load(
+        &e,
+        &files,
+        IndexId::new(1),
+        DataType::Text,
+        &file,
+        Timestamp::new(6),
+    )
+    .unwrap();
+    assert_eq!(w2.image(3), w.image(3));
+    assert_eq!(w2.image(3).dirty_values[&2].len(), 3);
+    // Replay: row 0 ("a", clean) and row 2 (D) are put NULL, row 1 is deleted.
+    let put = |seq: u64| nexdb_log::RowMutation {
+        table: T,
+        row_id: RowId::new(PartitionId::ZERO, seq),
+        op: nexdb_log::MutationOp::Put(Row::new(vec![
+            Value::Int64(seq as i64),
+            Value::Int64(0),
+            Value::Null,
+            Value::Bool(false),
+        ])),
+    };
+    let commit = nexdb_log::Record::Commit(nexdb_log::CommitRecord {
+        commit_ts: Timestamp::new(7),
+        txn_id: nexdb_core::TxnId::new(7),
+        catalog_version: nexdb_core::CatalogVersion::new(1),
+        mutations: vec![
+            put(0),
+            put(2),
+            nexdb_log::RowMutation {
+                table: T,
+                row_id: RowId::new(PartitionId::ZERO, 1),
+                op: nexdb_log::MutationOp::Delete,
+            },
+        ],
+    });
+    w2.apply_replay(&commit);
+    w2.check_rules(3);
+    assert!(w2.image(3).unknown.is_empty(), "replay resolved row 2");
+    let authority = e.authority(T).unwrap();
+    let (w2, settled) = w2
+        .settle(&*authority, Timestamp::new(7), 4, SettlePath::Auto)
+        .unwrap();
+    assert_eq!((settled.rows, settled.resolved), (1, 0));
+    w2.check_rules(3);
+    let image = w2.image(3);
+    let bitmaps: BTreeMap<Value, Vec<u64>> = [(Value::Null, vec![0, 2])].into_iter().collect();
+    assert_eq!(image.bitmaps, bitmaps);
+    assert_eq!(
+        image.latest,
+        [(0, Value::Null), (2, Value::Null)].into_iter().collect()
+    );
+    assert_eq!((image.lower, image.rows), (Timestamp::new(7), 2));
 }
 
 #[test]
@@ -1054,7 +1394,7 @@ fn fixture_index_files_load_as_the_model() {
     let e = engine(&std::sync::Arc::new(SimVfs::new(1)), 4);
     let shared = e.index_state(IndexId::ZERO).unwrap();
     assert_eq!(shared.def.column, index.column);
-    let (w, header) = IndexWriter::from_file(
+    let (w, header) = LoadedIndexWriter::from_file(
         shared,
         e.index_stats.clone(),
         &vfs,
