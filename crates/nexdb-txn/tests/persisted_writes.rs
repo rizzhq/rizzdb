@@ -18,7 +18,7 @@ use nexdb_core::{
 use nexdb_log::checkpoint::CheckpointStats;
 use nexdb_log::files::{FileKind, file_name};
 use nexdb_log::{SimVfs, Vfs};
-use nexdb_txn::testing::{ShadowValidator, check_derived_files};
+use nexdb_txn::testing::{ShadowValidator, check_derived_files_with};
 use nexdb_txn::{Engine, EngineConfig, EngineInner, RowStorage};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -182,9 +182,15 @@ fn checkpoint_stats_equal_the_files_on_disk_while_two_threads_commit() {
             // `written_at`.
             validator.drain();
             let vfs: Arc<dyn Vfs> = Arc::new(vfs.clone());
-            checked += check_derived_files(&vfs, config.block_rows, &|ts| validator.state_at(ts))
-                .unwrap()
-                .len();
+            checked += check_derived_files_with(
+                &vfs,
+                config.block_rows,
+                &|ts| validator.state_at(ts),
+                &|t, id, after, upto| validator.mutated_in(t, id, after, upto),
+            )
+            .unwrap()
+            .len();
+            assert_eq!(now.derived_mismatches, 0, "code review of item 5b, L2");
         }
     });
     eprintln!("bytes by kind: {totals:?}");
@@ -235,4 +241,74 @@ fn representation_bytes_report_the_attached_representations() {
     }
     let after = e.representation_bytes();
     assert!(after.deltas > built.deltas, "{built:?} → {after:?}");
+}
+
+/// Code review of item 5b, L1: a checkpoint attempt that panics in the middle of its writes
+/// (here the test hook, before the last representation write: the system, table and segment
+/// files are on disk) retires the files it created, so the next checkpoint's cleanup deletes
+/// them instead of leaving them as orphans until a recovery's scan; the writer buffer of a
+/// segment file is reported (`CheckpointStats::max_buffered`, L6).
+#[test]
+fn a_panicking_checkpoint_retires_the_files_it_created() {
+    let run = |panic_at: Option<u64>| {
+        let vfs = SimVfs::new(9);
+        let config = EngineConfig {
+            row_storage: RowStorage::Reference,
+            ..EngineConfig::default()
+        };
+        let e = Engine::create(Arc::new(vfs.clone()), config).unwrap();
+        let (t, _) = e.create_table(table()).unwrap();
+        let mut rng = ChaCha8Rng::seed_from_u64(9);
+        for _ in 0..50 {
+            random_commit(&e, t, &mut rng);
+        }
+        e.create_projection("p", t, vec![ColumnId::ZERO, ColumnId::new(2)])
+            .unwrap();
+        e.create_index("i", t, ColumnId::new(1)).unwrap();
+        assert!(e.wait_for_coverage(ProjectionId::ZERO, e.visible_ts(), WAIT));
+        assert!(e.wait_for_index(IndexId::ZERO, e.visible_ts(), WAIT));
+        let calls = Arc::new(AtomicU64::new(0));
+        let counter = calls.clone();
+        e.set_checkpoint_hook(Some(Arc::new(move |_: &EngineInner| {
+            let n = counter.fetch_add(1, Ordering::Relaxed) + 1;
+            assert!(Some(n) != panic_at, "injected checkpoint panic");
+        })));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| e.checkpoint()));
+        e.set_checkpoint_hook(None);
+        (vfs, e, t, calls.load(Ordering::Relaxed), result.is_err())
+    };
+    let (_, e, _, calls, panicked) = run(None);
+    assert!(!panicked && calls >= 3);
+    assert!(
+        e.checkpoint_stats().max_buffered >= 1 << 20,
+        "the segment writer's 1 MiB buffer is reported: {:?}",
+        e.checkpoint_stats()
+    );
+    let (vfs, e, t, _, panicked) = run(Some(calls)); // before the index write
+    assert!(panicked);
+    let orphans = |vfs: &SimVfs, e: &EngineInner| -> Vec<String> {
+        let referenced: BTreeSet<String> = e
+            .current_manifest()
+            .files()
+            .map(|(k, f)| file_name(f.id, k))
+            .collect();
+        vfs.list()
+            .unwrap()
+            .into_iter()
+            .filter(|n| nexdb_log::files::parse_file_name(n).is_some() && !referenced.contains(n))
+            .collect()
+    };
+    assert!(
+        orphans(&vfs, &e).iter().any(|n| n.ends_with(".seg")),
+        "the attempt wrote a segment file: {:?}",
+        orphans(&vfs, &e)
+    );
+    let mut rng = ChaCha8Rng::seed_from_u64(10);
+    random_commit(&e, t, &mut rng);
+    e.checkpoint().unwrap();
+    assert_eq!(
+        orphans(&vfs, &e),
+        Vec::<String>::new(),
+        "retired and deleted"
+    );
 }

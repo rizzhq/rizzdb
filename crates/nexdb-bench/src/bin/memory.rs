@@ -18,9 +18,11 @@
 //!
 //! `nexdb-memory rep-bytes [--rows N]`: the Phase 14 item 5b self-test of
 //! `Engine::representation_bytes`. In an otherwise idle engine with no executor and `N` loaded
-//! `items` rows (default 100 000), builds the projection `(id, category, value)` and then the
-//! index on `category` through the handover; for each, the growth of the reported total equals
-//! the live-heap growth the counting allocator saw over the build within ±25 %.
+//! `items` rows (default 100 000) and `N` `tags` rows (every name distinct), builds the
+//! projection `(id, category, value)`, the index on `category` and the index on `tags.name`
+//! (high-cardinality Text, code review of item 5b, L3) through the handover; for each, the
+//! growth of the reported total equals the live-heap growth the counting allocator saw over
+//! the build within ±25 %.
 //!
 //! `nexdb-memory --workload S [--rows N]`: runs the correctness workload for `S` seconds and
 //! samples live heap, simulated file system bytes and the projection delta every 30 s, to tell
@@ -118,6 +120,46 @@ fn peak_during<T>(f: impl FnOnce() -> T) -> (i128, T) {
 /// per row (a high-cardinality Text projection, review of Phase 14 item 1, M1).
 const TAGS: TableId = TableId::new(1);
 
+/// Creates the [`TAGS`] table (after `items`).
+fn create_tags(engine: &Engine) {
+    let (tags, _) = engine
+        .create_table(TableDefInput {
+            name: "tags".to_owned(),
+            columns: vec![
+                ColumnDef {
+                    name: "id".to_owned(),
+                    data_type: DataType::Int64,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "name".to_owned(),
+                    data_type: DataType::Text,
+                    nullable: false,
+                },
+            ],
+            primary_key: ColumnId::ZERO,
+        })
+        .expect("tags");
+    assert_eq!(tags, TAGS);
+}
+
+/// Loads `rows` rows into [`TAGS`], every name distinct.
+fn load_tags(engine: &Engine, rows: i64) {
+    for from in (0..rows).step_by(1_000) {
+        let mut tx = engine.begin();
+        for k in from..(from + 1_000).min(rows) {
+            // Distinct, not in key order (the dictionary sort and the remap do real work).
+            let name = format!(
+                "tag-{:016x}",
+                (k as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            );
+            tx.insert(TAGS, Row::new(vec![Value::Int64(k), Value::text(&name)]))
+                .expect("insert");
+        }
+        tx.commit().expect("commit");
+    }
+}
+
 /// The largest live-heap growth of holding one `scan_chunk` of `work_batch` rows of `table`,
 /// over a full chunked scan (a chunk's rows share their values with the warm LSM caches here,
 /// so the allocator sees the chunk's vector; a chunk decoded from cold runs would own its rows
@@ -154,40 +196,10 @@ fn build_transient(rows: i64) -> [Transient; 3] {
     let (work_batch, block_rows) = (config.work_batch, config.block_rows);
     let engine = Engine::create(vfs, config).expect("create");
     engine.create_table(items_table()).expect("table");
-    let (tags, _) = engine
-        .create_table(TableDefInput {
-            name: "tags".to_owned(),
-            columns: vec![
-                ColumnDef {
-                    name: "id".to_owned(),
-                    data_type: DataType::Int64,
-                    nullable: false,
-                },
-                ColumnDef {
-                    name: "name".to_owned(),
-                    data_type: DataType::Text,
-                    nullable: false,
-                },
-            ],
-            primary_key: ColumnId::ZERO,
-        })
-        .expect("tags");
-    assert_eq!(tags, TAGS);
+    create_tags(&engine);
     let mut rng = ChaCha8Rng::seed_from_u64(1);
     drop(load(&engine, &mut rng, &Zipf::default(), rows, 1_000).expect("load"));
-    for from in (0..rows).step_by(1_000) {
-        let mut tx = engine.begin();
-        for k in from..(from + 1_000).min(rows) {
-            // Distinct, not in key order (the dictionary sort and the remap do real work).
-            let name = format!(
-                "tag-{:016x}",
-                (k as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-            );
-            tx.insert(TAGS, Row::new(vec![Value::Int64(k), Value::text(&name)]))
-                .expect("insert");
-        }
-        tx.commit().expect("commit");
-    }
+    load_tags(&engine, rows);
     engine.checkpoint_flushing().expect("checkpoint");
     engine.gc();
     // A full chunked scan of each table first, so the LSM caches are warm and their growth is
@@ -286,18 +298,22 @@ fn rep_bytes(rows: i64) -> bool {
     let vfs = Arc::new(SimVfs::new(1));
     let engine = Engine::create(vfs, engine_config(None)).expect("create");
     engine.create_table(items_table()).expect("table");
+    create_tags(&engine);
     let mut rng = ChaCha8Rng::seed_from_u64(1);
     drop(load(&engine, &mut rng, &Zipf::default(), rows, 1_000).expect("load"));
+    load_tags(&engine, rows);
     engine.checkpoint_flushing().expect("checkpoint");
     engine.gc();
     // Warm the LSM caches (as `build-transient`), so their growth during the builds' scans is
     // not counted as representation heap.
     let work_batch = engine_config(None).work_batch;
-    max_chunk(&engine, ITEMS, work_batch);
-    max_chunk(&engine, ITEMS, work_batch);
+    for table in [ITEMS, TAGS] {
+        max_chunk(&engine, table, work_batch);
+        max_chunk(&engine, table, work_batch);
+    }
     let wait = Duration::from_secs(600);
     let mut ok = true;
-    let builds: [(&str, &dyn Fn()); 2] = [
+    let builds: [(&str, &dyn Fn()); 3] = [
         ("projection (id, category, value)", &|| {
             engine
                 .create_projection(
@@ -313,6 +329,14 @@ fn rep_bytes(rows: i64) -> bool {
                 .create_index("items_category", ITEMS, ColumnId::new(1))
                 .expect("index");
             assert!(engine.wait_for_index(INDEX, engine.visible_ts(), wait));
+        }),
+        // A high-cardinality Text index (code review of item 5b, L3): its strings are
+        // counted once, by the writer's interned values.
+        ("index (tags.name), every name distinct", &|| {
+            let (i, _) = engine
+                .create_index("tags_name", TAGS, ColumnId::new(1))
+                .expect("tags index");
+            assert!(engine.wait_for_index(i, engine.visible_ts(), wait));
         }),
     ];
     for (what, build) in builds {

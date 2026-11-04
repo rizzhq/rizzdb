@@ -144,6 +144,9 @@ pub(crate) struct Inputs {
     pub wal_now: u64,
     /// `LsmConfig::checkpoint_wal_bytes`.
     pub checkpoint_wal_bytes: u64,
+    /// A stalled committer's help checkpoint (ADR 0014 amendment 12): it never writes a
+    /// representation file (code review of item 5b, M1).
+    pub help: bool,
 }
 
 /// The decision for an attached representation (the rows of the decision table after "not
@@ -152,6 +155,8 @@ pub(crate) enum Decided {
     Write,
     Raise,
     Keep,
+    /// A help checkpoint's `Write` without a persisted entry of this incarnation.
+    RebuildRequired,
 }
 
 /// The decision for an attached representation (Phase 14 decision 4; review finding 14-1: the
@@ -175,9 +180,29 @@ pub(crate) fn decide(i: &Inputs) -> Decided {
     }
 }
 
+/// [`decide`] for a capture: a help checkpoint (a stalled committer's, inside `commit()`;
+/// ADR 0014 amendment 12) never writes a representation file, whose write takes hundreds of
+/// milliseconds per million rows (code review of item 5b, M1; decided by agent judgment,
+/// delegated 2026-11-02): its `Write` becomes `Keep` when the entry is a persisted one of
+/// this incarnation (it still holds the WAL after it), else `RebuildRequired` (no entry, or
+/// rebuilt since: no file of this incarnation to keep). The next regular checkpoint writes.
+pub(crate) fn decide_capture(i: &Inputs) -> Decided {
+    match decide(i) {
+        Decided::Write if i.help => {
+            let p = &i.persisted;
+            if p.replay_from != Timestamp::ZERO && i.epoch == p.epoch {
+                Decided::Keep
+            } else {
+                Decided::RebuildRequired
+            }
+        }
+        d => d,
+    }
+}
+
 /// Writes the representation's file at the capture's `C` (Phase 14 spec, "Checkpoint
 /// decisions", Write: checkpoint step 4, outside every engine lock; ADR 0022 amendment 1) and
-/// syncs it; the checkpoint's one `sync_dir` covers it before the manifest names it. `header`
+/// syncs it; returns it with the writer's largest buffer (code review of item 5b, L6); the checkpoint's one `sync_dir` covers it before the manifest names it. `header`
 /// is the capture's (catalog and counters at `C`), `block_rows` the engine's.
 ///
 /// - Projection: the segment file of `root.delta.merge_cursor(C)` (`write_segment_file`, its
@@ -205,7 +230,7 @@ pub(crate) fn write_rep_file(
     header: &DurableMeta,
     block_rows: usize,
     root: &RepRoot,
-) -> nexdb_core::Result<FileRef> {
+) -> nexdb_core::Result<(FileRef, usize)> {
     let c = header.visible_ts;
     match (key, root) {
         (RepKey::Projection(p), RepRoot::Projection(root)) => {
@@ -213,8 +238,8 @@ pub(crate) fn write_rep_file(
             let table = &header.tables[&def.table];
             let file_header = SegmentFileExpect::for_projection(def, &table.def, block_rows)
                 .header(c, table.next_sequence);
-            let (file, _) = write_segment_file(vfs, id, &file_header, &root.delta)?;
-            Ok(file)
+            let (file, stats) = write_segment_file(vfs, id, &file_header, &root.delta)?;
+            Ok((file, stats.max_buffered))
         }
         (RepKey::Index(i), RepRoot::Index(root)) => {
             let (def, _) = &header.indexes[&i];
@@ -229,7 +254,7 @@ pub(crate) fn write_rep_file(
                 schema_columns: u32::try_from(table.def.columns.len())
                     .expect("column slots fit a u32"),
             };
-            crate::index_file::write_index_file(vfs, id, &file_header, root)
+            crate::index_file::write_index_file_buffered(vfs, id, &file_header, root)
         }
         _ => panic!("{key:?}: the captured root is of the other kind"),
     }
@@ -252,6 +277,7 @@ mod tests {
             flushing: false,
             wal_now: 1_049,
             checkpoint_wal_bytes: 100,
+            help: false,
         }
     }
 
@@ -260,6 +286,7 @@ mod tests {
             Decided::Write => "write",
             Decided::Raise => "raise",
             Decided::Keep => "keep",
+            Decided::RebuildRequired => "rebuild-required",
         }
     }
 
@@ -295,5 +322,40 @@ mod tests {
         i.persisted.replay_from = Timestamp::ZERO;
         i.last_mut = Timestamp::ZERO;
         assert_eq!(name(&decide(&i)), "write", "no entry");
+    }
+
+    /// Code review of item 5b, M1: a help checkpoint never writes; it keeps a persisted
+    /// entry of this incarnation and turns the others `rebuild-required`; its other
+    /// decisions are the table's.
+    #[test]
+    fn a_help_checkpoint_never_writes() {
+        let help = Inputs {
+            help: true,
+            ..inputs()
+        };
+        assert_eq!(name(&decide_capture(&help)), "keep", "below the threshold");
+        let mut i = help;
+        i.flushing = true;
+        assert_eq!(
+            name(&decide_capture(&i)),
+            "keep",
+            "a write of this incarnation"
+        );
+        let mut i = help;
+        i.last_mut = Timestamp::new(10);
+        assert_eq!(name(&decide_capture(&i)), "raise", "unchanged");
+        let mut i = help;
+        i.epoch = 4;
+        assert_eq!(
+            name(&decide_capture(&i)),
+            "rebuild-required",
+            "rebuilt since"
+        );
+        let mut i = help;
+        i.persisted.replay_from = Timestamp::ZERO;
+        assert_eq!(name(&decide_capture(&i)), "rebuild-required", "no entry");
+        let mut i = inputs();
+        i.flushing = true;
+        assert_eq!(name(&decide_capture(&i)), "write", "not a help checkpoint");
     }
 }

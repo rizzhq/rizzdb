@@ -502,9 +502,17 @@ pub fn crash_loop_with(rows: i64, iterations: usize, seed: u64, storage: RowStor
             stats.flushes += s.flushes;
             stats.compactions += s.compactions;
         }
+        // Phase 14 (code review of item 5b, L2): no checkpoint fell back for a derived
+        // entry it could not build (an engine bug the release fallback would hide).
+        assert_eq!(engine.checkpoint_stats().derived_mismatches, 0);
         drop(engine);
         vfs = vfs.crash(rng.random());
         engine = Engine::open(Arc::new(vfs.clone()), crash_config(storage)).expect("recover");
+        assert_eq!(
+            engine.checkpoint_stats().derived_mismatches,
+            0,
+            "re-persist"
+        );
         validator = ShadowValidator::attach_with_history(&engine).expect("validator");
         let recovered = engine.visible_ts();
         if engine.recovery_report().checkpointed {

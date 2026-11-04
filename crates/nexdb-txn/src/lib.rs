@@ -637,6 +637,19 @@ pub struct EngineInner {
     _clock_wake: std::sync::Arc<dyn Fn() + Send + Sync>,
 }
 
+/// Which checkpoint a capture belongs to (Phase 14 decision table, code review of item 5b,
+/// M1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CheckpointKind {
+    /// `Engine::checkpoint`, the checkpoint task.
+    Plain,
+    /// `Engine::checkpoint_flushing`: every changed attached representation is written.
+    Flushing,
+    /// A stalled committer's help checkpoint (ADR 0014 amendment 12): no representation file
+    /// is written ([`persist::decide_capture`]).
+    Help,
+}
+
 /// A storage-side task (Phase 13b).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum StorageTask {
@@ -2266,7 +2279,11 @@ impl EngineInner {
             .checkpoint_run
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.checkpoint_holding_run(flushing)
+        self.checkpoint_holding_run(if flushing {
+            CheckpointKind::Flushing
+        } else {
+            CheckpointKind::Plain
+        })
     }
 
     /// [`Self::checkpoint`] that first freezes the active memtable of every LSM table (one
@@ -2316,15 +2333,15 @@ impl EngineInner {
         };
         // Ranked once held: a thread holding the mutex already never gets here.
         let rank = locks::ranked(locks::rank::CHECKPOINT_RUN);
-        let result = still_needed().then(|| self.checkpoint_holding_run(false));
+        let result = still_needed().then(|| self.checkpoint_holding_run(CheckpointKind::Help));
         drop(run);
         drop(rank);
         result
     }
 
     /// [`Self::checkpoint`] with the checkpoint-run mutex held.
-    fn checkpoint_holding_run(&self, flushing: bool) -> Result<()> {
-        let capture = self.capture_checkpoint(flushing)?;
+    fn checkpoint_holding_run(&self, kind: CheckpointKind) -> Result<()> {
+        let capture = self.capture_checkpoint(kind)?;
         {
             let (manifest, _rank) = lock_manifest(&self.manifest);
             let current = manifest.current();
@@ -2359,7 +2376,8 @@ impl EngineInner {
     /// decision per projection and index of the header (Phase 14 spec, "Checkpoint
     /// decisions": the attached writers are the ones in `section.sync`; per representation one
     /// root clone, one epoch load and the `RepPersist` and last-mutation loads).
-    fn capture_checkpoint(&self, flushing: bool) -> Result<CheckpointCapture> {
+    fn capture_checkpoint(&self, kind: CheckpointKind) -> Result<CheckpointCapture> {
+        let flushing = kind == CheckpointKind::Flushing;
         let probe = self.capture_probe.get(); // its mutex is never taken under the section
         let Some(mut section) = self.commit_section() else {
             return Err(Error::Poisoned);
@@ -2438,8 +2456,9 @@ impl EngineInner {
                     flushing,
                     wal_now,
                     checkpoint_wal_bytes: self.config.lsm.checkpoint_wal_bytes,
+                    help: kind == CheckpointKind::Help,
                 };
-                let decision = match persist::decide(&inputs) {
+                let decision = match persist::decide_capture(&inputs) {
                     persist::Decided::Write => RepCapture::Write(
                         writer
                             .persist_root()
@@ -2447,6 +2466,7 @@ impl EngineInner {
                     ),
                     persist::Decided::Raise => RepCapture::Raise,
                     persist::Decided::Keep => RepCapture::Keep,
+                    persist::Decided::RebuildRequired => RepCapture::RebuildRequired,
                 };
                 CapturedRep {
                     key,
@@ -2758,23 +2778,49 @@ pub(crate) fn write_and_install(
     capture: &CheckpointCapture,
     before_read: Option<&dyn Fn()>,
 ) -> Result<()> {
-    let mut files = ComponentFiles::new(manifest, vfs.as_ref(), before_read);
-    let result = install_capture(manifest, vfs, capture, &mut files);
-    if result.is_err() {
-        let (manifest, _rank) = lock_manifest(manifest);
-        manifest
-            .retire_queue()
-            .retire_all(files.created().iter().copied());
-    }
-    result
+    let queue = lock_manifest(manifest).0.retire_queue();
+    let mut attempt = Attempt {
+        queue,
+        files: ComponentFiles::new(manifest, vfs.as_ref(), before_read),
+        installed: false,
+    };
+    install_capture(
+        manifest,
+        vfs,
+        capture,
+        &mut attempt.files,
+        &mut attempt.installed,
+    )
+    // `attempt` drops here: unless the manifest was installed, its files are retired (an
+    // error, or a panic unwinding through a write; code review of item 5b, L1).
 }
 
-/// [`write_and_install`] without the retirement on error.
+/// The files of one checkpoint attempt, retired when it ends without an installed manifest
+/// (an error or a panic mid-write), so they do not stay on disk as orphans until the next
+/// recovery's scan (code review of item 5b, L1).
+struct Attempt<'a> {
+    queue: nexdb_log::checkpoint::RetireQueue,
+    files: ComponentFiles<'a>,
+    /// Set right after `Checkpointer::install` succeeded: the files are referenced.
+    installed: bool,
+}
+
+impl Drop for Attempt<'_> {
+    fn drop(&mut self) {
+        if !self.installed {
+            self.queue.retire_all(self.files.created().iter().copied());
+        }
+    }
+}
+
+/// [`write_and_install`] without the retirement on error; sets `installed` once the manifest
+/// is installed.
 fn install_capture(
     manifest_mutex: &std::sync::Mutex<Checkpointer>,
     vfs: &std::sync::Arc<dyn Vfs>,
     capture: &CheckpointCapture,
     files: &mut ComponentFiles<'_>,
+    installed: &mut bool,
 ) -> Result<()> {
     let c = capture.header.visible_ts;
     // Rows are read at the checkpoint pin (`= C`); recovery's re-persist has no pin: no
@@ -2805,7 +2851,7 @@ fn install_capture(
         if let RepCapture::Write(root) = &r.decision {
             let id = files.allocate()?;
             files.before_read();
-            let file = persist::write_rep_file(
+            let (file, buffered) = persist::write_rep_file(
                 files.vfs(),
                 id,
                 r.key,
@@ -2813,6 +2859,7 @@ fn install_capture(
                 capture.block_rows,
                 root,
             )?;
+            files.note_buffered(buffered);
             written.insert(r.key, file);
         }
     }
@@ -2845,6 +2892,7 @@ fn install_capture(
                 // same way and the WAL grow without bound (code review of item 5a, L4), so
                 // release builds install kind 4 instead: it names no file and holds no WAL,
                 // and `RepPersist` is cleared below, so the next attached capture writes.
+                manifest.note_derived_mismatch(); // counted (code review of item 5b, L2)
                 debug_assert!(false, "{:?}: {reason}", r.key);
                 DerivedState::RebuildRequired
             }
@@ -2877,6 +2925,7 @@ fn install_capture(
         next.tables.insert(t.id, entry);
     }
     manifest.install(next)?;
+    *installed = true;
     for t in &capture.tables {
         t.authority.installed(&manifest.current().tables[&t.id]);
     }
@@ -3782,6 +3831,7 @@ mod derived_tests {
             DerivedState::RebuildRequired
         );
         assert_eq!(persist.load(), PersistState::default());
+        assert_eq!(e.checkpoint_stats().derived_mismatches, 1, "counted");
         e.checkpoint().unwrap();
         let entry = *e.current_manifest().derived[&KP].persisted().unwrap();
         assert_eq!(entry.replay_from, e.visible_ts(), "written again");

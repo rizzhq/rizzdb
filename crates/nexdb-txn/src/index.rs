@@ -73,15 +73,15 @@ impl HasLower for IndexRoot {
 
 impl IndexRoot {
     /// Heap bytes of the root (estimate, Phase 14 `representation_bytes`): the value map's
-    /// nodes (values and bitmap heads inline), per value its string and its bitmap
-    /// ([`PBitmap::heap_bytes`]); D and its timestamp map's nodes. One pass over the value
-    /// map, the chunk maps and the nodes: O(values + chunks), no lock.
+    /// nodes (values and bitmap heads inline), per value its bitmap ([`PBitmap::heap_bytes`]);
+    /// D and its timestamp map's nodes. One pass over the value map, the chunk maps and the
+    /// nodes: O(values + chunks), no lock. A value's string is not counted here: the key
+    /// shares its `Arc` with the writer's interned value, which [`IndexWriter::tables_bytes`]
+    /// counts (code review of item 5b, L3: it was counted twice). A string the index shares
+    /// with rows held in memory (the reference authority's) is still counted, so the figure
+    /// is an upper bound there.
     pub(crate) fn heap_bytes(&self) -> usize {
-        let bitmaps: usize = self
-            .bitmaps
-            .iter()
-            .map(|(v, b)| b.heap_bytes() + value_heap(v))
-            .sum();
+        let bitmaps: usize = self.bitmaps.iter().map(|(_, b)| b.heap_bytes()).sum();
         self.bitmaps.node_bytes()
             + bitmaps
             + self.dirty.heap_bytes()
