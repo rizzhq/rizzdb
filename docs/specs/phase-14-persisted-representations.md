@@ -368,8 +368,13 @@ truncation can drop a record a derived file holds (P3).
 // nexdb_column::segment — row ids packed, streaming builder
 impl Segment {
     /// Rows must arrive in strictly ascending `RowId` order, in chunks; memory is the final
-    /// segment plus one block of values plus a Text column's interning map (distinct values).
+    /// segment plus one block of values plus, per Text column, a transient term linear in its
+    /// distinct values (the interning map; review of item 1, M1).
     pub fn builder(t0: Timestamp, types: &[DataType], block_rows: usize) -> SegmentBuilder;
+    /// Upper bound on a builder's transient heap from slot sizes (open block, block vector,
+    /// Text interning); checked by the `nexdb-memory build-transient` self-test.
+    pub fn builder_transient_bound(types: &[DataType], block_rows: usize, rows: usize,
+        distinct: &[usize]) -> usize;
     /// Heap bytes of the encoded segment (exact up to allocator overhead).
     pub fn heap_bytes(&self) -> usize;
 }
@@ -390,7 +395,12 @@ impl DeltaRoot {
     /// vector (review finding 5). Concatenated chunks equal `merge_scan`.
     pub fn merge_cursor(&self, ts: Timestamp) -> MergeCursor;
 }
-impl MergeCursor { pub fn next_chunk(&mut self, max: usize) -> Vec<(RowId, Vec<Value>)>; }
+impl MergeCursor {
+    /// At most `max` rows in O(max) work: passed tombstones and hidden versions count, so a
+    /// chunk may be short or empty before the end (review of item 1, L3).
+    pub fn next_chunk(&mut self, max: usize) -> Vec<(RowId, Vec<Value>)>;
+    pub fn is_done(&self) -> bool;
+}
 
 // nexdb_column::file — segment files (needs nexdb-log: Vfs, FileId, envelope, crc32c)
 pub struct SegmentFileHeader { pub written_at: Timestamp, pub projection: ProjectionId,
@@ -742,8 +752,15 @@ first checkpoint after it attaches.
 - `SegmentBuilder` encodes each block when it is full: `Int64` frame of reference immediately,
   `Text` codes in insertion order of a per-column interning map (`HashMap<Arc<str>, u32>`), the
   rest plain; `finish` sorts each dictionary and remaps the block codes (re-packing, one block at
-  a time). Peak: the final segment + the interning maps (distinct values, which the dictionary
-  holds anyway) + one block of values.
+  a time). Peak: the final segment + one block of values + per `Text` column a **transient
+  term linear in its distinct values** `d` (review of item 1, M1): the map's table (25 bytes
+  per bucket, load factor 7/16–7/8, and the previous table while the last resize moves the
+  entries), then at `finish` a 16-byte insertion order that the map drains into before it is
+  freed. `Segment::builder_transient_bound` computes it: ≈ 45–86 bytes per distinct value
+  (the strings are the dictionary's and are not transient). A build of a unique Text column
+  over 1.2 M rows would hold ≈ 51–98 MiB transiently; no projection of the 4× run or the L1
+  workload projects a high-cardinality Text column (the term is ≈ 75 KiB for the L1
+  `category` column with 1 000 values and 0 for `(k, ver)`).
 
 ### Memory (estimates for criterion 6)
 
@@ -760,6 +777,7 @@ MiB.
 | Index on `ver` | ≈ 7.6 | latest values 1.32 M × 4 B = 5.0; ≈ 10 values, 1.2 M bits as Roaring ≈ 1–2; D after 100-ms GC passes ≈ 2–4 k rows × ≈ 200 B < 1 |
 | Checkpoint write | + ≈ 3.5 | one chunk (≈ 0.3), ≤ 1 MiB buffer, the cursor's tail copy (≤ N entries), containers path-copied by commits while the write holds the old index root (≤ one bitmap ≈ 2) |
 | Build stage | ≈ 13.4 | final segment + one chunk (≈ 6.5) and the index writer (≈ 6.9); streaming builds |
+| Builder Text interning (transient, review M1) | 0 | ≈ 45–86 B per distinct value of each projected Text column (`Segment::builder_transient_bound`); `(k, ver)` has none. A projection of a unique Text column over 1.2 M rows would add ≈ 51–98 MiB during its build and compactions |
 | Reopen | ≈ 32 | segment 6.2 + index 7.6 + delta from at most `max(1.5 × cwb, F + cwb)` ≈ 96 MiB of WAL ≈ 330 k records ≈ 19; replay-exact index: no D growth |
 
 Workload: 67.8 + 22.4–31.0 ≈ **90–99 MiB** steady, **≈ 126 MiB** at a swap with a checkpoint
@@ -855,7 +873,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer
 
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
-| 1 | `nexdb-column`: FOR-packed row ids per block in `Segment`; `SegmentBuilder` (streaming, insertion-order Text codes remapped at `finish`); `Segment::build` via the builder; `Segment::heap_bytes`; `DeltaRoot::merge_cursor`. Engine builds stream: `ProjectionBuild`, compaction `build_segment`, `IndexBuild` without collecting rows | Builder and packed-row-id proptests; `merge_cursor` proptest; existing projection, swap and index tests unchanged; a 200 000-row handover build's transient heap ≤ final representation + 2 chunks (counting allocator in `nexdb-memory` self-test) | — | Implemented | `8f39846` |
+| 1 | `nexdb-column`: FOR-packed row ids per block in `Segment`; `SegmentBuilder` (streaming, insertion-order Text codes remapped at `finish`); `Segment::build` via the builder; `Segment::heap_bytes`; `DeltaRoot::merge_cursor`. Engine builds stream: `ProjectionBuild`, compaction `build_segment`, `IndexBuild` without collecting rows | Builder and packed-row-id proptests; `merge_cursor` proptest; existing projection, swap and index tests unchanged; a 200 000-row handover build's transient heap ≤ final representation + 2 chunks (counting allocator in `nexdb-memory` self-test; after the review: 2 measured chunks + the builder's computed terms, also for a high-cardinality Text projection, flat in `N`) | — | Reviewed | `8f39846`, `fba2b86` (docs); review `701c199`, docs commit "Phase 14 item 1 reviewed" |
 | 2 | Segment file format (`nexdb_column::file`): `write_segment_file` (two-pass Text, from a `MergeCursor`), `load_segment_file` with S1–S12; `nexdb-column` → `nexdb-log` path dependency | Segment-file round trip, corruption and decode-rule tests (exit 1, segment part) | 1, 3 | Pending | |
 | 3 | `nexdb-log`: manifest kind 5 (`DerivedState::Persisted`, decode rules), `min_replay_from`/`files()`/`retire_replaced` with derived files, `FileKind::Segment` and `FileKind::Index`, plan checks, `ReplayTarget::derived_replay_from` and replay routing, lease term, `RecoveryReport` fields; `FixtureBuilder` writes derived entries and files | Manifest tests (exit 1, manifest part); routing unit tests (record applied only to derived; validated only for tables); retention unit test (exit 4a) | — | Implemented | `14ebff1` |
 | 4 | Index file and writer reconstruction (`nexdb-txn`): write from `IndexRoot`, `IndexWriter::from_file` (X1–X10, inversion, `UNKNOWN`), replay-exact apply, end-of-replay settle (point reads and ordered-scan paths); `check_writer` strengthened (bits of a D row = its dirty codes; clean rows exact) and the debug assertion; index `heap_bytes` | Index-file round trip and corruption tests (exit 1, index part); replay-exact + settle proptest; settle-path equivalence | 3 | Pending | |
@@ -888,27 +906,46 @@ unless the spec fixed it.
 - **The builder buffers typed values, not `Value`s:** per open block the row sequences, per
   column a typed vector and validity; zone maps are updated on `push`. This is less than the
   spec's "one block of values". `Text` codes are insertion-order codes of a per-column
-  `HashMap<Arc<str>, u64>`; `finish` sorts the dictionary and repacks each block's codes.
+  `HashMap<Arc<str>, u32>` (`u64` until the review, M1); `finish` drains the map into an
+  insertion-order vector, frees it, sorts a `u32` permutation, and repacks each block's codes.
+  A Text zone value is the interned key, so it shares the dictionary's string (review L1).
   NULL slots keep code 0 and offset 0, as before.
 - **Partition 0 only:** `Segment::build` and `SegmentBuilder::push` assert partition 0 and
   strictly ascending, unique ids (`build` sorts first). `position` of an id in another
   partition is `None`, and its `insertion_point` is `len()`, since partition 0 sorts first. The
   old `insertion_points_match_partition_points` test lost its partition-1 rows but keeps the
   partition-1 and partition-2 probes.
-- **`MergeCursor::next_chunk(max)`** returns an empty vector only at the end (for `max ≥ 1`).
-  Its proptest lives in `generation.rs` because it reuses that module's swap helpers
-  (compactions at `max(H, t0)` and rewrites at `H`, swapped in through `GenerationBuild`).
+- **`MergeCursor::next_chunk(max)`** does O(`max`) work: every segment row and delta entry it
+  passes (tombstones and versions newer than the snapshot included) counts toward `max`, plus
+  at most one row's entries gathered together, so a chunk may be shorter than `max` or empty
+  before the end; `is_done()` reports the end (review L3; item 1 first returned an empty
+  vector only at the end, with O(delta) per call in the worst case). Its proptest lives in
+  `generation.rs` because it reuses that module's swap helpers (compactions at `max(H, t0)`
+  and rewrites at `H`, swapped in through `GenerationBuild`); it also reads cursors opened
+  mid-history one chunk per later step while the writer appends, merges runs and swaps
+  (review L4).
 - **`scan_in_chunks` stays**, for `Authority::scan`, transaction scans and tests. No build uses
   it any more.
 - **The build-transient self-test** (`nexdb-memory build-transient`, run by the `nexdb-bench`
-  test `handover_builds_stream_within_two_chunks`) loads 200 000 `items` rows. It warms the LSM
-  caches with one full chunked scan, then builds the projection `(id, category, value)` and the
-  index on `category` through the handover, with no executor and nothing committing. A thread
-  polls the counting allocator during each build. "Transient" is the peak minus the heap once
-  attached. "Chunk" is one `work_batch` scan chunk **including its rows** (`Arc<[Value]>` and
-  their strings), as an LSM read decodes them. The in-memory authority shares row values with a
-  chunk, so the allocator sees only the chunk's vector there (39 KiB, also printed). The full
-  chunk is 189 KiB, so the bound is 379 KiB.
+  test `handover_builds_stream_within_two_chunks`) loads `N` `items` rows and `N` rows of
+  `tags (id, name)` with every name distinct. It warms the LSM caches with one full chunked
+  scan per table, then builds the projection `(id, category, value)`, the index on `category`
+  and the high-cardinality projection `tags (id, name)` through the handover, with no
+  executor and nothing committing. A thread polls the counting allocator during each build.
+  "Transient" is the peak minus the heap once attached. As changed by the review (M2): the
+  bound of a projection build is **two measured chunks** (the largest allocator growth of
+  holding one `work_batch` chunk over a full scan of the table: 41–42 KiB, the chunk's
+  vector, since the warm caches share the rows) **plus `Segment::builder_transient_bound`**
+  (open block, block vector, Text interning); an index build's is two measured chunks. The
+  self-test runs at `N / 4` and `N` and also asserts that the low-cardinality builds'
+  transients grow by at most their bound's growth plus one chunk (a descheduled sampler can
+  miss a chunk's lifetime). Item 1's first bound, two chunks counted **with** their decoded
+  rows (189 KiB each, as a read from cold runs would own them), was ≈ 3× slack against the
+  measured transient. **The cold-LSM decode path is not measured**: here every chunk's rows
+  are shared with the warm caches; a cold build would hold one chunk's decoded rows on top.
+  `N` is 200 000 by default and in release test builds; the debug test (both nextest jobs)
+  runs `N = 100 000` (≈ 27 s; ≈ 62 s at 200 000 in debug, ≈ 15 s in release; review L2).
+  The full 200 000-row run is release-only.
 - **Measurements** (200 000 rows, release; the same self-test run on the code before this
   item):
 
@@ -925,7 +962,29 @@ unless the spec fixed it.
 - **Must-fail checks** (by hand, reverted): (1) remapping `Text` codes to their insertion codes
   in `finish` fails `segments_round_trip` and `builder_equals_the_unpacked_form`; (2) letting
   the merge cursor take entries up to `ts + 1` fails `merge_cursor_equals_merge_scan`; (3) the
-  self-test on the pre-item code exceeds its bound (table above).
+  self-test on the pre-item code exceeds its bound (table above). Review fixes: (4) a Text
+  zone value cloned from the incoming value fails `builder_equals_the_unpacked_form` (zone
+  value shares its string); (5) a `next_chunk` without the work budget fails
+  `merge_cursor_calls_are_bounded_by_max`; (6) a `build_segment` (handover builds and compactions)
+  that collects its rows before pushing them exceeds the projection bound (6 141 KiB at 50 000 rows, 24 377 KiB
+  at 200 000) and fails the flatness check.
+- **Review fixes** (`701c199`, Review log rows of item 1): the choices they needed — the
+  short-or-empty chunk contract with `is_done()` rather than a documented O(delta) call, the
+  computed `builder_transient_bound` in `nexdb-column` rather than constants in the bench, the
+  flatness tolerance of one chunk, and `N = 100 000` for the debug test — are decided by agent
+  judgment (delegated 2026-11-02).
+- **Self-test after the review** (release, `N` = 200 000; the `N / 4` run in parentheses):
+
+  | Build | Representation | Transient | Bound (2 chunks + builder terms) |
+  | --- | --- | --- | --- |
+  | `items` projection `(id, category, value)` | 1 917 KiB (494) | 114 KiB (106) | 265 KiB = 83 + 181 (237) |
+  | `items` index on `category` | 2 167 KiB (787) | 35 KiB (56) | 83 KiB (83) |
+  | `tags` projection `(id, name)`, 200 000 (50 000) distinct names | 4 516 KiB (1 118) | 6 403 KiB (1 622) | 9 773 KiB = 84 + 9 688 (2 543) |
+
+  The `tags` transient is ≈ 33 bytes per distinct value: the interning table at its final
+  size (25 bytes × 262 144 buckets = 6 400 KiB), net of the dictionary that `finish`
+  allocates only after the map is freed. The bound adds the previous table of the last
+  resize (the sampler did not catch that moment).
 
 **Item 3** (`14ebff1`). Each point below is decided by agent judgment (delegated 2026-11-02)
 unless the spec fixed it.
@@ -1018,6 +1077,13 @@ unless the spec fixed it.
 | spec | agent review 2 | 14-27 (low) `FileKind::Segment` needed by item 3; test 4a listed twice | Both kinds in item 3 (item 2 depends on 3); 4a only in item 3 |
 | spec | agent review 2 | 14-28 (low) replay seals delta runs without merging them (`projection.rs:521`) | Loaded projections merge runs at end of replay |
 | spec | agent review 2 | 14-29 (low) X7 accepted a value with zero chunks | `chunk_count ≥ 1` per value |
+| 1 | agent code review | M1 (medium) the builder's Text interning `HashMap<Arc<str>, u64>` and the `finish` peak (map table alive while the collected `Vec`, the remap and the dictionary are allocated) make the transient O(distinct) with a large constant (1.2 M unique strings ≈ 50 MiB table + 29 MiB `Vec`), not stated in the spec (`segment.rs:588, 635–642, 748–775`) | Verified in part, fixed in 701c199. The O(distinct) transient and its absence from the spec were real. The `finish` claim was partly wrong: the map was the temporary of `into_iter().collect()`, freed at the end of that statement, so only the 24-byte `Vec` coexisted with the table; the remap (8 B) and the dictionary came after. Changes: `u32` codes (pending block codes and remap halve; a map slot stays 24 bytes with padding); `finish` drains the map into a 16-byte insertion order and frees it before the `u32` permutation, remap and dictionary; `Segment::builder_transient_bound` computes the term (≈ 45–86 B per distinct value, the resize of the table dominating); stated under "Builds" and in the memory table (0 for the 4× run's `(k, ver)`); the self-test gained `tags (id, name)` with every name distinct, bound 2 chunks + the computed term (6 403 KiB measured, 9 773 KiB bound at 200 000 names) |
+| 1 | agent code review | M2 (medium) the self-test bound is ≈ 3× slack (two chunks counted with decoded rows the warm caches share) (`memory.rs:131–158`) | Fixed in 701c199: bound = 2 × the measured chunk (largest allocator growth of one chunk over a full scan, 41–42 KiB) + `builder_transient_bound` (open block, block vector, interning); runs at `N / 4` and `N` and asserts the low-cardinality transients grow by at most their bound's growth plus one chunk (sampler noise under contention, observed 20–56 KiB for the index). Measured / bound: 114/265 KiB (projection), 35/83 (index), 6 403/9 773 (tags). The cold-LSM decode path is noted as unmeasured (implementation notes); must-fail: a collect-all `build_segment` exceeds the bound and fails the flatness check |
+| 1 | agent code review | L1 (low) Text zone maps clone the incoming value instead of the interned `Arc`, while `heap_bytes` counts them as 0 (`segment.rs:657–661, 353–357`) | Fixed in 701c199: the zone value is the interned key; the builder proptest asserts every Text zone value is pointer-equal to its dictionary entry (must-fail checked) |
+| 1 | agent code review | L2 (low) the self-test runs 200 000 rows in debug in both nextest jobs | Measured: ≈ 62 s in debug with the review's additions (two sizes, `tags`), ≈ 15 s in release. Fixed in 701c199: the test passes `--rows 100000` in debug builds (≈ 27 s, sizes 25 000 and 100 000, still in the flat regime; 10 000 rows was not), 200 000 in release; documented in the test and the implementation notes |
+| 1 | agent code review | L3 (low) `MergeCursor::next_chunk` skips tombstones and newer versions without counting toward `max`, so a call is O(delta) (`view.rs:503–547`) | Fixed in 701c199: every passed segment row and delta entry counts (plus at most one row's entries gathered at once; `DeltaCursor` gathers one row per step and counts visited entries); chunks may be short or empty before the end, `is_done()` reports it; `debug_assert!(ts >= segment.t0())` in `merge_cursor`; unit test `merge_cursor_calls_are_bounded_by_max` (must-fail checked); spec interface and notes updated, so item 5b's writer loops on `is_done()` |
+| 1 | agent code review | L4 (low, optional) no interleaved proptest of a partially consumed cursor while the writer moves on | Added in 701c199: `merge_cursor_equals_merge_scan` opens cursors mid-history and reads one chunk per later step through appends, run merges, compactions and rewrites, comparing with the `merge_scan` of the root taken at opening |
+| 1 | agent code review | Nit: `build_segment` inlined a copy of `project()` (`projection.rs`) | Fixed in 701c199: `project_into(&mut Vec)`, used by `project` and `build_segment` |
 
 ## Retro
 
