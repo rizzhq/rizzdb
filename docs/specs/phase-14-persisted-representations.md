@@ -910,7 +910,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer
 | 2 | Segment file format (`nexdb_column::file`): `write_segment_file` (two-pass Text, from a `MergeCursor`), `load_segment_file` with S1–S12; `nexdb-column` → `nexdb-log` path dependency | Segment-file round trip, corruption and decode-rule tests (exit 1, segment part) | 1, 3 | Reviewed | `8519714`, docs commit "Phase 14 item 2 implemented"; review `f5c2635`, docs commit "Phase 14 item 2 reviewed" |
 | 3 | `nexdb-log`: manifest kind 5 (`DerivedState::Persisted`, decode rules), `min_replay_from`/`files()`/`retire_replaced` with derived files, `FileKind::Segment` and `FileKind::Index`, plan checks, `ReplayTarget::derived_replay_from` and replay routing, lease term, `RecoveryReport` fields; `FixtureBuilder` writes derived entries and files | Manifest tests (exit 1, manifest part); routing unit tests (record applied only to derived; validated only for tables); retention unit test (exit 4a) | — | Implemented | `14ebff1` |
 | 4 | Index file and writer reconstruction (`nexdb-txn`): write from `IndexRoot`, `IndexWriter::from_file` (X1–X10, inversion, `UNKNOWN`), replay-exact apply, end-of-replay settle (point reads and ordered-scan paths); `check_writer` strengthened (bits of a D row = its dirty codes; clean rows exact) and the debug assertion; index `heap_bytes` | Index-file round trip and corruption tests (exit 1, index part); replay-exact + settle proptest; settle-path equivalence | 3 | Reviewed | `0997e19`; review `9f1b7ef`, docs commit "Phase 14 item 4 reviewed" |
-| 5a | Engine checkpoint decisions and install: per-table last-mutation timestamps, `RepPersist` with epoch, the capture over `section.sync`, the decision table, install of the derived map (install check, `RepPersist` update, retirement), no-op rule, `checkpoint_flushing` | Decision-table tests (exit 2) with stub writes; work-bound test (exit 8, CI part); retention tests 4b, 4c | 3 | Reviewed | `04428c2`, `b515649`, docs commit "Phase 14 item 5a implemented" (item 3 review fixes: `1ea4e4a`); review `7c9d8b6`, docs commit "Phase 14 item 5a reviewed" |
+| 5a | Engine checkpoint decisions and install: per-table last-mutation timestamps, `RepPersist` with epoch, the capture over `section.sync`, the decision table, install of the derived map (install check, `RepPersist` update, retirement), no-op rule, `checkpoint_flushing` | Decision-table tests (exit 2) with stub writes; work-bound test (exit 8, CI part); retention tests 4b, 4c | 3 | Reviewed | `04428c2`, `b515649`, docs commit "Phase 14 item 5a implemented" (item 3 review fixes: `1ea4e4a`); review `7c9d8b6`, `5e9dc02`, docs commit "Phase 14 item 5a reviewed" |
 | 5b | Representation file writes in the checkpoint (projection from `merge_cursor`, index file), `CheckpointStats` per kind, `Engine::representation_bytes`, content-equality hook in the interleaving tests | Content equality (exit 2); `CheckpointStats` vs files on disk with concurrent commits; `representation_bytes` vs the counting allocator | 2, 4, 5a | Implemented | `57b6a46`, docs commit "Phase 14 item 5b implemented" (item 5a review fixes: `7c9d8b6`) |
 | 6 | Engine recovery: open derived components (load, P3 fallbacks, `load_representations`), replay into private loaded writers under `catch_unwind`, end-replay order (authorities, then index settle), re-persist `RepCapture`s before `finish`, attach at engine start, report fields | Exit-3 open tests (every fallback case); raise-across-incarnations test; recovery matrix with derived fixtures, including retention 4d (both rule-A orders); differential suites with reopen steps | 5b | Pending | |
 | 7 | Harnesses and first measurement of every measured criterion (one run each, before the campaign): `nexdb-memory larger-than-memory --representations` (build stage, third reader, verification of representations, `representation_bytes` per sample), `nexdb-experiment recovery --storage lsm` loaded vs rebuild (plus the large-D run), write amplification 600 s, latency 60 s; results compared with the spec's estimates in the implementation notes (a miss stops the phase for a spec amendment, 13b retro) | One run of each with figures and the estimate comparison recorded | 6 | Pending | |
@@ -1478,7 +1478,8 @@ unless the spec fixed it.
   `the_no_op_rule_writes_a_newly_attached_representation`; (4) ignoring `flushing` fails
   `keep_below_the_threshold_write_when_flushing_or_past_it`. "Capture outside the commit
   section" is item 5b's content-equality hand check.
-- **Review fixes** (`7c9d8b6`, `Work-Item: phase-14/review`; Review log rows of item 5a). Each
+- **Review fixes** (`7c9d8b6`, `5e9dc02`, `Work-Item: phase-14/review`; Review log rows of
+  item 5a). Each
   is decided by agent judgment (delegated 2026-11-02) where the finding left a choice.
   - **4c bound (M2):** `the_wal_an_attached_representation_holds_stays_bounded` now runs the
     task's rule plus extra checkpoints at random points (2 % of the commits that keep
@@ -1508,7 +1509,9 @@ unless the spec fixed it.
     a projection and an index both written, at 20 rows and at a 20 000-row segment (after a
     compaction) with a 20 000-entry delta and an index with a large D under a held snapshot;
     18 allocations, 2 812 bytes when both are kept. `checkpoint_capture_steps` stays (the
-    count of decisions); the O(1) cost per step is now measured, not only inspected.
+    count of decisions); the O(1) cost per step is now measured, not only inspected. The
+    probe's cell (a leaf mutex) is read before the capture enters the commit section
+    (`5e9dc02`), so the capture takes no new lock under it.
     Must-fail: a projection `persist_root` that clones its segment allocates 163 / 107 742 at
     20 000 rows (fails the equality); the 5a order (root taken before the decision) makes a
     keep allocate as much as a write (fails `a keep takes no roots`).
