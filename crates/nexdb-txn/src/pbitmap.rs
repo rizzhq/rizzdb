@@ -141,6 +141,45 @@ impl PBitmap {
         })
     }
 
+    /// The chunks in ascending key order: `(seq >> 16, the values seq & 0xFFFF)` (the index
+    /// file's layout, Phase 14).
+    pub fn chunks(&self) -> impl Iterator<Item = (u64, &RoaringBitmap)> + '_ {
+        self.chunks.iter().map(|(hi, c)| (*hi, &**c))
+    }
+
+    /// The number of chunks.
+    pub fn chunk_count(&self) -> usize {
+        self.chunks.len()
+    }
+
+    /// Appends a decoded chunk (the index file loader, Phase 14).
+    ///
+    /// # Panics
+    ///
+    /// If `key` is not above every chunk key, `chunk` is empty or holds a value `≥ 2^16`: the
+    /// loader checks these (rule X7) before calling.
+    pub fn push_chunk(&mut self, key: u64, chunk: RoaringBitmap) {
+        assert!(
+            self.chunks.range(key..).next().is_none(),
+            "chunk keys ascending"
+        );
+        assert!(
+            chunk.max().is_some_and(|m| m < 1 << 16),
+            "a non-empty chunk below 2^16"
+        );
+        self.len += chunk.len();
+        self.chunks.insert(key, Arc::new(chunk));
+    }
+
+    /// Heap bytes (estimate): the containers' serialized sizes plus about 48 bytes per chunk
+    /// for its `Arc` and map slot.
+    pub fn heap_bytes(&self) -> usize {
+        self.chunks
+            .iter()
+            .map(|(_, c)| c.serialized_size() + 48)
+            .sum()
+    }
+
     /// Nodes and containers copied on write so far by mutations of this bitmap and of the
     /// bitmaps it was cloned from (a mutation of an unshared bitmap copies nothing).
     pub fn copies(&self) -> CopyCounts {

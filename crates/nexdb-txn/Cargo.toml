@@ -12,6 +12,7 @@ nexdb-log.workspace = true
 nexdb-column.workspace = true
 nexdb-lsm.workspace = true
 roaring.workspace = true
+crc32c.workspace = true
 
 [dev-dependencies]
 nexdb-model.workspace = true

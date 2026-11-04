@@ -379,6 +379,7 @@ dependencies = [
 name = "nexdb-txn"
 version = "0.0.0"
 dependencies = [
+ "crc32c",
  "loom",
  "nexdb-column",
  "nexdb-core",

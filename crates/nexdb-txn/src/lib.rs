@@ -18,6 +18,7 @@ mod conflict;
 mod executor;
 mod handover;
 mod index;
+mod index_file;
 pub mod locks;
 #[cfg(all(test, loom))]
 mod loom_read_guard;
