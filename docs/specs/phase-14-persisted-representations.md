@@ -912,7 +912,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer
 | 4 | Index file and writer reconstruction (`nexdb-txn`): write from `IndexRoot`, `IndexWriter::from_file` (X1–X10, inversion, `UNKNOWN`), replay-exact apply, end-of-replay settle (point reads and ordered-scan paths); `check_writer` strengthened (bits of a D row = its dirty codes; clean rows exact) and the debug assertion; index `heap_bytes` | Index-file round trip and corruption tests (exit 1, index part); replay-exact + settle proptest; settle-path equivalence | 3 | Reviewed | `0997e19`; review `9f1b7ef`, docs commit "Phase 14 item 4 reviewed" |
 | 5a | Engine checkpoint decisions and install: per-table last-mutation timestamps, `RepPersist` with epoch, the capture over `section.sync`, the decision table, install of the derived map (install check, `RepPersist` update, retirement), no-op rule, `checkpoint_flushing` | Decision-table tests (exit 2) with stub writes; work-bound test (exit 8, CI part); retention tests 4b, 4c | 3 | Reviewed | `04428c2`, `b515649`, docs commit "Phase 14 item 5a implemented" (item 3 review fixes: `1ea4e4a`); review `7c9d8b6`, `5e9dc02`, docs commit "Phase 14 item 5a reviewed" |
 | 5b | Representation file writes in the checkpoint (projection from `merge_cursor`, index file), `CheckpointStats` per kind, `Engine::representation_bytes`, content-equality hook in the interleaving tests | Content equality (exit 2); `CheckpointStats` vs files on disk with concurrent commits; `representation_bytes` vs the counting allocator | 2, 4, 5a | Implemented | `57b6a46`, `19a12ed`, docs commit "Phase 14 item 5b implemented" (item 5a review fixes: `7c9d8b6`) |
-| 6 | Engine recovery: open derived components (load, P3 fallbacks, `load_representations`), replay into private loaded writers under `catch_unwind`, end-replay order (authorities, then index settle), re-persist `RepCapture`s before `finish`, attach at engine start, report fields | Exit-3 open tests (every fallback case); raise-across-incarnations test; recovery matrix with derived fixtures, including retention 4d (both rule-A orders); differential suites with reopen steps | 5b | Pending | |
+| 6 | Engine recovery: open derived components (load, P3 fallbacks, `load_representations`), replay into private loaded writers under `catch_unwind`, end-replay order (authorities, then index settle), re-persist `RepCapture`s before `finish`, attach at engine start, report fields | Exit-3 open tests (every fallback case); raise-across-incarnations test; recovery matrix with derived fixtures, including retention 4d (both rule-A orders); differential suites with reopen steps | 5b | Implemented | `70f9d39`, docs commit "Phase 14 item 6 implemented" (carried findings: 5a review M1 and L3, item 3 review L3) |
 | 7 | Harnesses and first measurement of every measured criterion (one run each, before the campaign): `nexdb-memory larger-than-memory --representations` (build stage, third reader, verification of representations, `representation_bytes` per sample), `nexdb-experiment recovery --storage lsm` loaded vs rebuild (plus the large-D run), write amplification 600 s, latency 60 s; results compared with the spec's estimates in the implementation notes (a miss stops the phase for a spec amendment, 13b retro) | One run of each with figures and the estimate comparison recorded | 6 | Pending | |
 | 8 | Crash and retention campaign: crash at every operation (exit 5 cases), crash-loop harness asserting loaded representations and content equality, crash loop 20/20 over seeds 1–10, process-kill 20/20, `NEXDB_LSM_TINY` suite, 13b-database fixture test | Exit 4, 5, 9 (crash and regression parts) | 6 | Pending | |
 | 9 | Final measurements and close: 4× run × 3 seeds, recovery times × 3, write amplification 600 s × 3 at `--l0-phase` 1–3, latency × 3, 10-minute correctness run; `docs/experiments/phase-14-results.md`; spec results and retro; P1 plan and README | Exit 3, 6, 7, 8, 9 (measured parts) | 7, 8 | Pending | |
@@ -1635,6 +1635,134 @@ unless the spec fixed it.
   write matches item 2's 311–342 ms for a segment of this shape (the delta of 50 entries adds
   nothing measurable). Both run outside every engine lock.
 
+**Item 6** (`70f9d39`). Each point below is decided by agent judgment (delegated 2026-11-02)
+unless the spec fixed it.
+
+- **Module `loaded.rs`** holds the derived steps of recovery: `load` (step 2), `apply` (step
+  3), `end_replay` (step 4) and the report. Recovery creates the shared states of the
+  catalog's representations (`RepStates`: `ProjectionShared`, `IndexShared`, and the engine's
+  `SyncStats` and `IndexStats`) **before** loading, because the loaded writers hold them;
+  `EngineInner::from_parts` takes them with the writers to attach and the tables'
+  last-mutation timestamps (`Recovered { states, attach, last_mutation }`) and creates states
+  only for representations created in the replayed tail (`Engine::create` passes an empty
+  `Recovered`).
+- **Load fallbacks:** every load error makes the representation rebuild with reason
+  `"file check: <error>"`: `CheckpointCorrupted` (S1–S12, X1–X10, a missing file is S1/X1),
+  and also I/O and `Unsupported` errors (item 4's `from_file` documents I/O as a rebuild; a
+  recovery that cannot read its files fails later anyway, at its writes). The reasons are
+  `"rebuild-required"` (kind 4), `"rebuild-required (load_representations off)"`, `"created
+  in the tail"`, `"file check: …"` (load, or the after-replay `next_sequence` check naming S10
+  or X8), `"replay panic (record at <ts>)"` and `"settle read error: <error>"` (a read error
+  or the code limit's `Unsupported`, item 4 review L3). `derived_rebuilt` is sorted by key;
+  tests match the reason by prefix.
+- **Replay** routes commit records without cloning them into a `Record`: the projection
+  writer's commit-path apply became `ProjectionWriter::apply_commit(&CommitRecord)` (the
+  `SyncWriter::apply_private` calls it), the loaded index has `apply_replay_commit`. A loaded
+  writer gets a record iff it mutates its table and `ts > ` its own `replay_from` (per-writer
+  filter); `derived_replay_from` is the minimum over the loaded writers of the table, so a
+  representation dropped by P3 holds nothing. `apply_commit` debug-asserts `ts > ` the
+  generation's segment `T0` (true on every path: handover catch-up from `Tb + 1`, swaps at
+  `T' ≤ visible_ts`, replay above `replay_from`), so in debug builds a filter bug panics in
+  replay and shows as a "replay panic". The `inject_rep_panic` hook fires for a loaded writer
+  at a replayed timestamp (`synchronous::with_injection`).
+- **End of replay** (after the authorities' `end_replay` and prune): per loaded writer the
+  file's `next_sequence` (`LoadedSegment::header`, the index file header) against the
+  recovered table's from `Replayed::meta`; an index settles (`SettlePath::Auto`,
+  `work_batch`); a projection merges runs (`merge_runs_private`: `merge_runs` and
+  `install_merged_run` on its private delta until none is due, nothing published).
+- **Re-persist** (when 13a requires one): `Write` from `persist_root()` of the settled or
+  merged writer, `Raise` with `persisted.replay_from` = the loaded entry's (so the install's
+  `derived_entry` check matches the chosen manifest), `RebuildRequired` for the rest.
+  `derived_bytes_written` sums the written entries' file lengths in the installed manifest.
+- **Attach at engine start** (step 7): each loaded writer's `RepPersist` is set from its entry
+  in the manifest current after the re-persist (or the chosen one): `{replay_from,
+  file_bytes = file.len, replay_wal = 0, epoch = control.epoch()}`, then
+  `SyncWriter::attach` (root → `Attached` → `applied = visible_ts`) and `SyncReps::insert`,
+  all before the `Engine` exists. Representations not attached keep `RepPersist` empty
+  (rebuilt through the handover; their first attached capture writes).
+- **Last-mutation timestamps (code review of item 5a, M1):** set in `from_parts` while the
+  store is built, and the LSM tables' `start_storage` moved after it, so no storage task,
+  checkpoint or `RepPersist` exists before they are right; `Store::set_last_mutation` is a
+  `fetch_max`. Verified: the race was latent, not reachable — whenever replay applied
+  anything, the re-persist puts every loaded entry at `visible_ts`, and a capture that read
+  `last_mut = 0 ≤ visible_ts` would raise correctly; without replay every value is 0 anyway.
+  The order is fixed regardless (the reasoning depended on the re-persist rule).
+- **`load_nanos`** covers step 2 for every derived entry; `settle_nanos` the settles only;
+  `derived_bytes_read` the lengths of the files that loaded.
+- **Tests** (`tests/persisted_recovery.rs`): `loaded_representations_are_attached_when_open_returns`
+  (reference and LSM: `Attached` with `applied = visible_ts` at open, `builds` 0, a loaded D
+  settled, forced queries at once, re-persist writes both, a third open replays and writes
+  nothing); `the_re_persist_writes_what_replayed_raises_the_rest`;
+  `every_fallback_rebuilds_with_its_reason_and_the_open_succeeds` (kind 4, created in the
+  tail, corrupt `.seg`, corrupt `.idx`, missing `.idx`, replay panic of each kind, settle read
+  error through `ReadFaults` with a tail that does not read the table; only the broken one
+  rebuilt, the other attached at open, all re-persisted by the next checkpoint and loaded by
+  the next open); `a_dropped_representation_writes_at_its_first_checkpoint_instead_of_raising`;
+  `load_representations_off_rebuilds_everything`; `a_tail_mutation_is_written_in_both_rule_a_orders`
+  (5a review L3 and exit 4d: LSM, the table held below the representations by rule A and the
+  representations kept below the table; the retained WAL starts at the minimum, the tail
+  mutation is replayed, the re-persist writes, a commit to another table raises, one to the
+  table writes; last-mutation timestamps after recovery); `last_mutation_after_recovery_without_a_tail`;
+  `a_raise_across_incarnations_is_a_write_and_reloads_equal` (review finding 14-1 through a
+  crash and reopen); `representations_load_across_reopens_like_a_rebuilt_engine` (12 seeds,
+  both storages: random upserts and deletes, held snapshots, GC, maintenance, plain and
+  flushing checkpoints, clean and crash reopens against a model; every persisted entry loaded,
+  only the expected reasons, equal to an engine opened with `load_representations = false`;
+  one run: 274 reopens, 460 representations loaded). `tests/recovery_v2.rs`:
+  `engine_recovery_loads_derived_components_at_every_point` (the matrix with real files:
+  derived behind its table and the system with the mixed record 12 of item 3 review L3,
+  ahead of its table under rule A, at `checkpoint_ts` with raised entries, kind 4, created
+  after the manifest; whole and torn tails; exact directory, second open writes nothing),
+  `engine_recovery_with_derived_components_crashed_at_every_operation` (1 071 crash points,
+  no "file check", "replay panic" or "settle read error" after any crash),
+  `two_components_on_one_table_skip_what_their_files_hold` (item 3 review L3, per-writer
+  filter observed through `inject_rep_panic` at timestamps below and above each component's
+  point), `stop_before_with_persisted_derived_entries` (item 3 review L3),
+  `a_file_sequence_above_the_recovered_table_rebuilds` (S10 and X8 after replay, crafted
+  headers). `tests/differential.rs`: `representations_load_after_crash` (model histories
+  with the projection and the index, maintenance and checkpoints at random steps, a crash;
+  loaded representations equal the model at the recovered timestamp; 150 seeds). In
+  `nexdb-log`, the vacuous `derived_loaded.is_empty()` of
+  `a_full_state_recovery_releases_persisted_derived_entries` became checks of `components`,
+  `min_replay_from` and `replayed` (the kind 5 entries hold the WAL), and the routing test
+  gained the mixed-record fixture (record 12 validated and applied once, 10 derived-only).
+  Changed: `not_attached_then_written_then_raised` (the reopen now loads the raised file and
+  a checkpoint keeps it); `checkpoint_files_equal_the_validated_state` checks a kept or
+  raised file written before a reopen against the earlier open's validator history.
+- **Must-fail checks** (by hand, reverted): (1) without the per-writer filter, seven tests
+  fail (the debug `T0` assertion makes it a replay panic) and
+  `two_components_on_one_table_skip_what_their_files_hold` fails; (2) a re-persist that raises
+  a writer that replayed a mutation fails seven tests, among them the matrix, the rule-A test
+  and the differential; (3) without the after-replay `next_sequence` check
+  `a_file_sequence_above_the_recovered_table_rebuilds` fails; (4) without setting the
+  last-mutation timestamps at start the rule-A test fails (M1 assertion); (5) a
+  `derived_replay_from` of `None` (no derived routing) fails six tests; (6) a loaded writer
+  attached with `RepPersist` empty fails `not_attached_then_written_then_raised` and the
+  rule-A test; (7) replay without `catch_unwind` and (8) a settle error that fails the open
+  each fail the fallback test; (9) the spec's hand check for finding 14-1 (epoch check
+  removed, `last_mut` replaced by a writer-side change mark, here 0) fails
+  `a_raise_across_incarnations_is_a_write_and_reloads_equal` at "written, not raised", and
+  with that assertion removed at the reopen's content check (the stale file is loaded).
+- **Measured** (release, `SimVfs`, the bench's L1 setup: 1 M rows, projection `(id,
+  category, value)` and index on `category`, closed after `checkpoint_flushing()` (D empty at
+  close, nothing replayed); a temporary test, three runs; time from `Engine::open` until both
+  cover `visible_ts`, no executor):
+
+  | | Run 1 | Run 2 | Run 3 |
+  | --- | --- | --- | --- |
+  | loaded (8.94 MB read, load 39–40 ms, settle 0 rows) | 63.9 ms | 40.6 ms | 41.3 ms |
+  | rebuilt (`load_representations = false`) | 1.688 s | 1.698 s | 1.693 s |
+  | ratio | 0.038 | 0.024 | 0.024 |
+
+  Against criterion 3: the estimate was ≤ 0.15 s loaded and 1–4 s rebuilt (ratio ≤ 0.15);
+  measured 41–64 ms and 1.69 s, ratio 0.024–0.038, far within the target (≤ 0.5). The large-D
+  run is item 7's.
+- **For items 7 and 8:** `nexdb_bench::crash::recovery_times` still measures the rebuild only
+  (no `load_representations` switch, a tail of 10 000 commits); item 7's `recovery --storage
+  lsm` needs the loaded/rebuilt pair above. The crash loop's `check_representations` waits for
+  coverage; item 8 should assert `derived_loaded` after every recovery that found persisted
+  entries and the criterion 5 reasons. `EngineConfig::load_representations` is the switch.
+
 ## Review log
 
 | Item | Source | Finding (file:line) | Resolution |
@@ -1697,6 +1825,9 @@ unless the spec fixed it.
 | 5a | agent code review | L2 (low) `persist_root()` built inside the commit section for every attached representation even when the decision is Raise/Keep (`lib.rs` ~2355) | Fixed in `7c9d8b6`: decide first (`SyncWriter::persists`), root only for `Write`; a keep allocates two fewer (`capture_bound.rs`, must-fail checked with the 5a order) |
 | 5a | agent code review | L4 (low) a `RepPersist`/manifest mismatch in `derived_entry` makes every later checkpoint fail with `CheckpointCorrupted`, the WAL grows unbounded (`lib.rs` ~2739–2750) | Fixed in `7c9d8b6`: `debug_assert!`; release installs kind 4 and clears `RepPersist` (the next attached capture writes; a `Write` now is impossible without the root at `C`, decided by agent judgment); negative unit tests for `derived_entry` and `check_derived_file` (stale same-kind file of a failed attempt, other kind, other length) and the fallback in both profiles (must-fail checked in release) |
 | 5a | agent code review | L6 (low) a database without LSM tables has no checkpoint task, so Kept entries hold the WAL until a manual checkpoint; not stated | Spec line added under "Retention bound" (docs commit "Phase 14 item 5a reviewed"). Not changed, decided by agent judgment (delegated 2026-11-02): such a database never had automatic checkpoints and its full-state tables hold the WAL too, so a task spawned for representations alone would not bound it |
+| 5a | agent code review (carried into item 6) | M1 (medium) `set_last_mutation` runs after `EngineInner::from_parts` while `start_storage` may already run, so a capture could read `last_mut = 0` and raise a stale file once loaded writers attach with `replay_from = R` (`recovery.rs` ~388–405) | Verified: latent, not reachable (whenever replay applied anything the re-persist puts every loaded entry at `visible_ts`, so a raise on `last_mut = 0` is correct; without replay every value is 0). Fixed in `70f9d39` anyway: the replayed map goes into `from_parts` and is set while the store is built, `start_storage` after it, before any `RepPersist` is set; `Store::set_last_mutation` is a `fetch_max`; tests `a_tail_mutation_is_written_in_both_rule_a_orders` and `last_mutation_after_recovery_without_a_tail` (must-fail checked) |
+| 5a | agent code review (carried into item 6) | L3 (low) no test of a mutation in the WAL tail, a reopen, and the next checkpoint writing (not raising), in both LSM rule-A orders | Fixed in `70f9d39`: `a_tail_mutation_is_written_in_both_rule_a_orders` (table held below the representations, and representations kept below the table; the re-persist writes, a commit to another table raises, one to the table writes; exit 4d), must-fail checked |
+| 3 | agent code review (carried into item 6) | L3 (low) missing tests: a mixed record (validated for one table, derived-only for another's representation), a `StopBefore` recovery with kind 5 entries, per-writer filtering with two components on one table at different points; the vacuous `derived_loaded.is_empty()` in `nexdb-log/tests/recovery_v2.rs` ~1324 | Fixed in `70f9d39`: the mixed record in the `nexdb-log` routing test and the engine matrix (index content), `stop_before_with_persisted_derived_entries`, `two_components_on_one_table_skip_what_their_files_hold` (filter observed through injected panics below and above each point; must-fail checked); the full-state test checks `components`, `min_replay_from` and `replayed` |
 
 ## Retro
 
