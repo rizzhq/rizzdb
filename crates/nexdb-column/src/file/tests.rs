@@ -58,11 +58,10 @@ fn write(
     h: &SegmentFileHeader,
     root: &DeltaRoot,
 ) -> (FileRef, SegmentWriteStats) {
-    let at = h.written_at;
-    write_segment_file(vfs, FileId(id), h, &|| root.merge_cursor(at)).unwrap()
+    write_segment_file(vfs, FileId(id), h, root).unwrap()
 }
 
-fn load(vfs: &SimVfs, r: &FileRef, expect: &SegmentFileHeader, t0: u64) -> Result<LoadedSegment> {
+fn load(vfs: &SimVfs, r: &FileRef, expect: &SegmentFileExpect, t0: u64) -> Result<LoadedSegment> {
     load_segment_file(vfs, &vfs.list().unwrap(), r, expect, Timestamp::new(t0))
 }
 
@@ -157,7 +156,7 @@ fn with_crc(mut body: Vec<u8>) -> Vec<u8> {
 
 fn block_bytes(b: &Block) -> Vec<u8> {
     let mut out = Vec::new();
-    encode_block(&mut out, b);
+    encode_block(&mut out, b).unwrap();
     out
 }
 
@@ -205,7 +204,7 @@ proptest! {
         let h = header(&TYPES, block as u32, at, 200);
         let vfs = SimVfs::new(0);
         let (r, stats) = write(&vfs, 9, &h, &root);
-        let loaded = load(&vfs, &r, &h, at + later).unwrap();
+        let loaded = load(&vfs, &r, &h.expect(), at + later).unwrap();
         let built = Segment::build(ts(at + later), &TYPES, block, expected.clone());
         prop_assert_eq!(rows_of(&loaded.segment), expected.clone());
         prop_assert_eq!(&loaded.segment, &built);
@@ -232,7 +231,7 @@ proptest! {
         let h = header(&TYPES, block as u32, 9, next);
         let vfs = SimVfs::new(0);
         let (r, _) = write(&vfs, 4, &h, &root_of(seg.clone()));
-        let loaded = load(&vfs, &r, &h, 9).unwrap();
+        let loaded = load(&vfs, &r, &h.expect(), 9).unwrap();
         prop_assert_eq!(&loaded.segment, &seg);
     }
 
@@ -253,14 +252,14 @@ proptest! {
         let name = file_name(r.id, FileKind::Segment);
         for cut in 0..good.len() {
             vfs.overwrite(&name, good[..cut].to_vec());
-            let why = reason(load(&vfs, &r, &h, 1).unwrap_err());
+            let why = reason(load(&vfs, &r, &h.expect(), 1).unwrap_err());
             prop_assert!(why.starts_with("S1: length"), "cut {}: {}", cut, why);
         }
         for bit in 0..good.len() * 8 {
             let mut bad = good.clone();
             bad[bit / 8] ^= 1 << (bit % 8);
             vfs.overwrite(&name, bad);
-            let why = reason(load(&vfs, &r, &h, 1).unwrap_err());
+            let why = reason(load(&vfs, &r, &h.expect(), 1).unwrap_err());
             let at = (bit / 8) as u64;
             let rule = if at < 16 {
                 "S2: "
@@ -299,7 +298,7 @@ fn empty_and_one_row_segments_round_trip() {
         let (r, stats) = write(&vfs, 20 + i as u64, &h, &root_of(seg.clone()));
         assert_eq!((stats.rows, stats.blocks), (n as u64, n as u64));
         assert_eq!(
-            load(&vfs, &r, &h, 5).unwrap().segment,
+            load(&vfs, &r, &h.expect(), 5).unwrap().segment,
             Segment::build(ts(5), &TYPES, 1024, rows_of(&seg))
         );
     }
@@ -322,7 +321,7 @@ fn one_pass_without_text_columns() {
     let vfs = SimVfs::new(0);
     let (r, stats) = write(&vfs, 2, &h, &root_of(seg.clone()));
     assert_eq!((stats.passes, stats.dict_values, stats.blocks), (1, 0, 2));
-    assert_eq!(load(&vfs, &r, &h, 4).unwrap().segment, seg);
+    assert_eq!(load(&vfs, &r, &h.expect(), 4).unwrap().segment, seg);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -360,7 +359,7 @@ fn base_segment() -> Segment {
 /// The crafting bench: the base file's parts and a fresh id per crafted file.
 struct Bench {
     vfs: SimVfs,
-    h: SegmentFileHeader,
+    h: SegmentFileExpect,
     meta: Meta,
     blocks: Vec<Vec<u8>>,
     decoded: Vec<Block>,
@@ -373,7 +372,7 @@ impl Bench {
         let seg = base_segment();
         let h = header(&BASE_TYPES, 4, 1, 100);
         let (r, _) = write(&vfs, 1, &h, &root_of(seg.clone()));
-        assert_eq!(load(&vfs, &r, &h, 1).unwrap().segment, seg);
+        assert_eq!(load(&vfs, &r, &h.expect(), 1).unwrap().segment, seg);
         let (meta, blocks) = parts(&vfs, &r);
         // The file's blocks are the in-memory blocks' encoding.
         let decoded = seg.blocks().to_vec();
@@ -382,7 +381,7 @@ impl Bench {
         }
         Self {
             vfs,
-            h,
+            h: h.expect(),
             meta,
             blocks,
             decoded,
@@ -603,6 +602,20 @@ fn s6_written_at_and_block_rows() {
         "S6: written_at 2 after replay_from 1",
     );
     assert_rule(&b.reject_meta(|m| m.block_rows = 0), "S6: block_rows 0");
+    // Another block size than the engine's (review of item 2, L1: one encoding per segment):
+    // in the file, and a valid file loaded by an engine configured otherwise.
+    assert_rule(
+        &b.reject_meta(|m| m.block_rows = 5),
+        "S6: block_rows 5, the engine's is 4",
+    );
+    b.h.block_rows = 8;
+    let meta = b.meta.clone();
+    let blocks = b.blocks.clone();
+    assert_rule(
+        &b.reject(meta, blocks, false, &[]),
+        "S6: block_rows 4, the engine's is 8",
+    );
+    b.h.block_rows = 4;
     // written_at < replay_from (a raised entry) loads.
     let mut meta = b.meta.clone();
     meta.written_at = 0;
@@ -621,10 +634,13 @@ fn s7_block_index() {
         &b.reject_meta(|m| m.blocks[2].rows = 0),
         "S7: block 2 of 0 rows",
     );
+    // Blocks of 4 rows in a file of block_rows 3 (the engine's, so S6 passes).
+    b.h.block_rows = 3;
     assert_rule(
         &b.reject_meta(|m| m.block_rows = 3),
         "S7: block 0 of 4 rows, block_rows 3",
     );
+    b.h.block_rows = 4;
     // A short block before the last.
     assert_rule(
         &b.reject_meta(|m| m.blocks[0].rows = 3),
@@ -744,6 +760,43 @@ fn s10_row_ids() {
         &b.reject(meta, blocks, true, &[]),
         "S10: block 2: row id of row 1 overflows",
     );
+    // A base that is not the block's first row id, the offsets compensating, so the row ids
+    // are those of the valid file (review of item 2, H1: `Segment::position` searches the
+    // bases; such a file loaded and `position(id 6)` was `None`). Block 1 holds 8, 10, 12, 14.
+    assert_rule(
+        &b.reject_block(1, |blk| {
+            blk.base = 6;
+            blk.rows = Packed::pack(&[2, 4, 6, 8]);
+        }),
+        "S10: block 1: base 6 is not the first row id (offset 2)",
+    );
+    // A later base below an earlier one (block 2 holds 16 and 18; block 1's base is 8): the
+    // bases would not be sorted for the binary search.
+    assert_rule(
+        &b.reject_block(2, |blk| {
+            blk.base = 0;
+            blk.rows = Packed::pack(&[16, 18]);
+        }),
+        "S10: block 2: base 0 is not the first row id (offset 16)",
+    );
+}
+
+/// `values` packed at `width` (at least the minimal one), as `Packed::pack` lays them out.
+fn packed_at(values: &[u64], width: u32) -> Packed {
+    let w = width as usize;
+    let mut words = vec![0u64; (values.len() * w).div_ceil(64)];
+    for (i, v) in values.iter().enumerate() {
+        let (at, off) = (i * w / 64, i * w % 64);
+        words[at] |= v << off;
+        if off + w > 64 {
+            words[at + 1] |= v >> (64 - off);
+        }
+    }
+    Packed {
+        width,
+        len: values.len(),
+        words,
+    }
 }
 
 /// One-column, one-block files built by hand: `column` is the column's validity and data.
@@ -761,7 +814,7 @@ fn one_column(bench: &mut Bench, t: DataType, dict: &[&str], rows: u32, column: 
         block_rows: 4,
         rows: u64::from(rows),
         schema_columns: 12,
-        columns: vec![(1, type_tag(t))],
+        columns: vec![(1, data_type_tag(t))],
         dicts: if t == DataType::Text {
             vec![dict.iter().map(|s| Ok(Arc::from(*s))).collect()]
         } else {
@@ -778,7 +831,7 @@ fn one_column(bench: &mut Bench, t: DataType, dict: &[&str], rows: u32, column: 
         }],
     };
     let h = bench.h.clone();
-    bench.h = header(&[t], 4, 1, 100);
+    bench.h = header(&[t], 4, 1, 100).expect();
     let why = bench.reject(meta, vec![with_crc(body)], true, &[]);
     bench.h = h;
     why
@@ -896,6 +949,207 @@ fn s11_slot_values() {
             blk.columns[1].data = BlockData::Text(Packed::pack(&[0, 1, n, 2]));
         }),
         "S11: block 0: column 1: Text code not below dict_len",
+    );
+}
+
+/// The canonical-encoding rules of S11 (review of item 2, L1): a file is accepted only if it
+/// is the writer's encoding of its segment.
+#[test]
+fn s11_canonical_encoding() {
+    let mut b = Bench::new();
+    // Block 0: row ids 0, 2, 4, 6 (width 3); Int64 -20, NULL, -10, -5 (base -20, offsets 0,
+    // 0, 10, 15, width 4); Text codes 1, 0, 2, 0 (width 2) into a, b, c, d.
+    assert_rule(
+        &b.reject_block(0, |blk| blk.rows = packed_at(&[0, 2, 4, 6], 4)),
+        "S11: block 0: row id width not minimal",
+    );
+    assert_rule(
+        &b.reject_block(0, |blk| {
+            blk.columns[0].data = BlockData::Int64(-20, packed_at(&[0, 0, 10, 15], 5));
+        }),
+        "S11: block 0: column 0: packed width not minimal",
+    );
+    // A base below the minimum, the offsets compensating (the values and zone map are the
+    // valid file's).
+    assert_rule(
+        &b.reject_block(0, |blk| {
+            blk.columns[0].data = BlockData::Int64(-21, Packed::pack(&[1, 0, 11, 16]));
+        }),
+        "S11: block 0: column 0: Int64 base not the block's minimum",
+    );
+    assert_rule(
+        &b.reject_block(0, |blk| {
+            blk.columns[1].data = BlockData::Text(packed_at(&[1, 0, 2, 0], 3))
+        }),
+        "S11: block 0: column 1: packed width not minimal",
+    );
+    // An all-NULL Int64 block with a nonzero base.
+    let int = [&[0x00][..], &5i64.to_le_bytes(), &[0]].concat();
+    assert_rule(
+        &one_column(&mut b, DataType::Int64, &[], 1, &int),
+        "S11: block 0: column 0: Int64 base not the block's minimum",
+    );
+    // A dictionary entry no row uses (appended, so the codes keep their values).
+    assert_rule(
+        &b.reject_meta(|m| m.dicts[0].push(Ok(Arc::from("e")))),
+        "S11: column 1: dictionary entry 4 unused",
+    );
+}
+
+/// The writer's `Text` and `Json` values streamed into the meta region equal the codec's
+/// encoding (`put_value_to` hard-codes their tags).
+#[test]
+fn streamed_values_equal_the_codec() {
+    for v in [
+        Value::Null,
+        Value::Bool(true),
+        Value::Int64(-3),
+        Value::Float64(nexdb_core::F64::new(1.5)),
+        Value::text(""),
+        Value::text("ab\u{e9}"),
+        Value::Json(nexdb_core::Json::parse("{\"a\":[1,2]}").unwrap()),
+    ] {
+        let mut w = Writer::new();
+        put_value(&mut w, &v);
+        let mut out = Vec::new();
+        put_value_to(&mut out, &v).unwrap();
+        assert_eq!(out, w.into_bytes(), "{v:?}");
+    }
+}
+
+/// A `SimVfs` that records the length of every append (the writer's buffer bound).
+struct Recording {
+    inner: SimVfs,
+    appends: Arc<std::sync::Mutex<Vec<usize>>>,
+}
+
+struct RecordingFile {
+    inner: Box<dyn VfsFile>,
+    appends: Arc<std::sync::Mutex<Vec<usize>>>,
+}
+
+impl VfsFile for RecordingFile {
+    fn len(&self) -> Result<u64> {
+        self.inner.len()
+    }
+    fn read_all(&self) -> Result<Vec<u8>> {
+        self.inner.read_all()
+    }
+    fn read_at(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
+        self.inner.read_at(offset, len)
+    }
+    fn append(&mut self, data: &[u8]) -> Result<()> {
+        self.appends.lock().unwrap().push(data.len());
+        self.inner.append(data)
+    }
+    fn sync(&mut self) -> Result<()> {
+        self.inner.sync()
+    }
+    fn sync_data(&mut self) -> Result<()> {
+        self.inner.sync_data()
+    }
+}
+
+impl Vfs for Recording {
+    fn create(&self, name: &str) -> Result<Box<dyn VfsFile>> {
+        Ok(Box::new(RecordingFile {
+            inner: self.inner.create(name)?,
+            appends: self.appends.clone(),
+        }))
+    }
+    fn open(&self, name: &str) -> Result<Box<dyn VfsFile>> {
+        self.inner.open(name)
+    }
+    fn open_read(&self, name: &str) -> Result<Box<dyn nexdb_log::vfs::VfsReadFile>> {
+        self.inner.open_read(name)
+    }
+    fn list(&self) -> Result<Vec<String>> {
+        self.inner.list()
+    }
+    fn rename(&self, from: &str, to: &str) -> Result<()> {
+        self.inner.rename(from, to)
+    }
+    fn remove(&self, name: &str) -> Result<()> {
+        self.inner.remove(name)
+    }
+    fn sync_dir(&self) -> Result<()> {
+        self.inner.sync_dir()
+    }
+    fn random_u64(&self) -> u64 {
+        self.inner.random_u64()
+    }
+}
+
+/// Review of item 2, M1: the meta region is streamed through the 1 MiB buffer, not encoded
+/// into a second copy and appended at once. A high-cardinality `Text` column (every value
+/// distinct, a meta region of several MiB) reaches the file in appends of at most 1 MiB; a
+/// `Json` value above 1 MiB (its block and its zone values) goes to the file in pieces of
+/// its own size, never through a copy of the meta region. Both round-trip.
+#[test]
+fn meta_region_streams_through_the_buffer() {
+    let n = 150_000u64;
+    let rows: Vec<(RowId, Vec<Value>)> = (0..n)
+        .map(|k| {
+            let name = format!("tag-{:016x}", k.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            (id(k), vec![Value::Int64(k as i64), Value::text(&name)])
+        })
+        .collect();
+    let types = [DataType::Int64, DataType::Text];
+    let seg = Segment::build(ts(3), &types, BLOCK_ROWS, rows);
+    let h = header(&types, BLOCK_ROWS as u32, 3, n);
+    let vfs = Recording {
+        inner: SimVfs::new(0),
+        appends: Arc::default(),
+    };
+    let (r, stats) = write_segment_file(&vfs, FileId(3), &h, &root_of(seg.clone())).unwrap();
+    assert_eq!(stats.dict_values, n);
+    let appends = std::mem::take(&mut *vfs.appends.lock().unwrap());
+    let bytes = vfs
+        .inner
+        .open(&file_name(r.id, FileKind::Segment))
+        .unwrap()
+        .read_all()
+        .unwrap();
+    let (footer, _) = Footer::decode(&bytes[bytes.len() - SEGMENT_FOOTER_LEN..]).unwrap();
+    assert!(
+        footer.meta_len > 3 * FLUSH_BYTES as u64,
+        "meta {}",
+        footer.meta_len
+    );
+    assert!(
+        appends.iter().all(|a| *a <= FLUSH_BYTES),
+        "an append above the buffer: {:?}",
+        appends.iter().max()
+    );
+    let names = vfs.list().unwrap();
+    let loaded = load_segment_file(&vfs, &names, &r, &h.expect(), ts(3)).unwrap();
+    assert_eq!(loaded.segment, seg);
+
+    // One row whose JSON value is 1.5 MiB: the block and both zone values are pieces of at
+    // least 1 MiB, appended directly; nothing else is.
+    let big = format!("\"{}\"", "x".repeat(3 << 19));
+    let types = [DataType::Json];
+    let rows = vec![(
+        id(0),
+        vec![Value::Json(nexdb_core::Json::parse(&big).unwrap())],
+    )];
+    let seg = Segment::build(ts(3), &types, BLOCK_ROWS, rows);
+    let h = header(&types, BLOCK_ROWS as u32, 3, 1);
+    let (r, _) = write_segment_file(&vfs, FileId(4), &h, &root_of(seg.clone())).unwrap();
+    let appends = std::mem::take(&mut *vfs.appends.lock().unwrap());
+    let large: Vec<usize> = appends
+        .iter()
+        .copied()
+        .filter(|a| *a > FLUSH_BYTES)
+        .collect();
+    assert_eq!(large.len(), 3, "{appends:?}");
+    assert!(large.iter().all(|a| *a < big.len() + 64), "{large:?}");
+    let names = vfs.list().unwrap();
+    assert_eq!(
+        load_segment_file(&vfs, &names, &r, &h.expect(), ts(3))
+            .unwrap()
+            .segment,
+        seg
     );
 }
 
@@ -1046,7 +1300,7 @@ fn fixture_derived_files_are_real_segments() {
         let model = model_at(&records, ts(written_at)).unwrap();
         let (def, _) = &model.projections[&p0];
         let t = &model.tables[&TableId::new(0)];
-        let expect = SegmentFileHeader::for_projection(def, &t.def);
+        let expect = SegmentFileExpect::for_projection(def, &t.def, BLOCK_ROWS);
         let loaded = load_segment_file(
             &vfs,
             &vfs.list().unwrap(),
@@ -1064,5 +1318,89 @@ fn fixture_derived_files_are_real_segments() {
         assert_eq!(loaded.header.written_at, ts(written_at));
         assert_eq!(loaded.header.next_sequence, t.next_sequence);
         assert_eq!(loaded.segment.t0(), entry.replay_from);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Measurement (Phase 14 item 2 table; ignored, run in release by hand)
+// ---------------------------------------------------------------------------------------------
+
+/// Write and load times of the item 2 measurement shapes (release, `SimVfs`, 1 024-row blocks):
+/// `cargo test -p nexdb-column --release --lib file::tests::measure_write_and_load -- --ignored
+/// --nocapture`. The 4× run's `(k, ver)` (1.2 M rows, row ids with gaps, `k` in sequence order,
+/// `ver` below 8) and the L1-like `(id, category /1 000 values/, value < 10^6)` (1 M dense rows).
+#[test]
+#[ignore = "measurement; run in release by hand"]
+#[allow(clippy::disallowed_methods)] // measurement code (wall-clock timing)
+fn measure_write_and_load() {
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let shapes: [(&str, Vec<DataType>, usize); 2] = [
+        (
+            "4x (k, ver)",
+            vec![DataType::Int64, DataType::Int64],
+            1_200_000,
+        ),
+        (
+            "L1 (id, category, value)",
+            vec![DataType::Int64, DataType::Text, DataType::Int64],
+            1_000_000,
+        ),
+    ];
+    let categories: Vec<Value> = (0..1_000)
+        .map(|c| Value::text(&format!("category-{c:04}")))
+        .collect();
+    for (name, types, n) in shapes {
+        let mut seq = 0u64;
+        let rows: Vec<(RowId, Vec<Value>)> = (0..n)
+            .map(|i| {
+                let values = if types.len() == 2 {
+                    seq += 1 + next() % 2;
+                    vec![Value::Int64(seq as i64), Value::Int64((next() % 8) as i64)]
+                } else {
+                    seq = i as u64;
+                    vec![
+                        Value::Int64(i as i64),
+                        categories[(next() % 1_000) as usize].clone(),
+                        Value::Int64((next() % 1_000_000) as i64),
+                    ]
+                };
+                (id(seq), values)
+            })
+            .collect();
+        let seg = Segment::build(ts(9), &types, BLOCK_ROWS, rows);
+        let root = root_of(seg.clone());
+        let h = header(&types, BLOCK_ROWS as u32, 9, seq + 1);
+        let vfs = SimVfs::new(0);
+        let (mut w, mut l) = (Vec::new(), Vec::new());
+        let mut r = None;
+        for k in 0..9u64 {
+            let t = std::time::Instant::now();
+            let (fr, _) = write(&vfs, 10 + k, &h, &root);
+            w.push(t.elapsed());
+            let t = std::time::Instant::now();
+            let loaded = load(&vfs, &fr, &h.expect(), 9).unwrap();
+            l.push(t.elapsed());
+            assert_eq!(loaded.segment, seg);
+            r = Some((fr, loaded.segment.heap_bytes()));
+        }
+        let (fr, heap) = r.unwrap();
+        w.sort();
+        l.sort();
+        println!(
+            "{name}: {n} rows, file {} B ({:.2} B/row), heap {:.1} MiB, write min {:?} median {:?}, load min {:?} median {:?} (9 runs)",
+            fr.len,
+            fr.len as f64 / n as f64,
+            heap as f64 / f64::from(1 << 20),
+            w[0],
+            w[4],
+            l[0],
+            l[4]
+        );
     }
 }

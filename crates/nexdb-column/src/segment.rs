@@ -32,7 +32,7 @@ impl Packed {
     /// Packs `values` at the smallest width that holds the largest one.
     pub(crate) fn pack(values: &[u64]) -> Self {
         let max = values.iter().copied().max().unwrap_or(0);
-        let width = 64 - max.leading_zeros();
+        let width = Self::width_of(max);
         let mut words = vec![0u64; (values.len() * width as usize).div_ceil(64)];
         if width > 0 {
             for (i, v) in values.iter().enumerate() {
@@ -66,6 +66,38 @@ impl Packed {
             v & ((1u64 << width) - 1)
         } else {
             v
+        }
+    }
+
+    /// The smallest width that holds `max` (the width [`Packed::pack`] chooses).
+    pub(crate) fn width_of(max: u64) -> u32 {
+        64 - max.leading_zeros()
+    }
+
+    /// Every value in order into `out` (cleared first): one sequential pass over the words
+    /// (the segment file loader's checks).
+    pub(crate) fn unpack_into(&self, out: &mut Vec<u64>) {
+        out.clear();
+        let width = self.width as usize;
+        if width == 0 {
+            out.resize(self.len, 0);
+            return;
+        }
+        let mask = if width == 64 {
+            u64::MAX
+        } else {
+            (1u64 << width) - 1
+        };
+        out.reserve(self.len);
+        let mut bit = 0usize;
+        for _ in 0..self.len {
+            let (w, off) = (bit / 64, bit % 64);
+            let mut v = self.words[w] >> off;
+            if off + width > 64 {
+                v |= self.words[w + 1] << (64 - off);
+            }
+            out.push(v & mask);
+            bit += width;
         }
     }
 
@@ -1411,12 +1443,16 @@ pub(crate) mod tests {
             vec![0],
             vec![u64::MAX, 0, 1],
             (0..200).collect::<Vec<u64>>(),
+            (0..200).map(|i| i * 0x0123_4567_89AB).collect::<Vec<u64>>(),
         ] {
             let p = Packed::pack(&values);
             assert_eq!(
                 (0..values.len()).map(|i| p.get(i)).collect::<Vec<_>>(),
                 values
             );
+            let mut out = vec![7];
+            p.unpack_into(&mut out);
+            assert_eq!(out, values);
         }
         let extremes = vec![
             (
