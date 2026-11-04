@@ -1427,6 +1427,10 @@ impl SyncWriter for IndexWriter {
         self
     }
 
+    fn persists(&self) -> bool {
+        true
+    }
+
     /// The root as `publish` last published it (persistent maps: an O(1) clone).
     fn persist_root(&self) -> Option<crate::persist::RepRoot> {
         Some(crate::persist::RepRoot::Index(std::sync::Arc::new(

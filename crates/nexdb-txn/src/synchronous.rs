@@ -58,6 +58,12 @@ pub(crate) trait SyncWriter: Send {
     fn persist_root(&self) -> Option<crate::persist::RepRoot> {
         None
     }
+    /// Whether [`Self::persist_root`] returns a root (the checkpoint capture decides with this
+    /// and takes the root only for a `Write`; code review of item 5a, L2). `false` for test
+    /// writers, which the capture treats as not attached.
+    fn persists(&self) -> bool {
+        false
+    }
 }
 
 /// Old roots and writers, dropped after the commit mutex is released (`CommitGuard::drop`),

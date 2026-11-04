@@ -617,6 +617,9 @@ pub struct EngineInner {
     pub(crate) checkpoint_wal_mark: std::sync::atomic::AtomicU64,
     /// Steps of the last checkpoint capture (tables + representations; work-bound test).
     capture_steps: std::sync::atomic::AtomicU64,
+    /// **Test only:** called with `true` right after a checkpoint capture entered the commit
+    /// section and with `false` right before it leaves it ([`EngineInner::set_capture_probe`]).
+    capture_probe: CaptureProbeCell,
     /// Registered with the clock (`Clock::on_advance`): a `SimClock` move wakes stalled
     /// committers so they re-read the clock.
     _clock_wake: std::sync::Arc<dyn Fn() + Send + Sync>,
@@ -798,6 +801,7 @@ impl EngineInner {
             wal_appended,
             checkpoint_wal_mark: std::sync::atomic::AtomicU64::new(0),
             capture_steps: std::sync::atomic::AtomicU64::new(0),
+            capture_probe: CaptureProbeCell::default(),
             _clock_wake: clock_wake,
         }
     }
@@ -2309,6 +2313,10 @@ impl EngineInner {
         if self.poisoned.load(Ordering::Acquire) || section.durable.poisoned() {
             return Err(Error::Poisoned);
         }
+        let probe = self.capture_probe.get();
+        if let Some(probe) = &probe {
+            probe(true);
+        }
         let header = section.durable.meta().clone();
         let wal_now = self.wal_appended.load(std::sync::atomic::Ordering::Relaxed);
         self.checkpoint_wal_mark
@@ -2352,12 +2360,12 @@ impl EngineInner {
             )
             .map(|(rep, table)| {
                 let key = persist::rep_key(rep);
-                let attached = section.sync.get(rep).and_then(|w| {
-                    let root = w.persist_root()?;
+                // Decide first; only a `Write` takes the root (code review of item 5a, L2).
+                let attached = section.sync.get(rep).filter(|w| w.persists()).map(|w| {
                     let control = w.control();
-                    Some((root, control.epoch(), control.persist.clone()))
+                    (w, control.epoch(), control.persist.clone())
                 });
-                let Some((root, epoch, handle)) = attached else {
+                let Some((writer, epoch, handle)) = attached else {
                     // Not attached (also a representation without state yet): its handle is
                     // looked up after the section.
                     return CapturedRep {
@@ -2378,7 +2386,11 @@ impl EngineInner {
                     checkpoint_wal_bytes: self.config.lsm.checkpoint_wal_bytes,
                 };
                 let decision = match persist::decide(&inputs) {
-                    persist::Decided::Write => RepCapture::Write(root),
+                    persist::Decided::Write => RepCapture::Write(
+                        writer
+                            .persist_root()
+                            .expect("a writer that persists has a root"),
+                    ),
                     persist::Decided::Raise => RepCapture::Raise,
                     persist::Decided::Keep => RepCapture::Keep,
                 };
@@ -2396,6 +2408,9 @@ impl EngineInner {
             std::sync::atomic::Ordering::Relaxed,
         );
         drop(store);
+        if let Some(probe) = &probe {
+            probe(false);
+        }
         drop(section);
         let mut reps = reps;
         for r in reps.iter_mut().filter(|r| r.persist.is_none()) {
@@ -2456,6 +2471,15 @@ impl EngineInner {
             }
         }
         out
+    }
+
+    /// **Test only:** sets a probe that the checkpoint capture calls with `true` right after
+    /// it entered the commit section and with `false` right before it leaves it (Phase 14
+    /// exit criterion 8: `tests/capture_bound.rs` counts the capture's allocations with it).
+    /// The probe runs under the commit section: it must not take engine locks.
+    #[doc(hidden)]
+    pub fn set_capture_probe(&self, probe: Option<CaptureProbe>) {
+        self.capture_probe.set(probe);
     }
 
     /// What the checkpointer wrote and deleted since open (bytes per file kind, installs,
@@ -2633,6 +2657,29 @@ impl RepresentationBytes {
     }
 }
 
+/// A test probe of the checkpoint capture ([`EngineInner::set_capture_probe`]).
+pub type CaptureProbe = std::sync::Arc<dyn Fn(bool) + Send + Sync>;
+
+/// The capture probe's cell: a leaf mutex read once per capture (before the probe runs).
+#[derive(Default)]
+struct CaptureProbeCell(std::sync::Mutex<Option<CaptureProbe>>);
+
+impl CaptureProbeCell {
+    fn get(&self) -> Option<CaptureProbe> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    fn set(&self, probe: Option<CaptureProbe>) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = probe;
+    }
+}
+
 /// A test hook run before every checkpoint chunk read ([`EngineInner::set_checkpoint_hook`]).
 pub type CheckpointHook = std::sync::Arc<dyn Fn(&EngineInner) + Send + Sync>;
 
@@ -2728,8 +2775,18 @@ fn install_capture(
     // The derived map from the decisions, applied to the entries current at install time
     // (only checkpoints write derived entries, and they are serialized).
     for r in &capture.reps {
-        let state = derived_entry(r, c, &previous, &written)
-            .map_err(|reason| corrupted(&name, format!("{:?}: {reason}", r.key)))?;
+        let state = match derived_entry(r, c, &previous, &written) {
+            Ok(state) => state,
+            Err(reason) => {
+                // An engine bug (only serialized checkpoints write derived entries and
+                // `RepPersist`). Failing the checkpoint would make every later one fail the
+                // same way and the WAL grow without bound (code review of item 5a, L4), so
+                // release builds install kind 4 instead: it names no file and holds no WAL,
+                // and `RepPersist` is cleared below, so the next attached capture writes.
+                debug_assert!(false, "{:?}: {reason}", r.key);
+                DerivedState::RebuildRequired
+            }
+        };
         check_derived_file(&name, r.key, state, &previous, &created)?;
         next.derived.insert(r.key, state);
     }
@@ -2769,20 +2826,26 @@ fn install_capture(
         let Some(handle) = &r.persist else {
             continue; // recovery's re-persist: the engine start initializes it
         };
-        match (&r.decision, written.get(&r.key)) {
-            (RepCapture::Write(_), Some(file)) => handle.set(persist::PersistState {
-                replay_from: c,
-                file_bytes: file.len,
-                replay_wal: wal_now,
-                epoch: r.epoch,
-            }),
-            (RepCapture::Raise, _) => handle.set(persist::PersistState {
-                replay_from: c,
-                replay_wal: wal_now,
-                epoch: r.epoch,
-                ..r.persisted
-            }),
-            (RepCapture::Keep, _) => {}
+        let installed = manifest.current().derived.get(&r.key).copied();
+        match (&r.decision, installed) {
+            (RepCapture::Write(_), Some(DerivedState::Persisted(e))) => {
+                handle.set(persist::PersistState {
+                    replay_from: c,
+                    file_bytes: e.file.len,
+                    replay_wal: wal_now,
+                    epoch: r.epoch,
+                });
+            }
+            (RepCapture::Raise, Some(DerivedState::Persisted(_))) => {
+                handle.set(persist::PersistState {
+                    replay_from: c,
+                    replay_wal: wal_now,
+                    epoch: r.epoch,
+                    ..r.persisted
+                });
+            }
+            (RepCapture::Keep, Some(DerivedState::Persisted(_))) => {}
+            // `RebuildRequired`, or the fallback above.
             _ => handle.clear(),
         }
     }
@@ -2794,8 +2857,9 @@ fn install_capture(
 /// The derived entry a decision installs (Phase 14 decision table), relative to the current
 /// manifest's entry: `Write` at `c` with the file this checkpoint wrote; `Raise` to `c` with the
 /// current entry's file; `Keep` the current entry; `RebuildRequired` kind 4. `Raise` and
-/// `Keep` need the current entry to be the persisted one the capture read (an engine bug
-/// otherwise).
+/// `Keep` need the current entry to be the persisted one the capture read; an `Err` (that
+/// mismatch, or a `Write` without its file) is an engine bug, which the install turns into
+/// kind 4 (code review of item 5a, L4).
 fn derived_entry(
     r: &CapturedRep,
     c: Timestamp,
@@ -3450,5 +3514,214 @@ mod tests {
             held.wait();
             assert!(e.wait_for_coverage(p, e.visible_ts(), std::time::Duration::from_secs(1)));
         });
+    }
+}
+
+/// The install's derived-entry rules on their own (code review of item 5a, L4): mismatches
+/// between the capture and the current manifest, and files this attempt did not create.
+#[cfg(all(test, not(loom)))]
+mod derived_tests {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use nexdb_core::{IndexId, ProjectionId, Timestamp};
+    use nexdb_log::files::{FileId, FileRef};
+    use nexdb_log::manifest::{DerivedEntry, DerivedState, ManifestV2, RepKey, SystemEntry};
+
+    use super::{check_derived_file, derived_entry};
+    use crate::persist::{CapturedRep, PersistState, RepCapture};
+
+    const KP: RepKey = RepKey::Projection(ProjectionId::ZERO);
+    const KI: RepKey = RepKey::Index(IndexId::ZERO);
+
+    fn file(id: u32) -> FileRef {
+        FileRef {
+            id: FileId(u64::from(id)),
+            len: 100 + u64::from(id),
+            footer_crc: id,
+        }
+    }
+
+    fn entry(replay_from: u64, id: u32) -> DerivedState {
+        DerivedState::Persisted(DerivedEntry {
+            replay_from: Timestamp::new(replay_from),
+            file: file(id),
+        })
+    }
+
+    /// A manifest at 10 whose derived entries are `derived`.
+    fn manifest(derived: &[(RepKey, DerivedState)]) -> ManifestV2 {
+        ManifestV2 {
+            n: 3,
+            checkpoint_ts: Timestamp::new(10),
+            next_file_id: FileId(100),
+            system: SystemEntry {
+                replay_from: Timestamp::new(10),
+                file: Some(file(1)),
+            },
+            tables: BTreeMap::new(),
+            derived: derived.iter().copied().collect(),
+        }
+    }
+
+    /// What a capture decided for `key`, having read an entry at `read` (0: none).
+    fn captured(key: RepKey, decision: RepCapture, read: u64) -> CapturedRep {
+        CapturedRep {
+            key,
+            decision,
+            epoch: 1,
+            persisted: PersistState {
+                replay_from: Timestamp::new(read),
+                file_bytes: 0,
+                replay_wal: 0,
+                epoch: 1,
+            },
+            persist: None,
+        }
+    }
+
+    #[test]
+    fn raise_and_keep_need_the_entry_the_capture_read() {
+        let c = Timestamp::new(20);
+        let none = BTreeMap::new();
+        let current = manifest(&[(KP, entry(10, 7)), (KI, DerivedState::RebuildRequired)]);
+        // The entries the capture read: kept as is, raised with the file kept.
+        assert_eq!(
+            derived_entry(&captured(KP, RepCapture::Keep, 10), c, &current, &none),
+            Ok(entry(10, 7))
+        );
+        assert_eq!(
+            derived_entry(&captured(KP, RepCapture::Raise, 10), c, &current, &none),
+            Ok(entry(20, 7))
+        );
+        // Mismatches: another `replay_from`, a kind 4 entry, no entry at all.
+        for (key, read) in [(KP, 9), (KP, 11), (KI, 10)] {
+            for decision in [RepCapture::Keep, RepCapture::Raise] {
+                let what = format!("{key:?} {decision:?} read at {read}");
+                let r = captured(key, decision, read);
+                assert!(derived_entry(&r, c, &current, &none).is_err(), "{what}");
+            }
+        }
+        let empty = manifest(&[]);
+        assert!(derived_entry(&captured(KP, RepCapture::Keep, 10), c, &empty, &none).is_err());
+        // A write without its file is the same kind of bug; with it, kind 5 at `c`.
+        let w = || captured(KI, RepCapture::Write(dummy_root()), 0);
+        assert!(derived_entry(&w(), c, &current, &none).is_err());
+        let written = BTreeMap::from([(KI, file(9))]);
+        assert_eq!(derived_entry(&w(), c, &current, &written), Ok(entry(20, 9)));
+        assert_eq!(
+            derived_entry(
+                &captured(KP, RepCapture::RebuildRequired, 10),
+                c,
+                &current,
+                &none
+            ),
+            Ok(DerivedState::RebuildRequired)
+        );
+    }
+
+    /// An index root for `Write` captures (its content is not read here).
+    fn dummy_root() -> crate::persist::RepRoot {
+        crate::persist::RepRoot::Index(std::sync::Arc::new(crate::index::IndexRoot {
+            bitmaps: crate::pmap::PMap::default(),
+            dirty: crate::pbitmap::PBitmap::new(),
+            dirty_by_ts: crate::pmap::PMap::default(),
+            lower: Timestamp::ZERO,
+            rows: 0,
+        }))
+    }
+
+    #[test]
+    fn a_kind_5_entry_names_a_file_of_its_kind_from_the_manifest_or_this_attempt() {
+        let current = manifest(&[(KP, entry(10, 7)), (KI, entry(10, 8))]);
+        let created = BTreeSet::from([FileId(12)]);
+        let check = |key, state| check_derived_file("MANIFEST-4", key, state, &current, &created);
+        // Carried from the current manifest with its kind, or created by this attempt.
+        assert!(check(KP, entry(20, 7)).is_ok());
+        assert!(check(KI, entry(10, 8)).is_ok());
+        assert!(check(KI, entry(20, 12)).is_ok());
+        assert!(check(KP, DerivedState::RebuildRequired).is_ok());
+        // A stale file of the same kind, e.g. written by a previous attempt that failed (its id
+        // was allocated, its file retired, but never installed): neither referenced nor
+        // created by this attempt.
+        let e = check(KP, entry(20, 11)).unwrap_err().to_string();
+        assert!(e.contains("file 11 neither in the current manifest"), "{e}");
+        // The current manifest's file of the other kind (the index's file under the
+        // projection), and a referenced file with another length or CRC.
+        assert!(check(KP, entry(20, 8)).is_err());
+        let mut other = file(7);
+        other.len += 1;
+        let state = DerivedState::Persisted(DerivedEntry {
+            replay_from: Timestamp::new(20),
+            file: other,
+        });
+        assert!(check(KP, state).is_err());
+    }
+
+    /// A `RepPersist` that disagrees with the manifest (an engine bug) fails debug builds at
+    /// the install; release builds install kind 4 instead of failing every later checkpoint,
+    /// and the next checkpoint writes the representation again (code review of item 5a, L4).
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "the capture read an entry at 1")
+    )]
+    fn a_persist_mismatch_falls_back_to_rebuild_required_then_writes() {
+        use nexdb_core::{ColumnDef, ColumnId, DataType, Row, TableDefInput, Value};
+        let e = crate::Engine::create(
+            std::sync::Arc::new(nexdb_log::SimVfs::new(1)),
+            crate::EngineConfig {
+                row_storage: crate::RowStorage::Reference,
+                ..crate::EngineConfig::default()
+            },
+        )
+        .unwrap();
+        let col = |name: &str| ColumnDef {
+            name: name.to_owned(),
+            data_type: DataType::Int64,
+            nullable: false,
+        };
+        let (t, _) = e
+            .create_table(TableDefInput {
+                name: "t".to_owned(),
+                columns: vec![col("k"), col("v")],
+                primary_key: ColumnId::ZERO,
+            })
+            .unwrap();
+        let put = |k: i64| {
+            let mut tx = e.begin();
+            tx.insert(t, Row::new(vec![Value::Int64(k), Value::Int64(k)]))
+                .unwrap();
+            tx.commit().unwrap();
+        };
+        put(0);
+        e.create_projection("p", t, vec![ColumnId::ZERO, ColumnId::new(1)])
+            .unwrap();
+        let wait = std::time::Duration::from_secs(10);
+        assert!(e.wait_for_coverage(ProjectionId::ZERO, e.visible_ts(), wait));
+        e.checkpoint().unwrap();
+        let written = e.current_manifest().derived[&KP];
+        assert!(written.persisted().is_some());
+        // The bug: `RepPersist` names another entry than the manifest's.
+        let persist = e
+            .projection_state(ProjectionId::ZERO)
+            .unwrap()
+            .rep
+            .control()
+            .persist
+            .clone();
+        persist.set(PersistState {
+            replay_from: Timestamp::new(1),
+            ..persist.load()
+        });
+        put(1); // changed, far below the threshold: `Keep` of the entry at 1
+        e.checkpoint().unwrap(); // debug builds panic here
+        assert_eq!(
+            e.current_manifest().derived[&KP],
+            DerivedState::RebuildRequired
+        );
+        assert_eq!(persist.load(), PersistState::default());
+        e.checkpoint().unwrap();
+        let entry = *e.current_manifest().derived[&KP].persisted().unwrap();
+        assert_eq!(entry.replay_from, e.visible_ts(), "written again");
     }
 }

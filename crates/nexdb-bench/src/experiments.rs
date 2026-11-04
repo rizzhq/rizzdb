@@ -871,6 +871,10 @@ fn file_kind(name: &str) -> &'static str {
         "tbl"
     } else if name.ends_with(".sys") {
         "sys"
+    } else if name.ends_with(".seg") {
+        "seg" // a persisted projection (Phase 14)
+    } else if name.ends_with(".idx") {
+        "idx" // a persisted index (Phase 14)
     } else if name.is_empty() {
         "dir"
     } else {
@@ -1182,6 +1186,11 @@ pub struct Latencies {
     /// trees and the storage settling until nothing is due (an upper bound: the window started
     /// with level 0 settled, not drained). `None` for the reference authority.
     pub write_amplification_with_debt: Option<f64>,
+    /// Bytes of persisted representation files (Phase 14: segment `.seg`, index `.idx`) that
+    /// installs first referenced in the window, part of `write_amplification[1]`'s checkpoint
+    /// bytes (`CheckpointStats::{segment_bytes, index_bytes}`), and the same including the
+    /// debt step (LSM tables only; equal to the window's otherwise).
+    pub representation_file_bytes: [[u64; 2]; 2],
     /// Segment rows built per second during the run.
     pub compaction_rows_per_s: f64,
     /// Mean duration of a segment build (compaction) during the run.
@@ -1569,6 +1578,13 @@ pub fn latency_with(
     let zipf = Zipf::default();
     let wal0 = vfs.appended_bytes("wal-");
     let ckpt0 = vfs.appended_bytes("0"); // id-named component files (Phase 13a)
+    let reps0 = engine.checkpoint_stats();
+    let rep_bytes = |s: &nexdb_log::checkpoint::CheckpointStats| {
+        [
+            s.segment_bytes - reps0.segment_bytes,
+            s.index_bytes - reps0.index_bytes,
+        ]
+    };
     let manifest0 = vfs.appended_bytes("MANIFEST-");
     let built0 = (
         engine.projection_stats().builds.load(Ordering::Relaxed),
@@ -1881,6 +1897,8 @@ pub fn latency_with(
         let ckpt = (vfs.appended_bytes("0") - ckpt0) as f64;
         let manifest = (vfs.appended_bytes("MANIFEST-") - manifest0) as f64;
         out.write_amplification = [wal / logical, (wal + ckpt + manifest) / logical];
+        let window = rep_bytes(&engine.checkpoint_stats());
+        out.representation_file_bytes = [window, window];
         let stats = engine.projection_stats();
         let builds = stats.builds.load(Ordering::Relaxed) - built0.0;
         let rows_built = stats.rows_built.load(Ordering::Relaxed) - built0.1;
@@ -1917,6 +1935,7 @@ pub fn latency_with(
         settle_storage(&engine);
         engine.checkpoint().expect("checkpoint");
         let debt = vfs.appended_bytes("0") + vfs.appended_bytes("MANIFEST-") - files0;
+        out.representation_file_bytes[1] = rep_bytes(&engine.checkpoint_stats());
         #[allow(clippy::cast_precision_loss)]
         {
             let logical = logical.load(Ordering::Relaxed).max(1) as f64;
