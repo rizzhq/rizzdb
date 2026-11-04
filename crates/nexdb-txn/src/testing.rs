@@ -553,3 +553,49 @@ fn lsm_rows(vfs: &dyn Vfs, entry: &LsmEntry, def: &nexdb_core::TableDef) -> Resu
     }
     Ok(rows)
 }
+
+/// The derived file writer of `nexdb_log::testing::FixtureBuilder` with the real index encoder
+/// (Phase 14 item 4; pass it as `FixtureBuilder::derived_files(Arc::new(write_derived_file))`):
+/// an index entry gets an index file of the exact index at the entry's `written_at` (`state`,
+/// the model there: bits of every live row, D empty, `lower = written_at`), written as a
+/// checkpoint writes it. A projection entry gets the `nexdb-log` placeholder until the segment
+/// file encoder exists (Phase 14 item 2).
+///
+/// # Errors
+///
+/// I/O errors.
+///
+/// # Panics
+///
+/// If `state` lacks the index or its table (the builder checks that the representation exists
+/// at `written_at`).
+pub fn write_derived_file(
+    vfs: &dyn Vfs,
+    id: nexdb_log::files::FileId,
+    key: nexdb_log::manifest::RepKey,
+    state: &nexdb_log::DurableState,
+) -> Result<nexdb_log::files::FileRef> {
+    let nexdb_log::manifest::RepKey::Index(index) = key else {
+        return nexdb_log::testing::write_placeholder_derived_file(vfs, id, key, state);
+    };
+    let (def, _) = &state.indexes[&index];
+    let table = &state.tables[&def.table];
+    let column = def.column.index();
+    let root = crate::index::exact_root(
+        state.visible_ts,
+        table
+            .rows
+            .iter()
+            .map(|(id, (_, row))| (id.sequence, &row.values()[column])),
+    );
+    let header = crate::index_file::IndexFileHeader {
+        written_at: state.visible_ts,
+        index,
+        table: def.table,
+        next_sequence: table.next_sequence,
+        column: def.column,
+        data_type: table.def.columns[column].data_type,
+        schema_columns: u32::try_from(table.def.columns.len()).expect("column slots fit in u32"),
+    };
+    crate::index_file::write_index_file(vfs, id, &header, &root)
+}

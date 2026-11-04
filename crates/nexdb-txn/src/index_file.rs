@@ -1,0 +1,463 @@
+//! Index files `<id>.idx` (Phase 14 spec, "Data formats", "Index file"; ADR 0022 amendment 2):
+//! the published [`IndexRoot`] of an attached index at a checkpoint timestamp — bitmaps in value
+//! order, D as row sequences, `lower` and `rows` — in the 13a small-file envelope (magic
+//! `NXIDX\0\0\x01`, footer `count` = number of values, `body_crc` over header and body). The
+//! writer's tables are not in the file: [`IndexWriter::from_file`] reconstructs them
+//! (inversion, `UNKNOWN` latest values for the rows of D).
+//!
+//! Body (little-endian, `nexdb_log::codec` primitives):
+//!
+//! ```text
+//! written_at u64 | index u32 | table u32 | next_sequence u64 | column u32 | type u8 | schema_columns u32
+//! lower u64 | rows u64
+//! value_count u32, then value_count × { value (codec tagged) | bitmap }   // strictly ascending
+//! dirty bitmap
+//! bitmap = chunk_count u32 | chunk_count × (key u64 | len u32 | portable Roaring bytes)
+//! ```
+//!
+//! Decode rules X1–X10 (each failure is `CheckpointCorrupted { file, reason }`, the reason
+//! starting with the rule's name). Phase 14 invariant P1: a file that passes them is a valid
+//! index state at its entry's `replay_from`.
+
+// The checkpoint write (Phase 14 item 5b) and recovery (item 6) are the production callers.
+#![cfg_attr(not(test), allow(dead_code))]
+
+use nexdb_core::{ColumnId, DataType, Error, IndexDef, IndexId, Result, TableId, Timestamp, Value};
+use nexdb_log::Vfs;
+use nexdb_log::codec::{Reader, Writer, data_type_from_tag, data_type_tag, get_value, put_value};
+use nexdb_log::files::{
+    FileId, FileKind, FileRef, SmallFileWriter, VerifiedSmallFile, corrupted, open_small_file,
+};
+use roaring::RoaringBitmap;
+
+use crate::index::{IndexRoot, IndexShared, IndexStats, IndexWriter};
+use crate::pbitmap::PBitmap;
+use crate::sync::Arc;
+
+/// Body bytes read per slice (as 13a's table reader).
+const READ_SLICE: usize = 1 << 20;
+/// Bytes the writer buffers before an append.
+const WRITE_BUFFER: usize = 1 << 20;
+/// Length of the fixed fields before the first value.
+const FIXED_LEN: usize = 8 + 4 + 4 + 8 + 4 + 1 + 4 + 8 + 8 + 4;
+
+/// The fixed fields of an index file that describe what it is (the capture's header).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct IndexFileHeader {
+    /// The checkpoint timestamp the root was taken at.
+    pub written_at: Timestamp,
+    /// The index.
+    pub index: IndexId,
+    /// Its table.
+    pub table: TableId,
+    /// The table's `next_sequence` at `written_at` (rule X8; after replay it must be at most
+    /// the recovered table's, which the recovery checks).
+    pub next_sequence: u64,
+    /// The indexed column.
+    pub column: ColumnId,
+    /// Its type.
+    pub data_type: DataType,
+    /// The table's column slots at `written_at` (ADR 0020).
+    pub schema_columns: u32,
+}
+
+/// What the manifest entry and the catalog say the file must be (rules X3, X4, X6).
+#[derive(Clone, Debug)]
+pub(crate) struct IndexFileExpect {
+    /// The entry's index definition (catalog at the manifest's `checkpoint_ts`).
+    pub def: IndexDef,
+    /// The indexed column's type.
+    pub data_type: DataType,
+    /// The table's column slots.
+    pub column_slots: u32,
+    /// The entry's `replay_from`.
+    pub replay_from: Timestamp,
+    /// The index's code limit (`EngineConfig::max_index_codes`).
+    pub max_codes: u32,
+}
+
+/// A decoded index file that passed X1–X8 (X9 and X10 are checked by the inversion).
+pub(crate) struct LoadedIndex {
+    /// The fixed fields.
+    pub header: IndexFileHeader,
+    /// The root's coverage lower bound.
+    pub lower: Timestamp,
+    /// The root's row count.
+    pub rows: u64,
+    /// Values in ascending order with their bitmaps (each non-empty).
+    pub values: Vec<(Value, PBitmap)>,
+    /// D.
+    pub dirty: PBitmap,
+}
+
+/// Appends `bitmap` in the file's layout.
+fn put_bitmap(out: &mut Vec<u8>, bitmap: &PBitmap) {
+    let count = u32::try_from(bitmap.chunk_count()).expect("chunk keys are below 2^48");
+    out.extend_from_slice(&count.to_le_bytes());
+    for (key, chunk) in bitmap.chunks() {
+        out.extend_from_slice(&key.to_le_bytes());
+        let len = u32::try_from(chunk.serialized_size()).expect("a chunk is at most 8 KiB");
+        out.extend_from_slice(&len.to_le_bytes());
+        chunk
+            .serialize_into(&mut *out)
+            .expect("writing to a Vec cannot fail");
+    }
+}
+
+/// Writes index file `id` from `root` (Phase 14, "Checkpoint decisions", write: values in
+/// `PMap` order, each bitmap's chunks serialized, D the same way; no authority read and no
+/// writer access) and syncs it; the caller syncs the directory before a manifest names it.
+/// Buffers at most about 1 MiB plus one bitmap.
+///
+/// # Errors
+///
+/// I/O errors (the caller retires the file).
+pub(crate) fn write_index_file(
+    vfs: &dyn Vfs,
+    id: FileId,
+    header: &IndexFileHeader,
+    root: &IndexRoot,
+) -> Result<FileRef> {
+    debug_assert!(root.lower <= header.written_at, "lower ≤ written_at");
+    let mut file = SmallFileWriter::create(vfs, FileKind::Index, id)?;
+    let mut w = Writer::new();
+    w.u64(header.written_at.get());
+    w.u32(header.index.get());
+    w.u32(header.table.get());
+    w.u64(header.next_sequence);
+    w.u32(u32::from(header.column.get()));
+    w.u8(data_type_tag(header.data_type));
+    w.u32(header.schema_columns);
+    w.u64(root.lower.get());
+    w.u64(root.rows);
+    w.len(root.bitmaps.len());
+    let mut buf = w.into_bytes();
+    for (value, bitmap) in root.bitmaps.iter() {
+        let mut w = Writer::new();
+        put_value(&mut w, value);
+        buf.extend_from_slice(&w.into_bytes());
+        put_bitmap(&mut buf, bitmap);
+        if buf.len() >= WRITE_BUFFER {
+            file.append(&buf)?;
+            buf.clear();
+        }
+    }
+    put_bitmap(&mut buf, &root.dirty);
+    file.append(&buf)?;
+    file.finish(root.bitmaps.len() as u64)
+}
+
+/// The body of a verified small file, read in slices of [`READ_SLICE`] with a running CRC.
+struct Body {
+    file: VerifiedSmallFile,
+    buf: Vec<u8>,
+    pos: usize,
+    /// Body bytes read from the file.
+    read: u64,
+    crc: u32,
+}
+
+impl Body {
+    fn fail(&self, reason: impl Into<String>) -> Error {
+        corrupted(&self.file.name, reason)
+    }
+
+    fn buffered(&self) -> usize {
+        self.buf.len() - self.pos
+    }
+
+    fn unread(&self) -> u64 {
+        self.file.footer.body_len - self.read
+    }
+
+    /// Ensures `n` bytes are buffered; reading never goes past the body (X2).
+    fn fill(&mut self, n: usize, what: &str) -> Result<()> {
+        if self.buffered() >= n {
+            return Ok(());
+        }
+        let need = (n - self.buffered()) as u64;
+        if need > self.unread() {
+            return Err(self.fail(format!("X2: body ends inside {what}")));
+        }
+        self.buf.drain(..self.pos);
+        self.pos = 0;
+        let len = usize::try_from(need.max(READ_SLICE as u64).min(self.unread()))
+            .expect("bounded by a slice or a fill request");
+        let slice = self.file.read_body_at(self.read, len)?;
+        self.crc = crc32c::crc32c_append(self.crc, &slice);
+        self.read += len as u64;
+        self.buf.extend_from_slice(&slice);
+        Ok(())
+    }
+
+    fn take(&mut self, n: usize, what: &str) -> Result<&[u8]> {
+        self.fill(n, what)?;
+        let out = &self.buf[self.pos..self.pos + n];
+        self.pos += n;
+        Ok(out)
+    }
+
+    fn u8(&mut self, what: &str) -> Result<u8> {
+        Ok(self.take(1, what)?[0])
+    }
+
+    fn u32(&mut self, what: &str) -> Result<u32> {
+        Ok(u32::from_le_bytes(
+            self.take(4, what)?.try_into().expect("4 bytes"),
+        ))
+    }
+
+    fn u64(&mut self, what: &str) -> Result<u64> {
+        Ok(u64::from_le_bytes(
+            self.take(8, what)?.try_into().expect("8 bytes"),
+        ))
+    }
+
+    /// A codec tagged value (its encoded length from the tag, then `get_value` on exactly it).
+    fn value(&mut self, i: u32) -> Result<Value> {
+        let what = format!("value {i}");
+        self.fill(1, &what)?;
+        let len = match self.buf[self.pos] {
+            0 => 1,
+            1 => 2,
+            2 | 3 => 9,
+            4 | 5 => {
+                self.fill(5, &what)?;
+                let n = u32::from_le_bytes(
+                    self.buf[self.pos + 1..self.pos + 5]
+                        .try_into()
+                        .expect("4 bytes"),
+                );
+                5 + usize::try_from(n).expect("u32 fits in usize")
+            }
+            tag => return Err(self.fail(format!("X5: value {i}: invalid value tag {tag}"))),
+        };
+        let bytes = self.take(len, &what)?;
+        let mut r = Reader::new(bytes);
+        let value = get_value(&mut r).and_then(|v| r.finish().map(|()| v));
+        value.map_err(|e| self.fail(format!("X5: value {i}: {e}")))
+    }
+
+    /// A bitmap (X7, X8): `nonempty` requires at least one chunk.
+    fn bitmap(&mut self, what: &str, nonempty: bool, next_sequence: u64) -> Result<PBitmap> {
+        let chunks = self.u32(what)?;
+        if nonempty && chunks == 0 {
+            return Err(self.fail(format!("X7: {what}: no chunk")));
+        }
+        let mut out = PBitmap::new();
+        let mut last: Option<u64> = None;
+        for _ in 0..chunks {
+            let key = self.u64(what)?;
+            if last.is_some_and(|l| key <= l) {
+                return Err(self.fail(format!("X7: {what}: chunk keys not strictly ascending")));
+            }
+            last = Some(key);
+            let len = usize::try_from(self.u32(what)?).expect("u32 fits in usize");
+            let bytes = self.take(len, what)?;
+            let mut slice = bytes;
+            let chunk = RoaringBitmap::deserialize_from(&mut slice);
+            let consumed = slice.is_empty();
+            let chunk = match chunk {
+                Ok(c) if consumed => c,
+                Ok(_) => {
+                    return Err(self.fail(format!(
+                        "X7: {what}: chunk {key}: Roaring bytes not consumed exactly"
+                    )));
+                }
+                Err(e) => {
+                    return Err(self.fail(format!("X7: {what}: chunk {key}: {e}")));
+                }
+            };
+            let Some(max) = chunk.max() else {
+                return Err(self.fail(format!("X7: {what}: chunk {key} empty")));
+            };
+            if max >= 1 << 16 {
+                return Err(self.fail(format!("X7: {what}: chunk {key} holds {max} ≥ 2^16")));
+            }
+            let top = key
+                .checked_mul(1 << 16)
+                .map(|base| base | u64::from(max))
+                .filter(|seq| *seq < next_sequence);
+            if top.is_none() {
+                return Err(self.fail(format!(
+                    "X8: {what}: chunk {key} holds a row at or above next_sequence {next_sequence}"
+                )));
+            }
+            out.push_chunk(key, chunk);
+        }
+        Ok(out)
+    }
+
+    /// After the last item: the body consumed exactly (X2), its CRC (X1).
+    fn finish(&mut self) -> Result<()> {
+        if self.buffered() != 0 || self.unread() != 0 {
+            let trailing = self.buffered() as u64 + self.unread();
+            return Err(self.fail(format!("X2: {trailing} trailing body bytes")));
+        }
+        if self.crc != self.file.footer.body_crc {
+            return Err(self.fail("X1: body CRC"));
+        }
+        Ok(())
+    }
+}
+
+/// Reads and checks index file `file` of the entry `expect` describes (rules X1–X8 in order,
+/// streaming 1 MiB slices; X9 and X10 are checked by [`IndexWriter::from_loaded`]).
+///
+/// # Errors
+///
+/// `CheckpointCorrupted` naming the file and the rule; I/O errors.
+pub(crate) fn read_index_file(
+    vfs: &dyn Vfs,
+    names: &[String],
+    file: &FileRef,
+    expect: &IndexFileExpect,
+) -> Result<LoadedIndex> {
+    // X1: the 13a FileRef and small-file checks.
+    let verified = open_small_file(vfs, names, FileKind::Index, file).map_err(|e| match e {
+        Error::CheckpointCorrupted { file, reason } => Error::CheckpointCorrupted {
+            file,
+            reason: format!("X1: {reason}"),
+        },
+        e => e,
+    })?;
+    let crc = verified.header_crc();
+    let mut body = Body {
+        file: verified,
+        buf: Vec::new(),
+        pos: 0,
+        read: 0,
+        crc,
+    };
+    if body.file.footer.body_len < FIXED_LEN as u64 {
+        return Err(body.fail("X2: body shorter than its fixed fields"));
+    }
+    let what = "the fixed fields";
+    let written_at = Timestamp::new(body.u64(what)?);
+    let index = IndexId::new(body.u32(what)?);
+    let table = TableId::new(body.u32(what)?);
+    let next_sequence = body.u64(what)?;
+    let column = body.u32(what)?;
+    let type_tag = body.u8(what)?;
+    let schema_columns = body.u32(what)?;
+    let lower = Timestamp::new(body.u64(what)?);
+    let rows = body.u64(what)?;
+    let value_count = body.u32(what)?;
+    // X2: the footer's count.
+    if u64::from(value_count) != body.file.footer.count {
+        return Err(body.fail(format!(
+            "X2: value_count {value_count}, footer count {}",
+            body.file.footer.count
+        )));
+    }
+    // X3: identity against the entry and the catalog.
+    let def = &expect.def;
+    let column = u16::try_from(column)
+        .ok()
+        .map(ColumnId::new)
+        .filter(|c| *c == def.column);
+    let data_type = data_type_from_tag(type_tag)
+        .ok()
+        .filter(|t| *t == expect.data_type);
+    let (Some(column), Some(data_type)) = (column, data_type) else {
+        return Err(body.fail(format!(
+            "X3: column or type does not match index {} (column {:?} of type {:?})",
+            def.id, def.column, expect.data_type
+        )));
+    };
+    if index != def.id || table != def.table {
+        return Err(body.fail(format!(
+            "X3: index {index} of table {table}, entry index {} of table {}",
+            def.id, def.table
+        )));
+    }
+    if schema_columns > expect.column_slots {
+        return Err(body.fail(format!(
+            "X3: schema_columns {schema_columns} above the table's {} column slots",
+            expect.column_slots
+        )));
+    }
+    // X4: the points.
+    if written_at > expect.replay_from {
+        return Err(body.fail(format!(
+            "X4: written_at {written_at} above replay_from {}",
+            expect.replay_from
+        )));
+    }
+    if lower > written_at {
+        return Err(body.fail(format!("X4: lower {lower} above written_at {written_at}")));
+    }
+    // X6: the code limit, before any value is decoded or interned.
+    if value_count > expect.max_codes.min(u32::MAX - 1) {
+        return Err(body.fail(format!(
+            "X6: {value_count} values above the code limit {}",
+            expect.max_codes
+        )));
+    }
+    let header = IndexFileHeader {
+        written_at,
+        index,
+        table,
+        next_sequence,
+        column,
+        data_type,
+        schema_columns,
+    };
+    let mut values: Vec<(Value, PBitmap)> = Vec::new();
+    for i in 0..value_count {
+        let value = body.value(i)?;
+        // X5: ascending, of the column's type or NULL.
+        if value.data_type().is_some_and(|t| t != data_type) {
+            return Err(body.fail(format!(
+                "X5: value {i} {value:?} is not of type {data_type:?}"
+            )));
+        }
+        if values.last().is_some_and(|(prev, _)| *prev >= value) {
+            return Err(body.fail(format!("X5: value {i} not strictly ascending")));
+        }
+        let bitmap = body.bitmap(&format!("bitmap of value {i}"), true, next_sequence)?;
+        values.push((value, bitmap));
+    }
+    let dirty = body.bitmap("D", false, next_sequence)?;
+    body.finish()?;
+    Ok(LoadedIndex {
+        header,
+        lower,
+        rows,
+        values,
+        dirty,
+    })
+}
+
+impl IndexWriter {
+    /// `IndexWriter::from_file` (Phase 14 item 4): reads index file `file` (rules X1–X8,
+    /// [`read_index_file`]) and reconstructs the writer from it (inversion, X9, X10;
+    /// [`IndexWriter::from_loaded`]). The writer is private (not attached, nothing published):
+    /// recovery replays into it ([`IndexWriter::apply_replay`]) and settles it
+    /// ([`IndexWriter::settle`]). Returns the file's fixed fields with it (the caller checks
+    /// `next_sequence` against the recovered table after replay, X8).
+    ///
+    /// # Errors
+    ///
+    /// `CheckpointCorrupted` naming the file and the rule; I/O errors. Both make the index
+    /// rebuild instead (Phase 14 invariant P3).
+    pub(crate) fn from_file(
+        shared: Arc<IndexShared>,
+        stats: std::sync::Arc<IndexStats>,
+        vfs: &dyn Vfs,
+        names: &[String],
+        file: &FileRef,
+        expect: &IndexFileExpect,
+    ) -> Result<(Self, IndexFileHeader)> {
+        let loaded = read_index_file(vfs, names, file, expect)?;
+        let header = loaded.header.clone();
+        let name = nexdb_log::files::file_name(file.id, FileKind::Index);
+        let writer = Self::from_loaded(shared, stats, expect.max_codes, loaded)
+            .map_err(|reason| corrupted(&name, reason))?;
+        Ok((writer, header))
+    }
+}
+
+#[cfg(all(test, not(loom)))]
+#[path = "index_file_tests.rs"]
+mod tests;

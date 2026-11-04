@@ -229,6 +229,17 @@ pub(crate) struct ValueCodes {
     len: u32,
     by_hash: BTreeMap<u64, Codes>,
     limit: u32,
+    /// Heap bytes of the interned values' strings (Text and Json).
+    string_bytes: usize,
+}
+
+/// Heap bytes of a value outside its slot (Text and Json strings).
+fn value_heap(v: &Value) -> usize {
+    match v {
+        Value::Text(s) => s.len(),
+        Value::Json(j) => j.as_str().len(),
+        _ => 0,
+    }
 }
 
 /// The codes of the values with one hash (more than one only on a collision).
@@ -246,14 +257,24 @@ fn value_hash(v: &Value) -> u64 {
 }
 
 impl ValueCodes {
-    /// No codes; at most `limit` (all below `u32::MAX`, the "none" code of [`LatestValues`]).
+    /// No codes; at most `limit`, capped at `u32::MAX − 1` so that no code is one of the
+    /// sentinels of [`LatestValues`] (`NONE = u32::MAX`, `UNKNOWN = u32::MAX − 1`).
     pub fn new(limit: u32) -> Self {
         Self {
             pages: Vec::new(),
             len: 0,
             by_hash: BTreeMap::new(),
-            limit,
+            limit: limit.min(UNKNOWN),
+            string_bytes: 0,
         }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))] // recovery and checkpoints (Phase 14 items 5b, 6)
+    /// Heap bytes (estimate): value pages, strings, and about 64 bytes per hash-map entry.
+    pub fn heap_bytes(&self) -> usize {
+        self.pages.len() * VALUE_PAGE * std::mem::size_of::<Value>()
+            + self.string_bytes
+            + self.by_hash.len() * 64
     }
 
     /// The code of `v`, if interned.
@@ -290,6 +311,7 @@ impl ValueCodes {
             .expect("a page with room")
             .push(v.clone());
         self.len += 1;
+        self.string_bytes += value_heap(v);
         match self.by_hash.entry(hash) {
             std::collections::btree_map::Entry::Vacant(e) => {
                 e.insert(Codes::One(code));
@@ -314,6 +336,10 @@ impl ValueCodes {
 
 /// The "no value" code (a deleted or never inserted row).
 const NONE: u32 = u32::MAX;
+/// The "not resolved yet" code (Phase 14, "Index file"): the latest value of a row of a loaded
+/// D before the end-of-replay settle. Only a writer loaded from a file holds it, and only until
+/// [`IndexWriter::settle`]; [`ValueCodes`] never hands it out.
+const UNKNOWN: u32 = u32::MAX - 1;
 /// Rows per page of [`LatestValues`].
 const PAGE: usize = 4_096;
 
@@ -322,6 +348,7 @@ const PAGE: usize = 4_096;
 #[derive(Default)]
 pub(crate) struct LatestValues {
     pages: Vec<Box<[u32]>>,
+    /// Rows with a known latest value (neither `NONE` nor `UNKNOWN`).
     rows: u64,
 }
 
@@ -331,38 +358,63 @@ impl LatestValues {
         (seq / PAGE, seq % PAGE)
     }
 
-    /// The code of `seq`'s latest value.
-    pub fn get(&self, seq: u64) -> Option<u32> {
+    fn raw(&self, seq: u64) -> u32 {
         let (page, i) = Self::slot(seq);
-        self.pages
-            .get(page)
-            .map(|p| p[i])
-            .filter(|code| *code != NONE)
+        self.pages.get(page).map_or(NONE, |p| p[i])
     }
 
-    /// Sets (`Some`) or clears (`None`) the code of `seq`'s latest value.
+    /// The code of `seq`'s latest value (`None` also while it is unresolved).
+    pub fn get(&self, seq: u64) -> Option<u32> {
+        Some(self.raw(seq)).filter(|code| *code != NONE && *code != UNKNOWN)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))] // recovery and checkpoints (Phase 14 items 5b, 6)
+    /// Whether `seq`'s latest value is unresolved (a loaded D row before the settle).
+    pub fn is_unknown(&self, seq: u64) -> bool {
+        self.raw(seq) == UNKNOWN
+    }
+
+    /// Sets (`Some`) or clears (`None`) the code of `seq`'s latest value; either resolves an
+    /// unresolved one.
     pub fn set(&mut self, seq: u64, code: Option<u32>) {
+        debug_assert!(code.is_none_or(|c| c < UNKNOWN), "a code, not a sentinel");
+        self.put(seq, code.unwrap_or(NONE));
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))] // recovery and checkpoints (Phase 14 items 5b, 6)
+    /// Marks `seq`'s latest value unresolved (the index file loader).
+    pub fn set_unknown(&mut self, seq: u64) {
+        self.put(seq, UNKNOWN);
+    }
+
+    fn put(&mut self, seq: u64, new: u32) {
         let (page, i) = Self::slot(seq);
         if page >= self.pages.len() {
-            if code.is_none() {
+            if new == NONE {
                 return;
             }
             self.pages
                 .resize_with(page + 1, || vec![NONE; PAGE].into_boxed_slice());
         }
         let slot = &mut self.pages[page][i];
-        let new = code.unwrap_or(NONE);
-        match (*slot == NONE, new == NONE) {
-            (true, false) => self.rows += 1,
-            (false, true) => self.rows -= 1,
+        let known = |c: u32| c != NONE && c != UNKNOWN;
+        match (known(*slot), known(new)) {
+            (false, true) => self.rows += 1,
+            (true, false) => self.rows -= 1,
             _ => {}
         }
         *slot = new;
     }
 
-    /// Rows with a latest value.
+    /// Rows with a known latest value.
     pub fn rows(&self) -> u64 {
         self.rows
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))] // recovery and checkpoints (Phase 14 items 5b, 6)
+    /// Heap bytes: the pages and the page table.
+    pub fn heap_bytes(&self) -> usize {
+        self.pages.len() * (PAGE * 4 + std::mem::size_of::<Box<[u32]>>())
     }
 }
 
@@ -547,6 +599,7 @@ impl IndexWriter {
             MutationOp::Delete => self.latest.set(seq, None),
         }
         self.root.rows = self.latest.rows();
+        self.debug_check_row(seq);
         containers
     }
 
@@ -666,6 +719,7 @@ impl IndexWriter {
                 stopped = true; // the D removal goes to the next install
             }
             if stopped {
+                self.debug_check_row(seq);
                 let in_row = InRow { key, since, last };
                 return (
                     PruneCursor {
@@ -687,6 +741,7 @@ impl IndexWriter {
                 done.changed = true;
                 done.pruned = true;
             }
+            self.debug_check_row(seq);
             after = Some(key);
         }
         (
@@ -711,6 +766,419 @@ impl IndexWriter {
     fn node_copies(&self) -> u64 {
         self.root.bitmaps.copies() + self.root.dirty.copies().nodes + self.root.dirty_by_ts.copies()
     }
+
+    /// The codes `seq` has a bit for (one pass over the bitmaps: tests and debug checks).
+    fn codes_with_bits(&self, seq: u64) -> BTreeSet<u32> {
+        self.root
+            .bitmaps
+            .iter()
+            .filter(|(_, bits)| bits.contains(seq))
+            .map(|(v, _)| self.codes.code_of(v).expect("a value with bits has a code"))
+            .collect()
+    }
+
+    /// The writer's row rules for `seq` (Phase 14 item 4; Phase 11 writer invariant): a row in
+    /// D has exactly the bits of its dirty codes, a row outside D exactly the bit of its latest
+    /// value (none if it has none). Debug builds check it for every row an apply, a replay
+    /// apply or a prune install touches, bounded per call: the codes' bits when the row has at
+    /// most [`ROW_CHECK_VALUES`] codes, and that no other bit is set when also the index holds
+    /// at most that many values (the check walks the value map). The test helper
+    /// [`IndexWriter::check_rules`] checks the full rules for every row.
+    fn debug_check_row(&self, seq: u64) {
+        if !cfg!(debug_assertions) {
+            return;
+        }
+        let latest: BTreeSet<u32>;
+        let expected = if self.root.dirty.contains(seq) {
+            self.dirty_values
+                .get(&seq)
+                .expect("a dirty row has a code set")
+        } else {
+            latest = self.latest.get(seq).into_iter().collect();
+            &latest
+        };
+        // Bounded per call: a hot row can hold tens of thousands of codes.
+        if expected.len() > ROW_CHECK_VALUES {
+            return;
+        }
+        for code in expected {
+            assert!(
+                self.root
+                    .bitmaps
+                    .get(self.codes.value(*code))
+                    .is_some_and(|b| b.contains(seq)),
+                "row {seq}: code {code} has no bit"
+            );
+        }
+        if self.root.bitmaps.len() <= ROW_CHECK_VALUES {
+            assert_eq!(&self.codes_with_bits(seq), expected, "row {seq}: bits");
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))] // recovery and checkpoints (Phase 14 items 5b, 6)
+    /// A writer reconstructed from a decoded index file (Phase 14, "Index file", load): codes
+    /// interned in value order, the bitmaps and D taken over, then the **inversion**: a row
+    /// outside D with a bit gets that code as its latest value (rule X9: at most one), a row
+    /// in D gets every code it has a bit for as its dirty codes and an unresolved (`UNKNOWN`)
+    /// latest value; `dirty_since` and `dirty_by_ts` stay empty (nothing reads them before the
+    /// settle). Rule X10 is checked against the file's `rows`, which the root keeps until the
+    /// settle. Phase 14 invariant P1: the result answers every snapshot at the entry's
+    /// `replay_from` as the original did.
+    ///
+    /// # Errors
+    ///
+    /// The violated rule (X6, X9, X10), for the caller to name the file.
+    pub(crate) fn from_loaded(
+        shared: Arc<IndexShared>,
+        stats: std::sync::Arc<IndexStats>,
+        limit: u32,
+        loaded: crate::index_file::LoadedIndex,
+    ) -> std::result::Result<Self, String> {
+        let crate::index_file::LoadedIndex {
+            header,
+            lower,
+            rows,
+            values,
+            dirty,
+        } = loaded;
+        let mut w = Self::new(shared, stats, header.table, limit, lower);
+        if values.len() > w.codes.limit as usize {
+            return Err(format!(
+                "X6: {} values above the code limit {}",
+                values.len(),
+                w.codes.limit
+            ));
+        }
+        let mut clean_with_bit = 0_u64;
+        for (value, bitmap) in values {
+            let code = w.codes.intern(&value);
+            for seq in bitmap.iter() {
+                if dirty.contains(seq) {
+                    w.dirty_values.entry(seq).or_default().insert(code);
+                } else if let Some(other) = w.latest.get(seq) {
+                    return Err(format!(
+                        "X9: clean row {seq} has bits for {:?} and {value:?}",
+                        w.codes.value(other)
+                    ));
+                } else {
+                    w.latest.set(seq, Some(code));
+                    clean_with_bit += 1;
+                }
+            }
+            w.root.bitmaps.insert(value, bitmap);
+        }
+        for seq in dirty.iter() {
+            w.dirty_values.entry(seq).or_default();
+            w.latest.set_unknown(seq);
+        }
+        if rows < clean_with_bit || rows > clean_with_bit + dirty.len() {
+            return Err(format!(
+                "X10: rows {rows} outside [{clean_with_bit}, {clean_with_bit} + |D| {}]",
+                dirty.len()
+            ));
+        }
+        w.root.dirty = dirty;
+        w.root.rows = rows;
+        Ok(w)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))] // recovery and checkpoints (Phase 14 items 5b, 6)
+    /// Replay-exact apply of one record (Phase 14 recovery step 3; no snapshot below the
+    /// recovered `visible_ts` exists, so nothing needs the old bits): for a row outside D, a
+    /// put of `v` removes the bit of its latest value (if any and not `v`), sets `v`'s bit and
+    /// `latest = v`, a delete removes the latest bit and clears `latest`; a row in D (loaded
+    /// dirty) gets the bit and the dirty code added and its latest value set (resolved),
+    /// without `dirty_since`/`dirty_by_ts`. No row enters D. `rows` and `lower` are left to the
+    /// settle. Calls the `inject_rep_panic` hook after the first mutation, as the commit-path
+    /// apply does.
+    pub(crate) fn apply_replay(&mut self, record: &Record) {
+        let Record::Commit(c) = record else {
+            return;
+        };
+        let table = self.table;
+        let mut first = true;
+        for m in c.mutations.iter().filter(|m| m.table == table) {
+            debug_assert_eq!(m.row_id.partition_id, PartitionId::ZERO);
+            let seq = m.row_id.sequence;
+            let new = match &m.op {
+                MutationOp::Put(row) => {
+                    let value = &row.values()[self.column];
+                    Some((self.codes.intern(value), value))
+                }
+                MutationOp::Delete => None,
+            };
+            if let Some(codes) = self.dirty_values.get_mut(&seq) {
+                if let Some((code, value)) = new {
+                    codes.insert(code);
+                    insert_bit(&mut self.root.bitmaps, value, seq);
+                }
+            } else {
+                let old = self.latest.get(seq);
+                if let Some(old) = old.filter(|o| Some(*o) != new.map(|(c, _)| c)) {
+                    let value = self.codes.value(old).clone();
+                    remove_bit(&mut self.root.bitmaps, &value, seq);
+                }
+                if let Some((_, value)) = new {
+                    insert_bit(&mut self.root.bitmaps, value, seq);
+                }
+            }
+            self.latest.set(seq, new.map(|(c, _)| c));
+            self.debug_check_row(seq);
+            if first {
+                injection_point(); // `inject_rep_panic` at a replayed ts (Phase 14 item 6)
+                first = false;
+            }
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))] // recovery and checkpoints (Phase 14 items 5b, 6)
+    /// The end-of-replay step of a loaded index (Phase 14 recovery step 4, decision 9): the
+    /// rows of D whose latest value replay did not resolve are read from `authority` at
+    /// `visible_ts` (which must cover it: authorities end replay first) — by `get` in ascending
+    /// `RowId` order when they are at most `max(work_batch, rows / 64)` (`rows` = the root's,
+    /// the file's value), otherwise by one ordered `scan_chunk` pass (chunks of `work_batch`)
+    /// merged with them; `path` forces either for tests. Then every row of D keeps only its
+    /// latest value's bit, D and the dirty maps are cleared, `lower = visible_ts`, and `rows`
+    /// and `root.rows` are recomputed from `latest`. The writer then holds exactly the state a
+    /// fresh build at `visible_ts` holds (bits exact, D empty).
+    ///
+    /// # Errors
+    ///
+    /// An authority read error (the caller rebuilds the index, P3); the writer is then
+    /// unusable.
+    pub(crate) fn settle(
+        &mut self,
+        authority: &dyn Authority,
+        visible_ts: Timestamp,
+        work_batch: usize,
+        path: SettlePath,
+    ) -> Result<Settled> {
+        let unknown: Vec<u64> = self
+            .dirty_values
+            .keys()
+            .copied()
+            .filter(|seq| self.latest.is_unknown(*seq))
+            .collect();
+        let limit = work_batch.max(usize::try_from(self.root.rows / 64).unwrap_or(usize::MAX));
+        let scanned = match path {
+            SettlePath::Auto => unknown.len() > limit,
+            SettlePath::Points => false,
+            SettlePath::Scan => true,
+        } && !unknown.is_empty();
+        let column = self.column;
+        if scanned {
+            let mut pending = unknown.iter().copied().peekable();
+            let mut after = None;
+            while pending.peek().is_some() {
+                let chunk = authority.scan_chunk(visible_ts, after, work_batch.max(1))?;
+                for (id, _, row) in &chunk.rows {
+                    debug_assert_eq!(id.partition_id, PartitionId::ZERO);
+                    while let Some(seq) = pending.next_if(|s| *s < id.sequence) {
+                        self.latest.set(seq, None); // not live at visible_ts
+                    }
+                    if pending.next_if_eq(&id.sequence).is_some() {
+                        let code = self.codes.intern(&row.values()[column]);
+                        self.latest.set(id.sequence, Some(code));
+                    }
+                }
+                match chunk.resume_after {
+                    Some(id) => after = Some(id),
+                    None => break,
+                }
+            }
+            for seq in pending {
+                self.latest.set(seq, None);
+            }
+        } else {
+            for &seq in &unknown {
+                let row = authority.get(visible_ts, RowId::new(PartitionId::ZERO, seq))?;
+                let code = row.map(|r| self.codes.intern(&r.values()[column]));
+                self.latest.set(seq, code);
+            }
+        }
+        let settled = self.root.dirty.len();
+        for (seq, codes) in std::mem::take(&mut self.dirty_values) {
+            let latest = self.latest.get(seq);
+            debug_assert!(!self.latest.is_unknown(seq), "row {seq} resolved");
+            for code in codes.into_iter().filter(|c| Some(*c) != latest) {
+                let value = self.codes.value(code).clone();
+                remove_bit(&mut self.root.bitmaps, &value, seq);
+            }
+            if let Some(code) = latest {
+                // Present already (superset at the file's point, or set by replay); kept
+                // idempotent so that a settled row is exact whatever the file held.
+                let value = self.codes.value(code).clone();
+                insert_bit(&mut self.root.bitmaps, &value, seq);
+            }
+        }
+        self.root.dirty = PBitmap::new();
+        self.root.dirty_by_ts = PMap::new();
+        self.dirty_since.clear();
+        self.root.lower = visible_ts;
+        self.root.rows = self.latest.rows();
+        Ok(Settled {
+            rows: settled,
+            resolved: unknown.len() as u64,
+            scanned,
+        })
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))] // recovery and checkpoints (Phase 14 items 5b, 6)
+    /// Heap bytes of the writer and its root (estimate, Phase 14 `representation_bytes`):
+    /// latest-value pages, interned values, bitmaps (containers' serialized sizes plus slot
+    /// overheads) and D with its writer maps (about 64 bytes per map entry, 4 per code). One
+    /// pass over the value map and the chunk maps: O(values + chunks).
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let bitmaps: usize = self
+            .root
+            .bitmaps
+            .iter()
+            .map(|(v, b)| b.heap_bytes() + std::mem::size_of::<Value>() + value_heap(v) + 32)
+            .sum();
+        let dirty = self.root.dirty.heap_bytes() + self.root.dirty_by_ts.len() * 64;
+        let writer_d = self.dirty_since.len() * 64
+            + self
+                .dirty_values
+                .values()
+                .map(|codes| 96 + 4 * codes.len())
+                .sum::<usize>();
+        self.latest.heap_bytes() + self.codes.heap_bytes() + bitmaps + dirty + writer_d
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))] // recovery and checkpoints (Phase 14 items 5b, 6)
+    /// The root the writer would publish (the checkpoint's index file source).
+    pub(crate) fn root(&self) -> &IndexRoot {
+        &self.root
+    }
+}
+
+/// A writer's state by value, comparable across writers whose codes differ (tests).
+#[cfg(all(test, not(loom)))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WriterImage {
+    /// Value → row sequences with its bit.
+    pub bitmaps: BTreeMap<Value, Vec<u64>>,
+    /// D.
+    pub dirty: Vec<u64>,
+    /// Per row of D, the values of its dirty codes.
+    pub dirty_values: BTreeMap<u64, BTreeSet<Value>>,
+    /// Rows with a known latest value.
+    pub latest: BTreeMap<u64, Value>,
+    /// Rows whose latest value is unresolved.
+    pub unknown: Vec<u64>,
+    /// The root's `lower` and `rows`.
+    pub lower: Timestamp,
+    /// The root's row count.
+    pub rows: u64,
+}
+
+#[cfg(all(test, not(loom)))]
+impl IndexWriter {
+    /// The writer's state by value, for rows below `upto`.
+    pub(crate) fn image(&self, upto: u64) -> WriterImage {
+        WriterImage {
+            bitmaps: self
+                .root
+                .bitmaps
+                .iter()
+                .map(|(v, b)| (v.clone(), b.iter().collect()))
+                .collect(),
+            dirty: self.root.dirty.iter().collect(),
+            dirty_values: self
+                .dirty_values
+                .iter()
+                .map(|(seq, codes)| {
+                    let values = codes.iter().map(|c| self.codes.value(*c).clone());
+                    (*seq, values.collect())
+                })
+                .collect(),
+            latest: (0..upto)
+                .filter_map(|seq| Some((seq, self.codes.value(self.latest.get(seq)?).clone())))
+                .collect(),
+            unknown: (0..upto).filter(|s| self.latest.is_unknown(*s)).collect(),
+            lower: self.root.lower,
+            rows: self.root.rows,
+        }
+    }
+
+    /// The writer's row rules (`debug_check_row`, the full form) for every row below `upto`,
+    /// plus: D = `dirty_values`' keys, `dirty_since` empty or equal to D, a dirty row's known
+    /// latest value among its codes, no unresolved latest value outside D.
+    pub(crate) fn check_rules(&self, upto: u64) {
+        let dirty: Vec<u64> = self.root.dirty.iter().collect();
+        assert_eq!(dirty, self.dirty_values.keys().copied().collect::<Vec<_>>());
+        assert!(
+            self.dirty_since.is_empty()
+                || dirty == self.dirty_since.keys().copied().collect::<Vec<_>>(),
+            "dirty_since"
+        );
+        for seq in 0..upto {
+            let bits = self.codes_with_bits(seq);
+            match self.dirty_values.get(&seq) {
+                Some(codes) => {
+                    assert_eq!(&bits, codes, "row {seq} of D: bits = dirty codes");
+                    if let Some(code) = self.latest.get(seq) {
+                        assert!(codes.contains(&code), "row {seq}: latest not in codes");
+                    }
+                }
+                None => {
+                    assert!(
+                        !self.latest.is_unknown(seq),
+                        "row {seq} unresolved outside D"
+                    );
+                    let latest: BTreeSet<u32> = self.latest.get(seq).into_iter().collect();
+                    assert_eq!(bits, latest, "clean row {seq}: bits = latest value");
+                }
+            }
+        }
+    }
+}
+
+/// The root a fresh build at `lower` holds for `rows` (`RowId.sequence` and the indexed value
+/// of every live row): exact bits, D empty (test fixtures and oracles).
+pub(crate) fn exact_root<'a>(
+    lower: Timestamp,
+    rows: impl IntoIterator<Item = (u64, &'a Value)>,
+) -> IndexRoot {
+    let mut root = IndexRoot {
+        lower,
+        ..IndexRoot::default()
+    };
+    for (seq, value) in rows {
+        insert_bit(&mut root.bitmaps, value, seq);
+        root.rows += 1;
+    }
+    root
+}
+
+/// Most values an index may hold for [`IndexWriter::debug_check_row`] to also check that a
+/// row has no bit beyond its codes (the check walks the value map).
+const ROW_CHECK_VALUES: usize = 256;
+
+#[cfg_attr(not(test), allow(dead_code))] // recovery (Phase 14 item 6)
+/// How [`IndexWriter::settle`] resolves unresolved latest values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SettlePath {
+    /// Point reads up to `max(work_batch, rows / 64)` rows, else one ordered scan.
+    Auto,
+    /// Point reads (tests).
+    #[cfg_attr(not(test), allow(dead_code))]
+    Points,
+    /// One ordered scan (tests).
+    #[cfg_attr(not(test), allow(dead_code))]
+    Scan,
+}
+
+#[cfg_attr(not(test), allow(dead_code))] // recovery (Phase 14 item 6)
+/// What [`IndexWriter::settle`] did (`RecoveryReport::settle_rows`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Settled {
+    /// Rows of the loaded D settled.
+    pub rows: u64,
+    /// Of them, rows whose latest value was read from the authority.
+    pub resolved: u64,
+    /// Whether the ordered-scan path ran.
+    pub scanned: bool,
 }
 
 impl SyncWriter for IndexWriter {
@@ -1519,7 +1987,8 @@ mod tests {
 
     /// The writer's private state agrees with the authority at `visible_ts` and with its root:
     /// `latest` holds every row's latest value, D = `dirty_since` = `dirty_values`, a dirty
-    /// row's bits are among its codes, which include its latest value.
+    /// row's bits are exactly its codes, which include its latest value, and a clean row's
+    /// bits are exactly its latest value (Phase 14 item 4: equality, was ⊆).
     fn check_writer(e: &Engine) {
         let ts = e.visible_ts();
         let rows: BTreeMap<u64, Value> = e
@@ -1547,22 +2016,9 @@ mod tests {
             let by_ts: BTreeSet<(Timestamp, u64)> =
                 w.dirty_since.iter().map(|(s, t)| (*t, *s)).collect();
             assert_eq!(by_ts, w.root.dirty_by_ts.iter().map(|(k, ())| *k).collect());
-            for (value, bits) in w.root.bitmaps.iter() {
-                for seq in bits.iter() {
-                    if let Some(codes) = w.dirty_values.get(&seq) {
-                        let code = w.codes.code_of(value).unwrap();
-                        assert!(
-                            codes.contains(&code),
-                            "row {seq}: bit {value:?} not in codes"
-                        );
-                    }
-                }
-            }
-            for (seq, codes) in &w.dirty_values {
-                if let Some(code) = w.latest.get(*seq) {
-                    assert!(codes.contains(&code), "row {seq}: latest not in codes");
-                }
-            }
+            // Phase 14 item 4: a dirty row's bits are exactly its dirty codes (which include
+            // its latest value), a clean row's exactly its latest value.
+            w.check_rules(max);
         });
     }
 

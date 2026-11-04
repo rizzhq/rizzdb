@@ -273,7 +273,8 @@ pub fn get_row_id(r: &mut Reader<'_>) -> DecodeResult<RowId> {
     Ok(RowId::new(PartitionId::new(r.u32()?), r.u64()?))
 }
 
-fn data_type_tag(t: DataType) -> u8 {
+/// The codec tag of a data type (catalog records; the Phase 14 index and segment files).
+pub fn data_type_tag(t: DataType) -> u8 {
     match t {
         DataType::Int64 => 0,
         DataType::Float64 => 1,
@@ -281,6 +282,22 @@ fn data_type_tag(t: DataType) -> u8 {
         DataType::Text => 3,
         DataType::Json => 4,
     }
+}
+
+/// The data type of a codec tag ([`data_type_tag`]).
+///
+/// # Errors
+///
+/// An unknown tag.
+pub fn data_type_from_tag(tag: u8) -> DecodeResult<DataType> {
+    Ok(match tag {
+        0 => DataType::Int64,
+        1 => DataType::Float64,
+        2 => DataType::Bool,
+        3 => DataType::Text,
+        4 => DataType::Json,
+        t => return Err(format!("invalid data type tag {t}")),
+    })
 }
 
 /// The catalog record's tag of a storage kind.
@@ -313,14 +330,7 @@ pub fn get_table_def(r: &mut Reader<'_>) -> DecodeResult<TableDef> {
     let mut columns = Vec::with_capacity(n);
     for _ in 0..n {
         let name = r.str()?;
-        let data_type = match r.u8()? {
-            0 => DataType::Int64,
-            1 => DataType::Float64,
-            2 => DataType::Bool,
-            3 => DataType::Text,
-            4 => DataType::Json,
-            t => return Err(format!("invalid data type tag {t}")),
-        };
+        let data_type = data_type_from_tag(r.u8()?)?;
         columns.push(ColumnDef {
             name,
             data_type,
