@@ -876,7 +876,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer
 | 1 | `nexdb-column`: FOR-packed row ids per block in `Segment`; `SegmentBuilder` (streaming, insertion-order Text codes remapped at `finish`); `Segment::build` via the builder; `Segment::heap_bytes`; `DeltaRoot::merge_cursor`. Engine builds stream: `ProjectionBuild`, compaction `build_segment`, `IndexBuild` without collecting rows | Builder and packed-row-id proptests; `merge_cursor` proptest; existing projection, swap and index tests unchanged; a 200 000-row handover build's transient heap ≤ final representation + 2 chunks (counting allocator in `nexdb-memory` self-test; after the review: 2 measured chunks + the builder's computed terms, also for a high-cardinality Text projection, flat in `N`) | — | Reviewed | `8f39846`, `fba2b86` (docs); review `701c199`, docs commit "Phase 14 item 1 reviewed" |
 | 2 | Segment file format (`nexdb_column::file`): `write_segment_file` (two-pass Text, from a `MergeCursor`), `load_segment_file` with S1–S12; `nexdb-column` → `nexdb-log` path dependency | Segment-file round trip, corruption and decode-rule tests (exit 1, segment part) | 1, 3 | Pending | |
 | 3 | `nexdb-log`: manifest kind 5 (`DerivedState::Persisted`, decode rules), `min_replay_from`/`files()`/`retire_replaced` with derived files, `FileKind::Segment` and `FileKind::Index`, plan checks, `ReplayTarget::derived_replay_from` and replay routing, lease term, `RecoveryReport` fields; `FixtureBuilder` writes derived entries and files | Manifest tests (exit 1, manifest part); routing unit tests (record applied only to derived; validated only for tables); retention unit test (exit 4a) | — | Implemented | `14ebff1` |
-| 4 | Index file and writer reconstruction (`nexdb-txn`): write from `IndexRoot`, `IndexWriter::from_file` (X1–X10, inversion, `UNKNOWN`), replay-exact apply, end-of-replay settle (point reads and ordered-scan paths); `check_writer` strengthened (bits of a D row = its dirty codes; clean rows exact) and the debug assertion; index `heap_bytes` | Index-file round trip and corruption tests (exit 1, index part); replay-exact + settle proptest; settle-path equivalence | 3 | Pending | |
+| 4 | Index file and writer reconstruction (`nexdb-txn`): write from `IndexRoot`, `IndexWriter::from_file` (X1–X10, inversion, `UNKNOWN`), replay-exact apply, end-of-replay settle (point reads and ordered-scan paths); `check_writer` strengthened (bits of a D row = its dirty codes; clean rows exact) and the debug assertion; index `heap_bytes` | Index-file round trip and corruption tests (exit 1, index part); replay-exact + settle proptest; settle-path equivalence | 3 | Implemented | `0997e19` |
 | 5a | Engine checkpoint decisions and install: per-table last-mutation timestamps, `RepPersist` with epoch, the capture over `section.sync`, the decision table, install of the derived map (install check, `RepPersist` update, retirement), no-op rule, `checkpoint_flushing` | Decision-table tests (exit 2) with stub writes; work-bound test (exit 8, CI part); retention tests 4b, 4c | 3 | Pending | |
 | 5b | Representation file writes in the checkpoint (projection from `merge_cursor`, index file), `CheckpointStats` per kind, `Engine::representation_bytes`, content-equality hook in the interleaving tests | Content equality (exit 2); `CheckpointStats` vs files on disk with concurrent commits; `representation_bytes` vs the counting allocator | 2, 4, 5a | Pending | |
 | 6 | Engine recovery: open derived components (load, P3 fallbacks, `load_representations`), replay into private loaded writers under `catch_unwind`, end-replay order (authorities, then index settle), re-persist `RepCapture`s before `finish`, attach at engine start, report fields | Exit-3 open tests (every fallback case); raise-across-incarnations test; recovery matrix with derived fixtures, including retention 4d (both rule-A orders); differential suites with reopen steps | 5b | Pending | |
@@ -1043,6 +1043,85 @@ unless the spec fixed it.
   `replay_routes_records_to_derived_components` (derived-only records `[]` instead of `[10,
   12]`); (2) leaving derived entries out of `min_replay_from` fails seven tests, among them the
   retention test, the routing test and the recovery matrix.
+
+**Item 4** (`0997e19`). Each point below is decided by agent judgment (delegated 2026-11-02)
+unless the spec fixed it.
+
+- **Module layout:** the format is `nexdb-txn/src/index_file.rs` (`IndexFileHeader`,
+  `IndexFileExpect`, `write_index_file`, `read_index_file`, `IndexWriter::from_file`); the
+  writer side (`from_loaded` with the inversion, `apply_replay`, `settle`, `heap_bytes`) is in
+  `index.rs`, next to the writer's private tables. Until items 5b and 6 call them, these items
+  carry `cfg_attr(not(test), allow(dead_code))`. `from_file` returns the file's fixed fields
+  with the writer, so item 6 can make the after-replay `next_sequence` check (X8).
+- **Rule names and order:** every failure is `CheckpointCorrupted` with a reason starting with
+  its rule (`"X7: bitmap of value 0: chunk keys not strictly ascending"`); the 13a envelope
+  errors of `open_small_file` are prefixed `X1:`. Checks run in the order the body is read: X1
+  (envelope), the fixed fields (X2 footer count, X3, X4, then X6 before any value is decoded),
+  each value and bitmap as it streams (X5, X7, X8), then X2 (body consumed exactly) and the
+  body CRC (`X1: body CRC`) at the end, and X9 and X10 in the inversion, after the CRC. A body
+  bit flip may therefore be reported by a rule met before the CRC; every truncation and bit
+  flip is still rejected (test). `column` is written as `u32` (spec) and must fit `ColumnId`
+  (`u16`), else X3.
+- **Inversion:** a row of D without any bit also gets `UNKNOWN` (the spec's "the latest value
+  of a row in D is unresolved"), so the settle reads it (it is deleted at the file's point).
+  `ValueCodes::new` caps its limit at `u32::MAX − 1`, so no code is `NONE` or `UNKNOWN`
+  (`max_index_codes`' default was already that).
+- **Replay-exact apply** on a row of D only adds its new bit and code and resolves `latest`
+  (put or delete); `rows`, `root.rows` and `lower` are left to the settle. It calls the
+  `inject_rep_panic` hook after the first mutation, like the commit-path apply, so item 6 can
+  test the replay-panic fallback.
+- **`settle` is the whole end-of-replay step of a loaded index** (also with an empty D): it
+  resolves the unresolved rows (point reads in ascending order while they are at most
+  `max(work_batch, rows / 64)`, `rows` being the root's value from the file; else one ordered
+  `scan_chunk` pass merged with them, which stops once every unresolved row is passed), keeps
+  only each D row's latest bit (and sets it, idempotently, so a settled row is exact whatever
+  the file held), clears D and the writer maps, and sets `lower = visible_ts` and `rows`. A
+  `SettlePath` argument forces either path for tests. Item 6 has to treat a panic in it (the
+  code limit, if the authority returns a value never interned) like a replay panic.
+- **Writer row rules:** `IndexWriter::check_rules` (test only) asserts for every row: the bits
+  of a row of D = its dirty codes (which include its known latest value), the bits of a clean
+  row = its latest value. `check_writer` in the index tests calls it (equality, was ⊆). The
+  debug assertion (`debug_check_row`, after every apply, replay apply and prune-install row) is
+  bounded per call: it checks the codes' bits when the row has at most 256 codes, and the
+  equality (one walk over the value map) when the index also holds at most 256 values. The
+  hot row of `hot_row_index_prune_is_bounded` has 50 000 codes, which made an unbounded check
+  quadratic. Overhead on `index_differential` (debug): 47.5 s with the check, 46.7 s without.
+- **`IndexWriter::heap_bytes`** is an estimate in O(values + chunks): latest-value pages,
+  interned values (slots, strings, about 64 B per hash entry), bitmaps (Roaring
+  `serialized_size` plus about 48 B per chunk and the value slot), D and the writer maps (about
+  64 B per entry, 4 per code). Item 5b checks the engine total against the counting allocator.
+- **Fixtures:** `nexdb_txn::testing::write_derived_file` is a `FixtureBuilder` derived-file
+  writer with the real index encoder (the exact index at `written_at`: D empty, `lower =
+  written_at`, `next_sequence` and `schema_columns` from the model); projection entries get
+  the `nexdb-log` placeholder (item 2's `write_fixture_derived_file` covers them; item 6 can
+  compose the two). `fixture_index_files_load_as_the_model` loads one.
+- **Not checked at load (known):** X8 bounds sequences by the file's own `next_sequence`, so a
+  crafted file with valid CRCs that names a huge sequence makes the loader allocate
+  latest-value pages up to it. The comparison with the recovered table after replay is item
+  6's.
+- `crc32c` became a dependency of `nexdb-txn` (the streaming body CRC; already a workspace
+  dependency of `nexdb-log` and `nexdb-lsm`). `nexdb_log::codec::data_type_tag` is public and
+  gained `data_type_from_tag`.
+- **Tests** (`crates/nexdb-txn/src/index_file_tests.rs`): `index_files_round_trip` (proptest,
+  64 cases: random histories with pinned snapshots and prune passes at the horizon over three
+  indexes — `Int64`, `Text` with empty and 64 KiB values, `Bool` — each written from its
+  writer's root and loaded back equal by value: bitmaps, D, dirty codes, latest outside D,
+  `lower`, `rows`; D unresolved); `a_large_index_file_round_trips_across_read_slices` (10 000
+  values, 20 000 rows, a 1.9 MB body, plus `heap_bytes` bounds); `x1_…` to `x10_…` (each rule
+  crafted with valid CRCs); `every_truncation_and_bit_flip_is_rejected`;
+  `replay_exact_then_settle_equals_a_fresh_build` (proptest, 64 cases: written at `C`, more
+  history, the WAL after `C` replayed into the loaded writer, settled by `Auto`, `Points` and
+  `Scan`, each equal to a fresh build from the authority at `visible_ts`, and the two forced
+  paths equal: the settle-path equivalence); `fixture_index_files_load_as_the_model`.
+- **Must-fail checks** (by hand, reverted): (1) a settle that keeps every dirty code's bit
+  fails `replay_exact_then_settle_equals_a_fresh_build` (minimal input: one commit before and
+  one after the file); (2) a replay-exact apply that keeps a clean row's old bit fails it
+  through the debug assertion (`row 14: bits`); (3) an inversion that treats rows of D as
+  clean fails the round trips, the crafted base file and the replay test (eight tests); (4) a
+  prune install that removes a bit but keeps its code fails
+  `a_split_row_leaves_d_only_if_the_last_keep_set_keeps_every_code` through `check_writer`
+  with the debug assertion off (`row 0 of D: bits = dirty codes`; the old ⊆ check accepted
+  it) and through the debug assertion with it on (`row 0: code 1 has no bit`).
 
 ## Review log
 
