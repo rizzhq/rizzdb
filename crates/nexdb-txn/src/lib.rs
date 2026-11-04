@@ -264,6 +264,12 @@ pub struct EngineConfig {
     /// `true`, Phase 14). `false` treats every derived entry as `rebuild-required`: every
     /// representation is rebuilt through the handover after open (exit criterion 3's
     /// comparison).
+    ///
+    /// **Destructive** (code review of item 6, L6): when the open replays a WAL tail (or
+    /// otherwise re-persists), the re-persist installs every representation as
+    /// `rebuild-required` and retires its persisted file, and without a re-persist the first
+    /// checkpoint after the rebuild replaces it; a later open with `true` finds no file to load
+    /// until the rebuilt representations are persisted again.
     #[doc(hidden)]
     pub load_representations: bool,
 }

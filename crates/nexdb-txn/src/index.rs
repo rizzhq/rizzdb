@@ -597,9 +597,13 @@ impl IndexWriter {
         }
     }
 
-    /// Sets `seq`'s bit for `v`, counting it; returns the containers copied.
-    fn set_bit(&mut self, v: &Value, seq: u64) -> u64 {
-        let (copied, added) = insert_bit(&mut self.root.bitmaps, v, seq);
+    /// Sets `seq`'s bit for the value of `code`, counting it; returns the containers copied.
+    /// A value whose bitmap is absent is inserted as the **interned** value
+    /// ([`ValueCodes::value`]), never a caller's copy: a re-added value would otherwise keep a
+    /// second `Arc<str>` in the value map that `heap_bytes` does not count (code review of item
+    /// 6, L7).
+    fn set_bit(&mut self, code: u32, seq: u64) -> u64 {
+        let (copied, added) = insert_bit(&mut self.root.bitmaps, self.codes.value(code), seq);
         self.bits += u64::from(added);
         copied
     }
@@ -630,7 +634,7 @@ impl IndexWriter {
     fn load(&mut self, seq: u64, value: &Value) {
         let before = self.row_expected(seq);
         let code = self.codes.intern(value);
-        self.set_bit(value, seq);
+        self.set_bit(code, seq);
         self.latest.set(seq, Some(code));
         self.root.rows = self.latest.rows();
         self.expected_bits = self.expected_bits + self.row_expected(seq) - before;
@@ -660,7 +664,7 @@ impl IndexWriter {
             MutationOp::Put(row) => {
                 let value = &row.values()[self.column];
                 let code = self.codes.intern(value);
-                containers += self.set_bit(value, seq);
+                containers += self.set_bit(code, seq);
                 self.dirty_values
                     .get_mut(&seq)
                     .expect("a dirty row has a value set")
@@ -899,7 +903,13 @@ impl IndexWriter {
 
     /// The replay-exact apply of one record ([`LoadedIndexWriter::apply_replay`]; only a
     /// loaded, unsettled writer runs it).
-    fn replay_exact(&mut self, c: &CommitRecord) {
+    ///
+    /// # Errors
+    ///
+    /// `Unsupported` ("engine limit") when a put would exceed the index's code limit
+    /// (`ValueCodes::try_intern`, code review of item 6, L3); the record is then partly
+    /// applied, and the caller drops the writer (the index is rebuilt, P3).
+    fn replay_exact(&mut self, c: &CommitRecord) -> Result<()> {
         let table = self.table;
         let mut first = true;
         for m in c.mutations.iter().filter(|m| m.table == table) {
@@ -907,41 +917,44 @@ impl IndexWriter {
             let seq = m.row_id.sequence;
             let before = self.row_expected(seq);
             let new = match &m.op {
-                MutationOp::Put(row) => {
-                    let value = &row.values()[self.column];
-                    Some((self.codes.intern(value), value))
-                }
+                MutationOp::Put(row) => Some(
+                    self.codes
+                        .try_intern(&row.values()[self.column])
+                        .ok_or_else(|| self.code_limit("replay"))?,
+                ),
                 MutationOp::Delete => None,
             };
             if let Some(codes) = self.dirty_values.get_mut(&seq) {
-                if let Some((code, value)) = new {
+                if let Some(code) = new {
                     codes.insert(code);
-                    self.set_bit(value, seq);
+                    self.set_bit(code, seq);
                 }
             } else {
                 let old = self.latest.get(seq);
-                if let Some(old) = old.filter(|o| Some(*o) != new.map(|(c, _)| c)) {
+                if let Some(old) = old.filter(|o| Some(*o) != new) {
                     let value = self.codes.value(old).clone();
                     self.clear_bit(&value, seq);
                 }
-                if let Some((_, value)) = new {
-                    self.set_bit(value, seq);
+                if let Some(code) = new {
+                    self.set_bit(code, seq);
                 }
             }
-            self.latest.set(seq, new.map(|(c, _)| c));
+            self.latest.set(seq, new);
             self.touched(seq, before);
             if first {
                 injection_point(); // `inject_rep_panic` at a replayed ts (Phase 14 item 6)
                 first = false;
             }
         }
+        Ok(())
     }
 
-    /// The error of a settle that would exceed the code limit (code review of item 4, L3).
-    fn code_limit(&self) -> Error {
+    /// The error of a replay or settle (`during`) that would exceed the code limit (code
+    /// reviews of item 4, L3, and item 6, L3).
+    fn code_limit(&self, during: &str) -> Error {
         Error::Unsupported {
             message: format!(
-                "engine limit: index {} interns at most {} distinct values (end-of-replay settle)",
+                "engine limit: index {} interns at most {} distinct values ({during})",
                 self.shared.def.id, self.codes.limit
             ),
         }
@@ -983,7 +996,7 @@ impl IndexWriter {
                     }
                     if pending.next_if_eq(&id.sequence).is_some() {
                         let code = self.codes.try_intern(&row.values()[column]);
-                        let code = code.ok_or_else(|| self.code_limit())?;
+                        let code = code.ok_or_else(|| self.code_limit("end-of-replay settle"))?;
                         self.latest.set(id.sequence, Some(code));
                     }
                 }
@@ -1002,7 +1015,7 @@ impl IndexWriter {
                     Some(r) => Some(
                         self.codes
                             .try_intern(&r.values()[column])
-                            .ok_or_else(|| self.code_limit())?,
+                            .ok_or_else(|| self.code_limit("end-of-replay settle"))?,
                     ),
                     None => None,
                 };
@@ -1020,8 +1033,7 @@ impl IndexWriter {
             if let Some(code) = latest {
                 // Present already (superset at the file's point, or set by replay); kept
                 // idempotent so that a settled row is exact whatever the file held.
-                let value = self.codes.value(code).clone();
-                self.set_bit(&value, seq);
+                self.set_bit(code, seq);
             }
         }
         self.root.dirty = PBitmap::new();
@@ -1166,20 +1178,27 @@ impl LoadedIndexWriter {
     /// settle. Calls the `inject_rep_panic` hook after the first mutation, as the commit-path
     /// apply does.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// At the code limit (`ValueCodes::intern`); recovery replays under `catch_unwind` (reason
-    /// "replay panic").
-    pub(crate) fn apply_replay(&mut self, record: &Record) {
-        if let Record::Commit(c) = record {
-            self.writer.replay_exact(c);
+    /// `Unsupported` ("engine limit") at the code limit (`ValueCodes::try_intern`; code review
+    /// of item 6, L3: no panic); the writer must then be dropped (recovery rebuilds the index,
+    /// reason "replay error"). Other panics (engine bugs, the `inject_rep_panic` hook) are
+    /// caught by recovery's `catch_unwind` (reason "replay panic").
+    pub(crate) fn apply_replay(&mut self, record: &Record) -> Result<()> {
+        match record {
+            Record::Commit(c) => self.writer.replay_exact(c),
+            Record::Catalog(_) => Ok(()),
         }
     }
 
     /// [`Self::apply_replay`] of a commit record (recovery's replay target receives commit
     /// records, Phase 14 recovery step 3).
-    pub(crate) fn apply_replay_commit(&mut self, record: &CommitRecord) {
-        self.writer.replay_exact(record);
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::apply_replay`].
+    pub(crate) fn apply_replay_commit(&mut self, record: &CommitRecord) -> Result<()> {
+        self.writer.replay_exact(record)
     }
 
     /// The end-of-replay step of a loaded index (Phase 14 recovery step 4, decision 9): the
@@ -1292,6 +1311,25 @@ impl IndexWriter {
     /// plus: D = `dirty_values`' keys, `dirty_since` empty or equal to D, a dirty row's known
     /// latest value among its codes, no unresolved latest value outside D.
     pub(crate) fn check_rules(&self, upto: u64) {
+        // Every value-map key is the interned value: one string per value (code review of
+        // item 6, L7).
+        for (v, _) in self.root.bitmaps.iter() {
+            let code = self
+                .codes
+                .code_of(v)
+                .expect("a value with bits is interned");
+            let interned = self.codes.value(code);
+            let text = |v: &Value| match v {
+                Value::Text(s) => Some(s.as_ptr()),
+                Value::Json(j) => Some(j.as_str().as_ptr()),
+                _ => None,
+            };
+            assert_eq!(
+                text(v),
+                text(interned),
+                "{v:?}: the key is the interned string"
+            );
+        }
         let dirty: Vec<u64> = self.root.dirty.iter().collect();
         assert_eq!(dirty, self.dirty_values.keys().copied().collect::<Vec<_>>());
         assert!(

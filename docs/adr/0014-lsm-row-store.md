@@ -131,7 +131,10 @@ Amendment 12's helper checkpoint is a full engine checkpoint, so since Phase 14 
 write the files of changed projections and indexes (0.3–0.6 s per million projected rows)
 inside `commit()`. Decided by agent judgment (delegated 2026-11-02), specified in the [Phase 14
 spec](../specs/phase-14-persisted-representations.md) ("Checkpoint decisions"): a helper's
-checkpoint never writes a representation file; it keeps a persisted entry of the current
-incarnation (which keeps holding the WAL after it) or turns the representation
-`rebuild-required`, and the next regular checkpoint writes it. The helper's cost is then the
+checkpoint never writes a representation file; it keeps a persisted entry (which keeps holding
+the WAL after it) or turns the representation `rebuild-required`, and the next regular
+checkpoint writes it. Since the code review of Phase 14 item 6 (M1, L5) the kept entry may be of
+an earlier incarnation, and the keep is capped: an entry holding back at least `2 ×
+max(checkpoint_wal_bytes / 2, F)` of WAL is turned `rebuild-required`, so help checkpoints
+without an executor never let a representation hold the WAL without limit. The helper's cost is then the
 table part of the checkpoint, as before Phase 14.

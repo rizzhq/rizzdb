@@ -157,5 +157,9 @@ Persisted derived components (manifest entry kind 5, ADR 0022 as amended) hold t
 rewritten once it holds back `max(checkpoint_wal_bytes / 2, F)` of WAL (`F` its file's length),
 so with the checkpoint task the WAL it holds stays below `max(1.5 × checkpoint_wal_bytes, F +
 checkpoint_wal_bytes)` plus a segment and the frames in flight; a representation not attached at
-a checkpoint becomes `rebuild-required` at that install. Decided by agent judgment (delegated
-2026-11-02), [Phase 14 spec](../specs/phase-14-persisted-representations.md).
+a checkpoint becomes `rebuild-required` at that install. A stalled committer's help checkpoint
+(no executor, ADR 0014 amendment 12) never writes a representation file: it keeps the entry
+while it holds back less than `2 × max(checkpoint_wal_bytes / 2, F)` of WAL and turns it
+`rebuild-required` from there, releasing that WAL (code review of Phase 14 item 6, M1). Decided
+by agent judgment (delegated 2026-11-02), [Phase 14
+spec](../specs/phase-14-persisted-representations.md).

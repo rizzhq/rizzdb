@@ -87,7 +87,12 @@ crash campaign).
    checkpoint_wal_bytes, F + checkpoint_wal_bytes)` plus one segment, the frames appended during
    one checkpoint and the frames in flight when a position is read (`F` = its current file's
    length; 13b's bound terms), measured in a single-writer test that writes 4 ×
-   `checkpoint_wal_bytes` with tiny settings and asserts the held bytes at every checkpoint. (d) **Composition with LSM rule A:** both orders —
+   `checkpoint_wal_bytes` with tiny settings and asserts the held bytes at every checkpoint.
+   Without an executor (help checkpoints only, ADR 0014 amendment 12) a help checkpoint keeps
+   an entry only while it holds back less than `2 × max(checkpoint_wal_bytes / 2, F)` since the
+   entry's checkpoint and installs `rebuild-required` from there (code review of item 6, M1;
+   test `help_checkpoints_hold_the_wal_at_most_twice_the_threshold`, checked at every help
+   checkpoint). (d) **Composition with LSM rule A:** both orders —
    an LSM table held below a representation's `replay_from`, and a representation held below
    its table's — retain exactly the WAL after the minimum and recover to the model (recovery
    matrix cases).
@@ -97,7 +102,8 @@ crash campaign).
    loads both files, replays, settles and re-persists. Recovery equals the model at the
    recovered `visible_ts`, every acknowledged commit is present, the representations answer
    forced queries equal to the model, `derived_rebuilt` has no entry with reason "file check",
-   "replay panic" or "settle read error" (a crash never leaves a referenced file corrupt: files
+   "file read error", "replay panic", "replay error" or "settle read error" (the second and
+   fourth since the code review of item 6; a crash never leaves a referenced file corrupt: files
    are synced before the manifest names them; "rebuild-required" and "created in the tail" are
    expected), and the next
    recovery that writes a manifest leaves exactly the referenced files. The crash loop
@@ -651,12 +657,22 @@ visible_ts = C`) and reads its `RepShared::epoch`, its
   once per capture.
 - **Help checkpoints write no representation file** (code review of item 5b, M1; decided by
   agent judgment, delegated 2026-11-02): a stalled committer's checkpoint (ADR 0014 amendment
-  12, inside `commit()`) turns a `Write` into `Keep` when the entry is a persisted one of the
-  current epoch, else into `RebuildRequired`; its other decisions are the table's. A
-  representation write takes 0.3–0.6 s per million projected rows (item 5b measurement), which
-  a committer must not wait for; the next regular checkpoint writes. A kept entry may then hold
-  the WAL beyond criterion 4c's bound until that checkpoint (the bound assumes the checkpoint
-  task, which help checkpoints only occur without).
+  12, inside `commit()`) turns a `Write` into `Keep` when the entry is a persisted one
+  (`RepPersist::replay_from > 0`, of any epoch: code review of item 6, L5 — a kept entry is
+  sound across incarnations, see below, and the stored old epoch makes the next regular capture
+  write), else into `RebuildRequired`; its other decisions are the table's. A representation
+  write takes 0.3–0.6 s per million projected rows (item 5b measurement), which a committer
+  must not wait for; the next regular checkpoint writes. **The keep is capped** (code review of
+  item 6, M1): once the entry holds back at least `2 × max(checkpoint_wal_bytes / 2,
+  file_bytes)` of WAL since its `replay_wal`, the help checkpoint installs `RebuildRequired`
+  instead (the writer stays attached, `RepPersist` is cleared, the install releases the WAL,
+  the next regular checkpoint writes a file). Help checkpoints run once per entry-less LSM
+  table that reaches `l0_stop` uninstalled runs, so without an executor and without user
+  checkpoints they are the only checkpoints of a workload that keeps creating tables; the cap
+  keeps a representation from holding the WAL across all of them. Between help checkpoints
+  nothing moves the system component's `replay_from` either, so such a database's WAL is bounded
+  only by its checkpoints (as before Phase 14); the cap bounds what a representation holds
+  beyond the last checkpoint.
 - **Write** (step 4, outside every engine lock but the manifest mutex in short holds for
   `allocate`, the checkpoint pin held): projection — `write_segment_file(vfs, id, &header,
   &root.delta)` with `header = SegmentFileExpect::for_projection(def, table, config.block_rows)
@@ -713,7 +729,9 @@ of WAL measured from its `replay_wal`; with the checkpoint task (a checkpoint ev
 appended WAL) the WAL it holds stays below `max(1.5 × cwb, F + cwb)` plus one segment, the
 frames appended during one checkpoint and the frames in flight when a position is read (13b's
 bound, same derivation). A representation that is not attached is `rebuild-required` at the
-next checkpoint and holds nothing. A database without LSM tables has **no checkpoint task**
+next checkpoint and holds nothing. Help checkpoints (no executor) keep an entry until it holds
+back `2 × max(cwb/2, F)` and then release it (`RebuildRequired`, above; code review of item 6,
+M1). A database without LSM tables has **no checkpoint task**
 (13b: the task is spawned with the first LSM table), so there the bound does not apply: an
 attached representation's kept entry, like a full-state table, holds the WAL until the next
 manual checkpoint, as every component did before Phase 14 (code review of item 5a, L6).
@@ -1726,7 +1744,9 @@ unless the spec fixed it.
   `"rebuild-required"` (kind 4), `"rebuild-required (load_representations off)"`, `"created
   in the tail"`, `"file check: …"` (load, or the after-replay `next_sequence` check naming S10
   or X8), `"replay panic (record at <ts>)"` and `"settle read error: <error>"` (a read error
-  or the code limit's `Unsupported`, item 4 review L3). `derived_rebuilt` is sorted by key;
+  or the code limit's `Unsupported`, item 4 review L3); since the code review of item 6 also
+  `"file read error: …"` (L2), `"replay error (record at <ts>): …"` (L3) and `"rebuild-required
+  (re-persist fallback)"` (L1). `derived_rebuilt` is sorted by key;
   tests match the reason by prefix.
 - **Replay** routes commit records without cloning them into a `Record`: the projection
   writer's commit-path apply became `ProjectionWriter::apply_commit(&CommitRecord)` (the
@@ -1835,6 +1855,79 @@ unless the spec fixed it.
   lsm` needs the loaded/rebuilt pair above. The crash loop's `check_representations` waits for
   coverage; item 8 should assert `derived_loaded` after every recovery that found persisted
   entries and the criterion 5 reasons. `EngineConfig::load_representations` is the switch.
+
+**Item 6 review fixes** (`Work-Item: phase-14/review`; Review log rows of item 6, which also
+cover the 5b review fixes `4f02b38`). Each is decided by agent judgment (delegated 2026-11-02)
+where the finding left a choice.
+
+- **M1, help keeps capped:** verified in part. A help checkpoint's `Keep` has no WAL limit, but
+  help checkpoints do not recur on their own: one runs when an **entry-less** LSM table reaches
+  `l0_stop` uninstalled runs, and its install gives that table an entry (flushes then install
+  durably), so a later help checkpoint needs another new table. Measured without the cap (no
+  executor, 6 000 commits to one new table after a regular checkpoint): one help checkpoint;
+  the system component stayed at its `C` (249) while `visible_ts` reached 6 605, so the WAL was
+  held by the system component as much as by the kept entries (at 4). Without user checkpoints
+  such a database's WAL is bounded by nothing (as before Phase 14); what the keep adds is the
+  hold across help checkpoints of a workload that keeps creating tables. Fixed as decided by the
+  main session: `persist::decide_capture` keeps only while `wal_now − replay_wal < 2 ×
+  max(cwb / 2, F)` (`help_keep_cap`), else `RebuildRequired` (writer attached, `RepPersist`
+  cleared, the install releases the WAL, the next regular checkpoint writes). The existing
+  `a_help_checkpoint_writes_no_representation_file` (b) now accepts kept or released (its 1 KiB
+  `cwb` reaches the cap). Tests: `persist::tests::a_help_checkpoint_keeps_at_most_twice_the_threshold`
+  (both terms, both epochs); `lsm_storage::help_checkpoints_hold_the_wal_at_most_twice_the_threshold`
+  (no executor, `cwb` 128 KiB, a new entry-less table per round until its help checkpoint, a
+  write to the represented table every 10 commits; at every help checkpoint a kept entry holds
+  `< cap` (+ an eighth for segment headers) and a released one `≥ cap`; kept past the threshold
+  at three help checkpoints, released at 147 667 B of a 131 072 B cap, three help checkpoints
+  after it stay `rebuild-required`, no segment or index bytes written, both writers attached, a
+  regular checkpoint writes both). Must-fail: an uncapped keep fails both tests. Criterion 4c,
+  "Checkpoint decisions", "Retention bound", the ADR 0018 note and the ADR 0014 note updated.
+- **M2:** `crash_every_operation` takes a `check` run on the crashed recovery and the second
+  one; the derived matrix's asserts `derived_loaded == case.loaded` and
+  `check_loaded_representations` (forced projection scans and index lookups equal the row store,
+  which equals the model). Must-fail: a loader that treats every entry as `load_representations`
+  off when an unreferenced `.seg`/`.idx` (a crashed re-persist's orphan) is in the directory
+  passes the test without the check and fails it at op 76 of the first case.
+- **L1:** `recovery::attach_inputs` builds step 7's inputs; a ready writer whose entry in the
+  current manifest is not persisted (only the release fallback of the re-persist's install,
+  5a L4) is dropped and listed as `"rebuild-required (re-persist fallback)"` (list re-sorted),
+  so the representation rebuilds through the handover. Unit test
+  `a_writer_without_a_persisted_entry_is_rebuilt_not_attached`; must-fail: the old
+  `unreachable!` panics.
+- **L2:** a load's `Error::Io` gets the reason `"file read error: …"` (`loaded::load_reason`; a
+  missing file is S1/X1, checked against the directory listing, so it stays "file check"). It
+  still rebuilds instead of failing the open: tables fail the open on an unreadable file because
+  they are the authority, a representation file is derived and its rebuild reads only the tables
+  (as the settle's read errors already do). Criterion 5's forbidden reasons gain "file read
+  error" (`assert_no_content_fallback`). `load_one` documents that a changed `block_rows` (S6
+  equality) and a lowered `max_index_codes` (X6) rebuild. Test
+  `a_file_read_error_rebuilds_with_its_own_reason` (a `Vfs` failing `.idx` opens; the
+  projection loads, the index rebuilds and answers like the row store); must-fail: the reason
+  "file check".
+- **L3:** `replay_exact` interns with `try_intern` and returns `Unsupported` ("engine limit: …
+  (replay)"); `LoadedIndexWriter::apply_replay`/`apply_replay_commit` return `Result`, and
+  `loaded::apply` drops the writer with `"replay error (record at <ts>): …"` (criterion 5
+  forbids it after a crash). `load_one`, `merge_runs_private` and the settle stay outside
+  `catch_unwind`, documented at `load_one`: they return every rule violation, read error and
+  code-limit error as an `Err`, so a panic there is an engine bug that should fail the open.
+  Test `a_replay_past_the_code_limit_is_an_error`; must-fail: `intern` panics.
+- **L4:** the re-persist `debug_assert_eq!`s the writer-side `replayed` mark against
+  `last_mutation[table] > replay_from` (`Ready` carries its table). The decision stays on the
+  mark (equal by the per-writer filter). Must-fail: a mark set for every other timestamp fails
+  five recovery tests.
+- **L5:** a help checkpoint keeps a persisted entry of an earlier epoch too (subject to the M1
+  cap); `RepPersist::replay_from > 0` always names a file this engine wrote or loaded, and the
+  kept entry is sound across incarnations. Unit test updated (`a_help_checkpoint_never_writes`:
+  epoch 4 → keep); must-fail: requiring the epoch fails it.
+- **L6:** `EngineConfig::load_representations` documents that `false` is destructive: with a
+  re-persist every entry becomes `rebuild-required` and its file is retired; without one the
+  first checkpoint after the rebuild replaces the files.
+- **L7:** `IndexWriter::set_bit` takes the code and inserts the interned value
+  (`ValueCodes::value`), at every caller (build load, commit apply, replay, settle).
+  `IndexWriter::check_rules` asserts every value-map key shares its string with its code's
+  value (Text and Json). Test `a_re_added_value_is_the_interned_one` (a value loses its last bit
+  in replay and is put again with a fresh `Arc<str>`); must-fail: a copied key fails it and
+  three replay tests through `check_rules`.
 
 ## Review log
 
