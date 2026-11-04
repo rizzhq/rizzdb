@@ -52,6 +52,12 @@ pub(crate) trait SyncWriter: Send {
     fn attach(&mut self, locks: &LockStats, retired: &mut Retired, applied: Timestamp);
     /// For installs: downcast to the concrete writer.
     fn as_any_mut(&mut self) -> &mut dyn Any;
+    /// The root this writer last published (its state between commits, so the root at
+    /// `applied = visible_ts` in the commit section), for a checkpoint's write (Phase 14
+    /// spec, "Checkpoint decisions"); O(1). `None` for test writers.
+    fn persist_root(&self) -> Option<crate::persist::RepRoot> {
+        None
+    }
 }
 
 /// Old roots and writers, dropped after the commit mutex is released (`CommitGuard::drop`),
@@ -378,6 +384,12 @@ impl SyncReps {
             }
             None => false,
         }
+    }
+
+    /// The attached writer of `rep` (a representation is attached exactly while its writer
+    /// is here), for a checkpoint's capture.
+    pub fn get(&self, rep: RepId) -> Option<&dyn SyncWriter> {
+        self.writers.get(&rep).map(|w| &**w)
     }
 
     /// The attached writer of `rep`, for an install (downcast with `as_any_mut`).

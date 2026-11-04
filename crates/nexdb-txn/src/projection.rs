@@ -314,6 +314,18 @@ impl SyncWriter for ProjectionWriter {
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
         self
     }
+
+    /// The live generation as `publish` last published it (`Arc` clones; a follower is not
+    /// part of the published root).
+    fn persist_root(&self) -> Option<crate::persist::RepRoot> {
+        Some(crate::persist::RepRoot::Projection(std::sync::Arc::new(
+            ProjectionRoot {
+                delta: self.delta.root(),
+                lower: self.lower,
+                from_compaction: self.from_compaction,
+            },
+        )))
+    }
 }
 
 /// How the handover builds a projection: a segment at `Tb` and an empty generation.

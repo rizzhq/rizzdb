@@ -82,6 +82,13 @@ pub(crate) struct Catalog {
 pub(crate) struct Store {
     pub catalog: Catalog,
     pub tables: BTreeMap<TableId, Arc<dyn Authority>>,
+    /// Per table, the timestamp of the last commit that mutated it (Phase 14 spec, "Types and
+    /// interfaces"): stored (Relaxed) by [`Store::apply_commit`] in the commit section for every
+    /// commit, whatever the representations' lifecycles, and read by the checkpoint capture in
+    /// the commit section, so exact there. A checkpoint raises a persisted representation only
+    /// when its table's value is at or below the entry's `replay_from` (review finding 14-1).
+    /// Generalizes the full-state authorities' `last_mutation_ts` (13a) to every authority kind.
+    pub last_mutation: BTreeMap<TableId, std::sync::atomic::AtomicU64>,
 }
 
 impl Catalog {
@@ -227,7 +234,26 @@ impl Store {
     /// Adds a table and its authority (one store write hold, before publication).
     pub fn add_table(&mut self, entry: CatalogEntry, authority: Arc<dyn Authority>) {
         self.tables.insert(entry.def.id, authority);
+        self.last_mutation
+            .insert(entry.def.id, std::sync::atomic::AtomicU64::new(0));
         self.catalog.add_table(entry);
+    }
+
+    /// The timestamp of the last commit that mutated `table` (0 if none since the engine
+    /// started, or none replayed by its recovery).
+    pub fn last_mutation(&self, table: TableId) -> Timestamp {
+        Timestamp::new(
+            self.last_mutation
+                .get(&table)
+                .map_or(0, |t| t.load(std::sync::atomic::Ordering::Relaxed)),
+        )
+    }
+
+    /// Engine start after recovery: `table`'s last replayed mutation.
+    pub fn set_last_mutation(&self, table: TableId, ts: Timestamp) {
+        if let Some(t) = self.last_mutation.get(&table) {
+            t.store(ts.get(), std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     /// Commit step 5: applies a commit to every table's authority, an empty slice for tables
@@ -252,6 +278,9 @@ impl Store {
         for (table, authority) in &self.tables {
             let mutations = by_table.get(table).map_or(&[][..], Vec::as_slice);
             authority.apply(record.commit_ts, mutations);
+        }
+        for table in by_table.keys() {
+            self.set_last_mutation(*table, record.commit_ts);
         }
     }
 

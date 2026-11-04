@@ -61,6 +61,9 @@ pub(crate) struct EngineReplay<'a> {
     /// The upgrade path has no durable lease (its ids are leased by the re-persist).
     upgrading: bool,
     tables: BTreeMap<TableId, RecoveredTable>,
+    /// Per table, the last replayed commit that mutated it (Phase 14: the engine's
+    /// last-mutation timestamps start here; 0 for a table without one).
+    last_mutation: BTreeMap<TableId, Timestamp>,
 }
 
 impl<'a> EngineReplay<'a> {
@@ -120,6 +123,7 @@ impl<'a> EngineReplay<'a> {
             checkpointer,
             upgrading: plan.upgrading(),
             tables,
+            last_mutation: BTreeMap::new(),
         })
     }
 
@@ -224,6 +228,11 @@ impl ReplayTarget for EngineReplay<'_> {
 
     fn apply(&mut self, record: &CommitRecord, prevs: &[Option<OwnedPrev>]) -> Result<()> {
         let ts = record.commit_ts;
+        // Every mutation of a replayed record counts, also one only a derived component
+        // applies (Phase 14 routing): a persisted representation replays it.
+        for m in &record.mutations {
+            self.last_mutation.insert(m.table, ts);
+        }
         let mut by_table: BTreeMap<TableId, Vec<Applied<'_>>> = BTreeMap::new();
         for (m, p) in record.mutations.iter().zip(prevs) {
             if !self.applies(ts)(m.table) {
@@ -308,6 +317,7 @@ pub(crate) fn open(vfs: Arc<dyn Vfs>, mut config: EngineConfig) -> Result<Engine
         || replayed.torn_tail
         || plan.upgrading()
         || replayed.truncated.is_some();
+    let last_mutation = std::mem::take(&mut target.last_mutation);
     let tables: BTreeMap<TableId, TableAuthority> = target
         .tables
         .into_iter()
@@ -334,7 +344,28 @@ pub(crate) fn open(vfs: Arc<dyn Vfs>, mut config: EngineConfig) -> Result<Engine
                 }
             })
             .collect();
-        let capture = CheckpointCapture::for_recovery(header, history.clone(), captured);
+        // Phase 14 recovery step 5 until work item 6 loads representations: none is loaded,
+        // so every one is `rebuild-required` (the engine start rebuilds them through the
+        // handover).
+        let reps = header
+            .projections
+            .keys()
+            .map(|&p| nexdb_log::manifest::RepKey::Projection(p))
+            .chain(
+                header
+                    .indexes
+                    .keys()
+                    .map(|&i| nexdb_log::manifest::RepKey::Index(i)),
+            )
+            .map(|key| crate::persist::CapturedRep {
+                key,
+                decision: crate::persist::RepCapture::RebuildRequired,
+                epoch: 0,
+                persisted: crate::persist::PersistState::default(),
+                persist: None,
+            })
+            .collect();
+        let capture = CheckpointCapture::for_recovery(header, history.clone(), captured, reps);
         write_and_install(&manifest, &vfs, &capture, None)?;
     }
     plan.report.checkpointed = needed;
@@ -354,7 +385,7 @@ pub(crate) fn open(vfs: Arc<dyn Vfs>, mut config: EngineConfig) -> Result<Engine
     )?;
     config.durable.segment_size = segment_size;
     let durable = Durable::from_recovered(replayed.meta, wal.with_probe(probe), report);
-    Ok(EngineInner::from_parts(
+    let engine = EngineInner::from_parts(
         durable,
         checkpointer,
         history,
@@ -363,5 +394,14 @@ pub(crate) fn open(vfs: Arc<dyn Vfs>, mut config: EngineConfig) -> Result<Engine
         config,
         vfs,
         env,
-    ))
+    );
+    // Recovery step 7 (Phase 14): the tables' last-mutation timestamps start at the last
+    // replayed commit that mutated them. Every representation starts with `RepPersist` empty
+    // (none is loaded before work item 6), so its first attached capture writes.
+    let store = engine.store_read();
+    for (table, ts) in last_mutation {
+        store.set_last_mutation(table, ts);
+    }
+    drop(store);
+    Ok(engine)
 }

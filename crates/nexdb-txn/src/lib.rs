@@ -24,6 +24,7 @@ pub mod locks;
 mod loom_read_guard;
 mod lsm;
 mod pbitmap;
+mod persist;
 mod pmap;
 mod projection;
 mod recovery;
@@ -79,6 +80,7 @@ pub use nexdb_log::{InvalidRecordPolicy, Truncation};
 
 use crate::authority::{CheckpointTicket, ComponentEdit, ComponentFiles, lock_manifest};
 use crate::lsm::LsmAuthority;
+use crate::persist::{CapturedRep, RepCapture};
 use crate::reference::RefAuthority;
 
 /// `Unsupported` for an LSM table opened or created under `RowStorage::Reference`.
@@ -613,6 +615,8 @@ pub struct EngineInner {
     pub(crate) wal_appended: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// `wal_appended` at the last checkpoint capture (the checkpoint task's WAL-volume rule).
     pub(crate) checkpoint_wal_mark: std::sync::atomic::AtomicU64,
+    /// Steps of the last checkpoint capture (tables + representations; work-bound test).
+    capture_steps: std::sync::atomic::AtomicU64,
     /// Registered with the clock (`Clock::on_advance`): a `SimClock` move wakes stalled
     /// committers so they re-read the clock.
     _clock_wake: std::sync::Arc<dyn Fn() + Send + Sync>,
@@ -793,6 +797,7 @@ impl EngineInner {
             storage_tasks: std::sync::Mutex::new(Some(std::collections::BTreeMap::new())),
             wal_appended,
             checkpoint_wal_mark: std::sync::atomic::AtomicU64::new(0),
+            capture_steps: std::sync::atomic::AtomicU64::new(0),
             _clock_wake: clock_wake,
         }
     }
@@ -2182,23 +2187,36 @@ impl EngineInner {
     /// item 9: their entry is unchanged, so a reopen replays their memtable — at most about
     /// `1.5 × LsmConfig::checkpoint_wal_bytes` of WAL with the checkpoint task, plus a
     /// segment, the frames appended during a checkpoint and those in flight when the WAL
-    /// position is read, and at most `max_memtable_age` of commits; [`Self::checkpoint_flushing`] flushes every memtable). A
-    /// no-op when the current manifest is at `C` and no table is dirty. An error leaves the
-    /// engine usable and the previous manifest in force (ADR 0012); the files the attempt
-    /// created are retired.
+    /// position is read, and at most `max_memtable_age` of commits; [`Self::checkpoint_flushing`]
+    /// flushes every memtable). Every projection and index of the catalog at `C` gets its
+    /// derived entry by the Phase 14 decision table ("Checkpoint decisions"): an attached one
+    /// is written at `C` from its root, raised to `C` (its table unchanged since the entry) or
+    /// kept (changed, holding back less than `max(checkpoint_wal_bytes / 2, F)` of WAL); one
+    /// not attached at the capture becomes `rebuild-required` and releases the WAL it held
+    /// (Phase 14 invariant P2). A no-op when the current manifest is at `C`, no table is dirty
+    /// and no derived entry would change. An error leaves the engine usable and the previous
+    /// manifest in force (ADR 0012); the files the attempt created are retired.
     pub fn checkpoint(&self) -> Result<()> {
+        self.checkpoint_run_with(false)
+    }
+
+    /// [`Self::checkpoint`]; `flushing` forces a write of every changed attached
+    /// representation ([`Self::checkpoint_flushing`]).
+    fn checkpoint_run_with(&self, flushing: bool) -> Result<()> {
         let _rank = locks::ranked(locks::rank::CHECKPOINT_RUN);
         let _run = self
             .checkpoint_run
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.checkpoint_holding_run()
+        self.checkpoint_holding_run(flushing)
     }
 
     /// [`Self::checkpoint`] that first freezes the active memtable of every LSM table (one
-    /// maintenance-priority commit-section step each), so the checkpoint flushes them all:
-    /// without concurrent commits every component's `replay_from` reaches the checkpoint and a
-    /// reopen right after it replays no LSM memtable from the WAL. Commits that land between a
+    /// maintenance-priority commit-section step each), so the checkpoint flushes them all, and
+    /// that writes every changed attached projection and index (Phase 14 decision table): without
+    /// concurrent commits every component's `replay_from` reaches the checkpoint (a
+    /// representation not attached at the capture becomes `rebuild-required`, which holds no
+    /// WAL) and a reopen right after it replays nothing from the WAL. Commits that land between a
     /// table's freeze and the checkpoint's capture go to a new active memtable, which the
     /// checkpoint may keep in the WAL like a plain one (rule A; code review of item 9, L1), so
     /// under concurrent commits it bounds the replay as a plain checkpoint does, from the
@@ -2224,7 +2242,7 @@ impl EngineInner {
             };
             lsm.freeze();
         }
-        self.checkpoint()
+        self.checkpoint_run_with(true)
     }
 
     /// A stalled helper's checkpoint (ADR 0014 amendment 12): runs only if the checkpoint-run
@@ -2240,23 +2258,30 @@ impl EngineInner {
         };
         // Ranked once held: a thread holding the mutex already never gets here.
         let rank = locks::ranked(locks::rank::CHECKPOINT_RUN);
-        let result = still_needed().then(|| self.checkpoint_holding_run());
+        let result = still_needed().then(|| self.checkpoint_holding_run(false));
         drop(run);
         drop(rank);
         result
     }
 
     /// [`Self::checkpoint`] with the checkpoint-run mutex held.
-    fn checkpoint_holding_run(&self) -> Result<()> {
-        let capture = self.capture_checkpoint()?;
+    fn checkpoint_holding_run(&self, flushing: bool) -> Result<()> {
+        let capture = self.capture_checkpoint(flushing)?;
         {
             let (manifest, _rank) = lock_manifest(&self.manifest);
             let current = manifest.current();
+            // P0 rule, extended by 13a step 3 and Phase 14 ("No-op rule"): a checkpoint at an
+            // unchanged state is a no-op; a representation that attached since the manifest
+            // is written even without commits.
             if current.checkpoint_ts == capture.header.visible_ts
                 && current.system.file.is_some()
                 && capture.tables.iter().all(|t| !t.ticket.dirty)
+                && capture
+                    .reps
+                    .iter()
+                    .all(|r| derived_unchanged(r, current, capture.header.visible_ts))
             {
-                return Ok(()); // P0 rule: a checkpoint at an unchanged state is a no-op
+                return Ok(());
             }
         }
         let hook = self
@@ -2271,8 +2296,12 @@ impl EngineInner {
         result
     }
 
-    /// Checkpoint step 2 (commit section, O(tables + catalog), no I/O and no row work).
-    fn capture_checkpoint(&self) -> Result<CheckpointCapture> {
+    /// Checkpoint step 2 (commit section, O(tables + representations + catalog), no I/O and no
+    /// row work): the header, the catalog history, the pin, one ticket per table and one
+    /// decision per projection and index of the header (Phase 14 spec, "Checkpoint
+    /// decisions": the attached writers are the ones in `section.sync`; per representation one
+    /// root clone, one epoch load and the `RepPersist` and last-mutation loads).
+    fn capture_checkpoint(&self, flushing: bool) -> Result<CheckpointCapture> {
         let Some(mut section) = self.commit_section() else {
             return Err(Error::Poisoned);
         };
@@ -2281,10 +2310,9 @@ impl EngineInner {
             return Err(Error::Poisoned);
         }
         let header = section.durable.meta().clone();
-        self.checkpoint_wal_mark.store(
-            self.wal_appended.load(std::sync::atomic::Ordering::Relaxed),
-            std::sync::atomic::Ordering::Relaxed,
-        );
+        let wal_now = self.wal_appended.load(std::sync::atomic::Ordering::Relaxed);
+        self.checkpoint_wal_mark
+            .store(wal_now, std::sync::atomic::Ordering::Relaxed);
         let history = section.history.clone();
         debug_assert_eq!(
             history.version_at(header.visible_ts),
@@ -2311,10 +2339,91 @@ impl EngineInner {
                     ticket,
                 }
             })
-            .collect();
+            .collect::<Vec<_>>();
+        let reps = header
+            .projections
+            .iter()
+            .map(|(&p, (def, _))| (RepId::Projection(p), def.table))
+            .chain(
+                header
+                    .indexes
+                    .iter()
+                    .map(|(&i, (def, _))| (RepId::Index(i), def.table)),
+            )
+            .map(|(rep, table)| {
+                let key = persist::rep_key(rep);
+                let attached = section.sync.get(rep).and_then(|w| {
+                    let root = w.persist_root()?;
+                    let control = w.control();
+                    Some((root, control.epoch(), control.persist.clone()))
+                });
+                let Some((root, epoch, handle)) = attached else {
+                    // Not attached (also a representation without state yet): its handle is
+                    // looked up after the section.
+                    return CapturedRep {
+                        key,
+                        decision: RepCapture::RebuildRequired,
+                        epoch: 0,
+                        persisted: persist::PersistState::default(),
+                        persist: None,
+                    };
+                };
+                let persisted = handle.load();
+                let inputs = persist::Inputs {
+                    epoch,
+                    persisted,
+                    last_mut: store.last_mutation(table),
+                    flushing,
+                    wal_now,
+                    checkpoint_wal_bytes: self.config.lsm.checkpoint_wal_bytes,
+                };
+                let decision = match persist::decide(&inputs) {
+                    persist::Decided::Write => RepCapture::Write(root),
+                    persist::Decided::Raise => RepCapture::Raise,
+                    persist::Decided::Keep => RepCapture::Keep,
+                };
+                CapturedRep {
+                    key,
+                    decision,
+                    epoch,
+                    persisted,
+                    persist: Some(handle),
+                }
+            })
+            .collect::<Vec<_>>();
+        self.capture_steps.store(
+            u64::try_from(tables.len() + reps.len()).unwrap_or(u64::MAX),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         drop(store);
         drop(section);
-        Ok(CheckpointCapture::pinned(header, history, pin, tables))
+        let mut reps = reps;
+        for r in reps.iter_mut().filter(|r| r.persist.is_none()) {
+            r.persist = self.rep_persist(r.key);
+        }
+        Ok(CheckpointCapture::pinned(
+            header, history, pin, tables, reps, wal_now,
+        ))
+    }
+
+    /// A representation's [`persist::RepPersist`] (the map locks are leaves; taken after the
+    /// commit section).
+    fn rep_persist(&self, key: RepKey) -> Option<std::sync::Arc<persist::RepPersist>> {
+        match key {
+            RepKey::Projection(p) => self
+                .projection_state(p)
+                .map(|s| s.rep.control().persist.clone()),
+            RepKey::Index(i) => self.index_state(i).map(|s| s.rep.control().persist.clone()),
+        }
+    }
+
+    /// **Test only:** the steps of the last checkpoint capture in the commit section, one per
+    /// table and one per projection and index (Phase 14 exit criterion 8: O(tables +
+    /// representations), no row work).
+    #[doc(hidden)]
+    pub fn checkpoint_capture_steps(&self) -> u64 {
+        self.capture_steps
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// What the checkpointer wrote and deleted since open (bytes per file kind, installs,
@@ -2476,10 +2585,12 @@ fn load_component_rows(
 pub type CheckpointHook = std::sync::Arc<dyn Fn(&EngineInner) + Send + Sync>;
 
 /// Checkpoint steps 4–6 (the runtime checkpoint and recovery's re-persist): write the system
-/// file and the dirty tables' files, sync the directory, install the next manifest, then
-/// (manifest mutex still held) `installed` for every table, retire the replaced files and clean
-/// up. On an error the files this attempt created are retired and the previous manifest stays
-/// in force.
+/// file, the dirty tables' files and the files of the representations decided `Write`, sync
+/// the directory, install the next manifest (derived entries by the decisions, Phase 14), then
+/// (manifest mutex still held) `installed` for every table, each representation's
+/// `RepPersist` set to describe its installed entry, retire the replaced files and clean up.
+/// On an error the files this attempt created are retired, the previous manifest stays in
+/// force and no `RepPersist` changes.
 pub(crate) fn write_and_install(
     manifest: &std::sync::Mutex<Checkpointer>,
     vfs: &std::sync::Arc<dyn Vfs>,
@@ -2524,6 +2635,18 @@ fn install_capture(
             t.authority.write_checkpoint(&t.ticket, pin_ts, files)?,
         );
     }
+    // Phase 14 "Write": outside every engine lock but the manifest mutex's short `allocate`
+    // holds; the captured root keeps its generation alive until the write ends.
+    let mut written = std::collections::BTreeMap::new();
+    for r in &capture.reps {
+        if let RepCapture::Write(root) = &r.decision {
+            let id = files.allocate()?;
+            written.insert(
+                r.key,
+                persist::write_rep_file(files.vfs(), id, r.key, c, root)?,
+            );
+        }
+    }
     vfs.sync_dir()?;
 
     let (mut manifest, _rank) = lock_manifest(manifest_mutex);
@@ -2540,15 +2663,16 @@ fn install_capture(
             file: Some(system),
         },
         tables: std::collections::BTreeMap::new(),
-        derived: capture
-            .header
-            .projections
-            .keys()
-            .map(|&id| RepKey::Projection(id))
-            .chain(capture.header.indexes.keys().map(|&id| RepKey::Index(id)))
-            .map(|key| (key, DerivedState::RebuildRequired))
-            .collect(),
+        derived: std::collections::BTreeMap::new(),
     };
+    // The derived map from the decisions, applied to the entries current at install time
+    // (only checkpoints write derived entries, and they are serialized).
+    for r in &capture.reps {
+        let state = derived_entry(r, c, &previous, &written)
+            .map_err(|reason| corrupted(&name, format!("{:?}: {reason}", r.key)))?;
+        check_derived_file(&name, r.key, state, &previous, &created)?;
+        next.derived.insert(r.key, state);
+    }
     for t in &capture.tables {
         // Carried forward: for a full-state table no mutation was committed in
         // `(replay_from, C]` and `next_sequence` moves only with committed mutations, so its
@@ -2577,9 +2701,106 @@ fn install_capture(
     for t in &capture.tables {
         t.authority.installed(&manifest.current().tables[&t.id]);
     }
+    // Phase 14: `RepPersist` describes the installed entry (still under the manifest mutex).
+    // A representation rebuilt between the capture and here gets the capture's (old) epoch,
+    // so its next capture writes instead of raising.
+    let wal_now = capture.wal_now;
+    for r in &capture.reps {
+        let Some(handle) = &r.persist else {
+            continue; // recovery's re-persist: the engine start initializes it
+        };
+        match (&r.decision, written.get(&r.key)) {
+            (RepCapture::Write(_), Some(file)) => handle.set(persist::PersistState {
+                replay_from: c,
+                file_bytes: file.len,
+                replay_wal: wal_now,
+                epoch: r.epoch,
+            }),
+            (RepCapture::Raise, _) => handle.set(persist::PersistState {
+                replay_from: c,
+                replay_wal: wal_now,
+                epoch: r.epoch,
+                ..r.persisted
+            }),
+            (RepCapture::Keep, _) => {}
+            _ => handle.clear(),
+        }
+    }
     manifest.retire_replaced(&previous);
     manifest.cleanup();
     Ok(())
+}
+
+/// The derived entry a decision installs (Phase 14 decision table), relative to the current
+/// manifest's entry: `Write` at `c` with the file this checkpoint wrote; `Raise` to `c` with the
+/// current entry's file; `Keep` the current entry; `RebuildRequired` kind 4. `Raise` and
+/// `Keep` need the current entry to be the persisted one the capture read (an engine bug
+/// otherwise).
+fn derived_entry(
+    r: &CapturedRep,
+    c: Timestamp,
+    current: &ManifestV2,
+    written: &std::collections::BTreeMap<RepKey, nexdb_log::files::FileRef>,
+) -> std::result::Result<DerivedState, String> {
+    let entry = || match current.derived.get(&r.key) {
+        Some(DerivedState::Persisted(e)) if e.replay_from == r.persisted.replay_from => Ok(*e),
+        other => Err(format!(
+            "the capture read an entry at {} but the current manifest has {other:?}",
+            r.persisted.replay_from
+        )),
+    };
+    Ok(match &r.decision {
+        RepCapture::Write(_) => DerivedState::Persisted(nexdb_log::manifest::DerivedEntry {
+            replay_from: c,
+            file: *written.get(&r.key).ok_or("written file missing")?,
+        }),
+        RepCapture::Raise => DerivedState::Persisted(nexdb_log::manifest::DerivedEntry {
+            replay_from: c,
+            ..entry()?
+        }),
+        RepCapture::Keep => DerivedState::Persisted(entry()?),
+        RepCapture::RebuildRequired => DerivedState::RebuildRequired,
+    })
+}
+
+/// The no-op rule's per-representation part (Phase 14 spec, "No-op rule"): `Raise` or `Keep`
+/// leaving the entry unchanged, or `RebuildRequired` with a kind 4 entry already.
+fn derived_unchanged(r: &CapturedRep, current: &ManifestV2, c: Timestamp) -> bool {
+    match (&r.decision, current.derived.get(&r.key)) {
+        (RepCapture::Keep, Some(DerivedState::Persisted(_))) => true,
+        (RepCapture::Raise, Some(DerivedState::Persisted(e))) => e.replay_from == c,
+        (RepCapture::RebuildRequired, Some(DerivedState::RebuildRequired)) => true,
+        _ => false,
+    }
+}
+
+/// The install assertion for derived entries (Phase 14 spec, "Install"; release builds too):
+/// a kind 5 entry names a file of its kind that the current manifest references or that this
+/// checkpoint attempt created (review of item 3, L1: per attempt, not per checkpointer).
+fn check_derived_file(
+    manifest: &str,
+    key: RepKey,
+    state: DerivedState,
+    current: &ManifestV2,
+    created: &std::collections::BTreeSet<nexdb_log::files::FileId>,
+) -> Result<()> {
+    let DerivedState::Persisted(e) = state else {
+        return Ok(());
+    };
+    let kind = key.file_kind();
+    if created.contains(&e.file.id) || current.files().any(|(k, f)| k == kind && f == e.file) {
+        Ok(())
+    } else {
+        Err(corrupted(
+            manifest,
+            format!(
+                "{key:?}: file {} neither in the current manifest as {} nor written by this \
+                 checkpoint",
+                e.file.id.0,
+                kind.ext()
+            ),
+        ))
+    }
 }
 
 pub(crate) use capture::CheckpointCapture;
@@ -2592,6 +2813,7 @@ mod capture {
     use nexdb_log::{CatalogHistory, DurableMeta};
 
     use crate::CapturedTable;
+    use crate::persist::CapturedRep;
     use crate::registry::SnapshotPin;
 
     /// What a checkpoint captured in the commit section (or, for recovery's re-persist, from the
@@ -2605,6 +2827,10 @@ mod capture {
         pin: Option<SnapshotPin>,
         /// Every table of `header` with its authority and ticket.
         pub tables: Vec<CapturedTable>,
+        /// Every projection and index of `header` with its decision (Phase 14).
+        pub reps: Vec<CapturedRep>,
+        /// The WAL appended-bytes counter at the capture (`RepPersist::replay_wal`).
+        pub wal_now: u64,
     }
 
     impl CheckpointCapture {
@@ -2614,6 +2840,8 @@ mod capture {
             history: std::sync::Arc<CatalogHistory>,
             pin: SnapshotPin,
             tables: Vec<CapturedTable>,
+            reps: Vec<CapturedRep>,
+            wal_now: u64,
         ) -> Self {
             debug_assert_eq!(pin.ts(), header.visible_ts, "pinned at the checkpoint");
             Self {
@@ -2621,6 +2849,8 @@ mod capture {
                 history,
                 pin: Some(pin),
                 tables,
+                reps,
+                wal_now,
             }
         }
 
@@ -2639,12 +2869,15 @@ mod capture {
             header: DurableMeta,
             history: std::sync::Arc<CatalogHistory>,
             tables: Vec<CapturedTable>,
+            reps: Vec<CapturedRep>,
         ) -> Self {
             Self {
                 header,
                 history,
                 pin: None,
                 tables,
+                reps,
+                wal_now: 0,
             }
         }
     }
