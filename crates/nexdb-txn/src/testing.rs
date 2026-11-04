@@ -751,7 +751,7 @@ pub fn check_derived_files(
                 }
                 let values = loaded.values.len();
                 crate::index::LoadedIndexWriter::from_loaded(
-                    std::sync::Arc::new(crate::index::IndexShared::new(def.clone())),
+                    crate::sync::Arc::new(crate::index::IndexShared::new(def.clone())),
                     std::sync::Arc::default(),
                     expect.max_codes,
                     loaded,
