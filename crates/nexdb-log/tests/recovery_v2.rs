@@ -1309,6 +1309,42 @@ fn replay_routes_records_to_derived_components() {
         [10, 12, 15, 16, 17, 18]
     );
     assert_eq!(replayed.meta, expected.meta());
+    // A mixed record (item 3 review L3): t1 at 8, t0 at 14, the index on t0 at 9. Record 12
+    // (a put into t0 and a delete from t1) is validated and applied for t1 (its `prevs` name
+    // the deleted row) and reaches the index on t0 in the same apply (the engine side,
+    // `engine_recovery_loads_derived_components_at_every_point`, checks the index's content);
+    // 10 (t0 only) is derived-only and unvalidated.
+    let vfs = fixture(
+        &FixtureBuilder::new(records.clone())
+            .system_at(14)
+            .table_at(t(1), 8)
+            .derived_at(I0, 9),
+        1,
+    );
+    let (target, replayed) = route(&vfs, vec![(t(0), Timestamp::new(9))]);
+    assert_eq!(target.validated, [9, 12, 15, 16, 17, 18]);
+    // (`prevs` are `None` for inserts too: only 12's delete names a previous version.)
+    assert_eq!(
+        target.applied,
+        [
+            (9, true),
+            (10, true),
+            (12, false),
+            (15, true),
+            (16, true),
+            (17, true),
+            (18, true)
+        ]
+    );
+    let derived_only: Vec<u64> = target
+        .applied
+        .iter()
+        .filter(|a| !target.validated.contains(&a.0))
+        .map(|a| a.0)
+        .collect();
+    assert_eq!(derived_only, [10]);
+    assert_eq!(replayed.meta, expected.meta());
+    assert_eq!(target.inner.into_state(&replayed), expected);
 }
 
 /// A `MirroredDurable` over a database with persisted derived entries recovers the model,
@@ -1320,8 +1356,21 @@ fn a_full_state_recovery_releases_persisted_derived_entries() {
     let vfs = fixture(&derived_fixture(), 1);
     let db = open(&vfs).unwrap();
     assert_eq!(db.state(), &model(&records, 18));
-    assert!(db.recovery_report().checkpointed);
-    assert!(db.recovery_report().derived_loaded.is_empty());
+    let r = db.recovery_report().clone();
+    assert!(r.checkpointed);
+    // The kind 5 entries are components of the chosen manifest (system, three tables, two
+    // derived) and hold the WAL: replay starts after the lowest derived point (the index's 9),
+    // so records 10..=18 are read although every table is at 14.
+    assert_eq!(r.components, 1 + 3 + 2);
+    assert_eq!(r.min_replay_from, Timestamp::new(9));
+    assert_eq!(r.replayed, 9);
+    // The full-state wrapper never loads derived files (only the engine does, Phase 14 item 6),
+    // so its derived report fields stay empty.
+    assert!(r.derived_loaded.is_empty() && r.derived_rebuilt.is_empty());
+    assert_eq!(
+        (r.derived_bytes_read, r.derived_bytes_written, r.settle_rows),
+        (0, 0, 0)
+    );
     drop(db);
     let AnyManifest::V2(m) = newest(&vfs) else {
         panic!()

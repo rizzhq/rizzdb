@@ -106,6 +106,14 @@ impl Drop for InjectGuard {
     }
 }
 
+/// Runs `f` with the injection flag set to `inject` (cleared when `f` returns or unwinds): the
+/// commit-path apply and recovery's replay into loaded writers (Phase 14 step 3, reason
+/// "replay panic").
+pub(crate) fn with_injection<R>(inject: bool, f: impl FnOnce() -> R) -> R {
+    let _inject = InjectGuard::set(inject);
+    f()
+}
+
 /// Test hook (`EngineConfig::inject_rep_panic`): a writer calls this in the middle of its
 /// synchronous apply (after half of a record's mutations were appended, or for an index
 /// after the first path copy); it panics when the hook names this representation and commit.

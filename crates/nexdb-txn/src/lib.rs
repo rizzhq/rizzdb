@@ -19,6 +19,7 @@ mod executor;
 mod handover;
 mod index;
 mod index_file;
+mod loaded;
 pub mod locks;
 #[cfg(all(test, loom))]
 mod loom_read_guard;
@@ -214,7 +215,9 @@ pub struct EngineConfig {
     pub break_uniqueness: bool,
     /// **Test only:** panics inside that representation's synchronous apply of that commit,
     /// after half of its mutations were appended (Phase 11 spec, "Failure semantics"); the
-    /// representation is disconnected and rebuilt, the commit succeeds. Requires `panic =
+    /// representation is disconnected and rebuilt, the commit succeeds. At a timestamp that
+    /// recovery replays into a loaded representation (Phase 14), the replay apply panics and
+    /// the representation is rebuilt instead of attached ("replay panic"). Requires `panic =
     /// "unwind"` (the workspace default): under `abort` a representation panic aborts the
     /// process and recovery rebuilds the representation.
     #[doc(hidden)]
@@ -257,6 +260,12 @@ pub struct EngineConfig {
     pub row_storage: RowStorage,
     /// LSM settings (Phase 13b).
     pub lsm: LsmConfig,
+    /// **Measurement only:** load persisted projections and indexes at recovery (default
+    /// `true`, Phase 14). `false` treats every derived entry as `rebuild-required`: every
+    /// representation is rebuilt through the handover after open (exit criterion 3's
+    /// comparison).
+    #[doc(hidden)]
+    pub load_representations: bool,
 }
 
 impl Default for EngineConfig {
@@ -286,6 +295,7 @@ impl Default for EngineConfig {
             read_faults: None,
             row_storage: RowStorage::default(),
             lsm: LsmConfig::default(),
+            load_representations: true,
         }
     }
 }
@@ -317,6 +327,7 @@ impl std::fmt::Debug for EngineConfig {
             .field("read_faults", &self.read_faults)
             .field("row_storage", &self.row_storage)
             .field("lsm", &self.lsm)
+            .field("load_representations", &self.load_representations)
             .finish()
     }
 }
@@ -513,6 +524,7 @@ impl Engine {
             config,
             vfs,
             env,
+            loaded::Recovered::default(),
         )))
     }
 
@@ -663,16 +675,19 @@ impl EngineInner {
         mut config: EngineConfig,
         vfs: std::sync::Arc<dyn Vfs>,
         lsm_env: std::sync::Arc<lsm::LsmEnv>,
+        recovered: loaded::Recovered,
     ) -> Self {
-        // Recovery's re-persist is done (or the database was just created): durable flush
-        // installs may start (Phase 13b, review 13b-3.2).
+        let loaded::Recovered {
+            states,
+            attach,
+            last_mutation,
+        } = recovered;
         let mut lsm_tables = std::collections::BTreeMap::new();
         let mut authorities: std::collections::BTreeMap<TableId, std::sync::Arc<dyn Authority>> =
             authorities
                 .into_iter()
                 .map(|(id, t)| {
                     if let Some(l) = t.lsm {
-                        l.start_storage();
                         lsm_tables.insert(id, l);
                     }
                     (id, t.authority)
@@ -733,22 +748,61 @@ impl EngineInner {
             authorities.is_empty(),
             "every authority is a table of the history"
         );
+        // Phase 14 recovery step 7 (code review of item 5a, M1): the tables' last-mutation
+        // timestamps start at the last replayed commit that mutated them, before any storage
+        // task, checkpoint or `RepPersist` exists.
+        for (table, ts) in last_mutation {
+            store.set_last_mutation(table, ts);
+        }
+        // Recovery's re-persist is done (or the database was just created): durable flush
+        // installs may start (Phase 13b, review 13b-3.2).
+        for l in lsm_tables.values() {
+            l.start_storage();
+        }
         let visible = meta.visible_ts.get();
         let next_txn = meta.next_txn_id.get();
+        // The shared states recovery created (the loaded writers hold them), and new ones for
+        // representations created in the replayed tail (or every one after `create`).
+        let loaded::RepStates {
+            projections: mut recovered_projections,
+            indexes: mut recovered_indexes,
+            sync_stats,
+            index_stats,
+        } = states;
         let mut projections = std::collections::BTreeMap::new();
         for (def, _) in meta.projections.values() {
             let table = &meta.tables[&def.table].def;
-            projections.insert(
-                def.id,
-                std::sync::Arc::new(projection::ProjectionShared::new(def.clone(), table)),
-            );
+            let shared = recovered_projections.remove(&def.id).unwrap_or_else(|| {
+                std::sync::Arc::new(projection::ProjectionShared::new(def.clone(), table))
+            });
+            projections.insert(def.id, shared);
         }
         let indexes = meta
             .indexes
             .values()
-            .map(|(def, _)| (def.id, Arc::new(index::IndexShared::new(def.clone()))))
+            .map(|(def, _)| {
+                let shared = recovered_indexes
+                    .remove(&def.id)
+                    .unwrap_or_else(|| Arc::new(index::IndexShared::new(def.clone())));
+                (def.id, shared)
+            })
             .collect();
         let inject_rep_panic = config.inject_rep_panic;
+        // Phase 14 recovery step 7 (P4, ADR 0016 note): every loaded writer is attached before
+        // anything can commit, in the Phase 11 attach order (root → `Attached` → `applied =
+        // visible_ts`), with its `RepPersist` describing its entry in the current manifest
+        // (`replay_wal = 0`, the current epoch); no subscription, no catch-up.
+        let mut sync = synchronous::SyncReps::new(inject_rep_panic);
+        for (mut writer, persisted) in attach {
+            let control = writer.control();
+            control.persist.set(persist::PersistState {
+                epoch: control.epoch(),
+                ..persisted
+            });
+            writer.attach(&locks, &mut sync.retired, meta.visible_ts);
+            sync.insert(writer);
+        }
+        drop(sync.take_retired());
         let background = AtomicBool::new(config.executor.is_some());
         let executor = config.executor.take();
         let maintenance = meta
@@ -767,8 +821,8 @@ impl EngineInner {
             projections: RwLock::new(projections),
             projection_stats: ProjectionStats::default(),
             indexes: RwLock::new(indexes),
-            index_stats: std::sync::Arc::default(),
-            sync_stats: std::sync::Arc::default(),
+            index_stats,
+            sync_stats,
             anatomy: anatomy::AnatomyStats::default(),
             maintenance_waiting: std::sync::atomic::AtomicUsize::new(0),
             priority_gate: (std::sync::Mutex::new(()), std::sync::Condvar::new()),
@@ -777,7 +831,7 @@ impl EngineInner {
                 durable,
                 conflicts: conflict::ConflictTable::default(),
                 subscriptions: Vec::new(),
-                sync: synchronous::SyncReps::new(inject_rep_panic),
+                sync,
                 history,
             }),
             checkpoint_run: std::sync::Mutex::new(()),
@@ -2436,6 +2490,14 @@ impl EngineInner {
                 .map(|s| s.rep.control().persist.clone()),
             RepKey::Index(i) => self.index_state(i).map(|s| s.rep.control().persist.clone()),
         }
+    }
+
+    /// **Test only:** the table's last-mutation timestamp (Phase 14: the checkpoint capture's
+    /// `last_mut`; after recovery the last replayed commit that mutated it, code review of item
+    /// 5a, M1).
+    #[doc(hidden)]
+    pub fn table_last_mutation(&self, table: TableId) -> Timestamp {
+        self.store_read().last_mutation(table)
     }
 
     /// **Test only:** the steps of the last checkpoint capture in the commit section, one per

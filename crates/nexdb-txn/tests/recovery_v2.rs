@@ -1214,3 +1214,372 @@ fn reopen_equals_the_model_across_checkpoints_and_crashes() {
         }
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Persisted representations through the engine (Phase 14 work item 6)
+// ---------------------------------------------------------------------------------------------
+
+const I0: nexdb_log::manifest::RepKey = nexdb_log::manifest::RepKey::Index(IndexId::new(0));
+const P0: nexdb_log::manifest::RepKey =
+    nexdb_log::manifest::RepKey::Projection(ProjectionId::new(0));
+
+/// A builder writing real segment and index files (the model's representation at each
+/// entry's `written_at`).
+fn derived_builder(records: Vec<Record>) -> FixtureBuilder {
+    FixtureBuilder::new(records).derived_files(Arc::new(nexdb_txn::testing::write_derived_file))
+}
+
+/// The reasons criterion 5 never allows (a fallback that could hide a crash bug).
+fn assert_no_content_fallback(e: &Engine, what: &str) {
+    for (key, why) in &e.recovery_report().derived_rebuilt {
+        assert!(
+            !why.starts_with("file check")
+                && !why.starts_with("replay panic")
+                && !why.starts_with("settle read error"),
+            "{what}: {key:?} rebuilt: {why}"
+        );
+    }
+}
+
+/// Every representation of the catalog answers like the row store: the `loaded` ones at once
+/// (attached when `open` returned, no wait), the others after the handover rebuilt them.
+fn check_loaded_representations(e: &Engine, loaded: &[nexdb_log::manifest::RepKey], what: &str) {
+    use nexdb_log::manifest::RepKey;
+    let ts = e.visible_ts();
+    for key in loaded {
+        let (lifecycle, coverage) = match key {
+            RepKey::Projection(p) => (e.projection_lifecycle(*p), e.projection_coverage(*p)),
+            RepKey::Index(i) => (e.index_lifecycle(*i), e.index_coverage(*i)),
+        };
+        assert_eq!(
+            lifecycle,
+            Some(nexdb_txn::Lifecycle::Attached),
+            "{what}: {key:?}"
+        );
+        assert_eq!(coverage.map(|c| c.upper), Some(ts), "{what}: {key:?}");
+    }
+    let wait = std::time::Duration::from_secs(10);
+    let tx = e.begin_read_only();
+    if let Some(p) = tx.projection("p0") {
+        if !loaded.contains(&RepKey::Projection(p)) {
+            assert!(e.wait_for_coverage(p, ts, wait), "{what}: {p:?} rebuilt");
+        }
+        assert_eq!(
+            tx.scan_projection(p, None).unwrap(),
+            tx.scan_projected(p, None).unwrap(),
+            "{what}: {p:?}"
+        );
+    }
+    if let Some(i) = tx.index("i0") {
+        if !loaded.contains(&RepKey::Index(i)) {
+            assert!(e.wait_for_index(i, ts, wait), "{what}: {i:?} rebuilt");
+        }
+        for v in 0..10 {
+            let v = Value::Int64(v);
+            assert_eq!(
+                tx.index_lookup(i, &v).unwrap(),
+                tx.lookup_by_scan(i, &v).unwrap(),
+                "{what}: {i:?} lookup of {v:?}"
+            );
+        }
+    }
+}
+
+struct DerivedCase {
+    name: &'static str,
+    builder: FixtureBuilder,
+    loaded: Vec<nexdb_log::manifest::RepKey>,
+    rebuilt: Vec<(nexdb_log::manifest::RepKey, &'static str)>,
+}
+
+/// The recovery matrix with derived entries and real files (Phase 14 test plan), each with an
+/// empty and a torn tail: a derived component behind its table and the system (records only
+/// it applies; the mixed record 12 is validated and applied to t1 and only derived-applied to
+/// the index on t0: item 3 review L3), ahead of its table (rule A holding the table), at
+/// `checkpoint_ts`, raised (`written_at < replay_from`), kind 4, and created after the
+/// manifest.
+fn derived_matrix() -> Vec<DerivedCase> {
+    let b = || derived_builder(history());
+    let mut cases = vec![
+        DerivedCase {
+            name: "derived behind its table and the system, mixed record 12",
+            builder: b()
+                .system_at(14)
+                .table_at(t(1), 8)
+                .derived_at(I0, 9)
+                .derived_at(P0, 12),
+            loaded: vec![P0, I0],
+            rebuilt: vec![],
+        },
+        DerivedCase {
+            name: "derived ahead of its table (rule A)",
+            builder: b()
+                .system_at(14)
+                .table_at(t(0), 8)
+                .derived_at(I0, 12)
+                .derived_at(P0, 14),
+            loaded: vec![P0, I0],
+            rebuilt: vec![],
+        },
+        DerivedCase {
+            name: "derived at checkpoint_ts, raised entries",
+            builder: b()
+                .system_at(16)
+                .derived_carried(I0, 13, 15)
+                .derived_carried(P0, 16, 16),
+            loaded: vec![P0, I0],
+            rebuilt: vec![],
+        },
+        DerivedCase {
+            name: "kind 4 beside a persisted entry",
+            builder: b().system_at(14).derived_at(I0, 10),
+            loaded: vec![I0],
+            rebuilt: vec![(P0, "rebuild-required")],
+        },
+        DerivedCase {
+            name: "representation created after the manifest",
+            builder: b().system_at(10).derived_at(I0, 8),
+            loaded: vec![I0],
+            rebuilt: vec![(P0, "created in the tail")],
+        },
+    ];
+    let torn: Vec<DerivedCase> = cases
+        .iter()
+        .map(|c| DerivedCase {
+            name: c.name,
+            builder: c.builder.clone().torn_tail(5),
+            loaded: c.loaded.clone(),
+            rebuilt: c.rebuilt.clone(),
+        })
+        .collect();
+    cases.extend(torn);
+    cases
+}
+
+/// Exit criterion 3 on the matrix: the model state, the persisted representations loaded and
+/// attached at open, the others rebuilt with their reasons; the re-persist leaves every
+/// component at `visible_ts` and exactly the needed files; a second open loads them again and
+/// writes nothing.
+#[test]
+fn engine_recovery_loads_derived_components_at_every_point() {
+    let records = history();
+    for (n, case) in derived_matrix().into_iter().enumerate() {
+        let what = format!("{} ({})", case.name, if n >= 5 { "torn" } else { "whole" });
+        let vfs = fixture(&case.builder, 1);
+        let e = open(&vfs).unwrap();
+        let visible = e.visible_ts().get();
+        assert_eq!(state(&e), model(&records, visible), "{what}");
+        let r = e.recovery_report().clone();
+        assert_eq!(
+            r.derived_loaded, case.loaded,
+            "{what}: {:?}",
+            r.derived_rebuilt
+        );
+        let rebuilt: Vec<_> = r
+            .derived_rebuilt
+            .iter()
+            .map(|(k, why)| (*k, why.as_str()))
+            .collect();
+        assert_eq!(rebuilt, case.rebuilt, "{what}");
+        assert!(r.derived_bytes_read > 0, "{what}");
+        check_loaded_representations(&e, &case.loaded, &what);
+        assert_eq!(
+            e.current_manifest().min_replay_from(),
+            e.visible_ts(),
+            "{what}"
+        );
+        assert_exact_directory(&vfs, &e, &what);
+        drop(e);
+        let again = open(&vfs).unwrap();
+        let r = again.recovery_report().clone();
+        assert!(!r.checkpointed, "{what}: second open");
+        assert_eq!(r.derived_loaded, case.loaded, "{what}: second open");
+        check_loaded_representations(&again, &case.loaded, &what);
+    }
+}
+
+/// The derived matrix with a crash at every operation of the first recovery (loads, replay,
+/// settle, re-persist, finish): the crashed directory recovers to the model, never falls back
+/// for a file check, a replay panic or a settle read error (files are synced before a manifest
+/// names them), a second recovery writes nothing, and the next recovery that writes a manifest
+/// leaves exactly the needed files.
+#[test]
+fn engine_recovery_with_derived_components_crashed_at_every_operation() {
+    let records = history();
+    let mut ops = 0;
+    for case in derived_matrix() {
+        let opened = |vfs: &SimVfs| open(vfs).inspect(|e| assert_no_content_fallback(e, case.name));
+        let e = open(&fixture(&case.builder, 3)).unwrap();
+        let expected = model(&records, e.visible_ts().get());
+        drop(e);
+        ops += crash_every_operation(|| fixture(&case.builder, 3), opened, &expected);
+    }
+    eprintln!(
+        "{ops} crash points over {} derived cases",
+        derived_matrix().len()
+    );
+}
+
+/// 10 records: t0 at 1, an index on t0 at 3 and a projection on t0 at 4 (two representations
+/// on one table), then updates and deletes.
+fn two_rep_history() -> Vec<Record> {
+    vec![
+        catalog(1, 1, CatalogChange::CreateTable(def(0))),
+        commit(2, 1, vec![put(0, 0, 0, 0)]),
+        catalog(
+            3,
+            2,
+            CatalogChange::CreateIndex(IndexDef {
+                id: IndexId::new(0),
+                name: "i0".to_owned(),
+                table: t(0),
+                column: ColumnId::new(1),
+            }),
+        ),
+        catalog(
+            4,
+            3,
+            CatalogChange::CreateProjection(ProjectionDef {
+                id: ProjectionId::new(0),
+                name: "p0".to_owned(),
+                table: t(0),
+                columns: vec![ColumnId::new(1)],
+            }),
+        ),
+        commit(5, 3, vec![put(0, 1, 1, 1)]),
+        commit(6, 3, vec![put(0, 0, 0, 2)]),
+        commit(7, 3, vec![del(0, 1)]),
+        commit(8, 3, vec![put(0, 2, 2, 3)]),
+        commit(9, 3, vec![put(0, 3, 3, 1)]),
+        commit(10, 3, vec![put(0, 2, 2, 0)]),
+    ]
+}
+
+/// Per-writer filtering (item 3 review L3): two derived components on one table at different
+/// points (the index at 5, the projection at 8; the table at 9). A record is applied to a
+/// component only above its own `replay_from`: an injected panic at 7 for the projection never
+/// fires (the projection loads), at 9 it does ("replay panic"); at 7 for the index it does.
+/// Records 6–9 are derived-only (the table holds them).
+#[test]
+fn two_components_on_one_table_skip_what_their_files_hold() {
+    use nexdb_txn::RepId;
+    let records = two_rep_history();
+    let builder = derived_builder(records.clone())
+        .system_at(9)
+        .derived_at(I0, 5)
+        .derived_at(P0, 8);
+    for (inject, loaded, panicked) in [
+        (None, vec![P0, I0], None),
+        (
+            Some((RepId::Projection(ProjectionId::new(0)), 7)),
+            vec![P0, I0],
+            None,
+        ),
+        (
+            Some((RepId::Projection(ProjectionId::new(0)), 9)),
+            vec![I0],
+            Some(P0),
+        ),
+        (Some((RepId::Index(IndexId::new(0)), 7)), vec![P0], Some(I0)),
+        (
+            Some((RepId::Index(IndexId::new(0)), 10)),
+            vec![P0],
+            Some(I0),
+        ),
+    ] {
+        let what = format!("inject {inject:?}");
+        let vfs = fixture(&builder, 1);
+        let mut cfg = config(InvalidRecordPolicy::Fail, &[]);
+        cfg.inject_rep_panic = inject.map(|(rep, ts)| (rep, Timestamp::new(ts)));
+        let e = Engine::open(shared(&vfs), cfg).unwrap();
+        assert_eq!(state(&e), model(&records, 10), "{what}");
+        let r = e.recovery_report().clone();
+        assert_eq!(r.replayed, 5, "{what}: records 6..=10");
+        assert_eq!(r.derived_loaded, loaded, "{what}");
+        let rebuilt: Vec<_> = r.derived_rebuilt.iter().map(|(k, _)| *k).collect();
+        assert_eq!(rebuilt, panicked.into_iter().collect::<Vec<_>>(), "{what}");
+        assert!(
+            r.derived_rebuilt
+                .iter()
+                .all(|(_, why)| why.starts_with("replay panic")),
+            "{what}"
+        );
+        check_loaded_representations(&e, &loaded, &what);
+    }
+}
+
+/// A `StopBefore` (truncated) recovery with kind 5 entries (item 3 review L3): the derived
+/// components, at or below `checkpoint_ts`, are loaded and replayed up to `ts − 1`, re-persisted
+/// with the truncated state, and answer like the row store; a reopen loads them again.
+#[test]
+fn stop_before_with_persisted_derived_entries() {
+    let records = stop_records();
+    let vfs = fixture(
+        &derived_builder(records.clone())
+            .system_at(16)
+            .table_at(t(0), 12)
+            .derived_at(I0, 9)
+            .derived_at(P0, 14)
+            .records_per_segment(2),
+        5,
+    );
+    assert!(wal_corrupted(open(&vfs)).contains("delete of a missing row"));
+    let e = open_stop(&vfs).unwrap();
+    assert_eq!(state(&e), model(&records, 18));
+    let r = e.recovery_report().clone();
+    assert_eq!(
+        r.truncated.as_ref().map(|t| t.first_lost),
+        Some(Timestamp::new(19))
+    );
+    assert_eq!(r.derived_loaded, [P0, I0]);
+    assert!(r.derived_rebuilt.is_empty(), "{:?}", r.derived_rebuilt);
+    check_loaded_representations(&e, &[P0, I0], "truncated");
+    let m = e.current_manifest();
+    assert_eq!(m.min_replay_from(), Timestamp::new(18));
+    drop(e);
+    let e = open(&vfs).unwrap();
+    assert_eq!(e.recovery_report().derived_loaded, [P0, I0]);
+    check_loaded_representations(&e, &[P0, I0], "reopened");
+}
+
+/// S10 and X8 after replay: a file whose `next_sequence` is above the recovered table's (a
+/// crafted file: its rows are valid, its header names 100 more sequences than the table ever
+/// had) is dropped to rebuild ("file check"), the other loads, the open succeeds.
+#[test]
+fn a_file_sequence_above_the_recovered_table_rebuilds() {
+    for key in [P0, I0] {
+        let crafted = move |vfs: &dyn Vfs,
+                            id: nexdb_log::files::FileId,
+                            k: nexdb_log::manifest::RepKey,
+                            state: &DurableState| {
+            let mut state = state.clone();
+            if k == key {
+                for t in state.tables.values_mut() {
+                    t.next_sequence += 100;
+                }
+            }
+            nexdb_txn::testing::write_derived_file(vfs, id, k, &state)
+        };
+        let builder = FixtureBuilder::new(history())
+            .derived_files(Arc::new(crafted))
+            .system_at(14)
+            .derived_at(I0, 12)
+            .derived_at(P0, 12);
+        let e = open(&fixture(&builder, 1)).unwrap();
+        let r = e.recovery_report().clone();
+        assert_eq!(
+            r.derived_rebuilt.len(),
+            1,
+            "{key:?}: {:?}",
+            r.derived_rebuilt
+        );
+        let (k, why) = &r.derived_rebuilt[0];
+        let rule = if key == P0 { "S10" } else { "X8" };
+        assert!(
+            *k == key && why.starts_with(&format!("file check: {rule}: ")),
+            "{key:?}: {why}"
+        );
+        assert_eq!(r.derived_loaded.len(), 1);
+        check_loaded_representations(&e, &r.derived_loaded, &format!("{key:?}"));
+    }
+}

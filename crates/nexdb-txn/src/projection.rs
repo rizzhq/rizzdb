@@ -206,6 +206,107 @@ pub(crate) struct ProjectionWriter {
 }
 
 impl ProjectionWriter {
+    /// A loaded projection's private writer (Phase 14 recovery step 2): generation
+    /// `shared.next_generation()` over the segment loaded from its file at `t0 = replay_from`,
+    /// an empty delta, `lower = replay_from`. Replay appends to it ([`Self::apply_commit`]);
+    /// the engine start attaches it (P4).
+    pub(crate) fn loaded(
+        shared: std::sync::Arc<ProjectionShared>,
+        segment: Segment,
+        chunk_entries: usize,
+        work_batch: usize,
+        stats: std::sync::Arc<SyncStats>,
+    ) -> Self {
+        let lower = segment.t0();
+        let delta = DeltaWriter::new(
+            std::sync::Arc::new(segment),
+            shared.next_generation(),
+            chunk_entries,
+            work_batch,
+        );
+        Self {
+            shared,
+            delta,
+            lower,
+            from_compaction: false,
+            follower: None,
+            dropped: None,
+            stats,
+        }
+    }
+
+    /// Merges the delta's sorted runs by `policy` until none is due (Phase 14 recovery step 4:
+    /// replay seals runs without the task that merges them; spec review finding 14-28).
+    /// Private: nothing is published. Returns the merges installed.
+    pub(crate) fn merge_runs_private(&mut self, policy: nexdb_column::RunMergePolicy) -> usize {
+        let mut merges = 0;
+        while let Some(merged) = self.delta.root().merge_runs(policy) {
+            if !self.delta.install_merged_run(merged) {
+                break;
+            }
+            merges += 1;
+        }
+        merges
+    }
+
+    /// Appends the commit's versions of the projected table to the live generation (the
+    /// injection point after half of them), then to the follower under its own
+    /// `catch_unwind`: a follower panic drops only the follower (Phase 11 spec, step 4). The
+    /// commit-path apply and recovery's replay into a loaded writer (Phase 14 step 3).
+    pub(crate) fn apply_commit(&mut self, c: &nexdb_log::CommitRecord) {
+        let ts = c.commit_ts;
+        // Every version is newer than the generation's segment (a build at `Tb` catches up
+        // from `Tb + 1`; a loaded writer replays only records above its `replay_from`).
+        debug_assert!(
+            ts > self.delta.segment().t0(),
+            "{:?}: a commit at {ts} at or below the segment's T0 {}",
+            self.shared.rep_id(),
+            self.delta.segment().t0()
+        );
+        let def = &self.shared.def;
+        let versions: Vec<(RowId, Option<Vec<Value>>)> = c
+            .mutations
+            .iter()
+            .filter(|m| m.table == def.table)
+            .map(|m| {
+                let values = match &m.op {
+                    MutationOp::Put(row) => Some(project(&def.columns, row)),
+                    MutationOp::Delete => None,
+                };
+                (m.row_id, values)
+            })
+            .collect();
+        let seals = self.delta.seal_stats().seals;
+        for (i, (row, values)) in versions.iter().enumerate() {
+            if i == versions.len() / 2 {
+                injection_point();
+            }
+            self.delta.append(*row, ts, values.as_deref());
+        }
+        self.stats
+            .seals
+            .fetch_add(self.delta.seal_stats().seals - seals, Relaxed);
+        self.stats.max_seal.fetch_max(
+            u64::try_from(self.delta.seal_stats().max_sorted).unwrap_or(u64::MAX),
+            Relaxed,
+        );
+        if let Some(follower) = &mut self.follower {
+            #[cfg(test)]
+            let inject = self.shared.hooks.follower_panic.swap(false, Relaxed);
+            let appended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                #[cfg(test)]
+                assert!(!inject, "{}", crate::synchronous::INJECTED_PANIC);
+                for (row, values) in &versions {
+                    follower.delta.append(*row, ts, values.as_deref());
+                }
+            }));
+            if appended.is_err() {
+                self.dropped = self.follower.take().map(|f| f.delta);
+                self.stats.followers_dropped.fetch_add(1, Relaxed);
+            }
+        }
+    }
+
     fn root(&self) -> Arc<Root<ProjectionRoot>> {
         Arc::new(Root::Live(ProjectionRoot {
             delta: self.delta.root(),
@@ -248,51 +349,8 @@ impl SyncWriter for ProjectionWriter {
     /// injection point after half of them), then to the follower under its own
     /// `catch_unwind`: a follower panic drops only the follower (Phase 11 spec, step 4).
     fn apply_private(&mut self, record: &Record) {
-        let Record::Commit(c) = record else {
-            return;
-        };
-        let ts = c.commit_ts;
-        let def = &self.shared.def;
-        let versions: Vec<(RowId, Option<Vec<Value>>)> = c
-            .mutations
-            .iter()
-            .filter(|m| m.table == def.table)
-            .map(|m| {
-                let values = match &m.op {
-                    MutationOp::Put(row) => Some(project(&def.columns, row)),
-                    MutationOp::Delete => None,
-                };
-                (m.row_id, values)
-            })
-            .collect();
-        let seals = self.delta.seal_stats().seals;
-        for (i, (row, values)) in versions.iter().enumerate() {
-            if i == versions.len() / 2 {
-                injection_point();
-            }
-            self.delta.append(*row, ts, values.as_deref());
-        }
-        self.stats
-            .seals
-            .fetch_add(self.delta.seal_stats().seals - seals, Relaxed);
-        self.stats.max_seal.fetch_max(
-            u64::try_from(self.delta.seal_stats().max_sorted).unwrap_or(u64::MAX),
-            Relaxed,
-        );
-        if let Some(follower) = &mut self.follower {
-            #[cfg(test)]
-            let inject = self.shared.hooks.follower_panic.swap(false, Relaxed);
-            let appended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                #[cfg(test)]
-                assert!(!inject, "{}", crate::synchronous::INJECTED_PANIC);
-                for (row, values) in &versions {
-                    follower.delta.append(*row, ts, values.as_deref());
-                }
-            }));
-            if appended.is_err() {
-                self.dropped = self.follower.take().map(|f| f.delta);
-                self.stats.followers_dropped.fetch_add(1, Relaxed);
-            }
+        if let Record::Commit(c) = record {
+            self.apply_commit(c);
         }
     }
 

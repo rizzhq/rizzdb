@@ -20,7 +20,6 @@
 //! index state at its entry's `replay_from`.
 
 // The checkpoint write (Phase 14 item 5b) and recovery (item 6) are the production callers.
-#![cfg_attr(not(test), allow(dead_code))]
 
 use nexdb_core::{ColumnId, DataType, Error, IndexDef, IndexId, Result, TableId, Timestamp, Value};
 use nexdb_log::Vfs;

@@ -26,7 +26,7 @@ use nexdb_core::{
     Batch, ColumnId, Error, IndexDef, IndexId, PartitionId, ProjectionDef, Result, Row, RowId,
     SnapshotInterval, TableId, Timestamp, Value,
 };
-use nexdb_log::{MutationOp, Record, RowMutation};
+use nexdb_log::{CommitRecord, MutationOp, Record, RowMutation};
 
 use crate::EngineInner;
 use crate::authority::{Authority, RetainedValues};
@@ -400,7 +400,6 @@ impl LatestValues {
         Some(self.raw(seq)).filter(|code| *code != NONE && *code != UNKNOWN)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))] // recovery and checkpoints (Phase 14 items 5b, 6)
     /// Whether `seq`'s latest value is unresolved (a loaded D row before the settle).
     pub fn is_unknown(&self, seq: u64) -> bool {
         self.raw(seq) == UNKNOWN
@@ -413,7 +412,6 @@ impl LatestValues {
         self.put(seq, code.unwrap_or(NONE));
     }
 
-    #[cfg_attr(not(test), allow(dead_code))] // recovery and checkpoints (Phase 14 items 5b, 6)
     /// Marks `seq`'s latest value unresolved (the index file loader).
     pub fn set_unknown(&mut self, seq: u64) {
         self.put(seq, UNKNOWN);
@@ -901,10 +899,7 @@ impl IndexWriter {
 
     /// The replay-exact apply of one record ([`LoadedIndexWriter::apply_replay`]; only a
     /// loaded, unsettled writer runs it).
-    fn replay_exact(&mut self, record: &Record) {
-        let Record::Commit(c) = record else {
-            return;
-        };
+    fn replay_exact(&mut self, c: &CommitRecord) {
         let table = self.table;
         let mut first = true;
         for m in c.mutations.iter().filter(|m| m.table == table) {
@@ -1047,6 +1042,7 @@ impl IndexWriter {
 
     /// Heap bytes of the writer and its root (estimate, Phase 14 `representation_bytes`):
     /// [`IndexRoot::heap_bytes`] plus [`Self::tables_bytes`]. O(values + chunks).
+    #[cfg_attr(not(test), allow(dead_code))] // tests
     pub(crate) fn heap_bytes(&self) -> usize {
         self.root.heap_bytes() + self.tables_bytes()
     }
@@ -1062,8 +1058,8 @@ impl IndexWriter {
             + self.dirty_values.len() * 100
     }
 
-    #[cfg_attr(not(test), allow(dead_code))] // recovery and checkpoints (Phase 14 items 5b, 6)
     /// The root the writer would publish (the checkpoint's index file source).
+    #[cfg_attr(not(test), allow(dead_code))] // tests
     pub(crate) fn root(&self) -> &IndexRoot {
         &self.root
     }
@@ -1082,7 +1078,7 @@ pub(crate) struct LoadedIndexWriter {
     writer: IndexWriter,
 }
 
-#[cfg_attr(not(test), allow(dead_code))] // recovery and checkpoints (Phase 14 items 5b, 6)
+#[cfg_attr(not(test), allow(dead_code))] // `apply_replay`, `heap_bytes`, `root`: tests
 impl LoadedIndexWriter {
     /// A writer reconstructed from a decoded index file (Phase 14, "Index file", load): codes
     /// interned in value order, the bitmaps and D taken over, then the **inversion**: a row
@@ -1175,6 +1171,14 @@ impl LoadedIndexWriter {
     /// At the code limit (`ValueCodes::intern`); recovery replays under `catch_unwind` (reason
     /// "replay panic").
     pub(crate) fn apply_replay(&mut self, record: &Record) {
+        if let Record::Commit(c) = record {
+            self.writer.replay_exact(c);
+        }
+    }
+
+    /// [`Self::apply_replay`] of a commit record (recovery's replay target receives commit
+    /// records, Phase 14 recovery step 3).
+    pub(crate) fn apply_replay_commit(&mut self, record: &CommitRecord) {
         self.writer.replay_exact(record);
     }
 
@@ -1338,7 +1342,6 @@ pub(crate) fn exact_root<'a>(
 /// row has no bit beyond its codes (the check walks the value map).
 const ROW_CHECK_VALUES: usize = 256;
 
-#[cfg_attr(not(test), allow(dead_code))] // recovery (Phase 14 item 6)
 /// How [`IndexWriter::settle`] resolves unresolved latest values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SettlePath {
@@ -1352,7 +1355,6 @@ pub(crate) enum SettlePath {
     Scan,
 }
 
-#[cfg_attr(not(test), allow(dead_code))] // recovery (Phase 14 item 6)
 /// What [`IndexWriter::settle`] did (`RecoveryReport::settle_rows`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Settled {
