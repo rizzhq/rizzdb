@@ -649,6 +649,14 @@ visible_ts = C`) and reads its `RepShared::epoch`, its
   index the containers that commits path-copy meanwhile; counted in the estimate).
 - `wal_now` is the engine's WAL appended-bytes counter (13b `Durable::appended_counter`), read
   once per capture.
+- **Help checkpoints write no representation file** (code review of item 5b, M1; decided by
+  agent judgment, delegated 2026-11-02): a stalled committer's checkpoint (ADR 0014 amendment
+  12, inside `commit()`) turns a `Write` into `Keep` when the entry is a persisted one of the
+  current epoch, else into `RebuildRequired`; its other decisions are the table's. A
+  representation write takes 0.3–0.6 s per million projected rows (item 5b measurement), which
+  a committer must not wait for; the next regular checkpoint writes. A kept entry may then hold
+  the WAL beyond criterion 4c's bound until that checkpoint (the bound assumes the checkpoint
+  task, which help checkpoints only occur without).
 - **Write** (step 4, outside every engine lock but the manifest mutex in short holds for
   `allocate`, the checkpoint pin held): projection — `write_segment_file(vfs, id, &header,
   &root.delta)` with `header = SegmentFileExpect::for_projection(def, table, config.block_rows)
@@ -663,7 +671,11 @@ visible_ts = C`) and reads its `RepShared::epoch`, its
   `IndexRoot`: values in `PMap` order, each `PBitmap`'s chunks serialized with `serialize_into`,
   D's `PBitmap` the same way (already ordered by sequence; no sort, no timestamps). No authority
   read, no root cell or writer access. Each writer syncs its file; the checkpoint's one
-  `sync_dir` covers them.
+  `sync_dir` covers them. The checkpoint's maintenance pin at `C` is held for the whole write
+  (hundreds of milliseconds per million rows), so GC, prunes and compactions cannot move their
+  horizons past `C` meanwhile; no commit waits for it (code review of item 5b, L5). Both writers
+  report their largest buffer to `CheckpointStats::max_buffered` (the segment writer's 1 MiB
+  buffer, or a larger piece it appended at once; L6).
 - **Install** (step 5, manifest mutex): the derived map of `next` is built from the decisions as
   in the table, applied to the entries **current at install time** (a concurrent install never
   changes derived entries: only checkpoints write them, and checkpoints are serialized by the
@@ -911,7 +923,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer
 | 3 | `nexdb-log`: manifest kind 5 (`DerivedState::Persisted`, decode rules), `min_replay_from`/`files()`/`retire_replaced` with derived files, `FileKind::Segment` and `FileKind::Index`, plan checks, `ReplayTarget::derived_replay_from` and replay routing, lease term, `RecoveryReport` fields; `FixtureBuilder` writes derived entries and files | Manifest tests (exit 1, manifest part); routing unit tests (record applied only to derived; validated only for tables); retention unit test (exit 4a) | — | Implemented | `14ebff1` |
 | 4 | Index file and writer reconstruction (`nexdb-txn`): write from `IndexRoot`, `IndexWriter::from_file` (X1–X10, inversion, `UNKNOWN`), replay-exact apply, end-of-replay settle (point reads and ordered-scan paths); `check_writer` strengthened (bits of a D row = its dirty codes; clean rows exact) and the debug assertion; index `heap_bytes` | Index-file round trip and corruption tests (exit 1, index part); replay-exact + settle proptest; settle-path equivalence | 3 | Reviewed | `0997e19`; review `9f1b7ef`, docs commit "Phase 14 item 4 reviewed" |
 | 5a | Engine checkpoint decisions and install: per-table last-mutation timestamps, `RepPersist` with epoch, the capture over `section.sync`, the decision table, install of the derived map (install check, `RepPersist` update, retirement), no-op rule, `checkpoint_flushing` | Decision-table tests (exit 2) with stub writes; work-bound test (exit 8, CI part); retention tests 4b, 4c | 3 | Reviewed | `04428c2`, `b515649`, docs commit "Phase 14 item 5a implemented" (item 3 review fixes: `1ea4e4a`); review `7c9d8b6`, `5e9dc02`, docs commit "Phase 14 item 5a reviewed" |
-| 5b | Representation file writes in the checkpoint (projection from `merge_cursor`, index file), `CheckpointStats` per kind, `Engine::representation_bytes`, content-equality hook in the interleaving tests | Content equality (exit 2); `CheckpointStats` vs files on disk with concurrent commits; `representation_bytes` vs the counting allocator | 2, 4, 5a | Implemented | `57b6a46`, `19a12ed`, docs commit "Phase 14 item 5b implemented" (item 5a review fixes: `7c9d8b6`) |
+| 5b | Representation file writes in the checkpoint (projection from `merge_cursor`, index file), `CheckpointStats` per kind, `Engine::representation_bytes`, content-equality hook in the interleaving tests | Content equality (exit 2); `CheckpointStats` vs files on disk with concurrent commits; `representation_bytes` vs the counting allocator | 2, 4, 5a | Reviewed | `57b6a46`, `19a12ed`, docs commit "Phase 14 item 5b implemented" (item 5a review fixes: `7c9d8b6`); review `4f02b38`, docs commit "Phase 14 item 5b reviewed" |
 | 6 | Engine recovery: open derived components (load, P3 fallbacks, `load_representations`), replay into private loaded writers under `catch_unwind`, end-replay order (authorities, then index settle), re-persist `RepCapture`s before `finish`, attach at engine start, report fields | Exit-3 open tests (every fallback case); raise-across-incarnations test; recovery matrix with derived fixtures, including retention 4d (both rule-A orders); differential suites with reopen steps | 5b | Implemented | `70f9d39`, docs commit "Phase 14 item 6 implemented" (carried findings: 5a review M1 and L3, item 3 review L3) |
 | 7 | Harnesses and first measurement of every measured criterion (one run each, before the campaign): `nexdb-memory larger-than-memory --representations` (build stage, third reader, verification of representations, `representation_bytes` per sample), `nexdb-experiment recovery --storage lsm` loaded vs rebuild (plus the large-D run), write amplification 600 s, latency 60 s; results compared with the spec's estimates in the implementation notes (a miss stops the phase for a spec amendment, 13b retro) | One run of each with figures and the estimate comparison recorded | 6 | Pending | |
 | 8 | Crash and retention campaign: crash at every operation (exit 5 cases), crash-loop harness asserting loaded representations and content equality, crash loop 20/20 over seeds 1–10, process-kill 20/20, `NEXDB_LSM_TINY` suite, 13b-database fixture test | Exit 4, 5, 9 (crash and regression parts) | 6 | Pending | |
@@ -1635,6 +1647,67 @@ unless the spec fixed it.
   write matches item 2's 311–342 ms for a segment of this shape (the delta of 50 entries adds
   nothing measurable). Both run outside every engine lock.
 
+**Item 5b review fixes** (`4f02b38`, `Work-Item: phase-14/review`; Review log rows of item 5b).
+Each is decided by agent judgment (delegated 2026-11-02) where the finding left a choice.
+
+- **M1, help checkpoints:** verified: `help` (`storage.rs`) → `try_checkpoint` →
+  `checkpoint_holding_run` captured like a plain checkpoint, so a stalled committer wrote
+  representation files inside `commit()`. `CheckpointKind::{Plain, Flushing, Help}` replaces the
+  `flushing` flag; `persist::decide_capture` downgrades a help checkpoint's `Write` (Keep for a
+  persisted entry of the current epoch, else `RebuildRequired`; "Checkpoint decisions"). **The
+  checkpoint task's install is not split** from its representation writes: 13a step 5 and this
+  spec install one manifest per capture (the system file, every table entry and every derived
+  entry at one `C`), and an install of the table part before the writes would be a second
+  manifest at the same `C` with its own crash points and no-op rule — a protocol change, not a
+  fix. So with an executor, runs flushed meanwhile are named after the representation writes;
+  item 7's latency run measures that path (with the large L1 projection), and the help path
+  without an executor is covered by the downgrade. ADR 0014 gets an amendment note. Tests:
+  `persist::tests::a_help_checkpoint_never_writes`;
+  `lsm_storage::a_help_checkpoint_writes_no_representation_file` (no executor, tiny memtables:
+  (a) the representations on the stalled entry-less table, never persisted: help checkpoints
+  install kind 4 and no `.seg`/`.idx` exists; (b) persisted representations on a table changed
+  past a 1 KiB `checkpoint_wal_bytes` while another, entry-less table stalls: help checkpoints
+  keep both entries and write no segment or index bytes; then `checkpoint_flushing` writes
+  both). Must-fail: a capture that ignores the kind fails (b).
+- **L1:** `write_and_install` keeps the attempt's `ComponentFiles` in a drop guard (`Attempt`)
+  that retires every file it created unless `install_capture` set `installed` right after
+  `Checkpointer::install` (an error or a panic unwinding through a write). Test
+  `a_panicking_checkpoint_retires_the_files_it_created` (the checkpoint hook panics before the
+  index write; the attempt's system, table and segment files are orphans, and the next
+  checkpoint's cleanup deletes them); must-fail: the guard set as installed keeps the orphans.
+- **L2:** `CheckpointStats::derived_mismatches` (`Checkpointer::note_derived_mismatch`) counts the
+  5a L4 release fallback (before its `debug_assert!`); asserted 0 in
+  `checkpoint_files_equal_the_validated_state`, `commits_between_checkpoint_chunks`, the
+  `CheckpointStats` test, the help test and after every crash-loop round (before the crash and
+  after the recovery's re-persist); `a_persist_mismatch_falls_back_to_rebuild_required_then_writes`
+  asserts it is 1 in release builds.
+- **L3:** verified: a value's string was counted by `IndexRoot::heap_bytes` (`value_heap`) and
+  again by the writer's `ValueCodes::string_bytes` (one `Arc<str>`). `IndexRoot::heap_bytes` no
+  longer counts strings; a string shared with rows held in memory (the reference authority) is
+  still counted, documented as an upper bound. `nexdb-memory rep-bytes` adds `tags (id, name)`
+  with an index on `name` (every name distinct): at 100 000 rows 50 515 / 47 265 KiB (1.069; it
+  was 52 468 KiB, 1.110 before the fix); `items` index 1.011 (was 1.015), projection 1.018. The
+  ±25 % self-test could not fail on the double count (no must-fail).
+- **L4:** `ShadowValidator::mutated_in(table, row, after, upto)` and
+  `testing::check_derived_files_with(.., mutated_in)`: every row of an index file's D must have
+  a committed version in `(lower, written_at]` (`None` from a validator without the history
+  skips it); used by `checkpoint_files_equal_the_validated_state` (with the validators of
+  earlier opens) and the `CheckpointStats` test; the unused `seen` map is gone. Must-fail
+  (sanity of the check, not the race): an empty interval `(written_at, written_at]` fails the
+  checkpoint test. The race the finding names (a root taken after `C` with an update of a
+  clean row under a held snapshot: the row is in D with the new bit) was not re-run by hand
+  (it needs the capture surgery of item 5b's hand check): such a row's only version above
+  `lower` is the update after `C`, so it has none in `(lower, written_at]` and is rejected. If
+  the row also changed in `(lower, C]`, the extra bit stays undetected, and is harmless: a row
+  of D may hold a superset of bits (ADR 0008, Phase 7c amendment), so the file is still a
+  valid state at `C` (P1).
+- **L5:** stated under "Checkpoint decisions", Write: the maintenance pin is held for the whole
+  write.
+- **L6:** `SegmentWriteStats::max_buffered` (the writer's 1 MiB buffer capacity, or a larger
+  piece appended at once) and `write_index_file_buffered` (the index writer's buffer capacity)
+  go to `ComponentFiles::note_buffered`, so `CheckpointStats::max_buffered` includes them;
+  asserted ≥ 1 MiB after a checkpoint that writes a segment (must-fail: not noting it).
+
 **Item 6** (`70f9d39`). Each point below is decided by agent judgment (delegated 2026-11-02)
 unless the spec fixed it.
 
@@ -1828,6 +1901,13 @@ unless the spec fixed it.
 | 5a | agent code review (carried into item 6) | M1 (medium) `set_last_mutation` runs after `EngineInner::from_parts` while `start_storage` may already run, so a capture could read `last_mut = 0` and raise a stale file once loaded writers attach with `replay_from = R` (`recovery.rs` ~388–405) | Verified: latent, not reachable (whenever replay applied anything the re-persist puts every loaded entry at `visible_ts`, so a raise on `last_mut = 0` is correct; without replay every value is 0). Fixed in `70f9d39` anyway: the replayed map goes into `from_parts` and is set while the store is built, `start_storage` after it, before any `RepPersist` is set; `Store::set_last_mutation` is a `fetch_max`; tests `a_tail_mutation_is_written_in_both_rule_a_orders` and `last_mutation_after_recovery_without_a_tail` (must-fail checked) |
 | 5a | agent code review (carried into item 6) | L3 (low) no test of a mutation in the WAL tail, a reopen, and the next checkpoint writing (not raising), in both LSM rule-A orders | Fixed in `70f9d39`: `a_tail_mutation_is_written_in_both_rule_a_orders` (table held below the representations, and representations kept below the table; the re-persist writes, a commit to another table raises, one to the table writes; exit 4d), must-fail checked |
 | 3 | agent code review (carried into item 6) | L3 (low) missing tests: a mixed record (validated for one table, derived-only for another's representation), a `StopBefore` recovery with kind 5 entries, per-writer filtering with two components on one table at different points; the vacuous `derived_loaded.is_empty()` in `nexdb-log/tests/recovery_v2.rs` ~1324 | Fixed in `70f9d39`: the mixed record in the `nexdb-log` routing test and the engine matrix (index content), `stop_before_with_persisted_derived_entries`, `two_components_on_one_table_skip_what_their_files_hold` (filter observed through injected panics below and above each point; must-fail checked); the full-state test checks `components`, `min_replay_from` and `replayed` |
+| 5b | agent code review | M1 (medium) a stalled committer's help checkpoint (`storage.rs` ~734–755 → `try_checkpoint` → `checkpoint_holding_run` → the representation write loop) writes representation files inside `commit()` (0.3–0.6 s per 1 M-row projection); with an executor the checkpoint task names frozen runs only after every representation file is written | Verified. Fixed in `4f02b38` as decided by the main session (agent judgment, delegated 2026-11-02): help checkpoints never write representation files (`Write` → `Keep` for a persisted entry of the current epoch, else `RebuildRequired`; the next regular checkpoint writes); tests `a_help_checkpoint_writes_no_representation_file` (two shapes, must-fail checked) and `a_help_checkpoint_never_writes`. The checkpoint task's install is not split from the writes: one manifest per capture is the 13a/Phase 14 protocol, a split is a design change; item 7's latency run measures it with the L1 projection. Spec ("Checkpoint decisions", item 5b review-fix notes) and ADR 0014 amendment note updated |
+| 5b | agent code review | L1 (low) a panic mid-write orphans the attempt's files until restart (`write_and_install` retires `files.created()` only on `Err`) | Verified. Fixed in `4f02b38`: drop guard `Attempt` retires them unless the install completed; test `a_panicking_checkpoint_retires_the_files_it_created`, must-fail checked |
+| 5b | agent code review | L2 (low) the 5a L4 release fallback is silent (`lib.rs` ~2777–2790) | Fixed in `4f02b38`: `CheckpointStats::derived_mismatches`, asserted 0 in the content-equality tests, the `CheckpointStats` test and the crash loop; 1 in the release fallback test |
+| 5b | agent code review | L3 (low) `representation_bytes` double-counts index strings (`ValueCodes::string_bytes` and `value_heap` in `IndexRoot::heap_bytes`, one `Arc<str>`); strings shared with table rows are counted | Verified (1.110 of the allocator for a unique Text index at 100 000 rows). Fixed in `4f02b38`: `IndexRoot::heap_bytes` counts no strings (1.069); strings shared with resident rows documented as an upper bound; `nexdb-memory rep-bytes` gains the high-cardinality Text index |
+| 5b | agent code review | L4 (low) `check_derived_files` cannot catch an index root taken after `C` when only updates race; unused `seen` (`testing.rs` ~690–750) | Fixed in `4f02b38`: `check_derived_files_with` + `ShadowValidator::mutated_in` require a committed version in `(lower, written_at]` for every row of D, used by the checkpoint and `CheckpointStats` tests; `seen` removed; sanity must-fail checked |
+| 5b | agent code review | L5 (low) the maintenance pin is held for the whole representation write, delaying GC, prune and compaction horizons | Documented in `4f02b38`'s docs commit (spec, "Checkpoint decisions", Write); no commit waits for it |
+| 5b | agent code review | L6 (low) the segment writer's buffer is not reported to `max_buffered` (`persist.rs` ~216) | Fixed in `4f02b38`: `SegmentWriteStats::max_buffered` and `write_index_file_buffered` go to `note_buffered`; asserted ≥ 1 MiB, must-fail checked |
 
 ## Retro
 

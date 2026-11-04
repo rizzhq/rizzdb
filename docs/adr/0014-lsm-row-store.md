@@ -124,3 +124,14 @@ tree after small flushes. Decided by agent judgment (delegated 2026-11-02), spec
     of Phase 13b item 9 (M1):* traffic is per tree (the tree's part of the memtables holds
     entries), and "at most `l0_trigger − 1` flushes" counts the tree's own flushes; a tree
     without flushes has no traffic and is pushed down as before.
+
+### Amendment note (code review of Phase 14 item 5b, 2026-11-04)
+
+Amendment 12's helper checkpoint is a full engine checkpoint, so since Phase 14 it would also
+write the files of changed projections and indexes (0.3–0.6 s per million projected rows)
+inside `commit()`. Decided by agent judgment (delegated 2026-11-02), specified in the [Phase 14
+spec](../specs/phase-14-persisted-representations.md) ("Checkpoint decisions"): a helper's
+checkpoint never writes a representation file; it keeps a persisted entry of the current
+incarnation (which keeps holding the WAL after it) or turns the representation
+`rebuild-required`, and the next regular checkpoint writes it. The helper's cost is then the
+table part of the checkpoint, as before Phase 14.
