@@ -35,6 +35,8 @@ const KIND_DERIVED: u8 = 4;
 const KIND_PERSISTED: u8 = 5;
 /// The highest entry kind this binary knows.
 const KIND_LAST: u8 = KIND_PERSISTED;
+/// The only `state` of a kind 4 entry (`rebuild-required`).
+const DERIVED_STATE_REBUILD_REQUIRED: u8 = 1;
 /// Fixed part of a manifest: magic, `n`, `checkpoint_ts`, `next_file_id`, `entry_count`.
 const FIXED_LEN: usize = 8 + 8 + 8 + 8 + 4;
 const FILE_REF_LEN: usize = 8 + 8 + 4;
@@ -449,8 +451,10 @@ impl AnyManifest {
 }
 
 /// The entry framing (kind, `kind_version`, `body_len`) of a CRC-valid format 2 body: the
-/// first entry with an unknown kind or `kind_version`, if any. Framing errors are left to the
-/// full decode (invalid).
+/// first entry with an unknown kind or `kind_version`, or a derived entry (kind 4 or 5) with an
+/// unknown `rep` or a kind 4 entry with an unknown `state`, if any: a newer binary may add a
+/// representation or a derived state without a new kind, so these are unsupported too (review
+/// of Phase 14 item 3, L2). Framing errors are left to the full decode (invalid).
 fn unsupported_entry(body: &[u8]) -> Option<String> {
     let mut r = Reader::new(body.get(FIXED_LEN - 4..)?);
     let count = r.u32().ok()?;
@@ -458,7 +462,7 @@ fn unsupported_entry(body: &[u8]) -> Option<String> {
         let kind = r.u8().ok()?;
         let kind_version = r.u8().ok()?;
         let len = r.u32().ok()? as usize;
-        r.bytes(len).ok()?;
+        let entry = r.bytes(len).ok()?;
         if !(KIND_SYSTEM..=KIND_LAST).contains(&kind) {
             return Some(format!("entry {i}: unknown kind {kind}"));
         }
@@ -466,6 +470,20 @@ fn unsupported_entry(body: &[u8]) -> Option<String> {
             return Some(format!(
                 "entry {i}: unknown kind_version {kind_version} of kind {kind}"
             ));
+        }
+        if kind == KIND_DERIVED || kind == KIND_PERSISTED {
+            // Body: `rep: u8 | id: u32 | ...`; kind 4 then `state: u8`.
+            if let Some(&rep) = entry.first()
+                && RepKey::decode(rep, 0).is_err()
+            {
+                return Some(format!("entry {i}: derived entry: unknown rep {rep}"));
+            }
+            if kind == KIND_DERIVED
+                && let Some(&state) = entry.get(5)
+                && state != DERIVED_STATE_REBUILD_REQUIRED
+            {
+                return Some(format!("entry {i}: derived entry: unknown state {state}"));
+            }
         }
     }
     None
@@ -709,7 +727,7 @@ impl ManifestV2 {
             body.u32(id);
             let kind = match state {
                 DerivedState::RebuildRequired => {
-                    body.u8(1);
+                    body.u8(DERIVED_STATE_REBUILD_REQUIRED);
                     KIND_DERIVED
                 }
                 DerivedState::Persisted(e) => {
@@ -843,7 +861,7 @@ impl ManifestV2 {
                     let id = b.u32().map_err(at)?;
                     let state = if kind == KIND_DERIVED {
                         match b.u8().map_err(at)? {
-                            1 => DerivedState::RebuildRequired,
+                            DERIVED_STATE_REBUILD_REQUIRED => DerivedState::RebuildRequired,
                             s => return Err(at(format!("derived entry: unknown state {s}"))),
                         }
                     } else {

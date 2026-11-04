@@ -1081,11 +1081,20 @@ unless the spec fixed it.
   `StopBefore`; its value is unchanged by derived entries, P3). `files()` lists derived files
   after the table files, in key order. The kind 5 rule `replay_from ≤ checkpoint_ts` is checked
   by `validate`, so `encode` refuses such a manifest too; the file id rules come from the
-  existing check over `files()`. Kind 6 and above are `Unsupported`.
-- **Install check:** no new code. `Checkpointer::install` already checks every file of
-  `next.files()` (referenced unchanged, or allocated by this checkpointer and listed), which now
-  includes derived files; `retire_replaced` retires a derived file whose entry was rewritten or
-  turned `rebuild-required`. `CheckpointStats::{segment_bytes, index_bytes}` are counted by the
+  existing check over `files()`. Kind 6 and above are `Unsupported`, and so is a kind 4 or 5
+  entry with an unknown `rep` or a kind 4 entry with an unknown `state` (review L2: a newer
+  binary may add a representation or a derived state within the known kinds; `decode_checked`
+  still names the rule).
+- **Install check:** `Checkpointer::install` checks every file of `next.files()`, which now
+  includes derived files: referenced unchanged **with the same kind** (review L1), or allocated
+  by this checkpointer and listed. It stays "allocated by this checkpointer", not "created by
+  this checkpoint attempt" (review L1, decided by agent judgment (delegated 2026-11-02)): LSM
+  flushes allocate run ids between installs, and a run flushed while one checkpoint installs is
+  named by the next one, so the checkpointer cannot tell attempts apart. The per-attempt rule
+  for derived files is the engine's install check of item 5a (`check_derived_file`: a kind 5
+  entry names a file of its kind that the current manifest references or that the attempt's
+  `ComponentFiles` created). `retire_replaced` retires a derived file whose entry was rewritten
+  or turned `rebuild-required`. `CheckpointStats::{segment_bytes, index_bytes}` are counted by the
   install (the `add_file` match is exhaustive); item 5b tests them against the files on disk.
 - **Routing:** a record with a table-applied mutation is validated and applied once, as in 13a,
   with `prevs` from `validate` (`None` for tables that skip it); the target routes each mutation
@@ -1245,6 +1254,9 @@ unless the spec fixed it.
 | 1 | agent code review | L3 (low) `MergeCursor::next_chunk` skips tombstones and newer versions without counting toward `max`, so a call is O(delta) (`view.rs:503–547`) | Fixed in 701c199: every passed segment row and delta entry counts (plus at most one row's entries gathered at once; `DeltaCursor` gathers one row per step and counts visited entries); chunks may be short or empty before the end, `is_done()` reports it; `debug_assert!(ts >= segment.t0())` in `merge_cursor`; unit test `merge_cursor_calls_are_bounded_by_max` (must-fail checked); spec interface and notes updated, so item 5b's writer loops on `is_done()` |
 | 1 | agent code review | L4 (low, optional) no interleaved proptest of a partially consumed cursor while the writer moves on | Added in 701c199: `merge_cursor_equals_merge_scan` opens cursors mid-history and reads one chunk per later step through appends, run merges, compactions and rewrites, comparing with the `merge_scan` of the root taken at opening |
 | 1 | agent code review | Nit: `build_segment` inlined a copy of `project()` (`projection.rs`) | Fixed in 701c199: `project_into(&mut Vec)`, used by `project` and `build_segment` |
+| 3 | agent code review | L1 (low) the install check ignores the file kind and accepts any id this checkpointer allocated, not only this attempt's (`checkpoint.rs:564–588`) | Fixed in the review commit (`Work-Item: phase-14/review`): the old map is keyed `FileId → (FileKind, FileRef)` and a carried file must keep its kind (test: a segment file named by an index entry is refused, must-fail checked). Per-attempt tracking at the checkpointer is not possible (LSM runs are allocated by flushes between installs and named by a later install), so the checkpointer keeps "allocated by this checkpointer" (doc and item 3 notes reworded); the per-attempt rule for derived files is the engine's `check_derived_file` (item 5a) |
+| 3 | agent code review | L2 (low) an unknown `rep` or kind 4 `state` decoded as Invalid (fallback), not Unsupported (`manifest.rs:296–300, 847`) | Fixed in the review commit: `unsupported_entry` classifies an unknown `rep` (kinds 4, 5) and an unknown kind 4 `state` as `Unsupported`; `unknown_versions_are_unsupported_not_invalid` covers all three (must-fail checked) |
+| 3 | agent code review | L4 (low) doc lines over 100 characters (`checkpoint.rs:663`, `files.rs:8`, `files.rs:349`) | Fixed in the review commit (rewrapped) |
 
 ## Retro
 

@@ -809,6 +809,19 @@ fn unknown_versions_are_unsupported_not_invalid() {
     let mut p = split(&m);
     p.entries[4].0 = 6;
     let kind6 = join(&p);
+    // A derived entry with an unknown `rep` (kind 4 or 5) or an unknown kind 4 `state` is a
+    // newer binary's too (review of Phase 14 item 3, L2).
+    let mut p = split(&m);
+    p.entries[3].2[0] = 3;
+    let rep4 = join(&p);
+    let mut p = split(&m);
+    p.entries[3].2[5] = 2;
+    let state = join(&p);
+    let mp = with_persisted();
+    let mut p = split(&mp);
+    assert_eq!(p.entries[3].0, 5, "a kind 5 entry");
+    p.entries[3].2[0] = 0;
+    let rep5 = join(&p);
     let mut v1 = Manifest {
         n: 5,
         checkpoint: checkpoint_name(Timestamp::new(3)),
@@ -824,6 +837,9 @@ fn unknown_versions_are_unsupported_not_invalid() {
         (&kind_version, "entry 2: unknown kind_version 2 of kind 3"),
         (&kind, "entry 4: unknown kind 9"),
         (&kind6, "entry 4: unknown kind 6"),
+        (&rep4, "entry 3: derived entry: unknown rep 3"),
+        (&state, "entry 3: derived entry: unknown state 2"),
+        (&rep5, "entry 3: derived entry: unknown rep 0"),
         (&v1, "manifest format 0"),
     ] {
         assert_eq!(

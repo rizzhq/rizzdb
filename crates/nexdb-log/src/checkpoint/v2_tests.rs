@@ -966,6 +966,17 @@ fn persisted_derived_entries_hold_the_wal_and_rebuild_required_ones_do_not() {
     );
     assert_exact(&vfs, c.current());
 
+    // A carried file keeps its kind: the projection's segment file named by an index entry
+    // is refused (review of item 3, L1), although id, length and CRC match.
+    let mut bad = c.current().clone();
+    bad.derived.insert(p0, DerivedState::RebuildRequired);
+    bad.derived.insert(i0, persisted_at(12, seg));
+    assert!(matches!(
+        c.install(bad),
+        Err(Error::CheckpointCorrupted { reason, .. })
+            if reason.contains(&format!("file {} referenced as idx", seg_id.0))
+    ));
+
     // The projection raised to 12 (same file): index 1 at 8 holds segment 9 only.
     let previous = c.current().clone();
     let mut next = previous.clone();

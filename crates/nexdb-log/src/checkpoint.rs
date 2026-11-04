@@ -533,8 +533,12 @@ impl Checkpointer {
     ///
     /// Checked before anything is written (release builds too, review 13a-2.6): the system
     /// entry and every full-state entry name a file; a file the current manifest references
-    /// keeps its reference; every other file (derived segment and index files included, Phase
-    /// 14) was allocated by this checkpointer and is listed; `checkpoint_ts` does not go back.
+    /// keeps its reference and its kind; every other file (derived segment and index files
+    /// included, Phase 14) was allocated by this checkpointer and is listed; `checkpoint_ts`
+    /// does not go back. "Allocated by this checkpointer", not "by this checkpoint attempt":
+    /// LSM flushes allocate run ids between installs, and a run flushed while one checkpoint
+    /// installs is named by the next. The engine checks derived files against the attempt's
+    /// own files (Phase 14 item 5a; review of item 3, L1).
     ///
     /// # Errors
     ///
@@ -561,11 +565,23 @@ impl Checkpointer {
                 return fail(format!("table {table}: full-state entry without a file"));
             }
         }
-        let old: HashMap<FileId, FileRef> = self.current.files().map(|(_, f)| (f.id, f)).collect();
+        let old: HashMap<FileId, (FileKind, FileRef)> = self
+            .current
+            .files()
+            .map(|(kind, f)| (f.id, (kind, f)))
+            .collect();
         let mut new_files = Vec::new();
         for (kind, f) in next.files() {
             match old.get(&f.id) {
-                Some(o) if *o == f => {}
+                Some(&(k, o)) if k == kind && o == f => {}
+                Some(&(k, _)) if k != kind => {
+                    return fail(format!(
+                        "file {} referenced as {} but the current manifest's reference is {}",
+                        f.id.0,
+                        kind.ext(),
+                        k.ext()
+                    ));
+                }
                 Some(_) => {
                     return fail(format!(
                         "file {} differs from the current manifest's reference",
@@ -660,9 +676,10 @@ impl Checkpointer {
     /// current one except `kept_manifests`; P0 `checkpoint-*.ckpt` files; `.tmp` files; WAL
     /// segments whose successor starts at or below `min_replay_from + 1` (ADR 0018: every
     /// component's `replay_from` is at or past their last record; persisted derived entries
-    /// hold the WAL, `rebuild-required` ones never do: Phase 14 invariant P2). A retired file leaves the queue only after its `remove` (or a "not found")
-    /// and the following `sync_dir` succeeded. Errors are not returned: the failed file stays
-    /// queued and deletions are suspended until the next successful install (review 13a-5).
+    /// hold the WAL, `rebuild-required` ones never do: Phase 14 invariant P2). A retired file
+    /// leaves the queue only after its `remove` (or a "not found") and the following
+    /// `sync_dir` succeeded. Errors are not returned: the failed file stays queued and
+    /// deletions are suspended until the next successful install (review 13a-5).
     pub fn cleanup(&mut self) {
         if self.suspended || !self.durable {
             return;

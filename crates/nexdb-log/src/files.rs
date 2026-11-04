@@ -5,8 +5,9 @@
 //! never reused, starts with a 16-byte header (the kind's magic and the id) and is referenced
 //! by a manifest through a [`FileRef`] (id, length, footer CRC). System and table files end
 //! with the 32-byte [`SmallFooter`], as do index files (Phase 14); run files (Phase 13b) and
-//! segment files (Phase 14) have their own footers with the same role. A file no durable manifest references is an orphan: id-named files are written in
-//! place, synced, and only a manifest makes them reachable.
+//! segment files (Phase 14) have their own footers with the same role. A file no durable
+//! manifest references is an orphan: id-named files are written in place, synced, and only a
+//! manifest makes them reachable.
 
 use nexdb_core::{Error, Result};
 
@@ -346,9 +347,9 @@ impl VerifiedSmallFile {
 }
 
 /// Opens a small file a manifest references and checks, in order (Phase 13a spec): present in
-/// the listing `names` (sorted, as [`Vfs::list`] returns it), `len` equal, footer magic and `footer_crc` valid and equal to the
-/// reference, header magic and id, and `16 + body_len + 32 == len`. Every failure is
-/// `CheckpointCorrupted` naming the file and the check.
+/// the listing `names` (sorted, as [`Vfs::list`] returns it), `len` equal, footer magic and
+/// `footer_crc` valid and equal to the reference, header magic and id, and `16 + body_len + 32
+/// == len`. Every failure is `CheckpointCorrupted` naming the file and the check.
 pub fn open_small_file(
     vfs: &dyn Vfs,
     names: &[String],
