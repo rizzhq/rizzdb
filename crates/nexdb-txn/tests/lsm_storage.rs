@@ -382,7 +382,15 @@ fn a_help_checkpoint_writes_no_representation_file() {
         let m = e.current_manifest();
         for key in keys {
             if persisted_first {
-                assert_eq!(m.derived[&key], before.derived[&key], "{key:?} kept");
+                // Kept, or `rebuild-required` once the keep reached its cap (code review of
+                // item 6, M1: `help_checkpoints_hold_the_wal_at_most_twice_the_threshold`);
+                // never a new file.
+                assert!(
+                    m.derived[&key] == before.derived[&key]
+                        || m.derived[&key] == DerivedState::RebuildRequired,
+                    "{key:?} kept or released: {:?}",
+                    m.derived[&key]
+                );
             } else {
                 assert_eq!(m.derived[&key], DerivedState::RebuildRequired, "{key:?}");
             }
@@ -405,6 +413,130 @@ fn a_help_checkpoint_writes_no_representation_file() {
         }
         assert_eq!(e.checkpoint_stats().derived_mismatches, 0);
     }
+}
+
+/// Code review of Phase 14 item 6, M1: without an executor and without user checkpoints, help
+/// checkpoints are the only ones; one runs whenever an entry-less table reaches `l0_stop`
+/// uninstalled runs (once per table: its checkpoint gives it an entry), so a workload that keeps
+/// creating tables keeps running them. They keep the persisted entries of a changing table past
+/// the rewrite threshold `max(cwb / 2, F)`, but only while the entries hold back less than `2 ×
+/// max(cwb / 2, F)` of WAL since their checkpoint; the first help checkpoint past that installs
+/// `rebuild-required` (the writers stay attached, the WAL they held is released), later ones keep
+/// it so, no representation file is ever written, and the next regular checkpoint writes both.
+/// Checked at every help checkpoint, with the WAL position before the helping commit (file bytes
+/// include segment headers: an eighth of the cap as slack).
+#[test]
+fn help_checkpoints_hold_the_wal_at_most_twice_the_threshold() {
+    use nexdb_core::{IndexId, ProjectionId};
+    use nexdb_log::manifest::{DerivedState, RepKey};
+    let mut cfg = config(4_096);
+    let cwb: u64 = 128 << 10;
+    cfg.lsm.checkpoint_wal_bytes = cwb;
+    let vfs = SimVfs::new(6);
+    let e = Engine::create(shared(&vfs), cfg).unwrap();
+    let (t, _) = e.create_table(table("t")).unwrap();
+    insert(&e, t, 0..10);
+    e.create_projection("p", t, vec![ColumnId::ZERO, ColumnId::new(1)])
+        .unwrap();
+    e.create_index("i", t, ColumnId::ZERO).unwrap();
+    for rep in [
+        nexdb_txn::RepId::Projection(ProjectionId::ZERO),
+        nexdb_txn::RepId::Index(IndexId::ZERO),
+    ] {
+        for _ in 0..100 {
+            e.maintain_one(rep);
+        }
+    }
+    let keys = [
+        RepKey::Projection(ProjectionId::ZERO),
+        RepKey::Index(IndexId::ZERO),
+    ];
+    e.checkpoint().unwrap();
+    let entries = e.current_manifest().derived.clone();
+    let entry_ts = entries[&keys[0]].persisted().unwrap().replay_from;
+    let mark = vfs.appended_bytes("wal-");
+    let f = keys
+        .iter()
+        .map(|k| entries[k].persisted().unwrap().file.len)
+        .max()
+        .unwrap();
+    let threshold = (cwb / 2).max(f);
+    let (cap, slack) = (2 * threshold, 2 * threshold / 8);
+    let stats = e.checkpoint_stats();
+    let (mut helps, mut kept_past_threshold, mut released) = (0, 0, None);
+    let mut rounds_after = 0;
+    let mut k = 0;
+    for round in 0..40 {
+        // A new entry-less table, written until its help checkpoint runs.
+        let u = e.create_table(table(&format!("u{round}"))).unwrap().0;
+        let pre = loop {
+            let pre = vfs.appended_bytes("wal-");
+            insert(&e, u, k..k + 1);
+            if k % 10 == 0 {
+                insert(&e, t, k + 1_000_000..k + 1_000_001);
+            }
+            k += 1;
+            if e.lsm_stats().help_checkpoints > helps {
+                break pre;
+            }
+            assert!(k < 1_000_000, "a help checkpoint runs");
+        };
+        helps = e.lsm_stats().help_checkpoints;
+        let held = pre - mark;
+        let m = e.current_manifest();
+        for key in keys {
+            if m.derived[&key] == entries[&key] {
+                assert!(released.is_none(), "{key:?}: kept after the release");
+                assert!(
+                    held < cap + slack,
+                    "{key:?}: kept with {held} B held, cap {cap} (threshold {threshold})"
+                );
+                kept_past_threshold += usize::from(held >= threshold + slack);
+            } else {
+                assert_eq!(m.derived[&key], DerivedState::RebuildRequired, "{key:?}");
+                assert!(held + slack >= cap, "{key:?}: released early at {held} B");
+                released.get_or_insert(held);
+            }
+        }
+        if released.is_some() {
+            assert!(m.min_replay_from() > entry_ts, "the WAL the entries held");
+            rounds_after += 1;
+            if rounds_after == 3 {
+                break;
+            }
+        }
+    }
+    let s = e.lsm_stats();
+    assert_eq!(s.task_checkpoints, 0, "no executor: only help checkpoints");
+    eprintln!(
+        "help checkpoints {helps}, kept past the threshold {kept_past_threshold}, released at \
+         {released:?} B (threshold {threshold}, cap {cap})"
+    );
+    assert!(kept_past_threshold > 0, "kept past the rewrite threshold");
+    assert!(released.is_some(), "the keep reached its cap");
+    assert_eq!(rounds_after, 3, "help checkpoints after the release");
+    let after = e.checkpoint_stats();
+    assert_eq!(
+        (after.segment_bytes, after.index_bytes),
+        (stats.segment_bytes, stats.index_bytes),
+        "help checkpoints write no representation file"
+    );
+    assert_eq!(
+        e.projection_lifecycle(ProjectionId::ZERO),
+        Some(nexdb_txn::Lifecycle::Attached),
+        "the writers stay attached"
+    );
+    assert_eq!(
+        e.index_lifecycle(IndexId::ZERO),
+        Some(nexdb_txn::Lifecycle::Attached)
+    );
+    e.checkpoint().unwrap();
+    let m = e.current_manifest();
+    for key in keys {
+        let entry = m.derived[&key].persisted().copied().unwrap();
+        assert_eq!(entry.replay_from, e.visible_ts(), "{key:?} written");
+    }
+    assert_eq!(e.checkpoint_stats().derived_mismatches, 0);
 }
 
 // ---------------------------------------------------------------------------------------------

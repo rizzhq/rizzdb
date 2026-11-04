@@ -77,6 +77,7 @@ pub(crate) struct LoadedRep {
 /// A loaded writer after the end of replay, ready for the re-persist and the attach.
 pub(crate) struct Ready {
     pub key: RepKey,
+    pub table: TableId,
     pub replay_from: Timestamp,
     pub replayed: bool,
     pub writer: Box<dyn SyncWriter>,
@@ -160,15 +161,41 @@ pub(crate) fn load(
             }
             // Phase 14 invariant P3: a file that fails its checks, or cannot be read, makes the
             // representation rebuild (decided by agent judgment, delegated 2026-11-02: I/O
-            // errors too, as item 4's `from_file` documents; a recovery that cannot read its
-            // files fails later anyway, at its writes).
-            Err(e) => report.rebuilt.push((key, format!("file check: {e}"))),
+            // errors too, as item 4's `from_file` documents). An I/O error (a missing file is
+            // S1/X1, a check) has its own reason (code review of item 6, L2): it is not a
+            // content failure, and criterion 5's crash tests tell them apart. It still
+            // rebuilds rather than failing the open (decided by agent judgment, delegated
+            // 2026-11-02): unlike a table file, a representation file is derived and its
+            // rebuild reads only the tables, as for the settle's read errors.
+            Err(e) => report.rebuilt.push((key, load_reason(&e))),
         }
     }
     report.load_nanos = nanos(started);
     (states, loaded)
 }
 
+/// The `derived_rebuilt` reason of a failed load: `"file read error: …"` for an I/O error,
+/// `"file check: …"` for everything else (a decode rule, `Unsupported`; a missing file is
+/// S1/X1, checked against the directory listing; code review of item 6, L2).
+fn load_reason(e: &nexdb_core::Error) -> String {
+    match e {
+        nexdb_core::Error::Io { .. } => format!("file read error: {e}"),
+        _ => format!("file check: {e}"),
+    }
+}
+
+/// Loads one kind 5 entry's file into a private writer (recovery step 2).
+///
+/// A file that does not match the engine's configuration fails its checks and rebuilds: a
+/// segment file written with another `block_rows` (S6 requires equality) and an index file
+/// with more distinct values than `max_index_codes` allows (X6, the code limit).
+///
+/// Not under `catch_unwind` (code review of item 6, L3; decided by agent judgment, delegated
+/// 2026-11-02): like [`ProjectionWriter::merge_runs_private`] and [`LoadedIndexWriter::settle`]
+/// in [`end_replay`], a panic here fails the open instead of rebuilding the representation.
+/// The loaders and the settle return every decode-rule violation, read error and code-limit
+/// error as an `Err` (P3), so a panic is an engine bug, which an open should surface; only
+/// the replay apply runs under `catch_unwind`, as Phase 11's apply discipline requires.
 #[allow(clippy::too_many_arguments)]
 fn load_one(
     catalog: &DurableMeta,
@@ -255,7 +282,8 @@ pub(crate) fn rep_id(key: RepKey) -> RepId {
 /// Recovery step 3 for derived components: gives `record` to every loaded writer of a table it
 /// mutates whose own `replay_from` is below the record (per-writer filter: two components on
 /// one table at different points each skip what their file holds), each under `catch_unwind`
-/// (Phase 11's apply discipline); a panic drops that writer (reason "replay panic"). The
+/// (Phase 11's apply discipline); a panic drops that writer (reason "replay panic"), and so
+/// does an index's code-limit error (reason "replay error", code review of item 6, L3). The
 /// `inject_rep_panic` hook fires for a writer at a replayed timestamp.
 pub(crate) fn apply(
     loaded: &mut BTreeMap<RepKey, LoadedRep>,
@@ -272,20 +300,23 @@ pub(crate) fn apply(
         let injected = inject == Some((rep_id(*key), ts));
         let applied = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             with_injection(injected, || match &mut l.writer {
-                Writer::Projection(w) => w.apply_commit(record),
+                Writer::Projection(w) => {
+                    w.apply_commit(record);
+                    Ok(())
+                }
                 Writer::Index(w) => w.apply_replay_commit(record),
-            });
+            })
         }));
         match applied {
-            Ok(()) => l.replayed = true,
-            Err(_) => failed.push(*key),
+            Ok(Ok(())) => l.replayed = true,
+            // The index code limit (code review of item 6, L3): an error, not a panic.
+            Ok(Err(e)) => failed.push((*key, format!("replay error (record at {ts}): {e}"))),
+            Err(_) => failed.push((*key, format!("replay panic (record at {ts})"))),
         }
     }
-    for key in failed {
+    for (key, reason) in failed {
         loaded.remove(&key);
-        report
-            .rebuilt
-            .push((key, format!("replay panic (record at {ts})")));
+        report.rebuilt.push((key, reason));
     }
 }
 
@@ -350,6 +381,7 @@ pub(crate) fn end_replay(
         };
         ready.push(Ready {
             key,
+            table: l.table,
             replay_from: l.replay_from,
             replayed: l.replayed,
             writer,

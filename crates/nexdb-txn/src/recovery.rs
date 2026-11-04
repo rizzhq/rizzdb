@@ -407,6 +407,18 @@ pub(crate) fn open(vfs: Arc<dyn Vfs>, mut config: EngineConfig) -> Result<Engine
             .map(|&p| RepKey::Projection(p))
             .chain(header.indexes.keys().map(|&i| RepKey::Index(i)))
             .map(|key| {
+                // The writer-side mark agrees with the table's last replayed mutation (code
+                // review of item 6, L4): the per-writer filter hands a writer exactly the
+                // records above its `replay_from` that mutate its table.
+                if let Some(r) = by_key.get(&key) {
+                    debug_assert_eq!(
+                        r.replayed,
+                        last_mutation
+                            .get(&r.table)
+                            .is_some_and(|m| *m > r.replay_from),
+                        "{key:?}: replayed mark vs the table's last mutation"
+                    );
+                }
                 let (decision, replay_from) = match by_key.get(&key) {
                     Some(r) if r.replayed => (
                         RepCapture::Write(r.writer.persist_root().expect("loaded writers persist")),
@@ -454,21 +466,7 @@ pub(crate) fn open(vfs: Arc<dyn Vfs>, mut config: EngineConfig) -> Result<Engine
     // (the re-persist's, else the chosen one).
     let attach = {
         let (c, _rank) = lock_manifest(&manifest);
-        ready
-            .into_iter()
-            .map(|r| {
-                let persisted = match c.current().derived.get(&r.key) {
-                    Some(DerivedState::Persisted(e)) => PersistState {
-                        replay_from: e.replay_from,
-                        file_bytes: e.file.len,
-                        replay_wal: 0,
-                        epoch: 0,
-                    },
-                    other => unreachable!("{:?}: a loaded representation has {other:?}", r.key),
-                };
-                (r.key, r.writer, persisted)
-            })
-            .collect::<Vec<_>>()
+        attach_inputs(ready, &c.current().derived, &mut derived.rebuilt)
     };
     let report = &mut plan.report;
     report.derived_loaded = attach.iter().map(|(k, _, _)| *k).collect();
@@ -508,4 +506,114 @@ pub(crate) fn open(vfs: Arc<dyn Vfs>, mut config: EngineConfig) -> Result<Engine
             last_mutation,
         },
     ))
+}
+
+/// Recovery step 7's inputs: each ready writer with the `RepPersist` of its entry in the
+/// manifest now current (`derived`: the re-persist's, else the chosen one; `replay_wal = 0`,
+/// the epoch set at the attach). A writer whose entry is not persisted there is dropped and
+/// recorded in `rebuilt` with the reason `"rebuild-required (re-persist fallback)"`, the list
+/// kept sorted by key: that happens only when the re-persist's install fell back to kind 4 for
+/// an engine bug (release builds, code review of item 5a, L4), and the representation is then
+/// rebuilt through the handover instead of attaching a writer without an entry (code review of
+/// item 6, L1).
+fn attach_inputs(
+    ready: Vec<loaded::Ready>,
+    derived: &BTreeMap<RepKey, DerivedState>,
+    rebuilt: &mut Vec<(RepKey, String)>,
+) -> Vec<(
+    RepKey,
+    Box<dyn crate::synchronous::SyncWriter>,
+    PersistState,
+)> {
+    let mut attach = Vec::with_capacity(ready.len());
+    for r in ready {
+        match derived.get(&r.key) {
+            Some(DerivedState::Persisted(e)) => {
+                let persisted = PersistState {
+                    replay_from: e.replay_from,
+                    file_bytes: e.file.len,
+                    replay_wal: 0,
+                    epoch: 0,
+                };
+                attach.push((r.key, r.writer, persisted));
+            }
+            _ => rebuilt.push((r.key, "rebuild-required (re-persist fallback)".to_owned())),
+        }
+    }
+    rebuilt.sort_by_key(|(k, _)| *k);
+    attach
+}
+
+#[cfg(all(test, not(loom)))]
+mod tests {
+    use nexdb_core::{IndexId, ProjectionId, TableId, Timestamp};
+    use nexdb_log::files::{FileId, FileRef};
+    use nexdb_log::manifest::{DerivedEntry, DerivedState, RepKey};
+
+    use crate::loaded::Ready;
+    use crate::repr::RepId;
+    use crate::synchronous::testing::{LogWriter, shared};
+
+    /// Code review of item 6, L1: a loaded writer whose entry the re-persist's install turned
+    /// into kind 4 (the release fallback of item 5a L4) is dropped and listed as rebuilt, in key
+    /// order, instead of reaching an `unreachable!`; the others attach with their entry.
+    #[test]
+    fn a_writer_without_a_persisted_entry_is_rebuilt_not_attached() {
+        let ready = |key: RepKey, rep: RepId| Ready {
+            key,
+            table: TableId::ZERO,
+            replay_from: Timestamp::new(3),
+            replayed: false,
+            writer: Box::new(LogWriter::new(
+                rep,
+                TableId::ZERO,
+                shared(),
+                Timestamp::new(3),
+            )),
+        };
+        let (kp, ki) = (
+            RepKey::Projection(ProjectionId::ZERO),
+            RepKey::Index(IndexId::ZERO),
+        );
+        let file = FileRef {
+            id: FileId(9),
+            len: 77,
+            footer_crc: 1,
+        };
+        let derived = [
+            (kp, DerivedState::RebuildRequired),
+            (
+                ki,
+                DerivedState::Persisted(DerivedEntry {
+                    replay_from: Timestamp::new(5),
+                    file,
+                }),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let mut rebuilt = vec![(ki, "z".to_owned())];
+        let attach = super::attach_inputs(
+            vec![
+                ready(kp, RepId::Projection(ProjectionId::ZERO)),
+                ready(ki, RepId::Index(IndexId::ZERO)),
+            ],
+            &derived,
+            &mut rebuilt,
+        );
+        assert_eq!(attach.len(), 1);
+        let (key, _, persisted) = &attach[0];
+        assert_eq!(*key, ki);
+        assert_eq!(
+            (persisted.replay_from, persisted.file_bytes),
+            (Timestamp::new(5), 77)
+        );
+        assert_eq!(
+            rebuilt,
+            vec![
+                (kp, "rebuild-required (re-persist fallback)".to_owned()),
+                (ki, "z".to_owned())
+            ]
+        );
+    }
 }

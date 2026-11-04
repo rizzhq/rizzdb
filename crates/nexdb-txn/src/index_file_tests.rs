@@ -387,7 +387,7 @@ fn replay_case(seed: u64, before: usize, after: usize) -> Coverage {
                         }
                     }
                 }
-                w.apply_replay(record);
+                w.apply_replay(record).unwrap();
             }
             w.check_rules(h.next_sequence);
             assert_eq!(
@@ -1124,6 +1124,84 @@ fn a_settle_past_the_code_limit_is_an_error() {
     w.check_rules(3);
 }
 
+/// Code review of item 6, L3: a replayed put past the code limit is an error (no panic), so
+/// recovery drops the writer with the reason "replay error"; with room for the value the
+/// same record applies.
+#[test]
+fn a_replay_past_the_code_limit_is_an_error() {
+    let e = test_engine();
+    three_rows(&e, "a");
+    let commit = nexdb_log::Record::Commit(nexdb_log::CommitRecord {
+        commit_ts: e.visible_ts().next(),
+        txn_id: nexdb_core::TxnId::new(100),
+        catalog_version: nexdb_core::CatalogVersion::new(1),
+        mutations: vec![nexdb_log::RowMutation {
+            table: T,
+            row_id: RowId::new(PartitionId::ZERO, 0),
+            op: nexdb_log::MutationOp::Put(Row::new(vec![
+                Value::Int64(0),
+                Value::Int64(0),
+                Value::text("zzz"),
+                Value::Bool(false),
+            ])),
+        }],
+    });
+    let (mut w, _) = load_craft(&e, &valid()).unwrap();
+    w.set_code_limit(2); // "a" and "b" are interned
+    match w.apply_replay(&commit) {
+        Err(Error::Unsupported { message }) => {
+            assert!(
+                message.starts_with("engine limit") && message.ends_with("(replay)"),
+                "{message}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    let (mut w, _) = load_craft(&e, &valid()).unwrap();
+    w.set_code_limit(3);
+    w.apply_replay(&commit).unwrap();
+    w.check_rules(3);
+}
+
+/// Code review of item 6, L7: a value whose bitmap emptied and is set again goes into the
+/// value map as the interned value (one `Arc<str>`, the one `heap_bytes` counts), not the
+/// record's copy: `check_rules` asserts every key shares its string with its code's value.
+#[test]
+fn a_re_added_value_is_the_interned_one() {
+    let e = test_engine();
+    let craft = Craft {
+        values: vec![
+            (Value::text("a"), bitmap(&[(0, &[0])])),
+            (Value::text("b"), bitmap(&[(0, &[1, 2])])),
+        ],
+        dirty: bitmap(&[]),
+        ..valid()
+    };
+    let (mut w, _) = load_craft(&e, &craft).unwrap();
+    let put = |ts: u64, tag: &str| {
+        nexdb_log::Record::Commit(nexdb_log::CommitRecord {
+            commit_ts: Timestamp::new(ts),
+            txn_id: nexdb_core::TxnId::new(100 + ts),
+            catalog_version: nexdb_core::CatalogVersion::new(1),
+            mutations: vec![nexdb_log::RowMutation {
+                table: T,
+                row_id: RowId::new(PartitionId::ZERO, 0),
+                op: nexdb_log::MutationOp::Put(Row::new(vec![
+                    Value::Int64(0),
+                    Value::Int64(0),
+                    Value::text(tag), // a fresh `Arc<str>`
+                    Value::Bool(false),
+                ])),
+            }],
+        })
+    };
+    w.apply_replay(&put(7, "b")).unwrap(); // "a" loses its last bit and leaves the map
+    assert!(!w.image(3).bitmaps.contains_key(&Value::text("a")));
+    w.apply_replay(&put(8, "a")).unwrap();
+    w.check_rules(3);
+    assert_eq!(w.image(3).bitmaps[&Value::text("a")], vec![0]);
+}
+
 /// L1 (code review of item 4): only the settle turns a loaded writer into an
 /// [`IndexWriter`] (a `LoadedIndexWriter` has no commit apply, prune install, publish or
 /// attach); the settled writer then applies commits like an attached one.
@@ -1213,7 +1291,7 @@ fn null_values_round_trip_and_replay() {
             },
         ],
     });
-    w2.apply_replay(&commit);
+    w2.apply_replay(&commit).unwrap();
     w2.check_rules(3);
     assert!(w2.image(3).unknown.is_empty(), "replay resolved row 2");
     let authority = e.authority(T).unwrap();

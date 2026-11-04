@@ -183,14 +183,27 @@ pub(crate) fn decide(i: &Inputs) -> Decided {
 /// [`decide`] for a capture: a help checkpoint (a stalled committer's, inside `commit()`;
 /// ADR 0014 amendment 12) never writes a representation file, whose write takes hundreds of
 /// milliseconds per million rows (code review of item 5b, M1; decided by agent judgment,
-/// delegated 2026-11-02): its `Write` becomes `Keep` when the entry is a persisted one of
-/// this incarnation (it still holds the WAL after it), else `RebuildRequired` (no entry, or
-/// rebuilt since: no file of this incarnation to keep). The next regular checkpoint writes.
+/// delegated 2026-11-02): its `Write` becomes `Keep` when the entry is a persisted one (it
+/// still holds the WAL after it), else `RebuildRequired`; the next regular checkpoint writes.
+///
+/// - **Any incarnation's entry is kept** (code review of item 6, L5): a kept entry names a
+///   file valid at its own `replay_from` whose WAL is retained ("Why `Keep` is sound across
+///   incarnations"), and a non-zero `RepPersist::replay_from` always describes a file this
+///   engine wrote or loaded (representations not loaded at open start at 0). The stored epoch
+///   stays the old one, so the next regular capture writes.
+/// - **The keep is capped** (code review of item 6, M1): help checkpoints are triggered by
+///   uninstalled runs, not WAL volume, so in an LSM database without an executor whose user
+///   never checkpoints every checkpoint may be a help one; an uncapped `Keep` would hold the
+///   WAL without limit and the reopen would replay all of it into the loaded projection's
+///   delta. Once the entry holds back at least `2 × max(cwb / 2, F)` of WAL since its
+///   `replay_wal`, the help checkpoint installs `RebuildRequired` instead: the writer stays
+///   attached, the install releases the WAL, and the next regular checkpoint writes a file.
 pub(crate) fn decide_capture(i: &Inputs) -> Decided {
     match decide(i) {
         Decided::Write if i.help => {
             let p = &i.persisted;
-            if p.replay_from != Timestamp::ZERO && i.epoch == p.epoch {
+            let cap = help_keep_cap(i.checkpoint_wal_bytes, p.file_bytes);
+            if p.replay_from != Timestamp::ZERO && i.wal_now.saturating_sub(p.replay_wal) < cap {
                 Decided::Keep
             } else {
                 Decided::RebuildRequired
@@ -198,6 +211,12 @@ pub(crate) fn decide_capture(i: &Inputs) -> Decided {
         }
         d => d,
     }
+}
+
+/// The WAL a help checkpoint's `Keep` may hold back since the entry's `replay_wal`: twice the
+/// rewrite threshold, `2 × max(cwb / 2, F)` (code review of item 6, M1).
+fn help_keep_cap(checkpoint_wal_bytes: u64, file_bytes: u64) -> u64 {
+    (checkpoint_wal_bytes / 2).max(file_bytes).saturating_mul(2)
 }
 
 /// Writes the representation's file at the capture's `C` (Phase 14 spec, "Checkpoint
@@ -325,8 +344,8 @@ mod tests {
     }
 
     /// Code review of item 5b, M1: a help checkpoint never writes; it keeps a persisted
-    /// entry of this incarnation and turns the others `rebuild-required`; its other
-    /// decisions are the table's.
+    /// entry (of any incarnation: code review of item 6, L5) and turns the others
+    /// `rebuild-required`; its other decisions are the table's.
     #[test]
     fn a_help_checkpoint_never_writes() {
         let help = Inputs {
@@ -348,8 +367,8 @@ mod tests {
         i.epoch = 4;
         assert_eq!(
             name(&decide_capture(&i)),
-            "rebuild-required",
-            "rebuilt since"
+            "keep",
+            "rebuilt since: the entry's file is still valid at its point (L5)"
         );
         let mut i = help;
         i.persisted.replay_from = Timestamp::ZERO;
@@ -357,5 +376,43 @@ mod tests {
         let mut i = inputs();
         i.flushing = true;
         assert_eq!(name(&decide_capture(&i)), "write", "not a help checkpoint");
+    }
+
+    /// Code review of item 6, M1: a help checkpoint keeps an entry while it holds back less
+    /// than `2 × max(cwb / 2, F)` of WAL and turns it `rebuild-required` from there (both
+    /// terms, also for an entry of an earlier incarnation); a regular checkpoint writes.
+    #[test]
+    fn a_help_checkpoint_keeps_at_most_twice_the_threshold() {
+        let help = Inputs {
+            help: true,
+            ..inputs()
+        };
+        // F = 100 > cwb / 2 = 50: the cap is 200 bytes since `replay_wal` = 1 000.
+        for (wal_now, epoch, expected) in [
+            (1_100, 3, "keep"),
+            (1_199, 3, "keep"),
+            (1_200, 3, "rebuild-required"),
+            (1_199, 4, "keep"),
+            (1_200, 4, "rebuild-required"),
+            (5_000, 3, "rebuild-required"),
+        ] {
+            let i = Inputs {
+                wal_now,
+                epoch,
+                ..help
+            };
+            assert_eq!(name(&decide_capture(&i)), expected, "{wal_now}, {epoch}");
+            let plain = Inputs { help: false, ..i };
+            assert_eq!(name(&decide_capture(&plain)), "write", "{wal_now}");
+        }
+        // F = 10 < cwb / 2 = 50: the cap is 100 bytes.
+        let mut i = help;
+        i.persisted.file_bytes = 10;
+        i.wal_now = 1_099;
+        assert_eq!(name(&decide_capture(&i)), "keep");
+        i.wal_now = 1_100;
+        assert_eq!(name(&decide_capture(&i)), "rebuild-required");
+        assert_eq!(help_keep_cap(100, 10), 100);
+        assert_eq!(help_keep_cap(100, 100), 200);
     }
 }

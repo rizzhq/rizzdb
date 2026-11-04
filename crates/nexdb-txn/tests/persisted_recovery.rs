@@ -864,3 +864,77 @@ fn representations_load_across_reopens_like_a_rebuilt_engine() {
         assert!(loaded_total >= 20, "not vacuous: {loaded_total} loaded");
     }
 }
+
+/// A [`Vfs`] whose reads of `<id>.idx` files fail (code review of item 6, L2).
+struct FailIndexReads(SimVfs);
+
+impl FailIndexReads {
+    fn fail(name: &str) -> nexdb_core::Error {
+        nexdb_core::Error::Io {
+            op: "read",
+            file: name.to_owned(),
+            message: "injected".to_owned(),
+        }
+    }
+}
+
+impl Vfs for FailIndexReads {
+    fn create(&self, name: &str) -> nexdb_core::Result<Box<dyn nexdb_log::VfsFile>> {
+        self.0.create(name)
+    }
+    fn open(&self, name: &str) -> nexdb_core::Result<Box<dyn nexdb_log::VfsFile>> {
+        if name.ends_with(".idx") {
+            return Err(Self::fail(name));
+        }
+        self.0.open(name)
+    }
+    fn open_read(&self, name: &str) -> nexdb_core::Result<Box<dyn nexdb_log::VfsReadFile>> {
+        if name.ends_with(".idx") {
+            return Err(Self::fail(name));
+        }
+        self.0.open_read(name)
+    }
+    fn list(&self) -> nexdb_core::Result<Vec<String>> {
+        self.0.list()
+    }
+    fn rename(&self, from: &str, to: &str) -> nexdb_core::Result<()> {
+        self.0.rename(from, to)
+    }
+    fn remove(&self, name: &str) -> nexdb_core::Result<()> {
+        self.0.remove(name)
+    }
+    fn sync_dir(&self) -> nexdb_core::Result<()> {
+        self.0.sync_dir()
+    }
+    fn random_u64(&self) -> u64 {
+        self.0.random_u64()
+    }
+}
+
+/// Code review of item 6, L2: an I/O error reading a representation file is not a content
+/// failure: the representation is rebuilt with the reason `"file read error: …"` (not "file
+/// check"), the open succeeds, the other representation is loaded, and the rebuilt index
+/// answers like the row store.
+#[test]
+fn a_file_read_error_rebuilds_with_its_own_reason() {
+    let vfs = SimVfs::new(12);
+    let (e, t, _u) = fixture(&vfs, config(RowStorage::Reference));
+    attach(&e);
+    e.checkpoint_flushing().unwrap();
+    put(&e, t, 0..2, 3);
+    let model = rows(&e, t);
+    drop(e);
+    let e = Engine::open(
+        Arc::new(FailIndexReads(vfs.clone())),
+        config(RowStorage::Reference),
+    )
+    .unwrap();
+    let r = e.recovery_report().clone();
+    assert_eq!(r.derived_loaded, [KP]);
+    assert_eq!(r.derived_rebuilt.len(), 1, "{:?}", r.derived_rebuilt);
+    let (key, why) = &r.derived_rebuilt[0];
+    assert_eq!(*key, KI);
+    assert!(why.starts_with("file read error: "), "{why}");
+    assert!(e.wait_for_index(I, e.visible_ts(), WAIT));
+    check(&e, t, Some(P), Some(I), &model, "after the read error");
+}

@@ -228,11 +228,14 @@ fn wal_corrupted(result: Result<Engine, Error>) -> String {
 }
 
 /// Crashes the first engine recovery of `make()` at every operation and checks that the crashed
-/// directory recovers to `expected` and that a second recovery writes nothing.
+/// directory recovers to `expected` and that a second recovery writes nothing; `check` runs on
+/// both of those engines (the derived matrix: loaded representations, code review of item 6,
+/// M2).
 fn crash_every_operation(
     make: impl Fn() -> SimVfs,
     open_first: impl Fn(&SimVfs) -> Result<Engine, Error>,
     expected: &DurableState,
+    check: impl Fn(&Engine, &str),
 ) -> u64 {
     let vfs = make();
     let start = vfs.ops();
@@ -246,11 +249,13 @@ fn crash_every_operation(
         let crashed = vfs.crash(k);
         let e = open_first(&crashed).unwrap();
         assert_eq!(&state(&e), expected, "op {k}");
+        check(&e, &format!("op {k}"));
         drop(e);
         let crashed = crashed.crash(k + 1);
         let again = open_first(&crashed).unwrap();
         assert_eq!(&state(&again), expected, "op {k}: second recovery");
         assert!(!again.recovery_report().checkpointed, "op {k}: idempotent");
+        check(&again, &format!("op {k}: second recovery"));
         settle(&crashed, again, &open_first, &format!("op {k}"));
     }
     total
@@ -459,7 +464,7 @@ fn engine_recovery_crash_at_every_operation() {
     let mut ops = 0;
     for case in matrix() {
         let expected = model(&records, case.visible);
-        ops += crash_every_operation(|| fixture(&case.builder, 3), open, &expected);
+        ops += crash_every_operation(|| fixture(&case.builder, 3), open, &expected, |_, _| {});
     }
     eprintln!("{ops} crash points over {} cases", matrix().len());
 }
@@ -1111,7 +1116,7 @@ fn p0_database_upgrades_and_mixes_with_new_tables() {
 fn upgrade_crash_at_every_operation_through_the_engine() {
     let expected = model(&history(), 18);
     for n in [1, 2] {
-        let total = crash_every_operation(|| p0_fixture_n(n, 9), open, &expected);
+        let total = crash_every_operation(|| p0_fixture_n(n, 9), open, &expected, |_, _| {});
         let (mut v1, mut v2) = (0, 0);
         for k in 0..total {
             let vfs = p0_fixture_n(n, 9);
@@ -1229,12 +1234,15 @@ fn derived_builder(records: Vec<Record>) -> FixtureBuilder {
     FixtureBuilder::new(records).derived_files(Arc::new(nexdb_txn::testing::write_derived_file))
 }
 
-/// The reasons criterion 5 never allows (a fallback that could hide a crash bug).
+/// The reasons criterion 5 never allows (a fallback that could hide a crash bug; "file read
+/// error" and "replay error" since the code review of item 6, L2 and L3).
 fn assert_no_content_fallback(e: &Engine, what: &str) {
     for (key, why) in &e.recovery_report().derived_rebuilt {
         assert!(
             !why.starts_with("file check")
+                && !why.starts_with("file read error")
                 && !why.starts_with("replay panic")
+                && !why.starts_with("replay error")
                 && !why.starts_with("settle read error"),
             "{what}: {key:?} rebuilt: {why}"
         );
@@ -1401,8 +1409,10 @@ fn engine_recovery_loads_derived_components_at_every_point() {
 /// The derived matrix with a crash at every operation of the first recovery (loads, replay,
 /// settle, re-persist, finish): the crashed directory recovers to the model, never falls back
 /// for a file check, a replay panic or a settle read error (files are synced before a manifest
-/// names them), a second recovery writes nothing, and the next recovery that writes a manifest
-/// leaves exactly the needed files.
+/// names them), loads the case's representations again and answers like the model through
+/// them (both after the crash and in the second recovery; code review of item 6, M2), a second
+/// recovery writes nothing, and the next recovery that writes a manifest leaves exactly the
+/// needed files.
 #[test]
 fn engine_recovery_with_derived_components_crashed_at_every_operation() {
     let records = history();
@@ -1412,7 +1422,21 @@ fn engine_recovery_with_derived_components_crashed_at_every_operation() {
         let e = open(&fixture(&case.builder, 3)).unwrap();
         let expected = model(&records, e.visible_ts().get());
         drop(e);
-        ops += crash_every_operation(|| fixture(&case.builder, 3), opened, &expected);
+        // Code review of item 6, M2: after every crash the case's representations are
+        // loaded again (a crash before the re-persist's manifest leaves the chosen entries,
+        // one after it entries at `visible_ts`) and answer like the row store, which equals
+        // the model.
+        let check = |e: &Engine, what: &str| {
+            let what = format!("{}: {what}", case.name);
+            let r = e.recovery_report();
+            assert_eq!(
+                r.derived_loaded, case.loaded,
+                "{what}: {:?}",
+                r.derived_rebuilt
+            );
+            check_loaded_representations(e, &case.loaded, &what);
+        };
+        ops += crash_every_operation(|| fixture(&case.builder, 3), opened, &expected, check);
     }
     eprintln!(
         "{ops} crash points over {} derived cases",
