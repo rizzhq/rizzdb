@@ -5,27 +5,34 @@
 //! checkpoint and finishes. No full `DurableState` is built: the authorities hold the only copy
 //! of the rows.
 //!
-//! The steps (the spec's `Engine::open` sketch):
+//! The steps (the spec's `Engine::open` sketch, Phase 14 "Recovery" amendments in
+//! [`crate::loaded`]):
 //!
 //! 1. `recovery::plan`: the chosen manifest, the system component (catalog history,
 //!    `next_txn_id`), the entry checks, the upgrade synthesis for a format 1 database;
 //! 2. [`EngineReplay::open`]: every table's authority from its component
 //!    ([`EngineInner::open_authority`], rows streamed from its file, or a P0 table's rows from
-//!    the legacy checkpoint); then the pre-replay lease extension (format 2 only);
-//! 3. `recovery::replay` into the authorities, under `config.durable.invalid_record`;
-//! 4. `end_replay(visible_ts)` on every authority;
+//!    the legacy checkpoint), then every kind 5 entry's file into a private writer (P3: a
+//!    failing file makes that representation rebuild); then the pre-replay lease extension
+//!    (format 2 only);
+//! 3. `recovery::replay` into the authorities and the loaded writers (each above its own
+//!    `replay_from`, under `catch_unwind`), under `config.durable.invalid_record`;
+//! 4. `end_replay(visible_ts)` on every authority, then the loaded writers' end of replay
+//!    (`next_sequence` checks, index settles, projection run merges);
 //! 5. the re-persist: if anything was replayed, the tail was torn, or the database was
 //!    upgraded or truncated, the engine checkpoint at `visible_ts` (every component then at
-//!    `visible_ts`); dirty tables are written, clean ones carried forward;
+//!    `visible_ts`); dirty tables are written, clean ones carried forward; loaded
+//!    representations that replayed a mutation are written, the others raised;
 //! 6. `recovery::finish` (loss report and quarantine, the fresh WAL segment, orphan cleanup),
 //!    then the engine starts with the catalog history the replay extended (not rebuilt from
-//!    the meta state).
+//!    the meta state) and attaches the loaded writers (P4).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use nexdb_core::{Error, Result, RowId, TableDef, TableId, Timestamp, Value};
 use nexdb_log::files::corrupted;
+use nexdb_log::manifest::{DerivedState, RepKey};
 use nexdb_log::recovery::{
     self, OwnedPrev, RecoveryPlan, ReplayTarget, RowLookup, extend_lease_before_replay,
     validate_commit_rows,
@@ -33,8 +40,10 @@ use nexdb_log::recovery::{
 use nexdb_log::{Checkpointer, CommitRecord, Durable, Phase, Vfs};
 
 use crate::authority::{Applied, Authority, Prev, lock_manifest};
+use crate::loaded::{self, DerivedReport, LoadedRep, RepStates};
 use crate::locks::LockStats;
 use crate::lsm::{LsmAuthority, LsmEnv};
+use crate::persist::{CapturedRep, PersistState, RepCapture};
 use crate::{
     CapturedTable, CheckpointCapture, EngineConfig, EngineInner, TableAuthority, write_and_install,
 };
@@ -64,6 +73,13 @@ pub(crate) struct EngineReplay<'a> {
     /// Per table, the last replayed commit that mutated it (Phase 14: the engine's
     /// last-mutation timestamps start here; 0 for a table without one).
     last_mutation: BTreeMap<TableId, Timestamp>,
+    /// Phase 14 recovery step 2: the representations loaded from kind 5 entries (private
+    /// writers; replay feeds them, the engine start attaches them).
+    loaded: BTreeMap<RepKey, LoadedRep>,
+    /// The shared states of the catalog's representations (the loaded writers hold them).
+    states: RepStates,
+    /// Reasons and counters for `RecoveryReport`'s derived fields.
+    derived: DerivedReport,
 }
 
 impl<'a> EngineReplay<'a> {
@@ -115,6 +131,10 @@ impl<'a> EngineReplay<'a> {
             };
             tables.insert(id, table);
         }
+        // Phase 14 recovery step 2: open the derived components (P3: a failed load makes that
+        // representation rebuild, it never fails the open).
+        let mut derived = DerivedReport::default();
+        let (states, loaded) = loaded::load(plan, config, vfs, &mut derived);
         Ok(Self {
             config,
             manifest,
@@ -124,6 +144,9 @@ impl<'a> EngineReplay<'a> {
             upgrading: plan.upgrading(),
             tables,
             last_mutation: BTreeMap::new(),
+            loaded,
+            states,
+            derived,
         })
     }
 
@@ -189,6 +212,12 @@ impl RowLookup for EngineReplay<'_> {
 impl ReplayTarget for EngineReplay<'_> {
     fn replay_from(&self, table: TableId) -> Option<Timestamp> {
         self.tables.get(&table).map(|t| t.replay_from)
+    }
+
+    /// The lowest `replay_from` of the loaded representations over `table` (Phase 14 replay
+    /// routing); a representation dropped by P3 holds nothing.
+    fn derived_replay_from(&self, table: TableId) -> Option<Timestamp> {
+        loaded::derived_replay_from(&self.loaded, table)
     }
 
     /// A table created in the replayed tail: an empty authority of the kind the record names
@@ -262,6 +291,13 @@ impl ReplayTarget for EngineReplay<'_> {
                 lsm.spill(self.checkpointer, &allowed)?;
             }
         }
+        // Phase 14 recovery step 3: the loaded writers whose own `replay_from` is below `ts`.
+        loaded::apply(
+            &mut self.loaded,
+            record,
+            self.config.inject_rep_panic,
+            &mut self.derived,
+        );
         Ok(())
     }
 }
@@ -309,6 +345,22 @@ pub(crate) fn open(vfs: Arc<dyn Vfs>, mut config: EngineConfig) -> Result<Engine
         config.durable.invalid_record,
     )?;
     target.end_replay(replayed.visible_ts);
+    // Phase 14 recovery step 4, after the authorities: the after-replay sequence checks, the
+    // index settles, the projections' run merges.
+    let mut derived = std::mem::take(&mut target.derived);
+    let ready = {
+        let tables = &target.tables;
+        let authority = |t: TableId| tables[&t].authority.clone();
+        loaded::end_replay(
+            std::mem::take(&mut target.loaded),
+            &replayed.meta,
+            &authority,
+            &config,
+            &mut derived,
+        )
+    };
+    loaded::finish_report(&plan, &replayed.meta, &mut derived);
+    let states = std::mem::take(&mut target.states);
     let history = Arc::new(std::mem::take(&mut plan.history));
 
     // Step 5: the engine checkpoint at `visible_ts` (no pin: nothing runs concurrently).
@@ -329,6 +381,7 @@ pub(crate) fn open(vfs: Arc<dyn Vfs>, mut config: EngineConfig) -> Result<Engine
             (id, table)
         })
         .collect();
+    let mut bytes_written = 0;
     if needed {
         let header = replayed.meta.clone();
         let captured = tables
@@ -344,26 +397,40 @@ pub(crate) fn open(vfs: Arc<dyn Vfs>, mut config: EngineConfig) -> Result<Engine
                 }
             })
             .collect();
-        // Phase 14 recovery step 5 until work item 6 loads representations: none is loaded,
-        // so every one is `rebuild-required` (the engine start rebuilds them through the
-        // handover).
+        // Phase 14 recovery step 5: a loaded writer that replayed a mutation is written from
+        // its private root at `visible_ts`, one that replayed none is raised; every other
+        // representation (kind 4, created in the tail, dropped by P3) is `rebuild-required`.
+        let by_key: BTreeMap<RepKey, &loaded::Ready> = ready.iter().map(|r| (r.key, r)).collect();
         let reps = header
             .projections
             .keys()
-            .map(|&p| nexdb_log::manifest::RepKey::Projection(p))
-            .chain(
-                header
-                    .indexes
-                    .keys()
-                    .map(|&i| nexdb_log::manifest::RepKey::Index(i)),
-            )
-            .map(|key| crate::persist::CapturedRep {
-                key,
-                decision: crate::persist::RepCapture::RebuildRequired,
-                epoch: 0,
-                persisted: crate::persist::PersistState::default(),
-                persist: None,
+            .map(|&p| RepKey::Projection(p))
+            .chain(header.indexes.keys().map(|&i| RepKey::Index(i)))
+            .map(|key| {
+                let (decision, replay_from) = match by_key.get(&key) {
+                    Some(r) if r.replayed => (
+                        RepCapture::Write(r.writer.persist_root().expect("loaded writers persist")),
+                        r.replay_from,
+                    ),
+                    Some(r) => (RepCapture::Raise, r.replay_from),
+                    None => (RepCapture::RebuildRequired, Timestamp::ZERO),
+                };
+                CapturedRep {
+                    key,
+                    decision,
+                    epoch: 0,
+                    persisted: PersistState {
+                        replay_from,
+                        ..PersistState::default()
+                    },
+                    persist: None,
+                }
             })
+            .collect::<Vec<_>>();
+        let written: Vec<RepKey> = reps
+            .iter()
+            .filter(|r| matches!(r.decision, RepCapture::Write(_)))
+            .map(|r| r.key)
             .collect();
         let capture = CheckpointCapture::for_recovery(
             header,
@@ -373,9 +440,44 @@ pub(crate) fn open(vfs: Arc<dyn Vfs>, mut config: EngineConfig) -> Result<Engine
             config.block_rows,
         );
         write_and_install(&manifest, &vfs, &capture, None)?;
+        let (c, _rank) = lock_manifest(&manifest);
+        bytes_written = written
+            .iter()
+            .filter_map(|k| c.current().derived.get(k).and_then(|s| s.persisted()))
+            .map(|e| e.file.len)
+            .sum();
     }
     plan.report.checkpointed = needed;
     mark(Phase::RecoveryRepersist);
+
+    // Recovery step 7's inputs: each loaded writer with its entry in the manifest now current
+    // (the re-persist's, else the chosen one).
+    let attach = {
+        let (c, _rank) = lock_manifest(&manifest);
+        ready
+            .into_iter()
+            .map(|r| {
+                let persisted = match c.current().derived.get(&r.key) {
+                    Some(DerivedState::Persisted(e)) => PersistState {
+                        replay_from: e.replay_from,
+                        file_bytes: e.file.len,
+                        replay_wal: 0,
+                        epoch: 0,
+                    },
+                    other => unreachable!("{:?}: a loaded representation has {other:?}", r.key),
+                };
+                (r.key, r.writer, persisted)
+            })
+            .collect::<Vec<_>>()
+    };
+    let report = &mut plan.report;
+    report.derived_loaded = attach.iter().map(|(k, _, _)| *k).collect();
+    report.derived_rebuilt = derived.rebuilt;
+    report.derived_bytes_read = derived.bytes_read;
+    report.derived_bytes_written = bytes_written;
+    report.settle_rows = derived.settle_rows;
+    report.load_nanos = derived.load_nanos;
+    report.settle_nanos = derived.settle_nanos;
 
     let mut checkpointer = manifest
         .into_inner()
@@ -391,7 +493,7 @@ pub(crate) fn open(vfs: Arc<dyn Vfs>, mut config: EngineConfig) -> Result<Engine
     )?;
     config.durable.segment_size = segment_size;
     let durable = Durable::from_recovered(replayed.meta, wal.with_probe(probe), report);
-    let engine = EngineInner::from_parts(
+    Ok(EngineInner::from_parts(
         durable,
         checkpointer,
         history,
@@ -400,14 +502,10 @@ pub(crate) fn open(vfs: Arc<dyn Vfs>, mut config: EngineConfig) -> Result<Engine
         config,
         vfs,
         env,
-    );
-    // Recovery step 7 (Phase 14): the tables' last-mutation timestamps start at the last
-    // replayed commit that mutated them. Every representation starts with `RepPersist` empty
-    // (none is loaded before work item 6), so its first attached capture writes.
-    let store = engine.store_read();
-    for (table, ts) in last_mutation {
-        store.set_last_mutation(table, ts);
-    }
-    drop(store);
-    Ok(engine)
+        loaded::Recovered {
+            states,
+            attach: attach.into_iter().map(|(_, w, p)| (w, p)).collect(),
+            last_mutation,
+        },
+    ))
 }

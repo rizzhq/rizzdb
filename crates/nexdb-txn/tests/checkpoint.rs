@@ -159,6 +159,10 @@ fn checkpoint_files_equal_the_validated_state() {
         let mut next_key = 0;
         let (mut projection, mut index, mut checkpoints, mut reopens) = (false, false, 0, 0);
         let mut derived = Checked::default();
+        // Validators of earlier opens: since Phase 14 item 6 a reopen loads the
+        // representations and keeps their entries, so a kept or raised file may have been
+        // written before the current open (its state is in an earlier validator's history).
+        let mut earlier: Vec<ShadowValidator> = Vec::new();
         for _ in 0..300 {
             match rng.random_range(0..100) {
                 0..=59 => random_txn(&engine, &mut rng, tables, &mut next_key),
@@ -187,7 +191,7 @@ fn checkpoint_files_equal_the_validated_state() {
                     if rng.random_bool(0.5) {
                         engine.checkpoint().unwrap();
                         validator.drain();
-                        derived.check(&vfs, &config, &validator);
+                        derived.check(&vfs, &config, &validator, &earlier);
                     }
                     drop(pin);
                     engine.gc();
@@ -211,13 +215,13 @@ fn checkpoint_files_equal_the_validated_state() {
                         validator.state(),
                         "checkpoint at {ts}"
                     );
-                    derived.check(&vfs, &config, &validator);
+                    derived.check(&vfs, &config, &validator, &earlier);
                     checkpoints += 1;
                 }
                 90..=93 => {
                     validator.drain();
                     let state = validator.state().clone();
-                    drop(validator);
+                    earlier.push(validator);
                     drop(engine);
                     vfs = vfs.crash(rng.random());
                     engine = Engine::open(Arc::new(vfs.clone()), config.clone()).unwrap();
@@ -252,10 +256,20 @@ struct Checked {
 impl Checked {
     /// Checks every persisted derived file of the newest manifest against the validator's
     /// state at the file's `written_at` (exit criterion 2).
-    fn check(&mut self, vfs: &SimVfs, config: &EngineConfig, validator: &ShadowValidator) {
+    fn check(
+        &mut self,
+        vfs: &SimVfs,
+        config: &EngineConfig,
+        validator: &ShadowValidator,
+        earlier: &[ShadowValidator],
+    ) {
         let vfs: Arc<dyn Vfs> = Arc::new(vfs.clone());
-        let checked =
-            check_derived_files(&vfs, config.block_rows, &|ts| validator.state_at(ts)).unwrap();
+        let rows_at = |ts| {
+            validator
+                .state_at(ts)
+                .or_else(|| earlier.iter().rev().find_map(|v| v.state_at(ts)))
+        };
+        let checked = check_derived_files(&vfs, config.block_rows, &rows_at).unwrap();
         let m = nexdb_log::testing::manifest_state(&vfs).unwrap().0;
         for (key, written_at, _) in checked {
             match key {

@@ -249,10 +249,12 @@ impl Store {
         )
     }
 
-    /// Engine start after recovery: `table`'s last replayed mutation.
+    /// Raises `table`'s last-mutation timestamp to `ts` (monotone, `fetch_max`: code review of
+    /// item 5a, M1): commits in the commit section, and the engine start after recovery (the
+    /// last replayed mutation), which can never lower what a commit stored.
     pub fn set_last_mutation(&self, table: TableId, ts: Timestamp) {
         if let Some(t) = self.last_mutation.get(&table) {
-            t.store(ts.get(), std::sync::atomic::Ordering::Relaxed);
+            t.fetch_max(ts.get(), std::sync::atomic::Ordering::Relaxed);
         }
     }
 

@@ -554,6 +554,94 @@ fn projections_rebuild_after_crash() {
     }
 }
 
+/// Phase 14 (item 6, reopen steps in the model suites): histories using the projection and
+/// the index, with maintenance and plain or flushing checkpoints at random steps, crash at a
+/// random operation; the reopen loads every representation whose entry is persisted (never
+/// falling back for a file check, a replay panic or a settle read error) and the loaded
+/// projection and index answer the model's state at the recovered timestamp at once.
+#[test]
+fn representations_load_after_crash() {
+    use nexdb_log::manifest::RepKey;
+    let (mut loaded, mut checked) = (0usize, 0usize);
+    seed::for_each_seed(150, |s| {
+        let mut rng = ChaCha8Rng::seed_from_u64(s);
+        let cfg = HistoryConfig {
+            projection_ratio: 0.5,
+            index_ratio: 0.5,
+            ..HistoryConfig::default()
+        };
+        let ops = generate(s, &cfg);
+        let mut model = Model::new();
+        execute(&mut model, &ops);
+        let vfs = SimVfs::new(rng.random());
+        let config = projection_config();
+        let engine = Engine::create(Arc::new(vfs.clone()), config.clone()).unwrap();
+        vfs.halt_after(rng.random_range(100..600));
+        let mut points = ChaCha8Rng::seed_from_u64(s ^ 0x5eed);
+        execute_steps(
+            &mut common::EngineTarget::new(&engine),
+            &ops,
+            |target, _| {
+                if points.random_bool(0.05) {
+                    let e = target.engine;
+                    e.maintain();
+                    // Errors after the halt are expected (the crash below).
+                    let _ = if points.random_bool(0.5) {
+                        e.checkpoint_flushing()
+                    } else {
+                        e.checkpoint()
+                    };
+                }
+            },
+        );
+        drop(engine);
+        let recovered = Engine::open(Arc::new(vfs.crash(rng.random())), config).unwrap();
+        let r = recovered.recovery_report().clone();
+        for (key, why) in &r.derived_rebuilt {
+            assert!(
+                why == "rebuild-required" || why == "created in the tail",
+                "seed {s}: {key:?} rebuilt: {why}"
+            );
+        }
+        loaded += r.derived_loaded.len();
+        let k = recovered.visible_ts();
+        let p = common::ITEMS_PROJECTION;
+        let i = common::ITEMS_INDEX;
+        let tx = recovered.begin_read_only();
+        if r.derived_loaded.contains(&RepKey::Projection(p)) {
+            let expected: Vec<_> = model
+                .scan_at(ITEMS, k)
+                .unwrap()
+                .into_iter()
+                .map(|(id, row)| (id, row.values()[..3].to_vec()))
+                .collect();
+            assert_eq!(
+                tx.scan_projection(p, None).unwrap().rows(),
+                expected,
+                "seed {s} at {k}"
+            );
+            checked += 1;
+        }
+        if r.derived_loaded.contains(&RepKey::Index(i)) {
+            for category in nexdb_model::history::CATEGORIES {
+                let v = nexdb_core::Value::Text(Arc::from(category));
+                let expected: Vec<_> = model
+                    .scan_at(ITEMS, k)
+                    .unwrap()
+                    .into_iter()
+                    .filter(|(_, row)| row.values()[1] == v)
+                    .collect();
+                assert_eq!(tx.index_lookup(i, &v).unwrap(), expected, "seed {s} at {k}");
+            }
+            checked += 1;
+        }
+    });
+    eprintln!("representations loaded {loaded}, checked {checked}");
+    if seed::env_seed().is_none() {
+        assert!(checked >= 50, "loaded representations checked: {checked}");
+    }
+}
+
 /// Phase 11 exit criterion 1 (index): after every step of the model histories, a forced index
 /// lookup per category and the facet counts at a fresh `begin_read_only()` snapshot succeed
 /// without waiting whenever the index is `Attached`, and equal the model at that snapshot.

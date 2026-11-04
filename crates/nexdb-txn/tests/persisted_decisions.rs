@@ -128,12 +128,12 @@ fn fixture_without_index(vfs: &SimVfs, cfg: EngineConfig) -> (Engine, TableId, T
 /// Decision table, rows 1, 2 and 4: a representation not attached at the capture is
 /// `rebuild-required`; an attached one without an entry is written at `C` (a file of its
 /// kind); unchanged since its entry (only another table committed) it is raised to the new
-/// `C` with its file kept. A reopen keeps working with the raised entry (`written_at <
-/// replay_from`; loading it is work item 6).
+/// `C` with its file kept. A reopen loads the raised entry (`written_at < replay_from`,
+/// work item 6).
 #[test]
 fn not_attached_then_written_then_raised() {
     let vfs = SimVfs::new(1);
-    let (e, _t, u) = fixture(&vfs, config(64 << 20));
+    let (e, t, u) = fixture(&vfs, config(64 << 20));
     e.checkpoint().unwrap();
     assert_eq!(derived(&e, KP), DerivedState::RebuildRequired);
     assert_eq!(derived(&e, KI), DerivedState::RebuildRequired);
@@ -167,10 +167,19 @@ fn not_attached_then_written_then_raised() {
     drop(e);
     let e = Engine::open(shared(&vfs), config(64 << 20)).unwrap();
     assert_eq!(persisted(&e, KP).file, p1.file, "nothing replayed");
-    // Not loaded at open (work item 6): the first attached capture writes, never raises a
-    // file this open did not load.
-    attach(&e);
+    // Work item 6: the raised file (`written_at < replay_from`) is loaded and attached at
+    // open; a checkpoint without commits keeps it, a commit to its table writes it.
+    assert_eq!(e.recovery_report().derived_loaded, [KP, KI]);
+    assert!(e.recovery_report().derived_rebuilt.is_empty());
+    assert_eq!(
+        e.projection_lifecycle(P),
+        Some(nexdb_txn::Lifecycle::Attached)
+    );
     e.checkpoint().unwrap();
+    assert_eq!(persisted(&e, KP).file, p1.file, "unchanged: kept");
+    assert_eq!(persisted(&e, KI).file, i1.file, "unchanged: kept");
+    put(&e, t, 0..1, 5);
+    e.checkpoint_flushing().unwrap();
     assert_ne!(persisted(&e, KP).file, p1.file);
     assert_ne!(persisted(&e, KI).file, i1.file);
     assert!(!exists(&vfs, KP, p1.file), "the replaced file is deleted");
