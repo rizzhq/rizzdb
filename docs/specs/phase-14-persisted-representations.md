@@ -877,7 +877,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer
 | 2 | Segment file format (`nexdb_column::file`): `write_segment_file` (two-pass Text, from a `MergeCursor`), `load_segment_file` with S1–S12; `nexdb-column` → `nexdb-log` path dependency | Segment-file round trip, corruption and decode-rule tests (exit 1, segment part) | 1, 3 | Implemented | `8519714`, docs commit "Phase 14 item 2 implemented" |
 | 3 | `nexdb-log`: manifest kind 5 (`DerivedState::Persisted`, decode rules), `min_replay_from`/`files()`/`retire_replaced` with derived files, `FileKind::Segment` and `FileKind::Index`, plan checks, `ReplayTarget::derived_replay_from` and replay routing, lease term, `RecoveryReport` fields; `FixtureBuilder` writes derived entries and files | Manifest tests (exit 1, manifest part); routing unit tests (record applied only to derived; validated only for tables); retention unit test (exit 4a) | — | Implemented | `14ebff1` |
 | 4 | Index file and writer reconstruction (`nexdb-txn`): write from `IndexRoot`, `IndexWriter::from_file` (X1–X10, inversion, `UNKNOWN`), replay-exact apply, end-of-replay settle (point reads and ordered-scan paths); `check_writer` strengthened (bits of a D row = its dirty codes; clean rows exact) and the debug assertion; index `heap_bytes` | Index-file round trip and corruption tests (exit 1, index part); replay-exact + settle proptest; settle-path equivalence | 3 | Implemented | `0997e19` |
-| 5a | Engine checkpoint decisions and install: per-table last-mutation timestamps, `RepPersist` with epoch, the capture over `section.sync`, the decision table, install of the derived map (install check, `RepPersist` update, retirement), no-op rule, `checkpoint_flushing` | Decision-table tests (exit 2) with stub writes; work-bound test (exit 8, CI part); retention tests 4b, 4c | 3 | Pending | |
+| 5a | Engine checkpoint decisions and install: per-table last-mutation timestamps, `RepPersist` with epoch, the capture over `section.sync`, the decision table, install of the derived map (install check, `RepPersist` update, retirement), no-op rule, `checkpoint_flushing` | Decision-table tests (exit 2) with stub writes; work-bound test (exit 8, CI part); retention tests 4b, 4c | 3 | Implemented | `04428c2`, `b515649`, docs commit "Phase 14 item 5a implemented" (item 3 review fixes: `1ea4e4a`) |
 | 5b | Representation file writes in the checkpoint (projection from `merge_cursor`, index file), `CheckpointStats` per kind, `Engine::representation_bytes`, content-equality hook in the interleaving tests | Content equality (exit 2); `CheckpointStats` vs files on disk with concurrent commits; `representation_bytes` vs the counting allocator | 2, 4, 5a | Pending | |
 | 6 | Engine recovery: open derived components (load, P3 fallbacks, `load_representations`), replay into private loaded writers under `catch_unwind`, end-replay order (authorities, then index settle), re-persist `RepCapture`s before `finish`, attach at engine start, report fields | Exit-3 open tests (every fallback case); raise-across-incarnations test; recovery matrix with derived fixtures, including retention 4d (both rule-A orders); differential suites with reopen steps | 5b | Pending | |
 | 7 | Harnesses and first measurement of every measured criterion (one run each, before the campaign): `nexdb-memory larger-than-memory --representations` (build stage, third reader, verification of representations, `representation_bytes` per sample), `nexdb-experiment recovery --storage lsm` loaded vs rebuild (plus the large-D run), write amplification 600 s, latency 60 s; results compared with the spec's estimates in the implementation notes (a miss stops the phase for a spec amendment, 13b retro) | One run of each with figures and the estimate comparison recorded | 6 | Pending | |
@@ -1214,6 +1214,94 @@ unless the spec fixed it.
   with the debug assertion off (`row 0 of D: bits = dirty codes`; the old ⊆ check accepted
   it) and through the debug assertion with it on (`row 0: code 1 has no bit`).
 
+**Item 5a** (`04428c2`, `b515649`). Each point below is decided by agent judgment (delegated
+2026-11-02) unless the spec fixed it.
+
+- **Module `persist.rs`:** `RepPersist` (four std atomics, Relaxed: its writer, the install
+  under the manifest mutex, and its reader, the capture, are ordered by the checkpoint-run
+  mutex), `RepRoot`, `RepCapture`, `CapturedRep` (key, decision, the epoch and `RepPersist`
+  values the capture read, the handle) and `decide`, the decision table's rows after "not
+  attached" as a pure function (unit test `the_decision_table_in_order`). `RepPersist` lives in
+  `RepControl` as `persist: Arc<RepPersist>`, so it outlives rebuilds (the epoch tells
+  incarnations apart) and the capture of an attached writer reaches it through
+  `SyncWriter::control()`; for a representation not attached the handle is taken from the
+  projection and index maps **after** the commit section (leaf locks, no new edge under the
+  section).
+- **`persist_root`** builds the root from the writer's state (`ProjectionWriter`: the live
+  generation's `DeltaRoot`, `lower`, `from_compaction`; `IndexWriter`: `root.clone()`), O(1),
+  instead of keeping the published `Arc`: between commits the writer's state is exactly what
+  its last `publish` (or attach, swap, merge or prune install) published, and the capture runs
+  in the commit section. A writer returning `None` (test writers) is treated as not attached.
+- **Last-mutation timestamps:** `Store::last_mutation: BTreeMap<TableId, AtomicU64>` beside
+  `tables`, inserted (0) by `add_table`, stored by `Store::apply_commit` for every table of the
+  commit (after the authority applies, same commit section), read by the capture under the
+  store read lock it already holds. Recovery tracks, per table, the last commit **passed to
+  `EngineReplay::apply`** (every mutation of it, also ones only a derived component will apply
+  once item 6 routes them) and sets the values after `from_parts`.
+- **Capture:** `capture_checkpoint(flushing)` reads `wal_appended` once (also the checkpoint
+  task's mark) and records `tables + representations` as the capture's steps
+  (`Engine::checkpoint_capture_steps`, doc-hidden, for the work-bound test).
+  `checkpoint_flushing` passes `flushing = true` (`checkpoint_run_with`); plain checkpoints and
+  the stalled helper's pass `false`.
+- **Install:** the derived map is built from the decisions only (every representation of the
+  header has one); `Raise` and `Keep` require the current entry to be the persisted entry the
+  capture read (`replay_from` equal; `CheckpointCorrupted` of the manifest otherwise, an engine
+  bug since only serialized checkpoints write derived entries). `check_derived_file` is the
+  per-attempt install check (release builds too): a kind 5 entry names a file of its kind the
+  current manifest references, or one the attempt's `ComponentFiles` created (review of item 3,
+  L1). `RepPersist` is updated after `install` under the manifest mutex: `Write` → `{C, F,
+  wal_now, capture epoch}`, `Raise` → `{C, F kept, wal_now, capture epoch}`, `Keep` →
+  unchanged, `RebuildRequired` → cleared. On an error nothing is updated and the attempt's
+  files (the representation files included: they are allocated through `ComponentFiles`) are
+  retired.
+- **Stub writes:** `persist::write_rep_file` writes `nexdb-log`'s fixture placeholder of the
+  key's kind (`write_placeholder_derived_file`: envelope header, `written_at` and id, a footer
+  of the kind's layout), synced, before the checkpoint's `sync_dir`. Nothing decodes it before
+  item 6; item 5b replaces the body with the segment and index file writers (the captured
+  `RepRoot` is held until the write ends already). Until then a database's kind 5 entries name
+  placeholders: a reopen does not load them (item 6), every representation starts with
+  `RepPersist` empty and its first attached capture writes; a re-persist turns them all
+  `rebuild-required` (recovery step 5 with nothing loaded).
+- **Recovery's re-persist** carries one `CapturedRep` per representation, all
+  `RebuildRequired` without a handle (no engine yet); item 6 adds `Write`/`Raise` for loaded
+  writers.
+- **Crash-loop CI seed:** the representation files change the operation indexes of the LSM
+  crash loop, so seed 278 no longer reached the `A + 1` recovery path (`with_in_flight` 0);
+  seeds 278–314 recover only at `A`, and 315, the first of a debug-build search from 278,
+  reaches it (7 at `A`, 1 at `A + 1`, 2 checkpoints, 794 LSM components checked; the path
+  keeps its deterministic test in `checkpoint.rs`).
+- **Tests** (`tests/persisted_decisions.rs`, reference tables, 1 KiB WAL segments):
+  `not_attached_then_written_then_raised` (rows 1, 2, 4; a reopen after a raise, then the
+  first attached capture writes since nothing was loaded), `a_rebuilt_representation_is_written_not_raised`
+  (row 3, no commit at all), `keep_below_the_threshold_write_when_flushing_or_past_it` (rows
+  5–7: keep holds the WAL; `checkpoint_flushing` writes the changed projection and raises an
+  unchanged index; a sweep of one-row commits keeps below `cwb / 2` and writes past it),
+  `the_no_op_rule_writes_a_newly_attached_representation`,
+  `a_raise_across_a_disconnect_and_rebuild_is_a_write` (review finding 14-1, the 5a part: the
+  reopen and content check of the spec's test are item 6's),
+  `a_rebuild_between_capture_and_install_makes_the_next_checkpoint_write` (checkpoint hook),
+  `a_disconnected_representation_releases_the_wal` (exit 4b: injected panic, no executor,
+  segments 4+ → ≤ 2, file deleted), `the_wal_an_attached_representation_holds_stays_bounded`
+  (exit 4c: the task's rule plus one extra checkpoint `0.45 × cwb` after each write, the worst
+  case; at `cwb` = 8 KiB, 5 writes and 6 keeps, at most 12 794 bytes on disk against 1.5 × cwb
+  + one segment = 13 312; the `F + cwb` term needs real files, item 5b). `work_bound.rs`
+  asserts 4 capture steps (2 tables, 2 representations) and both representations persisted
+  (exit 8, CI part; `Commit` holds report no work, as
+  `checkpoint_rows_are_read_outside_the_commit_section` asserts). With `NEXDB_LSM_TINY=1` an
+  earlier stalled-helper or task checkpoint may write them first and this one keep them, so the
+  test does not require `replay_from = C` (`b515649`).
+- **Must-fail checks** (by hand, reverted): (1) without the epoch check,
+  `a_rebuilt_representation_is_written_not_raised`,
+  `a_rebuild_between_capture_and_install_makes_the_next_checkpoint_write` and
+  `a_raise_across_a_disconnect_and_rebuild_is_a_write` fail (the last one keeps the entry: sound
+  but not the required write); (2) the spec's hand check, the epoch check removed and
+  `last_mut` replaced by a writer-side change mark (no change seen since the rebuilt writer
+  attached), makes `a_raise_across_a_disconnect_and_rebuild_is_a_write` raise the stale file
+  (`FileId(5)` kept); (3) the no-op rule without its derived clause fails
+  `the_no_op_rule_writes_a_newly_attached_representation`; (4) ignoring `flushing` fails
+  `keep_below_the_threshold_write_when_flushing_or_past_it`. "Capture outside the commit
+  section" is item 5b's content-equality hand check.
+
 ## Review log
 
 | Item | Source | Finding (file:line) | Resolution |
@@ -1254,9 +1342,9 @@ unless the spec fixed it.
 | 1 | agent code review | L3 (low) `MergeCursor::next_chunk` skips tombstones and newer versions without counting toward `max`, so a call is O(delta) (`view.rs:503–547`) | Fixed in 701c199: every passed segment row and delta entry counts (plus at most one row's entries gathered at once; `DeltaCursor` gathers one row per step and counts visited entries); chunks may be short or empty before the end, `is_done()` reports it; `debug_assert!(ts >= segment.t0())` in `merge_cursor`; unit test `merge_cursor_calls_are_bounded_by_max` (must-fail checked); spec interface and notes updated, so item 5b's writer loops on `is_done()` |
 | 1 | agent code review | L4 (low, optional) no interleaved proptest of a partially consumed cursor while the writer moves on | Added in 701c199: `merge_cursor_equals_merge_scan` opens cursors mid-history and reads one chunk per later step through appends, run merges, compactions and rewrites, comparing with the `merge_scan` of the root taken at opening |
 | 1 | agent code review | Nit: `build_segment` inlined a copy of `project()` (`projection.rs`) | Fixed in 701c199: `project_into(&mut Vec)`, used by `project` and `build_segment` |
-| 3 | agent code review | L1 (low) the install check ignores the file kind and accepts any id this checkpointer allocated, not only this attempt's (`checkpoint.rs:564–588`) | Fixed in the review commit (`Work-Item: phase-14/review`): the old map is keyed `FileId → (FileKind, FileRef)` and a carried file must keep its kind (test: a segment file named by an index entry is refused, must-fail checked). Per-attempt tracking at the checkpointer is not possible (LSM runs are allocated by flushes between installs and named by a later install), so the checkpointer keeps "allocated by this checkpointer" (doc and item 3 notes reworded); the per-attempt rule for derived files is the engine's `check_derived_file` (item 5a) |
-| 3 | agent code review | L2 (low) an unknown `rep` or kind 4 `state` decoded as Invalid (fallback), not Unsupported (`manifest.rs:296–300, 847`) | Fixed in the review commit: `unsupported_entry` classifies an unknown `rep` (kinds 4, 5) and an unknown kind 4 `state` as `Unsupported`; `unknown_versions_are_unsupported_not_invalid` covers all three (must-fail checked) |
-| 3 | agent code review | L4 (low) doc lines over 100 characters (`checkpoint.rs:663`, `files.rs:8`, `files.rs:349`) | Fixed in the review commit (rewrapped) |
+| 3 | agent code review | L1 (low) the install check ignores the file kind and accepts any id this checkpointer allocated, not only this attempt's (`checkpoint.rs:564–588`) | Fixed in 1ea4e4a (`Work-Item: phase-14/review`): the old map is keyed `FileId → (FileKind, FileRef)` and a carried file must keep its kind (test: a segment file named by an index entry is refused, must-fail checked). Per-attempt tracking at the checkpointer is not possible (LSM runs are allocated by flushes between installs and named by a later install), so the checkpointer keeps "allocated by this checkpointer" (doc and item 3 notes reworded); the per-attempt rule for derived files is the engine's `check_derived_file` (item 5a) |
+| 3 | agent code review | L2 (low) an unknown `rep` or kind 4 `state` decoded as Invalid (fallback), not Unsupported (`manifest.rs:296–300, 847`) | Fixed in 1ea4e4a: `unsupported_entry` classifies an unknown `rep` (kinds 4, 5) and an unknown kind 4 `state` as `Unsupported`; `unknown_versions_are_unsupported_not_invalid` covers all three (must-fail checked) |
+| 3 | agent code review | L4 (low) doc lines over 100 characters (`checkpoint.rs:663`, `files.rs:8`, `files.rs:349`) | Fixed in 1ea4e4a (rewrapped) |
 
 ## Retro
 
