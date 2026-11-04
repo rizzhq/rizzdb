@@ -2306,6 +2306,7 @@ impl EngineInner {
     /// decisions": the attached writers are the ones in `section.sync`; per representation one
     /// root clone, one epoch load and the `RepPersist` and last-mutation loads).
     fn capture_checkpoint(&self, flushing: bool) -> Result<CheckpointCapture> {
+        let probe = self.capture_probe.get(); // its mutex is never taken under the section
         let Some(mut section) = self.commit_section() else {
             return Err(Error::Poisoned);
         };
@@ -2313,7 +2314,6 @@ impl EngineInner {
         if self.poisoned.load(Ordering::Acquire) || section.durable.poisoned() {
             return Err(Error::Poisoned);
         }
-        let probe = self.capture_probe.get();
         if let Some(probe) = &probe {
             probe(true);
         }
@@ -2660,7 +2660,7 @@ impl RepresentationBytes {
 /// A test probe of the checkpoint capture ([`EngineInner::set_capture_probe`]).
 pub type CaptureProbe = std::sync::Arc<dyn Fn(bool) + Send + Sync>;
 
-/// The capture probe's cell: a leaf mutex read once per capture (before the probe runs).
+/// The capture probe's cell: a leaf mutex read once per capture, before the commit section.
 #[derive(Default)]
 struct CaptureProbeCell(std::sync::Mutex<Option<CaptureProbe>>);
 
