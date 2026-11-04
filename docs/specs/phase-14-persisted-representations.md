@@ -403,16 +403,22 @@ impl MergeCursor {
 }
 
 // nexdb_column::file — segment files (needs nexdb-log: Vfs, FileId, envelope, crc32c)
+/// What a file stores (the writer's input; `LoadedSegment::header` of a loaded file).
 pub struct SegmentFileHeader { pub written_at: Timestamp, pub projection: ProjectionId,
     pub table: TableId, pub columns: Vec<(ColumnId, DataType)>, pub schema_columns: u32,
-    pub block_rows: u32 }
-/// Pass 1 (Text columns only): the sorted dictionaries; pass 2: blocks streamed to the file.
+    pub block_rows: u32, pub next_sequence: u64 }
+/// What the loader expects (review of item 2, L3): the catalog's definition now and the
+/// engine's `block_rows` (`for_projection(def, table, config.block_rows)`; `.header(C, seq)`).
+pub struct SegmentFileExpect { pub projection: ProjectionId, pub table: TableId,
+    pub columns: Vec<(ColumnId, DataType)>, pub schema_columns: u32, pub block_rows: u32 }
+/// The rows of `root.merge_cursor(header.written_at)`, read in both passes (review of item 2,
+/// M2). Pass 1 (Text columns only, only they materialized): the sorted dictionaries; pass 2:
+/// blocks, then the meta region streamed in pieces, through a buffer of at most 1 MiB.
 pub fn write_segment_file(vfs: &dyn Vfs, id: FileId, header: &SegmentFileHeader,
-    source: &dyn Fn() -> MergeCursor)        // called once per pass
-    -> Result<(FileRef, SegmentWriteStats)>;
+    root: &DeltaRoot) -> Result<(FileRef, SegmentWriteStats)>;
 /// Every check below; the result's `t0` is the caller's (the entry's `replay_from`).
 pub fn load_segment_file(vfs: &dyn Vfs, names: &[String], file: &FileRef,
-    expect: &SegmentFileHeader /* written_at not compared */, t0: Timestamp) -> Result<Segment>;
+    expect: &SegmentFileExpect, t0: Timestamp) -> Result<LoadedSegment /* segment, header */>;
 ```
 
 ```rust
@@ -506,17 +512,24 @@ The manifest's `FileRef::footer_crc` is `footer_crc` (crc32c of footer bytes 0..
 - S4 meta fully consumed; `projection` and `table` equal the manifest entry's representation;
 - S5 column ids and types equal the projection's definition in the catalog; `schema_columns`
   ≤ the table's column slots (ADR 0020);
-- S6 `written_at ≤` the entry's `replay_from`; `block_rows ≥ 1`;
+- S6 `written_at ≤` the entry's `replay_from`; `block_rows ≥ 1` and equal to the engine's
+  `block_rows` (review of item 2, L1: a database reopened with another block size rebuilds);
 - S7 block offsets contiguous from 16 and ending at `meta_offset`; every block `rows` in
   `1..=block_rows`, every block but the last exactly `block_rows`; rows summing to `rows`;
 - S8 each Text dictionary strictly ascending, valid UTF-8;
 - S9 per block: its CRC; consumed exactly; `width ≤ 64`;
-- S10 row ids strictly ascending within and across blocks, below the file's `next_sequence` (the
+- S10 each block's `base` is its first row id (offset 0: `Segment::position` binary-searches the
+  bases; review of item 2, H1); row ids strictly ascending within and across blocks, below the
+  file's `next_sequence` (the
   table's at `written_at`, from the capture's header; the table component's own value may be
   lower when rule A holds the table below the representation); after replay, the file's
   `next_sequence` must be ≤ the recovered table's (else the file is dropped to rebuild, P3);
 - S11 Text codes `< dict_len`; Bool and validity padding bits zero; Json valid canonical text;
-  a NULL slot's Json length 0;
+  a NULL slot's Json length 0; the canonical encoding (review of item 2, L1): packed padding
+  zero, NULL slots zero, row-id, `Int64` and `Text` widths minimal, an `Int64` base the block's
+  minimum (0 if every slot is NULL), and every dictionary entry some row's value (checked after
+  the last block). With S6's `block_rows`, an accepted file is byte for byte the writer's file
+  of its segment and header;
 - S12 zone maps (recomputed from the decoded block) equal the stored ones; `has_values == 0` iff
   `null_count == rows`.
 
@@ -628,10 +641,16 @@ visible_ts = C`) and reads its `RepShared::epoch`, its
 - `wal_now` is the engine's WAL appended-bytes counter (13b `Durable::appended_counter`), read
   once per capture.
 - **Write** (step 4, outside every engine lock but the manifest mutex in short holds for
-  `allocate`, the checkpoint pin held): projection — `write_segment_file` with `written_at = C`,
-  the source `root.delta.merge_cursor(C)` read in chunks of `work_batch`; two passes when the
-  projection has Text columns (dictionaries, then blocks), one otherwise; buffer ≤ 1 MiB plus
-  one chunk plus the cursor's sorted tail copy (≤ N entries). Index — the index file from the
+  `allocate`, the checkpoint pin held): projection — `write_segment_file(vfs, id, &header,
+  &root.delta)` with `header = SegmentFileExpect::for_projection(def, table, config.block_rows)
+  .header(C, next_sequence)`; the writer reads `merge_cursor(C)` itself in each pass, in
+  chunks that fill the block being encoded; two passes when the projection has Text columns
+  (dictionaries, then blocks), one otherwise; buffer ≤ 1 MiB plus one block plus the block
+  index (≈ 150–300 bytes per block) plus the cursor's sorted tail copy (≤ N entries) plus, per
+  Text column with `d` distinct values, its dictionary: ≈ 38–41 bytes per distinct value
+  measured (the pass-1 `BTreeSet` of `Arc`s, then the sorted 16-byte `Vec`; the strings are
+  the root's), unavoidable while codes are the sorted dictionary's (review of item 2, M1).
+  Every error retires the file (13a orphan). Index — the index file from the
   `IndexRoot`: values in `PMap` order, each `PBitmap`'s chunks serialized with `serialize_into`,
   D's `PBitmap` the same way (already ordered by sequence; no sort, no timestamps). No authority
   read, no root cell or writer access. Each writer syncs its file; the checkpoint's one
@@ -688,7 +707,9 @@ included, before it runs.
    `FILE_ID_LEASE + 4 × ⌈replay bytes / spill_unit⌉ + (persisted derived entries)` — the
    re-persist writes one file per representation.
 2. **Open components**: tables as 13a/13b; then, unless `load_representations` is off, every kind
-   5 entry: projection → `load_segment_file(.., t0 = replay_from)` → a private `DeltaWriter`
+   5 entry: projection → `load_segment_file(.., SegmentFileExpect::for_projection(def, table,
+   config.block_rows), t0 = replay_from)` (the after-replay S10 check reads
+   `LoadedSegment::header.next_sequence`) → a private `DeltaWriter`
    over it (generation `shared.next_generation()`, empty delta), `lower = replay_from`; index → `IndexWriter::from_file`,
    `lower` from the file. A failing check makes that representation **rebuild** (P3, reason
    recorded). Each loaded writer is held by `EngineReplay` with its `replay_from` and a flag
@@ -775,7 +796,7 @@ MiB.
 | Projection delta | 8.6–17.2 | compaction when `len > max(16 N, rows / 8 = 150 k)` and half reclaimable: 150–300 k entries × ≈ 60 B (chunk slots 16 + 2 × 8 B + run entry 24 B + row set) |
 | Swap transient | + 6.2 segment + ≤ 17.2 follower | a compaction or rewrite while readers hold the old generation |
 | Index on `ver` | ≈ 7.6 | latest values 1.32 M × 4 B = 5.0; ≈ 10 values, 1.2 M bits as Roaring ≈ 1–2; D after 100-ms GC passes ≈ 2–4 k rows × ≈ 200 B < 1 |
-| Checkpoint write | + ≈ 3.5 | one chunk (≈ 0.3), ≤ 1 MiB buffer, the cursor's tail copy (≤ N entries), containers path-copied by commits while the write holds the old index root (≤ one bitmap ≈ 2) |
+| Checkpoint write | + ≈ 3.5 | one chunk (≈ 0.3), ≤ 1 MiB buffer, the block index (≈ 0.3), the cursor's tail copy (≤ N entries), containers path-copied by commits while the write holds the old index root (≤ one bitmap ≈ 2); per projected Text column ≈ 40 B per distinct value (review of item 2, M1; 0 for `(k, ver)`, ≈ 40 KiB for the L1 `category`, ≈ 47 MiB for a unique Text column over 1.2 M rows) |
 | Build stage | ≈ 13.4 | final segment + one chunk (≈ 6.5) and the index writer (≈ 6.9); streaming builds |
 | Builder Text interning (transient, review M1) | 0 | ≈ 45–86 B per distinct value of each projected Text column (`Segment::builder_transient_bound`); `(k, ver)` has none. A projection of a unique Text column over 1.2 M rows would add ≈ 51–98 MiB during its build and compactions |
 | Reopen | ≈ 32 | segment 6.2 + index 7.6 + delta from at most `max(1.5 × cwb, F + cwb)` ≈ 96 MiB of WAL ≈ 330 k records ≈ 19; replay-exact index: no D growth |
@@ -874,7 +895,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
 | 1 | `nexdb-column`: FOR-packed row ids per block in `Segment`; `SegmentBuilder` (streaming, insertion-order Text codes remapped at `finish`); `Segment::build` via the builder; `Segment::heap_bytes`; `DeltaRoot::merge_cursor`. Engine builds stream: `ProjectionBuild`, compaction `build_segment`, `IndexBuild` without collecting rows | Builder and packed-row-id proptests; `merge_cursor` proptest; existing projection, swap and index tests unchanged; a 200 000-row handover build's transient heap ≤ final representation + 2 chunks (counting allocator in `nexdb-memory` self-test; after the review: 2 measured chunks + the builder's computed terms, also for a high-cardinality Text projection, flat in `N`) | — | Reviewed | `8f39846`, `fba2b86` (docs); review `701c199`, docs commit "Phase 14 item 1 reviewed" |
-| 2 | Segment file format (`nexdb_column::file`): `write_segment_file` (two-pass Text, from a `MergeCursor`), `load_segment_file` with S1–S12; `nexdb-column` → `nexdb-log` path dependency | Segment-file round trip, corruption and decode-rule tests (exit 1, segment part) | 1, 3 | Implemented | `8519714`, docs commit "Phase 14 item 2 implemented" |
+| 2 | Segment file format (`nexdb_column::file`): `write_segment_file` (two-pass Text, from a `MergeCursor`), `load_segment_file` with S1–S12; `nexdb-column` → `nexdb-log` path dependency | Segment-file round trip, corruption and decode-rule tests (exit 1, segment part) | 1, 3 | Reviewed | `8519714`, docs commit "Phase 14 item 2 implemented"; review `f5c2635`, docs commit "Phase 14 item 2 reviewed" |
 | 3 | `nexdb-log`: manifest kind 5 (`DerivedState::Persisted`, decode rules), `min_replay_from`/`files()`/`retire_replaced` with derived files, `FileKind::Segment` and `FileKind::Index`, plan checks, `ReplayTarget::derived_replay_from` and replay routing, lease term, `RecoveryReport` fields; `FixtureBuilder` writes derived entries and files | Manifest tests (exit 1, manifest part); routing unit tests (record applied only to derived; validated only for tables); retention unit test (exit 4a) | — | Implemented | `14ebff1` |
 | 4 | Index file and writer reconstruction (`nexdb-txn`): write from `IndexRoot`, `IndexWriter::from_file` (X1–X10, inversion, `UNKNOWN`), replay-exact apply, end-of-replay settle (point reads and ordered-scan paths); `check_writer` strengthened (bits of a D row = its dirty codes; clean rows exact) and the debug assertion; index `heap_bytes` | Index-file round trip and corruption tests (exit 1, index part); replay-exact + settle proptest; settle-path equivalence | 3 | Implemented | `0997e19` |
 | 5a | Engine checkpoint decisions and install: per-table last-mutation timestamps, `RepPersist` with epoch, the capture over `section.sync`, the decision table, install of the derived map (install check, `RepPersist` update, retirement), no-op rule, `checkpoint_flushing` | Decision-table tests (exit 2) with stub writes; work-bound test (exit 8, CI part); retention tests 4b, 4c | 3 | Implemented | `04428c2`, `b515649`, docs commit "Phase 14 item 5a implemented" (item 3 review fixes: `1ea4e4a`) |
@@ -993,11 +1014,9 @@ unless the spec fixed it.
   from the capture's header; the spec's struct lacked it). `load_segment_file` returns
   `LoadedSegment { segment, header }`, `header` holding the file's `written_at`,
   `next_sequence`, `block_rows` and `schema_columns`, so item 6 can make S10's after-replay
-  check. `SegmentFileHeader::for_projection(def, table)` builds the loader's expectation from
-  the catalog. `SegmentWriteStats { rows, blocks, bytes, passes, dict_values }`. The loader
-  compares `projection`, `table`, `columns` and `schema_columns` of `expect` (S4, S5) and
-  ignores its `written_at`, `block_rows` and `next_sequence`; the loaded segment takes the
-  file's `block_rows`. `nexdb-column` depends on `nexdb-log` and `crc32c` (both workspace
+  check. `SegmentWriteStats { rows, blocks, bytes, passes, dict_values }`. After the review
+  (L3, M2) the loader takes a `SegmentFileExpect` and the writer a `&DeltaRoot`; see "Review
+  fixes" below. `nexdb-column` depends on `nexdb-log` and `crc32c` (both workspace
   crates already; no new dependency).
 - **One block encoder for both:** the block encoding of `SegmentBuilder` moved into a
   `pub(crate) BlockEncoder` (row-id frame of reference, per-column validity, data and zone
@@ -1011,10 +1030,10 @@ unless the spec fixed it.
   up by binary search. The cursor is read in chunks that fill the block being encoded
   (`block_rows − pending`), not in chunks of `work_batch`: no lock is held, and the value
   buffer is then one block; both passes loop on `is_done()` (short or empty chunks, item 1
-  review L3). Encoded blocks are buffered and appended at 1 MiB. A source that breaks the
-  contract (order, partition, `next_sequence`, types, a Text value missing from pass 1)
-  panics, as `SegmentBuilder::push` does: it is a caller bug, and the writer never writes a
-  file its loader would reject.
+  review L3). Encoded blocks are buffered and appended at 1 MiB. A root that breaks the
+  contract (order, partition, `next_sequence`, types) panics, as `SegmentBuilder::push` does:
+  it is a caller bug, and the writer never writes a file its loader would reject. After the
+  review (M2) a Text value missing from pass 1 is an error instead (below).
 - **Rule names and order:** every reason starts with `"S<n>: "`; block rules add `"block b: "`.
   S1–S8 run on the footer, header and meta region; then each block runs S9–S12 before the next
   block is read.
@@ -1066,7 +1085,97 @@ unless the spec fixed it.
   6.1 MiB matches the memory table's 6.2 MiB (the file is smaller because validity is a bit per
   row on disk and a byte per row in memory); loading is within criterion 3's "≤ 50 ms" for the
   4× projection and above it (71 ms) for the L1 shape with a dictionary, still far below the
-  1–4 s rebuild.
+  1–4 s rebuild. (Re-measured in the review with a committed harness: the 71 ms was a single
+  cold run; see "Review fixes".)
+
+**Item 2 review fixes** (`f5c2635`, `Work-Item: phase-14/review`; Review log, item 2). Decided by
+agent judgment (delegated 2026-11-02) where the finding left a choice.
+
+- **H1:** S10 requires `base == ` the block's first row id (offset 0) before the order checks.
+  Verified first: a file with block 1's base 6 and offsets 2, 4, 6, 8 (ids unchanged) loaded,
+  and `position(id 6)` returned `None`; with block 2's base 0 and offsets 16, 18 (a base below
+  block 1's) `position` missed ids 8–14. Both crafted files are now `s10_row_ids` cases.
+- **L1 (canonical encoding):** S11 adds minimal row-id, `Int64` and `Text` widths, `Int64`
+  base = the block's minimum (0 if all NULL), and a dictionary-coverage check after the last
+  block (`"S11: column c: dictionary entry i unused"`, a bit per entry set by the fused pass;
+  the writer's dictionaries hold exactly the rows' values). **`block_rows`: required equal to
+  the engine's** (`SegmentFileExpect::block_rows` from `EngineConfig::block_rows`, S6) rather
+  than bounded: the format has one row-to-block layout per block size, and a database reopened
+  with another `block_rows` rebuilds its projections (as before Phase 14) instead of serving a
+  segment the engine would never build. With these, "an accepted file decodes to exactly one
+  segment" holds in the strong sense: the file is the writer's byte for byte (the module
+  docs say so). `s11_canonical_encoding`, the S6 and S7 cases.
+- **M1:** the meta region is streamed (`put_meta` into a `MetaSink` over the output: running
+  `crc32c_append` and length, every piece through `Out::put`, which flushes before a piece
+  that would overflow 1 MiB and appends pieces of ≥ 1 MiB directly); dictionary strings and
+  `Text`/`Json` zone values go out straight from their `Arc`s (`put_value_to`, equal to the
+  codec's `put_value`, unit-tested). Blocks are encoded into a one-block scratch and put the
+  same way, so the buffer never exceeds 1 MiB. `meta_region_streams_through_the_buffer`: a
+  150 000-value unique Text column (meta region > 3 MiB) reaches the file in appends ≤ 1 MiB,
+  and a 1.5 MiB JSON value's block and zone values are the only appends above it; both round
+  trip (must-fail: a buffer without the split fails it). **Measured** (release, a temporary
+  `nexdb-memory` mode with a file system that discards the bytes; peak live heap during
+  `write_segment_file` minus before; `(id, name)`):
+
+  | Rows, distinct names | Before (`8519714`) | After | Per distinct value beyond 1 MiB, after |
+  | --- | --- | --- | --- |
+  | 1.2 M, 1.2 M | 89 607 KiB | 49 028 KiB | 41.0 B |
+  | 1.2 M, 200 000 | 19 338 KiB | 8 427 KiB | 37.9 B |
+  | 200 000, 200 000 | 19 595 KiB | 8 427 KiB | 37.9 B |
+  | 1 M, 1 000 | 2 376 KiB | 1 312 KiB | (1 MiB buffer + ≈ 290 KiB block index and block) |
+
+  The remaining O(dictionary) term is pass 1's `BTreeSet<Arc<str>>` and the sorted
+  `Vec<Arc<str>>` it becomes (16 B per value through pass 2); it is unavoidable while block
+  codes are positions in the sorted dictionary, and is now stated under "Checkpoint
+  decisions", Write, and in the memory table (≈ 40 B per distinct value; 0 for `(k, ver)`).
+- **M2:** `write_segment_file(vfs, id, &header, &root)` reads `root.merge_cursor(header.
+  written_at)` in both passes (the root is immutable, so the passes see the same rows; no
+  separate `ts` argument, `written_at` is the one source). A Text value missing from the
+  dictionaries and a pass-1/pass-2 row-count mismatch return `CheckpointCorrupted` naming the
+  file (not testable without a cursor bug), so item 5b's retire-on-error path runs; `u32`
+  length overflows return `Unsupported` (L4). **For item 5b:** build the header with
+  `SegmentFileExpect::for_projection(def, table, config.block_rows).header(C,
+  next_sequence)`, pass `&root.delta`, and retire the file on every `Err`.
+- **L2:** `Decoder::block` unpacks each `Packed` once (`Packed::unpack_into`, sequential) into
+  a reused scratch and makes one pass per column: NULL slots zero, Text codes below
+  `dict_len` and coverage bits, min and max offsets, valid count; then O(1) checks per column
+  (the `Int64` overflow check is `base + max offset ≤ i64::MAX` once per block, so the
+  per-row check the finding proposed to skip is gone entirely), and the zone map built from
+  min/max, compared by S12. Pass 1 of the writer materializes only the Text columns
+  (`MergeCursor::next_chunk_of`, crate-private, in `view.rs`: the one change outside
+  `file.rs`/`segment.rs`). **Re-measured** with `measure_write_and_load` (committed, ignored;
+  `cargo test -p nexdb-column --release --lib file::tests::measure_write_and_load -- --ignored
+  --nocapture`; minimum of 9 runs, three invocations, on a shared machine at load ≈ 10–12):
+
+  | Projection | Rows | File | Heap | Write before → after | Load before → after |
+  | --- | --- | --- | --- | --- | --- |
+  | 4× `(k, ver)` | 1.2 M | 4.16 MB (3.47 B/row) | 6.3 MiB | 85–108 ms → 84–88 ms | 39–40 ms → 7.8–7.9 ms |
+  | L1-like `(id, category, value)` | 1 M | 6.77 MB (6.77 B/row) | 9.3 MiB | 336–528 ms → 311–342 ms | 38–43 ms → 11.1 ms |
+
+  Before the fix the medians under load were 54–71 ms (4×) and 57–98 ms (L1), and the first
+  runs of a process 52–96 ms, which is how the original single run measured 71 ms. Loading is now well within
+  criterion 3's ≤ 50 ms sub-estimate for both shapes. The write is dominated by the per-row
+  dictionary work (the `BTreeSet` insert and the binary search, ≈ 10 string comparisons each)
+  and `Segment::value` decoding through the cursor; pass 1 reading only the Text column did
+  not change it measurably (no target; ≈ 0.3 s per million rows with Text, once per
+  checkpoint and projection).
+- **L3:** `SegmentFileExpect { projection, table, columns, schema_columns, block_rows }` is the
+  loader's input (`for_projection(def, table, block_rows)`, `header(written_at,
+  next_sequence)`); `SegmentFileHeader` is only what a file stores (`expect()` for tests).
+  `block_rows` joined the expectation for L1. **For item 6:** the after-replay S10 check reads
+  `LoadedSegment::header.next_sequence` (the expectation has none).
+- **L4:** `nexdb_log::codec::data_type_tag` replaces the local `type_tag`. The block and
+  `Json` length `expect`s became `Unsupported` errors: no row-size limit rules them out (a
+  committed row is bounded by the 16 MiB record limit, ADR 0002, but a block holds
+  `block_rows` rows, so 1 024 large `Json` values exceed a `u32` block length). The remaining
+  `expect`s (block rows and NULL counts in a `u32`) are bounded by `block_rows: u32`.
+- **Must-fail checks** (a script disabled one check at a time, reverted): the base check fails
+  `s10_row_ids`; the row-id width, `Int64` width, `Int64` base (both the valid and the all-NULL
+  case), `Text` width and coverage checks each fail `s11_canonical_encoding`; the `block_rows`
+  equality fails `s6_written_at_and_block_rows`; removing the buffer split fails
+  `meta_region_streams_through_the_buffer`; a wrong `Json` tag in `put_value_to` fails
+  `streamed_values_equal_the_codec`; removing the `Int64` overflow check fails
+  `s11_slot_values`.
 
 **Item 3** (`14ebff1`). Each point below is decided by agent judgment (delegated 2026-11-02)
 unless the spec fixed it.
@@ -1345,6 +1454,13 @@ unless the spec fixed it.
 | 3 | agent code review | L1 (low) the install check ignores the file kind and accepts any id this checkpointer allocated, not only this attempt's (`checkpoint.rs:564–588`) | Fixed in 1ea4e4a (`Work-Item: phase-14/review`): the old map is keyed `FileId → (FileKind, FileRef)` and a carried file must keep its kind (test: a segment file named by an index entry is refused, must-fail checked). Per-attempt tracking at the checkpointer is not possible (LSM runs are allocated by flushes between installs and named by a later install), so the checkpointer keeps "allocated by this checkpointer" (doc and item 3 notes reworded); the per-attempt rule for derived files is the engine's `check_derived_file` (item 5a) |
 | 3 | agent code review | L2 (low) an unknown `rep` or kind 4 `state` decoded as Invalid (fallback), not Unsupported (`manifest.rs:296–300, 847`) | Fixed in 1ea4e4a: `unsupported_entry` classifies an unknown `rep` (kinds 4, 5) and an unknown kind 4 `state` as `Unsupported`; `unknown_versions_are_unsupported_not_invalid` covers all three (must-fail checked) |
 | 3 | agent code review | L4 (low) doc lines over 100 characters (`checkpoint.rs:663`, `files.rs:8`, `files.rs:349`) | Fixed in 1ea4e4a (rewrapped) |
+| 2 | agent code review | H1 (high) S10 never checks that a block's `base` is its first row id, which `Segment::position` (binary search over the bases) relies on; a crafted file with a shifted base and compensated offsets loads and `position` misses rows (`file.rs:724–740`, `segment.rs:360–372`) | Verified (both crafted files loaded; `position(id 6)` was `None`, and with a base below an earlier block's ids 8–14 were missed). Fixed in f5c2635: S10 requires offset 0 first; two crafted `s10_row_ids` cases (must-fail checked) |
+| 2 | agent code review | M1 (medium) the writer holds the encoded meta region twice (`Meta::encode()` `Vec` copied into the output buffer) (`file.rs:576–606`) | Verified. Fixed in f5c2635: the meta region is streamed in pieces with a running `crc32c_append` through the ≤ 1 MiB buffer (pieces ≥ 1 MiB appended directly; strings and `Json`/`Text` zone values from their `Arc`s); `meta_region_streams_through_the_buffer` checks every append ≤ 1 MiB for a > 3 MiB meta region (must-fail checked). Measured peak transient for a unique Text column over 1.2 M rows: 89 607 → 49 028 KiB; the remaining ≈ 40 B per distinct value (pass 1's dictionary) is stated in the spec's Write step and memory table |
+| 2 | agent code review | M2 (medium) the two passes are consistent only by convention (`source: &dyn Fn() -> MergeCursor`), and a dictionary miss panics (`file.rs:461–466, 557–566`) | Verified. Fixed in f5c2635: `write_segment_file(vfs, id, &header, &root)` calls `root.merge_cursor(header.written_at)` in both passes (`written_at` is the one timestamp; no separate `ts`); a dictionary miss or a row-count mismatch between the passes is `CheckpointCorrupted`, so 5b's retire-on-error runs; fixture caller updated; 5b usage documented in the item 2 notes |
+| 2 | agent code review | L1 (low) non-canonical encodings accepted: packed width above the minimum, `Int64` base below the minimum or nonzero in an all-NULL block, any `block_rows`, unused dictionary entries | Verified. Fixed in f5c2635: S11 checks minimal widths (row ids, `Int64`, `Text`), `Int64` base = minimum (0 if all NULL) and dictionary coverage (all cheap in the fused pass); S6 requires `block_rows` equal to the engine's (decided by agent judgment (delegated 2026-11-02): equality, not a bound; a reopen with another block size rebuilds). The "exactly one segment" claim now holds byte for byte. `s11_canonical_encoding` and S6/S7 cases, each check must-fail checked |
+| 2 | agent code review | L2 (low) load 71 ms against the spec's ≤ 50 ms sub-estimate; `decode_block` makes several passes per column (`file.rs:742–840`) | Verified in part: re-measured (min of 9, release) the old loader at 38–43 ms; the 71 ms was a single run (first runs 52–96 ms, medians under machine load 54–98 ms). Fixed in f5c2635 anyway: each `Packed` unpacked once, one fused pass per column (NULL zero, codes, min/max, count), the `Int64` overflow check once per block from the max offset, zone maps from min/max; writer pass 1 materializes only Text columns. Load 39–40 → 7.8–7.9 ms (4×), 38–43 → 11.1 ms (L1); write 84–88 ms and 311–342 ms, unchanged within noise (the per-row dictionary work dominates) |
+| 2 | agent code review | L3 (low) `SegmentFileHeader` doubles as expectation and header; `for_projection` returns `next_sequence: 0` (`file.rs:89–111`) | Fixed in f5c2635: `SegmentFileExpect { projection, table, columns, schema_columns, block_rows }` (`block_rows` added for L1) with `for_projection(def, table, block_rows)` and `header(written_at, next_sequence)`; noted for item 6 to read `LoadedSegment::header.next_sequence` |
+| 2 | agent code review | L4 (low) duplicate `type_tag`; `u32` length `expect`s (`file.rs:142–153, 395, 523`) | Fixed in f5c2635: `nexdb_log::codec::data_type_tag`; block and `Json` lengths return `Unsupported` (no row-size limit rules them out: the 16 MiB record limit, ADR 0002, bounds one row, a block holds `block_rows` rows) |
 
 ## Retro
 
