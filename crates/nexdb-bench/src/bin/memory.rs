@@ -16,6 +16,12 @@
 //! `Segment::builder_transient_bound` (open block, block vector, Text interning), and that the
 //! low-cardinality builds' transients do not grow with `N` beyond their bound's growth.
 //!
+//! `nexdb-memory rep-bytes [--rows N]`: the Phase 14 item 5b self-test of
+//! `Engine::representation_bytes`. In an otherwise idle engine with no executor and `N` loaded
+//! `items` rows (default 100 000), builds the projection `(id, category, value)` and then the
+//! index on `category` through the handover; for each, the growth of the reported total equals
+//! the live-heap growth the counting allocator saw over the build within ±25 %.
+//!
 //! `nexdb-memory --workload S [--rows N]`: runs the correctness workload for `S` seconds and
 //! samples live heap, simulated file system bytes and the projection delta every 30 s, to tell
 //! heap growth from allocator fragmentation in long runs.
@@ -274,6 +280,62 @@ fn build_transient(rows: i64) -> [Transient; 3] {
     out
 }
 
+/// `rep-bytes` at `rows` rows: see the module docs. Returns whether every reported figure is
+/// within ±25 % of the allocator's.
+fn rep_bytes(rows: i64) -> bool {
+    let vfs = Arc::new(SimVfs::new(1));
+    let engine = Engine::create(vfs, engine_config(None)).expect("create");
+    engine.create_table(items_table()).expect("table");
+    let mut rng = ChaCha8Rng::seed_from_u64(1);
+    drop(load(&engine, &mut rng, &Zipf::default(), rows, 1_000).expect("load"));
+    engine.checkpoint_flushing().expect("checkpoint");
+    engine.gc();
+    // Warm the LSM caches (as `build-transient`), so their growth during the builds' scans is
+    // not counted as representation heap.
+    let work_batch = engine_config(None).work_batch;
+    max_chunk(&engine, ITEMS, work_batch);
+    max_chunk(&engine, ITEMS, work_batch);
+    let wait = Duration::from_secs(600);
+    let mut ok = true;
+    let builds: [(&str, &dyn Fn()); 2] = [
+        ("projection (id, category, value)", &|| {
+            engine
+                .create_projection(
+                    "items_p",
+                    ITEMS,
+                    vec![ColumnId::ZERO, ColumnId::new(1), ColumnId::new(2)],
+                )
+                .expect("projection");
+            assert!(engine.wait_for_coverage(PROJECTION, engine.visible_ts(), wait));
+        }),
+        ("index (category)", &|| {
+            engine
+                .create_index("items_category", ITEMS, ColumnId::new(1))
+                .expect("index");
+            assert!(engine.wait_for_index(INDEX, engine.visible_ts(), wait));
+        }),
+    ];
+    for (what, build) in builds {
+        let (base, reported0) = (live(), engine.representation_bytes());
+        build();
+        let measured = live() - base;
+        let reported = engine.representation_bytes();
+        let delta = i128::try_from(reported.total() - reported0.total()).expect("fits");
+        #[allow(clippy::cast_precision_loss)]
+        let ratio = delta as f64 / measured.max(1) as f64;
+        let within = (0.75..=1.25).contains(&ratio);
+        ok &= within;
+        println!(
+            "rep-bytes rows {rows}: {what}: reported {} KiB ({reported:?}), allocator {} KiB, \
+             ratio {ratio:.3}: {}",
+            delta >> 10,
+            measured >> 10,
+            if within { "ok" } else { "OUTSIDE ±25 %" }
+        );
+    }
+    ok
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let flag = |name: &str| {
@@ -360,6 +422,20 @@ fn main() {
             ok,
             "a build's transient heap exceeded its bound or grew with the rows"
         );
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("rep-bytes") {
+        let rows = flag("--rows").map_or(100_000, |v| v.parse().expect("rows"));
+        let ok = rep_bytes(rows);
+        println!(
+            "verdict: {}",
+            if ok {
+                "within bounds"
+            } else {
+                "BOUND EXCEEDED"
+            }
+        );
+        assert!(ok, "representation_bytes outside ±25 % of the allocator");
         return;
     }
     if let Some(seconds) = flag("--workload") {

@@ -554,12 +554,13 @@ fn lsm_rows(vfs: &dyn Vfs, entry: &LsmEntry, def: &nexdb_core::TableDef) -> Resu
     Ok(rows)
 }
 
-/// The derived file writer of `nexdb_log::testing::FixtureBuilder` with the real index encoder
-/// (Phase 14 item 4; pass it as `FixtureBuilder::derived_files(Arc::new(write_derived_file))`):
-/// an index entry gets an index file of the exact index at the entry's `written_at` (`state`,
-/// the model there: bits of every live row, D empty, `lower = written_at`), written as a
-/// checkpoint writes it. A projection entry gets the `nexdb-log` placeholder until the segment
-/// file encoder exists (Phase 14 item 2).
+/// The derived file writer of `nexdb_log::testing::FixtureBuilder` with the real encoders
+/// (Phase 14 items 4 and 5b; pass it as
+/// `FixtureBuilder::derived_files(Arc::new(write_derived_file))`): an index entry gets an index
+/// file of the exact index at the entry's `written_at` (`state`, the model there: bits of
+/// every live row, D empty, `lower = written_at`), written as a checkpoint writes it; a
+/// projection entry gets the segment file of `nexdb_column::file::write_fixture_derived_file`
+/// (the model's rows at `written_at`, `nexdb_column::BLOCK_ROWS` rows per block).
 ///
 /// # Errors
 ///
@@ -576,7 +577,7 @@ pub fn write_derived_file(
     state: &nexdb_log::DurableState,
 ) -> Result<nexdb_log::files::FileRef> {
     let nexdb_log::manifest::RepKey::Index(index) = key else {
-        return nexdb_log::testing::write_placeholder_derived_file(vfs, id, key, state);
+        return nexdb_column::file::write_fixture_derived_file(vfs, id, key, state);
     };
     let (def, _) = &state.indexes[&index];
     let table = &state.tables[&def.table];
@@ -598,4 +599,167 @@ pub fn write_derived_file(
         schema_columns: u32::try_from(table.def.columns.len()).expect("column slots fit in u32"),
     };
     crate::index_file::write_index_file(vfs, id, &header, &root)
+}
+
+/// What [`check_derived_files`] checked: per persisted entry its key, its file's `written_at`
+/// and the rows (projection) or values (index) it holds.
+pub type DerivedChecked = Vec<(nexdb_log::manifest::RepKey, Timestamp, usize)>;
+
+/// Phase 14 content equality (exit criterion 2, 13a's check extended): decodes the file of
+/// every persisted derived entry of the newest manifest in `vfs` and checks it against
+/// `rows_at(written_at)` (the shadow state at the file's `written_at`, e.g.
+/// [`ShadowValidator::state_at`]):
+///
+/// - a segment file loads (S1–S12, with the engine's `block_rows`) and its rows, in `RowId`
+///   order, are exactly the projection of the table's rows at `written_at`;
+/// - an index file reads (X1–X8) and its bitmaps hold every row's value at `written_at`, a
+///   row outside D has exactly the bit of its value, every row of D is below the file's
+///   `next_sequence` (it was inserted, so it has a committed mutation, at or below
+///   `written_at`), and the root's `rows` is the number of rows there; then the writer
+///   reconstruction (X9, X10) accepts it.
+///
+/// # Errors
+///
+/// The first violation, naming the entry; also a load or read error, or a `written_at`
+/// that `rows_at` cannot answer.
+#[allow(clippy::type_complexity)]
+pub fn check_derived_files(
+    vfs: &std::sync::Arc<dyn Vfs>,
+    block_rows: usize,
+    rows_at: &dyn Fn(Timestamp) -> Option<BTreeMap<TableId, TableRows>>,
+) -> std::result::Result<DerivedChecked, String> {
+    use nexdb_log::manifest::{DerivedState, RepKey};
+    let (manifest, state) =
+        nexdb_log::testing::manifest_state_without_lsm_rows(vfs).map_err(|e| e.to_string())?;
+    let mut names = vfs.list().map_err(|e| e.to_string())?;
+    names.sort();
+    let mut out = Vec::new();
+    for (key, derived) in &manifest.derived {
+        let DerivedState::Persisted(entry) = derived else {
+            continue;
+        };
+        let fail = |what: String| format!("{key:?} (file {}): {what}", entry.file.id.0);
+        match *key {
+            RepKey::Projection(p) => {
+                let (def, _) = &state.projections[&p];
+                let table = &state.tables[&def.table].def;
+                let expect =
+                    nexdb_column::file::SegmentFileExpect::for_projection(def, table, block_rows);
+                let loaded = nexdb_column::file::load_segment_file(
+                    vfs.as_ref(),
+                    &names,
+                    &entry.file,
+                    &expect,
+                    entry.replay_from,
+                )
+                .map_err(|e| fail(e.to_string()))?;
+                let at = loaded.header.written_at;
+                let rows = rows_at(at).ok_or_else(|| fail(format!("no state at {at}")))?;
+                let expected: Vec<(RowId, Vec<nexdb_core::Value>)> = rows
+                    .get(&def.table)
+                    .into_iter()
+                    .flatten()
+                    .map(|(id, (_, row))| (*id, crate::projection::project(&def.columns, row)))
+                    .collect();
+                let segment = &loaded.segment;
+                let actual: Vec<(RowId, Vec<nexdb_core::Value>)> = (0..segment.len())
+                    .map(|i| (segment.row_id(i), segment.row(i)))
+                    .collect();
+                if actual != expected {
+                    let first = actual
+                        .iter()
+                        .zip(&expected)
+                        .position(|(a, b)| a != b)
+                        .unwrap_or(actual.len().min(expected.len()));
+                    return Err(fail(format!(
+                        "rows at written_at {at} differ: {} in the file, {} in the state, \
+                         first difference at {first}: {:?} vs {:?}",
+                        actual.len(),
+                        expected.len(),
+                        actual.get(first),
+                        expected.get(first)
+                    )));
+                }
+                out.push((*key, at, actual.len()));
+            }
+            RepKey::Index(i) => {
+                let (def, _) = &state.indexes[&i];
+                let table = &state.tables[&def.table].def;
+                let expect = crate::index_file::IndexFileExpect {
+                    def: def.clone(),
+                    data_type: table.columns[def.column.index()].data_type,
+                    column_slots: u32::try_from(table.columns.len()).expect("fits"),
+                    replay_from: entry.replay_from,
+                    max_codes: u32::MAX - 1,
+                };
+                let loaded =
+                    crate::index_file::read_index_file(vfs.as_ref(), &names, &entry.file, &expect)
+                        .map_err(|e| fail(e.to_string()))?;
+                let at = loaded.header.written_at;
+                let rows = rows_at(at).ok_or_else(|| fail(format!("no state at {at}")))?;
+                let column = def.column.index();
+                let live: BTreeMap<u64, &nexdb_core::Value> = rows
+                    .get(&def.table)
+                    .into_iter()
+                    .flatten()
+                    .map(|(id, (_, row))| (id.sequence, &row.values()[column]))
+                    .collect();
+                let mut seen: BTreeMap<u64, usize> = BTreeMap::new();
+                for (value, bitmap) in &loaded.values {
+                    for seq in bitmap.iter() {
+                        if loaded.dirty.contains(seq) {
+                            continue;
+                        }
+                        if live.get(&seq) != Some(&value) {
+                            return Err(fail(format!(
+                                "row {seq} outside D has a bit for {value:?} but holds {:?} \
+                                 at {at}",
+                                live.get(&seq)
+                            )));
+                        }
+                        *seen.entry(seq).or_default() += 1;
+                    }
+                }
+                for (seq, value) in &live {
+                    let has = loaded
+                        .values
+                        .iter()
+                        .find(|(v, _)| v == *value)
+                        .is_some_and(|(_, b)| b.contains(*seq));
+                    if !has {
+                        return Err(fail(format!(
+                            "row {seq} holds {value:?} at {at} but has no bit for it"
+                        )));
+                    }
+                }
+                if let Some(seq) = loaded
+                    .dirty
+                    .iter()
+                    .find(|s| *s >= loaded.header.next_sequence)
+                {
+                    return Err(fail(format!(
+                        "row {seq} of D at or above next_sequence {}",
+                        loaded.header.next_sequence
+                    )));
+                }
+                if loaded.rows != live.len() as u64 {
+                    return Err(fail(format!(
+                        "rows {} in the file, {} live at {at}",
+                        loaded.rows,
+                        live.len()
+                    )));
+                }
+                let values = loaded.values.len();
+                crate::index::LoadedIndexWriter::from_loaded(
+                    std::sync::Arc::new(crate::index::IndexShared::new(def.clone())),
+                    std::sync::Arc::default(),
+                    expect.max_codes,
+                    loaded,
+                )
+                .map_err(fail)?;
+                out.push((*key, at, values));
+            }
+        }
+    }
+    Ok(out)
 }

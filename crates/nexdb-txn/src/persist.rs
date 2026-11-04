@@ -10,10 +10,11 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use nexdb_column::file::{SegmentFileExpect, write_segment_file};
 use nexdb_core::Timestamp;
 use nexdb_log::files::{FileId, FileRef};
 use nexdb_log::manifest::RepKey;
-use nexdb_log::{DurableState, Vfs};
+use nexdb_log::{DurableMeta, Vfs};
 
 use crate::index::IndexRoot;
 use crate::projection::ProjectionRoot;
@@ -77,7 +78,6 @@ impl RepPersist {
 /// An attached representation's root at the capture (the writer's state as it last
 /// published it, at `applied = visible_ts = C`); keeps that generation alive until the
 /// checkpoint's write ends.
-#[allow(dead_code)] // the roots are read by work item 5b's file writers
 pub(crate) enum RepRoot {
     /// A projection's root (segment ⊕ delta).
     Projection(std::sync::Arc<ProjectionRoot>),
@@ -175,30 +175,64 @@ pub(crate) fn decide(i: &Inputs) -> Decided {
     }
 }
 
-/// Writes the representation's file at `c` (checkpoint step 4, outside every engine lock).
+/// Writes the representation's file at the capture's `C` (Phase 14 spec, "Checkpoint
+/// decisions", Write: checkpoint step 4, outside every engine lock; ADR 0022 amendment 1) and
+/// syncs it; the checkpoint's one `sync_dir` covers it before the manifest names it. `header`
+/// is the capture's (catalog and counters at `C`), `block_rows` the engine's.
 ///
-/// **Item 5a stub** (Phase 14 spec, work item 5a: "decision-table tests with stub writes"):
-/// writes a placeholder of the key's file kind (`nexdb-log`'s fixture placeholder: envelope
-/// header, `written_at` and the id, a footer of the kind's layout), synced, which nothing
-/// decodes before item 6. Work item 5b replaces it with the segment file writer (from
-/// `root.delta.merge_cursor(C)`) and the index file writer (from the `IndexRoot`).
+/// - Projection: the segment file of `root.delta.merge_cursor(C)` (`write_segment_file`, its
+///   header from [`SegmentFileExpect::for_projection`] at `C` with the table's
+///   `next_sequence` there; review of item 2, M2).
+/// - Index: the index file of the `IndexRoot` (`write_index_file`: values in `PMap` order, each
+///   bitmap's chunks and D serialized; no authority read, no root cell or writer access).
+///
+/// Phase 14 invariant P1: the root holds exactly the commits `≤ C` (taken in the commit
+/// section), so the file is the representation's state at `C`.
 ///
 /// # Errors
 ///
-/// I/O errors.
+/// I/O errors and the writers' `CheckpointCorrupted`/`Unsupported` (the caller retires the
+/// file on every error, 13a).
+///
+/// # Panics
+///
+/// If `header` lacks the representation or its table, or the root is of the other kind
+/// (capture bugs).
 pub(crate) fn write_rep_file(
     vfs: &dyn Vfs,
     id: FileId,
     key: RepKey,
-    c: Timestamp,
+    header: &DurableMeta,
+    block_rows: usize,
     root: &RepRoot,
 ) -> nexdb_core::Result<FileRef> {
-    let _ = root; // item 5b reads it
-    let at = DurableState {
-        visible_ts: c,
-        ..DurableState::default()
-    };
-    nexdb_log::testing::write_placeholder_derived_file(vfs, id, key, &at)
+    let c = header.visible_ts;
+    match (key, root) {
+        (RepKey::Projection(p), RepRoot::Projection(root)) => {
+            let (def, _) = &header.projections[&p];
+            let table = &header.tables[&def.table];
+            let file_header = SegmentFileExpect::for_projection(def, &table.def, block_rows)
+                .header(c, table.next_sequence);
+            let (file, _) = write_segment_file(vfs, id, &file_header, &root.delta)?;
+            Ok(file)
+        }
+        (RepKey::Index(i), RepRoot::Index(root)) => {
+            let (def, _) = &header.indexes[&i];
+            let table = &header.tables[&def.table];
+            let file_header = crate::index_file::IndexFileHeader {
+                written_at: c,
+                index: i,
+                table: def.table,
+                next_sequence: table.next_sequence,
+                column: def.column,
+                data_type: table.def.columns[def.column.index()].data_type,
+                schema_columns: u32::try_from(table.def.columns.len())
+                    .expect("column slots fit a u32"),
+            };
+            crate::index_file::write_index_file(vfs, id, &file_header, root)
+        }
+        _ => panic!("{key:?}: the captured root is of the other kind"),
+    }
 }
 
 #[cfg(test)]

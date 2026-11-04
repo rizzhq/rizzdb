@@ -365,7 +365,13 @@ pub(crate) fn open(vfs: Arc<dyn Vfs>, mut config: EngineConfig) -> Result<Engine
                 persist: None,
             })
             .collect();
-        let capture = CheckpointCapture::for_recovery(header, history.clone(), captured, reps);
+        let capture = CheckpointCapture::for_recovery(
+            header,
+            history.clone(),
+            captured,
+            reps,
+            config.block_rows,
+        );
         write_and_install(&manifest, &vfs, &capture, None)?;
     }
     plan.report.checkpointed = needed;

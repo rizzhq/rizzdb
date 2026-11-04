@@ -2,8 +2,9 @@
 //! criterion 2, decision table), the no-op rule, `checkpoint_flushing`, raises across
 //! incarnations (review finding 14-1, the epoch check), and WAL retention (exit criterion 4b:
 //! a disconnected representation releases the WAL at the next checkpoint; 4c: the WAL an
-//! attached representation holds back stays bounded). Representation files are item 5a's stub
-//! writes (placeholders of the right kind); their content is item 5b's.
+//! attached representation holds back stays bounded). Since item 5b the representation files
+//! are real segment and index files; their content is checked against the shadow state here
+//! and in `checkpoint.rs` (content equality).
 
 #![allow(clippy::unwrap_used)]
 
@@ -244,7 +245,7 @@ fn keep_below_the_threshold_write_when_flushing_or_past_it() {
     );
     assert_eq!(e.current_manifest().min_replay_from(), c2);
 
-    // The threshold: kept while less than `CWB / 2` (the placeholder file is far smaller) was
+    // The threshold: kept while less than `CWB / 2` (the 10-row file is far smaller) was
     // appended since the entry, written once more than that was.
     let mark = vfs.appended_bytes("wal-");
     let mut k = 100;
