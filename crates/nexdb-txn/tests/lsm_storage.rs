@@ -303,6 +303,110 @@ fn a_fresh_table_with_tiny_memtables_takes_thousands_of_commits() {
     assert_eq!(e.recovery_report().replayed, 0);
 }
 
+/// Code review of Phase 14 item 5b, M1: a stalled committer's help checkpoint (ADR 0014
+/// amendment 12, inside `commit()`) never writes a representation file. (a) Attached
+/// representations without a persisted entry, on the stalled entry-less table: help
+/// checkpoints install them `rebuild-required` and no `.seg`/`.idx` file is ever written. (b)
+/// Persisted representations (a regular checkpoint first) on a table that keeps changing past
+/// the rewrite threshold (`checkpoint_wal_bytes` 1 KiB) while an entry-less table stalls: help
+/// checkpoints keep them (same files, no segment or index bytes written). In both, the next
+/// regular checkpoint writes them.
+#[test]
+fn a_help_checkpoint_writes_no_representation_file() {
+    use nexdb_core::{IndexId, ProjectionId};
+    use nexdb_log::manifest::{DerivedState, RepKey};
+    for persisted_first in [false, true] {
+        let mut cfg = config(4_096);
+        cfg.lsm.checkpoint_wal_bytes = 1_024;
+        let vfs = SimVfs::new(5);
+        let e = Engine::create(shared(&vfs), cfg.clone()).unwrap();
+        let (t, _) = e.create_table(table("t")).unwrap();
+        insert(&e, t, 0..10);
+        e.create_projection("p", t, vec![ColumnId::ZERO, ColumnId::new(1)])
+            .unwrap();
+        e.create_index("i", t, ColumnId::ZERO).unwrap();
+        // Attach through the representations' own steps (`maintain()` would also step the
+        // checkpoint task, which persists them).
+        for rep in [
+            nexdb_txn::RepId::Projection(ProjectionId::ZERO),
+            nexdb_txn::RepId::Index(IndexId::ZERO),
+        ] {
+            for _ in 0..100 {
+                e.maintain_one(rep);
+            }
+        }
+        assert_eq!(
+            e.projection_lifecycle(ProjectionId::ZERO),
+            Some(nexdb_txn::Lifecycle::Attached)
+        );
+        assert_eq!(
+            e.index_lifecycle(IndexId::ZERO),
+            Some(nexdb_txn::Lifecycle::Attached)
+        );
+        let keys = [
+            RepKey::Projection(ProjectionId::ZERO),
+            RepKey::Index(IndexId::ZERO),
+        ];
+        // The table that stalls: `t` itself in (a), a new entry-less table in (b).
+        let stalled = if persisted_first {
+            e.checkpoint().unwrap();
+            assert!(
+                keys.iter()
+                    .all(|k| e.current_manifest().derived[k].persisted().is_some())
+            );
+            e.create_table(table("u")).unwrap().0
+        } else {
+            t
+        };
+        let before = e.current_manifest();
+        let stats = e.checkpoint_stats();
+        for k in 10..2_000 {
+            insert(&e, stalled, k..k + 1);
+            if persisted_first && k % 10 == 0 {
+                insert(&e, t, k + 10_000..k + 10_001); // changed past the threshold
+            }
+        }
+        let s = e.lsm_stats();
+        assert!(s.help_checkpoints > 0, "{persisted_first}: {s:?}");
+        assert_eq!(s.task_checkpoints, 0, "no executor: only help checkpoints");
+        let after = e.checkpoint_stats();
+        assert!(
+            after.installs > stats.installs,
+            "help checkpoints installed"
+        );
+        assert_eq!(
+            (after.segment_bytes, after.index_bytes),
+            (stats.segment_bytes, stats.index_bytes),
+            "persisted first: {persisted_first}: no representation written"
+        );
+        let m = e.current_manifest();
+        for key in keys {
+            if persisted_first {
+                assert_eq!(m.derived[&key], before.derived[&key], "{key:?} kept");
+            } else {
+                assert_eq!(m.derived[&key], DerivedState::RebuildRequired, "{key:?}");
+            }
+        }
+        if !persisted_first {
+            assert!(
+                vfs.list()
+                    .unwrap()
+                    .iter()
+                    .all(|n| !n.ends_with(".seg") && !n.ends_with(".idx")),
+                "no representation file"
+            );
+        }
+        // The next regular checkpoint writes both.
+        e.checkpoint_flushing().unwrap();
+        let m = e.current_manifest();
+        for key in keys {
+            let entry = m.derived[&key].persisted().copied().unwrap();
+            assert_eq!(entry.replay_from, e.visible_ts(), "{key:?}");
+        }
+        assert_eq!(e.checkpoint_stats().derived_mismatches, 0);
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Storage rules
 // ---------------------------------------------------------------------------------------------

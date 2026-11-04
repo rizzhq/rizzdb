@@ -122,6 +122,17 @@ pub(crate) fn write_index_file(
     header: &IndexFileHeader,
     root: &IndexRoot,
 ) -> Result<FileRef> {
+    write_index_file_buffered(vfs, id, header, root).map(|(file, _)| file)
+}
+
+/// [`write_index_file`], also returning the largest buffer it held (its capacity before each
+/// append; `CheckpointStats::max_buffered`, code review of item 5b, L6).
+pub(crate) fn write_index_file_buffered(
+    vfs: &dyn Vfs,
+    id: FileId,
+    header: &IndexFileHeader,
+    root: &IndexRoot,
+) -> Result<(FileRef, usize)> {
     debug_assert!(root.lower <= header.written_at, "lower ≤ written_at");
     let mut file = SmallFileWriter::create(vfs, FileKind::Index, id)?;
     let mut w = Writer::new();
@@ -136,19 +147,22 @@ pub(crate) fn write_index_file(
     w.u64(root.rows);
     w.len(root.bitmaps.len());
     let mut buf = w.into_bytes();
+    let mut peak = 0;
     for (value, bitmap) in root.bitmaps.iter() {
         let mut w = Writer::new();
         put_value(&mut w, value);
         buf.extend_from_slice(&w.into_bytes());
         put_bitmap(&mut buf, bitmap);
         if buf.len() >= WRITE_BUFFER {
+            peak = peak.max(buf.capacity());
             file.append(&buf)?;
             buf.clear();
         }
     }
     put_bitmap(&mut buf, &root.dirty);
+    peak = peak.max(buf.capacity());
     file.append(&buf)?;
-    file.finish(root.bitmaps.len() as u64)
+    Ok((file.finish(root.bitmaps.len() as u64)?, peak))
 }
 
 /// Rule X7: portable Roaring bytes that deserialized hold exactly one container, of key 0

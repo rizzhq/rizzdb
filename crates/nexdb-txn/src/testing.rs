@@ -120,6 +120,32 @@ impl ShadowValidator {
         Some(out)
     }
 
+    /// Whether row `id` of `table` has a committed version (a put or a delete) at `ts` with
+    /// `after < ts ≤ upto`: `Some(true)` if one is recorded; `Some(false)` if none is and the
+    /// history covers `(after, upto]` (`after` at or above its start, `upto` at most the last
+    /// drained record); `None` without a history or outside it (Phase 14 content equality:
+    /// rows of an index file's D, code review of item 5b, L4).
+    pub fn mutated_in(
+        &self,
+        table: TableId,
+        id: RowId,
+        after: Timestamp,
+        upto: Timestamp,
+    ) -> Option<bool> {
+        let h = self.history.as_ref()?;
+        let found = h
+            .chains
+            .get(&(table, id))
+            .is_some_and(|chain| chain.iter().any(|(v, _)| after < *v && *v <= upto));
+        if found {
+            Some(true)
+        } else if after < h.since || upto > self.state.visible_ts {
+            None
+        } else {
+            Some(false)
+        }
+    }
+
     /// Forgets versions no `state_at(≥ ts)` needs (memory of long runs).
     pub fn prune_history(&mut self, ts: Timestamp) {
         let Some(h) = self.history.as_mut() else {
@@ -628,6 +654,26 @@ pub fn check_derived_files(
     block_rows: usize,
     rows_at: &dyn Fn(Timestamp) -> Option<BTreeMap<TableId, TableRows>>,
 ) -> std::result::Result<DerivedChecked, String> {
+    check_derived_files_with(vfs, block_rows, rows_at, &|_, _, _, _| None)
+}
+
+/// [`check_derived_files`] with a version history (code review of item 5b, L4):
+/// `mutated_in(table, row, after, upto)` ([`ShadowValidator::mutated_in`]) tells whether the
+/// row has a committed version in `(after, upto]`; every row of an index file's D must have one
+/// in `(lower, written_at]` (a row enters D only through a commit above the root's lower
+/// bound), so an index root taken after `C` with a racing update of a clean row (its new bit,
+/// the row in D) is caught. `None` answers skip the check.
+///
+/// # Errors
+///
+/// As [`check_derived_files`], and a row of D without such a version.
+#[allow(clippy::type_complexity)]
+pub fn check_derived_files_with(
+    vfs: &std::sync::Arc<dyn Vfs>,
+    block_rows: usize,
+    rows_at: &dyn Fn(Timestamp) -> Option<BTreeMap<TableId, TableRows>>,
+    mutated_in: &dyn Fn(TableId, RowId, Timestamp, Timestamp) -> Option<bool>,
+) -> std::result::Result<DerivedChecked, String> {
     use nexdb_log::manifest::{DerivedState, RepKey};
     let (manifest, state) =
         nexdb_log::testing::manifest_state_without_lsm_rows(vfs).map_err(|e| e.to_string())?;
@@ -704,7 +750,6 @@ pub fn check_derived_files(
                     .flatten()
                     .map(|(id, (_, row))| (id.sequence, &row.values()[column]))
                     .collect();
-                let mut seen: BTreeMap<u64, usize> = BTreeMap::new();
                 for (value, bitmap) in &loaded.values {
                     for seq in bitmap.iter() {
                         if loaded.dirty.contains(seq) {
@@ -717,7 +762,6 @@ pub fn check_derived_files(
                                 live.get(&seq)
                             )));
                         }
-                        *seen.entry(seq).or_default() += 1;
                     }
                 }
                 for (seq, value) in &live {
@@ -731,6 +775,15 @@ pub fn check_derived_files(
                             "row {seq} holds {value:?} at {at} but has no bit for it"
                         )));
                     }
+                }
+                if let Some(seq) = loaded.dirty.iter().find(|s| {
+                    let id = RowId::new(nexdb_core::PartitionId::ZERO, *s);
+                    mutated_in(def.table, id, loaded.lower, at) == Some(false)
+                }) {
+                    return Err(fail(format!(
+                        "row {seq} of D has no committed version in (lower {}, written_at {at}]",
+                        loaded.lower
+                    )));
                 }
                 if let Some(seq) = loaded
                     .dirty

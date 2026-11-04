@@ -201,6 +201,10 @@ pub struct CheckpointStats {
     pub max_buffered: usize,
     /// Files deleted by cleanup and the orphan scan.
     pub deleted: u64,
+    /// Derived entries an engine install could not build from its decision (an engine bug:
+    /// the release fallback installs `rebuild-required` instead; Phase 14, code review of
+    /// item 5b, L2). Tests and the crash loop assert it stays 0.
+    pub derived_mismatches: u64,
 }
 
 impl CheckpointStats {
@@ -473,6 +477,12 @@ impl Checkpointer {
     /// Records a component writer's largest buffer in [`CheckpointStats::max_buffered`].
     pub fn note_buffered(&mut self, bytes: usize) {
         self.stats.max_buffered = self.stats.max_buffered.max(bytes);
+    }
+
+    /// Counts a derived entry the engine's install replaced by its fallback
+    /// (`CheckpointStats::derived_mismatches`).
+    pub fn note_derived_mismatch(&mut self) {
+        self.stats.derived_mismatches += 1;
     }
 
     /// The next id of the lease; if the lease is used up, first extends it by

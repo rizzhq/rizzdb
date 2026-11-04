@@ -186,6 +186,10 @@ pub struct SegmentWriteStats {
     pub passes: u32,
     /// Dictionary entries over every `Text` column.
     pub dict_values: u64,
+    /// The writer's output buffer (its capacity, 1 MiB) or the largest piece it appended at
+    /// once, if larger (one block or meta piece of at least 1 MiB; `CheckpointStats::
+    /// max_buffered`, code review of item 5b, L6).
+    pub max_buffered: usize,
 }
 
 /// A loaded segment file: the segment (its `t0` the caller's) and the file's own header.
@@ -576,6 +580,8 @@ struct Out {
     buf: Vec<u8>,
     /// Bytes appended to the file plus the buffer.
     len: u64,
+    /// The largest buffered or directly appended piece (`SegmentWriteStats::max_buffered`).
+    peak: usize,
 }
 
 impl Out {
@@ -596,8 +602,10 @@ impl Out {
         }
         if bytes.len() >= FLUSH_BYTES {
             self.file.append(bytes)?;
+            self.peak = self.peak.max(bytes.len());
         } else {
             self.buf.extend_from_slice(bytes);
+            self.peak = self.peak.max(self.buf.capacity());
         }
         self.len += bytes.len() as u64;
         Ok(())
@@ -721,6 +729,7 @@ pub fn write_segment_file(
         file,
         buf: Vec::with_capacity(FLUSH_BYTES),
         len: HEADER_LEN as u64,
+        peak: 0,
     };
     let mut encoder = BlockEncoder::new(&types, block_rows);
     let mut entries: Vec<BlockEntry> = Vec::new();
@@ -840,6 +849,7 @@ pub fn write_segment_file(
         ));
     }
     stats.bytes = out.len;
+    stats.max_buffered = out.peak;
     Ok((
         FileRef {
             id,

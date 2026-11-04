@@ -23,7 +23,7 @@ use nexdb_log::testing::manifest_state;
 use nexdb_log::wal::segment_name;
 use nexdb_log::{DurableConfig, DurableState, SimVfs, Vfs, VfsFile};
 use nexdb_model::seed::for_each_seed;
-use nexdb_txn::testing::{ShadowValidator, check_derived_files};
+use nexdb_txn::testing::{ShadowValidator, check_derived_files, check_derived_files_with};
 use nexdb_txn::{Engine, EngineConfig, EngineInner, LockClass, RowStorage};
 
 /// The full-state checkpoint's tests (13a: table files, chunked reads, content equality)
@@ -192,6 +192,7 @@ fn checkpoint_files_equal_the_validated_state() {
                         engine.checkpoint().unwrap();
                         validator.drain();
                         derived.check(&vfs, &config, &validator, &earlier);
+                        assert_eq!(engine.checkpoint_stats().derived_mismatches, 0);
                     }
                     drop(pin);
                     engine.gc();
@@ -216,6 +217,7 @@ fn checkpoint_files_equal_the_validated_state() {
                         "checkpoint at {ts}"
                     );
                     derived.check(&vfs, &config, &validator, &earlier);
+                    assert_eq!(engine.checkpoint_stats().derived_mismatches, 0);
                     checkpoints += 1;
                 }
                 90..=93 => {
@@ -269,7 +271,14 @@ impl Checked {
                 .state_at(ts)
                 .or_else(|| earlier.iter().rev().find_map(|v| v.state_at(ts)))
         };
-        let checked = check_derived_files(&vfs, config.block_rows, &rows_at).unwrap();
+        let mutated_in = |t, id, after, upto| {
+            std::iter::once(validator)
+                .chain(earlier.iter().rev())
+                .find_map(|v| v.mutated_in(t, id, after, upto).filter(|m| *m))
+                .or_else(|| validator.mutated_in(t, id, after, upto))
+        };
+        let checked =
+            check_derived_files_with(&vfs, config.block_rows, &rows_at, &mutated_in).unwrap();
         let m = nexdb_log::testing::manifest_state(&vfs).unwrap().0;
         for (key, written_at, _) in checked {
             match key {
@@ -375,6 +384,7 @@ fn commits_between_checkpoint_chunks() {
         &rows,
     )
     .unwrap();
+    assert_eq!(engine.checkpoint_stats().derived_mismatches, 0);
     assert_eq!(
         checked
             .iter()
