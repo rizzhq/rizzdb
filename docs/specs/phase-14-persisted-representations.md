@@ -698,7 +698,10 @@ of WAL measured from its `replay_wal`; with the checkpoint task (a checkpoint ev
 appended WAL) the WAL it holds stays below `max(1.5 × cwb, F + cwb)` plus one segment, the
 frames appended during one checkpoint and the frames in flight when a position is read (13b's
 bound, same derivation). A representation that is not attached is `rebuild-required` at the
-next checkpoint and holds nothing.
+next checkpoint and holds nothing. A database without LSM tables has **no checkpoint task**
+(13b: the task is spawned with the first LSM table), so there the bound does not apply: an
+attached representation's kept entry, like a full-state table, holds the WAL until the next
+manual checkpoint, as every component did before Phase 14 (code review of item 5a, L6).
 
 ### Recovery
 
@@ -904,7 +907,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer
 | 2 | Segment file format (`nexdb_column::file`): `write_segment_file` (two-pass Text, from a `MergeCursor`), `load_segment_file` with S1–S12; `nexdb-column` → `nexdb-log` path dependency | Segment-file round trip, corruption and decode-rule tests (exit 1, segment part) | 1, 3 | Reviewed | `8519714`, docs commit "Phase 14 item 2 implemented"; review `f5c2635`, docs commit "Phase 14 item 2 reviewed" |
 | 3 | `nexdb-log`: manifest kind 5 (`DerivedState::Persisted`, decode rules), `min_replay_from`/`files()`/`retire_replaced` with derived files, `FileKind::Segment` and `FileKind::Index`, plan checks, `ReplayTarget::derived_replay_from` and replay routing, lease term, `RecoveryReport` fields; `FixtureBuilder` writes derived entries and files | Manifest tests (exit 1, manifest part); routing unit tests (record applied only to derived; validated only for tables); retention unit test (exit 4a) | — | Implemented | `14ebff1` |
 | 4 | Index file and writer reconstruction (`nexdb-txn`): write from `IndexRoot`, `IndexWriter::from_file` (X1–X10, inversion, `UNKNOWN`), replay-exact apply, end-of-replay settle (point reads and ordered-scan paths); `check_writer` strengthened (bits of a D row = its dirty codes; clean rows exact) and the debug assertion; index `heap_bytes` | Index-file round trip and corruption tests (exit 1, index part); replay-exact + settle proptest; settle-path equivalence | 3 | Reviewed | `0997e19`; review `9f1b7ef`, docs commit "Phase 14 item 4 reviewed" |
-| 5a | Engine checkpoint decisions and install: per-table last-mutation timestamps, `RepPersist` with epoch, the capture over `section.sync`, the decision table, install of the derived map (install check, `RepPersist` update, retirement), no-op rule, `checkpoint_flushing` | Decision-table tests (exit 2) with stub writes; work-bound test (exit 8, CI part); retention tests 4b, 4c | 3 | Implemented | `04428c2`, `b515649`, docs commit "Phase 14 item 5a implemented" (item 3 review fixes: `1ea4e4a`) |
+| 5a | Engine checkpoint decisions and install: per-table last-mutation timestamps, `RepPersist` with epoch, the capture over `section.sync`, the decision table, install of the derived map (install check, `RepPersist` update, retirement), no-op rule, `checkpoint_flushing` | Decision-table tests (exit 2) with stub writes; work-bound test (exit 8, CI part); retention tests 4b, 4c | 3 | Reviewed | `04428c2`, `b515649`, docs commit "Phase 14 item 5a implemented" (item 3 review fixes: `1ea4e4a`); review `7c9d8b6`, docs commit "Phase 14 item 5a reviewed" |
 | 5b | Representation file writes in the checkpoint (projection from `merge_cursor`, index file), `CheckpointStats` per kind, `Engine::representation_bytes`, content-equality hook in the interleaving tests | Content equality (exit 2); `CheckpointStats` vs files on disk with concurrent commits; `representation_bytes` vs the counting allocator | 2, 4, 5a | Pending | |
 | 6 | Engine recovery: open derived components (load, P3 fallbacks, `load_representations`), replay into private loaded writers under `catch_unwind`, end-replay order (authorities, then index settle), re-persist `RepCapture`s before `finish`, attach at engine start, report fields | Exit-3 open tests (every fallback case); raise-across-incarnations test; recovery matrix with derived fixtures, including retention 4d (both rule-A orders); differential suites with reopen steps | 5b | Pending | |
 | 7 | Harnesses and first measurement of every measured criterion (one run each, before the campaign): `nexdb-memory larger-than-memory --representations` (build stage, third reader, verification of representations, `representation_bytes` per sample), `nexdb-experiment recovery --storage lsm` loaded vs rebuild (plus the large-D run), write amplification 600 s, latency 60 s; results compared with the spec's estimates in the implementation notes (a miss stops the phase for a spec amendment, 13b retro) | One run of each with figures and the estimate comparison recorded | 6 | Pending | |
@@ -1472,6 +1475,63 @@ unless the spec fixed it.
   `the_no_op_rule_writes_a_newly_attached_representation`; (4) ignoring `flushing` fails
   `keep_below_the_threshold_write_when_flushing_or_past_it`. "Capture outside the commit
   section" is item 5b's content-equality hand check.
+- **Review fixes** (`7c9d8b6`, `Work-Item: phase-14/review`; Review log rows of item 5a). Each
+  is decided by agent judgment (delegated 2026-11-02) where the finding left a choice.
+  - **4c bound (M2):** `the_wal_an_attached_representation_holds_stays_bounded` now runs the
+    task's rule plus extra checkpoints at random points (2 % of the commits that keep
+    `since < threshold`, seeded by `NEXDB_SEED`, 3 seeds) and at the **worst point**, the last
+    commit after a write that still keeps `since < max(cwb / 2, F)` (the next one, of the same
+    size, would cross it). It asserts after **every commit** the spec's bound with its terms
+    spelled out: `held ≤ max(cwb / 2, F) + cwb + one segment + one commit's frames`, `F` the
+    current file's length. Derivation: after a write at WAL position `W`, a keep happens only
+    at `since < threshold`; it restarts the task's count, so the next task checkpoint comes
+    after at most `cwb` plus one commit (the task sees the volume after the commit that crossed
+    it) and writes (`since ≥ threshold` then, also when `F > cwb`: a second keep moves the
+    point by another `cwb` but the write follows once `since ≥ F`); the segment holding `W`
+    is kept whole (its bytes before `W` are less than one segment: otherwise the next frame
+    would have started a new segment and the old one would be deleted); a single writer
+    appends nothing during a checkpoint. Two shapes: 10 rows (`F` ≈ 220 B, `cwb` = 8 KiB:
+    held up to 13 184 of 13 418 bytes, 98 %) and 400 rows (`F` ≈ 1 609 B > `cwb / 2` with
+    `cwb` = 2 KiB: up to 4 508 of 4 787, 94 %, the `F + cwb` term). The old limit
+    (`1.5 × cwb + 2 segments + 512`) had a segment of slack and no `F` term; its "worst case"
+    at `0.45 × cwb` was not the worst. Must-fail (by hand, reverted): the bound without the
+    `F` term (`1.5 × cwb + segment + commit`) fails the 400-row shape (4 274 > 4 202); without
+    the segment term it fails the 10-row shape (12 443 > 12 394).
+  - **Capture allocations (L1):** `nexdb-bench/tests/capture_bound.rs` (in `nexdb-bench`,
+    whose `stats_alloc` counting allocator it reuses: no new dependency, no `unsafe`) sets the
+    doc-hidden `EngineInner::set_capture_probe` (called with `true` right after the capture
+    entered the commit section and `false` right before it leaves; single thread, no executor)
+    and counts the allocations in between: 20 allocations, 3 164 bytes for two tables with
+    a projection and an index both written, at 20 rows and at a 20 000-row segment (after a
+    compaction) with a 20 000-entry delta and an index with a large D under a held snapshot;
+    18 allocations, 2 812 bytes when both are kept. `checkpoint_capture_steps` stays (the
+    count of decisions); the O(1) cost per step is now measured, not only inspected.
+    Must-fail: a projection `persist_root` that clones its segment allocates 163 / 107 742 at
+    20 000 rows (fails the equality); the 5a order (root taken before the decision) makes a
+    keep allocate as much as a write (fails `a keep takes no roots`).
+  - **Decide first (L2):** `SyncWriter::persists()` (false by default, true for the projection
+    and index writers) replaces `persist_root().is_some()` as the attached test; the root is
+    taken only for `Write`.
+  - **Mismatch fallback (L4):** a `derived_entry` error (a `Raise`/`Keep` whose current entry
+    is not the one `RepPersist` described, or a `Write` without its file: engine bugs) is a
+    `debug_assert!`; release builds install kind 4 for that representation and clear its
+    `RepPersist`, so the checkpoint succeeds, the WAL the entry held is released and the next
+    attached capture writes. A `Write` cannot be installed instead: the capture took no root
+    for a `Raise` or `Keep` (L2), and a root taken later would not be the state at `C`. Unit
+    tests `raise_and_keep_need_the_entry_the_capture_read`,
+    `a_kind_5_entry_names_a_file_of_its_kind_from_the_manifest_or_this_attempt` (a stale
+    same-kind file of a failed attempt, the other kind's file, another length) and
+    `a_persist_mismatch_falls_back_to_rebuild_required_then_writes` (`should_panic` in debug
+    builds, the fallback and the next write in release; must-fail: the 5a error path fails
+    it in release).
+  - **No checkpoint task without LSM tables (L6):** not changed: a database without LSM
+    tables (reference storage) never had automatic checkpoints, so its tables hold the WAL
+    until a manual checkpoint as well; spawning the task for representations alone would
+    still leave the tables holding it. Stated under "Retention bound".
+  - **Per-kind disk reporting (item 3 review, Low):** `experiments::file_kind` names `.seg` and
+    `.idx`; `LatencyReport::representation_file_bytes` gives the segment and index file bytes
+    of the window and with the debt step (from `CheckpointStats`), for criterion 7's separate
+    report.
 
 ## Review log
 
@@ -1529,6 +1589,12 @@ unless the spec fixed it.
 | 4 | agent code review | L3 (low) `settle` interns through `ValueCodes::intern`, which panics at the code limit, so item 6 would rely on `catch_unwind` (`index.rs:977, 992`) | Verified. Fixed in `9f1b7ef`: `ValueCodes::try_intern`; the settle returns `Unsupported` ("engine limit: … (end-of-replay settle)"), the writer is dropped; note for item 6 in the implementation notes (treat like a settle read error; `apply_replay` still panics at the limit, under the specified `catch_unwind`). Test `a_settle_past_the_code_limit_is_an_error` (both paths); must-fail checked. Decided by agent judgment (delegated 2026-11-02) |
 | 4 | agent code review | L4 (low) the 256-value bound (`ROW_CHECK_VALUES`) skips the "no extra bit" check for every index with more than 256 values (`index.rs:1156`) | Verified. Fixed in `9f1b7ef`: the writer counts `bits` (all bit changes through `set_bit`/`clear_bit`) and `expected_bits` (D rows' dirty codes plus one per other row with a latest value, updated per touched row, recomputed at load and settle); `debug_check_row` asserts equality for any index size. Test `the_global_bit_count_catches_an_extra_bit_in_a_large_index` (296 values, debug only); must-fail checked |
 | 4 | agent code review | L5 (low) tests: (a) nullable columns with NULLs in round trip and replay; (b) the `SettlePath::Auto => settled.scanned` assertion is a tautology; (c) the replay proptest is not provably non-vacuous; (d) M1 crafted cases; (e) item 4 implementation notes and must-fail checks in the spec | (a) Partly wrong: indexed columns are NOT NULL (ADR 0008, `schema.rs:218` rejects an index on a nullable column), so no engine history holds a NULL index value; the format allows NULL (X5), so `null_values_round_trip_and_replay` covers it on a crafted root (round trip, replayed NULL puts on a clean and a D row, settle). (b) Fixed in `9f1b7ef`: `scanned == (resolved > max(work_batch, rows / 64))` with the file's `rows`, `resolved` = rows replay left unresolved, `scanned == (scan_chunks > 0)` (`Settled::scan_chunks` added); must-fail checked (a `2 × limit` threshold fails). (c) Fixed: `replay_cases_are_not_vacuous` runs 24 fixed seeds and requires authority-resolved D rows (525), D rows resolved by replayed puts (417) and deletes (102), multi-chunk scans (69); must-fail checked. (d) See M1. (e) The notes and must-fail checks were in the spec (item 4 Implementation notes); extended with "Review fixes" and their must-fail checks |
+| 3 | agent code review | Low (item 3 review, folded into the item 5a fixes) `crates/nexdb-bench/src/experiments.rs` `file_kind` (~863) classifies `.seg`/`.idx` as "other" | Fixed in `7c9d8b6`: `seg` and `idx` kinds; the latency report adds `representation_file_bytes` (window, with debt) from `CheckpointStats` |
+| 5a | agent code review | M2 (medium) the 4c test asserts `CWB*3/2 + 2*segment + 512`, not the spec's `1.5×cwb + one segment`, and its "worst case" extra checkpoint at 0.45×cwb is not the worst (`tests/persisted_decisions.rs` ~456, ~467) | Verified. Fixed in `7c9d8b6`: extra checkpoints at the true worst point (last commit keeping `since < max(cwb/2, F)`) and at seeded random points; the spec's bound asserted after every commit with its terms (`max(cwb/2, F) + cwb + one segment + one commit`), with a small file and with `F > cwb/2` (the `F + cwb` term, real files since 5b); measured at 98 % and 94 % of the bound; both terms must-fail checked. The spec's bound needed no amendment; the derivation is in the item 5a review-fix notes |
+| 5a | agent code review | L1 (low) the work-bound `capture_steps` assertion is tautological (`lib.rs` ~2394) | Fixed in `7c9d8b6`: `nexdb-bench/tests/capture_bound.rs` counts the capture's allocations inside the commit section (`set_capture_probe`, `stats_alloc`): equal at 20 rows and at a 20 000-row segment with a 20 000-entry delta and a large D (20 allocations, 3 164 B); must-fail checked (a segment clone in `persist_root`: 163 allocations) |
+| 5a | agent code review | L2 (low) `persist_root()` built inside the commit section for every attached representation even when the decision is Raise/Keep (`lib.rs` ~2355) | Fixed in `7c9d8b6`: decide first (`SyncWriter::persists`), root only for `Write`; a keep allocates two fewer (`capture_bound.rs`, must-fail checked with the 5a order) |
+| 5a | agent code review | L4 (low) a `RepPersist`/manifest mismatch in `derived_entry` makes every later checkpoint fail with `CheckpointCorrupted`, the WAL grows unbounded (`lib.rs` ~2739–2750) | Fixed in `7c9d8b6`: `debug_assert!`; release installs kind 4 and clears `RepPersist` (the next attached capture writes; a `Write` now is impossible without the root at `C`, decided by agent judgment); negative unit tests for `derived_entry` and `check_derived_file` (stale same-kind file of a failed attempt, other kind, other length) and the fallback in both profiles (must-fail checked in release) |
+| 5a | agent code review | L6 (low) a database without LSM tables has no checkpoint task, so Kept entries hold the WAL until a manual checkpoint; not stated | Spec line added under "Retention bound" (docs commit "Phase 14 item 5a reviewed"). Not changed, decided by agent judgment (delegated 2026-11-02): such a database never had automatic checkpoints and its full-state tables hold the WAL too, so a task spawned for representations alone would not bound it |
 
 ## Retro
 
