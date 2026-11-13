@@ -1237,16 +1237,8 @@ fn derived_builder(records: Vec<Record>) -> FixtureBuilder {
 /// The reasons criterion 5 never allows (a fallback that could hide a crash bug; "file read
 /// error" and "replay error" since the code review of item 6, L2 and L3).
 fn assert_no_content_fallback(e: &Engine, what: &str) {
-    for (key, why) in &e.recovery_report().derived_rebuilt {
-        assert!(
-            !why.starts_with("file check")
-                && !why.starts_with("file read error")
-                && !why.starts_with("replay panic")
-                && !why.starts_with("replay error")
-                && !why.starts_with("settle read error"),
-            "{what}: {key:?} rebuilt: {why}"
-        );
-    }
+    let fallbacks = nexdb_txn::testing::content_fallbacks(e.recovery_report());
+    assert!(fallbacks.is_empty(), "{what}: rebuilt: {fallbacks:?}");
 }
 
 /// Every representation of the catalog answers like the row store: the `loaded` ones at once

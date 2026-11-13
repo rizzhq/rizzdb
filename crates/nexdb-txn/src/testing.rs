@@ -816,3 +816,45 @@ pub fn check_derived_files_with(
     }
     Ok(out)
 }
+
+/// Phase 14 exit criterion 5: the reasons a representation may never be rebuilt for after a
+/// crash, since a crash never leaves a referenced file corrupt (files are synced before a
+/// manifest names them): a file check, a file read error, a replay panic, a replay error and
+/// a settle read error (the second and fourth since the code review of item 6).
+pub const CONTENT_FALLBACKS: [&str; 5] = [
+    "file check",
+    "file read error",
+    "replay panic",
+    "replay error",
+    "settle read error",
+];
+
+/// The representations `report` lists as rebuilt for a [`CONTENT_FALLBACKS`] reason.
+pub fn content_fallbacks(
+    report: &nexdb_log::RecoveryReport,
+) -> Vec<(nexdb_log::manifest::RepKey, String)> {
+    report
+        .derived_rebuilt
+        .iter()
+        .filter(|(_, why)| CONTENT_FALLBACKS.iter().any(|r| why.starts_with(r)))
+        .cloned()
+        .collect()
+}
+
+/// The representations the newest manifest in `vfs` persisted (kind 5 entries): what a
+/// recovery of `vfs` must load (Phase 14 exit criterion 5).
+///
+/// # Errors
+///
+/// As [`nexdb_log::testing::manifest_state_without_lsm_rows`].
+pub fn persisted_derived(
+    vfs: &std::sync::Arc<dyn Vfs>,
+) -> Result<std::collections::BTreeSet<nexdb_log::manifest::RepKey>> {
+    let (manifest, _) = nexdb_log::testing::manifest_state_without_lsm_rows(vfs)?;
+    Ok(manifest
+        .derived
+        .iter()
+        .filter(|(_, d)| matches!(d, nexdb_log::manifest::DerivedState::Persisted(_)))
+        .map(|(k, _)| *k)
+        .collect())
+}
