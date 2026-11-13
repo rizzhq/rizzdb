@@ -943,7 +943,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer
 | 5a | Engine checkpoint decisions and install: per-table last-mutation timestamps, `RepPersist` with epoch, the capture over `section.sync`, the decision table, install of the derived map (install check, `RepPersist` update, retirement), no-op rule, `checkpoint_flushing` | Decision-table tests (exit 2) with stub writes; work-bound test (exit 8, CI part); retention tests 4b, 4c | 3 | Reviewed | `04428c2`, `b515649`, docs commit "Phase 14 item 5a implemented" (item 3 review fixes: `1ea4e4a`); review `7c9d8b6`, `5e9dc02`, docs commit "Phase 14 item 5a reviewed" |
 | 5b | Representation file writes in the checkpoint (projection from `merge_cursor`, index file), `CheckpointStats` per kind, `Engine::representation_bytes`, content-equality hook in the interleaving tests | Content equality (exit 2); `CheckpointStats` vs files on disk with concurrent commits; `representation_bytes` vs the counting allocator | 2, 4, 5a | Reviewed | `57b6a46`, `19a12ed`, docs commit "Phase 14 item 5b implemented" (item 5a review fixes: `7c9d8b6`); review `4f02b38`, docs commit "Phase 14 item 5b reviewed" |
 | 6 | Engine recovery: open derived components (load, P3 fallbacks, `load_representations`), replay into private loaded writers under `catch_unwind`, end-replay order (authorities, then index settle), re-persist `RepCapture`s before `finish`, attach at engine start, report fields | Exit-3 open tests (every fallback case); raise-across-incarnations test; recovery matrix with derived fixtures, including retention 4d (both rule-A orders); differential suites with reopen steps | 5b | Reviewed | `70f9d39`, docs commit "Phase 14 item 6 implemented" (carried findings: 5a review M1 and L3, item 3 review L3); review `e1ffb2c`, docs commit "Phase 14 item 6 reviewed" |
-| 7 | Harnesses and first measurement of every measured criterion (one run each, before the campaign): `nexdb-memory larger-than-memory --representations` (build stage, third reader, verification of representations, `representation_bytes` per sample), `nexdb-experiment recovery --storage lsm` loaded vs rebuild (plus the large-D run), write amplification 600 s, latency 60 s; results compared with the spec's estimates in the implementation notes (a miss stops the phase for a spec amendment, 13b retro) | One run of each with figures and the estimate comparison recorded | 6 | Pending | |
+| 7 | Harnesses and first measurement of every measured criterion (one run each, before the campaign): `nexdb-memory larger-than-memory --representations` (build stage, third reader, verification of representations, `representation_bytes` per sample), `nexdb-experiment recovery --storage lsm` loaded vs rebuild (plus the large-D run), write amplification 600 s, latency 60 s; results compared with the spec's estimates in the implementation notes (a miss stops the phase for a spec amendment, 13b retro) | One run of each with figures and the estimate comparison recorded | 6 | Implemented | see the commit "Phase 14 item 7" and docs commit "Phase 14 item 7 implemented" |
 | 8 | Crash and retention campaign: crash at every operation (exit 5 cases), crash-loop harness asserting loaded representations and content equality, crash loop 20/20 over seeds 1–10, process-kill 20/20, `NEXDB_LSM_TINY` suite, 13b-database fixture test | Exit 4, 5, 9 (crash and regression parts) | 6 | Pending | |
 | 9 | Final measurements and close: 4× run × 3 seeds, recovery times × 3, write amplification 600 s × 3 at `--l0-phase` 1–3, latency × 3, 10-minute correctness run; `docs/experiments/phase-14-results.md`; spec results and retro; P1 plan and README | Exit 3, 6, 7, 8, 9 (measured parts) | 7, 8 | Pending | |
 
@@ -1928,6 +1928,75 @@ where the finding left a choice.
   value (Text and Json). Test `a_re_added_value_is_the_interned_one` (a value loses its last bit
   in replay and is put again with a fresh `Arc<str>`); must-fail: a copied key fails it and
   three replay tests through `check_rules`.
+
+**Item 7** (harnesses and first measurement, one run each, release build, 4 cores, runs one at
+a time). Each point below is decided by agent judgment (delegated 2026-11-02).
+
+- **`nexdb-experiment recovery --storage lsm`** (`crash::recovery_loaded_vs_rebuilt`; `--runs N`,
+  `--dirty-updates N`): the L1 table (`setup`: 1 M rows, projection `(id, category, value)`, index
+  on `category`, LSM storage, `SimVfs`), closed after `checkpoint_flushing()`, opened twice from
+  the same durable state (loaded; `load_representations = false`); each figure is `open` until
+  both cover `visible_ts`, no executor. The loaded open asserts both loaded, nothing rebuilt,
+  `builds` 0. The large-D run holds a read-only snapshot while 100 000 single-row category
+  updates of random keys commit (100 per transaction) and while `checkpoint_flushing()` writes
+  the index, so its D holds every changed row. The reference-storage `recovery` is unchanged.
+  Test `loaded_recovery_runs_complete_at_small_scale` (5 000 rows, both variants).
+- **`nexdb-memory larger-than-memory --representations`** (`LtmOptions::representations`):
+  after the load a sampled **build stage** creates `big_p (k, ver)` and `big_ver (ver)`, waits
+  for both to cover and takes **one checkpoint** (so the reopen finds persisted entries even
+  when the run is too short for the checkpoint task; without it the small test's reopen found
+  them "created in the tail"). Stages are load, build, workload, reopen, verification
+  (`heap_max` has five entries; build 0 without representations); the ceiling is `budget + 96
+  MiB`, and every sample records `representation_bytes().total()` (`rep_bytes_max` per stage;
+  none at the reopen, which has no engine until `open` returns). The **third reader** alternates
+  forced projection range scans (`k` in a range of 100, `(k, ver)`, checked by version with the
+  key-range rule: `check_version`, the absence rule of `check_read`) and forced index lookups
+  `ver = v` for `v` in `4..=max version written`: a first lookup names the keys, their digest
+  states are read, a second snapshot's rows are checked like the RowId-chunk reader (content,
+  version `v`, bounds), and a key found at `v` whose digest did not change must be found again.
+  The reopen asserts both loaded and no build. The **verification** scans the projection in
+  ranges of 65 536 keys (presence and version equal to the digest), compares the facet counts
+  with the digest's per-version counts, and compares every value's keys (forced `index_scan` of
+  `k`, read from the column, not through `Batch::rows`) exactly with the digest; builds after
+  the verification must still be 0. The 13b smoke test runs a second time with
+  representations.
+- **Criterion 3** (`recovery --storage lsm --rows 1000000`, seed 1): loaded **116.6 ms**
+  (open 116.6 ms, 8.94 MB read, load 73.8 ms, settle 0 rows), rebuilt **2.620 s**, ratio
+  **0.045** (target ≤ 0.5). Estimate: ≤ 0.15 s, 1–4 s, ≤ 0.15: met. The load is above item 6's
+  39–40 ms and the ≤ 50 ms sub-estimate (a single cold run; item 2's review saw first runs of
+  52–96 ms); it stays well inside the total. **Large D** (`--dirty-updates 100000`, no target):
+  95 224 rows settled in 0.956 s (the ordered-scan path, ≈ 10 µs per row), load 131 ms (9.21 MB),
+  loaded 1.105 s against 3.038 s rebuilt, ratio 0.364.
+- **Criterion 6** (`--budget-mib 64 --seconds 300 --representations --seed 1`, `StdVfs`):
+  1 186 000 rows, 268.7 MB live encoded data, 599 998 commits (2 000/s), third reader 12 278
+  range scans and 12 194 lookups (4.03 M rows checked), 0 stalls. Heap maxima (MiB): load 20.1,
+  **build 63.1**, workload **122.2**, reopen 44.6, verification 55.0; **0 of 406 samples above
+  160 MiB**. Representations' reported heap: workload ≤ 23.3 MiB, verification 15.6 MiB. The
+  reopen (0.77 s, 19.0 MB of WAL) loaded both, 0 builds; the verification checked 1 213 766
+  projection rows and 9 index values (1 213 766 rows) in 0.73 s, 0 builds after it.
+  Against the estimates: workload 122.2 against 90–99 typical and ≈ 126 at the worst point
+  (the sampled maximum over 300 s is the worst point: met); representations 23.3 against 22.4–31;
+  reopen 44.6 against ≤ 60; verification 55.0 against ≈ 72. **Build 63.1 against ≈ 47 (a
+  miss of the stage estimate, not of the criterion):** the samples (20.1, 56.8, 60.1, 63.1 MiB,
+  representations 0 until attached) and a 10-s rerun show the **block cache** growing from 0 to
+  32.0 MiB during the build (the two full scans read every block; the cache is part of
+  `memory_budget`, 13b), so the representation share is ≈ 11 MiB against the estimated 13.4.
+  The estimate took 13b's load maximum (33.1 MiB, with a partly filled cache) as the base; with
+  a full cache the base is ≈ 52 MiB. The ceiling keeps a ≥ 97 MiB margin at the build and ≥ 37
+  MiB at the workload's maximum, so no spec change beyond this note. (A first run, with a
+  compile competing for the cores and an earlier verification that read the index through
+  `Batch::rows`, reached 375 615 commits and 133.7 MiB in the verification, still 0
+  violations; the row-per-key `Batch::rows` added ≈ 60 MiB, fixed before the run above.)
+- **Criterion 7** (`latency --seconds 600 --storage lsm --l0-phase 1`): WAL / logical 2.338,
+  (WAL + files + manifests) / logical 11.46, **debt-inclusive 14.12 = 6.04× WAL-only** (target
+  ≤ 10×; estimate ≈ 5.9–6.0×, 13b at K = 1: 5.55×). Representation file bytes: window 7.26 MB
+  segment + 2.29 MB index (one rewrite each, estimate `F_p` ≈ 7 MB, `F_i` ≈ 2 MB), with the debt
+  step 14.68 + 4.65 MB (the second write each, as estimated). 977 commits/s.
+- **Criterion 8** (`latency --seconds 60 --storage lsm`): p99.9 holds Store 32 µs, Authority
+  64 µs, Projection 1 µs, Index 1 µs, Registry 32 µs, Subscription 8 µs, Lsm 2 µs (all ≤ 1 ms;
+  Commit 2.05 ms, excluded); single-row `commit()` p50 / p99 / p99.9 49 µs / **244 µs** / 1.12
+  ms (target p99 ≤ 5 ms; estimate "unchanged from 648–679 µs": lower).
+- No measured criterion missed its target; item 9 repeats each × 3.
 
 ## Review log
 
