@@ -1,43 +1,70 @@
 # 0015. Column-primary tables
 
-- **Status:** Proposed
-- **Date:** 2026-11-02
-- **Phase / spec:** P1 (RFC 0001 section 8.3, questions 3 and 7)
-- **Related:** ADR 0007, 0013, 0014, 0016, 0017, 0018
+- **Status:** Accepted (2026-11-13, with the Phase 15 spec; rewritten before acceptance, see
+  "History")
+- **Date:** 2026-11-02 (proposed), 2026-11-13 (rewritten)
+- **Phase / spec:** P1 (RFC 0001 section 8.3, questions 3 and 7); [Phase 15
+  spec](../specs/phase-15-column-primary-tables.md)
+- **Related:** ADR 0007, 0013, 0014, 0016, 0017, 0018, 0020
 
 ## Context
 
-P0 review decision 6 makes column-primary tables a P1 goal. ADR 0007 defines segments and
-delta for a *derived* projection that may lag, be dropped and rebuilt, and falls back to the
-row store below its coverage. An authority can do none of that.
+P0 review decision 6 makes column-primary tables a P1 goal: a table whose authoritative rows
+are stored column-wise, with inserts, updates and deletes, larger than memory, crash-safe. ADR
+0007 defines segments and a delta for a *derived* projection that may lag, be dropped and
+rebuilt, and falls back to the row store below its coverage; an authority can do none of that.
+By the time Phase 15 was designed, the LSM row store (ADR 0014, Phase 13b) and persisted
+representations (ADR 0022, Phase 14) existed and were crash-tested; RFC 0001 section 8.3 already
+noted that the column-primary design "is an LSM in shape".
 
 ## Decision
 
-- A column-primary table is a list of **generations**, each a set of persisted **segments**
-  (ADR 0007's format plus a schema version, ADR 0020) with **delete bitmaps that carry
-  `commit_ts`**, plus a synchronous **delta** (ADR 0016). No row copy.
-- Updates and deletes of segment rows are delta versions; compaction turns them into
-  timestamped delete-bitmap entries.
-- Compaction at `T0'` publishes a new generation and keeps the old one until the version
-  horizon passes `T0'`; a read at `T` uses the newest generation whose lower bound is at or
-  below `T`. The authority's lower bound never rises above the version horizon.
-- Compaction is forced by delta size or by the WAL volume since its oldest version, so memory
-  and WAL retention stay bounded.
-- Segments and bitmaps are manifest components with one table checkpoint timestamp; recovery
-  loads them and replays the WAL after it into the delta. Compaction goes through the
-  checkpointer (ADR 0012's single writer) and becomes authoritative only by a manifest switch.
-- The **key index** is the LSM key index implementation of ADR 0014, one instance per table,
-  part of the table's authority component (same checkpoint timestamp).
-- P1 builds it in two steps: append-only first, then updates and deletes.
+- A column-primary table (`TableStorage::Column`) is an **LSM table** (ADR 0014) whose
+  **row-tree runs store their data blocks column-wise** (PAX: the entries of a block grouped by
+  column, ≤ 1 024 entries or ≤ 16 KiB per block, FOR packing, per-block dictionaries, validity
+  bitmaps, per-block zone maps). The key tree, the memtable (the ADR 0016 delta), freezes,
+  flushes, leveled compaction, checkpoints, the manifest entry and recovery are the LSM's.
+- MVCC: versions and tombstones carry their `commit_ts` and are resolved by newest-wins merge
+  by `(RowId, ts)`; a later version or tombstone is the "timestamped delete" of the earlier one.
+  Old runs stay readable for readers holding an old root and are deleted when unreferenced
+  (13b retire queue); the authority's lower bound never rises above the version horizon.
+- Compaction is forced by memtable size and WAL volume (13b freezes and rule A), so memory and
+  WAL retention stay bounded.
+- Columnar reads go through `Authority::column_scan` (ADR 0013 extension): only the requested
+  columns are decoded; a block whose zone map excludes the filter skips its value decoding but
+  still takes part in the merge (its versions hide older ones).
+- Inserts, updates and deletes from the first phase.
 
 ## Alternatives considered
 
-- **Append-only only in P1:** smaller; fulfils decision 6 only in part.
+- **The original proposal (2026-11-02):** a list of generations of persisted segments with
+  delete bitmaps carrying `commit_ts`, plus a synchronous delta; updates and deletes of segment
+  rows as delta versions turned into delete-bitmap entries at compaction; old generations kept
+  until the version horizon passes; the LSM key index inside the table component; built
+  append-only first. Not chosen: it is a second storage engine (segments, a row locator to find
+  the position an update deletes, a delete-bitmap compaction beside the segment compaction,
+  generation lists, its own checkpoint and recovery path), while the LSM with columnar runs
+  gives the same guarantees with machinery already crash-tested in P1. Its advantages
+  (segment-scale scans of 100 k-row groups, I/O skipping by zone maps, key → segment position
+  point reads) are recorded as P2 candidates, measured against in Phase 17.
+- **Append-only only in P1:** fulfils decision 6 only in part.
 - **Key index in memory or inside segments:** memory grows with the table (F7), or lookups
   visit every segment.
 
 ## Consequences
 
-- Column-primary point reads and updates go key index → `RowId` → segment position or delta.
-- Old generations retain disk space as long as a snapshot older than their upper bound exists:
-  at least the read-only guarantee of ADR 0017, longer within its retention budget.
+- Column-primary and row-primary tables share everything above the block: one durability,
+  compaction and recovery implementation, and the column-vs-LSM differential mostly exercises
+  shared code (the codec and the columnar scan carry the column-specific evidence).
+- Every columnar scan merges the sequence, ts and kind sections of every source (memtables,
+  level-0 runs, one cursor per level); zone maps save decode CPU, never I/O.
+- Point reads probe runs as in ADR 0014 and decode one row of a column block (lazily).
+- The segment reader that the Phase 14 narrowing expected for paging projections and indexes is
+  not built; representation paging moves to P2.
+- Old runs retain disk space while a reader's root holds them.
+
+## History
+
+Proposed 2026-11-02 with the segment design above. Rewritten before acceptance by the Phase 15
+spec (decision 1, decided by agent judgment under the user's delegation of 2026-11-13, flagged
+for the P1 joint review; `docs/p1-decision-log.md` row 10).

@@ -25,7 +25,7 @@ never rewritten. To change a decision, write a new ADR and mark the old one as s
 | [0012](0012-catalog-ddl-and-manifest.md) | Catalog durability, DDL and the manifest | Accepted |
 | [0013](0013-authority-interface-and-table-storage.md) | Authority interface and per-table storage | Accepted |
 | [0014](0014-lsm-row-store.md) | LSM tree for the row-primary store | Accepted |
-| [0015](0015-column-primary-tables.md) | Column-primary tables | Proposed |
+| [0015](0015-column-primary-tables.md) | Column-primary tables | Accepted (Phase 15; rewritten before acceptance) |
 | [0016](0016-synchronous-maintenance-and-non-blocking-reads.md) | Synchronous maintenance of cheap representations and non-blocking reads | Accepted (Phase 11) |
 | [0017](0017-conflict-table-and-two-horizons.md) | Recent-change table for conflicts, and two horizons | Accepted (table part, Phase 8; horizons and pin policy, Phase 10) |
 | [0018](0018-wal-v2-manifest-v2-and-io.md) | WAL format 2, manifest v2 and storage I/O | Accepted |
