@@ -414,3 +414,37 @@ fn read_raw_peeks_the_cache() {
     assert!(raw1.entries() > 0);
     assert_eq!(cache.stats().inserts, before.inserts);
 }
+
+/// Code review of items 1a–1b: C2's run context (a run whose properties' `schema_columns`
+/// differ from the format's column count is rejected at open), and `push_value` writes the
+/// same bytes as `push` of the encoded rows.
+#[test]
+fn schema_columns_and_push_value() {
+    let vfs = SimVfs::new(1);
+    let mut w =
+        RunWriter::new(&vfs, FileId(5), Tree::Rows, TABLE, 2, options(16, 1 << 10)).unwrap();
+    w.push(
+        &row_key(1),
+        Timestamp::new(1),
+        Some(&encode_row_value(&row(1, "a", None))),
+    )
+    .unwrap();
+    let run = w.finish().unwrap();
+    let e = open(&vfs, &run).unwrap_err();
+    assert!(reason(&e).starts_with("C2"), "{e:?}");
+
+    let (entries, data, _) = fixture();
+    let vfs = SimVfs::new(1);
+    let mut w =
+        RunWriter::new(&vfs, FileId(5), Tree::Rows, TABLE, 3, options(8, 16 << 10)).unwrap();
+    for (s, t, r) in &entries {
+        w.push_value(
+            &row_key(*s),
+            Timestamp::new(*t),
+            r.clone().map(RunValue::Row).as_ref(),
+        )
+        .unwrap();
+    }
+    w.finish().unwrap();
+    assert_eq!(content(&vfs), data, "push_value = push of the encoded rows");
+}

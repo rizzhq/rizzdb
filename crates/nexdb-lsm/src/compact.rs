@@ -55,7 +55,7 @@ use nexdb_log::Vfs;
 use nexdb_log::files::FileId;
 use nexdb_log::manifest::RunRef;
 
-use crate::flush::{StepWork, WriteStats, encode_value, failed_earlier};
+use crate::flush::{StepWork, WriteStats, failed_earlier};
 use crate::iter::MergeCursor;
 use crate::run::{
     DEFAULT_BLOCK_BYTES, DEFAULT_BLOOM_BITS_PER_KEY, MAX_BLOCK_ENTRIES, Origin, RunHandle,
@@ -660,8 +660,7 @@ impl Compaction {
             let e = cursor.entry().expect("the entry above");
             let w = self.writer.as_mut().expect("created above");
             let before = w.blocks_written();
-            let value = e.value.map(encode_value);
-            w.push(e.key, e.ts, value.as_deref())?;
+            w.push_value(e.key, e.ts, e.value)?;
             self.stats.entries_written += 1;
             let wrote = w.blocks_written() > before;
             cursor.advance()?;

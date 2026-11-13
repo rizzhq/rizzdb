@@ -337,6 +337,12 @@ fn u64_at(b: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(b[at..at + 8].try_into().expect("8 bytes"))
 }
 
+/// A put value handed to the writer: encoded (`put_row` or an owner) or a decoded row.
+enum Put<'a> {
+    Bytes(&'a [u8]),
+    Row(&'a Row),
+}
+
 /// Options of a [`RunWriter`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunOptions {
@@ -494,11 +500,48 @@ impl RunWriter {
     /// Panics on an entry out of order, a row-tree key that is not 8 bytes, a key-tree value
     /// that is not 8 bytes, or a key or value longer than `u32::MAX`.
     pub fn push(&mut self, key: &[u8], ts: Timestamp, value: Option<&[u8]>) -> Result<()> {
-        self.check()?;
-        match self.tree {
-            Tree::Rows => assert_eq!(key.len(), 8, "row keys are 8 bytes"),
-            Tree::Keys => assert!(value.is_none_or(|v| v.len() == 8), "owners are 8 bytes"),
+        self.push_with(key, ts, value.map(Put::Bytes))
+    }
+
+    /// [`RunWriter::push`] of a decoded value (flushes and compactions): a column run takes the
+    /// row directly (no `put_row` encode and decode, code review of Phase 15 items 1a–1b); an
+    /// entries run encodes it.
+    ///
+    /// # Panics
+    ///
+    /// As [`RunWriter::push`].
+    pub fn push_value(
+        &mut self,
+        key: &[u8],
+        ts: Timestamp,
+        value: Option<&RunValue>,
+    ) -> Result<()> {
+        match (value, self.columns.is_some()) {
+            (Some(RunValue::Row(row)), true) => self.push_with(key, ts, Some(Put::Row(row))),
+            (Some(v), _) => {
+                let bytes = match v {
+                    RunValue::Row(row) => encode_row_value(row),
+                    RunValue::Owner(o) => encode_owner_value(*o).to_vec(),
+                };
+                self.push_with(key, ts, Some(Put::Bytes(&bytes)))
+            }
+            (None, _) => self.push_with(key, ts, None),
         }
+    }
+
+    fn push_with(&mut self, key: &[u8], ts: Timestamp, put: Option<Put<'_>>) -> Result<()> {
+        self.check()?;
+        match (self.tree, &put) {
+            (Tree::Rows, _) => assert_eq!(key.len(), 8, "row keys are 8 bytes"),
+            (Tree::Keys, Some(Put::Bytes(v))) => assert_eq!(v.len(), 8, "owners are 8 bytes"),
+            (Tree::Keys, Some(Put::Row(_))) => panic!("a row in the key tree"),
+            (Tree::Keys, None) => {}
+        }
+        let value_len = match &put {
+            None => None,
+            Some(Put::Bytes(v)) => Some(v.len() as u64),
+            Some(Put::Row(r)) => Some(nexdb_log::codec::row_len(r) as u64),
+        };
         let key_len = u32::try_from(key.len()).expect("key fits a u32 length");
         let same_key = match &self.last {
             Some((k, t)) => {
@@ -512,9 +555,14 @@ impl RunWriter {
             None => false,
         };
         if self.columns.is_some() {
-            self.push_column(key, ts, value)?;
+            self.push_column(key, ts, put)?;
         } else {
-            self.push_entry(key, key_len, ts, value)?;
+            let bytes = match put {
+                None => None,
+                Some(Put::Bytes(v)) => Some(std::borrow::Cow::Borrowed(v)),
+                Some(Put::Row(r)) => Some(std::borrow::Cow::Owned(encode_row_value(r))),
+            };
+            self.push_entry(key, key_len, ts, bytes.as_deref())?;
         }
         let p = &mut self.props;
         p.entries += 1;
@@ -529,8 +577,8 @@ impl RunWriter {
                 p.min_key = key.into();
             }
         }
-        p.tombstones += u64::from(value.is_none());
-        p.data_bytes += value.map_or(0, |v| v.len() as u64);
+        p.tombstones += u64::from(value_len.is_none());
+        p.data_bytes += value_len.unwrap_or(0);
         p.min_ts = p.min_ts.min(ts);
         p.max_ts = p.max_ts.max(ts);
         self.last = Some((key.into(), ts));
@@ -540,30 +588,25 @@ impl RunWriter {
     /// Phase 15: adds a row-tree entry to the column block, closing the block first at
     /// `max_block_entries` or when the estimate would pass `column_block_bytes`. A row that
     /// does not fit the format poisons the writer (`StorageCorrupted`, a caller bug).
-    fn push_column(&mut self, key: &[u8], ts: Timestamp, value: Option<&[u8]>) -> Result<()> {
-        let (file, offset) = (self.name.clone(), self.written);
-        let corrupt = move |reason: String| Error::StorageCorrupted {
-            file: file.clone(),
-            offset,
-            reason,
-        };
-        let row = match value {
+    fn push_column(&mut self, key: &[u8], ts: Timestamp, put: Option<Put<'_>>) -> Result<()> {
+        let decoded;
+        let row = match put {
             None => None,
-            Some(v) => {
+            Some(Put::Row(r)) => Some(r),
+            Some(Put::Bytes(v)) => {
                 let mut r = Reader::new(v);
-                let row = get_row(&mut r).and_then(|row| r.finish().map(|()| row));
-                match row {
-                    Ok(row) => Some(row),
-                    Err(e) => {
-                        self.poisoned = true;
-                        return Err(corrupt(format!("column run value: {e}")));
+                match get_row(&mut r).and_then(|row| r.finish().map(|()| row)) {
+                    Ok(row) => {
+                        decoded = row;
+                        Some(&decoded)
                     }
+                    Err(e) => return Err(self.poison(format!("column run value: {e}"))),
                 }
             }
         };
         let sequence = row_sequence(key).expect("row keys are 8 bytes");
-        let incoming = 17 + value.map_or(0, <[u8]>::len);
         let b = self.columns.as_ref().expect("column run");
+        let incoming = ColumnBlockBuilder::entry_estimate(row);
         if !b.is_empty()
             && (b.len() >= self.options.max_block_entries.min(MAX_BLOCK_ENTRIES)
                 || b.estimated_bytes() + incoming > self.options.column_block_bytes)
@@ -571,12 +614,21 @@ impl RunWriter {
             self.write_block()?;
         }
         let b = self.columns.as_mut().expect("column run");
-        if let Err(e) = b.push(sequence, ts, row.as_ref()) {
-            self.poisoned = true;
-            return Err(corrupt(format!("column run row: {e}")));
+        if let Err(e) = b.push(sequence, ts, row) {
+            return Err(self.poison(format!("column run row: {e}")));
         }
         self.block_entries += 1;
         Ok(())
+    }
+
+    /// Poisons the writer with a `StorageCorrupted` error (a row that does not fit the format).
+    fn poison(&mut self, reason: String) -> Error {
+        self.poisoned = true;
+        Error::StorageCorrupted {
+            file: self.name.clone(),
+            offset: self.written,
+            reason,
+        }
     }
 
     /// 13b: adds an entry to the entries block.
@@ -919,12 +971,10 @@ fn materialized_heap(block: &CheckedBlock, specs: &[ColumnSpec]) -> usize {
         }
         if index.dictionary().is_empty() {
             for j in 0..puts {
-                let v = block.raw.value(c, index, j);
-                heap += match &v {
-                    Value::Text(s) => arc_str_bytes(s.len()),
-                    Value::Json(j) => arc_str_bytes(j.as_str().len()),
-                    _ => 0,
-                };
+                if index.ranks_null(j) {
+                    continue;
+                }
+                heap += arc_str_bytes(block.raw.text_len(c, index, j));
             }
         } else {
             heap += index
@@ -1354,6 +1404,16 @@ impl RunHandle {
         let zones_at = f.props_offset + u64::from(f.props_len);
         let mut zones = Vec::new();
         if let (BlockFormat::Columns(specs), Tree::Rows) = (format, tree) {
+            if props.schema_columns as usize != specs.len() {
+                return Err(corrupt(
+                    f.props_offset,
+                    format!(
+                        "C2: schema_columns {} for a format of {} columns",
+                        props.schema_columns,
+                        specs.len()
+                    ),
+                ));
+            }
             let mut at = 0;
             for b in 0..index.count {
                 let (slots, z) = decode_zones(zone_bytes, &mut at, specs)
@@ -1467,7 +1527,14 @@ impl RunHandle {
             + self.filter.heap_bytes()
             + self.props.heap_bytes()
             + self.zones_bytes
-            + self.zones.len() * 2 * std::mem::size_of::<Zone>()
+            + self
+                .zones
+                .iter()
+                .map(|z| {
+                    16 + z.len() * std::mem::size_of::<Zone>()
+                        + z.iter().map(Zone::heap_bytes).sum::<usize>()
+                })
+                .sum::<usize>()
     }
 
     /// The data block format.
@@ -1500,32 +1567,54 @@ impl RunHandle {
         if bytes.len() != e.len as usize {
             return Err(corrupt("block truncated".into()));
         }
-        RawColumnBlock::parse(bytes.into()).map_err(corrupt)
+        let raw = RawColumnBlock::parse(bytes.into()).map_err(corrupt)?;
+        let BlockFormat::Columns(specs) = &self.format else {
+            return Err(corrupt("read_raw of an entries run".into()));
+        };
+        if raw.slots() != specs.len() {
+            return Err(corrupt(format!(
+                "C2: {} slots, the format has {}",
+                raw.slots(),
+                specs.len()
+            )));
+        }
+        Ok(raw)
     }
 
     /// Checks a column block's keys against the run (rule C4 with the index): the last entry is
     /// the index entry's, the first follows the previous block's last, block 0 starts at
     /// `min_key`.
     pub fn check_keys(&self, i: usize, keys: &crate::colblock::BlockKeys) -> Result<()> {
-        let e = self.index.entry(i);
-        let corrupt = |reason: &str| Error::StorageCorrupted {
-            file: self.name.clone(),
-            offset: e.offset,
-            reason: format!("C4: {reason}"),
-        };
         let n = keys.sequences.len();
-        let last = row_key(keys.sequences[n - 1]);
-        if last != e.last_key || keys.ts[n - 1] != e.last_ts {
-            return Err(corrupt("last entry differs from the index"));
+        let (first, last) = (row_key(keys.sequences[0]), row_key(keys.sequences[n - 1]));
+        self.check_bounds(i, (&first, keys.ts[0]), (&last, keys.ts[n - 1]))
+            .map_err(|r| Error::StorageCorrupted {
+                file: self.name.clone(),
+                offset: self.index.entry(i).offset,
+                reason: format!("C4: {r}"),
+            })
+    }
+
+    /// Block `i`'s first and last entries against the run (13b's checks, rule C4): the last is
+    /// the index entry's, the first follows the previous block's last, block 0 starts at
+    /// `min_key` (the last block's last key is `max_key` through the index, checked at open).
+    fn check_bounds(
+        &self,
+        i: usize,
+        first: (&[u8], Timestamp),
+        last: (&[u8], Timestamp),
+    ) -> std::result::Result<(), &'static str> {
+        let e = self.index.entry(i);
+        if last.0 != e.last_key || last.1 != e.last_ts {
+            return Err("last entry differs from the index");
         }
-        let first = row_key(keys.sequences[0]);
         if i > 0 {
             let p = self.index.entry(i - 1);
-            if entry_cmp((p.last_key, p.last_ts), (&first, keys.ts[0])) != Ordering::Less {
-                return Err(corrupt("first entry not after the previous block"));
+            if entry_cmp((p.last_key, p.last_ts), first) != Ordering::Less {
+                return Err("first entry not after the previous block");
             }
-        } else if first != *self.props.min_key {
-            return Err(corrupt("first key differs from min_key"));
+        } else if first.0 != &*self.props.min_key {
+            return Err("first key differs from min_key");
         }
         Ok(())
     }
@@ -1556,18 +1645,12 @@ impl RunHandle {
             _ => Block::decode(&bytes, self.tree).map_err(corrupt)?,
         };
         let last = block.len() - 1;
-        if block.key(last) != e.last_key || block.ts(last) != e.last_ts {
-            return Err(corrupt("last entry differs from the index".into()));
-        }
-        if i > 0 {
-            let p = self.index.entry(i - 1);
-            if entry_cmp((p.last_key, p.last_ts), (block.key(0), block.ts(0))) != Ordering::Less {
-                return Err(corrupt("first entry not after the previous block".into()));
-            }
-        } else if block.key(0) != &*self.props.min_key {
-            // The last block's last key is `max_key` through the index (checked at open).
-            return Err(corrupt("first key differs from min_key".into()));
-        }
+        self.check_bounds(
+            i,
+            (block.key(0), block.ts(0)),
+            (block.key(last), block.ts(last)),
+        )
+        .map_err(|r| corrupt(r.into()))?;
         Ok(block)
     }
 
