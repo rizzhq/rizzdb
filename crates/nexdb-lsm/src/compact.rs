@@ -467,6 +467,21 @@ impl std::fmt::Debug for Compaction {
 }
 
 impl Compaction {
+    /// Writes the outputs of a row-tree compaction in `format` (Phase 15: column-primary
+    /// tables), with the column block bounds; the key tree's outputs stay entries-format.
+    #[must_use]
+    pub fn with_format(
+        mut self,
+        format: crate::colblock::BlockFormat,
+        max_block_entries: usize,
+        column_block_bytes: usize,
+    ) -> Self {
+        self.options.format = format;
+        self.options.max_block_entries = max_block_entries;
+        self.options.column_block_bytes = column_block_bytes;
+        self
+    }
+
     /// A compaction of `plan`, writing with `config`'s block and Bloom settings. A trivial move
     /// is done at once. Outputs record the largest `schema_columns` of the inputs (ADR 0020:
     /// rows keep their own slot counts, and the newest schema among them covers every row).
@@ -485,6 +500,7 @@ impl Compaction {
                 block_bytes: config.block_bytes,
                 bloom_bits_per_key: config.bloom_bits_per_key,
                 origin: Origin::Compaction,
+                ..RunOptions::default()
             },
             run_target_bytes: config.run_target_bytes,
             schema_columns,
@@ -637,7 +653,7 @@ impl Compaction {
                     self.plan.tree,
                     table,
                     self.schema_columns,
-                    self.options,
+                    self.options.clone(),
                 )?);
             }
             let cursor = self.cursor.as_mut().expect("opened above");

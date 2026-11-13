@@ -148,6 +148,7 @@ fn run_options(origin: Origin) -> RunOptions {
         block_bytes: 160,
         bloom_bits_per_key: 10,
         origin,
+        ..RunOptions::default()
     }
 }
 

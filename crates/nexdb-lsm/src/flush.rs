@@ -247,7 +247,7 @@ impl FlushJob {
                         t.tree,
                         self.table,
                         self.schema_columns,
-                        self.options,
+                        self.options.clone(),
                     )?);
                 }
                 let w = t.writer.as_mut().expect("created above");

@@ -127,3 +127,72 @@ fn charge_estimates_the_decoded_size() {
         .collect();
     check("text keys", &measure(Tree::Keys, &texts));
 }
+
+/// Phase 15 decision 9: a column block's fixed charge is an upper bound of what it holds once
+/// every row is materialized, and not far above it (within 2× for typical rows).
+#[test]
+fn column_block_charge_bounds_the_materialized_size() {
+    use nexdb_core::DataType;
+    use nexdb_lsm::colblock::{BlockFormat, ColumnSpec};
+    let specs: std::sync::Arc<[ColumnSpec]> = [
+        (DataType::Int64, false),
+        (DataType::Text, true),
+        (DataType::Float64, true),
+        (DataType::Bool, true),
+        (DataType::Text, true),
+    ]
+    .iter()
+    .map(|(t, n)| ColumnSpec {
+        data_type: *t,
+        nullable: *n,
+    })
+    .collect();
+    let vfs = SimVfs::new(1);
+    let options = RunOptions {
+        format: BlockFormat::Columns(specs.clone()),
+        ..RunOptions::default()
+    };
+    let mut w = RunWriter::new(&vfs, FileId(1), Tree::Rows, TableId::new(1), 5, options).unwrap();
+    for n in 0..3_000u64 {
+        let row = Row::new(vec![
+            Value::Int64(n as i64),
+            Value::text(&format!("customer name {:06}", n * 7)),
+            Value::float(n as f64 / 3.0),
+            Value::Bool(n % 2 == 0),
+            Value::text(["a", "bb", "ccc"][(n % 3) as usize]),
+        ]);
+        w.push(
+            &row_key(n),
+            Timestamp::new(3),
+            Some(&encode_row_value(&row)),
+        )
+        .unwrap();
+    }
+    let run = w.finish().unwrap();
+    let h = RunHandle::open_format(
+        &vfs,
+        &run,
+        Tree::Rows,
+        TableId::new(1),
+        &BlockFormat::Columns(specs),
+    )
+    .unwrap();
+    assert!(h.block_count() >= 3);
+    for i in 0..h.block_count() - 1 {
+        let region = Region::new(GLOBAL);
+        let block = h.read_block(i).unwrap();
+        for j in 0..block.len() {
+            let _ = block.value(j);
+        }
+        let s = region.change();
+        let live = s.bytes_allocated as i64 - s.bytes_deallocated as i64;
+        let c = charge(&block) as i64;
+        println!("column block {i}: live {live}, charge {c}");
+        assert!(live <= c, "block {i}: live {live} above the charge {c}");
+        assert!(
+            c <= 2 * live,
+            "block {i}: charge {c} more than twice live {live}"
+        );
+        drop(block);
+    }
+}

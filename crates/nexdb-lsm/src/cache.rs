@@ -176,6 +176,16 @@ impl BlockCache {
         found
     }
 
+    /// The cached block of `(file, offset)` without promoting it in the LRU order or counting a
+    /// hit or a miss (Phase 15 decision 8: columnar scans are scan-resistant).
+    pub fn peek(&self, file: FileId, offset: u64) -> Option<Arc<Block>> {
+        self.check_allowed();
+        self.shard(&(file, offset))
+            .map
+            .get(&(file, offset))
+            .map(|(b, _)| b.clone())
+    }
+
     /// Caches `block` (replacing a cached copy), then evicts least recently used blocks of its
     /// shard until the shard is within its capacity. Evicted blocks are dropped by the shard
     /// only after the lock is released.
