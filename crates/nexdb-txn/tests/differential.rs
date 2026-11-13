@@ -62,14 +62,14 @@ fn engine_matches_model_on_10k_histories() {
     engine_matches_model(10_000, config());
 }
 
-/// The same on the reference authority, which also leaves exactly one version per live row
-/// after a GC without pins (a physical effect the LSM leaves to its compactions).
 /// Phase 15 exit criterion 2: the same with column-primary tables.
 #[test]
 fn column_engine_matches_model_on_3k_histories() {
     engine_matches_model(3_000, column_config());
 }
 
+/// The same on the reference authority, which also leaves exactly one version per live row
+/// after a GC without pins (a physical effect the LSM leaves to its compactions).
 #[test]
 fn reference_engine_matches_model_on_2k_histories() {
     engine_matches_model(2_000, reference_config());

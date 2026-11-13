@@ -754,9 +754,9 @@ pub struct LoadedRecovery {
     pub ratio: f64,
 }
 
-fn open_and_cover(vfs: &SimVfs, seed: u64, load: bool) -> RecoveryOpen {
+fn open_and_cover(vfs: &SimVfs, seed: u64, load: bool, storage: RowStorage) -> RecoveryOpen {
     let config = EngineConfig {
-        row_storage: RowStorage::Lsm,
+        row_storage: storage,
         load_representations: load,
         ..engine_config(None)
     };
@@ -812,10 +812,19 @@ fn open_and_cover(vfs: &SimVfs, seed: u64, load: bool) -> RecoveryOpen {
 ///
 /// On engine errors, if a loaded open rebuilt anything, or if a representation does not cover
 /// within ten minutes.
-pub fn recovery_loaded_vs_rebuilt(rows: i64, dirty_updates: usize, seed: u64) -> LoadedRecovery {
+pub fn recovery_loaded_vs_rebuilt(
+    rows: i64,
+    dirty_updates: usize,
+    seed: u64,
+    storage: RowStorage,
+) -> LoadedRecovery {
+    assert!(
+        storage.is_lsm(),
+        "the loaded-recovery pair needs LSM or column tables"
+    );
     let vfs = SimVfs::new(seed);
     let config = EngineConfig {
-        row_storage: RowStorage::Lsm,
+        row_storage: storage,
         ..engine_config(None)
     };
     let engine = Engine::create(Arc::new(vfs.clone()), config).expect("create");
@@ -841,12 +850,12 @@ pub fn recovery_loaded_vs_rebuilt(rows: i64, dirty_updates: usize, seed: u64) ->
     engine.checkpoint_flushing().expect("checkpoint");
     drop(snapshot);
     drop(engine);
-    let loaded = open_and_cover(&vfs, seed, true);
+    let loaded = open_and_cover(&vfs, seed, true, storage);
     assert!(
         loaded.rebuilt.is_empty() && loaded.loaded == 2 && loaded.builds == 0,
         "the loaded open rebuilt: {loaded:?}"
     );
-    let rebuilt = open_and_cover(&vfs, seed, false);
+    let rebuilt = open_and_cover(&vfs, seed, false, storage);
     let ratio = loaded.covered.as_secs_f64() / rebuilt.covered.as_secs_f64();
     LoadedRecovery {
         rows,

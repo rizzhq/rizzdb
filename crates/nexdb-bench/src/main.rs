@@ -105,7 +105,7 @@ fn crash() {
     );
 }
 
-/// `recovery` (reference storage: the Phase 7 rebuild timing); with `--storage lsm` the
+/// `recovery` (reference storage: the Phase 7 rebuild timing); with `--storage lsm|column` the
 /// Phase 14 criterion 3 pair, loaded against forced rebuild, `--runs` times
 /// (`--dirty-updates N`: the large-D run).
 fn recovery() {
@@ -114,7 +114,8 @@ fn recovery() {
     if storage().is_lsm() {
         let dirty = usize::try_from(arg("--dirty-updates", 0)).expect("updates");
         for run in 0..arg("--runs", 1) {
-            let r = nexdb_bench::crash::recovery_loaded_vs_rebuilt(rows, dirty, seed + run);
+            let r =
+                nexdb_bench::crash::recovery_loaded_vs_rebuilt(rows, dirty, seed + run, storage());
             println!("run {}: {r:#?}", run + 1);
             println!(
                 "verdict: loaded {:?}, rebuilt {:?}, ratio {:.3} ({})",

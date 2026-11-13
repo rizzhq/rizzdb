@@ -537,7 +537,13 @@ fn lsm_rows(vfs: &dyn Vfs, entry: &LsmEntry, def: &nexdb_core::TableDef) -> Resu
                     run.file.id, run.max_ts
                 )));
             }
-            Ok(std::sync::Arc::new(RunHandle::open(vfs, run, tree, table)?))
+            Ok(std::sync::Arc::new(RunHandle::open_format(
+                vfs,
+                run,
+                tree,
+                table,
+                &crate::lsm::block_format(def),
+            )?))
         })
     };
     let row_levels = open(Tree::Rows, &entry.rows)?;

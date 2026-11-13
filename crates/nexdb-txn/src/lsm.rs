@@ -1070,8 +1070,8 @@ impl LsmAuthority {
         a
     }
 
-    /// Recovery (Phase 13b, "Open"): every run of `entry` opened (`RunHandle::open`: the
-    /// manifest checks), a `Version` from the levels (shape checked), empty memtables, coverage
+    /// Recovery (Phase 13b, "Open"): every run of `entry` opened (`RunHandle::open_format` with
+    /// the table's block format, Phase 15: the manifest checks and C1), a `Version` from the levels (shape checked), empty memtables, coverage
     /// `[replay_from, replay_from]`, `next_sequence` and live bytes from the entry.
     ///
     /// # Errors
@@ -1152,11 +1152,12 @@ impl LsmAuthority {
     /// A compaction of `plan` with this table's settings: row-tree outputs in its block
     /// format (Phase 15).
     fn compaction(&self, plan: nexdb_lsm::CompactionPlan, config: &CompactionConfig) -> Compaction {
-        let c = Compaction::new(plan, config);
-        c.with_format(
-            self.format.clone(),
-            self.config.max_block_entries.max(1),
-            self.config.column_block_bytes.max(1),
+        // One source of the block settings: the flush's options (code review of item 2a).
+        let o = self.tuning_options(Origin::Compaction);
+        Compaction::new(plan, config).with_format(
+            o.format,
+            o.max_block_entries,
+            o.column_block_bytes,
         )
     }
 

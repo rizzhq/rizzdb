@@ -72,3 +72,14 @@ fn crash_loop_recovers_every_time_with_lsm() {
     assert!(stats.derived_files_checked >= 10, "{stats:?}");
     assert!(stats.recoveries_loading >= 1, "{stats:?}");
 }
+
+/// Phase 15 (code review of item 2a, finding 1): the crash loop with column-primary tables
+/// reads their column-format runs in every install content check; item 4 runs the campaign.
+#[test]
+fn crash_loop_recovers_every_time_with_column_tables() {
+    let stats = crash_loop_with(3_000, 4, 1, nexdb_txn::RowStorage::Column);
+    eprintln!("{stats:#?}");
+    assert_eq!(stats.iterations, 4);
+    assert!(stats.flushes > 0, "{stats:?}");
+    assert!(stats.lsm_components_checked >= 4, "{stats:?}");
+}

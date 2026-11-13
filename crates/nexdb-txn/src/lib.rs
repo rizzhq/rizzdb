@@ -84,7 +84,6 @@ use crate::lsm::LsmAuthority;
 use crate::persist::{CapturedRep, RepCapture};
 use crate::reference::RefAuthority;
 
-/// `Unsupported` for an LSM table opened or created under `RowStorage::Reference`.
 /// Phase 15: a manifest component that does not match the catalog's storage of its table.
 fn component_mismatch(def: &TableDef, kind: &str) -> Error {
     Error::CheckpointCorrupted {
@@ -96,6 +95,8 @@ fn component_mismatch(def: &TableDef, kind: &str) -> Error {
     }
 }
 
+/// `Unsupported` for an LSM table (row- or column-primary) opened or created under
+/// `RowStorage::Reference`.
 fn lsm_unsupported(name: &str) -> Error {
     Error::Unsupported {
         message: format!("table {name} is stored as an LSM tree"),
@@ -1025,6 +1026,10 @@ impl EngineInner {
             }
         };
         if def.storage.is_lsm() {
+            // `Unsupported` first under a reference engine, as for an LSM entry.
+            if config.row_storage == RowStorage::Reference {
+                return Err(lsm_unsupported(&def.name));
+            }
             return Err(component_mismatch(def, "a full-state"));
         }
         let (d, l) = (def.clone(), locks.clone());
@@ -1903,9 +1908,6 @@ impl EngineInner {
             } else if self.config.row_storage == RowStorage::Column
                 || self.config.column_primary_tables.contains(&input.name)
             {
-                if self.config.row_storage == RowStorage::Reference {
-                    return Err(lsm_unsupported(&input.name));
-                }
                 nexdb_core::TableStorage::Column
             } else if self.config.row_storage == RowStorage::Lsm {
                 nexdb_core::TableStorage::Lsm
@@ -1922,6 +1924,11 @@ impl EngineInner {
             def.validate()?;
             if store.catalog.tables.iter().any(|e| e.def.name == def.name) {
                 return Err(Error::TableExists { name: def.name });
+            }
+            // A column-primary name under a reference engine, after the schema and name checks
+            // (code review of Phase 15 item 2a).
+            if def.storage.is_lsm() && self.config.row_storage == RowStorage::Reference {
+                return Err(lsm_unsupported(&def.name));
             }
             (def, store.catalog.latest_catalog_version().next())
         };
@@ -3394,11 +3401,9 @@ mod tests {
         }
     }
 
-    /// Phase 13a item 5b: `open_authority` refuses an LSM component (13b) with `Unsupported`
-    /// naming the table, and a full-state file whose rows repeat a primary key (the reader
-    /// leaves uniqueness to the loading authority) with `CheckpointCorrupted`, for both
-    /// authority kinds; a valid file loads with coverage `[replay_from, replay_from]`, the
-    /// entry as its component and the entry's `next_sequence`.
+    /// Phase 15 (code review of item 2a): a component of the other storage family than the
+    /// catalog's (an LSM entry for a reference table, a full-state entry for a column table) is
+    /// `CheckpointCorrupted`; a column table opens its LSM entry.
     #[test]
     fn open_authority_rejects_a_component_of_another_storage() {
         use nexdb_log::manifest::{LsmEntry, LsmTree};
@@ -3463,6 +3468,11 @@ mod tests {
         );
     }
 
+    /// Phase 13a item 5b: `open_authority` refuses an LSM component (13b) with `Unsupported`
+    /// naming the table, and a full-state file whose rows repeat a primary key (the reader
+    /// leaves uniqueness to the loading authority) with `CheckpointCorrupted`, for both
+    /// authority kinds; a valid file loads with coverage `[replay_from, replay_from]`, the
+    /// entry as its component and the entry's `next_sequence`.
     #[test]
     fn open_authority_checks_the_component() {
         use nexdb_core::{PartitionId, RowChunk, RowId};
