@@ -60,6 +60,16 @@ pub enum TableStorage {
     Reference,
     /// The LSM row store (runs named in the manifest).
     Lsm,
+    /// Phase 15: a column-primary table, an LSM table whose row-tree runs store their blocks
+    /// column-wise (ADR 0015; catalog storage tag 3).
+    Column,
+}
+
+impl TableStorage {
+    /// Whether the table is an LSM table (row-primary or column-primary).
+    pub fn is_lsm(self) -> bool {
+        matches!(self, TableStorage::Lsm | TableStorage::Column)
+    }
 }
 
 impl TableDef {

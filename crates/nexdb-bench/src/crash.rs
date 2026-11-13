@@ -398,7 +398,7 @@ pub fn crash_loop(rows: i64, iterations: usize, seed: u64) -> CrashStats {
 ///
 /// On any recovery or content divergence.
 pub fn crash_loop_with(rows: i64, iterations: usize, seed: u64, storage: RowStorage) -> CrashStats {
-    let lsm = storage == RowStorage::Lsm;
+    let lsm = storage.is_lsm();
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
     let zipf = Zipf::default();
     let mut vfs = SimVfs::new(seed);

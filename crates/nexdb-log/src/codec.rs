@@ -305,6 +305,7 @@ fn storage_tag(storage: TableStorage) -> u8 {
     match storage {
         TableStorage::Reference => 1,
         TableStorage::Lsm => 2,
+        TableStorage::Column => 3,
     }
 }
 
@@ -430,7 +431,7 @@ pub(crate) fn encode_record_as(record: &Record, format: u8) -> Vec<u8> {
         Record::Catalog(c) => {
             w.u8(KIND_CATALOG);
             let lsm = format != FORMAT_1
-                && matches!(&c.change, CatalogChange::CreateTable(d) if d.storage == TableStorage::Lsm);
+                && matches!(&c.change, CatalogChange::CreateTable(d) if d.storage.is_lsm());
             kind_version(
                 &mut w,
                 if lsm {
@@ -522,6 +523,7 @@ pub fn decode_record(data: &[u8], expected_format: u8) -> DecodeResult<Record> {
                         def.storage = match r.u8()? {
                             1 => TableStorage::Reference,
                             2 => TableStorage::Lsm,
+                            3 => TableStorage::Column,
                             t => return Err(format!("invalid storage kind {t}")),
                         };
                     }
@@ -904,7 +906,8 @@ mod tests {
     /// catalog `kind_version` 2 and its storage byte and round-trips; a reference table's stays
     /// version 1 and byte-identical; a version 1 record decodes as the reference authority; a
     /// version 2 record with a reference byte is accepted, an unknown byte rejected, and
-    /// version 2 of a commit record stays unknown.
+    /// version 2 of a commit record stays unknown. Phase 15: a column-primary table (byte 3)
+    /// round-trips.
     #[test]
     fn create_table_records_the_storage_kind() {
         let def = |storage| TableDef {
@@ -946,11 +949,19 @@ mod tests {
             decode_record(&explicit, FORMAT_VERSION),
             Ok(rec(TableStorage::Reference))
         );
-        *explicit.last_mut().unwrap() = 3;
+        // Phase 15: tag 3 is a column-primary table and round-trips; 4 is unknown.
+        let column = encode_record(&rec(TableStorage::Column));
+        assert_eq!(column[2], CATALOG_KIND_VERSION_2);
+        assert_eq!(*column.last().unwrap(), 3);
+        assert_eq!(
+            decode_record(&column, FORMAT_VERSION),
+            Ok(rec(TableStorage::Column))
+        );
+        *explicit.last_mut().unwrap() = 4;
         assert!(
             decode_record(&explicit, FORMAT_VERSION)
                 .unwrap_err()
-                .contains("invalid storage kind 3")
+                .contains("invalid storage kind 4")
         );
         let mut truncated = lsm.clone();
         truncated.pop();

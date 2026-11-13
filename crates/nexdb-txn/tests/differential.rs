@@ -41,6 +41,15 @@ fn reference_config() -> EngineConfig {
     }
 }
 
+/// Phase 15: column-primary tables with the same tiny settings (column blocks of 16 entries or
+/// 1 KiB), so every history writes multi-block column runs.
+fn column_config() -> EngineConfig {
+    EngineConfig {
+        row_storage: nexdb_txn::RowStorage::Column,
+        ..config()
+    }
+}
+
 fn history_config() -> HistoryConfig {
     HistoryConfig {
         gc_ratio: 0.05,
@@ -55,13 +64,19 @@ fn engine_matches_model_on_10k_histories() {
 
 /// The same on the reference authority, which also leaves exactly one version per live row
 /// after a GC without pins (a physical effect the LSM leaves to its compactions).
+/// Phase 15 exit criterion 2: the same with column-primary tables.
+#[test]
+fn column_engine_matches_model_on_3k_histories() {
+    engine_matches_model(3_000, column_config());
+}
+
 #[test]
 fn reference_engine_matches_model_on_2k_histories() {
     engine_matches_model(2_000, reference_config());
 }
 
 fn engine_matches_model(histories: usize, cfg: EngineConfig) {
-    let lsm = cfg.row_storage == nexdb_txn::RowStorage::Lsm;
+    let lsm = cfg.row_storage.is_lsm();
     let (mut flushes, mut compactions, mut without_flush) = (0, 0, 0);
     seed::for_each_seed(histories, |s| {
         let ops = generate(s, &history_config());
@@ -249,7 +264,7 @@ fn reference_historical_reads_match_model() {
 
 fn historical_reads(cfg: EngineConfig) {
     use nexdb_core::{RowId, Value};
-    let lsm = cfg.row_storage == nexdb_txn::RowStorage::Lsm;
+    let lsm = cfg.row_storage.is_lsm();
     use nexdb_model::history::{execute_steps, gen_range, key_range};
     use std::collections::{BTreeMap, BTreeSet};
 
@@ -743,11 +758,14 @@ fn lsm_engine_matches_the_reference_engine_without_the_block_cache() {
     lsm_matches_reference(40, false);
 }
 
+/// Phase 15 exit criterion 2 (and a fix of the 13b test, whose "reference" engine was built
+/// from the LSM `config()`): on identical histories the reference, LSM and column-primary
+/// engines answer every step alike, with random storage steps on both LSM engines.
 fn lsm_matches_reference(seeds: usize, block_cache: bool) {
     use nexdb_model::history::execute_steps;
     use nexdb_txn::{LsmConfig, RowStorage};
-    let lsm_config = || EngineConfig {
-        row_storage: RowStorage::Lsm,
+    let lsm_config = |row_storage| EngineConfig {
+        row_storage,
         work_batch: 5,
         lsm: LsmConfig {
             memory_budget: 1 << 20,
@@ -769,29 +787,41 @@ fn lsm_matches_reference(seeds: usize, block_cache: bool) {
     seed::for_each_seed(seeds, |s| {
         let ops = generate(s, &history);
         let expected = execute(&mut Model::new(), &ops);
-        let reference = Engine::create(Arc::new(SimVfs::new(s)), config()).unwrap();
+        let reference = Engine::create(Arc::new(SimVfs::new(s)), reference_config()).unwrap();
         let by_reference = execute(&mut common::EngineTarget::new(&reference), &ops);
-        let lsm = Engine::create(Arc::new(SimVfs::new(s)), lsm_config()).unwrap();
-        let rng = std::cell::RefCell::new(ChaCha8Rng::seed_from_u64(s));
-        let by_lsm = execute_steps(&mut common::EngineTarget::new(&lsm), &ops, |t, _| {
-            let mut rng = rng.borrow_mut();
-            match rng.random_range(0..10) {
-                0 => {
-                    t.engine.maintain_storage();
+        let run = |storage| {
+            let engine = Engine::create(Arc::new(SimVfs::new(s)), lsm_config(storage)).unwrap();
+            let rng = std::cell::RefCell::new(ChaCha8Rng::seed_from_u64(s));
+            let out = execute_steps(&mut common::EngineTarget::new(&engine), &ops, |t, _| {
+                let mut rng = rng.borrow_mut();
+                match rng.random_range(0..10) {
+                    0 => {
+                        t.engine.maintain_storage();
+                    }
+                    1 => {
+                        let _ = t.engine.lsm_freeze(ITEMS).unwrap();
+                    }
+                    _ => {}
                 }
-                1 => {
-                    let _ = t.engine.lsm_freeze(ITEMS).unwrap();
-                }
-                _ => {}
-            }
-        });
-        for (i, ((l, r), m)) in by_lsm.iter().zip(&by_reference).zip(&expected).enumerate() {
-            assert_eq!(l, r, "seed {s} op {i}: {:?}", ops[i]);
-            assert_eq!(r, m, "seed {s} op {i}: {:?}", ops[i]);
+            });
+            let stats = engine.lsm_stats();
+            (out, stats.flushes, stats.compactions)
+        };
+        let (by_lsm, f1, c1) = run(RowStorage::Lsm);
+        let (by_column, f2, c2) = run(RowStorage::Column);
+        for (i, (((l, c), r), m)) in by_lsm
+            .iter()
+            .zip(&by_column)
+            .zip(&by_reference)
+            .zip(&expected)
+            .enumerate()
+        {
+            assert_eq!(l, r, "seed {s} op {i}: LSM vs reference: {:?}", ops[i]);
+            assert_eq!(c, r, "seed {s} op {i}: column vs reference: {:?}", ops[i]);
+            assert_eq!(r, m, "seed {s} op {i}: reference vs model: {:?}", ops[i]);
         }
-        let stats = lsm.lsm_stats();
-        kinds.0 += stats.flushes;
-        kinds.1 += stats.compactions;
+        kinds.0 += f1.min(f2);
+        kinds.1 += c1.min(c2);
     });
     assert!(
         kinds.0 > seeds as u64 && kinds.1 > seeds as u64 / 15,

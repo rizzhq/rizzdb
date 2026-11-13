@@ -46,7 +46,7 @@ pub use clock::{Clock, MonoTime, SimClock, SystemClock};
 pub use executor::{Executor, Step, TaskHandle, ThreadExecutor};
 pub use index::IndexStats;
 pub use locks::{LockClass, LockStatsSnapshot};
-pub use lsm::{LSM_TINY_VAR, LsmConfig, LsmStatus, RowStorage, lsm_tiny};
+pub use lsm::{LSM_TINY_VAR, LsmConfig, LsmStatus, RowStorage, STORAGE_VAR, lsm_tiny};
 pub use projection::ProjectionStats;
 pub use registry::{
     Horizons, MaintenancePurpose, PinAge, PinAges, PinKind, Revocation, SnapshotPin,
@@ -85,6 +85,17 @@ use crate::persist::{CapturedRep, RepCapture};
 use crate::reference::RefAuthority;
 
 /// `Unsupported` for an LSM table opened or created under `RowStorage::Reference`.
+/// Phase 15: a manifest component that does not match the catalog's storage of its table.
+fn component_mismatch(def: &TableDef, kind: &str) -> Error {
+    Error::CheckpointCorrupted {
+        file: "manifest".to_owned(),
+        reason: format!(
+            "table {} of storage {:?} has {kind} component",
+            def.name, def.storage
+        ),
+    }
+}
+
 fn lsm_unsupported(name: &str) -> Error {
     Error::Unsupported {
         message: format!("table {name} is stored as an LSM tree"),
@@ -191,6 +202,10 @@ pub struct EngineConfig {
     /// authority (Phase 8), which supports inserts only. Not persisted: reopening a database
     /// must pass the same list.
     pub columnar_tables: Vec<String>,
+    /// Phase 15: names of tables created column-primary under `RowStorage::Lsm` (mixed
+    /// databases); `Unsupported` under `RowStorage::Reference`. A name in `columnar_tables`
+    /// wins. Persisted in the catalog (unlike `columnar_tables`): reopening needs no list.
+    pub column_primary_tables: Vec<String>,
     /// Records lock wait and hold times per lock class (ADR 0019; measurement only). Off by
     /// default: recording costs about 9 % of saturated commit throughput (Phase 8 review);
     /// the bench turns it on explicitly.
@@ -283,6 +298,7 @@ impl Default for EngineConfig {
             pump_batch: 1_024,
             executor: None,
             columnar_tables: Vec::new(),
+            column_primary_tables: Vec::new(),
             lock_stats: false,
             conflict_prune_batch: conflict::PRUNE_BATCH,
             work_batch: locks::WORK_BOUND,
@@ -315,6 +331,7 @@ impl std::fmt::Debug for EngineConfig {
             .field("pump_batch", &self.pump_batch)
             .field("executor", &self.executor.is_some())
             .field("columnar_tables", &self.columnar_tables)
+            .field("column_primary_tables", &self.column_primary_tables)
             .field("lock_stats", &self.lock_stats)
             .field("conflict_prune_batch", &self.conflict_prune_batch)
             .field("work_batch", &self.work_batch)
@@ -514,7 +531,7 @@ impl Engine {
     pub fn create(vfs: std::sync::Arc<dyn Vfs>, mut config: EngineConfig) -> Result<Self> {
         let counters = std::sync::Arc::<storage::StorageCounters>::default();
         let vfs = checked_vfs::CheckedVfs::wrap(vfs, counters.section_io.clone());
-        if config.row_storage == RowStorage::Lsm {
+        if config.row_storage.is_lsm() {
             config.durable.segment_size = config.durable.segment_size.min(config.lsm.segment_cap());
         }
         let (durable, checkpointer) = Durable::create(vfs.clone(), config.durable.clone())?;
@@ -908,7 +925,7 @@ impl EngineInner {
     ) -> Result<TableAuthority> {
         let name = def.name.clone();
         let (def, locks) = (def.clone(), locks.clone());
-        if def.storage == nexdb_core::TableStorage::Lsm {
+        if def.storage.is_lsm() {
             if config.row_storage == RowStorage::Reference {
                 return Err(lsm_unsupported(&name));
             }
@@ -982,6 +999,9 @@ impl EngineInner {
                 if config.row_storage == RowStorage::Reference {
                     return Err(lsm_unsupported(&def.name));
                 }
+                if !def.storage.is_lsm() {
+                    return Err(component_mismatch(def, "an LSM"));
+                }
                 let a = std::sync::Arc::new(
                     LsmAuthority::open(
                         def.clone(),
@@ -1004,6 +1024,9 @@ impl EngineInner {
                 });
             }
         };
+        if def.storage.is_lsm() {
+            return Err(component_mismatch(def, "a full-state"));
+        }
         let (d, l) = (def.clone(), locks.clone());
         let at = entry.replay_from;
         let load = |load_row: &dyn Fn(nexdb_core::RowId, Timestamp, nexdb_core::Row) -> bool| {
@@ -1874,9 +1897,17 @@ impl EngineInner {
             })?);
             // Chosen at creation from the configuration (Phase 13b, review 13b-3.3); the
             // columnar test authority's tables stay full-state.
-            let storage = if self.config.row_storage == RowStorage::Lsm
-                && !self.config.columnar_tables.contains(&input.name)
+            // Phase 15: column-primary under `RowStorage::Column` or by name.
+            let storage = if self.config.columnar_tables.contains(&input.name) {
+                nexdb_core::TableStorage::Reference
+            } else if self.config.row_storage == RowStorage::Column
+                || self.config.column_primary_tables.contains(&input.name)
             {
+                if self.config.row_storage == RowStorage::Reference {
+                    return Err(lsm_unsupported(&input.name));
+                }
+                nexdb_core::TableStorage::Column
+            } else if self.config.row_storage == RowStorage::Lsm {
                 nexdb_core::TableStorage::Lsm
             } else {
                 nexdb_core::TableStorage::Reference
@@ -3368,6 +3399,70 @@ mod tests {
     /// leaves uniqueness to the loading authority) with `CheckpointCorrupted`, for both
     /// authority kinds; a valid file loads with coverage `[replay_from, replay_from]`, the
     /// entry as its component and the entry's `next_sequence`.
+    #[test]
+    fn open_authority_rejects_a_component_of_another_storage() {
+        use nexdb_log::manifest::{LsmEntry, LsmTree};
+        let vfs = nexdb_log::SimVfs::new(1);
+        let locks = std::sync::Arc::new(locks::LockStats::new(false));
+        let ts = Timestamp::new;
+        let config = EngineConfig {
+            row_storage: RowStorage::Lsm,
+            ..EngineConfig::default()
+        };
+        let env = lsm::LsmEnv::new(
+            std::sync::Arc::new(vfs.clone()),
+            nexdb_log::checkpoint::RetireQueue::default(),
+            &config.lsm,
+        );
+        let open = |def: &TableDef, component: &TableComponent| {
+            EngineInner::open_authority(
+                &config,
+                &locks,
+                &env,
+                def,
+                ts(1),
+                component,
+                None,
+                &vfs,
+                &[],
+            )
+            .map(|t| t.authority)
+        };
+        let lsm_entry = TableComponent::Lsm(LsmEntry {
+            table: kv_def().id,
+            replay_from: ts(3),
+            next_sequence: 0,
+            live_bytes: 0,
+            rows: LsmTree::default(),
+            keys: LsmTree::default(),
+        });
+        let full = TableComponent::FullState(nexdb_log::manifest::FullStateEntry {
+            table: kv_def().id,
+            replay_from: ts(3),
+            next_sequence: 0,
+            file: None,
+        });
+        let reference = TableDef {
+            storage: nexdb_core::TableStorage::Reference,
+            ..kv_def()
+        };
+        let column = TableDef {
+            storage: nexdb_core::TableStorage::Column,
+            ..kv_def()
+        };
+        for (def, component) in [(&reference, &lsm_entry), (&column, &full)] {
+            assert!(
+                matches!(open(def, component), Err(Error::CheckpointCorrupted { .. })),
+                "{:?} with {component:?}",
+                def.storage
+            );
+        }
+        assert!(
+            open(&column, &lsm_entry).is_ok(),
+            "a column table opens its LSM entry"
+        );
+    }
+
     #[test]
     fn open_authority_checks_the_component() {
         use nexdb_core::{PartitionId, RowChunk, RowId};

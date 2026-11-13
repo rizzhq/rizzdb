@@ -1500,7 +1500,7 @@ pub fn latency_with(
     let (engine, executor, vfs) =
         background_engine_for(rows, seed, lock_stats, representations, opts);
     let mut first_new_id = rows;
-    if opts.storage == nexdb_txn::RowStorage::Lsm {
+    if opts.storage.is_lsm() {
         // The load's flush and compaction debt is not the workload's (Phase 13b item 8).
         settle_storage(&engine);
         // Another start point of the level-0 cycle (one flush per tree per round).
@@ -1914,7 +1914,7 @@ pub fn latency_with(
         let rechecked = engine.index_stats().rechecked.load(Ordering::Relaxed) - rechecked0;
         out.rechecks_per_index_query = rechecked as f64 / answered.max(1) as f64;
     }
-    if opts.storage == nexdb_txn::RowStorage::Lsm {
+    if opts.storage.is_lsm() {
         out.lsm = Some(LsmLine::since(
             &lsm0.0,
             lsm0.1,
@@ -2205,7 +2205,7 @@ pub fn lsm_reads(
     // the reads below read runs.
     engine.checkpoint_flushing().expect("checkpoint");
     engine.gc();
-    if storage == nexdb_txn::RowStorage::Lsm {
+    if storage.is_lsm() {
         settle_storage(&engine);
         engine.checkpoint_flushing().expect("checkpoint");
     }
@@ -2336,7 +2336,7 @@ pub fn lsm_reads(
             &mut cache_totals,
             &mut bloom_totals,
         );
-        if storage == nexdb_txn::RowStorage::Lsm {
+        if storage.is_lsm() {
             let status = engine.lsm_status(ITEMS).unwrap_or_default();
             for r in &mut reports {
                 r.shape = (status.row_runs, status.key_runs);

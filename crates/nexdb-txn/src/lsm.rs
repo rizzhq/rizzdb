@@ -43,6 +43,7 @@ use nexdb_log::checkpoint::RetireQueue;
 use nexdb_log::files::{FileId, corrupted};
 use nexdb_log::manifest::{LsmEntry, LsmTree, LsmTreeKind, RunRef};
 use nexdb_log::{Checkpointer, MutationOp, Vfs};
+use nexdb_lsm::colblock::{BlockFormat, ColumnSpec};
 use nexdb_lsm::key::{encode_pk, row_key};
 use nexdb_lsm::{
     BlockCache, Compaction, CompactionConfig, FlushJob, FlushOutput, KeyLogRoot, KeyLogWriter,
@@ -65,14 +66,42 @@ use publish::{Publisher, Sources, Tokened};
 
 /// How tables store their rows (Phase 13b, "Configuration"; `EngineConfig::row_storage`).
 /// Applies to tables created from now on; a table keeps the kind its `CreateTable` record names.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RowStorage {
     /// New tables are LSM tables (the P1 default, Phase 13b item 7).
-    #[default]
     Lsm,
     /// New tables use the reference authority (the oracle). Opening a database with LSM
-    /// tables fails with `Unsupported`.
+    /// tables (row- or column-primary) fails with `Unsupported`.
     Reference,
+    /// Phase 15: new tables are column-primary (LSM tables with column-format runs).
+    Column,
+}
+
+/// The environment variable that makes `RowStorage::Column` the default in debug builds
+/// (Phase 15: the CI job `storage-column` runs the workspace suite with
+/// `NEXDB_STORAGE=column`).
+pub const STORAGE_VAR: &str = "NEXDB_STORAGE";
+
+impl Default for RowStorage {
+    /// `Lsm`; `Column` with `NEXDB_STORAGE=column` in a debug build (release builds ignore it,
+    /// like `NEXDB_LSM_TINY`).
+    fn default() -> Self {
+        static COLUMN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let column = cfg!(debug_assertions)
+            && *COLUMN.get_or_init(|| std::env::var(STORAGE_VAR).is_ok_and(|v| v == "column"));
+        if column {
+            RowStorage::Column
+        } else {
+            RowStorage::Lsm
+        }
+    }
+}
+
+impl RowStorage {
+    /// Whether new tables are LSM tables (row- or column-primary).
+    pub fn is_lsm(self) -> bool {
+        matches!(self, RowStorage::Lsm | RowStorage::Column)
+    }
 }
 
 /// LSM settings (Phase 13b, "Configuration" and "Memory budget"; `EngineConfig::lsm`).
@@ -110,6 +139,11 @@ pub struct LsmConfig {
     /// so `CheckedVfs` sees every read; agent code review of item 6).
     #[doc(hidden)]
     pub block_cache: bool,
+    /// Phase 15: a column block closes at this many entries (1 024; tiny 16).
+    pub max_block_entries: usize,
+    /// Phase 15: a column block closes when its estimated encoded size reaches this (16 KiB;
+    /// tiny 1 KiB).
+    pub column_block_bytes: usize,
 }
 
 /// The environment variable that makes every [`LsmConfig::default`] tiny in debug builds
@@ -157,6 +191,8 @@ impl LsmConfig {
             stall_timeout: std::time::Duration::from_secs(60),
             memtable_bytes: None,
             block_cache: true,
+            max_block_entries: nexdb_lsm::run::MAX_BLOCK_ENTRIES,
+            column_block_bytes: nexdb_lsm::run::DEFAULT_COLUMN_BLOCK_BYTES,
         }
     }
 
@@ -170,6 +206,8 @@ impl LsmConfig {
             level_base_bytes: 64 << 10,
             l0_trigger: 2,
             memtable_bytes: Some(4 << 10),
+            max_block_entries: 16,
+            column_block_bytes: 1 << 10,
             ..Self::standard()
         }
     }
@@ -213,6 +251,22 @@ impl LsmConfig {
             block_bytes: self.block_bytes.max(1),
             bloom_bits_per_key: self.bloom_bits_per_key,
         }
+    }
+}
+
+/// The row tree's block format of `def` (Phase 15): columns for a column-primary table.
+pub(crate) fn block_format(def: &TableDef) -> BlockFormat {
+    match def.storage {
+        nexdb_core::TableStorage::Column => BlockFormat::Columns(
+            def.columns
+                .iter()
+                .map(|c| ColumnSpec {
+                    data_type: c.data_type,
+                    nullable: c.nullable,
+                })
+                .collect(),
+        ),
+        _ => BlockFormat::Entries,
     }
 }
 
@@ -299,10 +353,16 @@ impl LsmEnv {
     }
 
     /// Opens a run named by a manifest or just written: cached reads, retired on drop.
-    fn open_run(&self, run: &RunRef, tree: Tree, table: nexdb_core::TableId) -> Result<Handle> {
+    fn open_run(
+        &self,
+        run: &RunRef,
+        tree: Tree,
+        table: nexdb_core::TableId,
+        format: &BlockFormat,
+    ) -> Result<Handle> {
         let retire = self.retire.clone();
         Ok(std::sync::Arc::new(
-            RunHandle::open(&*self.vfs, run, tree, table)?
+            RunHandle::open_format(&*self.vfs, run, tree, table, format)?
                 .with_cache(self.cache.clone())
                 .on_drop(std::sync::Arc::new(move |id| retire.retire(id))),
         ))
@@ -807,6 +867,9 @@ pub(crate) type InstallHook = std::sync::Arc<dyn Fn() + Send + Sync>;
 /// The LSM authority of one table.
 pub(crate) struct LsmAuthority {
     def: TableDef,
+    /// The row tree's block format: entries for an LSM table, columns for a column-primary
+    /// table (Phase 15).
+    format: BlockFormat,
     config: LsmConfig,
     env: std::sync::Arc<LsmEnv>,
     locks: std::sync::Arc<LockStats>,
@@ -915,6 +978,7 @@ impl LsmAuthority {
         version: Version,
         component: Option<LsmEntry>,
     ) -> Self {
+        let format = block_format(&def);
         let types: Vec<_> = def.columns.iter().map(|c| c.data_type).collect();
         let segment =
             std::sync::Arc::new(Segment::build(Timestamp::ZERO, &types, 1_024, Vec::new()));
@@ -945,6 +1009,7 @@ impl LsmAuthority {
             uninstalled: 0,
         };
         Self {
+            format,
             def,
             config: *config,
             env,
@@ -1021,9 +1086,10 @@ impl LsmAuthority {
         locks: std::sync::Arc<LockStats>,
     ) -> Result<Self> {
         let id = def.id;
+        let format = block_format(&def);
         let open = |tree| {
             Levels::from_tree(tree, id, entry_tree(entry, tree), |r| {
-                env.open_run(r, tree, id)
+                env.open_run(r, tree, id, &format)
             })
         };
         let version = Version::new(open(Tree::Rows)?, open(Tree::Keys)?);
@@ -1077,8 +1143,21 @@ impl LsmAuthority {
             block_bytes: self.config.block_bytes.max(1),
             bloom_bits_per_key: self.config.bloom_bits_per_key,
             origin,
-            ..RunOptions::default()
+            format: self.format.clone(),
+            max_block_entries: self.config.max_block_entries.max(1),
+            column_block_bytes: self.config.column_block_bytes.max(1),
         }
+    }
+
+    /// A compaction of `plan` with this table's settings: row-tree outputs in its block
+    /// format (Phase 15).
+    fn compaction(&self, plan: nexdb_lsm::CompactionPlan, config: &CompactionConfig) -> Compaction {
+        let c = Compaction::new(plan, config);
+        c.with_format(
+            self.format.clone(),
+            self.config.max_block_entries.max(1),
+            self.config.column_block_bytes.max(1),
+        )
     }
 
     fn schema_columns(&self) -> u32 {
@@ -1487,7 +1566,7 @@ impl LsmAuthority {
         let mut handles = Vec::new();
         for (run, tree) in [(&out.rows, Tree::Rows), (&out.keys, Tree::Keys)] {
             if let Some(run) = run {
-                match self.env.open_run(run, tree, id) {
+                match self.env.open_run(run, tree, id, &self.format) {
                     Ok(h) => handles.push(h),
                     Err(e) => {
                         let opened: HashSet<FileId> = handles.iter().map(|h| h.id()).collect();
@@ -1726,7 +1805,7 @@ impl LsmAuthority {
                                 .to_owned(),
                         });
                     }
-                    state.job = Some(Compaction::new(plan, &self.config.compaction()));
+                    state.job = Some(self.compaction(plan, &self.config.compaction()));
                 }
             }
             // The job set above, or one in progress (a storage task's): run it to its install.
@@ -1798,7 +1877,7 @@ impl LsmAuthority {
             let Some(plan) = state.picker.pick_with(&levels, h, &config, traffic) else {
                 return Ok(CompactStep::Nothing);
             };
-            state.job = Some(Compaction::new(plan, &config));
+            state.job = Some(self.compaction(plan, &config));
         }
         let job = state.job.as_mut().expect("set above");
         if !job.is_done() {
@@ -1859,7 +1938,7 @@ impl LsmAuthority {
                 if root.version.find(run.file.id).is_some() {
                     continue; // a trivial move keeps its handle
                 }
-                match self.env.open_run(run, tree, id) {
+                match self.env.open_run(run, tree, id, &self.format) {
                     Ok(h) => handles.push(h),
                     Err(e) => {
                         let opened: HashSet<FileId> = handles.iter().map(|h| h.id()).collect();
