@@ -391,6 +391,103 @@ pub(crate) fn assert_outside_commit_section() {
     );
 }
 
+/// A columnar scan (Phase 15, ADR 0013 amendment): the rows visible at its snapshot as batches
+/// of the requested columns, filtered, in `RowId` order. Holds no engine lock between calls.
+pub trait ColumnScan {
+    /// The next chunk: examines at most `max` row sequences (13b's chunk rule) and returns the
+    /// passing visible rows among them; an empty batch with `more == true` is legal (callers
+    /// loop until `more` is false).
+    ///
+    /// # Errors
+    ///
+    /// A read error (`StorageCorrupted`, `Io`) or `SnapshotTooOld`.
+    fn next_chunk(&mut self, max: usize) -> Result<ColumnChunk>;
+}
+
+/// One chunk of a [`ColumnScan`].
+#[derive(Debug)]
+pub struct ColumnChunk {
+    /// The rows: their `RowId`s and the requested columns.
+    pub batch: nexdb_core::Batch,
+    /// Whether rows may follow.
+    pub more: bool,
+}
+
+/// The default [`Authority::column_scan`]: `scan_chunk` then projection and filtering.
+struct ChunkedColumnScan<'a, A: Authority + ?Sized> {
+    authority: &'a A,
+    ts: Timestamp,
+    types: Vec<nexdb_core::DataType>,
+    columns: Vec<usize>,
+    filter: Option<nexdb_core::ValueRange>,
+    after: Option<RowId>,
+    done: bool,
+}
+
+impl<A: Authority + ?Sized> ColumnScan for ChunkedColumnScan<'_, A> {
+    fn next_chunk(&mut self, max: usize) -> Result<ColumnChunk> {
+        let mut out: Vec<nexdb_core::Column> = self
+            .columns
+            .iter()
+            .map(|c| nexdb_core::Column::empty(self.types[*c]))
+            .collect();
+        let mut row_ids = Vec::new();
+        if !self.done {
+            let chunk = self.authority.scan_chunk(self.ts, self.after, max)?;
+            for (id, _, row) in &chunk.rows {
+                if let Some(f) = &self.filter
+                    && !f.matches(&row.values()[f.column.index()])
+                {
+                    continue;
+                }
+                row_ids.push(*id);
+                for (col, c) in out.iter_mut().zip(&self.columns) {
+                    col.push(&row.values()[*c]);
+                }
+            }
+            self.after = chunk.resume_after;
+            self.done = chunk.resume_after.is_none();
+        }
+        Ok(ColumnChunk {
+            batch: nexdb_core::Batch {
+                row_ids,
+                columns: out,
+            },
+            more: !self.done,
+        })
+    }
+}
+
+/// Checks a columnar scan's arguments against the table: column ids exist, the filter's type
+/// matches its column (`TypeMismatch`). Returns the column positions.
+pub(crate) fn column_scan_args(
+    def: &TableDef,
+    columns: &[ColumnId],
+    filter: Option<&nexdb_core::ValueRange>,
+) -> Result<Vec<usize>> {
+    let positions = columns
+        .iter()
+        .map(|c| {
+            (c.index() < def.columns.len()).then_some(c.index()).ok_or(
+                nexdb_core::Error::UnknownColumnName {
+                    name: format!("column {}", c.index()),
+                },
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if let Some(f) = filter {
+        let t = def
+            .columns
+            .get(f.column.index())
+            .ok_or(nexdb_core::Error::UnknownColumnName {
+                name: format!("column {}", f.column.index()),
+            })?
+            .data_type;
+        f.validate(t)?;
+    }
+    Ok(positions)
+}
+
 /// One table's authoritative rows (ADR 0013), in its Phase 10 shape.
 ///
 /// **Reads are fallible** (Phase 13b, item 1): `get`, `get_by_key`, `key_owner`, `scan_chunk`,
@@ -483,6 +580,34 @@ pub trait Authority: Send + Sync {
     /// Encoded bytes of the latest version of every live row (the retention budget's live
     /// data size).
     fn live_bytes(&self) -> u64;
+
+    /// A columnar scan of the rows visible at `ts` (Phase 15): `columns` of `def` (this
+    /// table's definition) in this order, keeping rows whose `filter` column lies in its range
+    /// (NULL never matches; the filter column is read for every visible row, even if it is not
+    /// in `columns`). Same snapshot and pin rules as `scan_chunk`. Default: `scan_chunk`, then
+    /// projection and filtering; the LSM authority merges column-format runs.
+    ///
+    /// # Errors
+    ///
+    /// `UnknownColumnName`, `TypeMismatch` (the filter against its column), or a read error.
+    fn column_scan<'a>(
+        &'a self,
+        ts: Timestamp,
+        def: &TableDef,
+        columns: &[ColumnId],
+        filter: Option<&nexdb_core::ValueRange>,
+    ) -> Result<Box<dyn ColumnScan + 'a>> {
+        let positions = column_scan_args(def, columns, filter)?;
+        Ok(Box::new(ChunkedColumnScan {
+            authority: self,
+            ts,
+            types: def.columns.iter().map(|c| c.data_type).collect(),
+            columns: positions,
+            filter: filter.cloned(),
+            after: None,
+            done: false,
+        }))
+    }
 
     /// The values of `column` among the retained versions at `horizon` (the version visible at
     /// `horizon` and all newer ones) of a prefix of `rows`, with the `applied_through` they

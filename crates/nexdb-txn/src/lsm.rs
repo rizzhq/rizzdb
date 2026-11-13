@@ -61,6 +61,7 @@ use crate::storage::{StorageCounters, StorageProgress};
 use crate::store::{GcStats, PruneStep};
 use crate::sync::{AtomicBool, AtomicU64, Mutex, Ordering};
 
+mod colscan;
 pub(crate) mod publish;
 use publish::{Publisher, Sources, Tokened};
 
@@ -2027,6 +2028,42 @@ impl LsmAuthority {
 }
 
 impl Authority for LsmAuthority {
+    /// Phase 15: the columnar merge over the memtables and runs of one root (`colscan`), for
+    /// column-format runs and 13b entries runs alike.
+    fn column_scan<'a>(
+        &'a self,
+        ts: Timestamp,
+        def: &TableDef,
+        columns: &[ColumnId],
+        filter: Option<&nexdb_core::ValueRange>,
+    ) -> Result<Box<dyn crate::authority::ColumnScan + 'a>> {
+        assert_outside_commit_section();
+        self.check_covered(ts);
+        let positions = crate::authority::column_scan_args(def, columns, filter)?;
+        let counters = self.env.counters.clone();
+        let sink = Box::new(move |s: colscan::ColumnScanStats| {
+            use std::sync::atomic::Ordering::Relaxed;
+            counters
+                .column_blocks_read
+                .fetch_add(s.blocks_read, Relaxed);
+            counters
+                .column_values_decoded
+                .fetch_add(s.values_decoded, Relaxed);
+            counters
+                .column_values_skipped
+                .fetch_add(s.values_skipped, Relaxed);
+        });
+        Ok(Box::new(colscan::LsmColumnScan::new(
+            self.load(),
+            ts,
+            &self.format,
+            def.columns.iter().map(|c| c.data_type).collect(),
+            &positions,
+            filter.map(|f| (f.column.index(), f.clone())),
+            sink,
+        )?))
+    }
+
     fn coverage(&self) -> SnapshotInterval {
         // `applied` first: the lower bound only rises.
         let upper = Timestamp::new(self.applied.load(Ordering::Acquire));

@@ -1,0 +1,459 @@
+//! The columnar scan of an LSM table (Phase 15 spec, "Columnar scan"; decisions 7–9): a
+//! merge by `(sequence asc, ts desc)` over the memtables and every run of the root loaded at
+//! creation, deciding visibility on the sequence, ts and kind sections only and decoding a
+//! block's value columns when one of its entries is a candidate. A block whose zone map
+//! excludes the filter still takes part in the merge (its versions hide older ones: skipping it
+//! could expose an older matching version) but its values are never decoded; its winners are
+//! filtered. Column runs are read with `RunHandle::read_raw` (the cache's bytes through `peek`,
+//! else the file, never inserting: decision 8); a 13b entries run (an LSM table's) is read
+//! through its cached row-form block.
+
+use nexdb_column::{DeltaCursor, DeltaRoot};
+use nexdb_core::{Batch, Column, DataType, Result, RowId, Timestamp, Value, ValueRange};
+use nexdb_lsm::colblock::{BlockFormat, BlockKeys, ColumnSpec, RawColumnBlock};
+use nexdb_lsm::{RunHandle, RunValue};
+
+use crate::authority::{ColumnChunk, ColumnScan};
+
+use super::{Handle, LsmRoot, row_id};
+
+/// One source of the merge. A scan holds at most 21 (memtables, level-0 runs, one per level):
+/// the variants' sizes do not matter.
+#[allow(clippy::large_enum_variant)]
+enum Source {
+    /// A memtable (active or frozen): its root and a cursor over `(sequence, ts, entry)`.
+    Mem(Box<MemSource>),
+    /// A level-0 run, or the sorted, disjoint runs of one level ≥ 1, one block at a time.
+    Runs {
+        runs: Vec<Handle>,
+        run: usize,
+        block: usize,
+        current: Option<RunBlock>,
+        pos: usize,
+    },
+}
+
+/// A memtable source (boxed: a delta root and its cursor are large).
+struct MemSource {
+    root: DeltaRoot,
+    cursor: DeltaCursor,
+    current: Option<(u64, Timestamp, Option<u32>)>,
+}
+
+/// The block a run source is in.
+struct RunBlock {
+    keys: BlockKeys,
+    /// Put index of each entry (`u32::MAX` for a tombstone).
+    put_of: Vec<u32>,
+    /// A column block's raw bytes and its decoded slots (indexed like `LsmColumnScan::slots`,
+    /// decoded at the block's first candidate).
+    raw: Option<RawColumnBlock>,
+    columns: Option<Vec<Column>>,
+    /// A 13b entries block (an LSM table): values come from its rows.
+    rows: Option<std::sync::Arc<nexdb_lsm::Block>>,
+    /// The filter's zone excludes this block: no value decoded, candidates filtered.
+    excluded: bool,
+}
+
+/// A sequence's newest version at or below the scan's timestamp.
+enum Candidate {
+    /// A tombstone: the row is hidden.
+    Tombstone,
+    /// A put in a block the filter's zone excludes.
+    Filtered,
+    /// A put: the values of `slots`.
+    Values(Vec<Value>),
+}
+
+/// Counters of one scan, handed to the sink when the scan drops (`LsmStats`).
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct ColumnScanStats {
+    pub(crate) blocks_read: u64,
+    pub(crate) values_decoded: u64,
+    pub(crate) values_skipped: u64,
+}
+
+/// The LSM's [`ColumnScan`].
+pub(crate) struct LsmColumnScan {
+    /// Held for the scan's life: its runs are not retired while the scan reads them.
+    _root: std::sync::Arc<LsmRoot>,
+    ts: Timestamp,
+    specs: Option<std::sync::Arc<[ColumnSpec]>>,
+    types: Vec<DataType>,
+    /// Output columns (table column positions); the first `columns` entries of `slots`.
+    columns: usize,
+    /// Table column positions decoded per block: the output columns, then the filter column if
+    /// it is not one of them.
+    slots: Vec<usize>,
+    /// The filter: its index in `slots` and its range.
+    filter: Option<(usize, ValueRange)>,
+    sources: Vec<Source>,
+    stats: ColumnScanStats,
+    sink: Box<dyn Fn(ColumnScanStats) + Send>,
+}
+
+impl LsmColumnScan {
+    /// A scan of `root` at `ts` returning the table columns `columns` (positions), keeping rows
+    /// whose column `filter.0` lies in `filter.1`.
+    ///
+    /// # Errors
+    ///
+    /// A read error of a first block.
+    pub(crate) fn new(
+        root: std::sync::Arc<LsmRoot>,
+        ts: Timestamp,
+        format: &BlockFormat,
+        types: Vec<DataType>,
+        columns: &[usize],
+        filter: Option<(usize, ValueRange)>,
+        sink: Box<dyn Fn(ColumnScanStats) + Send>,
+    ) -> Result<Self> {
+        let mut slots = columns.to_vec();
+        let filter = filter.map(|(c, r)| {
+            let k = slots.iter().position(|s| *s == c).unwrap_or_else(|| {
+                slots.push(c);
+                slots.len() - 1
+            });
+            (k, r)
+        });
+        let mut sources = Vec::new();
+        for mem in std::iter::once(&root.mem.rows).chain(root.frozen.iter().map(|f| &f.mem.rows)) {
+            let mut cursor = mem.cursor(None);
+            let current = cursor.next();
+            sources.push(Source::Mem(Box::new(MemSource {
+                root: mem.clone(),
+                cursor,
+                current,
+            })));
+        }
+        let levels = root.version.rows();
+        for run in levels.level(0) {
+            sources.push(Source::Runs {
+                runs: vec![run.clone()],
+                run: 0,
+                block: 0,
+                current: None,
+                pos: 0,
+            });
+        }
+        for l in 1..nexdb_lsm::LEVELS {
+            if !levels.level(l).is_empty() {
+                sources.push(Source::Runs {
+                    runs: levels.level(l).to_vec(),
+                    run: 0,
+                    block: 0,
+                    current: None,
+                    pos: 0,
+                });
+            }
+        }
+        let specs = match format {
+            BlockFormat::Columns(s) => Some(s.clone()),
+            BlockFormat::Entries => None,
+        };
+        let mut scan = Self {
+            _root: root,
+            ts,
+            specs,
+            types,
+            columns: columns.len(),
+            slots,
+            filter,
+            sources,
+            stats: ColumnScanStats::default(),
+            sink,
+        };
+        for i in 0..scan.sources.len() {
+            scan.fill(i)?;
+        }
+        Ok(scan)
+    }
+
+    /// Makes run source `i`'s current block hold its next entry (reading the next block or
+    /// run when the current one is exhausted); a no-op for a memtable or at the end.
+    fn fill(&mut self, i: usize) -> Result<()> {
+        loop {
+            let Source::Runs {
+                runs,
+                run,
+                block,
+                current,
+                pos,
+            } = &mut self.sources[i]
+            else {
+                return Ok(());
+            };
+            if current
+                .as_ref()
+                .is_some_and(|b| *pos < b.keys.sequences.len())
+            {
+                return Ok(());
+            }
+            *current = None;
+            *pos = 0;
+            let Some(handle) = runs.get(*run).cloned() else {
+                return Ok(());
+            };
+            if *block >= handle.block_count() {
+                *run += 1;
+                *block = 0;
+                continue;
+            }
+            let b = *block;
+            *block += 1;
+            let loaded = self.load_block(&handle, b)?;
+            let Source::Runs { current, .. } = &mut self.sources[i] else {
+                unreachable!("a run source")
+            };
+            *current = Some(loaded);
+        }
+    }
+
+    fn load_block(&mut self, handle: &RunHandle, b: usize) -> Result<RunBlock> {
+        let Some(specs) = self.specs.clone() else {
+            // An entries run (an LSM table's): the cached row-form block.
+            let block = handle.block(b)?;
+            let n = block.len();
+            let mut keys = BlockKeys {
+                sequences: Vec::with_capacity(n),
+                ts: Vec::with_capacity(n),
+                puts: Vec::with_capacity(n),
+            };
+            for i in 0..n {
+                keys.sequences
+                    .push(nexdb_lsm::key::row_sequence(block.key(i)).expect("row keys"));
+                keys.ts.push(block.ts(i));
+                keys.puts.push(block.value(i).is_some());
+            }
+            return Ok(RunBlock {
+                put_of: Vec::new(),
+                keys,
+                raw: None,
+                columns: None,
+                rows: Some(block),
+                excluded: false,
+            });
+        };
+        let raw = handle.read_raw(b)?;
+        self.stats.blocks_read += 1;
+        let keys = raw.decode_keys().map_err(|r| corrupt(handle, b, &r))?;
+        handle.check_keys(b, &keys)?;
+        let mut put_of = Vec::with_capacity(keys.puts.len());
+        let mut j = 0u32;
+        for p in &keys.puts {
+            if *p {
+                put_of.push(j);
+                j += 1;
+            } else {
+                put_of.push(u32::MAX);
+            }
+        }
+        let mut excluded = false;
+        if let (Some((_, range)), Some(zones)) = (&self.filter, handle.zones(b)) {
+            let c = range.column.index();
+            if nexdb_lsm::colblock::zoned(specs[c].data_type) {
+                let k = specs[..c]
+                    .iter()
+                    .filter(|s| nexdb_lsm::colblock::zoned(s.data_type))
+                    .count();
+                excluded = !zones[k].may_match(range);
+            }
+        }
+        if excluded {
+            self.stats.values_skipped += (j as u64) * self.slots.len() as u64;
+            #[cfg(debug_assertions)]
+            Self::check_excluded(handle, b, &raw, &specs, self.filter.as_ref().map(|f| &f.1))?;
+        }
+        Ok(RunBlock {
+            keys,
+            put_of,
+            raw: Some(raw),
+            columns: None,
+            rows: None,
+            excluded,
+        })
+    }
+
+    /// Debug builds: a block the zone excludes really has no value in the filter's range.
+    #[cfg(debug_assertions)]
+    fn check_excluded(
+        handle: &RunHandle,
+        b: usize,
+        raw: &RawColumnBlock,
+        specs: &[ColumnSpec],
+        range: Option<&ValueRange>,
+    ) -> Result<()> {
+        let Some(range) = range else {
+            return Ok(());
+        };
+        let c = range.column.index();
+        let col = raw
+            .decode_column(c, specs[c], None)
+            .map_err(|r| corrupt(handle, b, &r))?;
+        for j in 0..col.len() {
+            assert!(
+                !range.matches(&col.get(j)),
+                "a zone-excluded block of {} holds a matching value",
+                handle.name()
+            );
+        }
+        Ok(())
+    }
+
+    /// The current `(sequence, ts)` of source `i`, `None` at its end.
+    fn head(&self, i: usize) -> Option<(u64, Timestamp)> {
+        match &self.sources[i] {
+            Source::Mem(m) => m.current.map(|(s, t, _)| (s, t)),
+            Source::Runs { current, pos, .. } => current
+                .as_ref()
+                .map(|b| (b.keys.sequences[*pos], b.keys.ts[*pos])),
+        }
+    }
+
+    /// Moves source `i` past its current entry.
+    fn advance(&mut self, i: usize) -> Result<()> {
+        match &mut self.sources[i] {
+            Source::Mem(m) => {
+                m.current = m.cursor.next();
+                Ok(())
+            }
+            Source::Runs { pos, .. } => {
+                *pos += 1;
+                self.fill(i)
+            }
+        }
+    }
+
+    /// The candidate of source `i`'s current entry (values read now, while its block is
+    /// current).
+    fn candidate(&mut self, i: usize) -> Result<Candidate> {
+        let slots = self.slots.clone();
+        let specs = self.specs.clone();
+        let mut decoded = 0u64;
+        let out = match &mut self.sources[i] {
+            Source::Mem(m) => match m.current.expect("a head").2 {
+                None => Candidate::Tombstone,
+                Some(e) => {
+                    decoded += slots.len() as u64;
+                    Candidate::Values(slots.iter().map(|c| m.root.value_of(*c, e)).collect())
+                }
+            },
+            Source::Runs {
+                current,
+                pos,
+                runs,
+                run,
+                block,
+                ..
+            } => {
+                let b = current.as_mut().expect("a head");
+                if !b.keys.puts[*pos] {
+                    Candidate::Tombstone
+                } else if let Some(rows) = &b.rows {
+                    let Some(RunValue::Row(row)) = rows.value(*pos) else {
+                        unreachable!("a put of the row tree")
+                    };
+                    Candidate::Values(slots.iter().map(|c| row.values()[*c].clone()).collect())
+                } else if b.excluded {
+                    Candidate::Filtered
+                } else {
+                    if b.columns.is_none() {
+                        let specs = specs.as_ref().expect("a column run");
+                        let raw = b.raw.as_ref().expect("a column block");
+                        let mut cols = Vec::with_capacity(slots.len());
+                        for c in &slots {
+                            let col = raw
+                                .decode_column(*c, specs[*c], None)
+                                .map_err(|r| corrupt(&runs[*run], block.saturating_sub(1), &r))?;
+                            decoded += col.len() as u64;
+                            cols.push(col);
+                        }
+                        b.columns = Some(cols);
+                    }
+                    let j = b.put_of[*pos] as usize;
+                    let cols = b.columns.as_ref().expect("decoded above");
+                    Candidate::Values(cols.iter().map(|col| col.get(j)).collect())
+                }
+            }
+        };
+        self.stats.values_decoded += decoded;
+        Ok(out)
+    }
+
+    /// The next sequence with its newest candidate at or below the scan's timestamp (`None`
+    /// candidate: no version at or below it), every source advanced past the sequence; `None`
+    /// at the end of every source.
+    fn next_sequence(&mut self) -> Result<Option<(u64, Option<Candidate>)>> {
+        let Some(seq) = (0..self.sources.len())
+            .filter_map(|i| self.head(i).map(|(s, _)| s))
+            .min()
+        else {
+            return Ok(None);
+        };
+        let mut best: Option<(Timestamp, Candidate)> = None;
+        for i in 0..self.sources.len() {
+            while let Some((s, t)) = self.head(i) {
+                if s != seq {
+                    break;
+                }
+                if t <= self.ts && best.as_ref().is_none_or(|(bt, _)| t > *bt) {
+                    best = Some((t, self.candidate(i)?));
+                }
+                self.advance(i)?;
+            }
+        }
+        Ok(Some((seq, best.map(|(_, c)| c))))
+    }
+}
+
+fn corrupt(handle: &RunHandle, block: usize, reason: &str) -> nexdb_core::Error {
+    nexdb_core::Error::StorageCorrupted {
+        file: handle.name().to_owned(),
+        offset: 0,
+        reason: format!("block {block}: {reason}"),
+    }
+}
+
+impl ColumnScan for LsmColumnScan {
+    fn next_chunk(&mut self, max: usize) -> Result<ColumnChunk> {
+        let mut row_ids: Vec<RowId> = Vec::new();
+        let mut out: Vec<Column> = self.slots[..self.columns]
+            .iter()
+            .map(|c| Column::empty(self.types[*c]))
+            .collect();
+        let mut examined = 0;
+        let mut more = true;
+        while examined < max {
+            let Some((seq, candidate)) = self.next_sequence()? else {
+                more = false;
+                break;
+            };
+            examined += 1;
+            let Some(Candidate::Values(values)) = candidate else {
+                continue; // hidden, absent at the snapshot, or filtered by a zone
+            };
+            if let Some((k, range)) = &self.filter
+                && !range.matches(&values[*k])
+            {
+                continue;
+            }
+            row_ids.push(row_id(seq));
+            for (col, v) in out.iter_mut().zip(&values) {
+                col.push(v);
+            }
+        }
+        Ok(ColumnChunk {
+            batch: Batch {
+                row_ids,
+                columns: out,
+            },
+            more,
+        })
+    }
+}
+
+impl Drop for LsmColumnScan {
+    fn drop(&mut self) {
+        (self.sink)(self.stats);
+    }
+}

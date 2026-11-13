@@ -595,7 +595,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer
 | 1b | `nexdb-lsm`: run format (header byte 17, footer `zones_len`, zone block, C1, C12), `RunWriter` and `RunHandle` with the format, lazy-row column `Block` in the cache, `RunOptions`/`CompactionConfig`/`FlushJob` plumbing, `max_block_entries`, `column_block_bytes` | Exit 1 run tests; 13b run tests unchanged; lazy-row proptest | 1a | Reviewed | `25943ea`; review: commit "items 1a–1b review fixes" |
 | 2a | `TableStorage::Column` (tag 3, codec, `is_lsm`), `RowStorage::Column`, `column_primary_tables`, `NEXDB_STORAGE`, every site under "Storage selection"; the LSM authority with the column format (create, open, flush, compaction, spills); model differential and authority equivalence with column tables | Exit 2 (row interface), 9 (selection); `NEXDB_STORAGE=column cargo nextest run --workspace` passes | 1b | Reviewed | `70bb3bf`; review: commit "item 2a review fixes" |
 | 2b | Parametrized suites with column tables, mixed databases (differential, recovery matrix), crash at every operation of a column flush, compaction, checkpoint and recovery with spill | Exit 3 (crash at every operation), 9 (mixed) | 2a | Pending | |
-| 3a | `Authority::column_scan`, `ColumnScan` (default; LSM columnar merge with zone skipping, the debug check, `BlockCache::peek`, `DeltaRoot::value` public; stats), the fault wrapper; the columnar-scan proptest without overlay | Exit 2 (columnar), 5 (zone skipping) | 2a | Pending | |
+| 3a | `Authority::column_scan`, `ColumnScan` (default; LSM columnar merge with zone skipping, the debug check, `BlockCache::peek`, `DeltaRoot::value` public; stats), the fault wrapper; the columnar-scan proptest without overlay | Exit 2 (columnar), 5 (zone skipping) | 2a | Implemented | commit "Phase 15 item 3a" |
 | 3b | `Txn::scan_table_columns` with the overlay, `AccessPath::TableColumns`, planner rules, EXPLAIN, `Reader` and `exec.rs`, query differential | Exit 2 (overlay, query differential), 5 (functional) | 3a | Pending | |
 | 4 | Harnesses: crash loop, latency and write amplification `--storage column`, process kill over `RowStorage`, 4× run `--storage column` with the fourth reader and the columnar verification, `column-scan` experiment; CI job `storage-column`; first measurement of every measured criterion with the estimate comparison | One run of each with figures and the comparison recorded | 2b, 3b | Pending | |
 | 5 | Campaign and close: crash loop 20/20 × seeds 1–10, process kill, representations on column tables, final measurements × 3, `docs/experiments/phase-15-results.md`, spec results and retro, P1 plan (the representation-paging move to P2) and README | Exit 3–9 | 4 | Pending | |
@@ -693,6 +693,34 @@ agent judgment (delegated 2026-11-13).
   tables round-trips; `column_primary_tables` under `Reference` is `Unsupported`). The workspace
   suite with `NEXDB_STORAGE=column`: 803 of 804 passed, the one failure was the ordering of the
   new mismatch check (fixed above).
+
+**Item 3a** (`Authority::column_scan`). Each point below is decided by agent judgment (delegated
+2026-11-13).
+
+- **Signature:** `column_scan(ts, def, columns, filter) -> Box<dyn ColumnScan>`; the table's
+  `TableDef` is an argument (the trait has no definition accessor, and the default needs the
+  column types for empty batches); `column_scan_args` checks column ids (`UnknownColumnName`)
+  and the filter's type (`TypeMismatch`). The scan starts at the table's first row (no `after`):
+  `scan_table_columns` reads a whole table, chunk by chunk.
+- **LSM merge** (`lsm/colscan.rs`): sources are the active and frozen memtables, each level-0
+  run and one cursor per level ≥ 1 over its runs; each sequence's newest entry at or below the
+  snapshot wins (13b's visibility rule), candidates' values are read while their block is
+  current (a later source may supersede them); a run block's value slots are decoded once, at
+  its first candidate; a zone-excluded block's candidates are `Filtered` (never decoded) but
+  still win against older versions (must-fail checked: dropping them from the merge fails
+  `a_zone_excluded_block_still_hides_older_versions`); the debug build decodes an excluded
+  block's filter column and asserts no value matches. Entries runs (LSM tables) are read through
+  the cached row-form block, so the same merge serves both formats. `DeltaRoot::value_of(c,
+  entry)` is public (memtables read one column at a time).
+- **Stats:** `LsmStats::column_blocks_read`, `column_values_decoded`, `column_values_skipped`
+  (the spec's `column_blocks_cached` is not kept: a `read_raw` that found the block cached is
+  not told apart; Phase 17 can add it if a measurement needs it).
+- **Fault wrapper:** `testing`'s faulty authority forwards `column_scan` and checks its read
+  fault before the scan and before every chunk.
+- **Tests:** the authority-equivalence proptests (LSM and column) compare `column_scan` with the
+  reference's `scan` projected and filtered after every step, at three snapshots, for three
+  column sets, four filters (one excluding every zone) and chunk sizes 1, 3 and 1 000; the
+  zone-exclusion test above.
 
 ## Review log
 
