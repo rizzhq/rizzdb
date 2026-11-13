@@ -104,8 +104,10 @@ pub struct LtmReport {
     pub build_cache: (u64, u64),
     /// The third reader: forced projection range scans, forced index lookups, rows checked.
     pub third_reader: [u64; 3],
-    /// The reopen with representations: loaded at open, builds across the open
-    /// (`ProjectionStats::builds + IndexStats::builds`, expected 0), rebuilt with reasons.
+    /// The reopen with representations: loaded at open, builds when `open` returned
+    /// (`ProjectionStats::builds + IndexStats::builds`; a handover rebuild starts after open, so
+    /// the assertion that none ran is `verified_reps.3`, read after the verification), rebuilt
+    /// with reasons.
     pub reopen_loaded: (usize, usize, Vec<String>),
     /// The verification of the representations: projection rows checked in ranges of 65 536
     /// keys, index values and their rows compared exactly, builds at the end, time.
@@ -738,6 +740,10 @@ pub fn larger_than_memory(opts: &LtmOptions, live: &(dyn Fn() -> i128 + Sync)) -
             // One checkpoint persists both (a short run's checkpoint task may not run before
             // the reopen, which then would find them "created in the tail").
             engine.checkpoint().expect("checkpoint after the build");
+            // One sample with both attached, so the stage records their reported heap
+            // (`representation_bytes` counts only attached representations; code review of
+            // item 7).
+            sampler_ref.sample(metadata(engine_ref), reps(engine_ref));
             done.store(true, Ordering::Release);
             (p, i)
         }));
@@ -1093,6 +1099,10 @@ pub fn larger_than_memory(opts: &LtmOptions, live: &(dyn Fn() -> i128 + Sync)) -
             let started = Instant::now();
             let (rows, values, index_rows) = verify_representations(&engine, &digest, p, i, keys);
             report.verified_reps = (rows, values, index_rows, builds(&engine), started.elapsed());
+            assert_eq!(
+                report.verified_reps.3, 0,
+                "no representation was rebuilt after the reopen"
+            );
             assert_eq!(rows, present_rows, "the projection holds every present key");
             assert_eq!(
                 index_rows, present_rows,
