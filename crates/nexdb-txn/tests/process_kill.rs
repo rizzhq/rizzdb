@@ -272,6 +272,7 @@ fn process_kill(test_name: &str, lsm: bool) {
     let start = Instant::now();
     let mut visible = 0;
     let mut runs_seen = 0;
+    let mut loaded_runs = 0;
     for iteration in 0..ITERATIONS {
         assert!(
             start.elapsed() <= TIME_CAP,
@@ -331,7 +332,37 @@ fn process_kill(test_name: &str, lsm: bool) {
                 .sum();
             runs_seen = runs_seen.max(named);
         }
+        // Phase 14 exit criterion 5: the representations the child's durable manifest persisted
+        // are loaded at open, and none falls back for a content reason.
+        let (manifest, _) = nexdb_log::testing::manifest_state_without_lsm_rows(&vfs).unwrap();
+        let persisted: Vec<_> = manifest
+            .derived
+            .iter()
+            .filter(|(_, d)| matches!(d, nexdb_log::manifest::DerivedState::Persisted(_)))
+            .map(|(k, _)| *k)
+            .collect();
         let engine = Engine::open(vfs, config(lsm)).unwrap();
+        let report = engine.recovery_report();
+        assert_eq!(
+            report.derived_loaded, persisted,
+            "loaded representations: {:?}",
+            report.derived_rebuilt
+        );
+        for (key, why) in &report.derived_rebuilt {
+            assert!(
+                ![
+                    "file check",
+                    "file read error",
+                    "replay panic",
+                    "replay error",
+                    "settle read error"
+                ]
+                .iter()
+                .any(|r| why.starts_with(r)),
+                "{key:?} rebuilt after a kill: {why}"
+            );
+        }
+        loaded_runs += usize::from(!persisted.is_empty());
         let recovered = engine.visible_ts().get();
         eprintln!(
             "iteration {iteration}: delay {delay:?}, acknowledged up to {:?}, visible_ts {recovered}",
@@ -367,7 +398,12 @@ fn process_kill(test_name: &str, lsm: bool) {
     }
     let elapsed = start.elapsed();
     eprintln!(
-        "{ITERATIONS} iterations in {elapsed:?}, at most {runs_seen} row runs named by a child's manifest"
+        "{ITERATIONS} iterations in {elapsed:?}, at most {runs_seen} row runs named by a child's \
+         manifest, {loaded_runs} recoveries loaded persisted representations"
+    );
+    assert!(
+        loaded_runs > 0,
+        "some recovery loaded persisted representations"
     );
     assert!(
         !lsm || runs_seen > 0,
