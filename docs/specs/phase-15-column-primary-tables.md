@@ -429,8 +429,9 @@ bytes` with `len = min(value length, 16)` for `min` and as C11 for `max`.
   strictly lower ts (13b entry order); the block's last `(sequence, ts)` equals its index
   entry's `last_key` and `last_ts`; its first entry follows the previous block's last (13b
   `run.rs:1205–1213`); block 0's first key equals the properties' `min_key`.
-- **C5** FOR canonical: `base` the minimum, differences `value − base` computed as wrapping
-  `u64` (Int64 `i64::MIN..i64::MAX` needs width 64), `width` minimal and ≤ 64, the packed length
+- **C5** FOR canonical: `base` the minimum, differences `value − base` as `u64` (Int64 values
+  are encoded as `v XOR 2^63`, order-preserving, so `base` is the biased minimum and
+  `i64::MIN..i64::MAX` needs width 64), `width` minimal and ≤ 64, the packed length
   exact, padding bits 0; a FOR of zero values is `base` 0, `width` 0 and no bytes (9 bytes in
   all); dictionary codes are FOR with `base` 0.
 - **C6** the kind bitmap has `p` ones; its padding bits are 0.
@@ -590,7 +591,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer
 
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
-| 1a | `nexdb-lsm`: column block codec (`BlockFormat`, `ColumnSpec`, byte packer, encode, `RawColumnBlock`, `decode_keys`, `decode_column`, the full check with rank and offset arrays, zones and `Zone::may_match`), the block-local rules (C2 but `schema_columns`, C3, C4 without the index, C5–C11) | Codec proptests, zone tests (rounding must-fail), one crafted block per rule and per canonical clause | — | Pending | |
+| 1a | `nexdb-lsm`: column block codec (`BlockFormat`, `ColumnSpec`, byte packer, encode, `RawColumnBlock`, `decode_keys`, `decode_column`, the full check with rank and offset arrays, zones and `Zone::may_match`), the block-local rules (C2 but `schema_columns`, C3, C4 without the index, C5–C11) | Codec proptests, zone tests (rounding must-fail), one crafted block per rule and per canonical clause | — | Implemented | commit "Phase 15 item 1a" |
 | 1b | `nexdb-lsm`: run format (header byte 17, footer `zones_len`, zone block, C1, C12), `RunWriter` and `RunHandle` with the format, lazy-row column `Block` in the cache, `RunOptions`/`CompactionConfig`/`FlushJob` plumbing, `max_block_entries`, `column_block_bytes` | Exit 1 run tests; 13b run tests unchanged; lazy-row proptest | 1a | Pending | |
 | 2a | `TableStorage::Column` (tag 3, codec, `is_lsm`), `RowStorage::Column`, `column_primary_tables`, `NEXDB_STORAGE`, every site under "Storage selection"; the LSM authority with the column format (create, open, flush, compaction, spills); model differential and authority equivalence with column tables | Exit 2 (row interface), 9 (selection); `NEXDB_STORAGE=column cargo nextest run --workspace` passes | 1b | Pending | |
 | 2b | Parametrized suites with column tables, mixed databases (differential, recovery matrix), crash at every operation of a column flush, compaction, checkpoint and recovery with spill | Exit 3 (crash at every operation), 9 (mixed) | 2a | Pending | |
@@ -609,6 +610,31 @@ item N may run while N+1 is implemented (13a retro), with fixes as separate comm
 ## Implementation notes
 
 Clarifications made during implementation (added by implementation commits).
+
+**Item 1a** (column block codec, `nexdb-lsm/src/colblock.rs`). Each point below is decided by
+agent judgment (delegated 2026-11-13).
+
+- **Int64 FOR** encodes `v XOR 2^63` (order-preserving), so the unsigned FOR rule (base the
+  minimum, minimal width) applies unchanged; C5 states it.
+- **API:** `ColumnBlockBuilder` (push with the fit check, `finish` returning the block and its
+  zones), `RawColumnBlock::parse` (C2 block-local, C3), `decode_keys` (C4 order, C5, C6),
+  `check_slot` (C7–C10, C11 against a given zone; returns the `SlotIndex` of non-NULL ranks,
+  plain offsets and the decoded dictionary), `value(c, index, j)` (random access, infallible
+  after the check), `decode_column`, `CheckedBlock::check` and `row(i)`, `Zone::of`,
+  `Zone::may_match`, `encode_zones`/`decode_zones`. `CheckedBlock` is what item 1b's cached
+  block keeps.
+- **Canonical checks** are the encoder's choices re-derived: the zone of a checked slot must
+  equal `Zone::of` of its values; plain is rejected where the dictionary is canonical and the
+  reverse; dictionaries sorted, unique and fully used.
+- **Tests** (`colblock/tests.rs`): the round-trip proptest (1–5 columns of every type, NULLs,
+  tombstones, versions, up to `MAX_ENTRIES` entries, Text up to 64 KiB) also re-encodes the
+  decoded entries to the same bytes and round-trips the zone block; every single-bit flip
+  rejected; zones have no false negatives (all zoned types, every bound kind); the rounded Text
+  maximum (must-fail: an unrounded prefix excludes a matching row); NULL-only slots and
+  tombstone-only blocks; the builder's fit errors; one crafted block per rule C2–C11 (C2 counts,
+  reserved bytes, `p > n`, slot count; C3 a section gap; C4 order; C5 base and width; C6 kinds;
+  C7 encoding and the canonical choice; C8 NOT NULL; C9 UTF-8; C10 an unconsumed byte; C11 a
+  zone off its values); packing at every width 0–64.
 
 ## Review log
 
