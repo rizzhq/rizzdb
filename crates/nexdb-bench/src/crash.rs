@@ -738,7 +738,6 @@ pub fn recovery_loaded_vs_rebuilt(rows: i64, dirty_updates: usize, seed: u64) ->
         "the loaded open rebuilt: {loaded:?}"
     );
     let rebuilt = open_and_cover(&vfs, seed, false);
-    #[allow(clippy::cast_precision_loss)]
     let ratio = loaded.covered.as_secs_f64() / rebuilt.covered.as_secs_f64();
     LoadedRecovery {
         rows,
