@@ -67,7 +67,7 @@ pub struct CrashStats {
     pub repersists: usize,
     /// Phase 14 content equality (exit criterion 2): persisted segment and index files decoded
     /// and checked against the shadow state at their `written_at`, after every checkpoint and
-    /// re-persist.
+    /// every recovery (the files it loaded or its re-persist wrote).
     pub derived_files_checked: usize,
     /// Recoveries whose chosen manifest had persisted derived entries; each loaded exactly
     /// those representations and attached them at open (exit criterion 5, asserted).
@@ -119,35 +119,14 @@ fn check_derived(
 
 /// The representations the durable manifest of `vfs` persisted (kind 5 entries).
 fn persisted_entries(vfs: &SimVfs) -> BTreeSet<nexdb_log::manifest::RepKey> {
-    let shared: Arc<dyn Vfs> = Arc::new(vfs.clone());
-    let (manifest, _) =
-        nexdb_log::testing::manifest_state_without_lsm_rows(&shared).expect("durable manifest");
-    manifest
-        .derived
-        .iter()
-        .filter(|(_, d)| matches!(d, nexdb_log::manifest::DerivedState::Persisted(_)))
-        .map(|(k, _)| *k)
-        .collect()
+    nexdb_txn::testing::persisted_derived(&(Arc::new(vfs.clone()) as Arc<dyn Vfs>))
+        .expect("durable manifest")
 }
 
-/// Exit criterion 5's forbidden fallbacks: a crash never leaves a referenced file corrupt, so
-/// no representation is rebuilt for a file check, a read error, a replay panic or error, or a
-/// settle read error.
+/// Exit criterion 5's forbidden fallbacks ([`nexdb_txn::testing::CONTENT_FALLBACKS`]).
 fn assert_no_content_fallback(engine: &Engine) {
-    for (key, why) in &engine.recovery_report().derived_rebuilt {
-        assert!(
-            ![
-                "file check",
-                "file read error",
-                "replay panic",
-                "replay error",
-                "settle read error"
-            ]
-            .iter()
-            .any(|r| why.starts_with(r)),
-            "{key:?} rebuilt after a crash: {why}"
-        );
-    }
+    let fallbacks = nexdb_txn::testing::content_fallbacks(engine.recovery_report());
+    assert!(fallbacks.is_empty(), "rebuilt after a crash: {fallbacks:?}");
 }
 
 type Contents = HashMap<i64, (Arc<str>, Option<i64>)>;

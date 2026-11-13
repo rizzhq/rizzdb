@@ -334,12 +334,9 @@ fn process_kill(test_name: &str, lsm: bool) {
         }
         // Phase 14 exit criterion 5: the representations the child's durable manifest persisted
         // are loaded at open, and none falls back for a content reason.
-        let (manifest, _) = nexdb_log::testing::manifest_state_without_lsm_rows(&vfs).unwrap();
-        let persisted: Vec<_> = manifest
-            .derived
-            .iter()
-            .filter(|(_, d)| matches!(d, nexdb_log::manifest::DerivedState::Persisted(_)))
-            .map(|(k, _)| *k)
+        let persisted: Vec<_> = nexdb_txn::testing::persisted_derived(&vfs)
+            .unwrap()
+            .into_iter()
             .collect();
         let engine = Engine::open(vfs, config(lsm)).unwrap();
         let report = engine.recovery_report();
@@ -348,20 +345,8 @@ fn process_kill(test_name: &str, lsm: bool) {
             "loaded representations: {:?}",
             report.derived_rebuilt
         );
-        for (key, why) in &report.derived_rebuilt {
-            assert!(
-                ![
-                    "file check",
-                    "file read error",
-                    "replay panic",
-                    "replay error",
-                    "settle read error"
-                ]
-                .iter()
-                .any(|r| why.starts_with(r)),
-                "{key:?} rebuilt after a kill: {why}"
-            );
-        }
+        let fallbacks = nexdb_txn::testing::content_fallbacks(report);
+        assert!(fallbacks.is_empty(), "rebuilt after a kill: {fallbacks:?}");
         loaded_runs += usize::from(!persisted.is_empty());
         let recovered = engine.visible_ts().get();
         eprintln!(

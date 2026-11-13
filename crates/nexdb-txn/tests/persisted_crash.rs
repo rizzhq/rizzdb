@@ -112,12 +112,7 @@ fn derived(e: &EngineInner, key: RepKey) -> DerivedState {
 
 /// The representations the durable manifest of `vfs` persisted.
 fn persisted_entries(vfs: &SimVfs) -> BTreeSet<RepKey> {
-    let (m, _) = nexdb_log::testing::manifest_state_without_lsm_rows(&shared(vfs)).unwrap();
-    m.derived
-        .iter()
-        .filter(|(_, d)| matches!(d, DerivedState::Persisted(_)))
-        .map(|(k, _)| *k)
-        .collect()
+    nexdb_txn::testing::persisted_derived(&shared(vfs)).unwrap()
 }
 
 /// Rows of `t` and `u` the recovery must hold.
@@ -145,22 +140,10 @@ fn base(seed: u64, inject: Option<(RepId, Timestamp)>) -> (SimVfs, Engine, Table
     (vfs, e, t, u)
 }
 
-/// Exit criterion 5's forbidden fallbacks.
+/// Exit criterion 5's forbidden fallbacks ([`nexdb_txn::testing::CONTENT_FALLBACKS`]).
 fn assert_no_content_fallback(e: &EngineInner, what: &str) {
-    for (key, why) in &e.recovery_report().derived_rebuilt {
-        assert!(
-            ![
-                "file check",
-                "file read error",
-                "replay panic",
-                "replay error",
-                "settle read error"
-            ]
-            .iter()
-            .any(|r| why.starts_with(r)),
-            "{what}: {key:?} rebuilt: {why}"
-        );
-    }
+    let fallbacks = nexdb_txn::testing::content_fallbacks(e.recovery_report());
+    assert!(fallbacks.is_empty(), "{what}: rebuilt: {fallbacks:?}");
 }
 
 /// Checks a recovered engine: the expected rows, the persisted representations loaded and
@@ -525,14 +508,10 @@ fn a_13b_database_rebuilds_then_persists_its_representations() {
     drop(e);
 
     let e = Engine::open(shared(&vfs), config(None)).unwrap();
-    let expected = Expected {
-        t: rows,
-        u: Vec::new(),
-    };
     let r = e.recovery_report();
     assert_eq!(r.derived_loaded, [KP, KI]);
     assert!(r.derived_rebuilt.is_empty());
-    assert_eq!(rows_of(&e, t), expected.t);
+    assert_eq!(rows_of(&e, t), rows);
     assert_eq!(
         e.projection_stats()
             .builds
