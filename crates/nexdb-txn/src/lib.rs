@@ -41,7 +41,7 @@ mod synchronous;
 pub mod testing;
 mod txn;
 
-pub use authority::Authority;
+pub use authority::{Authority, ColumnChunk, ColumnScan};
 pub use clock::{Clock, MonoTime, SimClock, SystemClock};
 pub use executor::{Executor, Step, TaskHandle, ThreadExecutor};
 pub use index::IndexStats;

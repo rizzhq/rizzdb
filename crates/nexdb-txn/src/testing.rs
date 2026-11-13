@@ -365,6 +365,19 @@ mod faulty {
     };
     use crate::store::PruneStep;
 
+    /// A columnar scan whose every chunk checks the read fault (Phase 15).
+    struct FaultyScan<'a> {
+        inner: Box<dyn crate::authority::ColumnScan + 'a>,
+        faults: &'a super::ReadFaults,
+    }
+
+    impl crate::authority::ColumnScan for FaultyScan<'_> {
+        fn next_chunk(&mut self, max: usize) -> Result<crate::authority::ColumnChunk> {
+            self.faults.check_read()?;
+            self.inner.next_chunk(max)
+        }
+    }
+
     impl crate::Authority for FaultyAuthority {
         fn coverage(&self) -> SnapshotInterval {
             self.inner.coverage()
@@ -415,6 +428,22 @@ mod faulty {
         fn scan_chunk(&self, ts: Timestamp, after: Option<RowId>, max: usize) -> Result<RowChunk> {
             self.faults.check_read()?;
             self.inner.scan_chunk(ts, after, max)
+        }
+        /// Phase 15: the inner authority's columnar scan, with the read fault checked at the
+        /// start and before every chunk.
+        fn column_scan<'a>(
+            &'a self,
+            ts: Timestamp,
+            def: &nexdb_core::TableDef,
+            columns: &[ColumnId],
+            filter: Option<&nexdb_core::ValueRange>,
+        ) -> Result<Box<dyn crate::authority::ColumnScan + 'a>> {
+            self.faults.check_read()?;
+            let inner = self.inner.column_scan(ts, def, columns, filter)?;
+            Ok(Box::new(FaultyScan {
+                inner,
+                faults: &self.faults,
+            }))
         }
         fn scan_key_range(&self, ts: Timestamp, range: &KeyRange) -> Result<Vec<(RowId, Row)>> {
             self.faults.check_read()?;

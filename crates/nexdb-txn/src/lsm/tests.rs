@@ -224,6 +224,86 @@ fn delete(seq: u64) -> RowMutation {
     }
 }
 
+/// Collects a columnar scan as `(RowId, values)` rows.
+fn column_scan_rows(
+    a: &dyn Authority,
+    t: Timestamp,
+    columns: &[ColumnId],
+    filter: Option<&nexdb_core::ValueRange>,
+    max: usize,
+) -> Vec<(RowId, Vec<Value>)> {
+    let mut scan = a.column_scan(t, &def(), columns, filter).unwrap();
+    let mut out = Vec::new();
+    loop {
+        let chunk = scan.next_chunk(max).unwrap();
+        assert!(
+            chunk.batch.row_ids.len() <= max,
+            "a chunk examines at most max rows"
+        );
+        out.extend(chunk.batch.rows());
+        if !chunk.more {
+            return out;
+        }
+    }
+}
+
+/// Phase 15 exit criterion 2 (columnar part, without the overlay): `column_scan` of the
+/// authority equals the projection and filter of the reference's `scan` at `t`.
+fn assert_column_scans_equal(lsm: &dyn Authority, reference: &RefAuthority, t: Timestamp) {
+    use std::ops::Bound;
+    let all = reference.scan(t).unwrap();
+    let filters = [
+        None,
+        Some(nexdb_core::ValueRange {
+            column: ColumnId::ZERO,
+            lower: Bound::Included(Value::Int64(2)),
+            upper: Bound::Excluded(Value::Int64(6)),
+        }),
+        Some(nexdb_core::ValueRange {
+            column: ColumnId::ZERO,
+            lower: Bound::Excluded(Value::Int64(KEYS + 5)),
+            upper: Bound::Unbounded,
+        }),
+        Some(nexdb_core::ValueRange {
+            column: ColumnId::new(1),
+            lower: Bound::Included(Value::text("xxxx")),
+            upper: Bound::Unbounded,
+        }),
+    ];
+    for columns in [
+        vec![ColumnId::ZERO],
+        vec![ColumnId::new(1), ColumnId::ZERO],
+        vec![],
+    ] {
+        for filter in &filters {
+            let want: Vec<(RowId, Vec<Value>)> = all
+                .iter()
+                .filter(|(_, r)| {
+                    filter
+                        .as_ref()
+                        .is_none_or(|f| f.matches(&r.values()[f.column.index()]))
+                })
+                .map(|(id, r)| {
+                    (
+                        *id,
+                        columns
+                            .iter()
+                            .map(|c| r.values()[c.index()].clone())
+                            .collect(),
+                    )
+                })
+                .collect();
+            for max in [1, 3, 1_000] {
+                assert_eq!(
+                    column_scan_rows(lsm, t, &columns, filter.as_ref(), max),
+                    want,
+                    "column scan of {columns:?} filtered by {filter:?} in chunks of {max} at {t}"
+                );
+            }
+        }
+    }
+}
+
 /// Every read of exit criterion 2 at `t`, equal on both authorities.
 fn assert_reads_equal(lsm: &dyn Authority, reference: &RefAuthority, t: Timestamp, seqs: u64) {
     for s in 0..seqs {
@@ -253,6 +333,9 @@ fn assert_reads_equal(lsm: &dyn Authority, reference: &RefAuthority, t: Timestam
             "scan in chunks of {max} at {t}"
         );
     }
+    // Phase 15: the columnar scan equals the projection of the scan, for column subsets,
+    // filters on both columns (inside and outside every zone) and chunk sizes.
+    assert_column_scans_equal(lsm, reference, t);
     // Every chunk returns only visible rows in RowId order, and resumes after its last key.
     let first = lsm.scan_chunk(t, None, 2).unwrap();
     assert!(first.rows.windows(2).all(|w| w[0].0 < w[1].0));
@@ -1265,4 +1348,58 @@ fn task_and_helper_steps_continue_one_flush_and_one_compaction() {
     let status = f.lsm.status();
     assert_eq!((status.compactions, status.row_runs[0]), (1, 0));
     assert_reads_equal(&f.lsm, &reference, ts(t), 1_500);
+}
+
+/// Phase 15 (columnar scan, step 4): a block whose zone map excludes the filter still takes
+/// part in the merge. Row 0's old version `"zz"` (matches `v ≥ "m"`) is in an older run; its
+/// newer version `"a"` is in a newer run whose only block the zone excludes. The scan returns
+/// nothing at the newer snapshot and the old row at the older one (must-fail: skipping the
+/// excluded block would return `"zz"` at both).
+#[test]
+fn a_zone_excluded_block_still_hides_older_versions() {
+    use std::ops::Bound;
+    let f = Fixture::with_def(
+        tiny(),
+        TableDef {
+            storage: TableStorage::Column,
+            ..def()
+        },
+    );
+    let reference = RefAuthority::new(def(), ts(0), 0, f.locks.clone()).with_batch(3);
+    let s = f.lsm.allocate_sequence();
+    reference.allocate_sequence();
+    let text = |v: &str| Row::new(vec![Value::Int64(0), Value::text(v)]);
+    commit(
+        &[&f.lsm, &reference],
+        &reference,
+        ts(1),
+        &[put(s, text("zz"))],
+    );
+    f.lsm.freeze();
+    while f.lsm.flush_oldest(&f.manifest).unwrap() {}
+    commit(
+        &[&f.lsm, &reference],
+        &reference,
+        ts(2),
+        &[put(s, text("a"))],
+    );
+    f.lsm.freeze();
+    while f.lsm.flush_oldest(&f.manifest).unwrap() {}
+    assert_eq!(f.lsm.status().row_runs[0], 2, "two level-0 row runs");
+    let filter = nexdb_core::ValueRange {
+        column: ColumnId::new(1),
+        lower: Bound::Included(Value::text("m")),
+        upper: Bound::Unbounded,
+    };
+    let before = f.env.counters.column_values_skipped.load(Ordering::Relaxed);
+    assert!(column_scan_rows(&f.lsm, ts(2), &[ColumnId::new(1)], Some(&filter), 10).is_empty());
+    assert!(
+        f.env.counters.column_values_skipped.load(Ordering::Relaxed) > before,
+        "the newer run's block was skipped by its zone"
+    );
+    assert_eq!(
+        column_scan_rows(&f.lsm, ts(1), &[ColumnId::new(1)], Some(&filter), 10),
+        vec![(row_id(s), vec![Value::text("zz")])]
+    );
+    assert_column_scans_equal(&f.lsm, &reference, ts(2));
 }

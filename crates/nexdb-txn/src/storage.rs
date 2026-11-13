@@ -125,6 +125,12 @@ pub(crate) struct StorageCounters {
     /// Release builds: `Vfs` operations inside the commit section on non-WAL files
     /// (`CheckedVfs`; expected 0).
     pub section_io: std::sync::Arc<StdAtomicU64>,
+    /// Phase 15: column blocks a columnar scan read from the file or took from the cache.
+    pub column_blocks_read: StdAtomicU64,
+    /// Phase 15: values a columnar scan decoded.
+    pub column_values_decoded: StdAtomicU64,
+    /// Phase 15: value slots a columnar scan skipped (zone maps excluded their block).
+    pub column_values_skipped: StdAtomicU64,
     /// A checkpoint was requested (an entry-less table with `l0_trigger` uninstalled runs).
     pub checkpoint_requested: StdAtomicBool,
     /// Heap bytes of every LSM table's memtables (active and frozen, corrupt tables
@@ -237,6 +243,12 @@ pub struct LsmStats {
     /// `Vfs` operations on non-WAL files inside the commit section (release builds count
     /// them; debug builds panic). Expected 0.
     pub section_io: u64,
+    /// Phase 15: column blocks columnar scans read (raw: from the cache's bytes or the file).
+    pub column_blocks_read: u64,
+    /// Phase 15: values columnar scans decoded.
+    pub column_values_decoded: u64,
+    /// Phase 15: value slots columnar scans skipped because a zone map excluded their block.
+    pub column_values_skipped: u64,
 }
 
 impl StorageCounters {
@@ -273,6 +285,9 @@ impl StorageCounters {
             help_nanos: self.help_nanos.load(RELAXED),
             help_histogram: self.help_times.counts(),
             section_io: self.section_io.load(RELAXED),
+            column_blocks_read: self.column_blocks_read.load(RELAXED),
+            column_values_decoded: self.column_values_decoded.load(RELAXED),
+            column_values_skipped: self.column_values_skipped.load(RELAXED),
         }
     }
 }
