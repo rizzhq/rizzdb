@@ -153,6 +153,15 @@ first depends on, and closes with a retro. Sizes are rough, for ordering only.
   segment reader), so their memory is O(rows) and outside `memory_budget`; the Phase 14 4× run
   uses a projection `(k, ver)` and a low-cardinality index on `ver` and bounds the heap at
   `memory_budget + 96 MiB` (13b's 64 MiB allowance plus 32 MiB for the representations).
+- Implemented 2026-11-13 (all work items reviewed): recovery loads both representations at
+  open (ratio 0.034–0.037 against a forced rebuild, P1 exit criterion 6 met); the 4× run with a
+  projection and an index stays at ≤ 125.7 MiB against a 160 MiB ceiling (P1 exit criterion 2
+  for row-primary tables met); write amplification 5.98–6.05× (criterion 5 kept); latency and
+  holds within criterion 4; crash loop 200/200 with representations loaded, process-kill 20/20;
+  results in [phase-14-results](experiments/phase-14-results.md). **Representation paging moves
+  to P2** (Phase 15 decision 1 builds no segment reader; projections and indexes stay resident,
+  O(rows), outside `memory_budget`; decided by agent judgment under the 2026-11-13 delegation,
+  flagged for the P1 joint review).
 
 ### Phase 15 — column-primary tables
 

@@ -1,7 +1,8 @@
 # Phase 14 — Persisted representations and WAL retention
 
-- **Status:** Approved (2026-11-03, agent judgment; P1 delegated by the user 2026-11-02; two
-  agent review rounds, Review log)
+- **Status:** Implemented (2026-11-13; approved 2026-11-03, agent judgment; P1 delegated by the
+  user 2026-11-02, the rest of P1 on 2026-11-13; two agent review rounds, Review log). Results
+  in [phase-14-results](../experiments/phase-14-results.md).
 - **Plan section:** [P1 plan](../p1-plan.md), Phase 14; P1 exit criteria 6 (recovery loads
   representations) and 2 (data 4× the memory budget, row-primary tables, with a projection and
   an index: completes the Phase 13 narrowing); input to 5 (write amplification with persisted
@@ -945,7 +946,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer
 | 6 | Engine recovery: open derived components (load, P3 fallbacks, `load_representations`), replay into private loaded writers under `catch_unwind`, end-replay order (authorities, then index settle), re-persist `RepCapture`s before `finish`, attach at engine start, report fields | Exit-3 open tests (every fallback case); raise-across-incarnations test; recovery matrix with derived fixtures, including retention 4d (both rule-A orders); differential suites with reopen steps | 5b | Reviewed | `70f9d39`, docs commit "Phase 14 item 6 implemented" (carried findings: 5a review M1 and L3, item 3 review L3); review `e1ffb2c`, docs commit "Phase 14 item 6 reviewed" |
 | 7 | Harnesses and first measurement of every measured criterion (one run each, before the campaign): `nexdb-memory larger-than-memory --representations` (build stage, third reader, verification of representations, `representation_bytes` per sample), `nexdb-experiment recovery --storage lsm` loaded vs rebuild (plus the large-D run), write amplification 600 s, latency 60 s; results compared with the spec's estimates in the implementation notes (a miss stops the phase for a spec amendment, 13b retro) | One run of each with figures and the estimate comparison recorded | 6 | Reviewed | `eb1c276`, `b53ba67` (docs); review: commit "Phase 14 item 7 review fixes", docs commit "Phase 14 item 7 reviewed" |
 | 8 | Crash and retention campaign: crash at every operation (exit 5 cases), crash-loop harness asserting loaded representations and content equality, crash loop 20/20 over seeds 1–10, process-kill 20/20, `NEXDB_LSM_TINY` suite, 13b-database fixture test | Exit 4, 5, 9 (crash and regression parts) | 6 | Reviewed | `7a5cfc9`, docs commit "Phase 14 item 8 implemented"; review: commit "item 8 review fixes", docs commit "Phase 14 item 8 reviewed" |
-| 9 | Final measurements and close: 4× run × 3 seeds, recovery times × 3, write amplification 600 s × 3 at `--l0-phase` 1–3, latency × 3, 10-minute correctness run; `docs/experiments/phase-14-results.md`; spec results and retro; P1 plan and README | Exit 3, 6, 7, 8, 9 (measured parts) | 7, 8 | Pending | |
+| 9 | Final measurements and close: 4× run × 3 seeds, recovery times × 3, write amplification 600 s × 3 at `--l0-phase` 1–3, latency × 3, 10-minute correctness run; `docs/experiments/phase-14-results.md`; spec results and retro; P1 plan and README | Exit 3, 6, 7, 8, 9 (measured parts) | 7, 8 | Implemented | docs commit "Phase 14 closed" (measurements at `01029be`) |
 
 **Parallelism.** Items 1 and 3 touch different crates and may run in parallel; 2 after 1; 4
 after 3 (it needs `FileKind::Index`; item 2 needs `FileKind::Segment` from 3 as well, otherwise only `index.rs` and a new `index_file.rs`); 5a after
@@ -2047,6 +2048,16 @@ a time). Each point below is decided by agent judgment (delegated 2026-11-02).
   loading both), 49–78 s per seed. Process-kill 20/20 (above). The `NEXDB_LSM_TINY=1` suite is
   part of every push's definition of done.
 
+**Item 9** (final measurements and close; release binaries of `01029be`, 2026-11-13, one run
+at a time; [results](../experiments/phase-14-results.md)). Every measured criterion met in all
+three runs: criterion 3 ratio 0.034–0.037 (large-D 0.36, no target); criterion 6 workload
+maximum 120.4–125.7 MiB against 160 MiB, 0 violations, both representations loaded at every
+reopen with no build, every representation row verified; criterion 7 6.04× / 5.98× / 6.05× at
+`--l0-phase` 1–3; criterion 8 p99.9 holds ≤ 128 µs, single-row `commit()` p99 148–244 µs;
+criterion 9 the 10-minute correctness run 0 divergences, the crash campaign of item 8 (200/200,
+process-kill 20/20) and the full definition of done with and without `NEXDB_LSM_TINY=1`. The
+README has no P1 milestone to tick; the P1 plan's Phase 14 section records the close.
+
 ## Review log
 
 | Item | Source | Finding (file:line) | Resolution |
@@ -2143,4 +2154,21 @@ a time). Each point below is decided by agent judgment (delegated 2026-11-02).
 
 ## Retro
 
-Filled in at phase close.
+- **The estimate-before-implementation rule paid off.** Every measured criterion landed within
+  its estimate except the 4× build stage, whose miss (the block cache's share, not the
+  representations') was found in item 7 and explained in one rerun, without touching the
+  design. Keep it; also estimate the *base* a stage starts from, not only its increment.
+- **Harnesses deserve the same review as engine code.** Item 7's review found a vacuous
+  assertion (builds read before any rebuild could start) and a missing sample; item 7's own
+  first run measured a harness artifact (`Batch::rows` materializing 60 MiB). A harness change
+  goes through the code review like any item, before its numbers are recorded.
+- **Crash-loop rates are part of the test, not of the workload.** At the P0 checkpoint rate the
+  LSM crash loop almost never reached a recovery with persisted representations (2 of 20); the
+  criterion was satisfied vacuously. Each new crash-loop assertion should come with a counter
+  that proves it fired (item 8 added `recoveries_loading`).
+- **Restarts happen.** A container restart killed a measurement run mid-way; long runs now go
+  through a detached script that writes every output to files, and the work continues from the
+  files.
+- Open items for Phase 17 and the joint review: the representation-paging move to P2 (Phase 15
+  decision 1, recorded in the P1 plan), the verification's whole-value index read (item 7 L6),
+  and the decisions logged in `docs/p1-decision-log.md` rows 1–9.
