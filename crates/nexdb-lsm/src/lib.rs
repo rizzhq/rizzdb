@@ -7,6 +7,7 @@
 
 pub mod bloom;
 pub mod cache;
+pub mod colblock;
 pub mod compact;
 pub mod flush;
 pub mod hash;
