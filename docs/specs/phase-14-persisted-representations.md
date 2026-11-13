@@ -944,7 +944,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer
 | 5b | Representation file writes in the checkpoint (projection from `merge_cursor`, index file), `CheckpointStats` per kind, `Engine::representation_bytes`, content-equality hook in the interleaving tests | Content equality (exit 2); `CheckpointStats` vs files on disk with concurrent commits; `representation_bytes` vs the counting allocator | 2, 4, 5a | Reviewed | `57b6a46`, `19a12ed`, docs commit "Phase 14 item 5b implemented" (item 5a review fixes: `7c9d8b6`); review `4f02b38`, docs commit "Phase 14 item 5b reviewed" |
 | 6 | Engine recovery: open derived components (load, P3 fallbacks, `load_representations`), replay into private loaded writers under `catch_unwind`, end-replay order (authorities, then index settle), re-persist `RepCapture`s before `finish`, attach at engine start, report fields | Exit-3 open tests (every fallback case); raise-across-incarnations test; recovery matrix with derived fixtures, including retention 4d (both rule-A orders); differential suites with reopen steps | 5b | Reviewed | `70f9d39`, docs commit "Phase 14 item 6 implemented" (carried findings: 5a review M1 and L3, item 3 review L3); review `e1ffb2c`, docs commit "Phase 14 item 6 reviewed" |
 | 7 | Harnesses and first measurement of every measured criterion (one run each, before the campaign): `nexdb-memory larger-than-memory --representations` (build stage, third reader, verification of representations, `representation_bytes` per sample), `nexdb-experiment recovery --storage lsm` loaded vs rebuild (plus the large-D run), write amplification 600 s, latency 60 s; results compared with the spec's estimates in the implementation notes (a miss stops the phase for a spec amendment, 13b retro) | One run of each with figures and the estimate comparison recorded | 6 | Reviewed | `eb1c276`, `b53ba67` (docs); review: commit "Phase 14 item 7 review fixes", docs commit "Phase 14 item 7 reviewed" |
-| 8 | Crash and retention campaign: crash at every operation (exit 5 cases), crash-loop harness asserting loaded representations and content equality, crash loop 20/20 over seeds 1–10, process-kill 20/20, `NEXDB_LSM_TINY` suite, 13b-database fixture test | Exit 4, 5, 9 (crash and regression parts) | 6 | Pending | |
+| 8 | Crash and retention campaign: crash at every operation (exit 5 cases), crash-loop harness asserting loaded representations and content equality, crash loop 20/20 over seeds 1–10, process-kill 20/20, `NEXDB_LSM_TINY` suite, 13b-database fixture test | Exit 4, 5, 9 (crash and regression parts) | 6 | Implemented | commit "Phase 14 item 8", docs commit "Phase 14 item 8 implemented" |
 | 9 | Final measurements and close: 4× run × 3 seeds, recovery times × 3, write amplification 600 s × 3 at `--l0-phase` 1–3, latency × 3, 10-minute correctness run; `docs/experiments/phase-14-results.md`; spec results and retro; P1 plan and README | Exit 3, 6, 7, 8, 9 (measured parts) | 7, 8 | Pending | |
 
 **Parallelism.** Items 1 and 3 touch different crates and may run in parallel; 2 after 1; 4
@@ -1997,6 +1997,55 @@ a time). Each point below is decided by agent judgment (delegated 2026-11-02).
   Commit 2.05 ms, excluded); single-row `commit()` p50 / p99 / p99.9 49 µs / **244 µs** / 1.12
   ms (target p99 ≤ 5 ms; estimate "unchanged from 648–679 µs": lower).
 - No measured criterion missed its target; item 9 repeats each × 3.
+
+**Item 8** (crash and retention campaign). Each point below is decided by agent judgment
+(delegated 2026-11-13).
+
+- **Crash at every operation** (`nexdb-txn/tests/persisted_crash.rs`; LSM tables, 1 KiB WAL
+  segments, `work_batch` 16, no executor): a checkpoint writing a new `.seg` and `.idx`
+  (`checkpoint_flushing` after changes, both files replaced; 52 crash points), a checkpoint
+  turning the index `rebuild-required` (disconnected by `inject_rep_panic`, the projection
+  written; 42), a checkpoint raising both (only another table committed: same files, higher
+  `replay_from`, nothing written; 47), and a recovery that loads both files, replays a tail of
+  10 commits, settles the index's loaded D and re-persists while rule A holds the LSM table
+  below the representations (asserted on the fixture's manifest; 140). After each crash: the
+  rows equal the fixture's, `derived_loaded` equals the durable manifest's persisted entries
+  (read before the open), no forbidden reason (criterion 5's five), loaded representations
+  `Attached` with `upper = visible_ts`, forced projection scans and index lookups equal the
+  row store; then a commit, a second recovery checked the same way, a flushing checkpoint and
+  the exact-directory check. Must-fail: without the segment file's `sync` before the install
+  the write case fails. Retention 4a–4d were covered by items 3, 5a and 6 (`persisted_decisions`
+  4b and 4c, the recovery matrix's both rule-A orders); the campaign adds no retention test.
+- **Crash loop** (`nexdb_bench::crash`): after every checkpoint and every recovery the files of
+  the durable manifest's persisted entries are checked for content equality
+  (`check_derived_files_with` against the shadow state at `written_at`; states of files kept or
+  raised across a recovery come from the previous validator or from a map of the held files'
+  states); before every open the durable manifest's persisted entries are read, and the
+  recovery must load exactly them with no forbidden reason (asserted; must-fail: with
+  `load_representations = false` the first such recovery fails). An LSM loop now checkpoints
+  with probability 0.03 per step instead of 0.003, so most recoveries find persisted entries and
+  halts land in representation writes (at 0.003 seed 1 had 1 checkpoint and 2 loading
+  recoveries in 20 iterations); the reference loop keeps the P0 rate. New counters
+  `derived_files_checked`, `recoveries_loading`, `representations_loaded`. The CI test's LSM
+  seed moved from 315 to 332 (the first from 316 reaching `A + 1` at the new rate) and asserts
+  the new counters.
+- **Process-kill** (`process_kill.rs`): before each reopen the child's durable manifest's
+  persisted entries are read; the reopen must load exactly them, with no forbidden reason; at
+  least one recovery must load (debug and release, reference and LSM: 20/20 each, 19–20 of 20
+  recoveries loaded persisted representations).
+- **13b database** (`a_13b_database_rebuilds_then_persists_its_representations`): a database
+  whose every derived entry is kind 4 with a WAL tail (written by this engine with the
+  representations not attached at the checkpoint, which installs exactly 13b's entries; the
+  kind 4 codec is unchanged and item 3 decodes a 13b manifest) opens, rebuilds both through the
+  handover ("rebuild-required", one build each), the next checkpoint persists both (kind 5),
+  and a reopen loads them with no build.
+- **Campaign** (`release-checked`, `nexdb-experiment crash --storage lsm --iterations 20
+  --seed 1..10`): **200/200** recoveries at the acknowledged commit (no halt fell in an
+  unknown-outcome commit that recovered); per seed: commits 677–1 354,
+  checkpoints 19–41, re-persists 16–20, derived files checked 74–120 (976 in all),
+  recoveries that loaded persisted representations 16–20 per seed (**188 of 200**, each
+  loading both), 49–78 s per seed. Process-kill 20/20 (above). The `NEXDB_LSM_TINY=1` suite is
+  part of every push's definition of done.
 
 ## Review log
 
