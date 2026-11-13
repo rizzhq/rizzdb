@@ -16,8 +16,11 @@ use nexdb_bench::crash::{crash_loop, crash_loop_with};
 /// components checked. The `A + 1` path with LSM tables is
 /// also covered deterministically by `nexdb-txn` `checkpoint.rs`
 /// `crash_at_every_operation_of_a_checkpoint_wal_interleaving_with_lsm` (14 crash points), so
-/// this seed is not the only test of it.
-const SEED_LSM: u64 = 315;
+/// this seed is not the only test of it. Phase 14 item 8 (an LSM loop checkpoints ten times
+/// as often) moved them again: seeds 315–331 recover only at `A`; 332 (the first of a
+/// `release-checked` search from 316 with `nexdb-experiment crash --rows 5000 --iterations 8`)
+/// reaches `A + 1`.
+const SEED_LSM: u64 = 332;
 
 #[test]
 fn crash_loop_recovers_every_time() {
@@ -64,4 +67,8 @@ fn crash_loop_recovers_every_time_with_lsm() {
         stats.lsm_components_checked >= 10,
         "installed LSM components were checked: {stats:?}"
     );
+    // Phase 14 item 8: persisted files checked for content equality, and recoveries that
+    // found persisted entries loaded them (asserted inside the loop).
+    assert!(stats.derived_files_checked >= 10, "{stats:?}");
+    assert!(stats.recoveries_loading >= 1, "{stats:?}");
 }

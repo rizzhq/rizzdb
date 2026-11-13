@@ -65,6 +65,89 @@ pub struct CrashStats {
     pub interleaved_commits: usize,
     /// Recoveries that re-persisted (each checked for content equality like a checkpoint).
     pub repersists: usize,
+    /// Phase 14 content equality (exit criterion 2): persisted segment and index files decoded
+    /// and checked against the shadow state at their `written_at`, after every checkpoint and
+    /// re-persist.
+    pub derived_files_checked: usize,
+    /// Recoveries whose chosen manifest had persisted derived entries; each loaded exactly
+    /// those representations and attached them at open (exit criterion 5, asserted).
+    pub recoveries_loading: usize,
+    /// Representations loaded at those recoveries.
+    pub representations_loaded: usize,
+}
+
+/// Shadow states at the `written_at` of persisted files the validator's history no longer
+/// covers (a file kept or raised across a recovery predates the new validator).
+type FileStates = BTreeMap<Timestamp, BTreeMap<nexdb_core::TableId, nexdb_txn::testing::TableRows>>;
+
+/// Phase 14 content equality after a checkpoint or a re-persist: every persisted derived file
+/// of the durable manifest decodes to the shadow state at its `written_at`
+/// ([`nexdb_txn::testing::check_derived_files_with`]); the states of the files it holds are
+/// kept for later checks.
+fn check_derived(
+    vfs: &SimVfs,
+    validator: &ShadowValidator,
+    previous: Option<&ShadowValidator>,
+    states: &mut FileStates,
+    block_rows: usize,
+    stats: &mut CrashStats,
+) {
+    let shared: Arc<dyn Vfs> = Arc::new(vfs.crash(0));
+    let rows_at = |ts| {
+        validator
+            .state_at(ts)
+            .or_else(|| previous.and_then(|p| p.state_at(ts)))
+            .or_else(|| states.get(&ts).cloned())
+    };
+    let mutated_in = |t, id, after, upto| validator.mutated_in(t, id, after, upto);
+    let checked =
+        nexdb_txn::testing::check_derived_files_with(&shared, block_rows, &rows_at, &mutated_in)
+            .unwrap_or_else(|e| panic!("content equality of a derived file: {e}"));
+    let held: BTreeSet<Timestamp> = checked.iter().map(|(_, at, _)| *at).collect();
+    for at in &held {
+        if !states.contains_key(at)
+            && let Some(state) = validator
+                .state_at(*at)
+                .or_else(|| previous.and_then(|p| p.state_at(*at)))
+        {
+            states.insert(*at, state);
+        }
+    }
+    states.retain(|at, _| held.contains(at));
+    stats.derived_files_checked += checked.len();
+}
+
+/// The representations the durable manifest of `vfs` persisted (kind 5 entries).
+fn persisted_entries(vfs: &SimVfs) -> BTreeSet<nexdb_log::manifest::RepKey> {
+    let shared: Arc<dyn Vfs> = Arc::new(vfs.clone());
+    let (manifest, _) =
+        nexdb_log::testing::manifest_state_without_lsm_rows(&shared).expect("durable manifest");
+    manifest
+        .derived
+        .iter()
+        .filter(|(_, d)| matches!(d, nexdb_log::manifest::DerivedState::Persisted(_)))
+        .map(|(k, _)| *k)
+        .collect()
+}
+
+/// Exit criterion 5's forbidden fallbacks: a crash never leaves a referenced file corrupt, so
+/// no representation is rebuilt for a file check, a read error, a replay panic or error, or a
+/// settle read error.
+fn assert_no_content_fallback(engine: &Engine) {
+    for (key, why) in &engine.recovery_report().derived_rebuilt {
+        assert!(
+            ![
+                "file check",
+                "file read error",
+                "replay panic",
+                "replay error",
+                "settle read error"
+            ]
+            .iter()
+            .any(|r| why.starts_with(r)),
+            "{key:?} rebuilt after a crash: {why}"
+        );
+    }
 }
 
 type Contents = HashMap<i64, (Arc<str>, Option<i64>)>;
@@ -349,6 +432,8 @@ pub fn crash_loop_with(rows: i64, iterations: usize, seed: u64, storage: RowStor
     let mut next_id = rows;
     let mut stats = CrashStats::default();
     let mut checked = 0;
+    let block_rows = crash_config(storage).block_rows;
+    let mut file_states = FileStates::new();
     check_installs(&engine, &vfs, &mut validator, &mut checked, &mut stats);
     for _ in 0..iterations {
         // LSM storage does many more operations per commit (flushes, compactions): a
@@ -370,7 +455,11 @@ pub fn crash_loop_with(rows: i64, iterations: usize, seed: u64, storage: RowStor
             if lsm && !engine.poisoned() {
                 check_installs(&engine, &vfs, &mut validator, &mut checked, &mut stats);
             }
-            if rng.random_bool(0.003) {
+            // Phase 14 (item 8, decided by agent judgment, delegated 2026-11-13): an LSM loop
+            // checkpoints ten times as often, so most recoveries find persisted
+            // representations (exit criterion 5: loaded after every such recovery) and halts
+            // land in representation writes; the reference loop keeps the P0 rate.
+            if rng.random_bool(if lsm { 0.03 } else { 0.003 }) {
                 // The state the checkpoint must hold: the header is captured before the hook's
                 // first commit, so at the current `visible_ts`.
                 validator.drain();
@@ -421,6 +510,14 @@ pub fn crash_loop_with(rows: i64, iterations: usize, seed: u64, storage: RowStor
                         panic!("checkpoint at {ts} differs from the state at its visible_ts: {e}")
                     }
                 }
+                check_derived(
+                    &vfs,
+                    &validator,
+                    None,
+                    &mut file_states,
+                    block_rows,
+                    &mut stats,
+                );
                 checked = engine.current_manifest().n;
                 stats.installs_checked += 1;
                 stats.checkpoints += 1;
@@ -496,7 +593,9 @@ pub fn crash_loop_with(rows: i64, iterations: usize, seed: u64, storage: RowStor
             }
         }
         validator.drain();
-        drop(validator);
+        // Kept until the recovery's re-persist is checked: a file the crashed manifest names
+        // may have a `written_at` only this history covers.
+        let previous = validator;
         if lsm {
             let s = engine.lsm_stats();
             stats.flushes += s.flushes;
@@ -507,7 +606,27 @@ pub fn crash_loop_with(rows: i64, iterations: usize, seed: u64, storage: RowStor
         assert_eq!(engine.checkpoint_stats().derived_mismatches, 0);
         drop(engine);
         vfs = vfs.crash(rng.random());
+        let persisted = persisted_entries(&vfs);
         engine = Engine::open(Arc::new(vfs.clone()), crash_config(storage)).expect("recover");
+        // Phase 14 exit criterion 5: the representations the chosen manifest persisted are
+        // loaded and attached when `open` returns; no forbidden fallback.
+        assert_no_content_fallback(&engine);
+        let loaded: BTreeSet<_> = engine
+            .recovery_report()
+            .derived_loaded
+            .iter()
+            .copied()
+            .collect();
+        assert_eq!(
+            loaded,
+            persisted,
+            "loaded representations: {:?}",
+            engine.recovery_report().derived_rebuilt
+        );
+        if !persisted.is_empty() {
+            stats.recoveries_loading += 1;
+            stats.representations_loaded += loaded.len();
+        }
         assert_eq!(
             engine.checkpoint_stats().derived_mismatches,
             0,
@@ -523,6 +642,17 @@ pub fn crash_loop_with(rows: i64, iterations: usize, seed: u64, storage: RowStor
             }
             stats.repersists += 1;
         }
+        // The files the recovered manifest names (loaded, or written by the re-persist) hold
+        // the shadow state at their `written_at`.
+        check_derived(
+            &vfs,
+            &validator,
+            Some(&previous),
+            &mut file_states,
+            block_rows,
+            &mut stats,
+        );
+        drop(previous);
         checked = engine.current_manifest().n;
         if recovered == acknowledged {
             stats.at_acknowledged += 1;
