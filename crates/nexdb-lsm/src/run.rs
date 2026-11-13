@@ -5,12 +5,13 @@
 //!
 //! | Region | Layout |
 //! | --- | --- |
-//! | Header (24 bytes) | 13a envelope (`NXRUN\0\0\x01`, `file_id: u64`) \| `tree: u8` \| 3 bytes 0 \| `table: u32` |
+//! | Header (24 bytes) | 13a envelope (`NXRUN\0\0\x01`, `file_id: u64`) \| `tree: u8` \| `format: u8` (Phase 15: 0 entries, 1 columns) \| 2 bytes 0 \| `table: u32` |
 //! | Data blocks | consecutive; each `entries ‖ entry_count: u32 ‖ crc: u32` with `crc = crc32c(entries ‖ entry_count)` |
 //! | Index block | `count: u32` \| `count × u32` entry offsets \| per block `last_key: u32 len + bytes \| last_ts: u64 \| offset: u64 \| len: u32` |
 //! | Filter block | [`BloomFilter`] |
 //! | Properties block | [`RunProps`] |
-//! | Footer (64 bytes) | offsets and lengths of the three meta blocks, `meta_crc`, `block_count`, `file_id`, `NXRF`, `footer_crc` |
+//! | Zone block (column runs) | per data block its [`crate::colblock`] zone entry |
+//! | Footer (64 bytes) | offsets and lengths of the three meta blocks, `zones_len` (bytes 24–28; 0 for an entries run), `meta_crc`, `block_count`, `file_id`, `NXRF`, `footer_crc` |
 //!
 //! An entry is `key_len: u32 | key | ts: u64 | kind: u8 (0 tombstone, 1 put) | value_len: u32
 //! | value` (no `value_len` and value for a tombstone); entries are sorted by key ascending,
@@ -36,7 +37,11 @@ use nexdb_log::{Vfs, VfsFile, VfsReadFile};
 
 use crate::bloom::{BloomFilter, key_hash};
 use crate::cache::BlockCache;
-use crate::key::entry_cmp;
+use crate::colblock::{
+    BlockFormat, CheckedBlock, ColumnBlockBuilder, ColumnSpec, RawColumnBlock, Zone, decode_zones,
+    encode_zones,
+};
+use crate::key::{entry_cmp, row_key, row_sequence};
 
 /// Length of the run header: the envelope plus `tree`, padding and `table`.
 pub const RUN_HEADER_LEN: usize = HEADER_LEN + 8;
@@ -272,6 +277,8 @@ struct Footer {
     filter_len: u32,
     props_offset: u64,
     props_len: u32,
+    /// Phase 15: the zone block's length (bytes 24–28; 0 for an entries run).
+    zones_len: u32,
     meta_crc: u32,
     block_count: u32,
     file_id: u64,
@@ -284,6 +291,7 @@ impl Footer {
         out[8..12].copy_from_slice(&self.index_len.to_le_bytes());
         out[12..20].copy_from_slice(&self.filter_offset.to_le_bytes());
         out[20..24].copy_from_slice(&self.filter_len.to_le_bytes());
+        out[24..28].copy_from_slice(&self.zones_len.to_le_bytes());
         out[28..36].copy_from_slice(&self.props_offset.to_le_bytes());
         out[36..40].copy_from_slice(&self.props_len.to_le_bytes());
         out[40..44].copy_from_slice(&self.meta_crc.to_le_bytes());
@@ -312,13 +320,11 @@ impl Footer {
             filter_len: u32_at(b, 20),
             props_offset: u64_at(b, 28),
             props_len: u32_at(b, 36),
+            zones_len: u32_at(b, 24),
             meta_crc: u32_at(b, 40),
             block_count: u32_at(b, 44),
             file_id: u64_at(b, 48),
         };
-        if b[24..28] != [0; 4] {
-            return Err("footer reserved bytes".to_owned());
-        }
         Ok((footer, crc))
     }
 }
@@ -332,7 +338,7 @@ fn u64_at(b: &[u8], at: usize) -> u64 {
 }
 
 /// Options of a [`RunWriter`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunOptions {
     /// Target size of a data block's encoded entries (`LsmConfig::block_bytes`).
     pub block_bytes: usize,
@@ -340,7 +346,18 @@ pub struct RunOptions {
     pub bloom_bits_per_key: u32,
     /// What writes the run.
     pub origin: Origin,
+    /// How the data blocks are encoded (Phase 15; the key tree is always `Entries`).
+    pub format: BlockFormat,
+    /// A column block closes at this many entries (`LsmConfig::max_block_entries`; at most
+    /// [`MAX_BLOCK_ENTRIES`]; a writer setting, never a decode rule).
+    pub max_block_entries: usize,
+    /// A column block closes when its estimated encoded size reaches this
+    /// (`LsmConfig::column_block_bytes`).
+    pub column_block_bytes: usize,
 }
+
+/// The default `column_block_bytes` (Phase 15 decision 5).
+pub const DEFAULT_COLUMN_BLOCK_BYTES: usize = 16 << 10;
 
 impl Default for RunOptions {
     fn default() -> Self {
@@ -348,6 +365,9 @@ impl Default for RunOptions {
             block_bytes: DEFAULT_BLOCK_BYTES,
             bloom_bits_per_key: DEFAULT_BLOOM_BITS_PER_KEY,
             origin: Origin::Flush,
+            format: BlockFormat::Entries,
+            max_block_entries: MAX_BLOCK_ENTRIES,
+            column_block_bytes: DEFAULT_COLUMN_BLOCK_BYTES,
         }
     }
 }
@@ -376,6 +396,10 @@ pub struct RunWriter {
     /// Key and ts of the last entry pushed.
     last: Option<(Box<[u8]>, Timestamp)>,
     poisoned: bool,
+    /// Phase 15: the column block being filled (column runs only).
+    columns: Option<ColumnBlockBuilder>,
+    /// Phase 15: the encoded zone entries of the written blocks.
+    zones: Vec<u8>,
 }
 
 impl RunWriter {
@@ -390,10 +414,21 @@ impl RunWriter {
     ) -> Result<Self> {
         assert!(id.get() >= 1, "id 0 names no file");
         let name = file_name(id, FileKind::Run);
+        let origin = options.origin;
         let mut file = vfs.create(&name)?;
+        // The key tree is always entries-format (Phase 15 decision 4).
+        let mut options = options;
+        if tree == Tree::Keys {
+            options.format = BlockFormat::Entries;
+        }
+        let columns = match &options.format {
+            BlockFormat::Entries => None,
+            BlockFormat::Columns(specs) => Some(ColumnBlockBuilder::new(specs.clone())),
+        };
         let mut header = encode_header(FileKind::Run, id).to_vec();
         header.push(tree.tag());
-        header.extend_from_slice(&[0; 3]);
+        header.push(options.format.tag());
+        header.extend_from_slice(&[0; 2]);
         header.extend_from_slice(&table.get().to_le_bytes());
         file.append(&header)?;
         Ok(Self {
@@ -420,10 +455,12 @@ impl RunWriter {
                 max_key: Box::new([]),
                 data_bytes: 0,
                 schema_columns,
-                origin: options.origin,
+                origin,
             },
             last: None,
             poisoned: false,
+            columns,
+            zones: Vec::new(),
         })
     }
 
@@ -474,27 +511,11 @@ impl RunWriter {
             }
             None => false,
         };
-        let mut entry = Vec::with_capacity(17 + key.len() + value.map_or(0, <[u8]>::len));
-        entry.extend_from_slice(&key_len.to_le_bytes());
-        entry.extend_from_slice(key);
-        entry.extend_from_slice(&ts.get().to_le_bytes());
-        match value {
-            None => entry.push(0),
-            Some(v) => {
-                entry.push(1);
-                let len = u32::try_from(v.len()).expect("value fits a u32 length");
-                entry.extend_from_slice(&len.to_le_bytes());
-                entry.extend_from_slice(v);
-            }
+        if self.columns.is_some() {
+            self.push_column(key, ts, value)?;
+        } else {
+            self.push_entry(key, key_len, ts, value)?;
         }
-        if self.block_entries > 0
-            && (self.block.len() + entry.len() > self.options.block_bytes
-                || self.block_entries as usize >= MAX_BLOCK_ENTRIES)
-        {
-            self.write_block()?;
-        }
-        self.block.extend_from_slice(&entry);
-        self.block_entries += 1;
         let p = &mut self.props;
         p.entries += 1;
         if same_key {
@@ -516,12 +537,95 @@ impl RunWriter {
         Ok(())
     }
 
+    /// Phase 15: adds a row-tree entry to the column block, closing the block first at
+    /// `max_block_entries` or when the estimate would pass `column_block_bytes`. A row that
+    /// does not fit the format poisons the writer (`StorageCorrupted`, a caller bug).
+    fn push_column(&mut self, key: &[u8], ts: Timestamp, value: Option<&[u8]>) -> Result<()> {
+        let (file, offset) = (self.name.clone(), self.written);
+        let corrupt = move |reason: String| Error::StorageCorrupted {
+            file: file.clone(),
+            offset,
+            reason,
+        };
+        let row = match value {
+            None => None,
+            Some(v) => {
+                let mut r = Reader::new(v);
+                let row = get_row(&mut r).and_then(|row| r.finish().map(|()| row));
+                match row {
+                    Ok(row) => Some(row),
+                    Err(e) => {
+                        self.poisoned = true;
+                        return Err(corrupt(format!("column run value: {e}")));
+                    }
+                }
+            }
+        };
+        let sequence = row_sequence(key).expect("row keys are 8 bytes");
+        let incoming = 17 + value.map_or(0, <[u8]>::len);
+        let b = self.columns.as_ref().expect("column run");
+        if !b.is_empty()
+            && (b.len() >= self.options.max_block_entries.min(MAX_BLOCK_ENTRIES)
+                || b.estimated_bytes() + incoming > self.options.column_block_bytes)
+        {
+            self.write_block()?;
+        }
+        let b = self.columns.as_mut().expect("column run");
+        if let Err(e) = b.push(sequence, ts, row.as_ref()) {
+            self.poisoned = true;
+            return Err(corrupt(format!("column run row: {e}")));
+        }
+        self.block_entries += 1;
+        Ok(())
+    }
+
+    /// 13b: adds an entry to the entries block.
+    fn push_entry(
+        &mut self,
+        key: &[u8],
+        key_len: u32,
+        ts: Timestamp,
+        value: Option<&[u8]>,
+    ) -> Result<()> {
+        let mut entry = Vec::with_capacity(17 + key.len() + value.map_or(0, <[u8]>::len));
+        entry.extend_from_slice(&key_len.to_le_bytes());
+        entry.extend_from_slice(key);
+        entry.extend_from_slice(&ts.get().to_le_bytes());
+        match value {
+            None => entry.push(0),
+            Some(v) => {
+                entry.push(1);
+                let len = u32::try_from(v.len()).expect("value fits a u32 length");
+                entry.extend_from_slice(&len.to_le_bytes());
+                entry.extend_from_slice(v);
+            }
+        }
+        if self.block_entries > 0
+            && (self.block.len() + entry.len() > self.options.block_bytes
+                || self.block_entries as usize >= MAX_BLOCK_ENTRIES)
+        {
+            self.write_block()?;
+        }
+        self.block.extend_from_slice(&entry);
+        self.block_entries += 1;
+        Ok(())
+    }
+
     /// Writes the block being filled and its index entry.
     fn write_block(&mut self) -> Result<()> {
         let mut block = std::mem::take(&mut self.block);
-        block.extend_from_slice(&self.block_entries.to_le_bytes());
-        let crc = crc32c::crc32c(&block);
-        block.extend_from_slice(&crc.to_le_bytes());
+        if let Some(b) = &mut self.columns {
+            let (bytes, zones) = b.finish();
+            let BlockFormat::Columns(specs) = &self.options.format else {
+                unreachable!("column builder of an entries run")
+            };
+            encode_zones(specs, &zones, &mut self.zones);
+            block = bytes;
+        } else {
+            block.extend_from_slice(&self.block_entries.to_le_bytes());
+            let crc = crc32c::crc32c(&block);
+            block.extend_from_slice(&crc.to_le_bytes());
+        }
         let offset = self.written;
         let len = u32::try_from(block.len()).expect("a block fits a u32 length");
         self.append(&block)?;
@@ -550,9 +654,16 @@ impl RunWriter {
         self.props.entries == 0
     }
 
-    /// Bytes written so far plus the block being filled (output splitting).
+    /// Bytes written so far plus the block being filled (output splitting; a column block's
+    /// estimated encoded size).
     pub fn bytes(&self) -> u64 {
-        self.written + self.block.len() as u64
+        self.written
+            + self.block.len() as u64
+            + self
+                .columns
+                .as_ref()
+                .filter(|b| !b.is_empty())
+                .map_or(0, |b| b.estimated_bytes() as u64)
     }
 
     /// Data blocks written so far (step accounting).
@@ -598,6 +709,8 @@ impl RunWriter {
         let filter_len = meta.len() - index_len;
         self.props.encode_into(&mut meta);
         let props_len = meta.len() - index_len - filter_len;
+        let zones_len = self.zones.len();
+        meta.extend_from_slice(&self.zones);
         let index_offset = self.written;
         let footer = Footer {
             index_offset,
@@ -606,6 +719,7 @@ impl RunWriter {
             filter_len: u32::try_from(filter_len).expect("filter fits a u32 length"),
             props_offset: index_offset + (index_len + filter_len) as u64,
             props_len: u32::try_from(props_len).expect("properties fit a u32 length"),
+            zones_len: u32::try_from(zones_len).expect("zones fit a u32 length"),
             meta_crc: crc32c::crc32c(&meta),
             block_count: count,
             file_id: self.id.get(),
@@ -748,10 +862,21 @@ pub struct Block {
     keys: Box<[u8]>,
     key_ends: Box<[u32]>,
     ts: Box<[u64]>,
-    values: Box<[Option<RunValue>]>,
+    values: Values,
     encoded_len: usize,
     /// Heap bytes of the decoded block (the cache's charge), see [`Block::charge`].
     charge: u64,
+}
+
+/// The values of a block: decoded at once (entries format), or materialized row by row from a
+/// checked column block (Phase 15 decision 9: infallible after the whole-block check).
+#[derive(Debug)]
+enum Values {
+    Eager(Box<[Option<RunValue>]>),
+    Lazy {
+        block: Box<CheckedBlock>,
+        cells: Box<[std::sync::OnceLock<Option<RunValue>>]>,
+    },
 }
 
 /// Heap bytes of an `Arc<str>` of `len` bytes (counts, then the bytes, padded to 8).
@@ -777,6 +902,43 @@ fn value_heap_bytes(value: &RunValue) -> usize {
                     .sum::<usize>()
         }
     }
+}
+
+/// The heap bytes every row of a checked column block holds once materialized (13b's
+/// `value_heap_bytes` per row: its `Arc<[Value]>`, plus an `Arc<str>` per plain Text and Json
+/// value; a dictionary value clones the dictionary's `Arc<str>`, counted once per entry).
+fn materialized_heap(block: &CheckedBlock, specs: &[ColumnSpec]) -> usize {
+    let puts = block.raw.puts();
+    let mut heap = puts * (16 + std::mem::size_of::<Value>() * specs.len());
+    for (c, (spec, index)) in specs.iter().zip(&block.slots).enumerate() {
+        if !matches!(
+            spec.data_type,
+            nexdb_core::DataType::Text | nexdb_core::DataType::Json
+        ) {
+            continue;
+        }
+        if index.dictionary().is_empty() {
+            for j in 0..puts {
+                let v = block.raw.value(c, index, j);
+                heap += match &v {
+                    Value::Text(s) => arc_str_bytes(s.len()),
+                    Value::Json(j) => arc_str_bytes(j.as_str().len()),
+                    _ => 0,
+                };
+            }
+        } else {
+            heap += index
+                .dictionary()
+                .iter()
+                .map(|v| match v {
+                    Value::Text(s) => arc_str_bytes(s.len()),
+                    Value::Json(j) => arc_str_bytes(j.as_str().len()),
+                    _ => 0,
+                })
+                .sum::<usize>();
+        }
+    }
+    heap
 }
 
 impl Block {
@@ -841,10 +1003,70 @@ impl Block {
             keys: keys.into(),
             key_ends: key_ends.into(),
             ts: ts.into(),
-            values: values.into(),
+            values: Values::Eager(values.into()),
             encoded_len: bytes.len(),
             charge: charge as u64,
         })
+    }
+
+    /// Decodes a column block (Phase 15) for a table of `specs`: checks it completely (rules
+    /// C2–C11 that need no run context, against `zones` if given), then keeps it with its keys
+    /// and materializes rows on first access. The charge is fixed here as an upper bound of the
+    /// block's heap at any time (decision 9).
+    pub fn decode_columns(
+        bytes: Arc<[u8]>,
+        specs: &[ColumnSpec],
+        zones: Option<&[Zone]>,
+    ) -> std::result::Result<Self, String> {
+        let block = CheckedBlock::check(bytes, specs, zones)?;
+        let n = block.keys.sequences.len();
+        let mut keys = Vec::with_capacity(8 * n);
+        let mut key_ends = Vec::with_capacity(n);
+        for seq in &block.keys.sequences {
+            keys.extend_from_slice(&row_key(*seq));
+            key_ends.push(u32::try_from(keys.len()).expect("≤ 8 KiB of keys"));
+        }
+        let ts: Vec<u64> = block.keys.ts.iter().map(|t| t.get()).collect();
+        let charge = 16
+            + std::mem::size_of::<Self>()
+            + std::mem::size_of::<CheckedBlock>()
+            + block.raw.bytes().len()
+            + keys.len()
+            + n * (4
+                + 8
+                + 8
+                + 8
+                + 1
+                + 2
+                + std::mem::size_of::<std::sync::OnceLock<Option<RunValue>>>())
+            + block.slots.len() * std::mem::size_of::<crate::colblock::SlotIndex>()
+            + (3 + block.slots.len()) * 2 * std::mem::size_of::<usize>()
+            + block
+                .slots
+                .iter()
+                .map(crate::colblock::SlotIndex::heap_bytes)
+                .sum::<usize>()
+            + materialized_heap(&block, specs);
+        let cells = (0..n).map(|_| std::sync::OnceLock::new()).collect();
+        Ok(Self {
+            keys: keys.into(),
+            key_ends: key_ends.into(),
+            ts: ts.into(),
+            encoded_len: block.raw.bytes().len(),
+            values: Values::Lazy {
+                block: Box::new(block),
+                cells,
+            },
+            charge: charge as u64,
+        })
+    }
+
+    /// The checked column block, for a column block (its raw bytes serve columnar scans).
+    pub fn column_block(&self) -> Option<&CheckedBlock> {
+        match &self.values {
+            Values::Lazy { block, .. } => Some(block),
+            Values::Eager(_) => None,
+        }
     }
 
     /// Entries in the block (at least one).
@@ -872,9 +1094,15 @@ impl Block {
         Timestamp::new(self.ts[i])
     }
 
-    /// The value of entry `i` (`None`: tombstone).
+    /// The value of entry `i` (`None`: tombstone). A column block materializes the row on
+    /// first access.
     pub fn value(&self, i: usize) -> Option<&RunValue> {
-        self.values[i].as_ref()
+        match &self.values {
+            Values::Eager(v) => v[i].as_ref(),
+            Values::Lazy { block, cells } => cells[i]
+                .get_or_init(|| block.row(i).map(RunValue::Row))
+                .as_ref(),
+        }
     }
 
     /// The first entry that is not `before` (`len()` if every entry is).
@@ -946,6 +1174,10 @@ pub struct RunHandle {
     props: RunProps,
     retire: Option<Retire>,
     cache: Option<Arc<BlockCache>>,
+    /// Phase 15: the data block format, and a column run's zones per block.
+    format: BlockFormat,
+    zones: Vec<Box<[Zone]>>,
+    zones_bytes: usize,
 }
 
 impl std::fmt::Debug for RunHandle {
@@ -968,6 +1200,19 @@ impl RunHandle {
     /// `data_bytes`, `min/max_ts`, `min/max_key`). Any failure is `StorageCorrupted` naming the
     /// check; a missing file is the `Io` error of [`Vfs::open_read`].
     pub fn open(vfs: &dyn Vfs, run: &RunRef, tree: Tree, table: TableId) -> Result<Self> {
+        Self::open_format(vfs, run, tree, table, &BlockFormat::Entries)
+    }
+
+    /// [`RunHandle::open`] for a run of data block `format` (Phase 15): the header's format
+    /// byte must match it and the footer's `zones_len` must be 0 exactly for an entries run
+    /// (rule C1); a column run's zone block is read and checked (C11 layout, C12) and pinned.
+    pub fn open_format(
+        vfs: &dyn Vfs,
+        run: &RunRef,
+        tree: Tree,
+        table: TableId,
+        format: &BlockFormat,
+    ) -> Result<Self> {
         let name = file_name(run.file.id, FileKind::Run);
         let file = vfs.open_read(&name)?;
         let corrupt = |offset: u64, reason: String| Error::StorageCorrupted {
@@ -1009,8 +1254,21 @@ impl RunHandle {
                 format!("tree {} instead of {}", header[16], tree.tag()),
             ));
         }
-        if header[17..20] != [0; 3] {
+        let want = if tree == Tree::Keys { 0 } else { format.tag() };
+        if header[17] != want {
+            return Err(corrupt(
+                0,
+                format!("C1: block format {} instead of {want}", header[17]),
+            ));
+        }
+        if header[18..20] != [0; 2] {
             return Err(corrupt(0, "header padding".into()));
+        }
+        if (want == 0) != (footer.zones_len == 0) {
+            return Err(corrupt(
+                footer_at,
+                format!("C1: zones_len {} for block format {want}", footer.zones_len),
+            ));
         }
         let found = u32_at(&header, 20);
         if found != table.get() {
@@ -1023,7 +1281,10 @@ impl RunHandle {
         let layout_ok = f.index_offset >= RUN_HEADER_LEN as u64
             && f.filter_offset == f.index_offset + u64::from(f.index_len)
             && f.props_offset == f.filter_offset + u64::from(f.filter_len)
-            && f.props_offset.checked_add(u64::from(f.props_len)) == Some(footer_at);
+            && f.props_offset
+                .checked_add(u64::from(f.props_len))
+                .and_then(|e| e.checked_add(u64::from(f.zones_len)))
+                == Some(footer_at);
         if !layout_ok {
             return Err(corrupt(footer_at, "meta region layout".into()));
         }
@@ -1037,7 +1298,8 @@ impl RunHandle {
             return Err(corrupt(f.index_offset, "meta CRC".into()));
         }
         let (index_bytes, rest) = meta.split_at(f.index_len as usize);
-        let (filter_bytes, props_bytes) = rest.split_at(f.filter_len as usize);
+        let (filter_bytes, rest) = rest.split_at(f.filter_len as usize);
+        let (props_bytes, zone_bytes) = rest.split_at(f.props_len as usize);
         let index = Index::decode(index_bytes, f.block_count, f.index_offset)
             .map_err(|r| corrupt(f.index_offset, format!("index: {r}")))?;
         let filter = BloomFilter::decode(filter_bytes)
@@ -1089,6 +1351,28 @@ impl RunHandle {
                 format!("properties {field} differ from the manifest"),
             ));
         }
+        let zones_at = f.props_offset + u64::from(f.props_len);
+        let mut zones = Vec::new();
+        if let (BlockFormat::Columns(specs), Tree::Rows) = (format, tree) {
+            let mut at = 0;
+            for b in 0..index.count {
+                let (slots, z) = decode_zones(zone_bytes, &mut at, specs)
+                    .map_err(|r| corrupt(zones_at, format!("block {b}: {r}")))?;
+                if usize::from(slots) != specs.len() {
+                    return Err(corrupt(
+                        zones_at,
+                        format!(
+                            "C11: block {b} zones for {slots} slots, the format has {}",
+                            specs.len()
+                        ),
+                    ));
+                }
+                zones.push(z.into_boxed_slice());
+            }
+            if at != zone_bytes.len() {
+                return Err(corrupt(zones_at, "C12: zone block not consumed".into()));
+            }
+        }
         Ok(Self {
             file,
             name,
@@ -1100,6 +1384,9 @@ impl RunHandle {
             props,
             retire: None,
             cache: None,
+            format: format.clone(),
+            zones,
+            zones_bytes: zone_bytes.len(),
         })
     }
 
@@ -1176,7 +1463,71 @@ impl RunHandle {
 
     /// Pinned run metadata in bytes (index, filter, properties; `LsmStats::metadata_bytes`).
     pub fn metadata_bytes(&self) -> usize {
-        self.index.bytes.len() + self.filter.heap_bytes() + self.props.heap_bytes()
+        self.index.bytes.len()
+            + self.filter.heap_bytes()
+            + self.props.heap_bytes()
+            + self.zones_bytes
+            + self.zones.len() * 2 * std::mem::size_of::<Zone>()
+    }
+
+    /// The data block format.
+    pub fn format(&self) -> &BlockFormat {
+        &self.format
+    }
+
+    /// The zone maps of block `i` (column runs; one per zoned slot, Json excluded).
+    pub fn zones(&self, i: usize) -> Option<&[Zone]> {
+        self.zones.get(i).map(|z| &**z)
+    }
+
+    /// Block `i`'s raw column bytes with the CRC and directory checked (C2, C3): the cached
+    /// block's if the cache holds it (`BlockCache::peek`: no LRU promotion, no hit counted), else
+    /// read from the file without inserting (Phase 15 decision 8). Column runs only.
+    pub fn read_raw(&self, i: usize) -> Result<RawColumnBlock> {
+        let e = self.index.entry(i);
+        if let Some(cache) = &self.cache
+            && let Some(block) = cache.peek(self.id(), e.offset)
+            && let Some(c) = block.column_block()
+        {
+            return Ok(c.raw.clone());
+        }
+        let corrupt = |reason: String| Error::StorageCorrupted {
+            file: self.name.clone(),
+            offset: e.offset,
+            reason,
+        };
+        let bytes = self.file.read_at(e.offset, e.len as usize)?;
+        if bytes.len() != e.len as usize {
+            return Err(corrupt("block truncated".into()));
+        }
+        RawColumnBlock::parse(bytes.into()).map_err(corrupt)
+    }
+
+    /// Checks a column block's keys against the run (rule C4 with the index): the last entry is
+    /// the index entry's, the first follows the previous block's last, block 0 starts at
+    /// `min_key`.
+    pub fn check_keys(&self, i: usize, keys: &crate::colblock::BlockKeys) -> Result<()> {
+        let e = self.index.entry(i);
+        let corrupt = |reason: &str| Error::StorageCorrupted {
+            file: self.name.clone(),
+            offset: e.offset,
+            reason: format!("C4: {reason}"),
+        };
+        let n = keys.sequences.len();
+        let last = row_key(keys.sequences[n - 1]);
+        if last != e.last_key || keys.ts[n - 1] != e.last_ts {
+            return Err(corrupt("last entry differs from the index"));
+        }
+        let first = row_key(keys.sequences[0]);
+        if i > 0 {
+            let p = self.index.entry(i - 1);
+            if entry_cmp((p.last_key, p.last_ts), (&first, keys.ts[0])) != Ordering::Less {
+                return Err(corrupt("first entry not after the previous block"));
+            }
+        } else if first != *self.props.min_key {
+            return Err(corrupt("first key differs from min_key"));
+        }
+        Ok(())
     }
 
     /// Whether `key` may be in the run: inside `[min_key, max_key]` and passing the filter.
@@ -1197,7 +1548,13 @@ impl RunHandle {
         if bytes.len() != e.len as usize {
             return Err(corrupt("block truncated".into()));
         }
-        let block = Block::decode(&bytes, self.tree).map_err(corrupt)?;
+        let block = match (&self.format, self.tree) {
+            (BlockFormat::Columns(specs), Tree::Rows) => {
+                Block::decode_columns(bytes.into(), specs, self.zones.get(i).map(|z| &**z))
+                    .map_err(corrupt)?
+            }
+            _ => Block::decode(&bytes, self.tree).map_err(corrupt)?,
+        };
         let last = block.len() - 1;
         if block.key(last) != e.last_key || block.ts(last) != e.last_ts {
             return Err(corrupt("last entry differs from the index".into()));

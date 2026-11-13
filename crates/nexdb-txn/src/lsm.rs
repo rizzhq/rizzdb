@@ -1077,6 +1077,7 @@ impl LsmAuthority {
             block_bytes: self.config.block_bytes.max(1),
             bloom_bits_per_key: self.config.bloom_bits_per_key,
             origin,
+            ..RunOptions::default()
         }
     }
 

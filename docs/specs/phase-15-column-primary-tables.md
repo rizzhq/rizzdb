@@ -591,8 +591,8 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer
 
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
-| 1a | `nexdb-lsm`: column block codec (`BlockFormat`, `ColumnSpec`, byte packer, encode, `RawColumnBlock`, `decode_keys`, `decode_column`, the full check with rank and offset arrays, zones and `Zone::may_match`), the block-local rules (C2 but `schema_columns`, C3, C4 without the index, C5–C11) | Codec proptests, zone tests (rounding must-fail), one crafted block per rule and per canonical clause | — | Implemented | commit "Phase 15 item 1a" |
-| 1b | `nexdb-lsm`: run format (header byte 17, footer `zones_len`, zone block, C1, C12), `RunWriter` and `RunHandle` with the format, lazy-row column `Block` in the cache, `RunOptions`/`CompactionConfig`/`FlushJob` plumbing, `max_block_entries`, `column_block_bytes` | Exit 1 run tests; 13b run tests unchanged; lazy-row proptest | 1a | Pending | |
+| 1a | `nexdb-lsm`: column block codec (`BlockFormat`, `ColumnSpec`, byte packer, encode, `RawColumnBlock`, `decode_keys`, `decode_column`, the full check with rank and offset arrays, zones and `Zone::may_match`), the block-local rules (C2 but `schema_columns`, C3, C4 without the index, C5–C11) | Codec proptests, zone tests (rounding must-fail), one crafted block per rule and per canonical clause | — | Implemented | `c42d593` |
+| 1b | `nexdb-lsm`: run format (header byte 17, footer `zones_len`, zone block, C1, C12), `RunWriter` and `RunHandle` with the format, lazy-row column `Block` in the cache, `RunOptions`/`CompactionConfig`/`FlushJob` plumbing, `max_block_entries`, `column_block_bytes` | Exit 1 run tests; 13b run tests unchanged; lazy-row proptest | 1a | Implemented | commit "Phase 15 item 1b" |
 | 2a | `TableStorage::Column` (tag 3, codec, `is_lsm`), `RowStorage::Column`, `column_primary_tables`, `NEXDB_STORAGE`, every site under "Storage selection"; the LSM authority with the column format (create, open, flush, compaction, spills); model differential and authority equivalence with column tables | Exit 2 (row interface), 9 (selection); `NEXDB_STORAGE=column cargo nextest run --workspace` passes | 1b | Pending | |
 | 2b | Parametrized suites with column tables, mixed databases (differential, recovery matrix), crash at every operation of a column flush, compaction, checkpoint and recovery with spill | Exit 3 (crash at every operation), 9 (mixed) | 2a | Pending | |
 | 3a | `Authority::column_scan`, `ColumnScan` (default; LSM columnar merge with zone skipping, the debug check, `BlockCache::peek`, `DeltaRoot::value` public; stats), the fault wrapper; the columnar-scan proptest without overlay | Exit 2 (columnar), 5 (zone skipping) | 2a | Pending | |
@@ -635,6 +635,33 @@ agent judgment (delegated 2026-11-13).
   reserved bytes, `p > n`, slot count; C3 a section gap; C4 order; C5 base and width; C6 kinds;
   C7 encoding and the canonical choice; C8 NOT NULL; C9 UTF-8; C10 an unconsumed byte; C11 a
   zone off its values); packing at every width 0–64.
+
+**Item 1b** (column run format). Each point below is decided by agent judgment (delegated
+2026-11-13).
+
+- **`RunHandle::open` keeps its signature** and opens an entries run; `open_format(…, format)`
+  is the new entry point (the LSM authority passes the table's format in item 2a). C1 thus
+  rejects a column run opened through `open`. `RunWriter::new` forces `Entries` for the key tree
+  whatever the options say (decision 4), so a flush passes one `RunOptions` for both trees.
+- **Footer bytes 24–28** are `zones_len`; the 13b "footer reserved bytes" check moved to `open`
+  as C1 (`zones_len` 0 exactly for an entries run). The layout check includes the zone block.
+- **`Compaction::with_format`** sets the row tree's output format (the `CompactionConfig` stays
+  `Copy`); `RunOptions` is `Clone`, no longer `Copy`.
+- **Cached column block:** `Block::decode_columns` keeps a `CheckedBlock` and one `OnceLock`
+  per entry; `Block::column_block()` exposes it (the columnar scan's raw bytes). The charge adds
+  the struct, raw bytes, keys, per-entry arrays (key ends, Block ts, `BlockKeys` sequences and
+  ts, kinds, put index, `OnceLock`), the `SlotIndex` structs and their arrays, the directory,
+  and the materialized rows (dictionary strings once): measured 75 599 against 75 515 bytes
+  live after materializing every row (`block_charge.rs`, an upper bound within 0.2 %).
+- **`read_raw`** takes a cached block's raw bytes through `BlockCache::peek` (no LRU touch, no
+  hit or miss counted), else reads the file without inserting; `check_keys` applies C4's index
+  rules to a raw block's keys.
+- **Tests** (`tests/column_runs.rs`): round trip at block bounds from 2 entries to the
+  defaults, with and without a cache (cursors, point reads at several timestamps, raw blocks
+  with their keys checked, zones equal to the values'); lazy rows equal the entries and the
+  charge covers raw bytes and rows; every truncation and every bit flip rejected; C1 both ways
+  and the key tree's forced entries format; a row that does not fit poisons the writer;
+  `read_raw` peeks the cache without counting or inserting. The 13b run tests pass unchanged.
 
 ## Review log
 
