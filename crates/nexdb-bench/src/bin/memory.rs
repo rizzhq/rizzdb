@@ -380,6 +380,7 @@ fn main() {
             workload: Duration::from_secs(flag("--seconds").map_or(300, |v| v.parse().expect("s"))),
             commit_rate: flag("--commit-rate").map_or(2_000.0, |v| v.parse().expect("rate")),
             seed: flag("--seed").map_or(1, |v| v.parse().expect("seed")),
+            representations: args.iter().any(|a| a == "--representations"),
         };
         let report = nexdb_bench::ltm::larger_than_memory(&opts, &live);
         println!("larger-than-memory {opts:?}: {report:#?}");

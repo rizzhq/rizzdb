@@ -605,3 +605,147 @@ pub fn recovery_times(rows: i64, tail: usize, seed: u64) -> RecoveryTimes {
         rebuild,
     }
 }
+
+/// One open of [`recovery_loaded_vs_rebuilt`].
+#[derive(Debug, Default)]
+pub struct RecoveryOpen {
+    /// `Engine::open`.
+    pub open: Duration,
+    /// From the start of `open` until both representations cover `visible_ts` (the criterion's
+    /// figure).
+    pub covered: Duration,
+    /// Representations loaded at open, and rebuilt (with the reason).
+    pub loaded: usize,
+    /// Representations rebuilt after open, with the reason.
+    pub rebuilt: Vec<String>,
+    /// `ProjectionStats::builds` + `IndexStats::builds` after the representations covered.
+    pub builds: usize,
+    /// Segment and index file bytes the loads read, and the load time.
+    pub bytes_read: u64,
+    /// Loading the derived files.
+    pub load: Duration,
+    /// Loaded dirty-set rows settled at the end of replay, and the settle time.
+    pub settle: (u64, Duration),
+}
+
+/// [`recovery_loaded_vs_rebuilt`]'s figures (Phase 14 exit criterion 3).
+#[derive(Debug, Default)]
+pub struct LoadedRecovery {
+    /// Rows loaded.
+    pub rows: i64,
+    /// Rows whose category the tail changed under a held read-only snapshot (0: no tail).
+    pub dirty_updates: usize,
+    /// Durable bytes on the file system at close.
+    pub bytes: usize,
+    /// The open that loads the representations.
+    pub loaded: RecoveryOpen,
+    /// The open of the same database with `load_representations = false` (forced rebuild).
+    pub rebuilt: RecoveryOpen,
+    /// `loaded.covered / rebuilt.covered` (target ≤ 0.5).
+    pub ratio: f64,
+}
+
+fn open_and_cover(vfs: &SimVfs, seed: u64, load: bool) -> RecoveryOpen {
+    let config = EngineConfig {
+        row_storage: RowStorage::Lsm,
+        load_representations: load,
+        ..engine_config(None)
+    };
+    let crashed = vfs.crash(seed);
+    let t = Instant::now();
+    let engine = Engine::open(Arc::new(crashed), config).expect("recover");
+    let open = t.elapsed();
+    let ts = engine.visible_ts();
+    let wait = Duration::from_secs(600);
+    assert!(engine.wait_for_coverage(PROJECTION, ts, wait));
+    assert!(engine.wait_for_index(INDEX, ts, wait));
+    let covered = t.elapsed();
+    let report = engine.recovery_report();
+    let builds = engine
+        .projection_stats()
+        .builds
+        .load(std::sync::atomic::Ordering::Relaxed)
+        + engine
+            .index_stats()
+            .builds
+            .load(std::sync::atomic::Ordering::Relaxed);
+    RecoveryOpen {
+        open,
+        covered,
+        loaded: report.derived_loaded.len(),
+        rebuilt: report
+            .derived_rebuilt
+            .iter()
+            .map(|(k, why)| format!("{k:?}: {why}"))
+            .collect(),
+        builds,
+        bytes_read: report.derived_bytes_read,
+        load: Duration::from_nanos(report.load_nanos),
+        settle: (
+            report.settle_rows,
+            Duration::from_nanos(report.settle_nanos),
+        ),
+    }
+}
+
+/// Phase 14 exit criterion 3, measured: the L1 table (`rows` rows, LSM storage, `SimVfs`) with
+/// its projection and index, closed after `checkpoint_flushing()` (nothing replayed, no
+/// re-persist in the timed path), opened twice from the same durable state: once loading the
+/// representations, once with `EngineConfig::load_representations = false`. Each figure is the
+/// time from `open` until both representations cover `visible_ts`.
+///
+/// With `dirty_updates > 0` (the large-D run, no target): a read-only snapshot is held while
+/// that many single-row category updates of random keys commit (100 per transaction) and while
+/// `checkpoint_flushing()` writes the index, so its dirty set holds every changed row and the
+/// loaded open settles them.
+///
+/// # Panics
+///
+/// On engine errors, if a loaded open rebuilt anything, or if a representation does not cover
+/// within ten minutes.
+pub fn recovery_loaded_vs_rebuilt(rows: i64, dirty_updates: usize, seed: u64) -> LoadedRecovery {
+    let vfs = SimVfs::new(seed);
+    let config = EngineConfig {
+        row_storage: RowStorage::Lsm,
+        ..engine_config(None)
+    };
+    let engine = Engine::create(Arc::new(vfs.clone()), config).expect("create");
+    setup(&engine, rows, seed);
+    let snapshot = (dirty_updates > 0).then(|| engine.begin_read_only());
+    let mut rng = ChaCha8Rng::seed_from_u64(seed);
+    let zipf = crate::data::Zipf::default();
+    let mut done = 0;
+    while done < dirty_updates {
+        let mut tx = engine.begin();
+        for _ in 0..100.min(dirty_updates - done) {
+            let key = rng.random_range(0..rows);
+            if let Some((rid, old)) = tx.get_by_pk(ITEMS, &Value::Int64(key)).expect("read") {
+                let mut values = old.values().to_vec();
+                values[1] = Value::Text(zipf.name(zipf.sample(&mut rng)).clone());
+                tx.update(ITEMS, rid, nexdb_core::Row::new(values))
+                    .expect("update");
+            }
+            done += 1;
+        }
+        tx.commit().expect("commit");
+    }
+    engine.checkpoint_flushing().expect("checkpoint");
+    drop(snapshot);
+    drop(engine);
+    let loaded = open_and_cover(&vfs, seed, true);
+    assert!(
+        loaded.rebuilt.is_empty() && loaded.loaded == 2 && loaded.builds == 0,
+        "the loaded open rebuilt: {loaded:?}"
+    );
+    let rebuilt = open_and_cover(&vfs, seed, false);
+    #[allow(clippy::cast_precision_loss)]
+    let ratio = loaded.covered.as_secs_f64() / rebuilt.covered.as_secs_f64();
+    LoadedRecovery {
+        rows,
+        dirty_updates,
+        bytes: vfs.durable_bytes(),
+        loaded,
+        rebuilt,
+        ratio,
+    }
+}

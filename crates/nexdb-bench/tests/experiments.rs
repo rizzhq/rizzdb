@@ -157,12 +157,34 @@ fn item_8_harnesses_complete_at_small_scale() {
             workload: Duration::from_secs(2),
             commit_rate: 1_000.0,
             seed: 1,
+            representations: false,
         },
         &|| 0,
     );
     assert!(report.load.1 >= 4 << 20);
     assert_eq!(report.verified.1, report.verified.2);
     assert!(report.workload.0 > 0);
+    let _ = std::fs::remove_dir_all(&dir);
+    // Phase 14 item 7: with the projection and the index (build stage, third reader, a reopen
+    // that loads both, their full verification).
+    let report = nexdb_bench::ltm::larger_than_memory(
+        &nexdb_bench::ltm::LtmOptions {
+            dir: dir.clone(),
+            budget: 4 << 20,
+            data: 4 << 20,
+            workload: Duration::from_secs(2),
+            commit_rate: 1_000.0,
+            seed: 1,
+            representations: true,
+        },
+        &|| 0,
+    );
+    assert_eq!(report.verified.1, report.verified.2);
+    assert_eq!((report.reopen_loaded.0, report.reopen_loaded.1), (2, 0));
+    assert_eq!(report.verified_reps.0, report.verified.1, "projection rows");
+    assert_eq!(report.verified_reps.2, report.verified.1, "index rows");
+    assert_eq!(report.verified_reps.3, 0, "no build after the reopen");
+    assert!(report.third_reader[0] > 0 && report.third_reader[1] > 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -210,4 +232,16 @@ fn representation_bytes_match_the_allocator() {
         "{stdout}\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+/// Phase 14 item 7: `recovery --storage lsm` at small scale; the loaded open attaches both
+/// representations with no build (the function asserts it) and the forced rebuild builds both;
+/// with the large-D tail the loaded open settles the dirty rows.
+#[test]
+fn loaded_recovery_runs_complete_at_small_scale() {
+    let r = nexdb_bench::crash::recovery_loaded_vs_rebuilt(5_000, 0, 1);
+    assert_eq!(r.rebuilt.builds, 2, "{r:?}");
+    assert_eq!(r.rebuilt.rebuilt.len(), 2, "{r:?}");
+    let r = nexdb_bench::crash::recovery_loaded_vs_rebuilt(5_000, 2_000, 1);
+    assert!(r.loaded.settle.0 > 0, "dirty rows settled: {r:?}");
 }

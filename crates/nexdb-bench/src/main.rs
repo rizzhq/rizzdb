@@ -104,9 +104,32 @@ fn crash() {
     );
 }
 
+/// `recovery` (reference storage: the Phase 7 rebuild timing); with `--storage lsm` the
+/// Phase 14 criterion 3 pair, loaded against forced rebuild, `--runs` times
+/// (`--dirty-updates N`: the large-D run).
 fn recovery() {
     let rows = i64::try_from(arg("--rows", 1_000_000)).expect("rows");
-    let times = nexdb_bench::crash::recovery_times(rows, 10_000, arg("--seed", 1));
+    let seed = arg("--seed", 1);
+    if storage() == nexdb_txn::RowStorage::Lsm {
+        let dirty = usize::try_from(arg("--dirty-updates", 0)).expect("updates");
+        for run in 0..arg("--runs", 1) {
+            let r = nexdb_bench::crash::recovery_loaded_vs_rebuilt(rows, dirty, seed + run);
+            println!("run {}: {r:#?}", run + 1);
+            println!(
+                "verdict: loaded {:?}, rebuilt {:?}, ratio {:.3} ({})",
+                r.loaded.covered,
+                r.rebuilt.covered,
+                r.ratio,
+                if r.ratio <= 0.5 {
+                    "ok, ≤ 0.5"
+                } else {
+                    "ABOVE 0.5"
+                }
+            );
+        }
+        return;
+    }
+    let times = nexdb_bench::crash::recovery_times(rows, 10_000, seed);
     println!("{times:#?}");
 }
 
@@ -238,7 +261,7 @@ fn main() {
         Some("recovery") => recovery(),
         _ => {
             eprintln!(
-                "usage: nexdb-experiment correctness|crash|recovery|v1|v2|v3|latency|commit-disk|new-values|lsm-reads|help-tail [--ops N] [--commits N] [--dir D] [--checkpoints 0|1] [--paced-seconds S] [--rate R] [--rows N] [--seconds S] [--iterations K] [--commit-rate R] [--seed X] [--storage lsm|reference] [--lsm standard|tiny] [--lock-stats 0|1] [--maintenance standard|heavy] [--representations 0|1] [--segment-size BYTES] [--checkpoint-seconds S] [--l0-phase K]"
+                "usage: nexdb-experiment correctness|crash|recovery|v1|v2|v3|latency|commit-disk|new-values|lsm-reads|help-tail [--ops N] [--commits N] [--dir D] [--checkpoints 0|1] [--paced-seconds S] [--rate R] [--rows N] [--seconds S] [--iterations K] [--commit-rate R] [--seed X] [--storage lsm|reference] [--lsm standard|tiny] [--lock-stats 0|1] [--maintenance standard|heavy] [--representations 0|1] [--segment-size BYTES] [--checkpoint-seconds S] [--l0-phase K] [--runs N] [--dirty-updates N]"
             );
             std::process::exit(2);
         }
