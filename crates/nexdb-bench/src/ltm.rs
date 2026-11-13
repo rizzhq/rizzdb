@@ -8,6 +8,13 @@
 //! whether it is deleted, whether the version before it was, and a check value. The run does not
 //! use the shadow validator (its state would hold the whole table in memory; spec, test plan).
 //!
+//! With `representations` (Phase 14 exit criterion 6) the projection `big_p (k, ver)` and the
+//! index `big_ver (ver)` are created after the load (a sampled build stage), a third reader
+//! issues forced projection range scans and forced index lookups checked against the digest,
+//! the reopen must load both (no build across the open), and the verification checks both
+//! completely; the ceiling is `budget + 96 MiB` and every sample records
+//! `Engine::representation_bytes`.
+//!
 //! The heap is measured by the caller's counting allocator (`live`), so this runs in the
 //! `nexdb-memory` binary, whose global allocator counts; `nexdb-experiment` keeps the system
 //! allocator so its latency figures stay comparable with earlier phases.
@@ -19,7 +26,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use nexdb_core::{ColumnDef, ColumnId, DataType, KeyRange, Row, TableDefInput, TableId, Value};
+use nexdb_core::{
+    ColumnDef, ColumnId, DataType, IndexId, KeyRange, ProjectionId, Row, TableDefInput, TableId,
+    Value, ValueRange,
+};
 use nexdb_log::StdVfs;
 use nexdb_txn::{Engine, EngineConfig, LsmConfig, RowStorage, ThreadExecutor};
 use rand::{Rng, SeedableRng};
@@ -29,6 +39,15 @@ const T: TableId = TableId::ZERO;
 const DELETED: u64 = 1 << 63;
 const PREV_DELETED: u64 = 1 << 62;
 const VERSION: u64 = (1 << 62) - 1;
+
+/// Sampled stages, the index into the per-stage maxima.
+const LOAD: usize = 0;
+const BUILD: usize = 1;
+const WORKLOAD: usize = 2;
+const REOPEN: usize = 3;
+const VERIFY: usize = 4;
+/// Keys per projection range of the verification (Phase 14 test plan).
+const VERIFY_RANGE: u64 = 65_536;
 
 /// Options of the run.
 #[derive(Clone, Debug)]
@@ -45,6 +64,9 @@ pub struct LtmOptions {
     pub commit_rate: f64,
     /// Seed.
     pub seed: u64,
+    /// Phase 14: create the projection `big_p (k, ver)` and the index `big_ver (ver)` after the
+    /// load, run the third reader and verify both (ceiling `budget + 96 MiB`).
+    pub representations: bool,
 }
 
 /// What the run measured.
@@ -66,9 +88,28 @@ pub struct LtmReport {
     /// trees), and bytes of every `.run` file in the directory (including retired runs that the
     /// next checkpoint's cleanup deletes).
     pub run_bytes: (u64, u64),
-    /// Heap ceiling (`budget + 64 MiB`) and the highest 1-second sample in the load, the
-    /// workload, the reopen (sampled every 10 ms) and the verification.
-    pub heap_max: [u64; 4],
+    /// The highest 1-second sample in the load, the build (Phase 14; 0 without
+    /// representations), the workload, the reopen (sampled every 10 ms) and the verification.
+    pub heap_max: [u64; 5],
+    /// The heap ceiling: `budget + 64 MiB`, `budget + 96 MiB` with representations.
+    pub ceiling: u64,
+    /// The highest `Engine::representation_bytes().total()` of each stage's samples (as
+    /// `heap_max`; the reopen has no engine to ask until `open` returns).
+    pub rep_bytes_max: [u64; 5],
+    /// The build stage: time until both representations cover the load and a checkpoint
+    /// persisted them.
+    pub build: Duration,
+    /// The block cache's bytes before and after the build stage (the builds' full scans fill
+    /// it; part of `memory_budget`, not of the representations).
+    pub build_cache: (u64, u64),
+    /// The third reader: forced projection range scans, forced index lookups, rows checked.
+    pub third_reader: [u64; 3],
+    /// The reopen with representations: loaded at open, builds across the open
+    /// (`ProjectionStats::builds + IndexStats::builds`, expected 0), rebuilt with reasons.
+    pub reopen_loaded: (usize, usize, Vec<String>),
+    /// The verification of the representations: projection rows checked in ranges of 65 536
+    /// keys, index values and their rows compared exactly, builds at the end, time.
+    pub verified_reps: (u64, u64, u64, usize, Duration),
     /// Samples above the ceiling (expected 0), and samples taken.
     pub heap_violations: (u64, u64),
     /// Ceiling of the run metadata (`budget / 4`) and its highest sample.
@@ -200,21 +241,88 @@ fn present(state: u64) -> bool {
 /// is the row of that version.
 fn check_read(key: u64, d1: u64, d2: u64, row: Option<&Row>) -> Result<(), String> {
     match row {
-        None => {
-            let (v1, v2) = (d1 & VERSION, d2 & VERSION);
-            let absent_ok = !present(d1)
-                || !present(d2)
-                || d1 & PREV_DELETED != 0
-                || (v2 == v1 + 1 && d2 & PREV_DELETED != 0)
-                || v2 > v1 + 1;
-            if absent_ok {
-                Ok(())
-            } else {
-                Err(format!("key {key} absent, digest {d1:#x}..{d2:#x}"))
-            }
-        }
+        None => check_absent(key, d1, d2),
         Some(row) => check_row(key, (d1 & VERSION).saturating_sub(1), d2, row),
     }
+}
+
+fn check_absent(key: u64, d1: u64, d2: u64) -> Result<(), String> {
+    let (v1, v2) = (d1 & VERSION, d2 & VERSION);
+    let absent_ok = !present(d1)
+        || !present(d2)
+        || d1 & PREV_DELETED != 0
+        || (v2 == v1 + 1 && d2 & PREV_DELETED != 0)
+        || v2 > v1 + 1;
+    if absent_ok {
+        Ok(())
+    } else {
+        Err(format!("key {key} absent, digest {d1:#x}..{d2:#x}"))
+    }
+}
+
+/// [`check_read`] for a read that returns only the version (`ver` of a projection row): the
+/// same absence rule and version bounds, no content.
+fn check_version(key: u64, d1: u64, d2: u64, version: Option<u64>) -> Result<(), String> {
+    match version {
+        None => check_absent(key, d1, d2),
+        Some(v) => {
+            let lo = (d1 & VERSION).saturating_sub(1);
+            if v < lo || v > d2 & VERSION {
+                Err(format!(
+                    "key {key} version {v}, expected {lo}..={}",
+                    d2 & VERSION
+                ))
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
+fn int(v: &Value) -> u64 {
+    let Value::Int64(i) = v else {
+        panic!("Int64 expected, got {v:?}")
+    };
+    u64::try_from(*i).expect("non-negative")
+}
+
+/// The `(k, ver)` rows of a forced projection scan over keys `lo..hi`, sorted by key (a
+/// projection returns `RowId` order; a re-inserted key has a newer `RowId`).
+fn projection_range(tx: &nexdb_txn::Txn<'_>, p: ProjectionId, lo: u64, hi: u64) -> Vec<(u64, u64)> {
+    let range = ValueRange {
+        column: ColumnId::ZERO,
+        lower: std::ops::Bound::Included(Value::Int64(i64::try_from(lo).expect("k"))),
+        upper: std::ops::Bound::Excluded(Value::Int64(i64::try_from(hi).expect("k"))),
+    };
+    let batch = tx
+        .scan_projection(p, Some(&range))
+        .expect("projection scan");
+    let (nexdb_core::ColumnVec::Int64(ks), nexdb_core::ColumnVec::Int64(vs)) =
+        (&batch.columns[0].data, &batch.columns[1].data)
+    else {
+        panic!("(k, ver) are Int64")
+    };
+    let mut rows: Vec<(u64, u64)> = ks
+        .iter()
+        .zip(vs)
+        .map(|(k, v)| {
+            (
+                u64::try_from(*k).expect("k"),
+                u64::try_from(*v).expect("ver"),
+            )
+        })
+        .collect();
+    rows.sort_unstable();
+    for w in rows.windows(2) {
+        assert!(w[0].0 < w[1].0, "key {} twice in the projection", w[0].0);
+    }
+    if let (Some(first), Some(last)) = (rows.first(), rows.last()) {
+        assert!(
+            first.0 >= lo && last.0 < hi,
+            "projection rows outside {lo}..{hi}"
+        );
+    }
+    rows
 }
 
 /// Checks a present row of `key`: its content is the row of its version, and the version is
@@ -260,7 +368,8 @@ struct Sampler<'a> {
     live: &'a (dyn Fn() -> i128 + Sync),
     base: i128,
     ceiling: u64,
-    max: [AtomicU64; 4],
+    max: [AtomicU64; 5],
+    rep_max: [AtomicU64; 5],
     stage: AtomicU64,
     violations: AtomicU64,
     samples: AtomicU64,
@@ -268,10 +377,20 @@ struct Sampler<'a> {
 }
 
 impl Sampler<'_> {
-    fn sample(&self, metadata: Option<u64>) {
+    fn sample(&self, metadata: Option<u64>, reps: Option<u64>) {
         let heap = u64::try_from((self.live)() - self.base).unwrap_or(0);
         let stage = usize::try_from(self.stage.load(Ordering::Relaxed)).expect("stage");
         self.max[stage].fetch_max(heap, Ordering::Relaxed);
+        if let Some(r) = reps {
+            self.rep_max[stage].fetch_max(r, Ordering::Relaxed);
+        }
+        if stage == BUILD {
+            println!(
+                "build sample: heap {} KiB, representations {} KiB",
+                heap >> 10,
+                reps.unwrap_or(0) >> 10
+            );
+        }
         self.samples.fetch_add(1, Ordering::Relaxed);
         if heap > self.ceiling {
             self.violations.fetch_add(1, Ordering::Relaxed);
@@ -328,6 +447,177 @@ fn quantiles(mut v: Vec<Duration>) -> [Duration; 4] {
     ]
 }
 
+/// The third reader's forced projection range scan: `(k, ver)` for 100 keys from a random
+/// used key, each key checked against its digest states before and after the snapshot (the
+/// key-range rule of the second reader, by version).
+fn third_reader_range(
+    engine: &Engine,
+    digest: &Digest,
+    p: ProjectionId,
+    rng: &mut ChaCha8Rng,
+    next_key: &AtomicU64,
+    counters: &[AtomicU64; 12],
+) {
+    let used = next_key.load(Ordering::Relaxed).max(1);
+    let key = rng.random_range(0..used);
+    let d1s = digest.states(key, 100);
+    let tx = engine.begin_read_only();
+    let rows = projection_range(&tx, p, key, key + 100);
+    let d2s = digest.states(key, 100);
+    let mut found = rows.iter().peekable();
+    for (i, k) in (key..key + 100).enumerate() {
+        let version = match found.peek() {
+            Some((rk, v)) if *rk == k => {
+                found.next();
+                Some(*v)
+            }
+            _ => None,
+        };
+        check_version(k, d1s[i], d2s[i], version).expect("forced projection range row");
+    }
+    counters[9].fetch_add(1, Ordering::Relaxed);
+    counters[11].fetch_add(rows.len() as u64, Ordering::Relaxed);
+}
+
+/// The third reader's forced index lookup `ver = v`: a first lookup names the keys, their
+/// digest states are read, a second snapshot looks up again; each of its rows has version `v`,
+/// the content of `(k, v)` and the version bounds of its key (only the upper bound for a key
+/// the first lookup did not name), and a key the first lookup found at `v` whose digest did
+/// not change since must be found again.
+fn third_reader_lookup(
+    engine: &Engine,
+    digest: &Digest,
+    i: IndexId,
+    v: u64,
+    counters: &[AtomicU64; 12],
+) {
+    let value = Value::Int64(i64::try_from(v).expect("v"));
+    let first = engine
+        .begin_read_only()
+        .index_lookup(i, &value)
+        .expect("forced index lookup");
+    let before: std::collections::HashMap<u64, u64> = first
+        .iter()
+        .map(|(_, r)| {
+            let k = key_of(r);
+            (k, digest.get(k).0)
+        })
+        .collect();
+    let tx = engine.begin_read_only();
+    let rows = tx.index_lookup(i, &value).expect("forced index lookup");
+    drop(tx);
+    let mut seen = std::collections::HashSet::new();
+    for (_, row) in &rows {
+        let k = key_of(row);
+        assert!(seen.insert(k), "key {k} twice in the lookup of ver = {v}");
+        assert_eq!(int(&row.values()[1]), v, "key {k}: the lookup of ver = {v}");
+        let d2 = digest.get(k).0;
+        let lo = before
+            .get(&k)
+            .map_or(0, |d1| (d1 & VERSION).saturating_sub(1));
+        check_row(k, lo, d2, row).expect("forced index lookup row");
+    }
+    for (k, d1) in &before {
+        if present(*d1) && *d1 & VERSION == v && digest.get(*k).0 == *d1 {
+            assert!(
+                seen.contains(k),
+                "key {k} at ver = {v} missing from the lookup"
+            );
+        }
+    }
+    counters[10].fetch_add(1, Ordering::Relaxed);
+    counters[11].fetch_add(rows.len() as u64, Ordering::Relaxed);
+}
+
+/// The verification of the representations (no writers): the projection scanned in ranges of
+/// 65 536 keys, each key's presence and version equal to its digest slot; every index value's
+/// keys (a forced index scan of `k`) equal, as a set, to the digest's present keys at that
+/// version, and the facet counts equal to the digest's. Returns the projection rows, the index
+/// values and the index rows.
+fn verify_representations(
+    engine: &Engine,
+    digest: &Digest,
+    p: ProjectionId,
+    i: IndexId,
+    keys: u64,
+) -> (u64, u64, u64) {
+    let mut per_version: std::collections::BTreeMap<u64, u64> = Default::default();
+    let mut projection_rows = 0;
+    let mut lo = 0;
+    while lo < keys {
+        let hi = (lo + VERIFY_RANGE).min(keys);
+        let tx = engine.begin_read_only();
+        let rows = projection_range(&tx, p, lo, hi);
+        drop(tx);
+        let states = digest.states(lo, hi - lo);
+        let mut found = rows.iter().peekable();
+        for (k, d) in (lo..hi).zip(states) {
+            let row = match found.peek() {
+                Some((rk, v)) if *rk == k => {
+                    found.next();
+                    Some(*v)
+                }
+                _ => None,
+            };
+            let expected = present(d).then_some(d & VERSION);
+            assert_eq!(row, expected, "projection: key {k} (digest {d:#x})");
+            if let Some(v) = expected {
+                *per_version.entry(v).or_default() += 1;
+            }
+        }
+        projection_rows += rows.len() as u64;
+        lo = hi;
+    }
+    let tx = engine.begin_read_only();
+    let facets: std::collections::BTreeMap<u64, u64> = tx
+        .facet_counts(i)
+        .expect("facet counts")
+        .iter()
+        .map(|(v, n)| (int(v), *n as u64))
+        .collect();
+    assert_eq!(facets, per_version, "index facet counts = the digest's");
+    let mut index_rows = 0;
+    for &v in per_version.keys() {
+        let batch = tx
+            .index_scan(
+                i,
+                &Value::Int64(i64::try_from(v).expect("v")),
+                &[ColumnId::ZERO],
+            )
+            .expect("forced index scan");
+        // The key column read directly: `Batch::rows` would allocate a row per key (about
+        // 60 MiB for the ~860 000 rows at version 1).
+        let nexdb_core::ColumnVec::Int64(column) = &batch.columns[0].data else {
+            panic!("k is Int64")
+        };
+        let mut ks: Vec<u64> = column
+            .iter()
+            .map(|k| u64::try_from(*k).expect("k"))
+            .collect();
+        drop(batch);
+        ks.sort_unstable();
+        let mut at = 0;
+        let mut lo = 0;
+        while lo < keys {
+            let n = VERIFY_RANGE.min(keys - lo);
+            for (k, d) in (lo..lo + n).zip(digest.states(lo, n)) {
+                if present(d) && d & VERSION == v {
+                    assert_eq!(ks.get(at), Some(&k), "index value {v}: key {k}");
+                    at += 1;
+                }
+            }
+            lo += n;
+        }
+        assert_eq!(
+            at,
+            ks.len(),
+            "index value {v}: keys the digest does not hold"
+        );
+        index_rows += ks.len() as u64;
+    }
+    (projection_rows, per_version.len() as u64, index_rows)
+}
+
 /// Runs the larger-than-memory run.
 ///
 /// # Panics
@@ -354,9 +644,15 @@ pub fn larger_than_memory(opts: &LtmOptions, live: &(dyn Fn() -> i128 + Sync)) -
     let sampler = Sampler {
         live,
         base: live(),
-        ceiling: opts.budget + (64 << 20),
+        ceiling: opts.budget
+            + if opts.representations {
+                96 << 20
+            } else {
+                64 << 20
+            },
         max: Default::default(),
-        stage: AtomicU64::new(0),
+        rep_max: Default::default(),
+        stage: AtomicU64::new(LOAD as u64),
         violations: AtomicU64::new(0),
         samples: AtomicU64::new(0),
         metadata_max: AtomicU64::new(0),
@@ -370,6 +666,7 @@ pub fn larger_than_memory(opts: &LtmOptions, live: &(dyn Fn() -> i128 + Sync)) -
     let next_key = AtomicU64::new(0);
     let done = AtomicBool::new(false);
     let metadata = |e: &Engine| e.lsm_status(T).map(|s| s.metadata_bytes as u64);
+    let reps = |e: &Engine| Some(e.representation_bytes().total() as u64);
     let engine_ref = &engine;
     let (sampler_ref, done_ref) = (&sampler, &done);
 
@@ -379,7 +676,7 @@ pub fn larger_than_memory(opts: &LtmOptions, live: &(dyn Fn() -> i128 + Sync)) -
         let _stop = SetOnDrop(&done);
         s.spawn(move || {
             while !done_ref.load(Ordering::Acquire) {
-                sampler_ref.sample(metadata(engine_ref));
+                sampler_ref.sample(metadata(engine_ref), reps(engine_ref));
                 engine_ref.gc();
                 std::thread::sleep(Duration::from_secs(1));
             }
@@ -411,14 +708,56 @@ pub fn larger_than_memory(opts: &LtmOptions, live: &(dyn Fn() -> i128 + Sync)) -
     );
     println!("load: {:?}, on disk {:?}", report.load, report.load_disk);
 
-    // Stage 1: the mixed workload.
-    sampler.stage.store(1, Ordering::Relaxed);
+    // Stage 1 (Phase 14): the projection and the index, created after the load so the
+    // streaming handover builds run at full size, sampled every second.
+    let mut ids = None;
+    if opts.representations {
+        sampler.stage.store(BUILD as u64, Ordering::Relaxed);
+        done.store(false, Ordering::Release);
+        let cache_before = engine.lsm_cache_stats().bytes;
+        let started = Instant::now();
+        ids = Some(std::thread::scope(|s| {
+            let _stop = SetOnDrop(&done);
+            s.spawn(move || {
+                while !done_ref.load(Ordering::Acquire) {
+                    sampler_ref.sample(metadata(engine_ref), reps(engine_ref));
+                    engine_ref.gc();
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+            });
+            let (p, _) = engine
+                .create_projection("big_p", T, vec![ColumnId::ZERO, ColumnId::new(1)])
+                .expect("projection");
+            let (i, _) = engine
+                .create_index("big_ver", T, ColumnId::new(1))
+                .expect("index");
+            let ts = engine.visible_ts();
+            let wait = Duration::from_secs(1_800);
+            assert!(engine.wait_for_coverage(p, ts, wait), "projection built");
+            assert!(engine.wait_for_index(i, ts, wait), "index built");
+            // One checkpoint persists both (a short run's checkpoint task may not run before
+            // the reopen, which then would find them "created in the tail").
+            engine.checkpoint().expect("checkpoint after the build");
+            done.store(true, Ordering::Release);
+            (p, i)
+        }));
+        report.build = started.elapsed();
+        report.build_cache = (cache_before, engine.lsm_cache_stats().bytes);
+        println!(
+            "build: {:?}, block cache {:?} bytes before and after",
+            report.build, report.build_cache
+        );
+    }
+
+    // Stage 2: the mixed workload.
+    sampler.stage.store(WORKLOAD as u64, Ordering::Relaxed);
     done.store(false, Ordering::Release);
     let lsm0 = engine.lsm_stats();
     let cache0 = engine.lsm_cache_stats();
     let loaded = next_key.load(Ordering::Relaxed);
     let inserts_from = AtomicI64::new(i64::try_from(loaded).expect("keys"));
-    let counters: [AtomicU64; 9] = Default::default();
+    let counters: [AtomicU64; 12] = Default::default();
+    let max_version = AtomicU64::new(1);
     let latencies = std::sync::Mutex::new(Vec::new());
     let digest_ref = &digest;
     let started = Instant::now();
@@ -430,14 +769,14 @@ pub fn larger_than_memory(opts: &LtmOptions, live: &(dyn Fn() -> i128 + Sync)) -
                 std::thread::sleep(Duration::from_millis(100));
                 engine_ref.gc();
                 if last.elapsed() >= Duration::from_secs(1) {
-                    sampler_ref.sample(metadata(engine_ref));
+                    sampler_ref.sample(metadata(engine_ref), reps(engine_ref));
                     last = Instant::now();
                 }
             }
         });
         for w in 0..2u64 {
             let (counters, latencies, inserts_from) = (&counters, &latencies, &inserts_from);
-            let next_key = &next_key;
+            let (next_key, max_version) = (&next_key, &max_version);
             s.spawn(move || {
                 let mut rng = ChaCha8Rng::seed_from_u64(opts.seed * 31 + w);
                 let interval = Duration::from_secs_f64(2.0 / opts.commit_rate);
@@ -483,6 +822,7 @@ pub fn larger_than_memory(opts: &LtmOptions, live: &(dyn Fn() -> i128 + Sync)) -
                         }
                     };
                     digest_ref.set(key, state);
+                    max_version.fetch_max(version, Ordering::Relaxed);
                     let t = Instant::now();
                     tx.commit().expect("workload commit");
                     lat.push(t.elapsed());
@@ -599,6 +939,21 @@ pub fn larger_than_memory(opts: &LtmOptions, live: &(dyn Fn() -> i128 + Sync)) -
                 }
             });
         }
+        if let Some((p, i)) = ids {
+            let (counters, next_key, max_version) = (&counters, &next_key, &max_version);
+            s.spawn(move || {
+                let mut rng = ChaCha8Rng::seed_from_u64(opts.seed * 41);
+                while started.elapsed() < opts.workload {
+                    if rng.random_bool(0.5) {
+                        third_reader_range(engine_ref, digest_ref, p, &mut rng, next_key, counters);
+                    } else {
+                        let top = max_version.load(Ordering::Relaxed).max(4);
+                        let v = rng.random_range(4..=top);
+                        third_reader_lookup(engine_ref, digest_ref, i, v, counters);
+                    }
+                }
+            });
+        }
         while started.elapsed() < opts.workload {
             std::thread::sleep(Duration::from_millis(100));
         }
@@ -608,6 +963,7 @@ pub fn larger_than_memory(opts: &LtmOptions, live: &(dyn Fn() -> i128 + Sync)) -
     });
     let c = |i: usize| counters[i].load(Ordering::Relaxed);
     report.workload = (c(0), [c(1), c(2), c(3)], [c(4), c(5), c(6), c(7)], c(8));
+    report.third_reader = [c(9), c(10), c(11)];
     report.commit_latency = quantiles(latencies.into_inner().expect("latencies"));
     let lsm1 = engine.lsm_stats();
     report.stalls = (
@@ -631,13 +987,16 @@ pub fn larger_than_memory(opts: &LtmOptions, live: &(dyn Fn() -> i128 + Sync)) -
         next_key.load(Ordering::Relaxed),
     );
     report.run_bytes = (status.run_bytes, dir_bytes(&opts.dir, ".run", ""));
-    println!("workload: {:?}", report.workload);
+    println!(
+        "workload: {:?}, third reader {:?}",
+        report.workload, report.third_reader
+    );
 
-    // Stage 2: drop without a final checkpoint, reopen (replay of the WAL tail), sampled
+    // Stage 3: drop without a final checkpoint, reopen (replay of the WAL tail), sampled
     // every 10 ms.
     drop(engine);
     assert!(executor.panics().is_empty(), "{:?}", executor.panics());
-    sampler.stage.store(2, Ordering::Relaxed);
+    sampler.stage.store(REOPEN as u64, Ordering::Relaxed);
     let wal_bytes = dir_bytes(&opts.dir, "", "wal-");
     done.store(false, Ordering::Release);
     let executor = ThreadExecutor::new();
@@ -646,7 +1005,7 @@ pub fn larger_than_memory(opts: &LtmOptions, live: &(dyn Fn() -> i128 + Sync)) -
         let _stop = SetOnDrop(&done);
         s.spawn(move || {
             while !done_ref.load(Ordering::Acquire) {
-                sampler_ref.sample(None);
+                sampler_ref.sample(None, None);
                 std::thread::sleep(Duration::from_millis(10));
             }
         });
@@ -657,9 +1016,30 @@ pub fn larger_than_memory(opts: &LtmOptions, live: &(dyn Fn() -> i128 + Sync)) -
     });
     report.reopen = (started.elapsed(), wal_bytes);
     println!("reopen: {:?}", report.reopen);
+    let builds = |e: &Engine| {
+        e.projection_stats().builds.load(Ordering::Relaxed)
+            + e.index_stats().builds.load(Ordering::Relaxed)
+    };
+    if opts.representations {
+        let r = engine.recovery_report();
+        report.reopen_loaded = (
+            r.derived_loaded.len(),
+            builds(&engine),
+            r.derived_rebuilt
+                .iter()
+                .map(|(k, why)| format!("{k:?}: {why}"))
+                .collect(),
+        );
+        println!("reopen with representations: {:?}", report.reopen_loaded);
+        assert_eq!(
+            (report.reopen_loaded.0, report.reopen_loaded.1),
+            (2, 0),
+            "the reopen loads both representations and builds none"
+        );
+    }
 
-    // Stage 3: full verification against the digest, and a full `RowId` scan.
-    sampler.stage.store(3, Ordering::Relaxed);
+    // Stage 4: full verification against the digest, and a full `RowId` scan.
+    sampler.stage.store(VERIFY as u64, Ordering::Relaxed);
     done.store(false, Ordering::Release);
     let started = Instant::now();
     let keys = report.end.1;
@@ -668,7 +1048,7 @@ pub fn larger_than_memory(opts: &LtmOptions, live: &(dyn Fn() -> i128 + Sync)) -
         let _stop = SetOnDrop(&done);
         s.spawn(move || {
             while !done_ref.load(Ordering::Acquire) {
-                sampler_ref.sample(metadata(engine_ref));
+                sampler_ref.sample(metadata(engine_ref), reps(engine_ref));
                 std::thread::sleep(Duration::from_secs(1));
             }
         });
@@ -709,6 +1089,16 @@ pub fn larger_than_memory(opts: &LtmOptions, live: &(dyn Fn() -> i128 + Sync)) -
                 some => after = some,
             }
         }
+        if let Some((p, i)) = ids {
+            let started = Instant::now();
+            let (rows, values, index_rows) = verify_representations(&engine, &digest, p, i, keys);
+            report.verified_reps = (rows, values, index_rows, builds(&engine), started.elapsed());
+            assert_eq!(rows, present_rows, "the projection holds every present key");
+            assert_eq!(
+                index_rows, present_rows,
+                "the index holds every present key"
+            );
+        }
         done.store(true, Ordering::Release);
         (keys, present_rows, scanned)
     });
@@ -718,6 +1108,8 @@ pub fn larger_than_memory(opts: &LtmOptions, live: &(dyn Fn() -> i128 + Sync)) -
     );
     report.verified = (checked, rows_present, scanned, started.elapsed());
     report.heap_max = std::array::from_fn(|i| sampler.max[i].load(Ordering::Relaxed));
+    report.rep_bytes_max = std::array::from_fn(|i| sampler.rep_max[i].load(Ordering::Relaxed));
+    report.ceiling = sampler.ceiling;
     report.heap_violations = (
         sampler.violations.load(Ordering::Relaxed),
         sampler.samples.load(Ordering::Relaxed),
