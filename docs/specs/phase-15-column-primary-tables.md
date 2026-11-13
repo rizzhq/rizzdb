@@ -596,7 +596,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer
 | 2a | `TableStorage::Column` (tag 3, codec, `is_lsm`), `RowStorage::Column`, `column_primary_tables`, `NEXDB_STORAGE`, every site under "Storage selection"; the LSM authority with the column format (create, open, flush, compaction, spills); model differential and authority equivalence with column tables | Exit 2 (row interface), 9 (selection); `NEXDB_STORAGE=column cargo nextest run --workspace` passes | 1b | Reviewed | `70bb3bf`; review: commit "item 2a review fixes" |
 | 2b | Parametrized suites with column tables, mixed databases (differential, recovery matrix), crash at every operation of a column flush, compaction, checkpoint and recovery with spill | Exit 3 (crash at every operation), 9 (mixed) | 2a | Pending | |
 | 3a | `Authority::column_scan`, `ColumnScan` (default; LSM columnar merge with zone skipping, the debug check, `BlockCache::peek`, `DeltaRoot::value` public; stats), the fault wrapper; the columnar-scan proptest without overlay | Exit 2 (columnar), 5 (zone skipping) | 2a | Implemented | commit "Phase 15 item 3a" |
-| 3b | `Txn::scan_table_columns` with the overlay, `AccessPath::TableColumns`, planner rules, EXPLAIN, `Reader` and `exec.rs`, query differential | Exit 2 (overlay, query differential), 5 (functional) | 3a | Pending | |
+| 3b | `Txn::scan_table_columns` with the overlay, `AccessPath::TableColumns`, planner rules, EXPLAIN, `Reader` and `exec.rs`, query differential | Exit 2 (overlay, query differential), 5 (functional) | 3a | Implemented | commit "Phase 15 item 3b" |
 | 4 | Harnesses: crash loop, latency and write amplification `--storage column`, process kill over `RowStorage`, 4× run `--storage column` with the fourth reader and the columnar verification, `column-scan` experiment; CI job `storage-column`; first measurement of every measured criterion with the estimate comparison | One run of each with figures and the comparison recorded | 2b, 3b | Pending | |
 | 5 | Campaign and close: crash loop 20/20 × seeds 1–10, process kill, representations on column tables, final measurements × 3, `docs/experiments/phase-15-results.md`, spec results and retro, P1 plan (the representation-paging move to P2) and README | Exit 3–9 | 4 | Pending | |
 
@@ -721,6 +721,30 @@ agent judgment (delegated 2026-11-13).
   reference's `scan` projected and filtered after every step, at three snapshots, for three
   column sets, four filters (one excluding every zone) and chunk sizes 1, 3 and 1 000; the
   zone-exclusion test above.
+
+**Item 3b** (`scan_table_columns`, planner). Each point below is decided by agent judgment
+(delegated 2026-11-13).
+
+- **`Txn::scan_table_columns`** reads the authority's scan in chunks of `work_batch`, drops the
+  committed rows the write set holds for the table and merges the own `Insert`/`Update` rows
+  that pass the filter in `RowId` order; output columns are plain (`push_from` keeps a chunk's
+  values without re-decoding).
+- **Planner** as specified: key equality → point lookup, key range → `RowRange` (column tables
+  only; LSM and reference tables keep the Phase 6 order), index equality, covering projection,
+  else `TableColumns` with the first non-Json conjunct pushed down. A forced `Column` on a
+  column table without a covering projection plans `TableColumns`; `AccessPath::TableColumns`
+  is forceable on every table (the default `column_scan`). `Plan::on_rows` (the automatic
+  fallback) plans `TableColumns` on a column table unless the key answers. EXPLAIN prints
+  `TableColumnsScan <table>` with the pushdown. `pushdown_of` is shared with the projection
+  path. `Reader::scan_table_columns` and `exec.rs`'s `Scan::TableColumns` arm added.
+- **Tests:** the query differential runs every query also through the forced `TableColumns`
+  path (equal to the row path on reference, LSM and column tables, own writes included: 9 457
+  queries in the column suite alone) and a new suite on column tables
+  (`queries_match_the_reference_on_column_tables`, 1 500 seeds; the automatic planner chose
+  `TableColumns` 189 times there, so its assertion is > 100: projections and indexes win the
+  rest); `column_table_planner_rules_and_explain` (each rule, the forced paths, EXPLAIN, an LSM
+  table through the forced `TableColumns`); `scan_table_columns_overlays_own_writes_on_every_storage`
+  (updates into and out of the filter range, a delete, inserts, on three storages).
 
 ## Review log
 

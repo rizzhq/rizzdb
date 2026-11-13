@@ -538,3 +538,76 @@ fn index_scans_drop_only_the_answered_conjunct() {
         "COUNT(*) reads no column"
     );
 }
+
+/// Phase 15 planner rules for a column-primary table (no projection): a key equality is a
+/// point lookup, a key range a key-tree seek, everything else the table-columns scan with its
+/// pushdown; a forced `Column` path uses it; a forced `TableColumns` path works on every table;
+/// every path equals the reference evaluator.
+#[test]
+fn column_table_planner_rules_and_explain() {
+    let e = Engine::create(
+        Arc::new(SimVfs::new(2)),
+        EngineConfig {
+            row_storage: nexdb_txn::RowStorage::Column,
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
+    e.create_table(items_table()).unwrap();
+    let mut tx = e.begin();
+    for (id, cat, v) in [
+        (1, "books", Some(10.0)),
+        (2, "toys", None),
+        (3, "books", Some(5.0)),
+    ] {
+        tx.insert(T, row(id, cat, v)).unwrap();
+    }
+    tx.commit().unwrap();
+    let q = Query::table("items");
+    assert_eq!(
+        plan_text(&e, &q.clone().filter(col("id").eq(lit(2)))),
+        "Project [id, category, value, payload]\n  Filter (id = 2)\n    RowPointLookup items key=2\n"
+    );
+    assert_eq!(
+        plan_text(&e, &q.clone().filter(col("id").ge(lit(2)))),
+        "Project [id, category, value, payload]\n  Filter (id >= 2)\n    RowRangeScan items range=[2, +∞)\n"
+    );
+    let agg = q
+        .clone()
+        .filter(col("value").gt(lit(1.0)))
+        .group_by(["category"])
+        .agg(sum("value"));
+    assert_eq!(
+        plan_text(&e, &agg),
+        "HashAggregate group=[category] aggs=[sum(value)]\n  Filter (value > 1.0)\n    TableColumnsScan items pushdown=value in (1.0, +∞)\n"
+    );
+    assert_eq!(
+        plan_text(&e, &agg.clone().force_access_path(AccessPath::Column)),
+        "HashAggregate group=[category] aggs=[sum(value)]\n  Filter (value > 1.0)\n    TableColumnsScan items pushdown=value in (1.0, +∞) (forced)\n"
+    );
+    let tx = e.begin();
+    let def = tx.table_def(T).unwrap();
+    for query in [agg.clone(), q.clone().select(["id", "category"])] {
+        let expected = evaluate(&query.bind(&def).unwrap(), tx.scan(T).unwrap()).unwrap();
+        for force in [
+            None,
+            Some(AccessPath::Row),
+            Some(AccessPath::Column),
+            Some(AccessPath::TableColumns),
+        ] {
+            let mut forced = query.clone();
+            forced.force = force;
+            matches(&expected, &execute(&tx, &forced).unwrap())
+                .unwrap_or_else(|m| panic!("{force:?}: {m}"));
+        }
+    }
+    // A forced `TableColumns` on an LSM table (the default `column_scan` over `scan_chunk`).
+    let lsm = engine();
+    let mut forced = agg.clone();
+    forced.force = Some(AccessPath::TableColumns);
+    assert!(plan_text(&lsm, &forced).contains("TableColumnsScan items"));
+    let tx = lsm.begin();
+    let def = tx.table_def(T).unwrap();
+    let expected = evaluate(&forced.bind(&def).unwrap(), tx.scan(T).unwrap()).unwrap();
+    matches(&expected, &execute(&tx, &forced).unwrap()).unwrap();
+}

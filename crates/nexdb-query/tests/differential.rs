@@ -42,7 +42,9 @@ struct Stats {
     auto_fallbacks: usize,
     /// Queries also run through a read-only view (`ReadTxn`) at the same snapshot.
     read_views: usize,
-    auto_paths: [usize; 3],
+    auto_paths: [usize; 4],
+    /// Phase 15: queries answered by the forced table-columns scan (every table).
+    table_columns: usize,
     merged_scans: usize,
     post_compaction_scans: usize,
     pruned_scans: usize,
@@ -62,6 +64,10 @@ fn run_query(engine: &Engine, txn: &Txn<'_>, query: &Query, stats: &mut Stats) -
     stats.queries += 1;
     stats.errors += usize::from(row.is_err());
     let ts = txn.snapshot().read_ts;
+    // Phase 15: the table-columns scan answers on every storage, overlay included.
+    let by_columns = execute_traced(txn, &forced(AccessPath::TableColumns)).map(|(r, _)| r);
+    assert_eq!(by_columns, row, "TableColumns at {ts}: {query:?}");
+    stats.table_columns += 1;
     for path in [AccessPath::Column, AccessPath::Index] {
         let q = forced(path);
         // Applicability is decided by the planner alone.
@@ -234,6 +240,57 @@ fn queries_match_the_reference_on_every_path() {
         assert!(
             actual >= minimum,
             "coverage: {name} = {actual}, expected at least {minimum}"
+        );
+    }
+}
+
+/// Phase 15 exit criteria 2 and 5: the same suite on column-primary tables (tiny settings: column
+/// blocks of 16 entries or 1 KiB); the automatic planner answers through the table-columns
+/// scan where no projection covers, and a forced `Column` path is always available.
+#[test]
+fn queries_match_the_reference_on_column_tables() {
+    let cfg = HistoryConfig {
+        gc_ratio: 0.05,
+        projection_ratio: 0.2,
+        index_ratio: 0.2,
+        query_ratio: 0.3,
+        ..HistoryConfig::default()
+    };
+    let stats = Rc::new(RefCell::new(Stats::default()));
+    seed::for_each_seed(1_500, |s| {
+        let ops = generate(s, &cfg);
+        let expected = execute(&mut Model::new(), &ops);
+        let engine_config = EngineConfig {
+            row_storage: nexdb_txn::RowStorage::Column,
+            ..config()
+        };
+        let engine = Engine::create(Arc::new(SimVfs::new(s)), engine_config).unwrap();
+        let mut target = common::EngineTarget::new(&engine);
+        let st = stats.clone();
+        let e = &engine;
+        target.query_hook = Some(Box::new(move |txn, q| {
+            run_query(e, txn, q, &mut st.borrow_mut())
+        }));
+        let actual = execute(&mut target, &ops);
+        for (i, (a, b)) in actual.iter().zip(&expected).enumerate() {
+            if let Err(m) = result_matches(b, a) {
+                panic!("seed {s} op {i}: {:?}: {m}", ops[i]);
+            }
+        }
+    });
+    let st = stats.borrow();
+    eprintln!("{st:#?}");
+    if seed::env_seed().is_none() {
+        assert!(st.queries > 2_000, "queries: {}", st.queries);
+        assert!(
+            st.auto_paths[AccessPath::TableColumns as usize] > 100,
+            "auto on the table-columns path: {:?}",
+            st.auto_paths
+        );
+        assert!(
+            st.column.answered > 500,
+            "forced Column answered: {:?}",
+            st.column
         );
     }
 }
