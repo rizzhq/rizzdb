@@ -42,3 +42,9 @@ introduces.
 ## Consequences
 
 - Every persisted format stores `ColumnId`s and a schema version.
+
+## Amendment note (Phase 15 spec, 2026-11-13)
+
+A column-format run block records its slot count; a run may hold blocks of different slot
+counts, and a reader returns a slot missing from a block as the column's default (defined with
+the DDL part in Phase 16). NOT NULL applies to the slots a block holds.

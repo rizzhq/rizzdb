@@ -54,3 +54,12 @@ P0 row store directly (RFC 0001, review question 6).
 - Two authority implementations share one test suite and the crash loop.
 - The P0 row store becomes the reference implementation, not production code.
 - Multiple partitions per table (and cross-partition key uniqueness) are deferred.
+
+## Amendment note (Phase 15 spec, 2026-11-13)
+
+The trait gains `column_scan(ts, columns, filter) -> Box<dyn ColumnScan>` with a default over
+`scan_chunk` (projection and filtering), so a columnar read works on every table; the LSM
+authority implements it for column-format runs. `AccessPath::TableColumns` forces it. A third
+table storage, `TableStorage::Column` (catalog tag 3), is an LSM table with column-format row
+runs (ADR 0015 as rewritten); like LSM tables it is `Unsupported` in an engine configured for
+references only.

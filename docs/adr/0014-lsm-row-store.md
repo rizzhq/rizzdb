@@ -138,3 +138,12 @@ an earlier incarnation, and the keep is capped: an entry holding back at least `
 max(checkpoint_wal_bytes / 2, F)` of WAL is turned `rebuild-required`, so help checkpoints
 without an executor never let a representation hold the WAL without limit. The helper's cost is then the
 table part of the checkpoint, as before Phase 14.
+
+### Amendment note (Phase 15 spec, 2026-11-13)
+
+Run header byte 17 (the first padding byte) is the **block format**: 0 entries (every 13b run),
+1 columns (the row tree of a column-primary table, ADR 0015). Footer bytes 24–28 (reserved, zero
+in 13b) hold the length of a column run's **zone block**, which lies between the properties and
+the footer and is covered by `meta_crc`. The key tree stays in the entries format. A cached
+column block keeps its raw bytes and materializes rows lazily after a whole-block check at
+insert; its charge is fixed at insert as an upper bound (Phase 15 spec, decision 9).
