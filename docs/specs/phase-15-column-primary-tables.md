@@ -593,7 +593,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer
 | --- | --- | --- | --- | --- | --- |
 | 1a | `nexdb-lsm`: column block codec (`BlockFormat`, `ColumnSpec`, byte packer, encode, `RawColumnBlock`, `decode_keys`, `decode_column`, the full check with rank and offset arrays, zones and `Zone::may_match`), the block-local rules (C2 but `schema_columns`, C3, C4 without the index, C5–C11) | Codec proptests, zone tests (rounding must-fail), one crafted block per rule and per canonical clause | — | Reviewed | `c42d593`; review: commit "items 1a–1b review fixes" |
 | 1b | `nexdb-lsm`: run format (header byte 17, footer `zones_len`, zone block, C1, C12), `RunWriter` and `RunHandle` with the format, lazy-row column `Block` in the cache, `RunOptions`/`CompactionConfig`/`FlushJob` plumbing, `max_block_entries`, `column_block_bytes` | Exit 1 run tests; 13b run tests unchanged; lazy-row proptest | 1a | Reviewed | `25943ea`; review: commit "items 1a–1b review fixes" |
-| 2a | `TableStorage::Column` (tag 3, codec, `is_lsm`), `RowStorage::Column`, `column_primary_tables`, `NEXDB_STORAGE`, every site under "Storage selection"; the LSM authority with the column format (create, open, flush, compaction, spills); model differential and authority equivalence with column tables | Exit 2 (row interface), 9 (selection); `NEXDB_STORAGE=column cargo nextest run --workspace` passes | 1b | Implemented | commit "Phase 15 item 2a" |
+| 2a | `TableStorage::Column` (tag 3, codec, `is_lsm`), `RowStorage::Column`, `column_primary_tables`, `NEXDB_STORAGE`, every site under "Storage selection"; the LSM authority with the column format (create, open, flush, compaction, spills); model differential and authority equivalence with column tables | Exit 2 (row interface), 9 (selection); `NEXDB_STORAGE=column cargo nextest run --workspace` passes | 1b | Reviewed | `70bb3bf`; review: commit "item 2a review fixes" |
 | 2b | Parametrized suites with column tables, mixed databases (differential, recovery matrix), crash at every operation of a column flush, compaction, checkpoint and recovery with spill | Exit 3 (crash at every operation), 9 (mixed) | 2a | Pending | |
 | 3a | `Authority::column_scan`, `ColumnScan` (default; LSM columnar merge with zone skipping, the debug check, `BlockCache::peek`, `DeltaRoot::value` public; stats), the fault wrapper; the columnar-scan proptest without overlay | Exit 2 (columnar), 5 (zone skipping) | 2a | Pending | |
 | 3b | `Txn::scan_table_columns` with the overlay, `AccessPath::TableColumns`, planner rules, EXPLAIN, `Reader` and `exec.rs`, query differential | Exit 2 (overlay, query differential), 5 (functional) | 3a | Pending | |
@@ -750,6 +750,15 @@ agent judgment (delegated 2026-11-13).
 | 1a, 1b | agent code review | L3 (low) `push_column` cloned the file name per entry | Fixed: errors built only on the error path (`poison`) |
 | 1a, 1b | agent code review | L4 (low) C4's index checks duplicated between `read_block` and `check_keys` | Fixed: one `check_bounds` |
 | 1a, 1b | agent code review | L5 (low) the block size estimate left out the directory, FOR headers and per-slot headers, and the writer's per-entry measure differed from the builder's | Fixed: `empty_estimate` counts them; `entry_estimate` is the one measure used by both |
+| 2a | agent code review | H1 (high) `testing::manifest_contents` opened runs with `RunHandle::open` (entries), so every install check of a column table failed at C1 (`testing.rs` `lsm_rows`) | Fixed (commit "item 2a review fixes"): `open_format` with the table's `block_format`; test `crash_loop_recovers_every_time_with_column_tables` (3 000 rows, 4 iterations) |
+| 2a | agent code review | M1 (medium) `recovery --storage column` measured LSM tables (`recovery_loaded_vs_rebuilt` hard-coded `Lsm`) | Fixed: the storage is passed through (`Lsm` or `Column`) |
+| 2a | agent code review | M2 (medium) a full-state entry of an LSM/column table under a reference engine gave `CheckpointCorrupted`, not `Unsupported` | Fixed: `Unsupported` first, as for an LSM entry |
+| 2a | agent code review | M3 (medium) `create_table` returned `Unsupported` before the schema and duplicate-name checks | Fixed: the reference-engine refusal after `validate` and `TableExists` |
+| 2a | agent code review | L1 (low) `lsm_unsupported`'s doc attached to `component_mismatch` | Fixed |
+| 2a | agent code review | L2 (low) the new unit test sat under the old test's doc comment | Fixed: each test has its own doc |
+| 2a | agent code review | L3 (low) the column differential test sat under the reference test's doc comment | Fixed |
+| 2a | agent code review | L4 (low) flush and compaction derived the column block settings twice | Fixed: `compaction()` takes them from `tuning_options` (the format is an `Arc`, cloned cheaply) |
+| 2a | agent code review | L5 (low) `LsmAuthority::open`'s doc named `RunHandle::open` | Fixed: `open_format` with the table's format |
 
 ## Retro
 

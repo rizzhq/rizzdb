@@ -239,9 +239,10 @@ fn representation_bytes_match_the_allocator() {
 /// with the large-D tail the loaded open settles the dirty rows.
 #[test]
 fn loaded_recovery_runs_complete_at_small_scale() {
-    let r = nexdb_bench::crash::recovery_loaded_vs_rebuilt(5_000, 0, 1);
+    let r = nexdb_bench::crash::recovery_loaded_vs_rebuilt(5_000, 0, 1, nexdb_txn::RowStorage::Lsm);
     assert_eq!(r.rebuilt.builds, 2, "{r:?}");
     assert_eq!(r.rebuilt.rebuilt.len(), 2, "{r:?}");
-    let r = nexdb_bench::crash::recovery_loaded_vs_rebuilt(5_000, 2_000, 1);
+    let r =
+        nexdb_bench::crash::recovery_loaded_vs_rebuilt(5_000, 2_000, 1, nexdb_txn::RowStorage::Lsm);
     assert!(r.loaded.settle.0 > 0, "dirty rows settled: {r:?}");
 }
