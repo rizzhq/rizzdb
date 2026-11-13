@@ -591,8 +591,8 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer
 
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
-| 1a | `nexdb-lsm`: column block codec (`BlockFormat`, `ColumnSpec`, byte packer, encode, `RawColumnBlock`, `decode_keys`, `decode_column`, the full check with rank and offset arrays, zones and `Zone::may_match`), the block-local rules (C2 but `schema_columns`, C3, C4 without the index, C5–C11) | Codec proptests, zone tests (rounding must-fail), one crafted block per rule and per canonical clause | — | Implemented | `c42d593` |
-| 1b | `nexdb-lsm`: run format (header byte 17, footer `zones_len`, zone block, C1, C12), `RunWriter` and `RunHandle` with the format, lazy-row column `Block` in the cache, `RunOptions`/`CompactionConfig`/`FlushJob` plumbing, `max_block_entries`, `column_block_bytes` | Exit 1 run tests; 13b run tests unchanged; lazy-row proptest | 1a | Implemented | commit "Phase 15 item 1b" |
+| 1a | `nexdb-lsm`: column block codec (`BlockFormat`, `ColumnSpec`, byte packer, encode, `RawColumnBlock`, `decode_keys`, `decode_column`, the full check with rank and offset arrays, zones and `Zone::may_match`), the block-local rules (C2 but `schema_columns`, C3, C4 without the index, C5–C11) | Codec proptests, zone tests (rounding must-fail), one crafted block per rule and per canonical clause | — | Reviewed | `c42d593`; review: commit "items 1a–1b review fixes" |
+| 1b | `nexdb-lsm`: run format (header byte 17, footer `zones_len`, zone block, C1, C12), `RunWriter` and `RunHandle` with the format, lazy-row column `Block` in the cache, `RunOptions`/`CompactionConfig`/`FlushJob` plumbing, `max_block_entries`, `column_block_bytes` | Exit 1 run tests; 13b run tests unchanged; lazy-row proptest | 1a | Reviewed | `25943ea`; review: commit "items 1a–1b review fixes" |
 | 2a | `TableStorage::Column` (tag 3, codec, `is_lsm`), `RowStorage::Column`, `column_primary_tables`, `NEXDB_STORAGE`, every site under "Storage selection"; the LSM authority with the column format (create, open, flush, compaction, spills); model differential and authority equivalence with column tables | Exit 2 (row interface), 9 (selection); `NEXDB_STORAGE=column cargo nextest run --workspace` passes | 1b | Pending | |
 | 2b | Parametrized suites with column tables, mixed databases (differential, recovery matrix), crash at every operation of a column flush, compaction, checkpoint and recovery with spill | Exit 3 (crash at every operation), 9 (mixed) | 2a | Pending | |
 | 3a | `Authority::column_scan`, `ColumnScan` (default; LSM columnar merge with zone skipping, the debug check, `BlockCache::peek`, `DeltaRoot::value` public; stats), the fault wrapper; the columnar-scan proptest without overlay | Exit 2 (columnar), 5 (zone skipping) | 2a | Pending | |
@@ -709,6 +709,16 @@ agent judgment (delegated 2026-11-13).
 | spec | agent review 2 | 15-40 (low) overlay wording | "every `RowId` the write set holds for the table" |
 | spec | agent review 2 | 15-41 (low) ADR 0015 "Accepted" before the spec is approved; decision log wording | ADR status "Proposed (rewritten)" until approval; log row 10 reworded |
 | spec | agent review 2 | 15-42 (low) items 2 and 3 too large; the full-suite column run too late; warm or cold measurement | Items 2a/2b and 3a/3b; `NEXDB_STORAGE=column` nextest in 2a; criterion 5 warm |
+| 1a, 1b | agent code review | H1 (high) `read_raw` did not check the block's slot count against the format, so `decode_column` could index past the directory (`run.rs` `read_raw`) | Fixed (commit "items 1a–1b review fixes"): C2 slot check in `read_raw` |
+| 1a, 1b | agent code review | M1 (medium) C2's run context (`schema_columns`) never checked | Fixed: `open_format` rejects a column run whose `schema_columns` differs from the format's column count (C2); test |
+| 1a, 1b | agent code review | M2 (medium) `parse_for` accepted a wrapping `base + delta` (non-canonical) | Fixed: overflow rejected as C5; crafted test |
+| 1a, 1b | agent code review | M3 (medium) `metadata_bytes` under-counted pinned zones | Fixed: the boxed zone slices, one `Zone` per zoned column and their Text bounds |
+| 1a, 1b | agent code review | M4 (medium) the whole-block check allocated every value (decision 9 says without allocating); the charge re-decoded plain Text | Fixed: values built only for a zone check or a column decode; plain Text validated in place (`text_check`); the charge reads lengths (`text_len`) |
+| 1a, 1b | agent code review | L1 (low) `decode_column` decoded each value twice | Fixed: `check_slot_values` returns the values the column is built from |
+| 1a, 1b | agent code review | L2 (low) flush and compaction encoded rows to `put_row` for the column writer to decode again | Fixed: `RunWriter::push_value` takes the decoded value (a column run uses the row directly); flush and compaction call it; test: the same bytes as `push` |
+| 1a, 1b | agent code review | L3 (low) `push_column` cloned the file name per entry | Fixed: errors built only on the error path (`poison`) |
+| 1a, 1b | agent code review | L4 (low) C4's index checks duplicated between `read_block` and `check_keys` | Fixed: one `check_bounds` |
+| 1a, 1b | agent code review | L5 (low) the block size estimate left out the directory, FOR headers and per-slot headers, and the writer's per-entry measure differed from the builder's | Fixed: `empty_estimate` counts them; `entry_estimate` is the one measure used by both |
 
 ## Retro
 

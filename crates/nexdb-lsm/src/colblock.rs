@@ -216,6 +216,11 @@ fn parse_for<'a>(bytes: &'a [u8], count: usize, what: &str) -> Result<(For<'a>, 
         if width_of(max) != width {
             return Err(format!("C5: {what}: width {width} not minimal"));
         }
+        if base.checked_add(max).is_none() {
+            return Err(format!(
+                "C5: {what}: base + delta overflows (base not the minimum)"
+            ));
+        }
     }
     Ok((f, 9 + len))
 }
@@ -362,6 +367,18 @@ impl Zone {
             (Bound::Excluded(l), Some(max)) => cmp(max, l).is_none_or(|o| o == Ordering::Greater),
         };
         above && below
+    }
+
+    /// Heap bytes outside the struct (Text bounds).
+    pub fn heap_bytes(&self) -> usize {
+        [&self.min, &self.max]
+            .into_iter()
+            .flatten()
+            .map(|v| match v {
+                ZoneValue::Bytes(b) => b.len(),
+                _ => 0,
+            })
+            .sum()
     }
 
     fn encode(&self, out: &mut Vec<u8>) {
@@ -526,14 +543,29 @@ impl ColumnBlockBuilder {
     /// An empty builder for a table of `specs`.
     pub fn new(specs: Arc<[ColumnSpec]>) -> Self {
         let slots = vec![Vec::new(); specs.len()];
+        let estimate = Self::empty_estimate(specs.len());
         Self {
             specs,
             sequences: Vec::new(),
             ts: Vec::new(),
             puts: Vec::new(),
             slots,
-            estimate: COUNTS_LEN + 4,
+            estimate,
         }
+    }
+
+    /// The fixed bytes of a block of `s` slots: counts, directory, the two FOR headers, the
+    /// trailer, and per slot its encoding byte and a FOR or dictionary header.
+    fn empty_estimate(s: usize) -> usize {
+        COUNTS_LEN + (3 + s) * DIR_ENTRY_LEN + 2 * 9 + 4 + s * (1 + 9)
+    }
+
+    /// The estimated encoded bytes one entry adds (the writer's block bound uses the same
+    /// measure as [`ColumnBlockBuilder::estimated_bytes`]).
+    pub fn entry_estimate(row: Option<&Row>) -> usize {
+        17 + row.map_or(0, |r| {
+            r.values().iter().map(value_estimate).sum::<usize>() + r.values().len().div_ceil(8)
+        })
     }
 
     /// Entries pushed.
@@ -585,15 +617,13 @@ impl ColumnBlockBuilder {
                 }
             }
             for (slot, v) in self.slots.iter_mut().zip(values) {
-                self.estimate += value_estimate(v);
                 slot.push(v.clone());
             }
-            self.estimate += self.specs.len().div_ceil(8);
         }
+        self.estimate += Self::entry_estimate(row);
         self.sequences.push(sequence);
         self.ts.push(ts.get());
         self.puts.push(row.is_some());
-        self.estimate += 17;
         Ok(())
     }
 
@@ -648,7 +678,7 @@ impl ColumnBlockBuilder {
         for slot in &mut self.slots {
             slot.clear();
         }
-        self.estimate = COUNTS_LEN + 4;
+        self.estimate = Self::empty_estimate(s);
         (out, zones)
     }
 }
@@ -869,6 +899,22 @@ impl RawColumnBlock {
         spec: ColumnSpec,
         zone: Option<&Zone>,
     ) -> Result<SlotIndex, String> {
+        self.check_slot_values(c, spec, zone, false)
+            .map(|(index, _)| index)
+    }
+
+    /// [`RawColumnBlock::check_slot`], also returning the slot's non-NULL values when `keep`
+    /// (one decode serves the check and the column, code review of items 1a–1b). Values are
+    /// built only when kept or needed for the zone check; otherwise plain Text is validated
+    /// without allocating.
+    fn check_slot_values(
+        &self,
+        c: usize,
+        spec: ColumnSpec,
+        zone: Option<&Zone>,
+        keep: bool,
+    ) -> Result<(SlotIndex, Vec<Value>), String> {
+        let collect = keep || zone.is_some();
         let p = self.p;
         let bytes = self.section(3 + c);
         let what = |m: String| format!("slot {c}: {m}");
@@ -916,12 +962,19 @@ impl RawColumnBlock {
             q,
             data_at: 1 + vlen,
         };
-        let mut values: Vec<Value> = Vec::with_capacity(q);
+        let mut values: Vec<Value> = Vec::with_capacity(if collect { q } else { 0 });
+        let mut push = |v: Value| {
+            if collect {
+                values.push(v);
+            }
+        };
         let consumed = match enc {
             ENC_FOR => {
                 let (f, used) = parse_for(data, q, "Int64")?;
-                for i in 0..q {
-                    values.push(Value::Int64((f.get(i) ^ (1 << 63)) as i64));
+                if collect {
+                    for i in 0..q {
+                        push(Value::Int64((f.get(i) ^ (1 << 63)) as i64));
+                    }
                 }
                 used
             }
@@ -935,7 +988,7 @@ impl RawColumnBlock {
                     if f.get().to_bits() != bits {
                         return Err(what("C9: non-canonical float".into()));
                     }
-                    values.push(Value::Float64(f));
+                    push(Value::Float64(f));
                 }
                 8 * q
             }
@@ -948,7 +1001,7 @@ impl RawColumnBlock {
                     return Err(what("C8: bool padding".into()));
                 }
                 for i in 0..q {
-                    values.push(Value::Bool(bit(b, i)));
+                    push(Value::Bool(bit(b, i)));
                 }
                 len
             }
@@ -959,9 +1012,13 @@ impl RawColumnBlock {
                 let mut at = 0;
                 for _ in 0..q {
                     index.offsets.push(u32::try_from(at).expect("fits"));
-                    let (v, used) = text_value(&data[at..], spec.data_type).map_err(what)?;
-                    values.push(v);
-                    at += used;
+                    if collect {
+                        let (v, used) = text_value(&data[at..], spec.data_type).map_err(what)?;
+                        push(v);
+                        at += used;
+                    } else {
+                        at += text_check(&data[at..], spec.data_type).map_err(what)?;
+                    }
                 }
                 at
             }
@@ -1004,7 +1061,9 @@ impl RawColumnBlock {
                         .filter(|c| *c < k)
                         .ok_or_else(|| what(format!("C7: code {code} ≥ {k}")))?;
                     used_codes[code] = true;
-                    values.push(index.dict[code].clone());
+                    if collect {
+                        push(index.dict[code].clone());
+                    }
                 }
                 if used_codes.iter().any(|u| !u) {
                     return Err(what("C7: unused dictionary entry".into()));
@@ -1023,7 +1082,19 @@ impl RawColumnBlock {
                 return Err(what("C11: zone differs from the values".into()));
             }
         }
-        Ok(index)
+        Ok((index, values))
+    }
+
+    /// The byte length of plain Text or Json value `j` of a checked slot (a cached block's
+    /// charge, without materializing the value).
+    pub fn text_len(&self, c: usize, index: &SlotIndex, j: usize) -> usize {
+        let r = index.ranks[j];
+        if r == u16::MAX || index.encoding != ENC_PLAIN {
+            return 0;
+        }
+        let data = &self.section(3 + c)[index.data_at..];
+        let at = index.offsets[usize::from(r)] as usize;
+        u32::from_le_bytes(data[at..at + 4].try_into().expect("checked")) as usize
     }
 
     /// The value of put `j` in slot `c`, through a checked slot's index.
@@ -1072,10 +1143,13 @@ impl RawColumnBlock {
         spec: ColumnSpec,
         zone: Option<&Zone>,
     ) -> Result<Column, String> {
-        let index = self.check_slot(c, spec, zone)?;
+        let (index, values) = self.check_slot_values(c, spec, zone, true)?;
         let mut col = Column::with_capacity(spec.data_type, self.p);
         for j in 0..self.p {
-            col.push(&self.value(c, &index, j));
+            match index.ranks[j] {
+                u16::MAX => col.push(&Value::Null),
+                r => col.push(&values[usize::from(r)]),
+            }
         }
         Ok(col)
     }
@@ -1102,6 +1176,11 @@ impl SlotIndex {
         2 * self.ranks.capacity()
             + 4 * self.offsets.capacity()
             + std::mem::size_of::<Value>() * self.dict.capacity()
+    }
+
+    /// Whether put `j` is NULL in this slot.
+    pub fn ranks_null(&self, j: usize) -> bool {
+        self.ranks[j] == u16::MAX
     }
 
     /// Non-NULL values.
@@ -1137,6 +1216,23 @@ fn text_value(bytes: &[u8], t: DataType) -> Result<(Value, usize), String> {
         _ => unreachable!("text value of a non-text type"),
     };
     Ok((v, 4 + len))
+}
+
+/// Checks one `(len: u32, bytes)` Text or Json value (C9) without building a `Value` for Text;
+/// returns its encoded length.
+fn text_check(bytes: &[u8], t: DataType) -> Result<usize, String> {
+    if t == DataType::Json {
+        return text_value(bytes, t).map(|(_, used)| used);
+    }
+    let len = bytes
+        .get(..4)
+        .map(|b| u32::from_le_bytes(b.try_into().expect("4")) as usize)
+        .ok_or_else(|| "C9: length truncated".to_owned())?;
+    let raw = bytes
+        .get(4..4 + len)
+        .ok_or_else(|| "C9: value truncated".to_owned())?;
+    std::str::from_utf8(raw).map_err(|_| "C9: invalid UTF-8".to_owned())?;
+    Ok(4 + len)
 }
 
 /// Distinct values of a plain section of `q` values (for the canonical choice).

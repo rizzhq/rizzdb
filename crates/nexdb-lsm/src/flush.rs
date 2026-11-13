@@ -20,9 +20,7 @@ use nexdb_log::manifest::RunRef;
 
 use crate::iter::{Mem, MemCursor};
 use crate::keylog::KeyLogRoot;
-use crate::run::{
-    MAX_BLOCK_ENTRIES, RunOptions, RunValue, RunWriter, Tree, encode_owner_value, encode_row_value,
-};
+use crate::run::{MAX_BLOCK_ENTRIES, RunOptions, RunWriter, Tree};
 
 /// Work of one step of a flush or a compaction.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -48,14 +46,6 @@ pub struct WriteStats {
     pub bytes_written: u64,
     /// Steps taken.
     pub steps: u64,
-}
-
-/// The encoded value of a put.
-pub(crate) fn encode_value(v: &RunValue) -> Vec<u8> {
-    match v {
-        RunValue::Row(row) => encode_row_value(row),
-        RunValue::Owner(o) => encode_owner_value(*o).to_vec(),
-    }
 }
 
 /// The error a step returns after an earlier step failed.
@@ -252,8 +242,7 @@ impl FlushJob {
                 }
                 let w = t.writer.as_mut().expect("created above");
                 let before = w.blocks_written();
-                let value = e.value.map(encode_value);
-                w.push(e.key, e.ts, value.as_deref())?;
+                w.push_value(e.key, e.ts, e.value)?;
                 self.stats.entries_written += 1;
                 let wrote = w.blocks_written() > before;
                 t.cursor.advance();

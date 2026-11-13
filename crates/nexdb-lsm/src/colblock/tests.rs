@@ -491,3 +491,22 @@ fn packing_round_trips_at_every_width() {
         }
     }
 }
+
+/// Code review of items 1a–1b: a FOR whose `base + delta` overflows is rejected (C5), so a
+/// wrapped encoding is not accepted as canonical.
+#[test]
+fn a_wrapping_for_is_rejected() {
+    let specs = [spec(DataType::Int64, false)];
+    // Two versions of one sequence: timestamps 9 and 8 (descending).
+    let rows: Vec<(u64, u64, Option<Row>)> = vec![
+        (1, 9, Some(Row::new(vec![Value::Int64(1)]))),
+        (1, 8, Some(Row::new(vec![Value::Int64(2)]))),
+    ];
+    let (mut b, _) = build(&specs, &rows);
+    let (off, len) = dir(&b, 1);
+    assert_eq!(len, 10, "two timestamps one bit apart");
+    // base u64::MAX, width 1, deltas [1, 0] → ts [0, MAX] wrapped.
+    b[off..off + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+    recrc(&mut b);
+    rejected(&specs, b, "C5");
+}
