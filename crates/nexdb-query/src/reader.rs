@@ -46,6 +46,13 @@ pub trait Reader {
     fn index_lookup(&self, i: IndexId, value: &Value) -> Result<Vec<(RowId, Row)>>;
     /// An index lookup as a batch of some table columns, in this order (Phase 7c spec).
     fn index_scan(&self, i: IndexId, value: &Value, columns: &[ColumnId]) -> Result<Batch>;
+    /// Phase 15: the table-columns scan (`Txn::scan_table_columns`).
+    fn scan_table_columns(
+        &self,
+        t: TableId,
+        columns: &[ColumnId],
+        filter: Option<&ValueRange>,
+    ) -> Result<Batch>;
     /// [`Reader::index_scan`] for the automatic planner: `NotCovered` at once, without the
     /// bounded wait a forced query makes for an index being rebuilt (Phase 11).
     fn try_index_scan(&self, i: IndexId, value: &Value, columns: &[ColumnId]) -> Result<Batch> {
@@ -96,6 +103,14 @@ impl Reader for Txn<'_> {
     }
     fn index_lookup(&self, i: IndexId, value: &Value) -> Result<Vec<(RowId, Row)>> {
         Txn::index_lookup(self, i, value)
+    }
+    fn scan_table_columns(
+        &self,
+        t: TableId,
+        columns: &[ColumnId],
+        filter: Option<&ValueRange>,
+    ) -> Result<Batch> {
+        Txn::scan_table_columns(self, t, columns, filter)
     }
     fn index_scan(&self, i: IndexId, value: &Value, columns: &[ColumnId]) -> Result<Batch> {
         Txn::index_scan(self, i, value, columns)

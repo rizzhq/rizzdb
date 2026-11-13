@@ -6,8 +6,8 @@ use std::ops::Bound;
 
 use nexdb_core::query::{AccessPath, BoundExpr, BoundQuery, CmpOp, Order, Query};
 use nexdb_core::{
-    ColumnId, DataType, Error, IndexDef, KeyRange, ProjectionDef, Result, TableDef, TableId, Value,
-    ValueRange,
+    ColumnId, DataType, Error, IndexDef, KeyRange, ProjectionDef, Result, TableDef, TableId,
+    TableStorage, Value, ValueRange,
 };
 
 use crate::reader::Reader;
@@ -41,6 +41,12 @@ pub enum Scan {
         /// The looked-up value.
         value: Value,
     },
+    /// Phase 15: the table authority's columnar scan of the needed columns, with an optional
+    /// one-column pushdown (the residual filter stays).
+    TableColumns {
+        /// Pushed-down range.
+        pushdown: Option<ValueRange>,
+    },
 }
 
 impl Scan {
@@ -50,6 +56,7 @@ impl Scan {
             Self::RowPoint { .. } | Self::RowRange { .. } | Self::RowFull => AccessPath::Row,
             Self::Column { .. } => AccessPath::Column,
             Self::Index { .. } => AccessPath::Index,
+            Self::TableColumns { .. } => AccessPath::TableColumns,
         }
     }
 }
@@ -178,11 +185,23 @@ fn column_scan(
     let projection = projections
         .iter()
         .find(|p| needed.iter().all(|c| p.columns.contains(c)))?;
-    let pushdown = conjuncts
+    let pushdown = pushdown_of(def, &projection.columns, conjuncts);
+    Some(Scan::Column {
+        projection: projection.clone(),
+        pushdown,
+    })
+}
+
+/// The pushdown of a columnar scan over `columns`: the first usable conjunct on one of them
+/// that is not Json (Phase 7b's rule).
+fn pushdown_of(
+    def: &TableDef,
+    columns: &[ColumnId],
+    conjuncts: &[(ColumnId, CmpOp, Value)],
+) -> Option<ValueRange> {
+    conjuncts
         .iter()
-        .find(|(c, _, _)| {
-            projection.columns.contains(c) && def.columns[c.index()].data_type != DataType::Json
-        })
+        .find(|(c, _, _)| columns.contains(c) && def.columns[c.index()].data_type != DataType::Json)
         .map(|(c, op, v)| {
             let (lower, upper) = match op {
                 CmpOp::Eq => (Bound::Included(v.clone()), Bound::Included(v.clone())),
@@ -197,11 +216,17 @@ fn column_scan(
                 lower,
                 upper,
             }
-        });
-    Some(Scan::Column {
-        projection: projection.clone(),
-        pushdown,
-    })
+        })
+}
+
+/// Phase 15: the table-columns scan with its pushdown on any table column.
+fn table_columns_scan(def: &TableDef, conjuncts: &[(ColumnId, CmpOp, Value)]) -> Scan {
+    let all: Vec<ColumnId> = (0..def.columns.len())
+        .map(|i| ColumnId::new(u16::try_from(i).expect("column ids fit in u16")))
+        .collect();
+    Scan::TableColumns {
+        pushdown: pushdown_of(def, &all, conjuncts),
+    }
 }
 
 /// Plans a query by the rules, or by its forced path.
@@ -220,12 +245,26 @@ pub fn plan(reader: &impl Reader, query: &Query) -> Result<Plan> {
             index_scan(&indexes, &conjuncts).ok_or_else(|| unavailable(AccessPath::Index))?
         }
         Some(AccessPath::Column) => column_scan(&def, &projections, &needed, &conjuncts)
+            .or_else(|| {
+                // Phase 15: a column-primary table answers without a projection.
+                (def.storage == TableStorage::Column).then(|| table_columns_scan(&def, &conjuncts))
+            })
             .ok_or_else(|| unavailable(AccessPath::Column))?,
+        Some(AccessPath::TableColumns) => table_columns_scan(&def, &conjuncts),
         None => match row_scan(&def, &conjuncts) {
             point @ Scan::RowPoint { .. } => point,
+            // Phase 15 planner rules for column-primary tables: a key range stays a key-tree
+            // seek; then the index, a covering projection, the table-columns scan.
+            range @ Scan::RowRange { .. } if def.storage == TableStorage::Column => range,
             row => index_scan(&indexes, &conjuncts)
                 .or_else(|| column_scan(&def, &projections, &needed, &conjuncts))
-                .unwrap_or(row),
+                .unwrap_or_else(|| {
+                    if def.storage == TableStorage::Column {
+                        table_columns_scan(&def, &conjuncts)
+                    } else {
+                        row
+                    }
+                }),
         },
     };
     let residual = residual(&def, bound.filter.as_ref(), &scan);
@@ -281,8 +320,16 @@ impl Plan {
     /// The same plan on the row store (the automatic fallback).
     pub fn on_rows(&self) -> Self {
         let conjuncts = usable_conjuncts(self.query.filter.as_ref());
+        // Phase 15: a column-primary table falls back to its table-columns scan unless the key
+        // answers (a point or a range).
+        let scan = match row_scan(&self.def, &conjuncts) {
+            Scan::RowFull if self.def.storage == TableStorage::Column => {
+                table_columns_scan(&self.def, &conjuncts)
+            }
+            scan => scan,
+        };
         Self {
-            scan: row_scan(&self.def, &conjuncts),
+            scan,
             needed: self.query.needed_columns(),
             residual: self.query.filter.clone(),
             ..self.clone()
@@ -392,6 +439,15 @@ impl fmt::Display for Plan {
             Scan::Index { index, value } => {
                 format!("IndexLookup {} value={}", index.name, literal(value))
             }
+            Scan::TableColumns { pushdown } => match pushdown {
+                None => format!("TableColumnsScan {table}"),
+                Some(r) => format!(
+                    "TableColumnsScan {table} pushdown={} in {}, {}",
+                    self.column_name(r.column),
+                    Self::bound(&r.lower, true),
+                    Self::bound(&r.upper, false)
+                ),
+            },
         });
         if self.forced {
             let last = lines.len() - 1;

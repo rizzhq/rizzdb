@@ -162,3 +162,59 @@ fn a_reference_engine_refuses_column_primary_tables() {
     let (t, _) = e.create_table(table("other")).unwrap();
     assert_eq!(storage_of(&e, t), TableStorage::Reference);
 }
+
+/// Phase 15 item 3b: `scan_table_columns` with the write-set overlay equals the projection and
+/// filter of `scan` on every storage: own updates moving a row into and out of the filter's
+/// range, an own delete, an own insert, an update of a key flushed to a run.
+#[test]
+fn scan_table_columns_overlays_own_writes_on_every_storage() {
+    use std::ops::Bound;
+    for storage in [RowStorage::Reference, RowStorage::Lsm, RowStorage::Column] {
+        let vfs = SimVfs::new(4);
+        let e = Engine::create(shared(&vfs), config(storage)).unwrap();
+        let (t, _) = e.create_table(table("t")).unwrap();
+        for k in 0..40 {
+            put(&e, t, k..k + 1, if k % 2 == 0 { "a" } else { "m" });
+        }
+        e.maintain_storage();
+        let filter = nexdb_core::ValueRange {
+            column: ColumnId::new(1),
+            lower: Bound::Included(Value::text("k")),
+            upper: Bound::Unbounded,
+        };
+        let mut tx = e.begin();
+        let row = |k: i64, v: &str| Row::new(vec![Value::Int64(k), Value::text(v)]);
+        let id =
+            |tx: &nexdb_txn::Txn<'_>, k: i64| tx.get_by_pk(t, &Value::Int64(k)).unwrap().unwrap().0;
+        let (into, out_of, gone) = (id(&tx, 2), id(&tx, 3), id(&tx, 5));
+        tx.update(t, into, row(2, "z")).unwrap(); // into the range
+        tx.update(t, out_of, row(3, "b")).unwrap(); // out of it
+        tx.delete(t, gone).unwrap();
+        tx.insert(t, row(100, "q")).unwrap();
+        tx.insert(t, row(101, "c")).unwrap();
+        for (columns, filter) in [
+            (vec![ColumnId::ZERO, ColumnId::new(1)], Some(&filter)),
+            (vec![ColumnId::new(1)], None),
+            (vec![], Some(&filter)),
+        ] {
+            let got = tx.scan_table_columns(t, &columns, filter).unwrap();
+            let want: Vec<(nexdb_core::RowId, Vec<Value>)> = tx
+                .scan(t)
+                .unwrap()
+                .into_iter()
+                .filter(|(_, r)| filter.is_none_or(|f| f.matches(&r.values()[1])))
+                .map(|(i, r)| {
+                    (
+                        i,
+                        columns
+                            .iter()
+                            .map(|c| r.values()[c.index()].clone())
+                            .collect(),
+                    )
+                })
+                .collect();
+            assert_eq!(got.rows(), want, "{storage:?} {columns:?} {filter:?}");
+        }
+        tx.commit().unwrap();
+    }
+}

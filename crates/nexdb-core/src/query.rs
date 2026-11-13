@@ -235,6 +235,10 @@ pub enum AccessPath {
     Column,
     /// A bitmap index.
     Index,
+    /// Phase 15: the table authority's columnar scan (`Txn::scan_table_columns`); what the
+    /// planner uses for column-primary tables without a covering projection, and forceable on
+    /// every table.
+    TableColumns,
 }
 
 /// A logical query on one table.

@@ -397,6 +397,23 @@ impl<'e> Txn<'e> {
         self.guarded(Some(t), || self.scan_range_unguarded(t, range))
     }
 
+    /// The table's visible rows at the snapshot as a batch of `columns` (table columns, in this
+    /// order), keeping rows whose `filter` column lies in its range, with the write-set overlay
+    /// (Phase 15; the planner's `Scan::TableColumns`). Every table answers it: column-primary
+    /// tables through the columnar merge of their column runs, others through `scan_chunk`.
+    ///
+    /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
+    pub fn scan_table_columns(
+        &self,
+        t: TableId,
+        columns: &[ColumnId],
+        filter: Option<&ValueRange>,
+    ) -> Result<Batch> {
+        self.guarded(Some(t), || {
+            self.scan_table_columns_unguarded(t, columns, filter)
+        })
+    }
+
     /// Projection scan through the column path (ADR 0007); `NotCovered` if the projection cannot
     /// answer this snapshot. Rows in `RowId` order, with the write-set overlay. While the
     /// projection is attached, every snapshot at or above its lower bound is covered; while it
@@ -618,6 +635,93 @@ impl<'e> Txn<'e> {
         let ((), authority) = self.resolve(t, |_| Ok(()))?;
         let committed = self.scan_committed(&*authority)?;
         Ok(overlay(committed, &self.writes, t, |_| true))
+    }
+
+    /// The table-columns scan (Phase 15): the authority's columnar scan read in chunks of
+    /// `work_batch`, then the write-set overlay with the row overlay's semantics
+    /// (`overlay`): every committed row whose `RowId` the write set holds for the table is
+    /// dropped, the transaction's own `Insert` and `Update` rows that pass the filter are added,
+    /// projected; `RowId` order; plain columns.
+    fn scan_table_columns_unguarded(
+        &self,
+        t: TableId,
+        columns: &[ColumnId],
+        filter: Option<&ValueRange>,
+    ) -> Result<Batch> {
+        let (def, authority) = self.resolve(t, |def| Ok(def.clone()))?;
+        let mut scan = authority.column_scan(self.snapshot.read_ts, &def, columns, filter)?;
+        let types: Vec<_> = columns
+            .iter()
+            .map(|c| def.columns[c.index()].data_type)
+            .collect();
+        let mut out = Batch {
+            row_ids: Vec::new(),
+            columns: types
+                .iter()
+                .map(|t| nexdb_core::Column::empty(*t))
+                .collect(),
+        };
+        let written: Vec<(RowId, &WriteOp)> = self
+            .writes
+            .range((t, RowId::new(PartitionId::ZERO, 0))..)
+            .take_while(|((wt, _), _)| *wt == t)
+            .map(|((_, id), op)| (*id, op))
+            .collect();
+        loop {
+            let chunk = scan.next_chunk(self.engine.work_batch())?;
+            for (j, id) in chunk.batch.row_ids.iter().enumerate() {
+                if written.binary_search_by_key(id, |(w, _)| *w).is_ok() {
+                    continue;
+                }
+                out.row_ids.push(*id);
+                for (col, src) in out.columns.iter_mut().zip(&chunk.batch.columns) {
+                    col.push_from(src, j);
+                }
+            }
+            if !chunk.more {
+                break;
+            }
+        }
+        drop(scan);
+        let own: Vec<(RowId, &Row)> = written
+            .iter()
+            .filter_map(|(id, op)| match op {
+                WriteOp::Insert(row) | WriteOp::Update(row, _) => Some((*id, row)),
+                WriteOp::Delete(..) => None,
+            })
+            .filter(|(_, row)| filter.is_none_or(|f| f.matches(&row.values()[f.column.index()])))
+            .collect();
+        if own.is_empty() {
+            return Ok(out);
+        }
+        // Merge the own rows into `RowId` order.
+        let mut merged = Batch {
+            row_ids: Vec::with_capacity(out.row_ids.len() + own.len()),
+            columns: types
+                .iter()
+                .map(|t| nexdb_core::Column::empty(*t))
+                .collect(),
+        };
+        let mut own = own.into_iter().peekable();
+        for (j, id) in out.row_ids.iter().enumerate() {
+            while let Some((oid, row)) = own.next_if(|(oid, _)| oid < id) {
+                merged.row_ids.push(oid);
+                for (col, c) in merged.columns.iter_mut().zip(columns) {
+                    col.push(&row.values()[c.index()]);
+                }
+            }
+            merged.row_ids.push(*id);
+            for (col, src) in merged.columns.iter_mut().zip(&out.columns) {
+                col.push_from(src, j);
+            }
+        }
+        for (oid, row) in own {
+            merged.row_ids.push(oid);
+            for (col, c) in merged.columns.iter_mut().zip(columns) {
+                col.push(&row.values()[c.index()]);
+            }
+        }
+        Ok(merged)
     }
 
     /// The overlaid rows with key in `range`, in key order (Phase 3): catalog check, bound types,
