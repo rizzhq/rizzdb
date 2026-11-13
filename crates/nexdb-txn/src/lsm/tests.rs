@@ -51,6 +51,9 @@ fn tiny() -> LsmConfig {
         level_ratio: 2,
         l0_trigger: 2,
         memtable_bytes: Some(2_048),
+        // Phase 15: column runs of several blocks (as the 128-byte entry blocks).
+        max_block_entries: 4,
+        column_block_bytes: 128,
         ..LsmConfig::default()
     }
 }
@@ -84,16 +87,22 @@ struct Fixture {
     env: Arc<LsmEnv>,
     locks: Arc<LockStats>,
     config: LsmConfig,
+    def: TableDef,
 }
 
 impl Fixture {
     fn new(config: LsmConfig) -> Self {
+        Self::with_def(config, def())
+    }
+
+    /// Phase 15: the fixture over a table of `def` (a column-primary `def` writes column runs).
+    fn with_def(config: LsmConfig, def: TableDef) -> Self {
         let vfs: Arc<dyn Vfs> = Arc::new(SimVfs::new(7));
         let checkpointer = nexdb_log::checkpoint::bootstrap(vfs.clone(), None).unwrap();
         let env = LsmEnv::new(vfs.clone(), checkpointer.retire_queue(), &config);
         let locks = Arc::new(LockStats::new(false));
-        let lsm =
-            LsmAuthority::new(def(), ts(0), 0, &config, env.clone(), locks.clone()).with_batch(3);
+        let lsm = LsmAuthority::new(def.clone(), ts(0), 0, &config, env.clone(), locks.clone())
+            .with_batch(3);
         lsm.start_storage();
         Self {
             vfs,
@@ -102,6 +111,7 @@ impl Fixture {
             env,
             locks,
             config,
+            def,
         }
     }
 
@@ -158,7 +168,7 @@ impl Fixture {
     fn reopen(&self) -> LsmAuthority {
         let entry = self.entry().expect("an entry");
         LsmAuthority::open(
-            def(),
+            self.def.clone(),
             ts(0),
             &entry,
             &self.config,
@@ -311,8 +321,17 @@ fn assert_gc_state_equal(
 /// one commit), freezes, flushes, compactions of either tree, checkpoints, GC prunes; after
 /// every step every read at three covered snapshots and the GC-dependent results are equal.
 fn run_equivalence(seed: u64, steps: usize) -> BTreeMap<&'static str, usize> {
+    run_equivalence_on(seed, steps, TableStorage::Lsm)
+}
+
+/// [`run_equivalence`] on a table of `storage` (Phase 15: `Column`, column-format row runs).
+fn run_equivalence_on(
+    seed: u64,
+    steps: usize,
+    storage: TableStorage,
+) -> BTreeMap<&'static str, usize> {
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
-    let f = Fixture::new(tiny());
+    let f = Fixture::with_def(tiny(), TableDef { storage, ..def() });
     let reference = RefAuthority::new(def(), ts(0), 0, f.locks.clone()).with_batch(3);
     let mut now = 0u64;
     let mut kinds = BTreeMap::<&str, usize>::new();
@@ -456,6 +475,12 @@ proptest! {
     #[test]
     fn lsm_authority_equals_the_reference(seed in any::<u64>()) {
         run_equivalence(seed, 100);
+    }
+
+    /// Phase 15 exit criterion 2: the same with column-format row runs.
+    #[test]
+    fn column_authority_equals_the_reference(seed in any::<u64>()) {
+        run_equivalence_on(seed, 100, TableStorage::Column);
     }
 }
 

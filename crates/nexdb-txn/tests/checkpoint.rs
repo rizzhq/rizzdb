@@ -44,8 +44,8 @@ fn reference() -> EngineConfig {
 fn storage_config(storage: RowStorage) -> EngineConfig {
     match storage {
         RowStorage::Reference => reference(),
-        RowStorage::Lsm => EngineConfig {
-            row_storage: RowStorage::Lsm,
+        RowStorage::Lsm | RowStorage::Column => EngineConfig {
+            row_storage: storage,
             lsm: nexdb_txn::LsmConfig {
                 memtable_bytes: Some(1 << 10),
                 l0_trigger: 2,

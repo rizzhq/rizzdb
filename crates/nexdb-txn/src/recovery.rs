@@ -323,8 +323,7 @@ pub(crate) fn open(vfs: Arc<dyn Vfs>, mut config: EngineConfig) -> Result<Engine
     // bytes per spill unit (4 ids each: two runs, with slack for memtables whose heap exceeds
     // their WAL bytes; decided by agent judgment (delegated 2026-11-02)). A spill the lease
     // cannot cover is skipped (the memtable stays frozen; `LsmStatus::spills_skipped`).
-    let spilling = config.row_storage == crate::RowStorage::Lsm
-        || target.tables.values().any(|t| t.lsm.is_some());
+    let spilling = config.row_storage.is_lsm() || target.tables.values().any(|t| t.lsm.is_some());
     // Replay reads one segment at a time: with LSM tables new segments are capped so a
     // reopen's memory stays within the budget (review 13b-14; older, larger segments are read
     // as written).

@@ -593,7 +593,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer
 | --- | --- | --- | --- | --- | --- |
 | 1a | `nexdb-lsm`: column block codec (`BlockFormat`, `ColumnSpec`, byte packer, encode, `RawColumnBlock`, `decode_keys`, `decode_column`, the full check with rank and offset arrays, zones and `Zone::may_match`), the block-local rules (C2 but `schema_columns`, C3, C4 without the index, C5–C11) | Codec proptests, zone tests (rounding must-fail), one crafted block per rule and per canonical clause | — | Reviewed | `c42d593`; review: commit "items 1a–1b review fixes" |
 | 1b | `nexdb-lsm`: run format (header byte 17, footer `zones_len`, zone block, C1, C12), `RunWriter` and `RunHandle` with the format, lazy-row column `Block` in the cache, `RunOptions`/`CompactionConfig`/`FlushJob` plumbing, `max_block_entries`, `column_block_bytes` | Exit 1 run tests; 13b run tests unchanged; lazy-row proptest | 1a | Reviewed | `25943ea`; review: commit "items 1a–1b review fixes" |
-| 2a | `TableStorage::Column` (tag 3, codec, `is_lsm`), `RowStorage::Column`, `column_primary_tables`, `NEXDB_STORAGE`, every site under "Storage selection"; the LSM authority with the column format (create, open, flush, compaction, spills); model differential and authority equivalence with column tables | Exit 2 (row interface), 9 (selection); `NEXDB_STORAGE=column cargo nextest run --workspace` passes | 1b | Pending | |
+| 2a | `TableStorage::Column` (tag 3, codec, `is_lsm`), `RowStorage::Column`, `column_primary_tables`, `NEXDB_STORAGE`, every site under "Storage selection"; the LSM authority with the column format (create, open, flush, compaction, spills); model differential and authority equivalence with column tables | Exit 2 (row interface), 9 (selection); `NEXDB_STORAGE=column cargo nextest run --workspace` passes | 1b | Implemented | commit "Phase 15 item 2a" |
 | 2b | Parametrized suites with column tables, mixed databases (differential, recovery matrix), crash at every operation of a column flush, compaction, checkpoint and recovery with spill | Exit 3 (crash at every operation), 9 (mixed) | 2a | Pending | |
 | 3a | `Authority::column_scan`, `ColumnScan` (default; LSM columnar merge with zone skipping, the debug check, `BlockCache::peek`, `DeltaRoot::value` public; stats), the fault wrapper; the columnar-scan proptest without overlay | Exit 2 (columnar), 5 (zone skipping) | 2a | Pending | |
 | 3b | `Txn::scan_table_columns` with the overlay, `AccessPath::TableColumns`, planner rules, EXPLAIN, `Reader` and `exec.rs`, query differential | Exit 2 (overlay, query differential), 5 (functional) | 3a | Pending | |
@@ -662,6 +662,37 @@ agent judgment (delegated 2026-11-13).
   charge covers raw bytes and rows; every truncation and every bit flip rejected; C1 both ways
   and the key tree's forced entries format; a row that does not fit poisons the writer;
   `read_raw` peeks the cache without counting or inserting. The 13b run tests pass unchanged.
+
+**Item 2a** (column-primary tables in the engine). Each point below is decided by agent judgment
+(delegated 2026-11-13).
+
+- **Selection:** `TableStorage::Column` (`is_lsm()`), catalog tag 3 (`codec.rs`, its test now
+  round-trips 3 and rejects 4); `RowStorage::Column` (`is_lsm()`), `NEXDB_STORAGE=column` makes
+  it the default in debug builds (`RowStorage::default`, which `EngineConfig::default` uses);
+  `EngineConfig::column_primary_tables`; creation precedence as specified (`columnar_tables`
+  first; `Unsupported` under `Reference`). The LSM sites (`new_authority`, the WAL segment cap,
+  replay spills, the bench's crash loop and latency harness) use `is_lsm()`.
+- **No `FORMAT_1` refusal:** `encode_record_as(…, FORMAT_1)` is crate-private and used only by
+  tests (the engine always writes format 2), so the spec's "creating a column table under
+  `FORMAT_1` is `Unsupported`" protects nothing; not implemented (decision log row 17).
+- **`open_authority`** rejects a component of the other storage family
+  (`CheckpointCorrupted`), after the `Unsupported` check of a reference engine (whose message
+  stays the more useful one); test `open_authority_rejects_a_component_of_another_storage`.
+- **The LSM authority** holds the row tree's `BlockFormat` (`block_format(def)`): runs open with
+  it (`LsmEnv::open_run`), flushes write with it (`tuning_options`), row-tree compactions with
+  `Compaction::with_format`; `LsmConfig` gains `max_block_entries` (1 024, tiny 16) and
+  `column_block_bytes` (16 KiB, tiny 1 KiB).
+- **Tests:** `column_engine_matches_model_on_3k_histories` (model differential, tiny
+  settings); `lsm_engine_matches_the_reference_engine*` now compares the reference, LSM and
+  column engines on identical histories with random storage steps (the 13b version built its
+  "reference" engine from the LSM config: fixed, decision log row 18);
+  `column_authority_equals_the_reference` (13b's authority-equivalence proptest on column
+  runs; the unit tests' tiny config now has 4-entry column blocks); `tests/column_tables.rs`
+  (column runs on disk with format byte 1 beside the key tree's 0, the storage survives a reopen
+  under `Lsm`, a reference engine refuses it; a database mixing column, LSM and Phase 8 test
+  tables round-trips; `column_primary_tables` under `Reference` is `Unsupported`). The workspace
+  suite with `NEXDB_STORAGE=column`: 803 of 804 passed, the one failure was the ordering of the
+  new mismatch check (fixed above).
 
 ## Review log
 

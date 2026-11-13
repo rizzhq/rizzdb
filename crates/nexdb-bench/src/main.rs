@@ -88,7 +88,8 @@ fn storage() -> nexdb_txn::RowStorage {
     {
         None | Some("reference") => nexdb_txn::RowStorage::Reference,
         Some("lsm") => nexdb_txn::RowStorage::Lsm,
-        Some(other) => panic!("--storage lsm|reference, not {other}"),
+        Some("column") => nexdb_txn::RowStorage::Column,
+        Some(other) => panic!("--storage lsm|reference|column, not {other}"),
     }
 }
 
@@ -110,7 +111,7 @@ fn crash() {
 fn recovery() {
     let rows = i64::try_from(arg("--rows", 1_000_000)).expect("rows");
     let seed = arg("--seed", 1);
-    if storage() == nexdb_txn::RowStorage::Lsm {
+    if storage().is_lsm() {
         let dirty = usize::try_from(arg("--dirty-updates", 0)).expect("updates");
         for run in 0..arg("--runs", 1) {
             let r = nexdb_bench::crash::recovery_loaded_vs_rebuilt(rows, dirty, seed + run);
