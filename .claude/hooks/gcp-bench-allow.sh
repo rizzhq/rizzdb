@@ -1,5 +1,6 @@
 #!/bin/bash
-# PreToolUse hook: approve gcloud MCP calls scoped to the NexDB measurement project only
+# PreToolUse hook (matcher mcp__.*__gcp_run_gcloud_command: the server prefix differs between
+# sessions, e.g. a UUID instead of "Jakub"): approve gcloud MCP calls scoped to the NexDB measurement project only
 # (docs/bench-gcp.md). Anything else -- another project, no --project, deletes, IAM or
 # project-level commands -- falls through to the normal permission prompt.
 input=$(cat)
