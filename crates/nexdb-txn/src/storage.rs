@@ -101,6 +101,8 @@ pub(crate) struct StorageCounters {
     pub flush_bytes: StdAtomicU64,
     /// Bytes of the run files installed compactions wrote (trivial moves write none).
     pub compaction_bytes: StdAtomicU64,
+    /// Of `flush_bytes + compaction_bytes`, the bytes of row-tree runs.
+    pub row_tree_bytes: StdAtomicU64,
     /// Installed compactions per kind (`Merge`, `TrivialMove`, `Gc`, `PushDown`).
     pub compactions_by_kind: [StdAtomicU64; 4],
     /// Bytes installed compactions wrote, per input level.
@@ -127,6 +129,8 @@ pub(crate) struct StorageCounters {
     pub section_io: std::sync::Arc<StdAtomicU64>,
     /// Phase 15: column blocks a columnar scan read from the file or took from the cache.
     pub column_blocks_read: StdAtomicU64,
+    /// Phase 15: bytes of those blocks.
+    pub column_bytes_read: StdAtomicU64,
     /// Phase 15: values a columnar scan decoded.
     pub column_values_decoded: StdAtomicU64,
     /// Phase 15: value slots a columnar scan skipped (zone maps excluded their block).
@@ -196,6 +200,9 @@ pub struct LsmStats {
     pub flush_bytes: u64,
     /// Bytes of the run files installed compactions wrote (trivial moves write none).
     pub compaction_bytes: u64,
+    /// Of `flush_bytes + compaction_bytes`, the bytes of row-tree runs (the rest are the key
+    /// tree's; Phase 15 criterion 7 reports the split).
+    pub row_tree_bytes: u64,
     /// Installed compactions per kind: merge, trivial move, GC rewrite, push-down.
     pub compactions_by_kind: [u64; 4],
     /// Bytes installed compactions wrote, per input level (L0 → L1 at index 0).
@@ -245,6 +252,8 @@ pub struct LsmStats {
     pub section_io: u64,
     /// Phase 15: column blocks columnar scans read (raw: from the cache's bytes or the file).
     pub column_blocks_read: u64,
+    /// Phase 15: bytes of those blocks (their length on disk).
+    pub column_bytes_read: u64,
     /// Phase 15: values columnar scans decoded.
     pub column_values_decoded: u64,
     /// Phase 15: value slots columnar scans skipped because a zone map excluded their block.
@@ -259,6 +268,7 @@ impl StorageCounters {
             compactions: self.compactions.load(RELAXED),
             flush_bytes: self.flush_bytes.load(RELAXED),
             compaction_bytes: self.compaction_bytes.load(RELAXED),
+            row_tree_bytes: self.row_tree_bytes.load(RELAXED),
             compactions_by_kind: std::array::from_fn(|i| self.compactions_by_kind[i].load(RELAXED)),
             compaction_bytes_by_level: std::array::from_fn(|i| {
                 self.compaction_bytes_by_level[i].load(RELAXED)
@@ -286,6 +296,7 @@ impl StorageCounters {
             help_histogram: self.help_times.counts(),
             section_io: self.section_io.load(RELAXED),
             column_blocks_read: self.column_blocks_read.load(RELAXED),
+            column_bytes_read: self.column_bytes_read.load(RELAXED),
             column_values_decoded: self.column_values_decoded.load(RELAXED),
             column_values_skipped: self.column_values_skipped.load(RELAXED),
         }

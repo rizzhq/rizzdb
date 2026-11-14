@@ -158,6 +158,7 @@ fn item_8_harnesses_complete_at_small_scale() {
             commit_rate: 1_000.0,
             seed: 1,
             representations: false,
+            storage: nexdb_txn::RowStorage::Lsm,
         },
         &|| 0,
     );
@@ -176,6 +177,7 @@ fn item_8_harnesses_complete_at_small_scale() {
             commit_rate: 1_000.0,
             seed: 1,
             representations: true,
+            storage: nexdb_txn::RowStorage::Lsm,
         },
         &|| 0,
     );
@@ -185,6 +187,33 @@ fn item_8_harnesses_complete_at_small_scale() {
     assert_eq!(report.verified_reps.2, report.verified.1, "index rows");
     assert_eq!(report.verified_reps.3, 0, "no build after the reopen");
     assert!(report.third_reader[0] > 0 && report.third_reader[1] > 0);
+    let _ = std::fs::remove_dir_all(&dir);
+    // Phase 15 item 4: a column-primary table (the fourth reader's columnar scans, the
+    // columnar verification).
+    let report = nexdb_bench::ltm::larger_than_memory(
+        &nexdb_bench::ltm::LtmOptions {
+            dir: dir.clone(),
+            budget: 4 << 20,
+            data: 4 << 20,
+            workload: Duration::from_secs(3),
+            commit_rate: 1_000.0,
+            seed: 1,
+            representations: false,
+            storage: nexdb_txn::RowStorage::Column,
+        },
+        &|| 0,
+    );
+    assert_eq!(report.verified.1, report.verified.2);
+    assert_eq!(
+        report.verified_columns.0, report.verified.1,
+        "columnar rows"
+    );
+    assert!(report.fourth_reader.0 >= 2, "{:?}", report.fourth_reader);
+    assert!(
+        report.fourth_reader.3 > 0,
+        "bytes read: {:?}",
+        report.fourth_reader
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -245,4 +274,17 @@ fn loaded_recovery_runs_complete_at_small_scale() {
     let r =
         nexdb_bench::crash::recovery_loaded_vs_rebuilt(5_000, 2_000, 1, nexdb_txn::RowStorage::Lsm);
     assert!(r.loaded.settle.0 > 0, "dirty rows settled: {r:?}");
+}
+
+/// Phase 15 item 4: the `column-scan` experiment at small scale: both sides settle to no
+/// memtable and no level-0 run, answer alike, and the column side reads column blocks; the
+/// filtered query skips values by zone maps (ids are loaded in order, so blocks past
+/// `id < 100 000` are excluded).
+#[test]
+fn column_scan_completes_at_small_scale() {
+    let r = nexdb_bench::experiments::column_scan(150_000, 1);
+    assert!(r.column.column_counters[0] > 0, "{r:?}");
+    assert!(r.column.column_counters[2] > 0, "values skipped: {r:?}");
+    assert_eq!(r.row.column_counters, [0; 3], "{r:?}");
+    assert!(r.bytes_ratio.0 > 0.0 && r.bytes_ratio.0 < 1.0, "{r:?}");
 }

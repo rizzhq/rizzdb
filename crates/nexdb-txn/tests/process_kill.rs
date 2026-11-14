@@ -33,6 +33,7 @@ use rand_chacha::ChaCha8Rng;
 
 const TEST_NAME: &str = "process_kill_keeps_acknowledged_commits";
 const TEST_NAME_LSM: &str = "process_kill_keeps_acknowledged_commits_with_lsm";
+const TEST_NAME_COLUMN: &str = "process_kill_keeps_acknowledged_commits_with_column_tables";
 const ROLE_VAR: &str = "NEXDB_PROCESS_KILL_CHILD";
 const ITERATIONS: usize = 20;
 /// A normal run takes about 2 s; reaching the cap fails the test.
@@ -41,10 +42,13 @@ const KEYS: u64 = 64;
 /// The child checkpoints after every this many commits.
 const CHECKPOINT_EVERY: u64 = 7;
 
-/// The engine of the child and of the parent's reopen. With `lsm` (Phase 13b exit criterion
-/// 3): an LSM table with tiny settings and a thread executor, so flushes, compactions and
-/// checkpoints of the storage tasks run constantly beside the commits and kills land in them.
-fn config(lsm: bool) -> EngineConfig {
+/// The engine of the child and of the parent's reopen. With an LSM storage (Phase 13b exit
+/// criterion 3; Phase 15 criterion 3 for column tables): an LSM or column table with tiny
+/// settings and a thread executor, so flushes, compactions and checkpoints of the storage tasks
+/// run constantly beside the commits and kills land in them. Column tables get blocks of at most
+/// 16 entries, so their runs hold several blocks.
+fn config(storage: RowStorage) -> EngineConfig {
+    let column = storage == RowStorage::Column;
     EngineConfig {
         durable: DurableConfig {
             // Small segments, so kills also land in rollovers.
@@ -52,15 +56,21 @@ fn config(lsm: bool) -> EngineConfig {
             phase_probe: None,
             ..DurableConfig::default()
         },
-        row_storage: if lsm {
-            RowStorage::Lsm
-        } else {
-            RowStorage::Reference
-        },
+        row_storage: storage,
         lsm: LsmConfig {
             memtable_bytes: Some(4 << 10),
             run_target_bytes: 16 << 10,
             l0_trigger: 2,
+            max_block_entries: if column {
+                16
+            } else {
+                LsmConfig::default().max_block_entries
+            },
+            column_block_bytes: if column {
+                256
+            } else {
+                LsmConfig::default().column_block_bytes
+            },
             ..LsmConfig::default()
         },
         ..EngineConfig::default()
@@ -164,10 +174,10 @@ fn append_ts(file: &mut File, ts: u64) {
 /// The child: opens (or creates) the database and commits until it is killed. Before each
 /// commit it records the timestamp in `started`; after `commit()` returns it records it in
 /// `acked`. No sync is needed: `SIGKILL` keeps the page cache.
-fn child(root: &Path, seed: u64, lsm: bool) -> ! {
+fn child(root: &Path, seed: u64, storage: RowStorage) -> ! {
     let vfs = Arc::new(StdVfs::new(root.join("db")).unwrap());
-    let mut cfg = config(lsm);
-    if lsm {
+    let mut cfg = config(storage);
+    if storage.is_lsm() {
         cfg.executor = Some(ThreadExecutor::new());
     }
     let engine = match Engine::open(vfs.clone(), cfg.clone()) {
@@ -243,7 +253,7 @@ impl Drop for TempDir {
 
 #[test]
 fn process_kill_keeps_acknowledged_commits() {
-    process_kill(TEST_NAME, false);
+    process_kill(TEST_NAME, RowStorage::Reference);
 }
 
 /// Phase 13b exit criterion 3: the same with an LSM table (tiny settings, storage tasks on a
@@ -251,13 +261,20 @@ fn process_kill_keeps_acknowledged_commits() {
 /// checkpoints on a real directory.
 #[test]
 fn process_kill_keeps_acknowledged_commits_with_lsm() {
-    process_kill(TEST_NAME_LSM, true);
+    process_kill(TEST_NAME_LSM, RowStorage::Lsm);
 }
 
-fn process_kill(test_name: &str, lsm: bool) {
+/// Phase 15 exit criterion 3: the same with a column-primary table.
+#[test]
+fn process_kill_keeps_acknowledged_commits_with_column_tables() {
+    process_kill(TEST_NAME_COLUMN, RowStorage::Column);
+}
+
+fn process_kill(test_name: &str, storage: RowStorage) {
+    let lsm = storage.is_lsm();
     if let Ok(raw) = std::env::var(ROLE_VAR) {
         let (seed, root) = raw.split_once(':').unwrap();
-        child(Path::new(root), seed.parse().unwrap(), lsm);
+        child(Path::new(root), seed.parse().unwrap(), storage);
     }
     let seed = seed::history_seeds(1)[0];
     eprintln!("seed={seed} reproduce: NEXDB_SEED={seed} cargo nextest run {test_name}");
@@ -265,7 +282,7 @@ fn process_kill(test_name: &str, lsm: bool) {
     let root = TempDir(std::env::temp_dir().join(format!(
         "nexdb-process-kill-{}-{seed}-{}",
         std::process::id(),
-        if lsm { "lsm" } else { "ref" }
+        format!("{storage:?}").to_lowercase()
     )));
     let _ = fs::remove_dir_all(&root.0);
     fs::create_dir_all(&root.0).unwrap();
@@ -338,7 +355,7 @@ fn process_kill(test_name: &str, lsm: bool) {
             .unwrap()
             .into_iter()
             .collect();
-        let engine = Engine::open(vfs, config(lsm)).unwrap();
+        let engine = Engine::open(vfs, config(storage)).unwrap();
         let report = engine.recovery_report();
         assert_eq!(
             report.derived_loaded, persisted,
@@ -373,6 +390,12 @@ fn process_kill(test_name: &str, lsm: bool) {
             "visible_ts {recovered} beyond the last started commit {limit}"
         );
         let t = engine.begin().table("kv").unwrap();
+        let stored = engine.begin().table_def(t).unwrap().storage;
+        assert_eq!(stored.is_lsm(), lsm, "{stored:?}");
+        assert_eq!(
+            stored == nexdb_core::TableStorage::Column,
+            storage == RowStorage::Column
+        );
         assert_eq!(
             contents(&engine, t),
             model(seed, recovered),

@@ -1186,6 +1186,9 @@ pub struct Latencies {
     /// trees and the storage settling until nothing is due (an upper bound: the window started
     /// with level 0 settled, not drained). `None` for the reference authority.
     pub write_amplification_with_debt: Option<f64>,
+    /// Run bytes the debt step wrote: the row tree's and both trees' (Phase 15 criterion 7
+    /// reports the split). `None` for the reference authority.
+    pub debt_run_bytes: Option<[u64; 2]>,
     /// Bytes of persisted representation files (Phase 14: segment `.seg`, index `.idx`) that
     /// installs first referenced in the window, part of `write_amplification[1]`'s checkpoint
     /// bytes (`CheckpointStats::{segment_bytes, index_bytes}`), and the same including the
@@ -1237,6 +1240,8 @@ pub struct LsmLine {
     pub flushes_compactions_merges: [u64; 3],
     /// Bytes written to runs by flushes and by compactions.
     pub run_bytes_written: [u64; 2],
+    /// Of `run_bytes_written`, the row tree's bytes (the rest are the key tree's).
+    pub row_tree_bytes: u64,
     /// Run bytes written per WAL byte appended (exit criterion 9's write amplification).
     pub run_bytes_per_wal_byte: f64,
     /// Stalled commits, stall timeouts, stall p99 / max bucket upper bound.
@@ -1299,6 +1304,7 @@ impl LsmLine {
                 a.run_merges - before.run_merges,
             ],
             run_bytes_written: written,
+            row_tree_bytes: a.row_tree_bytes - before.row_tree_bytes,
             run_bytes_per_wal_byte: per_wal,
             stalls: (
                 a.stalls - before.stalls,
@@ -1924,6 +1930,7 @@ pub fn latency_with(
         // The window's owed work (exit criterion 11): flush the memtables, drain level 0,
         // settle; the files and manifests written meanwhile count against the window.
         let files0 = vfs.appended_bytes("0") + vfs.appended_bytes("MANIFEST-");
+        let runs0 = engine.lsm_stats();
         engine.checkpoint_flushing().expect("flushing checkpoint");
         engine.lsm_drain_level0(ITEMS).expect("level-0 drain");
         let drained = engine.lsm_status(ITEMS).expect("LSM table");
@@ -1935,6 +1942,11 @@ pub fn latency_with(
         settle_storage(&engine);
         engine.checkpoint().expect("checkpoint");
         let debt = vfs.appended_bytes("0") + vfs.appended_bytes("MANIFEST-") - files0;
+        let runs1 = engine.lsm_stats();
+        out.debt_run_bytes = Some([
+            runs1.row_tree_bytes - runs0.row_tree_bytes,
+            runs1.flush_bytes + runs1.compaction_bytes - runs0.flush_bytes - runs0.compaction_bytes,
+        ]);
         out.representation_file_bytes[1] = rep_bytes(&engine.checkpoint_stats());
         #[allow(clippy::cast_precision_loss)]
         {
@@ -2488,4 +2500,156 @@ pub struct HelpTail {
     pub stats: nexdb_txn::LsmStats,
     /// The table's LSM status at the end.
     pub status: nexdb_txn::LsmStatus,
+}
+
+/// One side of [`column_scan`]: a table's storage, its shape after the settling, its bytes on
+/// disk and the warm query times.
+#[derive(Debug, Default)]
+pub struct ColumnScanSide {
+    /// `Column` (table-columns path) or `Lsm` (row path).
+    pub storage: String,
+    /// Runs per level of the row tree and of the key tree after the settling (the sources a
+    /// scan merges: no memtable, no level-0 run).
+    pub shape: ([usize; 7], [usize; 7]),
+    /// Bytes of the row tree's runs and of both trees' runs.
+    pub run_bytes: (u64, u64),
+    /// Warm times of `SUM(value)`, `COUNT(*)` by `category`, `SUM(value) WHERE id < 100 000`.
+    pub times: [Duration; 3],
+    /// Column blocks read, values decoded and values skipped by the three timed queries (the
+    /// column side; 0 on the row path).
+    pub column_counters: [u64; 3],
+}
+
+/// What [`column_scan`] measured (Phase 15 exit criterion 5).
+#[derive(Debug, Default)]
+pub struct ColumnScanReport {
+    /// Rows loaded.
+    pub rows: i64,
+    /// The column table through the table-columns path.
+    pub column: ColumnScanSide,
+    /// The LSM table through the row path.
+    pub row: ColumnScanSide,
+    /// Column time / row time per query.
+    pub ratios: [f64; 3],
+    /// Column run bytes / row run bytes: the row tree, both trees.
+    pub bytes_ratio: (f64, f64),
+}
+
+/// The three queries of [`column_scan`].
+fn column_scan_queries() -> [Query; 3] {
+    [
+        Query::table("items").agg(sum("value")),
+        Query::table("items")
+            .group_by(["category"])
+            .agg(count_star()),
+        Query::table("items")
+            .filter(col("id").lt(lit(Value::Int64(100_000))))
+            .agg(sum("value")),
+    ]
+}
+
+/// One side of [`column_scan`]: the L1 table loaded on `storage`, flushed and compacted until no
+/// memtable and no level-0 run remain, then each query run once untimed and once timed (warm:
+/// `SimVfs` keeps the files in memory, the block cache as the untimed run left it), forced to
+/// `path`. Returns the side and the results (rows sorted).
+fn column_scan_side(
+    rows: i64,
+    seed: u64,
+    storage: nexdb_txn::RowStorage,
+    path: AccessPath,
+) -> (ColumnScanSide, Vec<Vec<Vec<Value>>>) {
+    let vfs = Arc::new(SimVfs::new(seed));
+    let executor = ThreadExecutor::new();
+    let engine = Engine::create(
+        vfs,
+        nexdb_txn::EngineConfig {
+            row_storage: storage,
+            ..engine_config(Some(executor.clone()))
+        },
+    )
+    .expect("create");
+    engine
+        .create_table(crate::data::items_table())
+        .expect("table");
+    let mut rng = ChaCha8Rng::seed_from_u64(seed);
+    drop(crate::data::load(&engine, &mut rng, &Zipf::default(), rows, 1_000).expect("load"));
+    engine.gc();
+    engine.checkpoint_flushing().expect("flushing checkpoint");
+    engine.lsm_drain_level0(ITEMS).expect("level-0 drain");
+    settle_storage(&engine);
+    engine.checkpoint().expect("checkpoint");
+    let status = engine.lsm_status(ITEMS).expect("an LSM table");
+    assert_eq!(
+        (status.active_since, status.frozen, status.row_runs[0]),
+        (None, 0, 0),
+        "no memtable and no level-0 run: {status:?}"
+    );
+    let mut side = ColumnScanSide {
+        storage: format!("{storage:?}"),
+        shape: (status.row_runs, status.key_runs),
+        run_bytes: (status.row_run_bytes, status.run_bytes),
+        ..ColumnScanSide::default()
+    };
+    let tx = engine.begin_read_only();
+    let mut results = Vec::new();
+    let counters = |e: &Engine| {
+        let s = e.lsm_stats();
+        [
+            s.column_blocks_read,
+            s.column_values_decoded,
+            s.column_values_skipped,
+        ]
+    };
+    let before = counters(&engine);
+    for (i, q) in column_scan_queries().into_iter().enumerate() {
+        let q = q.force_access_path(path);
+        let (_, trace) = execute_traced(&tx, &q).expect("untimed run");
+        assert_eq!(trace.path, path, "{q:?}: {trace:?}");
+        let started = Instant::now();
+        let result = execute(&tx, &q).expect("timed run");
+        side.times[i] = started.elapsed();
+        let mut sorted = result.to_rows();
+        sorted.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+        results.push(sorted);
+    }
+    let after = counters(&engine);
+    side.column_counters = std::array::from_fn(|i| after[i] - before[i]);
+    drop(tx);
+    drop(engine);
+    assert!(executor.panics().is_empty(), "{:?}", executor.panics());
+    (side, results)
+}
+
+/// The columnar-read measurement (Phase 15 exit criterion 5): the L1 table on a column table
+/// through the table-columns path against the same data (the same seed) on an LSM table through
+/// the row path; both answer alike.
+///
+/// # Panics
+///
+/// On engine errors, if the sides answer differently, or if a query is not answered by the
+/// forced path.
+pub fn column_scan(rows: i64, seed: u64) -> ColumnScanReport {
+    let (column, a) = column_scan_side(
+        rows,
+        seed,
+        nexdb_txn::RowStorage::Column,
+        AccessPath::TableColumns,
+    );
+    let (row, b) = column_scan_side(rows, seed, nexdb_txn::RowStorage::Lsm, AccessPath::Row);
+    assert_eq!(a, b, "the column and row paths answer alike");
+    #[allow(clippy::cast_precision_loss)]
+    let report = ColumnScanReport {
+        rows,
+        ratios: std::array::from_fn(|i| {
+            column.times[i].as_secs_f64() / row.times[i].as_secs_f64().max(1e-9)
+        }),
+        bytes_ratio: (
+            column.run_bytes.0 as f64 / row.run_bytes.0.max(1) as f64,
+            column.run_bytes.1 as f64 / row.run_bytes.1.max(1) as f64,
+        ),
+        column,
+        row,
+    };
+    println!("column-scan: {report:#?}");
+    report
 }

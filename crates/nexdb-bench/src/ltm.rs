@@ -15,6 +15,12 @@
 //! completely; the ceiling is `budget + 96 MiB` and every sample records
 //! `Engine::representation_bytes`.
 //!
+//! With `storage` `Column` (Phase 15 exit criterion 4) the table is column-primary: a fourth
+//! reader runs columnar scans of `(k, ver)` with a filter `k` in a range of 100 (a filter, not
+//! a seek: each scan merges the whole table), the next starting one second after the previous
+//! ended, each checked against the digest like the key-range reader; the verification also
+//! scans `(k, ver)` columnarly with filters of 65 536-key ranges.
+//!
 //! The heap is measured by the caller's counting allocator (`live`), so this runs in the
 //! `nexdb-memory` binary, whose global allocator counts; `nexdb-experiment` keeps the system
 //! allocator so its latency figures stay comparable with earlier phases.
@@ -67,6 +73,9 @@ pub struct LtmOptions {
     /// Phase 14: create the projection `big_p (k, ver)` and the index `big_ver (ver)` after the
     /// load, run the third reader and verify both (ceiling `budget + 96 MiB`).
     pub representations: bool,
+    /// The table's storage: `Lsm` (Phase 13b) or `Column` (Phase 15: the fourth reader and the
+    /// columnar verification).
+    pub storage: RowStorage,
 }
 
 /// What the run measured.
@@ -104,6 +113,11 @@ pub struct LtmReport {
     pub build_cache: (u64, u64),
     /// The third reader: forced projection range scans, forced index lookups, rows checked.
     pub third_reader: [u64; 3],
+    /// Phase 15, column tables: the fourth reader's scans, rows checked, scan duration p50 /
+    /// p99 / p99.9 / max, and block bytes read per scan (mean; `LsmStats::column_bytes_read`).
+    pub fourth_reader: (u64, u64, [Duration; 4], u64),
+    /// Phase 15, column tables: the columnar verification's rows checked and time.
+    pub verified_columns: (u64, Duration),
     /// The reopen with representations: loaded at open, builds when `open` returned
     /// (`ProjectionStats::builds + IndexStats::builds`; a handover rebuild starts after open, so
     /// the assertion that none ran is `verified_reps.3`, read after the verification), rebuilt
@@ -299,6 +313,25 @@ fn projection_range(tx: &nexdb_txn::Txn<'_>, p: ProjectionId, lo: u64, hi: u64) 
     let batch = tx
         .scan_projection(p, Some(&range))
         .expect("projection scan");
+    sorted_pairs(&batch, lo, hi, "projection")
+}
+
+/// Phase 15: the `(k, ver)` rows of a columnar table scan with the filter `k` in `lo..hi`,
+/// sorted by key.
+fn columns_range(tx: &nexdb_txn::Txn<'_>, lo: u64, hi: u64) -> Vec<(u64, u64)> {
+    let range = ValueRange {
+        column: ColumnId::ZERO,
+        lower: std::ops::Bound::Included(Value::Int64(i64::try_from(lo).expect("k"))),
+        upper: std::ops::Bound::Excluded(Value::Int64(i64::try_from(hi).expect("k"))),
+    };
+    let batch = tx
+        .scan_table_columns(T, &[ColumnId::ZERO, ColumnId::new(1)], Some(&range))
+        .expect("table-columns scan");
+    sorted_pairs(&batch, lo, hi, "table-columns scan")
+}
+
+/// The `(k, ver)` pairs of a two-column batch, sorted by key, each key once, inside `lo..hi`.
+fn sorted_pairs(batch: &nexdb_core::Batch, lo: u64, hi: u64, what: &str) -> Vec<(u64, u64)> {
     let (nexdb_core::ColumnVec::Int64(ks), nexdb_core::ColumnVec::Int64(vs)) =
         (&batch.columns[0].data, &batch.columns[1].data)
     else {
@@ -316,12 +349,12 @@ fn projection_range(tx: &nexdb_txn::Txn<'_>, p: ProjectionId, lo: u64, hi: u64) 
         .collect();
     rows.sort_unstable();
     for w in rows.windows(2) {
-        assert!(w[0].0 < w[1].0, "key {} twice in the projection", w[0].0);
+        assert!(w[0].0 < w[1].0, "key {} twice in the {what}", w[0].0);
     }
     if let (Some(first), Some(last)) = (rows.first(), rows.last()) {
         assert!(
             first.0 >= lo && last.0 < hi,
-            "projection rows outside {lo}..{hi}"
+            "{what} rows outside {lo}..{hi}"
         );
     }
     rows
@@ -355,7 +388,7 @@ fn key_of(row: &Row) -> u64 {
 
 fn config(opts: &LtmOptions, executor: Option<Arc<ThreadExecutor>>) -> EngineConfig {
     EngineConfig {
-        row_storage: RowStorage::Lsm,
+        row_storage: opts.storage,
         lsm: LsmConfig {
             memory_budget: opts.budget,
             ..LsmConfig::standard()
@@ -479,6 +512,71 @@ fn third_reader_range(
     }
     counters[9].fetch_add(1, Ordering::Relaxed);
     counters[11].fetch_add(rows.len() as u64, Ordering::Relaxed);
+}
+
+/// Phase 15: one scan of the fourth reader: a columnar scan of `(k, ver)` filtered to the 100
+/// keys from a random used key (the filter does not seek: the scan merges the whole table),
+/// each key checked against its digest states before and after the snapshot. Returns the rows,
+/// the scan's duration and the block bytes it read (the counter is the engine's; only this
+/// reader scans columnarly during the workload).
+fn fourth_reader_scan(
+    engine: &Engine,
+    digest: &Digest,
+    rng: &mut ChaCha8Rng,
+    next_key: &AtomicU64,
+) -> (u64, Duration, u64) {
+    let used = next_key.load(Ordering::Relaxed).max(1);
+    let key = rng.random_range(0..used);
+    let d1s = digest.states(key, 100);
+    let bytes0 = engine.lsm_stats().column_bytes_read;
+    let started = Instant::now();
+    let tx = engine.begin_read_only();
+    let rows = columns_range(&tx, key, key + 100);
+    drop(tx);
+    let took = started.elapsed();
+    let bytes = engine.lsm_stats().column_bytes_read - bytes0;
+    let d2s = digest.states(key, 100);
+    let mut found = rows.iter().peekable();
+    for (i, k) in (key..key + 100).enumerate() {
+        let version = match found.peek() {
+            Some((rk, v)) if *rk == k => {
+                found.next();
+                Some(*v)
+            }
+            _ => None,
+        };
+        check_version(k, d1s[i], d2s[i], version).expect("table-columns scan row");
+    }
+    (rows.len() as u64, took, bytes)
+}
+
+/// Phase 15: the columnar verification (no writers): `(k, ver)` scanned columnarly with filters
+/// of 65 536-key ranges, each key's presence and version equal to its digest slot. Returns the
+/// rows.
+fn verify_columns(engine: &Engine, digest: &Digest, keys: u64) -> u64 {
+    let mut rows_checked = 0;
+    let mut lo = 0;
+    while lo < keys {
+        let hi = (lo + VERIFY_RANGE).min(keys);
+        let tx = engine.begin_read_only();
+        let rows = columns_range(&tx, lo, hi);
+        drop(tx);
+        let mut found = rows.iter().peekable();
+        for (k, d) in (lo..hi).zip(digest.states(lo, hi - lo)) {
+            let row = match found.peek() {
+                Some((rk, v)) if *rk == k => {
+                    found.next();
+                    Some(*v)
+                }
+                _ => None,
+            };
+            let expected = present(d).then_some(d & VERSION);
+            assert_eq!(row, expected, "table-columns scan: key {k} (digest {d:#x})");
+        }
+        rows_checked += rows.len() as u64;
+        lo = hi;
+    }
+    rows_checked
 }
 
 /// The third reader's forced index lookup `ver = v`: a first lookup names the keys, their
@@ -960,8 +1058,36 @@ pub fn larger_than_memory(opts: &LtmOptions, live: &(dyn Fn() -> i128 + Sync)) -
                 }
             });
         }
+        let fourth = if opts.storage == RowStorage::Column {
+            let next_key = &next_key;
+            Some(s.spawn(move || {
+                let mut rng = ChaCha8Rng::seed_from_u64(opts.seed * 43);
+                let (mut rows, mut bytes, mut took) = (0, 0, Vec::new());
+                while started.elapsed() < opts.workload {
+                    let (r, t, b) = fourth_reader_scan(engine_ref, digest_ref, &mut rng, next_key);
+                    rows += r;
+                    bytes += b;
+                    took.push(t);
+                    // The next scan starts one second after this one ended.
+                    let pause = Instant::now();
+                    while pause.elapsed() < Duration::from_secs(1)
+                        && started.elapsed() < opts.workload
+                    {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                }
+                (rows, bytes, took)
+            }))
+        } else {
+            None
+        };
         while started.elapsed() < opts.workload {
             std::thread::sleep(Duration::from_millis(100));
+        }
+        if let Some(fourth) = fourth {
+            let (rows, bytes, took) = fourth.join().expect("fourth reader");
+            let scans = took.len() as u64;
+            report.fourth_reader = (scans, rows, quantiles(took), bytes / scans.max(1));
         }
         // Writers and readers stop by themselves; the sampler when they are done.
         std::thread::sleep(Duration::from_millis(500));
@@ -994,8 +1120,8 @@ pub fn larger_than_memory(opts: &LtmOptions, live: &(dyn Fn() -> i128 + Sync)) -
     );
     report.run_bytes = (status.run_bytes, dir_bytes(&opts.dir, ".run", ""));
     println!(
-        "workload: {:?}, third reader {:?}",
-        report.workload, report.third_reader
+        "workload: {:?}, third reader {:?}, fourth reader {:?}",
+        report.workload, report.third_reader, report.fourth_reader
     );
 
     // Stage 3: drop without a final checkpoint, reopen (replay of the WAL tail), sampled
@@ -1094,6 +1220,15 @@ pub fn larger_than_memory(opts: &LtmOptions, live: &(dyn Fn() -> i128 + Sync)) -
                 None => break,
                 some => after = some,
             }
+        }
+        if opts.storage == RowStorage::Column {
+            let started = Instant::now();
+            let rows = verify_columns(&engine, &digest, keys);
+            assert_eq!(
+                rows, present_rows,
+                "the columnar scans hold every present key"
+            );
+            report.verified_columns = (rows, started.elapsed());
         }
         if let Some((p, i)) = ids {
             let started = Instant::now();

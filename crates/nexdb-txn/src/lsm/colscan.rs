@@ -71,6 +71,8 @@ enum Candidate {
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct ColumnScanStats {
     pub(crate) blocks_read: u64,
+    /// Bytes of the blocks read (on disk, cached or not).
+    pub(crate) bytes_read: u64,
     pub(crate) values_decoded: u64,
     pub(crate) values_skipped: u64,
 }
@@ -228,6 +230,7 @@ impl LsmColumnScan {
                 keys.puts.push(block.value(i).is_some());
             }
             self.stats.blocks_read += 1;
+            self.stats.bytes_read += block.encoded_len() as u64;
             return Ok(RunBlock {
                 put_of: Vec::new(),
                 keys,
@@ -240,6 +243,7 @@ impl LsmColumnScan {
         };
         let raw = handle.read_raw(b)?;
         self.stats.blocks_read += 1;
+        self.stats.bytes_read += raw.encoded_len() as u64;
         let keys = raw.decode_keys().map_err(|r| corrupt(handle, b, &r))?;
         handle.check_keys(b, &keys)?;
         let mut put_of = Vec::with_capacity(keys.puts.len());

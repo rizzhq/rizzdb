@@ -523,7 +523,14 @@ fn scan_chunk_is_clamped_to_the_work_batch() {
 /// `Commit`, and the `Lsm` class (the `install` mutex) records holds within the bound.
 #[test]
 fn lsm_holds_are_bounded() {
-    lsm_holds_bounded_with(true);
+    lsm_holds_bounded_with(true, nexdb_txn::RowStorage::Lsm);
+}
+
+/// Phase 15 exit criterion 6: the same with a column-primary table (column blocks of at most 16
+/// entries), columnar scans included.
+#[test]
+fn column_table_holds_are_bounded() {
+    lsm_holds_bounded_with(true, nexdb_txn::RowStorage::Column);
 }
 
 /// Agent code review of item 6 (finding 5): the same with the block cache disabled, so every
@@ -531,14 +538,14 @@ fn lsm_holds_are_bounded() {
 /// section.
 #[test]
 fn lsm_holds_are_bounded_without_the_block_cache() {
-    lsm_holds_bounded_with(false);
+    lsm_holds_bounded_with(false, nexdb_txn::RowStorage::Lsm);
 }
 
-fn lsm_holds_bounded_with(block_cache: bool) {
-    use nexdb_txn::{LsmConfig, RowStorage};
+fn lsm_holds_bounded_with(block_cache: bool, storage: nexdb_txn::RowStorage) {
+    use nexdb_txn::LsmConfig;
     let config = EngineConfig {
         lock_stats: true,
-        row_storage: RowStorage::Lsm,
+        row_storage: storage,
         lsm: LsmConfig {
             memory_budget: 1 << 20,
             block_bytes: 512,
@@ -547,6 +554,8 @@ fn lsm_holds_bounded_with(block_cache: bool) {
             l0_trigger: 2,
             memtable_bytes: Some(16 << 10),
             block_cache,
+            max_block_entries: 16,
+            column_block_bytes: 512,
             ..LsmConfig::default()
         },
         ..EngineConfig::default()
@@ -613,4 +622,9 @@ fn read_everything_lsm(e: &Engine) {
     };
     assert_eq!(tx.scan_range(T, &all).unwrap().len(), ROWS as usize);
     assert!(tx.get_by_pk(T, &Value::Int64(5)).unwrap().is_some());
+    // Phase 15: a columnar scan (the column merge on column tables, chunks on others).
+    let columns = tx
+        .scan_table_columns(T, &[nexdb_core::ColumnId::ZERO], None)
+        .unwrap();
+    assert_eq!(columns.len(), ROWS as usize);
 }
