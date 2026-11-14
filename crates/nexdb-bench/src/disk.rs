@@ -234,6 +234,37 @@ fn environment(dir: &std::path::Path) -> String {
     format!("{cpus} CPUs ({}), {mount}", std::env::consts::ARCH)
 }
 
+/// The validity gate: `None` when the device honors `fdatasync`, else why not.
+///
+/// With the device's raw fdatasync p50 from `fio` (Phase 18 spec, "fsync gate"), the run is
+/// valid when that p50 is at least 20 µs (faster acknowledgements do not reach stable media)
+/// and the WAL's `sync_data` p50 at W = 1 (`small`) is at least half of it. Without it, the
+/// Phase 10 gate: `small` at least 50 µs and 16 KiB rows (`big`) more than 10 % slower. The
+/// Phase 10 gate misjudges latency-bound network disks (GCP smoke run, 2026-11-14).
+pub fn gate(small: Duration, big: Duration, fio_p50: Option<Duration>) -> Option<String> {
+    if let Some(fio) = fio_p50 {
+        return if fio < Duration::from_micros(20) {
+            Some(format!("fio fdatasync p50 {fio:?} < 20 µs"))
+        } else if small.as_secs_f64() < 0.5 * fio.as_secs_f64() {
+            Some(format!(
+                "sync_data p50 at W = 1 {small:?} < half of fio's fdatasync p50 {fio:?}"
+            ))
+        } else {
+            None
+        };
+    }
+    let (p_small, p_big) = (small.as_secs_f64(), big.as_secs_f64());
+    if small < Duration::from_micros(50) {
+        Some(format!("sync_data p50 at W = 1 is {small:?} < 50 µs"))
+    } else if (p_big - p_small).abs() <= 0.1 * p_small {
+        Some(format!(
+            "16 KiB rows: sync_data p50 {big:?} within 10 % of {small:?}"
+        ))
+    } else {
+        None
+    }
+}
+
 /// The real-disk commit measurement (Phase 10 spec, "Group commit decision"): `StdVfs` in
 /// `dir` (a real directory, not tmpfs), a 100 000-row table; the validity gate first, then
 /// A (saturated, W in {1, 2, 4, 8, 16}, `seconds` each) and B (8 writers paced at 1 000
@@ -250,6 +281,7 @@ pub fn commit_disk(
     seconds: u64,
     paced_seconds: u64,
     checkpoints: bool,
+    fio_p50: Option<Duration>,
 ) -> DiskReport {
     let vfs = Arc::new(nexdb_log::StdVfs::new(dir).expect("directory"));
     let config = nexdb_txn::EngineConfig {
@@ -293,23 +325,7 @@ pub fn commit_disk(
         gate_sync_p50: [small_run.sync[0], big_run.sync[0]],
         ..DiskReport::default()
     };
-    let (p_small, p_big) = (
-        small_run.sync[0].as_secs_f64(),
-        big_run.sync[0].as_secs_f64(),
-    );
-    report.gate_reason = if small_run.sync[0] < Duration::from_micros(50) {
-        Some(format!(
-            "sync_data p50 at W = 1 is {:?} < 50 µs",
-            small_run.sync[0]
-        ))
-    } else if (p_big - p_small).abs() <= 0.1 * p_small {
-        Some(format!(
-            "16 KiB rows: sync_data p50 {:?} within 10 % of {:?}",
-            big_run.sync[0], small_run.sync[0]
-        ))
-    } else {
-        None
-    };
+    report.gate_reason = gate(small_run.sync[0], big_run.sync[0], fio_p50);
     report.valid = report.gate_reason.is_none();
     for writers in [1, 2, 4, 8, 16] {
         let run = disk_run(&env, items, ROWS, writers, window, None, &small);
@@ -350,4 +366,28 @@ pub fn commit_disk(
             .to_owned()
     };
     report
+}
+
+#[cfg(test)]
+mod tests {
+    use super::gate;
+    use std::time::Duration;
+
+    const US: fn(u64) -> Duration = Duration::from_micros;
+
+    #[test]
+    fn fio_gate_accepts_honest_devices_and_rejects_fast_acknowledgements() {
+        // Local NVMe and pd-balanced of the smoke run: valid, although 16 KiB rows on pd are
+        // within 10 % (the Phase 10 gate's false rejection).
+        assert_eq!(gate(US(209), US(303), Some(US(90))), None);
+        assert_eq!(gate(US(803), US(835), Some(US(930))), None);
+        assert!(
+            gate(US(803), US(835), None).is_some(),
+            "Phase 10 gate without fio"
+        );
+        // A write-back cache acknowledging in microseconds.
+        assert!(gate(US(60), US(90), Some(US(8))).is_some());
+        // The WAL syncs far faster than the raw device: something skips the flush.
+        assert!(gate(US(30), US(40), Some(US(200))).is_some());
+    }
 }

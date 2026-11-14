@@ -130,6 +130,77 @@ fn recovery() {
     println!("{times:#?}");
 }
 
+fn str_arg(name: &str) -> Option<String> {
+    let args: Vec<String> = std::env::args().collect();
+    args.iter()
+        .position(|a| a == name)
+        .and_then(|i| args.get(i + 1))
+        .cloned()
+}
+
+/// `eshop --dir D [--products P] [--seconds S] [--clients C] [--rate R] [--analytics 0|1]`
+/// (Phase 18 spec): the e-shop workload on `StdVfs` in an empty directory.
+fn eshop(seed: u64) {
+    use nexdb_bench::eshop;
+    let dir = str_arg("--dir").expect("--dir <empty directory on a real disk>");
+    let vfs = std::sync::Arc::new(nexdb_log::StdVfs::new(std::path::Path::new(&dir)).expect("dir"));
+    let engine = nexdb_txn::Engine::create(
+        vfs,
+        eshop::config(nexdb_txn::EngineConfig {
+            lock_stats: true,
+            ..nexdb_txn::EngineConfig::default()
+        }),
+    )
+    .expect("create (the directory must be empty)");
+    let products = i64::try_from(arg("--products", 200_000)).expect("products");
+    let t0 = std::time::Instant::now();
+    let shop = eshop::setup(&engine, products, seed);
+    engine.checkpoint().expect("checkpoint after load");
+    let load = t0.elapsed();
+    let opts = eshop::EshopOpts {
+        products,
+        seconds: str_arg("--seconds").map_or(120.0, |s| s.parse().expect("--seconds")),
+        clients: usize::try_from(arg("--clients", 8)).expect("clients"),
+        rate: str_arg("--rate").map(|r| r.parse().expect("--rate")),
+        analytics: arg("--analytics", 1) != 0,
+        seed,
+        ..eshop::EshopOpts::default()
+    };
+    let report = eshop::run(&engine, &shop, &opts);
+    print!("{}", eshop::render(&report, load));
+    println!(
+        "lock holds p99.9: {:?}",
+        engine
+            .lock_stats()
+            .iter()
+            .map(|(c, s)| (c, s.hold_quantile(0.999)))
+            .collect::<Vec<_>>()
+    );
+}
+
+/// `eshop-analytics --dir D --lines N [--csv F]` (Phase 18 spec, "Analytics comparison").
+fn eshop_analytics(seed: u64) {
+    use nexdb_bench::eshop;
+    let dir = str_arg("--dir").expect("--dir <empty directory>");
+    let lines = i64::try_from(arg("--lines", 10_000_000)).expect("lines");
+    let csv = str_arg("--csv");
+    let report = eshop::analytics(
+        std::path::Path::new(&dir),
+        lines,
+        csv.as_deref().map(std::path::Path::new),
+        seed,
+    );
+    println!("{report:#?}");
+    if let Some(csv) = csv {
+        // The runner feeds these to the DuckDB CLI (same literal, same order).
+        let sql = std::path::Path::new(&dir).join("duckdb-load.sql");
+        std::fs::write(&sql, eshop::duckdb_sql(&csv, report.from_day)).expect("sql");
+        let q = std::path::Path::new(&dir).join("duckdb-queries.sql");
+        std::fs::write(&q, eshop::duckdb_queries(report.from_day)).expect("sql");
+        println!("duckdb sql: {} {}", sql.display(), q.display());
+    }
+}
+
 fn seconds(name: &str, default: u64) -> Duration {
     Duration::from_secs(arg(name, default))
 }
@@ -236,6 +307,11 @@ fn main() {
                 arg("--seconds", 20),
                 arg("--paced-seconds", 60),
                 arg("--checkpoints", 1) != 0,
+                // Phase 18: the device's raw fdatasync p50 from fio, for the validity gate.
+                args.iter()
+                    .position(|a| a == "--fio-p50-us")
+                    .and_then(|i| args.get(i + 1))
+                    .map(|v| std::time::Duration::from_micros(v.parse().expect("--fio-p50-us"))),
             );
             println!("commit-disk: {report:#?}");
         }
@@ -265,12 +341,14 @@ fn main() {
             let n = usize::try_from(arg("--commits", 3_000_000)).expect("commits");
             experiments::help_tail(n, seed);
         }
+        Some("eshop") => eshop(seed),
+        Some("eshop-analytics") => eshop_analytics(seed),
         Some("correctness") => correctness(),
         Some("crash") => crash(),
         Some("recovery") => recovery(),
         _ => {
             eprintln!(
-                "usage: nexdb-experiment correctness|crash|recovery|v1|v2|v3|latency|commit-disk|new-values|lsm-reads|help-tail|column-scan|drop-column [--ops N] [--commits N] [--dir D] [--checkpoints 0|1] [--paced-seconds S] [--rate R] [--rows N] [--seconds S] [--iterations K] [--commit-rate R] [--seed X] [--storage lsm|reference|column] [--lsm standard|tiny] [--lock-stats 0|1] [--maintenance standard|heavy] [--representations 0|1] [--segment-size BYTES] [--checkpoint-seconds S] [--l0-phase K] [--runs N] [--dirty-updates N]"
+                "usage: nexdb-experiment correctness|crash|recovery|v1|v2|v3|latency|commit-disk|new-values|lsm-reads|help-tail|column-scan|drop-column|eshop|eshop-analytics [--products P] [--clients C] [--lines N] [--csv F] [--fio-p50-us X] [--ops N] [--commits N] [--dir D] [--checkpoints 0|1] [--paced-seconds S] [--rate R] [--rows N] [--seconds S] [--iterations K] [--commit-rate R] [--seed X] [--storage lsm|reference|column] [--lsm standard|tiny] [--lock-stats 0|1] [--maintenance standard|heavy] [--representations 0|1] [--segment-size BYTES] [--checkpoint-seconds S] [--l0-phase K] [--runs N] [--dirty-updates N]"
             );
             std::process::exit(2);
         }
