@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use nexdb_core::{
     CatalogVersion, ColumnDef, ColumnId, DataType, F64, IndexDef, IndexId, Json, PartitionId,
-    ProjectionDef, ProjectionId, Row, RowId, TableDef, TableId, TableStorage, Timestamp, TxnId,
-    Value,
+    ProjectionDef, ProjectionId, Row, RowId, SchemaChange, TableDef, TableId, TableStorage,
+    Timestamp, TxnId, Value,
 };
 
 use crate::record::{CatalogChange, CatalogRecord, CommitRecord, MutationOp, Record, RowMutation};
@@ -344,6 +344,7 @@ pub fn get_table_def(r: &mut Reader<'_>) -> DecodeResult<TableDef> {
         columns,
         primary_key: ColumnId::new(r.u16()?),
         storage: Default::default(),
+        evolution: Default::default(),
     })
 }
 
@@ -458,6 +459,27 @@ pub(crate) fn encode_record_as(record: &Record, format: u8) -> Vec<u8> {
                     w.u8(2);
                     put_index_def(&mut w, def);
                 }
+                CatalogChange::AlterTable { table, change } => match change {
+                    SchemaChange::AddColumn { column, default } => {
+                        w.u8(3);
+                        w.u32(table.get());
+                        w.str(&column.name);
+                        w.u8(data_type_tag(column.data_type));
+                        w.u8(u8::from(column.nullable));
+                        put_value(&mut w, default);
+                    }
+                    SchemaChange::RenameColumn { column, name } => {
+                        w.u8(4);
+                        w.u32(table.get());
+                        w.u16(column.get());
+                        w.str(name);
+                    }
+                    SchemaChange::DropColumn { column } => {
+                        w.u8(5);
+                        w.u32(table.get());
+                        w.u16(column.get());
+                    }
+                },
             }
         }
     }
@@ -531,6 +553,38 @@ pub fn decode_record(data: &[u8], expected_format: u8) -> DecodeResult<Record> {
                 }
                 1 => CatalogChange::CreateProjection(get_projection_def(&mut r)?),
                 2 => CatalogChange::CreateIndex(get_index_def(&mut r)?),
+                // Phase 16: ALTER TABLE (structure only; `validate_meta` checks the change).
+                3 => {
+                    let table = TableId::new(r.u32()?);
+                    let name = r.str()?;
+                    let data_type = data_type_from_tag(r.u8()?)?;
+                    let nullable = r.bool()?;
+                    let default = get_value(&mut r)?;
+                    CatalogChange::AlterTable {
+                        table,
+                        change: SchemaChange::AddColumn {
+                            column: ColumnDef {
+                                name,
+                                data_type,
+                                nullable,
+                            },
+                            default,
+                        },
+                    }
+                }
+                4 => CatalogChange::AlterTable {
+                    table: TableId::new(r.u32()?),
+                    change: SchemaChange::RenameColumn {
+                        column: ColumnId::new(r.u16()?),
+                        name: r.str()?,
+                    },
+                },
+                5 => CatalogChange::AlterTable {
+                    table: TableId::new(r.u32()?),
+                    change: SchemaChange::DropColumn {
+                        column: ColumnId::new(r.u16()?),
+                    },
+                },
                 t => return Err(format!("invalid catalog change tag {t}")),
             };
             Record::Catalog(CatalogRecord {
@@ -599,6 +653,7 @@ pub(crate) mod strategies {
                 columns,
                 primary_key: ColumnId::new(pk),
                 storage: Default::default(),
+                evolution: Default::default(),
             })
     }
 
@@ -674,6 +729,43 @@ pub(crate) mod strategies {
                         }),
                     }
                 )),
+            // Phase 16: the three schema changes.
+            (any::<u64>(), any::<u64>(), any::<u32>(), schema_change()).prop_map(
+                |(ts, cv, table, change)| Record::Catalog(CatalogRecord {
+                    commit_ts: Timestamp::new(ts),
+                    catalog_version: CatalogVersion::new(cv),
+                    change: CatalogChange::AlterTable {
+                        table: TableId::new(table),
+                        change,
+                    },
+                })
+            ),
+        ]
+    }
+
+    pub fn schema_change() -> impl Strategy<Value = SchemaChange> {
+        let column =
+            ("[a-z]{0,4}", 0u8..5, any::<bool>()).prop_map(|(name, t, nullable)| ColumnDef {
+                name,
+                data_type: [
+                    DataType::Int64,
+                    DataType::Float64,
+                    DataType::Bool,
+                    DataType::Text,
+                    DataType::Json,
+                ][t as usize],
+                nullable,
+            });
+        prop_oneof![
+            (column, value())
+                .prop_map(|(column, default)| SchemaChange::AddColumn { column, default }),
+            (any::<u16>(), "[a-z]{0,4}").prop_map(|(c, name)| SchemaChange::RenameColumn {
+                column: ColumnId::new(c),
+                name
+            }),
+            any::<u16>().prop_map(|c| SchemaChange::DropColumn {
+                column: ColumnId::new(c)
+            }),
         ]
     }
 }
@@ -795,6 +887,7 @@ mod tests {
                 columns: vec![],
                 primary_key: ColumnId::ZERO,
                 storage: Default::default(),
+                evolution: Default::default(),
             }),
         });
         let mut bytes = encode_record(&rec);
@@ -860,6 +953,7 @@ mod tests {
                 }],
                 primary_key: ColumnId::ZERO,
                 storage: Default::default(),
+                evolution: Default::default(),
             }),
         });
         let mut expected = vec![2, 2, 1];
@@ -870,6 +964,67 @@ mod tests {
             0, 0, 0, 0, 1, 0, 0, 0, b't', 1, 0, 0, 0, 1, 0, 0, 0, b'k', 4, 1, 0, 0,
         ]);
         assert_eq!(encode_record(&catalog), expected);
+    }
+
+    /// Phase 16: `AlterTable` change tags 3 (add: table, column as in `put_table_def`,
+    /// default value), 4 (rename: table, slot u16, name), 5 (drop: table, slot u16), catalog
+    /// `kind_version` 1; a Phase 15 decoder, which knows tags 0–2, rejects them ("invalid
+    /// catalog change tag").
+    #[test]
+    fn alter_table_golden_bytes() {
+        let rec = |change| {
+            Record::Catalog(CatalogRecord {
+                commit_ts: Timestamp::new(2),
+                catalog_version: CatalogVersion::new(3),
+                change: CatalogChange::AlterTable {
+                    table: TableId::new(1),
+                    change,
+                },
+            })
+        };
+        let head = |tag: u8| {
+            let mut v = vec![2, 2, 1];
+            v.extend_from_slice(&2u64.to_le_bytes());
+            v.extend_from_slice(&3u64.to_le_bytes());
+            v.push(tag);
+            v.extend_from_slice(&1u32.to_le_bytes());
+            v
+        };
+        let add = rec(SchemaChange::AddColumn {
+            column: ColumnDef {
+                name: "c".to_owned(),
+                data_type: DataType::Int64,
+                nullable: false,
+            },
+            default: Value::Int64(5),
+        });
+        let mut expected = head(3);
+        expected.extend_from_slice(&[1, 0, 0, 0, b'c', 0, 0, 2]);
+        expected.extend_from_slice(&5i64.to_le_bytes());
+        assert_eq!(encode_record(&add), expected);
+        assert_eq!(decode_record(&expected, FORMAT_VERSION), Ok(add));
+        let rename = rec(SchemaChange::RenameColumn {
+            column: ColumnId::new(2),
+            name: "d".to_owned(),
+        });
+        let mut expected = head(4);
+        expected.extend_from_slice(&[2, 0, 1, 0, 0, 0, b'd']);
+        assert_eq!(encode_record(&rename), expected);
+        assert_eq!(decode_record(&expected, FORMAT_VERSION), Ok(rename));
+        let drop = rec(SchemaChange::DropColumn {
+            column: ColumnId::new(2),
+        });
+        let mut expected = head(5);
+        expected.extend_from_slice(&[2, 0]);
+        assert_eq!(encode_record(&drop), expected);
+        assert_eq!(decode_record(&expected, FORMAT_VERSION), Ok(drop));
+        let mut unknown = head(6);
+        unknown.extend_from_slice(&[2, 0]);
+        assert!(
+            decode_record(&unknown, FORMAT_VERSION)
+                .unwrap_err()
+                .contains("invalid catalog change tag 6")
+        );
     }
 
     #[test]
@@ -920,6 +1075,7 @@ mod tests {
             }],
             primary_key: ColumnId::ZERO,
             storage,
+            evolution: Default::default(),
         };
         let rec = |storage| {
             Record::Catalog(CatalogRecord {

@@ -87,6 +87,10 @@ impl DurableMeta {
                     CatalogChange::CreateIndex(def) => {
                         self.indexes.insert(def.id, (def.clone(), ts));
                     }
+                    CatalogChange::AlterTable { table, change } => {
+                        let t = self.tables.get_mut(table).expect("validated table");
+                        t.def = altered(&t.def, change, ts, c.catalog_version);
+                    }
                 }
             }
         }
@@ -222,9 +226,58 @@ pub(crate) fn validate_meta(view: &impl CatalogView, record: &Record) -> Result<
                 }
                 CatalogChange::CreateProjection(def) => validate_projection(view, def, None),
                 CatalogChange::CreateIndex(def) => validate_index(view, def, None),
+                CatalogChange::AlterTable { table, change } => {
+                    validate_alter(view, *table, change, ts, c.catalog_version).map(|_| ())
+                }
             }
         }
     }
+}
+
+/// Phase 16: checks an `AlterTable` against the current definition (`TableDef::evolve`) and the
+/// representations (`DROP COLUMN` of a referenced column is refused). Returns the new definition.
+pub(crate) fn validate_alter(
+    view: &impl CatalogView,
+    table: TableId,
+    change: &nexdb_core::SchemaChange,
+    ts: Timestamp,
+    version: CatalogVersion,
+) -> Result<TableDef, String> {
+    let (def, _) = view
+        .table(table)
+        .ok_or_else(|| format!("alter of unknown table {table}"))?;
+    if let nexdb_core::SchemaChange::DropColumn { column } = change {
+        let projected = view
+            .projections()
+            .values()
+            .any(|(p, _)| p.table == table && p.columns.contains(column));
+        let indexed = view
+            .indexes()
+            .values()
+            .any(|(i, _)| i.table == table && i.column == *column);
+        if projected || indexed {
+            return Err(format!(
+                "column {column} of table {table} is used by a projection or an index"
+            ));
+        }
+    }
+    def.evolve(change, ts, version.get())
+        .map_err(|e| e.to_string())
+}
+
+/// The definition after a validated `AlterTable`.
+///
+/// # Panics
+///
+/// If the change was not validated against `def`.
+pub(crate) fn altered(
+    def: &TableDef,
+    change: &nexdb_core::SchemaChange,
+    ts: Timestamp,
+    version: CatalogVersion,
+) -> TableDef {
+    def.evolve(change, ts, version.get())
+        .expect("validated schema change")
 }
 
 /// Checks a projection definition (ids dense, names unique, table exists and was created

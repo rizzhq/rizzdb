@@ -247,6 +247,19 @@ impl ReplayTarget for EngineReplay<'_> {
         Ok(())
     }
 
+    /// Phase 16: the table's definition from `ts` on (its authority's `schema_changed`).
+    fn alter_table(&mut self, def: &TableDef, _ts: Timestamp) -> Result<()> {
+        let table = self.tables.get_mut(&def.id).ok_or_else(|| {
+            corrupted(
+                &self.manifest,
+                format!("replayed AlterTable for unknown table {}", def.id),
+            )
+        })?;
+        table.def = def.clone();
+        table.authority.schema_changed(def);
+        Ok(())
+    }
+
     fn validate(
         &mut self,
         ts: Timestamp,

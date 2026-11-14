@@ -915,6 +915,7 @@ mod tests {
             ],
             primary_key: ColumnId::ZERO,
             storage: Default::default(),
+            evolution: Default::default(),
         }
     }
 

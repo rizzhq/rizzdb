@@ -49,6 +49,7 @@ fn create_table() -> Record {
             ],
             primary_key: ColumnId::ZERO,
             storage: Default::default(),
+            evolution: Default::default(),
         }),
     })
 }

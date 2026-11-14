@@ -18,6 +18,7 @@ pub use ids::{
 };
 pub use range::KeyRange;
 pub use schema::{
-    ColumnDef, DataType, IndexDef, ProjectionDef, Row, TableDef, TableDefInput, TableStorage,
+    ColumnDef, DataType, Evolution, IndexDef, ProjectionDef, Row, SchemaChange, TableDef,
+    TableDefInput, TableStorage,
 };
 pub use value::{F64, Json, Value};

@@ -52,6 +52,7 @@ fn def(id: u32) -> TableDef {
         ],
         primary_key: ColumnId::ZERO,
         storage: Default::default(),
+        evolution: Default::default(),
     }
 }
 
@@ -1215,6 +1216,10 @@ impl ReplayTarget for Routing {
 
     fn create_table(&mut self, def: &TableDef, ts: Timestamp) -> Result<(), Error> {
         self.inner.create_table(def, ts)
+    }
+
+    fn alter_table(&mut self, def: &TableDef, ts: Timestamp) -> Result<(), Error> {
+        self.inner.alter_table(def, ts)
     }
 
     fn validate(

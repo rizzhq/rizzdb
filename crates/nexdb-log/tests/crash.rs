@@ -68,6 +68,7 @@ impl Workload {
                 columns: items.columns,
                 primary_key: items.primary_key,
                 storage: Default::default(),
+                evolution: Default::default(),
             }),
         }));
         for (m, txn) in commits {
@@ -120,6 +121,7 @@ impl Workload {
                 }],
                 primary_key: ColumnId::ZERO,
                 storage: Default::default(),
+                evolution: Default::default(),
             }),
         }));
     }

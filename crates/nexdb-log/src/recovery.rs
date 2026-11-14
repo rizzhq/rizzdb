@@ -278,6 +278,14 @@ pub trait ReplayTarget {
     /// The target's errors (recovery fails with them).
     fn create_table(&mut self, def: &TableDef, ts: Timestamp) -> Result<()>;
 
+    /// Phase 16: a replayed `AlterTable` at `ts`; `def` is the table's definition from `ts`
+    /// on (the history took the record).
+    ///
+    /// # Errors
+    ///
+    /// The target's errors (recovery fails with them).
+    fn alter_table(&mut self, def: &TableDef, ts: Timestamp) -> Result<()>;
+
     /// Row-level rules of the mutations of `record` whose table has `replay_from < ts`, against
     /// the table state at `ts − 1` **with the record's own context** (review 13a-3): a key freed
     /// by a delete in this record may be inserted by another of its mutations; two puts of one
@@ -818,8 +826,18 @@ fn replay_record(
         }
         Record::Catalog(c) => {
             history.push(c).map_err(RecordFailure::Rule)?;
-            if let CatalogChange::CreateTable(def) = &c.change {
-                target.create_table(def, ts).map_err(RecordFailure::Fatal)?;
+            match &c.change {
+                CatalogChange::CreateTable(def) => {
+                    target.create_table(def, ts).map_err(RecordFailure::Fatal)?;
+                }
+                CatalogChange::AlterTable { table, .. } => {
+                    let (def, _) = history
+                        .table_at(*table, ts)
+                        .expect("the history took the record");
+                    let def = def.clone();
+                    target.alter_table(&def, ts).map_err(RecordFailure::Fatal)?;
+                }
+                _ => {}
             }
         }
         Record::Commit(c) => {
@@ -1234,6 +1252,13 @@ impl ReplayTarget for FullStateTarget {
             .tables
             .insert(def.id, TableState::new(def.clone(), ts));
         self.replay_from.insert(def.id, ts);
+        Ok(())
+    }
+
+    fn alter_table(&mut self, def: &TableDef, _ts: Timestamp) -> Result<()> {
+        if let Some(t) = self.state.tables.get_mut(&def.id) {
+            t.def = def.clone();
+        }
         Ok(())
     }
 

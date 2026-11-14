@@ -44,6 +44,9 @@ impl Record {
                     CatalogChange::CreateIndex(d) => {
                         format!("create index {} {:?} on table {}", d.id, d.name, d.table)
                     }
+                    CatalogChange::AlterTable { table, change } => {
+                        format!("alter table {table}: {change:?}")
+                    }
                 };
                 format!("catalog record at commit_ts {} ({change})", c.commit_ts)
             }
@@ -105,4 +108,11 @@ pub enum CatalogChange {
     CreateProjection(ProjectionDef),
     /// Create a bitmap index (ADR 0008).
     CreateIndex(IndexDef),
+    /// Phase 16 (ADR 0020): `ADD`, `RENAME` or `DROP COLUMN` of a table (change tags 3–5).
+    AlterTable {
+        /// The table.
+        table: TableId,
+        /// The change.
+        change: nexdb_core::SchemaChange,
+    },
 }
