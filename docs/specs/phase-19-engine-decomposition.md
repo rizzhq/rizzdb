@@ -158,6 +158,48 @@ None.
 
 ## Implementation notes
 
+### Item 1 (legacy reading removed)
+
+1. **Detection.** `checkpoint::legacy_database` names the first P0 file of a directory, in
+   this order: a CRC-valid format 1 manifest, a P0 checkpoint above timestamp 0, a WAL segment
+   with a genuine format 1 header holding data. `recovery::plan` returns it as `Unsupported`
+   when no valid manifest exists and `holds_data` is true (a format 1 manifest is already
+   `Unsupported` from `newest_valid_manifest`, with the P0-specific message
+   `MANIFEST_V1_UNSUPPORTED`). `bootstrap` checks it before the manifest, so `create` refuses
+   a P0 directory with `DatabaseExists`. Messages name the file and the format ("manifest v1",
+   "a P0 checkpoint", "WAL format 1").
+2. **`holds_data` without decoding P0 frames** (conservative choice): a genuine format 1
+   segment holds data if any byte after its 16-byte header is non-zero. Before, it needed a
+   valid P0 frame; a torn P0 segment now counts as data too, so `create` refuses rather than
+   removes it. An empty `checkpoint-0.ckpt` without a manifest stays a bootstrap leftover
+   (removed by `create`, as before and as `bootstrap_removes_leftovers_but_not_data` checks).
+3. **Format 1 segment in a format 2 database.** A format 1 segment that replay would read is
+   refused in `plan` (while it sums the replay bytes, reading only the header), so the refusal
+   happens before the pre-replay lease extension writes a manifest; the `WalReader` refuses it
+   too. A format 1 segment after a format 2 one stays `WalCorrupted`, as does the disguised
+   header (checked first). Covered segments are skipped unread, as before.
+4. **Codec.** `decode_record` refuses every format 1 payload; `encode_record_as(_, FORMAT_1)`
+   stays for the fixtures. The framing helpers keep their format 1 branches (header parsing
+   is needed for detection and the disguised-header rule).
+5. **`AnyManifest`** keeps its one variant `V2` (exit 1 as written); the `let … else` patterns
+   on it became irrefutable and were simplified.
+6. **Test support.** The full-state writer path and `MirroredDurable` live in
+   `nexdb-log/src/testing/full_state.rs`, re-exported from `testing`; the moved items are
+   `#[doc(hidden)]` (the `testing` module itself stays documented). `Checkpointer` gained
+   `pub(crate)` accessors `vfs()` and `probe()` for the moved `impl` block, and
+   `Durable::append_validated` became `pub(crate)`. `DurableState::encode`/`decode` stay (the
+   state codec; the P0 fixture writes it).
+7. **Tests changed in place** (same names; their format 1 parts now assert the refusal):
+   `codec::tests::record_round_trip_and_determinism`,
+   `codec::tests::format_1_golden_bytes_and_kind_version`,
+   `wal::tests::format_byte_corrupted_to_1_is_corruption`, `wal::tests::pre_filter_offsets_per_format`,
+   `wal::tests::payload_of_the_other_format_is_not_a_valid_frame`,
+   `wal::tests::format_1_segments_then_format_2_replay`,
+   `manifest::tests::newest_valid_manifest_spans_both_formats`,
+   `manifest::tests::unknown_versions_are_unsupported_not_invalid` (one more case: a genuine
+   v1 manifest), and `recovery_v2::the_pre_replay_lease_is_written_once_before_replay` (its
+   upgrade-path assertion removed).
+
 ## Review log
 
 | Item | Source | Finding | Resolution |

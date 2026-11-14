@@ -4,14 +4,13 @@
 //! manifest, a carried table, torn and empty tails) recovers to the model, with a crash at every
 //! operation of the recovery; replay validation reads the authorities at `ts − 1` (row-level
 //! rules, commit context, skipped tables, the insert-only rule of the columnar test authority);
-//! `StopBefore` through `EngineConfig`; mixed databases (a P0 database upgraded, then new tables
-//! beside the upgraded ones, the columnar test authority beside the reference); reopen
-//! equivalence against a shadow model of a random workload with checkpoints and crashes.
+//! `StopBefore` through `EngineConfig`; P0 databases refused (Phase 19); reopen equivalence
+//! against a shadow model of a random workload with checkpoints and crashes.
 //!
 //! Item 6 (the crash and upgrade campaign): every matrix case crashed at every operation of
-//! its recovery, the `StopBefore` recovery crashed at every operation under both policies, both
-//! P0 shapes upgraded and crashed at every operation (representations rebuilt), a
-//! lease-extending checkpoint crashed at every operation; after each, the next recovery that
+//! its recovery, the `StopBefore` recovery crashed at every operation under both policies, a
+//! lease-extending checkpoint crashed at every operation (the P0 upgrade cases were removed with
+//! the upgrade in Phase 19); after each, the next recovery that
 //! writes a manifest leaves exactly the needed files (exit criterion 7) and its components
 //! decode to the engine's state (content equality).
 
@@ -24,7 +23,7 @@ use nexdb_core::{
     ProjectionDef, ProjectionId, Row, RowId, TableDef, TableDefInput, TableId, Timestamp, TxnId,
     Value,
 };
-use nexdb_log::checkpoint::{manifest_name, newest_valid_manifest, parse_manifest_name};
+use nexdb_log::checkpoint::{manifest_name, newest_valid_manifest};
 use nexdb_log::codec::FORMAT_1;
 use nexdb_log::files::{file_name, parse_file_name};
 use nexdb_log::manifest::AnyManifest;
@@ -210,14 +209,6 @@ fn fixture(builder: &FixtureBuilder, seed: u64) -> SimVfs {
     let vfs = SimVfs::new(seed);
     builder.write(&vfs).unwrap();
     vfs
-}
-
-fn manifest_numbers(vfs: &SimVfs) -> Vec<u64> {
-    vfs.list()
-        .unwrap()
-        .iter()
-        .filter_map(|n| parse_manifest_name(n))
-        .collect()
 }
 
 fn wal_corrupted(result: Result<Engine, Error>) -> String {
@@ -412,7 +403,7 @@ fn engine_recovery_matrix_matches_the_model() {
             "{}",
             case.name
         );
-        assert!(!r.upgraded && r.truncated.is_none(), "{}", case.name);
+        assert!(r.truncated.is_none(), "{}", case.name);
         assert_eq!(
             (r.min_replay_from.get(), r.components),
             (case.min_replay_from, case.components),
@@ -543,9 +534,7 @@ fn a_lease_extending_checkpoint_crashed_at_every_operation() {
         drop(e);
         let crashed = vfs.crash(k);
         let names = crashed.list().unwrap();
-        let AnyManifest::V2(m) = newest_valid_manifest(&crashed, &names).unwrap().unwrap() else {
-            panic!("format 2")
-        };
+        let AnyManifest::V2(m) = newest_valid_manifest(&crashed, &names).unwrap().unwrap();
         for (id, _) in names.iter().filter_map(|n| parse_file_name(n)) {
             assert!(
                 id < m.next_file_id,
@@ -959,195 +948,83 @@ fn stop_before_crash_at_every_operation_through_the_engine() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Mixed old and new databases
+// P0 databases are refused (Phase 19, decision D2)
 // ---------------------------------------------------------------------------------------------
 
-/// A P0 database: the bootstrap's empty P0 checkpoint named by `MANIFEST-1`, with `n = 2` a
-/// P0 checkpoint at 8 (tables t0 and t1, the index) named by `MANIFEST-2`; WAL format 1 for
-/// records 1..=12 (the projection's creation among them) and format 2 for 13..=18.
-fn p0_fixture_n(n: u64, seed: u64) -> SimVfs {
+/// A P0 database: the bootstrap's empty P0 checkpoint named by `MANIFEST-1`, a P0 checkpoint at
+/// 8 (tables t0 and t1, the index) named by `MANIFEST-2`; WAL format 1 for records 1..=12 (the
+/// projection's creation among them) and format 2 for 13..=18.
+fn p0_fixture(seed: u64) -> SimVfs {
     let records = history();
     let vfs = SimVfs::new(seed);
     let empty = write_p0_checkpoint(&vfs, 1, &DurableState::default()).unwrap();
     write_manifest_v1(&vfs, &empty).unwrap();
-    if n > 1 {
-        let m = write_p0_checkpoint(&vfs, n, &model(&records, 8)).unwrap();
-        write_manifest_v1(&vfs, &m).unwrap();
-    }
+    let m = write_p0_checkpoint(&vfs, 2, &model(&records, 8)).unwrap();
+    write_manifest_v1(&vfs, &m).unwrap();
     write_wal(&vfs, &records[..12], 3, FORMAT_1, 0).unwrap();
     write_wal(&vfs, &records[12..], 3, SEGMENT_FORMAT, 0).unwrap();
     vfs
 }
 
-fn p0_fixture(seed: u64) -> SimVfs {
-    p0_fixture_n(2, seed)
+/// Every file of the directory with its content.
+fn snapshot(vfs: &SimVfs) -> Vec<(String, Vec<u8>)> {
+    vfs.list()
+        .unwrap()
+        .into_iter()
+        .map(|n| {
+            let data = vfs.open(&n).unwrap().read_all().unwrap();
+            (n, data)
+        })
+        .collect()
 }
 
-/// The rebuilt projection (`p0` on t1) and index (`i0` on t0) answer like the row store at
-/// `visible_ts` (exit criterion 6: representations rebuilt after an upgrade).
-fn check_representations(e: &Engine) {
-    let ts = e.visible_ts();
-    let wait = std::time::Duration::from_secs(10);
-    assert!(
-        e.wait_for_coverage(ProjectionId::new(0), ts, wait),
-        "projection rebuilt"
-    );
-    assert!(e.wait_for_index(IndexId::new(0), ts, wait), "index rebuilt");
-    let tx = e.begin_read_only();
-    let p = ProjectionId::new(0);
-    assert_eq!(
-        tx.scan_projection(p, None).unwrap(),
-        tx.scan_projected(p, None).unwrap()
-    );
-    for v in 0..10 {
-        let v = Value::Int64(v);
-        let i = IndexId::new(0);
-        assert_eq!(
-            tx.index_lookup(i, &v).unwrap(),
-            tx.lookup_by_scan(i, &v).unwrap(),
-            "index lookup of {v:?}"
-        );
-    }
-}
-
-/// Exit criterion 6 for both P0 shapes (bootstrap only: everything replayed from WAL formats 1
-/// and 2; a P0 checkpoint at 8): the engine opens the model state, writes exactly one format 2
-/// manifest, deletes the P0 files, leaves exactly the needed files, rebuilds the
-/// representations, and a reopen is a no-op.
+/// Exit criterion 1 through the engine: `Engine::open` refuses a P0 database with
+/// `Unsupported` naming the file and its format (the manifest checked first; without
+/// manifests the P0 checkpoint; without both the format 1 WAL), `Engine::create` refuses it as
+/// a directory holding data, and neither removes or changes a file.
 #[test]
-fn p0_databases_upgrade_through_the_engine() {
-    let expected = model(&history(), 18);
-    for n in [1, 2] {
-        let vfs = p0_fixture_n(n, 4);
-        let e = open(&vfs).unwrap();
-        assert_eq!(state(&e), expected, "manifest {n}");
-        let r = e.recovery_report().clone();
-        assert!(r.upgraded && r.checkpointed, "{r:?}");
-        assert_eq!(r.replayed, if n == 1 { 18 } else { 10 });
-        assert_eq!(e.current_manifest().n, n + 1, "one manifest");
-        assert_eq!(e.current_manifest().derived.len(), 2);
-        assert_exact_directory(&vfs, &e, "upgraded");
-        assert_eq!(manifest_state(&shared(&vfs)).unwrap().1, expected);
-        check_representations(&e);
-        drop(e);
-        let again = open(&vfs).unwrap();
-        assert_eq!(state(&again), expected);
-        let r = again.recovery_report();
-        assert!(!r.upgraded && !r.checkpointed, "{r:?}");
-        check_representations(&again);
-    }
-}
-
-/// Exit criterion 6 through the engine, and a mixed database: a P0 database opens with the
-/// model state (the upgraded tables' rows from the P0 checkpoint, the rest replayed), is
-/// re-persisted in format 2 by one manifest with every table written, its P0 files are gone;
-/// then tables created by the new engine (one on the columnar test authority) live beside the
-/// upgraded ones, an idle upgraded table is carried forward, and a reopen equals the engine.
-#[test]
-fn p0_database_upgrades_and_mixes_with_new_tables() {
-    let records = history();
-    let vfs = p0_fixture(1);
-    let e = open(&vfs).unwrap();
-    assert_eq!(state(&e), model(&records, 18));
-    let r = e.recovery_report().clone();
-    assert!(r.upgraded && r.checkpointed);
-    assert_eq!(r.replayed, 10);
-    let m = e.current_manifest();
-    assert_eq!(m.n, 3, "exactly one manifest written by the upgrade");
-    assert!(
-        m.tables
-            .values()
-            .all(|c| c.replay_from() == Timestamp::new(18))
-    );
-    let names = vfs.list().unwrap();
-    assert!(
-        !names.iter().any(|n| n.starts_with("checkpoint-")),
-        "{names:?}"
-    );
-    assert_eq!(manifest_numbers(&vfs), vec![3]);
-    drop(e);
-
-    let cfg = || config(InvalidRecordPolicy::Fail, &["c"]);
-    let e = Engine::open(shared(&vfs), cfg()).unwrap();
-    let input = |name: &str| TableDefInput {
-        name: name.to_owned(),
-        columns: def(0).columns,
-        primary_key: ColumnId::ZERO,
-    };
-    let (c, _) = e.create_table(input("c")).unwrap();
-    let (n, _) = e.create_table(input("n")).unwrap();
-    let mut tx = e.begin();
-    for k in 0..5 {
-        tx.insert(c, Row::new(vec![Value::Int64(k), Value::Int64(k)]))
-            .unwrap();
-        tx.insert(n, Row::new(vec![Value::Int64(k), Value::Int64(k)]))
-            .unwrap();
-    }
-    tx.insert(t(1), Row::new(vec![Value::Int64(90), Value::Int64(0)]))
-        .unwrap();
-    tx.commit().unwrap();
-    let idle = e.current_manifest().tables[&t(2)].clone();
-    e.checkpoint().unwrap();
-    let m = e.current_manifest();
-    assert_eq!(
-        m.tables[&t(2)].files().next(),
-        idle.files().next(),
-        "the idle upgraded table is carried forward"
-    );
-    // A tail after the checkpoint (both kinds of authority), then a crash and a reopen.
-    let mut tx = e.begin();
-    tx.insert(c, Row::new(vec![Value::Int64(9), Value::Int64(9)]))
-        .unwrap();
-    tx.insert(t(0), Row::new(vec![Value::Int64(90), Value::Int64(0)]))
-        .unwrap();
-    tx.commit().unwrap();
-    let expected = state(&e);
-    drop(e);
-    let crashed = vfs.crash(7);
-    let e = Engine::open(shared(&crashed), cfg()).unwrap();
-    assert_eq!(state(&e), expected);
-    assert_eq!(e.recovery_report().replayed, 1);
-}
-
-/// A crash at every operation of the engine's upgrading recovery reopens to the model state
-/// (both P0 shapes); every crashed directory is still format 1 or already has the re-persist's
-/// format 2 manifest (never a format 2 manifest without files); the representations are
-/// rebuilt after the crashed upgrade.
-#[test]
-fn upgrade_crash_at_every_operation_through_the_engine() {
-    let expected = model(&history(), 18);
-    for n in [1, 2] {
-        let total = crash_every_operation(|| p0_fixture_n(n, 9), open, &expected, |_, _| {});
-        let (mut v1, mut v2) = (0, 0);
-        for k in 0..total {
-            let vfs = p0_fixture_n(n, 9);
-            vfs.halt_after(k);
-            let _ = open(&vfs);
-            let crashed = vfs.crash(k);
-            match newest_valid_manifest(&crashed, &crashed.list().unwrap())
-                .unwrap()
-                .unwrap()
-            {
-                AnyManifest::V1(m) => {
-                    assert_eq!(m.n, n, "op {k}");
-                    v1 += 1;
-                }
-                AnyManifest::V2(m) => {
-                    assert_eq!(m.n, n + 1, "op {k}: the re-persist is the first format 2");
-                    assert_eq!(m.checkpoint_ts, Timestamp::new(18));
-                    v2 += 1;
-                }
-            }
-            if k % 8 == 0 {
-                let e = open(&crashed).unwrap();
-                assert_eq!(state(&e), expected, "op {k}");
-                check_representations(&e);
+fn p0_databases_are_refused_through_the_engine() {
+    let vfs = p0_fixture(4);
+    let cases = [
+        (vec![], manifest_name(2), "manifest v1"),
+        (
+            vec!["MANIFEST-"],
+            nexdb_log::checkpoint::checkpoint_name(Timestamp::new(8)),
+            "a P0 checkpoint",
+        ),
+        (
+            vec!["MANIFEST-", "checkpoint-"],
+            segment_name(Timestamp::new(1)),
+            "WAL format 1",
+        ),
+    ];
+    for (removed, file, format) in cases {
+        for name in vfs.list().unwrap() {
+            if removed.iter().any(|p| name.starts_with(p)) {
+                vfs.remove(&name).unwrap();
             }
         }
+        vfs.sync_dir().unwrap();
+        let files = snapshot(&vfs);
+        match open(&vfs) {
+            Err(Error::Unsupported { message }) => {
+                assert!(
+                    message.contains(&file) && message.contains(format),
+                    "{message}"
+                );
+            }
+            Err(e) => panic!("expected Unsupported for {format}, got {e:?}"),
+            Ok(_) => panic!("expected Unsupported for {format}, got an engine"),
+        }
+        assert_eq!(snapshot(&vfs), files, "{format}: open removed nothing");
         assert!(
-            v1 > 0 && v2 > 0,
-            "manifest {n}: {v1} format 1, {v2} format 2"
+            matches!(
+                Engine::create(shared(&vfs), config(InvalidRecordPolicy::Fail, &[])),
+                Err(Error::DatabaseExists)
+            ),
+            "{format}"
         );
+        assert_eq!(snapshot(&vfs), files, "{format}: create removed nothing");
     }
 }
 

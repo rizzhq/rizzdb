@@ -28,7 +28,7 @@ pub struct TableMeta {
 /// the catalog-record rules, known tables, partition 0, non-empty strictly sorted mutations,
 /// `check_row`). The row-level rules (delete of a missing row, changed or duplicate primary
 /// key) are checked only by [`crate::DurableState`]: at recovery, by the shadow validator and
-/// by [`crate::MirroredDurable`] (ADR 0017 amendment 8).
+/// by the test support's `MirroredDurable` (ADR 0017 amendment 8).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DurableMeta {
     /// Last applied commit timestamp.

@@ -1,122 +1,39 @@
 //! The checkpointer and bootstrap (ADR 0002, 0012, 0018; Phase 13a spec, "Checkpointer v2"),
-//! checkpoint sources, and the P0 (format 1) checkpoint loader kept for the upgrade.
+//! the checkpoint source trait, and the detection of P0 databases, which are refused (Phase 19,
+//! decision D2). The full-state writer path is test support ([`crate::testing`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::ops::Bound;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use nexdb_core::{Error, Result, RowChunk, RowId, TableId, Timestamp};
 
-use crate::codec::{Reader, Writer};
-use crate::components::{TableFileHeader, TableFileWriter, write_system_file};
+use crate::codec::Writer;
 use crate::files::{
     FILE_ID_LEASE, FileId, FileKind, FileRef, SmallFileWriter, corrupted, file_name,
     parse_file_name,
 };
-use crate::history::CatalogHistory;
 use crate::manifest::{
-    DerivedState, FullStateEntry, ManifestV2, RepKey, SystemEntry, TableComponent,
+    AnyManifest, FullStateEntry, MANIFEST_V1_UNSUPPORTED, MAX_MANIFEST_LEN, ManifestDecode,
+    ManifestV2, SystemEntry, TableComponent,
 };
 pub use crate::manifest::{
     MANIFEST_MAGIC, Manifest, checkpoint_name, manifest_name, newest_valid_manifest,
     parse_checkpoint_name, parse_manifest_name,
 };
-use crate::meta::DurableMeta;
 use crate::probe::{Phase, PhaseProbe, mark};
-use crate::state::DurableState;
 use crate::vfs::Vfs;
-use crate::wal::{list_segments, segment_holds_data};
+use crate::wal::{is_format_1_segment, list_segments, segment_holds_data};
 
-/// Checkpoint file magic (last byte = format version).
+/// P0 checkpoint file magic (last byte = format version). P0 checkpoints are no longer read
+/// (Phase 19, decision D2); the test fixtures write them for the refusal tests.
 pub const CHECKPOINT_MAGIC: [u8; 8] = *b"NXCKP\0\0\x01";
-/// Loads and validates the checkpoint a manifest names.
-pub fn load_checkpoint(vfs: &dyn Vfs, m: &Manifest) -> Result<DurableState> {
-    let corrupted = |reason: String| Error::CheckpointCorrupted {
-        file: m.checkpoint.clone(),
-        reason,
-    };
-    if !vfs.list()?.contains(&m.checkpoint) {
-        return Err(corrupted("checkpoint file missing".to_owned()));
-    }
-    let data = vfs.open(&m.checkpoint)?.read_all()?;
-    if data.len() as u64 != m.checkpoint_len || crc32c::crc32c(&data) != m.checkpoint_crc {
-        return Err(corrupted(
-            "length or CRC does not match the manifest".to_owned(),
-        ));
-    }
-    let mut r = Reader::new(&data);
-    if r.bytes(8).map_err(corrupted)? != CHECKPOINT_MAGIC {
-        return Err(corrupted("bad magic".to_owned()));
-    }
-    let state = DurableState::decode(&mut r).map_err(corrupted)?;
-    r.finish().map_err(corrupted)?;
-    if state.visible_ts != m.checkpoint_ts {
-        return Err(corrupted(format!(
-            "state at {}, manifest says {}",
-            state.visible_ts, m.checkpoint_ts
-        )));
-    }
-    Ok(state)
-}
 
 /// Rows for a checkpoint, read in bounded chunks (Phase 10 spec, "Checkpoints from a pinned
 /// snapshot"): the engine reads them from a maintenance pin, recovery and tests from a
-/// [`DurableState`].
+/// [`DurableState`](crate::DurableState).
 pub trait CheckpointSource {
     /// Rows of `table` at the header's `visible_ts` after `after`, in `RowId` order.
     fn next_chunk(&mut self, table: TableId, after: Option<RowId>) -> Result<RowChunk>;
-}
-
-/// Rows per chunk when a [`DurableState`] is the source.
-pub const STATE_CHUNK_ROWS: usize = 1024;
-
-/// A [`DurableState`] as a checkpoint source, at most `max_rows` rows per chunk.
-#[derive(Debug)]
-pub struct StateSource<'a> {
-    state: &'a DurableState,
-    max_rows: usize,
-}
-
-impl<'a> StateSource<'a> {
-    /// A source of `state` in chunks of [`STATE_CHUNK_ROWS`] rows.
-    pub fn new(state: &'a DurableState) -> Self {
-        Self::with_chunk_rows(state, STATE_CHUNK_ROWS)
-    }
-
-    /// A source of `state` in chunks of `max_rows` rows (at least 1).
-    pub fn with_chunk_rows(state: &'a DurableState, max_rows: usize) -> Self {
-        Self {
-            state,
-            max_rows: max_rows.max(1),
-        }
-    }
-}
-
-impl CheckpointSource for StateSource<'_> {
-    fn next_chunk(&mut self, table: TableId, after: Option<RowId>) -> Result<RowChunk> {
-        let rows = &self
-            .state
-            .tables
-            .get(&table)
-            .ok_or(Error::UnknownTable { table })?
-            .rows;
-        let lower = after.map_or(Bound::Unbounded, Bound::Excluded);
-        let mut chunk = RowChunk::default();
-        for (id, (ts, row)) in rows.range((lower, Bound::Unbounded)) {
-            if chunk.rows.len() == self.max_rows {
-                chunk.resume_after = chunk.rows.last().map(|(id, _, _)| *id);
-                break;
-            }
-            chunk.rows.push((*id, *ts, row.clone()));
-        }
-        Ok(chunk)
-    }
-}
-
-impl CheckpointSource for DurableState {
-    fn next_chunk(&mut self, table: TableId, after: Option<RowId>) -> Result<RowChunk> {
-        StateSource::new(self).next_chunk(table, after)
-    }
 }
 
 /// Whether a directory without a valid manifest still holds data the protocol could have
@@ -137,6 +54,55 @@ pub fn holds_data(vfs: &dyn Vfs, names: &[String]) -> Result<bool> {
         }
     }
     Ok(false)
+}
+
+/// The `Unsupported` error of a P0 database file (Phase 19, decision D2): `name` is a `format`
+/// this binary no longer reads.
+pub fn legacy_unsupported(name: &str, format: &str) -> Error {
+    Error::Unsupported {
+        message: format!(
+            "{name}: {format} (a P0 database), which this binary no longer reads (Phase 19, \
+             decision D2)"
+        ),
+    }
+}
+
+/// The first file of a P0 database in `names` (Phase 19 spec, exit 1), as the
+/// [`legacy_unsupported`] error naming it and its format, checked in this order: a CRC-valid
+/// format 1 manifest; a P0 checkpoint above timestamp 0; a WAL segment with a genuine format 1
+/// header that holds data (a format 2 header whose format byte was corrupted to 1 is not one:
+/// it stays `WalCorrupted`). Nothing is read beyond what recognizing them needs. `open` refuses
+/// such a directory with this error when no valid manifest exists, `create` as a directory
+/// holding data; no file is removed.
+///
+/// # Errors
+///
+/// I/O errors.
+pub fn legacy_database(vfs: &dyn Vfs, names: &[String]) -> Result<Option<Error>> {
+    for name in names.iter().filter(|n| parse_manifest_name(n).is_some()) {
+        let file = vfs.open(name)?;
+        if file.len()? > MAX_MANIFEST_LEN as u64 {
+            continue;
+        }
+        if AnyManifest::decode_outcome(name, &file.read_all()?)
+            == ManifestDecode::Unsupported(MANIFEST_V1_UNSUPPORTED.to_owned())
+        {
+            return Ok(Some(legacy_unsupported(name, "manifest v1")));
+        }
+    }
+    if let Some(name) = names
+        .iter()
+        .find(|n| parse_checkpoint_name(n).is_some_and(|ts| ts > Timestamp::ZERO))
+    {
+        return Ok(Some(legacy_unsupported(name, "a P0 checkpoint")));
+    }
+    for (_, segment) in list_segments(vfs)? {
+        let data = vfs.open(&segment)?.read_all()?;
+        if is_format_1_segment(&data) && segment_holds_data(&data) {
+            return Ok(Some(legacy_unsupported(&segment, "WAL format 1")));
+        }
+    }
+    Ok(None)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -219,81 +185,6 @@ impl CheckpointStats {
     }
 }
 
-/// The component file encoders the full-state wrappers ([`Checkpointer::write_from_with`]) use:
-/// the system file codec and the streaming table writer (Phase 13a item 2), or synthetic
-/// writers in tests. Each method creates the id-named file `id` in place, writes it completely
-/// and syncs it (not the directory: the wrapper syncs it once), returning its reference.
-pub trait FullStateFiles {
-    /// Writes the system file `id` for `header`: the catalog history of `header`,
-    /// `replay_from = header.visible_ts` and `header.next_txn_id`.
-    fn write_system(&mut self, vfs: &dyn Vfs, id: FileId, header: &DurableMeta) -> Result<FileRef>;
-
-    /// Writes the full-state file `id` of `table` with `written_at = header.visible_ts`, its
-    /// rows read from `source` in chunks. A broken chunk contract fails with
-    /// `CheckpointCorrupted` naming the file. Returns the reference and the largest buffer
-    /// the writer held.
-    fn write_table(
-        &mut self,
-        vfs: &dyn Vfs,
-        id: FileId,
-        header: &DurableMeta,
-        table: TableId,
-        source: &mut dyn CheckpointSource,
-    ) -> Result<(FileRef, usize)>;
-}
-
-/// The real component encoders (Phase 13a item 2's codecs): the system file from the catalog
-/// history of the header ([`CatalogHistory::from_meta`]: the transitional source until the
-/// engine keeps the history incrementally, item 5a) and the streaming [`TableFileWriter`].
-#[derive(Clone, Copy, Debug, Default)]
-pub struct ComponentFileWriters;
-
-impl FullStateFiles for ComponentFileWriters {
-    fn write_system(&mut self, vfs: &dyn Vfs, id: FileId, header: &DurableMeta) -> Result<FileRef> {
-        let history = CatalogHistory::from_meta(header)
-            .map_err(|e| corrupted(&file_name(id, FileKind::System), e))?;
-        write_system_file(vfs, id, header.visible_ts, header.next_txn_id, &history)
-    }
-
-    fn write_table(
-        &mut self,
-        vfs: &dyn Vfs,
-        id: FileId,
-        header: &DurableMeta,
-        table: TableId,
-        source: &mut dyn CheckpointSource,
-    ) -> Result<(FileRef, usize)> {
-        let meta = header
-            .tables
-            .get(&table)
-            .ok_or(Error::UnknownTable { table })?;
-        let mut writer = TableFileWriter::new(
-            vfs,
-            id,
-            TableFileHeader {
-                table,
-                created_at: meta.created_at,
-                written_at: header.visible_ts,
-                next_sequence: meta.next_sequence,
-            },
-        )?;
-        writer.push_all(|after| source.next_chunk(table, after))?;
-        let buffered = writer.max_buffered();
-        Ok((writer.finish()?, buffered))
-    }
-}
-
-/// The id lease state.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Lease {
-    /// Ids come from `[allocated, current.next_file_id)`; the lease is extended by a manifest
-    /// write before an id beyond it is handed out.
-    Durable,
-    /// The upgrade path (review 13a-3.3): ids are handed out in memory without a limit, above
-    /// every id on disk; the first install (the re-persist) sets `next_file_id` above them.
-    Unleased,
-}
-
 /// The checkpointer (format 2): ADR 0012's single writer of manifests and the only component
 /// that deletes durable files (Phase 13a spec, "Checkpointer v2"). In the engine it sits
 /// behind the manifest mutex (rank 6); nothing may hold a store or authority lock while
@@ -301,7 +192,7 @@ enum Lease {
 ///
 /// Invariants:
 /// - every id it hands out is below the `next_file_id` of a durable manifest (the id lease,
-///   ADR 0018 amendment 1), except on the upgrade path, where the first install leases them;
+///   ADR 0018 amendment 1);
 /// - a manifest becomes current only after its file and the directory were synced, and every
 ///   new file it references was allocated here and is listed (writers synced it and the
 ///   directory before the install);
@@ -314,8 +205,7 @@ pub struct Checkpointer {
     current: ManifestV2,
     /// Whether `current` is known to be durable: this process wrote and synced it (bootstrap
     /// or an install). False for the manifest recovery chose (it may be readable but not
-    /// durable, P0 rule) and for the synthesized manifest of an upgrade, until the first
-    /// install: [`Checkpointer::cleanup`] and [`Checkpointer::remove_orphans`] delete
+    /// durable, P0 rule), until the first install: [`Checkpointer::cleanup`] and [`Checkpointer::remove_orphans`] delete
     /// nothing before.
     durable: bool,
     /// The next id to hand out.
@@ -328,7 +218,6 @@ pub struct Checkpointer {
     /// extension raised `current.next_file_id` (such a file is reported and left by this
     /// process, code review of item 4).
     chosen_next_file_id: u64,
-    lease: Lease,
     retired: RetireQueue,
     kept_manifests: BTreeSet<String>,
     /// Deletions are suspended until the next successful install.
@@ -369,7 +258,6 @@ impl Checkpointer {
         vfs: Arc<dyn Vfs>,
         current: ManifestV2,
         first_id: u64,
-        lease: Lease,
         probe: Option<PhaseProbe>,
     ) -> Self {
         let first_id = first_id.max(1);
@@ -380,7 +268,6 @@ impl Checkpointer {
             current,
             allocated: first_id,
             first_id,
-            lease,
             retired: RetireQueue::default(),
             kept_manifests: BTreeSet::new(),
             suspended: false,
@@ -402,23 +289,7 @@ impl Checkpointer {
         probe: Option<PhaseProbe>,
     ) -> Self {
         let first = Self::first_free(&current, names);
-        Self::with(vfs, current, first, Lease::Durable, probe)
-    }
-
-    /// The checkpointer of a format 1 database being upgraded: `synthesized` is the manifest
-    /// recovery built in memory (entries without files, never encoded). Ids are handed out
-    /// without a lease above every id on disk and above `synthesized.next_file_id`; no manifest
-    /// is written by [`Checkpointer::allocate`], and nothing is deleted, until the first
-    /// [`Checkpointer::install`] (the re-persist) succeeds, which sets `next_file_id` above
-    /// every id handed out (review 13a-2.1, 13a-3.3).
-    pub fn upgrading(
-        vfs: Arc<dyn Vfs>,
-        synthesized: ManifestV2,
-        names: &[String],
-        probe: Option<PhaseProbe>,
-    ) -> Self {
-        let first = Self::first_free(&synthesized, names);
-        Self::with(vfs, synthesized, first, Lease::Unleased, probe)
+        Self::with(vfs, current, first, probe)
     }
 
     fn first_free(current: &ManifestV2, names: &[String]) -> u64 {
@@ -440,6 +311,16 @@ impl Checkpointer {
     /// Removes and returns the phase probe (recovery reports its cleanup as its own phase).
     pub fn take_probe(&mut self) -> Option<PhaseProbe> {
         self.probe.take()
+    }
+
+    /// The directory (the full-state writer path of [`crate::testing`]).
+    pub(crate) fn vfs(&self) -> &Arc<dyn Vfs> {
+        &self.vfs
+    }
+
+    /// The phase probe (the full-state writer path of [`crate::testing`]).
+    pub(crate) fn probe(&self) -> Option<&PhaseProbe> {
+        self.probe.as_ref()
     }
 
     /// The current manifest.
@@ -487,14 +368,13 @@ impl Checkpointer {
 
     /// The next id of the lease; if the lease is used up, first extends it by
     /// [`FILE_ID_LEASE`] (one manifest write) and hands the id out only after that manifest is
-    /// durable. On the upgrade path no manifest is written (see
-    /// [`Checkpointer::upgrading`]).
+    /// durable.
     ///
     /// # Errors
     ///
     /// The lease extension's error; no id is handed out then.
     pub fn allocate(&mut self) -> Result<FileId> {
-        if self.lease == Lease::Durable && self.allocated >= self.current.next_file_id.0 {
+        if self.allocated >= self.current.next_file_id.0 {
             self.extend_lease(FILE_ID_LEASE)?;
         }
         let id = FileId(self.allocated);
@@ -514,14 +394,8 @@ impl Checkpointer {
     ///
     /// # Errors
     ///
-    /// `Unsupported` on the upgrade path (an extension would durably write the synthesized
-    /// entries without files, review 13a-2.1); the install's errors.
+    /// The install's errors.
     pub fn extend_lease(&mut self, ids: u64) -> Result<()> {
-        if self.lease == Lease::Unleased {
-            return Err(Error::Unsupported {
-                message: "lease extension before the upgrade's re-persist".to_owned(),
-            });
-        }
         let mut next = self.current.clone();
         next.next_file_id = FileId(
             self.current
@@ -613,20 +487,11 @@ impl Checkpointer {
                 }
             }
         }
-        next.next_file_id = match self.lease {
-            Lease::Durable => self.current.next_file_id,
-            Lease::Unleased => FileId(
-                self.current
-                    .next_file_id
-                    .0
-                    .max(self.allocated.saturating_add(FILE_ID_LEASE)),
-            ),
-        };
+        next.next_file_id = self.current.next_file_id;
         self.write_manifest(next, &names)?;
         for (kind, len) in new_files {
             self.stats.add_file(kind, len);
         }
-        self.lease = Lease::Durable;
         Ok(())
     }
 
@@ -781,7 +646,7 @@ impl Checkpointer {
     /// and returns their names. Files with ids at or above `next_file_id` are left. The caller
     /// runs it only after this recovery installed a manifest and only if no manifest numbered
     /// above the chosen one exists (ADR 0018 amendment 2); nothing happens while deletions are
-    /// suspended or before the first install of an upgrade.
+    /// suspended.
     ///
     /// # Errors
     ///
@@ -833,126 +698,6 @@ impl Checkpointer {
             .collect())
     }
 
-    /// [`Checkpointer::write_from`] with `state` as both the header and the source.
-    pub fn write(&mut self, state: &DurableState) -> Result<bool> {
-        self.write_with(state, &mut ComponentFileWriters)
-    }
-
-    /// [`Checkpointer::write`] with the given component encoders (tests).
-    pub fn write_with(
-        &mut self,
-        state: &DurableState,
-        files: &mut dyn FullStateFiles,
-    ) -> Result<bool> {
-        self.write_from_with(&state.meta(), &mut StateSource::new(state), files)
-    }
-
-    /// The full-state wrapper with the real component encoders ([`ComponentFileWriters`]); see
-    /// [`Checkpointer::write_from_with`].
-    ///
-    /// # Errors
-    ///
-    /// As [`Checkpointer::write_from_with`].
-    pub fn write_from(
-        &mut self,
-        header: &DurableMeta,
-        source: &mut dyn CheckpointSource,
-    ) -> Result<bool> {
-        self.write_from_with(header, source, &mut ComponentFileWriters)
-    }
-
-    /// The full-state wrapper (`MirroredDurable` and, until item 5a, the engine; Phase 13a
-    /// spec): writes a system
-    /// file and one full-state file for **every** table of `header` (no carry-forward), syncs
-    /// the directory, and installs a manifest of full-state components at `header.visible_ts`
-    /// with a `rebuild-required` derived entry per projection and index. Then retires the files
-    /// the previous manifest referenced. Returns `false` without doing anything if every
-    /// component of the current manifest (not an upgrade's synthesized one) is already at
-    /// `header.visible_ts`. The caller runs
-    /// [`Checkpointer::cleanup`] afterwards.
-    ///
-    /// # Errors
-    ///
-    /// The writers' and the install's errors; the files this attempt created are retired (the
-    /// checkpointer keeps the ones a possibly surviving manifest references) and the previous
-    /// manifest stays in force.
-    pub fn write_from_with(
-        &mut self,
-        header: &DurableMeta,
-        source: &mut dyn CheckpointSource,
-        files: &mut dyn FullStateFiles,
-    ) -> Result<bool> {
-        let ts = header.visible_ts;
-        // A no-op only if every component is at `ts` (a lagging table's records above its
-        // `replay_from` are in the WAL alone, code review of item 4), unless it is an
-        // upgrade's synthesized manifest (no files yet: the re-persist must write them).
-        if self.lease == Lease::Durable
-            && self.current.checkpoint_ts == ts
-            && self.current.min_replay_from() == ts
-        {
-            return Ok(false);
-        }
-        mark(self.probe.as_ref(), Phase::CheckpointWrite);
-        let previous = self.current.clone();
-        let mut created = Vec::new();
-        let installed = self
-            .write_components(header, source, files, &mut created)
-            .and_then(|next| self.install(next));
-        if let Err(e) = installed {
-            self.retired.retire_all(created);
-            return Err(e);
-        }
-        self.retire_replaced(&previous);
-        Ok(true)
-    }
-
-    fn write_components(
-        &mut self,
-        header: &DurableMeta,
-        source: &mut dyn CheckpointSource,
-        files: &mut dyn FullStateFiles,
-        created: &mut Vec<FileId>,
-    ) -> Result<ManifestV2> {
-        let ts = header.visible_ts;
-        let vfs = self.vfs.clone();
-        let id = self.allocate()?;
-        created.push(id);
-        let system = files.write_system(vfs.as_ref(), id, header)?;
-        let mut tables = BTreeMap::new();
-        for (&table, meta) in &header.tables {
-            let id = self.allocate()?;
-            created.push(id);
-            let (file, buffered) = files.write_table(vfs.as_ref(), id, header, table, source)?;
-            self.note_buffered(buffered);
-            let entry = FullStateEntry {
-                table,
-                replay_from: ts,
-                next_sequence: meta.next_sequence,
-                file: Some(file),
-            };
-            tables.insert(table, TableComponent::FullState(entry));
-        }
-        vfs.sync_dir()?;
-        let derived = header
-            .projections
-            .keys()
-            .map(|&id| RepKey::Projection(id))
-            .chain(header.indexes.keys().map(|&id| RepKey::Index(id)))
-            .map(|key| (key, DerivedState::RebuildRequired))
-            .collect();
-        Ok(ManifestV2 {
-            n: 0,
-            checkpoint_ts: ts,
-            next_file_id: self.current.next_file_id,
-            system: SystemEntry {
-                replay_from: ts,
-                file: Some(system),
-            },
-            tables,
-            derived,
-        })
-    }
-
     /// After a successful install: retires the files `previous` referenced that the current
     /// manifest does not.
     pub fn retire_replaced(&self, previous: &ManifestV2) {
@@ -976,7 +721,7 @@ fn empty_system_body() -> Vec<u8> {
 }
 
 /// Bootstrap in format 2 (ADR 0018, Phase 13a spec): refuses a directory that holds a database
-/// ([`holds_data`] or a valid manifest), removes leftovers of an interrupted bootstrap, and
+/// ([`legacy_database`], a valid manifest or [`holds_data`]), removes leftovers of an interrupted bootstrap, and
 /// durably writes `<1>.sys` (empty history, `replay_from = 0`, `next_txn_id = 0`) and
 /// `MANIFEST-1` with `next_file_id = 1 + FILE_ID_LEASE`.
 ///
@@ -987,6 +732,10 @@ fn empty_system_body() -> Vec<u8> {
 pub fn bootstrap(vfs: Arc<dyn Vfs>, probe: Option<PhaseProbe>) -> Result<Checkpointer> {
     mark(probe.as_ref(), Phase::Create);
     let names = vfs.list()?;
+    // A P0 database first: its format 1 manifest would be `Unsupported` below (Phase 19).
+    if legacy_database(vfs.as_ref(), &names)?.is_some() {
+        return Err(Error::DatabaseExists);
+    }
     if newest_valid_manifest(vfs.as_ref(), &names)?.is_some() {
         return Err(Error::DatabaseExists);
     }
@@ -1022,7 +771,7 @@ pub fn bootstrap(vfs: Arc<dyn Vfs>, probe: Option<PhaseProbe>) -> Result<Checkpo
     file.sync()?;
     vfs.sync_dir()?;
     drop(file);
-    let mut checkpointer = Checkpointer::with(vfs, manifest, 2, Lease::Durable, probe);
+    let mut checkpointer = Checkpointer::with(vfs, manifest, 2, probe);
     checkpointer.durable = true;
     checkpointer.stats.system_bytes = system.len;
     checkpointer.stats.manifest_bytes = bytes.len() as u64;

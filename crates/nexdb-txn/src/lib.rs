@@ -193,10 +193,6 @@ pub struct EngineConfig {
     pub stream_capacity: usize,
     /// Rows per column segment block (Phase 4).
     pub block_rows: usize,
-    /// Records a maintenance step applies per representation. Unused since Phase 11 (every
-    /// representation is synchronous; handover catch-ups take `work_batch` records); kept for
-    /// configuration compatibility.
-    pub pump_batch: usize,
     /// Runs the maintenance task in the background; `None` means callers run `maintain()`.
     pub executor: Option<std::sync::Arc<dyn Executor>>,
     /// **Test only:** names of tables whose authority is the append-only columnar test
@@ -296,7 +292,6 @@ impl Default for EngineConfig {
             durable: DurableConfig::default(),
             stream_capacity: 65_536,
             block_rows: 1_024,
-            pump_batch: 1_024,
             executor: None,
             columnar_tables: Vec::new(),
             column_primary_tables: Vec::new(),
@@ -329,7 +324,6 @@ impl std::fmt::Debug for EngineConfig {
             .field("durable", &self.durable)
             .field("stream_capacity", &self.stream_capacity)
             .field("block_rows", &self.block_rows)
-            .field("pump_batch", &self.pump_batch)
             .field("executor", &self.executor.is_some())
             .field("columnar_tables", &self.columnar_tables)
             .field("column_primary_tables", &self.column_primary_tables)
@@ -913,7 +907,7 @@ impl EngineInner {
     }
 
     /// What the recovery that opened the engine found and did (default after `create`):
-    /// replayed records, torn tail, re-persist, upgrade, orphans, and the loss of a
+    /// replayed records, torn tail, re-persist, orphans, and the loss of a
     /// `StopBefore` recovery ([`RecoveryReport::truncated`]).
     pub fn recovery_report(&self) -> &RecoveryReport {
         &self.recovery
@@ -987,8 +981,7 @@ impl EngineInner {
     /// component is `component`. A full-state entry (13a's `CreateTable` records have
     /// `kind_version` 1: the reference authority, or the columnar test authority for a table
     /// `config.columnar_tables` names) streams its rows from its `.tbl` file
-    /// ([`TableFileReader`]: file and row checks, `body_crc` before the authority is returned),
-    /// or takes them from `legacy` (an upgraded P0 table, whose synthesized entry has no file);
+    /// ([`TableFileReader`]: file and row checks, `body_crc` before the authority is returned);
     /// coverage `[replay_from, replay_from]`, `next_sequence` from the entry, `component()` the
     /// entry. An LSM entry (Phase 13b) opens every run it names.
     ///
@@ -1005,7 +998,6 @@ impl EngineInner {
         def: &TableDef,
         created_at: Timestamp,
         component: &TableComponent,
-        legacy: Option<std::collections::BTreeMap<nexdb_core::RowId, (Timestamp, nexdb_core::Row)>>,
         vfs: &dyn Vfs,
         names: &[String],
     ) -> Result<TableAuthority> {
@@ -1050,7 +1042,7 @@ impl EngineInner {
         let (d, l) = (def.clone(), locks.clone());
         let at = entry.replay_from;
         let load = |load_row: &dyn Fn(nexdb_core::RowId, Timestamp, nexdb_core::Row) -> bool| {
-            load_component_rows(&entry, def, created_at, legacy, vfs, names, load_row)
+            load_component_rows(&entry, def, created_at, vfs, names, load_row)
         };
         let authority: std::sync::Arc<dyn Authority> = if config.columnar_tables.contains(&def.name)
         {
@@ -2886,12 +2878,11 @@ impl EngineInner {
 
 /// Streams a full-state component's rows into an authority (`load_row` returns `false` for a
 /// duplicate `RowId` or primary key): from its `.tbl` file, whose body CRC is checked before the
-/// last row is returned, or from the P0 checkpoint's rows of an upgraded table.
+/// last row is returned.
 fn load_component_rows(
     entry: &FullStateEntry,
     def: &TableDef,
     created_at: Timestamp,
-    legacy: Option<std::collections::BTreeMap<nexdb_core::RowId, (Timestamp, nexdb_core::Row)>>,
     vfs: &dyn Vfs,
     names: &[String],
     load_row: &dyn Fn(nexdb_core::RowId, Timestamp, nexdb_core::Row) -> bool,
@@ -2902,29 +2893,19 @@ fn load_component_rows(
             format!("table {}: duplicate row or primary key at {id:?}", def.id),
         )
     };
-    match (entry.file, legacy) {
-        (Some(_), _) => {
-            let mut reader = TableFileReader::open(vfs, names, entry, def, created_at)?;
-            while let Some((id, ts, row)) = reader.next_row()? {
-                if !load_row(id, ts, row) {
-                    return Err(duplicate(reader.name(), id));
-                }
-            }
-            Ok(())
-        }
-        (None, Some(rows)) => {
-            for (id, (ts, row)) in rows {
-                if !load_row(id, ts, row) {
-                    return Err(duplicate("P0 checkpoint", id));
-                }
-            }
-            Ok(())
-        }
-        (None, None) => Err(corrupted(
+    if entry.file.is_none() {
+        return Err(corrupted(
             "manifest",
             format!("table {}: full-state entry without a file", def.id),
-        )),
+        ));
     }
+    let mut reader = TableFileReader::open(vfs, names, entry, def, created_at)?;
+    while let Some((id, ts, row)) = reader.next_row()? {
+        if !load_row(id, ts, row) {
+            return Err(duplicate(reader.name(), id));
+        }
+    }
+    Ok(())
 }
 
 /// The heap of the attached projections and indexes ([`EngineInner::representation_bytes`],
@@ -3586,18 +3567,8 @@ mod tests {
             &config.lsm,
         );
         let open = |def: &TableDef, component: &TableComponent| {
-            EngineInner::open_authority(
-                &config,
-                &locks,
-                &env,
-                def,
-                ts(1),
-                component,
-                None,
-                &vfs,
-                &[],
-            )
-            .map(|t| t.authority)
+            EngineInner::open_authority(&config, &locks, &env, def, ts(1), component, &vfs, &[])
+                .map(|t| t.authority)
         };
         let lsm_entry = TableComponent::Lsm(LsmEntry {
             table: kv_def().id,
@@ -3668,7 +3639,7 @@ mod tests {
                 nexdb_log::checkpoint::RetireQueue::default(),
                 &c.lsm,
             );
-            EngineInner::open_authority(c, &locks, &env, &def, ts(1), component, None, &vfs, &names)
+            EngineInner::open_authority(c, &locks, &env, &def, ts(1), component, &vfs, &names)
                 .map(|t| t.authority)
         };
         assert!(matches!(
@@ -3770,7 +3741,7 @@ mod tests {
     }
 
     /// Dirty tracking (Phase 13a spec): a table without an entry or with an entry without a
-    /// file (an upgraded P0 table's synthesized entry) is dirty without mutations; after an
+    /// file (the entry type keeps the case, Phase 19) is dirty without mutations; after an
     /// install it is clean until a mutation is applied above its `replay_from`.
     #[test]
     fn dirty_tracking_follows_mutations_and_installs() {
@@ -3795,7 +3766,7 @@ mod tests {
             .unwrap();
         let committed = tx.commit().unwrap().unwrap();
         assert!(a.begin_checkpoint(committed, 1).dirty);
-        // A synthesized entry without a file needs a write although nothing was applied.
+        // An entry without a file needs a write although nothing was applied.
         let TableComponent::FullState(entry) = installed else {
             panic!()
         };

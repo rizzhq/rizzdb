@@ -100,3 +100,12 @@ of when a commit is durable, how a torn write is detected, and what a checkpoint
   a crash. The caller gets `CommitOutcomeUnknown` (ADR 0003), and tests accept either outcome.
 - A paged store or distributed 2PC will require new record kinds. `format_version` in each
   record allows that without breaking existing logs.
+
+## Amendment note (Phase 19, 2026-11-14)
+
+The P0 WAL format (format 1: no segment salt, no `kind_version`) and the P0 checkpoints are no
+longer read: the format 1 upgrade (ADR 0018) was removed in Phase 19 by decision D2 ([P2
+plan](../p2-plan.md), "Decisions"; [Phase 19 spec](../specs/phase-19-engine-decomposition.md)).
+A database holding them is refused with `Unsupported` naming the file and its format, and
+`create` refuses its directory; no file is removed. The record layout and recovery rules of this
+ADR hold for format 2 as ADR 0018 amends them.

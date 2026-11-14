@@ -13,11 +13,11 @@ use nexdb_core::{
 use nexdb_log::checkpoint::manifest_name;
 use nexdb_log::codec::encode_record;
 use nexdb_log::files::file_name;
-use nexdb_log::testing::manifest_state;
+use nexdb_log::testing::{MirroredDurable, StateSource, manifest_state};
 use nexdb_log::wal::{HEADER_LEN, SegmentHeader, WalWriter, list_segments, parse_segment_name};
 use nexdb_log::{
-    CatalogChange, CatalogRecord, CommitRecord, Durable, DurableConfig, DurableState,
-    MirroredDurable, MutationOp, Record, RowMutation, SimVfs, StateSource, Vfs,
+    CatalogChange, CatalogRecord, CommitRecord, Durable, DurableConfig, DurableState, MutationOp,
+    Record, RowMutation, SimVfs, Vfs,
 };
 
 fn config(segment_size: u64) -> DurableConfig {

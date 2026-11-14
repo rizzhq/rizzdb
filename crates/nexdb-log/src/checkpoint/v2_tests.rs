@@ -1,12 +1,15 @@
 //! Checkpointer v2 tests (Phase 13a item 3): bootstrap, lease, install checks, retire and
-//! suspension rules, retention, the upgrade mode, the full-state wrappers, and crashes at every
-//! operation with synthetic components.
+//! suspension rules, retention, the full-state wrappers (test support since Phase 19), and
+//! crashes at every operation with synthetic components.
 
 use super::*;
 use crate::files::{open_small_file, parse_file_name};
-use crate::manifest::{AnyManifest, ComponentEdit};
+use crate::manifest::{ComponentEdit, DerivedState, RepKey};
+use crate::meta::DurableMeta;
 use crate::sim::SimVfs;
+use crate::state::DurableState;
 use crate::state::TableState;
+use crate::testing::{FullStateFiles, STATE_CHUNK_ROWS};
 use crate::vfs::VfsFile;
 use crate::wal::WalWriter;
 use nexdb_core::{
@@ -1034,95 +1037,6 @@ fn persisted_derived_entries_hold_the_wal_and_rebuild_required_ones_do_not() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Upgrade mode
-// ---------------------------------------------------------------------------------------------
-
-#[test]
-fn upgrade_mode_writes_no_manifest_and_deletes_nothing_before_the_repersist() {
-    let vfs = SimVfs::new(1);
-    let empty = crate::testing::write_p0_checkpoint(&vfs, 1, &DurableState::default()).unwrap();
-    crate::testing::write_manifest_v1(&vfs, &empty).unwrap();
-    let state = DurableState {
-        visible_ts: ts(4),
-        ..DurableState::default()
-    };
-    let m = crate::testing::write_p0_checkpoint(&vfs, 2, &state).unwrap();
-    crate::testing::write_manifest_v1(&vfs, &m).unwrap();
-    synth_file(&vfs, FileKind::Table, FileId(3_000), 0).unwrap(); // an id-named file on disk
-    let names = vfs.list().unwrap();
-    let synthesized = ManifestV2 {
-        n: 2,
-        checkpoint_ts: ts(4),
-        // As `plan` synthesizes it: raised above every id-named file on disk.
-        next_file_id: FileId(3_001),
-        system: SystemEntry {
-            replay_from: ts(4),
-            file: None,
-        },
-        tables: BTreeMap::from([(
-            tid(0),
-            TableComponent::FullState(FullStateEntry {
-                table: tid(0),
-                replay_from: ts(4),
-                next_sequence: 7,
-                file: None,
-            }),
-        )]),
-        derived: BTreeMap::new(),
-    };
-    let mut c = Checkpointer::upgrading(shared(&vfs), synthesized.clone(), &names, None);
-    let ops = vfs.ops();
-    let ids: Vec<u64> = (0..2 * FILE_ID_LEASE)
-        .map(|_| c.allocate().unwrap().0)
-        .collect();
-    assert_eq!(ids[0], 3_001, "above every id on disk");
-    assert_eq!(vfs.ops(), ops, "no I/O: no lease extension");
-    assert!(matches!(c.extend_lease(1), Err(Error::Unsupported { .. })));
-    c.cleanup();
-    assert_eq!(c.remove_orphans().unwrap(), Vec::<String>::new());
-    assert_eq!(
-        vfs.list().unwrap(),
-        names,
-        "nothing deleted before the re-persist"
-    );
-
-    // An entry still without a file fails the install (review 13a-2).
-    let mut next = synthesized.clone();
-    let id = c.allocate().unwrap();
-    next.system.file = Some(synth_file(&vfs, FileKind::System, id, 4).unwrap());
-    vfs.sync_dir().unwrap();
-    assert!(matches!(
-        c.install(next.clone()),
-        Err(Error::CheckpointCorrupted { reason, .. }) if reason.contains("table 0")
-    ));
-    let id = c.allocate().unwrap();
-    next.tables.insert(
-        tid(0),
-        full_state(0, 4, synth_file(&vfs, FileKind::Table, id, 4).unwrap()),
-    );
-    vfs.sync_dir().unwrap();
-    c.install(next).unwrap();
-    let m = v2(&vfs);
-    assert_eq!(&m, c.current());
-    assert_eq!(m.n, 3);
-    assert!(
-        m.next_file_id.0 >= c.next_id().0 + FILE_ID_LEASE,
-        "a lease above every id used"
-    );
-    // Now the lease is durable: allocations extend it by a manifest write.
-    c.cleanup();
-    let left = vfs.list().unwrap();
-    assert!(
-        !left.iter().any(|n| n.starts_with("checkpoint-")),
-        "P0 files deleted"
-    );
-    assert!(!left.contains(&manifest_name(2)));
-    let orphans = c.remove_orphans().unwrap();
-    assert_eq!(orphans, vec![file_name(FileId(3_000), FileKind::Table)]);
-    assert_exact(&vfs, c.current());
-}
-
-// ---------------------------------------------------------------------------------------------
 // Full-state wrappers
 // ---------------------------------------------------------------------------------------------
 
@@ -1425,7 +1339,7 @@ fn checkpoint_crash_at_every_operation() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// The real encoders, the P0 loader and `holds_data` (ported from the P0 checkpointer's tests)
+// The real encoders and `holds_data` (ported from the P0 checkpointer's tests)
 // ---------------------------------------------------------------------------------------------
 
 /// A valid one-table state at `1 + rows`: the table created at 1, row `i` put at `2 + i`.
@@ -1534,36 +1448,6 @@ fn the_real_writer_rejects_a_broken_chunk_contract_before_the_manifest() {
         c.write_from(&header, &mut Scripted(vec![failing])),
         Err(Error::Poisoned)
     );
-}
-
-#[test]
-fn p0_checkpoints_load_and_corruption_is_detected() {
-    let vfs = SimVfs::new(1);
-    let state = valid_state(3);
-    let m = crate::testing::write_p0_checkpoint(&vfs, 2, &state).unwrap();
-    crate::testing::write_manifest_v1(&vfs, &m).unwrap();
-    let Some(AnyManifest::V1(chosen)) = newest_valid_manifest(&vfs, &vfs.list().unwrap()).unwrap()
-    else {
-        panic!("format 1 expected")
-    };
-    assert_eq!(chosen, m);
-    assert_eq!(load_checkpoint(&vfs, &m).unwrap(), state);
-    let mut wrong = m.clone();
-    wrong.checkpoint_ts = ts(3);
-    assert!(
-        matches!(load_checkpoint(&vfs, &wrong), Err(Error::CheckpointCorrupted { reason, .. }) if reason.contains("manifest says"))
-    );
-    wrong.checkpoint = checkpoint_name(ts(9));
-    assert!(
-        matches!(load_checkpoint(&vfs, &wrong), Err(Error::CheckpointCorrupted { reason, .. }) if reason.contains("missing"))
-    );
-    let mut data = vfs.durable_content(&m.checkpoint).unwrap();
-    data[10] ^= 1;
-    vfs.overwrite(&m.checkpoint, data);
-    assert!(matches!(
-        load_checkpoint(&vfs, &m),
-        Err(Error::CheckpointCorrupted { .. })
-    ));
 }
 
 #[test]

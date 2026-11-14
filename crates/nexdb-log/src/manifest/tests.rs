@@ -737,9 +737,16 @@ fn newest_valid_manifest_spans_both_formats() {
     assert_eq!(m, AnyManifest::V2(v2.clone()));
     assert_eq!((m.n(), m.checkpoint_ts()), (2, Timestamp::new(10)));
     vfs.remove(&manifest_name(2)).unwrap();
-    let m = found(&vfs).unwrap();
-    assert_eq!(m, AnyManifest::V1(v1));
-    assert_eq!((m.n(), m.checkpoint_ts()), (1, Timestamp::new(3)));
+    // Phase 19 (decision D2): a format 1 manifest is refused, never chosen or skipped.
+    match newest_valid_manifest(&vfs, &vfs.list().unwrap()) {
+        Err(Error::Unsupported { message }) => {
+            assert!(
+                message.contains(&manifest_name(1)) && message.contains("manifest v1"),
+                "{message}"
+            );
+        }
+        other => panic!("expected Unsupported, got {other:?}"),
+    }
     vfs.remove(&manifest_name(1)).unwrap();
     assert_eq!(found(&vfs), None);
 }
@@ -830,9 +837,11 @@ fn unknown_versions_are_unsupported_not_invalid() {
         checkpoint_crc: 1,
     }
     .encode();
+    let genuine_v1 = v1.clone();
     v1[7] = 0;
     let v1 = resealed(v1);
     for (bytes, reason) in [
+        (&genuine_v1, MANIFEST_V1_UNSUPPORTED),
         (&format3, "manifest format 3"),
         (&kind_version, "entry 2: unknown kind_version 2 of kind 3"),
         (&kind, "entry 4: unknown kind 9"),

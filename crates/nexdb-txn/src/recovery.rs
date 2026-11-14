@@ -9,18 +9,17 @@
 //! [`crate::loaded`]):
 //!
 //! 1. `recovery::plan`: the chosen manifest, the system component (catalog history,
-//!    `next_txn_id`), the entry checks, the upgrade synthesis for a format 1 database;
+//!    `next_txn_id`), the entry checks; a P0 database is refused (`Unsupported`, Phase 19);
 //! 2. [`EngineReplay::open`]: every table's authority from its component
-//!    ([`EngineInner::open_authority`], rows streamed from its file, or a P0 table's rows from
-//!    the legacy checkpoint), then every kind 5 entry's file into a private writer (P3: a
-//!    failing file makes that representation rebuild); then the pre-replay lease extension
-//!    (format 2 only);
+//!    ([`EngineInner::open_authority`], rows streamed from its file), then every kind 5 entry's
+//!    file into a private writer (P3: a failing file makes that representation rebuild); then
+//!    the pre-replay lease extension;
 //! 3. `recovery::replay` into the authorities and the loaded writers (each above its own
 //!    `replay_from`, under `catch_unwind`), under `config.durable.invalid_record`;
 //! 4. `end_replay(visible_ts)` on every authority, then the loaded writers' end of replay
 //!    (`next_sequence` checks, index settles, projection run merges);
-//! 5. the re-persist: if anything was replayed, the tail was torn, or the database was
-//!    upgraded or truncated, the engine checkpoint at `visible_ts` (every component then at
+//! 5. the re-persist: if anything was replayed, the tail was torn, or the recovery was
+//!    truncated, the engine checkpoint at `visible_ts` (every component then at
 //!    `visible_ts`); dirty tables are written, clean ones carried forward; loaded
 //!    representations that replayed a mutation are written, the others raised;
 //! 6. `recovery::finish` (loss report and quarantine, the fresh WAL segment, orphan cleanup),
@@ -67,8 +66,6 @@ pub(crate) struct EngineReplay<'a> {
     env: &'a Arc<LsmEnv>,
     /// The recovery's checkpointer: spill ids come from the pre-replay lease.
     checkpointer: &'a std::sync::Mutex<Checkpointer>,
-    /// The upgrade path has no durable lease (its ids are leased by the re-persist).
-    upgrading: bool,
     tables: BTreeMap<TableId, RecoveredTable>,
     /// Per table, the last replayed commit that mutated it (Phase 14: the engine's
     /// last-mutation timestamps start here; 0 for a table without one).
@@ -84,8 +81,7 @@ pub(crate) struct EngineReplay<'a> {
 
 impl<'a> EngineReplay<'a> {
     /// Recovery step 2: opens the authority of every table of the catalog at the chosen
-    /// manifest's `checkpoint_ts` from its component (`plan` checked that each has one); a
-    /// format 1 database's rows are taken from `plan.legacy`.
+    /// manifest's `checkpoint_ts` from its component (`plan` checked that each has one).
     ///
     /// # Errors
     ///
@@ -99,7 +95,6 @@ impl<'a> EngineReplay<'a> {
         vfs: &dyn Vfs,
     ) -> Result<Self> {
         let catalog = plan.history.meta_at(plan.manifest.checkpoint_ts);
-        let mut legacy = plan.legacy.take();
         let manifest = nexdb_log::checkpoint::manifest_name(plan.manifest.n);
         let mut tables = BTreeMap::new();
         for (&id, meta) in &catalog.tables {
@@ -135,10 +130,6 @@ impl<'a> EngineReplay<'a> {
                     ));
                 }
             }
-            let rows = legacy
-                .as_mut()
-                .and_then(|s| s.tables.remove(&id))
-                .map(|t| t.rows);
             let TableAuthority { authority, lsm } = EngineInner::open_authority(
                 config,
                 locks,
@@ -146,7 +137,6 @@ impl<'a> EngineReplay<'a> {
                 &meta.def,
                 meta.created_at,
                 component,
-                rows,
                 vfs,
                 plan.names(),
             )?;
@@ -168,7 +158,6 @@ impl<'a> EngineReplay<'a> {
             locks,
             env,
             checkpointer,
-            upgrading: plan.upgrading(),
             tables,
             last_mutation: BTreeMap::new(),
             loaded,
@@ -323,10 +312,8 @@ impl ReplayTarget for EngineReplay<'_> {
             // the pre-replay lease has ids for it (two runs).
             if let Some(lsm) = &t.lsm {
                 let allowed = || {
-                    self.upgrading || {
-                        let (c, _rank) = lock_manifest(self.checkpointer);
-                        c.next_id().get().saturating_add(2) <= c.current().next_file_id.get()
-                    }
+                    let (c, _rank) = lock_manifest(self.checkpointer);
+                    c.next_id().get().saturating_add(2) <= c.current().next_file_id.get()
                 };
                 lsm.spill(self.checkpointer, &allowed)?;
             }
@@ -404,10 +391,7 @@ pub(crate) fn open(vfs: Arc<dyn Vfs>, mut config: EngineConfig) -> Result<Engine
 
     // Step 5: the engine checkpoint at `visible_ts` (no pin: nothing runs concurrently).
     mark(Phase::RecoveryRepersist);
-    let needed = replayed.replayed > 0
-        || replayed.torn_tail
-        || plan.upgrading()
-        || replayed.truncated.is_some();
+    let needed = replayed.replayed > 0 || replayed.torn_tail || replayed.truncated.is_some();
     let last_mutation = std::mem::take(&mut target.last_mutation);
     let tables: BTreeMap<TableId, TableAuthority> = target
         .tables

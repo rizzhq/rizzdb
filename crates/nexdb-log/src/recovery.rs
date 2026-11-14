@@ -1,13 +1,14 @@
 //! Recovery v2 (ADR 0002, 0012, 0018; Phase 13a spec, "Recovery v2").
 //!
-//! `nexdb-log` plans and replays; the caller (the engine, or [`crate::MirroredDurable`] through
-//! [`FullStateTarget`]) opens the components and re-persists:
+//! `nexdb-log` plans and replays; the caller (the engine, or the test support's
+//! `MirroredDurable` through [`FullStateTarget`]) opens the components and re-persists:
 //!
-//! 1. [`plan`]: choose the newest valid manifest (either format), load and verify the system
-//!    component, check the table and derived entries against the catalog history, synthesize a
-//!    format 2 manifest for a format 1 database (the upgrade), read pending loss reports.
+//! 1. [`plan`]: choose the newest valid manifest, load and verify the system component, check
+//!    the table and derived entries against the catalog history, read pending loss reports. A
+//!    P0 database (format 1 manifest, P0 checkpoint or WAL format 1) is refused with
+//!    `Unsupported` (Phase 19, decision D2).
 //! 2. The caller opens its components; [`extend_lease_before_replay`] installs the pre-replay
-//!    lease extension (format 2 only, review 13a-2.4).
+//!    lease extension (review 13a-2.4).
 //! 3. [`replay`]: stream the WAL one segment at a time from `min_replay_from + 1` into a
 //!    [`ReplayTarget`], with the meta rules, the catalog history checks and the target's
 //!    row-level rules; [`InvalidRecordPolicy`] decides what a failing record does.
@@ -20,14 +21,14 @@ use std::sync::Arc;
 
 use nexdb_core::{Error, Result, RowId, TableDef, TableId, Timestamp, TxnId, Value};
 
-use crate::checkpoint::{Checkpointer, highest_file_id, holds_data, load_checkpoint};
+use crate::checkpoint::{Checkpointer, holds_data, legacy_database, legacy_unsupported};
+use crate::codec::FORMAT_1;
 use crate::codec::{Reader, Writer};
 use crate::components::{TableFileReader, read_system_file};
-use crate::files::{FILE_ID_LEASE, FileId, corrupted, parse_file_name};
+use crate::files::{FILE_ID_LEASE, corrupted, parse_file_name};
 use crate::history::CatalogHistory;
 use crate::manifest::{
-    AnyManifest, DerivedState, FullStateEntry, Manifest, ManifestV2, RepKey, SystemEntry,
-    TableComponent, manifest_name, newest_valid_manifest, parse_checkpoint_name,
+    AnyManifest, ManifestV2, RepKey, TableComponent, manifest_name, newest_valid_manifest,
     parse_manifest_name,
 };
 use crate::meta::DurableMeta;
@@ -36,7 +37,8 @@ use crate::record::{CatalogChange, CommitRecord, Record};
 use crate::state::{DurableState, TableState};
 use crate::vfs::Vfs;
 use crate::wal::{
-    HEADER_LEN, WalReader, WalWriter, list_segments, parse_segment_name, segment_name,
+    HEADER_LEN, SegmentHeader, WalReader, WalWriter, is_format_1_segment, list_segments,
+    parse_segment_name, segment_name,
 };
 
 /// What recovery found and did.
@@ -48,12 +50,9 @@ pub struct RecoveryReport {
     pub torn_tail: bool,
     /// Whether recovery re-persisted (wrote component files and a manifest).
     pub checkpointed: bool,
-    /// Files newer than the chosen manifest, left in place: manifests numbered above it,
-    /// id-named files with an id at or above its `next_file_id` (format 1: P0 checkpoints above
-    /// its timestamp).
+    /// Files newer than the chosen manifest, left in place: manifests numbered above it and
+    /// id-named files with an id at or above its `next_file_id`.
     pub newer_files: Vec<String>,
-    /// The database had a format 1 manifest (P0 and Phases 9–12) and was upgraded.
-    pub upgraded: bool,
     /// The oldest replay point of the chosen manifest's components.
     pub min_replay_from: Timestamp,
     /// Components of the chosen manifest: the system component, the table components and the
@@ -325,25 +324,19 @@ struct PendingReport {
 /// rest of recovery needs.
 #[derive(Clone, Debug)]
 pub struct RecoveryPlan {
-    /// The chosen manifest; for a format 1 database synthesized in memory (entries without
-    /// files, never encoded), see "Upgrade".
+    /// The chosen manifest.
     pub manifest: ManifestV2,
-    /// The catalog history from the system file (format 1: from the P0 checkpoint's catalog);
-    /// [`replay`] extends it with the replayed catalog records.
+    /// The catalog history from the system file; [`replay`] extends it with the replayed
+    /// catalog records.
     pub history: CatalogHistory,
-    /// The next transaction id from the system file (format 1: from the P0 checkpoint).
+    /// The next transaction id from the system file.
     pub next_txn_id: TxnId,
-    /// Format 1: the P0 checkpoint's state, rows included (taken by the loader, for example
-    /// [`FullStateTarget::open`]).
-    pub legacy: Option<DurableState>,
     /// A `MANIFEST-*` numbered above the chosen one exists.
     pub newer_manifest_exists: bool,
     /// Those names; this process never deletes them (review 13a-7).
     pub kept_manifests: Vec<String>,
     /// Filled as recovery proceeds.
     pub report: RecoveryReport,
-    /// A format 1 database (fixed at plan time; `legacy` may have been taken since).
-    upgrade: bool,
     /// The sorted directory listing at plan time.
     names: Vec<String>,
     /// Bytes after the segment headers of the segments replay will read.
@@ -355,11 +348,6 @@ pub struct RecoveryPlan {
 }
 
 impl RecoveryPlan {
-    /// Whether this is a format 1 database being upgraded.
-    pub fn upgrading(&self) -> bool {
-        self.upgrade
-    }
-
     /// The sorted directory listing taken by [`plan`].
     pub fn names(&self) -> &[String] {
         &self.names
@@ -371,16 +359,11 @@ impl RecoveryPlan {
         self.replay_bytes
     }
 
-    /// The checkpointer recovery and the process continue with: on a format 2 database based
-    /// on the chosen manifest with allocations above every id on disk; on the upgrade path in
-    /// the unleased mode (no manifest before the re-persist, review 13a-3.3). The kept
-    /// manifests are never deleted by it. It deletes nothing before its first install.
+    /// The checkpointer recovery and the process continue with: based on the chosen manifest
+    /// with allocations above every id on disk. The kept manifests are never deleted by it. It
+    /// deletes nothing before its first install.
     pub fn checkpointer(&self, vfs: Arc<dyn Vfs>, probe: Option<PhaseProbe>) -> Checkpointer {
-        let mut c = if self.upgrading() {
-            Checkpointer::upgrading(vfs, self.manifest.clone(), &self.names, probe)
-        } else {
-            Checkpointer::recovered(vfs, self.manifest.clone(), &self.names, probe)
-        };
+        let mut c = Checkpointer::recovered(vfs, self.manifest.clone(), &self.names, probe);
         c.set_kept_manifests(self.kept_manifests.iter().cloned());
         c
     }
@@ -388,10 +371,10 @@ impl RecoveryPlan {
     /// The size of the pre-replay lease (review 13a-2.4; Phase 14 recovery step 1):
     /// `FILE_ID_LEASE + 4 × ⌈replay_bytes / spill_unit⌉ + (persisted derived entries)`
     /// (the spill term only with a spilling component; the re-persist writes at most one file
-    /// per persisted representation), or `None` when no extension is written: on the upgrade
-    /// path, or when replay reads no record bytes (a clean reopen writes nothing).
+    /// per persisted representation), or `None` when no extension is written: when replay
+    /// reads no record bytes (a clean reopen writes nothing).
     pub fn pre_replay_lease(&self, spill_unit: Option<u64>) -> Option<u64> {
-        if self.upgrading() || self.replay_bytes == 0 {
+        if self.replay_bytes == 0 {
             return None;
         }
         let spills = spill_unit
@@ -416,26 +399,33 @@ impl RecoveryPlan {
 }
 
 /// Step 1 (Phase 13a spec, "Recovery v2"): lists the directory, chooses the newest valid
-/// manifest, records newer manifests and files, and for format 2 opens and verifies the system
-/// file (`FileRef` checks, `body_crc`, decode rules, `replay_from == checkpoint_ts`) and checks
+/// manifest, records newer manifests and files, and opens and verifies the system file (`FileRef` checks, `body_crc`, decode rules, `replay_from == checkpoint_ts`) and checks
 /// the entries against the history: every table the history created at or before
 /// `checkpoint_ts` has a table entry with `replay_from` at or above its creation, every table
 /// entry is such a table, and every projection and index has exactly one derived entry, kind 4
 /// or 5 (and no other derived entry exists), a kind 5 entry with `replay_from` at or above
-/// the representation's creation (Phase 14). For format 1 it loads the P0 checkpoint into `legacy` and
-/// synthesizes the format 2 manifest ("Upgrade"). Pending loss reports are read.
+/// the representation's creation (Phase 14). Pending loss reports are read.
+///
+/// A P0 database is refused, and no file is read beyond recognizing it (Phase 19 spec, exit
+/// 1): a format 1 manifest is the newest valid one's place (`Unsupported`, checked first);
+/// without a valid manifest, a P0 checkpoint or a format 1 WAL segment holding data
+/// ([`legacy_database`]). A format 1 segment of a format 2 database is refused by [`replay`]
+/// if it must be read; covered ones are skipped unread.
 ///
 /// # Errors
 ///
 /// `ManifestMissing` / `NotADatabase` (ADR 0012, with the extended `holds_data`);
-/// `Unsupported` for a newer binary's manifest; `CheckpointCorrupted` naming the file or the
-/// manifest and the failed check; I/O errors.
+/// `Unsupported` for a newer binary's manifest or a P0 database, naming the file and its
+/// format; `CheckpointCorrupted` naming the file or the manifest and the failed check; I/O
+/// errors.
 pub fn plan(vfs: &Arc<dyn Vfs>) -> Result<RecoveryPlan> {
     let fs = vfs.as_ref();
     let names = fs.list()?;
     let chosen = match newest_valid_manifest(fs, &names)? {
         Some(m) => m,
-        None if holds_data(fs, &names)? => return Err(Error::ManifestMissing),
+        None if holds_data(fs, &names)? => {
+            return Err(legacy_database(fs, &names)?.unwrap_or(Error::ManifestMissing));
+        }
         None => return Err(Error::NotADatabase),
     };
     let n = chosen.n();
@@ -445,7 +435,7 @@ pub fn plan(vfs: &Arc<dyn Vfs>) -> Result<RecoveryPlan> {
         .cloned()
         .collect();
     let mut newer_files = kept_manifests.clone();
-    let (manifest, history, next_txn_id, legacy) = match chosen {
+    let (manifest, history, next_txn_id) = match chosen {
         AnyManifest::V2(m) => {
             let name = manifest_name(m.n);
             let file = m
@@ -460,31 +450,15 @@ pub fn plan(vfs: &Arc<dyn Vfs>) -> Result<RecoveryPlan> {
                     .filter(|x| parse_file_name(x).is_some_and(|(id, _)| id >= m.next_file_id))
                     .cloned(),
             );
-            (m, system.history, system.next_txn_id, None)
-        }
-        AnyManifest::V1(m) => {
-            let legacy = load_checkpoint(fs, &m)?;
-            newer_files.extend(
-                names
-                    .iter()
-                    .filter(|x| parse_checkpoint_name(x).is_some_and(|ts| ts > m.checkpoint_ts))
-                    .cloned(),
-            );
-            let meta = legacy.meta();
-            let history = CatalogHistory::from_meta(&meta)
-                .map_err(|e| corrupted(&m.checkpoint, format!("catalog: {e}")))?;
-            let synthesized = synthesize(&m, &meta, &names);
-            (synthesized, history, legacy.next_txn_id, Some(legacy))
+            (m, system.history, system.next_txn_id)
         }
     };
     newer_files.sort();
     newer_files.dedup();
     let replay_bytes = replay_bytes(fs, manifest.min_replay_from())?;
     let (pending, torn_reports, lost_files) = read_reports(fs, &names)?;
-    let legacy_present = legacy.is_some();
     let report = RecoveryReport {
         newer_files,
-        upgraded: legacy_present,
         min_replay_from: manifest.min_replay_from(),
         components: 1 + manifest.tables.len() + manifest.persisted_derived().count(),
         truncated: pending.first().map(|p| p.truncation.clone()),
@@ -495,11 +469,9 @@ pub fn plan(vfs: &Arc<dyn Vfs>) -> Result<RecoveryPlan> {
         manifest,
         history,
         next_txn_id,
-        legacy,
         newer_manifest_exists: !kept_manifests.is_empty(),
         kept_manifests,
         report,
-        upgrade: legacy_present,
         names,
         replay_bytes,
         pending,
@@ -563,53 +535,34 @@ fn check_entries(m: &ManifestV2, history: &CatalogHistory) -> Result<()> {
     Ok(())
 }
 
-/// The format 2 manifest of a format 1 database (Phase 13a spec, "Upgrade"), in memory only:
-/// the system entry and one full-state entry per table at `checkpoint_ts`, all without files;
-/// `next_file_id = 1 + FILE_ID_LEASE` raised above every id-named file on disk.
-fn synthesize(m: &Manifest, meta: &DurableMeta, names: &[String]) -> ManifestV2 {
-    let ts = m.checkpoint_ts;
-    let above_disk = highest_file_id(names).map_or(0, |id| id.0.saturating_add(1));
-    ManifestV2 {
-        n: m.n,
-        checkpoint_ts: ts,
-        next_file_id: FileId((1 + FILE_ID_LEASE).max(above_disk)),
-        system: SystemEntry {
-            replay_from: ts,
-            file: None,
-        },
-        tables: meta
-            .tables
-            .iter()
-            .map(|(&table, t)| {
-                let entry = FullStateEntry {
-                    table,
-                    replay_from: ts,
-                    next_sequence: t.next_sequence,
-                    file: None,
-                };
-                (table, TableComponent::FullState(entry))
-            })
-            .collect(),
-        derived: meta
-            .projections
-            .keys()
-            .map(|&id| RepKey::Projection(id))
-            .chain(meta.indexes.keys().map(|&id| RepKey::Index(id)))
-            .map(|k| (k, DerivedState::RebuildRequired))
-            .collect(),
-    }
-}
-
 /// Bytes after the headers of the segments a replay after `from` reads (those not skipped by
 /// the coverage rule of [`WalReader`]).
+///
+/// # Errors
+///
+/// `Unsupported` naming the first of them with a genuine format 1 header before any format 2
+/// one (Phase 19: refused here, before recovery writes anything; [`WalReader`] refuses it too,
+/// and keeps reporting one after a format 2 segment as corruption); I/O errors.
 fn replay_bytes(vfs: &dyn Vfs, from: Timestamp) -> Result<u64> {
     let segments = list_segments(vfs)?;
     let mut bytes = 0u64;
+    let mut format_2_seen = false;
     for (i, (_, name)) in segments.iter().enumerate() {
         if segments.get(i + 1).is_some_and(|s| s.0 <= from.next()) {
             continue;
         }
-        let len = vfs.open(name)?.len()?;
+        let file = vfs.open(name)?;
+        let len = file.len()?;
+        if !format_2_seen {
+            let head = file.read_at(
+                0,
+                usize::try_from(len).map_or(HEADER_LEN, |l| l.min(HEADER_LEN)),
+            )?;
+            if is_format_1_segment(&head) {
+                return Err(legacy_unsupported(name, "WAL format 1"));
+            }
+            format_2_seen = SegmentHeader::parse(&head).is_some_and(|h| h.format != FORMAT_1);
+        }
         bytes = bytes.saturating_add(len.saturating_sub(HEADER_LEN as u64));
     }
     Ok(bytes)
@@ -1136,7 +1089,7 @@ fn quarantine(vfs: &dyn Vfs, first_lost: Timestamp, from_segment: Timestamp) -> 
 // The full-state target
 // ---------------------------------------------------------------------------------------------
 
-/// A [`DurableState`] as a [`ReplayTarget`] (`MirroredDurable`):
+/// A [`DurableState`] as a [`ReplayTarget`] (the test support's `MirroredDurable`):
 /// every table's rows in memory, each table with its component's replay point. Validation is
 /// [`DurableState::validate`]'s row-level part restricted to the tables whose `replay_from` is
 /// below the record (the state of those tables is exactly at `ts − 1` then).
@@ -1147,9 +1100,8 @@ pub struct FullStateTarget {
 }
 
 impl FullStateTarget {
-    /// Loads the components of `plan`: format 1 takes the P0 state (`legacy`, moved out of the
-    /// plan); format 2 streams every full-state table file ([`TableFileReader`], file and row
-    /// checks, primary key uniqueness here).
+    /// Loads the components of `plan`: streams every full-state table file
+    /// ([`TableFileReader`], file and row checks, primary key uniqueness here).
     ///
     /// # Errors
     ///
@@ -1173,9 +1125,6 @@ impl FullStateTarget {
             .iter()
             .map(|(t, c)| (*t, c.replay_from()))
             .collect();
-        if let Some(state) = plan.legacy.take() {
-            return Ok(Self { state, replay_from });
-        }
         let meta = plan.meta_at_checkpoint();
         let mut state = DurableState {
             visible_ts: meta.visible_ts,
@@ -1283,57 +1232,4 @@ impl ReplayTarget for FullStateTarget {
             .apply_rows(record, |t| replay_from.get(&t).is_some_and(|r| *r < ts));
         Ok(())
     }
-}
-
-/// The full-state recovery driver of [`crate::MirroredDurable`]
-/// (the steps of the Phase 13a spec with a [`FullStateTarget`]): plan, open, pre-replay lease,
-/// replay, re-persist through [`Checkpointer::write`] if anything was replayed, the tail was
-/// torn, the database was upgraded or truncated, then [`finish`].
-pub(crate) struct FullRecovery {
-    pub state: DurableState,
-    pub meta: DurableMeta,
-    pub checkpointer: Checkpointer,
-    pub wal: WalWriter,
-    pub report: RecoveryReport,
-}
-
-pub(crate) fn recover_full_state(
-    vfs: &Arc<dyn Vfs>,
-    segment_size: u64,
-    policy: InvalidRecordPolicy,
-    probe: Option<&PhaseProbe>,
-) -> Result<FullRecovery> {
-    mark(probe, Phase::RecoveryRead);
-    let mut plan = plan(vfs)?;
-    let mut checkpointer = plan.checkpointer(vfs.clone(), None);
-    let mut target = FullStateTarget::open(&mut plan, vfs.as_ref())?;
-    let leased = extend_lease_before_replay(&plan, &mut checkpointer, None)?;
-    let replayed = replay(vfs.as_ref(), &mut plan, &mut target, policy)?;
-    let state = target.into_state(&replayed);
-
-    mark(probe, Phase::RecoveryRepersist);
-    let needed = replayed.replayed > 0
-        || replayed.torn_tail
-        || plan.upgrading()
-        || replayed.truncated.is_some();
-    let checkpointed = needed && checkpointer.write(&state)?;
-    plan.report.checkpointed = checkpointed;
-    mark(probe, Phase::RecoveryRepersist);
-
-    checkpointer.set_probe(probe.cloned());
-    let (wal, report) = finish(
-        vfs,
-        plan,
-        &replayed,
-        &mut checkpointer,
-        segment_size,
-        leased || checkpointed,
-    )?;
-    Ok(FullRecovery {
-        meta: replayed.meta,
-        state,
-        checkpointer,
-        wal: wal.with_probe(probe.cloned()),
-        report,
-    })
 }
