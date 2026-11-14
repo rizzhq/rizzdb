@@ -413,10 +413,17 @@ pub struct ColumnChunk {
     pub more: bool,
 }
 
+/// The `ColumnId` of slot position `c`.
+fn slot_id(c: usize) -> ColumnId {
+    ColumnId::new(u16::try_from(c).expect("slot count fits u16"))
+}
+
 /// The default [`Authority::column_scan`]: `scan_chunk` then projection and filtering.
 struct ChunkedColumnScan<'a, A: Authority + ?Sized> {
     authority: &'a A,
     ts: Timestamp,
+    /// Phase 16: the reader's definition, for stored rows of older shapes (`Row::slot`).
+    def: TableDef,
     types: Vec<nexdb_core::DataType>,
     columns: Vec<usize>,
     filter: Option<nexdb_core::ValueRange>,
@@ -437,13 +444,13 @@ impl<A: Authority + ?Sized> ColumnScan for ChunkedColumnScan<'_, A> {
             let chunk = self.authority.scan_chunk(self.ts, self.after, max)?;
             for (id, _, row) in &chunk.rows {
                 if let Some(f) = &self.filter
-                    && !f.matches(&row.values()[f.column.index()])
+                    && !f.matches(row.slot(&self.def, f.column))
                 {
                     continue;
                 }
                 row_ids.push(*id);
                 for (col, c) in out.iter_mut().zip(&self.columns) {
-                    col.push(&row.values()[*c]);
+                    col.push(row.slot(&self.def, slot_id(*c)));
                 }
             }
             self.after = chunk.resume_after;
@@ -608,6 +615,7 @@ pub trait Authority: Send + Sync {
         Ok(Box::new(ChunkedColumnScan {
             authority: self,
             ts,
+            def: def.clone(),
             types: def.columns.iter().map(|c| c.data_type).collect(),
             columns: positions,
             filter: filter.cloned(),
@@ -633,6 +641,7 @@ pub trait Authority: Send + Sync {
         &self,
         horizon: Timestamp,
         column: ColumnId,
+        default: &Value,
         rows: &[RowId],
         max: usize,
     ) -> Result<RetainedBatch>;

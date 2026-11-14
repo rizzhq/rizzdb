@@ -120,6 +120,9 @@ impl Hooks {
 pub(crate) struct ProjectionShared {
     pub def: ProjectionDef,
     pub types: Vec<DataType>,
+    /// Phase 16: the projected columns' defaults (`TableDef::default_of`), for stored rows
+    /// too short to hold a column.
+    pub defaults: Vec<Value>,
     pub rep: RepShared<ProjectionRoot>,
     /// `Engine::compact` was called; the task compacts at its next step.
     pub compact_requested: AtomicBool,
@@ -152,9 +155,15 @@ impl ProjectionShared {
             .iter()
             .map(|c| table.columns[c.index()].data_type)
             .collect();
+        let defaults = def
+            .columns
+            .iter()
+            .map(|c| table.default_of(*c).clone())
+            .collect();
         Self {
             def,
             types,
+            defaults,
             rep: RepShared::new(LockClass::Projection),
             compact_requested: AtomicBool::new(false),
             cancel_build: AtomicBool::new(false),
@@ -326,7 +335,25 @@ pub(crate) fn project(columns: &[ColumnId], row: &Row) -> Vec<Value> {
 /// [`project`] into a reused vector (cleared first).
 pub(crate) fn project_into(columns: &[ColumnId], row: &Row, out: &mut Vec<Value>) {
     out.clear();
+    // slot: rows of a commit record, of replay or conformed by `Txn` hold every projected slot
     out.extend(columns.iter().map(|c| row.values()[c.index()].clone()));
+}
+
+/// Phase 16: [`project_into`] of a stored row (a build's scan): a slot the row is too short to
+/// hold reads its default (`defaults[i]` for `columns[i]`).
+pub(crate) fn project_stored_into(
+    columns: &[ColumnId],
+    defaults: &[Value],
+    row: &Row,
+    out: &mut Vec<Value>,
+) {
+    out.clear();
+    out.extend(
+        columns
+            .iter()
+            .zip(defaults)
+            .map(|(c, d)| row.get_or(c.index(), d).clone()),
+    );
 }
 
 impl SyncWriter for ProjectionWriter {
@@ -497,7 +524,7 @@ impl EngineInner {
             }
             let chunk = authority.scan_chunk(ts, after, self.work_batch())?;
             for (id, _, row) in &chunk.rows {
-                project_into(&def.columns, row, &mut projected);
+                project_stored_into(&def.columns, &shared.defaults, row, &mut projected);
                 builder.push(*id, &projected);
             }
             drop(chunk.rows);
@@ -1092,7 +1119,7 @@ impl Txn<'_> {
     ) -> Result<Batch> {
         let (def, types, position) = self.projection_query(p, filter)?;
         let rows: Vec<(RowId, Vec<Value>)> = self
-            .scan_committed(&*self.authority_of(def.table))?
+            .scan_committed(&*self.authority_of(def.table), def.table)?
             .into_iter()
             .map(|(id, row)| (id, project(&def.columns, &row)))
             .filter(|(_, values)| {

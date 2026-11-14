@@ -334,6 +334,7 @@ impl Authority for AppendOnlyColumnar {
         &self,
         horizon: Timestamp,
         column: ColumnId,
+        _default: &Value,
         rows: &[RowId],
         max: usize,
     ) -> Result<RetainedBatch> {

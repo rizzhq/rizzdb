@@ -441,6 +441,12 @@ impl Row {
         self.0.get(column.index())
     }
 
+    /// Slot `index` of a stored row, or `default` if the row is too short (Phase 16: a row
+    /// stored before the slot's `ADD`; `default` is the slot's [`TableDef::default_of`]).
+    pub fn get_or<'a>(&'a self, index: usize, default: &'a Value) -> &'a Value {
+        self.0.get(index).unwrap_or(default)
+    }
+
     /// Slot `c` of a row stored under `def` or an older definition of the same table
     /// (Phase 16): the stored value, the slot's default if the row is short, `Null` if `def`
     /// drops the slot.

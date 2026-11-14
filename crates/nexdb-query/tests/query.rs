@@ -626,3 +626,52 @@ fn column_table_planner_rules_and_explain() {
     let expected = evaluate(&forced.bind(&def).unwrap(), tx.scan(T).unwrap()).unwrap();
     matches(&expected, &execute(&tx, &forced).unwrap()).unwrap();
 }
+
+/// Phase 16 item 2a: queries bind names per snapshot: a renamed column by its new name, a
+/// dropped one not at all (and not in `SELECT *`), an added one with its default for the rows
+/// stored before; the row and table-columns paths agree.
+#[test]
+fn queries_bind_the_evolved_schema() {
+    let e = engine_with(EngineConfig {
+        row_storage: nexdb_txn::RowStorage::Reference,
+        ..EngineConfig::default()
+    });
+    e.rename_column(T, ColumnId::new(2), "amount").unwrap();
+    e.drop_column(T, ColumnId::new(3)).unwrap();
+    e.add_column(
+        T,
+        nexdb_core::ColumnDef {
+            name: "n".to_owned(),
+            data_type: nexdb_core::DataType::Int64,
+            nullable: false,
+        },
+        Value::Int64(3),
+    )
+    .unwrap();
+    let tx = e.begin();
+    let all = execute(&tx, &Query::table("items")).unwrap();
+    let names: Vec<&str> = all.columns().iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, ["id", "category", "amount", "n"]);
+    assert!(matches!(
+        execute(&tx, &Query::table("items").select(["payload"])),
+        Err(Error::UnknownColumnName { .. })
+    ));
+    assert!(matches!(
+        execute(&tx, &Query::table("items").select(["value"])),
+        Err(Error::UnknownColumnName { .. })
+    ));
+    let sum = Query::table("items").agg(sum("n"));
+    for path in [AccessPath::Row, AccessPath::TableColumns] {
+        let r = execute(&tx, &sum.clone().force_access_path(path)).unwrap();
+        assert_eq!(r.to_rows(), vec![vec![Value::Int64(18)]], "{path:?}");
+        let r = execute(
+            &tx,
+            &Query::table("items")
+                .select(["amount"])
+                .filter(col("id").eq(lit(1)))
+                .force_access_path(path),
+        )
+        .unwrap();
+        assert_eq!(r.to_rows(), vec![vec![Value::float(10.0)]], "{path:?}");
+    }
+}

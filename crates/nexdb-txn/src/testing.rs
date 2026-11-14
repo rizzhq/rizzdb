@@ -462,11 +462,13 @@ mod faulty {
             &self,
             horizon: Timestamp,
             column: ColumnId,
+            default: &Value,
             rows: &[RowId],
             max: usize,
         ) -> Result<RetainedBatch> {
             self.faults.check_read()?;
-            self.inner.retained_values(horizon, column, rows, max)
+            self.inner
+                .retained_values(horizon, column, default, rows, max)
         }
         fn component(&self) -> Option<TableComponent> {
             self.inner.component()
@@ -643,12 +645,13 @@ pub fn write_derived_file(
     let (def, _) = &state.indexes[&index];
     let table = &state.tables[&def.table];
     let column = def.column.index();
+    let default = table.def.default_of(def.column);
     let root = crate::index::exact_root(
         state.visible_ts,
         table
             .rows
             .iter()
-            .map(|(id, (_, row))| (id.sequence, &row.values()[column])),
+            .map(|(id, (_, row))| (id.sequence, row.get_or(column, default))),
     );
     let header = crate::index_file::IndexFileHeader {
         written_at: state.visible_ts,
@@ -779,11 +782,12 @@ pub fn check_derived_files_with(
                 let at = loaded.header.written_at;
                 let rows = rows_at(at).ok_or_else(|| fail(format!("no state at {at}")))?;
                 let column = def.column.index();
+                let default = table.default_of(def.column);
                 let live: BTreeMap<u64, &nexdb_core::Value> = rows
                     .get(&def.table)
                     .into_iter()
                     .flatten()
-                    .map(|(id, (_, row))| (id.sequence, &row.values()[column]))
+                    .map(|(id, (_, row))| (id.sequence, row.get_or(column, default)))
                     .collect();
                 for (value, bitmap) in &loaded.values {
                     for seq in bitmap.iter() {
@@ -839,7 +843,10 @@ pub fn check_derived_files_with(
                 }
                 let values = loaded.values.len();
                 crate::index::LoadedIndexWriter::from_loaded(
-                    crate::sync::Arc::new(crate::index::IndexShared::new(def.clone())),
+                    crate::sync::Arc::new(crate::index::IndexShared::new(
+                        def.clone(),
+                        table.default_of(def.column).clone(),
+                    )),
                     std::sync::Arc::default(),
                     expect.max_codes,
                     loaded,

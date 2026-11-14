@@ -2074,7 +2074,7 @@ impl Authority for LsmAuthority {
             self.load(),
             ts,
             &self.format,
-            def.columns.iter().map(|c| c.data_type).collect(),
+            def,
             &positions,
             filter.map(|f| (f.column.index(), f.clone())),
             sink,
@@ -2312,6 +2312,7 @@ impl Authority for LsmAuthority {
         &self,
         horizon: Timestamp,
         column: ColumnId,
+        default: &Value,
         rows: &[RowId],
         max: usize,
     ) -> Result<RetainedBatch> {
@@ -2360,7 +2361,7 @@ impl Authority for LsmAuthority {
                 continue;
             }
             let value = |v: &Option<RunValue>| match v {
-                Some(RunValue::Row(r)) => Some(r.values()[column].clone()),
+                Some(RunValue::Row(r)) => Some(r.get_or(column, default).clone()),
                 _ => None,
             };
             let values: BTreeSet<Value> = retained.iter().filter_map(|(_, v)| value(v)).collect();

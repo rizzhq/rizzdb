@@ -247,3 +247,134 @@ fn rejected_ddl_changes_nothing() {
     ));
     assert_eq!(e.visible_ts(), ts, "nothing committed");
 }
+
+/// Phase 16 item 2a (exit criterion 3, reference storage): rows stored before an `ADD` read the
+/// default on every read path at or after it, and have the old slot count before it; a dropped
+/// slot reads `Null` from the drop on and its values before; an index and a projection created
+/// on the added column build over the old rows.
+#[test]
+fn every_read_path_conforms_rows_to_the_snapshot() {
+    use nexdb_core::{KeyRange, ValueRange};
+    use std::ops::Bound;
+    let e = Engine::create(Arc::new(SimVfs::new(6)), reference()).unwrap();
+    let (t, _) = e.create_table(table()).unwrap();
+    let mut tx = e.begin();
+    for k in 0..4 {
+        tx.insert(
+            t,
+            Row::new(vec![
+                Value::Int64(k),
+                Value::text("a"),
+                Value::Int64(10 + k),
+            ]),
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+    let before = e.begin_read_only();
+    let (n, _) = e
+        .add_column(
+            t,
+            ColumnDef {
+                name: "n".to_owned(),
+                data_type: DataType::Int64,
+                nullable: false,
+            },
+            Value::Int64(7),
+        )
+        .unwrap();
+    let after_add = e.begin_read_only();
+    e.drop_column(t, ColumnId::new(2)).unwrap();
+    let after_drop = e.begin_read_only();
+    // A row written at the new schema.
+    let mut tx = e.begin();
+    tx.insert(
+        t,
+        Row::new(vec![
+            Value::Int64(9),
+            Value::text("b"),
+            Value::Null,
+            Value::Int64(1),
+        ]),
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    let expect = |tx: &nexdb_txn::Txn<'_>, k: i64| -> Vec<Value> {
+        let base = vec![Value::Int64(k), Value::text("a"), Value::Int64(10 + k)];
+        let n = tx.table_def(t).unwrap().columns.len();
+        let dropped = tx.table_def(t).unwrap().is_dropped(ColumnId::new(2));
+        let mut v = base;
+        if n == 4 {
+            v.push(Value::Int64(7));
+        }
+        if dropped {
+            v[2] = Value::Null;
+        }
+        v
+    };
+    for tx in [&before, &after_add, &after_drop] {
+        let (id, row) = tx.get_by_pk(t, &Value::Int64(2)).unwrap().unwrap();
+        assert_eq!(row.values(), expect(tx, 2));
+        assert_eq!(tx.get(t, id).unwrap().unwrap().values(), expect(tx, 2));
+        let all = tx.scan(t).unwrap();
+        assert_eq!(all.len(), 4);
+        for (_, r) in &all {
+            let Value::Int64(k) = r.values()[0] else {
+                panic!()
+            };
+            assert_eq!(r.values(), expect(tx, k));
+        }
+        let range = KeyRange {
+            lower: Bound::Included(Value::Int64(1)),
+            upper: Bound::Unbounded,
+        };
+        assert_eq!(tx.scan_range(t, &range).unwrap().len(), 3);
+        let chunk = tx.scan_chunk(t, None, 10).unwrap();
+        for (_, _, r) in &chunk.rows {
+            let Value::Int64(k) = r.values()[0] else {
+                panic!()
+            };
+            assert_eq!(r.values(), expect(tx, k));
+        }
+    }
+    // The table-columns scan reads the default and the dropped slot's Null.
+    let filter = ValueRange {
+        column: n,
+        lower: Bound::Included(Value::Int64(7)),
+        upper: Bound::Included(Value::Int64(7)),
+    };
+    let tx = e.begin_read_only();
+    let batch = tx
+        .scan_table_columns(t, &[ColumnId::ZERO, ColumnId::new(2), n], Some(&filter))
+        .unwrap();
+    assert_eq!(batch.len(), 4, "the four old rows read the default 7");
+    for (_, values) in batch.rows() {
+        assert_eq!(values[1], Value::Null);
+        assert_eq!(values[2], Value::Int64(7));
+    }
+    // An index and a projection on the added column build over the old rows.
+    let (i, _) = e.create_index("i", t, n).unwrap();
+    let (p, _) = e
+        .create_projection("p", t, vec![ColumnId::ZERO, n])
+        .unwrap();
+    let ts = e.visible_ts();
+    let wait = std::time::Duration::from_secs(60);
+    assert!(e.wait_for_index(i, ts, wait));
+    assert!(e.wait_for_coverage(p, ts, wait));
+    let tx = e.begin_read_only();
+    assert_eq!(tx.index_lookup(i, &Value::Int64(7)).unwrap().len(), 4);
+    assert_eq!(
+        tx.facet_counts(i).unwrap(),
+        vec![(Value::Int64(1), 1), (Value::Int64(7), 4)]
+    );
+    let projected = tx.scan_projection(p, None).unwrap();
+    assert_eq!(projected.len(), 5);
+    assert_eq!(
+        projected
+            .rows()
+            .iter()
+            .filter(|(_, v)| v[1] == Value::Int64(7))
+            .count(),
+        4
+    );
+}

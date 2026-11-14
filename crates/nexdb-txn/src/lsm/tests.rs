@@ -386,10 +386,10 @@ fn assert_gc_state_equal(
     let ids: Vec<RowId> = (0..seqs).map(row_id).collect();
     for max in [1, 3, 1_000] {
         assert_eq!(
-            lsm.retained_values(horizon, ColumnId::new(1), &ids, max)
+            lsm.retained_values(horizon, ColumnId::new(1), &Value::Null, &ids, max)
                 .unwrap(),
             reference
-                .retained_values(horizon, ColumnId::new(1), &ids, max)
+                .retained_values(horizon, ColumnId::new(1), &Value::Null, &ids, max)
                 .unwrap(),
             "retained_values at {horizon} max {max}"
         );
