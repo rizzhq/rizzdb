@@ -344,8 +344,10 @@ pub fn execute_traced(reader: &impl Reader, query: &Query) -> Result<(ResultSet,
     };
     match run_counted(reader, &plan) {
         Err(Error::NotCovered { .. }) if !plan.forced && path != AccessPath::Row => {
-            let (result, moves) = run_counted(reader, &plan.on_rows())?;
-            Ok((result, trace(AccessPath::Row, true, moves)))
+            // The fallback's own path: the row store, or a column table's table-columns scan.
+            let fallback = plan.on_rows();
+            let (result, moves) = run_counted(reader, &fallback)?;
+            Ok((result, trace(fallback.scan.path(), true, moves)))
         }
         other => other.map(|(r, moves)| (r, trace(path, false, moves))),
     }

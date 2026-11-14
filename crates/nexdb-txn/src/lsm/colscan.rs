@@ -53,6 +53,8 @@ struct RunBlock {
     rows: Option<std::sync::Arc<nexdb_lsm::Block>>,
     /// The filter's zone excludes this block: no value decoded, candidates filtered.
     excluded: bool,
+    /// The block's zones (column runs), checked against each decoded slot.
+    zones: Option<Vec<nexdb_lsm::colblock::Zone>>,
 }
 
 /// A sequence's newest version at or below the scan's timestamp.
@@ -76,7 +78,7 @@ pub(crate) struct ColumnScanStats {
 /// The LSM's [`ColumnScan`].
 pub(crate) struct LsmColumnScan {
     /// Held for the scan's life: its runs are not retired while the scan reads them.
-    _root: std::sync::Arc<LsmRoot>,
+    _root: crate::sync::Arc<LsmRoot>,
     ts: Timestamp,
     specs: Option<std::sync::Arc<[ColumnSpec]>>,
     types: Vec<DataType>,
@@ -100,7 +102,7 @@ impl LsmColumnScan {
     ///
     /// A read error of a first block.
     pub(crate) fn new(
-        root: std::sync::Arc<LsmRoot>,
+        root: crate::sync::Arc<LsmRoot>,
         ts: Timestamp,
         format: &BlockFormat,
         types: Vec<DataType>,
@@ -225,6 +227,7 @@ impl LsmColumnScan {
                 keys.ts.push(block.ts(i));
                 keys.puts.push(block.value(i).is_some());
             }
+            self.stats.blocks_read += 1;
             return Ok(RunBlock {
                 put_of: Vec::new(),
                 keys,
@@ -232,6 +235,7 @@ impl LsmColumnScan {
                 columns: None,
                 rows: Some(block),
                 excluded: false,
+                zones: None,
             });
         };
         let raw = handle.read_raw(b)?;
@@ -248,17 +252,10 @@ impl LsmColumnScan {
                 put_of.push(u32::MAX);
             }
         }
-        let mut excluded = false;
-        if let (Some((_, range)), Some(zones)) = (&self.filter, handle.zones(b)) {
-            let c = range.column.index();
-            if nexdb_lsm::colblock::zoned(specs[c].data_type) {
-                let k = specs[..c]
-                    .iter()
-                    .filter(|s| nexdb_lsm::colblock::zoned(s.data_type))
-                    .count();
-                excluded = !zones[k].may_match(range);
-            }
-        }
+        let excluded = self.filter.as_ref().is_some_and(|(_, range)| {
+            zone_of(&specs, handle.zones(b), range.column.index())
+                .is_some_and(|z| !z.may_match(range))
+        });
         if excluded {
             self.stats.values_skipped += (j as u64) * self.slots.len() as u64;
             #[cfg(debug_assertions)]
@@ -271,6 +268,7 @@ impl LsmColumnScan {
             columns: None,
             rows: None,
             excluded,
+            zones: handle.zones(b).map(<[_]>::to_vec),
         })
     }
 
@@ -327,14 +325,19 @@ impl LsmColumnScan {
     /// The candidate of source `i`'s current entry (values read now, while its block is
     /// current).
     fn candidate(&mut self, i: usize) -> Result<Candidate> {
-        let slots = self.slots.clone();
-        let specs = self.specs.clone();
-        let mut decoded = 0u64;
-        let out = match &mut self.sources[i] {
+        // Disjoint borrows: no clone of the slot list per candidate (code review of 3a–3b).
+        let Self {
+            sources,
+            slots,
+            specs,
+            stats,
+            ..
+        } = self;
+        let out = match &mut sources[i] {
             Source::Mem(m) => match m.current.expect("a head").2 {
                 None => Candidate::Tombstone,
                 Some(e) => {
-                    decoded += slots.len() as u64;
+                    stats.values_decoded += slots.len() as u64;
                     Candidate::Values(slots.iter().map(|c| m.root.value_of(*c, e)).collect())
                 }
             },
@@ -344,7 +347,6 @@ impl LsmColumnScan {
                 runs,
                 run,
                 block,
-                ..
             } => {
                 let b = current.as_mut().expect("a head");
                 if !b.keys.puts[*pos] {
@@ -353,6 +355,7 @@ impl LsmColumnScan {
                     let Some(RunValue::Row(row)) = rows.value(*pos) else {
                         unreachable!("a put of the row tree")
                     };
+                    stats.values_decoded += slots.len() as u64;
                     Candidate::Values(slots.iter().map(|c| row.values()[*c].clone()).collect())
                 } else if b.excluded {
                     Candidate::Filtered
@@ -361,11 +364,14 @@ impl LsmColumnScan {
                         let specs = specs.as_ref().expect("a column run");
                         let raw = b.raw.as_ref().expect("a column block");
                         let mut cols = Vec::with_capacity(slots.len());
-                        for c in &slots {
+                        for c in slots.iter() {
+                            // The slot's zone is checked against its values (C11) as the
+                            // block is decoded, in release builds too.
+                            let zone = zone_of(specs, b.zones.as_deref(), *c);
                             let col = raw
-                                .decode_column(*c, specs[*c], None)
+                                .decode_column(*c, specs[*c], zone)
                                 .map_err(|r| corrupt(&runs[*run], block.saturating_sub(1), &r))?;
-                            decoded += col.len() as u64;
+                            stats.values_decoded += col.len() as u64;
                             cols.push(col);
                         }
                         b.columns = Some(cols);
@@ -376,7 +382,6 @@ impl LsmColumnScan {
                 }
             }
         };
-        self.stats.values_decoded += decoded;
         Ok(out)
     }
 
@@ -406,6 +411,23 @@ impl LsmColumnScan {
     }
 }
 
+/// The zone of table column `c` among a block's zones (every slot but Json is zoned).
+fn zone_of<'z>(
+    specs: &[ColumnSpec],
+    zones: Option<&'z [nexdb_lsm::colblock::Zone]>,
+    c: usize,
+) -> Option<&'z nexdb_lsm::colblock::Zone> {
+    let zones = zones?;
+    if !nexdb_lsm::colblock::zoned(specs[c].data_type) {
+        return None;
+    }
+    let k = specs[..c]
+        .iter()
+        .filter(|s| nexdb_lsm::colblock::zoned(s.data_type))
+        .count();
+    zones.get(k)
+}
+
 fn corrupt(handle: &RunHandle, block: usize, reason: &str) -> nexdb_core::Error {
     nexdb_core::Error::StorageCorrupted {
         file: handle.name().to_owned(),
@@ -416,6 +438,8 @@ fn corrupt(handle: &RunHandle, block: usize, reason: &str) -> nexdb_core::Error 
 
 impl ColumnScan for LsmColumnScan {
     fn next_chunk(&mut self, max: usize) -> Result<ColumnChunk> {
+        // As `scan_chunk`: a chunk of no sequences would never end the scan.
+        crate::authority::check_chunk_max(max)?;
         let mut row_ids: Vec<RowId> = Vec::new();
         let mut out: Vec<Column> = self.slots[..self.columns]
             .iter()

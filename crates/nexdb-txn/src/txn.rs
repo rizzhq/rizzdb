@@ -667,9 +667,29 @@ impl<'e> Txn<'e> {
             .take_while(|((wt, _), _)| *wt == t)
             .map(|((_, id), op)| (*id, op))
             .collect();
+        let own: Vec<(RowId, &Row)> = written
+            .iter()
+            .filter_map(|(id, op)| match op {
+                WriteOp::Insert(row) | WriteOp::Update(row, _) => Some((*id, row)),
+                WriteOp::Delete(..) => None,
+            })
+            .filter(|(_, row)| filter.is_none_or(|f| f.matches(&row.values()[f.column.index()])))
+            .collect();
+        let mut own = own.into_iter().peekable();
+        let push_own = |out: &mut Batch, id: RowId, row: &Row| {
+            out.row_ids.push(id);
+            for (col, c) in out.columns.iter_mut().zip(columns) {
+                col.push(&row.values()[c.index()]);
+            }
+        };
+        // One pass (code review of 3a–3b): committed rows of each chunk, minus the rows the
+        // write set holds, merged with the own rows in `RowId` order.
         loop {
             let chunk = scan.next_chunk(self.engine.work_batch())?;
             for (j, id) in chunk.batch.row_ids.iter().enumerate() {
+                while let Some((oid, row)) = own.next_if(|(oid, _)| oid < id) {
+                    push_own(&mut out, oid, row);
+                }
                 if written.binary_search_by_key(id, |(w, _)| *w).is_ok() {
                     continue;
                 }
@@ -682,46 +702,10 @@ impl<'e> Txn<'e> {
                 break;
             }
         }
-        drop(scan);
-        let own: Vec<(RowId, &Row)> = written
-            .iter()
-            .filter_map(|(id, op)| match op {
-                WriteOp::Insert(row) | WriteOp::Update(row, _) => Some((*id, row)),
-                WriteOp::Delete(..) => None,
-            })
-            .filter(|(_, row)| filter.is_none_or(|f| f.matches(&row.values()[f.column.index()])))
-            .collect();
-        if own.is_empty() {
-            return Ok(out);
-        }
-        // Merge the own rows into `RowId` order.
-        let mut merged = Batch {
-            row_ids: Vec::with_capacity(out.row_ids.len() + own.len()),
-            columns: types
-                .iter()
-                .map(|t| nexdb_core::Column::empty(*t))
-                .collect(),
-        };
-        let mut own = own.into_iter().peekable();
-        for (j, id) in out.row_ids.iter().enumerate() {
-            while let Some((oid, row)) = own.next_if(|(oid, _)| oid < id) {
-                merged.row_ids.push(oid);
-                for (col, c) in merged.columns.iter_mut().zip(columns) {
-                    col.push(&row.values()[c.index()]);
-                }
-            }
-            merged.row_ids.push(*id);
-            for (col, src) in merged.columns.iter_mut().zip(&out.columns) {
-                col.push_from(src, j);
-            }
-        }
         for (oid, row) in own {
-            merged.row_ids.push(oid);
-            for (col, c) in merged.columns.iter_mut().zip(columns) {
-                col.push(&row.values()[c.index()]);
-            }
+            push_own(&mut out, oid, row);
         }
-        Ok(merged)
+        Ok(out)
     }
 
     /// The overlaid rows with key in `range`, in key order (Phase 3): catalog check, bound types,

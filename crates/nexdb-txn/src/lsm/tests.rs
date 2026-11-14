@@ -251,6 +251,11 @@ fn column_scan_rows(
 /// authority equals the projection and filter of the reference's `scan` at `t`.
 fn assert_column_scans_equal(lsm: &dyn Authority, reference: &RefAuthority, t: Timestamp) {
     use std::ops::Bound;
+    // A chunk of no sequences is refused on both (code review of items 3a–3b).
+    for a in [lsm, reference as &dyn Authority] {
+        let mut scan = a.column_scan(t, &def(), &[ColumnId::ZERO], None).unwrap();
+        assert!(matches!(scan.next_chunk(0), Err(Error::Unsupported { .. })));
+    }
     let all = reference.scan(t).unwrap();
     let filters = [
         None,
