@@ -671,7 +671,8 @@ fn interleaving(
     };
     let engine = Arc::new(Engine::create(vfs, config).unwrap());
     // LSM content equality reads each table at its entry's replay point.
-    let mut validator = (storage == RowStorage::Lsm)
+    let mut validator = storage
+        .is_lsm()
         .then(|| ShadowValidator::attach_with_history(&engine).unwrap());
     let (t, _) = engine.create_table(table("kv")).unwrap();
     // Code review of item 5a: a second table, written by a first checkpoint and clean during
@@ -786,6 +787,13 @@ fn crash_at_every_operation_of_a_checkpoint_wal_interleaving_with_lsm() {
     crash_at_every_operation_of_the_interleaving(RowStorage::Lsm);
 }
 
+/// Phase 15 exit criterion 3: the checkpoint/WAL interleaving crashed at every operation with
+/// column-primary tables.
+#[test]
+fn crash_at_every_operation_of_a_checkpoint_wal_interleaving_with_column_tables() {
+    crash_at_every_operation_of_the_interleaving(RowStorage::Column);
+}
+
 /// The LSM tables of the newest durable manifest, each read from its runs alone at its
 /// `replay_from`, equal the validator's state there. Returns how many were compared.
 fn lsm_durable_tables_equal(sim: &SimVfs, validator: &ShadowValidator) -> usize {
@@ -808,7 +816,7 @@ fn lsm_durable_tables_equal(sim: &SimVfs, validator: &ShadowValidator) -> usize 
 }
 
 fn crash_at_every_operation_of_the_interleaving(storage: RowStorage) {
-    let lsm = storage == RowStorage::Lsm;
+    let lsm = storage.is_lsm();
     let (_, _, _, log, total) = interleaving(None, storage);
     eprintln!(
         "{total} file operations, {} commits interleaved",
