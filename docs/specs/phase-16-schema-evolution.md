@@ -1,0 +1,476 @@
+# Phase 16 — Schema evolution
+
+- **Status:** Draft
+- **Plan section:** [`docs/p1-plan.md#phase-16--schema-evolution`](../p1-plan.md)
+- **ADRs:** 0020 (schema-evolution part accepted with this spec), 0012 (amended by 0020), 0013,
+  0015, 0022
+- **Size:** L (the plan's M; the memtable generations and the recovery rule of review 1 add
+  work)
+
+## Goal and exit criteria
+
+`ADD COLUMN` with a default, `RENAME COLUMN` and `DROP COLUMN` as catalog records (ADR 0020):
+metadata-only DDL on every storage (reference, LSM, column-primary), data written before an
+`ADD` reads the default, a dropped column disappears from every read at and after the drop and
+its data leaves the LSM runs as compactions rewrite them (P1 adds no compaction trigger for it;
+decision 8), old snapshots keep reading the schema they started with, and recovery replays DDL
+like every other catalog record.
+
+Every measured criterion carries an estimate made before implementation (13b retro); work item
+5 measures each once before the campaign.
+
+1. **Records.** `AddColumn`, `RenameColumn` and `DropColumn` round-trip through the WAL codec
+   (proptest over random definitions, defaults of every type) and the system file; golden
+   bytes pin the encoding; a Phase 15 binary rejects them (unknown change tag), and a Phase 15
+   database opens unchanged.
+2. **Semantics (model differential).** The model differential suite with DDL operations in the
+   histories (add, rename, drop on the history's table, with writers whose snapshots straddle
+   them) passes on reference, LSM and column tables (tiny settings), with reopens and crashes:
+   every read equals the model, `SchemaChanged` exactly where the model raises it, and every
+   snapshot reads its own schema (the query differential binds names and `SELECT *` per
+   snapshot). Rules: a read at a snapshot whose catalog version predates an `ADD` returns rows
+   without the slot; at or after it, rows written earlier hold the default; a dropped slot reads
+   `Null` and is invisible to names and `SELECT *` at and after the drop, visible with its
+   values before it; a renamed column binds by its new name at and after the rename.
+3. **Old data under a new schema.** On every storage and every read path (`get`,
+   `get_by_key`, `scan_chunk`, `scan_key_range`, `retained_values`, `column_scan`, the query
+   paths `Row`, `TableColumns`, projection, index) a row stored before an `ADD` returns the
+   default; a column run holds blocks of different slot counts after flushes and compactions
+   across an `ADD` (rule C2 relaxed), each decoding with the defaults; every new decode rule
+   is violated once by a crafted block and rejected naming it.
+4. **Drop removes data.** After a `DROP COLUMN`, a durable checkpoint and
+   `Engine::lsm_compact_all` (a rewrite of every run, no trivial moves) at a version horizon
+   past the drop, no put in the table's row-tree runs holds a non-`Null` value in the slot
+   (checked by reading the runs); a snapshot older than the drop keeps reading the values
+   until it is released (the horizon rule). **Measured** (`nexdb-experiment drop-column --rows
+   1000000`, the L1 table: load, `lsm_compact_all`, bytes "before"; `DROP COLUMN payload`,
+   checkpoint, `lsm_compact_all`, bytes "after"; both after the same forced rewrite, so version
+   GC and level shape do not enter the ratio): row-tree bytes after / before, LSM and column. *Estimate:* an L1 row entry
+   is ≈ 75 B, of which the payload is ≈ 13 B on average (50 % `Null`, ≈ 25 B JSON text); a
+   dropped payload leaves a 1-byte `Null` tag: LSM ≈ 0.84×. A column entry is ≈ 22 B, of which
+   the payload is ≈ 10 B; a dropped slot keeps only its validity bitmap: column ≈ 0.55×.
+   Targets: LSM ≤ 0.95×, column ≤ 0.75× (the data must leave; the exact share is reported).
+5. **Representations.** `DROP COLUMN` of a column a projection or an index references fails
+   with `ColumnInUse` and changes nothing; a projection or index created after an `ADD` on the
+   new column builds over rows stored before it (the default), persists and loads across a
+   reopen (`builds` 0, Phase 14 criterion 3 at small scale); a projection or index on other
+   columns keeps working across every DDL kind, and its persisted files keep loading (their
+   `schema_columns` is at most the table's slot count).
+6. **Crash safety.** A `SimVfs` crash at every operation of a DDL commit, of a checkpoint after
+   DDL, of a compaction that removes dropped data, and of a recovery that replays DDL in the
+   WAL tail (spilling into an LSM and a column table) recovers to the model; the crash loop
+   `nexdb-experiment crash --storage column --iterations 20` with the DDL steps passes 20/20
+   for seeds 1–3.
+7. **No regression.** Every existing test passes, also with `NEXDB_LSM_TINY=1` and
+   `NEXDB_STORAGE=column`; a DDL commit's lock holds are bounded (`tests/work_bound.rs` with
+   DDL between commits: every class but `Commit` within its `N`, the work bound of ADR 0019);
+   the latency run
+   (`latency --seconds 60 --storage column`) is unchanged within noise (no DDL in it: the read
+   paths' conform step is the cost). *Estimate:* the conform step is a length check per row
+   (no copy when the row has the snapshot's slot count, the common case): no measurable change.
+
+## Scope
+
+**In:** the three DDL kinds on tables of every storage; catalog versions per table definition;
+`SchemaChanged`; reads of short rows (written before an `ADD`) with defaults; the column format's
+mixed slot counts; data removal by LSM compaction; DDL in the model, the differential suites,
+the crash suites and the crash loop; ADR 0020's schema-evolution part accepted.
+
+**Out:** type changes (ADR 0020); `DROP PROJECTION` and `DROP INDEX` (P2: a column a
+representation references cannot be dropped in P1; decision 3); dropping or renaming tables;
+DDL inside a transaction (DDL is an engine call that commits on its own, as `create_table`);
+removing dropped data from the reference authority (a test authority) and from projection
+segments (a projection never holds a dropped column, by criterion 5); defaults for `CREATE
+TABLE` columns (every slot of a table's first definition is present in every row); a
+compaction trigger for dropped data (decision 8); `ADD COLUMN` on a table of
+`columnar_tables` (the append-only test authority keeps one column vector per slot and
+returns `Unsupported`); exact `live_bytes` after nulling (decision 9).
+
+## Design
+
+### Overview
+
+A table has one definition per catalog version that changed it. `TableDef` gains its
+**evolution**: the default of every added slot and the drop timestamp of every dropped slot.
+Rows stay positional over slots (ADR 0020): a row written at catalog version `v` has exactly
+the slot count of the definition at `v` (writers whose snapshot predates an `ADD` or `DROP` of
+a table they write fail with `SchemaChanged`), and a dropped slot holds `Null` in rows written
+after the drop. Storage keeps rows as written, so a row stored before an `ADD` is **short**.
+One function, `TableDef::conform(row)`, turns a stored row into the row of a definition: it
+pads missing trailing slots with their defaults, cuts slots the definition does not have yet
+(a row cannot be longer than its reader's definition, see "Snapshots", but conform is total),
+and replaces dropped slots with `Null`. It is applied where a row leaves the storage for a
+reader that indexes slots: `Txn` reads (with the snapshot's definition), representation
+builds and the authority-internal positional reads (with the definition they were handed).
+
+The LSM authority learns each new definition through `Authority::schema_changed`, called
+before the DDL's timestamp becomes visible: it publishes a new **schema snapshot** (definition,
+column format, memtable segment types, dropped slots) that every flush, compaction and scan
+captures once when it starts; on an `ADD` it freezes the active memtable (its `DeltaWriter`
+has one column per slot) and starts a new generation over the new types. Until a checkpoint
+has made the DDL durable in the system file, the table's flush installs stay in memory (13b's
+uninstalled runs, named by the next checkpoint) and its compactions null nothing, so every
+manifest names only runs that the definition at its `checkpoint_ts` describes (recovery opens
+tables with that definition, review 1 finding 1).
+
+### Decisions taken by agent judgment (delegated 2026-11-13)
+
+1. **Evolution in `TableDef`, `ColumnDef` unchanged.** `ColumnDef` (99 literal sites) keeps
+   `name`, `data_type`, `nullable`; `TableDef` gains `evolution: Evolution` (empty for a
+   created table). Alternatives: a `default` field on `ColumnDef` (the API would accept
+   defaults at `CREATE TABLE`, which mean nothing under ADR 0020), a separate per-table
+   schema-version map in the store (two sources of truth for a definition).
+2. **Conform at the reading boundary, storage keeps short rows.** No authority rewrites rows on
+   `ADD`; compaction does not pad (it would grow every old entry by the default's bytes). The
+   alternative, padding inside every authority read, would hand rows of the authority's
+   (latest) definition to readers of older snapshots, which then cut them again.
+3. **No `DROP PROJECTION` / `DROP INDEX` in P1.** ADR 0020 requires them before a referenced
+   column can be dropped; their removal path (detach maintenance, delete files, manifest
+   derived entries, recovery) is a phase of its own. P1 refuses the drop (`ColumnInUse`). The
+   P1 review brief records the gap.
+4. **Names.** A new or renamed name must be unique among the table's **live** slots; a dropped
+   slot's name is free for reuse; name binding and `SELECT *` skip dropped slots. The
+   primary-key column can be renamed, not dropped.
+5. **Defaults.** A constant `Value` of the column's type; `Null` only for a nullable column; a
+   NOT NULL `ADD` needs a non-`Null` default.
+6. **Data removal by the horizon.** A compaction nulls slot `c` of every put it writes when the
+   drop of `c` committed at or below the compaction's version horizon (every reader's snapshot
+   is then at or after the drop and reads `Null` there); flushes do not (the memtable's old rows
+   may still be visible to older snapshots, and compaction soon rewrites them).
+7. **Per-table schema version for `SchemaChanged`.** `SchemaChanged` compares the writer's
+   snapshot catalog version with the catalog version of the newest `ADD` or `DROP` of each table
+   it wrote (a rename does not count, ADR 0020); creating other objects never invalidates a
+   writer.
+8. **No compaction trigger for dropped data.** A run's properties do not record whether its
+   puts were nulled, so the picker cannot tell a run that still holds dropped values; data
+   leaves as compactions rewrite runs (trivial moves do not), and `Engine::lsm_compact_all`
+   rewrites every run of a table (the `drop-column` experiment and the tests). A trigger needs a
+   run property (P2).
+9. **`live_bytes` after nulling.** The LSM authority's `live_bytes` (persisted in its entry)
+   keeps counting a nulled slot's bytes until the row is next written (an overcount bounded by
+   the dropped column's data); compaction does not see which version is a key's newest across
+   levels, so it cannot correct it. Retention reporting is the only reader.
+10. **DDL makes itself durable soon.** Every DDL call requests a checkpoint (the checkpoint
+    task's request, as the WAL bound does); until it is durable, the table's flushes stay
+    uninstalled and memtable memory is released by the flush as usual (the uninstalled run
+    holds the data), so only the manifest naming waits.
+
+### Types and interfaces
+
+```rust
+// nexdb-core/src/schema.rs
+/// Schema changes of a table since its creation (ADR 0020).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Evolution {
+    /// The default of every slot added after creation (`Null` allowed for nullable slots).
+    pub defaults: BTreeMap<ColumnId, Value>,
+    /// The commit timestamp of every dropped slot's drop.
+    pub dropped: BTreeMap<ColumnId, Timestamp>,
+    /// The catalog version of the newest `ADD` or `DROP` (0: none); `SchemaChanged`'s test.
+    pub shape_version: u64,
+}
+
+pub struct TableDef { /* … */ pub evolution: Evolution }
+
+impl TableDef {
+    /// Whether slot `c` is dropped.
+    pub fn is_dropped(&self, c: ColumnId) -> bool;
+    /// The live slots, in slot order (names, `SELECT *`).
+    pub fn live_columns(&self) -> impl Iterator<Item = (ColumnId, &ColumnDef)>;
+    /// The value a row without slot `c` holds there: its default, else `Null`.
+    pub fn default_of(&self, c: ColumnId) -> &Value;
+    /// `row` as a row of this definition: missing trailing slots padded with their defaults,
+    /// slots beyond `columns.len()` cut, dropped slots `Null`. Borrows (no copy) when the row
+    /// already conforms.
+    pub fn conform<'r>(&self, row: &'r Row) -> Cow<'r, Row>;
+    /// The definition after `change` (validates: names, defaults, pk, `ColumnInUse` is the
+    /// engine's check).
+    pub fn evolve(&self, change: &SchemaChange, ts: Timestamp, version: u64) -> Result<TableDef>;
+}
+
+/// One DDL change of a table.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SchemaChange {
+    AddColumn { column: ColumnDef, default: Value },
+    RenameColumn { column: ColumnId, name: String },
+    DropColumn { column: ColumnId },
+}
+```
+
+`check_row` keeps exact arity (every written row has the slot count of its version) and adds:
+a dropped slot must be `Null`, and counts as nullable (its `ColumnDef.nullable` never changes:
+`columns_extend`, `store.rs:212-219`). The `.tbl` reader's check and `block_format`
+(`lsm.rs:259-271`) take nullability the same way, through `evolution.dropped` (review 1
+finding 9). `validate` checks name uniqueness over live slots.
+
+```rust
+// nexdb-log/src/record.rs
+pub enum CatalogChange {
+    CreateTable(TableDef), CreateProjection(ProjectionDef), CreateIndex(IndexDef),
+    /// Phase 16: change tag 3, 4, 5.
+    AlterTable { table: TableId, change: SchemaChange },
+}
+
+// nexdb-core/src/error.rs
+Error::SchemaChanged { table: TableId }          // commit of a writer whose snapshot predates
+                                                 // an ADD or DROP of a table it wrote
+Error::ColumnInUse { table: TableId, column: ColumnId } // DROP of a referenced column
+Error::InvalidSchemaChange(String)               // names, defaults, pk, unknown slot
+
+// nexdb-txn/src/lib.rs (Engine; each commits like create_table and returns its timestamp)
+pub fn add_column(&self, t: TableId, column: ColumnDef, default: Value) -> Result<(ColumnId, Timestamp)>;
+pub fn rename_column(&self, t: TableId, c: ColumnId, name: &str) -> Result<Timestamp>;
+pub fn drop_column(&self, t: TableId, c: ColumnId) -> Result<Timestamp>;
+
+// nexdb-txn/src/authority.rs
+/// Phase 16: `def` is the table's definition from the next timestamp on; called before that
+/// timestamp becomes visible, outside the commit section. Default: nothing.
+fn schema_changed(&self, def: &TableDef) {}
+```
+
+`ReplayTarget` gains `alter_table(def, ts)` (called for an `AlterTable` record in the WAL
+tail, after the history took it), which calls `schema_changed`.
+
+```rust
+// nexdb-core/src/schema.rs
+impl Row {
+    /// Slot `c` of a row stored under `def` (or an older definition of the same table): the
+    /// stored value, the slot's default if the row is short, `Null` if `def` drops it. The one
+    /// accessor for positional slot reads outside `nexdb-core` (`scripts/check-disallowed.sh`
+    /// rejects `.values()[` in `nexdb-txn/src` and `nexdb-query/src`, review 1 finding 5).
+    pub fn slot<'a>(&'a self, def: &'a TableDef, c: ColumnId) -> &'a Value;
+}
+
+// nexdb-txn/src/lsm.rs
+/// What a job captures when it starts (review 1 findings 3, 8).
+struct SchemaSnapshot {
+    def: TableDef,
+    format: BlockFormat,        // column runs: one spec per slot, dropped slots nullable
+    types: Arc<[DataType]>,     // the active generation's DeltaWriter columns
+    dropped: Vec<(ColumnId, Timestamp)>,
+    durable: bool,              // the definition is in a durable checkpoint's system file
+}
+```
+
+### Catalog
+
+- **Store** (`store.rs`): `Catalog.tables` holds one entry per definition version. Fixes:
+  `table_def(t, v)` and `table_by_name(name, v)` return the **newest** entry of `t` at or below
+  `v` (today the first: `store.rs:173-182`); a new table's id is the count of distinct table
+  ids (`lib.rs:1898`); the duplicate-name check of `create_table` looks at each table's newest
+  name (`lib.rs:1925`). `add_table`'s `columns_extend` assertion stays (types, nullability and
+  pk of existing slots never change; a drop sets nullability in the format only).
+- **History** (`history.rs`): the catalog at `ts` is the newest definition of each table at or
+  before `ts` (the module doc's append-only rule is restated: objects are never removed,
+  definitions are versioned). `table_at`, `meta_at` and `from_meta` follow; `push` validates an
+  `AlterTable` with `validate_meta`.
+- **Store plumbing:** an `AlterTable` goes through `Catalog::add_table` only (not
+  `Store::add_table`, which reinserts the authority and resets `last_mutation`,
+  `store.rs:226-232`); `apply_test_commit` takes the newest definition (`store.rs:299-306`);
+  `CatalogHistory::from_meta` is P0-only (P0 databases have no DDL) and says so.
+- **Meta** (`meta.rs`): `apply` replaces the table's definition; `validate_meta` checks the
+  change against the current definition (`TableDef::evolve`) and the referencing
+  representations (`ColumnInUse`); a commit record's `catalog_version` still equals the
+  current version (`meta.rs:170`), and its Puts are checked with `check_row` against the current
+  definition, which a `SchemaChanged`-free writer satisfies.
+- **Engine open** (`lib.rs:756-782`): `AlterTable` records rebuild the store's definitions (an
+  arm before `other => unreachable!`); `meta.rs` `apply` and `validate_meta` get theirs.
+
+### Snapshots and `SchemaChanged`
+
+A transaction reads with the definitions of its snapshot's catalog version. At commit, inside
+the commit section, in `validate_and_assign` (where it reads `latest_catalog_version`,
+`txn.rs:1083`), for each table in its write set, if the latest definition's
+`evolution.shape_version` is above the snapshot's catalog version, the commit fails with
+`SchemaChanged { table }`. `prepare` runs outside the section (`txn.rs:937-995`), so the check
+cannot run there: a DDL committing between the two would let a short row reach the WAL (review
+1 finding 2). DDL commits through the same section, so a writer that passed the check writes
+rows of the current slot count. A deterministic interleaving test (a hook between `prepare` and
+the section running an `ADD`) proves it.
+
+**Write sizes.** A write's `Applied::prev.len` is the encoded length of the **stored** row
+(before `conform`): the reference authority asserts it against its chain (`reference.rs:182-189`)
+and the LSM authority subtracts it from `live_bytes` (`lsm.rs:2129, 2149`); replay computes it
+from the stored row (`recovery.rs:195`) alike (review 1 finding 4). `Txn` keeps both forms of
+the rows it reads for a write.
+
+A reader's snapshot at catalog version `v` sees rows committed at or before its timestamp;
+every such row was written at a catalog version at most `v`, so its slot count is at most the
+definition at `v`'s: conform only pads (the cut is for internal callers holding an older
+definition, e.g. a build that started before an `ADD`).
+
+### Reading paths
+
+Two mechanisms, so that no site is kept by hand (review 1 finding 5):
+
+- **Whole rows** returned to users are conformed by `Txn` with the snapshot's definition
+  (`get`, `get_by_pk`, `scan*`, `scan_range`, `index_lookup`, `scan_chunk`).
+- **Positional slot reads** everywhere else use `Row::slot(def, c)`, and
+  `scripts/check-disallowed.sh` rejects `.values()[` in `nexdb-txn/src` and `nexdb-query/src`.
+  The known sites converted (Explore map and review 1): `projection.rs` (`project_into` and
+  the build paths, :273, :321-330, :488-500, :973-990, :1097); `index.rs` (:665, :922, the
+  replay settle `settle_loaded` :998 and :1017, `merge_batch` :1795, `committed_matches`
+  :1892, `fetch_from_store` :2032, `facet_counts_unguarded` :2058-2073,
+  `lookup_by_scan_unguarded` and `facets_by_scan` :2099-2102, :1746, :1517); `authority.rs`
+  default `column_scan` (:440, :446); `reference.rs` `column_value` (:83) and `retained_values`;
+  `lsm.rs` `retained_values` (:2363). `def` is the definition the caller holds (a build's, a
+  snapshot's); `retained_values` uses the authority's current definition (it serves the index's
+  GC of a live column).
+- The `.tbl` reader (`components.rs:612`) accepts rows with at most the slot count of the
+  table's definition at the checkpoint and runs `check_row` on the conformed row.
+- `table_columns_scan` (`plan.rs:224`) decodes live slots only; `exec.rs:43` types columns from
+  live slots.
+
+The column scan (`colscan.rs`) does not conform rows: a slot `c` that a block does not hold
+(`c ≥ s`) yields the default of the `def` it was handed for every put of the block, and its
+zone is the default's (`Zone::of` over one value); a dropped slot yields `Null`.
+
+### Column format (rule changes)
+
+Every check site restated (review 1 finding 7), each with a crafted test:
+
+- **C2** becomes: `s ≤` the run's `schema_columns` `≤` the format's slot count (the format is
+  the authority's current definition; types never change, so the run's slots are a prefix):
+  `run.rs:1407` (open, `==` today), `run.rs:1574` (`read_raw`) and `colblock.rs:1290`
+  (`CheckedBlock::check`) compare a block's `s` with `schema_columns`, not the format.
+- **Zones** (`run.rs:1421`, C11 at open): each block's zone entry has its own `s` (at most
+  `schema_columns`); `zone_of` (`colscan.rs:420-430`) takes offsets from the block's `s` zoned
+  slots; a slot `c ≥ s` has the default's zone; `decode_column` is never called for `c ≥ s`
+  (`colscan.rs:293, 376` yield the default instead).
+- **Charge:** `materialized_heap` (`run.rs:964`) charges `s` values per row.
+- **`schema_columns` of outputs:** a flush writes its schema snapshot's slot count
+  (`lsm.rs:1167, 1486`); a compaction the maximum of its inputs' (`compact.rs:486-494`), at most
+  its snapshot's.
+- The writer **closes a block when a row's slot count differs** from the block's (Phase 15
+  spec, "Schema changes"); a block's slot count is its rows' count; `ColumnBlockBuilder::push`
+  accepts `values.len() ≤ specs.len()` and fixes `s` at the first push.
+- **C8** (NOT NULL) applies to the slots a block holds, with the format's nullability: a dropped
+  slot's spec is nullable, so blocks written after the drop (holding `Null`) and before it
+  both check.
+- **C11** zones are per held slot (`s`), unchanged.
+- **New C13** (open): a run's `schema_columns` above the format's slot count is
+  `CheckpointCorrupted`. It holds for valid databases by the durability rule: recovery opens a
+  table with its definition at `checkpoint_ts` (`recovery.rs:101`; the WAL tail's catalog
+  records are replayed later), flush installs write manifest edits at any time (`AddL0Runs`,
+  `lsm.rs:1606-1626`), so a table whose definition is newer than the durable system file
+  installs flushes in memory only and nulls nothing in compaction until a checkpoint persisted
+  the definition (`SchemaSnapshot::durable`). The in-memory path is 13b's step 0
+  (`lsm.rs:1607-1640`, today taken while a table has no entry or storage is off), whose runs
+  the next checkpoint names; that checkpoint's capture is at or after the DDL, so its system
+  file holds the definition. Compactions already wait while runs are uninstalled
+  (`lsm.rs:1295`). A must-fail crash test: `ADD`, commits, a flush
+  install, a crash before the checkpoint, a reopen.
+- `CheckedBlock::row` materializes the block's `s` slots (a short row; readers conform).
+
+Entries runs (13b format) already store rows of any slot count (`get_row`); no change.
+
+### Data removal
+
+`Compaction` gains `dropped: Vec<(ColumnId, Timestamp)>` from its schema snapshot (empty
+unless `durable`; captured with the format, so a nulled NOT NULL slot is always written under a
+spec that has it nullable, review 1 finding 8). Writing a put whose version is kept, the job
+sets slot `c` to `Null` for every dropped slot whose drop timestamp is at or below the plan's
+horizon. The output is a normal run (its blocks
+hold the same slot count). Because a dropped slot of a row written after the drop already holds
+`Null`, a full compaction of every level after the horizon passed leaves no value of the slot.
+The picker gains no new trigger (decision 8); `Engine::lsm_compact_all(table)` (public, as
+`lsm_drain_level0`) rewrites every run once, level by level at the current horizon, with no
+trivial moves.
+
+### Data formats
+
+WAL catalog change tags (`codec.rs:431-536`), `KIND_VERSION` unchanged:
+
+| Tag | Change | Payload |
+| --- | --- | --- |
+| 3 | `AddColumn` | `table: u32` \| column (`name`, type tag, nullable, as `put_table_def`'s columns) \| default (`put_value`) |
+| 4 | `RenameColumn` | `table: u32` \| `column: u16` \| `name` |
+| 5 | `DropColumn` | `table: u32` \| `column: u16` |
+
+The system file stores catalog payloads, so it needs no change. `CreateTable` keeps its
+encoding (a created table has an empty evolution). Run, segment and index files: unchanged
+(runs and representation files record `schema_columns` already).
+
+### Concurrency
+
+DDL commits through the commit section like `create_table` (its timestamp, catalog version and
+WAL record). After the durable commit and before publishing the new visible timestamp,
+`apply_ddl_and_publish` calls the table's `schema_changed`, outside the commit section:
+
+- the LSM authority builds the new `SchemaSnapshot` (`O(slots)`) and publishes it behind the
+  install mutex (lock class `Lsm`, as root publication); on an `ADD` it freezes the active
+  memtable if it holds entries and opens a new generation whose `DeltaWriter` has the new
+  types (`nexdb-column/src/log.rs:478-490` asserts the column count; `fresh_writer`,
+  `lsm.rs:1170-1180`, takes the snapshot's types). An empty active memtable is replaced, not
+  frozen, so DDL in a row adds no frozen memtables; a full set of frozen memtables stalls the
+  DDL call like a commit (the 13b stall rules);
+- readers of memtables (point reads, `scan_chunk`, the column scan's memtable cursors,
+  `copy_entry`) take each generation's rows with its own column count (short rows of older
+  generations; conform or `slot` as above); replay applies records to the generation of its
+  position, `alter_table` switching like `schema_changed`;
+- a flush, compaction or scan captures the snapshot once when it is created (flush jobs are
+  created lazily, `lsm.rs:1477-1491`, so a frozen memtable of old rows may be flushed under the
+  new snapshot: its short rows encode under the longer format, blocks of `s` = their count);
+- the DDL then requests a checkpoint (decision 10).
+
+`work_bound` counts the freeze and the snapshot build within `N` (both `O(slots)`).
+
+## Test plan
+
+| Test | Kind | Proves |
+| --- | --- | --- |
+| Codec round trip of the three changes (random definitions, defaults of every type), golden bytes, a Phase 15 decoder rejecting tags 3–5; system file round trip | proptest + unit | 1 |
+| `TableDef::evolve` and `conform` (names, defaults, pk, dropped `Null`, pad, cut, no copy) | proptest + unit | 2, 3 |
+| Store and history: newest definition at a version, ids and names after renames, `meta_at` after DDL | unit | 2 |
+| Model differential with DDL ops (reference, LSM, column; tiny; reopens, crashes); query differential with DDL (names and `SELECT *` per snapshot) | proptest | 2 |
+| `SchemaChanged`: writers straddling `ADD`, `DROP` (fail), `RENAME` and other DDL (commit); a DDL between `prepare` and the commit section (hook; must-fail: the check in `prepare`) | unit | 2 |
+| Memtable generations: commits right after an `ADD` (must-fail: one `DeltaWriter`), reads across generations, DDL in a row adds no frozen memtables, replay across an `ADD` | unit | 3 |
+| `prev.len` of a write after an `ADD` equals the stored row's (reference assertion, LSM `live_bytes`) | unit | 3 |
+| `check-disallowed.sh` rejects `.values()[` in `nexdb-txn/src` and `nexdb-query/src` | script | 3 |
+| Index and projection suites with an index and a projection on an added column, including the replay settle over old rows | integration | 3, 5 |
+| Every read path returns defaults for pre-`ADD` rows, per storage | unit | 3 |
+| Column runs with mixed slot counts across flush and compaction; crafted C2/C8/C13 violations; zones of a missing slot (filter on the default) | unit + proptest | 3 |
+| Drop: data gone from runs after a horizon-passing compaction; an old snapshot reads the values until released (must-fail: nulling below the horizon) | unit | 4 |
+| `drop-column` experiment | measurement | 4 |
+| `ColumnInUse`; projection and index on an added column: build over old rows, persist, reopen loaded | integration | 5 |
+| Crash at every operation: DDL commit, checkpoint after DDL, compaction removing data, recovery replaying DDL (LSM and column, with spill); `ADD`, commits, flush install, crash before the checkpoint, reopen (must-fail: the install named before the DDL is durable) | crash | 6 |
+| Crash loop with DDL steps `--storage column` 20/20 × seeds 1–3 | crash | 6 |
+| `work_bound` with DDL; latency run; full DoD with tiny and column settings; Phase 15 database opens | regression | 7 |
+
+## Open questions
+
+None. Decided by agent judgment (delegated 2026-11-13): decisions 1–7.
+
+## Work items
+
+Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer
+`Work-Item: phase-16/<#>`.
+
+| # | Item | Acceptance criteria | Depends on | Status | Commits |
+| --- | --- | --- | --- | --- | --- |
+| 1 | Catalog: `Evolution`, `SchemaChange`, `evolve`, `conform`, `check_row`/`validate` changes, `CatalogChange::AlterTable` and codec tags 3–5, meta and history per version, store fixes, `Engine::{add,rename,drop}_column`, `SchemaChanged`, `ColumnInUse`, replay and open | Exit 1; unit tests of 2 (store, history, `SchemaChanged`) | — | Pending | |
+| 2a | Reading paths: `Txn` conform with stored `prev.len`, `Row::slot` at every positional site and the `check-disallowed.sh` rule, the `.tbl` reader, query binding (live slots, `SELECT *`, `table_columns_scan`), `ColumnInUse`, the reference authority; `columnar_tables` refuses `ADD` | Exit 3 (reference, row interface), 5 | 1 | Pending | |
+| 2b | LSM: `SchemaSnapshot`, `schema_changed` and `alter_table`, memtable generations, the durability rule (uninstalled installs, no nulling, the checkpoint request), column-format rule changes (C2, zones, charge, C8, C13, writer block closing, missing-slot defaults in `colscan`) | Exit 3 (LSM, column), 6 (the must-fail crash test) | 2a | Pending | |
+| 3 | Data removal: `Compaction::dropped`, the horizon rule, `Engine::lsm_compact_all` | Exit 4 (functional) | 2b | Pending | |
+| 4 | Model and suites: DDL ops in the model and history generator (rename any column, drop `payload` or a column added earlier: the history's projection and index use id, category, value), the differential suites (txn, query, index), crash at every operation, the crash loop's DDL steps, `work_bound` with DDL, mixed storages | Exit 2, 6 (SimVfs), 7 | 2b, 3 | Pending | |
+| 5 | `drop-column` experiment; first measurement with the estimate comparison; campaign (crash loop × seeds 1–3); final measurements ×3; results file; ADR 0020 accepted; retro, P1 plan, README | Exit 4, 6, 7 measured; phase closed | 4 | Pending | |
+
+## Implementation notes
+
+## Review log
+
+| Item | Source | Finding (file:line) | Resolution |
+| --- | --- | --- | --- |
+| spec | agent review 1 | 16-1 (high) recovery opens tables with the definition at `checkpoint_ts`, but flush installs name runs at any time (`lsm.rs:1606-1626`): C13 would reject a valid database after `ADD`, flush, crash | Durability rule: installs stay in memory and nothing is nulled until a checkpoint made the definition durable; DDL requests a checkpoint (decision 10); must-fail crash test |
+| spec | agent review 1 | 16-2 (high) the `SchemaChanged` check before the section races DDL (`txn.rs:937-995, 1083`) | Checked in `validate_and_assign`; interleaving test |
+| spec | agent review 1 | 16-3 (high) the memtable's `DeltaWriter` has a fixed column count (`log.rs:478-490`, `lsm.rs:985, 1170`): the first commit after `ADD` panics; the columnar test authority alike | Memtable generations under `SchemaSnapshot`; `columnar_tables` refuses `ADD` (Scope) |
+| spec | agent review 1 | 16-4 (high) `prev.len` of a conformed row breaks the reference assertion and LSM `live_bytes`; `live_bytes` after nulling | Stored row's length ("Write sizes"); decision 9 |
+| spec | agent review 1 | 16-5 (high) conform sites missing (index recheck, fetch, facets, settle, `merge_batch`, reference `column_value`); `retained_values` has no `def` | `Row::slot` everywhere plus a `check-disallowed.sh` rule; sites listed; `retained_values` uses the current definition |
+| spec | agent review 1 | 16-6 (medium) trivial moves and no trigger leave dropped data in deep levels | Decision 8 (no trigger in P1, Goal reworded); `lsm_compact_all` rewrites without moves |
+| spec | agent review 1 | 16-7 (medium) existing checks not restated (`run.rs:1407, 1421, 1574`, `colblock.rs:1290`, `run.rs:964`, `colscan.rs:293, 376, 420-430`, flush `schema_columns`) | Each restated under "Column format" with a crafted test |
+| spec | agent review 1 | 16-8 (medium) flush jobs are created lazily; format and `dropped` read at different times could null a NOT NULL slot | One `SchemaSnapshot` per job |
+| spec | agent review 1 | 16-9 (medium) dropped NOT NULL slots: `check_row`, `.tbl` reader and `block_format` take nullability from `ColumnDef` | Dropped slots count as nullable through `evolution.dropped` |
+| spec | agent review 1 | 16-10 (low) catalog plumbing (`Store::add_table`, `unreachable!`, meta arms, `apply_test_commit`, `from_meta`, `table_columns_scan`) | Listed under "Catalog" and "Reading paths" |
+| spec | agent review 1 | 16-11 (low) `compact_all` must be public; `N` unnamed; model drops; "before" bytes; item 2 too large | `Engine::lsm_compact_all`; ADR 0019's `N`; model note in item 4; "before" after the same rewrite; item 2 split into 2a/2b; size L |
+
+## Retro
