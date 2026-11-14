@@ -58,6 +58,7 @@ fn def(id: u32) -> TableDef {
         columns: vec![col("k"), col("v")],
         primary_key: ColumnId::ZERO,
         storage: Default::default(),
+        evolution: Default::default(),
     }
 }
 

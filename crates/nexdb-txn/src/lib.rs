@@ -64,8 +64,8 @@ pub use synchronous::{SyncStats, WaitHistogram};
 pub use txn::{ReadTxn, Txn, TxnKind};
 
 use nexdb_core::{
-    ColumnId, Error, IndexDef, IndexId, ProjectionDef, ProjectionId, Result, TableDef,
-    TableDefInput, TableId, Timestamp, TxnId,
+    ColumnDef, ColumnId, Error, IndexDef, IndexId, ProjectionDef, ProjectionId, Result, TableDef,
+    TableDefInput, TableId, Timestamp, TxnId, Value,
 };
 use nexdb_log::checkpoint::{CheckpointStats, manifest_name};
 use nexdb_log::components::{TableFileReader, write_system_file};
@@ -778,6 +778,17 @@ impl EngineInner {
                     version: r.catalog_version,
                     def: def.clone(),
                 }),
+                // Phase 16: the table's definition from this record on.
+                CatalogChange::AlterTable { table, .. } => {
+                    let (def, _) = history
+                        .table_at(*table, r.commit_ts)
+                        .expect("engine bug: an altered table of the history");
+                    store.catalog.add_table(CatalogEntry {
+                        commit_ts: r.commit_ts,
+                        version: r.catalog_version,
+                        def: def.clone(),
+                    });
+                }
                 other => unreachable!("engine bug: catalog change {other:?} has no engine form"),
             }
         }
@@ -1895,7 +1906,7 @@ impl EngineInner {
         // One store read for the id, version and name check (the commit lock keeps them stable).
         let (def, version) = {
             let store = self.store_read();
-            let id = TableId::new(u32::try_from(store.catalog.tables.len()).map_err(|_| {
+            let id = TableId::new(u32::try_from(store.catalog.table_count()).map_err(|_| {
                 Error::InvalidSchema {
                     message: "too many tables".to_owned(),
                 }
@@ -1920,6 +1931,7 @@ impl EngineInner {
                 columns: input.columns,
                 primary_key: input.primary_key,
                 storage,
+                evolution: Default::default(),
             };
             def.validate()?;
             if store.catalog.tables.iter().any(|e| e.def.name == def.name) {
@@ -2097,6 +2109,159 @@ impl EngineInner {
         self.add_rep(RepId::Projection(id));
         self.spawn_task(RepId::Projection(id));
         Ok((id, commit_ts))
+    }
+
+    /// Phase 16 (ADR 0020): adds a column with a default (auto-commit DDL): rows stored before
+    /// read `default` in it. Returns the new slot and the commit timestamp.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidSchema` (name empty or taken among live columns, a default of another type or
+    /// `Null` for a NOT NULL column), `UnknownTable`, `Unsupported` for a table of
+    /// `columnar_tables`, `Poisoned`, `CommitOutcomeUnknown`.
+    pub fn add_column(
+        &self,
+        table: TableId,
+        column: ColumnDef,
+        default: Value,
+    ) -> Result<(ColumnId, Timestamp)> {
+        let change = nexdb_core::SchemaChange::AddColumn { column, default };
+        let (def, ts) = self.alter_table(table, change)?;
+        let c = ColumnId::new(u16::try_from(def.columns.len() - 1).expect("slot count fits u16"));
+        Ok((c, ts))
+    }
+
+    /// Phase 16: renames a live column (auto-commit DDL; running writers are not affected).
+    ///
+    /// # Errors
+    ///
+    /// As [`Engine::add_column`]; `InvalidSchema` for a dropped or unknown slot.
+    pub fn rename_column(&self, table: TableId, column: ColumnId, name: &str) -> Result<Timestamp> {
+        let change = nexdb_core::SchemaChange::RenameColumn {
+            column,
+            name: name.to_owned(),
+        };
+        self.alter_table(table, change).map(|(_, ts)| ts)
+    }
+
+    /// Phase 16: drops a live column other than the primary key (auto-commit DDL): it reads
+    /// `Null` and leaves names and `SELECT *` from the commit on; LSM compactions remove its
+    /// data once no older snapshot can read it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Engine::rename_column`]; `ColumnInUse` if a projection or an index references it.
+    pub fn drop_column(&self, table: TableId, column: ColumnId) -> Result<Timestamp> {
+        self.alter_table(table, nexdb_core::SchemaChange::DropColumn { column })
+            .map(|(_, ts)| ts)
+    }
+
+    /// The three DDL calls of Phase 16: validates against the latest catalog, commits the
+    /// `AlterTable` record and publishes the new definition, with the table's
+    /// `schema_changed` before the commit timestamp becomes visible.
+    fn alter_table(
+        &self,
+        table: TableId,
+        change: nexdb_core::SchemaChange,
+    ) -> Result<(TableDef, Timestamp)> {
+        let Some(mut section) = self.committer_section() else {
+            return Err(Error::Poisoned);
+        };
+        section.set_kind(anatomy::SectionKind::Ddl);
+        if self.poisoned.load(Ordering::Acquire) {
+            return Err(Error::Poisoned);
+        }
+        let commit_ts = section.durable.meta().visible_ts.next();
+        let (def, version, authority) = {
+            let store = self.store_read();
+            let latest = store.catalog.latest_catalog_version();
+            let current = store.catalog.table_def(latest, table)?;
+            if let nexdb_core::SchemaChange::AddColumn { .. } = &change {
+                if self.config.columnar_tables.contains(&current.name) {
+                    return Err(Error::Unsupported {
+                        message: format!(
+                            "table {:?}: ADD COLUMN on the columnar test authority",
+                            current.name
+                        ),
+                    });
+                }
+                // Until memtable generations (Phase 16 item 2b), an LSM memtable has one
+                // column per slot fixed at creation.
+                if current.storage.is_lsm() {
+                    return Err(Error::Unsupported {
+                        message: format!("table {:?}: ADD COLUMN on an LSM table", current.name),
+                    });
+                }
+            }
+            if let nexdb_core::SchemaChange::DropColumn { column } = &change {
+                // Until item 2b, a column run's format takes nullability from `ColumnDef`
+                // only, so a dropped NOT NULL slot's `Null` would fail the writer.
+                if current.storage == nexdb_core::TableStorage::Column {
+                    return Err(Error::Unsupported {
+                        message: format!(
+                            "table {:?}: DROP COLUMN on a column-primary table",
+                            current.name
+                        ),
+                    });
+                }
+                let projected = store
+                    .catalog
+                    .projections
+                    .iter()
+                    .any(|e| e.def.table == table && e.def.columns.contains(column));
+                let indexed = store
+                    .catalog
+                    .indexes
+                    .iter()
+                    .any(|e| e.def.table == table && e.def.column == *column);
+                if projected || indexed {
+                    return Err(Error::ColumnInUse {
+                        table,
+                        column: *column,
+                    });
+                }
+            }
+            let version = latest.next();
+            let def = current.evolve(&change, commit_ts, version.get())?;
+            (def, version, store.authority(table).clone())
+        };
+        let record = Record::Catalog(CatalogRecord {
+            commit_ts,
+            catalog_version: version,
+            change: CatalogChange::AlterTable { table, change },
+        });
+        match section.durable.commit(&record) {
+            Ok(()) => {}
+            Err(Error::CommitOutcomeUnknown) => {
+                self.poisoned.store(true, Ordering::Release);
+                return Err(Error::CommitOutcomeUnknown);
+            }
+            Err(e @ Error::TransactionTooLarge { .. }) => return Err(e),
+            Err(e) => panic!("engine bug: durable layer rejected a validated alter_table: {e}"),
+        }
+        section.push_history(&record);
+        let _poison = synchronous::PoisonOnUnwind(&self.poisoned);
+        let published = def.clone();
+        apply_ddl_and_publish(
+            &self.locks,
+            &self.store,
+            &self.visible_ts,
+            commit_ts,
+            |store| {
+                store.catalog.add_table(CatalogEntry {
+                    commit_ts,
+                    version,
+                    def: published,
+                });
+            },
+            || {
+                authority.schema_changed(&def);
+                section.sync.advance(commit_ts);
+                section.publish(&record);
+            },
+        );
+        drop(section);
+        Ok((def, commit_ts))
     }
 
     /// Creates a bitmap index on one column (auto-commit DDL, ADR 0008/0012).
@@ -3398,6 +3563,7 @@ mod tests {
             columns: vec![col("k"), col("v")],
             primary_key: ColumnId::ZERO,
             storage: Default::default(),
+            evolution: Default::default(),
         }
     }
 

@@ -3072,6 +3072,7 @@ pub(crate) mod loom_tests {
             ],
             primary_key: ColumnId::ZERO,
             storage: Default::default(),
+            evolution: Default::default(),
         };
         let mut store = Store::default();
         let authority = std::sync::Arc::new(RefAuthority::new(

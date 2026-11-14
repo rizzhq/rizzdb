@@ -36,6 +36,7 @@ pub(crate) fn fixture(
         }],
         primary_key: ColumnId::ZERO,
         storage: Default::default(),
+        evolution: Default::default(),
     };
     let def = ProjectionDef {
         id: ProjectionId::ZERO,

@@ -835,6 +835,7 @@ impl HistoryTarget for Model {
             columns: input.columns,
             primary_key: input.primary_key,
             storage: Default::default(),
+            evolution: Default::default(),
         };
         let bound = query.bind(&def).expect("generated queries bind");
         OpResult::Expected(evaluate(&bound, txn.scan(self, TableId::ZERO).unwrap()))

@@ -240,6 +240,10 @@ impl DurableState {
                     CatalogChange::CreateIndex(def) => {
                         self.indexes.insert(def.id, (def.clone(), ts));
                     }
+                    CatalogChange::AlterTable { table, change } => {
+                        let t = self.tables.get_mut(table).expect("validated table");
+                        t.def = crate::meta::altered(&t.def, change, ts, c.catalog_version);
+                    }
                 }
             }
         }
@@ -449,6 +453,7 @@ mod tests {
                 ],
                 primary_key: ColumnId::ZERO,
                 storage: Default::default(),
+                evolution: Default::default(),
             }),
         })
     }

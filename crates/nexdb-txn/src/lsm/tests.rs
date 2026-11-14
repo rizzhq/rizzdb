@@ -39,6 +39,7 @@ fn def() -> TableDef {
         ],
         primary_key: ColumnId::ZERO,
         storage: TableStorage::Lsm,
+        evolution: Default::default(),
     }
 }
 

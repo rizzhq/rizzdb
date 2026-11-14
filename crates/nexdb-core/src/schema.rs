@@ -1,10 +1,11 @@
 //! Table schemas and rows.
 
-use std::collections::BTreeSet;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use crate::error::{Error, Result};
-use crate::ids::{ColumnId, IndexId, ProjectionId, TableId};
+use crate::ids::{ColumnId, IndexId, ProjectionId, TableId, Timestamp};
 use crate::value::Value;
 
 /// Column data types (ADR 0010).
@@ -48,6 +49,54 @@ pub struct TableDef {
     /// How the table's authority stores its rows (Phase 13b, "Storage kind in the catalog"):
     /// chosen at creation and recorded in its `CreateTable` record, never changed.
     pub storage: TableStorage,
+    /// Phase 16 (ADR 0020): the schema changes since creation (empty for a created table).
+    pub evolution: Evolution,
+}
+
+/// Schema changes of a table since its creation (Phase 16, ADR 0020). A slot added after
+/// creation has a default (what rows stored before the `ADD` read there); a dropped slot keeps
+/// its place, reads `Null` and is invisible to names and `SELECT *`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Evolution {
+    /// The default of every slot added after creation (`Null` only for nullable slots).
+    pub defaults: BTreeMap<ColumnId, Value>,
+    /// The commit timestamp of every dropped slot's drop.
+    pub dropped: BTreeMap<ColumnId, Timestamp>,
+    /// The catalog version of the newest `ADD` or `DROP` (0: none): a writer whose snapshot's
+    /// catalog version is below it fails with `SchemaChanged`.
+    pub shape_version: u64,
+}
+
+/// One DDL change of a table (Phase 16).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SchemaChange {
+    /// `ADD COLUMN` with a default.
+    AddColumn {
+        /// The new slot's definition.
+        column: ColumnDef,
+        /// What rows stored before the change read in the slot.
+        default: Value,
+    },
+    /// `RENAME COLUMN`.
+    RenameColumn {
+        /// The slot.
+        column: ColumnId,
+        /// Its new name.
+        name: String,
+    },
+    /// `DROP COLUMN`.
+    DropColumn {
+        /// The slot.
+        column: ColumnId,
+    },
+}
+
+impl SchemaChange {
+    /// Whether the change alters the table's shape (`ADD` or `DROP`; a rename does not, ADR
+    /// 0020).
+    pub fn changes_shape(&self) -> bool {
+        !matches!(self, SchemaChange::RenameColumn { .. })
+    }
 }
 
 /// The storage kind of a table's authority (Phase 13b; ADR 0013, 0014). Recorded in the
@@ -73,6 +122,129 @@ impl TableStorage {
 }
 
 impl TableDef {
+    /// Whether slot `c` is dropped.
+    pub fn is_dropped(&self, c: ColumnId) -> bool {
+        self.evolution.dropped.contains_key(&c)
+    }
+
+    /// Whether slot `c` accepts `Null`: a nullable column or a dropped slot.
+    pub fn accepts_null(&self, c: ColumnId) -> bool {
+        self.is_dropped(c) || self.columns.get(c.index()).is_some_and(|d| d.nullable)
+    }
+
+    /// The live slots in slot order (name binding, `SELECT *`).
+    pub fn live_columns(&self) -> impl Iterator<Item = (ColumnId, &ColumnDef)> {
+        self.columns.iter().enumerate().filter_map(|(i, d)| {
+            let c = ColumnId::new(u16::try_from(i).ok()?);
+            (!self.is_dropped(c)).then_some((c, d))
+        })
+    }
+
+    /// The live slot named `name`.
+    pub fn live_column_named(&self, name: &str) -> Option<ColumnId> {
+        self.live_columns()
+            .find(|(_, d)| d.name == name)
+            .map(|(c, _)| c)
+    }
+
+    /// The value a row without slot `c` holds there: its default, else `Null`.
+    pub fn default_of(&self, c: ColumnId) -> &Value {
+        static NULL: Value = Value::Null;
+        self.evolution.defaults.get(&c).unwrap_or(&NULL)
+    }
+
+    /// `row` as a row of this definition: missing trailing slots padded with their defaults,
+    /// slots beyond `columns.len()` cut, dropped slots `Null`. Borrows when the row already
+    /// conforms.
+    pub fn conform<'r>(&self, row: &'r Row) -> Cow<'r, Row> {
+        let n = self.columns.len();
+        let values = row.values();
+        let dropped_set = self.evolution.dropped.keys().any(|c| {
+            values
+                .get(c.index())
+                .is_some_and(|v| !matches!(v, Value::Null))
+        });
+        if values.len() == n && !dropped_set {
+            return Cow::Borrowed(row);
+        }
+        let out = (0..n)
+            .map(|i| {
+                let c = ColumnId::new(u16::try_from(i).expect("slot count fits u16"));
+                if self.is_dropped(c) {
+                    Value::Null
+                } else {
+                    values
+                        .get(i)
+                        .cloned()
+                        .unwrap_or_else(|| self.default_of(c).clone())
+                }
+            })
+            .collect();
+        Cow::Owned(Row::new(out))
+    }
+
+    /// The definition after `change`, committed at `ts` with catalog version `version`.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidSchema` for an unknown or dropped slot, a duplicate or empty name, a default of
+    /// the wrong type or `Null` for a NOT NULL column, a drop of the primary key, or too many
+    /// slots.
+    pub fn evolve(&self, change: &SchemaChange, ts: Timestamp, version: u64) -> Result<TableDef> {
+        let invalid = |message: String| Err(Error::InvalidSchema { message });
+        let mut next = self.clone();
+        let live = |c: ColumnId| c.index() < self.columns.len() && !self.is_dropped(c);
+        let name_free = |name: &str, except: Option<ColumnId>| {
+            !name.is_empty()
+                && self
+                    .live_columns()
+                    .all(|(c, d)| Some(c) == except || d.name != name)
+        };
+        match change {
+            SchemaChange::AddColumn { column, default } => {
+                if !name_free(&column.name, None) {
+                    return invalid(format!("column name {:?} empty or taken", column.name));
+                }
+                match default.data_type() {
+                    None if !column.nullable => {
+                        return invalid("NOT NULL column added with a NULL default".into());
+                    }
+                    Some(t) if t != column.data_type => {
+                        return invalid("default of another type".into());
+                    }
+                    _ => {}
+                }
+                if self.columns.len() >= usize::from(u16::MAX) {
+                    return invalid("too many columns".into());
+                }
+                let c = ColumnId::new(u16::try_from(self.columns.len()).expect("checked"));
+                next.columns.push(column.clone());
+                next.evolution.defaults.insert(c, default.clone());
+                next.evolution.shape_version = version;
+            }
+            SchemaChange::RenameColumn { column, name } => {
+                if !live(*column) {
+                    return invalid(format!("no live column {column}"));
+                }
+                if !name_free(name, Some(*column)) {
+                    return invalid(format!("column name {name:?} empty or taken"));
+                }
+                next.columns[column.index()].name.clone_from(name);
+            }
+            SchemaChange::DropColumn { column } => {
+                if !live(*column) {
+                    return invalid(format!("no live column {column}"));
+                }
+                if *column == self.primary_key {
+                    return invalid("the primary key column cannot be dropped".into());
+                }
+                next.evolution.dropped.insert(*column, ts);
+                next.evolution.shape_version = version;
+            }
+        }
+        Ok(next)
+    }
+
     /// Checks the definition's structural rules.
     pub fn validate(&self) -> Result<()> {
         let invalid = |message: &str| {
@@ -90,7 +262,7 @@ impl TableDef {
             return invalid("too many columns");
         }
         let mut names = BTreeSet::new();
-        for column in &self.columns {
+        for (_, column) in self.live_columns() {
             if column.name.is_empty() {
                 return invalid("empty column name");
             }
@@ -125,6 +297,12 @@ impl TableDef {
             let column_id = ColumnId::new(u16::try_from(i).map_err(|_| Error::InvalidSchema {
                 message: "too many columns".to_owned(),
             })?);
+            if self.is_dropped(column_id) {
+                if !matches!(value, Value::Null) {
+                    return Err(Error::TypeMismatch { column: column_id });
+                }
+                continue;
+            }
             match value.data_type() {
                 None if !column.nullable => return Err(Error::NullViolation { column: column_id }),
                 Some(t) if t != column.data_type => {
@@ -189,6 +367,9 @@ impl ProjectionDef {
             if c.index() >= table.columns.len() {
                 return invalid("projection column out of range");
             }
+            if table.is_dropped(*c) {
+                return invalid("projection column is dropped");
+            }
             if !seen.insert(*c) {
                 return invalid("duplicate projection column");
             }
@@ -224,6 +405,9 @@ impl IndexDef {
         let Some(col) = table.columns.get(self.column.index()) else {
             return invalid("index column out of range");
         };
+        if table.is_dropped(self.column) {
+            return invalid("index column is dropped");
+        }
         if col.nullable {
             return invalid("indexed column must be NOT NULL");
         }
@@ -256,6 +440,17 @@ impl Row {
     pub fn get(&self, column: ColumnId) -> Option<&Value> {
         self.0.get(column.index())
     }
+
+    /// Slot `c` of a row stored under `def` or an older definition of the same table
+    /// (Phase 16): the stored value, the slot's default if the row is short, `Null` if `def`
+    /// drops the slot.
+    pub fn slot<'a>(&'a self, def: &'a TableDef, c: ColumnId) -> &'a Value {
+        static NULL: Value = Value::Null;
+        if def.is_dropped(c) {
+            return &NULL;
+        }
+        self.0.get(c.index()).unwrap_or_else(|| def.default_of(c))
+    }
 }
 
 #[cfg(test)]
@@ -281,6 +476,7 @@ mod tests {
             ],
             primary_key: ColumnId::ZERO,
             storage: Default::default(),
+            evolution: Default::default(),
         }
     }
 
@@ -379,5 +575,101 @@ mod tests {
                 column: ColumnId::new(2)
             })
         );
+    }
+
+    /// Phase 16: `evolve` builds the next definition (add with default, rename, drop) and
+    /// `conform` / `slot` read rows stored under older definitions.
+    #[test]
+    fn evolve_conform_and_slot() {
+        let d = items();
+        let add = SchemaChange::AddColumn {
+            column: col("n", DataType::Int64, false),
+            default: Value::Int64(9),
+        };
+        let d2 = d.evolve(&add, Timestamp::new(4), 2).unwrap();
+        let n = ColumnId::new(3);
+        assert_eq!(d2.columns.len(), 4);
+        assert_eq!(d2.default_of(n), &Value::Int64(9));
+        assert_eq!(d2.evolution.shape_version, 2);
+        let old = Row::new(vec![Value::Int64(1), Value::text("a"), Value::float(1.0)]);
+        let padded = d2.conform(&old);
+        assert_eq!(padded.values()[3], Value::Int64(9));
+        assert_eq!(old.slot(&d2, n), &Value::Int64(9));
+        assert!(matches!(d.conform(&old), Cow::Borrowed(_)), "no copy");
+        // Cut: a definition older than the row.
+        let new = Row::new(vec![
+            Value::Int64(1),
+            Value::text("a"),
+            Value::Null,
+            Value::Int64(3),
+        ]);
+        assert_eq!(d.conform(&new).values().len(), 3);
+        // Rename keeps the shape; the old name is free again.
+        let r = SchemaChange::RenameColumn {
+            column: ColumnId::new(1),
+            name: "cat".to_owned(),
+        };
+        let d3 = d2.evolve(&r, Timestamp::new(5), 3).unwrap();
+        assert_eq!(d3.evolution.shape_version, 2);
+        assert_eq!(d3.live_column_named("cat"), Some(ColumnId::new(1)));
+        assert_eq!(d3.live_column_named("category"), None);
+        // Drop: the slot reads Null, is not live, accepts Null though NOT NULL.
+        let drop = SchemaChange::DropColumn {
+            column: ColumnId::new(1),
+        };
+        let d4 = d3.evolve(&drop, Timestamp::new(6), 4).unwrap();
+        assert!(d4.is_dropped(ColumnId::new(1)));
+        assert_eq!(new.slot(&d4, ColumnId::new(1)), &Value::Null);
+        assert_eq!(d4.conform(&new).values()[1], Value::Null);
+        assert_eq!(d4.live_columns().count(), 3);
+        let written = Row::new(vec![
+            Value::Int64(2),
+            Value::Null,
+            Value::Null,
+            Value::Int64(1),
+        ]);
+        assert_eq!(d4.check_row(&written), Ok(()));
+        assert!(d4.check_row(&new).is_err(), "a dropped slot must be Null");
+        // A dropped name can be reused; rejected changes.
+        let reuse = SchemaChange::AddColumn {
+            column: col("cat", DataType::Text, true),
+            default: Value::Null,
+        };
+        assert!(d4.evolve(&reuse, Timestamp::new(7), 5).is_ok());
+        for bad in [
+            SchemaChange::DropColumn {
+                column: ColumnId::ZERO,
+            },
+            drop.clone(),
+            SchemaChange::RenameColumn {
+                column: ColumnId::new(2),
+                name: "id".to_owned(),
+            },
+            SchemaChange::AddColumn {
+                column: col("x", DataType::Int64, false),
+                default: Value::Null,
+            },
+            SchemaChange::AddColumn {
+                column: col("x", DataType::Int64, true),
+                default: Value::text("no"),
+            },
+        ] {
+            assert!(d4.evolve(&bad, Timestamp::new(7), 5).is_err(), "{bad:?}");
+        }
+        // Representations on a dropped slot are rejected.
+        let p = ProjectionDef {
+            id: ProjectionId::new(0),
+            name: "p".to_owned(),
+            table: TableId::ZERO,
+            columns: vec![ColumnId::new(1)],
+        };
+        assert!(p.validate(&d4).is_err());
+        let i = IndexDef {
+            id: IndexId::new(0),
+            name: "i".to_owned(),
+            table: TableId::ZERO,
+            column: ColumnId::new(1),
+        };
+        assert!(i.validate(&d4).is_err());
     }
 }

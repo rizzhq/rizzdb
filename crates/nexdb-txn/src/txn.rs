@@ -1080,7 +1080,27 @@ impl<'e> Txn<'e> {
         if let Some((table, target)) = conflict {
             return Err(Error::WriteConflict { table, target });
         }
-        let catalog_version = engine.store_read().catalog.latest_catalog_version();
+        let catalog_version = {
+            let store = engine.store_read();
+            let latest = store.catalog.latest_catalog_version();
+            // Phase 16 (ADR 0020): in the section, so no DDL can interleave after the check; a
+            // writer whose snapshot predates an ADD or DROP of a table it wrote would write rows
+            // of the old slot count.
+            if latest != self.snapshot.catalog_version {
+                let mut last = None;
+                for &(t, _) in self.writes.keys() {
+                    if last == Some(t) {
+                        continue;
+                    }
+                    last = Some(t);
+                    let def = store.catalog.table_def(latest, t)?;
+                    if def.evolution.shape_version > self.snapshot.catalog_version.get() {
+                        return Err(Error::SchemaChanged { table: t });
+                    }
+                }
+            }
+            latest
+        };
         let commit_ts = section.durable.meta().visible_ts.next();
         assert_eq!(
             commit_ts,
@@ -1212,6 +1232,7 @@ mod loom_tests {
             columns: vec![col("k"), col("v")],
             primary_key: ColumnId::ZERO,
             storage: Default::default(),
+            evolution: Default::default(),
         };
         let a = RefAuthority::new(def, Timestamp::new(1), 2, std::sync::Arc::default());
         a.apply_rows(Timestamp::new(2), &[&put(0, 0), &put(1, 0)]);

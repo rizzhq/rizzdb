@@ -517,7 +517,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer
 
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
-| 1 | Catalog: `Evolution`, `SchemaChange`, `evolve`, `conform`, `check_row`/`validate` changes, `CatalogChange::AlterTable` and codec tags 3–5, meta and history per version, store fixes, `Engine::{add,rename,drop}_column`, `SchemaChanged`, `ColumnInUse`, replay and open | Exit 1; unit tests of 2 (store, history, `SchemaChanged`) | — | Pending | |
+| 1 | Catalog: `Evolution`, `SchemaChange`, `evolve`, `conform`, `check_row`/`validate` changes, `CatalogChange::AlterTable` and codec tags 3–5, meta and history per version, store fixes, `Engine::{add,rename,drop}_column`, `SchemaChanged`, `ColumnInUse`, replay and open | Exit 1; unit tests of 2 (store, history, `SchemaChanged`) | — | Implemented | commit "Phase 16 item 1" |
 | 2a | Reading paths: `Txn` conform with stored `prev.len`, `Row::slot` at every positional site and the `check-disallowed.sh` rule, the `.tbl` reader, query binding (live slots, `SELECT *`, `table_columns_scan`), `ColumnInUse`, the reference authority; `columnar_tables` refuses `ADD` | Exit 3 (reference, row interface), 5 | 1 | Pending | |
 | 2b | LSM: `SchemaSnapshot`, `schema_changed` and `alter_table`, memtable generations, the durability rule (uninstalled installs, no nulling, the checkpoint request), column-format rule changes (C2, zones, charge, C8, C13, writer block closing, missing-slot defaults in `colscan`) | Exit 3 (LSM, column), 6 (the must-fail crash test) | 2a | Pending | |
 | 3 | Data removal: `Compaction::dropped`, the horizon rule, `Engine::lsm_compact_all` | Exit 4 (functional) | 2b | Pending | |
@@ -525,6 +525,20 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer
 | 5 | `drop-column` experiment; first measurement with the estimate comparison; campaign (crash loop × seeds 1–3); final measurements ×3; results file; ADR 0020 accepted (its "segments and runs record their schema version" amended: runs and representation files record the slot count `schema_columns`, the drop state lives in the catalog); retro, P1 plan, README | Exit 4, 6, 7 measured; phase closed | 4 | Pending | |
 
 ## Implementation notes
+
+**Item 1** (catalog). `Evolution`, `SchemaChange`, `TableDef::{evolve, conform, is_dropped,
+accepts_null, live_columns, live_column_named, default_of}`, `Row::slot` in `nexdb-core`;
+`CatalogChange::AlterTable` with change tags 3–5 (golden test); `validate_alter` and `altered`
+in `meta.rs` (shared by the meta and full states); `CatalogHistory` keeps every definition
+version per table (`table_at`, `meta_at` by timestamp); the store's `table_def` takes the newest
+entry, table ids come from `table_count`; `Engine::{add,rename,drop}_column` through one
+`alter_table` (`schema_changed` in `before_publish`, a default no-op until item 2b);
+`SchemaChanged` in `validate_and_assign`; `ReplayTarget::alter_table`; the open loop's arm.
+Choices (decision log row 25): definition errors reuse `InvalidSchema` (no
+`InvalidSchemaChange`); until item 2b, `add_column` on LSM and column tables and `drop_column`
+on column tables return `Unsupported` (the memtable's column count and the column format's
+nullability are item 2b's). `check_row` treats a dropped slot as one that must hold `Null`
+(`TypeMismatch` otherwise); `ProjectionDef` and `IndexDef` validation reject dropped slots.
 
 ## Review log
 

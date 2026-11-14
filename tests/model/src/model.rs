@@ -130,6 +130,7 @@ impl Model {
             columns: input.columns,
             primary_key: input.primary_key,
             storage: Default::default(),
+            evolution: Default::default(),
         };
         def.validate()?;
         if self.catalog.iter().any(|e| e.def.name == def.name) {

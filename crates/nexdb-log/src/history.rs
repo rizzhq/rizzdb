@@ -3,9 +3,9 @@
 //!
 //! The system component stores the history up to its `replay_from`; recovery checks replayed
 //! catalog records against it and validates every replayed record against the catalog at
-//! `commit_ts − 1`. The catalog is append-only (P0 and P1 DDL only creates objects, ADR 0020
-//! keeps column slots), so the catalog at `ts` is the current catalog restricted to the objects
-//! created at or before `ts`.
+//! `commit_ts − 1`. Objects are never removed, but a table's definition is versioned (Phase 16:
+//! `AlterTable`), so the catalog at `ts` is the objects created at or before `ts`, each table
+//! with its newest definition at or before `ts`.
 
 use std::collections::BTreeMap;
 
@@ -24,6 +24,9 @@ pub struct CatalogHistory {
     records: Vec<CatalogRecord>,
     /// The catalog after the last record (derived from `records`; counters unused).
     current: DurableMeta,
+    /// Every definition of every table with the commit timestamp it starts at (the first is
+    /// the table's creation), in commit order (Phase 16).
+    versions: BTreeMap<TableId, Vec<(Timestamp, TableDef)>>,
 }
 
 /// The catalog after the last record, seen at `visible_ts` (the rules check that a record's
@@ -58,7 +61,8 @@ impl CatalogView for At<'_> {
 }
 
 impl CatalogHistory {
-    /// The history of a format 1 (P0) meta state, whose DDL only creates objects: one record
+    /// The history of a format 1 (P0) meta state (P0 only: P0 has no `AlterTable`, so a table's
+    /// definition there is its creation's), whose DDL only creates objects: one record
     /// per table, projection and index, ordered by creation timestamp, with versions `1, 2, …`.
     ///
     /// # Errors
@@ -138,6 +142,15 @@ impl CatalogHistory {
         };
         validate_meta(&view, &wrapped)?;
         self.current.apply(&wrapped);
+        let changed = match &record.change {
+            CatalogChange::CreateTable(def) => Some(def.id),
+            CatalogChange::AlterTable { table, .. } => Some(*table),
+            _ => None,
+        };
+        if let Some(t) = changed {
+            let def = self.current.tables[&t].def.clone();
+            self.versions.entry(t).or_default().push((ts, def));
+        }
         let Record::Catalog(record) = wrapped else {
             unreachable!("wrapped a catalog record")
         };
@@ -153,13 +166,16 @@ impl CatalogHistory {
             .map_or(CatalogVersion::new(0), |r| r.catalog_version)
     }
 
-    /// Table `id`'s definition and creation timestamp, if it was created at or before `ts`.
+    /// Table `id`'s definition at `ts` (its newest at or before `ts`) and its creation
+    /// timestamp, if it was created at or before `ts`.
     pub fn table_at(&self, id: TableId, ts: Timestamp) -> Option<(&TableDef, Timestamp)> {
-        self.current
-            .tables
-            .get(&id)
-            .filter(|t| t.created_at <= ts)
-            .map(|t| (&t.def, t.created_at))
+        let versions = self.versions.get(&id)?;
+        let created = versions.first()?.0;
+        versions
+            .iter()
+            .rev()
+            .find(|(from, _)| *from <= ts)
+            .map(|(_, def)| (def, created))
     }
 
     /// The catalog at `ts` as a meta state: `visible_ts = ts`, the catalog version at `ts`, the
@@ -168,8 +184,11 @@ impl CatalogHistory {
     pub fn meta_at(&self, ts: Timestamp) -> DurableMeta {
         let mut tables = self.current.tables.clone();
         tables.retain(|_, t| t.created_at <= ts);
-        for t in tables.values_mut() {
+        for (id, t) in &mut tables {
             t.next_sequence = 0;
+            if let Some((def, _)) = self.table_at(*id, ts) {
+                t.def = def.clone();
+            }
         }
         let mut projections = self.current.projections.clone();
         projections.retain(|_, (_, created)| *created <= ts);
@@ -234,6 +253,122 @@ mod tests {
             ],
             primary_key: ColumnId::new(0),
             storage: Default::default(),
+            evolution: Default::default(),
+        }
+    }
+
+    /// Phase 16: `AlterTable` versions a table's definition: `table_at` and `meta_at` return the
+    /// definition of each timestamp; a drop of a projected column, of the primary key, a
+    /// duplicate name and a NOT NULL add with a NULL default are rejected and change nothing.
+    #[test]
+    fn alter_table_versions_the_definition() {
+        use nexdb_core::{SchemaChange, Value};
+        let mut h = CatalogHistory::default();
+        let rec = |ts: u64, v: u64, change| CatalogRecord {
+            commit_ts: Timestamp::new(ts),
+            catalog_version: CatalogVersion::new(v),
+            change,
+        };
+        let alter = |change| CatalogChange::AlterTable {
+            table: TableId::ZERO,
+            change,
+        };
+        h.push(&rec(1, 1, CatalogChange::CreateTable(table_def(0))))
+            .unwrap();
+        let added = ColumnDef {
+            name: "w".to_owned(),
+            data_type: DataType::Int64,
+            nullable: false,
+        };
+        h.push(&rec(
+            3,
+            2,
+            alter(SchemaChange::AddColumn {
+                column: added.clone(),
+                default: Value::Int64(7),
+            }),
+        ))
+        .unwrap();
+        h.push(&rec(
+            5,
+            3,
+            alter(SchemaChange::RenameColumn {
+                column: ColumnId::new(1),
+                name: "v2".to_owned(),
+            }),
+        ))
+        .unwrap();
+        h.push(&rec(
+            6,
+            4,
+            CatalogChange::CreateProjection(ProjectionDef {
+                id: ProjectionId::new(0),
+                name: "p".to_owned(),
+                table: TableId::ZERO,
+                columns: vec![ColumnId::new(2)],
+            }),
+        ))
+        .unwrap();
+        let before = h.clone();
+        for bad in [
+            SchemaChange::DropColumn {
+                column: ColumnId::new(2),
+            },
+            SchemaChange::DropColumn {
+                column: ColumnId::ZERO,
+            },
+            SchemaChange::RenameColumn {
+                column: ColumnId::new(2),
+                name: "id".to_owned(),
+            },
+            SchemaChange::AddColumn {
+                column: added.clone(),
+                default: Value::Null,
+            },
+        ] {
+            assert!(h.push(&rec(8, 5, alter(bad.clone()))).is_err(), "{bad:?}");
+            assert_eq!(h, before);
+        }
+        h.push(&rec(
+            8,
+            5,
+            alter(SchemaChange::DropColumn {
+                column: ColumnId::new(1),
+            }),
+        ))
+        .unwrap();
+        let def = |ts| {
+            h.table_at(TableId::ZERO, Timestamp::new(ts))
+                .unwrap()
+                .0
+                .clone()
+        };
+        assert_eq!(def(2), table_def(0));
+        assert_eq!(def(3).columns.len(), 3);
+        assert_eq!(def(3).default_of(ColumnId::new(2)), &Value::Int64(7));
+        assert_eq!(def(3).evolution.shape_version, 2);
+        assert_eq!(def(4).columns[1].name, "v");
+        assert_eq!(def(5).columns[1].name, "v2");
+        assert_eq!(
+            def(5).evolution.shape_version,
+            2,
+            "a rename keeps the shape"
+        );
+        assert!(!def(7).is_dropped(ColumnId::new(1)));
+        assert_eq!(
+            def(8).evolution.dropped.get(&ColumnId::new(1)),
+            Some(&Timestamp::new(8))
+        );
+        assert_eq!(def(8).evolution.shape_version, 5);
+        assert_eq!(
+            h.table_at(TableId::ZERO, Timestamp::new(8)).unwrap().1,
+            Timestamp::new(1)
+        );
+        for ts in 1..10 {
+            assert_eq!(
+                h.meta_at(Timestamp::new(ts)).tables[&TableId::ZERO].def,
+                def(ts)
+            );
         }
     }
 

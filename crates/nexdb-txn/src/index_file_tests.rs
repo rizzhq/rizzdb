@@ -1425,6 +1425,7 @@ fn fixture_index_files_load_as_the_model() {
         ],
         primary_key: ColumnId::ZERO,
         storage: nexdb_core::TableStorage::Reference,
+        evolution: Default::default(),
     };
     let index = IndexDef {
         id: IndexId::ZERO,

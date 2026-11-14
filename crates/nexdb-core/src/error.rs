@@ -239,6 +239,22 @@ pub enum Error {
     /// operation time; nothing is buffered.
     #[error("write in a read-only transaction")]
     ReadOnlyTransaction,
+    /// Phase 16 (ADR 0020): the commit of a writer whose snapshot predates an `ADD COLUMN` or
+    /// `DROP COLUMN` of a table it wrote; the application retries.
+    #[error("table {table} changed shape since the snapshot")]
+    SchemaChanged {
+        /// The table.
+        table: TableId,
+    },
+    /// Phase 16: `DROP COLUMN` of a column a projection or an index references (P1 has no
+    /// `DROP PROJECTION` or `DROP INDEX`).
+    #[error("column {column} of table {table} is used by a projection or an index")]
+    ColumnInUse {
+        /// The table.
+        table: TableId,
+        /// The column.
+        column: ColumnId,
+    },
 }
 
 /// What a [`Error::WriteConflict`] conflicted on.

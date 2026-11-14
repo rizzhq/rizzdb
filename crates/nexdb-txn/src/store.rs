@@ -170,15 +170,19 @@ impl Catalog {
         self.projections.push(entry);
     }
 
+    /// Table `table`'s newest definition at or below `version` (Phase 16: a table has one
+    /// entry per definition).
     pub fn table_def(&self, version: CatalogVersion, table: TableId) -> Result<&TableDef> {
-        self.tables
+        let n = self.tables.partition_point(|e| e.version <= version);
+        self.tables[..n]
             .iter()
-            .take_while(|e| e.version <= version)
+            .rev()
             .map(|e| &e.def)
             .find(|d| d.id == table)
             .ok_or(Error::UnknownTable { table })
     }
 
+    /// The table named `name` at `version` (table names never change).
     pub fn table_by_name(&self, version: CatalogVersion, name: &str) -> Result<TableId> {
         self.tables
             .iter()
@@ -188,6 +192,21 @@ impl Catalog {
             .ok_or_else(|| Error::UnknownTableName {
                 name: name.to_owned(),
             })
+    }
+
+    /// The number of tables (Phase 16: entries are per definition, ids are dense).
+    pub fn table_count(&self) -> usize {
+        self.tables
+            .iter()
+            .map(|e| e.def.id.get() as usize + 1)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Table `table`'s newest definition.
+    #[cfg(all(test, loom))]
+    pub fn latest_table_def(&self, table: TableId) -> Result<&TableDef> {
+        self.table_def(CatalogVersion::new(u64::MAX), table)
     }
 
     /// Adds a table definition created at `entry.commit_ts`.
@@ -300,10 +319,7 @@ impl Store {
                     .expect("the reference authority never fails a read")?;
                 let def = self
                     .catalog
-                    .tables
-                    .iter()
-                    .find(|e| e.def.id == m.table)
-                    .map(|e| &e.def)
+                    .latest_table_def(m.table)
                     .expect("table in the catalog");
                 Some(OwnedPrev {
                     len: u32::try_from(nexdb_log::codec::row_len(&row)).expect("row fits"),
@@ -379,6 +395,7 @@ mod tests {
                 .collect(),
             primary_key: ColumnId::ZERO,
             storage: Default::default(),
+            evolution: Default::default(),
         }
     }
 
@@ -458,6 +475,7 @@ mod loom_tests {
                 }],
                 primary_key: ColumnId::ZERO,
                 storage: Default::default(),
+                evolution: Default::default(),
             };
             let authority = Arc::new(RefAuthority::new(
                 def.clone(),
@@ -600,6 +618,7 @@ mod loom_tests {
                     }],
                     primary_key: ColumnId::ZERO,
                     storage: Default::default(),
+                    evolution: Default::default(),
                 };
                 let authority = Arc::new(RefAuthority::new(
                     def.clone(),
