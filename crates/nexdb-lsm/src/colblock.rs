@@ -490,11 +490,12 @@ pub fn zoned(t: DataType) -> bool {
     t != DataType::Json
 }
 
-/// Encodes one block's zone entry: `s: u16` then a [`Zone`] per zoned slot.
-pub fn encode_zones(specs: &[ColumnSpec], zones: &[Zone], out: &mut Vec<u8>) {
-    out.extend_from_slice(&u16::try_from(specs.len()).expect("slots fit").to_le_bytes());
+/// Encodes one block's zone entry: `s: u16` then a [`Zone`] per zoned slot of the block's
+/// first `s` slots (Phase 16: a block's slot count is its rows').
+pub fn encode_zones(specs: &[ColumnSpec], s: usize, zones: &[Zone], out: &mut Vec<u8>) {
+    out.extend_from_slice(&u16::try_from(s).expect("slots fit").to_le_bytes());
     let mut z = zones.iter();
-    for spec in specs {
+    for spec in &specs[..s] {
         if zoned(spec.data_type) {
             z.next().expect("one zone per zoned slot").encode(out);
         }
@@ -531,6 +532,10 @@ pub fn decode_zones(
 #[derive(Debug)]
 pub struct ColumnBlockBuilder {
     specs: Arc<[ColumnSpec]>,
+    /// Phase 16: the block's slot count, fixed by its first put (a row's slot count; rows
+    /// stored before an `ADD COLUMN` are short); `None` until then (a block of tombstones only
+    /// has the specs' count).
+    s: Option<usize>,
     sequences: Vec<u64>,
     ts: Vec<u64>,
     puts: Vec<bool>,
@@ -546,6 +551,7 @@ impl ColumnBlockBuilder {
         let estimate = Self::empty_estimate(specs.len());
         Self {
             specs,
+            s: None,
             sequences: Vec::new(),
             ts: Vec::new(),
             puts: Vec::new(),
@@ -598,13 +604,15 @@ impl ColumnBlockBuilder {
     pub fn push(&mut self, sequence: u64, ts: Timestamp, row: Option<&Row>) -> Result<(), String> {
         if let Some(row) = row {
             let values = row.values();
-            if values.len() != self.specs.len() {
+            if values.len() > self.specs.len() || self.s.is_some_and(|s| s != values.len()) {
                 return Err(format!(
-                    "row of {} values in a block of {} columns",
+                    "row of {} values in a block of {} slots (format {})",
                     values.len(),
+                    self.s.unwrap_or(values.len()),
                     self.specs.len()
                 ));
             }
+            self.s = Some(values.len());
             for (i, (v, spec)) in values.iter().zip(self.specs.iter()).enumerate() {
                 match type_of(v) {
                     None if !spec.nullable => {
@@ -634,7 +642,7 @@ impl ColumnBlockBuilder {
             .slots
             .first()
             .map_or_else(|| self.puts.iter().filter(|p| **p).count(), Vec::len);
-        let s = self.specs.len();
+        let s = self.s.take().unwrap_or(self.specs.len());
         let mut sections: Vec<Vec<u8>> = Vec::with_capacity(3 + s);
         let mut sec = Vec::new();
         put_for(&self.sequences, &mut sec);
@@ -644,7 +652,7 @@ impl ColumnBlockBuilder {
         put_bitmap(self.puts.iter().copied(), &mut sec);
         sections.push(std::mem::take(&mut sec));
         let mut zones = Vec::new();
-        for (slot, spec) in self.slots.iter().zip(self.specs.iter()) {
+        for (slot, spec) in self.slots.iter().zip(self.specs.iter()).take(s) {
             let present: Vec<&Value> = slot.iter().filter(|v| **v != Value::Null).collect();
             let nulls = u32::try_from(slot.len() - present.len()).expect("≤ 1024");
             encode_slot(spec.data_type, slot, &present, &mut sec);
@@ -678,8 +686,19 @@ impl ColumnBlockBuilder {
         for slot in &mut self.slots {
             slot.clear();
         }
-        self.estimate = Self::empty_estimate(s);
+        self.estimate = Self::empty_estimate(self.specs.len());
         (out, zones)
+    }
+
+    /// The block's slot count so far: its puts' (Phase 16), the specs' count before any put.
+    pub fn slot_count(&self) -> usize {
+        self.s.unwrap_or(self.specs.len())
+    }
+
+    /// Whether a put of `slots` values must start a new block (Phase 16: a block's rows have
+    /// one slot count).
+    pub fn breaks_block(&self, slots: usize) -> bool {
+        self.s.is_some_and(|s| s != slots)
     }
 }
 
@@ -1287,17 +1306,15 @@ impl CheckedBlock {
         zones: Option<&[Zone]>,
     ) -> Result<Self, String> {
         let raw = RawColumnBlock::parse(bytes)?;
-        if raw.s != specs.len() {
-            return Err(format!(
-                "C2: {} slots, the format has {}",
-                raw.s,
-                specs.len()
-            ));
+        // Phase 16 (C2): a block holds at most the run's slots (`specs` is the run's prefix of
+        // the format); fewer for rows stored before an `ADD COLUMN`.
+        if raw.s > specs.len() {
+            return Err(format!("C2: {} slots, the run has {}", raw.s, specs.len()));
         }
         let keys = raw.decode_keys()?;
         let mut z = zones.map(|z| z.iter());
         let mut slots = Vec::with_capacity(raw.s);
-        for (c, spec) in specs.iter().enumerate() {
+        for (c, spec) in specs[..raw.s].iter().enumerate() {
             let zone = if zoned(spec.data_type) {
                 match &mut z {
                     Some(it) => Some(it.next().ok_or("C11: zone missing")?),
@@ -1307,6 +1324,12 @@ impl CheckedBlock {
                 None
             };
             slots.push(raw.check_slot(c, *spec, zone)?);
+        }
+        if z.as_mut().is_some_and(|it| it.next().is_some()) {
+            return Err(format!(
+                "C11: zones for more than the block's {} slots",
+                raw.s
+            ));
         }
         let mut put_of = Vec::with_capacity(raw.n);
         let mut j = 0u16;

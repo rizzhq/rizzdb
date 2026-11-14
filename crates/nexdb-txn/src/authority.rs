@@ -506,8 +506,12 @@ pub trait Authority: Send + Sync {
     /// Phase 16 (ADR 0020): `def` is the table's definition from the next timestamp on; called
     /// inside the commit section (the DDL's `before_publish`), before that timestamp becomes
     /// visible. Infallible and `O(slots)`. Default: nothing (the reference authority stores
-    /// rows of any slot count).
-    fn schema_changed(&self, _def: &TableDef) {}
+    /// rows of any slot count). `ts` is the DDL's commit timestamp.
+    fn schema_changed(&self, _def: &TableDef, _ts: Timestamp) {}
+
+    /// Phase 16: a checkpoint captured at `c` is installed (its system file holds the catalog
+    /// through `c`). Default: nothing.
+    fn checkpoint_installed(&self, _c: Timestamp) {}
     /// Allocates the next `RowId.sequence`; a sequence is never reused (invariant 4).
     fn allocate_sequence(&self) -> u64;
     /// Whether the authority applies updates and deletes; when it does not, `Txn::update` and

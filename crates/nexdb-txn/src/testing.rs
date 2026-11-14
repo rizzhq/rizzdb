@@ -493,6 +493,12 @@ mod faulty {
             }
             self.inner.write_checkpoint(ticket, pin_ts, files)
         }
+        fn schema_changed(&self, def: &nexdb_core::TableDef, ts: Timestamp) {
+            self.inner.schema_changed(def, ts);
+        }
+        fn checkpoint_installed(&self, c: Timestamp) {
+            self.inner.checkpoint_installed(c);
+        }
         fn installed(&self, entry: &TableComponent) {
             self.inner.installed(entry);
         }
@@ -551,6 +557,34 @@ pub fn manifest_contents(vfs: &std::sync::Arc<dyn Vfs>) -> Result<ManifestConten
 }
 
 /// The rows an LSM entry's runs hold at its `replay_from` (see [`manifest_contents`]).
+/// Phase 16 (exit criterion 4): every put row of every row-tree run the durable manifest names
+/// for `table`, every version (not merged), as stored.
+///
+/// # Errors
+///
+/// Read errors and decode failures of the manifest and the runs.
+pub fn lsm_run_rows(vfs: &std::sync::Arc<dyn Vfs>, table: TableId) -> Result<Vec<Row>> {
+    use nexdb_lsm::{RunHandle, RunValue, Tree};
+    let (manifest, state) = nexdb_log::testing::manifest_state_without_lsm_rows(vfs)?;
+    let Some(TableComponent::Lsm(entry)) = manifest.tables.get(&table) else {
+        return Ok(Vec::new());
+    };
+    let format = crate::lsm::block_format(&state.tables[&table].def);
+    let mut out = Vec::new();
+    for run in entry.rows.levels.iter().flatten() {
+        let h = RunHandle::open_format(vfs.as_ref(), run, Tree::Rows, table, &format)?;
+        for b in 0..h.block_count() {
+            let block = h.block(b)?;
+            for i in 0..block.len() {
+                if let Some(RunValue::Row(r)) = block.value(i) {
+                    out.push(r.clone());
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 fn lsm_rows(vfs: &dyn Vfs, entry: &LsmEntry, def: &nexdb_core::TableDef) -> Result<TableRows> {
     use nexdb_lsm::{Levels, MergeCursor, RunHandle, RunValue, Tree};
     let table = entry.table;

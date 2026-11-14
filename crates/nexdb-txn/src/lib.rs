@@ -1130,6 +1130,19 @@ impl EngineInner {
         lsm.compact(nexdb_lsm::Tree::Keys, &self.manifest)
     }
 
+    /// Phase 16: rewrites every run of an LSM table's trees once (no trivial moves), so the
+    /// data of dropped columns leaves them once no snapshot predates the drop (spec "Data
+    /// removal"). Make the drop durable and the memtables flushed first (`checkpoint_flushing`).
+    ///
+    /// # Errors
+    ///
+    /// `Unsupported` for a non-LSM table or one with uninstalled runs; a compaction's error.
+    pub fn lsm_compact_all(&self, table: TableId) -> Result<()> {
+        let lsm = self.lsm_table(table)?;
+        lsm.compact_all(nexdb_lsm::Tree::Rows, &self.manifest)?;
+        lsm.compact_all(nexdb_lsm::Tree::Keys, &self.manifest)
+    }
+
     /// **Measurement only** (Phase 13b work item 9, exit criterion 11): compacts every
     /// level-0 run of both trees of `table` into level 1 whatever the score, until level 0 of
     /// both trees is empty (a compaction in progress is finished first; a stale install is
@@ -2180,34 +2193,17 @@ impl EngineInner {
             let store = self.store_read();
             let latest = store.catalog.latest_catalog_version();
             let current = store.catalog.table_def(latest, table)?;
-            if let nexdb_core::SchemaChange::AddColumn { .. } = &change {
-                if self.config.columnar_tables.contains(&current.name) {
-                    return Err(Error::Unsupported {
-                        message: format!(
-                            "table {:?}: ADD COLUMN on the columnar test authority",
-                            current.name
-                        ),
-                    });
-                }
-                // Until memtable generations (Phase 16 item 2b), an LSM memtable has one
-                // column per slot fixed at creation.
-                if current.storage.is_lsm() {
-                    return Err(Error::Unsupported {
-                        message: format!("table {:?}: ADD COLUMN on an LSM table", current.name),
-                    });
-                }
+            if matches!(&change, nexdb_core::SchemaChange::AddColumn { .. })
+                && self.config.columnar_tables.contains(&current.name)
+            {
+                return Err(Error::Unsupported {
+                    message: format!(
+                        "table {:?}: ADD COLUMN on the columnar test authority",
+                        current.name
+                    ),
+                });
             }
             if let nexdb_core::SchemaChange::DropColumn { column } = &change {
-                // Until item 2b, a column run's format takes nullability from `ColumnDef`
-                // only, so a dropped NOT NULL slot's `Null` would fail the writer.
-                if current.storage == nexdb_core::TableStorage::Column {
-                    return Err(Error::Unsupported {
-                        message: format!(
-                            "table {:?}: DROP COLUMN on a column-primary table",
-                            current.name
-                        ),
-                    });
-                }
                 let projected = store
                     .catalog
                     .projections
@@ -2259,7 +2255,7 @@ impl EngineInner {
                 });
             },
             || {
-                authority.schema_changed(&def);
+                authority.schema_changed(&def, commit_ts);
                 section.sync.advance(commit_ts);
                 section.publish(&record);
             },
@@ -3142,6 +3138,7 @@ fn install_capture(
     *installed = true;
     for t in &capture.tables {
         t.authority.installed(&manifest.current().tables[&t.id]);
+        t.authority.checkpoint_installed(c);
     }
     // Phase 14: `RepPersist` describes the installed entry (still under the manifest mutex).
     // A representation rebuilt between the capture and here gets the capture's (old) epoch,

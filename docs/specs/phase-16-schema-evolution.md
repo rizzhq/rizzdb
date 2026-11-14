@@ -519,8 +519,8 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer
 | --- | --- | --- | --- | --- | --- |
 | 1 | Catalog: `Evolution`, `SchemaChange`, `evolve`, `conform`, `check_row`/`validate` changes, `CatalogChange::AlterTable` and codec tags 3–5, meta and history per version, store fixes, `Engine::{add,rename,drop}_column`, `SchemaChanged`, `ColumnInUse`, replay and open | Exit 1; unit tests of 2 (store, history, `SchemaChanged`) | — | Reviewed | commit "Phase 16 item 1"; review: commit "item 1 review fixes" |
 | 2a | Reading paths: `Txn` conform with stored `prev.len`, `Row::slot` at every positional site and the `check-disallowed.sh` rule, the `.tbl` reader, query binding (live slots, `SELECT *`, `table_columns_scan`), `ColumnInUse`, the reference authority; `columnar_tables` refuses `ADD` | Exit 3 (reference, row interface), 5 | 1 | Reviewed | commit "Phase 16 item 2a"; review: commit "item 2a review fixes" |
-| 2b | LSM: `SchemaSnapshot`, `schema_changed` and `alter_table`, memtable generations, the durability rule (uninstalled installs, no nulling, the checkpoint request), column-format rule changes (C2, zones, charge, C8, C13, writer block closing, missing-slot defaults in `colscan`) | Exit 3 (LSM, column), 6 (the must-fail crash test) | 2a | Pending | |
-| 3 | Data removal: `Compaction::dropped`, the horizon rule, `Engine::lsm_compact_all` | Exit 4 (functional) | 2b | Pending | |
+| 2b | LSM: `SchemaSnapshot`, `schema_changed` and `alter_table`, memtable generations, the durability rule (uninstalled installs, no nulling, the checkpoint request), column-format rule changes (C2, zones, charge, C8, C13, writer block closing, missing-slot defaults in `colscan`) | Exit 3 (LSM, column), 6 (the must-fail crash test) | 2a | Implemented | commit "Phase 16 items 2b and 3" |
+| 3 | Data removal: `Compaction::dropped`, the horizon rule, `Engine::lsm_compact_all` | Exit 4 (functional) | 2b | Implemented | commit "Phase 16 items 2b and 3" |
 | 4 | Model and suites: DDL ops in the model and history generator (rename any column, drop `payload` or a column added earlier: the history's projection and index use id, category, value), the differential suites (txn, query, index), crash at every operation, the crash loop's DDL steps, `work_bound` with DDL, mixed storages | Exit 2, 6 (SimVfs), 7 | 2b, 3 | Pending | |
 | 5 | `drop-column` experiment; first measurement with the estimate comparison; campaign (crash loop × seeds 1–3); final measurements ×3; results file; ADR 0020 accepted (its "segments and runs record their schema version" amended: runs and representation files record the slot count `schema_columns`, the drop state lives in the catalog); retro, P1 plan, README | Exit 4, 6, 7 measured; phase closed | 4 | Pending | |
 
@@ -555,6 +555,38 @@ the LSM column scan read slots with the reader's definition (defaults, dropped s
 non-test sources of `nexdb-txn` and `nexdb-query`, allowed only after a `// slot:` marker (the
 grep variant review 2 offered; a crate-level clippy list would need an `allow` at every whole-row
 use and a second `clippy.toml` the fixture cannot count).
+
+**Item 2b** (LSM). `SchemaSnapshot` (definition, row-tree format with dropped slots nullable,
+an empty segment of the definition's types, `changed_at`) replaces the authority's fixed format
+and segment; `schema_changed(def, ts)` (the trait method takes the DDL's timestamp, which
+`SchemaSnapshot::changed_at` needs) builds the next snapshot under the writer lock and, when the
+column types change (`ADD`), freezes a non-empty active memtable with the old snapshot and
+starts the next generation (an empty one is replaced). Each `Frozen` carries its snapshot, and
+its flush writes with it. `durable_through` is raised by the new `Authority::checkpoint_installed(c)`
+(called after `installed` for every captured table, with the checkpoint's capture timestamp);
+a snapshot is durable iff `changed_at ≤ durable_through`. Flush installs of a non-durable
+snapshot take step 0; `begin_checkpoint` does not keep the WAL for a non-durable current
+definition; the keep branch's assertion now reads "every uninstalled run has `freeze_ts > C`".
+`StorageView::schema_pending` drives the checkpoint request (non-durable definition, or
+uninstalled runs at `l0_trigger`), and a table with an entry stalls at `l0_stop` uninstalled
+runs (help checkpoints clear it). Recovery checks the open-time invariant (no shape change of an
+LSM table in `(replay_from, checkpoint_ts]`). Column format (`nexdb-lsm`): the builder fixes a
+block's slot count at its first put and the writer closes a block when a put's count differs;
+a run writer truncates the format to its `schema_columns`; `encode_zones` takes the block's
+`s`; C2 is `s ≤ schema_columns`; C13 rejects `schema_columns` above the format's; a
+`RunHandle` keeps the run's own prefix of the format (so `read_raw`, block checks and the
+charge, now per held slot, see the run's slots). The column scan reads slots a block or a
+memtable generation does not hold as the default (no decode), dropped slots as `Null` (no
+decode; review of item 2a finding 6), and decides a block's zone exclusion on that constant.
+Deviation: the DDL call has no pre-section stall check (decision 10's freeze may exceed
+`max_frozen` by one per DDL; DDL is rare and a stalled writer still waits at its commit).
+
+**Item 3** (data removal). `Compaction::with_nulled(slots)` writes `Null` in those slots of
+every kept put (`WriteStats::values_nulled`); the authority passes the dropped slots whose drop
+is at or below the plan's horizon and at or below `durable_through`. `Picker::rewrite(level)`
+is an in-place GC rewrite of every run of a level (never a trivial move);
+`LsmAuthority::compact_all` runs one per level and tree, `Engine::lsm_compact_all` both trees.
+`testing::lsm_run_rows` reads every stored put of the durable manifest's row-tree runs.
 
 ## Review log
 

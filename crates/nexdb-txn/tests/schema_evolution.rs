@@ -442,3 +442,202 @@ fn an_lsm_table_reads_a_dropped_slot_as_null() {
     let (_, row) = after.get_by_pk(t, &Value::Int64(5)).unwrap().unwrap();
     assert_eq!(row.values()[2], Value::Null);
 }
+
+/// Phase 16 item 2b (exit criterion 3, LSM and column tables): an `ADD` with rows in runs, in a
+/// frozen memtable and in the active memtable; commits right after it (a new memtable
+/// generation); flushes and compactions across it (column runs with blocks of both slot
+/// counts); a `DROP` of a NOT NULL column (blocks holding `Null` there); every read equals the
+/// reference table fed the same history, across a reopen and a crash without a checkpoint
+/// after the DDL (the durability rule).
+#[test]
+fn lsm_and_column_tables_evolve_like_the_reference() {
+    for storage in [RowStorage::Lsm, RowStorage::Column] {
+        for crash in [false, true] {
+            evolve_like_the_reference(storage, crash);
+        }
+    }
+}
+
+fn evolve_like_the_reference(storage: RowStorage, crash: bool) {
+    let mut lsm = nexdb_txn::LsmConfig::tiny();
+    lsm.max_block_entries = 16;
+    lsm.column_block_bytes = 256;
+    let cfg = EngineConfig {
+        row_storage: storage,
+        lsm,
+        ..EngineConfig::default()
+    };
+    let vfs = SimVfs::new(8);
+    let e = Engine::create(shared(&vfs), cfg.clone()).unwrap();
+    let r = Engine::create(Arc::new(SimVfs::new(9)), reference()).unwrap();
+    let (t, _) = e.create_table(table()).unwrap();
+    r.create_table(table()).unwrap();
+    let both = |f: &dyn Fn(&Engine)| {
+        f(&e);
+        f(&r);
+    };
+    let put = |k: i64, n: Option<i64>, w: Value| {
+        move |e: &Engine| {
+            let mut tx = e.begin();
+            let mut values = vec![Value::Int64(k), Value::text(&format!("v{k}")), w.clone()];
+            if let Some(n) = n {
+                values.push(Value::Int64(n));
+            }
+            let row = Row::new(values);
+            match tx.get_by_pk(t, &Value::Int64(k)).unwrap() {
+                Some((id, _)) => tx.update(t, id, row).unwrap(),
+                None => drop(tx.insert(t, row).unwrap()),
+            }
+            tx.commit().unwrap();
+        }
+    };
+    for k in 0..60 {
+        both(&put(k, None, Value::Int64(k)));
+    }
+    e.maintain_storage();
+    e.checkpoint().unwrap();
+    for k in 60..70 {
+        both(&put(k, None, Value::Int64(k)));
+    }
+    assert!(e.lsm_freeze(t).unwrap(), "a frozen memtable of old rows");
+    for k in 70..75 {
+        both(&put(k, None, Value::Int64(k)));
+    }
+    let add = |e: &Engine| {
+        e.add_column(
+            t,
+            ColumnDef {
+                name: "n".to_owned(),
+                data_type: DataType::Int64,
+                nullable: false,
+            },
+            Value::Int64(-1),
+        )
+        .unwrap();
+    };
+    both(&add);
+    // Commits right after the ADD write the new generation; some update old keys.
+    for k in (0..80).step_by(3) {
+        both(&put(k, Some(k * 10), Value::Int64(k)));
+    }
+    e.maintain_storage();
+    // DROP of the NOT NULL column `v` after the ADD (rows written later hold Null there).
+    both(&|e: &Engine| {
+        e.drop_column(t, ColumnId::new(1)).unwrap();
+    });
+    for k in (1..90).step_by(4) {
+        both(&|e: &Engine| {
+            let mut tx = e.begin();
+            let row = Row::new(vec![
+                Value::Int64(k),
+                Value::Null,
+                Value::Int64(k + 1),
+                Value::Int64(k),
+            ]);
+            match tx.get_by_pk(t, &Value::Int64(k)).unwrap() {
+                Some((id, _)) => tx.update(t, id, row).unwrap(),
+                None => drop(tx.insert(t, row).unwrap()),
+            }
+            tx.commit().unwrap();
+        });
+    }
+    e.maintain_storage();
+    let rows = |e: &Engine| e.begin_read_only().scan(t).unwrap();
+    let expected: Vec<Vec<Value>> = rows(&r)
+        .into_iter()
+        .map(|(_, r)| r.values().to_vec())
+        .collect();
+    let actual = |e: &Engine| -> Vec<Vec<Value>> {
+        rows(e)
+            .into_iter()
+            .map(|(_, r)| r.values().to_vec())
+            .collect()
+    };
+    assert_eq!(actual(&e), expected, "{storage:?} before reopen");
+    let filter = nexdb_core::ValueRange {
+        column: ColumnId::new(3),
+        lower: std::ops::Bound::Included(Value::Int64(-1)),
+        upper: std::ops::Bound::Included(Value::Int64(-1)),
+    };
+    let defaults = |e: &Engine| {
+        e.begin_read_only()
+            .scan_table_columns(t, &[ColumnId::ZERO, ColumnId::new(1)], Some(&filter))
+            .unwrap()
+            .rows()
+    };
+    assert_eq!(defaults(&e), defaults(&r), "{storage:?} table-columns scan");
+    drop(e);
+    let vfs = if crash { vfs.crash(3) } else { vfs };
+    let e = Engine::open(shared(&vfs), cfg.clone()).unwrap();
+    assert_eq!(
+        actual(&e),
+        expected,
+        "{storage:?} after reopen (crash {crash})"
+    );
+    assert_eq!(defaults(&e), defaults(&r));
+    e.maintain_storage();
+    e.checkpoint().unwrap();
+    drop(e);
+    let e = Engine::open(shared(&vfs), cfg).unwrap();
+    assert_eq!(
+        actual(&e),
+        expected,
+        "{storage:?} after a checkpoint and reopen"
+    );
+}
+
+/// Phase 16 item 3 (exit criterion 4): after a `DROP COLUMN`, `checkpoint_flushing` and
+/// `lsm_compact_all`, no put of the row-tree runs holds a value in the dropped slot; while a
+/// snapshot older than the drop is held, the rewrite keeps the values (the horizon rule;
+/// must-fail: nulling below the horizon would break that reader) and the reader still reads
+/// them.
+#[test]
+fn compaction_removes_dropped_data_past_the_horizon() {
+    for storage in [RowStorage::Lsm, RowStorage::Column] {
+        let cfg = EngineConfig {
+            row_storage: storage,
+            lsm: nexdb_txn::LsmConfig::tiny(),
+            ..EngineConfig::default()
+        };
+        let vfs = SimVfs::new(10);
+        let shared_vfs = shared(&vfs);
+        let e = Engine::create(shared_vfs.clone(), cfg).unwrap();
+        let (t, _) = e.create_table(table()).unwrap();
+        for k in 0..50 {
+            let mut tx = e.begin();
+            tx.insert(
+                t,
+                Row::new(vec![Value::Int64(k), Value::text("a"), Value::Int64(k)]),
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        e.checkpoint_flushing().unwrap();
+        let held = e.begin_read_only();
+        e.drop_column(t, ColumnId::new(2)).unwrap();
+        e.checkpoint_flushing().unwrap();
+        e.gc();
+        e.lsm_compact_all(t).unwrap();
+        e.checkpoint().unwrap();
+        let w = |rows: Vec<Row>| {
+            rows.iter()
+                .filter(|r| r.values().get(2).is_some_and(|v| *v != Value::Null))
+                .count()
+        };
+        assert_eq!(
+            w(nexdb_txn::testing::lsm_run_rows(&shared_vfs, t).unwrap()),
+            50,
+            "{storage:?}: a held snapshot keeps the values"
+        );
+        let (_, row) = held.get_by_pk(t, &Value::Int64(7)).unwrap().unwrap();
+        assert_eq!(row.values()[2], Value::Int64(7));
+        drop(held);
+        e.gc();
+        e.lsm_compact_all(t).unwrap();
+        e.checkpoint().unwrap();
+        let rows = nexdb_txn::testing::lsm_run_rows(&shared_vfs, t).unwrap();
+        assert!(!rows.is_empty());
+        assert_eq!(w(rows), 0, "{storage:?}: no value left in the dropped slot");
+        assert_eq!(e.begin_read_only().scan(t).unwrap().len(), 50);
+    }
+}

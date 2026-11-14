@@ -108,6 +108,33 @@ impl<'a> EngineReplay<'a> {
                 .tables
                 .get(&id)
                 .ok_or_else(|| corrupted(&manifest, format!("table {id} has no entry")))?;
+            // Phase 16 ("Durability of a schema change"): replay feeds an LSM table only records
+            // after its definition at `checkpoint_ts`, so no shape change of it lies in
+            // `(replay_from, checkpoint_ts]`.
+            if meta.def.storage.is_lsm() {
+                let from = component.replay_from();
+                let late = plan
+                    .history
+                    .records_through(plan.manifest.checkpoint_ts)
+                    .iter()
+                    .find(|r| {
+                        r.commit_ts > from
+                            && matches!(
+                                &r.change,
+                                nexdb_log::record::CatalogChange::AlterTable { table, change }
+                                    if *table == id && change.changes_shape()
+                            )
+                    });
+                if let Some(r) = late {
+                    return Err(corrupted(
+                        &manifest,
+                        format!(
+                            "table {id}: schema change at {} after its replay_from {from}",
+                            r.commit_ts
+                        ),
+                    ));
+                }
+            }
             let rows = legacy
                 .as_mut()
                 .and_then(|s| s.tables.remove(&id))
@@ -248,7 +275,7 @@ impl ReplayTarget for EngineReplay<'_> {
     }
 
     /// Phase 16: the table's definition from `ts` on (its authority's `schema_changed`).
-    fn alter_table(&mut self, def: &TableDef, _ts: Timestamp) -> Result<()> {
+    fn alter_table(&mut self, def: &TableDef, ts: Timestamp) -> Result<()> {
         let table = self.tables.get_mut(&def.id).ok_or_else(|| {
             corrupted(
                 &self.manifest,
@@ -256,7 +283,7 @@ impl ReplayTarget for EngineReplay<'_> {
             )
         })?;
         table.def = def.clone();
-        table.authority.schema_changed(def);
+        table.authority.schema_changed(def, ts);
         Ok(())
     }
 

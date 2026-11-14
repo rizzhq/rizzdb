@@ -261,9 +261,12 @@ pub(crate) fn block_format(def: &TableDef) -> BlockFormat {
         nexdb_core::TableStorage::Column => BlockFormat::Columns(
             def.columns
                 .iter()
-                .map(|c| ColumnSpec {
+                .enumerate()
+                .map(|(i, c)| ColumnSpec {
                     data_type: c.data_type,
-                    nullable: c.nullable,
+                    // Phase 16: a dropped slot holds `Null` in rows written after the drop.
+                    nullable: def
+                        .accepts_null(ColumnId::new(u16::try_from(i).expect("slots fit u16"))),
                 })
                 .collect(),
         ),
@@ -671,6 +674,9 @@ impl MemRoot {
 /// A frozen memtable: immutable, flushed oldest first.
 pub(crate) struct Frozen {
     mem: MemRoot,
+    /// Phase 16: the schema current at the freeze (every row of the memtable is at or below
+    /// its definition); the flush writes with it.
+    schema: std::sync::Arc<SchemaSnapshot>,
     /// Every commit of the table at or below it is in this or an older memtable.
     freeze_ts: Timestamp,
     /// The table's next row sequence at `freeze_ts` (committed rows).
@@ -820,6 +826,9 @@ pub(crate) struct StorageView {
     pub has_entry: bool,
     /// Whether a tree's compaction met corrupt data.
     pub corrupt: bool,
+    /// Phase 16: the current definition is newer than the durable system file (flush installs
+    /// stay in memory until a checkpoint).
+    pub schema_pending: bool,
 }
 
 /// A computed memtable run merge (outside every lock), installed in the commit section.
@@ -867,18 +876,61 @@ pub struct LsmStatus {
 /// Test hook run inside `installed` between the `Version` build and the root swap.
 pub(crate) type InstallHook = std::sync::Arc<dyn Fn() + Send + Sync>;
 
+/// Phase 16: one definition of an LSM table with what its storage derives from it.
+#[derive(Debug)]
+pub(crate) struct SchemaSnapshot {
+    /// The definition.
+    pub(crate) def: TableDef,
+    /// The row tree's block format: entries for an LSM table, columns for a column-primary
+    /// table (Phase 15), one spec per slot, dropped slots nullable.
+    pub(crate) format: BlockFormat,
+    /// An empty segment of the definition's column types: what a memtable generation's
+    /// `DeltaWriter` starts from.
+    pub(crate) segment: std::sync::Arc<Segment>,
+    /// The commit timestamp of the DDL that produced it (0 for the definition at creation or
+    /// open, durable by construction).
+    pub(crate) changed_at: Timestamp,
+}
+
+impl SchemaSnapshot {
+    fn new(def: &TableDef, changed_at: Timestamp) -> Self {
+        let types: Vec<_> = def.columns.iter().map(|c| c.data_type).collect();
+        Self {
+            def: def.clone(),
+            format: block_format(def),
+            segment: std::sync::Arc::new(Segment::build(
+                Timestamp::ZERO,
+                &types,
+                1_024,
+                Vec::new(),
+            )),
+            changed_at,
+        }
+    }
+
+    /// The definition's slot count (a run's `schema_columns`).
+    pub(crate) fn slot_count(&self) -> u32 {
+        u32::try_from(self.def.columns.len()).unwrap_or(u32::MAX)
+    }
+}
+
 /// The LSM authority of one table.
 pub(crate) struct LsmAuthority {
+    /// The definition at creation or open: its id, name and primary key never change; the
+    /// current slots are in `schema` (Phase 16).
     def: TableDef,
-    /// The row tree's block format: entries for an LSM table, columns for a column-primary
-    /// table (Phase 15).
-    format: BlockFormat,
+    /// Phase 16: the current schema snapshot (definition, row-tree format, memtable types);
+    /// replaced by `schema_changed`, captured once by each job and by each frozen memtable.
+    schema: std::sync::Mutex<std::sync::Arc<SchemaSnapshot>>,
+    /// Phase 16: the capture timestamp of the newest installed checkpoint (its system file
+    /// holds the catalog through it): a schema snapshot whose `changed_at` is at most this is
+    /// durable ("Durability of a schema change").
+    durable_through: AtomicU64,
     config: LsmConfig,
     env: std::sync::Arc<LsmEnv>,
     locks: std::sync::Arc<LockStats>,
     /// Keys per root load in `scan_key_range` (`EngineConfig::work_batch`).
     batch: usize,
-    segment: std::sync::Arc<Segment>,
     chunk_entries: usize,
     /// Allocator of `RowId` sequences.
     next_sequence: AtomicU64,
@@ -981,10 +1033,8 @@ impl LsmAuthority {
         version: Version,
         component: Option<LsmEntry>,
     ) -> Self {
-        let format = block_format(&def);
-        let types: Vec<_> = def.columns.iter().map(|c| c.data_type).collect();
-        let segment =
-            std::sync::Arc::new(Segment::build(Timestamp::ZERO, &types, 1_024, Vec::new()));
+        let schema = std::sync::Arc::new(SchemaSnapshot::new(&def, Timestamp::ZERO));
+        let segment = schema.segment.clone();
         // Chunks scale with the memtable: a tiny test memtable is not frozen by one chunk's
         // slots, a large one copies few chunk pointers per new chunk.
         let chunk_entries = (config.memtable_bytes() / 4_096).clamp(16, WORK_BOUND);
@@ -1012,13 +1062,13 @@ impl LsmAuthority {
             uninstalled: 0,
         };
         Self {
-            format,
             def,
+            schema: std::sync::Mutex::new(schema),
+            durable_through: AtomicU64::new(0),
             config: *config,
             env,
             locks,
             batch: WORK_BOUND,
-            segment,
             chunk_entries,
             next_sequence: AtomicU64::new(next_sequence),
             committed_next: AtomicU64::new(next_sequence),
@@ -1141,12 +1191,22 @@ impl LsmAuthority {
         self.publisher.load(&self.locks)
     }
 
-    fn tuning_options(&self, origin: Origin) -> RunOptions {
+    /// The current schema snapshot (Phase 16).
+    pub(crate) fn schema(&self) -> std::sync::Arc<SchemaSnapshot> {
+        std_lock(&self.schema).clone()
+    }
+
+    /// Whether `schema`'s definition is in a durable checkpoint's system file.
+    fn durable(&self, schema: &SchemaSnapshot) -> bool {
+        schema.changed_at.get() <= self.durable_through.load(Ordering::Acquire)
+    }
+
+    fn tuning_options(&self, origin: Origin, format: &BlockFormat) -> RunOptions {
         RunOptions {
             block_bytes: self.config.block_bytes.max(1),
             bloom_bits_per_key: self.config.bloom_bits_per_key,
             origin,
-            format: self.format.clone(),
+            format: format.clone(),
             max_block_entries: self.config.max_block_entries.max(1),
             column_block_bytes: self.config.column_block_bytes.max(1),
         }
@@ -1156,22 +1216,33 @@ impl LsmAuthority {
     /// format (Phase 15).
     fn compaction(&self, plan: nexdb_lsm::CompactionPlan, config: &CompactionConfig) -> Compaction {
         // One source of the block settings: the flush's options (code review of item 2a).
-        let o = self.tuning_options(Origin::Compaction);
-        Compaction::new(plan, config).with_format(
-            o.format,
-            o.max_block_entries,
-            o.column_block_bytes,
-        )
-    }
-
-    fn schema_columns(&self) -> u32 {
-        u32::try_from(self.def.columns.len()).unwrap_or(u32::MAX)
+        // Phase 16: the current schema's format (outputs hold at most their inputs' slots),
+        // and the data removal of dropped columns: a slot whose drop is durable and at or
+        // below the plan's horizon (no reader's snapshot predates it) is written `Null`.
+        let schema = self.schema();
+        let o = self.tuning_options(Origin::Compaction, &schema.format);
+        let durable = self.durable_through.load(Ordering::Acquire);
+        let nulled = if plan.tree == Tree::Rows {
+            schema
+                .def
+                .evolution
+                .dropped
+                .iter()
+                .filter(|(_, ts)| **ts <= plan.horizon && ts.get() <= durable)
+                .map(|(c, _)| c.index())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Compaction::new(plan, config)
+            .with_format(o.format, o.max_block_entries, o.column_block_bytes)
+            .with_nulled(nulled)
     }
 
     fn fresh_writer(&self) -> MemWriter {
         MemWriter {
             rows: DeltaWriter::new(
-                self.segment.clone(),
+                self.schema().segment.clone(),
                 0,
                 self.chunk_entries,
                 self.chunk_entries,
@@ -1215,6 +1286,7 @@ impl LsmAuthority {
         *w = self.fresh_writer();
         let frozen = std::sync::Arc::new(Frozen {
             mem,
+            schema: self.schema(),
             freeze_ts,
             next_sequence: self.committed_next.load(Ordering::Relaxed),
             live_bytes: self.live_bytes.load(Ordering::Relaxed),
@@ -1306,6 +1378,7 @@ impl LsmAuthority {
             uninstalled: root.uninstalled,
             has_entry: std_lock(&self.durability).component.is_some(),
             corrupt: self.any_corrupt.load(Ordering::Acquire),
+            schema_pending: !self.durable(&self.schema()),
         }
     }
 
@@ -1481,14 +1554,15 @@ impl LsmAuthority {
                 Origin::Spill
             };
             let h = Timestamp::new(self.lower.load(Ordering::Acquire));
+            // Phase 16: the memtable's own schema (a later `ADD` does not reach its rows).
             let job = FlushJob::new(
                 self.def.id,
-                self.schema_columns(),
+                f.schema.slot_count(),
                 &f.mem.rows,
                 &f.mem.keys,
                 f.freeze_ts,
                 h,
-                self.tuning_options(origin),
+                self.tuning_options(origin, &f.schema.format),
             );
             state.job = Some((f.token, job));
         }
@@ -1578,7 +1652,7 @@ impl LsmAuthority {
         let mut handles = Vec::new();
         for (run, tree) in [(&out.rows, Tree::Rows), (&out.keys, Tree::Keys)] {
             if let Some(run) = run {
-                match self.env.open_run(run, tree, id, &self.format) {
+                match self.env.open_run(run, tree, id, &self.schema().format) {
                     Ok(h) => handles.push(h),
                     Err(e) => {
                         let opened: HashSet<FileId> = handles.iter().map(|h| h.id()).collect();
@@ -1604,7 +1678,10 @@ impl LsmAuthority {
         }
         drop(root);
         let mut d = std_lock(&self.durability);
-        if d.component.is_some() && self.storage.load(Ordering::Acquire) {
+        // Phase 16 ("Durability of a schema change"): a memtable whose schema is newer than the
+        // durable system file installs in memory only; the next checkpoint names it.
+        if d.component.is_some() && self.storage.load(Ordering::Acquire) && self.durable(&f.schema)
+        {
             // Step 4: name the uninstalled runs (oldest first), then this flush's outputs.
             let rows = d
                 .uninstalled
@@ -1795,6 +1872,45 @@ impl LsmAuthority {
     /// As [`Self::compact`]; `Unsupported` if the table has no entry or uninstalled runs (no
     /// compaction may run then) while level 0 holds runs, or if level 0 is not empty after 64
     /// rounds.
+    /// Phase 16: rewrites every run of `tree` once, level by level, at the current horizon
+    /// (no trivial moves): the data of dropped columns leaves the runs (`Engine::lsm_compact_all`).
+    ///
+    /// # Errors
+    ///
+    /// `Unsupported` for a table with uninstalled runs or no entry; a compaction's error.
+    pub(crate) fn compact_all(
+        &self,
+        tree: Tree,
+        manifest: &std::sync::Mutex<Checkpointer>,
+    ) -> Result<()> {
+        for level in 0..LEVELS {
+            {
+                let _rank = crate::locks::ranked(rank::MAINTENANCE);
+                let mut state = std_lock(&self.compaction[tree_index(tree)]);
+                if state.job.is_some() {
+                    drop(state);
+                    // A storage task's job: run it to its install first.
+                    self.compact(tree, manifest)?;
+                    state = std_lock(&self.compaction[tree_index(tree)]);
+                }
+                let root = self.load();
+                let h = Timestamp::new(self.lower.load(Ordering::Acquire));
+                let Some(plan) = nexdb_lsm::Picker::rewrite(root.version.tree(tree), level, h)
+                else {
+                    continue;
+                };
+                if root.uninstalled > 0 || std_lock(&self.durability).component.is_none() {
+                    return Err(Error::Unsupported {
+                        message: "rewrite of a table with uninstalled runs or no entry".to_owned(),
+                    });
+                }
+                state.job = Some(self.compaction(plan, &self.config.compaction()));
+            }
+            self.compact(tree, manifest)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn compact_level0(
         &self,
         tree: Tree,
@@ -1950,7 +2066,7 @@ impl LsmAuthority {
                 if root.version.find(run.file.id).is_some() {
                     continue; // a trivial move keeps its handle
                 }
-                match self.env.open_run(run, tree, id, &self.format) {
+                match self.env.open_run(run, tree, id, &self.schema().format) {
                     Ok(h) => handles.push(h),
                     Err(e) => {
                         let opened: HashSet<FileId> = handles.iter().map(|h| h.id()).collect();
@@ -2073,7 +2189,7 @@ impl Authority for LsmAuthority {
         Ok(Box::new(colscan::LsmColumnScan::new(
             self.load(),
             ts,
-            &self.format,
+            &self.schema().format,
             def,
             &positions,
             filter.map(|f| (f.column.index(), f.clone())),
@@ -2413,10 +2529,13 @@ impl Authority for LsmAuthority {
             );
             let empty = w.rows.is_empty() && w.keys.is_empty();
             let lag = wal.saturating_sub(base);
+            // Phase 16: never for a definition newer than the durable one (replay would feed
+            // the kept WAL to a table opened with the older definition).
             let keep = !empty
                 && !needs_write
                 && !uninstalled
                 && self.storage_started()
+                && self.durable(&self.schema())
                 && lag < self.config.checkpoint_wal_bytes / 2;
             if !empty && !keep {
                 if !needs_write && !uninstalled && self.storage_started() {
@@ -2484,8 +2603,10 @@ impl Authority for LsmAuthority {
         if ticket.keeps_wal {
             // Work item 9: the active memtable was not frozen at `C`, so `replay_from` stays
             // at the newest flushed freeze point (the flushes above installed their own). No
-            // uninstalled run existed at the capture, and a table with an entry gains none.
-            debug_assert!(d.component.is_some() && d.uninstalled.is_empty());
+            // uninstalled run existed at the capture; one installed since (Phase 16: a flush of
+            // a schema newer than the durable one) is of a memtable frozen after `C`, which
+            // this checkpoint does not name.
+            debug_assert!(d.component.is_some() && d.uninstalled.iter().all(|u| u.freeze_ts > c));
             return Ok(ComponentEdit::RaiseReplayFrom {
                 ts: Timestamp::ZERO,
                 next_sequence: 0,
@@ -2534,6 +2655,30 @@ impl Authority for LsmAuthority {
                 }))
             }
         })
+    }
+
+    fn checkpoint_installed(&self, c: Timestamp) {
+        self.durable_through.fetch_max(c.get(), Ordering::AcqRel);
+    }
+
+    /// Phase 16: the table's definition from `ts` on (inside the commit section; replay). A
+    /// shape change of the memtable's columns (`ADD`) freezes a non-empty active memtable with
+    /// the old schema and starts a new generation with the new types.
+    fn schema_changed(&self, def: &TableDef, ts: Timestamp) {
+        let next = std::sync::Arc::new(SchemaSnapshot::new(def, ts));
+        let mut guard = self.locks.lock(&self.writer, LockClass::Authority);
+        let w: &mut MemWriter = &mut guard;
+        let old = self.schema();
+        let new_types = old.segment.types() != next.segment.types();
+        if new_types && !(w.rows.is_empty() && w.keys.is_empty()) {
+            let at = Timestamp::new(self.applied.load(Ordering::Relaxed));
+            self.freeze_locked(w, at);
+        }
+        *std_lock(&self.schema) = next;
+        if new_types {
+            *w = self.fresh_writer();
+            self.publish_mem(Self::mem_root(w), None);
+        }
     }
 
     fn installed(&self, entry: &TableComponent) {
