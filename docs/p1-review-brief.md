@@ -71,7 +71,8 @@ consequential:
   had already flagged the `to_rows()` reading.
 - Specs approved by agent judgment after agent review rounds (rows 14, 24, 27), and the
   amendment of Phase 16's exit 6 (row 26).
-- Process: work pushed to the session branch `claude/upbeat-dirac-cgyjv0`, not `main` (row 1).
+- Process: work was pushed to the session branch `claude/upbeat-dirac-cgyjv0` (row 1) until the
+  user restated mainline development on 2026-11-14; it is now on `main`.
 
 ## Risks and known gaps
 

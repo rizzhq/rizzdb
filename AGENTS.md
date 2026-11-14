@@ -6,7 +6,8 @@
 - Decisions: [docs/adr/](docs/adr/README.md) — template in `docs/adr/template.md`
 - Phase specs: `docs/specs/` — template in [docs/templates/phase-spec.md](docs/templates/phase-spec.md)
 - Reference databases: [docs/references.md](docs/references.md), sources in `refs/` (`./scripts/fetch-refs.sh`)
-- Commit and push directly to `main`. Docs are in English.
+- Mainline development: commit and push directly to `main`, also from cloud sessions (no
+  feature or session branches). Docs are in English.
 
 ## Commands
 
