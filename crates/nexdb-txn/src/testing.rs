@@ -556,7 +556,6 @@ pub fn manifest_contents(vfs: &std::sync::Arc<dyn Vfs>) -> Result<ManifestConten
     Ok((manifest, state, tables))
 }
 
-/// The rows an LSM entry's runs hold at its `replay_from` (see [`manifest_contents`]).
 /// Phase 16 (exit criterion 4): every put row of every row-tree run the durable manifest names
 /// for `table`, every version (not merged), as stored.
 ///
@@ -585,6 +584,7 @@ pub fn lsm_run_rows(vfs: &std::sync::Arc<dyn Vfs>, table: TableId) -> Result<Vec
     Ok(out)
 }
 
+/// The rows an LSM entry's runs hold at its `replay_from` (see [`manifest_contents`]).
 fn lsm_rows(vfs: &dyn Vfs, entry: &LsmEntry, def: &nexdb_core::TableDef) -> Result<TableRows> {
     use nexdb_lsm::{Levels, MergeCursor, RunHandle, RunValue, Tree};
     let table = entry.table;

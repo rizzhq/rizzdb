@@ -1130,7 +1130,7 @@ impl EngineInner {
         lsm.compact(nexdb_lsm::Tree::Keys, &self.manifest)
     }
 
-    /// Phase 16: rewrites every run of an LSM table's trees once (no trivial moves), so the
+    /// Phase 16: rewrites every run of an LSM table's row tree once (no trivial moves), so the
     /// data of dropped columns leaves them once no snapshot predates the drop (spec "Data
     /// removal"). Make the drop durable and the memtables flushed first (`checkpoint_flushing`).
     ///
@@ -1138,9 +1138,7 @@ impl EngineInner {
     ///
     /// `Unsupported` for a non-LSM table or one with uninstalled runs; a compaction's error.
     pub fn lsm_compact_all(&self, table: TableId) -> Result<()> {
-        let lsm = self.lsm_table(table)?;
-        lsm.compact_all(nexdb_lsm::Tree::Rows, &self.manifest)?;
-        lsm.compact_all(nexdb_lsm::Tree::Keys, &self.manifest)
+        self.lsm_table(table)?.compact_all(&self.manifest)
     }
 
     /// **Measurement only** (Phase 13b work item 9, exit criterion 11): compacts every

@@ -1237,6 +1237,8 @@ pub struct RunHandle {
     /// Phase 15: the data block format, and a column run's zones per block.
     format: BlockFormat,
     zones: Vec<Box<[Zone]>>,
+    /// Phase 16: per block, the slot count of its zone entry (C11: equals the block's).
+    zone_slots: Vec<u16>,
     zones_bytes: usize,
 }
 
@@ -1413,6 +1415,7 @@ impl RunHandle {
         }
         let zones_at = f.props_offset + u64::from(f.props_len);
         let mut zones = Vec::new();
+        let mut zone_slots = Vec::new();
         if let (BlockFormat::Columns(specs), Tree::Rows) = (format, tree) {
             // Phase 16 (C13): a run's slots are a prefix of the format's (slots only append).
             if props.schema_columns as usize > specs.len() {
@@ -1428,10 +1431,12 @@ impl RunHandle {
             let run_specs = &specs[..props.schema_columns as usize];
             let mut at = 0;
             for b in 0..index.count {
-                // C11: each block's zone entry has its own slot count, at most the run's.
-                let (_, z) = decode_zones(zone_bytes, &mut at, run_specs)
+                // C11: each block's zone entry has its own slot count, at most the run's (the
+                // block's own count is checked against it when the block is read).
+                let (s, z) = decode_zones(zone_bytes, &mut at, run_specs)
                     .map_err(|r| corrupt(zones_at, format!("block {b}: {r}")))?;
                 zones.push(z.into_boxed_slice());
+                zone_slots.push(s);
             }
             if at != zone_bytes.len() {
                 return Err(corrupt(zones_at, "C12: zone block not consumed".into()));
@@ -1457,6 +1462,7 @@ impl RunHandle {
                 _ => format.clone(),
             },
             zones,
+            zone_slots,
             zones_bytes: zone_bytes.len(),
         })
     }
@@ -1588,6 +1594,15 @@ impl RunHandle {
                 "C2: {} slots, the run has {}",
                 raw.slots(),
                 specs.len()
+            )));
+        }
+        // C11: the block's zone entry is for its slot count.
+        if let Some(z) = self.zone_slots.get(i)
+            && usize::from(*z) != raw.slots()
+        {
+            return Err(corrupt(format!(
+                "C11: zones for {z} slots, the block has {}",
+                raw.slots()
             )));
         }
         Ok(raw)

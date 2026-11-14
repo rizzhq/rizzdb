@@ -519,8 +519,8 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer
 | --- | --- | --- | --- | --- | --- |
 | 1 | Catalog: `Evolution`, `SchemaChange`, `evolve`, `conform`, `check_row`/`validate` changes, `CatalogChange::AlterTable` and codec tags 3–5, meta and history per version, store fixes, `Engine::{add,rename,drop}_column`, `SchemaChanged`, `ColumnInUse`, replay and open | Exit 1; unit tests of 2 (store, history, `SchemaChanged`) | — | Reviewed | commit "Phase 16 item 1"; review: commit "item 1 review fixes" |
 | 2a | Reading paths: `Txn` conform with stored `prev.len`, `Row::slot` at every positional site and the `check-disallowed.sh` rule, the `.tbl` reader, query binding (live slots, `SELECT *`, `table_columns_scan`), `ColumnInUse`, the reference authority; `columnar_tables` refuses `ADD` | Exit 3 (reference, row interface), 5 | 1 | Reviewed | commit "Phase 16 item 2a"; review: commit "item 2a review fixes" |
-| 2b | LSM: `SchemaSnapshot`, `schema_changed` and `alter_table`, memtable generations, the durability rule (uninstalled installs, no nulling, the checkpoint request), column-format rule changes (C2, zones, charge, C8, C13, writer block closing, missing-slot defaults in `colscan`) | Exit 3 (LSM, column), 6 (the must-fail crash test) | 2a | Implemented | commit "Phase 16 items 2b and 3" |
-| 3 | Data removal: `Compaction::dropped`, the horizon rule, `Engine::lsm_compact_all` | Exit 4 (functional) | 2b | Implemented | commit "Phase 16 items 2b and 3" |
+| 2b | LSM: `SchemaSnapshot`, `schema_changed` and `alter_table`, memtable generations, the durability rule (uninstalled installs, no nulling, the checkpoint request), column-format rule changes (C2, zones, charge, C8, C13, writer block closing, missing-slot defaults in `colscan`) | Exit 3 (LSM, column), 6 (the must-fail crash test) | 2a | Reviewed | commit "Phase 16 items 2b and 3"; review fixes |
+| 3 | Data removal: `Compaction::dropped`, the horizon rule, `Engine::lsm_compact_all` | Exit 4 (functional) | 2b | Reviewed | commit "Phase 16 items 2b and 3"; review fixes |
 | 4 | Model and suites: DDL ops in the model and history generator (rename any column, drop `payload` or a column added earlier: the history's projection and index use id, category, value), the differential suites (txn, query, index), crash at every operation, the crash loop's DDL steps, `work_bound` with DDL, mixed storages | Exit 2, 6 (SimVfs), 7 | 2b, 3 | Pending | |
 | 5 | `drop-column` experiment; first measurement with the estimate comparison; campaign (crash loop × seeds 1–3); final measurements ×3; results file; ADR 0020 accepted (its "segments and runs record their schema version" amended: runs and representation files record the slot count `schema_columns`, the drop state lives in the catalog); retro, P1 plan, README | Exit 4, 6, 7 measured; phase closed | 4 | Pending | |
 
@@ -585,7 +585,9 @@ Deviation: the DDL call has no pre-section stall check (decision 10's freeze may
 every kept put (`WriteStats::values_nulled`); the authority passes the dropped slots whose drop
 is at or below the plan's horizon and at or below `durable_through`. `Picker::rewrite(level)`
 is an in-place GC rewrite of every run of a level (never a trivial move);
-`LsmAuthority::compact_all` runs one per level and tree, `Engine::lsm_compact_all` both trees.
+`LsmAuthority::compact_all` drains level 0 of the row tree into level 1, then rewrites levels
+1… in place (outputs split at the run target), re-planning a stale install;
+`Engine::lsm_compact_all` runs it (the key tree holds no row values).
 `testing::lsm_run_rows` reads every stored put of the durable manifest's row-tree runs.
 
 ## Review log
@@ -637,5 +639,15 @@ is an in-place GC rewrite of every run of a level (never a trivial move);
 | 2a | agent code review | 7 (medium) no test of the LSM read paths | Fixed: `DROP` on an LSM table (runs and memtable, appended filter column) |
 | 2a | agent code review | 8 (low) `slot_id` and a `types` list in `ChunkedColumnScan` | Fixed: it keeps the `ColumnId`s and reads types from its definition |
 | 2a | agent code review | 9 (low) several mechanisms for what a slot reads | Not changed: representations reference live slots only, so `get_or` with their creation default is exact; `Row::slot` where a definition is at hand |
+| 2b, 3 | agent code review | 1 (high) `compact_all` could overwrite a storage task's job taken between two locks (`lsm.rs:1896`) | Fixed (commit "items 2b and 3 review fixes"): it runs a job in progress to its install and plans again; it never sets a job while one exists |
+| 2b, 3 | agent code review | 2 (high) a stale rewrite install (`Ok(false)`) was ignored, leaving a level with dropped data | Fixed: the level is planned again (at most 16 times, then `Unsupported`) |
+| 2b, 3 | agent code review | 3 (high) `durable_through` started at 0 at open, so no compaction nulled a drop made durable before the reopen | Fixed: it starts at the opening definition's newest drop (that definition is the catalog's at `checkpoint_ts`); test |
+| 2b, 3 | agent code review | 4 (medium) the zone entry's slot count was not compared with the block's on the raw-read path (C11) | Fixed: `RunHandle` keeps each block's zone slot count; `read_raw` checks it |
+| 2b, 3 | agent code review | 5 (low) freezes forced by a non-durable definition counted as WAL-bound freezes | Fixed: counted only for a durable definition |
+| 2b, 3 | agent code review | 6 (medium) a whole-level GC rewrite produced one unbounded run | Fixed: a GC rewrite of several inputs splits at the run target; level 0 is drained into level 1 first (a merge), levels 1… rewritten in place |
+| 2b, 3 | agent code review | 7 (low) `lsm_compact_all` also rewrote the key tree | Fixed: the row tree only |
+| 2b, 3 | agent code review | 8 (low) `storage_view` locked the schema mutex on every commit's stall check | Fixed: `schema_changed_at` atomic |
+| 2b, 3 | agent code review | 9 (low) a convoluted checkpoint-request condition | Fixed: `uninstalled >= l0_trigger || schema_pending` |
+| 2b, 3 | agent code review | 10 (low) two inserted functions took their neighbours' docs | Fixed |
 
 ## Retro

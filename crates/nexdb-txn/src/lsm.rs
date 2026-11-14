@@ -926,6 +926,9 @@ pub(crate) struct LsmAuthority {
     /// holds the catalog through it): a schema snapshot whose `changed_at` is at most this is
     /// durable ("Durability of a schema change").
     durable_through: AtomicU64,
+    /// Phase 16: the current schema's `changed_at` (what `storage_view` compares with
+    /// `durable_through` without the schema mutex; code review of items 2b and 3, finding 8).
+    schema_changed_at: AtomicU64,
     config: LsmConfig,
     env: std::sync::Arc<LsmEnv>,
     locks: std::sync::Arc<LockStats>,
@@ -1034,6 +1037,13 @@ impl LsmAuthority {
         component: Option<LsmEntry>,
     ) -> Self {
         let schema = std::sync::Arc::new(SchemaSnapshot::new(&def, Timestamp::ZERO));
+        let durable_through = def
+            .evolution
+            .dropped
+            .values()
+            .map(|ts| ts.get())
+            .max()
+            .unwrap_or(0);
         let segment = schema.segment.clone();
         // Chunks scale with the memtable: a tiny test memtable is not frozen by one chunk's
         // slots, a large one copies few chunk pointers per new chunk.
@@ -1064,7 +1074,10 @@ impl LsmAuthority {
         Self {
             def,
             schema: std::sync::Mutex::new(schema),
-            durable_through: AtomicU64::new(0),
+            // The definition a table opens with is the catalog's at `checkpoint_ts`: its drops
+            // are in a durable system file (code review of items 2b and 3, finding 3).
+            durable_through: AtomicU64::new(durable_through),
+            schema_changed_at: AtomicU64::new(0),
             config: *config,
             env,
             locks,
@@ -1378,7 +1391,8 @@ impl LsmAuthority {
             uninstalled: root.uninstalled,
             has_entry: std_lock(&self.durability).component.is_some(),
             corrupt: self.any_corrupt.load(Ordering::Acquire),
-            schema_pending: !self.durable(&self.schema()),
+            schema_pending: self.schema_changed_at.load(Ordering::Acquire)
+                > self.durable_through.load(Ordering::Acquire),
         }
     }
 
@@ -1861,6 +1875,64 @@ impl LsmAuthority {
         }
     }
 
+    /// Phase 16: drains level 0 of the row tree, then rewrites every run of levels 1… once in
+    /// place at the current horizon (no trivial moves; outputs split at the run target): the
+    /// data of dropped columns leaves the runs (`Engine::lsm_compact_all`). The key tree holds
+    /// no row values and is not rewritten.
+    ///
+    /// # Errors
+    ///
+    /// `Unsupported` for a table with uninstalled runs or no entry, or a level whose rewrite
+    /// stayed stale 16 times; a compaction's error.
+    pub(crate) fn compact_all(&self, manifest: &std::sync::Mutex<Checkpointer>) -> Result<()> {
+        // Level 0 drains into level 1 (a merge or a move: the level-1 rewrite covers both).
+        self.compact_level0(Tree::Rows, manifest)?;
+        let tree = Tree::Rows;
+        for level in 1..LEVELS {
+            // A stale install (a concurrent storage compaction changed the tree) plans the
+            // level again (code review of items 2b and 3, finding 2).
+            let mut rewritten = false;
+            for _ in 0..16 {
+                {
+                    let _rank = crate::locks::ranked(rank::MAINTENANCE);
+                    let state = std_lock(&self.compaction[tree_index(tree)]);
+                    if state.job.is_some() {
+                        // A storage task's job: run it to its install first, then plan again
+                        // (finding 1: never overwrite a job in progress).
+                        drop(state);
+                        self.compact(tree, manifest)?;
+                        continue;
+                    }
+                    let mut state = state;
+                    let root = self.load();
+                    let h = Timestamp::new(self.lower.load(Ordering::Acquire));
+                    let Some(plan) = nexdb_lsm::Picker::rewrite(root.version.tree(tree), level, h)
+                    else {
+                        rewritten = true;
+                        break;
+                    };
+                    if root.uninstalled > 0 || std_lock(&self.durability).component.is_none() {
+                        return Err(Error::Unsupported {
+                            message: "rewrite of a table with uninstalled runs or no entry"
+                                .to_owned(),
+                        });
+                    }
+                    state.job = Some(self.compaction(plan, &self.config.compaction()));
+                }
+                if self.compact(tree, manifest)? {
+                    rewritten = true;
+                    break;
+                }
+            }
+            if !rewritten {
+                return Err(Error::Unsupported {
+                    message: format!("level {level} not rewritten after 16 attempts"),
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// Compacts every level-0 run of `tree` into level 1 whatever the score, until level 0 is
     /// empty (measurement only, `EngineInner::lsm_drain_level0`): waits for the tree's
     /// compaction mutex, finishes a compaction in progress first, and plans level 0 again after
@@ -1872,45 +1944,6 @@ impl LsmAuthority {
     /// As [`Self::compact`]; `Unsupported` if the table has no entry or uninstalled runs (no
     /// compaction may run then) while level 0 holds runs, or if level 0 is not empty after 64
     /// rounds.
-    /// Phase 16: rewrites every run of `tree` once, level by level, at the current horizon
-    /// (no trivial moves): the data of dropped columns leaves the runs (`Engine::lsm_compact_all`).
-    ///
-    /// # Errors
-    ///
-    /// `Unsupported` for a table with uninstalled runs or no entry; a compaction's error.
-    pub(crate) fn compact_all(
-        &self,
-        tree: Tree,
-        manifest: &std::sync::Mutex<Checkpointer>,
-    ) -> Result<()> {
-        for level in 0..LEVELS {
-            {
-                let _rank = crate::locks::ranked(rank::MAINTENANCE);
-                let mut state = std_lock(&self.compaction[tree_index(tree)]);
-                if state.job.is_some() {
-                    drop(state);
-                    // A storage task's job: run it to its install first.
-                    self.compact(tree, manifest)?;
-                    state = std_lock(&self.compaction[tree_index(tree)]);
-                }
-                let root = self.load();
-                let h = Timestamp::new(self.lower.load(Ordering::Acquire));
-                let Some(plan) = nexdb_lsm::Picker::rewrite(root.version.tree(tree), level, h)
-                else {
-                    continue;
-                };
-                if root.uninstalled > 0 || std_lock(&self.durability).component.is_none() {
-                    return Err(Error::Unsupported {
-                        message: "rewrite of a table with uninstalled runs or no entry".to_owned(),
-                    });
-                }
-                state.job = Some(self.compaction(plan, &self.config.compaction()));
-            }
-            self.compact(tree, manifest)?;
-        }
-        Ok(())
-    }
-
     pub(crate) fn compact_level0(
         &self,
         tree: Tree,
@@ -2538,7 +2571,11 @@ impl Authority for LsmAuthority {
                 && self.durable(&self.schema())
                 && lag < self.config.checkpoint_wal_bytes / 2;
             if !empty && !keep {
-                if !needs_write && !uninstalled && self.storage_started() {
+                if !needs_write
+                    && !uninstalled
+                    && self.storage_started()
+                    && self.durable(&self.schema())
+                {
                     // Frozen by the WAL bound alone (code review of item 9, L5: counted).
                     self.env
                         .counters
@@ -2675,6 +2712,7 @@ impl Authority for LsmAuthority {
             self.freeze_locked(w, at);
         }
         *std_lock(&self.schema) = next;
+        self.schema_changed_at.store(ts.get(), Ordering::Release);
         if new_types {
             *w = self.fresh_writer();
             self.publish_mem(Self::mem_root(w), None);

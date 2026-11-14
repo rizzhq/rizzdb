@@ -621,7 +621,9 @@ impl Compaction {
         if self.cursor.is_none() {
             self.cursor = Some(self.open()?);
         }
-        let split = self.plan.kind != CompactionKind::Gc;
+        // A GC rewrite keeps its run's boundaries; Phase 16's whole-level rewrite
+        // (`Picker::rewrite`, several inputs) splits like a merge.
+        let split = self.plan.kind != CompactionKind::Gc || self.plan.inputs.len() > 1;
         let h = self.plan.horizon;
         loop {
             let cursor = self.cursor.as_mut().expect("opened above");
