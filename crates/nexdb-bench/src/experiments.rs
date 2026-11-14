@@ -2515,9 +2515,9 @@ pub struct ColumnScanSide {
     pub run_bytes: (u64, u64),
     /// Warm times of `SUM(value)`, `COUNT(*)` by `category`, `SUM(value) WHERE id < 100 000`.
     pub times: [Duration; 3],
-    /// Column blocks read, values decoded and values skipped by the three timed queries (the
-    /// column side; 0 on the row path).
-    pub column_counters: [u64; 3],
+    /// Per timed query: column blocks read, values decoded and values skipped (the column
+    /// side; 0 on the row path).
+    pub column_counters: [[u64; 3]; 3],
 }
 
 /// What [`column_scan`] measured (Phase 15 exit criterion 5).
@@ -2580,8 +2580,13 @@ fn column_scan_side(
     engine.checkpoint().expect("checkpoint");
     let status = engine.lsm_status(ITEMS).expect("an LSM table");
     assert_eq!(
-        (status.active_since, status.frozen, status.row_runs[0]),
-        (None, 0, 0),
+        (
+            status.active_since,
+            status.frozen,
+            status.row_runs[0],
+            status.key_runs[0]
+        ),
+        (None, 0, 0, 0),
         "no memtable and no level-0 run: {status:?}"
     );
     let mut side = ColumnScanSide {
@@ -2600,20 +2605,20 @@ fn column_scan_side(
             s.column_values_skipped,
         ]
     };
-    let before = counters(&engine);
     for (i, q) in column_scan_queries().into_iter().enumerate() {
         let q = q.force_access_path(path);
         let (_, trace) = execute_traced(&tx, &q).expect("untimed run");
         assert_eq!(trace.path, path, "{q:?}: {trace:?}");
+        let before = counters(&engine);
         let started = Instant::now();
         let result = execute(&tx, &q).expect("timed run");
         side.times[i] = started.elapsed();
+        let after = counters(&engine);
+        side.column_counters[i] = std::array::from_fn(|j| after[j] - before[j]);
         let mut sorted = result.to_rows();
         sorted.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
         results.push(sorted);
     }
-    let after = counters(&engine);
-    side.column_counters = std::array::from_fn(|i| after[i] - before[i]);
     drop(tx);
     drop(engine);
     assert!(executor.panics().is_empty(), "{:?}", executor.panics());

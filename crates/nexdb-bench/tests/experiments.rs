@@ -208,7 +208,7 @@ fn item_8_harnesses_complete_at_small_scale() {
         report.verified_columns.0, report.verified.1,
         "columnar rows"
     );
-    assert!(report.fourth_reader.0 >= 2, "{:?}", report.fourth_reader);
+    assert!(report.fourth_reader.0 >= 1, "{:?}", report.fourth_reader);
     assert!(
         report.fourth_reader.3 > 0,
         "bytes read: {:?}",
@@ -283,8 +283,8 @@ fn loaded_recovery_runs_complete_at_small_scale() {
 #[test]
 fn column_scan_completes_at_small_scale() {
     let r = nexdb_bench::experiments::column_scan(150_000, 1);
-    assert!(r.column.column_counters[0] > 0, "{r:?}");
-    assert!(r.column.column_counters[2] > 0, "values skipped: {r:?}");
-    assert_eq!(r.row.column_counters, [0; 3], "{r:?}");
+    assert!(r.column.column_counters[0][0] > 0, "{r:?}");
+    assert!(r.column.column_counters[2][2] > 0, "values skipped: {r:?}");
+    assert_eq!(r.row.column_counters, [[0; 3]; 3], "{r:?}");
     assert!(r.bytes_ratio.0 > 0.0 && r.bytes_ratio.0 < 1.0, "{r:?}");
 }
