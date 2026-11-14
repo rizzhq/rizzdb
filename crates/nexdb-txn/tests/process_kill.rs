@@ -48,7 +48,6 @@ const CHECKPOINT_EVERY: u64 = 7;
 /// run constantly beside the commits and kills land in them. Column tables get blocks of at most
 /// 16 entries, so their runs hold several blocks.
 fn config(storage: RowStorage) -> EngineConfig {
-    let column = storage == RowStorage::Column;
     EngineConfig {
         durable: DurableConfig {
             // Small segments, so kills also land in rollovers.
@@ -61,16 +60,9 @@ fn config(storage: RowStorage) -> EngineConfig {
             memtable_bytes: Some(4 << 10),
             run_target_bytes: 16 << 10,
             l0_trigger: 2,
-            max_block_entries: if column {
-                16
-            } else {
-                LsmConfig::default().max_block_entries
-            },
-            column_block_bytes: if column {
-                256
-            } else {
-                LsmConfig::default().column_block_bytes
-            },
+            // Only column blocks read these.
+            max_block_entries: 16,
+            column_block_bytes: 256,
             ..LsmConfig::default()
         },
         ..EngineConfig::default()
@@ -390,12 +382,12 @@ fn process_kill(test_name: &str, storage: RowStorage) {
             "visible_ts {recovered} beyond the last started commit {limit}"
         );
         let t = engine.begin().table("kv").unwrap();
-        let stored = engine.begin().table_def(t).unwrap().storage;
-        assert_eq!(stored.is_lsm(), lsm, "{stored:?}");
-        assert_eq!(
-            stored == nexdb_core::TableStorage::Column,
-            storage == RowStorage::Column
-        );
+        let expected = match storage {
+            RowStorage::Reference => nexdb_core::TableStorage::Reference,
+            RowStorage::Lsm => nexdb_core::TableStorage::Lsm,
+            RowStorage::Column => nexdb_core::TableStorage::Column,
+        };
+        assert_eq!(engine.begin().table_def(t).unwrap().storage, expected);
         assert_eq!(
             contents(&engine, t),
             model(seed, recovered),

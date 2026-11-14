@@ -360,6 +360,19 @@ fn sorted_pairs(batch: &nexdb_core::Batch, lo: u64, hi: u64, what: &str) -> Vec<
     rows
 }
 
+/// Each key of `lo..hi` with its version in `rows` (sorted by key, inside the range, as
+/// [`sorted_pairs`] returns them), `None` for a key `rows` does not hold.
+fn versions_in(rows: &[(u64, u64)], lo: u64, hi: u64) -> impl Iterator<Item = (u64, Option<u64>)> {
+    let mut found = rows.iter().peekable();
+    (lo..hi).map(move |k| match found.peek() {
+        Some((rk, v)) if *rk == k => {
+            found.next();
+            (k, Some(*v))
+        }
+        _ => (k, None),
+    })
+}
+
 /// Checks a present row of `key`: its content is the row of its version, and the version is
 /// at least `lo` and at most `ver(d2)`.
 fn check_row(key: u64, lo: u64, d2: u64, row: &Row) -> Result<(), String> {
@@ -499,15 +512,7 @@ fn third_reader_range(
     let tx = engine.begin_read_only();
     let rows = projection_range(&tx, p, key, key + 100);
     let d2s = digest.states(key, 100);
-    let mut found = rows.iter().peekable();
-    for (i, k) in (key..key + 100).enumerate() {
-        let version = match found.peek() {
-            Some((rk, v)) if *rk == k => {
-                found.next();
-                Some(*v)
-            }
-            _ => None,
-        };
+    for (i, (k, version)) in versions_in(&rows, key, key + 100).enumerate() {
         check_version(k, d1s[i], d2s[i], version).expect("forced projection range row");
     }
     counters[9].fetch_add(1, Ordering::Relaxed);
@@ -536,15 +541,7 @@ fn fourth_reader_scan(
     let took = started.elapsed();
     let bytes = engine.lsm_stats().column_bytes_read - bytes0;
     let d2s = digest.states(key, 100);
-    let mut found = rows.iter().peekable();
-    for (i, k) in (key..key + 100).enumerate() {
-        let version = match found.peek() {
-            Some((rk, v)) if *rk == k => {
-                found.next();
-                Some(*v)
-            }
-            _ => None,
-        };
+    for (i, (k, version)) in versions_in(&rows, key, key + 100).enumerate() {
         check_version(k, d1s[i], d2s[i], version).expect("table-columns scan row");
     }
     (rows.len() as u64, took, bytes)
@@ -561,15 +558,8 @@ fn verify_columns(engine: &Engine, digest: &Digest, keys: u64) -> u64 {
         let tx = engine.begin_read_only();
         let rows = columns_range(&tx, lo, hi);
         drop(tx);
-        let mut found = rows.iter().peekable();
-        for (k, d) in (lo..hi).zip(digest.states(lo, hi - lo)) {
-            let row = match found.peek() {
-                Some((rk, v)) if *rk == k => {
-                    found.next();
-                    Some(*v)
-                }
-                _ => None,
-            };
+        let states = digest.states(lo, hi - lo);
+        for ((k, row), d) in versions_in(&rows, lo, hi).zip(states) {
             let expected = present(d).then_some(d & VERSION);
             assert_eq!(row, expected, "table-columns scan: key {k} (digest {d:#x})");
         }
@@ -650,15 +640,7 @@ fn verify_representations(
         let rows = projection_range(&tx, p, lo, hi);
         drop(tx);
         let states = digest.states(lo, hi - lo);
-        let mut found = rows.iter().peekable();
-        for (k, d) in (lo..hi).zip(states) {
-            let row = match found.peek() {
-                Some((rk, v)) if *rk == k => {
-                    found.next();
-                    Some(*v)
-                }
-                _ => None,
-            };
+        for ((k, row), d) in versions_in(&rows, lo, hi).zip(states) {
             let expected = present(d).then_some(d & VERSION);
             assert_eq!(row, expected, "projection: key {k} (digest {d:#x})");
             if let Some(v) = expected {
@@ -1069,12 +1051,8 @@ pub fn larger_than_memory(opts: &LtmOptions, live: &(dyn Fn() -> i128 + Sync)) -
                     bytes += b;
                     took.push(t);
                     // The next scan starts one second after this one ended.
-                    let pause = Instant::now();
-                    while pause.elapsed() < Duration::from_secs(1)
-                        && started.elapsed() < opts.workload
-                    {
-                        std::thread::sleep(Duration::from_millis(50));
-                    }
+                    let left = opts.workload.saturating_sub(started.elapsed());
+                    std::thread::sleep(Duration::from_secs(1).min(left));
                 }
                 (rows, bytes, took)
             }))

@@ -80,17 +80,12 @@ fn correctness() {
 /// `--storage lsm|reference|column` (default: reference, the P0 harness's storage).
 fn storage() -> nexdb_txn::RowStorage {
     let args: Vec<String> = std::env::args().collect();
-    match args
+    let value = args
         .iter()
         .position(|a| a == "--storage")
         .and_then(|i| args.get(i + 1))
-        .map(String::as_str)
-    {
-        None | Some("reference") => nexdb_txn::RowStorage::Reference,
-        Some("lsm") => nexdb_txn::RowStorage::Lsm,
-        Some("column") => nexdb_txn::RowStorage::Column,
-        Some(other) => panic!("--storage lsm|reference|column, not {other}"),
-    }
+        .map(String::as_str);
+    nexdb_bench::parse_storage(value, nexdb_txn::RowStorage::Reference)
 }
 
 fn crash() {

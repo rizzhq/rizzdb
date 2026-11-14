@@ -848,6 +848,16 @@ is decided by agent judgment (delegated 2026-11-13).
 | 2b | agent code review | 8 (low) the mixed differential's doc named two engines | Fixed |
 | 2b | agent code review | 9 (low) pairwise comparison of the results repeated the per-operation model check | Fixed: removed |
 | 2b | agent code review | 10 (low) the column config was rebuilt in every seed | Fixed: built once |
+| 4 | agent code review | 1 (medium) the columnar verification's 65 536-key scans each merge the whole table (quadratic in the table) | Not changed: the spec asks for those filters (criterion 4); at ≈ 1.2 M keys it is ≈ 19 merges |
+| 4 | agent code review | 2 (medium) the small-scale test required two fourth-reader scans in 3 s | Fixed (commit "item 4 review fixes"): one |
+| 4 | agent code review | 3 (medium) `column_counters` included the untimed runs and summed the queries | Fixed: per timed query |
+| 4 | agent code review | 4 (low) the settle check left the key tree's level 0 out | Fixed: both trees |
+| 4 | agent code review | 5 (low) four copies of the range-matching loop | Fixed: `versions_in` |
+| 4 | agent code review | 6 (low) two `--storage` parsers | Fixed: `nexdb_bench::parse_storage` |
+| 4 | agent code review | 7 (low) conditional column block settings in `process_kill` | Fixed: set unconditionally (only column blocks read them) |
+| 4 | agent code review | 8 (low) two partial storage asserts | Fixed: one comparison with the expected storage |
+| 4 | agent code review | 9 (low) a polling pause | Fixed: one sleep |
+| 4 | agent code review | 10 (low) row-tree bytes counted at two install sites | Not changed: flush and compaction installs are the only sites that count run bytes |
 | 3a, 3b | agent code review | L3 (low) `candidate()` cloned the slot list per candidate | Fixed: disjoint field borrows |
 | 3a, 3b | agent code review | L4 (low) the column-table rule repeated in three planner places | Fixed: `full_scan(def, conjuncts)` |
 | 3a, 3b | agent code review | L5 (low) `values_unchecked` indirection in `view.rs` | Fixed: removed; `value_of` kept as the public per-column read |
