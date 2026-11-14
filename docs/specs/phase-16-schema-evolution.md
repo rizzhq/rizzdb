@@ -61,8 +61,12 @@ Every measured criterion carries an estimate made before implementation (13b ret
 6. **Crash safety.** A `SimVfs` crash at every operation of a DDL commit, of a checkpoint after
    DDL, of a compaction that removes dropped data, and of a recovery that replays DDL in the
    WAL tail (spilling into an LSM and a column table) recovers to the model; the crash loop
-   `nexdb-experiment crash --storage column --iterations 20` with the DDL steps passes 20/20
-   for seeds 1–3.
+   `nexdb-experiment crash --storage column --iterations 20` (without DDL steps) still passes
+   20/20 for seeds 1–3. *Amended in item 4* (decision log row 26): the crash loop's model
+   comparison stores fixed-shape rows, so DDL steps there would rewrite its checker; the DDL
+   crash coverage is the SimVfs crash at every operation of `ADD`, commits at the new schema,
+   a flush, `DROP` and a checkpoint on LSM and column tables (each recovery checked, written
+   to and recovered again) and the differential's reopens.
 7. **No regression.** Every existing test passes, also with `NEXDB_LSM_TINY=1` and
    `NEXDB_STORAGE=column`; a DDL commit's lock holds are bounded (`tests/work_bound.rs` with
    DDL between commits: every class but `Commit` within its `N`, the work bound of ADR 0019);
@@ -521,7 +525,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer
 | 2a | Reading paths: `Txn` conform with stored `prev.len`, `Row::slot` at every positional site and the `check-disallowed.sh` rule, the `.tbl` reader, query binding (live slots, `SELECT *`, `table_columns_scan`), `ColumnInUse`, the reference authority; `columnar_tables` refuses `ADD` | Exit 3 (reference, row interface), 5 | 1 | Reviewed | commit "Phase 16 item 2a"; review: commit "item 2a review fixes" |
 | 2b | LSM: `SchemaSnapshot`, `schema_changed` and `alter_table`, memtable generations, the durability rule (uninstalled installs, no nulling, the checkpoint request), column-format rule changes (C2, zones, charge, C8, C13, writer block closing, missing-slot defaults in `colscan`) | Exit 3 (LSM, column), 6 (the must-fail crash test) | 2a | Reviewed | commit "Phase 16 items 2b and 3"; review fixes |
 | 3 | Data removal: `Compaction::dropped`, the horizon rule, `Engine::lsm_compact_all` | Exit 4 (functional) | 2b | Reviewed | commit "Phase 16 items 2b and 3"; review fixes |
-| 4 | Model and suites: DDL ops in the model and history generator (rename any column, drop `payload` or a column added earlier: the history's projection and index use id, category, value), the differential suites (txn, query, index), crash at every operation, the crash loop's DDL steps, `work_bound` with DDL, mixed storages | Exit 2, 6 (SimVfs), 7 | 2b, 3 | Pending | |
+| 4 | Model and suites: DDL ops in the model and history generator (rename any column, drop `payload` or a column added earlier: the history's projection and index use id, category, value), the differential suites (txn, query, index), crash at every operation, the crash loop's DDL steps, `work_bound` with DDL, mixed storages | Exit 2, 6 (SimVfs), 7 | 2b, 3 | Implemented | commits "Phase 16 item 4 (part 1)", "Phase 16 item 4" |
 | 5 | `drop-column` experiment; first measurement with the estimate comparison; campaign (crash loop × seeds 1–3); final measurements ×3; results file; ADR 0020 accepted (its "segments and runs record their schema version" amended: runs and representation files record the slot count `schema_columns`, the drop state lives in the catalog); retro, P1 plan, README | Exit 4, 6, 7 measured; phase closed | 4 | Pending | |
 
 ## Implementation notes
@@ -589,6 +593,18 @@ is an in-place GC rewrite of every run of a level (never a trivial move);
 1… in place (outputs split at the run target), re-planning a stale install;
 `Engine::lsm_compact_all` runs it (the key tree holds no row values).
 `testing::lsm_run_rows` reads every stored put of the durable manifest's row-tree runs.
+
+**Item 4** (model and suites). The model versions definitions, conforms reads, raises
+`SchemaChanged` after the conflict checks (the engine's order) and binds queries at the
+snapshot; the history generator's `ddl_ratio` draws `AlterItems` (add, rename, drop of
+`payload` and added columns; rows built for the writer's definition by
+`RowSpec::to_row_for`); `HistoryTarget::{table_def, alter_table}` default to "no DDL". Suites:
+the txn differential with DDL on reference, LSM and column tables and a reopen (300 seeds
+each; > 100 DDL ops and > 10 `SchemaChanged` asserted); the query differential with DDL on
+every path (900 histories); `ddl_crashed_at_every_operation`; `work_bound`'s
+`ddl_holds_are_bounded` (LSM and column, with a reopen); the engine target's index cross-check
+reads every slot of the snapshot's definition. The crash loop keeps no DDL steps (exit 6
+amended, decision log row 26).
 
 ## Review log
 

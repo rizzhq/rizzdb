@@ -641,3 +641,173 @@ fn compaction_removes_dropped_data_past_the_horizon() {
         assert_eq!(e.begin_read_only().scan(t).unwrap().len(), 50);
     }
 }
+
+/// Code review of items 2b and 3 (finding 3): a drop made durable before a reopen is removed
+/// by a rewrite after it (the opening definition's drops are durable).
+#[test]
+fn a_drop_before_a_reopen_is_removed_after_it() {
+    let cfg = EngineConfig {
+        row_storage: RowStorage::Column,
+        lsm: nexdb_txn::LsmConfig::tiny(),
+        ..EngineConfig::default()
+    };
+    let vfs = SimVfs::new(11);
+    let shared_vfs = shared(&vfs);
+    let e = Engine::create(shared_vfs.clone(), cfg.clone()).unwrap();
+    let (t, _) = e.create_table(table()).unwrap();
+    for k in 0..30 {
+        let mut tx = e.begin();
+        tx.insert(
+            t,
+            Row::new(vec![Value::Int64(k), Value::text("a"), Value::Int64(k)]),
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+    e.checkpoint_flushing().unwrap();
+    e.drop_column(t, ColumnId::new(2)).unwrap();
+    e.checkpoint_flushing().unwrap();
+    drop(e);
+    let e = Engine::open(shared_vfs.clone(), cfg).unwrap();
+    e.gc();
+    e.lsm_compact_all(t).unwrap();
+    e.checkpoint().unwrap();
+    let rows = nexdb_txn::testing::lsm_run_rows(&shared_vfs, t).unwrap();
+    assert!(!rows.is_empty());
+    assert!(
+        rows.iter().all(|r| r.values()[2] == Value::Null),
+        "no value left in the dropped slot"
+    );
+}
+
+/// Phase 16 exit criterion 6 (SimVfs): `ADD COLUMN`, commits at the new schema, a flush, a
+/// `DROP COLUMN` and a checkpoint, crashed at every operation, on LSM and column tables: every
+/// recovery opens (no C13 or invariant failure: the durability rule), holds every row of the
+/// fixture plus a prefix of the new ones, reads rows of its recovered definition's slot count,
+/// and a second recovery after a write at that definition and a checkpoint reads the same.
+#[test]
+fn ddl_crashed_at_every_operation() {
+    for storage in [RowStorage::Lsm, RowStorage::Column] {
+        let mut lsm = nexdb_txn::LsmConfig::tiny();
+        lsm.max_block_entries = 16;
+        lsm.column_block_bytes = 256;
+        let cfg = EngineConfig {
+            row_storage: storage,
+            lsm,
+            durable: nexdb_log::DurableConfig {
+                segment_size: 2_048,
+                ..nexdb_log::DurableConfig::default()
+            },
+            ..EngineConfig::default()
+        };
+        let fixture = || {
+            let vfs = SimVfs::new(12);
+            let e = Engine::create(shared(&vfs), cfg.clone()).unwrap();
+            let (t, _) = e.create_table(table()).unwrap();
+            for k in 0..30 {
+                let mut tx = e.begin();
+                tx.insert(
+                    t,
+                    Row::new(vec![Value::Int64(k), Value::text("a"), Value::Int64(k)]),
+                )
+                .unwrap();
+                tx.commit().unwrap();
+            }
+            e.checkpoint().unwrap();
+            for k in 30..40 {
+                let mut tx = e.begin();
+                tx.insert(
+                    t,
+                    Row::new(vec![Value::Int64(k), Value::text("b"), Value::Null]),
+                )
+                .unwrap();
+                tx.commit().unwrap();
+            }
+            (vfs, e, t)
+        };
+        let op = |e: &Engine, t: TableId| -> Result<(), Error> {
+            e.add_column(
+                t,
+                ColumnDef {
+                    name: "n".to_owned(),
+                    data_type: DataType::Int64,
+                    nullable: false,
+                },
+                Value::Int64(5),
+            )?;
+            for k in 100..110 {
+                let mut tx = e.begin();
+                tx.insert(
+                    t,
+                    Row::new(vec![
+                        Value::Int64(k),
+                        Value::text("c"),
+                        Value::Null,
+                        Value::Int64(k),
+                    ]),
+                )?;
+                tx.commit()?;
+            }
+            e.maintain_storage();
+            e.drop_column(t, ColumnId::new(2))?;
+            e.checkpoint()?;
+            Ok(())
+        };
+        let (vfs, e, t) = fixture();
+        let start = vfs.ops();
+        op(&e, t).unwrap();
+        let total = vfs.ops() - start;
+        drop(e);
+        assert!(total > 10, "{total} operations");
+        for k in 0..=total {
+            let (vfs, e, t) = fixture();
+            vfs.halt_after(k);
+            let _ = op(&e, t);
+            drop(e);
+            let crashed = vfs.crash(k);
+            let e = Engine::open(shared(&crashed), cfg.clone())
+                .unwrap_or_else(|err| panic!("{storage:?} op {k}: {err:?}"));
+            let check = |e: &Engine| {
+                let tx = e.begin_read_only();
+                let n = tx.table_def(t).unwrap().columns.len();
+                let rows = tx.scan(t).unwrap();
+                let keys: Vec<i64> = rows
+                    .iter()
+                    .map(|(_, r)| {
+                        assert_eq!(r.values().len(), n, "{storage:?} op {k}");
+                        let Value::Int64(key) = r.values()[0] else {
+                            panic!()
+                        };
+                        key
+                    })
+                    .collect();
+                let new: Vec<i64> = keys
+                    .iter()
+                    .copied()
+                    .filter(|x| (100..1_000).contains(x))
+                    .collect();
+                assert_eq!(&keys[..40], &(0..40).collect::<Vec<_>>()[..], "op {k}");
+                assert_eq!(
+                    new,
+                    (100..100 + new.len() as i64).collect::<Vec<_>>(),
+                    "op {k}"
+                );
+                (n, keys)
+            };
+            let (n, keys) = check(&e);
+            // A write at the recovered definition, a checkpoint, a second recovery.
+            let mut tx = e.begin();
+            let mut values = vec![Value::Int64(1_000), Value::text("d"), Value::Null];
+            if n == 4 {
+                values.push(Value::Int64(0));
+            }
+            tx.insert(t, Row::new(values)).unwrap();
+            tx.commit().unwrap();
+            e.checkpoint().unwrap();
+            drop(e);
+            let e = Engine::open(shared(&crashed), cfg.clone()).unwrap();
+            let (_, again) = check(&e);
+            assert_eq!(again.len(), keys.len() + 1, "{storage:?} op {k}");
+        }
+    }
+}
