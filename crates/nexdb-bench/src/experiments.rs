@@ -2660,7 +2660,7 @@ pub fn column_scan(rows: i64, seed: u64) -> ColumnScanReport {
 }
 
 /// One side of [`drop_column`].
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct DropColumnSide {
     /// `Lsm` or `Column`.
     pub storage: String,
@@ -2668,76 +2668,90 @@ pub struct DropColumnSide {
     pub row_run_bytes: (u64, u64),
     /// After / before.
     pub ratio: f64,
-    /// Puts in the row-tree runs after the drop's rewrite, and those holding a payload value
+    /// Puts in the row-tree runs holding a payload value before the drop (the check's
+    /// baseline, expected > 0), puts after the drop's rewrite, and those still holding one
     /// (expected 0).
-    pub puts: (usize, usize),
+    pub puts: (usize, usize, usize),
     /// Time of the drop's rewrite (`lsm_compact_all`).
     pub rewrite: Duration,
 }
 
-/// The data-removal measurement (Phase 16 exit criterion 4): the L1 table loaded, flushed and
-/// rewritten (`lsm_compact_all`), its row-tree bytes; `DROP COLUMN payload`, a flushing
-/// checkpoint, a GC and the rewrite again, the bytes after; every put of the runs read back to
-/// check that no payload value is left. LSM and column tables, the same seed.
+/// The same forced rewrite before and after the drop (code review of item 5): a flushing
+/// checkpoint, GC, the storage settled, `lsm_compact_all`, a checkpoint; returns the row-tree
+/// bytes and the rewrite's time.
+fn rewrite_settled(engine: &Engine) -> (u64, Duration) {
+    engine.checkpoint_flushing().expect("flushing checkpoint");
+    engine.gc();
+    settle_storage(engine);
+    let started = Instant::now();
+    engine.lsm_compact_all(ITEMS).expect("rewrite");
+    let took = started.elapsed();
+    engine.checkpoint().expect("checkpoint");
+    (
+        engine
+            .lsm_status(ITEMS)
+            .expect("an LSM table")
+            .row_run_bytes,
+        took,
+    )
+}
+
+/// The data-removal measurement (Phase 16 exit criterion 4): the L1 table loaded and rewritten
+/// (`rewrite_settled`), its row-tree bytes; `DROP COLUMN payload` and the same rewrite, the
+/// bytes after; the stored puts read back (with the engine dropped) before and after to check
+/// that payload values existed and none is left. LSM and column tables, the same seed.
 ///
 /// # Panics
 ///
-/// On engine errors, or a payload value left in a run.
+/// On engine errors, a payload value left in a run, or no payload value before the drop.
 pub fn drop_column(rows: i64, seed: u64) -> Vec<DropColumnSide> {
     let mut out = Vec::new();
+    let payload = crate::data::items_table()
+        .columns
+        .iter()
+        .position(|c| c.name == "payload")
+        .expect("items has a payload column");
+    let column = nexdb_core::ColumnId::new(u16::try_from(payload).expect("fits"));
+    let holding = |rows: &[nexdb_core::Row]| {
+        rows.iter()
+            .filter(|r| r.values().get(payload).is_some_and(|v| *v != Value::Null))
+            .count()
+    };
     for storage in [nexdb_txn::RowStorage::Lsm, nexdb_txn::RowStorage::Column] {
         let vfs = Arc::new(SimVfs::new(seed));
         let shared: Arc<dyn nexdb_log::Vfs> = vfs.clone();
+        let config = |executor: &Arc<ThreadExecutor>| nexdb_txn::EngineConfig {
+            row_storage: storage,
+            ..engine_config(Some(executor.clone()))
+        };
         let executor = ThreadExecutor::new();
-        let engine = Engine::create(
-            shared.clone(),
-            nexdb_txn::EngineConfig {
-                row_storage: storage,
-                ..engine_config(Some(executor.clone()))
-            },
-        )
-        .expect("create");
+        let engine = Engine::create(shared.clone(), config(&executor)).expect("create");
         engine
             .create_table(crate::data::items_table())
             .expect("table");
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
         drop(crate::data::load(&engine, &mut rng, &Zipf::default(), rows, 1_000).expect("load"));
-        engine.gc();
-        engine.checkpoint_flushing().expect("flushing checkpoint");
-        settle_storage(&engine);
-        engine.lsm_compact_all(ITEMS).expect("rewrite");
-        engine.checkpoint().expect("checkpoint");
-        let before = engine
-            .lsm_status(ITEMS)
-            .expect("an LSM table")
-            .row_run_bytes;
-        engine
-            .drop_column(ITEMS, nexdb_core::ColumnId::new(3))
-            .expect("drop payload");
-        engine.checkpoint_flushing().expect("flushing checkpoint");
-        engine.gc();
-        let started = Instant::now();
-        engine.lsm_compact_all(ITEMS).expect("rewrite");
-        let rewrite = started.elapsed();
-        engine.checkpoint().expect("checkpoint");
-        let after = engine
-            .lsm_status(ITEMS)
-            .expect("an LSM table")
-            .row_run_bytes;
-        let puts = nexdb_txn::testing::lsm_run_rows(&shared, ITEMS).expect("run rows");
-        let left = puts
-            .iter()
-            .filter(|r| r.values().get(3).is_some_and(|v| *v != Value::Null))
-            .count();
-        assert_eq!(left, 0, "{storage:?}: payload values left in the runs");
+        let (before, _) = rewrite_settled(&engine);
         drop(engine);
         assert!(executor.panics().is_empty(), "{:?}", executor.panics());
+        // Runs are read with no engine running (no install can retire them meanwhile).
+        let baseline = holding(&nexdb_txn::testing::lsm_run_rows(&shared, ITEMS).expect("runs"));
+        assert!(baseline > 0, "{storage:?}: payload values before the drop");
+        let executor = ThreadExecutor::new();
+        let engine = Engine::open(shared.clone(), config(&executor)).expect("reopen");
+        engine.drop_column(ITEMS, column).expect("drop payload");
+        let (after, rewrite) = rewrite_settled(&engine);
+        drop(engine);
+        assert!(executor.panics().is_empty(), "{:?}", executor.panics());
+        let puts = nexdb_txn::testing::lsm_run_rows(&shared, ITEMS).expect("runs");
+        let left = holding(&puts);
+        assert_eq!(left, 0, "{storage:?}: payload values left in the runs");
         #[allow(clippy::cast_precision_loss)]
         out.push(DropColumnSide {
             storage: format!("{storage:?}"),
             row_run_bytes: (before, after),
             ratio: after as f64 / before.max(1) as f64,
-            puts: (puts.len(), left),
+            puts: (baseline, puts.len(), left),
             rewrite,
         });
     }

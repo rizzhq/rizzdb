@@ -290,12 +290,14 @@ fn column_scan_completes_at_small_scale() {
 }
 
 /// Phase 16 item 5: the `drop-column` experiment at small scale: the dropped column's data
-/// leaves the runs of both storages and the row tree shrinks.
+/// leaves the runs of both storages, and the row tree shrinks within the spec's targets
+/// (LSM ≤ 0.95×, column ≤ 0.75×).
 #[test]
 fn drop_column_completes_at_small_scale() {
     for side in nexdb_bench::experiments::drop_column(30_000, 1) {
-        assert_eq!(side.puts.1, 0, "{side:?}");
-        assert!(side.puts.0 > 0, "{side:?}");
-        assert!(side.ratio < 1.0, "{side:?}");
+        assert!(side.puts.0 > 0 && side.puts.1 > 0, "{side:?}");
+        assert_eq!(side.puts.2, 0, "{side:?}");
+        let target = if side.storage == "Column" { 0.75 } else { 0.95 };
+        assert!(side.ratio <= target, "{side:?}");
     }
 }
