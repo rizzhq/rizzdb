@@ -413,19 +413,13 @@ pub struct ColumnChunk {
     pub more: bool,
 }
 
-/// The `ColumnId` of slot position `c`.
-fn slot_id(c: usize) -> ColumnId {
-    ColumnId::new(u16::try_from(c).expect("slot count fits u16"))
-}
-
 /// The default [`Authority::column_scan`]: `scan_chunk` then projection and filtering.
 struct ChunkedColumnScan<'a, A: Authority + ?Sized> {
     authority: &'a A,
     ts: Timestamp,
     /// Phase 16: the reader's definition, for stored rows of older shapes (`Row::slot`).
     def: TableDef,
-    types: Vec<nexdb_core::DataType>,
-    columns: Vec<usize>,
+    columns: Vec<ColumnId>,
     filter: Option<nexdb_core::ValueRange>,
     after: Option<RowId>,
     done: bool,
@@ -437,7 +431,7 @@ impl<A: Authority + ?Sized> ColumnScan for ChunkedColumnScan<'_, A> {
         let mut out: Vec<nexdb_core::Column> = self
             .columns
             .iter()
-            .map(|c| nexdb_core::Column::empty(self.types[*c]))
+            .map(|c| nexdb_core::Column::empty(self.def.columns[c.index()].data_type))
             .collect();
         let mut row_ids = Vec::new();
         if !self.done {
@@ -450,7 +444,7 @@ impl<A: Authority + ?Sized> ColumnScan for ChunkedColumnScan<'_, A> {
                 }
                 row_ids.push(*id);
                 for (col, c) in out.iter_mut().zip(&self.columns) {
-                    col.push(row.slot(&self.def, slot_id(*c)));
+                    col.push(row.slot(&self.def, *c));
                 }
             }
             self.after = chunk.resume_after;
@@ -611,13 +605,12 @@ pub trait Authority: Send + Sync {
         columns: &[ColumnId],
         filter: Option<&nexdb_core::ValueRange>,
     ) -> Result<Box<dyn ColumnScan + 'a>> {
-        let positions = column_scan_args(def, columns, filter)?;
+        column_scan_args(def, columns, filter)?; // the checks
         Ok(Box::new(ChunkedColumnScan {
             authority: self,
             ts,
             def: def.clone(),
-            types: def.columns.iter().map(|c| c.data_type).collect(),
-            columns: positions,
+            columns: columns.to_vec(),
             filter: filter.cloned(),
             after: None,
             done: false,

@@ -26,15 +26,18 @@ echo "check-disallowed: ok ($flagged/$expected methods and types flagged)"
 # Phase 16 (spec, "Reading paths"): positional slot reads of rows in nexdb-txn and nexdb-query
 # go through `Row::slot` / `Row::get_or`, which read rows stored under older definitions;
 # `.values()[` is allowed only on a line marked `// slot: <why the row has the slot>` (or the
-# line after such a marker). Test code (test files and the code after a file's first top-level
-# `#[cfg(test)]` or `#[cfg(all(test, …))]`) is exempt.
+# line after such a marker). Test code (test files and an inline `#[cfg(test)]` /
+# `#[cfg(all(test, …))]` module, to the end of the file) is exempt.
 slot_violations=$(
   find "$root/crates/nexdb-txn/src" "$root/crates/nexdb-query/src" -name '*.rs' \
     ! -name '*tests.rs' ! -name '*_loom.rs' -print0 |
     xargs -0 awk '
-      FNR == 1 { done = 0; marked = 0 }
-      /^#\[cfg\((all\()?test/ { done = 1 }
+      FNR == 1 { done = 0; marked = 0; cfg = 0 }
       done { next }
+      cfg && /^#\[/ { next }
+      cfg && /^(pub(\(crate\))? )?mod [a-z_0-9]+ \{/ { done = 1; next }
+      { cfg = 0 }
+      /^#\[cfg\((all\()?test/ { cfg = 1; next }
       /\/\/ slot:/ { if ($0 ~ /\.values\(\)\[/) { marked = 0; next } marked = 1; next }
       /\.values\(\)\[/ { if (!marked) print FILENAME ":" FNR ": " $0 }
       { marked = 0 }

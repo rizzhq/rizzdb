@@ -378,3 +378,67 @@ fn every_read_path_conforms_rows_to_the_snapshot() {
         4
     );
 }
+
+/// Code review of item 2a (finding 7): `DROP COLUMN` on an LSM table (entries runs and the
+/// memtable): the table-columns scan, with the filter column appended to the requested ones,
+/// reads `Null` in the dropped slot from the drop on and the stored values before it.
+#[test]
+fn an_lsm_table_reads_a_dropped_slot_as_null() {
+    use nexdb_core::ValueRange;
+    use std::ops::Bound;
+    let cfg = EngineConfig {
+        row_storage: RowStorage::Lsm,
+        lsm: nexdb_txn::LsmConfig::tiny(),
+        ..EngineConfig::default()
+    };
+    let e = Engine::create(Arc::new(SimVfs::new(7)), cfg).unwrap();
+    let (t, _) = e.create_table(table()).unwrap();
+    for k in 0..40 {
+        let mut tx = e.begin();
+        tx.insert(
+            t,
+            Row::new(vec![
+                Value::Int64(k),
+                Value::text("a"),
+                Value::Int64(100 + k),
+            ]),
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        if k == 30 {
+            e.maintain_storage();
+            e.checkpoint().unwrap();
+        }
+    }
+    assert!(
+        e.lsm_status(t).unwrap().row_runs.iter().sum::<usize>() > 0,
+        "rows in runs"
+    );
+    let before = e.begin_read_only();
+    e.drop_column(t, ColumnId::new(2)).unwrap();
+    let after = e.begin_read_only();
+    let filter = ValueRange {
+        column: ColumnId::new(1),
+        lower: Bound::Included(Value::text("a")),
+        upper: Bound::Included(Value::text("a")),
+    };
+    let read = |tx: &nexdb_txn::Txn<'_>| {
+        tx.scan_table_columns(t, &[ColumnId::ZERO, ColumnId::new(2)], Some(&filter))
+            .unwrap()
+            .rows()
+    };
+    let old = read(&before);
+    assert_eq!(old.len(), 40);
+    assert!(
+        old.iter().all(|(_, v)| v[1] != Value::Null),
+        "values before the drop"
+    );
+    let new = read(&after);
+    assert_eq!(new.len(), 40);
+    assert!(
+        new.iter().all(|(_, v)| v[1] == Value::Null),
+        "Null from the drop on"
+    );
+    let (_, row) = after.get_by_pk(t, &Value::Int64(5)).unwrap().unwrap();
+    assert_eq!(row.values()[2], Value::Null);
+}

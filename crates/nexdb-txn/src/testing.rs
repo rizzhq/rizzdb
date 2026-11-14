@@ -743,7 +743,10 @@ pub fn check_derived_files_with(
                     .get(&def.table)
                     .into_iter()
                     .flatten()
-                    .map(|(id, (_, row))| (*id, crate::projection::project(&def.columns, row)))
+                    .map(|(id, (_, row))| {
+                        let values = def.columns.iter().map(|c| row.slot(table, *c).clone());
+                        (*id, values.collect())
+                    })
                     .collect();
                 let segment = &loaded.segment;
                 let actual: Vec<(RowId, Vec<nexdb_core::Value>)> = (0..segment.len())
