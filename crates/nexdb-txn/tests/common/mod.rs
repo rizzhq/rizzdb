@@ -216,14 +216,13 @@ impl<'e> HistoryTarget for EngineTarget<'e> {
     ) -> Result<Vec<(RowId, Row)>, Error> {
         if self.index_covers(txn.snapshot().read_ts) {
             let rows = txn.index_lookup(ITEMS_INDEX, category)?;
-            // The batch form agrees (Phase 7c): all four columns, from a covering projection
-            // of all of them if there is one, else the row store.
-            let all = [
-                ColumnId::ZERO,
-                ColumnId::new(1),
-                ColumnId::new(2),
-                ColumnId::new(3),
-            ];
+            // The batch form agrees (Phase 7c): every slot of the snapshot's definition
+            // (Phase 16: four before any `ADD COLUMN`), from a covering projection of all of
+            // them if there is one, else the row store.
+            let slots = txn.table_def(TableId::ZERO)?.columns.len();
+            let all: Vec<ColumnId> = (0..slots)
+                .map(|c| ColumnId::new(u16::try_from(c).unwrap()))
+                .collect();
             let batch = txn.index_scan(ITEMS_INDEX, category, &all)?;
             let expected: Vec<_> = rows
                 .iter()

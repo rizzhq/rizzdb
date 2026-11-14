@@ -295,6 +295,60 @@ fn queries_match_the_reference_on_column_tables() {
     }
 }
 
+/// Phase 16 exit criterion 2: query histories with `ADD`, `RENAME` and `DROP COLUMN` of
+/// `items` (payload and added columns): every query binds names and `SELECT *` at its
+/// snapshot's definition and equals the reference evaluator on every path, on reference, LSM
+/// and column tables.
+#[test]
+fn queries_match_the_reference_across_schema_changes() {
+    let cfg = HistoryConfig {
+        gc_ratio: 0.05,
+        projection_ratio: 0.2,
+        index_ratio: 0.2,
+        query_ratio: 0.3,
+        ddl_ratio: 0.04,
+        ..HistoryConfig::default()
+    };
+    let stats = Rc::new(RefCell::new(Stats::default()));
+    for storage in [
+        nexdb_txn::RowStorage::Reference,
+        nexdb_txn::RowStorage::Lsm,
+        nexdb_txn::RowStorage::Column,
+    ] {
+        seed::for_each_seed(300, |s| {
+            let ops = generate(s, &cfg);
+            let expected = execute(&mut Model::new(), &ops);
+            let engine_config = EngineConfig {
+                row_storage: storage,
+                ..config()
+            };
+            let engine = Engine::create(Arc::new(SimVfs::new(s)), engine_config).unwrap();
+            let mut target = common::EngineTarget::new(&engine);
+            let st = stats.clone();
+            let e = &engine;
+            target.query_hook = Some(Box::new(move |txn, q| {
+                run_query(e, txn, q, &mut st.borrow_mut())
+            }));
+            let actual = execute(&mut target, &ops);
+            for (i, (a, b)) in actual.iter().zip(&expected).enumerate() {
+                if let Err(m) = result_matches(b, a) {
+                    panic!("{storage:?} seed {s} op {i}: {:?}: {m}", ops[i]);
+                }
+            }
+        });
+    }
+    let st = stats.borrow();
+    eprintln!("{st:#?}");
+    if seed::env_seed().is_none() {
+        assert!(st.queries > 1_000, "queries: {}", st.queries);
+        assert!(
+            st.errors > 10,
+            "queries failing to bind after a rename or drop: {}",
+            st.errors
+        );
+    }
+}
+
 /// Phase 8 exit criterion 3, query layer: on insert-only histories with `items` on the
 /// append-only columnar test authority, every query equals the reference evaluator on every
 /// path, including the automatic fallback to the authority.

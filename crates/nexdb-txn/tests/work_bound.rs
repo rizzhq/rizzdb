@@ -628,3 +628,74 @@ fn read_everything_lsm(e: &Engine) {
         .unwrap();
     assert_eq!(columns.len(), ROWS as usize);
 }
+
+/// Phase 16 exit criterion 7: DDL between commits of an LSM and a column table (`ADD COLUMN`
+/// freezing a non-empty memtable into a new generation, `DROP COLUMN`, a rename), with
+/// flushes, compactions, checkpoints and a reopen: every hold but `Commit` stays within N.
+#[test]
+fn ddl_holds_are_bounded() {
+    use nexdb_txn::{LsmConfig, RowStorage};
+    for storage in [RowStorage::Lsm, RowStorage::Column] {
+        let config = EngineConfig {
+            lock_stats: true,
+            row_storage: storage,
+            lsm: LsmConfig {
+                memory_budget: 1 << 20,
+                block_bytes: 512,
+                run_target_bytes: 8 << 10,
+                level_base_bytes: 16 << 10,
+                l0_trigger: 2,
+                memtable_bytes: Some(16 << 10),
+                max_block_entries: 16,
+                column_block_bytes: 512,
+                ..LsmConfig::default()
+            },
+            ..EngineConfig::default()
+        };
+        let vfs = SimVfs::new(10);
+        let e = Engine::create(Arc::new(vfs.clone()), config.clone()).unwrap();
+        e.create_table(items()).unwrap();
+        let mut ids = Vec::new();
+        for chunk in 0..ROWS / 100 + 1 {
+            let mut tx = e.begin();
+            for k in chunk * 100..((chunk + 1) * 100).min(ROWS) {
+                ids.push(tx.insert(T, row(k, 0)).unwrap());
+            }
+            tx.commit().unwrap();
+        }
+        e.add_column(
+            T,
+            ColumnDef {
+                name: "n".to_owned(),
+                data_type: DataType::Int64,
+                nullable: true,
+            },
+            Value::Int64(1),
+        )
+        .unwrap();
+        e.rename_column(T, ColumnId::new(1), "category").unwrap();
+        for (c, batch) in ids.chunks(200).enumerate() {
+            let mut tx = e.begin();
+            for (i, id) in batch.iter().enumerate() {
+                let k = i64::try_from(c * 200 + i).unwrap();
+                let mut values = row(k, 1).values().to_vec();
+                values.push(Value::Int64(k));
+                tx.update(T, *id, Row::new(values)).unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        e.maintain_storage();
+        e.drop_column(T, ColumnId::new(2)).unwrap();
+        e.checkpoint().unwrap();
+        e.maintain_storage();
+        e.gc();
+        e.checkpoint().unwrap();
+        assert_eq!(e.begin_read_only().scan(T).unwrap().len(), ROWS as usize);
+        assert_lsm_bounded(&e, true);
+        drop(e);
+        let e = Engine::open(Arc::new(vfs), config).unwrap();
+        assert_eq!(e.begin_read_only().scan(T).unwrap().len(), ROWS as usize);
+        e.maintain_storage();
+        assert_lsm_bounded(&e, false);
+    }
+}
