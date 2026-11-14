@@ -1,6 +1,7 @@
 # 0020. Stable column identifiers and schema evolution
 
-- **Status:** Accepted (stable column identifier part, Phase 8; schema evolution pending Phase 16)
+- **Status:** Accepted (stable column identifier part, Phase 8; schema evolution, Phase 16,
+  2026-11-14)
 - **Date:** 2026-11-02
 - **Phase / spec:** P1 (RFC 0001 section 8.8, question 9)
 - **Related:** amends ADR 0002, 0012; ADR 0004
@@ -48,3 +49,14 @@ introduces.
 A column-format run block records its slot count; a run may hold blocks of different slot
 counts, and a reader returns a slot missing from a block as the column's default (defined with
 the DDL part in Phase 16). NOT NULL applies to the slots a block holds.
+
+## Amendment note (Phase 16 spec, 2026-11-14)
+
+Accepted as specified in the [Phase 16 spec](../specs/phase-16-schema-evolution.md), with:
+runs and representation files record their slot count (`schema_columns`) as the schema
+version, and the drop state lives in the catalog (`TableDef::evolution`); stored rows keep
+their slot count and readers conform them to their snapshot's definition; a column a
+projection or an index references cannot be dropped in P1 (`ColumnInUse`; no `DROP
+PROJECTION`/`DROP INDEX` yet); compaction removes a dropped column's data once the drop is
+durable and below the version horizon (no dedicated trigger); a writer whose snapshot predates
+an `ADD` or `DROP` of a table it put rows into fails with `SchemaChanged` (deletes do not).
