@@ -220,7 +220,6 @@ impl TableDef {
                 let c = ColumnId::new(u16::try_from(self.columns.len()).expect("checked"));
                 next.columns.push(column.clone());
                 next.evolution.defaults.insert(c, default.clone());
-                next.evolution.shape_version = version;
             }
             SchemaChange::RenameColumn { column, name } => {
                 if !live(*column) {
@@ -239,8 +238,10 @@ impl TableDef {
                     return invalid("the primary key column cannot be dropped".into());
                 }
                 next.evolution.dropped.insert(*column, ts);
-                next.evolution.shape_version = version;
             }
+        }
+        if change.changes_shape() {
+            next.evolution.shape_version = version;
         }
         Ok(next)
     }
@@ -297,14 +298,13 @@ impl TableDef {
             let column_id = ColumnId::new(u16::try_from(i).map_err(|_| Error::InvalidSchema {
                 message: "too many columns".to_owned(),
             })?);
-            if self.is_dropped(column_id) {
-                if !matches!(value, Value::Null) {
-                    return Err(Error::TypeMismatch { column: column_id });
-                }
-                continue;
+            if self.is_dropped(column_id) && !matches!(value, Value::Null) {
+                return Err(Error::TypeMismatch { column: column_id });
             }
             match value.data_type() {
-                None if !column.nullable => return Err(Error::NullViolation { column: column_id }),
+                None if !self.accepts_null(column_id) => {
+                    return Err(Error::NullViolation { column: column_id });
+                }
                 Some(t) if t != column.data_type => {
                     return Err(Error::TypeMismatch { column: column_id });
                 }
@@ -656,6 +656,22 @@ mod tests {
         ] {
             assert!(d4.evolve(&bad, Timestamp::new(7), 5).is_err(), "{bad:?}");
         }
+        // Names bind to live slots: a dropped name is unknown, a reused name binds the new slot.
+        use crate::query::Query;
+        let bind = |def: &TableDef, name: &str| {
+            Query::table("items")
+                .select([name])
+                .bind(def)
+                .map(|q| q.select)
+        };
+        assert!(matches!(
+            bind(&d4, "cat"),
+            Err(Error::UnknownColumnName { .. })
+        ));
+        let d5 = d4.evolve(&reuse, Timestamp::new(7), 5).unwrap();
+        assert_eq!(bind(&d5, "cat").unwrap(), vec![ColumnId::new(4)]);
+        let all = Query::table("items").bind(&d5).unwrap().select;
+        assert_eq!(all.len(), 4, "SELECT * skips the dropped slot: {all:?}");
         // Representations on a dropped slot are rejected.
         let p = ProjectionDef {
             id: ProjectionId::new(0),

@@ -294,6 +294,14 @@ impl DurableState {
         w.u64(self.next_txn_id.get());
         w.len(self.tables.len());
         for t in self.tables.values() {
+            // The P0 format has no schema evolution (P0 has no ALTER); P1 writes no P0
+            // checkpoint outside tests.
+            assert_eq!(
+                t.def.evolution,
+                nexdb_core::Evolution::default(),
+                "a P0 checkpoint cannot record table {}'s schema changes",
+                t.def.id
+            );
             put_table_def(w, &t.def);
             w.u64(t.created_at.get());
             w.u64(t.next_sequence);

@@ -609,7 +609,16 @@ impl TableFileReader {
                     if let Err(e) = self.header.check_row(self.last, row_id, ts) {
                         return Err(self.fail(format!("row {row_no}: {e}")));
                     }
-                    if let Err(e) = self.def.check_row(&row) {
+                    // Phase 16: a row stored before an ADD is short and one stored before a
+                    // DROP holds a value in the dropped slot; checked as the definition reads it.
+                    if row.values().len() > self.def.columns.len() {
+                        return Err(self.fail(format!(
+                            "row {row_no}: {row_id:?}: {} values, the table has {} slots",
+                            row.values().len(),
+                            self.def.columns.len()
+                        )));
+                    }
+                    if let Err(e) = self.def.check_row(&self.def.conform(&row)) {
                         return Err(self.fail(format!("row {row_no}: {row_id:?}: {e}")));
                     }
                     self.rows += 1;

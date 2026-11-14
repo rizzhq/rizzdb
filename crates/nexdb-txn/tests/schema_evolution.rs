@@ -145,6 +145,68 @@ fn schema_changed_fails_straddling_writers_only() {
     assert_eq!(added.commit(), Err(Error::SchemaChanged { table: t }));
 }
 
+/// Code review of item 1 (finding 1): rows stored before an `ADD` (short) and before a `DROP`
+/// (a value in the dropped slot) load from a checkpoint's table file.
+#[test]
+fn old_rows_load_from_a_checkpoint_after_ddl() {
+    let vfs = SimVfs::new(4);
+    let e = Engine::create(shared(&vfs), reference()).unwrap();
+    let (t, _) = e.create_table(table()).unwrap();
+    let mut tx = e.begin();
+    for k in 0..5 {
+        tx.insert(
+            t,
+            Row::new(vec![Value::Int64(k), Value::text("a"), Value::Int64(k)]),
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+    e.add_column(
+        t,
+        ColumnDef {
+            name: "n".to_owned(),
+            data_type: DataType::Int64,
+            nullable: false,
+        },
+        Value::Int64(7),
+    )
+    .unwrap();
+    e.drop_column(t, ColumnId::new(2)).unwrap();
+    e.checkpoint().unwrap();
+    drop(e);
+    let e = Engine::open(shared(&vfs), reference()).unwrap();
+    assert_eq!(e.begin_read_only().scan(t).unwrap().len(), 5);
+}
+
+/// Code review of item 1 (finding 5): a delete-only writer straddling an `ADD` commits.
+#[test]
+fn a_delete_only_writer_survives_an_add() {
+    let e = Engine::create(Arc::new(SimVfs::new(5)), reference()).unwrap();
+    let (t, _) = e.create_table(table()).unwrap();
+    let mut tx = e.begin();
+    let id = tx
+        .insert(
+            t,
+            Row::new(vec![Value::Int64(1), Value::text("a"), Value::Null]),
+        )
+        .unwrap();
+    tx.commit().unwrap();
+    let mut deleter = e.begin();
+    deleter.delete(t, id).unwrap();
+    e.add_column(
+        t,
+        ColumnDef {
+            name: "n".to_owned(),
+            data_type: DataType::Bool,
+            nullable: true,
+        },
+        Value::Null,
+    )
+    .unwrap();
+    assert!(deleter.commit().unwrap().is_some());
+    assert!(e.begin_read_only().scan(t).unwrap().is_empty());
+}
+
 /// `ColumnInUse` for a column a projection or an index references; the other rules return
 /// `InvalidSchema` and change nothing.
 #[test]

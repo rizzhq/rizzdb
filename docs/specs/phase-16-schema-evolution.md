@@ -517,7 +517,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer
 
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
-| 1 | Catalog: `Evolution`, `SchemaChange`, `evolve`, `conform`, `check_row`/`validate` changes, `CatalogChange::AlterTable` and codec tags 3–5, meta and history per version, store fixes, `Engine::{add,rename,drop}_column`, `SchemaChanged`, `ColumnInUse`, replay and open | Exit 1; unit tests of 2 (store, history, `SchemaChanged`) | — | Implemented | commit "Phase 16 item 1" |
+| 1 | Catalog: `Evolution`, `SchemaChange`, `evolve`, `conform`, `check_row`/`validate` changes, `CatalogChange::AlterTable` and codec tags 3–5, meta and history per version, store fixes, `Engine::{add,rename,drop}_column`, `SchemaChanged`, `ColumnInUse`, replay and open | Exit 1; unit tests of 2 (store, history, `SchemaChanged`) | — | Reviewed | commit "Phase 16 item 1"; review: commit "item 1 review fixes" |
 | 2a | Reading paths: `Txn` conform with stored `prev.len`, `Row::slot` at every positional site and the `check-disallowed.sh` rule, the `.tbl` reader, query binding (live slots, `SELECT *`, `table_columns_scan`), `ColumnInUse`, the reference authority; `columnar_tables` refuses `ADD` | Exit 3 (reference, row interface), 5 | 1 | Pending | |
 | 2b | LSM: `SchemaSnapshot`, `schema_changed` and `alter_table`, memtable generations, the durability rule (uninstalled installs, no nulling, the checkpoint request), column-format rule changes (C2, zones, charge, C8, C13, writer block closing, missing-slot defaults in `colscan`) | Exit 3 (LSM, column), 6 (the must-fail crash test) | 2a | Pending | |
 | 3 | Data removal: `Compaction::dropped`, the horizon rule, `Engine::lsm_compact_all` | Exit 4 (functional) | 2b | Pending | |
@@ -570,5 +570,15 @@ nullability are item 2b's). `check_row` treats a dropped slot as one that must h
 | spec | agent review 3 | 16-23 (low) the assertion at `lsm.rs:2487` is the keep branch's, and an interleaving breaks it | Restated: every uninstalled run has `freeze_ts > C`; interleaving test |
 | spec | agent review 3 | 16-24 (low) durability as a flag misses a definition made durable before a later DDL; `dropped` described twice | `durable_through` timestamp; one rule (filter by `durable_through`) |
 | spec | agent review 3 | 16-25 (low) the extended request rule adds a checkpoint per DDL | Accepted and stated |
+| 1 | agent code review | 1 (high) the `.tbl` reader checked stored rows against the current definition: pre-`ADD` (short) and pre-`DROP` rows failed a reopen (`components.rs:612`) | Fixed (commit "item 1 review fixes"): arity at most the slots, `check_row` of the conformed row; test |
+| 1 | agent code review | 2 (high) `Query::bind` bound dropped slots and a reused name to the dropped slot (`query.rs:343`) | Fixed: live slots only, `SELECT *` over live slots; test |
+| 1 | agent code review | 3 (high) positional reads of short rows panic after a reference `ADD` (`exec.rs:49`, `reference.rs:83`, `index.rs:1517`, `projection.rs:329`) | Item 2a's scope ("Reading paths"); until then a reference `ADD` is reachable only through the engine API, which no suite drives before item 4 |
+| 1 | agent code review | 4 (medium) replay of commits in `(replay_from, checkpoint_ts]` across an `AlterTable` never signals the authority | Not changed: for LSM tables the open-time invariant of "Durability of a schema change" (item 2b) excludes it; a reference authority stores rows of any slot count and replay validates each record at its own version |
+| 1 | agent code review | 5 (medium) delete-only writers failed with `SchemaChanged` | Fixed: only puts count; test |
+| 1 | agent code review | 6 (low) `FullStateTarget::alter_table` ignored an unknown table | Fixed: `CheckpointCorrupted`, as the engine target |
+| 1 | agent code review | 7 (low) the P0 checkpoint encoding drops `evolution` | Fixed: asserted empty (the P0 format has no ALTER; P1 writes P0 checkpoints only in tests) |
+| 1 | agent code review | 8 (low) the engine repeats `validate_alter`'s checks | Not changed: the engine returns typed errors (`ColumnInUse`); the durable layer re-validates every record, as for every DDL |
+| 1 | agent code review | 9 (low) a change is evolved three times per record | Not changed: DDL is rare; the copies are of one definition |
+| 1 | agent code review | 10 (low) `changes_shape` and `accepts_null` unused | Fixed: `evolve` and `check_row` use them |
 
 ## Retro

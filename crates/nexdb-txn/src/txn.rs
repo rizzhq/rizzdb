@@ -1088,8 +1088,9 @@ impl<'e> Txn<'e> {
             // of the old slot count.
             if latest != self.snapshot.catalog_version {
                 let mut last = None;
-                for &(t, _) in self.writes.keys() {
-                    if last == Some(t) {
+                // Deletes carry no row, so only puts are exposed to a slot-count change.
+                for (&(t, _), op) in &self.writes {
+                    if last == Some(t) || matches!(op, WriteOp::Delete(..)) {
                         continue;
                     }
                     last = Some(t);

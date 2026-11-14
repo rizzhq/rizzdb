@@ -336,15 +336,11 @@ impl Query {
 
     /// Binds names and checks types against the table (ADR 0010: no implicit casts).
     pub fn bind(&self, table: &TableDef) -> Result<BoundQuery> {
+        // Phase 16: names bind to live slots only (a dropped name is free for reuse).
         let column = |name: &str| -> Result<(ColumnId, DataType)> {
             table
-                .columns
-                .iter()
-                .position(|c| c.name == name)
-                .map(|i| {
-                    let id = ColumnId::new(u16::try_from(i).expect("column count fits u16"));
-                    (id, table.columns[i].data_type)
-                })
+                .live_column_named(name)
+                .map(|id| (id, table.columns[id.index()].data_type))
                 .ok_or_else(|| Error::UnknownColumnName {
                     name: name.to_owned(),
                 })
@@ -382,7 +378,7 @@ impl Query {
             (Vec::new(), group_by, aggs)
         } else {
             let names: Vec<String> = if self.select.is_empty() {
-                table.columns.iter().map(|c| c.name.clone()).collect()
+                table.live_columns().map(|(_, c)| c.name.clone()).collect()
             } else {
                 self.select.clone()
             };
