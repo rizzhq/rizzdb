@@ -210,16 +210,17 @@ other. The order in the table is the default.
 Every P0/P1 figure ran on a 4-core cloud VM, almost all on `SimVfs`. For P2 the decision-grade
 host is **a cloud VM with a local NVMe SSD, created per run and deleted after**:
 
-- **Machine:** Google Compute Engine, an `n2-standard-8` or `c3-standard-8-lssd` with local SSD.
-  It can be compared with a `pd-balanced` or Hyperdisk volume, since a production e-shop may run
-  on network block storage.
+- **Machine:** `c3-standard-4-lssd` as a Spot VM (4 vCPU, 16 GB, Titanium local NVMe), with a
+  `pd-balanced` volume for comparison with network block storage; set up in
+  [bench-gcp.md](bench-gcp.md). Larger machines for scaling tests (Phases 20 and 27) only after
+  a discussion with the user; no ARM run (the user, 2026-11-14).
 - **Run flow:**
   1. A startup script clones a given commit, builds release binaries and runs the suite.
   2. The results and host metadata go to a Cloud Storage bucket.
   3. The VM shuts itself down and is then deleted.
 
   No SSH is needed: this session starts the VM and reads the bucket through `gcloud`/`gsutil`.
-- **Cost:** a few US dollars per run of ≈ 1–2 h.
+- **Cost:** about $0.10–0.30 per run; Phase 18 about $1–3.
 - **Hardware tiers:** local NVMe in the cloud has honest, fast fsync (no power-loss write-back
   cache to lie about). Consumer SSDs have slow honest fsync (milliseconds), and enterprise SSDs
   with power-loss protection are in the tens of µs. The plan reports the device's raw `fio`
