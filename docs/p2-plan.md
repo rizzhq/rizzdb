@@ -1,6 +1,6 @@
 # P2 plan — refactoring toward an HTAP e-shop engine
 
-- **Status:** Draft (2026-11-14), for the user's review. Phase numbering continues P1's.
+- **Status:** Approved (2026-11-14, decisions D1–D5 by the user). Phase numbering continues P1's.
 - **Inputs:** [P1 findings](experiments/p1-findings.md), [P1 review brief](p1-review-brief.md),
   the independent [architecture review](p2-architecture-review.md) (problems P1–P12 below refer to
   it).
@@ -29,7 +29,7 @@ filtered facets. SQL, joins, a server mode and backups follow in P3 on top of th
   Every later phase reports the e-shop benchmark against them.
 - **Delete before adding.** There are no users and no data to keep. Format 1, the P0 upgrade
   path and the full-state checkpoints go, and one storage remains a reference oracle used only
-  by tests. **(decision D2)**
+  by tests. (decision D2)
 - The development process is unchanged: a spec per phase, review rounds and the definition of
   done.
 
@@ -176,7 +176,7 @@ other. The order in the table is the default.
   - late materialization;
   - vectorized filters and aggregates over typed vectors.
 - **Projections retired:** resident projections go, replaced by column-primary tables plus
-  secondary indexes **(decision D4)**, unless Phase 18 shows a workload that needs them. The
+  secondary indexes (decision D4), unless Phase 18 shows a workload that needs them. The
   resident structures of `nexdb-column` are deleted, and the memtable delta log stays.
 
 ### Phase 26 — operations base
@@ -197,9 +197,9 @@ other. The order in the table is the default.
 
 ### Later (P3)
 
-- **Query engine:** a logical plan, streaming operators, hash join, then SQL. Evaluate
-  DataFusion and Arrow against the snapshot and coverage model before building our own
-  **(decision D3)**.
+- **Query engine:** a logical plan, streaming operators, hash join, then SQL. Our own design, inspired
+  by DataFusion, Arrow and DuckDB, with a design and performance comparison against them
+  (decision D3).
 - **Server and protocol:** a server mode with a network protocol (possibly the PostgreSQL wire
   protocol).
 - **Replication.**
@@ -228,22 +228,19 @@ host is **a cloud VM with a local NVMe SSD, created per run and deleted after**:
   self-hosted runner. This is better for repeatability (no noisy neighbours), but only if its
   disk matches production.
 
-## Decisions for the user
+## Decisions (the user, 2026-11-14)
 
-- **D1 — measurement host:**
-  - the GCP project id and access for this session (a service account with Compute and Storage
-    rights for one project, or the `gcloud` MCP tool on that project);
-  - the region and a budget cap.
-
-  The alternative is a physical machine.
-- **D2 — delete the P0/format-1 compatibility** and the full-state checkpoints. Recommended:
-  yes.
-- **D3 — query engine:** evaluate DataFusion and Arrow in P3 before writing our own operators.
-  Recommended: evaluate.
-- **D4 — retire resident projections** in favour of column-primary tables plus indexes.
-  Recommended: yes, unless Phase 18 contradicts it.
-- **D5 — scope:** P2 is refactoring and the workload's necessary features. SQL, joins and the
-  server wait for P3. Recommended: yes.
+- **D1 — measurement host:** a new, separate GCP project (`nexdb-bench`), used only for NexDB
+  measurements and linked to the user's existing billing account. It has a dedicated service
+  account with Compute and Storage rights in that project only, and a budget alert.
+- **D2 — compatibility:** not kept. P0 and format 1 compatibility and the full-state
+  checkpoints are deleted (Phase 19).
+- **D3 — query engine (P3):** the goal is partly educational. The design is our own, inspired by
+  DataFusion, Arrow and DuckDB rather than built on them. P3 includes a comparison of design and
+  performance against them.
+- **D4 — resident projections:** retired if the Phase 18 and Phase 25 measurements support it.
+- **D5 — scope:** approved. P2 covers the refactoring and the workload's necessary features;
+  SQL, joins and the server are P3.
 
 ## Differences from the architecture review
 
