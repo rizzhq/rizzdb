@@ -1255,10 +1255,16 @@ impl ReplayTarget for FullStateTarget {
         Ok(())
     }
 
-    fn alter_table(&mut self, def: &TableDef, _ts: Timestamp) -> Result<()> {
-        if let Some(t) = self.state.tables.get_mut(&def.id) {
-            t.def = def.clone();
-        }
+    fn alter_table(&mut self, def: &TableDef, ts: Timestamp) -> Result<()> {
+        let t = self
+            .state
+            .tables
+            .get_mut(&def.id)
+            .ok_or_else(|| Error::CheckpointCorrupted {
+                file: "replay".to_owned(),
+                reason: format!("replayed AlterTable at {ts} for unknown table {}", def.id),
+            })?;
+        t.def = def.clone();
         Ok(())
     }
 
