@@ -7,7 +7,7 @@ steps:
       - |
         set -e
         mkdir gw && cd gw && echo "$$SRC" | base64 -d | tar xzf -
-        gcloud run deploy nexdb-bench-gw --source=. --region=us-central1 --no-invoker-iam-check \
+        gcloud run deploy nexdb-bench-gw --source=. --region=us-central1 \
           --max-instances=1 --memory=512Mi --cpu=1 --labels=purpose=nexdb-bench --quiet \
           --set-env-vars=BENCH_PROJECT=jsedlacek-nexdb-bench,BENCH_BUCKET=jsedlacek-nexdb-bench-results,BENCH_ZONE=us-central1-a
     env:
