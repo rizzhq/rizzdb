@@ -16,7 +16,8 @@ use crate::record::{CatalogChange, CatalogRecord, CommitRecord, MutationOp, Reco
 /// Record payload format version written by this binary; equals the WAL segment format
 /// (Phase 9 spec, "Payload").
 pub const FORMAT_VERSION: u8 = 2;
-/// The P0 payload format: no `kind_version` byte. Read, never written.
+/// The P0 payload format: no `kind_version` byte. Written only by the test fixtures, never
+/// read (Phase 19, decision D2: [`decode_record`] refuses it).
 pub const FORMAT_1: u8 = 1;
 /// Version of the record kinds' field layout, after the kind byte in format 2.
 pub const KIND_VERSION: u8 = 1;
@@ -487,11 +488,15 @@ pub(crate) fn encode_record_as(record: &Record, format: u8) -> Vec<u8> {
 }
 
 /// Decodes a record payload of a segment in `expected_format`; the whole input must be
-/// consumed. A payload of the other format, or an unknown `kind_version`, is an error.
+/// consumed. A payload of the other format, or an unknown `kind_version`, is an error, and so
+/// is any format 1 (P0) payload: it is no longer read (Phase 19, decision D2).
 pub fn decode_record(data: &[u8], expected_format: u8) -> DecodeResult<Record> {
     let mut r = Reader::new(data);
     let version = r.u8()?;
-    if version != FORMAT_1 && version != FORMAT_VERSION {
+    if version == FORMAT_1 || expected_format == FORMAT_1 {
+        return Err("payload format 1 (P0) is no longer read".to_owned());
+    }
+    if version != FORMAT_VERSION {
         return Err(format!("unknown format version {version}"));
     }
     if version != expected_format {
@@ -500,16 +505,13 @@ pub fn decode_record(data: &[u8], expected_format: u8) -> DecodeResult<Record> {
         ));
     }
     let kind = r.u8()?;
-    let mut kind_version = KIND_VERSION;
-    if version != FORMAT_1 {
-        kind_version = r.u8()?;
-        let known = kind_version == KIND_VERSION
-            || (kind == KIND_CATALOG && kind_version == CATALOG_KIND_VERSION_2);
-        if !known {
-            return Err(format!(
-                "unknown version {kind_version} of record kind {kind}"
-            ));
-        }
+    let kind_version = r.u8()?;
+    let known = kind_version == KIND_VERSION
+        || (kind == KIND_CATALOG && kind_version == CATALOG_KIND_VERSION_2);
+    if !known {
+        return Err(format!(
+            "unknown version {kind_version} of record kind {kind}"
+        ));
     }
     let record = match kind {
         KIND_COMMIT => {
@@ -815,7 +817,8 @@ mod tests {
             let v1 = encode_record_as(&rec, FORMAT_1);
             prop_assert_eq!((v1[0], v1[1]), (FORMAT_1, bytes[1]));
             prop_assert_eq!(&v1[2..], &bytes[3..], "format 2 adds only the kind_version byte");
-            prop_assert_eq!(decode_record(&v1, FORMAT_1).unwrap(), rec);
+            // Phase 19: a format 1 payload is no longer read.
+            prop_assert!(decode_record(&v1, FORMAT_1).is_err());
             // A payload of the other format is rejected in both directions.
             prop_assert!(decode_record(&bytes, FORMAT_1).is_err());
             prop_assert!(decode_record(&v1, FORMAT_VERSION).is_err());
@@ -1041,7 +1044,11 @@ mod tests {
         }
         v1.extend_from_slice(&0u32.to_le_bytes());
         assert_eq!(encode_record_as(&commit, FORMAT_1), v1);
-        assert_eq!(decode_record(&v1, FORMAT_1), Ok(commit.clone()));
+        // Phase 19 (decision D2): written by the fixtures only, never read.
+        assert_eq!(
+            decode_record(&v1, FORMAT_1),
+            Err("payload format 1 (P0) is no longer read".to_owned())
+        );
         let mut v2 = encode_record(&commit);
         assert_eq!(v2[..3], [FORMAT_VERSION, KIND_COMMIT, KIND_VERSION]);
         v2[2] = KIND_VERSION + 1;

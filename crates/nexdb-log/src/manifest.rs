@@ -1,11 +1,13 @@
-//! Manifest files: format 1 (P0, one checkpoint) and format 2 (components; Phase 13a spec,
-//! "Manifest format 2"; ADR 0012, ADR 0018 as amended).
+//! Manifest files: format 2 (components; Phase 13a spec, "Manifest format 2"; ADR 0012, ADR
+//! 0018 as amended). Format 1 (P0, one checkpoint) is recognized and refused, never read
+//! (Phase 19, decision D2); its encoder is kept for the test fixtures.
 //!
 //! A manifest is `MANIFEST-<n:020>`; `n` is one more than the highest number of any
 //! `MANIFEST-*` name, and recovery uses the highest **valid** one (ADR 0012). A format 2
 //! manifest is valid only if its CRC matches and it satisfies every structural rule of
 //! [`ManifestV2::decode_checked`], so a semantically broken newest manifest falls back to the
-//! previous one like a torn one. Format 1 manifests stay decodable forever (P1 compatibility).
+//! previous one like a torn one. A CRC-valid format 1 manifest is unsupported, so recovery
+//! never falls back past it.
 
 use std::collections::BTreeMap;
 
@@ -73,7 +75,8 @@ fn parse_number(digits: &str) -> Option<u64> {
 // Format 1
 // ---------------------------------------------------------------------------------------------
 
-/// A decoded, checksum-verified format 1 manifest (P0 and Phases 9–12): one checkpoint file.
+/// A format 1 manifest (P0 and Phases 9–12): one checkpoint file. Only encoded, by the test
+/// fixtures of the refusal tests (`crate::testing::write_manifest_v1`); never decoded.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Manifest {
     /// Manifest number.
@@ -100,26 +103,6 @@ impl Manifest {
         w.u32(self.checkpoint_crc);
         seal(w)
     }
-
-    /// Decodes a format 1 manifest file; `None` if it is torn or invalid for `name`.
-    pub fn decode(name: &str, data: &[u8]) -> Option<Self> {
-        let body = check_crc(data)?;
-        let mut r = Reader::new(body);
-        if r.bytes(8).ok()? != MANIFEST_MAGIC {
-            return None;
-        }
-        let m = Manifest {
-            n: r.u64().ok()?,
-            checkpoint: r.str().ok()?,
-            checkpoint_ts: Timestamp::new(r.u64().ok()?),
-            checkpoint_len: r.u64().ok()?,
-            checkpoint_crc: r.u32().ok()?,
-        };
-        r.finish().ok()?;
-        let consistent = parse_manifest_name(name) == Some(m.n)
-            && parse_checkpoint_name(&m.checkpoint) == Some(m.checkpoint_ts);
-        consistent.then_some(m)
-    }
 }
 
 /// Appends the CRC of everything written.
@@ -145,8 +128,8 @@ fn check_crc(data: &[u8]) -> Option<&[u8]> {
 pub struct SystemEntry {
     /// Equals the manifest's `checkpoint_ts`.
     pub replay_from: Timestamp,
-    /// The `.sys` file. `None` only in the manifest recovery synthesizes for a format 1
-    /// database (in memory, never encoded).
+    /// The `.sys` file; a decoded or encoded entry always has one. An `Option` since the
+    /// removed format 1 upgrade synthesized entries without files (Phase 19 keeps the type).
     pub file: Option<FileRef>,
 }
 
@@ -160,8 +143,8 @@ pub struct FullStateEntry {
     pub replay_from: Timestamp,
     /// The table's next row sequence at `replay_from`.
     pub next_sequence: u64,
-    /// `None` only in the manifest recovery synthesizes for a format 1 database (in memory,
-    /// never encoded: review 13a-2.1); a decoded entry always has one.
+    /// A decoded or encoded entry always has one. An `Option` since the removed format 1
+    /// upgrade synthesized entries without files (review 13a-2.1; Phase 19 keeps the type).
     pub file: Option<FileRef>,
 }
 
@@ -373,14 +356,17 @@ pub struct ManifestV2 {
     pub derived: BTreeMap<RepKey, DerivedState>,
 }
 
-/// A decoded manifest of either format.
+/// A decoded manifest. Only format 2 decodes (Phase 19: format 1 is unsupported).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AnyManifest {
-    /// Format 1 (P0 and Phases 9–12).
-    V1(Manifest),
     /// Format 2.
     V2(ManifestV2),
 }
+
+/// The [`ManifestDecode::Unsupported`] reason of a CRC-valid format 1 manifest (a P0
+/// database, Phase 19 decision D2).
+pub const MANIFEST_V1_UNSUPPORTED: &str =
+    "manifest v1 (a P0 database), which this binary no longer reads (Phase 19, decision D2)";
 
 /// What decoding a manifest file found.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -389,14 +375,15 @@ pub enum ManifestDecode {
     Valid(AnyManifest),
     /// Torn, CRC mismatch or a broken rule: recovery falls back to an older manifest.
     Invalid(String),
-    /// CRC-valid, but written by a newer binary: an unknown format byte, or an entry with an
-    /// unknown kind or `kind_version`. Recovery must not fall back past it (an older manifest
-    /// may name files the newer one already retired), so it fails.
+    /// CRC-valid, but written by a newer binary (an unknown format byte, or an entry with an
+    /// unknown kind or `kind_version`) or a format 1 manifest ([`MANIFEST_V1_UNSUPPORTED`]).
+    /// Recovery must not fall back past it (an older manifest may name files the newer one
+    /// already retired), so it fails.
     Unsupported(String),
 }
 
 impl AnyManifest {
-    /// Decodes either format by its magic; `None` unless valid.
+    /// Decodes a manifest by its magic; `None` unless valid.
     pub fn decode(name: &str, data: &[u8]) -> Option<Self> {
         match Self::decode_outcome(name, data) {
             ManifestDecode::Valid(m) => Some(m),
@@ -404,7 +391,8 @@ impl AnyManifest {
         }
     }
 
-    /// Decodes either format, telling invalid manifests from unsupported ones.
+    /// Decodes a manifest, telling invalid manifests from unsupported ones (format 1 among
+    /// them).
     pub fn decode_outcome(name: &str, data: &[u8]) -> ManifestDecode {
         if data.len() > MAX_MANIFEST_LEN {
             return ManifestDecode::Invalid(format!("length {} above 64 MiB", data.len()));
@@ -416,10 +404,7 @@ impl AnyManifest {
             return ManifestDecode::Invalid("magic".to_owned());
         }
         match body[7] {
-            1 => match Manifest::decode(name, data) {
-                Some(m) => ManifestDecode::Valid(AnyManifest::V1(m)),
-                None => ManifestDecode::Invalid("format 1 rule".to_owned()),
-            },
+            1 => ManifestDecode::Unsupported(MANIFEST_V1_UNSUPPORTED.to_owned()),
             2 => {
                 if let Some(reason) = unsupported_entry(body) {
                     return ManifestDecode::Unsupported(reason);
@@ -436,7 +421,6 @@ impl AnyManifest {
     /// The manifest number.
     pub fn n(&self) -> u64 {
         match self {
-            AnyManifest::V1(m) => m.n,
             AnyManifest::V2(m) => m.n,
         }
     }
@@ -444,7 +428,6 @@ impl AnyManifest {
     /// The checkpoint timestamp (format 2: the system component's `replay_from`).
     pub fn checkpoint_ts(&self) -> Timestamp {
         match self {
-            AnyManifest::V1(m) => m.checkpoint_ts,
             AnyManifest::V2(m) => m.checkpoint_ts,
         }
     }
@@ -489,13 +472,13 @@ fn unsupported_entry(body: &[u8]) -> Option<String> {
     None
 }
 
-/// The valid manifest (either format) with the highest number, if any. Invalid ones (torn,
+/// The valid manifest with the highest number, if any. Invalid ones (torn,
 /// CRC, a broken format 2 rule, longer than [`MAX_MANIFEST_LEN`]) are skipped.
 ///
 /// # Errors
 ///
 /// `Unsupported` if a CRC-valid manifest numbered above every valid one was written by a newer
-/// binary ([`ManifestDecode::Unsupported`]); I/O errors.
+/// binary or is a format 1 manifest ([`ManifestDecode::Unsupported`], naming it); I/O errors.
 pub fn newest_valid_manifest(vfs: &dyn Vfs, names: &[String]) -> Result<Option<AnyManifest>> {
     let mut manifests: Vec<_> = names
         .iter()
@@ -510,6 +493,11 @@ pub fn newest_valid_manifest(vfs: &dyn Vfs, names: &[String]) -> Result<Option<A
         match AnyManifest::decode_outcome(name, &file.read_all()?) {
             ManifestDecode::Valid(m) => return Ok(Some(m)),
             ManifestDecode::Invalid(_) => {}
+            ManifestDecode::Unsupported(reason) if reason == MANIFEST_V1_UNSUPPORTED => {
+                return Err(Error::Unsupported {
+                    message: format!("{name}: {reason}"),
+                });
+            }
             ManifestDecode::Unsupported(reason) => {
                 return Err(Error::Unsupported {
                     message: format!("{name} was written by a newer binary: {reason}"),

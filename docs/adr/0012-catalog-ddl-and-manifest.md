@@ -90,3 +90,12 @@ missing from the original set and came up in the first agent review.
 
 - P0 DDL is `create_table`, `create_projection` (Phase 4) and `create_index`. `drop_index` is not
   in P0; `rebuild_index` is an engine operation (an in-memory reset), not DDL.
+
+## Amendment note (Phase 19, 2026-11-14)
+
+Manifest format 1 (one P0 checkpoint) is no longer read: the format 1 upgrade (ADR 0018) was
+removed in Phase 19 by decision D2 ([P2 plan](../p2-plan.md), "Decisions"; [Phase 19
+spec](../specs/phase-19-engine-decomposition.md)). A CRC-valid format 1 manifest is unsupported
+like a newer binary's (recovery never falls back past it): `open` fails with `Unsupported`
+naming it and `create` refuses the directory; no file is removed. The manifest rules of this ADR
+hold for manifest v2 as ADR 0018 amends them.

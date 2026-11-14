@@ -163,3 +163,14 @@ while it holds back less than `2 × max(checkpoint_wal_bytes / 2, F)` of WAL and
 `rebuild-required` from there, releasing that WAL (code review of Phase 14 item 6, M1). Decided
 by agent judgment (delegated 2026-11-02), [Phase 14
 spec](../specs/phase-14-persisted-representations.md).
+
+### Amendment note (Phase 19, 2026-11-14)
+
+The P0 upgrade ("Upgrade and replay details", first rule, and amendment 11) was removed in Phase
+19 by decision D2 ([P2 plan](../p2-plan.md), "Decisions"; [Phase 19
+spec](../specs/phase-19-engine-decomposition.md)): manifest v1, P0 checkpoints and WAL format 1
+are no longer read. `open` refuses such a database with `Unsupported` naming the file and its
+format (the manifest checked first), and `create` refuses its directory as one holding data; no
+file is removed. A format 2 header whose format byte is corrupted to 1 stays `WalCorrupted`, and
+format 1 segments covered by every component of a database upgraded earlier are not read. The
+entry types keep `file` optional (no manifest format change).

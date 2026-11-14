@@ -850,7 +850,6 @@ fn crash_at_every_operation_of_the_interleaving(storage: RowStorage) {
         let names = crashed.list().unwrap();
         let chosen = match newest_valid_manifest(&crashed, &names).unwrap().unwrap() {
             AnyManifest::V2(m) => m.n,
-            AnyManifest::V1(m) => panic!("halt {halt}: format 1 manifest {}", m.n),
         };
         let newer: Vec<String> = names
             .iter()

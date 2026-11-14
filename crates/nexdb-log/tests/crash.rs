@@ -14,9 +14,10 @@ use nexdb_core::{
     CatalogVersion, ColumnDef, ColumnId, DataType, Error, Row, RowId, TableDef, TableId, Timestamp,
     TxnId,
 };
+use nexdb_log::testing::MirroredDurable;
 use nexdb_log::{
-    CatalogChange, CatalogRecord, CommitRecord, DurableConfig, MirroredDurable, MutationOp, Phase,
-    PhaseProbe, Record, RowMutation, SimVfs,
+    CatalogChange, CatalogRecord, CommitRecord, DurableConfig, MutationOp, Phase, PhaseProbe,
+    Record, RowMutation, SimVfs,
 };
 use nexdb_model::history::{HistoryConfig, Op, OpResult, execute, generate, items_table};
 use nexdb_model::{Model, seed};

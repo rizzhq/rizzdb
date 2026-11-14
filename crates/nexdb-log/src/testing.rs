@@ -1,7 +1,8 @@
 //! Test support (Phase 13a spec, test plan and review 13a-9): the [`FixtureBuilder`] that
 //! writes format 2 databases with chosen components at chosen replay points, the test-only
-//! format 1 (P0) writers for upgrade fixtures, WAL segment writers of either format, the
-//! model state of a record list, and the decoded state of a manifest (content equality).
+//! format 1 (P0) writers for the refusal fixtures (Phase 19), WAL segment writers of either
+//! format, the model state of a record list, the decoded state of a manifest (content
+//! equality), and the full-state writer path with `MirroredDurable` (Phase 19 spec, exit 2).
 //! Not used by the database itself.
 
 use std::collections::BTreeMap;
@@ -26,6 +27,13 @@ use crate::recovery::{FullStateTarget, plan};
 use crate::state::DurableState;
 use crate::vfs::Vfs;
 use crate::wal::{SEGMENT_FORMAT, SegmentHeader, segment_name};
+
+mod full_state;
+
+pub use full_state::{
+    ComponentFileWriters, FullRecovery, FullStateFiles, MirroredDurable, STATE_CHUNK_ROWS,
+    StateSource, recover_full_state,
+};
 
 /// The state after applying the records with `commit_ts ≤ ts` of `records` (dense from 1),
 /// each validated with every rule ([`DurableState::validate_and_apply`]).

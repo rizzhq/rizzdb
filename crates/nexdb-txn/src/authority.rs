@@ -232,8 +232,8 @@ impl DurableComponent {
         self.cell().0.clone()
     }
 
-    /// No entry, or a full-state entry without a file (an upgraded P0 table's synthesized
-    /// entry, review 13a-2).
+    /// No entry, or a full-state entry without a file (review 13a-2; since the P0 upgrade was
+    /// removed in Phase 19 no recovered entry lacks one, but the entry type keeps the case).
     pub(crate) fn needs_write(&self) -> bool {
         Self::entry_needs_write(self.cell().0.as_ref())
     }
@@ -649,7 +649,7 @@ pub trait Authority: Send + Sync {
     /// `None` for a table created after the current manifest (no entry yet).
     fn component(&self) -> Option<TableComponent>;
     /// Whether the next checkpoint must write files even if no mutation was applied: no
-    /// entry, or an entry without a file (an upgraded P0 table's synthesized entry).
+    /// entry, or an entry without a file (no recovered entry lacks one since Phase 19).
     fn needs_write(&self) -> bool;
     /// Commit section, O(1), no I/O: a checkpoint at `ts` (= `visible_ts`). `dirty`: a
     /// mutation was applied after `component().replay_from`, or [`Authority::needs_write`].

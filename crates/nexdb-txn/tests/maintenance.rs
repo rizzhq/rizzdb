@@ -88,7 +88,6 @@ fn each_representation_has_its_own_task() {
     let x = Arc::new(Manual::default());
     let config = EngineConfig {
         executor: Some(x.clone()),
-        pump_batch: 4,
         // Representation tasks only (LSM tables add storage and checkpoint tasks).
         row_storage: nexdb_txn::RowStorage::Reference,
         ..EngineConfig::default()
