@@ -2,6 +2,7 @@
 # Startup script of a one-shot NexDB measurement VM (docs/bench-gcp.md).
 # Reads its job from instance metadata, measures, uploads to Cloud Storage, deletes itself.
 set -uo pipefail
+export HOME=/root
 MD=http://metadata.google.internal/computeMetadata/v1
 md() { curl -sf -H 'Metadata-Flavor: Google' "$MD/$1"; }
 COMMIT=$(md instance/attributes/nexdb-commit)
@@ -51,6 +52,7 @@ git clone -q "https://x-access-token:$GH@github.com/jsedlacek/nexdb.git" /opt/ne
 unset GH; cd /opt/nexdb; git checkout -q "$COMMIT"
 curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none >/dev/null
 . "$HOME/.cargo/env"
+rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal >/dev/null
 T0=$(date +%s); cargo build --release -q -p nexdb-bench; echo "build_seconds: $(( $(date +%s) - T0 ))" >> "$OUT/host.txt"
 BIN=/opt/nexdb/target/release
 
