@@ -695,7 +695,8 @@ fn a_raise_across_incarnations_is_a_write_and_reloads_equal() {
 /// every reopen the row store equals the model, every representation with a persisted entry
 /// was loaded (none rebuilt for "file check", "replay panic" or "settle read error"), forced
 /// queries answer at once and equal the row store, and equal an engine opened from the same
-/// directory with `load_representations = false` (rebuilt). Seeded: `NEXDB_SEED`.
+/// directory with `load_representations = false` (rebuilt). The seeds cycle the LSM, reference
+/// and column storages. Seeded: `NEXDB_SEED`.
 #[test]
 fn representations_load_across_reopens_like_a_rebuilt_engine() {
     let seeds: Vec<u64> = match std::env::var("NEXDB_SEED") {
@@ -706,11 +707,9 @@ fn representations_load_across_reopens_like_a_rebuilt_engine() {
     for seed in seeds {
         eprintln!("seed {seed}");
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
-        let storage = if seed % 2 == 0 {
-            RowStorage::Lsm
-        } else {
-            RowStorage::Reference
-        };
+        // The three storages in turn (Phase 15: column-primary tables too).
+        let storage =
+            [RowStorage::Lsm, RowStorage::Reference, RowStorage::Column][seed as usize % 3];
         let cfg = EngineConfig {
             work_batch: 4,
             block_rows: 4,

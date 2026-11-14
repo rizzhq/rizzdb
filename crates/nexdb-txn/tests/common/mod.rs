@@ -233,3 +233,10 @@ impl<'e> HistoryTarget for EngineTarget<'e> {
         self.engine.rebuild_index(ITEMS_INDEX);
     }
 }
+
+/// Phase 15: column blocks of at most 16 entries or 256 bytes, so the small tables of the
+/// crash and campaign tests write column runs of several blocks (no effect on entries runs).
+pub fn small_column_blocks(cfg: &mut nexdb_txn::EngineConfig) {
+    cfg.lsm.max_block_entries = 16;
+    cfg.lsm.column_block_bytes = 256;
+}
