@@ -1,0 +1,12 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "mcp__Jakub__gcp_run_gcloud_command",
+        "hooks": [
+          { "type": "command", "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/hooks/gcp-bench-allow.sh" }
+        ]
+      }
+    ]
+  }
+}
