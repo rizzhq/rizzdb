@@ -1,6 +1,8 @@
 # Phase 16 — Schema evolution
 
-- **Status:** Draft (agent reviews 1 and 2 resolved; review 3 of the durability rule pending)
+- **Status:** Approved (2026-11-14, agent judgment, after agent reviews 1, 2 and 3; the user
+  delegated the rest of P1 on 2026-11-13, decisions in
+  [p1-decision-log.md](../p1-decision-log.md))
 - **Plan section:** [`docs/p1-plan.md#phase-16--schema-evolution`](../p1-plan.md)
 - **ADRs:** 0020 (schema-evolution part accepted with this spec), 0012 (amended by 0020), 0013,
   0015, 0022
@@ -394,30 +396,40 @@ manifest edits at any time (`AddL0Runs`, `lsm.rs:1606-1626`). Rules (review 1 fi
 - **A checkpoint never keeps the WAL for a non-durable definition.** `begin_checkpoint`'s
   choice to keep a small active memtable in the WAL (`lsm.rs:2408-2418`) is not taken for a
   table whose current definition is newer than the durable one, so the first checkpoint at or
-  after the DDL raises the table's `replay_from` to its capture; the invariant comment and
-  assertion at `lsm.rs:2487` (step 0 never runs inside `write_checkpoint`) are restated: a
-  frozen memtable flushed by `write_checkpoint` installs by the rule above with the checkpoint
-  being written as the one that makes its definition durable.
+  after the DDL raises the table's `replay_from` to its capture. The keep branch's assertion
+  (`lsm.rs:2487`, "a table with an entry gains no uninstalled runs") no longer holds: between a
+  keeping capture at C and `write_checkpoint`, an `ADD` and a step-0 flush can add an
+  uninstalled run; it is restated as "every uninstalled run has `freeze_ts > C`" (the release
+  behaviour is already right: such a run is not named, and the next capture cannot keep), and
+  that interleaving joins the crash and interleaving tests (review 3 finding 2).
 - **Invariant, checked at open:** no `AlterTable` record of table `t` with a shape change lies in
   `(t.replay_from, checkpoint_ts]` (`CheckpointCorrupted` otherwise): replay feeds the table
   only records after its definition at `checkpoint_ts`.
-- **`durable`:** at open, every table's definition at `checkpoint_ts` is durable; replay of a
-  tail `AlterTable` (via `alter_table`, which also updates `RecoveredTable.def`) makes it
-  non-durable until recovery's re-persist checkpoint installs; `installed()` (`lib.rs:2972`)
-  marks a definition durable when the installed checkpoint's capture is at or after the DDL's
-  timestamp.
+- **Durability is a timestamp** (review 3 finding 3): each LSM authority keeps
+  `durable_through`, the capture timestamp of the newest installed checkpoint (`installed()`,
+  `lib.rs:2972`, under the manifest mutex; at open, `checkpoint_ts`; recovery's re-persist sets
+  it like any checkpoint). A schema snapshot is durable iff its definition's last change
+  timestamp is at most `durable_through`; this is decided at flush install, at the keep choice
+  and at compaction creation (`SchemaSnapshot::durable` is that test, not a stored flag). A
+  replayed tail `AlterTable` (via `alter_table`, which also updates `RecoveredTable.def`) is
+  above `checkpoint_ts`, so non-durable until the re-persist installs.
 - **Checkpoint requests:** the DDL requests a checkpoint (decision 10); the storage task's
   request rule (`storage.rs:443`, today entry-less tables only) also fires for a table with a
-  non-durable definition or with `l0_trigger` uninstalled runs. Bound while non-durable: the
-  uninstalled runs are at most those flushed until the next checkpoint (the checkpoint task
-  runs when requested; the WAL bound forces one at `checkpoint_wal_bytes`), and they count
-  against `l0_stop` (the level-0 stall applies to uninstalled runs too, `storage.rs:620-630`
-  extended), so the column scan's source bound (`colscan.rs:20`) holds.
+  non-durable definition or with `l0_trigger` uninstalled runs. The task clears the request
+  before its capture (`storage.rs:524`), so a request raised while the durable-making
+  checkpoint is still being written adds one more checkpoint per DDL; accepted (DDL is rare).
+- **Level-0 bound while non-durable** (review 3 finding 1): the existing level-0 stall stays
+  on installed runs and gated by `compactable` (`storage.rs:620-630`); uninstalled runs have
+  their own stall at `uninstalled >= l0_stop` (`storage.rs:772-774`), which help clears with
+  a checkpoint, also without an executor. Level 0 of the version (installed plus uninstalled,
+  step 0 adds to its front, `lsm.rs:1641-1648`) is thus below `2 × l0_stop`, and the column
+  scan's source bound (`colscan.rs:20`) becomes `1 + max_frozen + 2 × l0_stop + 6`, documented
+  there. An executorless test fills both kinds and checks that commits resume.
 
 ### Data removal
 
-`Compaction` gains `dropped: Vec<(ColumnId, Timestamp)>` from its schema snapshot (empty
-unless `durable`; captured with the format, so a nulled NOT NULL slot is always written under a
+`Compaction` gains `dropped: Vec<(ColumnId, Timestamp)>`: the drops of its schema snapshot
+whose timestamps are at most `durable_through` (captured with the format, so a nulled NOT NULL slot is always written under a
 spec that has it nullable, review 1 finding 8). Writing a put whose version is kept, the job
 sets slot `c` to `Null` for every dropped slot whose drop timestamp is at or below the plan's
 horizon. The output is a normal run (its blocks
@@ -539,5 +551,10 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer
 | spec | agent review 2 | 16-19 (low) decision 9 misstated (the overcount is permanent; replay differs) | Restated |
 | spec | agent review 2 | 16-20 (low) a plain checkpoint may keep pre-drop rows; `lsm_compact_all` on the last level | `checkpoint_flushing` first; last level rewritten in place; compaction slot |
 | spec | agent review 2 | 16-21 (low) decisions count, ADR wording, C13 error kind, `durable` initialization, `RecoveredTable.def` | Fixed: 1–10; ADR amendment in item 5; `StorageCorrupted`; `durable` rules; `alter_table` updates `RecoveredTable.def` |
+| spec | agent review 3 | Verdict: the durability rule holds (capture and freeze in the section, ADD freeze installs at D, several DDLs, clean tickets, recovery spills with storage off, retry, lock order) | — |
+| spec | agent review 3 | 16-22 (medium) an un-gated level-0 stall over uninstalled runs cannot be cleared by help without an executor (`storage.rs:625, 772-774, 800-803`) | Installed stall unchanged; uninstalled runs stall at `l0_stop`, which help clears; source bound restated; executorless test |
+| spec | agent review 3 | 16-23 (low) the assertion at `lsm.rs:2487` is the keep branch's, and an interleaving breaks it | Restated: every uninstalled run has `freeze_ts > C`; interleaving test |
+| spec | agent review 3 | 16-24 (low) durability as a flag misses a definition made durable before a later DDL; `dropped` described twice | `durable_through` timestamp; one rule (filter by `durable_through`) |
+| spec | agent review 3 | 16-25 (low) the extended request rule adds a checkpoint per DDL | Accepted and stated |
 
 ## Retro
