@@ -179,7 +179,7 @@ A representation's `complete_through` watermark must represent a **contiguous ap
 
 ### Authority and redundancy
 
-Row and column formats should be first-class **query access paths**, but a partition needs an unambiguous authoritative recovery path. Initially this can be a durable commit stream plus an authoritative checkpoint/state representation. Secondary projections can lag and be rebuilt. A future design may support column-primary partitions and configurable storage policies.
+Row and column formats should be first-class **query access paths**, but a partition needs an unambiguous authoritative recovery path. Initially this can be a durable commit stream plus an authoritative checkpoint/state representation. Secondary projections can lag and be rebuilt. Column-primary tables exist since P1 Phase 15 (an LSM table whose row-tree runs store column-format blocks, ADR 0015); a table's storage is chosen at creation.
 
 Proposed, non-standard SQL sketch:
 

@@ -1,8 +1,9 @@
 # Phase 15 — Column-primary tables
 
-- **Status:** Approved (2026-11-13, agent judgment, after agent reviews 1 and 2; the user
-  delegated the rest of P1 on 2026-11-13, decisions in
-  [p1-decision-log.md](../p1-decision-log.md))
+- **Status:** Implemented (2026-11-14; approved 2026-11-13 by agent judgment after agent
+  reviews 1 and 2; the user delegated the rest of P1 on 2026-11-13, decisions in
+  [p1-decision-log.md](../p1-decision-log.md); results in
+  [phase-15-results](../experiments/phase-15-results.md))
 - **Plan section:** [`docs/p1-plan.md#phase-15--column-primary-tables`](../p1-plan.md)
 - **ADRs:** 0015 (rewritten and accepted with this spec), 0014, 0013, 0016, 0018, 0020
 - **Size:** L (the plan's XL assumed a second storage engine; see decision 1)
@@ -598,7 +599,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer
 | 3a | `Authority::column_scan`, `ColumnScan` (default; LSM columnar merge with zone skipping, the debug check, `BlockCache::peek`, `DeltaRoot::value` public; stats), the fault wrapper; the columnar-scan proptest without overlay | Exit 2 (columnar), 5 (zone skipping) | 2a | Reviewed | `ebb02e5`; review: commit "items 3a–3b review fixes" |
 | 3b | `Txn::scan_table_columns` with the overlay, `AccessPath::TableColumns`, planner rules, EXPLAIN, `Reader` and `exec.rs`, query differential | Exit 2 (overlay, query differential), 5 (functional) | 3a | Reviewed | `9c5b9fe`; review: commit "items 3a–3b review fixes" |
 | 4 | Harnesses: crash loop, latency and write amplification `--storage column`, process kill over `RowStorage`, 4× run `--storage column` with the fourth reader and the columnar verification, `column-scan` experiment; CI job `storage-column`; first measurement of every measured criterion with the estimate comparison | One run of each with figures and the comparison recorded | 2b, 3b | Reviewed | `75caa64`; review: commit "item 4 review fixes" |
-| 5 | Campaign and close: crash loop 20/20 × seeds 1–10, process kill, representations on column tables, final measurements × 3, `docs/experiments/phase-15-results.md`, spec results and retro, P1 plan (the representation-paging move to P2) and README | Exit 3–9 | 4 | Pending | |
+| 5 | Campaign and close: crash loop 20/20 × seeds 1–10, process kill, representations on column tables, final measurements × 3, `docs/experiments/phase-15-results.md`, spec results and retro, P1 plan (the representation-paging move to P2) and README | Exit 3–9 | 4 | Implemented | commit "Phase 15 item 5" |
 
 **Parallelism.** 1a is independent of the engine; 1b needs 1a; 2a needs 1b; 2b and 3a need 2a
 and may run in parallel; 3b needs 3a. C4's index checks and C2's `schema_columns` need run
@@ -787,6 +788,20 @@ other load):
 | 7: write amplification 600 s, K = 1 | WAL / logical 2.34, with debt 10.86: **4.64×** WAL-only; run bytes per WAL byte 3.22; the row tree wrote 92.8 of 182.1 MB (51 %), the debt step 28.0 MB (all row tree) | 3.9× ± 1 (run bytes 2.27 per WAL byte, row tree ≈ 80 %) | **Met** (target ≤ 10×), within the estimate's band; the key tree's share (49 %) was underestimated (its entries are small, but every flush and L0 merge rewrites it as often as the row tree) and offsets part of the column savings; the estimate also left out Phase 14's representation files (≈ 0.4 units) |
 | 4: 4× run, seed 1 | 1 186 000 rows, 268.7 MB live; heap max load / workload / reopen / verification **22.1 / 55.3 / 28.3 / 42.8 MiB** (ceiling 128 MiB), 0 of 391 samples above; fourth reader 235 scans, p50 / p99 / max 276 / 392 / 457 ms, 272 MB read per scan; columnar verification 1 213 600 rows in 5.2 s; readers 1.59 M reads in 300 s (13b LSM run: 2.84–2.88 M, **0.55×**); every read matched the digest | heap ≈ 100 MiB (margin ≥ 28); scan 1–3 s; reads 0.5–1× | **Met**; heap and scan time well below the estimate (the scan reads 16 KiB blocks once each through `peek`, without filling the cache, and decodes two columns) |
 
+**Item 5** (campaign and close; [results](../experiments/phase-15-results.md)). Release
+and `release-checked` binaries of `ce3d347` from a separate worktree. Crash loop
+`--storage column` 200/200 (seeds 1–10), process kill 20/20 in release (and in every
+definition of done in debug). Every measured criterion met three times: criterion 4 heap
+54.2–56.3 MiB against 128 MiB, fourth-reader scans 254–266 ms p50, reads 0.58–0.61× the 13b
+LSM run; criterion 5 ratios 0.12–0.13 and 0.23–0.26 (bytes 0.333); criterion 6 holds ≤ 64 µs,
+`commit()` p99 177–225 µs; criterion 7 4.60–4.71×. Criterion 8 (representations on column
+tables) is covered by `persisted_recovery` (its seeds cycle the three storages: projections and
+indexes persist and load with no build) and by the crash campaign (17–20 loading recoveries per
+seed); criterion 9 by the definition of done with `NEXDB_LSM_TINY=1`, the `NEXDB_STORAGE=column`
+suite (817/817 at `ce3d347`) and its CI job. The scheduled column-scan, latency and first
+write-amplification runs overlapped builds of Phase 16 work; they were rerun with no build
+running (the results file says which).
+
 ## Review log
 
 | Item | Source | Finding (file:line) | Resolution |
@@ -885,4 +900,20 @@ other load):
 
 ## Retro
 
-Filled in at phase close.
+- **What went well.** Decision 1 (column-format blocks inside the LSM) kept the phase at L
+  instead of XL: updates, deletes, crash safety, recovery and the 4× run came from 13b
+  unchanged, and the work went into the codec, the column scan and the planner. The codec's
+  crafted-rule tests (one per rule) and the columnar-scan proptest against the projection of
+  `scan` found the subtle bugs early (zone-excluded blocks still participate in the merge; the
+  slot check in `read_raw`).
+- **What the estimates missed.** The key tree writes about half of the run bytes (estimated
+  ≈ 20 %), so write amplification is 4.6–4.7× rather than 3.9× (still within the band); the
+  grouped count is slower than the estimate (0.23–0.26 against 0.1–0.2: dictionary Text is
+  decoded per value into the group map); the 4× run's heap is about half the estimate (the
+  scan does not fill the cache).
+- **Process.** Running timed measurements while building other work in the same machine
+  contaminated three runs; the reruns cost ≈ 20 minutes. Measurements now run in a separate
+  worktree with no builds until they finish.
+- **For Phase 16.** Column blocks already record their slot count, which Phase 16's
+  `ADD COLUMN` uses; the key tree's share of write amplification is a P2 question (a smaller
+  key-tree run format, or merging the trees).

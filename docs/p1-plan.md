@@ -169,6 +169,14 @@ first depends on, and closes with a retro. Sizes are rough, for ordering only.
 - 15b: updates and deletes, timestamped delete bitmaps, generation retention to the version
   horizon.
 - Exit: exit criteria 1 and 2 for column-primary tables.
+- Implemented 2026-11-14 ([spec](specs/phase-15-column-primary-tables.md), decision 1: a
+  column-primary table is an LSM table whose row-tree runs use column-format blocks, so 15a and
+  15b became one phase; decided by agent judgment under the 2026-11-13 delegation, flagged for
+  the P1 joint review). P1 exit criteria 1 and 2 met for column-primary tables: the model and
+  query differentials, crash loop 200/200 and process kill 20/20 on column tables; the 4× run
+  at ≤ 56.3 MiB against 128 MiB; columnar aggregates at 0.12–0.26 of the row path, 0.33 of the
+  bytes; write amplification 4.60–4.71×; results in
+  [phase-15-results](experiments/phase-15-results.md).
 
 ### Phase 16 — schema evolution
 
