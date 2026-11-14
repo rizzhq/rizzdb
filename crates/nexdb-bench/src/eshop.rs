@@ -1,0 +1,1392 @@
+//! The e-shop workload (Phase 18 spec): a deterministic catalog, carts, orders and order lines,
+//! and a mix of checkout, cart, price/stock, facet, order-history and analytics operations run
+//! by closed-loop or paced clients. Operations the P1 API cannot express are emulated in the
+//! client; [`EMULATIONS`] names them for the report.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use nexdb_core::query::{Query, col, lit, sum};
+use nexdb_core::{
+    ColumnDef, ColumnId, DataType, Error, IndexId, Json, Row, TableDefInput, TableId, Value,
+};
+use nexdb_txn::Engine;
+use rand::{Rng, SeedableRng};
+use rand_chacha::ChaCha8Rng;
+
+use crate::experiments::percentile;
+
+/// Operations the P1 API cannot express directly, and how the workload emulates them (Phase 18
+/// spec, "Operations and mix"; exit criterion 7).
+pub const EMULATIONS: &[(&str, &str)] = &[
+    (
+        "checkout",
+        "composite key (order, line) as order * 8 + line; stock decrement rewrites the whole \
+         product row (no partial update)",
+    ),
+    ("price_stock", "full-row update of the product"),
+    (
+        "facet",
+        "no filtered facet counts and no index intersection: one index lookup on the more \
+         selective filter, the other filter and all counts in the client over fetched rows",
+    ),
+    (
+        "history",
+        "no range index on (customer, created): equality index lookup, then a client-side sort",
+    ),
+    (
+        "analytics",
+        "no expressions in aggregates: SUM over a stored amount = qty * price_cents column",
+    ),
+];
+
+/// Milliseconds per day of the synthetic clock.
+const DAY_MS: i64 = 86_400_000;
+/// The synthetic "now" at load time: day 20 000 (2024-10-04), so initial orders span the 30
+/// days before it.
+const BASE_MS: i64 = 20_000 * DAY_MS;
+/// Lines per order key slot (`order * LINE_SLOTS + line`).
+const LINE_SLOTS: i64 = 8;
+/// Checkout retries after a conflict.
+const RETRIES: usize = 5;
+
+/// Product column ids (positions in [`product_def`]).
+mod p {
+    pub const ID: usize = 0;
+    pub const BRAND: usize = 1;
+    pub const CATEGORY: usize = 2;
+    pub const COLOR: usize = 3;
+    pub const SIZE: usize = 4;
+    pub const MATERIAL: usize = 5;
+    pub const PRICE: usize = 6;
+    pub const PRICE_BAND: usize = 7;
+    pub const STOCK: usize = 8;
+}
+
+/// The operations of the mix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Op {
+    /// Cart to order: stock decrements, order and lines inserted, cart emptied.
+    Checkout,
+    /// Read-modify-write of one cart.
+    Cart,
+    /// One product's price or stock changes.
+    PriceStock,
+    /// Category (and brand) filter with counts per color, size, material, price band.
+    Facet,
+    /// Unfiltered counts of one facet index.
+    FacetGlobal,
+    /// A customer's last 20 orders.
+    History,
+    /// Revenue per category over the last 7 days.
+    Analytics,
+}
+
+impl Op {
+    /// All operations, in report order.
+    pub const ALL: [Op; 7] = [
+        Op::Checkout,
+        Op::Cart,
+        Op::PriceStock,
+        Op::Facet,
+        Op::FacetGlobal,
+        Op::History,
+        Op::Analytics,
+    ];
+
+    /// Report name.
+    pub fn name(self) -> &'static str {
+        match self {
+            Op::Checkout => "checkout",
+            Op::Cart => "cart",
+            Op::PriceStock => "price_stock",
+            Op::Facet => "facet",
+            Op::FacetGlobal => "facet_global",
+            Op::History => "history",
+            Op::Analytics => "analytics",
+        }
+    }
+}
+
+/// The default mix in per cent (Phase 18 spec; `facet_global` takes 5 of the facet share).
+/// Analytics is not in the client mix: one dedicated thread runs it back to back.
+const MIX: [(Op, u32); 6] = [
+    (Op::Checkout, 10),
+    (Op::Cart, 25),
+    (Op::PriceStock, 5),
+    (Op::Facet, 35),
+    (Op::FacetGlobal, 5),
+    (Op::History, 20),
+];
+
+/// Workload options.
+#[derive(Clone, Debug)]
+pub struct EshopOpts {
+    /// Products; the other sizes follow (Phase 18 spec, "E-shop data set").
+    pub products: i64,
+    /// Measured seconds.
+    pub seconds: f64,
+    /// Warm-up seconds before measuring.
+    pub warmup: f64,
+    /// Client threads.
+    pub clients: usize,
+    /// Open-loop total operations per second; `None` is closed-loop (saturated).
+    pub rate: Option<f64>,
+    /// Data and workload seed.
+    pub seed: u64,
+    /// Whether the dedicated analytics thread runs.
+    pub analytics: bool,
+    /// Test mode: each client runs exactly this many operations, cycling through every
+    /// operation of the mix (no warm-up, no time limit), and analytics runs once.
+    pub ops: Option<usize>,
+}
+
+impl Default for EshopOpts {
+    fn default() -> Self {
+        Self {
+            products: 200_000,
+            seconds: 120.0,
+            warmup: 10.0,
+            clients: 8,
+            rate: None,
+            seed: 18,
+            analytics: true,
+            ops: None,
+        }
+    }
+}
+
+/// The created tables and indexes, and what the generator knows about the data.
+pub struct Eshop {
+    /// `products`.
+    pub products: TableId,
+    /// `customers`.
+    pub customers: TableId,
+    /// `carts`.
+    pub carts: TableId,
+    /// `orders`.
+    pub orders: TableId,
+    /// `order_lines` (column-primary).
+    pub lines: TableId,
+    /// Facet indexes on `brand`, `category`, `color`, `size`, `material`, `price_band`.
+    pub facet: [IndexId; 6],
+    /// `orders.customer`.
+    pub orders_by_customer: IndexId,
+    /// Products per brand and per category (fixed after load).
+    pub brand_count: Vec<usize>,
+    /// Products per category.
+    pub category_count: Vec<usize>,
+    /// Initial stock per product.
+    pub initial_stock: Vec<i64>,
+    /// Stock added by committed restocks, per product.
+    pub restocked: Vec<AtomicI64>,
+    /// Next order id.
+    pub next_order: AtomicI64,
+    /// Customers.
+    pub n_customers: i64,
+    /// Carts.
+    pub n_carts: i64,
+    brand_zipf: Zipf,
+    category_zipf: Zipf,
+    product_zipf: Zipf,
+    customer_zipf: Zipf,
+}
+
+/// A Zipf-like sampler over `0..n` with exponent `s` (inverse CDF by binary search).
+struct Zipf {
+    cdf: Vec<f64>,
+}
+
+impl Zipf {
+    fn new(n: usize, s: f64) -> Self {
+        let mut acc = 0.0;
+        let mut cdf = Vec::with_capacity(n);
+        for i in 0..n {
+            #[allow(clippy::cast_precision_loss)]
+            let w = 1.0 / ((i + 1) as f64).powf(s);
+            acc += w;
+            cdf.push(acc);
+        }
+        for c in &mut cdf {
+            *c /= acc;
+        }
+        Self { cdf }
+    }
+
+    fn sample(&self, rng: &mut impl Rng) -> usize {
+        let u: f64 = rng.random();
+        self.cdf.partition_point(|&c| c < u).min(self.cdf.len() - 1)
+    }
+}
+
+fn column(name: &str, data_type: DataType) -> ColumnDef {
+    ColumnDef {
+        name: name.to_owned(),
+        data_type,
+        nullable: false,
+    }
+}
+
+fn product_def() -> TableDefInput {
+    let mut columns = vec![
+        column("id", DataType::Int64),
+        column("brand", DataType::Int64),
+        column("category", DataType::Int64),
+        column("color", DataType::Int64),
+        column("size", DataType::Int64),
+        column("material", DataType::Int64),
+        column("price_cents", DataType::Int64),
+        column("price_band", DataType::Int64),
+        column("stock", DataType::Int64),
+        column("rating", DataType::Int64),
+    ];
+    for a in 1..=8 {
+        columns.push(column(&format!("a{a}"), DataType::Int64));
+    }
+    columns.push(column("name", DataType::Text));
+    columns.push(column("attrs", DataType::Json));
+    TableDefInput {
+        name: "products".to_owned(),
+        columns,
+        primary_key: ColumnId::ZERO,
+    }
+}
+
+fn simple_def(name: &str, columns: &[(&str, DataType)]) -> TableDefInput {
+    TableDefInput {
+        name: name.to_owned(),
+        columns: columns.iter().map(|(n, t)| column(n, *t)).collect(),
+        primary_key: ColumnId::ZERO,
+    }
+}
+
+/// Names of the column-primary tables to pass in `EngineConfig::column_primary_tables`.
+pub const COLUMN_TABLES: &[&str] = &["order_lines"];
+
+/// Price band of a price (10 bands, 0..10).
+fn price_band(price_cents: i64) -> i64 {
+    const BOUNDS: [i64; 9] = [
+        1_000, 2_000, 3_000, 5_000, 7_500, 10_000, 15_000, 25_000, 50_000,
+    ];
+    #[allow(clippy::cast_possible_wrap)]
+    let band = BOUNDS.partition_point(|&b| b <= price_cents) as i64;
+    band
+}
+
+fn product_row(id: i64, brand: i64, category: i64, rng: &mut impl Rng) -> (Row, i64) {
+    let price = rng.random_range(300..80_000);
+    let stock = rng.random_range(50..500);
+    let mut values = vec![
+        Value::Int64(id),
+        Value::Int64(brand),
+        Value::Int64(category),
+        Value::Int64(rng.random_range(0..20)),
+        Value::Int64(rng.random_range(0..12)),
+        Value::Int64(rng.random_range(0..30)),
+        Value::Int64(price),
+        Value::Int64(price_band(price)),
+        Value::Int64(stock),
+        Value::Int64(rng.random_range(0..50)),
+    ];
+    for a in 1..=8_i64 {
+        values.push(Value::Int64(rng.random_range(0..(2 + a * 12))));
+    }
+    values.push(Value::text(&format!("product {id} of brand {brand}")));
+    let attrs = format!(
+        r#"{{"description":"{}","weight_g":{},"tags":["t{}","t{}","t{}"],"dims":{{"w":{},"h":{},"d":{}}}}}"#,
+        "lorem ipsum dolor sit amet ".repeat(8),
+        rng.random_range(10..5_000),
+        rng.random_range(0..100),
+        rng.random_range(0..100),
+        rng.random_range(0..100),
+        rng.random_range(1..100),
+        rng.random_range(1..100),
+        rng.random_range(1..100),
+    );
+    values.push(Value::Json(Json::parse(&attrs).expect("json")));
+    (Row::new(values), stock)
+}
+
+fn cart_items(rng: &mut impl Rng, products: &Zipf) -> Value {
+    let n = rng.random_range(1..=5);
+    let items: Vec<String> = (0..n)
+        .map(|_| format!(r#"[{},{}]"#, products.sample(rng), rng.random_range(1..=3)))
+        .collect();
+    Value::Json(Json::parse(&format!("[{}]", items.join(","))).expect("json"))
+}
+
+fn parse_cart(v: &Value) -> Vec<(i64, i64)> {
+    let Value::Json(j) = v else {
+        return Vec::new();
+    };
+    let Ok(serde_json::Value::Array(items)) = serde_json::from_str(j.as_str()) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|it| {
+            let a = it.as_array()?;
+            Some((a.first()?.as_i64()?, a.get(1)?.as_i64()?))
+        })
+        .collect()
+}
+
+fn order_row(id: i64, customer: i64, created: i64, total: i64) -> Row {
+    Row::new(vec![
+        Value::Int64(id),
+        Value::Int64(customer),
+        Value::Int64(created),
+        Value::Int64(0),
+        Value::Int64(total),
+    ])
+}
+
+/// One order line: `(product, category, qty, price)`.
+fn line_row(order: i64, line: i64, item: (i64, i64, i64, i64), created: i64) -> Row {
+    let (product, category, qty, price) = item;
+    Row::new(vec![
+        Value::Int64(order * LINE_SLOTS + line),
+        Value::Int64(order),
+        Value::Int64(product),
+        Value::Int64(category),
+        Value::Int64(qty),
+        Value::Int64(price),
+        Value::Int64(qty * price),
+        Value::Int64(created / DAY_MS),
+    ])
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn cid(c: usize) -> ColumnId {
+    ColumnId::new(c as u16)
+}
+
+fn int(row: &Row, c: usize) -> i64 {
+    match row.values().get(c) {
+        Some(Value::Int64(v)) => *v,
+        other => panic!("column {c}: expected Int64, got {other:?}"),
+    }
+}
+
+fn load<I: Iterator<Item = Row>>(engine: &Engine, t: TableId, rows: I) {
+    let mut tx = engine.begin();
+    let mut n = 0;
+    for row in rows {
+        tx.insert(t, row).expect("insert");
+        n += 1;
+        if n == 1_000 {
+            tx.commit().expect("load commit");
+            tx = engine.begin();
+            n = 0;
+        }
+    }
+    tx.commit().expect("load commit");
+}
+
+/// The `order_lines` definition (shared with `eshop-analytics`).
+pub fn lines_def() -> TableDefInput {
+    simple_def(
+        "order_lines",
+        &[
+            ("id", DataType::Int64),
+            ("order_id", DataType::Int64),
+            ("product", DataType::Int64),
+            ("category", DataType::Int64),
+            ("qty", DataType::Int64),
+            ("price_cents", DataType::Int64),
+            ("amount", DataType::Int64),
+            ("day", DataType::Int64),
+        ],
+    )
+}
+
+/// Creates and loads the data set (`order_lines` must be in the engine's
+/// `column_primary_tables`, see [`COLUMN_TABLES`]).
+///
+/// # Panics
+///
+/// On engine errors.
+#[allow(clippy::too_many_lines)]
+pub fn setup(engine: &Engine, products: i64, seed: u64) -> Eshop {
+    let mut rng = ChaCha8Rng::seed_from_u64(seed);
+    let n_customers = (products / 2).max(1);
+    let n_carts = (products / 10).max(1);
+    let n_orders = products;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let product_zipf = Zipf::new(products as usize, 1.1);
+    let brand_zipf = Zipf::new(200, 1.1);
+    let category_zipf = Zipf::new(500, 1.1);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let customer_zipf = Zipf::new(n_customers as usize, 0.8);
+
+    let (t_products, _) = engine.create_table(product_def()).expect("products");
+    let (t_customers, _) = engine
+        .create_table(simple_def(
+            "customers",
+            &[
+                ("id", DataType::Int64),
+                ("country", DataType::Int64),
+                ("name", DataType::Text),
+                ("email", DataType::Text),
+            ],
+        ))
+        .expect("customers");
+    let (t_carts, _) = engine
+        .create_table(simple_def(
+            "carts",
+            &[
+                ("id", DataType::Int64),
+                ("items", DataType::Json),
+                ("updated", DataType::Int64),
+            ],
+        ))
+        .expect("carts");
+    let (t_orders, _) = engine
+        .create_table(simple_def(
+            "orders",
+            &[
+                ("id", DataType::Int64),
+                ("customer", DataType::Int64),
+                ("created", DataType::Int64),
+                ("status", DataType::Int64),
+                ("total_cents", DataType::Int64),
+            ],
+        ))
+        .expect("orders");
+    let (t_lines, _) = engine.create_table(lines_def()).expect("order_lines");
+
+    let mut brand_count = vec![0; 200];
+    let mut category_count = vec![0; 500];
+    let mut initial_stock = Vec::new();
+    let mut categories = Vec::new();
+    let mut prices = Vec::new();
+    let mut product_rows = Vec::new();
+    for id in 0..products {
+        let brand = brand_zipf.sample(&mut rng);
+        let category = category_zipf.sample(&mut rng);
+        brand_count[brand] += 1;
+        category_count[category] += 1;
+        #[allow(clippy::cast_possible_wrap)]
+        let (row, stock) = product_row(id, brand as i64, category as i64, &mut rng);
+        prices.push(int(&row, p::PRICE));
+        initial_stock.push(stock);
+        #[allow(clippy::cast_possible_wrap)]
+        categories.push(category as i64);
+        product_rows.push(row);
+    }
+    load(engine, t_products, product_rows.into_iter());
+    load(
+        engine,
+        t_customers,
+        (0..n_customers).map(|id| {
+            Row::new(vec![
+                Value::Int64(id),
+                Value::Int64(id % 30),
+                Value::text(&format!("customer {id}")),
+                Value::text(&format!("c{id}@example.com")),
+            ])
+        }),
+    );
+    let carts: Vec<Row> = (0..n_carts)
+        .map(|id| {
+            Row::new(vec![
+                Value::Int64(id),
+                cart_items(&mut rng, &product_zipf),
+                Value::Int64(BASE_MS),
+            ])
+        })
+        .collect();
+    load(engine, t_carts, carts.into_iter());
+    // Initial orders over the 30 days before BASE_MS, three lines each. Their lines do not
+    // touch stock: they predate the initial stock.
+    let mut orders = Vec::new();
+    let mut lines = Vec::new();
+    for id in 0..n_orders {
+        #[allow(clippy::cast_possible_wrap)]
+        let customer = customer_zipf.sample(&mut rng) as i64;
+        let created = BASE_MS - rng.random_range(0..30 * DAY_MS);
+        let mut total = 0;
+        for line in 0..3 {
+            #[allow(clippy::cast_possible_wrap)]
+            let product = product_zipf.sample(&mut rng) as i64;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let (category, price) = (categories[product as usize], prices[product as usize]);
+            let qty = rng.random_range(1..=3);
+            total += qty * price;
+            lines.push(line_row(id, line, (product, category, qty, price), created));
+        }
+        orders.push(order_row(id, customer, created, total));
+    }
+    load(engine, t_orders, orders.into_iter());
+    load(engine, t_lines, lines.into_iter());
+
+    let facet_columns = [
+        ("f_brand", p::BRAND),
+        ("f_category", p::CATEGORY),
+        ("f_color", p::COLOR),
+        ("f_size", p::SIZE),
+        ("f_material", p::MATERIAL),
+        ("f_price_band", p::PRICE_BAND),
+    ];
+    let facet = facet_columns.map(|(name, c)| {
+        engine
+            .create_index(name, t_products, cid(c))
+            .expect("facet index")
+            .0
+    });
+    let (orders_by_customer, ts) = engine
+        .create_index("orders_customer", t_orders, ColumnId::new(1))
+        .expect("orders index");
+    // The workload starts on attached indexes (no re-attach wait in the first lookups).
+    for i in facet.iter().chain([&orders_by_customer]) {
+        assert!(
+            engine.wait_for_index(*i, ts, Duration::from_secs(600)),
+            "index {i:?} attached"
+        );
+    }
+    Eshop {
+        products: t_products,
+        customers: t_customers,
+        carts: t_carts,
+        orders: t_orders,
+        lines: t_lines,
+        facet,
+        orders_by_customer,
+        brand_count,
+        category_count,
+        restocked: (0..products).map(|_| AtomicI64::new(0)).collect(),
+        initial_stock,
+        next_order: AtomicI64::new(n_orders),
+        n_customers,
+        n_carts,
+        brand_zipf,
+        category_zipf,
+        product_zipf,
+        customer_zipf,
+    }
+}
+
+/// The outcome of one operation.
+enum Outcome {
+    Done,
+    /// Committed after this many conflict retries.
+    Retried(usize),
+    /// Gave up after [`RETRIES`] conflicts.
+    Aborted,
+    /// Nothing to do (an empty cart, no stock).
+    Skipped,
+}
+
+fn is_conflict(e: &Error) -> bool {
+    matches!(e, Error::WriteConflict { .. })
+}
+
+/// Checkout of cart `cart`: one transaction (Phase 18 spec, "Operations and mix").
+fn checkout(engine: &Engine, s: &Eshop, cart: i64, now_ms: i64) -> Outcome {
+    for attempt in 0..=RETRIES {
+        let mut tx = engine.begin();
+        let Some((cart_id, cart_row)) = tx.get_by_pk(s.carts, &Value::Int64(cart)).expect("cart")
+        else {
+            return Outcome::Skipped;
+        };
+        let items = parse_cart(&cart_row.values()[1]);
+        let mut sold = Vec::new();
+        for (product, qty) in items {
+            let (pid, row) = tx
+                .get_by_pk(s.products, &Value::Int64(product))
+                .expect("product")
+                .expect("product exists");
+            let stock = int(&row, p::STOCK);
+            if stock < qty {
+                continue;
+            }
+            let mut values = row.values().to_vec();
+            values[p::STOCK] = Value::Int64(stock - qty);
+            tx.update(s.products, pid, Row::new(values))
+                .expect("stock update");
+            sold.push((product, int(&row, p::CATEGORY), qty, int(&row, p::PRICE)));
+        }
+        if sold.is_empty() {
+            return Outcome::Skipped;
+        }
+        let order = s.next_order.fetch_add(1, Ordering::Relaxed);
+        let total = sold.iter().map(|&(_, _, q, pr)| q * pr).sum();
+        tx.insert(s.orders, order_row(order, cart, now_ms, total))
+            .expect("order");
+        for (line, item) in sold.iter().enumerate() {
+            #[allow(clippy::cast_possible_wrap)]
+            tx.insert(s.lines, line_row(order, line as i64, *item, now_ms))
+                .expect("line");
+        }
+        tx.update(
+            s.carts,
+            cart_id,
+            Row::new(vec![
+                Value::Int64(cart),
+                Value::Json(Json::parse("[]").expect("json")),
+                Value::Int64(now_ms),
+            ]),
+        )
+        .expect("cart");
+        match tx.commit() {
+            Ok(_) if attempt == 0 => return Outcome::Done,
+            Ok(_) => return Outcome::Retried(attempt),
+            Err(e) if is_conflict(&e) => {}
+            Err(e) => panic!("checkout: {e}"),
+        }
+    }
+    Outcome::Aborted
+}
+
+/// Read-modify-write of one cart, retried like checkout.
+fn update_cart(engine: &Engine, s: &Eshop, cart: i64, now_ms: i64, rng: &mut impl Rng) -> Outcome {
+    for attempt in 0..=RETRIES {
+        let mut tx = engine.begin();
+        let Some((id, _)) = tx.get_by_pk(s.carts, &Value::Int64(cart)).expect("cart") else {
+            return Outcome::Skipped;
+        };
+        let row = Row::new(vec![
+            Value::Int64(cart),
+            cart_items(rng, &s.product_zipf),
+            Value::Int64(now_ms),
+        ]);
+        tx.update(s.carts, id, row).expect("cart");
+        match tx.commit() {
+            Ok(_) if attempt == 0 => return Outcome::Done,
+            Ok(_) => return Outcome::Retried(attempt),
+            Err(e) if is_conflict(&e) => {}
+            Err(e) => panic!("cart: {e}"),
+        }
+    }
+    Outcome::Aborted
+}
+
+/// A price change (half the time) or a restock of one product.
+fn price_stock(engine: &Engine, s: &Eshop, rng: &mut impl Rng) -> Outcome {
+    #[allow(clippy::cast_possible_wrap)]
+    let product = s.product_zipf.sample(rng) as i64;
+    let restock = rng.random_bool(0.5);
+    let add = rng.random_range(10..100);
+    let price = rng.random_range(300..80_000);
+    for attempt in 0..=RETRIES {
+        let mut tx = engine.begin();
+        let (id, row) = tx
+            .get_by_pk(s.products, &Value::Int64(product))
+            .expect("product")
+            .expect("product exists");
+        let mut values = row.values().to_vec();
+        if restock {
+            values[p::STOCK] = Value::Int64(int(&row, p::STOCK) + add);
+        } else {
+            values[p::PRICE] = Value::Int64(price);
+            values[p::PRICE_BAND] = Value::Int64(price_band(price));
+        }
+        tx.update(s.products, id, Row::new(values))
+            .expect("product");
+        match tx.commit() {
+            Ok(_) => {
+                if restock {
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                    s.restocked[product as usize].fetch_add(add, Ordering::Relaxed);
+                }
+                return if attempt == 0 {
+                    Outcome::Done
+                } else {
+                    Outcome::Retried(attempt)
+                };
+            }
+            Err(e) if is_conflict(&e) => {}
+            Err(e) => panic!("price_stock: {e}"),
+        }
+    }
+    Outcome::Aborted
+}
+
+/// Facet query: category filter (and a brand filter half the time), counts per color, size,
+/// material and price band among matching products. Returns the number of matching rows.
+fn facet(engine: &Engine, s: &Eshop, rng: &mut impl Rng) -> usize {
+    let category = s.category_zipf.sample(rng);
+    let brand = rng.random_bool(0.5).then(|| s.brand_zipf.sample(rng));
+    let tx = engine.begin_read_only();
+    // The more selective filter goes to the index; the other is applied to fetched rows.
+    let (index, value, other) = match brand {
+        Some(b) if s.brand_count[b] < s.category_count[category] => {
+            (s.facet[0], b, Some((p::CATEGORY, category)))
+        }
+        Some(b) => (s.facet[1], category, Some((p::BRAND, b))),
+        None => (s.facet[1], category, None),
+    };
+    // The best P1 path: an index scan returning only the needed columns (not whole rows).
+    let cols = [
+        p::BRAND,
+        p::CATEGORY,
+        p::COLOR,
+        p::SIZE,
+        p::MATERIAL,
+        p::PRICE_BAND,
+    ]
+    .map(cid);
+    #[allow(clippy::cast_possible_wrap)]
+    let batch = tx
+        .index_scan(index, &Value::Int64(value as i64), &cols)
+        .expect("facet scan");
+    let get = |k: usize, i: usize| match batch.columns[k].get(i) {
+        Value::Int64(v) => v,
+        other => panic!("facet column {k}: {other:?}"),
+    };
+    let mut counts: [HashMap<i64, usize>; 4] = Default::default();
+    let mut matched = 0;
+    for i in 0..batch.row_ids.len() {
+        // Positions in `cols`: brand 0, category 1, then the four counted columns.
+        #[allow(clippy::cast_possible_wrap)]
+        if other.is_some_and(|(c, v)| get(usize::from(c == p::CATEGORY), i) != v as i64) {
+            continue;
+        }
+        matched += 1;
+        for (k, count) in counts.iter_mut().enumerate() {
+            *count.entry(get(k + 2, i)).or_default() += 1;
+        }
+    }
+    std::hint::black_box(counts);
+    matched
+}
+
+/// Unfiltered counts of the color facet.
+fn facet_global(engine: &Engine, s: &Eshop) {
+    let tx = engine.begin_read_only();
+    std::hint::black_box(tx.facet_counts(s.facet[2]).expect("facet counts"));
+}
+
+/// A customer's last 20 orders.
+fn history(engine: &Engine, s: &Eshop, rng: &mut impl Rng) -> usize {
+    #[allow(clippy::cast_possible_wrap)]
+    let customer = s.customer_zipf.sample(rng) as i64;
+    let tx = engine.begin_read_only();
+    let mut rows = tx
+        .index_lookup(s.orders_by_customer, &Value::Int64(customer))
+        .expect("history");
+    rows.sort_by_key(|(_, r)| std::cmp::Reverse(int(r, 2)));
+    rows.truncate(20);
+    rows.len()
+}
+
+/// Revenue per category over the days from `from_day` (Phase 18 spec, analytics Q3).
+///
+/// # Panics
+///
+/// On engine errors.
+pub fn revenue_since(engine: &Engine, from_day: i64) -> Vec<(i64, i64)> {
+    let tx = engine.begin_read_only();
+    let q = Query::table("order_lines")
+        .filter(col("day").ge(lit(from_day)))
+        .group_by(["category"])
+        .agg(sum("amount"));
+    let result = nexdb_query::execute(&tx, &q).expect("analytics");
+    let mut out: Vec<(i64, i64)> = result
+        .to_rows()
+        .into_iter()
+        .map(|r| match (&r[0], &r[1]) {
+            (Value::Int64(c), Value::Int64(s)) => (*c, *s),
+            other => panic!("analytics row {other:?}"),
+        })
+        .collect();
+    out.sort_unstable();
+    out
+}
+
+/// Per-operation results.
+#[derive(Clone, Debug, Default)]
+pub struct OpStats {
+    /// Completed operations (committed, read, or skipped).
+    pub count: u64,
+    /// Latency p50 / p99 / p99.9 / max, retries included.
+    pub latency: [Duration; 4],
+    /// Commits that needed at least one retry.
+    pub retried: u64,
+    /// Total conflict retries.
+    pub retries: u64,
+    /// Gave up after the retry limit.
+    pub aborted: u64,
+    /// Nothing to do (empty cart, no stock).
+    pub skipped: u64,
+}
+
+/// The workload's report.
+#[derive(Clone, Debug, Default)]
+pub struct EshopReport {
+    /// Measured seconds.
+    pub seconds: f64,
+    /// Load time.
+    pub load: Duration,
+    /// Operations per second over the measured window, all operations.
+    pub ops_per_s: f64,
+    /// Per operation, in [`Op::ALL`] order.
+    pub ops: Vec<(Op, OpStats)>,
+    /// Committed write transactions per second.
+    pub commits_per_s: f64,
+    /// Bytes the process wrote to storage per committed write transaction (Linux
+    /// `/proc/self/io` `write_bytes`; 0 elsewhere or on `SimVfs`).
+    pub bytes_written_per_commit: f64,
+    /// Largest dirty-set length seen per facet index during the window (sampled each
+    /// second): rows a write marked for re-check (P2 exit criterion 3's baseline).
+    pub facet_dirty_max: [u64; 6],
+    /// Index and projection memory at the end (`Engine::representation_bytes`).
+    pub representation_bytes: String,
+}
+
+fn write_bytes() -> u64 {
+    std::fs::read_to_string("/proc/self/io")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("write_bytes: ")?.trim().parse().ok())
+        })
+        .unwrap_or(0)
+}
+
+#[derive(Default)]
+struct Samples {
+    lat: HashMap<Op, Vec<Duration>>,
+    stats: HashMap<Op, OpStats>,
+}
+
+impl Samples {
+    fn record(&mut self, op: Op, d: Duration, outcome: &Outcome) {
+        self.lat.entry(op).or_default().push(d);
+        let st = self.stats.entry(op).or_default();
+        st.count += 1;
+        match outcome {
+            Outcome::Done => {}
+            Outcome::Retried(n) => {
+                st.retried += 1;
+                st.retries += *n as u64;
+            }
+            Outcome::Aborted => {
+                st.aborted += 1;
+                st.retries += RETRIES as u64;
+            }
+            Outcome::Skipped => st.skipped += 1,
+        }
+    }
+
+    fn merge(&mut self, other: Samples) {
+        for (op, mut v) in other.lat {
+            self.lat.entry(op).or_default().append(&mut v);
+        }
+        for (op, st) in other.stats {
+            let mine = self.stats.entry(op).or_default();
+            mine.count += st.count;
+            mine.retried += st.retried;
+            mine.retries += st.retries;
+            mine.aborted += st.aborted;
+            mine.skipped += st.skipped;
+        }
+    }
+}
+
+fn pick(rng: &mut impl Rng) -> Op {
+    let mut x = rng.random_range(0..100);
+    for (op, share) in MIX {
+        if x < share {
+            return op;
+        }
+        x -= share;
+    }
+    Op::History
+}
+
+/// Runs the mix (Phase 18 spec, "Driver").
+///
+/// # Panics
+///
+/// On engine errors other than conflicts.
+#[allow(clippy::too_many_lines)]
+pub fn run(engine: &Engine, s: &Eshop, opts: &EshopOpts) -> EshopReport {
+    let measuring = AtomicBool::new(false);
+    let stop = AtomicBool::new(false);
+    let commits = AtomicU64::new(0);
+    let start = Instant::now();
+    let now_ms = |start: Instant| {
+        #[allow(clippy::cast_possible_truncation)]
+        let elapsed = start.elapsed().as_millis() as i64;
+        BASE_MS + elapsed
+    };
+    let interval = opts
+        .rate
+        .map(|r| Duration::from_secs_f64(opts.clients as f64 / r));
+    let mut all = Samples::default();
+    let mut bytes = [0u64; 2];
+    let mut window = Duration::ZERO;
+    let mut commits_measured = 0;
+    let mut dirty = [0_u64; 6];
+    std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for c in 0..opts.clients {
+            let (measuring, stop, commits) = (&measuring, &stop, &commits);
+            handles.push(scope.spawn(move || {
+                let mut rng = ChaCha8Rng::seed_from_u64(opts.seed ^ (0x5eed + c as u64));
+                let mut samples = Samples::default();
+                let mut next =
+                    interval.map(|i| Instant::now() + i.mul_f64(c as f64 / opts.clients as f64));
+                let mut done = 0;
+                while !stop.load(Ordering::Relaxed) && opts.ops.is_none_or(|n| done < n) {
+                    // Open loop: the operation's latency counts from its scheduled start.
+                    let t0 = match (next, interval) {
+                        (Some(at), Some(i)) => {
+                            let now = Instant::now();
+                            if at > now {
+                                std::thread::sleep(at - now);
+                            }
+                            next = Some(at + i);
+                            at
+                        }
+                        _ => Instant::now(),
+                    };
+                    let op = if opts.ops.is_some() {
+                        MIX[done % MIX.len()].0
+                    } else {
+                        pick(&mut rng)
+                    };
+                    done += 1;
+                    let now = now_ms(start);
+                    let outcome = match op {
+                        Op::Checkout => {
+                            let o = checkout(engine, s, rng.random_range(0..s.n_carts), now);
+                            if matches!(o, Outcome::Done | Outcome::Retried(_)) {
+                                commits.fetch_add(1, Ordering::Relaxed);
+                            }
+                            o
+                        }
+                        Op::Cart => {
+                            let o = update_cart(
+                                engine,
+                                s,
+                                rng.random_range(0..s.n_carts),
+                                now,
+                                &mut rng,
+                            );
+                            if matches!(o, Outcome::Done | Outcome::Retried(_)) {
+                                commits.fetch_add(1, Ordering::Relaxed);
+                            }
+                            o
+                        }
+                        Op::PriceStock => {
+                            let o = price_stock(engine, s, &mut rng);
+                            if matches!(o, Outcome::Done | Outcome::Retried(_)) {
+                                commits.fetch_add(1, Ordering::Relaxed);
+                            }
+                            o
+                        }
+                        Op::Facet => {
+                            facet(engine, s, &mut rng);
+                            Outcome::Done
+                        }
+                        Op::FacetGlobal => {
+                            facet_global(engine, s);
+                            Outcome::Done
+                        }
+                        Op::History => {
+                            history(engine, s, &mut rng);
+                            Outcome::Done
+                        }
+                        Op::Analytics => unreachable!("analytics runs on its own thread"),
+                    };
+                    if measuring.load(Ordering::Relaxed) || opts.ops.is_some() {
+                        samples.record(op, t0.elapsed(), &outcome);
+                    }
+                }
+                samples
+            }));
+        }
+        if opts.analytics {
+            let (measuring, stop) = (&measuring, &stop);
+            handles.push(scope.spawn(move || {
+                let mut samples = Samples::default();
+                loop {
+                    let t0 = Instant::now();
+                    let today = now_ms(start) / DAY_MS;
+                    std::hint::black_box(revenue_since(engine, today - 6));
+                    if measuring.load(Ordering::Relaxed) || opts.ops.is_some() {
+                        samples.record(Op::Analytics, t0.elapsed(), &Outcome::Done);
+                    }
+                    if opts.ops.is_some() || stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                }
+                samples
+            }));
+        }
+        if opts.ops.is_none() {
+            std::thread::sleep(Duration::from_secs_f64(opts.warmup));
+        }
+        let c0 = commits.load(Ordering::Relaxed);
+        bytes[0] = write_bytes();
+        let t0 = Instant::now();
+        measuring.store(true, Ordering::Relaxed);
+        if opts.ops.is_none() {
+            let end = t0 + Duration::from_secs_f64(opts.seconds);
+            while Instant::now() < end {
+                for (k, i) in s.facet.iter().enumerate() {
+                    dirty[k] = dirty[k].max(engine.index_dirty_len(*i).unwrap_or(0));
+                }
+                std::thread::sleep(
+                    Duration::from_secs(1).min(end.saturating_duration_since(Instant::now())),
+                );
+            }
+        }
+        measuring.store(false, Ordering::Relaxed);
+        window = t0.elapsed();
+        bytes[1] = write_bytes();
+        commits_measured = commits.load(Ordering::Relaxed) - c0;
+        if opts.ops.is_none() {
+            stop.store(true, Ordering::Relaxed);
+        }
+        for h in handles {
+            all.merge(h.join().expect("client"));
+        }
+    });
+    let secs = window.as_secs_f64();
+    let mut report = EshopReport {
+        seconds: secs,
+        facet_dirty_max: dirty,
+        representation_bytes: format!("{:?}", engine.representation_bytes()),
+        ..EshopReport::default()
+    };
+    let mut total = 0;
+    for op in Op::ALL {
+        let Some(mut st) = all.stats.remove(&op) else {
+            continue;
+        };
+        let lat = all.lat.remove(&op).unwrap_or_default();
+        st.latency = [
+            percentile(&lat, 50.0),
+            percentile(&lat, 99.0),
+            percentile(&lat, 99.9),
+            lat.iter().max().copied().unwrap_or_default(),
+        ];
+        total += st.count;
+        report.ops.push((op, st));
+    }
+    #[allow(clippy::cast_precision_loss)]
+    {
+        report.ops_per_s = total as f64 / secs;
+        report.commits_per_s = commits_measured as f64 / secs;
+        report.bytes_written_per_commit = if commits_measured == 0 {
+            0.0
+        } else {
+            bytes[1].saturating_sub(bytes[0]) as f64 / commits_measured as f64
+        };
+    }
+    report
+}
+
+/// Checks that no stock update was lost: for every product, the initial stock plus committed
+/// restocks minus the quantities in order lines written by the workload equals its stock now.
+/// Returns the number of products checked.
+///
+/// # Panics
+///
+/// On a mismatch or engine errors.
+pub fn check_stock(engine: &Engine, s: &Eshop, first_workload_order: i64) -> usize {
+    let tx = engine.begin_read_only();
+    let mut sold = vec![0_i64; s.initial_stock.len()];
+    for (_, line) in tx.scan(s.lines).expect("lines") {
+        if int(&line, 1) >= first_workload_order {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            {
+                sold[int(&line, 2) as usize] += int(&line, 4);
+            }
+        }
+    }
+    let mut checked = 0;
+    for (_, row) in tx.scan(s.products).expect("products") {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let id = int(&row, p::ID) as usize;
+        let expected = s.initial_stock[id] + s.restocked[id].load(Ordering::Relaxed) - sold[id];
+        assert_eq!(
+            int(&row, p::STOCK),
+            expected,
+            "product {id}: lost stock update"
+        );
+        checked += 1;
+    }
+    checked
+}
+
+/// Formats a report for the run log.
+pub fn render(report: &EshopReport, load: Duration) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "eshop: load {:.1} s, {:.1} s measured, {:.0} ops/s, {:.0} commits/s, {:.0} bytes written/commit",
+        load.as_secs_f64(),
+        report.seconds,
+        report.ops_per_s,
+        report.commits_per_s,
+        report.bytes_written_per_commit
+    );
+    let _ = writeln!(
+        out,
+        "facet dirty max (brand, category, color, size, material, price_band): {:?}",
+        report.facet_dirty_max
+    );
+    let _ = writeln!(out, "representations: {}", report.representation_bytes);
+    let _ = writeln!(
+        out,
+        "{:<13} {:>9} {:>10} {:>10} {:>10} {:>10} {:>8} {:>8} {:>8} {:>8}",
+        "op", "count", "p50", "p99", "p99.9", "max", "retried", "retries", "aborted", "skipped"
+    );
+    for (op, st) in &report.ops {
+        let _ = writeln!(
+            out,
+            "{:<13} {:>9} {:>10.3?} {:>10.3?} {:>10.3?} {:>10.3?} {:>8} {:>8} {:>8} {:>8}",
+            op.name(),
+            st.count,
+            st.latency[0],
+            st.latency[1],
+            st.latency[2],
+            st.latency[3],
+            st.retried,
+            st.retries,
+            st.aborted,
+            st.skipped
+        );
+    }
+    let _ = writeln!(out, "emulations:");
+    for (op, how) in EMULATIONS {
+        let _ = writeln!(out, "  {op}: {how}");
+    }
+    out
+}
+
+/// Builds an engine configuration for the e-shop (`order_lines` column-primary).
+pub fn config(base: nexdb_txn::EngineConfig) -> nexdb_txn::EngineConfig {
+    nexdb_txn::EngineConfig {
+        column_primary_tables: COLUMN_TABLES.iter().map(|s| (*s).to_owned()).collect(),
+        lsm: crate::workload::bench_lsm(),
+        ..base
+    }
+}
+
+/// The analytics comparison's queries (Phase 18 spec, "Analytics comparison"): Q1 total, Q2 per
+/// category, Q3 per category from day `from_day`. Results as `(category or -1, sum)` sorted.
+///
+/// # Panics
+///
+/// On engine errors.
+pub fn analytics_queries(engine: &Engine, from_day: i64) -> [Vec<(i64, i64)>; 3] {
+    let tx = engine.begin_read_only();
+    let run = |q: Query| -> Vec<(i64, i64)> {
+        let result = nexdb_query::execute(&tx, &q).expect("analytics");
+        let mut out: Vec<(i64, i64)> = result
+            .to_rows()
+            .into_iter()
+            .map(|r| match r.as_slice() {
+                [Value::Int64(s)] => (-1, *s),
+                [Value::Int64(c), Value::Int64(s)] => (*c, *s),
+                other => panic!("analytics row {other:?}"),
+            })
+            .collect();
+        out.sort_unstable();
+        out
+    };
+    [
+        run(Query::table("order_lines").agg(sum("amount"))),
+        run(Query::table("order_lines")
+            .group_by(["category"])
+            .agg(sum("amount"))),
+        run(Query::table("order_lines")
+            .filter(col("day").ge(lit(from_day)))
+            .group_by(["category"])
+            .agg(sum("amount"))),
+    ]
+}
+
+/// One generated analytics line: `(id, order, product, category, qty, price, amount, day)`.
+fn analytics_line(i: i64, rng: &mut impl Rng, category: &Zipf) -> [i64; 8] {
+    let qty = rng.random_range(1..=3);
+    let price = rng.random_range(300..80_000);
+    #[allow(clippy::cast_possible_wrap)]
+    let cat = category.sample(rng) as i64;
+    [
+        i,
+        i / 3,
+        rng.random_range(0..200_000),
+        cat,
+        qty,
+        price,
+        qty * price,
+        BASE_MS / DAY_MS - rng.random_range(0..365),
+    ]
+}
+
+/// The analytics comparison's report.
+#[derive(Debug, Default)]
+pub struct AnalyticsReport {
+    /// Lines loaded.
+    pub lines: i64,
+    /// Load (inserts and commits) and compaction time.
+    pub load: Duration,
+    /// Flush and full compaction.
+    pub compact: Duration,
+    /// Q1–Q3 cold (first run after a reopen, page cache dropped if allowed).
+    pub cold: [Duration; 3],
+    /// Q1–Q3 warm (best of 3).
+    pub warm: [Duration; 3],
+    /// Whether the page cache was dropped before the cold runs.
+    pub caches_dropped: bool,
+    /// Q3's day literal (also passed to DuckDB).
+    pub from_day: i64,
+    /// Q1's total and a checksum of Q2 and Q3 (sum of category * sum), for the DuckDB
+    /// cross-check.
+    pub checks: [i128; 3],
+}
+
+fn checksum(rows: &[(i64, i64)]) -> i128 {
+    rows.iter()
+        .map(|&(c, s)| i128::from(c + 2) * i128::from(s))
+        .sum()
+}
+
+fn drop_caches() -> bool {
+    // Best effort (root only); the runner runs as root on the measurement VM.
+    std::process::Command::new("sync").status().is_ok()
+        && std::fs::write("/proc/sys/vm/drop_caches", "3").is_ok()
+}
+
+/// `eshop-analytics` (Phase 18 spec): loads `lines` order lines into a column-primary table in
+/// `dir` (a real directory), writes them to `csv` if given, compacts, reopens and times Q1–Q3
+/// cold and warm.
+///
+/// # Panics
+///
+/// On engine or file errors.
+pub fn analytics(
+    dir: &std::path::Path,
+    lines: i64,
+    csv: Option<&std::path::Path>,
+    seed: u64,
+) -> AnalyticsReport {
+    use std::io::Write as _;
+    let mut rng = ChaCha8Rng::seed_from_u64(seed);
+    let category = Zipf::new(500, 1.1);
+    let mut report = AnalyticsReport {
+        lines,
+        from_day: BASE_MS / DAY_MS - 6,
+        ..AnalyticsReport::default()
+    };
+    let cfg = || config(nexdb_txn::EngineConfig::default());
+    {
+        let vfs = std::sync::Arc::new(nexdb_log::StdVfs::new(dir).expect("directory"));
+        let engine = Engine::create(vfs, cfg()).expect("create (empty directory)");
+        let (t, _) = engine.create_table(lines_def()).expect("order_lines");
+        let mut out = csv.map(|p| {
+            let mut w = std::io::BufWriter::new(std::fs::File::create(p).expect("csv"));
+            writeln!(w, "id,order_id,product,category,qty,price_cents,amount,day").expect("csv");
+            w
+        });
+        let t0 = Instant::now();
+        let mut tx = engine.begin();
+        for i in 0..lines {
+            let l = analytics_line(i, &mut rng, &category);
+            if let Some(w) = out.as_mut() {
+                writeln!(
+                    w,
+                    "{},{},{},{},{},{},{},{}",
+                    l[0], l[1], l[2], l[3], l[4], l[5], l[6], l[7]
+                )
+                .expect("csv");
+            }
+            tx.insert(t, Row::new(l.iter().map(|v| Value::Int64(*v)).collect()))
+                .expect("insert");
+            if (i + 1) % 10_000 == 0 {
+                tx.commit().expect("load commit");
+                tx = engine.begin();
+            }
+        }
+        tx.commit().expect("load commit");
+        report.load = t0.elapsed();
+        if let Some(w) = out.as_mut() {
+            w.flush().expect("csv");
+        }
+        let t1 = Instant::now();
+        engine.checkpoint_flushing().expect("flush");
+        engine.lsm_compact_all(t).expect("compact");
+        engine.checkpoint().expect("checkpoint");
+        report.compact = t1.elapsed();
+    }
+    report.caches_dropped = drop_caches();
+    let vfs = std::sync::Arc::new(nexdb_log::StdVfs::new(dir).expect("directory"));
+    let engine = Engine::open(vfs, cfg()).expect("reopen");
+    // Cold: one query per fresh state is not possible in one process without a reopen per
+    // query; Q1 is cold, Q2 and Q3 follow on the same open (the runner's DuckDB side matches:
+    // one fresh CLI process runs Q1, Q2, Q3 in order).
+    let tx_time = |q: usize| {
+        let t0 = Instant::now();
+        let r = single_query(&engine, q, report.from_day);
+        (t0.elapsed(), r)
+    };
+    let mut results: [Vec<(i64, i64)>; 3] = Default::default();
+    for (q, result) in results.iter_mut().enumerate() {
+        let (d, r) = tx_time(q);
+        report.cold[q] = d;
+        *result = r;
+    }
+    for q in 0..3 {
+        report.warm[q] = (0..3).map(|_| tx_time(q).0).min().expect("runs");
+    }
+    report.checks = [
+        results[0].first().map_or(0, |&(_, s)| i128::from(s)),
+        checksum(&results[1]),
+        checksum(&results[2]),
+    ];
+    report
+}
+
+fn single_query(engine: &Engine, q: usize, from_day: i64) -> Vec<(i64, i64)> {
+    let tx = engine.begin_read_only();
+    let query = match q {
+        0 => Query::table("order_lines").agg(sum("amount")),
+        1 => Query::table("order_lines")
+            .group_by(["category"])
+            .agg(sum("amount")),
+        _ => Query::table("order_lines")
+            .filter(col("day").ge(lit(from_day)))
+            .group_by(["category"])
+            .agg(sum("amount")),
+    };
+    let result = nexdb_query::execute(&tx, &query).expect("analytics");
+    let mut out: Vec<(i64, i64)> = result
+        .to_rows()
+        .into_iter()
+        .map(|r| match r.as_slice() {
+            [Value::Int64(s)] => (-1, *s),
+            [Value::Int64(c), Value::Int64(s)] => (*c, *s),
+            other => panic!("analytics row {other:?}"),
+        })
+        .collect();
+    out.sort_unstable();
+    out
+}
+
+/// The DuckDB side of the comparison, for the runner: SQL reading `csv` with explicit types
+/// and the same three queries, in the same order, with the same day literal.
+pub fn duckdb_sql(csv: &str, from_day: i64) -> String {
+    format!(
+        "CREATE TABLE order_lines AS SELECT * FROM read_csv('{csv}', header = true, columns = \
+         {{'id': 'BIGINT', 'order_id': 'BIGINT', 'product': 'BIGINT', 'category': 'BIGINT', \
+         'qty': 'BIGINT', 'price_cents': 'BIGINT', 'amount': 'BIGINT', 'day': 'BIGINT'}});\n\
+         CHECKPOINT;\n"
+    ) + &duckdb_queries(from_day)
+}
+
+/// The three queries in DuckDB SQL, each also printing the cross-check value.
+pub fn duckdb_queries(from_day: i64) -> String {
+    format!(
+        "SELECT SUM(amount) AS q1 FROM order_lines;\n\
+         SELECT SUM((category + 2) * s) AS q2 FROM (SELECT category, SUM(amount) AS s FROM order_lines GROUP BY category);\n\
+         SELECT SUM((category + 2) * s) AS q3 FROM (SELECT category, SUM(amount) AS s FROM order_lines WHERE day >= {from_day} GROUP BY category);\n"
+    )
+}

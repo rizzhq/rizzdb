@@ -300,6 +300,7 @@ dependencies = [
  "nexdb-txn",
  "rand 0.9.5",
  "rand_chacha",
+ "serde_json",
  "stats_alloc",
 ]
 

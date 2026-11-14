@@ -1,8 +1,143 @@
 #!/bin/bash
-# Startup script of a one-shot NexDB measurement VM (docs/bench-gcp.md).
-# Reads its job from instance metadata, measures, uploads to Cloud Storage, deletes itself.
+# Startup script of a one-shot NexDB measurement VM (docs/bench-gcp.md, Phase 18 spec "Suites").
+# Reads its job from instance metadata, measures, uploads to Cloud Storage after every
+# command, deletes itself.
+#
+# Dry run (no VM, no setup): NEXDB_SUITE_DRY=1 bash gce-startup.sh <suite>
 set -uo pipefail
 export HOME=/root
+BIN=/opt/nexdb/target/release
+DUCKDB_VERSION=v1.1.3
+
+# ---- suites (functions, so a dry run can list them) -------------------------------------
+
+suite_smoke() {
+  fio_disk nvme
+  fio_disk pd
+  for d in nvme pd; do
+    run_cmd "commit-disk-$d" "$BIN/nexdb-experiment" commit-disk --dir "/mnt/$d/commit-disk"
+  done
+}
+
+suite_baseline() {
+  fio_disk nvme
+  fio_disk pd
+  for d in nvme pd; do
+    run_cmd "commit-disk-$d" "$BIN/nexdb-experiment" commit-disk --dir "/mnt/$d/commit-disk" \
+      $(fio_flag "$d")
+  done
+  run_cmd eshop-nvme "$BIN/nexdb-experiment" eshop --dir /mnt/nvme/eshop
+  run_cmd eshop-pd "$BIN/nexdb-experiment" eshop --dir /mnt/pd/eshop
+  run_cmd eshop-paced-nvme "$BIN/nexdb-experiment" eshop --dir /mnt/nvme/eshop-paced \
+    --rate "$(half_rate eshop-nvme)"
+  run_cmd latency-reference "$BIN/nexdb-experiment" latency --seconds 60
+  run_cmd latency-lsm "$BIN/nexdb-experiment" latency --seconds 60 --storage lsm
+  run_cmd wa-lsm "$BIN/nexdb-experiment" latency --seconds 600 --storage lsm
+  run_cmd wa-column "$BIN/nexdb-experiment" latency --seconds 600 --storage column
+  run_cmd lsm-reads "$BIN/nexdb-experiment" lsm-reads --rows 1000000
+  run_cmd recovery-lsm "$BIN/nexdb-experiment" recovery --storage lsm --rows 1000000
+  run_cmd recovery-column "$BIN/nexdb-experiment" recovery --storage column --rows 1000000
+}
+
+suite_analytics() {
+  run_cmd eshop-analytics "$BIN/nexdb-experiment" eshop-analytics --dir /mnt/nvme/analytics \
+    --lines "${NEXDB_LINES:-10000000}" --csv /mnt/nvme/lines.csv
+  duckdb_side
+}
+
+# ---- helpers -----------------------------------------------------------------------------
+
+DRY=${NEXDB_SUITE_DRY:-}
+
+# run_cmd NAME CMD...: runs one command outside the ERR trap, records output, wall time, peak
+# RSS and a failure line, then uploads the run directory.
+run_cmd() {
+  local name=$1; shift
+  if [ -n "$DRY" ]; then echo "$name: $*"; return 0; fi
+  echo "== $name: $* ($(date -Is))"
+  mkdir -p /mnt/nvme/commit-disk /mnt/nvme/eshop /mnt/nvme/eshop-paced /mnt/nvme/analytics \
+    /mnt/pd/commit-disk /mnt/pd/eshop
+  local t0=$SECONDS rc
+  /usr/bin/time -v -o "$OUT/$name.time" "$@" > "$OUT/$name.txt" 2>&1
+  rc=$?
+  echo "wall_seconds: $((SECONDS - t0))" >> "$OUT/$name.time"
+  [ "$rc" -eq 0 ] || echo "$name exit $rc" >> "$OUT/failures.txt"
+  # Free the disk for the next command (each command uses its own directory).
+  rm -rf /mnt/nvme/commit-disk /mnt/pd/commit-disk /mnt/nvme/eshop* /mnt/pd/eshop*
+  upload
+  return 0
+}
+
+fio_disk() {
+  local d=$1
+  if [ -n "$DRY" ]; then echo "fio-$d: fio 4 KiB write + fdatasync 30 s on /mnt/$d"; return 0; fi
+  fio --name="fsync-$d" --directory="/mnt/$d" --rw=write --bs=4k --size=256m --fdatasync=1 \
+      --ioengine=sync --runtime=30 --time_based --output-format=json > "$OUT/fio-$d.json" || true
+  rm -f "/mnt/$d"/fsync-"$d"*
+  local p50
+  p50=$(jq -r '.jobs[0].sync.lat_ns.percentile["50.000000"] // empty' "$OUT/fio-$d.json" 2>/dev/null)
+  if [ -n "$p50" ]; then
+    echo "$d fio fdatasync p50 ns: $p50" >> "$OUT/fio-gate.txt"
+  else
+    echo "$d fio unavailable" >> "$OUT/fio-gate.txt"
+  fi
+  upload
+}
+
+# fio_flag DISK: "--fio-p50-us X" from the disk's fio run, or nothing (Phase 10 gate).
+fio_flag() {
+  [ -n "$DRY" ] && { echo "--fio-p50-us <fio p50 of $1>"; return 0; }
+  local ns
+  ns=$(jq -r '.jobs[0].sync.lat_ns.percentile["50.000000"] // empty' "$OUT/fio-$1.json" 2>/dev/null)
+  [ -n "$ns" ] && echo "--fio-p50-us $((ns / 1000))"
+}
+
+# half_rate NAME: 50 % of the closed-loop ops/s of an eshop run (Phase 18 spec).
+half_rate() {
+  [ -n "$DRY" ] && { echo "<50 % of $1 ops/s>"; return 0; }
+  local ops
+  ops=$(grep -oP '[0-9.]+(?= ops/s)' "$OUT/$1.txt" | head -1)
+  awk -v o="${ops:-2000}" 'BEGIN { printf "%d", o / 2 }'
+}
+
+duckdb_side() {
+  if [ -n "$DRY" ]; then
+    echo "duckdb: $DUCKDB_VERSION, load lines.csv, Q1-Q3 cold and warm at threads 4 and 1"
+    return 0
+  fi
+  (
+    cd /opt && curl -sSfL -o duckdb.zip \
+      "https://github.com/duckdb/duckdb/releases/download/$DUCKDB_VERSION/duckdb_cli-linux-amd64.zip" \
+      && unzip -o -q duckdb.zip && sha256sum duckdb.zip duckdb
+  ) > "$OUT/duckdb-install.txt" 2>&1
+  local db=/mnt/nvme/duck.db sql=/mnt/nvme/analytics/duckdb-load.sql q=/mnt/nvme/analytics/duckdb-queries.sql
+  {
+    echo "== load"
+    /usr/bin/time -v /opt/duckdb "$db" < "$sql" 2>&1
+    for threads in 4 1; do
+      sync; echo 3 > /proc/sys/vm/drop_caches
+      echo "== cold threads=$threads"
+      { echo "SET threads = $threads;"; echo ".timer on"; cat "$q"; } | /opt/duckdb "$db" 2>&1
+      echo "== warm threads=$threads (3 rounds)"
+      { echo "SET threads = $threads;"; echo ".timer on"; cat "$q" "$q" "$q"; } | /opt/duckdb "$db" 2>&1
+    done
+  } > "$OUT/duckdb.txt"
+  # Cross-check: DuckDB's q1..q3 values against NexDB's report (checks: [q1, q2, q3]).
+  {
+    echo "nexdb: $(grep -A4 'checks' "$OUT/eshop-analytics.txt" | tr -d ' \n')"
+    echo "duckdb: $(grep -A4 -E '^│ +q[123]' "$OUT/duckdb.txt" | grep -oE '[0-9]{3,}' | head -3 | tr '\n' ' ')"
+  } > "$OUT/crosscheck.txt"
+  upload
+}
+
+suite_list() { declare -F | awk '{print $3}' | grep '^suite_' | sed 's/^suite_//' | grep -v '^list$'; }
+
+if [ -n "$DRY" ]; then
+  OUT=/tmp/dry; "suite_${1:-smoke}"; exit 0
+fi
+
+# ---- VM setup ----------------------------------------------------------------------------
+
 MD=http://metadata.google.internal/computeMetadata/v1
 md() { curl -sf -H 'Metadata-Flavor: Google' "$MD/$1"; }
 COMMIT=$(md instance/attributes/nexdb-commit)
@@ -14,7 +149,7 @@ ZONE=$(md instance/zone | awk -F/ '{print $NF}')
 NAME=$(md instance/name)
 OUT=/var/nexdb-run; mkdir -p "$OUT"
 exec > >(tee -a "$OUT/run.log") 2>&1
-upload() { gcloud storage cp -r "$OUT"/* "gs://$BUCKET/runs/$RUN/" || true; }
+upload() { gcloud storage cp -r "$OUT"/* "gs://$BUCKET/runs/$RUN/" > /dev/null 2>&1 || true; }
 finish() {
   echo "finished: $(date -Is) status=$1"; echo "$1" > "$OUT/status"
   upload
@@ -23,25 +158,19 @@ finish() {
 trap 'finish failed; exit 1' ERR
 set -eE
 echo "run=$RUN commit=$COMMIT suite=$SUITE start=$(date -Is)"
+declare -F "suite_$SUITE" > /dev/null || { echo "unknown suite $SUITE"; false; }
 
 # Disks: the local NVMe SSD and the pd-balanced comparison disk.
-apt-get update -qq && apt-get install -y -qq build-essential git fio jq pkg-config >/dev/null
+apt-get update -qq && apt-get install -y -qq build-essential git fio jq pkg-config time unzip >/dev/null
 mount_disk() { mkfs.ext4 -q -F "$1"; mkdir -p "$2"; mount -o noatime "$1" "$2"; }
 mount_disk /dev/disk/by-id/google-local-nvme-ssd-0 /mnt/nvme
 mount_disk /dev/disk/by-id/google-nexdb-pd /mnt/pd
 
 # Host metadata.
-{ echo "commit: $COMMIT"; echo "machine: $(md instance/machine-type | awk -F/ '{print $NF}')"
+{ echo "commit: $COMMIT"; echo "suite: $SUITE"; echo "machine: $(md instance/machine-type | awk -F/ '{print $NF}')"
   echo "zone: $ZONE"; echo "kernel: $(uname -r)"; lscpu | grep -E 'Model name|^CPU\(s\)'
   free -g | head -2; lsblk -o NAME,MODEL,SIZE,ROTA,MOUNTPOINT; mount | grep /mnt/
 } > "$OUT/host.txt"
-
-# Raw device fsync rate (4 KiB write + fdatasync, one job), 30 s per disk.
-for d in nvme pd; do
-  fio --name=fsync-$d --directory=/mnt/$d --rw=write --bs=4k --size=256m --fdatasync=1 \
-      --ioengine=sync --runtime=30 --time_based --output-format=json > "$OUT/fio-$d.json"
-  rm -f /mnt/$d/fsync-$d*
-done
 
 # Source: the gateway's bootstrap has already cloned the commit to /opt/nexdb; a VM started
 # with this script directly clones it here, with a read-only token from Secret Manager.
@@ -58,16 +187,9 @@ curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolcha
 . "$HOME/.cargo/env"
 rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal >/dev/null
 T0=$(date +%s); cargo build --release -q -p nexdb-bench; echo "build_seconds: $(( $(date +%s) - T0 ))" >> "$OUT/host.txt"
-BIN=/opt/nexdb/target/release
+upload
 
-case "$SUITE" in
-  smoke)
-    for d in nvme pd; do
-      mkdir -p /mnt/$d/commit-disk
-      "$BIN/nexdb-experiment" commit-disk --dir /mnt/$d/commit-disk > "$OUT/commit-disk-$d.txt"
-      rm -rf /mnt/$d/commit-disk
-    done ;;
-  *) echo "unknown suite $SUITE"; false ;;
-esac
 trap - ERR
-finish ok
+set +e
+"suite_$SUITE"
+if [ -s "$OUT/failures.txt" ]; then finish partial; else finish ok; fi

@@ -54,7 +54,7 @@ fn commit_disk_completes_at_small_scale() {
     let dir = std::env::temp_dir().join(format!("nexdb-commit-disk-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("temp dir");
-    let report = nexdb_bench::disk::commit_disk(&dir, 1, 1, true);
+    let report = nexdb_bench::disk::commit_disk(&dir, 1, 1, true, None);
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(report.saturated.len(), 5);
     assert!(report.saturated.iter().all(|r| r.commits_per_s > 0.0));

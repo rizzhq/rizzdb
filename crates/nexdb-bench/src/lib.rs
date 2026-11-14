@@ -9,6 +9,7 @@
 pub mod crash;
 pub mod data;
 pub mod disk;
+pub mod eshop;
 pub mod experiments;
 pub mod ltm;
 pub mod shadow;
