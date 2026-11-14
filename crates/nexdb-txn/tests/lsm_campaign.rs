@@ -12,7 +12,9 @@ mod common;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 
-use nexdb_core::{ColumnDef, ColumnId, DataType, Error, Row, TableDefInput, TableId, Value};
+use nexdb_core::{
+    ColumnDef, ColumnId, DataType, Error, Row, TableDefInput, TableId, TableStorage, Value,
+};
 use nexdb_log::manifest::{LsmEntry, TableComponent};
 use nexdb_log::{DurableConfig, SimVfs, Vfs};
 use nexdb_model::history::{HistoryConfig, execute, generate};
@@ -248,8 +250,7 @@ fn a_merge_compaction_crashed_at_every_operation() {
 #[test]
 fn a_column_merge_compaction_crashed_at_every_operation() {
     let mut cfg = config(RowStorage::Column);
-    cfg.lsm.max_block_entries = 16;
-    cfg.lsm.column_block_bytes = 256;
+    common::small_column_blocks(&mut cfg);
     let fixture = || {
         let (vfs, e, t) = two_runs_in(&cfg, 31, &|e, t| insert(e, t, 0..40, "a"), &|e, t| {
             change(e, t, 0..10, Some("b"));
@@ -367,8 +368,15 @@ fn a_column_checkpoint_with_frozen_memtables_crashed_at_every_operation() {
 
 fn checkpoint_with_frozen_memtables(storage: RowStorage) {
     let mut cfg = config(storage);
-    cfg.lsm.max_block_entries = 16;
-    cfg.lsm.column_block_bytes = 256;
+    if storage == RowStorage::Column {
+        common::small_column_blocks(&mut cfg);
+    }
+    // Column tables: memtables of 40 rows, so each flush writes several column blocks.
+    let per_round = if storage == RowStorage::Column {
+        40
+    } else {
+        10
+    };
     cfg.lsm.max_frozen = 10; // no stall help flushes the frozen memtables first
     let fixture = || {
         let vfs = SimVfs::new(34);
@@ -378,10 +386,10 @@ fn checkpoint_with_frozen_memtables(storage: RowStorage) {
         insert(&e, u, 0..10, "u");
         e.checkpoint().unwrap();
         for round in 0..2 {
-            insert(&e, t, round * 10..round * 10 + 10, "t");
+            insert(&e, t, round * per_round..(round + 1) * per_round, "t");
             assert!(e.lsm_freeze(t).unwrap());
         }
-        insert(&e, t, 20..25, "active");
+        insert(&e, t, 2 * per_round..2 * per_round + 5, "active");
         assert_eq!(e.lsm_status(t).unwrap().frozen, 2);
         let expected = vec![(t, rows_of(&e, t)), (u, rows_of(&e, u))];
         (vfs, e, expected)
@@ -495,8 +503,10 @@ fn a_mixed_checkpoint_crashed_at_every_operation() {
 
 /// The model differential suite on a mixed database: a reference engine's database (a
 /// full-state table with rows) reopened with tiny LSM settings, where the history's table is
-/// an LSM table; and the same base reopened with `RowStorage::Reference` fed the same history:
-/// both equal the model for every operation, and the full-state table is untouched.
+/// an LSM table; the same with `RowStorage::Column`, where it is a column-primary table (Phase
+/// 15); and the same base reopened with `RowStorage::Reference` fed the same history: all three
+/// equal the model for every operation, each stores the history's table as configured, and the
+/// full-state table is untouched.
 #[test]
 fn mixed_databases_match_the_model_and_the_reference_engine() {
     let history = HistoryConfig {
@@ -508,7 +518,12 @@ fn mixed_databases_match_the_model_and_the_reference_engine() {
         lsm: LsmConfig::tiny(),
         ..config(RowStorage::Lsm)
     };
-    let mut storage_steps = 0;
+    let column_config = EngineConfig {
+        row_storage: RowStorage::Column,
+        ..lsm_config.clone()
+    };
+    // Storage steps of each LSM storage: each must do work on its own.
+    let mut storage_steps = [0usize; 2];
     seed::for_each_seed(200, |s| {
         let base = || {
             let vfs = SimVfs::new(s);
@@ -530,22 +545,19 @@ fn mixed_databases_match_the_model_and_the_reference_engine() {
         }
         model.commit(mtx).unwrap();
         let expected = execute(&mut model, &ops);
-        let mut results = Vec::new();
-        // Phase 15: the same history with `items` column-primary beside the legacy table.
-        let column_config = EngineConfig {
-            row_storage: RowStorage::Column,
-            ..lsm_config.clone()
-        };
         for cfg in [
             lsm_config.clone(),
-            column_config,
+            column_config.clone(),
             config(RowStorage::Reference),
         ] {
             let e = Engine::open(Arc::new(base()), cfg.clone()).unwrap();
             let legacy = rows_of(&e, TableId::ZERO);
             let mut target = common::EngineTarget::new(&e);
             let actual = execute(&mut target, &ops);
-            storage_steps += target.storage_steps;
+            if cfg.row_storage.is_lsm() {
+                storage_steps[usize::from(cfg.row_storage == RowStorage::Column)] +=
+                    target.storage_steps;
+            }
             drop(target);
             for (i, (a, b)) in actual.iter().zip(&expected).enumerate() {
                 assert_eq!(a, b, "{:?} op {i}: {:?}", cfg.row_storage, ops[i]);
@@ -553,13 +565,19 @@ fn mixed_databases_match_the_model_and_the_reference_engine() {
             assert_eq!(rows_of(&e, TableId::ZERO), legacy);
             let items = TableId::new(1);
             assert_eq!(e.lsm_status(items).is_some(), cfg.row_storage.is_lsm());
-            results.push(actual);
+            let want = match cfg.row_storage {
+                RowStorage::Column => TableStorage::Column,
+                RowStorage::Lsm => TableStorage::Lsm,
+                RowStorage::Reference => TableStorage::Reference,
+            };
+            assert_eq!(e.begin_read_only().table_def(items).unwrap().storage, want);
         }
-        assert_eq!(results[0], results[2]);
-        assert_eq!(results[1], results[2]);
     });
     if seed::env_seed().is_none() {
-        assert!(storage_steps > 100, "storage work ran: {storage_steps}");
+        assert!(
+            storage_steps.iter().all(|s| *s > 100),
+            "storage work ran on both LSM storages: {storage_steps:?}"
+        );
     }
 }
 

@@ -9,6 +9,8 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+mod common;
+
 use nexdb_core::{ColumnDef, ColumnId, DataType, Error, Row, TableDefInput, TableId, Value};
 use nexdb_log::manifest::{LsmEntry, TableComponent};
 use nexdb_log::{DurableConfig, SimVfs, Vfs};
@@ -790,8 +792,7 @@ fn a_spilling_recovery_crashed_at_every_operation() {
 fn a_column_spilling_recovery_crashed_at_every_operation() {
     let mut cfg = config(2_048);
     cfg.row_storage = RowStorage::Column;
-    cfg.lsm.max_block_entries = 16;
-    cfg.lsm.column_block_bytes = 256;
+    common::small_column_blocks(&mut cfg);
     spilling_recovery_crashed(cfg);
 }
 
@@ -819,6 +820,15 @@ fn spilling_recovery_crashed(cfg: EngineConfig) {
     let e = Engine::open(shared(&vfs), cfg.clone()).unwrap();
     let total = vfs.ops() - start;
     assert!(e.recovery_report().checkpointed);
+    // The recovery spilled (and installed) runs for both tables.
+    for t in [TableId::ZERO, TableId::new(1)] {
+        let status = e.lsm_status(t).unwrap();
+        assert_eq!(status.spills_skipped, 0, "{t:?}");
+        assert!(
+            status.row_runs.iter().sum::<usize>() >= 1,
+            "{t:?}: {status:?}"
+        );
+    }
     drop(e);
     for k in 0..=total {
         let (vfs, t, u) = make();

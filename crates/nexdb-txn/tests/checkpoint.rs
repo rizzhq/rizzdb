@@ -11,6 +11,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
+mod common;
+
 use nexdb_core::{
     ColumnDef, ColumnId, DataType, Error, IndexId, ProjectionId, Result, Row, RowId, TableDefInput,
     TableId, Timestamp, Value,
@@ -44,17 +46,23 @@ fn reference() -> EngineConfig {
 fn storage_config(storage: RowStorage) -> EngineConfig {
     match storage {
         RowStorage::Reference => reference(),
-        RowStorage::Lsm | RowStorage::Column => EngineConfig {
-            row_storage: storage,
-            lsm: nexdb_txn::LsmConfig {
-                memtable_bytes: Some(1 << 10),
-                l0_trigger: 2,
-                l0_stop: 1_000,
-                max_frozen: 1_000,
-                ..nexdb_txn::LsmConfig::standard()
-            },
-            ..Default::default()
-        },
+        RowStorage::Lsm | RowStorage::Column => {
+            let mut cfg = EngineConfig {
+                row_storage: storage,
+                lsm: nexdb_txn::LsmConfig {
+                    memtable_bytes: Some(1 << 10),
+                    l0_trigger: 2,
+                    l0_stop: 1_000,
+                    max_frozen: 1_000,
+                    ..nexdb_txn::LsmConfig::standard()
+                },
+                ..Default::default()
+            };
+            if storage == RowStorage::Column {
+                common::small_column_blocks(&mut cfg);
+            }
+            cfg
+        }
     }
 }
 use rand::{Rng, SeedableRng};
