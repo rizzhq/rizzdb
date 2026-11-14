@@ -36,7 +36,53 @@ and deletes itself.
 - **Larger machines** (scaling tests in Phases 20 and 27) are discussed with the user before any
   run. ARM is not needed (2026-11-14).
 
-## Launch
+## Gateway: how sessions run measurements
+
+Sessions reach GCP only through the gateway, so neither gcloud nor its MCP tool is needed and
+nothing has to be approved.
+
+- **Service:** `https://nexdb-bench-gw-nayc2yyo6a-uc.a.run.app`, the Cloud Run service
+  `nexdb-bench-gw`. Its source is `scripts/bench/gateway/`; it is deployed with Cloud Build from
+  `cloudbuild.yaml.tmpl`.
+- **Key:** each request carries the header `X-Bench-Key`. The key is held in two places: the
+  secret `bench-gw-key`, which the gateway reads, and the network secret of the Claude
+  environment **`nexdb`**, which its proxy injects into every request to the host. Sessions
+  never see the key. Run sessions on the `nexdb` environment; the Default environment has no
+  key.
+- **Limits enforced by the gateway:**
+  - machines from `BENCH_MACHINES` only (`c3-standard-4-lssd`);
+  - at most 1 VM at a time;
+  - at most 12 launches a day;
+  - at most 4 h per run;
+  - one project and one bucket;
+  - no deletes.
+- **Endpoints:**
+
+  | Request | Does |
+  | --- | --- |
+  | `GET /runs` | Lists active VMs, the run ids so far and the limits |
+  | `POST /runs` with `{"run", "commit" (40 hex, pushed to GitHub), "suite"}` | Launches a VM; returns 202 |
+  | `GET /runs/<run>` | Returns the VM state, `status` (`ok`, `failed` or missing while running) and the file list |
+  | `GET /runs/<run>/files/<name>` | Returns one result file |
+  | `GET /runs/<run>/serial` | Returns the serial console while the VM runs |
+
+- **What the VM runs:** it clones the commit and runs that commit's own
+  `scripts/bench/gce-startup.sh`. A new suite therefore only needs a commit that adds it to the
+  script.
+
+```bash
+G=https://nexdb-bench-gw-nayc2yyo6a-uc.a.run.app
+curl -s -X POST -H 'Content-Type: application/json' \
+  -d "{\"run\":\"p18-baseline-1\",\"commit\":\"$(git rev-parse HEAD)\",\"suite\":\"smoke\"}" $G/runs
+curl -s $G/runs/p18-baseline-1
+```
+
+- **Changing a limit** (for example a larger machine after the discussion with the user) means
+  redeploying with a changed environment variable.
+
+## Launch through gcloud (fallback)
+
+The MCP tool asks for approval on every call; use this path only when the gateway is down.
 
 `scripts/bench/gce-startup.sh` is the startup script. The job is in the instance metadata:
 
