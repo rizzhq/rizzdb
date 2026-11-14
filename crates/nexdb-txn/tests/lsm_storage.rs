@@ -782,7 +782,20 @@ fn an_entry_less_flush_and_its_creating_checkpoint_crashed_at_every_operation() 
 /// operation of `Engine::open`.
 #[test]
 fn a_spilling_recovery_crashed_at_every_operation() {
-    let cfg = config(2_048);
+    spilling_recovery_crashed(config(2_048));
+}
+
+/// Phase 15 exit criterion 3: the same with column-primary tables.
+#[test]
+fn a_column_spilling_recovery_crashed_at_every_operation() {
+    let mut cfg = config(2_048);
+    cfg.row_storage = RowStorage::Column;
+    cfg.lsm.max_block_entries = 16;
+    cfg.lsm.column_block_bytes = 256;
+    spilling_recovery_crashed(cfg);
+}
+
+fn spilling_recovery_crashed(cfg: EngineConfig) {
     let make = || {
         let vfs = SimVfs::new(12);
         let e = Engine::create(shared(&vfs), cfg.clone()).unwrap();

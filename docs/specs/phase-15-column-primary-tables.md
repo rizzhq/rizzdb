@@ -594,7 +594,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer
 | 1a | `nexdb-lsm`: column block codec (`BlockFormat`, `ColumnSpec`, byte packer, encode, `RawColumnBlock`, `decode_keys`, `decode_column`, the full check with rank and offset arrays, zones and `Zone::may_match`), the block-local rules (C2 but `schema_columns`, C3, C4 without the index, C5–C11) | Codec proptests, zone tests (rounding must-fail), one crafted block per rule and per canonical clause | — | Reviewed | `c42d593`; review: commit "items 1a–1b review fixes" |
 | 1b | `nexdb-lsm`: run format (header byte 17, footer `zones_len`, zone block, C1, C12), `RunWriter` and `RunHandle` with the format, lazy-row column `Block` in the cache, `RunOptions`/`CompactionConfig`/`FlushJob` plumbing, `max_block_entries`, `column_block_bytes` | Exit 1 run tests; 13b run tests unchanged; lazy-row proptest | 1a | Reviewed | `25943ea`; review: commit "items 1a–1b review fixes" |
 | 2a | `TableStorage::Column` (tag 3, codec, `is_lsm`), `RowStorage::Column`, `column_primary_tables`, `NEXDB_STORAGE`, every site under "Storage selection"; the LSM authority with the column format (create, open, flush, compaction, spills); model differential and authority equivalence with column tables | Exit 2 (row interface), 9 (selection); `NEXDB_STORAGE=column cargo nextest run --workspace` passes | 1b | Reviewed | `70bb3bf`; review: commit "item 2a review fixes" |
-| 2b | Parametrized suites with column tables, mixed databases (differential, recovery matrix), crash at every operation of a column flush, compaction, checkpoint and recovery with spill | Exit 3 (crash at every operation), 9 (mixed) | 2a | Pending | |
+| 2b | Parametrized suites with column tables, mixed databases (differential, recovery matrix), crash at every operation of a column flush, compaction, checkpoint and recovery with spill | Exit 3 (crash at every operation), 9 (mixed) | 2a | Implemented | commit "Phase 15 item 2b" |
 | 3a | `Authority::column_scan`, `ColumnScan` (default; LSM columnar merge with zone skipping, the debug check, `BlockCache::peek`, `DeltaRoot::value` public; stats), the fault wrapper; the columnar-scan proptest without overlay | Exit 2 (columnar), 5 (zone skipping) | 2a | Reviewed | `ebb02e5`; review: commit "items 3a–3b review fixes" |
 | 3b | `Txn::scan_table_columns` with the overlay, `AccessPath::TableColumns`, planner rules, EXPLAIN, `Reader` and `exec.rs`, query differential | Exit 2 (overlay, query differential), 5 (functional) | 3a | Reviewed | `9c5b9fe`; review: commit "items 3a–3b review fixes" |
 | 4 | Harnesses: crash loop, latency and write amplification `--storage column`, process kill over `RowStorage`, 4× run `--storage column` with the fourth reader and the columnar verification, `column-scan` experiment; CI job `storage-column`; first measurement of every measured criterion with the estimate comparison | One run of each with figures and the comparison recorded | 2b, 3b | Pending | |
@@ -745,6 +745,26 @@ agent judgment (delegated 2026-11-13).
   rest); `column_table_planner_rules_and_explain` (each rule, the forced paths, EXPLAIN, an LSM
   table through the forced `TableColumns`); `scan_table_columns_overlays_own_writes_on_every_storage`
   (updates into and out of the filter range, a delete, inserts, on three storages).
+
+**Item 2b** (parametrized suites, mixed databases, crash at every operation). Each point below
+is decided by agent judgment (delegated 2026-11-13).
+
+- **Crash at every operation with column tables** (column blocks of at most 16 entries or 256
+  bytes, so runs have several blocks): `a_column_merge_compaction_crashed_at_every_operation`
+  and `a_column_checkpoint_with_frozen_memtables_crashed_at_every_operation`
+  (`lsm_campaign.rs`), `a_column_spilling_recovery_crashed_at_every_operation`
+  (`lsm_storage.rs`: a recovery that replays and spills into column runs and installs them at
+  its re-persist), `crash_at_every_operation_of_a_checkpoint_wal_interleaving_with_column_tables`
+  (`checkpoint.rs`; its storage checks use `is_lsm()`). A column flush is crashed at every
+  operation inside the checkpoint cases (the checkpoint flushes the frozen memtables).
+- **Mixed databases:** `mixed_databases_match_the_model_and_the_reference_engine` runs each
+  history three ways beside the legacy reference table (`items` LSM, column-primary,
+  reference), all equal to the model and to each other; `column_tables.rs`'s mixed test covers a
+  column, an LSM and a Phase 8 test table in one engine across a reopen.
+- **Representations on column tables** (criterion 8, small scale):
+  `loaded_representations_are_attached_when_open_returns` loops over the three storages.
+- The crash loop with column tables (item 2a's review) and the process-kill parametrization are
+  item 4's harness work.
 
 ## Review log
 

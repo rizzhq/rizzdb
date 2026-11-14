@@ -200,7 +200,8 @@ fn builds(e: &EngineInner) -> (usize, usize) {
 /// mutations), a second open replays nothing, loads them again and writes nothing.
 #[test]
 fn loaded_representations_are_attached_when_open_returns() {
-    for storage in [RowStorage::Reference, RowStorage::Lsm] {
+    // Phase 15 exit criterion 8: also on column-primary tables.
+    for storage in [RowStorage::Reference, RowStorage::Lsm, RowStorage::Column] {
         let what = format!("{storage:?}");
         let vfs = SimVfs::new(11);
         let (e, t, _u) = fixture(&vfs, config(storage));

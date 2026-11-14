@@ -187,8 +187,18 @@ fn two_runs(
     first: &dyn Fn(&EngineInner, TableId),
     second: &dyn Fn(&EngineInner, TableId),
 ) -> (SimVfs, Engine, TableId) {
+    two_runs_in(&config(RowStorage::Lsm), seed, first, second)
+}
+
+/// [`two_runs`] with `cfg` (Phase 15: a column-primary table).
+fn two_runs_in(
+    cfg: &EngineConfig,
+    seed: u64,
+    first: &dyn Fn(&EngineInner, TableId),
+    second: &dyn Fn(&EngineInner, TableId),
+) -> (SimVfs, Engine, TableId) {
     let vfs = SimVfs::new(seed);
-    let e = Engine::create(shared(&vfs), config(RowStorage::Lsm)).unwrap();
+    let e = Engine::create(shared(&vfs), cfg.clone()).unwrap();
     let (t, _) = e.create_table(table("t")).unwrap();
     e.checkpoint().unwrap();
     for f in [first, second] {
@@ -220,6 +230,37 @@ fn a_merge_compaction_crashed_at_every_operation() {
     };
     crash_at_every_operation(
         "merge compaction",
+        &cfg,
+        &fixture,
+        &|e| {
+            let _ = e.lsm_compact(TableId::ZERO);
+        },
+        &|e| {
+            let s = e.lsm_status(TableId::ZERO).unwrap();
+            assert_eq!(s.row_runs[0], 0, "merged into level 1: {s:?}");
+            assert!(s.row_runs[1] >= 1);
+        },
+    );
+}
+
+/// Phase 15 exit criterion 3: the same merge compaction of a column-primary table (column
+/// blocks of at most 16 entries or 256 bytes, so its runs have several blocks).
+#[test]
+fn a_column_merge_compaction_crashed_at_every_operation() {
+    let mut cfg = config(RowStorage::Column);
+    cfg.lsm.max_block_entries = 16;
+    cfg.lsm.column_block_bytes = 256;
+    let fixture = || {
+        let (vfs, e, t) = two_runs_in(&cfg, 31, &|e, t| insert(e, t, 0..40, "a"), &|e, t| {
+            change(e, t, 0..10, Some("b"));
+            change(e, t, 10..20, None);
+            insert(e, t, 40..45, "c");
+        });
+        let expected = vec![(t, rows_of(&e, t))];
+        (vfs, e, expected)
+    };
+    crash_at_every_operation(
+        "column merge compaction",
         &cfg,
         &fixture,
         &|e| {
@@ -315,7 +356,19 @@ fn a_gc_compaction_crashed_at_every_operation() {
 /// install) beside a clean table (carried forward) and an LSM table without changes.
 #[test]
 fn a_checkpoint_with_frozen_memtables_and_a_clean_table_crashed_at_every_operation() {
-    let mut cfg = config(RowStorage::Lsm);
+    checkpoint_with_frozen_memtables(RowStorage::Lsm);
+}
+
+/// Phase 15 exit criterion 3: the same checkpoint with a column-primary table.
+#[test]
+fn a_column_checkpoint_with_frozen_memtables_crashed_at_every_operation() {
+    checkpoint_with_frozen_memtables(RowStorage::Column);
+}
+
+fn checkpoint_with_frozen_memtables(storage: RowStorage) {
+    let mut cfg = config(storage);
+    cfg.lsm.max_block_entries = 16;
+    cfg.lsm.column_block_bytes = 256;
     cfg.lsm.max_frozen = 10; // no stall help flushes the frozen memtables first
     let fixture = || {
         let vfs = SimVfs::new(34);
@@ -478,7 +531,16 @@ fn mixed_databases_match_the_model_and_the_reference_engine() {
         model.commit(mtx).unwrap();
         let expected = execute(&mut model, &ops);
         let mut results = Vec::new();
-        for cfg in [lsm_config.clone(), config(RowStorage::Reference)] {
+        // Phase 15: the same history with `items` column-primary beside the legacy table.
+        let column_config = EngineConfig {
+            row_storage: RowStorage::Column,
+            ..lsm_config.clone()
+        };
+        for cfg in [
+            lsm_config.clone(),
+            column_config,
+            config(RowStorage::Reference),
+        ] {
             let e = Engine::open(Arc::new(base()), cfg.clone()).unwrap();
             let legacy = rows_of(&e, TableId::ZERO);
             let mut target = common::EngineTarget::new(&e);
@@ -490,13 +552,11 @@ fn mixed_databases_match_the_model_and_the_reference_engine() {
             }
             assert_eq!(rows_of(&e, TableId::ZERO), legacy);
             let items = TableId::new(1);
-            assert_eq!(
-                e.lsm_status(items).is_some(),
-                cfg.row_storage == RowStorage::Lsm
-            );
+            assert_eq!(e.lsm_status(items).is_some(), cfg.row_storage.is_lsm());
             results.push(actual);
         }
-        assert_eq!(results[0], results[1]);
+        assert_eq!(results[0], results[2]);
+        assert_eq!(results[1], results[2]);
     });
     if seed::env_seed().is_none() {
         assert!(storage_steps > 100, "storage work ran: {storage_steps}");
