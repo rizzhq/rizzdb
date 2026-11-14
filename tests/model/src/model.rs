@@ -102,12 +102,12 @@ impl Model {
     /// Table `table`'s newest definition at or below `version` (Phase 16: one entry per
     /// definition).
     fn table_def(&self, version: CatalogVersion, table: TableId) -> Result<&TableDef> {
-        let entries: Vec<&CatalogEntry> = self.catalog_entries(version).collect();
-        entries
-            .into_iter()
+        // The catalog is in version order: the newest entry at or below `version`.
+        self.catalog
+            .iter()
             .rev()
+            .find(|e| e.version <= version && e.def.id == table)
             .map(|e| &e.def)
-            .find(|d| d.id == table)
             .ok_or(Error::UnknownTable { table })
     }
 
@@ -230,7 +230,6 @@ impl Model {
         table: TableId,
         ts: Timestamp,
     ) -> Result<Vec<(RowId, Timestamp, Row)>> {
-        self.table_def(self.catalog_version_at(ts), table)?;
         let def = self.table_def(self.catalog_version_at(ts), table)?;
         let Some(state) = self.tables.get(&table) else {
             return Ok(Vec::new());

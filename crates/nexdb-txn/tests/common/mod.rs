@@ -152,7 +152,10 @@ impl<'e> HistoryTarget for EngineTarget<'e> {
         self.engine.gc();
     }
     fn table_def(&self, txn: &Txn<'e>, table: TableId) -> Option<nexdb_core::TableDef> {
-        txn.table_def(table).ok()
+        Some(
+            txn.table_def(table)
+                .expect("the history's table at the snapshot"),
+        )
     }
     fn alter_table(
         &mut self,

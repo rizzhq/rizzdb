@@ -425,11 +425,21 @@ impl Picker {
             .then(|| CompactionPlan::down(levels, CompactionKind::Merge, 0, inputs, horizon))
     }
 
-    /// Phase 16: an in-place rewrite of every run of `level` (a GC rewrite, never a trivial
+    /// Phase 16: an in-place rewrite of the runs of `level` that `include` selects (a GC rewrite, never a trivial
     /// move), if the level holds a run: what `lsm_compact_all` runs per level so a dropped
     /// column's data leaves every run (spec, "Data removal").
-    pub fn rewrite(levels: &Levels, level: usize, horizon: Timestamp) -> Option<CompactionPlan> {
-        let inputs = levels.level(level).to_vec();
+    pub fn rewrite(
+        levels: &Levels,
+        level: usize,
+        horizon: Timestamp,
+        include: impl Fn(&RunHandle) -> bool,
+    ) -> Option<CompactionPlan> {
+        let inputs: Vec<_> = levels
+            .level(level)
+            .iter()
+            .filter(|r| include(r))
+            .cloned()
+            .collect();
         (!inputs.is_empty()).then(|| {
             CompactionPlan::new(
                 levels,
