@@ -675,5 +675,12 @@ amended, decision log row 26).
 | 4 | agent code review | 8 (low) `versions_at` resolved the definition twice | Fixed |
 | 4 | agent code review | 9 (low) the model's `table_def` allocated per call | Fixed: a reverse search |
 | 4 | agent code review | 10 (low) the bind-error assertion counted every query error | Fixed: `bind_errors` counts `UnknownColumnName` |
+| 5 | agent code review | 1 (medium) the "no payload left" check had no baseline and passed for short rows | Fixed (commit "item 5 review fixes"): the puts holding a payload before the drop are counted (> 0 asserted) |
+| 5 | agent code review | 2 (medium) the spec's targets were not asserted | Fixed: the small-scale test asserts LSM ≤ 0.95, column ≤ 0.75 |
+| 5 | agent code review | 3 (medium) the runs were read while storage tasks ran | Fixed: read with the engine dropped (reopened for the drop) |
+| 5 | agent code review | 4 (low) the dropped column by position | Fixed: looked up by name |
+| 5 | agent code review | 5 (low) setup copied from `column_scan_side` | Not changed: the sequences differ after the load; a shared helper would hide that |
+| 5 | agent code review | 6 (medium) the two byte counts followed different steps | Fixed: one `rewrite_settled` before and after |
+| 5 | agent code review | 7 (low) an unused `Default` | Fixed: removed |
 
 ## Retro
