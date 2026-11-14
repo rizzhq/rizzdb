@@ -196,6 +196,11 @@ first depends on, and closes with a retro. Sizes are rough, for ordering only.
 - V1–V4, latency run, write amplification, recovery, larger-than-memory scans and lookups, LSM
   vs. P0 point and range reads; findings; P1 review brief with the decisions taken by agent
   judgment.
+- Implemented 2026-11-14 ([spec](specs/phase-17-p1-measurements.md)): all eight P1 exit
+  criteria met or met with a recorded narrowing; criterion 5's rate dependence open (58.4× at
+  100 commits/s); V1, V2, V4 confirmed, V3 falsified at 0.97 % for lookups that fetch rows;
+  [findings](experiments/p1-findings.md), [review brief](p1-review-brief.md),
+  [decisions](p1-review-decisions.md). **P1 is ready for the joint review.**
 
 ## 3. Risks
 
