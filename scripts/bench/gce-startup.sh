@@ -43,13 +43,17 @@ for d in nvme pd; do
   rm -f /mnt/$d/fsync-$d*
 done
 
-# Source: the private repository with a read-only token from Secret Manager.
-TOKEN=$(md instance/service-accounts/default/token | jq -r .access_token)
-GH=$(curl -sf -H "Authorization: Bearer $TOKEN" \
-  "https://secretmanager.googleapis.com/v1/projects/$PROJECT/secrets/github-nexdb-read/versions/latest:access" \
-  | jq -r .payload.data | base64 -d)
-git clone -q "https://x-access-token:$GH@github.com/jsedlacek/nexdb.git" /opt/nexdb
-unset GH; cd /opt/nexdb; git checkout -q "$COMMIT"
+# Source: the gateway's bootstrap has already cloned the commit to /opt/nexdb; a VM started
+# with this script directly clones it here, with a read-only token from Secret Manager.
+if [ ! -d /opt/nexdb/.git ]; then
+  TOKEN=$(md instance/service-accounts/default/token | jq -r .access_token)
+  GH=$(curl -sf -H "Authorization: Bearer $TOKEN" \
+    "https://secretmanager.googleapis.com/v1/projects/$PROJECT/secrets/github-nexdb-read/versions/latest:access" \
+    | jq -r .payload.data | base64 -d)
+  git clone -q "https://x-access-token:$GH@github.com/jsedlacek/nexdb.git" /opt/nexdb
+  unset GH; git -C /opt/nexdb checkout -q "$COMMIT"
+fi
+cd /opt/nexdb
 curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none >/dev/null
 . "$HOME/.cargo/env"
 rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)" --profile minimal >/dev/null

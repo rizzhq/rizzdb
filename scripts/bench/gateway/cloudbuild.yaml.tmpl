@@ -1,0 +1,17 @@
+# Deploys the gateway from an inline source archive (the gcloud MCP tool uploads single files only).
+steps:
+  - name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        set -e
+        mkdir gw && cd gw && echo "$$SRC" | base64 -d | tar xzf -
+        gcloud run deploy nexdb-bench-gw --source=. --region=us-central1 --no-invoker-iam-check \
+          --max-instances=1 --memory=512Mi --cpu=1 --labels=purpose=nexdb-bench --quiet \
+          --set-env-vars=BENCH_PROJECT=jsedlacek-nexdb-bench,BENCH_BUCKET=jsedlacek-nexdb-bench-results,BENCH_ZONE=us-central1-a
+    env:
+      - SRC=__SRC__
+options:
+  logging: CLOUD_LOGGING_ONLY
+timeout: 1200s
