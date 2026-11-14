@@ -46,7 +46,7 @@ fn rows_to_batch(plan: &Plan, mut rows: Vec<(RowId, Row)>) -> Batch {
     for (id, row) in &rows {
         row_ids.push(*id);
         for (col, c) in columns.iter_mut().zip(&plan.needed) {
-            col.push(&row.values()[c.index()]);
+            col.push(row.slot(&plan.def, *c));
         }
     }
     Batch { row_ids, columns }

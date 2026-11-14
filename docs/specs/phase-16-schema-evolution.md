@@ -518,7 +518,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
 | 1 | Catalog: `Evolution`, `SchemaChange`, `evolve`, `conform`, `check_row`/`validate` changes, `CatalogChange::AlterTable` and codec tags 3–5, meta and history per version, store fixes, `Engine::{add,rename,drop}_column`, `SchemaChanged`, `ColumnInUse`, replay and open | Exit 1; unit tests of 2 (store, history, `SchemaChanged`) | — | Reviewed | commit "Phase 16 item 1"; review: commit "item 1 review fixes" |
-| 2a | Reading paths: `Txn` conform with stored `prev.len`, `Row::slot` at every positional site and the `check-disallowed.sh` rule, the `.tbl` reader, query binding (live slots, `SELECT *`, `table_columns_scan`), `ColumnInUse`, the reference authority; `columnar_tables` refuses `ADD` | Exit 3 (reference, row interface), 5 | 1 | Pending | |
+| 2a | Reading paths: `Txn` conform with stored `prev.len`, `Row::slot` at every positional site and the `check-disallowed.sh` rule, the `.tbl` reader, query binding (live slots, `SELECT *`, `table_columns_scan`), `ColumnInUse`, the reference authority; `columnar_tables` refuses `ADD` | Exit 3 (reference, row interface), 5 | 1 | Implemented | commit "Phase 16 item 2a" |
 | 2b | LSM: `SchemaSnapshot`, `schema_changed` and `alter_table`, memtable generations, the durability rule (uninstalled installs, no nulling, the checkpoint request), column-format rule changes (C2, zones, charge, C8, C13, writer block closing, missing-slot defaults in `colscan`) | Exit 3 (LSM, column), 6 (the must-fail crash test) | 2a | Pending | |
 | 3 | Data removal: `Compaction::dropped`, the horizon rule, `Engine::lsm_compact_all` | Exit 4 (functional) | 2b | Pending | |
 | 4 | Model and suites: DDL ops in the model and history generator (rename any column, drop `payload` or a column added earlier: the history's projection and index use id, category, value), the differential suites (txn, query, index), crash at every operation, the crash loop's DDL steps, `work_bound` with DDL, mixed storages | Exit 2, 6 (SimVfs), 7 | 2b, 3 | Pending | |
@@ -539,6 +539,22 @@ Choices (decision log row 25): definition errors reuse `InvalidSchema` (no
 on column tables return `Unsupported` (the memtable's column count and the column format's
 nullability are item 2b's). `check_row` treats a dropped slot as one that must hold `Null`
 (`TypeMismatch` otherwise); `ProjectionDef` and `IndexDef` validation reject dropped slots.
+
+**Item 2a** (reading paths). `Txn::conformer` conforms committed rows to the snapshot's
+definition in `get`, `get_by_pk`, `scan`, `scan_range`, `scan_chunk` and the index read paths
+(`committed_matches`, lookups, facet counts, the scan-based fallbacks); a table without schema
+changes at the snapshot takes a no-copy path. `prev.len` is the stored row's. Indexes and
+projections capture their columns' defaults at creation (`IndexShared::default`,
+`ProjectionShared::defaults`) and read stored rows with `Row::get_or` (builds, the replay
+settle, commit and replay maintenance); `retained_values` takes the index column's default
+instead of a definition (the index knows its default, not the table's later definitions; a
+deviation from the spec's `def` parameter with the same effect). The default `column_scan` and
+the LSM column scan read slots with the reader's definition (defaults, dropped slots `Null`);
+`exec.rs` reads with `Row::slot`; `table_columns_scan` pushes down on live slots. Enforcement
+(review 2 finding 7): `scripts/check-disallowed.sh` greps positional `.values()[` reads in the
+non-test sources of `nexdb-txn` and `nexdb-query`, allowed only after a `// slot:` marker (the
+grep variant review 2 offered; a crate-level clippy list would need an `allow` at every whole-row
+use and a second `clippy.toml` the fixture cannot count).
 
 ## Review log
 

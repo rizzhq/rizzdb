@@ -386,7 +386,14 @@ impl<'e> Txn<'e> {
         let max = max.min(self.engine.work_batch());
         self.guarded(Some(t), || {
             let ((), authority) = self.resolve(t, |_| Ok(()))?;
-            authority.scan_chunk(self.snapshot.read_ts, after, max)
+            let conform = self.conformer(t)?;
+            let mut chunk = authority.scan_chunk(self.snapshot.read_ts, after, max)?;
+            if conform.0.is_some() {
+                for (_, _, row) in &mut chunk.rows {
+                    *row = conform.row(row.clone());
+                }
+            }
+            Ok(chunk)
         })
     }
 
@@ -552,12 +559,25 @@ impl<'e> Txn<'e> {
         self.engine.store_read().authority(t).clone()
     }
 
+    /// Phase 16: what turns committed rows (stored under any definition of `t`) into rows of
+    /// the snapshot's definition; a no-op for a table without schema changes at the snapshot
+    /// (rows of such a table are stored with its creation's slot count).
+    pub(crate) fn conformer(&self, t: TableId) -> Result<Conformer> {
+        let store = self.engine.store_read();
+        let def = store.catalog.table_def(self.snapshot.catalog_version, t)?;
+        Ok(Conformer(
+            (def.evolution != nexdb_core::Evolution::default()).then(|| def.clone()),
+        ))
+    }
+
     /// The overlaid row with this id.
     fn overlaid(&self, authority: &dyn Authority, t: TableId, id: RowId) -> Result<Option<Row>> {
         match self.writes.get(&(t, id)) {
             Some(WriteOp::Insert(row) | WriteOp::Update(row, _)) => Ok(Some(row.clone())),
             Some(WriteOp::Delete(..)) => Ok(None),
-            None => authority.get(self.snapshot.read_ts, id),
+            None => Ok(self
+                .conformer(t)?
+                .opt(authority.get(self.snapshot.read_ts, id)?)),
         }
     }
 
@@ -575,10 +595,14 @@ impl<'e> Txn<'e> {
             Some(WriteOp::Insert(row)) => Some((row.clone(), None)),
             Some(WriteOp::Update(row, len)) => Some((row.clone(), Some(*len))),
             Some(WriteOp::Delete(..)) => None,
-            None => authority.get(self.snapshot.read_ts, id)?.map(|row| {
-                let len = encoded_len(&row);
-                (row, Some(len))
-            }),
+            // `prev.len` is the stored row's (review 1 finding 4), the row the snapshot's.
+            None => {
+                let conform = self.conformer(t)?;
+                authority.get(self.snapshot.read_ts, id)?.map(|row| {
+                    let len = encoded_len(&row);
+                    (conform.row(row), Some(len))
+                })
+            }
         })
     }
 
@@ -592,15 +616,18 @@ impl<'e> Txn<'e> {
         pk: ColumnId,
         key: &Value,
     ) -> Result<Option<(RowId, Row)>> {
+        let conform = self.conformer(t)?;
         let committed = authority
             .get_by_key(self.snapshot.read_ts, key)?
-            .filter(|(id, _)| !self.writes.contains_key(&(t, *id)));
+            .filter(|(id, _)| !self.writes.contains_key(&(t, *id)))
+            .map(|(id, row)| (id, conform.row(row)));
         let own = self
             .writes
             .range((t, RowId::new(PartitionId::ZERO, 0))..)
             .take_while(|((wt, _), _)| *wt == t)
             .find_map(|((_, id), op)| match op {
                 WriteOp::Insert(row) | WriteOp::Update(row, _)
+                    // slot: primary key
                     if row.values()[pk.index()] == *key =>
                 {
                     Some((*id, row.clone()))
@@ -613,9 +640,20 @@ impl<'e> Txn<'e> {
         })
     }
 
-    /// Every committed row visible at `read_ts`, read in chunks of `work_batch` rows (ADR 0019).
-    pub(crate) fn scan_committed(&self, authority: &dyn Authority) -> Result<Vec<(RowId, Row)>> {
-        crate::authority::scan_in_chunks(authority, self.snapshot.read_ts, self.engine.work_batch())
+    /// Every committed row of `t` visible at `read_ts`, read in chunks of `work_batch` rows
+    /// (ADR 0019), as the snapshot's definition reads them.
+    pub(crate) fn scan_committed(
+        &self,
+        authority: &dyn Authority,
+        t: TableId,
+    ) -> Result<Vec<(RowId, Row)>> {
+        let conform = self.conformer(t)?;
+        let rows = crate::authority::scan_in_chunks(
+            authority,
+            self.snapshot.read_ts,
+            self.engine.work_batch(),
+        )?;
+        Ok(conform.rows(rows))
     }
 
     /// The overlaid row with this id.
@@ -633,7 +671,7 @@ impl<'e> Txn<'e> {
     /// The overlaid view of a table, in `RowId` order.
     fn scan_unguarded(&self, t: TableId) -> Result<Vec<(RowId, Row)>> {
         let ((), authority) = self.resolve(t, |_| Ok(()))?;
-        let committed = self.scan_committed(&*authority)?;
+        let committed = self.scan_committed(&*authority, t)?;
         Ok(overlay(committed, &self.writes, t, |_| true))
     }
 
@@ -673,12 +711,14 @@ impl<'e> Txn<'e> {
                 WriteOp::Insert(row) | WriteOp::Update(row, _) => Some((*id, row)),
                 WriteOp::Delete(..) => None,
             })
+            // slot: own rows have the snapshot's slot count
             .filter(|(_, row)| filter.is_none_or(|f| f.matches(&row.values()[f.column.index()])))
             .collect();
         let mut own = own.into_iter().peekable();
         let push_own = |out: &mut Batch, id: RowId, row: &Row| {
             out.row_ids.push(id);
             for (col, c) in out.columns.iter_mut().zip(columns) {
+                // slot: own rows have the snapshot's slot count
                 col.push(&row.values()[c.index()]);
             }
         };
@@ -718,10 +758,14 @@ impl<'e> Txn<'e> {
         if range.is_empty() {
             return Ok(Vec::new());
         }
-        let committed = authority.scan_key_range(self.snapshot.read_ts, range)?;
+        let committed = self
+            .conformer(t)?
+            .rows(authority.scan_key_range(self.snapshot.read_ts, range)?);
         let mut rows = overlay(committed, &self.writes, t, |row| {
+            // slot: primary key
             range.contains(&row.values()[pk])
         });
+        // slot: primary key
         rows.sort_by(|a, b| a.1.values()[pk].cmp(&b.1.values()[pk]));
         Ok(rows)
     }
@@ -745,6 +789,7 @@ impl<'e> Txn<'e> {
             def.check_row(row)?;
             Ok(def.primary_key)
         })?;
+        // slot: primary key
         let key = &row.values()[pk.index()];
         let committed = authority
             .key_owner(self.snapshot.read_ts, key)?
@@ -755,6 +800,7 @@ impl<'e> Txn<'e> {
             .range((t, RowId::new(PartitionId::ZERO, 0))..)
             .take_while(|((wt, _), _)| *wt == t)
             .any(|(_, op)| {
+                // slot: primary key
                 matches!(op, WriteOp::Insert(r) | WriteOp::Update(r, _) if r.values()[pk.index()] == *key)
             });
         if committed.is_some() || own {
@@ -789,6 +835,7 @@ impl<'e> Txn<'e> {
             return Err(Error::RowNotFound { table: t, row: id });
         };
         checked?;
+        // slot: primary key
         if row.values()[pk] != current.values()[pk] {
             return Err(Error::PrimaryKeyChanged { table: t, row: id });
         }
@@ -820,6 +867,7 @@ impl<'e> Txn<'e> {
         let Some((current, prev_len)) = self.overlaid_with_prev(&*authority, t, id)? else {
             return Err(Error::RowNotFound { table: t, row: id });
         };
+        // slot: primary key
         Ok((current.values()[pk].clone(), prev_len))
     }
 
@@ -1346,5 +1394,35 @@ mod loom_tests {
             );
             gc.join().unwrap();
         });
+    }
+}
+
+/// Phase 16: conforms committed rows to a snapshot's definition ([`Txn::conformer`]); `None`
+/// for a table without schema changes (rows already conform).
+pub(crate) struct Conformer(Option<nexdb_core::TableDef>);
+
+impl Conformer {
+    /// `row` as the snapshot reads it.
+    pub(crate) fn row(&self, row: Row) -> Row {
+        match &self.0 {
+            Some(def) => match def.conform(&row) {
+                std::borrow::Cow::Borrowed(_) => row,
+                std::borrow::Cow::Owned(r) => r,
+            },
+            None => row,
+        }
+    }
+
+    /// [`Conformer::row`] of an optional row.
+    pub(crate) fn opt(&self, row: Option<Row>) -> Option<Row> {
+        row.map(|r| self.row(r))
+    }
+
+    /// [`Conformer::row`] of every row.
+    pub(crate) fn rows(&self, rows: Vec<(RowId, Row)>) -> Vec<(RowId, Row)> {
+        if self.0.is_none() {
+            return rows;
+        }
+        rows.into_iter().map(|(id, r)| (id, self.row(r))).collect()
     }
 }

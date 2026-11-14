@@ -124,9 +124,13 @@ pub(crate) fn load(
         );
     }
     for (&i, (def, _)) in &catalog.indexes {
-        states
-            .indexes
-            .insert(i, Arc::new(IndexShared::new(def.clone())));
+        states.indexes.insert(i, {
+            let table = &catalog.tables[&def.table].def;
+            Arc::new(IndexShared::new(
+                def.clone(),
+                table.default_of(def.column).clone(),
+            ))
+        });
     }
     let started = now();
     let mut loaded = BTreeMap::new();

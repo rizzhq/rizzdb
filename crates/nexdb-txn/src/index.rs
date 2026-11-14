@@ -96,6 +96,9 @@ pub type PruneHook = Box<dyn FnMut(&EngineInner, &[u64]) + Send>;
 pub(crate) struct IndexShared {
     /// The index definition.
     pub def: IndexDef,
+    /// Phase 16: the indexed column's default (`TableDef::default_of`): the value of a stored
+    /// row too short to hold the column (fixed: an index is on a live slot).
+    pub default: Value,
     /// Root cell, `applied`, lifecycle, epoch.
     pub rep: RepShared<IndexRoot>,
     /// **Test only:** runs between a prune batch's selection and its keep-set capture.
@@ -106,10 +109,12 @@ pub(crate) struct IndexShared {
 }
 
 impl IndexShared {
-    /// A `Registered` index with an empty root.
-    pub fn new(def: IndexDef) -> Self {
+    /// A `Registered` index with an empty root; `default` is the indexed column's default
+    /// (what rows stored before the column's `ADD` hold in it, Phase 16).
+    pub fn new(def: IndexDef, default: Value) -> Self {
         Self {
             def,
+            default,
             rep: RepShared::new(LockClass::Index),
             prune_hook: std::sync::Mutex::new(None),
             tables_bytes: std::sync::atomic::AtomicU64::new(0),
@@ -213,7 +218,7 @@ pub(crate) struct Keeps {
 /// `max` retained versions walked in one hold).
 pub(crate) fn row_keeps_bounded(
     authority: &dyn Authority,
-    def: &IndexDef,
+    shared: &IndexShared,
     horizon: Timestamp,
     batch: &[u64],
     max: usize,
@@ -222,7 +227,8 @@ pub(crate) fn row_keeps_bounded(
         .iter()
         .map(|seq| RowId::new(PartitionId::ZERO, *seq))
         .collect();
-    let retained = authority.retained_values(horizon, def.column, &ids, max)?;
+    let def = &shared.def;
+    let retained = authority.retained_values(horizon, def.column, &shared.default, &ids, max)?;
     Ok(Keeps {
         captured: retained.applied_through,
         pruned_at: retained.pruned_at,
@@ -662,7 +668,7 @@ impl IndexWriter {
         self.root.dirty_by_ts.insert((ts, seq), ());
         match &m.op {
             MutationOp::Put(row) => {
-                let value = &row.values()[self.column];
+                let value = row.get_or(self.column, &self.shared.default);
                 let code = self.codes.intern(value);
                 containers += self.set_bit(code, seq);
                 self.dirty_values
@@ -919,7 +925,7 @@ impl IndexWriter {
             let new = match &m.op {
                 MutationOp::Put(row) => Some(
                     self.codes
-                        .try_intern(&row.values()[self.column])
+                        .try_intern(row.get_or(self.column, &self.shared.default))
                         .ok_or_else(|| self.code_limit("replay"))?,
                 ),
                 MutationOp::Delete => None,
@@ -995,7 +1001,9 @@ impl IndexWriter {
                         self.latest.set(seq, None); // not live at visible_ts
                     }
                     if pending.next_if_eq(&id.sequence).is_some() {
-                        let code = self.codes.try_intern(&row.values()[column]);
+                        let code = self
+                            .codes
+                            .try_intern(row.get_or(column, &self.shared.default));
                         let code = code.ok_or_else(|| self.code_limit("end-of-replay settle"))?;
                         self.latest.set(id.sequence, Some(code));
                     }
@@ -1014,7 +1022,7 @@ impl IndexWriter {
                 let code = match row {
                     Some(r) => Some(
                         self.codes
-                            .try_intern(&r.values()[column])
+                            .try_intern(r.get_or(column, &self.shared.default))
                             .ok_or_else(|| self.code_limit("end-of-replay settle"))?,
                     ),
                     None => None,
@@ -1514,7 +1522,7 @@ impl SyncBuild for IndexBuild {
             let chunk = authority.scan_chunk(tb, after, engine.work_batch())?;
             for (id, _, row) in &chunk.rows {
                 debug_assert_eq!(id.partition_id, PartitionId::ZERO);
-                writer.load(id.sequence, &row.values()[column]);
+                writer.load(id.sequence, row.get_or(column, &self.shared.default));
             }
             match chunk.resume_after {
                 Some(id) => after = Some(id),
@@ -1632,7 +1640,7 @@ impl EngineInner {
             // 2. Keep-sets (at most `work_batch` versions walked: possibly only a prefix).
             // A read error ends the pass (Phase 13b spec, "Fallible reads and errors"): nothing
             // of this batch was installed; the next pass selects it again.
-            let Ok(keeps) = row_keeps_bounded(&*authority, &shared.def, horizon, &seqs, max) else {
+            let Ok(keeps) = row_keeps_bounded(&*authority, shared, horizon, &seqs, max) else {
                 bump(&self.index_stats.prune_read_errors, 1);
                 return pruned;
             };
@@ -1743,6 +1751,7 @@ impl EngineInner {
 fn facets(rows: &[(RowId, Row)], column: usize) -> Vec<(Value, usize)> {
     let mut counts: BTreeMap<Value, usize> = BTreeMap::new();
     for (_, row) in rows {
+        // slot: conformed (`scan_committed`) or own rows
         *counts.entry(row.values()[column].clone()).or_default() += 1;
     }
     counts.into_iter().collect()
@@ -1792,7 +1801,7 @@ fn merge_batch(
     let mut own = own.iter().peekable();
     let push_own = |out: &mut Vec<nexdb_core::Column>, row: &Row| {
         for (col, c) in out.iter_mut().zip(columns) {
-            col.push(&row.values()[c.index()]);
+            col.push(row.slot(table, *c));
         }
     };
     for (i, id) in committed.row_ids.iter().enumerate() {
@@ -1875,6 +1884,7 @@ impl Txn<'_> {
     ) -> Result<Vec<RowId>> {
         let column = def.column.index();
         let ts = self.snapshot.read_ts;
+        let conform = self.conformer(def.table)?;
         let Some(bits) = captured.bitmaps.get(value) else {
             self.count_index_scan(0, 0, 0);
             return Ok(Vec::new());
@@ -1888,7 +1898,8 @@ impl Txn<'_> {
             }
             if captured.dirty.contains(seq) {
                 rechecked += 1;
-                match authority.get(ts, id)? {
+                match conform.opt(authority.get(ts, id)?) {
+                    // slot: conformed
                     Some(row) if row.values()[column] == *value => ids.push(id),
                     _ => false_positives += 1,
                 }
@@ -1921,6 +1932,7 @@ impl Txn<'_> {
             .range((table, RowId::new(PartitionId::ZERO, 0))..)
             .take_while(|((t, _), _)| *t == table)
             .filter_map(|((_, id), op)| match op {
+                // slot: own rows have the snapshot's slot count
                 WriteOp::Insert(row) | WriteOp::Update(row, _)
                     if row.values()[column] == *value =>
                 {
@@ -1945,10 +1957,11 @@ impl Txn<'_> {
         let captured = self.index_capture(&def, wait)?;
         let ts = self.snapshot.read_ts;
         let authority = self.authority_of(def.table);
+        let conform = self.conformer(def.table)?;
         let committed: Vec<(RowId, Row)> = self
             .committed_matches(&def, &captured, value, &*authority)?
             .into_iter()
-            .map(|id| match authority.get(ts, id)? {
+            .map(|id| match conform.opt(authority.get(ts, id)?) {
                 Some(row) => Ok((id, row)),
                 None => self.missing_index_row(id).map(|row| (id, row)),
             })
@@ -2029,7 +2042,7 @@ impl Txn<'_> {
                 None => self.missing_index_row(*id)?,
             };
             for (col, c) in out.iter_mut().zip(columns) {
-                col.push(&row.values()[c.index()]);
+                col.push(row.slot(table, *c));
             }
         }
         Ok(Batch {
@@ -2047,6 +2060,7 @@ impl Txn<'_> {
         let column = def.column.index();
         let ts = self.snapshot.read_ts;
         let authority = self.authority_of(def.table);
+        let conform = self.conformer(def.table)?;
         let mut counts: BTreeMap<Value, i64> = BTreeMap::new();
         let (mut candidates, mut rechecked, mut false_positives) = (0u64, 0, 0);
         for (value, bits) in captured.bitmaps.iter() {
@@ -2054,7 +2068,8 @@ impl Txn<'_> {
             let mut n = i64::try_from(bits.len() - bits.and_len(&captured.dirty)).expect("fits");
             for seq in bits.iter_and(&captured.dirty) {
                 rechecked += 1;
-                match authority.get(ts, RowId::new(PartitionId::ZERO, seq))? {
+                match conform.opt(authority.get(ts, RowId::new(PartitionId::ZERO, seq))?) {
+                    // slot: conformed
                     Some(row) if row.values()[column] == *value => n += 1,
                     _ => false_positives += 1,
                 }
@@ -2066,10 +2081,12 @@ impl Txn<'_> {
             .range((def.table, RowId::new(PartitionId::ZERO, 0))..)
             .take_while(|((t, _), _)| *t == def.table)
         {
-            if let Some(row) = authority.get(ts, *id)? {
+            if let Some(row) = conform.opt(authority.get(ts, *id)?) {
+                // slot: conformed
                 *counts.entry(row.values()[column].clone()).or_default() -= 1;
             }
             if let WriteOp::Insert(row) | WriteOp::Update(row, _) = op {
+                // slot: own rows have the snapshot's slot count
                 *counts.entry(row.values()[column].clone()).or_default() += 1;
             }
         }
@@ -2094,19 +2111,19 @@ impl Txn<'_> {
         let def = self.index_query(i, Some(value))?;
         let column = def.column.index();
         let committed: Vec<(RowId, Row)> = self
-            .scan_committed(&*self.authority_of(def.table))?
+            .scan_committed(&*self.authority_of(def.table), def.table)?
             .into_iter()
-            .filter(|(_, row)| row.values()[column] == *value)
+            .filter(|(_, row)| row.values()[column] == *value) // slot: conformed
             .collect();
         Ok(overlay(committed, &self.writes, def.table, |row| {
-            row.values()[column] == *value
+            row.values()[column] == *value // slot: own rows have the snapshot's slot count
         }))
     }
 
     /// The facet counts computed from the row store: the reference and fallback path.
     pub(crate) fn facets_by_scan_unguarded(&self, i: IndexId) -> Result<Vec<(Value, usize)>> {
         let def = self.index_query(i, None)?;
-        let committed = self.scan_committed(&*self.authority_of(def.table))?;
+        let committed = self.scan_committed(&*self.authority_of(def.table), def.table)?;
         let rows = overlay(committed, &self.writes, def.table, |_| true);
         Ok(facets(&rows, def.column.index()))
     }
@@ -2365,7 +2382,7 @@ mod tests {
                         let all: Vec<u64> = before.keys().copied().collect();
                         let keeps = row_keeps_bounded(
                             &*e.authority(T).unwrap(),
-                            &shared(&e).def,
+                            &shared(&e),
                             horizon,
                             &all,
                             usize::MAX,
@@ -2419,8 +2436,7 @@ mod tests {
         drop(root);
         assert_eq!(batch.len(), 1);
         let seqs: Vec<u64> = batch.iter().map(|(_, s)| *s).collect();
-        let keeps =
-            row_keeps_bounded(&*e.authority(T).unwrap(), &s.def, horizon, &seqs, 8).unwrap();
+        let keeps = row_keeps_bounded(&*e.authority(T).unwrap(), &s, horizon, &seqs, 8).unwrap();
         put(&e, 1, 2); // after C, applied before the install
         let (_, done) = with_writer(&e, |w| {
             w.install_prune(
@@ -2478,8 +2494,7 @@ mod tests {
         let batch = select_batch(&root, horizon, &PruneCursor::default(), 8);
         drop(root);
         let seq = batch[0].1;
-        let keeps =
-            row_keeps_bounded(&*e.authority(T).unwrap(), &s.def, horizon, &[seq], 8).unwrap();
+        let keeps = row_keeps_bounded(&*e.authority(T).unwrap(), &s, horizon, &[seq], 8).unwrap();
         let (cursor, done) = with_writer(&e, |w| {
             w.install_prune(horizon, &batch, &keeps, PruneCursor::default(), 1, 64)
         });
@@ -3017,14 +3032,9 @@ pub(crate) mod loom_tests {
                 return;
             }
             let seqs: Vec<u64> = batch.iter().map(|(_, s)| *s).collect();
-            let keeps = row_keeps_bounded(
-                &**self.store.authority(T),
-                &self.shared.def,
-                horizon,
-                &seqs,
-                8,
-            )
-            .unwrap();
+            let keeps =
+                row_keeps_bounded(&**self.store.authority(T), &self.shared, horizon, &seqs, 8)
+                    .unwrap();
             let mut writer = lock(&self.section);
             let mut retired = Retired::default();
             let (_, done) = writer.install_prune(
@@ -3096,7 +3106,7 @@ pub(crate) mod loom_tests {
             table: T,
             column: ColumnId::new(1),
         };
-        let shared = Arc::new(IndexShared::new(def));
+        let shared = Arc::new(IndexShared::new(def, Value::Null));
         let locks = LockStats::default();
         let mut writer = IndexWriter::new(
             shared.clone(),

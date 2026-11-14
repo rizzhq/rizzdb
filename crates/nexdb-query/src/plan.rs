@@ -221,9 +221,8 @@ fn pushdown_of(
 
 /// Phase 15: the table-columns scan with its pushdown on any table column.
 fn table_columns_scan(def: &TableDef, conjuncts: &[(ColumnId, CmpOp, Value)]) -> Scan {
-    let all: Vec<ColumnId> = (0..def.columns.len())
-        .map(|i| ColumnId::new(u16::try_from(i).expect("column ids fit in u16")))
-        .collect();
+    // Phase 16: live slots only (a dropped slot is never bound).
+    let all: Vec<ColumnId> = def.live_columns().map(|(c, _)| c).collect();
     Scan::TableColumns {
         pushdown: pushdown_of(def, &all, conjuncts),
     }

@@ -78,9 +78,10 @@ fn visible_in(chain: &VecDeque<Version>, ts: Timestamp) -> Option<&Row> {
     version_at(chain, ts)?.row.as_ref()
 }
 
-/// A version's value in `column`, `None` for a tombstone.
-fn column_value(version: &Version, column: usize) -> Option<&Value> {
-    version.row.as_ref().map(|r| &r.values()[column])
+/// A version's value in `column` (`default` for a row stored before the column's `ADD`),
+/// `None` for a tombstone.
+fn column_value<'a>(version: &'a Version, column: usize, default: &'a Value) -> Option<&'a Value> {
+    version.row.as_ref().map(|r| r.get_or(column, default))
 }
 
 impl Versions {
@@ -633,6 +634,7 @@ impl Authority for RefAuthority {
         &self,
         horizon: Timestamp,
         column: ColumnId,
+        default: &Value,
         rows: &[RowId],
         max: usize,
     ) -> Result<RetainedBatch> {
@@ -666,7 +668,7 @@ impl Authority for RefAuthority {
                 batch.rows.push((*id, None));
                 continue;
             }
-            let value = |x| column_value(x, column);
+            let value = |x| column_value(x, column, default);
             let mut values = BTreeSet::new();
             for x in chain.range(start..).filter_map(value) {
                 if !values.contains(x) {
@@ -1162,7 +1164,13 @@ mod tests {
         let h = Timestamp::new(4);
         let column = ColumnId::new(1);
         let all = a
-            .retained_values(h, column, &[id(0), id(1), id(2), id(9)], usize::MAX)
+            .retained_values(
+                h,
+                column,
+                &Value::Null,
+                &[id(0), id(1), id(2), id(9)],
+                usize::MAX,
+            )
             .unwrap();
         assert_eq!(all.examined, 4);
         assert_eq!(
@@ -1190,21 +1198,21 @@ mod tests {
         );
         // Row 0 costs 3 versions: with `max = 3` the prefix ends before row 1.
         assert_eq!(
-            a.retained_values(h, column, &[id(0), id(1)], 3)
+            a.retained_values(h, column, &Value::Null, &[id(0), id(1)], 3)
                 .unwrap()
                 .examined,
             1
         );
         // The first row is examined even above `max`.
         assert_eq!(
-            a.retained_values(h, column, &[id(0), id(1)], 2)
+            a.retained_values(h, column, &Value::Null, &[id(0), id(1)], 2)
                 .unwrap()
                 .examined,
             1
         );
         // An unwalked row costs 1.
         assert_eq!(
-            a.retained_values(h, column, &[id(2), id(1)], 2)
+            a.retained_values(h, column, &Value::Null, &[id(2), id(1)], 2)
                 .unwrap()
                 .examined,
             2

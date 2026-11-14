@@ -91,6 +91,9 @@ pub(crate) struct LsmColumnScan {
     slots: Vec<usize>,
     /// The filter: its index in `slots` and its range.
     filter: Option<(usize, ValueRange)>,
+    /// Phase 16, per entry of `slots`: whether the reader's definition drops the slot (it reads
+    /// `Null`), and the slot's default (what a stored row too short to hold it reads).
+    reads: Vec<(bool, Value)>,
     sources: Vec<Source>,
     stats: ColumnScanStats,
     sink: Box<dyn Fn(ColumnScanStats) + Send>,
@@ -107,11 +110,12 @@ impl LsmColumnScan {
         root: crate::sync::Arc<LsmRoot>,
         ts: Timestamp,
         format: &BlockFormat,
-        types: Vec<DataType>,
+        def: &nexdb_core::TableDef,
         columns: &[usize],
         filter: Option<(usize, ValueRange)>,
         sink: Box<dyn Fn(ColumnScanStats) + Send>,
     ) -> Result<Self> {
+        let types = def.columns.iter().map(|c| c.data_type).collect();
         let mut slots = columns.to_vec();
         let filter = filter.map(|(c, r)| {
             let k = slots.iter().position(|s| *s == c).unwrap_or_else(|| {
@@ -120,6 +124,13 @@ impl LsmColumnScan {
             });
             (k, r)
         });
+        let reads = slots
+            .iter()
+            .map(|c| {
+                let id = nexdb_core::ColumnId::new(u16::try_from(*c).expect("slots fit u16"));
+                (def.is_dropped(id), def.default_of(id).clone())
+            })
+            .collect();
         let mut sources = Vec::new();
         for mem in std::iter::once(&root.mem.rows).chain(root.frozen.iter().map(|f| &f.mem.rows)) {
             let mut cursor = mem.cursor(None);
@@ -163,6 +174,7 @@ impl LsmColumnScan {
             columns: columns.len(),
             slots,
             filter,
+            reads,
             sources,
             stats: ColumnScanStats::default(),
             sink,
@@ -335,6 +347,7 @@ impl LsmColumnScan {
             slots,
             specs,
             stats,
+            reads,
             ..
         } = self;
         let out = match &mut sources[i] {
@@ -360,7 +373,13 @@ impl LsmColumnScan {
                         unreachable!("a put of the row tree")
                     };
                     stats.values_decoded += slots.len() as u64;
-                    Candidate::Values(slots.iter().map(|c| row.values()[*c].clone()).collect())
+                    Candidate::Values(
+                        slots
+                            .iter()
+                            .zip(reads.iter())
+                            .map(|(c, (_, d))| row.get_or(*c, d).clone())
+                            .collect(),
+                    )
                 } else if b.excluded {
                     Candidate::Filtered
                 } else {
@@ -386,6 +405,16 @@ impl LsmColumnScan {
                 }
             }
         };
+        // Phase 16: a slot the reader's definition drops reads `Null` (stored rows and blocks
+        // written before the drop still hold its values).
+        let mut out = out;
+        if let Candidate::Values(values) = &mut out {
+            for (v, (dropped, _)) in values.iter_mut().zip(reads.iter()) {
+                if *dropped {
+                    *v = Value::Null;
+                }
+            }
+        }
         Ok(out)
     }
 

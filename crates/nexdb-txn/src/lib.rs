@@ -829,9 +829,13 @@ impl EngineInner {
             .indexes
             .values()
             .map(|(def, _)| {
-                let shared = recovered_indexes
-                    .remove(&def.id)
-                    .unwrap_or_else(|| Arc::new(index::IndexShared::new(def.clone())));
+                let shared = recovered_indexes.remove(&def.id).unwrap_or_else(|| {
+                    let table = &meta.tables[&def.table].def;
+                    Arc::new(index::IndexShared::new(
+                        def.clone(),
+                        table.default_of(def.column).clone(),
+                    ))
+                });
                 (def.id, shared)
             })
             .collect();
@@ -2278,7 +2282,7 @@ impl EngineInner {
         if self.poisoned.load(Ordering::Acquire) {
             return Err(Error::Poisoned);
         }
-        let (def, version) = {
+        let (def, version, default) = {
             let store = self.store_read();
             let latest = store.catalog.latest_catalog_version();
             let table_def = store.catalog.table_def(latest, table)?;
@@ -2297,7 +2301,8 @@ impl EngineInner {
             if store.catalog.indexes.iter().any(|e| e.def.name == def.name) {
                 return Err(Error::TableExists { name: def.name });
             }
-            (def, latest.next())
+            let default = table_def.default_of(column).clone();
+            (def, latest.next(), default)
         };
         let commit_ts = section.durable.meta().visible_ts.next();
         let record = Record::Catalog(CatalogRecord {
@@ -2316,7 +2321,7 @@ impl EngineInner {
         }
         section.push_history(&record);
         let id = def.id;
-        let shared = index::IndexShared::new(def.clone());
+        let shared = index::IndexShared::new(def.clone(), default);
         let _poison = synchronous::PoisonOnUnwind(&self.poisoned);
         apply_ddl_and_publish(
             &self.locks,
