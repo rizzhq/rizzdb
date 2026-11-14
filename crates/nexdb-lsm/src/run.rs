@@ -427,6 +427,14 @@ impl RunWriter {
         if tree == Tree::Keys {
             options.format = BlockFormat::Entries;
         }
+        // Phase 16: a column run's slots are the first `schema_columns` of the format (a
+        // compaction's inputs may predate an `ADD COLUMN` of the format).
+        if let BlockFormat::Columns(specs) = &options.format {
+            let n = (schema_columns as usize).min(specs.len());
+            if n < specs.len() {
+                options.format = BlockFormat::Columns(specs[..n].into());
+            }
+        }
         let columns = match &options.format {
             BlockFormat::Entries => None,
             BlockFormat::Columns(specs) => Some(ColumnBlockBuilder::new(specs.clone())),
@@ -609,7 +617,8 @@ impl RunWriter {
         let incoming = ColumnBlockBuilder::entry_estimate(row);
         if !b.is_empty()
             && (b.len() >= self.options.max_block_entries.min(MAX_BLOCK_ENTRIES)
-                || b.estimated_bytes() + incoming > self.options.column_block_bytes)
+                || b.estimated_bytes() + incoming > self.options.column_block_bytes
+                || row.is_some_and(|r| b.breaks_block(r.values().len())))
         {
             self.write_block()?;
         }
@@ -667,11 +676,12 @@ impl RunWriter {
     fn write_block(&mut self) -> Result<()> {
         let mut block = std::mem::take(&mut self.block);
         if let Some(b) = &mut self.columns {
+            let s = b.slot_count();
             let (bytes, zones) = b.finish();
             let BlockFormat::Columns(specs) = &self.options.format else {
                 unreachable!("column builder of an entries run")
             };
-            encode_zones(specs, &zones, &mut self.zones);
+            encode_zones(specs, s, &zones, &mut self.zones);
             block = bytes;
         } else {
             block.extend_from_slice(&self.block_entries.to_le_bytes());
@@ -961,7 +971,7 @@ fn value_heap_bytes(value: &RunValue) -> usize {
 /// value; a dictionary value clones the dictionary's `Arc<str>`, counted once per entry).
 fn materialized_heap(block: &CheckedBlock, specs: &[ColumnSpec]) -> usize {
     let puts = block.raw.puts();
-    let mut heap = puts * (16 + std::mem::size_of::<Value>() * specs.len());
+    let mut heap = puts * (16 + std::mem::size_of::<Value>() * block.slots.len());
     for (c, (spec, index)) in specs.iter().zip(&block.slots).enumerate() {
         if !matches!(
             spec.data_type,
@@ -1404,35 +1414,30 @@ impl RunHandle {
         let zones_at = f.props_offset + u64::from(f.props_len);
         let mut zones = Vec::new();
         if let (BlockFormat::Columns(specs), Tree::Rows) = (format, tree) {
-            if props.schema_columns as usize != specs.len() {
+            // Phase 16 (C13): a run's slots are a prefix of the format's (slots only append).
+            if props.schema_columns as usize > specs.len() {
                 return Err(corrupt(
                     f.props_offset,
                     format!(
-                        "C2: schema_columns {} for a format of {} columns",
+                        "C13: schema_columns {} above the format's {} columns",
                         props.schema_columns,
                         specs.len()
                     ),
                 ));
             }
+            let run_specs = &specs[..props.schema_columns as usize];
             let mut at = 0;
             for b in 0..index.count {
-                let (slots, z) = decode_zones(zone_bytes, &mut at, specs)
+                // C11: each block's zone entry has its own slot count, at most the run's.
+                let (_, z) = decode_zones(zone_bytes, &mut at, run_specs)
                     .map_err(|r| corrupt(zones_at, format!("block {b}: {r}")))?;
-                if usize::from(slots) != specs.len() {
-                    return Err(corrupt(
-                        zones_at,
-                        format!(
-                            "C11: block {b} zones for {slots} slots, the format has {}",
-                            specs.len()
-                        ),
-                    ));
-                }
                 zones.push(z.into_boxed_slice());
             }
             if at != zone_bytes.len() {
                 return Err(corrupt(zones_at, "C12: zone block not consumed".into()));
             }
         }
+        let schema_columns = props.schema_columns as usize;
         Ok(Self {
             file,
             name,
@@ -1444,7 +1449,13 @@ impl RunHandle {
             props,
             retire: None,
             cache: None,
-            format: format.clone(),
+            // Phase 16: a column run's own slots, the first `schema_columns` of the format.
+            format: match (format, tree) {
+                (BlockFormat::Columns(specs), Tree::Rows) => {
+                    BlockFormat::Columns(specs[..schema_columns].into())
+                }
+                _ => format.clone(),
+            },
             zones,
             zones_bytes: zone_bytes.len(),
         })
@@ -1571,9 +1582,10 @@ impl RunHandle {
         let BlockFormat::Columns(specs) = &self.format else {
             return Err(corrupt("read_raw of an entries run".into()));
         };
-        if raw.slots() != specs.len() {
+        // C2 (Phase 16): at most the run's slots.
+        if raw.slots() > specs.len() {
             return Err(corrupt(format!(
-                "C2: {} slots, the format has {}",
+                "C2: {} slots, the run has {}",
                 raw.slots(),
                 specs.len()
             )));

@@ -441,8 +441,10 @@ impl EngineInner {
         }
         // A table without an entry names its runs only at a checkpoint: request one once it
         // has `l0_trigger` uninstalled runs (run by the checkpoint task, no LSM lock held).
-        if !view.has_entry
-            && view.uninstalled >= config.l0_trigger.max(1)
+        // Phase 16: likewise a table whose definition is not durable yet (its flushes stay
+        // uninstalled), or one with `l0_trigger` uninstalled runs.
+        if (!view.has_entry || view.schema_pending || view.uninstalled > 0)
+            && (view.uninstalled >= config.l0_trigger.max(1) || view.schema_pending)
             && !self
                 .lsm_env
                 .counters
@@ -628,6 +630,12 @@ impl EngineInner {
                     return Some(Stall::LevelZero(lsm.table(), tree));
                 }
             }
+        }
+        // Phase 16 (review 3 finding 1): a table with an entry whose flushes stay uninstalled
+        // (a definition not durable yet) stalls at `l0_stop` uninstalled runs; help clears it
+        // with a checkpoint, also without an executor.
+        if view.has_entry && view.uninstalled >= config.l0_stop.max(1) {
+            return Some(Stall::LevelZero(lsm.table(), Tree::Rows));
         }
         // O(1) fast check (agent code review of item 6): the engine-wide counter includes
         // corrupt tables, so it is at least the rule's total; only above the buffer are the

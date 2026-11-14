@@ -50,7 +50,7 @@
 
 use std::sync::Arc;
 
-use nexdb_core::{Result, Timestamp};
+use nexdb_core::{Result, Timestamp, Value};
 use nexdb_log::Vfs;
 use nexdb_log::files::FileId;
 use nexdb_log::manifest::RunRef;
@@ -59,7 +59,7 @@ use crate::flush::{StepWork, WriteStats, failed_earlier};
 use crate::iter::MergeCursor;
 use crate::run::{
     DEFAULT_BLOCK_BYTES, DEFAULT_BLOOM_BITS_PER_KEY, MAX_BLOCK_ENTRIES, Origin, RunHandle,
-    RunOptions, RunWriter, Tree,
+    RunOptions, RunValue, RunWriter, Tree,
 };
 use crate::version::{LEVELS, LevelEdit, Levels};
 
@@ -424,6 +424,24 @@ impl Picker {
         (!inputs.is_empty())
             .then(|| CompactionPlan::down(levels, CompactionKind::Merge, 0, inputs, horizon))
     }
+
+    /// Phase 16: an in-place rewrite of every run of `level` (a GC rewrite, never a trivial
+    /// move), if the level holds a run: what `lsm_compact_all` runs per level so a dropped
+    /// column's data leaves every run (spec, "Data removal").
+    pub fn rewrite(levels: &Levels, level: usize, horizon: Timestamp) -> Option<CompactionPlan> {
+        let inputs = levels.level(level).to_vec();
+        (!inputs.is_empty()).then(|| {
+            CompactionPlan::new(
+                levels,
+                CompactionKind::Gc,
+                level,
+                inputs,
+                Vec::new(),
+                horizon,
+                Vec::new(),
+            )
+        })
+    }
 }
 
 /// What a finished compaction installs.
@@ -444,6 +462,9 @@ pub struct Compaction {
     options: RunOptions,
     run_target_bytes: u64,
     schema_columns: u32,
+    /// Phase 16: slots written as `Null` in every kept put (dropped columns whose drop no
+    /// snapshot predates any more; the caller decides).
+    nulled: Vec<usize>,
     cursor: Option<MergeCursor>,
     writer: Option<RunWriter>,
     outputs: Vec<RunRef>,
@@ -482,6 +503,16 @@ impl Compaction {
         self
     }
 
+    /// Phase 16: writes `Null` in `slots` of every kept put (data removal of dropped
+    /// columns, spec "Data removal"). The caller passes only slots no reader can read.
+    #[must_use]
+    pub fn with_nulled(mut self, mut slots: Vec<usize>) -> Self {
+        slots.sort_unstable();
+        slots.dedup();
+        self.nulled = slots;
+        self
+    }
+
     /// A compaction of `plan`, writing with `config`'s block and Bloom settings. A trivial move
     /// is done at once. Outputs record the largest `schema_columns` of the inputs (ADR 0020:
     /// rows keep their own slot counts, and the newest schema among them covers every row).
@@ -504,6 +535,7 @@ impl Compaction {
             },
             run_target_bytes: config.run_target_bytes,
             schema_columns,
+            nulled: Vec::new(),
             cursor: None,
             writer: None,
             outputs: Vec::new(),
@@ -660,7 +692,25 @@ impl Compaction {
             let e = cursor.entry().expect("the entry above");
             let w = self.writer.as_mut().expect("created above");
             let before = w.blocks_written();
-            w.push_value(e.key, e.ts, e.value)?;
+            let nulled = match e.value {
+                Some(RunValue::Row(row))
+                    if self
+                        .nulled
+                        .iter()
+                        .any(|c| row.values().get(*c).is_some_and(|v| *v != Value::Null)) =>
+                {
+                    let mut values = row.values().to_vec();
+                    for c in &self.nulled {
+                        if let Some(v) = values.get_mut(*c) {
+                            *v = Value::Null;
+                        }
+                    }
+                    self.stats.values_nulled += 1;
+                    Some(RunValue::Row(nexdb_core::Row::new(values)))
+                }
+                _ => None,
+            };
+            w.push_value(e.key, e.ts, nulled.as_ref().or(e.value))?;
             self.stats.entries_written += 1;
             let wrote = w.blocks_written() > before;
             cursor.advance()?;

@@ -415,23 +415,49 @@ fn read_raw_peeks_the_cache() {
     assert_eq!(cache.stats().inserts, before.inserts);
 }
 
-/// Code review of items 1a–1b: C2's run context (a run whose properties' `schema_columns`
-/// differ from the format's column count is rejected at open), and `push_value` writes the
-/// same bytes as `push` of the encoded rows.
+/// Code review of items 1a–1b, amended by Phase 16: a run whose `schema_columns` is below the
+/// format's (written before an `ADD COLUMN`) holds rows of its own slots and opens under the
+/// longer format; one above the format's is rejected at open (C13); a row wider than the
+/// run's slots is rejected by the writer. `push_value` writes the same bytes as `push` of the
+/// encoded rows.
 #[test]
 fn schema_columns_and_push_value() {
     let vfs = SimVfs::new(1);
     let mut w =
         RunWriter::new(&vfs, FileId(5), Tree::Rows, TABLE, 2, options(16, 1 << 10)).unwrap();
+    let short = Row::new(vec![Value::Int64(1), Value::text("a")]);
+    w.push(
+        &row_key(1),
+        Timestamp::new(1),
+        Some(&encode_row_value(&short)),
+    )
+    .unwrap();
+    let run = w.finish().unwrap();
+    let h = Arc::new(open(&vfs, &run).unwrap());
+    assert_eq!(read_all(&h).unwrap(), 1);
+    let narrow = BlockFormat::Columns(specs()[..2].into());
+    let mut w =
+        RunWriter::new(&vfs, FileId(6), Tree::Rows, TABLE, 3, options(16, 1 << 10)).unwrap();
     w.push(
         &row_key(1),
         Timestamp::new(1),
         Some(&encode_row_value(&row(1, "a", None))),
     )
     .unwrap();
-    let run = w.finish().unwrap();
-    let e = open(&vfs, &run).unwrap_err();
-    assert!(reason(&e).starts_with("C2"), "{e:?}");
+    let wide = w.finish().unwrap();
+    let e = RunHandle::open_format(&vfs, &wide, Tree::Rows, TABLE, &narrow).unwrap_err();
+    assert!(reason(&e).starts_with("C13"), "{e:?}");
+    let mut w =
+        RunWriter::new(&vfs, FileId(7), Tree::Rows, TABLE, 2, options(16, 1 << 10)).unwrap();
+    assert!(
+        w.push(
+            &row_key(1),
+            Timestamp::new(1),
+            Some(&encode_row_value(&row(1, "a", None)))
+        )
+        .is_err(),
+        "a row wider than the run's slots"
+    );
 
     let (entries, data, _) = fixture();
     let vfs = SimVfs::new(1);
@@ -447,4 +473,44 @@ fn schema_columns_and_push_value() {
     }
     w.finish().unwrap();
     assert_eq!(content(&vfs), data, "push_value = push of the encoded rows");
+}
+
+/// Phase 16 (spec, "Column format"): a run written across an `ADD COLUMN` (rows of two slot
+/// counts) closes a block at each change of slot count; every block holds its rows' count
+/// (C2: at most the run's), its zone entry has that count (C11), and the rows read back as
+/// stored (short rows short).
+#[test]
+fn a_run_holds_blocks_of_two_slot_counts() {
+    let vfs = SimVfs::new(2);
+    let mut w =
+        RunWriter::new(&vfs, FileId(9), Tree::Rows, TABLE, 3, options(16, 1 << 10)).unwrap();
+    let mut expected = Vec::new();
+    for s in 1..=12u64 {
+        let k = i64::try_from(s).unwrap();
+        let r = if s % 4 < 2 {
+            Row::new(vec![Value::Int64(k), Value::text("old")])
+        } else {
+            row(k, "new", Some(k))
+        };
+        w.push(&row_key(s), Timestamp::new(s), Some(&encode_row_value(&r)))
+            .unwrap();
+        expected.push((s, s, Some(r)));
+    }
+    let run = w.finish().unwrap();
+    let h = Arc::new(open(&vfs, &run).unwrap());
+    assert!(h.block_count() >= 6, "a block per run of equal slot counts");
+    let mut slots = Vec::new();
+    for b in 0..h.block_count() {
+        let raw = h.read_raw(b).unwrap();
+        slots.push(raw.slots());
+        let block = h.block(b).unwrap();
+        for i in 0..block.len() {
+            let Some(RunValue::Row(r)) = block.value(i) else {
+                panic!()
+            };
+            assert_eq!(r.values().len(), raw.slots());
+        }
+    }
+    assert!(slots.contains(&2) && slots.contains(&3), "{slots:?}");
+    assert_eq!(collect(RunCursor::seek(h, Seek::First).unwrap()), expected);
 }

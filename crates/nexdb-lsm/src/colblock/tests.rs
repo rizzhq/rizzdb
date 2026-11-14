@@ -162,7 +162,7 @@ proptest! {
         prop_assert_eq!(again, bytes);
         prop_assert_eq!(zones2, zones.clone());
         let mut enc = Vec::new();
-        encode_zones(&specs, &zones, &mut enc);
+        encode_zones(&specs, specs.len(), &zones, &mut enc);
         let mut at = 0;
         let (s, back) = decode_zones(&enc, &mut at, &specs).expect("zones");
         prop_assert_eq!(usize::from(s), specs.len());

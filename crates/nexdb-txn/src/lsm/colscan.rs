@@ -271,14 +271,30 @@ impl LsmColumnScan {
                 put_of.push(u32::MAX);
             }
         }
-        let excluded = self.filter.as_ref().is_some_and(|(_, range)| {
-            zone_of(&specs, handle.zones(b), range.column.index())
-                .is_some_and(|z| !z.may_match(range))
+        // Phase 16: a filter on a slot the block does not hold, or on a dropped slot, tests
+        // the value every put of the block reads there (the default, or `Null`).
+        let constant = self.filter.as_ref().and_then(|(k, range)| {
+            let (dropped, default) = &self.reads[*k];
+            if *dropped {
+                Some(!range.matches(&Value::Null))
+            } else if range.column.index() >= raw.slots() {
+                Some(!range.matches(default))
+            } else {
+                None
+            }
+        });
+        let excluded = constant.unwrap_or_else(|| {
+            self.filter.as_ref().is_some_and(|(_, range)| {
+                zone_of(&specs, handle.zones(b), range.column.index())
+                    .is_some_and(|z| !z.may_match(range))
+            })
         });
         if excluded {
             self.stats.values_skipped += (j as u64) * self.slots.len() as u64;
             #[cfg(debug_assertions)]
-            Self::check_excluded(handle, b, &raw, &specs, self.filter.as_ref().map(|f| &f.1))?;
+            if constant.is_none() {
+                Self::check_excluded(handle, b, &raw, &specs, self.filter.as_ref().map(|f| &f.1))?;
+            }
         }
         Ok(RunBlock {
             keys,
@@ -359,7 +375,22 @@ impl LsmColumnScan {
                 None => Candidate::Tombstone,
                 Some(e) => {
                     stats.values_decoded += slots.len() as u64;
-                    Candidate::Values(slots.iter().map(|c| m.root.value_of(*c, e)).collect())
+                    // Phase 16: a memtable generation older than an `ADD COLUMN` has fewer
+                    // columns; its rows read the default there.
+                    let width = m.root.segment.types().len();
+                    Candidate::Values(
+                        slots
+                            .iter()
+                            .zip(reads.iter())
+                            .map(|(c, (_, d))| {
+                                if *c < width {
+                                    m.root.value_of(*c, e)
+                                } else {
+                                    d.clone()
+                                }
+                            })
+                            .collect(),
+                    )
                 }
             },
             Source::Runs {
@@ -391,7 +422,22 @@ impl LsmColumnScan {
                         let specs = specs.as_ref().expect("a column run");
                         let raw = b.raw.as_ref().expect("a column block");
                         let mut cols = Vec::with_capacity(slots.len());
-                        for c in slots.iter() {
+                        for (c, (dropped, default)) in slots.iter().zip(reads.iter()) {
+                            // Phase 16: a slot the block does not hold (rows stored before an
+                            // `ADD COLUMN`) reads the default, a dropped one `Null`; neither
+                            // is decoded.
+                            if *c >= raw.slots() || *dropped {
+                                let v = if *dropped { &Value::Null } else { default };
+                                let mut col = nexdb_core::Column::with_capacity(
+                                    specs[*c].data_type,
+                                    raw.puts(),
+                                );
+                                for _ in 0..raw.puts() {
+                                    col.push(v);
+                                }
+                                cols.push(col);
+                                continue;
+                            }
                             // The slot's zone is checked against its values (C11) as the
                             // block is decoded, in release builds too.
                             let zone = zone_of(specs, b.zones.as_deref(), *c);

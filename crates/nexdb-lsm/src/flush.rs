@@ -46,6 +46,8 @@ pub struct WriteStats {
     pub bytes_written: u64,
     /// Steps taken.
     pub steps: u64,
+    /// Phase 16: puts whose dropped slots a compaction wrote as `Null`.
+    pub values_nulled: u64,
 }
 
 /// The error a step returns after an earlier step failed.
