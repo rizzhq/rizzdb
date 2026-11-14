@@ -597,7 +597,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer
 | 2b | Parametrized suites with column tables, mixed databases (differential, recovery matrix), crash at every operation of a column flush, compaction, checkpoint and recovery with spill | Exit 3 (crash at every operation), 9 (mixed) | 2a | Reviewed | commit "Phase 15 item 2b"; review fixes |
 | 3a | `Authority::column_scan`, `ColumnScan` (default; LSM columnar merge with zone skipping, the debug check, `BlockCache::peek`, `DeltaRoot::value` public; stats), the fault wrapper; the columnar-scan proptest without overlay | Exit 2 (columnar), 5 (zone skipping) | 2a | Reviewed | `ebb02e5`; review: commit "items 3a–3b review fixes" |
 | 3b | `Txn::scan_table_columns` with the overlay, `AccessPath::TableColumns`, planner rules, EXPLAIN, `Reader` and `exec.rs`, query differential | Exit 2 (overlay, query differential), 5 (functional) | 3a | Reviewed | `9c5b9fe`; review: commit "items 3a–3b review fixes" |
-| 4 | Harnesses: crash loop, latency and write amplification `--storage column`, process kill over `RowStorage`, 4× run `--storage column` with the fourth reader and the columnar verification, `column-scan` experiment; CI job `storage-column`; first measurement of every measured criterion with the estimate comparison | One run of each with figures and the comparison recorded | 2b, 3b | Pending | |
+| 4 | Harnesses: crash loop, latency and write amplification `--storage column`, process kill over `RowStorage`, 4× run `--storage column` with the fourth reader and the columnar verification, `column-scan` experiment; CI job `storage-column`; first measurement of every measured criterion with the estimate comparison | One run of each with figures and the comparison recorded | 2b, 3b | Reviewed | `75caa64`; review: commit "item 4 review fixes" |
 | 5 | Campaign and close: crash loop 20/20 × seeds 1–10, process kill, representations on column tables, final measurements × 3, `docs/experiments/phase-15-results.md`, spec results and retro, P1 plan (the representation-paging move to P2) and README | Exit 3–9 | 4 | Pending | |
 
 **Parallelism.** 1a is independent of the engine; 1b needs 1a; 2a needs 1b; 2b and 3a need 2a
@@ -765,6 +765,27 @@ is decided by agent judgment (delegated 2026-11-13).
   `loaded_representations_are_attached_when_open_returns` loops over the three storages.
 - The crash loop with column tables (item 2a's review) and the process-kill parametrization are
   item 4's harness work.
+
+**Item 4** (harnesses and first measurements). New counters: `LsmStats::row_tree_bytes` (run
+bytes of row-tree outputs), `LsmStats::column_bytes_read` (block bytes the column scan read),
+`LsmStatus::row_run_bytes`; the latency report gains `LsmLine::row_tree_bytes` and the debt
+step's split (`debt_run_bytes`). `nexdb-memory larger-than-memory --storage column` runs the
+fourth reader and the columnar verification; `nexdb-experiment column-scan` runs both sides on
+`SimVfs` (decision log row 20). `process_kill` and `work_bound` gained column-table tests; CI
+job `storage-column`. The suite with `NEXDB_STORAGE=column` found two planner tests of
+row-table rules (`nexdb-query/tests/query.rs`) that a column-primary default changes; they now
+pin a row table (`row_engine`).
+
+First measurement (one run each, release binaries of `f364a5a`, 2026-11-14 00:50–01:20 UTC, no
+other load):
+
+| Criterion | Measured | Estimate | Verdict |
+| --- | --- | --- | --- |
+| 5: `SUM(value)`, `COUNT(*)` by category, `SUM WHERE id < 100 000` (1 M rows, warm) | column 128 / 312 / 56 ms, row 989 / 1 375 / 97 ms: **ratios 0.13 / 0.23** / 0.58 (target ≤ 0.5 for the first two); the filtered query decoded 200 226 values and skipped 1 799 774 by zones | ratio 0.1–0.2, row path 1–2 s | **Met**; the grouped count is above the estimate's range (dictionary-coded Text decoded per value into the group map) |
+| 5: bytes on disk | row tree 24.0 MB column / 71.9 MB row: **0.33**; both trees 58.6 / 106.5 MB: 0.55 | ≈ 0.3 | As estimated |
+| 6: latency 60 s | p99.9 holds: Store 32, Authority 64, Projection 1, Index 1, Registry 32, Subscription 8, Lsm 2 µs; single-row `commit()` p99 **210 µs** | unchanged (190–239 µs) | **Met** |
+| 7: write amplification 600 s, K = 1 | WAL / logical 2.34, with debt 10.86: **4.64×** WAL-only; run bytes per WAL byte 3.22; the row tree wrote 92.8 of 182.1 MB (51 %), the debt step 28.0 MB (all row tree) | 3.9× ± 1 (run bytes 2.27 per WAL byte, row tree ≈ 80 %) | **Met** (target ≤ 10×), within the estimate's band; the key tree's share (49 %) was underestimated (its entries are small, but every flush and L0 merge rewrites it as often as the row tree) and offsets part of the column savings; the estimate also left out Phase 14's representation files (≈ 0.4 units) |
+| 4: 4× run, seed 1 | 1 186 000 rows, 268.7 MB live; heap max load / workload / reopen / verification **22.1 / 55.3 / 28.3 / 42.8 MiB** (ceiling 128 MiB), 0 of 391 samples above; fourth reader 235 scans, p50 / p99 / max 276 / 392 / 457 ms, 272 MB read per scan; columnar verification 1 213 600 rows in 5.2 s; readers 1.59 M reads in 300 s (13b LSM run: 2.84–2.88 M, **0.55×**); every read matched the digest | heap ≈ 100 MiB (margin ≥ 28); scan 1–3 s; reads 0.5–1× | **Met**; heap and scan time well below the estimate (the scan reads 16 KiB blocks once each through `peek`, without filling the cache, and decodes two columns) |
 
 ## Review log
 

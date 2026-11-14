@@ -29,7 +29,22 @@ fn row(id: i64, cat: &str, value: Option<f64>) -> Row {
 
 /// `items` with the `(id, category, value)` projection and the `category` index, both covered.
 fn engine() -> Engine {
-    let e = Engine::create(Arc::new(SimVfs::new(1)), EngineConfig::default()).unwrap();
+    engine_with(EngineConfig::default())
+}
+
+/// [`engine`] with a row-primary `items` (`NEXDB_STORAGE=column` makes the default
+/// column-primary, whose planner rules differ: Phase 15 spec, "Planner"), for tests of the
+/// row-table rules.
+fn row_engine() -> Engine {
+    let mut cfg = EngineConfig::default();
+    if cfg.row_storage == nexdb_txn::RowStorage::Column {
+        cfg.row_storage = nexdb_txn::RowStorage::Lsm;
+    }
+    engine_with(cfg)
+}
+
+fn engine_with(cfg: EngineConfig) -> Engine {
+    let e = Engine::create(Arc::new(SimVfs::new(1)), cfg).unwrap();
     e.create_table(items_table()).unwrap();
     e.create_projection(
         "items_p",
@@ -146,7 +161,7 @@ fn selection_rules_and_explain() {
 
 #[test]
 fn only_top_level_usable_conjuncts_narrow() {
-    let e = engine();
+    let e = row_engine();
     let tx = e.begin();
     let base = Query::table("items").select(["id", "category"]);
     for (filter, scan) in [
@@ -189,7 +204,7 @@ fn only_top_level_usable_conjuncts_narrow() {
 
 #[test]
 fn forced_paths_fail_instead_of_falling_back() {
-    let e = engine();
+    let e = row_engine();
     let tx = e.begin();
     let q = Query::table("items").select(["payload"]);
     assert_eq!(
