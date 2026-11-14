@@ -1,9 +1,11 @@
 # Phase 19 — Engine decomposition and legacy removal
 
-- **Status:** Draft
+- **Status:** Approved (2026-11-14, by agent judgment after one agent review round with 9
+  findings, all resolved below; [P2 decision log](../p2-decision-log.md) row 9)
 - **Plan section:** [`docs/p2-plan.md#phase-19--engine-decomposition-and-legacy-removal`](../p2-plan.md)
-- **ADRs:** none new. Decision D2 (no compatibility) removes the P0 upgrade of ADR 0012's
-  recovery and the WAL format 1 of ADR 0002; both ADRs get an amendment note.
+- **ADRs:** none new. Decision D2 (no compatibility) removes the P0 upgrade, which ADR 0018
+  decided ("Upgrade and replay details", rule 11), and WAL format 1 (ADR 0002). ADRs 0002, 0012
+  and 0018 get an amendment note.
 - **Size:** M
 
 ## Goal and exit criteria
@@ -11,26 +13,51 @@
 Make the engine smaller and easier to change before the commit-path and read-path rebuilds
 (Phases 20 and 21). Behavior does not change.
 
-1. **Legacy deleted.** The following are removed with their tests:
-   - WAL format 1 and manifest v1;
-   - the P0 checkpoint upgrade (`.ckpt`, `Checkpointer::upgrading`, the recovery `legacy` and
-     `upgrade` plans, `RecoveryReport::upgraded`);
-   - `MirroredDurable` and the code only it reaches (`Checkpointer::write_from`,
-     `write_from_with`, `StateSource`, `recover_full_state`);
-   - the dead `EngineConfig::pump_batch`.
+1. **Legacy reading removed.** The engine and the log crate no longer *read*:
+   - WAL format 1;
+   - manifest v1;
+   - P0 checkpoints (`.ckpt`).
 
-   A database written by format 1 or P0 now fails to open with `Error::Unsupported`, naming
-   the format.
-2. **Full-state `.tbl` stays,** as the reference (and columnar test) authority's persistence.
-   These authorities are the test oracle, and the crash loop and differentials reopen them.
-   Removing `.tbl` would remove those tests (P2 decision log row 7).
+   The P0 upgrade goes with them: `Checkpointer::upgrading`, the recovery `legacy` and
+   `upgrade` plans, the re-persist trigger and `RecoveryReport::upgraded`. The dead
+   `EngineConfig::pump_batch` goes too.
+
+   Such a database is **refused, never deleted**:
+   - `open` returns `Error::Unsupported`, naming the format (P0 checkpoint, manifest v1 or WAL
+     format 1).
+   - `create` on such a directory refuses it as it refuses any directory holding data, and
+     removes no file.
+
+   For this, `holds_data` keeps recognizing `.ckpt` files and format-1 WAL headers. A manifest
+   whose format byte is 1 decodes to `Unsupported` with a P0-specific message. A format-2 WAL
+   header whose format byte is corrupted to 1 stays `WalCorrupted` (the disguised-header rule).
+   The manifest is checked first. Covered format-1 segments left in a database that was
+   upgraded earlier are not read, as today.
+2. **Kept:**
+   - **Full-state `.tbl`,** as the persistence of the reference (and columnar test) authority:
+     it is the test oracle, and the crash loop and differentials reopen it (P2 decision log
+     row 7).
+   - **`MirroredDurable` and the full-state writer path it uses** (`Checkpointer::write`,
+     `write_with`, `write_from`, `write_from_with`, `StateSource`, `FullStateFiles`,
+     `ComponentFileWriters`, `recover_full_state`). They move into `nexdb-log`'s `testing`
+     module (`#[doc(hidden)]`). They drive the log crate's own recovery tests (`crash.rs`
+     loops, `recovery.rs`, `recovery_v2.rs`), which cover behaviors no engine test covers:
+     `ManifestMissing`, replay gaps, the lease and cleanup cases, multi-cycle crashes with
+     segment rollover (review finding 1). Only their format-1 and P0 cases are deleted.
+   - **The legacy fixtures** `write_p0_checkpoint`, `write_manifest_v1` and the `wal_format`
+     switch, which the refusal tests need.
+   - **`SystemEntry.file` and `FullStateEntry.file` stay `Option`:** no manifest format change.
+
 3. **`lib.rs` split.** `crates/nexdb-txn/src/lib.rs` keeps the crate docs, module list and
    re-exports, `Engine`, `EngineInner` (struct and construction) and the commit-section types.
-   It ends at ≤ 1 200 lines. The rest moves, unchanged, into modules by concern:
+   Its non-test code ends at ≤ 1 200 lines (`lib.rs`'s tests move to `lib_tests.rs`, as
+   `index_file_tests.rs` already does). The rest moves, unchanged, into modules by concern:
 
    | Module | Contents |
    | --- | --- |
    | `config.rs` | `EngineConfig`, `PinPolicy`, retention budget types, `TestHooks` |
+   | `open.rs` | `from_parts`, `new_authority`, `open_authority`, `load_component_rows` |
+   | `accessors.rs` | transaction entry (`begin*`, `read_at`), horizons, pins, `subscribe_at_current`, projection and index accessors, `use_up_file_id_lease`, `RepresentationBytes`, `EngineSource` |
    | `ddl.rs` | `create_table`, `create_projection`, `add/rename/drop_column`, `alter_table`, `create_index` |
    | `checkpoint_capture.rs` | `checkpoint*`, `capture_checkpoint`, `capture` module, `install_capture`, `write_and_install`, derived-file checks, `CaptureProbe`, `CheckpointHook` |
    | `maintenance.rs` | `maintain*`, task spawning, representation accessors, waits and rebuilds |
@@ -44,12 +71,19 @@ Make the engine smaller and easier to change before the commit-path and read-pat
    `columnar_tables`, `conflict_prune_batch`, `work_batch`, `break_uniqueness`,
    `inject_rep_panic`, `inject_authority_panic`, `max_index_codes`, `read_faults`,
    `load_representations`. `EngineConfig` keeps only tuning and storage choices.
+   - **Defaults:** `TestHooks::default` is hand-written and keeps today's values (`WORK_BOUND`,
+     `PRUNE_BATCH`, `u32::MAX - 1`, `load_representations = true`).
+   - **Visibility:** `TestHooks` is `#[doc(hidden)] pub`, not
+     `#[cfg(any(test, feature = "testing"))]` as the plan says. `nexdb-bench` sets `work_batch`
+     and `load_representations` for measurements, and a feature flag would complicate every
+     consumer (decision log row 9).
 5. **No behavior change.**
    - The full definition of done passes.
-   - No test is deleted except those of the removed legacy (exit 1), each listed in the
-     implementation notes.
-   - The `eshop` closed-loop smoke test and `commit-disk` on `SimVfs` stay within noise
-     (commit p50 ±10 %) of the Phase 18 commit.
+   - `cargo nextest list --workspace` before and after differs only by the deleted
+     format-1/P0 tests and the new refusal tests, each listed in the implementation notes.
+   - `nexdb-experiment latency --seconds 30 --storage lsm`, three runs each at Phase 18's last
+     commit and at Phase 19's, on the same machine: the median `commit()` p50 differs by
+     ≤ 10 %.
 
 ## Scope
 
@@ -65,20 +99,26 @@ Make the engine smaller and easier to change before the commit-path and read-pat
 
 ### Removal order
 
-1. **`nexdb-log` tests on `MirroredDurable`.** These are `tests/crash.rs`, `tests/recovery.rs`,
-   and the `MirroredDurable` cases of `tests/recovery_v2.rs`. They test the log crate through a
-   P0-style full-state mirror. The engine-level recovery tests (`nexdb-txn` `recovery_v2.rs`,
-   `checkpoint.rs`, `persisted_recovery.rs`, the crash loops) cover the same recovery paths
-   through the real authorities, so these tests go with the type.
-2. **Format 1.** `codec.rs` and `wal.rs` lose their format branches. The reader rejects
-   format 1 with `Unsupported`. Manifest v1 goes, with `AnyManifest` reduced to v2. Recovery
-   planning loses `legacy` and `upgrade`.
-3. **The engine.** `recovery.rs` and `lib.rs` lose the `legacy` rows parameter, the upgrading
-   lease bypass and the re-persist trigger. The P0 upgrade tests in `nexdb-txn`
-   `tests/recovery_v2.rs` go, and a new test checks that a format 1 WAL and a P0 checkpoint
-   are refused.
-4. **The fixtures.** `write_p0_checkpoint`, `write_manifest_v1` and the `wal_format` switch go
-   from `nexdb-log` `testing.rs`.
+1. **Move the test support.** `MirroredDurable` and the full-state writer path move to
+   `nexdb-log::testing`.
+2. **Remove format 1.** In `codec.rs` and `wal.rs`:
+   - a genuine format-1 header decodes to `Unsupported`;
+   - the disguised-header rule (`wal.rs` `disguised_format_2`) is unchanged.
+
+   Manifest v1 decoding becomes `Unsupported` (`AnyManifest` keeps only v2). Recovery planning
+   loses `legacy`, `upgrade` and `synthesize`.
+3. **Clean up the engine.** `recovery.rs` and `lib.rs` lose the `legacy` rows parameter, the
+   upgrading lease bypass and the re-persist trigger.
+4. **Tests.** Deleted:
+   - the P0 upgrade tests in `nexdb-txn` `tests/recovery_v2.rs`;
+   - the upgrade cases in `nexdb-log`;
+   - the upgrade unit test in `wal.rs`.
+
+   New refusal tests, using the kept fixtures: `open` and `create` on a P0 checkpoint, on a v1
+   manifest and on a format-1 WAL. They return `Unsupported` or the data refusal, and leave
+   every file in place.
+
+   `tests/maintenance.rs:91` loses its `pump_batch` line (edited, not deleted).
 
 ### Split mechanics
 
@@ -89,26 +129,11 @@ Make the engine smaller and easier to change before the commit-path and read-pat
 
 ### `TestHooks`
 
-```rust
-#[doc(hidden)]
-#[derive(Clone, Debug, Default)]
-pub struct TestHooks {
-    pub columnar_tables: Vec<String>,
-    pub conflict_prune_batch: Option<usize>,
-    pub work_batch: Option<usize>,
-    pub break_uniqueness: bool,
-    pub inject_rep_panic: /* unchanged type */,
-    pub inject_authority_panic: /* unchanged type */,
-    pub max_index_codes: Option<usize>,
-    pub read_faults: /* unchanged type */,
-    pub load_representations: /* unchanged type */,
-}
-```
-
-- **Types and defaults:** each field keeps its current type and default.
+- **Fields:** each field keeps its current type.
+- **`Default`:** written by hand, keeping today's defaults (exit 4).
 - **Call sites:** every `EngineConfig { x: …, .. }` becomes
-  `EngineConfig { test: TestHooks { x: …, ..TestHooks::default() }, .. }`; about 240 sites,
-  mechanical.
+  `EngineConfig { test: TestHooks { x: …, ..TestHooks::default() }, .. }`. These are about 240
+  sites in 43 files, the bench crate included, and the change is mechanical.
 
 ## Test plan
 
@@ -126,7 +151,7 @@ None.
 
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
-| 1 | Remove `MirroredDurable`, format 1, manifest v1 and the P0 upgrade | Exit 1, 2; refusal test | — | Pending | |
+| 1 | Stop reading format 1, manifest v1 and P0; move `MirroredDurable` to test support | Exit 1, 2; refusal tests | — | Pending | |
 | 2 | `TestHooks` | Exit 4 | — | Pending | |
 | 3 | Split `lib.rs` | Exit 3 | 1, 2 | Pending | |
 | 4 | Verification | Exit 5 | 3 | Pending | |
@@ -137,5 +162,14 @@ None.
 
 | Item | Source | Finding | Resolution |
 | --- | --- | --- | --- |
+| spec | agent review | 1 Deleting `MirroredDurable` and its tests loses recovery coverage no engine test has | `MirroredDurable` kept as test support; only format-1/P0 cases deleted (exit 2) |
+| spec | agent review | 2 Removing format-1 recognition lets `bootstrap` delete P0 data | `holds_data` keeps detection; refusal on `open` and `create`, no file removed (exit 1) |
+| spec | agent review | 3 Format branches ambiguous (disguised header) | Rule stated in exit 1 and "Removal order" |
+| spec | agent review | 4 Refusal test needs deleted fixtures | Fixtures kept (exit 2) |
+| spec | agent review | 5 `Option<FileRef>`, unlisted consumers, ADR 0018 | Stay `Option`; full writer path listed as kept; ADR 0018 amended |
+| spec | agent review | 6 ≤ 1 200 lines not reachable as specified | `open.rs`, `accessors.rs`, `lib_tests.rs`; target counts non-test code |
+| spec | agent review | 7 `TestHooks` types and defaults wrong; plan deviation; bench uses | Types kept, hand-written `Default`, deviation recorded (row 9) |
+| spec | agent review | 8 Performance criterion not checkable | Commands, runs, statistic named; `nextest list` diff |
+| spec | agent review | 9 `pump_batch` edits a test | Listed in "Removal order" |
 
 ## Retro
