@@ -249,6 +249,12 @@ fn main() {
                 experiments::lsm_reads(rows(), ops, seed, storage);
             }
         }
+        Some("drop-column") => {
+            // Phase 16 exit criterion 4: `--runs N` runs (seeds `seed..seed + N`).
+            for run in 0..arg("--runs", 1) {
+                experiments::drop_column(rows(), seed + run);
+            }
+        }
         Some("column-scan") => {
             // Phase 15 exit criterion 5: `--runs N` runs (seeds `seed..seed + N`).
             for run in 0..arg("--runs", 1) {
@@ -264,7 +270,7 @@ fn main() {
         Some("recovery") => recovery(),
         _ => {
             eprintln!(
-                "usage: nexdb-experiment correctness|crash|recovery|v1|v2|v3|latency|commit-disk|new-values|lsm-reads|help-tail|column-scan [--ops N] [--commits N] [--dir D] [--checkpoints 0|1] [--paced-seconds S] [--rate R] [--rows N] [--seconds S] [--iterations K] [--commit-rate R] [--seed X] [--storage lsm|reference|column] [--lsm standard|tiny] [--lock-stats 0|1] [--maintenance standard|heavy] [--representations 0|1] [--segment-size BYTES] [--checkpoint-seconds S] [--l0-phase K] [--runs N] [--dirty-updates N]"
+                "usage: nexdb-experiment correctness|crash|recovery|v1|v2|v3|latency|commit-disk|new-values|lsm-reads|help-tail|column-scan|drop-column [--ops N] [--commits N] [--dir D] [--checkpoints 0|1] [--paced-seconds S] [--rate R] [--rows N] [--seconds S] [--iterations K] [--commit-rate R] [--seed X] [--storage lsm|reference|column] [--lsm standard|tiny] [--lock-stats 0|1] [--maintenance standard|heavy] [--representations 0|1] [--segment-size BYTES] [--checkpoint-seconds S] [--l0-phase K] [--runs N] [--dirty-updates N]"
             );
             std::process::exit(2);
         }

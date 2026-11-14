@@ -288,3 +288,14 @@ fn column_scan_completes_at_small_scale() {
     assert_eq!(r.row.column_counters, [[0; 3]; 3], "{r:?}");
     assert!(r.bytes_ratio.0 > 0.0 && r.bytes_ratio.0 < 1.0, "{r:?}");
 }
+
+/// Phase 16 item 5: the `drop-column` experiment at small scale: the dropped column's data
+/// leaves the runs of both storages and the row tree shrinks.
+#[test]
+fn drop_column_completes_at_small_scale() {
+    for side in nexdb_bench::experiments::drop_column(30_000, 1) {
+        assert_eq!(side.puts.1, 0, "{side:?}");
+        assert!(side.puts.0 > 0, "{side:?}");
+        assert!(side.ratio < 1.0, "{side:?}");
+    }
+}
