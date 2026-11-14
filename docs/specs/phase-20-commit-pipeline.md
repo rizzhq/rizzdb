@@ -1,7 +1,7 @@
 # Phase 20 — Commit pipeline: group commit and three watermarks
 
-- **Status:** Approved (2026-11-14, by agent judgment after one agent review round with 12
-  findings, 2 blocking, resolved by a redesign of the publish step; [P2 decision log](../p2-decision-log.md) row 10)
+- **Status:** Approved (2026-11-14, by agent judgment after two agent review rounds (12 + 7
+  findings, 2 + 2 blocking; round 1 led to a redesign of the publish step); [P2 decision log](../p2-decision-log.md) row 10)
 - **Plan section:** [`docs/p2-plan.md#phase-20--commit-pipeline`](../p2-plan.md)
 - **ADRs:** [0023](../adr/0023-group-commit-and-watermarks.md) (new); 0019 amended (two lock
   classes)
@@ -79,9 +79,11 @@ queue: VecDeque<Pending>,        // struct Pending { record, prevs, durability }
   `CommitOutcomeUnknown`.
 - **`Durable::append(&Record)`:** validates the record (meta rules and size) and appends it
   unsynced. `Durable::commit` (append and sync) remains for DDL and the tests.
-- **Reader (decision 5):** in the last segment, the first invalid frame ends the log. The valid
-  frames after it are counted in `RecoveryReport::lost_after_tear`. Earlier segments keep
-  today's rule.
+- **WAL format 3:** frames carry `synced_through`. The reader accepts a tear only under
+  decision 5's condition; `RecoveryReport::lost_after_tear` counts the frames dropped. The
+  segment is truncated at the tear and synced before the first new commit.
+- **`WalWriter::publish_sync_point`:** after each append, `(appended_through, Arc<SyncHandle>)`
+  goes into the leaf cell the leader reads.
 
 ### Commit path (`Txn::commit`)
 
@@ -94,20 +96,25 @@ queue: VecDeque<Pending>,        // struct Pending { record, prevs, durability }
      `CommitOutcomeUnknown`.
    - Record the keys, set `assigned = commit_ts`, push `Pending`, release.
 3. **Wait** while `visible < commit_ts`:
-   - If the queue head is `Sync` and `durable < head`, run the durability step: become the
-     leader, or wait on the condition variable until `durable` rises or the engine is
-     poisoned.
+   - `lowest_pending_sync` (an atomic, written in the section) gives the queue's oldest
+     non-durable `Sync` timestamp. If it is above `durable`, run the durability step: become
+     the leader (drop-guarded), or wait on the condition variable until `durable` rises or
+     the engine is poisoned.
    - Take the non-draining section and publish while the head is publishable, then release.
-   - Re-check poison on every iteration. On poison, return `CommitOutcomeUnknown` if this
-     commit is not visible.
+   - Re-check poison on every iteration. On poison, or on a poisoned mutex, return
+     `CommitOutcomeUnknown` if this commit is not visible.
 4. **Return** `Ok(commit_ts)`.
 
 ### Draining acquisition
 
 - **`commit_section()`:** the function behind `committer_section`, `maintenance_section` and
-  `install_section` empties the queue after taking the mutex: a leader sync if needed, then
-  publish. Only after that does it return the guard.
-- **`sequence_section()`:** the non-draining variant, used by steps 2 and 3 only.
+  `install_section` drains after taking the mutex, then returns the guard. Draining means:
+  - if `durable < assigned`, sync to `assigned` itself (sync point, `sync_data`,
+    `fetch_max`);
+  - publish the whole queue.
+- **`sequence_section()`:** the non-draining variant. It skips the maintenance priority gate
+  and is used by steps 2 and 3, and by the test-only getters `wal_sync_stats`,
+  `conflict_table_len` and `subscription_count`.
 
 The spec's implementation notes list every caller, checked against the lib.rs map of Phase 19.
 
@@ -129,6 +136,7 @@ The torn-group rule (above). Otherwise unchanged.
 - **Crash loop:**
   - crash points inside append, sync and publish, and with several unsynced frames;
   - after such a crash, the database opens with a prefix (torn group), never `WalCorrupted`;
+  - an Async commit, then a checkpoint, then a crash before any sync: the database opens;
   - 200 seeds on LSM and on reference storage.
 - **WAL unit tests:**
   - torn group: frame N + 1 torn and N + 2 valid in the last segment gives a prefix ending at
@@ -177,5 +185,12 @@ None.
 | spec | agent review | 10 Lock order details | Decision 8 |
 | spec | agent review | 11 Async semantics | `commit()` waits for visibility; crash semantics stated |
 | spec | agent review | 12 Write-stall bound loosens | Accepted and measured (ADR consequences) |
+| spec | agent review 2 | 1 Leader needs the commit mutex for the sync point; deadlock with a drainer | Sync-point leaf cell published by the sequence step; drainers sync themselves |
+| spec | agent review 2 | 2 Async plus checkpoint covers an undurable timestamp | Drain syncs to `assigned` whenever `durable < assigned`; rule stated; crash-loop case |
+| spec | agent review 2 | 3 Torn-group rule accepts bit rot in synced frames | WAL format 3 with `synced_through`; tear accepted only for never-durable frames |
+| spec | agent review 2 | 4 Stale frames after a tear | Truncate at the tear and sync before new commits |
+| spec | agent review 2 | 5 Leader panic | Drop guard: clear, poison, wake |
+| spec | agent review 2 | 6 Outcome mapping; queue head outside the section | `CommitOutcomeUnknown` after sequencing; `lowest_pending_sync` atomic |
+| spec | agent review 2 | 7 Async latency, rollover cost, priority gate, test getters | ADR text; rollover counted; non-draining variant skips the gate and serves the getters |
 
 ## Retro

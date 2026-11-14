@@ -67,10 +67,14 @@ device; that is now settled. The e-shop goal needs short, durable commits at hig
       so pruning never removes an in-flight entry.
    3. **Durability**, outside the section. A `Sync` commit waits until
       `durable_ts ≥ commit_ts`.
-      - The first waiter that finds no sync in progress becomes the **leader**. It releases
-        the durability state lock, then takes the WAL's sync point (appended-through timestamp
-        and a sync handle of the current segment) under the `Durable` lock. It calls
-        `sync_data` with no lock held, raises `durable_ts`, and wakes the waiters.
+      - After each append, the sequence step publishes the **sync point**,
+        `(appended_through, Arc<SyncHandle>)` of the current segment, into a leaf cell (a
+        small mutex, `LockClass::Durability`, taken with nothing else held).
+      - The first waiter that finds no sync in progress becomes the **leader**. It reads the
+        sync point from the cell, calls `sync_data` with no lock held, raises `durable_ts`
+        with `fetch_max`, and wakes the waiters. The leader never takes the commit section.
+      - A drop guard on leadership clears the in-progress flag, poisons and wakes all if the
+        leader unwinds.
       - A segment rollover syncs the old segment before writing the new segment's header.
       - A **sync failure** permanently fails the WAL: later appends and syncs return
         `CommitOutcomeUnknown`, and `durable_ts` never rises again. This guards against a
@@ -94,8 +98,14 @@ device; that is now settled. The e-shop goal needs short, durable commits at hig
    subscriptions, projection installs and rebuild requests: every caller of
    `commit_section`, `committer_section`, `maintenance_section` and `install_section`
    except the sequence and publish steps.
-   - Draining means emptying the publish queue before anything else: syncing as the leader
-     if the head is not durable, then publishing.
+   - Draining means two things before anything else.
+     - If `durable_ts < assigned_ts`, the holder syncs to `assigned_ts` itself: it reads the
+       sync point and calls `sync_data`. It never waits for an outside leader, so there is no
+       wait cycle with a leader.
+     - It then publishes the whole queue.
+   - **Rule: nothing persisted may cover a timestamp above `durable_ts`.** Checkpoints and
+     component `replay_from` edits run only in drained sections, where
+     `durable_ts == assigned_ts == visible_ts`.
    - The holder keeps the section, so nothing new is sequenced, and it sees exactly today's
      quiescent state: `visible_ts == assigned_ts == durable meta`.
    - The drain lives in the section's acquisition function. Only the sequence and publish
@@ -105,24 +115,28 @@ device; that is now settled. The e-shop goal needs short, durable commits at hig
    - **`Durability::Sync`** (default): `commit()` returns once the commit is durable and
      visible.
    - **`Durability::Async`:** `commit()` returns once the commit is visible (read-your-writes
-     holds), possibly before it is durable.
+     holds), possibly before it is durable. An `Async` commit queued behind a non-durable
+     `Sync` commit still waits for that commit's fsync, because visibility is in order.
    - **Crash semantics:** a crash loses a suffix of the commit order containing no acknowledged
      `Sync` commit. `Async` commits in that suffix are lost, and readers may have seen them.
      `Engine::sync()` makes everything assigned durable.
 
-5. **Recovery tolerates a torn group.** With several unsynced frames, a crash can tear frame
-   N + 1 while frame N + 2 survives, because page writeback mixes sectors.
-   - In the **last** WAL segment, everything from the first invalid frame onward is a torn
-     tail, and the valid frames after it are counted as `lost_after_tear` in the
-     `RecoveryReport`.
-   - Earlier segments, which a rollover synced, keep today's rule: an invalid frame followed
-     by a valid one is corruption.
-   - The timestamp-contiguity check still refuses a commit whose predecessor is missing.
-   - This weakens ADR 0011's bit-rot detection in the last segment only, accepted for the
-     group-commit throughput.
+5. **Recovery tolerates a torn group, and only that.** With several unsynced frames, a crash
+   can tear frame N + 1 while frame N + 2 survives, because page writeback mixes sectors.
+   - **WAL format 3:** the frame header gains `synced_through`, the `durable_ts` known when
+     the frame was appended. Decision D2 means no format-2 compatibility is kept.
+   - **Accepted tear:** recovery treats an invalid frame N + 1 as a torn tail only if every
+     valid frame after it in the segment has `synced_through < N + 1`. Then frame N + 1 was
+     never known durable. Everything else is corruption, as today, so ADR 0011's bit-rot
+     detection holds for every frame a sync covered.
+   - **Cleanup before new commits:** the valid frames after an accepted tear are counted as
+     `lost_after_tear`. Before any new commit, recovery installs the manifest at N, then
+     truncates the segment at the tear and syncs it. This is the existing truncation path,
+     so stale frames never share a segment with reused timestamps.
 
-6. **Failure.** A failed append or sync poisons the engine. Every commit not yet known durable
-   returns `CommitOutcomeUnknown` (not "durable"). Every wait loop (durability, the publish
+6. **Failure.** A failed append or sync poisons the engine. Any failure after a commit was
+   sequenced returns `CommitOutcomeUnknown`, never `Poisoned`, because the record is in the
+   WAL. Every wait loop (durability, the publish
    retry, the drain) re-checks the poison flag, and poisoning wakes all waiters. A panic in the
    sequence or publish step poisons through the existing unwind guard and releases the
    section.
@@ -134,9 +148,10 @@ device; that is now settled. The e-shop goal needs short, durable commits at hig
 
 8. **Lock ranks (ADR 0019).** One new class, **`Durability`** (leader state). It is a leaf: no
    other lock is taken while holding it.
-   - The order is `Commit` → `Durable` (WAL).
-   - The leader, outside the section, takes `Durability`, releases it, then takes `Durable`.
-   - A drainer that syncs takes `Durable` while holding `Commit`, which is today's order.
+   - The WAL stays inside the commit section's state, as today.
+   - The sync-point cell and the leader state are `Durability` leaves, taken briefly with
+     nothing else held, or under `Commit` by the sequence step and drainers.
+   - No thread waits for another while holding `Durability`.
 
 ## Alternatives considered
 
@@ -169,8 +184,11 @@ device; that is now settled. The e-shop goal needs short, durable commits at hig
   which can include one fsync. Both are accepted and measured.
 - **Checkpoint capture, DDL and installs** pay a drain, which waits for at most the in-flight
   commits.
-- **Recovery is unchanged:** the WAL stays ordered, and a crash loses only commits never
-  acknowledged (or acknowledged `Async`).
+- **Recovery changes in one place, the torn-group rule** (with WAL format 3). The WAL stays
+  ordered, and a crash loses only commits never acknowledged, or acknowledged `Async`.
+- **Rollovers:** a rollover in the sequence step syncs the old segment, the new header and the
+  directory inside the section, and then raises `durable_ts`. It counts against the
+  single-commit latency bound.
 - **Tests to add:**
   - the model checks `Sync` acknowledgement implies survival;
   - the crash loop crashes between append, sync and publish;
