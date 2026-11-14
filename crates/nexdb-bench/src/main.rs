@@ -77,7 +77,7 @@ fn correctness() {
     );
 }
 
-/// `--storage lsm|reference` (default: reference, the P0 harness's storage).
+/// `--storage lsm|reference|column` (default: reference, the P0 harness's storage).
 fn storage() -> nexdb_txn::RowStorage {
     let args: Vec<String> = std::env::args().collect();
     match args
@@ -254,6 +254,12 @@ fn main() {
                 experiments::lsm_reads(rows(), ops, seed, storage);
             }
         }
+        Some("column-scan") => {
+            // Phase 15 exit criterion 5: `--runs N` runs (seeds `seed..seed + N`).
+            for run in 0..arg("--runs", 1) {
+                experiments::column_scan(rows(), seed + run);
+            }
+        }
         Some("help-tail") => {
             let n = usize::try_from(arg("--commits", 3_000_000)).expect("commits");
             experiments::help_tail(n, seed);
@@ -263,7 +269,7 @@ fn main() {
         Some("recovery") => recovery(),
         _ => {
             eprintln!(
-                "usage: nexdb-experiment correctness|crash|recovery|v1|v2|v3|latency|commit-disk|new-values|lsm-reads|help-tail [--ops N] [--commits N] [--dir D] [--checkpoints 0|1] [--paced-seconds S] [--rate R] [--rows N] [--seconds S] [--iterations K] [--commit-rate R] [--seed X] [--storage lsm|reference] [--lsm standard|tiny] [--lock-stats 0|1] [--maintenance standard|heavy] [--representations 0|1] [--segment-size BYTES] [--checkpoint-seconds S] [--l0-phase K] [--runs N] [--dirty-updates N]"
+                "usage: nexdb-experiment correctness|crash|recovery|v1|v2|v3|latency|commit-disk|new-values|lsm-reads|help-tail|column-scan [--ops N] [--commits N] [--dir D] [--checkpoints 0|1] [--paced-seconds S] [--rate R] [--rows N] [--seconds S] [--iterations K] [--commit-rate R] [--seed X] [--storage lsm|reference|column] [--lsm standard|tiny] [--lock-stats 0|1] [--maintenance standard|heavy] [--representations 0|1] [--segment-size BYTES] [--checkpoint-seconds S] [--l0-phase K] [--runs N] [--dirty-updates N]"
             );
             std::process::exit(2);
         }

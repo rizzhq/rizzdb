@@ -860,6 +860,8 @@ pub struct LsmStatus {
     pub metadata_bytes: usize,
     /// Bytes of the run files the published `Version` names (both trees).
     pub run_bytes: u64,
+    /// Of `run_bytes`, the row tree's (Phase 15: column against row format on disk).
+    pub row_run_bytes: u64,
 }
 
 /// Test hook run inside `installed` between the `Version` build and the root swap.
@@ -1267,6 +1269,9 @@ impl LsmAuthority {
                 .iter()
                 .flat_map(|levels| (0..LEVELS).map(|l| levels.level_bytes(l)))
                 .sum(),
+            row_run_bytes: (0..LEVELS)
+                .map(|l| root.version.rows().level_bytes(l))
+                .sum(),
         }
     }
 
@@ -1507,6 +1512,7 @@ impl LsmAuthority {
             hook();
         }
         let written = out.stats.bytes_written;
+        let row_bytes = out.rows.as_ref().map_or(0, |r| r.file.len);
         match self.install_flush(manifest, &f, out, &files) {
             Ok(()) => {
                 state.failures = 0;
@@ -1516,6 +1522,10 @@ impl LsmAuthority {
                     .counters
                     .flush_bytes
                     .fetch_add(written, Ordering::Relaxed);
+                self.env
+                    .counters
+                    .row_tree_bytes
+                    .fetch_add(row_bytes, Ordering::Relaxed);
                 Ok(FlushStep::Installed)
             }
             Err(e) => {
@@ -1976,6 +1986,12 @@ impl LsmAuthority {
             .counters
             .compaction_bytes
             .fetch_add(out.stats.bytes_written, Ordering::Relaxed);
+        if tree == Tree::Rows {
+            self.env
+                .counters
+                .row_tree_bytes
+                .fetch_add(out.stats.bytes_written, Ordering::Relaxed);
+        }
         self.env
             .counters
             .record_compaction(kind, level, out.stats.bytes_written);
@@ -2046,6 +2062,7 @@ impl Authority for LsmAuthority {
             counters
                 .column_blocks_read
                 .fetch_add(s.blocks_read, Relaxed);
+            counters.column_bytes_read.fetch_add(s.bytes_read, Relaxed);
             counters
                 .column_values_decoded
                 .fetch_add(s.values_decoded, Relaxed);

@@ -767,6 +767,12 @@ pub struct BlockKeys {
 }
 
 impl RawColumnBlock {
+    /// The block's length on disk, trailer included.
+    #[must_use]
+    pub fn encoded_len(&self) -> usize {
+        self.bytes.len()
+    }
+
     /// Parses a block (trailer included).
     ///
     /// # Errors

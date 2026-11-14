@@ -48,3 +48,19 @@ jobs:
       - run: cargo nextest run --workspace
         env:
           NEXDB_LSM_TINY: "1"
+
+  # Phase 15 exit criterion 9: the workspace suite with new tables of `EngineConfig::default()`
+  # column-primary (`NEXDB_STORAGE=column`, read by debug builds).
+  storage-column:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - run: cargo nextest run --workspace
+        env:
+          NEXDB_STORAGE: "column"
