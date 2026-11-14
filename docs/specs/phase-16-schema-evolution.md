@@ -525,7 +525,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer
 | 2a | Reading paths: `Txn` conform with stored `prev.len`, `Row::slot` at every positional site and the `check-disallowed.sh` rule, the `.tbl` reader, query binding (live slots, `SELECT *`, `table_columns_scan`), `ColumnInUse`, the reference authority; `columnar_tables` refuses `ADD` | Exit 3 (reference, row interface), 5 | 1 | Reviewed | commit "Phase 16 item 2a"; review: commit "item 2a review fixes" |
 | 2b | LSM: `SchemaSnapshot`, `schema_changed` and `alter_table`, memtable generations, the durability rule (uninstalled installs, no nulling, the checkpoint request), column-format rule changes (C2, zones, charge, C8, C13, writer block closing, missing-slot defaults in `colscan`) | Exit 3 (LSM, column), 6 (the must-fail crash test) | 2a | Reviewed | commit "Phase 16 items 2b and 3"; review fixes |
 | 3 | Data removal: `Compaction::dropped`, the horizon rule, `Engine::lsm_compact_all` | Exit 4 (functional) | 2b | Reviewed | commit "Phase 16 items 2b and 3"; review fixes |
-| 4 | Model and suites: DDL ops in the model and history generator (rename any column, drop `payload` or a column added earlier: the history's projection and index use id, category, value), the differential suites (txn, query, index), crash at every operation, the crash loop's DDL steps, `work_bound` with DDL, mixed storages | Exit 2, 6 (SimVfs), 7 | 2b, 3 | Implemented | commits "Phase 16 item 4 (part 1)", "Phase 16 item 4" |
+| 4 | Model and suites: DDL ops in the model and history generator (rename any column, drop `payload` or a column added earlier: the history's projection and index use id, category, value), the differential suites (txn, query, index), crash at every operation, the crash loop's DDL steps, `work_bound` with DDL, mixed storages | Exit 2, 6 (SimVfs), 7 | 2b, 3 | Reviewed | commits "Phase 16 item 4 (part 1)", "Phase 16 item 4"; review fixes |
 | 5 | `drop-column` experiment; first measurement with the estimate comparison; campaign (crash loop × seeds 1–3); final measurements ×3; results file; ADR 0020 accepted (its "segments and runs record their schema version" amended: runs and representation files record the slot count `schema_columns`, the drop state lives in the catalog); retro, P1 plan, README | Exit 4, 6, 7 measured; phase closed | 4 | Pending | |
 
 ## Implementation notes
@@ -665,5 +665,15 @@ amended, decision log row 26).
 | 2b, 3 | agent code review | 8 (low) `storage_view` locked the schema mutex on every commit's stall check | Fixed: `schema_changed_at` atomic |
 | 2b, 3 | agent code review | 9 (low) a convoluted checkpoint-request condition | Fixed: `uninstalled >= l0_trigger || schema_pending` |
 | 2b, 3 | agent code review | 10 (low) two inserted functions took their neighbours' docs | Fixed |
+| 4 | agent code review | 1 (high) `compact_all` counted any installed compaction as the level's rewrite | Fixed (commit "item 4 review fixes"): a level is done only when the planned runs left it; the plan selects the runs still pending |
+| 4 | agent code review | 2 (medium) C11's zone slot check only on `read_raw`'s uncached path | Fixed: also in `read_block` (every cached block passes it) |
+| 4 | agent code review | 3 (medium) a corrupt tree made `compact_all` spin and report `Unsupported`, leaving its job | Fixed: the corruption is returned, the planned job retired |
+| 4 | agent code review | 4 (low) `schema_changed_at` stored after the schema | Fixed: stored first |
+| 4 | agent code review | 5 (low) `EngineTarget::table_def` swallowed errors | Fixed: `expect` |
+| 4 | agent code review | 6 (low) the keep predicate repeated for the WAL-bound counter | Fixed: `eligible` once |
+| 4 | agent code review | 7 (low) the drain's merge and the level-1 rewrite rewrote level 1 twice | Fixed: only runs from before the drain are rewritten (a trivially moved run keeps its id) |
+| 4 | agent code review | 8 (low) `versions_at` resolved the definition twice | Fixed |
+| 4 | agent code review | 9 (low) the model's `table_def` allocated per call | Fixed: a reverse search |
+| 4 | agent code review | 10 (low) the bind-error assertion counted every query error | Fixed: `bind_errors` counts `UnknownColumnName` |
 
 ## Retro

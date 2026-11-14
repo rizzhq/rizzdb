@@ -1885,49 +1885,72 @@ impl LsmAuthority {
     /// `Unsupported` for a table with uninstalled runs or no entry, or a level whose rewrite
     /// stayed stale 16 times; a compaction's error.
     pub(crate) fn compact_all(&self, manifest: &std::sync::Mutex<Checkpointer>) -> Result<()> {
-        // Level 0 drains into level 1 (a merge or a move: the level-1 rewrite covers both).
-        self.compact_level0(Tree::Rows, manifest)?;
+        use std::collections::BTreeSet;
         let tree = Tree::Rows;
+        let ids = |level: usize| -> BTreeSet<FileId> {
+            self.load()
+                .version
+                .tree(tree)
+                .level(level)
+                .iter()
+                .map(|r| r.id())
+                .collect()
+        };
+        // Every run before the drain: the drain's merge rewrites (and nulls) the level-0 runs
+        // and the level-1 runs they overlap into new runs, so only runs from before (a
+        // trivially moved level-0 run keeps its id) still need their rewrite (code review of
+        // item 4, finding 7); every run is rewritten once.
+        let before: BTreeSet<FileId> = (0..LEVELS).flat_map(ids).collect();
+        if let Some(e) = self.corruption() {
+            return Err(e);
+        }
+        self.compact_level0(tree, manifest)?;
         for level in 1..LEVELS {
-            // A stale install (a concurrent storage compaction changed the tree) plans the
-            // level again (code review of items 2b and 3, finding 2).
-            let mut rewritten = false;
-            for _ in 0..16 {
+            let mut pending: BTreeSet<FileId> = ids(level).intersection(&before).copied().collect();
+            let mut attempts = 0;
+            while !pending.is_empty() {
+                attempts += 1;
+                if attempts > 16 {
+                    return Err(Error::Unsupported {
+                        message: format!("level {level} not rewritten after 16 attempts"),
+                    });
+                }
                 {
                     let _rank = crate::locks::ranked(rank::MAINTENANCE);
-                    let state = std_lock(&self.compaction[tree_index(tree)]);
-                    if state.job.is_some() {
-                        // A storage task's job: run it to its install first, then plan again
-                        // (finding 1: never overwrite a job in progress).
-                        drop(state);
-                        self.compact(tree, manifest)?;
-                        continue;
+                    let mut state = std_lock(&self.compaction[tree_index(tree)]);
+                    // A job in progress (a storage task's) runs to its install first: never
+                    // overwrite it; the level is planned again after it.
+                    if state.job.is_none() {
+                        let root = self.load();
+                        let h = Timestamp::new(self.lower.load(Ordering::Acquire));
+                        let Some(plan) =
+                            nexdb_lsm::Picker::rewrite(root.version.tree(tree), level, h, |r| {
+                                pending.contains(&r.id())
+                            })
+                        else {
+                            break; // the pending runs left the level (moved or merged)
+                        };
+                        if root.uninstalled > 0 || std_lock(&self.durability).component.is_none() {
+                            return Err(Error::Unsupported {
+                                message: "rewrite of a table with uninstalled runs or no entry"
+                                    .to_owned(),
+                            });
+                        }
+                        state.job = Some(self.compaction(plan, &self.config.compaction()));
                     }
-                    let mut state = state;
-                    let root = self.load();
-                    let h = Timestamp::new(self.lower.load(Ordering::Acquire));
-                    let Some(plan) = nexdb_lsm::Picker::rewrite(root.version.tree(tree), level, h)
-                    else {
-                        rewritten = true;
-                        break;
-                    };
-                    if root.uninstalled > 0 || std_lock(&self.durability).component.is_none() {
-                        return Err(Error::Unsupported {
-                            message: "rewrite of a table with uninstalled runs or no entry"
-                                .to_owned(),
-                        });
+                }
+                self.compact(tree, manifest)?;
+                // A corrupt tree compacts nothing: report it, and drop the planned job.
+                if let Some(e) = self.corruption() {
+                    if let Some(job) = std_lock(&self.compaction[tree_index(tree)]).job.take() {
+                        self.retire(job.files().iter().copied());
                     }
-                    state.job = Some(self.compaction(plan, &self.config.compaction()));
+                    return Err(e);
                 }
-                if self.compact(tree, manifest)? {
-                    rewritten = true;
-                    break;
-                }
-            }
-            if !rewritten {
-                return Err(Error::Unsupported {
-                    message: format!("level {level} not rewritten after 16 attempts"),
-                });
+                // Done only when the planned runs left the level, whichever compaction
+                // installed (code review of item 4, finding 1).
+                let present = ids(level);
+                pending.retain(|id| present.contains(id));
             }
         }
         Ok(())
@@ -2564,18 +2587,13 @@ impl Authority for LsmAuthority {
             let lag = wal.saturating_sub(base);
             // Phase 16: never for a definition newer than the durable one (replay would feed
             // the kept WAL to a table opened with the older definition).
-            let keep = !empty
-                && !needs_write
+            let eligible = !needs_write
                 && !uninstalled
                 && self.storage_started()
-                && self.durable(&self.schema())
-                && lag < self.config.checkpoint_wal_bytes / 2;
+                && self.durable(&self.schema());
+            let keep = !empty && eligible && lag < self.config.checkpoint_wal_bytes / 2;
             if !empty && !keep {
-                if !needs_write
-                    && !uninstalled
-                    && self.storage_started()
-                    && self.durable(&self.schema())
-                {
+                if eligible {
                     // Frozen by the WAL bound alone (code review of item 9, L5: counted).
                     self.env
                         .counters
@@ -2711,8 +2729,10 @@ impl Authority for LsmAuthority {
             let at = Timestamp::new(self.applied.load(Ordering::Relaxed));
             self.freeze_locked(w, at);
         }
-        *std_lock(&self.schema) = next;
+        // The atomic first: `storage_view` reads it without the mutex (code review of item 4,
+        // finding 4).
         self.schema_changed_at.store(ts.get(), Ordering::Release);
+        *std_lock(&self.schema) = next;
         if new_types {
             *w = self.fresh_writer();
             self.publish_mem(Self::mem_root(w), None);

@@ -37,6 +37,8 @@ struct Stats {
     queries: usize,
     /// Query errors (overflow is unit-tested; `sum(id)` over 16 keys cannot overflow).
     errors: usize,
+    /// Phase 16: errors of binding a renamed or dropped column.
+    bind_errors: usize,
     column: PathCounts,
     index: PathCounts,
     auto_fallbacks: usize,
@@ -63,6 +65,7 @@ fn run_query(engine: &Engine, txn: &Txn<'_>, query: &Query, stats: &mut Stats) -
     let row = execute_traced(txn, &forced(AccessPath::Row)).map(|(r, _)| r);
     stats.queries += 1;
     stats.errors += usize::from(row.is_err());
+    stats.bind_errors += usize::from(matches!(row, Err(Error::UnknownColumnName { .. })));
     let ts = txn.snapshot().read_ts;
     // Phase 15: the table-columns scan answers on every storage, overlay included.
     let by_columns = execute_traced(txn, &forced(AccessPath::TableColumns)).map(|(r, _)| r);

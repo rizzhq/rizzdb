@@ -1671,6 +1671,16 @@ impl RunHandle {
             }
             _ => Block::decode(&bytes, self.tree).map_err(corrupt)?,
         };
+        // C11 (Phase 16): the block's zone entry is for its slot count (code review of item 4,
+        // finding 2: on the read path every cached block came from).
+        if let (Some(c), Some(z)) = (block.column_block(), self.zone_slots.get(i))
+            && usize::from(*z) != c.raw.slots()
+        {
+            return Err(corrupt(format!(
+                "C11: zones for {z} slots, the block has {}",
+                c.raw.slots()
+            )));
+        }
         let last = block.len() - 1;
         self.check_bounds(
             i,
