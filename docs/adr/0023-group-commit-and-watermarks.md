@@ -25,100 +25,128 @@ device; that is now settled. The e-shop goal needs short, durable commits at hig
 
 ## Decision
 
-**1. Three watermarks** replace the single `visible_ts`:
+1. **Three watermarks** replace the single `visible_ts`:
 
-| Watermark | Meaning |
-| --- | --- |
-| `assigned_ts` | Highest `commit_ts` handed out. Advanced only in the commit section |
-| `durable_ts` | Every commit at or below it is synced to the WAL |
-| `visible_ts` | Every commit at or below it is applied, represented and published; snapshots read at it |
+   | Watermark | Meaning |
+   | --- | --- |
+   | `assigned_ts` | Highest `commit_ts` handed out and appended to the WAL. Advanced only in the commit section |
+   | `durable_ts` | Every commit at or below it is synced to the WAL. Monotonic |
+   | `visible_ts` | Every commit at or below it is applied, represented and published; snapshots read at it |
 
-- **Invariants:** `visible_ts ≤ assigned_ts` and `durable_ts ≤ assigned_ts`.
-- **Ordering:** commits become visible strictly in `commit_ts` order.
-- **Durability:** for a commit with durability `Sync`, *visible implies durable*.
-- `commit_ts == visible_ts + 1` holds no longer; `commit_ts == assigned_ts + 1` replaces it.
+   - `visible_ts ≤ assigned_ts` and `durable_ts ≤ assigned_ts`.
+   - Commits become visible strictly in `commit_ts` order.
+   - A commit with durability `Sync` is visible only once durable.
+   - `commit_ts == assigned_ts + 1` replaces `commit_ts == visible_ts + 1`.
+   - `DurableMeta.visible_ts` (the log crate's) now means *appended through*. It equals
+     `visible_ts` only while the pipeline is drained, which is when the checkpoint header reads
+     it.
 
-**2. The pipeline** is split into four stages:
+2. **All commit-section state stays under the commit section** (one lock, as today):
+   - `Durable`;
+   - the recent-change table;
+   - the synchronous representations;
+   - subscriptions;
+   - catalog history;
+   - the new **publish queue**.
 
-1. **Prepare**, outside any lock (unchanged).
-2. **Sequence**, in the commit section, which is now short:
-   - prune and validate against the recent-change table;
-   - assign `commit_ts = assigned_ts + 1`;
-   - **record the commit's keys in the recent-change table**;
-   - **append the record to the WAL without syncing it**;
-   - advance `assigned_ts`;
-   - take a publish ticket.
+   The pipeline releases and re-takes the section around the fsync instead of splitting the
+   state across locks:
 
-   Recording the keys at sequence time is what makes first-committer-wins correct with
-   in-flight commits: a later validator sees the conflict even before the earlier commit is
-   visible. Its own snapshot cannot contain the earlier commit, because `read_ts ≤ visible_ts`.
-3. **Durability**, outside the section. A `Sync` commit waits until `durable_ts ≥ commit_ts`.
-   - **Leader:** the first waiter to find no sync in progress becomes the leader.
-   - **What the leader syncs:** it reads the WAL's appended-through timestamp and a sync
-     handle of the current segment (briefly under the WAL lock), calls `sync_data` without
-     any lock held, raises `durable_ts`, and wakes the waiters.
-   - **Followers:** they wait on a condition variable.
-   - **Rollover:** a segment rollover syncs the old segment before the new segment's header is
-     written, so a durable prefix never has a gap.
-4. **Publish**, outside the section, in ticket (`commit_ts`) order. The commit waits until
-   `visible_ts == commit_ts − 1`, then, as today, in this order:
-   - applies to the authorities;
-   - applies the synchronous representations;
-   - pushes to the commit stream;
-   - stores `visible_ts = commit_ts` and wakes the next ticket.
+   1. **Prepare**, outside any lock (unchanged).
+   2. **Sequence**, in the section.
+      - Prune and validate against the recent-change table, as today.
+      - Validate the record against the log's meta rules and the size limit. A
+        `TransactionTooLarge` returns here, before anything changes.
+      - Assign `commit_ts = assigned_ts + 1` and append the record to the WAL **without
+        syncing**. An append error poisons.
+      - Then record the keys in the recent-change table, advance `assigned_ts`, and push
+        `(record, prevs, durability)` to the publish queue.
 
-   Only one commit publishes at a time, by construction.
+      Keys recorded at sequence time make first-committer-wins correct with in-flight
+      commits. The conflict horizon is at most `visible_ts`, below every in-flight timestamp,
+      so pruning never removes an in-flight entry.
+   3. **Durability**, outside the section. A `Sync` commit waits until
+      `durable_ts ≥ commit_ts`.
+      - The first waiter that finds no sync in progress becomes the **leader**. It releases
+        the durability state lock, then takes the WAL's sync point (appended-through timestamp
+        and a sync handle of the current segment) under the `Durable` lock. It calls
+        `sync_data` with no lock held, raises `durable_ts`, and wakes the waiters.
+      - A segment rollover syncs the old segment before writing the new segment's header.
+      - A **sync failure** permanently fails the WAL: later appends and syncs return
+        `CommitOutcomeUnknown`, and `durable_ts` never rises again. This guards against a
+        later `fsync` succeeding after the kernel dropped dirty pages. The engine is poisoned
+        and every waiter is woken.
+   4. **Publish (flat combining)**, in the section. The commit re-takes the section and
+      publishes the queue's head in `commit_ts` order, for as long as the head is publishable.
+      - A head is publishable when it is `Async`, or `Sync` and durable.
+      - Each publish runs today's body: authority apply, synchronous representations, commit
+        stream, `visible_ts = commit_ts`.
+      - It stops at the first head that is not publishable.
+      - The commit returns once `visible_ts ≥ commit_ts`. If its own entry is still queued
+        behind a non-durable `Sync` head, it waits for durability (or becomes the leader) and
+        tries again.
 
-**3. Durability modes per transaction.**
-- **`Durability::Sync`** (default): `commit()` returns after the commit is durable and
-  visible.
-- **`Durability::Async`:** the publish stage does not wait for durability, so a crash can lose
-  a visible commit. The loss is bounded: the commit is in the WAL buffer of the OS, and every
-  later `Sync` commit makes it durable, because the WAL is ordered. `Engine::sync()` makes
-  everything assigned durable.
+      Whoever holds the section publishes what is ready, so publication never waits on a
+      thread that is not running.
 
-  The publish stage itself stays ordered. A `Sync` commit behind an `Async` one waits for its
-  own durability, which covers the `Async` one too. So every committed state a `Sync` commit
-  acknowledges, or a reader saw before it, survives except later `Async` commits.
+3. **Every other holder of the section drains.** These are DDL, checkpoint capture, header
+   capture, LSM freeze and merge installs, index prune installs, handover attach,
+   subscriptions, projection installs and rebuild requests: every caller of
+   `commit_section`, `committer_section`, `maintenance_section` and `install_section`
+   except the sequence and publish steps.
+   - Draining means emptying the publish queue before anything else: syncing as the leader
+     if the head is not durable, then publishing.
+   - The holder keeps the section, so nothing new is sequenced, and it sees exactly today's
+     quiescent state: `visible_ts == assigned_ts == durable meta`.
+   - The drain lives in the section's acquisition function. Only the sequence and publish
+     steps use the non-draining variant.
 
-**4. Drain for everyone else.** Every holder of the commit section other than a data commit
-first **drains**: it waits until `visible_ts == assigned_ts` while holding the section, so
-nothing is in flight. These holders are:
-- DDL;
-- checkpoint capture;
-- index prune installs;
-- generation swaps;
-- the LSM's structural installs that take the section today.
+4. **Durability modes per transaction.**
+   - **`Durability::Sync`** (default): `commit()` returns once the commit is durable and
+     visible.
+   - **`Durability::Async`:** `commit()` returns once the commit is visible (read-your-writes
+     holds), possibly before it is durable.
+   - **Crash semantics:** a crash loses a suffix of the commit order containing no acknowledged
+     `Sync` commit. `Async` commits in that suffix are lost, and readers may have seen them.
+     `Engine::sync()` makes everything assigned durable.
 
-With nothing in flight, everything such a holder relied on (no commit between its reads,
-`visible_ts` fixed) holds as before. DDL then writes and syncs its record inside the section,
-as today.
+5. **Recovery tolerates a torn group.** With several unsynced frames, a crash can tear frame
+   N + 1 while frame N + 2 survives, because page writeback mixes sectors.
+   - In the **last** WAL segment, everything from the first invalid frame onward is a torn
+     tail, and the valid frames after it are counted as `lost_after_tear` in the
+     `RecoveryReport`.
+   - Earlier segments, which a rollover synced, keep today's rule: an invalid frame followed
+     by a valid one is corruption.
+   - The timestamp-contiguity check still refuses a commit whose predecessor is missing.
+   - This weakens ADR 0011's bit-rot detection in the last segment only, accepted for the
+     group-commit throughput.
 
-**5. Failure.** A WAL append or sync failure poisons the engine, as today. Every commit not yet
-known durable returns `CommitOutcomeUnknown`. A failure while publishing (an authority unwind)
-poisons. Its successors in the ticket order see the poison and return `CommitOutcomeUnknown`:
-they are durable but cannot become visible in this process. Recovery replays them.
+6. **Failure.** A failed append or sync poisons the engine. Every commit not yet known durable
+   returns `CommitOutcomeUnknown` (not "durable"). Every wait loop (durability, the publish
+   retry, the drain) re-checks the poison flag, and poisoning wakes all waiters. A panic in the
+   sequence or publish step poisons through the existing unwind guard and releases the
+   section.
 
-**6. Fair admission.** The commit section becomes a FIFO ticket lock (`CommitLock`): a mutex
-plus a ticket counter and a condition variable. The 4.3 s single-commit outliers of Phase 10
-came from the unfair `std::sync::Mutex` under saturation.
+7. **Fairness.** The section stays a `std::sync::Mutex`, which keeps ADR 0016's maintenance
+   priority gate. Group commit shortens holds to validation, append and apply. Writer fairness
+   under saturation is measured. A FIFO lock with a priority class is left for later if the
+   measurement asks for it.
 
-**7. Lock ranks (ADR 0019).** Two new classes, timed like the others:
-- **`Durability`:** the leader's state and the WAL's sync handoff. Rank below `Commit`: never
-  taken while holding the commit section, except by the drain, which waits on it as a
-  condition, not as a lock.
-- **`Publish`:** the turnstile. The publish stage takes `Store` (read) and the representation
-  locks below it, as today's section does.
+8. **Lock ranks (ADR 0019).** One new class, **`Durability`** (leader state). It is a leaf: no
+   other lock is taken while holding it.
+   - The order is `Commit` → `Durable` (WAL).
+   - The leader, outside the section, takes `Durability`, releases it, then takes `Durable`.
+   - A drainer that syncs takes `Durable` while holding `Commit`, which is today's order.
 
 ## Alternatives considered
 
-- **Keep the publish stage inside the commit section and only take the fsync out.** Simpler:
-  visibility stays sequenced by the mutex. But after the append the section would have to
-  wait for durability before applying, so it would hold the mutex across the fsync again,
-  which is the problem. A variant that applies first and publishes `visible_ts` later breaks
-  the guarantee that readers never see an applied but unpublished state: authorities serve
-  `read_ts`-filtered versions, but LSM memtables and the synchronous representations assume
-  application in publication order.
+- **A separate publish turnstile with the representation and subscription state moved out of
+  the section** (this ADR's first draft). The agent review found that every section holder
+  (checkpoint, freezes, attach, subscriptions, prune installs) would need its own drain, and
+  that the state the publish step mutates would have no single owner. Flat combining under the
+  one section keeps today's ownership and needs a drain only in the acquisition function.
+- **Publish inside the section without releasing it across the fsync.** That holds the mutex
+  across the fsync, which is the problem.
 - **Parallel apply with out-of-order visibility masks** (Hekaton style). More throughput, but
   every authority and representation would need to tolerate holes. Out of scope for P2; the
   ordered publish stage is measured first.
@@ -129,12 +157,16 @@ came from the unfair `std::sync::Mutex` under saturation.
 
 ## Consequences
 
-- **Throughput** scales with concurrent committers up to the publish stage's apply cost
-  (Phase 18: about 40–60 µs per commit on LSM), so roughly 15–25 k commits/s on one core
-  before the publish stage saturates. Phase 21 (apply only touched tables) and later work
+- **Throughput** scales with concurrent committers up to the section's serial work per commit:
+  validation, append and apply, about 50–80 µs on LSM in Phase 18. That is roughly
+  12–20 k commits/s before the section saturates, against one commit per fsync today. Phase 21 (apply only touched tables) and later work
   on the apply raise that.
-- **Commits in flight** are a new state. Debug cross-checks that read storage must treat
-  conflicts in (`visible_ts`, `assigned_ts`] as known from the recent-change table only.
+- **Commits in flight** are a new state. The debug cross-check, which reads storage, skips the
+  comparison when the recent-change table's conflict is newer than the `visible_ts` loaded
+  before the check. `commit_traced` returns both `assigned_ts` and `visible_ts`.
+- **The LSM write stall** admits in `prepare`. Up to W in-flight commits can pass admission
+  together, so the memtable budget can be overshot by W commits. Freezes also pay a drain,
+  which can include one fsync. Both are accepted and measured.
 - **Checkpoint capture, DDL and installs** pay a drain, which waits for at most the in-flight
   commits.
 - **Recovery is unchanged:** the WAL stays ordered, and a crash loses only commits never

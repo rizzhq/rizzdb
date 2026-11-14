@@ -1,6 +1,7 @@
 # Phase 20 — Commit pipeline: group commit and three watermarks
 
-- **Status:** Draft
+- **Status:** Approved (2026-11-14, by agent judgment after one agent review round with 12
+  findings, 2 blocking, resolved by a redesign of the publish step; [P2 decision log](../p2-decision-log.md) row 10)
 - **Plan section:** [`docs/p2-plan.md#phase-20--commit-pipeline`](../p2-plan.md)
 - **ADRs:** [0023](../adr/0023-group-commit-and-watermarks.md) (new); 0019 amended (two lock
   classes)
@@ -8,8 +9,12 @@
 
 ## Goal and exit criteria
 
-1. **Group commit.** ADR 0023's pipeline is implemented: sequence stage in the commit section,
-   leader-based durability outside it, ordered publish stage.
+1. **Group commit.** ADR 0023's pipeline is implemented:
+   - a sequence step in the section;
+   - leader-based durability outside it;
+   - flat-combining publication in `commit_ts` order;
+   - draining section acquisition for every other holder;
+   - torn-group recovery in the last WAL segment.
 2. **Scaling.** `commit-disk` on the measurement host: W = 16 commits/s ≥ 4 × W = 1, on local
    NVMe and on pd-balanced. Also: B (8 writers paced at 1 000/s) p99 ≤ 2 ms on NVMe, and no
    single `commit()` above 100 ms in any run. This is P2 exit criterion 2.
@@ -25,7 +30,8 @@
    - loom models of the leader handoff and the publish turnstile;
    - the work bound with the new lock classes;
    - the full DoD.
-5. **Fairness.** Under saturation (W = 16), `per_writer` fewest/most ≥ 0.8.
+5. **Fairness (measured).** `per_writer` fewest/most under saturation is reported. It is not
+   gated: the section stays a `std::sync::Mutex` (ADR 0023 decision 7).
 6. **WAL preallocation (measured, not required).** A variant that writes new segments
    zero-filled to their full size before use, so `sync_data` does not journal a size change.
    It is adopted if NVMe `sync_data` p50 drops by ≥ 25 % in `commit-disk` W = 1; otherwise it
@@ -45,88 +51,74 @@
 ### Types
 
 ```rust
-pub enum Durability { Sync, Async }        // nexdb-txn, re-exported
+pub enum Durability { Sync, Async }              // nexdb-txn, re-exported
 impl Txn<'_> { pub fn set_durability(&mut self, d: Durability); }
-impl Engine { pub fn sync(&self) -> Result<Timestamp>; /* durable_ts after */ }
+impl Engine { pub fn sync(&self) -> Result<Timestamp>; }   // durable_ts after the sync
 
-struct Watermarks {             // EngineInner
-    assigned: AtomicU64,        // written in the commit section only
-    durable: AtomicU64,
-    visible: AtomicU64,         // today's visible_ts
-}
-struct DurabilityLeader {       // nexdb-txn, new module group.rs
-    state: Mutex<LeaderState>,  // LockClass::Durability
-    cv: Condvar,
-}
-struct PublishTurnstile {       // waits for visible == ts - 1
-    m: Mutex<()>, cv: Condvar,  // LockClass::Publish
-}
+// EngineInner
+assigned_ts: AtomicU64,          // written in the section only
+durable_ts: AtomicU64,           // monotonic; frozen after a sync failure
+visible_ts: AtomicU64,           // unchanged meaning
+leader: DurabilityLeader,        // Mutex<LeaderState> (LockClass::Durability) + Condvar
+
+// CommitSection gains
+queue: VecDeque<Pending>,        // struct Pending { record, prevs, durability }
 ```
 
 ### WAL (`nexdb-log`)
 
-The WAL gains three operations:
-
-- **`WalWriter::append_unsynced(&Record) -> Result<()>`.** Writes the frame. On a rollover it
-  calls `sync_data` on the old segment before creating the new one. It records
-  `appended_through = commit_ts`.
-- **`WalWriter::sync_point() -> (Timestamp, SyncHandle)`.** Called under the WAL lock: the
-  appended-through timestamp and a handle that syncs the current segment's data.
-- **`SyncHandle::sync_data(&self) -> Result<()>`.** Uses `VfsFile::sync_handle()`, a new `Vfs`
-  method. `StdVfs` implements it with `File::try_clone`. `SimVfs` shares the file state, so a
-  sync through the handle has the same crash semantics as a sync through the file.
-
-`Durable::commit` (append and sync) stays for DDL and the tests. `Durable::append(&Record)`
-validates and appends without syncing.
+- **`WalWriter::append_unsynced(&Record)`:** writes the frame. A rollover first calls
+  `sync_data` on the old segment, then creates the new one.
+- **`WalWriter::sync_point() -> (Timestamp, SyncHandle)`:** the appended-through timestamp and
+  a handle syncing the current segment.
+- **`VfsFile::sync_handle() -> Box<dyn SyncHandle>`:** `StdVfs` implements it with
+  `File::try_clone`. `SimVfs` gives a handle on the same file state, so its crash semantics
+  are those of the file's own sync.
+- **`SyncHandle::sync_data(&self)`:** a failure sets the writer's permanent failure flag. The
+  flag is shared between handle and writer, and every later append or sync point returns
+  `CommitOutcomeUnknown`.
+- **`Durable::append(&Record)`:** validates the record (meta rules and size) and appends it
+  unsynced. `Durable::commit` (append and sync) remains for DDL and the tests.
+- **Reader (decision 5):** in the last segment, the first invalid frame ends the log. The valid
+  frames after it are counted in `RecoveryReport::lost_after_tear`. Earlier segments keep
+  today's rule.
 
 ### Commit path (`Txn::commit`)
 
-1. **`prepare`.** Unchanged.
-2. **Sequence.** Take the `CommitLock` (FIFO). Then:
-   - check poison and prune, then validate as today, with `decided = assigned`;
-   - `commit_ts = assigned + 1`;
-   - record the keys in the recent-change table;
-   - `durable.append(record)`;
-   - store `assigned = commit_ts`;
-   - release the lock.
+1. **`prepare`:** unchanged.
+2. **Sequence** (non-draining section).
+   - Check poison, then prune and validate as today, against `assigned_ts`. The debug
+     cross-check skips conflicts newer than the `visible_ts` it loaded.
+   - `durable.append(record)`, with `commit_ts = assigned + 1`. On `TransactionTooLarge`,
+     return it with nothing changed. On any other error, poison and return
+     `CommitOutcomeUnknown`.
+   - Record the keys, set `assigned = commit_ts`, push `Pending`, release.
+3. **Wait** while `visible < commit_ts`:
+   - If the queue head is `Sync` and `durable < head`, run the durability step: become the
+     leader, or wait on the condition variable until `durable` rises or the engine is
+     poisoned.
+   - Take the non-draining section and publish while the head is publishable, then release.
+   - Re-check poison on every iteration. On poison, return `CommitOutcomeUnknown` if this
+     commit is not visible.
+4. **Return** `Ok(commit_ts)`.
 
-   On an append error: poison, return `CommitOutcomeUnknown`.
-3. **Durability** (`Sync` only). While `durable < commit_ts`:
-   - if no leader is active, become the leader:
-     1. take `sync_point()` under the WAL lock (the `Durable` mutex, which is no longer the
-        commit section; see below);
-     2. `sync_data` with no lock held;
-     3. set `durable = max(durable, through)`;
-     4. clear leadership and notify all.
-   - otherwise wait on the condition variable.
+### Draining acquisition
 
-   On a sync error: poison, notify all, and every waiter returns `CommitOutcomeUnknown`.
-4. **Publish.** Wait on the turnstile until `visible == commit_ts − 1` (or poison: then return
-   `CommitOutcomeUnknown`). Then:
-   - apply to the authorities (`store.apply_commit` under `Store` read), the synchronous
-     representations and the commit stream, exactly today's `publish` body;
-   - store `visible = commit_ts`;
-   - notify the turnstile.
+- **`commit_section()`:** the function behind `committer_section`, `maintenance_section` and
+  `install_section` empties the queue after taking the mutex: a leader sync if needed, then
+  publish. Only after that does it return the guard.
+- **`sequence_section()`:** the non-draining variant, used by steps 2 and 3 only.
 
-The `Durable` value moves out of the commit section into its own mutex (`Durable` lock, rank
-just below `Commit`). The sequence stage takes it to append, the leader takes it briefly for
-the sync point, and DDL and checkpoint take it as they do today, inside the drained section.
-
-### Drain
-
-`committer_section()` for every kind except `Commit` first takes the `CommitLock`, then waits
-on the turnstile until `visible == assigned`. The commit stream, representations and
-checkpoint capture therefore see the same quiescent state as today.
+The spec's implementation notes list every caller, checked against the lib.rs map of Phase 19.
 
 ### Recovery
 
-Unchanged. A WAL record past the last acknowledged commit is replayed if it is durable. That
-was already possible when a crash hit between sync and publish.
+The torn-group rule (above). Otherwise unchanged.
 
 ### Measurement hooks
 
-- **Anatomy:** gains the phases `Sequence`, `DurableWait` and `PublishWait`.
-- **`commit-disk`:** reports the mean group size (commits per `sync_data`).
+- **Anatomy:** gains the phases `Sequence`, `DurableWait` and `Publish`.
+- **`commit-disk`:** reports the mean group size (commits per `sync_data`) and `per_writer`.
 
 ## Test plan
 
@@ -134,12 +126,20 @@ was already possible when a crash hit between sync and publish.
   - commit histories with random `Async` and `Sync` transactions;
   - after a simulated crash, the recovered state equals a prefix of the commit order that
     contains every acknowledged `Sync` commit.
-- **Crash loop:** crash points inside append, sync and publish (`Phase` probes in the WAL and
-  the turnstile); 200 seeds on LSM and on reference storage.
+- **Crash loop:**
+  - crash points inside append, sync and publish, and with several unsynced frames;
+  - after such a crash, the database opens with a prefix (torn group), never `WalCorrupted`;
+  - 200 seeds on LSM and on reference storage.
+- **WAL unit tests:**
+  - torn group: frame N + 1 torn and N + 2 valid in the last segment gives a prefix ending at
+    N, with `lost_after_tear = 1`;
+  - the same pattern in an earlier segment is corruption;
+  - after a sync failure, no later sync raises `durable`.
 - **Loom:**
   - the leader handoff: two committers and one sync, with no lost wakeup and `durable` only
     rising;
-  - the turnstile: three publishers in reverse arrival order publish in ts order.
+  - flat combining: three committers with mixed durability publish in ts order whoever holds
+    the section.
 - **Differential with concurrency:** the existing concurrent stress test (`commit_traced`) with
   16 writers.
 - **Work bound:** the new classes are listed. The commit section's p99.9 hold on `SimVfs` is
@@ -155,7 +155,7 @@ None.
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
 | 1 | WAL: `append_unsynced`, `sync_point`, `SyncHandle`, `Vfs::sync_handle` (Std and Sim) | Unit tests; rollover syncs the old segment; SimVfs crash semantics | Phase 19 | Pending | |
-| 2 | Watermarks, `CommitLock`, sequence stage, durability leader, publish turnstile, drain | Exit 1, 4 (model, crash, loom) | 1 | Pending | |
+| 2 | Watermarks, sequence step, durability leader, flat-combining publish, draining acquisition, torn-group recovery | Exit 1, 4 (model, crash, loom) | 1 | Pending | |
 | 3 | `Durability::Async`, `Engine::sync` | Exit 3 | 2 | Pending | |
 | 4 | Measurement: `commit-disk` group size, anatomy phases; gateway runs; preallocation variant | Exit 2, 5, 6 | 2, 3 | Pending | |
 
@@ -165,5 +165,17 @@ None.
 
 | Item | Source | Finding | Resolution |
 | --- | --- | --- | --- |
+| spec | agent review | 1 Drain missed most section holders | Drain in the acquisition function; non-draining variant only for sequence and publish |
+| spec | agent review | 2 Publish state without an owner | Flat combining under the one section; all state stays there (ADR 0023 decision 2) |
+| spec | agent review | 3 Recovery refuses a torn group | Torn-group rule in the last segment; tests (decision 5) |
+| spec | agent review | 4 Sync failure does not freeze `durable_ts` | Permanent WAL failure flag shared with the sync handle |
+| spec | agent review | 5 Keys recorded before an append that can fail | Validate and append first, then record and advance |
+| spec | agent review | 6 Debug cross-check on in-flight commits | Skips conflicts newer than the loaded `visible_ts`; trace returns both watermarks |
+| spec | agent review | 7 Poison liveness | Every wait loop re-checks poison; poisoning wakes all |
+| spec | agent review | 8 FIFO lock vs maintenance priority | FIFO dropped; std mutex kept; fairness measured (exit 5) |
+| spec | agent review | 9 `commit_ts == visible_ts + 1` assumptions | Listed; `DurableMeta.visible_ts` documented as appended-through |
+| spec | agent review | 10 Lock order details | Decision 8 |
+| spec | agent review | 11 Async semantics | `commit()` waits for visibility; crash semantics stated |
+| spec | agent review | 12 Write-stall bound loosens | Accepted and measured (ADR consequences) |
 
 ## Retro
