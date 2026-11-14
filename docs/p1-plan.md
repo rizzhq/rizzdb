@@ -182,6 +182,14 @@ first depends on, and closes with a retro. Sizes are rough, for ordering only.
 
 - `ADD COLUMN` with default, `RENAME COLUMN`, `DROP COLUMN` as catalog records; schema versions
   in runs and segments; compaction drops dropped columns.
+- Implemented 2026-11-14 ([spec](specs/phase-16-schema-evolution.md), size L): `ADD COLUMN`
+  with a default, `RENAME` and `DROP COLUMN` on reference, LSM and column tables; the model and
+  query differentials with DDL; a dropped payload leaves the runs (LSM 0.83×, column 0.49× of
+  the row-tree bytes); the crash campaign and DDL crashed at every operation pass; results in
+  [phase-16-results](experiments/phase-16-results.md). Not in P1 (decided by agent judgment
+  under the 2026-11-13 delegation, flagged for the P1 joint review): `DROP PROJECTION` /
+  `DROP INDEX`, so a referenced column cannot be dropped; no compaction trigger for dropped
+  data.
 
 ### Phase 17 — measurements and review
 

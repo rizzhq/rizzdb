@@ -1,8 +1,9 @@
 # Phase 16 — Schema evolution
 
-- **Status:** Approved (2026-11-14, agent judgment, after agent reviews 1, 2 and 3; the user
-  delegated the rest of P1 on 2026-11-13, decisions in
-  [p1-decision-log.md](../p1-decision-log.md))
+- **Status:** Implemented (2026-11-14; approved by agent judgment after agent reviews 1, 2 and
+  3; the user delegated the rest of P1 on 2026-11-13, decisions in
+  [p1-decision-log.md](../p1-decision-log.md); results in
+  [phase-16-results](../experiments/phase-16-results.md))
 - **Plan section:** [`docs/p1-plan.md#phase-16--schema-evolution`](../p1-plan.md)
 - **ADRs:** 0020 (schema-evolution part accepted with this spec), 0012 (amended by 0020), 0013,
   0015, 0022
@@ -526,7 +527,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer
 | 2b | LSM: `SchemaSnapshot`, `schema_changed` and `alter_table`, memtable generations, the durability rule (uninstalled installs, no nulling, the checkpoint request), column-format rule changes (C2, zones, charge, C8, C13, writer block closing, missing-slot defaults in `colscan`) | Exit 3 (LSM, column), 6 (the must-fail crash test) | 2a | Reviewed | commit "Phase 16 items 2b and 3"; review fixes |
 | 3 | Data removal: `Compaction::dropped`, the horizon rule, `Engine::lsm_compact_all` | Exit 4 (functional) | 2b | Reviewed | commit "Phase 16 items 2b and 3"; review fixes |
 | 4 | Model and suites: DDL ops in the model and history generator (rename any column, drop `payload` or a column added earlier: the history's projection and index use id, category, value), the differential suites (txn, query, index), crash at every operation, the crash loop's DDL steps, `work_bound` with DDL, mixed storages | Exit 2, 6 (SimVfs), 7 | 2b, 3 | Reviewed | commits "Phase 16 item 4 (part 1)", "Phase 16 item 4"; review fixes |
-| 5 | `drop-column` experiment; first measurement with the estimate comparison; campaign (crash loop × seeds 1–3); final measurements ×3; results file; ADR 0020 accepted (its "segments and runs record their schema version" amended: runs and representation files record the slot count `schema_columns`, the drop state lives in the catalog); retro, P1 plan, README | Exit 4, 6, 7 measured; phase closed | 4 | Pending | |
+| 5 | `drop-column` experiment; first measurement with the estimate comparison; campaign (crash loop × seeds 1–3); final measurements ×3; results file; ADR 0020 accepted (its "segments and runs record their schema version" amended: runs and representation files record the slot count `schema_columns`, the drop state lives in the catalog); retro, P1 plan, README | Exit 4, 6, 7 measured; phase closed | 4 | Implemented | `bbc8d21`; review fixes; commit "Phase 16 item 5" |
 
 ## Implementation notes
 
@@ -606,6 +607,13 @@ every path (900 histories); `ddl_crashed_at_every_operation`; `work_bound`'s
 reads every slot of the snapshot's definition. The crash loop keeps no DDL steps (exit 6
 amended, decision log row 26).
 
+**Item 5** (measurements and close; [results](../experiments/phase-16-results.md)). Binaries
+of `a23d0da`. Criterion 4: LSM 0.832, column 0.489 (targets 0.95 / 0.75; estimates 0.84 /
+0.55), no payload value left of ≈ 500 000; criterion 6: crash loop 60/60 (seeds 1–3), the DDL
+crash at every operation in every definition of done; criterion 7: holds ≤ 64 µs, `commit()`
+p99 187–250 µs. ADR 0020 accepted with this phase (its schema-version sentence amended: runs
+and representation files record `schema_columns`, the drop state lives in the catalog).
+
 ## Review log
 
 | Item | Source | Finding (file:line) | Resolution |
@@ -684,3 +692,16 @@ amended, decision log row 26).
 | 5 | agent code review | 7 (low) an unused `Default` | Fixed: removed |
 
 ## Retro
+
+- **What went well.** Three spec review rounds found the hard part before any code: the
+  recovery rule (a manifest may name runs newer than its system file) and the fixed memtable
+  column count would both have been crash-loop failures. The durability rule reuses 13b's
+  in-memory install path instead of a new format. The data-removal measurement matched its
+  estimate within 1–6 %.
+- **What cost more than planned.** The positional slot reads (about 60 sites) needed a
+  choke point (`Txn::conformer`, `Row::slot`/`get_or`) and an enforcement check; the first
+  version of that check silently skipped most production code (review of item 2a). The size
+  estimate (M) was low: the phase was L.
+- **What is left for P2.** `DROP PROJECTION` / `DROP INDEX` (so a referenced column can be
+  dropped), a compaction trigger for dropped data (a run property), exact `live_bytes` after
+  nulling, a pre-section stall check for DDL, DDL steps in the crash loop.
