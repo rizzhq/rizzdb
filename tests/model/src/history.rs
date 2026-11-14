@@ -54,6 +54,10 @@ pub struct HistoryConfig {
     /// Generates inserts in place of updates and deletes (Phase 8: the append-only columnar
     /// test authority). With `false` no extra random number is drawn.
     pub insert_only: bool,
+    /// Phase 16: probability of an [`Op::AlterItems`] at each step (add, rename or drop of a
+    /// column of `items`: never `id`, `category` or `value`, which the history's projection
+    /// and index use). With 0 no extra random number is drawn.
+    pub ddl_ratio: f64,
 }
 
 impl Default for HistoryConfig {
@@ -71,6 +75,7 @@ impl Default for HistoryConfig {
             index_ratio: 0.0,
             query_ratio: 0.0,
             insert_only: false,
+            ddl_ratio: 0.0,
         }
     }
 }
@@ -96,6 +101,35 @@ impl PartialEq for RowSpec {
 }
 
 impl RowSpec {
+    /// Phase 16: the `items` row for `key` under `def` (the writing transaction's definition):
+    /// a dropped slot holds `Null`, a slot added after creation a value derived from `key`
+    /// (`Null` for every third key if nullable). `None`: the creation's four slots.
+    ///
+    /// # Panics
+    ///
+    /// As [`RowSpec::to_row`].
+    pub fn to_row_for(&self, def: Option<&nexdb_core::TableDef>, key: i64) -> Row {
+        let base = self.to_row(key);
+        let Some(def) = def else {
+            return base;
+        };
+        let values = (0..def.columns.len())
+            .map(|i| {
+                let c = ColumnId::new(u16::try_from(i).expect("slots fit u16"));
+                if def.is_dropped(c) {
+                    Value::Null
+                } else if i < base.values().len() {
+                    base.values()[i].clone()
+                } else if def.columns[i].nullable && key % 3 == 0 {
+                    Value::Null
+                } else {
+                    Value::Int64(key * 7 + i as i64)
+                }
+            })
+            .collect();
+        Row::new(values)
+    }
+
     /// The `items` row for `key`.
     ///
     /// # Panics
@@ -159,6 +193,8 @@ pub enum Op {
     Abort { txn: u32 },
     /// Garbage-collect old versions (a no-op for the model).
     Gc,
+    /// Phase 16: `ADD`, `RENAME` or `DROP COLUMN` of `items` (auto-commit DDL).
+    AlterItems { change: nexdb_core::SchemaChange },
 }
 
 impl Op {
@@ -178,7 +214,9 @@ impl Op {
             | Op::Query { txn, .. }
             | Op::Commit { txn }
             | Op::Abort { txn } => *txn,
-            Op::Gc | Op::Pump { .. } | Op::Compact | Op::RebuildIndex => return None,
+            Op::Gc | Op::Pump { .. } | Op::Compact | Op::RebuildIndex | Op::AlterItems { .. } => {
+                return None;
+            }
         })
     }
 }
@@ -209,6 +247,8 @@ pub enum OpResult {
     Aborted,
     /// `Gc`, `Pump`, `Compact` or `RebuildIndex` done.
     Collected,
+    /// Phase 16: `AlterItems` committed.
+    Altered,
     /// `ScanProjection` result: projected rows in `RowId` order.
     Projected(Vec<(RowId, Vec<Value>)>),
     /// `Facets` result: count per category, in value order, no zeros.
@@ -559,9 +599,18 @@ pub fn generate(seed: u64, cfg: &HistoryConfig) -> Vec<Op> {
     let mut ops = Vec::new();
     let mut open: Vec<OpenTxn> = Vec::new();
     let mut begun = 0usize;
+    // Phase 16: the generator's view of `items`' columns beyond the creation's four: (name,
+    // live) per added slot, whether `payload` is live, and a name counter.
+    let mut schema = GenSchema::default();
     loop {
         if cfg.gc_ratio > 0.0 && rng.random_bool(cfg.gc_ratio) {
             ops.push(Op::Gc);
+            continue;
+        }
+        if cfg.ddl_ratio > 0.0 && rng.random_bool(cfg.ddl_ratio) {
+            ops.push(Op::AlterItems {
+                change: schema.next_change(&mut rng),
+            });
             continue;
         }
         if cfg.projection_ratio > 0.0 {
@@ -703,6 +752,23 @@ pub trait HistoryTarget {
         table: TableId,
         range: &KeyRange,
     ) -> Result<Vec<(RowId, Row)>, Error>;
+    /// Phase 16: the definition of `table` the transaction reads and writes with (`None`: the
+    /// target has no schema changes; rows have the creation's slots).
+    fn table_def(&self, _txn: &Self::Txn, _table: TableId) -> Option<nexdb_core::TableDef> {
+        None
+    }
+    /// Phase 16: `ADD`, `RENAME` or `DROP COLUMN` (auto-commit DDL).
+    ///
+    /// # Panics
+    ///
+    /// The default: the target has no DDL (histories with `ddl_ratio` 0 never call it).
+    fn alter_table(
+        &mut self,
+        _table: TableId,
+        _change: &nexdb_core::SchemaChange,
+    ) -> Result<Timestamp, Error> {
+        panic!("this history target has no schema changes")
+    }
     /// Creates the `items(id, category, value)` projection (DDL).
     fn create_items_projection(&mut self);
     /// Scans that projection, optionally filtered on `value`; rows in `RowId` order.
@@ -790,6 +856,16 @@ impl HistoryTarget for Model {
         Model::abort(self, txn);
     }
     fn gc(&mut self) {}
+    fn table_def(&self, txn: &ModelTxn, table: TableId) -> Option<nexdb_core::TableDef> {
+        self.table_def_at(table, txn.snapshot().read_ts)
+    }
+    fn alter_table(
+        &mut self,
+        table: TableId,
+        change: &nexdb_core::SchemaChange,
+    ) -> Result<Timestamp, Error> {
+        Model::alter_table(self, table, change)
+    }
     fn create_items_projection(&mut self) {
         self.record_other_ddl();
     }
@@ -828,17 +904,17 @@ impl HistoryTarget for Model {
     }
     fn rebuild_index(&mut self) {}
     fn query(&mut self, txn: &ModelTxn, query: &Query) -> OpResult {
-        let input = items_table();
-        let def = nexdb_core::TableDef {
-            id: TableId::ZERO,
-            name: input.name,
-            columns: input.columns,
-            primary_key: input.primary_key,
-            storage: Default::default(),
-            evolution: Default::default(),
-        };
-        let bound = query.bind(&def).expect("generated queries bind");
-        OpResult::Expected(evaluate(&bound, txn.scan(self, TableId::ZERO).unwrap()))
+        // Phase 16: the snapshot's definition (a renamed or dropped column fails to bind, as in
+        // the engine).
+        let def = self
+            .table_def_at(TableId::ZERO, txn.snapshot().read_ts)
+            .expect("items exists");
+        match query.bind(&def) {
+            Ok(bound) => {
+                OpResult::Expected(evaluate(&bound, txn.scan(self, TableId::ZERO).unwrap()))
+            }
+            Err(e) => OpResult::Expected(Err(e)),
+        }
     }
     fn pump(&mut self, _steps: u32) {}
     fn compact(&mut self) {}
@@ -850,6 +926,77 @@ pub fn value_filter(lower: Bound<f64>, upper: Bound<f64>) -> ValueRange {
         column: ColumnId::new(2),
         lower: lower.map(Value::float),
         upper: upper.map(Value::float),
+    }
+}
+
+/// Phase 16: what the generator knows of `items`' columns, to generate valid DDL.
+#[derive(Default)]
+struct GenSchema {
+    /// Per slot added after creation (slots 4, 5, …): its name and whether it is live.
+    added: Vec<(String, bool)>,
+    /// `payload` (slot 3) was dropped.
+    payload_dropped: bool,
+    names: u32,
+}
+
+impl GenSchema {
+    fn fresh_name(&mut self, prefix: &str) -> String {
+        self.names += 1;
+        format!("{prefix}{}", self.names)
+    }
+
+    /// A valid change: add (half the time, or when nothing else applies), rename or drop of a
+    /// live added column or `payload` (never `id`, `category`, `value`).
+    fn next_change(&mut self, rng: &mut ChaCha8Rng) -> nexdb_core::SchemaChange {
+        use nexdb_core::SchemaChange;
+        let mut live: Vec<u16> = self
+            .added
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, l))| *l)
+            .map(|(i, _)| u16::try_from(4 + i).expect("slots fit u16"))
+            .collect();
+        if !self.payload_dropped {
+            live.push(3);
+        }
+        if live.is_empty() || rng.random_bool(0.5) {
+            let nullable = rng.random_bool(0.5);
+            let default = if nullable && rng.random_bool(0.5) {
+                Value::Null
+            } else {
+                Value::Int64(rng.random_range(-3..4))
+            };
+            let name = self.fresh_name("x");
+            self.added.push((name.clone(), true));
+            return SchemaChange::AddColumn {
+                column: ColumnDef {
+                    name,
+                    data_type: DataType::Int64,
+                    nullable,
+                },
+                default,
+            };
+        }
+        let c = live[rng.random_range(0..live.len())];
+        if rng.random_bool(0.5) {
+            let name = self.fresh_name("r");
+            if c > 3 {
+                self.added[usize::from(c) - 4].0.clone_from(&name);
+            }
+            SchemaChange::RenameColumn {
+                column: ColumnId::new(c),
+                name,
+            }
+        } else {
+            if c == 3 {
+                self.payload_dropped = true;
+            } else {
+                self.added[usize::from(c) - 4].1 = false;
+            }
+            SchemaChange::DropColumn {
+                column: ColumnId::new(c),
+            }
+        }
     }
 }
 
@@ -914,6 +1061,15 @@ pub fn execute_steps<T: HistoryTarget>(
     let mut results = Vec::with_capacity(ops.len());
     for op in ops {
         let Some(id) = op.txn() else {
+            if let Op::AlterItems { change } = op {
+                let r = match target.alter_table(table, change) {
+                    Ok(_) => OpResult::Altered,
+                    Err(e) => OpResult::Failed(e),
+                };
+                results.push(r);
+                after_op(target, results.len() - 1);
+                continue;
+            }
             match op {
                 Op::Pump { steps } => target.pump(*steps),
                 Op::Compact => target.compact(),
@@ -937,7 +1093,8 @@ pub fn execute_steps<T: HistoryTarget>(
             }
             Op::Insert { key, row, .. } => {
                 let txn = open.get_mut(&id).unwrap();
-                match target.insert(txn, table, row.to_row(*key)) {
+                let row = row.to_row_for(target.table_def(txn, table).as_ref(), *key);
+                match target.insert(txn, table, row) {
                     Ok(row_id) => OpResult::Inserted(row_id),
                     Err(e) => OpResult::Failed(e),
                 }
@@ -950,7 +1107,8 @@ pub fn execute_steps<T: HistoryTarget>(
                     Err(e) => OpResult::Failed(e),
                     Ok(None) => OpResult::KeyNotVisible,
                     Ok(Some((row_id, _))) => {
-                        match target.update(txn, table, row_id, row.to_row(*key)) {
+                        let row = row.to_row_for(target.table_def(txn, table).as_ref(), *key);
+                        match target.update(txn, table, row_id, row) {
                             Ok(()) => OpResult::Done,
                             Err(e) => OpResult::Failed(e),
                         }
@@ -1004,7 +1162,7 @@ pub fn execute_steps<T: HistoryTarget>(
                 target.abort(open.remove(&id).unwrap());
                 OpResult::Aborted
             }
-            Op::Gc | Op::Pump { .. } | Op::Compact | Op::RebuildIndex => {
+            Op::Gc | Op::Pump { .. } | Op::Compact | Op::RebuildIndex | Op::AlterItems { .. } => {
                 unreachable!("handled above")
             }
         };
@@ -1184,6 +1342,7 @@ mod tests {
                         continue;
                     }
                     Op::Gc
+                    | Op::AlterItems { .. }
                     | Op::ScanRange { .. }
                     | Op::ScanProjection { .. }
                     | Op::IndexLookup { .. }

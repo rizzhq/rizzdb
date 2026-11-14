@@ -172,7 +172,7 @@ impl Shadow {
                 let txn = self.txns.remove(&id).unwrap();
                 self.check_commit(op, &txn, result, counts);
             }
-            Op::Gc => unreachable!("handled above"),
+            Op::Gc | Op::AlterItems { .. } => unreachable!("handled above"),
             Op::ScanRange { .. }
             | Op::ScanProjection { .. }
             | Op::IndexLookup { .. }
