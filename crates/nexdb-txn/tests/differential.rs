@@ -68,6 +68,68 @@ fn column_engine_matches_model_on_3k_histories() {
     engine_matches_model(3_000, column_config());
 }
 
+/// Phase 16 exit criterion 2: histories with `ADD`, `RENAME` and `DROP COLUMN` of `items`
+/// between and across transactions (writers straddling them fail with `SchemaChanged` exactly
+/// as in the model; every snapshot reads its own schema), on reference, LSM and column tables
+/// (tiny settings), with flushes and compactions across the DDL, and a reopen at the end that
+/// reads the same rows.
+#[test]
+fn ddl_histories_match_the_model_on_every_storage() {
+    let history = HistoryConfig {
+        gc_ratio: 0.05,
+        range_ratio: 0.3,
+        ddl_ratio: 0.04,
+        ..HistoryConfig::default()
+    };
+    let mut ddl = 0;
+    let mut schema_changed = 0;
+    for (cfg, n) in [
+        (reference_config(), 300),
+        (config(), 300),
+        (column_config(), 300),
+    ] {
+        seed::for_each_seed(n, |s| {
+            let ops = generate(s, &history);
+            ddl += ops
+                .iter()
+                .filter(|o| matches!(o, nexdb_model::history::Op::AlterItems { .. }))
+                .count();
+            let expected = execute(&mut Model::new(), &ops);
+            let vfs = SimVfs::new(s);
+            let engine = Engine::create(Arc::new(vfs.clone()), cfg.clone()).unwrap();
+            let actual = execute(&mut common::EngineTarget::new(&engine), &ops);
+            for (i, (a, b)) in actual.iter().zip(&expected).enumerate() {
+                assert_eq!(a, b, "{:?} op {i}: {:?}", cfg.row_storage, ops[i]);
+            }
+            schema_changed += expected
+                .iter()
+                .filter(|r| {
+                    matches!(
+                        r,
+                        nexdb_model::history::OpResult::CommitFailed(Error::SchemaChanged { .. })
+                    )
+                })
+                .count();
+            let rows = engine.begin_read_only().scan(ITEMS).unwrap();
+            drop(engine);
+            let reopened = Engine::open(Arc::new(vfs), cfg.clone()).unwrap();
+            assert_eq!(
+                reopened.begin_read_only().scan(ITEMS).unwrap(),
+                rows,
+                "{:?}: rows after a reopen",
+                cfg.row_storage
+            );
+        });
+    }
+    if seed::env_seed().is_none() {
+        assert!(ddl > 100, "DDL ops: {ddl}");
+        assert!(
+            schema_changed > 10,
+            "SchemaChanged commits: {schema_changed}"
+        );
+    }
+}
+
 /// The same on the reference authority, which also leaves exactly one version per live row
 /// after a GC without pins (a physical effect the LSM leaves to its compactions).
 #[test]

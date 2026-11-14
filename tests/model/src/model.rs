@@ -99,31 +99,76 @@ impl Model {
             .take_while(move |e| e.version <= version)
     }
 
+    /// Table `table`'s newest definition at or below `version` (Phase 16: one entry per
+    /// definition).
     fn table_def(&self, version: CatalogVersion, table: TableId) -> Result<&TableDef> {
-        self.catalog_entries(version)
+        let entries: Vec<&CatalogEntry> = self.catalog_entries(version).collect();
+        entries
+            .into_iter()
+            .rev()
             .map(|e| &e.def)
             .find(|d| d.id == table)
             .ok_or(Error::UnknownTable { table })
     }
 
-    /// Committed rows of a table at `ts`, ignoring the catalog.
+    /// The table's definition at `ts`, if it exists then.
+    pub fn table_def_at(&self, table: TableId, ts: Timestamp) -> Option<TableDef> {
+        self.table_def(self.catalog_version_at(ts), table)
+            .ok()
+            .cloned()
+    }
+
+    /// Committed rows of a table at `ts`, as the definition at `ts` reads them (Phase 16:
+    /// rows stored before an `ADD COLUMN` read its default, a dropped slot `Null`).
     fn committed_at(&self, table: TableId, ts: Timestamp) -> BTreeMap<RowId, Row> {
         let Some(state) = self.tables.get(&table) else {
             return BTreeMap::new();
         };
+        let def = self.table_def(self.catalog_version_at(ts), table).ok();
         state
             .rows
             .iter()
             .filter_map(|(id, chain)| {
                 let visible = chain.iter().rev().find(|v| v.commit_ts <= ts)?;
-                visible.row.clone().map(|row| (*id, row))
+                let row = visible.row.as_ref()?;
+                Some((
+                    *id,
+                    def.map_or(row.clone(), |d| d.conform(row).into_owned()),
+                ))
             })
             .collect()
     }
 
+    /// Phase 16: `ADD`, `RENAME` or `DROP COLUMN` of `table` (auto-commit DDL). Consumes a
+    /// commit timestamp and a catalog version. The model does not know representations:
+    /// histories drop only columns no projection or index references.
+    ///
+    /// # Errors
+    ///
+    /// `UnknownTable`; `InvalidSchema` (as `TableDef::evolve`).
+    pub fn alter_table(
+        &mut self,
+        table: TableId,
+        change: &nexdb_core::SchemaChange,
+    ) -> Result<Timestamp> {
+        let latest = self.latest_catalog_version();
+        let commit_ts = self.visible_ts.next();
+        let version = latest.next();
+        let def = self
+            .table_def(latest, table)?
+            .evolve(change, commit_ts, version.get())?;
+        self.catalog.push(CatalogEntry {
+            commit_ts,
+            version,
+            def,
+        });
+        self.visible_ts = commit_ts;
+        Ok(commit_ts)
+    }
+
     /// Creates a table (auto-commit DDL). Consumes a commit timestamp.
     pub fn create_table(&mut self, input: TableDefInput) -> Result<(TableId, Timestamp)> {
-        let id = TableId::new(u32::try_from(self.catalog.len()).unwrap());
+        let id = TableId::new(u32::try_from(self.tables.len()).unwrap());
         let def = TableDef {
             id,
             name: input.name,
@@ -186,6 +231,7 @@ impl Model {
         ts: Timestamp,
     ) -> Result<Vec<(RowId, Timestamp, Row)>> {
         self.table_def(self.catalog_version_at(ts), table)?;
+        let def = self.table_def(self.catalog_version_at(ts), table)?;
         let Some(state) = self.tables.get(&table) else {
             return Ok(Vec::new());
         };
@@ -194,7 +240,8 @@ impl Model {
             .iter()
             .filter_map(|(id, chain)| {
                 let v = chain.iter().rev().find(|v| v.commit_ts <= ts)?;
-                v.row.clone().map(|row| (*id, v.commit_ts, row))
+                let row = v.row.as_ref()?;
+                Some((*id, v.commit_ts, def.conform(row).into_owned()))
             })
             .collect())
     }
@@ -258,6 +305,19 @@ impl Model {
                     table,
                     target: ConflictTarget::Key(key),
                 });
+            }
+        }
+
+        // Phase 16 (ADR 0020): a writer whose snapshot predates an ADD or DROP of a table it
+        // put rows into fails (after the conflict checks, as the engine).
+        let latest = self.latest_catalog_version();
+        for ((table, _), op) in &txn.writes {
+            if matches!(op, WriteOp::Delete) {
+                continue;
+            }
+            let def = self.table_def(latest, *table)?;
+            if def.evolution.shape_version > txn.snapshot.catalog_version.get() {
+                return Err(Error::SchemaChanged { table: *table });
             }
         }
 

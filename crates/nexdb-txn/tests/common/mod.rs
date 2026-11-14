@@ -151,6 +151,26 @@ impl<'e> HistoryTarget for EngineTarget<'e> {
     fn gc(&mut self) {
         self.engine.gc();
     }
+    fn table_def(&self, txn: &Txn<'e>, table: TableId) -> Option<nexdb_core::TableDef> {
+        txn.table_def(table).ok()
+    }
+    fn alter_table(
+        &mut self,
+        table: TableId,
+        change: &nexdb_core::SchemaChange,
+    ) -> Result<Timestamp, Error> {
+        use nexdb_core::SchemaChange;
+        match change {
+            SchemaChange::AddColumn { column, default } => self
+                .engine
+                .add_column(table, column.clone(), default.clone())
+                .map(|(_, ts)| ts),
+            SchemaChange::RenameColumn { column, name } => {
+                self.engine.rename_column(table, *column, name)
+            }
+            SchemaChange::DropColumn { column } => self.engine.drop_column(table, *column),
+        }
+    }
     fn create_items_projection(&mut self) {
         let columns = vec![ColumnId::ZERO, ColumnId::new(1), ColumnId::new(2)];
         self.engine
