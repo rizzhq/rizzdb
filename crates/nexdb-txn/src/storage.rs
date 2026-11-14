@@ -441,10 +441,10 @@ impl EngineInner {
         }
         // A table without an entry names its runs only at a checkpoint: request one once it
         // has `l0_trigger` uninstalled runs (run by the checkpoint task, no LSM lock held).
-        // Phase 16: likewise a table whose definition is not durable yet (its flushes stay
-        // uninstalled), or one with `l0_trigger` uninstalled runs.
-        if (!view.has_entry || view.schema_pending || view.uninstalled > 0)
-            && (view.uninstalled >= config.l0_trigger.max(1) || view.schema_pending)
+        // Phase 16: any table with `l0_trigger` uninstalled runs (an entry's flushes stay
+        // uninstalled while its definition is not durable), and a table whose definition is
+        // not durable yet.
+        if (view.uninstalled >= config.l0_trigger.max(1) || view.schema_pending)
             && !self
                 .lsm_env
                 .counters
