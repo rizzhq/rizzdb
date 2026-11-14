@@ -229,6 +229,12 @@ fn table_columns_scan(def: &TableDef, conjuncts: &[(ColumnId, CmpOp, Value)]) ->
     }
 }
 
+/// Phase 15: the full scan of `def` when nothing narrower answers: the table-columns scan of a
+/// column-primary table, the row store's full scan otherwise (one place for the rule).
+fn full_scan(def: &TableDef, conjuncts: &[(ColumnId, CmpOp, Value)]) -> Option<Scan> {
+    (def.storage == TableStorage::Column).then(|| table_columns_scan(def, conjuncts))
+}
+
 /// Plans a query by the rules, or by its forced path.
 pub fn plan(reader: &impl Reader, query: &Query) -> Result<Plan> {
     let table = reader.table_id(&query.table)?;
@@ -245,10 +251,8 @@ pub fn plan(reader: &impl Reader, query: &Query) -> Result<Plan> {
             index_scan(&indexes, &conjuncts).ok_or_else(|| unavailable(AccessPath::Index))?
         }
         Some(AccessPath::Column) => column_scan(&def, &projections, &needed, &conjuncts)
-            .or_else(|| {
-                // Phase 15: a column-primary table answers without a projection.
-                (def.storage == TableStorage::Column).then(|| table_columns_scan(&def, &conjuncts))
-            })
+            // Phase 15: a column-primary table answers without a projection.
+            .or_else(|| full_scan(&def, &conjuncts))
             .ok_or_else(|| unavailable(AccessPath::Column))?,
         Some(AccessPath::TableColumns) => table_columns_scan(&def, &conjuncts),
         None => match row_scan(&def, &conjuncts) {
@@ -258,13 +262,8 @@ pub fn plan(reader: &impl Reader, query: &Query) -> Result<Plan> {
             range @ Scan::RowRange { .. } if def.storage == TableStorage::Column => range,
             row => index_scan(&indexes, &conjuncts)
                 .or_else(|| column_scan(&def, &projections, &needed, &conjuncts))
-                .unwrap_or_else(|| {
-                    if def.storage == TableStorage::Column {
-                        table_columns_scan(&def, &conjuncts)
-                    } else {
-                        row
-                    }
-                }),
+                .or_else(|| full_scan(&def, &conjuncts))
+                .unwrap_or(row),
         },
     };
     let residual = residual(&def, bound.filter.as_ref(), &scan);
@@ -323,9 +322,7 @@ impl Plan {
         // Phase 15: a column-primary table falls back to its table-columns scan unless the key
         // answers (a point or a range).
         let scan = match row_scan(&self.def, &conjuncts) {
-            Scan::RowFull if self.def.storage == TableStorage::Column => {
-                table_columns_scan(&self.def, &conjuncts)
-            }
+            Scan::RowFull => full_scan(&self.def, &conjuncts).unwrap_or(Scan::RowFull),
             scan => scan,
         };
         Self {

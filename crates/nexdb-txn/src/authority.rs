@@ -426,6 +426,7 @@ struct ChunkedColumnScan<'a, A: Authority + ?Sized> {
 
 impl<A: Authority + ?Sized> ColumnScan for ChunkedColumnScan<'_, A> {
     fn next_chunk(&mut self, max: usize) -> Result<ColumnChunk> {
+        check_chunk_max(max)?;
         let mut out: Vec<nexdb_core::Column> = self
             .columns
             .iter()

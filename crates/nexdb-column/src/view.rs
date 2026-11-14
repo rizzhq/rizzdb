@@ -301,7 +301,11 @@ impl DeltaRoot {
     /// Every column of entry `entry` (a put of this root, from [`DeltaRoot::newest_at`],
     /// [`DeltaRoot::versions_of`] or a [`DeltaCursor`]) as values; a `Row` is built from them.
     pub fn values(&self, entry: u32) -> Vec<Value> {
-        self.values_unchecked(entry)
+        let i = entry as usize;
+        debug_assert!(self.put(i), "values of a put");
+        (0..self.segment.types().len())
+            .map(|c| self.value(c, i))
+            .collect()
     }
 
     /// Column `c` of entry `entry` (a put of this root) as a value: what a columnar scan reads,
@@ -309,14 +313,6 @@ impl DeltaRoot {
     pub fn value_of(&self, c: usize, entry: u32) -> Value {
         debug_assert!(self.put(entry as usize), "a value of a put");
         self.value(c, entry as usize)
-    }
-
-    fn values_unchecked(&self, entry: u32) -> Vec<Value> {
-        let i = entry as usize;
-        debug_assert!(self.put(i), "values of a put");
-        (0..self.segment.types().len())
-            .map(|c| self.value(c, i))
-            .collect()
     }
 
     /// Every entry of row `seq` with `ts > t0`, newest first: `(ts, None)` for a tombstone,
