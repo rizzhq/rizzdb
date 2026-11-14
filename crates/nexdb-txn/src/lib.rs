@@ -2150,7 +2150,7 @@ impl EngineInner {
     ///
     /// # Errors
     ///
-    /// As [`Engine::add_column`]; `InvalidSchema` for a dropped or unknown slot.
+    /// As [`Self::add_column`]; `InvalidSchema` for a dropped or unknown slot.
     pub fn rename_column(&self, table: TableId, column: ColumnId, name: &str) -> Result<Timestamp> {
         let change = nexdb_core::SchemaChange::RenameColumn {
             column,
@@ -2165,7 +2165,7 @@ impl EngineInner {
     ///
     /// # Errors
     ///
-    /// As [`Engine::rename_column`]; `ColumnInUse` if a projection or an index references it.
+    /// As [`Self::rename_column`]; `ColumnInUse` if a projection or an index references it.
     pub fn drop_column(&self, table: TableId, column: ColumnId) -> Result<Timestamp> {
         self.alter_table(table, nexdb_core::SchemaChange::DropColumn { column })
             .map(|(_, ts)| ts)
