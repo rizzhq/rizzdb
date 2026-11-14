@@ -1441,7 +1441,7 @@ pub fn write_fixture_derived_file(
             let values = def
                 .columns
                 .iter()
-                .map(|c| row.values()[c.index()].clone())
+                .map(|c| row.slot(&table.def, *c).clone())
                 .collect();
             (*id, values)
         })

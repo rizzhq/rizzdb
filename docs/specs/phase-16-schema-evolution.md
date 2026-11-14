@@ -518,7 +518,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry the trailer
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
 | 1 | Catalog: `Evolution`, `SchemaChange`, `evolve`, `conform`, `check_row`/`validate` changes, `CatalogChange::AlterTable` and codec tags 3–5, meta and history per version, store fixes, `Engine::{add,rename,drop}_column`, `SchemaChanged`, `ColumnInUse`, replay and open | Exit 1; unit tests of 2 (store, history, `SchemaChanged`) | — | Reviewed | commit "Phase 16 item 1"; review: commit "item 1 review fixes" |
-| 2a | Reading paths: `Txn` conform with stored `prev.len`, `Row::slot` at every positional site and the `check-disallowed.sh` rule, the `.tbl` reader, query binding (live slots, `SELECT *`, `table_columns_scan`), `ColumnInUse`, the reference authority; `columnar_tables` refuses `ADD` | Exit 3 (reference, row interface), 5 | 1 | Implemented | commit "Phase 16 item 2a" |
+| 2a | Reading paths: `Txn` conform with stored `prev.len`, `Row::slot` at every positional site and the `check-disallowed.sh` rule, the `.tbl` reader, query binding (live slots, `SELECT *`, `table_columns_scan`), `ColumnInUse`, the reference authority; `columnar_tables` refuses `ADD` | Exit 3 (reference, row interface), 5 | 1 | Reviewed | commit "Phase 16 item 2a"; review: commit "item 2a review fixes" |
 | 2b | LSM: `SchemaSnapshot`, `schema_changed` and `alter_table`, memtable generations, the durability rule (uninstalled installs, no nulling, the checkpoint request), column-format rule changes (C2, zones, charge, C8, C13, writer block closing, missing-slot defaults in `colscan`) | Exit 3 (LSM, column), 6 (the must-fail crash test) | 2a | Pending | |
 | 3 | Data removal: `Compaction::dropped`, the horizon rule, `Engine::lsm_compact_all` | Exit 4 (functional) | 2b | Pending | |
 | 4 | Model and suites: DDL ops in the model and history generator (rename any column, drop `payload` or a column added earlier: the history's projection and index use id, category, value), the differential suites (txn, query, index), crash at every operation, the crash loop's DDL steps, `work_bound` with DDL, mixed storages | Exit 2, 6 (SimVfs), 7 | 2b, 3 | Pending | |
@@ -596,5 +596,14 @@ use and a second `clippy.toml` the fixture cannot count).
 | 1 | agent code review | 8 (low) the engine repeats `validate_alter`'s checks | Not changed: the engine returns typed errors (`ColumnInUse`); the durable layer re-validates every record, as for every DDL |
 | 1 | agent code review | 9 (low) a change is evolved three times per record | Not changed: DDL is rare; the copies are of one definition |
 | 1 | agent code review | 10 (low) `changes_shape` and `accepts_null` unused | Fixed: `evolve` and `check_row` use them |
+| 2a | agent code review | 1 (high) the slot-read check stopped at a file's first `#[cfg(test)]` item (a `use`, an `impl`), skipping most production code | Fixed (commit "item 2a review fixes"): only an inline test module ends the check; one marker moved onto its line |
+| 2a | agent code review | 2 (medium) the derived-file checks of `testing.rs` and `write_fixture_derived_file` projected stored rows positionally | Fixed: `Row::slot` with the table's definition |
+| 2a | agent code review | 3 (medium) `scan_chunk` cloned every row before conforming | Fixed: `Conformer::in_place` replaces only short or dropped rows |
+| 2a | agent code review | 4 (medium) `get` took the store lock twice per row | Fixed: the conformer comes from the same `resolve` |
+| 2a | agent code review | 5 (low) index rechecks conform whole rows | Not changed: allocation only for rows stored before an `ADD`; one mechanism in `Txn` |
+| 2a | agent code review | 6 (low) dropped slots are decoded before being nulled; the override loop ran per candidate | Partly: the loop runs only when a slot is dropped (`any_dropped`); not decoding dropped slots is left to item 2b's column-format work |
+| 2a | agent code review | 7 (medium) no test of the LSM read paths | Fixed: `DROP` on an LSM table (runs and memtable, appended filter column) |
+| 2a | agent code review | 8 (low) `slot_id` and a `types` list in `ChunkedColumnScan` | Fixed: it keeps the `ColumnId`s and reads types from its definition |
+| 2a | agent code review | 9 (low) several mechanisms for what a slot reads | Not changed: representations reference live slots only, so `get_or` with their creation default is exact; `Row::slot` where a definition is at hand |
 
 ## Retro

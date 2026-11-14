@@ -94,6 +94,8 @@ pub(crate) struct LsmColumnScan {
     /// Phase 16, per entry of `slots`: whether the reader's definition drops the slot (it reads
     /// `Null`), and the slot's default (what a stored row too short to hold it reads).
     reads: Vec<(bool, Value)>,
+    /// Whether any entry of `reads` is dropped (the override runs only then).
+    any_dropped: bool,
     sources: Vec<Source>,
     stats: ColumnScanStats,
     sink: Box<dyn Fn(ColumnScanStats) + Send>,
@@ -124,7 +126,7 @@ impl LsmColumnScan {
             });
             (k, r)
         });
-        let reads = slots
+        let reads: Vec<(bool, Value)> = slots
             .iter()
             .map(|c| {
                 let id = nexdb_core::ColumnId::new(u16::try_from(*c).expect("slots fit u16"));
@@ -174,6 +176,7 @@ impl LsmColumnScan {
             columns: columns.len(),
             slots,
             filter,
+            any_dropped: reads.iter().any(|(dropped, _)| *dropped),
             reads,
             sources,
             stats: ColumnScanStats::default(),
@@ -348,6 +351,7 @@ impl LsmColumnScan {
             specs,
             stats,
             reads,
+            any_dropped,
             ..
         } = self;
         let out = match &mut sources[i] {
@@ -408,7 +412,9 @@ impl LsmColumnScan {
         // Phase 16: a slot the reader's definition drops reads `Null` (stored rows and blocks
         // written before the drop still hold its values).
         let mut out = out;
-        if let Candidate::Values(values) = &mut out {
+        if let Candidate::Values(values) = &mut out
+            && *any_dropped
+        {
             for (v, (dropped, _)) in values.iter_mut().zip(reads.iter()) {
                 if *dropped {
                     *v = Value::Null;

@@ -1932,8 +1932,8 @@ impl Txn<'_> {
             .range((table, RowId::new(PartitionId::ZERO, 0))..)
             .take_while(|((t, _), _)| *t == table)
             .filter_map(|((_, id), op)| match op {
-                // slot: own rows have the snapshot's slot count
                 WriteOp::Insert(row) | WriteOp::Update(row, _)
+                    // slot: own rows have the snapshot's slot count
                     if row.values()[column] == *value =>
                 {
                     Some((*id, row))

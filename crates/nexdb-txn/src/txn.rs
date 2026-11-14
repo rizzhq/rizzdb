@@ -385,14 +385,9 @@ impl<'e> Txn<'e> {
         }
         let max = max.min(self.engine.work_batch());
         self.guarded(Some(t), || {
-            let ((), authority) = self.resolve(t, |_| Ok(()))?;
-            let conform = self.conformer(t)?;
+            let (conform, authority) = self.resolve(t, |def| Ok(Conformer::of(def)))?;
             let mut chunk = authority.scan_chunk(self.snapshot.read_ts, after, max)?;
-            if conform.0.is_some() {
-                for (_, _, row) in &mut chunk.rows {
-                    *row = conform.row(row.clone());
-                }
-            }
+            conform.in_place(&mut chunk.rows);
             Ok(chunk)
         })
     }
@@ -565,19 +560,21 @@ impl<'e> Txn<'e> {
     pub(crate) fn conformer(&self, t: TableId) -> Result<Conformer> {
         let store = self.engine.store_read();
         let def = store.catalog.table_def(self.snapshot.catalog_version, t)?;
-        Ok(Conformer(
-            (def.evolution != nexdb_core::Evolution::default()).then(|| def.clone()),
-        ))
+        Ok(Conformer::of(def))
     }
 
     /// The overlaid row with this id.
-    fn overlaid(&self, authority: &dyn Authority, t: TableId, id: RowId) -> Result<Option<Row>> {
+    fn overlaid(
+        &self,
+        authority: &dyn Authority,
+        t: TableId,
+        id: RowId,
+        conform: &Conformer,
+    ) -> Result<Option<Row>> {
         match self.writes.get(&(t, id)) {
             Some(WriteOp::Insert(row) | WriteOp::Update(row, _)) => Ok(Some(row.clone())),
             Some(WriteOp::Delete(..)) => Ok(None),
-            None => Ok(self
-                .conformer(t)?
-                .opt(authority.get(self.snapshot.read_ts, id)?)),
+            None => Ok(conform.opt(authority.get(self.snapshot.read_ts, id)?)),
         }
     }
 
@@ -658,8 +655,8 @@ impl<'e> Txn<'e> {
 
     /// The overlaid row with this id.
     fn get_unguarded(&self, t: TableId, id: RowId) -> Result<Option<Row>> {
-        let ((), authority) = self.resolve(t, |_| Ok(()))?;
-        self.overlaid(&*authority, t, id)
+        let (conform, authority) = self.resolve(t, |def| Ok(Conformer::of(def)))?;
+        self.overlaid(&*authority, t, id, &conform)
     }
 
     /// The overlaid row with this primary key.
@@ -1402,6 +1399,21 @@ mod loom_tests {
 pub(crate) struct Conformer(Option<nexdb_core::TableDef>);
 
 impl Conformer {
+    /// The conformer of `def` (a snapshot's definition).
+    pub(crate) fn of(def: &nexdb_core::TableDef) -> Self {
+        Self((def.evolution != nexdb_core::Evolution::default()).then(|| def.clone()))
+    }
+
+    /// Conforms the rows of a chunk in place (no copy of a conforming row).
+    pub(crate) fn in_place(&self, rows: &mut [(RowId, Timestamp, Row)]) {
+        let Some(def) = &self.0 else { return };
+        for (_, _, row) in rows {
+            if let std::borrow::Cow::Owned(r) = def.conform(row) {
+                *row = r;
+            }
+        }
+    }
+
     /// `row` as the snapshot reads it.
     pub(crate) fn row(&self, row: Row) -> Row {
         match &self.0 {
