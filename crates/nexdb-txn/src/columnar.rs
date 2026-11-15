@@ -1,6 +1,6 @@
 //! The append-only columnar **test** authority (Phase 8 spec, "Columnar test authority"): a
 //! second [`Authority`] implementation that validates the trait. Selected per table by
-//! `EngineConfig::columnar_tables`; test-only and not persisted (recovery must use the same
+//! `TestHooks::columnar_tables`; test-only and not persisted (recovery must use the same
 //! configuration).
 //!
 //! Rows are stored as typed column chunks (`Dict` for text over an append-only dictionary), a
@@ -95,7 +95,7 @@ pub(crate) struct AppendOnlyColumnar {
     /// The engine's lock statistics (ADR 0019).
     locks: std::sync::Arc<LockStats>,
     next_sequence: AtomicU64,
-    /// Keys walked per lock hold by `scan_key_range` (`EngineConfig::work_batch`).
+    /// Keys walked per lock hold by `scan_key_range` (`TestHooks::work_batch`).
     batch: usize,
     /// `created_at` (the table file's header).
     created_at: Timestamp,

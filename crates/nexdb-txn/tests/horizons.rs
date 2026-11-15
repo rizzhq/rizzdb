@@ -9,7 +9,7 @@ use nexdb_core::{
     ColumnDef, ColumnId, DataType, Error, Row, RowId, TableDefInput, TableId, Timestamp, Value,
 };
 use nexdb_log::SimVfs;
-use nexdb_txn::{Engine, EngineConfig, Horizons, PinPolicy, RetentionBudget, SimClock};
+use nexdb_txn::{Engine, EngineConfig, Horizons, PinPolicy, RetentionBudget, SimClock, TestHooks};
 
 fn kv() -> TableDefInput {
     TableDefInput {
@@ -397,7 +397,10 @@ fn protected_holder_blocks_revocation_above_it() {
 fn gc_of_a_hot_row_is_bounded_per_hold() {
     let (e, t) = engine_with(reference(EngineConfig {
         lock_stats: true,
-        work_batch: 7,
+        test: TestHooks {
+            work_batch: 7,
+            ..TestHooks::default()
+        },
         ..EngineConfig::default()
     }));
     let mut tx = e.begin();

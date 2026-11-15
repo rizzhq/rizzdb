@@ -200,6 +200,25 @@ None.
    v1 manifest), and `recovery_v2::the_pre_replay_lease_is_written_once_before_replay` (its
    upgrade-path assertion removed).
 
+### Item 2 (`TestHooks`)
+
+1. `TestHooks` is defined beside `EngineConfig` in `lib.rs` (item 3 moves both to
+   `config.rs`); the moved fields keep their types and doc comments, the per-field
+   `#[doc(hidden)]` became one on the struct and one on `EngineConfig::test`. `Debug` prints
+   `test` as a nested struct.
+2. 53 struct literals in 26 files were rewritten mechanically (brace-aware script) and 44 field
+   accesses fixed from the compiler's spans (fewer sites than the spec's estimate of 240:
+   many tests share helper configs). A literal whose
+   base is not `EngineConfig::default()` (17 sites, for example `..config()`) takes
+   `..<base>.test` so the helper's own hooks are kept; the base expression is evaluated twice
+   there (all are pure config constructors).
+3. Doc references `EngineConfig::<hook>` became `TestHooks::<hook>`.
+4. Pre-existing, not changed by this phase: seed 17857026862760873245 of
+   `nexdb-txn::differential representations_load_after_crash` runs about 11 minutes (a
+   commit after the simulated halt waits in LSM write admission in slices until storage
+   progresses) and is killed by nextest's slow-test termination in a full run. It behaves the
+   same at `c8873ea` (passes after 660 s).
+
 ## Review log
 
 | Item | Source | Finding | Resolution |

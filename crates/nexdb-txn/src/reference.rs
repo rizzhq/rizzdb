@@ -262,7 +262,7 @@ pub(crate) struct RefAuthority {
     locks: std::sync::Arc<LockStats>,
     /// Next `RowId` sequence; `fetch_add` without the lock.
     next_sequence: AtomicU64,
-    /// Keys walked per lock hold by `scan_key_range` (`EngineConfig::work_batch`).
+    /// Keys walked per lock hold by `scan_key_range` (`TestHooks::work_batch`).
     batch: usize,
     /// Debug-asserts the row-level record rules in `apply` (off only in the shadow validator
     /// test, which commits a record breaking them on purpose).

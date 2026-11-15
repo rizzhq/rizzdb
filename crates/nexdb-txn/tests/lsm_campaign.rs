@@ -19,7 +19,7 @@ use nexdb_log::manifest::{LsmEntry, TableComponent};
 use nexdb_log::{DurableConfig, SimVfs, Vfs};
 use nexdb_model::history::{HistoryConfig, execute, generate};
 use nexdb_model::{Model, seed};
-use nexdb_txn::{Engine, EngineConfig, EngineInner, LsmConfig, RowStorage};
+use nexdb_txn::{Engine, EngineConfig, EngineInner, LsmConfig, RowStorage, TestHooks};
 
 fn table(name: &str) -> TableDefInput {
     TableDefInput {
@@ -46,7 +46,6 @@ fn row(k: i64, v: &str) -> Row {
 
 fn config(storage: RowStorage) -> EngineConfig {
     EngineConfig {
-        work_batch: 3,
         row_storage: storage,
         durable: DurableConfig {
             segment_size: 1_024,
@@ -60,6 +59,10 @@ fn config(storage: RowStorage) -> EngineConfig {
             l0_trigger: 2,
             memtable_bytes: Some(1 << 20),
             ..LsmConfig::default()
+        },
+        test: TestHooks {
+            work_batch: 3,
+            ..TestHooks::default()
         },
         ..EngineConfig::default()
     }

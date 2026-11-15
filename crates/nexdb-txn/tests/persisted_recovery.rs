@@ -20,7 +20,9 @@ use nexdb_core::{
 use nexdb_log::files::{FileRef, file_name};
 use nexdb_log::manifest::{DerivedEntry, DerivedState, RepKey};
 use nexdb_log::{DurableConfig, SimVfs, Vfs};
-use nexdb_txn::{Engine, EngineConfig, EngineInner, Lifecycle, LsmConfig, RepId, RowStorage};
+use nexdb_txn::{
+    Engine, EngineConfig, EngineInner, Lifecycle, LsmConfig, RepId, RowStorage, TestHooks,
+};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
@@ -429,13 +431,13 @@ fn every_fallback_rebuilds_with_its_reason_and_the_open_succeeds() {
                 vfs.overwrite(&n, bytes);
             }
             Break::Missing(key) => vfs.remove(&name(key, entry(key).file)).unwrap(),
-            Break::ReplayPanic(rep) => cfg.inject_rep_panic = Some((rep, tail)),
+            Break::ReplayPanic(rep) => cfg.test.inject_rep_panic = Some((rep, tail)),
             _ => {}
         }
         let faults = nexdb_txn::testing::ReadFaults::new("t");
         if matches!(case, Break::SettleReadError) {
             faults.fail_reads(true);
-            cfg.read_faults = Some(faults.clone());
+            cfg.test.read_faults = Some(faults.clone());
         }
         let e = Engine::open(shared(&vfs), cfg).unwrap();
         faults.fail_reads(false);
@@ -532,7 +534,10 @@ fn load_representations_off_rebuilds_everything() {
     let model = rows(&e, t);
     drop(e);
     let cfg = EngineConfig {
-        load_representations: false,
+        test: TestHooks {
+            load_representations: false,
+            ..config(RowStorage::Lsm).test
+        },
         ..config(RowStorage::Lsm)
     };
     let e = Engine::open(shared(&vfs), cfg).unwrap();
@@ -664,7 +669,7 @@ fn a_raise_across_incarnations_is_a_write_and_reloads_equal() {
     let run = |inject: Option<Timestamp>| {
         let vfs = SimVfs::new(18);
         let mut cfg = config(RowStorage::Reference);
-        cfg.inject_rep_panic = inject.map(|ts| (RepId::Projection(P), ts));
+        cfg.test.inject_rep_panic = inject.map(|ts| (RepId::Projection(P), ts));
         let (e, t, u) = fixture(&vfs, cfg);
         attach(&e);
         e.checkpoint().unwrap();
@@ -711,8 +716,11 @@ fn representations_load_across_reopens_like_a_rebuilt_engine() {
         let storage =
             [RowStorage::Lsm, RowStorage::Reference, RowStorage::Column][seed as usize % 3];
         let cfg = EngineConfig {
-            work_batch: 4,
             block_rows: 4,
+            test: TestHooks {
+                work_batch: 4,
+                ..config(storage).test
+            },
             ..config(storage)
         };
         let mut vfs = SimVfs::new(seed);
@@ -828,7 +836,10 @@ fn representations_load_across_reopens_like_a_rebuilt_engine() {
                     let rebuilt = Engine::open(
                         shared(&copy),
                         EngineConfig {
-                            load_representations: false,
+                            test: TestHooks {
+                                load_representations: false,
+                                ..cfg.clone().test
+                            },
                             ..cfg.clone()
                         },
                     )

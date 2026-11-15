@@ -321,7 +321,7 @@ fn a_raise_across_a_disconnect_and_rebuild_is_a_write() {
     let run = |inject: Option<Timestamp>| {
         let vfs = SimVfs::new(5);
         let mut cfg = config(64 << 20);
-        cfg.inject_rep_panic = inject.map(|ts| (RepId::Projection(P), ts));
+        cfg.test.inject_rep_panic = inject.map(|ts| (RepId::Projection(P), ts));
         let (e, t, u) = fixture(&vfs, cfg);
         attach(&e);
         e.checkpoint().unwrap();
@@ -416,7 +416,7 @@ fn a_disconnected_representation_releases_the_wal() {
     let run = |inject: Option<Timestamp>| {
         let vfs = SimVfs::new(7);
         let mut cfg = config(64 << 20);
-        cfg.inject_rep_panic = inject.map(|ts| (RepId::Projection(P), ts));
+        cfg.test.inject_rep_panic = inject.map(|ts| (RepId::Projection(P), ts));
         let (e, t, _u) = fixture_without_index(&vfs, cfg);
         attach(&e);
         e.checkpoint().unwrap();

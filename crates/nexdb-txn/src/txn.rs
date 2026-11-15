@@ -791,7 +791,7 @@ impl<'e> Txn<'e> {
         let committed = authority
             .key_owner(self.snapshot.read_ts, key)?
             .filter(|id| !self.writes.contains_key(&(t, *id)))
-            .filter(|_| !self.engine.config.break_uniqueness);
+            .filter(|_| !self.engine.config.test.break_uniqueness);
         let own = self
             .writes
             .range((t, RowId::new(PartitionId::ZERO, 0))..)
@@ -1109,7 +1109,10 @@ impl<'e> Txn<'e> {
         prune_then_check_liveness(
             &mut section.conflicts,
             &engine.conflict_horizon,
-            crate::conflict::prune_budget(engine.config.conflict_prune_batch, self.writes.len()),
+            crate::conflict::prune_budget(
+                engine.config.test.conflict_prune_batch,
+                self.writes.len(),
+            ),
             || self.enter(),
         )?;
         // Step 4: validation against the recent-change table (ADR 0017), row conflicts first,
@@ -1210,7 +1213,7 @@ impl<'e> Txn<'e> {
             commit_ts,
             |store| {
                 assert!(
-                    engine.config.inject_authority_panic != Some(commit_ts),
+                    engine.config.test.inject_authority_panic != Some(commit_ts),
                     "injected authority panic"
                 );
                 if let Record::Commit(c) = &record {

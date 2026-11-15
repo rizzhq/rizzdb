@@ -14,7 +14,7 @@ use nexdb_core::{
 use nexdb_log::{DurableConfig, SimVfs};
 use nexdb_model::history::{HistoryConfig, ITEMS, OpResult, execute, generate};
 use nexdb_model::{Model, seed};
-use nexdb_txn::{Engine, EngineConfig};
+use nexdb_txn::{Engine, EngineConfig, TestHooks};
 
 fn config(columnar: &[&str]) -> EngineConfig {
     EngineConfig {
@@ -25,7 +25,10 @@ fn config(columnar: &[&str]) -> EngineConfig {
         },
         stream_capacity: 8,
         block_rows: 4,
-        columnar_tables: columnar.iter().map(|s| (*s).to_owned()).collect(),
+        test: TestHooks {
+            columnar_tables: columnar.iter().map(|s| (*s).to_owned()).collect(),
+            ..TestHooks::default()
+        },
         ..EngineConfig::default()
     }
 }

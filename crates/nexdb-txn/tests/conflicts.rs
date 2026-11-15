@@ -19,7 +19,7 @@ use nexdb_core::{ConflictTarget, Error, Row, RowId, TableDefInput, TableId, Valu
 use nexdb_log::{DurableConfig, SimVfs};
 use nexdb_model::history::{HistoryTarget, RowSpec, items_table};
 use nexdb_model::{Model, ModelTxn, seed};
-use nexdb_txn::{Engine, EngineConfig, Txn};
+use nexdb_txn::{Engine, EngineConfig, TestHooks, Txn};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
@@ -50,7 +50,12 @@ fn config(variant: Variant) -> EngineConfig {
         ..EngineConfig::default()
     };
     EngineConfig {
-        conflict_prune_batch: variant.prune_batch.unwrap_or(config.conflict_prune_batch),
+        test: TestHooks {
+            conflict_prune_batch: variant
+                .prune_batch
+                .unwrap_or(config.test.conflict_prune_batch),
+            ..config.test
+        },
         ..config
     }
 }

@@ -231,7 +231,7 @@ impl Drop for ShadowValidator {
 }
 
 /// **Test only:** read-error injection for one table (Phase 13b item 1, "a test authority that
-/// fails a read"). Set as [`crate::EngineConfig::read_faults`]: the engine wraps the named
+/// fails a read"). Set as `TestHooks::read_faults`: the engine wraps the named
 /// table's authority (at creation and at recovery) in an authority that delegates everything
 /// and, while armed, fails every read (`get`, `get_by_key`, `key_owner`, `scan_chunk`,
 /// `scan_key_range`, `retained_values`, and `write_checkpoint`, which reads) with

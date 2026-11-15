@@ -13,7 +13,7 @@ use nexdb_core::{
 use nexdb_log::{DurableConfig, SimVfs};
 use nexdb_model::Model;
 use nexdb_model::history::{HistoryConfig, execute, generate};
-use nexdb_txn::{Engine, EngineConfig};
+use nexdb_txn::{Engine, EngineConfig, TestHooks};
 
 fn kv(name: &str) -> TableDefInput {
     TableDefInput {
@@ -694,7 +694,10 @@ fn chunked_reads_respect_work_batch() {
         Arc::new(SimVfs::new(1)),
         EngineConfig {
             lock_stats: true,
-            work_batch: 7,
+            test: TestHooks {
+                work_batch: 7,
+                ..reference().test
+            },
             ..reference()
         },
     )
@@ -737,7 +740,10 @@ fn gc_steps_respect_work_batch() {
         Arc::new(SimVfs::new(1)),
         EngineConfig {
             lock_stats: true,
-            work_batch: 7,
+            test: TestHooks {
+                work_batch: 7,
+                ..reference().test
+            },
             ..reference()
         },
     )

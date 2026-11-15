@@ -17,6 +17,7 @@ use nexdb_log::{DurableConfig, SimVfs, Vfs};
 use nexdb_txn::testing::ReadFaults;
 use nexdb_txn::{
     Engine, EngineConfig, EngineInner, Executor, LsmConfig, RowStorage, SimClock, Step, TaskHandle,
+    TestHooks,
 };
 
 type Task = Box<dyn FnMut() -> Step + Send>;
@@ -75,7 +76,6 @@ fn row(k: i64) -> Row {
 
 fn config(memtable: usize) -> EngineConfig {
     EngineConfig {
-        work_batch: 3,
         row_storage: RowStorage::Lsm,
         durable: DurableConfig {
             segment_size: 1_024,
@@ -89,6 +89,10 @@ fn config(memtable: usize) -> EngineConfig {
             l0_trigger: 2,
             memtable_bytes: Some(memtable),
             ..LsmConfig::default()
+        },
+        test: TestHooks {
+            work_batch: 3,
+            ..TestHooks::default()
         },
         ..EngineConfig::default()
     }
@@ -895,7 +899,7 @@ fn the_lost_run_scenario_crashed_at_every_operation_of_the_naming_checkpoint() {
 fn a_failed_checkpoint_retires_no_durably_installed_run() {
     let faults = ReadFaults::new("z");
     let mut cfg = config(1 << 20);
-    cfg.read_faults = Some(faults.clone());
+    cfg.test.read_faults = Some(faults.clone());
     let vfs = SimVfs::new(14);
     let e = Engine::create(shared(&vfs), cfg.clone()).unwrap();
     let (t, _) = e.create_table(table("t")).unwrap();
@@ -938,7 +942,7 @@ fn a_failed_checkpoint_retires_no_durably_installed_run() {
 fn a_failed_checkpoint_leaves_an_entry_less_tables_runs_uninstalled() {
     let faults = ReadFaults::new("z");
     let mut cfg = config(1 << 20);
-    cfg.read_faults = Some(faults.clone());
+    cfg.test.read_faults = Some(faults.clone());
     let vfs = SimVfs::new(15);
     let e = Engine::create(shared(&vfs), cfg.clone()).unwrap();
     let (z, _) = e.create_table(table("a")).unwrap(); // placeholder id 0
@@ -1049,7 +1053,7 @@ fn a_failing_checkpoint_task_backs_off() {
     let faults = ReadFaults::new("z");
     let mut cfg = config(1 << 20);
     cfg.clock = clock.clone();
-    cfg.read_faults = Some(faults.clone());
+    cfg.test.read_faults = Some(faults.clone());
     cfg.rebuild_backoff = Duration::from_millis(10);
     cfg.lsm.checkpoint_wal_bytes = 1;
     let e = Engine::create(Arc::new(SimVfs::new(23)), cfg).unwrap();

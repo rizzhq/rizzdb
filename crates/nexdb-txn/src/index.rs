@@ -1547,7 +1547,7 @@ impl EngineInner {
         let build = IndexBuild {
             shared: shared.clone(),
             stats: self.index_stats.clone(),
-            limit: self.config.max_index_codes,
+            limit: self.config.test.max_index_codes,
         };
         if self.handover_step(&build) == crate::Step::Progress {
             return true;
@@ -2168,7 +2168,10 @@ mod tests {
     fn engine(work_batch: usize) -> Engine {
         engine_with(EngineConfig {
             stream_capacity: 8,
-            work_batch,
+            test: crate::TestHooks {
+                work_batch,
+                ..crate::TestHooks::default()
+            },
             ..EngineConfig::default()
         })
     }
@@ -2624,7 +2627,10 @@ mod tests {
     fn exhausted_value_codes_disconnect_the_index() {
         crate::synchronous::testing::quiet_injected_panics();
         let e = engine_with(EngineConfig {
-            max_index_codes: 4,
+            test: crate::TestHooks {
+                max_index_codes: 4,
+                ..crate::TestHooks::default()
+            },
             ..EngineConfig::default()
         });
         attach(&e);
@@ -2735,7 +2741,10 @@ mod tests {
         let faults = crate::testing::ReadFaults::new("t");
         let e = engine_with(EngineConfig {
             stream_capacity: 8,
-            read_faults: Some(faults.clone()),
+            test: crate::TestHooks {
+                read_faults: Some(faults.clone()),
+                ..crate::TestHooks::default()
+            },
             ..EngineConfig::default()
         });
         put(&e, 1, 0);
@@ -2794,7 +2803,10 @@ mod tests {
         let clock = crate::SimClock::new();
         let e = engine_with(EngineConfig {
             clock: clock.clone(),
-            inject_rep_panic: Some((RepId::Index(I), Timestamp::new(6))),
+            test: crate::TestHooks {
+                inject_rep_panic: Some((RepId::Index(I), Timestamp::new(6))),
+                ..crate::TestHooks::default()
+            },
             ..EngineConfig::default()
         });
         put(&e, 1, 0);

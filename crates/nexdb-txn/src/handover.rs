@@ -612,7 +612,10 @@ mod tests {
     #[test]
     fn concurrent_commits_during_a_build_are_neither_lost_nor_doubled() {
         let e = engine(EngineConfig {
-            work_batch: 3,
+            test: crate::TestHooks {
+                work_batch: 3,
+                ..crate::TestHooks::default()
+            },
             ..EngineConfig::default()
         });
         let _hold = e.begin_read_only(); // keeps every snapshot readable
@@ -669,7 +672,10 @@ mod tests {
     #[test]
     fn an_attach_with_a_long_queue_is_retried() {
         let e = engine(EngineConfig {
-            work_batch: 3,
+            test: crate::TestHooks {
+                work_batch: 3,
+                ..crate::TestHooks::default()
+            },
             ..EngineConfig::default()
         });
         let _hold = e.begin_read_only(); // keeps every snapshot readable
@@ -719,7 +725,10 @@ mod tests {
     #[test]
     fn the_third_attach_attempt_applies_a_queue_within_the_cap() {
         let e = engine(EngineConfig {
-            work_batch: 3,
+            test: crate::TestHooks {
+                work_batch: 3,
+                ..crate::TestHooks::default()
+            },
             ..EngineConfig::default()
         });
         let _hold = e.begin_read_only(); // keeps every snapshot readable
@@ -750,8 +759,11 @@ mod tests {
     fn an_attach_queue_over_the_cap_restarts_the_handover() {
         let clock = SimClock::new();
         let e = engine(EngineConfig {
-            work_batch: 3,
             clock: clock.clone(),
+            test: crate::TestHooks {
+                work_batch: 3,
+                ..crate::TestHooks::default()
+            },
             ..EngineConfig::default()
         });
         let _hold = e.begin_read_only(); // keeps every snapshot readable
@@ -897,7 +909,10 @@ mod tests {
         let clock = SimClock::new();
         let e = engine(EngineConfig {
             clock: clock.clone(),
-            inject_rep_panic: Some((rep(), Timestamp::new(3))),
+            test: crate::TestHooks {
+                inject_rep_panic: Some((rep(), Timestamp::new(3))),
+                ..crate::TestHooks::default()
+            },
             ..EngineConfig::default()
         });
         let _hold = e.begin_read_only(); // keeps every snapshot readable

@@ -932,7 +932,7 @@ pub(crate) struct LsmAuthority {
     config: LsmConfig,
     env: std::sync::Arc<LsmEnv>,
     locks: std::sync::Arc<LockStats>,
-    /// Keys per root load in `scan_key_range` (`EngineConfig::work_batch`).
+    /// Keys per root load in `scan_key_range` (`TestHooks::work_batch`).
     batch: usize,
     chunk_entries: usize,
     /// Allocator of `RowId` sequences.

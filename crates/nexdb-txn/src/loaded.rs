@@ -140,7 +140,7 @@ pub(crate) fn load(
                 report.rebuilt.push((key, "rebuild-required".to_owned()));
                 continue;
             }
-            DerivedState::Persisted(_) if !config.load_representations => {
+            DerivedState::Persisted(_) if !config.test.load_representations => {
                 report.rebuilt.push((
                     key,
                     "rebuild-required (load_representations off)".to_owned(),
@@ -211,7 +211,7 @@ fn load_one(
     file: FileRef,
     replay_from: Timestamp,
 ) -> Result<LoadedRep> {
-    let work_batch = config.work_batch.max(1);
+    let work_batch = config.test.work_batch.max(1);
     match key {
         RepKey::Projection(p) => {
             let (def, _) = &catalog.projections[&p];
@@ -241,7 +241,7 @@ fn load_one(
                 data_type: table.columns[def.column.index()].data_type,
                 column_slots: u32::try_from(table.columns.len()).unwrap_or(u32::MAX),
                 replay_from,
-                max_codes: config.max_index_codes,
+                max_codes: config.test.max_index_codes,
             };
             let (writer, header) = LoadedIndexWriter::from_file(
                 states.indexes[&i].clone(),
@@ -365,7 +365,7 @@ pub(crate) fn end_replay(
                 let settled = (*w).settle(
                     &*authority(l.table),
                     visible_ts,
-                    config.work_batch.max(1),
+                    config.test.work_batch.max(1),
                     SettlePath::Auto,
                 );
                 report.settle_nanos += nanos(started);

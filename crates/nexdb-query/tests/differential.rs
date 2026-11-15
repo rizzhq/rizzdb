@@ -20,7 +20,7 @@ use nexdb_log::{DurableConfig, SimVfs};
 use nexdb_model::history::{HistoryConfig, OpResult, execute, generate, result_matches};
 use nexdb_model::{Model, seed};
 use nexdb_query::execute_traced;
-use nexdb_txn::{Engine, EngineConfig, Txn};
+use nexdb_txn::{Engine, EngineConfig, TestHooks, Txn};
 
 #[derive(Debug, Default, Clone, Copy)]
 struct PathCounts {
@@ -370,7 +370,10 @@ fn queries_match_the_reference_on_the_columnar_authority() {
         let ops = generate(s, &cfg);
         let expected = execute(&mut Model::new(), &ops);
         let engine_config = EngineConfig {
-            columnar_tables: vec![nexdb_model::history::ITEMS.to_owned()],
+            test: TestHooks {
+                columnar_tables: vec![nexdb_model::history::ITEMS.to_owned()],
+                ..config().test
+            },
             ..config()
         };
         let engine = Engine::create(Arc::new(SimVfs::new(s)), engine_config).unwrap();

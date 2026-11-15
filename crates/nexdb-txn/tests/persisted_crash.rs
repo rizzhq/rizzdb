@@ -21,7 +21,7 @@ use nexdb_core::{
 };
 use nexdb_log::manifest::{DerivedState, RepKey, TableComponent};
 use nexdb_log::{DurableConfig, SimVfs, Vfs};
-use nexdb_txn::{Engine, EngineConfig, EngineInner, LsmConfig, RepId, RowStorage};
+use nexdb_txn::{Engine, EngineConfig, EngineInner, LsmConfig, RepId, RowStorage, TestHooks};
 
 const WAIT: Duration = Duration::from_secs(10);
 const P: ProjectionId = ProjectionId::ZERO;
@@ -51,7 +51,6 @@ fn row(k: i64, v: i64) -> Row {
 /// checkpoint reads in many chunks) and an optional injected representation panic.
 fn config(inject: Option<(RepId, Timestamp)>) -> EngineConfig {
     EngineConfig {
-        work_batch: 16,
         row_storage: RowStorage::Lsm,
         durable: DurableConfig {
             segment_size: 1_024,
@@ -65,7 +64,11 @@ fn config(inject: Option<(RepId, Timestamp)>) -> EngineConfig {
             checkpoint_wal_bytes: 64 << 20,
             ..LsmConfig::default()
         },
-        inject_rep_panic: inject,
+        test: TestHooks {
+            work_batch: 16,
+            inject_rep_panic: inject,
+            ..TestHooks::default()
+        },
         ..EngineConfig::default()
     }
 }

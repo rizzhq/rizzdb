@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use nexdb_core::{ColumnDef, ColumnId, DataType, Error, Row, RowId, TableDefInput, TableId, Value};
 use nexdb_log::manifest::{LsmEntry, TableComponent};
 use nexdb_log::{DurableConfig, SimVfs, Vfs};
-use nexdb_txn::{Engine, EngineConfig, EngineInner, LsmConfig, RowStorage};
+use nexdb_txn::{Engine, EngineConfig, EngineInner, LsmConfig, RowStorage, TestHooks};
 
 fn table(name: &str) -> TableDefInput {
     TableDefInput {
@@ -41,7 +41,6 @@ fn row(k: i64) -> Row {
 
 fn config(storage: RowStorage, memtable: usize) -> EngineConfig {
     EngineConfig {
-        work_batch: 3,
         row_storage: storage,
         durable: DurableConfig {
             segment_size: 1_024,
@@ -55,6 +54,10 @@ fn config(storage: RowStorage, memtable: usize) -> EngineConfig {
             l0_trigger: 2,
             memtable_bytes: Some(memtable),
             ..LsmConfig::default()
+        },
+        test: TestHooks {
+            work_batch: 3,
+            ..TestHooks::default()
         },
         ..EngineConfig::default()
     }
@@ -229,7 +232,7 @@ fn a_flush_waits_for_installed_and_its_run_is_never_lost() {
     type Parked = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
     let vfs = SimVfs::new(3);
     let mut cfg = config(RowStorage::Lsm, 1 << 20);
-    cfg.columnar_tables = vec!["c".to_owned()];
+    cfg.test.columnar_tables = vec!["c".to_owned()];
     let e = Arc::new(Engine::create(shared(&vfs), cfg.clone()).unwrap());
     let (t, _) = e.create_table(table("t")).unwrap();
     let (c, _) = e.create_table(table("c")).unwrap();
@@ -371,7 +374,7 @@ fn table_with_an_uninstalled_run(e: &EngineInner, t: TableId) {
 fn a_checkpoint_after_a_flush_and_a_compaction_of_its_runs_installs() {
     let vfs = SimVfs::new(6);
     let mut cfg = config(RowStorage::Lsm, 1 << 20);
-    cfg.columnar_tables = vec!["c".to_owned()];
+    cfg.test.columnar_tables = vec!["c".to_owned()];
     let e = Engine::create(shared(&vfs), cfg.clone()).unwrap();
     let (t, _) = e.create_table(table("t")).unwrap();
     let (c, _) = e.create_table(table("c")).unwrap();
