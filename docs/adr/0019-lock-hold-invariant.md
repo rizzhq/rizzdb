@@ -83,3 +83,18 @@ Recorded at the close of the measurement item of the
      commit rate in entries. Measured maximum 3 300 entries in the W = 16 saturation test with
      100-row commits (debug build), which asserts at most 20 400 (`max_forced_tail`); no
      forced registration in the Phase 11 latency runs.
+
+## Amendments (Phase 20, items 1–3, 2026-11-15)
+
+Recorded with the [Phase 20 spec](../specs/phase-20-commit-pipeline.md) (ADR 0023 decision 8):
+
+1. **New lock class `Durability`** (rank: leaf): the durability leader's state, that is the
+   published WAL sync point and the in-progress flag. Holds are O(1) and report no work;
+   nothing is locked under it; no thread waits for another while holding it (the condition
+   variable releases it, and the leader's `sync_data` runs with no lock held). It is taken with
+   nothing held, or under the commit section by the sequence step, DDL and drainers.
+   `tests/work_bound.rs` lists it.
+2. **The commit section** is held for the sequence step (validation, unsynced WAL append,
+   recent-change table) and for publish steps, no longer across the WAL `sync_data`, except a
+   rollover's sync of the old segment and a drain's own sync (`durable_ts < assigned_ts` when a
+   non-commit holder takes the section). Both are commit-section I/O on the WAL, as before.
