@@ -50,37 +50,60 @@ if [ -n "$slot_violations" ]; then
 fi
 echo "check-disallowed: slot reads ok"
 
-# Phase 21 (exit 2, ADR 0024 decision 1): engine code calls `TableProbe` (`.probe.` or
-# `.probe()`) only on a line marked `// probe: <why>` or the line after such a marker. Test
-# code is exempt as for slot reads. The fixture proves that the check fires: it must report
-# exactly its two unmarked calls.
+# Phase 21 (exit 2, ADR 0024 decision 1): engine code uses `TableProbe` only on a line marked
+# `// probe: <why>` or the line after such a marker. A use is any `.probe` not followed by an
+# identifier character (a call, a split chain, `&t.probe`, a move) and a `probe` field
+# shorthand in a struct pattern or literal (`{ probe, .. }`). Test code is exempt: an item
+# whose attribute is `#[cfg(test)]` or `#[cfg(all(test, …))]` (at any indentation), up to the
+# brace that closes it (brace depth, without parsing strings: test items keep their braces
+# balanced), or its single line if it has no brace. The fixture proves that the check fires:
+# it must report exactly its lines marked `// VIOLATION:`.
 probe_calls() {
   awk '
-    FNR == 1 { done = 0; marked = 0; cfg = 0 }
-    done { next }
-    cfg && /^#\[/ { next }
-    cfg && /^(pub(\(crate\))? )?mod [a-z_0-9]+ \{/ { done = 1; next }
-    { cfg = 0 }
-    /^#\[cfg\((all\()?test/ { cfg = 1; next }
-    /\/\/ probe:/ { if ($0 ~ /\.probe(\.|\(\))/) { marked = 0; next } marked = 1; next }
-    /\.probe(\.|\(\))/ { if (!marked) print FILENAME ":" FNR ": " $0 }
-    { marked = 0 }
+    function braces(line,   o, c) {
+      o = gsub(/\{/, "{", line); c = gsub(/\}/, "}", line); return o - c
+    }
+    FNR == 1 { marked = 0; cfg = 0; skip = 0 }
+    skip { depth += braces($0); if (depth <= 0) skip = 0; next }
+    cfg && /^[ \t]*#\[/ { next }
+    cfg {
+      cfg = 0
+      if ($0 ~ /\{/) { depth = braces($0); if (depth > 0) skip = 1; next }
+      if ($0 !~ /;[ \t]*$/) { depth = 0; skip = 1 } # an item whose brace follows on a later line
+      next
+    }
+    /^[ \t]*#\[cfg\((all\()?test/ { cfg = 1; next }
+    {
+      use = ($0 ~ /\.probe([^A-Za-z0-9_]|$)/ || $0 ~ /[{,][ \t]*probe[ \t]*[,}]/ ||
+             $0 ~ /^[ \t]*probe[ \t]*,/)
+      line_marked = ($0 ~ /\/\/ probe:/)
+      if (use && !marked && !line_marked) print FILENAME ":" FNR ": " $0
+      marked = line_marked && !use
+    }
   ' "$@"
 }
-fixture_hits=$(probe_calls "$root/tests/fixtures/probe/calls.rs" | grep -c 'VIOLATION')
-fixture_all=$(probe_calls "$root/tests/fixtures/probe/calls.rs" | wc -l)
-if [ "$fixture_hits" -ne 2 ] || [ "$fixture_all" -ne 2 ]; then
-  echo "check-disallowed: the probe-marker check reported $fixture_all fixture lines, expected the 2 VIOLATION lines" >&2
-  probe_calls "$root/tests/fixtures/probe/calls.rs" >&2
+probe_fixture="$root/tests/fixtures/probe/calls.rs"
+fixture_expected=$(grep -c '// VIOLATION:' "$probe_fixture")
+fixture_report=$(probe_calls "$probe_fixture")
+fixture_all=$(grep -c . <<<"$fixture_report")
+fixture_hits=$(grep -c '// VIOLATION:' <<<"$fixture_report")
+if [ "$fixture_expected" -eq 0 ] || [ "$fixture_hits" -ne "$fixture_expected" ] ||
+  [ "$fixture_all" -ne "$fixture_expected" ]; then
+  echo "check-disallowed: the probe check reported $fixture_all fixture lines ($fixture_hits marked), expected the $fixture_expected '// VIOLATION:' lines:" >&2
+  echo "$fixture_report" >&2
   exit 1
 fi
 mapfile -d '' probe_files < <(
   find "$root/crates/nexdb-txn/src" -name '*.rs' ! -name '*tests.rs' ! -name '*_loom.rs' -print0
 )
+if [ "${#probe_files[@]}" -eq 0 ]; then
+  echo "check-disallowed: no source files found for the probe check" >&2
+  exit 1
+fi
 probe_violations=$(probe_calls "${probe_files[@]}")
 if [ -n "$probe_violations" ]; then
-  echo "check-disallowed: TableProbe calls in engine code without a '// probe:' marker:" >&2
+  echo "check-disallowed: TableProbe uses in engine code without a '// probe:' marker:" >&2
   echo "$probe_violations" >&2
   exit 1
 fi
-echo "check-disallowed: probe calls ok (fixture: $fixture_hits/2 flagged)"
+echo "check-disallowed: probe uses ok (fixture: $fixture_hits/$fixture_expected flagged)"

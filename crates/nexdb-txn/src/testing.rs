@@ -373,7 +373,7 @@ impl crate::Table {
             sink: faulty.clone(),
             durable: faulty.clone(),
             gc: faulty,
-            probe: self.probe,
+            probe: self.probe, // probe: the probe is not wrapped (it reads no faults)
             storage: self.storage,
         }
     }

@@ -639,9 +639,11 @@ impl Table {
     /// table, so `applied_through` is the last published commit; item 4a replaces the upper
     /// bound with the engine's `visible_ts` (ADR 0024 decision 3).
     pub fn coverage(&self) -> SnapshotInterval {
+        // The upper bound first: the lower bound only rises (the LSM table's old order).
+        let upper = self.sink.applied_through();
         SnapshotInterval {
             lower: self.reader.lower(),
-            upper: self.sink.applied_through(),
+            upper,
         }
     }
 }
@@ -649,8 +651,9 @@ impl Table {
 /// **Tests:** the coverage of one implementation, `[lower, applied_through]`.
 #[cfg(all(test, not(loom)))]
 pub(crate) fn coverage_of<T: TableReader + ApplySink + ?Sized>(a: &T) -> SnapshotInterval {
+    let upper = a.applied_through();
     SnapshotInterval {
         lower: a.lower(),
-        upper: a.applied_through(),
+        upper,
     }
 }

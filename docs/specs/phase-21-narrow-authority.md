@@ -923,13 +923,20 @@ Clarifications made during implementation (added by implementation commits).
 7. **Item 1b: the LSM harness.** `lsm/tests.rs` drives the LSM and reference tables through
    a local `Storage` trait (the five table traits together) in place of `&dyn Authority`.
    `ColumnScan` and `ColumnChunk` stay public until item 5 merges them into `ChunkedRead`.
-8. **Item 1c: the probe-marker check.** `scripts/check-disallowed.sh` reports a `.probe.` or
-   `.probe()` call in `crates/nexdb-txn/src` outside test code (the slot check's exemptions)
-   without `// probe:` on the line or the line before. Its fixture
-   `tests/fixtures/probe/calls.rs` (never compiled) must yield exactly its two unmarked calls.
-   The engine's probe calls are `Engine::key_index_len`, `Engine::version_count` and the two
-   P0 checks of the debug cross-check. Since `FaultyTable` moved in 1a (note 1), item 1c only
-   adds the check; `read_errors.rs` is unchanged since Phase 20.
+8. **Item 1c: the probe-marker check.** `scripts/check-disallowed.sh` reports a `TableProbe`
+   use in `crates/nexdb-txn/src` outside test code that has no `// probe:` on the line or the
+   line before. A use is a `.probe` not followed by an identifier character (call, split
+   chain, borrow, clone, path-call argument, move), or a `probe` field shorthand
+   (`{ probe, .. }`). Test code is an item under `#[cfg(test)]` or `#[cfg(all(test, …))]` at
+   any indentation, up to its closing brace (brace depth; strings are not parsed). The script
+   fails on an empty file list. Its fixture `tests/fixtures/probe/calls.rs` (never compiled)
+   must yield exactly its `// VIOLATION:` lines, including a chain split by rustfmt, `&t.probe`
+   and engine code after a test module. The engine's marked uses are `Engine::key_index_len`,
+   `Engine::version_count`, the two P0 checks of the debug cross-check,
+   `EngineInner::with_lsm_probe` and `Table::with_faults` (it moves the probe unwrapped). Since
+   `FaultyTable` moved in 1a (note 1), item 1c only adds the check; `read_errors.rs` is
+   unchanged since Phase 20. The slot-read check above keeps its older exemption rule (the
+   rest of the file after the first test module).
 9. **Item 2: `Table` handles are `Arc`s.** `EngineInner::new_authority` and
    `open_authority` return `Arc<Table>`, and recovery's `RecoveredTable { def, replay_from,
    table }` and its hand-over map hold `Arc<Table>` instead of `Table`. The re-persist's
@@ -946,6 +953,13 @@ Clarifications made during implementation (added by implementation commits).
     only public types, so the allowed deviation was not needed. The engine reaches it only
     through `EngineInner::with_lsm_probe`, on a `// probe:` line.
 
+12. **For item 5: `FaultyTable` must forward the new reads.** It relies on the default
+    `TableReader::scan`, which goes through its faulted `scan_chunk` and `column_scan`. When
+    item 5 removes those, `FaultyTable` must implement `scan`, `multi_get` and `key_range`
+    by forwarding to the wrapped reader after `check_read()` (and check it before every
+    `next_chunk` of the returned cursor, as `FaultyScan` does), so `read_errors.rs` keeps
+    failing every read path.
+
 ## Review log
 
 | Item | Source | Finding (file:line) | Resolution |
@@ -960,6 +974,11 @@ Clarifications made during implementation (added by implementation commits).
 | spec | agent review | 8 (low) Who builds the first snapshot and the section copy; `lsm_freeze`'s `at` | Construction after recovery builds both; `lsm_freeze` reads `visible_ts` in its drained maintenance section |
 | spec | agent review | 9 (low) 29 methods, not 30; `latest` read at `coverage().upper`; recovery.rs:396 and :44/:57 missing; dropped `check_covered` asserts not replaced | Fixed counts (spec and ADR); `latest` at `applied_through`; recovery rows added to the bypass table and exit 2; `debug_assert!(read_ts <= visible_ts)` in `Txn::guarded` |
 | spec | agent review | 10 (low) Non-empty `apply` assert placed in the trait split; items 1, 4, 8 too large | Assert in item 4a; items split into 1a–c, 4a–c, 8a–b |
+| 1c | agent review | 1 (med) The probe regex `\.probe(\.\|\(\))` missed a rustfmt-split chain, `&t.probe`, `Arc::clone(&t.probe)` and `TableProbe::key_count(&*t.probe)` (scripts/check-disallowed.sh) | Matches `\.probe` not followed by an identifier character and the `probe` field shorthand; fixture lines for each case; `Table::with_faults`' probe move marked (note 8) |
+| 1c | agent review | 2 (med-low) The awk exempted the rest of a file after its first test module (synchronous.rs:435, handover.rs:437 have mid-file test modules) | Exemption per test item up to its closing brace (brace depth), at any indentation; fixture case of engine code after a test module (note 8) |
+| 1c | agent review | 3 (low) With no files found the awk read stdin | The script fails on an empty file list |
+| 1a | agent review | 4 (low) `Table::coverage()` read `lower` before `applied_through` (table.rs:640) | Upper bound read first, the LSM table's old order (also in `coverage_of`) |
+| 1a | agent review | 5 (note for item 5) `FaultyTable` relies on the default `scan` | Recorded as implementation note 12 for item 5 |
 
 ## Retro
 
