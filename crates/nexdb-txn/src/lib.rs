@@ -41,6 +41,7 @@ pub mod registry;
 pub mod repr;
 mod retention;
 mod root;
+mod stats;
 mod storage;
 mod store;
 mod stream;
@@ -550,52 +551,6 @@ impl EngineInner {
         self.config.test.work_batch.max(1)
     }
 
-    /// **Measurement only:** resets the maxima of the lock statistics and of [`SyncStats`], so
-    /// a measurement window (the latency run) reports its own maxima.
-    #[doc(hidden)]
-    pub fn reset_maxima(&self) {
-        self.locks.reset_maxima();
-        self.sync_stats.reset_maxima();
-    }
-
-    /// **Measurement only:** the commit-section anatomy of the window since the previous call
-    /// (or since open): its longest hold taken apart into pipeline phases, each phase's
-    /// maximum and each section kind's longest hold (Phase 13b item 2a). Empty with lock
-    /// statistics off.
-    pub fn take_anatomy_window(&self) -> anatomy::AnatomyWindow {
-        self.anatomy.take_window()
-    }
-
-    /// Per lock class: hold-time histogram, maximum hold, maximum work per hold, and wait
-    /// times (ADR 0019; all zero with `EngineConfig::lock_stats` off).
-    pub fn lock_stats(&self) -> Vec<(LockClass, LockStatsSnapshot)> {
-        self.locks.snapshot()
-    }
-
-    /// Durations of the WAL's `sync_data` calls since open (measurement; Phase 10 spec,
-    /// "Group commit decision"). Takes the commit mutex; `None` if it is poisoned.
-    pub fn wal_sync_stats(&self) -> Option<nexdb_log::wal::SyncStats> {
-        Some(self.commit_section()?.durable.wal_sync_stats().clone())
-    }
-
-    /// **Test only:** the rows and keys in the recent-change table (ADR 0017). Takes the
-    /// commit mutex; `None` if it is poisoned.
-    #[doc(hidden)]
-    pub fn conflict_table_len(&self) -> Option<(usize, usize)> {
-        Some(self.commit_section()?.conflicts.len())
-    }
-
-    /// The WAL segment size in use (Phase 13b: capped at `LsmConfig::segment_cap` with LSM
-    /// tables; every latency run records it, review 13b-2.6).
-    pub fn wal_segment_size(&self) -> u64 {
-        self.config.durable.segment_size
-    }
-
-    /// Run-wide counters of the synchronous framework (Phase 11).
-    pub fn sync_stats(&self) -> &SyncStats {
-        &self.sync_stats
-    }
-
     /// The last published commit timestamp.
     pub fn visible_ts(&self) -> Timestamp {
         Timestamp::new(self.visible_ts.load(Ordering::Acquire))
@@ -609,57 +564,6 @@ impl EngineInner {
     /// The engine's clock (ADR 0017 clock seam).
     pub(crate) fn clock(&self) -> &dyn Clock {
         &*self.config.clock
-    }
-
-    /// **Test only:** the table's last-mutation timestamp (Phase 14: the checkpoint capture's
-    /// `last_mut`; after recovery the last replayed commit that mutated it, code review of item
-    /// 5a, M1).
-    #[doc(hidden)]
-    pub fn table_last_mutation(&self, table: TableId) -> Timestamp {
-        self.store_read().last_mutation(table)
-    }
-
-    /// Number of keys in a table's key index (tests and measurements).
-    pub fn key_index_len(&self, table: TableId) -> usize {
-        self.authority(table).map_or(0, |a| a.key_count())
-    }
-
-    /// The latest committed version of every live row with its commit timestamp, at
-    /// `visible_ts`, read in chunks from a read-only pin (tests and measurements).
-    ///
-    /// # Errors
-    ///
-    /// An authority read error (Phase 13b).
-    pub fn latest_versions(
-        &self,
-        table: TableId,
-    ) -> Result<Vec<(nexdb_core::RowId, Timestamp, nexdb_core::Row)>> {
-        let Some(authority) = self.authority(table) else {
-            return Ok(Vec::new());
-        };
-        // A read-only pin keeps the snapshot readable between chunks: an unpinned chunked scan
-        // could lose versions to a commit and a GC step in between (review finding 3).
-        let pin = SnapshotRegistry::pin_current(
-            &self.registry,
-            &self.visible_ts,
-            PinKind::ReadOnly,
-            &*self.config.clock,
-        );
-        let mut rows = Vec::new();
-        let mut after = None;
-        loop {
-            let chunk = authority.scan_chunk(pin.ts(), after, self.work_batch())?;
-            rows.extend(chunk.rows);
-            match chunk.resume_after {
-                Some(id) => after = Some(id),
-                None => return Ok(rows),
-            }
-        }
-    }
-
-    /// Number of versions held for a table (tests and measurements).
-    pub fn version_count(&self, table: TableId) -> usize {
-        self.authority(table).map_or(0, |a| a.version_count())
     }
 
     /// A table's authority, if the table exists (store lock released on return).
