@@ -434,6 +434,7 @@ pub fn recover_full_state(
         &replayed,
         &mut checkpointer,
         segment_size,
+        false,
         leased || checkpointed,
     )?;
     Ok(FullRecovery {

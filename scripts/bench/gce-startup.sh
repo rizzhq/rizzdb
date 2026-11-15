@@ -39,6 +39,22 @@ suite_baseline() {
   run_cmd recovery-column "$BIN/nexdb-experiment" recovery --storage column --rows 1000000
 }
 
+# Phase 20 item 4: group commit on both disks, with and without WAL preallocation (exits 2, 5,
+# 6), then the e-shop closed loop and paced at half its rate (as suite_baseline).
+suite_commit() {
+  fio_disk nvme
+  fio_disk pd
+  for d in nvme pd; do
+    run_cmd "commit-disk-$d" "$BIN/nexdb-experiment" commit-disk --dir "/mnt/$d/commit-disk" \
+      $(fio_flag "$d")
+    run_cmd "commit-disk-prealloc-$d" "$BIN/nexdb-experiment" commit-disk \
+      --dir "/mnt/$d/commit-disk" --preallocate $(fio_flag "$d")
+  done
+  run_cmd eshop-nvme "$BIN/nexdb-experiment" eshop --dir /mnt/nvme/eshop
+  run_cmd eshop-paced-nvme "$BIN/nexdb-experiment" eshop --dir /mnt/nvme/eshop-paced \
+    --rate "$(half_rate eshop-nvme)"
+}
+
 suite_analytics() {
   run_cmd eshop-analytics "$BIN/nexdb-experiment" eshop-analytics --dir /mnt/nvme/analytics \
     --lines "${NEXDB_LINES:-10000000}" --csv /mnt/nvme/lines.csv

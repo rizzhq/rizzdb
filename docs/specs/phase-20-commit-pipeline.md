@@ -268,6 +268,46 @@ with the conservative option chosen:
   commits/s (group size 7.4, `per_writer` 21 564–21 643), B p99 1.66 ms; `commit()` maximum
   24 ms.
 
+### Item 4, code part (2026-11-15, agent; the GCP runs are the coordinator's)
+
+1. **WAL preallocation** (`DurableConfig::preallocate`, default off, through
+   `EngineConfig::durable`; `commit-disk --preallocate`, `crash --preallocate`): every new
+   segment is created by `Vfs::create_preallocated` (a new `Vfs` method; the default makes a
+   plain file) zero-filled to `segment_size` (`StdVfs` writes the zeros with `pwrite`, not a
+   sparse `set_len`, and appends then overwrite from offset 0; `SimVfs` rule 11: the zeros, then
+   copy-on-write overwrites, a failed sync loses everything written since the last one), then
+   the header is written and the file and the directory are synced. **Reader:** bytes that are
+   all zero from a frame position to the segment's end are the end of the log in every segment,
+   neither a tear nor corruption (a non-last segment that lost frames still fails density at
+   the next segment's name); a torn group inside the zeros follows decision 5 as before. A plain
+   zero tail (e.g. bytes zeroed by a failed sync) now also reads as a clean end (`torn_tail`
+   false; it was a torn tail). `recovery::finish` takes the flag for its fresh segment; the
+   recovery's replay-bytes estimate counts preallocated sizes.
+2. **`commit-disk`:** `group_size` (commits per `sync_data`) and `per_writer` per run;
+   `fsync_share` and the Phase 10 decision rule are removed, `outcome` checks exit 2 (W = 16 ≥
+   4 × W = 1, B p99 ≤ 2 ms, no commit ≥ 100 ms).
+3. **`scripts/bench/gce-startup.sh` `suite_commit`:** fio on both disks; per disk
+   `commit-disk-<d>` and `commit-disk-prealloc-<d>` (with the fio gate flag); `eshop-nvme`;
+   `eshop-paced-nvme` at half its rate.
+4. **Verification:** WAL and `StdVfs` preallocation unit tests; the async crash loops with
+   preallocation in CI (20 reference, 4 LSM seeds); a `release-checked` campaign with
+   preallocation (`--rows 300 --iterations 3`, async 0 % and 50 %, seeds 0–99, both storages:
+   400 loops, 1 200 recoveries, no failure; 23 torn groups, 82 recoveries at `A + 1`).
+5. **Commit-section holds on `SimVfs`** (Test plan, "Work bound"; `nexdb-experiment latency
+   --seconds 60`, release, this developer VM, one run each; hold quantiles are log2-bucket upper
+   bounds), before Phase 20 (`5948f4d`) vs after (item 4 commit):
+
+   | Storage | Holds | p50 | p99 | p99.9 | max | `commit()` p50 / p99 / p99.9 |
+   | --- | --- | --- | --- | --- | --- | --- |
+   | reference, before | 60 453 | 64 µs | 1.02 ms | 2.05 ms | 5.7 ms | 52 µs / 1.03 ms / 1.56 ms |
+   | reference, after | 121 712 | 32 µs | 0.51 ms | 1.02 ms | 7.2 ms | 56 µs / 0.96 ms / 1.45 ms |
+   | LSM, before | 60 451 | 64 µs | 1.02 ms | 2.05 ms | 25.3 ms | 49 µs / 0.89 ms / 2.28 ms |
+   | LSM, after | 120 350 | 32 µs | 1.02 ms | 2.05 ms | 7.6 ms | 58 µs / 1.11 ms / 2.02 ms |
+
+   Each commit now takes the section twice (sequence, publish), so holds double and halve. The
+   p99.9 hold is not above the earlier one (exit 4's "not above today's"). The maxima are
+   single events, so one run per side does not compare them.
+
 ### Callers of the commit section (checked against Phase 19's module map)
 
 Draining (`commit_section`, directly or through `committer_section`, `install_section` and

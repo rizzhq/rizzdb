@@ -987,6 +987,7 @@ pub fn finish(
     replayed: &Replayed,
     checkpointer: &mut Checkpointer,
     segment_size: u64,
+    preallocate: bool,
     wrote_manifest: bool,
 ) -> Result<(WalWriter, RecoveryReport)> {
     let fs = vfs.as_ref();
@@ -1050,7 +1051,13 @@ pub fn finish(
     if fs.list()?.contains(&next) {
         fs.remove(&next)?;
     }
-    let wal = WalWriter::create(vfs.clone(), replayed.visible_ts.next(), segment_size, None)?;
+    let wal = WalWriter::create_with(
+        vfs.clone(),
+        replayed.visible_ts.next(),
+        segment_size,
+        None,
+        preallocate,
+    )?;
 
     if wrote_manifest && !newer_manifest_exists {
         // Reported as the recovery's cleanup, not as a checkpoint's.

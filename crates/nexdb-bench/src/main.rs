@@ -102,6 +102,8 @@ fn crash() {
         arg("--seed", 1),
         storage,
         async_ratio,
+        // Phase 20 exit 6: `--preallocate` preallocates the WAL segments.
+        flag("--preallocate"),
     );
     println!(
         "crash loop ({rows} rows, {storage:?}) in {:?}: {stats:#?}",
@@ -137,6 +139,11 @@ fn recovery() {
     }
     let times = nexdb_bench::crash::recovery_times(rows, 10_000, seed);
     println!("{times:#?}");
+}
+
+/// Whether a flag without a value is given (`--preallocate`).
+fn flag(name: &str) -> bool {
+    std::env::args().any(|a| a == name)
 }
 
 fn str_arg(name: &str) -> Option<String> {
@@ -321,6 +328,8 @@ fn main() {
                     .position(|a| a == "--fio-p50-us")
                     .and_then(|i| args.get(i + 1))
                     .map(|v| std::time::Duration::from_micros(v.parse().expect("--fio-p50-us"))),
+                // Phase 20 exit 6: preallocated (zero-filled) WAL segments.
+                flag("--preallocate"),
             );
             println!("commit-disk: {report:#?}");
         }
@@ -357,7 +366,7 @@ fn main() {
         Some("recovery") => recovery(),
         _ => {
             eprintln!(
-                "usage: nexdb-experiment correctness|crash|recovery|v1|v2|v3|latency|commit-disk|new-values|lsm-reads|help-tail|column-scan|drop-column|eshop|eshop-analytics [--products P] [--clients C] [--lines N] [--csv F] [--fio-p50-us X] [--ops N] [--commits N] [--dir D] [--checkpoints 0|1] [--paced-seconds S] [--rate R] [--rows N] [--seconds S] [--iterations K] [--commit-rate R] [--seed X] [--async-percent P] [--storage lsm|reference|column] [--lsm standard|tiny] [--lock-stats 0|1] [--maintenance standard|heavy] [--representations 0|1] [--segment-size BYTES] [--checkpoint-seconds S] [--l0-phase K] [--runs N] [--dirty-updates N]"
+                "usage: nexdb-experiment correctness|crash|recovery|v1|v2|v3|latency|commit-disk|new-values|lsm-reads|help-tail|column-scan|drop-column|eshop|eshop-analytics [--products P] [--clients C] [--lines N] [--csv F] [--fio-p50-us X] [--ops N] [--commits N] [--dir D] [--checkpoints 0|1] [--paced-seconds S] [--rate R] [--rows N] [--seconds S] [--iterations K] [--commit-rate R] [--seed X] [--async-percent P] [--preallocate] [--storage lsm|reference|column] [--lsm standard|tiny] [--lock-stats 0|1] [--maintenance standard|heavy] [--representations 0|1] [--segment-size BYTES] [--checkpoint-seconds S] [--l0-phase K] [--runs N] [--dirty-updates N]"
             );
             std::process::exit(2);
         }

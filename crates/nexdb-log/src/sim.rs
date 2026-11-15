@@ -18,6 +18,10 @@
 //! 8. `random_u64` draws from its own ChaCha stream derived from the seed (re-derived from the
 //!    crash seed after a crash), so salts never shift fault decisions; it is not an operation
 //!    for halts or faults (Phase 9 spec, "File interface").
+//! 11. A preallocated file (`Vfs::create_preallocated`, Phase 20) starts as `len` zero bytes;
+//!     its appends overwrite them from offset 0 (copy-on-write of shared pages), so a crash
+//!     keeps, per differing sector, the durable or the current bytes (rule 4), and a failed sync
+//!     loses everything written since the last sync (rule 3).
 //! 10. A file's sync handle (`VfsFile::sync_handle`, Phase 20) syncs the same file object as
 //!     the file's own `sync_data` (an operation for halts and faults like it) and keeps the
 //!     object alive like an open handle.
@@ -91,6 +95,26 @@ impl Content {
         }
     }
 
+    /// Overwrites the bytes at `pos..` with `data` (copying a shared page first), extending the
+    /// content past its end; `pos` is at most the length.
+    fn write_at(&mut self, pos: usize, data: &[u8]) {
+        let len = self.len();
+        debug_assert!(pos <= len);
+        let mut i = 0;
+        while i < data.len() && pos + i < len {
+            let at = pos + i;
+            let (page, offset) = (at / PAGE, at % PAGE);
+            let n = (PAGE - offset).min(data.len() - i).min(len - at);
+            let bytes: &mut [u8] = match self.full.get_mut(page) {
+                Some(p) => Arc::make_mut(p).as_mut_slice(),
+                None => self.tail.as_mut_slice(),
+            };
+            bytes[offset..offset + n].copy_from_slice(&data[i..i + n]);
+            i += n;
+        }
+        self.append(&data[i..]);
+    }
+
     /// Bytes `start..end` (clamped to the length).
     fn read(&self, start: usize, end: usize) -> Vec<u8> {
         let end = end.min(self.len());
@@ -153,9 +177,25 @@ struct FileObj {
     durable: Content,
     /// Byte ranges of `current` that a failed sync made un-persistable.
     lost: Vec<Range<usize>>,
+    /// A preallocated file's write position (rule 11); `None`: appends at the end.
+    write_pos: Option<usize>,
+    /// A preallocated file: the lowest offset written since the last successful sync.
+    dirty_from: Option<usize>,
 }
 
 impl FileObj {
+    /// Appends `data` (at the write position of a preallocated file).
+    fn write(&mut self, data: &[u8]) {
+        match self.write_pos.as_mut() {
+            Some(pos) => {
+                self.current.write_at(*pos, data);
+                self.dirty_from = Some(self.dirty_from.map_or(*pos, |d| d.min(*pos)));
+                *pos += data.len();
+            }
+            None => self.current.append(data),
+        }
+    }
+
     /// Current content with lost bytes zeroed: what a sync could ever persist.
     fn persistable(&self) -> Content {
         if self.lost.is_empty() {
@@ -484,6 +524,8 @@ impl SimVfs {
                     current: content.clone(),
                     durable: content,
                     lost: Vec::new(),
+                    write_pos: None,
+                    dirty_from: None,
                 },
             );
         }
@@ -658,6 +700,21 @@ impl Vfs for SimVfs {
         }))
     }
 
+    fn create_preallocated(&self, name: &str, len: u64) -> Result<Box<dyn VfsFile>> {
+        let file = self.create(name)?;
+        let mut inner = self.lock();
+        Self::begin(&mut inner, "preallocate", name)?;
+        let id = *inner.current.get(name).expect("just created");
+        let len = usize::try_from(len).expect("a simulated file fits in memory");
+        *inner.appended.entry(name.to_owned()).or_default() += len as u64;
+        let obj = inner.files.get_mut(&id).expect("just created");
+        obj.current = Content::from_bytes(&vec![0; len]);
+        obj.write_pos = Some(0);
+        obj.dirty_from = Some(0);
+        drop(inner);
+        Ok(file)
+    }
+
     fn open(&self, name: &str) -> Result<Box<dyn VfsFile>> {
         let mut inner = self.lock();
         Self::begin(&mut inner, "open", name)?;
@@ -794,7 +851,7 @@ impl VfsFile for SimFile {
         let file = inner.files.get_mut(&self.id).expect("open file exists");
         match written {
             Some(n) => {
-                file.current.append(&data[..n]);
+                file.write(&data[..n]);
                 Err(Error::Io {
                     op: "append",
                     file: self.name.clone(),
@@ -802,7 +859,7 @@ impl VfsFile for SimFile {
                 })
             }
             None => {
-                file.current.append(data);
+                file.write(data);
                 let len = file.current.len();
                 inner.holds.len = len;
                 Ok(())
@@ -872,7 +929,10 @@ fn sync_file(vfs: &SimVfs, name: &str, id: FileId, op: &'static str) -> Result<(
     let fail = matches || (p > 0.0 && inner.rng.random_bool(p));
     let file = inner.files.get_mut(&id).expect("open file exists");
     if fail {
-        let start = file.durable.len().min(file.current.len());
+        let start = file
+            .dirty_from
+            .take()
+            .unwrap_or_else(|| file.durable.len().min(file.current.len()));
         if start < file.current.len() {
             file.lost.push(start..file.current.len());
         }
@@ -884,7 +944,8 @@ fn sync_file(vfs: &SimVfs, name: &str, id: FileId, op: &'static str) -> Result<(
             message: "injected".to_owned(),
         });
     }
-    if file.lost.is_empty() && file.durable.len() <= file.current.len() {
+    let overwritten = file.dirty_from.take().is_some();
+    if file.lost.is_empty() && !overwritten && file.durable.len() <= file.current.len() {
         // Append-only without lost bytes: `durable` is a prefix of `current`; share the
         // new pages and copy the tail's new bytes (no whole-file copy, item 2b).
         let FileObj {

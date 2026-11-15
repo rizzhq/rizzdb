@@ -87,7 +87,8 @@ The MCP tool asks for approval on every call; use this path only when the gatewa
 `scripts/bench/gce-startup.sh` is the startup script. The job is in the instance metadata:
 
 - `nexdb-commit`
-- `nexdb-suite` (`smoke`: fio plus `commit-disk` on both disks)
+- `nexdb-suite` (`smoke`: fio plus `commit-disk` on both disks; `commit`, Phase 20: `commit-disk`
+  with and without `--preallocate` on both disks, then the e-shop closed and paced runs)
 - `nexdb-run`
 - `nexdb-bucket`
 

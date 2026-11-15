@@ -1,6 +1,6 @@
 //! The real-disk commit measurement (Phase 10 spec, "Group commit decision"; RFC question 8):
 //! `StdVfs` on a real directory, saturated and paced single-row commits, the validity gate
-//! and the decision rule.
+//! and the Phase 20 exit criterion 2 check.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -27,8 +27,6 @@ pub struct DiskRun {
     pub section: [Duration; 2],
     /// `sync_data` p50 / mean / p99.
     pub sync: [Duration; 3],
-    /// Mean `sync_data` / mean commit-section hold.
-    pub fsync_share: f64,
     /// Longest `commit()` call.
     pub commit_max: Duration,
     /// `commit()` calls that took 100 ms or more.
@@ -63,7 +61,7 @@ pub struct DiskReport {
     pub saturated: Vec<DiskRun>,
     /// B: 8 writers paced at 1 000 commits/s in total.
     pub paced: DiskRun,
-    /// The outcome of the decision rule.
+    /// Phase 20 exit criterion 2, per target met or missed.
     pub outcome: String,
 }
 
@@ -185,7 +183,6 @@ fn disk_run(
     let lines = lock_lines(&locks0, engine.lock_stats());
     let commit_line = lines.iter().find(|l| l.class == "Commit");
     let section = commit_line.map_or([Duration::ZERO; 2], |l| [l.hold_mean, l.hold[1]]);
-    let fsync_share = sync.mean().as_secs_f64() / section[0].as_secs_f64().max(1e-12);
     DiskRun {
         writers,
         commits_per_s: samples.len() as f64 / elapsed,
@@ -196,7 +193,6 @@ fn disk_run(
         ],
         section,
         sync: [sync.quantile(0.5), sync.mean(), sync.quantile(0.99)],
-        fsync_share,
         commit_max: samples.iter().max().copied().unwrap_or_default(),
         slow_commits: samples
             .iter()
@@ -269,11 +265,41 @@ pub fn gate(small: Duration, big: Duration, fio_p50: Option<Duration>) -> Option
     }
 }
 
+/// Phase 20 exit criterion 2 on one device: W = 16 commits/s at least 4 × W = 1, B (8 writers
+/// paced at 1 000/s) p99 at most 2 ms, no `commit()` of 100 ms or more in any run. (Phase 10's
+/// group-commit decision rule, and its fsync share, ended with ADR 0023.)
+fn exit_2(saturated: &[DiskRun], paced: &DiskRun) -> String {
+    let (w1, w16) = (&saturated[0], &saturated[saturated.len() - 1]);
+    let scaling = w16.commits_per_s / w1.commits_per_s.max(1e-9);
+    let slow: usize = saturated
+        .iter()
+        .chain([paced])
+        .map(|r| r.slow_commits)
+        .sum();
+    let parts = [
+        (
+            scaling >= 4.0,
+            format!("W = 16 / W = 1 = {scaling:.2} (target >= 4)"),
+        ),
+        (
+            paced.commit[1] <= Duration::from_millis(2),
+            format!("B p99 {:?} (target <= 2 ms; NVMe)", paced.commit[1]),
+        ),
+        (slow == 0, format!("{slow} commits >= 100 ms (target 0)")),
+    ];
+    parts
+        .iter()
+        .map(|(ok, text)| format!("{} {text}", if *ok { "met:" } else { "MISSED:" }))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 /// The real-disk commit measurement (Phase 10 spec, "Group commit decision"): `StdVfs` in
 /// `dir` (a real directory, not tmpfs), a 100 000-row table; the validity gate first, then
 /// A (saturated, W in {1, 2, 4, 8, 16}, `seconds` each) and B (8 writers paced at 1 000
-/// commits/s, `paced_seconds`), and the decision rule. With `checkpoints` false the control
-/// thread writes no checkpoint during the runs (the attribution run of review finding 2).
+/// commits/s, `paced_seconds`), and the exit 2 check. With `checkpoints` false the control
+/// thread writes no checkpoint during the runs (the attribution run of review finding 2). With
+/// `preallocate` the WAL segments are preallocated (Phase 20 exit 6, `--preallocate`).
 ///
 /// # Panics
 ///
@@ -286,13 +312,15 @@ pub fn commit_disk(
     paced_seconds: u64,
     checkpoints: bool,
     fio_p50: Option<Duration>,
+    preallocate: bool,
 ) -> DiskReport {
     let vfs = Arc::new(nexdb_log::StdVfs::new(dir).expect("directory"));
-    let config = nexdb_txn::EngineConfig {
+    let mut config = nexdb_txn::EngineConfig {
         lock_stats: true,
         lsm: crate::workload::bench_lsm(),
         ..nexdb_txn::EngineConfig::default()
     };
+    config.durable.preallocate = preallocate;
     let engine = Engine::create(vfs, config).expect("create (the directory must be empty)");
     let mut validator = ShadowValidator::attach(&engine).expect("shadow validator");
     let (items, _) = engine.create_table(disk_table("kv")).expect("table");
@@ -347,27 +375,9 @@ pub fn commit_disk(
     );
     println!("B: {:?}", report.paced);
     report.outcome = if report.valid {
-        let w8 = &report.saturated[3];
-        let b = &report.paced;
-        let b_misses = b.commits_per_s < 950.0 || b.commit[1] > Duration::from_millis(5);
-        let low_headroom = w8.commits_per_s < 2_000.0;
-        let mut outcome = if w8.fsync_share >= 0.5 && (b_misses || low_headroom) {
-            "adopt group commit (ADR, spec amendment and a work item before Phase 11)".to_owned()
-        } else if b_misses {
-            "do not adopt: B misses the target but the fsync share is below 50 %; record a \
-             finding with the attribution"
-                .to_owned()
-        } else {
-            "do not adopt: the target is met with headroom".to_owned()
-        };
-        if w8.sync[2] > Duration::from_millis(5) {
-            outcome.push_str("; sync_data p99 alone exceeds 5 ms (hardware limit)");
-        }
-        outcome
+        exit_2(&report.saturated, &report.paced)
     } else {
-        "nothing decided: the device does not seem to honor fsync; group commit stays off and \
-         the measurement is repeated on the user's host (P1 joint review)"
-            .to_owned()
+        "nothing decided: the device does not seem to honor fsync (validity gate)".to_owned()
     };
     report
 }

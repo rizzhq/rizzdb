@@ -102,6 +102,15 @@ impl Vfs for CheckedVfs {
         }))
     }
 
+    fn create_preallocated(&self, name: &str, len: u64) -> Result<Box<dyn VfsFile>> {
+        self.check.op("create", Some(name));
+        Ok(Box::new(CheckedFile {
+            inner: self.inner.create_preallocated(name, len)?,
+            name: name.to_owned(),
+            check: self.check.clone(),
+        }))
+    }
+
     fn open(&self, name: &str) -> Result<Box<dyn VfsFile>> {
         self.check.op("open", Some(name));
         Ok(Box::new(CheckedFile {
