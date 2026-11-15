@@ -41,21 +41,18 @@ use nexdb_log::{Checkpointer, CommitRecord, Durable, Phase, Vfs};
 use crate::authority::{Applied, Prev, lock_manifest};
 use crate::loaded::{self, DerivedReport, LoadedRep, RepStates};
 use crate::locks::LockStats;
-use crate::lsm::{LsmAuthority, LsmEnv};
+use crate::lsm::LsmEnv;
 use crate::persist::{CapturedRep, PersistState, RepCapture};
 use crate::{
-    CapturedTable, CheckpointCapture, EngineConfig, EngineInner, Table, TableAuthority,
-    write_and_install,
+    CapturedTable, CheckpointCapture, EngineConfig, EngineInner, Table, write_and_install,
 };
 
 /// One recovered table: its definition, its component's replay point (the creation timestamp
-/// for a table created in the replayed tail) and its storage.
+/// for a table created in the replayed tail) and its storage (`Table::storage` spills).
 struct RecoveredTable {
     def: TableDef,
     replay_from: Timestamp,
-    authority: Arc<Table>,
-    /// The typed handle of an LSM table (replay spills).
-    lsm: Option<Arc<LsmAuthority>>,
+    table: Arc<Table>,
 }
 
 /// The engine's [`ReplayTarget`]: the authorities of every table, opened from their components.
@@ -131,10 +128,7 @@ impl<'a> EngineReplay<'a> {
                     ));
                 }
             }
-            let TableAuthority {
-                table: authority,
-                lsm,
-            } = EngineInner::open_authority(
+            let authority = EngineInner::open_authority(
                 config,
                 locks,
                 env,
@@ -147,8 +141,7 @@ impl<'a> EngineReplay<'a> {
             let table = RecoveredTable {
                 def: meta.def.clone(),
                 replay_from: component.replay_from(),
-                authority,
-                lsm,
+                table: authority,
             };
             tables.insert(id, table);
         }
@@ -177,8 +170,8 @@ impl<'a> EngineReplay<'a> {
     pub(crate) fn end_replay(&self, visible_ts: Timestamp) {
         let batch = self.config.test.work_batch.max(1);
         for t in self.tables.values() {
-            t.authority.durable.end_replay(visible_ts);
-            while t.authority.gc.prune(visible_ts, batch).more {}
+            t.table.durable.end_replay(visible_ts);
+            while t.table.gc.prune(visible_ts, batch).more {}
         }
     }
 
@@ -211,8 +204,8 @@ impl RowLookup for EngineReplay<'_> {
         id: RowId,
     ) -> std::result::Result<Option<OwnedPrev>, Self::Error> {
         let t = self.table(table);
-        let at = t.authority.sink.applied_through();
-        Ok(t.authority.reader.get(at, id)?.map(|old| OwnedPrev {
+        let at = t.table.sink.applied_through();
+        Ok(t.table.reader.get(at, id)?.map(|old| OwnedPrev {
             len: u32::try_from(nexdb_log::codec::row_len(&old)).unwrap_or(u32::MAX),
             key: t.def.key_of(&old).clone(),
         }))
@@ -220,12 +213,12 @@ impl RowLookup for EngineReplay<'_> {
 
     fn key_taken(&self, table: TableId, key: &Value) -> std::result::Result<bool, Self::Error> {
         let t = self.table(table);
-        let at = t.authority.sink.applied_through();
-        Ok(t.authority.reader.key_owner(at, key)?.is_some())
+        let at = t.table.sink.applied_through();
+        Ok(t.table.reader.key_owner(at, key)?.is_some())
     }
 
     fn supports_updates(&self, table: TableId) -> bool {
-        self.table(table).authority.sink.supports_updates()
+        self.table(table).table.sink.supports_updates()
     }
 }
 
@@ -255,15 +248,12 @@ impl ReplayTarget for EngineReplay<'_> {
                 ),
             ));
         }
-        let TableAuthority {
-            table: authority,
-            lsm,
-        } = EngineInner::new_authority(self.config, self.locks, self.env, def, ts, 0, None)?;
+        let authority =
+            EngineInner::new_authority(self.config, self.locks, self.env, def, ts, 0, None)?;
         let table = RecoveredTable {
             def: def.clone(),
             replay_from: ts,
-            authority,
-            lsm,
+            table: authority,
         };
         self.tables.insert(def.id, table);
         Ok(())
@@ -278,7 +268,7 @@ impl ReplayTarget for EngineReplay<'_> {
             )
         })?;
         table.def = def.clone();
-        table.authority.sink.schema_changed(def, ts);
+        table.table.sink.schema_changed(def, ts);
         Ok(())
     }
 
@@ -312,11 +302,11 @@ impl ReplayTarget for EngineReplay<'_> {
         }
         for (table, applied) in by_table {
             let t = self.table(table);
-            t.authority.sink.apply(ts, &applied);
+            t.table.sink.apply(ts, &applied);
             // Phase 13b, "Replay": a memtable apply froze at `memtable_bytes` is spilled to runs
             // installed in memory only (named by the re-persist; no manifest mid-replay), while
             // the pre-replay lease has ids for it (two runs).
-            if let Some(lsm) = &t.lsm {
+            if let Some(lsm) = &t.table.storage {
                 let allowed = || {
                     let (c, _rank) = lock_manifest(self.checkpointer);
                     c.next_id().get().saturating_add(2) <= c.current().next_file_id.get()
@@ -356,7 +346,8 @@ pub(crate) fn open(vfs: Arc<dyn Vfs>, mut config: EngineConfig) -> Result<Engine
     // bytes per spill unit (4 ids each: two runs, with slack for memtables whose heap exceeds
     // their WAL bytes; decided by agent judgment (delegated 2026-11-02)). A spill the lease
     // cannot cover is skipped (the memtable stays frozen; `LsmStatus::spills_skipped`).
-    let spilling = config.row_storage.is_lsm() || target.tables.values().any(|t| t.lsm.is_some());
+    let spilling =
+        config.row_storage.is_lsm() || target.tables.values().any(|t| t.table.storage.is_some());
     // Replay reads one segment at a time: with LSM tables new segments are capped so a
     // reopen's memory stays within the budget (review 13b-14; older, larger segments are read
     // as written).
@@ -382,7 +373,7 @@ pub(crate) fn open(vfs: Arc<dyn Vfs>, mut config: EngineConfig) -> Result<Engine
     let mut derived = std::mem::take(&mut target.derived);
     let ready = {
         let tables = &target.tables;
-        let authority = |t: TableId| tables[&t].authority.reader.clone();
+        let authority = |t: TableId| tables[&t].table.reader.clone();
         loaded::end_replay(
             std::mem::take(&mut target.loaded),
             &replayed.meta,
@@ -399,16 +390,10 @@ pub(crate) fn open(vfs: Arc<dyn Vfs>, mut config: EngineConfig) -> Result<Engine
     mark(Phase::RecoveryRepersist);
     let needed = replayed.replayed > 0 || replayed.torn_tail || replayed.truncated.is_some();
     let last_mutation = std::mem::take(&mut target.last_mutation);
-    let tables: BTreeMap<TableId, TableAuthority> = target
+    let tables: BTreeMap<TableId, Arc<Table>> = target
         .tables
         .into_iter()
-        .map(|(id, t)| {
-            let table = TableAuthority {
-                table: t.authority,
-                lsm: t.lsm,
-            };
-            (id, table)
-        })
+        .map(|(id, t)| (id, t.table))
         .collect();
     let mut bytes_written = 0;
     if needed {
@@ -419,11 +404,8 @@ pub(crate) fn open(vfs: Arc<dyn Vfs>, mut config: EngineConfig) -> Result<Engine
                 let next_sequence = header.tables.get(&id).map_or(0, |t| t.next_sequence);
                 CapturedTable {
                     id,
-                    table: t.table.clone(),
-                    ticket: t
-                        .table
-                        .durable
-                        .begin_checkpoint(header.visible_ts, next_sequence),
+                    table: (*t).clone(),
+                    ticket: t.durable.begin_checkpoint(header.visible_ts, next_sequence),
                 }
             })
             .collect();

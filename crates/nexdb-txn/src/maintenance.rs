@@ -17,9 +17,9 @@ impl EngineInner {
             progress |= self.maintain_one(rep) == Step::Progress;
         }
         // Phase 13b: one step of each storage task and of the checkpoint task.
-        let lsm = self.lsm_list();
+        let lsm = self.storage_tables();
         for table in &lsm {
-            progress |= self.storage_step(table) == Step::Progress;
+            progress |= self.storage_step(&**table) == Step::Progress;
         }
         if !lsm.is_empty() {
             progress |= self.checkpoint_step() == Step::Progress;
@@ -155,12 +155,12 @@ impl EngineInner {
         let weak = self.weak.clone();
         let handle = executor.spawn(Box::new(move || {
             weak.upgrade().map_or(Step::Done, |e| {
-                e.lsm_of(table).map_or(Step::Done, |lsm| {
+                e.storage_of(table).map_or(Step::Done, |lsm| {
                     // A panicking step ends the task (the executor reports it); the table is
                     // marked so stalled committers help instead of waiting for a task that
                     // never runs again (agent code review of item 6).
                     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        e.storage_step(&lsm)
+                        e.storage_step(&*lsm)
                     })) {
                         Ok(step) => step,
                         Err(panic) => {

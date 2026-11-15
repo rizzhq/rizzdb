@@ -4,7 +4,7 @@
 //! - **One storage task per LSM table** and one engine **checkpoint task** on the executor;
 //!   without an executor, `maintain()` runs one step of each and
 //!   [`EngineInner::maintain_storage`] runs steps until none has work. Storage work starts only
-//!   after recovery's re-persist (`LsmAuthority::start_storage`, asserted per step).
+//!   after recovery's re-persist (`TableStorage::start_storage`, asserted per step).
 //! - A **storage step** does the first that applies: one step of the oldest frozen memtable's
 //!   flush; a memtable run merge (computed outside, installed in a maintenance-priority commit
 //!   section); the age rule (freeze an active memtable older than `max_memtable_age`, clock
@@ -34,9 +34,10 @@ use nexdb_lsm::Tree;
 
 use crate::clock::MonoTime;
 use crate::executor::Step;
-use crate::lsm::{CompactStep, FlushStep, LsmAuthority, StorageView, retry_after};
+use crate::lsm::{CompactStep, FlushStep, StorageView, retry_after};
 use crate::sync::{Condvar, Mutex};
 use crate::synchronous::WaitHistogram;
+use crate::table::{Table, TableStorage};
 use crate::{EngineInner, locks};
 
 const RELAXED: std::sync::atomic::Ordering = std::sync::atomic::Ordering::Relaxed;
@@ -340,23 +341,22 @@ fn nanos(d: Duration) -> u64 {
 }
 
 impl EngineInner {
-    /// Every LSM table's authority (map lock: a leaf).
-    pub(crate) fn lsm_list(&self) -> Vec<std::sync::Arc<LsmAuthority>> {
-        self.lsm_tables
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    /// The background storage of every table that has one (one store read hold, released on
+    /// return).
+    pub(crate) fn storage_tables(&self) -> Vec<std::sync::Arc<dyn TableStorage>> {
+        self.store_read()
+            .tables
             .values()
-            .cloned()
+            .filter_map(|t| t.storage.clone())
             .collect()
     }
 
-    /// The typed LSM authority of `table`, if it is one.
-    pub(crate) fn lsm_of(&self, table: TableId) -> Option<std::sync::Arc<LsmAuthority>> {
-        self.lsm_tables
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    /// The background storage of `table`, if it has one.
+    pub(crate) fn storage_of(&self, table: TableId) -> Option<std::sync::Arc<dyn TableStorage>> {
+        self.store_read()
+            .tables
             .get(&table)
-            .cloned()
+            .and_then(|t| t.storage.clone())
     }
 
     /// Engine-wide LSM storage counters.
@@ -367,7 +367,7 @@ impl EngineInner {
     /// One storage step of `lsm` (a task step; spec "Storage tasks"): `Progress` if it did
     /// work. Errors are counted by the step (flush and compaction backoff, corrupt trees) and
     /// report no progress.
-    pub(crate) fn storage_step(&self, lsm: &LsmAuthority) -> Step {
+    pub(crate) fn storage_step(&self, lsm: &dyn TableStorage) -> Step {
         assert!(
             lsm.storage_started(),
             "engine bug: a storage step before recovery's re-persist"
@@ -378,7 +378,7 @@ impl EngineInner {
         }
     }
 
-    fn storage_step_inner(&self, lsm: &LsmAuthority) -> Result<bool> {
+    fn storage_step_inner(&self, lsm: &dyn TableStorage) -> Result<bool> {
         let config = *lsm.config();
         // (1) One step of the oldest frozen memtable's flush.
         if lsm.flush_step(&self.manifest, true)? != FlushStep::Nothing {
@@ -414,7 +414,7 @@ impl EngineInner {
             && !view.corrupt
             && self.lsm_env.counters.memtable_total() > config.write_buffer_bytes() / 2
         {
-            let tables = self.lsm_list();
+            let tables = self.storage_tables();
             let views: Vec<(TableId, StorageView)> = tables
                 .iter()
                 .map(|t| (t.table(), t.storage_view()))
@@ -488,11 +488,12 @@ impl EngineInner {
     }
 
     /// A commit-section freeze of `lsm`'s active memtable (maintenance priority).
-    fn freeze_step(&self, lsm: &LsmAuthority) -> bool {
+    fn freeze_step(&self, lsm: &dyn TableStorage) -> bool {
         let Some(_section) = self.maintenance_section() else {
             return false;
         };
-        lsm.freeze()
+        // Drained: every published commit is applied (P6, P7).
+        lsm.freeze(self.visible_ts())
     }
 
     /// Whether the checkpoint task has work: a requested checkpoint, or more WAL bytes
@@ -570,12 +571,12 @@ impl EngineInner {
         let mut any = self.wal_spare_step();
         loop {
             let mut progress = false;
-            for lsm in self.lsm_list() {
-                while self.storage_step(&lsm) == Step::Progress {
+            for lsm in self.storage_tables() {
+                while self.storage_step(&*lsm) == Step::Progress {
                     progress = true;
                 }
             }
-            if !self.lsm_tables_empty() && self.checkpoint_step() == Step::Progress {
+            if self.has_storage_tables() && self.checkpoint_step() == Step::Progress {
                 progress = true;
             }
             if !progress {
@@ -587,11 +588,11 @@ impl EngineInner {
 
     /// Storage steps of `table` until none has work. Returns whether any did.
     pub fn maintain_storage_for(&self, table: TableId) -> bool {
-        let Some(lsm) = self.lsm_of(table) else {
+        let Some(lsm) = self.storage_of(table) else {
             return false;
         };
         let mut any = false;
-        while self.storage_step(&lsm) == Step::Progress {
+        while self.storage_step(&*lsm) == Step::Progress {
             any = true;
         }
         any
@@ -599,20 +600,21 @@ impl EngineInner {
 
     /// Whether the storage task of the table that clears `stall` died (it panicked).
     fn storage_task_dead(&self, stall: Stall) -> bool {
-        self.lsm_of(stall.table()).is_some_and(|l| l.task_dead())
+        self.storage_of(stall.table())
+            .is_some_and(|l| l.task_dead())
     }
 
-    /// Whether the engine has no LSM table (map lock: a leaf).
-    pub(crate) fn lsm_tables_empty(&self) -> bool {
-        self.lsm_tables
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_empty()
+    /// Whether some table has background storage (an LSM table).
+    pub(crate) fn has_storage_tables(&self) -> bool {
+        self.store_read()
+            .tables
+            .values()
+            .any(|t| t.storage.is_some())
     }
 
     /// The stall rule for a commit writing `lsm` (spec "Write stall"); corrupt tables are
     /// excluded from the global rule (review 13b-11).
-    fn stall_of(&self, lsm: &LsmAuthority) -> Option<Stall> {
+    fn stall_of(&self, lsm: &dyn TableStorage) -> Option<Stall> {
         let config = lsm.config();
         let view = lsm.storage_view();
         if view.corrupt {
@@ -644,7 +646,7 @@ impl EngineInner {
         if self.lsm_env.counters.memtable_total() <= config.write_buffer_bytes() {
             return None;
         }
-        let tables = self.lsm_list();
+        let tables = self.storage_tables();
         let mut total = 0u64;
         let mut largest: Option<(usize, TableId)> = None;
         for t in &tables {
@@ -664,17 +666,20 @@ impl EngineInner {
     }
 
     /// The write stall and help of `Txn::prepare` for a commit writing `table` (before the
-    /// commit mutex; spec "Write stall"): returns once the stall rule clears.
+    /// commit mutex; spec "Write stall"): returns once the stall rule clears. Nothing for a
+    /// table without background storage.
     ///
     /// # Errors
     ///
     /// `WriteStalled` after `stall_timeout` (clock seam), `StorageCorrupted` if the table's
     /// tree became corrupt meanwhile, a help step's `Io`; nothing is written.
-    pub(crate) fn admit_lsm_write(&self, table: TableId) -> Result<()> {
-        let Some(lsm) = self.lsm_of(table) else {
+    pub(crate) fn admit_storage(&self, table: &Table) -> Result<()> {
+        let Some(lsm) = &table.storage else {
             return Ok(());
         };
-        if self.stall_of(&lsm).is_none() {
+        let lsm = &**lsm;
+        let table = table.id;
+        if self.stall_of(lsm).is_none() {
             return Ok(());
         }
         let counters = &self.lsm_env.counters;
@@ -693,7 +698,7 @@ impl EngineInner {
         let mut help_not_before: Option<MonoTime> = None;
         loop {
             let seen = progress.generation();
-            let Some(stall) = self.stall_of(&lsm) else {
+            let Some(stall) = self.stall_of(lsm) else {
                 record();
                 return Ok(());
             };
@@ -745,7 +750,7 @@ impl EngineInner {
 
     /// When the job a failed help step of `stall` ran may be retried (its backoff).
     fn help_retry_at(&self, stall: Stall) -> Option<MonoTime> {
-        let lsm = self.lsm_of(stall.table())?;
+        let lsm = self.storage_of(stall.table())?;
         match stall {
             Stall::Frozen(_) | Stall::Budget(_) => lsm.flush_retry_at(),
             Stall::LevelZero(_, tree) => lsm.compaction_retry_at(tree),
@@ -774,7 +779,7 @@ impl EngineInner {
         // wait for itself); a failed checkpoint is retried at the next such help and never
         // fails the commit.
         if result.is_ok()
-            && let Some(lsm) = self.lsm_of(stall.table())
+            && let Some(lsm) = self.storage_of(stall.table())
         {
             let stop = lsm.config().l0_stop.max(1);
             let needed = || lsm.storage_view().uninstalled >= stop;
@@ -795,12 +800,12 @@ impl EngineInner {
 
     fn help_inner(&self, stall: Stall) -> Result<bool> {
         match stall {
-            Stall::Frozen(t) => match self.lsm_of(t) {
+            Stall::Frozen(t) => match self.storage_of(t) {
                 Some(lsm) => lsm.flush_oldest(&self.manifest),
                 None => Ok(false),
             },
             Stall::LevelZero(t, tree) => {
-                let Some(lsm) = self.lsm_of(t) else {
+                let Some(lsm) = self.storage_of(t) else {
                     return Ok(false);
                 };
                 let i = usize::from(tree == Tree::Keys);
@@ -819,10 +824,10 @@ impl EngineInner {
                 Ok(any)
             }
             Stall::Budget(t) => {
-                let Some(lsm) = self.lsm_of(t) else {
+                let Some(lsm) = self.storage_of(t) else {
                     return Ok(false);
                 };
-                let froze = lsm.storage_view().frozen == 0 && self.freeze_step(&lsm);
+                let froze = lsm.storage_view().frozen == 0 && self.freeze_step(&*lsm);
                 Ok(lsm.flush_oldest(&self.manifest)? || froze)
             }
         }

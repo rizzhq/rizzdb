@@ -9,9 +9,7 @@ use nexdb_log::{CatalogChange, CatalogRecord, Record};
 use crate::open::lsm_unsupported;
 use crate::store::{CatalogEntry, IndexEntry, ProjectionEntry, apply_ddl_and_publish};
 use crate::sync::{Arc, Ordering, write};
-use crate::{
-    EngineInner, RepId, RowStorage, TableAuthority, anatomy, index, projection, synchronous,
-};
+use crate::{EngineInner, RepId, RowStorage, anatomy, index, projection, synchronous};
 
 impl EngineInner {
     /// Appends a DDL record durably in a drained section (append and sync: DDL drains, ADR
@@ -105,7 +103,7 @@ impl EngineInner {
             change: CatalogChange::CreateTable(def.clone()),
         });
         section.push_history(&published);
-        let TableAuthority { table, lsm } = Self::new_authority(
+        let table = Self::new_authority(
             &self.config,
             &self.locks,
             &self.lsm_env,
@@ -115,13 +113,9 @@ impl EngineInner {
             None,
         )
         .expect("the configuration chose the table's storage kind");
-        let is_lsm = lsm.is_some();
-        if let Some(lsm) = lsm {
-            lsm.start_storage();
-            self.lsm_tables
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(id, lsm);
+        let is_lsm = table.storage.is_some();
+        if let Some(storage) = &table.storage {
+            storage.start_storage();
         }
         let _poison = synchronous::PoisonOnUnwind(&self.poisoned);
         apply_ddl_and_publish(

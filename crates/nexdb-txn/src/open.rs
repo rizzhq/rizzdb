@@ -11,10 +11,11 @@ use crate::lsm::LsmAuthority;
 use crate::reference::RefAuthority;
 use crate::store::{CatalogEntry, IndexEntry, ProjectionEntry, Store};
 use crate::sync::{Arc, AtomicBool, AtomicU64, RwLock};
+use crate::table::TableStorage;
 use crate::{
     CaptureProbeCell, CommitSection, EngineConfig, EngineInner, ProjectionStats, RepId,
-    RetentionCounters, RowStorage, SnapshotRegistry, Table, TableAuthority, anatomy, columnar,
-    conflict, index, loaded, locks, lsm, persist, projection, synchronous, testing,
+    RetentionCounters, RowStorage, SnapshotRegistry, Table, anatomy, columnar, conflict, index,
+    loaded, locks, lsm, persist, projection, synchronous, testing,
 };
 
 /// Phase 15: a manifest component that does not match the catalog's storage of its table.
@@ -45,7 +46,7 @@ impl EngineInner {
         durable: Durable,
         checkpointer: Checkpointer,
         history: std::sync::Arc<CatalogHistory>,
-        authorities: std::collections::BTreeMap<TableId, TableAuthority>,
+        tables: std::collections::BTreeMap<TableId, std::sync::Arc<Table>>,
         locks: std::sync::Arc<locks::LockStats>,
         mut config: EngineConfig,
         vfs: std::sync::Arc<dyn Vfs>,
@@ -57,17 +58,7 @@ impl EngineInner {
             attach,
             last_mutation,
         } = recovered;
-        let mut lsm_tables = std::collections::BTreeMap::new();
-        let mut authorities: std::collections::BTreeMap<TableId, std::sync::Arc<Table>> =
-            authorities
-                .into_iter()
-                .map(|(id, t)| {
-                    if let Some(l) = t.lsm {
-                        lsm_tables.insert(id, l);
-                    }
-                    (id, t.table)
-                })
-                .collect();
+        let mut authorities = tables;
         let meta = durable.meta().clone();
         // Phase 20: the WAL was synced through the recovered (or created) state.
         debug_assert_eq!(durable.synced_through(), meta.visible_ts);
@@ -146,8 +137,8 @@ impl EngineInner {
         }
         // Recovery's re-persist is done (or the database was just created): durable flush
         // installs may start (Phase 13b, review 13b-3.2).
-        for l in lsm_tables.values() {
-            l.start_storage();
+        for storage in store.tables.values().filter_map(|t| t.storage.as_ref()) {
+            storage.start_storage();
         }
         let visible = meta.visible_ts.get();
         let next_txn = meta.next_txn_id.get();
@@ -251,7 +242,6 @@ impl EngineInner {
             next_txn_id: AtomicU64::new(next_txn),
             recovery,
             lsm_env,
-            lsm_tables: std::sync::RwLock::new(lsm_tables),
             storage_tasks: std::sync::Mutex::new(Some(std::collections::BTreeMap::new())),
             wal_appended,
             checkpoint_wal_mark: std::sync::atomic::AtomicU64::new(0),
@@ -280,7 +270,7 @@ impl EngineInner {
         created_at: Timestamp,
         next_sequence: u64,
         component: Option<TableComponent>,
-    ) -> Result<TableAuthority> {
+    ) -> Result<std::sync::Arc<Table>> {
         let (name, id) = (def.name.clone(), def.id);
         let (def, locks) = (def.clone(), locks.clone());
         if def.storage.is_lsm() {
@@ -298,14 +288,12 @@ impl EngineInner {
                 )
                 .with_batch(config.test.work_batch),
             );
-            return Ok(TableAuthority {
-                table: std::sync::Arc::new(testing::ReadFaults::wrap(
-                    config.test.read_faults.as_ref(),
-                    &name,
-                    Table::new(id, a.clone()),
-                )),
-                lsm: Some(a),
-            });
+            let storage: std::sync::Arc<dyn TableStorage> = a.clone();
+            return Ok(std::sync::Arc::new(testing::ReadFaults::wrap(
+                config.test.read_faults.as_ref(),
+                &name,
+                Table::new(id, a, Some(storage)),
+            )));
         }
         let table = if config.test.columnar_tables.contains(&def.name) {
             Table::new(
@@ -315,6 +303,7 @@ impl EngineInner {
                         .with_batch(config.test.work_batch)
                         .with_component(component),
                 ),
+                None,
             )
         } else {
             Table::new(
@@ -325,16 +314,14 @@ impl EngineInner {
                         .with_apply_checks(!config.test.break_uniqueness)
                         .with_component(component),
                 ),
+                None,
             )
         };
-        Ok(TableAuthority {
-            table: std::sync::Arc::new(testing::ReadFaults::wrap(
-                config.test.read_faults.as_ref(),
-                &name,
-                table,
-            )),
-            lsm: None,
-        })
+        Ok(std::sync::Arc::new(testing::ReadFaults::wrap(
+            config.test.read_faults.as_ref(),
+            &name,
+            table,
+        )))
     }
 
     /// Recovery (Phase 13a spec, "Authority trait", `open`): the authority of a table whose
@@ -360,7 +347,7 @@ impl EngineInner {
         component: &TableComponent,
         vfs: &dyn Vfs,
         names: &[String],
-    ) -> Result<TableAuthority> {
+    ) -> Result<std::sync::Arc<Table>> {
         let entry = match component {
             TableComponent::FullState(e) => *e,
             TableComponent::Lsm(e) => {
@@ -381,14 +368,12 @@ impl EngineInner {
                     )?
                     .with_batch(config.test.work_batch),
                 );
-                return Ok(TableAuthority {
-                    table: std::sync::Arc::new(testing::ReadFaults::wrap(
-                        config.test.read_faults.as_ref(),
-                        &def.name,
-                        Table::new(def.id, a.clone()),
-                    )),
-                    lsm: Some(a),
-                });
+                let storage: std::sync::Arc<dyn TableStorage> = a.clone();
+                return Ok(std::sync::Arc::new(testing::ReadFaults::wrap(
+                    config.test.read_faults.as_ref(),
+                    &def.name,
+                    Table::new(def.id, a, Some(storage)),
+                )));
             }
         };
         if def.storage.is_lsm() {
@@ -409,7 +394,7 @@ impl EngineInner {
                 .with_component(Some(component.clone()))
                 .opened_at(at);
             load(&|id, ts, row| a.load_row(id, ts, row))?;
-            Table::new(def.id, std::sync::Arc::new(a))
+            Table::new(def.id, std::sync::Arc::new(a), None)
         } else {
             let a = RefAuthority::new(d, created_at, entry.next_sequence, l)
                 .with_batch(config.test.work_batch)
@@ -417,16 +402,13 @@ impl EngineInner {
                 .with_component(Some(component.clone()))
                 .opened_at(at);
             load(&|id, ts, row| a.load_row(id, ts, row))?;
-            Table::new(def.id, std::sync::Arc::new(a))
+            Table::new(def.id, std::sync::Arc::new(a), None)
         };
-        Ok(TableAuthority {
-            table: std::sync::Arc::new(testing::ReadFaults::wrap(
-                config.test.read_faults.as_ref(),
-                &def.name,
-                table,
-            )),
-            lsm: None,
-        })
+        Ok(std::sync::Arc::new(testing::ReadFaults::wrap(
+            config.test.read_faults.as_ref(),
+            &def.name,
+            table,
+        )))
     }
 }
 

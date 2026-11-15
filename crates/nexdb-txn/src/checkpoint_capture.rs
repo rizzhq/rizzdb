@@ -89,18 +89,12 @@ impl EngineInner {
     ///
     /// `Poisoned` if the engine is poisoned; the checkpoint's errors.
     pub fn checkpoint_flushing(&self) -> Result<()> {
-        let tables: Vec<_> = self
-            .lsm_tables
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .values()
-            .cloned()
-            .collect();
-        for lsm in tables {
+        for lsm in self.storage_tables() {
             let Some(_section) = self.maintenance_section() else {
                 return Err(Error::Poisoned);
             };
-            lsm.freeze();
+            // Drained: the freeze point is the section's `visible_ts` (P7).
+            lsm.freeze(self.visible_ts());
         }
         self.checkpoint_run_with(true)
     }

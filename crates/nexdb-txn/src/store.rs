@@ -488,6 +488,7 @@ mod loom_tests {
                     0,
                     Arc::default(),
                 )),
+                None,
             ));
             store.add_table(
                 CatalogEntry {
@@ -633,6 +634,7 @@ mod loom_tests {
                         0,
                         Arc::default(),
                     )),
+                    None,
                 ));
                 apply_ddl_and_publish(
                     &LockStats::default(),

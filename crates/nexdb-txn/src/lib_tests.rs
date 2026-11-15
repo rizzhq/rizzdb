@@ -196,7 +196,6 @@ fn open_authority_rejects_a_component_of_another_storage() {
     );
     let open = |def: &TableDef, component: &TableComponent| {
         EngineInner::open_authority(&config, &locks, &env, def, ts(1), component, &vfs, &[])
-            .map(|t| t.table)
     };
     let lsm_entry = TableComponent::Lsm(LsmEntry {
         table: kv_def().id,
@@ -268,7 +267,6 @@ fn open_authority_checks_the_component() {
             &c.lsm,
         );
         EngineInner::open_authority(c, &locks, &env, &def, ts(1), component, &vfs, &names)
-            .map(|t| t.table)
     };
     assert!(matches!(
         open(&config, &lsm),

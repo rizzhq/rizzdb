@@ -93,8 +93,6 @@ use nexdb_core::{Result, TableId, Timestamp};
 use nexdb_log::{CatalogHistory, Checkpointer, Durable, Record, RecoveryReport, Vfs};
 pub use nexdb_log::{InvalidRecordPolicy, Truncation};
 
-use crate::lsm::LsmAuthority;
-
 use crate::store::Store;
 use crate::sync::{Arc, AtomicBool, AtomicU64, Ordering, RwLock};
 
@@ -284,8 +282,8 @@ impl Engine {
         }
         inner.spawn_wal_spare_task();
         // After recovery's re-persist (review 13b-3.2): one storage task per LSM table.
-        for lsm in inner.lsm_list() {
-            inner.spawn_storage_task(lsm.table());
+        for storage in inner.storage_tables() {
+            inner.spawn_storage_task(storage.table());
         }
         Self { inner }
     }
@@ -423,9 +421,6 @@ pub struct EngineInner {
     recovery: RecoveryReport,
     /// What the LSM authorities share (directory, retire queue, block cache).
     pub(crate) lsm_env: std::sync::Arc<lsm::LsmEnv>,
-    /// The LSM tables' authorities, typed (storage tasks, stalls, test hooks). A leaf lock.
-    pub(crate) lsm_tables:
-        std::sync::RwLock<std::collections::BTreeMap<TableId, std::sync::Arc<LsmAuthority>>>,
     /// The storage tasks (one per LSM table) and the checkpoint task (spawned with the first
     /// LSM table); emptied by `Engine::drop`.
     storage_tasks: std::sync::Mutex<Option<std::collections::BTreeMap<StorageTask, TaskHandle>>>,
@@ -452,13 +447,6 @@ enum StorageTask {
     Checkpoint,
     /// Prepares preallocated WAL segments (Phase 20 item 4).
     WalSpare,
-}
-
-/// A table as the engine builds it: the [`Table`] (possibly wrapped by the read-fault test
-/// wrapper) and, for an LSM table, the typed handle.
-pub(crate) struct TableAuthority {
-    pub table: std::sync::Arc<Table>,
-    pub lsm: Option<std::sync::Arc<LsmAuthority>>,
 }
 
 impl std::fmt::Debug for EngineInner {
