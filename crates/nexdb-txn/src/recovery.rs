@@ -287,20 +287,32 @@ impl ReplayTarget for EngineReplay<'_> {
         for m in &record.mutations {
             self.last_mutation.insert(m.table, ts);
         }
-        let mut by_table: BTreeMap<TableId, Vec<Applied<'_>>> = BTreeMap::new();
-        for (m, p) in record.mutations.iter().zip(prevs) {
-            if !self.applies(ts)(m.table) {
+        // Phase 21 (the publish step's apply, ADR 0024 decision 3): one `apply` per touched
+        // table whose component replays the record, run by run in write-set order.
+        debug_assert!(
+            record
+                .mutations
+                .windows(2)
+                .all(|w| (w[0].table, w[0].row_id) < (w[1].table, w[1].row_id)),
+            "mutations in write-set order"
+        );
+        let mut applied: Vec<Applied<'_>> = Vec::new();
+        let mut at = 0;
+        for run in record.mutations.chunk_by(|a, b| a.table == b.table) {
+            let run_prevs = &prevs[at..at + run.len()];
+            at += run.len();
+            let table = run[0].table;
+            if !self.applies(ts)(table) {
                 continue;
             }
-            by_table.entry(m.table).or_default().push(Applied {
+            applied.clear();
+            applied.extend(run.iter().zip(run_prevs).map(|(m, p)| Applied {
                 mutation: m,
                 prev: p.as_ref().map(|p| Prev {
                     len: p.len,
                     key: &p.key,
                 }),
-            });
-        }
-        for (table, applied) in by_table {
+            }));
             let t = self.table(table);
             t.table.sink.apply(ts, &applied);
             // Phase 13b, "Replay": a memtable apply froze at `memtable_bytes` is spilled to runs

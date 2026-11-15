@@ -866,8 +866,8 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry `Work-Item: ph
 | 2 | `lsm_tables` removal: `TableStorage`, `LsmProbe`; every [bypass site](#every-lsm_tables-bypass-and-its-replacement) switched, recovery included | Exit 2 (`rg` checks); storage tasks, stalls and help tests unchanged | 1c | Implemented | 5ed164d |
 | 3 | Catalog snapshot: `CatalogSnapshot` in a `RootCell`, the section's copy, construction after recovery, `Txn` holds its snapshot, sequence-step schema check on `section.catalog`, `Table::last_mutation`, `Store` and `LockClass::Store` deleted | Exit 4; loom DDL model; `SchemaChanged` after `ALTER`-after-`begin` test; work-bound class list | 2 | Implemented  049a974 |
 | 4a | Touched-only table apply: `Pending.tables`, `chunk_by` apply, non-empty `apply` assert, no DDL apply, coverage `[lower, visible_ts]`, `Txn::guarded` upper assert, `freeze(at)`, `schema_changed` at `ts`, `begin_checkpoint` `<=`, `latest` at `applied_through` | Exit 3 (table applies); P1–P3, P5–P7 tests (apply count, freeze points); loom P2 | 3 | Implemented  a32585d |
-| 4b | Touched-only representations: dense `SyncSet::advance` deleted, `RepShared::covered` without `read_ts ≤ applied`, reader order, loom models adapted | Exit 3 (writer calls with indexed tables); P1a; projection and index loom models | 4a | Implemented | |
-| 4c | Recovery on `Table` (`chunk_by`, `applied_through` reads); crash-loop driver with multi-table transactions and a cold table; cold-table WAL test | Crash-loop campaign 200 seeds × storage × sync/50 % async (exit 8); cold-table WAL test | 4b | Pending | |
+| 4b | Touched-only representations: dense `SyncSet::advance` deleted, `RepShared::covered` without `read_ts ≤ applied`, reader order, loom models adapted | Exit 3 (writer calls with indexed tables); P1a; projection and index loom models | 4a | Implemented  0ee7a87 |
+| 4c | Recovery on `Table` (`chunk_by`, `applied_through` reads); crash-loop driver with multi-table transactions and a cold table; cold-table WAL test | Crash-loop campaign 200 seeds × storage × sync/50 % async (exit 8); cold-table WAL test | 4b | Implemented | |
 | 5 | `TableReader` reads: `multi_get`, `scan` (range, projection, filter), `key_range` cursors on reference and columnar (chunked holds); engine callers switched (index lookups and scans, facet rechecks, scans, `Txn::scan_chunk`); `Txn::get_many`, `get_many_columns` | Unit and differential read tests; work bound for `multi_get` and cursors; `column_scan` and `scan_chunk` gone | 4c | Pending | |
 | 6 | LSM lazy entries decode, `value_columns`, `Result` value access (cursors, flush, compaction → `corruption()`), `entry_values_decoded` counter, cache charge, `read_into` (`StdVfs`, `SimVfs`, `CheckedVfs`), block buffers | Lazy-decode property test; corrupt-value read and compaction cases; projected = whole decode; `read_into` unit tests per `Vfs` | 5 | Pending | |
 | 7 | LSM `multi_point_read`, `LsmAuthority::multi_get`, `key_range` through batched row reads, LSM `scan` projection | Batched-read equality and block-count tests; LSM-vs-reference harness | 6 | Pending | |
@@ -1031,6 +1031,36 @@ Clarifications made during implementation (added by implementation commits).
     indexes and 2 projections. A commit touching {3, 7} gives 2 index and 1 projection writer
     calls (`SyncStats::applies`), leaves the other writers' `applied` unchanged, and lookups
     on every index at the new `visible_ts` answer at once.
+21. **Item 4c: recovery.** Replay applies each `chunk_by` run whose table's component
+    replays the record (one reused `Applied` vector, a write-set order `debug_assert`), then
+    spills through `Table::storage`. `live()` and `key_taken()` already read at
+    `sink.applied_through()`.
+22. **Item 4c: crash loop.** The driver (`crates/nexdb-bench/src/crash.rs`) creates a side
+    table and a cold table after `setup`. The cold table gets one row and is never written
+    again. About 30 % of the driver's commits also insert one side row keyed by the commit's
+    timestamp, chosen by a separate RNG stream so the driver's own choices stay unchanged.
+    Every recovery checks that the side table holds exactly the keys at or below the
+    recovered `visible_ts` (lost `Async` suffixes and the in-flight commit included) and
+    that the cold table holds its row. The install and checkpoint content checks compare
+    every table. The new workload moved the halt points, so the coverage pins of
+    `tests/crash_loop.rs` were searched again (`release-checked`, `nexdb-experiment crash`)
+    and are recorded in its doc comments. The plain reference seed is 27 (was 23), the LSM
+    seed 439 (was 374), and the async pins are 41 (reference, was 25), 4 (reference
+    preallocated, was 0), 5 (LSM, unchanged) and 33 (LSM preallocated, was 16).
+23. **Item 4c: campaign** (`release-checked`, `nexdb-experiment crash --rows 300
+    --iterations 3 --async-percent 0|50 --storage reference|lsm`, seeds 0–199 each: 800
+    loops, 2 400 recoveries): no failure.
+    - Reference, sync: 34 recoveries at `A + 1`.
+    - Reference, 50 % async: 205 with `Async` loss, 11 torn groups, 23 at `A + 1`.
+    - LSM, sync: 6 at `A + 1`, 280 620 installed LSM components checked.
+    - LSM, 50 % async: 169 with `Async` loss, 2 torn groups.
+    Column-primary storage was not part of the campaign (its CI loop runs).
+24. **Item 4c: cold-table WAL test.**
+    `touched_apply::a_cold_table_does_not_hold_the_wal_back` runs on reference storage (plain
+    checkpoints) and on LSM storage (`checkpoint_flushing`). It writes table A once, then 10
+    rounds of about 12 KiB to table B, each followed by a checkpoint, with 4 KiB WAL
+    segments. A's `replay_from` is the last checkpoint's `C`, the first remaining WAL
+    segment starts above A's write, and a reopen replays nothing.
 
 ## Review log
 
