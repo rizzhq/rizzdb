@@ -23,7 +23,8 @@
 //! guard's leave check, so an excluded pin still reports `SnapshotTooOld` first), count it as a
 //! failed build attempt, end an index prune pass at it, or fail the checkpoint with it.
 
-use std::sync::Arc;
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex};
 
 use nexdb_core::{
     Batch, ColumnId, KeyRange, Result, Row, RowChunk, RowId, SnapshotInterval, TableDef, TableId,
@@ -34,7 +35,13 @@ use crate::authority::{
     Applied, CheckpointTicket, ColumnScan, ComponentEdit, ComponentFiles, RetainedBatch,
     TableComponent, check_chunk_max, column_scan_args,
 };
+use nexdb_log::Checkpointer;
+use nexdb_log::files::FileId;
+use nexdb_lsm::Tree;
+
+use crate::clock::MonoTime;
 use crate::locks::WORK_BOUND;
+use crate::lsm::{CompactStep, FlushStep, LsmConfig, LsmStatus, MemMerge, StorageView};
 use crate::store::PruneStep;
 
 /// Which columns a read returns (ADR 0024 decision 1).
@@ -484,6 +491,81 @@ pub trait TableProbe: Send + Sync {
         let _ = (key, ts);
         None
     }
+
+    /// The LSM test and measurement hooks; LSM tables only.
+    fn lsm(&self) -> Option<&dyn LsmProbe> {
+        None
+    }
+}
+
+/// The LSM test and measurement hooks (the `Engine::lsm_*` targets). `#[doc(hidden)] pub`
+/// because [`TableProbe::lsm`] returns it; called only through the `Engine::lsm_*` wrappers.
+#[doc(hidden)]
+pub trait LsmProbe: Send + Sync {
+    /// Flushes the oldest frozen memtable to completion and installs it; whether there was
+    /// one.
+    ///
+    /// # Errors
+    ///
+    /// The flush's errors.
+    fn flush_oldest(&self, manifest: &Mutex<Checkpointer>) -> Result<bool>;
+
+    /// Runs one compaction of `tree` to completion; whether one was installed.
+    ///
+    /// # Errors
+    ///
+    /// The compaction's errors.
+    fn compact(&self, tree: Tree, manifest: &Mutex<Checkpointer>) -> Result<bool>;
+
+    /// Compacts every level-0 run of `tree` into level 1; whether one was installed.
+    ///
+    /// # Errors
+    ///
+    /// The compactions' errors; `Unsupported` with uninstalled runs.
+    fn compact_level0(&self, tree: Tree, manifest: &Mutex<Checkpointer>) -> Result<bool>;
+
+    /// The table's LSM counters.
+    fn status(&self) -> LsmStatus;
+
+    /// The run files the published root names.
+    fn run_ids(&self) -> BTreeSet<FileId>;
+
+    /// A hook run inside `installed` between the `Version` build and the root swap.
+    fn set_install_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>);
+
+    /// A hook run by every flush after its job finished, before its install.
+    fn set_flush_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>);
+}
+
+/// The background storage of an LSM table (ADR 0024 decision 1; replaces the engine's typed
+/// registry of LSM handles). The methods are the LSM table's inherent methods of the same
+/// names, except `freeze`, which takes its timestamp.
+pub(crate) trait TableStorage: Send + Sync {
+    fn table(&self) -> TableId;
+    fn config(&self) -> &LsmConfig;
+    fn start_storage(&self);
+    fn storage_started(&self) -> bool;
+    fn storage_view(&self) -> StorageView;
+    fn corruption(&self) -> Option<nexdb_core::Error>;
+    fn task_dead(&self) -> bool;
+    fn mark_task_dead(&self);
+    /// Freezes a non-empty active memtable at `at` (the caller's drained `visible_ts`);
+    /// whether it froze. Called in a drained commit section.
+    fn freeze(&self, at: Timestamp) -> bool;
+    fn flush_step(&self, manifest: &Mutex<Checkpointer>, task: bool) -> Result<FlushStep>;
+    fn flush_oldest(&self, manifest: &Mutex<Checkpointer>) -> Result<bool>;
+    fn flush_retry_at(&self) -> Option<MonoTime>;
+    fn compact_step(
+        &self,
+        tree: Tree,
+        manifest: &Mutex<Checkpointer>,
+        task: bool,
+    ) -> Result<CompactStep>;
+    fn compaction_retry_at(&self, tree: Tree) -> Option<MonoTime>;
+    fn compact_all(&self, manifest: &Mutex<Checkpointer>) -> Result<()>;
+    fn memtable_merge(&self) -> Option<MemMerge>;
+    fn install_memtable_merge(&self, merged: MemMerge) -> bool;
+    fn spill(&self, manifest: &Mutex<Checkpointer>, allowed: &dyn Fn() -> bool) -> Result<()>;
 }
 
 /// [`TableProbe::latest`] of a table whose reads are `reader`: every live row's latest version
@@ -524,6 +606,8 @@ pub(crate) struct Table {
     pub gc: Arc<dyn Gc>,
     /// Test and measurement probes.
     pub probe: Arc<dyn TableProbe>,
+    /// The background storage of an LSM table.
+    pub storage: Option<Arc<dyn TableStorage>>,
 }
 
 impl std::fmt::Debug for Table {
@@ -535,8 +619,8 @@ impl std::fmt::Debug for Table {
 }
 
 impl Table {
-    /// All trait objects from one implementation.
-    pub fn new<T>(id: TableId, a: Arc<T>) -> Self
+    /// All trait objects from one implementation, and the table's background storage.
+    pub fn new<T>(id: TableId, a: Arc<T>, storage: Option<Arc<dyn TableStorage>>) -> Self
     where
         T: TableReader + ApplySink + DurableComponent + Gc + TableProbe + 'static,
     {
@@ -547,6 +631,7 @@ impl Table {
             durable: a.clone(),
             gc: a.clone(),
             probe: a,
+            storage,
         }
     }
 

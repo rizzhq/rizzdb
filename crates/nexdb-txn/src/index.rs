@@ -3107,6 +3107,7 @@ pub(crate) mod loom_tests {
                 0,
                 std::sync::Arc::default(),
             )),
+            None,
         ));
         store.add_table(
             CatalogEntry {

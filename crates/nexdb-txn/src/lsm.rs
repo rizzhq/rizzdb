@@ -780,7 +780,7 @@ struct FlushState {
     /// (`backoff × 2^(k−1)`).
     failures: u32,
     /// The storage task retries no earlier (clock seam), nor does a stalled committer's help
-    /// (`EngineInner::admit_lsm_write`).
+    /// (`EngineInner::admit_storage`).
     retry_at: MonoTime,
 }
 
@@ -2819,6 +2819,10 @@ impl TableProbe for LsmAuthority {
     fn latest(&self) -> Result<Vec<(RowId, Timestamp, Row)>> {
         crate::table::latest_rows(self, self.applied_through())
     }
+
+    fn lsm(&self) -> Option<&dyn crate::table::LsmProbe> {
+        Some(self)
+    }
 }
 
 #[cfg(all(test, not(loom)))]
@@ -2836,3 +2840,109 @@ impl LsmAuthority {
 
 #[cfg(all(test, not(loom)))]
 mod tests;
+
+impl crate::table::LsmProbe for LsmAuthority {
+    fn flush_oldest(&self, manifest: &std::sync::Mutex<Checkpointer>) -> Result<bool> {
+        LsmAuthority::flush_oldest(self, manifest)
+    }
+    fn compact(&self, tree: Tree, manifest: &std::sync::Mutex<Checkpointer>) -> Result<bool> {
+        LsmAuthority::compact(self, tree, manifest)
+    }
+    fn compact_level0(
+        &self,
+        tree: Tree,
+        manifest: &std::sync::Mutex<Checkpointer>,
+    ) -> Result<bool> {
+        LsmAuthority::compact_level0(self, tree, manifest)
+    }
+    fn status(&self) -> LsmStatus {
+        LsmAuthority::status(self)
+    }
+    fn run_ids(&self) -> BTreeSet<FileId> {
+        LsmAuthority::run_ids(self)
+    }
+    fn set_install_hook(&self, hook: Option<InstallHook>) {
+        LsmAuthority::set_install_hook(self, hook);
+    }
+    fn set_flush_hook(&self, hook: Option<InstallHook>) {
+        LsmAuthority::set_flush_hook(self, hook);
+    }
+}
+
+impl crate::table::TableStorage for LsmAuthority {
+    fn table(&self) -> nexdb_core::TableId {
+        LsmAuthority::table(self)
+    }
+    fn config(&self) -> &LsmConfig {
+        LsmAuthority::config(self)
+    }
+    fn start_storage(&self) {
+        LsmAuthority::start_storage(self);
+    }
+    fn storage_started(&self) -> bool {
+        LsmAuthority::storage_started(self)
+    }
+    fn storage_view(&self) -> StorageView {
+        LsmAuthority::storage_view(self)
+    }
+    fn corruption(&self) -> Option<Error> {
+        LsmAuthority::corruption(self)
+    }
+    fn task_dead(&self) -> bool {
+        LsmAuthority::task_dead(self)
+    }
+    fn mark_task_dead(&self) {
+        LsmAuthority::mark_task_dead(self);
+    }
+    /// Phase 21 items 2–3: every commit still reaches every table, so in the caller's drained
+    /// section `at` is the last applied commit, the point the freeze uses (item 4a freezes at
+    /// `at` itself).
+    fn freeze(&self, at: Timestamp) -> bool {
+        debug_assert_eq!(
+            at.get(),
+            self.applied.load(Ordering::Acquire),
+            "a drained freeze point"
+        );
+        LsmAuthority::freeze(self)
+    }
+    fn flush_step(
+        &self,
+        manifest: &std::sync::Mutex<Checkpointer>,
+        task: bool,
+    ) -> Result<FlushStep> {
+        LsmAuthority::flush_step(self, manifest, task)
+    }
+    fn flush_oldest(&self, manifest: &std::sync::Mutex<Checkpointer>) -> Result<bool> {
+        LsmAuthority::flush_oldest(self, manifest)
+    }
+    fn flush_retry_at(&self) -> Option<MonoTime> {
+        LsmAuthority::flush_retry_at(self)
+    }
+    fn compact_step(
+        &self,
+        tree: Tree,
+        manifest: &std::sync::Mutex<Checkpointer>,
+        task: bool,
+    ) -> Result<CompactStep> {
+        LsmAuthority::compact_step(self, tree, manifest, task)
+    }
+    fn compaction_retry_at(&self, tree: Tree) -> Option<MonoTime> {
+        LsmAuthority::compaction_retry_at(self, tree)
+    }
+    fn compact_all(&self, manifest: &std::sync::Mutex<Checkpointer>) -> Result<()> {
+        LsmAuthority::compact_all(self, manifest)
+    }
+    fn memtable_merge(&self) -> Option<MemMerge> {
+        LsmAuthority::memtable_merge(self)
+    }
+    fn install_memtable_merge(&self, merged: MemMerge) -> bool {
+        LsmAuthority::install_memtable_merge(self, merged)
+    }
+    fn spill(
+        &self,
+        manifest: &std::sync::Mutex<Checkpointer>,
+        allowed: &dyn Fn() -> bool,
+    ) -> Result<()> {
+        LsmAuthority::spill(self, manifest, allowed)
+    }
+}

@@ -374,6 +374,7 @@ impl crate::Table {
             durable: faulty.clone(),
             gc: faulty,
             probe: self.probe,
+            storage: self.storage,
         }
     }
 }
