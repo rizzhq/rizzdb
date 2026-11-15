@@ -33,6 +33,8 @@ never rewritten. To change a decision, write a new ADR and mark the old one as s
 | [0020](0020-stable-column-ids-and-schema-evolution.md) | Stable column identifiers and schema evolution | Accepted (identity part Phase 8, DDL part Phase 16) |
 | [0021](0021-columnar-query-results.md) | Columnar query results | Accepted |
 | [0022](0022-persisted-representations.md) | Persisted secondary representations | Accepted (Phase 14) |
+| [0023](0023-group-commit-and-watermarks.md) | Group commit, three watermarks and an ordered publish stage | Accepted (Phase 20) |
+| [0024](0024-narrow-table-storage-traits.md) | Narrow table-storage traits; commits apply only to the tables they touch | Proposed (Phase 21) |
 
 ## Reviews
 
