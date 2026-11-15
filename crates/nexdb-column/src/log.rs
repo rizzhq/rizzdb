@@ -13,7 +13,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use nexdb_core::{DataType, F64, Json, PartitionId, RowId, Timestamp, Value};
+use nexdb_core::{DataType, F64, Json, RowId, Timestamp, Value};
 
 use crate::runs::{MergedRun, RunEntry, SortedRun};
 use crate::segment::Segment;
@@ -234,7 +234,7 @@ pub(crate) struct ChunkColumn {
 /// A fixed-size block of log entries, never reallocated. Slots are written once by the single
 /// writer (Relaxed) before the root that covers them is published.
 pub(crate) struct Chunk {
-    /// `RowId.sequence` (partition `ZERO`).
+    /// `RowId.sequence`.
     row: Box<[AtomicU64]>,
     /// Commit timestamp.
     ts: Box<[AtomicU64]>,
@@ -473,14 +473,9 @@ impl DeltaWriter {
     ///
     /// # Panics
     ///
-    /// Panics if `row` is not in partition `ZERO`, a value does not fit its column, the entry
+    /// Panics if a value does not fit its column, the entry
     /// space (`u32`) is exhausted, or (debug) `ts` is below the previous entry's.
     pub fn append(&mut self, row: RowId, ts: Timestamp, values: Option<&[Value]>) {
-        assert_eq!(
-            row.partition_id,
-            PartitionId::ZERO,
-            "the delta log holds partition ZERO"
-        );
         let mut scratch = std::mem::take(&mut self.scratch);
         scratch.clear();
         if let Some(values) = values {

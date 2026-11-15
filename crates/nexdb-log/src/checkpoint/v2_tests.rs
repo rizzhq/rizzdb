@@ -13,8 +13,8 @@ use crate::testing::{FullStateFiles, STATE_CHUNK_ROWS};
 use crate::vfs::VfsFile;
 use crate::wal::WalWriter;
 use nexdb_core::{
-    ColumnDef, ColumnId, DataType, IndexDef, IndexId, PartitionId, ProjectionDef, ProjectionId,
-    Row, TableDef, Value,
+    ColumnDef, ColumnId, DataType, IndexDef, IndexId, ProjectionDef, ProjectionId, Row, TableDef,
+    Value,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -1112,10 +1112,9 @@ fn wrapper_state(at: u64, rows: u64) -> DurableState {
         table.next_sequence = rows + 10;
         for seq in 0..rows {
             let key = Value::Int64(i64::try_from(seq).unwrap());
-            table.rows.insert(
-                RowId::new(PartitionId::ZERO, seq),
-                (ts(2), Row::new(vec![key])),
-            );
+            table
+                .rows
+                .insert(RowId::new(seq), (ts(2), Row::new(vec![key])));
         }
         s.tables.insert(tid(t), table);
     }
@@ -1372,7 +1371,7 @@ fn valid_state(rows: u64) -> DurableState {
             catalog_version: CatalogVersion::new(1),
             mutations: vec![RowMutation {
                 table: tid(0),
-                row_id: RowId::new(PartitionId::ZERO, i),
+                row_id: RowId::new(i),
                 op: MutationOp::Put(Row::new(vec![Value::Int64(i64::try_from(i).unwrap())])),
             }],
         }));
@@ -1398,14 +1397,10 @@ fn scripted_chunk(rows: &[(u64, u64)], resume_after: Option<u64>) -> Result<RowC
             .iter()
             .map(|&(seq, at)| {
                 let key = Value::Int64(i64::try_from(seq).unwrap());
-                (
-                    RowId::new(PartitionId::ZERO, seq),
-                    ts(at),
-                    Row::new(vec![key]),
-                )
+                (RowId::new(seq), ts(at), Row::new(vec![key]))
             })
             .collect(),
-        resume_after: resume_after.map(|s| RowId::new(PartitionId::ZERO, s)),
+        resume_after: resume_after.map(RowId::new),
     })
 }
 

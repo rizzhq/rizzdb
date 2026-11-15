@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use nexdb_core::{
-    CatalogVersion, ConflictTarget, Error, KeyRange, PartitionId, Result, Row, RowId, Snapshot,
-    TableDef, TableDefInput, TableId, Timestamp, Value,
+    CatalogVersion, ConflictTarget, Error, KeyRange, Result, Row, RowId, Snapshot, TableDef,
+    TableDefInput, TableId, Timestamp, Value,
 };
 
 #[derive(Clone, Debug)]
@@ -477,7 +477,7 @@ impl ModelTxn {
             return Err(Error::DuplicateKey { table });
         }
         let state = m.tables.get_mut(&table).unwrap();
-        let id = RowId::new(PartitionId::ZERO, state.next_sequence);
+        let id = RowId::new(state.next_sequence);
         state.next_sequence += 1;
         self.writes.insert((table, id), WriteOp::Insert(row));
         Ok(id)
@@ -700,7 +700,7 @@ mod tests {
             tx.insert(&mut m, t, Row::new(vec![Value::Null, Value::Null])),
             Err(Error::NullViolation { .. })
         ));
-        let missing = RowId::new(PartitionId::ZERO, 99);
+        let missing = RowId::new(99);
         assert_eq!(
             tx.delete(&m, t, missing),
             Err(Error::RowNotFound {
@@ -833,10 +833,10 @@ mod tests {
     fn insert_as_mirrors_given_ids() {
         let (mut m, t) = setup();
         let mut tx = m.begin();
-        let id = RowId::new(PartitionId::ZERO, 7);
+        let id = RowId::new(7);
         tx.insert_as(&mut m, t, id, row(1, 1)).unwrap();
         assert_eq!(
-            tx.insert_as(&mut m, t, RowId::new(PartitionId::ZERO, 8), row(1, 2)),
+            tx.insert_as(&mut m, t, RowId::new(8), row(1, 2)),
             Err(Error::DuplicateKey { table: t })
         );
         assert_eq!(tx.insert(&mut m, t, row(2, 2)).unwrap().sequence, 8);
@@ -1002,9 +1002,7 @@ mod tests {
             commit_ts: Timestamp::new(2),
             row: Some(row(1, 7)),
         };
-        state
-            .rows
-            .insert(RowId::new(PartitionId::ZERO, 1), vec![version]);
+        state.rows.insert(RowId::new(1), vec![version]);
         m.check_invariants();
     }
 

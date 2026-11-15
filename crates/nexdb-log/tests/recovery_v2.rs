@@ -11,8 +11,8 @@
 use std::sync::Arc;
 
 use nexdb_core::{
-    CatalogVersion, ColumnDef, ColumnId, DataType, Error, IndexDef, IndexId, PartitionId,
-    ProjectionDef, ProjectionId, Row, RowId, TableDef, TableId, Timestamp, TxnId, Value,
+    CatalogVersion, ColumnDef, ColumnId, DataType, Error, IndexDef, IndexId, ProjectionDef,
+    ProjectionId, Row, RowId, TableDef, TableId, Timestamp, TxnId, Value,
 };
 use nexdb_log::checkpoint::{manifest_name, newest_valid_manifest, parse_manifest_name};
 use nexdb_log::codec::FORMAT_1;
@@ -62,7 +62,7 @@ fn t(id: u32) -> TableId {
 }
 
 fn rid(seq: u64) -> RowId {
-    RowId::new(PartitionId::ZERO, seq)
+    RowId::new(seq)
 }
 
 fn put(table: u32, seq: u64, k: i64, v: i64) -> RowMutation {
@@ -543,15 +543,15 @@ fn row_level_violations_fail_naming_the_mutation() {
     let cases = [
         (
             del(0, 99),
-            "RowId(0:99), key unknown: delete of a missing row",
+            "RowId(99), key unknown: delete of a missing row",
         ),
         (
             put(0, 0, 77, 0),
-            "RowId(0:0), key Int64(77): primary key changed (was Int64(0))",
+            "RowId(0), key Int64(77): primary key changed (was Int64(0))",
         ),
         (
             put(0, 50, 2, 0),
-            "RowId(0:50), key Int64(2): duplicate primary key",
+            "RowId(50), key Int64(2): duplicate primary key",
         ),
     ];
     for (bad, expected) in cases {
@@ -594,7 +594,7 @@ fn commit_context_validation_matches_the_full_state() {
     // Two inserts of one new key: a duplicate, naming the second.
     let records = with_record_19(vec![put(0, 60, 100, 0), put(0, 61, 100, 0)]);
     let rule = model(&records, 18).validate(&records[18]).unwrap_err();
-    assert!(rule.contains("RowId(0:61)") && rule.contains("duplicate primary key"));
+    assert!(rule.contains("RowId(61)") && rule.contains("duplicate primary key"));
     let reason = wal_corrupted(open(&bad_fixture(&records)));
     assert!(reason.ends_with(&rule), "{reason:?} vs {rule:?}");
 }
@@ -633,7 +633,7 @@ fn commit_context_with_a_skipped_table() {
     write_wal(&vfs, &bad[18..], 4, SEGMENT_FORMAT, 0).unwrap();
     let reason = wal_corrupted(open(&vfs));
     assert!(
-        reason.contains("RowId(0:61)") && reason.contains("duplicate primary key"),
+        reason.contains("RowId(61)") && reason.contains("duplicate primary key"),
         "{reason:?}"
     );
 }
@@ -666,7 +666,7 @@ fn expected_truncation() -> Truncation {
         last_lost: Timestamp::new(21),
         records_lost: 3,
         record: stop_records()[18].describe(),
-        rule: "table 0 \"t0\", RowId(0:99), key unknown: delete of a missing row".to_owned(),
+        rule: "table 0 \"t0\", RowId(99), key unknown: delete of a missing row".to_owned(),
     }
 }
 

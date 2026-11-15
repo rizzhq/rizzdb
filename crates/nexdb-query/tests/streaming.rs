@@ -14,8 +14,7 @@ use std::sync::Arc;
 use nexdb_core::query::{AccessPath, Query, col, count, count_star, lit, sum};
 use nexdb_core::{
     Batch, Column, ColumnDef, ColumnId, ColumnVec, DataType, Error, IndexDef, IndexId, KeyRange,
-    PartitionId, ProjectionDef, ProjectionId, Result, Row, RowId, TableDef, TableId, Value,
-    ValueRange,
+    ProjectionDef, ProjectionId, Result, Row, RowId, TableDef, TableId, Value, ValueRange,
 };
 use nexdb_query::{Batches, Reader, execute_traced};
 
@@ -80,10 +79,7 @@ impl Synthetic {
             validity: vec![true; n],
         };
         Batch {
-            row_ids: rows
-                .iter()
-                .map(|i| RowId::new(PartitionId::ZERO, *i as u64))
-                .collect(),
+            row_ids: rows.iter().map(|i| RowId::new(*i as u64)).collect(),
             columns: columns
                 .iter()
                 .map(|c| match c.index() {

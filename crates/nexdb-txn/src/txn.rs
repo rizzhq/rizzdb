@@ -5,9 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use nexdb_core::{
-    Batch, ColumnId, ConflictTarget, Error, IndexDef, IndexId, KeyRange, PartitionId,
-    ProjectionDef, ProjectionId, Result, Row, RowId, Snapshot, TableId, Timestamp, TxnId, Value,
-    ValueRange,
+    Batch, ColumnId, ConflictTarget, Error, IndexDef, IndexId, KeyRange, ProjectionDef,
+    ProjectionId, Result, Row, RowId, Snapshot, TableId, Timestamp, TxnId, Value, ValueRange,
 };
 use nexdb_log::recovery::OwnedPrev;
 use nexdb_log::{CommitRecord, MutationOp, Record, RowMutation};
@@ -167,7 +166,7 @@ pub(crate) fn overlay(
     keep: impl Fn(&Row) -> bool,
 ) -> Vec<(RowId, Row)> {
     let mut rows: BTreeMap<RowId, Row> = committed.into_iter().collect();
-    for ((t, id), op) in writes.range((table, RowId::new(PartitionId::ZERO, 0))..) {
+    for ((t, id), op) in writes.range((table, RowId::new(0))..) {
         if *t != table {
             break;
         }
@@ -526,7 +525,7 @@ impl<'e> Txn<'e> {
         max: usize,
     ) -> Result<nexdb_core::RowChunk> {
         crate::chunked::check_chunk_max(max)?;
-        let first = RowId::new(PartitionId::ZERO, 0);
+        let first = RowId::new(0);
         if self
             .writes
             .range((t, first)..)
@@ -828,7 +827,7 @@ impl<'e> Txn<'e> {
             .map(|(id, row)| (id, conform.row(row)));
         let own = self
             .writes
-            .range((t, RowId::new(PartitionId::ZERO, 0))..)
+            .range((t, RowId::new(0))..)
             .take_while(|((wt, _), _)| *wt == t)
             .find_map(|((_, id), op)| match op {
                 WriteOp::Insert(row) | WriteOp::Update(row, _)
@@ -924,7 +923,7 @@ impl<'e> Txn<'e> {
         let checked = self.insert_check(t, &row);
         self.pin.check_live()?; // the read guard's leave, before anything is buffered
         let authority = checked?;
-        let id = RowId::new(PartitionId::ZERO, authority.sink.allocate_sequence());
+        let id = RowId::new(authority.sink.allocate_sequence());
         self.writes.insert((t, id), WriteOp::Insert(row));
         Ok(id)
     }
@@ -945,7 +944,7 @@ impl<'e> Txn<'e> {
             .filter(|_| !self.engine.config.test.break_uniqueness);
         let own = self
             .writes
-            .range((t, RowId::new(PartitionId::ZERO, 0))..)
+            .range((t, RowId::new(0))..)
             .take_while(|((wt, _), _)| *wt == t)
             .any(|(_, op)| {
                 // slot: primary key
@@ -1476,7 +1475,7 @@ mod loom_tests {
     }
 
     fn id(i: u64) -> RowId {
-        RowId::new(PartitionId::ZERO, i)
+        RowId::new(i)
     }
 
     fn put(i: u64, v: i64) -> RowMutation {

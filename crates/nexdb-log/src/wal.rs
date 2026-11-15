@@ -1404,7 +1404,7 @@ mod tests {
     }
     use crate::record::{CommitRecord, MutationOp, RowMutation};
     use crate::sim::SimVfs;
-    use nexdb_core::{CatalogVersion, PartitionId, Row, RowId, TableId, TxnId, Value};
+    use nexdb_core::{CatalogVersion, Row, RowId, TableId, TxnId, Value};
 
     /// `appended_bytes` counts every encoded frame (rollovers included), not segment headers.
     #[test]
@@ -1431,7 +1431,7 @@ mod tests {
             catalog_version: CatalogVersion::new(1),
             mutations: vec![RowMutation {
                 table: TableId::ZERO,
-                row_id: RowId::new(PartitionId::ZERO, ts),
+                row_id: RowId::new(ts),
                 op: MutationOp::Put(Row::new(vec![Value::text(&"x".repeat(size))])),
             }],
         })

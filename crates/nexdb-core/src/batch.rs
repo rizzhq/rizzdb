@@ -549,7 +549,6 @@ pub(crate) mod testing {
 mod tests {
     use super::testing::{KINDS, column, data_type, seeds};
     use super::*;
-    use crate::ids::PartitionId;
     use proptest::prelude::*;
 
     proptest! {
@@ -626,14 +625,8 @@ mod tests {
     #[test]
     fn batch_round_trips_rows_with_nulls() {
         let rows = vec![
-            (
-                RowId::new(PartitionId::ZERO, 1),
-                vec![Value::text("a"), Value::float(1.5)],
-            ),
-            (
-                RowId::new(PartitionId::ZERO, 4),
-                vec![Value::Null, Value::Null],
-            ),
+            (RowId::new(1), vec![Value::text("a"), Value::float(1.5)]),
+            (RowId::new(4), vec![Value::Null, Value::Null]),
         ];
         let b = Batch::from_rows(&[DataType::Text, DataType::Float64], rows.clone());
         assert_eq!(b.len(), 2);

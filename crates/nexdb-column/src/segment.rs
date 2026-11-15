@@ -3,7 +3,7 @@
 //!
 //! A segment holds the projected columns of every row visible at `T0`, in `RowId` order, split
 //! into blocks of `block_rows` rows (default [`BLOCK_ROWS`]). Each block stores its row ids as a
-//! base sequence plus frame-of-reference packed offsets (partition 0 only, RFC section 7), and
+//! base sequence plus frame-of-reference packed offsets (RFC section 7), and
 //! per column a validity vector and the data: `Int64` frame-of-reference bit-packed, `Text`
 //! bit-packed codes into the column's sorted dictionary, the other types plain. Each block has a
 //! zone map per column. Segments are built by streaming rows in `RowId` order into a
@@ -14,7 +14,7 @@ use std::ops::Bound;
 use std::sync::Arc;
 
 use nexdb_core::{
-    Column, ColumnVec, DataType, Dict, F64, Json, PartitionId, RowId, Timestamp, Value, ValueRange,
+    Column, ColumnVec, DataType, Dict, F64, Json, RowId, Timestamp, Value, ValueRange,
 };
 
 /// Default rows per block.
@@ -182,8 +182,7 @@ impl Segment {
     ///
     /// # Panics
     ///
-    /// Panics if a value does not match its column type, a row id repeats or is not in
-    /// partition 0.
+    /// Panics if a value does not match its column type or a row id repeats.
     pub fn build(
         t0: Timestamp,
         types: &[DataType],
@@ -198,7 +197,7 @@ impl Segment {
         builder.finish()
     }
 
-    /// A streaming builder: rows must arrive in strictly ascending `RowId` order (partition 0),
+    /// A streaming builder: rows must arrive in strictly ascending `RowId` order,
     /// in any chunking. Memory is the final segment plus one block of typed values plus, per
     /// `Text` column, a transient term linear in its distinct values: the interning map
     /// (`HashMap<Arc<str>, u32>`, 25 bytes per bucket at a load factor of at most 7/8; while
@@ -351,7 +350,7 @@ impl Segment {
     pub fn row_id(&self, i: usize) -> RowId {
         assert!(i < self.len, "position {i} of {} rows", self.len);
         let (block, j) = self.at(i);
-        RowId::new(PartitionId::ZERO, block.sequence(j))
+        RowId::new(block.sequence(j))
     }
 
     /// Value of column `c` at position `i`.
@@ -390,9 +389,6 @@ impl Segment {
     /// Position of a row, if the segment holds it: a binary search over the block bases, then
     /// one within the block's (ascending) packed offsets.
     pub fn position(&self, id: RowId) -> Option<usize> {
-        if id.partition_id != PartitionId::ZERO {
-            return None;
-        }
         let seq = id.sequence;
         let b = self
             .blocks
@@ -408,14 +404,6 @@ impl Segment {
     /// about the log of the gap each.
     pub fn insertion_point(&self, id: RowId, from: usize) -> usize {
         let n = self.len;
-        if id.partition_id != PartitionId::ZERO {
-            // Every row is in partition 0 (asserted by the builder), which sorts first.
-            return if id.partition_id > PartitionId::ZERO {
-                n
-            } else {
-                0
-            };
-        }
         let seq_at = |i: usize| {
             let (block, j) = self.at(i);
             block.sequence(j)
@@ -857,14 +845,9 @@ impl SegmentBuilder {
     ///
     /// # Panics
     ///
-    /// Panics if `id` is not above the previous row's or not in partition 0, or a value does
+    /// Panics if `id` is not above the previous row's, or a value does
     /// not match its column type (NULL fits every column).
     pub fn push(&mut self, id: RowId, values: &[Value]) {
-        assert_eq!(
-            id.partition_id,
-            PartitionId::ZERO,
-            "segments hold partition 0"
-        );
         assert!(
             self.last.is_none_or(|l| l < id),
             "rows in strictly ascending RowId order: {id:?} after {:?}",
@@ -1037,7 +1020,7 @@ enum FilterKind {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use nexdb_core::{ColumnId, PartitionId, ValueRange};
+    use nexdb_core::{ColumnId, ValueRange};
     use proptest::prelude::*;
     use std::ops::Bound;
 
@@ -1074,10 +1057,7 @@ pub(crate) mod tests {
                 .enumerate()
                 .map(|(i, v)| {
                     (
-                        RowId::new(
-                            PartitionId::ZERO,
-                            (i as u64).wrapping_mul(7).wrapping_add(salt % 3),
-                        ),
+                        RowId::new((i as u64).wrapping_mul(7).wrapping_add(salt % 3)),
                         v,
                     )
                 })
@@ -1141,7 +1121,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// Ascending partition-0 row ids with gaps of every size (dense, small, wide, 2^40).
+    /// Ascending row ids with gaps of every size (dense, small, wide, 2^40).
     fn ids(n: usize) -> impl Strategy<Value = Vec<RowId>> {
         let gap =
             prop_oneof![8 => Just(1u64), 4 => 1u64..5, 1 => 1u64..2_000, 1 => Just(1u64 << 40)];
@@ -1153,7 +1133,7 @@ pub(crate) mod tests {
                 let mut seq = start;
                 gaps.into_iter()
                     .map(|g| {
-                        let id = RowId::new(PartitionId::ZERO, seq);
+                        let id = RowId::new(seq);
                         seq += g;
                         id
                     })
@@ -1177,22 +1157,16 @@ pub(crate) mod tests {
     }
 
     /// The probes of the row-id checks: every id, its neighbours, ids before the first and
-    /// after the last, and ids of other partitions.
+    /// after the last, and the largest id.
     fn probes(ids: &[RowId]) -> Vec<RowId> {
         let mut out: Vec<RowId> = ids
             .iter()
             .flat_map(|id| {
                 let s = id.sequence;
-                [s.saturating_sub(1), s, s.saturating_add(1)]
-                    .map(|q| RowId::new(PartitionId::ZERO, q))
+                [s.saturating_sub(1), s, s.saturating_add(1)].map(RowId::new)
             })
             .collect();
-        out.extend([
-            RowId::new(PartitionId::ZERO, 0),
-            RowId::new(PartitionId::ZERO, u64::MAX),
-            RowId::new(PartitionId::new(1), 0),
-            RowId::new(PartitionId::new(7), u64::MAX),
-        ]);
+        out.extend([RowId::new(0), RowId::new(u64::MAX)]);
         out.sort();
         out.dedup();
         out
@@ -1359,30 +1333,23 @@ pub(crate) mod tests {
     #[should_panic(expected = "strictly ascending")]
     fn builder_refuses_a_repeated_id() {
         let mut b = Segment::builder(Timestamp::ZERO, &[DataType::Int64], 4);
-        b.push(RowId::new(PartitionId::ZERO, 3), &[Value::Int64(1)]);
-        b.push(RowId::new(PartitionId::ZERO, 3), &[Value::Int64(2)]);
+        b.push(RowId::new(3), &[Value::Int64(1)]);
+        b.push(RowId::new(3), &[Value::Int64(2)]);
     }
 
     #[test]
     #[should_panic(expected = "strictly ascending")]
     fn builder_refuses_a_descending_id() {
         let mut b = Segment::builder(Timestamp::ZERO, &[DataType::Int64], 4);
-        b.push(RowId::new(PartitionId::ZERO, 3), &[Value::Int64(1)]);
-        b.push(RowId::new(PartitionId::ZERO, 2), &[Value::Int64(2)]);
-    }
-
-    #[test]
-    #[should_panic(expected = "partition 0")]
-    fn builder_refuses_another_partition() {
-        let mut b = Segment::builder(Timestamp::ZERO, &[DataType::Int64], 4);
-        b.push(RowId::new(PartitionId::new(1), 0), &[Value::Int64(1)]);
+        b.push(RowId::new(3), &[Value::Int64(1)]);
+        b.push(RowId::new(2), &[Value::Int64(2)]);
     }
 
     #[test]
     #[should_panic(expected = "does not fit")]
     fn builder_refuses_a_wrong_type() {
         let mut b = Segment::builder(Timestamp::ZERO, &[DataType::Int64], 4);
-        b.push(RowId::new(PartitionId::ZERO, 0), &[Value::text("x")]);
+        b.push(RowId::new(0), &[Value::text("x")]);
     }
 
     /// Packed row ids and `heap_bytes`: 100 000 dense rows of one `Int64` column with small
@@ -1394,10 +1361,7 @@ pub(crate) mod tests {
         let mut b = Segment::builder(Timestamp::ZERO, &[DataType::Int64], BLOCK_ROWS);
         for s in 0..n {
             #[allow(clippy::cast_possible_wrap)]
-            b.push(
-                RowId::new(PartitionId::ZERO, s),
-                &[Value::Int64((s % 1_000) as i64)],
-            );
+            b.push(RowId::new(s), &[Value::Int64((s % 1_000) as i64)]);
         }
         let seg = b.finish();
         let h = seg.heap_bytes();
@@ -1410,19 +1374,18 @@ pub(crate) mod tests {
 
     /// `insertion_point` (Phase 7c: interpolation probe, then galloping) equals a plain
     /// partition point for every id and every lower bound `from`, across gaps, ids past either
-    /// end and ids of other partitions (a segment holds partition 0 only).
+    /// end and the largest id.
     #[test]
     fn insertion_points_match_partition_points() {
         let ids: Vec<RowId> = [0u64, 1, 2, 5, 6, 9, 10, 11, 40]
             .iter()
-            .map(|s| RowId::new(PartitionId::ZERO, *s))
+            .map(|s| RowId::new(*s))
             .collect();
         let rows: Vec<_> = ids.iter().map(|id| (*id, vec![Value::Int64(1)])).collect();
         let seg = Segment::build(Timestamp::new(1), &[DataType::Int64], 4, rows);
         let probes: Vec<RowId> = (0..45u64)
-            .map(|s| RowId::new(PartitionId::ZERO, s))
-            .chain((0..6u64).map(|s| RowId::new(PartitionId::new(1), s)))
-            .chain([RowId::new(PartitionId::new(2), 0)])
+            .map(RowId::new)
+            .chain([RowId::new(u64::MAX)])
             .collect();
         for id in probes {
             let expected = ids.partition_point(|x| *x < id);
@@ -1455,15 +1418,9 @@ pub(crate) mod tests {
             assert_eq!(out, values);
         }
         let extremes = vec![
-            (
-                RowId::new(PartitionId::ZERO, 0),
-                vec![Value::Int64(i64::MIN)],
-            ),
-            (
-                RowId::new(PartitionId::ZERO, 1),
-                vec![Value::Int64(i64::MAX)],
-            ),
-            (RowId::new(PartitionId::ZERO, 2), vec![Value::Null]),
+            (RowId::new(0), vec![Value::Int64(i64::MIN)]),
+            (RowId::new(1), vec![Value::Int64(i64::MAX)]),
+            (RowId::new(2), vec![Value::Null]),
         ];
         let seg = Segment::build(
             Timestamp::ZERO,
@@ -1478,11 +1435,8 @@ pub(crate) mod tests {
         assert_eq!(seg.zone(0, 0).null_count, 1);
         // Row ids at both ends of the sequence space in one block.
         let wide = vec![
-            (RowId::new(PartitionId::ZERO, 0), vec![Value::Int64(0)]),
-            (
-                RowId::new(PartitionId::ZERO, u64::MAX),
-                vec![Value::Int64(1)],
-            ),
+            (RowId::new(0), vec![Value::Int64(0)]),
+            (RowId::new(u64::MAX), vec![Value::Int64(1)]),
         ];
         let seg = Segment::build(
             Timestamp::ZERO,

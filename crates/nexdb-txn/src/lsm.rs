@@ -36,8 +36,7 @@ use std::ops::Bound;
 
 use nexdb_column::{DeltaRoot, DeltaWriter, Segment};
 use nexdb_core::{
-    ColumnId, Error, KeyRange, PartitionId, Result, Row, RowId, TableDef, Timestamp, Value,
-    ValueRange,
+    ColumnId, Error, KeyRange, Result, Row, RowId, TableDef, Timestamp, Value, ValueRange,
 };
 use nexdb_log::checkpoint::RetireQueue;
 use nexdb_log::files::{FileId, corrupted};
@@ -1024,7 +1023,7 @@ fn entry_tree(entry: &LsmEntry, tree: Tree) -> &LsmTree {
 }
 
 fn row_id(sequence: u64) -> RowId {
-    RowId::new(PartitionId::ZERO, sequence)
+    RowId::new(sequence)
 }
 
 fn std_lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {

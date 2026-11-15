@@ -16,9 +16,7 @@
 
 use std::collections::VecDeque;
 
-use nexdb_core::{
-    Batch, Column, ColumnId, PartitionId, Result, Row, RowId, TableDef, TableId, ValueRange,
-};
+use nexdb_core::{Batch, Column, ColumnId, Result, Row, RowId, TableDef, TableId, ValueRange};
 
 use crate::table::{ChunkedRead, Fetched, Projection, RowIdRange};
 use crate::txn::{Txn, WriteOp};
@@ -110,7 +108,7 @@ impl<'t> BatchStream<'t> {
         };
         let own = txn
             .writes
-            .range((t, RowId::new(PartitionId::ZERO, 0))..)
+            .range((t, RowId::new(0))..)
             .take_while(|((wt, _), _)| *wt == t)
             .map(|((_, id), op)| (*id, op))
             .collect();

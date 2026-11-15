@@ -87,7 +87,7 @@ pub(crate) fn exact_or_too_old<R>(outcome: Result<R>, exact: impl FnOnce(R)) {
 fn loom_excluded_reader_never_sees_pruned_representations() {
     use nexdb_column::oracle::DeltaStore;
     use nexdb_column::{Overlay, Segment};
-    use nexdb_core::{DataType, PartitionId, RowId, Value};
+    use nexdb_core::{DataType, RowId, Value};
 
     use crate::sync::{RwLock, read, write};
 
@@ -99,7 +99,7 @@ fn loom_excluded_reader_never_sees_pruned_representations() {
         let mut delta = DeltaStore::for_segment(&segment);
         for t in [2, 3] {
             delta.apply(
-                RowId::new(PartitionId::ZERO, 0),
+                RowId::new(0),
                 Timestamp::new(t),
                 Some(&[Value::Int64(i64::try_from(t).unwrap())]),
             );
@@ -127,7 +127,7 @@ fn loom_excluded_reader_never_sees_pruned_representations() {
         exact_or_too_old(outcome, |rows| {
             assert_eq!(
                 rows.expect("covered while live"),
-                vec![(RowId::new(PartitionId::ZERO, 0), vec![Value::Int64(2)])],
+                vec![(RowId::new(0), vec![Value::Int64(2)])],
                 "the delta at 2"
             );
         });

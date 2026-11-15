@@ -1062,7 +1062,7 @@ mod tests {
 #[cfg(all(test, loom))]
 #[allow(clippy::unwrap_used)]
 mod loom_tests {
-    use nexdb_core::{CatalogVersion, PartitionId, RowId, TableId, TxnId};
+    use nexdb_core::{CatalogVersion, RowId, TableId, TxnId};
     use nexdb_log::{CommitRecord, MutationOp, RowMutation};
 
     use super::*;
@@ -1085,7 +1085,7 @@ mod loom_tests {
             catalog_version: CatalogVersion::new(1),
             mutations: vec![RowMutation {
                 table: T,
-                row_id: RowId::new(PartitionId::ZERO, ts),
+                row_id: RowId::new(ts),
                 op: MutationOp::Put(nexdb_core::Row::new(vec![nexdb_core::Value::Int64(
                     i64::try_from(ts).unwrap(),
                 )])),

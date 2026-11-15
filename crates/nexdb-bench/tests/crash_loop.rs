@@ -113,30 +113,31 @@ struct Pinned {
     torn: bool,
 }
 
-/// Reference storage: seed 3 tears a group, loses an `Async` suffix, checkpoints (Phase 21
-/// item 4c, the driver's multi-table transactions, cold table and side index, moved them: 3,
-/// 4, 21, 33, 35, 37, 79 of 0–150 qualify, `release-checked` search; seed 25 tore before).
+/// Reference storage: seed 24 tears a group, loses an `Async` suffix, checkpoints (Phase 22
+/// item 2, 8-byte row ids, moved them: 24, 64, 80, 91, 110, 119, 123 of 0–150 qualify, debug
+/// search; seed 3 tore before, and Phase 21 item 4c had moved them from 25).
 const PIN_REFERENCE: Pinned = Pinned {
-    seed: 3,
+    seed: 24,
     torn: true,
 };
-/// Reference storage, preallocated: seed 18 tears (inside the zeros' sectors), loses,
-/// checkpoints (Phase 21 item 4c: 18, 25, 53 and six more of 0–100; seed 0 tore before).
+/// Reference storage, preallocated: seed 1 tears (inside the zeros' sectors), loses,
+/// checkpoints (Phase 22 item 2: 1, 14, 29, 33, 37, 52, 62 of 0–62, debug search; seed 18
+/// tore before, seed 0 before Phase 21 item 4c).
 const PIN_REFERENCE_PREALLOCATED: Pinned = Pinned {
-    seed: 18,
+    seed: 1,
     torn: true,
 };
-/// LSM storage: no seed of 0–39 tears a group (freezes drain often, so unsynced groups are
-/// short); seed 5 loses an `Async` suffix and checkpoints.
+/// LSM storage: seed 9 tears a group, loses an `Async` suffix and checkpoints (Phase 22 item
+/// 2: 9, 33, 40 of 0–40 tear, debug search; freezes drain often, so unsynced groups are short,
+/// and before it no seed of 0–39 tore; seed 5 was pinned without a tear).
 const PIN_LSM: Pinned = Pinned {
-    seed: 5,
-    torn: false,
+    seed: 9,
+    torn: true,
 };
-/// LSM storage, preallocated: seed 33 tears, loses, checkpoints (Phase 21 item 4c: 18, 29, 33,
-/// 51, 60 of 0–80, `release-checked` search with the side index; seed 16 tore before; seed 5
-/// above still qualifies).
+/// LSM storage, preallocated: seed 18 tears, loses, checkpoints (Phase 22 item 2: 18, 57, 62
+/// of 0–62, debug search; seed 33 tore before, seed 16 before Phase 21 item 4c).
 const PIN_LSM_PREALLOCATED: Pinned = Pinned {
-    seed: 33,
+    seed: 18,
     torn: true,
 };
 

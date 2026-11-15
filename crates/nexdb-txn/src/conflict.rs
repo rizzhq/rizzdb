@@ -136,12 +136,11 @@ impl ConflictTable {
 #[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
-    use nexdb_core::PartitionId;
 
     const T: TableId = TableId::ZERO;
 
     fn r(i: u64) -> RowId {
-        RowId::new(PartitionId::ZERO, i)
+        RowId::new(i)
     }
 
     fn ts(t: u64) -> Timestamp {

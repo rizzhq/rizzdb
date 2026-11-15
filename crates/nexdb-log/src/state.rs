@@ -3,8 +3,8 @@
 use std::collections::BTreeMap;
 
 use nexdb_core::{
-    CatalogVersion, IndexDef, IndexId, PartitionId, ProjectionDef, ProjectionId, Row, RowId,
-    TableDef, TableId, Timestamp, TxnId, Value,
+    CatalogVersion, IndexDef, IndexId, ProjectionDef, ProjectionId, Row, RowId, TableDef, TableId,
+    Timestamp, TxnId, Value,
 };
 
 use crate::codec::{
@@ -24,7 +24,7 @@ pub struct TableState {
     pub def: TableDef,
     /// Commit timestamp of the `create_table`.
     pub created_at: Timestamp,
-    /// Next `RowId` sequence of partition 0.
+    /// Next `RowId` sequence.
     pub next_sequence: u64,
     /// Live rows: latest version and its commit timestamp.
     pub rows: BTreeMap<RowId, (Timestamp, Row)>,
@@ -343,14 +343,11 @@ impl DurableState {
             }
             let mut table = TableState::new(def, created_at);
             table.next_sequence = r.u64()?;
-            let rows = r.count(21)?;
+            let rows = r.count(17)?;
             for _ in 0..rows {
                 let id = get_row_id(r)?;
                 let ts = Timestamp::new(r.u64()?);
                 let row = get_row(r)?;
-                if id.partition_id != PartitionId::ZERO {
-                    return Err(format!("{id:?}: partition is not 0"));
-                }
                 if table
                     .rows
                     .last_key_value()
@@ -473,7 +470,7 @@ mod tests {
     fn put(seq: u64, k: i64, v: i64) -> RowMutation {
         RowMutation {
             table: TableId::ZERO,
-            row_id: RowId::new(PartitionId::ZERO, seq),
+            row_id: RowId::new(seq),
             op: MutationOp::Put(row(k, v)),
         }
     }
@@ -481,7 +478,7 @@ mod tests {
     fn delete(seq: u64) -> RowMutation {
         RowMutation {
             table: TableId::ZERO,
-            row_id: RowId::new(PartitionId::ZERO, seq),
+            row_id: RowId::new(seq),
             op: MutationOp::Delete,
         }
     }
@@ -510,10 +507,7 @@ mod tests {
         assert_eq!(s.next_txn_id, TxnId::new(6));
         let t = &s.tables[&TableId::ZERO];
         assert_eq!(t.next_sequence, 4);
-        assert_eq!(
-            t.row_by_key(&Value::Int64(2)),
-            Some(RowId::new(PartitionId::ZERO, 3))
-        );
+        assert_eq!(t.row_by_key(&Value::Int64(2)), Some(RowId::new(3)));
         assert_eq!(t.created_at, Timestamp::new(1));
     }
 
@@ -535,11 +529,6 @@ mod tests {
             c.catalog_version = CatalogVersion::new(2);
         }
         assert!(err(wrong_cv).contains("catalog version"));
-        let mut other_partition = commit(3, 1, vec![put(9, 9, 0)]);
-        if let Record::Commit(c) = &mut other_partition {
-            c.mutations[0].row_id.partition_id = PartitionId::new(1);
-        }
-        assert!(err(other_partition).contains("partition"));
         assert!(err(create(3, 0, "u")).contains("catalog version"));
         assert!(err(create_at_version(3, 0, 2, "u")).contains("table id"));
         assert!(err(create(3, 1, "t")).contains("exists"));
@@ -567,10 +556,11 @@ mod tests {
     #[test]
     fn checkpoint_decode_rejects_inconsistent_state() {
         let mut s = base();
-        s.tables.get_mut(&TableId::ZERO).unwrap().rows.insert(
-            RowId::new(PartitionId::ZERO, 9),
-            (Timestamp::new(2), row(1, 1)),
-        );
+        s.tables
+            .get_mut(&TableId::ZERO)
+            .unwrap()
+            .rows
+            .insert(RowId::new(9), (Timestamp::new(2), row(1, 1)));
         let mut w = Writer::new();
         s.encode(&mut w);
         assert!(
@@ -710,21 +700,21 @@ mod tests {
         let err = |r: Record| s.validate(&r).unwrap_err();
         assert_eq!(
             err(commit(3, 1, vec![put(9, 1, 0)])),
-            "table 0 \"t\", RowId(0:9), key Int64(1): duplicate primary key"
+            "table 0 \"t\", RowId(9), key Int64(1): duplicate primary key"
         );
         assert_eq!(
             err(commit(3, 1, vec![put(0, 5, 0)])),
-            "table 0 \"t\", RowId(0:0), key Int64(5): primary key changed (was Int64(1))"
+            "table 0 \"t\", RowId(0), key Int64(5): primary key changed (was Int64(1))"
         );
         assert_eq!(
             err(commit(3, 1, vec![delete(7)])),
-            "table 0 \"t\", RowId(0:7), key unknown: delete of a missing row"
+            "table 0 \"t\", RowId(7), key unknown: delete of a missing row"
         );
         let mut bad_row = commit(3, 1, vec![put(9, 9, 0)]);
         if let Record::Commit(c) = &mut bad_row {
             c.mutations[0].op = MutationOp::Put(Row::new(vec![Value::Int64(9)]));
         }
-        assert!(err(bad_row).starts_with("table 0 \"t\", RowId(0:9), key Int64(9): row has 1"));
+        assert!(err(bad_row).starts_with("table 0 \"t\", RowId(9), key Int64(9): row has 1"));
     }
 
     /// Phase 10: the meta state keeps every rule that needs no rows and drops the row-level
@@ -743,10 +733,6 @@ mod tests {
             assert!(s.validate(r).is_err());
             assert_eq!(meta.validate(r), Ok(()), "{r:?}");
         }
-        let mut other_partition = commit(3, 1, vec![put(9, 9, 0)]);
-        if let Record::Commit(c) = &mut other_partition {
-            c.mutations[0].row_id.partition_id = PartitionId::new(1);
-        }
         let mut unknown_table = commit(3, 1, vec![put(9, 9, 0)]);
         if let Record::Commit(c) = &mut unknown_table {
             c.mutations[0].table = TableId::new(4);
@@ -759,7 +745,6 @@ mod tests {
             (commit(4, 1, vec![put(9, 9, 0)]), "commit_ts"),
             (commit(3, 1, vec![]), "without mutations"),
             (commit(3, 1, vec![put(9, 9, 0), put(8, 8, 0)]), "sorted"),
-            (other_partition, "partition"),
             (unknown_table, "unknown table"),
             (bad_row, "NULL"),
             (create(3, 0, "u"), "catalog version"),

@@ -4,9 +4,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use nexdb_core::{
-    Batch, Column, ColumnVec, DataType, Json, PartitionId, RowId, Timestamp, Value, ValueRange,
-};
+use nexdb_core::{Batch, Column, ColumnVec, DataType, Json, RowId, Timestamp, Value, ValueRange};
 
 use crate::log::{Arena, Chunk, RowSet, float_of};
 use crate::merge::{Overlay, ScanStats, Stored, merge_segment};
@@ -163,7 +161,7 @@ impl DeltaRoot {
             .newest(ts)
             .into_iter()
             .map(|(row, i)| {
-                let id = RowId::new(PartitionId::ZERO, row);
+                let id = RowId::new(row);
                 (id, self.put(i as usize).then_some(i))
             })
             .collect();
@@ -194,7 +192,9 @@ impl DeltaRoot {
             }
             prev = Some(*id);
             // The newest source holding the row decides (log order = ts order).
-            let newest = (id.partition_id == PartitionId::ZERO && self.rows.contains(id.sequence))
+            let newest = self
+                .rows
+                .contains(id.sequence)
                 .then(|| {
                     let tail = tail.get_or_insert_with(|| {
                         SortedRun::new(self.sorted_tail(|e| e.1 <= at).into(), 0)
@@ -266,7 +266,7 @@ impl DeltaRoot {
         next_merge(&self.runs, self.generation, policy)
     }
 
-    /// The newest entry of row `seq` (partition `ZERO`) with `t0 < ts ≤ at` (Phase 13b, the
+    /// The newest entry of row `seq` with `t0 < ts ≤ at` (Phase 13b, the
     /// tri-state an LSM source needs): `None` = no entry, `Some((t, None))` = a tombstone (the
     /// search stops in older sources), `Some((t, Some(e)))` = entry `e` (see
     /// [`DeltaRoot::values`]). An absent row costs one row-set test; else one pass over the
@@ -600,13 +600,13 @@ impl MergeCursor {
                     self.pos += 1;
                 }
                 (seg_next, Some((row, entry))) => {
-                    // The changed row hides its segment version (segments hold partition 0).
+                    // The changed row hides its segment version.
                     if seg_next.is_some_and(|id| id.sequence == row) {
                         self.pos += 1;
                     }
                     self.change = None;
                     if let Some(e) = entry {
-                        out.push((RowId::new(PartitionId::ZERO, row), delta_row(&self.root, e)));
+                        out.push((RowId::new(row), delta_row(&self.root, e)));
                     }
                 }
             }
@@ -665,7 +665,7 @@ pub(crate) mod tests {
     use std::collections::BTreeMap;
     use std::ops::Bound;
 
-    use nexdb_core::{ColumnId, PartitionId};
+    use nexdb_core::ColumnId;
     use proptest::prelude::*;
 
     use super::*;
@@ -681,7 +681,7 @@ pub(crate) mod tests {
     ];
 
     pub(crate) fn id(n: u64) -> RowId {
-        RowId::new(PartitionId::ZERO, n)
+        RowId::new(n)
     }
 
     pub(crate) fn ts(n: u64) -> Timestamp {
@@ -1345,8 +1345,7 @@ pub(crate) mod tests {
         assert_eq!(at(100), (6, 3));
     }
 
-    /// Rows outside partition `ZERO` are never in the log; text overflow strings are stored
-    /// once per generation.
+    /// Text overflow strings are stored once per generation.
     #[test]
     fn overflow_strings_are_interned() {
         let seg = segment(
@@ -1383,8 +1382,6 @@ pub(crate) mod tests {
                 .collect::<Vec<_>>(),
             ["a", "a", "zz", "zz", "y"].map(Value::text)
         );
-        let other = RowId::new(PartitionId::new(1), 6);
-        assert!(root.fetch(ts(9), &[other], &[1]).is_none());
     }
 }
 
@@ -1395,7 +1392,7 @@ mod loom_tests {
     use std::sync::Arc;
 
     use loom::sync::Mutex;
-    use nexdb_core::{DataType, PartitionId, RowId, Timestamp, Value};
+    use nexdb_core::{DataType, RowId, Timestamp, Value};
 
     use crate::{DeltaWriter, Overlay, Segment};
 
@@ -1414,11 +1411,7 @@ mod loom_tests {
             let thread = loom::thread::spawn(move || {
                 for (row, text) in [(1, "x"), (2, "y")] {
                     let values = [Value::Int64(row as i64), Value::text(text)];
-                    writer.append(
-                        RowId::new(PartitionId::ZERO, row),
-                        Timestamp::new(2),
-                        Some(&values),
-                    );
+                    writer.append(RowId::new(row), Timestamp::new(2), Some(&values));
                 }
                 *published.lock().unwrap() = writer.root();
             });
@@ -1452,7 +1445,7 @@ mod loom_tests {
         builder.preemption_bound = Some(3);
         builder.check(|| {
             let types = [DataType::Int64];
-            let id = |n| RowId::new(PartitionId::ZERO, n);
+            let id = |n| RowId::new(n);
             let base = vec![
                 (id(1), vec![Value::Int64(-1)]),
                 (id(2), vec![Value::Int64(-2)]),
