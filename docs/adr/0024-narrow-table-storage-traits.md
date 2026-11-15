@@ -1,0 +1,106 @@
+# 0024. Narrow table-storage traits; commits apply only to the tables they touch
+
+- **Status:** Proposed
+- **Date:** 2026-11-15
+- **Phase / spec:** [phase-21-narrow-authority](../specs/phase-21-narrow-authority.md)
+- **Related:** supersedes two rules of ADR 0013 (the single trait's shape, and "every commit
+  reaches every authority"); ADR 0016, 0017, 0019, 0023; README invariants 1, 4, 5
+
+## Context
+
+ADR 0013 gave every table one authority behind one trait, `Authority`. By P2 that trait has 30
+methods: reads, the commit apply, GC, the checkpoint protocol, recovery and test probes
+(architecture review P3). Three problems follow from it.
+
+1. **The engine bypasses it.** Background LSM work (flushes, compactions, stalls, freezes) and
+   the LSM test hooks are not in the trait. So the engine keeps a second registry of typed
+   `LsmAuthority` handles (`EngineInner::lsm_tables`, `TableAuthority::lsm`), with its own lock.
+   It is filled at open, at `CREATE TABLE` and in recovery, and read in eight modules. The
+   read-fault test wrapper (`FaultyAuthority`) must forward all 30 methods, and it still cannot
+   wrap the LSM's storage work.
+2. **Every commit reaches every authority.** `Store::apply_commit` calls `apply` on every
+   table, with an empty slice for the tables the commit does not touch, so that each
+   authority's `applied_through` equals the last published commit. That costs O(tables) per
+   commit inside the publish step, which runs in the commit section (ADR 0023 decision 2.4).
+   For the reference and columnar authorities, each empty apply also takes a write lock. The
+   e-shop has six tables, and the cost grows with every table added.
+3. **Reads are row at a time.** There is no batched read, no projection and no iterator; scans
+   return whole `Vec`s. `Authority::coverage().upper` doubles as each table's own
+   "applied through" watermark, which only works because of problem 2.
+
+## Decision
+
+1. **Four production traits, plus one for background storage and one for tests**, replace
+   `Authority` (exact signatures are in the Phase 21 spec):
+   - **`TableReader`**: snapshot reads. `get`, `multi_get` (sorted `RowId`s), `get_by_key`,
+     `key_owner`, a chunked `scan` over a `RowId` range and a chunked `key_range`, both with a
+     projection (whole rows, or some columns into a `Batch`) and the scan with a filter. It
+     also gives the coverage lower bound `lower()`.
+   - **`ApplySink`**: the write side. `allocate_sequence`, `supports_updates`, `admit_write`,
+     `apply` (called only with a non-empty slice), `applied_through` and `schema_changed`.
+   - **`DurableComponent`**: the manifest component. `component`, `needs_write`,
+     `begin_checkpoint`, `write_checkpoint`, `installed`, `checkpoint_installed`, `end_replay`.
+   - **`Gc`**: `prune`, `retained_bytes`, `live_bytes`, `retained_values`.
+   - **`TableStorage`**: the background storage of an LSM table (freeze, flush, compaction,
+     stall view, recovery spill). It is optional per table.
+   - **`TableProbe`**: test and measurement probes (`version_count`, `key_count`, `latest`,
+     the P0 `changed_after` checks, LSM hooks). It is `#[doc(hidden)] pub` in every build, like
+     `TestHooks` (P2 decision log row 9). Engine code calls it only on lines marked
+     `// probe:`, and `scripts/check-disallowed.sh` enforces this.
+2. **One registry.** The engine holds each table as one `Table` value: the trait objects, all
+   built from one implementation `Arc`, and the table's last-mutation timestamp. The values sit
+   in an immutable catalog snapshot published through a root cell. `lsm_tables`,
+   `TableAuthority` and `admit_lsm_write`'s typed lookup are deleted. Outside its own module and
+   its constructor in `open.rs`, the engine never names `LsmAuthority`.
+3. **A commit applies only to the tables it touches.** The publish step calls
+   `ApplySink::apply` once per touched table, in table order, and calls nothing for the other
+   tables. DDL calls no `apply`. `ALTER TABLE` still calls `schema_changed` on its own table.
+   The **coverage upper bound becomes the engine's `visible_ts`** for every table: a table that
+   no commit in `(applied_through, visible_ts]` touched has no version there, so a read at any
+   `ts ≤ visible_ts` is exact. `ApplySink::applied_through` means "the last commit applied to
+   this table". It is no longer dense, and it is never used as a read bound.
+4. **Points in time chosen by the authority become explicit.** A freeze, a checkpoint capture
+   and a schema change take their timestamp from the caller, which takes it from `visible_ts`
+   in a drained section. They no longer use the authority's own `applied_through`, which can
+   now lag `visible_ts` for a rarely written table. Without this, such a table's memtable
+   freeze point would hold back WAL truncation.
+5. **The publish-step rules of ADR 0023 are unchanged:**
+   - commits publish in `commit_ts` order;
+   - the order inside a publish stays: apply, then the synchronous representations, then the
+     commit stream, then `visible_ts` (Release);
+   - `apply` is infallible, and an unwind poisons the engine;
+   - the commit section never reads a table (ADR 0019 amendment 2);
+   - drained holders see `visible_ts == assigned_ts`.
+
+   Atomicity across tables still comes from the single `visible_ts`.
+
+## Alternatives considered
+
+- **Keep `Authority` and add the missing LSM methods to it.** This removes the second registry,
+  but the trait grows past 40 methods, and every wrapper and test authority must implement
+  storage work it does not have.
+- **A typed `enum TableKind { Reference(..), Lsm(..), Columnar(..) }` instead of traits.** It is
+  simple to match on, but it cannot be wrapped (the read-fault wrapper would need its own
+  variant), and every new storage kind edits every match. Traits keep the wrapper composable.
+  `FaultyAuthority` now implements only `TableReader` and `ApplySink`.
+- **Keep the dense apply and make empty applies cheaper** (skip the lock, store an atomic). It
+  is still O(tables) per commit in the section, and it keeps `applied_through` as a hidden read
+  bound.
+- **A per-table "published through" atomic that the publish step raises for all tables.** This
+  is the same O(tables) cost.
+
+## Consequences
+
+- The publish step's apply cost depends on the tables a commit touches, not on how many tables
+  exist. A one-table commit costs the same with 1 or 200 tables (tested by counting applies).
+- `Engine::coverage(table)` returns `[TableReader::lower(), visible_ts]`. Unit tests that read
+  an authority's own upper bound use `ApplySink::applied_through` instead.
+- A clean table's checkpoint edit (`RaiseReplayFrom`) and the explicit freeze timestamps (decision
+  4) keep WAL truncation independent of how often a table is written. The crash loop gets a
+  table written once and never again.
+- Batched, projected and chunked reads have one place to be optimized per storage kind (the
+  LSM read path in Phase 21; column format v2 in Phase 25).
+- ADR 0013's other rules stand: one authority per table, chosen at `CREATE TABLE`;
+  conflicts through the recent-change table; the reference implementation as the oracle;
+  memtables and key index as part of the authority.
+- On acceptance, ADR 0013 gets an amendment note that points here.
