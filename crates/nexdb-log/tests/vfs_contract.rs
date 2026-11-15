@@ -86,6 +86,18 @@ fn read_handles(vfs: &dyn Vfs) {
     assert!(r.read_at(10_000, 1).unwrap().is_empty());
     assert!(r.read_at(u64::MAX, usize::MAX).unwrap().is_empty());
     assert_eq!(r.read_at(0, usize::MAX).unwrap(), data);
+    // read_into (Phase 21 item 6): the bytes read straight into the caller's buffer, short at
+    // the end, nothing at or past it; bytes past the count stay untouched.
+    let mut buf = vec![0xEEu8; 300];
+    assert_eq!(r.read_into(100, &mut buf).unwrap(), 300);
+    assert_eq!(buf, &data[100..400]);
+    let mut buf = vec![0xEEu8; 300];
+    assert_eq!(r.read_into(9_900, &mut buf).unwrap(), 100);
+    assert_eq!(&buf[..100], &data[9_900..]);
+    assert!(buf[100..].iter().all(|b| *b == 0xEE));
+    assert_eq!(r.read_into(10_000, &mut buf).unwrap(), 0);
+    assert_eq!(r.read_into(u64::MAX, &mut buf).unwrap(), 0);
+    assert_eq!(r.read_into(0, &mut []).unwrap(), 0);
     drop(w);
     // Shared by reference across threads (`Sync`): every thread reads its own ranges.
     let second = vfs.open_read("r").unwrap();

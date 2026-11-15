@@ -80,6 +80,9 @@ pub struct CacheStats {
     /// timestamp: the false positives, counted from above (a key whose only versions are newer
     /// than the read also counts).
     pub filter_false_positives: u64,
+    /// Phase 21: put values of entries-format blocks decoded (lazily, on first access; a
+    /// projected decode counts too) by the runs reading through this cache.
+    pub entry_values_decoded: u64,
 }
 
 /// A sharded LRU cache of decoded data blocks with byte charges.
@@ -93,6 +96,8 @@ pub struct BlockCache {
     filter_probes: AtomicU64,
     filter_negatives: AtomicU64,
     filter_false_positives: AtomicU64,
+    /// Lazy value decodes of the blocks read through this cache (shared with the blocks).
+    entry_values_decoded: std::sync::Arc<AtomicU64>,
     /// Returns true where a lookup is forbidden (the engine's commit section; debug builds
     /// assert it is false at every `get` and `insert`).
     forbidden: Option<fn() -> bool>,
@@ -131,6 +136,7 @@ impl BlockCache {
             filter_probes: AtomicU64::new(0),
             filter_negatives: AtomicU64::new(0),
             filter_false_positives: AtomicU64::new(0),
+            entry_values_decoded: std::sync::Arc::default(),
             forbidden: None,
         }
     }
@@ -248,7 +254,14 @@ impl BlockCache {
             filter_probes: self.filter_probes.load(Ordering::Relaxed),
             filter_negatives: self.filter_negatives.load(Ordering::Relaxed),
             filter_false_positives: self.filter_false_positives.load(Ordering::Relaxed),
+            entry_values_decoded: self.entry_values_decoded.load(Ordering::Relaxed),
         }
+    }
+
+    /// The counter the blocks a run reads through this cache count their lazy value decodes
+    /// in ([`CacheStats::entry_values_decoded`]).
+    pub fn entry_values_counter(&self) -> std::sync::Arc<AtomicU64> {
+        self.entry_values_decoded.clone()
     }
 
     /// Counts a Bloom filter probe of a run reading through this cache (measurement).

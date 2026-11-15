@@ -28,7 +28,7 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 
 use nexdb_core::{Error, Result, Row, TableId, Timestamp, Value};
-use nexdb_log::codec::{Reader, Writer, get_row, put_row};
+use nexdb_log::codec::{Reader, Writer, get_row, get_row_slots, put_row, skip_row};
 use nexdb_log::files::{
     FileId, FileKind, FileRef, HEADER_LEN, check_header, encode_header, file_name,
 };
@@ -930,11 +930,24 @@ pub struct Block {
     charge: u64,
 }
 
-/// The values of a block: decoded at once (entries format), or materialized row by row from a
+/// One lazily decoded put value of an entries-format block: the decode's result, kept.
+type LazyCell = std::sync::OnceLock<std::result::Result<Option<RunValue>, String>>;
+
+/// The values of a block: decoded at once (key-tree entries, 8-byte owners), decoded on
+/// first access from the kept raw bytes (row-tree entries, Phase 21: the framing was walked
+/// at decode, the value itself is checked when decoded), or materialized row by row from a
 /// checked column block (Phase 15 decision 9: infallible after the whole-block check).
 #[derive(Debug)]
 enum Values {
     Eager(Box<[Option<RunValue>]>),
+    LazyEntries {
+        raw: Box<[u8]>,
+        /// Per entry, the put value's bytes in `raw` (`None`: a tombstone).
+        ranges: Box<[Option<(u32, u32)>]>,
+        cells: Box<[LazyCell]>,
+        /// Counts the decodes ([`crate::cache::CacheStats::entry_values_decoded`]).
+        decoded: Option<Arc<std::sync::atomic::AtomicU64>>,
+    },
     Lazy {
         block: Box<CheckedBlock>,
         cells: Box<[std::sync::OnceLock<Option<RunValue>>]>,
@@ -1002,17 +1015,33 @@ fn materialized_heap(block: &CheckedBlock, specs: &[ColumnSpec]) -> usize {
 }
 
 impl Block {
-    /// Decodes a block of `tree` (trailer included): checks the CRC, the framing, the entry
-    /// count, the values of the tree and the entry order. Total on any input.
+    /// Decodes a block of `tree` (trailer included): [`Block::decode_owned`] of a copy.
+    ///
+    /// # Errors
+    ///
+    /// As [`Block::decode_owned`].
     pub fn decode(bytes: &[u8], tree: Tree) -> std::result::Result<Self, String> {
+        Self::decode_owned(bytes.to_vec(), tree)
+    }
+
+    /// Decodes a block of `tree` (trailer included), keeping `bytes`: checks the CRC, the
+    /// framing, the entry count, the entry order and the row-key lengths. Key-tree values are
+    /// decoded at once; a row-tree value's framing is walked without allocating (type tags
+    /// and lengths: no UTF-8 check, no JSON parse) and the value itself is decoded, with every
+    /// check, on first access ([`Block::value`], Phase 21). Total on any input.
+    ///
+    /// # Errors
+    ///
+    /// The rule that failed.
+    pub fn decode_owned(bytes: Vec<u8>, tree: Tree) -> std::result::Result<Self, String> {
         if bytes.len() < TRAILER_LEN {
             return Err("block truncated".to_owned());
         }
         let body = bytes.len() - 4;
-        if crc32c::crc32c(&bytes[..body]) != u32_at(bytes, body) {
+        if crc32c::crc32c(&bytes[..body]) != u32_at(&bytes, body) {
             return Err("block CRC".to_owned());
         }
-        let count = u32_at(bytes, body - 4) as usize;
+        let count = u32_at(&bytes, body - 4) as usize;
         let mut r = Reader::new(&bytes[..body - 4]);
         // Each entry takes at least 13 bytes, so the count bounds the allocations.
         if count == 0 || count.saturating_mul(13) > r.remaining() {
@@ -1021,20 +1050,47 @@ impl Block {
         let mut keys = Vec::new();
         let mut key_ends = Vec::with_capacity(count);
         let mut ts = Vec::with_capacity(count);
-        let mut values = Vec::with_capacity(count);
+        let mut values = Vec::with_capacity(if tree == Tree::Keys { count } else { 0 });
+        let mut ranges = Vec::with_capacity(if tree == Tree::Rows { count } else { 0 });
         let mut prev: Option<(usize, Timestamp)> = None;
         let mut value_heap = 0;
+        let base = bytes.as_ptr() as usize;
         for _ in 0..count {
             let key = get_bytes(&mut r)?;
             let t = Timestamp::new(r.u64()?);
             let value = match r.u8()? {
                 0 => None,
-                1 => {
-                    let v = get_bytes(&mut r)?;
-                    Some(decode_value(tree, key, v)?)
-                }
+                1 => Some(get_bytes(&mut r)?),
                 k => return Err(format!("entry kind {k}")),
             };
+            match tree {
+                Tree::Keys => {
+                    let v = value.map(|v| decode_value(tree, key, v)).transpose()?;
+                    value_heap += v.as_ref().map_or(0, value_heap_bytes);
+                    values.push(v);
+                }
+                Tree::Rows => {
+                    let range = match value {
+                        None => None,
+                        Some(v) => {
+                            if key.len() != 8 {
+                                return Err(format!("row key of {} bytes", key.len()));
+                            }
+                            let mut vr = Reader::new(v);
+                            let (_, heap) = skip_row(&mut vr)?;
+                            vr.finish()?;
+                            value_heap += heap;
+                            let start = v.as_ptr() as usize - base;
+                            let end = start + v.len();
+                            Some((
+                                u32::try_from(start).map_err(|_| "block too long")?,
+                                u32::try_from(end).map_err(|_| "block too long")?,
+                            ))
+                        }
+                    };
+                    ranges.push(range);
+                }
+            }
             if let Some((start, pt)) = prev {
                 let pk = &keys[start..];
                 if entry_cmp((pk, pt), (key, t)) != Ordering::Less {
@@ -1048,23 +1104,41 @@ impl Block {
             keys.extend_from_slice(key);
             key_ends.push(u32::try_from(keys.len()).map_err(|_| "block keys too long")?);
             ts.push(t.get());
-            value_heap += value.as_ref().map_or(0, value_heap_bytes);
-            values.push(value);
         }
         r.finish()?;
+        let encoded_len = bytes.len();
         // The cache holds an `Arc<Block>`: its counts and the struct, then the arrays and the
-        // values' own allocations.
+        // values' own allocations; a lazy block also keeps its raw bytes, and its charge
+        // counts every value decoded (an upper bound fixed here, Phase 21).
+        let (values, per_entry, raw) = match tree {
+            Tree::Keys => (
+                Values::Eager(values.into()),
+                std::mem::size_of::<Option<RunValue>>(),
+                0,
+            ),
+            Tree::Rows => (
+                Values::LazyEntries {
+                    raw: bytes.into_boxed_slice(),
+                    ranges: ranges.into(),
+                    cells: (0..count).map(|_| LazyCell::new()).collect(),
+                    decoded: None,
+                },
+                std::mem::size_of::<Option<(u32, u32)>>() + std::mem::size_of::<LazyCell>(),
+                encoded_len,
+            ),
+        };
         let charge = 16
             + std::mem::size_of::<Self>()
             + keys.len()
-            + count * (4 + 8 + std::mem::size_of::<Option<RunValue>>())
-            + value_heap;
+            + count * (4 + 8 + per_entry)
+            + value_heap
+            + raw;
         Ok(Self {
             keys: keys.into(),
             key_ends: key_ends.into(),
             ts: ts.into(),
-            values: Values::Eager(values.into()),
-            encoded_len: bytes.len(),
+            values,
+            encoded_len,
             charge: charge as u64,
         })
     }
@@ -1125,7 +1199,23 @@ impl Block {
     pub fn column_block(&self) -> Option<&CheckedBlock> {
         match &self.values {
             Values::Lazy { block, .. } => Some(block),
-            Values::Eager(_) => None,
+            Values::Eager(_) | Values::LazyEntries { .. } => None,
+        }
+    }
+
+    /// Counts this block's lazy value decodes in `counter` (the run's cache's).
+    pub fn count_decodes_in(&mut self, counter: Arc<std::sync::atomic::AtomicU64>) {
+        if let Values::LazyEntries { decoded, .. } = &mut self.values {
+            *decoded = Some(counter);
+        }
+    }
+
+    /// Whether entry `i` is a put (not a tombstone), without decoding it.
+    pub fn is_put(&self, i: usize) -> bool {
+        match &self.values {
+            Values::Eager(v) => v[i].is_some(),
+            Values::LazyEntries { ranges, .. } => ranges[i].is_some(),
+            Values::Lazy { block, .. } => block.is_put(i),
         }
     }
 
@@ -1154,14 +1244,90 @@ impl Block {
         Timestamp::new(self.ts[i])
     }
 
-    /// The value of entry `i` (`None`: tombstone). A column block materializes the row on
-    /// first access.
-    pub fn value(&self, i: usize) -> Option<&RunValue> {
+    /// The value of entry `i` (`None`: tombstone). A row-tree entries block decodes it on
+    /// first access, with every check (UTF-8, JSON), and keeps the result; a column block
+    /// materializes the row on first access.
+    ///
+    /// # Errors
+    ///
+    /// The decode rule a row-tree value broke (bytes under a valid CRC: a writer bug); the
+    /// error is kept, so every access reports it.
+    pub fn value(&self, i: usize) -> std::result::Result<Option<&RunValue>, String> {
         match &self.values {
-            Values::Eager(v) => v[i].as_ref(),
-            Values::Lazy { block, cells } => cells[i]
+            Values::Eager(v) => Ok(v[i].as_ref()),
+            Values::LazyEntries {
+                raw,
+                ranges,
+                cells,
+                decoded,
+            } => {
+                let Some((start, end)) = ranges[i] else {
+                    return Ok(None);
+                };
+                let cell = cells[i].get_or_init(|| {
+                    if let Some(c) = decoded {
+                        c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    decode_value(Tree::Rows, self.key(i), &raw[start as usize..end as usize])
+                        .map(Some)
+                });
+                match cell {
+                    Ok(v) => Ok(v.as_ref()),
+                    Err(e) => Err(e.clone()),
+                }
+            }
+            Values::Lazy { block, cells } => Ok(cells[i]
                 .get_or_init(|| block.row(i).map(RunValue::Row))
-                .as_ref(),
+                .as_ref()),
+        }
+    }
+
+    /// The values of `slots` of entry `i`'s row (`None` overall: a tombstone; `None` per slot:
+    /// a slot the stored row does not have), decoding only those slots of a row-tree value not
+    /// decoded yet (Phase 21, projected decode; it does not fill the whole-row cell).
+    ///
+    /// # Errors
+    ///
+    /// As [`Block::value`]; a key-tree entry is not a row.
+    pub fn value_columns(
+        &self,
+        i: usize,
+        slots: &[usize],
+    ) -> std::result::Result<Option<Vec<Option<Value>>>, String> {
+        let project = |row: &Row| {
+            slots
+                .iter()
+                .map(|s| row.values().get(*s).cloned())
+                .collect::<Vec<_>>()
+        };
+        if let Values::LazyEntries {
+            raw,
+            ranges,
+            cells,
+            decoded,
+        } = &self.values
+        {
+            let Some((start, end)) = ranges[i] else {
+                return Ok(None);
+            };
+            match cells[i].get() {
+                Some(Ok(Some(RunValue::Row(row)))) => return Ok(Some(project(row))),
+                Some(Ok(_)) => return Err("a row-tree value that is not a row".to_owned()),
+                Some(Err(e)) => return Err(e.clone()),
+                None => {}
+            }
+            if let Some(c) = decoded {
+                c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            let mut r = Reader::new(&raw[start as usize..end as usize]);
+            let values = get_row_slots(&mut r, slots)?;
+            r.finish()?;
+            return Ok(Some(values));
+        }
+        match self.value(i)? {
+            None => Ok(None),
+            Some(RunValue::Row(row)) => Ok(Some(project(row))),
+            Some(RunValue::Owner(_)) => Err("value_columns of a key-tree entry".to_owned()),
         }
     }
 
@@ -1580,10 +1746,7 @@ impl RunHandle {
             offset: e.offset,
             reason,
         };
-        let bytes = self.file.read_at(e.offset, e.len as usize)?;
-        if bytes.len() != e.len as usize {
-            return Err(corrupt("block truncated".into()));
-        }
+        let bytes = self.read_block_bytes(i)?;
         let raw = RawColumnBlock::parse(bytes.into()).map_err(corrupt)?;
         let BlockFormat::Columns(specs) = &self.format else {
             return Err(corrupt("read_raw of an entries run".into()));
@@ -1651,25 +1814,44 @@ impl RunHandle {
         *self.props.min_key <= *key && *key <= *self.props.max_key && self.filter.may_contain(hash)
     }
 
-    /// Reads and decodes data block `i` (one `read_at`, bypassing the cache); a CRC or decode failure, or a last
+    /// `StorageCorrupted` naming this run and data block `i`'s offset (a decode failure).
+    pub fn corrupt_block(&self, i: usize, reason: String) -> Error {
+        Error::StorageCorrupted {
+            file: self.name.clone(),
+            offset: self.index.entry(i).offset,
+            reason,
+        }
+    }
+
+    /// Reads data block `i` into a buffer of its index length (one read into the caller's
+    /// buffer, Phase 21: no intermediate copy).
+    fn read_block_bytes(&self, i: usize) -> Result<Vec<u8>> {
+        let e = self.index.entry(i);
+        let mut bytes = vec![0; e.len as usize];
+        let n = self.file.read_into(e.offset, &mut bytes)?;
+        if n != bytes.len() {
+            return Err(self.corrupt_block(i, "block truncated".into()));
+        }
+        Ok(bytes)
+    }
+
+    /// Reads and decodes data block `i` (one read, bypassing the cache); a CRC or decode failure, or a last
     /// entry that differs from the index's, is `StorageCorrupted` with the block's offset.
     pub fn read_block(&self, i: usize) -> Result<Block> {
-        let e = self.index.entry(i);
-        let corrupt = |reason: String| Error::StorageCorrupted {
-            file: self.name.clone(),
-            offset: e.offset,
-            reason,
-        };
-        let bytes = self.file.read_at(e.offset, e.len as usize)?;
-        if bytes.len() != e.len as usize {
-            return Err(corrupt("block truncated".into()));
-        }
+        let corrupt = |reason: String| self.corrupt_block(i, reason);
+        let bytes = self.read_block_bytes(i)?;
         let block = match (&self.format, self.tree) {
             (BlockFormat::Columns(specs), Tree::Rows) => {
                 Block::decode_columns(bytes.into(), specs, self.zones.get(i).map(|z| &**z))
                     .map_err(corrupt)?
             }
-            _ => Block::decode(&bytes, self.tree).map_err(corrupt)?,
+            _ => {
+                let mut block = Block::decode_owned(bytes, self.tree).map_err(corrupt)?;
+                if let Some(cache) = &self.cache {
+                    block.count_decodes_in(cache.entry_values_counter());
+                }
+                block
+            }
         };
         // C11 (Phase 16): the block's zone entry is for its slot count (code review of item 4,
         // finding 2: on the read path every cached block came from).
@@ -1717,8 +1899,12 @@ impl RunHandle {
             Some(b) => {
                 let block = self.block(b)?;
                 let i = block.search(&before);
-                (i < block.len() && block.key(i) == key)
-                    .then(|| (block.ts(i), block.value(i).cloned()))
+                if i < block.len() && block.key(i) == key {
+                    let value = block.value(i).map_err(|r| self.corrupt_block(b, r))?;
+                    Some((block.ts(i), value.cloned()))
+                } else {
+                    None
+                }
             }
         };
         if found.is_none()
@@ -1786,17 +1972,32 @@ impl RunCursor {
             c.block_index = b;
             c.block = Some(block);
         }
+        c.check_value()?;
         Ok(c)
     }
 
-    /// The current entry, `None` at the end.
+    /// The current entry, `None` at the end. Its value was decoded when the cursor moved
+    /// onto it ([`RunCursor::seek`], [`RunCursor::advance`] fail on a corrupt value).
     pub fn entry(&self) -> Option<EntryRef<'_>> {
         let block = self.block.as_ref()?;
         Some(EntryRef {
             key: block.key(self.pos),
             ts: block.ts(self.pos),
-            value: block.value(self.pos),
+            value: block
+                .value(self.pos)
+                .expect("decoded when the cursor moved onto the entry"),
         })
+    }
+
+    /// Decodes the current entry's value (lazy blocks), mapping a failure to
+    /// `StorageCorrupted` naming the run and the block.
+    fn check_value(&self) -> Result<()> {
+        if let Some(block) = &self.block {
+            block
+                .value(self.pos)
+                .map_err(|r| self.run.corrupt_block(self.block_index, r))?;
+        }
+        Ok(())
     }
 
     /// Moves to the next entry (reading the next block when the current one ends). At the end
@@ -1811,13 +2012,14 @@ impl RunCursor {
             *n += 1;
         }
         if self.pos < block.len() {
-            return Ok(());
+            return self.check_value();
         }
         self.block = None;
         self.pos = 0;
         self.block_index += 1;
         if self.block_index < self.run.index.count {
             self.block = Some(self.run.block(self.block_index)?);
+            self.check_value()?;
         }
         #[cfg(debug_assertions)]
         if self.block.is_none()

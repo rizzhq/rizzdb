@@ -259,6 +259,9 @@ pub struct LsmStats {
     pub column_values_decoded: u64,
     /// Phase 15: value slots columnar scans skipped because a zone map excluded their block.
     pub column_values_skipped: u64,
+    /// Phase 21: put values of entries-format row blocks decoded (lazily, on first access; a
+    /// projected decode counts too), through the engine's block cache.
+    pub entry_values_decoded: u64,
 }
 
 impl StorageCounters {
@@ -300,6 +303,8 @@ impl StorageCounters {
             column_bytes_read: self.column_bytes_read.load(RELAXED),
             column_values_decoded: self.column_values_decoded.load(RELAXED),
             column_values_skipped: self.column_values_skipped.load(RELAXED),
+            // Filled from the block cache by `EngineInner::lsm_stats`.
+            entry_values_decoded: 0,
         }
     }
 }
@@ -361,7 +366,10 @@ impl EngineInner {
 
     /// Engine-wide LSM storage counters.
     pub fn lsm_stats(&self) -> LsmStats {
-        self.lsm_env.counters.snapshot()
+        LsmStats {
+            entry_values_decoded: self.lsm_env.cache.stats().entry_values_decoded,
+            ..self.lsm_env.counters.snapshot()
+        }
     }
 
     /// One storage step of `lsm` (a task step; spec "Storage tasks"): `Progress` if it did

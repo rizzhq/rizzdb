@@ -868,8 +868,8 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry `Work-Item: ph
 | 4a | Touched-only table apply: `Pending.tables`, `chunk_by` apply, non-empty `apply` assert, no DDL apply, coverage `[lower, visible_ts]`, `Txn::guarded` upper assert, `freeze(at)`, `schema_changed` at `ts`, `begin_checkpoint` `<=`, `latest` at `applied_through` | Exit 3 (table applies); P1–P3, P5–P7 tests (apply count, freeze points); loom P2 | 3 | Implemented | f0af5f1 |
 | 4b | Touched-only representations: dense `SyncSet::advance` deleted, `RepShared::covered` without `read_ts ≤ applied`, reader order, loom models adapted | Exit 3 (writer calls with indexed tables); P1a; projection and index loom models | 4a | Implemented | 234cde0 |
 | 4c | Recovery on `Table` (`chunk_by`, `applied_through` reads); crash-loop driver with multi-table transactions and a cold table; cold-table WAL test | Crash-loop campaign 200 seeds × storage × sync/50 % async (exit 8); cold-table WAL test | 4b | Implemented | cdc39a4 |
-| 5 | `TableReader` reads: `multi_get`, `scan` (range, projection, filter), `key_range` cursors on reference and columnar (chunked holds); engine callers switched (index lookups and scans, facet rechecks, scans, `Txn::scan_chunk`); `Txn::get_many`, `get_many_columns` | Unit and differential read tests; work bound for `multi_get` and cursors; `column_scan` and `scan_chunk` gone | 4c | Implemented | |
-| 6 | LSM lazy entries decode, `value_columns`, `Result` value access (cursors, flush, compaction → `corruption()`), `entry_values_decoded` counter, cache charge, `read_into` (`StdVfs`, `SimVfs`, `CheckedVfs`), block buffers | Lazy-decode property test; corrupt-value read and compaction cases; projected = whole decode; `read_into` unit tests per `Vfs` | 5 | Pending | |
+| 5 | `TableReader` reads: `multi_get`, `scan` (range, projection, filter), `key_range` cursors on reference and columnar (chunked holds); engine callers switched (index lookups and scans, facet rechecks, scans, `Txn::scan_chunk`); `Txn::get_many`, `get_many_columns` | Unit and differential read tests; work bound for `multi_get` and cursors; `column_scan` and `scan_chunk` gone | 4c | Implemented | f485923 |
+| 6 | LSM lazy entries decode, `value_columns`, `Result` value access (cursors, flush, compaction → `corruption()`), `entry_values_decoded` counter, cache charge, `read_into` (`StdVfs`, `SimVfs`, `CheckedVfs`), block buffers | Lazy-decode property test; corrupt-value read and compaction cases; projected = whole decode; `read_into` unit tests per `Vfs` | 5 | Implemented | |
 | 7 | LSM `multi_point_read`, `LsmAuthority::multi_get`, `key_range` through batched row reads, LSM `scan` projection | Batched-read equality and block-count tests; LSM-vs-reference harness | 6 | Pending | |
 | 8a | `BatchStream` with carry-over buffer, `Txn::table_columns`, `Txn::rows`, `stream_batch_rows`, `colscan` `examined_through`, overlay; `scan_table_columns` collects | Stream tests (batch bound, overlay, read fault, excluded pin); differential stream ops | 5 | Pending | |
 | 8b | `Reader` stream methods, streaming executor (aggregator, LIMIT stop), `Trace::batches` | Exit 6 property and counting tests; existing query tests unchanged | 8a | Pending | |
@@ -1114,6 +1114,34 @@ Clarifications made during implementation (added by implementation commits).
       never allocated, whole or projected to `id, category`.
     - Item 5 is about 1 300 changed lines, above the ~500 guideline. It is kept as one
       commit: the trait change and its three implementations do not compile apart.
+29. **Item 6: lazy entries blocks.**
+    - Only row-tree blocks decode lazily. Key-tree values are owner ids of 12 bytes: they
+      stay eager, with nothing to save.
+    - `Block::decode` copies the bytes once; the read path hands over its buffer
+      (`decode_owned`). `RunHandle::read_block` and `read_raw` size the buffer from the
+      index entry and fill it with `read_into`; a short read is `StorageCorrupted`.
+    - `value_columns` returns `Result<Option<Vec<Option<Value>>>, String>`: `None` for a
+      tombstone, and per slot `None` past the row's width (an older, narrower row), as
+      `Row::slot` reads it. When the whole value is already decoded (or failed), it answers
+      from the cell, error included; otherwise it decodes the slots without filling the cell.
+    - `RunCursor` decodes the value when it moves onto an entry (`seek`, `advance`), so the
+      error surfaces from the move and `entry()` stays infallible. Flush and compaction read
+      through it; a failed value fails the job and marks the tree corrupt (the
+      `any_corrupt` path).
+    - `entry_values_decoded` counts value decodes, whole and projected, of blocks read
+      through a cache (`BlockCache` holds the counter; `LsmStats` reports it).
+    - `StdFile::read_into` loops `pread` until the buffer is full or the file ends, and reads
+      nothing at offsets past `i64::MAX` (where `pread` returns `EINVAL`; `read_at` returns
+      empty there too).
+    - Tests: `nexdb-lsm/tests/lazy_blocks.rs` (totality on arbitrary bytes and on
+      flipped-byte blocks with the CRC recomputed, projected = whole decode, a corrupt value
+      under a valid CRC through `get` and cursors); `read_into` in `vfs_contract.rs` (StdVfs,
+      SimVfs) and in `checked_vfs.rs`. The engine case is
+      `lsm_campaign::a_corrupt_value_under_a_valid_crc_fails_at_access`, beside its
+      CRC-mismatch twin, whose setup it shares, instead of `read_errors.rs` (whose tests
+      inject faults rather than corrupt files). It checks `get`, `get_many`, no poisoning,
+      the compaction marking the tree corrupt (`lsm_status().corrupt`, the public face of
+      `corruption()`), the commit failing fast and that no other run holds the value.
 
 ## Review log
 

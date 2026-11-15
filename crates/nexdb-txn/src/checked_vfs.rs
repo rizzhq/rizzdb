@@ -241,6 +241,11 @@ impl VfsReadFile for CheckedReadFile {
         self.check.op("read_at", Some(&self.name));
         self.inner.read_at(offset, len)
     }
+
+    fn read_into(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        self.check.op("read_at", Some(&self.name));
+        self.inner.read_into(offset, buf)
+    }
 }
 
 #[cfg(all(test, not(loom)))]
@@ -289,6 +294,36 @@ mod tests {
         let handle = vfs.open_read("1.run").unwrap();
         let _section = crate::locks::enter_commit_section();
         let _ = handle.read_at(0, 4);
+        assert_eq!(counter.load(Ordering::Relaxed), 1);
+    }
+
+    /// `read_into` is checked like `read_at`: allowed outside the commit section, reads the
+    /// bytes through to the wrapped file.
+    #[test]
+    fn read_into_reads_through_the_check() {
+        let (vfs, counter) = vfs();
+        let mut f = vfs.create("1.run").unwrap();
+        f.append(b"data").unwrap();
+        let mut buf = [0u8; 8];
+        let n = vfs
+            .open_read("1.run")
+            .unwrap()
+            .read_into(1, &mut buf)
+            .unwrap();
+        assert_eq!(&buf[..n], b"ata");
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
+    }
+
+    /// `read_into` inside the commit section is an engine bug, as `read_at` is.
+    #[test]
+    #[cfg_attr(debug_assertions, should_panic(expected = "inside the commit section"))]
+    fn read_into_in_the_commit_section_is_an_engine_bug() {
+        let (vfs, counter) = vfs();
+        let mut f = vfs.create("1.run").unwrap();
+        f.append(b"data").unwrap();
+        let handle = vfs.open_read("1.run").unwrap();
+        let _section = crate::locks::enter_commit_section();
+        let _ = handle.read_into(0, &mut [0u8; 4]);
         assert_eq!(counter.load(Ordering::Relaxed), 1);
     }
 

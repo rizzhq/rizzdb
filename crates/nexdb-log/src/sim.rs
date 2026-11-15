@@ -115,6 +115,20 @@ impl Content {
         self.append(&data[i..]);
     }
 
+    /// Copies bytes from `start` into `buf` (clamped to the length); returns how many.
+    fn read_into(&self, start: usize, buf: &mut [u8]) -> usize {
+        let end = start.saturating_add(buf.len()).min(self.len());
+        let mut at = start;
+        while at < end {
+            let (page, offset) = (at / PAGE, at % PAGE);
+            let bytes: &[u8] = self.full.get(page).map_or(&self.tail, |p| p.as_slice());
+            let n = (bytes.len() - offset).min(end - at);
+            buf[at - start..at - start + n].copy_from_slice(&bytes[offset..offset + n]);
+            at += n;
+        }
+        end.saturating_sub(start)
+    }
+
     /// Bytes `start..end` (clamped to the length).
     fn read(&self, start: usize, end: usize) -> Vec<u8> {
         let end = end.min(self.len());
@@ -906,6 +920,15 @@ impl VfsReadFile for SimFile {
 
     fn read_at(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
         VfsFile::read_at(self, offset, len)
+    }
+
+    /// One `read_at` operation (rule 1), copying from the file's current content.
+    fn read_into(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        let mut inner = self.vfs.lock();
+        SimVfs::begin(&mut inner, "read_at", &self.name)?;
+        let current = &inner.files[&self.id].current;
+        let start = usize::try_from(offset).map_or(current.len(), |o| o.min(current.len()));
+        Ok(current.read_into(start, buf))
     }
 }
 

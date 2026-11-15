@@ -114,6 +114,13 @@ pub trait VfsReadFile: Send + Sync {
     /// `len` bytes at `offset`, with [`VfsFile::read_at`]'s rules: short if the content ends
     /// earlier, empty if `offset` is past the end, allocating only for the bytes available.
     fn read_at(&self, offset: u64, len: usize) -> Result<Vec<u8>>;
+    /// Reads up to `buf.len()` bytes at `offset` into `buf`; returns the bytes read (short at
+    /// the end of the content, 0 past it). Default: [`VfsReadFile::read_at`] and a copy.
+    fn read_into(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        let bytes = self.read_at(offset, buf.len())?;
+        buf[..bytes.len()].copy_from_slice(&bytes);
+        Ok(bytes.len())
+    }
 }
 
 /// The default [`Vfs::open_read`] handle: an appendable handle behind a mutex.
@@ -378,6 +385,27 @@ impl VfsReadFile for StdFile {
 
     fn read_at(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
         VfsFile::read_at(self, offset, len)
+    }
+
+    /// `pread` straight into `buf` (no intermediate `Vec`).
+    fn read_into(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        // No file reaches past `i64::MAX` (where `pread` rejects the offset): nothing to read.
+        let want = buf.len().min(
+            usize::try_from(i64::MAX as u64 - offset.min(i64::MAX as u64)).unwrap_or(usize::MAX),
+        );
+        let mut filled = 0;
+        while filled < want {
+            match self
+                .file
+                .read_at(&mut buf[filled..want], offset + filled as u64)
+            {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => return Err(io_error("read_at", &self.name, e)),
+            }
+        }
+        Ok(filled)
     }
 }
 

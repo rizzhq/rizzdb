@@ -617,7 +617,8 @@ pub fn lsm_run_rows(vfs: &std::sync::Arc<dyn Vfs>, table: TableId) -> Result<Vec
         for b in 0..h.block_count() {
             let block = h.block(b)?;
             for i in 0..block.len() {
-                if let Some(RunValue::Row(r)) = block.value(i) {
+                let value = block.value(i).map_err(|r| h.corrupt_block(b, r))?;
+                if let Some(RunValue::Row(r)) = value {
                     out.push(r.clone());
                 }
             }

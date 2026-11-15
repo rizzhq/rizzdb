@@ -263,6 +263,89 @@ pub fn get_row(r: &mut Reader<'_>) -> DecodeResult<Row> {
     Ok(Row::new(values))
 }
 
+/// Heap bytes of an `Arc<str>` of `len` bytes (counts, then the bytes, padded to 8): what a
+/// decoded text or JSON value holds outside its slot.
+pub fn arc_str_heap(len: usize) -> usize {
+    (16 + len).next_multiple_of(8)
+}
+
+/// Walks one encoded value without allocating (Phase 21, lazy blocks): the tag, the lengths
+/// and the fixed-size parts are checked as [`get_value`] checks them (canonical floats
+/// included); text is not checked for UTF-8 and JSON is not parsed. Returns the heap bytes
+/// the decoded value holds outside its slot (an `Arc<str>` per text and JSON value: exact,
+/// since stored JSON is normalized).
+///
+/// # Errors
+///
+/// The framing rule that failed.
+pub fn skip_value(r: &mut Reader<'_>) -> DecodeResult<usize> {
+    Ok(match r.u8()? {
+        0 => 0,
+        1 => {
+            r.bool()?;
+            0
+        }
+        2 => {
+            r.i64()?;
+            0
+        }
+        3 => {
+            let bits = r.u64()?;
+            if F64::new(f64::from_bits(bits)).get().to_bits() != bits {
+                return Err("non-canonical float".to_owned());
+            }
+            0
+        }
+        4 | 5 => {
+            let n = r.count(1)?;
+            r.bytes(n)?;
+            arc_str_heap(n)
+        }
+        t => return Err(format!("invalid value tag {t}")),
+    })
+}
+
+/// Walks one encoded row without allocating ([`skip_value`] per slot). Returns its slot count
+/// and the heap bytes the decoded [`Row`] holds (its `Arc<[Value]>` and every `Arc<str>`).
+///
+/// # Errors
+///
+/// The framing rule that failed.
+pub fn skip_row(r: &mut Reader<'_>) -> DecodeResult<(usize, usize)> {
+    let n = r.count(1)?;
+    let mut heap = 16 + n * std::mem::size_of::<Value>();
+    for _ in 0..n {
+        heap += skip_value(r)?;
+    }
+    Ok((n, heap))
+}
+
+/// Decodes the values of `slots` of one encoded row, skipping the others without allocating
+/// (Phase 21, projected decode): `out[i]` is slot `slots[i]`'s value, `None` for a slot the
+/// stored row does not have (stored under an older definition). Decoded values get
+/// [`get_value`]'s full checks; the whole row's framing is checked.
+///
+/// # Errors
+///
+/// The rule that failed.
+pub fn get_row_slots(r: &mut Reader<'_>, slots: &[usize]) -> DecodeResult<Vec<Option<Value>>> {
+    let n = r.count(1)?;
+    let mut out = vec![None; slots.len()];
+    for slot in 0..n {
+        if slots.contains(&slot) {
+            let v = get_value(r)?;
+            for (o, s) in out.iter_mut().zip(slots) {
+                if *s == slot {
+                    *o = Some(v.clone());
+                }
+            }
+        } else {
+            skip_value(r)?;
+        }
+    }
+    Ok(out)
+}
+
 /// Encodes a row id.
 pub fn put_row_id(w: &mut Writer, id: RowId) {
     w.u32(id.partition_id.get());

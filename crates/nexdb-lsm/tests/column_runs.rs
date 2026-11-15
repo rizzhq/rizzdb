@@ -219,8 +219,8 @@ fn lazy_rows_and_their_charge() {
     assert_eq!(block.len(), entries.len());
     for (i, e) in entries.iter().enumerate() {
         let want = e.2.clone().map(RunValue::Row);
-        assert_eq!(block.value(i).cloned(), want, "entry {i}");
-        assert_eq!(block.value(i).cloned(), want, "again");
+        assert_eq!(block.value(i).unwrap().cloned(), want, "entry {i}");
+        assert_eq!(block.value(i).unwrap().cloned(), want, "again");
     }
 }
 
@@ -505,7 +505,7 @@ fn a_run_holds_blocks_of_two_slot_counts() {
         slots.push(raw.slots());
         let block = h.block(b).unwrap();
         for i in 0..block.len() {
-            let Some(RunValue::Row(r)) = block.value(i) else {
+            let Some(RunValue::Row(r)) = block.value(i).unwrap() else {
                 panic!()
             };
             assert_eq!(r.values().len(), raw.slots());

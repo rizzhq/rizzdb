@@ -654,3 +654,96 @@ fn a_corrupt_run_block_fails_reads_compactions_and_builds() {
     assert!(e.sync_stats().build_failures.load(Relaxed) >= 1);
     assert!(!e.poisoned());
 }
+
+/// A run value corrupt under a valid block CRC (Phase 21 item 6: values decode lazily, so the
+/// value's own checks run at access): point reads and `get_many` of its row return
+/// `StorageCorrupted` naming the run, every time, without poisoning the engine; other rows of
+/// the same block read; the compaction meeting it marks the tree corrupt, and a commit to the
+/// tree then fails fast.
+#[test]
+fn a_corrupt_value_under_a_valid_crc_fails_at_access() {
+    let mut cfg = config(RowStorage::Lsm);
+    cfg.lsm.l0_trigger = 100;
+    let vfs = SimVfs::new(41);
+    let e = Engine::create(shared(&vfs), cfg.clone()).unwrap();
+    let (t, _) = e.create_table(table("t")).unwrap();
+    let (u, _) = e.create_table(table("u")).unwrap();
+    e.checkpoint().unwrap();
+    insert(&e, t, 0..20, "a");
+    insert(&e, u, 0..5, "u");
+    assert!(e.lsm_freeze(t).unwrap());
+    assert!(e.lsm_flush(t).unwrap());
+    change(&e, t, 0..20, Some("QQQQ"));
+    assert!(e.lsm_freeze(t).unwrap());
+    assert!(e.lsm_flush(t).unwrap());
+    let ids: Vec<nexdb_core::RowId> = e
+        .begin_read_only()
+        .scan(t)
+        .unwrap()
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    let newest = lsm_entry(&e, t).rows.levels[0][0].clone();
+    drop(e);
+    let name = nexdb_log::files::file_name(newest.file.id, nexdb_log::files::FileKind::Run);
+    let mut bytes = vfs.open(&name).unwrap().read_all().unwrap();
+    // The first "QQQQ" is key 0's value (row-tree order is RowId order): make it invalid
+    // UTF-8 of the same length, then recompute the CRC of its block.
+    let at = bytes.windows(4).position(|w| w == b"QQQQ").unwrap();
+    bytes[at] = 0xFF;
+    let h = nexdb_lsm::RunHandle::open(&vfs, &newest, nexdb_lsm::Tree::Rows, t).unwrap();
+    let (mut start, mut found) = (24, None);
+    for b in 0..h.block_count() {
+        let len = h.read_block(b).unwrap().encoded_len();
+        if (start..start + len).contains(&at) {
+            found = Some((start, len));
+            break;
+        }
+        start += len;
+    }
+    let (start, len) = found.unwrap();
+    let body = start + len - 4;
+    let crc = crc32c::crc32c(&bytes[start..body]);
+    bytes[body..body + 4].copy_from_slice(&crc.to_le_bytes());
+    vfs.remove(&name).unwrap();
+    let mut f = vfs.create(&name).unwrap();
+    f.append(&bytes).unwrap();
+    f.sync().unwrap();
+    vfs.sync_dir().unwrap();
+    cfg.lsm.l0_trigger = 2;
+    let e = Engine::open(shared(&vfs), cfg).unwrap();
+    fn corrupt<T>(r: &Result<T, Error>, name: &str) -> bool {
+        matches!(r, Err(Error::StorageCorrupted { file, .. }) if file.contains(name))
+    }
+    for _ in 0..2 {
+        let read = e.begin_read_only().get_by_pk(t, &Value::Int64(0));
+        assert!(corrupt(&read, &name), "{read:?}");
+    }
+    let many = e.begin_read_only().get_many(t, &ids[..3]);
+    assert!(corrupt(&many, &name), "{many:?}");
+    assert!(!e.poisoned());
+    let other = e.begin_read_only().get_by_pk(t, &Value::Int64(1)).unwrap();
+    assert_eq!(other.unwrap().1.values()[1], Value::text("QQQQ"));
+    assert_eq!(
+        e.begin_read_only().get_many(t, &ids[1..4]).unwrap().len(),
+        3,
+        "rows around it in the same block read"
+    );
+    assert_eq!(rows_of(&e, u).len(), 5, "the other table answers");
+    // The compaction merging the run decodes every value: it meets the corrupt one.
+    insert(&e, u, 5..6, "u");
+    e.maintain_storage();
+    assert_eq!(e.lsm_stats().corrupt_trees, 1, "the compaction stopped");
+    assert!(e.lsm_status(t).unwrap().corrupt[0]);
+    let mut tx = e.begin();
+    tx.insert(t, row(-5, "x")).unwrap();
+    assert!(matches!(tx.commit(), Err(Error::StorageCorrupted { .. })));
+    assert!(!e.poisoned());
+    // No other run holds the value (it was never re-encoded under a fresh CRC).
+    for f in vfs.list().unwrap() {
+        if f != name && f.ends_with(".run") {
+            let data = vfs.open(&f).unwrap().read_all().unwrap();
+            assert!(!data.windows(4).any(|w| w == b"\xFFQQQ"), "{f}");
+        }
+    }
+}
