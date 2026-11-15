@@ -6,9 +6,7 @@
 //! before any manifest references its file, so a failed write leaves an orphan and the previous
 //! component in force (ADR 0018 amendment 4).
 
-use nexdb_core::{
-    Error, PartitionId, Result, Row, RowChunk, RowId, TableDef, TableId, Timestamp, TxnId,
-};
+use nexdb_core::{Error, Result, Row, RowChunk, RowId, TableDef, TableId, Timestamp, TxnId};
 
 use crate::codec::{
     FORMAT_VERSION, Reader, Writer, decode_record, encode_record, get_row, get_row_id, put_row,
@@ -169,8 +167,8 @@ pub struct TableFileHeader {
 
 /// Encoded length of [`TableFileHeader`].
 pub const TABLE_HEADER_LEN: usize = 4 + 8 + 8 + 8;
-/// Smallest encoded row: `RowId` (12), `commit_ts` (8), an empty row (4).
-const MIN_ROW_LEN: usize = 12 + 8 + 4;
+/// Smallest encoded row: `RowId` (8), `commit_ts` (8), an empty row (4).
+const MIN_ROW_LEN: usize = 8 + 8 + 4;
 /// The writer appends its buffer once it holds at least this many encoded bytes.
 pub const WRITE_BUFFER: usize = 1 << 20;
 /// The reader reads the body in slices of this many bytes.
@@ -193,8 +191,8 @@ impl TableFileHeader {
         })
     }
 
-    /// The per-row rules (the Phase 10 chunk contract's row part plus partition 0 and the
-    /// sequence bound): `after` the previous row, partition 0, `sequence < next_sequence`,
+    /// The per-row rules (the Phase 10 chunk contract's row part plus the sequence bound):
+    /// `after` the previous row, `sequence < next_sequence`,
     /// `created_at < commit_ts ≤ written_at`.
     fn check_row(
         &self,
@@ -204,9 +202,6 @@ impl TableFileHeader {
     ) -> std::result::Result<(), String> {
         if last.is_some_and(|l| l >= row_id) {
             return Err(format!("{row_id:?} does not follow {last:?}"));
-        }
-        if row_id.partition_id != PartitionId::ZERO {
-            return Err(format!("{row_id:?}: partition is not 0"));
         }
         if row_id.sequence >= self.next_sequence {
             return Err(format!(
@@ -232,7 +227,7 @@ impl TableFileHeader {
 /// exit criterion 9).
 ///
 /// The Phase 10 chunk contract is checked while writing: rows strictly ascending and after
-/// the chunk's start, partition 0, `sequence < next_sequence`, `commit_ts` within
+/// the chunk's start, `sequence < next_sequence`, `commit_ts` within
 /// `(created_at, written_at]`, resume points advancing past every row returned. A violation
 /// fails with `CheckpointCorrupted` naming the file and poisons the writer, so no
 /// [`FileRef`] for it is ever produced: the file stays an orphan and the previous component in
@@ -355,7 +350,7 @@ impl TableFileWriter {
             put_row_id(&mut self.buf, *row_id);
             self.buf.u64(ts.get());
             put_row(&mut self.buf, row);
-            self.buffered += 12 + 8 + row_len(row);
+            self.buffered += 8 + 8 + row_len(row);
             self.max_buffered = self.max_buffered.max(self.buffered);
             self.rows += 1;
             self.last = Some(*row_id);
@@ -751,7 +746,7 @@ mod tests {
     type Rows = Vec<(RowId, Timestamp, Row)>;
 
     fn rid(seq: u64) -> RowId {
-        RowId::new(PartitionId::ZERO, seq)
+        RowId::new(seq)
     }
 
     /// Writes `rows` in chunks of `chunk` rows.
@@ -893,17 +888,6 @@ mod tests {
             (
                 vec![chunk(vec![ok(2)], Some(5)), chunk(vec![ok(4)], None)],
                 "not after the chunk start",
-            ),
-            (
-                vec![chunk(
-                    vec![(
-                        RowId::new(PartitionId::new(1), 1),
-                        Timestamp::new(CREATED + 1),
-                        row(1, "a"),
-                    )],
-                    None,
-                )],
-                "partition is not 0",
             ),
             (vec![chunk(vec![ok(100)], None)], "not below next_sequence"),
             (

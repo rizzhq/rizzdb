@@ -41,8 +41,8 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use nexdb_core::{
-    ColumnId, DataType, Error, F64, Json, PartitionId, ProjectionDef, ProjectionId, Result, RowId,
-    TableDef, TableId, Timestamp, Value,
+    ColumnId, DataType, Error, F64, Json, ProjectionDef, ProjectionId, Result, RowId, TableDef,
+    TableId, Timestamp, Value,
 };
 use nexdb_log::codec::{Reader, Writer, data_type_tag, get_value, put_value};
 use nexdb_log::files::{
@@ -739,11 +739,6 @@ pub fn write_segment_file(
     while !cursor.is_done() {
         let want = block_rows - encoder.pending();
         for (row, values) in cursor.next_chunk(want) {
-            assert_eq!(
-                row.partition_id,
-                PartitionId::ZERO,
-                "segments hold partition 0"
-            );
             assert!(
                 last.is_none_or(|l| l < row),
                 "rows in strictly ascending RowId order: {row:?} after {last:?}"

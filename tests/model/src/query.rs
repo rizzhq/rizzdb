@@ -308,7 +308,7 @@ pub fn matches(expected: &Expected, actual: &ResultSet) -> Result<(), String> {
 mod tests {
     use super::*;
     use nexdb_core::query::{Query, avg, col, count, count_star, lit, max, min, sum};
-    use nexdb_core::{ColumnDef, ColumnId, PartitionId, TableDef, TableId};
+    use nexdb_core::{ColumnDef, ColumnId, TableDef, TableId};
 
     fn table() -> TableDef {
         let c = |name: &str, data_type, nullable| ColumnDef {
@@ -335,7 +335,7 @@ mod tests {
             .enumerate()
             .map(|(i, (id, cat, f))| {
                 (
-                    RowId::new(PartitionId::ZERO, i as u64),
+                    RowId::new(i as u64),
                     Row::new(vec![
                         Value::Int64(*id),
                         cat.map_or(Value::Null, Value::text),

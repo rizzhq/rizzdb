@@ -7,8 +7,8 @@
 
 use nexdb_column::{DeltaWriter, GenerationBuild, Overlay, Segment, SwapKind};
 use nexdb_core::{
-    CatalogVersion, ColumnDef, ColumnId, DataType, PartitionId, ProjectionDef, ProjectionId, Row,
-    RowId, TableDef, TableId, Timestamp, TxnId, Value,
+    CatalogVersion, ColumnDef, ColumnId, DataType, ProjectionDef, ProjectionId, Row, RowId,
+    TableDef, TableId, Timestamp, TxnId, Value,
 };
 use nexdb_log::{CommitRecord, MutationOp, Record, RowMutation};
 
@@ -74,7 +74,7 @@ pub(crate) fn record(ts: u64, puts: &[(u64, i64)]) -> Record {
             .iter()
             .map(|(seq, v)| RowMutation {
                 table: T,
-                row_id: RowId::new(PartitionId::ZERO, *seq),
+                row_id: RowId::new(*seq),
                 op: MutationOp::Put(Row::new(vec![Value::Int64(*v)])),
             })
             .collect(),

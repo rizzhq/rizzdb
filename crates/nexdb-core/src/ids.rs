@@ -58,11 +58,6 @@ id_newtype! {
 }
 
 id_newtype! {
-    /// Partition of a table. P0 uses only [`PartitionId::ZERO`].
-    PartitionId(u32)
-}
-
-id_newtype! {
     /// Table identifier, assigned sequentially from 0.
     TableId(u32)
 }
@@ -117,29 +112,25 @@ impl ColumnId {
 
 /// Stable logical identity of a row (README invariant 4).
 ///
-/// Independent of physical location. `sequence` is allocated per `(table, partition)` at insert
-/// time, starting at 0, and a sequence that appears in any durable record is never reused.
+/// Independent of physical location. `sequence` is allocated per table at insert time,
+/// starting at 0, and a sequence that appears in any durable record is never reused. A row id
+/// has no partition (ADR 0025 decision 5): it is encoded in 8 bytes.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RowId {
-    /// Partition that owns the row.
-    pub partition_id: PartitionId,
-    /// Sequence number within the `(table, partition)`.
+    /// Sequence number within the table.
     pub sequence: u64,
 }
 
 impl RowId {
     /// Creates a row identifier.
-    pub const fn new(partition_id: PartitionId, sequence: u64) -> Self {
-        Self {
-            partition_id,
-            sequence,
-        }
+    pub const fn new(sequence: u64) -> Self {
+        Self { sequence }
     }
 }
 
 impl fmt::Debug for RowId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "RowId({}:{})", self.partition_id.get(), self.sequence)
+        write!(f, "RowId({})", self.sequence)
     }
 }
 
@@ -188,12 +179,12 @@ mod tests {
     }
 
     #[test]
-    fn row_id_orders_by_partition_then_sequence() {
-        let a = RowId::new(PartitionId::ZERO, 5);
-        let b = RowId::new(PartitionId::ZERO, 6);
-        let c = RowId::new(PartitionId::new(1), 0);
+    fn row_id_orders_by_sequence() {
+        let a = RowId::new(5);
+        let b = RowId::new(6);
+        let c = RowId::new(u64::MAX);
         assert!(a < b && b < c);
-        assert_eq!(format!("{a:?}"), "RowId(0:5)");
+        assert_eq!(format!("{a:?}"), "RowId(5)");
     }
 
     #[test]

@@ -5,8 +5,8 @@
 use std::sync::Arc;
 
 use nexdb_core::{
-    CatalogVersion, ColumnDef, ColumnId, DataType, Error, IndexDef, IndexId, PartitionId,
-    ProjectionDef, ProjectionId, Row, RowId, TableDef, TableId, Timestamp, TxnId, Value,
+    CatalogVersion, ColumnDef, ColumnId, DataType, Error, IndexDef, IndexId, ProjectionDef,
+    ProjectionId, Row, RowId, TableDef, TableId, Timestamp, TxnId, Value,
 };
 use nexdb_log::files::{FileId, FileKind, FileRef, file_name};
 use nexdb_log::manifest::{DerivedState, RepKey};
@@ -1229,7 +1229,7 @@ fn commit(ts: u64, version: u64, mutations: Vec<RowMutation>) -> Record {
 fn put_row(seq: u64, k: i64, name: Option<&str>, score: f64) -> RowMutation {
     RowMutation {
         table: TableId::new(0),
-        row_id: RowId::new(PartitionId::ZERO, seq),
+        row_id: RowId::new(seq),
         op: MutationOp::Put(Row::new(vec![
             Value::Int64(k),
             name.map_or(Value::Null, Value::text),
@@ -1284,7 +1284,7 @@ fn fixture_derived_files_are_real_segments() {
             3,
             vec![RowMutation {
                 table: TableId::new(0),
-                row_id: RowId::new(PartitionId::ZERO, 0),
+                row_id: RowId::new(0),
                 op: MutationOp::Delete,
             }],
         ),

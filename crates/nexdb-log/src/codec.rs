@@ -6,9 +6,9 @@
 use std::sync::Arc;
 
 use nexdb_core::{
-    CatalogVersion, ColumnDef, ColumnId, DataType, F64, IndexDef, IndexId, Json, PartitionId,
-    ProjectionDef, ProjectionId, Row, RowId, SchemaChange, TableDef, TableId, TableStorage,
-    Timestamp, TxnId, Value,
+    CatalogVersion, ColumnDef, ColumnId, DataType, F64, IndexDef, IndexId, Json, ProjectionDef,
+    ProjectionId, Row, RowId, SchemaChange, TableDef, TableId, TableStorage, Timestamp, TxnId,
+    Value,
 };
 
 use crate::record::{CatalogChange, CatalogRecord, CommitRecord, MutationOp, Record, RowMutation};
@@ -349,15 +349,14 @@ pub fn get_row_slots(r: &mut Reader<'_>, slots: &[usize]) -> DecodeResult<Vec<Op
     Ok(out)
 }
 
-/// Encodes a row id.
+/// Encodes a row id: its sequence, 8 bytes (ADR 0025 decision 5).
 pub fn put_row_id(w: &mut Writer, id: RowId) {
-    w.u32(id.partition_id.get());
     w.u64(id.sequence);
 }
 
-/// Decodes a row id.
+/// Decodes a row id ([`put_row_id`]).
 pub fn get_row_id(r: &mut Reader<'_>) -> DecodeResult<RowId> {
-    Ok(RowId::new(PartitionId::new(r.u32()?), r.u64()?))
+    Ok(RowId::new(r.u64()?))
 }
 
 /// The codec tag of a data type (catalog records; the Phase 14 index and segment files).
@@ -608,7 +607,7 @@ pub fn decode_record(data: &[u8], expected_format: u8) -> DecodeResult<Record> {
             let commit_ts = Timestamp::new(r.u64()?);
             let txn_id = TxnId::new(r.u64()?);
             let catalog_version = CatalogVersion::new(r.u64()?);
-            let n = r.count(17)?;
+            let n = r.count(13)?;
             let mut mutations = Vec::with_capacity(n);
             for _ in 0..n {
                 let table = TableId::new(r.u32()?);
@@ -750,17 +749,13 @@ pub(crate) mod strategies {
     }
 
     pub fn record() -> impl Strategy<Value = Record> {
-        let mutation = (
-            any::<u32>(),
-            any::<u32>(),
-            any::<u64>(),
-            prop::option::of(row()),
-        )
-            .prop_map(|(table, partition, sequence, row)| RowMutation {
+        let mutation = (any::<u32>(), any::<u64>(), prop::option::of(row())).prop_map(
+            |(table, sequence, row)| RowMutation {
                 table: TableId::new(table),
-                row_id: RowId::new(PartitionId::new(partition), sequence),
+                row_id: RowId::new(sequence),
                 op: row.map_or(MutationOp::Delete, MutationOp::Put),
-            });
+            },
+        );
         prop_oneof![
             (
                 any::<u64>(),
@@ -1018,7 +1013,7 @@ mod tests {
             catalog_version: CatalogVersion::new(1),
             mutations: vec![RowMutation {
                 table: TableId::new(2),
-                row_id: RowId::new(PartitionId::ZERO, 3),
+                row_id: RowId::new(3),
                 op: MutationOp::Delete,
             }],
         });
@@ -1028,7 +1023,6 @@ mod tests {
         }
         expected.extend_from_slice(&1u32.to_le_bytes());
         expected.extend_from_slice(&2u32.to_le_bytes());
-        expected.extend_from_slice(&0u32.to_le_bytes());
         expected.extend_from_slice(&3u64.to_le_bytes());
         expected.push(1);
         assert_eq!(encode_record(&commit), expected);

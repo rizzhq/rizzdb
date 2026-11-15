@@ -5,8 +5,8 @@
 use std::collections::BTreeMap;
 
 use nexdb_core::{
-    CatalogVersion, IndexDef, IndexId, PartitionId, ProjectionDef, ProjectionId, TableDef, TableId,
-    Timestamp, TxnId, Value,
+    CatalogVersion, IndexDef, IndexId, ProjectionDef, ProjectionId, TableDef, TableId, Timestamp,
+    TxnId, Value,
 };
 
 use crate::record::{CatalogChange, MutationOp, Record, RowMutation};
@@ -18,14 +18,14 @@ pub struct TableMeta {
     pub def: TableDef,
     /// Commit timestamp of the `create_table`.
     pub created_at: Timestamp,
-    /// Next `RowId` sequence of partition 0.
+    /// Next `RowId` sequence.
     pub next_sequence: u64,
 }
 
 /// Catalog and counters at `visible_ts`, without rows; also the checkpoint header.
 ///
 /// Validation keeps every record rule that needs no rows (dense `commit_ts`, catalog version,
-/// the catalog-record rules, known tables, partition 0, non-empty strictly sorted mutations,
+/// the catalog-record rules, known tables, non-empty strictly sorted mutations,
 /// `check_row`). The row-level rules (delete of a missing row, changed or duplicate primary
 /// key) are checked only by [`crate::DurableState`]: at recovery, by the shadow validator and
 /// by the test support's `MirroredDurable` (ADR 0017 amendment 8).
@@ -194,9 +194,6 @@ pub(crate) fn validate_meta(view: &impl CatalogView, record: &Record) -> Result<
                 let (def, _) = view
                     .table(m.table)
                     .ok_or_else(|| format!("table {}, {:?}: unknown table", m.table, m.row_id))?;
-                if m.row_id.partition_id != PartitionId::ZERO {
-                    return Err(format!("{}: partition is not 0", mutation_at(def, m, None)));
-                }
                 if let MutationOp::Put(row) = &m.op {
                     def.check_row(row)
                         .map_err(|e| format!("{}: {e}", mutation_at(def, m, None)))?;

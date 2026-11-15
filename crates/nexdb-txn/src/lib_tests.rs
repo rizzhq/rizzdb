@@ -103,10 +103,7 @@ fn the_commit_section_flag_ends_with_its_guard() {
         assert!(!locks::in_commit_section());
         assert_eq!(
             authority
-                .get(
-                    e.visible_ts(),
-                    nexdb_core::RowId::new(nexdb_core::PartitionId::ZERO, 0)
-                )
+                .get(e.visible_ts(), nexdb_core::RowId::new(0))
                 .unwrap(),
             None
         );
@@ -239,7 +236,7 @@ fn open_authority_rejects_a_component_of_another_storage() {
 /// entry as its component and the entry's `next_sequence`.
 #[test]
 fn open_authority_checks_the_component() {
-    use nexdb_core::{PartitionId, RowChunk, RowId};
+    use nexdb_core::{RowChunk, RowId};
     use nexdb_log::components::{TableFileHeader, TableFileWriter};
     use nexdb_log::files::FileId;
     use nexdb_log::manifest::{LsmEntry, LsmTree};
@@ -273,7 +270,7 @@ fn open_authority_checks_the_component() {
         Err(Error::Unsupported { message }) if message.contains("table t is stored as an LSM tree")
     ));
     let row = |k: i64| Row::new(vec![Value::Int64(k), Value::Int64(0)]);
-    let rid = |s: u64| RowId::new(PartitionId::ZERO, s);
+    let rid = |s: u64| RowId::new(s);
     let write = |id: u64, keys: &[i64]| {
         let header = TableFileHeader {
             table: def.id,

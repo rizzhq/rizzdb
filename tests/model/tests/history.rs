@@ -9,9 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use nexdb_core::{
-    CatalogVersion, ConflictTarget, Error, PartitionId, Row, RowId, TableId, Timestamp, Value,
-};
+use nexdb_core::{CatalogVersion, ConflictTarget, Error, Row, RowId, TableId, Timestamp, Value};
 use nexdb_model::Model;
 use nexdb_model::history::{HistoryConfig, Op, OpResult, execute_with, generate};
 use nexdb_model::seed;
@@ -119,7 +117,7 @@ impl Shadow {
                     counts.duplicate_key += 1;
                 } else {
                     // (g) sequences are allocated densely across all transactions.
-                    let expected = RowId::new(PartitionId::ZERO, self.next_sequence);
+                    let expected = RowId::new(self.next_sequence);
                     assert_eq!(result, &OpResult::Inserted(expected), "{op:?}");
                     self.next_sequence += 1;
                     txn.view.insert(*key, (expected, row.to_row(*key)));

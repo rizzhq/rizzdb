@@ -1,7 +1,7 @@
 //! Key encodings of the two trees (Phase 13b spec, "Entries and key encoding").
 //!
 //! An entry is `(key bytes, commit_ts) → value`; entries sort by key bytes ascending, then
-//! `commit_ts` descending. The row tree's key is a `RowId.sequence` (partition 0) as 8 bytes
+//! `commit_ts` descending. The row tree's key is a `RowId.sequence` as 8 bytes
 //! big-endian; the key tree's key is the primary key in an order-preserving encoding, so byte
 //! order equals `Value` order. Both are persisted formats.
 
@@ -9,7 +9,7 @@ use std::cmp::Ordering;
 
 use nexdb_core::{DataType, Timestamp, Value};
 
-/// The row tree's key of `RowId.sequence` (partition 0): 8 bytes big-endian.
+/// The row tree's key of `RowId.sequence`: 8 bytes big-endian.
 pub fn row_key(sequence: u64) -> [u8; 8] {
     sequence.to_be_bytes()
 }

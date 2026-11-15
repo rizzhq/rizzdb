@@ -665,7 +665,7 @@ fn lsm_rows(vfs: &dyn Vfs, entry: &LsmEntry, def: &nexdb_core::TableDef) -> Resu
         let (Some(seq), RunValue::Row(row)) = (nexdb_lsm::key::row_sequence(&kv.key), value) else {
             return Err(bad("a row-tree entry that is not a row".to_owned()));
         };
-        rows.insert(RowId::new(nexdb_core::PartitionId::ZERO, seq), (ts, row));
+        rows.insert(RowId::new(seq), (ts, row));
     }
     let mut expected: BTreeMap<Vec<u8>, u64> = rows
         .iter()
@@ -896,7 +896,7 @@ pub fn check_derived_files_with(
                     }
                 }
                 if let Some(seq) = loaded.dirty.iter().find(|s| {
-                    let id = RowId::new(nexdb_core::PartitionId::ZERO, *s);
+                    let id = RowId::new(*s);
                     mutated_in(def.table, id, loaded.lower, at) == Some(false)
                 }) {
                     return Err(fail(format!(

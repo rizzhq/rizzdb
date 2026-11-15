@@ -23,8 +23,8 @@ use std::ops::Bound;
 use std::sync::atomic::AtomicUsize;
 
 use nexdb_core::{
-    Batch, ColumnId, Error, IndexDef, IndexId, PartitionId, ProjectionDef, Result, Row, RowId,
-    SnapshotInterval, TableId, Timestamp, Value,
+    Batch, ColumnId, Error, IndexDef, IndexId, ProjectionDef, Result, Row, RowId, SnapshotInterval,
+    TableId, Timestamp, Value,
 };
 use nexdb_log::{CommitRecord, MutationOp, Record, RowMutation};
 
@@ -229,10 +229,7 @@ pub(crate) fn row_keeps_bounded(
     batch: &[u64],
     max: usize,
 ) -> Result<Keeps> {
-    let ids: Vec<RowId> = batch
-        .iter()
-        .map(|seq| RowId::new(PartitionId::ZERO, *seq))
-        .collect();
+    let ids: Vec<RowId> = batch.iter().map(|seq| RowId::new(*seq)).collect();
     let def = &shared.def;
     let retained = authority.retained_values(horizon, def.column, &shared.default, &ids, max)?;
     Ok(Keeps {
@@ -657,7 +654,6 @@ impl IndexWriter {
     /// the code.
     /// Returns the containers copied.
     fn apply_mutation(&mut self, ts: Timestamp, m: &RowMutation) -> u64 {
-        debug_assert_eq!(m.row_id.partition_id, PartitionId::ZERO);
         let seq = m.row_id.sequence;
         let before = self.row_expected(seq);
         let mut containers = 0;
@@ -928,7 +924,6 @@ impl IndexWriter {
         let table = self.table;
         let mut first = true;
         for m in c.mutations.iter().filter(|m| m.table == table) {
-            debug_assert_eq!(m.row_id.partition_id, PartitionId::ZERO);
             let seq = m.row_id.sequence;
             let before = self.row_expected(seq);
             let new = match &m.op {
@@ -1010,7 +1005,6 @@ impl IndexWriter {
                 let chunk = cursor.next_chunk(work_batch.max(1))?;
                 scan_chunks += 1;
                 for (id, _, row) in &chunk.fetched.into_rows() {
-                    debug_assert_eq!(id.partition_id, PartitionId::ZERO);
                     while let Some(seq) = pending.next_if(|s| *s < id.sequence) {
                         self.latest.set(seq, None); // not live at visible_ts
                     }
@@ -1031,7 +1025,7 @@ impl IndexWriter {
             }
         } else {
             for &seq in &unknown {
-                let row = authority.get(visible_ts, RowId::new(PartitionId::ZERO, seq))?;
+                let row = authority.get(visible_ts, RowId::new(seq))?;
                 let code = match row {
                     Some(r) => Some(
                         self.codes
@@ -1544,7 +1538,6 @@ impl SyncBuild for IndexBuild {
         loop {
             let chunk = cursor.next_chunk(engine.work_batch())?;
             for (id, _, row) in &chunk.fetched.into_rows() {
-                debug_assert_eq!(id.partition_id, PartitionId::ZERO);
                 writer.load(id.sequence, row.get_or(column, &self.shared.default));
             }
             if !chunk.more {
@@ -1924,7 +1917,7 @@ impl Txn<'_> {
         let mut candidates = Vec::with_capacity(usize::try_from(bits.len()).unwrap_or(0));
         let mut dirty = Vec::new();
         for seq in bits.iter() {
-            let id = RowId::new(PartitionId::ZERO, seq);
+            let id = RowId::new(seq);
             if self.writes.contains_key(&(def.table, id)) {
                 continue; // the own write wins
             }
@@ -1996,7 +1989,7 @@ impl Txn<'_> {
     /// in `RowId` order.
     fn own_matches(&self, table: TableId, column: usize, value: &Value) -> Vec<(RowId, &Row)> {
         self.writes
-            .range((table, RowId::new(PartitionId::ZERO, 0))..)
+            .range((table, RowId::new(0))..)
             .take_while(|((t, _), _)| *t == table)
             .filter_map(|((_, id), op)| match op {
                 WriteOp::Insert(row) | WriteOp::Update(row, _)
@@ -2131,10 +2124,7 @@ impl Txn<'_> {
             candidates += bits.len();
             let mut n = i64::try_from(bits.len() - bits.and_len(&captured.dirty)).expect("fits");
             // Phase 21: the dirty candidates (ascending) rechecked with one `multi_get`.
-            let dirty: Vec<RowId> = bits
-                .iter_and(&captured.dirty)
-                .map(|seq| RowId::new(PartitionId::ZERO, seq))
-                .collect();
+            let dirty: Vec<RowId> = bits.iter_and(&captured.dirty).map(RowId::new).collect();
             let matching = self.dirty_matches(&*authority, &def, &dirty, value)?.len();
             rechecked += dirty.len();
             false_positives += dirty.len() - matching;
@@ -2145,7 +2135,7 @@ impl Txn<'_> {
         // order is ascending `RowId`).
         let own: Vec<(RowId, &WriteOp)> = self
             .writes
-            .range((def.table, RowId::new(PartitionId::ZERO, 0))..)
+            .range((def.table, RowId::new(0))..)
             .take_while(|((t, _), _)| *t == def.table)
             .map(|((_, id), op)| (*id, op))
             .collect();
@@ -2302,7 +2292,7 @@ mod tests {
         for (value, bits) in root.bitmaps.iter() {
             assert!(!bits.is_empty(), "an empty bitmap stays in the map");
             for seq in bits.iter().filter(|s| !root.dirty.contains(*s)) {
-                let row = committed.get(&RowId::new(PartitionId::ZERO, seq));
+                let row = committed.get(&RowId::new(seq));
                 assert!(
                     row.is_some_and(|r| r.values()[1] == *value),
                     "clean row {seq} has a bit for {value:?} at {ts} but is {row:?}"
@@ -2409,7 +2399,7 @@ mod tests {
                         if hook_rng.random_bool(0.3) {
                             let seq = batch[hook_rng.random_range(0..batch.len())];
                             let mut tx = e.begin();
-                            let rid = RowId::new(PartitionId::ZERO, seq);
+                            let rid = RowId::new(seq);
                             if let Some(row) = tx.get(T, rid).unwrap() {
                                 let key = row.values()[0].clone();
                                 let cat = Value::Int64(hook_rng.random_range(0..4));
@@ -3068,7 +3058,7 @@ mod tests {
             // Touching row 1 (its row check alone cannot see row 0) trips the global count.
             let m = RowMutation {
                 table: T,
-                row_id: RowId::new(PartitionId::ZERO, 1),
+                row_id: RowId::new(1),
                 op: MutationOp::Put(Row::new(vec![Value::Int64(1), Value::Int64(7)])),
             };
             w.apply_mutation(ts.next(), &m);
@@ -3096,7 +3086,7 @@ pub(crate) mod loom_tests {
             catalog_version: CatalogVersion::new(1),
             mutations: vec![RowMutation {
                 table: T,
-                row_id: RowId::new(PartitionId::ZERO, 0),
+                row_id: RowId::new(0),
                 op: MutationOp::Put(Row::new(vec![Value::Int64(0), Value::text(cat)])),
             }],
         }
@@ -3168,7 +3158,7 @@ pub(crate) mod loom_tests {
             self.store
                 .table(T)
                 .reader
-                .get(ts, RowId::new(PartitionId::ZERO, 0))
+                .get(ts, RowId::new(0))
                 .expect("the reference authority never fails a read")
                 .map(|row| row.values()[1].clone())
         }

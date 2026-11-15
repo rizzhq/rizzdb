@@ -7,8 +7,8 @@
 use std::sync::Arc;
 
 use nexdb_core::{
-    CatalogVersion, ColumnDef, ColumnId, DataType, Error, PartitionId, Row, RowId, TableDef,
-    TableId, Timestamp, TxnId, Value,
+    CatalogVersion, ColumnDef, ColumnId, DataType, Error, Row, RowId, TableDef, TableId, Timestamp,
+    TxnId, Value,
 };
 use nexdb_log::checkpoint::manifest_name;
 use nexdb_log::codec::encode_record;
@@ -63,7 +63,7 @@ fn insert(ts: u64) -> Record {
         catalog_version: CatalogVersion::new(1),
         mutations: vec![RowMutation {
             table: TableId::ZERO,
-            row_id: RowId::new(PartitionId::ZERO, ts),
+            row_id: RowId::new(ts),
             op: MutationOp::Put(Row::new(vec![
                 Value::Int64(key),
                 Value::text(&"x".repeat(40)),
@@ -504,7 +504,7 @@ fn recovery_cleanup_removes_temporary_files() {
 fn mutate(ts: u64, seq: u64, op: MutationOp) -> Record {
     let mut record = insert(ts);
     if let Record::Commit(c) = &mut record {
-        c.mutations[0].row_id = RowId::new(PartitionId::ZERO, seq);
+        c.mutations[0].row_id = RowId::new(seq);
         c.mutations[0].op = op;
     }
     record
@@ -523,19 +523,19 @@ fn replaying_a_row_level_violation_names_the_record() {
     let cases = [
         (
             mutate(3, 3, MutationOp::Put(row(2, "dup"))),
-            ["RowId(0:3)", "key Int64(2)", "duplicate primary key"],
+            ["RowId(3)", "key Int64(2)", "duplicate primary key"],
         ),
         (
             mutate(3, 2, MutationOp::Put(row(9, "moved"))),
             [
-                "RowId(0:2)",
+                "RowId(2)",
                 "key Int64(9)",
                 "primary key changed (was Int64(2))",
             ],
         ),
         (
             mutate(3, 7, MutationOp::Delete),
-            ["RowId(0:7)", "key unknown", "delete of a missing row"],
+            ["RowId(7)", "key unknown", "delete of a missing row"],
         ),
     ];
     for (bad, expected) in cases {

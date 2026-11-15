@@ -480,7 +480,7 @@ mod tests {
     use super::*;
     use nexdb_log::RowMutation;
 
-    use nexdb_core::{ColumnDef, ColumnId, DataType, PartitionId, TableId};
+    use nexdb_core::{ColumnDef, ColumnId, DataType, TableId};
 
     fn def() -> TableDef {
         let col = |name: &str, data_type, nullable| ColumnDef {
@@ -505,7 +505,7 @@ mod tests {
     fn put(k: i64, seq: u64, s: Option<&str>) -> RowMutation {
         RowMutation {
             table: TableId::ZERO,
-            row_id: RowId::new(PartitionId::ZERO, seq),
+            row_id: RowId::new(seq),
             op: MutationOp::Put(Row::new(vec![
                 Value::Int64(k),
                 s.map_or(Value::Null, Value::text),
@@ -557,7 +557,7 @@ mod tests {
         );
         assert_eq!(
             a.key_owner(Timestamp::new(4), &Value::Int64(2)).unwrap(),
-            Some(RowId::new(PartitionId::ZERO, 0))
+            Some(RowId::new(0))
         );
         // One key per hold: the same rows (Phase 10, chunked key ranges).
         let b = AppendOnlyColumnar::new(def(), Timestamp::new(1), 0, std::sync::Arc::default())
@@ -576,7 +576,7 @@ mod tests {
             crate::table::scan_chunk(&b, Timestamp::new(4), None, 2)
                 .unwrap()
                 .resume_after,
-            Some(RowId::new(PartitionId::ZERO, 1))
+            Some(RowId::new(1))
         );
         let (_, row) = a
             .get_by_key(Timestamp::new(4), &Value::Int64(2))
@@ -584,8 +584,7 @@ mod tests {
             .unwrap();
         assert_eq!(row.values()[1], Value::Null);
         assert_eq!(
-            a.get(Timestamp::new(2), RowId::new(PartitionId::ZERO, 1))
-                .unwrap(),
+            a.get(Timestamp::new(2), RowId::new(1)).unwrap(),
             match &late.op {
                 MutationOp::Put(r) => Some(r.clone()),
                 MutationOp::Delete => None,

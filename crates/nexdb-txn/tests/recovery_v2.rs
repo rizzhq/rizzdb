@@ -19,9 +19,8 @@
 use std::sync::Arc;
 
 use nexdb_core::{
-    CatalogVersion, ColumnDef, ColumnId, DataType, Error, IndexDef, IndexId, PartitionId,
-    ProjectionDef, ProjectionId, Row, RowId, TableDef, TableDefInput, TableId, Timestamp, TxnId,
-    Value,
+    CatalogVersion, ColumnDef, ColumnId, DataType, Error, IndexDef, IndexId, ProjectionDef,
+    ProjectionId, Row, RowId, TableDef, TableDefInput, TableId, Timestamp, TxnId, Value,
 };
 use nexdb_log::checkpoint::{manifest_name, newest_valid_manifest};
 use nexdb_log::codec::FORMAT_1;
@@ -66,7 +65,7 @@ fn t(id: u32) -> TableId {
 }
 
 fn rid(seq: u64) -> RowId {
-    RowId::new(PartitionId::ZERO, seq)
+    RowId::new(seq)
 }
 
 fn put(table: u32, seq: u64, k: i64, v: i64) -> RowMutation {
@@ -568,7 +567,7 @@ fn engine_replay_validates_against_the_authorities() {
     let cases = [
         (
             del(0, 99),
-            "RowId(0:99), key unknown: delete of a missing row",
+            "RowId(99), key unknown: delete of a missing row",
         ),
         (
             put(0, 0, 77, 0),
@@ -576,7 +575,7 @@ fn engine_replay_validates_against_the_authorities() {
         ),
         (
             put(0, 50, 2, 0),
-            "RowId(0:50), key Int64(2): duplicate primary key",
+            "RowId(50), key Int64(2): duplicate primary key",
         ),
     ];
     for (bad, expected) in cases {
@@ -615,7 +614,7 @@ fn engine_replay_uses_the_records_context() {
     let rule = model(&records, 18).validate(&records[18]).unwrap_err();
     let reason = wal_corrupted(open(&bad_fixture(&records)));
     assert!(
-        reason.contains("RowId(0:61)") && reason.ends_with(&rule),
+        reason.contains("RowId(61)") && reason.ends_with(&rule),
         "{reason}"
     );
 
@@ -694,7 +693,7 @@ fn stop_before_at_an_insert_only_violation() {
             last_lost: Timestamp::new(18),
             records_lost: 11,
             record: "commit record at commit_ts 8 (txn 108, 1 mutations)".to_owned(),
-            rule: "table 0 \"t0\", RowId(0:0), key Int64(0): update or delete of a row of an \
+            rule: "table 0 \"t0\", RowId(0), key Int64(0): update or delete of a row of an \
                    insert-only table"
                 .to_owned(),
         })
@@ -851,7 +850,7 @@ fn stop_before_through_the_engine() {
             last_lost: Timestamp::new(21),
             records_lost: 3,
             record: records[18].describe(),
-            rule: "table 0 \"t0\", RowId(0:99), key unknown: delete of a missing row".to_owned(),
+            rule: "table 0 \"t0\", RowId(99), key unknown: delete of a missing row".to_owned(),
         })
     );
     assert!(r.checkpointed);

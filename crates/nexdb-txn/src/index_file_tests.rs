@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 
-use nexdb_core::{ColumnDef, PartitionId, Row, RowId, TableDefInput};
+use nexdb_core::{ColumnDef, Row, RowId, TableDefInput};
 use nexdb_log::SimVfs;
 use nexdb_log::files::{HEADER_LEN, file_name};
 use proptest::prelude::*;
@@ -1141,7 +1141,7 @@ fn a_replay_past_the_code_limit_is_an_error() {
         catalog_version: nexdb_core::CatalogVersion::new(1),
         mutations: vec![nexdb_log::RowMutation {
             table: T,
-            row_id: RowId::new(PartitionId::ZERO, 0),
+            row_id: RowId::new(0),
             op: nexdb_log::MutationOp::Put(Row::new(vec![
                 Value::Int64(0),
                 Value::Int64(0),
@@ -1189,7 +1189,7 @@ fn a_re_added_value_is_the_interned_one() {
             catalog_version: nexdb_core::CatalogVersion::new(1),
             mutations: vec![nexdb_log::RowMutation {
                 table: T,
-                row_id: RowId::new(PartitionId::ZERO, 0),
+                row_id: RowId::new(0),
                 op: nexdb_log::MutationOp::Put(Row::new(vec![
                     Value::Int64(0),
                     Value::Int64(0),
@@ -1227,7 +1227,7 @@ fn a_settled_writer_applies_commits_like_a_built_one() {
         catalog_version: nexdb_core::CatalogVersion::new(1),
         mutations: vec![nexdb_log::RowMutation {
             table: T,
-            row_id: RowId::new(PartitionId::ZERO, 0),
+            row_id: RowId::new(0),
             op: nexdb_log::MutationOp::Put(Row::new(vec![
                 Value::Int64(0),
                 Value::Int64(0),
@@ -1273,7 +1273,7 @@ fn null_values_round_trip_and_replay() {
     // Replay: row 0 ("a", clean) and row 2 (D) are put NULL, row 1 is deleted.
     let put = |seq: u64| nexdb_log::RowMutation {
         table: T,
-        row_id: RowId::new(PartitionId::ZERO, seq),
+        row_id: RowId::new(seq),
         op: nexdb_log::MutationOp::Put(Row::new(vec![
             Value::Int64(seq as i64),
             Value::Int64(0),
@@ -1290,7 +1290,7 @@ fn null_values_round_trip_and_replay() {
             put(2),
             nexdb_log::RowMutation {
                 table: T,
-                row_id: RowId::new(PartitionId::ZERO, 1),
+                row_id: RowId::new(1),
                 op: nexdb_log::MutationOp::Delete,
             },
         ],
@@ -1451,7 +1451,7 @@ fn fixture_index_files_load_as_the_model() {
             catalog_version: nexdb_core::CatalogVersion::new(if ts < 4 { 1 } else { 2 }),
             mutations: vec![RowMutation {
                 table: T,
-                row_id: RowId::new(PartitionId::ZERO, seq),
+                row_id: RowId::new(seq),
                 op: MutationOp::Put(Row::new(vec![Value::Int64(key), Value::Int64(cat)])),
             }],
         })

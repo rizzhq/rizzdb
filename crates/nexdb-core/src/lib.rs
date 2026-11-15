@@ -13,8 +13,8 @@ pub use batch::{Batch, Column, ColumnVec, Dict, ResultBatch, ValueRange};
 pub use chunk::RowChunk;
 pub use error::{ConflictTarget, Error, Result};
 pub use ids::{
-    CatalogVersion, ColumnId, IndexId, PartitionId, ProjectionId, RowId, Snapshot,
-    SnapshotInterval, TableId, Timestamp, TxnId,
+    CatalogVersion, ColumnId, IndexId, ProjectionId, RowId, Snapshot, SnapshotInterval, TableId,
+    Timestamp, TxnId,
 };
 pub use range::KeyRange;
 pub use schema::{

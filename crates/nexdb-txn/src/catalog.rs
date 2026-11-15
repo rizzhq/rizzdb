@@ -473,7 +473,7 @@ mod loom_tests {
     use super::*;
     use crate::locks::LockClass;
     use crate::reference::RefAuthority;
-    use nexdb_core::{ColumnDef, ColumnId, DataType, PartitionId, Row, RowId, TxnId, Value};
+    use nexdb_core::{ColumnDef, ColumnId, DataType, Row, RowId, TxnId, Value};
     use nexdb_log::{MutationOp, Record};
 
     fn one_column(t: u32) -> TableDef {
@@ -547,7 +547,7 @@ mod loom_tests {
                 .iter()
                 .map(|t| RowMutation {
                     table: TableId::new(*t),
-                    row_id: RowId::new(PartitionId::ZERO, 100),
+                    row_id: RowId::new(100),
                     op: MutationOp::Put(Row::new(vec![Value::Int64(100)])),
                 })
                 .collect(),
@@ -574,7 +574,7 @@ mod loom_tests {
                 .flat_map(|t| {
                     (0..rows).map(move |i| RowMutation {
                         table: TableId::new(*t),
-                        row_id: RowId::new(PartitionId::ZERO, i),
+                        row_id: RowId::new(i),
                         op: MutationOp::Put(Row::new(vec![Value::Int64(i as i64)])),
                     })
                 })
@@ -761,12 +761,12 @@ mod loom_tests {
                     mutations: vec![
                         RowMutation {
                             table: TableId::ZERO,
-                            row_id: RowId::new(PartitionId::ZERO, 0),
+                            row_id: RowId::new(0),
                             op: MutationOp::Put(Row::new(vec![Value::Int64(9)])),
                         },
                         RowMutation {
                             table: TableId::ZERO,
-                            row_id: RowId::new(PartitionId::ZERO, 1),
+                            row_id: RowId::new(1),
                             op: MutationOp::Delete,
                         },
                     ],
@@ -780,12 +780,7 @@ mod loom_tests {
             let rows = crate::table::read_all(&*table.reader, Timestamp::new(2), 1)
                 .expect("the reference authority never fails a read");
             let expected: Vec<(RowId, Row)> = (0..2)
-                .map(|i| {
-                    (
-                        RowId::new(PartitionId::ZERO, i),
-                        Row::new(vec![Value::Int64(i as i64)]),
-                    )
-                })
+                .map(|i| (RowId::new(i), Row::new(vec![Value::Int64(i as i64)])))
                 .collect();
             assert_eq!(rows, expected, "the chunked scan is the snapshot at 2");
             writer.join().unwrap();

@@ -820,7 +820,7 @@ impl TableProbe for RefAuthority {
 mod tests {
     use super::*;
 
-    use nexdb_core::{ColumnDef, ColumnId, DataType, PartitionId, TableId};
+    use nexdb_core::{ColumnDef, ColumnId, DataType, TableId};
     use proptest::prelude::*;
     use rand::{Rng, SeedableRng};
     use rand_chacha::ChaCha8Rng;
@@ -887,7 +887,7 @@ mod tests {
                         mutations.insert(id, put);
                     }
                     None => {
-                        let id = RowId::new(PartitionId::ZERO, self.next_seq);
+                        let id = RowId::new(self.next_seq);
                         self.next_seq += 1;
                         mutations.insert(id, put);
                         self.live.insert(k, id);
@@ -1155,7 +1155,7 @@ mod tests {
         let a = RefAuthority::new(def, Timestamp::new(1), 0, std::sync::Arc::default());
         let put = RowMutation {
             table: TableId::ZERO,
-            row_id: RowId::new(PartitionId::ZERO, 0),
+            row_id: RowId::new(0),
             op: MutationOp::Put(Row::new(vec![Value::Int64(7)])),
         };
         a.apply_rows(Timestamp::new(4), &[&put]);
@@ -1177,7 +1177,7 @@ mod tests {
     #[cfg(debug_assertions)]
     fn apply_cross_checks_the_superseded_version() {
         let a = authority(WORK_BOUND);
-        let id = RowId::new(PartitionId::ZERO, 0);
+        let id = RowId::new(0);
         let put = |v: i64| RowMutation {
             table: TableId::ZERO,
             row_id: id,
@@ -1222,7 +1222,7 @@ mod tests {
     #[test]
     fn retained_values_cost_the_versions_walked() {
         let a = authority(WORK_BOUND);
-        let id = |seq| RowId::new(PartitionId::ZERO, seq);
+        let id = |seq| RowId::new(seq);
         let mut ts = 1;
         let mut put = |seq: u64, v: i64| {
             ts += 1;

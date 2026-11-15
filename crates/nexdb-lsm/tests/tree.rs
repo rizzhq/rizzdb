@@ -15,7 +15,7 @@ use std::ops::Bound;
 use std::sync::Arc;
 
 use nexdb_column::{DeltaRoot, DeltaWriter, Segment};
-use nexdb_core::{DataType, Error, PartitionId, Row, RowId, TableId, Timestamp, Value};
+use nexdb_core::{DataType, Error, Row, RowId, TableId, Timestamp, Value};
 use nexdb_log::SimVfs;
 use nexdb_log::files::FileId;
 use nexdb_log::manifest::{LsmTree, RunRef};
@@ -276,8 +276,7 @@ impl Harness {
                 continue;
             }
             let values = v.map(row);
-            self.rows
-                .append(RowId::new(PartitionId::ZERO, *k), ts, values.as_deref());
+            self.rows.append(RowId::new(*k), ts, values.as_deref());
             self.models[0].insert(
                 (key_of(Tree::Rows, *k), Reverse(self.now)),
                 values.map(|vs| RunValue::Row(Row::new(vs))),

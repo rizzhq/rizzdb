@@ -1216,7 +1216,7 @@ pub fn execute_steps<T: HistoryTarget>(
                 ids.sort_unstable();
                 ids.dedup();
                 let next = ids.last().map_or(0, |id| id.sequence + 1);
-                ids.push(RowId::new(nexdb_core::PartitionId::ZERO, next));
+                ids.push(RowId::new(next));
                 let ids: Vec<RowId> = ids.into_iter().step_by(usize::from(*step)).collect();
                 let read = if *columns {
                     target.get_many_columns(&open[&id], table, &ids, &ITEMS_ID_CATEGORY)

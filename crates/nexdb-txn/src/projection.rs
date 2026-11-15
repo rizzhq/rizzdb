@@ -20,7 +20,7 @@ use std::sync::atomic::{Ordering as StdOrdering, Ordering::Relaxed};
 
 use nexdb_column::{DeltaWriter, GenerationBuild, Overlay, Segment, SwapKind};
 use nexdb_core::{
-    Batch, ColumnId, DataType, Error, PartitionId, ProjectionDef, ProjectionId, Result, Row, RowId,
+    Batch, ColumnId, DataType, Error, ProjectionDef, ProjectionId, Result, Row, RowId,
     SnapshotInterval, TableDef, Timestamp, Value, ValueRange,
 };
 use nexdb_log::{MutationOp, Record};
@@ -1018,7 +1018,7 @@ impl Txn<'_> {
     /// The transaction's own writes to the projection's table, projected (Phase 7b spec).
     fn projected_overlay(&self, def: &ProjectionDef) -> Overlay {
         self.writes
-            .range((def.table, RowId::new(PartitionId::ZERO, 0))..)
+            .range((def.table, RowId::new(0))..)
             .take_while(|((t, _), _)| *t == def.table)
             .map(|((_, id), op)| {
                 let values = match op {

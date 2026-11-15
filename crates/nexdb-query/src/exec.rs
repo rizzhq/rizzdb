@@ -536,7 +536,7 @@ pub fn execute(reader: &impl Reader, query: &Query) -> Result<ResultSet> {
 mod tests {
     use super::*;
     use nexdb_core::query::{avg, count_star, max, sum};
-    use nexdb_core::{ColumnDef, ColumnId, Dict, PartitionId, TableDef, TableId};
+    use nexdb_core::{ColumnDef, ColumnId, Dict, TableDef, TableId};
     use std::sync::Arc;
 
     fn table() -> TableDef {
@@ -605,7 +605,7 @@ mod tests {
             })
             .collect();
         Batch {
-            row_ids: (0..8).map(|i| RowId::new(PartitionId::ZERO, i)).collect(),
+            row_ids: (0..8).map(RowId::new).collect(),
             columns,
         }
     }

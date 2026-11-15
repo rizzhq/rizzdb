@@ -2274,7 +2274,7 @@ pub fn lsm_reads(
             let mut ids: Vec<nexdb_core::RowId> = (0..100)
                 .map(|_| {
                     let seq = u64::try_from(from + key_rng.random_range(0..1_000)).expect("seq");
-                    nexdb_core::RowId::new(nexdb_core::PartitionId::ZERO, seq)
+                    nexdb_core::RowId::new(seq)
                 })
                 .collect();
             ids.sort_unstable();

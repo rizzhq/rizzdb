@@ -334,11 +334,11 @@ impl Stored for DeltaStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nexdb_core::{ColumnId, DataType, PartitionId};
+    use nexdb_core::{ColumnId, DataType};
     use std::ops::Bound;
 
     fn id(n: u64) -> RowId {
-        RowId::new(PartitionId::ZERO, n)
+        RowId::new(n)
     }
 
     fn ts(n: u64) -> Timestamp {
