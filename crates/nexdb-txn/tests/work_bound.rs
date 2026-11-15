@@ -539,6 +539,49 @@ fn scan_chunk_is_clamped_to_the_work_batch() {
     }
 }
 
+/// Phase 21 item 5 (work bound for the new reads): on reference storage with `work_batch = 7`,
+/// a `get_many` of 5 000 ids, a key-range read and a projected, filtered `RowId` scan each walk
+/// at most 7 items per hold of the table's lock, and return the exact rows.
+#[test]
+fn multi_get_and_cursors_are_bounded() {
+    let config = EngineConfig {
+        lock_stats: true,
+        row_storage: nexdb_txn::RowStorage::Reference,
+        test: TestHooks {
+            work_batch: 7,
+            ..TestHooks::default()
+        },
+        ..EngineConfig::default()
+    };
+    let e = Engine::create(Arc::new(SimVfs::new(4)), config).unwrap();
+    e.create_table(items()).unwrap();
+    let mut ids = Vec::new();
+    let mut tx = e.begin();
+    for k in 0..5_000 {
+        ids.push(tx.insert(T, row(k, 0)).unwrap());
+    }
+    tx.commit().unwrap();
+    e.reset_maxima();
+    let tx = e.begin_read_only();
+    assert_eq!(tx.get_many(T, &ids).unwrap().len(), 5_000);
+    let batch = tx
+        .get_many_columns(T, &ids, &[nexdb_core::ColumnId::ZERO])
+        .unwrap();
+    assert_eq!(batch.row_ids, ids);
+    let range = nexdb_core::KeyRange {
+        lower: std::ops::Bound::Included(nexdb_core::Value::Int64(100)),
+        upper: std::ops::Bound::Excluded(nexdb_core::Value::Int64(200)),
+    };
+    assert_eq!(tx.scan_range(T, &range).unwrap().len(), 100);
+    assert_eq!(tx.scan(T).unwrap().len(), 5_000);
+    let stats: BTreeMap<LockClass, LockStatsSnapshot> = e.lock_stats().into_iter().collect();
+    assert_eq!(
+        stats[&LockClass::Authority].max_work,
+        7,
+        "one hold walks at most work_batch ids, keys or chains"
+    );
+}
+
 /// Phase 13b exit criterion 6 (item 6): with LSM tables (tiny memtables, so freezes, flushes,
 /// memtable run merges and compactions run constantly, help included), checkpoints and a
 /// reopen, every hold outside the commit section reports at most N items for every class but

@@ -240,15 +240,20 @@ fn column_scan_rows(
     filter: Option<&nexdb_core::ValueRange>,
     max: usize,
 ) -> Vec<(RowId, Vec<Value>)> {
-    let mut scan = a.column_scan(t, &def(), columns, filter).unwrap();
+    let def = def();
+    let projection = Projection::Columns { def: &def, columns };
+    let mut scan = a
+        .scan(t, crate::table::RowIdRange::all(), projection, filter)
+        .unwrap();
     let mut out = Vec::new();
     loop {
         let chunk = scan.next_chunk(max).unwrap();
+        let batch = chunk.fetched.into_batch().unwrap();
         assert!(
-            chunk.batch.row_ids.len() <= max,
+            batch.row_ids.len() <= max,
             "a chunk examines at most max rows"
         );
-        out.extend(chunk.batch.rows());
+        out.extend(batch.rows());
         if !chunk.more {
             return out;
         }
@@ -260,8 +265,15 @@ fn column_scan_rows(
 fn assert_column_scans_equal(lsm: &dyn Storage, reference: &RefAuthority, t: Timestamp) {
     use std::ops::Bound;
     // A chunk of no sequences is refused on both (code review of items 3a–3b).
+    let d = def();
     for a in [lsm, reference as &dyn Storage] {
-        let mut scan = a.column_scan(t, &def(), &[ColumnId::ZERO], None).unwrap();
+        let projection = Projection::Columns {
+            def: &d,
+            columns: &[ColumnId::ZERO],
+        };
+        let mut scan = a
+            .scan(t, crate::table::RowIdRange::all(), projection, None)
+            .unwrap();
         assert!(matches!(scan.next_chunk(0), Err(Error::Unsupported { .. })));
     }
     let all = crate::table::read_all(reference, t, WORK_BOUND).unwrap();
@@ -350,15 +362,83 @@ fn assert_reads_equal(lsm: &dyn Storage, reference: &RefAuthority, t: Timestamp,
     // filters on both columns (inside and outside every zone) and chunk sizes.
     assert_column_scans_equal(lsm, reference, t);
     // Every chunk returns only visible rows in RowId order, and resumes after its last key.
-    let first = lsm.scan_chunk(t, None, 2).unwrap();
+    let first = crate::table::scan_chunk(lsm, t, None, 2).unwrap();
     assert!(first.rows.windows(2).all(|w| w[0].0 < w[1].0));
     // A chunk of no chains is refused: `resume_after: None` would read as the end of the
     // table (code review of item 8, M2).
     for a in [lsm, reference as &dyn Storage] {
         assert!(matches!(
-            a.scan_chunk(t, None, 0),
+            crate::table::scan_chunk(a, t, None, 0),
             Err(Error::Unsupported { .. })
         ));
+    }
+    // Phase 21 item 5: `multi_get` equals a `get` per id (absent, deleted and updated ids
+    // included), both projections; partial `RowId` ranges, projected and filtered.
+    let d = def();
+    let columns = [ColumnId::new(1), ColumnId::ZERO];
+    let projected = Projection::Columns {
+        def: &d,
+        columns: &columns,
+    };
+    for step in 1..=3 {
+        let ids: Vec<RowId> = (0..seqs + 2).step_by(step).map(row_id).collect();
+        let want: Vec<(RowId, Row)> = ids
+            .iter()
+            .filter_map(|id| Some((*id, reference.get(t, *id).unwrap()?)))
+            .collect();
+        for a in [lsm, reference as &dyn Storage] {
+            let rows: Vec<(RowId, Row)> = a
+                .multi_get(t, &ids, Projection::Rows)
+                .unwrap()
+                .into_rows()
+                .into_iter()
+                .map(|(id, _, row)| (id, row))
+                .collect();
+            assert_eq!(rows, want, "multi_get of every {step}th id at {t}");
+            let batch = a
+                .multi_get(t, &ids, projected)
+                .unwrap()
+                .into_batch()
+                .unwrap();
+            let want_cols: Vec<(RowId, Vec<Value>)> = want
+                .iter()
+                .map(|(id, r)| {
+                    (
+                        *id,
+                        columns.iter().map(|c| r.slot(&d, *c).clone()).collect(),
+                    )
+                })
+                .collect();
+            assert_eq!(batch.rows(), want_cols, "projected multi_get at {t}");
+        }
+    }
+    let filter = nexdb_core::ValueRange {
+        column: ColumnId::ZERO,
+        lower: Bound::Included(Value::Int64(2)),
+        upper: Bound::Unbounded,
+    };
+    for (after, until) in [(None, Some(5)), (Some(1), Some(6)), (Some(3), None)] {
+        let range = crate::table::RowIdRange {
+            after: after.map(row_id),
+            until: until.map(row_id),
+        };
+        let mut seen = Vec::new();
+        for a in [lsm, reference as &dyn Storage] {
+            let mut cursor = a.scan(t, range, projected, Some(&filter)).unwrap();
+            let mut rows = Vec::new();
+            loop {
+                let chunk = cursor.next_chunk(2).unwrap();
+                rows.extend(chunk.fetched.into_batch().unwrap().rows());
+                if !chunk.more {
+                    break;
+                }
+            }
+            seen.push(rows);
+        }
+        assert_eq!(
+            seen[0], seen[1],
+            "scan of {range:?}, projected and filtered, at {t}"
+        );
     }
     let ranges = [
         KeyRange::all(),
@@ -377,9 +457,9 @@ fn assert_reads_equal(lsm: &dyn Storage, reference: &RefAuthority, t: Timestamp,
     ];
     for r in &ranges {
         assert_eq!(
-            lsm.scan_key_range(t, r).unwrap(),
-            reference.scan_key_range(t, r).unwrap(),
-            "scan_key_range({r:?}) at {t}"
+            crate::chunked::collect_key_range(lsm, t, r).unwrap(),
+            crate::chunked::collect_key_range(reference, t, r).unwrap(),
+            "key_range({r:?}) at {t}"
         );
     }
 }
@@ -671,7 +751,7 @@ fn get_by_key_reports_an_excluded_reader_and_corruption() {
     assert_eq!(file, "table t");
     assert!(reason.contains("has no row at 4"), "{reason}");
     assert!(matches!(
-        f.lsm.scan_key_range(ts(4), &KeyRange::all()),
+        crate::chunked::collect_key_range(&f.lsm, ts(4), &KeyRange::all()),
         Err(Error::StorageCorrupted { .. })
     ));
 }

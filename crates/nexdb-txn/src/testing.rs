@@ -381,23 +381,27 @@ impl crate::Table {
 }
 
 mod faulty {
-    use nexdb_core::{ColumnId, KeyRange, Result, Row, RowChunk, RowId, Timestamp, Value};
+    use nexdb_core::{ColumnId, KeyRange, Result, Row, RowId, Timestamp, Value};
 
     use super::FaultyTable;
     use crate::authority::{
         Applied, CheckpointTicket, ComponentEdit, ComponentFiles, RetainedBatch, TableComponent,
     };
     use crate::catalog::PruneStep;
-    use crate::table::{ApplySink, DurableComponent, Gc, TableReader};
+    use crate::table::{
+        ApplySink, ChunkedRead, DurableComponent, Fetched, Gc, Projection, ReadChunk, RowIdRange,
+        TableReader,
+    };
 
-    /// A columnar scan whose every chunk checks the read fault (Phase 15).
-    struct FaultyScan<'a> {
-        inner: Box<dyn crate::authority::ColumnScan + 'a>,
+    /// A chunked read whose every chunk checks the read fault (Phase 15; Phase 21 note 12:
+    /// `scan` and `key_range` cursors alike).
+    struct FaultyCursor<'a> {
+        inner: Box<dyn ChunkedRead + 'a>,
         faults: &'a super::ReadFaults,
     }
 
-    impl crate::authority::ColumnScan for FaultyScan<'_> {
-        fn next_chunk(&mut self, max: usize) -> Result<crate::authority::ColumnChunk> {
+    impl ChunkedRead for FaultyCursor<'_> {
+        fn next_chunk(&mut self, max: usize) -> Result<ReadChunk> {
             self.faults.check_read()?;
             self.inner.next_chunk(max)
         }
@@ -419,26 +423,40 @@ mod faulty {
             self.faults.check_read()?;
             self.reader.key_owner(ts, key)
         }
-        fn scan_chunk(&self, ts: Timestamp, after: Option<RowId>, max: usize) -> Result<RowChunk> {
+        fn multi_get(
+            &self,
+            ts: Timestamp,
+            ids: &[RowId],
+            projection: Projection<'_>,
+        ) -> Result<Fetched> {
             self.faults.check_read()?;
-            self.reader.scan_chunk(ts, after, max)
+            self.reader.multi_get(ts, ids, projection)
         }
-        fn scan_key_range(&self, ts: Timestamp, range: &KeyRange) -> Result<Vec<(RowId, Row)>> {
-            self.faults.check_read()?;
-            self.reader.scan_key_range(ts, range)
-        }
-        /// Phase 15: the inner table's columnar scan, with the read fault checked at the
-        /// start and before every chunk.
-        fn column_scan<'a>(
+        /// The inner table's cursor, with the read fault checked at the start and before
+        /// every chunk.
+        fn scan<'a>(
             &'a self,
             ts: Timestamp,
-            def: &nexdb_core::TableDef,
-            columns: &[ColumnId],
-            filter: Option<&nexdb_core::ValueRange>,
-        ) -> Result<Box<dyn crate::authority::ColumnScan + 'a>> {
+            range: RowIdRange,
+            projection: Projection<'a>,
+            filter: Option<&'a nexdb_core::ValueRange>,
+        ) -> Result<Box<dyn ChunkedRead + 'a>> {
             self.faults.check_read()?;
-            let inner = self.reader.column_scan(ts, def, columns, filter)?;
-            Ok(Box::new(FaultyScan {
+            let inner = self.reader.scan(ts, range, projection, filter)?;
+            Ok(Box::new(FaultyCursor {
+                inner,
+                faults: &self.faults,
+            }))
+        }
+        fn key_range<'a>(
+            &'a self,
+            ts: Timestamp,
+            range: &'a KeyRange,
+            projection: Projection<'a>,
+        ) -> Result<Box<dyn ChunkedRead + 'a>> {
+            self.faults.check_read()?;
+            let inner = self.reader.key_range(ts, range, projection)?;
+            Ok(Box::new(FaultyCursor {
                 inner,
                 faults: &self.faults,
             }))

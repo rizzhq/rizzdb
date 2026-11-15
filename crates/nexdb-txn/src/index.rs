@@ -38,7 +38,7 @@ use crate::repr::RepId;
 use crate::root::{HasLower, Lifecycle, LiveRoot, RepControl, RepShared, Root};
 use crate::sync::{Arc, Ordering, RwLock, read};
 use crate::synchronous::{Episode, Retired, SyncWriter, injection_point};
-use crate::table::{Gc, TableReader};
+use crate::table::{Gc, Projection, TableReader};
 use crate::txn::{Txn, WriteOp, overlay};
 
 /// Most bitmap containers one prune install copies (about 512 KiB; Phase 11 spec, "Per-row
@@ -993,11 +993,16 @@ impl IndexWriter {
         let mut scan_chunks = 0;
         if scanned {
             let mut pending = unknown.iter().copied().peekable();
-            let mut after = None;
+            let mut cursor = authority.scan(
+                visible_ts,
+                crate::table::RowIdRange::all(),
+                crate::table::Projection::Rows,
+                None,
+            )?;
             while pending.peek().is_some() {
-                let chunk = authority.scan_chunk(visible_ts, after, work_batch.max(1))?;
+                let chunk = cursor.next_chunk(work_batch.max(1))?;
                 scan_chunks += 1;
-                for (id, _, row) in &chunk.rows {
+                for (id, _, row) in &chunk.fetched.into_rows() {
                     debug_assert_eq!(id.partition_id, PartitionId::ZERO);
                     while let Some(seq) = pending.next_if(|s| *s < id.sequence) {
                         self.latest.set(seq, None); // not live at visible_ts
@@ -1010,9 +1015,8 @@ impl IndexWriter {
                         self.latest.set(id.sequence, Some(code));
                     }
                 }
-                match chunk.resume_after {
-                    Some(id) => after = Some(id),
-                    None => break,
+                if !chunk.more {
+                    break;
                 }
             }
             for seq in pending {
@@ -1523,17 +1527,21 @@ impl SyncBuild for IndexBuild {
         let column = def.column.index();
         // Phase 14 item 1: rows stream into the writer chunk by chunk (the transient heap is
         // one chunk; no collected row set).
-        let mut after = None;
+        engine.debug_assert_readable(tb);
+        let mut cursor = authority.scan(
+            tb,
+            crate::table::RowIdRange::all(),
+            crate::table::Projection::Rows,
+            None,
+        )?;
         loop {
-            engine.debug_assert_readable(tb);
-            let chunk = authority.scan_chunk(tb, after, engine.work_batch())?;
-            for (id, _, row) in &chunk.rows {
+            let chunk = cursor.next_chunk(engine.work_batch())?;
+            for (id, _, row) in &chunk.fetched.into_rows() {
                 debug_assert_eq!(id.partition_id, PartitionId::ZERO);
                 writer.load(id.sequence, row.get_or(column, &self.shared.default));
             }
-            match chunk.resume_after {
-                Some(id) => after = Some(id),
-                None => break,
+            if !chunk.more {
+                break;
             }
         }
         bump(&self.stats.builds, 1);
@@ -1764,6 +1772,17 @@ fn facets(rows: &[(RowId, Row)], column: usize) -> Vec<(Value, usize)> {
     counts.into_iter().collect()
 }
 
+/// The first of `wanted` (ascending) missing from `found` (ascending, a subsequence).
+fn first_missing(wanted: &[RowId], found: impl Iterator<Item = RowId>) -> Option<RowId> {
+    let mut found = found.peekable();
+    for id in wanted {
+        if found.next_if_eq(id).is_none() {
+            return Some(*id);
+        }
+    }
+    None
+}
+
 /// Two-way merge of committed and own rows by `RowId` (they never share an id).
 fn merge_by_id(
     committed: Vec<(RowId, Row)>,
@@ -1889,37 +1908,71 @@ impl Txn<'_> {
         value: &Value,
         authority: &dyn TableReader,
     ) -> Result<Vec<RowId>> {
-        let column = def.column.index();
-        let ts = self.snapshot.read_ts;
-        let conform = self.conformer(def.table)?;
         let Some(bits) = captured.bitmaps.get(value) else {
             self.count_index_scan(0, 0, 0);
             return Ok(Vec::new());
         };
-        let (mut rechecked, mut false_positives) = (0, 0);
-        let mut ids = Vec::with_capacity(usize::try_from(bits.len()).unwrap_or(0));
+        // Candidates in bitmap order (ascending); the dirty ones are rechecked with one
+        // `multi_get` of the indexed column (Phase 21).
+        let mut candidates = Vec::with_capacity(usize::try_from(bits.len()).unwrap_or(0));
+        let mut dirty = Vec::new();
         for seq in bits.iter() {
             let id = RowId::new(PartitionId::ZERO, seq);
             if self.writes.contains_key(&(def.table, id)) {
                 continue; // the own write wins
             }
-            if captured.dirty.contains(seq) {
-                rechecked += 1;
-                match conform.opt(authority.get(ts, id)?) {
-                    // slot: conformed
-                    Some(row) if row.values()[column] == *value => ids.push(id),
-                    _ => false_positives += 1,
-                }
-            } else {
-                ids.push(id);
+            let is_dirty = captured.dirty.contains(seq);
+            if is_dirty {
+                dirty.push(id);
             }
+            candidates.push((id, is_dirty));
         }
+        let matching = self.dirty_matches(authority, def, &dirty, value)?;
+        let rechecked = dirty.len();
+        let false_positives = rechecked - matching.len();
+        let ids: Vec<RowId> = candidates
+            .into_iter()
+            .filter(|(id, is_dirty)| !is_dirty || matching.binary_search(id).is_ok())
+            .map(|(id, _)| id)
+            .collect();
         self.count_index_scan(
             usize::try_from(bits.len()).unwrap_or(usize::MAX),
             rechecked,
             false_positives,
         );
         Ok(ids)
+    }
+
+    /// Of the dirty candidates `ids` (ascending), those whose committed row holds `value` in
+    /// the indexed column at `read_ts`: one `multi_get` of that column (Phase 21), conformed to
+    /// the snapshot's definition (`Row::slot`).
+    fn dirty_matches(
+        &self,
+        authority: &dyn TableReader,
+        def: &IndexDef,
+        ids: &[RowId],
+        value: &Value,
+    ) -> Result<Vec<RowId>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let table = self.table_def_unguarded(def.table)?;
+        let fetched = authority.multi_get(
+            self.snapshot.read_ts,
+            ids,
+            Projection::Columns {
+                def: &table,
+                columns: &[def.column],
+            },
+        )?;
+        let batch = fetched.into_batch().expect("a projected read");
+        Ok(batch
+            .row_ids
+            .iter()
+            .enumerate()
+            .filter(|(j, _)| batch.columns[0].get(*j) == *value)
+            .map(|(_, id)| *id)
+            .collect())
     }
 
     fn count_index_scan(&self, candidates: usize, rechecked: usize, false_positives: usize) {
@@ -1965,14 +2018,16 @@ impl Txn<'_> {
         let ts = self.snapshot.read_ts;
         let authority = self.reader_of(def.table);
         let conform = self.conformer(def.table)?;
-        let committed: Vec<(RowId, Row)> = self
-            .committed_matches(&def, &captured, value, &*authority)?
+        let ids = self.committed_matches(&def, &captured, value, &*authority)?;
+        // Phase 21: one `multi_get` of the exact ids; each must be visible.
+        let fetched = authority.multi_get(ts, &ids, Projection::Rows)?.into_rows();
+        if let Some(missing) = first_missing(&ids, fetched.iter().map(|(id, _, _)| *id)) {
+            return Err(self.missing_index_row(missing).expect_err("never a row"));
+        }
+        let committed: Vec<(RowId, Row)> = fetched
             .into_iter()
-            .map(|id| match conform.opt(authority.get(ts, id)?) {
-                Some(row) => Ok((id, row)),
-                None => self.missing_index_row(id).map(|row| (id, row)),
-            })
-            .collect::<Result<_>>()?;
+            .map(|(id, _, row)| (id, conform.row(row)))
+            .collect();
         let own = self.own_matches(def.table, def.column.index(), value);
         Ok(merge_by_id(
             committed,
@@ -2036,26 +2091,22 @@ impl Txn<'_> {
             .index_stats
             .store_fetches
             .fetch_add(1, Ordering::Relaxed);
-        let ts = self.snapshot.read_ts;
-        let mut out: Vec<nexdb_core::Column> = columns
-            .iter()
-            .map(|c| {
-                nexdb_core::Column::with_capacity(table.columns[c.index()].data_type, ids.len())
-            })
-            .collect();
-        for id in ids {
-            let row = match authority.get(ts, *id)? {
-                Some(row) => row,
-                None => self.missing_index_row(*id)?,
-            };
-            for (col, c) in out.iter_mut().zip(columns) {
-                col.push(row.slot(table, *c));
-            }
+        // Phase 21: one projected `multi_get` (the storage may decode only `columns`).
+        let batch = authority
+            .multi_get(
+                self.snapshot.read_ts,
+                ids,
+                Projection::Columns {
+                    def: table,
+                    columns,
+                },
+            )?
+            .into_batch()
+            .expect("a projected read");
+        if let Some(missing) = first_missing(ids, batch.row_ids.iter().copied()) {
+            return Err(self.missing_index_row(missing).expect_err("never a row"));
         }
-        Ok(Batch {
-            row_ids: ids.to_vec(),
-            columns: out,
-        })
+        Ok(batch)
     }
 
     /// Number of visible rows per value of the indexed column (no zeros), in value order,
@@ -2064,37 +2115,53 @@ impl Txn<'_> {
     pub(crate) fn facet_counts_unguarded(&self, i: IndexId) -> Result<Vec<(Value, usize)>> {
         let def = self.index_query(i, None)?;
         let captured = self.index_capture(&def, true)?;
-        let column = def.column.index();
         let ts = self.snapshot.read_ts;
         let authority = self.reader_of(def.table);
-        let conform = self.conformer(def.table)?;
+        let table = self.table_def_unguarded(def.table)?;
         let mut counts: BTreeMap<Value, i64> = BTreeMap::new();
         let (mut candidates, mut rechecked, mut false_positives) = (0u64, 0, 0);
         for (value, bits) in captured.bitmaps.iter() {
             candidates += bits.len();
             let mut n = i64::try_from(bits.len() - bits.and_len(&captured.dirty)).expect("fits");
-            for seq in bits.iter_and(&captured.dirty) {
-                rechecked += 1;
-                match conform.opt(authority.get(ts, RowId::new(PartitionId::ZERO, seq))?) {
-                    // slot: conformed
-                    Some(row) if row.values()[column] == *value => n += 1,
-                    _ => false_positives += 1,
-                }
-            }
+            // Phase 21: the dirty candidates (ascending) rechecked with one `multi_get`.
+            let dirty: Vec<RowId> = bits
+                .iter_and(&captured.dirty)
+                .map(|seq| RowId::new(PartitionId::ZERO, seq))
+                .collect();
+            let matching = self.dirty_matches(&*authority, &def, &dirty, value)?.len();
+            rechecked += dirty.len();
+            false_positives += dirty.len() - matching;
+            n += i64::try_from(matching).expect("fits");
             *counts.entry(value.clone()).or_default() += n;
         }
-        for ((_, id), op) in self
+        // The committed versions the write set replaces, with one `multi_get` (write-set
+        // order is ascending `RowId`).
+        let own: Vec<(RowId, &WriteOp)> = self
             .writes
             .range((def.table, RowId::new(PartitionId::ZERO, 0))..)
             .take_while(|((t, _), _)| *t == def.table)
-        {
-            if let Some(row) = conform.opt(authority.get(ts, *id)?) {
-                // slot: conformed
-                *counts.entry(row.values()[column].clone()).or_default() -= 1;
-            }
+            .map(|((_, id), op)| (*id, op))
+            .collect();
+        let own_ids: Vec<RowId> = own.iter().map(|(id, _)| *id).collect();
+        let replaced = authority
+            .multi_get(
+                ts,
+                &own_ids,
+                Projection::Columns {
+                    def: &table,
+                    columns: &[def.column],
+                },
+            )?
+            .into_batch()
+            .expect("a projected read");
+        for j in 0..replaced.row_ids.len() {
+            *counts.entry(replaced.columns[0].get(j)).or_default() -= 1;
+        }
+        for (_, op) in own {
             if let WriteOp::Insert(row) | WriteOp::Update(row, _) = op {
                 // slot: own rows have the snapshot's slot count
-                *counts.entry(row.values()[column].clone()).or_default() += 1;
+                let value = row.values()[def.column.index()].clone();
+                *counts.entry(value).or_default() += 1;
             }
         }
         self.count_index_scan(

@@ -13,7 +13,7 @@ use nexdb_core::{Batch, Column, DataType, Result, RowId, Timestamp, Value, Value
 use nexdb_lsm::colblock::{BlockFormat, BlockKeys, ColumnSpec, RawColumnBlock};
 use nexdb_lsm::{RunHandle, RunValue};
 
-use crate::authority::{ColumnChunk, ColumnScan};
+use crate::table::{ChunkedRead, Fetched, ReadChunk};
 
 use super::{Handle, LsmRoot, row_id};
 
@@ -521,10 +521,10 @@ fn corrupt(handle: &RunHandle, block: usize, reason: &str) -> nexdb_core::Error 
     }
 }
 
-impl ColumnScan for LsmColumnScan {
-    fn next_chunk(&mut self, max: usize) -> Result<ColumnChunk> {
-        // As `scan_chunk`: a chunk of no sequences would never end the scan.
-        crate::authority::check_chunk_max(max)?;
+impl ChunkedRead for LsmColumnScan {
+    fn next_chunk(&mut self, max: usize) -> Result<ReadChunk> {
+        // A chunk of no sequences would never end the scan.
+        crate::chunked::check_chunk_max(max)?;
         let mut row_ids: Vec<RowId> = Vec::new();
         let mut out: Vec<Column> = self.slots[..self.columns]
             .iter()
@@ -532,12 +532,14 @@ impl ColumnScan for LsmColumnScan {
             .collect();
         let mut examined = 0;
         let mut more = true;
+        let mut last = None;
         while examined < max {
             let Some((seq, candidate)) = self.next_sequence()? else {
                 more = false;
                 break;
             };
             examined += 1;
+            last = Some(row_id(seq));
             let Some(Candidate::Values(values)) = candidate else {
                 continue; // hidden, absent at the snapshot, or filtered by a zone
             };
@@ -551,11 +553,13 @@ impl ColumnScan for LsmColumnScan {
                 col.push(v);
             }
         }
-        Ok(ColumnChunk {
-            batch: Batch {
+        Ok(ReadChunk {
+            fetched: Fetched::Columns(Batch {
                 row_ids,
                 columns: out,
-            },
+            }),
+            // The last sequence merged (Phase 21: the stream's overlay point).
+            examined_through: last,
             more,
         })
     }

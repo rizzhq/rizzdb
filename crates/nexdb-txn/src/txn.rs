@@ -16,7 +16,7 @@ use crate::EngineInner;
 use crate::catalog::CatalogSnapshot;
 use crate::pipeline::{Durability, Pending};
 use crate::registry::{PinKind, SnapshotPin};
-use crate::table::{ApplySink, Table, TableReader};
+use crate::table::{ApplySink, Projection, Table, TableReader};
 
 use crate::sync::Ordering;
 
@@ -179,6 +179,14 @@ pub(crate) fn overlay(
         }
     }
     rows.into_iter().collect()
+}
+
+/// `ids` sorted and deduplicated (the `multi_get` contract).
+fn sorted_ids(ids: &[RowId]) -> Vec<RowId> {
+    let mut ids = ids.to_vec();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
 }
 
 impl<'e> Txn<'e> {
@@ -372,6 +380,109 @@ impl<'e> Txn<'e> {
         self.guarded(Some(t), || self.get_unguarded(t, id))
     }
 
+    /// The overlaid rows among `ids` (sorted and deduplicated here), in `RowId` order; ids
+    /// with no visible row are omitted. Committed rows come from one `multi_get` (Phase 21).
+    ///
+    /// # Errors
+    ///
+    /// `UnknownTable`; a storage read error.
+    ///
+    /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
+    pub fn get_many(&self, t: TableId, ids: &[RowId]) -> Result<Vec<(RowId, Row)>> {
+        self.guarded(Some(t), || {
+            let (conform, authority) = self.resolve(t, |def| Ok(Conformer::of(def)))?;
+            let ids = sorted_ids(ids);
+            let committed: Vec<RowId> = ids
+                .iter()
+                .copied()
+                .filter(|id| !self.writes.contains_key(&(t, *id)))
+                .collect();
+            let fetched = authority
+                .reader
+                .multi_get(self.snapshot.read_ts, &committed, Projection::Rows)?
+                .into_rows();
+            let mut committed = fetched.into_iter().peekable();
+            let mut out = Vec::new();
+            for id in ids {
+                match self.writes.get(&(t, id)) {
+                    Some(WriteOp::Insert(row) | WriteOp::Update(row, _)) => {
+                        out.push((id, row.clone()));
+                    }
+                    Some(WriteOp::Delete(..)) => {}
+                    None => {
+                        if let Some((_, _, row)) = committed.next_if(|(c, _, _)| *c == id) {
+                            out.push((id, conform.row(row)));
+                        }
+                    }
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// [`Txn::get_many`] as a batch of `columns` of the snapshot's definition (the storage may
+    /// decode only those columns).
+    ///
+    /// # Errors
+    ///
+    /// `UnknownTable`, `UnknownColumnName`; a storage read error.
+    ///
+    /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
+    pub fn get_many_columns(
+        &self,
+        t: TableId,
+        ids: &[RowId],
+        columns: &[ColumnId],
+    ) -> Result<Batch> {
+        self.guarded(Some(t), || {
+            let (def, authority) = self.resolve(t, |def| Ok(def.clone()))?;
+            let ids = sorted_ids(ids);
+            let committed: Vec<RowId> = ids
+                .iter()
+                .copied()
+                .filter(|id| !self.writes.contains_key(&(t, *id)))
+                .collect();
+            let fetched = authority
+                .reader
+                .multi_get(
+                    self.snapshot.read_ts,
+                    &committed,
+                    Projection::Columns { def: &def, columns },
+                )?
+                .into_batch()
+                .expect("a projected read");
+            let mut out = Batch {
+                row_ids: Vec::new(),
+                columns: columns
+                    .iter()
+                    .map(|c| nexdb_core::Column::empty(def.columns[c.index()].data_type))
+                    .collect(),
+            };
+            let mut j = 0;
+            for id in ids {
+                match self.writes.get(&(t, id)) {
+                    Some(WriteOp::Insert(row) | WriteOp::Update(row, _)) => {
+                        out.row_ids.push(id);
+                        for (col, c) in out.columns.iter_mut().zip(columns) {
+                            col.push(row.slot(&def, *c));
+                        }
+                    }
+                    Some(WriteOp::Delete(..)) => {}
+                    None => {
+                        if fetched.row_ids.get(j) == Some(&id) {
+                            out.row_ids.push(id);
+                            for (col, src) in out.columns.iter_mut().zip(&fetched.columns) {
+                                col.push_from(src, j);
+                            }
+                            j += 1;
+                        }
+                    }
+                }
+            }
+            Ok(out)
+        })
+    }
+
     /// The overlaid row with this primary key.
     ///
     /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
@@ -410,7 +521,7 @@ impl<'e> Txn<'e> {
         after: Option<RowId>,
         max: usize,
     ) -> Result<nexdb_core::RowChunk> {
-        crate::authority::check_chunk_max(max)?;
+        crate::chunked::check_chunk_max(max)?;
         let first = RowId::new(PartitionId::ZERO, 0);
         if self
             .writes
@@ -425,9 +536,9 @@ impl<'e> Txn<'e> {
         let max = max.min(self.engine.work_batch());
         self.guarded(Some(t), || {
             let (conform, authority) = self.resolve(t, |def| Ok(Conformer::of(def)))?;
-            let mut chunk = authority
-                .reader
-                .scan_chunk(self.snapshot.read_ts, after, max)?;
+            // Phase 21: one chunk of the table's scan cursor.
+            let mut chunk =
+                crate::table::scan_chunk(&*authority.reader, self.snapshot.read_ts, after, max)?;
             conform.in_place(&mut chunk.rows);
             Ok(chunk)
         })
@@ -726,10 +837,12 @@ impl<'e> Txn<'e> {
         filter: Option<&ValueRange>,
     ) -> Result<Batch> {
         let (def, authority) = self.resolve(t, |def| Ok(def.clone()))?;
-        let mut scan =
-            authority
-                .reader
-                .column_scan(self.snapshot.read_ts, &def, columns, filter)?;
+        let mut scan = authority.reader.scan(
+            self.snapshot.read_ts,
+            crate::table::RowIdRange::all(),
+            crate::table::Projection::Columns { def: &def, columns },
+            filter,
+        )?;
         let types: Vec<_> = columns
             .iter()
             .map(|c| def.columns[c.index()].data_type)
@@ -768,7 +881,9 @@ impl<'e> Txn<'e> {
         // write set holds, merged with the own rows in `RowId` order.
         loop {
             let chunk = scan.next_chunk(self.engine.work_batch())?;
-            for (j, id) in chunk.batch.row_ids.iter().enumerate() {
+            let more = chunk.more;
+            let batch = chunk.fetched.into_batch().expect("a projected scan");
+            for (j, id) in batch.row_ids.iter().enumerate() {
                 while let Some((oid, row)) = own.next_if(|(oid, _)| oid < id) {
                     push_own(&mut out, oid, row);
                 }
@@ -776,11 +891,11 @@ impl<'e> Txn<'e> {
                     continue;
                 }
                 out.row_ids.push(*id);
-                for (col, src) in out.columns.iter_mut().zip(&chunk.batch.columns) {
+                for (col, src) in out.columns.iter_mut().zip(&batch.columns) {
                     col.push_from(src, j);
                 }
             }
-            if !chunk.more {
+            if !more {
                 break;
             }
         }
@@ -800,11 +915,27 @@ impl<'e> Txn<'e> {
         if range.is_empty() {
             return Ok(Vec::new());
         }
-        let committed = self.conformer(t)?.rows(
-            authority
-                .reader
-                .scan_key_range(self.snapshot.read_ts, range)?,
-        );
+        // Phase 21: the table's key-range cursor, collected.
+        let mut cursor = authority.reader.key_range(
+            self.snapshot.read_ts,
+            range,
+            crate::table::Projection::Rows,
+        )?;
+        let mut found = Vec::new();
+        loop {
+            let chunk = cursor.next_chunk(self.engine.work_batch())?;
+            found.extend(
+                chunk
+                    .fetched
+                    .into_rows()
+                    .into_iter()
+                    .map(|(id, _, row)| (id, row)),
+            );
+            if !chunk.more {
+                break;
+            }
+        }
+        let committed = self.conformer(t)?.rows(found);
         let mut rows = overlay(committed, &self.writes, t, |row| {
             // slot: primary key
             range.contains(&row.values()[pk])

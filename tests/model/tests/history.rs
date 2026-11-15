@@ -174,6 +174,7 @@ impl Shadow {
             }
             Op::Gc | Op::AlterItems { .. } => unreachable!("handled above"),
             Op::ScanRange { .. }
+            | Op::GetMany { .. }
             | Op::ScanProjection { .. }
             | Op::IndexLookup { .. }
             | Op::Facets { .. }

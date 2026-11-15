@@ -130,6 +130,44 @@ fn ddl_histories_match_the_model_on_every_storage() {
     }
 }
 
+/// Phase 21 item 5: batched point reads (`Txn::get_many`, `get_many_columns`: live,
+/// deleted, updated, never committed and never allocated `RowId`s, through each storage's
+/// `multi_get`) and key ranges (`key_range` cursors) equal the model's at the same snapshot,
+/// with schema changes in between, on reference, LSM and column tables.
+#[test]
+fn batched_reads_match_the_model_on_every_storage() {
+    let history = HistoryConfig {
+        gc_ratio: 0.05,
+        range_ratio: 0.3,
+        ddl_ratio: 0.02,
+        get_many_ratio: 0.4,
+        ..HistoryConfig::default()
+    };
+    let mut get_many = 0;
+    for (cfg, n) in [
+        (reference_config(), 200),
+        (config(), 200),
+        (column_config(), 200),
+    ] {
+        seed::for_each_seed(n, |s| {
+            let ops = generate(s, &history);
+            get_many += ops
+                .iter()
+                .filter(|o| matches!(o, nexdb_model::history::Op::GetMany { .. }))
+                .count();
+            let expected = execute(&mut Model::new(), &ops);
+            let engine = Engine::create(Arc::new(SimVfs::new(s)), cfg.clone()).unwrap();
+            let actual = execute(&mut common::EngineTarget::new(&engine), &ops);
+            for (i, (a, b)) in actual.iter().zip(&expected).enumerate() {
+                assert_eq!(a, b, "{:?} op {i}: {:?}", cfg.row_storage, ops[i]);
+            }
+        });
+    }
+    if seed::env_seed().is_none() {
+        assert!(get_many > 1_000, "GetMany ops: {get_many}");
+    }
+}
+
 /// The same on the reference authority, which also leaves exactly one version per live row
 /// after a GC without pins (a physical effect the LSM leaves to its compactions).
 #[test]
