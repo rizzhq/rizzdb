@@ -595,3 +595,64 @@ fn a_validation_read_error_fails_recovery() {
         Some(row(2, 22))
     );
 }
+
+/// Phase 21 item 8a: a batch stream of the faulted table returns the read error (at open or
+/// from a `next()`) and then ends; the other table streams; with the fault gone, a new stream
+/// reads every row.
+#[test]
+fn a_batch_stream_surfaces_the_read_error_and_ends() {
+    let s = setup();
+    let (e, f, o) = (&s.engine, s.faulty, s.other);
+    let cols = [ColumnId::ZERO, ColumnId::new(1)];
+    s.faults.fail_reads(true);
+    let tx = e.begin_read_only();
+    match tx.table_columns(f, &cols, None) {
+        Err(err) => assert!(is_injected(&err), "{err:?}"),
+        Ok(mut stream) => {
+            let first = stream.next().unwrap();
+            assert!(is_injected(&first.unwrap_err()));
+            assert!(stream.next().is_none(), "the stream ended");
+        }
+    }
+    assert!(is_injected(
+        &tx.scan_table_columns(f, &cols, None).unwrap_err()
+    ));
+    let rows: usize = tx.rows(o).unwrap().map(|b| b.unwrap().row_ids.len()).sum();
+    assert_eq!(rows, 3);
+    s.faults.fail_reads(false);
+    let rows: usize = tx
+        .table_columns(f, &cols, None)
+        .unwrap()
+        .map(|b| b.unwrap().row_ids.len())
+        .sum();
+    assert_eq!(rows, 3);
+    assert!(!e.poisoned());
+}
+
+/// Phase 21 item 8a: a stream whose transaction's pin is excluded between two `next()` calls
+/// reports `SnapshotTooOld` from the next one and then ends.
+#[test]
+fn a_batch_stream_of_an_excluded_pin_reports_snapshot_too_old() {
+    let faults = ReadFaults::new(FAULTY);
+    let clock = SimClock::new();
+    let cfg = EngineConfig {
+        stream_batch_rows: 1,
+        ..config(&faults, &clock)
+    };
+    let e = Engine::create(Arc::new(SimVfs::new(14)), cfg).unwrap();
+    let (t, _) = e.create_table(kv(OTHER)).unwrap();
+    let mut tx = e.begin();
+    for k in 0..5 {
+        tx.insert(t, row(k, k)).unwrap();
+    }
+    tx.commit().unwrap();
+    let tx = e.begin();
+    let read_ts = tx.snapshot().read_ts;
+    let mut stream = tx.rows(t).unwrap();
+    assert_eq!(stream.next().unwrap().unwrap().row_ids.len(), 1);
+    let limit = EngineConfig::default().pin_policy.read_write_limit;
+    clock.advance(limit + std::time::Duration::from_nanos(1));
+    let _ = e.horizons();
+    assert_too_old(stream.next().unwrap(), read_ts);
+    assert!(stream.next().is_none(), "the stream ended");
+}

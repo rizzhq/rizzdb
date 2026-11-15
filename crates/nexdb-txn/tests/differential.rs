@@ -19,7 +19,7 @@ const ITEMS: TableId = TableId::ZERO;
 
 /// The suites' engine (Phase 13b exit criterion 1): LSM tables with tiny settings (memtable
 /// 4 KiB, run target 16 KiB, L0 trigger 2), so every history freezes, flushes and compacts;
-/// `EngineTarget` runs `maintain_storage()` after random commits.
+/// `EngineTarget` runs `maintain_storage()` after random commits; streams of 3-row batches.
 fn config() -> EngineConfig {
     EngineConfig {
         durable: DurableConfig {
@@ -29,6 +29,9 @@ fn config() -> EngineConfig {
         },
         row_storage: nexdb_txn::RowStorage::Lsm,
         lsm: nexdb_txn::LsmConfig::tiny(),
+        // Phase 21 item 8a: batch streams of a few rows, so every scan the target streams
+        // spans several batches and carry-overs.
+        stream_batch_rows: 3,
         ..EngineConfig::default()
     }
 }

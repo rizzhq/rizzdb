@@ -12,6 +12,7 @@
 mod accessors;
 pub mod anatomy;
 pub mod authority;
+mod batch_stream;
 mod catalog;
 mod checked_vfs;
 mod checkpoint_capture;
@@ -55,6 +56,7 @@ mod txn;
 
 pub(crate) use accessors::EngineSource;
 pub use accessors::RepresentationBytes;
+pub use batch_stream::BatchStream;
 pub use catalog::{GcStats, PruneStep};
 pub use checkpoint_capture::{CaptureProbe, CheckpointHook};
 pub(crate) use checkpoint_capture::{
@@ -903,6 +905,11 @@ impl EngineInner {
     /// The batch size of bounded operations (`TestHooks::work_batch`).
     pub(crate) fn work_batch(&self) -> usize {
         self.config.test.work_batch.max(1)
+    }
+
+    /// The most rows of a stream batch (`EngineConfig::stream_batch_rows`).
+    pub(crate) fn stream_batch_rows(&self) -> usize {
+        self.config.stream_batch_rows.max(1)
     }
 
     /// The freeze and capture point of a **drained** section (Phase 21 P6, P7): `visible_ts`,

@@ -130,6 +130,9 @@ pub struct EngineConfig {
     pub row_storage: RowStorage,
     /// LSM settings (Phase 13b).
     pub lsm: LsmConfig,
+    /// The most rows a batch of a batch stream holds (`Txn::table_columns`, `Txn::rows`;
+    /// Phase 21 spec, "Streaming"; default 8 192).
+    pub stream_batch_rows: usize,
     /// **Test only:** test hooks and fault injection, separate from tuning (Phase 19 spec,
     /// exit 4).
     #[doc(hidden)]
@@ -239,6 +242,7 @@ impl Default for EngineConfig {
             compaction_threshold: 16 * locks::WORK_BOUND,
             row_storage: RowStorage::default(),
             lsm: LsmConfig::default(),
+            stream_batch_rows: 8_192,
             test: TestHooks::default(),
         }
     }
@@ -263,6 +267,7 @@ impl std::fmt::Debug for EngineConfig {
             .field("compaction_threshold", &self.compaction_threshold)
             .field("row_storage", &self.row_storage)
             .field("lsm", &self.lsm)
+            .field("stream_batch_rows", &self.stream_batch_rows)
             .field("test", &self.test)
             .finish()
     }

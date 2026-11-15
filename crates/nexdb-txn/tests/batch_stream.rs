@@ -1,0 +1,191 @@
+//! Batch streams (Phase 21 spec, "Streaming"; work item 8a): `Txn::table_columns` and
+//! `Txn::rows` on every storage return the overlaid rows in `RowId` order as batches of at
+//! most `stream_batch_rows` rows (every one full but the last), whatever the chunk size, and
+//! `scan_table_columns` is the stream collected.
+
+#![allow(clippy::unwrap_used)]
+
+use std::ops::Bound;
+use std::sync::Arc;
+
+use nexdb_core::{
+    Batch, ColumnDef, ColumnId, DataType, Row, RowId, TableDefInput, TableId, Value, ValueRange,
+};
+use nexdb_log::SimVfs;
+use nexdb_txn::{Engine, EngineConfig, RowStorage, TestHooks, Txn};
+
+fn items(name: &str) -> TableDefInput {
+    TableDefInput {
+        name: name.to_owned(),
+        columns: vec![
+            ColumnDef {
+                name: "k".to_owned(),
+                data_type: DataType::Int64,
+                nullable: false,
+            },
+            ColumnDef {
+                name: "v".to_owned(),
+                data_type: DataType::Text,
+                nullable: true,
+            },
+            ColumnDef {
+                name: "n".to_owned(),
+                data_type: DataType::Int64,
+                nullable: true,
+            },
+        ],
+        primary_key: ColumnId::ZERO,
+    }
+}
+
+fn row(k: i64, n: i64) -> Row {
+    Row::new(vec![
+        Value::Int64(k),
+        if k % 4 == 0 {
+            Value::Null
+        } else {
+            Value::text(&format!("v{k}"))
+        },
+        Value::Int64(n),
+    ])
+}
+
+/// The engines: reference, LSM and column tables, `stream_batch_rows` 64, chunks of 50.
+fn engines() -> Vec<(&'static str, Engine, TableId)> {
+    let mut out = Vec::new();
+    for (name, storage, column) in [
+        ("reference", RowStorage::Reference, false),
+        ("lsm", RowStorage::Lsm, false),
+        ("column", RowStorage::Lsm, true),
+    ] {
+        let cfg = EngineConfig {
+            row_storage: storage,
+            stream_batch_rows: 64,
+            column_primary_tables: if column {
+                vec!["items".to_owned()]
+            } else {
+                Vec::new()
+            },
+            test: TestHooks {
+                work_batch: 50,
+                ..TestHooks::default()
+            },
+            ..EngineConfig::default()
+        };
+        let e = Engine::create(Arc::new(SimVfs::new(5)), cfg).unwrap();
+        let (t, _) = e.create_table(items("items")).unwrap();
+        for c in 0..10 {
+            let mut tx = e.begin();
+            for k in c * 100..(c + 1) * 100 {
+                tx.insert(t, row(k, k % 7)).unwrap();
+            }
+            tx.commit().unwrap();
+            if c == 4 {
+                e.checkpoint().unwrap(); // half the rows in runs or files, half in memory
+            }
+        }
+        out.push((name, e, t));
+    }
+    out
+}
+
+/// The overlaid view projected and filtered, from `Txn::scan` (the reference result).
+fn expected(tx: &Txn<'_>, t: TableId, columns: &[ColumnId], filter: Option<&ValueRange>) -> Batch {
+    let def = tx.table_def(t).unwrap();
+    let mut out = Batch {
+        row_ids: Vec::new(),
+        columns: columns
+            .iter()
+            .map(|c| nexdb_core::Column::empty(def.columns[c.index()].data_type))
+            .collect(),
+    };
+    for (id, r) in tx.scan(t).unwrap() {
+        if filter.is_some_and(|f| !f.matches(r.slot(&def, f.column))) {
+            continue;
+        }
+        out.row_ids.push(id);
+        for (col, c) in out.columns.iter_mut().zip(columns) {
+            col.push(r.slot(&def, *c));
+        }
+    }
+    out
+}
+
+/// Collects a stream, checking the batch bound: every batch but the last has exactly
+/// `max` rows, the last at most `max`, and at least one batch.
+fn collect_checked(stream: nexdb_txn::BatchStream<'_>, max: usize) -> Vec<(RowId, Vec<Value>)> {
+    let batches: Vec<Batch> = stream.map(Result::unwrap).collect();
+    assert!(!batches.is_empty(), "a stream yields at least one batch");
+    let (last, full) = batches.split_last().unwrap();
+    assert!(full.iter().all(|b| b.row_ids.len() == max), "full batches");
+    assert!(last.row_ids.len() <= max);
+    assert!(
+        full.is_empty() || !last.row_ids.is_empty(),
+        "no trailing empty batch"
+    );
+    batches.iter().flat_map(Batch::rows).collect()
+}
+
+#[test]
+fn streams_are_bounded_and_equal_the_overlaid_scan() {
+    let filter = ValueRange {
+        column: ColumnId::new(2),
+        lower: Bound::Included(Value::Int64(2)),
+        upper: Bound::Excluded(Value::Int64(5)),
+    };
+    let all = [ColumnId::ZERO, ColumnId::new(1), ColumnId::new(2)];
+    let some = [ColumnId::new(2), ColumnId::ZERO];
+    for (name, e, t) in engines() {
+        // A read-write transaction with own updates, deletes and inserts (the inserts get the
+        // highest RowIds, so the stream's end merges them), and one read-only.
+        let mut tx = e.begin();
+        let ids: Vec<RowId> = tx.scan(t).unwrap().into_iter().map(|(id, _)| id).collect();
+        for (j, id) in ids.iter().enumerate().step_by(13) {
+            let k = i64::try_from(j).unwrap();
+            if j % 2 == 0 {
+                tx.update(t, *id, row(k, 3)).unwrap();
+            } else {
+                tx.delete(t, *id).unwrap();
+            }
+        }
+        for k in 5_000..5_070 {
+            tx.insert(t, row(k, k % 7)).unwrap();
+        }
+        let ro = e.begin_read_only();
+        for (what, txn) in [("read-write", &tx), ("read-only", &ro)] {
+            for (columns, f) in [(&all[..], None), (&some[..], Some(&filter))] {
+                let want = expected(txn, t, columns, f);
+                let got = collect_checked(txn.table_columns(t, columns, f).unwrap(), 64);
+                assert_eq!(got, want.rows(), "{name} {what} table_columns {f:?}");
+                let collected = txn.scan_table_columns(t, columns, f).unwrap();
+                assert_eq!(collected.rows(), want.rows(), "{name} {what} collected");
+            }
+            let want = expected(txn, t, &all, None);
+            let got = collect_checked(txn.rows(t).unwrap(), 64);
+            assert_eq!(got, want.rows(), "{name} {what} rows");
+        }
+    }
+}
+
+/// An empty table streams one empty batch; a table of exactly two batches streams two.
+#[test]
+fn stream_edges() {
+    for (name, e, _) in engines() {
+        let (u, _) = e.create_table(items("u")).unwrap();
+        let tx = e.begin_read_only();
+        let batches: Vec<Batch> = tx.rows(u).unwrap().map(Result::unwrap).collect();
+        assert_eq!(batches.len(), 1, "{name}");
+        assert!(batches[0].row_ids.is_empty());
+        drop(tx);
+        let mut tx = e.begin();
+        for k in 0..128 {
+            tx.insert(u, row(k, 0)).unwrap();
+        }
+        tx.commit().unwrap();
+        let tx = e.begin_read_only();
+        let mut stream = tx.rows(u).unwrap();
+        let sizes: Vec<usize> = stream.by_ref().map(|b| b.unwrap().row_ids.len()).collect();
+        assert_eq!(sizes, vec![64, 64], "{name}");
+        assert_eq!(stream.batches(), 2);
+    }
+}
