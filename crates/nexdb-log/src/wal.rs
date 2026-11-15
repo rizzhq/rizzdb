@@ -761,6 +761,10 @@ struct WalShared {
     spare_seq: AtomicU64,
     /// Rollovers that used a spare.
     spares_used: AtomicU64,
+    /// Consecutive failed spare creations.
+    spare_failures: AtomicU64,
+    /// Calls of `SpareMaker::make` to skip before the next attempt (backoff).
+    spare_skip: AtomicU64,
 }
 
 impl WalShared {
@@ -924,11 +928,12 @@ impl WalWriter {
             .into_iter()
             .filter(|n| n.starts_with(SPARE_PREFIX))
             .collect();
+        // Tolerantly: a junk spare never fails open or recovery (finding 4).
         for name in &spares {
-            vfs.remove(name)?;
+            let _ = vfs.remove(name);
         }
         if !spares.is_empty() {
-            vfs.sync_dir()?;
+            let _ = vfs.sync_dir();
         }
         let previous = previous_salt(vfs.as_ref(), first_commit_ts)?;
         let (file, header) = new_segment(vfs.as_ref(), first_commit_ts, previous, preallocate)?;
@@ -1098,22 +1103,34 @@ impl WalWriter {
             .unwrap_or_else(PoisonError::into_inner)
             .take();
         let (file, header) = match spare {
-            Some(Spare { mut file, name }) => {
+            // A failed rename (atomic: nothing renamed) drops the spare and falls back to the
+            // inline creation (code review of 8b33d43, finding 3).
+            Some(Spare { mut file, name })
+                if self
+                    .vfs
+                    .rename(&name, &segment_name(first_commit_ts))
+                    .is_ok() =>
+            {
                 let header =
                     fresh_header(self.vfs.as_ref(), first_commit_ts, Some(self.header.salt));
-                self.vfs.rename(&name, &segment_name(first_commit_ts))?;
                 file.append(&header.encode())?;
                 file.sync()?;
                 self.vfs.sync_dir()?;
                 self.shared.spares_used.fetch_add(1, Ordering::Relaxed);
                 (file, header)
             }
-            None => new_segment(
-                self.vfs.as_ref(),
-                first_commit_ts,
-                Some(self.header.salt),
-                self.preallocate,
-            )?,
+            spare => {
+                if let Some(Spare { file, name }) = spare {
+                    drop(file);
+                    let _ = self.vfs.remove(&name);
+                }
+                new_segment(
+                    self.vfs.as_ref(),
+                    first_commit_ts,
+                    Some(self.header.salt),
+                    self.preallocate,
+                )?
+            }
         };
         self.handle = file.sync_handle()?.into();
         self.file = file;
@@ -1243,12 +1260,42 @@ impl SpareMaker {
         if !self.needed() {
             return Ok(false);
         }
+        // Back off after failures (code review of 8b33d43, finding 1): skip 2^k − 1 calls after
+        // the k-th consecutive failure, and stop making spares after `MAX_SPARE_FAILURES` (the
+        // rollover then creates its segment inline).
+        let failures = self.shared.spare_failures.load(Ordering::Relaxed);
+        if failures >= MAX_SPARE_FAILURES {
+            return Ok(false);
+        }
+        if self.shared.spare_skip.load(Ordering::Relaxed) > 0 {
+            self.shared.spare_skip.fetch_sub(1, Ordering::Relaxed);
+            return Ok(false);
+        }
         let n = self.shared.spare_seq.fetch_add(1, Ordering::Relaxed);
         // Not `.tmp`: checkpoint cleanup deletes temporary files.
         let name = format!("{SPARE_PREFIX}{n:020}.spare");
-        let mut file = self.vfs.create_preallocated(&name, self.size)?;
-        file.sync()?;
-        self.vfs.sync_dir()?;
+        let made = (|| {
+            let mut file = self.vfs.create_preallocated(&name, self.size)?;
+            file.sync()?;
+            self.vfs.sync_dir()?;
+            Ok::<_, Error>(file)
+        })();
+        let file = match made {
+            Ok(file) => {
+                self.shared.spare_failures.store(0, Ordering::Relaxed);
+                file
+            }
+            Err(e) => {
+                // A partly written spare (ENOSPC during the zero-fill, a failed sync) is
+                // removed at once; a failing removal is left to the next writer's creation.
+                let _ = self.vfs.remove(&name);
+                let k = self.shared.spare_failures.fetch_add(1, Ordering::Relaxed) + 1;
+                self.shared
+                    .spare_skip
+                    .store((1u64 << k.min(20)) - 1, Ordering::Relaxed);
+                return Err(e);
+            }
+        };
         let mut slot = self
             .shared
             .spare
@@ -1260,10 +1307,18 @@ impl SpareMaker {
         }
         drop(slot);
         drop(file);
-        self.vfs.remove(&name)?;
+        let _ = self.vfs.remove(&name);
         Ok(false)
     }
+
+    /// Consecutive failed spare creations (0 after a success).
+    pub fn failures(&self) -> u64 {
+        self.shared.spare_failures.load(Ordering::Relaxed)
+    }
 }
+
+/// Consecutive failed spare creations after which no spare is made any more.
+pub const MAX_SPARE_FAILURES: u64 = 8;
 
 /// Creates a segment of this binary's format with a fresh salt, redrawn while it equals
 /// `previous_salt`; preallocated to `preallocate` zero bytes if given. The header (and the
@@ -1809,6 +1864,67 @@ mod tests {
                 assert!(got.len() >= 3, "synced frames survive");
             }
         }
+    }
+
+    /// Code review of 8b33d43, findings 1 and 3: a failing spare creation leaves no file and
+    /// backs off (a bounded number of attempts, then none); a spare whose rename fails is
+    /// dropped and the rollover creates its segment inline without failing the WAL.
+    #[test]
+    fn failed_spares_leave_no_files_and_back_off() {
+        let size = 800;
+        let vfs = SimVfs::new(37);
+        let mut w =
+            WalWriter::create_with(Arc::new(vfs.clone()), Timestamp::new(1), size, None, true)
+                .unwrap();
+        let maker = w.spare_maker().unwrap();
+        let spares = |vfs: &SimVfs| {
+            vfs.list()
+                .unwrap()
+                .into_iter()
+                .filter(|n| n.starts_with(SPARE_PREFIX))
+                .count()
+        };
+        vfs.fail_syncs(1.0);
+        let before = vfs.appended_bytes(SPARE_PREFIX);
+        for _ in 0..10_000 {
+            let _ = maker.make();
+        }
+        let attempts = (vfs.appended_bytes(SPARE_PREFIX) - before) / size;
+        assert_eq!(attempts, MAX_SPARE_FAILURES, "bounded attempts, then none");
+        assert_eq!(spares(&vfs), 0, "no leftover spare");
+        vfs.clear_faults();
+        assert!(!maker.make().unwrap(), "stopped after the failures");
+        // The rollovers create their segments inline.
+        let mut ts = 1;
+        while list_segments(&vfs).unwrap().len() < 3 {
+            w.append(&rec(ts, 100)).unwrap();
+            ts += 1;
+        }
+        assert_eq!(w.spares_used(), 0);
+        // A spare whose rename fails (removed behind the writer's back) is dropped.
+        let vfs = SimVfs::new(41);
+        let mut w =
+            WalWriter::create_with(Arc::new(vfs.clone()), Timestamp::new(1), size, None, true)
+                .unwrap();
+        assert!(w.spare_maker().unwrap().make().unwrap());
+        let name = vfs
+            .list()
+            .unwrap()
+            .into_iter()
+            .find(|n| n.starts_with(SPARE_PREFIX))
+            .unwrap();
+        vfs.remove(&name).unwrap();
+        let mut ts = 1;
+        while list_segments(&vfs).unwrap().len() < 2 {
+            w.append(&rec(ts, 100)).unwrap();
+            ts += 1;
+        }
+        assert!(!w.poisoned());
+        assert_eq!(w.spares_used(), 0);
+        assert_eq!(
+            timestamps(&read_wal(&vfs, Timestamp::ZERO).unwrap()),
+            (1..ts).collect::<Vec<_>>()
+        );
     }
 
     /// The torn-group pattern in a segment that is not the last one is corruption.

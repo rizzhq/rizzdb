@@ -123,9 +123,10 @@ fn async_crash_loops(
         total.checkpoints += stats.checkpoints;
     });
     eprintln!("{storage:?}: {total:#?}");
-    // A few LSM loops with preallocation lose an Async suffix only rarely (about one recovery
-    // in nine): the combined total is checked by the caller there.
-    if seed::env_seed().is_none() && !(preallocate && storage.is_lsm()) {
+    // With preallocation about one LSM recovery in four loses an Async suffix (release-checked
+    // campaign at 50 % Async: 68 of 300): 16 seeds × 2 iterations miss it with probability
+    // 0.77^32 < 0.001.
+    if seed::env_seed().is_none() {
         assert!(total.async_commits > 0 && total.async_lost > 0, "{total:?}");
         // LSM freezes drain (and sync) often, so its unsynced groups are short: the torn
         // groups are asserted on reference storage. With preallocation they are rarer (a
@@ -156,12 +157,8 @@ fn async_crash_loops_recover_a_prefix_on_lsm_storage() {
 /// end of the log; torn groups inside the zeros).
 #[test]
 fn async_crash_loops_recover_a_prefix_with_preallocated_segments() {
-    let reference = async_crash_loops(nexdb_txn::RowStorage::Reference, 20, true);
-    let lsm = async_crash_loops(nexdb_txn::RowStorage::Lsm, 4, true);
-    if seed::env_seed().is_none() {
-        assert!(lsm.async_commits > 0, "{lsm:?}");
-        assert!(reference.async_lost + lsm.async_lost > 0);
-    }
+    async_crash_loops(nexdb_txn::RowStorage::Reference, 20, true);
+    async_crash_loops(nexdb_txn::RowStorage::Lsm, 16, true);
 }
 
 /// Phase 20: an `Async` commit, then a checkpoint, then a crash before any other sync: the
