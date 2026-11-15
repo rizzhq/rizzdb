@@ -36,8 +36,8 @@ use std::ops::Bound;
 
 use nexdb_column::{DeltaRoot, DeltaWriter, Segment};
 use nexdb_core::{
-    ColumnId, Error, KeyRange, PartitionId, Result, Row, RowChunk, RowId, SnapshotInterval,
-    TableDef, Timestamp, Value,
+    ColumnId, Error, KeyRange, PartitionId, Result, Row, RowChunk, RowId, TableDef, Timestamp,
+    Value,
 };
 use nexdb_log::checkpoint::RetireQueue;
 use nexdb_log::files::{FileId, corrupted};
@@ -60,7 +60,6 @@ use crate::locks::{LockClass, LockStats, WORK_BOUND, rank};
 use crate::storage::{StorageCounters, StorageProgress};
 use crate::store::{GcStats, PruneStep};
 use crate::sync::{AtomicBool, AtomicU64, Mutex, Ordering};
-#[allow(unused_imports)] // Phase 21 item 1a: the blanket implementations' methods
 use crate::table::{ApplySink, DurableComponent, Gc, TableProbe, TableReader};
 
 mod colscan;
@@ -2240,130 +2239,9 @@ impl LsmAuthority {
     }
 }
 
-impl crate::authority::Authority for LsmAuthority {
-    /// Phase 15: the columnar merge over the memtables and runs of one root (`colscan`), for
-    /// column-format runs and 13b entries runs alike.
-    fn column_scan<'a>(
-        &'a self,
-        ts: Timestamp,
-        def: &TableDef,
-        columns: &[ColumnId],
-        filter: Option<&nexdb_core::ValueRange>,
-    ) -> Result<Box<dyn crate::authority::ColumnScan + 'a>> {
-        assert_outside_commit_section();
-        self.check_covered(ts);
-        let positions = crate::authority::column_scan_args(def, columns, filter)?;
-        let counters = self.env.counters.clone();
-        let sink = Box::new(move |s: colscan::ColumnScanStats| {
-            use std::sync::atomic::Ordering::Relaxed;
-            counters
-                .column_blocks_read
-                .fetch_add(s.blocks_read, Relaxed);
-            counters.column_bytes_read.fetch_add(s.bytes_read, Relaxed);
-            counters
-                .column_values_decoded
-                .fetch_add(s.values_decoded, Relaxed);
-            counters
-                .column_values_skipped
-                .fetch_add(s.values_skipped, Relaxed);
-        });
-        Ok(Box::new(colscan::LsmColumnScan::new(
-            self.load(),
-            ts,
-            &self.schema().format,
-            def,
-            &positions,
-            filter.map(|f| (f.column.index(), f.clone())),
-            sink,
-        )?))
-    }
-
-    fn coverage(&self) -> SnapshotInterval {
-        // `applied` first: the lower bound only rises.
-        let upper = Timestamp::new(self.applied.load(Ordering::Acquire));
-        SnapshotInterval {
-            lower: Timestamp::new(self.lower.load(Ordering::Acquire)),
-            upper,
-        }
-    }
-
-    fn allocate_sequence(&self) -> u64 {
-        self.next_sequence.fetch_add(1, Ordering::Relaxed)
-    }
-
-    fn supports_updates(&self) -> bool {
-        true
-    }
-
-    /// The corrupt-tree fast fail (review 13b-11): once a tree of this table met corrupt data,
-    /// commits that write the table fail with that `StorageCorrupted` (its memtables could
-    /// never be flushed into the tree). The write stall itself is the engine's
-    /// (`crate::storage`), beside this check in `Txn::prepare`.
-    fn admit_write(&self) -> Result<()> {
-        match self.corruption() {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
-    }
-
-    fn apply(&self, commit_ts: Timestamp, mutations: &[Applied<'_>]) {
-        if mutations.is_empty() {
-            self.applied.store(commit_ts.get(), Ordering::Release);
-            return;
-        }
-        let mut w = self.locks.lock(&self.writer, LockClass::Authority);
-        debug_assert!(
-            commit_ts.get() > self.applied.load(Ordering::Relaxed),
-            "commits apply in order"
-        );
-        let mut retained = None;
-        for a in mutations {
-            let m = a.mutation;
-            debug_assert_eq!(m.table, self.def.id, "mutation of another table");
-            let seq = m.row_id.sequence;
-            self.next_sequence.fetch_max(seq + 1, Ordering::Relaxed);
-            self.committed_next.fetch_max(seq + 1, Ordering::Relaxed);
-            let prev = a.prev.map_or(0, |p| u64::from(p.len));
-            match &m.op {
-                MutationOp::Put(row) => {
-                    w.rows.append(m.row_id, commit_ts, Some(row.values()));
-                    if a.prev.is_none() {
-                        let key: std::sync::Arc<[u8]> = encode_pk(self.def.key_of(row)).into();
-                        w.keys.append(key, commit_ts, Some(seq));
-                    }
-                    let new = nexdb_log::codec::row_len(row) as u64;
-                    self.live_bytes.fetch_add(new, Ordering::Relaxed);
-                }
-                MutationOp::Delete => {
-                    w.rows.append(m.row_id, commit_ts, None);
-                    debug_assert!(a.prev.is_some(), "a delete supersedes a live row");
-                    if let Some(p) = a.prev {
-                        w.keys.append(encode_pk(p.key).into(), commit_ts, None);
-                    }
-                }
-            }
-            if a.prev.is_some() {
-                self.live_bytes.fetch_sub(prev, Ordering::Relaxed);
-                retained
-                    .get_or_insert_with(|| self.locks.lock(&self.retained, LockClass::Authority))
-                    .push(commit_ts, prev);
-            }
-        }
-        drop(retained);
-        w.first_ts.get_or_insert(commit_ts);
-        if w.first_at.is_none() {
-            // Once per memtable: the age rule's clock reading (clock seam).
-            w.first_at = Some(self.env.clock.now());
-        }
-        let mem = Self::mem_root(&w);
-        if mem.bytes >= self.config.memtable_bytes() {
-            // One large transaction lands in one memtable; the freeze follows its apply.
-            self.freeze_locked(&mut w, commit_ts);
-        } else {
-            self.publish_mem(mem, None);
-        }
-        drop(w);
-        self.applied.store(commit_ts.get(), Ordering::Release);
+impl TableReader for LsmAuthority {
+    fn lower(&self) -> Timestamp {
+        Timestamp::new(self.lower.load(Ordering::Acquire))
     }
 
     fn get(&self, ts: Timestamp, id: RowId) -> Result<Option<Row>> {
@@ -2471,107 +2349,153 @@ impl crate::authority::Authority for LsmAuthority {
         }
     }
 
-    fn prune(&self, horizon: Timestamp, max: usize) -> PruneStep {
-        self.lower.fetch_max(horizon.get(), Ordering::AcqRel);
-        let more = {
-            let mut log = self.locks.lock(&self.retained, LockClass::Authority);
-            let more = log.pop(horizon, max);
-            log.work(max.max(1));
-            more
-        };
-        let coarsening = {
-            let mut log = self.locks.lock(&self.retained, LockClass::Authority);
-            let merges = log.coarsen(max);
-            log.work(merges);
-            log.coarsening()
-        };
-        PruneStep {
-            stats: GcStats {
-                horizon,
-                ..GcStats::default()
-            },
-            // GC keeps stepping (bounded steps) until the coarsening ends, so the log stays
-            // bounded under a stuck horizon (review of 13b item 5).
-            more: more || coarsening,
+    /// Phase 15: the columnar merge over the memtables and runs of one root (`colscan`), for
+    /// column-format runs and 13b entries runs alike.
+    fn column_scan<'a>(
+        &'a self,
+        ts: Timestamp,
+        def: &TableDef,
+        columns: &[ColumnId],
+        filter: Option<&nexdb_core::ValueRange>,
+    ) -> Result<Box<dyn crate::authority::ColumnScan + 'a>> {
+        assert_outside_commit_section();
+        self.check_covered(ts);
+        let positions = crate::authority::column_scan_args(def, columns, filter)?;
+        let counters = self.env.counters.clone();
+        let sink = Box::new(move |s: colscan::ColumnScanStats| {
+            use std::sync::atomic::Ordering::Relaxed;
+            counters
+                .column_blocks_read
+                .fetch_add(s.blocks_read, Relaxed);
+            counters.column_bytes_read.fetch_add(s.bytes_read, Relaxed);
+            counters
+                .column_values_decoded
+                .fetch_add(s.values_decoded, Relaxed);
+            counters
+                .column_values_skipped
+                .fetch_add(s.values_skipped, Relaxed);
+        });
+        Ok(Box::new(colscan::LsmColumnScan::new(
+            self.load(),
+            ts,
+            &self.schema().format,
+            def,
+            &positions,
+            filter.map(|f| (f.column.index(), f.clone())),
+            sink,
+        )?))
+    }
+}
+
+impl ApplySink for LsmAuthority {
+    fn allocate_sequence(&self) -> u64 {
+        self.next_sequence.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn supports_updates(&self) -> bool {
+        true
+    }
+
+    /// The corrupt-tree fast fail (review 13b-11): once a tree of this table met corrupt data,
+    /// commits that write the table fail with that `StorageCorrupted` (its memtables could
+    /// never be flushed into the tree). The write stall itself is the engine's
+    /// (`crate::storage`), beside this check in `Txn::prepare`.
+    fn admit_write(&self) -> Result<()> {
+        match self.corruption() {
+            Some(e) => Err(e),
+            None => Ok(()),
         }
     }
 
-    fn retained_bytes(&self, version: Timestamp, conflict: Timestamp) -> u64 {
-        let log = self.locks.lock(&self.retained, LockClass::Authority);
-        log.cum_at(conflict).saturating_sub(log.cum_at(version))
-    }
-
-    fn live_bytes(&self) -> u64 {
-        self.live_bytes.load(Ordering::Relaxed)
-    }
-
-    fn retained_values(
-        &self,
-        horizon: Timestamp,
-        column: ColumnId,
-        default: &Value,
-        rows: &[RowId],
-        max: usize,
-    ) -> Result<RetainedBatch> {
-        assert_outside_commit_section();
-        // `applied` before the root (review 13b-7): the root covers it.
-        let applied = Timestamp::new(self.applied.load(Ordering::Acquire));
-        let root = self.load();
-        let lower = Timestamp::new(self.lower.load(Ordering::Acquire));
-        let mut batch = RetainedBatch {
-            applied_through: applied,
-            pruned_at: lower,
-            ..RetainedBatch::default()
-        };
-        let column = column.index();
-        let mems = root.row_mems();
-        let mut work = 0;
-        for id in rows {
-            let all = versions(&mems, root.version.rows(), &row_key(id.sequence))?;
-            // The version visible at the horizon and every newer one.
-            let mut retained: Vec<_> = Vec::new();
-            for (t, v) in all {
-                let at_or_below = t <= horizon;
-                retained.push((t, v));
-                if at_or_below {
-                    break;
+    fn apply(&self, commit_ts: Timestamp, mutations: &[Applied<'_>]) {
+        if mutations.is_empty() {
+            self.applied.store(commit_ts.get(), Ordering::Release);
+            return;
+        }
+        let mut w = self.locks.lock(&self.writer, LockClass::Authority);
+        debug_assert!(
+            commit_ts.get() > self.applied.load(Ordering::Relaxed),
+            "commits apply in order"
+        );
+        let mut retained = None;
+        for a in mutations {
+            let m = a.mutation;
+            debug_assert_eq!(m.table, self.def.id, "mutation of another table");
+            let seq = m.row_id.sequence;
+            self.next_sequence.fetch_max(seq + 1, Ordering::Relaxed);
+            self.committed_next.fetch_max(seq + 1, Ordering::Relaxed);
+            let prev = a.prev.map_or(0, |p| u64::from(p.len));
+            match &m.op {
+                MutationOp::Put(row) => {
+                    w.rows.append(m.row_id, commit_ts, Some(row.values()));
+                    if a.prev.is_none() {
+                        let key: std::sync::Arc<[u8]> = encode_pk(self.def.key_of(row)).into();
+                        w.keys.append(key, commit_ts, Some(seq));
+                    }
+                    let new = nexdb_log::codec::row_len(row) as u64;
+                    self.live_bytes.fetch_add(new, Ordering::Relaxed);
+                }
+                MutationOp::Delete => {
+                    w.rows.append(m.row_id, commit_ts, None);
+                    debug_assert!(a.prev.is_some(), "a delete supersedes a live row");
+                    if let Some(p) = a.prev {
+                        w.keys.append(encode_pk(p.key).into(), commit_ts, None);
+                    }
                 }
             }
-            // A row deleted at or below the pruned point is reclaimed (as the reference's
-            // prune removes its chain).
-            if let [(t, None)] = retained.as_slice()
-                && *t <= lower
-            {
-                retained.clear();
+            if a.prev.is_some() {
+                self.live_bytes.fetch_sub(prev, Ordering::Relaxed);
+                retained
+                    .get_or_insert_with(|| self.locks.lock(&self.retained, LockClass::Authority))
+                    .push(commit_ts, prev);
             }
-            let len = retained.len();
-            let Some(cost) = retained_cost(batch.examined, work, len, max) else {
-                break;
-            };
-            work += cost;
-            batch.examined += 1;
-            if len == 0 {
-                continue;
-            }
-            if len > WORK_BOUND {
-                batch.rows.push((*id, None));
-                continue;
-            }
-            let value = |v: &Option<RunValue>| match v {
-                Some(RunValue::Row(r)) => Some(r.get_or(column, default).clone()),
-                _ => None,
-            };
-            let values: BTreeSet<Value> = retained.iter().filter_map(|(_, v)| value(v)).collect();
-            let r = RetainedValues {
-                values,
-                latest: value(&retained[0].1),
-                settled: len == 1 && retained[0].0 <= horizon,
-            };
-            batch.rows.push((*id, Some(r)));
         }
-        Ok(batch)
+        drop(retained);
+        w.first_ts.get_or_insert(commit_ts);
+        if w.first_at.is_none() {
+            // Once per memtable: the age rule's clock reading (clock seam).
+            w.first_at = Some(self.env.clock.now());
+        }
+        let mem = Self::mem_root(&w);
+        if mem.bytes >= self.config.memtable_bytes() {
+            // One large transaction lands in one memtable; the freeze follows its apply.
+            self.freeze_locked(&mut w, commit_ts);
+        } else {
+            self.publish_mem(mem, None);
+        }
+        drop(w);
+        self.applied.store(commit_ts.get(), Ordering::Release);
     }
 
+    fn applied_through(&self) -> Timestamp {
+        Timestamp::new(self.applied.load(Ordering::Acquire))
+    }
+
+    /// Phase 16: the table's definition from `ts` on (inside the commit section; replay). A
+    /// shape change of the memtable's columns (`ADD`) freezes a non-empty active memtable with
+    /// the old schema and starts a new generation with the new types.
+    fn schema_changed(&self, def: &TableDef, ts: Timestamp) {
+        let next = std::sync::Arc::new(SchemaSnapshot::new(def, ts));
+        let mut guard = self.locks.lock(&self.writer, LockClass::Authority);
+        let w: &mut MemWriter = &mut guard;
+        let old = self.schema();
+        let new_types = old.segment.types() != next.segment.types();
+        if new_types && !(w.rows.is_empty() && w.keys.is_empty()) {
+            let at = Timestamp::new(self.applied.load(Ordering::Relaxed));
+            self.freeze_locked(w, at);
+        }
+        // The atomic first: `storage_view` reads it without the mutex (code review of item 4,
+        // finding 4).
+        self.schema_changed_at.store(ts.get(), Ordering::Release);
+        *std_lock(&self.schema) = next;
+        if new_types {
+            *w = self.fresh_writer();
+            self.publish_mem(Self::mem_root(w), None);
+        }
+    }
+}
+
+impl DurableComponent for LsmAuthority {
     fn component(&self) -> Option<TableComponent> {
         std_lock(&self.durability)
             .component
@@ -2737,33 +2661,6 @@ impl crate::authority::Authority for LsmAuthority {
         })
     }
 
-    fn checkpoint_installed(&self, c: Timestamp) {
-        self.durable_through.fetch_max(c.get(), Ordering::AcqRel);
-    }
-
-    /// Phase 16: the table's definition from `ts` on (inside the commit section; replay). A
-    /// shape change of the memtable's columns (`ADD`) freezes a non-empty active memtable with
-    /// the old schema and starts a new generation with the new types.
-    fn schema_changed(&self, def: &TableDef, ts: Timestamp) {
-        let next = std::sync::Arc::new(SchemaSnapshot::new(def, ts));
-        let mut guard = self.locks.lock(&self.writer, LockClass::Authority);
-        let w: &mut MemWriter = &mut guard;
-        let old = self.schema();
-        let new_types = old.segment.types() != next.segment.types();
-        if new_types && !(w.rows.is_empty() && w.keys.is_empty()) {
-            let at = Timestamp::new(self.applied.load(Ordering::Relaxed));
-            self.freeze_locked(w, at);
-        }
-        // The atomic first: `storage_view` reads it without the mutex (code review of item 4,
-        // finding 4).
-        self.schema_changed_at.store(ts.get(), Ordering::Release);
-        *std_lock(&self.schema) = next;
-        if new_types {
-            *w = self.fresh_writer();
-            self.publish_mem(Self::mem_root(w), None);
-        }
-    }
-
     fn installed(&self, entry: &TableComponent) {
         match entry {
             TableComponent::Lsm(e) => {
@@ -2783,6 +2680,10 @@ impl crate::authority::Authority for LsmAuthority {
         }
     }
 
+    fn checkpoint_installed(&self, c: Timestamp) {
+        self.durable_through.fetch_max(c.get(), Ordering::AcqRel);
+    }
+
     fn end_replay(&self, visible_ts: Timestamp) {
         debug_assert!(
             self.applied.load(Ordering::Relaxed) <= visible_ts.get(),
@@ -2791,7 +2692,112 @@ impl crate::authority::Authority for LsmAuthority {
         self.applied.store(visible_ts.get(), Ordering::Release);
         self.lower.fetch_max(visible_ts.get(), Ordering::AcqRel);
     }
+}
 
+impl Gc for LsmAuthority {
+    fn prune(&self, horizon: Timestamp, max: usize) -> PruneStep {
+        self.lower.fetch_max(horizon.get(), Ordering::AcqRel);
+        let more = {
+            let mut log = self.locks.lock(&self.retained, LockClass::Authority);
+            let more = log.pop(horizon, max);
+            log.work(max.max(1));
+            more
+        };
+        let coarsening = {
+            let mut log = self.locks.lock(&self.retained, LockClass::Authority);
+            let merges = log.coarsen(max);
+            log.work(merges);
+            log.coarsening()
+        };
+        PruneStep {
+            stats: GcStats {
+                horizon,
+                ..GcStats::default()
+            },
+            // GC keeps stepping (bounded steps) until the coarsening ends, so the log stays
+            // bounded under a stuck horizon (review of 13b item 5).
+            more: more || coarsening,
+        }
+    }
+
+    fn retained_bytes(&self, version: Timestamp, conflict: Timestamp) -> u64 {
+        let log = self.locks.lock(&self.retained, LockClass::Authority);
+        log.cum_at(conflict).saturating_sub(log.cum_at(version))
+    }
+
+    fn live_bytes(&self) -> u64 {
+        self.live_bytes.load(Ordering::Relaxed)
+    }
+
+    fn retained_values(
+        &self,
+        horizon: Timestamp,
+        column: ColumnId,
+        default: &Value,
+        rows: &[RowId],
+        max: usize,
+    ) -> Result<RetainedBatch> {
+        assert_outside_commit_section();
+        // `applied` before the root (review 13b-7): the root covers it.
+        let applied = Timestamp::new(self.applied.load(Ordering::Acquire));
+        let root = self.load();
+        let lower = Timestamp::new(self.lower.load(Ordering::Acquire));
+        let mut batch = RetainedBatch {
+            applied_through: applied,
+            pruned_at: lower,
+            ..RetainedBatch::default()
+        };
+        let column = column.index();
+        let mems = root.row_mems();
+        let mut work = 0;
+        for id in rows {
+            let all = versions(&mems, root.version.rows(), &row_key(id.sequence))?;
+            // The version visible at the horizon and every newer one.
+            let mut retained: Vec<_> = Vec::new();
+            for (t, v) in all {
+                let at_or_below = t <= horizon;
+                retained.push((t, v));
+                if at_or_below {
+                    break;
+                }
+            }
+            // A row deleted at or below the pruned point is reclaimed (as the reference's
+            // prune removes its chain).
+            if let [(t, None)] = retained.as_slice()
+                && *t <= lower
+            {
+                retained.clear();
+            }
+            let len = retained.len();
+            let Some(cost) = retained_cost(batch.examined, work, len, max) else {
+                break;
+            };
+            work += cost;
+            batch.examined += 1;
+            if len == 0 {
+                continue;
+            }
+            if len > WORK_BOUND {
+                batch.rows.push((*id, None));
+                continue;
+            }
+            let value = |v: &Option<RunValue>| match v {
+                Some(RunValue::Row(r)) => Some(r.get_or(column, default).clone()),
+                _ => None,
+            };
+            let values: BTreeSet<Value> = retained.iter().filter_map(|(_, v)| value(v)).collect();
+            let r = RetainedValues {
+                values,
+                latest: value(&retained[0].1),
+                settled: len == 1 && retained[0].0 <= horizon,
+            };
+            batch.rows.push((*id, Some(r)));
+        }
+        Ok(batch)
+    }
+}
+
+impl TableProbe for LsmAuthority {
     fn version_count(&self) -> usize {
         let root = self.load();
         let mem: usize = std::iter::once(&root.mem)
@@ -2808,6 +2814,10 @@ impl crate::authority::Authority for LsmAuthority {
             .map(|m| m.keys.len())
             .sum();
         mem + usize::try_from(root.version.keys().entries()).unwrap_or(usize::MAX)
+    }
+
+    fn latest(&self) -> Result<Vec<(RowId, Timestamp, Row)>> {
+        crate::table::latest_rows(self, self.applied_through())
     }
 }
 

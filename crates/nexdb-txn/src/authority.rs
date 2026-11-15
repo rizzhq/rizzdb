@@ -2,25 +2,19 @@
 //! ticket and files, the retained values of an index prune, and the full-state durability
 //! helpers of the reference and columnar tables. The traits themselves are in `table.rs`
 //! ([`crate::TableReader`], [`crate::ApplySink`], [`crate::DurableComponent`], [`crate::Gc`]).
-//!
-//! **Transitional (Phase 21 items 1a–1b):** [`Authority`], the single trait of ADR 0013, is
-//! still implemented by the LSM table only; blanket implementations give it the table traits.
-//! Item 1b moves the LSM table onto them and deletes this trait.
+//! They replace `Authority`, the single trait of ADR 0013.
 
 use std::collections::BTreeSet;
 
-use nexdb_core::{
-    ColumnId, KeyRange, Result, Row, RowChunk, RowId, SnapshotInterval, TableDef, Timestamp, Value,
-};
+use nexdb_core::{ColumnId, Result, RowId, TableDef, Timestamp, Value};
 
-use crate::table::{ApplySink, DurableComponent, Gc, TableProbe, TableReader};
+use crate::table::TableReader;
 use nexdb_log::components::{TableFileHeader, TableFileWriter};
 use nexdb_log::files::FileId;
 pub use nexdb_log::manifest::{ComponentEdit, FullStateEntry, TableComponent};
 use nexdb_log::{Checkpointer, RowMutation, Vfs};
 
 use crate::locks::{WORK_BOUND, rank};
-use crate::store::PruneStep;
 
 /// One mutation as applied, with what the engine knows about the version it supersedes
 /// (Phase 13a spec, "Authority trait").
@@ -61,7 +55,7 @@ pub struct CheckpointTicket {
     /// The table's next row sequence at `C` (`durable.meta().tables[t].next_sequence`).
     pub next_sequence: u64,
     /// A mutation was applied after the component's `replay_from`, or
-    /// [`Authority::needs_write`]: the checkpoint must write the table's files.
+    /// [`crate::DurableComponent::needs_write`]: the checkpoint must write the table's files.
     pub dirty: bool,
     /// Opaque to the engine; the authority's own capture identity (full-state authorities:
     /// 0; 13b: the frozen memtable).
@@ -316,7 +310,7 @@ pub(crate) fn check_chunk_max(max: usize) -> Result<()> {
 }
 
 /// The values one column takes among a row's retained versions at a horizon (an index
-/// keep-set, [`Authority::retained_values`]).
+/// keep-set, [`crate::Gc::retained_values`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RetainedValues {
     /// The distinct values of the column among the retained versions that are rows.
@@ -327,7 +321,7 @@ pub struct RetainedValues {
     pub settled: bool,
 }
 
-/// What [`Authority::retained_values`] found for a prefix of the requested rows.
+/// What [`crate::Gc::retained_values`] found for a prefix of the requested rows.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RetainedBatch {
     /// The `applied_through` the values reflect.
@@ -344,7 +338,7 @@ pub struct RetainedBatch {
     pub rows: Vec<(RowId, Option<RetainedValues>)>,
 }
 
-/// The cost of one row in [`Authority::retained_values`]: `len` retained versions walked
+/// The cost of one row in [`crate::Gc::retained_values`]: `len` retained versions walked
 /// (at least 1). `None`: the row ends the prefix (it is not the first and would exceed
 /// `max`). A first row longer than [`WORK_BOUND`] costs 1 and is reported as not walked.
 pub(crate) fn retained_cost(examined: usize, work: usize, len: usize, max: usize) -> Option<usize> {
@@ -484,317 +478,4 @@ pub(crate) fn column_scan_args(
         f.validate(t)?;
     }
     Ok(positions)
-}
-
-/// One table's authoritative rows (ADR 0013), in its Phase 10 shape. **Transitional:** only
-/// the LSM table implements it in Phase 21 items 1a–1b (see the module documentation).
-///
-/// **Reads are fallible** (Phase 13b, item 1): `get`, `get_by_key`, `key_owner`, `scan_chunk`,
-/// `scan`, `scan_key_range`, `retained_values` and `latest` return `Result`. An LSM authority
-/// reads run files and fails with `Error::Io` or `Error::StorageCorrupted`; the reference and
-/// columnar authorities never fail. A read error never poisons the engine: callers propagate it
-/// (a `Txn` read after its read guard's leave check, so an excluded pin still reports
-/// `SnapshotTooOld` first), count it as a failed build attempt, end an index prune pass at it,
-/// or fail the checkpoint with it.
-pub trait Authority: Send + Sync {
-    /// `[lower, applied_through]`; `lower` never above the GC horizon (ADR 0017).
-    fn coverage(&self) -> SnapshotInterval;
-
-    /// Phase 16 (ADR 0020): `def` is the table's definition from the next timestamp on; called
-    /// inside the commit section (the DDL's `before_publish`), before that timestamp becomes
-    /// visible. Infallible and `O(slots)`. Default: nothing (the reference authority stores
-    /// rows of any slot count). `ts` is the DDL's commit timestamp.
-    fn schema_changed(&self, _def: &TableDef, _ts: Timestamp) {}
-
-    /// Phase 16: a checkpoint captured at `c` is installed (its system file holds the catalog
-    /// through `c`). Default: nothing.
-    fn checkpoint_installed(&self, _c: Timestamp) {}
-    /// Allocates the next `RowId.sequence`; a sequence is never reused (invariant 4).
-    fn allocate_sequence(&self) -> u64;
-    /// Whether the authority applies updates and deletes; when it does not, `Txn::update` and
-    /// `Txn::delete` fail with `Error::Unsupported` at operation time.
-    fn supports_updates(&self) -> bool;
-    /// The admission check of a commit that writes this table, run by `Txn::commit`'s
-    /// `prepare` before the commit mutex is taken (Phase 13b spec, "Fallible reads and
-    /// errors", review 13b-19): an error fails the commit with nothing written and nothing
-    /// poisoned. The LSM authority fails fast with `StorageCorrupted` once a tree of the table
-    /// is corrupt (13b item 6). Default: always admitted.
-    ///
-    /// # Errors
-    ///
-    /// Why the commit cannot proceed (`StorageCorrupted`, `Io`, `WriteStalled`).
-    fn admit_write(&self) -> Result<()> {
-        Ok(())
-    }
-    /// Applies one table's mutations of a commit (possibly none), in commit order, and
-    /// advances `applied_through` to `commit_ts`. Infallible. Each mutation carries the
-    /// superseded version's length and key ([`Applied::prev`]).
-    fn apply(&self, commit_ts: Timestamp, mutations: &[Applied<'_>]);
-    /// The row `id` visible at a covered snapshot `ts`.
-    ///
-    /// # Errors
-    ///
-    /// A storage read failed (`Io`, `StorageCorrupted`); see the trait documentation.
-    fn get(&self, ts: Timestamp, id: RowId) -> Result<Option<Row>>;
-    /// The row holding `key` visible at a covered snapshot `ts`.
-    ///
-    /// # Errors
-    ///
-    /// As [`Authority::get`]; an LSM authority also returns `SnapshotTooOld` for a reader
-    /// whose versions a compaction dropped (Phase 13b spec, "Read paths").
-    fn get_by_key(&self, ts: Timestamp, key: &Value) -> Result<Option<(RowId, Row)>>;
-    /// The row holding `key` visible at covered snapshot `ts` (uniqueness at insert time,
-    /// without cloning the row).
-    ///
-    /// # Errors
-    ///
-    /// As [`Authority::get`].
-    fn key_owner(&self, ts: Timestamp, key: &Value) -> Result<Option<RowId>>;
-    /// Walks at most `max` row chains after `after` (in `RowId` order) under one lock hold
-    /// (`max` items: callers pass at most `work_batch`, ADR 0019) and returns the rows visible
-    /// at covered snapshot `ts`; `resume_after` is the last chain walked when `max` chains were
-    /// walked, `None` at the end of the table.
-    ///
-    /// # Errors
-    ///
-    /// `Unsupported` for `max == 0`; as [`Authority::get`] otherwise.
-    fn scan_chunk(&self, ts: Timestamp, after: Option<RowId>, max: usize) -> Result<RowChunk>;
-    /// Rows visible at a covered snapshot `ts` with key in a non-empty `range`, in key order.
-    /// Chunked internally: at most the authority's batch of keys walked per hold, resumed
-    /// after the last key.
-    ///
-    /// # Errors
-    ///
-    /// As [`Authority::get`].
-    fn scan_key_range(&self, ts: Timestamp, range: &KeyRange) -> Result<Vec<(RowId, Row)>>;
-    /// One GC step at `horizon` (ADR 0006, Phase 10 incremental GC): raises the coverage
-    /// lower bound to `horizon`, then processes at most `max` change-list entries at or below
-    /// it under one lock hold, reclaiming versions no snapshot at or above `horizon` can see.
-    /// `more`: entries at or below `horizon` remain. Steps until `more` is false equal P0's
-    /// full prune at `horizon`.
-    fn prune(&self, horizon: Timestamp, max: usize) -> PruneStep;
-    /// ADR 0017 retained bytes between the horizons (`version <= conflict`): the encoded
-    /// sizes of the versions a prune at `conflict` would remove but a prune at `version`
-    /// keeps. O(log n).
-    fn retained_bytes(&self, version: Timestamp, conflict: Timestamp) -> u64;
-    /// Encoded bytes of the latest version of every live row (the retention budget's live
-    /// data size).
-    fn live_bytes(&self) -> u64;
-
-    /// A columnar scan of the rows visible at `ts` (Phase 15); the LSM authority merges
-    /// column-format runs.
-    ///
-    /// # Errors
-    ///
-    /// `UnknownColumnName`, `TypeMismatch` (the filter against its column), or a read error.
-    fn column_scan<'a>(
-        &'a self,
-        ts: Timestamp,
-        def: &TableDef,
-        columns: &[ColumnId],
-        filter: Option<&nexdb_core::ValueRange>,
-    ) -> Result<Box<dyn ColumnScan + 'a>>;
-
-    /// The values of `column` among the retained versions at `horizon` (the version visible at
-    /// `horizon` and all newer ones) of a prefix of `rows`, with the `applied_through` they
-    /// reflect, under one lock hold. For per-row index prunes (Phase 10 spec, "Incremental
-    /// representation prunes"). Work: the versions walked, at least 1 per row; the prefix
-    /// ends before the row that would take the work above `max`, but always contains the
-    /// first row. A row whose retained chain is longer than [`WORK_BOUND`] is not walked
-    /// (`None`, 1 item): the caller leaves it alone. Rows the authority no longer holds are
-    /// omitted from [`RetainedBatch::rows`] (1 item each). No row is cloned (review of items
-    /// 6b–10, finding 5).
-    ///
-    /// # Errors
-    ///
-    /// As [`Authority::get`].
-    fn retained_values(
-        &self,
-        horizon: Timestamp,
-        column: ColumnId,
-        default: &Value,
-        rows: &[RowId],
-        max: usize,
-    ) -> Result<RetainedBatch>;
-
-    // Durability (Phase 13a spec, "Authority trait"; ADR 0013).
-
-    /// The manifest entry this authority is durable as (its last installed component);
-    /// `None` for a table created after the current manifest (no entry yet).
-    fn component(&self) -> Option<TableComponent>;
-    /// Whether the next checkpoint must write files even if no mutation was applied: no
-    /// entry, or an entry without a file (no recovered entry lacks one since Phase 19).
-    fn needs_write(&self) -> bool;
-    /// Commit section, O(1), no I/O: a checkpoint at `ts` (= `visible_ts`). `dirty`: a
-    /// mutation was applied after `component().replay_from`, or [`Authority::needs_write`].
-    fn begin_checkpoint(&self, ts: Timestamp, next_sequence: u64) -> CheckpointTicket;
-    /// Outside every engine lock (may do I/O): writes the component's files for the ticket,
-    /// reading rows at `pin_ts` (the checkpoint's maintenance pin, `= ticket.ts`) in chunks of
-    /// `work_batch`; returns the edit the checkpoint's install applies to the **current**
-    /// manifest entry of the table. Not called for a clean ticket (the engine carries the
-    /// entry forward with `ComponentEdit::RaiseReplayFrom`). Ids come from
-    /// [`ComponentFiles::allocate`], never with an authority lock held.
-    ///
-    /// # Errors
-    ///
-    /// I/O errors and `CheckpointCorrupted` for a broken chunk contract; the files created
-    /// are retired by the engine and the previous component stays in force.
-    fn write_checkpoint(
-        &self,
-        ticket: &CheckpointTicket,
-        pin_ts: Timestamp,
-        files: &mut ComponentFiles<'_>,
-    ) -> Result<ComponentEdit>;
-    /// After the manifest naming `entry` is durable (manifest mutex held): adopt it; the only
-    /// place an installed edit becomes visible in memory. Full-state: O(1).
-    fn installed(&self, entry: &TableComponent);
-    /// Recovery: the replay of the records above `component().replay_from` ended at
-    /// `visible_ts` (Phase 13a spec, "Recovery v2", step 4); coverage becomes `[visible_ts,
-    /// visible_ts]` (ADR 0006: only latest versions are needed). Records replayed into the
-    /// authority are applied with [`Authority::apply`] (only those touching its table, so
-    /// `applied_through` may lag `visible_ts` until this call).
-    fn end_replay(&self, visible_ts: Timestamp);
-
-    /// Number of versions held (tests and measurements; an O(1) counter).
-    fn version_count(&self) -> usize;
-    /// Number of keys in the key index (tests and measurements; O(1)).
-    fn key_count(&self) -> usize;
-    /// P0's `changed_after`: whether row `id` has a version committed after `ts`; `None` if
-    /// the authority cannot answer it. Kept for the debug cross-check of the recent-change
-    /// table (ADR 0017), removed when the reference stops being production code (Phase 13).
-    fn changed_after(&self, id: RowId, ts: Timestamp) -> Option<bool> {
-        let _ = (id, ts);
-        None
-    }
-    /// P0's `key_changed_after`: whether any row that held `key` has a version committed after
-    /// `ts`; `None` if the authority cannot answer it. As [`Authority::changed_after`].
-    fn key_changed_after(&self, key: &Value, ts: Timestamp) -> Option<bool> {
-        let _ = (key, ts);
-        None
-    }
-}
-
-/// Transitional (Phase 21 item 1a): an [`Authority`] is a [`TableReader`].
-impl<A: Authority> TableReader for A {
-    fn lower(&self) -> Timestamp {
-        Authority::coverage(self).lower
-    }
-    fn get(&self, ts: Timestamp, id: RowId) -> Result<Option<Row>> {
-        Authority::get(self, ts, id)
-    }
-    fn get_by_key(&self, ts: Timestamp, key: &Value) -> Result<Option<(RowId, Row)>> {
-        Authority::get_by_key(self, ts, key)
-    }
-    fn key_owner(&self, ts: Timestamp, key: &Value) -> Result<Option<RowId>> {
-        Authority::key_owner(self, ts, key)
-    }
-    fn scan_chunk(&self, ts: Timestamp, after: Option<RowId>, max: usize) -> Result<RowChunk> {
-        Authority::scan_chunk(self, ts, after, max)
-    }
-    fn scan_key_range(&self, ts: Timestamp, range: &KeyRange) -> Result<Vec<(RowId, Row)>> {
-        Authority::scan_key_range(self, ts, range)
-    }
-    fn column_scan<'a>(
-        &'a self,
-        ts: Timestamp,
-        def: &TableDef,
-        columns: &[ColumnId],
-        filter: Option<&nexdb_core::ValueRange>,
-    ) -> Result<Box<dyn ColumnScan + 'a>> {
-        Authority::column_scan(self, ts, def, columns, filter)
-    }
-}
-
-/// Transitional (Phase 21 item 1a): an [`Authority`] is an [`ApplySink`].
-impl<A: Authority> ApplySink for A {
-    fn allocate_sequence(&self) -> u64 {
-        Authority::allocate_sequence(self)
-    }
-    fn supports_updates(&self) -> bool {
-        Authority::supports_updates(self)
-    }
-    fn admit_write(&self) -> Result<()> {
-        Authority::admit_write(self)
-    }
-    fn apply(&self, commit_ts: Timestamp, mutations: &[Applied<'_>]) {
-        Authority::apply(self, commit_ts, mutations);
-    }
-    fn applied_through(&self) -> Timestamp {
-        Authority::coverage(self).upper
-    }
-    fn schema_changed(&self, def: &TableDef, ts: Timestamp) {
-        Authority::schema_changed(self, def, ts);
-    }
-}
-
-/// Transitional (Phase 21 item 1a): an [`Authority`] is a [`DurableComponent`].
-impl<A: Authority> DurableComponent for A {
-    fn component(&self) -> Option<TableComponent> {
-        Authority::component(self)
-    }
-    fn needs_write(&self) -> bool {
-        Authority::needs_write(self)
-    }
-    fn begin_checkpoint(&self, ts: Timestamp, next_sequence: u64) -> CheckpointTicket {
-        Authority::begin_checkpoint(self, ts, next_sequence)
-    }
-    fn write_checkpoint(
-        &self,
-        ticket: &CheckpointTicket,
-        pin_ts: Timestamp,
-        files: &mut ComponentFiles<'_>,
-    ) -> Result<ComponentEdit> {
-        Authority::write_checkpoint(self, ticket, pin_ts, files)
-    }
-    fn installed(&self, entry: &TableComponent) {
-        Authority::installed(self, entry);
-    }
-    fn checkpoint_installed(&self, c: Timestamp) {
-        Authority::checkpoint_installed(self, c);
-    }
-    fn end_replay(&self, visible_ts: Timestamp) {
-        Authority::end_replay(self, visible_ts);
-    }
-}
-
-/// Transitional (Phase 21 item 1a): an [`Authority`] is a [`Gc`].
-impl<A: Authority> Gc for A {
-    fn prune(&self, horizon: Timestamp, max: usize) -> PruneStep {
-        Authority::prune(self, horizon, max)
-    }
-    fn retained_bytes(&self, version: Timestamp, conflict: Timestamp) -> u64 {
-        Authority::retained_bytes(self, version, conflict)
-    }
-    fn live_bytes(&self) -> u64 {
-        Authority::live_bytes(self)
-    }
-    fn retained_values(
-        &self,
-        horizon: Timestamp,
-        column: ColumnId,
-        default: &Value,
-        rows: &[RowId],
-        max: usize,
-    ) -> Result<RetainedBatch> {
-        Authority::retained_values(self, horizon, column, default, rows, max)
-    }
-}
-
-/// Transitional (Phase 21 item 1a): an [`Authority`] is a [`TableProbe`].
-impl<A: Authority> TableProbe for A {
-    fn version_count(&self) -> usize {
-        Authority::version_count(self)
-    }
-    fn key_count(&self) -> usize {
-        Authority::key_count(self)
-    }
-    fn latest(&self) -> Result<Vec<(RowId, Timestamp, Row)>> {
-        crate::table::latest_rows(self, Authority::coverage(self).upper)
-    }
-    fn changed_after(&self, id: RowId, ts: Timestamp) -> Option<bool> {
-        Authority::changed_after(self, id, ts)
-    }
-    fn key_changed_after(&self, key: &Value, ts: Timestamp) -> Option<bool> {
-        Authority::key_changed_after(self, key, ts)
-    }
 }

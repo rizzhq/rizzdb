@@ -54,7 +54,7 @@ mod txn;
 
 pub(crate) use accessors::EngineSource;
 pub use accessors::RepresentationBytes;
-pub use authority::{Authority, ColumnChunk, ColumnScan};
+pub use authority::{ColumnChunk, ColumnScan};
 pub use checkpoint_capture::{CaptureProbe, CheckpointHook};
 pub(crate) use checkpoint_capture::{
     CaptureProbeCell, CapturedTable, CheckpointCapture, write_and_install,
