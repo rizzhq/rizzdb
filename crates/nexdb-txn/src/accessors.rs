@@ -158,9 +158,9 @@ impl EngineInner {
         self.registry.ages(self.clock().now())
     }
 
-    /// The coverage of a table's authority.
+    /// The coverage of a table.
     pub fn coverage(&self, table: TableId) -> Option<nexdb_core::SnapshotInterval> {
-        Some(self.authority(table)?.coverage())
+        Some(self.table(table)?.coverage())
     }
 
     /// Number of live commit-stream subscriptions (tests: cancelled ones are dropped on the next
@@ -238,10 +238,11 @@ impl CheckpointSource for EngineSource<'_> {
         if let Some(hook) = &self.hook {
             hook(self.engine);
         }
-        let authority = self
+        let t = self
             .engine
-            .authority(table)
+            .table(table)
             .ok_or(Error::UnknownTable { table })?;
-        authority.scan_chunk(self.ts, after, self.engine.work_batch())
+        t.reader
+            .scan_chunk(self.ts, after, self.engine.work_batch())
     }
 }

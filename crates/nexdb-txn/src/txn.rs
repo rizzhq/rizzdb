@@ -13,9 +13,9 @@ use nexdb_log::recovery::OwnedPrev;
 use nexdb_log::{CommitRecord, MutationOp, Record, RowMutation};
 
 use crate::EngineInner;
-use crate::authority::Authority;
 use crate::pipeline::{Durability, Pending};
 use crate::registry::{PinKind, SnapshotPin};
+use crate::table::{ApplySink, Table, TableReader};
 
 use crate::sync::Ordering;
 
@@ -141,7 +141,7 @@ pub(crate) fn prune_then_check_liveness(
 
 /// `Error::Unsupported` if the table's authority does not apply updates and deletes (checked
 /// at operation time, so nothing reaches the commit).
-fn unsupported(authority: &dyn Authority, t: TableId, op: &str) -> Result<()> {
+fn unsupported(authority: &dyn ApplySink, t: TableId, op: &str) -> Result<()> {
     if authority.supports_updates() {
         return Ok(());
     }
@@ -327,7 +327,7 @@ impl<'e> Txn<'e> {
         let result = f();
         let lower = match table {
             Some(t) if cfg!(debug_assertions) && result.is_ok() => {
-                self.engine.authority(t).map(|a| a.coverage().lower)
+                self.engine.table(t).map(|a| a.reader.lower())
             }
             _ => None,
         };
@@ -374,7 +374,7 @@ impl<'e> Txn<'e> {
     }
 
     /// One chunk of the snapshot's committed rows in `RowId` order: the rows of at most `max`
-    /// row chains after `after` ([`Authority::scan_chunk`]; `resume_after` continues it). For
+    /// row chains after `after` (the table's chunked scan; `resume_after` continues it). For
     /// bounded `RowId` range reads of large tables (Phase 13b item 8); unlike [`Txn::scan`] it
     /// does not overlay this transaction's own writes, so a transaction that wrote `t` gets
     /// `Error::Unsupported`.
@@ -388,7 +388,7 @@ impl<'e> Txn<'e> {
     /// # Errors
     ///
     /// `Unsupported` for `max == 0` (a chunk of no chains could not tell where to resume) and
-    /// for a table this transaction wrote; as [`Authority::scan_chunk`] otherwise.
+    /// for a table this transaction wrote; a storage read error otherwise.
     ///
     /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
     pub fn scan_chunk(
@@ -412,7 +412,9 @@ impl<'e> Txn<'e> {
         let max = max.min(self.engine.work_batch());
         self.guarded(Some(t), || {
             let (conform, authority) = self.resolve(t, |def| Ok(Conformer::of(def)))?;
-            let mut chunk = authority.scan_chunk(self.snapshot.read_ts, after, max)?;
+            let mut chunk = authority
+                .reader
+                .scan_chunk(self.snapshot.read_ts, after, max)?;
             conform.in_place(&mut chunk.rows);
             Ok(chunk)
         })
@@ -561,23 +563,27 @@ impl<'e> Txn<'e> {
     }
 
     /// Resolves table `t` in the snapshot's catalog under one store read hold: runs `f` on its
-    /// definition (catalog work only) and clones its authority. The store lock is released
+    /// definition (catalog work only) and clones its table handle. The store lock is released
     /// before any row work (Phase 8 spec, "Catalog and tables").
     fn resolve<R>(
         &self,
         t: TableId,
         f: impl FnOnce(&nexdb_core::TableDef) -> Result<R>,
-    ) -> Result<(R, Arc<dyn Authority>)> {
+    ) -> Result<(R, Arc<Table>)> {
         let store = self.engine.store_read();
         let def = store.catalog.table_def(self.snapshot.catalog_version, t)?;
         let r = f(def)?;
-        Ok((r, store.authority(t).clone()))
+        Ok((r, store.table(t).clone()))
     }
 
-    /// The authority of a table already resolved in the snapshot's catalog (tables are never
-    /// dropped).
-    pub(crate) fn authority_of(&self, t: TableId) -> Arc<dyn Authority> {
-        self.engine.store_read().authority(t).clone()
+    /// A table already resolved in the snapshot's catalog (tables are never dropped).
+    pub(crate) fn authority_of(&self, t: TableId) -> Arc<Table> {
+        self.engine.store_read().table(t).clone()
+    }
+
+    /// The reads of a table already resolved in the snapshot's catalog.
+    pub(crate) fn reader_of(&self, t: TableId) -> Arc<dyn TableReader> {
+        self.authority_of(t).reader.clone()
     }
 
     /// Phase 16: what turns committed rows (stored under any definition of `t`) into rows of
@@ -592,7 +598,7 @@ impl<'e> Txn<'e> {
     /// The overlaid row with this id.
     fn overlaid(
         &self,
-        authority: &dyn Authority,
+        authority: &dyn TableReader,
         t: TableId,
         id: RowId,
         conform: &Conformer,
@@ -610,7 +616,7 @@ impl<'e> Txn<'e> {
     /// insert.
     fn overlaid_with_prev(
         &self,
-        authority: &dyn Authority,
+        authority: &dyn TableReader,
         t: TableId,
         id: RowId,
     ) -> Result<Option<(Row, Option<u32>)>> {
@@ -634,7 +640,7 @@ impl<'e> Txn<'e> {
     /// it. At most one row holds a key in the overlaid view; the lowest `RowId` wins, as in P0.
     fn overlaid_by_key(
         &self,
-        authority: &dyn Authority,
+        authority: &dyn TableReader,
         t: TableId,
         pk: ColumnId,
         key: &Value,
@@ -667,34 +673,31 @@ impl<'e> Txn<'e> {
     /// (ADR 0019), as the snapshot's definition reads them.
     pub(crate) fn scan_committed(
         &self,
-        authority: &dyn Authority,
+        authority: &dyn TableReader,
         t: TableId,
     ) -> Result<Vec<(RowId, Row)>> {
         let conform = self.conformer(t)?;
-        let rows = crate::authority::scan_in_chunks(
-            authority,
-            self.snapshot.read_ts,
-            self.engine.work_batch(),
-        )?;
+        let rows =
+            crate::table::read_all(authority, self.snapshot.read_ts, self.engine.work_batch())?;
         Ok(conform.rows(rows))
     }
 
     /// The overlaid row with this id.
     fn get_unguarded(&self, t: TableId, id: RowId) -> Result<Option<Row>> {
         let (conform, authority) = self.resolve(t, |def| Ok(Conformer::of(def)))?;
-        self.overlaid(&*authority, t, id, &conform)
+        self.overlaid(&*authority.reader, t, id, &conform)
     }
 
     /// The overlaid row with this primary key.
     fn get_by_pk_unguarded(&self, t: TableId, key: &Value) -> Result<Option<(RowId, Row)>> {
         let (pk, authority) = self.resolve(t, |def| Ok(def.primary_key))?;
-        self.overlaid_by_key(&*authority, t, pk, key)
+        self.overlaid_by_key(&*authority.reader, t, pk, key)
     }
 
     /// The overlaid view of a table, in `RowId` order.
     fn scan_unguarded(&self, t: TableId) -> Result<Vec<(RowId, Row)>> {
         let ((), authority) = self.resolve(t, |_| Ok(()))?;
-        let committed = self.scan_committed(&*authority, t)?;
+        let committed = self.scan_committed(&*authority.reader, t)?;
         Ok(overlay(committed, &self.writes, t, |_| true))
     }
 
@@ -710,7 +713,10 @@ impl<'e> Txn<'e> {
         filter: Option<&ValueRange>,
     ) -> Result<Batch> {
         let (def, authority) = self.resolve(t, |def| Ok(def.clone()))?;
-        let mut scan = authority.column_scan(self.snapshot.read_ts, &def, columns, filter)?;
+        let mut scan =
+            authority
+                .reader
+                .column_scan(self.snapshot.read_ts, &def, columns, filter)?;
         let types: Vec<_> = columns
             .iter()
             .map(|c| def.columns[c.index()].data_type)
@@ -781,9 +787,11 @@ impl<'e> Txn<'e> {
         if range.is_empty() {
             return Ok(Vec::new());
         }
-        let committed = self
-            .conformer(t)?
-            .rows(authority.scan_key_range(self.snapshot.read_ts, range)?);
+        let committed = self.conformer(t)?.rows(
+            authority
+                .reader
+                .scan_key_range(self.snapshot.read_ts, range)?,
+        );
         let mut rows = overlay(committed, &self.writes, t, |row| {
             // slot: primary key
             range.contains(&row.values()[pk])
@@ -800,14 +808,14 @@ impl<'e> Txn<'e> {
         let checked = self.insert_check(t, &row);
         self.pin.check_live()?; // the read guard's leave, before anything is buffered
         let authority = checked?;
-        let id = RowId::new(PartitionId::ZERO, authority.allocate_sequence());
+        let id = RowId::new(PartitionId::ZERO, authority.sink.allocate_sequence());
         self.writes.insert((t, id), WriteOp::Insert(row));
         Ok(id)
     }
 
     /// The checks of [`Txn::insert`]: catalog, row, then uniqueness at the snapshot through
     /// `key_owner` (ADR 0017) and the own writes.
-    fn insert_check(&self, t: TableId, row: &Row) -> Result<Arc<dyn Authority>> {
+    fn insert_check(&self, t: TableId, row: &Row) -> Result<Arc<Table>> {
         let (pk, authority) = self.resolve(t, |def| {
             def.check_row(row)?;
             Ok(def.primary_key)
@@ -815,6 +823,7 @@ impl<'e> Txn<'e> {
         // slot: primary key
         let key = &row.values()[pk.index()];
         let committed = authority
+            .reader
             .key_owner(self.snapshot.read_ts, key)?
             .filter(|id| !self.writes.contains_key(&(t, *id)))
             .filter(|_| !self.engine.config.test.break_uniqueness);
@@ -853,8 +862,8 @@ impl<'e> Txn<'e> {
         // The row check runs under the catalog hold; its error comes after `RowNotFound`.
         let ((pk, checked), authority) =
             self.resolve(t, |def| Ok((def.primary_key.index(), def.check_row(row))))?;
-        unsupported(&*authority, t, "update")?;
-        let Some((current, prev_len)) = self.overlaid_with_prev(&*authority, t, id)? else {
+        unsupported(&*authority.sink, t, "update")?;
+        let Some((current, prev_len)) = self.overlaid_with_prev(&*authority.reader, t, id)? else {
             return Err(Error::RowNotFound { table: t, row: id });
         };
         checked?;
@@ -886,8 +895,8 @@ impl<'e> Txn<'e> {
     /// committed version's length (`None`: the transaction's own insert).
     fn delete_check(&self, t: TableId, id: RowId) -> Result<(Value, Option<u32>)> {
         let (pk, authority) = self.resolve(t, |def| Ok(def.primary_key.index()))?;
-        unsupported(&*authority, t, "delete")?;
-        let Some((current, prev_len)) = self.overlaid_with_prev(&*authority, t, id)? else {
+        unsupported(&*authority.sink, t, "delete")?;
+        let Some((current, prev_len)) = self.overlaid_with_prev(&*authority.reader, t, id)? else {
             return Err(Error::RowNotFound { table: t, row: id });
         };
         // slot: primary key
@@ -930,7 +939,7 @@ impl<'e> Txn<'e> {
         // Authority reads are allowed here, and report no work (Phase 10 spec).
         let _cross_check = crate::locks::enter_cross_check();
         let read_ts = self.snapshot.read_ts;
-        let authorities: BTreeMap<TableId, Arc<dyn Authority>> = self
+        let authorities: BTreeMap<TableId, Arc<Table>> = self
             .writes
             .keys()
             .map(|(t, _)| (*t, self.authority_of(*t)))
@@ -944,11 +953,11 @@ impl<'e> Txn<'e> {
                 // A read error cannot answer the reclaimed check (the commit itself does not
                 // depend on it).
                 if verdict.reclaimed.is_none()
-                    && matches!(authorities[t].get(read_ts, *id), Ok(None))
+                    && matches!(authorities[t].reader.get(read_ts, *id), Ok(None))
                 {
                     verdict.reclaimed = Some(*id);
                 }
-                match authorities[t].changed_after(*id, read_ts) {
+                match authorities[t].probe.changed_after(*id, read_ts) {
                     None => {
                         verdict.p0 = None;
                         return verdict;
@@ -969,7 +978,7 @@ impl<'e> Txn<'e> {
             .map(|(((t, _), _), key)| (*t, key))
             .collect();
         for (t, key) in inserted {
-            match authorities[&t].key_changed_after(key, read_ts) {
+            match authorities[&t].probe.key_changed_after(key, read_ts) {
                 None => {
                     verdict.p0 = None;
                     return verdict;
@@ -1084,7 +1093,7 @@ impl<'e> Txn<'e> {
     }
 
     /// Pipeline phase 1, outside the commit section: the liveness check, each written table's
-    /// admission check ([`Authority::admit_write`]), the liveness check again (an admission
+    /// admission check ([`ApplySink::admit_write`]), the liveness check again (an admission
     /// may wait, item 6's write stall: a transaction that expired meanwhile fails before it
     /// queues for the commit mutex; the commit section checks once more), then the record's
     /// mutations and each write's key (at the snapshot's catalog version, which the
@@ -1102,7 +1111,7 @@ impl<'e> Txn<'e> {
         self.enter()?;
         let tables: BTreeSet<TableId> = self.writes.keys().map(|(t, _)| *t).collect();
         for t in tables {
-            self.authority_of(t).admit_write()?;
+            self.authority_of(t).sink.admit_write()?;
             // Phase 13b: the write stall (and, without an executor, its bounded help).
             self.engine.admit_lsm_write(t)?;
         }
@@ -1308,6 +1317,7 @@ mod loom_tests {
     use crate::reference::RefAuthority;
     use crate::registry::SnapshotRegistry;
     use crate::sync::{AtomicU64, Mutex};
+    use crate::table::Gc;
     use nexdb_core::{ColumnDef, DataType, TableDef};
     use std::time::Duration;
 
@@ -1383,7 +1393,7 @@ mod loom_tests {
             });
             let read = || -> Result<Vec<(RowId, Row)>> {
                 pin.check_live()?; // enter
-                let rows = crate::authority::scan_in_chunks(&*authority, Timestamp::new(2), 1)?;
+                let rows = crate::table::read_all(&*authority, Timestamp::new(2), 1)?;
                 pin.check_live()?; // leave
                 Ok(rows)
             };

@@ -72,7 +72,7 @@ impl EngineInner {
 
     /// Number of keys in a table's key index (tests and measurements).
     pub fn key_index_len(&self, table: TableId) -> usize {
-        self.authority(table).map_or(0, |a| a.key_count())
+        self.table(table).map_or(0, |t| t.probe.key_count())
     }
 
     /// The latest committed version of every live row with its commit timestamp, at
@@ -85,7 +85,7 @@ impl EngineInner {
         &self,
         table: TableId,
     ) -> Result<Vec<(nexdb_core::RowId, Timestamp, nexdb_core::Row)>> {
-        let Some(authority) = self.authority(table) else {
+        let Some(t) = self.table(table) else {
             return Ok(Vec::new());
         };
         // A read-only pin keeps the snapshot readable between chunks: an unpinned chunked scan
@@ -99,7 +99,7 @@ impl EngineInner {
         let mut rows = Vec::new();
         let mut after = None;
         loop {
-            let chunk = authority.scan_chunk(pin.ts(), after, self.work_batch())?;
+            let chunk = t.reader.scan_chunk(pin.ts(), after, self.work_batch())?;
             rows.extend(chunk.rows);
             match chunk.resume_after {
                 Some(id) => after = Some(id),
@@ -110,6 +110,6 @@ impl EngineInner {
 
     /// Number of versions held for a table (tests and measurements).
     pub fn version_count(&self, table: TableId) -> usize {
-        self.authority(table).map_or(0, |a| a.version_count())
+        self.table(table).map_or(0, |t| t.probe.version_count())
     }
 }

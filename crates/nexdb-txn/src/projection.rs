@@ -508,7 +508,11 @@ impl EngineInner {
         #[allow(clippy::disallowed_methods)] // Phase 10 spec, "Clock seam": build_nanos only
         let started = std::time::Instant::now();
         let def = &shared.def;
-        let authority = self.authority(def.table).expect("projected table exists");
+        let authority = self
+            .table(def.table)
+            .expect("projected table exists")
+            .reader
+            .clone();
         // Phase 14 item 1: rows stream into the builder chunk by chunk (no row set in memory:
         // the transient heap is one chunk, one projected row and the builder's open block).
         let mut builder = Segment::builder(ts, &shared.types, self.config.block_rows);
@@ -1119,7 +1123,7 @@ impl Txn<'_> {
     ) -> Result<Batch> {
         let (def, types, position) = self.projection_query(p, filter)?;
         let rows: Vec<(RowId, Vec<Value>)> = self
-            .scan_committed(&*self.authority_of(def.table), def.table)?
+            .scan_committed(&*self.reader_of(def.table), def.table)?
             .into_iter()
             .map(|(id, row)| (id, project(&def.columns, &row)))
             .filter(|(_, values)| {

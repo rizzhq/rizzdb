@@ -105,7 +105,7 @@ impl EngineInner {
             change: CatalogChange::CreateTable(def.clone()),
         });
         section.push_history(&published);
-        let TableAuthority { authority, lsm } = Self::new_authority(
+        let TableAuthority { table, lsm } = Self::new_authority(
             &self.config,
             &self.locks,
             &self.lsm_env,
@@ -136,7 +136,7 @@ impl EngineInner {
                         version,
                         def,
                     },
-                    authority,
+                    table,
                 );
             },
             || {
@@ -301,7 +301,7 @@ impl EngineInner {
             return Err(Error::Poisoned);
         }
         let commit_ts = section.durable.meta().visible_ts.next();
-        let (def, version, authority) = {
+        let (def, version, table_handle) = {
             let store = self.store_read();
             let latest = store.catalog.latest_catalog_version();
             let current = store.catalog.table_def(latest, table)?;
@@ -335,7 +335,7 @@ impl EngineInner {
             }
             let version = latest.next();
             let def = current.evolve(&change, commit_ts, version.get())?;
-            (def, version, store.authority(table).clone())
+            (def, version, store.table(table).clone())
         };
         let record = Record::Catalog(CatalogRecord {
             commit_ts,
@@ -359,7 +359,7 @@ impl EngineInner {
                 });
             },
             || {
-                authority.schema_changed(&def, commit_ts);
+                table_handle.sink.schema_changed(&def, commit_ts);
                 section.sync.advance(commit_ts);
                 section.publish(&record);
             },

@@ -11,13 +11,14 @@ use nexdb_core::{
 use nexdb_log::{MutationOp, RowMutation};
 
 use crate::authority::{
-    Applied, Authority, CheckpointTicket, ComponentEdit, ComponentFiles, DurableComponent, Prev,
+    Applied, CheckpointTicket, ComponentEdit, ComponentFiles, FullStateDurability, Prev,
     RetainedBatch, RetainedValues, TableComponent, assert_outside_commit_section, retained_cost,
     write_full_state,
 };
 use crate::locks::{LockClass, LockStats, WORK_BOUND};
 use crate::store::{GcStats, PruneStep};
 use crate::sync::{AtomicU64, Ordering, RwLock};
+use crate::table::{ApplySink, DurableComponent, Gc, TableProbe, TableReader, latest_rows};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Version {
@@ -254,7 +255,7 @@ impl Versions {
     }
 }
 
-/// The P0 version map as an [`Authority`].
+/// The P0 version map as a table storage (ADR 0024 traits).
 #[derive(Debug)]
 pub(crate) struct RefAuthority {
     def: TableDef,
@@ -270,7 +271,7 @@ pub(crate) struct RefAuthority {
     /// `created_at` (the table file's header).
     created_at: Timestamp,
     /// The installed component and dirty tracking (Phase 13a).
-    durable: DurableComponent,
+    durable: FullStateDurability,
     versions: RwLock<Versions>,
 }
 
@@ -292,7 +293,7 @@ impl RefAuthority {
             batch: WORK_BOUND,
             apply_checks: true,
             created_at,
-            durable: DurableComponent::default(),
+            durable: FullStateDurability::default(),
             versions: RwLock::new(Versions {
                 lower: created_at,
                 applied_through: created_at,
@@ -314,7 +315,7 @@ impl RefAuthority {
 
     /// The authority's last installed component (`None`: no manifest entry yet).
     pub(crate) fn with_component(mut self, component: Option<TableComponent>) -> Self {
-        self.durable = DurableComponent::new(component);
+        self.durable = FullStateDurability::new(component);
         self
     }
 
@@ -358,7 +359,7 @@ impl RefAuthority {
         self
     }
 
-    /// One chunk of [`Authority::scan_key_range`]: walks at most `max` keys of `range` after
+    /// One chunk of [`TableReader::scan_key_range`]: walks at most `max` keys of `range` after
     /// `after` (exclusive) under one read hold; returns the visible rows and, if keys may
     /// remain, the last key walked.
     pub(crate) fn key_range_chunk(
@@ -398,7 +399,7 @@ impl RefAuthority {
 
 #[cfg(test)]
 impl RefAuthority {
-    /// **Tests:** [`Authority::apply`] with each mutation's `prev` read from the chains (what
+    /// **Tests:** [`ApplySink::apply`] with each mutation's `prev` read from the chains (what
     /// `Txn::prepare` computes from the transaction's reads).
     pub(crate) fn apply_rows(&self, commit_ts: Timestamp, mutations: &[&RowMutation]) {
         let prevs: Vec<Option<(u32, Value)>> = {
@@ -456,64 +457,9 @@ impl RefAuthority {
     }
 }
 
-impl Authority for RefAuthority {
-    fn coverage(&self) -> SnapshotInterval {
-        self.locks
-            .read(&self.versions, LockClass::Authority)
-            .coverage()
-    }
-
-    fn allocate_sequence(&self) -> u64 {
-        self.next_sequence.fetch_add(1, Ordering::Relaxed)
-    }
-
-    fn supports_updates(&self) -> bool {
-        true
-    }
-
-    fn apply(&self, commit_ts: Timestamp, mutations: &[Applied<'_>]) {
-        let mut v = self.locks.write(&self.versions, LockClass::Authority);
-        debug_assert!(commit_ts > v.applied_through, "commits apply in order");
-        v.applied_through = commit_ts;
-        if !mutations.is_empty() {
-            self.durable.note_mutation(commit_ts);
-        }
-        for applied in mutations {
-            let m = applied.mutation;
-            debug_assert_eq!(m.table, self.def.id, "mutation of another table");
-            // Replay raises the counter above every replayed `RowId` (ADR 0018); at runtime
-            // the sequence was allocated here, so this changes nothing.
-            self.next_sequence
-                .fetch_max(m.row_id.sequence + 1, Ordering::Relaxed);
-            if cfg!(debug_assertions) && self.apply_checks {
-                v.check_record_rules(&self.def, m, applied.prev);
-            }
-            let row = match &m.op {
-                MutationOp::Put(row) => {
-                    let key = self.def.key_of(row).clone();
-                    v.keys.entry(key).or_default().insert(m.row_id);
-                    Some(row.clone())
-                }
-                MutationOp::Delete => None,
-            };
-            let new = size(row.as_ref());
-            let chain = v.rows.entry(m.row_id).or_default();
-            // An update or delete supersedes the row's live version (a `RowId` is never
-            // reused after a delete, so the previous version is a row).
-            let previous = chain.back().map(|p| size(p.row.as_ref()));
-            chain.push_back(Version { commit_ts, row });
-            v.version_count += 1;
-            v.live_bytes += new;
-            if let Some(previous) = previous {
-                v.live_bytes -= previous;
-                let cum = v.changes.back().map_or(v.popped_cum, |c| c.cum) + previous;
-                v.changes.push_back(Change {
-                    commit_ts,
-                    row: m.row_id,
-                    cum,
-                });
-            }
-        }
+impl TableReader for RefAuthority {
+    fn lower(&self) -> Timestamp {
+        self.locks.read(&self.versions, LockClass::Authority).lower
     }
 
     fn get(&self, ts: Timestamp, id: RowId) -> Result<Option<Row>> {
@@ -585,7 +531,115 @@ impl Authority for RefAuthority {
             }
         }
     }
+}
 
+impl ApplySink for RefAuthority {
+    fn allocate_sequence(&self) -> u64 {
+        self.next_sequence.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn supports_updates(&self) -> bool {
+        true
+    }
+
+    fn apply(&self, commit_ts: Timestamp, mutations: &[Applied<'_>]) {
+        let mut v = self.locks.write(&self.versions, LockClass::Authority);
+        debug_assert!(commit_ts > v.applied_through, "commits apply in order");
+        v.applied_through = commit_ts;
+        if !mutations.is_empty() {
+            self.durable.note_mutation(commit_ts);
+        }
+        for applied in mutations {
+            let m = applied.mutation;
+            debug_assert_eq!(m.table, self.def.id, "mutation of another table");
+            // Replay raises the counter above every replayed `RowId` (ADR 0018); at runtime
+            // the sequence was allocated here, so this changes nothing.
+            self.next_sequence
+                .fetch_max(m.row_id.sequence + 1, Ordering::Relaxed);
+            if cfg!(debug_assertions) && self.apply_checks {
+                v.check_record_rules(&self.def, m, applied.prev);
+            }
+            let row = match &m.op {
+                MutationOp::Put(row) => {
+                    let key = self.def.key_of(row).clone();
+                    v.keys.entry(key).or_default().insert(m.row_id);
+                    Some(row.clone())
+                }
+                MutationOp::Delete => None,
+            };
+            let new = size(row.as_ref());
+            let chain = v.rows.entry(m.row_id).or_default();
+            // An update or delete supersedes the row's live version (a `RowId` is never
+            // reused after a delete, so the previous version is a row).
+            let previous = chain.back().map(|p| size(p.row.as_ref()));
+            chain.push_back(Version { commit_ts, row });
+            v.version_count += 1;
+            v.live_bytes += new;
+            if let Some(previous) = previous {
+                v.live_bytes -= previous;
+                let cum = v.changes.back().map_or(v.popped_cum, |c| c.cum) + previous;
+                v.changes.push_back(Change {
+                    commit_ts,
+                    row: m.row_id,
+                    cum,
+                });
+            }
+        }
+    }
+
+    fn applied_through(&self) -> Timestamp {
+        self.locks
+            .read(&self.versions, LockClass::Authority)
+            .applied_through
+    }
+}
+
+impl DurableComponent for RefAuthority {
+    fn component(&self) -> Option<TableComponent> {
+        self.durable.component()
+    }
+
+    fn needs_write(&self) -> bool {
+        self.durable.needs_write()
+    }
+
+    fn begin_checkpoint(&self, ts: Timestamp, next_sequence: u64) -> CheckpointTicket {
+        self.durable.begin_checkpoint(ts, next_sequence)
+    }
+
+    fn write_checkpoint(
+        &self,
+        ticket: &CheckpointTicket,
+        pin_ts: Timestamp,
+        files: &mut ComponentFiles<'_>,
+    ) -> Result<ComponentEdit> {
+        write_full_state(
+            self,
+            &self.def,
+            self.created_at,
+            ticket,
+            pin_ts,
+            self.batch,
+            files,
+        )
+    }
+
+    fn installed(&self, entry: &TableComponent) {
+        self.durable.installed(entry);
+    }
+
+    fn end_replay(&self, visible_ts: Timestamp) {
+        let mut v = self.locks.write(&self.versions, LockClass::Authority);
+        debug_assert!(
+            v.applied_through <= visible_ts,
+            "replay ends at the last record"
+        );
+        v.lower = visible_ts;
+        v.applied_through = visible_ts;
+    }
+}
+
+impl Gc for RefAuthority {
     fn prune(&self, horizon: Timestamp, max: usize) -> PruneStep {
         let mut guard = self.locks.write(&self.versions, LockClass::Authority);
         let v = &mut **guard;
@@ -685,50 +739,9 @@ impl Authority for RefAuthority {
         v.work(work); // retained versions walked (ADR 0019)
         Ok(batch)
     }
+}
 
-    fn component(&self) -> Option<TableComponent> {
-        self.durable.component()
-    }
-
-    fn needs_write(&self) -> bool {
-        self.durable.needs_write()
-    }
-
-    fn begin_checkpoint(&self, ts: Timestamp, next_sequence: u64) -> CheckpointTicket {
-        self.durable.begin_checkpoint(ts, next_sequence)
-    }
-
-    fn write_checkpoint(
-        &self,
-        ticket: &CheckpointTicket,
-        pin_ts: Timestamp,
-        files: &mut ComponentFiles<'_>,
-    ) -> Result<ComponentEdit> {
-        write_full_state(
-            self,
-            &self.def,
-            self.created_at,
-            ticket,
-            pin_ts,
-            self.batch,
-            files,
-        )
-    }
-
-    fn installed(&self, entry: &TableComponent) {
-        self.durable.installed(entry);
-    }
-
-    fn end_replay(&self, visible_ts: Timestamp) {
-        let mut v = self.locks.write(&self.versions, LockClass::Authority);
-        debug_assert!(
-            v.applied_through <= visible_ts,
-            "replay ends at the last record"
-        );
-        v.lower = visible_ts;
-        v.applied_through = visible_ts;
-    }
-
+impl TableProbe for RefAuthority {
     fn version_count(&self) -> usize {
         self.locks
             .read(&self.versions, LockClass::Authority)
@@ -740,6 +753,10 @@ impl Authority for RefAuthority {
             .read(&self.versions, LockClass::Authority)
             .keys
             .len()
+    }
+
+    fn latest(&self) -> Result<Vec<(RowId, Timestamp, Row)>> {
+        latest_rows(self, self.applied_through())
     }
 
     fn changed_after(&self, id: RowId, ts: Timestamp) -> Option<bool> {
@@ -765,7 +782,7 @@ impl Authority for RefAuthority {
 #[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
-    use crate::authority::scan_in_chunks;
+
     use nexdb_core::{ColumnDef, ColumnId, DataType, PartitionId, TableId};
     use proptest::prelude::*;
     use rand::{Rng, SeedableRng};
@@ -817,7 +834,7 @@ mod tests {
 
         /// The same commit applied to several authorities with equal histories.
         pub fn commit_to(&mut self, authorities: &[&RefAuthority]) {
-            let ts = authorities[0].coverage().upper.next();
+            let ts = crate::table::coverage_of(authorities[0]).upper.next();
             let mut mutations: BTreeMap<RowId, MutationOp> = BTreeMap::new();
             for _ in 0..self.rng.random_range(1..=3) {
                 let k = self.rng.random_range(0..12i64);
@@ -917,14 +934,14 @@ mod tests {
             for _ in 0..30 {
                 h.commit(&a);
             }
-            let t = a.coverage().upper;
-            let lower = h.rng.random_range(a.coverage().lower.get()..=t.get());
+            let t = crate::table::coverage_of(&a).upper;
+            let lower = h.rng.random_range(crate::table::coverage_of(&a).lower.get()..=t.get());
             a.prune(Timestamp::new(lower), 2);
             let range = KeyRange {
                 lower: Bound::Included(Value::Int64(h.rng.random_range(0..6))),
                 upper: Bound::Excluded(Value::Int64(h.rng.random_range(6..13))),
             };
-            let expected = scan_in_chunks(&a, t, usize::MAX).unwrap();
+            let expected = crate::table::read_all(&a, t, usize::MAX).unwrap();
             let expected_range = a.key_range_chunk(t, &range, None, usize::MAX).0;
             prop_assert_eq!(expected_range.clone(), a.scan_key_range(t, &range).unwrap());
 
@@ -932,7 +949,7 @@ mod tests {
                 for _ in 0..h.rng.random_range(0..3) {
                     h.commit(&a);
                 }
-                let c = a.coverage();
+                let c = crate::table::coverage_of(&a);
                 let horizon = h.rng.random_range(c.lower.get()..=t.get());
                 a.prune(Timestamp::new(horizon), 2);
             };
@@ -960,7 +977,7 @@ mod tests {
             }
             prop_assert_eq!(rows, expected_range);
             prop_assert_eq!(a.version_count(), versions_walked(&a));
-            let live = a.key_range_chunk(a.coverage().upper, &all_keys(), None, usize::MAX).0;
+            let live = a.key_range_chunk(crate::table::coverage_of(&a).upper, &all_keys(), None, usize::MAX).0;
             let mut latest: Vec<(RowId, Row)> =
                 a.latest().unwrap().into_iter().map(|(id, _, row)| (id, row)).collect();
             latest.sort_by(|x, y| x.1.values()[0].cmp(&y.1.values()[0]));
@@ -978,7 +995,7 @@ mod tests {
                 for _ in 0..h.rng.random_range(0..15) {
                     h.commit_to(&[&a, &oracle]);
                 }
-                let c = a.coverage();
+                let c = crate::table::coverage_of(&a);
                 let horizon = Timestamp::new(h.rng.random_range(c.lower.get()..=c.upper.get()));
                 let full = oracle.prune_full(horizon);
                 let (mut versions, mut rows) = (0, 0);
@@ -989,8 +1006,8 @@ mod tests {
                     for ts in horizon.get()..=c.upper.get() {
                         let ts = Timestamp::new(ts);
                         prop_assert_eq!(
-                            scan_in_chunks(&a, ts, usize::MAX),
-                            scan_in_chunks(&oracle, ts, usize::MAX),
+                            crate::table::read_all(&a, ts, usize::MAX),
+                            crate::table::read_all(&oracle, ts, usize::MAX),
                             "read at {} during a pass at {}", ts, horizon
                         );
                     }
@@ -1000,7 +1017,7 @@ mod tests {
                 }
                 prop_assert_eq!((versions, rows), (full.versions_removed, full.rows_removed));
                 prop_assert_eq!(a.maps(), oracle.maps(), "complete pass at {}", horizon);
-                prop_assert_eq!(a.coverage(), oracle.coverage());
+                prop_assert_eq!(crate::table::coverage_of(&a), crate::table::coverage_of(&oracle));
                 prop_assert_eq!(a.version_count(), versions_walked(&a));
                 prop_assert_eq!(a.live_bytes(), h.live_bytes(&a));
             }
@@ -1016,7 +1033,7 @@ mod tests {
                 for _ in 0..h.rng.random_range(0..10) {
                     h.commit(&a);
                 }
-                let c = a.coverage();
+                let c = crate::table::coverage_of(&a);
                 for _ in 0..5 {
                     let version = h.rng.random_range(c.lower.get()..=c.upper.get());
                     let conflict = h.rng.random_range(version..=c.upper.get());
@@ -1045,11 +1062,11 @@ mod tests {
             for _ in 0..40 {
                 h.commit(&a);
                 if h.rng.random_bool(0.2) {
-                    let c = a.coverage();
+                    let c = crate::table::coverage_of(&a);
                     a.prune(Timestamp::new(h.rng.random_range(c.lower.get()..=c.upper.get())), 2);
                 }
             }
-            let c = a.coverage();
+            let c = crate::table::coverage_of(&a);
             for ts in c.lower.get()..=c.upper.get() {
                 let ts = Timestamp::new(ts);
                 for k in 0..12 {

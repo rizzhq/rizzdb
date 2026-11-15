@@ -52,14 +52,16 @@ use nexdb_lsm::{
 };
 
 use crate::authority::{
-    Applied, Authority, CheckpointTicket, ComponentEdit, ComponentFiles, RetainedBatch,
-    RetainedValues, TableComponent, assert_outside_commit_section, lock_manifest, retained_cost,
+    Applied, CheckpointTicket, ComponentEdit, ComponentFiles, RetainedBatch, RetainedValues,
+    TableComponent, assert_outside_commit_section, lock_manifest, retained_cost,
 };
 use crate::clock::{Clock, MonoTime};
 use crate::locks::{LockClass, LockStats, WORK_BOUND, rank};
 use crate::storage::{StorageCounters, StorageProgress};
 use crate::store::{GcStats, PruneStep};
 use crate::sync::{AtomicBool, AtomicU64, Mutex, Ordering};
+#[allow(unused_imports)] // Phase 21 item 1a: the blanket implementations' methods
+use crate::table::{ApplySink, DurableComponent, Gc, TableProbe, TableReader};
 
 mod colscan;
 pub(crate) mod publish;
@@ -2238,7 +2240,7 @@ impl LsmAuthority {
     }
 }
 
-impl Authority for LsmAuthority {
+impl crate::authority::Authority for LsmAuthority {
     /// Phase 15: the columnar merge over the memtables and runs of one root (`colscan`), for
     /// column-format runs and 13b entries runs alike.
     fn column_scan<'a>(

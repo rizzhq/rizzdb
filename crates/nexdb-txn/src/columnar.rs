@@ -1,5 +1,5 @@
 //! The append-only columnar **test** authority (Phase 8 spec, "Columnar test authority"): a
-//! second [`Authority`] implementation that validates the trait. Selected per table by
+//! second table-storage implementation that validates the traits. Selected per table by
 //! `TestHooks::columnar_tables`; test-only and not persisted (recovery must use the same
 //! configuration).
 //!
@@ -19,13 +19,13 @@ use nexdb_core::{
 use nexdb_log::MutationOp;
 
 use crate::authority::{
-    Applied, Authority, CheckpointTicket, ComponentEdit, ComponentFiles, DurableComponent,
-    RetainedBatch, RetainedValues, TableComponent, assert_outside_commit_section, retained_cost,
-    write_full_state,
+    Applied, CheckpointTicket, ComponentEdit, ComponentFiles, FullStateDurability, RetainedBatch,
+    RetainedValues, TableComponent, assert_outside_commit_section, retained_cost, write_full_state,
 };
 use crate::locks::{LockClass, LockStats, WORK_BOUND};
 use crate::store::{GcStats, PruneStep};
 use crate::sync::{AtomicU64, Ordering, RwLock};
+use crate::table::{ApplySink, DurableComponent, Gc, TableProbe, TableReader, latest_rows};
 
 #[derive(Debug)]
 struct Chunks {
@@ -88,7 +88,7 @@ impl Chunks {
     }
 }
 
-/// An insert-only columnar [`Authority`] for tests.
+/// An insert-only columnar table storage for tests.
 #[derive(Debug)]
 pub(crate) struct AppendOnlyColumnar {
     def: TableDef,
@@ -100,7 +100,7 @@ pub(crate) struct AppendOnlyColumnar {
     /// `created_at` (the table file's header).
     created_at: Timestamp,
     /// The installed component and dirty tracking (Phase 13a).
-    durable: DurableComponent,
+    durable: FullStateDurability,
     chunks: RwLock<Chunks>,
 }
 
@@ -131,7 +131,7 @@ impl AppendOnlyColumnar {
             next_sequence: AtomicU64::new(next_sequence),
             batch: WORK_BOUND,
             created_at,
-            durable: DurableComponent::default(),
+            durable: FullStateDurability::default(),
             chunks: RwLock::new(Chunks {
                 lower: created_at,
                 applied_through: created_at,
@@ -155,7 +155,7 @@ impl AppendOnlyColumnar {
 
     /// The authority's last installed component (`None`: no manifest entry yet).
     pub(crate) fn with_component(mut self, component: Option<TableComponent>) -> Self {
-        self.durable = DurableComponent::new(component);
+        self.durable = FullStateDurability::new(component);
         self
     }
 
@@ -182,41 +182,9 @@ impl AppendOnlyColumnar {
     }
 }
 
-impl Authority for AppendOnlyColumnar {
-    fn coverage(&self) -> SnapshotInterval {
-        self.locks
-            .read(&self.chunks, LockClass::Authority)
-            .coverage()
-    }
-
-    fn allocate_sequence(&self) -> u64 {
-        self.next_sequence.fetch_add(1, Ordering::Relaxed)
-    }
-
-    fn supports_updates(&self) -> bool {
-        false
-    }
-
-    fn apply(&self, commit_ts: Timestamp, mutations: &[Applied<'_>]) {
-        let mut c = self.locks.write(&self.chunks, LockClass::Authority);
-        debug_assert!(commit_ts > c.applied_through, "commits apply in order");
-        c.applied_through = commit_ts;
-        if !mutations.is_empty() {
-            self.durable.note_mutation(commit_ts);
-        }
-        for applied in mutations {
-            let m = applied.mutation;
-            debug_assert!(applied.prev.is_none(), "an insert supersedes nothing");
-            // Replay raises the counter above every replayed `RowId` (ADR 0018).
-            self.next_sequence
-                .fetch_max(m.row_id.sequence + 1, Ordering::Relaxed);
-            match &m.op {
-                MutationOp::Put(row) => c.push(&self.def, m.row_id, commit_ts, row),
-                MutationOp::Delete => {
-                    unreachable!("engine bug: a delete reached the append-only authority")
-                }
-            }
-        }
+impl TableReader for AppendOnlyColumnar {
+    fn lower(&self) -> Timestamp {
+        self.locks.read(&self.chunks, LockClass::Authority).lower
     }
 
     fn get(&self, ts: Timestamp, id: RowId) -> Result<Option<Row>> {
@@ -305,7 +273,92 @@ impl Authority for AppendOnlyColumnar {
             }
         }
     }
+}
 
+impl ApplySink for AppendOnlyColumnar {
+    fn allocate_sequence(&self) -> u64 {
+        self.next_sequence.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn supports_updates(&self) -> bool {
+        false
+    }
+
+    fn apply(&self, commit_ts: Timestamp, mutations: &[Applied<'_>]) {
+        let mut c = self.locks.write(&self.chunks, LockClass::Authority);
+        debug_assert!(commit_ts > c.applied_through, "commits apply in order");
+        c.applied_through = commit_ts;
+        if !mutations.is_empty() {
+            self.durable.note_mutation(commit_ts);
+        }
+        for applied in mutations {
+            let m = applied.mutation;
+            debug_assert!(applied.prev.is_none(), "an insert supersedes nothing");
+            // Replay raises the counter above every replayed `RowId` (ADR 0018).
+            self.next_sequence
+                .fetch_max(m.row_id.sequence + 1, Ordering::Relaxed);
+            match &m.op {
+                MutationOp::Put(row) => c.push(&self.def, m.row_id, commit_ts, row),
+                MutationOp::Delete => {
+                    unreachable!("engine bug: a delete reached the append-only authority")
+                }
+            }
+        }
+    }
+
+    fn applied_through(&self) -> Timestamp {
+        self.locks
+            .read(&self.chunks, LockClass::Authority)
+            .applied_through
+    }
+}
+
+impl DurableComponent for AppendOnlyColumnar {
+    fn component(&self) -> Option<TableComponent> {
+        self.durable.component()
+    }
+
+    fn needs_write(&self) -> bool {
+        self.durable.needs_write()
+    }
+
+    fn begin_checkpoint(&self, ts: Timestamp, next_sequence: u64) -> CheckpointTicket {
+        self.durable.begin_checkpoint(ts, next_sequence)
+    }
+
+    fn write_checkpoint(
+        &self,
+        ticket: &CheckpointTicket,
+        pin_ts: Timestamp,
+        files: &mut ComponentFiles<'_>,
+    ) -> Result<ComponentEdit> {
+        write_full_state(
+            self,
+            &self.def,
+            self.created_at,
+            ticket,
+            pin_ts,
+            self.batch,
+            files,
+        )
+    }
+
+    fn installed(&self, entry: &TableComponent) {
+        self.durable.installed(entry);
+    }
+
+    fn end_replay(&self, visible_ts: Timestamp) {
+        let mut c = self.locks.write(&self.chunks, LockClass::Authority);
+        debug_assert!(
+            c.applied_through <= visible_ts,
+            "replay ends at the last record"
+        );
+        c.lower = visible_ts;
+        c.applied_through = visible_ts;
+    }
+}
+
+impl Gc for AppendOnlyColumnar {
     fn prune(&self, horizon: Timestamp, _max: usize) -> PruneStep {
         // No old versions; only the coverage lower bound follows the horizon, as in the
         // reference authority.
@@ -366,50 +419,9 @@ impl Authority for AppendOnlyColumnar {
         c.work(work); // rows (ADR 0019)
         Ok(batch)
     }
+}
 
-    fn component(&self) -> Option<TableComponent> {
-        self.durable.component()
-    }
-
-    fn needs_write(&self) -> bool {
-        self.durable.needs_write()
-    }
-
-    fn begin_checkpoint(&self, ts: Timestamp, next_sequence: u64) -> CheckpointTicket {
-        self.durable.begin_checkpoint(ts, next_sequence)
-    }
-
-    fn write_checkpoint(
-        &self,
-        ticket: &CheckpointTicket,
-        pin_ts: Timestamp,
-        files: &mut ComponentFiles<'_>,
-    ) -> Result<ComponentEdit> {
-        write_full_state(
-            self,
-            &self.def,
-            self.created_at,
-            ticket,
-            pin_ts,
-            self.batch,
-            files,
-        )
-    }
-
-    fn installed(&self, entry: &TableComponent) {
-        self.durable.installed(entry);
-    }
-
-    fn end_replay(&self, visible_ts: Timestamp) {
-        let mut c = self.locks.write(&self.chunks, LockClass::Authority);
-        debug_assert!(
-            c.applied_through <= visible_ts,
-            "replay ends at the last record"
-        );
-        c.lower = visible_ts;
-        c.applied_through = visible_ts;
-    }
-
+impl TableProbe for AppendOnlyColumnar {
     fn version_count(&self) -> usize {
         self.locks
             .read(&self.chunks, LockClass::Authority)
@@ -422,6 +434,10 @@ impl Authority for AppendOnlyColumnar {
             .read(&self.chunks, LockClass::Authority)
             .keys
             .len()
+    }
+
+    fn latest(&self) -> Result<Vec<(RowId, Timestamp, Row)>> {
+        latest_rows(self, self.applied_through())
     }
 }
 
@@ -482,8 +498,14 @@ mod tests {
                 .map(|(id, _)| id.sequence)
                 .collect::<Vec<_>>()
         };
-        assert_eq!(ids(a.scan(Timestamp::new(3)).unwrap()), vec![1]);
-        assert_eq!(ids(a.scan(Timestamp::new(4)).unwrap()), vec![0, 1, 2]);
+        assert_eq!(
+            ids(crate::table::read_all(&a, Timestamp::new(3), WORK_BOUND).unwrap()),
+            vec![1]
+        );
+        assert_eq!(
+            ids(crate::table::read_all(&a, Timestamp::new(4), WORK_BOUND).unwrap()),
+            vec![0, 1, 2]
+        );
         let range = KeyRange {
             lower: std::ops::Bound::Included(Value::Int64(2)),
             upper: std::ops::Bound::Unbounded,
@@ -537,9 +559,9 @@ mod tests {
                 MutationOp::Delete => None,
             }
         );
-        assert_eq!(a.coverage().upper, Timestamp::new(4));
+        assert_eq!(crate::table::coverage_of(&a).upper, Timestamp::new(4));
         assert_eq!(a.prune(Timestamp::new(3), 1).stats.versions_removed, 0);
-        assert_eq!(a.coverage().lower, Timestamp::new(3));
+        assert_eq!(crate::table::coverage_of(&a).lower, Timestamp::new(3));
         assert_eq!((a.version_count(), a.key_count()), (3, 3));
         assert!(!a.supports_updates());
     }

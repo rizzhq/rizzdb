@@ -9,7 +9,7 @@ use nexdb_core::{IndexId, ProjectionId, SnapshotInterval, TableId, Timestamp};
 use nexdb_log::Record;
 
 /// What derived representations (column projections, bitmap indexes) have in common. A
-/// table's authoritative rows follow the same rules through [`crate::Authority`] (Phase 8).
+/// table's authoritative rows follow the same rules through the table traits ([`crate::TableReader`], Phase 8, ADR 0024).
 pub trait Representation {
     /// Snapshots this representation can answer for `table`; `None` if it does not hold it.
     fn coverage(&self, table: TableId) -> Option<SnapshotInterval>;

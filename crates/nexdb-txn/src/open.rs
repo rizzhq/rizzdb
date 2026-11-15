@@ -12,9 +12,9 @@ use crate::reference::RefAuthority;
 use crate::store::{CatalogEntry, IndexEntry, ProjectionEntry, Store};
 use crate::sync::{Arc, AtomicBool, AtomicU64, RwLock};
 use crate::{
-    Authority, CaptureProbeCell, CommitSection, EngineConfig, EngineInner, ProjectionStats, RepId,
-    RetentionCounters, RowStorage, SnapshotRegistry, TableAuthority, anatomy, columnar, conflict,
-    index, loaded, locks, lsm, persist, projection, synchronous, testing,
+    CaptureProbeCell, CommitSection, EngineConfig, EngineInner, ProjectionStats, RepId,
+    RetentionCounters, RowStorage, SnapshotRegistry, Table, TableAuthority, anatomy, columnar,
+    conflict, index, loaded, locks, lsm, persist, projection, synchronous, testing,
 };
 
 /// Phase 15: a manifest component that does not match the catalog's storage of its table.
@@ -58,14 +58,14 @@ impl EngineInner {
             last_mutation,
         } = recovered;
         let mut lsm_tables = std::collections::BTreeMap::new();
-        let mut authorities: std::collections::BTreeMap<TableId, std::sync::Arc<dyn Authority>> =
+        let mut authorities: std::collections::BTreeMap<TableId, std::sync::Arc<Table>> =
             authorities
                 .into_iter()
                 .map(|(id, t)| {
                     if let Some(l) = t.lsm {
                         lsm_tables.insert(id, l);
                     }
-                    (id, t.authority)
+                    (id, t.table)
                 })
                 .collect();
         let meta = durable.meta().clone();
@@ -281,7 +281,7 @@ impl EngineInner {
         next_sequence: u64,
         component: Option<TableComponent>,
     ) -> Result<TableAuthority> {
-        let name = def.name.clone();
+        let (name, id) = (def.name.clone(), def.id);
         let (def, locks) = (def.clone(), locks.clone());
         if def.storage.is_lsm() {
             if config.row_storage == RowStorage::Reference {
@@ -298,37 +298,41 @@ impl EngineInner {
                 )
                 .with_batch(config.test.work_batch),
             );
-            let authority: std::sync::Arc<dyn Authority> = a.clone();
             return Ok(TableAuthority {
-                authority: testing::ReadFaults::wrap(
+                table: std::sync::Arc::new(testing::ReadFaults::wrap(
                     config.test.read_faults.as_ref(),
                     &name,
-                    authority,
-                ),
+                    Table::new(id, a.clone()),
+                )),
                 lsm: Some(a),
             });
         }
-        let authority: std::sync::Arc<dyn Authority> =
-            if config.test.columnar_tables.contains(&def.name) {
+        let table = if config.test.columnar_tables.contains(&def.name) {
+            Table::new(
+                id,
                 std::sync::Arc::new(
                     columnar::AppendOnlyColumnar::new(def, created_at, next_sequence, locks)
                         .with_batch(config.test.work_batch)
                         .with_component(component),
-                )
-            } else {
+                ),
+            )
+        } else {
+            Table::new(
+                id,
                 std::sync::Arc::new(
                     RefAuthority::new(def, created_at, next_sequence, locks)
                         .with_batch(config.test.work_batch)
                         .with_apply_checks(!config.test.break_uniqueness)
                         .with_component(component),
-                )
-            };
+                ),
+            )
+        };
         Ok(TableAuthority {
-            authority: testing::ReadFaults::wrap(
+            table: std::sync::Arc::new(testing::ReadFaults::wrap(
                 config.test.read_faults.as_ref(),
                 &name,
-                authority,
-            ),
+                table,
+            )),
             lsm: None,
         })
     }
@@ -377,13 +381,12 @@ impl EngineInner {
                     )?
                     .with_batch(config.test.work_batch),
                 );
-                let authority: std::sync::Arc<dyn Authority> = a.clone();
                 return Ok(TableAuthority {
-                    authority: testing::ReadFaults::wrap(
+                    table: std::sync::Arc::new(testing::ReadFaults::wrap(
                         config.test.read_faults.as_ref(),
                         &def.name,
-                        authority,
-                    ),
+                        Table::new(def.id, a.clone()),
+                    )),
                     lsm: Some(a),
                 });
             }
@@ -400,29 +403,28 @@ impl EngineInner {
         let load = |load_row: &dyn Fn(nexdb_core::RowId, Timestamp, nexdb_core::Row) -> bool| {
             load_component_rows(&entry, def, created_at, vfs, names, load_row)
         };
-        let authority: std::sync::Arc<dyn Authority> =
-            if config.test.columnar_tables.contains(&def.name) {
-                let a = columnar::AppendOnlyColumnar::new(d, created_at, entry.next_sequence, l)
-                    .with_batch(config.test.work_batch)
-                    .with_component(Some(component.clone()))
-                    .opened_at(at);
-                load(&|id, ts, row| a.load_row(id, ts, row))?;
-                std::sync::Arc::new(a)
-            } else {
-                let a = RefAuthority::new(d, created_at, entry.next_sequence, l)
-                    .with_batch(config.test.work_batch)
-                    .with_apply_checks(!config.test.break_uniqueness)
-                    .with_component(Some(component.clone()))
-                    .opened_at(at);
-                load(&|id, ts, row| a.load_row(id, ts, row))?;
-                std::sync::Arc::new(a)
-            };
+        let table = if config.test.columnar_tables.contains(&def.name) {
+            let a = columnar::AppendOnlyColumnar::new(d, created_at, entry.next_sequence, l)
+                .with_batch(config.test.work_batch)
+                .with_component(Some(component.clone()))
+                .opened_at(at);
+            load(&|id, ts, row| a.load_row(id, ts, row))?;
+            Table::new(def.id, std::sync::Arc::new(a))
+        } else {
+            let a = RefAuthority::new(d, created_at, entry.next_sequence, l)
+                .with_batch(config.test.work_batch)
+                .with_apply_checks(!config.test.break_uniqueness)
+                .with_component(Some(component.clone()))
+                .opened_at(at);
+            load(&|id, ts, row| a.load_row(id, ts, row))?;
+            Table::new(def.id, std::sync::Arc::new(a))
+        };
         Ok(TableAuthority {
-            authority: testing::ReadFaults::wrap(
+            table: std::sync::Arc::new(testing::ReadFaults::wrap(
                 config.test.read_faults.as_ref(),
                 &def.name,
-                authority,
-            ),
+                table,
+            )),
             lsm: None,
         })
     }

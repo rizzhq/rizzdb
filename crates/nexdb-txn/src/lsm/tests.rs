@@ -16,10 +16,14 @@ use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
 use super::*;
-use crate::authority::{Prev, scan_in_chunks};
+use crate::authority::Prev;
 use crate::reference::RefAuthority;
 
 const KEYS: i64 = 12;
+
+/// The table traits the equivalence harness drives on both authorities.
+trait Storage: TableReader + ApplySink + Gc + DurableComponent + TableProbe {}
+impl<T: TableReader + ApplySink + Gc + DurableComponent + TableProbe> Storage for T {}
 
 fn def() -> TableDef {
     TableDef {
@@ -120,7 +124,7 @@ impl Fixture {
     /// `write_checkpoint` for a dirty ticket (its runs are never the checkpoint's files), the
     /// edit applied to the current entry, install, `installed`. Returns the edit.
     fn checkpoint(&self, next_sequence: u64) -> ComponentEdit {
-        let c = self.lsm.coverage().upper;
+        let c = crate::table::coverage_of(&self.lsm).upper;
         let ticket = self.lsm.begin_checkpoint(c, next_sequence);
         let edit = if ticket.dirty {
             let mut files = ComponentFiles::new(&self.manifest, &*self.vfs, None);
@@ -182,12 +186,12 @@ impl Fixture {
 
 /// Applies one commit to both authorities with the `prev`s read from the reference.
 fn commit(
-    authorities: &[&dyn Authority],
+    authorities: &[&dyn Storage],
     reference: &RefAuthority,
     at: Timestamp,
     mutations: &[RowMutation],
 ) {
-    let now = reference.coverage().upper;
+    let now = crate::table::coverage_of(reference).upper;
     let prevs: Vec<Option<(u32, Value)>> = mutations
         .iter()
         .map(|m| {
@@ -227,7 +231,7 @@ fn delete(seq: u64) -> RowMutation {
 
 /// Collects a columnar scan as `(RowId, values)` rows.
 fn column_scan_rows(
-    a: &dyn Authority,
+    a: &dyn Storage,
     t: Timestamp,
     columns: &[ColumnId],
     filter: Option<&nexdb_core::ValueRange>,
@@ -250,14 +254,14 @@ fn column_scan_rows(
 
 /// Phase 15 exit criterion 2 (columnar part, without the overlay): `column_scan` of the
 /// authority equals the projection and filter of the reference's `scan` at `t`.
-fn assert_column_scans_equal(lsm: &dyn Authority, reference: &RefAuthority, t: Timestamp) {
+fn assert_column_scans_equal(lsm: &dyn Storage, reference: &RefAuthority, t: Timestamp) {
     use std::ops::Bound;
     // A chunk of no sequences is refused on both (code review of items 3a–3b).
-    for a in [lsm, reference as &dyn Authority] {
+    for a in [lsm, reference as &dyn Storage] {
         let mut scan = a.column_scan(t, &def(), &[ColumnId::ZERO], None).unwrap();
         assert!(matches!(scan.next_chunk(0), Err(Error::Unsupported { .. })));
     }
-    let all = reference.scan(t).unwrap();
+    let all = crate::table::read_all(reference, t, WORK_BOUND).unwrap();
     let filters = [
         None,
         Some(nexdb_core::ValueRange {
@@ -311,7 +315,7 @@ fn assert_column_scans_equal(lsm: &dyn Authority, reference: &RefAuthority, t: T
 }
 
 /// Every read of exit criterion 2 at `t`, equal on both authorities.
-fn assert_reads_equal(lsm: &dyn Authority, reference: &RefAuthority, t: Timestamp, seqs: u64) {
+fn assert_reads_equal(lsm: &dyn Storage, reference: &RefAuthority, t: Timestamp, seqs: u64) {
     for s in 0..seqs {
         assert_eq!(
             lsm.get(t, row_id(s)).unwrap(),
@@ -334,8 +338,8 @@ fn assert_reads_equal(lsm: &dyn Authority, reference: &RefAuthority, t: Timestam
     }
     for max in 1..=5 {
         assert_eq!(
-            scan_in_chunks(lsm, t, max).unwrap(),
-            scan_in_chunks(reference, t, max).unwrap(),
+            crate::table::read_all(lsm, t, max).unwrap(),
+            crate::table::read_all(reference, t, max).unwrap(),
             "scan in chunks of {max} at {t}"
         );
     }
@@ -347,7 +351,7 @@ fn assert_reads_equal(lsm: &dyn Authority, reference: &RefAuthority, t: Timestam
     assert!(first.rows.windows(2).all(|w| w[0].0 < w[1].0));
     // A chunk of no chains is refused: `resume_after: None` would read as the end of the
     // table (code review of item 8, M2).
-    for a in [lsm, reference as &dyn Authority] {
+    for a in [lsm, reference as &dyn Storage] {
         assert!(matches!(
             a.scan_chunk(t, None, 0),
             Err(Error::Unsupported { .. })
@@ -378,7 +382,7 @@ fn assert_reads_equal(lsm: &dyn Authority, reference: &RefAuthority, t: Timestam
 }
 
 fn assert_gc_state_equal(
-    lsm: &dyn Authority,
+    lsm: &dyn Storage,
     reference: &RefAuthority,
     seqs: u64,
     horizon: Timestamp,
@@ -394,8 +398,8 @@ fn assert_gc_state_equal(
             "retained_values at {horizon} max {max}"
         );
     }
-    let c = lsm.coverage();
-    assert_eq!(c, reference.coverage());
+    let c = crate::table::coverage_of(lsm);
+    assert_eq!(c, crate::table::coverage_of(reference));
     for (v, k) in [(c.lower, c.upper), (c.lower, horizon), (horizon, c.upper)] {
         assert_eq!(
             lsm.retained_bytes(v, k),
@@ -510,7 +514,7 @@ fn run_equivalence_on(
                 "checkpoint"
             }
             _ => {
-                let lower = f.lsm.coverage().lower.get();
+                let lower = crate::table::coverage_of(&f.lsm).lower.get();
                 let h = ts(rng.random_range(lower..=now));
                 while f.lsm.prune(h, 3).more {}
                 while reference.prune(h, 3).more {}
@@ -518,7 +522,7 @@ fn run_equivalence_on(
             }
         };
         *kinds.entry(kind).or_default() += 1;
-        let c = f.lsm.coverage();
+        let c = crate::table::coverage_of(&f.lsm);
         let seqs = reference.allocate_sequence();
         f.lsm.allocate_sequence();
         for t in [
@@ -544,11 +548,11 @@ fn run_equivalence_on(
     f.lsm.freeze();
     f.checkpoint(f.lsm.committed_next.load(Ordering::Relaxed));
     let reopened = f.reopen();
-    let c = f.lsm.coverage().upper;
-    assert_eq!(reopened.coverage().upper, c);
+    let c = crate::table::coverage_of(&f.lsm).upper;
+    assert_eq!(crate::table::coverage_of(&reopened).upper, c);
     assert_eq!(
-        scan_in_chunks(&reopened, c, 4).unwrap(),
-        scan_in_chunks(&reference, c, 4).unwrap()
+        crate::table::read_all(&reopened, c, 4).unwrap(),
+        crate::table::read_all(&reference, c, 4).unwrap()
     );
     assert_eq!(reopened.live_bytes(), reference.live_bytes());
     kinds
