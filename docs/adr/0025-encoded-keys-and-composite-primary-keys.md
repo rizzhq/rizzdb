@@ -65,7 +65,9 @@ public API in about 140 places (architecture review P7).
    is built from value tuples of length 1 to the key's arity: a bound on a prefix means the
    bound on every key extending it (`Included(p)` as a lower bound includes all of `p`'s
    extensions, `Excluded(p)` as an upper bound excludes them, and the other two sides use the
-   prefix's successor). A prefix range (`KeyRange::prefix`) is "all keys starting with these
+   prefix's successor). When the prefix's encoding is all `0xFF` it has no successor: as an
+   `Included` upper bound that is `Unbounded`, and as an `Excluded` lower bound the range is
+   empty. `KeyRange` stays in `nexdb-core/src/range.rs`; `Key` is in `key.rs`. A prefix range (`KeyRange::prefix`) is "all keys starting with these
    values", which is how order lines of one order are read.
 5. **`RowId` loses its partition.** `RowId { sequence: u64 }`, constructed with
    `RowId::new(sequence)`, encoded as 8 bytes. `PartitionId` is deleted from `nexdb-core`. When
@@ -99,7 +101,9 @@ public API in about 140 places (architecture review P7).
   `&KeyRange` of encoded keys; `ConflictTarget::Key` holds a `Key` (decoded for display with the
   table's definition).
 - Key hashing and comparison are byte operations. A text key costs two bytes more than today
-  (the terminator), plus one per embedded NUL.
+  (the terminator), plus one per embedded NUL. A `Key` is one `Arc<[u8]>` allocation, shared by
+  reference count; an inline representation for short keys is the recorded alternative if the
+  allocation shows in commit latency (Phase 22 spec, decision 16).
 - Phase 23's secondary indexes reuse the encoding and the prefix-range rule; their nullable and
   float components are already specified (decision 2).
 - The query planner pushes predicates on the **leading** key column into a key range (a
