@@ -2150,6 +2150,9 @@ pub struct ReadLine {
     /// Bloom filter probes, negatives and false positives (counted from above) per
     /// operation.
     pub bloom_per_op: [f64; 3],
+    /// Phase 21 (exit 5): entries-block values decoded per operation (`entry_values_decoded`,
+    /// whole and projected; 0 for the reference authority).
+    pub values_decoded_per_op: f64,
 }
 
 /// [`lsm_reads`] results for one storage and cache state.
@@ -2251,8 +2254,23 @@ pub fn lsm_reads(
     let absent: Vec<i64> = (0..ops)
         .map(|_| key_rng.random_range(0..rows / 10) * 10)
         .collect();
+    // Phase 21 (exit 5, "Measurement"): groups of 100 random present RowIds, sorted, as
+    // indexes into `rids` (the same ids for one `get` each and for one `get_many`).
+    let groups: Vec<Vec<usize>> = (0..(ops / 10).max(1))
+        .map(|_| {
+            let mut g: Vec<usize> = (0..100).map(|_| key_rng.random_range(0..ops)).collect();
+            g.sort_unstable_by_key(|i| present[*i]);
+            g.dedup_by_key(|i| present[*i]);
+            g
+        })
+        .collect();
+    let group_ids = |rids: &[nexdb_core::RowId], g: &[usize]| -> Vec<nexdb_core::RowId> {
+        let mut ids: Vec<_> = g.iter().map(|i| rids[*i]).collect();
+        ids.sort_unstable();
+        ids
+    };
     type Op<'a> = Box<dyn Fn(&nexdb_txn::Txn<'_>, usize, &[nexdb_core::RowId]) -> usize + 'a>;
-    let kinds: Vec<(&'static str, usize, Op<'_>)> = vec![
+    let mut kinds: Vec<(&'static str, usize, Op<'_>)> = vec![
         (
             "point by key",
             ops,
@@ -2318,6 +2336,25 @@ pub fn lsm_reads(
             }),
         ),
     ];
+    kinds.push((
+        "100 gets by RowId",
+        groups.len(),
+        Box::new(|tx, i, rids| {
+            group_ids(rids, &groups[i])
+                .iter()
+                .filter(|id| tx.get(ITEMS, **id).expect("read").is_some())
+                .count()
+        }),
+    ));
+    kinds.push((
+        "multi_get of 100 RowIds",
+        groups.len(),
+        Box::new(|tx, i, rids| {
+            tx.get_many(ITEMS, &group_ids(rids, &groups[i]))
+                .expect("read")
+                .len()
+        }),
+    ));
     // RowIds of the present keys, read before any timed pass.
     let rids: Vec<nexdb_core::RowId> = {
         let (cfg, executor) = config();
@@ -2386,6 +2423,7 @@ fn measure_kind(
     for (pass, report) in reports.iter_mut().enumerate() {
         let tx = engine.begin_read_only();
         let before = cache_counters(engine);
+        let decoded_before = engine.lsm_cache_stats().entry_values_decoded;
         let mut lat = Vec::with_capacity(n);
         let mut returned = 0;
         for i in 0..n {
@@ -2395,6 +2433,7 @@ fn measure_kind(
         }
         let after = cache_counters(engine);
         let d: [u64; 5] = std::array::from_fn(|k| after[k] - before[k]);
+        let decoded = engine.lsm_cache_stats().entry_values_decoded - decoded_before;
         cache_totals[pass][0] += d[0];
         cache_totals[pass][1] += d[1];
         if name.starts_with("point by") && name.ends_with("key") {
@@ -2414,6 +2453,7 @@ fn measure_kind(
                 reads_per_op: per(d[1]),
                 rows_per_op: returned as f64 / n as f64,
                 bloom_per_op: [per(d[2]), per(d[3]), per(d[4])],
+                values_decoded_per_op: per(decoded),
             },
         );
     }
