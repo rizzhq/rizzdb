@@ -416,7 +416,7 @@ fn dirty_tracking_follows_mutations_and_installs() {
 
 /// Lock ranks (review 13a-2.7): an acquisition below the highest held rank panics in debug
 /// builds, an equal one only at the authority and leaf ranks is allowed; the manifest mutex
-/// is never taken with a store lock held (review 13a-8).
+/// is never taken with the commit mutex held (review 13a-8).
 #[test]
 #[cfg(debug_assertions)]
 fn lock_ranks_are_checked_in_debug_builds() {
@@ -428,20 +428,20 @@ fn lock_ranks_are_checked_in_debug_builds() {
     }
     let e = engine_with_table(EngineConfig::default());
     let below = std::panic::catch_unwind(|| {
-        let _store = ranked(rank::STORE);
+        let _manifest = ranked(rank::MANIFEST);
         let _commit = ranked(rank::COMMIT);
     });
-    assert!(below.is_err(), "rank 4 after rank 5");
+    assert!(below.is_err(), "rank 4 after rank 6");
     let equal = std::panic::catch_unwind(|| {
-        let _a = ranked(rank::STORE);
-        let _b = ranked(rank::STORE);
+        let _a = ranked(rank::COMMIT);
+        let _b = ranked(rank::COMMIT);
     });
-    assert!(equal.is_err(), "equal rank 5");
+    assert!(equal.is_err(), "equal rank 4");
     let manifest = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _store = e.store_read();
+        let _commit = ranked(rank::COMMIT);
         let _ = crate::authority::lock_manifest(&e.manifest);
     }));
-    assert!(manifest.is_err(), "manifest mutex under the store lock");
+    assert!(manifest.is_err(), "manifest mutex under the commit mutex");
     // The stack is empty again after the unwinds: a normal checkpoint works.
     e.checkpoint().unwrap();
 }

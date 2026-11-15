@@ -13,6 +13,7 @@ use nexdb_log::recovery::OwnedPrev;
 use nexdb_log::{CommitRecord, MutationOp, Record, RowMutation};
 
 use crate::EngineInner;
+use crate::catalog::CatalogSnapshot;
 use crate::pipeline::{Durability, Pending};
 use crate::registry::{PinKind, SnapshotPin};
 use crate::table::{ApplySink, Table, TableReader};
@@ -67,6 +68,9 @@ pub struct Txn<'e> {
     pub(crate) writes: BTreeMap<(TableId, RowId), WriteOp>,
     /// When `commit()` returns (Phase 20; default [`Durability::Sync`]).
     durability: Durability,
+    /// The catalog snapshot loaded at begin, after the pin's `visible_ts` (Phase 21 spec,
+    /// "Catalog snapshot"): every catalog read of the transaction uses it, without a lock.
+    pub(crate) catalog: crate::sync::Arc<CatalogSnapshot>,
 }
 
 /// The watermarks a commit was sequenced against ([`Txn::commit_traced`]; test
@@ -182,7 +186,10 @@ impl<'e> Txn<'e> {
             PinKind::ReadOnly => TxnKind::ReadOnly,
             PinKind::Maintenance(_) => unreachable!("a transaction never holds a maintenance pin"),
         };
-        let catalog_version = engine.store_read().catalog.catalog_version_at(read_ts);
+        // After the pin loaded `visible_ts` (Acquire): the snapshot has every DDL at or below
+        // `read_ts` (DDL swaps the cell before it publishes `visible_ts`).
+        let catalog = engine.catalog_snapshot();
+        let catalog_version = catalog.catalog.catalog_version_at(read_ts);
         Self {
             engine,
             pin,
@@ -194,6 +201,7 @@ impl<'e> Txn<'e> {
             txn_id,
             writes: BTreeMap::new(),
             durability: Durability::default(),
+            catalog,
         }
     }
 
@@ -239,24 +247,21 @@ impl<'e> Txn<'e> {
 
     /// Resolves a projection name in the snapshot's catalog.
     pub fn projection(&self, name: &str) -> Option<nexdb_core::ProjectionId> {
-        self.engine
-            .store_read()
+        self.catalog
             .catalog
             .projection_by_name(self.snapshot.catalog_version, name)
     }
 
     /// Resolves an index name in the snapshot's catalog.
     pub fn index(&self, name: &str) -> Option<nexdb_core::IndexId> {
-        self.engine
-            .store_read()
+        self.catalog
             .catalog
             .index_by_name(self.snapshot.catalog_version, name)
     }
 
     /// The table's definition in the snapshot's catalog.
     pub(crate) fn table_def_unguarded(&self, t: TableId) -> Result<nexdb_core::TableDef> {
-        self.engine
-            .store_read()
+        self.catalog
             .catalog
             .table_def(self.snapshot.catalog_version, t)
             .cloned()
@@ -265,8 +270,7 @@ impl<'e> Txn<'e> {
     /// The table's projections in the snapshot's catalog, in id order.
     pub fn projections_of(&self, t: TableId) -> Vec<ProjectionDef> {
         let version = self.snapshot.catalog_version;
-        self.engine
-            .store_read()
+        self.catalog
             .catalog
             .projections
             .iter()
@@ -278,8 +282,7 @@ impl<'e> Txn<'e> {
     /// The table's indexes in the snapshot's catalog, in id order.
     pub fn indexes_of(&self, t: TableId) -> Vec<IndexDef> {
         let version = self.snapshot.catalog_version;
-        self.engine
-            .store_read()
+        self.catalog
             .catalog
             .indexes
             .iter()
@@ -290,8 +293,7 @@ impl<'e> Txn<'e> {
 
     /// Resolves a table name in the snapshot's catalog.
     fn table_unguarded(&self, name: &str) -> Result<TableId> {
-        self.engine
-            .store_read()
+        self.catalog
             .catalog
             .table_by_name(self.snapshot.catalog_version, name)
     }
@@ -562,15 +564,15 @@ impl<'e> Txn<'e> {
         self.guarded(None, || self.table_def_unguarded(t))
     }
 
-    /// Resolves table `t` in the snapshot's catalog under one store read hold: runs `f` on its
-    /// definition (catalog work only) and clones its table handle. The store lock is released
-    /// before any row work (Phase 8 spec, "Catalog and tables").
+    /// Resolves table `t` in the transaction's catalog snapshot (no lock): runs `f` on its
+    /// definition (catalog work only) and clones its table handle (Phase 8 spec, "Catalog and
+    /// tables"; Phase 21 spec, "Catalog snapshot").
     fn resolve<R>(
         &self,
         t: TableId,
         f: impl FnOnce(&nexdb_core::TableDef) -> Result<R>,
     ) -> Result<(R, Arc<Table>)> {
-        let store = self.engine.store_read();
+        let store = &*self.catalog;
         let def = store.catalog.table_def(self.snapshot.catalog_version, t)?;
         let r = f(def)?;
         Ok((r, store.table(t).clone()))
@@ -578,7 +580,7 @@ impl<'e> Txn<'e> {
 
     /// A table already resolved in the snapshot's catalog (tables are never dropped).
     pub(crate) fn authority_of(&self, t: TableId) -> Arc<Table> {
-        self.engine.store_read().table(t).clone()
+        self.catalog.table(t).clone()
     }
 
     /// The reads of a table already resolved in the snapshot's catalog.
@@ -590,7 +592,7 @@ impl<'e> Txn<'e> {
     /// the snapshot's definition; a no-op for a table without schema changes at the snapshot
     /// (rows of such a table are stored with its creation's slot count).
     pub(crate) fn conformer(&self, t: TableId) -> Result<Conformer> {
-        let store = self.engine.store_read();
+        let store = &*self.catalog;
         let def = store.catalog.table_def(self.snapshot.catalog_version, t)?;
         Ok(Conformer::of(def))
     }
@@ -1120,7 +1122,7 @@ impl<'e> Txn<'e> {
         }
         self.enter()?;
         let keys: Vec<Value> = {
-            let store = self.engine.store_read();
+            let store = &*self.catalog;
             self.writes
                 .iter()
                 .map(|((t, _), op)| match op {
@@ -1214,7 +1216,9 @@ impl<'e> Txn<'e> {
             return Err(Error::WriteConflict { table, target });
         }
         let catalog_version = {
-            let store = engine.store_read();
+            // Review finding 1: the section's snapshot, never the transaction's own (the check
+            // exists to see DDL committed after the transaction began).
+            let store = &*section.catalog;
             let latest = store.catalog.latest_catalog_version();
             // Phase 16 (ADR 0020): in the section, so no DDL can interleave after the check; a
             // writer whose snapshot predates an ADD or DROP of a table it wrote would write rows

@@ -39,10 +39,10 @@ use nexdb_log::Checkpointer;
 use nexdb_log::files::FileId;
 use nexdb_lsm::Tree;
 
+use crate::catalog::PruneStep;
 use crate::clock::MonoTime;
 use crate::locks::WORK_BOUND;
 use crate::lsm::{CompactStep, FlushStep, LsmConfig, LsmStatus, MemMerge, StorageView};
-use crate::store::PruneStep;
 
 /// Which columns a read returns (ADR 0024 decision 1).
 #[derive(Clone, Copy, Debug)]
@@ -608,6 +608,12 @@ pub(crate) struct Table {
     pub probe: Arc<dyn TableProbe>,
     /// The background storage of an LSM table.
     pub storage: Option<Arc<dyn TableStorage>>,
+    /// Phase 14's last-mutation timestamp: raised (`fetch_max`, Relaxed) by the publish step
+    /// for each table a commit mutates and by the engine start after recovery; read by the
+    /// checkpoint capture in a drained section, so exact there. A checkpoint raises a persisted
+    /// representation only when its table's value is at or below the entry's `replay_from`
+    /// (review finding 14-1).
+    pub last_mutation: std::sync::atomic::AtomicU64,
 }
 
 impl std::fmt::Debug for Table {
@@ -632,7 +638,25 @@ impl Table {
             gc: a.clone(),
             probe: a,
             storage,
+            last_mutation: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// The timestamp of the last commit that mutated the table (0: none since the engine
+    /// started, or none replayed by its recovery).
+    pub fn last_mutation(&self) -> Timestamp {
+        Timestamp::new(
+            self.last_mutation
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
+    /// Raises the last-mutation timestamp to `ts` (monotone, `fetch_max`: code review of
+    /// Phase 14 item 5a, M1): commits in the publish step, and the engine start after recovery
+    /// (the last replayed mutation), which can never lower what a commit stored.
+    pub fn note_mutation(&self, ts: Timestamp) {
+        self.last_mutation
+            .fetch_max(ts.get(), std::sync::atomic::Ordering::Relaxed);
     }
 
     /// `[lower, applied_through]`. Phase 21 items 1a–3: every commit still reaches every

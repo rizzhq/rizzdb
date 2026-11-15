@@ -145,6 +145,55 @@ fn schema_changed_fails_straddling_writers_only() {
     assert_eq!(added.commit(), Err(Error::SchemaChanged { table: t }));
 }
 
+/// Phase 21 (review finding 1 of the spec): the sequence step checks the write set against the
+/// commit section's catalog snapshot, not the transaction's own: an `ADD COLUMN` committed
+/// after `begin`, then a put to that table, fails with `SchemaChanged` on every storage.
+#[test]
+fn a_put_after_an_add_after_begin_fails_on_every_storage() {
+    for storage in [RowStorage::Reference, RowStorage::Lsm, RowStorage::Column] {
+        let config = EngineConfig {
+            row_storage: storage,
+            ..EngineConfig::default()
+        };
+        let e = Engine::create(Arc::new(SimVfs::new(2)), config).unwrap();
+        let (t, _) = e.create_table(table()).unwrap();
+        let mut tx = e.begin();
+        e.add_column(
+            t,
+            ColumnDef {
+                name: "n".to_owned(),
+                data_type: DataType::Bool,
+                nullable: true,
+            },
+            Value::Null,
+        )
+        .unwrap();
+        tx.insert(
+            t,
+            Row::new(vec![Value::Int64(1), Value::text("x"), Value::Null]),
+        )
+        .unwrap();
+        assert_eq!(
+            tx.commit(),
+            Err(Error::SchemaChanged { table: t }),
+            "{storage:?}"
+        );
+        // A transaction that began after the ADD writes the new shape.
+        let mut tx = e.begin();
+        tx.insert(
+            t,
+            Row::new(vec![
+                Value::Int64(1),
+                Value::text("x"),
+                Value::Null,
+                Value::Null,
+            ]),
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+}
+
 /// Code review of item 1 (finding 1): rows stored before an `ADD` (short) and before a `DROP`
 /// (a value in the dropped slot) load from a checkpoint's table file.
 #[test]

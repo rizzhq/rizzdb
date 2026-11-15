@@ -640,7 +640,7 @@ fn a_tail_mutation_is_written_in_both_rule_a_orders() {
     }
 }
 
-/// `Store::set_last_mutation` is monotone (code review of item 5a, M1): the engine start never
+/// `Table::note_mutation` is monotone (code review of item 5a, M1): the engine start never
 /// lowers a stored value; a table without a replayed mutation starts at 0.
 #[test]
 fn last_mutation_after_recovery_without_a_tail() {

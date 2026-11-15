@@ -956,7 +956,7 @@ impl Txn<'_> {
         p: ProjectionId,
         filter: Option<&ValueRange>,
     ) -> Result<(ProjectionDef, Vec<DataType>, Option<usize>)> {
-        let store = self.engine.store_read();
+        let store = &*self.catalog;
         let def = store
             .catalog
             .projection_def(self.snapshot.catalog_version, p)?

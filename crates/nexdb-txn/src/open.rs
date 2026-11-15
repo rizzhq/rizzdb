@@ -7,9 +7,9 @@ use nexdb_log::files::corrupted;
 use nexdb_log::manifest::{FullStateEntry, TableComponent};
 use nexdb_log::{CatalogChange, CatalogHistory, Checkpointer, Durable, Vfs};
 
+use crate::catalog::{CatalogEntry, CatalogSnapshot, IndexEntry, ProjectionEntry};
 use crate::lsm::LsmAuthority;
 use crate::reference::RefAuthority;
-use crate::store::{CatalogEntry, IndexEntry, ProjectionEntry, Store};
 use crate::sync::{Arc, AtomicBool, AtomicU64, RwLock};
 use crate::table::TableStorage;
 use crate::{
@@ -85,7 +85,7 @@ impl EngineInner {
             "the history follows the catalog"
         );
         // The catalog in DDL order, with the versions and timestamps of the history.
-        let mut store = Store::default();
+        let mut store = CatalogSnapshot::default();
         for r in history.records() {
             match &r.change {
                 CatalogChange::CreateTable(def) => {
@@ -133,13 +133,17 @@ impl EngineInner {
         // timestamps start at the last replayed commit that mutated them, before any storage
         // task, checkpoint or `RepPersist` exists.
         for (table, ts) in last_mutation {
-            store.set_last_mutation(table, ts);
+            if let Some(t) = store.tables.get(&table) {
+                t.note_mutation(ts);
+            }
         }
         // Recovery's re-persist is done (or the database was just created): durable flush
         // installs may start (Phase 13b, review 13b-3.2).
         for storage in store.tables.values().filter_map(|t| t.storage.as_ref()) {
             storage.start_storage();
         }
+        // The first catalog snapshot: the engine's cell and the commit section share it.
+        let catalog = Arc::new(store);
         let visible = meta.visible_ts.get();
         let next_txn = meta.next_txn_id.get();
         // The shared states recovery created (the loaded writers hold them), and new ones for
@@ -220,6 +224,7 @@ impl EngineInner {
                 sync,
                 history,
                 queue: std::collections::VecDeque::new(),
+                catalog: catalog.clone(),
             }),
             checkpoint_run: std::sync::Mutex::new(()),
             manifest: std::sync::Mutex::new(checkpointer),
@@ -234,7 +239,7 @@ impl EngineInner {
             wal_spare,
             conflict_horizon: AtomicU64::new(0),
             version_horizon: AtomicU64::new(0),
-            store: RwLock::new(store),
+            catalog: crate::root::RootCell::new(locks::LockClass::Catalog, catalog),
             registry: SnapshotRegistry::with_locks(locks.clone()),
             gc: std::sync::Mutex::new(()),
             retention: RetentionCounters::default(),

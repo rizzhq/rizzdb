@@ -185,7 +185,7 @@ impl EngineInner {
             &*self.config.clock,
         );
         debug_assert_eq!(pin.ts(), header.visible_ts, "published under the section");
-        let store = self.store_read();
+        let store = section.catalog.clone();
         let tables = header
             .tables
             .iter()

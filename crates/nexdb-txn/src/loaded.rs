@@ -51,8 +51,8 @@ pub(crate) struct Recovered {
     /// Loaded writers to attach (root → `Attached` → `applied = visible_ts`), each with its
     /// entry in the manifest now current (`replay_wal = 0`; the epoch is set at the attach).
     pub attach: Vec<(Box<dyn SyncWriter>, PersistState)>,
-    /// Per table, the last replayed commit that mutated it (5a review M1: set when the store
-    /// is built, before any storage task or checkpoint can run).
+    /// Per table, the last replayed commit that mutated it (5a review M1: set when the first
+    /// catalog snapshot is built, before any storage task or checkpoint can run).
     pub last_mutation: BTreeMap<TableId, Timestamp>,
 }
 

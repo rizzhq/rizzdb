@@ -344,7 +344,7 @@ impl EngineInner {
     /// The background storage of every table that has one (one store read hold, released on
     /// return).
     pub(crate) fn storage_tables(&self) -> Vec<std::sync::Arc<dyn TableStorage>> {
-        self.store_read()
+        self.catalog_snapshot()
             .tables
             .values()
             .filter_map(|t| t.storage.clone())
@@ -353,7 +353,7 @@ impl EngineInner {
 
     /// The background storage of `table`, if it has one.
     pub(crate) fn storage_of(&self, table: TableId) -> Option<std::sync::Arc<dyn TableStorage>> {
-        self.store_read()
+        self.catalog_snapshot()
             .tables
             .get(&table)
             .and_then(|t| t.storage.clone())
@@ -606,7 +606,7 @@ impl EngineInner {
 
     /// Whether some table has background storage (an LSM table).
     pub(crate) fn has_storage_tables(&self) -> bool {
-        self.store_read()
+        self.catalog_snapshot()
             .tables
             .values()
             .any(|t| t.storage.is_some())

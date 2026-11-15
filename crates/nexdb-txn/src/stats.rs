@@ -67,7 +67,7 @@ impl EngineInner {
     /// 5a, M1).
     #[doc(hidden)]
     pub fn table_last_mutation(&self, table: TableId) -> Timestamp {
-        self.store_read().last_mutation(table)
+        self.catalog_snapshot().last_mutation(table)
     }
 
     /// Number of keys in a table's key index (tests and measurements).

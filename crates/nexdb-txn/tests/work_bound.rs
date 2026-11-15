@@ -336,8 +336,8 @@ fn every_hold_outside_the_commit_section_is_bounded() {
         }
     }
     // Non-vacuity: the bounded operations of these classes ran with full batches (review of
-    // items 6b–10, finding 6). `Store` reports 0: store holds are map lookups and report no
-    // items. `Registry` work comes only from exclusions and revocations, which this workload
+    // items 6b–10, finding 6). `Catalog` reports 0 (asserted below): its holds are root-cell
+    // loads and swaps. `Registry` work comes only from exclusions and revocations, which this workload
     // does not trigger: `registry_exclusions_report_full_batches` covers it. `Projection`
     // and `Index` report 0 since Phase 11 (items 6 and 7): their holds are root-cell clones
     // and swaps (O(1)); their commit-section installs are the `Installs` asserted above and
@@ -355,6 +355,16 @@ fn every_hold_outside_the_commit_section_is_bounded() {
     let durability = &stats[&LockClass::Durability];
     assert!(durability.count > 0, "the leader state was taken");
     assert_eq!(durability.max_work, 0);
+    // Phase 21 (exit 4): the catalog root cell replaces the store lock; loaded by every
+    // transaction and engine accessor, it reports no work.
+    let catalog = &stats[&LockClass::Catalog];
+    assert!(catalog.count > 0, "the catalog cell was loaded");
+    assert_eq!(catalog.max_work, 0);
+    assert_eq!(
+        LockClass::ALL.len(),
+        9,
+        "the ADR 0019 class list (Store replaced by Catalog in Phase 21)"
+    );
 }
 
 /// With `work_batch = 7` every bounded operation of the authority, the projection and the

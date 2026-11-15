@@ -1,5 +1,18 @@
-//! The catalog history and the per-table authorities (Phase 2 spec, "Catalog history";
-//! Phase 8 spec, "Catalog and tables").
+//! The catalog history and the table registry as one immutable snapshot (Phase 2 spec,
+//! "Catalog history"; Phase 8 spec, "Catalog and tables"; Phase 21 spec, "Catalog snapshot",
+//! P2 decision log row 8).
+//!
+//! The engine publishes the current [`CatalogSnapshot`] through a root cell
+//! (`LockClass::Catalog`, rank `ROOT`, O(1) holds). Only DDL (in a drained commit section) and
+//! engine construction replace it, as a whole: DDL clones the catalog vectors and shares every
+//! existing `Arc<Table>`. The orders are the protocol:
+//!
+//! - DDL writer (drained commit section): the section's copy and the cell take the next
+//!   snapshot → `schema_changed`, the commit stream and the history → `visible_ts` (Release);
+//! - reader (`Txn::begin`): `visible_ts` (Acquire) → the snapshot, kept for the transaction's
+//!   life. A reader that saw `visible_ts ≥ T` loads a snapshot with every DDL at or below `T`;
+//!   a newer snapshot is harmless (entries carry `commit_ts` and the catalog version, and
+//!   lookups go by version).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -14,8 +27,9 @@ use nexdb_log::RowMutation;
 use nexdb_log::recovery::OwnedPrev;
 
 use crate::authority::{Applied, Prev};
-use crate::locks::{LockClass, LockStats};
-use crate::sync::{AtomicU64, Ordering, RwLock};
+use crate::locks::LockStats;
+use crate::root::RootCell;
+use crate::sync::{AtomicU64, Ordering};
 use crate::table::Table;
 
 /// One DDL step.
@@ -64,7 +78,7 @@ pub struct PruneStep {
 
 /// The catalog history: every DDL step with its commit timestamp and catalog version
 /// (Phase 2 spec, "Catalog history"), unchanged from P0.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Catalog {
     /// Table DDL, ascending catalog version (versions are shared with `projections` and
     /// `indexes`).
@@ -75,21 +89,13 @@ pub(crate) struct Catalog {
     pub indexes: Vec<IndexEntry>,
 }
 
-/// The catalog and every table, behind the engine's store lock (Phase 8 spec,
-/// "Catalog and tables"). Readers hold the lock only to resolve the catalog and clone a
-/// table handle; tables synchronize internally. Lock order: commit mutex, store lock,
-/// authority lock.
-#[derive(Default)]
-pub(crate) struct Store {
+/// The catalog and every table (Phase 21 spec, "Catalog snapshot"): immutable once
+/// published, replaced as a whole by DDL. Tables are never dropped, so a table's `Arc<Table>`
+/// is the same in every snapshot that has it.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct CatalogSnapshot {
     pub catalog: Catalog,
     pub tables: BTreeMap<TableId, Arc<Table>>,
-    /// Per table, the timestamp of the last commit that mutated it (Phase 14 spec, "Types and
-    /// interfaces"): stored (Relaxed) by [`Store::apply_commit`] in the commit section for every
-    /// commit, whatever the representations' lifecycles, and read by the checkpoint capture in
-    /// the commit section, so exact there. A checkpoint raises a persisted representation only
-    /// when its table's value is at or below the entry's `replay_from` (review finding 14-1).
-    /// Generalizes the full-state authorities' `last_mutation_ts` (13a) to every authority kind.
-    pub last_mutation: BTreeMap<TableId, std::sync::atomic::AtomicU64>,
 }
 
 impl Catalog {
@@ -239,7 +245,7 @@ pub(crate) fn columns_extend(previous: &TableDef, next: &TableDef) -> bool {
         && previous.primary_key == next.primary_key
 }
 
-impl Store {
+impl CatalogSnapshot {
     /// A table that exists in the catalog.
     ///
     /// # Panics
@@ -251,37 +257,25 @@ impl Store {
             .unwrap_or_else(|| panic!("table {table} has no storage"))
     }
 
-    /// Adds a table and its storage (one store write hold, before publication).
+    /// Adds a table and its storage (building the next snapshot, before publication).
     pub fn add_table(&mut self, entry: CatalogEntry, table: Arc<Table>) {
         debug_assert_eq!(table.id, entry.def.id, "the table's own entry");
         self.tables.insert(entry.def.id, table);
-        self.last_mutation
-            .insert(entry.def.id, std::sync::atomic::AtomicU64::new(0));
         self.catalog.add_table(entry);
     }
 
     /// The timestamp of the last commit that mutated `table` (0 if none since the engine
     /// started, or none replayed by its recovery).
     pub fn last_mutation(&self, table: TableId) -> Timestamp {
-        Timestamp::new(
-            self.last_mutation
-                .get(&table)
-                .map_or(0, |t| t.load(std::sync::atomic::Ordering::Relaxed)),
-        )
-    }
-
-    /// Raises `table`'s last-mutation timestamp to `ts` (monotone, `fetch_max`: code review of
-    /// item 5a, M1): commits in the commit section, and the engine start after recovery (the
-    /// last replayed mutation), which can never lower what a commit stored.
-    pub fn set_last_mutation(&self, table: TableId, ts: Timestamp) {
-        if let Some(t) = self.last_mutation.get(&table) {
-            t.fetch_max(ts.get(), std::sync::atomic::Ordering::Relaxed);
-        }
+        self.tables
+            .get(&table)
+            .map_or(Timestamp::ZERO, |t| t.last_mutation())
     }
 
     /// Commit step 5: applies a commit to every table, an empty slice for tables it does not
-    /// touch (ADR 0013; Phase 21 item 4a makes the apply touched-only, ADR 0024). `prevs[i]` is the
-    /// version mutation `i` supersedes (`Applied::prev`).
+    /// touch (ADR 0013; Phase 21 item 4a makes the apply touched-only, ADR 0024), and stores
+    /// each touched table's last-mutation timestamp. `prevs[i]` is the version mutation `i`
+    /// supersedes (`Applied::prev`).
     pub fn apply_commit(&self, record: &CommitRecord, prevs: &[Option<OwnedPrev>]) {
         debug_assert_eq!(record.mutations.len(), prevs.len(), "one prev per mutation");
         let mut by_table: BTreeMap<TableId, Vec<Applied<'_>>> = BTreeMap::new();
@@ -302,13 +296,13 @@ impl Store {
             let mutations = by_table.get(id).map_or(&[][..], Vec::as_slice);
             table.sink.apply(record.commit_ts, mutations);
         }
-        for table in by_table.keys() {
-            self.set_last_mutation(*table, record.commit_ts);
+        for id in by_table.keys() {
+            self.tables[id].note_mutation(record.commit_ts);
         }
     }
 
-    /// **Tests:** [`Store::apply_commit`] with each mutation's `prev` read from its authority
-    /// at `applied_through` (what `Txn::prepare` computes from the transaction's reads).
+    /// **Tests:** [`CatalogSnapshot::apply_commit`] with each mutation's `prev` read from its
+    /// table at `applied_through` (what `Txn::prepare` computes from the transaction's reads).
     #[cfg(all(test, loom))]
     pub fn apply_test_commit(&self, record: &CommitRecord) {
         let prevs: Vec<Option<OwnedPrev>> = record
@@ -333,7 +327,8 @@ impl Store {
         self.apply_commit(record, &prevs);
     }
 
-    /// Advances every table over a DDL commit (no mutations).
+    /// Advances every table over a DDL commit (no mutations). Phase 21 items 1a–3 only: item
+    /// 4a deletes it (DDL applies no table).
     pub fn apply_ddl(&self, commit_ts: Timestamp) {
         for table in self.tables.values() {
             table.sink.apply(commit_ts, &[]);
@@ -341,42 +336,42 @@ impl Store {
     }
 }
 
-/// Commit steps 5–6: apply under the store's read lock (authorities synchronize internally),
-/// run `before_publish` (the commit-stream push, Phase 4), then publish `visible_ts`. Readers
-/// only see versions with `commit_ts <= visible_ts`, so they never observe part of a
+/// Commit steps 5–6 (the publish step, ADR 0023 decision 2.4): `apply` the commit to the
+/// tables of the section's snapshot (they synchronize internally), run `before_publish` (the
+/// synchronous representations and the commit-stream push), then publish `visible_ts`.
+/// Readers only see versions with `commit_ts <= visible_ts`, so they never observe part of a
 /// transaction, on one table or across tables, and any snapshot that can observe the commit
 /// finds its record already queued.
-pub(crate) fn apply_and_publish(
-    locks: &LockStats,
-    store: &RwLock<Store>,
+pub(crate) fn publish(
     visible: &AtomicU64,
     commit_ts: Timestamp,
-    apply: impl FnOnce(&Store),
+    apply: impl FnOnce(),
     before_publish: impl FnOnce(),
 ) {
-    apply(&locks.read(store, LockClass::Store));
+    apply();
     before_publish();
     visible.store(commit_ts.get(), Ordering::Release);
 }
 
-/// [`apply_and_publish`] for DDL. Every authority is advanced to `commit_ts` under the store's
-/// **read** lock, like a data commit (the caller's commit mutex excludes other commits, so no
-/// authority write-lock wait happens under the store write lock); then `change` updates the
-/// catalog (and adds a new table's authority) under a short write hold. The new catalog
-/// entries carry `commit_ts`, so a snapshot below it does not resolve them, and the commit is
-/// visible only after `visible_ts` is published.
-pub(crate) fn apply_ddl_and_publish(
+/// The first step of a DDL publish, in a drained commit section (Phase 21 spec, "Catalog
+/// snapshot"): the tables of the current snapshot are advanced to `commit_ts` (items 1a–3),
+/// then the section's copy and the cell take `next`. The caller then runs `schema_changed`,
+/// the commit stream and the history, and publishes `visible_ts` last. A reader that loads
+/// the cell before the swap gets the old snapshot, which does not have the DDL; one that loads
+/// it after resolves the new entries only at a snapshot at or above `commit_ts` (they carry
+/// it). Returns the previous snapshot, which the caller drops after the section is released.
+#[must_use]
+pub(crate) fn swap_for_ddl(
     locks: &LockStats,
-    store: &RwLock<Store>,
-    visible: &AtomicU64,
+    cell: &RootCell<CatalogSnapshot>,
+    section_catalog: &mut crate::sync::Arc<CatalogSnapshot>,
+    next: CatalogSnapshot,
     commit_ts: Timestamp,
-    change: impl FnOnce(&mut Store),
-    before_publish: impl FnOnce(),
-) {
-    locks.read(store, LockClass::Store).apply_ddl(commit_ts);
-    change(&mut locks.write(store, LockClass::Store));
-    before_publish();
-    visible.store(commit_ts.get(), Ordering::Release);
+) -> crate::sync::Arc<CatalogSnapshot> {
+    section_catalog.apply_ddl(commit_ts);
+    let next = crate::sync::Arc::new(next);
+    *section_catalog = next.clone();
+    cell.swap(locks, next)
 }
 
 #[cfg(all(test, not(loom)))]
@@ -459,47 +454,64 @@ mod tests {
 #[cfg(all(test, loom))]
 mod loom_tests {
     use super::*;
+    use crate::locks::LockClass;
     use crate::reference::RefAuthority;
-    use crate::sync::read;
     use nexdb_core::{ColumnDef, ColumnId, DataType, PartitionId, Row, RowId, TxnId, Value};
     use nexdb_log::{MutationOp, Record};
 
-    /// A store with `n` one-column tables created at 1, each with a reference authority.
-    fn store_with_tables(n: u32) -> Store {
-        let mut store = Store::default();
+    fn one_column(t: u32) -> TableDef {
+        TableDef {
+            id: TableId::new(t),
+            name: format!("t{t}"),
+            columns: vec![ColumnDef {
+                name: "k".to_owned(),
+                data_type: DataType::Int64,
+                nullable: false,
+            }],
+            primary_key: ColumnId::ZERO,
+            storage: Default::default(),
+            evolution: Default::default(),
+        }
+    }
+
+    /// A reference table created at `created_at`.
+    fn table(def: &TableDef, created_at: u64) -> Arc<Table> {
+        Arc::new(Table::new(
+            def.id,
+            Arc::new(RefAuthority::new(
+                def.clone(),
+                Timestamp::new(created_at),
+                0,
+                Arc::default(),
+            )),
+            None,
+        ))
+    }
+
+    /// A snapshot with `n` one-column tables created at 1.
+    fn snapshot_with_tables(n: u32) -> CatalogSnapshot {
+        let mut snapshot = CatalogSnapshot::default();
         for t in 0..n {
-            let def = TableDef {
-                id: TableId::new(t),
-                name: format!("t{t}"),
-                columns: vec![ColumnDef {
-                    name: "k".to_owned(),
-                    data_type: DataType::Int64,
-                    nullable: false,
-                }],
-                primary_key: ColumnId::ZERO,
-                storage: Default::default(),
-                evolution: Default::default(),
-            };
-            let authority = Arc::new(Table::new(
-                def.id,
-                Arc::new(RefAuthority::new(
-                    def.clone(),
-                    Timestamp::new(1),
-                    0,
-                    Arc::default(),
-                )),
-                None,
-            ));
-            store.add_table(
+            let def = one_column(t);
+            let table = table(&def, 1);
+            snapshot.add_table(
                 CatalogEntry {
                     commit_ts: Timestamp::new(1),
                     version: CatalogVersion::new(u64::from(t) + 1),
                     def,
                 },
-                authority,
+                table,
             );
         }
-        store
+        snapshot
+    }
+
+    /// The engine's catalog cell holding `snapshot`.
+    fn cell(snapshot: CatalogSnapshot) -> crate::sync::Arc<RootCell<CatalogSnapshot>> {
+        crate::sync::Arc::new(RootCell::new(
+            LockClass::Catalog,
+            crate::sync::Arc::new(snapshot),
+        ))
     }
 
     /// A commit at 2 putting rows `0..rows` into each of `tables`.
@@ -521,38 +533,46 @@ mod loom_tests {
         }
     }
 
-    /// The reader side of the engine (Phase 8): the store lock only resolves the authority,
-    /// row work runs after it is released.
-    fn rows_at(store: &RwLock<Store>, table: u32, ts: Timestamp) -> usize {
-        let table = read(store).table(TableId::new(table)).clone();
+    /// The reader side of the engine (Phase 21): one snapshot load resolves the table; row work
+    /// runs on the loaded snapshot, holding no catalog lock.
+    fn rows_at(snapshot: &CatalogSnapshot, table: u32, ts: Timestamp) -> usize {
+        let table = snapshot.table(TableId::new(table)).clone();
         crate::table::read_all(&*table.reader, ts, crate::locks::WORK_BOUND)
             .expect("the reference authority never fails a read")
             .len()
     }
 
+    /// The writer side: the publish step on the section's snapshot.
+    fn publish_2(
+        cell: &RootCell<CatalogSnapshot>,
+        visible: &AtomicU64,
+        record: &CommitRecord,
+        before_publish: impl FnOnce(),
+    ) {
+        let section = cell.load(&LockStats::default());
+        publish(
+            visible,
+            record.commit_ts,
+            || section.apply_test_commit(record),
+            before_publish,
+        );
+    }
+
     /// (c) A reader that pinned `T` (loaded `visible_ts`) never observes a version with
-    /// `commit_ts > T`, using the engine's own apply-and-publish code.
+    /// `commit_ts > T`, using the engine's own publish code.
     #[test]
     fn loom_reader_never_sees_unpublished_versions() {
         let mut builder = loom::model::Builder::new();
         builder.preemption_bound = Some(3);
         builder.check(|| {
-            let store = crate::sync::Arc::new(RwLock::new(store_with_tables(1)));
+            let cell = cell(snapshot_with_tables(1));
             let visible = crate::sync::Arc::new(AtomicU64::new(1));
-            let (s1, v1) = (store.clone(), visible.clone());
+            let (c1, v1) = (cell.clone(), visible.clone());
             let writer = loom::thread::spawn(move || {
-                let record = commit_2(&[0], 2);
-                apply_and_publish(
-                    &LockStats::default(),
-                    &s1,
-                    &v1,
-                    Timestamp::new(2),
-                    |s| s.apply_test_commit(&record),
-                    || (),
-                );
+                publish_2(&c1, &v1, &commit_2(&[0], 2), || ());
             });
             let read_ts = Timestamp::new(visible.load(Ordering::Acquire));
-            let rows = rows_at(&store, 0, read_ts);
+            let rows = rows_at(&cell.load(&LockStats::default()), 0, read_ts);
             let expected = if read_ts == Timestamp::new(2) { 2 } else { 0 };
             assert_eq!(
                 rows, expected,
@@ -563,29 +583,22 @@ mod loom_tests {
     }
 
     /// Atomic multi-table visibility (Phase 8 spec): a reader never sees one table's part of a
-    /// commit without the other's, although each authority applies it under its own lock.
+    /// commit without the other's, although each table applies it under its own lock.
     #[test]
     fn loom_two_table_commit_is_atomic_for_readers() {
         let mut builder = loom::model::Builder::new();
         builder.preemption_bound = Some(3);
         builder.check(|| {
-            let store = crate::sync::Arc::new(RwLock::new(store_with_tables(2)));
+            let cell = cell(snapshot_with_tables(2));
             let visible = crate::sync::Arc::new(AtomicU64::new(1));
-            let (s1, v1) = (store.clone(), visible.clone());
+            let (c1, v1) = (cell.clone(), visible.clone());
             let writer = loom::thread::spawn(move || {
-                let record = commit_2(&[0, 1], 1);
-                apply_and_publish(
-                    &LockStats::default(),
-                    &s1,
-                    &v1,
-                    Timestamp::new(2),
-                    |s| s.apply_test_commit(&record),
-                    || (),
-                );
+                publish_2(&c1, &v1, &commit_2(&[0, 1], 1), || ());
             });
             let read_ts = Timestamp::new(visible.load(Ordering::Acquire));
-            let first = rows_at(&store, 0, read_ts);
-            let second = rows_at(&store, 1, read_ts);
+            let snapshot = cell.load(&LockStats::default());
+            let first = rows_at(&snapshot, 0, read_ts);
+            let second = rows_at(&snapshot, 1, read_ts);
             let expected = usize::from(read_ts == Timestamp::new(2));
             assert_eq!(
                 (first, second),
@@ -594,112 +607,86 @@ mod loom_tests {
             );
             writer.join().unwrap();
             assert_eq!(
-                read(&store).table(TableId::new(1)).sink.applied_through(),
+                snapshot.table(TableId::new(1)).sink.applied_through(),
                 Timestamp::new(2),
-                "every authority applied the commit"
+                "every table applied the commit"
             );
         });
     }
 
-    /// DDL (review finding 3): the authorities are advanced under a store read hold and the
-    /// catalog changes in a later write hold. A reader at its snapshot resolves the new table
-    /// iff it observed the DDL's `visible_ts`, and every authority it reaches covers its
-    /// snapshot.
+    /// DDL on the catalog root cell (Phase 21 exit 4): the section's copy and the cell take
+    /// the next snapshot before `visible_ts` is published. A reader that loads `visible_ts`,
+    /// then the snapshot, resolves the new table iff its snapshot is at or above the DDL, and
+    /// every table it reaches covers its snapshot.
     #[test]
     fn loom_ddl_is_atomic_for_readers() {
         let mut builder = loom::model::Builder::new();
         builder.preemption_bound = Some(3);
         builder.check(|| {
-            let store = crate::sync::Arc::new(RwLock::new(store_with_tables(1)));
+            let cell = cell(snapshot_with_tables(1));
             let visible = crate::sync::Arc::new(AtomicU64::new(1));
-            let (s1, v1) = (store.clone(), visible.clone());
+            let (c1, v1) = (cell.clone(), visible.clone());
             let writer = loom::thread::spawn(move || {
-                let def = TableDef {
-                    id: TableId::new(1),
-                    name: "t1".to_owned(),
-                    columns: vec![ColumnDef {
-                        name: "k".to_owned(),
-                        data_type: DataType::Int64,
-                        nullable: false,
-                    }],
-                    primary_key: ColumnId::ZERO,
-                    storage: Default::default(),
-                    evolution: Default::default(),
-                };
-                let authority = Arc::new(Table::new(
-                    def.id,
-                    Arc::new(RefAuthority::new(
-                        def.clone(),
-                        Timestamp::new(2),
-                        0,
-                        Arc::default(),
-                    )),
-                    None,
-                ));
-                apply_ddl_and_publish(
-                    &LockStats::default(),
-                    &s1,
-                    &v1,
-                    Timestamp::new(2),
-                    |s| {
-                        s.add_table(
-                            CatalogEntry {
-                                commit_ts: Timestamp::new(2),
-                                version: CatalogVersion::new(2),
-                                def,
-                            },
-                            authority,
-                        );
+                let locks = LockStats::default();
+                let mut section = c1.load(&locks);
+                let def = one_column(1);
+                let mut next = (*section).clone();
+                next.add_table(
+                    CatalogEntry {
+                        commit_ts: Timestamp::new(2),
+                        version: CatalogVersion::new(2),
+                        def: def.clone(),
                     },
-                    || (),
+                    table(&def, 2),
                 );
+                let previous = swap_for_ddl(&locks, &c1, &mut section, next, Timestamp::new(2));
+                v1.store(2, Ordering::Release);
+                drop(previous);
             });
             let read_ts = Timestamp::new(visible.load(Ordering::Acquire));
-            let (found, authorities) = {
-                let store = read(&store);
-                let version = store.catalog.catalog_version_at(read_ts);
-                let found = store.catalog.table_by_name(version, "t1").ok();
-                let authorities: Vec<_> = [Some(TableId::new(0)), found]
-                    .into_iter()
-                    .flatten()
-                    .map(|t| store.table(t).clone())
-                    .collect();
-                (found, authorities)
-            };
+            let snapshot = cell.load(&LockStats::default());
+            let version = snapshot.catalog.catalog_version_at(read_ts);
+            let found = snapshot.catalog.table_by_name(version, "t1").ok();
             assert_eq!(
                 found.is_some(),
                 read_ts == Timestamp::new(2),
                 "snapshot {read_ts} resolves the new table iff it sees the DDL"
             );
-            for authority in authorities {
+            for t in [Some(TableId::new(0)), found].into_iter().flatten() {
                 assert!(
-                    authority.sink.applied_through() >= read_ts,
-                    "every resolved authority covers snapshot {read_ts}"
+                    snapshot.table(t).sink.applied_through() >= read_ts,
+                    "every resolved table covers snapshot {read_ts}"
                 );
             }
             writer.join().unwrap();
             assert_eq!(
-                read(&store).table(TableId::ZERO).sink.applied_through(),
+                cell.load(&LockStats::default())
+                    .table(TableId::ZERO)
+                    .sink
+                    .applied_through(),
                 Timestamp::new(2),
-                "the DDL reached every authority"
+                "the DDL reached every table"
             );
         });
     }
 
     /// Chunked reads are a snapshot (Phase 10 spec): a scan at pinned `T = 2` in chunks of one
-    /// row, against `apply_and_publish` of `T + 1` (updating and deleting the rows) and a GC
-    /// step at `T`, returns exactly the rows of `T`.
+    /// row, against the publish of `T + 1` (updating and deleting the rows) and a GC step at
+    /// `T`, returns exactly the rows of `T`.
     #[test]
     fn loom_chunked_scan_is_a_snapshot() {
         let mut builder = loom::model::Builder::new();
         builder.preemption_bound = Some(3);
         builder.check(|| {
-            let store = store_with_tables(1);
-            store.apply_test_commit(&commit_2(&[0], 2));
-            let store = crate::sync::Arc::new(RwLock::new(store));
+            let snapshot = snapshot_with_tables(1);
+            snapshot.apply_test_commit(&commit_2(&[0], 2));
+            let cell = cell(snapshot);
             let visible = crate::sync::Arc::new(AtomicU64::new(2));
-            let authority = read(&store).table(TableId::ZERO).clone();
-            let (s1, v1) = (store.clone(), visible.clone());
+            let table = cell
+                .load(&LockStats::default())
+                .table(TableId::ZERO)
+                .clone();
+            let (c1, v1) = (cell.clone(), visible.clone());
             let writer = loom::thread::spawn(move || {
                 let record = CommitRecord {
                     commit_ts: Timestamp::new(3),
@@ -718,20 +705,13 @@ mod loom_tests {
                         },
                     ],
                 };
-                apply_and_publish(
-                    &LockStats::default(),
-                    &s1,
-                    &v1,
-                    Timestamp::new(3),
-                    |s| s.apply_test_commit(&record),
-                    || (),
-                );
+                publish_2(&c1, &v1, &record, || ());
             });
-            let gc_authority = authority.clone();
+            let gc_table = table.clone();
             let gc = loom::thread::spawn(move || {
-                gc_authority.gc.prune(Timestamp::new(2), usize::MAX);
+                gc_table.gc.prune(Timestamp::new(2), usize::MAX);
             });
-            let rows = crate::table::read_all(&*authority.reader, Timestamp::new(2), 1)
+            let rows = crate::table::read_all(&*table.reader, Timestamp::new(2), 1)
                 .expect("the reference authority never fails a read");
             let expected: Vec<(RowId, Row)> = (0..2)
                 .map(|i| {
@@ -754,10 +734,9 @@ mod loom_tests {
         let mut builder = loom::model::Builder::new();
         builder.preemption_bound = Some(3);
         builder.check(|| {
-            let store = crate::sync::Arc::new(RwLock::new(Store::default()));
             let visible = crate::sync::Arc::new(AtomicU64::new(1));
             let sub = std::sync::Arc::new(crate::stream::Subscription::new(4));
-            let (s1, v1, sub1) = (store.clone(), visible.clone(), sub.clone());
+            let (v1, sub1) = (visible.clone(), sub.clone());
             let writer = loom::thread::spawn(move || {
                 let record = Record::Commit(CommitRecord {
                     commit_ts: Timestamp::new(2),
@@ -765,12 +744,10 @@ mod loom_tests {
                     catalog_version: CatalogVersion::new(0),
                     mutations: Vec::new(),
                 });
-                apply_and_publish(
-                    &LockStats::default(),
-                    &s1,
+                publish(
                     &v1,
                     Timestamp::new(2),
-                    |_| (),
+                    || (),
                     || {
                         sub1.push(std::sync::Arc::new(record));
                     },
