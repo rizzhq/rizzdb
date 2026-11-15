@@ -13,7 +13,7 @@ use nexdb_core::{Error, Row, TableId, Timestamp, Value};
 use nexdb_log::{DurableConfig, SimVfs};
 use nexdb_model::history::{Op, OpResult, RowSpec, items_table};
 use nexdb_model::{Model, ModelTxn, seed};
-use nexdb_txn::{Engine, EngineConfig, Txn};
+use nexdb_txn::{Engine, EngineConfig, TestHooks, Txn};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
@@ -492,8 +492,11 @@ fn projection_scans_under_concurrency() {
         let executor = ThreadExecutor::new();
         let config = EngineConfig {
             block_rows: 8,
-            work_batch: 7,
             executor: Some(executor.clone()),
+            test: TestHooks {
+                work_batch: 7,
+                ..config().test
+            },
             ..config()
         };
         let engine = Engine::create(Arc::new(SimVfs::new(seed)), config).unwrap();

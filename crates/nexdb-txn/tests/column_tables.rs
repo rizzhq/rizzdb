@@ -12,7 +12,7 @@ use nexdb_core::{
     ColumnDef, ColumnId, DataType, Error, Row, TableDefInput, TableId, TableStorage, Value,
 };
 use nexdb_log::{SimVfs, Vfs};
-use nexdb_txn::{Engine, EngineConfig, LsmConfig, RowStorage};
+use nexdb_txn::{Engine, EngineConfig, LsmConfig, RowStorage, TestHooks};
 
 fn table(name: &str) -> TableDefInput {
     TableDefInput {
@@ -120,7 +120,10 @@ fn column_primary_tables_mix_with_lsm_and_reference_tables() {
     let vfs = SimVfs::new(2);
     let cfg = EngineConfig {
         column_primary_tables: vec!["col".to_owned()],
-        columnar_tables: vec!["test_authority".to_owned()],
+        test: TestHooks {
+            columnar_tables: vec!["test_authority".to_owned()],
+            ..config(RowStorage::Lsm).test
+        },
         ..config(RowStorage::Lsm)
     };
     let e = Engine::create(shared(&vfs), cfg.clone()).unwrap();

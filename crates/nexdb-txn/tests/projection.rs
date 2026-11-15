@@ -12,7 +12,7 @@ use nexdb_core::{
     Value, ValueRange,
 };
 use nexdb_log::{DurableConfig, SimVfs};
-use nexdb_txn::{Engine, EngineConfig, Lifecycle};
+use nexdb_txn::{Engine, EngineConfig, Lifecycle, TestHooks};
 
 const T: TableId = TableId::ZERO;
 const P: ProjectionId = ProjectionId::ZERO;
@@ -310,7 +310,10 @@ fn compaction_never_uncovers_a_live_snapshot() {
 fn gc_rewrites_the_delta_and_raises_coverage() {
     let config = EngineConfig {
         block_rows: 2,
-        work_batch: 2,
+        test: TestHooks {
+            work_batch: 2,
+            ..TestHooks::default()
+        },
         ..EngineConfig::default()
     };
     let e = Engine::create(Arc::new(SimVfs::new(1)), config).unwrap();
@@ -434,7 +437,10 @@ fn partial_pumps_are_never_stale() {
         let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed);
         let config = EngineConfig {
             block_rows: 2,
-            work_batch: 2,
+            test: TestHooks {
+                work_batch: 2,
+                ..TestHooks::default()
+            },
             ..EngineConfig::default()
         };
         let e = Engine::create(Arc::new(SimVfs::new(seed)), config).unwrap();

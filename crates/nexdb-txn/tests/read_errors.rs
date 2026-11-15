@@ -14,7 +14,7 @@ use nexdb_core::{
 use nexdb_log::files::{file_name, parse_file_name};
 use nexdb_log::{SimVfs, Vfs};
 use nexdb_txn::testing::ReadFaults;
-use nexdb_txn::{Engine, EngineConfig, Lifecycle, SimClock};
+use nexdb_txn::{Engine, EngineConfig, Lifecycle, SimClock, TestHooks};
 
 const FAULTY: &str = "faulty";
 const OTHER: &str = "other";
@@ -60,8 +60,11 @@ struct Setup {
 
 fn config(faults: &Arc<ReadFaults>, clock: &Arc<SimClock>) -> EngineConfig {
     EngineConfig {
-        read_faults: Some(faults.clone()),
         clock: clock.clone(),
+        test: TestHooks {
+            read_faults: Some(faults.clone()),
+            ..TestHooks::default()
+        },
         ..EngineConfig::default()
     }
 }

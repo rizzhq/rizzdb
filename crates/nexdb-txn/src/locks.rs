@@ -21,7 +21,7 @@ use crate::sync::{
 };
 
 /// N of the lock-hold invariant (ADR 0019): at most this many work items per hold outside the
-/// commit section. Every batch size defaults to it (`EngineConfig::work_batch`).
+/// commit section. Every batch size defaults to it (`TestHooks::work_batch`).
 pub const WORK_BOUND: usize = 1_024;
 
 /// Where this thread is with respect to the commit section.

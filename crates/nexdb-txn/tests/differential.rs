@@ -11,7 +11,7 @@ use nexdb_core::{Error, TableId, Timestamp};
 use nexdb_log::{DurableConfig, SimVfs};
 use nexdb_model::history::{HistoryConfig, OpResult, execute, execute_steps, generate};
 use nexdb_model::{Model, seed};
-use nexdb_txn::{Engine, EngineConfig};
+use nexdb_txn::{Engine, EngineConfig, TestHooks};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
@@ -443,7 +443,10 @@ const RUN_MERGES: usize = 375;
 fn projection_config() -> EngineConfig {
     EngineConfig {
         block_rows: 4,
-        work_batch: 4,
+        test: TestHooks {
+            work_batch: 4,
+            ..config().test
+        },
         ..config()
     }
 }
@@ -828,7 +831,6 @@ fn lsm_matches_reference(seeds: usize, block_cache: bool) {
     use nexdb_txn::{LsmConfig, RowStorage};
     let lsm_config = |row_storage| EngineConfig {
         row_storage,
-        work_batch: 5,
         lsm: LsmConfig {
             memory_budget: 1 << 20,
             block_bytes: 512,
@@ -838,6 +840,10 @@ fn lsm_matches_reference(seeds: usize, block_cache: bool) {
             memtable_bytes: Some(4 << 10),
             block_cache,
             ..LsmConfig::default()
+        },
+        test: TestHooks {
+            work_batch: 5,
+            ..config().test
         },
         ..config()
     };

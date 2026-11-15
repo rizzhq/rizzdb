@@ -171,7 +171,7 @@ impl<'a> EngineReplay<'a> {
     /// pin exists before the engine starts, so nothing older is readable; without this the
     /// versions stayed until the first GC pass), in steps of `work_batch` until none is left.
     pub(crate) fn end_replay(&self, visible_ts: Timestamp) {
-        let batch = self.config.work_batch.max(1);
+        let batch = self.config.test.work_batch.max(1);
         for t in self.tables.values() {
             t.authority.end_replay(visible_ts);
             while t.authority.prune(visible_ts, batch).more {}
@@ -322,7 +322,7 @@ impl ReplayTarget for EngineReplay<'_> {
         loaded::apply(
             &mut self.loaded,
             record,
-            self.config.inject_rep_panic,
+            self.config.test.inject_rep_panic,
             &mut self.derived,
         );
         Ok(())

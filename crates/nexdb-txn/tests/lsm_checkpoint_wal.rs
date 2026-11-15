@@ -232,7 +232,7 @@ fn the_wal_held_back_stays_bounded() {
 fn a_failed_checkpoint_with_a_held_ticket_keeps_the_entry_and_the_wal() {
     let faults = nexdb_txn::testing::ReadFaults::new("z");
     let mut cfg = config(64 << 20, RowStorage::Lsm);
-    cfg.read_faults = Some(faults.clone());
+    cfg.test.read_faults = Some(faults.clone());
     let vfs = SimVfs::new(4);
     let e = Engine::create(shared(&vfs), cfg.clone()).unwrap();
     let (held, _) = e.create_table(table("held")).unwrap();

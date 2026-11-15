@@ -76,7 +76,7 @@ pub(crate) struct IndexFileExpect {
     pub column_slots: u32,
     /// The entry's `replay_from`.
     pub replay_from: Timestamp,
-    /// The index's code limit (`EngineConfig::max_index_codes`).
+    /// The index's code limit (`TestHooks::max_index_codes`).
     pub max_codes: u32,
 }
 

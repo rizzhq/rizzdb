@@ -26,7 +26,7 @@ use nexdb_log::wal::segment_name;
 use nexdb_log::{DurableConfig, DurableState, SimVfs, Vfs, VfsFile};
 use nexdb_model::seed::for_each_seed;
 use nexdb_txn::testing::{ShadowValidator, check_derived_files, check_derived_files_with};
-use nexdb_txn::{Engine, EngineConfig, EngineInner, LockClass, RowStorage};
+use nexdb_txn::{Engine, EngineConfig, EngineInner, LockClass, RowStorage, TestHooks};
 
 /// The full-state checkpoint's tests (13a: table files, chunked reads, content equality)
 /// pin the reference authority (Phase 13b item 7); the LSM checkpoint is tested in
@@ -151,11 +151,14 @@ fn checkpoint_files_equal_the_validated_state() {
     for_each_seed(16, |seed| {
         let mut rng = ChaCha8Rng::seed_from_u64(seed);
         let config = EngineConfig {
-            work_batch: rng.random_range(1..=5),
             durable: DurableConfig {
                 segment_size: 2_048,
                 phase_probe: None,
                 ..DurableConfig::default()
+            },
+            test: TestHooks {
+                work_batch: rng.random_range(1..=5),
+                ..reference().test
             },
             ..reference()
         };
@@ -316,7 +319,10 @@ impl Checked {
 fn commits_between_checkpoint_chunks() {
     let vfs = SimVfs::new(3);
     let config = EngineConfig {
-        work_batch: 3,
+        test: TestHooks {
+            work_batch: 3,
+            ..reference().test
+        },
         ..reference()
     };
     let engine = Engine::create(Arc::new(vfs.clone()), config.clone()).unwrap();
@@ -421,7 +427,10 @@ fn checkpoint_rows_are_read_outside_the_commit_section() {
         Arc::new(SimVfs::new(1)),
         EngineConfig {
             lock_stats: true,
-            work_batch: 7,
+            test: TestHooks {
+                work_batch: 7,
+                ..reference().test
+            },
             ..reference()
         },
     )
@@ -454,7 +463,10 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
 fn shadow_validator_and_recovery_name_a_broken_commit() {
     let vfs = SimVfs::new(1);
     let config = EngineConfig {
-        break_uniqueness: true,
+        test: TestHooks {
+            break_uniqueness: true,
+            ..reference().test
+        },
         ..reference()
     };
     let engine = Engine::create(Arc::new(vfs.clone()), config).unwrap();
@@ -669,11 +681,14 @@ fn interleaving(
         shared: shared.clone(),
     });
     let config = EngineConfig {
-        work_batch: 2,
         durable: DurableConfig {
             segment_size: 256,
             phase_probe: None,
             ..DurableConfig::default()
+        },
+        test: TestHooks {
+            work_batch: 2,
+            ..storage_config(storage).test
         },
         ..storage_config(storage)
     };

@@ -78,7 +78,7 @@ impl Retired {
     }
 }
 
-/// The message of an injected representation panic (`EngineConfig::inject_rep_panic`).
+/// The message of an injected representation panic (`TestHooks::inject_rep_panic`).
 pub(crate) const INJECTED_PANIC: &str = "injected representation panic";
 
 #[cfg(not(loom))]
@@ -114,7 +114,7 @@ pub(crate) fn with_injection<R>(inject: bool, f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// Test hook (`EngineConfig::inject_rep_panic`): a writer calls this in the middle of its
+/// Test hook (`TestHooks::inject_rep_panic`): a writer calls this in the middle of its
 /// synchronous apply (after half of a record's mutations were appended, or for an index
 /// after the first path copy); it panics when the hook names this representation and commit.
 pub(crate) fn injection_point() {
@@ -315,7 +315,7 @@ pub(crate) struct SyncReps {
     writers: BTreeMap<RepId, Box<dyn SyncWriter>>,
     /// Retired during the current section; taken by `CommitGuard::drop`.
     pub retired: Retired,
-    /// `EngineConfig::inject_rep_panic`.
+    /// `TestHooks::inject_rep_panic`.
     inject: Option<(RepId, Timestamp)>,
 }
 
@@ -775,7 +775,10 @@ mod tests {
     fn a_panic_in_apply_disconnects_only_that_writer() {
         quiet_injected_panics();
         let e = engine(EngineConfig {
-            inject_rep_panic: Some((rep(0), Timestamp::new(4))),
+            test: crate::TestHooks {
+                inject_rep_panic: Some((rep(0), Timestamp::new(4))),
+                ..crate::TestHooks::default()
+            },
             ..EngineConfig::default()
         });
         let failing = attach(&e, rep(0), A);
@@ -865,7 +868,10 @@ mod tests {
     #[test]
     fn an_authority_panic_poisons() {
         let e = engine(EngineConfig {
-            inject_authority_panic: Some(Timestamp::new(3)),
+            test: crate::TestHooks {
+                inject_authority_panic: Some(Timestamp::new(3)),
+                ..crate::TestHooks::default()
+            },
             ..EngineConfig::default()
         });
         let s = attach(&e, rep(0), A);

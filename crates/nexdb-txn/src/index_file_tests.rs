@@ -34,7 +34,10 @@ fn engine(vfs: &std::sync::Arc<SimVfs>, work_batch: usize) -> Engine {
         vfs.clone(),
         EngineConfig {
             stream_capacity: 8,
-            work_batch,
+            test: crate::TestHooks {
+                work_batch,
+                ..crate::TestHooks::default()
+            },
             ..EngineConfig::default()
         },
     )

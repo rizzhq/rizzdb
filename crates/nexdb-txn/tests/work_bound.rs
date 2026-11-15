@@ -17,7 +17,7 @@ use nexdb_core::{
 };
 use nexdb_log::SimVfs;
 use nexdb_txn::testing::ShadowValidator;
-use nexdb_txn::{Engine, EngineConfig, LockClass, LockStatsSnapshot, Step};
+use nexdb_txn::{Engine, EngineConfig, LockClass, LockStatsSnapshot, Step, TestHooks};
 
 const N: usize = nexdb_txn::locks::WORK_BOUND;
 const ROWS: i64 = 3 * N as i64 + 17;
@@ -193,7 +193,10 @@ fn workload(work_batch: usize) -> (BTreeMap<LockClass, LockStatsSnapshot>, Insta
     let vfs = SimVfs::new(9);
     let config = EngineConfig {
         lock_stats: true,
-        work_batch,
+        test: TestHooks {
+            work_batch,
+            ..TestHooks::default()
+        },
         ..EngineConfig::default()
     };
     let e = Engine::create(Arc::new(vfs.clone()), config.clone()).unwrap();
@@ -480,8 +483,11 @@ fn scan_chunk_is_clamped_to_the_work_batch() {
     for work_batch in [N, 7] {
         let config = EngineConfig {
             lock_stats: true,
-            work_batch,
             row_storage: nexdb_txn::RowStorage::Reference,
+            test: TestHooks {
+                work_batch,
+                ..TestHooks::default()
+            },
             ..EngineConfig::default()
         };
         let e = Engine::create(Arc::new(SimVfs::new(4)), config).unwrap();

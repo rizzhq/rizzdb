@@ -24,7 +24,7 @@ use nexdb_log::files::file_name;
 use nexdb_log::{DurableState, SimVfs, Vfs};
 use nexdb_query::execute;
 use nexdb_txn::testing::{ShadowValidator, manifest_contents};
-use nexdb_txn::{Engine, EngineConfig, EngineInner, LsmConfig, RowStorage};
+use nexdb_txn::{Engine, EngineConfig, EngineInner, LsmConfig, RowStorage, TestHooks};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
@@ -217,7 +217,7 @@ fn check_representations(engine: &Engine, expected: &Contents) {
 fn crash_config(storage: RowStorage) -> EngineConfig {
     let mut config = engine_config(None);
     config.durable.segment_size = 16 << 10;
-    config.work_batch = 64;
+    config.test.work_batch = 64;
     config.row_storage = storage;
     config.lsm = LsmConfig {
         run_target_bytes: 16 << 10,
@@ -757,7 +757,10 @@ pub struct LoadedRecovery {
 fn open_and_cover(vfs: &SimVfs, seed: u64, load: bool, storage: RowStorage) -> RecoveryOpen {
     let config = EngineConfig {
         row_storage: storage,
-        load_representations: load,
+        test: TestHooks {
+            load_representations: load,
+            ..engine_config(None).test
+        },
         ..engine_config(None)
     };
     let crashed = vfs.crash(seed);
@@ -800,7 +803,7 @@ fn open_and_cover(vfs: &SimVfs, seed: u64, load: bool, storage: RowStorage) -> R
 /// Phase 14 exit criterion 3, measured: the L1 table (`rows` rows, LSM storage, `SimVfs`) with
 /// its projection and index, closed after `checkpoint_flushing()` (nothing replayed, no
 /// re-persist in the timed path), opened twice from the same durable state: once loading the
-/// representations, once with `EngineConfig::load_representations = false`. Each figure is the
+/// representations, once with `TestHooks::load_representations = false`. Each figure is the
 /// time from `open` until both representations cover `visible_ts`.
 ///
 /// With `dirty_updates > 0` (the large-D run, no target): a read-only snapshot is held while

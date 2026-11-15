@@ -193,7 +193,7 @@ struct Transient {
 fn build_transient(rows: i64) -> [Transient; 3] {
     let vfs = Arc::new(SimVfs::new(1));
     let config = engine_config(None);
-    let (work_batch, block_rows) = (config.work_batch, config.block_rows);
+    let (work_batch, block_rows) = (config.test.work_batch, config.block_rows);
     let engine = Engine::create(vfs, config).expect("create");
     engine.create_table(items_table()).expect("table");
     create_tags(&engine);
@@ -306,7 +306,7 @@ fn rep_bytes(rows: i64) -> bool {
     engine.gc();
     // Warm the LSM caches (as `build-transient`), so their growth during the builds' scans is
     // not counted as representation heap.
-    let work_batch = engine_config(None).work_batch;
+    let work_batch = engine_config(None).test.work_batch;
     for table in [ITEMS, TAGS] {
         max_chunk(&engine, table, work_batch);
         max_chunk(&engine, table, work_batch);

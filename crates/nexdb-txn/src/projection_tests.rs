@@ -89,7 +89,10 @@ fn assert_exact_at(e: &EngineInner, ts: Timestamp) {
 fn swaps_with_commits_at_every_step() {
     for compact in [true, false] {
         let e = engine(EngineConfig {
-            work_batch: 4,
+            test: crate::TestHooks {
+                work_batch: 4,
+                ..crate::TestHooks::default()
+            },
             ..EngineConfig::default()
         });
         for k in 0..6 {
@@ -168,7 +171,10 @@ fn swaps_with_commits_at_every_step() {
 #[test]
 fn a_registration_far_behind_is_retried() {
     let e = engine(EngineConfig {
-        work_batch: 4,
+        test: crate::TestHooks {
+            work_batch: 4,
+            ..crate::TestHooks::default()
+        },
         ..EngineConfig::default()
     });
     put(&e, 0, 0);
@@ -239,7 +245,10 @@ fn a_rebuild_between_registration_and_install_abandons_the_swap() {
 #[test]
 fn a_loaded_root_never_changes() {
     let e = engine(EngineConfig {
-        work_batch: 4,
+        test: crate::TestHooks {
+            work_batch: 4,
+            ..crate::TestHooks::default()
+        },
         ..EngineConfig::default()
     });
     for k in 0..5 {
@@ -271,7 +280,10 @@ fn a_loaded_root_never_changes() {
 #[test]
 fn run_merges_keep_the_tiered_bound() {
     let e = engine(EngineConfig {
-        work_batch: 2,
+        test: crate::TestHooks {
+            work_batch: 2,
+            ..crate::TestHooks::default()
+        },
         ..EngineConfig::default()
     });
     put(&e, 0, 0);
@@ -303,7 +315,10 @@ fn run_merges_keep_the_tiered_bound() {
 #[test]
 fn a_creeping_horizon_does_not_rewrite_every_pass() {
     let e = engine(EngineConfig {
-        work_batch: 8,
+        test: crate::TestHooks {
+            work_batch: 8,
+            ..crate::TestHooks::default()
+        },
         ..EngineConfig::default()
     });
     put(&e, 0, 0);
@@ -323,8 +338,11 @@ fn a_creeping_horizon_does_not_rewrite_every_pass() {
 #[test]
 fn a_parked_reader_delays_nothing() {
     let e = engine(EngineConfig {
-        work_batch: 64,
         lock_stats: true,
+        test: crate::TestHooks {
+            work_batch: 64,
+            ..crate::TestHooks::default()
+        },
         ..EngineConfig::default()
     });
     put(&e, 0, 0);
@@ -369,7 +387,10 @@ fn a_panic_in_the_apply_disconnects_only_it_projection() {
     let clock = SimClock::new();
     let e = engine(EngineConfig {
         clock: clock.clone(),
-        inject_rep_panic: Some((RepId::Projection(P), Timestamp::new(6))),
+        test: crate::TestHooks {
+            inject_rep_panic: Some((RepId::Projection(P), Timestamp::new(6))),
+            ..crate::TestHooks::default()
+        },
         ..EngineConfig::default()
     });
     e.create_projection("q", T, vec![ColumnId::ZERO]).unwrap(); // the other projection
@@ -532,11 +553,14 @@ fn compaction_builds_are_cancelled_asynchronously() {
 fn swaps_install_under_saturation() {
     const KEYS: i64 = 16 * 100 + 300;
     let e = engine(EngineConfig {
-        work_batch: 64,
         // Commit-mutex saturation: with tiny LSM memtables (`NEXDB_LSM_TINY=1`) the writers
         // mostly wait in the write stall before the mutex, so the yield this test waits for
         // does not arise (Phase 13b item 7: pinned to the reference authority).
         row_storage: crate::RowStorage::Reference,
+        test: crate::TestHooks {
+            work_batch: 64,
+            ..crate::TestHooks::default()
+        },
         ..EngineConfig::default()
     });
     let mut tx = e.begin();
@@ -674,7 +698,10 @@ fn swaps_install_under_saturation() {
 fn waiting_after_a_disconnect_waits_out_the_backoff() {
     quiet_injected_panics();
     let e = engine(EngineConfig {
-        inject_rep_panic: Some((RepId::Projection(P), Timestamp::new(4))),
+        test: crate::TestHooks {
+            inject_rep_panic: Some((RepId::Projection(P), Timestamp::new(4))),
+            ..crate::TestHooks::default()
+        },
         ..EngineConfig::default()
     });
     put(&e, 0, 0); // commit 3
@@ -693,8 +720,11 @@ fn waiting_after_a_disconnect_waits_out_the_backoff() {
 fn waiting_for_a_failed_projection_returns_false() {
     quiet_injected_panics();
     let e = engine(EngineConfig {
-        inject_rep_panic: Some((RepId::Projection(P), Timestamp::new(4))),
         max_rebuilds: 1,
+        test: crate::TestHooks {
+            inject_rep_panic: Some((RepId::Projection(P), Timestamp::new(4))),
+            ..crate::TestHooks::default()
+        },
         ..EngineConfig::default()
     });
     put(&e, 0, 0); // commit 3

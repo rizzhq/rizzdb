@@ -195,49 +195,19 @@ pub struct EngineConfig {
     pub block_rows: usize,
     /// Runs the maintenance task in the background; `None` means callers run `maintain()`.
     pub executor: Option<std::sync::Arc<dyn Executor>>,
-    /// **Test only:** names of tables whose authority is the append-only columnar test
-    /// authority (Phase 8), which supports inserts only. Not persisted: reopening a database
-    /// must pass the same list.
-    pub columnar_tables: Vec<String>,
     /// Phase 15: names of tables created column-primary under `RowStorage::Lsm` (mixed
-    /// databases); `Unsupported` under `RowStorage::Reference`. A name in `columnar_tables`
+    /// databases); `Unsupported` under `RowStorage::Reference`. A name in `test.columnar_tables`
     /// wins. Persisted in the catalog (unlike `columnar_tables`): reopening needs no list.
     pub column_primary_tables: Vec<String>,
     /// Records lock wait and hold times per lock class (ADR 0019; measurement only). Off by
     /// default: recording costs about 9 % of saturated commit throughput (Phase 8 review);
     /// the bench turns it on explicitly.
     pub lock_stats: bool,
-    /// **Test only:** the recent-change table's minimum prune budget per commit (default
-    /// 1 024, ADR 0019); tests lower it so prunes stop inside a commit's entries.
-    #[doc(hidden)]
-    pub conflict_prune_batch: usize,
-    /// **Test only:** the batch size of every bounded operation (chunked reads, GC steps,
-    /// prunes, checkpoint reads; default [`locks::WORK_BOUND`], ADR 0019); tests lower it.
-    #[doc(hidden)]
-    pub work_batch: usize,
     /// Snapshot age limits (ADR 0017).
     pub pin_policy: PinPolicy,
     /// Monotonic time for pin ages and timeouts (ADR 0017 clock seam); tests pass a
     /// [`SimClock`].
     pub clock: std::sync::Arc<dyn Clock>,
-    /// **Test only:** skips the insert-time uniqueness check and the reference authority's
-    /// apply checks, so a test can commit a record that breaks a row-level rule (the shadow
-    /// validator test, Phase 10 spec).
-    #[doc(hidden)]
-    pub break_uniqueness: bool,
-    /// **Test only:** panics inside that representation's synchronous apply of that commit,
-    /// after half of its mutations were appended (Phase 11 spec, "Failure semantics"); the
-    /// representation is disconnected and rebuilt, the commit succeeds. At a timestamp that
-    /// recovery replays into a loaded representation (Phase 14), the replay apply panics and
-    /// the representation is rebuilt instead of attached ("replay panic"). Requires `panic =
-    /// "unwind"` (the workspace default): under `abort` a representation panic aborts the
-    /// process and recovery rebuilds the representation.
-    #[doc(hidden)]
-    pub inject_rep_panic: Option<(RepId, Timestamp)>,
-    /// **Test only:** panics inside the authority apply of that commit, which poisons the
-    /// engine (ADR 0016: only an authority failure poisons).
-    #[doc(hidden)]
-    pub inject_authority_panic: Option<Timestamp>,
     /// How long a forced query waits for a representation being rebuilt after a failure to
     /// re-attach before it returns `NotCovered` (default 100 ms, clock seam; ADR 0016
     /// amendment 8).
@@ -252,26 +222,61 @@ pub struct EngineConfig {
     /// registration) that is waiting for the commit mutex (default 2 ms, clock seam; ADR 0016
     /// amendment 10).
     pub maintenance_priority_wait: std::time::Duration,
-    /// **Test only:** distinct values one index may intern over its lifetime (default and
-    /// maximum `u32::MAX − 1`, Phase 11 spec `ValueCodes`); exceeding it is a failed apply,
-    /// which disconnects the index (or a failed build).
-    #[doc(hidden)]
-    pub max_index_codes: u32,
     /// The tiered merge policy of projection delta runs (Phase 11 spec, "Delta log").
     pub run_merge_policy: nexdb_column::RunMergePolicy,
     /// A projection is compacted without a request once its delta holds more than
     /// `max(compaction_threshold, segment rows / 8)` entries, at least half of them at or
     /// below the version horizon (default 16 × 1 024; `usize::MAX` disables it).
     pub compaction_threshold: usize,
-    /// **Test only:** read-error injection for one table ([`testing::ReadFaults`], Phase 13b
-    /// item 1); `None` (the default) injects nothing.
-    #[doc(hidden)]
-    pub read_faults: Option<std::sync::Arc<testing::ReadFaults>>,
     /// How new tables store their rows (Phase 13b; default [`RowStorage::Lsm`] since item 7).
     /// A database's existing tables keep their kind (mixed databases).
     pub row_storage: RowStorage,
     /// LSM settings (Phase 13b).
     pub lsm: LsmConfig,
+    /// **Test only:** test hooks and fault injection, separate from tuning (Phase 19 spec,
+    /// exit 4).
+    #[doc(hidden)]
+    pub test: TestHooks,
+}
+
+/// **Test only:** the test-only and fault-injection settings of [`EngineConfig`] (Phase 19
+/// spec, exit 4); `nexdb-bench` sets `work_batch` and `load_representations` for measurements.
+/// The default is the production behavior.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct TestHooks {
+    /// **Test only:** names of tables whose authority is the append-only columnar test
+    /// authority (Phase 8), which supports inserts only. Not persisted: reopening a database
+    /// must pass the same list.
+    pub columnar_tables: Vec<String>,
+    /// **Test only:** the recent-change table's minimum prune budget per commit (default
+    /// 1 024, ADR 0019); tests lower it so prunes stop inside a commit's entries.
+    pub conflict_prune_batch: usize,
+    /// **Test only:** the batch size of every bounded operation (chunked reads, GC steps,
+    /// prunes, checkpoint reads; default [`locks::WORK_BOUND`], ADR 0019); tests lower it.
+    pub work_batch: usize,
+    /// **Test only:** skips the insert-time uniqueness check and the reference authority's
+    /// apply checks, so a test can commit a record that breaks a row-level rule (the shadow
+    /// validator test, Phase 10 spec).
+    pub break_uniqueness: bool,
+    /// **Test only:** panics inside that representation's synchronous apply of that commit,
+    /// after half of its mutations were appended (Phase 11 spec, "Failure semantics"); the
+    /// representation is disconnected and rebuilt, the commit succeeds. At a timestamp that
+    /// recovery replays into a loaded representation (Phase 14), the replay apply panics and
+    /// the representation is rebuilt instead of attached ("replay panic"). Requires `panic =
+    /// "unwind"` (the workspace default): under `abort` a representation panic aborts the
+    /// process and recovery rebuilds the representation.
+    pub inject_rep_panic: Option<(RepId, Timestamp)>,
+    /// **Test only:** panics inside the authority apply of that commit, which poisons the
+    /// engine (ADR 0016: only an authority failure poisons).
+    pub inject_authority_panic: Option<Timestamp>,
+    /// **Test only:** distinct values one index may intern over its lifetime (default and
+    /// maximum `u32::MAX − 1`, Phase 11 spec `ValueCodes`); exceeding it is a failed apply,
+    /// which disconnects the index (or a failed build).
+    pub max_index_codes: u32,
+    /// **Test only:** read-error injection for one table ([`testing::ReadFaults`], Phase 13b
+    /// item 1); `None` (the default) injects nothing.
+    pub read_faults: Option<std::sync::Arc<testing::ReadFaults>>,
     /// **Measurement only:** load persisted projections and indexes at recovery (default
     /// `true`, Phase 14). `false` treats every derived entry as `rebuild-required`: every
     /// representation is rebuilt through the handover after open (exit criterion 3's
@@ -282,8 +287,39 @@ pub struct EngineConfig {
     /// `rebuild-required` and retires its persisted file, and without a re-persist the first
     /// checkpoint after the rebuild replaces it; a later open with `true` finds no file to load
     /// until the rebuilt representations are persisted again.
-    #[doc(hidden)]
     pub load_representations: bool,
+}
+
+impl Default for TestHooks {
+    fn default() -> Self {
+        Self {
+            columnar_tables: Vec::new(),
+            conflict_prune_batch: conflict::PRUNE_BATCH,
+            work_batch: locks::WORK_BOUND,
+            break_uniqueness: false,
+            inject_rep_panic: None,
+            inject_authority_panic: None,
+            max_index_codes: u32::MAX - 1,
+            read_faults: None,
+            load_representations: true,
+        }
+    }
+}
+
+impl std::fmt::Debug for TestHooks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TestHooks")
+            .field("columnar_tables", &self.columnar_tables)
+            .field("conflict_prune_batch", &self.conflict_prune_batch)
+            .field("work_batch", &self.work_batch)
+            .field("break_uniqueness", &self.break_uniqueness)
+            .field("inject_rep_panic", &self.inject_rep_panic)
+            .field("inject_authority_panic", &self.inject_authority_panic)
+            .field("max_index_codes", &self.max_index_codes)
+            .field("read_faults", &self.read_faults)
+            .field("load_representations", &self.load_representations)
+            .finish()
+    }
 }
 
 impl Default for EngineConfig {
@@ -293,27 +329,19 @@ impl Default for EngineConfig {
             stream_capacity: 65_536,
             block_rows: 1_024,
             executor: None,
-            columnar_tables: Vec::new(),
             column_primary_tables: Vec::new(),
             lock_stats: false,
-            conflict_prune_batch: conflict::PRUNE_BATCH,
-            work_batch: locks::WORK_BOUND,
             pin_policy: PinPolicy::default(),
             clock: std::sync::Arc::new(SystemClock::new()),
-            break_uniqueness: false,
-            inject_rep_panic: None,
-            inject_authority_panic: None,
             reattach_wait: std::time::Duration::from_millis(100),
             rebuild_backoff: std::time::Duration::from_millis(10),
             max_rebuilds: 5,
             maintenance_priority_wait: std::time::Duration::from_millis(2),
-            max_index_codes: u32::MAX - 1,
             run_merge_policy: nexdb_column::RunMergePolicy::default(),
             compaction_threshold: 16 * locks::WORK_BOUND,
-            read_faults: None,
             row_storage: RowStorage::default(),
             lsm: LsmConfig::default(),
-            load_representations: true,
+            test: TestHooks::default(),
         }
     }
 }
@@ -325,27 +353,19 @@ impl std::fmt::Debug for EngineConfig {
             .field("stream_capacity", &self.stream_capacity)
             .field("block_rows", &self.block_rows)
             .field("executor", &self.executor.is_some())
-            .field("columnar_tables", &self.columnar_tables)
             .field("column_primary_tables", &self.column_primary_tables)
             .field("lock_stats", &self.lock_stats)
-            .field("conflict_prune_batch", &self.conflict_prune_batch)
-            .field("work_batch", &self.work_batch)
             .field("pin_policy", &self.pin_policy)
             .field("clock", &self.clock)
-            .field("break_uniqueness", &self.break_uniqueness)
-            .field("inject_rep_panic", &self.inject_rep_panic)
-            .field("inject_authority_panic", &self.inject_authority_panic)
             .field("reattach_wait", &self.reattach_wait)
             .field("rebuild_backoff", &self.rebuild_backoff)
             .field("max_rebuilds", &self.max_rebuilds)
             .field("maintenance_priority_wait", &self.maintenance_priority_wait)
-            .field("max_index_codes", &self.max_index_codes)
             .field("run_merge_policy", &self.run_merge_policy)
             .field("compaction_threshold", &self.compaction_threshold)
-            .field("read_faults", &self.read_faults)
             .field("row_storage", &self.row_storage)
             .field("lsm", &self.lsm)
-            .field("load_representations", &self.load_representations)
+            .field("test", &self.test)
             .finish()
     }
 }
@@ -833,7 +853,7 @@ impl EngineInner {
                 (def.id, shared)
             })
             .collect();
-        let inject_rep_panic = config.inject_rep_panic;
+        let inject_rep_panic = config.test.inject_rep_panic;
         // Phase 14 recovery step 7 (P4, ADR 0016 note): every loaded writer is attached before
         // anything can commit, in the Phase 11 attach order (root → `Attached` → `applied =
         // visible_ts`), with its `RepPersist` describing its entry in the current manifest
@@ -916,7 +936,7 @@ impl EngineInner {
     /// Constructs the authority of a table (the only place that names an authority type),
     /// by the storage kind its definition records: an LSM authority for
     /// [`TableStorage::Lsm`](nexdb_core::TableStorage), else the columnar test authority if
-    /// `config.columnar_tables` names the table, else the reference authority. `component` is
+    /// `config.test.columnar_tables` names the table, else the reference authority. `component` is
     /// a full-state authority's installed manifest entry (`None` for a table without one; an
     /// LSM table is created without one).
     ///
@@ -948,31 +968,39 @@ impl EngineInner {
                     env.clone(),
                     locks,
                 )
-                .with_batch(config.work_batch),
+                .with_batch(config.test.work_batch),
             );
             let authority: std::sync::Arc<dyn Authority> = a.clone();
             return Ok(TableAuthority {
-                authority: testing::ReadFaults::wrap(config.read_faults.as_ref(), &name, authority),
+                authority: testing::ReadFaults::wrap(
+                    config.test.read_faults.as_ref(),
+                    &name,
+                    authority,
+                ),
                 lsm: Some(a),
             });
         }
-        let authority: std::sync::Arc<dyn Authority> = if config.columnar_tables.contains(&def.name)
-        {
-            std::sync::Arc::new(
-                columnar::AppendOnlyColumnar::new(def, created_at, next_sequence, locks)
-                    .with_batch(config.work_batch)
-                    .with_component(component),
-            )
-        } else {
-            std::sync::Arc::new(
-                RefAuthority::new(def, created_at, next_sequence, locks)
-                    .with_batch(config.work_batch)
-                    .with_apply_checks(!config.break_uniqueness)
-                    .with_component(component),
-            )
-        };
+        let authority: std::sync::Arc<dyn Authority> =
+            if config.test.columnar_tables.contains(&def.name) {
+                std::sync::Arc::new(
+                    columnar::AppendOnlyColumnar::new(def, created_at, next_sequence, locks)
+                        .with_batch(config.test.work_batch)
+                        .with_component(component),
+                )
+            } else {
+                std::sync::Arc::new(
+                    RefAuthority::new(def, created_at, next_sequence, locks)
+                        .with_batch(config.test.work_batch)
+                        .with_apply_checks(!config.test.break_uniqueness)
+                        .with_component(component),
+                )
+            };
         Ok(TableAuthority {
-            authority: testing::ReadFaults::wrap(config.read_faults.as_ref(), &name, authority),
+            authority: testing::ReadFaults::wrap(
+                config.test.read_faults.as_ref(),
+                &name,
+                authority,
+            ),
             lsm: None,
         })
     }
@@ -980,7 +1008,7 @@ impl EngineInner {
     /// Recovery (Phase 13a spec, "Authority trait", `open`): the authority of a table whose
     /// component is `component`. A full-state entry (13a's `CreateTable` records have
     /// `kind_version` 1: the reference authority, or the columnar test authority for a table
-    /// `config.columnar_tables` names) streams its rows from its `.tbl` file
+    /// `config.test.columnar_tables` names) streams its rows from its `.tbl` file
     /// ([`TableFileReader`]: file and row checks, `body_crc` before the authority is returned);
     /// coverage `[replay_from, replay_from]`, `next_sequence` from the entry, `component()` the
     /// entry. An LSM entry (Phase 13b) opens every run it names.
@@ -1019,12 +1047,12 @@ impl EngineInner {
                         env.clone(),
                         locks.clone(),
                     )?
-                    .with_batch(config.work_batch),
+                    .with_batch(config.test.work_batch),
                 );
                 let authority: std::sync::Arc<dyn Authority> = a.clone();
                 return Ok(TableAuthority {
                     authority: testing::ReadFaults::wrap(
-                        config.read_faults.as_ref(),
+                        config.test.read_faults.as_ref(),
                         &def.name,
                         authority,
                     ),
@@ -1044,25 +1072,29 @@ impl EngineInner {
         let load = |load_row: &dyn Fn(nexdb_core::RowId, Timestamp, nexdb_core::Row) -> bool| {
             load_component_rows(&entry, def, created_at, vfs, names, load_row)
         };
-        let authority: std::sync::Arc<dyn Authority> = if config.columnar_tables.contains(&def.name)
-        {
-            let a = columnar::AppendOnlyColumnar::new(d, created_at, entry.next_sequence, l)
-                .with_batch(config.work_batch)
-                .with_component(Some(component.clone()))
-                .opened_at(at);
-            load(&|id, ts, row| a.load_row(id, ts, row))?;
-            std::sync::Arc::new(a)
-        } else {
-            let a = RefAuthority::new(d, created_at, entry.next_sequence, l)
-                .with_batch(config.work_batch)
-                .with_apply_checks(!config.break_uniqueness)
-                .with_component(Some(component.clone()))
-                .opened_at(at);
-            load(&|id, ts, row| a.load_row(id, ts, row))?;
-            std::sync::Arc::new(a)
-        };
+        let authority: std::sync::Arc<dyn Authority> =
+            if config.test.columnar_tables.contains(&def.name) {
+                let a = columnar::AppendOnlyColumnar::new(d, created_at, entry.next_sequence, l)
+                    .with_batch(config.test.work_batch)
+                    .with_component(Some(component.clone()))
+                    .opened_at(at);
+                load(&|id, ts, row| a.load_row(id, ts, row))?;
+                std::sync::Arc::new(a)
+            } else {
+                let a = RefAuthority::new(d, created_at, entry.next_sequence, l)
+                    .with_batch(config.test.work_batch)
+                    .with_apply_checks(!config.test.break_uniqueness)
+                    .with_component(Some(component.clone()))
+                    .opened_at(at);
+                load(&|id, ts, row| a.load_row(id, ts, row))?;
+                std::sync::Arc::new(a)
+            };
         Ok(TableAuthority {
-            authority: testing::ReadFaults::wrap(config.read_faults.as_ref(), &def.name, authority),
+            authority: testing::ReadFaults::wrap(
+                config.test.read_faults.as_ref(),
+                &def.name,
+                authority,
+            ),
             lsm: None,
         })
     }
@@ -1330,9 +1362,9 @@ impl EngineInner {
         self.priority_gate.1.notify_all();
     }
 
-    /// The batch size of bounded operations (`EngineConfig::work_batch`).
+    /// The batch size of bounded operations (`TestHooks::work_batch`).
     pub(crate) fn work_batch(&self) -> usize {
-        self.config.work_batch.max(1)
+        self.config.test.work_batch.max(1)
     }
 
     /// **Measurement only:** resets the maxima of the lock statistics and of [`SyncStats`], so
@@ -1921,7 +1953,7 @@ impl EngineInner {
             // Chosen at creation from the configuration (Phase 13b, review 13b-3.3); the
             // columnar test authority's tables stay full-state.
             // Phase 15: column-primary under `RowStorage::Column` or by name.
-            let storage = if self.config.columnar_tables.contains(&input.name) {
+            let storage = if self.config.test.columnar_tables.contains(&input.name) {
                 nexdb_core::TableStorage::Reference
             } else if self.config.row_storage == RowStorage::Column
                 || self.config.column_primary_tables.contains(&input.name)
@@ -2184,7 +2216,7 @@ impl EngineInner {
             let latest = store.catalog.latest_catalog_version();
             let current = store.catalog.table_def(latest, table)?;
             if matches!(&change, nexdb_core::SchemaChange::AddColumn { .. })
-                && self.config.columnar_tables.contains(&current.name)
+                && self.config.test.columnar_tables.contains(&current.name)
             {
                 return Err(Error::Unsupported {
                     message: format!(
@@ -3678,7 +3710,10 @@ mod tests {
         let duplicate = write(5, &[7, 7]);
         let valid = write(6, &[7, 8]);
         let columnar = EngineConfig {
-            columnar_tables: vec!["t".to_owned()],
+            test: TestHooks {
+                columnar_tables: vec!["t".to_owned()],
+                ..TestHooks::default()
+            },
             ..EngineConfig::default()
         };
         for c in [&config, &columnar] {

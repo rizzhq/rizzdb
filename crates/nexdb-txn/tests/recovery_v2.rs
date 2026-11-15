@@ -37,7 +37,7 @@ use nexdb_log::{
     RowMutation, SimVfs, Vfs,
 };
 use nexdb_txn::testing::ShadowValidator;
-use nexdb_txn::{Engine, EngineConfig, InvalidRecordPolicy, Truncation};
+use nexdb_txn::{Engine, EngineConfig, InvalidRecordPolicy, TestHooks, Truncation};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
@@ -164,13 +164,16 @@ fn shared(vfs: &SimVfs) -> Arc<dyn Vfs> {
 
 fn config(policy: InvalidRecordPolicy, columnar: &[&str]) -> EngineConfig {
     EngineConfig {
-        work_batch: 2,
         durable: DurableConfig {
             segment_size: 512,
             invalid_record: policy,
             ..DurableConfig::default()
         },
-        columnar_tables: columnar.iter().map(|s| (*s).to_owned()).collect(),
+        test: TestHooks {
+            work_batch: 2,
+            columnar_tables: columnar.iter().map(|s| (*s).to_owned()).collect(),
+            ..TestHooks::default()
+        },
         ..EngineConfig::default()
     }
 }
@@ -1384,7 +1387,7 @@ fn two_components_on_one_table_skip_what_their_files_hold() {
         let what = format!("inject {inject:?}");
         let vfs = fixture(&builder, 1);
         let mut cfg = config(InvalidRecordPolicy::Fail, &[]);
-        cfg.inject_rep_panic = inject.map(|(rep, ts)| (rep, Timestamp::new(ts)));
+        cfg.test.inject_rep_panic = inject.map(|(rep, ts)| (rep, Timestamp::new(ts)));
         let e = Engine::open(shared(&vfs), cfg).unwrap();
         assert_eq!(state(&e), model(&records, 10), "{what}");
         let r = e.recovery_report().clone();

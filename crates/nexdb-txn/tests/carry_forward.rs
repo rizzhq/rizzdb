@@ -19,7 +19,7 @@ use nexdb_log::manifest::{FullStateEntry, ManifestV2, TableComponent};
 use nexdb_log::testing::manifest_state;
 use nexdb_log::{DurableConfig, DurableState, SimVfs, Vfs};
 use nexdb_txn::testing::ShadowValidator;
-use nexdb_txn::{Engine, EngineConfig, EngineInner};
+use nexdb_txn::{Engine, EngineConfig, EngineInner, TestHooks};
 
 fn table(name: &str) -> TableDefInput {
     let col = |name: &str| ColumnDef {
@@ -40,15 +40,18 @@ fn row(k: i64, v: i64) -> Row {
 
 fn config(columnar: &[&str]) -> EngineConfig {
     EngineConfig {
-        work_batch: 3,
         durable: DurableConfig {
             segment_size: 1_024,
             ..DurableConfig::default()
         },
-        columnar_tables: columnar.iter().map(|s| (*s).to_owned()).collect(),
         // 13a's full-state component: files, entries and carry-forward (Phase 13b item 7:
         // pinned to the reference authority).
         row_storage: nexdb_txn::RowStorage::Reference,
+        test: TestHooks {
+            work_batch: 3,
+            columnar_tables: columnar.iter().map(|s| (*s).to_owned()).collect(),
+            ..TestHooks::default()
+        },
         ..EngineConfig::default()
     }
 }
