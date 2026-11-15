@@ -732,11 +732,18 @@ fn empty_system_body() -> Vec<u8> {
 pub fn bootstrap(vfs: Arc<dyn Vfs>, probe: Option<PhaseProbe>) -> Result<Checkpointer> {
     mark(probe.as_ref(), Phase::Create);
     let names = vfs.list()?;
-    // A P0 database first: its format 1 manifest would be `Unsupported` below (Phase 19).
-    if legacy_database(vfs.as_ref(), &names)?.is_some() {
-        return Err(Error::DatabaseExists);
+    // A valid manifest first (cheap); a P0 database's v1 manifest is `Unsupported` there and
+    // counts as a database too. Only a manifest-less directory pays for the legacy scan, which
+    // reads the WAL segments (Phase 19 review).
+    match newest_valid_manifest(vfs.as_ref(), &names) {
+        Ok(Some(_)) => return Err(Error::DatabaseExists),
+        Ok(None) => {}
+        Err(Error::Unsupported { message }) if message.ends_with(MANIFEST_V1_UNSUPPORTED) => {
+            return Err(Error::DatabaseExists);
+        }
+        Err(e) => return Err(e),
     }
-    if newest_valid_manifest(vfs.as_ref(), &names)?.is_some() {
+    if legacy_database(vfs.as_ref(), &names)?.is_some() {
         return Err(Error::DatabaseExists);
     }
     if holds_data(vfs.as_ref(), &names)? {
