@@ -587,7 +587,7 @@ impl<'e> Txn<'e> {
         filter: Option<&'t ValueRange>,
     ) -> Result<crate::BatchStream<'t>> {
         self.guarded(Some(t), || {
-            crate::BatchStream::open(self, t, Some(columns), filter)
+            crate::BatchStream::open(self, t, Some(columns), false, filter)
         })
     }
 
@@ -598,7 +598,26 @@ impl<'e> Txn<'e> {
     ///
     /// `UnknownTable`; a storage read error.
     pub fn rows<'t>(&'t self, t: TableId) -> Result<crate::BatchStream<'t>> {
-        self.guarded(Some(t), || crate::BatchStream::open(self, t, None, None))
+        self.guarded(Some(t), || {
+            crate::BatchStream::open(self, t, None, true, None)
+        })
+    }
+
+    /// [`Txn::rows`] as batches of `columns` only (table columns of the snapshot's definition,
+    /// in this order): the whole-row read path (the planner's `Scan::RowFull`), without
+    /// building the other columns.
+    ///
+    /// # Errors
+    ///
+    /// `UnknownTable`, `UnknownColumnName`; a storage read error.
+    pub fn rows_columns<'t>(
+        &'t self,
+        t: TableId,
+        columns: &'t [ColumnId],
+    ) -> Result<crate::BatchStream<'t>> {
+        self.guarded(Some(t), || {
+            crate::BatchStream::open(self, t, Some(columns), true, None)
+        })
     }
 
     /// Projection scan through the column path (ADR 0007); `NotCovered` if the projection cannot

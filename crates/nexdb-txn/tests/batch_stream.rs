@@ -163,6 +163,10 @@ fn streams_are_bounded_and_equal_the_overlaid_scan() {
             let want = expected(txn, t, &all, None);
             let got = collect_checked(txn.rows(t).unwrap(), 64);
             assert_eq!(got, want.rows(), "{name} {what} rows");
+            // The row path's stream of some columns only (`Scan::RowFull`).
+            let want = expected(txn, t, &some, None);
+            let got = collect_checked(txn.rows_columns(t, &some).unwrap(), 64);
+            assert_eq!(got, want.rows(), "{name} {what} rows_columns");
         }
     }
 }

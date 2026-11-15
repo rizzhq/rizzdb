@@ -313,7 +313,8 @@ pub(crate) fn multi_get<S: ChunkSource + ?Sized>(
     ids: &[RowId],
     projection: Projection<'_>,
 ) -> Result<Fetched> {
-    debug_assert!(
+    // A real check (review of items 5–8b): one pass, cheaper than sorting.
+    assert!(
         ids.windows(2).all(|w| w[0] < w[1]),
         "multi_get ids strictly ascending"
     );

@@ -198,6 +198,8 @@ fn a_corrupt_value_fails_at_access_and_names_its_block() {
     };
     assert_eq!(seen, 6, "entries 1–6 read before the corrupt one");
     assert_eq!(corrupt(err), (file, offset));
+    // After the failed move the cursor shows no entry (review of items 5–8b: not a panic).
+    assert!(c.entry().is_none());
     // On a fresh decode of the block (the cached one keeps the error of the whole decode),
     // the projected decode of the integer slot skips the text without a UTF-8 check.
     let b = (0..h.block_count())

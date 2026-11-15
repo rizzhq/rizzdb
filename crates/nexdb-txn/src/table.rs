@@ -228,11 +228,16 @@ pub(crate) fn scan_chunk(
 }
 
 impl Fetched {
-    /// The rows of a `Projection::Rows` read (empty for a projected one).
+    /// The rows of a `Projection::Rows` read.
+    ///
+    /// # Panics
+    ///
+    /// On a projected read's batch (a caller bug: it asked for columns; review of items 5–8b,
+    /// formerly an empty `Vec`).
     pub fn into_rows(self) -> Vec<(RowId, Timestamp, Row)> {
         match self {
             Fetched::Rows(rows) => rows,
-            Fetched::Columns(_) => Vec::new(),
+            Fetched::Columns(_) => panic!("into_rows of a projected read"),
         }
     }
 

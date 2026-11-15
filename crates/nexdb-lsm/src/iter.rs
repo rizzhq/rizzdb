@@ -496,7 +496,9 @@ pub fn multi_point_read_projected(
     slots: Option<&[usize]>,
     out: &mut Vec<Option<(Timestamp, Option<RunValue>)>>,
 ) -> Result<()> {
-    debug_assert!(
+    // A real check (review of items 5–8b): one pass, cheaper than sorting, and a batched
+    // read of unsorted keys would return wrong results silently.
+    assert!(
         keys.windows(2).all(|w| w[0] < w[1]),
         "multi_point_read keys strictly ascending"
     );

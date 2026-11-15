@@ -668,8 +668,9 @@ fn rows<'r>(&'r self, t: TableId) -> Result<Box<dyn Iterator<Item = Result<Batch
   batch from it, so every batch has at most `stream_batch_rows` rows.
 - **Locks, pins and retained files.** No engine lock is held between `next()` calls (ADR 0019).
   The stream keeps the `Txn`'s pin (the `Txn` is borrowed). An LSM stream holds its
-  `Arc<LsmRoot>` and its merge cursors for the stream's life (`colscan` and the row merge keep
-  their position in them), so runs retired by flushes or compactions meanwhile stay open and
+  `Arc<LsmRoot>` and its merge cursors for the stream's life (`colscan` and the row merge,
+  `LsmRowScan`, keep their position in them), so runs retired by flushes or compactions
+  meanwhile stay open and
   their files are not deleted until the stream is dropped. Streams borrow the `Txn`, so this
   is bounded by the `Txn`'s life, as a pinned snapshot already is.
 
@@ -872,7 +873,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry `Work-Item: ph
 | 6 | LSM lazy entries decode, `value_columns`, `Result` value access (cursors, flush, compaction → `corruption()`), `entry_values_decoded` counter, cache charge, `read_into` (`StdVfs`, `SimVfs`, `CheckedVfs`), block buffers | Lazy-decode property test; corrupt-value read and compaction cases; projected = whole decode; `read_into` unit tests per `Vfs` | 5 | Implemented | fe74f2e |
 | 7 | LSM `multi_point_read`, `LsmAuthority::multi_get`, `key_range` through batched row reads, LSM `scan` projection | Batched-read equality and block-count tests; LSM-vs-reference harness | 6 | Implemented |  17d3fa9 |
 | 8a | `BatchStream` with carry-over buffer, `Txn::table_columns`, `Txn::rows`, `stream_batch_rows`, `colscan` `examined_through`, overlay; `scan_table_columns` collects | Stream tests (batch bound, overlay, read fault, excluded pin); differential stream ops | 5 | Implemented |  4695bed |
-| 8b | `Reader` stream methods, streaming executor (aggregator, LIMIT stop), `Trace::batches` | Exit 6 property and counting tests; existing query tests unchanged | 8a | Implemented | |
+| 8b | `Reader` stream methods, streaming executor (aggregator, LIMIT stop), `Trace::batches` | Exit 6 property and counting tests; existing query tests unchanged | 8a | Implemented |  60ebcd4 |
 | 9 | Measurement: suite `reads` (script-only commit first), runs `p21-pre-1..3`; `lsm-reads` new operations and counter; runs `p21-post-1..3`; `phase-21-results.md` | Exits 5 and 7 met, or the miss recorded and taken back to design | 7, 8b | Pending | |
 
 Item 9 starts first with a script-only commit (`Work-Item: phase-21/9`) that adds the suite
@@ -1222,6 +1223,19 @@ Clarifications made during implementation (added by implementation commits).
       aggregate over 100 000 rows in 1 000-row batches pulls 100 batches and holds none of
       them at any pull, on both streamed paths. `LIMIT 10` without `ORDER BY` pulls 2 of the
       100 batches; with `ORDER BY` all 100.
+33. **Review of items 5–8b.**
+    - The LSM table's row-tree reads (`scan` with `Projection::Rows`, and projected scans
+      of part of the `RowId` range) now use `LsmRowScan`: one root and one `MergeCursor`
+      for the read's life, the key read past a chunk's end carried to the next chunk.
+      Before, every chunk loaded a root and seeked a new cursor, re-reading each source's
+      boundary block. `ChunkSource::row_chunk` stays (one-chunk reads) and shares the walk.
+    - `Reader::rows` takes the needed columns (`rows(t, columns)`), served by the new
+      `Txn::rows_columns`: the row path builds only those columns. `Txn::rows(t)` keeps
+      every column.
+    - `multi_get` and `multi_point_read` check that their ids or keys are strictly ascending
+      with an `assert!` (one pass; cheaper than sorting and deduplicating).
+    - `Fetched::into_rows` panics on a projected read instead of returning nothing.
+    - `RunCursor::entry` is `None` after a move that failed on a corrupt value.
 
 ## Review log
 
@@ -1249,6 +1263,13 @@ Clarifications made during implementation (added by implementation commits).
 | 4a | agent review | 5 (low) A handle/run mismatch was caught only mid-publish | `Txn::sequence` `debug_assert`s that `Pending::tables` are exactly the record's distinct tables, in order, before the WAL append |
 | 4c | agent review | 6 (low) The work-item rows of 3–4c lacked the column separator between Status and Commits | Fixed |
 | 4c | agent review | 7 (low) `check_side_tables` checked keys only; no representation on the side or cold table | The side table has an index on `v` (`k mod 7`); every recovery compares the side rows (keys and values) and every index lookup with the prefix. The reference async pins were searched again (3, 18) and no assertion was dropped. The 800-loop campaign was rerun (note 23) |
+| 5–8b | agent review | 1 (med) The differential ignored errors of `Txn::rows` (tests/common/mod.rs:157) | Both results are compared: equal, the same error, or every differing one `SnapshotTooOld` while a guarded read shows the pin excluded |
+| 8a | agent review | 2 (med) "An LSM stream keeps its root and merge cursors" held only for `colscan`; `rows` and partial ranges built a root and cursor per chunk (lsm.rs:2382) | A local change, so done: `LsmRowScan` keeps one root and merge cursor for the read's life (note 33). The spec claim stands |
+| 6 | agent review | 3 (low) `RunCursor::entry` panicked after a failed advance onto a corrupt value (run.rs:2138) | It returns `None` there; `lazy_blocks.rs` checks it after the failed move |
+| 5/7 | agent review | 4 (low) The ascending-ids contract of `multi_get`/`multi_point_read` was a `debug_assert` | `assert!` at `chunked::multi_get`, `LsmAuthority::multi_get` and `multi_point_read_projected`: one pass, cheaper than sorting |
+| 5 | agent review | 5 (low) `Fetched::into_rows` returned an empty `Vec` for a projected read (table.rs:235) | It panics (documented); every caller reads `Projection::Rows` |
+| 8b | agent review | 6 (low) `Scan::RowFull` built every column, then picked (exec.rs:99) | `Reader::rows(t, columns)` and `Txn::rows_columns` build only `plan.needed` |
+| 7 | agent review | 7 (low) No `debug_assert_readable(ts)` in the LSM `multi_get`/`rows_in` (lsm.rs:2309) | Not added: the LSM table has no engine handle, and `visible_ts` (what the check compares with) is the engine's. Every `multi_get` caller is a `Txn` read under `guarded`, which already debug-asserts `read_ts ≤ visible_ts`; the table's own `lower` is no bound for a read whose pin is being excluded |
 
 ## Retro
 

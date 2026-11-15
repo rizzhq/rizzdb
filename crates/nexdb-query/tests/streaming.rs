@@ -176,8 +176,8 @@ impl Reader for Synthetic {
     ) -> Result<Batches<'r>> {
         Ok(self.stream(columns.to_vec(), filter))
     }
-    fn rows<'r>(&'r self, _t: TableId) -> Result<Batches<'r>> {
-        Ok(self.stream((0..3).map(ColumnId::new).collect(), None))
+    fn rows<'r>(&'r self, _t: TableId, columns: &'r [ColumnId]) -> Result<Batches<'r>> {
+        Ok(self.stream(columns.to_vec(), None))
     }
 }
 
