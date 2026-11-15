@@ -157,6 +157,16 @@ impl Durable {
         self.wal.sync_point()
     }
 
+    /// Syncs the WAL and starts a new empty segment if the current one holds frames
+    /// ([`wal::WalWriter::seal`]; a clean close).
+    ///
+    /// # Errors
+    ///
+    /// As [`wal::WalWriter::seal`].
+    pub fn seal_wal(&mut self) -> Result<()> {
+        self.wal.seal()
+    }
+
     /// Every record at or below it is durable in the WAL (monotonic, frozen after a failure).
     pub fn synced_through(&self) -> Timestamp {
         self.wal.synced_through()

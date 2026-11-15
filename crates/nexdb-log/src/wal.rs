@@ -741,6 +741,14 @@ struct WalShared {
     durable: AtomicU64,
     /// Durations of every `sync_data` (writer and sync points); a leaf mutex.
     stats: Mutex<SyncStats>,
+    /// Serializes every `sync_data` of the WAL with the failure flag's update (code review of
+    /// Phase 20, finding 2): the handles share one open file description, and a concurrent
+    /// `fdatasync` may return success after another one consumed the error (`errseq`). Held
+    /// across the `sync_data`, the failure check and the `durable` raise; a leaf of the log
+    /// crate (nothing is locked under it but `stats`). A drainer or a rollover holding the
+    /// commit section may wait here for at most one in-progress sync (no wait cycle: the
+    /// holder takes no other lock).
+    sync_lock: Mutex<()>,
 }
 
 impl WalShared {
@@ -759,24 +767,34 @@ impl WalShared {
             .record(d);
     }
 
-    /// Syncs `file` and raises `durable` to `through` (unless a failure happened meanwhile).
+    /// Syncs `file` and raises `durable` to `through` (unless a failure happened before).
+    /// Serialized by `sync_lock`: a sync never overlaps another, and a failure is recorded
+    /// (`fail`) before the lock is released and before any bookkeeping, so no later sync can
+    /// raise `durable` (decision 2.3). A sync already covered when the lock is acquired is
+    /// skipped.
     fn sync(&self, file: &dyn SyncHandle, through: Timestamp) -> Result<Duration> {
+        let _serial = self
+            .sync_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if self.failed() {
             return Err(Error::CommitOutcomeUnknown);
+        }
+        if self.durable.load(Ordering::Acquire) >= through.get() {
+            return Ok(Duration::ZERO);
         }
         #[allow(clippy::disallowed_methods)] // Phase 10 spec, "Clock seam": WAL sync timing only
         let started = std::time::Instant::now();
         let synced = file.sync_data();
-        let took = started.elapsed();
-        self.record(took);
         if synced.is_err() {
             self.fail();
-        }
-        // A concurrent failure freezes `durable` even for a sync that succeeded (decision 2.3).
-        if synced.is_err() || self.failed() {
             return Err(Error::CommitOutcomeUnknown);
         }
+        // The synced-through timestamp rises before any bookkeeping, so frames appended from
+        // now on carry it (finding 1b).
         self.durable.fetch_max(through.get(), Ordering::AcqRel);
+        let took = started.elapsed();
+        self.record(took);
         Ok(took)
     }
 }
@@ -940,6 +958,41 @@ impl WalWriter {
         Timestamp::new(self.shared.durable.load(Ordering::Acquire))
     }
 
+    /// Ends the current segment cleanly (code review of Phase 20, finding 1a): if it holds
+    /// frames, syncs it and starts a new, empty segment at `appended_through + 1`. A segment
+    /// that is not the last one admits no tear, so the final group's frames — protected by no
+    /// later frame's `synced_through` — can no longer pass as a torn group. For a clean close;
+    /// recovery replaces the empty segment with its fresh one.
+    ///
+    /// # Errors
+    ///
+    /// `Poisoned` after an earlier failure; `CommitOutcomeUnknown` if the sync or the new
+    /// segment fails (the writer is then permanently failed).
+    pub fn seal(&mut self) -> Result<()> {
+        if self.shared.failed() {
+            return Err(Error::Poisoned);
+        }
+        if self.frames == 0 {
+            return Ok(());
+        }
+        let next = self.appended_through.next();
+        let sealed = (|| {
+            self.shared
+                .sync(self.handle.as_ref(), self.appended_through)?;
+            let (file, header) = new_segment(self.vfs.as_ref(), next, Some(self.header.salt))?;
+            self.handle = file.sync_handle()?.into();
+            self.file = file;
+            self.header = header;
+            self.len = HEADER_LEN as u64;
+            self.frames = 0;
+            Ok(())
+        })();
+        sealed.map_err(|_: Error| {
+            self.shared.fail();
+            Error::CommitOutcomeUnknown
+        })
+    }
+
     /// The current sync point: the appended-through timestamp and the current segment's handle
     /// (Phase 20 spec, "WAL").
     ///
@@ -977,11 +1030,13 @@ impl WalWriter {
     ///
     /// # Errors
     ///
-    /// `TransactionTooLarge` (nothing written, the writer stays usable); `CommitOutcomeUnknown`
-    /// after an earlier failure or if this write fails (the writer is then permanently failed).
+    /// `TransactionTooLarge` (nothing written, the writer stays usable); `Poisoned` after an
+    /// earlier failure (nothing written: code review of Phase 20, finding 4);
+    /// `CommitOutcomeUnknown` if this write fails (the writer is then permanently failed; the
+    /// frame may be partly written).
     pub fn append_unsynced(&mut self, record: &Record) -> Result<()> {
         if self.shared.failed() {
-            return Err(Error::CommitOutcomeUnknown);
+            return Err(Error::Poisoned);
         }
         let payload = encode_record(record);
         if payload.len() > MAX_RECORD {
@@ -1305,6 +1360,122 @@ mod tests {
         ));
     }
 
+    /// Code review of Phase 20, finding 1 (the residual window, ADR 0023 amendment): the final
+    /// group of the last segment, synced with no later frame appended, has no frame whose
+    /// `synced_through` covers it. Bit rot in its first frame then reads as a torn group: a
+    /// prefix without the synced frames, reported as `lost_after_tear` (here the whole group;
+    /// the caller sees them lost). After `seal` (a clean close) the same damage is corruption.
+    #[test]
+    fn bit_rot_in_the_final_synced_group_is_reported_and_seal_closes_the_window() {
+        let damage = |vfs: &SimVfs, name: &str| {
+            let mut data = vfs.durable_content(name).unwrap();
+            let at = frame_offsets(&data)[0] + FRAME_HEADER + 5;
+            data[at] ^= 0x01;
+            vfs.overwrite(name, data);
+        };
+        let vfs = SimVfs::new(13);
+        let mut w =
+            WalWriter::create(Arc::new(vfs.clone()), Timestamp::new(1), 1 << 20, None).unwrap();
+        for ts in 1..=3 {
+            w.append_unsynced(&rec(ts, 10)).unwrap();
+        }
+        assert_eq!(w.sync_point().unwrap().sync(), Ok(Timestamp::new(3)));
+        let name = list_segments(&vfs).unwrap()[0].1.clone();
+        damage(&vfs, &name);
+        let scan = read_wal(&vfs, Timestamp::ZERO).unwrap();
+        assert_eq!(
+            (scan.entries.len(), scan.torn_tail, scan.lost_after_tear),
+            (0, true, 2),
+            "the residual window: reported, not detected as corruption"
+        );
+        // The same group, then a clean close: the segment is no longer the last one.
+        let vfs = SimVfs::new(13);
+        let mut w =
+            WalWriter::create(Arc::new(vfs.clone()), Timestamp::new(1), 1 << 20, None).unwrap();
+        for ts in 1..=3 {
+            w.append_unsynced(&rec(ts, 10)).unwrap();
+        }
+        w.seal().unwrap();
+        assert_eq!(w.synced_through(), Timestamp::new(3));
+        assert_eq!(list_segments(&vfs).unwrap().len(), 2);
+        w.seal().unwrap();
+        assert_eq!(
+            list_segments(&vfs).unwrap().len(),
+            2,
+            "an empty segment stays"
+        );
+        let name = list_segments(&vfs).unwrap()[0].1.clone();
+        damage(&vfs, &name);
+        assert!(matches!(
+            read_wal(&vfs, Timestamp::ZERO),
+            Err(Error::WalCorrupted { .. })
+        ));
+    }
+
+    /// A handle that counts overlapping `sync_data` calls and fails the first one.
+    struct Overlap {
+        active: AtomicU64,
+        max: AtomicU64,
+        calls: AtomicU64,
+    }
+
+    impl SyncHandle for Overlap {
+        fn sync_data(&self) -> Result<()> {
+            let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max.fetch_max(now, Ordering::SeqCst);
+            #[allow(clippy::disallowed_methods)] // ADR 0011: real threads race on the handle
+            std::thread::sleep(Duration::from_millis(2));
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                Err(Error::Io {
+                    op: "sync_data",
+                    file: String::new(),
+                    message: "EIO".to_owned(),
+                })
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    /// Code review of Phase 20, finding 2: syncs of one WAL never overlap (a concurrent
+    /// `fdatasync` could succeed after another consumed the error), and once one failed no
+    /// later sync raises `durable`.
+    #[test]
+    fn syncs_are_serialized_and_a_failure_is_final() {
+        let shared = Arc::new(WalShared::default());
+        let file = Arc::new(Overlap {
+            active: AtomicU64::new(0),
+            max: AtomicU64::new(0),
+            calls: AtomicU64::new(0),
+        });
+        let point = |t| SyncPoint {
+            through: Timestamp::new(t),
+            file: file.clone(),
+            shared: shared.clone(),
+        };
+        let results: Vec<Result<Timestamp>> = {
+            #[allow(clippy::disallowed_methods)] // ADR 0011: real threads race on the handle
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = (1..=4)
+                    .map(|t| {
+                        let p = point(t);
+                        scope.spawn(move || p.sync())
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            })
+        };
+        assert_eq!(
+            file.max.load(Ordering::SeqCst),
+            1,
+            "no overlapping sync_data"
+        );
+        assert!(results.iter().all(Result::is_err), "{results:?}");
+        assert!(shared.failed());
+        assert_eq!(shared.durable.load(Ordering::SeqCst), 0);
+    }
+
     /// The torn-group pattern in a segment that is not the last one is corruption.
     #[test]
     fn torn_group_in_an_earlier_segment_is_corruption() {
@@ -1336,10 +1507,7 @@ mod tests {
         vfs.clear_faults();
         assert_eq!(point.sync(), Err(Error::CommitOutcomeUnknown));
         assert_eq!(earlier.sync(), Err(Error::CommitOutcomeUnknown));
-        assert_eq!(
-            w.append_unsynced(&rec(4, 10)),
-            Err(Error::CommitOutcomeUnknown)
-        );
+        assert_eq!(w.append_unsynced(&rec(4, 10)), Err(Error::Poisoned));
         assert!(w.poisoned());
         assert_eq!(w.synced_through(), Timestamp::new(1));
     }
@@ -1473,12 +1641,10 @@ mod tests {
         vfs.fail_syncs(1.0);
         assert_eq!(w.append(&rec(2, 10)), Err(Error::CommitOutcomeUnknown));
         vfs.fail_syncs(0.0);
-        // The failure is permanent (ADR 0023 decision 2.3): appends and sync points.
-        assert_eq!(w.append(&rec(3, 10)), Err(Error::CommitOutcomeUnknown));
-        assert_eq!(
-            w.append_unsynced(&rec(3, 10)),
-            Err(Error::CommitOutcomeUnknown)
-        );
+        // The failure is permanent (ADR 0023 decision 2.3): appends (nothing written:
+        // `Poisoned`, code review finding 4) and sync points.
+        assert_eq!(w.append(&rec(3, 10)), Err(Error::Poisoned));
+        assert_eq!(w.append_unsynced(&rec(3, 10)), Err(Error::Poisoned));
         assert_eq!(w.sync_point().unwrap_err(), Error::CommitOutcomeUnknown);
         assert_eq!(w.synced_through(), Timestamp::new(1));
     }
@@ -1654,7 +1820,7 @@ mod tests {
         vfs.fail_writes(1.0);
         assert_eq!(w.append(&rec(2, 10)), Err(Error::CommitOutcomeUnknown));
         vfs.clear_faults();
-        assert_eq!(w.append(&rec(2, 10)), Err(Error::CommitOutcomeUnknown));
+        assert_eq!(w.append(&rec(2, 10)), Err(Error::Poisoned));
 
         let (vfs, mut w) = setup(200, 1);
         vfs.halt_after(0); // the rollover's create fails

@@ -1231,7 +1231,13 @@ impl<'e> Txn<'e> {
         match section.durable.append(&record) {
             Ok(()) => {}
             Err(e @ Error::TransactionTooLarge { .. }) => return Err(e),
-            Err(Error::CommitOutcomeUnknown | Error::Poisoned) => {
+            // An earlier WAL failure, nothing written: not sequenced (code review of Phase 20,
+            // finding 4; the spec's `Poisoned` before sequencing).
+            Err(Error::Poisoned) => {
+                engine.poison();
+                return Err(Error::Poisoned);
+            }
+            Err(Error::CommitOutcomeUnknown) => {
                 engine.poison();
                 return Err(Error::CommitOutcomeUnknown);
             }
