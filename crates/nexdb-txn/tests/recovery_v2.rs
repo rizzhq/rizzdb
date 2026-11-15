@@ -31,7 +31,7 @@ use nexdb_log::recovery::{lost_segment_name, report_name};
 use nexdb_log::testing::{
     FixtureBuilder, manifest_state, model_at, write_manifest_v1, write_p0_checkpoint, write_wal,
 };
-use nexdb_log::wal::{SEGMENT_FORMAT, segment_name};
+use nexdb_log::wal::{FORMAT_3, HEADER_LEN, SEGMENT_FORMAT, SegmentHeader, segment_name};
 use nexdb_log::{
     CatalogChange, CatalogRecord, CommitRecord, DurableConfig, DurableState, MutationOp, Record,
     RowMutation, SimVfs, Vfs,
@@ -1028,6 +1028,102 @@ fn p0_databases_are_refused_through_the_engine() {
             "{format}"
         );
         assert_eq!(snapshot(&vfs), files, "{format}: create removed nothing");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Databases written before Phase 22 are refused (Phase 22 item 1, decision D2)
+// ---------------------------------------------------------------------------------------------
+
+/// A database of this binary whose WAL must be replayed: one table, a few commits after the
+/// bootstrap's manifest (no checkpoint), the engine dropped.
+fn current_database(seed: u64) -> SimVfs {
+    let vfs = SimVfs::new(seed);
+    let e = Engine::create(shared(&vfs), config(InvalidRecordPolicy::Fail, &[])).unwrap();
+    e.create_table(TableDefInput {
+        name: "t".to_owned(),
+        columns: def(0).columns,
+        primary_key: ColumnId::ZERO,
+    })
+    .unwrap();
+    for k in 0..4 {
+        let mut tx = e.begin();
+        tx.insert(t(0), Row::new(vec![Value::Int64(k), Value::Int64(k)]))
+            .unwrap();
+        tx.commit().unwrap();
+    }
+    drop(e);
+    vfs
+}
+
+/// Replaces `name`'s content by `f` of it.
+fn rewrite(vfs: &SimVfs, name: &str, f: impl FnOnce(&mut Vec<u8>)) {
+    let mut data = vfs.open(name).unwrap().read_all().unwrap();
+    f(&mut data);
+    vfs.remove(name).unwrap();
+    let mut file = vfs.create(name).unwrap();
+    file.append(&data).unwrap();
+    file.sync().unwrap();
+    vfs.sync_dir().unwrap();
+}
+
+/// Exit criterion 7 (format gate): a database whose newest manifest has the format 2 magic, or
+/// whose WAL holds a format 3 segment that must be replayed (both written by the test from the
+/// old magic and header), is refused by `Engine::open` with `Unsupported` naming the file and
+/// "a database written before Phase 22", `Engine::create` refuses both as a directory holding
+/// data, and neither adds, removes or changes a file.
+#[test]
+fn databases_before_phase_22_are_refused() {
+    // The unmodified fixture opens: the refusals below are the old formats', nothing else.
+    assert!(open(&current_database(7)).is_ok());
+
+    let vfs = current_database(7);
+    let manifest = vfs
+        .list()
+        .unwrap()
+        .into_iter()
+        .filter(|n| n.starts_with("MANIFEST-"))
+        .max()
+        .unwrap();
+    rewrite(&vfs, &manifest, |data| {
+        assert_eq!(data[..8], *b"NXMAN\0\0\x03", "this binary writes format 3");
+        data[7] = 2;
+        let body = data.len() - 4;
+        let crc = crc32c::crc32c(&data[..body]);
+        data[body..].copy_from_slice(&crc.to_le_bytes());
+    });
+
+    let segments = current_database(7);
+    let first = nexdb_log::wal::list_segments(&segments).unwrap()[0]
+        .1
+        .clone();
+    rewrite(&segments, &first, |data| {
+        let header = SegmentHeader::parse(data).unwrap();
+        assert_eq!(header.format, SEGMENT_FORMAT);
+        let old = SegmentHeader {
+            format: FORMAT_3,
+            ..header
+        };
+        data[..HEADER_LEN].copy_from_slice(&old.encode());
+    });
+
+    for (vfs, file) in [(&vfs, &manifest), (&segments, &first)] {
+        let files = snapshot(vfs);
+        match open(vfs) {
+            Err(Error::Unsupported { message }) => assert!(
+                message.contains(file.as_str())
+                    && message.contains("a database written before Phase 22"),
+                "{message}"
+            ),
+            Err(e) => panic!("expected Unsupported for {file}, got {e:?}"),
+            Ok(_) => panic!("expected Unsupported for {file}, got an engine"),
+        }
+        assert_eq!(snapshot(vfs), files, "{file}: open removed nothing");
+        assert!(matches!(
+            Engine::create(shared(vfs), config(InvalidRecordPolicy::Fail, &[])),
+            Err(Error::DatabaseExists)
+        ));
+        assert_eq!(snapshot(vfs), files, "{file}: create removed nothing");
     }
 }
 

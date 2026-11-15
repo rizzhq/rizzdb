@@ -37,8 +37,8 @@ use crate::record::{CatalogChange, CommitRecord, Record};
 use crate::state::{DurableState, TableState};
 use crate::vfs::Vfs;
 use crate::wal::{
-    HEADER_LEN, SegmentHeader, WalReader, WalWriter, is_format_1_segment, list_segments,
-    parse_segment_name, segment_name,
+    HEADER_LEN, SEGMENT_FORMAT, SegmentHeader, WalReader, WalWriter, is_format_1_segment,
+    list_segments, old_format_unsupported, parse_segment_name, segment_name,
 };
 
 /// What recovery found and did.
@@ -544,20 +544,22 @@ fn check_entries(m: &ManifestV2, history: &CatalogHistory) -> Result<()> {
 ///
 /// # Errors
 ///
-/// `Unsupported` naming the first of them with a genuine format 1 header before any format 2
-/// one (Phase 19: refused here, before recovery writes anything; [`WalReader`] refuses it too,
-/// and keeps reporting one after a format 2 segment as corruption); I/O errors.
+/// `Unsupported` naming the first of them with a genuine format 1 header, or a format 2 or 3
+/// header, before any segment of this binary's format (Phase 19 and Phase 22: refused here,
+/// before recovery writes anything, such as the pre-replay lease's manifest; [`WalReader`]
+/// refuses them too, and keeps reporting one after a current segment as corruption); I/O
+/// errors.
 fn replay_bytes(vfs: &dyn Vfs, from: Timestamp) -> Result<u64> {
     let segments = list_segments(vfs)?;
     let mut bytes = 0u64;
-    let mut format_2_seen = false;
+    let mut current_seen = false;
     for (i, (_, name)) in segments.iter().enumerate() {
         if segments.get(i + 1).is_some_and(|s| s.0 <= from.next()) {
             continue;
         }
         let file = vfs.open(name)?;
         let len = file.len()?;
-        if !format_2_seen {
+        if !current_seen {
             let head = file.read_at(
                 0,
                 usize::try_from(len).map_or(HEADER_LEN, |l| l.min(HEADER_LEN)),
@@ -565,7 +567,14 @@ fn replay_bytes(vfs: &dyn Vfs, from: Timestamp) -> Result<u64> {
             if is_format_1_segment(&head) {
                 return Err(legacy_unsupported(name, "WAL format 1"));
             }
-            format_2_seen = SegmentHeader::parse(&head).is_some_and(|h| h.format != FORMAT_1);
+            let format = SegmentHeader::parse(&head).map(|h| h.format);
+            if let Some(e) = format
+                .filter(|f| *f != FORMAT_1)
+                .and_then(|f| old_format_unsupported(name, f))
+            {
+                return Err(e);
+            }
+            current_seen = format == Some(SEGMENT_FORMAT);
         }
         bytes = bytes.saturating_add(len.saturating_sub(HEADER_LEN as u64));
     }

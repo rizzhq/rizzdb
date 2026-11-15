@@ -13,13 +13,16 @@ use nexdb_core::{
 
 use crate::record::{CatalogChange, CatalogRecord, CommitRecord, MutationOp, Record, RowMutation};
 
-/// Record payload format version written by this binary; equals the WAL segment format
-/// (Phase 9 spec, "Payload").
-pub const FORMAT_VERSION: u8 = 2;
+/// Record payload format version written by this binary (Phase 9 spec, "Payload"; format 3:
+/// Phase 22, ADR 0025). It is the payload format of WAL segment format 4.
+pub const FORMAT_VERSION: u8 = 3;
+/// The payload format before Phase 22 (WAL segment formats 2 and 3): written only by the test
+/// fixtures, never read ([`decode_record`] refuses it, decision D2).
+pub const PAYLOAD_FORMAT_2: u8 = 2;
 /// The P0 payload format: no `kind_version` byte. Written only by the test fixtures, never
 /// read (Phase 19, decision D2: [`decode_record`] refuses it).
 pub const FORMAT_1: u8 = 1;
-/// Version of the record kinds' field layout, after the kind byte in format 2.
+/// Version of the record kinds' field layout, after the kind byte from format 2 on.
 pub const KIND_VERSION: u8 = 1;
 /// Version 2 of the catalog record kind (Phase 13b, "Storage kind in the catalog"): a
 /// `CreateTable` is followed by its storage kind (`1` reference, `2` LSM). Written only for a
@@ -478,7 +481,7 @@ pub fn get_index_def(r: &mut Reader<'_>) -> DecodeResult<IndexDef> {
     })
 }
 
-/// Encodes a record payload (without framing) in format 2.
+/// Encodes a record payload (without framing) in [`FORMAT_VERSION`].
 pub fn encode_record(record: &Record) -> Vec<u8> {
     encode_record_as(record, FORMAT_VERSION)
 }
@@ -572,12 +575,16 @@ pub(crate) fn encode_record_as(record: &Record, format: u8) -> Vec<u8> {
 
 /// Decodes a record payload of a segment in `expected_format`; the whole input must be
 /// consumed. A payload of the other format, or an unknown `kind_version`, is an error, and so
-/// is any format 1 (P0) payload: it is no longer read (Phase 19, decision D2).
+/// is any format 1 (P0) or format 2 (before Phase 22) payload: they are no longer read (Phase
+/// 19 and Phase 22, decision D2).
 pub fn decode_record(data: &[u8], expected_format: u8) -> DecodeResult<Record> {
     let mut r = Reader::new(data);
     let version = r.u8()?;
     if version == FORMAT_1 || expected_format == FORMAT_1 {
         return Err("payload format 1 (P0) is no longer read".to_owned());
+    }
+    if version == PAYLOAD_FORMAT_2 || expected_format == PAYLOAD_FORMAT_2 {
+        return Err("payload format 2 (before Phase 22) is no longer read".to_owned());
     }
     if version != FORMAT_VERSION {
         return Err(format!("unknown format version {version}"));
@@ -1015,7 +1022,7 @@ mod tests {
                 op: MutationOp::Delete,
             }],
         });
-        let mut expected = vec![2, 1, 1];
+        let mut expected = vec![3, 1, 1];
         for n in [7u64, 8, 1] {
             expected.extend_from_slice(&n.to_le_bytes());
         }
@@ -1042,7 +1049,7 @@ mod tests {
                 evolution: Default::default(),
             }),
         });
-        let mut expected = vec![2, 2, 1];
+        let mut expected = vec![3, 2, 1];
         expected.extend_from_slice(&1u64.to_le_bytes());
         expected.extend_from_slice(&1u64.to_le_bytes());
         expected.push(0);
@@ -1069,7 +1076,7 @@ mod tests {
             })
         };
         let head = |tag: u8| {
-            let mut v = vec![2, 2, 1];
+            let mut v = vec![3, 2, 1];
             v.extend_from_slice(&2u64.to_le_bytes());
             v.extend_from_slice(&3u64.to_le_bytes());
             v.push(tag);
@@ -1141,10 +1148,19 @@ mod tests {
                 .contains("unknown version 2 of record kind 1")
         );
         assert!(
-            decode_record(&[3, 1, 1], 3)
+            decode_record(&[4, 1, 1], 4)
                 .unwrap_err()
-                .contains("unknown format version 3")
+                .contains("unknown format version 4")
         );
+        // Phase 22 (decision D2): payload format 2 is written by the fixtures only, never read.
+        let v2 = encode_record_as(&commit, PAYLOAD_FORMAT_2);
+        assert_eq!(v2[..3], [PAYLOAD_FORMAT_2, KIND_COMMIT, KIND_VERSION]);
+        for expected_format in [PAYLOAD_FORMAT_2, FORMAT_VERSION] {
+            assert_eq!(
+                decode_record(&v2, expected_format),
+                Err("payload format 2 (before Phase 22) is no longer read".to_owned())
+            );
+        }
     }
 
     /// Phase 13b, "Storage kind in the catalog": an LSM table's `CreateTable` is written with

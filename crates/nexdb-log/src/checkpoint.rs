@@ -13,8 +13,8 @@ use crate::files::{
     parse_file_name,
 };
 use crate::manifest::{
-    AnyManifest, FullStateEntry, MANIFEST_V1_UNSUPPORTED, MAX_MANIFEST_LEN, ManifestDecode,
-    ManifestV2, SystemEntry, TableComponent,
+    AnyManifest, FullStateEntry, MANIFEST_V1_UNSUPPORTED, MANIFEST_V2_UNSUPPORTED,
+    MAX_MANIFEST_LEN, ManifestDecode, ManifestV2, SystemEntry, TableComponent,
 };
 pub use crate::manifest::{
     MANIFEST_MAGIC, Manifest, checkpoint_name, manifest_name, newest_valid_manifest,
@@ -732,13 +732,16 @@ fn empty_system_body() -> Vec<u8> {
 pub fn bootstrap(vfs: Arc<dyn Vfs>, probe: Option<PhaseProbe>) -> Result<Checkpointer> {
     mark(probe.as_ref(), Phase::Create);
     let names = vfs.list()?;
-    // A valid manifest first (cheap); a P0 database's v1 manifest is `Unsupported` there and
-    // counts as a database too. Only a manifest-less directory pays for the legacy scan, which
-    // reads the WAL segments (Phase 19 review).
+    // A valid manifest first (cheap); an older database's v1 or v2 manifest is `Unsupported`
+    // there and counts as a database too. Only a manifest-less directory pays for the legacy
+    // scan, which reads the WAL segments (Phase 19 review).
     match newest_valid_manifest(vfs.as_ref(), &names) {
         Ok(Some(_)) => return Err(Error::DatabaseExists),
         Ok(None) => {}
-        Err(Error::Unsupported { message }) if message.ends_with(MANIFEST_V1_UNSUPPORTED) => {
+        Err(Error::Unsupported { message })
+            if message.ends_with(MANIFEST_V1_UNSUPPORTED)
+                || message.ends_with(MANIFEST_V2_UNSUPPORTED) =>
+        {
             return Err(Error::DatabaseExists);
         }
         Err(e) => return Err(e),
