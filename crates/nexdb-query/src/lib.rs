@@ -15,7 +15,7 @@ mod reader;
 
 pub use exec::{Trace, execute, execute_traced, run};
 pub use plan::{Plan, Scan, plan};
-pub use reader::Reader;
+pub use reader::{Batches, Reader};
 
 /// The plan a query would run with (the `EXPLAIN` form is its `Display`).
 pub fn explain(reader: &impl Reader, query: &nexdb_core::query::Query) -> nexdb_core::Result<Plan> {

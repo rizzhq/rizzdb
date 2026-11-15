@@ -871,8 +871,8 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry `Work-Item: ph
 | 5 | `TableReader` reads: `multi_get`, `scan` (range, projection, filter), `key_range` cursors on reference and columnar (chunked holds); engine callers switched (index lookups and scans, facet rechecks, scans, `Txn::scan_chunk`); `Txn::get_many`, `get_many_columns` | Unit and differential read tests; work bound for `multi_get` and cursors; `column_scan` and `scan_chunk` gone | 4c | Implemented | f485923 |
 | 6 | LSM lazy entries decode, `value_columns`, `Result` value access (cursors, flush, compaction → `corruption()`), `entry_values_decoded` counter, cache charge, `read_into` (`StdVfs`, `SimVfs`, `CheckedVfs`), block buffers | Lazy-decode property test; corrupt-value read and compaction cases; projected = whole decode; `read_into` unit tests per `Vfs` | 5 | Implemented | fe74f2e |
 | 7 | LSM `multi_point_read`, `LsmAuthority::multi_get`, `key_range` through batched row reads, LSM `scan` projection | Batched-read equality and block-count tests; LSM-vs-reference harness | 6 | Implemented |  17d3fa9 |
-| 8a | `BatchStream` with carry-over buffer, `Txn::table_columns`, `Txn::rows`, `stream_batch_rows`, `colscan` `examined_through`, overlay; `scan_table_columns` collects | Stream tests (batch bound, overlay, read fault, excluded pin); differential stream ops | 5 | Implemented | |
-| 8b | `Reader` stream methods, streaming executor (aggregator, LIMIT stop), `Trace::batches` | Exit 6 property and counting tests; existing query tests unchanged | 8a | Pending | |
+| 8a | `BatchStream` with carry-over buffer, `Txn::table_columns`, `Txn::rows`, `stream_batch_rows`, `colscan` `examined_through`, overlay; `scan_table_columns` collects | Stream tests (batch bound, overlay, read fault, excluded pin); differential stream ops | 5 | Implemented |  4695bed |
+| 8b | `Reader` stream methods, streaming executor (aggregator, LIMIT stop), `Trace::batches` | Exit 6 property and counting tests; existing query tests unchanged | 8a | Implemented | |
 | 9 | Measurement: suite `reads` (script-only commit first), runs `p21-pre-1..3`; `lsm-reads` new operations and counter; runs `p21-post-1..3`; `phase-21-results.md` | Exits 5 and 7 met, or the miss recorded and taken back to design | 7, 8b | Pending | |
 
 Item 9 starts first with a script-only commit (`Work-Item: phase-21/9`) that adds the suite
@@ -1197,6 +1197,31 @@ Clarifications made during implementation (added by implementation commits).
       The differential stream op: `EngineTarget::scan` checks `Txn::rows` against
       `Txn::scan` on every scan of every history, and `differential.rs` streams 3-row
       batches.
+32. **Item 8b: the streaming executor.**
+    - `Reader::table_columns` and `Reader::rows` return `Batches<'r>` (a boxed iterator)
+      and, like `Txn::table_columns`, borrow `columns` and `filter` for `'r`. The defaults
+      are the one collected batch (`scan_table_columns`; `scan` as a batch of every column).
+    - `scan()` returns `Input::One` or `Input::Stream`; `Scan::RowFull` streams `rows()` and
+      keeps the plan's needed columns.
+    - The `Aggregator` serves every aggregate, one batch or many: a `BTreeMap` from group key
+      to group index, counts, typed `Sums`, and running `MIN`/`MAX` that keep the first
+      minimum and the last maximum, as `Iterator::min`/`max` did over the member lists
+      (gone). Each batch is folded and dropped before the next is pulled.
+    - A non-aggregate stream of one batch takes the one-batch path unchanged (so its moved
+      and gathered output columns are as before). With more batches, the selected rows are
+      appended into one batch, which is then ordered, limited and emitted. Without
+      `ORDER BY`, a `LIMIT n` stops pulling once `n` rows are selected.
+    - `Trace::batches` counts the scan batches consumed (1 for a one-batch scan).
+    - Tests: the query differential (`nexdb-query/tests/differential.rs`, 3-row stream
+      batches) runs the forced row and table-columns plans streamed and over a `Collected`
+      reader (the `Reader` defaults), and requires exact equality, in all four suites
+      (118 958 streamed batches in 31 443 queries of the main suite on 2026-11-15; minimum
+      29 000). `tests/streaming.rs` counts with a synthetic reader: every row shares one
+      `Arc<str>` sentinel, so its strong count at each pull is the number of rows still
+      held (a counting allocator would need `unsafe`, which the workspace forbids). An
+      aggregate over 100 000 rows in 1 000-row batches pulls 100 batches and holds none of
+      them at any pull, on both streamed paths. `LIMIT 10` without `ORDER BY` pulls 2 of the
+      100 batches; with `ORDER BY` all 100.
 
 ## Review log
 

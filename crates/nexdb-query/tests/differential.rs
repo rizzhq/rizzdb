@@ -15,11 +15,14 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
 
 use nexdb_core::query::{AccessPath, Query};
-use nexdb_core::{Error, IndexId, ProjectionId};
+use nexdb_core::{
+    Batch, ColumnId, Error, IndexDef, IndexId, KeyRange, ProjectionDef, ProjectionId, Row, RowId,
+    TableDef, TableId, Value, ValueRange,
+};
 use nexdb_log::{DurableConfig, SimVfs};
 use nexdb_model::history::{HistoryConfig, OpResult, execute, generate, result_matches};
 use nexdb_model::{Model, seed};
-use nexdb_query::execute_traced;
+use nexdb_query::{Reader, execute_traced};
 use nexdb_txn::{Engine, EngineConfig, TestHooks, Txn};
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -51,6 +54,86 @@ struct Stats {
     post_compaction_scans: usize,
     pruned_scans: usize,
     index_false_positives: usize,
+    /// Phase 21: batches of the streamed row and table-columns scans.
+    streamed_batches: usize,
+}
+
+/// A reader whose scans come as one collected batch: the `Reader` defaults of
+/// `table_columns` and `rows` (Phase 21's streamed-vs-collected property).
+struct Collected<'a, 'e>(&'a Txn<'e>);
+
+impl Reader for Collected<'_, '_> {
+    fn table_id(&self, name: &str) -> nexdb_core::Result<TableId> {
+        self.0.table_id(name)
+    }
+    fn table_def(&self, t: TableId) -> nexdb_core::Result<TableDef> {
+        Reader::table_def(self.0, t)
+    }
+    fn projections_of(&self, t: TableId) -> Vec<ProjectionDef> {
+        Reader::projections_of(self.0, t)
+    }
+    fn indexes_of(&self, t: TableId) -> Vec<IndexDef> {
+        Reader::indexes_of(self.0, t)
+    }
+    fn scan(&self, t: TableId) -> nexdb_core::Result<Vec<(RowId, Row)>> {
+        Reader::scan(self.0, t)
+    }
+    fn get_by_pk(&self, t: TableId, key: &Value) -> nexdb_core::Result<Option<(RowId, Row)>> {
+        Reader::get_by_pk(self.0, t, key)
+    }
+    fn scan_range(&self, t: TableId, range: &KeyRange) -> nexdb_core::Result<Vec<(RowId, Row)>> {
+        Reader::scan_range(self.0, t, range)
+    }
+    fn scan_projection(
+        &self,
+        p: ProjectionId,
+        filter: Option<&ValueRange>,
+    ) -> nexdb_core::Result<Batch> {
+        Reader::scan_projection(self.0, p, filter)
+    }
+    fn scan_projection_columns(
+        &self,
+        p: ProjectionId,
+        columns: &[ColumnId],
+        filter: Option<&ValueRange>,
+    ) -> nexdb_core::Result<Batch> {
+        Reader::scan_projection_columns(self.0, p, columns, filter)
+    }
+    fn try_scan_projection_columns(
+        &self,
+        p: ProjectionId,
+        columns: &[ColumnId],
+        filter: Option<&ValueRange>,
+    ) -> nexdb_core::Result<Batch> {
+        Reader::try_scan_projection_columns(self.0, p, columns, filter)
+    }
+    fn index_lookup(&self, i: IndexId, value: &Value) -> nexdb_core::Result<Vec<(RowId, Row)>> {
+        Reader::index_lookup(self.0, i, value)
+    }
+    fn index_scan(
+        &self,
+        i: IndexId,
+        value: &Value,
+        columns: &[ColumnId],
+    ) -> nexdb_core::Result<Batch> {
+        Reader::index_scan(self.0, i, value, columns)
+    }
+    fn try_index_scan(
+        &self,
+        i: IndexId,
+        value: &Value,
+        columns: &[ColumnId],
+    ) -> nexdb_core::Result<Batch> {
+        Reader::try_index_scan(self.0, i, value, columns)
+    }
+    fn scan_table_columns(
+        &self,
+        t: TableId,
+        columns: &[ColumnId],
+        filter: Option<&ValueRange>,
+    ) -> nexdb_core::Result<Batch> {
+        Reader::scan_table_columns(self.0, t, columns, filter)
+    }
 }
 
 const WAIT: Duration = Duration::from_secs(5);
@@ -71,6 +154,21 @@ fn run_query(engine: &Engine, txn: &Txn<'_>, query: &Query, stats: &mut Stats) -
     let by_columns = execute_traced(txn, &forced(AccessPath::TableColumns)).map(|(r, _)| r);
     assert_eq!(by_columns, row, "TableColumns at {ts}: {query:?}");
     stats.table_columns += 1;
+    // Phase 21 exit 6: the streamed scans (3-row batches, `config()`) equal the same plans
+    // over the scans collected into one batch, exactly.
+    for path in [AccessPath::Row, AccessPath::TableColumns] {
+        let q = forced(path);
+        let streamed = execute_traced(txn, &q);
+        let collected = execute_traced(&Collected(txn), &q);
+        if let Ok((_, trace)) = &streamed {
+            stats.streamed_batches += trace.batches;
+        }
+        assert_eq!(
+            streamed.map(|(r, _)| r),
+            collected.map(|(r, _)| r),
+            "{path:?} streamed vs collected at {ts}: {query:?}"
+        );
+    }
     for path in [AccessPath::Column, AccessPath::Index] {
         let q = forced(path);
         // Applicability is decided by the planner alone.
@@ -149,6 +247,8 @@ fn config() -> EngineConfig {
         // flushes and compacts; `EngineTarget` runs storage work after random commits).
         row_storage: nexdb_txn::RowStorage::Lsm,
         lsm: nexdb_txn::LsmConfig::tiny(),
+        // Phase 21: streamed scans of 3-row batches (carry-overs, multi-batch aggregates).
+        stream_batch_rows: 3,
         ..EngineConfig::default()
     }
 }
@@ -196,6 +296,8 @@ fn queries_match_the_reference_on_every_path() {
     // About 25 % of the counts observed on 2026-11-01 (spec Implementation notes).
     let minimums = [
         ("queries", st.queries, 7_900),
+        // Phase 21: about 25 % of the 118 958 observed on 2026-11-15 (3.8 per query).
+        ("streamed batches", st.streamed_batches, 29_000),
         (
             "column answered, aggregate",
             st.column.answered_aggregate,

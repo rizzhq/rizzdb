@@ -3,15 +3,17 @@
 //! permutation, limit it and move or gather the output columns (ADR 0021).
 
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 
 use nexdb_core::query::{AccessPath, AggFunc, BoundQuery, Order, Query, ResultSet};
 use nexdb_core::{
-    Batch, Column, ColumnVec, DataType, Error, F64, Result, ResultBatch, Row, RowId, Value,
+    Batch, Column, ColumnId, ColumnVec, DataType, Error, F64, Result, ResultBatch, Row, RowId,
+    Value,
 };
 
 use crate::kernels::{Layout, Sums, accumulate, cmp_slots, group, select};
 use crate::plan::{Plan, Scan, plan};
-use crate::reader::Reader;
+use crate::reader::{Batches, Reader};
 
 /// How a query was executed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,6 +26,8 @@ pub struct Trace {
     pub moved_columns: u32,
     /// Output columns produced by `Column::gather`.
     pub gathered_columns: u32,
+    /// Scan batches consumed (Phase 21: a streamed scan's batches; 1 for a one-batch scan).
+    pub batches: usize,
 }
 
 /// How the output columns were built: `moved + gathered` is the number of output columns for
@@ -52,16 +56,53 @@ fn rows_to_batch(plan: &Plan, mut rows: Vec<(RowId, Row)>) -> Batch {
     Batch { row_ids, columns }
 }
 
+/// What a scan yields (Phase 21): one batch, or a stream of batches in `RowId` order
+/// (`Scan::TableColumns`, `Scan::RowFull`).
+enum Input<'r> {
+    One(Batch),
+    Stream(Batches<'r>),
+}
+
+/// The needed columns of a whole-row batch (every column of the definition, by position).
+fn pick(mut batch: Batch, needed: &[ColumnId]) -> Batch {
+    let mut taken: Vec<Option<Column>> = batch.columns.drain(..).map(Some).collect();
+    let mut columns = Vec::with_capacity(needed.len());
+    for (k, c) in needed.iter().enumerate() {
+        let col = match taken[c.index()].take() {
+            Some(col) => col,
+            // A column needed twice: copy the one already taken.
+            None => {
+                let first = needed[..k]
+                    .iter()
+                    .position(|p| p == c)
+                    .expect("taken before");
+                Column::clone(&columns[first])
+            }
+        };
+        columns.push(col);
+    }
+    Batch {
+        row_ids: batch.row_ids,
+        columns,
+    }
+}
+
 /// Runs the plan's scan: rows of the needed columns in `RowId` order, overlay applied.
-fn scan(reader: &impl Reader, plan: &Plan) -> Result<Batch> {
+fn scan<'r, R: Reader>(reader: &'r R, plan: &'r Plan) -> Result<Input<'r>> {
     let t = plan.table;
-    Ok(match &plan.scan {
+    Ok(Input::One(match &plan.scan {
         Scan::RowPoint { key } => {
             rows_to_batch(plan, reader.get_by_pk(t, key)?.into_iter().collect())
         }
         Scan::RowRange { range } if range.is_empty() => rows_to_batch(plan, Vec::new()),
         Scan::RowRange { range } => rows_to_batch(plan, reader.scan_range(t, range)?),
-        Scan::RowFull => rows_to_batch(plan, reader.scan(t)?),
+        Scan::RowFull => {
+            let needed = &plan.needed;
+            let rows = reader.rows(t)?;
+            return Ok(Input::Stream(Box::new(
+                rows.map(move |b| b.map(|b| pick(b, needed))),
+            )));
+        }
         Scan::Index { index, value } if plan.forced => {
             reader.index_scan(index.id, value, &plan.needed)?
         }
@@ -77,9 +118,13 @@ fn scan(reader: &impl Reader, plan: &Plan) -> Result<Batch> {
             pushdown,
         } => reader.try_scan_projection_columns(projection.id, &plan.needed, pushdown.as_ref())?,
         Scan::TableColumns { pushdown } => {
-            reader.scan_table_columns(t, &plan.needed, pushdown.as_ref())?
+            return Ok(Input::Stream(reader.table_columns(
+                t,
+                &plan.needed,
+                pushdown.as_ref(),
+            )?));
         }
-    })
+    }))
 }
 
 /// `sel` stably sorted by the sort keys (output position → `outputs[position]`) with the typed
@@ -185,171 +230,330 @@ fn float_column(values: impl Iterator<Item = f64>, validity: Vec<bool>) -> Colum
     }
 }
 
-/// Aggregates the selected rows; groups in key order, one group without `GROUP BY`. The
-/// output columns have one slot per group; a group permutation is sorted, limited and applied
-/// once.
+/// The state of an aggregation folded batch by batch (Phase 21 spec, "Executor"): per group
+/// (keyed by its `GROUP BY` values; one group without `GROUP BY`) the row count, per aggregate
+/// the typed sums and the running `MIN`/`MAX`. Folding the batches of a scan in order equals
+/// aggregating their concatenation in one batch: sums add in row order, and the running
+/// extremes keep the first minimum and the last maximum, as `Iterator::min`/`max` do.
+struct Aggregator<'q> {
+    q: &'q BoundQuery,
+    /// Group key → group index (indexes in first-seen order).
+    index: BTreeMap<Vec<Value>, u32>,
+    keys: Vec<Vec<Value>>,
+    counts: Vec<usize>,
+    /// Per aggregate, per group (`COUNT(col)`, `SUM`, `AVG`).
+    sums: Vec<Vec<Sums>>,
+    /// Per aggregate, per group (`MIN`, `MAX`; `Null`: no non-NULL input yet).
+    extremes: Vec<Vec<Value>>,
+}
+
+impl<'q> Aggregator<'q> {
+    fn new(q: &'q BoundQuery) -> Self {
+        let mut a = Self {
+            q,
+            index: BTreeMap::new(),
+            keys: Vec::new(),
+            counts: Vec::new(),
+            sums: vec![Vec::new(); q.aggs.len()],
+            extremes: vec![Vec::new(); q.aggs.len()],
+        };
+        if q.group_by.is_empty() {
+            a.group_index(Vec::new());
+        }
+        a
+    }
+
+    fn group_index(&mut self, key: Vec<Value>) -> u32 {
+        if let Some(g) = self.index.get(&key) {
+            return *g;
+        }
+        let g = u32::try_from(self.keys.len()).expect("groups fit in u32");
+        self.index.insert(key.clone(), g);
+        self.keys.push(key);
+        self.counts.push(0);
+        for s in &mut self.sums {
+            s.push(Sums::default());
+        }
+        for e in &mut self.extremes {
+            e.push(Value::Null);
+        }
+        g
+    }
+
+    /// Folds the selected `rows` of `batch`.
+    fn fold(&mut self, layout: &Layout<'_>, batch: &Batch, rows: &[usize]) {
+        let q = self.q;
+        let group_of: Vec<u32> = if q.group_by.is_empty() {
+            vec![0; rows.len()]
+        } else {
+            let columns: Vec<&Column> = q
+                .group_by
+                .iter()
+                .map(|c| layout.column(batch, *c))
+                .collect();
+            let (keys, local) = group(&columns, rows);
+            let global: Vec<u32> = keys.into_iter().map(|k| self.group_index(k)).collect();
+            local.iter().map(|l| global[*l as usize]).collect()
+        };
+        for g in &group_of {
+            self.counts[*g as usize] += 1;
+        }
+        for (a, agg) in q.aggs.iter().enumerate() {
+            let Some(c) = agg.column else {
+                continue; // COUNT(*): the counts
+            };
+            let src = layout.column(batch, c);
+            match agg.func {
+                AggFunc::Min | AggFunc::Max => {
+                    let extremes = &mut self.extremes[a];
+                    for (&r, &g) in rows.iter().zip(&group_of) {
+                        let v = src.get(r);
+                        if v == Value::Null {
+                            continue;
+                        }
+                        let cur = &mut extremes[g as usize];
+                        let take = *cur == Value::Null
+                            || if agg.func == AggFunc::Min {
+                                v < *cur
+                            } else {
+                                v >= *cur
+                            };
+                        if take {
+                            *cur = v;
+                        }
+                    }
+                }
+                _ => accumulate(src, rows, &group_of, &mut self.sums[a]),
+            }
+        }
+    }
+
+    /// The output: groups in key order, then `ORDER BY` and `LIMIT`; one slot per group.
+    fn finish(self) -> Result<(Option<ResultBatch>, Moves)> {
+        let q = self.q;
+        let n = self.keys.len();
+        // Output columns in output order: group keys (per group, not per row), then aggregates.
+        let mut columns: Vec<Column> = Vec::with_capacity(q.output.len());
+        for k in 0..q.group_by.len() {
+            let mut col = Column::with_capacity(q.output[k].1, n);
+            for key in &self.keys {
+                col.push(&key[k]);
+            }
+            columns.push(col);
+        }
+        for (a, agg) in q.aggs.iter().enumerate() {
+            let out_type = q.output[q.group_by.len() + a].1;
+            let col = match (agg.func, agg.column) {
+                (AggFunc::Count, None) => int_column(
+                    self.counts
+                        .iter()
+                        .map(|c| i64::try_from(*c).expect("fits"))
+                        .collect(),
+                    vec![true; n],
+                ),
+                (AggFunc::Min | AggFunc::Max, Some(_)) => {
+                    let mut col = Column::with_capacity(out_type, n);
+                    for v in &self.extremes[a] {
+                        col.push(v);
+                    }
+                    col
+                }
+                (func, Some(_)) => {
+                    let sums = &self.sums[a];
+                    // NULL when no input was non-NULL (SUM/AVG); COUNT is never NULL.
+                    let some: Vec<bool> = sums.iter().map(|s| s.non_null > 0).collect();
+                    match func {
+                        AggFunc::Count => {
+                            int_column(sums.iter().map(|s| s.non_null).collect(), vec![true; n])
+                        }
+                        AggFunc::Sum if agg.input == DataType::Int64 => {
+                            let mut values = Vec::with_capacity(n);
+                            for s in sums {
+                                values.push(if s.non_null == 0 {
+                                    0
+                                } else {
+                                    i64::try_from(s.int).map_err(|_| Error::NumericOverflow)?
+                                });
+                            }
+                            int_column(values, some)
+                        }
+                        AggFunc::Sum => float_column(sums.iter().map(|s| s.float), some),
+                        #[allow(clippy::cast_precision_loss)] // ADR 0010: one rounding each
+                        AggFunc::Avg if agg.input == DataType::Int64 => float_column(
+                            sums.iter().map(|s| s.int as f64 / s.non_null.max(1) as f64),
+                            some,
+                        ),
+                        #[allow(clippy::cast_precision_loss)]
+                        AggFunc::Avg => float_column(
+                            sums.iter().map(|s| s.float / s.non_null.max(1) as f64),
+                            some,
+                        ),
+                        AggFunc::Min | AggFunc::Max => unreachable!("handled above"),
+                    }
+                }
+                (_, None) => unreachable!("only COUNT(*) has no column"),
+            };
+            debug_assert_eq!(col.data_type(), out_type);
+            columns.push(col);
+        }
+        // Groups in key order (`Vec<Value>` order), then stably by ORDER BY on the outputs.
+        let mut perm: Vec<usize> = (0..n).collect();
+        perm.sort_by(|&a, &b| self.keys[a].cmp(&self.keys[b]));
+        let mut perm = {
+            let outputs: Vec<&Column> = columns.iter().collect();
+            order_rows(&outputs, &q.order_by, perm)
+        };
+        if let Some(limit) = q.limit {
+            perm.truncate(limit);
+        }
+        let positions: Vec<usize> = (0..columns.len()).collect();
+        Ok(emit(columns, n, &positions, &perm))
+    }
+}
+
+/// Aggregates the selected rows of one batch ([`Aggregator`]).
 fn aggregate(
     q: &BoundQuery,
     layout: &Layout<'_>,
     batch: &Batch,
     rows: &[usize],
 ) -> Result<(Option<ResultBatch>, Moves)> {
-    let (keys, group_of) = if q.group_by.is_empty() {
-        (vec![Vec::new()], vec![0; rows.len()])
-    } else {
-        let columns: Vec<&Column> = q
-            .group_by
-            .iter()
-            .map(|c| layout.column(batch, *c))
-            .collect();
-        group(&columns, rows)
-    };
-    let n = keys.len();
-    let mut counts = vec![0usize; n];
-    for g in &group_of {
-        counts[*g as usize] += 1;
-    }
-    // Per-group row lists only for MIN/MAX.
-    let members: Vec<Vec<usize>> = if q
-        .aggs
-        .iter()
-        .any(|a| matches!(a.func, AggFunc::Min | AggFunc::Max))
-    {
-        let mut m = vec![Vec::new(); n];
-        for (&r, &g) in rows.iter().zip(&group_of) {
-            m[g as usize].push(r);
+    let mut a = Aggregator::new(q);
+    a.fold(layout, batch, rows);
+    a.finish()
+}
+
+/// Appends the rows `sel` of `batch` to `out`.
+fn append_selected(out: &mut Batch, batch: &Batch, sel: &[usize]) {
+    for &r in sel {
+        out.row_ids.push(batch.row_ids[r]);
+        for (col, src) in out.columns.iter_mut().zip(&batch.columns) {
+            col.push_from(src, r);
         }
-        m
-    } else {
-        Vec::new()
-    };
-    // Output columns in output order: group keys (per group, not per row), then aggregates.
-    let mut columns: Vec<Column> = Vec::with_capacity(q.output.len());
-    for k in 0..q.group_by.len() {
-        let mut col = Column::with_capacity(q.output[k].1, n);
-        for key in &keys {
-            col.push(&key[k]);
-        }
-        columns.push(col);
     }
-    for (a, agg) in q.aggs.iter().enumerate() {
-        let out_type = q.output[q.group_by.len() + a].1;
-        let col = match (agg.func, agg.column) {
-            (AggFunc::Count, None) => int_column(
-                counts
-                    .iter()
-                    .map(|c| i64::try_from(*c).expect("fits"))
-                    .collect(),
-                vec![true; n],
-            ),
-            (AggFunc::Min | AggFunc::Max, Some(c)) => {
-                let src = layout.column(batch, c);
-                let mut col = Column::with_capacity(out_type, n);
-                for g in &members {
-                    let values = g.iter().map(|&r| src.get(r)).filter(|v| *v != Value::Null);
-                    let v = if agg.func == AggFunc::Min {
-                        values.min()
-                    } else {
-                        values.max()
-                    };
-                    col.push(&v.unwrap_or(Value::Null));
-                }
-                col
+}
+
+/// A non-aggregate stream's rows so far: none, the first batch with its selection (a
+/// one-batch stream takes the one-batch path), or the selected rows of several.
+enum Acc {
+    Empty,
+    One(Batch, Vec<usize>),
+    Many(Batch),
+}
+
+/// A streamed scan's output (Phase 21 spec, "Executor"): an aggregate folds each batch and
+/// holds only the group state; a non-aggregate appends each batch's selected rows and, with a
+/// `LIMIT` and no `ORDER BY`, stops pulling once it has enough. A stream of one batch takes
+/// the one-batch path. Returns the output and the batches consumed.
+fn run_stream(
+    plan: &Plan,
+    layout: &Layout<'_>,
+    stream: Batches<'_>,
+) -> Result<(Option<ResultBatch>, Moves, usize)> {
+    let q = &plan.query;
+    let mut batches = 0;
+    if q.is_aggregate() {
+        let mut a = Aggregator::new(q);
+        for batch in stream {
+            let batch = batch?;
+            batches += 1;
+            let sel = select(plan.residual.as_ref(), &batch, layout);
+            a.fold(layout, &batch, &sel);
+        }
+        let (out, moves) = a.finish()?;
+        return Ok((out, moves, batches.max(1)));
+    }
+    let enough = q.limit.filter(|_| q.order_by.is_empty());
+    let mut acc = Acc::Empty;
+    let mut selected = 0;
+    for batch in stream {
+        let batch = batch?;
+        batches += 1;
+        let sel = select(plan.residual.as_ref(), &batch, layout);
+        selected += sel.len();
+        acc = match std::mem::replace(&mut acc, Acc::Empty) {
+            Acc::Empty => Acc::One(batch, sel),
+            Acc::One(first, first_sel) => {
+                let mut out = Batch {
+                    row_ids: Vec::new(),
+                    columns: first
+                        .columns
+                        .iter()
+                        .map(|c| Column::empty(c.data_type()))
+                        .collect(),
+                };
+                append_selected(&mut out, &first, &first_sel);
+                append_selected(&mut out, &batch, &sel);
+                Acc::Many(out)
             }
-            (func, Some(c)) => {
-                let mut sums = vec![Sums::default(); n];
-                accumulate(layout.column(batch, c), rows, &group_of, &mut sums);
-                // NULL when no input was non-NULL (SUM/AVG); COUNT is never NULL.
-                let some: Vec<bool> = sums.iter().map(|s| s.non_null > 0).collect();
-                match func {
-                    AggFunc::Count => {
-                        int_column(sums.iter().map(|s| s.non_null).collect(), vec![true; n])
-                    }
-                    AggFunc::Sum if agg.input == DataType::Int64 => {
-                        let mut values = Vec::with_capacity(n);
-                        for s in &sums {
-                            values.push(if s.non_null == 0 {
-                                0
-                            } else {
-                                i64::try_from(s.int).map_err(|_| Error::NumericOverflow)?
-                            });
-                        }
-                        int_column(values, some)
-                    }
-                    AggFunc::Sum => float_column(sums.iter().map(|s| s.float), some),
-                    #[allow(clippy::cast_precision_loss)] // ADR 0010: one rounding each
-                    AggFunc::Avg if agg.input == DataType::Int64 => float_column(
-                        sums.iter().map(|s| s.int as f64 / s.non_null.max(1) as f64),
-                        some,
-                    ),
-                    #[allow(clippy::cast_precision_loss)]
-                    AggFunc::Avg => float_column(
-                        sums.iter().map(|s| s.float / s.non_null.max(1) as f64),
-                        some,
-                    ),
-                    AggFunc::Min | AggFunc::Max => unreachable!("handled above"),
-                }
+            Acc::Many(mut out) => {
+                append_selected(&mut out, &batch, &sel);
+                Acc::Many(out)
             }
-            (_, None) => unreachable!("only COUNT(*) has no column"),
         };
-        debug_assert_eq!(col.data_type(), out_type);
-        columns.push(col);
+        if enough.is_some_and(|n| selected >= n) {
+            break;
+        }
     }
-    // Groups in key order (`Vec<Value>` order), then stably by ORDER BY on the outputs.
-    let mut perm: Vec<usize> = (0..n).collect();
-    perm.sort_by(|&a, &b| keys[a].cmp(&keys[b]));
-    let mut perm = {
-        let outputs: Vec<&Column> = columns.iter().collect();
-        order_rows(&outputs, &q.order_by, perm)
+    let (out, moves) = match acc {
+        Acc::Empty => (None, Moves::default()),
+        Acc::One(batch, sel) => project(batch, layout, q, sel),
+        Acc::Many(out) => {
+            let sel = (0..out.row_ids.len()).collect();
+            project(out, layout, q, sel)
+        }
     };
-    if let Some(limit) = q.limit {
-        perm.truncate(limit);
-    }
-    let positions: Vec<usize> = (0..columns.len()).collect();
-    Ok(emit(columns, n, &positions, &perm))
+    Ok((out, moves, batches.max(1)))
 }
 
 /// Runs a plan to a result set, with how its output columns were built.
-fn run_counted(reader: &impl Reader, plan: &Plan) -> Result<(ResultSet, Moves)> {
-    let batch = scan(reader, plan)?;
+fn run_counted(reader: &impl Reader, plan: &Plan) -> Result<(ResultSet, Moves, usize)> {
     let layout = Layout(&plan.needed);
     let q = &plan.query;
-    let sel = select(plan.residual.as_ref(), &batch, &layout);
-    let (out, moves) = if q.is_aggregate() {
-        aggregate(q, &layout, &batch, &sel)?
-    } else {
-        project(batch, &layout, q, sel)
+    let (out, moves, batches) = match scan(reader, plan)? {
+        Input::One(batch) => {
+            let sel = select(plan.residual.as_ref(), &batch, &layout);
+            let (out, moves) = if q.is_aggregate() {
+                aggregate(q, &layout, &batch, &sel)?
+            } else {
+                project(batch, &layout, q, sel)
+            };
+            (out, moves, 1)
+        }
+        Input::Stream(stream) => run_stream(plan, &layout, stream)?,
     };
     Ok((
         ResultSet::new(q.output.clone(), out.into_iter().collect()),
         moves,
+        batches,
     ))
 }
 
 /// Runs a plan to a result set (columnar; one batch per non-empty result today, not
 /// guaranteed).
 pub fn run(reader: &impl Reader, plan: &Plan) -> Result<ResultSet> {
-    run_counted(reader, plan).map(|(r, _)| r)
+    run_counted(reader, plan).map(|(r, _, _)| r)
 }
 
 /// Plans and runs a query; automatic selection falls back to the row store on `NotCovered`.
 pub fn execute_traced(reader: &impl Reader, query: &Query) -> Result<(ResultSet, Trace)> {
     let plan = plan(reader, query)?;
     let path = plan.scan.path();
-    let trace = |path, fallback, m: Moves| Trace {
+    let trace = |path, fallback, m: Moves, batches| Trace {
         path,
         fallback,
         moved_columns: m.moved,
         gathered_columns: m.gathered,
+        batches,
     };
     match run_counted(reader, &plan) {
         Err(Error::NotCovered { .. }) if !plan.forced && path != AccessPath::Row => {
             // The fallback's own path: the row store, or a column table's table-columns scan.
             let fallback = plan.on_rows();
-            let (result, moves) = run_counted(reader, &fallback)?;
-            Ok((result, trace(fallback.scan.path(), true, moves)))
+            let (result, moves, batches) = run_counted(reader, &fallback)?;
+            Ok((result, trace(fallback.scan.path(), true, moves, batches)))
         }
-        other => other.map(|(r, moves)| (r, trace(path, false, moves))),
+        other => other.map(|(r, moves, batches)| (r, trace(path, false, moves, batches))),
     }
 }
 
