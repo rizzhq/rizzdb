@@ -235,6 +235,7 @@ impl Drop for Engine {
     /// executor stays usable for other engines.
     fn drop(&mut self) {
         self.inner.stop_tasks();
+        self.inner.seal_on_close();
     }
 }
 
@@ -683,6 +684,19 @@ impl EngineInner {
             Ok(durable())
         } else {
             Err(nexdb_core::Error::CommitOutcomeUnknown)
+        }
+    }
+
+    /// A clean close (code review of Phase 20, finding 1a): the drain makes every assigned
+    /// commit durable, then the WAL starts a new empty segment, so the last group of frames
+    /// lies in a segment that is not the last one and admits no tear. Errors are ignored (the
+    /// next open recovers as after a crash); a poisoned engine does nothing.
+    fn seal_on_close(&self) {
+        if self.poisoned() {
+            return;
+        }
+        if let Some(mut section) = self.commit_section() {
+            let _ = section.durable.seal_wal();
         }
     }
 

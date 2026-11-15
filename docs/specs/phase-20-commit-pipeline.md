@@ -228,6 +228,28 @@ with the conservative option chosen:
     seeds) is no longer `unreachable!`, and a checkpoint failing with `Poisoned` after the halt
     (its drain's sync) ends the run like `Io`. The pinned LSM seed moved to 374.
 
+13. **Code review fixes (`Work-Item: phase-20/review`).** (a) The residual bit-rot window of
+    the final synced group is stated in ADR 0023's amendment; recovery already never reuses
+    the recovered segment (its fresh segment), and `Engine` drop now drains (syncing everything
+    assigned) and seals the WAL (`WalWriter::seal`: sync, then a new empty segment), so after
+    a clean close the last group is in a segment that admits no tear. A marker record was not
+    needed. (b) The synced-through value rises right after `sync_data` returns, before any
+    bookkeeping. (c) All syncs of a WAL hold one mutex (`WalShared::sync_lock`, a log-crate
+    leaf held across `sync_data`, the failure flag and the raise; a covered sync is skipped
+    under it). (d) The loss is surfaced in the open result (`RecoveryReport::lost_after_tear`,
+    `torn_tail`; the engine has no logging facility); **no strict mode** refusing such a
+    recovery (decision: the loss is reported, the database opens). (e) An `Async` commit runs
+    the durability step only if the oldest pending `Sync` commit is at or before it. (f) A
+    WAL failed before the append (nothing written) returns `Poisoned`, also from
+    `WalWriter::append_unsynced`, which overrides note 2 for appends; `CommitOutcomeUnknown`
+    only once a record may be in the WAL. (g) Leader looping for W = 2 (optional) was not
+    done: W = 2 commits alternate, so a second sync by the same leader covers one commit, as a
+    handoff does; it would raise the first commit's latency without adding grouping (item 4
+    measures). (h) Test adjustments: the reference crash loop's pinned seed moved from 6 to 23
+    (op counts); `lsm_checkpoint_wal`'s orphan check accepts orphans the reopen reports as kept:
+    after a sealed close the reopen replays nothing, so it no longer extends the lease, the
+    incidental manifest write that used to delete them.
+
 ### Verification (items 1–3)
 
 - **Async crash campaign** (`release-checked`, `nexdb-experiment crash --rows 300
@@ -299,5 +321,10 @@ sections; the stress test's density check uses `assigned`.
 | spec | agent review 2 | 5 Leader panic | Drop guard: clear, poison, wake |
 | spec | agent review 2 | 6 Outcome mapping; queue head outside the section | `CommitOutcomeUnknown` after sequencing; `lowest_pending_sync` atomic |
 | spec | agent review 2 | 7 Async latency, rollover cost, priority gate, test getters | ADR text; rollover counted; non-draining variant skips the gate and serves the getters |
+| 1–3 | code review | 1 Bit rot in the final synced group passes as a torn group (no later frame witnesses its sync) | ADR 0023 amendment states the residual window; clean close seals the WAL; the loss is reported at open; tests `bit_rot_in_the_final_synced_group_is_reported_and_seal_closes_the_window`, `bit_rot_in_the_final_synced_group_is_reported_at_open`; no strict mode (note 13) |
+| 1–3 | code review | 2 Concurrent `fdatasync` of one file description can succeed after another consumed the error | Syncs serialized under `WalShared::sync_lock` with the failure flag set first; test `syncs_are_serialized_and_a_failure_is_final` |
+| 1–3 | code review | 3 An `Async` commit ahead of a `Sync` one waited for its sync | Durability step only if the oldest pending `Sync` is at or before the commit; test `an_async_commit_ahead_of_a_sync_one_does_not_wait_for_its_sync` |
+| 1–3 | code review | 4 `CommitOutcomeUnknown` for an append refused before anything was written | `Poisoned` (WAL and sequence step) |
+| 1–3 | code review | Optional: leader loops for W = 2 | Not done (note 13 g) |
 
 ## Retro

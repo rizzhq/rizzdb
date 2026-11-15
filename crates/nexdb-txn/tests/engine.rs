@@ -890,3 +890,67 @@ fn a_failed_sync_poisons_and_freezes_durable_ts() {
     assert!(recovered.visible_ts() >= durable);
     assert!(recovered.visible_ts() <= async_ts.next());
 }
+
+/// Offsets of the frames of a WAL format 3 segment (`len | crc | synced_through | payload`).
+fn frame_offsets(data: &[u8]) -> Vec<usize> {
+    let mut pos = nexdb_log::wal::HEADER_LEN;
+    let mut out = Vec::new();
+    while pos + 4 <= data.len() {
+        let len = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
+        if len == 0 {
+            break;
+        }
+        out.push(pos);
+        pos += 16 + len;
+    }
+    out
+}
+
+/// Code review of Phase 20, finding 1d: bit rot in the final synced group of the last segment
+/// (no later frame protects it) is not detected as corruption; recovery reports it as frames
+/// lost after a tear in its open result (`RecoveryReport::lost_after_tear`, `torn_tail`). A
+/// clean close seals the segment, after which the same damage is `WalCorrupted`.
+#[test]
+fn bit_rot_in_the_final_synced_group_is_reported_at_open() {
+    let setup = || {
+        let vfs = SimVfs::new(21);
+        let e = Engine::create(Arc::new(vfs.clone()), config()).unwrap();
+        let (t, created) = e.create_table(kv("t")).unwrap();
+        for k in 0..3 {
+            let mut tx = e.begin();
+            tx.set_durability(nexdb_txn::Durability::Async);
+            tx.insert(t, row(k, "x")).unwrap();
+            tx.commit().unwrap();
+        }
+        assert_eq!(e.sync(), Ok(Timestamp::new(created.get() + 3)));
+        (vfs, e, created)
+    };
+    let damage = |vfs: &SimVfs| {
+        let (_, name) = nexdb_log::wal::list_segments(vfs).unwrap()[0].clone();
+        let mut data = nexdb_log::Vfs::open(vfs, &name)
+            .unwrap()
+            .read_all()
+            .unwrap();
+        let first_async = frame_offsets(&data)[1];
+        data[first_async + 16 + 5] ^= 0x01;
+        vfs.overwrite(&name, data);
+    };
+    // A crash right after the sync (the engine still open): the residual window.
+    let (vfs, e, created) = setup();
+    let crashed = vfs.crash(1);
+    drop(e);
+    damage(&crashed);
+    let recovered = Engine::open(Arc::new(crashed), config()).unwrap();
+    let report = recovered.recovery_report();
+    assert_eq!(recovered.visible_ts(), created, "the synced group is lost");
+    assert!(report.torn_tail);
+    assert_eq!(report.lost_after_tear, 2, "and reported at open");
+    // A clean close seals the segment: the same damage is corruption.
+    let (vfs, e, _) = setup();
+    drop(e);
+    damage(&vfs);
+    assert!(matches!(
+        Engine::open(Arc::new(vfs), config()),
+        Err(Error::WalCorrupted { .. })
+    ));
+}

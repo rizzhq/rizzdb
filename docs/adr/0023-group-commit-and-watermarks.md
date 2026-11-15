@@ -193,3 +193,23 @@ device; that is now settled. The e-shop goal needs short, durable commits at hig
   - the model checks `Sync` acknowledgement implies survival;
   - the crash loop crashes between append, sync and publish;
   - loom covers the leader handoff and the publish turnstile.
+
+## Amendments (Phase 20 code review, 2026-11-15)
+
+1. **Decision 5's bit-rot claim is narrowed.** `synced_through` protects a frame only once a
+   later frame, appended after the sync that covered it, carries the higher value. The
+   **final group** of the last segment, synced with no later frame appended before the crash,
+   has no such witness: bit rot in it reads as a torn group, and its frames are dropped as
+   `lost_after_tear`, acknowledged `Sync` commits included. The same holds, briefly, for a frame
+   appended between a sync's return and the raise of the synced-through value (it carries the
+   older value). This window is inherent to a single sync per group: closing it would need a
+   second sync (a witness frame) per group. Mitigations: recovery always starts a fresh
+   segment, so a recovered segment is never the last one again; a clean close (`Engine` drop)
+   syncs and starts a new empty segment ("seal"), so after a clean shutdown the last group is
+   in a segment that admits no tear; the loss is reported in the open result
+   (`RecoveryReport::{torn_tail, lost_after_tear}`). No strict mode that refuses such a
+   recovery is offered (Phase 20 spec, implementation notes).
+2. **Syncs of one WAL are serialized** (one mutex across `sync_data` and the failure flag):
+   handles share one open file description, so a concurrent `fdatasync` could succeed after
+   another consumed the error. A drainer or rollover holding the commit section may wait for
+   one in-progress sync there.

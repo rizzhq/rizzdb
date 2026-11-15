@@ -38,7 +38,10 @@ fn crash_loop_recovers_every_time() {
     // Phase 13a item 6 (the checkpoint content check reads a crash view and no longer uses
     // up the halt budget) moved them again: seed 6 gives 6 at `A`, 2 at `A + 1`, 6
     // checkpoints (observed 2026-11-03; seed 1 lost `A + 1`).
-    let stats = crash_loop(5_000, 8, 6);
+    // Phase 20 code review (serialized WAL syncs skip covered ones) moved them again: seed 6
+    // recovers only at `A`; seed 23 gives 5 at `A`, 3 at `A + 1`, 12 checkpoints (observed
+    // 2026-11-15, release-checked).
+    let stats = crash_loop(5_000, 8, 23);
     eprintln!("{stats:#?}");
     assert_eq!(stats.iterations, 8);
     assert!(stats.commits >= 50, "{stats:?}");

@@ -245,8 +245,11 @@ pub(crate) fn await_visible<P: Clone>(
         if marks.poisoned.load(Ordering::Acquire) {
             return visible();
         }
+        // Only a `Sync` commit at or before this one blocks its publication: an `Async` commit
+        // ahead of every pending `Sync` one publishes without waiting for a sync (code review
+        // of Phase 20, finding 3).
         let pending = marks.lowest_pending_sync.load(Ordering::Acquire);
-        if pending != NO_PENDING_SYNC && pending > marks.durable.load(Ordering::Acquire) {
+        if pending <= ts && pending > marks.durable.load(Ordering::Acquire) {
             leader.await_durable(locks, marks.durable, marks.poisoned, pending, &sync);
             continue;
         }
@@ -259,3 +262,67 @@ pub(crate) fn await_visible<P: Clone>(
 #[cfg(all(test, loom))]
 #[path = "pipeline_loom.rs"]
 mod loom_tests;
+
+#[cfg(all(test, not(loom)))]
+mod tests {
+    use super::*;
+    use crate::sync::lock;
+
+    struct Entry(u64, Durability);
+
+    impl Queued for Entry {
+        fn ts(&self) -> u64 {
+            self.0
+        }
+        fn durability(&self) -> Durability {
+            self.1
+        }
+    }
+
+    /// Code review of Phase 20, finding 3: an `Async` commit queued ahead of a non-durable
+    /// `Sync` one publishes without running the durability step (the sync here would panic);
+    /// the `Sync` one behind it does run it.
+    #[test]
+    fn an_async_commit_ahead_of_a_sync_one_does_not_wait_for_its_sync() {
+        let queue = Mutex::new(VecDeque::from([
+            Entry(1, Durability::Async),
+            Entry(2, Durability::Sync),
+        ]));
+        let (visible, durable) = (AtomicU64::new(0), AtomicU64::new(0));
+        let lowest = AtomicU64::new(NO_PENDING_SYNC);
+        refresh_pending_sync(&lock(&queue), &lowest);
+        assert_eq!(lowest.load(Ordering::Acquire), 2);
+        let poisoned = AtomicBool::new(false);
+        let marks = Watermarks {
+            visible: &visible,
+            durable: &durable,
+            lowest_pending_sync: &lowest,
+            poisoned: &poisoned,
+        };
+        let leader = DurabilityLeader::new(Some(2u64));
+        let locks = LockStats::default();
+        let publish = || {
+            let mut q = lock(&queue);
+            while let Some(e) = next_publishable(&mut q, &durable) {
+                visible.store(e.0, Ordering::Release);
+            }
+            refresh_pending_sync(&q, &lowest);
+            true
+        };
+        let no_sync = |_: &u64| -> Option<u64> { panic!("the Async commit waited for a sync") };
+        assert!(await_visible(1, &marks, &leader, &locks, no_sync, publish));
+        assert_eq!(
+            visible.load(Ordering::Acquire),
+            1,
+            "the Sync commit stays queued"
+        );
+        let synced = std::sync::atomic::AtomicUsize::new(0);
+        let sync = |p: &u64| {
+            synced.fetch_add(1, Ordering::Relaxed);
+            Some(*p)
+        };
+        assert!(await_visible(2, &marks, &leader, &locks, sync, publish));
+        assert_eq!(synced.load(Ordering::Relaxed), 1);
+        assert_eq!(visible.load(Ordering::Acquire), 2);
+    }
+}

@@ -357,9 +357,16 @@ fn a_checkpoint_with_a_held_table_crashed_at_every_operation() {
             .files()
             .map(|(kind, f)| nexdb_log::files::file_name(f.id, kind))
             .collect();
+        // A recovery that writes no manifest keeps the orphans and reports them (the next one
+        // that writes one deletes them). Phase 20: a clean close seals the WAL, so the reopen
+        // replays nothing and no longer extends the lease (which wrote a manifest before).
+        let kept = &e.recovery_report().orphans_kept;
         for name in crashed.list().unwrap() {
             if name.ends_with(".run") {
-                assert!(referenced.contains(&name), "op {k}: unreferenced {name}");
+                assert!(
+                    referenced.contains(&name) || kept.contains(&name),
+                    "op {k}: unreferenced and unreported {name}"
+                );
             }
         }
     }
