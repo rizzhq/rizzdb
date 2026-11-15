@@ -24,6 +24,13 @@ impl EngineInner {
         self.anatomy.take_window()
     }
 
+    /// **Measurement only:** the slowest commits since the previous call (Phase 20 item 4):
+    /// the slowest one taken apart (prepare, section wait, sequence, wait until visible) and how
+    /// many took 100 ms or more, by the part that dominated. Empty with lock statistics off.
+    pub fn take_slow_commits(&self) -> anatomy::SlowCommits {
+        self.commit_times.take()
+    }
+
     /// Per lock class: hold-time histogram, maximum hold, maximum work per hold, and wait
     /// times (ADR 0019; all zero with `EngineConfig::lock_stats` off).
     pub fn lock_stats(&self) -> Vec<(LockClass, LockStatsSnapshot)> {

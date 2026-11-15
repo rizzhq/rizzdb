@@ -1019,14 +1019,20 @@ impl<'e> Txn<'e> {
         // durability and visibility, publishing what is ready under the section.
         // `prepare` fails before the commit mutex is taken and before anything is written
         // (Phase 13b spec, review 13b-19): the error is returned as is, nothing is poisoned.
+        let engine = self.engine;
+        // Phase 20 item 4: where a commit spends its time (measurement only).
+        #[allow(clippy::disallowed_methods)] // Phase 10 spec, "Clock seam": measurement only
+        let now = || engine.locks.enabled().then(std::time::Instant::now);
+        let started = now();
         let prepared = match self.prepare() {
             Ok(prepared) => prepared,
             Err(e) => return (Err(e), None),
         };
-        let engine = self.engine;
+        let prepared_at = now();
         let Some(mut section) = engine.txn_section() else {
             return (Err(Error::Poisoned), None);
         };
+        let entered_at = now();
         section.set_kind(crate::anatomy::SectionKind::Commit);
         if engine.poisoned.load(Ordering::Acquire) {
             return (Err(Error::Poisoned), None);
@@ -1051,7 +1057,24 @@ impl<'e> Txn<'e> {
             return (Err(e), Some(trace));
         }
         drop(section);
-        let visible = engine.await_visible(commit_ts);
+        let sequenced_at = now();
+        let times = std::cell::Cell::new(Default::default());
+        let visible = engine.await_visible(commit_ts, started.map(|_| &times));
+        if let (Some(t0), Some(t1), Some(t2), Some(t3)) =
+            (started, prepared_at, entered_at, sequenced_at)
+        {
+            engine
+                .commit_times
+                .record(&crate::anatomy::CommitBreakdown {
+                    total: t0.elapsed(),
+                    prepare: t1 - t0,
+                    section_wait: t2 - t1,
+                    sequence: t3 - t2,
+                    visible_wait: t3.elapsed(),
+                    publish: times.get().0,
+                    own_sync: times.get().1,
+                });
+        }
         drop(self.pin);
         if visible {
             (Ok(Some(commit_ts)), Some(trace))

@@ -72,6 +72,7 @@ impl EngineInner {
         // Phase 20: the WAL was synced through the recovered (or created) state.
         debug_assert_eq!(durable.synced_through(), meta.visible_ts);
         let sync_point = durable.sync_point().ok();
+        let wal_spare = durable.wal_spare_maker();
         let recovery = durable.recovery_report().clone();
         let wal_appended = durable.appended_counter();
         // The LSM authorities measure the WAL they hold back on this open's counter (work
@@ -217,6 +218,7 @@ impl EngineInner {
             index_stats,
             sync_stats,
             anatomy: anatomy::AnatomyStats::default(),
+            commit_times: anatomy::CommitTimes::default(),
             maintenance_waiting: std::sync::atomic::AtomicUsize::new(0),
             priority_gate: (std::sync::Mutex::new(()), std::sync::Condvar::new()),
             background,
@@ -238,6 +240,7 @@ impl EngineInner {
             durable_ts: AtomicU64::new(visible),
             lowest_pending_sync: AtomicU64::new(crate::pipeline::NO_PENDING_SYNC),
             leader: crate::pipeline::DurabilityLeader::new(sync_point),
+            wal_spare,
             conflict_horizon: AtomicU64::new(0),
             version_horizon: AtomicU64::new(0),
             store: RwLock::new(store),

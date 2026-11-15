@@ -755,6 +755,12 @@ struct WalShared {
     /// commit section may wait here for at most one in-progress sync (no wait cycle: the
     /// holder takes no other lock).
     sync_lock: Mutex<()>,
+    /// The spare segment ready for the next rollover ([`SpareMaker`]); a leaf.
+    spare: Mutex<Option<Spare>>,
+    /// Names of this writer's spares.
+    spare_seq: AtomicU64,
+    /// Rollovers that used a spare.
+    spares_used: AtomicU64,
 }
 
 impl WalShared {
@@ -912,6 +918,18 @@ impl WalWriter {
         preallocate: bool,
     ) -> Result<Self> {
         let preallocate = preallocate.then_some(segment_size);
+        // Leftover spares of an earlier writer are never log data.
+        let spares: Vec<String> = vfs
+            .list()?
+            .into_iter()
+            .filter(|n| n.starts_with(SPARE_PREFIX))
+            .collect();
+        for name in &spares {
+            vfs.remove(name)?;
+        }
+        if !spares.is_empty() {
+            vfs.sync_dir()?;
+        }
         let previous = previous_salt(vfs.as_ref(), first_commit_ts)?;
         let (file, header) = new_segment(vfs.as_ref(), first_commit_ts, previous, preallocate)?;
         let handle: Arc<dyn SyncHandle> = file.sync_handle()?.into();
@@ -1003,18 +1021,7 @@ impl WalWriter {
         let sealed = (|| {
             self.shared
                 .sync(self.handle.as_ref(), self.appended_through)?;
-            let (file, header) = new_segment(
-                self.vfs.as_ref(),
-                next,
-                Some(self.header.salt),
-                self.preallocate,
-            )?;
-            self.handle = file.sync_handle()?.into();
-            self.file = file;
-            self.header = header;
-            self.len = HEADER_LEN as u64;
-            self.frames = 0;
-            Ok(())
+            self.next_segment(next)
         })();
         sealed.map_err(|_: Error| {
             self.shared.fail();
@@ -1079,6 +1086,57 @@ impl WalWriter {
         })
     }
 
+    /// Starts the segment at `first_commit_ts` (the old one is synced): a preallocated spare
+    /// prepared outside the commit section ([`SpareMaker`]) is renamed to the segment's name and
+    /// given its header (header sync, directory sync), so no zero-fill runs on the commit path;
+    /// without a spare the segment is created (and preallocated) here.
+    fn next_segment(&mut self, first_commit_ts: Timestamp) -> Result<()> {
+        let spare = self
+            .shared
+            .spare
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let (file, header) = match spare {
+            Some(Spare { mut file, name }) => {
+                let header =
+                    fresh_header(self.vfs.as_ref(), first_commit_ts, Some(self.header.salt));
+                self.vfs.rename(&name, &segment_name(first_commit_ts))?;
+                file.append(&header.encode())?;
+                file.sync()?;
+                self.vfs.sync_dir()?;
+                self.shared.spares_used.fetch_add(1, Ordering::Relaxed);
+                (file, header)
+            }
+            None => new_segment(
+                self.vfs.as_ref(),
+                first_commit_ts,
+                Some(self.header.salt),
+                self.preallocate,
+            )?,
+        };
+        self.handle = file.sync_handle()?.into();
+        self.file = file;
+        self.header = header;
+        self.len = HEADER_LEN as u64;
+        self.frames = 0;
+        Ok(())
+    }
+
+    /// The maker of preallocated spare segments (`None` without preallocation).
+    pub fn spare_maker(&self) -> Option<SpareMaker> {
+        self.preallocate.map(|size| SpareMaker {
+            vfs: self.vfs.clone(),
+            size,
+            shared: self.shared.clone(),
+        })
+    }
+
+    /// Rollovers that used a spare segment (measurement).
+    pub fn spares_used(&self) -> u64 {
+        self.shared.spares_used.load(Ordering::Relaxed)
+    }
+
     fn write(&mut self, payload: &[u8], commit_ts: Timestamp) -> Result<()> {
         let framed_len = (FRAME_HEADER + payload.len()) as u64;
         let rollover = self.frames > 0 && self.len + framed_len > self.segment_size;
@@ -1090,17 +1148,7 @@ impl WalWriter {
             synced = self
                 .shared
                 .sync(self.handle.as_ref(), self.appended_through)?;
-            let (file, header) = new_segment(
-                self.vfs.as_ref(),
-                commit_ts,
-                Some(self.header.salt),
-                self.preallocate,
-            )?;
-            self.handle = file.sync_handle()?.into();
-            self.file = file;
-            self.header = header;
-            self.len = HEADER_LEN as u64;
-            self.frames = 0;
+            self.next_segment(commit_ts)?;
         }
         // Framed after a rollover: the CRC carries the salt of the segment it goes into.
         let framed = self.header.frame(payload, self.synced_through());
@@ -1119,6 +1167,104 @@ impl WalWriter {
     }
 }
 
+/// A header of this binary's format at `first_commit_ts` with a fresh salt, redrawn while it
+/// equals `previous_salt`.
+fn fresh_header(
+    vfs: &dyn Vfs,
+    first_commit_ts: Timestamp,
+    previous_salt: Option<u64>,
+) -> SegmentHeader {
+    let mut salt = vfs.random_u64();
+    while Some(salt) == previous_salt {
+        salt = vfs.random_u64();
+    }
+    SegmentHeader::new(first_commit_ts, salt)
+}
+
+/// Prefix of the names of spare segments ([`SpareMaker`]): not segment names, so readers never
+/// see them; a writer's creation removes leftovers.
+pub const SPARE_PREFIX: &str = "wal-spare-";
+
+/// A preallocated, synced, unused file waiting to become the next segment.
+struct Spare {
+    file: Box<dyn VfsFile>,
+    name: String,
+}
+
+impl std::fmt::Debug for Spare {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Spare")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Prepares the next preallocated segment outside the commit section (Phase 20 item 4: the
+/// zero-fill and its sync off the commit path): a background step calls [`SpareMaker::make`];
+/// the writer's next rollover renames the spare to the segment's name and writes its header.
+/// A spare is never log data: it is named `wal-spare-<n>.spare` (no segment name, so recovery's
+/// reader never lists it), holds only zeros, and the next writer's creation (open, recovery)
+/// removes leftovers. A crash after the rename leaves a segment whose header is torn or valid,
+/// followed by zeros: a torn empty last segment or an empty one.
+#[derive(Clone)]
+pub struct SpareMaker {
+    vfs: Arc<dyn Vfs>,
+    size: u64,
+    shared: Arc<WalShared>,
+}
+
+impl std::fmt::Debug for SpareMaker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SpareMaker")
+            .field("size", &self.size)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SpareMaker {
+    /// Whether no spare is ready (and the WAL has not failed).
+    pub fn needed(&self) -> bool {
+        !self.shared.failed()
+            && self
+                .shared
+                .spare
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_none()
+    }
+
+    /// Creates the spare if none is ready: a preallocated file of the segment size, synced,
+    /// the directory synced. Returns whether it made one. Takes no lock while writing.
+    ///
+    /// # Errors
+    ///
+    /// I/O errors (the half-made spare is removed on the next writer creation).
+    pub fn make(&self) -> Result<bool> {
+        if !self.needed() {
+            return Ok(false);
+        }
+        let n = self.shared.spare_seq.fetch_add(1, Ordering::Relaxed);
+        // Not `.tmp`: checkpoint cleanup deletes temporary files.
+        let name = format!("{SPARE_PREFIX}{n:020}.spare");
+        let mut file = self.vfs.create_preallocated(&name, self.size)?;
+        file.sync()?;
+        self.vfs.sync_dir()?;
+        let mut slot = self
+            .shared
+            .spare
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if slot.is_none() {
+            *slot = Some(Spare { file, name });
+            return Ok(true);
+        }
+        drop(slot);
+        drop(file);
+        self.vfs.remove(&name)?;
+        Ok(false)
+    }
+}
+
 /// Creates a segment of this binary's format with a fresh salt, redrawn while it equals
 /// `previous_salt`; preallocated to `preallocate` zero bytes if given. The header (and the
 /// zeros) are synced, then the directory.
@@ -1128,11 +1274,7 @@ fn new_segment(
     previous_salt: Option<u64>,
     preallocate: Option<u64>,
 ) -> Result<(Box<dyn VfsFile>, SegmentHeader)> {
-    let mut salt = vfs.random_u64();
-    while Some(salt) == previous_salt {
-        salt = vfs.random_u64();
-    }
-    let header = SegmentHeader::new(first_commit_ts, salt);
+    let header = fresh_header(vfs, first_commit_ts, previous_salt);
     let name = segment_name(first_commit_ts);
     let mut file = match preallocate {
         Some(len) => vfs.create_preallocated(&name, len)?,
@@ -1575,6 +1717,98 @@ mod tests {
         let scan = read_wal(&vfs, Timestamp::ZERO).unwrap();
         assert_eq!((scan.torn_tail, scan.lost_after_tear), (true, 1));
         assert_eq!(timestamps(&scan).last(), Some(&13));
+    }
+
+    /// Phase 20 item 4: a spare preallocated segment made outside the writer becomes the next
+    /// segment at rollover (renamed, header written); spares are never read as log data, and a
+    /// new writer removes leftovers. A halt at any operation of a rollover from a spare,
+    /// followed by a crash, leaves a WAL that reads as a dense prefix.
+    #[test]
+    fn spare_segments_become_the_next_segment() {
+        let size = 800;
+        let vfs = SimVfs::new(23);
+        let mut w =
+            WalWriter::create_with(Arc::new(vfs.clone()), Timestamp::new(1), size, None, true)
+                .unwrap();
+        let maker = w.spare_maker().unwrap();
+        assert!(maker.needed());
+        assert!(maker.make().unwrap());
+        assert!(
+            !maker.needed() && !maker.make().unwrap(),
+            "one spare at a time"
+        );
+        let spare = vfs
+            .list()
+            .unwrap()
+            .into_iter()
+            .find(|n| n.starts_with(SPARE_PREFIX))
+            .unwrap();
+        assert_eq!(vfs.durable_content(&spare).unwrap(), vec![0; size as usize]);
+        assert_eq!(
+            list_segments(&vfs).unwrap().len(),
+            1,
+            "a spare is no segment"
+        );
+        let mut ts = 1;
+        while list_segments(&vfs).unwrap().len() < 2 {
+            w.append(&rec(ts, 100)).unwrap();
+            ts += 1;
+        }
+        assert_eq!(w.spares_used(), 1);
+        assert!(
+            !vfs.list()
+                .unwrap()
+                .iter()
+                .any(|n| n.starts_with(SPARE_PREFIX))
+        );
+        assert!(maker.needed());
+        let scan = read_wal(&vfs, Timestamp::ZERO).unwrap();
+        assert_eq!(timestamps(&scan), (1..ts).collect::<Vec<_>>());
+        // A leftover spare is removed by the next writer.
+        assert!(maker.make().unwrap());
+        drop(w);
+        let w = WalWriter::create_with(Arc::new(vfs.clone()), Timestamp::new(ts), size, None, true)
+            .unwrap();
+        assert!(
+            !vfs.list()
+                .unwrap()
+                .iter()
+                .any(|n| n.starts_with(SPARE_PREFIX))
+        );
+        drop(w);
+        // Crash at every operation of appends that roll over onto a spare.
+        let run = |halt: Option<u64>| {
+            let vfs = SimVfs::new(29);
+            let mut w =
+                WalWriter::create_with(Arc::new(vfs.clone()), Timestamp::new(1), size, None, true)
+                    .unwrap();
+            for ts in 1..=3 {
+                w.append(&rec(ts, 100)).unwrap();
+            }
+            w.spare_maker().unwrap().make().unwrap();
+            let start = vfs.ops();
+            if let Some(k) = halt {
+                vfs.halt_after(k);
+            }
+            for ts in 4..=12 {
+                if w.append(&rec(ts, 100)).is_err() {
+                    break;
+                }
+            }
+            (vfs.clone(), vfs.ops() - start)
+        };
+        let (_, total) = run(None);
+        for k in 0..=total {
+            let (vfs, _) = run(Some(k));
+            for seed in 0..4 {
+                let crashed = vfs.crash(seed);
+                let scan = read_wal(&crashed, Timestamp::ZERO)
+                    .unwrap_or_else(|e| panic!("halt {k}, seed {seed}: {e:?}"));
+                let got = timestamps(&scan);
+                assert_eq!(got, (1..=got.len() as u64).collect::<Vec<_>>());
+                assert!(got.len() >= 3, "synced frames survive");
+            }
+        }
     }
 
     /// The torn-group pattern in a segment that is not the last one is corruption.
