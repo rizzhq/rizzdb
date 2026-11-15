@@ -1,0 +1,237 @@
+//! Engine configuration (Phase 19 split of `lib.rs`): [`EngineConfig`], the pin policy, the
+//! retention budget and the test hooks ([`TestHooks`]).
+
+use crate::{Clock, Executor, LsmConfig, RepId, RowStorage, SystemClock, conflict, locks, testing};
+use nexdb_core::Timestamp;
+use nexdb_log::DurableConfig;
+
+/// How long snapshots may live (ADR 0017, "Pin policy").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PinPolicy {
+    /// Hard age limit of a read-write transaction (default 15 minutes): past it, its next
+    /// operation and its commit fail with `SnapshotTooOld`, and GC excludes its pin from both
+    /// horizons.
+    pub read_write_limit: std::time::Duration,
+    /// A read-only snapshot at most this old (default 24 hours) is never revoked.
+    pub read_only_guarantee: std::time::Duration,
+    /// Retained bytes above which GC revokes read-only snapshots older than the guarantee.
+    pub retention_budget: RetentionBudget,
+}
+
+impl Default for PinPolicy {
+    fn default() -> Self {
+        Self {
+            read_write_limit: std::time::Duration::from_secs(15 * 60),
+            read_only_guarantee: std::time::Duration::from_secs(24 * 60 * 60),
+            retention_budget: RetentionBudget::Auto { min_bytes: 1 << 30 },
+        }
+    }
+}
+
+/// The retention budget (ADR 0017).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RetentionBudget {
+    /// `max(live bytes of all authorities, min_bytes)`; default `min_bytes` = 1 GiB.
+    Auto {
+        /// The budget's floor.
+        min_bytes: u64,
+    },
+    /// A fixed number of bytes.
+    Fixed(u64),
+}
+
+impl RetentionBudget {
+    /// The budget for `live` bytes of live data.
+    pub fn bytes(self, live: u64) -> u64 {
+        match self {
+            RetentionBudget::Auto { min_bytes } => live.max(min_bytes),
+            RetentionBudget::Fixed(n) => n,
+        }
+    }
+}
+
+/// Engine configuration.
+#[derive(Clone)]
+pub struct EngineConfig {
+    /// Durable layer configuration.
+    pub durable: DurableConfig,
+    /// Queue capacity of each commit-stream subscription (ADR 0003).
+    pub stream_capacity: usize,
+    /// Rows per column segment block (Phase 4).
+    pub block_rows: usize,
+    /// Runs the maintenance task in the background; `None` means callers run `maintain()`.
+    pub executor: Option<std::sync::Arc<dyn Executor>>,
+    /// Phase 15: names of tables created column-primary under `RowStorage::Lsm` (mixed
+    /// databases); `Unsupported` under `RowStorage::Reference`. A name in `test.columnar_tables`
+    /// wins. Persisted in the catalog (unlike `columnar_tables`): reopening needs no list.
+    pub column_primary_tables: Vec<String>,
+    /// Records lock wait and hold times per lock class (ADR 0019; measurement only). Off by
+    /// default: recording costs about 9 % of saturated commit throughput (Phase 8 review);
+    /// the bench turns it on explicitly.
+    pub lock_stats: bool,
+    /// Snapshot age limits (ADR 0017).
+    pub pin_policy: PinPolicy,
+    /// Monotonic time for pin ages and timeouts (ADR 0017 clock seam); tests pass a
+    /// [`SimClock`](crate::SimClock).
+    pub clock: std::sync::Arc<dyn Clock>,
+    /// How long a forced query waits for a representation being rebuilt after a failure to
+    /// re-attach before it returns `NotCovered` (default 100 ms, clock seam; ADR 0016
+    /// amendment 8).
+    pub reattach_wait: std::time::Duration,
+    /// Backoff before the `k`-th consecutive rebuild attempt of a representation:
+    /// `rebuild_backoff × 2^(k−1)` (default 10 ms, clock seam).
+    pub rebuild_backoff: std::time::Duration,
+    /// Consecutive failed attempts (disconnects, build panics) after which a representation
+    /// is `Failed` until a rebuild request or a reopen (default 5).
+    pub max_rebuilds: u32,
+    /// The longest a committer waits for a maintenance install (handover attach, follower
+    /// registration) that is waiting for the commit mutex (default 2 ms, clock seam; ADR 0016
+    /// amendment 10).
+    pub maintenance_priority_wait: std::time::Duration,
+    /// The tiered merge policy of projection delta runs (Phase 11 spec, "Delta log").
+    pub run_merge_policy: nexdb_column::RunMergePolicy,
+    /// A projection is compacted without a request once its delta holds more than
+    /// `max(compaction_threshold, segment rows / 8)` entries, at least half of them at or
+    /// below the version horizon (default 16 × 1 024; `usize::MAX` disables it).
+    pub compaction_threshold: usize,
+    /// How new tables store their rows (Phase 13b; default [`RowStorage::Lsm`] since item 7).
+    /// A database's existing tables keep their kind (mixed databases).
+    pub row_storage: RowStorage,
+    /// LSM settings (Phase 13b).
+    pub lsm: LsmConfig,
+    /// **Test only:** test hooks and fault injection, separate from tuning (Phase 19 spec,
+    /// exit 4).
+    #[doc(hidden)]
+    pub test: TestHooks,
+}
+
+/// **Test only:** the test-only and fault-injection settings of [`EngineConfig`] (Phase 19
+/// spec, exit 4); `nexdb-bench` sets `work_batch` and `load_representations` for measurements.
+/// The default is the production behavior.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct TestHooks {
+    /// **Test only:** names of tables whose authority is the append-only columnar test
+    /// authority (Phase 8), which supports inserts only. Not persisted: reopening a database
+    /// must pass the same list.
+    pub columnar_tables: Vec<String>,
+    /// **Test only:** the recent-change table's minimum prune budget per commit (default
+    /// 1 024, ADR 0019); tests lower it so prunes stop inside a commit's entries.
+    pub conflict_prune_batch: usize,
+    /// **Test only:** the batch size of every bounded operation (chunked reads, GC steps,
+    /// prunes, checkpoint reads; default [`locks::WORK_BOUND`], ADR 0019); tests lower it.
+    pub work_batch: usize,
+    /// **Test only:** skips the insert-time uniqueness check and the reference authority's
+    /// apply checks, so a test can commit a record that breaks a row-level rule (the shadow
+    /// validator test, Phase 10 spec).
+    pub break_uniqueness: bool,
+    /// **Test only:** panics inside that representation's synchronous apply of that commit,
+    /// after half of its mutations were appended (Phase 11 spec, "Failure semantics"); the
+    /// representation is disconnected and rebuilt, the commit succeeds. At a timestamp that
+    /// recovery replays into a loaded representation (Phase 14), the replay apply panics and
+    /// the representation is rebuilt instead of attached ("replay panic"). Requires `panic =
+    /// "unwind"` (the workspace default): under `abort` a representation panic aborts the
+    /// process and recovery rebuilds the representation.
+    pub inject_rep_panic: Option<(RepId, Timestamp)>,
+    /// **Test only:** panics inside the authority apply of that commit, which poisons the
+    /// engine (ADR 0016: only an authority failure poisons).
+    pub inject_authority_panic: Option<Timestamp>,
+    /// **Test only:** distinct values one index may intern over its lifetime (default and
+    /// maximum `u32::MAX − 1`, Phase 11 spec `ValueCodes`); exceeding it is a failed apply,
+    /// which disconnects the index (or a failed build).
+    pub max_index_codes: u32,
+    /// **Test only:** read-error injection for one table ([`testing::ReadFaults`], Phase 13b
+    /// item 1); `None` (the default) injects nothing.
+    pub read_faults: Option<std::sync::Arc<testing::ReadFaults>>,
+    /// **Measurement only:** load persisted projections and indexes at recovery (default
+    /// `true`, Phase 14). `false` treats every derived entry as `rebuild-required`: every
+    /// representation is rebuilt through the handover after open (exit criterion 3's
+    /// comparison).
+    ///
+    /// **Destructive** (code review of item 6, L6): when the open replays a WAL tail (or
+    /// otherwise re-persists), the re-persist installs every representation as
+    /// `rebuild-required` and retires its persisted file, and without a re-persist the first
+    /// checkpoint after the rebuild replaces it; a later open with `true` finds no file to load
+    /// until the rebuilt representations are persisted again.
+    pub load_representations: bool,
+}
+
+impl Default for TestHooks {
+    fn default() -> Self {
+        Self {
+            columnar_tables: Vec::new(),
+            conflict_prune_batch: conflict::PRUNE_BATCH,
+            work_batch: locks::WORK_BOUND,
+            break_uniqueness: false,
+            inject_rep_panic: None,
+            inject_authority_panic: None,
+            max_index_codes: u32::MAX - 1,
+            read_faults: None,
+            load_representations: true,
+        }
+    }
+}
+
+impl std::fmt::Debug for TestHooks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TestHooks")
+            .field("columnar_tables", &self.columnar_tables)
+            .field("conflict_prune_batch", &self.conflict_prune_batch)
+            .field("work_batch", &self.work_batch)
+            .field("break_uniqueness", &self.break_uniqueness)
+            .field("inject_rep_panic", &self.inject_rep_panic)
+            .field("inject_authority_panic", &self.inject_authority_panic)
+            .field("max_index_codes", &self.max_index_codes)
+            .field("read_faults", &self.read_faults)
+            .field("load_representations", &self.load_representations)
+            .finish()
+    }
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        Self {
+            durable: DurableConfig::default(),
+            stream_capacity: 65_536,
+            block_rows: 1_024,
+            executor: None,
+            column_primary_tables: Vec::new(),
+            lock_stats: false,
+            pin_policy: PinPolicy::default(),
+            clock: std::sync::Arc::new(SystemClock::new()),
+            reattach_wait: std::time::Duration::from_millis(100),
+            rebuild_backoff: std::time::Duration::from_millis(10),
+            max_rebuilds: 5,
+            maintenance_priority_wait: std::time::Duration::from_millis(2),
+            run_merge_policy: nexdb_column::RunMergePolicy::default(),
+            compaction_threshold: 16 * locks::WORK_BOUND,
+            row_storage: RowStorage::default(),
+            lsm: LsmConfig::default(),
+            test: TestHooks::default(),
+        }
+    }
+}
+
+impl std::fmt::Debug for EngineConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EngineConfig")
+            .field("durable", &self.durable)
+            .field("stream_capacity", &self.stream_capacity)
+            .field("block_rows", &self.block_rows)
+            .field("executor", &self.executor.is_some())
+            .field("column_primary_tables", &self.column_primary_tables)
+            .field("lock_stats", &self.lock_stats)
+            .field("pin_policy", &self.pin_policy)
+            .field("clock", &self.clock)
+            .field("reattach_wait", &self.reattach_wait)
+            .field("rebuild_backoff", &self.rebuild_backoff)
+            .field("max_rebuilds", &self.max_rebuilds)
+            .field("maintenance_priority_wait", &self.maintenance_priority_wait)
+            .field("run_merge_policy", &self.run_merge_policy)
+            .field("compaction_threshold", &self.compaction_threshold)
+            .field("row_storage", &self.row_storage)
+            .field("lsm", &self.lsm)
+            .field("test", &self.test)
+            .finish()
+    }
+}
