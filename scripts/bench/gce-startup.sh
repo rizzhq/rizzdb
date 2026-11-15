@@ -41,14 +41,19 @@ suite_baseline() {
 
 # Phase 20 item 4: group commit on both disks, with and without WAL preallocation (exits 2, 5,
 # 6), then the e-shop closed loop and paced at half its rate (as suite_baseline).
+# The preallocated runs are gated against fio's overwrite job (the file written in full first,
+# no fallocate): a preallocated WAL segment is overwritten in place, so fio's default job
+# (unwritten extents converted on every write) is not comparable.
 suite_commit() {
   fio_disk nvme
   fio_disk pd
+  fio_disk nvme overwrite
+  fio_disk pd overwrite
   for d in nvme pd; do
     run_cmd "commit-disk-$d" "$BIN/nexdb-experiment" commit-disk --dir "/mnt/$d/commit-disk" \
       $(fio_flag "$d")
     run_cmd "commit-disk-prealloc-$d" "$BIN/nexdb-experiment" commit-disk \
-      --dir "/mnt/$d/commit-disk" --preallocate $(fio_flag "$d")
+      --dir "/mnt/$d/commit-disk" --preallocate $(fio_flag "$d" overwrite)
   done
   run_cmd eshop-nvme "$BIN/nexdb-experiment" eshop --dir /mnt/nvme/eshop
   run_cmd eshop-paced-nvme "$BIN/nexdb-experiment" eshop --dir /mnt/nvme/eshop-paced \
@@ -84,27 +89,36 @@ run_cmd() {
   return 0
 }
 
+# fio_disk DISK [overwrite]: 4 KiB writes + fdatasync for 30 s; with "overwrite", into a file
+# written in full first and without fallocate (--fallocate=none --overwrite=1), like a
+# preallocated WAL segment. Output fio-DISK[-overwrite].json.
 fio_disk() {
-  local d=$1
-  if [ -n "$DRY" ]; then echo "fio-$d: fio 4 KiB write + fdatasync 30 s on /mnt/$d"; return 0; fi
-  fio --name="fsync-$d" --directory="/mnt/$d" --rw=write --bs=4k --size=256m --fdatasync=1 \
-      --ioengine=sync --runtime=30 --time_based --output-format=json > "$OUT/fio-$d.json" || true
-  rm -f "/mnt/$d"/fsync-"$d"*
+  local d=$1 mode=${2:-}
+  local tag=$d extra=()
+  if [ "$mode" = overwrite ]; then tag=$d-overwrite; extra=(--fallocate=none --overwrite=1); fi
+  if [ -n "$DRY" ]; then
+    echo "fio-$tag: fio 4 KiB write + fdatasync 30 s on /mnt/$d ${extra[*]}"; return 0
+  fi
+  fio --name="fsync-$tag" --directory="/mnt/$d" --rw=write --bs=4k --size=256m --fdatasync=1 \
+      --ioengine=sync --runtime=30 --time_based "${extra[@]}" --output-format=json \
+      > "$OUT/fio-$tag.json" || true
+  rm -f "/mnt/$d"/fsync-"$tag"*
   local p50
-  p50=$(jq -r '.jobs[0].sync.lat_ns.percentile["50.000000"] // empty' "$OUT/fio-$d.json" 2>/dev/null)
+  p50=$(jq -r '.jobs[0].sync.lat_ns.percentile["50.000000"] // empty' "$OUT/fio-$tag.json" 2>/dev/null)
   if [ -n "$p50" ]; then
-    echo "$d fio fdatasync p50 ns: $p50" >> "$OUT/fio-gate.txt"
+    echo "$tag fio fdatasync p50 ns: $p50" >> "$OUT/fio-gate.txt"
   else
-    echo "$d fio unavailable" >> "$OUT/fio-gate.txt"
+    echo "$tag fio unavailable" >> "$OUT/fio-gate.txt"
   fi
   upload
 }
 
-# fio_flag DISK: "--fio-p50-us X" from the disk's fio run, or nothing (Phase 10 gate).
+# fio_flag DISK [overwrite]: "--fio-p50-us X" from that fio run, or nothing (Phase 10 gate).
 fio_flag() {
-  [ -n "$DRY" ] && { echo "--fio-p50-us <fio p50 of $1>"; return 0; }
+  local tag=$1${2:+-$2}
+  [ -n "$DRY" ] && { echo "--fio-p50-us <fio p50 of $tag>"; return 0; }
   local ns
-  ns=$(jq -r '.jobs[0].sync.lat_ns.percentile["50.000000"] // empty' "$OUT/fio-$1.json" 2>/dev/null)
+  ns=$(jq -r '.jobs[0].sync.lat_ns.percentile["50.000000"] // empty' "$OUT/fio-$tag.json" 2>/dev/null)
   [ -n "$ns" ] && echo "--fio-p50-us $((ns / 1000))"
 }
 

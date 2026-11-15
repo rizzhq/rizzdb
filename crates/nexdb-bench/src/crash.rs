@@ -224,7 +224,11 @@ fn check_representations(engine: &Engine, expected: &Contents) {
 fn crash_config(storage: RowStorage, preallocate: bool) -> EngineConfig {
     let mut config = engine_config(None);
     // Phase 20 exit 6: preallocated (zero-filled) WAL segments.
-    config.durable.preallocate = preallocate;
+    config.wal_preallocation = if preallocate {
+        nexdb_txn::WalPreallocation::On
+    } else {
+        nexdb_txn::WalPreallocation::Off
+    };
     config.durable.segment_size = 16 << 10;
     config.test.work_batch = 64;
     config.row_storage = storage;

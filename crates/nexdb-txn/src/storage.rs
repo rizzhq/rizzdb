@@ -566,7 +566,8 @@ impl EngineInner {
     /// Without an executor: storage steps of every LSM table, and checkpoint steps, until none
     /// has work (spec "Storage tasks"). Returns whether any did.
     pub fn maintain_storage(&self) -> bool {
-        let mut any = false;
+        // Phase 20 item 4: the next preallocated WAL segment, as the background task would.
+        let mut any = self.wal_spare_step();
         loop {
             let mut progress = false;
             for lsm in self.lsm_list() {

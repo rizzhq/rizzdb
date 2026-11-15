@@ -59,7 +59,7 @@ pub(crate) use checkpoint_capture::{
     CaptureProbeCell, CapturedTable, CheckpointCapture, write_and_install,
 };
 pub use clock::{Clock, MonoTime, SimClock, SystemClock};
-pub use config::{EngineConfig, PinPolicy, RetentionBudget, TestHooks};
+pub use config::{EngineConfig, PinPolicy, RetentionBudget, TestHooks, WalPreallocation};
 pub use executor::{Executor, Step, TaskHandle, ThreadExecutor};
 pub use index::IndexStats;
 pub use locks::{LockClass, LockStatsSnapshot};
@@ -276,6 +276,7 @@ impl Engine {
         for rep in inner.rep_ids() {
             inner.spawn_task(rep);
         }
+        inner.spawn_wal_spare_task();
         // After recovery's re-persist (review 13b-3.2): one storage task per LSM table.
         for lsm in inner.lsm_list() {
             inner.spawn_storage_task(lsm.table());
@@ -285,6 +286,7 @@ impl Engine {
 
     /// Creates a database in an empty directory.
     pub fn create(vfs: std::sync::Arc<dyn Vfs>, mut config: EngineConfig) -> Result<Self> {
+        config.resolve_preallocation(vfs.as_ref());
         let counters = std::sync::Arc::<storage::StorageCounters>::default();
         let vfs = checked_vfs::CheckedVfs::wrap(vfs, counters.section_io.clone());
         if config.row_storage.is_lsm() {
@@ -319,7 +321,8 @@ impl Engine {
     /// The errors of `nexdb_log::recovery::{plan, replay, finish}`, `CheckpointCorrupted` for a
     /// component file that is not what its manifest recorded, `Unsupported` for an LSM
     /// component (Phase 13b), and the re-persist checkpoint's errors.
-    pub fn open(vfs: std::sync::Arc<dyn Vfs>, config: EngineConfig) -> Result<Self> {
+    pub fn open(vfs: std::sync::Arc<dyn Vfs>, mut config: EngineConfig) -> Result<Self> {
+        config.resolve_preallocation(vfs.as_ref());
         Ok(Self::start(recovery::open(vfs, config)?))
     }
 }
@@ -351,6 +354,8 @@ pub struct EngineInner {
     pub(crate) sync_stats: std::sync::Arc<SyncStats>,
     /// Commit-section anatomy (Phase 13b item 2a; recorded with lock statistics on).
     anatomy: anatomy::AnatomyStats,
+    /// The slowest commits per window (Phase 20 item 4; recorded with lock statistics on).
+    pub(crate) commit_times: anatomy::CommitTimes,
     /// Maintenance installs waiting for the commit mutex (maintenance priority, ADR 0016
     /// amendment 10); committers wait on `priority_gate` while it is nonzero.
     pub(crate) maintenance_waiting: std::sync::atomic::AtomicUsize,
@@ -385,6 +390,9 @@ pub struct EngineInner {
     /// The publish queue's oldest `Sync` timestamp (`pipeline::NO_PENDING_SYNC` if none);
     /// written in the commit section, read by committers outside it (review 2 finding 6).
     pub(crate) lowest_pending_sync: AtomicU64,
+    /// Prepares the next preallocated WAL segment outside the commit section (`None` without
+    /// preallocation; Phase 20 item 4): a background task, or `maintain_storage`.
+    pub(crate) wal_spare: Option<nexdb_log::wal::SpareMaker>,
     /// The durability leader and the sync-point cell (`LockClass::Durability`).
     pub(crate) leader: pipeline::DurabilityLeader<nexdb_log::wal::SyncPoint>,
     /// The highest conflict horizon GC published; commits prune the recent-change table up to
@@ -436,6 +444,8 @@ enum StorageTask {
     Table(TableId),
     /// The engine's checkpoint task.
     Checkpoint,
+    /// Prepares preallocated WAL segments (Phase 20 item 4).
+    WalSpare,
 }
 
 /// A table's authority as the engine holds it: the trait object (possibly wrapped by the
@@ -620,7 +630,15 @@ impl EngineInner {
     /// Step 3 of a commit (ADR 0023 decision 2): waits until `commit_ts` is visible, leading or
     /// following the durability step and publishing what is ready. `false` if the engine was
     /// poisoned before the commit became visible.
-    pub(crate) fn await_visible(&self, commit_ts: Timestamp) -> bool {
+    ///
+    /// With `times`, adds the time spent in publish steps and in this thread's own leader syncs
+    /// to it (measurement only).
+    #[allow(clippy::disallowed_methods)] // Phase 10 spec, "Clock seam": measurement only
+    pub(crate) fn await_visible(
+        &self,
+        commit_ts: Timestamp,
+        times: Option<&std::cell::Cell<(std::time::Duration, std::time::Duration)>>,
+    ) -> bool {
         let marks = pipeline::Watermarks {
             visible: &self.visible_ts,
             durable: &self.durable_ts,
@@ -634,11 +652,15 @@ impl EngineInner {
             &self.leader,
             &self.locks,
             |point: &nexdb_log::wal::SyncPoint| {
-                #[allow(clippy::disallowed_methods)] // Phase 10 spec, "Clock seam": measurement
                 let started = measure.then(std::time::Instant::now);
                 let synced = point.sync().ok().map(Timestamp::get);
                 if let Some(started) = started {
-                    self.anatomy.record_durable_wait(started.elapsed());
+                    let d = started.elapsed();
+                    self.anatomy.record_durable_wait(d);
+                    if let Some(t) = times {
+                        let (p, s) = t.get();
+                        t.set((p, s + d));
+                    }
                 }
                 if synced.is_none() {
                     // The guard poisons the flag; the waiters wake when it ends.
@@ -647,11 +669,17 @@ impl EngineInner {
                 synced
             },
             || {
+                let started = times.map(|_| std::time::Instant::now());
                 let Some(mut section) = self.sequence_section() else {
                     return false;
                 };
                 section.set_kind(anatomy::SectionKind::Commit);
                 self.publish_ready(&mut section);
+                drop(section);
+                if let (Some(t), Some(started)) = (times, started) {
+                    let (p, s) = t.get();
+                    t.set((p + started.elapsed(), s));
+                }
                 true
             },
         )
@@ -698,6 +726,48 @@ impl EngineInner {
         if let Some(mut section) = self.commit_section() {
             let _ = section.durable.seal_wal();
         }
+    }
+
+    /// Prepares the next preallocated WAL segment if none is ready (outside every lock;
+    /// Phase 20 item 4). Returns whether it made one; errors are left to the rollover, which
+    /// then creates its segment itself.
+    pub(crate) fn wal_spare_step(&self) -> bool {
+        self.wal_spare
+            .as_ref()
+            .is_some_and(|m| m.make().unwrap_or(false))
+    }
+
+    /// The task preparing preallocated WAL segments, with a background executor and
+    /// preallocation on.
+    fn spawn_wal_spare_task(&self) {
+        let (Some(executor), Some(_)) = (&self.executor, &self.wal_spare) else {
+            return;
+        };
+        let mut tasks = self
+            .storage_tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(tasks) = tasks.as_mut() else {
+            return;
+        };
+        tasks.entry(StorageTask::WalSpare).or_insert_with(|| {
+            let weak = self.weak.clone();
+            executor.spawn(Box::new(move || {
+                weak.upgrade().map_or(executor::Step::Done, |e| {
+                    if e.wal_spare_step() {
+                        executor::Step::Progress
+                    } else {
+                        executor::Step::Idle
+                    }
+                })
+            }))
+        });
+    }
+
+    /// Rollovers that used a prepared spare segment (measurement; takes the commit mutex
+    /// without draining). `None` if it is poisoned.
+    pub fn wal_spares_used(&self) -> Option<u64> {
+        Some(self.sequence_section()?.durable.wal_spares_used())
     }
 
     /// The highest commit timestamp handed out and appended to the WAL (ADR 0023 decision 1).

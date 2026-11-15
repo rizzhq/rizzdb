@@ -258,6 +258,83 @@ impl Recorder {
     }
 }
 
+/// Where one `commit()` call spent its time (Phase 20 item 4, measurement only; recorded with
+/// lock statistics on).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CommitBreakdown {
+    /// The whole call.
+    pub total: Duration,
+    /// `prepare`: liveness, the LSM write admission (a stall and its help steps included).
+    pub prepare: Duration,
+    /// Waiting for the commit section for the sequence step (the priority gate included).
+    pub section_wait: Duration,
+    /// The sequence step's hold.
+    pub sequence: Duration,
+    /// After the sequence step: the durability step (leading or following a sync) and the
+    /// publish steps, until visible.
+    pub visible_wait: Duration,
+    /// Of `visible_wait`: the publish steps (their wait for the section included).
+    pub publish: Duration,
+    /// Of `visible_wait`: this commit's own syncs as the durability leader.
+    pub own_sync: Duration,
+}
+
+/// The slowest commits of a measurement window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SlowCommits {
+    /// The slowest commit's breakdown.
+    pub slowest: Option<CommitBreakdown>,
+    /// Commits of 100 ms or more.
+    pub over_100ms: u64,
+    /// Of those, how many spent most of their time in each part: prepare, section wait,
+    /// sequence, visible wait.
+    pub dominated_by: [u64; 4],
+}
+
+/// The engine's [`SlowCommits`] window.
+#[derive(Debug, Default)]
+pub(crate) struct CommitTimes {
+    slowest_ns: AtomicU64,
+    window: Mutex<SlowCommits>,
+}
+
+impl CommitTimes {
+    /// Records one commit.
+    pub(crate) fn record(&self, b: &CommitBreakdown) {
+        let total = nanos(b.total);
+        let slow = b.total >= Duration::from_millis(100);
+        if total <= self.slowest_ns.load(Relaxed) && !slow {
+            return;
+        }
+        let mut w = self
+            .window
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if w.slowest.is_none_or(|s| s.total < b.total) {
+            w.slowest = Some(*b);
+            self.slowest_ns.fetch_max(total, Relaxed);
+        }
+        if slow {
+            w.over_100ms += 1;
+            let parts = [b.prepare, b.section_wait, b.sequence, b.visible_wait];
+            let max = parts.iter().copied().max().unwrap_or_default();
+            if let Some(i) = parts.iter().position(|p| *p == max) {
+                w.dominated_by[i] += 1;
+            }
+        }
+    }
+
+    /// Returns the window and starts a new one.
+    pub(crate) fn take(&self) -> SlowCommits {
+        let mut w = self
+            .window
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.slowest_ns.store(0, Relaxed);
+        std::mem::take(&mut *w)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

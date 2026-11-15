@@ -51,11 +51,41 @@ impl RetentionBudget {
     }
 }
 
+/// WAL segment preallocation (Phase 20 exit 6; [`EngineConfig::wal_preallocation`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WalPreallocation {
+    /// Preallocate if the file system prefers it (`Vfs::prefers_preallocation`: real files)
+    /// and a background executor prepares spare segments (else a rollover would zero-fill a
+    /// segment on the commit path).
+    #[default]
+    Auto,
+    /// Always preallocate.
+    On,
+    /// Never preallocate.
+    Off,
+}
+
+impl EngineConfig {
+    /// Sets `durable.preallocate` from [`EngineConfig::wal_preallocation`] for `vfs`.
+    pub(crate) fn resolve_preallocation(&mut self, vfs: &dyn nexdb_log::Vfs) {
+        self.durable.preallocate = match self.wal_preallocation {
+            WalPreallocation::Auto => vfs.prefers_preallocation() && self.executor.is_some(),
+            WalPreallocation::On => true,
+            WalPreallocation::Off => false,
+        };
+    }
+}
+
 /// Engine configuration.
 #[derive(Clone)]
 pub struct EngineConfig {
-    /// Durable layer configuration.
+    /// Durable layer configuration (`durable.preallocate` is set from
+    /// [`EngineConfig::wal_preallocation`] when the engine is created or opened).
     pub durable: DurableConfig,
+    /// WAL segment preallocation (Phase 20 exit 6, adopted): `Auto` (the default) preallocates
+    /// when the file system prefers it (real files) and a background executor prepares the
+    /// spare segments off the commit path.
+    pub wal_preallocation: WalPreallocation,
     /// Queue capacity of each commit-stream subscription (ADR 0003).
     pub stream_capacity: usize,
     /// Rows per column segment block (Phase 4).
@@ -196,6 +226,7 @@ impl Default for EngineConfig {
             stream_capacity: 65_536,
             block_rows: 1_024,
             executor: None,
+            wal_preallocation: WalPreallocation::default(),
             column_primary_tables: Vec::new(),
             lock_stats: false,
             pin_policy: PinPolicy::default(),

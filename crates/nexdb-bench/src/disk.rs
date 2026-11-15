@@ -44,6 +44,13 @@ pub struct DiskRun {
     /// Phase 20 (group commit): commits per WAL `sync_data` during the run (mean group size;
     /// 1 without grouping).
     pub group_size: f64,
+    /// Phase 20 item 4: the run's slowest commit taken apart, and the commits of 100 ms or
+    /// more by dominating part (prepare, section wait, sequence, visible wait).
+    pub slow: nexdb_txn::anatomy::SlowCommits,
+    /// LSM write stalls during the run, and the flushes and compactions.
+    pub stalls: u64,
+    /// Flushes and compactions during the run.
+    pub flushes: [u64; 2],
 }
 
 /// The real-disk commit measurement and its outcome.
@@ -63,6 +70,9 @@ pub struct DiskReport {
     pub paced: DiskRun,
     /// Phase 20 exit criterion 2, per target met or missed.
     pub outcome: String,
+    /// WAL preallocation: segments taken over from a prepared spare at rollover (the zero-fill
+    /// off the commit path).
+    pub spares_used: u64,
 }
 
 fn disk_table(name: &str) -> nexdb_core::TableDefInput {
@@ -115,6 +125,8 @@ fn disk_run(
 ) -> DiskRun {
     let engine = env.engine;
     let locks0 = engine.lock_stats();
+    let _ = engine.take_slow_commits();
+    let lsm0 = engine.lsm_stats();
     let sync0 = engine.wal_sync_stats().expect("not poisoned");
     let done = AtomicBool::new(false);
     let samples: Mutex<Vec<Duration>> = Mutex::new(Vec::new());
@@ -208,6 +220,12 @@ fn disk_run(
             .map_or(Duration::ZERO, |(us, _)| Duration::from_micros(*us)),
         checkpoints: checkpoints.into_inner(),
         group_size: samples.len() as f64 / (sync.count.max(1) as f64),
+        slow: engine.take_slow_commits(),
+        stalls: engine.lsm_stats().stalls - lsm0.stalls,
+        flushes: [
+            engine.lsm_stats().flushes - lsm0.flushes,
+            engine.lsm_stats().compactions - lsm0.compactions,
+        ],
     }
 }
 
@@ -315,12 +333,22 @@ pub fn commit_disk(
     preallocate: bool,
 ) -> DiskReport {
     let vfs = Arc::new(nexdb_log::StdVfs::new(dir).expect("directory"));
+    // Phase 20 item 4: a background executor runs the storage tasks (flushes, compactions,
+    // checkpoints of the LSM tables) and prepares preallocated WAL segments, as a server would;
+    // without one, committers help a stalled table themselves (p20-commit-1: 500 ms commits at
+    // W = 16 on NVMe, every writer once).
+    let executor: Arc<dyn nexdb_txn::Executor> = nexdb_txn::ThreadExecutor::new();
     let mut config = nexdb_txn::EngineConfig {
+        executor: Some(executor.clone()),
         lock_stats: true,
         lsm: crate::workload::bench_lsm(),
         ..nexdb_txn::EngineConfig::default()
     };
-    config.durable.preallocate = preallocate;
+    config.wal_preallocation = if preallocate {
+        nexdb_txn::WalPreallocation::On
+    } else {
+        nexdb_txn::WalPreallocation::Off
+    };
     let engine = Engine::create(vfs, config).expect("create (the directory must be empty)");
     let mut validator = ShadowValidator::attach(&engine).expect("shadow validator");
     let (items, _) = engine.create_table(disk_table("kv")).expect("table");
@@ -379,6 +407,7 @@ pub fn commit_disk(
     } else {
         "nothing decided: the device does not seem to honor fsync (validity gate)".to_owned()
     };
+    report.spares_used = engine.wal_spares_used().unwrap_or(0);
     report
 }
 

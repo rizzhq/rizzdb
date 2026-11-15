@@ -1,7 +1,8 @@
 //! The checking `Vfs` (Phase 13b, "Concurrency"; exit criterion 6): the engine wraps its file
 //! system in [`CheckedVfs`], which flags every operation inside the commit section (Phase 10's
 //! thread-local flag) on a file whose name does not start with `wal-`, and every directory
-//! sync there except the one right after a new WAL segment's create and header sync. The WAL
+//! sync there except the one right after a new WAL segment's create (or a spare's rename to it)
+//! and header sync. The WAL
 //! append, sync and rollover (with its directory sync) are the commit section's only I/O by
 //! design (ADR 0003); anything else — a run read, a manifest write — is an engine bug. Debug builds panic;
 //! release builds count it (`LsmStats::section_io`, expected 0).
@@ -51,7 +52,8 @@ impl Check {
         let (allowed, next) = match name {
             Some(n) if n.starts_with("wal-") => {
                 let next = match (op, state) {
-                    ("create", _) => Rollover::Created,
+                    // Phase 20: a rollover renames a preallocated spare to the new segment.
+                    ("create" | "rename", _) => Rollover::Created,
                     ("append", Rollover::Created) => Rollover::Created,
                     ("sync" | "sync_data", Rollover::Created) => Rollover::Armed,
                     _ => Rollover::Idle,
@@ -154,6 +156,10 @@ impl Vfs for CheckedVfs {
 
     fn random_u64(&self) -> u64 {
         self.inner.random_u64()
+    }
+
+    fn prefers_preallocation(&self) -> bool {
+        self.inner.prefers_preallocation()
     }
 }
 

@@ -50,6 +50,12 @@ pub trait Vfs: Send + Sync {
     fn remove(&self, name: &str) -> Result<()>;
     /// Makes directory changes (create, remove, rename) durable.
     fn sync_dir(&self) -> Result<()>;
+    /// Whether WAL segments here should be preallocated by default (Phase 20 item 4): `true`
+    /// for real files ([`StdVfs`]), where it saves a size change per `sync_data`; `false` (the
+    /// default) for the simulated file system, whose files live in memory.
+    fn prefers_preallocation(&self) -> bool {
+        false
+    }
     /// 64 random bits (WAL segment salts). `SimVfs`: from a seeded stream separate from its
     /// fault decisions; `StdVfs`: from the OS (ADR 0011, amended by ADR 0018).
     fn random_u64(&self) -> u64;
@@ -255,6 +261,10 @@ impl Vfs for StdVfs {
 
     fn random_u64(&self) -> u64 {
         rand::random()
+    }
+
+    fn prefers_preallocation(&self) -> bool {
+        true
     }
 }
 

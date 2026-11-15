@@ -308,6 +308,52 @@ with the conservative option chosen:
    p99.9 hold is not above the earlier one (exit 4's "not above today's"). The maxima are
    single events, so one run per side does not compare them.
 
+### Item 4 after GCP run `p20-commit-1` (2026-11-15, agent)
+
+1. **Commits of 100 ms or more (exit 2).** Reproduced locally (`commit-disk --seconds 60`):
+   W = 16, 32 commits of up to 818 ms, each dominated by `prepare` — the LSM write stall:
+   `commit-disk` ran **without a background executor**, so no storage task flushed the frozen
+   16 MiB memtables, the table stalled (`max_frozen`), and committers helped with the flush
+   themselves (the p20-commit-1 pattern: every writer once, the section and the WAL syncs
+   short). **Fix:** `commit-disk` runs with a `ThreadExecutor` (storage tasks flush and compact
+   in the background, as a server does); local rerun: no stall. Instrumentation kept:
+   `Engine::take_slow_commits` (with lock statistics on) records the slowest commit split into
+   prepare / section wait / sequence / visible wait (publish steps and own leader syncs inside
+   it) and counts commits ≥ 100 ms by dominating part; `commit-disk` reports it per run with
+   the run's LSM stalls, flushes and compactions.
+2. **Rollover zero-fill off the commit path.** With preallocation, a rollover created and
+   zero-filled the next segment in the sequence step (16 MiB under the section). Now a
+   **spare** segment is prepared outside every lock (`wal::SpareMaker`: a preallocated file
+   `wal-spare-<n>.spare`, synced with the directory) by a background task
+   (`StorageTask::WalSpare`, with an executor) or `maintain_storage`; the rollover renames it
+   to the segment's name and writes its header (header sync, directory sync; the commit
+   section's I/O rule admits the rename). Without a spare the rollover creates the segment
+   inline as before. Crash semantics: a spare is not a segment name, so the reader never lists
+   it; a new writer (create, recovery) removes leftovers; a crash after the rename leaves a
+   last segment with a torn or valid header followed by zeros (a torn empty segment, or an
+   empty one). The `.spare` suffix matters: checkpoint cleanup deletes `.tmp` files (found by
+   the local run). Tests: `spare_segments_become_the_next_segment` (crash at every operation
+   of a rollover onto a spare), `spare_segments_survive_checkpoints`,
+   `preallocated_segments_on_real_files`.
+3. **Gate for preallocated runs.** `suite_commit` runs fio a second time per disk with
+   `--fallocate=none --overwrite=1` (the file written in full first, then overwritten, like a
+   preallocated segment); `commit-disk --preallocate` gets that run's p50 as `--fio-p50-us`.
+   The gate rule is unchanged.
+4. **Preallocation is the default** (exit 6's adopt rule met on NVMe in p20-commit-1: W = 1
+   `sync_data` p50 217 → 67.6 µs, −69 %): `EngineConfig::wal_preallocation` is
+   `WalPreallocation::Auto` (preallocate when the file system prefers it — `StdVfs`, not
+   `SimVfs`, whose files live in memory — **and** a background executor prepares spares),
+   `On` or `Off`. `commit-disk` sets `On` with `--preallocate`, else `Off`, so the suite keeps
+   measuring both. `process_kill` (real files, an executor for LSM) now runs preallocated.
+5. **Local check** (`commit-disk --seconds 60 --paced-seconds 10`, developer VM, not
+   authoritative): with the executor and spares, no commit ≥ 100 ms in any run of either
+   variant (maxima 57 ms without, 40 ms with preallocation), no LSM stall, 30 rollovers onto
+   spares. One earlier local run without preallocation (the executor already on) had 10–32
+   commits of 100–300 ms at W = 1–4, dominated by the wait for visibility with the leader's
+   own `sync_data` at 315 ms: a WAL `fdatasync` stalled behind the background flushes' and
+   checkpoint's writes on the shared ext4 journal. It did not recur; preallocation (no size
+   change, no journal commit per sync) is expected to remove it; the GCP runs will show it.
+
 ### Callers of the commit section (checked against Phase 19's module map)
 
 Draining (`commit_section`, directly or through `committer_section`, `install_section` and

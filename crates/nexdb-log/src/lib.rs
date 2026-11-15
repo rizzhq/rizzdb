@@ -178,6 +178,17 @@ impl Durable {
         self.wal.seal()
     }
 
+    /// The maker of preallocated spare segments (`None` without preallocation; Phase 20
+    /// item 4).
+    pub fn wal_spare_maker(&self) -> Option<wal::SpareMaker> {
+        self.wal.spare_maker()
+    }
+
+    /// Rollovers that used a prepared spare segment (measurement).
+    pub fn wal_spares_used(&self) -> u64 {
+        self.wal.spares_used()
+    }
+
     /// Every record at or below it is durable in the WAL (monotonic, frozen after a failure).
     pub fn synced_through(&self) -> Timestamp {
         self.wal.synced_through()

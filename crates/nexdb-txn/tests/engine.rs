@@ -954,3 +954,69 @@ fn bit_rot_in_the_final_synced_group_is_reported_at_open() {
         Err(Error::WalCorrupted { .. })
     ));
 }
+
+/// Phase 20 item 4: preallocated WAL segments on real files (`StdVfs`, a background executor
+/// preparing spares): commits roll over many segments, and the database reopens with all of
+/// them, also after a clean close.
+#[cfg(unix)]
+#[test]
+#[allow(clippy::disallowed_methods)] // the test owns its temporary directory
+fn preallocated_segments_on_real_files() {
+    let dir = std::env::temp_dir().join(format!("nexdb-prealloc-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let cfg = || EngineConfig {
+        executor: Some(nexdb_txn::ThreadExecutor::new()),
+        wal_preallocation: nexdb_txn::WalPreallocation::Auto,
+        ..config()
+    };
+    let vfs = Arc::new(nexdb_log::StdVfs::new(&dir).unwrap());
+    let e = Engine::create(vfs.clone(), cfg()).unwrap();
+    let (t, _) = e.create_table(kv("t")).unwrap();
+    let mut last = Timestamp::ZERO;
+    for k in 0..300 {
+        let mut tx = e.begin();
+        tx.insert(t, row(k, &"p".repeat(50))).unwrap();
+        last = tx.commit().unwrap().unwrap();
+        if k % 50 == 0 {
+            // Give the spare task a chance (the rollovers fall back to creating inline).
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+    assert!(e.wal_spares_used().unwrap() > 0, "rollovers used spares");
+    drop(e);
+    let segments = nexdb_log::wal::list_segments(vfs.as_ref()).unwrap();
+    assert!(segments.len() > 3, "{segments:?}");
+    let e = Engine::open(vfs.clone(), cfg()).unwrap();
+    assert_eq!(e.visible_ts(), last);
+    assert_eq!(e.begin().scan(t).unwrap().len(), 300);
+    drop(e);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Phase 20 item 4: a spare segment survives checkpoint cleanup (which deletes temporary
+/// files) and becomes the next segment; preallocation forced on `SimVfs` without an executor
+/// (`maintain_storage` prepares the spare).
+#[test]
+fn spare_segments_survive_checkpoints() {
+    let vfs = SimVfs::new(31);
+    let cfg = || EngineConfig {
+        wal_preallocation: nexdb_txn::WalPreallocation::On,
+        ..config()
+    };
+    let e = Engine::create(Arc::new(vfs.clone()), cfg()).unwrap();
+    let (t, _) = e.create_table(kv("t")).unwrap();
+    for k in 0..200 {
+        if k % 20 == 0 {
+            e.maintain_storage();
+            e.checkpoint().unwrap();
+        }
+        let mut tx = e.begin();
+        tx.insert(t, row(k, &"s".repeat(40))).unwrap();
+        tx.commit().unwrap();
+    }
+    assert!(e.wal_spares_used().unwrap() > 0);
+    let last = e.visible_ts();
+    drop(e);
+    let e = Engine::open(Arc::new(vfs.crash(1)), cfg()).unwrap();
+    assert_eq!(e.visible_ts(), last);
+}
