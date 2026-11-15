@@ -143,8 +143,21 @@ impl<'e> HistoryTarget for EngineTarget<'e> {
     ) -> Result<Option<(RowId, Row)>, Error> {
         txn.get_by_pk(table, key)
     }
+    /// `Txn::scan`, checked against the whole-row batch stream (`Txn::rows`, Phase 21 item 8a:
+    /// the differential stream op) when both answer.
     fn scan(&self, txn: &Txn<'e>, table: TableId) -> Result<Vec<(RowId, Row)>, Error> {
-        txn.scan(table)
+        let rows = txn.scan(table)?;
+        let streamed: Result<Vec<(RowId, Row)>, Error> = txn.rows(table).and_then(|s| {
+            let mut out = Vec::new();
+            for batch in s {
+                out.extend(batch?.rows().into_iter().map(|(id, v)| (id, Row::new(v))));
+            }
+            Ok(out)
+        });
+        if let Ok(streamed) = streamed {
+            assert_eq!(streamed, rows, "the row stream equals the scan");
+        }
+        Ok(rows)
     }
     fn scan_range(
         &self,

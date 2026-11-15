@@ -870,8 +870,8 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry `Work-Item: ph
 | 4c | Recovery on `Table` (`chunk_by`, `applied_through` reads); crash-loop driver with multi-table transactions and a cold table; cold-table WAL test | Crash-loop campaign 200 seeds × storage × sync/50 % async (exit 8); cold-table WAL test | 4b | Implemented | cdc39a4 |
 | 5 | `TableReader` reads: `multi_get`, `scan` (range, projection, filter), `key_range` cursors on reference and columnar (chunked holds); engine callers switched (index lookups and scans, facet rechecks, scans, `Txn::scan_chunk`); `Txn::get_many`, `get_many_columns` | Unit and differential read tests; work bound for `multi_get` and cursors; `column_scan` and `scan_chunk` gone | 4c | Implemented | f485923 |
 | 6 | LSM lazy entries decode, `value_columns`, `Result` value access (cursors, flush, compaction → `corruption()`), `entry_values_decoded` counter, cache charge, `read_into` (`StdVfs`, `SimVfs`, `CheckedVfs`), block buffers | Lazy-decode property test; corrupt-value read and compaction cases; projected = whole decode; `read_into` unit tests per `Vfs` | 5 | Implemented | fe74f2e |
-| 7 | LSM `multi_point_read`, `LsmAuthority::multi_get`, `key_range` through batched row reads, LSM `scan` projection | Batched-read equality and block-count tests; LSM-vs-reference harness | 6 | Implemented | |
-| 8a | `BatchStream` with carry-over buffer, `Txn::table_columns`, `Txn::rows`, `stream_batch_rows`, `colscan` `examined_through`, overlay; `scan_table_columns` collects | Stream tests (batch bound, overlay, read fault, excluded pin); differential stream ops | 5 | Pending | |
+| 7 | LSM `multi_point_read`, `LsmAuthority::multi_get`, `key_range` through batched row reads, LSM `scan` projection | Batched-read equality and block-count tests; LSM-vs-reference harness | 6 | Implemented |  17d3fa9 |
+| 8a | `BatchStream` with carry-over buffer, `Txn::table_columns`, `Txn::rows`, `stream_batch_rows`, `colscan` `examined_through`, overlay; `scan_table_columns` collects | Stream tests (batch bound, overlay, read fault, excluded pin); differential stream ops | 5 | Implemented | |
 | 8b | `Reader` stream methods, streaming executor (aggregator, LIMIT stop), `Trace::batches` | Exit 6 property and counting tests; existing query tests unchanged | 8a | Pending | |
 | 9 | Measurement: suite `reads` (script-only commit first), runs `p21-pre-1..3`; `lsm-reads` new operations and counter; runs `p21-post-1..3`; `phase-21-results.md` | Exits 5 and 7 met, or the miss recorded and taken back to design | 7, 8b | Pending | |
 
@@ -1174,6 +1174,29 @@ Clarifications made during implementation (added by implementation commits).
       and 5. `lsm_campaign::batched_reads_touch_each_needed_block_once` uses standard
       settings and a cold cache: a key range of 100 touches 4 blocks (bound 10), `get_many`
       of 100 consecutive ids 3, and 100 `get`s 100.
+31. **Item 8a: batch streams.**
+    - `BatchStream` (`batch_stream.rs`) holds one `scan` cursor of the table:
+      `Projection::Columns` for `table_columns`, `Projection::Rows` for `rows` (the rows
+      read through `Row::slot`, so every column of the snapshot's definition). Each chunk of
+      `work_batch` items is merged with the write set's own rows up to its
+      `examined_through` (all at the end). Full batches wait in a queue; the batch being
+      filled is the carry-over. A stream yields at least one batch (an empty table: one
+      empty batch) and no trailing empty one.
+    - Signature deviation: `table_columns` takes `columns: &'t [ColumnId]` and
+      `filter: Option<&'t ValueRange>`, borrowed for the stream's life, because the
+      stream's cursor borrows them (`Projection::Columns`). Callers hold them in their plan.
+    - Every `next()` runs under the read guard, even when its batch is already buffered,
+      so a pin excluded between calls reports `SnapshotTooOld`. After an error the stream
+      ends.
+    - `scan_table_columns` collects the stream; the old one-pass merge is gone.
+    - Tests: `tests/batch_stream.rs` (reference, LSM and column tables, read-write with own
+      updates, deletes and inserts and read-only, whole and projected and filtered, 64-row
+      batches over 50-item chunks: every batch but the last full, equal to the overlaid
+      `scan`; edges: an empty table, exactly two batches); `read_errors.rs` (a read fault
+      at open or from `next()`, then the end; an excluded pin between two `next()` calls).
+      The differential stream op: `EngineTarget::scan` checks `Txn::rows` against
+      `Txn::scan` on every scan of every history, and `differential.rs` streams 3-row
+      batches.
 
 ## Review log
 

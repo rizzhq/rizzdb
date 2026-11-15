@@ -336,7 +336,11 @@ impl<'e> Txn<'e> {
     /// `visible_ts` (the coverage upper bound) and, for a read of `table`, that the table's
     /// lower bound (read before the re-check) is at or below `read_ts`: a pin live
     /// after that read was live during it.
-    fn guarded<R>(&self, table: Option<TableId>, f: impl FnOnce() -> Result<R>) -> Result<R> {
+    pub(crate) fn guarded<R>(
+        &self,
+        table: Option<TableId>,
+        f: impl FnOnce() -> Result<R>,
+    ) -> Result<R> {
         self.enter()?;
         // ADR 0024 decision 3: the coverage upper bound is `visible_ts`, which only rises; a
         // snapshot is never above it (it is a loaded `visible_ts` or a pin below one).
@@ -553,8 +557,8 @@ impl<'e> Txn<'e> {
 
     /// The table's visible rows at the snapshot as a batch of `columns` (table columns, in this
     /// order), keeping rows whose `filter` column lies in its range, with the write-set overlay
-    /// (Phase 15; the planner's `Scan::TableColumns`). Every table answers it: column-primary
-    /// tables through the columnar merge of their column runs, others through `scan_chunk`.
+    /// (Phase 15; the planner's `Scan::TableColumns`): [`Txn::table_columns`] collected into
+    /// one batch (Phase 21).
     ///
     /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
     pub fn scan_table_columns(
@@ -563,9 +567,38 @@ impl<'e> Txn<'e> {
         columns: &[ColumnId],
         filter: Option<&ValueRange>,
     ) -> Result<Batch> {
+        crate::batch_stream::collect(self.table_columns(t, columns, filter)?)
+    }
+
+    /// The table's visible rows at the snapshot as batches of `columns` (table columns, in this
+    /// order), `RowId` order, keeping rows whose `filter` column lies in its range, with the
+    /// write-set overlay (Phase 21 spec, "Streaming"): each batch has at most
+    /// `EngineConfig::stream_batch_rows` rows and at least one unless it is the last. Opening
+    /// the stream and each `next()` run under the read guard (`SnapshotTooOld` once the pin is
+    /// excluded); no lock is held between calls.
+    ///
+    /// # Errors
+    ///
+    /// `UnknownTable`, `UnknownColumnName`, `TypeMismatch` (the filter); a storage read error.
+    pub fn table_columns<'t>(
+        &'t self,
+        t: TableId,
+        columns: &'t [ColumnId],
+        filter: Option<&'t ValueRange>,
+    ) -> Result<crate::BatchStream<'t>> {
         self.guarded(Some(t), || {
-            self.scan_table_columns_unguarded(t, columns, filter)
+            crate::BatchStream::open(self, t, Some(columns), filter)
         })
+    }
+
+    /// [`Txn::table_columns`] over whole rows: every column of the snapshot's definition, no
+    /// filter.
+    ///
+    /// # Errors
+    ///
+    /// `UnknownTable`; a storage read error.
+    pub fn rows<'t>(&'t self, t: TableId) -> Result<crate::BatchStream<'t>> {
+        self.guarded(Some(t), || crate::BatchStream::open(self, t, None, None))
     }
 
     /// Projection scan through the column path (ADR 0007); `NotCovered` if the projection cannot
@@ -823,86 +856,6 @@ impl<'e> Txn<'e> {
         let ((), authority) = self.resolve(t, |_| Ok(()))?;
         let committed = self.scan_committed(&*authority.reader, t)?;
         Ok(overlay(committed, &self.writes, t, |_| true))
-    }
-
-    /// The table-columns scan (Phase 15): the authority's columnar scan read in chunks of
-    /// `work_batch`, then the write-set overlay with the row overlay's semantics
-    /// (`overlay`): every committed row whose `RowId` the write set holds for the table is
-    /// dropped, the transaction's own `Insert` and `Update` rows that pass the filter are added,
-    /// projected; `RowId` order; plain columns.
-    fn scan_table_columns_unguarded(
-        &self,
-        t: TableId,
-        columns: &[ColumnId],
-        filter: Option<&ValueRange>,
-    ) -> Result<Batch> {
-        let (def, authority) = self.resolve(t, |def| Ok(def.clone()))?;
-        let mut scan = authority.reader.scan(
-            self.snapshot.read_ts,
-            crate::table::RowIdRange::all(),
-            crate::table::Projection::Columns { def: &def, columns },
-            filter,
-        )?;
-        let types: Vec<_> = columns
-            .iter()
-            .map(|c| def.columns[c.index()].data_type)
-            .collect();
-        let mut out = Batch {
-            row_ids: Vec::new(),
-            columns: types
-                .iter()
-                .map(|t| nexdb_core::Column::empty(*t))
-                .collect(),
-        };
-        let written: Vec<(RowId, &WriteOp)> = self
-            .writes
-            .range((t, RowId::new(PartitionId::ZERO, 0))..)
-            .take_while(|((wt, _), _)| *wt == t)
-            .map(|((_, id), op)| (*id, op))
-            .collect();
-        let own: Vec<(RowId, &Row)> = written
-            .iter()
-            .filter_map(|(id, op)| match op {
-                WriteOp::Insert(row) | WriteOp::Update(row, _) => Some((*id, row)),
-                WriteOp::Delete(..) => None,
-            })
-            // slot: own rows have the snapshot's slot count
-            .filter(|(_, row)| filter.is_none_or(|f| f.matches(&row.values()[f.column.index()])))
-            .collect();
-        let mut own = own.into_iter().peekable();
-        let push_own = |out: &mut Batch, id: RowId, row: &Row| {
-            out.row_ids.push(id);
-            for (col, c) in out.columns.iter_mut().zip(columns) {
-                // slot: own rows have the snapshot's slot count
-                col.push(&row.values()[c.index()]);
-            }
-        };
-        // One pass (code review of 3a–3b): committed rows of each chunk, minus the rows the
-        // write set holds, merged with the own rows in `RowId` order.
-        loop {
-            let chunk = scan.next_chunk(self.engine.work_batch())?;
-            let more = chunk.more;
-            let batch = chunk.fetched.into_batch().expect("a projected scan");
-            for (j, id) in batch.row_ids.iter().enumerate() {
-                while let Some((oid, row)) = own.next_if(|(oid, _)| oid < id) {
-                    push_own(&mut out, oid, row);
-                }
-                if written.binary_search_by_key(id, |(w, _)| *w).is_ok() {
-                    continue;
-                }
-                out.row_ids.push(*id);
-                for (col, src) in out.columns.iter_mut().zip(&batch.columns) {
-                    col.push_from(src, j);
-                }
-            }
-            if !more {
-                break;
-            }
-        }
-        for (oid, row) in own {
-            push_own(&mut out, oid, row);
-        }
-        Ok(out)
     }
 
     /// The overlaid rows with key in `range`, in key order (Phase 3): catalog check, bound types,
