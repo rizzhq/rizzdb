@@ -1,9 +1,10 @@
 //! Maintenance (Phase 19 split of `lib.rs`): maintenance steps, the per-representation and
 //! storage tasks, rebuilds and compaction requests, and the coverage waits.
 
+use nexdb_core::{IndexId, ProjectionId, TableId, Timestamp};
+
 use crate::sync::Ordering;
 use crate::{EngineInner, Lifecycle, RepId, Step, StorageTask, locks, projection, root};
-use nexdb_core::{IndexId, ProjectionId, TableId, Timestamp};
 
 impl EngineInner {
     /// One maintenance round without an executor: advances every projection (Phase 4) and

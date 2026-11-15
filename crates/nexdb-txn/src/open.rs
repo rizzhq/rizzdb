@@ -1,6 +1,12 @@
 //! Opening the engine (Phase 19 split of `lib.rs`): [`EngineInner::from_parts`] and the
 //! construction of table authorities, new or from their manifest components.
 
+use nexdb_core::{Error, Result, TableDef, TableId, Timestamp};
+use nexdb_log::components::TableFileReader;
+use nexdb_log::files::corrupted;
+use nexdb_log::manifest::{FullStateEntry, TableComponent};
+use nexdb_log::{CatalogChange, CatalogHistory, Checkpointer, Durable, Vfs};
+
 use crate::lsm::LsmAuthority;
 use crate::reference::RefAuthority;
 use crate::store::{CatalogEntry, IndexEntry, ProjectionEntry, Store};
@@ -10,11 +16,6 @@ use crate::{
     RetentionCounters, RowStorage, SnapshotRegistry, TableAuthority, anatomy, columnar, conflict,
     index, loaded, locks, lsm, persist, projection, synchronous, testing,
 };
-use nexdb_core::{Error, Result, TableDef, TableId, Timestamp};
-use nexdb_log::components::TableFileReader;
-use nexdb_log::files::corrupted;
-use nexdb_log::manifest::{FullStateEntry, TableComponent};
-use nexdb_log::{CatalogChange, CatalogHistory, Checkpointer, Durable, Vfs};
 
 /// Phase 15: a manifest component that does not match the catalog's storage of its table.
 pub(crate) fn component_mismatch(def: &TableDef, kind: &str) -> Error {

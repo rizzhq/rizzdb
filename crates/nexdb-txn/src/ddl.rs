@@ -1,16 +1,17 @@
 //! DDL (Phase 19 split of `lib.rs`): tables, projections, indexes and schema changes.
 
+use nexdb_core::{
+    ColumnDef, ColumnId, Error, IndexDef, IndexId, ProjectionDef, ProjectionId, Result, TableDef,
+    TableDefInput, TableId, Timestamp, Value,
+};
+use nexdb_log::{CatalogChange, CatalogRecord, Record};
+
 use crate::open::lsm_unsupported;
 use crate::store::{CatalogEntry, IndexEntry, ProjectionEntry, apply_ddl_and_publish};
 use crate::sync::{Arc, Ordering, write};
 use crate::{
     EngineInner, RepId, RowStorage, TableAuthority, anatomy, index, projection, synchronous,
 };
-use nexdb_core::{
-    ColumnDef, ColumnId, Error, IndexDef, IndexId, ProjectionDef, ProjectionId, Result, TableDef,
-    TableDefInput, TableId, Timestamp, Value,
-};
-use nexdb_log::{CatalogChange, CatalogRecord, Record};
 
 impl EngineInner {
     /// Creates a table (auto-commit DDL).

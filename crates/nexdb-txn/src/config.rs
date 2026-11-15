@@ -1,9 +1,10 @@
 //! Engine configuration (Phase 19 split of `lib.rs`): [`EngineConfig`], the pin policy, the
 //! retention budget and the test hooks ([`TestHooks`]).
 
-use crate::{Clock, Executor, LsmConfig, RepId, RowStorage, SystemClock, conflict, locks, testing};
 use nexdb_core::Timestamp;
 use nexdb_log::DurableConfig;
+
+use crate::{Clock, Executor, LsmConfig, RepId, RowStorage, SystemClock, conflict, locks, testing};
 
 /// How long snapshots may live (ADR 0017, "Pin policy").
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
