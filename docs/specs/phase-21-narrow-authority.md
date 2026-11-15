@@ -1,8 +1,9 @@
 # Phase 21 — Narrow `Authority`; streaming and batched reads
 
-- **Status:** Draft
+- **Status:** Approved (2026-11-15, by agent judgment after one agent review round, 10
+  findings, all resolved in the Review log; [P2 decision log](../p2-decision-log.md) row 11)
 - **Plan section:** [`docs/p2-plan.md#phase-21--narrow-authority-streaming-and-batched-reads`](../p2-plan.md)
-- **ADRs:** [0024](../adr/0024-narrow-table-storage-traits.md) (new, Proposed; supersedes two
+- **ADRs:** [0024](../adr/0024-narrow-table-storage-traits.md) (new, Accepted; supersedes two
   rules of 0013); relies on 0019 (lock-hold invariant), 0023 (publish step) and 0016
   (maintenance priority); 0013 gets an amendment note on acceptance
 - **Problems:** architecture review P3 (wide `Authority`, `lsm_tables` bypass, O(tables) apply,
@@ -18,16 +19,20 @@ results.
 1. **Traits.** `Authority` is deleted. `TableReader`, `ApplySink`, `DurableComponent` and `Gc`
    (ADR 0024), plus the optional `TableStorage` and the test-only `TableProbe`, have the
    signatures below. The reference, LSM and columnar authorities implement them;
-   `FaultyAuthority` implements only `TableReader` and `ApplySink`. Every method of today's
-   trait has the destination in the [method table](#where-every-authority-method-goes).
+   `FaultyAuthority` implements `TableReader`, `ApplySink`, `Gc` and `DurableComponent` (not
+   `TableStorage` or `TableProbe`). Every one of today's 29 trait methods has the destination
+   in the [method table](#where-every-authority-method-goes).
 2. **No bypass.** `EngineInner::lsm_tables`, `TableAuthority`, `lsm_list`, `lsm_of`,
    `lsm_table` and `admit_lsm_write`'s typed lookup are gone. `rg -w
    'lsm_tables|TableAuthority|lsm_of|lsm_list'` over `crates/` finds nothing, and
-   `LsmAuthority` is named only in `lsm.rs`, `lsm/` and `open.rs`. Engine calls of
+   `LsmAuthority` is named only in `lsm.rs`, `lsm/` and `open.rs` (`recovery.rs` loses its
+   import and `RecoveredTable::lsm`; it holds `Table`s). Engine calls of
    `TableProbe` stand only on lines marked `// probe:`, checked by `check-disallowed.sh`.
 3. **Touched-only apply.** A commit calls `ApplySink::apply` exactly once per table it
-   mutates and never for another table. DDL calls none. This is tested by counting applies
-   with 1 and 200 tables. The publish-step invariants P1–P7 [below](#publish-step-invariants)
+   mutates and never for another table; the synchronous representations (indexes,
+   projections) of untouched tables are not called either (no dense `advance`). DDL calls
+   none. This is tested by counting table applies and representation-writer calls with 1 and
+   200 tables, some of them indexed. The publish-step invariants P1–P7 [below](#publish-step-invariants)
    hold, checked by the model differential, the crash loop and loom.
 4. **Catalog snapshot.** `RwLock<Store>` and `LockClass::Store` are gone. The catalog and the
    table registry are one immutable `CatalogSnapshot`, published through a `RootCell`. A
@@ -37,34 +42,48 @@ results.
    `key_range` without per-key row-tree point reads; block reads into caller buffers. The
    measured criteria follow, all `lsm-reads --rows 1000000 --ops 20000` on `SimVfs` (decision
    log row 4), on the gateway host (`c3-standard-4-lssd`), post-phase median of three runs
-   against the pre-phase run (see [Measurement](#measurement)):
+   against the pre-phase median of three runs (see [Measurement](#measurement)). Counters are
+   deterministic for a seed; latencies are medians.
 
    | Operation (lsm-reads, LSM) | Phase 18 baseline (median) | Criterion |
    | --- | --- | --- |
    | key range of 100, blocks per op | 91.8 | ≤ 10 |
    | key range of 100, warm p50 | 134 µs | ≤ 0.5 × pre |
-   | point by RowId, cold p50 | 31.0 µs | ≤ 0.8 × pre |
-   | point by key, cold p50 | 36.7 µs | ≤ 0.8 × pre |
-   | point by RowId / by key, warm p50 | 2.2 / 5.8 µs | ≤ 1.1 × pre (no regression) |
-   | RowId range of 10 000, warm p50 | 3.34 ms | ≤ 1.1 × pre (no regression) |
+   | point by RowId / by key, cold: values decoded per op (new counter) | ≈ entries per block (eager) | ≤ blocks touched per op (one entry per touched block) |
+   | point by RowId / by key, cold: blocks touched per op | 1.0009 / 2.0009 | ≤ pre + 0.01 (unchanged) |
+   | point by RowId / by key, cold and warm p50 | 31.0 / 36.7 µs cold, 2.2 / 5.8 µs warm | ≤ 1.05 × pre (no regression) |
+   | RowId range of 10 000, warm p50 | 3.34 ms | ≤ 1.05 × pre (no regression) |
    | multi_get of 100 RowIds (new), warm p50 | — | ≤ 0.5 × "100 gets by RowId" (new) in the same run |
+
+   - **Blocks ≤ 10 for a key range of 100** assumes the bench's load order: `lsm-reads` loads
+     keys ascending through `data::load` (experiments.rs:2207), so key `k` has `RowId`
+     sequence ≈ `k` and 100 consecutive keys own ≈ 100 consecutive rows. Those lie in about
+     3.5 row blocks (the "RowId range of 100" row reads 3.46) plus 1–2 key-tree blocks. A
+     random load order would not meet it, and that is not what the criterion claims.
+   - **Values decoded per op** is a new `LsmStats` counter (`entry_values_decoded`, beside
+     `column_values_decoded`); `lsm-reads` reports it per operation. The pre-phase binary
+     lacks it; the criterion is checked on the post runs against the design bound, and the
+     eager figure is computed from the pre runs' blocks touched × entries per block.
+   - The warm no-regression rows also guard the larger cache charge of lazy blocks (see "LSM
+     read path", charge).
 
 6. **Streaming.**
    - `Txn::table_columns` and `Txn::rows` return batch streams, and the `Reader` trait has
      them.
    - `nexdb_query::execute` consumes `Scan::TableColumns` and `Scan::RowFull` batch by batch.
      Aggregates hold one batch plus the group state; a `LIMIT` without `ORDER BY` stops
-     reading once it has enough rows.
+     reading once it has enough rows. No batch exceeds `stream_batch_rows` (carry-over
+     buffer).
    - `scan_table_columns` remains as the stream collected into one `Batch`.
    - A counting test shows that an aggregate over 100 000 rows never holds more than one
      stream batch.
    - Streamed and collected results are equal, by a property test.
-7. **No regression and e-shop effect** (gateway host, `eshop` on NVMe, post median of three
-   against pre):
-   - facet p50 ≤ 0.7 × pre;
-   - history p50 ≤ 0.8 × pre;
-   - ops/s ≥ pre;
+7. **No regression** (gateway host, `eshop` on NVMe, post median of three against the pre
+   median of three):
+   - ops/s ≥ 0.95 × pre;
    - no operation's p50 above 1.1 × pre;
+   - facet and history p50 are **reported, not gated** beyond that (they read through the new
+     batched, projected index paths; their gain is a measurement, not a promise);
    - `latency --storage lsm --seconds 60`: commit p50 ≤ 1.1 × pre;
    - `eshop-analytics` Q2 and Q3 warm ≤ 1.05 × pre.
 8. **Correctness:**
@@ -76,7 +95,8 @@ results.
 
 ## Scope
 
-**In:** exits 1–8, ADR 0024, the gateway suite `reads`.
+**In:** exits 1–8, ADR 0024, the gateway suite `reads`, and the touched-only apply of the
+synchronous representations (review finding 2).
 
 **Out:**
 - **Partial-column updates** (stock decrement without rewriting the product row). This is
@@ -99,7 +119,7 @@ results.
 
 | Today (`Authority`) | Phase 21 | Notes |
 | --- | --- | --- |
-| `coverage` | `TableReader::lower` + engine `visible_ts` | Upper bound is `visible_ts` (ADR 0024 decision 3); `Engine::coverage(t)` composes them |
+| `coverage` | `TableReader::lower` + engine `visible_ts` | Upper bound is `visible_ts` (ADR 0024 decision 3); `Engine::coverage(t)` composes them; the per-table `check_covered` upper asserts go, replaced by `debug_assert!(read_ts <= visible_ts)` in `Txn::guarded` |
 | `schema_changed` | `ApplySink::schema_changed` | Freezes at its `ts` argument (today it freezes at `applied`, which equals `ts` there) |
 | `checkpoint_installed` | `DurableComponent::checkpoint_installed` | |
 | `allocate_sequence` | `ApplySink::allocate_sequence` | |
@@ -123,7 +143,7 @@ results.
 | `write_checkpoint` | `DurableComponent::write_checkpoint` | |
 | `installed` | `DurableComponent::installed` | |
 | `end_replay` | `DurableComponent::end_replay` | |
-| `latest` (default) | `TableProbe::latest` | Unpinned; tests only |
+| `latest` (default) | `TableProbe::latest` | Unpinned; tests only; reads at `ApplySink::applied_through()` (today `coverage().upper`, authority.rs:693) |
 | `version_count` | `TableProbe::version_count` | Also `Engine::version_count` (bench) |
 | `key_count` | `TableProbe::key_count` | |
 | `changed_after` | `TableProbe::changed_after` | Debug cross-check in the sequence step (`// probe:`) |
@@ -380,7 +400,10 @@ impl Table {
     /// All trait objects from one implementation.
     pub fn new<T>(id: TableId, a: Arc<T>, storage: Option<Arc<dyn TableStorage>>) -> Self
     where T: TableReader + ApplySink + DurableComponent + Gc + TableProbe + 'static;
-    /// The read-fault test wrapper replaces `reader` and `sink` only.
+    /// The read-fault test wrapper replaces `reader`, `sink`, `gc` and `durable`: read faults
+    /// fire in `retained_values` (index prunes) and in a full-state `write_checkpoint`, whose
+    /// chunk reads go through the wrapped reader. `read_errors.rs`
+    /// (`checkpoint_read_error_installs_nothing` and the others) passes unchanged.
     pub fn with_faults(self, faults: Arc<ReadFaults>) -> Self;
 }
 ```
@@ -422,6 +445,15 @@ catalog: Arc<CatalogSnapshot>,                    // the section's copy, equal t
     version, and lookups go by version, as today.
 - **Publish step.** It reads `section.catalog` (no lock). `Pending` carries the touched
   tables' `Arc<Table>` (below), so the publish does no map lookup at all.
+- **Sequence step (review finding 1).** The Phase 16 `SchemaChanged` check (txn.rs
+  `validate_and_assign`, "latest catalog version") and the debug cross-check read
+  **`section.catalog`**, the section's current snapshot, never the `Txn`'s own snapshot: the
+  check exists to see DDL committed after the transaction began. Test: `ALTER TABLE … ADD`
+  after `begin`, then a put to that table → `SchemaChanged`, on every storage.
+- **Construction.** Engine construction after recovery (`open.rs` `from_parts`, also after
+  `create`) builds the first `CatalogSnapshot` from the recovered history and `Table`s, puts it
+  in the cell and gives the commit section the same `Arc`. Recovery's replay works on its own
+  `RecoveredTable` map (holding `Table`s) before that; nothing reads the cell during replay.
 - `Store`, `apply_and_publish`, `apply_ddl_and_publish` and `Store::apply_commit` are deleted.
   `Store::last_mutation` moves to `Table::last_mutation`. `rank::STORE` and `LockClass::Store`
   are removed, and so is the `assert_not_held` entry in `lock_manifest`. The ADR 0019 lock-class
@@ -441,8 +473,9 @@ catalog: Arc<CatalogSnapshot>,                    // the section's copy, equal t
 | `storage.rs` `storage_step`, `freeze_step`, `stall_of`, help, `storage_task_dead`, `maintain_storage*` | scheduler, stall rule, help | unchanged logic over `&dyn TableStorage`; `freeze_step` passes the drained `visible_ts` |
 | `storage.rs` `admit_lsm_write(t)` (called by `Txn::prepare` beside `admit_write`) | write stall | `admit_storage(&Table)`: `prepare` resolves the `Table` once and calls `sink.admit_write()` then `admit_storage` |
 | `checkpoint_capture.rs` `checkpoint_flushing` | freezes every LSM table | `storage_tables()`, `freeze(visible_ts)` per drained maintenance section |
-| `lsm_control.rs` `lsm_table` and every `lsm_*` hook | test and measurement hooks | `storage_of(t)` for `lsm_compact_all`, `lsm_freeze`; `table.probe.lsm()` (`// probe:`) for flush, compact, level-0 drain, status, run ids, hooks |
+| `lsm_control.rs` `lsm_table` and every `lsm_*` hook | test and measurement hooks | `storage_of(t)` for `lsm_compact_all`, `lsm_freeze`; `table.probe.lsm()` (`// probe:`) for flush, compact, level-0 drain, status, run ids, hooks. `lsm_freeze` takes `maintenance_section()` (drained), reads `visible_ts` under it and passes it as `at` |
 | `recovery.rs` replay (`t.lsm` → `spill`), `EngineReplay` tables, `spilling` | replay spills | `Table::storage` |
+| `recovery.rs` `RecoveredTable { authority, lsm }` (:57), the `LsmAuthority` import (:44), the hand-over `BTreeMap<TableId, TableAuthority>` (:396) | recovered tables to the engine | `RecoveredTable { def, replay_from, table: Table }`; the map is `BTreeMap<TableId, Table>` |
 
 ### Publish-step invariants
 
@@ -458,6 +491,17 @@ Commit apply runs inside `publish_one`, in the flat-combining publish step (ADR 
   read concurrently.)
 - **P3 Per-table order.** A table's applies have strictly ascending `commit_ts`
   (`debug_assert` in every implementation). This also holds in replay.
+- **P1a Representations.** `SyncSet::apply` already calls only writers whose table the
+  record touches (synchronous.rs:333–382), but `SyncSet::advance(ts)` then raises every
+  attached writer's coverage, densely. Phase 21 deletes the dense `advance`: a writer's
+  `RepControl::applied` rises only when it applies a commit, at attach and in catch-up, and it
+  is no longer a read bound. `RepShared::covered` (root.rs:261–284) drops `read_ts ≤ applied`:
+  an `Attached` writer with a live root covers every `read_ts` in `[lower, visible_ts]`, since
+  it has applied every commit to its table since its attach. The reader order becomes
+  `read_ts` (Acquire of `visible_ts`) → root → `lifecycle`; the writer order stays data → root
+  swap → `visible_ts`. Attach, disconnect, epoch and catch-up rules are unchanged; catch-up
+  still uses `applied` as its position. `projection_loom.rs` and the `root.rs` loom models
+  are adapted.
 - **P4 Infallible, poison on unwind.** `PoisonOnUnwind` wraps the table applies, as today. A
   synchronous representation's unwind disconnects only that representation (ADR 0016).
 - **P5 No reads in the section.** `assert_outside_commit_section` is unchanged. The only
@@ -466,12 +510,15 @@ Commit apply runs inside `publish_one`, in the flat-combining publish step (ADR 
 - **P6 Drained holders.** In a drained section, `visible_ts == assigned_ts` and every published
   commit is applied. The checkpoint capture calls `begin_checkpoint(visible_ts, ..)` for every
   table, and dirtiness comes from `Table::last_mutation` and the table's own state. A clean
-  table's entry is raised to `C` (`RaiseReplayFrom`), so a table that is rarely written does
-  not hold back WAL truncation.
+  table's entry is raised to `C` (`RaiseReplayFrom`), as today.
 - **P7 Explicit points in time.** `freeze(at)`, `begin_checkpoint(ts)` and
-  `schema_changed(def, ts)` use the caller's timestamp, never `applied_through`. Impl note 7 of
-  Phase 20 is unchanged: a memtable an apply freezes at an `Async` commit's timestamp is made
-  durable before its flush.
+  `schema_changed(def, ts)` use the caller's timestamp, never `applied_through`. A freeze in a
+  drained section uses `visible_ts`, so a flush installs `replay_from = visible_ts` of that
+  section, as today. With `applied_through`, a cold table's freeze point would be its last
+  write: still correct, but it would replay more WAL than needed. Phase 20 impl note 7 is
+  unchanged: the flush makes `freeze_ts` durable first (`LsmEnv::durable`), which for a
+  drained freeze point is a no-op sync to `visible_ts` (already durable), and for an apply's
+  freeze at an `Async` commit's timestamp is the real sync.
 
 **Apply algorithm** (`publish_one`, replacing `Store::apply_commit`):
 
@@ -487,7 +534,8 @@ Commit apply runs inside `publish_one`, in the flat-combining publish step (ADR 
    - It stores `table.last_mutation = commit_ts`.
 
    A run whose table differs from the next table handle is an engine bug (`assert!`, an
-   unwind, so it poisons).
+   unwind, so it poisons). `ApplySink::apply`'s non-empty `debug_assert` lands with this
+   change (item 4a), not with the trait split.
 3. Then come the representations, the stream and `visible_ts`, as today.
 
 **Recovery** (`recovery.rs`) already applies records only to the tables they touch
@@ -512,6 +560,15 @@ touching the table is applied".
      `RunCursor` and `EntryRef` map an error to `StorageCorrupted { file, offset of the block
      }`. Corrupt bytes under a valid CRC are a writer bug. They now surface at access instead
      of at block read, as an error, never a panic, and they never poison.
+   - **Flush and compaction** read values through the same accessors and re-encode them. A
+     decode failure there fails the job with `StorageCorrupted` and marks the tree corrupt
+     (`corruption()`, today's `any_corrupt` path: commits to the table fail fast, review
+     13b-11). The value is never re-encoded under a fresh CRC, and nothing panics.
+   - **Cache charge.** Fixed at insert: the eager formula's decoded heap (keys, offsets,
+     timestamps, values, as an exact upper bound from the framing walk) **plus the raw bytes**,
+     which a lazy block keeps. That is about the encoded length (≈ 4 KiB) more per block, so a
+     cache of the same capacity holds fewer row blocks; the warm no-regression rows of exit 5
+     and the e-shop rows of exit 7 measure the effect.
    - **Column blocks** keep their `Values::Lazy` (Phase 15 decision 9).
    - **Projected decode:** `Block::value_columns(i, slots: &[usize]) -> Result<Vec<Value>,
      String>` decodes only the requested slots. The row codec is sequential (tag, length), so
@@ -607,10 +664,15 @@ fn rows<'r>(&'r self, t: TableId) -> Result<Box<dyn Iterator<Item = Result<Batch
     Without `ORDER BY`, a `LIMIT n` stops pulling once `n` rows are selected. With `ORDER BY`,
     everything is collected, then sorted, as today.
   - **`Trace`** gains `batches: usize`.
-- **Lock-hold and pins.** A stream keeps the `Txn`'s pin (the `Txn` is borrowed). The LSM
-  cursor holds one `Arc<LsmRoot>` per chunk; it reloads the root per chunk, as `scan_key_range`
-  does today, so a long stream does not retain old runs. Nothing is held between `next()`
-  calls.
+- **Batch size.** A chunk can return more rows than the batch still needs. The stream keeps
+  the surplus (and the own rows merged with it) in a carry-over buffer and starts the next
+  batch from it, so every batch has at most `stream_batch_rows` rows.
+- **Locks, pins and retained files.** No engine lock is held between `next()` calls (ADR 0019).
+  The stream keeps the `Txn`'s pin (the `Txn` is borrowed). An LSM stream holds its
+  `Arc<LsmRoot>` and its merge cursors for the stream's life (`colscan` and the row merge keep
+  their position in them), so runs retired by flushes or compactions meanwhile stay open and
+  their files are not deleted until the stream is dropped. Streams borrow the `Txn`, so this
+  is bounded by the `Txn`'s life, as a pinned snapshot already is.
 
 Reference design: DuckDB's `DataTable::InitializeScan`/`Scan` (a chunked scan with column ids,
 filters and the transaction-local storage merged in) and `DataTable::Fetch` (row identifiers →
@@ -652,10 +714,11 @@ not cloned in `refs/`; the batched point read above is our own design.
 
   The split between `SimVfs` and the real disk follows decision log row 4.
 - **Runs:**
-  - `p21-pre-1` at the script-only commit that adds the suite, before work item 1;
+  - `p21-pre-1..3` at the script-only commit that adds the suite, before work item 1;
   - `p21-post-1..3` at the commit of item 9.
 
-  About $1.5 in total, within the decision log's limits.
+  Every criterion compares medians of three. About $2.5 in total, within the decision log's
+  limits.
 - **`lsm-reads` gains two operations:** "100 gets by RowId" (100 sorted random present
   `RowId`s, one `get` each) and "multi_get of 100 RowIds" (the same ids, one `Txn::get_many`).
   The pre-phase binary does not have them. Their criterion compares them within one post run.
@@ -684,7 +747,11 @@ not cloned in `refs/`; the batched point read above is our own design.
   - **Projected and whole decodes agree** on valid blocks.
   - **Corrupt value under a valid CRC:** an engine `get` and `multi_get` return
     `StorageCorrupted` naming the run file and block offset, and the engine is not poisoned.
-    This is a new case in `tests/read_errors.rs`.
+    A compaction over that run fails, `corruption()` reports the tree, a commit to the table
+    fails fast with `StorageCorrupted`, and no new run holds the value. New cases in
+    `tests/read_errors.rs`.
+  - **Read faults** (`read_errors.rs`): every existing test passes unchanged with `with_faults`
+    wrapping reader, sink, GC and durable.
 - **Batched point read:** `multi_point_read` equals a `point_read` per key over random trees
   (memtables, frozen memtables, L0 overlap, deeper levels, tombstones, versions above `at`).
   Its block-touch counter equals the number of distinct blocks holding the keys (exit 5 blocks
@@ -693,11 +760,20 @@ not cloned in `refs/`; the batched point read above is our own design.
   - A probe counts `apply` calls per table. With 1 and with 200 tables, a commit touching
     tables {3, 7} calls exactly those two. DDL calls none. `ALTER TABLE` calls
     `schema_changed` once.
-  - **Cold table WAL truncation:** table A is written once; then 10 checkpoints run while only
-    table B is written. After them the WAL segments below A's write are deleted and A's
-    `replay_from` equals the last checkpoint's `C`. LSM and reference.
-  - **Freeze points:** `checkpoint_flushing` on a cold LSM table freezes at the drained
-    `visible_ts`, not at its `applied_through`.
+  - **Representation writers:** in the same 200-table test, 20 tables carry an index (two
+    of them a projection too). A commit touching tables {3, 7} calls exactly their writers;
+    the other writers' `applied` does not change, and index lookups on them at the new
+    `visible_ts` are still covered (no `NotCovered`, no wait).
+  - **Cold table WAL truncation:** table A is written once; then B is written and
+    `checkpoint_flushing` runs 10 times (on reference storage, plain checkpoints, with enough
+    WAL volume between them, ≥ `checkpoint_wal_bytes`, that the WAL rolls). After them the WAL
+    segments below A's write are deleted and A's `replay_from` equals the last checkpoint's
+    `C`. LSM and reference.
+  - **Freeze points:** after `checkpoint_flushing` on a cold LSM table, the flush-installed
+    `replay_from` equals the drained `visible_ts` of the freeze's section, not the table's
+    `applied_through`.
+  - **Schema check on the section's catalog:** `ALTER TABLE … ADD` after `begin`, then a put →
+    `SchemaChanged` (review finding 1).
 - **Model differential** (`tests/differential.rs`):
   - the `EngineTarget` gains operations `get_many`, `get_many_columns`, `table_columns`
     (stream, random `stream_batch_rows` 1–64), `rows` and `scan_range`, compared with the
@@ -734,8 +810,8 @@ not cloned in `refs/`; the batched point read above is our own design.
 
 ## Decisions
 
-Taken by agent judgment under the P2 delegation; each with its reason. To be added to the P2
-decision log when the spec is approved.
+Taken by agent judgment under the P2 delegation; each with its reason. Summarized in the P2
+decision log, row 11.
 
 1. **A fifth trait, `TableStorage`, for background LSM work**, rather than putting flushes and
    compactions on `DurableComponent`. They are storage scheduling, not the manifest-component
@@ -760,20 +836,24 @@ decision log when the spec is approved.
 7. **`Pending` carries the touched `Arc<Table>`s**, resolved in `prepare`, outside the
    section. Tables are never dropped, so the handles stay valid, and the publish does no
    lookup.
-8. **Measurement on the gateway, pre and post**, rather than against Phase 18's numbers. Phases
-   19 and 20 changed the engine since; Phase 18 medians are reported for context only.
+8. **Measurement on the gateway, three runs pre and three post**, rather than against Phase
+   18's numbers. Phases 19 and 20 changed the engine since; Phase 18 medians are reported for
+   context only. Latency gates are no-regression; gains are gated only where a deterministic
+   counter states them (blocks touched, values decoded, apply calls) or within one run (multi
+   get against single gets).
 9. **Streaming stops at the `Reader`/executor boundary.** `ResultSet` stays materialized, and
    aggregates' results are small. Streaming results to callers belongs with the P3 operator
    tree.
+10. **Synchronous representations get the same touched-only rule** (review finding 2): their
+    coverage upper bound is `visible_ts`, and the dense `advance` goes. Leaving it would keep
+    O(attached representations) per commit in the section and the hidden read bound ADR 0024
+    removes for tables.
+11. **The sequence step's schema check reads the section's catalog snapshot** (review finding
+    1): it must see DDL newer than the `Txn`.
 
 ## Open questions
 
-None blocking. For the reviewers:
-
-1. Exit 5's cold point-read target (≤ 0.8 ×) is an estimate. It assumes eager decode of about
-   30–40 entries per 4 KiB block is a large share of the 31 µs. If the pre-phase run shows the
-   block read itself dominates on `SimVfs`, the criterion is revisited before implementation,
-   not after.
+None.
 
 ## Work items
 
@@ -781,18 +861,25 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry `Work-Item: ph
 
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
-| 1 | Trait split: `table.rs` traits, `Table`, implementations for reference, LSM, columnar (method moves), `FaultyAuthority` on `TableReader` + `ApplySink`, `FullStateDurability` rename, `TableProbe` with marker check. Reads keep today's shapes behind the new names (`scan` cursor wraps `scan_chunk`); apply still reaches every table through `ApplySink` | `Authority` deleted; full DoD; `cargo nextest list` unchanged except renamed unit tests (listed in notes); check-disallowed fixture | Phase 20 | Pending | |
-| 2 | `lsm_tables` removal: `TableStorage`, `LsmProbe`; every [bypass site](#every-lsm_tables-bypass-and-its-replacement) switched | Exit 2 (`rg` checks); full DoD incl. `NEXDB_LSM_TINY`; storage tasks, stalls and help tests unchanged | 1 | Pending | |
-| 3 | Catalog snapshot: `CatalogSnapshot` in a `RootCell`, the section's copy, `Txn` holds its snapshot, `Table::last_mutation`, `Store` and `LockClass::Store` deleted | Exit 4; loom DDL model; work-bound class list | 2 | Pending | |
-| 4 | Touched-only apply: `Pending.tables`, `chunk_by` apply, no DDL apply, coverage `[lower, visible_ts]`, `freeze(at)`, `schema_changed` at `ts`, `begin_checkpoint` `<=`; recovery on `Table` | Exit 3; P1–P7 tests (apply count, cold-table WAL, freeze points, loom P2); crash-loop campaign 200 seeds × storage × sync/async | 3 | Pending | |
-| 5 | `TableReader` reads: `multi_get`, `scan` (range, projection, filter), `key_range` cursors on reference and columnar (chunked holds); engine callers switched (index lookups and scans, facet rechecks, scans, `Txn::scan_chunk`); `Txn::get_many`, `get_many_columns` | Unit and differential read tests; work bound for `multi_get` and cursors; `column_scan` and `scan_chunk` gone | 4 | Pending | |
-| 6 | LSM lazy entries decode, `value_columns`, `Result` value access, `read_into` (`StdVfs`, `SimVfs`, `CheckedVfs`), block buffers | Lazy-decode property test; corrupt-value read error; projected = whole decode; `read_into` unit tests per `Vfs` | 5 | Pending | |
+| 1a | Traits and `Table` (`table.rs`), `FullStateDurability` rename; reference and columnar implementations (method moves); `Store` holds `Arc<Table>`; reads keep today's shapes behind the new names (`scan` cursor wraps `scan_chunk`); apply still reaches every table | Full DoD; `cargo nextest list` unchanged except renamed unit tests (listed in notes) | Phase 20 | Pending | |
+| 1b | LSM implementation of the traits (method moves from `impl Authority for LsmAuthority`); `Authority` deleted | Full DoD incl. `NEXDB_LSM_TINY` | 1a | Pending | |
+| 1c | `FaultyAuthority` on `TableReader`, `ApplySink`, `Gc`, `DurableComponent` (`Table::with_faults`); `TableProbe` and the `// probe:` marker check with its fixture | `read_errors.rs` unchanged and green; check-disallowed fixture fires | 1b | Pending | |
+| 2 | `lsm_tables` removal: `TableStorage`, `LsmProbe`; every [bypass site](#every-lsm_tables-bypass-and-its-replacement) switched, recovery included | Exit 2 (`rg` checks); storage tasks, stalls and help tests unchanged | 1c | Pending | |
+| 3 | Catalog snapshot: `CatalogSnapshot` in a `RootCell`, the section's copy, construction after recovery, `Txn` holds its snapshot, sequence-step schema check on `section.catalog`, `Table::last_mutation`, `Store` and `LockClass::Store` deleted | Exit 4; loom DDL model; `SchemaChanged` after `ALTER`-after-`begin` test; work-bound class list | 2 | Pending | |
+| 4a | Touched-only table apply: `Pending.tables`, `chunk_by` apply, non-empty `apply` assert, no DDL apply, coverage `[lower, visible_ts]`, `Txn::guarded` upper assert, `freeze(at)`, `schema_changed` at `ts`, `begin_checkpoint` `<=`, `latest` at `applied_through` | Exit 3 (table applies); P1–P3, P5–P7 tests (apply count, freeze points); loom P2 | 3 | Pending | |
+| 4b | Touched-only representations: dense `SyncSet::advance` deleted, `RepShared::covered` without `read_ts ≤ applied`, reader order, loom models adapted | Exit 3 (writer calls with indexed tables); P1a; projection and index loom models | 4a | Pending | |
+| 4c | Recovery on `Table` (`chunk_by`, `applied_through` reads); crash-loop driver with multi-table transactions and a cold table; cold-table WAL test | Crash-loop campaign 200 seeds × storage × sync/50 % async (exit 8); cold-table WAL test | 4b | Pending | |
+| 5 | `TableReader` reads: `multi_get`, `scan` (range, projection, filter), `key_range` cursors on reference and columnar (chunked holds); engine callers switched (index lookups and scans, facet rechecks, scans, `Txn::scan_chunk`); `Txn::get_many`, `get_many_columns` | Unit and differential read tests; work bound for `multi_get` and cursors; `column_scan` and `scan_chunk` gone | 4c | Pending | |
+| 6 | LSM lazy entries decode, `value_columns`, `Result` value access (cursors, flush, compaction → `corruption()`), `entry_values_decoded` counter, cache charge, `read_into` (`StdVfs`, `SimVfs`, `CheckedVfs`), block buffers | Lazy-decode property test; corrupt-value read and compaction cases; projected = whole decode; `read_into` unit tests per `Vfs` | 5 | Pending | |
 | 7 | LSM `multi_point_read`, `LsmAuthority::multi_get`, `key_range` through batched row reads, LSM `scan` projection | Batched-read equality and block-count tests; LSM-vs-reference harness | 6 | Pending | |
-| 8 | Streaming: `BatchStream`, `Txn::table_columns`, `Txn::rows`, `stream_batch_rows`, `colscan` `examined_through`, `Reader` methods, streaming executor (aggregator, LIMIT stop), `Trace::batches` | Exit 6 tests; existing query tests unchanged | 5 | Pending | |
-| 9 | Measurement: `lsm-reads` new operations, gateway suite `reads`, runs `p21-pre-1`, `p21-post-1..3`, `phase-21-results.md` | Exits 5 and 7 met, or the miss recorded and taken back to design | 7, 8 | Pending | |
+| 8a | `BatchStream` with carry-over buffer, `Txn::table_columns`, `Txn::rows`, `stream_batch_rows`, `colscan` `examined_through`, overlay; `scan_table_columns` collects | Stream tests (batch bound, overlay, read fault, excluded pin); differential stream ops | 5 | Pending | |
+| 8b | `Reader` stream methods, streaming executor (aggregator, LIMIT stop), `Trace::batches` | Exit 6 property and counting tests; existing query tests unchanged | 8a | Pending | |
+| 9 | Measurement: suite `reads` (script-only commit first), runs `p21-pre-1..3`; `lsm-reads` new operations and counter; runs `p21-post-1..3`; `phase-21-results.md` | Exits 5 and 7 met, or the miss recorded and taken back to design | 7, 8b | Pending | |
 
 Item 9 starts first with a script-only commit (`Work-Item: phase-21/9`) that adds the suite
-`reads` to `gce-startup.sh`; `p21-pre-1` runs at that commit, before item 1 lands. The
+`reads` to `gce-startup.sh`; `p21-pre-1..3` run at that commit, before item 1a lands. Each
+item is meant to stay within about 500 changed lines; one that grows past it is split again
+and the split is recorded in the implementation notes. The
 `lsm-reads` operations added later are compared within the post runs only.
 
 ## Implementation notes
@@ -803,7 +890,16 @@ Clarifications made during implementation (added by implementation commits).
 
 | Item | Source | Finding (file:line) | Resolution |
 | --- | --- | --- | --- |
-| | | | |
+| spec | agent review | 1 (high) The sequence step's `SchemaChanged` check and cross-check would read the `Txn`'s snapshot and miss DDL after `begin` (txn.rs:1181–1201) | They read `section.catalog` (Catalog snapshot, "Sequence step"); test `ALTER` after `begin` → `SchemaChanged` |
+| spec | agent review | 2 (high) Synchronous representations are advanced densely (synchronous.rs:333–382) and their coverage needs `ts ≤ applied` (root.rs:261–284) | In scope: dense `advance` deleted, representation coverage upper is `visible_ts` (P1a, decision 10, item 4b); the 200-table test counts writer calls on indexed tables |
+| spec | agent review | 3 (high) `with_faults` wrapped only reader and sink; faults in `retained_values` and the full-state checkpoint read would be lost | It wraps `gc` and `durable` too; `read_errors.rs` unchanged (item 1c) |
+| spec | agent review | 4 (high) The LSM column stream holds its root and cursors for its life; batches could exceed `stream_batch_rows` | Stated: retired runs stay alive until the stream drops, bounded by the `Txn`; carry-over buffer bounds every batch (Streaming) |
+| spec | agent review | 5 (med) Lazy decode in flush and compaction; cache charge unstated | Decode failure fails the job into `corruption()`, never re-encoded, no panic; compaction case in the corrupt-value test; charge = decoded upper bound + raw, guarded by warm no-regression rows |
+| spec | agent review | 6 (med) Cold-table WAL test would not roll the WAL; freeze-point claim overstated | Test uses `checkpoint_flushing` and enough WAL volume; asserts flush-installed `replay_from` = drained `visible_ts`; `make_durable(freeze_ts)` noted; P7 and ADR 0024 decision 4 toned down |
+| spec | agent review | 7 (med) One pre run; ops/s without tolerance; cold-latency target an estimate; facet/history targets unfounded; block bound's load-order assumption implicit | Three pre and three post runs, medians; ops/s ≥ 0.95 × pre; cold point reads gated by deterministic counters (values decoded ≤ blocks touched; blocks unchanged) plus latency ≤ 1.05 ×; facet and history reported with no-regression only; load-order assumption stated; open question removed |
+| spec | agent review | 8 (low) Who builds the first snapshot and the section copy; `lsm_freeze`'s `at` | Construction after recovery builds both; `lsm_freeze` reads `visible_ts` in its drained maintenance section |
+| spec | agent review | 9 (low) 29 methods, not 30; `latest` read at `coverage().upper`; recovery.rs:396 and :44/:57 missing; dropped `check_covered` asserts not replaced | Fixed counts (spec and ADR); `latest` at `applied_through`; recovery rows added to the bypass table and exit 2; `debug_assert!(read_ts <= visible_ts)` in `Txn::guarded` |
+| spec | agent review | 10 (low) Non-empty `apply` assert placed in the trait split; items 1, 4, 8 too large | Assert in item 4a; items split into 1a–c, 4a–c, 8a–b |
 
 ## Retro
 

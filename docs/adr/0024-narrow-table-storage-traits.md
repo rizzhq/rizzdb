@@ -1,6 +1,7 @@
 # 0024. Narrow table-storage traits; commits apply only to the tables they touch
 
-- **Status:** Proposed
+- **Status:** Accepted (2026-11-15, with the Phase 21 spec; agent judgment under the P2
+  delegation, P2 decision log row 11)
 - **Date:** 2026-11-15
 - **Phase / spec:** [phase-21-narrow-authority](../specs/phase-21-narrow-authority.md)
 - **Related:** supersedes two rules of ADR 0013 (the single trait's shape, and "every commit
@@ -8,7 +9,7 @@
 
 ## Context
 
-ADR 0013 gave every table one authority behind one trait, `Authority`. By P2 that trait has 30
+ADR 0013 gave every table one authority behind one trait, `Authority`. By P2 that trait has 29
 methods: reads, the commit apply, GC, the checkpoint protocol, recovery and test probes
 (architecture review P3). Three problems follow from it.
 
@@ -16,7 +17,7 @@ methods: reads, the commit apply, GC, the checkpoint protocol, recovery and test
    the LSM test hooks are not in the trait. So the engine keeps a second registry of typed
    `LsmAuthority` handles (`EngineInner::lsm_tables`, `TableAuthority::lsm`), with its own lock.
    It is filled at open, at `CREATE TABLE` and in recovery, and read in eight modules. The
-   read-fault test wrapper (`FaultyAuthority`) must forward all 30 methods, and it still cannot
+   read-fault test wrapper (`FaultyAuthority`) must forward all 29 methods, and it still cannot
    wrap the LSM's storage work.
 2. **Every commit reaches every authority.** `Store::apply_commit` calls `apply` on every
    table, with an empty slice for the tables the commit does not touch, so that each
@@ -62,9 +63,14 @@ methods: reads, the commit apply, GC, the checkpoint protocol, recovery and test
 4. **Points in time chosen by the authority become explicit.** A freeze, a checkpoint capture
    and a schema change take their timestamp from the caller, which takes it from `visible_ts`
    in a drained section. They no longer use the authority's own `applied_through`, which can
-   now lag `visible_ts` for a rarely written table. Without this, such a table's memtable
-   freeze point would hold back WAL truncation.
-5. **The publish-step rules of ADR 0023 are unchanged:**
+   now lag `visible_ts` for a rarely written table. This keeps today's freeze points (and so
+   today's `replay_from` after a flush); a freeze at the last write would still be correct,
+   but would replay more WAL than needed.
+5. **Synchronous representations follow the same rule.** A commit applies only the writers
+   of the tables it touches, the dense coverage advance is deleted, and a representation's
+   coverage upper bound is `visible_ts` while it is attached. Its `applied` is a catch-up
+   position, not a read bound.
+6. **The publish-step rules of ADR 0023 are unchanged:**
    - commits publish in `commit_ts` order;
    - the order inside a publish stays: apply, then the synchronous representations, then the
      commit stream, then `visible_ts` (Release);
@@ -82,7 +88,8 @@ methods: reads, the commit apply, GC, the checkpoint protocol, recovery and test
 - **A typed `enum TableKind { Reference(..), Lsm(..), Columnar(..) }` instead of traits.** It is
   simple to match on, but it cannot be wrapped (the read-fault wrapper would need its own
   variant), and every new storage kind edits every match. Traits keep the wrapper composable.
-  `FaultyAuthority` now implements only `TableReader` and `ApplySink`.
+  `FaultyAuthority` implements the four production traits and neither `TableStorage` nor
+  `TableProbe`.
 - **Keep the dense apply and make empty applies cheaper** (skip the lock, store an atomic). It
   is still O(tables) per commit in the section, and it keeps `applied_through` as a hidden read
   bound.
@@ -95,9 +102,11 @@ methods: reads, the commit apply, GC, the checkpoint protocol, recovery and test
   exist. A one-table commit costs the same with 1 or 200 tables (tested by counting applies).
 - `Engine::coverage(table)` returns `[TableReader::lower(), visible_ts]`. Unit tests that read
   an authority's own upper bound use `ApplySink::applied_through` instead.
-- A clean table's checkpoint edit (`RaiseReplayFrom`) and the explicit freeze timestamps (decision
-  4) keep WAL truncation independent of how often a table is written. The crash loop gets a
-  table written once and never again.
+- A clean table's checkpoint edit (`RaiseReplayFrom`) and the explicit freeze timestamps
+  (decision 4) keep `replay_from` as it is today, however rarely a table is written. The crash
+  loop gets a table written once and never again.
+- The sequence step's schema check reads the commit section's catalog snapshot, never the
+  transaction's own.
 - Batched, projected and chunked reads have one place to be optimized per storage kind (the
   LSM read path in Phase 21; column format v2 in Phase 25).
 - ADR 0013's other rules stand: one authority per table, chosen at `CREATE TABLE`;
