@@ -35,6 +35,12 @@ filtered facets. SQL, joins, a server mode and backups follow in P3 on top of th
 
 ## P2 exit criteria (targets are set by Phase 18)
 
+Targets set by Phase 18 (2026-11-15, by the spec's target rules; [results](experiments/phase-18-results.md#p2-targets-the-specs-target-rules-applied)):
+criterion 1 ≥ 72 commits/s closed loop on NVMe and checkout p99 ≤ 10 ms at 50 % load;
+criterion 2 ≥ 4× on NVMe and pd, no `commit()` > 100 ms; criterion 3 filtered facet p99
+≤ 338 ms as one engine call, price/stock leaves five facets clean; criterion 4 Q2/Q3 warm
+≤ 3 × DuckDB (1 thread) at 10 M lines; criterion 6 ≤ 10× WAL-only at 100 commits/s.
+
 1. **E-shop benchmark** (Phase 18) on the decision-grade host. The commit throughput and p99
    targets are met with the fsync honest and the default durability mode.
 2. **Group commit:** throughput scales with concurrent committers, at least 4× from W = 1 to
