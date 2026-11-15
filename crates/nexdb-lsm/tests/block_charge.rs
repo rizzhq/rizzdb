@@ -44,6 +44,11 @@ fn measure(tree: Tree, entries: &[(Vec<u8>, Option<Vec<u8>>)]) -> Vec<(i64, u64)
         .map(|i| {
             let bytes_region = Region::new(GLOBAL);
             let block = h.read_block(i).unwrap();
+            // Phase 21: row-tree values decode lazily; the charge is the upper bound with
+            // every value decoded (and the raw bytes kept).
+            for j in 0..block.len() {
+                let _ = block.value(j).unwrap();
+            }
             let s = bytes_region.change();
             // Live bytes after the decode (the read buffer is freed by then; reallocations are
             // included in both counters).

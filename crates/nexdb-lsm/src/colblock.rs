@@ -1349,6 +1349,11 @@ impl CheckedBlock {
         })
     }
 
+    /// Whether entry `i` is a put (not a tombstone).
+    pub fn is_put(&self, i: usize) -> bool {
+        self.put_of[i] != u16::MAX
+    }
+
     /// The row of entry `i` (`None` for a tombstone).
     pub fn row(&self, i: usize) -> Option<Row> {
         let j = self.put_of[i];

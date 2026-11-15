@@ -242,7 +242,7 @@ impl LsmColumnScan {
                 keys.sequences
                     .push(nexdb_lsm::key::row_sequence(block.key(i)).expect("row keys"));
                 keys.ts.push(block.ts(i));
-                keys.puts.push(block.value(i).is_some());
+                keys.puts.push(block.is_put(i));
             }
             self.stats.blocks_read += 1;
             self.stats.bytes_read += block.encoded_len() as u64;
@@ -404,7 +404,12 @@ impl LsmColumnScan {
                 if !b.keys.puts[*pos] {
                     Candidate::Tombstone
                 } else if let Some(rows) = &b.rows {
-                    let Some(RunValue::Row(row)) = rows.value(*pos) else {
+                    // Phase 21: decoded on access; corrupt bytes under a valid CRC are an error
+                    // naming the run and the block (`block` is already the next one).
+                    let value = rows
+                        .value(*pos)
+                        .map_err(|r| runs[*run].corrupt_block(block.saturating_sub(1), r))?;
+                    let Some(RunValue::Row(row)) = value else {
                         unreachable!("a put of the row tree")
                     };
                     stats.values_decoded += slots.len() as u64;

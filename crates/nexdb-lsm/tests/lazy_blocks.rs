@@ -1,0 +1,220 @@
+//! Lazy decoding of entries-format row blocks (Phase 21 spec, "LSM read path", item 6): the
+//! block decode checks the framing and keeps the raw bytes; a value is decoded, with every
+//! check, on first access. Decoding is total (no panic on any bytes, valid CRC or not), the
+//! projected decode equals the whole decode, and a corrupt value under a valid CRC surfaces at
+//! access as an error naming the run and the block, through `get` and cursors alike.
+
+// Helpers outside #[test] functions are not covered by allow-unwrap-in-tests.
+#![allow(clippy::unwrap_used)]
+
+use std::sync::Arc;
+
+use nexdb_core::{Error, Row, TableId, Timestamp, Value};
+use nexdb_log::files::{FileId, FileKind, file_name};
+use nexdb_log::{SimVfs, Vfs};
+use nexdb_lsm::key::row_key;
+use nexdb_lsm::run::encode_row_value;
+use nexdb_lsm::{
+    Block, BlockCache, RunCursor, RunHandle, RunOptions, RunValue, RunWriter, Seek, Tree, key_hash,
+};
+use proptest::prelude::*;
+
+const TABLE: TableId = TableId::new(7);
+
+fn row(n: i64, s: &str, wide: bool) -> Row {
+    let mut values = vec![Value::Int64(n), Value::text(s), Value::Null];
+    if wide {
+        values.push(Value::Bool(n % 2 == 0));
+        values.push(Value::float(0.25));
+    }
+    Row::new(values)
+}
+
+/// Writes `rows` (one per sequence, every third a tombstone) as run 5 and returns the file
+/// system and the handle.
+fn write_rows(rows: &[Option<Row>], raw: Option<(usize, Vec<u8>)>) -> (SimVfs, Arc<RunHandle>) {
+    let vfs = SimVfs::new(3);
+    let mut w = RunWriter::new(
+        &vfs,
+        FileId(5),
+        Tree::Rows,
+        TABLE,
+        3,
+        RunOptions {
+            block_bytes: 256,
+            ..RunOptions::default()
+        },
+    )
+    .unwrap();
+    for (s, r) in rows.iter().enumerate() {
+        let value = match (&raw, r) {
+            (Some((i, bytes)), _) if *i == s => Some(bytes.clone()),
+            (_, Some(r)) => Some(encode_row_value(r)),
+            (_, None) => None,
+        };
+        w.push(&row_key(s as u64), Timestamp::new(2), value.as_deref())
+            .unwrap();
+    }
+    let run = w.finish().unwrap();
+    let h = RunHandle::open(&vfs, &run, Tree::Rows, TABLE).unwrap();
+    (vfs, Arc::new(h))
+}
+
+/// The raw bytes of every data block of `h` (contiguous from the 24-byte header).
+fn raw_blocks(vfs: &SimVfs, h: &RunHandle) -> Vec<Vec<u8>> {
+    let data = vfs
+        .open(&file_name(FileId(5), FileKind::Run))
+        .unwrap()
+        .read_all()
+        .unwrap();
+    let mut off = 24;
+    (0..h.block_count())
+        .map(|b| {
+            let len = h.read_block(b).unwrap().encoded_len();
+            let bytes = data[off..off + len].to_vec();
+            off += len;
+            bytes
+        })
+        .collect()
+}
+
+/// Every access of a decoded block: whole values and projected ones; never a panic.
+fn touch(block: &Block) {
+    for i in 0..block.len() {
+        let _ = block.value(i);
+        let _ = block.value_columns(i, &[0]);
+        let _ = block.value_columns(i, &[4, 1, 0]);
+        let _ = block.is_put(i);
+    }
+}
+
+fn rows_strategy() -> impl Strategy<Value = Vec<Option<Row>>> {
+    prop::collection::vec(
+        prop::option::weighted(
+            0.7,
+            (any::<i64>(), "[a-zé]{0,30}", any::<bool>()).prop_map(|(n, s, w)| row(n, &s, w)),
+        ),
+        1..80,
+    )
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 64, ..nexdb_model::seed::proptest_config() })]
+
+    /// Arbitrary bytes, and valid blocks with a byte flipped and the CRC recomputed: decoding
+    /// and every value access return `Ok` or `Err`, never panic.
+    #[test]
+    fn lazy_decoding_is_total(
+        rows in rows_strategy(),
+        junk in prop::collection::vec(any::<u8>(), 0..300),
+        flips in prop::collection::vec((any::<usize>(), any::<u8>()), 1..4),
+    ) {
+        for tree in [Tree::Rows, Tree::Keys] {
+            if let Ok(block) = Block::decode(&junk, tree) {
+                touch(&block);
+            }
+        }
+        let (vfs, h) = write_rows(&rows, None);
+        for mut bytes in raw_blocks(&vfs, &h) {
+            let body = bytes.len() - 4;
+            for (at, x) in &flips {
+                bytes[at % body] ^= x | 1;
+            }
+            let crc = crc32c::crc32c(&bytes[..body]);
+            bytes[body..].copy_from_slice(&crc.to_le_bytes());
+            if let Ok(block) = Block::decode(&bytes, Tree::Rows) {
+                touch(&block);
+            }
+        }
+    }
+
+    /// On valid blocks the projected decode equals the whole decode, before and after the
+    /// whole value was decoded.
+    #[test]
+    fn projected_and_whole_decodes_agree(rows in rows_strategy()) {
+        let (_vfs, h) = write_rows(&rows, None);
+        for b in 0..h.block_count() {
+            let block = h.read_block(b).unwrap();
+            for slots in [vec![0], vec![2, 0], vec![1, 4], vec![]] {
+                for i in 0..block.len() {
+                    let projected = block.value_columns(i, &slots).unwrap();
+                    let whole = block.value(i).unwrap().map(|v| match v {
+                        RunValue::Row(r) => {
+                            slots.iter().map(|s| r.values().get(*s).cloned()).collect()
+                        }
+                        RunValue::Owner(_) => unreachable!("a row block"),
+                    });
+                    prop_assert_eq!(&projected, &whole);
+                    prop_assert_eq!(block.value_columns(i, &slots).unwrap(), whole);
+                }
+            }
+        }
+    }
+}
+
+/// A row-tree value with invalid UTF-8 under a valid block CRC (a writer bug): the block
+/// decodes (its framing is sound), the value fails at access with `StorageCorrupted` naming
+/// the run and the block through `get` and cursors, every time; the projected decode of the
+/// other slots still works, and the cache counts each decode once.
+#[test]
+fn a_corrupt_value_fails_at_access_and_names_its_block() {
+    let rows: Vec<Option<Row>> = (0..30).map(|n| Some(row(n, "zzzz", false))).collect();
+    let mut bad = encode_row_value(&row(7, "zzzz", false));
+    let at = bad.windows(4).position(|w| w == b"zzzz").unwrap();
+    bad[at] = 0xFF; // invalid UTF-8, same length: the framing stays valid
+    let (vfs, h) = write_rows(&rows, Some((7, bad)));
+    let cache = Arc::new(BlockCache::new(1 << 20));
+    let run = h.run().clone();
+    let h = Arc::new(
+        RunHandle::open(&vfs, &run, Tree::Rows, TABLE)
+            .unwrap()
+            .with_cache(cache.clone()),
+    );
+    let key = row_key(7);
+    let corrupt = |e: Error| match e {
+        Error::StorageCorrupted { file, offset, .. } => (file, offset),
+        e => panic!("not StorageCorrupted: {e:?}"),
+    };
+    let (file, offset) = corrupt(h.get(&key, key_hash(&key), Timestamp::new(9)).unwrap_err());
+    assert_eq!(file, file_name(FileId(5), FileKind::Run));
+    assert!(offset >= 24, "a data block's offset, not the file's start");
+    // Every access reports it (the error is kept); other entries read.
+    assert!(h.get(&key, key_hash(&key), Timestamp::new(9)).is_err());
+    let six = row_key(6);
+    assert!(
+        h.get(&six, key_hash(&six), Timestamp::new(9))
+            .unwrap()
+            .is_some()
+    );
+    // A cursor fails when it moves onto the entry.
+    let mut c = RunCursor::seek(h.clone(), Seek::First).unwrap();
+    let mut seen = 0;
+    let err = loop {
+        match c.advance() {
+            Ok(()) if c.entry().is_some() => seen += 1,
+            Ok(()) => panic!("the scan passed the corrupt value"),
+            Err(e) => break e,
+        }
+    };
+    assert_eq!(seen, 6, "entries 1–6 read before the corrupt one");
+    assert_eq!(corrupt(err), (file, offset));
+    // On a fresh decode of the block (the cached one keeps the error of the whole decode),
+    // the projected decode of the integer slot skips the text without a UTF-8 check.
+    let b = (0..h.block_count())
+        .find(|b| {
+            let block = h.read_block(*b).unwrap();
+            (0..block.len()).any(|i| block.key(i) == key)
+        })
+        .unwrap();
+    let block = h.read_block(b).unwrap();
+    let i = (0..block.len()).find(|i| block.key(*i) == key).unwrap();
+    assert_eq!(
+        block.value_columns(i, &[0]).unwrap(),
+        Some(vec![Some(Value::Int64(7))])
+    );
+    assert!(block.value_columns(i, &[1]).is_err());
+    assert!(block.value(i).is_err());
+    // Once the whole decode failed, every access reports that error.
+    assert!(block.value_columns(i, &[0]).is_err());
+    assert!(cache.stats().entry_values_decoded >= 1);
+}
