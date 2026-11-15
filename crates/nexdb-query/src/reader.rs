@@ -2,9 +2,12 @@
 //! access paths of a transaction, each with the transaction's write-set overlay applied.
 
 use nexdb_core::{
-    Batch, ColumnId, IndexDef, IndexId, KeyRange, ProjectionDef, ProjectionId, Result, Row, RowId,
-    TableDef, TableId, Value, ValueRange,
+    Batch, Column, ColumnId, IndexDef, IndexId, KeyRange, ProjectionDef, ProjectionId, Result, Row,
+    RowId, TableDef, TableId, Value, ValueRange,
 };
+
+/// A stream of batches ([`Reader::table_columns`], [`Reader::rows`]).
+pub type Batches<'r> = Box<dyn Iterator<Item = Result<Batch>> + 'r>;
 use nexdb_txn::Txn;
 
 /// A snapshot to query: a read-write or read-only transaction (one type, ADR 0017).
@@ -58,6 +61,52 @@ pub trait Reader {
     fn try_index_scan(&self, i: IndexId, value: &Value, columns: &[ColumnId]) -> Result<Batch> {
         self.index_scan(i, value, columns)
     }
+    /// Phase 21: [`Reader::scan_table_columns`] as a stream of batches in `RowId` order
+    /// (`Txn::table_columns`). Default: the one collected batch.
+    ///
+    /// # Errors
+    ///
+    /// As [`Reader::scan_table_columns`].
+    fn table_columns<'r>(
+        &'r self,
+        t: TableId,
+        columns: &'r [ColumnId],
+        filter: Option<&'r ValueRange>,
+    ) -> Result<Batches<'r>> {
+        Ok(Box::new(std::iter::once(
+            self.scan_table_columns(t, columns, filter),
+        )))
+    }
+    /// Phase 21: every column of the table's definition as a stream of batches in `RowId`
+    /// order (`Txn::rows`). Default: [`Reader::scan`] as one batch.
+    ///
+    /// # Errors
+    ///
+    /// As [`Reader::scan`].
+    fn rows<'r>(&'r self, t: TableId) -> Result<Batches<'r>> {
+        let def = self.table_def(t)?;
+        let rows = self.scan(t)?;
+        Ok(Box::new(std::iter::once(Ok(rows_batch(&def, &rows)))))
+    }
+}
+
+/// `rows` (in `RowId` order) as a batch of every column of `def`, as `Row::slot` reads them.
+pub(crate) fn rows_batch(def: &TableDef, rows: &[(RowId, Row)]) -> Batch {
+    let ids: Vec<ColumnId> = (0..def.columns.len())
+        .map(|c| ColumnId::new(u16::try_from(c).expect("column count fits u16")))
+        .collect();
+    let mut columns: Vec<Column> = ids
+        .iter()
+        .map(|c| Column::with_capacity(def.columns[c.index()].data_type, rows.len()))
+        .collect();
+    let mut row_ids = Vec::with_capacity(rows.len());
+    for (id, row) in rows {
+        row_ids.push(*id);
+        for (col, c) in columns.iter_mut().zip(&ids) {
+            col.push(row.slot(def, *c));
+        }
+    }
+    Batch { row_ids, columns }
 }
 
 impl Reader for Txn<'_> {
@@ -117,5 +166,16 @@ impl Reader for Txn<'_> {
     }
     fn try_index_scan(&self, i: IndexId, value: &Value, columns: &[ColumnId]) -> Result<Batch> {
         Txn::try_index_scan(self, i, value, columns)
+    }
+    fn table_columns<'r>(
+        &'r self,
+        t: TableId,
+        columns: &'r [ColumnId],
+        filter: Option<&'r ValueRange>,
+    ) -> Result<Batches<'r>> {
+        Ok(Box::new(Txn::table_columns(self, t, columns, filter)?))
+    }
+    fn rows<'r>(&'r self, t: TableId) -> Result<Batches<'r>> {
+        Ok(Box::new(Txn::rows(self, t)?))
     }
 }
