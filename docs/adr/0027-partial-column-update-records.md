@@ -1,6 +1,7 @@
 # 0027. Partial-column update records
 
-- **Status:** Proposed
+- **Status:** Accepted (2026-11-15, with the Phase 22 spec after two agent review rounds;
+  agent judgment under the P2 delegation)
 - **Date:** 2026-11-15
 - **Phase / spec:** [phase-22-keys-and-types](../specs/phase-22-keys-and-types.md)
 - **Related:** ADR 0002 (logical WAL), 0005 (first-committer-wins), 0016 (synchronous

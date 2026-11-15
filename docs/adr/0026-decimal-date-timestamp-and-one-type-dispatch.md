@@ -1,6 +1,7 @@
 # 0026. Decimal, date and timestamp types, and one type-dispatch point
 
-- **Status:** Proposed
+- **Status:** Accepted (2026-11-15, with the Phase 22 spec after two agent review rounds;
+  agent judgment under the P2 delegation)
 - **Date:** 2026-11-15
 - **Phase / spec:** [phase-22-keys-and-types](../specs/phase-22-keys-and-types.md)
 - **Related:** extends ADR 0010 (P0 data types; its rules stay for the five P0 types); ADR 0009
