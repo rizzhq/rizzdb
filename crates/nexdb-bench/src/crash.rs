@@ -74,6 +74,13 @@ pub struct CrashStats {
     pub recoveries_loading: usize,
     /// Representations loaded at those recoveries.
     pub representations_loaded: usize,
+    /// Phase 20: commits acknowledged as `Durability::Async`.
+    pub async_commits: usize,
+    /// Phase 20: recoveries below the last acknowledged commit (acknowledged `Async` commits
+    /// lost, only together with every later one).
+    pub async_lost: usize,
+    /// Phase 20: recoveries that found a torn group (valid frames after the tear).
+    pub torn_groups: usize,
 }
 
 /// Shadow states at the `written_at` of persisted files the validator's history no longer
@@ -398,6 +405,41 @@ pub fn crash_loop(rows: i64, iterations: usize, seed: u64) -> CrashStats {
 ///
 /// On any recovery or content divergence.
 pub fn crash_loop_with(rows: i64, iterations: usize, seed: u64, storage: RowStorage) -> CrashStats {
+    crash_loop_durability(rows, iterations, seed, storage, 0.0)
+}
+
+/// Acknowledged commits not yet known durable (Phase 20): folded into the contents once
+/// `durable_ts` covers them; after a crash the recovered prefix decides how many apply.
+#[derive(Default)]
+struct Unsynced(Vec<Commit>);
+
+impl Unsynced {
+    /// Moves the commits at or below `durable` into `contents`.
+    fn fold(&mut self, contents: &mut Contents, durable: Timestamp) {
+        let n = self.0.iter().take_while(|c| c.ts <= durable).count();
+        for c in self.0.drain(..n) {
+            apply(contents, &c.changes);
+        }
+    }
+}
+
+/// [`crash_loop_with`] where each driver commit is `Durability::Async` with probability
+/// `async_ratio` (Phase 20 exit criterion 3): a recovery lands on a prefix `k` of the commit
+/// order between the last commit known durable (every acknowledged `Sync` commit included) and
+/// the last acknowledged one (or the in-flight one), and the contents equal that prefix's.
+/// Unsynced `Async` frames make torn groups (several unsynced frames in the last segment).
+///
+/// # Panics
+///
+/// On any recovery or content divergence.
+#[allow(clippy::too_many_lines)]
+pub fn crash_loop_durability(
+    rows: i64,
+    iterations: usize,
+    seed: u64,
+    storage: RowStorage,
+    async_ratio: f64,
+) -> CrashStats {
     let lsm = storage.is_lsm();
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
     let zipf = Zipf::default();
@@ -421,6 +463,7 @@ pub fn crash_loop_with(rows: i64, iterations: usize, seed: u64, storage: RowStor
         vfs.halt_after(rng.random_range(20..budget));
         let mut acknowledged = engine.visible_ts();
         let mut in_flight: Option<Commit> = None;
+        let mut unsynced = Unsynced::default();
         'run: loop {
             if rng.random_bool(0.05) {
                 engine.maintain();
@@ -466,10 +509,11 @@ pub fn crash_loop_with(rows: i64, iterations: usize, seed: u64, storage: RowStor
                 for commit in interleaved.acknowledged {
                     assert_eq!(commit.ts, acknowledged.next(), "dense commits");
                     acknowledged = commit.ts;
-                    apply(&mut contents, &commit.changes);
+                    unsynced.0.push(commit);
                     stats.commits += 1;
                     stats.interleaved_commits += 1;
                 }
+                unsynced.fold(&mut contents, engine.durable_ts());
                 if let Some(commit) = interleaved.in_flight {
                     stats.unknown_outcomes += 1;
                     in_flight = Some(commit);
@@ -545,6 +589,12 @@ pub fn crash_loop_with(rows: i64, iterations: usize, seed: u64, storage: RowStor
             if changes.is_empty() {
                 continue;
             }
+            let durability = if async_ratio > 0.0 && rng.random_bool(async_ratio) {
+                nexdb_txn::Durability::Async
+            } else {
+                nexdb_txn::Durability::Sync
+            };
+            tx.set_durability(durability);
             let committed = tx.commit();
             if lsm && !engine.poisoned() {
                 check_installs(&engine, &vfs, &mut validator, &mut checked, &mut stats);
@@ -553,8 +603,17 @@ pub fn crash_loop_with(rows: i64, iterations: usize, seed: u64, storage: RowStor
                 Ok(Some(ts)) => {
                     assert_eq!(ts, acknowledged.next(), "dense commits");
                     acknowledged = ts;
-                    apply(&mut contents, &changes);
+                    unsynced.0.push(Commit { ts, changes });
+                    unsynced.fold(&mut contents, engine.durable_ts());
                     stats.commits += 1;
+                    if durability == nexdb_txn::Durability::Async {
+                        stats.async_commits += 1;
+                    } else {
+                        assert!(
+                            engine.durable_ts() >= ts,
+                            "an acknowledged Sync commit is durable"
+                        );
+                    }
                 }
                 // The write set's net effect was empty (an insert deleted again): nothing was
                 // committed.
@@ -575,6 +634,9 @@ pub fn crash_loop_with(rows: i64, iterations: usize, seed: u64, storage: RowStor
             }
         }
         validator.drain();
+        // Everything at or below `durable_ts` survives the crash.
+        let durable = engine.durable_ts();
+        unsynced.fold(&mut contents, durable);
         // Kept until the recovery's re-persist is checked: a file the crashed manifest names
         // may have a `written_at` only this history covers.
         let previous = validator;
@@ -586,6 +648,21 @@ pub fn crash_loop_with(rows: i64, iterations: usize, seed: u64, storage: RowStor
         // Phase 14 (code review of item 5b, L2): no checkpoint fell back for a derived
         // entry it could not build (an engine bug the release fallback would hide).
         assert_eq!(engine.checkpoint_stats().derived_mismatches, 0);
+        if std::env::var("NEXDB_DEBUG_CRASH").is_ok() {
+            let m = engine.current_manifest();
+            eprintln!(
+                "DEBUG before crash: assigned {} durable {} visible {} poisoned {} manifest {} tables {:?}",
+                engine.assigned_ts(),
+                engine.durable_ts(),
+                engine.visible_ts(),
+                engine.poisoned(),
+                m.n,
+                m.tables
+                    .iter()
+                    .map(|(t, c)| (*t, c.replay_from()))
+                    .collect::<Vec<_>>()
+            );
+        }
         drop(engine);
         vfs = vfs.crash(rng.random());
         let persisted = persisted_entries(&vfs);
@@ -636,9 +713,30 @@ pub fn crash_loop_with(rows: i64, iterations: usize, seed: u64, storage: RowStor
         );
         drop(previous);
         checked = engine.current_manifest().n;
-        if recovered == acknowledged {
+        if engine.recovery_report().lost_after_tear > 0 {
+            stats.torn_groups += 1;
+        }
+        assert!(
+            recovered >= durable,
+            "recovered {recovered} below durable_ts {durable}"
+        );
+        if recovered < acknowledged {
+            // Acknowledged `Async` commits after the prefix are lost (and the in-flight one).
+            let kept = unsynced.0.iter().take_while(|c| c.ts <= recovered).count();
+            assert_eq!(
+                unsynced.0.get(kept).map(|c| c.ts),
+                Some(recovered.next()),
+                "recovered {recovered}: the unsynced commits are dense from durable_ts {durable}"
+            );
+            for c in &unsynced.0[..kept] {
+                apply(&mut contents, &c.changes);
+            }
+            stats.async_lost += 1;
+        } else if recovered == acknowledged {
+            unsynced.fold(&mut contents, recovered);
             stats.at_acknowledged += 1;
         } else {
+            unsynced.fold(&mut contents, acknowledged);
             let commit = in_flight
                 .take()
                 .unwrap_or_else(|| panic!("recovered {recovered}, acknowledged {acknowledged}"));

@@ -1,6 +1,7 @@
 //! Phase 7 exit criterion 3 at CI scale: deterministic crash/recover/continue cycles.
 
-use nexdb_bench::crash::{crash_loop, crash_loop_with};
+use nexdb_bench::crash::{CrashStats, crash_loop, crash_loop_durability, crash_loop_with};
+use nexdb_model::seed;
 
 /// Observed 2026-11-03 (Phase 13b item 7, seed 10): 7 recoveries at `A`, 1 at `A + 1`, 7
 /// checkpoints, 579 installed LSM components checked. Work item 9 (checkpoints keep small
@@ -85,4 +86,110 @@ fn crash_loop_recovers_every_time_with_column_tables() {
     assert_eq!(stats.iterations, 4);
     assert!(stats.flushes > 0, "{stats:?}");
     assert!(stats.lsm_components_checked >= 4, "{stats:?}");
+}
+
+/// Phase 20 exit criterion 4 (the crash loop with durability modes): half of the driver's
+/// commits are `Async`, so the WAL holds several unsynced frames when the halt hits (inside an
+/// append, a leader's sync or a drain's sync, or between them and the publish); every
+/// recovery opens (a torn group recovers its prefix, never `WalCorrupted`) and lands between
+/// the last commit known durable (every acknowledged `Sync` commit) and the last acknowledged
+/// one, with the contents of that prefix. Checkpoints after `Async` commits sync them first
+/// (the drain), so a crash after one opens. `seeds` small loops per storage, or
+/// `NEXDB_CRASH_SEEDS` of them (the spec's campaign: 200 per storage, run in release builds;
+/// the debug defaults keep CI short).
+fn async_crash_loops(storage: nexdb_txn::RowStorage, seeds: usize) -> CrashStats {
+    let seeds = std::env::var("NEXDB_CRASH_SEEDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(seeds);
+    let mut total = CrashStats::default();
+    seed::for_each_seed(seeds, |s| {
+        let stats = crash_loop_durability(300, 2, s, storage, 0.5);
+        assert_eq!(stats.iterations, 2);
+        total.iterations += stats.iterations;
+        total.commits += stats.commits;
+        total.async_commits += stats.async_commits;
+        total.async_lost += stats.async_lost;
+        total.torn_groups += stats.torn_groups;
+        total.with_in_flight += stats.with_in_flight;
+        total.at_acknowledged += stats.at_acknowledged;
+        total.checkpoints += stats.checkpoints;
+    });
+    eprintln!("{storage:?}: {total:#?}");
+    if seed::env_seed().is_none() {
+        assert!(total.async_commits > 0 && total.async_lost > 0, "{total:?}");
+        // LSM freezes drain (and sync) often, so its unsynced groups are short: the torn
+        // groups are asserted on reference storage.
+        if !storage.is_lsm() {
+            assert!(
+                total.torn_groups > 0,
+                "a torn group was recovered: {total:?}"
+            );
+        }
+        assert!(total.checkpoints > 0, "{total:?}");
+    }
+    total
+}
+
+#[test]
+fn async_crash_loops_recover_a_prefix_on_reference_storage() {
+    async_crash_loops(nexdb_txn::RowStorage::Reference, 40);
+}
+
+#[test]
+fn async_crash_loops_recover_a_prefix_on_lsm_storage() {
+    async_crash_loops(nexdb_txn::RowStorage::Lsm, 8);
+}
+
+/// Phase 20: an `Async` commit, then a checkpoint, then a crash before any other sync: the
+/// checkpoint's drain synced the commit (nothing persisted covers a timestamp above
+/// `durable_ts`), so the database opens with it.
+#[test]
+fn async_commit_then_checkpoint_then_crash_opens() {
+    use nexdb_core::{ColumnDef, ColumnId, DataType, Row, TableDefInput, Value};
+    use nexdb_txn::{Durability, Engine, EngineConfig};
+    use std::sync::Arc;
+    for storage in [nexdb_txn::RowStorage::Reference, nexdb_txn::RowStorage::Lsm] {
+        let vfs = nexdb_log::SimVfs::new(5);
+        let config = || EngineConfig {
+            row_storage: storage,
+            ..EngineConfig::default()
+        };
+        let engine = Engine::create(Arc::new(vfs.clone()), config()).unwrap();
+        let (t, _) = engine
+            .create_table(TableDefInput {
+                name: "t".to_owned(),
+                columns: vec![ColumnDef {
+                    name: "k".to_owned(),
+                    data_type: DataType::Int64,
+                    nullable: false,
+                }],
+                primary_key: ColumnId::ZERO,
+            })
+            .unwrap();
+        let mut last = None;
+        for k in 0..5 {
+            let mut tx = engine.begin();
+            tx.set_durability(Durability::Async);
+            tx.insert(t, Row::new(vec![Value::Int64(k)])).unwrap();
+            last = tx.commit().unwrap();
+        }
+        let last = last.unwrap();
+        assert!(
+            engine.durable_ts() < last,
+            "{storage:?}: nothing synced the Async commits"
+        );
+        engine.checkpoint().unwrap();
+        assert_eq!(
+            engine.durable_ts(),
+            last,
+            "the checkpoint's drain synced them"
+        );
+        drop(engine);
+        for seed in 0..10 {
+            let recovered = Engine::open(Arc::new(vfs.crash(seed)), config()).unwrap();
+            assert_eq!(recovered.visible_ts(), last, "{storage:?} seed {seed}");
+            assert_eq!(recovered.begin().scan(t).unwrap().len(), 5);
+        }
+    }
 }

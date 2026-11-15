@@ -297,7 +297,17 @@ pub(crate) struct LsmEnv {
     /// and installs record positions from it, and a checkpoint freezes a memtable once its table
     /// holds back half of `checkpoint_wal_bytes` (work item 9).
     pub wal: std::sync::OnceLock<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    /// Phase 20 (ADR 0023 decision 3's rule: nothing persisted may cover a timestamp above
+    /// `durable_ts`): makes every commit up to a timestamp durable (`Engine::sync` of the
+    /// engine that owns this environment), set once the engine starts. A memtable frozen by
+    /// an apply at an `Async` commit's timestamp is flushed with that timestamp as its
+    /// table's `replay_from`, so the flush first makes it durable. Unset (recovery, tests):
+    /// everything is durable already.
+    pub durable: std::sync::OnceLock<DurableHook>,
 }
+
+/// [`LsmEnv::durable`]: makes every commit up to a timestamp durable.
+pub(crate) type DurableHook = std::sync::Arc<dyn Fn(Timestamp) -> Result<()> + Send + Sync>;
 
 impl std::fmt::Debug for LsmEnv {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -346,7 +356,14 @@ impl LsmEnv {
             progress: std::sync::Arc::default(),
             counters,
             wal: std::sync::OnceLock::new(),
+            durable: std::sync::OnceLock::new(),
         })
+    }
+
+    /// Makes every commit up to `ts` durable before something persisted covers it
+    /// ([`LsmEnv::durable`]).
+    fn make_durable(&self, ts: Timestamp) -> Result<()> {
+        self.durable.get().map_or(Ok(()), |hook| hook(ts))
     }
 
     /// WAL bytes appended since the engine's WAL was opened (0 before, during replay).
@@ -1563,6 +1580,12 @@ impl LsmAuthority {
         }
         if state.job.is_none() {
             let origin = if self.storage.load(Ordering::Acquire) {
+                // Phase 20: the install raises `replay_from` to `freeze_ts`, which an apply
+                // freeze may have taken at a not yet durable `Async` commit.
+                if let Err(e) = self.env.make_durable(f.freeze_ts) {
+                    self.flush_failed(state);
+                    return Err(e);
+                }
                 Origin::Flush
             } else {
                 Origin::Spill

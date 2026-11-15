@@ -806,3 +806,87 @@ fn a_failed_validation_is_validate_time_in_the_anatomy() {
         "{hold:?}"
     );
 }
+
+/// Phase 20 (ADR 0023 decisions 1 and 4): an `Async` commit returns visible (read-your-writes)
+/// but possibly not durable; `assigned_ts` covers it; `Engine::sync` makes it durable and
+/// returns `durable_ts`; a `Sync` commit returns durable; DDL drains.
+#[test]
+fn async_commits_are_visible_and_sync_makes_them_durable() {
+    let vfs = SimVfs::new(1);
+    let e = Engine::create(Arc::new(vfs.clone()), config()).unwrap();
+    let (t, created) = e.create_table(kv("t")).unwrap();
+    assert_eq!((e.assigned_ts(), e.durable_ts()), (created, created));
+    let mut tx = e.begin();
+    assert_eq!(tx.durability(), nexdb_txn::Durability::Sync, "the default");
+    tx.set_durability(nexdb_txn::Durability::Async);
+    tx.insert(t, row(1, "a")).unwrap();
+    let ts = tx.commit().unwrap().unwrap();
+    assert_eq!((e.visible_ts(), e.assigned_ts()), (ts, ts));
+    assert!(e.durable_ts() < ts, "an Async commit alone is not synced");
+    assert!(e.begin().get_by_pk(t, &Value::Int64(1)).unwrap().is_some());
+    // A crash now may lose it, never the table.
+    let crashed = Engine::open(Arc::new(vfs.crash(3)), config()).unwrap();
+    assert!(crashed.visible_ts() == created || crashed.visible_ts() == ts);
+    drop(crashed);
+    assert_eq!(e.sync(), Ok(ts));
+    assert_eq!(e.durable_ts(), ts);
+    assert_eq!(e.sync(), Ok(ts), "nothing more to sync");
+    for seed in 0..10 {
+        let recovered = Engine::open(Arc::new(vfs.crash(seed)), config()).unwrap();
+        assert_eq!(
+            recovered.visible_ts(),
+            ts,
+            "durable after sync, seed {seed}"
+        );
+    }
+    // An Async commit, then a Sync one: both durable when the Sync one returns.
+    let mut tx = e.begin();
+    tx.set_durability(nexdb_txn::Durability::Async);
+    tx.insert(t, row(2, "b")).unwrap();
+    tx.commit().unwrap();
+    let mut tx = e.begin();
+    tx.insert(t, row(3, "c")).unwrap();
+    let ts = tx.commit().unwrap().unwrap();
+    assert_eq!(e.durable_ts(), ts);
+    // DDL drains: an Async commit before it is durable once the DDL returns.
+    let mut tx = e.begin();
+    tx.set_durability(nexdb_txn::Durability::Async);
+    tx.insert(t, row(4, "d")).unwrap();
+    tx.commit().unwrap();
+    let (_, ddl) = e.create_table(kv("u")).unwrap();
+    assert_eq!(
+        (e.durable_ts(), e.visible_ts(), e.assigned_ts()),
+        (ddl, ddl, ddl)
+    );
+}
+
+/// Phase 20 (ADR 0023 decisions 2.3 and 6): a failed sync poisons; the commit's outcome is
+/// unknown (its record is in the WAL), `durable_ts` never rises again, `Engine::sync` and later
+/// commits fail, and recovery opens.
+#[test]
+fn a_failed_sync_poisons_and_freezes_durable_ts() {
+    let vfs = SimVfs::new(2);
+    let e = Engine::create(Arc::new(vfs.clone()), config()).unwrap();
+    let (t, _) = e.create_table(kv("t")).unwrap();
+    let mut tx = e.begin();
+    tx.set_durability(nexdb_txn::Durability::Async);
+    tx.insert(t, row(1, "a")).unwrap();
+    let async_ts = tx.commit().unwrap().unwrap();
+    let durable = e.durable_ts();
+    vfs.fail_syncs(1.0);
+    let mut tx = e.begin();
+    tx.insert(t, row(2, "b")).unwrap();
+    assert_eq!(tx.commit(), Err(Error::CommitOutcomeUnknown));
+    assert!(e.poisoned());
+    vfs.clear_faults();
+    assert_eq!(e.durable_ts(), durable, "frozen");
+    assert!(e.sync().is_err());
+    let mut tx = e.begin();
+    tx.insert(t, row(3, "c")).unwrap();
+    assert_eq!(tx.commit(), Err(Error::Poisoned));
+    assert_eq!(e.durable_ts(), durable);
+    drop(e);
+    let recovered = Engine::open(Arc::new(vfs.crash(1)), config()).unwrap();
+    assert!(recovered.visible_ts() >= durable);
+    assert!(recovered.visible_ts() <= async_ts.next());
+}
