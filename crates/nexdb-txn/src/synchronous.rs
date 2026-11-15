@@ -42,7 +42,8 @@ pub(crate) trait SyncWriter: Send {
         self.apply_private(record);
         self.publish(locks, retired);
     }
-    /// Advances coverage (`applied.store`, Release) after every commit.
+    /// Raises `applied` (Release) after the writer applied the commit at `ts` (Phase 21 P1a:
+    /// only commits that touch its table; `applied` is a catch-up position, not a read bound).
     fn advance(&self, ts: Timestamp) {
         self.control().advance(ts);
     }
@@ -329,8 +330,9 @@ impl SyncReps {
     }
 
     /// Step 3 of `Txn::publish`: applies `record` to every writer whose table it touches,
-    /// each under `catch_unwind` (an unwind disconnects only that representation), then
-    /// advances every attached writer's coverage to the record's `commit_ts`.
+    /// each under `catch_unwind` (an unwind disconnects only that representation), and raises
+    /// each of their `applied` to the record's `commit_ts`. Writers of other tables are not
+    /// called (Phase 21 P1a, ADR 0024 decision 5): their coverage upper bound is `visible_ts`.
     #[allow(clippy::disallowed_methods)] // measurement only (Phase 10 spec, "Clock seam")
     pub fn apply(&mut self, record: &Record, locks: &LockStats, stats: &SyncStats) {
         let ts = record.commit_ts();
@@ -361,6 +363,8 @@ impl SyncReps {
             }
             if applied.is_err() {
                 failed.push(*rep);
+            } else {
+                writer.advance(ts);
             }
         }
         for rep in failed {
@@ -371,15 +375,6 @@ impl SyncReps {
                     .disconnects
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
-        }
-        self.advance(ts);
-    }
-
-    /// Advances every attached writer's coverage to `ts` (unrelated commits and DDL advance
-    /// coverage without a new root).
-    pub fn advance(&self, ts: Timestamp) {
-        for writer in self.writers.values() {
-            writer.advance(ts);
         }
     }
 
@@ -718,22 +713,25 @@ mod tests {
         s.covered(&e.locks, ts).unwrap().at(ts)
     }
 
-    /// Applies in commit order; `applied` advances with unrelated commits and DDL; every fresh
-    /// snapshot is covered without waiting.
+    /// Applies in commit order; `applied` rises only with the commits that touch its table
+    /// (Phase 21 P1a: no dense advance for unrelated commits and DDL); every fresh snapshot is
+    /// covered without waiting.
     #[test]
-    fn applies_in_commit_order_and_advances_on_every_commit() {
+    fn applies_in_commit_order_and_advances_only_with_its_table() {
         let e = engine(EngineConfig::default());
         let s = attach(&e, rep(0), A);
+        let attached = s.applied();
         let mut expected = Vec::new();
+        let mut last = attached;
         for i in 0..6 {
-            let ts = if i % 2 == 0 {
+            if i % 2 == 0 {
                 let ts = put(&e, A, i);
                 expected.push((ts, u64::try_from(i / 2).unwrap()));
-                ts
+                last = ts;
             } else {
-                put(&e, B, i)
-            };
-            assert_eq!(s.applied(), ts, "advanced by every commit");
+                put(&e, B, i);
+            }
+            assert_eq!(s.applied(), last, "raised only by commits to its table");
             let snapshot = e.begin_read_only().snapshot().read_ts;
             assert_eq!(
                 entries(&e, &s, snapshot),
@@ -741,12 +739,10 @@ mod tests {
                 "fresh snapshot covered"
             );
         }
-        let (_, ddl) = e.create_table(table("c")).unwrap();
-        assert_eq!(s.applied(), ddl, "create_table advances coverage");
-        let (_, ddl) = e.create_projection("p", B, vec![ColumnId::ZERO]).unwrap();
-        assert_eq!(s.applied(), ddl, "create_projection advances coverage");
+        e.create_table(table("c")).unwrap();
+        e.create_projection("p", B, vec![ColumnId::ZERO]).unwrap();
         let (_, ddl) = e.create_index("i", B, ColumnId::ZERO).unwrap();
-        assert_eq!(s.applied(), ddl, "create_index advances coverage");
+        assert_eq!(s.applied(), last, "DDL applies no writer");
         let snapshot = e.begin_read_only().snapshot().read_ts;
         assert_eq!(snapshot, ddl);
         assert_eq!(
@@ -757,14 +753,18 @@ mod tests {
         assert_eq!(s.lifecycle(), Lifecycle::Attached);
         // An older snapshot sees exactly the commits at or below it.
         assert_eq!(entries(&e, &s, expected[1].0), expected[..2].to_vec());
-        assert_eq!(
-            s.covered(&e.locks, ddl.next()).err(),
-            Some(Some(nexdb_core::SnapshotInterval {
-                lower: s.covered(&e.locks, ddl).unwrap().lower,
-                upper: ddl
-            })),
-            "a future snapshot is not covered"
-        );
+        // Below the lower bound nothing is covered.
+        let lower = s.covered(&e.locks, ddl).unwrap().lower;
+        if lower > Timestamp::ZERO {
+            assert_eq!(
+                s.covered(&e.locks, Timestamp::new(lower.get() - 1)).err(),
+                Some(Some(nexdb_core::SnapshotInterval {
+                    lower,
+                    upper: last.max(lower)
+                })),
+                "a snapshot below the lower bound is not covered"
+            );
+        }
     }
 
     /// A panic in one writer's apply disconnects only it: the commit is durable and visible,
@@ -971,8 +971,8 @@ mod loom_tests {
         });
     }
 
-    /// The apply of commit 2 fails (a panic) and disconnects: a reader at 2 is never covered;
-    /// a reader at 1 gets the exact answer or `NotCovered`. Fails if `applied` is stored before
+    /// The apply of commit 2 fails (a panic) and disconnects: a reader at 2 (after loading
+    /// `visible_ts = 2`) is never covered; a reader at 1 gets the exact answer or `NotCovered`. Fails if `applied` is stored before
     /// the apply's result is known (checked by hand).
     #[test]
     fn loom_disconnect_never_claims_coverage() {
@@ -993,7 +993,10 @@ mod loom_tests {
                 }
                 Err(_) => {}
             }
-            if let Ok(root) = shared.covered(&locks, Timestamp::new(2)) {
+            // Phase 21 P1a: a reader asks at 2 only once it loaded `visible_ts >= 2`.
+            if visible.load(Ordering::Acquire) >= 2
+                && let Ok(root) = shared.covered(&locks, Timestamp::new(2))
+            {
                 panic!(
                     "covered at the failed commit: {:?}",
                     root.at(Timestamp::new(2))

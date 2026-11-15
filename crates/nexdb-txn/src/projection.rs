@@ -926,10 +926,11 @@ impl EngineInner {
         read(&self.projections).get(&p).cloned()
     }
 
-    /// A projection's coverage `[lower, applied]` while attached (`None` inside otherwise);
+    /// A projection's coverage `[lower, visible_ts]` while attached (`None` inside otherwise);
     /// `None` for an unknown projection.
     pub(crate) fn projection_interval(&self, p: ProjectionId) -> Option<Option<SnapshotInterval>> {
-        Some(self.projection_state(p)?.rep.coverage(&self.locks))
+        let visible = self.visible_ts();
+        Some(self.projection_state(p)?.rep.coverage(&self.locks, visible))
     }
 
     /// Sorted runs and unsealed tail entries of a projection's delta log (measurements; `(0,

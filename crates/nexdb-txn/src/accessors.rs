@@ -54,7 +54,7 @@ impl EngineInner {
         Ok((pin.ts(), pin, sub))
     }
 
-    /// A projection's current coverage `[lower, applied]` (`None` while not attached).
+    /// A projection's current coverage `[lower, visible_ts]` (`None` while not attached).
     pub fn projection_coverage(&self, p: ProjectionId) -> Option<nexdb_core::SnapshotInterval> {
         self.projection_interval(p)?
     }
@@ -83,7 +83,18 @@ impl EngineInner {
 
     /// An index's current coverage (`None` while not built).
     pub fn index_coverage(&self, i: IndexId) -> Option<nexdb_core::SnapshotInterval> {
-        self.index_state(i)?.coverage(&self.locks)
+        let visible = self.visible_ts();
+        self.index_state(i)?.coverage(&self.locks, visible)
+    }
+
+    /// **Test only:** the last commit a representation's writer applied (its catch-up
+    /// position; Phase 21: not a read bound). `None` for an unknown representation.
+    #[doc(hidden)]
+    pub fn rep_applied(&self, rep: crate::RepId) -> Option<Timestamp> {
+        match rep {
+            crate::RepId::Projection(p) => Some(self.projection_state(p)?.rep.applied()),
+            crate::RepId::Index(i) => Some(self.index_state(i)?.rep.applied()),
+        }
     }
 
     /// An index's lifecycle state (Phase 11: synchronous).
