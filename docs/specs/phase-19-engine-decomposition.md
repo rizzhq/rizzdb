@@ -151,10 +151,10 @@ None.
 
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
-| 1 | Stop reading format 1, manifest v1 and P0; move `MirroredDurable` to test support | Exit 1, 2; refusal tests | — | Pending | |
-| 2 | `TestHooks` | Exit 4 | — | Pending | |
-| 3 | Split `lib.rs` | Exit 3 | 1, 2 | Pending | |
-| 4 | Verification | Exit 5 | 3 | Pending | |
+| 1 | Stop reading format 1, manifest v1 and P0; move `MirroredDurable` to test support | Exit 1, 2; refusal tests | — | Implemented | `f8677dd` |
+| 2 | `TestHooks` | Exit 4 | — | Implemented | `79a93c4` |
+| 3 | Split `lib.rs` | Exit 3 | 1, 2 | Implemented | `4e6601b..d51fd42` |
+| 4 | Verification | Exit 5 | 3 | Implemented | the `Work-Item: phase-19/4` commit (notes below) |
 
 ## Implementation notes
 
@@ -218,6 +218,84 @@ None.
    commit after the simulated halt waits in LSM write admission in slices until storage
    progresses) and is killed by nextest's slow-test termination in a full run. It behaves the
    same at `c8873ea` (passes after 660 s).
+
+### Item 3 (`lib.rs` split)
+
+1. **Result.** `lib.rs` is 587 lines, 579 of them non-test (target ≤ 1 200). New modules:
+   `config.rs` 238, `open.rs` 450, `accessors.rs` 247, `ddl.rs` 449,
+   `checkpoint_capture.rs` 796, `maintenance.rs` 370, `retention.rs` 152, `lsm_control.rs`
+   136, `stats.rs` 107; tests `lib_tests.rs` 507 and `checkpoint_capture_tests.rs` 208.
+2. **Tests keep their names** (exit 5's `nextest list` equality wins over "the tests move
+   with the code they test"): `mod tests` moves to `lib_tests.rs` and `mod derived_tests`
+   (the install's derived-entry rules) to `checkpoint_capture_tests.rs`, both declared at the
+   crate root with `#[path]`, as `index_file.rs` does. The functions they call across the
+   new boundary (`check_full_state_file`, `derived_entry`, `check_derived_file`) became
+   `pub(crate)` and are imported by path; names only the tests used are imported in the test
+   modules.
+3. **Placement where the table is ambiguous.** `from_parts` is in `open.rs` (per the table;
+   `lib.rs` keeps `Engine::start`/`create`/`open`, the `EngineInner` struct and the commit
+   sections); the two component error helpers (`component_mismatch`, `lsm_unsupported`) moved
+   with the authority constructors. `RetentionStats` and `RetentionCounters` are in
+   `retention.rs`; `RetentionBudget` in `config.rs`. Coverage, lifecycle, stats, delta and
+   dirty-set accessors of projections and indexes are in `accessors.rs`; rebuilds,
+   `rewrite_projection`, `compact`, the waits and the per-representation task helpers in
+   `maintenance.rs`. `rep_persist` stayed with the capture, `table_last_mutation`,
+   `wal_segment_size` and `sync_stats` went to `stats.rs`. `visible_ts`, `poisoned`,
+   `recovery_report`, `clock`, `work_batch` and the authority lookups stay in `lib.rs`.
+4. **Visibility.** Items moved out of the crate root are re-exported from `lib.rs` under
+   their old paths (`pub use` for public ones such as `RepresentationBytes`,
+   `RetentionStats`, `CaptureProbe`, `CheckpointHook` and the config types; `pub(crate) use`
+   for `EngineSource`, `CaptureProbeCell`, `CapturedTable`, `CheckpointCapture`,
+   `CheckpointKind`, `write_and_install`, `RetentionCounters`). Widened to `pub(crate)`, each
+   because another module or a test file uses it: the types `CheckpointKind`,
+   `CaptureProbeCell`, `RetentionCounters` and its field `cancelled_compactions`; the
+   functions `component_mismatch`, `lsm_unsupported`, `derived_entry`, `check_derived_file`,
+   `check_full_state_file`; the methods `add_rep`, `rep_ids`, `rep_mutex`, `spawn_task`,
+   `stop_tasks`.
+5. **Check.** Comparing the multiset of code lines (imports, blanks and visibility
+   qualifiers ignored) of `lib.rs` at `79a93c4` with the split files shows only the module
+   declarations, the new `impl EngineInner {` wrappers and one doc link
+   (`[SimClock](crate::SimClock)`).
+
+### Item 4 (verification)
+
+1. **Definition of done** at `d51fd42`: `fmt`, `clippy -D warnings`, `check-disallowed`,
+   `nextest` (836 passed, 1 skipped), doctests, loom (`nexdb-txn`, `nexdb-column`,
+   `nexdb-lsm`: 32 passed), `cargo doc -D warnings` and `NEXDB_LSM_TINY=1 nextest` (836
+   passed) all pass.
+2. **`cargo nextest list --workspace`**, `c8873ea` (840 tests) against `d51fd42` (836): only
+   these differ; the list is unchanged by items 2 and 3.
+
+   Deleted (each tested the removed P0 upgrade or P0 reading):
+
+   | Test | Legacy feature |
+   | --- | --- |
+   | `nexdb-log checkpoint::v2_tests::upgrade_mode_writes_no_manifest_and_deletes_nothing_before_the_repersist` | `Checkpointer::upgrading` (unleased ids, no deletion before the re-persist) |
+   | `nexdb-log checkpoint::v2_tests::p0_checkpoints_load_and_corruption_is_detected` | the P0 checkpoint loader (`load_checkpoint`) |
+   | `nexdb-log wal::tests::p0_database_opens_and_continues_in_format_2` | replay of a WAL format 1 database and continuation in format 2 |
+   | `nexdb-log::recovery_v2 a_p0_database_is_upgraded` | the log-level upgrade (synthesized manifest, re-persist, P0 files deleted) |
+   | `nexdb-log::recovery_v2 upgrade_crash_at_every_operation` | crashes during the upgrading recovery |
+   | `nexdb-txn::recovery_v2 p0_databases_upgrade_through_the_engine` | the engine upgrade of both P0 shapes |
+   | `nexdb-txn::recovery_v2 p0_database_upgrades_and_mixes_with_new_tables` | an upgraded database with new tables beside the upgraded ones |
+   | `nexdb-txn::recovery_v2 upgrade_crash_at_every_operation_through_the_engine` | crashes during the engine's upgrading recovery |
+
+   Added (refusal tests; each asserts that every file is still there, with its content):
+   `nexdb-log::recovery_v2 open_and_create_refuse_a_v1_manifest`,
+   `nexdb-log::recovery_v2 open_and_create_refuse_a_p0_checkpoint`,
+   `nexdb-log::recovery_v2 open_and_create_refuse_a_format_1_wal` and
+   `nexdb-txn::recovery_v2 p0_databases_are_refused_through_the_engine`.
+3. **Performance** (exit 5): `nexdb-experiment latency --seconds 30 --storage lsm`, three
+   runs each, one at a time with no build running, on the same host; `c8873ea` built in a
+   separate worktree. `commit()` p50 (`single_row_commit`):
+
+   | Build | Run 1 | Run 2 | Run 3 | Median |
+   | --- | --- | --- | --- | --- |
+   | `c8873ea` | 59.133 µs | 60.393 µs | 54.318 µs | 59.133 µs |
+   | `d51fd42` | 52.557 µs | 58.599 µs | 57.417 µs | 57.417 µs |
+
+   The median differs by −2.9 % (≤ 10 %).
+4. Commits by another session (Phase 20 docs: `8af4d2e`, `85be844`, `d471707`) landed on
+   `main` between `c8873ea` and item 1; they touch no code.
 
 ## Review log
 
