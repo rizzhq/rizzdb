@@ -20,7 +20,10 @@ use nexdb_bench::crash::{crash_loop, crash_loop_with};
 /// as often) moved them again: seeds 315–331 recover only at `A`; 332 (the first of a
 /// `release-checked` search from 316 with `nexdb-experiment crash --rows 5000 --iterations 8`)
 /// reaches `A + 1`.
-const SEED_LSM: u64 = 332;
+/// Phase 20 (group commit: a commit's append and sync are separate operations, a rollover
+/// syncs the old segment, each segment opens a sync handle) moved them again: seeds 333–373
+/// recover only at `A`; 374 (the first of a `release-checked` search from 333) reaches `A + 1`.
+const SEED_LSM: u64 = 374;
 
 #[test]
 fn crash_loop_recovers_every_time() {

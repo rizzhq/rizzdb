@@ -62,10 +62,19 @@ pub enum CommitPhase {
     /// otherwise, once the WAL write was marked (a commit that fails before it leaves its rest
     /// unmarked).
     Publication,
+    /// Phase 20: the rest of the sequence step after the recent-change table (sync point,
+    /// watermarks, publish queue).
+    Sequence,
+    /// Phase 20: a durability leader's `sync_data`, outside the section (recorded by itself,
+    /// not as part of a hold: only its maximum, in [`AnatomyWindow::phase_max`]).
+    DurableWait,
+    /// Phase 20: a publish step's rest after the commit stream (queue pops, `visible_ts`), per
+    /// hold that published.
+    Publish,
 }
 
 /// Number of [`CommitPhase`]s.
-pub const PHASES: usize = 8;
+pub const PHASES: usize = 11;
 
 impl CommitPhase {
     /// Every phase, in pipeline order.
@@ -78,6 +87,9 @@ impl CommitPhase {
         CommitPhase::SyncApply,
         CommitPhase::Subscription,
         CommitPhase::Publication,
+        CommitPhase::Sequence,
+        CommitPhase::DurableWait,
+        CommitPhase::Publish,
     ];
 }
 
@@ -152,6 +164,12 @@ impl AnatomyStats {
                 self.longest_ns.fetch_max(total, Relaxed);
             }
         }
+    }
+
+    /// Records a durability leader's sync, which is not part of any hold (Phase 20): only the
+    /// window's [`CommitPhase::DurableWait`] maximum.
+    pub(crate) fn record_durable_wait(&self, d: Duration) {
+        self.phase_max_ns[CommitPhase::DurableWait as usize].fetch_max(nanos(d), Relaxed);
     }
 
     /// Returns the current window and starts a new one (concurrent holds land in either).

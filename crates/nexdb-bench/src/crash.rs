@@ -477,8 +477,9 @@ pub fn crash_loop_with(rows: i64, iterations: usize, seed: u64, storage: RowStor
                 }
                 match result {
                     Ok(()) => {}
-                    // Only the halt fails a checkpoint here.
-                    Err(Error::Io { .. }) if vfs.halted() => break 'run,
+                    // Only the halt fails a checkpoint here (Phase 20: also through its drain's
+                    // own WAL sync, which poisons).
+                    Err(Error::Io { .. } | Error::Poisoned) if vfs.halted() => break 'run,
                     Err(e) => panic!("checkpoint: {e:?}"),
                 }
                 // The interleaved commits are drained: the validator answers at `ts`.
@@ -555,7 +556,9 @@ pub fn crash_loop_with(rows: i64, iterations: usize, seed: u64, storage: RowStor
                     apply(&mut contents, &changes);
                     stats.commits += 1;
                 }
-                Ok(None) => unreachable!("writes were made"),
+                // The write set's net effect was empty (an insert deleted again): nothing was
+                // committed.
+                Ok(None) => {}
                 Err(Error::CommitOutcomeUnknown) => {
                     stats.unknown_outcomes += 1;
                     in_flight = Some(Commit {

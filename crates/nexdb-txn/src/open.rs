@@ -69,6 +69,9 @@ impl EngineInner {
                 })
                 .collect();
         let meta = durable.meta().clone();
+        // Phase 20: the WAL was synced through the recovered (or created) state.
+        debug_assert_eq!(durable.synced_through(), meta.visible_ts);
+        let sync_point = durable.sync_point().ok();
         let recovery = durable.recovery_report().clone();
         let wal_appended = durable.appended_counter();
         // The LSM authorities measure the WAL they hold back on this open's counter (work
@@ -223,6 +226,7 @@ impl EngineInner {
                 subscriptions: Vec::new(),
                 sync,
                 history,
+                queue: std::collections::VecDeque::new(),
             }),
             checkpoint_run: std::sync::Mutex::new(()),
             manifest: std::sync::Mutex::new(checkpointer),
@@ -230,6 +234,10 @@ impl EngineInner {
             checkpoint_hook: std::sync::Mutex::new(None),
             poisoned: AtomicBool::new(false),
             visible_ts: AtomicU64::new(visible),
+            assigned_ts: AtomicU64::new(visible),
+            durable_ts: AtomicU64::new(visible),
+            lowest_pending_sync: AtomicU64::new(crate::pipeline::NO_PENDING_SYNC),
+            leader: crate::pipeline::DurabilityLeader::new(sync_point),
             conflict_horizon: AtomicU64::new(0),
             version_horizon: AtomicU64::new(0),
             store: RwLock::new(store),

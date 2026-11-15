@@ -349,6 +349,12 @@ fn every_hold_outside_the_commit_section_is_bounded() {
             stats[&class].max_work
         );
     }
+    // Phase 20 (ADR 0023 decision 8): the durability leader's state is a leaf class with O(1)
+    // holds (the sync point cell and the in-progress flag; the sync runs with no lock held):
+    // listed, taken by every commit, and reporting no work.
+    let durability = &stats[&LockClass::Durability];
+    assert!(durability.count > 0, "the leader state was taken");
+    assert_eq!(durability.max_work, 0);
 }
 
 /// With `work_batch = 7` every bounded operation of the authority, the projection and the

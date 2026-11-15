@@ -166,7 +166,7 @@ impl EngineInner {
     /// Number of live commit-stream subscriptions (tests: cancelled ones are dropped on the next
     /// publish).
     pub fn subscription_count(&self) -> usize {
-        self.commit_section().map_or(0, |s| s.subscriptions.len())
+        self.sequence_section().map_or(0, |s| s.subscriptions.len())
     }
 
     /// Number of pinned snapshots.

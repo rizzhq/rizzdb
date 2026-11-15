@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::time::Duration;
 
 use crate::sync::{
-    Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, lock, read, write,
+    Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard, lock, read, write,
 };
 
 /// N of the lock-hold invariant (ADR 0019): at most this many work items per hold outside the
@@ -116,7 +116,8 @@ pub mod rank {
     /// Root cells of the representations, and the LSM root cells (timed as `LockClass::Lsm`,
     /// ranked here: taken under `install`; review of 13b item 5).
     pub const ROOT: u8 = 9;
-    /// Leaves: registry, subscription queues, retire queue, representation map locks.
+    /// Leaves: registry, subscription queues, retire queue, representation map locks, the
+    /// durability leader (Phase 20).
     pub const LEAF: u8 = 10;
 }
 
@@ -128,7 +129,7 @@ impl LockClass {
             LockClass::Store => rank::STORE,
             LockClass::Authority => rank::AUTHORITY,
             LockClass::Projection | LockClass::Index => rank::ROOT,
-            LockClass::Registry | LockClass::Subscription => rank::LEAF,
+            LockClass::Registry | LockClass::Subscription | LockClass::Durability => rank::LEAF,
             LockClass::Lsm => rank::LSM,
         }
     }
@@ -228,11 +229,15 @@ pub enum LockClass {
     /// An LSM authority's root publication: its `install` mutex and root cell (Phase 13b; work:
     /// runs or frozen memtables copied per install).
     Lsm,
+    /// The durability leader's state: the sync point and the in-progress flag (Phase 20, ADR
+    /// 0023 decision 8). A leaf, O(1) holds: nothing is locked under it and no thread waits for
+    /// another while holding it (the condition variable releases it).
+    Durability,
 }
 
 impl LockClass {
     /// Every class, in declaration order.
-    pub const ALL: [LockClass; 8] = [
+    pub const ALL: [LockClass; 9] = [
         LockClass::Commit,
         LockClass::Store,
         LockClass::Authority,
@@ -241,6 +246,7 @@ impl LockClass {
         LockClass::Registry,
         LockClass::Subscription,
         LockClass::Lsm,
+        LockClass::Durability,
     ];
 }
 
@@ -591,6 +597,36 @@ impl<G> Timed<'_, G> {
         self.work = self
             .work
             .saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+    }
+}
+
+impl<'a, T> Timed<'a, MutexGuard<'a, T>> {
+    /// Waits on `condvar`, which releases the mutex: the hold so far is recorded (its work
+    /// included), and the re-acquisition starts a new hold whose wait is the time waited. The
+    /// rank stays on this thread's stack (nothing else is taken while waiting).
+    #[allow(clippy::disallowed_methods)] // Phase 10 spec, "Clock seam": measurement only
+    pub(crate) fn wait(mut self, condvar: &Condvar) -> Self {
+        let guard = self.guard.take().expect("held until dropped");
+        let stats = self.stats.take();
+        let rank = self._rank.take();
+        let held = stats.map(|(class, wait, acquired)| (class, wait, acquired.elapsed()));
+        let asked = held.map(|_| std::time::Instant::now());
+        let guard = condvar
+            .wait(guard)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((class, wait, hold)) = held {
+            class.record(wait, hold, self.work);
+        }
+        let stats = held.zip(asked).map(|((class, _, _), asked)| {
+            let acquired = std::time::Instant::now();
+            (class, acquired - asked, acquired)
+        });
+        Timed {
+            guard: Some(guard),
+            stats,
+            work: 0,
+            _rank: rank,
+        }
     }
 }
 

@@ -813,6 +813,9 @@ impl std::fmt::Debug for AnatomyLine {
             "sync_apply",
             "subscription",
             "publication",
+            "sequence",
+            "durable_wait",
+            "publish",
         ];
         write!(
             f,

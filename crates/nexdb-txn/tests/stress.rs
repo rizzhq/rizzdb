@@ -146,8 +146,15 @@ fn worker(
             txn.abort();
             End::Abort
         } else {
-            let (result, decided_at) = txn.commit_traced();
-            End::Commit { result, decided_at }
+            let (result, trace) = txn.commit_traced();
+            if let Some(t) = trace {
+                assert!(t.visible <= t.assigned, "visible_ts <= assigned_ts");
+            }
+            // Validated against every commit up to `assigned_ts`, in-flight ones included.
+            End::Commit {
+                result,
+                decided_at: trace.map(|t| t.assigned),
+            }
         };
         out.push(TxnRecord {
             thread,
@@ -308,7 +315,13 @@ fn concurrent_transactions_match_the_model() {
     for _ in 0..rounds {
         seed::for_each_seed(200, |s| {
             let mut rng = ChaCha8Rng::seed_from_u64(s);
-            let threads = rng.random_range(4..=8);
+            // Phase 20: every fourth history runs 16 writers (group commit with in-flight
+            // commits validated against `assigned_ts`).
+            let threads = if s % 4 == 0 {
+                16
+            } else {
+                rng.random_range(4..=8)
+            };
             let vfs = SimVfs::new(s);
             let engine = Engine::create(Arc::new(vfs), config()).unwrap();
             let _validator = nexdb_txn::testing::ShadowValidator::attach(&engine).unwrap();
