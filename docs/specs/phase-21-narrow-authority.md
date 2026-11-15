@@ -1236,6 +1236,31 @@ Clarifications made during implementation (added by implementation commits).
       with an `assert!` (one pass; cheaper than sorting and deduplicating).
     - `Fetched::into_rows` panics on a projected read instead of returning nothing.
     - `RunCursor::entry` is `None` after a move that failed on a corrupt value.
+34. **Item 9: resident cache charge (gateway regression of p21-post-1/2).** A lazy row block
+    was charged its full decoded upper bound plus its raw bytes and cells at insert:
+    17.4 KB for an items block against 11.7 KB eagerly. The 128 MiB cache held about 7 680
+    blocks instead of about 11 300, so at `lsm-reads --ops 20000` warm point reads missed in
+    51 % of operations and their p50 became a miss.
+    - A lazy block's charge now starts at its raw bytes and framing and grows by each value's
+      heap at its first decode (`Block::charge`; a projected decode keeps and adds nothing).
+      The cache records a charge per block and reconciles it on `get` (and `insert`), then
+      evicts to its capacity, so a shard is within its capacity after every `get` and
+      `insert`. Between reconciliations the real heap may exceed the counted bytes by what
+      readers decoded after their `get`: at most a block's full value heap. The module
+      documents this.
+    - Rule for scans: a block a scan cursor (`RunCursor`) reads from the file is decoded at
+      once and charged in full, as before the phase (`RunHandle::block_for_scan`,
+      `Block::decode_eager`). A cached block is used as cached. Point and batched point reads
+      keep lazy blocks. Eager decodes count in `entry_values_decoded`. A variant that also
+      read eagerly any block serving two or more keys of a batched read was measured and
+      dropped: clustered `multi_get` decoded about 400 values per op, and the warm key range
+      barely moved.
+    - `lsm-reads` reports the cache's block count after each pass, plus "100 clustered gets
+      by RowId" and "multi_get of 100 clustered RowIds": 100 sorted ids within a
+      1 000-RowId window. These are reported, not gated. The random-ids `multi_get` gate
+      stays as specified (decision log row 6). Evidence it cannot be met: with every block
+      cached the ratio is about 0.9–1.0, because each random id has its own block and the
+      per-id work dominates.
 
 ## Review log
 
@@ -1270,6 +1295,7 @@ Clarifications made during implementation (added by implementation commits).
 | 5 | agent review | 5 (low) `Fetched::into_rows` returned an empty `Vec` for a projected read (table.rs:235) | It panics (documented); every caller reads `Projection::Rows` |
 | 8b | agent review | 6 (low) `Scan::RowFull` built every column, then picked (exec.rs:99) | `Reader::rows(t, columns)` and `Txn::rows_columns` build only `plan.needed` |
 | 7 | agent review | 7 (low) No `debug_assert_readable(ts)` in the LSM `multi_get`/`rows_in` (lsm.rs:2309) | Not added: the LSM table has no engine handle, and `visible_ts` (what the check compares with) is the engine's. Every `multi_get` caller is a `Txn` read under `guarded`, which already debug-asserts `read_ts ≤ visible_ts`; the table's own `lower` is no bound for a read whose pin is being excluded |
+| 9 | gateway runs p21-post-1/2 | Warm point reads 2.6–4.5× and RowId ranges 2–3.4× slower than pre; key range of 100 ≈ pre | A lazy block's charge was its full decoded upper bound plus raw bytes (1.5× eager), and warm misses rose from 16 % to 51 %. Fix: resident charge with reconciliation on `get`, and eager blocks for scan cursors (note 34) |
 
 ## Retro
 

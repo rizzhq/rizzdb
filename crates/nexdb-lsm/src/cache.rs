@@ -9,6 +9,20 @@
 //! blocks are cached (index, filter and properties are pinned in their run handle); a file's
 //! blocks are evicted when its handle drops, one shard hold per block. The commit section never
 //! takes a shard lock (it does not read), so shards are untimed leaves outside ADR 0019.
+//!
+//! **Growing charges** (Phase 21 review of item 9). A lazy entries block is charged what it
+//! holds ([`Block::charge`]): its raw bytes and framing at insert, plus each value's heap at
+//! its first decode, so its charge only grows. A shard counts every block at the charge it
+//! recorded for it (`bytes` is the sum of those). It reconciles a block, raising the recorded
+//! charge to the current one, on every `get` of it and on `insert`, then evicts least recently
+//! used blocks until it is within its capacity again. Invariants:
+//! - after every `get` and `insert` a shard's `bytes` is at most its capacity;
+//! - eviction and removal subtract exactly the recorded charge, so `bytes` stays the sum of
+//!   the recorded charges;
+//! - between reconciliations the real heap of a shard's blocks may exceed `bytes` by the
+//!   values decoded in them since their last reconciliation: at most, per block, the heap of
+//!   all its values (the full charge of an eagerly decoded block minus the lazy base), and in
+//!   practice the values a reader decoded after its `get` (a point read: one).
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -30,7 +44,8 @@ type Key = (FileId, u64);
 
 #[derive(Default)]
 struct Shard {
-    map: HashMap<Key, (Arc<Block>, u64)>,
+    /// The block, its LRU tick and the charge `bytes` counts for it (reconciled on `get`).
+    map: HashMap<Key, (Arc<Block>, u64, u64)>,
     /// LRU order: tick → key (the smallest tick is the least recently used).
     order: BTreeMap<u64, Key>,
     tick: u64,
@@ -38,21 +53,40 @@ struct Shard {
 }
 
 impl Shard {
+    /// Makes `key` the most recently used and reconciles its charge (it may have grown).
     fn touch(&mut self, key: Key) -> Option<Arc<Block>> {
         self.tick += 1;
         let tick = self.tick;
-        let (block, old) = self.map.get_mut(&key)?;
+        let (block, old, charged) = self.map.get_mut(&key)?;
         self.order.remove(old);
         *old = tick;
         self.order.insert(tick, key);
+        let now = charge(block);
+        debug_assert!(now >= *charged, "a block's charge never shrinks");
+        self.bytes += now - *charged;
+        *charged = now;
         Some(block.clone())
     }
 
     fn remove(&mut self, key: &Key) -> Option<Arc<Block>> {
-        let (block, tick) = self.map.remove(key)?;
+        let (block, tick, charged) = self.map.remove(key)?;
         self.order.remove(&tick);
-        self.bytes -= charge(&block);
+        self.bytes -= charged;
         Some(block)
+    }
+
+    /// Evicts least recently used blocks until the shard is within `capacity` (the most
+    /// recently used last: a block grown past the capacity on its own goes too; its readers
+    /// keep it). Returns the evicted blocks, to drop after the lock is released.
+    fn evict_to(&mut self, capacity: u64) -> Vec<Arc<Block>> {
+        let mut evicted = Vec::new();
+        while self.bytes > capacity {
+            let (_, lru) = self.order.pop_first().expect("over capacity, so not empty");
+            let (b, _, charged) = self.map.remove(&lru).expect("ordered keys are mapped");
+            self.bytes -= charged;
+            evicted.push(b);
+        }
+        evicted
     }
 }
 
@@ -170,15 +204,23 @@ impl BlockCache {
     }
 
     /// The block at `offset` of `file`, if cached (it becomes the most recently used).
+    /// A hit reconciles the block's grown charge and evicts back to the capacity.
     pub fn get(&self, file: FileId, offset: u64) -> Option<Arc<Block>> {
         self.check_allowed();
-        let found = self.shard(&(file, offset)).touch((file, offset));
+        let (found, evicted) = {
+            let mut s = self.shard(&(file, offset));
+            let found = s.touch((file, offset));
+            (found, s.evict_to(self.shard_capacity))
+        };
         let counter = if found.is_some() {
             &self.hits
         } else {
             &self.misses
         };
         counter.fetch_add(1, Ordering::Relaxed);
+        self.evictions
+            .fetch_add(evicted.len() as u64, Ordering::Relaxed);
+        drop(evicted);
         found
     }
 
@@ -189,7 +231,7 @@ impl BlockCache {
         self.shard(&(file, offset))
             .map
             .get(&(file, offset))
-            .map(|(b, _)| b.clone())
+            .map(|(b, _, _)| b.clone())
     }
 
     /// Caches `block` (replacing a cached copy), then evicts least recently used blocks of its
@@ -202,22 +244,17 @@ impl BlockCache {
             return;
         }
         let key = (file, offset);
-        let mut evicted = Vec::new();
+        let evicted;
         let replaced;
         {
             let mut s = self.shard(&key);
             replaced = s.remove(&key);
             s.tick += 1;
             let tick = s.tick;
-            s.map.insert(key, (block, tick));
+            s.map.insert(key, (block, tick, c));
             s.order.insert(tick, key);
             s.bytes += c;
-            while s.bytes > self.shard_capacity {
-                let (_, lru) = s.order.pop_first().expect("over capacity, so not empty");
-                let (b, _) = s.map.remove(&lru).expect("ordered keys are mapped");
-                s.bytes -= charge(&b);
-                evicted.push(b);
-            }
+            evicted = s.evict_to(self.shard_capacity);
         }
         self.inserts.fetch_add(1, Ordering::Relaxed);
         self.evictions
@@ -302,6 +339,119 @@ mod tests {
         let crc = crc32c::crc32c(&b);
         b.extend_from_slice(&crc.to_le_bytes());
         Arc::new(Block::decode(&b, Tree::Keys).unwrap())
+    }
+
+    /// A lazy row-tree block of `n` rows `(i, "text i")` (keys = sequences `0..n`).
+    fn row_block(n: u64) -> Arc<Block> {
+        let mut b = Vec::new();
+        for i in 0..n {
+            let key = crate::key::row_key(i);
+            b.extend_from_slice(&8u32.to_le_bytes());
+            b.extend_from_slice(&key);
+            b.extend_from_slice(&1u64.to_le_bytes());
+            b.push(1);
+            let row = nexdb_core::Row::new(vec![
+                nexdb_core::Value::Int64(i64::try_from(i).unwrap()),
+                nexdb_core::Value::text(&format!("text {i}")),
+            ]);
+            let v = crate::run::encode_row_value(&row);
+            b.extend_from_slice(&u32::try_from(v.len()).unwrap().to_le_bytes());
+            b.extend_from_slice(&v);
+        }
+        b.extend_from_slice(&u32::try_from(n).unwrap().to_le_bytes());
+        let crc = crc32c::crc32c(&b);
+        b.extend_from_slice(&crc.to_le_bytes());
+        Arc::new(Block::decode(&b, Tree::Rows).unwrap())
+    }
+
+    /// Phase 21 review of item 9: a lazy block's charge grows with each first decode (not
+    /// with a repeated or a projected one), and the cache charges the growth at the next
+    /// `get`.
+    #[test]
+    fn growth_is_charged_at_the_next_get() {
+        let b = row_block(8);
+        let base = charge(&b);
+        let cache = BlockCache::with_shards(1 << 20, 1);
+        cache.insert(FileId(1), 0, b.clone());
+        assert_eq!(cache.stats().bytes, base);
+        b.value_columns(3, &[0]).unwrap();
+        assert_eq!(charge(&b), base, "a projected decode keeps nothing");
+        b.value(3).unwrap();
+        let one = charge(&b) - base;
+        assert!(one > 0);
+        b.value(3).unwrap();
+        assert_eq!(charge(&b), base + one, "a second access adds nothing");
+        assert_eq!(cache.stats().bytes, base, "not reconciled yet");
+        assert!(cache.get(FileId(1), 0).is_some());
+        assert_eq!(cache.stats().bytes, base + one);
+        for i in 0..8 {
+            b.value(i).unwrap();
+        }
+        assert!(cache.get(FileId(1), 0).is_some());
+        assert_eq!(cache.stats().bytes, charge(&b));
+    }
+
+    /// Eviction and removal subtract the charge the shard recorded, grown or not, so the
+    /// shard's bytes stay the sum of its blocks' recorded charges.
+    #[test]
+    fn eviction_accounts_for_grown_blocks() {
+        let cache = BlockCache::with_shards(1 << 20, 1);
+        let (a, b) = (row_block(8), row_block(8));
+        cache.insert(FileId(1), 0, a.clone());
+        cache.insert(FileId(1), 1, b.clone());
+        a.value(0).unwrap();
+        assert!(cache.get(FileId(1), 0).is_some()); // `a` reconciled
+        b.value(0).unwrap(); // `b` grown, not reconciled
+        let base = charge(&row_block(8));
+        assert_eq!(
+            cache.stats().bytes,
+            charge(&a) + base,
+            "`b` counted at its base"
+        );
+        cache.evict_file(FileId(1), [0, 1]);
+        let s = cache.stats();
+        assert_eq!((s.blocks, s.bytes), (0, 0));
+    }
+
+    /// A block grown past what its shard has left evicts the least recently used others at
+    /// its next `get`; one grown past the whole capacity is evicted itself (its reader keeps
+    /// it). After every `get` the shard is within its capacity.
+    #[test]
+    fn a_block_grown_over_capacity_evicts_others() {
+        let base = charge(&row_block(8));
+        let cache = BlockCache::with_shards(3 * base + base / 2, 1);
+        let blocks: Vec<_> = (0..3).map(|_| row_block(8)).collect();
+        for (off, b) in blocks.iter().enumerate() {
+            cache.insert(FileId(1), off as u64, b.clone());
+        }
+        assert_eq!(cache.stats().blocks, 3);
+        for i in 0..8 {
+            blocks[2].value(i).unwrap();
+        }
+        assert!(
+            charge(&blocks[2]) > base + base / 2,
+            "it grew past the free space"
+        );
+        assert!(cache.get(FileId(1), 2).is_some());
+        let s = cache.stats();
+        assert!(s.bytes <= cache.shard_capacity(), "{s:?}");
+        assert!(
+            cache.get(FileId(1), 0).is_none(),
+            "the least recently used went first"
+        );
+        assert!(cache.get(FileId(1), 2).is_some());
+        assert!(s.evictions >= 1);
+        // Grown past the whole capacity: a get returns it and evicts it.
+        let small = BlockCache::with_shards(base + base / 4, 1);
+        let big = row_block(8);
+        small.insert(FileId(2), 0, big.clone());
+        for i in 0..8 {
+            big.value(i).unwrap();
+        }
+        assert!(small.get(FileId(2), 0).is_some(), "the reader gets it");
+        let s = small.stats();
+        assert_eq!((s.blocks, s.bytes), (0, 0));
+        assert!(small.get(FileId(2), 0).is_none());
     }
 
     /// LRU order within a shard, byte charges, capacity evictions, hits and misses.

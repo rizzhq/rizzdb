@@ -306,3 +306,53 @@ fn a_batched_run_read_touches_each_needed_block_once() {
         }
     }
 }
+
+/// Phase 21 review of item 9: a scan cursor loads blocks decoded at once and charged in full
+/// (every put counted as decoded); a point read's block is lazy, charged without values, and
+/// grows by each value's heap at its first decode.
+#[test]
+fn scan_cursors_load_eager_blocks_and_point_reads_lazy_ones() {
+    let rows: Vec<Option<Row>> = (0..60).map(|n| Some(row(n, "abcdef", true))).collect();
+    let (vfs, h) = write_rows(&rows, None);
+    let open = |cache: &Arc<BlockCache>| {
+        let run = h.run().clone();
+        Arc::new(
+            RunHandle::open(&vfs, &run, Tree::Rows, TABLE)
+                .unwrap()
+                .with_cache(cache.clone()),
+        )
+    };
+    // A scan: every block eager.
+    let cache = Arc::new(BlockCache::new(1 << 20));
+    let scanned = open(&cache);
+    let mut c = RunCursor::seek(scanned.clone(), Seek::First).unwrap();
+    while c.entry().is_some() {
+        c.advance().unwrap();
+    }
+    assert_eq!(
+        cache.stats().entry_values_decoded,
+        60,
+        "every put of every block"
+    );
+    let eager = scanned.block(0).unwrap();
+    let full = eager.charge();
+    eager.value(0).unwrap();
+    assert_eq!(eager.charge(), full, "an eager block's charge is fixed");
+    // A point read: the block is lazy, charged without values, then grows.
+    let cache = Arc::new(BlockCache::new(1 << 20));
+    let pointed = open(&cache);
+    let key = row_key(0);
+    pointed
+        .get(&key, key_hash(&key), Timestamp::new(9))
+        .unwrap();
+    let lazy = pointed.block(0).unwrap();
+    assert_eq!(cache.stats().entry_values_decoded, 1);
+    let one = lazy.charge();
+    for i in 1..lazy.len() {
+        lazy.value(i).unwrap();
+    }
+    assert!(lazy.charge() > one, "decodes grow the charge");
+    assert_eq!(cache.stats().bytes, one, "reconciled at the next get");
+    pointed.block(0).unwrap();
+    assert_eq!(cache.stats().bytes, lazy.charge());
+}
