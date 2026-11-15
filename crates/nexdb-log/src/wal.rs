@@ -1,46 +1,54 @@
 //! WAL segments: writer and reader (ADR 0002, 0018; Phase 1 spec, "WAL"; Phase 9 spec).
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use nexdb_core::{Error, Result, Timestamp};
 
 use crate::codec::{
-    CATALOG_KIND_VERSION_2, FORMAT_1, KIND_CATALOG, KIND_COMMIT, KIND_VERSION, decode_record,
-    encode_record,
+    CATALOG_KIND_VERSION_2, FORMAT_1, FORMAT_VERSION, KIND_CATALOG, KIND_COMMIT, KIND_VERSION,
+    decode_record, encode_record,
 };
 use crate::probe::{Phase, PhaseProbe, mark};
 use crate::record::Record;
-use crate::vfs::{Vfs, VfsFile};
+use crate::vfs::{SyncHandle, Vfs, VfsFile};
 
 /// Maximum encoded record size.
 pub const MAX_RECORD: usize = 16 * 1024 * 1024;
 /// Segment magic; the format byte follows it.
 pub const SEGMENT_MAGIC: [u8; 7] = *b"NXWAL\0\0";
-/// Segment format this binary writes and reads (ADR 0018). A format 1 segment (P0) is
-/// recognized and refused, never read (Phase 19, decision D2).
-pub const SEGMENT_FORMAT: u8 = 2;
+/// Segment format this binary writes and reads (ADR 0018; format 3: ADR 0023 decision 5, frames
+/// carry `synced_through`). A format 1 (P0) or format 2 (P1) segment is recognized and refused,
+/// never read (Phase 19 and Phase 20, decision D2).
+pub const SEGMENT_FORMAT: u8 = 3;
+/// The P1 segment format (frames without `synced_through`): recognized and refused.
+pub const FORMAT_2: u8 = 2;
 /// Header length of a format 1 segment: magic, format byte, `first_commit_ts`.
 pub const HEADER_LEN_V1: usize = 16;
-/// Header length of a format 2 segment: format 1's, then `salt` and `header_crc`.
+/// Header length of a format 2 or 3 segment: format 1's, then `salt` and `header_crc`.
 pub const HEADER_LEN: usize = 28;
-const FRAME_HEADER: usize = 8;
+/// Frame header of formats 1 and 2: `len`, `crc`.
+const FRAME_HEADER_V2: usize = 8;
+/// Frame header of format 3: `len`, `crc`, `synced_through`.
+const FRAME_HEADER: usize = 16;
 
 /// A valid segment header (Phase 9 spec, "Segment header").
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SegmentHeader {
-    /// Segment format: 1 (P0, recognized and refused) or 2. Record payloads in the segment use
-    /// the same format.
+    /// Segment format: 1 (P0) or 2 (P1), recognized and refused, or 3. Record payloads use
+    /// record format 1 in a format 1 segment, else record format 2
+    /// ([`SegmentHeader::record_format`]).
     pub format: u8,
     /// Commit timestamp of the segment's first record (also in the file name).
     pub first_commit_ts: Timestamp,
-    /// Mixed into every frame CRC in format 2, so a frame is valid only in its own segment;
-    /// 0 in format 1, which has no salt.
+    /// Mixed into every frame CRC from format 2 on, so a frame is valid only in its own
+    /// segment; 0 in format 1, which has no salt.
     pub salt: u64,
 }
 
 impl SegmentHeader {
-    /// A format 2 header.
+    /// A header of this binary's format ([`SEGMENT_FORMAT`]).
     pub fn new(first_commit_ts: Timestamp, salt: u64) -> Self {
         Self {
             format: SEGMENT_FORMAT,
@@ -58,7 +66,7 @@ impl SegmentHeader {
         }
     }
 
-    /// The header bytes; format 2 ends with `crc32c` of the bytes before it.
+    /// The header bytes; formats 2 and 3 end with `crc32c` of the bytes before it.
     pub fn encode(&self) -> Vec<u8> {
         let mut h = Vec::with_capacity(HEADER_LEN);
         h.extend_from_slice(&SEGMENT_MAGIC);
@@ -73,7 +81,7 @@ impl SegmentHeader {
     }
 
     /// Parses the header at the start of a segment's bytes. `None` if it is too short, has an
-    /// unknown magic or format byte, or (format 2) its `header_crc` does not match.
+    /// unknown magic or format byte, or (formats 2 and 3) its `header_crc` does not match.
     pub fn parse(data: &[u8]) -> Option<Self> {
         if data.get(..7)? != SEGMENT_MAGIC {
             return None;
@@ -86,35 +94,69 @@ impl SegmentHeader {
                 first_commit_ts: ts,
                 salt: 0,
             }),
-            SEGMENT_FORMAT => {
+            FORMAT_2 | SEGMENT_FORMAT => {
                 let salt = u64::from_le_bytes(data.get(16..24)?.try_into().ok()?);
                 let crc = u32::from_le_bytes(data.get(24..28)?.try_into().ok()?);
-                (crc32c::crc32c(&data[..24]) == crc).then_some(Self::new(ts, salt))
+                (crc32c::crc32c(&data[..24]) == crc).then_some(Self {
+                    format,
+                    first_commit_ts: ts,
+                    salt,
+                })
             }
             _ => None,
         }
     }
 
+    /// The record format of the payloads in this segment.
+    pub fn record_format(&self) -> u8 {
+        if self.format == FORMAT_1 {
+            FORMAT_1
+        } else {
+            FORMAT_VERSION
+        }
+    }
+
+    /// Length of a frame header in this segment: 8 bytes (`len`, `crc`) in formats 1 and 2,
+    /// 16 in format 3 (`synced_through` follows the CRC).
+    pub fn frame_header_len(&self) -> usize {
+        if self.format == SEGMENT_FORMAT {
+            FRAME_HEADER
+        } else {
+            FRAME_HEADER_V2
+        }
+    }
+
     /// Frame CRC: `crc32c(len_le ‖ payload)` in format 1, `crc32c(salt_le ‖ len_le ‖
-    /// payload)` in format 2.
-    fn frame_crc(&self, len_le: &[u8], payload: &[u8]) -> u32 {
+    /// payload)` in format 2, `crc32c(salt_le ‖ len_le ‖ synced_through_le ‖ payload)` in
+    /// format 3 (`extra` is the `synced_through` bytes, empty before format 3).
+    fn frame_crc(&self, len_le: &[u8], extra: &[u8], payload: &[u8]) -> u32 {
         let seed = if self.format == FORMAT_1 {
             0
         } else {
             crc32c::crc32c(&self.salt.to_le_bytes())
         };
-        crc32c::crc32c_append(crc32c::crc32c_append(seed, len_le), payload)
+        let seed = crc32c::crc32c_append(crc32c::crc32c_append(seed, len_le), extra);
+        crc32c::crc32c_append(seed, payload)
     }
 
-    /// Frames a payload for this segment: `len | crc | payload`.
-    pub fn frame(&self, payload: &[u8]) -> Vec<u8> {
+    /// Frames a payload for this segment: `len | crc | payload`, and in format 3
+    /// `len | crc | synced_through | payload` (ADR 0023 decision 5: `synced_through` is the
+    /// WAL's durable timestamp when the frame was appended; ignored before format 3).
+    pub fn frame(&self, payload: &[u8], synced_through: Timestamp) -> Vec<u8> {
         let len = u32::try_from(payload.len())
             .expect("payload bounded by MAX_RECORD")
             .to_le_bytes();
-        let crc = self.frame_crc(&len, payload);
-        let mut out = Vec::with_capacity(FRAME_HEADER + payload.len());
+        let synced = synced_through.get().to_le_bytes();
+        let extra: &[u8] = if self.format == SEGMENT_FORMAT {
+            &synced
+        } else {
+            &[]
+        };
+        let crc = self.frame_crc(&len, extra, payload);
+        let mut out = Vec::with_capacity(self.frame_header_len() + payload.len());
         out.extend_from_slice(&len);
         out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(extra);
         out.extend_from_slice(payload);
         out
     }
@@ -145,25 +187,40 @@ pub fn list_segments(vfs: &dyn Vfs) -> Result<Vec<(Timestamp, String)>> {
     Ok(segments)
 }
 
-/// The valid frame at `pos` of a segment with `header`, with its total length, if there is one.
-fn frame_at(data: &[u8], pos: usize, header: &SegmentHeader) -> Option<(Record, usize)> {
-    let frame_header = data.get(pos..pos.checked_add(FRAME_HEADER)?)?;
+/// A CRC-valid frame's payload, total length and `synced_through` (zero before format 3).
+fn checked_frame<'d>(
+    data: &'d [u8],
+    pos: usize,
+    header: &SegmentHeader,
+) -> Option<(&'d [u8], usize, Timestamp)> {
+    let fh = header.frame_header_len();
+    let frame_header = data.get(pos..pos.checked_add(fh)?)?;
     let len = u32::from_le_bytes(frame_header[..4].try_into().ok()?) as usize;
     if len == 0 || len > MAX_RECORD {
         return None;
     }
-    let payload = data.get(pos + FRAME_HEADER..pos + FRAME_HEADER + len)?;
+    let payload = data.get(pos + fh..pos + fh + len)?;
     let crc = u32::from_le_bytes(frame_header[4..8].try_into().ok()?);
-    if header.frame_crc(&frame_header[..4], payload) != crc {
+    if header.frame_crc(&frame_header[..4], &frame_header[8..], payload) != crc {
         return None;
     }
-    decode_record(payload, header.format)
+    let synced = frame_header
+        .get(8..16)
+        .map_or(0, |b| u64::from_le_bytes(b.try_into().expect("8 bytes")));
+    Some((payload, fh + len, Timestamp::new(synced)))
+}
+
+/// The valid frame at `pos` of a segment with `header`, with its total length and
+/// `synced_through`, if there is one.
+fn frame_at(data: &[u8], pos: usize, header: &SegmentHeader) -> Option<(Record, usize, Timestamp)> {
+    let (payload, len, synced) = checked_frame(data, pos, header)?;
+    decode_record(payload, header.record_format())
         .ok()
-        .map(|r| (r, FRAME_HEADER + len))
+        .map(|r| (r, len, synced))
 }
 
 /// Whether a segment's bytes may hold acknowledged data: a valid frame after a valid format 2
-/// header, a genuine format 1 header followed by a non-zero byte (P0 frames are not decoded
+/// or 3 header, a genuine format 1 header followed by a non-zero byte (P0 frames are not decoded
 /// any more, Phase 19), an invalid header that is not a torn empty segment (non-zero bytes
 /// after the header area), or a format 2 header whose format byte was corrupted to 1. The last
 /// three are conservative: their frames, format or salt are not checked, and [`read_wal`]
@@ -183,8 +240,8 @@ pub(crate) fn is_format_1_segment(data: &[u8]) -> bool {
     SegmentHeader::parse(data).is_some_and(|h| h.format == FORMAT_1) && !disguised_format_2(data)
 }
 
-/// Whether a header that parses as format 1 is a format 2 header whose format byte was
-/// corrupted to 1: its first 28 bytes with byte 7 set to 2 carry a valid `header_crc`. A
+/// Whether a header that parses as format 1 is a format 2 or 3 header whose format byte was
+/// corrupted to 1: its first 28 bytes with byte 7 set to 2 or 3 carry a valid `header_crc`. A
 /// genuine format 1 segment matches only by a 2^-32 chance (bytes 16..28 are frame bytes).
 fn disguised_format_2(data: &[u8]) -> bool {
     let Some(head) = data.get(..HEADER_LEN) else {
@@ -194,30 +251,34 @@ fn disguised_format_2(data: &[u8]) -> bool {
         return false;
     }
     let mut head = head.to_vec();
-    head[7] = SEGMENT_FORMAT;
-    SegmentHeader::parse(&head).is_some()
+    [FORMAT_2, SEGMENT_FORMAT].into_iter().any(|format| {
+        head[7] = format;
+        SegmentHeader::parse(&head).is_some()
+    })
 }
 
 /// Cheap pre-filter before the CRC: whether a frame of a segment with `header` starting at
-/// `pos` could hold a record after `last_ts`. Payload byte 0 is the segment's format, byte 1 a
-/// known kind; format 1 has `commit_ts` at payload offset 2 (minimum payload 10 bytes), format
-/// 2 a known `kind_version` at 2 and `commit_ts` at 3 (minimum 11 bytes).
+/// `pos` could hold a record after `last_ts`. Payload byte 0 is the segment's record format,
+/// byte 1 a known kind; record format 1 has `commit_ts` at payload offset 2 (minimum payload
+/// 10 bytes), record format 2 a known `kind_version` at 2 and `commit_ts` at 3 (minimum 11
+/// bytes).
 fn plausible_frame(data: &[u8], pos: usize, last_ts: Timestamp, header: &SegmentHeader) -> bool {
     let (min_payload, ts_at) = if header.format == FORMAT_1 {
         (10, 2)
     } else {
         (11, 3)
     };
-    let Some(h) = data.get(pos..pos + FRAME_HEADER + min_payload) else {
+    let fh = header.frame_header_len();
+    let Some(h) = data.get(pos..pos + fh + min_payload) else {
         return false;
     };
     let len = u32::from_le_bytes([h[0], h[1], h[2], h[3]]) as usize;
-    let p = &h[FRAME_HEADER..];
+    let p = &h[fh..];
     let mut ts = [0; 8];
     ts.copy_from_slice(&p[ts_at..ts_at + 8]);
     (min_payload..=MAX_RECORD).contains(&len)
-        && pos + FRAME_HEADER + len <= data.len()
-        && p[0] == header.format
+        && pos + fh + len <= data.len()
+        && p[0] == header.record_format()
         && (p[1] == KIND_COMMIT || p[1] == KIND_CATALOG)
         && (header.format == FORMAT_1
             || p[2] == KIND_VERSION
@@ -231,6 +292,34 @@ fn valid_frame_after(data: &[u8], from: usize, last_ts: Timestamp, header: &Segm
     (from..data.len()).any(|pos| {
         plausible_frame(data, pos, last_ts, header) && frame_at(data, pos, header).is_some()
     })
+}
+
+/// The torn-group rule (ADR 0023 decision 5) for an invalid frame at `pos` of the last segment,
+/// after the valid frames up to `last_ts` (N): the number of valid frames after it (the frames
+/// lost after the tear) if every one holds a record above N + 1 with `synced_through < N + 1`
+/// (frame N + 1 was never known durable when they were appended); `None` otherwise
+/// (corruption). Before format 3 frames carry no `synced_through`: any valid frame after a tear
+/// is corruption there.
+fn torn_group(data: &[u8], pos: usize, last_ts: Timestamp, header: &SegmentHeader) -> Option<u64> {
+    let torn = last_ts.next();
+    let mut lost = 0;
+    let mut at = pos + 1;
+    while at < data.len() {
+        if !plausible_frame(data, at, last_ts, header) {
+            at += 1;
+            continue;
+        }
+        let Some((record, len, synced)) = frame_at(data, at, header) else {
+            at += 1;
+            continue;
+        };
+        if header.format != SEGMENT_FORMAT || record.commit_ts() <= torn || synced >= torn {
+            return None;
+        }
+        lost += 1;
+        at += len;
+    }
+    Some(lost)
 }
 
 /// Whether a segment whose header is invalid can be a torn empty last segment: every byte after
@@ -272,6 +361,8 @@ pub struct WalScan {
     pub entries: Vec<WalEntry>,
     /// The last segment ended in a torn frame or a torn header.
     pub torn_tail: bool,
+    /// Valid frames after an accepted tear (a torn group, ADR 0023 decision 5), dropped.
+    pub lost_after_tear: u64,
 }
 
 /// Reads all records with `commit_ts > after`: every segment of a [`WalReader`], collected.
@@ -281,6 +372,7 @@ pub fn read_wal(vfs: &dyn Vfs, after: Timestamp) -> Result<WalScan> {
     while let Some(segment) = reader.next_segment()? {
         scan.entries.extend(segment.entries);
         scan.torn_tail |= segment.torn_tail;
+        scan.lost_after_tear += segment.lost_after_tear;
     }
     Ok(scan)
 }
@@ -296,6 +388,9 @@ pub struct WalSegment {
     pub entries: Vec<WalEntry>,
     /// The segment is the last one and ended in a torn frame or a torn header.
     pub torn_tail: bool,
+    /// Valid frames after the tear of an accepted torn group (ADR 0023 decision 5): never
+    /// known durable, dropped with the torn frame. Zero for a plain torn tail.
+    pub lost_after_tear: u64,
 }
 
 /// The WAL as a segment iterator (Phase 13a spec, recovery step 3: replay memory is one
@@ -311,7 +406,8 @@ pub struct WalReader<'a> {
     /// The next record timestamp a read segment must reach.
     expected: Timestamp,
     first_read: bool,
-    format_2_read: bool,
+    /// The newest segment format read so far (a database never goes back to an older one).
+    newest_format: u8,
     done: bool,
 }
 
@@ -329,7 +425,7 @@ impl<'a> WalReader<'a> {
             next: 0,
             expected: after.next(),
             first_read: true,
-            format_2_read: false,
+            newest_format: 0,
             done: false,
         })
     }
@@ -340,10 +436,10 @@ impl<'a> WalReader<'a> {
     /// # Errors
     ///
     /// `WalCorrupted` for a rule violation (missing or misnamed segment, invalid header that is
-    /// not a torn tail, invalid frame before a valid one, a gap, a format 1 segment after a
-    /// format 2 one); `Unsupported` naming the segment for any other format 1 segment it must
-    /// read (Phase 19: covered ones are skipped unread); I/O errors. After an error the reader
-    /// yields nothing more.
+    /// not a torn tail, invalid frame before a valid one that is not an accepted torn group, a
+    /// gap, a segment of an older format after a newer one); `Unsupported` naming the segment
+    /// for any other format 1 or 2 segment it must read (Phase 19 and 20, decision D2: covered
+    /// ones are skipped unread); I/O errors. After an error the reader yields nothing more.
     pub fn next_segment(&mut self) -> Result<Option<WalSegment>> {
         if self.done {
             return Ok(None);
@@ -393,6 +489,7 @@ impl<'a> WalReader<'a> {
                 first_commit_ts: name_ts,
                 entries: Vec::new(),
                 torn_tail: false,
+                lost_after_tear: 0,
             };
             let Some(header) = header else {
                 // A torn header is followed only by zeros; anything else (a corrupted salt,
@@ -409,26 +506,38 @@ impl<'a> WalReader<'a> {
             if header.format == FORMAT_1 && disguised_format_2(&data) {
                 return Err(corrupted(&name, 7, "format byte 1 on a format 2 header"));
             }
-            // A database continues in format 2 from its first segment after an upgrade; it
-            // never goes back.
-            if header.format == FORMAT_1 && self.format_2_read {
+            // A database continues in the newer format from its first segment after an
+            // upgrade; it never goes back.
+            if header.format < self.newest_format {
                 return Err(corrupted(
                     &name,
                     0,
-                    "format 1 segment after a format 2 segment",
+                    format!(
+                        "format {} segment after a format {} segment",
+                        header.format, self.newest_format
+                    ),
                 ));
             }
             // Phase 19 (decision D2): a P0 segment is refused, never read.
             if header.format == FORMAT_1 {
                 return Err(crate::checkpoint::legacy_unsupported(&name, "WAL format 1"));
             }
-            self.format_2_read = true;
+            // Phase 20 (decision D2 again): a P1 segment (no `synced_through`) is refused too.
+            if header.format == FORMAT_2 {
+                return Err(Error::Unsupported {
+                    message: format!(
+                        "{name}: WAL format 2, which this binary no longer reads (Phase 20, \
+                         WAL format 3; decision D2)"
+                    ),
+                });
+            }
+            self.newest_format = header.format;
             self.first_read = false;
             let mut seg_next = name_ts;
             let mut pos = header.header_len();
             while pos < data.len() {
                 match frame_at(&data, pos, &header) {
-                    Some((record, len)) => {
+                    Some((record, len, _)) => {
                         let ts = record.commit_ts();
                         if ts != seg_next {
                             return Err(corrupted(
@@ -450,8 +559,12 @@ impl<'a> WalReader<'a> {
                     }
                     None => {
                         let last_ts = Timestamp::new(seg_next.get().saturating_sub(1));
-                        if last && !valid_frame_after(&data, pos + 1, last_ts, &header) {
+                        // ADR 0023 decision 5: a tear in the last segment, with valid frames
+                        // after it only if none of them was appended after a sync covering
+                        // the torn one.
+                        if last && let Some(lost) = torn_group(&data, pos, last_ts, &header) {
                             segment.torn_tail = true;
+                            segment.lost_after_tear = lost;
                             return Ok(Some(segment));
                         }
                         return Err(corrupted(&name, pos, "invalid frame"));
@@ -503,21 +616,12 @@ impl<'a> WalReader<'a> {
 }
 
 /// The timestamp and total length of a CRC-valid frame at `pos`, without decoding the record
-/// beyond its timestamp (format 1: payload offset 2, format 2: offset 3).
+/// beyond its timestamp (record format 1: payload offset 2, record format 2: offset 3).
 fn frame_ts_at(data: &[u8], pos: usize, header: &SegmentHeader) -> Option<(Timestamp, usize)> {
-    let frame_header = data.get(pos..pos.checked_add(FRAME_HEADER)?)?;
-    let len = u32::from_le_bytes(frame_header[..4].try_into().ok()?) as usize;
-    if len == 0 || len > MAX_RECORD {
-        return None;
-    }
-    let payload = data.get(pos + FRAME_HEADER..pos + FRAME_HEADER + len)?;
-    let crc = u32::from_le_bytes(frame_header[4..8].try_into().ok()?);
-    if header.frame_crc(&frame_header[..4], payload) != crc {
-        return None;
-    }
+    let (payload, len, _) = checked_frame(data, pos, header)?;
     let at = if header.format == FORMAT_1 { 2 } else { 3 };
     let ts = u64::from_le_bytes(payload.get(at..at + 8)?.try_into().ok()?);
-    Some((Timestamp::new(ts), FRAME_HEADER + len))
+    Some((Timestamp::new(ts), len))
 }
 
 /// Sub-buckets per power of two of [`SyncStats`]'s histogram.
@@ -624,38 +728,143 @@ impl SyncStats {
     }
 }
 
-/// Appends records to segments this writer created (ADR 0002).
+/// What a writer shares with its sync points (ADR 0023 decision 2.3): the permanent failure
+/// flag, the synced-through timestamp and the sync statistics.
+#[derive(Debug, Default)]
+struct WalShared {
+    /// Set by any failed write or sync: every later append, sync point and sync fails with
+    /// `CommitOutcomeUnknown`, and `durable` never rises again (a later `fsync` may succeed
+    /// after the kernel dropped dirty pages).
+    failed: AtomicBool,
+    /// Every frame at or below it is durable: raised by successful syncs (`fetch_max`); written
+    /// into every frame as `synced_through`.
+    durable: AtomicU64,
+    /// Durations of every `sync_data` (writer and sync points); a leaf mutex.
+    stats: Mutex<SyncStats>,
+}
+
+impl WalShared {
+    fn failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
+    }
+
+    fn fail(&self) {
+        self.failed.store(true, Ordering::Release);
+    }
+
+    fn record(&self, d: Duration) {
+        self.stats
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .record(d);
+    }
+
+    /// Syncs `file` and raises `durable` to `through` (unless a failure happened meanwhile).
+    fn sync(&self, file: &dyn SyncHandle, through: Timestamp) -> Result<Duration> {
+        if self.failed() {
+            return Err(Error::CommitOutcomeUnknown);
+        }
+        #[allow(clippy::disallowed_methods)] // Phase 10 spec, "Clock seam": WAL sync timing only
+        let started = std::time::Instant::now();
+        let synced = file.sync_data();
+        let took = started.elapsed();
+        self.record(took);
+        if synced.is_err() {
+            self.fail();
+        }
+        // A concurrent failure freezes `durable` even for a sync that succeeded (decision 2.3).
+        if synced.is_err() || self.failed() {
+            return Err(Error::CommitOutcomeUnknown);
+        }
+        self.durable.fetch_max(through.get(), Ordering::AcqRel);
+        Ok(took)
+    }
+}
+
+/// A sync point (Phase 20 spec, `WalWriter::sync_point`): the appended-through timestamp and a
+/// handle syncing the segment holding it. Earlier segments were synced at their rollover, so a
+/// successful [`SyncPoint::sync`] makes every frame up to [`SyncPoint::through`] durable. Cheap
+/// to clone; usable from any thread with no lock held.
+#[derive(Clone)]
+pub struct SyncPoint {
+    through: Timestamp,
+    file: Arc<dyn SyncHandle>,
+    shared: Arc<WalShared>,
+}
+
+impl std::fmt::Debug for SyncPoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SyncPoint")
+            .field("through", &self.through)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SyncPoint {
+    /// The highest timestamp appended when the point was taken.
+    pub fn through(&self) -> Timestamp {
+        self.through
+    }
+
+    /// Makes every frame up to [`SyncPoint::through`] durable (`sync_data` of the segment,
+    /// skipped when the WAL is already synced through it) and returns `through`.
+    ///
+    /// # Errors
+    ///
+    /// `CommitOutcomeUnknown` if the sync failed or the WAL failed earlier (or concurrently):
+    /// the WAL is then permanently failed, and no later sync raises its durable timestamp.
+    pub fn sync(&self) -> Result<Timestamp> {
+        if self.shared.failed() {
+            return Err(Error::CommitOutcomeUnknown);
+        }
+        if self.shared.durable.load(Ordering::Acquire) >= self.through.get() {
+            return Ok(self.through);
+        }
+        self.shared.sync(self.file.as_ref(), self.through)?;
+        Ok(self.through)
+    }
+}
+
+/// Appends records to segments this writer created (ADR 0002; group commit, ADR 0023: frames are
+/// appended unsynced and synced through [`SyncPoint`]s).
 pub struct WalWriter {
     vfs: Arc<dyn Vfs>,
     segment_size: u64,
     file: Box<dyn VfsFile>,
+    /// The current segment's sync handle.
+    handle: Arc<dyn SyncHandle>,
     header: SegmentHeader,
     len: u64,
     frames: u64,
-    poisoned: bool,
+    /// The highest timestamp appended (the timestamp before the first segment's at create).
+    appended_through: Timestamp,
     probe: Option<PhaseProbe>,
-    sync: SyncStats,
+    shared: Arc<WalShared>,
     /// Encoded frame bytes appended since this writer was created (Phase 13b: the checkpoint
     /// task's WAL-volume rule); shared so it can be read without the commit section.
     appended: Arc<std::sync::atomic::AtomicU64>,
-    /// The last successful append's `sync_data` duration and whether it rolled over to a new
-    /// segment (Phase 13b item 2a: the commit-section anatomy splits the WAL write into append
-    /// and sync without another clock read).
+    /// The last successful append's rollover and its sync of the old segment (Phase 13b item
+    /// 2a: the commit-section anatomy splits the WAL write into append and sync without another
+    /// clock read).
     last: LastWrite,
 }
 
-/// What the last successful [`WalWriter::append`] did (measurement only).
+/// What the last successful append did (measurement only).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LastWrite {
-    /// Duration of its `sync_data` call.
+    /// Duration of its `sync_data` calls in the appending thread: [`WalWriter::append`]'s
+    /// sync, and a rollover's sync of the old segment ([`WalWriter::append_unsynced`]).
     pub sync: Duration,
-    /// Whether it created a new segment first (rollover: create, header sync, directory sync).
+    /// Whether it created a new segment first (rollover: old segment sync, create, header
+    /// sync, directory sync).
     pub rollover: bool,
 }
 
 impl WalWriter {
     /// Creates segment `first_commit_ts` (header synced, directory synced) and writes to it.
-    /// Its salt differs from the salt of the newest earlier segment with a valid header.
+    /// Its salt differs from the salt of the newest earlier segment with a valid header. Every
+    /// record before `first_commit_ts` counts as durable (recovery replayed it from durable
+    /// files).
     pub fn create(
         vfs: Arc<dyn Vfs>,
         first_commit_ts: Timestamp,
@@ -664,16 +873,21 @@ impl WalWriter {
     ) -> Result<Self> {
         let previous = previous_salt(vfs.as_ref(), first_commit_ts)?;
         let (file, header) = new_segment(vfs.as_ref(), first_commit_ts, previous)?;
+        let handle: Arc<dyn SyncHandle> = file.sync_handle()?.into();
+        let before = Timestamp::new(first_commit_ts.get().saturating_sub(1));
+        let shared = Arc::new(WalShared::default());
+        shared.durable.store(before.get(), Ordering::Release);
         Ok(Self {
             vfs,
             segment_size,
             file,
+            handle,
             header,
             len: HEADER_LEN as u64,
             frames: 0,
-            poisoned: false,
+            appended_through: before,
             probe,
-            sync: SyncStats::default(),
+            shared,
             appended: Arc::default(),
             last: LastWrite::default(),
         })
@@ -696,14 +910,19 @@ impl WalWriter {
         self
     }
 
-    /// Whether an earlier failure poisoned the writer.
+    /// Whether an earlier failure (a write, or a sync through any sync point) permanently
+    /// failed the writer.
     pub fn poisoned(&self) -> bool {
-        self.poisoned
+        self.shared.failed()
     }
 
-    /// Durations of this writer's `sync_data` calls (measurement).
-    pub fn sync_stats(&self) -> &SyncStats {
-        &self.sync
+    /// Durations of this writer's `sync_data` calls, its sync points' included (measurement).
+    pub fn sync_stats(&self) -> SyncStats {
+        self.shared
+            .stats
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// The last successful append's sync duration and rollover (measurement).
@@ -711,10 +930,58 @@ impl WalWriter {
         self.last
     }
 
+    /// The highest timestamp appended.
+    pub fn appended_through(&self) -> Timestamp {
+        self.appended_through
+    }
+
+    /// Every frame at or below it is durable (monotonic; frozen after a failure).
+    pub fn synced_through(&self) -> Timestamp {
+        Timestamp::new(self.shared.durable.load(Ordering::Acquire))
+    }
+
+    /// The current sync point: the appended-through timestamp and the current segment's handle
+    /// (Phase 20 spec, "WAL").
+    ///
+    /// # Errors
+    ///
+    /// `CommitOutcomeUnknown` after a failure.
+    pub fn sync_point(&self) -> Result<SyncPoint> {
+        if self.shared.failed() {
+            return Err(Error::CommitOutcomeUnknown);
+        }
+        Ok(SyncPoint {
+            through: self.appended_through,
+            file: self.handle.clone(),
+            shared: self.shared.clone(),
+        })
+    }
+
     /// Appends a record and syncs it. `Ok` means the record is durable.
+    ///
+    /// # Errors
+    ///
+    /// As [`WalWriter::append_unsynced`], and `CommitOutcomeUnknown` if the sync fails.
     pub fn append(&mut self, record: &Record) -> Result<()> {
-        if self.poisoned {
-            return Err(Error::Poisoned);
+        self.append_unsynced(record)?;
+        let took = self
+            .shared
+            .sync(self.handle.as_ref(), self.appended_through)?;
+        self.last.sync += took;
+        Ok(())
+    }
+
+    /// Appends a record without syncing it (ADR 0023 decision 2.2). A rollover first syncs the
+    /// old segment (raising the synced-through timestamp to its last frame), then creates the
+    /// new segment. The frame carries the synced-through timestamp ([`SEGMENT_FORMAT`] 3).
+    ///
+    /// # Errors
+    ///
+    /// `TransactionTooLarge` (nothing written, the writer stays usable); `CommitOutcomeUnknown`
+    /// after an earlier failure or if this write fails (the writer is then permanently failed).
+    pub fn append_unsynced(&mut self, record: &Record) -> Result<()> {
+        if self.shared.failed() {
+            return Err(Error::CommitOutcomeUnknown);
         }
         let payload = encode_record(record);
         if payload.len() > MAX_RECORD {
@@ -723,7 +990,7 @@ impl WalWriter {
             });
         }
         self.write(&payload, record.commit_ts()).map_err(|_| {
-            self.poisoned = true;
+            self.shared.fail();
             Error::CommitOutcomeUnknown
         })
     }
@@ -731,27 +998,30 @@ impl WalWriter {
     fn write(&mut self, payload: &[u8], commit_ts: Timestamp) -> Result<()> {
         let framed_len = (FRAME_HEADER + payload.len()) as u64;
         let rollover = self.frames > 0 && self.len + framed_len > self.segment_size;
+        let mut synced = Duration::ZERO;
         if rollover {
             mark(self.probe.as_ref(), Phase::Rollover);
+            // The old segment is synced before the new one exists (decision 5: a tear can then
+            // only be in the last segment).
+            synced = self
+                .shared
+                .sync(self.handle.as_ref(), self.appended_through)?;
             let (file, header) = new_segment(self.vfs.as_ref(), commit_ts, Some(self.header.salt))?;
+            self.handle = file.sync_handle()?.into();
             self.file = file;
             self.header = header;
             self.len = HEADER_LEN as u64;
             self.frames = 0;
         }
         // Framed after a rollover: the CRC carries the salt of the segment it goes into.
-        let framed = self.header.frame(payload);
+        let framed = self.header.frame(payload, self.synced_through());
         mark(self.probe.as_ref(), Phase::Append);
         self.file.append(&framed)?;
-        #[allow(clippy::disallowed_methods)] // Phase 10 spec, "Clock seam": WAL sync timing only
-        let started = std::time::Instant::now();
-        self.file.sync_data()?;
-        let synced = started.elapsed();
-        self.sync.record(synced);
         self.last = LastWrite {
             sync: synced,
             rollover,
         };
+        self.appended_through = commit_ts;
         self.len += framed.len() as u64;
         self.frames += 1;
         self.appended
@@ -760,7 +1030,8 @@ impl WalWriter {
     }
 }
 
-/// Creates a format 2 segment with a fresh salt, redrawn while it equals `previous_salt`.
+/// Creates a segment of this binary's format with a fresh salt, redrawn while it equals
+/// `previous_salt`.
 fn new_segment(
     vfs: &dyn Vfs,
     first_commit_ts: Timestamp,
@@ -778,7 +1049,7 @@ fn new_segment(
     Ok((file, header))
 }
 
-/// The salt of the newest segment before `first_commit_ts` with a valid format 2 header, if
+/// The salt of the newest segment before `first_commit_ts` with a valid format 2 or 3 header, if
 /// any: the segment a new one at `first_commit_ts` follows.
 fn previous_salt(vfs: &dyn Vfs, first_commit_ts: Timestamp) -> Result<Option<u64>> {
     for (ts, name) in list_segments(vfs)?.into_iter().rev() {
@@ -871,6 +1142,225 @@ mod tests {
             .iter()
             .map(|e| e.record.commit_ts().get())
             .collect()
+    }
+
+    /// The frame offsets of a segment's valid frames, in order.
+    fn frame_offsets(data: &[u8]) -> Vec<usize> {
+        let h = SegmentHeader::parse(data).unwrap();
+        let mut pos = h.header_len();
+        let mut out = Vec::new();
+        while let Some((_, len, _)) = frame_at(data, pos, &h) {
+            out.push(pos);
+            pos += len;
+        }
+        out
+    }
+
+    /// Phase 20 (ADR 0023 decision 2): unsynced appends carry the synced-through timestamp;
+    /// a sync point syncs from another handle and raises it; `append` still syncs each frame.
+    #[test]
+    fn unsynced_appends_and_sync_points() {
+        let vfs = SimVfs::new(2);
+        let mut w =
+            WalWriter::create(Arc::new(vfs.clone()), Timestamp::new(1), 1 << 20, None).unwrap();
+        assert_eq!(
+            (w.appended_through(), w.synced_through()),
+            (Timestamp::ZERO, Timestamp::ZERO)
+        );
+        for ts in 1..=3 {
+            w.append_unsynced(&rec(ts, 10)).unwrap();
+        }
+        assert_eq!(w.appended_through(), Timestamp::new(3));
+        assert_eq!(w.synced_through(), Timestamp::ZERO);
+        let (name, _) = last_segment(&vfs);
+        assert_eq!(
+            vfs.durable_content(&name).unwrap().len(),
+            HEADER_LEN,
+            "nothing synced"
+        );
+        let point = w.sync_point().unwrap();
+        #[allow(clippy::disallowed_methods)] // ADR 0011: a real thread syncs the shared handle
+        let synced = std::thread::scope(|s| s.spawn(|| point.sync()).join().unwrap());
+        assert_eq!(synced, Ok(Timestamp::new(3)));
+        assert_eq!(w.synced_through(), Timestamp::new(3));
+        w.append_unsynced(&rec(4, 10)).unwrap();
+        w.append(&rec(5, 10)).unwrap();
+        assert_eq!(w.synced_through(), Timestamp::new(5));
+        let data = vfs.durable_content(&name).unwrap();
+        let h = SegmentHeader::parse(&data).unwrap();
+        let synced: Vec<u64> = frame_offsets(&data)
+            .into_iter()
+            .map(|pos| frame_at(&data, pos, &h).unwrap().2.get())
+            .collect();
+        assert_eq!(synced, vec![0, 0, 0, 3, 3], "synced_through per frame");
+        assert_eq!(w.sync_stats().count, 2);
+        // An old point already covered skips its sync.
+        assert_eq!(point.sync(), Ok(Timestamp::new(3)));
+        assert_eq!(w.sync_stats().count, 2);
+    }
+
+    /// A rollover syncs the old segment before creating the new one, and raises the
+    /// synced-through timestamp to the old segment's last frame.
+    #[test]
+    fn rollover_syncs_the_old_segment_first() {
+        let vfs = SimVfs::new(4);
+        let mut w = WalWriter::create(Arc::new(vfs.clone()), Timestamp::new(1), 400, None).unwrap();
+        let mut ts = 1;
+        while list_segments(&vfs).unwrap().len() < 2 {
+            w.append_unsynced(&rec(ts, 100)).unwrap();
+            ts += 1;
+        }
+        let segments = list_segments(&vfs).unwrap();
+        let first = vfs.durable_content(&segments[0].1).unwrap();
+        assert_eq!(
+            frame_offsets(&first).len() as u64,
+            ts - 2,
+            "every old frame durable"
+        );
+        assert_eq!(w.synced_through(), Timestamp::new(ts - 2));
+        assert!(w.last_write().rollover);
+        for seed in 0..10 {
+            assert_eq!(
+                vfs.crash(seed)
+                    .open(&segments[0].1)
+                    .unwrap()
+                    .read_all()
+                    .unwrap(),
+                first
+            );
+        }
+    }
+
+    /// Writes records 1..=n into one segment, syncing only through `synced` (the rest are an
+    /// unsynced group), and returns the file system and the segment's name.
+    fn group(n: u64, synced: u64) -> (SimVfs, String) {
+        let vfs = SimVfs::new(9);
+        let mut w =
+            WalWriter::create(Arc::new(vfs.clone()), Timestamp::new(1), 1 << 20, None).unwrap();
+        for ts in 1..=n {
+            w.append_unsynced(&rec(ts, 600)).unwrap();
+            if ts == synced {
+                w.sync_point().unwrap().sync().unwrap();
+            }
+        }
+        let name = list_segments(&vfs).unwrap()[0].1.clone();
+        (vfs, name)
+    }
+
+    /// Damages frame `i` (0-based) of `name`'s current content, as a torn sector would.
+    fn tear(vfs: &SimVfs, name: &str, i: usize) {
+        let mut data = vfs.open(name).unwrap().read_all().unwrap();
+        let at = frame_offsets(&data)[i] + 30;
+        data[at] ^= 0xff;
+        vfs.overwrite(name, data);
+    }
+
+    /// ADR 0023 decision 5: frame N + 1 torn and N + 2 valid in the last segment is a torn
+    /// group (a prefix ending at N, one frame lost after the tear) when N + 2 was appended
+    /// before any sync covering N + 1.
+    #[test]
+    fn torn_group_in_the_last_segment_is_a_prefix() {
+        let (vfs, name) = group(3, 1);
+        tear(&vfs, &name, 1);
+        let scan = read_wal(&vfs, Timestamp::ZERO).unwrap();
+        assert_eq!(
+            (timestamps(&scan), scan.torn_tail, scan.lost_after_tear),
+            (vec![1], true, 1)
+        );
+        // Two frames after the tear.
+        let (vfs, name) = group(4, 1);
+        tear(&vfs, &name, 1);
+        let scan = read_wal(&vfs, Timestamp::ZERO).unwrap();
+        assert_eq!((timestamps(&scan), scan.lost_after_tear), (vec![1], 2));
+        // A plain torn tail loses nothing after it.
+        let (vfs, name) = group(3, 1);
+        tear(&vfs, &name, 2);
+        let scan = read_wal(&vfs, Timestamp::ZERO).unwrap();
+        assert_eq!((timestamps(&scan), scan.lost_after_tear), (vec![1, 2], 0));
+    }
+
+    /// A tear followed by a frame appended after a sync covering the torn frame is
+    /// corruption (bit rot in a frame known durable), as is a valid frame repeating the torn
+    /// timestamp.
+    #[test]
+    fn tear_of_a_synced_frame_is_corruption() {
+        let (vfs, name) = group(3, 2);
+        tear(&vfs, &name, 1);
+        assert!(matches!(
+            read_wal(&vfs, Timestamp::ZERO),
+            Err(Error::WalCorrupted { .. })
+        ));
+        // The frame after the tear carries the torn timestamp: not a torn group.
+        let (vfs, name) = group(2, 1);
+        let mut data = vfs.open(&name).unwrap().read_all().unwrap();
+        let h = SegmentHeader::parse(&data).unwrap();
+        let second = frame_offsets(&data)[1];
+        data.truncate(second);
+        data.extend_from_slice(&[0xab; 40]);
+        data.extend_from_slice(&h.frame(&encode_record(&rec(2, 10)), Timestamp::new(1)));
+        vfs.overwrite(&name, data);
+        assert!(matches!(
+            read_wal(&vfs, Timestamp::ZERO),
+            Err(Error::WalCorrupted { .. })
+        ));
+    }
+
+    /// The torn-group pattern in a segment that is not the last one is corruption.
+    #[test]
+    fn torn_group_in_an_earlier_segment_is_corruption() {
+        let (vfs, name) = group(3, 1);
+        tear(&vfs, &name, 1);
+        let mut w =
+            WalWriter::create(Arc::new(vfs.clone()), Timestamp::new(4), 1 << 20, None).unwrap();
+        w.append(&rec(4, 10)).unwrap();
+        assert!(matches!(
+            read_wal(&vfs, Timestamp::ZERO),
+            Err(Error::WalCorrupted { .. })
+        ));
+    }
+
+    /// After a failed sync no later sync raises the synced-through timestamp, through any
+    /// sync point, even when the device would now succeed.
+    #[test]
+    fn no_durable_rise_after_a_sync_failure() {
+        let vfs = SimVfs::new(3);
+        let mut w =
+            WalWriter::create(Arc::new(vfs.clone()), Timestamp::new(1), 1 << 20, None).unwrap();
+        w.append(&rec(1, 10)).unwrap();
+        w.append_unsynced(&rec(2, 10)).unwrap();
+        let earlier = w.sync_point().unwrap();
+        w.append_unsynced(&rec(3, 10)).unwrap();
+        let point = w.sync_point().unwrap();
+        vfs.fail_syncs(1.0);
+        assert_eq!(point.sync(), Err(Error::CommitOutcomeUnknown));
+        vfs.clear_faults();
+        assert_eq!(point.sync(), Err(Error::CommitOutcomeUnknown));
+        assert_eq!(earlier.sync(), Err(Error::CommitOutcomeUnknown));
+        assert_eq!(
+            w.append_unsynced(&rec(4, 10)),
+            Err(Error::CommitOutcomeUnknown)
+        );
+        assert!(w.poisoned());
+        assert_eq!(w.synced_through(), Timestamp::new(1));
+    }
+
+    /// Phase 20 (decision D2): a format 2 segment that must be read is refused.
+    #[test]
+    fn format_2_segments_are_refused() {
+        let vfs = SimVfs::new(1);
+        crate::testing::write_segment(&vfs, &[rec(1, 10), rec(2, 10)], FORMAT_2, 0, None).unwrap();
+        assert!(matches!(
+            read_wal(&vfs, Timestamp::ZERO),
+            Err(Error::Unsupported { message }) if message.contains("WAL format 2")
+        ));
+        // Covered by the replay start, it is skipped unread.
+        let mut w =
+            WalWriter::create(Arc::new(vfs.clone()), Timestamp::new(3), 1 << 20, None).unwrap();
+        w.append(&rec(3, 10)).unwrap();
+        assert_eq!(
+            timestamps(&read_wal(&vfs, Timestamp::new(2)).unwrap()),
+            vec![3]
+        );
     }
 
     #[test]
@@ -983,7 +1473,14 @@ mod tests {
         vfs.fail_syncs(1.0);
         assert_eq!(w.append(&rec(2, 10)), Err(Error::CommitOutcomeUnknown));
         vfs.fail_syncs(0.0);
-        assert_eq!(w.append(&rec(3, 10)), Err(Error::Poisoned));
+        // The failure is permanent (ADR 0023 decision 2.3): appends and sync points.
+        assert_eq!(w.append(&rec(3, 10)), Err(Error::CommitOutcomeUnknown));
+        assert_eq!(
+            w.append_unsynced(&rec(3, 10)),
+            Err(Error::CommitOutcomeUnknown)
+        );
+        assert_eq!(w.sync_point().unwrap_err(), Error::CommitOutcomeUnknown);
+        assert_eq!(w.synced_through(), Timestamp::new(1));
     }
 
     fn last_segment(vfs: &SimVfs) -> (String, Vec<u8>) {
@@ -1126,7 +1623,7 @@ mod tests {
         let (name, mut data) = last_segment(&vfs);
         data.extend_from_slice(&[0xab; 37]);
         let header = SegmentHeader::parse(&data).unwrap();
-        data.extend_from_slice(&header.frame(&encode_record(&rec(3, 10))));
+        data.extend_from_slice(&header.frame(&encode_record(&rec(3, 10)), Timestamp::ZERO));
         vfs.overwrite(&name, data);
         assert!(matches!(
             read_wal(&vfs, Timestamp::ZERO),
@@ -1138,7 +1635,7 @@ mod tests {
     fn invalid_frames() {
         let h = SegmentHeader::new(Timestamp::new(1), 42);
         let payload = encode_record(&rec(1, 10));
-        let good = h.frame(&payload);
+        let good = h.frame(&payload, Timestamp::ZERO);
         assert!(frame_at(&good, 0, &h).is_some());
         let mut zero_len = good.clone();
         zero_len[..4].copy_from_slice(&0u32.to_le_bytes());
@@ -1146,7 +1643,7 @@ mod tests {
         let mut huge = good.clone();
         huge[..4].copy_from_slice(&(MAX_RECORD as u32 + 1).to_le_bytes());
         assert!(frame_at(&huge, 0, &h).is_none());
-        let undecodable = h.frame(&[9, 9, 9]); // valid CRC, unknown format version
+        let undecodable = h.frame(&[9, 9, 9], Timestamp::ZERO); // valid CRC, unknown format version
         assert!(frame_at(&undecodable, 0, &h).is_none());
         assert!(frame_at(&good[..good.len() - 1], 0, &h).is_none());
     }
@@ -1157,7 +1654,7 @@ mod tests {
         vfs.fail_writes(1.0);
         assert_eq!(w.append(&rec(2, 10)), Err(Error::CommitOutcomeUnknown));
         vfs.clear_faults();
-        assert_eq!(w.append(&rec(2, 10)), Err(Error::Poisoned));
+        assert_eq!(w.append(&rec(2, 10)), Err(Error::CommitOutcomeUnknown));
 
         let (vfs, mut w) = setup(200, 1);
         vfs.halt_after(0); // the rollover's create fails
@@ -1191,7 +1688,7 @@ mod tests {
                 if let Record::Commit(c) = &mut r {
                     c.txn_id = TxnId::new(txn);
                 }
-                inner.frame(&encode_record(&r))
+                inner.frame(&encode_record(&r), Timestamp::ZERO)
             })
             .find(|f| f.iter().all(u8::is_ascii))
             .unwrap();
@@ -1202,7 +1699,7 @@ mod tests {
         {
             *row = Row::new(vec![Value::text(&text)]);
         }
-        let mut torn = header.frame(&encode_record(&outer));
+        let mut torn = header.frame(&encode_record(&outer), Timestamp::ZERO);
         torn[..8].fill(0);
         data.extend_from_slice(&torn);
         vfs.overwrite(&name, data);
@@ -1233,7 +1730,8 @@ mod tests {
     fn format_2_header_layout() {
         let h = SegmentHeader::new(Timestamp::new(7), 0x0102_0304_0506_0708);
         let bytes = h.encode();
-        let mut expected = b"NXWAL\0\0\x02".to_vec();
+        // Format 3 keeps format 2's header layout (only the format byte differs).
+        let mut expected = b"NXWAL\0\0\x03".to_vec();
         expected.extend_from_slice(&7u64.to_le_bytes());
         expected.extend_from_slice(&0x0102_0304_0506_0708u64.to_le_bytes());
         let crc = crc32c::crc32c(&expected);
@@ -1258,22 +1756,38 @@ mod tests {
             (1, Timestamp::new(7), 0)
         );
         assert_eq!((h1.header_len(), h1.encode()), (HEADER_LEN_V1, v1.clone()));
-        v1[7] = 3;
+        v1[7] = 4;
         assert_eq!(SegmentHeader::parse(&v1), None, "unknown format byte");
+        // Format 2 parses (to be refused by the reader).
+        let mut v2 = bytes.clone();
+        v2[7] = FORMAT_2;
+        let crc = crc32c::crc32c(&v2[..24]);
+        v2[24..].copy_from_slice(&crc.to_le_bytes());
+        assert_eq!(SegmentHeader::parse(&v2).map(|h| h.format), Some(FORMAT_2));
     }
 
     #[test]
     fn frame_crc_mixes_in_the_salt() {
         let payload = encode_record(&rec(1, 10));
         let h = SegmentHeader::new(Timestamp::new(1), 99);
-        let framed = h.frame(&payload);
+        let framed = h.frame(&payload, Timestamp::new(0x55));
         let len = (payload.len() as u32).to_le_bytes();
         let mut covered = 99u64.to_le_bytes().to_vec();
         covered.extend_from_slice(&len);
+        covered.extend_from_slice(&0x55u64.to_le_bytes());
         covered.extend_from_slice(&payload);
         assert_eq!(framed[..4], len);
         assert_eq!(framed[4..8], crc32c::crc32c(&covered).to_le_bytes());
-        assert_eq!(framed[8..], payload[..]);
+        assert_eq!(framed[8..16], 0x55u64.to_le_bytes(), "synced_through");
+        assert_eq!(framed[16..], payload[..]);
+        assert_eq!(
+            frame_at(&framed, 0, &h).map(|f| f.2),
+            Some(Timestamp::new(0x55))
+        );
+        // A changed `synced_through` fails the CRC.
+        let mut changed = framed.clone();
+        changed[8] ^= 1;
+        assert!(frame_at(&changed, 0, &h).is_none());
         // The same frame in a segment with another salt is invalid.
         assert!(frame_at(&framed, 0, &h).is_some());
         let other = SegmentHeader::new(Timestamp::new(1), 100);
@@ -1286,7 +1800,7 @@ mod tests {
         let mut unsalted = len.to_vec();
         unsalted.extend_from_slice(&payload);
         assert_eq!(
-            v1.frame(&payload)[4..8],
+            v1.frame(&payload, Timestamp::ZERO)[4..8],
             crc32c::crc32c(&unsalted).to_le_bytes()
         );
     }
@@ -1303,7 +1817,7 @@ mod tests {
         let ts = read_wal(&vfs, Timestamp::ZERO).unwrap().entries.len() as u64 + 1;
         let copied = SegmentHeader::parse(&first)
             .unwrap()
-            .frame(&encode_record(&rec(ts, 100)));
+            .frame(&encode_record(&rec(ts, 100)), Timestamp::ZERO);
         assert!(frame_at(&copied, 0, &header).is_none());
         data.extend_from_slice(&copied);
         vfs.overwrite(&name, data);
@@ -1445,8 +1959,12 @@ mod tests {
                 format,
                 ..SegmentHeader::new(Timestamp::new(1), 3)
             };
-            let framed = h.frame(&crate::codec::encode_record_as(&rec(5, 1), format));
-            let ts_at = FRAME_HEADER + if format == FORMAT_1 { 2 } else { 3 };
+            let framed = h.frame(
+                &crate::codec::encode_record_as(&rec(5, 1), h.record_format()),
+                Timestamp::ZERO,
+            );
+            let fh = h.frame_header_len();
+            let ts_at = fh + if format == FORMAT_1 { 2 } else { 3 };
             assert_eq!(
                 framed[ts_at..ts_at + 8],
                 5u64.to_le_bytes(),
@@ -1461,14 +1979,14 @@ mod tests {
             assert_eq!(frame_at(&framed, 0, &h).is_some(), format != FORMAT_1);
             // Every pre-filtered byte matters.
             for (i, value) in [
-                (FRAME_HEADER, 9),     // payload format
-                (FRAME_HEADER + 1, 9), // kind
-                (FRAME_HEADER + 2, 9), // kind_version (format 2) or commit_ts byte 0
+                (fh, 9),     // payload format
+                (fh + 1, 9), // kind
+                (fh + 2, 9), // kind_version (record format 2) or commit_ts byte 0
             ] {
                 let mut bad = framed.clone();
                 bad[i] = value;
                 let filtered = !plausible_frame(&bad, 0, Timestamp::new(4), &h);
-                let ts_byte = format == FORMAT_1 && i == FRAME_HEADER + 2;
+                let ts_byte = format == FORMAT_1 && i == fh + 2;
                 assert_eq!(filtered, !ts_byte, "format {format} byte {i}");
             }
             let other = SegmentHeader {
@@ -1482,7 +2000,7 @@ mod tests {
             assert!(!plausible_frame(&framed, 0, Timestamp::ZERO, &other));
             let min = if format == FORMAT_1 { 10 } else { 11 };
             assert!(!plausible_frame(
-                &framed[..FRAME_HEADER + min - 1],
+                &framed[..fh + min - 1],
                 0,
                 Timestamp::ZERO,
                 &h
@@ -1580,8 +2098,11 @@ mod tests {
         let mut f = vfs.create(&segment_name(Timestamp::new(first))).unwrap();
         f.append(&header.encode()).unwrap();
         for r in records {
-            f.append(&header.frame(&crate::codec::encode_record_as(r, FORMAT_1)))
-                .unwrap();
+            f.append(&header.frame(
+                &crate::codec::encode_record_as(r, FORMAT_1),
+                Timestamp::ZERO,
+            ))
+            .unwrap();
         }
         f.sync().unwrap();
         vfs.sync_dir().unwrap();
@@ -1608,7 +2129,7 @@ mod tests {
                     .format
             })
             .collect();
-        assert_eq!(formats, vec![1, 1, 2]);
+        assert_eq!(formats, vec![1, 1, SEGMENT_FORMAT]);
         let first = segment_name(Timestamp::new(1));
         assert!(
             matches!(read_wal(&vfs, Timestamp::ZERO), Err(Error::Unsupported { message }) if message.contains(&first) && message.contains("WAL format 1"))
@@ -1648,11 +2169,14 @@ mod tests {
             ..v2
         };
         let r = rec(1, 10);
-        assert!(frame_at(&v2.frame(&encode_record(&r)), 0, &v2).is_some());
+        assert!(frame_at(&v2.frame(&encode_record(&r), Timestamp::ZERO), 0, &v2).is_some());
         // Phase 19: not even a format 1 payload in a format 1 segment decodes.
         assert!(
             frame_at(
-                &v1.frame(&crate::codec::encode_record_as(&r, FORMAT_1)),
+                &v1.frame(
+                    &crate::codec::encode_record_as(&r, FORMAT_1),
+                    Timestamp::ZERO
+                ),
                 0,
                 &v1
             )
@@ -1660,12 +2184,15 @@ mod tests {
         );
         assert!(
             frame_at(
-                &v2.frame(&crate::codec::encode_record_as(&r, FORMAT_1)),
+                &v2.frame(
+                    &crate::codec::encode_record_as(&r, FORMAT_1),
+                    Timestamp::ZERO
+                ),
                 0,
                 &v2
             )
             .is_none()
         );
-        assert!(frame_at(&v1.frame(&encode_record(&r)), 0, &v1).is_none());
+        assert!(frame_at(&v1.frame(&encode_record(&r), Timestamp::ZERO), 0, &v1).is_none());
     }
 }

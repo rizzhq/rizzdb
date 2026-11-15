@@ -344,6 +344,7 @@ impl MirroredDurable {
         // The full rules include the meta rules.
         debug_assert_eq!(self.durable.meta().validate(&record), Ok(()));
         self.durable.append_validated(&record)?;
+        self.durable.sync_point()?.sync()?;
         self.state.apply(&record);
         Ok(())
     }

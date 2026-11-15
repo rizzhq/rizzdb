@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use nexdb_core::Result;
-use nexdb_log::{Vfs, VfsFile, VfsReadFile};
+use nexdb_log::{SyncHandle, Vfs, VfsFile, VfsReadFile};
 
 /// Records (release) or panics on (debug) a non-WAL operation inside the commit section.
 #[derive(Clone, Debug)]
@@ -181,6 +181,30 @@ impl VfsFile for CheckedFile {
     }
 
     fn sync_data(&mut self) -> Result<()> {
+        self.check.op("sync_data", Some(&self.name));
+        self.inner.sync_data()
+    }
+
+    fn sync_handle(&self) -> Result<Box<dyn SyncHandle>> {
+        self.check.op("sync_handle", Some(&self.name));
+        Ok(Box::new(CheckedSyncHandle {
+            inner: self.inner.sync_handle()?,
+            name: self.name.clone(),
+            check: self.check.clone(),
+        }))
+    }
+}
+
+/// A checked [`SyncHandle`]: its `sync_data` inside the commit section (a drain's own sync) is
+/// checked like the file's.
+struct CheckedSyncHandle {
+    inner: Box<dyn SyncHandle>,
+    name: String,
+    check: Check,
+}
+
+impl SyncHandle for CheckedSyncHandle {
+    fn sync_data(&self) -> Result<()> {
         self.check.op("sync_data", Some(&self.name));
         self.inner.sync_data()
     }

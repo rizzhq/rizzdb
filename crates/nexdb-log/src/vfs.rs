@@ -65,6 +65,26 @@ pub trait VfsFile: Send {
     /// Makes the content durable without forcing unrelated metadata (`fdatasync`); the length
     /// of appended data is included.
     fn sync_data(&mut self) -> Result<()>;
+    /// A handle that makes this file's content durable from another thread, while this handle
+    /// keeps appending (Phase 20 spec, "WAL"; ADR 0023 decision 2.3: the durability leader syncs
+    /// with no lock held). Its `sync_data` has this file's own `sync_data` semantics, crash
+    /// model included; it covers at least every byte appended before the call.
+    ///
+    /// # Errors
+    ///
+    /// I/O errors (`StdVfs`: the descriptor could not be duplicated).
+    fn sync_handle(&self) -> Result<Box<dyn SyncHandle>>;
+}
+
+/// A shared handle that syncs one open file (see [`VfsFile::sync_handle`]).
+pub trait SyncHandle: Send + Sync {
+    /// The file's `sync_data`: every byte appended before the call is durable on `Ok`.
+    ///
+    /// # Errors
+    ///
+    /// I/O errors; after one, the bytes not yet durable must be assumed lost (the WAL fails
+    /// permanently, ADR 0023 decision 2.3).
+    fn sync_data(&self) -> Result<()>;
 }
 
 /// A shared read-only handle of an existing file (see [`Vfs::open_read`]).
@@ -262,6 +282,35 @@ impl VfsFile for StdFile {
             .sync_data()
             .map_err(|e| io_error("sync_data", &self.name, e))
     }
+
+    fn sync_handle(&self) -> Result<Box<dyn SyncHandle>> {
+        // A duplicated descriptor shares the open file description: `fdatasync` on it covers
+        // every write through the original.
+        let file = self
+            .file
+            .try_clone()
+            .map_err(|e| io_error("sync_handle", &self.name, e))?;
+        Ok(Box::new(StdSyncHandle {
+            name: self.name.clone(),
+            file,
+        }))
+    }
+}
+
+/// [`StdFile::sync_handle`]'s handle: a duplicated descriptor (`File::try_clone`).
+#[cfg(unix)]
+struct StdSyncHandle {
+    name: String,
+    file: File,
+}
+
+#[cfg(unix)]
+impl SyncHandle for StdSyncHandle {
+    fn sync_data(&self) -> Result<()> {
+        self.file
+            .sync_data()
+            .map_err(|e| io_error("sync_data", &self.name, e))
+    }
 }
 
 // `File` reads through `&self` (`pread`), so one handle serves every thread.
@@ -296,7 +345,12 @@ mod tests {
         vfs.sync_dir().unwrap();
         assert_eq!(vfs.list().unwrap(), vec!["b".to_owned()]);
         let mut g = vfs.open("b").unwrap();
+        let handle = g.sync_handle().unwrap();
         g.append(b"!").unwrap();
+        handle.sync_data().unwrap();
+        drop(g);
+        handle.sync_data().unwrap();
+        let g = vfs.open("b").unwrap();
         assert_eq!(g.read_all().unwrap(), b"hello world!");
         vfs.remove("b").unwrap();
         assert!(vfs.list().unwrap().is_empty());

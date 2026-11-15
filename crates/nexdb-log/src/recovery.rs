@@ -48,6 +48,10 @@ pub struct RecoveryReport {
     pub replayed: usize,
     /// The last segment ended in a torn frame or header.
     pub torn_tail: bool,
+    /// Valid WAL frames after an accepted tear (a torn group of never-durable frames, ADR 0023
+    /// decision 5), dropped with it. The re-persist installs a manifest at the tear, and the
+    /// fresh segment replaces the one after it, before any new commit.
+    pub lost_after_tear: u64,
     /// Whether recovery re-persisted (wrote component files and a manifest).
     pub checkpointed: bool,
     /// Files newer than the chosen manifest, left in place: manifests numbered above it and
@@ -657,7 +661,7 @@ pub fn replay(
     }
     let mut reader = WalReader::new(vfs, from)?;
     let (mut last, mut last_file) = (None::<Timestamp>, None::<String>);
-    let (mut replayed, mut torn_tail) = (0usize, false);
+    let (mut replayed, mut torn_tail, mut lost_after_tear) = (0usize, false, 0u64);
     let mut stopped: Option<(Truncation, Timestamp)> = None;
     'segments: while let Some(segment) = reader.next_segment()? {
         last_file = Some(segment.name.clone());
@@ -708,6 +712,7 @@ pub fn replay(
             }
         }
         torn_tail |= segment.torn_tail;
+        lost_after_tear += segment.lost_after_tear;
     }
     let end = last.unwrap_or(from);
     let components = std::iter::once(("system".to_owned(), plan.manifest.system.replay_from))
@@ -745,6 +750,7 @@ pub fn replay(
     };
     plan.report.replayed = replayed;
     plan.report.torn_tail = torn_tail;
+    plan.report.lost_after_tear = lost_after_tear;
     if plan.report.truncated.is_none() {
         plan.report.truncated.clone_from(&truncated);
     }

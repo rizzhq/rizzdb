@@ -609,6 +609,25 @@ impl VfsFile for HookFile {
         self.shared.fire();
         self.inner.sync_data()
     }
+    fn sync_handle(&self) -> Result<Box<dyn nexdb_log::SyncHandle>> {
+        Ok(Box::new(HookSync {
+            inner: self.inner.sync_handle()?,
+            shared: self.shared.clone(),
+        }))
+    }
+}
+
+/// A sync handle that fires the hook like its file's own `sync_data`.
+struct HookSync {
+    inner: Box<dyn nexdb_log::SyncHandle>,
+    shared: Arc<Shared>,
+}
+
+impl nexdb_log::SyncHandle for HookSync {
+    fn sync_data(&self) -> Result<()> {
+        self.shared.fire();
+        self.inner.sync_data()
+    }
 }
 
 const KEYS: i64 = 12;

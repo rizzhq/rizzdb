@@ -1048,6 +1048,9 @@ impl VfsFile for RecordingFile {
     fn sync_data(&mut self) -> Result<()> {
         self.inner.sync_data()
     }
+    fn sync_handle(&self) -> Result<Box<dyn nexdb_log::vfs::SyncHandle>> {
+        self.inner.sync_handle()
+    }
 }
 
 impl Vfs for Recording {
