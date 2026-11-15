@@ -2150,6 +2150,8 @@ pub struct ReadLine {
     /// Bloom filter probes, negatives and false positives (counted from above) per
     /// operation.
     pub bloom_per_op: [f64; 3],
+    /// Blocks the cache held after the pass (reported: how many blocks the capacity holds).
+    pub cache_blocks: u64,
     /// Phase 21 (exit 5): entries-block values decoded per operation (`entry_values_decoded`,
     /// whole and projected; 0 for the reference authority).
     pub values_decoded_per_op: f64,
@@ -2264,6 +2266,22 @@ pub fn lsm_reads(
             g
         })
         .collect();
+    // Reported, not gated (review of item 9): 100 sorted RowIds drawn within a window of
+    // 1 000 sequences (deleted rows' ids included: they read as absent).
+    let clustered: Vec<Vec<nexdb_core::RowId>> = (0..(ops / 10).max(1))
+        .map(|_| {
+            let from = key_rng.random_range(0..(rows - 1_000).max(1));
+            let mut ids: Vec<nexdb_core::RowId> = (0..100)
+                .map(|_| {
+                    let seq = u64::try_from(from + key_rng.random_range(0..1_000)).expect("seq");
+                    nexdb_core::RowId::new(nexdb_core::PartitionId::ZERO, seq)
+                })
+                .collect();
+            ids.sort_unstable();
+            ids.dedup();
+            ids
+        })
+        .collect();
     let group_ids = |rids: &[nexdb_core::RowId], g: &[usize]| -> Vec<nexdb_core::RowId> {
         let mut ids: Vec<_> = g.iter().map(|i| rids[*i]).collect();
         ids.sort_unstable();
@@ -2354,6 +2372,21 @@ pub fn lsm_reads(
                 .expect("read")
                 .len()
         }),
+    ));
+    kinds.push((
+        "100 clustered gets by RowId",
+        clustered.len(),
+        Box::new(|tx, i, _| {
+            clustered[i]
+                .iter()
+                .filter(|id| tx.get(ITEMS, **id).expect("read").is_some())
+                .count()
+        }),
+    ));
+    kinds.push((
+        "multi_get of 100 clustered RowIds",
+        clustered.len(),
+        Box::new(|tx, i, _| tx.get_many(ITEMS, &clustered[i]).expect("read").len()),
     ));
     // RowIds of the present keys, read before any timed pass.
     let rids: Vec<nexdb_core::RowId> = {
@@ -2454,6 +2487,7 @@ fn measure_kind(
                 rows_per_op: returned as f64 / n as f64,
                 bloom_per_op: [per(d[2]), per(d[3]), per(d[4])],
                 values_decoded_per_op: per(decoded),
+                cache_blocks: engine.lsm_cache_stats().blocks,
             },
         );
     }
