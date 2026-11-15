@@ -1,7 +1,7 @@
 # Phase 19 — Engine decomposition and legacy removal
 
-- **Status:** Approved (2026-11-14, by agent judgment after one agent review round with 9
-  findings, all resolved below; [P2 decision log](../p2-decision-log.md) row 9)
+- **Status:** Done (2026-11-15; code review: 3 low findings, resolved below). Approved
+  2026-11-14 by agent judgment after one agent review round with 9 findings, all resolved below; [P2 decision log](../p2-decision-log.md) row 9)
 - **Plan section:** [`docs/p2-plan.md#phase-19--engine-decomposition-and-legacy-removal`](../p2-plan.md)
 - **ADRs:** none new. Decision D2 (no compatibility) removes the P0 upgrade, which ADR 0018
   decided ("Upgrade and replay details", rule 11), and WAL format 1 (ADR 0002). ADRs 0002, 0012
@@ -310,5 +310,16 @@ None.
 | spec | agent review | 7 `TestHooks` types and defaults wrong; plan deviation; bench uses | Types kept, hand-written `Default`, deviation recorded (row 9) |
 | spec | agent review | 8 Performance criterion not checkable | Commands, runs, statistic named; `nextest list` diff |
 | spec | agent review | 9 `pump_batch` edits a test | Listed in "Removal order" |
+| 1–4 | code review | 1 A crash of the old upgrade between installing the re-persist manifest and creating the format 2 segment leaves a final format 1 segment; it is now refused | Accepted under D2 (no compatibility); nothing is deleted, and the old binary can finish the upgrade. Recorded here |
+| 1–4 | code review | 2 `create` on an existing database read every WAL segment (legacy scan first) | `bootstrap` checks the newest valid manifest first; a v1 manifest counts as a database; only a manifest-less directory pays for the scan |
+| 1–4 | code review | 3 No test for a torn format 1 segment alone (implementation note 2) | `open_and_create_refuse_a_torn_format_1_segment`; the error kind after an invalid-header segment (`Unsupported` vs `WalCorrupted`) left as is |
 
 ## Retro
+
+- The split into modules was mechanical and reviewable as pure moves (code-line comparison);
+  keeping test paths stable (`#[path]`) made the `nextest list` diff an exact check.
+- The legacy refusal is the delicate part: every check that reads a directory runs before
+  `bootstrap` removes anything; the code review re-traced each path.
+- The slow seed 17857026862760873245 of `representations_load_after_crash` (≈ 11 min, LSM
+  write admission after a simulated halt) predates the phase; it is tracked for Phase 20,
+  whose admission and drain changes touch that path.

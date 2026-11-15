@@ -1092,6 +1092,27 @@ fn open_and_create_refuse_a_format_1_wal() {
     assert_eq!(snapshot(&vfs), files, "create removed nothing");
 }
 
+/// A torn P0 segment (its first frame cut short) with no manifest or checkpoint beside it is
+/// still a database: `create` refuses it instead of removing it (Phase 19 review), and `open`
+/// refuses it as WAL format 1.
+#[test]
+fn open_and_create_refuse_a_torn_format_1_segment() {
+    let vfs = p0_fixture(2, 1);
+    remove_manifests(&vfs, true);
+    for (_, name) in list_segments(&vfs).unwrap().into_iter().skip(1) {
+        vfs.remove(&name).unwrap();
+    }
+    let name = segment_name(Timestamp::new(1));
+    let data = vfs.open(&name).unwrap().read_all().unwrap();
+    vfs.remove(&name).unwrap();
+    let mut f = vfs.create(&name).unwrap();
+    f.append(&data[..data.len().min(16 + 5)]).unwrap();
+    f.sync_data().unwrap();
+    drop(f);
+    vfs.sync_dir().unwrap();
+    assert_refused(&vfs, &name, "WAL format 1");
+}
+
 // ---------------------------------------------------------------------------------------------
 // Persisted derived entries (Phase 14 work item 3)
 // ---------------------------------------------------------------------------------------------
