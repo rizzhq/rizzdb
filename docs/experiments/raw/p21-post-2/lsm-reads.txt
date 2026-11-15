@@ -1,0 +1,649 @@
+lsm config: LsmConfig { memory_budget: 268435456, block_bytes: 4096, bloom_bits_per_key: 10, run_target_bytes: 8388608, level_base_bytes: 33554432, level_ratio: 10, l0_trigger: 4, l0_stop: 12, max_frozen: 2, max_memtable_age: 60s, checkpoint_wal_bytes: 67108864, stall_timeout: 60s, memtable_bytes: None, block_cache: true, max_block_entries: 1024, column_block_bytes: 16384 }
+ReadsReport {
+    run: "Reference cold",
+    reads: {
+        "100 gets by RowId": ReadLine {
+            latency: [
+                42.299µs,
+                106.045µs,
+            ],
+            ops: 2000,
+            blocks_per_op: 0.0,
+            reads_per_op: 0.0,
+            rows_per_op: 99.7575,
+            bloom_per_op: [
+                0.0,
+                0.0,
+                0.0,
+            ],
+            values_decoded_per_op: 0.0,
+        },
+        "RowId range of 10 000": ReadLine {
+            latency: [
+                677.981µs,
+                730.73µs,
+            ],
+            ops: 2000,
+            blocks_per_op: 0.0,
+            reads_per_op: 0.0,
+            rows_per_op: 9931.039,
+            bloom_per_op: [
+                0.0,
+                0.0,
+                0.0,
+            ],
+            values_decoded_per_op: 0.0,
+        },
+        "RowId range of 100": ReadLine {
+            latency: [
+                8.055µs,
+                13.899µs,
+            ],
+            ops: 20000,
+            blocks_per_op: 0.0,
+            reads_per_op: 0.0,
+            rows_per_op: 99.99145,
+            bloom_per_op: [
+                0.0,
+                0.0,
+                0.0,
+            ],
+            values_decoded_per_op: 0.0,
+        },
+        "key range of 100": ReadLine {
+            latency: [
+                21.507µs,
+                30.637µs,
+            ],
+            ops: 20000,
+            blocks_per_op: 0.0,
+            reads_per_op: 0.0,
+            rows_per_op: 89.99255,
+            bloom_per_op: [
+                0.0,
+                0.0,
+                0.0,
+            ],
+            values_decoded_per_op: 0.0,
+        },
+        "multi_get of 100 RowIds": ReadLine {
+            latency: [
+                32.626µs,
+                78.413µs,
+            ],
+            ops: 2000,
+            blocks_per_op: 0.0,
+            reads_per_op: 0.0,
+            rows_per_op: 99.7575,
+            bloom_per_op: [
+                0.0,
+                0.0,
+                0.0,
+            ],
+            values_decoded_per_op: 0.0,
+        },
+        "point by RowId": ReadLine {
+            latency: [
+                980ns,
+                1.615µs,
+            ],
+            ops: 20000,
+            blocks_per_op: 0.0,
+            reads_per_op: 0.0,
+            rows_per_op: 1.0,
+            bloom_per_op: [
+                0.0,
+                0.0,
+                0.0,
+            ],
+            values_decoded_per_op: 0.0,
+        },
+        "point by absent key": ReadLine {
+            latency: [
+                641ns,
+                1.267µs,
+            ],
+            ops: 20000,
+            blocks_per_op: 0.0,
+            reads_per_op: 0.0,
+            rows_per_op: 0.0,
+            bloom_per_op: [
+                0.0,
+                0.0,
+                0.0,
+            ],
+            values_decoded_per_op: 0.0,
+        },
+        "point by key": ReadLine {
+            latency: [
+                1.611µs,
+                2.561µs,
+            ],
+            ops: 20000,
+            blocks_per_op: 0.0,
+            reads_per_op: 0.0,
+            rows_per_op: 1.0,
+            bloom_per_op: [
+                0.0,
+                0.0,
+                0.0,
+            ],
+            values_decoded_per_op: 0.0,
+        },
+    },
+    bloom: (
+        [
+            0,
+            0,
+            0,
+        ],
+        0.0,
+    ),
+    cache_hit_rate: 0.0,
+    shape: (
+        [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ],
+        [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ],
+    ),
+}
+ReadsReport {
+    run: "Reference warm",
+    reads: {
+        "100 gets by RowId": ReadLine {
+            latency: [
+                40.912µs,
+                48.796µs,
+            ],
+            ops: 2000,
+            blocks_per_op: 0.0,
+            reads_per_op: 0.0,
+            rows_per_op: 99.7575,
+            bloom_per_op: [
+                0.0,
+                0.0,
+                0.0,
+            ],
+            values_decoded_per_op: 0.0,
+        },
+        "RowId range of 10 000": ReadLine {
+            latency: [
+                672.565µs,
+                727.983µs,
+            ],
+            ops: 2000,
+            blocks_per_op: 0.0,
+            reads_per_op: 0.0,
+            rows_per_op: 9931.039,
+            bloom_per_op: [
+                0.0,
+                0.0,
+                0.0,
+            ],
+            values_decoded_per_op: 0.0,
+        },
+        "RowId range of 100": ReadLine {
+            latency: [
+                7.897µs,
+                13.634µs,
+            ],
+            ops: 20000,
+            blocks_per_op: 0.0,
+            reads_per_op: 0.0,
+            rows_per_op: 99.99145,
+            bloom_per_op: [
+                0.0,
+                0.0,
+                0.0,
+            ],
+            values_decoded_per_op: 0.0,
+        },
+        "key range of 100": ReadLine {
+            latency: [
+                21.371µs,
+                30.461µs,
+            ],
+            ops: 20000,
+            blocks_per_op: 0.0,
+            reads_per_op: 0.0,
+            rows_per_op: 89.99255,
+            bloom_per_op: [
+                0.0,
+                0.0,
+                0.0,
+            ],
+            values_decoded_per_op: 0.0,
+        },
+        "multi_get of 100 RowIds": ReadLine {
+            latency: [
+                31.493µs,
+                39.952µs,
+            ],
+            ops: 2000,
+            blocks_per_op: 0.0,
+            reads_per_op: 0.0,
+            rows_per_op: 99.7575,
+            bloom_per_op: [
+                0.0,
+                0.0,
+                0.0,
+            ],
+            values_decoded_per_op: 0.0,
+        },
+        "point by RowId": ReadLine {
+            latency: [
+                591ns,
+                1.046µs,
+            ],
+            ops: 20000,
+            blocks_per_op: 0.0,
+            reads_per_op: 0.0,
+            rows_per_op: 1.0,
+            bloom_per_op: [
+                0.0,
+                0.0,
+                0.0,
+            ],
+            values_decoded_per_op: 0.0,
+        },
+        "point by absent key": ReadLine {
+            latency: [
+                451ns,
+                780ns,
+            ],
+            ops: 20000,
+            blocks_per_op: 0.0,
+            reads_per_op: 0.0,
+            rows_per_op: 0.0,
+            bloom_per_op: [
+                0.0,
+                0.0,
+                0.0,
+            ],
+            values_decoded_per_op: 0.0,
+        },
+        "point by key": ReadLine {
+            latency: [
+                1.309µs,
+                1.953µs,
+            ],
+            ops: 20000,
+            blocks_per_op: 0.0,
+            reads_per_op: 0.0,
+            rows_per_op: 1.0,
+            bloom_per_op: [
+                0.0,
+                0.0,
+                0.0,
+            ],
+            values_decoded_per_op: 0.0,
+        },
+    },
+    bloom: (
+        [
+            0,
+            0,
+            0,
+        ],
+        0.0,
+    ),
+    cache_hit_rate: 0.0,
+    shape: (
+        [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ],
+        [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ],
+    ),
+}
+ReadsReport {
+    run: "Lsm cold",
+    reads: {
+        "100 gets by RowId": ReadLine {
+            latency: [
+                371.699µs,
+                698.458µs,
+            ],
+            ops: 2000,
+            blocks_per_op: 99.8405,
+            reads_per_op: 26.318,
+            rows_per_op: 99.7575,
+            bloom_per_op: [
+                108.312,
+                8.4715,
+                0.083,
+            ],
+            values_decoded_per_op: 37.521,
+        },
+        "RowId range of 10 000": ReadLine {
+            latency: [
+                6.353805ms,
+                11.15635ms,
+            ],
+            ops: 2000,
+            blocks_per_op: 188.766,
+            reads_per_op: 88.0835,
+            rows_per_op: 9844.235,
+            bloom_per_op: [
+                0.0,
+                0.0,
+                0.0,
+            ],
+            values_decoded_per_op: 5088.443,
+        },
+        "RowId range of 100": ReadLine {
+            latency: [
+                86.159µs,
+                140.638µs,
+            ],
+            ops: 20000,
+            blocks_per_op: 3.4658,
+            reads_per_op: 1.51605,
+            rows_per_op: 99.1419,
+            bloom_per_op: [
+                0.0,
+                0.0,
+                0.0,
+            ],
+            values_decoded_per_op: 67.29655,
+        },
+        "key range of 100": ReadLine {
+            latency: [
+                119.737µs,
+                182.267µs,
+            ],
+            ops: 20000,
+            blocks_per_op: 4.3285,
+            reads_per_op: 2.4563,
+            rows_per_op: 89.99255,
+            bloom_per_op: [
+                97.6389,
+                7.578,
+                0.06835,
+            ],
+            values_decoded_per_op: 65.59365,
+        },
+        "multi_get of 100 RowIds": ReadLine {
+            latency: [
+                363.557µs,
+                682.367µs,
+            ],
+            ops: 2000,
+            blocks_per_op: 99.5195,
+            reads_per_op: 26.3055,
+            rows_per_op: 99.7575,
+            bloom_per_op: [
+                108.312,
+                8.4715,
+                0.083,
+            ],
+            values_decoded_per_op: 37.5095,
+        },
+        "point by RowId": ReadLine {
+            latency: [
+                8.096µs,
+                13.826µs,
+            ],
+            ops: 20000,
+            blocks_per_op: 1.0009,
+            reads_per_op: 0.62725,
+            rows_per_op: 1.0,
+            bloom_per_op: [
+                1.08505,
+                0.08415,
+                0.0009,
+            ],
+            values_decoded_per_op: 0.9916,
+        },
+        "point by absent key": ReadLine {
+            latency: [
+                258ns,
+                695ns,
+            ],
+            ops: 20000,
+            blocks_per_op: 0.0083,
+            reads_per_op: 0.00755,
+            rows_per_op: 0.0,
+            bloom_per_op: [
+                1.0,
+                0.9917,
+                0.0083,
+            ],
+            values_decoded_per_op: 0.0,
+        },
+        "point by key": ReadLine {
+            latency: [
+                12.711µs,
+                25.144µs,
+            ],
+            ops: 20000,
+            blocks_per_op: 2.0009,
+            reads_per_op: 1.1246,
+            rows_per_op: 1.0,
+            bloom_per_op: [
+                2.08505,
+                0.08415,
+                0.0009,
+            ],
+            values_decoded_per_op: 0.993,
+        },
+    },
+    bloom: (
+        [
+            61701,
+            21517,
+            184,
+        ],
+        0.00847887194138519,
+    ),
+    cache_hit_rate: 0.6008938468670012,
+    shape: (
+        [
+            0,
+            3,
+            6,
+            0,
+            0,
+            0,
+            0,
+        ],
+        [
+            0,
+            4,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ],
+    ),
+}
+ReadsReport {
+    run: "Lsm warm",
+    reads: {
+        "100 gets by RowId": ReadLine {
+            latency: [
+                371.141µs,
+                465.55µs,
+            ],
+            ops: 2000,
+            blocks_per_op: 99.8405,
+            reads_per_op: 24.3265,
+            rows_per_op: 99.7575,
+            bloom_per_op: [
+                108.312,
+                8.4715,
+                0.083,
+            ],
+            values_decoded_per_op: 34.1375,
+        },
+        "RowId range of 10 000": ReadLine {
+            latency: [
+                6.629896ms,
+                11.493073ms,
+            ],
+            ops: 2000,
+            blocks_per_op: 188.766,
+            reads_per_op: 87.0195,
+            rows_per_op: 9844.235,
+            bloom_per_op: [
+                0.0,
+                0.0,
+                0.0,
+            ],
+            values_decoded_per_op: 5027.1475,
+        },
+        "RowId range of 100": ReadLine {
+            latency: [
+                92.907µs,
+                155.676µs,
+            ],
+            ops: 20000,
+            blocks_per_op: 3.4658,
+            reads_per_op: 1.40125,
+            rows_per_op: 99.1419,
+            bloom_per_op: [
+                0.0,
+                0.0,
+                0.0,
+            ],
+            values_decoded_per_op: 63.3263,
+        },
+        "key range of 100": ReadLine {
+            latency: [
+                130.467µs,
+                196.437µs,
+            ],
+            ops: 20000,
+            blocks_per_op: 4.3285,
+            reads_per_op: 2.31725,
+            rows_per_op: 89.99255,
+            bloom_per_op: [
+                97.6389,
+                7.578,
+                0.06835,
+            ],
+            values_decoded_per_op: 63.3356,
+        },
+        "multi_get of 100 RowIds": ReadLine {
+            latency: [
+                362.488µs,
+                454.357µs,
+            ],
+            ops: 2000,
+            blocks_per_op: 99.5195,
+            reads_per_op: 24.317,
+            rows_per_op: 99.7575,
+            bloom_per_op: [
+                108.312,
+                8.4715,
+                0.083,
+            ],
+            values_decoded_per_op: 34.1285,
+        },
+        "point by RowId": ReadLine {
+            latency: [
+                8.919µs,
+                14.788µs,
+            ],
+            ops: 20000,
+            blocks_per_op: 1.0009,
+            reads_per_op: 0.51285,
+            rows_per_op: 1.0,
+            bloom_per_op: [
+                1.08505,
+                0.08415,
+                0.0009,
+            ],
+            values_decoded_per_op: 0.8121,
+        },
+        "point by absent key": ReadLine {
+            latency: [
+                244ns,
+                531ns,
+            ],
+            ops: 20000,
+            blocks_per_op: 0.0083,
+            reads_per_op: 0.0,
+            rows_per_op: 0.0,
+            bloom_per_op: [
+                1.0,
+                0.9917,
+                0.0083,
+            ],
+            values_decoded_per_op: 0.0,
+        },
+        "point by key": ReadLine {
+            latency: [
+                12.819µs,
+                27.119µs,
+            ],
+            ops: 20000,
+            blocks_per_op: 2.0009,
+            reads_per_op: 0.94965,
+            rows_per_op: 1.0,
+            bloom_per_op: [
+                2.08505,
+                0.08415,
+                0.0009,
+            ],
+            values_decoded_per_op: 0.9553,
+        },
+    },
+    bloom: (
+        [
+            61701,
+            21517,
+            184,
+        ],
+        0.00847887194138519,
+    ),
+    cache_hit_rate: 0.6221597436362537,
+    shape: (
+        [
+            0,
+            3,
+            6,
+            0,
+            0,
+            0,
+            0,
+        ],
+        [
+            0,
+            4,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ],
+    ),
+}
