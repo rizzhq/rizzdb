@@ -6,7 +6,7 @@
 
 use std::collections::BTreeSet;
 
-use nexdb_core::{ColumnId, Result, RowId, TableDef, Timestamp, Value};
+use nexdb_core::{Result, RowId, TableDef, Timestamp, Value};
 
 use crate::table::TableReader;
 use nexdb_log::components::{TableFileHeader, TableFileWriter};
@@ -259,7 +259,7 @@ impl FullStateDurability {
 /// authority hold each, outside the commit section; the checkpoint's maintenance pin keeps
 /// them readable). The id is allocated before any read, so no authority lock is held then.
 pub(crate) fn write_full_state(
-    authority: &(impl TableReader + ?Sized),
+    authority: &dyn TableReader,
     def: &TableDef,
     created_at: Timestamp,
     ticket: &CheckpointTicket,
@@ -279,9 +279,24 @@ pub(crate) fn write_full_state(
             next_sequence: ticket.next_sequence,
         },
     )?;
-    writer.push_all(|after| {
+    // Phase 21: fed by one scan cursor (its chunks resume where the last one ended).
+    let mut cursor = authority.scan(
+        pin_ts,
+        crate::table::RowIdRange::all(),
+        crate::table::Projection::Rows,
+        None,
+    )?;
+    writer.push_all(|_after| {
         files.before_read();
-        authority.scan_chunk(pin_ts, after, batch)
+        let chunk = cursor.next_chunk(batch)?;
+        Ok(nexdb_core::RowChunk {
+            resume_after: if chunk.more {
+                chunk.examined_through
+            } else {
+                None
+            },
+            rows: chunk.fetched.into_rows(),
+        })
     })?;
     files.note_buffered(writer.max_buffered());
     let file = writer.finish()?;
@@ -293,17 +308,6 @@ pub(crate) fn write_full_state(
             file: Some(file),
         },
     )))
-}
-
-/// `Unsupported` for a chunk of no row chains: its `resume_after` would be `None`, which
-/// means the end of the table (code review of Phase 13b item 8, M2).
-pub(crate) fn check_chunk_max(max: usize) -> Result<()> {
-    if max == 0 {
-        return Err(nexdb_core::Error::Unsupported {
-            message: "scan_chunk with max 0".to_owned(),
-        });
-    }
-    Ok(())
 }
 
 /// The values one column takes among a row's retained versions at a horizon (an index
@@ -355,124 +359,4 @@ pub(crate) fn assert_outside_commit_section() {
         !crate::locks::in_commit_section(),
         "engine bug: the commit section read an authority"
     );
-}
-
-/// A columnar scan (Phase 15, ADR 0013 amendment): the rows visible at its snapshot as batches
-/// of the requested columns, filtered, in `RowId` order. Holds no engine lock between calls.
-pub trait ColumnScan {
-    /// The next chunk: examines at most `max` row sequences (13b's chunk rule) and returns the
-    /// passing visible rows among them; an empty batch with `more == true` is legal (callers
-    /// loop until `more` is false).
-    ///
-    /// # Errors
-    ///
-    /// A read error (`StorageCorrupted`, `Io`) or `SnapshotTooOld`.
-    fn next_chunk(&mut self, max: usize) -> Result<ColumnChunk>;
-}
-
-/// One chunk of a [`ColumnScan`].
-#[derive(Debug)]
-pub struct ColumnChunk {
-    /// The rows: their `RowId`s and the requested columns.
-    pub batch: nexdb_core::Batch,
-    /// Whether rows may follow.
-    pub more: bool,
-}
-
-/// The default [`TableReader::column_scan`]: `scan_chunk` then projection and filtering.
-pub(crate) struct ChunkedColumnScan<'a, A: TableReader + ?Sized> {
-    authority: &'a A,
-    ts: Timestamp,
-    /// Phase 16: the reader's definition, for stored rows of older shapes (`Row::slot`).
-    def: TableDef,
-    columns: Vec<ColumnId>,
-    filter: Option<nexdb_core::ValueRange>,
-    after: Option<RowId>,
-    done: bool,
-}
-
-impl<'a, A: TableReader + ?Sized> ChunkedColumnScan<'a, A> {
-    /// A scan of `columns` of `def` at `ts` through `authority`'s `scan_chunk`.
-    pub(crate) fn new(
-        authority: &'a A,
-        ts: Timestamp,
-        def: &TableDef,
-        columns: &[ColumnId],
-        filter: Option<&nexdb_core::ValueRange>,
-    ) -> Self {
-        Self {
-            authority,
-            ts,
-            def: def.clone(),
-            columns: columns.to_vec(),
-            filter: filter.cloned(),
-            after: None,
-            done: false,
-        }
-    }
-}
-
-impl<A: TableReader + ?Sized> ColumnScan for ChunkedColumnScan<'_, A> {
-    fn next_chunk(&mut self, max: usize) -> Result<ColumnChunk> {
-        check_chunk_max(max)?;
-        let mut out: Vec<nexdb_core::Column> = self
-            .columns
-            .iter()
-            .map(|c| nexdb_core::Column::empty(self.def.columns[c.index()].data_type))
-            .collect();
-        let mut row_ids = Vec::new();
-        if !self.done {
-            let chunk = self.authority.scan_chunk(self.ts, self.after, max)?;
-            for (id, _, row) in &chunk.rows {
-                if let Some(f) = &self.filter
-                    && !f.matches(row.slot(&self.def, f.column))
-                {
-                    continue;
-                }
-                row_ids.push(*id);
-                for (col, c) in out.iter_mut().zip(&self.columns) {
-                    col.push(row.slot(&self.def, *c));
-                }
-            }
-            self.after = chunk.resume_after;
-            self.done = chunk.resume_after.is_none();
-        }
-        Ok(ColumnChunk {
-            batch: nexdb_core::Batch {
-                row_ids,
-                columns: out,
-            },
-            more: !self.done,
-        })
-    }
-}
-
-/// Checks a columnar scan's arguments against the table: column ids exist, the filter's type
-/// matches its column (`TypeMismatch`). Returns the column positions.
-pub(crate) fn column_scan_args(
-    def: &TableDef,
-    columns: &[ColumnId],
-    filter: Option<&nexdb_core::ValueRange>,
-) -> Result<Vec<usize>> {
-    let positions = columns
-        .iter()
-        .map(|c| {
-            (c.index() < def.columns.len()).then_some(c.index()).ok_or(
-                nexdb_core::Error::UnknownColumnName {
-                    name: format!("column {}", c.index()),
-                },
-            )
-        })
-        .collect::<Result<Vec<_>>>()?;
-    if let Some(f) = filter {
-        let t = def
-            .columns
-            .get(f.column.index())
-            .ok_or(nexdb_core::Error::UnknownColumnName {
-                name: format!("column {}", f.column.index()),
-            })?
-            .data_type;
-        f.validate(t)?;
-    }
-    Ok(positions)
 }

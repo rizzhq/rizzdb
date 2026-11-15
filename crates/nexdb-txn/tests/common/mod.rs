@@ -154,6 +154,32 @@ impl<'e> HistoryTarget for EngineTarget<'e> {
     ) -> Result<Vec<(RowId, Row)>, Error> {
         txn.scan_range(table, range)
     }
+    fn get_many(
+        &self,
+        txn: &Txn<'e>,
+        table: TableId,
+        ids: &[RowId],
+    ) -> Result<Vec<(RowId, Row)>, Error> {
+        txn.get_many(table, ids)
+    }
+    fn get_many_columns(
+        &self,
+        txn: &Txn<'e>,
+        table: TableId,
+        ids: &[RowId],
+        columns: &[nexdb_core::ColumnId],
+    ) -> Result<Vec<(RowId, Row)>, Error> {
+        let batch = txn.get_many_columns(table, ids, columns)?;
+        Ok(batch
+            .row_ids
+            .iter()
+            .enumerate()
+            .map(|(j, id)| {
+                let values = batch.columns.iter().map(|c| c.get(j)).collect();
+                (*id, Row::new(values))
+            })
+            .collect())
+    }
     fn commit(&mut self, mut txn: Txn<'e>) -> Result<Option<Timestamp>, Error> {
         let durability =
             if self.async_ratio > 0.0 && splitmix(&mut self.async_rng) < self.async_ratio {

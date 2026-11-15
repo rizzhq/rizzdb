@@ -58,6 +58,9 @@ pub struct HistoryConfig {
     /// column of `items`: never `id`, `category` or `value`, which the history's projection
     /// and index use). With 0 no extra random number is drawn.
     pub ddl_ratio: f64,
+    /// Phase 21: probability that a generated `Scan` becomes an [`Op::GetMany`]. With 0 no
+    /// extra random number is drawn.
+    pub get_many_ratio: f64,
 }
 
 impl Default for HistoryConfig {
@@ -76,6 +79,7 @@ impl Default for HistoryConfig {
             query_ratio: 0.0,
             insert_only: false,
             ddl_ratio: 0.0,
+            get_many_ratio: 0.0,
         }
     }
 }
@@ -195,6 +199,11 @@ pub enum Op {
     Gc,
     /// Phase 16: `ADD`, `RENAME` or `DROP COLUMN` of `items` (auto-commit DDL).
     AlterItems { change: nexdb_core::SchemaChange },
+    /// Phase 21: a batched point read of the `RowId`s every earlier `Insert` result of the
+    /// history returned (live, deleted, updated, aborted) plus one never allocated, every
+    /// `step`-th of them; with `columns`, projected to `id` and `category`. Results in `RowId`
+    /// order.
+    GetMany { txn: u32, step: u8, columns: bool },
 }
 
 impl Op {
@@ -212,6 +221,7 @@ impl Op {
             | Op::IndexLookup { txn, .. }
             | Op::Facets { txn }
             | Op::Query { txn, .. }
+            | Op::GetMany { txn, .. }
             | Op::Commit { txn }
             | Op::Abort { txn } => *txn,
             Op::Gc | Op::Pump { .. } | Op::Compact | Op::RebuildIndex | Op::AlterItems { .. } => {
@@ -355,8 +365,20 @@ fn gen_json(rng: &mut ChaCha8Rng) -> String {
     out
 }
 
+/// The columns [`Op::GetMany`] projects to: `id` and `category` (never dropped: the history's
+/// index uses `category`).
+pub const ITEMS_ID_CATEGORY: [nexdb_core::ColumnId; 2] =
+    [nexdb_core::ColumnId::ZERO, nexdb_core::ColumnId::new(1)];
+
 /// A `Scan`, or one of the other read ops by their ratios (no draw when a ratio is 0).
 fn scan_op(rng: &mut ChaCha8Rng, cfg: &HistoryConfig, txn: u32) -> Op {
+    if cfg.get_many_ratio > 0.0 && rng.random_bool(cfg.get_many_ratio) {
+        return Op::GetMany {
+            txn,
+            step: rng.random_range(1..=3),
+            columns: rng.random_bool(0.5),
+        };
+    }
     if cfg.query_ratio > 0.0 && rng.random_bool(cfg.query_ratio) {
         return Op::Query {
             txn,
@@ -752,6 +774,38 @@ pub trait HistoryTarget {
         table: TableId,
         range: &KeyRange,
     ) -> Result<Vec<(RowId, Row)>, Error>;
+    /// Phase 21: the visible rows among `ids` (ascending), in `RowId` order. Default: the
+    /// target's scan, filtered (the model).
+    fn get_many(
+        &self,
+        txn: &Self::Txn,
+        table: TableId,
+        ids: &[RowId],
+    ) -> Result<Vec<(RowId, Row)>, Error> {
+        Ok(self
+            .scan(txn, table)?
+            .into_iter()
+            .filter(|(id, _)| ids.binary_search(id).is_ok())
+            .collect())
+    }
+    /// Phase 21: [`HistoryTarget::get_many`] projected to `columns` (rows of those values).
+    /// Default: the scan, filtered and projected.
+    fn get_many_columns(
+        &self,
+        txn: &Self::Txn,
+        table: TableId,
+        ids: &[RowId],
+        columns: &[nexdb_core::ColumnId],
+    ) -> Result<Vec<(RowId, Row)>, Error> {
+        Ok(self
+            .get_many(txn, table, ids)?
+            .into_iter()
+            .map(|(id, row)| {
+                let values = columns.iter().map(|c| row.values()[c.index()].clone());
+                (id, Row::new(values.collect()))
+            })
+            .collect())
+    }
     /// Phase 16: the definition of `table` the transaction reads and writes with (`None`: the
     /// target has no schema changes; rows have the creation's slots).
     fn table_def(&self, _txn: &Self::Txn, _table: TableId) -> Option<nexdb_core::TableDef> {
@@ -1151,6 +1205,26 @@ pub fn execute_steps<T: HistoryTarget>(
             Op::ScanRange { lower, upper, .. } => target
                 .scan_range(&open[&id], table, &key_range(*lower, *upper))
                 .map_or_else(OpResult::Failed, OpResult::Rows),
+            Op::GetMany { step, columns, .. } => {
+                let mut ids: Vec<RowId> = results
+                    .iter()
+                    .filter_map(|r| match r {
+                        OpResult::Inserted(id) => Some(*id),
+                        _ => None,
+                    })
+                    .collect();
+                ids.sort_unstable();
+                ids.dedup();
+                let next = ids.last().map_or(0, |id| id.sequence + 1);
+                ids.push(RowId::new(nexdb_core::PartitionId::ZERO, next));
+                let ids: Vec<RowId> = ids.into_iter().step_by(usize::from(*step)).collect();
+                let read = if *columns {
+                    target.get_many_columns(&open[&id], table, &ids, &ITEMS_ID_CATEGORY)
+                } else {
+                    target.get_many(&open[&id], table, &ids)
+                };
+                read.map_or_else(OpResult::Failed, OpResult::Rows)
+            }
             Op::Commit { .. } => {
                 let txn = open.remove(&id).unwrap();
                 match target.commit(txn) {
@@ -1344,6 +1418,7 @@ mod tests {
                     Op::Gc
                     | Op::AlterItems { .. }
                     | Op::ScanRange { .. }
+                    | Op::GetMany { .. }
                     | Op::ScanProjection { .. }
                     | Op::IndexLookup { .. }
                     | Op::Facets { .. }

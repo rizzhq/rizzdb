@@ -517,7 +517,13 @@ impl EngineInner {
         // the transient heap is one chunk, one projected row and the builder's open block).
         let mut builder = Segment::builder(ts, &shared.types, self.config.block_rows);
         let mut projected: Vec<Value> = Vec::with_capacity(def.columns.len());
-        let mut after = None;
+        self.debug_assert_readable(ts);
+        let mut cursor = authority.scan(
+            ts,
+            crate::table::RowIdRange::all(),
+            crate::table::Projection::Rows,
+            None,
+        )?;
         loop {
             if cancellable {
                 #[cfg(test)]
@@ -526,16 +532,13 @@ impl EngineInner {
                     return Ok(None);
                 }
             }
-            self.debug_assert_readable(ts);
-            let chunk = authority.scan_chunk(ts, after, self.work_batch())?;
-            for (id, _, row) in &chunk.rows {
+            let chunk = cursor.next_chunk(self.work_batch())?;
+            for (id, _, row) in &chunk.fetched.into_rows() {
                 project_stored_into(&def.columns, &shared.defaults, row, &mut projected);
                 builder.push(*id, &projected);
             }
-            drop(chunk.rows);
-            match chunk.resume_after {
-                Some(id) => after = Some(id),
-                None => break,
+            if !chunk.more {
+                break;
             }
         }
         let n = builder.len();

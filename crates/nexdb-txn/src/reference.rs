@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Bound;
 
-use nexdb_core::{ColumnId, KeyRange, Result, Row, RowChunk, RowId, TableDef, Timestamp, Value};
+use nexdb_core::{ColumnId, KeyRange, Result, Row, RowId, TableDef, Timestamp, Value, ValueRange};
 use nexdb_log::{MutationOp, RowMutation};
 
 use crate::authority::{
@@ -14,9 +14,13 @@ use crate::authority::{
     write_full_state,
 };
 use crate::catalog::{GcStats, PruneStep};
+use crate::chunked::{self, ChunkSource, KeysChunk, RowsChunk};
 use crate::locks::{LockClass, LockStats, WORK_BOUND};
 use crate::sync::{AtomicU64, Ordering, RwLock};
-use crate::table::{ApplySink, DurableComponent, Gc, TableProbe, TableReader, latest_rows};
+use crate::table::{
+    ApplySink, ChunkedRead, DurableComponent, Fetched, Gc, Projection, RowIdRange, TableProbe,
+    TableReader, latest_rows,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Version {
@@ -239,7 +243,8 @@ pub(crate) struct RefAuthority {
     locks: std::sync::Arc<LockStats>,
     /// Next `RowId` sequence; `fetch_add` without the lock.
     next_sequence: AtomicU64,
-    /// Keys walked per lock hold by `scan_key_range` (`TestHooks::work_batch`).
+    /// Items per lock hold of the chunked reads (keys of a key range, ids of a `multi_get`;
+    /// `TestHooks::work_batch`).
     batch: usize,
     /// Debug-asserts the row-level record rules in `apply` (off only in the shadow validator
     /// test, which commits a record breaking them on purpose).
@@ -339,42 +344,6 @@ impl RefAuthority {
         self.apply_checks = on;
         self
     }
-
-    /// One chunk of [`TableReader::scan_key_range`]: walks at most `max` keys of `range` after
-    /// `after` (exclusive) under one read hold; returns the visible rows and, if keys may
-    /// remain, the last key walked.
-    pub(crate) fn key_range_chunk(
-        &self,
-        ts: Timestamp,
-        range: &KeyRange,
-        after: Option<&Value>,
-        max: usize,
-    ) -> (Vec<(RowId, Row)>, Option<Value>) {
-        assert_outside_commit_section();
-        let mut v = self.locks.read(&self.versions, LockClass::Authority);
-        let lower = match after {
-            Some(key) => Bound::Excluded(key),
-            None => range.lower.as_ref(),
-        };
-        let mut rows = Vec::new();
-        let (mut walked, mut last) = (0, None);
-        for (key, ids) in v.keys.range::<Value, _>((lower, range.upper.as_ref())) {
-            if walked == max {
-                break;
-            }
-            walked += 1;
-            last = Some(key);
-            if let Some((id, row)) = ids
-                .iter()
-                .find_map(|id| visible_in(&v.rows[id], ts).map(|row| (*id, row)))
-            {
-                rows.push((id, row.clone()));
-            }
-        }
-        let resume = (walked == max).then(|| last.cloned()).flatten();
-        v.work(walked);
-        (rows, resume)
-    }
 }
 
 #[cfg(test)]
@@ -469,43 +438,115 @@ impl TableReader for RefAuthority {
         Ok(owner)
     }
 
-    fn scan_chunk(&self, ts: Timestamp, after: Option<RowId>, max: usize) -> Result<RowChunk> {
+    fn multi_get(
+        &self,
+        ts: Timestamp,
+        ids: &[RowId],
+        projection: Projection<'_>,
+    ) -> Result<Fetched> {
+        chunked::multi_get(self, ts, ids, projection)
+    }
+
+    fn scan<'a>(
+        &'a self,
+        ts: Timestamp,
+        range: RowIdRange,
+        projection: Projection<'a>,
+        filter: Option<&'a ValueRange>,
+    ) -> Result<Box<dyn ChunkedRead + 'a>> {
+        chunked::scan(self, ts, range, projection, filter)
+    }
+
+    fn key_range<'a>(
+        &'a self,
+        ts: Timestamp,
+        range: &'a KeyRange,
+        projection: Projection<'a>,
+    ) -> Result<Box<dyn ChunkedRead + 'a>> {
+        chunked::key_range(self, ts, range, projection)
+    }
+}
+
+/// The hold primitives of the reference table (Phase 21 item 5): one read hold each.
+impl ChunkSource for RefAuthority {
+    fn row_chunk(&self, ts: Timestamp, range: RowIdRange, max: usize) -> Result<RowsChunk> {
         assert_outside_commit_section();
-        crate::authority::check_chunk_max(max)?;
+        chunked::check_chunk_max(max)?;
         let mut v = self.locks.read(&self.versions, LockClass::Authority);
-        let lower = after.map_or(Bound::Unbounded, Bound::Excluded);
-        let mut rows = Vec::new();
+        let lower = range.after.map_or(Bound::Unbounded, Bound::Excluded);
+        let upper = range.until.map_or(Bound::Unbounded, Bound::Included);
+        let mut chunk = RowsChunk::default();
+        let mut walked = 0;
+        let mut chains = v.rows.range((lower, upper));
+        for (id, chain) in chains.by_ref() {
+            walked += 1;
+            chunk.last = Some(*id);
+            if let Some(version) = version_at(chain, ts)
+                && let Some(row) = &version.row
+            {
+                chunk.rows.push((*id, version.commit_ts, row.clone()));
+            }
+            if walked == max {
+                break;
+            }
+        }
+        chunk.more = walked == max && chains.next().is_some();
+        v.work(walked);
+        Ok(chunk)
+    }
+
+    fn key_chunk(
+        &self,
+        ts: Timestamp,
+        range: &KeyRange,
+        after: Option<&Value>,
+        max: usize,
+    ) -> Result<KeysChunk> {
+        assert_outside_commit_section();
+        chunked::check_chunk_max(max)?;
+        let mut v = self.locks.read(&self.versions, LockClass::Authority);
+        let lower = match after {
+            Some(key) => Bound::Excluded(key),
+            None => range.lower.as_ref(),
+        };
+        let mut chunk = KeysChunk::default();
         let (mut walked, mut last) = (0, None);
-        for (id, chain) in v.rows.range((lower, Bound::Unbounded)) {
+        for (key, ids) in v.keys.range::<Value, _>((lower, range.upper.as_ref())) {
             if walked == max {
                 break;
             }
             walked += 1;
-            last = Some(*id);
-            if let Some(version) = version_at(chain, ts)
-                && let Some(row) = &version.row
+            last = Some(key);
+            if let Some((id, version)) = ids.iter().find_map(|id| {
+                version_at(&v.rows[id], ts)
+                    .filter(|x| x.row.is_some())
+                    .map(|x| (*id, x))
+            }) && let Some(row) = &version.row
             {
-                rows.push((*id, version.commit_ts, row.clone()));
+                chunk.rows.push((id, version.commit_ts, row.clone()));
             }
         }
+        chunk.resume = (walked == max).then(|| last.cloned()).flatten();
         v.work(walked);
-        Ok(RowChunk {
-            rows,
-            resume_after: if walked == max { last } else { None },
-        })
+        Ok(chunk)
     }
 
-    fn scan_key_range(&self, ts: Timestamp, range: &KeyRange) -> Result<Vec<(RowId, Row)>> {
-        let mut rows = Vec::new();
-        let mut after = None;
-        loop {
-            let (chunk, resume) = self.key_range_chunk(ts, range, after.as_ref(), self.batch);
-            rows.extend(chunk);
-            match resume {
-                Some(key) => after = Some(key),
-                None => return Ok(rows),
-            }
-        }
+    fn ids_chunk(&self, ts: Timestamp, ids: &[RowId]) -> Result<Vec<(RowId, Timestamp, Row)>> {
+        assert_outside_commit_section();
+        let mut v = self.locks.read(&self.versions, LockClass::Authority);
+        let rows = ids
+            .iter()
+            .filter_map(|id| {
+                let version = version_at(v.rows.get(id)?, ts)?;
+                Some((*id, version.commit_ts, version.row.clone()?))
+            })
+            .collect();
+        v.work(ids.len());
+        Ok(rows)
+    }
+
+    fn batch(&self) -> usize {
+        self.batch
     }
 }
 
@@ -900,6 +941,24 @@ mod tests {
             .with_batch(batch)
     }
 
+    /// One key chunk of the reference table, as whole rows.
+    fn key_range_chunk(
+        a: &RefAuthority,
+        ts: Timestamp,
+        range: &KeyRange,
+        after: Option<&Value>,
+        max: usize,
+    ) -> (Vec<(RowId, Row)>, Option<Value>) {
+        let chunk = ChunkSource::key_chunk(a, ts, range, after, max)
+            .expect("the reference table never fails a read");
+        let rows = chunk
+            .rows
+            .into_iter()
+            .map(|(id, _, row)| (id, row))
+            .collect();
+        (rows, chunk.resume)
+    }
+
     fn all_keys() -> KeyRange {
         KeyRange {
             lower: Bound::Unbounded,
@@ -937,8 +996,8 @@ mod tests {
                 upper: Bound::Excluded(Value::Int64(h.rng.random_range(6..13))),
             };
             let expected = crate::table::read_all(&a, t, usize::MAX).unwrap();
-            let expected_range = a.key_range_chunk(t, &range, None, usize::MAX).0;
-            prop_assert_eq!(expected_range.clone(), a.scan_key_range(t, &range).unwrap());
+            let expected_range = key_range_chunk(&a, t, &range, None, usize::MAX).0;
+            prop_assert_eq!(expected_range.clone(), crate::chunked::collect_key_range(&a, t, &range).unwrap());
 
             let interleave = |h: &mut History| {
                 for _ in 0..h.rng.random_range(0..3) {
@@ -950,7 +1009,7 @@ mod tests {
             };
             let (mut rows, mut after) = (Vec::new(), None);
             loop {
-                let chunk = a.scan_chunk(t, after, batch).unwrap();
+                let chunk = crate::table::scan_chunk(&a, t, after, batch).unwrap();
                 prop_assert!(chunk.rows.len() <= batch);
                 rows.extend(chunk.rows.into_iter().map(|(id, _, row)| (id, row)));
                 interleave(&mut h);
@@ -962,7 +1021,7 @@ mod tests {
             prop_assert_eq!(rows, expected);
             let (mut rows, mut after) = (Vec::new(), None);
             loop {
-                let (chunk, resume) = a.key_range_chunk(t, &range, after.as_ref(), batch);
+                let (chunk, resume) = key_range_chunk(&a, t, &range, after.as_ref(), batch);
                 rows.extend(chunk);
                 interleave(&mut h);
                 match resume {
@@ -972,7 +1031,7 @@ mod tests {
             }
             prop_assert_eq!(rows, expected_range);
             prop_assert_eq!(a.version_count(), versions_walked(&a));
-            let live = a.key_range_chunk(crate::table::coverage_of(&a).upper, &all_keys(), None, usize::MAX).0;
+            let live = key_range_chunk(&a, crate::table::coverage_of(&a).upper, &all_keys(), None, usize::MAX).0;
             let mut latest: Vec<(RowId, Row)> =
                 a.latest().unwrap().into_iter().map(|(id, _, row)| (id, row)).collect();
             latest.sort_by(|x, y| x.1.values()[0].cmp(&y.1.values()[0]));

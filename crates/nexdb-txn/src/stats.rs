@@ -96,15 +96,19 @@ impl EngineInner {
             PinKind::ReadOnly,
             &*self.config.clock,
         );
+        self.debug_assert_readable(pin.ts());
+        let mut cursor = t.reader.scan(
+            pin.ts(),
+            crate::table::RowIdRange::all(),
+            crate::table::Projection::Rows,
+            None,
+        )?;
         let mut rows = Vec::new();
-        let mut after = None;
         loop {
-            self.debug_assert_readable(pin.ts());
-            let chunk = t.reader.scan_chunk(pin.ts(), after, self.work_batch())?;
-            rows.extend(chunk.rows);
-            match chunk.resume_after {
-                Some(id) => after = Some(id),
-                None => return Ok(rows),
+            let chunk = cursor.next_chunk(self.work_batch())?;
+            rows.extend(chunk.fetched.into_rows());
+            if !chunk.more {
+                return Ok(rows);
             }
         }
     }

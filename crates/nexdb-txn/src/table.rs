@@ -32,8 +32,7 @@ use nexdb_core::{
 };
 
 use crate::authority::{
-    Applied, CheckpointTicket, ColumnScan, ComponentEdit, ComponentFiles, RetainedBatch,
-    TableComponent, check_chunk_max, column_scan_args,
+    Applied, CheckpointTicket, ComponentEdit, ComponentFiles, RetainedBatch, TableComponent,
 };
 use nexdb_log::Checkpointer;
 use nexdb_log::files::FileId;
@@ -150,154 +149,112 @@ pub trait TableReader: Send + Sync {
     /// As [`TableReader::get`].
     fn key_owner(&self, ts: Timestamp, key: &Value) -> Result<Option<RowId>>;
 
-    /// A chunked scan of `range` in `RowId` order: rows passing `filter` (NULL never matches;
-    /// the filter column is read even if not projected).
-    ///
-    /// Phase 21 work item 1a: the default wraps [`TableReader::scan_chunk`] for
-    /// `Projection::Rows` (no filter) and [`TableReader::column_scan`] for
-    /// `Projection::Columns` (whole range); item 5 replaces both.
+    /// The visible rows among `ids`, which must be strictly ascending (`debug_assert`); ids
+    /// with no visible row are omitted. At most the table's work batch of ids per lock hold
+    /// (implementations that lock chunk internally); the LSM table reads one root for the
+    /// whole call.
     ///
     /// # Errors
     ///
-    /// `UnknownColumnName`, `TypeMismatch` (filter against its column) at once; `Unsupported`
-    /// for the cases the default does not serve yet.
+    /// `UnknownColumnName` for a projected column the definition does not have; as
+    /// [`TableReader::get`] otherwise.
+    fn multi_get(
+        &self,
+        ts: Timestamp,
+        ids: &[RowId],
+        projection: Projection<'_>,
+    ) -> Result<Fetched>;
+
+    /// A chunked scan of `range` in `RowId` order: rows passing `filter` (NULL never matches;
+    /// the filter column is read even if not projected). A filter needs
+    /// `Projection::Columns` (whose definition reads the filter column of rows of any
+    /// shape); with `Projection::Rows` it is `Unsupported`. Column-format LSM runs use the
+    /// columnar merge (`colscan`) for `Projection::Columns` over the whole table.
+    ///
+    /// # Errors
+    ///
+    /// `UnknownColumnName`, `TypeMismatch` (filter against its column), `Unsupported` (a
+    /// filter with whole rows) at once; read errors from `next_chunk`.
     fn scan<'a>(
         &'a self,
         ts: Timestamp,
         range: RowIdRange,
         projection: Projection<'a>,
         filter: Option<&'a ValueRange>,
-    ) -> Result<Box<dyn ChunkedRead + 'a>> {
-        match projection {
-            Projection::Rows => {
-                if filter.is_some() {
-                    return Err(transitional("a filtered scan of whole rows"));
-                }
-                Ok(Box::new(RowsCursor {
-                    reader: self,
-                    ts,
-                    after: range.after,
-                    until: range.until,
-                    done: false,
-                }))
-            }
-            Projection::Columns { def, columns } => {
-                if range != RowIdRange::all() {
-                    return Err(transitional("a projected scan of part of a table"));
-                }
-                Ok(Box::new(ColumnsCursor {
-                    inner: self.column_scan(ts, def, columns, filter)?,
-                }))
-            }
-        }
-    }
+    ) -> Result<Box<dyn ChunkedRead + 'a>>;
 
-    /// **Transitional (removed in Phase 21 item 5):** walks at most `max` row chains after
-    /// `after` (in `RowId` order) under one lock hold and returns the rows visible at `ts`;
-    /// `resume_after` is the last chain walked when `max` chains were walked, `None` at the
-    /// end of the table.
+    /// A chunked read of the rows whose primary key is in a non-empty `range`, in key order
+    /// (`Fetched` is then in key order, not `RowId` order); `max` of `next_chunk` counts keys
+    /// walked.
     ///
     /// # Errors
     ///
-    /// `Unsupported` for `max == 0`; as [`TableReader::get`] otherwise.
-    #[doc(hidden)]
-    fn scan_chunk(&self, ts: Timestamp, after: Option<RowId>, max: usize) -> Result<RowChunk>;
-
-    /// **Transitional (removed in Phase 21 item 5):** rows visible at `ts` with key in a
-    /// non-empty `range`, in key order. Chunked internally: at most the table's batch of keys
-    /// walked per hold, resumed after the last key.
-    ///
-    /// # Errors
-    ///
-    /// As [`TableReader::get`].
-    #[doc(hidden)]
-    fn scan_key_range(&self, ts: Timestamp, range: &KeyRange) -> Result<Vec<(RowId, Row)>>;
-
-    /// **Transitional (removed in Phase 21 item 5):** a columnar scan of the rows visible at
-    /// `ts` (Phase 15): `columns` of `def` in this order, keeping rows whose `filter` column
-    /// lies in its range. Default: `scan_chunk`, then projection and filtering; the LSM table
-    /// merges column-format runs.
-    ///
-    /// # Errors
-    ///
-    /// `UnknownColumnName`, `TypeMismatch` (the filter against its column), or a read error.
-    #[doc(hidden)]
-    fn column_scan<'a>(
+    /// `UnknownColumnName` for a projected column the definition does not have; read errors
+    /// (an LSM owner without a row: `SnapshotTooOld` or `StorageCorrupted`) from
+    /// `next_chunk`.
+    fn key_range<'a>(
         &'a self,
         ts: Timestamp,
-        def: &TableDef,
-        columns: &[ColumnId],
-        filter: Option<&ValueRange>,
-    ) -> Result<Box<dyn ColumnScan + 'a>> {
-        column_scan_args(def, columns, filter)?; // the checks
-        Ok(Box::new(crate::authority::ChunkedColumnScan::new(
-            self, ts, def, columns, filter,
-        )))
-    }
+        range: &'a KeyRange,
+        projection: Projection<'a>,
+    ) -> Result<Box<dyn ChunkedRead + 'a>>;
 }
 
-/// `Unsupported` for a read shape the item-1a defaults do not serve.
-fn transitional(what: &str) -> nexdb_core::Error {
-    nexdb_core::Error::Unsupported {
-        message: format!("{what} (Phase 21 item 5)"),
-    }
-}
-
-/// The default `Projection::Rows` cursor of [`TableReader::scan`].
-struct RowsCursor<'a, R: TableReader + ?Sized> {
-    reader: &'a R,
+/// One chunk of a [`TableReader::scan`] at most `max` chains long, as the transitional
+/// `scan_chunk` returned it (`Txn::scan_chunk`, the full-state checkpoint writer): whole rows
+/// after `after`, `resume_after` the last chain examined when chains may remain.
+///
+/// # Errors
+///
+/// As [`ChunkedRead::next_chunk`].
+pub(crate) fn scan_chunk(
+    reader: &dyn TableReader,
     ts: Timestamp,
     after: Option<RowId>,
-    until: Option<RowId>,
-    done: bool,
+    max: usize,
+) -> Result<RowChunk> {
+    let range = RowIdRange { after, until: None };
+    let chunk = reader
+        .scan(ts, range, Projection::Rows, None)?
+        .next_chunk(max)?;
+    Ok(RowChunk {
+        rows: chunk.fetched.into_rows(),
+        resume_after: if chunk.more {
+            chunk.examined_through
+        } else {
+            None
+        },
+    })
 }
 
-impl<R: TableReader + ?Sized> ChunkedRead for RowsCursor<'_, R> {
-    fn next_chunk(&mut self, max: usize) -> Result<ReadChunk> {
-        check_chunk_max(max)?;
-        if self.done {
-            return Ok(ReadChunk {
-                fetched: Fetched::Rows(Vec::new()),
-                examined_through: None,
-                more: false,
-            });
+impl Fetched {
+    /// The rows of a `Projection::Rows` read (empty for a projected one).
+    pub fn into_rows(self) -> Vec<(RowId, Timestamp, Row)> {
+        match self {
+            Fetched::Rows(rows) => rows,
+            Fetched::Columns(_) => Vec::new(),
         }
-        let chunk = self.reader.scan_chunk(self.ts, self.after, max)?;
-        let mut rows = chunk.rows;
-        let mut examined_through = chunk
-            .resume_after
-            .or_else(|| rows.last().map(|(id, _, _)| *id));
-        self.after = chunk.resume_after;
-        self.done = chunk.resume_after.is_none();
-        if let Some(until) = self.until {
-            let end = rows.partition_point(|(id, _, _)| *id <= until);
-            if end < rows.len() || examined_through.is_some_and(|e| e >= until) {
-                rows.truncate(end);
-                examined_through = examined_through.map(|e| e.min(until));
-                self.done = true;
-            }
-        }
-        Ok(ReadChunk {
-            fetched: Fetched::Rows(rows),
-            examined_through,
-            more: !self.done,
-        })
     }
-}
 
-/// The default `Projection::Columns` cursor of [`TableReader::scan`].
-struct ColumnsCursor<'a> {
-    inner: Box<dyn ColumnScan + 'a>,
-}
+    /// The batch of a `Projection::Columns` read (`None` for whole rows).
+    pub fn into_batch(self) -> Option<Batch> {
+        match self {
+            Fetched::Columns(batch) => Some(batch),
+            Fetched::Rows(_) => None,
+        }
+    }
 
-impl ChunkedRead for ColumnsCursor<'_> {
-    fn next_chunk(&mut self, max: usize) -> Result<ReadChunk> {
-        let chunk = self.inner.next_chunk(max)?;
-        Ok(ReadChunk {
-            examined_through: chunk.batch.row_ids.last().copied(),
-            fetched: Fetched::Columns(chunk.batch),
-            more: chunk.more,
-        })
+    /// The number of rows.
+    pub fn len(&self) -> usize {
+        match self {
+            Fetched::Rows(rows) => rows.len(),
+            Fetched::Columns(batch) => batch.row_ids.len(),
+        }
+    }
+
+    /// Whether there are no rows.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 }
 

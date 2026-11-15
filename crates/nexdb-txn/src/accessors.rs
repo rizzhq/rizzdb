@@ -260,7 +260,6 @@ impl CheckpointSource for EngineSource<'_> {
             .table(table)
             .ok_or(Error::UnknownTable { table })?;
         self.engine.debug_assert_readable(self.ts);
-        t.reader
-            .scan_chunk(self.ts, after, self.engine.work_batch())
+        crate::table::scan_chunk(&*t.reader, self.ts, after, self.engine.work_batch())
     }
 }

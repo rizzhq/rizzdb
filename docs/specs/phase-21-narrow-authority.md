@@ -868,7 +868,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry `Work-Item: ph
 | 4a | Touched-only table apply: `Pending.tables`, `chunk_by` apply, non-empty `apply` assert, no DDL apply, coverage `[lower, visible_ts]`, `Txn::guarded` upper assert, `freeze(at)`, `schema_changed` at `ts`, `begin_checkpoint` `<=`, `latest` at `applied_through` | Exit 3 (table applies); P1–P3, P5–P7 tests (apply count, freeze points); loom P2 | 3 | Implemented | f0af5f1 |
 | 4b | Touched-only representations: dense `SyncSet::advance` deleted, `RepShared::covered` without `read_ts ≤ applied`, reader order, loom models adapted | Exit 3 (writer calls with indexed tables); P1a; projection and index loom models | 4a | Implemented | 234cde0 |
 | 4c | Recovery on `Table` (`chunk_by`, `applied_through` reads); crash-loop driver with multi-table transactions and a cold table; cold-table WAL test | Crash-loop campaign 200 seeds × storage × sync/50 % async (exit 8); cold-table WAL test | 4b | Implemented | cdc39a4 |
-| 5 | `TableReader` reads: `multi_get`, `scan` (range, projection, filter), `key_range` cursors on reference and columnar (chunked holds); engine callers switched (index lookups and scans, facet rechecks, scans, `Txn::scan_chunk`); `Txn::get_many`, `get_many_columns` | Unit and differential read tests; work bound for `multi_get` and cursors; `column_scan` and `scan_chunk` gone | 4c | Pending | |
+| 5 | `TableReader` reads: `multi_get`, `scan` (range, projection, filter), `key_range` cursors on reference and columnar (chunked holds); engine callers switched (index lookups and scans, facet rechecks, scans, `Txn::scan_chunk`); `Txn::get_many`, `get_many_columns` | Unit and differential read tests; work bound for `multi_get` and cursors; `column_scan` and `scan_chunk` gone | 4c | Implemented | |
 | 6 | LSM lazy entries decode, `value_columns`, `Result` value access (cursors, flush, compaction → `corruption()`), `entry_values_decoded` counter, cache charge, `read_into` (`StdVfs`, `SimVfs`, `CheckedVfs`), block buffers | Lazy-decode property test; corrupt-value read and compaction cases; projected = whole decode; `read_into` unit tests per `Vfs` | 5 | Pending | |
 | 7 | LSM `multi_point_read`, `LsmAuthority::multi_get`, `key_range` through batched row reads, LSM `scan` projection | Batched-read equality and block-count tests; LSM-vs-reference harness | 6 | Pending | |
 | 8a | `BatchStream` with carry-over buffer, `Txn::table_columns`, `Txn::rows`, `stream_batch_rows`, `colscan` `examined_through`, overlay; `scan_table_columns` collects | Stream tests (batch bound, overlay, read fault, excluded pin); differential stream ops | 5 | Pending | |
@@ -1066,6 +1066,54 @@ Clarifications made during implementation (added by implementation commits).
     rounds of about 12 KiB to table B, each followed by a checkpoint, with 4 KiB WAL
     segments. A's `replay_from` is the last checkpoint's `C`, the first remaining WAL
     segment starts above A's write, and a reopen replays nothing.
+25. **Item 5: one implementation of the chunked reads.** `chunked.rs` builds `scan`,
+    `key_range` and `multi_get`, with projection and filter, over three hold primitives of a
+    storage (`ChunkSource`):
+    - `row_chunk`: at most `max` chains of a `RowIdRange`, the last one examined, and
+      whether more remain (exact, so no trailing empty chunk);
+    - `key_chunk`: at most `max` keys after a key;
+    - `ids_chunk`: one batch of point reads.
+
+    The reference, columnar and LSM tables implement them. `TableReader` now has its final
+    shape. `ColumnScan` and `ColumnChunk` are gone: `colscan` implements `ChunkedRead` and
+    already reports `examined_through` (the last sequence it merged). `scan_chunk`,
+    `scan_key_range` and `column_scan` left the trait. `table::scan_chunk` serves the chunk
+    APIs `Txn::scan_chunk` and `EngineSource`. Two deviations: a filter with
+    `Projection::Rows` is `Unsupported`, because only a `Projection::Columns` carries the
+    reader's definition that reads the filter column of rows of every shape; and the
+    `max == 0` error now reads "a chunk of 0 items".
+26. **Item 5: the LSM table until item 7.** `multi_get` reads row by row, one root per
+    `work_batch` ids. `key_range` loads one root for both trees per chunk and reads each
+    owner's row on its own. `scan` with `Projection::Columns` over the whole table is
+    `colscan`; over part of a table it walks the row tree.
+27. **Item 5: engine callers.**
+    - Index lookups use `multi_get(Rows)`; `index_scan`'s store fetch uses `multi_get`
+      projected to its columns. A missing id is `missing_index_row` via `first_missing`.
+    - The dirty rechecks of lookups and facets use one projected `multi_get` of the indexed
+      column (`Txn::dirty_matches`), and so does the facets' own-write subtraction.
+    - These run one scan cursor each: the index build, the settle scan, the projection build,
+      `latest_versions` and the full-state checkpoint writer (`push_all` is fed by the
+      cursor).
+    - `scan_range` uses the `key_range` cursor, and `scan_table_columns` uses
+      `scan(Columns)`.
+    - New public reads: `Txn::get_many` and `get_many_columns` (sorted and deduplicated, with
+      the write-set overlay).
+
+    `FaultyTable` forwards `multi_get`, `scan` and `key_range`, and checks the fault before
+    each cursor chunk (note 12).
+28. **Item 5: tests.**
+    - The LSM-vs-reference harness adds `multi_get` against a `get` per id (every 1st, 2nd
+      and 3rd id, absent and never-allocated ids included, both projections), partial
+      `RowId` ranges projected and filtered, and `key_range`.
+    - `work_bound::multi_get_and_cursors_are_bounded`: `get_many` of 5 000 ids, a key range
+      and a scan, at most `work_batch` items per hold.
+    - `differential::batched_reads_match_the_model_on_every_storage`: 600 histories on
+      reference, LSM and column tables, with DDL in between. It uses the model harness's new
+      `Op::GetMany` (`get_many_ratio`; at 0 no number is drawn, so existing histories are
+      unchanged), which reads every `step`-th `RowId` the history's inserts returned plus one
+      never allocated, whole or projected to `id, category`.
+    - Item 5 is about 1 300 changed lines, above the ~500 guideline. It is kept as one
+      commit: the trait change and its three implementations do not compile apart.
 
 ## Review log
 

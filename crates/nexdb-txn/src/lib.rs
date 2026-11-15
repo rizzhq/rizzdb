@@ -15,6 +15,7 @@ pub mod authority;
 mod catalog;
 mod checked_vfs;
 mod checkpoint_capture;
+mod chunked;
 pub mod clock;
 mod columnar;
 mod config;
@@ -54,7 +55,6 @@ mod txn;
 
 pub(crate) use accessors::EngineSource;
 pub use accessors::RepresentationBytes;
-pub use authority::{ColumnChunk, ColumnScan};
 pub use catalog::{GcStats, PruneStep};
 pub use checkpoint_capture::{CaptureProbe, CheckpointHook};
 pub(crate) use checkpoint_capture::{
