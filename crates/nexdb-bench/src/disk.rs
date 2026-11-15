@@ -43,6 +43,9 @@ pub struct DiskRun {
     pub section_max: Duration,
     /// Checkpoints written during the run.
     pub checkpoints: usize,
+    /// Phase 20 (group commit): commits per WAL `sync_data` during the run (mean group size;
+    /// 1 without grouping).
+    pub group_size: f64,
 }
 
 /// The real-disk commit measurement and its outcome.
@@ -208,6 +211,7 @@ fn disk_run(
             .and_then(|l| l.histogram.last())
             .map_or(Duration::ZERO, |(us, _)| Duration::from_micros(*us)),
         checkpoints: checkpoints.into_inner(),
+        group_size: samples.len() as f64 / (sync.count.max(1) as f64),
     }
 }
 

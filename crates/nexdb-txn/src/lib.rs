@@ -33,6 +33,7 @@ mod maintenance;
 mod open;
 mod pbitmap;
 mod persist;
+mod pipeline;
 mod pmap;
 mod projection;
 mod recovery;
@@ -79,7 +80,7 @@ pub use storage::LsmStats;
 pub use store::{GcStats, PruneStep};
 pub use stream::Subscription;
 pub use synchronous::{SyncStats, WaitHistogram};
-pub use txn::{ReadTxn, Txn, TxnKind};
+pub use txn::{CommitTrace, ReadTxn, Txn, TxnKind};
 
 use nexdb_core::{Result, TableId, Timestamp};
 use nexdb_log::{CatalogHistory, Checkpointer, Durable, Record, RecoveryReport, Vfs};
@@ -106,6 +107,11 @@ pub(crate) struct CommitSection {
     /// code review of item 5a; an append-only shared form is a later optimization if DDL
     /// volume grows). Otherwise the push is in place.
     pub history: std::sync::Arc<CatalogHistory>,
+    /// The publish queue (Phase 20, ADR 0023 decision 2): commits sequenced (appended, keys
+    /// recorded, `assigned_ts` advanced) and not yet published, in `commit_ts` order. Whoever
+    /// holds the section publishes its publishable head (flat combining); a draining
+    /// acquisition publishes all of it.
+    pub queue: std::collections::VecDeque<pipeline::Pending>,
 }
 
 impl CommitSection {
@@ -352,7 +358,20 @@ pub struct EngineInner {
     /// **Test only:** runs before every checkpoint chunk read (deterministic interleaving).
     checkpoint_hook: std::sync::Mutex<Option<CheckpointHook>>,
     pub(crate) poisoned: AtomicBool,
+    /// Every commit at or below it is applied, represented and published; snapshots read at it
+    /// (ADR 0023 decision 1).
     pub(crate) visible_ts: AtomicU64,
+    /// The highest `commit_ts` handed out and appended to the WAL; written in the commit
+    /// section only (ADR 0023 decision 1).
+    pub(crate) assigned_ts: AtomicU64,
+    /// Every commit at or below it is synced to the WAL; monotonic (`fetch_max`), frozen after
+    /// a sync failure (ADR 0023 decisions 1 and 2.3).
+    pub(crate) durable_ts: AtomicU64,
+    /// The publish queue's oldest `Sync` timestamp (`pipeline::NO_PENDING_SYNC` if none);
+    /// written in the commit section, read by committers outside it (review 2 finding 6).
+    pub(crate) lowest_pending_sync: AtomicU64,
+    /// The durability leader and the sync-point cell (`LockClass::Durability`).
+    pub(crate) leader: pipeline::DurabilityLeader<nexdb_log::wal::SyncPoint>,
     /// The highest conflict horizon GC published; commits prune the recent-change table up to
     /// it (ADR 0017). GC never takes the commit mutex.
     pub(crate) conflict_horizon: AtomicU64,
@@ -432,10 +451,10 @@ impl EngineInner {
         self.locks.read(&self.store, LockClass::Store)
     }
 
-    /// Locks the commit section, timed; `None` if the mutex is poisoned. While the guard
-    /// lives, this thread is inside the commit section: its holds report no work and
-    /// authority reads are engine bugs (ADR 0019 amendment 2).
-    pub(crate) fn commit_section(&self) -> Option<CommitGuard<'_>> {
+    /// Locks the commit section, timed, without draining; `None` if the mutex is poisoned.
+    /// While the guard lives, this thread is inside the commit section: its holds report no
+    /// work and authority reads are engine bugs (ADR 0019 amendment 2).
+    fn lock_section(&self) -> Option<CommitGuard<'_>> {
         let flag = locks::enter_commit_section();
         let timed = self.locks.lock_std(&self.commit, LockClass::Commit)?;
         let anatomy = self
@@ -448,6 +467,189 @@ impl EngineInner {
             maintenance: None,
             anatomy,
         })
+    }
+
+    /// The commit section **without draining** (Phase 20 spec, `sequence_section`): for the
+    /// commit's sequence and publish steps and the test getters (`wal_sync_stats`,
+    /// `conflict_table_len`, `subscription_count`). It skips the maintenance priority gate.
+    /// Commits may be in flight (`visible_ts ≤ assigned_ts`). `None` if the mutex is poisoned.
+    pub(crate) fn sequence_section(&self) -> Option<CommitGuard<'_>> {
+        self.lock_section()
+    }
+
+    /// The commit section for every holder but the sequence and publish steps (ADR 0023
+    /// decision 3): takes the mutex, then **drains** the pipeline. If `durable_ts <
+    /// assigned_ts` it syncs to `assigned_ts` itself (it never waits for an outside leader),
+    /// then it publishes the whole queue, so the holder sees the quiescent state
+    /// `visible_ts == assigned_ts == durable_ts == durable meta` and nothing persisted covers a
+    /// timestamp above `durable_ts`. `None` if the mutex is poisoned, or if the engine is
+    /// poisoned with commits in flight or not durable (the drain cannot finish).
+    pub(crate) fn commit_section(&self) -> Option<CommitGuard<'_>> {
+        let mut section = self.lock_section()?;
+        self.drain(&mut section).then_some(section)
+    }
+
+    /// The drain of [`EngineInner::commit_section`]; `false` if it could not finish (poisoned,
+    /// or its sync failed, which poisons).
+    fn drain(&self, section: &mut CommitGuard<'_>) -> bool {
+        let assigned = self.assigned_ts.load(Ordering::Acquire);
+        let quiescent = |e: &Self| {
+            e.visible_ts.load(Ordering::Acquire) == assigned
+                && e.durable_ts.load(Ordering::Acquire) >= assigned
+        };
+        if !quiescent(self) {
+            if self.poisoned.load(Ordering::Acquire) {
+                return false;
+            }
+            if self.durable_ts.load(Ordering::Acquire) < assigned {
+                // The holder's own sync (no wait cycle with a leader): the sync point covers
+                // everything assigned, since nothing is sequenced while the section is held.
+                match section.durable.sync_point().and_then(|p| p.sync()) {
+                    Ok(through) => {
+                        debug_assert_eq!(through.get(), assigned, "the WAL is appended through");
+                        self.durable_ts.fetch_max(through.get(), Ordering::AcqRel);
+                        self.leader.wake_all(&self.locks);
+                    }
+                    Err(_) => {
+                        self.poison();
+                        return false;
+                    }
+                }
+            }
+            self.publish_ready(section);
+            if !quiescent(self) {
+                return false;
+            }
+        }
+        debug_assert!(section.queue.is_empty(), "drained");
+        // (A DDL whose sync failed appended without advancing `assigned_ts`; it poisoned.)
+        debug_assert!(
+            self.poisoned.load(Ordering::Acquire)
+                || section.durable.meta().visible_ts.get() == assigned,
+            "the durable meta is appended through assigned_ts"
+        );
+        true
+    }
+
+    /// Poisons the engine and wakes every waiter of the durability leader (ADR 0023 decision
+    /// 6).
+    pub(crate) fn poison(&self) {
+        self.poisoned.store(true, Ordering::Release);
+        self.leader.wake_all(&self.locks);
+    }
+
+    /// Publishes the queue's head while it is publishable (flat combining, ADR 0023 decision
+    /// 2.4), in `commit_ts` order, then refreshes `lowest_pending_sync`. In the commit section.
+    pub(crate) fn publish_ready(&self, section: &mut CommitGuard<'_>) {
+        let mut published = false;
+        while let Some(pending) = pipeline::next_publishable(&mut section.queue, &self.durable_ts) {
+            self.publish_one(section, pending);
+            published = true;
+        }
+        pipeline::refresh_pending_sync(&section.queue, &self.lowest_pending_sync);
+        if published {
+            section.mark(anatomy::CommitPhase::Publish);
+        }
+    }
+
+    /// Publishes one sequenced commit (Phase 11 order, unchanged by Phase 20): apply to the
+    /// authorities (an unwind poisons), apply to the attached synchronous representations (an
+    /// unwind disconnects only that one) and advance their coverage, push to the commit stream,
+    /// publish `visible_ts`.
+    fn publish_one(&self, section: &mut CommitGuard<'_>, pending: pipeline::Pending) {
+        let pipeline::Pending { record, prevs, .. } = pending;
+        let commit_ts = record.commit_ts();
+        debug_assert_eq!(
+            commit_ts.get(),
+            self.visible_ts.load(Ordering::Acquire) + 1,
+            "published in commit_ts order"
+        );
+        // Only an authority (or publication) failure poisons; representation applies catch
+        // their own unwinds (ADR 0016).
+        let _poison = crate::synchronous::PoisonOnUnwind(&self.poisoned);
+        store::apply_and_publish(
+            &self.locks,
+            &self.store,
+            &self.visible_ts,
+            commit_ts,
+            |store| {
+                assert!(
+                    self.config.test.inject_authority_panic != Some(commit_ts),
+                    "injected authority panic"
+                );
+                if let Record::Commit(c) = &record {
+                    store.apply_commit(c, &prevs);
+                }
+            },
+            || {
+                section.mark(anatomy::CommitPhase::Authority);
+                section.sync.apply(&record, &self.locks, &self.sync_stats);
+                section.mark(anatomy::CommitPhase::SyncApply);
+                section.publish(&record);
+                section.mark(anatomy::CommitPhase::Subscription);
+            },
+        );
+    }
+
+    /// After a durable append outside the sequence step (DDL, in a drained section): the
+    /// sync point, `assigned_ts` and `durable_ts` follow the WAL.
+    pub(crate) fn note_durable_append(&self, section: &CommitGuard<'_>, commit_ts: Timestamp) {
+        if let Ok(point) = section.durable.sync_point() {
+            self.leader.set_point(&self.locks, point);
+        }
+        self.assigned_ts.store(commit_ts.get(), Ordering::Release);
+        self.durable_ts
+            .fetch_max(section.durable.synced_through().get(), Ordering::AcqRel);
+    }
+
+    /// Step 3 of a commit (ADR 0023 decision 2): waits until `commit_ts` is visible, leading or
+    /// following the durability step and publishing what is ready. `false` if the engine was
+    /// poisoned before the commit became visible.
+    pub(crate) fn await_visible(&self, commit_ts: Timestamp) -> bool {
+        let marks = pipeline::Watermarks {
+            visible: &self.visible_ts,
+            durable: &self.durable_ts,
+            lowest_pending_sync: &self.lowest_pending_sync,
+            poisoned: &self.poisoned,
+        };
+        let measure = self.locks.enabled();
+        pipeline::await_visible(
+            commit_ts.get(),
+            &marks,
+            &self.leader,
+            &self.locks,
+            |point: &nexdb_log::wal::SyncPoint| {
+                #[allow(clippy::disallowed_methods)] // Phase 10 spec, "Clock seam": measurement
+                let started = measure.then(std::time::Instant::now);
+                let synced = point.sync().ok().map(Timestamp::get);
+                if let Some(started) = started {
+                    self.anatomy.record_durable_wait(started.elapsed());
+                }
+                if synced.is_none() {
+                    // The guard poisons the flag; the waiters wake when it ends.
+                    self.poisoned.store(true, Ordering::Release);
+                }
+                synced
+            },
+            || {
+                let Some(mut section) = self.sequence_section() else {
+                    return false;
+                };
+                section.set_kind(anatomy::SectionKind::Commit);
+                self.publish_ready(&mut section);
+                true
+            },
+        )
+    }
+
+    /// The highest commit timestamp handed out and appended to the WAL (ADR 0023 decision 1).
+    pub fn assigned_ts(&self) -> Timestamp {
+        Timestamp::new(self.assigned_ts.load(Ordering::Acquire))
+    }
+
+    /// Every commit at or below it is durable in the WAL (ADR 0023 decision 1; monotonic).
+    pub fn durable_ts(&self) -> Timestamp {
+        Timestamp::new(self.durable_ts.load(Ordering::Acquire))
     }
 
     /// The commit section for a maintenance install (through
@@ -463,11 +665,10 @@ impl EngineInner {
         Some(section)
     }
 
-    /// The commit section for a committer (a transaction's commit, DDL): while a maintenance
-    /// install waits for the commit mutex, first waits for it up to
-    /// `maintenance_priority_wait` (clock seam), then proceeds regardless (ADR 0016 amendment
-    /// 10). `None` if the mutex is poisoned.
-    pub(crate) fn committer_section(&self) -> Option<CommitGuard<'_>> {
+    /// While a maintenance install waits for the commit mutex, waits for it up to
+    /// `maintenance_priority_wait` (clock seam), then returns regardless (ADR 0016 amendment
+    /// 10; ADR 0023 decision 7 keeps it).
+    fn priority_gate_wait(&self) {
         if self
             .maintenance_waiting
             .load(std::sync::atomic::Ordering::Acquire)
@@ -499,21 +700,43 @@ impl EngineInner {
                     .0;
             }
         }
+    }
+
+    /// The commit section for a DDL committer: the maintenance priority gate, then the
+    /// draining acquisition. `None` if the mutex is poisoned (or the drain could not finish).
+    pub(crate) fn committer_section(&self) -> Option<CommitGuard<'_>> {
+        self.priority_gate_wait();
         if !self.locks.enabled() {
             return self.commit_section();
         }
-        self.timed_committer_section()
+        self.timed_committer_section(true)
     }
 
-    /// [`EngineInner::commit_section`] for a committer, recording its wait for the commit
-    /// mutex, and separately the waits that overlapped a maintenance install's section
+    /// The commit section for a transaction's sequence step: the maintenance priority gate
+    /// (kept, Phase 20 implementation notes), then the non-draining acquisition. `None` if the
+    /// mutex is poisoned.
+    pub(crate) fn txn_section(&self) -> Option<CommitGuard<'_>> {
+        self.priority_gate_wait();
+        if !self.locks.enabled() {
+            return self.sequence_section();
+        }
+        self.timed_committer_section(false)
+    }
+
+    /// The committer's section (`drain`: [`EngineInner::commit_section`], else
+    /// [`EngineInner::sequence_section`]), recording its wait for the commit mutex, and
+    /// separately the waits that overlapped a maintenance install's section
     /// (`maintenance_holds` odd before the wait, or changed during it; measurement only).
     #[allow(clippy::disallowed_methods)] // measurement only (Phase 10 spec, "Clock seam")
-    fn timed_committer_section(&self) -> Option<CommitGuard<'_>> {
+    fn timed_committer_section(&self, drain: bool) -> Option<CommitGuard<'_>> {
         let holds = &self.sync_stats.maintenance_holds;
         let before = holds.load(std::sync::atomic::Ordering::Acquire);
         let started = std::time::Instant::now();
-        let section = self.commit_section();
+        let section = if drain {
+            self.commit_section()
+        } else {
+            self.sequence_section()
+        };
         let wait = started.elapsed();
         let after = holds.load(std::sync::atomic::Ordering::Acquire);
         self.sync_stats.commit_waits.record(wait);

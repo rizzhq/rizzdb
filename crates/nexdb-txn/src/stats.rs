@@ -31,16 +31,17 @@ impl EngineInner {
     }
 
     /// Durations of the WAL's `sync_data` calls since open (measurement; Phase 10 spec,
-    /// "Group commit decision"). Takes the commit mutex; `None` if it is poisoned.
+    /// "Group commit decision"; Phase 20: the leaders' and drains' syncs included). Takes the
+    /// commit mutex without draining; `None` if it is poisoned.
     pub fn wal_sync_stats(&self) -> Option<nexdb_log::wal::SyncStats> {
-        Some(self.commit_section()?.durable.wal_sync_stats().clone())
+        Some(self.sequence_section()?.durable.wal_sync_stats())
     }
 
     /// **Test only:** the rows and keys in the recent-change table (ADR 0017). Takes the
-    /// commit mutex; `None` if it is poisoned.
+    /// commit mutex without draining; `None` if it is poisoned.
     #[doc(hidden)]
     pub fn conflict_table_len(&self) -> Option<(usize, usize)> {
-        Some(self.commit_section()?.conflicts.len())
+        Some(self.sequence_section()?.conflicts.len())
     }
 
     /// The WAL segment size in use (Phase 13b: capped at `LsmConfig::segment_cap` with LSM

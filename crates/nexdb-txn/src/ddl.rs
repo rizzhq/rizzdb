@@ -14,6 +14,33 @@ use crate::{
 };
 
 impl EngineInner {
+    /// Appends a DDL record durably in a drained section (append and sync: DDL drains, ADR
+    /// 0023 scope), then lets the watermarks follow the WAL. An unknown outcome poisons.
+    fn ddl_append(
+        &self,
+        section: &mut crate::CommitGuard<'_>,
+        record: &Record,
+        what: &str,
+    ) -> Result<()> {
+        match section.durable.commit(record) {
+            Ok(()) => {
+                self.note_durable_append(section, record.commit_ts());
+                Ok(())
+            }
+            Err(Error::CommitOutcomeUnknown) => {
+                self.poison();
+                Err(Error::CommitOutcomeUnknown)
+            }
+            // A sync failure of a leader that has not poisoned the engine yet.
+            Err(Error::Poisoned) => {
+                self.poison();
+                Err(Error::Poisoned)
+            }
+            Err(e @ Error::TransactionTooLarge { .. }) => Err(e),
+            Err(e) => panic!("engine bug: durable layer rejected a validated {what}: {e}"),
+        }
+    }
+
     /// Creates a table (auto-commit DDL).
     pub fn create_table(&self, input: TableDefInput) -> Result<(TableId, Timestamp)> {
         let Some(mut section) = self.committer_section() else {
@@ -71,15 +98,7 @@ impl EngineInner {
             catalog_version: version,
             change: CatalogChange::CreateTable(def.clone()),
         };
-        match section.durable.commit(&Record::Catalog(record)) {
-            Ok(()) => {}
-            Err(Error::CommitOutcomeUnknown) => {
-                self.poisoned.store(true, Ordering::Release);
-                return Err(Error::CommitOutcomeUnknown);
-            }
-            Err(e @ Error::TransactionTooLarge { .. }) => return Err(e),
-            Err(e) => panic!("engine bug: durable layer rejected a validated create_table: {e}"),
-        }
+        self.ddl_append(&mut section, &Record::Catalog(record), "create_table")?;
         let published = Record::Catalog(CatalogRecord {
             commit_ts,
             catalog_version: version,
@@ -178,17 +197,7 @@ impl EngineInner {
             catalog_version: version,
             change: CatalogChange::CreateProjection(def.clone()),
         };
-        match section.durable.commit(&Record::Catalog(record)) {
-            Ok(()) => {}
-            Err(Error::CommitOutcomeUnknown) => {
-                self.poisoned.store(true, Ordering::Release);
-                return Err(Error::CommitOutcomeUnknown);
-            }
-            Err(e @ Error::TransactionTooLarge { .. }) => return Err(e),
-            Err(e) => {
-                panic!("engine bug: durable layer rejected a validated create_projection: {e}")
-            }
-        }
+        self.ddl_append(&mut section, &Record::Catalog(record), "create_projection")?;
         let id = def.id;
         let state = projection::ProjectionShared::new(
             def.clone(),
@@ -333,15 +342,7 @@ impl EngineInner {
             catalog_version: version,
             change: CatalogChange::AlterTable { table, change },
         });
-        match section.durable.commit(&record) {
-            Ok(()) => {}
-            Err(Error::CommitOutcomeUnknown) => {
-                self.poisoned.store(true, Ordering::Release);
-                return Err(Error::CommitOutcomeUnknown);
-            }
-            Err(e @ Error::TransactionTooLarge { .. }) => return Err(e),
-            Err(e) => panic!("engine bug: durable layer rejected a validated alter_table: {e}"),
-        }
+        self.ddl_append(&mut section, &record, "alter_table")?;
         section.push_history(&record);
         let _poison = synchronous::PoisonOnUnwind(&self.poisoned);
         let published = def.clone();
@@ -409,15 +410,7 @@ impl EngineInner {
             catalog_version: version,
             change: CatalogChange::CreateIndex(def.clone()),
         });
-        match section.durable.commit(&record) {
-            Ok(()) => {}
-            Err(Error::CommitOutcomeUnknown) => {
-                self.poisoned.store(true, Ordering::Release);
-                return Err(Error::CommitOutcomeUnknown);
-            }
-            Err(e @ Error::TransactionTooLarge { .. }) => return Err(e),
-            Err(e) => panic!("engine bug: durable layer rejected a validated create_index: {e}"),
-        }
+        self.ddl_append(&mut section, &record, "create_index")?;
         section.push_history(&record);
         let id = def.id;
         let shared = index::IndexShared::new(def.clone(), default);

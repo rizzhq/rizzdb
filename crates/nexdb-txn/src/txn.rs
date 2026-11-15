@@ -14,8 +14,8 @@ use nexdb_log::{CommitRecord, MutationOp, Record, RowMutation};
 
 use crate::EngineInner;
 use crate::authority::Authority;
+use crate::pipeline::{Durability, Pending};
 use crate::registry::{PinKind, SnapshotPin};
-use crate::store::apply_and_publish;
 
 use crate::sync::Ordering;
 
@@ -65,6 +65,20 @@ pub struct Txn<'e> {
     pub(crate) snapshot: Snapshot,
     txn_id: TxnId,
     pub(crate) writes: BTreeMap<(TableId, RowId), WriteOp>,
+    /// When `commit()` returns (Phase 20; default [`Durability::Sync`]).
+    durability: Durability,
+}
+
+/// The watermarks a commit was sequenced against ([`Txn::commit_traced`]; test
+/// instrumentation for the stress test).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CommitTrace {
+    /// `assigned_ts` when the commit was validated: it saw every commit at or below it (its
+    /// `commit_ts`, on success, is the next one).
+    pub assigned: Timestamp,
+    /// `visible_ts` loaded at the same time (at most `assigned`; below it while commits are
+    /// in flight).
+    pub visible: Timestamp,
 }
 
 /// Kept so existing callers compile; the kind is a runtime property ([`Txn::kind`]).
@@ -179,6 +193,7 @@ impl<'e> Txn<'e> {
             },
             txn_id,
             writes: BTreeMap::new(),
+            durability: Durability::default(),
         }
     }
 
@@ -875,8 +890,8 @@ impl<'e> Txn<'e> {
         &self,
         conflicts: &crate::conflict::ConflictTable,
         keys: &[Value],
+        read_ts: Timestamp,
     ) -> Option<(TableId, ConflictTarget)> {
-        let read_ts = self.snapshot.read_ts;
         for ((t, id), op) in &self.writes {
             let rewrites = matches!(op, WriteOp::Update(..) | WriteOp::Delete(..));
             if rewrites && conflicts.row_changed_after(*t, *id, read_ts) {
@@ -962,14 +977,23 @@ impl<'e> Txn<'e> {
     pub fn abort(self) {}
 
     /// Commits. `Ok(None)` for a transaction whose net write set is empty, and for every
-    /// read-only transaction, which never takes the commit mutex (ADR 0005, 0017).
+    /// read-only transaction, which never takes the commit mutex (ADR 0005, 0017). A
+    /// [`Durability::Sync`] commit returns once it is durable and visible, an
+    /// [`Durability::Async`] one once it is visible (ADR 0023 decision 4).
+    ///
+    /// # Errors
+    ///
+    /// `SnapshotTooOld`, `WriteConflict`, `SchemaChanged`, `TransactionTooLarge` and admission
+    /// errors with nothing written; `Poisoned` if the engine was poisoned before the commit was
+    /// sequenced; `CommitOutcomeUnknown` for any failure after it was sequenced (its record is
+    /// in the WAL, ADR 0023 decision 6).
     pub fn commit(self) -> Result<Option<Timestamp>> {
         self.commit_traced().0
     }
 
-    /// Like [`Txn::commit`], also returning the `visible_ts` the commit was validated against
+    /// Like [`Txn::commit`], also returning the watermarks the commit was validated against
     /// (`None` if no validation happened). Test instrumentation for the stress test.
-    pub fn commit_traced(self) -> (Result<Option<Timestamp>>, Option<Timestamp>) {
+    pub fn commit_traced(self) -> (Result<Option<Timestamp>>, Option<CommitTrace>) {
         if self.kind == TxnKind::ReadOnly {
             debug_assert!(self.writes.is_empty());
             return (Ok(None), None);
@@ -978,9 +1002,10 @@ impl<'e> Txn<'e> {
             // ADR 0017: "at commit past it" — the age limit applies to every read-write commit.
             return (self.enter().map(|()| None), None);
         }
-        // The commit pipeline (Phase 10 spec, RFC question 8): `prepare` outside the commit
-        // section, then `validate_and_assign`, `write` and `publish` inside it. Group commit,
-        // if adopted, changes only how `write` is batched.
+        // The commit pipeline (Phase 10 spec, RFC question 8; Phase 20, ADR 0023): `prepare`
+        // outside the commit section; the sequence step in it (validate, append unsynced,
+        // record the keys, advance `assigned_ts`, queue); then outside it the wait for
+        // durability and visibility, publishing what is ready under the section.
         // `prepare` fails before the commit mutex is taken and before anything is written
         // (Phase 13b spec, review 13b-19): the error is returned as is, nothing is poisoned.
         let prepared = match self.prepare() {
@@ -988,38 +1013,40 @@ impl<'e> Txn<'e> {
             Err(e) => return (Err(e), None),
         };
         let engine = self.engine;
-        let Some(mut section) = engine.committer_section() else {
+        let Some(mut section) = engine.txn_section() else {
             return (Err(Error::Poisoned), None);
         };
         section.set_kind(crate::anatomy::SectionKind::Commit);
         if engine.poisoned.load(Ordering::Acquire) {
             return (Err(Error::Poisoned), None);
         }
-        let decided = Timestamp::new(engine.visible_ts.load(Ordering::Acquire));
-        let record = match self.validate_and_assign(
-            &mut section,
-            prepared.mutations,
-            &prepared.keys,
-            decided,
-        ) {
-            Ok(record) => record,
-            Err(e) => {
-                // A failed validation is validate time, not publication (L2).
-                section.mark(crate::anatomy::CommitPhase::Validate);
-                return (Err(e), Some(decided));
-            }
+        let trace = CommitTrace {
+            assigned: Timestamp::new(engine.assigned_ts.load(Ordering::Acquire)),
+            visible: Timestamp::new(engine.visible_ts.load(Ordering::Acquire)),
         };
+        let record =
+            match self.validate_and_assign(&mut section, prepared.mutations, &prepared.keys, trace)
+            {
+                Ok(record) => record,
+                Err(e) => {
+                    // A failed validation is validate time, not publication (L2).
+                    section.mark(crate::anatomy::CommitPhase::Validate);
+                    return (Err(e), Some(trace));
+                }
+            };
         section.mark(crate::anatomy::CommitPhase::Validate);
-        if let Err(e) = Self::write(engine, &mut section, &record) {
-            // The failed write's time stays unmarked (no WAL mark, so no publication).
-            return (Err(e), Some(decided));
-        }
-        section.mark_wal();
         let commit_ts = record.commit_ts();
-        self.publish(&mut section, record, prepared.keys, &prepared.prevs);
+        if let Err(e) = self.sequence(&mut section, record, prepared.keys, prepared.prevs) {
+            return (Err(e), Some(trace));
+        }
         drop(section);
+        let visible = engine.await_visible(commit_ts);
         drop(self.pin);
-        (Ok(Some(commit_ts)), Some(decided))
+        if visible {
+            (Ok(Some(commit_ts)), Some(trace))
+        } else {
+            (Err(Error::CommitOutcomeUnknown), Some(trace))
+        }
     }
 
     /// Pipeline phase 1, outside the commit section: the liveness check, each written table's
@@ -1092,14 +1119,16 @@ impl<'e> Txn<'e> {
         })
     }
 
-    /// Pipeline phase 2, in the commit section: prune the recent-change table, check liveness,
-    /// validate, assign `commit_ts` (`decided + 1`) and build the record.
+    /// The sequence step's validation, in the commit section: prune the recent-change table,
+    /// check liveness, validate (against every commit up to `trace.assigned`, in-flight ones
+    /// included: their keys were recorded when they were sequenced), assign `commit_ts`
+    /// (`assigned + 1`) and build the record.
     fn validate_and_assign(
         &self,
         section: &mut crate::CommitGuard<'_>,
         mutations: Vec<RowMutation>,
         keys: &[Value],
-        decided: Timestamp,
+        trace: CommitTrace,
     ) -> Result<Record> {
         let engine = self.engine;
         // Steps 2–3: prune the recent-change table up to the published conflict horizon
@@ -1117,12 +1146,22 @@ impl<'e> Txn<'e> {
         )?;
         // Step 4: validation against the recent-change table (ADR 0017), row conflicts first,
         // then key conflicts.
-        let conflict = self.find_conflict(&section.conflicts, keys);
+        let conflict = self.find_conflict(&section.conflicts, keys, self.snapshot.read_ts);
         if cfg!(debug_assertions) {
             // Under the read guard: an exclusion during the cross-check voids its verdict, and
             // the commit fails as too old.
-            let verdict = self.cross_check(keys);
+            let mut verdict = self.cross_check(keys);
             self.pin.check_live()?;
+            // Phase 20 (ADR 0023 consequences): the authorities hold the commits up to
+            // `visible_ts` only (stable here: publication needs the section). If an in-flight
+            // commit changed one of the write set's rows or keys, P0's checks cannot see it:
+            // the comparison is skipped (the reclaimed check still applies).
+            if self
+                .find_conflict(&section.conflicts, keys, trace.visible)
+                .is_some()
+            {
+                verdict.p0 = None;
+            }
             verdict.assert_agrees(conflict.as_ref(), self.snapshot.read_ts);
         }
         if let Some((table, target)) = conflict {
@@ -1153,8 +1192,8 @@ impl<'e> Txn<'e> {
         let commit_ts = section.durable.meta().visible_ts.next();
         assert_eq!(
             commit_ts,
-            decided.next(),
-            "durable and published timestamps agree"
+            trace.assigned.next(),
+            "the durable meta is appended through assigned_ts"
         );
         Ok(Record::Commit(CommitRecord {
             commit_ts,
@@ -1164,37 +1203,30 @@ impl<'e> Txn<'e> {
         }))
     }
 
-    /// Pipeline phase 3, in the commit section: the durable append (WAL write and sync). An
-    /// unknown outcome poisons the engine.
-    fn write(
-        engine: &EngineInner,
-        section: &mut crate::CommitGuard<'_>,
-        record: &Record,
-    ) -> Result<()> {
-        match section.durable.commit(record) {
-            Ok(()) => Ok(()),
-            Err(Error::CommitOutcomeUnknown) => {
-                engine.poisoned.store(true, Ordering::Release);
-                Err(Error::CommitOutcomeUnknown)
-            }
-            Err(e @ Error::TransactionTooLarge { .. }) => Err(e),
-            Err(e) => panic!("engine bug: durable layer rejected a validated commit: {e}"),
-        }
-    }
-
-    /// Pipeline phase 4, in the commit section (Phase 11 order): record the changes in the
-    /// recent-change table, apply to the authorities (an unwind poisons), apply to the
-    /// attached synchronous representations (an unwind disconnects only that one) and advance
-    /// their coverage, push to the commit stream, publish `visible_ts`.
-    fn publish(
+    /// The rest of the sequence step, in the commit section (ADR 0023 decision 2.2): append
+    /// the record unsynced (`TransactionTooLarge` returns with nothing changed; any other error
+    /// poisons and returns `CommitOutcomeUnknown`), record the keys in the recent-change table,
+    /// publish the sync point, advance `durable_ts` past a rollover's sync and `assigned_ts` to
+    /// `commit_ts`, and push the commit to the publish queue.
+    fn sequence(
         &self,
         section: &mut crate::CommitGuard<'_>,
         record: Record,
         keys: Vec<Value>,
-        prevs: &[Option<OwnedPrev>],
-    ) {
+        prevs: Vec<Option<OwnedPrev>>,
+    ) -> Result<()> {
         let engine = self.engine;
         let commit_ts = record.commit_ts();
+        match section.durable.append(&record) {
+            Ok(()) => {}
+            Err(e @ Error::TransactionTooLarge { .. }) => return Err(e),
+            Err(Error::CommitOutcomeUnknown | Error::Poisoned) => {
+                engine.poison();
+                return Err(Error::CommitOutcomeUnknown);
+            }
+            Err(e) => panic!("engine bug: durable layer rejected a validated commit: {e}"),
+        }
+        section.mark_wal();
         section.conflicts.record(
             commit_ts,
             self.writes
@@ -1203,33 +1235,28 @@ impl<'e> Txn<'e> {
                 .map(|((t, id), key)| (*t, *id, key)),
         );
         section.mark(crate::anatomy::CommitPhase::Record);
-        // Only an authority (or publication) failure poisons; representation applies catch
-        // their own unwinds (ADR 0016).
-        let _poison = crate::synchronous::PoisonOnUnwind(&engine.poisoned);
-        apply_and_publish(
-            &engine.locks,
-            &engine.store,
-            &engine.visible_ts,
-            commit_ts,
-            |store| {
-                assert!(
-                    engine.config.test.inject_authority_panic != Some(commit_ts),
-                    "injected authority panic"
-                );
-                if let Record::Commit(c) = &record {
-                    store.apply_commit(c, prevs);
-                }
-            },
-            || {
-                section.mark(crate::anatomy::CommitPhase::Authority);
-                section
-                    .sync
-                    .apply(&record, &engine.locks, &engine.sync_stats);
-                section.mark(crate::anatomy::CommitPhase::SyncApply);
-                section.publish(&record);
-                section.mark(crate::anatomy::CommitPhase::Subscription);
-            },
-        );
+        // The point first: a waiter that sees `assigned_ts` or `lowest_pending_sync` cover
+        // this commit finds a point that covers it.
+        match section.durable.sync_point() {
+            Ok(point) => engine.leader.set_point(&engine.locks, point),
+            Err(_) => {
+                engine.poison();
+                return Err(Error::CommitOutcomeUnknown);
+            }
+        }
+        // A rollover synced the old segment.
+        engine
+            .durable_ts
+            .fetch_max(section.durable.synced_through().get(), Ordering::AcqRel);
+        engine.assigned_ts.store(commit_ts.get(), Ordering::Release);
+        section.queue.push_back(Pending {
+            record,
+            prevs,
+            durability: self.durability,
+        });
+        crate::pipeline::refresh_pending_sync(&section.queue, &engine.lowest_pending_sync);
+        section.mark(crate::anatomy::CommitPhase::Sequence);
+        Ok(())
     }
 }
 
