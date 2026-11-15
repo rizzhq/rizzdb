@@ -91,28 +91,72 @@ fn crash_loop_recovers_every_time_with_column_tables() {
     assert!(stats.lsm_components_checked >= 4, "{stats:?}");
 }
 
+/// A seed of one async crash loop (300 rows, 2 iterations, 50 % `Async`) pinned because it
+/// covers what random seeds reach only sometimes. A torn group (valid frames after a tear)
+/// needs the halt to leave two or more unsynced frames spanning sectors in the last segment
+/// and the crash to keep an earlier differing sector's durable bytes and a later one's
+/// current bytes (`SimVfs::crash`, rule 4): about 3 % of reference seeds without
+/// preallocation (6 of seeds 0–199, debug, 2026-11-15), so 40 random seeds missed it about one
+/// run in four. Each pin was found by a debug-build search from 0 (2026-11-15); a change to the
+/// driver's operation counts can move it, and the coverage assertions then fail on every run
+/// (search again, as for `SEED_LSM`).
+struct Pinned {
+    seed: u64,
+    /// The pinned seed recovers a torn group (asserted).
+    torn: bool,
+}
+
+/// Reference storage: seed 25 tears a group, loses an `Async` suffix, checkpoints (seeds 5,
+/// 25, 161, 177, 191, 193 of 0–199 tear).
+const PIN_REFERENCE: Pinned = Pinned {
+    seed: 25,
+    torn: true,
+};
+/// Reference storage, preallocated: seed 0 tears (inside the zeros' sectors), loses, checkpoints.
+const PIN_REFERENCE_PREALLOCATED: Pinned = Pinned {
+    seed: 0,
+    torn: true,
+};
+/// LSM storage: no seed of 0–39 tears a group (freezes drain often, so unsynced groups are
+/// short); seed 5 loses an `Async` suffix and checkpoints.
+const PIN_LSM: Pinned = Pinned {
+    seed: 5,
+    torn: false,
+};
+/// LSM storage, preallocated: seed 16 tears, loses, checkpoints (10, 16, 30 of 0–39 tear).
+const PIN_LSM_PREALLOCATED: Pinned = Pinned {
+    seed: 16,
+    torn: true,
+};
+
 /// Phase 20 exit criterion 4 (the crash loop with durability modes): half of the driver's
 /// commits are `Async`, so the WAL holds several unsynced frames when the halt hits (inside an
 /// append, a leader's sync or a drain's sync, or between them and the publish); every
 /// recovery opens (a torn group recovers its prefix, never `WalCorrupted`) and lands between
 /// the last commit known durable (every acknowledged `Sync` commit) and the last acknowledged
 /// one, with the contents of that prefix. Checkpoints after `Async` commits sync them first
-/// (the drain), so a crash after one opens. `seeds` small loops per storage, or
-/// `NEXDB_CRASH_SEEDS` of them (the spec's campaign: 200 per storage, run in release builds;
-/// the debug defaults keep CI short).
+/// (the drain), so a crash after one opens. The `pinned` seed runs first and must cover a lost
+/// `Async` suffix, a checkpoint and (if `pinned.torn`) a torn group, so coverage does not
+/// depend on the random seeds; then `seeds - 1` random small loops, or `NEXDB_CRASH_SEEDS` of
+/// them (the spec's campaign: 200 per storage, run in release builds; the debug defaults keep
+/// CI short). With `NEXDB_SEED` only that seed runs, without coverage assertions.
 fn async_crash_loops(
     storage: nexdb_txn::RowStorage,
     seeds: usize,
     preallocate: bool,
+    pinned: &Pinned,
 ) -> CrashStats {
     let seeds = std::env::var("NEXDB_CRASH_SEEDS")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(seeds);
-    let mut total = CrashStats::default();
-    seed::for_each_seed(seeds, |s| {
+    let run = |s| {
         let stats = crash_loop_durability(300, 2, s, storage, 0.5, preallocate);
         assert_eq!(stats.iterations, 2);
+        stats
+    };
+    let mut total = CrashStats::default();
+    let mut add = |stats: &CrashStats| {
         total.iterations += stats.iterations;
         total.commits += stats.commits;
         total.async_commits += stats.async_commits;
@@ -121,44 +165,52 @@ fn async_crash_loops(
         total.with_in_flight += stats.with_in_flight;
         total.at_acknowledged += stats.at_acknowledged;
         total.checkpoints += stats.checkpoints;
-    });
-    eprintln!("{storage:?}: {total:#?}");
-    // With preallocation about one LSM recovery in four loses an Async suffix (release-checked
-    // campaign at 50 % Async: 68 of 300): 16 seeds × 2 iterations miss it with probability
-    // 0.77^32 < 0.001.
+    };
     if seed::env_seed().is_none() {
-        assert!(total.async_commits > 0 && total.async_lost > 0, "{total:?}");
-        // LSM freezes drain (and sync) often, so its unsynced groups are short: the torn
-        // groups are asserted on reference storage. With preallocation they are rarer (a
-        // sector of zeros is the end of the log, not a tear): the WAL unit test
-        // `preallocated_segments_read_their_zero_tail_as_the_end` covers them there.
-        if !storage.is_lsm() && !preallocate {
+        let stats = run(pinned.seed);
+        let seed = pinned.seed;
+        assert!(
+            stats.async_commits > 0 && stats.async_lost > 0,
+            "pinned seed {seed} lost an Async suffix: {stats:?}"
+        );
+        assert!(
+            stats.checkpoints > 0,
+            "pinned seed {seed} checkpointed: {stats:?}"
+        );
+        if pinned.torn {
             assert!(
-                total.torn_groups > 0,
-                "a torn group was recovered: {total:?}"
+                stats.torn_groups > 0,
+                "pinned seed {seed} recovered a torn group: {stats:?}"
             );
         }
-        assert!(total.checkpoints > 0, "{total:?}");
+        add(&stats);
     }
+    seed::for_each_seed(seeds.saturating_sub(1).max(1), |s| add(&run(s)));
+    eprintln!("{storage:?}: {total:#?}");
     total
 }
 
 #[test]
 fn async_crash_loops_recover_a_prefix_on_reference_storage() {
-    async_crash_loops(nexdb_txn::RowStorage::Reference, 40, false);
+    async_crash_loops(nexdb_txn::RowStorage::Reference, 40, false, &PIN_REFERENCE);
 }
 
 #[test]
 fn async_crash_loops_recover_a_prefix_on_lsm_storage() {
-    async_crash_loops(nexdb_txn::RowStorage::Lsm, 8, false);
+    async_crash_loops(nexdb_txn::RowStorage::Lsm, 8, false, &PIN_LSM);
 }
 
 /// Phase 20 exit 6: the async crash loops with preallocated WAL segments (zero tails read as the
 /// end of the log; torn groups inside the zeros).
 #[test]
 fn async_crash_loops_recover_a_prefix_with_preallocated_segments() {
-    async_crash_loops(nexdb_txn::RowStorage::Reference, 20, true);
-    async_crash_loops(nexdb_txn::RowStorage::Lsm, 16, true);
+    async_crash_loops(
+        nexdb_txn::RowStorage::Reference,
+        20,
+        true,
+        &PIN_REFERENCE_PREALLOCATED,
+    );
+    async_crash_loops(nexdb_txn::RowStorage::Lsm, 16, true, &PIN_LSM_PREALLOCATED);
 }
 
 /// Phase 20: an `Async` commit, then a checkpoint, then a crash before any other sync: the
