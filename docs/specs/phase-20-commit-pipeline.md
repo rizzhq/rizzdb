@@ -162,12 +162,119 @@ None.
 
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
-| 1 | WAL: `append_unsynced`, `sync_point`, `SyncHandle`, `Vfs::sync_handle` (Std and Sim) | Unit tests; rollover syncs the old segment; SimVfs crash semantics | Phase 19 | Pending | |
-| 2 | Watermarks, sequence step, durability leader, flat-combining publish, draining acquisition, torn-group recovery | Exit 1, 4 (model, crash, loom) | 1 | Pending | |
-| 3 | `Durability::Async`, `Engine::sync` | Exit 3 | 2 | Pending | |
+| 1 | WAL: `append_unsynced`, `sync_point`, `SyncHandle`, `Vfs::sync_handle` (Std and Sim) | Unit tests; rollover syncs the old segment; SimVfs crash semantics | Phase 19 | Implemented | `b53240c` (WAL format 3 and the torn-group rule included) |
+| 2 | Watermarks, sequence step, durability leader, flat-combining publish, draining acquisition, torn-group recovery | Exit 1, 4 (model, crash, loom) | 1 | Implemented | `7df28e1` |
+| 3 | `Durability::Async`, `Engine::sync` | Exit 3 | 2 | Implemented | `7e1f688`..this docs commit |
 | 4 | Measurement: `commit-disk` group size, anatomy phases; gateway runs; preallocation variant | Exit 2, 5, 6 | 2, 3 | Pending | |
 
 ## Implementation notes
+
+Items 1–3 (2026-11-15, agent). Decisions taken where the spec left room, and deviations, each
+with the conservative option chosen:
+
+1. **Sync point type.** `WalWriter::sync_point()` returns a `SyncPoint` (cheap clone: the
+   appended-through timestamp, the current segment's `Arc<dyn SyncHandle>` and the writer's
+   shared state) instead of a `(Timestamp, SyncHandle)` pair; `SyncPoint::sync()` syncs and
+   raises the WAL's synced-through timestamp. The segment's handle is opened once per segment
+   (`VfsFile::sync_handle`, `Result` because `File::try_clone` can fail), not per sync.
+2. **Failure flag.** A failed write or sync sets the shared flag; `append`, `append_unsynced`,
+   `sync_point` and `SyncPoint::sync` then return `CommitOutcomeUnknown` (the spec's rule; the
+   old writer returned `Poisoned` for a second append). A sync that succeeds concurrently with
+   another's failure does not raise `synced_through` either. `Durable::append`/`commit` keep
+   returning `Poisoned` when called after a failure.
+3. **WAL format 3.** The header layout is format 2's (format byte 3); a frame is
+   `len | crc | synced_through | payload`, the CRC covering `salt ‖ len ‖ synced_through ‖
+   payload`; record payloads stay record format 2. A format 2 segment that must be read is
+   refused with `Unsupported` ("WAL format 2"), as format 1 is (decision D2). The torn-group
+   rule additionally requires every valid frame after the tear to hold a record **above
+   N + 1**: a valid frame repeating the torn timestamp is garbage before a frame, not a tear
+   (corruption, as before). `SimVfs` sync handles count as operations (halts, faults).
+4. **Truncation at the tear.** The `Vfs` has no truncate. "The existing truncation path" is
+   used as it is: a torn tail (`torn_tail`, now also set for an accepted torn group) makes the
+   re-persist mandatory, which installs a manifest at N, so the torn segment is covered and
+   never read again; `recovery::finish` removes `wal-<N+1>` if it exists and creates the fresh
+   segment there. Stale frames after the tear thus never share a read segment with reused
+   timestamps (`torn_group_recovers_a_prefix_and_new_commits_follow`).
+5. **Maintenance priority gate.** The spec has the sequence step skip the gate; ADR 0023
+   decision 7 keeps it, and `committers_yield_to_a_waiting_install_within_the_bound` tests it.
+   Kept for the sequence step (`txn_section`: gate, then the non-draining acquisition), skipped
+   by the publish step and the test getters (`sequence_section`).
+6. **Drain when nothing is queued.** The drain syncs whenever `durable_ts < assigned_ts`, also
+   when every queued commit was `Async` and already published (the rule "nothing persisted
+   covers a timestamp above `durable_ts`"). It returns no guard (callers report `Poisoned`)
+   when the engine is poisoned with commits in flight or not durable; a poisoned engine that is
+   quiescent drains as before.
+7. **LSM flushes after an `Async` commit** (found by the async crash loop): an LSM apply that
+   fills the memtable freezes it at the commit's timestamp during the publish, outside any
+   drained section, and its flush installs that timestamp as the table's `replay_from`, above
+   `durable_ts` for an `Async` commit. A flush therefore makes its memtable's `freeze_ts`
+   durable before it starts (`LsmEnv::durable`, `Engine::sync` of the owning engine, set when
+   the engine starts; recovery's spills need none).
+8. **Anatomy.** `CommitPhase` gains `Sequence` (the sequence hold's rest after the
+   recent-change table), `Publish` (a publish hold's rest) and `DurableWait` (a leader's sync,
+   outside every hold: only its window maximum). `commit-disk` reports `group_size` (commits
+   per WAL `sync_data`) next to `per_writer`.
+9. **Model test.** The prefix-after-crash check runs in `nexdb-txn` `tests/differential.rs`
+   (`async_and_sync_histories_recover_to_a_prefix`) against the `tests/model` oracle (the model
+   crate has no engine); `EngineTarget::async_ratio` makes commits `Async`.
+10. **`commit_traced`** returns `CommitTrace { assigned, visible }`; the stress test sequences
+    a commit at `assigned` (it was validated against every commit up to it, in-flight ones
+    included).
+11. **Lock class.** One new class, `LockClass::Durability` (rank `LEAF`), as ADR 0023 decision
+    8 says; the sync-point cell is the leader state's `point` field (one mutex), so the
+    "two lock classes" of the spec header are `Commit` (unchanged) and `Durability`.
+12. **Crash loop.** `crash_loop_durability(…, async_ratio)` and `nexdb-experiment crash
+    --async-percent P`; the driver's `Ok(None)` (a net-empty write set, reached by the new
+    seeds) is no longer `unreachable!`, and a checkpoint failing with `Poisoned` after the halt
+    (its drain's sync) ends the run like `Io`. The pinned LSM seed moved to 374.
+
+### Verification (items 1–3)
+
+- **Async crash campaign** (`release-checked`, `nexdb-experiment crash --rows 300
+  --iterations 3 --async-percent 50|90`, seeds 0–199 per storage and ratio: 800 loops, 2 400
+  recoveries): no failure. Reference: 116 torn groups recovered, 649 recoveries below the last
+  acknowledged commit (`Async` loss), 25 at `A + 1`; LSM: 22 torn groups, 414 with `Async`
+  loss, 3 at `A + 1`. The CI tests run 40 (reference) and 8 (LSM) seeds in debug builds;
+  `NEXDB_CRASH_SEEDS=200` runs the campaign's size.
+- **Model differential** (`async_and_sync_histories_recover_to_a_prefix`, 300 histories, half
+  the commits `Async`): about half of the recoveries lose acknowledged `Async` commits, every
+  one lands on a prefix holding every acknowledged `Sync` commit.
+- **Loom**: leader handoff (two committers and an `Engine::sync` caller), flat combining
+  (Sync, Async, Sync), failed sync wakes every waiter.
+- **Local `commit-disk` sanity run** (developer VM, ext4 on virtio, not authoritative; item 4
+  measures on the gateway hosts): W = 1 5 056 commits/s (group size 1.0), W = 16 17 264
+  commits/s (group size 7.4, `per_writer` 21 564–21 643), B p99 1.66 ms; `commit()` maximum
+  24 ms.
+
+### Callers of the commit section (checked against Phase 19's module map)
+
+Draining (`commit_section`, directly or through `committer_section`, `install_section` and
+`maintenance_section`):
+
+| Module | Function | Acquisition |
+| --- | --- | --- |
+| `ddl` | `create_table`, `create_projection`, `alter_table`, `create_index` | `committer_section` |
+| `checkpoint_capture` | `capture_checkpoint`, `capture_header` | `commit_section` |
+| `checkpoint_capture` | `checkpoint_flushing` (LSM freezes) | `maintenance_section` |
+| `handover` | `handover_step`, `fail_attempt`, `restart_after_overflow`, `restart`, `request_sync_rebuild` | `commit_section` |
+| `handover` | `handover_attempt` (attach) | `maintenance_section` |
+| `projection` | `merge_projection_runs`, `swap_projection` (follower registration, swap install) | `maintenance_section` |
+| `index` | `prune_index` (prune install) | `maintenance_section` |
+| `accessors` | `subscribe_at_current` | `maintenance_section` |
+| `lsm_control` | `lsm_freeze` | `maintenance_section` |
+| `storage` | `storage_step_inner` (memtable run-merge install), `freeze_step` | `maintenance_section` |
+| tests | `index::tests::with_writer`, `synchronous::tests::attach_with`, `lib_tests`, `index_file_tests` | `commit_section` |
+
+Not draining (`sequence_section`): `txn::Txn::commit_traced` (sequence step, through
+`txn_section`, which keeps the priority gate), `EngineInner::await_visible` (publish step),
+`stats::wal_sync_stats`, `stats::conflict_table_len`, `accessors::subscription_count`.
+
+### `commit_ts == visible_ts + 1` assumptions (review finding 9)
+
+`Txn::validate_and_assign` asserts `commit_ts == assigned_ts + 1 == meta.visible_ts + 1`; DDL
+assigns `meta.visible_ts + 1` in a drained section (where it equals `visible_ts + 1`);
+`publish_one` asserts publication in order; the checkpoint captures read the meta in drained
+sections; the stress test's density check uses `assigned`.
 
 ## Review log
 
