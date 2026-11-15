@@ -2313,7 +2313,8 @@ impl TableReader for LsmAuthority {
         projection: Projection<'_>,
     ) -> Result<Fetched> {
         assert_outside_commit_section();
-        debug_assert!(
+        // A real check (review of items 5–8b): one pass, cheaper than sorting.
+        assert!(
             ids.windows(2).all(|w| w[0] < w[1]),
             "multi_get ids strictly ascending"
         );
@@ -2325,7 +2326,8 @@ impl TableReader for LsmAuthority {
 
     /// Phase 15: `Projection::Columns` over the whole table is the columnar merge over the
     /// memtables and runs of one root (`colscan`), for column-format runs and 13b entries runs
-    /// alike; every other shape walks the row tree.
+    /// alike; every other shape walks the row tree with one merge cursor of one root for the
+    /// whole read (`LsmRowScan`, Phase 21 review of items 5–8b).
     fn scan<'a>(
         &'a self,
         ts: Timestamp,
@@ -2335,10 +2337,10 @@ impl TableReader for LsmAuthority {
     ) -> Result<Box<dyn ChunkedRead + 'a>> {
         assert_outside_commit_section();
         let Projection::Columns { def, columns } = projection else {
-            return crate::chunked::scan(self, ts, range, projection, filter);
+            return LsmRowScan::open(self, ts, range, projection, filter);
         };
         if range != RowIdRange::all() {
-            return crate::chunked::scan(self, ts, range, projection, filter);
+            return LsmRowScan::open(self, ts, range, projection, filter);
         }
         let positions = crate::chunked::column_positions(def, columns, filter)?;
         let counters = self.env.counters.clone();
@@ -2376,6 +2378,112 @@ impl TableReader for LsmAuthority {
     }
 }
 
+/// Walks at most `max ≥ 1` keys of `cursor` (the row tree) at `ts`, stopping after `until`;
+/// `pending` holds a key read but not yet taken (the first key of the next chunk).
+fn walk_rows(
+    cursor: &mut MergeCursor,
+    pending: &mut Option<nexdb_lsm::KeyVersion>,
+    ts: Timestamp,
+    until: Option<RowId>,
+    max: usize,
+) -> Result<crate::chunked::RowsChunk> {
+    let mut chunk = crate::chunked::RowsChunk::default();
+    let mut visited = 0;
+    loop {
+        let kv = match pending.take() {
+            Some(kv) => kv,
+            None => match cursor.next_key(ts)? {
+                Some(kv) => kv,
+                None => return Ok(chunk), // the end of the tree: `more` stays false
+            },
+        };
+        let seq = nexdb_lsm::key::row_sequence(&kv.key).expect("row keys are 8 bytes");
+        if until.is_some_and(|u| seq > u.sequence) {
+            return Ok(chunk);
+        }
+        if visited == max {
+            *pending = Some(kv);
+            chunk.more = true;
+            return Ok(chunk);
+        }
+        visited += 1;
+        chunk.last = Some(row_id(seq));
+        if let Some((t, Some(RunValue::Row(row)))) = kv.version {
+            chunk.rows.push((row_id(seq), t, row));
+        }
+    }
+}
+
+/// A row-tree scan of an LSM table (Phase 21 review of items 5–8b): one root and one merge
+/// cursor for the read's life, so a stream keeps its position (and the root's runs) between
+/// chunks instead of loading a root and seeking a new cursor per chunk.
+struct LsmRowScan<'a> {
+    _root: crate::sync::Arc<LsmRoot>,
+    cursor: MergeCursor,
+    /// The key read past the previous chunk's end.
+    pending: Option<nexdb_lsm::KeyVersion>,
+    ts: Timestamp,
+    until: Option<RowId>,
+    projection: Projection<'a>,
+    filter: Option<&'a ValueRange>,
+    done: bool,
+}
+
+impl<'a> LsmRowScan<'a> {
+    fn open(
+        table: &LsmAuthority,
+        ts: Timestamp,
+        range: RowIdRange,
+        projection: Projection<'a>,
+        filter: Option<&'a ValueRange>,
+    ) -> Result<Box<dyn ChunkedRead + 'a>> {
+        crate::chunked::check_read(projection, filter)?;
+        let root = table.load();
+        let from = range.after.map(|id| row_key(id.sequence));
+        let bound = from
+            .as_ref()
+            .map_or(Bound::Unbounded, |k| Bound::Excluded(&k[..]));
+        let cursor = MergeCursor::new(&root.row_mems(), root.version.rows(), bound)?;
+        Ok(Box::new(LsmRowScan {
+            _root: root,
+            cursor,
+            pending: None,
+            ts,
+            until: range.until,
+            projection,
+            filter,
+            done: false,
+        }))
+    }
+}
+
+impl ChunkedRead for LsmRowScan<'_> {
+    fn next_chunk(&mut self, max: usize) -> Result<crate::table::ReadChunk> {
+        crate::chunked::check_chunk_max(max)?;
+        assert_outside_commit_section();
+        if self.done {
+            return Ok(crate::table::ReadChunk {
+                fetched: crate::chunked::shape(Vec::new(), self.projection, None),
+                examined_through: None,
+                more: false,
+            });
+        }
+        let chunk = walk_rows(
+            &mut self.cursor,
+            &mut self.pending,
+            self.ts,
+            self.until,
+            max,
+        )?;
+        self.done = !chunk.more;
+        Ok(crate::table::ReadChunk {
+            fetched: crate::chunked::shape(chunk.rows, self.projection, self.filter),
+            examined_through: chunk.last,
+            more: chunk.more,
+        })
+    }
+}
+
 /// The hold primitives of the LSM table (Phase 21 item 5; item 7 batches the point reads of
 /// `key_chunk` and `ids_chunk`): one root load each, no table lock.
 impl crate::chunked::ChunkSource for LsmAuthority {
@@ -2393,26 +2501,7 @@ impl crate::chunked::ChunkSource for LsmAuthority {
             .as_ref()
             .map_or(Bound::Unbounded, |k| Bound::Excluded(&k[..]));
         let mut cursor = MergeCursor::new(&root.row_mems(), root.version.rows(), bound)?;
-        let mut chunk = crate::chunked::RowsChunk::default();
-        let mut visited = 0;
-        loop {
-            let Some(kv) = cursor.next_key(ts)? else {
-                return Ok(chunk); // the end of the tree: `more` stays false
-            };
-            let seq = nexdb_lsm::key::row_sequence(&kv.key).expect("row keys are 8 bytes");
-            if range.until.is_some_and(|u| seq > u.sequence) {
-                return Ok(chunk);
-            }
-            if visited == max {
-                chunk.more = true;
-                return Ok(chunk);
-            }
-            visited += 1;
-            chunk.last = Some(row_id(seq));
-            if let Some((t, Some(RunValue::Row(row)))) = kv.version {
-                chunk.rows.push((row_id(seq), t, row));
-            }
-        }
+        walk_rows(&mut cursor, &mut None, ts, range.until, max)
     }
 
     fn key_chunk(

@@ -67,20 +67,22 @@ impl std::fmt::Debug for BatchStream<'_> {
 
 impl<'t> BatchStream<'t> {
     /// A stream of `columns` (or every column of the snapshot's definition: `None`) of `t`,
-    /// keeping rows whose `filter` column lies in its range. Runs under the caller's read
-    /// guard (opening the cursor may read).
+    /// keeping rows whose `filter` column lies in its range: through the table's projected
+    /// scan, or with `row_path` through its whole-row scan (no filter), the batches holding
+    /// only `columns`. Runs under the caller's read guard (opening the cursor may read).
     pub(crate) fn open(
         txn: &'t Txn<'t>,
         t: TableId,
         columns: Option<&'t [ColumnId]>,
+        row_path: bool,
         filter: Option<&'t ValueRange>,
     ) -> Result<Self> {
         let store = &*txn.catalog;
         let def = store.catalog.table_def(txn.snapshot.catalog_version, t)?;
         let reader = &*store.table(t).reader;
         let ts = txn.snapshot.read_ts;
-        let (cursor, columns) = match columns {
-            Some(columns) => (
+        let (cursor, columns) = match (columns, row_path) {
+            (Some(columns), false) => (
                 reader.scan(
                     ts,
                     RowIdRange::all(),
@@ -89,14 +91,20 @@ impl<'t> BatchStream<'t> {
                 )?,
                 columns.to_vec(),
             ),
-            None => {
-                debug_assert!(filter.is_none(), "a whole-row stream has no filter");
-                let all = (0..def.columns.len())
-                    .map(|c| ColumnId::new(u16::try_from(c).expect("column count fits u16")))
-                    .collect();
+            (columns, _) => {
+                debug_assert!(filter.is_none(), "a row-path stream has no filter");
+                let columns = match columns {
+                    Some(columns) => {
+                        crate::chunked::column_positions(def, columns, None)?;
+                        columns.to_vec()
+                    }
+                    None => (0..def.columns.len())
+                        .map(|c| ColumnId::new(u16::try_from(c).expect("column count fits u16")))
+                        .collect(),
+                };
                 (
                     reader.scan(ts, RowIdRange::all(), Projection::Rows, None)?,
-                    all,
+                    columns,
                 )
             }
         };

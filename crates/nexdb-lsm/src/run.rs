@@ -2127,15 +2127,16 @@ impl RunCursor {
     }
 
     /// The current entry, `None` at the end. Its value was decoded when the cursor moved
-    /// onto it ([`RunCursor::seek`], [`RunCursor::advance`] fail on a corrupt value).
+    /// onto it ([`RunCursor::seek`], [`RunCursor::advance`] fail on a corrupt value); after
+    /// such a failed move it is `None` as well.
     pub fn entry(&self) -> Option<EntryRef<'_>> {
         let block = self.block.as_ref()?;
         Some(EntryRef {
             key: block.key(self.pos),
             ts: block.ts(self.pos),
-            value: block
-                .value(self.pos)
-                .expect("decoded when the cursor moved onto the entry"),
+            // A value that failed to decode: the move onto it returned the error, and the
+            // cursor shows no entry there (never a panic).
+            value: block.value(self.pos).ok()?,
         })
     }
 

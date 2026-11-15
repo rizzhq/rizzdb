@@ -7,8 +7,7 @@ use std::collections::BTreeMap;
 
 use nexdb_core::query::{AccessPath, AggFunc, BoundQuery, Order, Query, ResultSet};
 use nexdb_core::{
-    Batch, Column, ColumnId, ColumnVec, DataType, Error, F64, Result, ResultBatch, Row, RowId,
-    Value,
+    Batch, Column, ColumnVec, DataType, Error, F64, Result, ResultBatch, Row, RowId, Value,
 };
 
 use crate::kernels::{Layout, Sums, accumulate, cmp_slots, group, select};
@@ -63,30 +62,6 @@ enum Input<'r> {
     Stream(Batches<'r>),
 }
 
-/// The needed columns of a whole-row batch (every column of the definition, by position).
-fn pick(mut batch: Batch, needed: &[ColumnId]) -> Batch {
-    let mut taken: Vec<Option<Column>> = batch.columns.drain(..).map(Some).collect();
-    let mut columns = Vec::with_capacity(needed.len());
-    for (k, c) in needed.iter().enumerate() {
-        let col = match taken[c.index()].take() {
-            Some(col) => col,
-            // A column needed twice: copy the one already taken.
-            None => {
-                let first = needed[..k]
-                    .iter()
-                    .position(|p| p == c)
-                    .expect("taken before");
-                Column::clone(&columns[first])
-            }
-        };
-        columns.push(col);
-    }
-    Batch {
-        row_ids: batch.row_ids,
-        columns,
-    }
-}
-
 /// Runs the plan's scan: rows of the needed columns in `RowId` order, overlay applied.
 fn scan<'r, R: Reader>(reader: &'r R, plan: &'r Plan) -> Result<Input<'r>> {
     let t = plan.table;
@@ -96,13 +71,7 @@ fn scan<'r, R: Reader>(reader: &'r R, plan: &'r Plan) -> Result<Input<'r>> {
         }
         Scan::RowRange { range } if range.is_empty() => rows_to_batch(plan, Vec::new()),
         Scan::RowRange { range } => rows_to_batch(plan, reader.scan_range(t, range)?),
-        Scan::RowFull => {
-            let needed = &plan.needed;
-            let rows = reader.rows(t)?;
-            return Ok(Input::Stream(Box::new(
-                rows.map(move |b| b.map(|b| pick(b, needed))),
-            )));
-        }
+        Scan::RowFull => return Ok(Input::Stream(reader.rows(t, &plan.needed)?)),
         Scan::Index { index, value } if plan.forced => {
             reader.index_scan(index.id, value, &plan.needed)?
         }

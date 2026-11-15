@@ -144,9 +144,10 @@ impl<'e> HistoryTarget for EngineTarget<'e> {
         txn.get_by_pk(table, key)
     }
     /// `Txn::scan`, checked against the whole-row batch stream (`Txn::rows`, Phase 21 item 8a:
-    /// the differential stream op) when both answer.
+    /// the differential stream op): both results are equal, or every differing one is
+    /// `SnapshotTooOld` of a pin that is no longer live (an exclusion between the two reads).
     fn scan(&self, txn: &Txn<'e>, table: TableId) -> Result<Vec<(RowId, Row)>, Error> {
-        let rows = txn.scan(table)?;
+        let rows = txn.scan(table);
         let streamed: Result<Vec<(RowId, Row)>, Error> = txn.rows(table).and_then(|s| {
             let mut out = Vec::new();
             for batch in s {
@@ -154,10 +155,25 @@ impl<'e> HistoryTarget for EngineTarget<'e> {
             }
             Ok(out)
         });
-        if let Ok(streamed) = streamed {
-            assert_eq!(streamed, rows, "the row stream equals the scan");
+        match (&rows, &streamed) {
+            (Ok(a), Ok(b)) => assert_eq!(b, a, "the row stream equals the scan"),
+            (a, b) if a == b => {} // the same error
+            _ => {
+                // A guarded read reports whether the pin is still live.
+                let live = !matches!(txn.table_def(table), Err(Error::SnapshotTooOld { .. }));
+                for r in [&rows, &streamed] {
+                    assert!(
+                        match r {
+                            Ok(_) => true,
+                            Err(Error::SnapshotTooOld { .. }) => !live,
+                            Err(_) => false,
+                        },
+                        "the row stream differs from the scan: {streamed:?} vs {rows:?}"
+                    );
+                }
+            }
         }
-        Ok(rows)
+        rows
     }
     fn scan_range(
         &self,

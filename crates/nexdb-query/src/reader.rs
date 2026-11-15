@@ -77,36 +77,39 @@ pub trait Reader {
             self.scan_table_columns(t, columns, filter),
         )))
     }
-    /// Phase 21: every column of the table's definition as a stream of batches in `RowId`
-    /// order (`Txn::rows`). Default: [`Reader::scan`] as one batch.
+    /// Phase 21: the row path's rows (`Reader::scan`) as a stream of batches of `columns`
+    /// (table columns, in this order), `RowId` order (`Txn::rows_columns`). Default:
+    /// [`Reader::scan`] as one batch.
     ///
     /// # Errors
     ///
     /// As [`Reader::scan`].
-    fn rows<'r>(&'r self, t: TableId) -> Result<Batches<'r>> {
+    fn rows<'r>(&'r self, t: TableId, columns: &'r [ColumnId]) -> Result<Batches<'r>> {
         let def = self.table_def(t)?;
         let rows = self.scan(t)?;
-        Ok(Box::new(std::iter::once(Ok(rows_batch(&def, &rows)))))
+        Ok(Box::new(std::iter::once(Ok(rows_batch(
+            &def, &rows, columns,
+        )))))
     }
 }
 
-/// `rows` (in `RowId` order) as a batch of every column of `def`, as `Row::slot` reads them.
-pub(crate) fn rows_batch(def: &TableDef, rows: &[(RowId, Row)]) -> Batch {
-    let ids: Vec<ColumnId> = (0..def.columns.len())
-        .map(|c| ColumnId::new(u16::try_from(c).expect("column count fits u16")))
-        .collect();
-    let mut columns: Vec<Column> = ids
+/// `rows` (in `RowId` order) as a batch of `columns` of `def`, as `Row::slot` reads them.
+pub(crate) fn rows_batch(def: &TableDef, rows: &[(RowId, Row)], columns: &[ColumnId]) -> Batch {
+    let mut out: Vec<Column> = columns
         .iter()
         .map(|c| Column::with_capacity(def.columns[c.index()].data_type, rows.len()))
         .collect();
     let mut row_ids = Vec::with_capacity(rows.len());
     for (id, row) in rows {
         row_ids.push(*id);
-        for (col, c) in columns.iter_mut().zip(&ids) {
+        for (col, c) in out.iter_mut().zip(columns) {
             col.push(row.slot(def, *c));
         }
     }
-    Batch { row_ids, columns }
+    Batch {
+        row_ids,
+        columns: out,
+    }
 }
 
 impl Reader for Txn<'_> {
@@ -175,7 +178,7 @@ impl Reader for Txn<'_> {
     ) -> Result<Batches<'r>> {
         Ok(Box::new(Txn::table_columns(self, t, columns, filter)?))
     }
-    fn rows<'r>(&'r self, t: TableId) -> Result<Batches<'r>> {
-        Ok(Box::new(Txn::rows(self, t)?))
+    fn rows<'r>(&'r self, t: TableId, columns: &'r [ColumnId]) -> Result<Batches<'r>> {
+        Ok(Box::new(Txn::rows_columns(self, t, columns)?))
     }
 }
