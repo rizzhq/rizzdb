@@ -794,7 +794,7 @@ the implementation notes.
 
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
-| 0 | Counters: `Engine::wal_appended_bytes`, index `dirty_inserts` and `Engine::index_dirty_inserts`; eshop report lines; runs `p22-pre-1..3` | Full DoD; the two report lines in a developer-VM run; pre runs in the bucket | Phase 21 closed | Pending | |
+| 0 | Counters: `Engine::wal_appended_bytes`, index `dirty_inserts` and `Engine::index_dirty_inserts`; eshop report lines; runs `p22-pre-1..3` | Full DoD; the two report lines in a developer-VM run; pre runs in the bucket | Phase 21 closed | Implemented (code; pre runs pending) | `978a74b` |
 | 1 | Format generation first, so old databases are refused before any format changes: `MANIFEST_V3_MAGIC`, `SEGMENT_FORMAT = 4`, payload `FORMAT_VERSION = 3`, refusal of v2 manifests and format 3 segments with `Unsupported`; fixtures | Format-gate tests; nothing deleted on refusal; full DoD | 0 | Pending | |
 | 2 | `RowId { sequence }`, `RowId::new(s)`, `PartitionId` deleted; 8-byte row id in the codec; partition rules removed from `meta.rs`, `state.rs`, `components.rs`, `segment.rs`, `file.rs`, `log.rs`; every crate and test adapted, `checkpoint/v2_tests.rs` included (mechanical) | Exit 3 (`rg`); golden bytes updated; full DoD | 1 | Pending | |
 | 3 | `types.rs` (`Decimal`, `Date`, `TimestampMicros`, `DataType` variants, `DataType::decimal`, `PhysicalType`, `Physical`, `TypeKind`, `admits`, `comparable`, `of_literal`, predicates, `sum_type`/`avg_type`/`sum_finish`/`avg_finish`, parse/display); `Value` variants, constructors, `kind`, `same_type`; `Error::InvalidValue`; `Value::data_type()` deleted and its eleven call sites switched; **codec**: value tags 6–8 in `put_value`/`get_value`/`skip_value`/`value_len`, `put_data_type`/`get_data_type` with every caller of the change table, `p0_type_tag` for projection files. **Temporary arms** for the new variants in every other exhaustive match (`colblock.rs`, `run.rs`, `nexdb-lsm/src/key.rs`, `nexdb-column` `segment.rs`/`view.rs`/`file.rs`/`delta.rs`/`log.rs`, `index.rs`, `batch.rs`, `plan.rs`): `unreachable!("phase-22/5: …")`, made unreachable by a gate: `TableDef::validate` and `evolve` refuse columns of the new types (`InvalidSchema`) until item 5b removes it. Size: ≈ 450 non-mechanical lines (types ≈ 250, codec ≈ 100, call sites ≈ 100) plus the temporary arms | Type unit and property tests; codec proptests and goldens with the new tags; the gate test; full DoD | 2 | Pending | |
@@ -828,6 +828,20 @@ separately and listed in the item's notes.
 ## Implementation notes
 
 Clarifications made during implementation (added by implementation commits).
+
+- **Item 0.** `Engine::wal_appended_bytes` reads the shared counter behind
+  `Durable::appended_counter` (lock-free, no commit section). `dirty_inserts` lives on
+  `IndexShared`, so it counts since the index was registered or the engine opened, across
+  rebuilds, and includes rows entering D during a handover's catch-up; the eshop report takes
+  the difference over the measured window, so only the window's inserts are reported.
+  `wal bytes/commit` divides the window's WAL bytes by the window's committing workload
+  transactions (`Done` or `Retried`, the same count as `commits/s`); a commit straddling a
+  window edge can be counted on one side only, as for `bytes written/commit`.
+  `scripts/bench/gce-startup.sh` is unchanged: suite `reads` already runs `eshop`, and the
+  new lines appear in its log. Developer VM, `eshop --products 5000 --seconds 5`:
+  `wal bytes/commit: 501` and `facet dirty inserts (…): [402, 402, 402, 402, 402, 402]`
+  (pre estimate ≈ 544; the six facets are equal because every product write is a whole-row
+  `Put`). The pre runs `p22-pre-1..3` are taken at `978a74b`.
 
 ## Review log
 
