@@ -317,7 +317,10 @@ fn open_authority_checks_the_component() {
         assert!(reason.contains("duplicate"), "{reason}");
         let a = open(c, &valid).unwrap();
         assert_eq!(
-            a.coverage(),
+            nexdb_core::SnapshotInterval {
+                lower: a.reader.lower(),
+                upper: a.sink.applied_through()
+            },
             nexdb_core::SnapshotInterval {
                 lower: ts(3),
                 upper: ts(3)

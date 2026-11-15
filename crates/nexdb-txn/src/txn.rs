@@ -124,6 +124,9 @@ struct Prepared {
     /// Per mutation, the superseded version (`None` for inserts): what the authorities'
     /// `apply` receives as `Applied::prev`.
     prevs: Vec<Option<OwnedPrev>>,
+    /// The tables the write set touches, in `TableId` order, resolved once from the
+    /// transaction's snapshot (Phase 21 spec, "Apply algorithm", step 1).
+    tables: Vec<Arc<Table>>,
 }
 
 /// Commit steps 2–3 (Phase 10 spec, "Two horizons and the commit section"; the order is the
@@ -321,11 +324,19 @@ impl<'e> Txn<'e> {
 
     /// Runs `f` under the read guard: enter, read, then re-check exclusion, discarding the
     /// result **or error** of `f` if the pin was excluded meanwhile (a prune that followed the
-    /// exclusion may have shaped it). For a read of `table`, debug builds also check that the
-    /// authority's lower bound (read before the re-check) is at or below `read_ts`: a pin live
+    /// exclusion may have shaped it). Debug builds check that `read_ts` is at or below
+    /// `visible_ts` (the coverage upper bound) and, for a read of `table`, that the table's
+    /// lower bound (read before the re-check) is at or below `read_ts`: a pin live
     /// after that read was live during it.
     fn guarded<R>(&self, table: Option<TableId>, f: impl FnOnce() -> Result<R>) -> Result<R> {
         self.enter()?;
+        // ADR 0024 decision 3: the coverage upper bound is `visible_ts`, which only rises; a
+        // snapshot is never above it (it is a loaded `visible_ts` or a pin below one).
+        debug_assert!(
+            self.snapshot.read_ts <= self.engine.visible_ts(),
+            "a read at {} above visible_ts",
+            self.snapshot.read_ts
+        );
         let result = f();
         let lower = match table {
             Some(t) if cfg!(debug_assertions) && result.is_ok() => {
@@ -1066,7 +1077,13 @@ impl<'e> Txn<'e> {
             };
         section.mark(crate::anatomy::CommitPhase::Validate);
         let commit_ts = record.commit_ts();
-        if let Err(e) = self.sequence(&mut section, record, prepared.keys, prepared.prevs) {
+        if let Err(e) = self.sequence(
+            &mut section,
+            record,
+            prepared.keys,
+            prepared.prevs,
+            prepared.tables,
+        ) {
             return (Err(e), Some(trace));
         }
         drop(section);
@@ -1113,12 +1130,14 @@ impl<'e> Txn<'e> {
     /// with a new transaction.
     fn prepare(&self) -> Result<Prepared> {
         self.enter()?;
-        let tables: BTreeSet<TableId> = self.writes.keys().map(|(t, _)| *t).collect();
-        for t in tables {
+        let ids: BTreeSet<TableId> = self.writes.keys().map(|(t, _)| *t).collect();
+        let mut tables = Vec::with_capacity(ids.len());
+        for t in ids {
             let table = self.authority_of(t);
             table.sink.admit_write()?;
             // Phase 13b: the write stall (and, without an executor, its bounded help).
             self.engine.admit_storage(&table)?;
+            tables.push(table);
         }
         self.enter()?;
         let keys: Vec<Value> = {
@@ -1164,6 +1183,7 @@ impl<'e> Txn<'e> {
             keys,
             mutations,
             prevs,
+            tables,
         })
     }
 
@@ -1264,6 +1284,7 @@ impl<'e> Txn<'e> {
         record: Record,
         keys: Vec<Value>,
         prevs: Vec<Option<OwnedPrev>>,
+        tables: Vec<Arc<Table>>,
     ) -> Result<()> {
         let engine = self.engine;
         let commit_ts = record.commit_ts();
@@ -1308,6 +1329,7 @@ impl<'e> Txn<'e> {
         section.queue.push_back(Pending {
             record,
             prevs,
+            tables,
             durability: self.durability,
         });
         crate::pipeline::refresh_pending_sync(&section.queue, &engine.lowest_pending_sync);

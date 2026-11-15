@@ -864,8 +864,8 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry `Work-Item: ph
 | 1b | LSM implementation of the traits (method moves from `impl Authority for LsmAuthority`); `Authority` deleted | Full DoD incl. `NEXDB_LSM_TINY` | 1a | Implemented | 3460305 |
 | 1c | `FaultyAuthority` on `TableReader`, `ApplySink`, `Gc`, `DurableComponent` (`Table::with_faults`); `TableProbe` and the `// probe:` marker check with its fixture | `read_errors.rs` unchanged and green; check-disallowed fixture fires | 1b | Implemented | 3e9f1de |
 | 2 | `lsm_tables` removal: `TableStorage`, `LsmProbe`; every [bypass site](#every-lsm_tables-bypass-and-its-replacement) switched, recovery included | Exit 2 (`rg` checks); storage tasks, stalls and help tests unchanged | 1c | Implemented | 5ed164d |
-| 3 | Catalog snapshot: `CatalogSnapshot` in a `RootCell`, the section's copy, construction after recovery, `Txn` holds its snapshot, sequence-step schema check on `section.catalog`, `Table::last_mutation`, `Store` and `LockClass::Store` deleted | Exit 4; loom DDL model; `SchemaChanged` after `ALTER`-after-`begin` test; work-bound class list | 2 | Implemented | |
-| 4a | Touched-only table apply: `Pending.tables`, `chunk_by` apply, non-empty `apply` assert, no DDL apply, coverage `[lower, visible_ts]`, `Txn::guarded` upper assert, `freeze(at)`, `schema_changed` at `ts`, `begin_checkpoint` `<=`, `latest` at `applied_through` | Exit 3 (table applies); P1–P3, P5–P7 tests (apply count, freeze points); loom P2 | 3 | Pending | |
+| 3 | Catalog snapshot: `CatalogSnapshot` in a `RootCell`, the section's copy, construction after recovery, `Txn` holds its snapshot, sequence-step schema check on `section.catalog`, `Table::last_mutation`, `Store` and `LockClass::Store` deleted | Exit 4; loom DDL model; `SchemaChanged` after `ALTER`-after-`begin` test; work-bound class list | 2 | Implemented  049a974 |
+| 4a | Touched-only table apply: `Pending.tables`, `chunk_by` apply, non-empty `apply` assert, no DDL apply, coverage `[lower, visible_ts]`, `Txn::guarded` upper assert, `freeze(at)`, `schema_changed` at `ts`, `begin_checkpoint` `<=`, `latest` at `applied_through` | Exit 3 (table applies); P1–P3, P5–P7 tests (apply count, freeze points); loom P2 | 3 | Implemented | |
 | 4b | Touched-only representations: dense `SyncSet::advance` deleted, `RepShared::covered` without `read_ts ≤ applied`, reader order, loom models adapted | Exit 3 (writer calls with indexed tables); P1a; projection and index loom models | 4a | Pending | |
 | 4c | Recovery on `Table` (`chunk_by`, `applied_through` reads); crash-loop driver with multi-table transactions and a cold table; cold-table WAL test | Crash-loop campaign 200 seeds × storage × sync/50 % async (exit 8); cold-table WAL test | 4b | Pending | |
 | 5 | `TableReader` reads: `multi_get`, `scan` (range, projection, filter), `key_range` cursors on reference and columnar (chunked holds); engine callers switched (index lookups and scans, facet rechecks, scans, `Txn::scan_chunk`); `Txn::get_many`, `get_many_columns` | Unit and differential read tests; work bound for `multi_get` and cursors; `column_scan` and `scan_chunk` gone | 4c | Pending | |
@@ -982,6 +982,36 @@ Clarifications made during implementation (added by implementation commits).
     `work_bound::every_hold_outside_the_commit_section_is_bounded` asserts that the catalog
     class is taken and reports no work. `Table::last_mutation` (an `AtomicU64`, raised with
     `fetch_max` by `Table::note_mutation`) replaces `Store::last_mutation`.
+16. **Item 4a: the apply.** `catalog::apply_commit(tables, record, prevs)` is the publish
+    step's apply: `chunk_by` runs zipped with `Pending::tables`, one reused `Applied` vector,
+    an `assert!` on a run without its handle, and `Table::note_mutation` per run. DDL records
+    carry no tables, and DDL calls no `apply`. Every implementation `debug_assert`s a
+    non-empty slice. The full-state durability notes every apply's timestamp.
+17. **Item 4a: coverage.** The per-table `check_covered` upper asserts (reference, columnar,
+    LSM) are deleted, and so is `Table::coverage`. `Engine::coverage(t)` is `[reader.lower(),
+    visible_ts]`, with `visible_ts` read first. `Txn::guarded` `debug_assert`s `read_ts <=
+    visible_ts`. The lower bound of a cold table may pass its `applied_through` after a prune;
+    nothing asserts their order. The unit test
+    `reference::tests::reads_outside_coverage_panic_in_debug_builds` (its panic no longer
+    exists) is replaced by `reads_above_applied_through_see_the_last_commit`, the only change
+    to `cargo nextest list` apart from the new tests. The LSM equivalence proptest no longer
+    applies empty slices for "a commit of another table" and reads up to its model's
+    `visible_ts` (`now`).
+18. **Item 4a: points in time.** The LSM table freezes at `TableStorage::freeze`'s `at`
+    (`freeze_at`; the inherent `freeze()` at `applied` is test-only). `schema_changed`
+    freezes at the DDL's `ts`, and `begin_checkpoint` `debug_assert`s `applied <= ts`.
+19. **Item 4a: tests.** `tests/touched_apply.rs` covers the touched-only apply and the freeze
+    points. The apply count uses `TableProbe::sink_calls` (a new `#[doc(hidden)]` probe,
+    counted by the reference table, read through `Engine::sink_calls` on a `// probe:` line):
+    with 1 and 200 tables, a commit touching {3, 7} (table 0 with one table) applies exactly
+    those; `CREATE TABLE`, `CREATE INDEX` and `CREATE PROJECTION` apply none; `ADD COLUMN`
+    calls `schema_changed` once, on its table. The freeze-point test writes an LSM table once,
+    then writes another table. Both `lsm_freeze` with `lsm_flush` and `checkpoint_flushing`
+    then install `replay_from` = the drained `visible_ts`. The loom model
+    `loom_two_table_commit_is_atomic_for_readers` reads a third, untouched table
+    concurrently and checks that it was never applied (P2). The DDL loom model checks that DDL
+    applies no table. The representation writers of untouched tables (exit 3's second half)
+    are item 4b.
 
 ## Review log
 

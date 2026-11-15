@@ -272,37 +272,9 @@ impl CatalogSnapshot {
             .map_or(Timestamp::ZERO, |t| t.last_mutation())
     }
 
-    /// Commit step 5: applies a commit to every table, an empty slice for tables it does not
-    /// touch (ADR 0013; Phase 21 item 4a makes the apply touched-only, ADR 0024), and stores
-    /// each touched table's last-mutation timestamp. `prevs[i]` is the version mutation `i`
-    /// supersedes (`Applied::prev`).
-    pub fn apply_commit(&self, record: &CommitRecord, prevs: &[Option<OwnedPrev>]) {
-        debug_assert_eq!(record.mutations.len(), prevs.len(), "one prev per mutation");
-        let mut by_table: BTreeMap<TableId, Vec<Applied<'_>>> = BTreeMap::new();
-        for (m, p) in record.mutations.iter().zip(prevs) {
-            by_table.entry(m.table).or_default().push(Applied {
-                mutation: m,
-                prev: p.as_ref().map(|p| Prev {
-                    len: p.len,
-                    key: &p.key,
-                }),
-            });
-        }
-        debug_assert!(
-            by_table.keys().all(|t| self.tables.contains_key(t)),
-            "commit to an unknown table"
-        );
-        for (id, table) in &self.tables {
-            let mutations = by_table.get(id).map_or(&[][..], Vec::as_slice);
-            table.sink.apply(record.commit_ts, mutations);
-        }
-        for id in by_table.keys() {
-            self.tables[id].note_mutation(record.commit_ts);
-        }
-    }
-
-    /// **Tests:** [`CatalogSnapshot::apply_commit`] with each mutation's `prev` read from its
-    /// table at `applied_through` (what `Txn::prepare` computes from the transaction's reads).
+    /// **Tests:** [`apply_commit`] to the record's tables, with each mutation's `prev` read from
+    /// its table at `applied_through` (what `Txn::prepare` computes from the transaction's
+    /// reads).
     #[cfg(all(test, loom))]
     pub fn apply_test_commit(&self, record: &CommitRecord) {
         let prevs: Vec<Option<OwnedPrev>> = record
@@ -324,16 +296,63 @@ impl CatalogSnapshot {
                 })
             })
             .collect();
-        self.apply_commit(record, &prevs);
+        let mut ids: Vec<TableId> = record.mutations.iter().map(|m| m.table).collect();
+        ids.dedup();
+        let tables: Vec<Arc<Table>> = ids.iter().map(|t| self.tables[t].clone()).collect();
+        apply_commit(&tables, record, &prevs);
     }
+}
 
-    /// Advances every table over a DDL commit (no mutations). Phase 21 items 1a–3 only: item
-    /// 4a deletes it (DDL applies no table).
-    pub fn apply_ddl(&self, commit_ts: Timestamp) {
-        for table in self.tables.values() {
-            table.sink.apply(commit_ts, &[]);
-        }
+/// Commit step 5, touched-only (Phase 21 spec, "Apply algorithm"; ADR 0024 decision 3): the
+/// record's mutations, in write-set order (sorted by `(TableId, RowId)`), are applied run by
+/// run to `tables` (the tables the commit touches, in `TableId` order): exactly one
+/// `ApplySink::apply` per table, none for any other table. Each touched table's
+/// last-mutation timestamp is raised. `prevs[i]` is the version mutation `i` supersedes. A
+/// run whose table differs from the next handle is an engine bug (an unwind, which poisons).
+pub(crate) fn apply_commit(
+    tables: &[Arc<Table>],
+    record: &CommitRecord,
+    prevs: &[Option<OwnedPrev>],
+) {
+    debug_assert_eq!(record.mutations.len(), prevs.len(), "one prev per mutation");
+    debug_assert!(
+        record
+            .mutations
+            .windows(2)
+            .all(|w| (w[0].table, w[0].row_id) < (w[1].table, w[1].row_id)),
+        "mutations in write-set order"
+    );
+    let mut handles = tables.iter();
+    let mut applied: Vec<Applied<'_>> = Vec::new();
+    let mut at = 0;
+    for run in record.mutations.chunk_by(|a, b| a.table == b.table) {
+        let table = handles.next();
+        assert!(
+            table.is_some_and(|t| t.id == run[0].table),
+            "engine bug: the commit's mutations of table {} have no table handle",
+            run[0].table
+        );
+        let Some(table) = table else { unreachable!() };
+        applied.clear();
+        applied.extend(
+            run.iter()
+                .zip(&prevs[at..at + run.len()])
+                .map(|(m, p)| Applied {
+                    mutation: m,
+                    prev: p.as_ref().map(|p| Prev {
+                        len: p.len,
+                        key: &p.key,
+                    }),
+                }),
+        );
+        at += run.len();
+        table.sink.apply(record.commit_ts, &applied);
+        table.note_mutation(record.commit_ts);
     }
+    assert!(
+        handles.next().is_none(),
+        "engine bug: a table handle without mutations"
+    );
 }
 
 /// Commit steps 5–6 (the publish step, ADR 0023 decision 2.4): `apply` the commit to the
@@ -354,8 +373,8 @@ pub(crate) fn publish(
 }
 
 /// The first step of a DDL publish, in a drained commit section (Phase 21 spec, "Catalog
-/// snapshot"): the tables of the current snapshot are advanced to `commit_ts` (items 1a–3),
-/// then the section's copy and the cell take `next`. The caller then runs `schema_changed`,
+/// snapshot"): the section's copy and the cell take `next`. DDL applies no table (ADR 0024
+/// decision 3). The caller then runs `schema_changed`,
 /// the commit stream and the history, and publishes `visible_ts` last. A reader that loads
 /// the cell before the swap gets the old snapshot, which does not have the DDL; one that loads
 /// it after resolves the new entries only at a snapshot at or above `commit_ts` (they carry
@@ -366,9 +385,7 @@ pub(crate) fn swap_for_ddl(
     cell: &RootCell<CatalogSnapshot>,
     section_catalog: &mut crate::sync::Arc<CatalogSnapshot>,
     next: CatalogSnapshot,
-    commit_ts: Timestamp,
 ) -> crate::sync::Arc<CatalogSnapshot> {
-    section_catalog.apply_ddl(commit_ts);
     let next = crate::sync::Arc::new(next);
     *section_catalog = next.clone();
     cell.swap(locks, next)
@@ -582,14 +599,16 @@ mod loom_tests {
         });
     }
 
-    /// Atomic multi-table visibility (Phase 8 spec): a reader never sees one table's part of a
-    /// commit without the other's, although each table applies it under its own lock.
+    /// Atomic multi-table visibility (Phase 8 spec; Phase 21 P2): a reader never sees one
+    /// table's part of a commit without the other's, although each table applies it under its
+    /// own lock; a third table the commit does not touch is read concurrently, is never applied
+    /// and is exact at every snapshot.
     #[test]
     fn loom_two_table_commit_is_atomic_for_readers() {
         let mut builder = loom::model::Builder::new();
         builder.preemption_bound = Some(3);
         builder.check(|| {
-            let cell = cell(snapshot_with_tables(2));
+            let cell = cell(snapshot_with_tables(3));
             let visible = crate::sync::Arc::new(AtomicU64::new(1));
             let (c1, v1) = (cell.clone(), visible.clone());
             let writer = loom::thread::spawn(move || {
@@ -598,18 +617,24 @@ mod loom_tests {
             let read_ts = Timestamp::new(visible.load(Ordering::Acquire));
             let snapshot = cell.load(&LockStats::default());
             let first = rows_at(&snapshot, 0, read_ts);
+            let untouched = rows_at(&snapshot, 2, read_ts);
             let second = rows_at(&snapshot, 1, read_ts);
             let expected = usize::from(read_ts == Timestamp::new(2));
             assert_eq!(
-                (first, second),
-                (expected, expected),
+                (first, second, untouched),
+                (expected, expected, 0),
                 "snapshot {read_ts} sees both tables' parts of commit 2 or neither"
             );
             writer.join().unwrap();
             assert_eq!(
                 snapshot.table(TableId::new(1)).sink.applied_through(),
                 Timestamp::new(2),
-                "every table applied the commit"
+                "both touched tables applied the commit"
+            );
+            assert_eq!(
+                snapshot.table(TableId::new(2)).sink.applied_through(),
+                Timestamp::new(1),
+                "the untouched table was not applied"
             );
         });
     }
@@ -617,7 +642,7 @@ mod loom_tests {
     /// DDL on the catalog root cell (Phase 21 exit 4): the section's copy and the cell take
     /// the next snapshot before `visible_ts` is published. A reader that loads `visible_ts`,
     /// then the snapshot, resolves the new table iff its snapshot is at or above the DDL, and
-    /// every table it reaches covers its snapshot.
+    /// reads every table it reaches at its snapshot (no table is applied by the DDL).
     #[test]
     fn loom_ddl_is_atomic_for_readers() {
         let mut builder = loom::model::Builder::new();
@@ -639,7 +664,7 @@ mod loom_tests {
                     },
                     table(&def, 2),
                 );
-                let previous = swap_for_ddl(&locks, &c1, &mut section, next, Timestamp::new(2));
+                let previous = swap_for_ddl(&locks, &c1, &mut section, next);
                 v1.store(2, Ordering::Release);
                 drop(previous);
             });
@@ -653,9 +678,10 @@ mod loom_tests {
                 "snapshot {read_ts} resolves the new table iff it sees the DDL"
             );
             for t in [Some(TableId::new(0)), found].into_iter().flatten() {
-                assert!(
-                    snapshot.table(t).sink.applied_through() >= read_ts,
-                    "every resolved table covers snapshot {read_ts}"
+                assert_eq!(
+                    rows_at(&snapshot, t.get(), read_ts),
+                    0,
+                    "every resolved table reads snapshot {read_ts}"
                 );
             }
             writer.join().unwrap();
@@ -664,8 +690,8 @@ mod loom_tests {
                     .table(TableId::ZERO)
                     .sink
                     .applied_through(),
-                Timestamp::new(2),
-                "the DDL reached every table"
+                Timestamp::new(1),
+                "DDL applies no table (ADR 0024 decision 3)"
             );
         });
     }

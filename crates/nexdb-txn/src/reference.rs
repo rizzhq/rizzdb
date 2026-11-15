@@ -5,9 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Bound;
 
-use nexdb_core::{
-    ColumnId, KeyRange, Result, Row, RowChunk, RowId, SnapshotInterval, TableDef, Timestamp, Value,
-};
+use nexdb_core::{ColumnId, KeyRange, Result, Row, RowChunk, RowId, TableDef, Timestamp, Value};
 use nexdb_log::{MutationOp, RowMutation};
 
 use crate::authority::{
@@ -154,21 +152,6 @@ impl Versions {
         (n, n < reclaimable)
     }
 
-    /// Asserts (debug builds) that a read at `ts` is at or below `applied_through` (Phase 3
-    /// contract). A read below the lower bound is safe but may be wrong: its reader's pin was
-    /// excluded, and the read guard discards the result (Phase 10 spec; `Txn` asserts the
-    /// lower bound for live pins).
-    fn check_covered(&self, table: &TableDef, ts: Timestamp) {
-        if cfg!(debug_assertions) {
-            let coverage = self.coverage();
-            assert!(
-                ts <= coverage.upper,
-                "read of table {} at {ts} outside coverage {coverage:?}",
-                table.id
-            );
-        }
-    }
-
     /// The row of `key` visible at `ts` among the rows that held it, with the number of
     /// `RowId`s walked (the work items).
     /// The row-level record rules the durable layer no longer checks at runtime (ADR 0017
@@ -240,13 +223,6 @@ impl Versions {
         (None, walked)
     }
 
-    fn coverage(&self) -> SnapshotInterval {
-        SnapshotInterval {
-            lower: self.lower,
-            upper: self.applied_through,
-        }
-    }
-
     /// Whether the row has a version committed after `ts`.
     fn changed_after(&self, id: RowId, ts: Timestamp) -> bool {
         self.rows
@@ -273,6 +249,9 @@ pub(crate) struct RefAuthority {
     /// The installed component and dirty tracking (Phase 13a).
     durable: FullStateDurability,
     versions: RwLock<Versions>,
+    /// `apply` and `schema_changed` calls ([`TableProbe::sink_calls`]).
+    applies: std::sync::atomic::AtomicU64,
+    schema_changes: std::sync::atomic::AtomicU64,
 }
 
 impl RefAuthority {
@@ -304,6 +283,8 @@ impl RefAuthority {
                 popped_cum: 0,
                 live_bytes: 0,
             }),
+            applies: std::sync::atomic::AtomicU64::new(0),
+            schema_changes: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -371,7 +352,6 @@ impl RefAuthority {
     ) -> (Vec<(RowId, Row)>, Option<Value>) {
         assert_outside_commit_section();
         let mut v = self.locks.read(&self.versions, LockClass::Authority);
-        v.check_covered(&self.def, ts);
         let lower = match after {
             Some(key) => Bound::Excluded(key),
             None => range.lower.as_ref(),
@@ -465,7 +445,6 @@ impl TableReader for RefAuthority {
     fn get(&self, ts: Timestamp, id: RowId) -> Result<Option<Row>> {
         assert_outside_commit_section();
         let mut v = self.locks.read(&self.versions, LockClass::Authority);
-        v.check_covered(&self.def, ts);
         v.work(1);
         Ok(v.rows
             .get(&id)
@@ -475,7 +454,6 @@ impl TableReader for RefAuthority {
     fn get_by_key(&self, ts: Timestamp, key: &Value) -> Result<Option<(RowId, Row)>> {
         assert_outside_commit_section();
         let mut v = self.locks.read(&self.versions, LockClass::Authority);
-        v.check_covered(&self.def, ts);
         let (owner, walked) = v.owner(ts, key);
         let owner = owner.map(|(id, row)| (id, row.clone()));
         v.work(walked);
@@ -485,7 +463,6 @@ impl TableReader for RefAuthority {
     fn key_owner(&self, ts: Timestamp, key: &Value) -> Result<Option<RowId>> {
         assert_outside_commit_section();
         let mut v = self.locks.read(&self.versions, LockClass::Authority);
-        v.check_covered(&self.def, ts);
         let (owner, walked) = v.owner(ts, key);
         let owner = owner.map(|(id, _)| id);
         v.work(walked);
@@ -496,7 +473,6 @@ impl TableReader for RefAuthority {
         assert_outside_commit_section();
         crate::authority::check_chunk_max(max)?;
         let mut v = self.locks.read(&self.versions, LockClass::Authority);
-        v.check_covered(&self.def, ts);
         let lower = after.map_or(Bound::Unbounded, Bound::Excluded);
         let mut rows = Vec::new();
         let (mut walked, mut last) = (0, None);
@@ -542,13 +518,23 @@ impl ApplySink for RefAuthority {
         true
     }
 
+    /// Rows of any slot count are stored as they are: only counted.
+    fn schema_changed(&self, _def: &TableDef, _ts: Timestamp) {
+        self.schema_changes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
     fn apply(&self, commit_ts: Timestamp, mutations: &[Applied<'_>]) {
+        debug_assert!(
+            !mutations.is_empty(),
+            "an apply carries the table's mutations"
+        );
+        self.applies
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut v = self.locks.write(&self.versions, LockClass::Authority);
         debug_assert!(commit_ts > v.applied_through, "commits apply in order");
         v.applied_through = commit_ts;
-        if !mutations.is_empty() {
-            self.durable.note_mutation(commit_ts);
-        }
+        self.durable.note_mutation(commit_ts);
         for applied in mutations {
             let m = applied.mutation;
             debug_assert_eq!(m.table, self.def.id, "mutation of another table");
@@ -742,6 +728,15 @@ impl Gc for RefAuthority {
 }
 
 impl TableProbe for RefAuthority {
+    fn sink_calls(&self) -> Option<crate::table::SinkCalls> {
+        Some(crate::table::SinkCalls {
+            applies: self.applies.load(std::sync::atomic::Ordering::Relaxed),
+            schema_changes: self
+                .schema_changes
+                .load(std::sync::atomic::Ordering::Relaxed),
+        })
+    }
+
     fn version_count(&self) -> usize {
         self.locks
             .read(&self.versions, LockClass::Authority)
@@ -1080,10 +1075,11 @@ mod tests {
         }
     }
 
+    /// ADR 0024 decision 3: a read above `applied_through` (a snapshot no commit to this table
+    /// reached since) sees the table's last commit; a read below the lower bound is safe (the
+    /// read guard discards it). No per-table upper assert remains.
     #[test]
-    #[cfg(debug_assertions)]
-    #[should_panic(expected = "outside coverage")]
-    fn reads_outside_coverage_panic_in_debug_builds() {
+    fn reads_above_applied_through_see_the_last_commit() {
         let def = TableDef {
             id: TableId::ZERO,
             name: "t".to_owned(),
@@ -1097,15 +1093,22 @@ mod tests {
             evolution: Default::default(),
         };
         let a = RefAuthority::new(def, Timestamp::new(1), 0, std::sync::Arc::default());
+        let put = RowMutation {
+            table: TableId::ZERO,
+            row_id: RowId::new(PartitionId::ZERO, 0),
+            op: MutationOp::Put(Row::new(vec![Value::Int64(7)])),
+        };
+        a.apply_rows(Timestamp::new(4), &[&put]);
         a.prune(Timestamp::new(5), 2);
-        a.apply(Timestamp::new(9), &[]);
-        // Below the lower bound: safe (the read guard discards it); above the upper: a bug.
+        assert_eq!(a.applied_through(), Timestamp::new(4));
         assert_eq!(
-            a.get(Timestamp::new(3), RowId::new(PartitionId::ZERO, 0))
-                .unwrap(),
-            None
+            a.lower(),
+            Timestamp::new(5),
+            "the lower bound may pass applied_through"
         );
-        let _ = a.get(Timestamp::new(10), RowId::new(PartitionId::ZERO, 0));
+        let row = Some(Row::new(vec![Value::Int64(7)]));
+        assert_eq!(a.get(Timestamp::new(9), put.row_id).unwrap(), row);
+        assert_eq!(a.get(Timestamp::new(3), put.row_id).unwrap(), None);
     }
 
     /// Phase 13a: `apply` cross-checks `Applied::prev` against the chain (debug builds): an
