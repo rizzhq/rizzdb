@@ -21,7 +21,7 @@ fn loom_excluded_index_reader_never_sees_a_pruned_root() {
         let (m, g) = (model.clone(), guarded.clone());
         let gc = loom::thread::spawn(move || {
             let h = g.exclude_and_horizon();
-            while m.store.authority(T).prune(h, 1).more {}
+            while m.store.table(T).gc.prune(h, 1).more {}
             m.prune(h); // removes the bit of "a"
         });
         let at = guarded.at();

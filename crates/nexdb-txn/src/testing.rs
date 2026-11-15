@@ -235,7 +235,7 @@ impl Drop for ShadowValidator {
 /// table's authority (at creation and at recovery) in an authority that delegates everything
 /// and, while armed, fails every read (`get`, `get_by_key`, `key_owner`, `scan_chunk`,
 /// `scan_key_range`, `retained_values`, and `write_checkpoint`, which reads) with
-/// `StorageCorrupted`, and the commit admission check ([`crate::Authority::admit_write`]) with
+/// `StorageCorrupted`, and the commit admission check ([`crate::ApplySink::admit_write`]) with
 /// `Io`. The reference and columnar authorities themselves never fail.
 #[doc(hidden)]
 pub struct ReadFaults {
@@ -332,38 +332,61 @@ impl ReadFaults {
         Ok(())
     }
 
-    /// Wraps `authority` if it is the faulted table's.
+    /// Wraps `table` if it is the faulted table's ([`crate::Table::with_faults`]).
     pub(crate) fn wrap(
         faults: Option<&std::sync::Arc<Self>>,
         name: &str,
-        authority: std::sync::Arc<dyn crate::Authority>,
-    ) -> std::sync::Arc<dyn crate::Authority> {
+        table: crate::Table,
+    ) -> crate::Table {
         match faults {
-            Some(f) if f.table == name => std::sync::Arc::new(FaultyAuthority {
-                inner: authority,
-                faults: f.clone(),
-            }),
-            _ => authority,
+            Some(f) if f.table == name => table.with_faults(f.clone()),
+            _ => table,
         }
     }
 }
 
-/// The wrapper of [`ReadFaults`].
-struct FaultyAuthority {
-    inner: std::sync::Arc<dyn crate::Authority>,
+/// The wrapper of [`ReadFaults`] (Phase 21 spec, "The engine's table value"): the table's
+/// reader, sink, GC and durable component, with the faults checked.
+struct FaultyTable {
+    reader: std::sync::Arc<dyn crate::TableReader>,
+    sink: std::sync::Arc<dyn crate::ApplySink>,
+    durable: std::sync::Arc<dyn crate::DurableComponent>,
+    gc: std::sync::Arc<dyn crate::Gc>,
     faults: std::sync::Arc<ReadFaults>,
 }
 
-mod faulty {
-    use nexdb_core::{
-        ColumnId, KeyRange, Result, Row, RowChunk, RowId, SnapshotInterval, Timestamp, Value,
-    };
+impl crate::Table {
+    /// The read-fault test wrapper replaces `reader`, `sink`, `gc` and `durable`: read faults
+    /// fire in the reads, in `retained_values` (index prunes) and in a full-state
+    /// `write_checkpoint`; the admission fault in `admit_write`.
+    pub(crate) fn with_faults(self, faults: std::sync::Arc<ReadFaults>) -> Self {
+        let faulty = std::sync::Arc::new(FaultyTable {
+            reader: self.reader,
+            sink: self.sink,
+            durable: self.durable,
+            gc: self.gc,
+            faults,
+        });
+        Self {
+            id: self.id,
+            reader: faulty.clone(),
+            sink: faulty.clone(),
+            durable: faulty.clone(),
+            gc: faulty,
+            probe: self.probe,
+        }
+    }
+}
 
-    use super::FaultyAuthority;
+mod faulty {
+    use nexdb_core::{ColumnId, KeyRange, Result, Row, RowChunk, RowId, Timestamp, Value};
+
+    use super::FaultyTable;
     use crate::authority::{
         Applied, CheckpointTicket, ComponentEdit, ComponentFiles, RetainedBatch, TableComponent,
     };
     use crate::store::PruneStep;
+    use crate::table::{ApplySink, DurableComponent, Gc, TableReader};
 
     /// A columnar scan whose every chunk checks the read fault (Phase 15).
     struct FaultyScan<'a> {
@@ -378,15 +401,54 @@ mod faulty {
         }
     }
 
-    impl crate::Authority for FaultyAuthority {
-        fn coverage(&self) -> SnapshotInterval {
-            self.inner.coverage()
+    impl TableReader for FaultyTable {
+        fn lower(&self) -> Timestamp {
+            self.reader.lower()
         }
+        fn get(&self, ts: Timestamp, id: RowId) -> Result<Option<Row>> {
+            self.faults.check_read()?;
+            self.reader.get(ts, id)
+        }
+        fn get_by_key(&self, ts: Timestamp, key: &Value) -> Result<Option<(RowId, Row)>> {
+            self.faults.check_read()?;
+            self.reader.get_by_key(ts, key)
+        }
+        fn key_owner(&self, ts: Timestamp, key: &Value) -> Result<Option<RowId>> {
+            self.faults.check_read()?;
+            self.reader.key_owner(ts, key)
+        }
+        fn scan_chunk(&self, ts: Timestamp, after: Option<RowId>, max: usize) -> Result<RowChunk> {
+            self.faults.check_read()?;
+            self.reader.scan_chunk(ts, after, max)
+        }
+        fn scan_key_range(&self, ts: Timestamp, range: &KeyRange) -> Result<Vec<(RowId, Row)>> {
+            self.faults.check_read()?;
+            self.reader.scan_key_range(ts, range)
+        }
+        /// Phase 15: the inner table's columnar scan, with the read fault checked at the
+        /// start and before every chunk.
+        fn column_scan<'a>(
+            &'a self,
+            ts: Timestamp,
+            def: &nexdb_core::TableDef,
+            columns: &[ColumnId],
+            filter: Option<&nexdb_core::ValueRange>,
+        ) -> Result<Box<dyn crate::authority::ColumnScan + 'a>> {
+            self.faults.check_read()?;
+            let inner = self.reader.column_scan(ts, def, columns, filter)?;
+            Ok(Box::new(FaultyScan {
+                inner,
+                faults: &self.faults,
+            }))
+        }
+    }
+
+    impl ApplySink for FaultyTable {
         fn allocate_sequence(&self) -> u64 {
-            self.inner.allocate_sequence()
+            self.sink.allocate_sequence()
         }
         fn supports_updates(&self) -> bool {
-            self.inner.supports_updates()
+            self.sink.supports_updates()
         }
         fn admit_write(&self) -> Result<()> {
             let hook = self
@@ -408,55 +470,28 @@ mod faulty {
                     message: "injected I/O fault".to_owned(),
                 });
             }
-            self.inner.admit_write()
+            self.sink.admit_write()
         }
         fn apply(&self, commit_ts: Timestamp, mutations: &[Applied<'_>]) {
-            self.inner.apply(commit_ts, mutations);
+            self.sink.apply(commit_ts, mutations);
         }
-        fn get(&self, ts: Timestamp, id: RowId) -> Result<Option<Row>> {
-            self.faults.check_read()?;
-            self.inner.get(ts, id)
+        fn applied_through(&self) -> Timestamp {
+            self.sink.applied_through()
         }
-        fn get_by_key(&self, ts: Timestamp, key: &Value) -> Result<Option<(RowId, Row)>> {
-            self.faults.check_read()?;
-            self.inner.get_by_key(ts, key)
+        fn schema_changed(&self, def: &nexdb_core::TableDef, ts: Timestamp) {
+            self.sink.schema_changed(def, ts);
         }
-        fn key_owner(&self, ts: Timestamp, key: &Value) -> Result<Option<RowId>> {
-            self.faults.check_read()?;
-            self.inner.key_owner(ts, key)
-        }
-        fn scan_chunk(&self, ts: Timestamp, after: Option<RowId>, max: usize) -> Result<RowChunk> {
-            self.faults.check_read()?;
-            self.inner.scan_chunk(ts, after, max)
-        }
-        /// Phase 15: the inner authority's columnar scan, with the read fault checked at the
-        /// start and before every chunk.
-        fn column_scan<'a>(
-            &'a self,
-            ts: Timestamp,
-            def: &nexdb_core::TableDef,
-            columns: &[ColumnId],
-            filter: Option<&nexdb_core::ValueRange>,
-        ) -> Result<Box<dyn crate::authority::ColumnScan + 'a>> {
-            self.faults.check_read()?;
-            let inner = self.inner.column_scan(ts, def, columns, filter)?;
-            Ok(Box::new(FaultyScan {
-                inner,
-                faults: &self.faults,
-            }))
-        }
-        fn scan_key_range(&self, ts: Timestamp, range: &KeyRange) -> Result<Vec<(RowId, Row)>> {
-            self.faults.check_read()?;
-            self.inner.scan_key_range(ts, range)
-        }
+    }
+
+    impl Gc for FaultyTable {
         fn prune(&self, horizon: Timestamp, max: usize) -> PruneStep {
-            self.inner.prune(horizon, max)
+            self.gc.prune(horizon, max)
         }
         fn retained_bytes(&self, version: Timestamp, conflict: Timestamp) -> u64 {
-            self.inner.retained_bytes(version, conflict)
+            self.gc.retained_bytes(version, conflict)
         }
         fn live_bytes(&self) -> u64 {
-            self.inner.live_bytes()
+            self.gc.live_bytes()
         }
         fn retained_values(
             &self,
@@ -467,17 +502,19 @@ mod faulty {
             max: usize,
         ) -> Result<RetainedBatch> {
             self.faults.check_read()?;
-            self.inner
-                .retained_values(horizon, column, default, rows, max)
+            self.gc.retained_values(horizon, column, default, rows, max)
         }
+    }
+
+    impl DurableComponent for FaultyTable {
         fn component(&self) -> Option<TableComponent> {
-            self.inner.component()
+            self.durable.component()
         }
         fn needs_write(&self) -> bool {
-            self.inner.needs_write()
+            self.durable.needs_write()
         }
         fn begin_checkpoint(&self, ts: Timestamp, next_sequence: u64) -> CheckpointTicket {
-            self.inner.begin_checkpoint(ts, next_sequence)
+            self.durable.begin_checkpoint(ts, next_sequence)
         }
         fn write_checkpoint(
             &self,
@@ -485,37 +522,22 @@ mod faulty {
             pin_ts: Timestamp,
             files: &mut ComponentFiles<'_>,
         ) -> Result<ComponentEdit> {
-            // The inner authority reads itself; a faulted read fails the write as a real
-            // chunk read would, after the file id was allocated (the engine retires it).
+            // The inner table reads itself; a faulted read fails the write as a real chunk
+            // read would, after the file id was allocated (the engine retires it).
             if self.faults.reads.load(std::sync::atomic::Ordering::SeqCst) {
                 files.allocate()?;
                 self.faults.check_read()?;
             }
-            self.inner.write_checkpoint(ticket, pin_ts, files)
-        }
-        fn schema_changed(&self, def: &nexdb_core::TableDef, ts: Timestamp) {
-            self.inner.schema_changed(def, ts);
-        }
-        fn checkpoint_installed(&self, c: Timestamp) {
-            self.inner.checkpoint_installed(c);
+            self.durable.write_checkpoint(ticket, pin_ts, files)
         }
         fn installed(&self, entry: &TableComponent) {
-            self.inner.installed(entry);
+            self.durable.installed(entry);
+        }
+        fn checkpoint_installed(&self, c: Timestamp) {
+            self.durable.checkpoint_installed(c);
         }
         fn end_replay(&self, visible_ts: Timestamp) {
-            self.inner.end_replay(visible_ts);
-        }
-        fn version_count(&self) -> usize {
-            self.inner.version_count()
-        }
-        fn key_count(&self) -> usize {
-            self.inner.key_count()
-        }
-        fn changed_after(&self, id: RowId, ts: Timestamp) -> Option<bool> {
-            self.inner.changed_after(id, ts)
-        }
-        fn key_changed_after(&self, key: &Value, ts: Timestamp) -> Option<bool> {
-            self.inner.key_changed_after(key, ts)
+            self.durable.end_replay(visible_ts);
         }
     }
 }

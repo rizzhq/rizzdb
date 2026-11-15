@@ -86,7 +86,7 @@ fn read_only_transactions_reject_writes_and_skip_the_commit_mutex() {
 #[should_panic(expected = "the commit section read an authority")]
 fn an_authority_read_in_the_commit_section_panics() {
     let e = engine_with_table(EngineConfig::default());
-    let authority = e.authority(TableId::ZERO).unwrap();
+    let authority = e.table(TableId::ZERO).unwrap().reader.clone();
     let _section = e.commit_section().unwrap();
     let _ = authority.key_owner(e.visible_ts(), &Value::Int64(1));
 }
@@ -96,7 +96,7 @@ fn an_authority_read_in_the_commit_section_panics() {
 #[test]
 fn the_commit_section_flag_ends_with_its_guard() {
     let e = engine_with_table(EngineConfig::default());
-    let authority = e.authority(TableId::ZERO).unwrap();
+    let authority = e.table(TableId::ZERO).unwrap().reader.clone();
     {
         let _section = e.commit_section().unwrap();
         let _check = locks::enter_cross_check();
@@ -196,7 +196,7 @@ fn open_authority_rejects_a_component_of_another_storage() {
     );
     let open = |def: &TableDef, component: &TableComponent| {
         EngineInner::open_authority(&config, &locks, &env, def, ts(1), component, &vfs, &[])
-            .map(|t| t.authority)
+            .map(|t| t.table)
     };
     let lsm_entry = TableComponent::Lsm(LsmEntry {
         table: kv_def().id,
@@ -268,7 +268,7 @@ fn open_authority_checks_the_component() {
             &c.lsm,
         );
         EngineInner::open_authority(c, &locks, &env, &def, ts(1), component, &vfs, &names)
-            .map(|t| t.authority)
+            .map(|t| t.table)
     };
     assert!(matches!(
         open(&config, &lsm),
@@ -325,9 +325,14 @@ fn open_authority_checks_the_component() {
                 upper: ts(3)
             }
         );
-        assert_eq!(a.component(), Some(valid.clone()));
-        assert_eq!(a.scan(ts(3)).unwrap().len(), 2);
-        assert_eq!(a.allocate_sequence(), 10);
+        assert_eq!(a.durable.component(), Some(valid.clone()));
+        assert_eq!(
+            crate::table::read_all(&*a.reader, ts(3), locks::WORK_BOUND)
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(a.sink.allocate_sequence(), 10);
     }
 }
 
@@ -381,7 +386,7 @@ fn dirty_tracking_follows_mutations_and_installs() {
         row_storage: RowStorage::Reference,
         ..EngineConfig::default()
     });
-    let a = e.authority(TableId::ZERO).unwrap();
+    let a = e.table(TableId::ZERO).unwrap().durable.clone();
     assert_eq!(a.component(), None);
     assert!(a.needs_write());
     e.checkpoint().unwrap();

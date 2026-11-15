@@ -860,7 +860,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry `Work-Item: ph
 
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
-| 1a | Traits and `Table` (`table.rs`), `FullStateDurability` rename; reference and columnar implementations (method moves); `Store` holds `Arc<Table>`; reads keep today's shapes behind the new names (`scan` cursor wraps `scan_chunk`); apply still reaches every table | Full DoD; `cargo nextest list` unchanged except renamed unit tests (listed in notes) | Phase 20 | Pending | |
+| 1a | Traits and `Table` (`table.rs`), `FullStateDurability` rename; reference and columnar implementations (method moves); `Store` holds `Arc<Table>`; reads keep today's shapes behind the new names (`scan` cursor wraps `scan_chunk`); apply still reaches every table | Full DoD; `cargo nextest list` unchanged except renamed unit tests (listed in notes) | Phase 20 | Implemented | |
 | 1b | LSM implementation of the traits (method moves from `impl Authority for LsmAuthority`); `Authority` deleted | Full DoD incl. `NEXDB_LSM_TINY` | 1a | Pending | |
 | 1c | `FaultyAuthority` on `TableReader`, `ApplySink`, `Gc`, `DurableComponent` (`Table::with_faults`); `TableProbe` and the `// probe:` marker check with its fixture | `read_errors.rs` unchanged and green; check-disallowed fixture fires | 1b | Pending | |
 | 2 | `lsm_tables` removal: `TableStorage`, `LsmProbe`; every [bypass site](#every-lsm_tables-bypass-and-its-replacement) switched, recovery included | Exit 2 (`rg` checks); storage tasks, stalls and help tests unchanged | 1c | Pending | |
@@ -884,6 +884,42 @@ and the split is recorded in the implementation notes. The
 ## Implementation notes
 
 Clarifications made during implementation (added by implementation commits).
+
+1. **Item 1a: the fault wrapper moves early.** Once the reference and columnar tables stop
+   implementing `Authority`, `FaultyAuthority` (which wrapped an `Arc<dyn Authority>`) cannot
+   wrap them. So item 1a already replaces it with `FaultyTable` and `Table::with_faults`
+   (in `testing.rs`), wrapping `reader`, `sink`, `durable` and `gc`; the probe is not
+   wrapped. Item 1c keeps the `TableProbe` marker check and its fixture. As before, a faulted
+   full-state `write_checkpoint` allocates the file id and then fails as a chunk read would;
+   it does not route the inner table's chunk reads through the wrapper. `read_errors.rs` is
+   unchanged.
+2. **Item 1a: `TableProbe` is defined in 1a.** `version_count`, `key_count`, `latest` and the
+   P0 checks need a home once the reference stops implementing `Authority`. Traits have no
+   shared default across them, so `TableProbe::latest` is required, and the implementations
+   call `table::latest_rows(reader, applied_through)`.
+3. **Items 1a–1b: transitional `Authority`.** The LSM table keeps `impl Authority` until 1b.
+   Blanket implementations in `authority.rs` (`impl<A: Authority> TableReader for A`, and the
+   same for the other four traits) give it the new traits, so `Table::new` takes it like any
+   other table. 1b deletes them.
+4. **Item 1a: the shape of `TableReader` until item 5.** It has `lower`, `get`,
+   `get_by_key`, `key_owner` and `scan`, plus three `#[doc(hidden)]` transitional methods,
+   `scan_chunk`, `scan_key_range` and `column_scan`, which engine callers still use until
+   item 5 removes them. The default `scan` wraps `scan_chunk` for `Projection::Rows` without
+   a filter, and `column_scan` for `Projection::Columns` over the whole table. Other shapes
+   return `Unsupported`. Until item 5, `examined_through` is the resume point, or the last
+   returned row at the end of the table. `multi_get` and `key_range` come with their
+   implementations in item 5: their `Fetched::Rows` carries version timestamps that `get` and
+   `scan_key_range` do not return, so a wrapper default could not fill them.
+   `scan_in_chunks` is now `table::read_all`, which reads through the `scan` cursor.
+5. **Items 1a–3: interim `Table`.** `Table::new(id, a)` has no `storage` argument until
+   item 2, and `Table` has no `last_mutation` until item 3. `Store::tables` holds
+   `Arc<Table>`, and `Store::add_table` takes one. `TableAuthority` becomes `{ table:
+   Arc<Table>, lsm }` until item 2. `Table::coverage()` is `[reader.lower(),
+   sink.applied_through()]`, which equals today's coverage while every commit still reaches
+   every table; item 4a replaces it. Unit tests read an implementation's coverage through
+   `table::coverage_of` (`[lower, applied_through]`).
+6. **Item 1a: no unit test renamed.** `cargo nextest list --workspace` is identical before
+   and after (862 tests).
 
 ## Review log
 

@@ -507,8 +507,8 @@ pub(crate) mod testing {
                 }
                 panic!("{}", crate::synchronous::INJECTED_PANIC);
             }
-            let authority = engine.authority(self.table).expect("table exists");
-            let base = crate::authority::scan_in_chunks(&*authority, tb, engine.work_batch())?
+            let table = engine.table(self.table).expect("table exists");
+            let base = crate::table::read_all(&*table.reader, tb, engine.work_batch())?
                 .into_iter()
                 .map(|(id, row)| match row.values()[0] {
                     Value::Int64(v) => (id.sequence, v),

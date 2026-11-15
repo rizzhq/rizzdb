@@ -22,7 +22,6 @@ use nexdb_log::recovery::RecoveryPlan;
 use nexdb_log::{CommitRecord, DurableMeta, Vfs};
 
 use crate::EngineConfig;
-use crate::authority::Authority;
 use crate::index::{IndexShared, IndexStats, LoadedIndexWriter, SettlePath};
 use crate::index_file::IndexFileExpect;
 use crate::persist::PersistState;
@@ -30,6 +29,7 @@ use crate::projection::{ProjectionShared, ProjectionWriter};
 use crate::repr::RepId;
 use crate::sync::Arc;
 use crate::synchronous::{SyncStats, SyncWriter, with_injection};
+use crate::table::TableReader;
 
 /// The shared states of the representations recovery handles, created before the engine so the
 /// loaded writers (which hold them) and the engine's maps are the same objects; the engine
@@ -332,7 +332,7 @@ pub(crate) fn apply(
 pub(crate) fn end_replay(
     loaded: BTreeMap<RepKey, LoadedRep>,
     meta: &DurableMeta,
-    authority: &dyn Fn(TableId) -> std::sync::Arc<dyn Authority>,
+    authority: &dyn Fn(TableId) -> std::sync::Arc<dyn TableReader>,
     config: &EngineConfig,
     report: &mut DerivedReport,
 ) -> Vec<Ready> {

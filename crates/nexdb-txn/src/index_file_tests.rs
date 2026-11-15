@@ -147,8 +147,8 @@ impl History {
             }
             _ => {
                 let horizon = e.horizons().version;
-                for a in e.authorities() {
-                    while a.prune(horizon, 2).more {}
+                for t in e.tables() {
+                    while t.gc.prune(horizon, 2).more {}
                 }
                 for (i, _, _) in INDEXES {
                     e.prune_index(&e.index_state(i).unwrap(), horizon, &mut || {});
@@ -189,7 +189,8 @@ fn names(vfs: &SimVfs) -> Vec<String> {
 
 /// The image a fresh build at `ts` from the authority holds (bits exact, D empty).
 fn fresh_image(e: &Engine, column: usize, ts: Timestamp, upto: u64) -> WriterImage {
-    let rows = e.authority(T).unwrap().scan(ts).unwrap();
+    let rows =
+        crate::table::read_all(&*e.table(T).unwrap().reader, ts, crate::locks::WORK_BOUND).unwrap();
     let root = exact_root(
         ts,
         rows.iter()
@@ -368,7 +369,7 @@ fn replay_case(seed: u64, before: usize, after: usize) -> Coverage {
         .map(|entry| entry.record)
         .collect();
     assert_eq!(records.len() as u64, ts.get() - at.get());
-    let authority = e.authority(T).unwrap();
+    let authority = e.table(T).unwrap().reader.clone();
     let mut coverage = Coverage::default();
     for (&(i, column, data_type), (_, file, _)) in INDEXES.iter().zip(&persisted) {
         let expected = fresh_image(&e, column, ts, h.next_sequence);
@@ -1105,7 +1106,7 @@ fn three_rows(e: &Engine, tag2: &str) {
 fn a_settle_past_the_code_limit_is_an_error() {
     let e = test_engine();
     three_rows(&e, "zzz");
-    let authority = e.authority(T).unwrap();
+    let authority = e.table(T).unwrap().reader.clone();
     for path in [SettlePath::Points, SettlePath::Scan] {
         let (mut w, _) = load_craft(&e, &valid()).unwrap();
         w.set_code_limit(2); // "a" and "b" are interned; row 2 reads "zzz"
@@ -1213,7 +1214,7 @@ fn a_settled_writer_applies_commits_like_a_built_one() {
     use crate::synchronous::SyncWriter;
     let e = test_engine();
     three_rows(&e, "a");
-    let authority = e.authority(T).unwrap();
+    let authority = e.table(T).unwrap().reader.clone();
     let (w, _) = load_craft(&e, &valid()).unwrap();
     let (mut w, _): (IndexWriter, _) = w
         .settle(&*authority, e.visible_ts(), 4, SettlePath::Points)
@@ -1297,7 +1298,7 @@ fn null_values_round_trip_and_replay() {
     w2.apply_replay(&commit).unwrap();
     w2.check_rules(3);
     assert!(w2.image(3).unknown.is_empty(), "replay resolved row 2");
-    let authority = e.authority(T).unwrap();
+    let authority = e.table(T).unwrap().reader.clone();
     let (w2, settled) = w2
         .settle(&*authority, Timestamp::new(7), 4, SettlePath::Auto)
         .unwrap();

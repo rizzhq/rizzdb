@@ -100,9 +100,9 @@ impl EngineInner {
         };
         // 4. Prune at the version horizon. Incremental: each step is one authority hold of at
         // most `work_batch` change-list entries (ADR 0019).
-        for authority in self.authorities() {
+        for table in self.tables() {
             loop {
-                let step = authority.prune(horizon, self.work_batch());
+                let step = table.gc.prune(horizon, self.work_batch());
                 stats.versions_removed += step.stats.versions_removed;
                 stats.rows_removed += step.stats.rows_removed;
                 if !step.more {
@@ -119,15 +119,15 @@ impl EngineInner {
 
     /// Retained bytes of every authority between `horizons` (ADR 0017).
     fn retained_bytes(&self, horizons: Horizons) -> u64 {
-        self.authorities()
+        self.tables()
             .iter()
-            .map(|a| a.retained_bytes(horizons.version, horizons.conflict))
+            .map(|t| t.gc.retained_bytes(horizons.version, horizons.conflict))
             .sum()
     }
 
     /// Live data size of every authority.
     fn live_bytes(&self) -> u64 {
-        self.authorities().iter().map(|a| a.live_bytes()).sum()
+        self.tables().iter().map(|t| t.gc.live_bytes()).sum()
     }
 
     /// Retention metrics now (ADR 0017).

@@ -13,9 +13,10 @@ use nexdb_log::CommitRecord;
 use nexdb_log::RowMutation;
 use nexdb_log::recovery::OwnedPrev;
 
-use crate::authority::{Applied, Authority, Prev};
+use crate::authority::{Applied, Prev};
 use crate::locks::{LockClass, LockStats};
 use crate::sync::{AtomicU64, Ordering, RwLock};
+use crate::table::Table;
 
 /// One DDL step.
 #[derive(Clone, Debug)]
@@ -74,14 +75,14 @@ pub(crate) struct Catalog {
     pub indexes: Vec<IndexEntry>,
 }
 
-/// The catalog and every table's authority, behind the engine's store lock (Phase 8 spec,
-/// "Catalog and tables"). Readers hold the lock only to resolve the catalog and clone an
-/// authority; authorities synchronize internally. Lock order: commit mutex, store lock,
+/// The catalog and every table, behind the engine's store lock (Phase 8 spec,
+/// "Catalog and tables"). Readers hold the lock only to resolve the catalog and clone a
+/// table handle; tables synchronize internally. Lock order: commit mutex, store lock,
 /// authority lock.
 #[derive(Default)]
 pub(crate) struct Store {
     pub catalog: Catalog,
-    pub tables: BTreeMap<TableId, Arc<dyn Authority>>,
+    pub tables: BTreeMap<TableId, Arc<Table>>,
     /// Per table, the timestamp of the last commit that mutated it (Phase 14 spec, "Types and
     /// interfaces"): stored (Relaxed) by [`Store::apply_commit`] in the commit section for every
     /// commit, whatever the representations' lifecycles, and read by the checkpoint capture in
@@ -239,20 +240,21 @@ pub(crate) fn columns_extend(previous: &TableDef, next: &TableDef) -> bool {
 }
 
 impl Store {
-    /// The authority of a table that exists in the catalog.
+    /// A table that exists in the catalog.
     ///
     /// # Panics
     ///
-    /// If the table has no authority (callers resolve it in the catalog first).
-    pub fn authority(&self, table: TableId) -> &Arc<dyn Authority> {
+    /// If the table has no storage (callers resolve it in the catalog first).
+    pub fn table(&self, table: TableId) -> &Arc<Table> {
         self.tables
             .get(&table)
-            .unwrap_or_else(|| panic!("table {table} has no authority"))
+            .unwrap_or_else(|| panic!("table {table} has no storage"))
     }
 
-    /// Adds a table and its authority (one store write hold, before publication).
-    pub fn add_table(&mut self, entry: CatalogEntry, authority: Arc<dyn Authority>) {
-        self.tables.insert(entry.def.id, authority);
+    /// Adds a table and its storage (one store write hold, before publication).
+    pub fn add_table(&mut self, entry: CatalogEntry, table: Arc<Table>) {
+        debug_assert_eq!(table.id, entry.def.id, "the table's own entry");
+        self.tables.insert(entry.def.id, table);
         self.last_mutation
             .insert(entry.def.id, std::sync::atomic::AtomicU64::new(0));
         self.catalog.add_table(entry);
@@ -277,8 +279,8 @@ impl Store {
         }
     }
 
-    /// Commit step 5: applies a commit to every table's authority, an empty slice for tables
-    /// it does not touch (ADR 0013: every commit reaches every authority). `prevs[i]` is the
+    /// Commit step 5: applies a commit to every table, an empty slice for tables it does not
+    /// touch (ADR 0013; Phase 21 item 4a makes the apply touched-only, ADR 0024). `prevs[i]` is the
     /// version mutation `i` supersedes (`Applied::prev`).
     pub fn apply_commit(&self, record: &CommitRecord, prevs: &[Option<OwnedPrev>]) {
         debug_assert_eq!(record.mutations.len(), prevs.len(), "one prev per mutation");
@@ -296,9 +298,9 @@ impl Store {
             by_table.keys().all(|t| self.tables.contains_key(t)),
             "commit to an unknown table"
         );
-        for (table, authority) in &self.tables {
-            let mutations = by_table.get(table).map_or(&[][..], Vec::as_slice);
-            authority.apply(record.commit_ts, mutations);
+        for (id, table) in &self.tables {
+            let mutations = by_table.get(id).map_or(&[][..], Vec::as_slice);
+            table.sink.apply(record.commit_ts, mutations);
         }
         for table in by_table.keys() {
             self.set_last_mutation(*table, record.commit_ts);
@@ -313,9 +315,10 @@ impl Store {
             .mutations
             .iter()
             .map(|m| {
-                let authority = &self.tables[&m.table];
-                let row = authority
-                    .get(authority.coverage().upper, m.row_id)
+                let table = &self.tables[&m.table];
+                let row = table
+                    .reader
+                    .get(table.sink.applied_through(), m.row_id)
                     .expect("the reference authority never fails a read")?;
                 let def = self
                     .catalog
@@ -330,10 +333,10 @@ impl Store {
         self.apply_commit(record, &prevs);
     }
 
-    /// Advances every authority over a DDL commit (no mutations).
+    /// Advances every table over a DDL commit (no mutations).
     pub fn apply_ddl(&self, commit_ts: Timestamp) {
-        for authority in self.tables.values() {
-            authority.apply(commit_ts, &[]);
+        for table in self.tables.values() {
+            table.sink.apply(commit_ts, &[]);
         }
     }
 }
@@ -477,11 +480,14 @@ mod loom_tests {
                 storage: Default::default(),
                 evolution: Default::default(),
             };
-            let authority = Arc::new(RefAuthority::new(
-                def.clone(),
-                Timestamp::new(1),
-                0,
-                Arc::default(),
+            let authority = Arc::new(Table::new(
+                def.id,
+                Arc::new(RefAuthority::new(
+                    def.clone(),
+                    Timestamp::new(1),
+                    0,
+                    Arc::default(),
+                )),
             ));
             store.add_table(
                 CatalogEntry {
@@ -517,9 +523,8 @@ mod loom_tests {
     /// The reader side of the engine (Phase 8): the store lock only resolves the authority,
     /// row work runs after it is released.
     fn rows_at(store: &RwLock<Store>, table: u32, ts: Timestamp) -> usize {
-        let authority = read(store).authority(TableId::new(table)).clone();
-        authority
-            .scan(ts)
+        let table = read(store).table(TableId::new(table)).clone();
+        crate::table::read_all(&*table.reader, ts, crate::locks::WORK_BOUND)
             .expect("the reference authority never fails a read")
             .len()
     }
@@ -588,7 +593,7 @@ mod loom_tests {
             );
             writer.join().unwrap();
             assert_eq!(
-                read(&store).authority(TableId::new(1)).coverage().upper,
+                read(&store).table(TableId::new(1)).sink.applied_through(),
                 Timestamp::new(2),
                 "every authority applied the commit"
             );
@@ -620,11 +625,14 @@ mod loom_tests {
                     storage: Default::default(),
                     evolution: Default::default(),
                 };
-                let authority = Arc::new(RefAuthority::new(
-                    def.clone(),
-                    Timestamp::new(2),
-                    0,
-                    Arc::default(),
+                let authority = Arc::new(Table::new(
+                    def.id,
+                    Arc::new(RefAuthority::new(
+                        def.clone(),
+                        Timestamp::new(2),
+                        0,
+                        Arc::default(),
+                    )),
                 ));
                 apply_ddl_and_publish(
                     &LockStats::default(),
@@ -652,7 +660,7 @@ mod loom_tests {
                 let authorities: Vec<_> = [Some(TableId::new(0)), found]
                     .into_iter()
                     .flatten()
-                    .map(|t| store.authority(t).clone())
+                    .map(|t| store.table(t).clone())
                     .collect();
                 (found, authorities)
             };
@@ -663,13 +671,13 @@ mod loom_tests {
             );
             for authority in authorities {
                 assert!(
-                    authority.coverage().upper >= read_ts,
+                    authority.sink.applied_through() >= read_ts,
                     "every resolved authority covers snapshot {read_ts}"
                 );
             }
             writer.join().unwrap();
             assert_eq!(
-                read(&store).authority(TableId::ZERO).coverage().upper,
+                read(&store).table(TableId::ZERO).sink.applied_through(),
                 Timestamp::new(2),
                 "the DDL reached every authority"
             );
@@ -688,7 +696,7 @@ mod loom_tests {
             store.apply_test_commit(&commit_2(&[0], 2));
             let store = crate::sync::Arc::new(RwLock::new(store));
             let visible = crate::sync::Arc::new(AtomicU64::new(2));
-            let authority = read(&store).authority(TableId::ZERO).clone();
+            let authority = read(&store).table(TableId::ZERO).clone();
             let (s1, v1) = (store.clone(), visible.clone());
             let writer = loom::thread::spawn(move || {
                 let record = CommitRecord {
@@ -719,9 +727,9 @@ mod loom_tests {
             });
             let gc_authority = authority.clone();
             let gc = loom::thread::spawn(move || {
-                gc_authority.prune(Timestamp::new(2), usize::MAX);
+                gc_authority.gc.prune(Timestamp::new(2), usize::MAX);
             });
-            let rows = crate::authority::scan_in_chunks(&*authority, Timestamp::new(2), 1)
+            let rows = crate::table::read_all(&*authority.reader, Timestamp::new(2), 1)
                 .expect("the reference authority never fails a read");
             let expected: Vec<(RowId, Row)> = (0..2)
                 .map(|i| {

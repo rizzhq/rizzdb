@@ -13,8 +13,8 @@ use crate::authority::{CheckpointTicket, ComponentEdit, ComponentFiles, lock_man
 use crate::persist::{CapturedRep, RepCapture};
 use crate::sync::Ordering;
 use crate::{
-    Authority, EngineInner, MaintenancePurpose, PinKind, RepId, SnapshotPin, SnapshotRegistry,
-    Subscription, anatomy, locks, persist,
+    EngineInner, MaintenancePurpose, PinKind, RepId, SnapshotPin, SnapshotRegistry, Subscription,
+    anatomy, locks, persist,
 };
 
 /// Which checkpoint a capture belongs to (Phase 14 decision table, code review of item 5b,
@@ -196,13 +196,11 @@ impl EngineInner {
             .tables
             .iter()
             .map(|(&id, meta)| {
-                let authority = store.authority(id).clone();
-                let ticket = authority.begin_checkpoint(header.visible_ts, meta.next_sequence);
-                CapturedTable {
-                    id,
-                    authority,
-                    ticket,
-                }
+                let table = store.table(id).clone();
+                let ticket = table
+                    .durable
+                    .begin_checkpoint(header.visible_ts, meta.next_sequence);
+                CapturedTable { id, table, ticket }
             })
             .collect::<Vec<_>>();
         let reps = header
@@ -474,7 +472,7 @@ fn install_capture(
     for t in capture.tables.iter().filter(|t| t.ticket.dirty) {
         edits.insert(
             t.id,
-            t.authority.write_checkpoint(&t.ticket, pin_ts, files)?,
+            t.table.durable.write_checkpoint(&t.ticket, pin_ts, files)?,
         );
     }
     // Phase 14 "Write": outside every engine lock but the manifest mutex's short `allocate`
@@ -562,8 +560,8 @@ fn install_capture(
     manifest.install(next)?;
     *installed = true;
     for t in &capture.tables {
-        t.authority.installed(&manifest.current().tables[&t.id]);
-        t.authority.checkpoint_installed(c);
+        t.table.durable.installed(&manifest.current().tables[&t.id]);
+        t.table.durable.checkpoint_installed(c);
     }
     // Phase 14: `RepPersist` describes the installed entry (still under the manifest mutex).
     // A representation rebuilt between the capture and here gets the capture's (old) epoch,
@@ -696,7 +694,7 @@ mod capture {
         /// `None` only for recovery's re-persist (nothing commits or collects garbage before the
         /// engine starts). Private: set by the constructors only.
         pin: Option<SnapshotPin>,
-        /// Every table of `header` with its authority and ticket.
+        /// Every table of `header` with its storage and ticket.
         pub tables: Vec<CapturedTable>,
         /// Every projection and index of `header` with its decision (Phase 14).
         pub reps: Vec<CapturedRep>,
@@ -762,7 +760,7 @@ mod capture {
 
 pub(crate) struct CapturedTable {
     pub id: TableId,
-    pub authority: std::sync::Arc<dyn Authority>,
+    pub table: std::sync::Arc<crate::Table>,
     pub ticket: CheckpointTicket,
 }
 

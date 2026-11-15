@@ -1,25 +1,19 @@
-//! The authority interface (ADR 0013; Phase 8 spec, "The trait"): every table has exactly one
-//! authoritative representation, and every authoritative read and write goes through this trait.
+//! The types every table storage shares (ADR 0013, 0024): the applied mutation, the checkpoint
+//! ticket and files, the retained values of an index prune, and the full-state durability
+//! helpers of the reference and columnar tables. The traits themselves are in `table.rs`
+//! ([`crate::TableReader`], [`crate::ApplySink`], [`crate::DurableComponent`], [`crate::Gc`]).
 //!
-//! Rules (README invariants 1, 4, 5): an authority holds committed data only (transactions
-//! overlay their own writes), identifies rows by `RowId`, answers reads only for snapshots
-//! inside [`Authority::coverage`], and receives every commit in dense commit order (an empty
-//! slice for commits that do not touch its table), so its `applied_through` always equals the
-//! last published commit. All methods take `&self`; implementations synchronize internally,
-//! and an authority lock is never held together with a projection or index lock.
-//!
-//! Lock-hold invariant (ADR 0019, Phase 10): every read holds the authority lock for a bounded
-//! number of items (a row chain, or a key's `RowId`); scans are chunked, releasing the lock
-//! between chunks. Chunked reads are consistent: the reader's pin keeps `ts` at or above the
-//! version horizon, apply never changes versions at or below `ts`, and GC keeps the version
-//! visible at any horizon at or below `ts`. The commit section never calls a read method
-//! (asserted in debug builds; Phase 10 spec, "Key uniqueness outside the commit section").
+//! **Transitional (Phase 21 items 1a–1b):** [`Authority`], the single trait of ADR 0013, is
+//! still implemented by the LSM table only; blanket implementations give it the table traits.
+//! Item 1b moves the LSM table onto them and deletes this trait.
 
 use std::collections::BTreeSet;
 
 use nexdb_core::{
     ColumnId, KeyRange, Result, Row, RowChunk, RowId, SnapshotInterval, TableDef, Timestamp, Value,
 };
+
+use crate::table::{ApplySink, DurableComponent, Gc, TableProbe, TableReader};
 use nexdb_log::components::{TableFileHeader, TableFileWriter};
 use nexdb_log::files::FileId;
 pub use nexdb_log::manifest::{ComponentEdit, FullStateEntry, TableComponent};
@@ -192,13 +186,13 @@ impl<'a> ComponentFiles<'a> {
 /// replaced by `installed` under the manifest mutex); not a publication protocol, so plain
 /// `std` types also under loom.
 #[derive(Debug, Default)]
-pub(crate) struct DurableComponent {
+pub(crate) struct FullStateDurability {
     component: std::sync::Mutex<Option<TableComponent>>,
     /// `commit_ts` of the last `apply` with a non-empty slice (0: none since open).
     last_mutation_ts: std::sync::atomic::AtomicU64,
 }
 
-impl DurableComponent {
+impl FullStateDurability {
     /// The state of an authority whose last installed component is `component` (`None`: a
     /// table without a manifest entry).
     pub(crate) fn new(component: Option<TableComponent>) -> Self {
@@ -274,7 +268,7 @@ impl DurableComponent {
 /// authority hold each, outside the commit section; the checkpoint's maintenance pin keeps
 /// them readable). The id is allocated before any read, so no authority lock is held then.
 pub(crate) fn write_full_state(
-    authority: &(impl Authority + ?Sized),
+    authority: &(impl TableReader + ?Sized),
     def: &TableDef,
     created_at: Timestamp,
     ticket: &CheckpointTicket,
@@ -310,8 +304,6 @@ pub(crate) fn write_full_state(
     )))
 }
 
-/// Every row visible at `ts`, in `RowId` order, read in chunks of at most `batch` row chains
-/// per authority lock hold.
 /// `Unsupported` for a chunk of no row chains: its `resume_after` would be `None`, which
 /// means the end of the table (code review of Phase 13b item 8, M2).
 pub(crate) fn check_chunk_max(max: usize) -> Result<()> {
@@ -321,23 +313,6 @@ pub(crate) fn check_chunk_max(max: usize) -> Result<()> {
         });
     }
     Ok(())
-}
-
-pub(crate) fn scan_in_chunks(
-    authority: &(impl Authority + ?Sized),
-    ts: Timestamp,
-    batch: usize,
-) -> Result<Vec<(RowId, Row)>> {
-    let mut rows = Vec::new();
-    let mut after = None;
-    loop {
-        let chunk = authority.scan_chunk(ts, after, batch)?;
-        rows.extend(chunk.rows.into_iter().map(|(id, _, row)| (id, row)));
-        match chunk.resume_after {
-            Some(id) => after = Some(id),
-            None => return Ok(rows),
-        }
-    }
 }
 
 /// The values one column takes among a row's retained versions at a horizon (an index
@@ -413,8 +388,8 @@ pub struct ColumnChunk {
     pub more: bool,
 }
 
-/// The default [`Authority::column_scan`]: `scan_chunk` then projection and filtering.
-struct ChunkedColumnScan<'a, A: Authority + ?Sized> {
+/// The default [`TableReader::column_scan`]: `scan_chunk` then projection and filtering.
+pub(crate) struct ChunkedColumnScan<'a, A: TableReader + ?Sized> {
     authority: &'a A,
     ts: Timestamp,
     /// Phase 16: the reader's definition, for stored rows of older shapes (`Row::slot`).
@@ -425,7 +400,28 @@ struct ChunkedColumnScan<'a, A: Authority + ?Sized> {
     done: bool,
 }
 
-impl<A: Authority + ?Sized> ColumnScan for ChunkedColumnScan<'_, A> {
+impl<'a, A: TableReader + ?Sized> ChunkedColumnScan<'a, A> {
+    /// A scan of `columns` of `def` at `ts` through `authority`'s `scan_chunk`.
+    pub(crate) fn new(
+        authority: &'a A,
+        ts: Timestamp,
+        def: &TableDef,
+        columns: &[ColumnId],
+        filter: Option<&nexdb_core::ValueRange>,
+    ) -> Self {
+        Self {
+            authority,
+            ts,
+            def: def.clone(),
+            columns: columns.to_vec(),
+            filter: filter.cloned(),
+            after: None,
+            done: false,
+        }
+    }
+}
+
+impl<A: TableReader + ?Sized> ColumnScan for ChunkedColumnScan<'_, A> {
     fn next_chunk(&mut self, max: usize) -> Result<ColumnChunk> {
         check_chunk_max(max)?;
         let mut out: Vec<nexdb_core::Column> = self
@@ -490,7 +486,8 @@ pub(crate) fn column_scan_args(
     Ok(positions)
 }
 
-/// One table's authoritative rows (ADR 0013), in its Phase 10 shape.
+/// One table's authoritative rows (ADR 0013), in its Phase 10 shape. **Transitional:** only
+/// the LSM table implements it in Phase 21 items 1a–1b (see the module documentation).
 ///
 /// **Reads are fallible** (Phase 13b, item 1): `get`, `get_by_key`, `key_owner`, `scan_chunk`,
 /// `scan`, `scan_key_range`, `retained_values` and `latest` return `Result`. An LSM authority
@@ -562,15 +559,6 @@ pub trait Authority: Send + Sync {
     ///
     /// `Unsupported` for `max == 0`; as [`Authority::get`] otherwise.
     fn scan_chunk(&self, ts: Timestamp, after: Option<RowId>, max: usize) -> Result<RowChunk>;
-    /// Every row visible at a covered snapshot `ts`, in `RowId` order: [`Authority::scan_chunk`]
-    /// in chunks of [`WORK_BOUND`], releasing the lock between chunks.
-    ///
-    /// # Errors
-    ///
-    /// The first error of a chunk read.
-    fn scan(&self, ts: Timestamp) -> Result<Vec<(RowId, Row)>> {
-        scan_in_chunks(self, ts, WORK_BOUND)
-    }
     /// Rows visible at a covered snapshot `ts` with key in a non-empty `range`, in key order.
     /// Chunked internally: at most the authority's batch of keys walked per hold, resumed
     /// after the last key.
@@ -593,11 +581,8 @@ pub trait Authority: Send + Sync {
     /// data size).
     fn live_bytes(&self) -> u64;
 
-    /// A columnar scan of the rows visible at `ts` (Phase 15): `columns` of `def` (this
-    /// table's definition) in this order, keeping rows whose `filter` column lies in its range
-    /// (NULL never matches; the filter column is read for every visible row, even if it is not
-    /// in `columns`). Same snapshot and pin rules as `scan_chunk`. Default: `scan_chunk`, then
-    /// projection and filtering; the LSM authority merges column-format runs.
+    /// A columnar scan of the rows visible at `ts` (Phase 15); the LSM authority merges
+    /// column-format runs.
     ///
     /// # Errors
     ///
@@ -608,18 +593,7 @@ pub trait Authority: Send + Sync {
         def: &TableDef,
         columns: &[ColumnId],
         filter: Option<&nexdb_core::ValueRange>,
-    ) -> Result<Box<dyn ColumnScan + 'a>> {
-        column_scan_args(def, columns, filter)?; // the checks
-        Ok(Box::new(ChunkedColumnScan {
-            authority: self,
-            ts,
-            def: def.clone(),
-            columns: columns.to_vec(),
-            filter: filter.cloned(),
-            after: None,
-            done: false,
-        }))
-    }
+    ) -> Result<Box<dyn ColumnScan + 'a>>;
 
     /// The values of `column` among the retained versions at `horizon` (the version visible at
     /// `horizon` and all newer ones) of a prefix of `rows`, with the `applied_through` they
@@ -681,27 +655,6 @@ pub trait Authority: Send + Sync {
     /// `applied_through` may lag `visible_ts` until this call).
     fn end_replay(&self, visible_ts: Timestamp);
 
-    /// The latest committed version of every live row with its commit timestamp, in `RowId`
-    /// order, read in chunks at `applied_through`. Unpinned: only for an authority no commit
-    /// or GC step changes meanwhile (unit tests); the engine's `latest_versions` reads from a
-    /// pin instead (review finding 3).
-    ///
-    /// # Errors
-    ///
-    /// The first error of a chunk read.
-    fn latest(&self) -> Result<Vec<(RowId, Timestamp, Row)>> {
-        let ts = self.coverage().upper;
-        let mut rows = Vec::new();
-        let mut after = None;
-        loop {
-            let chunk = self.scan_chunk(ts, after, WORK_BOUND)?;
-            rows.extend(chunk.rows);
-            match chunk.resume_after {
-                Some(id) => after = Some(id),
-                None => return Ok(rows),
-            }
-        }
-    }
     /// Number of versions held (tests and measurements; an O(1) counter).
     fn version_count(&self) -> usize;
     /// Number of keys in the key index (tests and measurements; O(1)).
@@ -718,5 +671,130 @@ pub trait Authority: Send + Sync {
     fn key_changed_after(&self, key: &Value, ts: Timestamp) -> Option<bool> {
         let _ = (key, ts);
         None
+    }
+}
+
+/// Transitional (Phase 21 item 1a): an [`Authority`] is a [`TableReader`].
+impl<A: Authority> TableReader for A {
+    fn lower(&self) -> Timestamp {
+        Authority::coverage(self).lower
+    }
+    fn get(&self, ts: Timestamp, id: RowId) -> Result<Option<Row>> {
+        Authority::get(self, ts, id)
+    }
+    fn get_by_key(&self, ts: Timestamp, key: &Value) -> Result<Option<(RowId, Row)>> {
+        Authority::get_by_key(self, ts, key)
+    }
+    fn key_owner(&self, ts: Timestamp, key: &Value) -> Result<Option<RowId>> {
+        Authority::key_owner(self, ts, key)
+    }
+    fn scan_chunk(&self, ts: Timestamp, after: Option<RowId>, max: usize) -> Result<RowChunk> {
+        Authority::scan_chunk(self, ts, after, max)
+    }
+    fn scan_key_range(&self, ts: Timestamp, range: &KeyRange) -> Result<Vec<(RowId, Row)>> {
+        Authority::scan_key_range(self, ts, range)
+    }
+    fn column_scan<'a>(
+        &'a self,
+        ts: Timestamp,
+        def: &TableDef,
+        columns: &[ColumnId],
+        filter: Option<&nexdb_core::ValueRange>,
+    ) -> Result<Box<dyn ColumnScan + 'a>> {
+        Authority::column_scan(self, ts, def, columns, filter)
+    }
+}
+
+/// Transitional (Phase 21 item 1a): an [`Authority`] is an [`ApplySink`].
+impl<A: Authority> ApplySink for A {
+    fn allocate_sequence(&self) -> u64 {
+        Authority::allocate_sequence(self)
+    }
+    fn supports_updates(&self) -> bool {
+        Authority::supports_updates(self)
+    }
+    fn admit_write(&self) -> Result<()> {
+        Authority::admit_write(self)
+    }
+    fn apply(&self, commit_ts: Timestamp, mutations: &[Applied<'_>]) {
+        Authority::apply(self, commit_ts, mutations);
+    }
+    fn applied_through(&self) -> Timestamp {
+        Authority::coverage(self).upper
+    }
+    fn schema_changed(&self, def: &TableDef, ts: Timestamp) {
+        Authority::schema_changed(self, def, ts);
+    }
+}
+
+/// Transitional (Phase 21 item 1a): an [`Authority`] is a [`DurableComponent`].
+impl<A: Authority> DurableComponent for A {
+    fn component(&self) -> Option<TableComponent> {
+        Authority::component(self)
+    }
+    fn needs_write(&self) -> bool {
+        Authority::needs_write(self)
+    }
+    fn begin_checkpoint(&self, ts: Timestamp, next_sequence: u64) -> CheckpointTicket {
+        Authority::begin_checkpoint(self, ts, next_sequence)
+    }
+    fn write_checkpoint(
+        &self,
+        ticket: &CheckpointTicket,
+        pin_ts: Timestamp,
+        files: &mut ComponentFiles<'_>,
+    ) -> Result<ComponentEdit> {
+        Authority::write_checkpoint(self, ticket, pin_ts, files)
+    }
+    fn installed(&self, entry: &TableComponent) {
+        Authority::installed(self, entry);
+    }
+    fn checkpoint_installed(&self, c: Timestamp) {
+        Authority::checkpoint_installed(self, c);
+    }
+    fn end_replay(&self, visible_ts: Timestamp) {
+        Authority::end_replay(self, visible_ts);
+    }
+}
+
+/// Transitional (Phase 21 item 1a): an [`Authority`] is a [`Gc`].
+impl<A: Authority> Gc for A {
+    fn prune(&self, horizon: Timestamp, max: usize) -> PruneStep {
+        Authority::prune(self, horizon, max)
+    }
+    fn retained_bytes(&self, version: Timestamp, conflict: Timestamp) -> u64 {
+        Authority::retained_bytes(self, version, conflict)
+    }
+    fn live_bytes(&self) -> u64 {
+        Authority::live_bytes(self)
+    }
+    fn retained_values(
+        &self,
+        horizon: Timestamp,
+        column: ColumnId,
+        default: &Value,
+        rows: &[RowId],
+        max: usize,
+    ) -> Result<RetainedBatch> {
+        Authority::retained_values(self, horizon, column, default, rows, max)
+    }
+}
+
+/// Transitional (Phase 21 item 1a): an [`Authority`] is a [`TableProbe`].
+impl<A: Authority> TableProbe for A {
+    fn version_count(&self) -> usize {
+        Authority::version_count(self)
+    }
+    fn key_count(&self) -> usize {
+        Authority::key_count(self)
+    }
+    fn latest(&self) -> Result<Vec<(RowId, Timestamp, Row)>> {
+        crate::table::latest_rows(self, Authority::coverage(self).upper)
+    }
+    fn changed_after(&self, id: RowId, ts: Timestamp) -> Option<bool> {
+        Authority::changed_after(self, id, ts)
+    }
+    fn key_changed_after(&self, key: &Value, ts: Timestamp) -> Option<bool> {
+        Authority::key_changed_after(self, key, ts)
     }
 }

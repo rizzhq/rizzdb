@@ -1,6 +1,6 @@
-//! Transactions for NexDB (ADR 0003, 0005, 0006, 0013): the per-table authorities behind the
-//! [`Authority`] trait, the serialized commit section on top of the durable layer, snapshot
-//! pins and version GC.
+//! Transactions for NexDB (ADR 0003, 0005, 0006, 0013, 0024): the per-table authorities behind
+//! the [`TableReader`], [`ApplySink`], [`DurableComponent`] and [`Gc`] traits, the serialized
+//! commit section on top of the durable layer, snapshot pins and version GC.
 //!
 //! Locks (Phase 2 spec, "Locks"; Phase 8 spec, "Catalog and tables"; Phase 13a spec, "Lock
 //! order"): checkpoint-run mutex → GC mutex → maintenance mutexes → commit mutex → store lock →
@@ -48,6 +48,7 @@ mod store;
 mod stream;
 mod sync;
 mod synchronous;
+mod table;
 pub mod testing;
 mod txn;
 
@@ -81,6 +82,11 @@ pub use storage::LsmStats;
 pub use store::{GcStats, PruneStep};
 pub use stream::Subscription;
 pub use synchronous::{SyncStats, WaitHistogram};
+pub(crate) use table::Table;
+pub use table::{
+    ApplySink, ChunkedRead, DurableComponent, Fetched, Gc, Projection, ReadChunk, RowIdRange,
+    TableProbe, TableReader,
+};
 pub use txn::{CommitTrace, ReadTxn, Txn, TxnKind};
 
 use nexdb_core::{Result, TableId, Timestamp};
@@ -448,10 +454,10 @@ enum StorageTask {
     WalSpare,
 }
 
-/// A table's authority as the engine holds it: the trait object (possibly wrapped by the
-/// read-fault test authority) and, for an LSM table, the typed handle.
+/// A table as the engine builds it: the [`Table`] (possibly wrapped by the read-fault test
+/// wrapper) and, for an LSM table, the typed handle.
 pub(crate) struct TableAuthority {
-    pub authority: std::sync::Arc<dyn Authority>,
+    pub table: std::sync::Arc<Table>,
     pub lsm: Option<std::sync::Arc<LsmAuthority>>,
 }
 
@@ -917,13 +923,13 @@ impl EngineInner {
         &*self.config.clock
     }
 
-    /// A table's authority, if the table exists (store lock released on return).
-    pub(crate) fn authority(&self, table: TableId) -> Option<std::sync::Arc<dyn Authority>> {
+    /// A table, if it exists (store lock released on return).
+    pub(crate) fn table(&self, table: TableId) -> Option<std::sync::Arc<Table>> {
         self.store_read().tables.get(&table).cloned()
     }
 
-    /// Every table's authority (store lock released on return).
-    pub(crate) fn authorities(&self) -> Vec<std::sync::Arc<dyn Authority>> {
+    /// Every table (store lock released on return).
+    pub(crate) fn tables(&self) -> Vec<std::sync::Arc<Table>> {
         self.store_read().tables.values().cloned().collect()
     }
 }
