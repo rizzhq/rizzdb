@@ -10,8 +10,8 @@
 
 use nexdb_column::{DeltaCursor, DeltaRoot};
 use nexdb_core::{Batch, Column, DataType, Result, RowId, Timestamp, Value, ValueRange};
+use nexdb_lsm::RunHandle;
 use nexdb_lsm::colblock::{BlockFormat, BlockKeys, ColumnSpec, RawColumnBlock};
-use nexdb_lsm::{RunHandle, RunValue};
 
 use crate::table::{ChunkedRead, Fetched, ReadChunk};
 
@@ -404,20 +404,19 @@ impl LsmColumnScan {
                 if !b.keys.puts[*pos] {
                     Candidate::Tombstone
                 } else if let Some(rows) = &b.rows {
-                    // Phase 21: decoded on access; corrupt bytes under a valid CRC are an error
-                    // naming the run and the block (`block` is already the next one).
-                    let value = rows
-                        .value(*pos)
-                        .map_err(|r| runs[*run].corrupt_block(block.saturating_sub(1), r))?;
-                    let Some(RunValue::Row(row)) = value else {
-                        unreachable!("a put of the row tree")
-                    };
+                    // Phase 21: only the scanned slots are decoded (item 7); corrupt bytes under
+                    // a valid CRC are an error naming the run and the block (`block` is already
+                    // the next one).
+                    let values = rows
+                        .value_columns(*pos, slots)
+                        .map_err(|r| runs[*run].corrupt_block(block.saturating_sub(1), r))?
+                        .expect("a put of the row tree");
                     stats.values_decoded += slots.len() as u64;
                     Candidate::Values(
-                        slots
-                            .iter()
+                        values
+                            .into_iter()
                             .zip(reads.iter())
-                            .map(|(c, (_, d))| row.get_or(*c, d).clone())
+                            .map(|(v, (_, d))| v.unwrap_or_else(|| d.clone()))
                             .collect(),
                     )
                 } else if b.excluded {

@@ -48,7 +48,7 @@ use nexdb_lsm::key::{encode_pk, row_key};
 use nexdb_lsm::{
     BlockCache, Compaction, CompactionConfig, FlushJob, FlushOutput, KeyLogRoot, KeyLogWriter,
     LEVELS, Levels, Mem, MergeCursor, Origin, Picker, RunHandle, RunOptions, RunValue, Tree,
-    Version, point_read, versions,
+    Version, multi_point_read_projected, point_read, versions,
 };
 
 use crate::authority::{
@@ -2216,6 +2216,35 @@ impl LsmAuthority {
         })
     }
 
+    /// The visible rows at `ts` among `ids` (`RowId` order) in `root`, by one batched point
+    /// read of the row tree (Phase 21 item 7); with `slots`, run values are decoded projected.
+    fn rows_in(
+        root: &LsmRoot,
+        ids: &[RowId],
+        ts: Timestamp,
+        slots: Option<&[usize]>,
+    ) -> Result<Vec<(RowId, Timestamp, Row)>> {
+        let keys: Vec<[u8; 8]> = ids.iter().map(|id| row_key(id.sequence)).collect();
+        let refs: Vec<&[u8]> = keys.iter().map(|k| &k[..]).collect();
+        let mut found = Vec::new();
+        multi_point_read_projected(
+            &root.row_mems(),
+            root.version.rows(),
+            &refs,
+            ts,
+            slots,
+            &mut found,
+        )?;
+        Ok(ids
+            .iter()
+            .zip(found)
+            .filter_map(|(id, f)| match f {
+                Some((t, Some(RunValue::Row(row)))) => Some((*id, t, row)),
+                _ => None,
+            })
+            .collect())
+    }
+
     /// The owner of `key` visible at `ts` in `root`.
     fn owner_in(root: &LsmRoot, key: &[u8], ts: Timestamp) -> Result<Option<u64>> {
         let found = point_read(&root.key_mems(), root.version.keys(), key, ts)?;
@@ -2274,13 +2303,24 @@ impl TableReader for LsmAuthority {
         Ok(Self::owner_in(&root, &encode_pk(key), ts)?.map(row_id))
     }
 
+    /// Phase 21 item 7: one root for the call and one batched point read of the row tree
+    /// (`multi_point_read`; the table holds no lock, so no work bound splits it), projected
+    /// for `Projection::Columns`.
     fn multi_get(
         &self,
         ts: Timestamp,
         ids: &[RowId],
         projection: Projection<'_>,
     ) -> Result<Fetched> {
-        crate::chunked::multi_get(self, ts, ids, projection)
+        assert_outside_commit_section();
+        debug_assert!(
+            ids.windows(2).all(|w| w[0] < w[1]),
+            "multi_get ids strictly ascending"
+        );
+        let slots = crate::chunked::projected_slots(projection)?;
+        let root = self.load();
+        let rows = Self::rows_in(&root, ids, ts, slots.as_deref())?;
+        Ok(crate::chunked::shape(rows, projection, None))
     }
 
     /// Phase 15: `Projection::Columns` over the whole table is the columnar merge over the
@@ -2336,8 +2376,8 @@ impl TableReader for LsmAuthority {
     }
 }
 
-/// The hold primitives of the LSM table (Phase 21 item 5; item 7 batches the point reads):
-/// one root load each, no table lock.
+/// The hold primitives of the LSM table (Phase 21 item 5; item 7 batches the point reads of
+/// `key_chunk` and `ids_chunk`): one root load each, no table lock.
 impl crate::chunked::ChunkSource for LsmAuthority {
     fn row_chunk(
         &self,
@@ -2381,6 +2421,7 @@ impl crate::chunked::ChunkSource for LsmAuthority {
         range: &KeyRange,
         after: Option<&Value>,
         max: usize,
+        slots: Option<&[usize]>,
     ) -> Result<crate::chunked::KeysChunk> {
         assert_outside_commit_section();
         crate::chunked::check_chunk_max(max)?;
@@ -2400,28 +2441,43 @@ impl crate::chunked::ChunkSource for LsmAuthority {
             MergeCursor::new(&root.key_mems(), root.version.keys(), as_ref_bound(&from))?;
         let mut chunk = crate::chunked::KeysChunk::default();
         let key_type = self.def.columns[self.def.primary_key.index()].data_type;
+        // Phase 21 item 7: walk the keys first, then read their rows by one batched point read
+        // of the row tree in the same root, and emit in key order.
+        let mut owners: Vec<(Box<[u8]>, u64)> = Vec::new();
         let mut walked = 0;
         let mut last = None;
+        let mut end = false;
         while walked < max {
             let Some(kv) = cursor.next_key(ts)? else {
-                return Ok(chunk);
+                end = true;
+                break;
             };
             if !below_upper(&kv.key) {
-                return Ok(chunk);
+                end = true;
+                break;
             }
             walked += 1;
             if let Some(RunValue::Owner(seq)) = kv.visible() {
-                let seq = *seq;
-                match Self::row_in(&root, seq, ts)? {
-                    Some((t, row)) => chunk.rows.push((row_id(seq), t, row)),
-                    None => {
-                        let value =
-                            nexdb_lsm::key::decode_pk(&kv.key, key_type).unwrap_or(Value::Null);
-                        return Err(self.missing_row(ts, &value, seq));
-                    }
-                }
+                owners.push((kv.key.clone(), *seq));
             }
             last = Some(kv.key);
+        }
+        let mut seqs: Vec<u64> = owners.iter().map(|(_, s)| *s).collect();
+        seqs.sort_unstable();
+        seqs.dedup();
+        let ids: Vec<RowId> = seqs.iter().map(|s| row_id(*s)).collect();
+        let rows = Self::rows_in(&root, &ids, ts, slots)?;
+        for (key, seq) in owners {
+            match rows.binary_search_by_key(&seq, |(id, _, _)| id.sequence) {
+                Ok(i) => chunk.rows.push(rows[i].clone()),
+                Err(_) => {
+                    let value = nexdb_lsm::key::decode_pk(&key, key_type).unwrap_or(Value::Null);
+                    return Err(self.missing_row(ts, &value, seq));
+                }
+            }
+        }
+        if end {
+            return Ok(chunk);
         }
         chunk.resume = match last {
             Some(k) => Some(nexdb_lsm::key::decode_pk(&k, key_type).ok_or_else(|| {
@@ -2438,14 +2494,7 @@ impl crate::chunked::ChunkSource for LsmAuthority {
 
     fn ids_chunk(&self, ts: Timestamp, ids: &[RowId]) -> Result<Vec<(RowId, Timestamp, Row)>> {
         assert_outside_commit_section();
-        let root = self.load();
-        let mut rows = Vec::with_capacity(ids.len());
-        for id in ids {
-            if let Some((t, row)) = Self::row_in(&root, id.sequence, ts)? {
-                rows.push((*id, t, row));
-            }
-        }
-        Ok(rows)
+        Self::rows_in(&self.load(), ids, ts, None)
     }
 
     fn batch(&self) -> usize {

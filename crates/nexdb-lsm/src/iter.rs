@@ -460,6 +460,66 @@ pub fn point_read(
     levels.get(key, key_hash(key), at)
 }
 
+/// The batched point read at `at` of `keys` (strictly ascending) over `mems` (newest first)
+/// and `levels` (Phase 21 spec, "LSM read path" 2): `out` gets one entry per key, as
+/// [`point_read`] of that key would return it. One pass over the sources, newest first;
+/// each source is asked only for the keys not yet resolved; a run touches each block it
+/// needs once ([`Levels::get_sorted`]).
+///
+/// # Errors
+///
+/// A block's `StorageCorrupted` or `Io`.
+#[allow(clippy::type_complexity)]
+pub fn multi_point_read(
+    mems: &[Mem<'_>],
+    levels: &Levels,
+    keys: &[&[u8]],
+    at: Timestamp,
+    out: &mut Vec<Option<(Timestamp, Option<RunValue>)>>,
+) -> Result<()> {
+    multi_point_read_projected(mems, levels, keys, at, None, out)
+}
+
+/// [`multi_point_read`] decoding run values of the row tree projected to `slots`
+/// ([`crate::Block::value_columns`]): a found row holds the requested slots as
+/// [`crate::run::sparse_row`] packs them (memtable rows are whole). `None`: whole values.
+///
+/// # Errors
+///
+/// A block's `StorageCorrupted` or `Io`.
+#[allow(clippy::type_complexity)]
+pub fn multi_point_read_projected(
+    mems: &[Mem<'_>],
+    levels: &Levels,
+    keys: &[&[u8]],
+    at: Timestamp,
+    slots: Option<&[usize]>,
+    out: &mut Vec<Option<(Timestamp, Option<RunValue>)>>,
+) -> Result<()> {
+    debug_assert!(
+        keys.windows(2).all(|w| w[0] < w[1]),
+        "multi_point_read keys strictly ascending"
+    );
+    out.clear();
+    out.resize(keys.len(), None);
+    for m in mems {
+        debug_assert_eq!(m.tree(), levels.tree(), "sources of one tree");
+        if m.is_empty() {
+            continue;
+        }
+        for (k, key) in keys.iter().enumerate() {
+            if out[k].is_none() {
+                out[k] = m.newest_at(key, at);
+            }
+        }
+    }
+    if out.iter().all(Option::is_some) {
+        return Ok(());
+    }
+    let hashes: Vec<u64> = keys.iter().map(|k| key_hash(k)).collect();
+    levels.get_sorted(keys, &hashes, at, slots, out)
+}
+
 /// Every entry of `key` over `mems` (newest first) and `levels`, newest first
 /// (`retained_values`).
 ///

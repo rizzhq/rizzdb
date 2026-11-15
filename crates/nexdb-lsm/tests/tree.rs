@@ -24,7 +24,8 @@ use nexdb_lsm::key::row_key;
 use nexdb_lsm::{
     BlockCache, Compaction, CompactionConfig, CompactionKind, FlushJob, KeyLogRoot, KeyLogWriter,
     LEVELS, LevelEdit, Levels, Mem, MergeCursor, Origin, Picker, RunCursor, RunHandle, RunOptions,
-    RunValue, RunWriter, Seek, StepWork, Tree, Version, deep_fingerprint, point_read,
+    RunValue, RunWriter, Seek, StepWork, Tree, Version, deep_fingerprint, multi_point_read,
+    multi_point_read_projected, point_read,
 };
 use proptest::prelude::*;
 
@@ -567,6 +568,53 @@ impl Harness {
                         .filter(|(_, v)| v.is_some());
                     let expected = newest(&key, at).filter(|(_, v)| v.is_some());
                     assert_eq!(got, expected, "{tree:?} key {k} at {at}");
+                }
+                // Phase 21 item 7: the batched point read equals a point read per key, for
+                // every key, every second and every third from an offset (absent keys
+                // included), whole and, on the row tree, projected.
+                for (step, offset) in [(1, 0), (2, 1), (3, 2)] {
+                    let keys: Vec<Vec<u8>> = (offset..self.space)
+                        .step_by(step)
+                        .map(|k| key_of(tree, k))
+                        .collect();
+                    let refs: Vec<&[u8]> = keys.iter().map(|k| &k[..]).collect();
+                    let mut out = Vec::new();
+                    multi_point_read(&mems, levels, &refs, at_ts, &mut out).unwrap();
+                    let each: Vec<_> = refs
+                        .iter()
+                        .map(|k| point_read(&mems, levels, k, at_ts).unwrap())
+                        .collect();
+                    assert_eq!(out, each, "{tree:?} multi_point_read at {at} step {step}");
+                    if tree == Tree::Rows {
+                        let slots = [1, 0, 7];
+                        let mut projected = Vec::new();
+                        multi_point_read_projected(
+                            &mems,
+                            levels,
+                            &refs,
+                            at_ts,
+                            Some(&slots),
+                            &mut projected,
+                        )
+                        .unwrap();
+                        let pick = |v: &Option<(Timestamp, Option<RunValue>)>| {
+                            v.as_ref().map(|(t, v)| {
+                                (
+                                    *t,
+                                    v.as_ref().map(|v| match v {
+                                        RunValue::Row(r) => slots
+                                            .iter()
+                                            .map(|s| r.values().get(*s).cloned())
+                                            .collect::<Vec<_>>(),
+                                        RunValue::Owner(_) => unreachable!("a row tree"),
+                                    }),
+                                )
+                            })
+                        };
+                        let got: Vec<_> = projected.iter().map(pick).collect();
+                        let want: Vec<_> = each.iter().map(pick).collect();
+                        assert_eq!(got, want, "projected multi_point_read at {at}");
+                    }
                 }
                 // A scan from the start and one from a middle key.
                 for from in [

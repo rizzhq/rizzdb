@@ -501,6 +501,7 @@ impl ChunkSource for RefAuthority {
         range: &KeyRange,
         after: Option<&Value>,
         max: usize,
+        _slots: Option<&[usize]>,
     ) -> Result<KeysChunk> {
         assert_outside_commit_section();
         chunked::check_chunk_max(max)?;
@@ -949,7 +950,7 @@ mod tests {
         after: Option<&Value>,
         max: usize,
     ) -> (Vec<(RowId, Row)>, Option<Value>) {
-        let chunk = ChunkSource::key_chunk(a, ts, range, after, max)
+        let chunk = ChunkSource::key_chunk(a, ts, range, after, max, None)
             .expect("the reference table never fails a read");
         let rows = chunk
             .rows

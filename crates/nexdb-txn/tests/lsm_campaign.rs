@@ -747,3 +747,62 @@ fn a_corrupt_value_under_a_valid_crc_fails_at_access() {
         }
     }
 }
+
+/// Phase 21 item 7 (exit 5's deterministic counters, at the standard block size): rows loaded
+/// in key order and flushed; on a cold cache a key range of 100 touches at most 10 blocks (its
+/// ≈ 100 rows lie in a few consecutive row blocks, read by one batched point read), and
+/// `get_many` of 100 sorted ids touches each needed block once, where 100 `get`s touch at
+/// least one block each.
+#[test]
+fn batched_reads_touch_each_needed_block_once() {
+    let cfg = EngineConfig {
+        row_storage: RowStorage::Lsm,
+        lsm: LsmConfig::standard(),
+        ..EngineConfig::default()
+    };
+    let vfs = SimVfs::new(43);
+    let e = Engine::create(shared(&vfs), cfg.clone()).unwrap();
+    let (t, _) = e.create_table(table("t")).unwrap();
+    for c in 0..20 {
+        insert(&e, t, c * 1_000..(c + 1) * 1_000, "some text of a row");
+    }
+    assert!(e.lsm_freeze(t).unwrap());
+    assert!(e.lsm_flush(t).unwrap());
+    let ids: Vec<nexdb_core::RowId> = {
+        let tx = e.begin_read_only();
+        (5_000..5_100)
+            .map(|k| tx.get_by_pk(t, &Value::Int64(k)).unwrap().unwrap().0)
+            .collect()
+    };
+    drop(e);
+    let touched = |f: &dyn Fn(&EngineInner)| {
+        let e = Engine::open(shared(&vfs), cfg.clone()).unwrap(); // a cold cache
+        let before = e.lsm_cache_stats();
+        f(&e);
+        let after = e.lsm_cache_stats();
+        (after.hits + after.misses) - (before.hits + before.misses)
+    };
+    let range = touched(&|e| {
+        let r = nexdb_core::KeyRange {
+            lower: std::ops::Bound::Included(Value::Int64(7_000)),
+            upper: std::ops::Bound::Excluded(Value::Int64(7_100)),
+        };
+        assert_eq!(e.begin_read_only().scan_range(t, &r).unwrap().len(), 100);
+    });
+    assert!(range <= 10, "a key range of 100 touched {range} blocks");
+    let many = touched(&|e| {
+        assert_eq!(e.begin_read_only().get_many(t, &ids).unwrap().len(), 100);
+    });
+    let each = touched(&|e| {
+        let tx = e.begin_read_only();
+        for id in &ids {
+            assert!(tx.get(t, *id).unwrap().is_some());
+        }
+    });
+    eprintln!("blocks touched: key range {range}, get_many {many}, 100 gets {each}");
+    assert!(each >= 100, "100 gets touched {each} blocks");
+    assert!(
+        many <= 6,
+        "get_many of 100 consecutive ids touched {many} blocks"
+    );
+}

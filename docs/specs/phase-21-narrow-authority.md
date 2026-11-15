@@ -869,8 +869,8 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry `Work-Item: ph
 | 4b | Touched-only representations: dense `SyncSet::advance` deleted, `RepShared::covered` without `read_ts ≤ applied`, reader order, loom models adapted | Exit 3 (writer calls with indexed tables); P1a; projection and index loom models | 4a | Implemented | 234cde0 |
 | 4c | Recovery on `Table` (`chunk_by`, `applied_through` reads); crash-loop driver with multi-table transactions and a cold table; cold-table WAL test | Crash-loop campaign 200 seeds × storage × sync/50 % async (exit 8); cold-table WAL test | 4b | Implemented | cdc39a4 |
 | 5 | `TableReader` reads: `multi_get`, `scan` (range, projection, filter), `key_range` cursors on reference and columnar (chunked holds); engine callers switched (index lookups and scans, facet rechecks, scans, `Txn::scan_chunk`); `Txn::get_many`, `get_many_columns` | Unit and differential read tests; work bound for `multi_get` and cursors; `column_scan` and `scan_chunk` gone | 4c | Implemented | f485923 |
-| 6 | LSM lazy entries decode, `value_columns`, `Result` value access (cursors, flush, compaction → `corruption()`), `entry_values_decoded` counter, cache charge, `read_into` (`StdVfs`, `SimVfs`, `CheckedVfs`), block buffers | Lazy-decode property test; corrupt-value read and compaction cases; projected = whole decode; `read_into` unit tests per `Vfs` | 5 | Implemented | |
-| 7 | LSM `multi_point_read`, `LsmAuthority::multi_get`, `key_range` through batched row reads, LSM `scan` projection | Batched-read equality and block-count tests; LSM-vs-reference harness | 6 | Pending | |
+| 6 | LSM lazy entries decode, `value_columns`, `Result` value access (cursors, flush, compaction → `corruption()`), `entry_values_decoded` counter, cache charge, `read_into` (`StdVfs`, `SimVfs`, `CheckedVfs`), block buffers | Lazy-decode property test; corrupt-value read and compaction cases; projected = whole decode; `read_into` unit tests per `Vfs` | 5 | Implemented | fe74f2e |
+| 7 | LSM `multi_point_read`, `LsmAuthority::multi_get`, `key_range` through batched row reads, LSM `scan` projection | Batched-read equality and block-count tests; LSM-vs-reference harness | 6 | Implemented | |
 | 8a | `BatchStream` with carry-over buffer, `Txn::table_columns`, `Txn::rows`, `stream_batch_rows`, `colscan` `examined_through`, overlay; `scan_table_columns` collects | Stream tests (batch bound, overlay, read fault, excluded pin); differential stream ops | 5 | Pending | |
 | 8b | `Reader` stream methods, streaming executor (aggregator, LIMIT stop), `Trace::batches` | Exit 6 property and counting tests; existing query tests unchanged | 8a | Pending | |
 | 9 | Measurement: suite `reads` (script-only commit first), runs `p21-pre-1..3`; `lsm-reads` new operations and counter; runs `p21-post-1..3`; `phase-21-results.md` | Exits 5 and 7 met, or the miss recorded and taken back to design | 7, 8b | Pending | |
@@ -1142,6 +1142,38 @@ Clarifications made during implementation (added by implementation commits).
       inject faults rather than corrupt files). It checks `get`, `get_many`, no poisoning,
       the compaction marking the tree corrupt (`lsm_status().corrupt`, the public face of
       `corruption()`), the commit failing fast and that no other run holds the value.
+30. **Item 7: batched point reads.**
+    - `multi_point_read` keeps the spec's signature; `multi_point_read_projected` adds the
+      slots of a projected read, and the spec's function calls it with none. A projected
+      run value comes back as a sparse `Row` (`run::sparse_row`): the requested slots in
+      place, `Null` elsewhere, and as wide as the stored row up to the first slot past it,
+      so `Row::slot` reads every requested slot as on the whole row (defaults included).
+      Memtable values are already decoded and stay whole.
+    - Memtables are read with `newest_at` per unresolved key, not an ordered cursor: a
+      memtable lookup is an in-memory search, and a cursor saves nothing there.
+    - Runs: `RunHandle::get_sorted` (key range and Bloom filter per key, counted as in
+      `get`; the index search gallops forward from the previous key's block,
+      `Index::search_from`; the current block is reused). `Levels::get_sorted` visits
+      level 0 newest first and each deeper level once, its pending keys grouped by the run
+      covering them in one forward walk.
+    - `LsmAuthority::multi_get` loads one root and does one batched read for all ids (the
+      LSM table holds no lock, so the work bound does not split it). `ids_chunk` and
+      `key_chunk` use it per chunk; `key_chunk` walks its keys first, then reads their rows
+      in one batched read of the same root and emits in key order (a missing row is still
+      `missing_row`). `ChunkSource::key_chunk` gained the projection's slots; the reference
+      and columnar tables ignore them.
+    - LSM scan projection: `colscan` decodes only the scanned slots of entries blocks
+      (`value_columns`). A projected scan of part of the `RowId` space still walks the row
+      tree's merge cursor, which decodes whole values; no engine path reads that shape.
+    - Tests: the tree harness (`nexdb-lsm/tests/tree.rs`) compares `multi_point_read`, whole
+      and projected, with a `point_read` per key for every key, every second and every
+      third, over random histories (memtables, frozen memtables, overlapping L0, deep
+      levels, tombstones, versions above `at`). `lazy_blocks.rs` checks that a batched run
+      read touches exactly the distinct blocks holding its keys and decodes one value per
+      found put. The LSM-vs-reference harness adds projected key ranges in chunks of 1, 2
+      and 5. `lsm_campaign::batched_reads_touch_each_needed_block_once` uses standard
+      settings and a cold cache: a key range of 100 touches 4 blocks (bound 10), `get_many`
+      of 100 consecutive ids 3, and 100 `get`s 100.
 
 ## Review log
 

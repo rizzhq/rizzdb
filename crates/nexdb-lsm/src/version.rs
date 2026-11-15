@@ -354,6 +354,70 @@ impl Levels {
         Ok(None)
     }
 
+    /// The batched point read over the runs (Phase 21 item 7): `out[k]` is set for each key
+    /// still `None` from the first run holding an entry of it at or below `at`, level 0 newest
+    /// first, then each deeper level (its keys grouped by the one run covering them). Each run
+    /// is visited once, for the keys not yet resolved ([`RunHandle::get_sorted`]).
+    ///
+    /// # Errors
+    ///
+    /// A block's `StorageCorrupted` or `Io`.
+    #[allow(clippy::type_complexity)]
+    pub fn get_sorted(
+        &self,
+        keys: &[&[u8]],
+        hashes: &[u64],
+        at: Timestamp,
+        slots: Option<&[usize]>,
+        out: &mut [Option<(Timestamp, Option<RunValue>)>],
+    ) -> Result<()> {
+        let pending = |out: &[Option<_>]| -> Vec<usize> {
+            (0..keys.len()).filter(|k| out[*k].is_none()).collect()
+        };
+        for run in &self.levels[0] {
+            let p = pending(out);
+            if p.is_empty() {
+                return Ok(());
+            }
+            run.get_sorted(keys, hashes, &p, at, slots, out)?;
+        }
+        for l in 1..LEVELS {
+            let runs = &self.levels[l];
+            if runs.is_empty() {
+                continue;
+            }
+            let p = pending(out);
+            if p.is_empty() {
+                return Ok(());
+            }
+            // Runs of a deeper level are sorted and disjoint: one forward walk groups the keys
+            // by the run whose range covers them.
+            let mut r = 0;
+            let mut group: Vec<usize> = Vec::new();
+            for k in p {
+                let key = keys[k];
+                let at_run = r;
+                while r < runs.len() && *runs[r].props().max_key < *key {
+                    r += 1;
+                }
+                if r != at_run && !group.is_empty() {
+                    runs[at_run].get_sorted(keys, hashes, &group, at, slots, out)?;
+                    group.clear();
+                }
+                if r == runs.len() {
+                    break;
+                }
+                if *runs[r].props().min_key <= *key {
+                    group.push(k);
+                }
+            }
+            if !group.is_empty() {
+                runs[r].get_sorted(keys, hashes, &group, at, slots, out)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Every entry of `key` in the runs, newest first (`retained_values`); runs whose filter or
     /// key range excludes `key` are skipped.
     ///

@@ -218,3 +218,89 @@ fn a_corrupt_value_fails_at_access_and_names_its_block() {
     assert!(block.value_columns(i, &[0]).is_err());
     assert!(cache.stats().entry_values_decoded >= 1);
 }
+
+/// Phase 21 item 7: the batched point read of a run touches each block holding a requested
+/// key exactly once (cache hits + misses = distinct blocks), decodes one value per found key,
+/// and finds what a `get` per key finds; absent keys (filtered or not) touch no extra block.
+#[test]
+fn a_batched_run_read_touches_each_needed_block_once() {
+    let rows: Vec<Option<Row>> = (0..400)
+        .map(|n| (n % 5 != 4).then(|| row(n, "abcdefgh", true)))
+        .collect();
+    let (vfs, h) = write_rows(&rows, None);
+    assert!(h.block_count() > 20, "{} blocks", h.block_count());
+    let block_of = |seq: u64| {
+        let key = row_key(seq);
+        (0..h.block_count())
+            .find(|b| {
+                let block = h.read_block(*b).unwrap();
+                (0..block.len()).any(|i| block.key(i) == key)
+            })
+            .unwrap()
+    };
+    for (step, offset, slots) in [
+        (1u64, 0u64, None),
+        (3, 1, Some(vec![0usize, 2])),
+        (17, 5, None),
+        (40, 0, Some(vec![4])),
+    ] {
+        let cache = Arc::new(BlockCache::new(64 << 20));
+        let run = h.run().clone();
+        let handle = RunHandle::open(&vfs, &run, Tree::Rows, TABLE)
+            .unwrap()
+            .with_cache(cache.clone());
+        // Keys of the run plus some past its end (absent).
+        let seqs: Vec<u64> = (offset..450).step_by(step as usize).collect();
+        let keys: Vec<[u8; 8]> = seqs.iter().map(|s| row_key(*s)).collect();
+        let refs: Vec<&[u8]> = keys.iter().map(|k| &k[..]).collect();
+        let hashes: Vec<u64> = refs.iter().map(|k| key_hash(k)).collect();
+        let pending: Vec<usize> = (0..refs.len()).collect();
+        let mut out = vec![None; refs.len()];
+        handle
+            .get_sorted(
+                &refs,
+                &hashes,
+                &pending,
+                Timestamp::new(9),
+                slots.as_deref(),
+                &mut out,
+            )
+            .unwrap();
+        let stats = cache.stats();
+        let present: Vec<u64> = seqs.iter().copied().filter(|s| *s < 400).collect();
+        let mut blocks: Vec<usize> = present.iter().map(|s| block_of(*s)).collect();
+        blocks.dedup();
+        assert_eq!(
+            stats.hits + stats.misses,
+            blocks.len() as u64,
+            "step {step}: blocks touched"
+        );
+        assert_eq!(
+            stats.entry_values_decoded,
+            present.iter().filter(|s| *s % 5 != 4).count() as u64,
+            "step {step}: one value decoded per found put"
+        );
+        for (s, got) in seqs.iter().zip(&out) {
+            let key = row_key(*s);
+            let want = h.get(&key, key_hash(&key), Timestamp::new(9)).unwrap();
+            match &slots {
+                None => assert_eq!(got, &want, "seq {s}"),
+                Some(slots) => {
+                    let pick = |v: &Option<(Timestamp, Option<RunValue>)>| {
+                        v.as_ref().map(|(t, v)| {
+                            let cols = v.as_ref().map(|v| match v {
+                                RunValue::Row(r) => slots
+                                    .iter()
+                                    .map(|c| r.get_or(*c, &Value::Null).clone())
+                                    .collect::<Vec<_>>(),
+                                RunValue::Owner(_) => unreachable!("a row run"),
+                            });
+                            (*t, cols)
+                        })
+                    };
+                    assert_eq!(pick(got), pick(&want), "seq {s}");
+                }
+            }
+        }
+    }
+}
