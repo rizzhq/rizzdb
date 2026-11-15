@@ -1,6 +1,7 @@
 # 0025. Encoded keys, composite primary keys and a `RowId` without a partition
 
-- **Status:** Proposed
+- **Status:** Accepted (2026-11-15, with the Phase 22 spec after two agent review rounds;
+  agent judgment under the P2 delegation)
 - **Date:** 2026-11-15
 - **Phase / spec:** [phase-22-keys-and-types](../specs/phase-22-keys-and-types.md)
 - **Related:** replaces the key-tree key encoding of the Phase 13b spec ("Entries and key
