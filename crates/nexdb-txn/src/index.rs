@@ -107,6 +107,9 @@ pub(crate) struct IndexShared {
     /// [`IndexWriter::tables_bytes`] at the last publication (`Engine::representation_bytes`;
     /// Relaxed, an estimate).
     pub tables_bytes: std::sync::atomic::AtomicU64,
+    /// Rows that entered the dirty set D since the index was registered or the engine opened,
+    /// across rebuilds (`Engine::index_dirty_inserts`; measurement, Phase 22 item 0; Relaxed).
+    pub dirty_inserts: std::sync::atomic::AtomicU64,
 }
 
 impl IndexShared {
@@ -119,6 +122,7 @@ impl IndexShared {
             rep: RepShared::new(LockClass::Index),
             prune_hook: std::sync::Mutex::new(None),
             tables_bytes: std::sync::atomic::AtomicU64::new(0),
+            dirty_inserts: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -663,6 +667,9 @@ impl IndexWriter {
             let before = self.root.dirty.copies().containers;
             self.root.dirty.insert(seq);
             containers += self.root.dirty.copies().containers - before;
+            self.shared
+                .dirty_inserts
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         if let Some(previous) = self.dirty_since.insert(seq, ts) {
             self.root.dirty_by_ts.remove(&(previous, seq));
@@ -2798,6 +2805,28 @@ mod tests {
         assert_eq!(e.maintain(), crate::Step::Idle);
         assert_eq!(e.index_stats.size_prunes.load(StdRelaxed), passes);
         assert_eq!(dirty(&e), 100);
+    }
+
+    /// Phase 22 item 0: `dirty_inserts` counts rows entering D, once per row until a prune
+    /// settles it; a row already in D adds nothing.
+    #[test]
+    fn dirty_inserts_count_rows_entering_d() {
+        let e = engine(1_024);
+        put(&e, 1, 0);
+        put(&e, 2, 0);
+        attach(&e);
+        let start = e.index_dirty_inserts(I).unwrap();
+        put(&e, 1, 1);
+        put(&e, 1, 2); // already in D
+        assert_eq!(e.index_dirty_inserts(I), Some(start + 1));
+        put(&e, 2, 1);
+        delete(&e, 2); // already in D
+        assert_eq!(e.index_dirty_inserts(I), Some(start + 2));
+        prune_pass(&e, e.visible_ts(), || {});
+        assert_eq!(e.index_dirty_len(I), Some(0));
+        put(&e, 1, 3); // left D, enters again
+        assert_eq!(e.index_dirty_inserts(I), Some(start + 3));
+        assert_eq!(e.index_dirty_inserts(IndexId::new(9)), None);
     }
 
     /// A panic in a prune install (after it removed a bit from its private root) disconnects

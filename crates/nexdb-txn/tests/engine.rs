@@ -1020,3 +1020,21 @@ fn spare_segments_survive_checkpoints() {
     let e = Engine::open(Arc::new(vfs.crash(1)), cfg()).unwrap();
     assert_eq!(e.visible_ts(), last);
 }
+
+/// Phase 22 item 0: `wal_appended_bytes` grows by exactly the WAL frames a commit appends (the
+/// `SimVfs` bytes under `wal-`), and a read-only transaction appends nothing.
+#[test]
+fn wal_appended_bytes_count_commit_frames() {
+    let vfs = SimVfs::new(1);
+    let (e, t) = engine(&vfs);
+    let (bytes, files) = (e.wal_appended_bytes(), vfs.appended_bytes("wal-"));
+    let mut tx = e.begin();
+    tx.insert(t, row(1, "one")).unwrap();
+    tx.commit().unwrap();
+    let grown = e.wal_appended_bytes() - bytes;
+    assert!(grown > 0);
+    assert_eq!(grown, vfs.appended_bytes("wal-") - files);
+    let before = e.wal_appended_bytes();
+    drop(e.begin_read_only());
+    assert_eq!(e.wal_appended_bytes(), before);
+}

@@ -44,6 +44,12 @@ impl EngineInner {
         Some(self.sequence_section()?.durable.wal_sync_stats())
     }
 
+    /// Encoded WAL frame bytes appended since open, frame headers included, segment headers
+    /// not (`Durable::appended_bytes`; measurement, Phase 22 item 0). Lock-free.
+    pub fn wal_appended_bytes(&self) -> u64 {
+        self.wal_appended.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// **Test only:** the rows and keys in the recent-change table (ADR 0017). Takes the
     /// commit mutex without draining; `None` if it is poisoned.
     #[doc(hidden)]
