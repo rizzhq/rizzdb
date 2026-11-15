@@ -1,6 +1,6 @@
 # Phase 18 — Real-disk baseline and e-shop benchmark
 
-- **Status:** Approved (2026-11-14, by agent judgment after one agent review round with 18
+- **Status:** Done (2026-11-15; [results](../experiments/phase-18-results.md)). Approved (2026-11-14, by agent judgment after one agent review round with 18
   findings, all resolved below; [P2 decision log](../p2-decision-log.md) row 3)
 - **Plan section:** [`docs/p2-plan.md#phase-18--real-disk-baseline-and-e-shop-benchmark`](../p2-plan.md)
 - **ADRs:** none (measurement and harness phase)
@@ -236,8 +236,8 @@ None.
 | 1 | fio gate | Exit 2; unit test | — | Implemented | |
 | 2 | `eshop` data set, workload and driver | Exit 3; smoke test and stock invariant | — | Implemented | |
 | 3 | `eshop-analytics` with CSV and DuckDB SQL | Exit 4 (NexDB side); equality test | 2 | Implemented | |
-| 4 | Runner suites `baseline` and `analytics` with DuckDB | Exit 1, 4 | 1–3 | Pending | |
-| 5 | Three baseline runs, the analytics run, results, targets | Exit 5–7 | 4 | Pending | |
+| 4 | Runner suites `baseline` and `analytics` with DuckDB | Exit 1, 4 | 1–3 | Implemented | gateway runs `p18-*`; crosscheck parse fix |
+| 5 | Three baseline runs, the analytics run, results, targets | Exit 5–7 | 4 | Implemented | [results](../experiments/phase-18-results.md), `p2-plan.md` targets |
 
 ## Implementation notes
 
@@ -269,3 +269,11 @@ None.
 | spec | agent review | 18 Bitmap index on `orders.customer` | Named as an emulation, memory reported |
 
 ## Retro
+
+- Running every measurement through the gateway worked: four runs, no approvals, each VM
+  deleted itself; about 2.5 h per baseline run.
+- The baseline is CPU-bound by emulated facet queries, so the e-shop numbers mostly measure
+  the gap list; the paced run's tails show head-of-line blocking behind facets per client.
+- Analytics is 50–60× DuckDB (1 thread): the largest gap in P2, decided in Phase 25.
+- The crosscheck script misparsed DuckDB's table output; the check was redone by hand. Parsing
+  output with grep is fragile; later suites should have the bench write machine-readable lines.

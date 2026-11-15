@@ -141,7 +141,8 @@ duckdb_side() {
   # Cross-check: DuckDB's q1..q3 values against NexDB's report (checks: [q1, q2, q3]).
   {
     echo "nexdb: $(grep -A4 'checks' "$OUT/eshop-analytics.txt" | tr -d ' \n')"
-    echo "duckdb: $(grep -A4 -E '^│ +q[123]' "$OUT/duckdb.txt" | grep -oE '[0-9]{3,}' | head -3 | tr '\n' ' ')"
+    # The first three result cells of the load script's query pass (box-drawn tables).
+    echo "duckdb: $(grep -oE '│ +[0-9]{6,} +│' "$OUT/duckdb.txt" | grep -oE '[0-9]+' | head -3 | tr '\n' ' ')"
   } > "$OUT/crosscheck.txt"
   upload
 }

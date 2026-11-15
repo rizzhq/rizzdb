@@ -85,7 +85,26 @@ Findings:
 
 ## Analytics comparison (`eshop-analytics`, 10 M lines)
 
-Pending `p18-analytics-1`.
+One run (`p18-analytics-1`), NVMe. NexDB: column-primary `order_lines`, compacted, caches
+dropped before the cold pass; one thread. DuckDB v1.1.3 CLI on the same CSV; warm figures are
+the median of three rounds.
+
+| Query | NexDB cold | NexDB warm | DuckDB 1 thread cold / warm | DuckDB 4 threads cold / warm | NexDB warm ÷ DuckDB 1 thread |
+| --- | --- | --- | --- | --- | --- |
+| Q1 revenue since day | 1.37 s | 1.33 s | 69 / 10 ms | 49 / 5 ms | 133× |
+| Q2 revenue by category | 1.89 s | 1.90 s | 62 / 36 ms | 29 / 17 ms | **53×** |
+| Q3 top products | 1.93 s | 1.92 s | 49 / 32 ms | 20 / 15 ms | **60×** |
+
+- **Results agree:** Q1–Q3 return 803158012856, 46731430514017 and 894962292227 in both
+  engines. The run's `crosscheck.txt` misparsed DuckDB's box-drawn tables (fixed in
+  `gce-startup.sh`); the values were compared from `duckdb.txt`.
+- **Load:** NexDB 879 s for 10 M lines through transactions (≈ 11 k lines/s) plus 10 s compact;
+  peak RSS 2.3 GiB. DuckDB loads the CSV in a fraction of that (`duckdb.txt`).
+- **Cold ≈ warm** in NexDB: the scan is CPU-bound (row-at-a-time decode and aggregation), not
+  I/O-bound. DuckDB's vectorized, compressed scan is 50–130× faster on one thread.
+- Criterion 4 (≤ 3×) is a factor of ~20 away. Phase 25 (column format v2, vectorized scan) is
+  where it is decided. The target stays as set: revising it now, after seeing the gap, would
+  fit it to the data (decision log row 6).
 
 ## P2 targets (the spec's target rules applied)
 
@@ -94,5 +113,5 @@ Pending `p18-analytics-1`.
 | 1, e-shop commits | 36 commits/s closed loop (NVMe); checkout p99 at 50 % load 884 ms | ≥ 72 commits/s closed loop on NVMe; checkout p99 ≤ 10 ms at 50 % of closed-loop load |
 | 2, group commit | W = 16 / W = 1 = 0.94× (NVMe), 0.90× (pd); max commit 206 ms | ≥ 4× on NVMe and pd; no single `commit()` > 100 ms |
 | 3, facets | facet p99 1 015 ms; price/stock dirties all 6 facets | filtered facet p99 ≤ 338 ms with filtered counts as one engine call; price/stock leaves brand, category, color, size and material clean |
-| 4, analytics | pending | Q2/Q3 warm ≤ 3 × DuckDB (1 thread), 10 M lines |
+| 4, analytics | Q2 53×, Q3 60× DuckDB (1 thread) warm | Q2/Q3 warm ≤ 3 × DuckDB (1 thread), 10 M lines |
 | 6, write amplification | 58.4× at 100 commits/s (P1) | ≤ 10× WAL-only at 100 commits/s |
