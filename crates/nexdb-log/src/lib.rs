@@ -29,7 +29,7 @@ pub use sim::{SimHold, SimHolds, SimVfs};
 pub use state::{DurableState, TableState};
 #[cfg(unix)]
 pub use vfs::StdVfs;
-pub use vfs::{Vfs, VfsFile, VfsReadFile};
+pub use vfs::{SyncHandle, Vfs, VfsFile, VfsReadFile};
 
 use std::sync::Arc;
 
@@ -107,13 +107,30 @@ impl Durable {
     }
 
     /// Validates a record against the meta state, appends it durably, then applies it to the
-    /// meta state. The caller assigns `commit_ts = meta().visible_ts + 1`.
+    /// meta state (DDL and tests; ADR 0023: every other commit appends with
+    /// [`Durable::append`]). The caller assigns `commit_ts = meta().visible_ts + 1`.
     ///
     /// # Errors
     ///
     /// `Poisoned` after an earlier I/O failure, `InvalidRecord` naming the violated meta rule,
-    /// or the WAL's append errors.
+    /// `TransactionTooLarge`, or `CommitOutcomeUnknown` if the write or its sync failed.
     pub fn commit(&mut self, record: &Record) -> Result<()> {
+        self.append(record)?;
+        self.wal.sync_point()?.sync()?;
+        Ok(())
+    }
+
+    /// Validates a record (the meta rules and the size limit), appends it **without syncing**
+    /// and applies it to the meta state, whose `visible_ts` then means *appended through*
+    /// (ADR 0023 decision 1). The caller assigns `commit_ts = meta().visible_ts + 1` and makes
+    /// it durable through [`Durable::sync_point`].
+    ///
+    /// # Errors
+    ///
+    /// `Poisoned` after an earlier I/O failure (nothing written), `InvalidRecord` naming the
+    /// violated meta rule, `TransactionTooLarge` (nothing changed in both cases), or
+    /// `CommitOutcomeUnknown` if the write failed (the WAL is then permanently failed).
+    pub fn append(&mut self, record: &Record) -> Result<()> {
         if self.wal.poisoned() {
             return Err(Error::Poisoned);
         }
@@ -123,11 +140,26 @@ impl Durable {
         self.append_validated(record)
     }
 
-    /// Appends a record that passed validation and applies it to the meta state.
+    /// Appends a record that passed validation (unsynced) and applies it to the meta state.
     pub(crate) fn append_validated(&mut self, record: &Record) -> Result<()> {
-        self.wal.append(record)?;
+        self.wal.append_unsynced(record)?;
         self.meta.apply(record);
         Ok(())
+    }
+
+    /// The WAL's current sync point: every record appended so far and a handle that makes them
+    /// durable with no lock held (ADR 0023 decision 2.3).
+    ///
+    /// # Errors
+    ///
+    /// `CommitOutcomeUnknown` after a WAL failure.
+    pub fn sync_point(&self) -> Result<wal::SyncPoint> {
+        self.wal.sync_point()
+    }
+
+    /// Every record at or below it is durable in the WAL (monotonic, frozen after a failure).
+    pub fn synced_through(&self) -> Timestamp {
+        self.wal.synced_through()
     }
 
     /// Whether an earlier WAL failure poisoned the database (restart required).
@@ -142,7 +174,7 @@ impl Durable {
 
     /// Durations of the WAL's `sync_data` calls since open (measurement; Phase 10 spec,
     /// "Group commit decision").
-    pub fn wal_sync_stats(&self) -> &wal::SyncStats {
+    pub fn wal_sync_stats(&self) -> wal::SyncStats {
         self.wal.sync_stats()
     }
 

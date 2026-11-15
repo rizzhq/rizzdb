@@ -233,7 +233,8 @@ fn record_violating_state_rules_is_wal_corruption() {
     let (_, last) = list_segments(&vfs).unwrap().pop().unwrap();
     let mut f = vfs.open(&last).unwrap();
     let header = SegmentHeader::parse(&f.read_all().unwrap()).unwrap();
-    f.append(&header.frame(&encode_record(&bad))).unwrap();
+    f.append(&header.frame(&encode_record(&bad), Timestamp::new(3)))
+        .unwrap();
     f.sync().unwrap();
     assert!(
         matches!(open(&vfs), Err(Error::WalCorrupted { reason, .. }) if reason.contains("catalog version"))
@@ -333,7 +334,9 @@ fn bootstrap_leftovers_are_not_a_database_and_can_be_recreated() {
 #[test]
 fn failed_commit_poisons_and_restart_recovers() {
     let vfs = SimVfs::new(7);
-    let mut db = database(&vfs, 256, 3);
+    // No rollover at the failing commit (a rollover syncs the old segment first, so the frame
+    // would not be written at all).
+    let mut db = database(&vfs, 4096, 3);
     vfs.fail_syncs(1.0);
     assert_eq!(db.commit(insert(4)), Err(Error::CommitOutcomeUnknown));
     vfs.fail_syncs(0.0);
@@ -634,4 +637,36 @@ fn split_durable_writes_the_same_checkpoints_as_the_mirror() {
         "checkpoint at the last record"
     );
     assert!(!opened.poisoned());
+}
+
+/// Phase 20 (ADR 0023 decision 5): a torn group in the last segment (frame 5 torn, frame 6
+/// valid, neither ever synced) recovers the prefix ending at 4, reports the lost frame, and
+/// the next commit reuses timestamp 5 without the stale frame 6 ever being read again.
+#[test]
+fn torn_group_recovers_a_prefix_and_new_commits_follow() {
+    let vfs = SimVfs::new(11);
+    drop(database(&vfs, 1 << 20, 3));
+    let mut w = WalWriter::create(Arc::new(vfs.clone()), Timestamp::new(4), 1 << 20, None).unwrap();
+    w.append(&insert(4)).unwrap();
+    w.append_unsynced(&insert(5)).unwrap();
+    w.append_unsynced(&insert(6)).unwrap();
+    drop(w);
+    let name = nexdb_log::wal::segment_name(Timestamp::new(4));
+    let mut data = vfs.open(&name).unwrap().read_all().unwrap();
+    let frame = 16 + encode_record(&insert(4)).len();
+    data[HEADER_LEN + frame + 20] ^= 0xff; // inside frame 5
+    vfs.overwrite(&name, data);
+    let mut db = open(&vfs).unwrap();
+    assert_eq!(db.state().visible_ts, Timestamp::new(4));
+    let report = db.recovery_report().clone();
+    assert!(report.torn_tail && report.checkpointed, "{report:?}");
+    assert_eq!(report.lost_after_tear, 1);
+    db.commit(insert(5)).unwrap();
+    let expected = db.state().clone();
+    drop(db);
+    for seed in 0..10 {
+        let db = open(&vfs.crash(seed)).unwrap();
+        assert_eq!(db.state(), &expected, "seed {seed}");
+        assert_eq!(db.recovery_report().lost_after_tear, 0);
+    }
 }

@@ -18,6 +18,9 @@
 //! 8. `random_u64` draws from its own ChaCha stream derived from the seed (re-derived from the
 //!    crash seed after a crash), so salts never shift fault decisions; it is not an operation
 //!    for halts or faults (Phase 9 spec, "File interface").
+//! 10. A file's sync handle (`VfsFile::sync_handle`, Phase 20) syncs the same file object as
+//!     the file's own `sync_data` (an operation for halts and faults like it) and keeps the
+//!     object alive like an open handle.
 //! 9. File contents are kept in [`PAGE`]-byte pages shared between the current and the durable
 //!    content, so no operation but `read_all` and a crash copy touches a whole file (Phase 13b
 //!    item 2b: whole-file copies under the one mutex stalled the WAL behind checkpoints).
@@ -32,7 +35,7 @@ use nexdb_core::{Error, Result};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
-use crate::vfs::{Vfs, VfsFile, VfsReadFile};
+use crate::vfs::{SyncHandle, Vfs, VfsFile, VfsReadFile};
 
 /// Sector size used for torn writes.
 pub const SECTOR: usize = 512;
@@ -814,6 +817,27 @@ impl VfsFile for SimFile {
     fn sync_data(&mut self) -> Result<()> {
         self.sync_as("sync_data")
     }
+
+    fn sync_handle(&self) -> Result<Box<dyn SyncHandle>> {
+        let mut inner = self.vfs.lock();
+        SimVfs::begin(&mut inner, "sync_handle", &self.name)?;
+        *inner.handles.entry(self.id).or_default() += 1;
+        Ok(Box::new(SimSyncHandle(SimFile {
+            vfs: self.vfs.clone(),
+            name: self.name.clone(),
+            id: self.id,
+        })))
+    }
+}
+
+/// A sync handle (rule 10): a [`SimFile`] used only for `sync_data`, so it has the file's crash
+/// semantics, keeps the file object alive and releases it when dropped.
+struct SimSyncHandle(SimFile);
+
+impl SyncHandle for SimSyncHandle {
+    fn sync_data(&self) -> Result<()> {
+        sync_file(&self.0.vfs, &self.0.name, self.0.id, "sync_data")
+    }
 }
 
 // A read handle is a `SimFile` that is never appended to; it keeps its file object alive like
@@ -831,42 +855,48 @@ impl VfsReadFile for SimFile {
 impl SimFile {
     /// `sync` and `sync_data`: the model has no metadata apart from the length (rule 5).
     fn sync_as(&mut self, op: &'static str) -> Result<()> {
-        let mut inner = self.vfs.lock();
-        SimVfs::begin(&mut inner, op, &self.name)?;
-        let p = inner.fail_syncs;
-        let matches = inner
-            .fail_sync_prefix
-            .as_ref()
-            .is_some_and(|prefix| self.name.starts_with(prefix));
-        let fail = matches || (p > 0.0 && inner.rng.random_bool(p));
-        let file = inner.files.get_mut(&self.id).expect("open file exists");
-        if fail {
-            let start = file.durable.len().min(file.current.len());
-            if start < file.current.len() {
-                file.lost.push(start..file.current.len());
-            }
-            // The lost bytes now count as "durable" zeros for later syncs.
-            file.durable = file.persistable();
-            return Err(Error::Io {
-                op,
-                file: self.name.clone(),
-                message: "injected".to_owned(),
-            });
-        }
-        if file.lost.is_empty() && file.durable.len() <= file.current.len() {
-            // Append-only without lost bytes: `durable` is a prefix of `current`; share the
-            // new pages and copy the tail's new bytes (no whole-file copy, item 2b).
-            let FileObj {
-                current, durable, ..
-            } = file;
-            durable.sync_from(current);
-        } else {
-            file.durable = file.persistable();
-        }
-        let len = file.current.len();
-        inner.holds.len = len;
-        Ok(())
+        sync_file(&self.vfs, &self.name, self.id, op)
     }
+}
+
+/// Syncs file object `id` (named `name`): rule 3 on a failure, else its durable content
+/// becomes its current content.
+fn sync_file(vfs: &SimVfs, name: &str, id: FileId, op: &'static str) -> Result<()> {
+    let mut inner = vfs.lock();
+    SimVfs::begin(&mut inner, op, name)?;
+    let p = inner.fail_syncs;
+    let matches = inner
+        .fail_sync_prefix
+        .as_ref()
+        .is_some_and(|prefix| name.starts_with(prefix));
+    let fail = matches || (p > 0.0 && inner.rng.random_bool(p));
+    let file = inner.files.get_mut(&id).expect("open file exists");
+    if fail {
+        let start = file.durable.len().min(file.current.len());
+        if start < file.current.len() {
+            file.lost.push(start..file.current.len());
+        }
+        // The lost bytes now count as "durable" zeros for later syncs.
+        file.durable = file.persistable();
+        return Err(Error::Io {
+            op,
+            file: name.to_owned(),
+            message: "injected".to_owned(),
+        });
+    }
+    if file.lost.is_empty() && file.durable.len() <= file.current.len() {
+        // Append-only without lost bytes: `durable` is a prefix of `current`; share the
+        // new pages and copy the tail's new bytes (no whole-file copy, item 2b).
+        let FileObj {
+            current, durable, ..
+        } = file;
+        durable.sync_from(current);
+    } else {
+        file.durable = file.persistable();
+    }
+    let len = file.current.len();
+    inner.holds.len = len;
+    Ok(())
 }
 
 impl Drop for SimFile {
@@ -926,6 +956,50 @@ mod tests {
             vfs.durable_bytes(),
             0,
             "unsynced data and names are not durable"
+        );
+    }
+
+    /// Rule 10: a sync handle syncs the file object its file names, with the file's own crash
+    /// model (unsynced bytes may tear, synced ones survive), and keeps the object alive.
+    #[test]
+    fn sync_handles_sync_the_same_file_object() {
+        let vfs = SimVfs::new(5);
+        let mut f = vfs.create("w").unwrap();
+        vfs.sync_dir().unwrap();
+        let handle = f.sync_handle().unwrap();
+        f.append(&[1; 700]).unwrap();
+        handle.sync_data().unwrap();
+        assert_eq!(vfs.durable_content("w").unwrap(), vec![1; 700]);
+        f.append(&[2; 1500]).unwrap();
+        let lengths: std::collections::BTreeSet<usize> = (0..40)
+            .map(|seed| {
+                let c = vfs.crash(seed).open("w").unwrap().read_all().unwrap();
+                assert_eq!(c[..700], [1; 700], "synced bytes survive");
+                c.len()
+            })
+            .collect();
+        assert!(lengths.len() > 1, "unsynced bytes may tear: {lengths:?}");
+        drop(f);
+        vfs.remove("w").unwrap();
+        vfs.sync_dir().unwrap();
+        assert_eq!(vfs.file_objects(), 1, "the handle keeps the object");
+        handle.sync_data().unwrap();
+        drop(handle);
+        assert_eq!(vfs.file_objects(), 0);
+        // A failed sync through a handle loses the unsynced bytes, as the file's own would.
+        let mut f = vfs.create("x").unwrap();
+        let handle = f.sync_handle().unwrap();
+        f.append(&[3; 10]).unwrap();
+        vfs.fail_syncs(1.0);
+        assert!(handle.sync_data().is_err());
+        vfs.clear_faults();
+        f.sync_data().unwrap();
+        assert_eq!(vfs.durable_content("x"), None, "name not durable");
+        vfs.sync_dir().unwrap();
+        assert_eq!(
+            vfs.durable_content("x").unwrap(),
+            vec![0; 10],
+            "lost bytes are zeros"
         );
     }
 
