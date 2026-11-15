@@ -96,10 +96,7 @@ pub(crate) fn lock_manifest(
     std::sync::MutexGuard<'_, Checkpointer>,
     crate::locks::RankGuard,
 ) {
-    crate::locks::assert_not_held(
-        &[rank::COMMIT, rank::STORE, rank::AUTHORITY],
-        "manifest mutex taken",
-    );
+    crate::locks::assert_not_held(&[rank::COMMIT, rank::AUTHORITY], "manifest mutex taken");
     let rank = crate::locks::ranked(rank::MANIFEST);
     let guard = manifest
         .lock()

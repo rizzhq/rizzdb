@@ -3,7 +3,7 @@
 //! commit section on top of the durable layer, snapshot pins and version GC.
 //!
 //! Locks (Phase 2 spec, "Locks"; Phase 8 spec, "Catalog and tables"; Phase 13a spec, "Lock
-//! order"): checkpoint-run mutex → GC mutex → maintenance mutexes → commit mutex → store lock →
+//! order"): checkpoint-run mutex → GC mutex → maintenance mutexes → commit mutex →
 //! manifest mutex → authority lock → root cells → leaves (registry, subscription queues), as
 //! ranks checked in debug builds ([`locks::rank`]); the manifest mutex is never taken with a
 //! commit, store or authority lock held. An authority lock is never held together with a
@@ -12,6 +12,7 @@
 mod accessors;
 pub mod anatomy;
 pub mod authority;
+mod catalog;
 mod checked_vfs;
 mod checkpoint_capture;
 pub mod clock;
@@ -44,7 +45,6 @@ mod retention;
 mod root;
 mod stats;
 mod storage;
-mod store;
 mod stream;
 mod sync;
 mod synchronous;
@@ -55,6 +55,7 @@ mod txn;
 pub(crate) use accessors::EngineSource;
 pub use accessors::RepresentationBytes;
 pub use authority::{ColumnChunk, ColumnScan};
+pub use catalog::{GcStats, PruneStep};
 pub use checkpoint_capture::{CaptureProbe, CheckpointHook};
 pub(crate) use checkpoint_capture::{
     CaptureProbeCell, CapturedTable, CheckpointCapture, write_and_install,
@@ -79,7 +80,6 @@ pub use root::Lifecycle;
 /// callers of Phase 11 item 7).
 pub use root::Lifecycle as SyncLifecycle;
 pub use storage::LsmStats;
-pub use store::{GcStats, PruneStep};
 pub use stream::Subscription;
 pub use synchronous::{SyncStats, WaitHistogram};
 pub(crate) use table::Table;
@@ -93,8 +93,8 @@ use nexdb_core::{Result, TableId, Timestamp};
 use nexdb_log::{CatalogHistory, Checkpointer, Durable, Record, RecoveryReport, Vfs};
 pub use nexdb_log::{InvalidRecordPolicy, Truncation};
 
-use crate::store::Store;
-use crate::sync::{Arc, AtomicBool, AtomicU64, Ordering, RwLock};
+use crate::catalog::CatalogSnapshot;
+use crate::sync::{Arc, AtomicBool, AtomicU64, Ordering};
 
 pub(crate) struct CommitSection {
     /// The WAL writer and the row-free meta state (Phase 10 item 6b: no row mirror).
@@ -117,6 +117,10 @@ pub(crate) struct CommitSection {
     /// holds the section publishes its publishable head (flat combining); a draining
     /// acquisition publishes all of it.
     pub queue: std::collections::VecDeque<pipeline::Pending>,
+    /// The section's copy of the catalog snapshot (Phase 21 spec, "Catalog snapshot"): equal
+    /// to the engine's cell; replaced by DDL before the cell. The publish step and the sequence
+    /// step's schema check read it, never the transaction's own snapshot.
+    pub catalog: Arc<CatalogSnapshot>,
 }
 
 impl CommitSection {
@@ -407,7 +411,7 @@ pub struct EngineInner {
     pub(crate) version_horizon: AtomicU64,
     /// The catalog and every table's authority (Phase 8: a catalog lock, not held across row
     /// work).
-    pub(crate) store: RwLock<Store>,
+    pub(crate) catalog: root::RootCell<CatalogSnapshot>,
     /// Lock wait and hold statistics (ADR 0019), shared with authorities, the registry and
     /// subscriptions.
     pub(crate) locks: std::sync::Arc<locks::LockStats>,
@@ -465,9 +469,10 @@ impl EngineInner {
         &self.recovery
     }
 
-    /// Read-locks the store, timed (ADR 0019).
-    pub(crate) fn store_read(&self) -> locks::Timed<'_, crate::sync::RwLockReadGuard<'_, Store>> {
-        self.locks.read(&self.store, LockClass::Store)
+    /// The current catalog snapshot (one root-cell load, `LockClass::Catalog`, ADR 0019: no
+    /// work). In a commit section, the section's copy is the same snapshot.
+    pub(crate) fn catalog_snapshot(&self) -> Arc<CatalogSnapshot> {
+        self.catalog.load(&self.locks)
     }
 
     /// Locks the commit section, timed, without draining; `None` if the mutex is poisoned.
@@ -586,18 +591,18 @@ impl EngineInner {
         // Only an authority (or publication) failure poisons; representation applies catch
         // their own unwinds (ADR 0016).
         let _poison = crate::synchronous::PoisonOnUnwind(&self.poisoned);
-        store::apply_and_publish(
-            &self.locks,
-            &self.store,
+        // The section's copy of the catalog (no catalog lock in the publish step).
+        let catalog = section.catalog.clone();
+        catalog::publish(
             &self.visible_ts,
             commit_ts,
-            |store| {
+            || {
                 assert!(
                     self.config.test.inject_authority_panic != Some(commit_ts),
                     "injected authority panic"
                 );
                 if let Record::Commit(c) = &record {
-                    store.apply_commit(c, &prevs);
+                    catalog.apply_commit(c, &prevs);
                 }
             },
             || {
@@ -911,14 +916,14 @@ impl EngineInner {
         &*self.config.clock
     }
 
-    /// A table, if it exists (store lock released on return).
+    /// A table, if it exists (one catalog snapshot load).
     pub(crate) fn table(&self, table: TableId) -> Option<std::sync::Arc<Table>> {
-        self.store_read().tables.get(&table).cloned()
+        self.catalog_snapshot().tables.get(&table).cloned()
     }
 
-    /// Every table (store lock released on return).
+    /// Every table (one catalog snapshot load).
     pub(crate) fn tables(&self) -> Vec<std::sync::Arc<Table>> {
-        self.store_read().tables.values().cloned().collect()
+        self.catalog_snapshot().tables.values().cloned().collect()
     }
 }
 

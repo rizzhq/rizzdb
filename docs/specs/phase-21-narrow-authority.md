@@ -864,7 +864,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry `Work-Item: ph
 | 1b | LSM implementation of the traits (method moves from `impl Authority for LsmAuthority`); `Authority` deleted | Full DoD incl. `NEXDB_LSM_TINY` | 1a | Implemented | 3460305 |
 | 1c | `FaultyAuthority` on `TableReader`, `ApplySink`, `Gc`, `DurableComponent` (`Table::with_faults`); `TableProbe` and the `// probe:` marker check with its fixture | `read_errors.rs` unchanged and green; check-disallowed fixture fires | 1b | Implemented | 3e9f1de |
 | 2 | `lsm_tables` removal: `TableStorage`, `LsmProbe`; every [bypass site](#every-lsm_tables-bypass-and-its-replacement) switched, recovery included | Exit 2 (`rg` checks); storage tasks, stalls and help tests unchanged | 1c | Implemented | 5ed164d |
-| 3 | Catalog snapshot: `CatalogSnapshot` in a `RootCell`, the section's copy, construction after recovery, `Txn` holds its snapshot, sequence-step schema check on `section.catalog`, `Table::last_mutation`, `Store` and `LockClass::Store` deleted | Exit 4; loom DDL model; `SchemaChanged` after `ALTER`-after-`begin` test; work-bound class list | 2 | Pending | |
+| 3 | Catalog snapshot: `CatalogSnapshot` in a `RootCell`, the section's copy, construction after recovery, `Txn` holds its snapshot, sequence-step schema check on `section.catalog`, `Table::last_mutation`, `Store` and `LockClass::Store` deleted | Exit 4; loom DDL model; `SchemaChanged` after `ALTER`-after-`begin` test; work-bound class list | 2 | Implemented | |
 | 4a | Touched-only table apply: `Pending.tables`, `chunk_by` apply, non-empty `apply` assert, no DDL apply, coverage `[lower, visible_ts]`, `Txn::guarded` upper assert, `freeze(at)`, `schema_changed` at `ts`, `begin_checkpoint` `<=`, `latest` at `applied_through` | Exit 3 (table applies); P1–P3, P5–P7 tests (apply count, freeze points); loom P2 | 3 | Pending | |
 | 4b | Touched-only representations: dense `SyncSet::advance` deleted, `RepShared::covered` without `read_ts ≤ applied`, reader order, loom models adapted | Exit 3 (writer calls with indexed tables); P1a; projection and index loom models | 4a | Pending | |
 | 4c | Recovery on `Table` (`chunk_by`, `applied_through` reads); crash-loop driver with multi-table transactions and a cold table; cold-table WAL test | Crash-loop campaign 200 seeds × storage × sync/50 % async (exit 8); cold-table WAL test | 4b | Pending | |
@@ -959,6 +959,29 @@ Clarifications made during implementation (added by implementation commits).
     by forwarding to the wrapped reader after `check_read()` (and check it before every
     `next_chunk` of the returned cursor, as `FaultyScan` does), so `read_errors.rs` keeps
     failing every read path.
+13. **Item 3: `store.rs` becomes `catalog.rs`.** `CatalogSnapshot` keeps the old `Store`'s
+    interface: `catalog`, `tables`, `table(t)`, `add_table` (on the next snapshot) and
+    `apply_commit`. `catalog::publish(visible, ts, apply, before_publish)` is the publish
+    step's order (apply, representations and stream, `visible_ts`). `catalog::swap_for_ddl`
+    advances the current tables and then sets the section's copy and the cell. After it,
+    `EngineInner::publish_ddl` runs `before_publish` (`schema_changed`, representation maps,
+    stream) and stores `visible_ts`. It returns the previous snapshot, which each DDL drops
+    after its section. Until item 4a the DDL still advances every table (`apply_ddl`) and the
+    commit apply stays dense: the coverage upper bound is still `applied_through`. Item 4a
+    deletes both. The loom models (`catalog.rs`) run on the cell with the same functions.
+14. **Item 3: readers.** `Txn::new` loads the snapshot after the pin's `visible_ts`, and
+    every catalog read of the `Txn` (`resolve`, `authority_of`, `conformer`, the index and
+    projection queries, `prepare`'s key extraction) uses it. The sequence step's
+    `SchemaChanged` check reads `section.catalog`. The new test
+    `schema_evolution::a_put_after_an_add_after_begin_fails_on_every_storage` covers it.
+    Engine accessors (`table`, `tables`, `storage_*`, stats) load the cell once per call
+    (`EngineInner::catalog_snapshot`). The checkpoint capture reads `section.catalog`.
+15. **Item 3: lock classes.** `LockClass::Catalog` takes `Store`'s place in `LockClass::ALL`
+    (still 9 classes) and has rank `ROOT`. Rank 5 is left unused rather than renumbering the
+    others. `lock_manifest` asserts that neither the commit mutex nor a table lock is held.
+    `work_bound::every_hold_outside_the_commit_section_is_bounded` asserts that the catalog
+    class is taken and reports no work. `Table::last_mutation` (an `AtomicU64`, raised with
+    `fetch_max` by `Table::note_mutation`) replaces `Store::last_mutation`.
 
 ## Review log
 

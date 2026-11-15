@@ -6,12 +6,39 @@ use nexdb_core::{
 };
 use nexdb_log::{CatalogChange, CatalogRecord, Record};
 
+use crate::catalog::{CatalogEntry, CatalogSnapshot, IndexEntry, ProjectionEntry};
 use crate::open::lsm_unsupported;
-use crate::store::{CatalogEntry, IndexEntry, ProjectionEntry, apply_ddl_and_publish};
 use crate::sync::{Arc, Ordering, write};
 use crate::{EngineInner, RepId, RowStorage, anatomy, index, projection, synchronous};
 
 impl EngineInner {
+    /// Publishes a DDL commit in its drained section (Phase 21 spec, "Catalog snapshot"): the
+    /// next snapshot is the section's with `change` applied (catalog vectors cloned, every
+    /// `Arc<Table>` shared); the section's copy and the cell take it; `before_publish` runs
+    /// (`schema_changed`, representation maps, the commit stream); then `visible_ts` is
+    /// published. Returns the previous snapshot: the caller drops it after the section.
+    #[must_use]
+    fn publish_ddl(
+        &self,
+        section: &mut crate::CommitGuard<'_>,
+        commit_ts: Timestamp,
+        change: impl FnOnce(&mut CatalogSnapshot),
+        before_publish: impl FnOnce(&mut crate::CommitGuard<'_>),
+    ) -> Arc<CatalogSnapshot> {
+        let mut next = (*section.catalog).clone();
+        change(&mut next);
+        let previous = crate::catalog::swap_for_ddl(
+            &self.locks,
+            &self.catalog,
+            &mut section.catalog,
+            next,
+            commit_ts,
+        );
+        before_publish(section);
+        self.visible_ts.store(commit_ts.get(), Ordering::Release);
+        previous
+    }
+
     /// Appends a DDL record durably in a drained section (append and sync: DDL drains, ADR
     /// 0023 scope), then lets the watermarks follow the WAL. An unknown outcome poisons.
     fn ddl_append(
@@ -48,9 +75,9 @@ impl EngineInner {
         if self.poisoned.load(Ordering::Acquire) {
             return Err(Error::Poisoned);
         }
-        // One store read for the id, version and name check (the commit lock keeps them stable).
+        // The section's snapshot for the id, version and name check (stable: DDL drains).
         let (def, version) = {
-            let store = self.store_read();
+            let store = section.catalog.clone();
             let id = TableId::new(u32::try_from(store.catalog.table_count()).map_err(|_| {
                 Error::InvalidSchema {
                     message: "too many tables".to_owned(),
@@ -118,13 +145,11 @@ impl EngineInner {
             storage.start_storage();
         }
         let _poison = synchronous::PoisonOnUnwind(&self.poisoned);
-        apply_ddl_and_publish(
-            &self.locks,
-            &self.store,
-            &self.visible_ts,
+        let previous = self.publish_ddl(
+            &mut section,
             commit_ts,
-            |store| {
-                store.add_table(
+            |next| {
+                next.add_table(
                     CatalogEntry {
                         commit_ts,
                         version,
@@ -133,12 +158,13 @@ impl EngineInner {
                     table,
                 );
             },
-            || {
+            |section| {
                 section.sync.advance(commit_ts);
                 section.publish(&published);
             },
         );
         drop(section);
+        drop(previous);
         if is_lsm {
             self.spawn_storage_task(id);
         }
@@ -160,7 +186,7 @@ impl EngineInner {
             return Err(Error::Poisoned);
         }
         let (def, version) = {
-            let store = self.store_read();
+            let store = section.catalog.clone();
             let latest = store.catalog.latest_catalog_version();
             let table_def = store.catalog.table_def(latest, table)?;
             let id = ProjectionId::new(u32::try_from(store.catalog.projections.len()).map_err(
@@ -195,8 +221,8 @@ impl EngineInner {
         let id = def.id;
         let state = projection::ProjectionShared::new(
             def.clone(),
-            &self
-                .store_read()
+            &section
+                .catalog
                 .catalog
                 .table_def(version, def.table)
                 .cloned()
@@ -209,19 +235,17 @@ impl EngineInner {
         });
         section.push_history(&published);
         let _poison = synchronous::PoisonOnUnwind(&self.poisoned);
-        apply_ddl_and_publish(
-            &self.locks,
-            &self.store,
-            &self.visible_ts,
+        let previous = self.publish_ddl(
+            &mut section,
             commit_ts,
-            |store| {
-                store.catalog.add_projection(ProjectionEntry {
+            |next| {
+                next.catalog.add_projection(ProjectionEntry {
                     commit_ts,
                     version,
                     def,
-                })
+                });
             },
-            || {
+            |section| {
                 // Inserted before publication, so a snapshot that sees the projection finds it.
                 write(&self.projections).insert(id, std::sync::Arc::new(state));
                 section.sync.advance(commit_ts);
@@ -229,6 +253,7 @@ impl EngineInner {
             },
         );
         drop(section);
+        drop(previous);
         self.add_rep(RepId::Projection(id));
         self.spawn_task(RepId::Projection(id));
         Ok((id, commit_ts))
@@ -296,7 +321,7 @@ impl EngineInner {
         }
         let commit_ts = section.durable.meta().visible_ts.next();
         let (def, version, table_handle) = {
-            let store = self.store_read();
+            let store = section.catalog.clone();
             let latest = store.catalog.latest_catalog_version();
             let current = store.catalog.table_def(latest, table)?;
             if matches!(&change, nexdb_core::SchemaChange::AddColumn { .. })
@@ -340,25 +365,24 @@ impl EngineInner {
         section.push_history(&record);
         let _poison = synchronous::PoisonOnUnwind(&self.poisoned);
         let published = def.clone();
-        apply_ddl_and_publish(
-            &self.locks,
-            &self.store,
-            &self.visible_ts,
+        let previous = self.publish_ddl(
+            &mut section,
             commit_ts,
-            |store| {
-                store.catalog.add_table(CatalogEntry {
+            |next| {
+                next.catalog.add_table(CatalogEntry {
                     commit_ts,
                     version,
                     def: published,
                 });
             },
-            || {
+            |section| {
                 table_handle.sink.schema_changed(&def, commit_ts);
                 section.sync.advance(commit_ts);
                 section.publish(&record);
             },
         );
         drop(section);
+        drop(previous);
         Ok((def, commit_ts))
     }
 
@@ -377,7 +401,7 @@ impl EngineInner {
             return Err(Error::Poisoned);
         }
         let (def, version, default) = {
-            let store = self.store_read();
+            let store = section.catalog.clone();
             let latest = store.catalog.latest_catalog_version();
             let table_def = store.catalog.table_def(latest, table)?;
             let id = IndexId::new(u32::try_from(store.catalog.indexes.len()).map_err(|_| {
@@ -409,19 +433,17 @@ impl EngineInner {
         let id = def.id;
         let shared = index::IndexShared::new(def.clone(), default);
         let _poison = synchronous::PoisonOnUnwind(&self.poisoned);
-        apply_ddl_and_publish(
-            &self.locks,
-            &self.store,
-            &self.visible_ts,
+        let previous = self.publish_ddl(
+            &mut section,
             commit_ts,
-            |store| {
-                store.catalog.add_index(IndexEntry {
+            |next| {
+                next.catalog.add_index(IndexEntry {
                     commit_ts,
                     version,
                     def,
-                })
+                });
             },
-            || {
+            |section| {
                 // Inserted before publication, so a snapshot that sees the index finds it.
                 write(&self.indexes).insert(id, Arc::new(shared));
                 section.sync.advance(commit_ts);
@@ -429,6 +451,7 @@ impl EngineInner {
             },
         );
         drop(section);
+        drop(previous);
         self.add_rep(RepId::Index(id));
         self.spawn_task(RepId::Index(id));
         Ok((id, commit_ts))

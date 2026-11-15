@@ -15,8 +15,8 @@ use crate::authority::{
     RetainedBatch, RetainedValues, TableComponent, assert_outside_commit_section, retained_cost,
     write_full_state,
 };
+use crate::catalog::{GcStats, PruneStep};
 use crate::locks::{LockClass, LockStats, WORK_BOUND};
-use crate::store::{GcStats, PruneStep};
 use crate::sync::{AtomicU64, Ordering, RwLock};
 use crate::table::{ApplySink, DurableComponent, Gc, TableProbe, TableReader, latest_rows};
 

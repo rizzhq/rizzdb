@@ -52,7 +52,7 @@ pub enum CommitPhase {
     WalSync,
     /// Recording the commit's rows and keys in the recent-change table.
     Record,
-    /// The authority apply (the store read lock included).
+    /// The table applies of the publish step.
     Authority,
     /// The synchronous representations' apply.
     SyncApply,

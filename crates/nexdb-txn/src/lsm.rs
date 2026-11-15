@@ -55,10 +55,10 @@ use crate::authority::{
     Applied, CheckpointTicket, ComponentEdit, ComponentFiles, RetainedBatch, RetainedValues,
     TableComponent, assert_outside_commit_section, lock_manifest, retained_cost,
 };
+use crate::catalog::{GcStats, PruneStep};
 use crate::clock::{Clock, MonoTime};
 use crate::locks::{LockClass, LockStats, WORK_BOUND, rank};
 use crate::storage::{StorageCounters, StorageProgress};
-use crate::store::{GcStats, PruneStep};
 use crate::sync::{AtomicBool, AtomicU64, Mutex, Ordering};
 use crate::table::{ApplySink, DurableComponent, Gc, TableProbe, TableReader};
 

@@ -1834,7 +1834,7 @@ impl Txn<'_> {
     /// Resolves and validates an index query: index in the snapshot's catalog, then the value
     /// type (`Null` is a mismatch). The scan references perform the same checks.
     fn index_query(&self, i: IndexId, value: Option<&Value>) -> Result<IndexDef> {
-        let store = self.engine.store_read();
+        let store = &*self.catalog;
         let def = store
             .catalog
             .index_def(self.snapshot.catalog_version, i)?
@@ -2982,8 +2982,8 @@ mod tests {
 #[allow(clippy::unwrap_used)]
 pub(crate) mod loom_tests {
     use super::*;
+    use crate::catalog::{CatalogEntry, CatalogSnapshot};
     use crate::reference::RefAuthority;
-    use crate::store::{CatalogEntry, Store};
     use crate::sync::{AtomicU64, Mutex, lock};
     use nexdb_core::{CatalogVersion, ColumnDef, ColumnId, DataType, TableDef, TxnId};
     use nexdb_log::CommitRecord;
@@ -3004,11 +3004,11 @@ pub(crate) mod loom_tests {
         }
     }
 
-    /// A modelled engine around one index: the store (authorities synchronize internally),
+    /// A modelled engine around one index: the catalog snapshot (tables synchronize internally),
     /// the commit section holding the index writer (a loom mutex), `visible_ts`, and the
     /// index's shared state.
     pub(crate) struct Model {
-        pub store: Store,
+        pub store: CatalogSnapshot,
         pub section: Mutex<IndexWriter>,
         pub visible: AtomicU64,
         pub shared: Arc<IndexShared>,
@@ -3098,7 +3098,7 @@ pub(crate) mod loom_tests {
             storage: Default::default(),
             evolution: Default::default(),
         };
-        let mut store = Store::default();
+        let mut store = CatalogSnapshot::default();
         let authority = std::sync::Arc::new(crate::Table::new(
             T,
             std::sync::Arc::new(RefAuthority::new(

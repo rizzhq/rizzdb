@@ -375,6 +375,7 @@ impl crate::Table {
             gc: faulty,
             probe: self.probe, // probe: the probe is not wrapped (it reads no faults)
             storage: self.storage,
+            last_mutation: self.last_mutation,
         }
     }
 }
@@ -386,7 +387,7 @@ mod faulty {
     use crate::authority::{
         Applied, CheckpointTicket, ComponentEdit, ComponentFiles, RetainedBatch, TableComponent,
     };
-    use crate::store::PruneStep;
+    use crate::catalog::PruneStep;
     use crate::table::{ApplySink, DurableComponent, Gc, TableReader};
 
     /// A columnar scan whose every chunk checks the read fault (Phase 15).

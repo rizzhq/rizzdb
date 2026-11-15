@@ -104,10 +104,9 @@ pub mod rank {
     pub const MAINTENANCE: u8 = 3;
     /// The commit mutex.
     pub const COMMIT: u8 = 4;
-    /// The store lock.
-    pub const STORE: u8 = 5;
-    /// The manifest mutex (`EngineInner::manifest`): never taken while a commit, store or
-    /// authority lock is held.
+    /// The manifest mutex (`EngineInner::manifest`): never taken while a commit or authority
+    /// lock is held. (Rank 5 was the store lock, replaced by the catalog root cell in Phase
+    /// 21.)
     pub const MANIFEST: u8 = 6;
     /// An authority's lock (and its component cell).
     pub const AUTHORITY: u8 = 7;
@@ -126,7 +125,7 @@ impl LockClass {
     pub fn rank(self) -> u8 {
         match self {
             LockClass::Commit => rank::COMMIT,
-            LockClass::Store => rank::STORE,
+            LockClass::Catalog => rank::ROOT,
             LockClass::Authority => rank::AUTHORITY,
             LockClass::Projection | LockClass::Index => rank::ROOT,
             LockClass::Registry | LockClass::Subscription | LockClass::Durability => rank::LEAF,
@@ -214,8 +213,9 @@ pub const BUCKETS: usize = 32;
 pub enum LockClass {
     /// The commit mutex (the commit section).
     Commit,
-    /// The store lock (catalog and authority map).
-    Store,
+    /// The catalog root cell (Phase 21, P2 decision log row 8): one `Arc` clone or swap, no
+    /// work; no storage lock is taken under it.
+    Catalog,
     /// An authority's internal lock.
     Authority,
     /// A projection's state lock (the projection map is not timed).
@@ -239,7 +239,7 @@ impl LockClass {
     /// Every class, in declaration order.
     pub const ALL: [LockClass; 9] = [
         LockClass::Commit,
-        LockClass::Store,
+        LockClass::Catalog,
         LockClass::Authority,
         LockClass::Projection,
         LockClass::Index,
@@ -696,14 +696,14 @@ mod tests {
             **g = 2;
             g.work(7);
         }
-        assert_eq!(**on.read(&l, LockClass::Store), 2);
+        assert_eq!(**on.read(&l, LockClass::Catalog), 2);
         let snap: std::collections::BTreeMap<_, _> = on.snapshot().into_iter().collect();
         assert_eq!(snap[&LockClass::Index].count, 1);
         assert_eq!(snap[&LockClass::Index].max_work, 7);
-        assert_eq!(snap[&LockClass::Store].count, 1);
+        assert_eq!(snap[&LockClass::Catalog].count, 1);
         assert_eq!(snap[&LockClass::Commit].count, 0);
         let off = LockStats::new(false);
-        drop(off.read(&l, LockClass::Store));
+        drop(off.read(&l, LockClass::Catalog));
         assert!(off.snapshot().iter().all(|(_, s)| s.count == 0));
     }
 }
