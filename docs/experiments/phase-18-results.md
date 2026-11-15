@@ -69,8 +69,8 @@ Findings:
 
 | Operation | Emulation | Phase that removes it |
 | --- | --- | --- |
-| checkout | composite key `(order, line)` as `order * 8 + line`; stock decrement rewrites the whole product row | 22 (composite PK), 21 (partial update) |
-| price_stock | full-row update of the product | 21 |
+| checkout | composite key `(order, line)` as `order * 8 + line`; stock decrement rewrites the whole product row | 22 (composite PK and partial-column updates) |
+| price_stock | full-row update of the product | 22 (partial-column updates) |
 | facet | no filtered facet counts, no index intersection: one index lookup on the more selective filter, the other filter and all counts in the client | 24 |
 | history | no range index on (customer, created): equality lookup, client sort | 23 |
 | analytics | no expressions in aggregates: SUM over a stored `amount = qty * price` column | P3 (query engine) |
