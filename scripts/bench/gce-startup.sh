@@ -60,6 +60,17 @@ suite_commit() {
     --rate "$(half_rate eshop-nvme)"
 }
 
+# Phase 21 (exits 5 and 7): the LSM read path and the CPU baseline on SimVfs (decision log
+# row 4), the e-shop and the analytics comparison on NVMe. Three runs before item 1a and three
+# after item 9; criteria compare medians.
+suite_reads() {
+  run_cmd lsm-reads "$BIN/nexdb-experiment" lsm-reads --rows 1000000 --ops 20000
+  run_cmd latency-lsm "$BIN/nexdb-experiment" latency --seconds 60 --storage lsm
+  run_cmd eshop-nvme "$BIN/nexdb-experiment" eshop --dir /mnt/nvme/eshop
+  run_cmd eshop-analytics "$BIN/nexdb-experiment" eshop-analytics --dir /mnt/nvme/analytics \
+    --lines "${NEXDB_LINES:-10000000}" --csv /mnt/nvme/lines.csv
+}
+
 suite_analytics() {
   run_cmd eshop-analytics "$BIN/nexdb-experiment" eshop-analytics --dir /mnt/nvme/analytics \
     --lines "${NEXDB_LINES:-10000000}" --csv /mnt/nvme/lines.csv
