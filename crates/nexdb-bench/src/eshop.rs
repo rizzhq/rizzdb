@@ -831,6 +831,12 @@ pub struct EshopReport {
     /// Largest dirty-set length seen per facet index during the window (sampled each
     /// second): rows a write marked for re-check (P2 exit criterion 3's baseline).
     pub facet_dirty_max: [u64; 6],
+    /// WAL frame bytes appended per committed write transaction over the measured window
+    /// (`Engine::wal_appended_bytes`; Phase 22 exit 5).
+    pub wal_bytes_per_commit: f64,
+    /// Rows that entered each facet index's dirty set during the measured window
+    /// (`Engine::index_dirty_inserts`; Phase 22 exit 6).
+    pub facet_dirty_inserts: [u64; 6],
     /// Index and projection memory at the end (`Engine::representation_bytes`).
     pub representation_bytes: String,
 }
@@ -920,6 +926,9 @@ pub fn run(engine: &Engine, s: &Eshop, opts: &EshopOpts) -> EshopReport {
     let mut window = Duration::ZERO;
     let mut commits_measured = 0;
     let mut dirty = [0_u64; 6];
+    let mut wal = [0_u64; 2];
+    let mut dirty_inserts = [[0_u64; 6]; 2];
+    let facet_inserts = || s.facet.map(|i| engine.index_dirty_inserts(i).unwrap_or(0));
     std::thread::scope(|scope| {
         let mut handles = Vec::new();
         for c in 0..opts.clients {
@@ -1022,6 +1031,8 @@ pub fn run(engine: &Engine, s: &Eshop, opts: &EshopOpts) -> EshopReport {
         }
         let c0 = commits.load(Ordering::Relaxed);
         bytes[0] = write_bytes();
+        wal[0] = engine.wal_appended_bytes();
+        dirty_inserts[0] = facet_inserts();
         let t0 = Instant::now();
         measuring.store(true, Ordering::Relaxed);
         if opts.ops.is_none() {
@@ -1038,6 +1049,8 @@ pub fn run(engine: &Engine, s: &Eshop, opts: &EshopOpts) -> EshopReport {
         measuring.store(false, Ordering::Relaxed);
         window = t0.elapsed();
         bytes[1] = write_bytes();
+        wal[1] = engine.wal_appended_bytes();
+        dirty_inserts[1] = facet_inserts();
         commits_measured = commits.load(Ordering::Relaxed) - c0;
         if opts.ops.is_none() {
             stop.store(true, Ordering::Relaxed);
@@ -1050,6 +1063,9 @@ pub fn run(engine: &Engine, s: &Eshop, opts: &EshopOpts) -> EshopReport {
     let mut report = EshopReport {
         seconds: secs,
         facet_dirty_max: dirty,
+        facet_dirty_inserts: std::array::from_fn(|k| {
+            dirty_inserts[1][k].saturating_sub(dirty_inserts[0][k])
+        }),
         representation_bytes: format!("{:?}", engine.representation_bytes()),
         ..EshopReport::default()
     };
@@ -1076,6 +1092,11 @@ pub fn run(engine: &Engine, s: &Eshop, opts: &EshopOpts) -> EshopReport {
             0.0
         } else {
             bytes[1].saturating_sub(bytes[0]) as f64 / commits_measured as f64
+        };
+        report.wal_bytes_per_commit = if commits_measured == 0 {
+            0.0
+        } else {
+            wal[1].saturating_sub(wal[0]) as f64 / commits_measured as f64
         };
     }
     report
@@ -1131,6 +1152,12 @@ pub fn render(report: &EshopReport, load: Duration) -> String {
         out,
         "facet dirty max (brand, category, color, size, material, price_band): {:?}",
         report.facet_dirty_max
+    );
+    let _ = writeln!(out, "wal bytes/commit: {:.0}", report.wal_bytes_per_commit);
+    let _ = writeln!(
+        out,
+        "facet dirty inserts (brand, category, color, size, material, price_band): {:?}",
+        report.facet_dirty_inserts
     );
     let _ = writeln!(out, "representations: {}", report.representation_bytes);
     let _ = writeln!(

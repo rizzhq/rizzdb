@@ -108,6 +108,17 @@ impl EngineInner {
         Some(root.dirty.len())
     }
 
+    /// **Measurement only:** rows that entered an index's dirty set D since it was registered,
+    /// rebuilds and handover catch-up included (`None`: no such index; Phase 22 item 0, exit 6).
+    #[doc(hidden)]
+    pub fn index_dirty_inserts(&self, i: IndexId) -> Option<u64> {
+        Some(
+            self.index_state(i)?
+                .dirty_inserts
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
     /// Run-wide index counters.
     pub fn index_stats(&self) -> &IndexStats {
         &self.index_stats
