@@ -345,6 +345,17 @@ with the conservative option chosen:
    `SimVfs`, whose files live in memory — **and** a background executor prepares spares),
    `On` or `Off`. `commit-disk` sets `On` with `--preallocate`, else `Off`, so the suite keeps
    measuring both. `process_kill` (real files, an executor for LSM) now runs preallocated.
+   **Disk cost of `Auto`:** a `StdVfs` database with an executor holds its current segment
+   and one spare at full size from the start: 2 × `segment_size` of zeros, 128 MiB with the
+   default 64 MiB segments (2 × 16 MiB when LSM tables cap the segment at the default 256 MiB
+   memory budget), plus every not yet deleted older segment at full size.
+   **Code review of 8b33d43:** a failing spare creation removes its file at once (tolerantly)
+   and backs off (it skips 2^k − 1 calls after the k-th consecutive failure, and makes no spare
+   after `MAX_SPARE_FAILURES` = 8; rollovers then create segments inline); a failed rename of a
+   spare drops it and the rollover falls back to the inline creation instead of failing the
+   WAL; leftover spares are removed tolerantly at writer creation; the LSM preallocated crash
+   loops run 16 seeds with the per-storage checks restored; the startup script's empty
+   `extra` array expands safely under `set -u`.
 5. **Local check** (`commit-disk --seconds 60 --paced-seconds 10`, developer VM, not
    authoritative): with the executor and spares, no commit ≥ 100 ms in any run of either
    variant (maxima 57 ms without, 40 ms with preallocation), no LSM stall, 30 rollovers onto

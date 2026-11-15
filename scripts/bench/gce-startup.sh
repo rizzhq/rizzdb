@@ -100,7 +100,7 @@ fio_disk() {
     echo "fio-$tag: fio 4 KiB write + fdatasync 30 s on /mnt/$d ${extra[*]}"; return 0
   fi
   fio --name="fsync-$tag" --directory="/mnt/$d" --rw=write --bs=4k --size=256m --fdatasync=1 \
-      --ioengine=sync --runtime=30 --time_based "${extra[@]}" --output-format=json \
+      --ioengine=sync --runtime=30 --time_based ${extra[@]+"${extra[@]}"} --output-format=json \
       > "$OUT/fio-$tag.json" || true
   rm -f "/mnt/$d"/fsync-"$tag"*
   local p50
