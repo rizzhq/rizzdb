@@ -113,17 +113,17 @@ struct Pinned {
     torn: bool,
 }
 
-/// Reference storage: seed 41 tears a group, loses an `Async` suffix, checkpoints (Phase 21
-/// item 4c, the driver's multi-table transactions and cold table, moved them: 41, 91 and 102
-/// of 0–102 tear; seed 25 tore before).
+/// Reference storage: seed 3 tears a group, loses an `Async` suffix, checkpoints (Phase 21
+/// item 4c, the driver's multi-table transactions, cold table and side index, moved them: 3,
+/// 4, 21, 33, 35, 37, 79 of 0–150 qualify, `release-checked` search; seed 25 tore before).
 const PIN_REFERENCE: Pinned = Pinned {
-    seed: 41,
+    seed: 3,
     torn: true,
 };
-/// Reference storage, preallocated: seed 4 tears (inside the zeros' sectors), loses,
-/// checkpoints (Phase 21 item 4c: 4, 6, 21, 25 of 0–25; seed 0 tore before).
+/// Reference storage, preallocated: seed 18 tears (inside the zeros' sectors), loses,
+/// checkpoints (Phase 21 item 4c: 18, 25, 53 and six more of 0–100; seed 0 tore before).
 const PIN_REFERENCE_PREALLOCATED: Pinned = Pinned {
-    seed: 4,
+    seed: 18,
     torn: true,
 };
 /// LSM storage: no seed of 0–39 tears a group (freezes drain often, so unsynced groups are
@@ -132,8 +132,9 @@ const PIN_LSM: Pinned = Pinned {
     seed: 5,
     torn: false,
 };
-/// LSM storage, preallocated: seed 33 tears, loses, checkpoints (Phase 21 item 4c: 33, 44,
-/// 53, 55 of 0–60, release-checked search; seed 16 tore before; seed 5 above still qualifies).
+/// LSM storage, preallocated: seed 33 tears, loses, checkpoints (Phase 21 item 4c: 18, 29, 33,
+/// 51, 60 of 0–80, `release-checked` search with the side index; seed 16 tore before; seed 5
+/// above still qualifies).
 const PIN_LSM_PREALLOCATED: Pinned = Pinned {
     seed: 33,
     torn: true,

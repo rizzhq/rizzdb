@@ -122,12 +122,13 @@ impl IndexShared {
         }
     }
 
-    /// `[lower, visible]` while `Attached` with a live root, else `None` (`visible`: a
-    /// `visible_ts` the caller loaded first; Phase 21 P1a).
+    /// `[lower, visible]` while `Attached` with a live root and `lower ≤ visible`, else `None`
+    /// (`visible`: a `visible_ts` the caller loaded first; Phase 21 P1a).
     pub fn coverage(&self, locks: &LockStats, visible: Timestamp) -> Option<SnapshotInterval> {
         let root = self.rep.root.load(locks);
         match (&*root, self.rep.lifecycle()) {
-            (Root::Live(r), Lifecycle::Attached) => Some(SnapshotInterval {
+            // Never inverted: `None` while the lower bound is above `visible`.
+            (Root::Live(r), Lifecycle::Attached) if r.lower <= visible => Some(SnapshotInterval {
                 lower: r.lower,
                 upper: visible,
             }),
@@ -1524,6 +1525,7 @@ impl SyncBuild for IndexBuild {
         // one chunk; no collected row set).
         let mut after = None;
         loop {
+            engine.debug_assert_readable(tb);
             let chunk = authority.scan_chunk(tb, after, engine.work_batch())?;
             for (id, _, row) in &chunk.rows {
                 debug_assert_eq!(id.partition_id, PartitionId::ZERO);

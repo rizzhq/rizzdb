@@ -15,10 +15,11 @@
 //!
 //! Phase 21 (ADR 0024: a commit applies only to the tables it touches): besides `items`, the
 //! database has a hot side table that about a third of the driver's commits also write (a
-//! multi-table transaction, one row keyed by the commit's timestamp), and a cold table
-//! written once at setup and never again. Every recovery checks both: the side table holds
-//! exactly the side rows of the recovered prefix, the cold table its one row; the install
-//! and checkpoint content checks compare every table.
+//! multi-table transaction, one row keyed by the commit's timestamp), with an index of its
+//! own, and a cold table written once at setup and never again. Every recovery checks both:
+//! the side table holds exactly the side rows of the recovered prefix (keys and values), its
+//! index answers like them, the cold table holds its one row; the install and checkpoint
+//! content checks compare every table.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -266,53 +267,93 @@ fn small_table(name: &str) -> nexdb_core::TableDefInput {
     }
 }
 
-/// Creates the side and cold tables and writes the cold table's only row (Phase 21).
-fn setup_side_tables(engine: &Engine) -> (nexdb_core::TableId, nexdb_core::TableId) {
+/// The side and cold tables and the side table's index (Phase 21).
+#[derive(Clone, Copy)]
+struct SideTables {
+    side: nexdb_core::TableId,
+    cold: nexdb_core::TableId,
+    side_index: nexdb_core::IndexId,
+}
+
+/// Values of the side table's indexed column `v`: the key modulo this.
+const SIDE_VALUES: i64 = 7;
+
+/// The side table's row of `key` (written by the commit at timestamp `key`).
+fn side_row(key: i64) -> nexdb_core::Row {
+    nexdb_core::Row::new(vec![Value::Int64(key), Value::Int64(key % SIDE_VALUES)])
+}
+
+/// Creates the side and cold tables and the side index, and writes the cold table's only row
+/// (Phase 21).
+fn setup_side_tables(engine: &Engine) -> SideTables {
     let (side, _) = engine
         .create_table(small_table("side"))
         .expect("side table");
     let (cold, _) = engine
         .create_table(small_table("cold"))
         .expect("cold table");
+    let (side_index, _) = engine
+        .create_index("side_v", side, nexdb_core::ColumnId::new(1))
+        .expect("side index");
     let mut tx = engine.begin();
     tx.insert(cold, cold_row()).expect("cold row");
     tx.commit().expect("cold commit");
-    (side, cold)
+    assert!(
+        engine.wait_for_index(side_index, engine.visible_ts(), Duration::from_secs(600)),
+        "side index built"
+    );
+    SideTables {
+        side,
+        cold,
+        side_index,
+    }
 }
 
 fn cold_row() -> nexdb_core::Row {
     nexdb_core::Row::new(vec![Value::Int64(0), Value::Int64(7)])
 }
 
-/// The side table's keys and the cold table's rows after a recovery.
-fn check_side_tables(
-    engine: &Engine,
-    (side, cold): (nexdb_core::TableId, nexdb_core::TableId),
-    side_keys: &BTreeSet<i64>,
-) {
+/// The side table's rows and index, and the cold table's rows, after a recovery.
+fn check_side_tables(engine: &Engine, t: SideTables, side_keys: &BTreeSet<i64>) {
+    let ts = engine.visible_ts();
+    assert!(
+        engine.wait_for_index(t.side_index, ts, Duration::from_secs(60)),
+        "side index rebuilt"
+    );
     let tx = engine.begin();
-    let keys: BTreeSet<i64> = tx
-        .scan(side)
+    let mut rows: Vec<nexdb_core::Row> = tx
+        .scan(t.side)
         .expect("side scan")
-        .iter()
-        .map(|(_, row)| match row.values().first() {
-            Some(Value::Int64(k)) => *k,
-            other => panic!("side key {other:?}"),
-        })
+        .into_iter()
+        .map(|(_, row)| row)
         .collect();
-    assert_eq!(&keys, side_keys, "side table at {}", engine.visible_ts());
+    rows.sort_by(|a, b| a.values()[0].cmp(&b.values()[0]));
+    let expected: Vec<nexdb_core::Row> = side_keys.iter().map(|k| side_row(*k)).collect();
+    assert_eq!(rows, expected, "side table at {ts}");
+    for v in 0..SIDE_VALUES {
+        let found: BTreeSet<i64> = tx
+            .index_lookup(t.side_index, &Value::Int64(v))
+            .expect("side index lookup")
+            .iter()
+            .map(|(_, row)| match row.values().first() {
+                Some(Value::Int64(k)) => *k,
+                other => panic!("side key {other:?}"),
+            })
+            .collect();
+        let want: BTreeSet<i64> = side_keys
+            .iter()
+            .copied()
+            .filter(|k| k % SIDE_VALUES == v)
+            .collect();
+        assert_eq!(found, want, "side index lookup of {v} at {ts}");
+    }
     let rows: Vec<nexdb_core::Row> = tx
-        .scan(cold)
+        .scan(t.cold)
         .expect("cold scan")
         .into_iter()
         .map(|(_, row)| row)
         .collect();
-    assert_eq!(
-        rows,
-        vec![cold_row()],
-        "cold table at {}",
-        engine.visible_ts()
-    );
+    assert_eq!(rows, vec![cold_row()], "cold table at {ts}");
 }
 
 /// What the checkpoint hook committed while a checkpoint read its chunks.
@@ -681,8 +722,7 @@ pub fn crash_loop_durability(
                 .random_bool(0.3)
                 .then(|| i64::try_from(acknowledged.next().get()).expect("timestamp fits i64"));
             if let Some(k) = side_key {
-                let row = nexdb_core::Row::new(vec![Value::Int64(k), Value::Int64(1)]);
-                match tx.insert(side_tables.0, row) {
+                match tx.insert(side_tables.side, side_row(k)) {
                     Ok(_) => {}
                     Err(Error::Io { .. }) if vfs.halted() => break 'run,
                     Err(e) => panic!("side insert: {e:?}"),

@@ -36,10 +36,10 @@ impl EngineInner {
     #[doc(hidden)]
     pub fn lsm_freeze(&self, table: TableId) -> Result<bool> {
         let lsm = self.lsm_storage(table)?;
-        let Some(_section) = self.maintenance_section() else {
+        let Some(section) = self.maintenance_section() else {
             return Err(Error::Poisoned);
         };
-        Ok(lsm.freeze(self.visible_ts()))
+        Ok(lsm.freeze(self.drained_visible_ts(&section)))
     }
 
     /// **Test only:** flushes `table`'s oldest frozen memtable to completion and installs it

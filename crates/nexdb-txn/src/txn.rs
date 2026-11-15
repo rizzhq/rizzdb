@@ -1287,6 +1287,19 @@ impl<'e> Txn<'e> {
         tables: Vec<Arc<Table>>,
     ) -> Result<()> {
         let engine = self.engine;
+        // Review of items 3–4c, finding 5: one handle per table the record mutates, in
+        // `TableId` order (the publish step asserts it per run, here it fails before the WAL).
+        debug_assert!(
+            match &record {
+                Record::Commit(c) => {
+                    let mut ids: Vec<TableId> = c.mutations.iter().map(|m| m.table).collect();
+                    ids.dedup();
+                    ids.len() == tables.len() && ids.iter().zip(&tables).all(|(t, h)| *t == h.id)
+                }
+                Record::Catalog(_) => tables.is_empty(),
+            },
+            "engine bug: the commit's table handles do not match its mutations"
+        );
         let commit_ts = record.commit_ts();
         match section.durable.append(&record) {
             Ok(()) => {}

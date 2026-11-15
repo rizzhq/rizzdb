@@ -508,6 +508,7 @@ pub(crate) mod testing {
                 panic!("{}", crate::synchronous::INJECTED_PANIC);
             }
             let table = engine.table(self.table).expect("table exists");
+            engine.debug_assert_readable(tb);
             let base = crate::table::read_all(&*table.reader, tb, engine.work_batch())?
                 .into_iter()
                 .map(|(id, row)| match row.values()[0] {

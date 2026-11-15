@@ -291,15 +291,18 @@ impl<T: HasLower> RepShared<T> {
 
     /// The current coverage `[lower, visible]`, with `visible` a `visible_ts` the caller
     /// loaded first (same load order as [`RepShared::covered`]); `None` unless the root is
-    /// `Live` and the representation `Attached`. May be empty.
+    /// `Live`, the representation `Attached` and `lower ≤ visible`.
     pub fn coverage(&self, locks: &LockStats, visible: Timestamp) -> Option<SnapshotInterval> {
         let root = self.root.load(locks);
         let lifecycle = self.lifecycle();
         match &*root {
-            Root::Live(live) if lifecycle == Lifecycle::Attached => Some(SnapshotInterval {
-                lower: live.lower(),
-                upper: visible,
-            }),
+            // Not while the lower bound is above `visible` (never an inverted interval).
+            Root::Live(live) if lifecycle == Lifecycle::Attached && live.lower() <= visible => {
+                Some(SnapshotInterval {
+                    lower: live.lower(),
+                    upper: visible,
+                })
+            }
             _ => None,
         }
     }

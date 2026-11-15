@@ -523,6 +523,38 @@ mod loom_tests {
         snapshot
     }
 
+    /// A snapshot with `n` one-column tables created at 0; each of `with_row` holds row
+    /// `100`, committed at 1 (`visible_ts = 1`).
+    fn snapshot_with_rows(n: u32, with_row: &[u32]) -> CatalogSnapshot {
+        let mut snapshot = CatalogSnapshot::default();
+        for t in 0..n {
+            let def = one_column(t);
+            let table = table(&def, 0);
+            snapshot.add_table(
+                CatalogEntry {
+                    commit_ts: Timestamp::ZERO,
+                    version: CatalogVersion::new(u64::from(t) + 1),
+                    def,
+                },
+                table,
+            );
+        }
+        snapshot.apply_test_commit(&CommitRecord {
+            commit_ts: Timestamp::new(1),
+            txn_id: TxnId::new(0),
+            catalog_version: CatalogVersion::new(u64::from(n)),
+            mutations: with_row
+                .iter()
+                .map(|t| RowMutation {
+                    table: TableId::new(*t),
+                    row_id: RowId::new(PartitionId::ZERO, 100),
+                    op: MutationOp::Put(Row::new(vec![Value::Int64(100)])),
+                })
+                .collect(),
+        });
+        snapshot
+    }
+
     /// The engine's catalog cell holding `snapshot`.
     fn cell(snapshot: CatalogSnapshot) -> crate::sync::Arc<RootCell<CatalogSnapshot>> {
         crate::sync::Arc::new(RootCell::new(
@@ -608,7 +640,9 @@ mod loom_tests {
         let mut builder = loom::model::Builder::new();
         builder.preemption_bound = Some(3);
         builder.check(|| {
-            let cell = cell(snapshot_with_tables(3));
+            // Every table holds a row committed at 1: the untouched table's row is read at every
+            // snapshot.
+            let cell = cell(snapshot_with_rows(3, &[0, 1, 2]));
             let visible = crate::sync::Arc::new(AtomicU64::new(1));
             let (c1, v1) = (cell.clone(), visible.clone());
             let writer = loom::thread::spawn(move || {
@@ -619,10 +653,10 @@ mod loom_tests {
             let first = rows_at(&snapshot, 0, read_ts);
             let untouched = rows_at(&snapshot, 2, read_ts);
             let second = rows_at(&snapshot, 1, read_ts);
-            let expected = usize::from(read_ts == Timestamp::new(2));
+            let expected = 1 + usize::from(read_ts == Timestamp::new(2));
             assert_eq!(
                 (first, second, untouched),
-                (expected, expected, 0),
+                (expected, expected, 1),
                 "snapshot {read_ts} sees both tables' parts of commit 2 or neither"
             );
             writer.join().unwrap();
@@ -648,7 +682,8 @@ mod loom_tests {
         let mut builder = loom::model::Builder::new();
         builder.preemption_bound = Some(3);
         builder.check(|| {
-            let cell = cell(snapshot_with_tables(1));
+            // Table 0 holds a row committed at 1, read at every snapshot.
+            let cell = cell(snapshot_with_rows(1, &[0]));
             let visible = crate::sync::Arc::new(AtomicU64::new(1));
             let (c1, v1) = (cell.clone(), visible.clone());
             let writer = loom::thread::spawn(move || {
@@ -677,11 +712,16 @@ mod loom_tests {
                 read_ts == Timestamp::new(2),
                 "snapshot {read_ts} resolves the new table iff it sees the DDL"
             );
-            for t in [Some(TableId::new(0)), found].into_iter().flatten() {
+            assert_eq!(
+                rows_at(&snapshot, 0, read_ts),
+                1,
+                "the old table reads its row at snapshot {read_ts}"
+            );
+            if let Some(t) = found {
                 assert_eq!(
                     rows_at(&snapshot, t.get(), read_ts),
                     0,
-                    "every resolved table reads snapshot {read_ts}"
+                    "the new table is empty"
                 );
             }
             writer.join().unwrap();
@@ -691,7 +731,7 @@ mod loom_tests {
                     .sink
                     .applied_through(),
                 Timestamp::new(1),
-                "DDL applies no table (ADR 0024 decision 3)"
+                "DDL applies no table (ADR 0024 decision 3; the row's commit is 1)"
             );
         });
     }

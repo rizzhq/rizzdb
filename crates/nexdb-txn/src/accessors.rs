@@ -173,11 +173,11 @@ impl EngineInner {
     /// in `(applied_through, visible_ts]` touched has no version there).
     pub fn coverage(&self, table: TableId) -> Option<nexdb_core::SnapshotInterval> {
         // `visible_ts` first: the lower bound only rises, and never above it.
+        // `None` while the table's lower bound is above it: a table created by a DDL whose
+        // snapshot is in the cell but whose `visible_ts` is not published yet.
         let upper = self.visible_ts();
-        Some(nexdb_core::SnapshotInterval {
-            lower: self.table(table)?.reader.lower(),
-            upper,
-        })
+        let lower = self.table(table)?.reader.lower();
+        (lower <= upper).then_some(nexdb_core::SnapshotInterval { lower, upper })
     }
 
     /// Number of live commit-stream subscriptions (tests: cancelled ones are dropped on the next
@@ -259,6 +259,7 @@ impl CheckpointSource for EngineSource<'_> {
             .engine
             .table(table)
             .ok_or(Error::UnknownTable { table })?;
+        self.engine.debug_assert_readable(self.ts);
         t.reader
             .scan_chunk(self.ts, after, self.engine.work_batch())
     }
