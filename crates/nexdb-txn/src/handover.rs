@@ -1260,8 +1260,9 @@ mod loom_tests {
 
     /// Disconnect (`Disconnected`, `Empty`) → rebuild request → commit 3 (without the
     /// representation) → re-attach of a root rebuilt at `Tb = 2` (lower 2, catching up commit
-    /// 3) with the reused `applied` atomic, against readers (`applied`, root, `lifecycle`) at
-    /// 1, 2 and 3 before, between and after each store: every answer is exact from one `Live`
+    /// 3) with the reused `applied` atomic, against readers (`visible_ts`, root, `lifecycle`;
+    /// Phase 21 P1a) at 1, 2 and 3 at or below the `visible_ts` they loaded, before, between
+    /// and after each store: every answer is exact from one `Live`
     /// root, or `NotCovered` (code review of items 1–5b, finding 5: the rebuilt root answers
     /// ts 1 wrongly if asked). Checked by hand: fails when `covered()` ignores the root's lower
     /// bound, or with `applied` stored before the root at attach once the disconnect and the
@@ -1275,21 +1276,27 @@ mod loom_tests {
         builder.check(|| {
             let locks = LockStats::default();
             let shared = shared();
+            let visible = Arc::new(AtomicU64::new(1));
             // Attached with commit 1.
             drop(shared.attach(&locks, live(1), Timestamp::new(1)));
-            let s = shared.clone();
+            let (s, v) = (shared.clone(), visible.clone());
             let rebuilder = loom::thread::spawn(move || {
                 let locks = LockStats::default();
-                // Commit 2's apply fails: disconnect; `applied` stays 1.
+                // Commit 2's apply fails: disconnect (in its publish step); `applied` stays 1.
                 drop(s.disconnect(&locks));
+                v.store(2, Ordering::Release);
                 drop(s.reset(&locks)); // rebuild request
+                // Commit 3, without the representation.
+                v.store(3, Ordering::Release);
                 // Rebuilt at 2; commit 3 caught up; re-attached at 3.
                 drop(s.attach(&locks, rebuilt(), Timestamp::new(3)));
             });
-            read(&shared, 1);
-            read(&shared, 3);
-            read(&shared, 2);
-            read(&shared, 1);
+            // Phase 21 P1a: a reader asks only at or below a `visible_ts` it loaded.
+            for ts in [1, 3, 2, 1] {
+                if ts <= visible.load(Ordering::Acquire) {
+                    read(&shared, ts);
+                }
+            }
             rebuilder.join().unwrap();
             let root = shared.covered(&locks, Timestamp::new(3)).unwrap();
             assert_eq!(root.rows(Timestamp::new(3)).len(), 3);

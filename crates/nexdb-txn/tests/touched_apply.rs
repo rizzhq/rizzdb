@@ -161,3 +161,102 @@ fn a_cold_lsm_table_freezes_at_the_drained_visible_ts() {
     let tx = e.begin();
     assert_eq!(tx.scan(a).unwrap().len(), 2);
 }
+
+/// Phase 21 exit 3 and P1a: with 200 tables, 20 of them indexed (two with a projection too),
+/// a commit touching tables {3, 7} calls exactly their representation writers; the other
+/// writers' `applied` does not change, and lookups on them at the new `visible_ts` are covered
+/// at once (no `NotCovered`, no wait).
+#[test]
+fn a_commit_calls_only_the_writers_of_its_tables() {
+    let e = Engine::create(
+        Arc::new(SimVfs::new(2)),
+        EngineConfig {
+            row_storage: RowStorage::Reference,
+            lock_stats: true,
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
+    let tables: Vec<TableId> = (0..200)
+        .map(|i| e.create_table(input(&format!("t{i}"))).unwrap().0)
+        .collect();
+    let indexes: Vec<(TableId, nexdb_core::IndexId)> = tables[..20]
+        .iter()
+        .map(|t| {
+            let (i, _) = e
+                .create_index(&format!("i{}", t.get()), *t, ColumnId::new(1))
+                .unwrap();
+            (*t, i)
+        })
+        .collect();
+    let projections: Vec<(TableId, nexdb_core::ProjectionId)> = [3, 11]
+        .iter()
+        .map(|&k| {
+            let t = tables[k];
+            let (p, _) = e
+                .create_projection(&format!("p{k}"), t, vec![ColumnId::new(1)])
+                .unwrap();
+            (t, p)
+        })
+        .collect();
+    let wait = std::time::Duration::from_secs(5);
+    for (_, i) in &indexes {
+        assert!(e.wait_for_index(*i, e.visible_ts(), wait));
+    }
+    for (_, p) in &projections {
+        assert!(e.wait_for_coverage(*p, e.visible_ts(), wait));
+    }
+    let reps: Vec<(TableId, nexdb_txn::RepId)> = indexes
+        .iter()
+        .map(|(t, i)| (*t, nexdb_txn::RepId::Index(*i)))
+        .chain(
+            projections
+                .iter()
+                .map(|(t, p)| (*t, nexdb_txn::RepId::Projection(*p))),
+        )
+        .collect();
+    let applied = |e: &Engine| -> Vec<Timestamp> {
+        reps.iter()
+            .map(|(_, r)| e.rep_applied(*r).unwrap())
+            .collect()
+    };
+    let count = |e: &Engine| -> [u64; 2] {
+        let s = e.sync_stats();
+        [0, 1].map(|k| s.applies[k].load(std::sync::atomic::Ordering::Relaxed))
+    };
+    let touched = [tables[3], tables[7]];
+    let (before, calls_before) = (applied(&e), count(&e));
+    let mut tx = e.begin();
+    for t in touched {
+        tx.insert(t, Row::new(vec![Value::Int64(1), Value::Int64(5)]))
+            .unwrap();
+    }
+    tx.commit().unwrap();
+    let ts = e.visible_ts();
+    let (after, calls_after) = (applied(&e), count(&e));
+    for (k, (t, rep)) in reps.iter().enumerate() {
+        let expected = if touched.contains(t) { ts } else { before[k] };
+        assert_eq!(after[k], expected, "{rep:?} of table {t}");
+    }
+    assert_eq!(
+        [
+            calls_after[0] - calls_before[0],
+            calls_after[1] - calls_before[1]
+        ],
+        [1, 2],
+        "projection and index writer calls: exactly the touched tables'"
+    );
+    let tx = e.begin();
+    assert_eq!(tx.snapshot().read_ts, ts);
+    for (t, i) in &indexes {
+        let rows = tx.index_lookup(*i, &Value::Int64(5)).unwrap();
+        assert_eq!(rows.len(), usize::from(touched.contains(t)), "index of {t}");
+        assert_eq!(e.index_coverage(*i).unwrap().upper, ts);
+    }
+    for (t, p) in &projections {
+        let batch = tx
+            .scan_projection_columns(*p, &[ColumnId::new(1)], None)
+            .unwrap();
+        assert_eq!(batch.row_ids.len(), usize::from(touched.contains(t)));
+    }
+}

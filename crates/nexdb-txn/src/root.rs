@@ -2,13 +2,15 @@
 //! `applied_through`, lifecycle"; ADR 0016 amendments 4, 6, 7 and 11).
 //!
 //! A synchronous representation publishes immutable roots through a [`RootCell`]; readers load
-//! one root and hold no lock while they read it. Its coverage upper bound is a separate atomic
-//! ([`RepControl::applied`]) stored after the root it covers, and its [`Lifecycle`] says
-//! whether it answers queries at all. The orders are the protocol:
+//! one root and hold no lock while they read it. Its [`Lifecycle`] says whether it answers
+//! queries at all. Phase 21 (ADR 0024 decision 5): a commit applies only the writers of the
+//! tables it touches, so an `Attached` representation with a live root covers every
+//! `read_ts` in `[lower, visible_ts]`; [`RepControl::applied`] is the last commit it applied
+//! (the catch-up position), not a read bound. The orders are the protocol:
 //!
 //! - writer (commit section): data → [`RootCell::swap`] → `applied` (Release) → `visible_ts`;
-//! - reader ([`RepShared::covered`]): `read_ts` (Acquire of `visible_ts`) → `applied`
-//!   (Acquire) → root → `lifecycle` (Acquire);
+//! - reader ([`RepShared::covered`]): `read_ts` (Acquire of `visible_ts`) → root →
+//!   `lifecycle` (Acquire);
 //! - disconnect and reset: `lifecycle` (Release) → swap in [`Root::Empty`] → `epoch += 1`;
 //! - attach and re-attach: swap in the new root → `lifecycle = Attached` → `applied`.
 //!
@@ -202,12 +204,13 @@ impl RepControl {
         self.changed.1.notify_all();
     }
 
-    /// The coverage upper bound (Acquire).
+    /// The last commit the writer applied, at attach the attach point (Acquire): the
+    /// catch-up position (Phase 21: not a read bound).
     pub fn applied(&self) -> Timestamp {
         Timestamp::new(self.applied.load(Ordering::Acquire))
     }
 
-    /// Advances coverage to `ts` after the root covering it was published (Release).
+    /// Raises `applied` to `ts` after the root holding commit `ts` was published (Release).
     pub fn advance(&self, ts: Timestamp) {
         self.applied.store(ts.get(), Ordering::Release);
     }
@@ -257,15 +260,16 @@ impl<T: HasLower> RepShared<T> {
         &self.ctl
     }
 
-    /// Reader protocol: `applied` (Acquire), then the root, then `lifecycle` (Acquire).
-    /// `Err(coverage)` unless the root is `Live`, the representation `Attached` and `lower ≤
-    /// ts ≤ applied`; the coverage is `None` unless the root is `Live` and `Attached`.
+    /// Reader protocol: the caller's `ts` (at or below a loaded `visible_ts`), then the root,
+    /// then `lifecycle` (Acquire). `Err(coverage)` unless the root is `Live`, the
+    /// representation `Attached` and `lower ≤ ts`; the coverage is `None` unless the root is
+    /// `Live` and `Attached`, else `[lower, max(lower, applied)]` (diagnostic: `ts` is below
+    /// the lower bound).
     pub fn covered(
         &self,
         locks: &LockStats,
         ts: Timestamp,
     ) -> Result<LiveRoot<T>, Option<SnapshotInterval>> {
-        let applied = self.applied();
         let root = self.root.load(locks);
         let lifecycle = self.lifecycle();
         let Root::Live(live) = &*root else {
@@ -274,27 +278,27 @@ impl<T: HasLower> RepShared<T> {
         if lifecycle != Lifecycle::Attached {
             return Err(None);
         }
-        let coverage = SnapshotInterval {
-            lower: live.lower(),
-            upper: applied,
-        };
-        if coverage.contains(ts) {
+        let lower = live.lower();
+        if lower <= ts {
             Ok(LiveRoot(root))
         } else {
-            Err(Some(coverage))
+            Err(Some(SnapshotInterval {
+                lower,
+                upper: lower.max(self.applied()),
+            }))
         }
     }
 
-    /// The current coverage `[lower, applied]` (same load order as [`RepShared::covered`]);
-    /// `None` unless the root is `Live` and the representation `Attached`. May be empty.
-    pub fn coverage(&self, locks: &LockStats) -> Option<SnapshotInterval> {
-        let applied = self.applied();
+    /// The current coverage `[lower, visible]`, with `visible` a `visible_ts` the caller
+    /// loaded first (same load order as [`RepShared::covered`]); `None` unless the root is
+    /// `Live` and the representation `Attached`. May be empty.
+    pub fn coverage(&self, locks: &LockStats, visible: Timestamp) -> Option<SnapshotInterval> {
         let root = self.root.load(locks);
         let lifecycle = self.lifecycle();
         match &*root {
             Root::Live(live) if lifecycle == Lifecycle::Attached => Some(SnapshotInterval {
                 lower: live.lower(),
-                upper: applied,
+                upper: visible,
             }),
             _ => None,
         }

@@ -276,7 +276,7 @@ impl EngineInner {
                 // review of items 6 and 7, finding 4).
                 self.projection_state(p)
                     .filter(|s| s.rep.lifecycle() != Lifecycle::Failed)
-                    .map(|s| s.rep.coverage(&self.locks))
+                    .map(|s| s.rep.coverage(&self.locks, self.visible_ts()))
             },
             ts,
             timeout,
@@ -295,7 +295,7 @@ impl EngineInner {
                 // A `Failed` index is not rebuilt until requested: not coverable.
                 self.index_state(i)
                     .filter(|s| s.rep.lifecycle() != Lifecycle::Failed)
-                    .map(|s| s.coverage(&self.locks))
+                    .map(|s| s.coverage(&self.locks, self.visible_ts()))
             },
             ts,
             timeout,

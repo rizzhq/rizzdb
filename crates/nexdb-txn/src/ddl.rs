@@ -154,7 +154,6 @@ impl EngineInner {
                 );
             },
             |section| {
-                section.sync.advance(commit_ts);
                 section.publish(&published);
             },
         );
@@ -243,7 +242,6 @@ impl EngineInner {
             |section| {
                 // Inserted before publication, so a snapshot that sees the projection finds it.
                 write(&self.projections).insert(id, std::sync::Arc::new(state));
-                section.sync.advance(commit_ts);
                 section.publish(&published);
             },
         );
@@ -372,7 +370,6 @@ impl EngineInner {
             },
             |section| {
                 table_handle.sink.schema_changed(&def, commit_ts);
-                section.sync.advance(commit_ts);
                 section.publish(&record);
             },
         );
@@ -441,7 +438,6 @@ impl EngineInner {
             |section| {
                 // Inserted before publication, so a snapshot that sees the index finds it.
                 write(&self.indexes).insert(id, Arc::new(shared));
-                section.sync.advance(commit_ts);
                 section.publish(&record);
             },
         );

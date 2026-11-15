@@ -865,8 +865,8 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry `Work-Item: ph
 | 1c | `FaultyAuthority` on `TableReader`, `ApplySink`, `Gc`, `DurableComponent` (`Table::with_faults`); `TableProbe` and the `// probe:` marker check with its fixture | `read_errors.rs` unchanged and green; check-disallowed fixture fires | 1b | Implemented | 3e9f1de |
 | 2 | `lsm_tables` removal: `TableStorage`, `LsmProbe`; every [bypass site](#every-lsm_tables-bypass-and-its-replacement) switched, recovery included | Exit 2 (`rg` checks); storage tasks, stalls and help tests unchanged | 1c | Implemented | 5ed164d |
 | 3 | Catalog snapshot: `CatalogSnapshot` in a `RootCell`, the section's copy, construction after recovery, `Txn` holds its snapshot, sequence-step schema check on `section.catalog`, `Table::last_mutation`, `Store` and `LockClass::Store` deleted | Exit 4; loom DDL model; `SchemaChanged` after `ALTER`-after-`begin` test; work-bound class list | 2 | Implemented  049a974 |
-| 4a | Touched-only table apply: `Pending.tables`, `chunk_by` apply, non-empty `apply` assert, no DDL apply, coverage `[lower, visible_ts]`, `Txn::guarded` upper assert, `freeze(at)`, `schema_changed` at `ts`, `begin_checkpoint` `<=`, `latest` at `applied_through` | Exit 3 (table applies); P1–P3, P5–P7 tests (apply count, freeze points); loom P2 | 3 | Implemented | |
-| 4b | Touched-only representations: dense `SyncSet::advance` deleted, `RepShared::covered` without `read_ts ≤ applied`, reader order, loom models adapted | Exit 3 (writer calls with indexed tables); P1a; projection and index loom models | 4a | Pending | |
+| 4a | Touched-only table apply: `Pending.tables`, `chunk_by` apply, non-empty `apply` assert, no DDL apply, coverage `[lower, visible_ts]`, `Txn::guarded` upper assert, `freeze(at)`, `schema_changed` at `ts`, `begin_checkpoint` `<=`, `latest` at `applied_through` | Exit 3 (table applies); P1–P3, P5–P7 tests (apply count, freeze points); loom P2 | 3 | Implemented  a32585d |
+| 4b | Touched-only representations: dense `SyncSet::advance` deleted, `RepShared::covered` without `read_ts ≤ applied`, reader order, loom models adapted | Exit 3 (writer calls with indexed tables); P1a; projection and index loom models | 4a | Implemented | |
 | 4c | Recovery on `Table` (`chunk_by`, `applied_through` reads); crash-loop driver with multi-table transactions and a cold table; cold-table WAL test | Crash-loop campaign 200 seeds × storage × sync/50 % async (exit 8); cold-table WAL test | 4b | Pending | |
 | 5 | `TableReader` reads: `multi_get`, `scan` (range, projection, filter), `key_range` cursors on reference and columnar (chunked holds); engine callers switched (index lookups and scans, facet rechecks, scans, `Txn::scan_chunk`); `Txn::get_many`, `get_many_columns` | Unit and differential read tests; work bound for `multi_get` and cursors; `column_scan` and `scan_chunk` gone | 4c | Pending | |
 | 6 | LSM lazy entries decode, `value_columns`, `Result` value access (cursors, flush, compaction → `corruption()`), `entry_values_decoded` counter, cache charge, `read_into` (`StdVfs`, `SimVfs`, `CheckedVfs`), block buffers | Lazy-decode property test; corrupt-value read and compaction cases; projected = whole decode; `read_into` unit tests per `Vfs` | 5 | Pending | |
@@ -1012,6 +1012,25 @@ Clarifications made during implementation (added by implementation commits).
     concurrently and checks that it was never applied (P2). The DDL loom model checks that DDL
     applies no table. The representation writers of untouched tables (exit 3's second half)
     are item 4b.
+20. **Item 4b: representations.** `SyncReps::apply` raises a writer's `applied` right after
+    that writer applied the record (only writers whose table it touches), and
+    `SyncReps::advance` is deleted, together with DDL's four calls of it. `RepShared::covered`
+    loads root, then `lifecycle`, and covers every `ts ≥ lower` of an `Attached` live root.
+    Its caller guarantees `ts ≤ visible_ts` (P1a). Its `Err(Some(..))` diagnostic is
+    `[lower, max(lower, applied)]`. `RepShared::coverage`, `IndexShared::coverage` and the
+    engine's `projection_coverage`, `index_coverage` and `wait_for_*` take or load
+    `visible_ts` first and report `[lower, visible_ts]`. `Engine::rep_applied` (test only)
+    reads a writer's catch-up position. Loom: `loom_reattach_never_mixes_roots` (handover)
+    and `loom_disconnect_never_claims_coverage` (synchronous) now model `visible_ts`, and
+    their readers ask only at or below a `visible_ts` they loaded. The other representation
+    models (`projection_loom.rs`, `root.rs`, `loom_read_guard`) advance only after applies to
+    their table and pass unchanged. The unit test
+    `synchronous::tests::applies_in_commit_order_and_advances_on_every_commit` becomes
+    `applies_in_commit_order_and_advances_only_with_its_table` (a renamed test). The new
+    `touched_apply::a_commit_calls_only_the_writers_of_its_tables` covers 200 tables, 20
+    indexes and 2 projections. A commit touching {3, 7} gives 2 index and 1 projection writer
+    calls (`SyncStats::applies`), leaves the other writers' `applied` unchanged, and lookups
+    on every index at the new `visible_ts` answer at once.
 
 ## Review log
 

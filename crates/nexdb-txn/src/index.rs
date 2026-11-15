@@ -122,14 +122,14 @@ impl IndexShared {
         }
     }
 
-    /// `[lower, applied]` while `Attached` with a live root, else `None`.
-    pub fn coverage(&self, locks: &LockStats) -> Option<SnapshotInterval> {
-        let applied = self.rep.applied();
+    /// `[lower, visible]` while `Attached` with a live root, else `None` (`visible`: a
+    /// `visible_ts` the caller loaded first; Phase 21 P1a).
+    pub fn coverage(&self, locks: &LockStats, visible: Timestamp) -> Option<SnapshotInterval> {
         let root = self.rep.root.load(locks);
         match (&*root, self.rep.lifecycle()) {
             (Root::Live(r), Lifecycle::Attached) => Some(SnapshotInterval {
                 lower: r.lower,
-                upper: applied,
+                upper: visible,
             }),
             _ => None,
         }
