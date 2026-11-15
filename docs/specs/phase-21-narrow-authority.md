@@ -861,8 +861,8 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry `Work-Item: ph
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
 | 1a | Traits and `Table` (`table.rs`), `FullStateDurability` rename; reference and columnar implementations (method moves); `Store` holds `Arc<Table>`; reads keep today's shapes behind the new names (`scan` cursor wraps `scan_chunk`); apply still reaches every table | Full DoD; `cargo nextest list` unchanged except renamed unit tests (listed in notes) | Phase 20 | Implemented | d404ba4 |
-| 1b | LSM implementation of the traits (method moves from `impl Authority for LsmAuthority`); `Authority` deleted | Full DoD incl. `NEXDB_LSM_TINY` | 1a | Implemented | |
-| 1c | `FaultyAuthority` on `TableReader`, `ApplySink`, `Gc`, `DurableComponent` (`Table::with_faults`); `TableProbe` and the `// probe:` marker check with its fixture | `read_errors.rs` unchanged and green; check-disallowed fixture fires | 1b | Pending | |
+| 1b | LSM implementation of the traits (method moves from `impl Authority for LsmAuthority`); `Authority` deleted | Full DoD incl. `NEXDB_LSM_TINY` | 1a | Implemented | 3460305 |
+| 1c | `FaultyAuthority` on `TableReader`, `ApplySink`, `Gc`, `DurableComponent` (`Table::with_faults`); `TableProbe` and the `// probe:` marker check with its fixture | `read_errors.rs` unchanged and green; check-disallowed fixture fires | 1b | Implemented | |
 | 2 | `lsm_tables` removal: `TableStorage`, `LsmProbe`; every [bypass site](#every-lsm_tables-bypass-and-its-replacement) switched, recovery included | Exit 2 (`rg` checks); storage tasks, stalls and help tests unchanged | 1c | Pending | |
 | 3 | Catalog snapshot: `CatalogSnapshot` in a `RootCell`, the section's copy, construction after recovery, `Txn` holds its snapshot, sequence-step schema check on `section.catalog`, `Table::last_mutation`, `Store` and `LockClass::Store` deleted | Exit 4; loom DDL model; `SchemaChanged` after `ALTER`-after-`begin` test; work-bound class list | 2 | Pending | |
 | 4a | Touched-only table apply: `Pending.tables`, `chunk_by` apply, non-empty `apply` assert, no DDL apply, coverage `[lower, visible_ts]`, `Txn::guarded` upper assert, `freeze(at)`, `schema_changed` at `ts`, `begin_checkpoint` `<=`, `latest` at `applied_through` | Exit 3 (table applies); P1–P3, P5–P7 tests (apply count, freeze points); loom P2 | 3 | Pending | |
@@ -921,7 +921,14 @@ Clarifications made during implementation (added by implementation commits).
 6. **Item 1b: the LSM harness.** `lsm/tests.rs` drives the LSM and reference tables through
    a local `Storage` trait (the five table traits together) in place of `&dyn Authority`.
    `ColumnScan` and `ColumnChunk` stay public until item 5 merges them into `ChunkedRead`.
-7. **Item 1a: no unit test renamed.** `cargo nextest list --workspace` is identical before
+7. **Item 1c: the probe-marker check.** `scripts/check-disallowed.sh` reports a `.probe.` or
+   `.probe()` call in `crates/nexdb-txn/src` outside test code (the slot check's exemptions)
+   without `// probe:` on the line or the line before. Its fixture
+   `tests/fixtures/probe/calls.rs` (never compiled) must yield exactly its two unmarked calls.
+   The engine's probe calls are `Engine::key_index_len`, `Engine::version_count` and the two
+   P0 checks of the debug cross-check. Since `FaultyTable` moved in 1a (note 1), item 1c only
+   adds the check; `read_errors.rs` is unchanged since Phase 20.
+8. **Item 1a: no unit test renamed.** `cargo nextest list --workspace` is identical before
    and after (862 tests).
 
 ## Review log
