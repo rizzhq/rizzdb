@@ -24,7 +24,11 @@ use nexdb_model::seed;
 /// Phase 20 (group commit: a commit's append and sync are separate operations, a rollover
 /// syncs the old segment, each segment opens a sync handle) moved them again: seeds 333–373
 /// recover only at `A`; 374 (the first of a `release-checked` search from 333) reaches `A + 1`.
-const SEED_LSM: u64 = 374;
+/// Phase 21 item 4c (the driver's multi-table transactions and cold table) moved them again:
+/// seeds 374–438 miss the `A + 1` path or a loaded recovery; 439 (the first of a
+/// `release-checked` search from 374, 2026-11-15) gives 7 recoveries at `A`, 1 at `A + 1`, 55
+/// checkpoints, 791 flushes, 168 compactions, 2 205 installed LSM components checked.
+const SEED_LSM: u64 = 439;
 
 #[test]
 fn crash_loop_recovers_every_time() {
@@ -41,7 +45,10 @@ fn crash_loop_recovers_every_time() {
     // Phase 20 code review (serialized WAL syncs skip covered ones) moved them again: seed 6
     // recovers only at `A`; seed 23 gives 5 at `A`, 3 at `A + 1`, 12 checkpoints (observed
     // 2026-11-15, release-checked).
-    let stats = crash_loop(5_000, 8, 23);
+    // Phase 21 item 4c (multi-table transactions and a cold table in the driver) moved them
+    // again: seeds 23–26 miss a path; seed 27 gives 7 at `A`, 1 at `A + 1`, 13 checkpoints, 8
+    // re-persists (observed 2026-11-15, release-checked search from 23).
+    let stats = crash_loop(5_000, 8, 27);
     eprintln!("{stats:#?}");
     assert_eq!(stats.iterations, 8);
     assert!(stats.commits >= 50, "{stats:?}");
@@ -106,15 +113,17 @@ struct Pinned {
     torn: bool,
 }
 
-/// Reference storage: seed 25 tears a group, loses an `Async` suffix, checkpoints (seeds 5,
-/// 25, 161, 177, 191, 193 of 0–199 tear).
+/// Reference storage: seed 41 tears a group, loses an `Async` suffix, checkpoints (Phase 21
+/// item 4c, the driver's multi-table transactions and cold table, moved them: 41, 91 and 102
+/// of 0–102 tear; seed 25 tore before).
 const PIN_REFERENCE: Pinned = Pinned {
-    seed: 25,
+    seed: 41,
     torn: true,
 };
-/// Reference storage, preallocated: seed 0 tears (inside the zeros' sectors), loses, checkpoints.
+/// Reference storage, preallocated: seed 4 tears (inside the zeros' sectors), loses,
+/// checkpoints (Phase 21 item 4c: 4, 6, 21, 25 of 0–25; seed 0 tore before).
 const PIN_REFERENCE_PREALLOCATED: Pinned = Pinned {
-    seed: 0,
+    seed: 4,
     torn: true,
 };
 /// LSM storage: no seed of 0–39 tears a group (freezes drain often, so unsynced groups are
@@ -123,9 +132,10 @@ const PIN_LSM: Pinned = Pinned {
     seed: 5,
     torn: false,
 };
-/// LSM storage, preallocated: seed 16 tears, loses, checkpoints (10, 16, 30 of 0–39 tear).
+/// LSM storage, preallocated: seed 33 tears, loses, checkpoints (Phase 21 item 4c: 33, 44,
+/// 53, 55 of 0–60, release-checked search; seed 16 tore before; seed 5 above still qualifies).
 const PIN_LSM_PREALLOCATED: Pinned = Pinned {
-    seed: 16,
+    seed: 33,
     torn: true,
 };
 

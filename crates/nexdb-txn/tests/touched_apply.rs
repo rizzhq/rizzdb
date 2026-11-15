@@ -260,3 +260,86 @@ fn a_commit_calls_only_the_writers_of_its_tables() {
         assert_eq!(batch.row_ids.len(), usize::from(touched.contains(t)));
     }
 }
+
+/// Phase 21 (ADR 0024 consequences): a table written once, while another is written and the
+/// engine checkpoints 10 times with WAL rollovers in between, does not hold the WAL back: its
+/// `replay_from` is raised to every checkpoint's `C` (`RaiseReplayFrom`), and the segments
+/// below its write are deleted. Reference storage with plain checkpoints, LSM storage with
+/// `checkpoint_flushing`.
+#[test]
+fn a_cold_table_does_not_hold_the_wal_back() {
+    for storage in [RowStorage::Reference, RowStorage::Lsm] {
+        let vfs = SimVfs::new(4);
+        let shared: Arc<dyn Vfs> = Arc::new(vfs.clone());
+        let mut config = config(storage);
+        config.durable.segment_size = 4 << 10;
+        let text = |name: &str| TableDefInput {
+            name: name.to_owned(),
+            columns: vec![
+                ColumnDef {
+                    name: "k".to_owned(),
+                    data_type: DataType::Int64,
+                    nullable: false,
+                },
+                ColumnDef {
+                    name: "v".to_owned(),
+                    data_type: DataType::Text,
+                    nullable: false,
+                },
+            ],
+            primary_key: ColumnId::ZERO,
+        };
+        let e = Engine::create(shared.clone(), config).unwrap();
+        let (a, _) = e.create_table(text("a")).unwrap();
+        let (b, _) = e.create_table(text("b")).unwrap();
+        let mut tx = e.begin();
+        tx.insert(a, Row::new(vec![Value::Int64(0), Value::text("cold")]))
+            .unwrap();
+        let written = tx.commit().unwrap().unwrap();
+        let mut k = 0;
+        for _ in 0..10 {
+            // About 12 KiB of WAL per round: the 4 KiB segments roll.
+            for _ in 0..12 {
+                let mut tx = e.begin();
+                tx.insert(
+                    b,
+                    Row::new(vec![Value::Int64(k), Value::text(&"x".repeat(1000))]),
+                )
+                .unwrap();
+                tx.commit().unwrap();
+                k += 1;
+            }
+            if storage.is_lsm() {
+                e.checkpoint_flushing().unwrap();
+            } else {
+                e.checkpoint().unwrap();
+            }
+        }
+        let (manifest, _, tables) = nexdb_txn::testing::manifest_contents(&shared).unwrap();
+        assert_eq!(
+            tables[&a].0, manifest.checkpoint_ts,
+            "{storage:?}: the cold table's replay_from is the last checkpoint's C"
+        );
+        let first_segment = vfs
+            .list()
+            .unwrap()
+            .iter()
+            .filter_map(|n| {
+                n.strip_prefix("wal-")?
+                    .strip_suffix(".log")?
+                    .parse::<u64>()
+                    .ok()
+            })
+            .min()
+            .expect("a WAL segment");
+        assert!(
+            first_segment > written.get(),
+            "{storage:?}: the segments below the cold table's write ({written}) are deleted \
+             (first segment {first_segment})"
+        );
+        drop(e);
+        let e = Engine::open(shared.clone(), self::config(storage)).unwrap();
+        assert_eq!(e.recovery_report().replayed, 0, "{storage:?}");
+        assert_eq!(e.begin().scan(a).unwrap().len(), 1);
+    }
+}

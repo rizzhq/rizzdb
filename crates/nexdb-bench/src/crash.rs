@@ -12,6 +12,13 @@
 //! every table's rows from its component alone (a full-state file, or an LSM entry's runs
 //! without memtable or WAL) at its replay point must equal the shadow validator's state there
 //! (`ShadowValidator::state_at`).
+//!
+//! Phase 21 (ADR 0024: a commit applies only to the tables it touches): besides `items`, the
+//! database has a hot side table that about a third of the driver's commits also write (a
+//! multi-table transaction, one row keyed by the commit's timestamp), and a cold table
+//! written once at setup and never again. Every recovery checks both: the side table holds
+//! exactly the side rows of the recovered prefix, the cold table its one row; the install
+//! and checkpoint content checks compare every table.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -245,6 +252,69 @@ fn crash_config(storage: RowStorage, preallocate: bool) -> EngineConfig {
     config
 }
 
+/// The side and cold tables (Phase 21): two `Int64` columns, primary key `k`.
+fn small_table(name: &str) -> nexdb_core::TableDefInput {
+    let col = |name: &str| nexdb_core::ColumnDef {
+        name: name.to_owned(),
+        data_type: nexdb_core::DataType::Int64,
+        nullable: false,
+    };
+    nexdb_core::TableDefInput {
+        name: name.to_owned(),
+        columns: vec![col("k"), col("v")],
+        primary_key: nexdb_core::ColumnId::ZERO,
+    }
+}
+
+/// Creates the side and cold tables and writes the cold table's only row (Phase 21).
+fn setup_side_tables(engine: &Engine) -> (nexdb_core::TableId, nexdb_core::TableId) {
+    let (side, _) = engine
+        .create_table(small_table("side"))
+        .expect("side table");
+    let (cold, _) = engine
+        .create_table(small_table("cold"))
+        .expect("cold table");
+    let mut tx = engine.begin();
+    tx.insert(cold, cold_row()).expect("cold row");
+    tx.commit().expect("cold commit");
+    (side, cold)
+}
+
+fn cold_row() -> nexdb_core::Row {
+    nexdb_core::Row::new(vec![Value::Int64(0), Value::Int64(7)])
+}
+
+/// The side table's keys and the cold table's rows after a recovery.
+fn check_side_tables(
+    engine: &Engine,
+    (side, cold): (nexdb_core::TableId, nexdb_core::TableId),
+    side_keys: &BTreeSet<i64>,
+) {
+    let tx = engine.begin();
+    let keys: BTreeSet<i64> = tx
+        .scan(side)
+        .expect("side scan")
+        .iter()
+        .map(|(_, row)| match row.values().first() {
+            Some(Value::Int64(k)) => *k,
+            other => panic!("side key {other:?}"),
+        })
+        .collect();
+    assert_eq!(&keys, side_keys, "side table at {}", engine.visible_ts());
+    let rows: Vec<nexdb_core::Row> = tx
+        .scan(cold)
+        .expect("cold scan")
+        .into_iter()
+        .map(|(_, row)| row)
+        .collect();
+    assert_eq!(
+        rows,
+        vec![cold_row()],
+        "cold table at {}",
+        engine.visible_ts()
+    );
+}
+
 /// What the checkpoint hook committed while a checkpoint read its chunks.
 #[derive(Default)]
 struct Interleaved {
@@ -459,6 +529,13 @@ pub fn crash_loop_durability(
     for c in setup(&engine, rows, seed) {
         apply(&mut contents, &c.changes);
     }
+    let side_tables = setup_side_tables(&engine);
+    // Phase 21: which driver commits also write the side table; a separate stream, so the
+    // driver's own choices stay as they were.
+    let mut side_rng = ChaCha8Rng::seed_from_u64(seed ^ 0x5151_dead_beef);
+    // The side table's keys (the timestamps of the commits that wrote it), acknowledged or in
+    // flight; after a recovery, those at or below its `visible_ts`.
+    let mut side_keys = BTreeSet::new();
     let mut next_id = rows;
     let mut stats = CrashStats::default();
     let mut checked = 0;
@@ -598,6 +675,19 @@ pub fn crash_loop_durability(
             if changes.is_empty() {
                 continue;
             }
+            // Phase 21: a multi-table transaction (single driver: the commit's timestamp is
+            // the next one).
+            let side_key = side_rng
+                .random_bool(0.3)
+                .then(|| i64::try_from(acknowledged.next().get()).expect("timestamp fits i64"));
+            if let Some(k) = side_key {
+                let row = nexdb_core::Row::new(vec![Value::Int64(k), Value::Int64(1)]);
+                match tx.insert(side_tables.0, row) {
+                    Ok(_) => {}
+                    Err(Error::Io { .. }) if vfs.halted() => break 'run,
+                    Err(e) => panic!("side insert: {e:?}"),
+                }
+            }
             let durability = if async_ratio > 0.0 && rng.random_bool(async_ratio) {
                 nexdb_txn::Durability::Async
             } else {
@@ -612,6 +702,7 @@ pub fn crash_loop_durability(
                 Ok(Some(ts)) => {
                     assert_eq!(ts, acknowledged.next(), "dense commits");
                     acknowledged = ts;
+                    side_keys.extend(side_key);
                     unsynced.0.push(Commit { ts, changes });
                     unsynced.fold(&mut contents, engine.durable_ts());
                     stats.commits += 1;
@@ -629,6 +720,7 @@ pub fn crash_loop_durability(
                 Ok(None) => {}
                 Err(Error::CommitOutcomeUnknown) => {
                     stats.unknown_outcomes += 1;
+                    side_keys.extend(side_key);
                     in_flight = Some(Commit {
                         ts: acknowledged.next(),
                         changes,
@@ -760,6 +852,9 @@ pub fn crash_loop_durability(
             "contents at {recovered}"
         );
         check_representations(&engine, &contents);
+        let recovered_key = i64::try_from(recovered.get()).expect("timestamp fits i64");
+        side_keys.retain(|k| *k <= recovered_key);
+        check_side_tables(&engine, side_tables, &side_keys);
         stats.iterations += 1;
     }
     stats
