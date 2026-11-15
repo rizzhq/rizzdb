@@ -23,7 +23,10 @@ pub use compact::{
     Compaction, CompactionConfig, CompactionKind, CompactionOutput, CompactionPlan, Picker,
 };
 pub use flush::{FlushJob, FlushOutput, StepWork, WriteStats};
-pub use iter::{KeyVersion, LevelCursor, Mem, MemCursor, MergeCursor, point_read, versions};
+pub use iter::{
+    KeyVersion, LevelCursor, Mem, MemCursor, MergeCursor, multi_point_read,
+    multi_point_read_projected, point_read, versions,
+};
 pub use keylog::{KeyLogCursor, KeyLogRoot, KeyLogWriter, MergedKeyRun, TOMBSTONE};
 pub use run::{
     Block, EntryRef, Origin, Retire, RunCursor, RunHandle, RunOptions, RunProps, RunValue,

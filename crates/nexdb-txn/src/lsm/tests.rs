@@ -461,6 +461,27 @@ fn assert_reads_equal(lsm: &dyn Storage, reference: &RefAuthority, t: Timestamp,
             crate::chunked::collect_key_range(reference, t, r).unwrap(),
             "key_range({r:?}) at {t}"
         );
+        // Phase 21 item 7: projected key ranges (the LSM table decodes the slots only) in
+        // chunks of 1, 2 and 5 keys.
+        for max in [1, 2, 5] {
+            let mut seen = Vec::new();
+            for a in [lsm, reference as &dyn Storage] {
+                let mut cursor = a.key_range(t, r, projected).unwrap();
+                let mut rows = Vec::new();
+                loop {
+                    let chunk = cursor.next_chunk(max).unwrap();
+                    rows.extend(chunk.fetched.into_batch().unwrap().rows());
+                    if !chunk.more {
+                        break;
+                    }
+                }
+                seen.push(rows);
+            }
+            assert_eq!(
+                seen[0], seen[1],
+                "projected key_range({r:?}) in chunks of {max} at {t}"
+            );
+        }
     }
 }
 

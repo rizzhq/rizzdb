@@ -43,7 +43,9 @@ pub(crate) trait ChunkSource: Send + Sync {
     fn row_chunk(&self, ts: Timestamp, range: RowIdRange, max: usize) -> Result<RowsChunk>;
 
     /// Walks at most `max ≥ 1` keys of a non-empty `range` after `after` (exclusive) under one
-    /// hold.
+    /// hold. With `slots` (a `Projection::Columns`' positions) a row needs to hold only those
+    /// slots as [`nexdb_core::Row::slot`] reads them (the LSM table decodes them projected,
+    /// Phase 21 item 7); other storages return whole rows.
     ///
     /// # Errors
     ///
@@ -55,6 +57,7 @@ pub(crate) trait ChunkSource: Send + Sync {
         range: &KeyRange,
         after: Option<&Value>,
         max: usize,
+        slots: Option<&[usize]>,
     ) -> Result<KeysChunk>;
 
     /// The visible rows among `ids` (ascending, at most [`ChunkSource::batch`] of them) under
@@ -133,6 +136,19 @@ pub(crate) fn column_positions(
         f.validate(t)?;
     }
     Ok(positions)
+}
+
+/// The slot positions a projected read needs (`None` for whole rows), after the checks of
+/// [`check_read`] (no filter).
+///
+/// # Errors
+///
+/// As [`check_read`].
+pub(crate) fn projected_slots(projection: Projection<'_>) -> Result<Option<Vec<usize>>> {
+    match projection {
+        Projection::Rows => Ok(None),
+        Projection::Columns { def, columns } => column_positions(def, columns, None).map(Some),
+    }
 }
 
 /// Puts rows into the shape of `projection`, keeping those that pass `filter` (only with
@@ -236,12 +252,13 @@ pub(crate) fn key_range<'a, S: ChunkSource + ?Sized>(
     range: &'a KeyRange,
     projection: Projection<'a>,
 ) -> Result<Box<dyn ChunkedRead + 'a>> {
-    check_read(projection, None)?;
+    let slots = projected_slots(projection)?;
     Ok(Box::new(KeyCursor {
         src,
         ts,
         range,
         projection,
+        slots,
         after: None,
         done: false,
     }))
@@ -252,6 +269,7 @@ struct KeyCursor<'a, S: ?Sized> {
     ts: Timestamp,
     range: &'a KeyRange,
     projection: Projection<'a>,
+    slots: Option<Vec<usize>>,
     after: Option<Value>,
     done: bool,
 }
@@ -266,9 +284,13 @@ impl<S: ChunkSource + ?Sized> ChunkedRead for KeyCursor<'_, S> {
                 more: false,
             });
         }
-        let chunk = self
-            .src
-            .key_chunk(self.ts, self.range, self.after.as_ref(), max)?;
+        let chunk = self.src.key_chunk(
+            self.ts,
+            self.range,
+            self.after.as_ref(),
+            max,
+            self.slots.as_deref(),
+        )?;
         self.done = chunk.resume.is_none();
         self.after = chunk.resume;
         Ok(ReadChunk {

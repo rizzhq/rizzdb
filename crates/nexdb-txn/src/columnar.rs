@@ -261,6 +261,7 @@ impl ChunkSource for AppendOnlyColumnar {
         range: &KeyRange,
         after: Option<&Value>,
         max: usize,
+        _slots: Option<&[usize]>,
     ) -> Result<KeysChunk> {
         assert_outside_commit_section();
         chunked::check_chunk_max(max)?;

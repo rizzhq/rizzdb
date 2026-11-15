@@ -916,6 +916,49 @@ impl Index {
         }
         (lo < self.count).then_some(lo)
     }
+
+    /// [`Index::search`] when every block before `start` is known to be `before` (the
+    /// previous, smaller key's result in a sorted batch): galloping forward from `start`, so
+    /// a batch of nearby keys costs about one comparison each.
+    fn search_from(
+        &self,
+        start: usize,
+        before: &impl Fn(&[u8], Timestamp) -> bool,
+    ) -> Option<usize> {
+        let is_before = |i: usize| {
+            let e = self.entry(i);
+            before(e.last_key, e.last_ts)
+        };
+        if start >= self.count {
+            return None;
+        }
+        if !is_before(start) {
+            return Some(start);
+        }
+        // `lo` is before; the answer lies in (lo, hi].
+        let (mut lo, mut step) = (start, 1usize);
+        let mut hi = loop {
+            let probe = start.saturating_add(step);
+            if probe >= self.count {
+                break self.count;
+            }
+            if !is_before(probe) {
+                break probe;
+            }
+            lo = probe;
+            step = step.saturating_mul(2);
+        };
+        let mut l = lo + 1;
+        while l < hi {
+            let mid = l + (hi - l) / 2;
+            if is_before(mid) {
+                l = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        (l < self.count).then_some(l)
+    }
 }
 
 /// A decoded data block: what the block cache holds (rows decoded to `Row` once).
@@ -1914,6 +1957,113 @@ impl RunHandle {
         }
         Ok(found)
     }
+}
+
+impl RunHandle {
+    /// The batched point read of a run (Phase 21 item 7): for each `pending` index `k` (keys
+    /// ascending), the newest entry of `keys[k]` at or below `at`, stored in `out[k]`; keys
+    /// without one are left `None`. Each key is checked against the key range and the Bloom
+    /// filter (counted as in [`RunHandle::get`]); the index search gallops forward from the
+    /// previous key's block and the current block is reused while the next key falls in it,
+    /// so each needed block is touched once. With `slots`, a put of the row tree is decoded
+    /// projected ([`Block::value_columns`], packed by [`sparse_row`]).
+    ///
+    /// # Errors
+    ///
+    /// A block's `StorageCorrupted` or `Io`.
+    #[allow(clippy::type_complexity)]
+    pub fn get_sorted(
+        &self,
+        keys: &[&[u8]],
+        hashes: &[u64],
+        pending: &[usize],
+        at: Timestamp,
+        slots: Option<&[usize]>,
+        out: &mut [Option<(Timestamp, Option<RunValue>)>],
+    ) -> Result<()> {
+        let mut hint = 0;
+        let mut current: Option<(usize, Arc<Block>)> = None;
+        for &k in pending {
+            let key = keys[k];
+            if !(*self.props.min_key <= *key && *key <= *self.props.max_key) {
+                continue;
+            }
+            let passed = self.filter.may_contain(hashes[k]);
+            if let Some(cache) = &self.cache {
+                cache.count_filter_probe(passed);
+            }
+            if !passed {
+                continue;
+            }
+            let seek = Seek::At(key, at);
+            let before = seek.before();
+            let found = match self.index.search_from(hint, &before) {
+                None => {
+                    hint = self.index.count;
+                    None
+                }
+                Some(b) => {
+                    hint = b;
+                    let block = match &current {
+                        Some((i, block)) if *i == b => block.clone(),
+                        _ => {
+                            let block = self.block(b)?;
+                            current = Some((b, block.clone()));
+                            block
+                        }
+                    };
+                    let i = block.search(&before);
+                    if i < block.len() && block.key(i) == key {
+                        let value = match slots {
+                            None => block
+                                .value(i)
+                                .map_err(|r| self.corrupt_block(b, r))?
+                                .cloned(),
+                            Some(slots) => block
+                                .value_columns(i, slots)
+                                .map_err(|r| self.corrupt_block(b, r))?
+                                .map(|v| RunValue::Row(sparse_row(slots, v))),
+                        };
+                        Some((block.ts(i), value))
+                    } else {
+                        None
+                    }
+                }
+            };
+            match found {
+                Some(f) => out[k] = Some(f),
+                None => {
+                    if let Some(cache) = &self.cache {
+                        cache.count_filter_false_positive();
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A row holding the projected `values` of `slots` ([`Block::value_columns`]: `None` past the
+/// stored row's width) such that [`Row::slot`](nexdb_core::Row::slot) reads every requested
+/// slot as it would on the whole row: the row is as wide as the stored one up to the first
+/// slot past it (those read the default), and slots not requested hold `Null`.
+pub fn sparse_row(slots: &[usize], values: Vec<Option<Value>>) -> Row {
+    let width = slots
+        .iter()
+        .zip(&values)
+        .filter(|(_, v)| v.is_none())
+        .map(|(s, _)| *s)
+        .min()
+        .unwrap_or_else(|| slots.iter().max().map_or(0, |m| m + 1));
+    let mut row = vec![Value::Null; width];
+    for (s, v) in slots.iter().zip(values) {
+        if let Some(v) = v
+            && *s < width
+        {
+            row[*s] = v;
+        }
+    }
+    Row::new(row)
 }
 
 impl Drop for RunHandle {
