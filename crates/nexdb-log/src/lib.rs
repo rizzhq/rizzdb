@@ -48,6 +48,10 @@ pub struct DurableConfig {
     /// What recovery does with a WAL record that fails validation (default `Fail`; see
     /// [`InvalidRecordPolicy::StopBefore`] for the operator option, which loses commits).
     pub invalid_record: InvalidRecordPolicy,
+    /// Phase 20 exit 6 (measured, default off): every new WAL segment is first written
+    /// zero-filled to `segment_size` and synced, so a commit's `sync_data` does not record a
+    /// size change ([`wal::WalWriter::create_with`]).
+    pub preallocate: bool,
 }
 
 impl Default for DurableConfig {
@@ -56,6 +60,7 @@ impl Default for DurableConfig {
             segment_size: 64 * 1024 * 1024,
             phase_probe: None,
             invalid_record: InvalidRecordPolicy::Fail,
+            preallocate: false,
         }
     }
 }
@@ -81,8 +86,14 @@ impl Durable {
     pub fn create(vfs: Arc<dyn Vfs>, config: DurableConfig) -> Result<(Durable, Checkpointer)> {
         let probe = config.phase_probe;
         let checkpointer = bootstrap(vfs.clone(), probe.clone())?;
-        let wal =
-            WalWriter::create(vfs, Timestamp::new(1), config.segment_size, None)?.with_probe(probe);
+        let wal = WalWriter::create_with(
+            vfs,
+            Timestamp::new(1),
+            config.segment_size,
+            None,
+            config.preallocate,
+        )?
+        .with_probe(probe);
         let durable = Self {
             meta: DurableMeta::default(),
             wal,

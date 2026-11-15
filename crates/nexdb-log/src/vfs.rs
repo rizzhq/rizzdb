@@ -20,6 +20,16 @@ pub trait Vfs: Send + Sync {
     fn create(&self, name: &str) -> Result<Box<dyn VfsFile>>;
     /// Opens an existing file for reading and appending.
     fn open(&self, name: &str) -> Result<Box<dyn VfsFile>>;
+    /// Creates a new file **preallocated** with `len` zero bytes (written, not sparse; Phase 20
+    /// WAL preallocation, exit 6): its appends overwrite the zeros from offset 0 on (and extend
+    /// the file past `len`), so a later `sync_data` need not record a size change. The
+    /// caller syncs it. Its length and reads cover the whole file, zeros included. Fails if the
+    /// name exists. The default creates a plain file (appends at its end): the same content
+    /// without the zero tail.
+    fn create_preallocated(&self, name: &str, len: u64) -> Result<Box<dyn VfsFile>> {
+        let _ = len;
+        self.create(name)
+    }
     /// Opens an existing file for reading only: a handle that threads share (`Sync`), for
     /// immutable files such as LSM runs (Phase 13b spec, "Run file lifecycle"). It reads the
     /// file's current content; whether it keeps working after the name is removed is not part
@@ -163,6 +173,7 @@ impl Vfs for StdVfs {
         Ok(Box::new(StdFile {
             name: name.to_owned(),
             file,
+            at: None,
         }))
     }
 
@@ -175,6 +186,31 @@ impl Vfs for StdVfs {
         Ok(Box::new(StdFile {
             name: name.to_owned(),
             file,
+            at: None,
+        }))
+    }
+
+    fn create_preallocated(&self, name: &str, len: u64) -> Result<Box<dyn VfsFile>> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(self.path(name))
+            .map_err(|e| io_error("create", name, e))?;
+        // Zeros written, so the blocks are allocated (a sparse `set_len` would allocate them,
+        // and change metadata, at the first sync of each).
+        let chunk = vec![0u8; 1 << 20];
+        let mut written = 0u64;
+        while written < len {
+            let n = usize::try_from((len - written).min(chunk.len() as u64)).unwrap_or(0);
+            file.write_all_at(&chunk[..n], written)
+                .map_err(|e| io_error("preallocate", name, e))?;
+            written += n as u64;
+        }
+        Ok(Box::new(StdFile {
+            name: name.to_owned(),
+            file,
+            at: Some(0),
         }))
     }
 
@@ -183,6 +219,7 @@ impl Vfs for StdVfs {
         Ok(Box::new(StdFile {
             name: name.to_owned(),
             file,
+            at: None,
         }))
     }
 
@@ -225,6 +262,8 @@ impl Vfs for StdVfs {
 struct StdFile {
     name: String,
     file: File,
+    /// A preallocated file's write position (`pwrite`); `None`: appends (`O_APPEND`).
+    at: Option<u64>,
 }
 
 #[cfg(unix)]
@@ -266,6 +305,13 @@ impl VfsFile for StdFile {
     }
 
     fn append(&mut self, data: &[u8]) -> Result<()> {
+        if let Some(at) = self.at.as_mut() {
+            self.file
+                .write_all_at(data, *at)
+                .map_err(|e| io_error("append", &self.name, e))?;
+            *at += data.len() as u64;
+            return Ok(());
+        }
         self.file
             .write_all(data)
             .map_err(|e| io_error("append", &self.name, e))
@@ -354,6 +400,17 @@ mod tests {
         assert_eq!(g.read_all().unwrap(), b"hello world!");
         vfs.remove("b").unwrap();
         assert!(vfs.list().unwrap().is_empty());
+        // Phase 20: a preallocated file is zero-filled; appends overwrite from offset 0.
+        let mut p = vfs.create_preallocated("p", 4096).unwrap();
+        assert_eq!(p.len().unwrap(), 4096);
+        p.append(b"abc").unwrap();
+        p.append(b"de").unwrap();
+        p.sync_data().unwrap();
+        let data = p.read_all().unwrap();
+        assert_eq!((&data[..5], data.len()), (&b"abcde"[..], 4096));
+        assert!(data[5..].iter().all(|b| *b == 0));
+        assert!(vfs.create_preallocated("p", 10).is_err(), "exists");
+        vfs.remove("p").unwrap();
         assert!(matches!(vfs.open("b"), Err(Error::Io { op: "open", .. })));
         fs::remove_dir_all(&dir).unwrap();
     }

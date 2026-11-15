@@ -536,6 +536,12 @@ impl<'a> WalReader<'a> {
             let mut seg_next = name_ts;
             let mut pos = header.header_len();
             while pos < data.len() {
+                // Phase 20 exit 6: a preallocated segment's zero tail (or zeros a crash left
+                // past the written frames) is the end of the log, in any segment: neither a tear
+                // nor corruption. A missing frame still breaks density at the next segment.
+                if data[pos..].iter().all(|b| *b == 0) {
+                    break;
+                }
                 match frame_at(&data, pos, &header) {
                     Some((record, len, _)) => {
                         let ts = record.commit_ts();
@@ -856,6 +862,8 @@ pub struct WalWriter {
     frames: u64,
     /// The highest timestamp appended (the timestamp before the first segment's at create).
     appended_through: Timestamp,
+    /// The size new segments are preallocated to (`None`: not preallocated).
+    preallocate: Option<u64>,
     probe: Option<PhaseProbe>,
     shared: Arc<WalShared>,
     /// Encoded frame bytes appended since this writer was created (Phase 13b: the checkpoint
@@ -889,8 +897,23 @@ impl WalWriter {
         segment_size: u64,
         probe: Option<PhaseProbe>,
     ) -> Result<Self> {
+        Self::create_with(vfs, first_commit_ts, segment_size, probe, false)
+    }
+
+    /// [`WalWriter::create`]; with `preallocate` (Phase 20 exit 6) every segment it creates is
+    /// first written zero-filled to `segment_size` ([`Vfs::create_preallocated`]) and synced
+    /// with its header, so a commit's `sync_data` does not record a size change. The reader
+    /// treats the zero tail as the end of the log.
+    pub fn create_with(
+        vfs: Arc<dyn Vfs>,
+        first_commit_ts: Timestamp,
+        segment_size: u64,
+        probe: Option<PhaseProbe>,
+        preallocate: bool,
+    ) -> Result<Self> {
+        let preallocate = preallocate.then_some(segment_size);
         let previous = previous_salt(vfs.as_ref(), first_commit_ts)?;
-        let (file, header) = new_segment(vfs.as_ref(), first_commit_ts, previous)?;
+        let (file, header) = new_segment(vfs.as_ref(), first_commit_ts, previous, preallocate)?;
         let handle: Arc<dyn SyncHandle> = file.sync_handle()?.into();
         let before = Timestamp::new(first_commit_ts.get().saturating_sub(1));
         let shared = Arc::new(WalShared::default());
@@ -904,6 +927,7 @@ impl WalWriter {
             len: HEADER_LEN as u64,
             frames: 0,
             appended_through: before,
+            preallocate,
             probe,
             shared,
             appended: Arc::default(),
@@ -979,7 +1003,12 @@ impl WalWriter {
         let sealed = (|| {
             self.shared
                 .sync(self.handle.as_ref(), self.appended_through)?;
-            let (file, header) = new_segment(self.vfs.as_ref(), next, Some(self.header.salt))?;
+            let (file, header) = new_segment(
+                self.vfs.as_ref(),
+                next,
+                Some(self.header.salt),
+                self.preallocate,
+            )?;
             self.handle = file.sync_handle()?.into();
             self.file = file;
             self.header = header;
@@ -1061,7 +1090,12 @@ impl WalWriter {
             synced = self
                 .shared
                 .sync(self.handle.as_ref(), self.appended_through)?;
-            let (file, header) = new_segment(self.vfs.as_ref(), commit_ts, Some(self.header.salt))?;
+            let (file, header) = new_segment(
+                self.vfs.as_ref(),
+                commit_ts,
+                Some(self.header.salt),
+                self.preallocate,
+            )?;
             self.handle = file.sync_handle()?.into();
             self.file = file;
             self.header = header;
@@ -1086,18 +1120,24 @@ impl WalWriter {
 }
 
 /// Creates a segment of this binary's format with a fresh salt, redrawn while it equals
-/// `previous_salt`.
+/// `previous_salt`; preallocated to `preallocate` zero bytes if given. The header (and the
+/// zeros) are synced, then the directory.
 fn new_segment(
     vfs: &dyn Vfs,
     first_commit_ts: Timestamp,
     previous_salt: Option<u64>,
+    preallocate: Option<u64>,
 ) -> Result<(Box<dyn VfsFile>, SegmentHeader)> {
     let mut salt = vfs.random_u64();
     while Some(salt) == previous_salt {
         salt = vfs.random_u64();
     }
     let header = SegmentHeader::new(first_commit_ts, salt);
-    let mut file = vfs.create(&segment_name(first_commit_ts))?;
+    let name = segment_name(first_commit_ts);
+    let mut file = match preallocate {
+        Some(len) => vfs.create_preallocated(&name, len)?,
+        None => vfs.create(&name)?,
+    };
     file.append(&header.encode())?;
     file.sync()?;
     vfs.sync_dir()?;
@@ -1476,6 +1516,67 @@ mod tests {
         assert_eq!(shared.durable.load(Ordering::SeqCst), 0);
     }
 
+    /// Phase 20 exit 6: preallocated segments are full-size zero-filled files from creation;
+    /// frames overwrite the zeros; the zero tail reads as the end of the log in the last and in
+    /// earlier segments; a torn group inside the zeros is still a torn group; unsynced frames
+    /// may tear across a crash, synced ones survive.
+    #[test]
+    fn preallocated_segments_read_their_zero_tail_as_the_end() {
+        let vfs = SimVfs::new(17);
+        let size = 800;
+        let mut w =
+            WalWriter::create_with(Arc::new(vfs.clone()), Timestamp::new(1), size, None, true)
+                .unwrap();
+        let first = list_segments(&vfs).unwrap()[0].1.clone();
+        assert_eq!(
+            vfs.durable_content(&first).unwrap().len(),
+            size as usize,
+            "synced zeros"
+        );
+        for ts in 1..=12 {
+            w.append(&rec(ts, 100)).unwrap();
+        }
+        let segments = list_segments(&vfs).unwrap();
+        assert!(segments.len() > 2, "rolled over: {segments:?}");
+        for (_, n) in &segments {
+            assert_eq!(vfs.durable_content(n).unwrap().len(), size as usize, "{n}");
+        }
+        let scan = read_wal(&vfs, Timestamp::ZERO).unwrap();
+        assert_eq!(timestamps(&scan), (1..=12).collect::<Vec<_>>());
+        assert!(!scan.torn_tail, "a zero tail is a clean end");
+        // Unsynced frames in the zeros: a crash keeps a prefix (possibly a torn group).
+        for ts in 13..=15 {
+            w.append_unsynced(&rec(ts, 100)).unwrap();
+        }
+        let mut lengths = std::collections::BTreeSet::new();
+        for seed in 0..30 {
+            let crashed = vfs.crash(seed);
+            let scan = read_wal(&crashed, Timestamp::ZERO).unwrap();
+            let got = timestamps(&scan);
+            assert_eq!(
+                got,
+                (1..=got.len() as u64).collect::<Vec<_>>(),
+                "seed {seed}"
+            );
+            assert!(got.len() >= 12, "synced frames survive: seed {seed}");
+            lengths.insert(got.len());
+        }
+        assert!(
+            lengths.len() > 1,
+            "unsynced frames may be lost: {lengths:?}"
+        );
+        // Torn group in a preallocated last segment.
+        let last = list_segments(&vfs).unwrap().last().unwrap().1.clone();
+        let mut data = Vfs::open(&vfs, &last).unwrap().read_all().unwrap();
+        let offsets = frame_offsets(&data);
+        let torn = offsets[offsets.len() - 2];
+        data[torn + 30] ^= 0xff;
+        vfs.overwrite(&last, data);
+        let scan = read_wal(&vfs, Timestamp::ZERO).unwrap();
+        assert_eq!((scan.torn_tail, scan.lost_after_tear), (true, 1));
+        assert_eq!(timestamps(&scan).last(), Some(&13));
+    }
+
     /// The torn-group pattern in a segment that is not the last one is corruption.
     #[test]
     fn torn_group_in_an_earlier_segment_is_corruption() {
@@ -1673,9 +1774,10 @@ mod tests {
         data.extend_from_slice(&[0; 700]);
         vfs.overwrite(&name, data);
         let scan = read_wal(&vfs, Timestamp::ZERO).unwrap();
+        // Phase 20: a zero tail is the end of the log (preallocated segments), not a tear.
         assert_eq!(
             (timestamps(&scan), scan.torn_tail),
-            (vec![1, 2, 3], true),
+            (vec![1, 2, 3], false),
             "zero tail"
         );
     }

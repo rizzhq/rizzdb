@@ -510,6 +510,7 @@ pub(crate) fn open(vfs: Arc<dyn Vfs>, mut config: EngineConfig) -> Result<Engine
         &replayed,
         &mut checkpointer,
         segment_size,
+        config.durable.preallocate,
         leased || needed,
     )?;
     config.durable.segment_size = segment_size;

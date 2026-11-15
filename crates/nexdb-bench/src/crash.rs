@@ -221,8 +221,10 @@ fn check_representations(engine: &Engine, expected: &Contents) {
 /// The crash loop's engine: small WAL segments, so rollovers (and segment deletions by
 /// checkpoint cleanup) happen often, and checkpoints read in chunks of 64 rows, so commits
 /// interleave with them (Phase 10 spec, checkpoint/WAL interleaving).
-fn crash_config(storage: RowStorage) -> EngineConfig {
+fn crash_config(storage: RowStorage, preallocate: bool) -> EngineConfig {
     let mut config = engine_config(None);
+    // Phase 20 exit 6: preallocated (zero-filled) WAL segments.
+    config.durable.preallocate = preallocate;
     config.durable.segment_size = 16 << 10;
     config.test.work_batch = 64;
     config.row_storage = storage;
@@ -405,7 +407,7 @@ pub fn crash_loop(rows: i64, iterations: usize, seed: u64) -> CrashStats {
 ///
 /// On any recovery or content divergence.
 pub fn crash_loop_with(rows: i64, iterations: usize, seed: u64, storage: RowStorage) -> CrashStats {
-    crash_loop_durability(rows, iterations, seed, storage, 0.0)
+    crash_loop_durability(rows, iterations, seed, storage, 0.0, false)
 }
 
 /// Acknowledged commits not yet known durable (Phase 20): folded into the contents once
@@ -428,6 +430,7 @@ impl Unsynced {
 /// order between the last commit known durable (every acknowledged `Sync` commit included) and
 /// the last acknowledged one (or the in-flight one), and the contents equal that prefix's.
 /// Unsynced `Async` frames make torn groups (several unsynced frames in the last segment).
+/// With `preallocate`, WAL segments are preallocated zero-filled (Phase 20 exit 6).
 ///
 /// # Panics
 ///
@@ -439,12 +442,14 @@ pub fn crash_loop_durability(
     seed: u64,
     storage: RowStorage,
     async_ratio: f64,
+    preallocate: bool,
 ) -> CrashStats {
     let lsm = storage.is_lsm();
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
     let zipf = Zipf::default();
     let mut vfs = SimVfs::new(seed);
-    let mut engine = Engine::create(Arc::new(vfs.clone()), crash_config(storage)).expect("create");
+    let mut engine =
+        Engine::create(Arc::new(vfs.clone()), crash_config(storage, preallocate)).expect("create");
     let mut validator = ShadowValidator::attach_with_history(&engine).expect("validator");
     let mut contents = Contents::new();
     for c in setup(&engine, rows, seed) {
@@ -453,7 +458,7 @@ pub fn crash_loop_durability(
     let mut next_id = rows;
     let mut stats = CrashStats::default();
     let mut checked = 0;
-    let block_rows = crash_config(storage).block_rows;
+    let block_rows = crash_config(storage, preallocate).block_rows;
     let mut file_states = FileStates::new();
     check_installs(&engine, &vfs, &mut validator, &mut checked, &mut stats);
     for _ in 0..iterations {
@@ -666,7 +671,8 @@ pub fn crash_loop_durability(
         drop(engine);
         vfs = vfs.crash(rng.random());
         let persisted = persisted_entries(&vfs);
-        engine = Engine::open(Arc::new(vfs.clone()), crash_config(storage)).expect("recover");
+        engine = Engine::open(Arc::new(vfs.clone()), crash_config(storage, preallocate))
+            .expect("recover");
         // Phase 14 exit criterion 5: the representations the chosen manifest persisted are
         // loaded and attached when `open` returns; no forbidden fallback.
         assert_no_content_fallback(&engine);
