@@ -1,0 +1,21 @@
+run=p20-commit-4 commit=fe31f7e3915824669f550749d51d8df32b4a0a2c suite=commit start=2026-11-15T10:15:42+00:00
+dpkg-preconfigure: unable to re-open stdin: No such file or directory
+info: downloading installer
+info: profile set to minimal
+info: default host tuple is x86_64-unknown-linux-gnu
+info: skipping toolchain installation
+info: syncing channel updates for 1.99.1-x86_64-unknown-linux-gnu
+info: latest update on 2026-10-15 for version 1.99.1 (58cf8f9c3 2026-10-13)
+info: downloading 3 components
+info: default toolchain set to 1.99.1-x86_64-unknown-linux-gnu
+info: checking for self-update (current version: 1.29.3)
+info: syncing channel updates for 1.99.1-x86_64-unknown-linux-gnu
+info: latest update on 2026-10-15 for version 1.99.1 (58cf8f9c3 2026-10-13)
+info: downloading 2 components
+== commit-disk-nvme: /opt/nexdb/target/release/nexdb-experiment commit-disk --dir /mnt/nvme/commit-disk --fio-p50-us 75 (2026-11-15T10:19:14+00:00)
+== commit-disk-prealloc-nvme: /opt/nexdb/target/release/nexdb-experiment commit-disk --dir /mnt/nvme/commit-disk --preallocate --fio-p50-us 67 (2026-11-15T10:22:07+00:00)
+== commit-disk-pd: /opt/nexdb/target/release/nexdb-experiment commit-disk --dir /mnt/pd/commit-disk --fio-p50-us 790 (2026-11-15T10:25:01+00:00)
+== commit-disk-prealloc-pd: /opt/nexdb/target/release/nexdb-experiment commit-disk --dir /mnt/pd/commit-disk --preallocate --fio-p50-us 246 (2026-11-15T10:27:54+00:00)
+== eshop-nvme: /opt/nexdb/target/release/nexdb-experiment eshop --dir /mnt/nvme/eshop (2026-11-15T10:30:48+00:00)
+== eshop-paced-nvme: /opt/nexdb/target/release/nexdb-experiment eshop --dir /mnt/nvme/eshop-paced --rate 49 (2026-11-15T10:33:42+00:00)
+finished: 2026-11-15T10:36:36+00:00 status=ok

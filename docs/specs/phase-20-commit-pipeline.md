@@ -1,6 +1,6 @@
 # Phase 20 — Commit pipeline: group commit and three watermarks
 
-- **Status:** Approved (2026-11-14, by agent judgment after two agent review rounds (12 + 7
+- **Status:** Done (2026-11-15; results in [phase-20-results.md](../experiments/phase-20-results.md); code reviews of items 1–3 and of the item 4 fixes in the Review log). Approved (2026-11-14, by agent judgment after two agent review rounds (12 + 7
   findings, 2 + 2 blocking; round 1 led to a redesign of the publish step); [P2 decision log](../p2-decision-log.md) row 10)
 - **Plan section:** [`docs/p2-plan.md#phase-20--commit-pipeline`](../p2-plan.md)
 - **ADRs:** [0023](../adr/0023-group-commit-and-watermarks.md) (new); 0019 amended (two lock
@@ -162,10 +162,10 @@ None.
 
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
-| 1 | WAL: `append_unsynced`, `sync_point`, `SyncHandle`, `Vfs::sync_handle` (Std and Sim) | Unit tests; rollover syncs the old segment; SimVfs crash semantics | Phase 19 | Implemented | `b53240c` (WAL format 3 and the torn-group rule included) |
-| 2 | Watermarks, sequence step, durability leader, flat-combining publish, draining acquisition, torn-group recovery | Exit 1, 4 (model, crash, loom) | 1 | Implemented | `7df28e1` |
-| 3 | `Durability::Async`, `Engine::sync` | Exit 3 | 2 | Implemented | `7e1f688`..this docs commit |
-| 4 | Measurement: `commit-disk` group size, anatomy phases; gateway runs; preallocation variant | Exit 2, 5, 6 | 2, 3 | Pending | |
+| 1 | WAL: `append_unsynced`, `sync_point`, `SyncHandle`, `Vfs::sync_handle` (Std and Sim) | Unit tests; rollover syncs the old segment; SimVfs crash semantics | Phase 19 | Reviewed | `b53240c` (WAL format 3 and the torn-group rule included) |
+| 2 | Watermarks, sequence step, durability leader, flat-combining publish, draining acquisition, torn-group recovery | Exit 1, 4 (model, crash, loom) | 1 | Reviewed | `7df28e1` |
+| 3 | `Durability::Async`, `Engine::sync` | Exit 3 | 2 | Reviewed | `7e1f688`..this docs commit |
+| 4 | Measurement: `commit-disk` group size, anatomy phases; gateway runs; preallocation variant | Exit 2, 5, 6 | 2, 3 | Reviewed | `8b33d43`, `fe31f7e`; runs `p20-commit-2..4`; results commit |
 
 ## Implementation notes
 
@@ -423,5 +423,25 @@ sections; the stress test's density check uses `assigned`.
 | 1–3 | code review | 3 An `Async` commit ahead of a `Sync` one waited for its sync | Durability step only if the oldest pending `Sync` is at or before the commit; test `an_async_commit_ahead_of_a_sync_one_does_not_wait_for_its_sync` |
 | 1–3 | code review | 4 `CommitOutcomeUnknown` for an append refused before anything was written | `Poisoned` (WAL and sequence step) |
 | 1–3 | code review | Optional: leader loops for W = 2 | Not done (note 13 g) |
+| 4 | gateway run `p20-commit-1` | Commits ≥ 100 ms at W = 16 (exit 2 missed) | Attribution placed them in `prepare` (LSM stall, no executor in `commit-disk`); executor added (`8b33d43`) |
+| 4 | code review | 1 (med-high) A failed spare `make` leaked the file and retried every 1 ms | File removed on failure; exponential skip, stop after 8 failures (`fe31f7e`) |
+| 4 | code review | 2 The loosened crash-loop check dropped LSM-with-preallocation coverage | 16 seeds, per-storage asserts restored with a probability bound (`fe31f7e`) |
+| 4 | code review | 3–5 Rename failure poisoned the WAL; leftover-spare removal could fail open; bash < 4.4 empty array | Inline fallback; tolerant removal; portable expansion (`fe31f7e`) |
+| 4 | code review | 6 Disk cost of `Auto` unstated | Implementation notes |
 
 ## Retro
+
+- **Exits:** 2 met (W16/W1 6.62× NVMe and 7.78× pd without preallocation, 4.74× and 7.53× with
+  it; B p99 0.38 / 0.16 ms; max commit 47 ms), 5 reported (0.2 % spread), 6 met (NVMe
+  `sync_data` p50 −66 %; preallocation adopted as the default for real files).
+- **The first gateway run paid for itself.** `p20-commit-1` failed exit 2 on 100 ms commits
+  that no local `SimVfs` test could show; the slow-commit attribution pinned them on a bench
+  without a background executor within one local repro. The attribution stays in `commit-disk`.
+- **Preallocation needed its own fio baseline.** fio's default job is not comparable with an
+  in-place overwrite; the gate now uses an overwrite job per disk.
+- **Probabilistic coverage asserts flake.** Two crash-loop asserts ("some Async commits lost",
+  "a torn group was recovered") failed intermittently; both were made deterministic or bounded.
+  New coverage asserts should come with a probability bound or a forced case.
+- **Two writers do not group** under the handoff rule; recorded, not changed (results).
+- The e-shop did not move (CPU-bound on facets), as Phase 18 predicted.
+
