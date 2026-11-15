@@ -108,6 +108,13 @@ impl EngineInner {
         }
     }
 
+    /// **Test only:** how often the engine called the table's `apply` and `schema_changed`
+    /// (`None`: not counted by its storage; the reference table counts them).
+    #[doc(hidden)]
+    pub fn sink_calls(&self, table: TableId) -> Option<crate::SinkCalls> {
+        self.table(table)?.probe.sink_calls() // probe: tests of the touched-only apply
+    }
+
     /// Number of versions held for a table (tests and measurements).
     pub fn version_count(&self, table: TableId) -> usize {
         self.table(table).map_or(0, |t| t.probe.version_count()) // probe: tests and measurements

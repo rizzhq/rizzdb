@@ -85,7 +85,7 @@ pub use synchronous::{SyncStats, WaitHistogram};
 pub(crate) use table::Table;
 pub use table::{
     ApplySink, ChunkedRead, DurableComponent, Fetched, Gc, Projection, ReadChunk, RowIdRange,
-    TableProbe, TableReader,
+    SinkCalls, TableProbe, TableReader,
 };
 pub use txn::{CommitTrace, ReadTxn, Txn, TxnKind};
 
@@ -581,7 +581,12 @@ impl EngineInner {
     /// unwind disconnects only that one) and advance their coverage, push to the commit stream,
     /// publish `visible_ts`.
     fn publish_one(&self, section: &mut CommitGuard<'_>, pending: pipeline::Pending) {
-        let pipeline::Pending { record, prevs, .. } = pending;
+        let pipeline::Pending {
+            record,
+            prevs,
+            tables,
+            ..
+        } = pending;
         let commit_ts = record.commit_ts();
         debug_assert_eq!(
             commit_ts.get(),
@@ -591,8 +596,7 @@ impl EngineInner {
         // Only an authority (or publication) failure poisons; representation applies catch
         // their own unwinds (ADR 0016).
         let _poison = crate::synchronous::PoisonOnUnwind(&self.poisoned);
-        // The section's copy of the catalog (no catalog lock in the publish step).
-        let catalog = section.catalog.clone();
+        // Touched-only (ADR 0024 decision 3): the tables `prepare` resolved, no catalog lookup.
         catalog::publish(
             &self.visible_ts,
             commit_ts,
@@ -602,7 +606,7 @@ impl EngineInner {
                     "injected authority panic"
                 );
                 if let Record::Commit(c) = &record {
-                    catalog.apply_commit(c, &prevs);
+                    catalog::apply_commit(&tables, c, &prevs);
                 }
             },
             || {

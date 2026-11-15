@@ -1327,16 +1327,26 @@ impl LsmAuthority {
         self.publish_mem(Self::mem_root(w), Some(frozen));
     }
 
-    /// A commit-section step (the caller holds the commit mutex): freezes the active memtable
-    /// at `applied` if it is non-empty. Returns whether it froze.
-    pub(crate) fn freeze(&self) -> bool {
+    /// A drained commit-section step (the caller holds the commit mutex): freezes the active
+    /// memtable at `at` (the section's `visible_ts`, at or above `applied`; Phase 21 P7) if it
+    /// is non-empty. Returns whether it froze.
+    pub(crate) fn freeze_at(&self, at: Timestamp) -> bool {
         let mut w = self.locks.lock(&self.writer, LockClass::Authority);
         if w.rows.is_empty() && w.keys.is_empty() {
             return false;
         }
-        let at = Timestamp::new(self.applied.load(Ordering::Relaxed));
+        debug_assert!(
+            self.applied.load(Ordering::Relaxed) <= at.get(),
+            "a freeze point at or above the last applied commit"
+        );
         self.freeze_locked(&mut w, at);
         true
+    }
+
+    /// **Tests:** [`LsmAuthority::freeze_at`] the last applied commit.
+    #[cfg(test)]
+    pub(crate) fn freeze(&self) -> bool {
+        self.freeze_at(Timestamp::new(self.applied.load(Ordering::Relaxed)))
     }
 
     /// Counters.
@@ -2229,14 +2239,6 @@ impl LsmAuthority {
             reason: format!("key {key:?} names row {seq}, which has no row at {ts}"),
         }
     }
-
-    fn check_covered(&self, ts: Timestamp) {
-        debug_assert!(
-            ts.get() <= self.applied.load(Ordering::Acquire),
-            "read of table {} at {ts} above its coverage",
-            self.def.id
-        );
-    }
 }
 
 impl TableReader for LsmAuthority {
@@ -2246,14 +2248,12 @@ impl TableReader for LsmAuthority {
 
     fn get(&self, ts: Timestamp, id: RowId) -> Result<Option<Row>> {
         assert_outside_commit_section();
-        self.check_covered(ts);
         let root = self.load();
         Ok(Self::row_in(&root, id.sequence, ts)?.map(|(_, r)| r))
     }
 
     fn get_by_key(&self, ts: Timestamp, key: &Value) -> Result<Option<(RowId, Row)>> {
         assert_outside_commit_section();
-        self.check_covered(ts);
         // One root for both trees (review 13b-6).
         let root = self.load();
         let Some(seq) = Self::owner_in(&root, &encode_pk(key), ts)? else {
@@ -2267,7 +2267,6 @@ impl TableReader for LsmAuthority {
 
     fn key_owner(&self, ts: Timestamp, key: &Value) -> Result<Option<RowId>> {
         assert_outside_commit_section();
-        self.check_covered(ts);
         let root = self.load();
         Ok(Self::owner_in(&root, &encode_pk(key), ts)?.map(row_id))
     }
@@ -2275,7 +2274,6 @@ impl TableReader for LsmAuthority {
     fn scan_chunk(&self, ts: Timestamp, after: Option<RowId>, max: usize) -> Result<RowChunk> {
         assert_outside_commit_section();
         crate::authority::check_chunk_max(max)?;
-        self.check_covered(ts);
         let root = self.load();
         let from = after.map(|id| row_key(id.sequence));
         let bound = from
@@ -2303,7 +2301,6 @@ impl TableReader for LsmAuthority {
 
     fn scan_key_range(&self, ts: Timestamp, range: &KeyRange) -> Result<Vec<(RowId, Row)>> {
         assert_outside_commit_section();
-        self.check_covered(ts);
         let upper = bound_key(range.upper.as_ref());
         let below_upper = |k: &[u8]| match &upper {
             Bound::Included(u) => k <= &u[..],
@@ -2359,7 +2356,6 @@ impl TableReader for LsmAuthority {
         filter: Option<&nexdb_core::ValueRange>,
     ) -> Result<Box<dyn crate::authority::ColumnScan + 'a>> {
         assert_outside_commit_section();
-        self.check_covered(ts);
         let positions = crate::authority::column_scan_args(def, columns, filter)?;
         let counters = self.env.counters.clone();
         let sink = Box::new(move |s: colscan::ColumnScanStats| {
@@ -2408,10 +2404,10 @@ impl ApplySink for LsmAuthority {
     }
 
     fn apply(&self, commit_ts: Timestamp, mutations: &[Applied<'_>]) {
-        if mutations.is_empty() {
-            self.applied.store(commit_ts.get(), Ordering::Release);
-            return;
-        }
+        debug_assert!(
+            !mutations.is_empty(),
+            "an apply carries the table's mutations"
+        );
         let mut w = self.locks.lock(&self.writer, LockClass::Authority);
         debug_assert!(
             commit_ts.get() > self.applied.load(Ordering::Relaxed),
@@ -2481,8 +2477,8 @@ impl ApplySink for LsmAuthority {
         let old = self.schema();
         let new_types = old.segment.types() != next.segment.types();
         if new_types && !(w.rows.is_empty() && w.keys.is_empty()) {
-            let at = Timestamp::new(self.applied.load(Ordering::Relaxed));
-            self.freeze_locked(w, at);
+            // At the DDL's own timestamp (P7): the table's last commit may lie below it.
+            self.freeze_locked(w, ts);
         }
         // The atomic first: `storage_view` reads it without the mutex (code review of item 4,
         // finding 4).
@@ -2527,10 +2523,9 @@ impl DurableComponent for LsmAuthority {
         let wal = self.env.wal_position();
         let keeps_wal = {
             let mut w = self.locks.lock(&self.writer, LockClass::Authority);
-            debug_assert_eq!(
-                self.applied.load(Ordering::Relaxed),
-                ts.get(),
-                "the capture is at the last applied commit"
+            debug_assert!(
+                self.applied.load(Ordering::Relaxed) <= ts.get(),
+                "the capture is at or above the last applied commit"
             );
             let empty = w.rows.is_empty() && w.keys.is_empty();
             let lag = wal.saturating_sub(base);
@@ -2894,16 +2889,8 @@ impl crate::table::TableStorage for LsmAuthority {
     fn mark_task_dead(&self) {
         LsmAuthority::mark_task_dead(self);
     }
-    /// Phase 21 items 2–3: every commit still reaches every table, so in the caller's drained
-    /// section `at` is the last applied commit, the point the freeze uses (item 4a freezes at
-    /// `at` itself).
     fn freeze(&self, at: Timestamp) -> bool {
-        debug_assert_eq!(
-            at.get(),
-            self.applied.load(Ordering::Acquire),
-            "a drained freeze point"
-        );
-        LsmAuthority::freeze(self)
+        LsmAuthority::freeze_at(self, at)
     }
     fn flush_step(
         &self,

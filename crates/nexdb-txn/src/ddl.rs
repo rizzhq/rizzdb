@@ -27,13 +27,8 @@ impl EngineInner {
     ) -> Arc<CatalogSnapshot> {
         let mut next = (*section.catalog).clone();
         change(&mut next);
-        let previous = crate::catalog::swap_for_ddl(
-            &self.locks,
-            &self.catalog,
-            &mut section.catalog,
-            next,
-            commit_ts,
-        );
+        let previous =
+            crate::catalog::swap_for_ddl(&self.locks, &self.catalog, &mut section.catalog, next);
         before_publish(section);
         self.visible_ts.store(commit_ts.get(), Ordering::Release);
         previous

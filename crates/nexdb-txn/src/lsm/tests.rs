@@ -191,6 +191,9 @@ fn commit(
     at: Timestamp,
     mutations: &[RowMutation],
 ) {
+    if mutations.is_empty() {
+        return; // a commit that does not touch the table applies nothing
+    }
     let now = crate::table::coverage_of(reference).upper;
     let prevs: Vec<Option<(u32, Value)>> = mutations
         .iter()
@@ -487,10 +490,8 @@ fn run_equivalence_on(
                 "commit"
             }
             60..68 => {
-                // A commit that does not touch the table.
+                // A commit that does not touch the table: no apply (ADR 0024 decision 3).
                 now += 1;
-                f.lsm.apply(ts(now), &[]);
-                reference.apply(ts(now), &[]);
                 "empty"
             }
             68..76 => {
@@ -522,7 +523,12 @@ fn run_equivalence_on(
             }
         };
         *kinds.entry(kind).or_default() += 1;
-        let c = crate::table::coverage_of(&f.lsm);
+        // The model's `visible_ts` is `now` (ADR 0024 decision 3: the coverage upper bound);
+        // `applied_through` lags it after commits that do not touch the table.
+        let c = nexdb_core::SnapshotInterval {
+            lower: f.lsm.lower(),
+            upper: ts(now),
+        };
         let seqs = reference.allocate_sequence();
         f.lsm.allocate_sequence();
         for t in [
@@ -1246,9 +1252,8 @@ fn the_lost_run_scenario() {
     );
     f.install(&edit);
     assert_eq!(f.lsm.status().uninstalled, 1);
-    // A later commit of another table only; the table is otherwise clean at C2 = 3.
-    f.lsm.apply(ts(3), &[]);
-    reference.apply(ts(3), &[]);
+    // A later commit of another table only (no apply here, ADR 0024 decision 3); the table is
+    // otherwise clean at C2 = 3.
     assert!(f.lsm.active_is_empty() && f.lsm.status().frozen == 0);
     let ticket = f.lsm.begin_checkpoint(ts(3), 2);
     assert!(ticket.dirty, "uninstalled runs make the ticket dirty");

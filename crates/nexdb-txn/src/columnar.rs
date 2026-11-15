@@ -13,8 +13,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 
 use nexdb_core::{
-    Column, ColumnId, ColumnVec, Dict, KeyRange, Result, Row, RowChunk, RowId, SnapshotInterval,
-    TableDef, Timestamp, Value,
+    Column, ColumnId, ColumnVec, Dict, KeyRange, Result, Row, RowChunk, RowId, TableDef, Timestamp,
+    Value,
 };
 use nexdb_log::MutationOp;
 
@@ -66,25 +66,6 @@ impl Chunks {
         self.commit_ts.push(commit_ts);
         self.keys.insert(key, id);
         self.live_bytes += nexdb_log::codec::row_len(row) as u64;
-    }
-
-    /// As the reference authority: only `ts <= applied_through` is asserted (Phase 10).
-    fn check_covered(&self, def: &TableDef, ts: Timestamp) {
-        if cfg!(debug_assertions) {
-            let coverage = self.coverage();
-            assert!(
-                ts <= coverage.upper,
-                "read of table {} at {ts} outside coverage {coverage:?}",
-                def.id
-            );
-        }
-    }
-
-    fn coverage(&self) -> SnapshotInterval {
-        SnapshotInterval {
-            lower: self.lower,
-            upper: self.applied_through,
-        }
     }
 }
 
@@ -190,7 +171,6 @@ impl TableReader for AppendOnlyColumnar {
     fn get(&self, ts: Timestamp, id: RowId) -> Result<Option<Row>> {
         assert_outside_commit_section();
         let mut c = self.locks.read(&self.chunks, LockClass::Authority);
-        c.check_covered(&self.def, ts);
         c.work(1);
         Ok(c.slots.get(&id).and_then(|&slot| c.visible(slot, ts)))
     }
@@ -198,7 +178,6 @@ impl TableReader for AppendOnlyColumnar {
     fn get_by_key(&self, ts: Timestamp, key: &Value) -> Result<Option<(RowId, Row)>> {
         assert_outside_commit_section();
         let mut c = self.locks.read(&self.chunks, LockClass::Authority);
-        c.check_covered(&self.def, ts);
         c.work(1);
         let Some(&id) = c.keys.get(key) else {
             return Ok(None);
@@ -209,7 +188,6 @@ impl TableReader for AppendOnlyColumnar {
     fn key_owner(&self, ts: Timestamp, key: &Value) -> Result<Option<RowId>> {
         assert_outside_commit_section();
         let mut c = self.locks.read(&self.chunks, LockClass::Authority);
-        c.check_covered(&self.def, ts);
         c.work(1);
         let Some(&id) = c.keys.get(key) else {
             return Ok(None);
@@ -221,7 +199,6 @@ impl TableReader for AppendOnlyColumnar {
         assert_outside_commit_section();
         crate::authority::check_chunk_max(max)?;
         let mut c = self.locks.read(&self.chunks, LockClass::Authority);
-        c.check_covered(&self.def, ts);
         let lower = after.map_or(Bound::Unbounded, Bound::Excluded);
         let mut rows = Vec::new();
         let (mut walked, mut last) = (0, None);
@@ -248,7 +225,6 @@ impl TableReader for AppendOnlyColumnar {
         let mut after: Option<Value> = None;
         loop {
             let mut c = self.locks.read(&self.chunks, LockClass::Authority);
-            c.check_covered(&self.def, ts);
             let lower = match &after {
                 Some(key) => Bound::Excluded(key),
                 None => range.lower.as_ref(),
@@ -285,12 +261,14 @@ impl ApplySink for AppendOnlyColumnar {
     }
 
     fn apply(&self, commit_ts: Timestamp, mutations: &[Applied<'_>]) {
+        debug_assert!(
+            !mutations.is_empty(),
+            "an apply carries the table's mutations"
+        );
         let mut c = self.locks.write(&self.chunks, LockClass::Authority);
         debug_assert!(commit_ts > c.applied_through, "commits apply in order");
         c.applied_through = commit_ts;
-        if !mutations.is_empty() {
-            self.durable.note_mutation(commit_ts);
-        }
+        self.durable.note_mutation(commit_ts);
         for applied in mutations {
             let m = applied.mutation;
             debug_assert!(applied.prev.is_none(), "an insert supersedes nothing");
@@ -487,7 +465,6 @@ mod tests {
         let a = AppendOnlyColumnar::new(def(), Timestamp::new(1), 0, std::sync::Arc::default());
         let (late, early) = (put(1, 1, Some("x")), put(2, 0, None));
         a.apply(Timestamp::new(2), &[Applied::insert(&late)]);
-        a.apply(Timestamp::new(3), &[]);
         let third = put(3, 2, Some("x"));
         a.apply(
             Timestamp::new(4),
@@ -530,7 +507,6 @@ mod tests {
         let b = AppendOnlyColumnar::new(def(), Timestamp::new(1), 0, std::sync::Arc::default())
             .with_batch(1);
         b.apply(Timestamp::new(2), &[Applied::insert(&late)]);
-        b.apply(Timestamp::new(3), &[]);
         let third = put(3, 2, Some("x"));
         b.apply(
             Timestamp::new(4),

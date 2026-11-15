@@ -48,6 +48,9 @@ pub(crate) struct Pending {
     pub record: Record,
     /// Per mutation, the superseded version (the authorities' `Applied::prev`).
     pub prevs: Vec<Option<OwnedPrev>>,
+    /// The tables the commit mutates, in `TableId` order (Phase 21, ADR 0024 decision 3;
+    /// none for DDL): the publish step applies exactly these, without a catalog lookup.
+    pub tables: Vec<std::sync::Arc<crate::Table>>,
     /// The transaction's durability.
     pub durability: Durability,
 }

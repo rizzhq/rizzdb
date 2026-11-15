@@ -27,8 +27,8 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 use nexdb_core::{
-    Batch, ColumnId, KeyRange, Result, Row, RowChunk, RowId, SnapshotInterval, TableDef, TableId,
-    Timestamp, Value, ValueRange,
+    Batch, ColumnId, KeyRange, Result, Row, RowChunk, RowId, TableDef, TableId, Timestamp, Value,
+    ValueRange,
 };
 
 use crate::authority::{
@@ -496,6 +496,22 @@ pub trait TableProbe: Send + Sync {
     fn lsm(&self) -> Option<&dyn LsmProbe> {
         None
     }
+
+    /// How often the engine called the table's `ApplySink::apply` and `schema_changed`
+    /// (Phase 21 exit 3, touched-only apply); `None` if the table does not count them.
+    fn sink_calls(&self) -> Option<SinkCalls> {
+        None
+    }
+}
+
+/// [`TableProbe::sink_calls`]: calls of the write side since the table was built.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SinkCalls {
+    /// `ApplySink::apply` calls.
+    pub applies: u64,
+    /// `ApplySink::schema_changed` calls.
+    pub schema_changes: u64,
 }
 
 /// The LSM test and measurement hooks (the `Engine::lsm_*` targets). `#[doc(hidden)] pub`
@@ -658,25 +674,15 @@ impl Table {
         self.last_mutation
             .fetch_max(ts.get(), std::sync::atomic::Ordering::Relaxed);
     }
-
-    /// `[lower, applied_through]`. Phase 21 items 1a–3: every commit still reaches every
-    /// table, so `applied_through` is the last published commit; item 4a replaces the upper
-    /// bound with the engine's `visible_ts` (ADR 0024 decision 3).
-    pub fn coverage(&self) -> SnapshotInterval {
-        // The upper bound first: the lower bound only rises (the LSM table's old order).
-        let upper = self.sink.applied_through();
-        SnapshotInterval {
-            lower: self.reader.lower(),
-            upper,
-        }
-    }
 }
 
 /// **Tests:** the coverage of one implementation, `[lower, applied_through]`.
 #[cfg(all(test, not(loom)))]
-pub(crate) fn coverage_of<T: TableReader + ApplySink + ?Sized>(a: &T) -> SnapshotInterval {
+pub(crate) fn coverage_of<T: TableReader + ApplySink + ?Sized>(
+    a: &T,
+) -> nexdb_core::SnapshotInterval {
     let upper = a.applied_through();
-    SnapshotInterval {
+    nexdb_core::SnapshotInterval {
         lower: a.lower(),
         upper,
     }

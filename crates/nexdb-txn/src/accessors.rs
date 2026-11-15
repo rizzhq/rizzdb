@@ -158,9 +158,15 @@ impl EngineInner {
         self.registry.ages(self.clock().now())
     }
 
-    /// The coverage of a table.
+    /// The coverage of a table: `[lower, visible_ts]` (ADR 0024 decision 3: a table no commit
+    /// in `(applied_through, visible_ts]` touched has no version there).
     pub fn coverage(&self, table: TableId) -> Option<nexdb_core::SnapshotInterval> {
-        Some(self.table(table)?.coverage())
+        // `visible_ts` first: the lower bound only rises, and never above it.
+        let upper = self.visible_ts();
+        Some(nexdb_core::SnapshotInterval {
+            lower: self.table(table)?.reader.lower(),
+            upper,
+        })
     }
 
     /// Number of live commit-stream subscriptions (tests: cancelled ones are dropped on the next
