@@ -100,9 +100,8 @@ synchronous representations (review finding 2).
 
 **Out:**
 - **Partial-column updates** (stock decrement without rewriting the product row). This is
-  Phase 22 in the plan (with the WAL record change and its ADR). The Phase 18 results'
-  emulation table names "21" for checkout and price_stock; that is a slip for 22, and checkout
-  and price_stock keep their full-row rewrites in this phase.
+  Phase 22 in the plan (with the WAL record change and its ADR); checkout and price_stock keep
+  their full-row rewrites in this phase.
 - **Composite keys and key encoding** (Phase 22). `key_range` takes today's `KeyRange` over
   one `Value`.
 - **Column format v2, vectorized decode, the no-merge fast path** (Phase 25). The columnar
