@@ -94,7 +94,7 @@ pub fn write_manifest_v1(vfs: &dyn Vfs, m: &Manifest) -> Result<()> {
 }
 
 /// Writes one WAL segment named after its first record holding `records` (dense), in
-/// `format` 1, 2 or 3 (format 3 frames with `synced_through = commit_ts − 1`), synced; with `cut > 0` the last `cut` bytes are left out (a torn tail).
+/// `format` 1 to 4 (from format 3 on, frames with `synced_through = commit_ts − 1`), synced; with `cut > 0` the last `cut` bytes are left out (a torn tail).
 /// `previous_salt` is avoided for format 2. Returns the name and the salt.
 ///
 /// # Errors
@@ -129,7 +129,7 @@ pub fn write_segment(
     };
     let mut bytes = header.encode();
     for r in records {
-        // As a writer that synced every frame (format 3's `synced_through`).
+        // As a writer that synced every frame (`synced_through` from format 3 on).
         let synced = Timestamp::new(r.commit_ts().get() - 1);
         bytes
             .extend_from_slice(&header.frame(&encode_record_as(r, header.record_format()), synced));

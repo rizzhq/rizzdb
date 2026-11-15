@@ -8,7 +8,7 @@ use nexdb_core::{Error, Result, Timestamp};
 
 use crate::codec::{
     CATALOG_KIND_VERSION_2, FORMAT_1, FORMAT_VERSION, KIND_CATALOG, KIND_COMMIT, KIND_VERSION,
-    decode_record, encode_record,
+    PAYLOAD_FORMAT_2, decode_record, encode_record,
 };
 use crate::probe::{Phase, PhaseProbe, mark};
 use crate::record::Record;
@@ -18,27 +18,34 @@ use crate::vfs::{SyncHandle, Vfs, VfsFile};
 pub const MAX_RECORD: usize = 16 * 1024 * 1024;
 /// Segment magic; the format byte follows it.
 pub const SEGMENT_MAGIC: [u8; 7] = *b"NXWAL\0\0";
-/// Segment format this binary writes and reads (ADR 0018; format 3: ADR 0023 decision 5, frames
-/// carry `synced_through`). A format 1 (P0) or format 2 (P1) segment is recognized and refused,
-/// never read (Phase 19 and Phase 20, decision D2).
-pub const SEGMENT_FORMAT: u8 = 3;
+/// Segment format this binary writes and reads (ADR 0018; frames carry `synced_through` since
+/// format 3, ADR 0023 decision 5; format 4: Phase 22's payload format, ADR 0025). A format 1
+/// (P0), format 2 (P1) or format 3 (before Phase 22) segment is recognized and refused, never
+/// read (Phase 19, Phase 20 and Phase 22, decision D2).
+pub const SEGMENT_FORMAT: u8 = 4;
 /// The P1 segment format (frames without `synced_through`): recognized and refused.
 pub const FORMAT_2: u8 = 2;
+/// The segment format before Phase 22 (frames as in format 4, payload format 2): recognized and
+/// refused.
+pub const FORMAT_3: u8 = 3;
+/// The `Unsupported` reason of a format 3 segment that must be read (Phase 22, decision D2).
+pub const FORMAT_3_UNSUPPORTED: &str = "WAL format 3, a database written before Phase 22, which \
+     this binary no longer reads (decision D2)";
 /// Header length of a format 1 segment: magic, format byte, `first_commit_ts`.
 pub const HEADER_LEN_V1: usize = 16;
-/// Header length of a format 2 or 3 segment: format 1's, then `salt` and `header_crc`.
+/// Header length of a format 2, 3 or 4 segment: format 1's, then `salt` and `header_crc`.
 pub const HEADER_LEN: usize = 28;
 /// Frame header of formats 1 and 2: `len`, `crc`.
 const FRAME_HEADER_V2: usize = 8;
-/// Frame header of format 3: `len`, `crc`, `synced_through`.
+/// Frame header of formats 3 and 4: `len`, `crc`, `synced_through`.
 const FRAME_HEADER: usize = 16;
 
 /// A valid segment header (Phase 9 spec, "Segment header").
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SegmentHeader {
-    /// Segment format: 1 (P0) or 2 (P1), recognized and refused, or 3. Record payloads use
-    /// record format 1 in a format 1 segment, else record format 2
-    /// ([`SegmentHeader::record_format`]).
+    /// Segment format: 1 (P0), 2 (P1) or 3 (before Phase 22), recognized and refused, or 4.
+    /// Record payloads use record format 1 in a format 1 segment, record format 2 in formats
+    /// 2 and 3, and [`FORMAT_VERSION`] in format 4 ([`SegmentHeader::record_format`]).
     pub format: u8,
     /// Commit timestamp of the segment's first record (also in the file name).
     pub first_commit_ts: Timestamp,
@@ -66,7 +73,7 @@ impl SegmentHeader {
         }
     }
 
-    /// The header bytes; formats 2 and 3 end with `crc32c` of the bytes before it.
+    /// The header bytes; formats 2 to 4 end with `crc32c` of the bytes before it.
     pub fn encode(&self) -> Vec<u8> {
         let mut h = Vec::with_capacity(HEADER_LEN);
         h.extend_from_slice(&SEGMENT_MAGIC);
@@ -81,7 +88,7 @@ impl SegmentHeader {
     }
 
     /// Parses the header at the start of a segment's bytes. `None` if it is too short, has an
-    /// unknown magic or format byte, or (formats 2 and 3) its `header_crc` does not match.
+    /// unknown magic or format byte, or (formats 2 to 4) its `header_crc` does not match.
     pub fn parse(data: &[u8]) -> Option<Self> {
         if data.get(..7)? != SEGMENT_MAGIC {
             return None;
@@ -94,7 +101,7 @@ impl SegmentHeader {
                 first_commit_ts: ts,
                 salt: 0,
             }),
-            FORMAT_2 | SEGMENT_FORMAT => {
+            FORMAT_2 | FORMAT_3 | SEGMENT_FORMAT => {
                 let salt = u64::from_le_bytes(data.get(16..24)?.try_into().ok()?);
                 let crc = u32::from_le_bytes(data.get(24..28)?.try_into().ok()?);
                 (crc32c::crc32c(&data[..24]) == crc).then_some(Self {
@@ -109,17 +116,17 @@ impl SegmentHeader {
 
     /// The record format of the payloads in this segment.
     pub fn record_format(&self) -> u8 {
-        if self.format == FORMAT_1 {
-            FORMAT_1
-        } else {
-            FORMAT_VERSION
+        match self.format {
+            FORMAT_1 => FORMAT_1,
+            FORMAT_2 | FORMAT_3 => PAYLOAD_FORMAT_2,
+            _ => FORMAT_VERSION,
         }
     }
 
     /// Length of a frame header in this segment: 8 bytes (`len`, `crc`) in formats 1 and 2,
-    /// 16 in format 3 (`synced_through` follows the CRC).
+    /// 16 from format 3 on (`synced_through` follows the CRC).
     pub fn frame_header_len(&self) -> usize {
-        if self.format == SEGMENT_FORMAT {
+        if self.format >= FORMAT_3 {
             FRAME_HEADER
         } else {
             FRAME_HEADER_V2
@@ -127,8 +134,8 @@ impl SegmentHeader {
     }
 
     /// Frame CRC: `crc32c(len_le ‖ payload)` in format 1, `crc32c(salt_le ‖ len_le ‖
-    /// payload)` in format 2, `crc32c(salt_le ‖ len_le ‖ synced_through_le ‖ payload)` in
-    /// format 3 (`extra` is the `synced_through` bytes, empty before format 3).
+    /// payload)` in format 2, `crc32c(salt_le ‖ len_le ‖ synced_through_le ‖ payload)` from
+    /// format 3 on (`extra` is the `synced_through` bytes, empty before format 3).
     fn frame_crc(&self, len_le: &[u8], extra: &[u8], payload: &[u8]) -> u32 {
         let seed = if self.format == FORMAT_1 {
             0
@@ -139,7 +146,7 @@ impl SegmentHeader {
         crc32c::crc32c_append(seed, payload)
     }
 
-    /// Frames a payload for this segment: `len | crc | payload`, and in format 3
+    /// Frames a payload for this segment: `len | crc | payload`, and from format 3 on
     /// `len | crc | synced_through | payload` (ADR 0023 decision 5: `synced_through` is the
     /// WAL's durable timestamp when the frame was appended; ignored before format 3).
     pub fn frame(&self, payload: &[u8], synced_through: Timestamp) -> Vec<u8> {
@@ -147,7 +154,7 @@ impl SegmentHeader {
             .expect("payload bounded by MAX_RECORD")
             .to_le_bytes();
         let synced = synced_through.get().to_le_bytes();
-        let extra: &[u8] = if self.format == SEGMENT_FORMAT {
+        let extra: &[u8] = if self.format >= FORMAT_3 {
             &synced
         } else {
             &[]
@@ -219,8 +226,8 @@ fn frame_at(data: &[u8], pos: usize, header: &SegmentHeader) -> Option<(Record, 
         .map(|r| (r, len, synced))
 }
 
-/// Whether a segment's bytes may hold acknowledged data: a valid frame after a valid format 2
-/// or 3 header, a genuine format 1 header followed by a non-zero byte (P0 frames are not decoded
+/// Whether a segment's bytes may hold acknowledged data: a valid frame after a valid format 2,
+/// 3 or 4 header, a genuine format 1 header followed by a non-zero byte (P0 frames are not decoded
 /// any more, Phase 19), an invalid header that is not a torn empty segment (non-zero bytes
 /// after the header area), or a format 2 header whose format byte was corrupted to 1. The last
 /// three are conservative: their frames, format or salt are not checked, and [`read_wal`]
@@ -240,8 +247,8 @@ pub(crate) fn is_format_1_segment(data: &[u8]) -> bool {
     SegmentHeader::parse(data).is_some_and(|h| h.format == FORMAT_1) && !disguised_format_2(data)
 }
 
-/// Whether a header that parses as format 1 is a format 2 or 3 header whose format byte was
-/// corrupted to 1: its first 28 bytes with byte 7 set to 2 or 3 carry a valid `header_crc`. A
+/// Whether a header that parses as format 1 is a format 2, 3 or 4 header whose format byte was
+/// corrupted to 1: its first 28 bytes with byte 7 set to 2, 3 or 4 carry a valid `header_crc`. A
 /// genuine format 1 segment matches only by a 2^-32 chance (bytes 16..28 are frame bytes).
 fn disguised_format_2(data: &[u8]) -> bool {
     let Some(head) = data.get(..HEADER_LEN) else {
@@ -251,17 +258,19 @@ fn disguised_format_2(data: &[u8]) -> bool {
         return false;
     }
     let mut head = head.to_vec();
-    [FORMAT_2, SEGMENT_FORMAT].into_iter().any(|format| {
-        head[7] = format;
-        SegmentHeader::parse(&head).is_some()
-    })
+    [FORMAT_2, FORMAT_3, SEGMENT_FORMAT]
+        .into_iter()
+        .any(|format| {
+            head[7] = format;
+            SegmentHeader::parse(&head).is_some()
+        })
 }
 
 /// Cheap pre-filter before the CRC: whether a frame of a segment with `header` starting at
 /// `pos` could hold a record after `last_ts`. Payload byte 0 is the segment's record format,
 /// byte 1 a known kind; record format 1 has `commit_ts` at payload offset 2 (minimum payload
-/// 10 bytes), record format 2 a known `kind_version` at 2 and `commit_ts` at 3 (minimum 11
-/// bytes).
+/// 10 bytes), record formats 2 and 3 a known `kind_version` at 2 and `commit_ts` at 3 (minimum
+/// 11 bytes).
 fn plausible_frame(data: &[u8], pos: usize, last_ts: Timestamp, header: &SegmentHeader) -> bool {
     let (min_payload, ts_at) = if header.format == FORMAT_1 {
         (10, 2)
@@ -333,6 +342,25 @@ fn torn_header(data: &[u8]) -> bool {
     };
     data.get(area..)
         .is_none_or(|rest| rest.iter().all(|b| *b == 0))
+}
+
+/// The `Unsupported` error of a segment `name` of an older `format` that must be read, if it is
+/// one (decision D2): format 1 (P0, Phase 19), format 2 (P1, no `synced_through`, Phase 20) and
+/// format 3 (payload format 2: row ids with a partition, single-column keys; Phase 22).
+pub(crate) fn old_format_unsupported(name: &str, format: u8) -> Option<Error> {
+    match format {
+        FORMAT_1 => Some(crate::checkpoint::legacy_unsupported(name, "WAL format 1")),
+        FORMAT_2 => Some(Error::Unsupported {
+            message: format!(
+                "{name}: WAL format 2, which this binary no longer reads (Phase 20, WAL format 3; \
+                 decision D2)"
+            ),
+        }),
+        FORMAT_3 => Some(Error::Unsupported {
+            message: format!("{name}: {FORMAT_3_UNSUPPORTED}"),
+        }),
+        _ => None,
+    }
 }
 
 fn corrupted(file: &str, offset: usize, reason: impl Into<String>) -> Error {
@@ -438,8 +466,8 @@ impl<'a> WalReader<'a> {
     /// `WalCorrupted` for a rule violation (missing or misnamed segment, invalid header that is
     /// not a torn tail, invalid frame before a valid one that is not an accepted torn group, a
     /// gap, a segment of an older format after a newer one); `Unsupported` naming the segment
-    /// for any other format 1 or 2 segment it must read (Phase 19 and 20, decision D2: covered
-    /// ones are skipped unread); I/O errors. After an error the reader yields nothing more.
+    /// for any other format 1, 2 or 3 segment it must read (Phase 19, 20 and 22, decision D2:
+    /// covered ones are skipped unread); I/O errors. After an error the reader yields nothing more.
     pub fn next_segment(&mut self) -> Result<Option<WalSegment>> {
         if self.done {
             return Ok(None);
@@ -518,18 +546,8 @@ impl<'a> WalReader<'a> {
                     ),
                 ));
             }
-            // Phase 19 (decision D2): a P0 segment is refused, never read.
-            if header.format == FORMAT_1 {
-                return Err(crate::checkpoint::legacy_unsupported(&name, "WAL format 1"));
-            }
-            // Phase 20 (decision D2 again): a P1 segment (no `synced_through`) is refused too.
-            if header.format == FORMAT_2 {
-                return Err(Error::Unsupported {
-                    message: format!(
-                        "{name}: WAL format 2, which this binary no longer reads (Phase 20, \
-                         WAL format 3; decision D2)"
-                    ),
-                });
+            if let Some(e) = old_format_unsupported(&name, header.format) {
+                return Err(e);
             }
             self.newest_format = header.format;
             self.first_read = false;
@@ -622,7 +640,7 @@ impl<'a> WalReader<'a> {
 }
 
 /// The timestamp and total length of a CRC-valid frame at `pos`, without decoding the record
-/// beyond its timestamp (record format 1: payload offset 2, record format 2: offset 3).
+/// beyond its timestamp (record format 1: payload offset 2, record formats 2 and 3: offset 3).
 fn frame_ts_at(data: &[u8], pos: usize, header: &SegmentHeader) -> Option<(Timestamp, usize)> {
     let (payload, len, _) = checked_frame(data, pos, header)?;
     let at = if header.format == FORMAT_1 { 2 } else { 3 };
@@ -1067,7 +1085,7 @@ impl WalWriter {
 
     /// Appends a record without syncing it (ADR 0023 decision 2.2). A rollover first syncs the
     /// old segment (raising the synced-through timestamp to its last frame), then creates the
-    /// new segment. The frame carries the synced-through timestamp ([`SEGMENT_FORMAT`] 3).
+    /// new segment. The frame carries the synced-through timestamp (from segment format 3 on).
     ///
     /// # Errors
     ///
@@ -1341,7 +1359,7 @@ fn new_segment(
     Ok((file, header))
 }
 
-/// The salt of the newest segment before `first_commit_ts` with a valid format 2 or 3 header, if
+/// The salt of the newest segment before `first_commit_ts` with a valid format 2, 3 or 4 header, if
 /// any: the segment a new one at `first_commit_ts` follows.
 fn previous_salt(vfs: &dyn Vfs, first_commit_ts: Timestamp) -> Result<Option<u64>> {
     for (ts, name) in list_segments(vfs)?.into_iter().rev() {
@@ -1982,6 +2000,40 @@ mod tests {
         );
     }
 
+    /// Phase 22 (decision D2): a format 3 segment (payload format 2, before Phase 22) that must
+    /// be read is refused, and covered by the replay start, it is skipped unread.
+    #[test]
+    fn format_3_segments_are_refused() {
+        let vfs = SimVfs::new(1);
+        crate::testing::write_segment(&vfs, &[rec(1, 10), rec(2, 10)], FORMAT_3, 0, None).unwrap();
+        match read_wal(&vfs, Timestamp::ZERO) {
+            Err(Error::Unsupported { message }) => assert_eq!(
+                message,
+                format!(
+                    "{}: {FORMAT_3_UNSUPPORTED}",
+                    segment_name(Timestamp::new(1))
+                )
+            ),
+            other => panic!("expected Unsupported, got {other:?}"),
+        }
+        assert!(FORMAT_3_UNSUPPORTED.contains("a database written before Phase 22"));
+        let mut w =
+            WalWriter::create(Arc::new(vfs.clone()), Timestamp::new(3), 1 << 20, None).unwrap();
+        w.append(&rec(3, 10)).unwrap();
+        assert_eq!(
+            timestamps(&read_wal(&vfs, Timestamp::new(2)).unwrap()),
+            vec![3]
+        );
+        // A format 3 segment after a format 4 one is corruption, as any older format is.
+        let vfs = SimVfs::new(2);
+        crate::testing::write_segment(&vfs, &[rec(1, 10)], SEGMENT_FORMAT, 0, None).unwrap();
+        crate::testing::write_segment(&vfs, &[rec(2, 10)], FORMAT_3, 0, None).unwrap();
+        assert!(matches!(
+            read_wal(&vfs, Timestamp::ZERO),
+            Err(Error::WalCorrupted { reason, .. }) if reason.contains("format 3 segment after a format 4")
+        ));
+    }
+
     #[test]
     fn segment_names() {
         assert_eq!(
@@ -2348,8 +2400,8 @@ mod tests {
     fn format_2_header_layout() {
         let h = SegmentHeader::new(Timestamp::new(7), 0x0102_0304_0506_0708);
         let bytes = h.encode();
-        // Format 3 keeps format 2's header layout (only the format byte differs).
-        let mut expected = b"NXWAL\0\0\x03".to_vec();
+        // Formats 3 and 4 keep format 2's header layout (only the format byte differs).
+        let mut expected = b"NXWAL\0\0\x04".to_vec();
         expected.extend_from_slice(&7u64.to_le_bytes());
         expected.extend_from_slice(&0x0102_0304_0506_0708u64.to_le_bytes());
         let crc = crc32c::crc32c(&expected);
@@ -2374,14 +2426,19 @@ mod tests {
             (1, Timestamp::new(7), 0)
         );
         assert_eq!((h1.header_len(), h1.encode()), (HEADER_LEN_V1, v1.clone()));
-        v1[7] = 4;
+        v1[7] = 5;
         assert_eq!(SegmentHeader::parse(&v1), None, "unknown format byte");
-        // Format 2 parses (to be refused by the reader).
-        let mut v2 = bytes.clone();
-        v2[7] = FORMAT_2;
-        let crc = crc32c::crc32c(&v2[..24]);
-        v2[24..].copy_from_slice(&crc.to_le_bytes());
-        assert_eq!(SegmentHeader::parse(&v2).map(|h| h.format), Some(FORMAT_2));
+        // Formats 2 and 3 parse (to be refused by the reader).
+        for format in [FORMAT_2, FORMAT_3] {
+            let mut old = bytes.clone();
+            old[7] = format;
+            let crc = crc32c::crc32c(&old[..24]);
+            old[24..].copy_from_slice(&crc.to_le_bytes());
+            let h = SegmentHeader::parse(&old).unwrap();
+            assert_eq!(h.format, format);
+            assert_eq!(h.record_format(), PAYLOAD_FORMAT_2);
+        }
+        assert_eq!(h.record_format(), FORMAT_VERSION);
     }
 
     #[test]
