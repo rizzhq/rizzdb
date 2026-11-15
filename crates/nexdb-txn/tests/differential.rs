@@ -289,6 +289,68 @@ fn engine_recovers_after_crash_to_a_model_state() {
     });
 }
 
+/// Phase 20 exit criterion 3 (the model with durability modes): histories whose commits are
+/// randomly `Async` or `Sync`, halted and crashed anywhere. The recovered state equals the model
+/// at a prefix `k` of the commit order that contains every acknowledged `Sync` commit; `Async`
+/// commits after it may be lost (only together with everything after them), and nothing beyond
+/// what was written is recovered.
+#[test]
+fn async_and_sync_histories_recover_to_a_prefix() {
+    let (mut lost_async, mut runs) = (0usize, 0usize);
+    seed::for_each_seed(300, |s| {
+        let mut rng = ChaCha8Rng::seed_from_u64(s);
+        let ops = generate(s, &history_config());
+        let mut model = Model::new();
+        execute(&mut model, &ops);
+        let vfs = SimVfs::new(rng.random());
+        let engine = Engine::create(Arc::new(vfs.clone()), config()).unwrap();
+        vfs.halt_after(rng.random_range(10..200));
+        let mut target = common::EngineTarget::new(&engine);
+        target.async_ratio = 0.5;
+        let results = execute_steps(&mut target, &ops, |_, _| {});
+        let sync_acked = target.sync_acked.map_or(1, Timestamp::get);
+        drop(target);
+        let acked = results
+            .iter()
+            .filter_map(|r| match r {
+                OpResult::Committed(Some(ts)) => Some(ts.get()),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(1);
+        let unknown = results.contains(&OpResult::CommitFailed(Error::CommitOutcomeUnknown));
+        let written = acked + u64::from(unknown);
+        drop(engine);
+        let recovered = Engine::open(Arc::new(vfs.crash(rng.random())), config()).unwrap();
+        let k = recovered.visible_ts().get();
+        assert!(
+            sync_acked <= k && k <= written,
+            "seed {s}: recovered {k}, acknowledged Sync {sync_acked}, written {written}"
+        );
+        runs += 1;
+        lost_async += usize::from(k < acked);
+        let expected = model.versions_at(ITEMS, Timestamp::new(k)).unwrap();
+        assert_eq!(
+            recovered.latest_versions(ITEMS).unwrap(),
+            expected,
+            "seed {s}: rows with their commit timestamps at the prefix {k}"
+        );
+        let mut txn = recovered.begin();
+        let row = nexdb_model::history::RowSpec {
+            category: std::sync::Arc::from("r"),
+            value: None,
+            payload: None,
+        }
+        .to_row(1_000);
+        txn.insert(ITEMS, row).unwrap();
+        assert_eq!(txn.commit(), Ok(Some(Timestamp::new(k + 1))));
+    });
+    eprintln!("{lost_async} of {runs} recoveries lost acknowledged Async commits");
+    if seed::env_seed().is_none() {
+        assert!(lost_async > 0, "some crash lost an Async suffix");
+    }
+}
+
 fn range_config() -> HistoryConfig {
     HistoryConfig {
         gc_ratio: 0.05,

@@ -146,6 +146,10 @@ fn worker(
             txn.abort();
             End::Abort
         } else {
+            // Phase 20: mixed durability; the model is indifferent (no crash here).
+            if rng.random_bool(0.3) {
+                txn.set_durability(nexdb_txn::Durability::Async);
+            }
             let (result, trace) = txn.commit_traced();
             if let Some(t) = trace {
                 assert!(t.visible <= t.assigned, "visible_ts <= assigned_ts");

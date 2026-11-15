@@ -64,6 +64,7 @@ pub use executor::{Executor, Step, TaskHandle, ThreadExecutor};
 pub use index::IndexStats;
 pub use locks::{LockClass, LockStatsSnapshot};
 pub use lsm::{LSM_TINY_VAR, LsmConfig, LsmStatus, RowStorage, STORAGE_VAR, lsm_tiny};
+pub use pipeline::Durability;
 pub use projection::ProjectionStats;
 pub use registry::{
     Horizons, MaintenancePurpose, PinAge, PinAges, PinKind, Revocation, SnapshotPin,
@@ -258,6 +259,19 @@ impl Engine {
             inner.weak = weak.clone();
             inner
         });
+        // Phase 20: an LSM flush makes its memtable's `freeze_ts` durable before it installs.
+        let weak = std::sync::Arc::downgrade(&inner);
+        let hook: lsm::DurableHook = std::sync::Arc::new(move |ts: Timestamp| {
+            let Some(engine) = weak.upgrade() else {
+                return Ok(());
+            };
+            if engine.durable_ts() >= ts {
+                return Ok(());
+            }
+            engine.sync().map(|_| ())
+        });
+        let fresh = inner.lsm_env.durable.set(hook).is_ok();
+        assert!(fresh, "an LSM environment serves one engine");
         for rep in inner.rep_ids() {
             inner.spawn_task(rep);
         }
@@ -640,6 +654,36 @@ impl EngineInner {
                 true
             },
         )
+    }
+
+    /// Makes every commit assigned so far durable (ADR 0023 decision 4) and returns
+    /// `durable_ts` after the sync: `Async` commits up to it now survive a crash.
+    ///
+    /// # Errors
+    ///
+    /// `Poisoned` if the engine was poisoned before; `CommitOutcomeUnknown` if the sync failed
+    /// (the engine is then poisoned).
+    pub fn sync(&self) -> Result<Timestamp> {
+        let target = self.assigned_ts.load(Ordering::Acquire);
+        let durable = || Timestamp::new(self.durable_ts.load(Ordering::Acquire));
+        if durable().get() >= target {
+            return Ok(durable());
+        }
+        if self.poisoned() {
+            return Err(nexdb_core::Error::Poisoned);
+        }
+        self.leader.await_durable(
+            &self.locks,
+            &self.durable_ts,
+            &self.poisoned,
+            target,
+            |point: &nexdb_log::wal::SyncPoint| point.sync().ok().map(Timestamp::get),
+        );
+        if durable().get() >= target {
+            Ok(durable())
+        } else {
+            Err(nexdb_core::Error::CommitOutcomeUnknown)
+        }
     }
 
     /// The highest commit timestamp handed out and appended to the WAL (ADR 0023 decision 1).

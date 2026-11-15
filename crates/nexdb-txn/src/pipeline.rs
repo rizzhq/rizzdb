@@ -35,7 +35,6 @@ pub enum Durability {
     /// it is durable. A crash loses a suffix of the commit order that contains no acknowledged
     /// `Sync` commit; `Async` commits in it are lost, and readers may have seen them.
     /// `Engine::sync()` makes everything assigned durable.
-    #[cfg_attr(not(loom), allow(dead_code))] // set by `Txn::set_durability` (work item 3)
     Async,
 }
 

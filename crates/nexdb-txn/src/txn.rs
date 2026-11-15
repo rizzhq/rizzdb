@@ -197,6 +197,17 @@ impl<'e> Txn<'e> {
         }
     }
 
+    /// Sets when `commit()` returns (ADR 0023 decision 4): [`Durability::Sync`] (the default)
+    /// once the commit is durable and visible, [`Durability::Async`] once it is visible.
+    pub fn set_durability(&mut self, durability: Durability) {
+        self.durability = durability;
+    }
+
+    /// The transaction's durability.
+    pub fn durability(&self) -> Durability {
+        self.durability
+    }
+
     /// The transaction's snapshot.
     pub fn snapshot(&self) -> Snapshot {
         self.snapshot

@@ -93,7 +93,16 @@ fn crash() {
     let iterations = usize::try_from(arg("--iterations", 20)).expect("iterations");
     let storage = storage();
     let t = Instant::now();
-    let stats = nexdb_bench::crash::crash_loop_with(rows, iterations, arg("--seed", 1), storage);
+    // Phase 20: `--async-percent P` makes P % of the driver's commits `Durability::Async`.
+    #[allow(clippy::cast_precision_loss)]
+    let async_ratio = arg("--async-percent", 0).min(100) as f64 / 100.0;
+    let stats = nexdb_bench::crash::crash_loop_durability(
+        rows,
+        iterations,
+        arg("--seed", 1),
+        storage,
+        async_ratio,
+    );
     println!(
         "crash loop ({rows} rows, {storage:?}) in {:?}: {stats:#?}",
         t.elapsed()
@@ -348,7 +357,7 @@ fn main() {
         Some("recovery") => recovery(),
         _ => {
             eprintln!(
-                "usage: nexdb-experiment correctness|crash|recovery|v1|v2|v3|latency|commit-disk|new-values|lsm-reads|help-tail|column-scan|drop-column|eshop|eshop-analytics [--products P] [--clients C] [--lines N] [--csv F] [--fio-p50-us X] [--ops N] [--commits N] [--dir D] [--checkpoints 0|1] [--paced-seconds S] [--rate R] [--rows N] [--seconds S] [--iterations K] [--commit-rate R] [--seed X] [--storage lsm|reference|column] [--lsm standard|tiny] [--lock-stats 0|1] [--maintenance standard|heavy] [--representations 0|1] [--segment-size BYTES] [--checkpoint-seconds S] [--l0-phase K] [--runs N] [--dirty-updates N]"
+                "usage: nexdb-experiment correctness|crash|recovery|v1|v2|v3|latency|commit-disk|new-values|lsm-reads|help-tail|column-scan|drop-column|eshop|eshop-analytics [--products P] [--clients C] [--lines N] [--csv F] [--fio-p50-us X] [--ops N] [--commits N] [--dir D] [--checkpoints 0|1] [--paced-seconds S] [--rate R] [--rows N] [--seconds S] [--iterations K] [--commit-rate R] [--seed X] [--async-percent P] [--storage lsm|reference|column] [--lsm standard|tiny] [--lock-stats 0|1] [--maintenance standard|heavy] [--representations 0|1] [--segment-size BYTES] [--checkpoint-seconds S] [--l0-phase K] [--runs N] [--dirty-updates N]"
             );
             std::process::exit(2);
         }

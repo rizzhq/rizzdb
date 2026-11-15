@@ -9,7 +9,7 @@ use nexdb_core::{
 };
 use nexdb_model::history::{HistoryTarget, OpResult};
 use nexdb_txn::testing::ShadowValidator;
-use nexdb_txn::{Engine, Txn};
+use nexdb_txn::{Durability, Engine, Txn};
 
 /// Drives an engine with Phase 0 histories.
 pub struct EngineTarget<'e> {
@@ -33,6 +33,26 @@ pub struct EngineTarget<'e> {
     storage_rng: u64,
     /// `maintain_storage()` calls that did work.
     pub storage_steps: usize,
+    /// Phase 20: the probability that a commit is `Durability::Async` (from its own
+    /// deterministic sequence; 0, the default, keeps every commit `Sync`).
+    pub async_ratio: f64,
+    async_rng: u64,
+    /// The highest acknowledged `Sync` commit (it must survive every crash).
+    pub sync_acked: Option<Timestamp>,
+    /// Acknowledged `Async` commits.
+    pub async_commits: usize,
+}
+
+/// A uniform draw in [0, 1) from a splitmix64 counter.
+fn splitmix(state: &mut u64) -> f64 {
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^= z >> 31;
+    #[allow(clippy::cast_precision_loss)]
+    let u = (z >> 11) as f64 / (1u64 << 53) as f64;
+    u
 }
 
 /// Runs a logical query in a transaction.
@@ -51,6 +71,10 @@ impl<'e> EngineTarget<'e> {
             storage_ratio: 0.1,
             storage_rng: 0x9e37_79b9_7f4a_7c15,
             storage_steps: 0,
+            async_ratio: 0.0,
+            async_rng: 0x2545_f491_4f6c_dd1d,
+            sync_acked: None,
+            async_commits: 0,
         }
     }
 
@@ -59,14 +83,7 @@ impl<'e> EngineTarget<'e> {
         if self.storage_ratio <= 0.0 {
             return false;
         }
-        self.storage_rng = self.storage_rng.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.storage_rng;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^= z >> 31;
-        #[allow(clippy::cast_precision_loss)]
-        let u = (z >> 11) as f64 / (1u64 << 53) as f64;
-        u < self.storage_ratio
+        splitmix(&mut self.storage_rng) < self.storage_ratio
     }
 
     /// Whether the index path can answer at `ts` (waiting for maintenance); counts the outcome.
@@ -137,8 +154,21 @@ impl<'e> HistoryTarget for EngineTarget<'e> {
     ) -> Result<Vec<(RowId, Row)>, Error> {
         txn.scan_range(table, range)
     }
-    fn commit(&mut self, txn: Txn<'e>) -> Result<Option<Timestamp>, Error> {
+    fn commit(&mut self, mut txn: Txn<'e>) -> Result<Option<Timestamp>, Error> {
+        let durability =
+            if self.async_ratio > 0.0 && splitmix(&mut self.async_rng) < self.async_ratio {
+                Durability::Async
+            } else {
+                Durability::Sync
+            };
+        txn.set_durability(durability);
         let result = txn.commit();
+        if let Ok(Some(ts)) = result {
+            match durability {
+                Durability::Sync => self.sync_acked = Some(ts),
+                Durability::Async => self.async_commits += 1,
+            }
+        }
         self.validator.drain();
         if self.storage_roll() && self.engine.maintain_storage() {
             self.storage_steps += 1;
