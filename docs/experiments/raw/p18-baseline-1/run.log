@@ -1,0 +1,27 @@
+run=p18-baseline-1 commit=c8873eac7c8b52aa9921aa7be83e6ca5b0518906 suite=baseline start=2026-11-14T23:30:19+00:00
+dpkg-preconfigure: unable to re-open stdin: No such file or directory
+info: downloading installer
+info: profile set to minimal
+info: default host tuple is x86_64-unknown-linux-gnu
+info: skipping toolchain installation
+info: syncing channel updates for 1.99.1-x86_64-unknown-linux-gnu
+info: latest update on 2026-10-15 for version 1.99.1 (58cf8f9c3 2026-10-13)
+info: downloading 3 components
+info: default toolchain set to 1.99.1-x86_64-unknown-linux-gnu
+info: checking for self-update (current version: 1.29.3)
+info: syncing channel updates for 1.99.1-x86_64-unknown-linux-gnu
+info: latest update on 2026-10-15 for version 1.99.1 (58cf8f9c3 2026-10-13)
+info: downloading 2 components
+== commit-disk-nvme: /opt/nexdb/target/release/nexdb-experiment commit-disk --dir /mnt/nvme/commit-disk --fio-p50-us 74 (2026-11-14T23:32:47+00:00)
+== commit-disk-pd: /opt/nexdb/target/release/nexdb-experiment commit-disk --dir /mnt/pd/commit-disk --fio-p50-us 856 (2026-11-14T23:35:41+00:00)
+== eshop-nvme: /opt/nexdb/target/release/nexdb-experiment eshop --dir /mnt/nvme/eshop (2026-11-14T23:38:36+00:00)
+== eshop-pd: /opt/nexdb/target/release/nexdb-experiment eshop --dir /mnt/pd/eshop (2026-11-14T23:41:31+00:00)
+== eshop-paced-nvme: /opt/nexdb/target/release/nexdb-experiment eshop --dir /mnt/nvme/eshop-paced --rate 47 (2026-11-14T23:44:27+00:00)
+== latency-reference: /opt/nexdb/target/release/nexdb-experiment latency --seconds 60 (2026-11-14T23:47:22+00:00)
+== latency-lsm: /opt/nexdb/target/release/nexdb-experiment latency --seconds 60 --storage lsm (2026-11-14T23:48:29+00:00)
+== wa-lsm: /opt/nexdb/target/release/nexdb-experiment latency --seconds 600 --storage lsm (2026-11-14T23:49:49+00:00)
+== wa-column: /opt/nexdb/target/release/nexdb-experiment latency --seconds 600 --storage column (2026-11-15T00:00:10+00:00)
+== lsm-reads: /opt/nexdb/target/release/nexdb-experiment lsm-reads --rows 1000000 (2026-11-15T00:10:33+00:00)
+== recovery-lsm: /opt/nexdb/target/release/nexdb-experiment recovery --storage lsm --rows 1000000 (2026-11-15T00:11:38+00:00)
+== recovery-column: /opt/nexdb/target/release/nexdb-experiment recovery --storage column --rows 1000000 (2026-11-15T00:12:41+00:00)
+finished: 2026-11-15T00:13:46+00:00 status=ok

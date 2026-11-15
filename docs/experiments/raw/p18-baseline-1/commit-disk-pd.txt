@@ -1,0 +1,187 @@
+lsm config: LsmConfig { memory_budget: 268435456, block_bytes: 4096, bloom_bits_per_key: 10, run_target_bytes: 8388608, level_base_bytes: 33554432, level_ratio: 10, l0_trigger: 4, l0_stop: 12, max_frozen: 2, max_memtable_age: 60s, checkpoint_wal_bytes: 67108864, stall_timeout: 60s, memtable_bytes: None, block_cache: true, max_block_entries: 1024, column_block_bytes: 16384 }
+A W=1: DiskRun { writers: 1, commits_per_s: 1173.8272541020935, commit: [827.048µs, 1.144031ms, 2.046982ms], section: [840.074µs, 2.048ms], sync: [802.816µs, 829.186µs, 1.14688ms], fsync_share: 0.9870392370195958, commit_max: 3.472881ms, slow_commits: 0, per_writer: [23495, 23495], commit_wait_mean: 92ns, section_max: 4.096ms, checkpoints: 1 }
+A W=2: DiskRun { writers: 2, commits_per_s: 1073.4763678641643, commit: [1.733265ms, 6.793461ms, 14.14989ms], section: [921.164µs, 2.048ms], sync: [835.584µs, 904.27µs, 1.933312ms], fsync_share: 0.9816601604057474, commit_max: 25.605758ms, slow_commits: 0, per_writer: [10759, 10815], commit_wait_mean: 926.422µs, section_max: 16.384ms, checkpoints: 2 }
+A W=4: DiskRun { writers: 4, commits_per_s: 1052.1241549045155, commit: [3.624632ms, 8.834494ms, 26.527829ms], section: [939.728µs, 2.048ms], sync: [868.352µs, 919.956µs, 1.540096ms], fsync_share: 0.9789598692387584, commit_max: 45.741755ms, slow_commits: 0, per_writer: [5259, 5320], commit_wait_mean: 2.842802ms, section_max: 16.384ms, checkpoints: 2 }
+A W=8: DiskRun { writers: 8, commits_per_s: 1032.3407381182185, commit: [7.414764ms, 21.148942ms, 45.934602ms], section: [956.809µs, 2.048ms], sync: [901.12µs, 936.907µs, 1.47456ms], fsync_share: 0.9791996103715579, commit_max: 86.161697ms, slow_commits: 0, per_writer: [2507, 2651], commit_wait_mean: 6.768368ms, section_max: 16.384ms, checkpoints: 2 }
+A W=16: DiskRun { writers: 16, commits_per_s: 1048.1062343464666, commit: [14.057795ms, 50.760815ms, 165.588315ms], section: [942.519µs, 4.096ms], sync: [835.584µs, 922.144µs, 2.424832ms], fsync_share: 0.9783823986572154, commit_max: 205.809392ms, slow_commits: 64, per_writer: [1277, 1342], commit_wait_mean: 14.290921ms, section_max: 16.384ms, checkpoints: 2 }
+B: DiskRun { writers: 8, commits_per_s: 999.8627884473169, commit: [965.747µs, 9.198297ms, 15.635373ms], section: [907.265µs, 2.048ms], sync: [868.352µs, 889.398µs, 1.212416ms], fsync_share: 0.9803067460995409, commit_max: 29.594246ms, slow_commits: 0, per_writer: [7504, 7505], commit_wait_mean: 1.328537ms, section_max: 8.192ms, checkpoints: 5 }
+commit-disk: DiskReport {
+    environment: "4 CPUs (x86_64), /dev/nvme0n2 on /mnt/pd type ext4 (rw,noatime)",
+    gate_sync_p50: [
+        901.12µs,
+        868.352µs,
+    ],
+    valid: true,
+    gate_reason: None,
+    saturated: [
+        DiskRun {
+            writers: 1,
+            commits_per_s: 1173.8272541020935,
+            commit: [
+                827.048µs,
+                1.144031ms,
+                2.046982ms,
+            ],
+            section: [
+                840.074µs,
+                2.048ms,
+            ],
+            sync: [
+                802.816µs,
+                829.186µs,
+                1.14688ms,
+            ],
+            fsync_share: 0.9870392370195958,
+            commit_max: 3.472881ms,
+            slow_commits: 0,
+            per_writer: [
+                23495,
+                23495,
+            ],
+            commit_wait_mean: 92ns,
+            section_max: 4.096ms,
+            checkpoints: 1,
+        },
+        DiskRun {
+            writers: 2,
+            commits_per_s: 1073.4763678641643,
+            commit: [
+                1.733265ms,
+                6.793461ms,
+                14.14989ms,
+            ],
+            section: [
+                921.164µs,
+                2.048ms,
+            ],
+            sync: [
+                835.584µs,
+                904.27µs,
+                1.933312ms,
+            ],
+            fsync_share: 0.9816601604057474,
+            commit_max: 25.605758ms,
+            slow_commits: 0,
+            per_writer: [
+                10759,
+                10815,
+            ],
+            commit_wait_mean: 926.422µs,
+            section_max: 16.384ms,
+            checkpoints: 2,
+        },
+        DiskRun {
+            writers: 4,
+            commits_per_s: 1052.1241549045155,
+            commit: [
+                3.624632ms,
+                8.834494ms,
+                26.527829ms,
+            ],
+            section: [
+                939.728µs,
+                2.048ms,
+            ],
+            sync: [
+                868.352µs,
+                919.956µs,
+                1.540096ms,
+            ],
+            fsync_share: 0.9789598692387584,
+            commit_max: 45.741755ms,
+            slow_commits: 0,
+            per_writer: [
+                5259,
+                5320,
+            ],
+            commit_wait_mean: 2.842802ms,
+            section_max: 16.384ms,
+            checkpoints: 2,
+        },
+        DiskRun {
+            writers: 8,
+            commits_per_s: 1032.3407381182185,
+            commit: [
+                7.414764ms,
+                21.148942ms,
+                45.934602ms,
+            ],
+            section: [
+                956.809µs,
+                2.048ms,
+            ],
+            sync: [
+                901.12µs,
+                936.907µs,
+                1.47456ms,
+            ],
+            fsync_share: 0.9791996103715579,
+            commit_max: 86.161697ms,
+            slow_commits: 0,
+            per_writer: [
+                2507,
+                2651,
+            ],
+            commit_wait_mean: 6.768368ms,
+            section_max: 16.384ms,
+            checkpoints: 2,
+        },
+        DiskRun {
+            writers: 16,
+            commits_per_s: 1048.1062343464666,
+            commit: [
+                14.057795ms,
+                50.760815ms,
+                165.588315ms,
+            ],
+            section: [
+                942.519µs,
+                4.096ms,
+            ],
+            sync: [
+                835.584µs,
+                922.144µs,
+                2.424832ms,
+            ],
+            fsync_share: 0.9783823986572154,
+            commit_max: 205.809392ms,
+            slow_commits: 64,
+            per_writer: [
+                1277,
+                1342,
+            ],
+            commit_wait_mean: 14.290921ms,
+            section_max: 16.384ms,
+            checkpoints: 2,
+        },
+    ],
+    paced: DiskRun {
+        writers: 8,
+        commits_per_s: 999.8627884473169,
+        commit: [
+            965.747µs,
+            9.198297ms,
+            15.635373ms,
+        ],
+        section: [
+            907.265µs,
+            2.048ms,
+        ],
+        sync: [
+            868.352µs,
+            889.398µs,
+            1.212416ms,
+        ],
+        fsync_share: 0.9803067460995409,
+        commit_max: 29.594246ms,
+        slow_commits: 0,
+        per_writer: [
+            7504,
+            7505,
+        ],
+        commit_wait_mean: 1.328537ms,
+        section_max: 8.192ms,
+        checkpoints: 5,
+    },
+    outcome: "adopt group commit (ADR, spec amendment and a work item before Phase 11)",
+}
