@@ -565,8 +565,10 @@ pub(crate) trait TableStorage: Send + Sync {
     fn corruption(&self) -> Option<nexdb_core::Error>;
     fn task_dead(&self) -> bool;
     fn mark_task_dead(&self);
-    /// Freezes a non-empty active memtable at `at` (the caller's drained `visible_ts`);
-    /// whether it froze. Called in a drained commit section.
+    /// Freezes a non-empty active memtable at `at` (the caller's drained `visible_ts`, from
+    /// `EngineInner::drained_visible_ts`, which asserts the drain: replay would skip a
+    /// sequenced, unpublished commit at or below a later freeze point); whether it froze.
+    /// Called in a drained commit section.
     fn freeze(&self, at: Timestamp) -> bool;
     fn flush_step(&self, manifest: &Mutex<Checkpointer>, task: bool) -> Result<FlushStep>;
     fn flush_oldest(&self, manifest: &Mutex<Checkpointer>) -> Result<bool>;

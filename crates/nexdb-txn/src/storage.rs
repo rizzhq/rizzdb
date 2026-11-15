@@ -489,11 +489,11 @@ impl EngineInner {
 
     /// A commit-section freeze of `lsm`'s active memtable (maintenance priority).
     fn freeze_step(&self, lsm: &dyn TableStorage) -> bool {
-        let Some(_section) = self.maintenance_section() else {
+        let Some(section) = self.maintenance_section() else {
             return false;
         };
-        // Drained: every published commit is applied (P6, P7).
-        lsm.freeze(self.visible_ts())
+        // Drained: every sequenced commit is published and applied (P6, P7).
+        lsm.freeze(self.drained_visible_ts(&section))
     }
 
     /// Whether the checkpoint task has work: a requested checkpoint, or more WAL bytes

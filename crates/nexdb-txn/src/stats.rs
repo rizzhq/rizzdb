@@ -99,6 +99,7 @@ impl EngineInner {
         let mut rows = Vec::new();
         let mut after = None;
         loop {
+            self.debug_assert_readable(pin.ts());
             let chunk = t.reader.scan_chunk(pin.ts(), after, self.work_batch())?;
             rows.extend(chunk.rows);
             match chunk.resume_after {

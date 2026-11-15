@@ -864,10 +864,10 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry `Work-Item: ph
 | 1b | LSM implementation of the traits (method moves from `impl Authority for LsmAuthority`); `Authority` deleted | Full DoD incl. `NEXDB_LSM_TINY` | 1a | Implemented | 3460305 |
 | 1c | `FaultyAuthority` on `TableReader`, `ApplySink`, `Gc`, `DurableComponent` (`Table::with_faults`); `TableProbe` and the `// probe:` marker check with its fixture | `read_errors.rs` unchanged and green; check-disallowed fixture fires | 1b | Implemented | a2eb9cb |
 | 2 | `lsm_tables` removal: `TableStorage`, `LsmProbe`; every [bypass site](#every-lsm_tables-bypass-and-its-replacement) switched, recovery included | Exit 2 (`rg` checks); storage tasks, stalls and help tests unchanged | 1c | Implemented | ca1e664 |
-| 3 | Catalog snapshot: `CatalogSnapshot` in a `RootCell`, the section's copy, construction after recovery, `Txn` holds its snapshot, sequence-step schema check on `section.catalog`, `Table::last_mutation`, `Store` and `LockClass::Store` deleted | Exit 4; loom DDL model; `SchemaChanged` after `ALTER`-after-`begin` test; work-bound class list | 2 | Implemented  17d3b48 |
-| 4a | Touched-only table apply: `Pending.tables`, `chunk_by` apply, non-empty `apply` assert, no DDL apply, coverage `[lower, visible_ts]`, `Txn::guarded` upper assert, `freeze(at)`, `schema_changed` at `ts`, `begin_checkpoint` `<=`, `latest` at `applied_through` | Exit 3 (table applies); P1–P3, P5–P7 tests (apply count, freeze points); loom P2 | 3 | Implemented  f0af5f1 |
-| 4b | Touched-only representations: dense `SyncSet::advance` deleted, `RepShared::covered` without `read_ts ≤ applied`, reader order, loom models adapted | Exit 3 (writer calls with indexed tables); P1a; projection and index loom models | 4a | Implemented  234cde0 |
-| 4c | Recovery on `Table` (`chunk_by`, `applied_through` reads); crash-loop driver with multi-table transactions and a cold table; cold-table WAL test | Crash-loop campaign 200 seeds × storage × sync/50 % async (exit 8); cold-table WAL test | 4b | Implemented  cdc39a4 |
+| 3 | Catalog snapshot: `CatalogSnapshot` in a `RootCell`, the section's copy, construction after recovery, `Txn` holds its snapshot, sequence-step schema check on `section.catalog`, `Table::last_mutation`, `Store` and `LockClass::Store` deleted | Exit 4; loom DDL model; `SchemaChanged` after `ALTER`-after-`begin` test; work-bound class list | 2 | Implemented | 17d3b48 |
+| 4a | Touched-only table apply: `Pending.tables`, `chunk_by` apply, non-empty `apply` assert, no DDL apply, coverage `[lower, visible_ts]`, `Txn::guarded` upper assert, `freeze(at)`, `schema_changed` at `ts`, `begin_checkpoint` `<=`, `latest` at `applied_through` | Exit 3 (table applies); P1–P3, P5–P7 tests (apply count, freeze points); loom P2 | 3 | Implemented | f0af5f1 |
+| 4b | Touched-only representations: dense `SyncSet::advance` deleted, `RepShared::covered` without `read_ts ≤ applied`, reader order, loom models adapted | Exit 3 (writer calls with indexed tables); P1a; projection and index loom models | 4a | Implemented | 234cde0 |
+| 4c | Recovery on `Table` (`chunk_by`, `applied_through` reads); crash-loop driver with multi-table transactions and a cold table; cold-table WAL test | Crash-loop campaign 200 seeds × storage × sync/50 % async (exit 8); cold-table WAL test | 4b | Implemented | cdc39a4 |
 | 5 | `TableReader` reads: `multi_get`, `scan` (range, projection, filter), `key_range` cursors on reference and columnar (chunked holds); engine callers switched (index lookups and scans, facet rechecks, scans, `Txn::scan_chunk`); `Txn::get_many`, `get_many_columns` | Unit and differential read tests; work bound for `multi_get` and cursors; `column_scan` and `scan_chunk` gone | 4c | Pending | |
 | 6 | LSM lazy entries decode, `value_columns`, `Result` value access (cursors, flush, compaction → `corruption()`), `entry_values_decoded` counter, cache charge, `read_into` (`StdVfs`, `SimVfs`, `CheckedVfs`), block buffers | Lazy-decode property test; corrupt-value read and compaction cases; projected = whole decode; `read_into` unit tests per `Vfs` | 5 | Pending | |
 | 7 | LSM `multi_point_read`, `LsmAuthority::multi_get`, `key_range` through batched row reads, LSM `scan` projection | Batched-read equality and block-count tests; LSM-vs-reference harness | 6 | Pending | |
@@ -1046,7 +1046,9 @@ Clarifications made during implementation (added by implementation commits).
     `tests/crash_loop.rs` were searched again (`release-checked`, `nexdb-experiment crash`)
     and are recorded in its doc comments. The plain reference seed is 27 (was 23), the LSM
     seed 439 (was 374), and the async pins are 41 (reference, was 25), 4 (reference
-    preallocated, was 0), 5 (LSM, unchanged) and 33 (LSM preallocated, was 16).
+    preallocated, was 0), 5 (LSM, unchanged) and 33 (LSM preallocated, was 16). After the
+    review's side index (review finding 7 of items 3–4c), the reference async pins moved
+    again, to 3 and 18 (preallocated). The others still qualify.
 23. **Item 4c: campaign** (`release-checked`, `nexdb-experiment crash --rows 300
     --iterations 3 --async-percent 0|50 --storage reference|lsm`, seeds 0–199 each: 800
     loops, 2 400 recoveries): no failure.
@@ -1055,6 +1057,9 @@ Clarifications made during implementation (added by implementation commits).
     - LSM, sync: 6 at `A + 1`, 280 620 installed LSM components checked.
     - LSM, 50 % async: 169 with `Async` loss, 2 torn groups.
     Column-primary storage was not part of the campaign (its CI loop runs).
+    Rerun after the review's side index (same command, 800 loops): no failure. Reference: 31
+    and 16 at `A + 1` (sync, async), 203 with `Async` loss, 11 torn groups. LSM: 3 and 1 at
+    `A + 1`, 172 with `Async` loss, 2 torn groups. 82 690 derived files checked in total.
 24. **Item 4c: cold-table WAL test.**
     `touched_apply::a_cold_table_does_not_hold_the_wal_back` runs on reference storage (plain
     checkpoints) and on LSM storage (`checkpoint_flushing`). It writes table A once, then 10
@@ -1081,6 +1086,13 @@ Clarifications made during implementation (added by implementation commits).
 | 1c | agent review | 3 (low) With no files found the awk read stdin | The script fails on an empty file list |
 | 1a | agent review | 4 (low) `Table::coverage()` read `lower` before `applied_through` (table.rs:640) | Upper bound read first, the LSM table's old order (also in `coverage_of`) |
 | 1a | agent review | 5 (note for item 5) `FaultyTable` relies on the default `scan` | Recorded as implementation note 12 for item 5 |
+| 4a | agent review | 1 (medium) `freeze_at` only `debug_assert`s `applied <= at`; a caller that is not drained could freeze above a sequenced, unpublished commit, which replay would then skip (lsm.rs `freeze_at`) | Every freeze point comes from `EngineInner::drained_visible_ts(&section)`, which takes the section guard as a witness and `debug_assert`s an empty publish queue and `visible_ts == assigned_ts` (storage step, `lsm_freeze`, `checkpoint_flushing`) |
+| 4a | agent review | 2 (medium) With the per-table `check_covered` gone, reads that bypass `Txn` have no upper check | `EngineInner::debug_assert_readable(ts)` (`ts <= visible_ts`) before the engine's own reads: `EngineSource` chunk reads, `latest_versions`, projection and index builds, the handover test build. The checkpoint's chunk reads are at its pin, `= C` (asserted), the `visible_ts` of its drained capture |
+| 4a/4b | agent review | 3 (low) `Engine::coverage`, `index_coverage` and `projection_interval` could return an inverted `[d, d−1]` between a DDL's cell swap and its `visible_ts` | All three return `None` while the lower bound is above `visible_ts` (`RepShared::coverage` and `IndexShared::coverage` too); the coverage waits keep waiting then |
+| 3/4a | agent review | 4 (low) `loom_ddl_is_atomic_for_readers` read only empty tables (trivial) | Its table 0, and every table of the two-table model, holds a row committed at 1. The models assert that it is read at every snapshot, including the untouched third table |
+| 4a | agent review | 5 (low) A handle/run mismatch was caught only mid-publish | `Txn::sequence` `debug_assert`s that `Pending::tables` are exactly the record's distinct tables, in order, before the WAL append |
+| 4c | agent review | 6 (low) The work-item rows of 3–4c lacked the column separator between Status and Commits | Fixed |
+| 4c | agent review | 7 (low) `check_side_tables` checked keys only; no representation on the side or cold table | The side table has an index on `v` (`k mod 7`); every recovery compares the side rows (keys and values) and every index lookup with the prefix. The reference async pins were searched again (3, 18) and no assertion was dropped. The 800-loop campaign was rerun (note 23) |
 
 ## Retro
 

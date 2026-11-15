@@ -526,6 +526,7 @@ impl EngineInner {
                     return Ok(None);
                 }
             }
+            self.debug_assert_readable(ts);
             let chunk = authority.scan_chunk(ts, after, self.work_batch())?;
             for (id, _, row) in &chunk.rows {
                 project_stored_into(&def.columns, &shared.defaults, row, &mut projected);

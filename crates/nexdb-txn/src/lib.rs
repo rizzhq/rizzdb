@@ -905,6 +905,27 @@ impl EngineInner {
         self.config.test.work_batch.max(1)
     }
 
+    /// The freeze and capture point of a **drained** section (Phase 21 P6, P7): `visible_ts`,
+    /// which equals `assigned_ts` there (debug-asserted), so no sequenced commit is above it
+    /// unpublished. The section guard is the witness that the caller holds the section.
+    pub(crate) fn drained_visible_ts(&self, section: &CommitGuard<'_>) -> Timestamp {
+        let visible = self.visible_ts();
+        debug_assert!(
+            section.queue.is_empty() && visible == self.assigned_ts(),
+            "engine bug: a freeze point taken in a section that is not drained"
+        );
+        visible
+    }
+
+    /// Debug builds: a read of table storage outside a `Txn` happens at a snapshot at or below
+    /// `visible_ts` (Phase 21: the coverage upper bound; the per-table checks are gone).
+    pub(crate) fn debug_assert_readable(&self, ts: Timestamp) {
+        debug_assert!(
+            ts <= self.visible_ts(),
+            "engine bug: a read at {ts} above visible_ts"
+        );
+    }
+
     /// The last published commit timestamp.
     pub fn visible_ts(&self) -> Timestamp {
         Timestamp::new(self.visible_ts.load(Ordering::Acquire))

@@ -90,11 +90,11 @@ impl EngineInner {
     /// `Poisoned` if the engine is poisoned; the checkpoint's errors.
     pub fn checkpoint_flushing(&self) -> Result<()> {
         for lsm in self.storage_tables() {
-            let Some(_section) = self.maintenance_section() else {
+            let Some(section) = self.maintenance_section() else {
                 return Err(Error::Poisoned);
             };
             // Drained: the freeze point is the section's `visible_ts` (P7).
-            lsm.freeze(self.visible_ts());
+            lsm.freeze(self.drained_visible_ts(&section));
         }
         self.checkpoint_run_with(true)
     }
@@ -450,8 +450,9 @@ fn install_capture(
     installed: &mut bool,
 ) -> Result<()> {
     let c = capture.header.visible_ts;
-    // Rows are read at the checkpoint pin (`= C`); recovery's re-persist has no pin: no
-    // commit or GC runs before the engine starts.
+    // Rows are read at the checkpoint pin (`= C`, the `visible_ts` of the capture's drained
+    // section, so at or below `visible_ts`: the coverage upper bound); recovery's re-persist
+    // has no pin: no commit or GC runs before the engine starts.
     let pin_ts = capture.pin_ts();
     debug_assert_eq!(pin_ts, c, "the pin is at the checkpoint timestamp");
     let id = files.allocate()?;
