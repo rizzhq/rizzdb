@@ -19,8 +19,9 @@ moved (Phase 18 finding 2: every product write dirties all six facet indexes).
 
 ## Decision
 
-1. **A third mutation op, `Patch`.** `MutationOp::Patch(Vec<(ColumnId, Value)>)`: the new
-   values of the changed slots only, strictly ascending by slot, non-empty, no primary-key
+1. **A third mutation op, `Patch`.** `MutationOp::Patch { base_ts, slots }`: `base_ts` is the
+   commit timestamp of the version the patch supersedes, and `slots` the new values of the
+   changed slots only, strictly ascending by slot, non-empty, no primary-key
    slot (ADR 0025), no dropped slot, each admitted by its column's type (ADR 0026) and
    nullability. A patch means "the row's previous version with these slots replaced". It is
    produced only by the new `Txn::update_columns`; `Txn::update` keeps logging `Put`.
@@ -34,9 +35,12 @@ moved (Phase 18 finding 2: every product write dirties all six facet indexes).
      shape the snapshot's. The publish step hands it to `ApplySink::apply` and to the
      representation writers with the record.
    - **Replay:** recovery's row validation already reads the superseded version at the table's
-     `applied_through` for every update (`RowLookup::live`); it keeps that row and resolves the
-     after-image from it. A patch whose row is missing at `ts − 1` violates a row-level rule
-     (like a delete of a missing row).
+     `applied_through` for every update (`RowLookup::live`); it keeps that row and its commit
+     timestamp, **checks that the timestamp equals the patch's `base_ts`**, and resolves the
+     after-image from it. A patch whose row is missing at `ts − 1`, or whose live version is
+     not `base_ts`, violates a row-level rule (like a delete of a missing row). The check makes
+     the base read verifiable instead of resting on the replay routing and every storage's
+     `applied_through` being exact.
    Both paths compute the same image from the same version, so every access path sees the
    same row (invariant 1), and recovery reconstructs it from authoritative storage
    (invariant 3).
@@ -44,14 +48,19 @@ moved (Phase 18 finding 2: every product write dirties all six facet indexes).
    patch, its slot list. A bitmap index whose column is not in a patch's slots ignores the
    mutation (no dirty entry, no code change): the indexed value is unchanged by definition.
    A patch that names the column dirties the row as a put does today.
-4. **Derived replay and catch-up.** A persisted bitmap index (ADR 0022) replaying a record its
-   table does not replay applies a patch from the record alone (decision 3). A persisted
-   projection cannot (it needs the other projected slots), so recovery rebuilds a persisted
-   projection whose derived replay range contains a patch of its table, through Phase 14's
-   rebuild path. Commit-stream subscriptions (index and projection builds, ADR 0016) receive
-   the resolved after-images with each record.
-5. **Format** (no compatibility, D2): mutation op tag 2, `count: u32`, then per slot
-   `column: u16` and the value. It is part of WAL payload format 3 (Phase 22 spec).
+4. **Loaded representations, derived replay and catch-up.** Loaded persisted representations
+   (ADR 0022) receive every record above their own `replay_from` together with the after-images
+   recovery resolved for it. Where the table also replays the record, every patch has an
+   image, and a loaded projection or index applies it as the live path does. Where only the
+   representation replays it (derived-only), no image exists: a bitmap index applies a patch
+   from the record alone (decision 3); a projection cannot (it needs the other projected
+   slots), so its writer fails at that record and recovery's existing failure path drops and
+   rebuilds it (Phase 14), with the reason "patch in derived replay". Commit-stream
+   subscriptions (index and projection builds, ADR 0016) receive the resolved after-images with
+   each record.
+5. **Format** (no compatibility, D2): mutation op tag 2, `base_ts: u64`, `count: u32`, then
+   per slot `column: u16` and the value. A one-slot `Int64` patch is 36 bytes with its
+   mutation header. It is part of WAL payload format 3 (Phase 22 spec).
 
 ## Alternatives considered
 
@@ -68,16 +77,22 @@ moved (Phase 18 finding 2: every product write dirties all six facet indexes).
   concurrent checkouts of one product, but changes snapshot isolation's first-committer-wins
   rule for those rows (escrow semantics). Out of P2; a patch here is an absolute value and
   conflicts at row level like any update.
+- **A patch without `base_ts`.** Eight bytes smaller, and correct whenever replay reads the
+  base at the right timestamp, which the routing argument says it does. But a mistake there
+  (a `replay_from` off by one, an `applied_through` that is not exact for some storage, a
+  derived-only record taken for a replayed one) would not fail: it would resolve a different
+  row than the one committed and apply it everywhere, silently breaking invariant 1. With
+  `base_ts` the same mistake is a reported violation.
 - **Resolve replayed patches inside `ApplySink::apply`.** `apply` is infallible and runs in the
   publish step; a base read there would do I/O in the commit section. Recovery already reads
   the base, outside any apply.
 
 ## Consequences
 
-- A stock decrement logs about 30 bytes instead of about 500; price and stock changes leave the
+- A stock decrement logs 36 bytes instead of about 528; price and stock changes leave the
   five unrelated facet indexes clean (P2 exit criterion 3, second half, for patch writes; a
   full-row `update` still dirties every index until Phase 24's value comparison).
 - Recovery's `RowLookup::live` returns the superseded row, not only its length and key.
-- A persisted projection is rebuilt instead of replayed when a patch is in its range; this
-  goes away with projections in Phase 25.
+- A persisted projection is rebuilt instead of replayed when a patch reaches it in a
+  derived-only record; this goes away with projections in Phase 25.
 - Memtables and runs still hold full rows, so write amplification below the WAL is unchanged.

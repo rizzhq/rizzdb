@@ -162,6 +162,9 @@ other. The order in the table is the default.
 ### Phase 24 — facets v2
 
 - **Dirty only on change:** dirty only when an indexed value changes (`apply_mutation`).
+  Phase 22 already skips an index for a partial-column update (patch) that does not name its
+  column; this phase's value comparison subsumes that rule (it covers patches and full-row
+  updates alike), so the patch-only skip can be folded into it.
 - **Multi-column definitions:** a facet index over several columns, plus numeric bands (price
   range buckets).
 - **Filtered counts:** facet counts under a filter expression, using bitmap AND/OR across

@@ -1,6 +1,7 @@
 # Phase 22 — Keys and types: encoded composite keys, decimal/date/timestamp, partial-column updates
 
-- **Status:** Draft (2026-11-15; no review round yet)
+- **Status:** Draft (one review round): 13 findings (4 high, 6 medium, 3 low), all resolved
+  in the Review log; the draft before the round is commit 620e4bd
 - **Plan section:** [`docs/p2-plan.md#phase-22--keys-and-types`](../p2-plan.md)
 - **ADRs:** [0025](../adr/0025-encoded-keys-and-composite-primary-keys.md) (new, Proposed:
   encoded keys, composite primary keys, `RowId` without a partition),
@@ -49,18 +50,24 @@ The targets below are fixed in this draft, before the `p22-pre` runs (P2 decisio
      storages, row and column-primary), as key columns and as bitmap-index columns, in filters,
      `GROUP BY`, `ORDER BY`, `MIN`/`MAX`/`SUM`/`AVG`/`COUNT` with ADR 0026's result types.
      Projections reject them with `InvalidSchema`.
-   - **One dispatch point:** outside `crates/nexdb-core/src/types.rs` and the tag functions of
-     `crates/nexdb-log/src/codec.rs`, no non-test code under `crates/` names
-     `Value::Decimal`, `Value::Date`, `Value::Timestamp`, `DataType::Decimal`, `DataType::Date`
-     or `DataType::Timestamp`. A new `check-disallowed.sh` check enforces it, and its fixture
-     proves that the check fires.
+   - **One dispatch point:** outside the two files that define the types
+     (`crates/nexdb-core/src/types.rs` and `crates/nexdb-core/src/value.rs`) and the tag
+     functions of `crates/nexdb-log/src/codec.rs`, no non-test code under `crates/` except
+     `crates/nexdb-bench` names a variant `Decimal`, `Date` or `Timestamp` of `Value`,
+     `DataType` or `TypeKind`. The check matches `Value::`, `DataType::`, `TypeKind::` and
+     `Self::` forms and glob imports of those enums (`use …::{Value,DataType,TypeKind}::*`). A
+     new `check-disallowed.sh` check enforces it, and its fixture proves that it fires on each
+     form (see "Dispatch check" below).
 5. **Partial-column updates (ADR 0027).**
    - `Txn::update_columns` logs `MutationOp::Patch`. **Deterministic size:** the eshop stock
-     decrement (one `Int64` slot of a product row) encodes as a mutation of **≤ 40 bytes**,
-     against the `Put` of the same row (≈ 500 bytes, computed in the test); a golden-bytes test
-     pins the encoding.
+     decrement (one `Int64` slot of a product row) encodes as a mutation of **≤ 40 bytes**
+     (36 by the layout in "Data formats": table 4, row id 8, tag 1, `base_ts` 8, count 4, slot
+     2, value 9), against the `Put` of the same row (≈ 528 bytes, computed in the test); a
+     golden-bytes test pins the encoding.
    - **E-shop WAL bytes per commit** (new counter `Engine::wal_appended_bytes`, added in item 0
-     before the pre runs): post median of three **≤ 0.5 × pre** median of three.
+     before the pre runs): post median of three **≤ 0.5 × pre** median of three. The estimate
+     in ["WAL bytes per commit"](#wal-bytes-per-commit) gives ≈ 0.33 ×; the target is fixed
+     here, before any pre or post data.
    - `EMULATIONS` in `crates/nexdb-bench/src/eshop.rs` has no `checkout` or `price_stock`
      entry; order lines are keyed `(order_id, line)`; stock and price changes use
      `update_columns`.
@@ -77,8 +84,9 @@ The targets below are fixed in this draft, before the `p22-pre` runs (P2 decisio
    - the crash loop, 200 seeds per storage, sync and 50 % async, in a `release-checked`
      campaign, with patches, composite keys and the new types in the driver's workload;
    - recovery tests for patches (base in a run, base in the replayed memtable, base under an
-     older shape, a missing base handled by the row-level violation policy as a delete of a
-     missing row is, derived-only replay of an index, projection rebuilt);
+     older shape, a missing base and a base with the wrong `base_ts` handled by the row-level
+     violation policy as a delete of a missing row is, loaded projections and indexes replaying
+     patches with images, derived-only replay of an index, projection rebuilt);
    - a database of the previous format is refused with `Unsupported` at open, and nothing is
      deleted.
 8. **No regression** (gateway host, suite `reads`, post median of three against pre median of
@@ -124,29 +132,36 @@ column.
 | `TableDef::primary_key: ColumnId`, `TableDefInput::primary_key: ColumnId` | `Vec<ColumnId>` | `validate`, `evolve` (no drop of any key column), `put_table_def`/`get_table_def` |
 | `TableDef::key_of(&Row) -> &Value` | `key_of(&Row) -> Key` (encodes) | Callers: `Txn::prepare`, `insert_check`, `update_check`, `delete_check`, `scan_range`, recovery `live`, LSM `apply`, reference and columnar apply, `meta.rs` |
 | `nexdb_lsm::key::{encode_pk, decode_pk}` | `nexdb_core::Key::{encode, of_row, decode}` | `key.rs` keeps `row_key`, `row_sequence`, `entry_cmp` |
-| `KeyRange { lower: Bound<Value>, upper: Bound<Value> }`, `KeyRange::validate` | `KeyRange { lower: Bound<Key>, upper: Bound<Key> }`, built by `KeyRange::from_values` / `prefix` | Encoding validates; `contains(&Key)`, `bounds()` |
+| `KeyRange { lower: Bound<Value>, upper: Bound<Value> }` and `KeyRange::validate` (`crates/nexdb-core/src/range.rs`) | `KeyRange { lower: Bound<Key>, upper: Bound<Key> }` in the same file, built by `KeyRange::from_values` / `prefix`; `validate` deleted | Encoding validates; `contains(&Key)`, `bounds()`; `Key` itself is in the new `key.rs` |
+| `chunked.rs:33` `KeysChunk::resume: Option<Value>`; `chunked.rs:273` key cursor `after: Option<Value>`; `ChunkSource::key_chunk(.., after: Option<&Value>)` with its implementations `reference.rs:502`, `reference.rs:950` and the LSM's (`lsm.rs:2524`, `2563–2572`, which decodes keys back with `decode_pk`) | `Option<Key>` / `Option<&Key>` (resume after the last key's bytes) | The Phase 21 streams (`batch_stream.rs`, `stream.rs`) have no key resume: they stream `RowId` scans and table columns only (checked) |
+| `plan.rs:98` `tighter(Bound<Value>, Bound<Value>, lower)`; `plan.rs:135` `pk_range(..) -> Option<KeyRange>` over `def.primary_key`; `plan.rs:157` point read on `def.primary_key` | `tighter` keeps `Bound<Value>` and runs on the leading key column's conjuncts; `pk_range` returns `Result<Option<KeyRange>>` and converts the tightened bounds once with `KeyRange::from_values` (a type error is already rejected at bind, so the `Err` arm is unreachable in practice and propagated, not unwrapped); the point read only for a one-column key | See "Planner" |
+| `index.rs:928` `IndexWriter::replay_exact(&CommitRecord)` (matches `MutationOp::Put`) and `index.rs:655` `apply_mutation(ts, &RowMutation)` | both take the mutation with its image (`Applied`) | Patch rule (exit 6) in both |
+| `projection.rs:265` `ProjectionWriter::apply_commit(&CommitRecord)` (matches `MutationOp::Put` at `:282`), called live and by `loaded::apply` (`loaded.rs:292`) | `apply_commit(&CommitRecord, images: &[Option<Row>]) -> Result<()>` | `Err` for a patch without an image (derived-only); see "Patch after-images, replay" |
+| `nexdb-log/src/checkpoint/v2_tests.rs` (`PartitionId`, `primary_key: ColumnId::ZERO`, `Value` keys) and every other test fixture building `TableDef`s or `RowId`s | adapted mechanically in items 1 and 7a | |
 | `Txn::get_by_pk(t, &Value)` | `Txn::get_by_pk(t, &[Value])` | `ArityMismatch` / `TypeMismatch` for a bad key |
 | `TableReader::get_by_key(ts, &Value)`, `key_owner(ts, &Value)` | `&Key` | ADR 0024 signatures amended |
 | `ConflictTable.keys: HashMap<TableId, HashMap<Value, Timestamp>>`, `Entry::Key(TableId, Value)`, `record(…, (TableId, RowId, Value))` | `Key` in all three | |
 | `ConflictTarget::Key(Value)` | `ConflictTarget::Key(Key)` | `Key::display(&TableDef)` for messages |
-| `WriteOp::{Insert(Row), Update(Row, u32), Delete(Value, u32)}` | `+ Patch(Row, Vec<ColumnId>, u32)`; `Delete(Key, u32)` | `Patch` holds the after-image, the changed slots (ascending) and the superseded length |
-| `MutationOp::{Put(Row), Delete}` | `+ Patch(Vec<(ColumnId, Value)>)` | ADR 0027 |
+| `WriteOp::{Insert(Row), Update(Row, u32), Delete(Value, u32)}` | `+ Patch(Row, Vec<ColumnId>, u32, Timestamp)`; `Delete(Key, u32)` | `Patch` holds the after-image, the changed slots (ascending), the superseded length and its commit timestamp (`base_ts`) |
+| `Txn::overlaid_with_prev` (`txn.rs:793`, reads with `TableReader::get`, no version timestamp) | returns the committed version's commit timestamp beside its length; reads through `multi_get(read_ts, &[id], Projection::Rows)`, whose `Fetched::Rows` carries it | |
+| `MutationOp::{Put(Row), Delete}` | `+ Patch { base_ts: Timestamp, slots: Vec<(ColumnId, Value)> }` | ADR 0027; `base_ts` is the commit timestamp of the version the patch supersedes |
 | `Applied { mutation, prev }`, `Prev { len, key: &Value }` | `Applied { mutation, row: Option<&Row>, prev }`, `Prev { len, key: &Key }` | `row`: the after-image (the `Put`'s row or the resolved patch image); `Applied::changed()` |
 | `Pending { record, prevs, tables, durability }` | `+ images: Vec<Option<Row>>` (one per mutation; `Some` for patches) | Built in `prepare`, outside the section |
 | `Subscription` queue of `Arc<Record>` | queue of `Arc<Published>` (record + `images`) | Handover catch-up (`handover.rs`) applies the images |
-| `recovery::OwnedPrev { len, key: Value }`, `RowLookup::live` | `OwnedPrev { len, key: Key, row: Option<Row> }` (`row` kept for patches) | `validate_commit_rows` returns resolved images |
+| `recovery::OwnedPrev { len, key: Value }`, `RowLookup::live` | `OwnedPrev { len, key: Key, ts: Timestamp, row: Option<Row> }` (`ts`: the version's commit timestamp; `row` kept for patches) | `validate_commit_rows` checks `base_ts` and returns resolved images |
 | `IndexWriter::apply_mutation(ts, &RowMutation)` | `apply_mutation(ts, &Applied)` | Skips a patch without its column (exit 6) |
 | `DataType::{Int64, Float64, Bool, Text, Json}` | `+ Decimal { precision, scale }, Date, Timestamp` | ADR 0026 |
-| `Value::data_type() != Some(t)` checks (`range.rs`, `batch.rs`, `index.rs`, `index_file.rs`, `segment.rs`, `file.rs`, `schema.rs`) | `t.admits(&v)` | |
+| `Value::data_type()` (deleted) at `value.rs:165` (`sql_cmp`), `range.rs:32`, `batch.rs:414`, `schema.rs:208`, `schema.rs:304`, `query.rs:533` (a literal's type), `index.rs:1867`, `index_file.rs:463`, `segment.rs:876`, `file.rs:759`, `colblock.rs:232` | `t.admits(&v)` for checks; `Value::kind()` where only the kind is needed (`sql_cmp`'s `same_type`, `colblock.rs:232`, a literal's kind for binding, which then takes the column's `DataType`) | Open question 1 of the draft, settled (decision 15) |
 | `Column { data, validity }` (≈ 78 literals) | `Column::new(data, validity)` / `Column::typed(t, data, validity)`; field `data_type` | `Column::data_type()` returns the field |
 
 ### Types and interfaces
 
-#### Keys (`crates/nexdb-core/src/key.rs`, new)
+#### Keys (`Key` in `crates/nexdb-core/src/key.rs`, new; `KeyRange` stays in `crates/nexdb-core/src/range.rs`)
 
 ```rust
 /// An encoded key: the memcomparable encoding of one value per key column (ADR 0025).
 /// Byte order equals tuple order under `Value`'s order for keys of one table.
+/// One allocation per encoded key; clones share it (decision 16).
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Key(Arc<[u8]>);
 
@@ -178,10 +193,12 @@ pub struct KeyRange {
 impl KeyRange {
     pub fn all() -> Self;
     /// Bounds on value prefixes of length 1..=arity: `Included(p)` lower → `Included(enc(p))`;
-    /// `Excluded(p)` lower → `Included(succ(enc(p)))`; `Included(p)` upper →
-    /// `Excluded(succ(enc(p)))` (`Unbounded` if `enc(p)` is all `0xFF`); `Excluded(p)` upper →
-    /// `Excluded(enc(p))`. A full-length bound is the ordinary bound on that key (its
-    /// extensions are itself).
+    /// `Excluded(p)` lower → `Included(succ(enc(p)))`, and **the empty range** if `enc(p)` is
+    /// all `0xFF` (no key is above every extension of `p`); `Included(p)` upper →
+    /// `Excluded(succ(enc(p)))`, and `Unbounded` if `enc(p)` is all `0xFF`; `Excluded(p)` upper
+    /// → `Excluded(enc(p))`. A full-length bound is the ordinary bound on that key (its
+    /// extensions are itself). The empty range is represented as
+    /// `(Excluded(k), Excluded(k))` for any key `k` and reported by `is_empty`.
     /// # Errors
     /// As `Key::encode`, with `ArityMismatch` for an empty or too long prefix.
     pub fn from_values(def: &TableDef, lower: Bound<&[Value]>, upper: Bound<&[Value]>) -> Result<Self>;
@@ -198,8 +215,10 @@ bytes and increment the last byte. The encoding is defined in ADR 0025 decision 
 function per physical type (`PhysicalType::I64`, `Bool`, `Text`; ADR 0026), so `Decimal`, `Date`
 and `Timestamp` keys need no code of their own.
 
-**Hashing note:** the recent-change table and the reference key map hash and compare `Key`
-bytes; no `Arc<str>` is cloned for a key any more.
+**Hashing and allocation:** the recent-change table and the reference key map hash and compare
+`Key` bytes. `Key` is one `Arc<[u8]>` allocation per encoded key: `prepare` encodes one key
+per write, and the recent-change table, `Prev::key` and the key maps share it by reference
+count. Decision 16 weighs an inline representation against exit 8's commit p50 gate.
 
 #### Schema (`crates/nexdb-core/src/schema.rs`)
 
@@ -234,6 +253,10 @@ pub enum DataType { Int64, Float64, Bool, Text, Json, Decimal { precision: u8, s
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PhysicalType { I64, F64, Bool, Text, Json }
 
+/// A data type without its parameters (`Value::kind`, `DataType::kind`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TypeKind { Int64, Float64, Bool, Text, Json, Decimal, Date, Timestamp }
+
 /// A borrowed physical value (what storage, kernels and key encoding dispatch on).
 pub enum Physical<'a> { Null, I64(i64), F64(F64), Bool(bool), Text(&'a str), Json(&'a Json) }
 
@@ -253,13 +276,26 @@ impl DataType {
     pub fn is_index_type(self) -> bool;      // same set
     pub fn is_projectable(self) -> bool;     // the P0 five
     pub fn is_orderable(self) -> bool;       // all but Json
+    pub fn decimal(precision: u8, scale: u8) -> Result<DataType>; // InvalidSchema unless 1 ≤ p ≤ 18, s ≤ p
+    pub const fn kind(self) -> TypeKind;
     pub fn sum_type(self) -> Option<DataType>;   // Int64→Int64, Float64→Float64, Decimal(_,s)→Decimal(18,s)
     pub fn avg_type(self) -> Option<DataType>;   // Int64, Float64, Decimal → Float64
+    /// The `SUM` result from the exact `i128` sum of the physical integers of a column of this
+    /// type (`Int64`: fits `i64`; `Decimal(_, s)`: at most 18 digits, as `Decimal(18, s)`).
+    /// # Errors
+    /// `NumericOverflow` beyond the result type.
+    pub fn sum_finish(self, sum: i128) -> Result<Value>;
+    /// The `AVG` result (`Float64`) from the exact `i128` sum and the count: one conversion
+    /// of the sum, divided by `count` and, for `Decimal(_, s)`, by `10^s`.
+    pub fn avg_finish(self, sum: i128, count: u64) -> f64;
     pub fn parse_value(self, text: &str) -> Result<Value>; // "12.50", "2024-10-04", "2024-10-04T12:00:00.000001"
 }
 impl Value {
     pub fn physical(&self) -> Physical<'_>;
     pub fn from_physical(t: DataType, p: Physical<'_>) -> Value;   // debug_assert t.physical() matches
+    /// The kind of a non-NULL value (`None` for NULL). Replaces `Value::data_type()`, which a
+    /// decimal could not answer (its precision belongs to the column).
+    pub fn kind(&self) -> Option<TypeKind>;
     /// Same logical type (for decimals: same scale); used by `sql_cmp`'s assertion.
     pub fn same_type(&self, other: &Value) -> bool;
     pub fn decimal(units: i64, scale: u8) -> Result<Value>;        // InvalidValue above 18 digits or scale > 18
@@ -271,9 +307,23 @@ impl fmt::Display for Decimal / Date / TimestampMicros { … }       // ISO form
 ```
 
 New error `Error::InvalidValue { message }` for constructors and parsers. `Value::data_type()`
-stays for the P0 types and returns `DataType::Decimal { precision: 18, scale }` for a decimal
-(the widest; documented as "a type that admits the value", not the column's); checks use
-`admits`. `sql_cmp` asserts `same_type` instead of equal `data_type()`.
+is **deleted** (decision 15); its eleven non-test call sites, listed in the change table, use
+`DataType::admits` for checks and `Value::kind()` where only the kind matters. `sql_cmp`
+asserts `same_type`. `value.rs` keeps the `Value` enum, its derived and hand-written `Ord`,
+`kind()` and `same_type()`; everything else type-specific moves to `types.rs`.
+
+**Dispatch check** (`scripts/check-disallowed.sh`, exit 4). It scans `crates/*/src` (not
+`crates/nexdb-bench`, whose workloads define schemas and literals as data) with test code
+exempt as in the slot check, and skips `nexdb-core/src/types.rs`, `nexdb-core/src/value.rs`
+and the functions `put_value`, `get_value`, `skip_value`, `value_len`, `put_data_type` and
+`get_data_type` of `nexdb-log/src/codec.rs`. It flags `(Value|DataType|TypeKind|Self)::(Decimal|Date|Timestamp)\b`
+and `(Value|DataType|TypeKind)::\*`. `Self::Decimal` is flagged everywhere outside the
+exempt files: no other type in the workspace has variants of those names (checked when the
+rule lands; a future one would rename or extend the exemption). The two files are exempt
+rather than `Value` moved into `types.rs` because `value.rs` is the definition (enum,
+derives, `Ord`), and moving it would churn every `use nexdb_core::value::…` for no gain in
+the property the check protects: that **behaviour** per type lives in one file. Building a
+decimal type goes through `DataType::decimal(p, s)`, also in the bench.
 
 `Column` (`batch.rs`):
 
@@ -314,13 +364,20 @@ Write-set merge rules (one `WriteOp` per row, as today):
 
 | Existing write of the row | After `update_columns` | After `update` | After `delete` |
 | --- | --- | --- | --- |
-| none (committed row) | `Patch(after, changed, prev_len)` | `Update(after, prev_len)` | `Delete(key, prev_len)` |
+| none (committed row) | `Patch(after, changed, prev_len, base_ts)` | `Update(after, prev_len)` | `Delete(key, prev_len)` |
 | `Insert(r)` | `Insert(after)` | `Insert(row)` | removed |
 | `Update(r, len)` | `Update(after, len)` | `Update(row, len)` | `Delete(key, len)` |
-| `Patch(r, c, len)` | `Patch(after, c ∪ changes, len)` | `Update(row, len)` | `Delete(key, len)` |
+| `Patch(r, c, len, b)` | `Patch(after, c ∪ changes, len, b)` | `Update(row, len)` | `Delete(key, len)` |
+| `Delete(key, len)` | `RowNotFound` (the write set is unchanged) | `RowNotFound` | `RowNotFound` |
 
-`prepare` encodes a `Patch` write as `MutationOp::Patch` with the after-image's values of the
-changed slots (ascending), moves the after-image into `Pending::images`, and computes the key
+A patch that writes a slot's current value is still a change: the slot is in `changed` and the
+record logs it. Comparing values to drop such slots (or the whole patch) would make the record
+depend on data the caller did not ask about; Phase 24's value comparison handles index
+dirtiness for that case.
+
+`prepare` encodes a `Patch` write as `MutationOp::Patch { base_ts, slots }` with the
+after-image's values of the changed slots (ascending), moves the after-image into
+`Pending::images`, and computes the key
 from the after-image (unchanged by construction). The conflict check treats `Patch` as a
 rewrite (`row_changed_after`), exactly as `Update`.
 
@@ -343,9 +400,11 @@ synchronous writer (`index.rs`, `projection.rs`, via `synchronous.rs`) reads `a.
 matching `MutationOp::Put`. A patch writes no key-tree entry in the LSM (its key is unchanged,
 as for an update today: `lsm.rs` apply writes keys only when `a.prev.is_none()`).
 
-**Index writer rule (exit 6):** `IndexWriter::apply_mutation(ts, a)` returns at once, touching
-nothing, when `a.changed()` is `Some` and does not contain `self.column`. Otherwise it runs as
-today with `a.row`.
+**Index writer rule (exit 6):** `IndexWriter::apply_mutation(ts, a)` (`index.rs:655`) and
+`replay_exact` (`index.rs:928`) return at once for a mutation, touching nothing, when it is a
+patch whose slots do not contain `self.column`. Otherwise they run as today with the
+after-image. A patch naming the column needs no image: the new value is in the record (so an
+index replays a patch with or without an image).
 
 ### Data formats
 
@@ -355,14 +414,15 @@ No compatibility (decision D2). One format generation for the whole database:
 | --- | --- |
 | Manifest | **`MANIFEST_V3_MAGIC = b"NXMAN\0\0\x03"`**; a v2 manifest is refused at open with `Unsupported("… a database written before Phase 22, which this binary no longer reads (decision D2)")`, before any other file is read, and nothing is deleted. The system file's catalog (table definitions) uses the new `TableDef` encoding. |
 | WAL segment | `SEGMENT_FORMAT = 4`, payload `FORMAT_VERSION = 3` (frames unchanged from format 3); a format 3 segment is refused. |
-| WAL payload | row id `u64`; mutation tag 0 `Put(row)`, 1 `Delete`, **2 `Patch`**: `count: u32 ≥ 1`, then per slot `column: u16`, value; value tags 6 `Decimal` (`scale: u8`, `units: i64`), 7 `Date` (`days: i32`), 8 `Timestamp` (`micros: i64`); data type encoding: tag (0–4 as today, 5 `Decimal` + `precision: u8` + `scale: u8`, 6 `Date`, 7 `Timestamp`); `CreateTable`: `key_count: u8` (1–16), then the key column ids (`u16` each) in place of today's single `u16`. The catalog `kind_version` 2 rule (storage kind) is unchanged. |
+| WAL payload | row id `u64`; mutation tag 0 `Put(row)`, 1 `Delete`, **2 `Patch`**: `base_ts: u64`, `count: u32 ≥ 1`, then per slot `column: u16`, value; value tags 6 `Decimal` (`scale: u8`, `units: i64`), 7 `Date` (`days: i32`), 8 `Timestamp` (`micros: i64`); data type encoding: tag (0–4 as today, 5 `Decimal` + `precision: u8` + `scale: u8`, 6 `Date`, 7 `Timestamp`); `CreateTable`: `key_count: u8` (1–16), then the key column ids (`u16` each) in place of today's single `u16`. The catalog `kind_version` 2 rule (storage kind) is unchanged. |
 | LSM runs | key-tree keys are `Key` bytes (text escaped and terminated, composite); row-tree keys unchanged (8-byte sequence); row values in the new value tags. No run format version (runs are reachable only through a v3 manifest). |
 | Column blocks (`colblock.rs`) | the physical encoding of the column's physical type (`I64` → FOR); zone maps on physical values; the logical type comes from the table definition. |
 | Index files (Phase 14) | data type encoding as in the WAL; row ids `u64`. |
 | Projection segment and delta files | row ids `u64` (no partition word). |
 | Full-state `.tbl` checkpoints | row ids `u64`, new value tags. |
 
-Decoding stays total (Phase 1 rule): a patch with zero slots, unsorted or repeated slots, a
+Decoding stays total (Phase 1 rule): a patch with zero slots, a `base_ts` of 0 or not below the
+record's `commit_ts`, unsorted or repeated slots, a
 decimal above 18 digits or a scale above 18, a date or timestamp out of range, or a key count
 of 0 or above 16 is a decode error. `validate_meta` (`meta.rs`) adds, per patch, against the
 definition at the record's catalog version: slots in range, live, not key columns, each value
@@ -377,11 +437,12 @@ golden) and the eshop stock-decrement size (exit 5).
 
 1. `update_columns` (outside the section, under the read guard as `update`): resolve the
    table at the snapshot's catalog version; check `changes` against the definition; read the
-   current row with `overlaid_with_prev` (own write or committed at `read_ts`, with the
-   superseded length); conform it with `def.conform`; replace the slots; record the write by
-   the merge table above.
-2. `prepare`: as today, plus `Patch` → `MutationOp::Patch(values of the changed slots)` and
-   the after-image into `images[i]`.
+   current row with `overlaid_with_prev` (own write, or the committed version at `read_ts`
+   with its superseded length and commit timestamp); conform it with `def.conform`; replace
+   the slots; record the write by the merge table above. `base_ts` is the committed
+   version's commit timestamp (kept when patches of one row merge).
+2. `prepare`: as today, plus `Patch` → `MutationOp::Patch { base_ts, slots }` (the
+   after-image's values of the changed slots) and the after-image into `images[i]`.
 3. Sequence step (section): unchanged. Validation against the recent-change table is by row,
    and the schema check (`SchemaChanged` against `section.catalog`, Phase 21 decision 11)
    guarantees that the shape the after-image was conformed to is the shape at `commit_ts`.
@@ -394,31 +455,53 @@ superseded at `commit_ts` (a newer committed version would be a `WriteConflict`)
 
 #### Patch after-images, replay
 
-`EngineReplay::live` (`crates/nexdb-txn/src/recovery.rs`) already reads the superseded version
-with `reader.get(applied_through, id)` for every mutation. It keeps the row in
-`OwnedPrev::row` when the mutation is a `Patch`. `validate_commit_rows`
-(`crates/nexdb-log/src/recovery.rs`) gains the rules:
+`EngineReplay::live` (`crates/nexdb-txn/src/recovery.rs:201`) already reads the superseded
+version at the table's `applied_through` for every mutation (today with `reader.get`). It
+reads it with `multi_get(applied_through, &[id], Projection::Rows)` instead, so it also gets
+the version's commit timestamp (`OwnedPrev::ts`), and keeps the row in `OwnedPrev::row` when
+the mutation is a `Patch`. `validate_commit_rows` (`crates/nexdb-log/src/recovery.rs:185`)
+gains the rules:
 
-- `Patch` of a row not live at `ts − 1`: violation "patch of a missing row" (the policy for
-  row-level violations applies, as for a delete of a missing row);
-- `Patch` of a live row: `prev` as for an update, and the resolved image
-  `def_at(record.catalog_version).conform(base) ⊕ patch` returned beside the prevs
+- `Patch` of a row not live at `ts − 1`: violation "patch of a missing row";
+- `Patch` whose `base_ts` differs from the live version's commit timestamp: violation "patch
+  of another version (base_ts B, live version at T)";
+- `Patch` of a live row with the matching version: `prev` as for an update, and the resolved
+  image `def_at(record.catalog_version).conform(base) ⊕ slots` returned beside the prevs
   (`ResolvedRows { prevs, images }`).
 
-`ReplayTarget::apply(record, &ResolvedRows)` builds `Applied` from the images exactly as the
-publish step does. Why the base is right: the table's `applied_through` is the last replayed
-commit that touched the table, and no commit between it and `ts` touched it, so the version at
-`applied_through` is the version at `ts − 1`.
+Both violations follow the policy for row-level violations, as a delete of a missing row
+does. `ReplayTarget::apply(record, &ResolvedRows)` builds `Applied` from the images exactly as
+the publish step does.
 
-**Derived-only records** (Phase 14 routing: the table's `replay_from ≥ ts`, a persisted
-representation's `< ts`; the table's storage already holds the commit and its prevs are
-`None`):
-- a persisted **bitmap index** applies a patch from the record alone: if the patch names its
-  column, the new value is in the record; if not, the patch is a no-op for it (the index
-  writer rule);
-- a persisted **projection** over a table whose derived-only range contains a patch is
-  dropped from the load and rebuilt (Phase 14's rebuild path, `report.rebuilt` reason
-  `"patch in derived replay"`), decided while routing, before any of its records is applied.
+Why the base is right, and why it is checked: the table's `applied_through` is the last
+replayed commit that touched the table, and no commit between it and `ts` touched it, so the
+version at `applied_through` is the version at `ts − 1`. That argument rests on the replay
+routing, the per-component `replay_from` arithmetic and every storage's `applied_through`
+being exact, each of which has had bugs before; a wrong base would silently produce a
+different row than the one committed. `base_ts` turns that dependency into a check: the
+patch names the version it was computed from, and replay refuses any other (ADR 0027
+decision 2). It costs 8 bytes per patch.
+
+**Loaded representations** (Phase 14 recovery step 3, `loaded::apply`, `loaded.rs:292`) get
+every record above their own `replay_from`, whether or not the table replays it. They receive
+the record **with `ResolvedRows.images`** (`None` per mutation where none was resolved):
+`ProjectionWriter::apply_commit(record, images)` and `IndexWriter::apply_replay_commit` /
+`replay_exact(record, images)`.
+
+- **Records the table also replays** (its `replay_from < ts`): every patch has an image, so a
+  loaded projection applies the after-image as the live path does, and a loaded index applies
+  the patch rule.
+- **Derived-only records** (the table's `replay_from ≥ ts`, the representation's `< ts`): the
+  table's storage already holds the commit, its prevs are `None`, and no image is resolved
+  (the table version at `ts` may be compacted away). A loaded **bitmap index** applies a patch
+  from the record alone (the index writer rule: its column's value is in the record, or the
+  patch does not concern it). A loaded **projection** cannot (it needs the unchanged projected
+  slots): `apply_commit` returns `Err("patch in derived replay")` at the first patch without
+  an image, and the existing failure path of `loaded::apply` (`failed` → `loaded.remove` →
+  `report.rebuilt`, today used for an index's code-limit error) drops it and records the
+  reason; Phase 14's rebuild then builds it from the table after recovery. No lookahead is
+  needed: replay streams records, and the decision is taken at the record that needs it.
+  Records the projection applied before that point are discarded with it.
 
 `nexdb-log`'s `DurableState` (`state.rs`, the full-state target and test oracle) resolves
 patches from its own `rows` map.
@@ -472,6 +555,33 @@ residual.
 - **Results** in `docs/experiments/phase-22-results.md`, with the Phase 21 post medians
   alongside.
 
+#### WAL bytes per commit
+
+`Durable::appended_bytes` counts whole encoded frames: each frame's header (16 bytes in
+segment formats 3 and 4: length, CRC, `synced_through`) plus its payload; segment headers are
+not counted. Group commit (ADR 0023) changes how often a sync happens, not the bytes framed,
+and the framing is identical pre and post, so the header cost is in both sides of the ratio;
+the table charges one 16-byte header per commit to both as the worst case.
+
+Encoded sizes per operation (commit header 31 bytes: format, kind, kind version, `commit_ts`,
+`txn_id`, `catalog_version`, count; mutation header table 4 + row id 12 pre / 8 post + tag 1;
+products ≈ 511-byte rows; carts 1–5 items, mean 3; one line and one stock change per sold
+item):
+
+| Commit | Share of commits | Pre bytes | Post bytes | What changes |
+| --- | --- | --- | --- | --- |
+| checkout | 25 % (10 of 40 write ops) | ≈ 2 006: 3 stock `Put`s × 528, order 66, 3 lines × 93, cart 46, header 31 | ≈ 505: 3 stock patches × 36, order 63, 3 lines × 87, cart 42, header 31 | patches; row id −4 per mutation; `order_lines.id` dropped and `line` added (same width); `price`/`amount` as decimals (+1 each), `day` as `Date` (−4) |
+| cart | 62.5 % (25 of 40) | ≈ 100: cart `Put` 69, header 31 | ≈ 96: cart `Put` 65, header 31 | row id only; cart rows do not change |
+| price_stock | 12.5 % (5 of 40) | ≈ 559: product `Put` 528, header 31 | ≈ 73: patch of `stock` 36 or of `price`+`price_band` 48 (mean 42), header 31 | patches |
+| **mean per commit** (+16 frame header both sides) | | **≈ 650** | **≈ 211** | **ratio ≈ 0.33** |
+
+Confounders, all part of what is measured (the workload expressed natively, not a
+microbenchmark of the patch record): the dropped `order_lines.id` column (replaced by `line`, so no net width), the decimal tag byte
+and the `Date` width, the shorter row id on every mutation, `base_ts`, and stock-outs (a
+checkout skips sold-out items, which shortens checkouts on both sides alike; a cart with no
+item in stock commits nothing). The 0.5 × target leaves room for the estimate's error (cart
+JSON length, name length, item count) and is fixed before any data (decision log row 6).
+
 ### References
 
 Read for this design (the local `refs/` checkout held only part of DuckDB's `src/storage` when
@@ -497,7 +607,9 @@ and check the citations):
   never-panic decode as proptests over random definitions (1–4 key columns of every key type)
   and tuples, with text drawn to include `\0`, `\0\xFF`-like sequences, shared prefixes and
   the empty string. `KeyRange::from_values`: every bound kind × prefix length against a
-  brute-force filter over sorted tuples; `succ` of all-`0xFF` prefixes; `is_empty`.
+  brute-force filter over sorted tuples; `succ` of all-`0xFF` prefixes; an all-`0xFF` prefix
+  (an `Int64` key of `i64::MAX`, whose encoding is eight `0xFF`) as `Excluded` lower bound gives
+  the empty range and as `Included` upper bound gives `Unbounded`; `is_empty`.
 - **Types** (`nexdb-core`, exit 4): `admits` boundaries (±(10^p − 1), scale mismatch, the date
   and timestamp limits); `Display`/`parse_value` round trips; civil-date conversion against a
   table of known dates (leap years, 1970, 0001-01-01, 9999-12-31); `Value` order within each
@@ -526,12 +638,18 @@ and check the citations):
 - **Recovery** (`recovery_v2.rs`, `lsm_checkpoint_wal.rs`, `persisted_recovery.rs`):
   - a patch whose base is in a run (flushed before the patch), in the replayed memtable, and
     under an older shape;
-  - a WAL with a patch of a missing row (hand-built record): the row-level violation policy
-    applies;
+  - a WAL with a patch of a missing row, and one whose `base_ts` names an older version of a
+    live row (hand-built records): the row-level violation policy applies to each;
+  - **loaded projection and index across patches the table also replays**: a persisted
+    projection and a persisted bitmap index with `replay_from` below the table's, then patches
+    (naming and not naming the projected/indexed slots) above both; after recovery both are
+    loaded (not rebuilt) and equal to fresh builds;
   - a persisted bitmap index whose derived-only range holds patches (one naming its column,
     one not) loads and replays, equal to a rebuild;
-  - a persisted projection whose derived-only range holds a patch is rebuilt, with the reason
-    in the report.
+  - a persisted projection whose derived-only range holds a patch is dropped at that record
+    through `loaded::apply`'s failure path and rebuilt, with the reason
+    `"replay error (record at T): patch in derived replay"` in the report, and records before
+    the patch are not left applied anywhere.
 - **Model differential** (`tests/model`, `crates/nexdb-txn/tests/differential.rs`, exit 7):
   - the model gains a second table `lines(order_id Int64, line Int64, sku Text, qty Int64,
     price Decimal(12,2), day Date, at Timestamp)` keyed `(order_id, line)` beside `items`;
@@ -550,7 +668,8 @@ and check the citations):
 - **Column-primary** (`column_tables.rs`): a table with all three new types and a composite key;
   zone-map exclusion on a `Date` filter; column scans equal row reads.
 - **check-disallowed** (exit 4): the dispatch check reports exactly the fixture lines marked
-  `// VIOLATION:`.
+  `// VIOLATION:`: one per form (`Value::Decimal`, `DataType::Date`, `TypeKind::Timestamp`,
+  `Self::Decimal` inside an `impl`, a glob import), and no line of a `#[cfg(test)]` module.
 - **Work bound:** `update_columns` reports one read per call (`tests/work_bound.rs`).
 - **Measurement:** the suite `reads` runs of exits 5, 6 and 8.
 
@@ -583,9 +702,12 @@ approval.
    in the mutation already, and the skip is one comparison; it closes P2 exit criterion 3's
    second half for patch writes (the e-shop's only product writes after this phase). Phase 24
    keeps the general rule (full-row updates, by value comparison).
-10. **A persisted projection is rebuilt, not replayed, across a patch** in its derived-only
-    range: a projection needs unchanged slots that the record does not carry, and the table
-    version at `ts` may already be compacted away. Bitmap indexes need no base.
+10. **Loaded representations get the resolved images; a loaded projection is rebuilt only at
+    a patch without one** (a derived-only record), through `loaded::apply`'s existing failure
+    path (review findings 1 and 2). A projection needs unchanged slots that the record does
+    not carry, and the table version at `ts` may already be compacted away; bitmap indexes
+    need no base. The writer fails at the record itself, so streaming replay needs no
+    lookahead.
 11. **One format generation gated by the manifest magic**, plus WAL segment format 4 so a
     stray segment is refused on its own. Runs and block formats are not versioned separately:
     only a v3 manifest names them.
@@ -599,23 +721,33 @@ approval.
 14. **The e-shop adopts the types** (prices and amounts `Decimal(14, 2)` in units of cents,
     `created`/`updated` `Timestamp`, `day` `Date`). The analytics checksums stay comparable
     because a decimal's units are the old cents.
+15. **`Value::data_type()` is removed; `Value::kind()` replaces it** (draft open question 1,
+    review finding 8). A decimal value cannot know its column's precision, so any
+    `data_type()` answer for it would be a guess that a comparison could mistake for the
+    column's type. With `kind()` the compiler finds every call site (eleven, listed in the
+    change table), and each becomes either `DataType::admits` (a check) or a kind comparison.
+16. **`Key` is an `Arc<[u8]>`, not an inline small-key representation** (review finding 13).
+    A commit encodes one key per write in `prepare` (outside the section) and shares it by
+    reference count with the recent-change table, `Prev::key` and the key maps; an allocation
+    and free cost tens of nanoseconds against the ≈ 57 µs LSM commit p50 of the `latency`
+    run (Phase 19's regression check), well inside exit 8's 1.1 × gate even for a 100-write
+    transaction. Today's `Value` keys allocate nothing for `Int64` but clone `Arc<str>` for
+    text, so the change is small either way. **Alternative recorded:** an inline
+    representation for keys of up to 22 bytes (an enum of `[u8; 22]` plus length, or the
+    heap `Arc`) avoids the allocation for every `Int64` and two-integer key; it is a local
+    change behind `Key`'s API, to be taken if exit 8's commit p50 or a profile shows the
+    allocation.
+17. **`Patch` carries `base_ts`** (review finding 3; ADR 0027 decision 2): replay checks that
+    it read the version the patch was computed from, at 8 bytes per patch.
+18. **Loss reports need no gate** (draft open question 3, review finding 9): `encode_report`
+    (`nexdb-log/src/recovery.rs:887`) writes the report magic, `first_lost`, `last_lost`,
+    `records_lost` and two strings (a record description and a rule), no record bytes and no
+    row ids; nothing in it changes format.
 
 ## Open questions
 
-Each to be resolved in the review round (by agent judgment under the delegation, or by the
-user):
-
-1. **`Value::data_type()` for a decimal.** The draft keeps the method and returns the widest
-   decimal type for it, with checks moved to `DataType::admits`. The alternative is to remove
-   `data_type()` and give callers `Value::kind()` (a type without parameters). Which is less
-   error-prone for the eight check sites?
-2. **Exit 5's 0.5 × WAL-bytes target** is computed from the mix (checkout 10 %, cart 25 %,
-   price_stock 5 % of operations; ≈ 640 → ≈ 190 bytes per commit by the encoded sizes), not
-   from a measurement. It is fixed before the pre runs as the decision log requires; the
-   reviewer should check the arithmetic, not the outcome.
-3. **Loss reports** (`lost-<first>-<k>.report`, `nexdb-log/src/recovery.rs`): if they embed
-   encoded records or row ids, they are also gated by the manifest magic (they are only read
-   after a manifest is chosen). To be confirmed when item 2 lands.
+None. The draft's three were settled in the review round: 1 by decision 15, 2 by the table in
+["WAL bytes per commit"](#wal-bytes-per-commit) (the target kept), 3 by decision 18.
 
 ## Work items
 
@@ -627,26 +759,34 @@ the implementation notes.
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
 | 0 | Counters: `Engine::wal_appended_bytes`, index `dirty_inserts` and `Engine::index_dirty_inserts`; eshop report lines; runs `p22-pre-1..3` | Full DoD; the two report lines in a developer-VM run; pre runs in the bucket | Phase 21 closed | Pending | |
-| 1 | `RowId { sequence }`, `RowId::new(s)`, `PartitionId` deleted; 8-byte row id in the codec; partition rules removed from `meta.rs`, `state.rs`, `components.rs`, `segment.rs`, `file.rs`, `log.rs`; every crate and test adapted (mechanical) | Exit 3 (`rg`); golden bytes updated; full DoD | 0 | Pending | |
+| 1 | `RowId { sequence }`, `RowId::new(s)`, `PartitionId` deleted; 8-byte row id in the codec; partition rules removed from `meta.rs`, `state.rs`, `components.rs`, `segment.rs`, `file.rs`, `log.rs`; every crate and test adapted, `checkpoint/v2_tests.rs` included (mechanical) | Exit 3 (`rg`); golden bytes updated; full DoD | 0 | Pending | |
 | 2 | Format generation: `MANIFEST_V3_MAGIC`, `SEGMENT_FORMAT = 4`, payload `FORMAT_VERSION = 3`, refusal of v2 manifests and format 3 segments with `Unsupported`; fixtures | Format-gate tests; nothing deleted on refusal; full DoD | 1 | Pending | |
-| 3 | `types.rs`: `Decimal`, `Date`, `TimestampMicros`, `DataType` variants, `PhysicalType`, `Physical`, `admits`, predicates, aggregate types, parse/display, `Value` variants and constructors, `Error::InvalidValue`; check sites switched to `admits`/`same_type` | Type unit and property tests; full DoD | 2 | Pending | |
-| 4 | `Column { data_type }` with `Column::new`/`typed` (literals replaced, mechanical); `push`/`get`/`empty` through `physical`/`from_physical`; row codec value tags 6–8 and data-type encoding; dispatch check in `check-disallowed.sh` with fixture | Codec proptests and goldens; dispatch check fires on the fixture and passes on the tree | 3 | Pending | |
-| 5 | New types through storage and queries: `colblock` physical encodings and zone maps; bitmap index types (`is_index_type`, `index_file.rs` tags); projections reject; kernels and binding (`SUM`/`AVG`/`MIN`/`MAX`, literal scale check) | Column-primary new-type tests; query tests; projection rejection test; exit 4 | 4 | Pending | |
-| 6 | `Key` and `KeyRange` in `nexdb-core/src/key.rs` (encoding, `succ`, prefix bounds, decode, display); not yet wired | Key proptests (exit 1 order property) | 3 | Pending | |
-| 7a | Composite `TableDef::primary_key: Vec<ColumnId>`, `TableDefInput`, `validate`, `evolve`, `is_key_column`, `key_of -> Key`; `put_table_def`/`get_table_def`; every single-key caller adapted to a one-element key | Schema tests; codec golden for a composite `CreateTable`; full DoD | 3, 6 | Pending | |
-| 7b | `Key` through the engine: `WriteOp::Delete(Key, _)`, `Prepared.keys`, `ConflictTable`, `ConflictTarget::Key(Key)`, `Prev::key`, `TableReader::get_by_key`/`key_owner(&Key)`, reference and columnar key maps, recovery `RowLookup::key_taken(&Key)` and `OwnedPrev::key` | Engine tests unchanged and green on reference storage; conflict-table unit tests on `Key` | 7a | Pending | |
-| 7c | LSM key tree on `Key` bytes: apply, `key_owner`, `get_by_key`, `key_range` byte bounds and byte cursor resume; `encode_pk`/`decode_pk` deleted | Exit 1 (`rg`); LSM-vs-reference harness; `lsm-reads`-style key range test; `NEXDB_LSM_TINY` | 7b | Pending | |
-| 7d | Public API: `Txn::get_by_pk(t, &[Value])`, `KeyRange::from_values`/`prefix` in `scan_range`, `Reader::scan_range`, planner leading-column pushdown; tests, bench and model call sites adapted (mechanical) | Composite-key engine tests on all storages (exit 2); pushdown property test | 7c | Pending | |
-| 8a | `MutationOp::Patch` in `record.rs`, codec (tag 2), `validate_meta` patch rules, `DurableState` patch application, `validate_commit_rows` patch rules and `ResolvedRows`, `OwnedPrev::row` | Codec proptests and patch golden; `state.rs` and recovery unit tests for patch of missing row and resolved images | 2, 7b | Pending | |
-| 8b | `Txn::update_columns`, `WriteOp::Patch` and the merge table, `prepare` encoding and `Pending::images`, `Applied::row`/`changed`, every `apply` and synchronous writer on `a.row`, `Published` in subscriptions and handover | `patch.rs` engine tests (all storages); handover test; exit 5 size test | 8a | Pending | |
-| 8c | Replay: `EngineReplay` keeps the base, `ReplayTarget::apply(&ResolvedRows)`; derived-only routing (index applies patches from the record, projection rebuilt with its reason); crash-loop driver with patches, composite keys and new types | Recovery tests of the test plan; crash-loop campaign (exit 7) | 8b | Pending | |
-| 9 | Index writer patch rule (`apply_mutation(ts, &Applied)` skip) | Exit 6 unit tests; index differential unchanged | 8b, 0 | Pending | |
-| 10 | Model: `lines` table with composite key and new types, `UpdateColumns`, `ScanPrefix`, two-component `ScanRange`, new-type queries; `EngineTarget` operations | Model differential on three storages and `NEXDB_LSM_TINY` (exit 7) | 5, 7d, 8c | Pending | |
-| 11 | E-shop: `order_lines` keyed `(order_id, line)` (no `id`), `update_columns` in checkout and price_stock, `Decimal`/`Timestamp`/`Date` columns, `EMULATIONS` updated, analytics CSV in cents and day numbers, checksum by units | Exit 5 (`EMULATIONS`); `check_stock` passes; analytics checksums equal a pre-phase run on the developer VM at a small size | 7d, 8b, 9 | Pending | |
-| 12 | Measurement: runs `p22-post-1..3`; `docs/experiments/phase-22-results.md` | Exits 5, 6 and 8 met, or the miss recorded and taken back to design | 10, 11 | Pending | |
+| 3 | `types.rs`: `Decimal`, `Date`, `TimestampMicros`, `DataType` variants and `DataType::decimal`, `PhysicalType`, `Physical`, `TypeKind`, `admits`, predicates, `sum_type`/`avg_type`/`sum_finish`/`avg_finish`, parse/display, `Value` variants, constructors, `kind`, `same_type`, `Error::InvalidValue`; `Value::data_type()` deleted and its eleven call sites switched | Type unit and property tests; full DoD | 2 | Pending | |
+| 4 | `Column { data_type }` with `Column::new`/`typed` (literals replaced, mechanical); `push`/`get`/`empty` through `physical`/`from_physical`; row codec value tags 6–8 and data-type encoding; dispatch check in `check-disallowed.sh` with fixture | Codec proptests and goldens; dispatch check fires on every fixture form and passes on the tree | 3 | Pending | |
+| 5a | New types through storage: `colblock` physical encodings and zone maps; bitmap index types (`is_index_type`, `index_file.rs` tags); projections reject | Column-primary new-type tests; index tests on a `Date` and a `Decimal` column; projection rejection test | 4 | Pending | |
+| 5b | New types through queries: kernels and binding on `TypeKind` (`SUM`/`AVG` through `sum_finish`/`avg_finish`, `MIN`/`MAX`, literal scale check, `SUM(Date)` rejected) | Query tests of the test plan; exit 4 | 5a | Pending | |
+| 6 | `Key` in `nexdb-core/src/key.rs` (encoding, `succ`, decode, display); `KeyRange` over `Key` in `range.rs` beside a temporary `ValueKeyRange` (today's type, renamed) so callers keep compiling; not yet wired | Key proptests (exit 1 order property); `from_values` tests including the all-`0xFF` cases | 3 | Pending | |
+| 7a | Composite `TableDef::primary_key: Vec<ColumnId>`, `TableDefInput`, `validate`, `evolve`, `is_key_column`, `key_of -> Key`; `put_table_def`/`get_table_def`; a **shim** `TableDef::key_value(&Row) -> &Value` (asserts a one-column key) used by every caller not yet on `Key`, so the tree stays green | Schema tests; codec golden for a composite `CreateTable`; full DoD | 3, 6 | Pending | |
+| 7b1 | `Key` in the write path: `WriteOp::Delete(Key, _)`, `Prepared.keys`, `ConflictTable` and its tests, `ConflictTarget::Key(Key)`, `Prev::key`, recovery `RowLookup::key_taken(&Key)` and `OwnedPrev::key` | Conflict-table unit tests on `Key`; engine tests unchanged | 7a | Pending | |
+| 7b2 | `Key` in the read path: `TableReader::get_by_key`/`key_owner(&Key)`, `key_range(&KeyRange)` on `Key`, `KeysChunk::resume` and the key cursor on `Key` (`chunked.rs`), reference and columnar key maps and `key_chunk` resumes | Engine and read-cursor tests unchanged and green on reference storage | 7b1 | Pending | |
+| 7c | LSM key tree on `Key` bytes: apply, `key_owner`, `get_by_key`, `key_range` byte bounds and byte cursor resume; `encode_pk`/`decode_pk` deleted | Exit 1 (`rg`); LSM-vs-reference harness; key range test; `NEXDB_LSM_TINY` | 7b2 | Pending | |
+| 7d | Public API: `Txn::get_by_pk(t, &[Value])`, `scan_range` on `KeyRange::from_values`/`prefix`, `Reader::scan_range`, planner (`tighter` on the leading column, `pk_range -> Result<Option<KeyRange>>`, point read only for one-column keys); `ValueKeyRange` and the `key_value` shim deleted; tests, bench and model call sites adapted (mechanical) | Composite-key engine tests on all storages (exit 2); pushdown property test | 7c | Pending | |
+| 8a | `MutationOp::Patch { base_ts, slots }` in `record.rs`, codec (tag 2), `validate_meta` patch rules, `DurableState` patch application, `validate_commit_rows` patch and `base_ts` rules and `ResolvedRows`, `OwnedPrev::{ts, row}` | Codec proptests and patch golden; `state.rs` and recovery unit tests (missing row, wrong `base_ts`, resolved images) | 2, 7b1 | Pending | |
+| 8b1 | `Applied::row` (and `changed()`, always `None` yet): every `ApplySink::apply` and synchronous writer on `a.row`; `Pending::images`, `Published` in subscriptions and handover, `apply_commit(record, images)` and `replay_exact(record, images)` signatures; no behaviour change | Full DoD unchanged; handover tests unchanged | 8a | Pending | |
+| 8b2 | `Txn::update_columns`, `WriteOp::Patch` and the merge table, `overlaid_with_prev` with the version's timestamp, `prepare` encoding of patches into `images` | `patch.rs` engine tests (all storages); handover-during-patches test; exit 5 size test | 8b1 | Pending | |
+| 9 | Index writer patch rule in `apply_mutation` and `replay_exact` | Exit 6 unit tests; index differential unchanged | 8b2, 0 | Pending | |
+| 8c | Replay: `EngineReplay::live` through `multi_get` (timestamp and base), `ReplayTarget::apply(&ResolvedRows)`, images into `loaded::apply`; loaded projection's `Err` at a patch without an image, rebuilt with its reason | Recovery tests of the test plan (loaded and derived-only cases) | 9 | Pending | |
+| 8d | Crash-loop driver with patches, composite keys and the new types | Crash-loop campaign (exit 7) | 8c, 7d, 5b | Pending | |
+| 10 | Model: `lines` table with composite key and new types, `UpdateColumns`, `ScanPrefix`, two-component `ScanRange`, new-type queries; `EngineTarget` operations | Model differential on three storages and `NEXDB_LSM_TINY` (exit 7) | 5b, 7d, 8c | Pending | |
+| 11 | E-shop: `order_lines` keyed `(order_id, line)` (no `id`), `update_columns` in checkout and price_stock, `Decimal`/`Timestamp`/`Date` columns through `DataType::decimal` etc., `EMULATIONS` updated, analytics CSV in cents and day numbers, checksum by units | Exit 5 (`EMULATIONS`); `check_stock` passes; analytics checksums equal a pre-phase run on the developer VM at a small size | 7d, 8b2, 9 | Pending | |
+| 12 | Measurement: runs `p22-post-1..3`; `docs/experiments/phase-22-results.md` | Exits 5, 6 and 8 met, or the miss recorded and taken back to design | 8d, 10, 11 | Pending | |
 
-Items 4–5 (types through storage) and 6–7d (keys) are independent once item 3 has landed;
-the default order is the table's.
+The table is in dependency order (item 9 before 8c, because loaded indexes replay patches
+without images). Items 4–5b (types through storage and queries) and 6–7d (keys) are
+independent once item 3 has landed. Size estimates (non-mechanical lines): 7b1 and 7b2 about
+300–400 each after the split; 8b1 about 300 (signatures and `a.row` at every writer); 8b2
+about 400; 5a and 5b about 300 each. Mechanical renames (items 1, 4, 7d) are counted
+separately and listed in the item's notes.
 
 ## Implementation notes
 
@@ -659,7 +799,19 @@ the work item becomes `Reviewed`.
 
 | Item | Source | Finding (file:line) | Resolution |
 | --- | --- | --- | --- |
-| | | | |
+| spec | agent review (high 1) | Loaded projections get no after-image on patch replay, not only in derived-only records: `loaded::apply` (loaded.rs:292) feeds every record above a representation's `replay_from` to `ProjectionWriter::apply_commit` (projection.rs:265), which matches `MutationOp::Put` (:282) | `ResolvedRows.images` go into `loaded::apply`, `apply_commit(record, images)` and `replay_exact(record, images)`; a projection is rebuilt only at a patch without an image ("Patch after-images, replay", "Loaded representations"); test plan case "loaded projection and index across patches the table also replays"; decision 10; work items 8b1, 8c |
+| spec | agent review (high 2) | "Decided while routing, before any of its records is applied" needs lookahead that streaming replay lacks | The projection writer returns `Err("patch in derived replay")` at the first patch without an image; `loaded::apply`'s existing `failed → loaded.remove → report.rebuilt` path rebuilds it; test plan case updated; decision 10 |
+| spec, ADR 0027 | agent review (high 3) | Replay of a patch silently depends on reading the right base | `Patch { base_ts, slots }`; `validate_commit_rows` checks the live version's commit timestamp (read through `multi_get`, `OwnedPrev::ts`), a mismatch is a row-level violation; stock patch recomputed at 36 bytes (exit 5); `overlaid_with_prev` returns the timestamp; ADR 0027 decision 2 and a rejected "no `base_ts`" alternative; decision 17 |
+| spec, ADR 0026 | agent review (high 4) | The exit 4 dispatch check fires on legitimate code (`value.rs`, the bench, type-specific `SUM`/`AVG` finishing) and misses `Self::` forms | Exempt `value.rs` (the definition) beside `types.rs`, with the reason (moving `Value` would churn every import for no gain in the property checked); `DataType::decimal`, `sum_finish`, `avg_finish` in `types.rs`; `nexdb-bench` excluded; the check matches `Value::`, `DataType::`, `TypeKind::`, `Self::` and glob imports; fixture lines per form ("Dispatch check") |
+| spec | agent review (medium 5) | `Excluded(p)` as lower bound with an all-`0xFF` `enc(p)` has no successor: the range is empty, not `Unbounded` | `KeyRange::from_values` doc specifies the empty range (and its representation); test with an `i64::MAX` key |
+| spec | agent review (medium 6) | 7a breaks consumers until 7b; 8b, 5 and 7b too large | 7a adds a `key_value` shim (and item 6 a temporary `ValueKeyRange`), deleted in 7d; 8b split into 8b1 (`Applied::row`, no behaviour change) and 8b2 (the patch); 5 split into 5a (storage) and 5b (queries); 7b split into 7b1 (write path) and 7b2 (read path); the crash-loop driver moved to its own item 8d; size estimates added |
+| spec | agent review (medium 7) | Call sites missing from the change table | Verified and added: `chunked.rs:33` `KeysChunk::resume` and the key cursor at `chunked.rs:273`, the `key_chunk` resumes (`reference.rs:502`, `950`, `lsm.rs:2524`, `2563–2572`); `batch_stream.rs` and `stream.rs` checked and have no key resume (recorded); `KeyRange` stays in `range.rs` and `validate` is deleted (the "new key.rs" claim corrected: only `Key` is new there); planner `tighter` (`plan.rs:98`) and `pk_range` (`plan.rs:135`) returning `Result<Option<KeyRange>>`; `index.rs:928` `replay_exact`; `checkpoint/v2_tests.rs` |
+| spec, ADR 0026 | agent review (medium 8) | Settle open question 1 | `Value::data_type()` removed, `Value::kind()` and `TypeKind` added; the eleven non-test call sites listed in the change table; decision 15 |
+| spec | agent review (medium 9) | Settle open question 3 | `encode_report` (`nexdb-log/src/recovery.rs:887`) holds no record bytes or row ids: no gate; decision 18 |
+| spec | agent review (medium 10) | Exit 5: per-operation byte table, frame counting, confounders | Table in "WAL bytes per commit" with the commit mix 25 / 62.5 / 12.5 %, cart rows unchanged: ≈ 650 → ≈ 211 bytes, ≈ 0.33 ×; frames counted whole (header plus payload), header charged to both sides; confounders named; the 0.5 × target kept and fixed before data. Differs slightly from the reviewer's ≈ 0.3 ×: dropping `order_lines.id` adds `line` back, so lines shrink by 6 bytes (row id and `Date`), not 15 |
+| spec, p2-plan | agent review (low 11) | Keep the patch-only facet skip; note in Phase 24 | Kept (decision 9); `docs/p2-plan.md` Phase 24 gains a note that its value comparison subsumes this rule |
+| spec | agent review (low 12) | Merge table: own `Delete`; patch of the current value | Row `Delete(key, len)` → `RowNotFound` for `update_columns`, `update` and `delete`; a patch writing the current value is still logged (stated under the table) |
+| spec | agent review (low 13) | `Key(Arc<[u8]>)` allocates per key | Decided `Arc<[u8]>`, justified against exit 8's commit p50 gate; the inline ≤ 22-byte representation recorded as the alternative, behind the same API (decision 16) |
 
 ## Retro
 

@@ -42,13 +42,22 @@ edits per type and eight places to get wrong (architecture review P7).
    grouping, MIN/MAX and filters work on the physical value.
 3. **One dispatch point.** `nexdb-core/src/types.rs` holds everything type-specific:
    `DataType::physical()`, `DataType::admits(&Value)` (type, scale, precision and range),
-   `Value::physical()` (a borrowed physical value), `Value::from_physical(DataType, …)`, the
-   predicates `is_key_type`, `is_index_type`, `is_projectable`, `is_orderable`, the aggregate
-   result types (`sum_type`, `avg_type`), parsing and display. Every other module dispatches on
-   `PhysicalType`, never on a logical type. Outside `types.rs` and the row codec's value and
-   data-type tags, no non-test code names `Value::Decimal`, `Value::Date`, `Value::Timestamp`,
-   `DataType::Decimal`, `DataType::Date` or `DataType::Timestamp`; `scripts/check-disallowed.sh`
-   enforces it.
+   `DataType::decimal(p, s)` (the checked constructor), `DataType::kind()` and `TypeKind` (a
+   type without parameters), `Value::physical()` (a borrowed physical value),
+   `Value::from_physical(DataType, …)`, the predicates `is_key_type`, `is_index_type`,
+   `is_projectable`, `is_orderable`, the aggregate result types and finishers (`sum_type`,
+   `avg_type`, `sum_finish(i128)` with the overflow bound, `avg_finish(i128, count)` with the
+   `10^s` scaling), parsing and display. `value.rs` keeps only the definition: the `Value`
+   enum, its order, `kind()` and `same_type()`. **`Value::data_type()` is removed**: a decimal
+   value cannot know its column's precision; checks use `DataType::admits`, kind comparisons
+   `Value::kind()`. Every other module dispatches on `PhysicalType` or calls these
+   functions, never matching a logical variant itself. Outside `types.rs`, `value.rs` and the row codec's
+   value and data-type tags, no non-test code (the bench, whose workloads define schemas as
+   data, excepted) names a `Decimal`, `Date` or `Timestamp` variant of `Value`, `DataType` or
+   `TypeKind`, in `Type::` or `Self::` form or through a glob import;
+   `scripts/check-disallowed.sh` enforces it. `value.rs` is exempt rather than moved into
+   `types.rs`: it is the definition, and moving it would change every import without changing
+   where behaviour per type lives.
 4. **Columns carry their logical type.** `Column` gains `data_type: DataType`; `ColumnVec`
    stays physical (`ColumnVec::Int64(Vec<i64>)` holds the integers of all four `I64` types).
    `Column::get` builds the logical `Value` through `Value::from_physical`.
@@ -84,8 +93,8 @@ edits per type and eight places to get wrong (architecture review P7).
 ## Consequences
 
 - Adding a type that is physically an integer touches only `types.rs` and the codec tags.
-- `Value::data_type()` cannot tell a decimal's precision; checks use `DataType::admits`
-  instead of comparing `data_type()` results (about eight sites).
+- `Value::data_type()` goes; its eleven call sites use `DataType::admits` or
+  `Value::kind()`.
 - Query literals must be built at the column's scale (`Decimal::parse("12.50", 2)`); P3's SQL
   layer will add casts.
 - The column-primary scan and the kernels handle money and time at the cost of `Int64`.
