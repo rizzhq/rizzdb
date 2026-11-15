@@ -9,6 +9,7 @@
 //! commit, store or authority lock held. An authority lock is never held together with a
 //! projection or index lock; the pin keeps `read_ts` readable.
 
+mod accessors;
 pub mod anatomy;
 pub mod authority;
 mod checked_vfs;
@@ -43,6 +44,8 @@ mod synchronous;
 pub mod testing;
 mod txn;
 
+pub(crate) use accessors::EngineSource;
+pub use accessors::RepresentationBytes;
 pub use authority::{Authority, ColumnChunk, ColumnScan};
 pub use clock::{Clock, MonoTime, SimClock, SystemClock};
 pub use config::{EngineConfig, PinPolicy, RetentionBudget, TestHooks};
@@ -68,15 +71,15 @@ pub use txn::{ReadTxn, Txn, TxnKind};
 
 use nexdb_core::{
     ColumnDef, ColumnId, Error, IndexDef, IndexId, ProjectionDef, ProjectionId, Result, TableDef,
-    TableDefInput, TableId, Timestamp, TxnId, Value,
+    TableDefInput, TableId, Timestamp, Value,
 };
 use nexdb_log::checkpoint::{CheckpointStats, manifest_name};
 use nexdb_log::components::write_system_file;
 use nexdb_log::files::corrupted;
 use nexdb_log::manifest::{DerivedState, ManifestV2, RepKey, SystemEntry, TableComponent};
 use nexdb_log::{
-    CatalogChange, CatalogHistory, CatalogRecord, CheckpointSource, Checkpointer, Durable,
-    DurableMeta, Record, RecoveryReport, Vfs,
+    CatalogChange, CatalogHistory, CatalogRecord, Checkpointer, Durable, DurableMeta, Record,
+    RecoveryReport, Vfs,
 };
 pub use nexdb_log::{InvalidRecordPolicy, Truncation};
 
@@ -555,23 +558,6 @@ impl EngineInner {
         Ok(rows || keys)
     }
 
-    /// **Test only:** allocates (and discards) the ids left in the durable id lease, so the
-    /// next allocation extends it (a lease extension inside a flush or compaction; Phase 13b
-    /// item 7). Returns how many it used. The ids name no file (gaps are allowed).
-    ///
-    /// # Errors
-    ///
-    /// An allocation's error.
-    #[doc(hidden)]
-    pub fn use_up_file_id_lease(&self) -> Result<u64> {
-        let (mut m, _rank) = lock_manifest(&self.manifest);
-        let n = m.lease_remaining();
-        for _ in 0..n {
-            m.allocate()?;
-        }
-        Ok(n)
-    }
-
     /// **Measurement only:** the LSM block cache's counters (hits, misses, evictions, held
     /// bytes, Bloom filter probes; Phase 13b exit criterion 9).
     pub fn lsm_cache_stats(&self) -> nexdb_lsm::cache::CacheStats {
@@ -773,30 +759,6 @@ impl EngineInner {
     #[doc(hidden)]
     pub fn conflict_table_len(&self) -> Option<(usize, usize)> {
         Some(self.commit_section()?.conflicts.len())
-    }
-
-    /// Subscribes to the commit stream at the current snapshot: returns `Tb = visible_ts`, a pin
-    /// at `Tb`, and a subscription whose first record is `Tb + 1`. Taken under the commit lock,
-    /// so no record is published between choosing `Tb` and registering (ADR 0003); with
-    /// maintenance priority, so a handover cannot starve before its build starts.
-    pub fn subscribe_at_current(
-        &self,
-    ) -> Result<(Timestamp, SnapshotPin, std::sync::Arc<Subscription>)> {
-        let Some(mut section) = self.maintenance_section() else {
-            return Err(Error::Poisoned);
-        };
-        let pin = SnapshotRegistry::pin_current(
-            &self.registry,
-            &self.visible_ts,
-            PinKind::Maintenance(MaintenancePurpose::Build),
-            &*self.config.clock,
-        );
-        let sub = std::sync::Arc::new(Subscription::with_locks(
-            self.config.stream_capacity,
-            self.locks.clone(),
-        ));
-        section.subscriptions.push(sub.clone());
-        Ok((pin.ts(), pin, sub))
     }
 
     /// One maintenance round without an executor: advances every projection (Phase 4) and
@@ -1011,28 +973,6 @@ impl EngineInner {
         self.config.durable.segment_size
     }
 
-    /// A projection's current coverage `[lower, applied]` (`None` while not attached).
-    pub fn projection_coverage(&self, p: ProjectionId) -> Option<nexdb_core::SnapshotInterval> {
-        self.projection_interval(p)?
-    }
-
-    /// Number of entries (versions) in a projection's delta log (Phase 7 measurements; 0
-    /// while not attached).
-    pub fn projection_delta_len(&self, p: ProjectionId) -> Option<usize> {
-        let shared = self.projection_state(p)?;
-        Some(
-            shared
-                .rep
-                .attached_root(&self.locks)
-                .map_or(0, |root| root.delta.version_count()),
-        )
-    }
-
-    /// A projection's lifecycle state.
-    pub fn projection_lifecycle(&self, p: ProjectionId) -> Option<Lifecycle> {
-        Some(self.projection_state(p)?.rep.lifecycle())
-    }
-
     /// Requests a rebuild of a projection (also clears `Failed`); its task rebuilds it through
     /// the handover. Not DDL.
     pub fn rebuild_projection(&self, p: ProjectionId) {
@@ -1040,27 +980,6 @@ impl EngineInner {
             // Poisoned: nothing to rebuild for.
             let _ = self.request_sync_rebuild(RepId::Projection(p), &shared.rep);
         }
-    }
-
-    /// Run-wide projection counters.
-    pub fn projection_stats(&self) -> &ProjectionStats {
-        &self.projection_stats
-    }
-
-    /// An index's current coverage (`None` while not built).
-    pub fn index_coverage(&self, i: IndexId) -> Option<nexdb_core::SnapshotInterval> {
-        self.index_state(i)?.coverage(&self.locks)
-    }
-
-    /// An index's lifecycle state (Phase 11: synchronous).
-    pub fn index_lifecycle(&self, i: IndexId) -> Option<Lifecycle> {
-        Some(self.index_state(i)?.rep.lifecycle())
-    }
-
-    /// The number of rows in an index's dirty set D (`None` while not attached; measurement).
-    pub fn index_dirty_len(&self, i: IndexId) -> Option<u64> {
-        let root = self.index_state(i)?.rep.attached_root(&self.locks)?;
-        Some(root.dirty.len())
     }
 
     /// **Measurement only:** rewrites projection `p` now at the version horizon GC last pruned
@@ -1082,11 +1001,6 @@ impl EngineInner {
         let horizon = Timestamp::new(self.version_horizon.load(Ordering::Acquire));
         shared.rep.lifecycle() == Lifecycle::Attached
             && self.swap_projection(&shared, projection::SwapRequest::Rewrite(horizon))
-    }
-
-    /// Run-wide index counters.
-    pub fn index_stats(&self) -> &IndexStats {
-        &self.index_stats
     }
 
     /// Run-wide counters of the synchronous framework (Phase 11).
@@ -1229,81 +1143,9 @@ impl EngineInner {
         self.poisoned.load(Ordering::Acquire) || self.commit.is_poisoned()
     }
 
-    /// Begins a read-write transaction at the current snapshot (ADR 0017).
-    pub fn begin(&self) -> Txn<'_> {
-        let pin = SnapshotRegistry::pin_current(
-            &self.registry,
-            &self.visible_ts,
-            PinKind::ReadWrite,
-            &*self.config.clock,
-        );
-        let txn_id = TxnId::new(self.next_txn_id.fetch_add(1, Ordering::Relaxed));
-        Txn::new(self, pin, txn_id)
-    }
-
-    /// Begins a read-only transaction at the current snapshot (ADR 0017): it holds only the
-    /// version horizon, rejects writes and never takes the commit mutex.
-    pub fn begin_read_only(&self) -> Txn<'_> {
-        let pin = SnapshotRegistry::pin_current(
-            &self.registry,
-            &self.visible_ts,
-            PinKind::ReadOnly,
-            &*self.config.clock,
-        );
-        Txn::new(self, pin, TxnId::ZERO)
-    }
-
-    /// A read-only transaction at a historical timestamp, pinned while it lives. `ts` must be
-    /// at or above the version horizon.
-    pub fn read_at(&self, ts: Timestamp) -> Result<ReadTxn<'_>> {
-        let pin = SnapshotRegistry::pin_at(
-            &self.registry,
-            ts,
-            &self.visible_ts,
-            PinKind::ReadOnly,
-            &*self.config.clock,
-        )?;
-        Ok(Txn::new(self, pin, TxnId::ZERO))
-    }
-
-    /// Both GC horizons, computed now (ADR 0017).
-    pub fn horizons(&self) -> Horizons {
-        self.registry.horizons(
-            &self.visible_ts,
-            self.clock().now(),
-            self.config.pin_policy.read_write_limit,
-        )
-    }
-
-    /// The version horizon (the oldest pin of any kind, or `visible_ts`).
-    pub fn horizon(&self) -> Timestamp {
-        self.horizons().version
-    }
-
-    /// The oldest pin age and the pin count per kind and maintenance purpose (ADR 0017).
-    pub fn pin_ages(&self) -> PinAges {
-        self.registry.ages(self.clock().now())
-    }
-
     /// The engine's clock (ADR 0017 clock seam).
     pub(crate) fn clock(&self) -> &dyn Clock {
         &*self.config.clock
-    }
-
-    /// The coverage of a table's authority.
-    pub fn coverage(&self, table: TableId) -> Option<nexdb_core::SnapshotInterval> {
-        Some(self.authority(table)?.coverage())
-    }
-
-    /// Number of live commit-stream subscriptions (tests: cancelled ones are dropped on the next
-    /// publish).
-    pub fn subscription_count(&self) -> usize {
-        self.commit_section().map_or(0, |s| s.subscriptions.len())
-    }
-
-    /// Number of pinned snapshots.
-    pub fn pin_count(&self) -> usize {
-        self.registry.pin_count()
     }
 
     /// Creates a table (auto-commit DDL).
@@ -2134,32 +1976,6 @@ impl EngineInner {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Heap of every attached projection and index (Phase 14 spec, "Out": representations are
-    /// resident, reported here and not part of `LsmConfig::memory_budget`): per projection its
-    /// published segment and delta log ([`nexdb_column::Segment::heap_bytes`],
-    /// [`nexdb_column::DeltaRoot::heap_bytes`]), per index its published root and the writer's
-    /// tables as of its last publication. Estimates from slot sizes and lengths. Loads each
-    /// published root (a root-cell hold of an `Arc` clone each) and reads it with no lock:
-    /// O(representations + segment blocks + index values and chunks), no row work. Not
-    /// counted: a representation that is not attached (its build), a swap's follower
-    /// generation, and old generations readers still hold.
-    pub fn representation_bytes(&self) -> RepresentationBytes {
-        let mut out = RepresentationBytes::default();
-        for p in self.projection_states() {
-            if let root::Root::Live(r) = &*p.rep.root.load(&self.locks) {
-                out.segments += r.delta.segment.heap_bytes();
-                out.deltas += r.delta.heap_bytes();
-            }
-        }
-        for i in self.index_states() {
-            if let root::Root::Live(r) = &*i.rep.root.load(&self.locks) {
-                let tables = i.tables_bytes.load(std::sync::atomic::Ordering::Relaxed);
-                out.indexes += r.heap_bytes() + usize::try_from(tables).unwrap_or(usize::MAX);
-            }
-        }
-        out
-    }
-
     /// **Test only:** sets a probe that the checkpoint capture calls with `true` right after
     /// it entered the commit section and with `false` right before it leaves it (Phase 14
     /// exit criterion 8: `tests/capture_bound.rs` counts the capture's allocations with it).
@@ -2278,26 +2094,6 @@ impl EngineInner {
     /// Every table's authority (store lock released on return).
     pub(crate) fn authorities(&self) -> Vec<std::sync::Arc<dyn Authority>> {
         self.store_read().tables.values().cloned().collect()
-    }
-}
-
-/// The heap of the attached projections and indexes ([`EngineInner::representation_bytes`],
-/// estimates; Phase 14).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct RepresentationBytes {
-    /// The projections' published segments.
-    pub segments: usize,
-    /// The projections' published delta logs (chunks, arenas, runs, row sets).
-    pub deltas: usize,
-    /// The indexes' published roots (bitmaps, D) and their writers' tables (latest values,
-    /// interned values, D maps).
-    pub indexes: usize,
-}
-
-impl RepresentationBytes {
-    /// The sum of every part.
-    pub fn total(&self) -> usize {
-        self.segments + self.deltas + self.indexes
     }
 }
 
@@ -2719,31 +2515,6 @@ fn check_full_state_file(
                 f.id.0
             ),
         )),
-    }
-}
-
-/// A checkpoint's rows: each table's authority read at the checkpoint pin, one chunk of at most
-/// `work_batch` row chains per authority hold (ADR 0019).
-pub(crate) struct EngineSource<'a> {
-    pub engine: &'a EngineInner,
-    pub ts: Timestamp,
-    pub hook: Option<CheckpointHook>,
-}
-
-impl CheckpointSource for EngineSource<'_> {
-    fn next_chunk(
-        &mut self,
-        table: TableId,
-        after: Option<nexdb_core::RowId>,
-    ) -> Result<nexdb_core::RowChunk> {
-        if let Some(hook) = &self.hook {
-            hook(self.engine);
-        }
-        let authority = self
-            .engine
-            .authority(table)
-            .ok_or(Error::UnknownTable { table })?;
-        authority.scan_chunk(self.ts, after, self.engine.work_batch())
     }
 }
 
