@@ -1,0 +1,91 @@
+# 0026. Decimal, date and timestamp types, and one type-dispatch point
+
+- **Status:** Proposed
+- **Date:** 2026-11-15
+- **Phase / spec:** [phase-22-keys-and-types](../specs/phase-22-keys-and-types.md)
+- **Related:** extends ADR 0010 (P0 data types; its rules stay for the five P0 types); ADR 0009
+  (batches), 0021 (columnar results), 0025 (key encoding); README invariant 1
+
+## Context
+
+ADR 0010 deferred decimal, date and timestamp types ("Added with the SQL frontend"). The
+e-shop needs them now: prices and amounts are money (Phase 18 stores cents in `Int64`), and
+orders and carts carry times (Phase 18 stores milliseconds in `Int64`, order lines a day
+number). Phase 22 of the P2 plan adds `Decimal(p, s)`, `Date` and `Timestamp` "through one
+type-dispatch point (codec, column block, kernels, key encoding)".
+
+Today each place that handles values matches on `Value` or `DataType` itself: the row codec
+(`nexdb-log/src/codec.rs`), the column block (`nexdb-lsm/src/colblock.rs`, encodings and zone
+maps), the projection segments and delta logs (`nexdb-column`), `ColumnVec` and `Column`
+(`nexdb-core/src/batch.rs`), the kernels (`nexdb-query`), the bitmap index's value codes, the
+key encoding, and the schema rules. Adding a type by adding arms to every match is about eight
+edits per type and eight places to get wrong (architecture review P7).
+
+## Decision
+
+1. **Three logical types.**
+   - `DataType::Decimal { precision: u8, scale: u8 }` with `1 ≤ precision ≤ 18` and
+     `0 ≤ scale ≤ precision`. A value is `Decimal { units: i64, scale: u8 }` meaning
+     `units × 10^-scale`, with `|units| ≤ 10^precision − 1`. A column admits only values of its
+     own scale (no implicit rescaling: ADR 0010's "no implicit casts").
+   - `DataType::Date`: days since 1970-01-01 in the proleptic Gregorian calendar, from
+     0001-01-01 to 9999-12-31.
+   - `DataType::Timestamp`: microseconds since 1970-01-01T00:00:00, without a time zone (by
+     convention UTC), over the same calendar range.
+   `Value` gains `Decimal(Decimal)`, `Date(Date)` and `Timestamp(TimestampMicros)`. They sort
+   after the P0 variants in `Value`'s internal cross-type order; within one column, order is
+   numeric (decimals of one scale by `units`, dates and timestamps by their integer).
+2. **Physical types.** Every data type maps to one of five physical types:
+   `PhysicalType::{I64, F64, Bool, Text, Json}`. `Int64`, `Decimal`, `Date` and `Timestamp` are
+   `I64` (the integer above); the other P0 types map to themselves. Physical order equals
+   logical order for every type (decision 1), so zone maps, key encoding (ADR 0025), sorting,
+   grouping, MIN/MAX and filters work on the physical value.
+3. **One dispatch point.** `nexdb-core/src/types.rs` holds everything type-specific:
+   `DataType::physical()`, `DataType::admits(&Value)` (type, scale, precision and range),
+   `Value::physical()` (a borrowed physical value), `Value::from_physical(DataType, …)`, the
+   predicates `is_key_type`, `is_index_type`, `is_projectable`, `is_orderable`, the aggregate
+   result types (`sum_type`, `avg_type`), parsing and display. Every other module dispatches on
+   `PhysicalType`, never on a logical type. Outside `types.rs` and the row codec's value and
+   data-type tags, no non-test code names `Value::Decimal`, `Value::Date`, `Value::Timestamp`,
+   `DataType::Decimal`, `DataType::Date` or `DataType::Timestamp`; `scripts/check-disallowed.sh`
+   enforces it.
+4. **Columns carry their logical type.** `Column` gains `data_type: DataType`; `ColumnVec`
+   stays physical (`ColumnVec::Int64(Vec<i64>)` holds the integers of all four `I64` types).
+   `Column::get` builds the logical `Value` through `Value::from_physical`.
+5. **Aggregates.** `SUM(Decimal(p, s))` accumulates the units in `i128` and returns
+   `Decimal(18, s)`, failing with `NumericOverflow` above 18 digits (as `SUM(Int64)` fails above
+   `i64`). `AVG(Decimal(p, s))` returns `Float64`: the exact `i128` sum converted once, divided
+   by `count × 10^s`. `MIN`/`MAX` keep the type. `SUM`/`AVG` of `Date` and `Timestamp` are
+   rejected when the query is built. Comparisons need equal types (for decimals, equal scales).
+6. **Where the types are accepted.** Table columns of every kind of table; primary keys
+   (ADR 0025); bitmap indexes. Resident projections (`nexdb-column`) **reject** columns of the
+   three new types with `InvalidSchema`: they are to be retired in Phase 25 (decision D4) and do
+   not get the support.
+7. **Encodings.** The row codec stays self-describing: value tags 6 (`Decimal`: scale `u8`,
+   units `i64`), 7 (`Date`: days `i32`), 8 (`Timestamp`: micros `i64`); decoding rejects a value
+   outside its type's range. A data type is encoded as its tag, followed for `Decimal` by
+   precision and scale. Column blocks store the physical encoding of the physical type (FOR for
+   `I64`).
+
+## Alternatives considered
+
+- **`i128` decimals (precision up to 38), as DuckDB does for wide decimals.** Twice the width
+  for every value and a sixth physical type, for no e-shop need. Revisit with the SQL frontend
+  (P3), where `numeric` semantics are expected; widening is a new physical type behind the same
+  dispatch point.
+- **Arbitrary-precision decimals (PostgreSQL `numeric`).** Variable length, no FOR encoding,
+  slow aggregates.
+- **New `ColumnVec` variants per logical type.** That is the per-type dispatch this ADR
+  removes; every kernel would gain arms that do the same integer work.
+- **Time zones (`timestamptz`) and intervals.** Not needed for the workload; with SQL.
+- **A date/time crate (`chrono`, `time`).** Civil-date conversion is about 40 lines (Hinnant's
+  algorithm); no dependency for it.
+
+## Consequences
+
+- Adding a type that is physically an integer touches only `types.rs` and the codec tags.
+- `Value::data_type()` cannot tell a decimal's precision; checks use `DataType::admits`
+  instead of comparing `data_type()` results (about eight sites).
+- Query literals must be built at the column's scale (`Decimal::parse("12.50", 2)`); P3's SQL
+  layer will add casts.
+- The column-primary scan and the kernels handle money and time at the cost of `Int64`.
