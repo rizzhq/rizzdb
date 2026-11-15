@@ -2,14 +2,15 @@
 //! commit-stream subscription, projection and index accessors, the id lease, representation
 //! bytes and the engine as a checkpoint source.
 
+use nexdb_core::{Error, IndexId, ProjectionId, Result, TableId, Timestamp, TxnId};
+use nexdb_log::CheckpointSource;
+
 use crate::authority::lock_manifest;
 use crate::sync::Ordering;
 use crate::{
     CheckpointHook, EngineInner, Horizons, IndexStats, Lifecycle, MaintenancePurpose, PinAges,
     PinKind, ProjectionStats, ReadTxn, SnapshotPin, SnapshotRegistry, Subscription, Txn, root,
 };
-use nexdb_core::{Error, IndexId, ProjectionId, Result, TableId, Timestamp, TxnId};
-use nexdb_log::CheckpointSource;
 
 impl EngineInner {
     /// **Test only:** allocates (and discards) the ids left in the durable id lease, so the

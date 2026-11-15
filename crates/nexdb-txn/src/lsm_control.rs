@@ -1,9 +1,10 @@
 //! LSM control (Phase 19 split of `lib.rs`): explicit freezes, flushes and compactions of an
 //! LSM table, its status, cache statistics and test hooks.
 
+use nexdb_core::{Error, Result, TableId};
+
 use crate::lsm::LsmAuthority;
 use crate::{EngineInner, LsmStatus};
-use nexdb_core::{Error, Result, TableId};
 
 impl EngineInner {
     /// The typed LSM authority of `table`, if it is an LSM table.

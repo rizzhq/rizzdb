@@ -1,10 +1,11 @@
 //! Engine statistics (Phase 19 split of `lib.rs`): maxima resets, the commit anatomy, lock,
 //! WAL and synchronous-maintenance statistics, and the row accessors tests read.
 
+use nexdb_core::{Result, TableId, Timestamp};
+
 use crate::{
     EngineInner, LockClass, LockStatsSnapshot, PinKind, SnapshotRegistry, SyncStats, anatomy,
 };
-use nexdb_core::{Result, TableId, Timestamp};
 
 impl EngineInner {
     /// **Measurement only:** resets the maxima of the lock statistics and of [`SyncStats`], so

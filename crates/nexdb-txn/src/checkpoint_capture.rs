@@ -2,6 +2,13 @@
 //! commit section, the component writes and the install, the derived-file checks, and the
 //! test probes of the capture and the chunk reads.
 
+use nexdb_core::{Error, Result, TableId, Timestamp};
+use nexdb_log::checkpoint::{CheckpointStats, manifest_name};
+use nexdb_log::components::write_system_file;
+use nexdb_log::files::corrupted;
+use nexdb_log::manifest::{DerivedState, ManifestV2, RepKey, SystemEntry, TableComponent};
+use nexdb_log::{Checkpointer, DurableMeta, Vfs};
+
 use crate::authority::{CheckpointTicket, ComponentEdit, ComponentFiles, lock_manifest};
 use crate::persist::{CapturedRep, RepCapture};
 use crate::sync::Ordering;
@@ -9,12 +16,6 @@ use crate::{
     Authority, EngineInner, MaintenancePurpose, PinKind, RepId, SnapshotPin, SnapshotRegistry,
     Subscription, anatomy, locks, persist,
 };
-use nexdb_core::{Error, Result, TableId, Timestamp};
-use nexdb_log::checkpoint::{CheckpointStats, manifest_name};
-use nexdb_log::components::write_system_file;
-use nexdb_log::files::corrupted;
-use nexdb_log::manifest::{DerivedState, ManifestV2, RepKey, SystemEntry, TableComponent};
-use nexdb_log::{Checkpointer, DurableMeta, Vfs};
 
 /// Which checkpoint a capture belongs to (Phase 14 decision table, code review of item 5b,
 /// M1).
