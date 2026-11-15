@@ -969,8 +969,12 @@ pub struct Block {
     ts: Box<[u64]>,
     values: Values,
     encoded_len: usize,
-    /// Heap bytes of the decoded block (the cache's charge), see [`Block::charge`].
+    /// Heap bytes of the block when decoded (the cache's charge at insert), see
+    /// [`Block::charge`].
     charge: u64,
+    /// Heap bytes the lazy values decoded since (Phase 21 review of item 9: a lazy block is
+    /// charged what it holds, so its charge grows with each first decode).
+    grown: std::sync::atomic::AtomicU64,
 }
 
 /// One lazily decoded put value of an entries-format block: the decode's result, kept.
@@ -1067,6 +1071,18 @@ impl Block {
         Self::decode_owned(bytes.to_vec(), tree)
     }
 
+    /// [`Block::decode_owned`] decoding every row-tree value at once (as key-tree values are),
+    /// with every check, and charged in full: what a scan cursor loads, since it reads
+    /// (almost) every value of its blocks (Phase 21 review of item 9). Point reads keep the
+    /// lazy form.
+    ///
+    /// # Errors
+    ///
+    /// As [`Block::decode_owned`]; a value's own check (UTF-8, JSON) as well.
+    pub fn decode_eager(bytes: Vec<u8>, tree: Tree) -> std::result::Result<Self, String> {
+        Self::decode_mode(bytes, tree, true)
+    }
+
     /// Decodes a block of `tree` (trailer included), keeping `bytes`: checks the CRC, the
     /// framing, the entry count, the entry order and the row-key lengths. Key-tree values are
     /// decoded at once; a row-tree value's framing is walked without allocating (type tags
@@ -1077,6 +1093,11 @@ impl Block {
     ///
     /// The rule that failed.
     pub fn decode_owned(bytes: Vec<u8>, tree: Tree) -> std::result::Result<Self, String> {
+        Self::decode_mode(bytes, tree, false)
+    }
+
+    fn decode_mode(bytes: Vec<u8>, tree: Tree, eager: bool) -> std::result::Result<Self, String> {
+        let eager = eager || tree == Tree::Keys;
         if bytes.len() < TRAILER_LEN {
             return Err("block truncated".to_owned());
         }
@@ -1093,8 +1114,8 @@ impl Block {
         let mut keys = Vec::new();
         let mut key_ends = Vec::with_capacity(count);
         let mut ts = Vec::with_capacity(count);
-        let mut values = Vec::with_capacity(if tree == Tree::Keys { count } else { 0 });
-        let mut ranges = Vec::with_capacity(if tree == Tree::Rows { count } else { 0 });
+        let mut values = Vec::with_capacity(if eager { count } else { 0 });
+        let mut ranges = Vec::with_capacity(if eager { 0 } else { count });
         let mut prev: Option<(usize, Timestamp)> = None;
         let mut value_heap = 0;
         let base = bytes.as_ptr() as usize;
@@ -1106,13 +1127,13 @@ impl Block {
                 1 => Some(get_bytes(&mut r)?),
                 k => return Err(format!("entry kind {k}")),
             };
-            match tree {
-                Tree::Keys => {
+            match eager {
+                true => {
                     let v = value.map(|v| decode_value(tree, key, v)).transpose()?;
                     value_heap += v.as_ref().map_or(0, value_heap_bytes);
                     values.push(v);
                 }
-                Tree::Rows => {
+                false => {
                     let range = match value {
                         None => None,
                         Some(v) => {
@@ -1151,15 +1172,17 @@ impl Block {
         r.finish()?;
         let encoded_len = bytes.len();
         // The cache holds an `Arc<Block>`: its counts and the struct, then the arrays and the
-        // values' own allocations; a lazy block also keeps its raw bytes, and its charge
-        // counts every value decoded (an upper bound fixed here, Phase 21).
-        let (values, per_entry, raw) = match tree {
-            Tree::Keys => (
+        // values' own allocations. A lazy block keeps its raw bytes instead and is charged
+        // what it holds: no value yet (each first decode adds its value's heap to `grown`).
+        let (values, per_entry, value_heap, raw) = if eager {
+            (
                 Values::Eager(values.into()),
                 std::mem::size_of::<Option<RunValue>>(),
+                value_heap,
                 0,
-            ),
-            Tree::Rows => (
+            )
+        } else {
+            (
                 Values::LazyEntries {
                     raw: bytes.into_boxed_slice(),
                     ranges: ranges.into(),
@@ -1167,8 +1190,9 @@ impl Block {
                     decoded: None,
                 },
                 std::mem::size_of::<Option<(u32, u32)>>() + std::mem::size_of::<LazyCell>(),
+                0,
                 encoded_len,
-            ),
+            )
         };
         let charge = 16
             + std::mem::size_of::<Self>()
@@ -1183,6 +1207,7 @@ impl Block {
             values,
             encoded_len,
             charge: charge as u64,
+            grown: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -1235,6 +1260,7 @@ impl Block {
                 cells,
             },
             charge: charge as u64,
+            grown: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -1307,12 +1333,21 @@ impl Block {
                 let Some((start, end)) = ranges[i] else {
                     return Ok(None);
                 };
+                // Runs once per cell (the winner of a race), so each value's heap is added to
+                // the block's charge exactly once.
                 let cell = cells[i].get_or_init(|| {
                     if let Some(c) = decoded {
                         c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
-                    decode_value(Tree::Rows, self.key(i), &raw[start as usize..end as usize])
-                        .map(Some)
+                    let v =
+                        decode_value(Tree::Rows, self.key(i), &raw[start as usize..end as usize]);
+                    if let Ok(v) = &v {
+                        self.grown.fetch_add(
+                            value_heap_bytes(v) as u64,
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
+                    }
+                    v.map(Some)
                 });
                 match cell {
                     Ok(v) => Ok(v.as_ref()),
@@ -1393,13 +1428,18 @@ impl Block {
         self.encoded_len
     }
 
-    /// The block's charge in the cache: its decoded heap bytes, computed by
+    /// The block's charge in the cache: the heap bytes it holds now, computed by
     /// [`Block::decode`] from the real sizes (the `Arc<Block>` and the struct, the key, offset,
     /// timestamp and value arrays, each row's `Arc<[Value]>` and its text and JSON
     /// `Arc<str>`s; no allocator overhead). Review of 13b items 2–3 (2026-11-03): twice the
     /// encoded length underestimated wide, NULL, bool and short-text rows about 4×.
+    ///
+    /// Phase 21 (review of item 9): a lazy entries block holds its raw bytes and the values
+    /// decoded so far, so its charge starts without values and grows by each value's heap at
+    /// its first decode (a projected decode keeps nothing and adds nothing). It never shrinks.
+    /// Eager and column blocks keep the charge fixed at decode.
     pub fn charge(&self) -> u64 {
-        self.charge
+        self.charge + self.grown.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -1687,13 +1727,28 @@ impl RunHandle {
     /// Data block `i`: from the cache if attached and cached, else read with
     /// [`RunHandle::read_block`] and inserted.
     pub fn block(&self, i: usize) -> Result<Arc<Block>> {
+        self.block_as(i, false)
+    }
+
+    /// [`RunHandle::block`] for a scan cursor: a block read from the file is decoded eagerly
+    /// and charged in full ([`Block::decode_eager`]), since a scan reads (almost) every value;
+    /// a cached block is returned as cached, lazy or not (Phase 21 review of item 9).
+    ///
+    /// # Errors
+    ///
+    /// As [`RunHandle::block`].
+    pub fn block_for_scan(&self, i: usize) -> Result<Arc<Block>> {
+        self.block_as(i, true)
+    }
+
+    fn block_as(&self, i: usize, eager: bool) -> Result<Arc<Block>> {
         let offset = self.index.entry(i).offset;
         if let Some(cache) = &self.cache
             && let Some(block) = cache.get(self.id(), offset)
         {
             return Ok(block);
         }
-        let block = Arc::new(self.read_block(i)?);
+        let block = Arc::new(self.read_block_as(i, eager)?);
         if let Some(cache) = &self.cache {
             cache.insert(self.id(), offset, block.clone());
         }
@@ -1881,6 +1936,10 @@ impl RunHandle {
     /// Reads and decodes data block `i` (one read, bypassing the cache); a CRC or decode failure, or a last
     /// entry that differs from the index's, is `StorageCorrupted` with the block's offset.
     pub fn read_block(&self, i: usize) -> Result<Block> {
+        self.read_block_as(i, false)
+    }
+
+    fn read_block_as(&self, i: usize, eager: bool) -> Result<Block> {
         let corrupt = |reason: String| self.corrupt_block(i, reason);
         let bytes = self.read_block_bytes(i)?;
         let block = match (&self.format, self.tree) {
@@ -1889,8 +1948,20 @@ impl RunHandle {
                     .map_err(corrupt)?
             }
             _ => {
-                let mut block = Block::decode_owned(bytes, self.tree).map_err(corrupt)?;
+                let decode = if eager {
+                    Block::decode_eager
+                } else {
+                    Block::decode_owned
+                };
+                let mut block = decode(bytes, self.tree).map_err(corrupt)?;
                 if let Some(cache) = &self.cache {
+                    if eager && self.tree == Tree::Rows {
+                        // An eager decode decodes every put value now (counted as decodes).
+                        let puts = (0..block.len()).filter(|i| block.is_put(*i)).count();
+                        cache
+                            .entry_values_counter()
+                            .fetch_add(puts as u64, std::sync::atomic::Ordering::Relaxed);
+                    }
                     block.count_decodes_in(cache.entry_values_counter());
                 }
                 block
@@ -2116,7 +2187,7 @@ impl RunCursor {
             scanned: matches!(to, Seek::First).then_some(0),
         };
         if let Some(b) = c.run.index.search(&before) {
-            let block = c.run.block(b)?;
+            let block = c.run.block_for_scan(b)?;
             c.pos = block.search(&before);
             debug_assert!(c.pos < block.len(), "the block's last entry is not before");
             c.block_index = b;
@@ -2169,7 +2240,7 @@ impl RunCursor {
         self.pos = 0;
         self.block_index += 1;
         if self.block_index < self.run.index.count {
-            self.block = Some(self.run.block(self.block_index)?);
+            self.block = Some(self.run.block_for_scan(self.block_index)?);
             self.check_value()?;
         }
         #[cfg(debug_assertions)]
