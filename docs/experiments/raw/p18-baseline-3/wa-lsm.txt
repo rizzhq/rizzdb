@@ -1,0 +1,927 @@
+lsm config: LsmConfig { memory_budget: 268435456, block_bytes: 4096, bloom_bits_per_key: 10, run_target_bytes: 8388608, level_base_bytes: 33554432, level_ratio: 10, l0_trigger: 4, l0_stop: 12, max_frozen: 2, max_memtable_age: 60s, checkpoint_wal_bytes: 67108864, stall_timeout: 60s, memtable_bytes: None, block_cache: true, max_block_entries: 1024, column_block_bytes: 16384 }
+latency run (Standard): Latencies {
+    ops: {
+        "checkpoint": (
+            [
+                438.497µs,
+                1.513813ms,
+                771.11717ms,
+            ],
+            59,
+        ),
+        "column aggregate scan": (
+            [
+                26.185015ms,
+                41.752765ms,
+                44.569161ms,
+            ],
+            39356,
+        ),
+        "index facet count (Zipf category)": (
+            [
+                314.853µs,
+                4.693772ms,
+                7.579459ms,
+            ],
+            78213,
+        ),
+        "point read": (
+            [
+                69.563µs,
+                155.671µs,
+                215.86µs,
+            ],
+            274119,
+        ),
+        "single-row commit() call": (
+            [
+                35.782µs,
+                105.589µs,
+                292.387µs,
+            ],
+            587037,
+        ),
+        "version count sample (store read lock)": (
+            [
+                1.732µs,
+                2.478µs,
+                3.81µs,
+            ],
+            594,
+        ),
+        "write txn (from intended start)": (
+            [
+                253.533µs,
+                509.665µs,
+                1.05361ms,
+            ],
+            587037,
+        ),
+    },
+    not_covered: {},
+    pins: [
+        89.227µs,
+        30.00358ms,
+    ],
+    delta_backlog: [
+        13055,
+        11827,
+    ],
+    version_backlog: [
+        1390374,
+        1385561,
+    ],
+    write_amplification: [
+        2.338214073962143,
+        14.186344735131417,
+    ],
+    write_amplification_with_debt: Some(
+        17.138503576618614,
+    ),
+    debt_run_bytes: Some(
+        [
+            32987693,
+            61691756,
+        ],
+    ),
+    representation_file_bytes: [
+        [
+            14194725,
+            4488716,
+        ],
+        [
+            21624146,
+            6846093,
+        ],
+    ],
+    compaction_rows_per_s: 492663.4314735357,
+    compaction_mean: 2.091968658s,
+    commits_per_s: 977.7614542705329,
+    locks: [
+        LockLine {
+            class: "Commit",
+            holds: 592375,
+            hold: [
+                32µs,
+                512µs,
+                1.024ms,
+                11.593334ms,
+            ],
+            hold_mean: 42.049µs,
+            wait: [
+                6.308µs,
+                11.593437ms,
+            ],
+            max_work: 0,
+            histogram: [
+                (
+                    2,
+                    3,
+                ),
+                (
+                    4,
+                    131,
+                ),
+                (
+                    8,
+                    272,
+                ),
+                (
+                    16,
+                    10623,
+                ),
+                (
+                    32,
+                    364293,
+                ),
+                (
+                    64,
+                    167532,
+                ),
+                (
+                    128,
+                    30717,
+                ),
+                (
+                    256,
+                    9934,
+                ),
+                (
+                    512,
+                    7699,
+                ),
+                (
+                    1024,
+                    640,
+                ),
+                (
+                    2048,
+                    424,
+                ),
+                (
+                    4096,
+                    90,
+                ),
+                (
+                    8192,
+                    16,
+                ),
+                (
+                    16384,
+                    1,
+                ),
+            ],
+        },
+        LockLine {
+            class: "Store",
+            holds: 6826835,
+            hold: [
+                1µs,
+                8µs,
+                16µs,
+                6.024007ms,
+            ],
+            hold_mean: 549ns,
+            wait: [
+                0ns,
+                0ns,
+            ],
+            max_work: 0,
+            histogram: [
+                (
+                    1,
+                    6221274,
+                ),
+                (
+                    2,
+                    15056,
+                ),
+                (
+                    4,
+                    397848,
+                ),
+                (
+                    8,
+                    176499,
+                ),
+                (
+                    16,
+                    11539,
+                ),
+                (
+                    32,
+                    2792,
+                ),
+                (
+                    64,
+                    1158,
+                ),
+                (
+                    128,
+                    272,
+                ),
+                (
+                    256,
+                    305,
+                ),
+                (
+                    512,
+                    43,
+                ),
+                (
+                    1024,
+                    11,
+                ),
+                (
+                    2048,
+                    25,
+                ),
+                (
+                    4096,
+                    12,
+                ),
+                (
+                    8192,
+                    1,
+                ),
+            ],
+        },
+        LockLine {
+            class: "Authority",
+            holds: 1071494,
+            hold: [
+                4µs,
+                8µs,
+                64µs,
+                3.463766ms,
+            ],
+            hold_mean: 2.02µs,
+            wait: [
+                0ns,
+                1.558µs,
+            ],
+            max_work: 1024,
+            histogram: [
+                (
+                    1,
+                    482925,
+                ),
+                (
+                    2,
+                    32559,
+                ),
+                (
+                    4,
+                    502222,
+                ),
+                (
+                    8,
+                    44950,
+                ),
+                (
+                    16,
+                    5141,
+                ),
+                (
+                    32,
+                    2110,
+                ),
+                (
+                    64,
+                    1073,
+                ),
+                (
+                    128,
+                    197,
+                ),
+                (
+                    256,
+                    272,
+                ),
+                (
+                    512,
+                    31,
+                ),
+                (
+                    1024,
+                    7,
+                ),
+                (
+                    2048,
+                    3,
+                ),
+                (
+                    4096,
+                    4,
+                ),
+            ],
+        },
+        LockLine {
+            class: "Projection",
+            holds: 1605114,
+            hold: [
+                1µs,
+                1µs,
+                1µs,
+                374.363µs,
+            ],
+            hold_mean: 116ns,
+            wait: [
+                0ns,
+                138.914µs,
+            ],
+            max_work: 0,
+            histogram: [
+                (
+                    1,
+                    1604721,
+                ),
+                (
+                    2,
+                    26,
+                ),
+                (
+                    4,
+                    66,
+                ),
+                (
+                    8,
+                    192,
+                ),
+                (
+                    16,
+                    69,
+                ),
+                (
+                    32,
+                    30,
+                ),
+                (
+                    64,
+                    5,
+                ),
+                (
+                    256,
+                    4,
+                ),
+                (
+                    512,
+                    1,
+                ),
+            ],
+        },
+        LockLine {
+            class: "Index",
+            holds: 1341886,
+            hold: [
+                1µs,
+                1µs,
+                1µs,
+                287.138µs,
+            ],
+            hold_mean: 133ns,
+            wait: [
+                0ns,
+                68.687µs,
+            ],
+            max_work: 0,
+            histogram: [
+                (
+                    1,
+                    1341475,
+                ),
+                (
+                    2,
+                    38,
+                ),
+                (
+                    4,
+                    60,
+                ),
+                (
+                    8,
+                    192,
+                ),
+                (
+                    16,
+                    60,
+                ),
+                (
+                    32,
+                    43,
+                ),
+                (
+                    64,
+                    13,
+                ),
+                (
+                    128,
+                    2,
+                ),
+                (
+                    256,
+                    2,
+                ),
+                (
+                    512,
+                    1,
+                ),
+            ],
+        },
+        LockLine {
+            class: "Registry",
+            holds: 2046763,
+            hold: [
+                1µs,
+                2µs,
+                8µs,
+                3.382529ms,
+            ],
+            hold_mean: 634ns,
+            wait: [
+                13ns,
+                2.048712ms,
+            ],
+            max_work: 0,
+            histogram: [
+                (
+                    1,
+                    1701028,
+                ),
+                (
+                    2,
+                    326175,
+                ),
+                (
+                    4,
+                    16782,
+                ),
+                (
+                    8,
+                    1653,
+                ),
+                (
+                    16,
+                    618,
+                ),
+                (
+                    32,
+                    369,
+                ),
+                (
+                    64,
+                    65,
+                ),
+                (
+                    128,
+                    32,
+                ),
+                (
+                    256,
+                    17,
+                ),
+                (
+                    512,
+                    9,
+                ),
+                (
+                    1024,
+                    5,
+                ),
+                (
+                    2048,
+                    9,
+                ),
+                (
+                    4096,
+                    1,
+                ),
+            ],
+        },
+        LockLine {
+            class: "Subscription",
+            holds: 599527,
+            hold: [
+                1µs,
+                4µs,
+                8µs,
+                428.021µs,
+            ],
+            hold_mean: 232ns,
+            wait: [
+                0ns,
+                77.773µs,
+            ],
+            max_work: 1024,
+            histogram: [
+                (
+                    1,
+                    593438,
+                ),
+                (
+                    2,
+                    31,
+                ),
+                (
+                    4,
+                    2482,
+                ),
+                (
+                    8,
+                    3264,
+                ),
+                (
+                    16,
+                    201,
+                ),
+                (
+                    32,
+                    76,
+                ),
+                (
+                    64,
+                    11,
+                ),
+                (
+                    128,
+                    8,
+                ),
+                (
+                    256,
+                    13,
+                ),
+                (
+                    512,
+                    3,
+                ),
+            ],
+        },
+        LockLine {
+            class: "Lsm",
+            holds: 7662569,
+            hold: [
+                1µs,
+                1µs,
+                2µs,
+                1.610989ms,
+            ],
+            hold_mean: 141ns,
+            wait: [
+                0ns,
+                1.189232ms,
+            ],
+            max_work: 1,
+            histogram: [
+                (
+                    1,
+                    7643733,
+                ),
+                (
+                    2,
+                    15766,
+                ),
+                (
+                    4,
+                    1090,
+                ),
+                (
+                    8,
+                    1063,
+                ),
+                (
+                    16,
+                    413,
+                ),
+                (
+                    32,
+                    363,
+                ),
+                (
+                    64,
+                    65,
+                ),
+                (
+                    128,
+                    40,
+                ),
+                (
+                    256,
+                    17,
+                ),
+                (
+                    512,
+                    12,
+                ),
+                (
+                    1024,
+                    5,
+                ),
+                (
+                    2048,
+                    2,
+                ),
+            ],
+        },
+    ],
+    single_row_commit: (
+        [
+            35.782µs,
+            292.387µs,
+            1.219907ms,
+        ],
+        587037,
+    ),
+    single_row_commit_windows: [
+        (
+            [
+                151.103µs,
+                2.731618ms,
+                4.154901ms,
+            ],
+            5035,
+        ),
+        (
+            [
+                35.732µs,
+                234.049µs,
+                671.582µs,
+            ],
+            582002,
+        ),
+    ],
+    index_lag: [
+        (
+            [
+                0,
+                0,
+                0,
+            ],
+            11983,
+        ),
+        (
+            [
+                0,
+                0,
+                0,
+            ],
+            45417,
+        ),
+    ],
+    dirty_rows: [
+        86,
+        2146,
+        2633,
+    ],
+    rechecks_per_index_query: 11.898622991062867,
+    sync: SyncLine {
+        apply_ns_per_mutation: [
+            3422.0110981079556,
+            15619.86691809886,
+        ],
+        applies: [
+            587037,
+            587037,
+        ],
+        index_copies_per_commit: [
+            4.258413013149086,
+            1.1481388736996134,
+        ],
+        seals: (
+            564,
+            1024,
+        ),
+        run_merges: (
+            [
+                0,
+                119,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ],
+            4,
+        ),
+        swaps: [
+            59,
+            0,
+            118,
+            2,
+        ],
+        followers: [
+            59,
+            0,
+            1,
+        ],
+        forced_registrations: [
+            0,
+            0,
+            1,
+        ],
+        attaches: [
+            2,
+            0,
+            0,
+        ],
+        forced_attaches: [
+            0,
+            0,
+            0,
+        ],
+        prune_installs: [
+            4806,
+            586856,
+            135555,
+            134045,
+        ],
+        max_prune_install: [
+            674,
+            64,
+        ],
+        priority_waits: 140,
+        disconnects: 0,
+        commit_wait: (
+            [
+                1µs,
+                128µs,
+                1.024ms,
+            ],
+            587037,
+        ),
+        maintenance_wait: (
+            [
+                256µs,
+                2.048ms,
+                8.192ms,
+            ],
+            1729,
+        ),
+        attributable_wait: [
+            1µs,
+            512µs,
+        ],
+    },
+    swaps: [
+        59,
+        0,
+    ],
+    storage: "Lsm",
+    segment_size: 4194304,
+    anatomy: AnatomyReport {
+        windows: 595,
+        top: [
+            t=232s Commit 11591us [validate 3 wal_append 11533 wal_sync 1 record 5 authority 10 sync_apply 36 subscription 1 publication 0] unmarked 0 | simvfs 175us read_at 00000000000000000037.run len 0 wait 11524us append wal-00000000000000222095.log,
+            t=192s Commit 7642us [validate 1 wal_append 4 wal_sync 7612 record 1 authority 5 sync_apply 16 subscription 0 publication 0] unmarked 0 | simvfs 189us read_at 00000000000000000053.run len 0 wait 7609us sync_data wal-00000000000000178644.log,
+            t=402s Commit 7601us [validate 1 wal_append 7572 wal_sync 0 record 1 authority 4 sync_apply 19 subscription 0 publication 0] unmarked 0 | simvfs 271us read_at 00000000000000000086.run len 0 wait 3990us read_at 00000000000000000086.run,
+            t=401s Commit 7568us [validate 3 wal_append 7534 wal_sync 0 record 1 authority 5 sync_apply 22 subscription 0 publication 0] unmarked 0 | simvfs 182us append wal-00000000000000396032.log len 4551 wait 554us read_at 00000000000000000086.run,
+            t=539s Commit 7154us [validate 2 wal_append 7108 wal_sync 8 record 1 authority 5 sync_apply 27 subscription 0 publication 0] unmarked 0 | simvfs 8154us close 00000000000000000079.run len 0 wait 7099us append wal-00000000000000526499.log,
+            t=59s Commit 6394us [validate 1 wal_append 6352 wal_sync 0 record 1 authority 5 sync_apply 30 subscription 2 publication 0] unmarked 0 | simvfs 8848us close 00000000000000000025.run len 0 wait 9093us read_at 00000000000000000020.run,
+            t=311s Commit 5507us [validate 1 wal_append 3 wal_sync 0 record 0 authority 3 sync_apply 5496 subscription 1 publication 0] unmarked 0 | simvfs 151us read_at 00000000000000000004.run len 0 wait 108us read_at 00000000000000000002.run,
+            t=477s Commit 5491us [validate 5448 wal_append 9 wal_sync 0 record 3 authority 7 sync_apply 20 subscription 0 publication 0] unmarked 0 | simvfs 708us read_at 00000000000000000084.run len 0 wait 665us append 00000000000000000112.run,
+            t=2s Commit 5396us [validate 382 wal_append 4 wal_sync 0 record 0 authority 4 sync_apply 5002 subscription 0 publication 0] unmarked 0 | simvfs 450us read_at 00000000000000000026.run len 0 wait 737us append wal-00000000000000000940.log,
+            t=538s Commit 5319us [validate 2 wal_append 5187 wal_sync 0 record 1 authority 6 sync_apply 120 subscription 1 publication 0] unmarked 0 | simvfs 5302us close 00000000000000000120.run len 0 wait 5181us append wal-00000000000000526499.log,
+        ],
+        phase_max_us: [
+            5448,
+            11533,
+            7612,
+            1736,
+            3465,
+            5496,
+            1974,
+            3098,
+        ],
+        kind_max_us: [
+            11591,
+            0,
+            4627,
+            1301,
+            8,
+        ],
+        dominant: {
+            "Checkpoint": 1,
+            "Commit/Authority": 3,
+            "Commit/Publication": 1,
+            "Commit/Record": 1,
+            "Commit/Subscription": 3,
+            "Commit/SyncApply": 63,
+            "Commit/Validate": 84,
+            "Commit/WalAppend": 47,
+            "Commit/WalSync": 1,
+            "Maintenance": 48,
+        },
+        simvfs_overlap: [
+            17,
+            17,
+            40,
+            252,
+        ],
+        simvfs_by_op: {
+            "append run": (
+                1,
+                646,
+            ),
+            "append seg": (
+                2,
+                717,
+            ),
+            "append wal": (
+                28,
+                570,
+            ),
+            "close run": (
+                4,
+                8848,
+            ),
+            "read_at run": (
+                547,
+                2922,
+            ),
+            "sync_data wal": (
+                10,
+                428,
+            ),
+            "sync_dir dir": (
+                3,
+                859,
+            ),
+        },
+    },
+    lsm: Some(
+        LsmLine {
+            flushes_compactions_merges: [
+                10,
+                12,
+                222,
+            ],
+            run_bytes_written: [
+                46842320,
+                221224118,
+            ],
+            row_tree_bytes: 171216889,
+            run_bytes_per_wal_byte: 4.734567558789594,
+            stalls: (
+                0,
+                0,
+                0ns,
+                0ns,
+            ),
+            help: [
+                0,
+                0,
+            ],
+            section_io: 0,
+            freezes_checkpoints: [
+                10,
+                0,
+                0,
+            ],
+            shape: (
+                [
+                    1,
+                    4,
+                    8,
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+                [
+                    1,
+                    4,
+                    1,
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+                4213488,
+                133680900,
+                602780,
+            ),
+            cache: [
+                2087526,
+                1891479,
+                4572918,
+                2649806,
+                22128,
+            ],
+            compactions_by_kind: [
+                6,
+                6,
+                0,
+                0,
+            ],
+            compaction_bytes_by_level: [
+                221224118,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ],
+        },
+    ),
+}
