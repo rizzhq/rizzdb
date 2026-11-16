@@ -436,6 +436,7 @@ impl fmt::Display for TimestampMicros {
 
 impl DataType {
     /// The physical type (ADR 0026 decision 2).
+    #[inline]
     pub const fn physical(self) -> PhysicalType {
         match self {
             DataType::Int64 | DataType::Decimal { .. } | DataType::Date | DataType::Timestamp => {
@@ -488,6 +489,7 @@ impl DataType {
     /// Whether a non-NULL `v` is a value of this type: same kind, for decimals the column's
     /// scale and at most its precision in digits (dates and timestamps are range-checked at
     /// construction). NULL: `false` (nullability is the column's rule).
+    #[inline]
     pub fn admits(self, v: &Value) -> bool {
         match (self, v) {
             (DataType::Int64, Value::Int64(_))
@@ -656,6 +658,7 @@ impl DataType {
 
 impl Value {
     /// The borrowed physical value (ADR 0026 decision 2).
+    #[inline]
     pub fn physical(&self) -> Physical<'_> {
         match self {
             Value::Null => Physical::Null,
@@ -677,6 +680,7 @@ impl Value {
     /// Debug builds panic if `p` is not of `t`'s physical type or out of `t`'s range (the
     /// caller read it from storage of that type); release builds clamp nothing and build the
     /// value as is.
+    #[inline]
     pub fn from_physical(t: DataType, p: Physical<'_>) -> Value {
         match (t, p) {
             (_, Physical::Null) => Value::Null,
@@ -712,6 +716,7 @@ impl Value {
     /// physical type or `t` does not admit the value (a decimal beyond its precision, a date or
     /// timestamp out of range): the check of storage decoders, which read integers of any
     /// `I64` type and must refuse those that are no value of the column's type.
+    #[inline]
     pub fn try_from_physical(t: DataType, p: Physical<'_>) -> Option<Value> {
         let v = match (t, p) {
             (_, Physical::Null) => return Some(Value::Null),

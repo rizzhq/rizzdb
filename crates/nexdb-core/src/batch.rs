@@ -200,6 +200,7 @@ impl Column {
     /// Panics if the value has a different physical type; debug builds also panic for a
     /// value the column's type does not admit (another scale or kind of the same physical
     /// type).
+    #[inline]
     pub fn push(&mut self, value: &Value) {
         debug_assert!(
             *value == Value::Null || self.data_type.admits(value),
@@ -241,6 +242,7 @@ impl Column {
 
     /// The value at `i`, built from its physical value by [`Value::from_physical`] (text and
     /// JSON share the column's `Arc`).
+    #[inline]
     pub fn get(&self, i: usize) -> Value {
         if !self.validity[i] {
             return Value::Null;
@@ -262,6 +264,7 @@ impl Column {
     /// # Panics
     ///
     /// Panics if the types differ.
+    #[inline]
     pub fn push_from(&mut self, src: &Column, i: usize) {
         debug_assert_eq!(self.data_type, src.data_type, "same type");
         let ok = src.validity[i];
