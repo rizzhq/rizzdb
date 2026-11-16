@@ -192,7 +192,8 @@ fn lines_histories_match_the_model_on_every_storage() {
     };
     // What ran (code review of item 10, L4): patches applied and refused, ranges with an
     // excluded two-component bound and several rows, prefix ranges with rows, on both tables.
-    let mut seen = std::collections::BTreeMap::<&str, usize>::new();
+    // Per storage (code review of item 11).
+    let mut seen = std::collections::BTreeMap::<(String, &str), usize>::new();
     let two_excluded = |b: &[&std::ops::Bound<usize>]| {
         b.iter()
             .any(|b| matches!(b, std::ops::Bound::Excluded(n) if *n == 2))
@@ -244,14 +245,59 @@ fn lines_histories_match_the_model_on_every_storage() {
                     }
                     _ => continue,
                 };
-                *seen.entry(kind).or_default() += 1;
+                *seen
+                    .entry((format!("{:?}", cfg.row_storage), kind))
+                    .or_default() += 1;
             }
         });
     }
     eprintln!("{seen:#?}");
     if seed::env_seed().is_none() {
-        assert_eq!(seen.len(), 7, "{seen:?}");
-        assert!(seen.values().all(|n| *n >= 20), "{seen:?}");
+        assert_eq!(seen.len(), 3 * 7, "every kind on every storage: {seen:?}");
+        assert!(seen.values().all(|n| *n >= 5), "{seen:?}");
+    }
+}
+
+/// Code review of item 11, M2: insert-only histories with `lines_ratio` (the append-only
+/// columnar test authority's histories) draw only inserts and reads of `lines` and `codes`, no
+/// deletes, updates or patches, and equal the model on the reference and LSM storages.
+#[test]
+fn insert_only_lines_histories_write_only_inserts() {
+    use nexdb_model::history::Op;
+    let history = HistoryConfig {
+        insert_only: true,
+        lines_ratio: 0.4,
+        ..HistoryConfig::default()
+    };
+    let mut inserts = 0;
+    for cfg in [reference_config(), config()] {
+        seed::for_each_seed(100, |s| {
+            let ops = generate(s, &history);
+            for op in &ops {
+                assert!(
+                    !matches!(
+                        op,
+                        Op::LineUpdate { .. }
+                            | Op::LineDelete { .. }
+                            | Op::CodeDelete { .. }
+                            | Op::UpdateColumns { .. }
+                            | Op::Update { .. }
+                            | Op::Delete { .. }
+                    ),
+                    "seed {s}: {op:?}"
+                );
+                inserts += usize::from(matches!(op, Op::LineInsert { .. } | Op::CodeInsert { .. }));
+            }
+            let expected = execute(&mut Model::new(), &ops);
+            let engine = Engine::create(Arc::new(SimVfs::new(s)), cfg.clone()).unwrap();
+            let actual = execute(&mut common::EngineTarget::new(&engine), &ops);
+            for (i, (a, b)) in actual.iter().zip(&expected).enumerate() {
+                assert_eq!(a, b, "{:?} seed {s} op {i}: {:?}", cfg.row_storage, ops[i]);
+            }
+        });
+    }
+    if seed::env_seed().is_none() {
+        assert!(inserts > 500, "lines and codes inserts: {inserts}");
     }
 }
 
