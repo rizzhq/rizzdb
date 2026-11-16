@@ -953,7 +953,13 @@ pub const CONTENT_FALLBACKS: [&str; 5] = [
     "settle read error",
 ];
 
-/// The representations `report` lists as rebuilt for a [`CONTENT_FALLBACKS`] reason.
+/// Phase 22 (decision 10): the end of the reason a loaded projection is rebuilt with at a
+/// patch it gets no after-image for (a record replayed only for derived components); a
+/// designed rebuild, not a content fallback.
+pub const PATCH_IN_DERIVED_REPLAY: &str = "patch in derived replay";
+
+/// The representations `report` lists as rebuilt for a [`CONTENT_FALLBACKS`] reason, except
+/// the designed [`PATCH_IN_DERIVED_REPLAY`] rebuilds.
 pub fn content_fallbacks(
     report: &nexdb_log::RecoveryReport,
 ) -> Vec<(nexdb_log::manifest::RepKey, String)> {
@@ -961,6 +967,7 @@ pub fn content_fallbacks(
         .derived_rebuilt
         .iter()
         .filter(|(_, why)| CONTENT_FALLBACKS.iter().any(|r| why.starts_with(r)))
+        .filter(|(_, why)| !why.ends_with(PATCH_IN_DERIVED_REPLAY))
         .cloned()
         .collect()
 }
