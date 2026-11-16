@@ -937,7 +937,7 @@ impl RawColumnBlock {
         spec: ColumnSpec,
         zone: Option<&Zone>,
     ) -> Result<SlotIndex, String> {
-        self.check_slot_values(c, spec, zone, false)
+        self.check_slot_values(c, spec, zone, false, None)
             .map(|(index, _)| index)
     }
 
@@ -945,12 +945,16 @@ impl RawColumnBlock {
     /// (one decode serves the check and the column, code review of items 1a–1b). Values are
     /// built only when kept or needed for the zone check; otherwise plain Text is validated
     /// without allocating.
+    ///
+    /// With `ints` (an `I64` slot, Phase 22 measurement), a frame-of-reference slot's integers
+    /// go there instead of being built as values, and the zone is checked from them.
     fn check_slot_values(
         &self,
         c: usize,
         spec: ColumnSpec,
         zone: Option<&Zone>,
         keep: bool,
+        mut ints: Option<&mut Vec<i64>>,
     ) -> Result<(SlotIndex, Vec<Value>), String> {
         let collect = keep || zone.is_some();
         let p = self.p;
@@ -1011,13 +1015,28 @@ impl RawColumnBlock {
                 let (f, used) = parse_for(data, q, "Int64")?;
                 // C9: every integer is a value of the column's type (any `i64` is an `Int64`;
                 // decimals, dates and timestamps are range-checked, so `value` is infallible).
+                // Their ranges are intervals and the frame's base is its minimum (C5), so the
+                // smallest and the largest integer decide (Phase 22 measurement: no value per
+                // integer for the check).
                 let t = spec.data_type;
-                if collect || t != DataType::Int64 {
+                let int = |i: usize| (f.get(i) ^ (1 << 63)) as i64;
+                if t != DataType::Int64 && q > 0 {
+                    let (lo, hi) = (0..q).fold((i64::MAX, i64::MIN), |(lo, hi), i| {
+                        let v = int(i);
+                        (lo.min(v), hi.max(v))
+                    });
+                    for x in [lo, hi] {
+                        let p = Physical::I64(x);
+                        if Value::try_from_physical(t, p).is_none() {
+                            return Err(what(format!("C9: {p:?} is not a {t:?}")));
+                        }
+                    }
+                }
+                if let Some(ints) = ints.as_deref_mut() {
+                    ints.extend((0..q).map(int));
+                } else if collect {
                     for i in 0..q {
-                        let p = Physical::I64((f.get(i) ^ (1 << 63)) as i64);
-                        let v = Value::try_from_physical(t, p)
-                            .ok_or_else(|| what(format!("C9: {p:?} is not a {t:?}")))?;
-                        push(v);
+                        push(Value::from_physical(t, Physical::I64(int(i))));
                     }
                 }
                 used
@@ -1119,7 +1138,22 @@ impl RawColumnBlock {
         if consumed != data.len() {
             return Err(what("C10: section not consumed".into()));
         }
-        if let Some(zone) = zone {
+        if let (Some(zone), Some(ints)) = (zone, ints.as_deref())
+            && enc == ENC_FOR
+        {
+            let nulls = u32::try_from(p - q).expect("fits");
+            let lo = ints.iter().min().map(|v| ZoneValue::Int(*v));
+            let hi = ints.iter().max().map(|v| ZoneValue::Int(*v));
+            let expect = Zone {
+                nulls,
+                min: lo,
+                max: hi,
+                rounded: false,
+            };
+            if *zone != expect {
+                return Err(what("C11: zone differs from the values".into()));
+            }
+        } else if let Some(zone) = zone {
             let refs: Vec<&Value> = values.iter().collect();
             let expect = Zone::of(&refs, u32::try_from(p - q).expect("fits"));
             if *zone != expect {
@@ -1187,7 +1221,34 @@ impl RawColumnBlock {
         spec: ColumnSpec,
         zone: Option<&Zone>,
     ) -> Result<Column, String> {
-        let (index, values) = self.check_slot_values(c, spec, zone, true)?;
+        if spec.data_type.physical() == PhysicalType::I64 {
+            // Phase 22 measurement: an integer slot decodes into the column's integers
+            // directly (a NULL slot holds 0, as `Column::push` stores it).
+            let mut ints = Vec::new();
+            let (index, _) = self.check_slot_values(c, spec, zone, false, Some(&mut ints))?;
+            if index.encoding == ENC_FOR {
+                let mut data = Vec::with_capacity(self.p);
+                let mut validity = Vec::with_capacity(self.p);
+                for j in 0..self.p {
+                    match index.ranks[j] {
+                        u16::MAX => {
+                            data.push(0);
+                            validity.push(false);
+                        }
+                        r => {
+                            data.push(ints[usize::from(r)]);
+                            validity.push(true);
+                        }
+                    }
+                }
+                return Ok(Column::typed(
+                    spec.data_type,
+                    nexdb_core::ColumnVec::Int64(data),
+                    validity,
+                ));
+            }
+        }
+        let (index, values) = self.check_slot_values(c, spec, zone, true, None)?;
         let mut col = Column::with_capacity(spec.data_type, self.p);
         for j in 0..self.p {
             match index.ranks[j] {
