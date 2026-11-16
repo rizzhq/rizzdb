@@ -1,6 +1,7 @@
 # Phase 23 — Ordered secondary indexes: unique, range and composite, online build, drops
 
-- **Status:** Draft (2026-11-16; not yet through an agent review round)
+- **Status:** Draft (2026-11-16). Agent review round 1 on 2c3bf51: 10 findings (2 high, 5
+  medium, 3 low) and the five draft open questions decided, all resolved in the Review log
 - **Plan section:** [`docs/p2-plan.md#phase-23--ordered-secondary-indexes`](../p2-plan.md)
 - **ADRs:** [0029](../adr/0029-ordered-secondary-indexes-as-table-trees.md) (new, Proposed:
   ordered indexes as trees of their table, entry layout, uniqueness),
@@ -47,7 +48,15 @@ The targets below are fixed in this draft, before the `p23-pre` runs (P2 decisio
      `ConflictTarget::IndexKey` between concurrent writers of one tuple (each order of
      commit). A NULL component never conflicts. An update that keeps the tuple is not checked.
    - A transaction whose snapshot predates a unique index's completion flag and writes the
-     table gets `SchemaChanged` at commit (ADR 0030 decision 4).
+     table, taking a tuple of that index, gets `SchemaChanged` at commit (ADR 0030 decision 4).
+   - **Index version** (ADR 0029 decision 5): a write whose snapshot's `index_version` for
+     its table is older than the latest (an ordered index of the table created or dropped
+     since) gets `SchemaChanged` at commit. Test: a transaction that began before `T0`, writes
+     after the backfill's scan snapshot and commits before the flag is refused, and the
+     finished index equals a fresh build. Replay builds the same entries as the live commits
+     (the crash-loop check of exit 9).
+   - NaN equals NaN under a unique `Float64` column; a unique column list that includes every
+     primary-key column is `InvalidSchema`.
    - The model differential proves all of it (exit 9).
 4. **Online build (ADR 0030).**
    - `create_ordered_index` returns at `T0` without waiting for the backfill. Commits of the
@@ -57,12 +66,18 @@ The targets below are fixed in this draft, before the `p23-pre` runs (P2 decisio
      (property test with writes during the build).
    - A unique build over duplicates fails: `wait_index_ready` returns `UniqueViolation`, the
      index is dropped (`DropIndex` in the WAL), and the table's writes are unaffected.
+   - **Tombstones survive the build** (ADR 0030 decision 3): a test deletes and updates rows
+     the scan has seen, forces compactions of the building tree before the install, and
+     checks that no tombstone was elided and that the ready index equals a fresh build.
    - **Bounded memory:** the backfill of 1 M rows with a 4 MiB sort buffer holds at most
-     **buffer + 8 MiB** of heap above the engine's idle level (counting allocator,
-     `nexdb-memory`, ADR 0028). This is deterministic, and the 8 MiB covers one block per
-     merged chunk and the run writer.
+     **buffer + 8 MiB** of heap above the engine's level measured just before the build
+     starts, with the block cache disabled for the measurement (`block_cache: false`), so the
+     cache's fill is not counted (counting allocator, `nexdb-memory`, ADR 0028). This is
+     deterministic, and the 8 MiB covers one block per merged chunk and the run writer.
 5. **Drops.** `drop_index` (bitmap and ordered) and `drop_projection`. After them, reads of the
-   dropped representation answer `NotCovered` at every snapshot, the automatic planner's
+   dropped representation answer `NotCovered` at every snapshot (older snapshots included,
+   which still list it), a read opened before the drop finishes on its root, the automatic
+   planner's
    results are unchanged, `drop_column` of the formerly referenced column succeeds, and the
    representation's files are gone from the directory after the next checkpoint once no
    reader holds them. Recovery replays drops.
@@ -73,7 +88,8 @@ The targets below are fixed in this draft, before the `p23-pre` runs (P2 decisio
    - The planner chooses an index for an equality prefix plus at most one range on the next
      column, and pushes `ORDER BY` of the following columns with `LIMIT n` into the index read
      (ADR 0029 consequences; rule in ["Planner"](#planner)). The result equals the residual
-     plan's (property test), and `explain` names `OrderedIndex`.
+     plan's (property test with ties at the cut, in both directions, and with `ORDER BY`
+     covering only some of the remaining columns), and `explain` names `OrderedIndex`.
 7. **Larger than memory** (P2 exit criterion 7 for tables with secondary indexes). The
    `nexdb-memory` 4× run (`ltm`) with an ordered index built by backfill after the load, and
    an index reader checked against the digest, stays under its ceiling (`budget + 96 MiB`, as
@@ -85,18 +101,21 @@ The targets below are fixed in this draft, before the `p23-pre` runs (P2 decisio
    - `orders` gets the non-unique ordered index `orders_customer_created (customer, created)` in
      place of the bitmap `orders_customer`. `history` is a query (`customer = c`, `ORDER BY
      created DESC`, `LIMIT 20`) answered through it. `EMULATIONS` has no `history` entry.
-   - **Deterministic:** the new report line `history rows fetched/op` has a post mean
-     **≤ 21** (20 plus ties at the cut). The pre value (all of the customer's orders) is
-     reported.
-   - **Closed loop:** **history p99 ≤ 0.25 × pre**, and history p50 ≤ 1.5 × pre (a query's
-     planning and batch build replace a direct call; a light customer's read is a few
-     entries either way). The founding estimate is in
-     ["Cost model"](#cost-model-for-the-history-gate) (≈ 0.1–0.17 × for the p99). ops/s ≥ 0.95 × pre.
-     The other operations' closed-loop latencies are reported, not gated: a cheaper history
-     changes the closed loop's load (Phase 21 retro).
-   - **Paced at a fixed 180 ops/s** in both pre and post, so the write latencies compare at
-     equal load: checkout, cart and price_stock p50 ≤ 1.1 × pre (an order insert now writes an
-     ordered-index entry in the commit instead of feeding the bitmap index's task).
+   - **Deterministic, the main gate:** the new report line `history rows fetched/op` has a
+     post mean **≤ 21** (20 plus ties at the cut) in every post run. The pre value (all of the
+     customer's orders) is reported.
+   - **Paced at a fixed 180 ops/s** in both pre and post, so latencies compare at equal load
+     (review round 1, finding 7: the closed loop's history p99 is queueing behind facet
+     operations on saturated CPUs):
+     - **history p99 ≤ 0.5 × pre**. The service-time ratio is ≈ 0.1–0.17 (["Cost
+       model"](#cost-model-for-the-history-gate)). The paced latency counts from the
+       scheduled start, so a client's earlier facet operation can still delay a history read;
+       the gate leaves room for that;
+     - history p50 ≤ 1.5 × pre (a query's planning and batch build replace a direct call);
+     - checkout, cart and price_stock p50 ≤ 1.1 × pre (an order insert now writes an
+       ordered-index entry in the commit instead of feeding the bitmap index's task).
+   - **Closed loop:** ops/s ≥ 0.95 × pre. The history p99 ratio and the other operations'
+     latencies are reported, not gated.
 9. **Correctness:**
    - the full definition of done, including loom and `NEXDB_LSM_TINY`;
    - the model differential with unique and non-unique, composite, nullable and `Float64`
@@ -105,7 +124,8 @@ The targets below are fixed in this draft, before the `p23-pre` runs (P2 decisio
    - the crash loop, 200 seeds per storage, sync and 50 % async, in a `release-checked`
      campaign, with index DDL in the workload and crashes during every build step (scan,
      chunk spill, merge, install, flag, validation, `IndexReady`);
-   - recovery tests for each persisted build state and for drops;
+   - recovery tests for each persisted build state and for drops; after every crash-loop
+     recovery, each `Ready` index equals a fresh build of its table at the recovered state;
    - a database of the previous format is refused with `Unsupported` at open, and nothing is
      deleted.
 10. **No regression** (same runs as exit 8):
@@ -158,7 +178,7 @@ and drops; `Txn` and `Reader` index reads; the planner rule; the e-shop history;
 | Criterion 2 (larger than memory) for order tables with secondary indexes | P2 exit criterion 7 | Exit 7, item 12 (Phase 27 re-runs it) |
 | `DROP PROJECTION` / `DROP INDEX`; `ColumnInUse` as their stand-in | P1 decision log row 22; Phase 16 spec, decision 3 and "What is left for P2"; P1 review brief item 6 | Exit 5, item 8 |
 | Gate write latency at equal load, not closed-loop at a changed throughput | Phase 21 retro; P2 decision log row 14 (c) | Exit 8's paced run |
-| The planner pushes down only the leading primary-key column (later columns "a P3 planner concern") | ADR 0025 consequences; Phase 22 decision 12 | Open question 3 (the index rule could serve the primary key too) |
+| The planner pushes down only the leading primary-key column (later columns "a P3 planner concern") | ADR 0025 consequences; Phase 22 decision 12 | Not carried: decision 13 keeps composite-PK pushdown out (a Phase 24 follow-up) |
 | Inline representation of short `Key`s, the recorded alternative | Phase 22 decision 16; item 12's regression notes | Not carried: index keys are encoded in `prepare` as primary keys are; exit 10's commit gate checks the allocation again |
 
 Not carried here: the key range's row build (Phase 25, Phase 21 retro); the reference
@@ -173,11 +193,13 @@ storage's absent-key point read and LSM `multi_get` notes of Phase 22 item 12 (u
 | `IndexDef { id, name, table, column }` (`crates/nexdb-core/src/schema.rs:419`), `validate` (`:432`): one NOT NULL column of an index type | `IndexDef { id, name, table, kind: IndexKind }`, `IndexKind::Bitmap { column }` and `IndexKind::Ordered { columns: Vec<ColumnId>, unique: bool }`; `validate` per kind | Bitmap call sites read `def.bitmap_column()` (mechanical, item 3). Ordered: 1–16 distinct live columns of `DataType::is_ordered_index_type` (key types plus `Float64`), nullable allowed |
 | `CatalogChange::{CreateTable, CreateProjection, CreateIndex, AlterTable}` (`crates/nexdb-log/src/record.rs:116`) | plus `DropIndex { index }`, `DropProjection { projection }`, `IndexReady { index }`; `CreateIndex` encodes the kind | Codec tags in `codec.rs`; payload `FORMAT_VERSION` 4 |
 | `IndexEntry`, `ProjectionEntry { commit_ts, version, def }` (`crates/nexdb-txn/src/catalog.rs:53`), `add_index` (`:150`), `add_projection` (`:176`) | plus `ready: Option<(Timestamp, CatalogVersion)>` (ordered indexes) and `dropped: Option<(Timestamp, CatalogVersion)>`; `indexes_of` / `projections_of` filter by the snapshot's version | Ids stay `len()`-allocated: dropped entries remain |
-| `ddl.rs`: `create_index` (`:382`), `create_projection` (`:169`); the `ColumnInUse` check in `alter_table` (`:325–345`) | plus `create_ordered_index`, `drop_index`, `drop_projection`, and `index_ready` (builder only); `ColumnInUse` ignores dropped representations | All in drained sections (ADR 0023) |
+| `ddl.rs`: `create_index` (`:382`), `create_projection` (`:169`); the `ColumnInUse` check in `alter_table` (`:342`) | plus `create_ordered_index`, `drop_index`, `drop_projection`, and `index_ready` (builder only); `ColumnInUse` ignores dropped representations | All in drained sections (ADR 0023) |
 | `Key::encode_typed(&[DataType], &[Value])` (`crates/nexdb-core/src/key.rs:72`), components of key types only | `IndexKey` encoding over `&[IndexColumn { data_type, nullable }]`: NULL and `Float64` components, `‖ seq`; `decode_index`; `IndexKeyRange` built from an equality prefix and one range (`range.rs:53` pattern) | `Key`'s primary-key forms are unchanged |
 | `ConflictTable.keys: HashMap<TableId, HashMap<Key, Timestamp>>` (`crates/nexdb-txn/src/conflict.rs:32`), `record(.., (TableId, RowId, Key))` | keyed by `(TableId, KeySpace)`, `KeySpace::{Primary, Index(IndexId)}`; `record` takes each write's primary key plus its unique-index tuples taken and freed | `prune_budget` counts recorded entries |
 | `Txn::insert_check` (`txn.rs:998`), `update_check` (`:1141`), `update_columns`, `delete_check` (`:1176`), `find_conflict` (`:1186`), `prepare` (`:1399`), the `SchemaChanged` rule (`:1536`), `conflicts.record` (`:1611`) | uniqueness probes per unique index; `Prepared.index_deltas`; key conflicts of taken tuples; the completion-flag rule | See "Write path" |
-| `Applied { mutation, row, prev }` and `Prev { len, key }` (`crates/nexdb-txn/src/authority.rs:22`, `:74`) | `Applied::index: &[IndexDelta]` | Built in `prepare`; in replay, from `ResolvedRows` |
+| `WriteOp::{Insert, Update, Delete, Patch}` (`txn.rs:24`) and `Prev { len, key }` (`authority.rs:74`): no old values | for tables with ordered indexes, the write set keeps the superseded version's entry key per ordered index, recorded when the write reads that version | No re-read in `prepare` (review round 1, finding 3) |
+| `Applied { mutation, row, prev }` (`crates/nexdb-txn/src/authority.rs:22`) | `Applied::index: &[IndexDelta]` | Built in `prepare`; in replay, from `ResolvedRows` at the record's index set |
+| The shape rule (`txn.rs:1536`): `SchemaChanged` when a put's table changed shape after the snapshot, checked only when the catalog version moved | plus the `index_version` rule (ADR 0029 decision 5) in the same place, and the completion-flag rule on every commit (ADR 0030 decision 4) | `Catalog::index_version(version, table)`: the catalog version of the table's latest `CreateIndex` or `DropIndex` of an ordered index at or below `version`, from the index entries (no new `TableDef` entry); `IndexReady` and bitmap DDL do not count |
 | `TableReader` (`crates/nexdb-txn/src/table.rs:125`): `get_by_key`, `key_owner`, `key_range` | plus `index_probe(ts, index, prefix) -> Option<RowId>`, `index_range(ts, index, range, projection) -> ChunkedRead` | Entries in index order; rows through `multi_get` |
 | `ApplySink::schema_changed` (`table.rs:325`) | plus `index_added(&IndexDef, &TableDef, ts)`, `index_dropped(IndexId, ts)` | Called in the DDL's drained section, like `schema_changed` |
 | `TableStorage` (`table.rs:521`): flush, compaction, freeze | plus `build_step(index, ..) -> BuildStep`, `complete(index) -> bool` | Driven by the table's storage task; reference tables by a build task |
@@ -204,9 +226,10 @@ pub enum IndexKind {
 pub struct IndexDef { pub id: IndexId, pub name: String, pub table: TableId, pub kind: IndexKind }
 ```
 
-`IndexDef::validate(&TableDef)` checks the kind's rules. For an ordered index it also refuses a
-column list equal to the table's primary key, or one that extends it when `unique` (the key
-tree already makes it unique): `InvalidSchema`. `DataType::is_ordered_index_type` is
+`IndexDef::validate(&TableDef)` checks the kind's rules. For an ordered index it also refuses,
+with `InvalidSchema`, a column list equal to the table's primary key, and a `unique` column
+list that includes every primary-key column in any order or position (unique by construction:
+the key tree enforces it; review round 1, finding 10). `DataType::is_ordered_index_type` is
 `is_key_type() || self == Float64` (the dispatch point of ADR 0026, `types.rs:511`). `drop_column`
 refuses a column of a live (not dropped) index or projection with `ColumnInUse`, as today.
 
@@ -250,6 +273,14 @@ patch whose tuple is unchanged has no delta for that index. `Applied::index` lis
 deltas in index-id order. For unique indexes, `Prepared` also holds each write's taken and
 freed tuple prefixes (non-NULL tuples only) for the recent-change table. The write set records
 per unique-index probe the completion flag it saw (`probed_complete: bool`), or no probe.
+
+For a table with ordered indexes, the transaction keeps beside the write set:
+- `old_entries: BTreeMap<(TableId, RowId), Vec<Key>>`: the superseded committed version's
+  entry key per ordered index, recorded by `update`, `update_columns` and `delete` from the
+  version they already read (`overlaid_with_prev`). An own insert's row has none;
+- `own_tuples: HashMap<(IndexId, Key), RowId>`: the unique-index prefixes of the rows the
+  write set holds, maintained by every write, for the own-row uniqueness check in O(1)
+  (review round 1, finding 10).
 
 #### Engine and transaction API
 
@@ -323,20 +354,32 @@ is refused with `Unsupported` at open, and nothing is deleted.
 #### Write path
 
 1. `insert`, `update`, `update_columns` (under the catalog hold, as today): for each unique
-   index of the table at the snapshot's catalog version whose new tuple has no NULL and, for an
-   update, differs from the old, probe at `read_ts` with `TableReader::index_probe`. Skip an
-   owner this transaction rewrote, check the own writes' tuples, and record the probe's
-   completion flag. An owner found is `UniqueViolation`.
-2. `prepare` builds the `IndexDelta`s and the taken/freed prefixes from the after-image and the
-   superseded version (both already in hand: `overlaid_with_prev`, `Prepared.images`), outside
-   the section.
-3. Validation in the section: row conflicts, primary-key conflicts, then **index conflicts**:
-   for each taken prefix, `key_changed_after((t, Index(i)), prefix, read_ts)`. Then the
-   completion-flag rule (ADR 0030 decision 4), next to the shape rule at `txn.rs:1536`.
+   index of the table at the snapshot's catalog version that is not dropped, and whose new
+   tuple has no NULL and, for an update, differs from the old: probe at `read_ts` with
+   `TableReader::index_probe`, skipping an owner this transaction rewrote. Check `own_tuples`,
+   and record the probe's completion flag. An owner found is `UniqueViolation`. The write also
+   records `old_entries` and updates `own_tuples`.
+2. `prepare` builds the `IndexDelta`s and the taken/freed prefixes from the after-image and
+   `old_entries`, outside the section. Nothing is re-read.
+3. Validation in the section, in this order:
+   1. row conflicts;
+   2. primary-key conflicts;
+   3. **index conflicts**: for each taken prefix,
+      `key_changed_after((t, Index(i)), prefix, read_ts)`;
+   4. the **`index_version` rule**: a written table whose latest `index_version` is above the
+      snapshot's is `SchemaChanged`. It sits beside the shape rule (`txn.rs:1536`), inside the
+      "catalog version moved" branch, which a create or drop always enters;
+   5. the **completion-flag rule**, on every commit and outside that branch (review round 1,
+      finding 9): for each write that takes a tuple of a unique index `i`, `SchemaChanged` if
+      `complete(i)` is set and the write's probe was not.
 4. `conflicts.record` records the primary key and every taken and freed prefix.
 5. `apply` (publish step): after the key-tree append, each delta appends a tombstone of `old`
    and a put of `new` to the index's keylog at `commit_ts`. Indexes in `Building` are written
-   too (ADR 0030 decision 2). Each `MemRoot` publish covers every tree.
+   too (ADR 0030 decision 2), and a delta of an index the table no longer holds is skipped.
+   Each `MemRoot` publish covers every tree.
+6. **Replay** builds the same deltas from `ResolvedRows` (the superseded version and the
+   after-image), for the table's ordered indexes attached at the record's commit timestamp.
+   By step 3.4 that is the set the live commit used.
 
 #### Read path
 
@@ -353,6 +396,11 @@ is refused with `Unsupported` at open, and nothing is deleted.
   its tuple encodes to the entry's prefix.
 - **`Txn` overlay:** committed entries whose `RowId` the transaction did not write, plus the
   own rows whose entry key is in the range, merged by entry key, then cut at `limit`.
+- **Availability** (ADR 0030 decision 7, review round 1, finding 5): a read answers
+  `NotCovered` unless the index is `Ready` at the snapshot **and** not dropped in the latest
+  catalog (equivalently, the table still holds its tree). A snapshot older than a drop still
+  lists the index, but gets `NotCovered`. A `ChunkedRead` keeps the root it opened with, so a
+  read open at the drop finishes.
 
 #### Online build (ADR 0030)
 
@@ -370,7 +418,11 @@ Each step does bounded work (ADR 0019):
    directly.
 4. **Install:** one manifest edit adds the runs as the tree's last level and sets the state to
    `Backfilled`. The temporary files are then deleted. During steps 1–3 the tree's
-   compactions stop above the last level.
+   compactions stop above the last level and **elide no tombstone**: `at_base`
+   (`crates/nexdb-lsm/src/compact.rs:132`) is treated as false for a `Building` tree, and
+   `droppable` counts no tombstones for it (review round 1, finding 2). Otherwise a tombstone
+   at `c > S` of a tuple the scan saw at `S` could vanish into the reserved, empty last level,
+   leaving the backfilled entry visible.
 5. **Flag:** an O(1) hold of the commit section sets `complete(i)` and notes `F`.
 6. **Validate** (unique only): wait for `visible_ts ≥ F`, then scan the tree at
    `V = visible_ts` for adjacent visible entries with one non-NULL prefix. On a duplicate, go
@@ -385,6 +437,10 @@ from any `S`).
 
 #### Recovery
 
+- Index trees are **authority** (ADR 0029 decision 1): they share the table's `replay_from`
+  and manifest entry, have no `RepKey` and no coverage, and are never rebuilt by
+  `content_fallbacks`. A corrupt index run is `StorageCorrupted` for the table, with the
+  corrupt-tree fast fail.
 - Replay attaches an index at its `CreateIndex` record (`index_added`), so commits above `T0`
   replay their entries. Below `T0` they write none.
 - After replay: a `Ready` index (`IndexReady` replayed) is done. A `Backfilled` index resumes
@@ -417,12 +473,18 @@ holds them.
    `m`, then a range, then the lowest index id. The primary-key point and range rules keep
    priority over every secondary index.
 3. **`ORDER BY … LIMIT n` pushdown** (`keep`): only if every conjunct is consumed by the range
-   and the `ORDER BY` columns are exactly `c(m+1), …` in one direction (all ascending or all
-   descending). Ascending: the read stops after `n` entries. Index order within equal tuples
-   is `RowId` ascending, which is the executor's tie order (`exec.rs:104`). Descending: the
-   read keeps the last `n` entries **plus every earlier entry whose `ORDER BY` values equal the
-   `n`-th from the end**, because the executor breaks ties by `RowId` ascending. The executor
-   then sorts and limits as usual, so the result equals the residual plan's.
+   and the `ORDER BY` columns are a non-empty prefix `c(m+1), …, c(m+j)` of the remaining
+   index columns, in one direction (all ascending or all descending). Entries with equal
+   `ORDER BY` values are ordered in the index by the later columns and then `RowId`, not by
+   `RowId` alone (the executor's tie order, `exec.rs:104`). So in **both directions** the read
+   keeps the whole tie group at the cut (review round 1, finding 4):
+   - ascending: the first `n` entries, then every following entry whose `ORDER BY` values
+     equal the `n`-th's;
+   - descending: the last `n` entries, plus every earlier entry whose `ORDER BY` values equal
+     the `n`-th from the end.
+
+   The fetched rows are then sorted and limited by the executor as usual (its stable sort
+   over `RowId` order gives its own tie order), so the result equals the residual plan's.
 4. `explain`: `OrderedIndex {name} eq=(…) range=(…) keep=first|last(n)`. The `Trace` gains
    `rows_fetched` (rows the index read materialized), which the e-shop's report line reads.
 
@@ -475,8 +537,13 @@ its row builds, so a cursor step over an entry costs ≤ 0.25 µs (estimated 0.1
   service time stretched by the 4-vCPU contention of the facet operation.
 - **Post:** one seek, ≈ 4 300 entries of 24-byte keys (≈ 32 blocks) kept as `RowId`s only
   (`keep = last(20)`: no tuple decode, no row), then a `multi_get` of 20 rows: ≈ 0.45–0.9 ms.
-  Contention stretches both alike, so the p99 ratio is the service-time ratio, ≈ 0.1–0.17. The
-  0.25 × gate leaves room for the estimate. The p50 gate (1.5 ×) keeps light customers (a few
+  The service-time ratio is ≈ 0.1–0.17.
+- **Where it is gated:** in the closed loop the p99 is mostly queueing behind facet operations
+  on saturated CPUs, which no index changes (review round 1, finding 7), so the closed-loop
+  ratio is only reported. In the paced run at 180 ops/s, below saturation, the p99 is closer to
+  the service time. It still includes a client's own earlier operations (latency counts from
+  the scheduled start), hence the gate at 0.5 × rather than the estimate. The deterministic
+  rows-fetched line (≤ 21) is the main gate. The p50 gate (1.5 ×) keeps light customers (a few
   orders: a seek against a bitmap probe, plus the query layer) from regressing.
 
 #### Cost model for the index read kinds
@@ -533,13 +600,21 @@ draft, and the reviewer should fetch them (`./scripts/fetch-refs.sh`) and check 
     key-only entries; `get_by_unique`;
   - uniqueness (exit 3): insert, update and patch violations; own-row violations; NULL
     tuples; an update keeping the tuple; concurrent takers of one tuple in both commit
-    orders; a free-then-take in one transaction; `SchemaChanged` across the flag;
+    orders; a free-then-take in one transaction; `SchemaChanged` across the flag, and none
+    for a write that takes no tuple of the index; NaN duplicates NaN; own-row checks through
+    `own_tuples` (a 10 000-write transaction stays linear, by a work counter);
+  - index version (exit 3): a transaction from before `T0` that writes after the scan's
+    snapshot is refused with `SchemaChanged`, and the index equals a fresh build; the same
+    across a drop; `IndexReady` does not refuse writers;
   - build (exit 4): a held backfill with concurrent commits; writes during the build that
     update, delete and re-insert scanned rows; a unique build over existing duplicates and
     over duplicates created during the build (both fail and drop); restart from each
-    persisted state;
-  - drops (exit 5): reads `NotCovered`, planner fallback, `drop_column` after drop, files
-    retired, reopen after a drop.
+    persisted state; tombstones of scanned tuples written after `S` and compacted before the
+    install are kept, and the ready index has no stale entry;
+  - drops (exit 5): reads `NotCovered` at a snapshot older than the drop that still lists the
+    index; a read open across the drop finishes on its root; a probe of a dropped index is
+    skipped and its writer refused by `index_version`; planner fallback; `drop_column` after
+    drop; files retired; reopen after a drop.
 - **LSM** (`crates/nexdb-txn/src/lsm/tests.rs`, `nexdb-lsm`): index trees flush and compact
   with the table; prefix Bloom filters skip runs (counter); the last level is not written
   during a build; a 32-byte header with a wrong `(tree, table, index)` is `StorageCorrupted`;
@@ -548,8 +623,10 @@ draft, and the reviewer should fetch them (`./scripts/fetch-refs.sh`) and check 
   `replay_from` (replay attaches it), below it (manifest has it), in each build state; drops
   replayed; temporary backfill files deleted by the orphan scan.
 - **Query** (`nexdb-query`, exit 6): the planner rule's choices; `ORDER BY … LIMIT` pushdown
-  ascending and descending with ties at the cut; a property test that the index plan equals
-  the residual plan over random filters, orders and limits; `explain`.
+  ascending and descending with ties at the cut, where the ties differ in later index columns
+  (so index order is not `RowId` order) and where `ORDER BY` covers only part of the
+  remaining columns; a property test that the index plan equals the residual plan over random
+  filters, orders and limits; `explain`.
 - **Model differential** (`tests/model`, `crates/nexdb-txn/tests/differential.rs`, exit 9): ops
   `CreateIndex { table, columns, unique }` (followed by `WaitIndexReady`), `DropIndex`,
   `DropProjection`, `IndexRange`, `IndexEntries`, `GetByUnique`, on `items` (nullable `value`)
@@ -558,8 +635,12 @@ draft, and the reviewer should fetch them (`./scripts/fetch-refs.sh`) and check 
   and `NEXDB_LSM_TINY`.
 - **Crash loop** (`crates/nexdb-bench/src/crash.rs`, exit 9): the workload gains an ordered
   unique and a non-unique index, index DDL during the run, and crash points in every build
-  step (the build's file writes go through `SimVfs`).
-- **Memory** (exits 4 and 7): the backfill bound with the counting allocator; the `ltm` run.
+  step (the build's file writes go through `SimVfs`). After every recovery, each `Ready`
+  index equals a fresh build of the recovered table (entries and owners), so replayed deltas
+  are checked against live ones.
+- **Memory** (exits 4 and 7): the backfill bound with the counting allocator, block cache
+  disabled for that test; the `ltm` run, where the build's sort buffer is counted against the
+  `nexdb-memory` ceiling (decision 15).
 - **Loom:** DDL atomicity with `index_added` and the completion flag (a probe that loads the
   flag before or after the section's store).
 - **Work bound** (`tests/work_bound.rs`): an index probe and an index-range chunk report
@@ -600,26 +681,26 @@ approval.
     forward read (bounded by the prefix's size). **Alternative recorded:** a backward
     `MergeCursor`, to be taken if a prefix's entry count makes the forward read show in the
     history p99.
+11. **Keep the completion flag** (draft open question 1), with the `index_version` rule
+    (finding 1) and the flag checked on every commit, only for writes that take a tuple of the
+    index (finding 9). One retry per in-flight writer is acceptable for the prototype.
+12. **Keep `NotCovered` for dropped representations** (draft open question 2), with the
+    availability check against the latest catalog, roots kept by open reads, and probes of
+    dropped indexes skipped (finding 5).
+13. **Composite-primary-key pushdown stays out** (draft open question 3): a Phase 24
+    follow-up, beside that phase's planner work. ADR 0025's leading-column rule is unchanged.
+14. **One `IndexDef` with a kind** (draft open question 4): one id space for `drop_index` and
+    `ColumnInUse`; the bitmap call sites change mechanically in item 3.
+15. **The sort buffer is a separate setting** (`LsmConfig::backfill_buffer_bytes`, default 4
+    MiB; draft open question 5). It is not charged to the memtable budget, but it is counted
+    against the `nexdb-memory` ceiling of exit 7.
+16. **Index trees are authority** (finding 10): they share the table's `replay_from`, a
+    corrupt run is `StorageCorrupted` for the table, and no `content_fallbacks` rebuild
+    exists for them.
 
 ## Open questions
 
-For the review round:
-
-1. **Completion flag vs. a two-pass validation.** Decision 5 makes in-flight writers of a
-   table retry once with `SchemaChanged` when a unique index completes. The alternative is
-   PostgreSQL's second pass over the rows changed during the first. Is one retry per in-flight
-   writer acceptable for the prototype?
-2. **`NotCovered` for dropped representations.** Should older snapshots keep reading a dropped
-   index until the horizon passes it (exact, but a per-representation horizon), or is the
-   planner fallback enough?
-3. **Primary-key pushdown.** The index rule (equality prefix plus one range, `ORDER BY …
-   LIMIT`) applies verbatim to a composite primary key, where ADR 0025 left later components
-   to P3. Include it here (small, same code) or keep the scope?
-4. **One `IndexDef` with a kind vs. a separate `OrderedIndexDef`.** One id space keeps
-   `drop_index` and `ColumnInUse` simple, but the bitmap call sites change mechanically
-   (item 3).
-5. **Backfill buffer default (4 MiB) and its place in the memory budget.** Should it be
-   charged to the table's memtable budget instead of a separate setting?
+None. The draft's five were decided in review round 1 (decisions 11–15).
 
 ## Work items
 
@@ -632,13 +713,13 @@ item is meant to stay within about 500 changed lines, mechanical renames counted
 | 1 | Format generation: `MANIFEST_V4_MAGIC`, `SEGMENT_FORMAT = 5`, `FORMAT_VERSION = 4`, refusal of v3 manifests and format 4 segments; fixtures | Format-gate tests; nothing deleted on refusal; full DoD | 0 | Pending | |
 | 2 | Index keys: `IndexColumn`, `Key::encode_index` / `encode_index_prefix` / `decode_index` with NULL and `Float64` components, `IndexKeyRange::from_values`; `DataType::is_ordered_index_type` | Exit 2 proptests; range tests | 1 | Pending | |
 | 3 | Schema and catalog: `IndexKind`, `IndexDef::validate`, catalog `ready`/`dropped`, version-filtered `indexes_of`/`projections_of`; codec for `CreateIndex` kinds, `DropIndex`, `DropProjection`, `IndexReady`; bitmap call sites through `bitmap_column()` (mechanical) | Schema and codec tests, goldens; full DoD | 1 | Pending | |
-| 4 | Write path: `IndexDelta`, `Applied::index`, `Prepared` deltas and prefixes; `ConflictTable` by `KeySpace`; probes in `insert`/`update`/`update_columns`; index conflicts; completion-flag rule; `UniqueViolation`, `ConflictTarget::IndexKey` | Conflict-table unit tests; uniqueness tests on reference storage | 2, 3 | Pending | |
-| 5 | Traits and reference storage: `index_probe`, `index_range`, `index_added`, `index_dropped`, `build_step`, `complete`; reference index maps and build task; `Txn::index_range` / `index_entries` / `get_by_unique` with overlay; `Reader::index_range` | Engine tests on reference storage (reads, uniqueness, build, drops); full DoD | 4 | Pending | |
+| 4 | Write path on reference storage: `IndexDelta`, `Applied::index`, write-time `old_entries` and `own_tuples`, `Prepared` deltas and prefixes; `ConflictTable` by `KeySpace`; probes; index conflicts; the `index_version` and completion-flag rules; `UniqueViolation`, `ConflictTarget::IndexKey`; **replay deltas** from `ResolvedRows` at the record's index set. A `#[doc(hidden)]` `create_ordered_index_empty` (empty tables only: `CreateIndex` and `IndexReady` in one drained section, no build) so uniqueness is testable now; the public call does not exist yet | Conflict-table unit tests; uniqueness and index-version tests on reference storage; reopen after commits (replayed entries equal live ones) | 2, 3 | Pending | |
+| 5 | Traits and reference reads: `index_probe`, `index_range`, `index_added`, `index_dropped`, `build_step`, `complete` (reference: build of an empty table only); `Txn::index_range` / `index_entries` / `get_by_unique` with overlay and the availability rule; `Reader::index_range` | Read tests on reference storage; reopen with an index (replay attaches it) | 4 | Pending | |
 | 6a | LSM refactor without behavior change: a table's trees as a list (rows, keys) in `MemWriter`, `MemRoot`, `Uninstalled`, `Version`, flush, compaction, install, storage view, `LsmEntry` | Every LSM test unchanged; exit 1's `rg` check; `lsm-reads` locally within noise | 1 | Pending | |
-| 6b | LSM index trees: `Tree::Index`, 32-byte run header, prefix Bloom filters, keylog per index, apply of deltas, `index_probe` and `index_range` over one root, manifest `indexes`; loom DDL model with `index_added` | LSM-vs-reference harness with indexes; LSM tests of the test plan; `NEXDB_LSM_TINY` | 5, 6a | Pending | |
-| 7a | Build: scan at a pin, sort buffer, spills, merge into the last level, install with `Backfilled`, compaction restriction, retry on `Io`, restart rules at open | Build tests (held backfill, concurrent writes, restart per state); exit 4's memory bound | 6b | Pending | |
-| 7b | Completion: flag in the section, validation pass, `index_ready` DDL, failure as `drop_index`; `create_ordered_index`, `wait_index_ready`, `index_build_state` | Unique build tests (existing and concurrent duplicates); `SchemaChanged` across the flag; loom flag model | 7a | Pending | |
-| 8 | Drops: `drop_index` (bitmap and ordered), `drop_projection`, `ColumnInUse` over live representations, retirement of trees and files, replay | Drop tests; recovery of drops; full DoD | 3, 5, 6b | Pending | |
+| 6b | LSM index trees: `Tree::Index`, 32-byte run header, prefix Bloom filters, keylog per index, apply of deltas, `index_probe` and `index_range` over one root, manifest `indexes` (state `Backfilled` only, written by the empty create); loom DDL model with `index_added`. LSM tables take only `create_ordered_index_empty`; nothing can put an LSM index in `Building` yet | LSM-vs-reference harness with indexes; LSM tests of the test plan; recovery of a ready LSM index (above and below `replay_from`); `NEXDB_LSM_TINY` | 5, 6a | Pending | |
+| 7a | Build on every storage: the public `create_ordered_index` and `wait_index_ready` for **non-unique** indexes (unique refused with `Unsupported` until 7b); scan at a pin, sort buffer, spills, merge into the last level, install with `Backfilled`, the compaction rules (last level reserved, no tombstone elision), `IndexReady` after the install, retry on `Io`; the **recovery rules of `Building` and `Backfilled`** (restart, resume) | Build tests (held backfill, concurrent writes, tombstones across compaction, restart per state); exit 4's memory bound | 6b | Pending | |
+| 7b | Unique builds: the completion flag in the section, the validation pass, failure as `drop_index`, `index_build_state`; unique allowed in `create_ordered_index`; recovery resumes a `Backfilled` unique index at the flag | Unique build tests (existing and concurrent duplicates); `SchemaChanged` across the flag; loom flag model | 7a | Pending | |
+| 8 | Drops: `drop_index` (bitmap and ordered), `drop_projection`, `index_version` bump, the availability rule against the latest catalog, skipped probes, `ColumnInUse` over live representations (`ddl.rs:342`), retirement of trees and files; **replay of drops** | Drop tests; recovery of drops; full DoD | 7a | Pending | |
 | 9 | Planner: `Scan::OrderedIndex`, the choice rule, `keep` pushdown with the tie rule, `explain`, fallback on `NotCovered` | Query tests; pushdown property test (exit 6) | 5 | Pending | |
 | 10 | Model: index DDL and read ops, uniqueness errors, NULL and `Float64` columns; `EngineTarget` | Model differential on three storages and `NEXDB_LSM_TINY` (exit 9) | 7b, 8, 9 | Pending | |
 | 11 | Crash loop: indexes and index DDL in the workload, build crash points; recovery tests of the test plan | Crash-loop campaign (exit 9) | 7b, 8 | Pending | |
@@ -649,7 +730,9 @@ item is meant to stay within about 500 changed lines, mechanical renames counted
 Size estimates (non-mechanical lines): 4 about 450; 5 about 450; 6a about 400 (mostly moving
 the pair into a list); 6b about 500; 7a about 450; 7b about 300; 9 about 350. Item 3's bitmap
 call-site changes and item 6a's moves are counted separately and listed in the items' notes.
-Items 2–3 and 6a are independent once item 1 has landed.
+Items 2–3 and 6a are independent once item 1 has landed. Every item that introduces a
+persisted state (6b: `Backfilled` from the empty create; 7a: `Building`; 7b: a unique index's
+flag; 8: drops) lands its recovery rule and test in the same item (review round 1, finding 6).
 
 ## Implementation notes
 
@@ -659,7 +742,17 @@ None yet.
 
 | Item | Source | Finding (file:line) | Resolution |
 | --- | --- | --- | --- |
-| | | | |
+| spec | agent review round 1 (H1) | Deltas at the snapshot's catalog version miss rows of transactions with a snapshot before `T0` that commit in `(T0, F]` after the scan snapshot; `CreateIndex` does not move the shape version (`txn.rs:1536`); replay computed deltas at the latest version, so recovered trees could differ from live ones | Per-table `index_version` (latest create or drop of an ordered index); a write from an older one is `SchemaChanged` in validation; replay uses the index set at the record's timestamp; apply skips deltas of detached indexes (ADR 0029 decision 5; "Write path" 3.4 and 6; exit 3 test) |
+| spec | agent review round 1 (H2) | The pin is held only for the scan; `at_base` (`compact.rs:132–150`) elides a tombstone with no deeper overlap, and the reserved last level is empty, so a tombstone at `c > S` of a scanned tuple can vanish before the install | A `Building` tree's compactions elide no tombstone (`at_base` false, `droppable` counts none); test with compactions before the install (ADR 0030 decision 3; build step 4; exit 4) |
+| spec | agent review round 1 (M3) | `WriteOp::Update/Delete/Patch` (`txn.rs:24–35`) and `Prev` (`authority.rs:74`) hold no old values, so `prepare` cannot build old entries | The write set records `old_entries` when the write reads the superseded version, only for tables with ordered indexes; no re-read in `prepare` ("Write-path types", change table) |
+| spec | agent review round 1 (M4) | `ORDER BY` covering part of the remaining columns orders ties by later columns, not `RowId`; the ascending stop-at-`n` was also wrong | The tie group at the cut is kept in both directions, and the executor re-sorts ("Planner" 3); query and property tests with such ties |
+| spec | agent review round 1 (M5) | `indexes_of` filters by the snapshot's version, so an old snapshot lists a dropped index whose tree is gone | Availability checks the latest catalog / tree set (`NotCovered`); open reads keep their root; probes of dropped indexes skipped (ADR 0030 decision 7; "Read path"; exit 5 tests) |
+| spec | agent review round 1 (M6) | Create arrived in 7b and drops in 8, but items 4–5 needed uniqueness, build and drop tests; replay deltas were in no item; an LSM index between 6b and 7a had no restart rule | Test-only `create_ordered_index_empty` in item 4; LSM indexes only through it until 7a; replay deltas in item 4; each item lands the recovery rule of the state it introduces |
+| spec | agent review round 1 (M7) | The closed-loop history p99 is queueing behind facet operations | History p99 gated in the paced run (≤ 0.5 ×), the closed-loop ratio reported, rows fetched ≤ 21 the main deterministic gate (exit 8; cost model) |
+| spec | agent review round 1 (L8) | The memory bound could count the block cache's fill | Measured with the block cache disabled, against the level just before the build (exit 4) |
+| spec | agent review round 1 (L9) | The completion-flag check sat inside the `latest != snapshot` branch | Checked on every commit, only for writes that take a tuple of the index ("Write path" 3.5; ADR 0030 decision 4) |
+| spec | agent review round 1 (L10) | Own-write uniqueness was quadratic; the crash loop did not compare ready indexes with fresh builds; NaN semantics unstated; a unique list containing the primary key not refused; index trees' authority status and corruption handling unstated; `ColumnInUse` cite | `own_tuples` hash; crash-loop equality check after every recovery; NaN equals NaN (ADR 0029 decision 3); unique lists including every primary-key column refused; trees are authority, corrupt runs `StorageCorrupted` (decision 16, "Recovery"); cite fixed to `ddl.rs:342` |
+| spec | agent review round 1 (open questions 1–5) | The draft's five open questions | Decided: decisions 11–15 |
 
 ## Retro
 
