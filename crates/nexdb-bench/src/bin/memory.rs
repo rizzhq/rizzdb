@@ -10,9 +10,9 @@
 //! `nexdb-memory build-transient [--rows N]`: the Phase 14 item 1 self-test. Handover builds of
 //! the `items` projection `(id, category, value)`, the `items` index on `category` and a
 //! high-cardinality Text projection `tags (id, name)` (every name distinct) in an otherwise idle
-//! engine with no executor, at `N / 4` and `N` rows (default 200 000); a sampler thread polls
-//! the live heap during each build. Asserts that each build's transient heap (peak minus the
-//! heap once attached) stays within two measured scan chunks plus
+//! engine with no executor, at `N / 4` and `N` rows (default 200 000); the counting allocator
+//! tracks the live heap's peak during each build. Asserts that each build's transient heap
+//! (peak minus the heap once attached) stays within two measured scan chunks plus
 //! `Segment::builder_transient_bound` (open block, block vector, Text interning), and that the
 //! low-cardinality builds' transients do not grow with `N` beyond their bound's growth.
 //!
@@ -32,7 +32,6 @@
 // The harness drives its own threads (as the library does); the engine runs on its Executor.
 #![allow(clippy::disallowed_methods)]
 
-use std::alloc::System;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -42,18 +41,18 @@ use nexdb_column::Segment;
 use nexdb_core::{ColumnDef, ColumnId, DataType, ProjectionId, Row, TableDefInput, TableId, Value};
 use nexdb_log::SimVfs;
 use nexdb_txn::{Engine, ThreadExecutor};
+use peak_alloc::PeakAlloc;
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
-use stats_alloc::{INSTRUMENTED_SYSTEM, StatsAlloc};
 
+/// The counting allocator: live bytes, and their peak since the last reset, kept on every
+/// allocation (code review of Phase 22 item 10, M2: a polling thread missed peaks under load).
+/// A reallocation counts the old and the new block until the old one is freed.
 #[global_allocator]
-static GLOBAL: &StatsAlloc<System> = &INSTRUMENTED_SYSTEM;
+static GLOBAL: PeakAlloc = PeakAlloc;
 
 fn live() -> i128 {
-    let s = GLOBAL.stats();
-    // `bytes_allocated`/`bytes_deallocated` already include reallocation growth and shrinkage.
-    i128::try_from(s.bytes_allocated).expect("fits")
-        - i128::try_from(s.bytes_deallocated).expect("fits")
+    i128::try_from(GLOBAL.current_usage()).expect("fits")
 }
 
 fn workload(rows: i64, seconds: u64) {
@@ -98,22 +97,11 @@ fn workload(rows: i64, seconds: u64) {
     });
 }
 
-/// Peak live heap while `f` runs, sampled by a polling thread, and `f`'s result.
+/// Peak live heap while `f` runs (the allocator's peak, reset before it), and `f`'s result.
 fn peak_during<T>(f: impl FnOnce() -> T) -> (i128, T) {
-    let done = std::sync::atomic::AtomicBool::new(false);
-    std::thread::scope(|s| {
-        let sampler = s.spawn(|| {
-            let mut peak = live();
-            while !done.load(std::sync::atomic::Ordering::Relaxed) {
-                peak = peak.max(live());
-                std::hint::spin_loop();
-            }
-            peak.max(live())
-        });
-        let out = f();
-        done.store(true, std::sync::atomic::Ordering::Relaxed);
-        (sampler.join().expect("sampler"), out)
-    })
+    GLOBAL.reset_peak_usage();
+    let out = f();
+    (i128::try_from(GLOBAL.peak_usage()).expect("fits"), out)
 }
 
 /// The `tags(id Int64 PK, name Text NOT NULL)` table of `build-transient`: one distinct name

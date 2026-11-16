@@ -195,6 +195,51 @@ impl LineSpec {
     }
 }
 
+/// Phase 22 (code review of item 10, M1): the `codes` table's key texts (empty, embedded NULs,
+/// shared prefixes, `ÿ` and the largest code point, whose UTF-8 bytes are `C3 BF` and
+/// `F4 8F BF BF`).
+pub const CODE_TEXTS: [&str; 8] = [
+    "",
+    "a",
+    "a\0",
+    "a\0b",
+    "a\u{ff}",
+    "\u{ff}",
+    "\u{10ffff}",
+    "b",
+];
+
+/// The `codes` table's key days (two before the epoch).
+pub const CODE_DAYS: [i32; 5] = [-36_525, -1, 0, 1, 20_000];
+
+/// The `codes` key `(CODE_TEXTS[code], CODE_DAYS[day])` (indices taken modulo the lengths).
+///
+/// # Panics
+///
+/// Never (the days are valid dates).
+pub fn code_key(code: u8, day: u8) -> Vec<Value> {
+    vec![
+        Value::text(CODE_TEXTS[usize::from(code) % CODE_TEXTS.len()]),
+        Value::date_days(CODE_DAYS[usize::from(day) % CODE_DAYS.len()]).unwrap(),
+    ]
+}
+
+/// A bound on a `codes` key prefix: a code alone, or a code and a day (indices).
+pub type CodeBound = Bound<(u8, Option<u8>)>;
+
+/// The values of a [`CodeBound`].
+pub fn code_bound(b: &CodeBound) -> Bound<Vec<Value>> {
+    let values = |(c, d): &(u8, Option<u8>)| {
+        let k = code_key(*c, d.unwrap_or(0));
+        if d.is_some() { k } else { k[..1].to_vec() }
+    };
+    match b {
+        Bound::Included(p) => Bound::Included(values(p)),
+        Bound::Excluded(p) => Bound::Excluded(values(p)),
+        Bound::Unbounded => Bound::Unbounded,
+    }
+}
+
 /// Phase 22: the row an [`Op::UpdateColumns`] patches.
 #[allow(missing_docs)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -203,6 +248,8 @@ pub enum PatchTarget {
     Items { key: i64 },
     /// The `lines` row with this key.
     Lines { order: i64, line: i64 },
+    /// The `codes` row with key [`code_key`]`(code, day)`.
+    Codes { code: u8, day: u8 },
 }
 
 /// One step of a history. `txn` numbers transactions in begin order; `key` is the `id`
@@ -292,6 +339,26 @@ pub enum Op {
         lower: Bound<Vec<i64>>,
         upper: Bound<Vec<i64>>,
     },
+    /// Phase 22 (code review of item 10, M1): insert the `codes` row [`code_key`]`(code, day)`
+    /// with `n` (`None` = NULL).
+    CodeInsert {
+        txn: u32,
+        code: u8,
+        day: u8,
+        n: Option<i64>,
+    },
+    /// Phase 22: delete that `codes` row, if visible.
+    CodeDelete { txn: u32, code: u8, day: u8 },
+    /// Phase 22: read that `codes` row by its key.
+    CodeGet { txn: u32, code: u8, day: u8 },
+    /// Phase 22: the `codes` rows of one code (a `Text` prefix range), in key order.
+    CodeScanPrefix { txn: u32, code: u8 },
+    /// Phase 22: a `codes` key range with bounds on a code or a code and a day, in key order.
+    CodeScanRange {
+        txn: u32,
+        lower: CodeBound,
+        upper: CodeBound,
+    },
 }
 
 impl Op {
@@ -317,6 +384,11 @@ impl Op {
             | Op::UpdateColumns { txn, .. }
             | Op::ScanPrefix { txn, .. }
             | Op::LinesScanRange { txn, .. }
+            | Op::CodeInsert { txn, .. }
+            | Op::CodeDelete { txn, .. }
+            | Op::CodeGet { txn, .. }
+            | Op::CodeScanPrefix { txn, .. }
+            | Op::CodeScanRange { txn, .. }
             | Op::Commit { txn }
             | Op::Abort { txn } => *txn,
             Op::Gc | Op::Pump { .. } | Op::Compact | Op::RebuildIndex | Op::AlterItems { .. } => {
@@ -427,6 +499,76 @@ pub fn lines_table() -> TableDefInput {
     }
 }
 
+/// Phase 22 (code review of item 10, M1): name of the `codes` table.
+pub const CODES: &str = "codes";
+
+/// Phase 22: `codes(code Text, day Date, n Int64 NULL)` keyed `(code, day)`: a composite key
+/// of a `Text` and a `Date` component.
+pub fn codes_table() -> TableDefInput {
+    let col = |name: &str, data_type, nullable| ColumnDef {
+        name: name.to_owned(),
+        data_type,
+        nullable,
+    };
+    TableDefInput {
+        name: CODES.to_owned(),
+        columns: vec![
+            col("code", DataType::Text, false),
+            col("day", DataType::Date, false),
+            col("n", DataType::Int64, true),
+        ],
+        primary_key: vec![ColumnId::ZERO, ColumnId::new(1)],
+    }
+}
+
+/// Phase 22: a bound on a `codes` key prefix (one or two components).
+fn gen_code_bound(rng: &mut ChaCha8Rng) -> CodeBound {
+    let p = (
+        rng.random_range(0..8),
+        rng.random_bool(0.5).then(|| rng.random_range(0..5)),
+    );
+    match rng.random_range(0..100) {
+        0..15 => Bound::Unbounded,
+        15..55 => Bound::Included(p),
+        _ => Bound::Excluded(p),
+    }
+}
+
+/// Phase 22: a `codes` op (writes only in a writing transaction; inserts only in insert-only
+/// histories).
+fn gen_codes_op(rng: &mut ChaCha8Rng, cfg: &HistoryConfig, txn: u32, write: bool) -> Op {
+    let (code, day) = (rng.random_range(0..8), rng.random_range(0..5));
+    let r = rng.random_range(0..100);
+    match r {
+        0..35 if write => Op::CodeInsert {
+            txn,
+            code,
+            day,
+            n: rng.random_bool(0.8).then(|| rng.random_range(-5..5)),
+        },
+        35..45 if write && !cfg.insert_only => Op::CodeDelete { txn, code, day },
+        45..60 if write && !cfg.insert_only => Op::UpdateColumns {
+            txn,
+            target: PatchTarget::Codes { code, day },
+            slots: vec![(
+                2,
+                if rng.random_bool(0.2) {
+                    Value::Null
+                } else {
+                    Value::Int64(rng.random_range(-5..5))
+                },
+            )],
+        },
+        _ if r % 3 == 0 => Op::CodeGet { txn, code, day },
+        _ if r % 3 == 1 => Op::CodeScanPrefix { txn, code },
+        _ => Op::CodeScanRange {
+            txn,
+            lower: gen_code_bound(rng),
+            upper: gen_code_bound(rng),
+        },
+    }
+}
+
 /// Phase 22: a `lines` row's values.
 fn gen_line_spec(rng: &mut ChaCha8Rng) -> LineSpec {
     LineSpec {
@@ -481,11 +623,11 @@ fn gen_items_patch(rng: &mut ChaCha8Rng, small_values: bool) -> Vec<(u16, Value)
     }
 }
 
-/// Phase 22: bounds on `lines` key prefixes of one or two components (values in `-1..5`).
+/// Phase 22: bounds on `lines` key prefixes of one or two components (values in `-3..5`).
 fn gen_lines_bounds(rng: &mut ChaCha8Rng) -> (Bound<Vec<i64>>, Bound<Vec<i64>>) {
     let side = |rng: &mut ChaCha8Rng| {
         let n = rng.random_range(1..=2);
-        let p: Vec<i64> = (0..n).map(|_| rng.random_range(-1..5)).collect();
+        let p: Vec<i64> = (0..n).map(|_| rng.random_range(-3..5)).collect();
         match rng.random_range(0..100) {
             0..15 => Bound::Unbounded,
             15..60 => Bound::Included(p),
@@ -510,7 +652,7 @@ pub fn gen_lines_query(rng: &mut ChaCha8Rng) -> Query {
     for _ in 0..rng.random_range(0..=2) {
         let e = match rng.random_range(0..5) {
             0 => {
-                let v = rng.random_range(-1..5_i64);
+                let v = rng.random_range(-3..5_i64);
                 cmp(rng, col("order_id"), lit(v))
             }
             1 => {
@@ -558,10 +700,15 @@ pub fn gen_lines_query(rng: &mut ChaCha8Rng) -> Query {
     q
 }
 
-/// Phase 22: a `lines` op of a writing transaction, or an `items` patch.
+/// Phase 22: a `lines` or `codes` op of a writing transaction, or an `items` patch (in an
+/// insert-only history only inserts and reads: code review of item 10, L3).
 fn gen_lines_write(rng: &mut ChaCha8Rng, cfg: &HistoryConfig, txn: u32) -> Op {
-    let (order, line) = (rng.random_range(0..4), rng.random_range(0..4));
+    if rng.random_bool(0.35) {
+        return gen_codes_op(rng, cfg, txn, true);
+    }
+    let (order, line) = (rng.random_range(-2..4), rng.random_range(-2..4));
     match rng.random_range(0..100) {
+        30..85 if cfg.insert_only => gen_lines_read(rng, cfg, txn),
         0..30 => Op::LineInsert {
             txn,
             order,
@@ -598,17 +745,20 @@ fn gen_lines_write(rng: &mut ChaCha8Rng, cfg: &HistoryConfig, txn: u32) -> Op {
     }
 }
 
-/// Phase 22: a `lines` read.
+/// Phase 22: a `lines` or `codes` read.
 fn gen_lines_read(rng: &mut ChaCha8Rng, cfg: &HistoryConfig, txn: u32) -> Op {
+    if rng.random_bool(0.3) {
+        return gen_codes_op(rng, cfg, txn, false);
+    }
     match rng.random_range(0..100) {
         0..30 => Op::LineGet {
             txn,
-            order: rng.random_range(-1..5),
-            line: rng.random_range(-1..5),
+            order: rng.random_range(-3..5),
+            line: rng.random_range(-3..5),
         },
         30..50 => Op::ScanPrefix {
             txn,
-            order: rng.random_range(-1..5),
+            order: rng.random_range(-3..5),
         },
         50..75 => {
             let (lower, upper) = gen_lines_bounds(rng);
@@ -620,7 +770,7 @@ fn gen_lines_read(rng: &mut ChaCha8Rng, cfg: &HistoryConfig, txn: u32) -> Op {
         },
         _ => Op::ScanPrefix {
             txn,
-            order: rng.random_range(0..4),
+            order: rng.random_range(-2..4),
         },
     }
 }
@@ -1540,6 +1690,18 @@ pub fn execute_steps<T: HistoryTarget>(
             _ => false,
         })
         .then(|| target.create_table(lines_table()).unwrap().0);
+    let codes = ops
+        .iter()
+        .any(|op| match op {
+            Op::CodeInsert { .. }
+            | Op::CodeDelete { .. }
+            | Op::CodeGet { .. }
+            | Op::CodeScanPrefix { .. }
+            | Op::CodeScanRange { .. } => true,
+            Op::UpdateColumns { target, .. } => matches!(target, PatchTarget::Codes { .. }),
+            _ => false,
+        })
+        .then(|| target.create_table(codes_table()).unwrap().0);
     let lines_key = |order: i64, line: i64| [Value::Int64(order), Value::Int64(line)];
     // Each representation exists only if the history uses it; `Pump` alone creates the
     // projection (Phase 4 histories), unless the history uses the index.
@@ -1571,6 +1733,8 @@ pub fn execute_steps<T: HistoryTarget>(
             | Op::LineInsert { txn, .. }
             | Op::LineUpdate { txn, .. }
             | Op::LineDelete { txn, .. }
+            | Op::CodeInsert { txn, .. }
+            | Op::CodeDelete { txn, .. }
             | Op::UpdateColumns { txn, .. } => Some(*txn),
             _ => None,
         })
@@ -1739,6 +1903,9 @@ pub fn execute_steps<T: HistoryTarget>(
                     PatchTarget::Lines { order, line } => {
                         (lines.expect("lines"), lines_key(*order, *line).to_vec())
                     }
+                    PatchTarget::Codes { code, day } => {
+                        (codes.expect("codes"), code_key(*code, *day))
+                    }
                 };
                 let columns: Vec<(ColumnId, Value)> = slots
                     .iter()
@@ -1774,6 +1941,47 @@ pub fn execute_steps<T: HistoryTarget>(
                     .scan_key_bounds(
                         &open[&id],
                         lines.expect("lines"),
+                        lower.as_ref().map(Vec::as_slice),
+                        upper.as_ref().map(Vec::as_slice),
+                    )
+                    .map_or_else(OpResult::Failed, OpResult::Rows)
+            }
+            Op::CodeInsert { code, day, n, .. } => {
+                let mut values = code_key(*code, *day);
+                values.push(n.map_or(Value::Null, Value::Int64));
+                match target.insert(
+                    open.get_mut(&id).unwrap(),
+                    codes.expect("codes"),
+                    Row::new(values),
+                ) {
+                    Ok(row_id) => OpResult::Inserted(row_id),
+                    Err(e) => OpResult::Failed(e),
+                }
+            }
+            Op::CodeDelete { code, day, .. } => {
+                let t = codes.expect("codes");
+                let txn = open.get_mut(&id).unwrap();
+                match target.get_by_pk(txn, t, &code_key(*code, *day)) {
+                    Err(e) => OpResult::Failed(e),
+                    Ok(None) => OpResult::KeyNotVisible,
+                    Ok(Some((row_id, _))) => match target.delete(txn, t, row_id) {
+                        Ok(()) => OpResult::Done,
+                        Err(e) => OpResult::Failed(e),
+                    },
+                }
+            }
+            Op::CodeGet { code, day, .. } => target
+                .get_by_pk(&open[&id], codes.expect("codes"), &code_key(*code, *day))
+                .map_or_else(OpResult::Failed, OpResult::Row),
+            Op::CodeScanPrefix { code, .. } => target
+                .scan_prefix(&open[&id], codes.expect("codes"), &code_key(*code, 0)[..1])
+                .map_or_else(OpResult::Failed, OpResult::Rows),
+            Op::CodeScanRange { lower, upper, .. } => {
+                let (lower, upper) = (code_bound(lower), code_bound(upper));
+                target
+                    .scan_key_bounds(
+                        &open[&id],
+                        codes.expect("codes"),
                         lower.as_ref().map(Vec::as_slice),
                         upper.as_ref().map(Vec::as_slice),
                     )
@@ -1995,6 +2203,35 @@ mod tests {
             let range = KeyRange::prefix(&def, &p).unwrap();
             assert_eq!(rows, tx.scan_range(&m, t, &range).unwrap());
         }
+        // The `codes` table: `Text` keys with NULs, `ÿ` and U+10FFFF, `Date`s before the epoch.
+        let (c, _) = m.create_table(codes_table()).unwrap();
+        let mut tx = m.begin();
+        for code in 0..8 {
+            for day in 0..5 {
+                let mut values = code_key(code, day);
+                values.push(Value::Null);
+                tx.insert(&mut m, c, Row::new(values)).unwrap();
+            }
+        }
+        m.commit(tx).unwrap();
+        let tx = m.begin();
+        let def = m.table_def_at(c, tx.snapshot().read_ts).unwrap();
+        for _ in 0..2_000 {
+            let (lower, upper) = (
+                code_bound(&gen_code_bound(&mut rng)),
+                code_bound(&gen_code_bound(&mut rng)),
+            );
+            let (lower, upper) = (
+                lower.as_ref().map(Vec::as_slice),
+                upper.as_ref().map(Vec::as_slice),
+            );
+            let range = KeyRange::from_values(&def, lower, upper).unwrap();
+            assert_eq!(
+                tx.scan_key_bounds(&m, c, lower, upper).unwrap(),
+                tx.scan_range(&m, c, &range).unwrap(),
+                "{lower:?} {upper:?}"
+            );
+        }
         let mut tx = m.begin();
         let (id, before) = tx.scan(&m, t).unwrap()[0].clone();
         let slot = (ColumnId::new(3), Value::Int64(99));
@@ -2040,7 +2277,12 @@ mod tests {
                     | Op::LineGet { .. }
                     | Op::UpdateColumns { .. }
                     | Op::ScanPrefix { .. }
-                    | Op::LinesScanRange { .. } => continue,
+                    | Op::LinesScanRange { .. }
+                    | Op::CodeInsert { .. }
+                    | Op::CodeDelete { .. }
+                    | Op::CodeGet { .. }
+                    | Op::CodeScanPrefix { .. }
+                    | Op::CodeScanRange { .. } => continue,
                     Op::Commit { txn } | Op::Abort { txn } => {
                         txns += 1.0;
                         aborts += indicator(matches!(op, Op::Abort { .. }));

@@ -686,9 +686,14 @@ and check the citations):
     the patch are not left applied anywhere.
 - **Model differential** (`tests/model`, `crates/nexdb-txn/tests/differential.rs`, exit 7):
   - the model gains a second table `lines(order_id Int64, line Int64, sku Text, qty Int64,
-    price Decimal(12,2), day Date, at Timestamp)` keyed `(order_id, line)` beside `items`;
+    price Decimal(12,2), day Date, at Timestamp)` keyed `(order_id, line)` beside `items`
+    (keys in `-2..4`, negative ones included), and (code review of item 10) a third table
+    `codes(code Text, day Date, n Int64)` keyed `(code, day)` (texts with NULs, shared prefixes,
+    `ÿ` and U+10FFFF; dates before the epoch), so `Text` and `Date` key components are stored
+    end to end on every storage;
   - operations `Insert`/`Update`/`Delete`/`GetByPk` on composite keys, `UpdateColumns { slots }`,
-    `ScanPrefix { order_id }`, `ScanRange` over two-component bounds;
+    `ScanPrefix { order_id }` (and a `Text` prefix of `codes`), ranges over one- and
+    two-component bounds, included and excluded;
   - the model orders keys by `Vec<Value>` (its own definition, not `Key`), so the differential
     also tests the encoding's order;
   - queries with filters, `GROUP BY day`, `SUM(price)`, `MIN/MAX(at)`;
@@ -1300,6 +1305,25 @@ Clarifications made during implementation (added by implementation commits).
   `wal bytes/commit: 177` (501 at item 0, the same command: ≈ 0.35 ×, the estimate's ratio)
   and `facet dirty inserts: [0, 0, 0, 0, 0, 228]` (only `price_band` is patched). `check_stock`
   passes in the smoke test.
+- **Review of item 10.** (53) Key coverage: `lines` keys are drawn in `-2..4` (bounds and
+  reads in `-3..5`), and a `codes(code Text, day Date, n Int64 NULL)` table keyed `(code, day)`
+  joins the histories (`CODE_TEXTS`: the empty text, `a`, `a\0`, `a\0b`, `aÿ`, `ÿ`, U+10FFFF,
+  `b`; `CODE_DAYS`: −36 525, −1, 0, 1, 20 000) with inserts, deletes, point reads, patches of
+  `n`, `Text` prefix ranges and ranges with one- or two-component bounds; the model unit test
+  also checks its tuple ranges against the encoded ones on `codes`. In insert-only histories
+  the `lines`/`codes` writes are inserts only. `lines_histories_match_the_model_on_every_storage`
+  counts what ran (patches applied and refused, ranges with an excluded two-component bound
+  and several rows on both tables, prefix ranges with rows on both, negative keys inserted)
+  and asserts each kind at least 20 times; the earlier count assertion had not applied
+  (`refused` was printed, not asserted). `nexdb-memory` counts with `peak_alloc` (a new
+  dependency, in place of `stats_alloc`, which the allocation tests keep): live bytes and their peak are kept on every
+  allocation and the peak is reset before each build, so `build-transient` no longer depends
+  on a polling thread that missed peaks under load (`handover_builds_stream_within_two_chunks`
+  failed once in a loaded DoD run). A reallocation counts both blocks until the old one is
+  freed, so the measured transients are higher (developer VM, `--rows 100000`: items
+  projection 114 / 125 KiB, index 27 / 46 KiB, against bounds of 215–230 and 65–66 KiB) and
+  stay within bounds. `content_fallbacks`: a record at the table's `replay_from` is exempt,
+  one above it is not, and reasons whose record does not parse are fallbacks (tested).
 
 ## Review log
 
@@ -1365,6 +1389,11 @@ the work item becomes `Reviewed`.
 | 8c–8d | review (L5) | `work_bound.rs:775` covers reference storage only | All three storages; note 50 |
 | 8c–8d | review (L6) | `recovery.rs:303` rule untested | `a_patch_whose_lookup_returns_no_base_row_is_a_violation` (`state.rs`, a faulty `RowLookup`); note 50 |
 | 8c–8d | review (L7) | The 8c tests do not assert where their patches lie | `rep_from, table_from < T` and `rep_from < T ≤ table_from` (the rebuild's record parsed); note 50 |
+| 10 | review (M1) | The differential's keys were `(Int64, Int64)` in `0..3` only: no negative keys, no `Text` or `Date` key components stored end to end | Keys in `-2..4`; a `codes` table keyed `(Text, Date)` with NUL, `ÿ`, U+10FFFF and pre-epoch dates, prefix and range ops with excluded bounds; test-plan wording updated; note 53 |
+| 10 | review (M2) | `handover_builds_stream_within_two_chunks` is load-sensitive: `peak_during` samples with a spinning thread | The allocator keeps the peak (`peak_alloc`, reset before each build), no sampler; note 53 |
+| 10 | review (L3) | `gen_lines_write` ignores `insert_only` | Inserts and reads only in insert-only histories; note 53 |
+| 10 | review (L4) | No assertion that excluded two-component bounds and prefix scans are drawn | Per-kind counters, each asserted ≥ 20; note 53 |
+| 10 | review (L5) | `content_fallbacks`' parse fallback and the `table_from + 1` boundary untested | Tested in `derived_only_patches_keep_the_index_and_rebuild_the_projection`; note 53 |
 
 ## Retro
 

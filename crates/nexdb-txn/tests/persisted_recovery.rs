@@ -1111,6 +1111,34 @@ fn derived_only_patches_keep_the_index_and_rebuild_the_projection() {
         rep_from.get() < at && at <= table_from.get(),
         "{rep_from} < {at} <= {table_from}"
     );
+    // Code review of item 10, L5: the range's upper end is inclusive (the record at the
+    // table's point is still derived-only; one above it is not), and a reason whose record
+    // does not parse is a fallback.
+    let with_table_from = |ts: u64| {
+        let mut m = recovered.clone();
+        if let Some(nexdb_log::manifest::TableComponent::Lsm(entry)) = m.manifest.tables.get_mut(&t)
+        {
+            entry.replay_from = Timestamp::new(ts);
+        } else {
+            panic!("an LSM table");
+        }
+        nexdb_txn::testing::content_fallbacks(&r, Some(&m)).len()
+    };
+    assert_eq!(with_table_from(at), 0, "T == table_from is derived-only");
+    assert_eq!(with_table_from(at - 1), 1, "T == table_from + 1 is not");
+    for garbled in [
+        "replay error (record at x): unsupported: patch in derived replay",
+        "replay error (record at 5: unsupported: patch in derived replay",
+        "replay error: unsupported: patch in derived replay",
+    ] {
+        let mut bad = r.clone();
+        bad.derived_rebuilt[0].1 = garbled.to_owned();
+        assert_eq!(
+            nexdb_txn::testing::content_fallbacks(&bad, Some(&recovered)).len(),
+            1,
+            "{garbled}"
+        );
+    }
     check(&e, t, None, Some(I), &model, "loaded index");
     attach(&e); // the projection is rebuilt through the handover
     check(&e, t, Some(P), Some(I), &model, "rebuilt projection");
