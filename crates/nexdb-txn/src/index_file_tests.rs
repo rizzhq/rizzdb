@@ -56,7 +56,7 @@ fn engine(vfs: &std::sync::Arc<SimVfs>, work_batch: usize) -> Engine {
             column("tag", DataType::Text),
             column("flag", DataType::Bool),
         ],
-        primary_key: ColumnId::ZERO,
+        primary_key: vec![ColumnId::ZERO],
     })
     .unwrap();
     for (i, column, _) in INDEXES {
@@ -1428,7 +1428,7 @@ fn fixture_index_files_load_as_the_model() {
                 nullable: false,
             },
         ],
-        primary_key: ColumnId::ZERO,
+        primary_key: vec![ColumnId::ZERO],
         storage: nexdb_core::TableStorage::Reference,
         evolution: Default::default(),
     };

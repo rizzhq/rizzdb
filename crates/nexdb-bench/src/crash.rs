@@ -263,7 +263,7 @@ fn small_table(name: &str) -> nexdb_core::TableDefInput {
     nexdb_core::TableDefInput {
         name: name.to_owned(),
         columns: vec![col("k"), col("v")],
-        primary_key: nexdb_core::ColumnId::ZERO,
+        primary_key: vec![nexdb_core::ColumnId::ZERO],
     }
 }
 

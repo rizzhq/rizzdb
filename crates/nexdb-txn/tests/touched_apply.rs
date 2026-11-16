@@ -17,7 +17,7 @@ fn input(name: &str) -> TableDefInput {
     TableDefInput {
         name: name.to_owned(),
         columns: vec![col("k"), col("v")],
-        primary_key: ColumnId::ZERO,
+        primary_key: vec![ColumnId::ZERO],
     }
 }
 
@@ -287,7 +287,7 @@ fn a_cold_table_does_not_hold_the_wal_back() {
                     nullable: false,
                 },
             ],
-            primary_key: ColumnId::ZERO,
+            primary_key: vec![ColumnId::ZERO],
         };
         let e = Engine::create(shared.clone(), config).unwrap();
         let (a, _) = e.create_table(text("a")).unwrap();

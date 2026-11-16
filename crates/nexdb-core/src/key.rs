@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 use crate::error::{Error, Result};
 use crate::ids::ColumnId;
+use crate::schema::{Row, TableDef};
 use crate::types::{DataType, Physical, PhysicalType};
 use crate::value::Value;
 
@@ -100,6 +101,50 @@ impl Key {
         rest.is_empty().then_some(out)
     }
 
+    /// The key of `values`, one per key column of `def` (in key order).
+    ///
+    /// # Errors
+    ///
+    /// `ArityMismatch` unless `values.len() == def.primary_key.len()`; `TypeMismatch` (naming
+    /// the key column) for a value its column's type does not admit; `NullViolation` (naming
+    /// it) for NULL.
+    pub fn encode(def: &TableDef, values: &[Value]) -> Result<Key> {
+        Key::encode_typed(&def.key_types(), values).map_err(|e| key_column_error(def, e))
+    }
+
+    /// The key of a row that passed `TableDef::check_row` (no checks beyond `debug_assert`s).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the row is shorter than a key column's slot, or for a key slot that holds no
+    /// key value (`NULL`, `Float64`, `Json`).
+    pub fn of_row(def: &TableDef, row: &Row) -> Key {
+        let values = row.values();
+        let mut out = Vec::with_capacity(encoded_len_hint(
+            def.primary_key.iter().map(|c| &values[c.index()]),
+        ));
+        for c in &def.primary_key {
+            let v = &values[c.index()];
+            debug_assert!(
+                def.columns[c.index()].data_type.admits(v),
+                "key column {c} holds {v:?}"
+            );
+            push_component(&mut out, v);
+        }
+        Key(Arc::from(out))
+    }
+
+    /// The key's values, one per key column of `def`; `None` if the bytes are not a key of
+    /// `def` (corruption reporting).
+    pub fn decode(&self, def: &TableDef) -> Option<Vec<Value>> {
+        self.decode_typed(&def.key_types())
+    }
+
+    /// For messages: [`Key::display_typed`] with `def`'s key types.
+    pub fn display(&self, def: &TableDef) -> String {
+        self.display_typed(&def.key_types())
+    }
+
     /// The encoded bytes.
     pub fn as_bytes(&self) -> &[u8] {
         &self.0
@@ -132,6 +177,17 @@ impl Key {
             }
             None => format!("key {}", hex(&self.0)),
         }
+    }
+}
+
+/// An error of [`Key::encode_typed`] (naming a component's position) naming `def`'s key column
+/// at that position instead.
+pub(crate) fn key_column_error(def: &TableDef, e: Error) -> Error {
+    let column = |c: ColumnId| def.primary_key.get(c.index()).copied().unwrap_or(c);
+    match e {
+        Error::TypeMismatch { column: c } => Error::TypeMismatch { column: column(c) },
+        Error::NullViolation { column: c } => Error::NullViolation { column: column(c) },
+        e => e,
     }
 }
 

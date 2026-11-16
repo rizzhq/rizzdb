@@ -21,8 +21,8 @@ pub use ids::{
 pub use key::Key;
 pub use range::{EncodedKeyRange, KeyRange};
 pub use schema::{
-    ColumnDef, Evolution, IndexDef, ProjectionDef, Row, SchemaChange, TableDef, TableDefInput,
-    TableStorage,
+    ColumnDef, Evolution, IndexDef, MAX_KEY_COLUMNS, ProjectionDef, Row, SchemaChange, TableDef,
+    TableDefInput, TableStorage,
 };
 pub use types::{DataType, Date, Decimal, Physical, PhysicalType, TimestampMicros, TypeKind};
 pub use value::{F64, Json, Value};

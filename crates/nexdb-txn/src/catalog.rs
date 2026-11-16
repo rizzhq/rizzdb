@@ -292,7 +292,7 @@ impl CatalogSnapshot {
                     .expect("table in the catalog");
                 Some(OwnedPrev {
                     len: u32::try_from(nexdb_log::codec::row_len(&row)).expect("row fits"),
-                    key: def.key_of(&row).clone(),
+                    key: def.key_value(&row).clone(),
                 })
             })
             .collect();
@@ -408,7 +408,7 @@ mod tests {
                     nullable: false,
                 })
                 .collect(),
-            primary_key: ColumnId::ZERO,
+            primary_key: vec![ColumnId::ZERO],
             storage: Default::default(),
             evolution: Default::default(),
         }
@@ -485,7 +485,7 @@ mod loom_tests {
                 data_type: DataType::Int64,
                 nullable: false,
             }],
-            primary_key: ColumnId::ZERO,
+            primary_key: vec![ColumnId::ZERO],
             storage: Default::default(),
             evolution: Default::default(),
         }

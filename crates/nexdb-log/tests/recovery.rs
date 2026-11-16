@@ -47,7 +47,7 @@ fn create_table() -> Record {
                     nullable: true,
                 },
             ],
-            primary_key: ColumnId::ZERO,
+            primary_key: vec![ColumnId::ZERO],
             storage: Default::default(),
             evolution: Default::default(),
         }),

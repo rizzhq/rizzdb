@@ -35,7 +35,7 @@ fn table() -> TableDefInput {
                 nullable: true,
             },
         ],
-        primary_key: ColumnId::ZERO,
+        primary_key: vec![ColumnId::ZERO],
     }
 }
 
@@ -545,7 +545,7 @@ fn indexes_on_date_and_decimal_columns() {
                 nullable: true,
             },
         ],
-        primary_key: ColumnId::ZERO,
+        primary_key: vec![ColumnId::ZERO],
     };
     let day = |d: i32| Value::date_days(d).unwrap();
     let cents = |c: i64| Value::decimal(c, 2).unwrap();

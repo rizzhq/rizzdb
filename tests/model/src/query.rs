@@ -344,7 +344,7 @@ mod tests {
                 c("cat", DataType::Text, true),
                 c("f", DataType::Float64, true),
             ],
-            primary_key: ColumnId::ZERO,
+            primary_key: vec![ColumnId::ZERO],
             storage: Default::default(),
             evolution: Default::default(),
         }

@@ -146,7 +146,7 @@ impl CatalogView for DurableMeta {
 /// it knows it).
 pub(crate) fn mutation_at(def: &TableDef, m: &RowMutation, key: Option<&Value>) -> String {
     let key = key.or(match &m.op {
-        MutationOp::Put(row) => row.get(def.primary_key),
+        MutationOp::Put(row) => row.get(def.key_column()),
         MutationOp::Delete => None,
     });
     match key {
@@ -219,7 +219,8 @@ pub(crate) fn validate_meta(view: &impl CatalogView, record: &Record) -> Result<
                     if view.has_table_named(&def.name) {
                         return Err(format!("table {:?} exists", def.name));
                     }
-                    def.validate().map_err(|e| e.to_string())
+                    def.validate().map_err(|e| e.to_string())?;
+                    def.check_engine_key().map_err(|e| e.to_string())
                 }
                 CatalogChange::CreateProjection(def) => validate_projection(view, def, None),
                 CatalogChange::CreateIndex(def) => validate_index(view, def, None),

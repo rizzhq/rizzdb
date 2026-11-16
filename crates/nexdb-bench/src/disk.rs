@@ -88,7 +88,7 @@ fn disk_table(name: &str) -> nexdb_core::TableDefInput {
             col("v", DataType::Int64),
             col("pad", DataType::Text),
         ],
-        primary_key: nexdb_core::ColumnId::ZERO,
+        primary_key: vec![nexdb_core::ColumnId::ZERO],
     }
 }
 

@@ -137,7 +137,7 @@ fn create_tags(engine: &Engine) {
                     nullable: false,
                 },
             ],
-            primary_key: ColumnId::ZERO,
+            primary_key: vec![ColumnId::ZERO],
         })
         .expect("tags");
     assert_eq!(tags, TAGS);

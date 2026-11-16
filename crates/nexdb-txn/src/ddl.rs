@@ -101,6 +101,7 @@ impl EngineInner {
                 evolution: Default::default(),
             };
             def.validate()?;
+            def.check_engine_key()?;
             if store.catalog.tables.iter().any(|e| e.def.name == def.name) {
                 return Err(Error::TableExists { name: def.name });
             }

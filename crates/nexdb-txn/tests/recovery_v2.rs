@@ -54,7 +54,7 @@ fn def(id: u32) -> TableDef {
         id: TableId::new(id),
         name: format!("t{id}"),
         columns: vec![col("k"), col("v")],
-        primary_key: ColumnId::ZERO,
+        primary_key: vec![ColumnId::ZERO],
         storage: Default::default(),
         evolution: Default::default(),
     }
@@ -476,7 +476,7 @@ fn lease_fixture() -> SimVfs {
     let input = |name: &str| TableDefInput {
         name: name.to_owned(),
         columns: def(0).columns,
-        primary_key: ColumnId::ZERO,
+        primary_key: vec![ColumnId::ZERO],
     };
     let (a, _) = e.create_table(input("a")).unwrap();
     let (b, _) = e.create_table(input("b")).unwrap();
@@ -720,7 +720,7 @@ fn replay_leaves_no_superseded_versions() {
     let input = TableDefInput {
         name: "a".to_owned(),
         columns: def(0).columns,
-        primary_key: ColumnId::ZERO,
+        primary_key: vec![ColumnId::ZERO],
     };
     let (a, _) = e.create_table(input).unwrap();
     let mut tx = e.begin();
@@ -1042,7 +1042,7 @@ fn current_database(seed: u64) -> SimVfs {
     e.create_table(TableDefInput {
         name: "t".to_owned(),
         columns: def(0).columns,
-        primary_key: ColumnId::ZERO,
+        primary_key: vec![ColumnId::ZERO],
     })
     .unwrap();
     for k in 0..4 {
@@ -1154,7 +1154,7 @@ fn reopen_equals_the_model_across_checkpoints_and_crashes() {
         let input = |name: &str| TableDefInput {
             name: name.to_owned(),
             columns: def(0).columns,
-            primary_key: ColumnId::ZERO,
+            primary_key: vec![ColumnId::ZERO],
         };
         for name in ["a", "b", "c"] {
             e.create_table(input(name)).unwrap();

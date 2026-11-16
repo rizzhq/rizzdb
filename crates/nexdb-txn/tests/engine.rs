@@ -30,7 +30,7 @@ fn kv(name: &str) -> TableDefInput {
                 nullable: true,
             },
         ],
-        primary_key: ColumnId::ZERO,
+        primary_key: vec![ColumnId::ZERO],
     }
 }
 
@@ -114,11 +114,19 @@ fn create_table_rules() {
         })
     );
     let mut bad = kv("kv");
-    bad.primary_key = ColumnId::new(1);
+    bad.primary_key = vec![ColumnId::new(1)];
     assert!(
         matches!(e.create_table(bad), Err(Error::InvalidSchema { .. })),
         "validation before name check"
     );
+    // Phase 22 item 7a: a composite key is a valid schema, refused by the engine until 7d.
+    let mut composite = kv("composite");
+    composite.columns[1].nullable = false;
+    composite.primary_key = vec![ColumnId::ZERO, ColumnId::new(1)];
+    assert!(matches!(
+        e.create_table(composite),
+        Err(Error::Unsupported { message }) if message.contains("composite primary keys")
+    ));
     assert_eq!(
         e.visible_ts(),
         Timestamp::new(1),

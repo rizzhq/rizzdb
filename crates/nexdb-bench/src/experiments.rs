@@ -1994,7 +1994,7 @@ pub fn new_values(n: i64) -> ([Duration; 3], [Duration; 2]) {
         .create_table(TableDefInput {
             name: "t".to_owned(),
             columns: vec![col("k"), col("v")],
-            primary_key: ColumnId::ZERO,
+            primary_key: vec![ColumnId::ZERO],
         })
         .expect("table");
     let (index, _) = engine

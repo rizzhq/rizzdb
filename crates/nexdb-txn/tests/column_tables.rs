@@ -29,7 +29,7 @@ fn table(name: &str) -> TableDefInput {
                 nullable: true,
             },
         ],
-        primary_key: ColumnId::ZERO,
+        primary_key: vec![ColumnId::ZERO],
     }
 }
 
@@ -249,7 +249,7 @@ fn new_types_through_every_storage() {
                 nullable: true,
             },
         ],
-        primary_key: ColumnId::ZERO,
+        primary_key: vec![ColumnId::ZERO],
     };
     let day = |k: i32| Value::date_days(k - 100).unwrap();
     let row = |k: i32, cents: i64| {

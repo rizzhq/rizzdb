@@ -1099,7 +1099,7 @@ fn wrapper_state(at: u64, rows: u64) -> DurableState {
             data_type: DataType::Int64,
             nullable: false,
         }],
-        primary_key: ColumnId::ZERO,
+        primary_key: vec![ColumnId::ZERO],
         storage: Default::default(),
         evolution: Default::default(),
     };
@@ -1355,7 +1355,7 @@ fn valid_state(rows: u64) -> DurableState {
             data_type: DataType::Int64,
             nullable: false,
         }],
-        primary_key: ColumnId::ZERO,
+        primary_key: vec![ColumnId::ZERO],
         storage: Default::default(),
         evolution: Default::default(),
     };
@@ -1460,7 +1460,7 @@ fn holds_data_uses_the_segment_salt() {
             id: TableId::ZERO,
             name: "t".to_owned(),
             columns: vec![],
-            primary_key: ColumnId::ZERO,
+            primary_key: vec![ColumnId::ZERO],
             storage: Default::default(),
             evolution: Default::default(),
         }),

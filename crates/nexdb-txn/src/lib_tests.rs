@@ -17,7 +17,7 @@ fn engine_with_table(config: EngineConfig) -> Engine {
             data_type: DataType::Int64,
             nullable: false,
         }],
-        primary_key: ColumnId::ZERO,
+        primary_key: vec![ColumnId::ZERO],
     })
     .unwrap();
     e
@@ -167,7 +167,7 @@ fn kv_def() -> TableDef {
         id: TableId::ZERO,
         name: "t".to_owned(),
         columns: vec![col("k"), col("v")],
-        primary_key: ColumnId::ZERO,
+        primary_key: vec![ColumnId::ZERO],
         storage: Default::default(),
         evolution: Default::default(),
     }
@@ -486,7 +486,7 @@ fn waiting_during_a_concurrent_maintenance_round() {
             data_type: DataType::Int64,
             nullable: false,
         }],
-        primary_key: ColumnId::ZERO,
+        primary_key: vec![ColumnId::ZERO],
     })
     .unwrap();
     let (p, _) = e

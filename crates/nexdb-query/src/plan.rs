@@ -135,7 +135,7 @@ fn tighter(a: Bound<Value>, b: Bound<Value>, lower: bool) -> Bound<Value> {
 fn pk_range(def: &TableDef, conjuncts: &[(ColumnId, CmpOp, Value)]) -> Option<KeyRange> {
     let mut range = KeyRange::all();
     let mut any = false;
-    for (_, op, v) in conjuncts.iter().filter(|(c, _, _)| *c == def.primary_key) {
+    for (_, op, v) in conjuncts.iter().filter(|(c, _, _)| *c == def.key_column()) {
         any = true;
         let (lower, upper) = match op {
             CmpOp::Eq => (Bound::Included(v.clone()), Bound::Included(v.clone())),
@@ -154,7 +154,7 @@ fn pk_range(def: &TableDef, conjuncts: &[(ColumnId, CmpOp, Value)]) -> Option<Ke
 fn row_scan(def: &TableDef, conjuncts: &[(ColumnId, CmpOp, Value)]) -> Scan {
     if let Some((_, _, key)) = conjuncts
         .iter()
-        .find(|(c, op, _)| *c == def.primary_key && *op == CmpOp::Eq)
+        .find(|(c, op, _)| *c == def.key_column() && *op == CmpOp::Eq)
     {
         return Scan::RowPoint { key: key.clone() };
     }

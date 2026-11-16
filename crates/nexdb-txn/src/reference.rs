@@ -131,7 +131,7 @@ impl Versions {
         let key = chain
             .front()
             .and_then(|v| v.row.as_ref())
-            .map(|r| def.key_of(r).clone());
+            .map(|r| def.key_value(r).clone());
         stats.versions_removed += n;
         // A `VecDeque`: removing the prefix does not move the kept tail (review of items
         // 6b–10, finding 5).
@@ -168,7 +168,7 @@ impl Versions {
             .and_then(VecDeque::back)
             .and_then(|v| v.row.as_ref());
         // The engine's bookkeeping of the superseded version (Phase 13a, `Applied::prev`).
-        let expected = live.map(|old| (size(Some(old)), def.key_of(old)));
+        let expected = live.map(|old| (size(Some(old)), def.key_value(old)));
         assert_eq!(
             prev.map(|p| (u64::from(p.len), p.key)),
             expected,
@@ -184,7 +184,7 @@ impl Versions {
                 m.row_id
             ),
             (MutationOp::Put(row), Some(old)) => assert!(
-                def.key_of(row) == def.key_of(old),
+                def.key_value(row) == def.key_value(old),
                 "engine bug: table {} update of {:?} changes its key",
                 def.id,
                 m.row_id
@@ -196,7 +196,7 @@ impl Versions {
                     def.id,
                     m.row_id
                 );
-                let key = def.key_of(row);
+                let key = def.key_value(row);
                 let owner = self.keys.get(key).into_iter().flatten().find(|id| {
                     self.rows
                         .get(id)
@@ -322,7 +322,7 @@ impl RefAuthority {
     pub(crate) fn load_row(&self, id: RowId, commit_ts: Timestamp, row: Row) -> bool {
         let mut guard = self.locks.write(&self.versions, LockClass::Authority);
         let v = &mut **guard;
-        let key = self.def.key_of(&row);
+        let key = self.def.key_value(&row);
         if v.rows.contains_key(&id) || v.owner(v.applied_through, key).0.is_some() {
             return false;
         }
@@ -358,7 +358,7 @@ impl RefAuthority {
                 .map(|m| {
                     let old = v.rows.get(&m.row_id)?.back()?.row.as_ref()?;
                     let len = u32::try_from(size(Some(old))).expect("row length fits u32");
-                    Some((len, self.def.key_of(old).clone()))
+                    Some((len, self.def.key_value(old).clone()))
                 })
                 .collect()
         };
@@ -589,7 +589,7 @@ impl ApplySink for RefAuthority {
             }
             let row = match &m.op {
                 MutationOp::Put(row) => {
-                    let key = self.def.key_of(row).clone();
+                    let key = self.def.key_value(row).clone();
                     v.keys.entry(key).or_default().insert(m.row_id);
                     Some(row.clone())
                 }
@@ -835,7 +835,7 @@ mod tests {
             id: TableId::ZERO,
             name: "t".to_owned(),
             columns: vec![col("k"), col("v")],
-            primary_key: ColumnId::ZERO,
+            primary_key: vec![ColumnId::ZERO],
             storage: Default::default(),
             evolution: Default::default(),
         }
@@ -1148,7 +1148,7 @@ mod tests {
                 data_type: DataType::Int64,
                 nullable: false,
             }],
-            primary_key: ColumnId::ZERO,
+            primary_key: vec![ColumnId::ZERO],
             storage: Default::default(),
             evolution: Default::default(),
         };

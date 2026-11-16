@@ -51,7 +51,7 @@ fn def(id: u32) -> TableDef {
                 nullable: false,
             },
         ],
-        primary_key: ColumnId::ZERO,
+        primary_key: vec![ColumnId::ZERO],
         storage: Default::default(),
         evolution: Default::default(),
     }

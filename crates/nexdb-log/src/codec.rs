@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use nexdb_core::{
     CatalogVersion, ColumnDef, ColumnId, DataType, Date, Decimal, F64, IndexDef, IndexId, Json,
-    ProjectionDef, ProjectionId, Row, RowId, SchemaChange, TableDef, TableId, TableStorage,
-    Timestamp, TimestampMicros, TxnId, Value,
+    MAX_KEY_COLUMNS, ProjectionDef, ProjectionId, Row, RowId, SchemaChange, TableDef, TableId,
+    TableStorage, Timestamp, TimestampMicros, TxnId, Value,
 };
 
 use crate::record::{CatalogChange, CatalogRecord, CommitRecord, MutationOp, Record, RowMutation};
@@ -481,7 +481,12 @@ fn storage_tag(storage: TableStorage) -> u8 {
 }
 
 /// Encodes a table definition (without its storage kind, which only a version 2 catalog
-/// record carries).
+/// record carries). Phase 22 (ADR 0025): the primary key is `key_count: u8` (1–16), then the
+/// key column ids (`u16` each).
+///
+/// # Panics
+///
+/// Panics for a key of more than 255 columns (a validated definition has at most 16).
 pub fn put_table_def(w: &mut Writer, def: &TableDef) {
     w.u32(def.id.get());
     w.str(&def.name);
@@ -491,7 +496,10 @@ pub fn put_table_def(w: &mut Writer, def: &TableDef) {
         put_data_type(w, c.data_type);
         w.u8(u8::from(c.nullable));
     }
-    w.u16(def.primary_key.get());
+    w.u8(u8::try_from(def.primary_key.len()).expect("a validated key has at most 16 columns"));
+    for c in &def.primary_key {
+        w.u16(c.get());
+    }
 }
 
 /// Decodes a table definition (structure only; validation is the caller's).
@@ -509,11 +517,18 @@ pub fn get_table_def(r: &mut Reader<'_>) -> DecodeResult<TableDef> {
             nullable: r.bool()?,
         });
     }
+    let key_count = usize::from(r.u8()?);
+    if !(1..=MAX_KEY_COLUMNS).contains(&key_count) {
+        return Err(format!("primary key of {key_count} columns (1 to 16)"));
+    }
+    let primary_key = (0..key_count)
+        .map(|_| r.u16().map(ColumnId::new))
+        .collect::<DecodeResult<_>>()?;
     Ok(TableDef {
         id,
         name,
         columns,
-        primary_key: ColumnId::new(r.u16()?),
+        primary_key,
         storage: Default::default(),
         evolution: Default::default(),
     })
@@ -837,13 +852,13 @@ pub(crate) mod strategies {
             any::<u32>(),
             "[a-z]{0,6}",
             prop::collection::vec(column, 0..4),
-            any::<u16>(),
+            prop::collection::vec(any::<u16>().prop_map(ColumnId::new), 1..=MAX_KEY_COLUMNS),
         )
-            .prop_map(|(id, name, columns, pk)| TableDef {
+            .prop_map(|(id, name, columns, primary_key)| TableDef {
                 id: TableId::new(id),
                 name,
                 columns,
-                primary_key: ColumnId::new(pk),
+                primary_key,
                 storage: Default::default(),
                 evolution: Default::default(),
             })
@@ -1068,7 +1083,7 @@ mod tests {
                 id: TableId::ZERO,
                 name: "t".to_owned(),
                 columns: vec![],
-                primary_key: ColumnId::ZERO,
+                primary_key: vec![ColumnId::ZERO],
                 storage: Default::default(),
                 evolution: Default::default(),
             }),
@@ -1210,7 +1225,7 @@ mod tests {
                     data_type: DataType::Json,
                     nullable: true,
                 }],
-                primary_key: ColumnId::ZERO,
+                primary_key: vec![ColumnId::ZERO],
                 storage: Default::default(),
                 evolution: Default::default(),
             }),
@@ -1220,9 +1235,65 @@ mod tests {
         expected.extend_from_slice(&1u64.to_le_bytes());
         expected.push(0);
         expected.extend_from_slice(&[
-            0, 0, 0, 0, 1, 0, 0, 0, b't', 1, 0, 0, 0, 1, 0, 0, 0, b'k', 4, 1, 0, 0,
+            0, 0, 0, 0, 1, 0, 0, 0, b't', 1, 0, 0, 0, 1, 0, 0, 0, b'k', 4, 1, 1, 0, 0,
         ]);
         assert_eq!(encode_record(&catalog), expected);
+    }
+
+    /// Phase 22 item 7a (ADR 0025): a `CreateTable` with a composite key of new types encodes
+    /// `key_count: u8`, then the key column ids (`u16` each), in key order; a key count of 0
+    /// or above 16 is a decode error.
+    #[test]
+    fn composite_key_create_table_golden_bytes() {
+        let column = |name: &str, data_type| ColumnDef {
+            name: name.to_owned(),
+            data_type,
+            nullable: false,
+        };
+        let def = TableDef {
+            id: TableId::new(1),
+            name: "l".to_owned(),
+            columns: vec![
+                column("d", DataType::Date),
+                column("p", DataType::decimal(12, 2).unwrap()),
+                column("n", DataType::Int64),
+            ],
+            primary_key: vec![ColumnId::new(2), ColumnId::ZERO, ColumnId::new(1)],
+            storage: Default::default(),
+            evolution: Default::default(),
+        };
+        assert_eq!(def.validate(), Ok(()));
+        let catalog = Record::Catalog(CatalogRecord {
+            commit_ts: Timestamp::new(1),
+            catalog_version: CatalogVersion::new(2),
+            change: CatalogChange::CreateTable(def.clone()),
+        });
+        let mut expected = vec![3, 2, 1];
+        expected.extend_from_slice(&1u64.to_le_bytes());
+        expected.extend_from_slice(&2u64.to_le_bytes());
+        expected.push(0);
+        let table = [
+            1, 0, 0, 0, 1, 0, 0, 0, b'l', 3, 0, 0, 0, // id, name, column count
+            1, 0, 0, 0, b'd', 6, 0, // d Date NOT NULL
+            1, 0, 0, 0, b'p', 5, 12, 2, 0, // p Decimal(12, 2) NOT NULL
+            1, 0, 0, 0, b'n', 0, 0, // n Int64 NOT NULL
+            3, 2, 0, 0, 0, 1, 0, // key (n, d, p)
+        ];
+        expected.extend_from_slice(&table);
+        assert_eq!(encode_record(&catalog), expected);
+        assert_eq!(decode_record(&expected, FORMAT_VERSION), Ok(catalog));
+        let key_at = expected.len() - 7;
+        for bad in [0u8, 17] {
+            let mut bytes = expected[..key_at].to_vec();
+            bytes.push(bad);
+            bytes.extend(std::iter::repeat_n(0u8, 2 * usize::from(bad)));
+            assert!(
+                decode_record(&bytes, FORMAT_VERSION)
+                    .unwrap_err()
+                    .contains(&format!("primary key of {bad} columns")),
+                "{bad}"
+            );
+        }
     }
 
     /// Phase 16: `AlterTable` change tags 3 (add: table, column as in `put_table_def`,
@@ -1345,7 +1416,7 @@ mod tests {
                 data_type: DataType::Int64,
                 nullable: false,
             }],
-            primary_key: ColumnId::ZERO,
+            primary_key: vec![ColumnId::ZERO],
             storage,
             evolution: Default::default(),
         };

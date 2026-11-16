@@ -41,7 +41,7 @@ fn def() -> TableDef {
                 nullable: true,
             },
         ],
-        primary_key: ColumnId::ZERO,
+        primary_key: vec![ColumnId::ZERO],
         storage: TableStorage::Lsm,
         evolution: Default::default(),
     }

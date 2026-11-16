@@ -30,7 +30,7 @@ fn table(name: &str) -> TableDefInput {
     TableDefInput {
         name: name.to_owned(),
         columns: vec![col("k"), col("v")],
-        primary_key: ColumnId::ZERO,
+        primary_key: vec![ColumnId::ZERO],
     }
 }
 
@@ -109,7 +109,7 @@ fn an_idle_table_is_carried_forward() {
         id: idle,
         name: "idle".to_owned(),
         columns: table("idle").columns,
-        primary_key: ColumnId::ZERO,
+        primary_key: vec![ColumnId::ZERO],
         storage: Default::default(),
         evolution: Default::default(),
     };

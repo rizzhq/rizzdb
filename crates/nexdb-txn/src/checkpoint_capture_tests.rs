@@ -165,7 +165,7 @@ fn a_persist_mismatch_falls_back_to_rebuild_required_then_writes() {
         .create_table(TableDefInput {
             name: "t".to_owned(),
             columns: vec![col("k"), col("v")],
-            primary_key: ColumnId::ZERO,
+            primary_key: vec![ColumnId::ZERO],
         })
         .unwrap();
     let put = |k: i64| {

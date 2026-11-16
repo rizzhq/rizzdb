@@ -29,7 +29,7 @@ pub fn items_table() -> TableDefInput {
             col("value", DataType::Int64, true),
             col("payload", DataType::Json, true),
         ],
-        primary_key: ColumnId::ZERO,
+        primary_key: vec![ColumnId::ZERO],
     }
 }
 

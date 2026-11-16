@@ -249,7 +249,7 @@ fn product_def() -> TableDefInput {
     TableDefInput {
         name: "products".to_owned(),
         columns,
-        primary_key: ColumnId::ZERO,
+        primary_key: vec![ColumnId::ZERO],
     }
 }
 
@@ -257,7 +257,7 @@ fn simple_def(name: &str, columns: &[(&str, DataType)]) -> TableDefInput {
     TableDefInput {
         name: name.to_owned(),
         columns: columns.iter().map(|(n, t)| column(n, *t)).collect(),
-        primary_key: ColumnId::ZERO,
+        primary_key: vec![ColumnId::ZERO],
     }
 }
 

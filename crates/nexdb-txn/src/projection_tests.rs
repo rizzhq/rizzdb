@@ -33,7 +33,7 @@ fn engine(config: EngineConfig) -> Engine {
                 nullable: true,
             },
         ],
-        primary_key: ColumnId::ZERO,
+        primary_key: vec![ColumnId::ZERO],
     })
     .unwrap();
     e.create_projection("p", T, vec![ColumnId::ZERO, ColumnId::new(1)])
