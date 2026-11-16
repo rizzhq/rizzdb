@@ -14,8 +14,12 @@ use nexdb_core::{
 use crate::record::{CatalogChange, CatalogRecord, CommitRecord, MutationOp, Record, RowMutation};
 
 /// Record payload format version written by this binary (Phase 9 spec, "Payload"; format 3:
-/// Phase 22, ADR 0025). It is the payload format of WAL segment format 4.
-pub const FORMAT_VERSION: u8 = 3;
+/// Phase 22, ADR 0025; format 4: Phase 23, ADR 0029/0030). It is the payload format of WAL
+/// segment format 5.
+pub const FORMAT_VERSION: u8 = 4;
+/// The payload format of Phase 22 (WAL segment format 4): written only by the test fixtures,
+/// never read ([`decode_record`] refuses it, decision D2).
+pub const PAYLOAD_FORMAT_3: u8 = 3;
 /// The payload format before Phase 22 (WAL segment formats 2 and 3): written only by the test
 /// fixtures, never read ([`decode_record`] refuses it, decision D2).
 pub const PAYLOAD_FORMAT_2: u8 = 2;
@@ -706,8 +710,8 @@ pub(crate) fn encode_record_as(record: &Record, format: u8) -> Vec<u8> {
 
 /// Decodes a record payload of a segment in `expected_format`; the whole input must be
 /// consumed. A payload of the other format, or an unknown `kind_version`, is an error, and so
-/// is any format 1 (P0) or format 2 (before Phase 22) payload: they are no longer read (Phase
-/// 19 and Phase 22, decision D2).
+/// is any format 1 (P0), format 2 (before Phase 22) or format 3 (before Phase 23) payload: they
+/// are no longer read (Phases 19, 22 and 23, decision D2).
 pub fn decode_record(data: &[u8], expected_format: u8) -> DecodeResult<Record> {
     let mut r = Reader::new(data);
     let version = r.u8()?;
@@ -716,6 +720,9 @@ pub fn decode_record(data: &[u8], expected_format: u8) -> DecodeResult<Record> {
     }
     if version == PAYLOAD_FORMAT_2 || expected_format == PAYLOAD_FORMAT_2 {
         return Err("payload format 2 (before Phase 22) is no longer read".to_owned());
+    }
+    if version == PAYLOAD_FORMAT_3 || expected_format == PAYLOAD_FORMAT_3 {
+        return Err("payload format 3 (before Phase 23) is no longer read".to_owned());
     }
     if version != FORMAT_VERSION {
         return Err(format!("unknown format version {version}"));
@@ -1260,7 +1267,7 @@ mod tests {
                 op: MutationOp::Delete,
             }],
         });
-        let mut expected = vec![3, 1, 1];
+        let mut expected = vec![4, 1, 1];
         for n in [7u64, 8, 1] {
             expected.extend_from_slice(&n.to_le_bytes());
         }
@@ -1286,7 +1293,7 @@ mod tests {
                 evolution: Default::default(),
             }),
         });
-        let mut expected = vec![3, 2, 1];
+        let mut expected = vec![4, 2, 1];
         expected.extend_from_slice(&1u64.to_le_bytes());
         expected.extend_from_slice(&1u64.to_le_bytes());
         expected.push(0);
@@ -1324,7 +1331,7 @@ mod tests {
             catalog_version: CatalogVersion::new(2),
             change: CatalogChange::CreateTable(def.clone()),
         });
-        let mut expected = vec![3, 2, 1];
+        let mut expected = vec![4, 2, 1];
         expected.extend_from_slice(&1u64.to_le_bytes());
         expected.extend_from_slice(&2u64.to_le_bytes());
         expected.push(0);
@@ -1371,7 +1378,7 @@ mod tests {
             catalog_version: CatalogVersion::new(1),
             mutations: vec![stock],
         });
-        let mut head = vec![3, 1, 1];
+        let mut head = vec![4, 1, 1];
         for n in [7u64, 8, 1] {
             head.extend_from_slice(&n.to_le_bytes());
         }
@@ -1429,7 +1436,7 @@ mod tests {
             })
         };
         let head = |tag: u8| {
-            let mut v = vec![3, 2, 1];
+            let mut v = vec![4, 2, 1];
             v.extend_from_slice(&2u64.to_le_bytes());
             v.extend_from_slice(&3u64.to_le_bytes());
             v.push(tag);
@@ -1501,9 +1508,9 @@ mod tests {
                 .contains("unknown version 2 of record kind 1")
         );
         assert!(
-            decode_record(&[4, 1, 1], 4)
+            decode_record(&[5, 1, 1], 5)
                 .unwrap_err()
-                .contains("unknown format version 4")
+                .contains("unknown format version 5")
         );
         // Phase 22 (decision D2): payload format 2 is written by the fixtures only, never read.
         let v2 = encode_record_as(&commit, PAYLOAD_FORMAT_2);
@@ -1512,6 +1519,15 @@ mod tests {
             assert_eq!(
                 decode_record(&v2, expected_format),
                 Err("payload format 2 (before Phase 22) is no longer read".to_owned())
+            );
+        }
+        // Phase 23 (decision D2): payload format 3 likewise.
+        let v3 = encode_record_as(&commit, PAYLOAD_FORMAT_3);
+        assert_eq!(v3[..3], [PAYLOAD_FORMAT_3, KIND_COMMIT, KIND_VERSION]);
+        for expected_format in [PAYLOAD_FORMAT_3, FORMAT_VERSION] {
+            assert_eq!(
+                decode_record(&v3, expected_format),
+                Err("payload format 3 (before Phase 23) is no longer read".to_owned())
             );
         }
     }

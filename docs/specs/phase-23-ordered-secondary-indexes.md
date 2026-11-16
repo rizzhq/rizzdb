@@ -739,8 +739,8 @@ item is meant to stay within about 500 changed lines, mechanical renames counted
 
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
-| 0 | Bench: suite `indexes` (reads + `eshop --rate 180`), `history rows fetched/op` line; runs `p23-pre-1..3` | Dry run of the suite; the line in a developer-VM run; pre runs in the bucket | Phase 22 closed | Implemented (note 1; pre runs pending) | |
-| 1 | Format generation: `MANIFEST_V4_MAGIC`, `SEGMENT_FORMAT = 5`, `FORMAT_VERSION = 4`, refusal of v3 manifests and format 4 segments; fixtures | Format-gate tests; nothing deleted on refusal; full DoD | 0 | Pending | |
+| 0 | Bench: suite `indexes` (reads + `eshop --rate 180`), `history rows fetched/op` line; runs `p23-pre-1..3` | Dry run of the suite; the line in a developer-VM run; pre runs in the bucket | Phase 22 closed | Implemented (note 1; pre runs pending) | `d999aa9` |
+| 1 | Format generation: `MANIFEST_V4_MAGIC`, `SEGMENT_FORMAT = 5`, `FORMAT_VERSION = 4`, refusal of v3 manifests and format 4 segments; fixtures | Format-gate tests; nothing deleted on refusal; full DoD | 0 | Implemented (note 2) | |
 | 2 | Index keys: `IndexColumn`, `Key::encode_index` / `encode_index_prefix` / `decode_index` with NULL and `Float64` components, `IndexKeyRange::from_values`; `DataType::is_ordered_index_type` | Exit 2 proptests; range tests | 1 | Pending | |
 | 3 | Schema and catalog: `IndexKind`, `IndexDef::validate`, catalog `ready`/`dropped`, version-filtered `indexes_of`/`projections_of`; codec for `CreateIndex` kinds, `DropIndex`, `DropProjection`, `IndexReady`; bitmap call sites through `bitmap_column()` (mechanical) | Schema and codec tests, goldens; full DoD | 1 | Pending | |
 | 4 | Write path on reference storage: `IndexDelta`, `Applied::index`, first-touch `old_entries` and `own_tuples`, `Prepared` deltas and prefixes; `ConflictTable` by `KeySpace`; probes; index conflicts; the `index_version` and completion-flag rules; `UniqueViolation`, `ConflictTarget::IndexKey`; **replay deltas** from `ResolvedRows` at the record's index set; the traits' **`index_added`, `index_dropped` and `index_probe`**, with the **reference index maps** (review round 2, finding 3). A `#[doc(hidden)]` `create_ordered_index_empty`: in the drained section it refuses a table whose row sequence was ever allocated (`ApplySink::sequence_allocated`, one atomic load, no scan: ADR 0019), then commits `CreateIndex` and `IndexReady` together with no build | Conflict-table unit tests; uniqueness, first-touch and index-version tests on reference storage; reopen after commits (replayed entries equal live ones); the empty check refuses a table after an aborted insert | 2, 3 | Pending | |
@@ -778,6 +778,16 @@ flag; 8: drops) lands its recovery rule and test in the same item (review round 
    (5 000 products, 5 s at 100 ops/s) showed both lines: history rows fetched mean 51.0, max
    282; history service p50 52 µs against 198 µs from the scheduled start (the paced client's
    wake-up delay).
+2. **Item 1.** `MANIFEST_V4_MAGIC` is written and read. A CRC-valid format 3 manifest is
+   `Unsupported` (`MANIFEST_V3_UNSUPPORTED`, "a database written before Phase 23"), and
+   `bootstrap` counts it as a database. WAL `SEGMENT_FORMAT = 5`; a format 4 segment that must
+   be read is refused (`FORMAT_4_UNSUPPORTED`), parses with record format 3, and after a format 5
+   segment is corruption, as every older format is. The legacy scan of a manifest-less
+   directory refuses format 4 segments holding data. Payload `FORMAT_VERSION = 4`;
+   `PAYLOAD_FORMAT_3` is written by the fixtures only and refused by `decode_record`. The
+   layouts are unchanged here: items 3 and 6b change the catalog records and the manifest's LSM
+   entry inside this generation. `recovery_v2.rs`'s format-gate test runs for both the Phase 22
+   and the Phase 23 generation (`refuses_older_generation`).
 
 ## Review log
 
