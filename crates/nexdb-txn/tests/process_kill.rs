@@ -354,7 +354,7 @@ fn process_kill(test_name: &str, storage: RowStorage) {
             "loaded representations: {:?}",
             report.derived_rebuilt
         );
-        let fallbacks = nexdb_txn::testing::content_fallbacks(report);
+        let fallbacks = nexdb_txn::testing::content_fallbacks(report, None);
         assert!(fallbacks.is_empty(), "rebuilt after a kill: {fallbacks:?}");
         loaded_runs += usize::from(!persisted.is_empty());
         let recovered = engine.visible_ts().get();

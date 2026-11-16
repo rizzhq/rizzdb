@@ -980,15 +980,15 @@ fn patch_fixture(vfs: &SimVfs, cfg: EngineConfig) -> (Engine, TableId, TableId) 
     (e, t, u)
 }
 
-/// Patches slot `slot` of rows `keys` of `t` to `v` in one commit.
-fn patch(e: &EngineInner, t: TableId, keys: std::ops::Range<i64>, slot: u16, v: i64) {
+/// Patches slot `slot` of rows `keys` of `t` to `v` in one commit; its commit timestamp.
+fn patch(e: &EngineInner, t: TableId, keys: std::ops::Range<i64>, slot: u16, v: i64) -> Timestamp {
     let mut tx = e.begin();
     for k in keys {
         let (id, _) = tx.get_by_pk(t, &[Value::Int64(k)]).unwrap().unwrap();
         tx.update_columns(t, id, &[(ColumnId::new(slot), Value::Int64(v))])
             .unwrap();
     }
-    tx.commit().unwrap();
+    tx.commit().unwrap().expect("a write commit")
 }
 
 /// Phase 22 item 8c (test plan, "loaded projection and index across patches the table also
@@ -1003,9 +1003,19 @@ fn loaded_representations_replay_patches_the_table_replays() {
         let (e, t, _u) = patch_fixture(&vfs, config(storage));
         attach(&e);
         e.checkpoint().unwrap();
-        patch(&e, t, 0..5, 1, 7); // the indexed and projected slot
+        let m = e.current_manifest();
+        let table_from = m.tables[&t].replay_from();
+        let rep_from = persisted(&e, KP)
+            .replay_from
+            .max(persisted(&e, KI).replay_from);
+        let first = patch(&e, t, 0..5, 1, 7); // the indexed and projected slot
         patch(&e, t, 3..9, 2, 9); // neither
         patch(&e, t, 4..6, 1, 6);
+        // Code review of items 8c and 8d, L7: every patch lies above both replay points.
+        assert!(
+            rep_from < first && table_from < first,
+            "{what}: {rep_from}, {table_from} < {first}"
+        );
         let model = rows(&e, t);
         drop(e);
         let e = Engine::open(shared(&vfs), config(storage)).unwrap();
@@ -1044,8 +1054,8 @@ fn derived_only_patches_keep_the_index_and_rebuild_the_projection() {
     let (e, t, u) = patch_fixture(&vfs, config(RowStorage::Lsm));
     attach(&e);
     e.checkpoint_flushing().unwrap();
-    patch(&e, t, 0..2, 1, 5); // names the indexed column
-    patch(&e, t, 2..4, 2, 8); // does not
+    let first = patch(&e, t, 0..2, 1, 5); // names the indexed column
+    let last = patch(&e, t, 2..4, 2, 8); // does not
     e.lsm_freeze(t).unwrap();
     e.lsm_freeze(u).unwrap();
     e.checkpoint().unwrap(); // the tables move above; the representations stay
@@ -1053,9 +1063,14 @@ fn derived_only_patches_keep_the_index_and_rebuild_the_projection() {
     let table_from = m.tables[&t].replay_from();
     let rep_from = persisted(&e, KP).replay_from;
     assert_eq!(persisted(&e, KI).replay_from, rep_from);
-    assert!(rep_from < table_from, "{rep_from} < {table_from}");
+    // Code review of items 8c and 8d, L7: both patches lie in the derived-only range.
+    assert!(
+        rep_from < first && last <= table_from,
+        "{rep_from} < {first} .. {last} <= {table_from}"
+    );
     let model = rows(&e, t);
     drop(e);
+    let recovered = nexdb_txn::testing::recovered_manifest(&shared(&vfs)).unwrap();
     let e = Engine::open(shared(&vfs), config(RowStorage::Lsm)).unwrap();
     let r = e.recovery_report().clone();
     assert_eq!(
@@ -1070,6 +1085,31 @@ fn derived_only_patches_keep_the_index_and_rebuild_the_projection() {
         reason.starts_with("replay error (record at ")
             && reason.ends_with("patch in derived replay"),
         "{reason}"
+    );
+    // M1: the rebuild is designed only against the manifest the recovery started from.
+    assert_eq!(
+        nexdb_txn::testing::content_fallbacks(&r, Some(&recovered)),
+        [],
+        "{reason}"
+    );
+    assert_eq!(nexdb_txn::testing::content_fallbacks(&r, None).len(), 1);
+    let mut outside = recovered.clone(); // the record no longer above the projection's point
+    if let Some(DerivedState::Persisted(entry)) = outside.manifest.derived.get_mut(&KP) {
+        entry.replay_from = table_from;
+    }
+    assert_eq!(
+        nexdb_txn::testing::content_fallbacks(&r, Some(&outside)).len(),
+        1
+    );
+    let at: u64 = reason["replay error (record at ".len()..]
+        .split_once(')')
+        .unwrap()
+        .0
+        .parse()
+        .unwrap();
+    assert!(
+        rep_from.get() < at && at <= table_from.get(),
+        "{rep_from} < {at} <= {table_from}"
     );
     check(&e, t, None, Some(I), &model, "loaded index");
     attach(&e); // the projection is rebuilt through the handover

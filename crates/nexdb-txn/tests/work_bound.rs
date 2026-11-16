@@ -771,39 +771,57 @@ fn ddl_holds_are_bounded() {
 
 /// Phase 22 (test plan, "Work bound"): `update_columns` reads its row once — one hold of the
 /// table's lock walking one item — however many slots it changes, and a second call on the
-/// same row reads the transaction's own write (no hold).
+/// same row reads the transaction's own write (no hold); on all three storages, an LSM read
+/// counted as its one root load (code review
+/// of items 8c and 8d, L5).
 #[test]
 fn update_columns_reads_once_per_call() {
-    let config = EngineConfig {
-        lock_stats: true,
-        row_storage: nexdb_txn::RowStorage::Reference,
-        ..EngineConfig::default()
-    };
-    let e = Engine::create(Arc::new(SimVfs::new(5)), config).unwrap();
-    e.create_table(items()).unwrap();
-    let mut tx = e.begin();
-    let ids: Vec<RowId> = (0..100).map(|k| tx.insert(T, row(k, 0)).unwrap()).collect();
-    tx.commit().unwrap();
-    let authority = |e: &Engine| {
-        let stats: BTreeMap<LockClass, LockStatsSnapshot> = e.lock_stats().into_iter().collect();
-        stats[&LockClass::Authority].clone()
-    };
-    let mut tx = e.begin();
-    e.reset_maxima();
-    let before = authority(&e).count;
-    let changes = [
-        (ColumnId::new(1), Value::Int64(3)),
-        (ColumnId::new(2), Value::Int64(4)),
-    ];
-    tx.update_columns(T, ids[50], &changes).unwrap();
-    let after = authority(&e);
-    assert_eq!(after.count - before, 1, "one read of the row");
-    assert_eq!(after.max_work, 1, "of one item");
-    tx.update_columns(T, ids[50], &changes[..1]).unwrap();
-    assert_eq!(
-        authority(&e).count,
-        after.count,
-        "the own write is read without a hold"
-    );
-    tx.commit().unwrap();
+    for storage in [
+        nexdb_txn::RowStorage::Reference,
+        nexdb_txn::RowStorage::Lsm,
+        nexdb_txn::RowStorage::Column,
+    ] {
+        let config = EngineConfig {
+            lock_stats: true,
+            row_storage: storage,
+            ..EngineConfig::default()
+        };
+        let e = Engine::create(Arc::new(SimVfs::new(5)), config).unwrap();
+        e.create_table(items()).unwrap();
+        let mut tx = e.begin();
+        let ids: Vec<RowId> = (0..100).map(|k| tx.insert(T, row(k, 0)).unwrap()).collect();
+        tx.commit().unwrap();
+        // A reference read holds the authority's lock; an LSM (or column-primary) read loads
+        // the root once (the `Lsm` class, no work).
+        let class = if storage == nexdb_txn::RowStorage::Reference {
+            LockClass::Authority
+        } else {
+            LockClass::Lsm
+        };
+        let authority = |e: &Engine| {
+            let stats: BTreeMap<LockClass, LockStatsSnapshot> =
+                e.lock_stats().into_iter().collect();
+            stats[&class].clone()
+        };
+        let mut tx = e.begin();
+        e.reset_maxima();
+        let before = authority(&e).count;
+        let changes = [
+            (ColumnId::new(1), Value::Int64(3)),
+            (ColumnId::new(2), Value::Int64(4)),
+        ];
+        tx.update_columns(T, ids[50], &changes).unwrap();
+        let after = authority(&e);
+        assert_eq!(after.count - before, 1, "{storage:?}: one read of the row");
+        if storage == nexdb_txn::RowStorage::Reference {
+            assert_eq!(after.max_work, 1, "of one item");
+        }
+        tx.update_columns(T, ids[50], &changes[..1]).unwrap();
+        assert_eq!(
+            authority(&e).count,
+            after.count,
+            "{storage:?}: the own write is read without a hold"
+        );
+        tx.commit().unwrap();
+    }
 }
