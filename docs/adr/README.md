@@ -39,6 +39,8 @@ never rewritten. To change a decision, write a new ADR and mark the old one as s
 | [0026](0026-decimal-date-timestamp-and-one-type-dispatch.md) | Decimal, date and timestamp types, and one type-dispatch point | Accepted (Phase 22) |
 | [0027](0027-partial-column-update-records.md) | Partial-column update records | Accepted (Phase 22) |
 | [0028](0028-counting-allocator-for-nexdb-memory.md) | A counting allocator for `nexdb-memory` | Accepted (Phase 22) |
+| [0029](0029-ordered-secondary-indexes-as-table-trees.md) | Ordered secondary indexes as trees of the table | Proposed (Phase 23 draft) |
+| [0030](0030-online-index-build-and-representation-drops.md) | Online index build, and dropping indexes and projections | Proposed (Phase 23 draft) |
 
 ## Reviews
 
