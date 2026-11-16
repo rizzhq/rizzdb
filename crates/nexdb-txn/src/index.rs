@@ -942,6 +942,7 @@ impl IndexWriter {
     /// from the record, so it needs no after-image (`images[i]` may be `None`: a record
     /// replayed only for derived components).
     fn replay_exact(&mut self, c: &CommitRecord, images: &[Option<Row>]) -> Result<()> {
+        debug_assert_eq!(images.len(), c.mutations.len(), "one image per mutation");
         let table = self.table;
         let mut first = true;
         for (m, image) in c
@@ -1483,6 +1484,7 @@ impl SyncWriter for IndexWriter {
         let Record::Commit(c) = record else {
             return;
         };
+        debug_assert_eq!(images.len(), c.mutations.len(), "one image per mutation");
         let ts = c.commit_ts;
         let mut first = true;
         let table = self.table;

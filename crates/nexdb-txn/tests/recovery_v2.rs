@@ -20,7 +20,8 @@ use std::sync::Arc;
 
 use nexdb_core::{
     CatalogVersion, ColumnDef, ColumnId, DataType, Error, IndexDef, IndexId, ProjectionDef,
-    ProjectionId, Row, RowId, TableDef, TableDefInput, TableId, Timestamp, TxnId, Value,
+    ProjectionId, Row, RowId, TableDef, TableDefInput, TableId, TableStorage, Timestamp, TxnId,
+    Value,
 };
 use nexdb_log::checkpoint::{manifest_name, newest_valid_manifest};
 use nexdb_log::codec::FORMAT_1;
@@ -642,6 +643,72 @@ fn engine_replay_applies_patches() {
             reason.contains(expected) && reason.ends_with(&rule),
             "{reason}"
         );
+    }
+}
+
+/// Review of items 8–9 (gap b): on LSM and column-primary tables (created by the WAL, every
+/// record replayed), a patch whose `base_ts` names another version and a patch of a missing
+/// row are row-level violations: `Fail` gives `WalCorrupted` with the log state's rule,
+/// `StopBefore` stops before the record and loses exactly it; a valid patch replays.
+#[test]
+fn lsm_replay_checks_patch_bases_under_both_policies() {
+    for storage in [TableStorage::Lsm, TableStorage::Column] {
+        let lsm = TableDef { storage, ..def(0) };
+        let base = vec![
+            catalog(1, 1, CatalogChange::CreateTable(lsm)),
+            commit(2, 1, vec![put(0, 0, 0, 0), put(0, 1, 1, 0)]),
+            commit(3, 1, vec![put(0, 0, 0, 5)]),
+        ];
+        let patch = |seq, base_ts| RowMutation {
+            table: t(0),
+            row_id: rid(seq),
+            op: MutationOp::Patch {
+                base_ts: Timestamp::new(base_ts),
+                slots: vec![(ColumnId::new(1), Value::Int64(9))],
+            },
+        };
+        let config = |policy| EngineConfig {
+            row_storage: if storage == TableStorage::Lsm {
+                nexdb_txn::RowStorage::Lsm
+            } else {
+                nexdb_txn::RowStorage::Column
+            },
+            ..config(policy, &[])
+        };
+        let with = |m: RowMutation| {
+            let mut records = base.clone();
+            records.push(commit(4, 1, vec![m]));
+            records
+        };
+        // Valid: row 0's live version is at 3, row 1's at 2.
+        let records = with(patch(0, 3));
+        let vfs = fixture(&FixtureBuilder::new(records.clone()), 1);
+        let e = Engine::open(shared(&vfs), config(InvalidRecordPolicy::Fail)).unwrap();
+        assert_eq!(state(&e), model(&records, 4), "{storage:?}");
+        drop(e);
+        for (bad, expected) in [
+            (
+                patch(0, 2),
+                "patch of another version (base_ts 2, live version at 3)",
+            ),
+            (patch(7, 2), "patch of a missing row"),
+        ] {
+            let records = with(bad);
+            let rule = model(&records, 3).validate(&records[3]).unwrap_err();
+            assert!(rule.ends_with(expected), "{rule}");
+            let vfs = fixture(&FixtureBuilder::new(records.clone()), 1);
+            let reason = wal_corrupted(Engine::open(
+                shared(&vfs),
+                config(InvalidRecordPolicy::Fail),
+            ));
+            assert!(reason.ends_with(&rule), "{storage:?}: {reason}");
+            let vfs = fixture(&FixtureBuilder::new(records.clone()), 1);
+            let e = Engine::open(shared(&vfs), config(InvalidRecordPolicy::StopBefore)).unwrap();
+            assert_eq!(state(&e), model(&records, 3), "{storage:?}: {expected}");
+            let truncated = e.recovery_report().truncated.clone().unwrap();
+            assert_eq!(truncated.first_lost, Timestamp::new(4));
+            assert_eq!(truncated.rule, rule);
+        }
     }
 }
 

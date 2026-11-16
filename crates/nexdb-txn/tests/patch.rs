@@ -268,7 +268,75 @@ fn patches_across_schema_changes() {
             all,
             "{storage:?}: reopened"
         );
-        assert_eq!(get(&e, t, ids[0]), Some(Row::new(want)));
+        assert_eq!(get(&e, t, ids[0]), Some(Row::new(want.clone())));
+        // Review of items 8–9 (gap a): a `DROP` of `b`, then patches of rows stored before it
+        // (row 1 untouched since the load, row 0 patched under both older shapes), a patch
+        // of the dropped slot refused, a reopen without a checkpoint.
+        e.drop_column(t, B).unwrap();
+        let mut tx = e.begin();
+        assert!(matches!(
+            tx.update_columns(t, ids[1], &[(B, Value::text("z"))]),
+            Err(Error::InvalidSchema { .. })
+        ));
+        tx.update_columns(t, ids[1], &[(C, int(11))]).unwrap();
+        tx.update_columns(t, ids[0], &[(A, int(4))]).unwrap();
+        tx.commit().unwrap();
+        want[1] = int(4);
+        want[2] = Value::Null;
+        assert_eq!(
+            get(&e, t, ids[0]),
+            Some(Row::new(want.clone())),
+            "{storage:?}"
+        );
+        let one = Row::new(vec![int(1), int(1), Value::Null, int(11), int(42)]);
+        assert_eq!(get(&e, t, ids[1]), Some(one.clone()), "{storage:?}");
+        let all = e.begin_read_only().scan(t).unwrap();
+        drop(e);
+        let e = Engine::open(Arc::new(vfs.clone()), config(storage)).unwrap();
+        assert_eq!(
+            e.begin_read_only().scan(t).unwrap(),
+            all,
+            "{storage:?}: reopened after the drop"
+        );
+        assert_eq!(get(&e, t, ids[1]), Some(one));
+    }
+}
+
+/// Review of items 8–9 (gap c): a patch conflicts with a concurrent delete of its row (either
+/// order), and a patch from a snapshot that still sees a row deleted since conflicts at
+/// commit.
+#[test]
+fn patches_conflict_with_deletes() {
+    for storage in STORAGES {
+        let vfs = SimVfs::new(10);
+        let (e, t, ids) = engine(&vfs, storage, 3);
+        let conflict = |id| {
+            Err(Error::WriteConflict {
+                table: t,
+                target: ConflictTarget::Row(id),
+            })
+        };
+        // A delete commits first: the concurrent patch conflicts.
+        let (mut del, mut pat) = (e.begin(), e.begin());
+        del.delete(t, ids[0]).unwrap();
+        pat.update_columns(t, ids[0], &[(C, int(1))]).unwrap();
+        del.commit().unwrap();
+        assert_eq!(pat.commit(), conflict(ids[0]), "{storage:?}");
+        // A patch commits first: the concurrent delete conflicts.
+        let (mut pat, mut del) = (e.begin(), e.begin());
+        pat.update_columns(t, ids[1], &[(C, int(2))]).unwrap();
+        del.delete(t, ids[1]).unwrap();
+        pat.commit().unwrap();
+        assert_eq!(del.commit(), conflict(ids[1]), "{storage:?}");
+        assert_eq!(get(&e, t, ids[1]), Some(row(1, 1, Some("x"), 2)));
+        // A stale snapshot: the row is deleted after it began, before the patch.
+        let mut stale = e.begin();
+        let mut del = e.begin();
+        del.delete(t, ids[2]).unwrap();
+        del.commit().unwrap();
+        stale.update_columns(t, ids[2], &[(A, int(9))]).unwrap();
+        assert_eq!(stale.commit(), conflict(ids[2]), "{storage:?}");
+        assert_eq!(get(&e, t, ids[2]), None);
     }
 }
 
