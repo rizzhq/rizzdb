@@ -814,7 +814,7 @@ the implementation notes.
 | 8c | Loaded representations across patches: a loaded index replays derived-only patches (item 9's rule), a loaded projection is dropped and rebuilt at the first derived-only patch with its reason in the report | Recovery tests of the test plan (loaded and derived-only cases) | 9 | Implemented (note 47) | `582acf9` |
 | 8d | Crash-loop driver with patches, composite keys and the new types | Crash-loop campaign (exit 7) | 8c, 7d, 5b | Implemented (note 49; campaign local, 1 200 runs) | `ed02910` |
 | 10 | Model: `lines` table with composite key and new types, `UpdateColumns`, `ScanPrefix`, two-component `ScanRange`, new-type queries; `EngineTarget` operations | Model differential on three storages and `NEXDB_LSM_TINY` (exit 7) | 5b, 7d, 8c | Implemented (note 51) | `213074c` |
-| 11 | E-shop: `order_lines` keyed `(order_id, line)` (no `id`), `update_columns` in checkout and price_stock, `Decimal`/`Timestamp`/`Date` columns through `DataType::decimal` etc., `EMULATIONS` updated, analytics CSV in cents and day numbers, checksum by units | Exit 5 (`EMULATIONS`); `check_stock` passes; analytics checksums equal a pre-phase run on the developer VM at a small size | 5b, 7d, 8b2, 9 | Pending | |
+| 11 | E-shop: `order_lines` keyed `(order_id, line)` (no `id`), `update_columns` in checkout and price_stock, `Decimal`/`Timestamp`/`Date` columns through `DataType::decimal` etc., `EMULATIONS` updated, analytics CSV in cents and day numbers, checksum by units | Exit 5 (`EMULATIONS`); `check_stock` passes; analytics checksums equal a pre-phase run on the developer VM at a small size | 5b, 7d, 8b2, 9 | Implemented (note 52) | |
 | 12 | Measurement: runs `p22-post-1..3`; `docs/experiments/phase-22-results.md` | Exits 5, 6 and 8 met, or the miss recorded and taken back to design | 8d, 10, 11 | Pending | |
 
 The table is in dependency order (item 9 before 8c, because loaded indexes replay patches
@@ -1283,6 +1283,23 @@ Clarifications made during implementation (added by implementation commits).
   and `lines_queries_match_the_reference_on_every_storage` (`nexdb-query` differential, every
   access path, 200 per storage), both also under `NEXDB_LSM_TINY`; the model's
   `tuple_ranges_equal_encoded_ranges` checks the tuple ranges against the encoded ones.
+- **Item 11.** (52) The e-shop (`crates/nexdb-bench/src/eshop.rs`) on the new keys, types and
+  patches: `order_lines` is `(order_id, line, product, category, qty, price, amount, day)`
+  keyed `(order_id, line)` (no `id`); `products.price`, `order_lines.price` and `amount`, and
+  `orders.total` are `Decimal(14, 2)` in cents; `orders.created` and `carts.updated` are
+  `Timestamp`s (the synthetic clock's milliseconds × 1 000); `order_lines.day` is a `Date`.
+  Checkout decrements stock with `update_columns` of the stock slot (the emptied cart stays a
+  whole-row update, as the WAL estimate assumes); price_stock patches `stock`, or `price` and
+  `price_band`. `EMULATIONS` keeps only facet, history and analytics (asserted by the smoke
+  test). `eshop-analytics` loads the same generated lines (three per order, `line = id −
+  3 × order_id`) and writes the same CSV (integer cents and day numbers, the `id` column kept,
+  so DuckDB's SQL is unchanged); the queries filter on a `Date` literal and the checksums take
+  the decimal sums' units. Developer VM, `release-checked`: `eshop-analytics --lines 200000`
+  gives the same checksums as before the item (16 101 130 273, 938 248 270 063,
+  20 007 985 852) and a byte-identical CSV; `eshop --products 5000 --seconds 5` gives
+  `wal bytes/commit: 177` (501 at item 0, the same command: ≈ 0.35 ×, the estimate's ratio)
+  and `facet dirty inserts: [0, 0, 0, 0, 0, 228]` (only `price_band` is patched). `check_stock`
+  passes in the smoke test.
 
 ## Review log
 

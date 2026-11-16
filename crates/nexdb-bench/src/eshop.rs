@@ -19,13 +19,10 @@ use crate::experiments::percentile;
 
 /// Operations the P1 API cannot express directly, and how the workload emulates them (Phase 18
 /// spec, "Operations and mix"; exit criterion 7).
+///
+/// Phase 22: checkout and price_stock need none (order lines keyed `(order_id, line)`, stock and
+/// price changes through `Txn::update_columns`).
 pub const EMULATIONS: &[(&str, &str)] = &[
-    (
-        "checkout",
-        "composite key (order, line) as order * 8 + line; stock decrement rewrites the whole \
-         product row (no partial update)",
-    ),
-    ("price_stock", "full-row update of the product"),
     (
         "facet",
         "no filtered facet counts and no index intersection: one index lookup on the more \
@@ -37,7 +34,7 @@ pub const EMULATIONS: &[(&str, &str)] = &[
     ),
     (
         "analytics",
-        "no expressions in aggregates: SUM over a stored amount = qty * price_cents column",
+        "no expressions in aggregates: SUM over a stored amount = qty * price column",
     ),
 ];
 
@@ -46,8 +43,6 @@ const DAY_MS: i64 = 86_400_000;
 /// The synthetic "now" at load time: day 20 000 (2024-10-04), so initial orders span the 30
 /// days before it.
 const BASE_MS: i64 = 20_000 * DAY_MS;
-/// Lines per order key slot (`order * LINE_SLOTS + line`).
-const LINE_SLOTS: i64 = 8;
 /// Checkout retries after a conflict.
 const RETRIES: usize = 5;
 
@@ -228,6 +223,38 @@ fn column(name: &str, data_type: DataType) -> ColumnDef {
     }
 }
 
+/// Phase 22: prices and amounts, in units of cents.
+fn money_type() -> DataType {
+    DataType::decimal(14, 2).expect("a valid decimal type")
+}
+
+/// A price or amount of `cents` units.
+fn money(cents: i64) -> Value {
+    Value::decimal(cents, 2).expect("cents fit Decimal(14, 2)")
+}
+
+/// The synthetic clock's `ms` as a `Timestamp`.
+fn at(ms: i64) -> Value {
+    Value::timestamp_micros(ms * 1_000).expect("a timestamp in range")
+}
+
+/// Day number `day` as a `Date`.
+fn date(day: i64) -> Value {
+    Value::date_days(i32::try_from(day).expect("day fits i32")).expect("a date in range")
+}
+
+/// The integer units of an `Int64`, a decimal (cents), a `Date` (days) or a `Timestamp`
+/// (microseconds).
+fn units(v: &Value) -> i64 {
+    match v {
+        Value::Int64(v) => *v,
+        Value::Decimal(d) => d.units(),
+        Value::Date(d) => i64::from(d.days()),
+        Value::Timestamp(t) => t.micros(),
+        other => panic!("expected an integer-valued column, got {other:?}"),
+    }
+}
+
 fn product_def() -> TableDefInput {
     let mut columns = vec![
         column("id", DataType::Int64),
@@ -236,7 +263,7 @@ fn product_def() -> TableDefInput {
         column("color", DataType::Int64),
         column("size", DataType::Int64),
         column("material", DataType::Int64),
-        column("price_cents", DataType::Int64),
+        column("price", money_type()),
         column("price_band", DataType::Int64),
         column("stock", DataType::Int64),
         column("rating", DataType::Int64),
@@ -284,7 +311,7 @@ fn product_row(id: i64, brand: i64, category: i64, rng: &mut impl Rng) -> (Row, 
         Value::Int64(rng.random_range(0..20)),
         Value::Int64(rng.random_range(0..12)),
         Value::Int64(rng.random_range(0..30)),
-        Value::Int64(price),
+        money(price),
         Value::Int64(price_band(price)),
         Value::Int64(stock),
         Value::Int64(rng.random_range(0..50)),
@@ -336,25 +363,30 @@ fn order_row(id: i64, customer: i64, created: i64, total: i64) -> Row {
     Row::new(vec![
         Value::Int64(id),
         Value::Int64(customer),
-        Value::Int64(created),
+        at(created),
         Value::Int64(0),
-        Value::Int64(total),
+        money(total),
     ])
 }
 
-/// One order line: `(product, category, qty, price)`.
+/// One order line `(order, line)`: `(product, category, qty, price)`.
 fn line_row(order: i64, line: i64, item: (i64, i64, i64, i64), created: i64) -> Row {
     let (product, category, qty, price) = item;
     Row::new(vec![
-        Value::Int64(order * LINE_SLOTS + line),
         Value::Int64(order),
+        Value::Int64(line),
         Value::Int64(product),
         Value::Int64(category),
         Value::Int64(qty),
-        Value::Int64(price),
-        Value::Int64(qty * price),
-        Value::Int64(created / DAY_MS),
+        money(price),
+        money(qty * price),
+        date(created / DAY_MS),
     ])
+}
+
+/// The cart row of `cart` with `items`, updated at `ms`.
+fn cart_row(cart: i64, items: Value, ms: i64) -> Row {
+    Row::new(vec![Value::Int64(cart), items, at(ms)])
 }
 
 #[allow(clippy::cast_possible_truncation)]
@@ -384,21 +416,24 @@ fn load<I: Iterator<Item = Row>>(engine: &Engine, t: TableId, rows: I) {
     tx.commit().expect("load commit");
 }
 
-/// The `order_lines` definition (shared with `eshop-analytics`).
+/// The `order_lines` definition (shared with `eshop-analytics`), keyed `(order_id, line)`.
 pub fn lines_def() -> TableDefInput {
-    simple_def(
-        "order_lines",
-        &[
-            ("id", DataType::Int64),
-            ("order_id", DataType::Int64),
-            ("product", DataType::Int64),
-            ("category", DataType::Int64),
-            ("qty", DataType::Int64),
-            ("price_cents", DataType::Int64),
-            ("amount", DataType::Int64),
-            ("day", DataType::Int64),
-        ],
-    )
+    TableDefInput {
+        primary_key: vec![ColumnId::ZERO, ColumnId::new(1)],
+        ..simple_def(
+            "order_lines",
+            &[
+                ("order_id", DataType::Int64),
+                ("line", DataType::Int64),
+                ("product", DataType::Int64),
+                ("category", DataType::Int64),
+                ("qty", DataType::Int64),
+                ("price", money_type()),
+                ("amount", money_type()),
+                ("day", DataType::Date),
+            ],
+        )
+    }
 }
 
 /// Creates and loads the data set (`order_lines` must be in the engine's
@@ -438,7 +473,7 @@ pub fn setup(engine: &Engine, products: i64, seed: u64) -> Eshop {
             &[
                 ("id", DataType::Int64),
                 ("items", DataType::Json),
-                ("updated", DataType::Int64),
+                ("updated", DataType::Timestamp),
             ],
         ))
         .expect("carts");
@@ -448,9 +483,9 @@ pub fn setup(engine: &Engine, products: i64, seed: u64) -> Eshop {
             &[
                 ("id", DataType::Int64),
                 ("customer", DataType::Int64),
-                ("created", DataType::Int64),
+                ("created", DataType::Timestamp),
                 ("status", DataType::Int64),
-                ("total_cents", DataType::Int64),
+                ("total", money_type()),
             ],
         ))
         .expect("orders");
@@ -469,7 +504,7 @@ pub fn setup(engine: &Engine, products: i64, seed: u64) -> Eshop {
         category_count[category] += 1;
         #[allow(clippy::cast_possible_wrap)]
         let (row, stock) = product_row(id, brand as i64, category as i64, &mut rng);
-        prices.push(int(&row, p::PRICE));
+        prices.push(units(&row.values()[p::PRICE]));
         initial_stock.push(stock);
         #[allow(clippy::cast_possible_wrap)]
         categories.push(category as i64);
@@ -489,13 +524,7 @@ pub fn setup(engine: &Engine, products: i64, seed: u64) -> Eshop {
         }),
     );
     let carts: Vec<Row> = (0..n_carts)
-        .map(|id| {
-            Row::new(vec![
-                Value::Int64(id),
-                cart_items(&mut rng, &product_zipf),
-                Value::Int64(BASE_MS),
-            ])
-        })
+        .map(|id| cart_row(id, cart_items(&mut rng, &product_zipf), BASE_MS))
         .collect();
     load(engine, t_carts, carts.into_iter());
     // Initial orders over the 30 days before BASE_MS, three lines each. Their lines do not
@@ -586,11 +615,11 @@ fn is_conflict(e: &Error) -> bool {
 fn checkout(engine: &Engine, s: &Eshop, cart: i64, now_ms: i64) -> Outcome {
     for attempt in 0..=RETRIES {
         let mut tx = engine.begin();
-        let Some((cart_id, cart_row)) = tx.get_by_pk(s.carts, &[Value::Int64(cart)]).expect("cart")
+        let Some((cart_id, current)) = tx.get_by_pk(s.carts, &[Value::Int64(cart)]).expect("cart")
         else {
             return Outcome::Skipped;
         };
-        let items = parse_cart(&cart_row.values()[1]);
+        let items = parse_cart(&current.values()[1]);
         let mut sold = Vec::new();
         for (product, qty) in items {
             let (pid, row) = tx
@@ -601,11 +630,19 @@ fn checkout(engine: &Engine, s: &Eshop, cart: i64, now_ms: i64) -> Outcome {
             if stock < qty {
                 continue;
             }
-            let mut values = row.values().to_vec();
-            values[p::STOCK] = Value::Int64(stock - qty);
-            tx.update(s.products, pid, Row::new(values))
-                .expect("stock update");
-            sold.push((product, int(&row, p::CATEGORY), qty, int(&row, p::PRICE)));
+            // Phase 22: a patch of the stock slot (36 bytes logged, not the whole row).
+            tx.update_columns(
+                s.products,
+                pid,
+                &[(cid(p::STOCK), Value::Int64(stock - qty))],
+            )
+            .expect("stock update");
+            sold.push((
+                product,
+                int(&row, p::CATEGORY),
+                qty,
+                units(&row.values()[p::PRICE]),
+            ));
         }
         if sold.is_empty() {
             return Outcome::Skipped;
@@ -622,11 +659,7 @@ fn checkout(engine: &Engine, s: &Eshop, cart: i64, now_ms: i64) -> Outcome {
         tx.update(
             s.carts,
             cart_id,
-            Row::new(vec![
-                Value::Int64(cart),
-                Value::Json(Json::parse("[]").expect("json")),
-                Value::Int64(now_ms),
-            ]),
+            cart_row(cart, Value::Json(Json::parse("[]").expect("json")), now_ms),
         )
         .expect("cart");
         match tx.commit() {
@@ -646,11 +679,7 @@ fn update_cart(engine: &Engine, s: &Eshop, cart: i64, now_ms: i64, rng: &mut imp
         let Some((id, _)) = tx.get_by_pk(s.carts, &[Value::Int64(cart)]).expect("cart") else {
             return Outcome::Skipped;
         };
-        let row = Row::new(vec![
-            Value::Int64(cart),
-            cart_items(rng, &s.product_zipf),
-            Value::Int64(now_ms),
-        ]);
+        let row = cart_row(cart, cart_items(rng, &s.product_zipf), now_ms);
         tx.update(s.carts, id, row).expect("cart");
         match tx.commit() {
             Ok(_) if attempt == 0 => return Outcome::Done,
@@ -675,14 +704,16 @@ fn price_stock(engine: &Engine, s: &Eshop, rng: &mut impl Rng) -> Outcome {
             .get_by_pk(s.products, &[Value::Int64(product)])
             .expect("product")
             .expect("product exists");
-        let mut values = row.values().to_vec();
-        if restock {
-            values[p::STOCK] = Value::Int64(int(&row, p::STOCK) + add);
+        // Phase 22: a patch of the changed slots.
+        let changes = if restock {
+            vec![(cid(p::STOCK), Value::Int64(int(&row, p::STOCK) + add))]
         } else {
-            values[p::PRICE] = Value::Int64(price);
-            values[p::PRICE_BAND] = Value::Int64(price_band(price));
-        }
-        tx.update(s.products, id, Row::new(values))
+            vec![
+                (cid(p::PRICE), money(price)),
+                (cid(p::PRICE_BAND), Value::Int64(price_band(price))),
+            ]
+        };
+        tx.update_columns(s.products, id, &changes)
             .expect("product");
         match tx.commit() {
             Ok(_) => {
@@ -766,7 +797,7 @@ fn history(engine: &Engine, s: &Eshop, rng: &mut impl Rng) -> usize {
     let mut rows = tx
         .index_lookup(s.orders_by_customer, &Value::Int64(customer))
         .expect("history");
-    rows.sort_by_key(|(_, r)| std::cmp::Reverse(int(r, 2)));
+    rows.sort_by_key(|(_, r)| std::cmp::Reverse(units(&r.values()[2])));
     rows.truncate(20);
     rows.len()
 }
@@ -779,15 +810,22 @@ fn history(engine: &Engine, s: &Eshop, rng: &mut impl Rng) -> usize {
 pub fn revenue_since(engine: &Engine, from_day: i64) -> Vec<(i64, i64)> {
     let tx = engine.begin_read_only();
     let q = Query::table("order_lines")
-        .filter(col("day").ge(lit(from_day)))
+        .filter(col("day").ge(lit(date(from_day))))
         .group_by(["category"])
         .agg(sum("amount"));
     let result = nexdb_query::execute(&tx, &q).expect("analytics");
+    unit_rows(&result)
+}
+
+/// The rows of an analytics result as `(category, sum in cents)`, sorted (`-1` for an
+/// ungrouped sum): Phase 22 compares the decimal sums by their units.
+fn unit_rows(result: &nexdb_core::query::ResultSet) -> Vec<(i64, i64)> {
     let mut out: Vec<(i64, i64)> = result
         .to_rows()
         .into_iter()
-        .map(|r| match (&r[0], &r[1]) {
-            (Value::Int64(c), Value::Int64(s)) => (*c, *s),
+        .map(|r| match r.as_slice() {
+            [s] => (-1, units(s)),
+            [Value::Int64(c), s] => (*c, units(s)),
             other => panic!("analytics row {other:?}"),
         })
         .collect();
@@ -1113,7 +1151,7 @@ pub fn check_stock(engine: &Engine, s: &Eshop, first_workload_order: i64) -> usi
     let tx = engine.begin_read_only();
     let mut sold = vec![0_i64; s.initial_stock.len()];
     for (_, line) in tx.scan(s.lines).expect("lines") {
-        if int(&line, 1) >= first_workload_order {
+        if int(&line, 0) >= first_workload_order {
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             {
                 sold[int(&line, 2) as usize] += int(&line, 4);
@@ -1206,18 +1244,7 @@ pub fn config(base: nexdb_txn::EngineConfig) -> nexdb_txn::EngineConfig {
 pub fn analytics_queries(engine: &Engine, from_day: i64) -> [Vec<(i64, i64)>; 3] {
     let tx = engine.begin_read_only();
     let run = |q: Query| -> Vec<(i64, i64)> {
-        let result = nexdb_query::execute(&tx, &q).expect("analytics");
-        let mut out: Vec<(i64, i64)> = result
-            .to_rows()
-            .into_iter()
-            .map(|r| match r.as_slice() {
-                [Value::Int64(s)] => (-1, *s),
-                [Value::Int64(c), Value::Int64(s)] => (*c, *s),
-                other => panic!("analytics row {other:?}"),
-            })
-            .collect();
-        out.sort_unstable();
-        out
+        unit_rows(&nexdb_query::execute(&tx, &q).expect("analytics"))
     };
     [
         run(Query::table("order_lines").agg(sum("amount"))),
@@ -1225,7 +1252,7 @@ pub fn analytics_queries(engine: &Engine, from_day: i64) -> [Vec<(i64, i64)>; 3]
             .group_by(["category"])
             .agg(sum("amount"))),
         run(Query::table("order_lines")
-            .filter(col("day").ge(lit(from_day)))
+            .filter(col("day").ge(lit(date(from_day))))
             .group_by(["category"])
             .agg(sum("amount"))),
     ]
@@ -1326,8 +1353,19 @@ pub fn analytics(
                 )
                 .expect("csv");
             }
-            tx.insert(t, Row::new(l.iter().map(|v| Value::Int64(*v)).collect()))
-                .expect("insert");
+            // Phase 22: keyed `(order_id, line)` (three lines per order), the CSV's `id`
+            // dropped, money as decimals of the CSV's cents, the day as a `Date`.
+            let row = Row::new(vec![
+                Value::Int64(l[1]),
+                Value::Int64(l[0] - 3 * l[1]),
+                Value::Int64(l[2]),
+                Value::Int64(l[3]),
+                Value::Int64(l[4]),
+                money(l[5]),
+                money(l[6]),
+                date(l[7]),
+            ]);
+            tx.insert(t, row).expect("insert");
             if (i + 1) % 10_000 == 0 {
                 tx.commit().expect("load commit");
                 tx = engine.begin();
@@ -1380,22 +1418,11 @@ fn single_query(engine: &Engine, q: usize, from_day: i64) -> Vec<(i64, i64)> {
             .group_by(["category"])
             .agg(sum("amount")),
         _ => Query::table("order_lines")
-            .filter(col("day").ge(lit(from_day)))
+            .filter(col("day").ge(lit(date(from_day))))
             .group_by(["category"])
             .agg(sum("amount")),
     };
-    let result = nexdb_query::execute(&tx, &query).expect("analytics");
-    let mut out: Vec<(i64, i64)> = result
-        .to_rows()
-        .into_iter()
-        .map(|r| match r.as_slice() {
-            [Value::Int64(s)] => (-1, *s),
-            [Value::Int64(c), Value::Int64(s)] => (*c, *s),
-            other => panic!("analytics row {other:?}"),
-        })
-        .collect();
-    out.sort_unstable();
-    out
+    unit_rows(&nexdb_query::execute(&tx, &query).expect("analytics"))
 }
 
 /// The DuckDB side of the comparison, for the runner: SQL reading `csv` with explicit types
