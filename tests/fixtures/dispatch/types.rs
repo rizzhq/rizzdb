@@ -69,6 +69,39 @@ mod loom_tests {
     }
 }
 
+// One-line test items (a field, a match arm) exempt only themselves; a multi-line signature is
+// exempt up to its body's closing brace.
+struct Shapes {
+    #[cfg(test)]
+    probe: DataType,
+    kind: TypeKind,
+}
+
+fn arms(t: DataType) -> bool {
+    match t {
+        #[cfg(test)]
+        DataType::Bool => true,
+        DataType::Date => false, // VIOLATION: the arm after a test arm
+        #[cfg(test)] DataType::Json => true,
+        DataType::Timestamp => false, // VIOLATION: the arm after an inline test arm
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+fn a_long_signature(
+    t: DataType,
+) -> bool {
+    t == DataType::Date
+}
+
+#[cfg(testing)]
+fn not_a_test_cfg() -> bool {
+    matches!(DataType::Date, DataType::Int64) // VIOLATION: `testing` is not `test`
+}
+
+type Kinds = nexdb_core::TypeKind; // VIOLATION: a type alias hides the enum's variants
+
 // Code after a test module is checked again (the exemption ends at its closing brace).
 fn after_the_test_module(t: DataType) -> bool {
     t == DataType::Timestamp // VIOLATION: code after a test module

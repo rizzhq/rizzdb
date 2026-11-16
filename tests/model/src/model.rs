@@ -178,6 +178,8 @@ impl Model {
             evolution: Default::default(),
         };
         def.validate()?;
+        // Phase 22: the engine refuses composite keys until item 7d; the model follows it.
+        def.check_engine_key()?;
         if self.catalog.iter().any(|e| e.def.name == def.name) {
             return Err(Error::TableExists { name: def.name });
         }

@@ -50,29 +50,46 @@ if [ -n "$slot_violations" ]; then
 fi
 echo "check-disallowed: slot reads ok"
 
-# Phase 21 (exit 2, ADR 0024 decision 1): engine code uses `TableProbe` only on a line marked
-# `// probe: <why>` or the line after such a marker. A use is any `.probe` not followed by an
-# identifier character (a call, a split chain, `&t.probe`, a move) and a `probe` field
-# shorthand in a struct pattern or literal (`{ probe, .. }`). Test code is exempt: an item
-# whose attribute is `#[cfg(test)]` or `#[cfg(all(test, …))]` (at any indentation), up to the
-# brace that closes it (brace depth, without parsing strings: test items keep their braces
-# balanced), or its single line if it has no brace. The fixture proves that the check fires:
-# it must report exactly its lines marked `// VIOLATION:`.
-probe_calls() {
-  awk '
+# The test-item exemption of the probe and dispatch checks (awk rules, prepended to each
+# program; they consume the lines of test items). An item whose attribute is `#[cfg(test)]` or
+# `#[cfg(all(test, …))]` (the word `test`, not `testing`), at any indentation and after other
+# attributes, is exempt: an item with a brace up to the brace that closes it (brace depth,
+# without parsing strings); an item on one line ending in `;` or `,` (a field, a match arm, a
+# `use`) just that line, also when it follows the attribute on the attribute's own line; an
+# item whose brace follows on a later line (a multi-line signature) from the attribute up to
+# its first brace, then by depth.
+test_items='
     function braces(line,   o, c) {
       o = gsub(/\{/, "{", line); c = gsub(/\}/, "}", line); return o - c
     }
-    FNR == 1 { marked = 0; cfg = 0; skip = 0 }
+    function item(line,   code) {
+      code = line
+      sub(/\/\/.*/, "", code)
+      if (code ~ /\{/) { depth = braces(code); if (depth > 0) skip = 1; return }
+      if (code ~ /[;,][ \t]*$/) return
+      if (code ~ /[^ \t]/) wait = 1
+      else cfg = 1
+    }
+    FNR == 1 { cfg = 0; skip = 0; wait = 0 }
     skip { depth += braces($0); if (depth <= 0) skip = 0; next }
-    cfg && /^[ \t]*#\[/ { next }
-    cfg {
-      cfg = 0
-      if ($0 ~ /\{/) { depth = braces($0); if (depth > 0) skip = 1; next }
-      if ($0 !~ /;[ \t]*$/) { depth = 0; skip = 1 } # an item whose brace follows on a later line
+    wait {
+      if ($0 ~ /\{/) { wait = 0; depth = braces($0); if (depth > 0) skip = 1 }
+      else if ($0 ~ /;[ \t]*$/) wait = 0
       next
     }
-    /^[ \t]*#\[cfg\((all\()?test/ { cfg = 1; next }
+    cfg && /^[ \t]*#\[/ { next }
+    cfg { cfg = 0; item($0); next }
+    /^[ \t]*#\[cfg\((all\()?test[),]/ { item(substr($0, index($0, ")]") + 2)); next }
+'
+# Phase 21 (exit 2, ADR 0024 decision 1): engine code uses `TableProbe` only on a line marked
+# `// probe: <why>` or the line after such a marker. A use is any `.probe` not followed by an
+# identifier character (a call, a split chain, `&t.probe`, a move) and a `probe` field
+# shorthand in a struct pattern or literal (`{ probe, .. }`). Test code is exempt
+# (`test_items`: test items keep their braces balanced). The fixture proves that the check
+# fires: it must report exactly its lines marked `// VIOLATION:`.
+probe_calls() {
+  awk "$test_items"'
+    FNR == 1 { marked = 0 }
     {
       use = ($0 ~ /\.probe([^A-Za-z0-9_]|$)/ || $0 ~ /[{,][ \t]*probe[ \t]*[,}]/ ||
              $0 ~ /^[ \t]*probe[ \t]*,/)
@@ -115,28 +132,15 @@ echo "check-disallowed: probe uses ok (fixture: $fixture_hits/$fixture_expected 
 # (`crates/nexdb-bench` excepted: its workloads define schemas and literals as data) names a
 # `Decimal`, `Date` or `Timestamp` variant of `Value`, `DataType` or `TypeKind`: in
 # `Type::Variant` or `Self::Variant` form, through a glob import of those enums or a braced
-# import naming the variant; an import renaming one of the enums (`DataType as T`) is flagged
-# itself, since `T::Date` could not be told apart from another type's variant. Comments are not
-# code. Test code is exempt as in the probe check: test files, and an item whose attribute is
-# `#[cfg(test)]` or `#[cfg(all(test, …))]` (at any indentation) up to the brace that closes it
-# (brace depth, without parsing strings: a brace inside a string or char literal of a test item
-# would end or extend the exemption early or late; none does). The fixture proves that the
-# check fires: it must report exactly its lines marked `// VIOLATION:`.
+# import naming the variant; an import renaming one of the enums (`DataType as T`) or a type
+# alias of one (`type T = DataType;`) is flagged itself, since `T::Date` could not be told apart
+# from another type's variant. Comments are not code. Test code is exempt as in the probe check
+# (`test_items`; a brace inside a string or char literal of a test item would end or extend the
+# exemption early or late; none does). The fixture proves that the check fires: it must report
+# exactly its lines marked `// VIOLATION:`.
 dispatch_uses() {
-  awk -v exempt_fns="$1" '
-    function braces(line,   o, c) {
-      o = gsub(/\{/, "{", line); c = gsub(/\}/, "}", line); return o - c
-    }
-    FNR == 1 { cfg = 0; skip = 0; inbrace = 0 }
-    skip { depth += braces($0); if (depth <= 0) skip = 0; next }
-    cfg && /^[ \t]*#\[/ { next }
-    cfg {
-      cfg = 0
-      if ($0 ~ /\{/) { depth = braces($0); if (depth > 0) skip = 1; next }
-      if ($0 !~ /;[ \t]*$/) { depth = 0; skip = 1 } # an item whose brace follows on a later line
-      next
-    }
-    /^[ \t]*#\[cfg\((all\()?test/ { cfg = 1; next }
+  awk -v exempt_fns="$1" "$test_items"'
+    FNR == 1 { inbrace = 0 }
     exempt_fns != "" && $0 ~ ("^[ \t]*(pub(\\(crate\\))? )?fn (" exempt_fns ")[^A-Za-z0-9_]") {
       depth = braces($0); if (depth > 0) skip = 1; next
     }
@@ -152,6 +156,7 @@ dispatch_uses() {
       if (code ~ /(Value|DataType|TypeKind|Self)::(Decimal|Date|Timestamp)([^A-Za-z0-9_]|$)/ ||
           code ~ /(Value|DataType|TypeKind)::\*/ ||
           code ~ /(^|[^A-Za-z0-9_])(Value|DataType|TypeKind)[ \t]+as[ \t]+[A-Za-z_]/ ||
+          code ~ /(^|[^A-Za-z0-9_])type[ \t]+[A-Za-z0-9_]+[ \t]*=[ \t]*([A-Za-z0-9_]+::)*(Value|DataType|TypeKind)[ \t]*;/ ||
           code ~ /(Value|DataType|TypeKind)::\{([^}]*[^A-Za-z0-9_}])?(Decimal|Date|Timestamp)([^A-Za-z0-9_]|$)/)
         print FILENAME ":" FNR ": " $0
       if (code ~ /(Value|DataType|TypeKind)::\{[^}]*$/) inbrace = 1
