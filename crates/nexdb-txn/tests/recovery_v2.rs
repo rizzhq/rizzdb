@@ -31,7 +31,7 @@ use nexdb_log::recovery::{lost_segment_name, report_name};
 use nexdb_log::testing::{
     FixtureBuilder, manifest_state, model_at, write_manifest_v1, write_p0_checkpoint, write_wal,
 };
-use nexdb_log::wal::{FORMAT_3, HEADER_LEN, SEGMENT_FORMAT, SegmentHeader, segment_name};
+use nexdb_log::wal::{FORMAT_3, FORMAT_4, HEADER_LEN, SEGMENT_FORMAT, SegmentHeader, segment_name};
 use nexdb_log::{
     CatalogChange, CatalogRecord, CommitRecord, DurableConfig, DurableState, MutationOp, Record,
     RowMutation, SimVfs, Vfs,
@@ -1177,13 +1177,27 @@ fn rewrite(vfs: &SimVfs, name: &str, f: impl FnOnce(&mut Vec<u8>)) {
     vfs.sync_dir().unwrap();
 }
 
-/// Exit criterion 7 (format gate): a database whose newest manifest has the format 2 magic, or
-/// whose WAL holds a format 3 segment that must be replayed (both written by the test from the
-/// old magic and header), is refused by `Engine::open` with `Unsupported` naming the file and
-/// "a database written before Phase 22", `Engine::create` refuses both as a directory holding
-/// data, and neither adds, removes or changes a file.
+/// Phase 22 exit criterion 7 (format gate): a database whose newest manifest has the format 2
+/// magic, or whose WAL holds a format 3 segment that must be replayed (both written by the test
+/// from the old magic and header), is refused by `Engine::open` with `Unsupported` naming the
+/// file and "a database written before Phase 22", `Engine::create` refuses both as a directory
+/// holding data, and neither adds, removes or changes a file.
 #[test]
 fn databases_before_phase_22_are_refused() {
+    refuses_older_generation(2, FORMAT_3, "a database written before Phase 22");
+}
+
+/// Phase 23 exit criterion 9 (format gate): the same for a format 3 manifest and a format 4
+/// segment (payload format 3), "a database written before Phase 23".
+#[test]
+fn databases_before_phase_23_are_refused() {
+    refuses_older_generation(3, FORMAT_4, "a database written before Phase 23");
+}
+
+/// A database of this binary rewritten to manifest format `manifest_format`, one rewritten to
+/// segment format `segment_format`, and a manifest-less directory of a genuine `segment_format`
+/// segment are each refused with `Unsupported` naming the file and `phase`, and nothing changes.
+fn refuses_older_generation(manifest_format: u8, segment_format: u8, phase: &str) {
     // The unmodified fixture opens: the refusals below are the old formats', nothing else.
     assert!(open(&current_database(7)).is_ok());
 
@@ -1196,8 +1210,8 @@ fn databases_before_phase_22_are_refused() {
         .max()
         .unwrap();
     rewrite(&vfs, &manifest, |data| {
-        assert_eq!(data[..8], *b"NXMAN\0\0\x03", "this binary writes format 3");
-        data[7] = 2;
+        assert_eq!(data[..8], *b"NXMAN\0\0\x04", "this binary writes format 4");
+        data[7] = manifest_format;
         let body = data.len() - 4;
         let crc = crc32c::crc32c(&data[..body]);
         data[body..].copy_from_slice(&crc.to_le_bytes());
@@ -1211,16 +1225,16 @@ fn databases_before_phase_22_are_refused() {
         let header = SegmentHeader::parse(data).unwrap();
         assert_eq!(header.format, SEGMENT_FORMAT);
         let old = SegmentHeader {
-            format: FORMAT_3,
+            format: segment_format,
             ..header
         };
         data[..HEADER_LEN].copy_from_slice(&old.encode());
     });
 
-    // Without a manifest, a genuine format 3 segment (payload format 2, written by the
-    // fixture writer) names the older database (review L4).
+    // Without a manifest, a genuine old segment (written by the fixture writer) names the
+    // older database (review L4 of Phase 22).
     let manifestless = SimVfs::new(7);
-    write_wal(&manifestless, &history()[..4], 4, FORMAT_3, 0).unwrap();
+    write_wal(&manifestless, &history()[..4], 4, segment_format, 0).unwrap();
     let old_first = segment_name(Timestamp::new(1));
 
     for (vfs, file) in [
@@ -1231,8 +1245,7 @@ fn databases_before_phase_22_are_refused() {
         let files = snapshot(vfs);
         match open(vfs) {
             Err(Error::Unsupported { message }) => assert!(
-                message.contains(file.as_str())
-                    && message.contains("a database written before Phase 22"),
+                message.contains(file.as_str()) && message.contains(phase),
                 "{message}"
             ),
             Err(e) => panic!("expected Unsupported for {file}, got {e:?}"),
