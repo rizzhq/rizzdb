@@ -609,6 +609,11 @@ impl ApplySink for RefAuthority {
                 v.check_record_rules(&self.def, applied);
             }
             // Phase 22: the after-image (a put's row or a patch's image); a patch keeps its key.
+            debug_assert!(
+                applied.row.is_some() || matches!(m.op, MutationOp::Delete),
+                "engine bug: {:?} without its after-image",
+                m.row_id
+            );
             let row = applied.row.map(|row| {
                 v.keys
                     .entry(self.def.key_of(row))

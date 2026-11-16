@@ -285,6 +285,7 @@ impl ProjectionWriter {
             self.delta.segment().t0()
         );
         let def = &self.shared.def;
+        debug_assert_eq!(images.len(), c.mutations.len(), "one image per mutation");
         let mut versions: Vec<(RowId, Option<Vec<Value>>)> = Vec::new();
         for (m, image) in c.mutations.iter().zip(images) {
             if m.table != def.table {

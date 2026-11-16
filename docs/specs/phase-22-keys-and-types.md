@@ -1207,6 +1207,18 @@ Clarifications made during implementation (added by implementation commits).
   another version (`engine_replay_applies_patches`). Also here: the work-bound test
   `update_columns_reads_once_per_call` (`work_bound.rs`: one hold of the table's lock walking
   one item per call, none for a second call on the own write).
+- **Review of items 8–9.** (48) Debug assertions: an `Applied` without an after-image is a
+  delete (reference and LSM `apply`), and the image slices have one entry per mutation (index
+  and projection writers). `validate_commit_rows` reports a patch whose base row the lookup
+  did not return as a rule, not a panic, and names a patch of an insert-only table's row as a
+  patch. New tests: `patches_across_schema_changes` drops a column after the `ADD` (patches of
+  rows stored under both older shapes, a patch of the dropped slot refused, a reopen without a
+  checkpoint); `lsm_replay_checks_patch_bases_under_both_policies` (`recovery_v2.rs`: an LSM
+  and a column-primary table created by the WAL, a valid patch replayed, a wrong `base_ts` and
+  a missing base under `Fail`, `WalCorrupted` with the log state's rule, and `StopBefore`,
+  stopping before the record); `patches_conflict_with_deletes` (`patch.rs`: a patch against a
+  concurrent delete in both commit orders, and a patch from a snapshot older than a committed
+  delete, each a `WriteConflict` on the row).
 
 ## Review log
 
@@ -1260,6 +1272,11 @@ the work item becomes `Reviewed`.
 | 7b–7d | review (4, low) | `insert_check` / `overlaid_by_key` encode a key per own write | Own writes compare their key slots (`holds_key`, `Row::get`), no encoding; note 42 |
 | 7b–7d | review (5, low) | The test-item `wait` state ends only on `;` | It ends on `;`, or on `,` outside parentheses (a split field or arm; a signature's parameters stay inside its parentheses); fixture case; note 42 |
 | 7b–7d | review (6, low) | `value_range` does not check the key's arity; `Key::of_values` is public and test-only | `value_range(def, ..)` asserts a one-column key; `Key::of_values` deleted; note 42 |
+| 8–9 | review (1, low) | `lsm.rs:2633`, `reference.rs:611`: an `Applied` without a row is taken for a delete whatever the mutation | `debug_assert!` that a row is missing only for a delete, in both; note 48 |
+| 8–9 | review (2, low) | `index.rs:1491`, `projection.rs:289`: `zip(images)` drops mutations silently on a short slice | `debug_assert_eq!(images.len(), mutations.len())` in the index's `apply_private` and `replay_exact` and the projection's `apply_commit`; note 48 |
+| 8–9 | review (3, low) | `recovery.rs:297`: `expect` on the patch's base row panics in recovery | A row-level rule instead ("patch whose base row the lookup did not return"); note 48 |
+| 8–9 | review (4, low) | `recovery.rs:254`: a patch of an insert-only table's row is reported as "update or delete" | "patch of a row of an insert-only table"; note 48 |
+| 8–9 | review (gaps a–d) | Reopen after patches across `ADD`/`DROP`; hand-built bad patches on LSM tables under both policies; patches against deletes; the one-read work-bound test | `patches_across_schema_changes` adds a `DROP` and a reopen; `lsm_replay_checks_patch_bases_under_both_policies` (`recovery_v2.rs`, LSM and column-primary); `patches_conflict_with_deletes` (`patch.rs`); `update_columns_reads_once_per_call` (item 8c); note 48 |
 
 ## Retro
 

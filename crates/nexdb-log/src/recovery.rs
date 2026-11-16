@@ -252,8 +252,12 @@ pub fn validate_commit_rows<L: RowLookup + ?Sized>(
         let def = lookup.def(m.table);
         let mut existing = lookup.live(m.table, m.row_id)?;
         if existing.is_some() && !lookup.supports_updates(m.table) {
+            let what = match m.op {
+                MutationOp::Patch { .. } => "patch",
+                MutationOp::Put(_) | MutationOp::Delete => "update or delete",
+            };
             return Ok(Err(format!(
-                "{}: update or delete of a row of an insert-only table",
+                "{}: {what} of a row of an insert-only table",
                 mutation_at(def, m, None)
             )));
         }
@@ -293,7 +297,14 @@ pub fn validate_commit_rows<L: RowLookup + ?Sized>(
                         old.ts
                     )));
                 }
-                let base = old.row.as_ref().expect("RowLookup::live returns the row");
+                // `RowLookup::live` returns the row; a lookup that does not is refused as a
+                // rule, not a panic in recovery (review of items 8–9, finding 3).
+                let Some(base) = old.row.as_ref() else {
+                    return Ok(Err(format!(
+                        "{}: patch whose base row the lookup did not return",
+                        mutation_at(def, m, None)
+                    )));
+                };
                 images[i] = Some(patch_image(def, base, slots));
             }
         }

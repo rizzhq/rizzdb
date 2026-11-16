@@ -2629,6 +2629,11 @@ impl ApplySink for LsmAuthority {
             let prev = a.prev.map_or(0, |p| u64::from(p.len));
             // Phase 22: the after-image (a put's row or a patch's resolved image); an update or
             // a patch writes no key-tree entry (its key is unchanged).
+            debug_assert!(
+                a.row.is_some() || matches!(m.op, nexdb_log::MutationOp::Delete),
+                "engine bug: {:?} without its after-image",
+                m.row_id
+            );
             match a.row {
                 Some(row) => {
                     w.rows.append(m.row_id, commit_ts, Some(row.values()));
