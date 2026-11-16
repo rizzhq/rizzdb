@@ -780,6 +780,76 @@ fn get_by_key_reports_an_excluded_reader_and_corruption() {
     ));
 }
 
+/// Phase 22 item 7c (ADR 0025): the key tree holds `Key` bytes, so text keys with embedded NULs
+/// and shared prefixes order as their values do, in memtables and in runs: point reads, a
+/// delete, and key ranges (in chunks of the fixture's three keys) equal the reference table.
+#[test]
+fn text_keys_with_nuls_order_by_value_in_the_key_tree() {
+    let mut def = def();
+    def.columns[0].data_type = DataType::Text;
+    def.columns[1].data_type = DataType::Int64;
+    let f = Fixture::with_def(roomy(), def.clone());
+    let reference = RefAuthority::new(def.clone(), ts(0), 0, f.locks.clone());
+    let keys = ["a\0b", "", "b", "a", "a\0", "\0", "a\0\0", "ab"];
+    for (t, k) in (1u64..).zip(keys) {
+        let s = reference.allocate_sequence();
+        assert_eq!(f.lsm.allocate_sequence(), s);
+        let r = Row::new(vec![Value::text(k), Value::Int64(t.cast_signed())]);
+        commit(&[&f.lsm, &reference], &reference, ts(t), &[put(s, r)]);
+        if t == 4 {
+            assert!(f.lsm.freeze());
+            assert!(
+                f.lsm.flush_oldest(&f.manifest).unwrap(),
+                "half the keys in a run"
+            );
+        }
+    }
+    let at = ts(9);
+    let key = |k: &str| Key::encode(&def, &[Value::text(k)]).unwrap();
+    let (id, _) = reference.get_by_key(ts(8), &key("a\0")).unwrap().unwrap();
+    commit(
+        &[&f.lsm, &reference],
+        &reference,
+        at,
+        &[delete(id.sequence)],
+    );
+    for k in keys.iter().chain(&["a\0\0\0", "c"]) {
+        assert_eq!(
+            f.lsm.get_by_key(at, &key(k)).unwrap(),
+            reference.get_by_key(at, &key(k)).unwrap(),
+            "{k:?}"
+        );
+    }
+    let mut sorted: Vec<&str> = keys.iter().copied().filter(|k| *k != "a\0").collect();
+    sorted.sort_unstable();
+    let ranges = [
+        EncodedKeyRange::all(),
+        EncodedKeyRange::from_values(
+            &def,
+            Bound::Excluded(&[Value::text("a")]),
+            Bound::Included(&[Value::text("a\0\0")]),
+        )
+        .unwrap(),
+    ];
+    for range in &ranges {
+        let lsm = crate::chunked::collect_key_range(&f.lsm, at, range).unwrap();
+        assert_eq!(
+            lsm,
+            crate::chunked::collect_key_range(&reference, at, range).unwrap()
+        );
+        let texts: Vec<Value> = lsm.iter().map(|(_, r)| r.values()[0].clone()).collect();
+        let mut by_value = texts.clone();
+        by_value.sort();
+        assert_eq!(texts, by_value, "key order is value order");
+    }
+    let all = crate::chunked::collect_key_range(&f.lsm, at, &ranges[0]).unwrap();
+    let texts: Vec<Value> = all.iter().map(|(_, r)| r.values()[0].clone()).collect();
+    assert_eq!(
+        texts,
+        sorted.iter().map(|k| Value::text(k)).collect::<Vec<_>>()
+    );
+}
+
 /// Review 13b-8: more than `max_frozen` frozen memtables (the limit is soft): reads stay exact,
 /// flushes take the oldest first and leave level 0 newest first.
 #[test]

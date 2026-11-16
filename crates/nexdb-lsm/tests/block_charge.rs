@@ -9,11 +9,11 @@
 
 use std::alloc::System;
 
-use nexdb_core::{Row, TableId, Timestamp, Value};
+use nexdb_core::{DataType, Key, Row, TableId, Timestamp, Value};
 use nexdb_log::SimVfs;
 use nexdb_log::files::FileId;
 use nexdb_lsm::cache::charge;
-use nexdb_lsm::key::{encode_pk, row_key};
+use nexdb_lsm::key::row_key;
 use nexdb_lsm::run::{encode_owner_value, encode_row_value};
 use nexdb_lsm::{RunHandle, RunOptions, RunWriter, Tree};
 use stats_alloc::{INSTRUMENTED_SYSTEM, Region, StatsAlloc};
@@ -118,7 +118,10 @@ fn charge_estimates_the_decoded_size() {
     let ints: Vec<_> = (0..2_000i64)
         .map(|n| {
             (
-                encode_pk(&Value::Int64(n)),
+                Key::encode_typed(&[DataType::Int64], &[Value::Int64(n)])
+                    .unwrap()
+                    .as_bytes()
+                    .to_vec(),
                 Some(encode_owner_value(n as u64).to_vec()),
             )
         })
@@ -126,7 +129,13 @@ fn charge_estimates_the_decoded_size() {
     check("int keys", &measure(Tree::Keys, &ints));
     let texts: Vec<_> = (0..2_000u64)
         .map(|n| {
-            let key = encode_pk(&Value::text(&format!("user-{n:08}@example.org")));
+            let key = Key::encode_typed(
+                &[DataType::Text],
+                &[Value::text(&format!("user-{n:08}@example.org"))],
+            )
+            .unwrap()
+            .as_bytes()
+            .to_vec();
             (key, (n % 5 != 0).then(|| encode_owner_value(n).to_vec()))
         })
         .collect();

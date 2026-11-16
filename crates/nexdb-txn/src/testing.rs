@@ -669,7 +669,7 @@ fn lsm_rows(vfs: &dyn Vfs, entry: &LsmEntry, def: &nexdb_core::TableDef) -> Resu
     }
     let mut expected: BTreeMap<Vec<u8>, u64> = rows
         .iter()
-        .map(|(id, (_, row))| (nexdb_lsm::key::encode_pk(def.key_value(row)), id.sequence))
+        .map(|(id, (_, row))| (def.key_of(row).as_bytes().to_vec(), id.sequence))
         .collect();
     let mut cursor = MergeCursor::new(&[], &key_levels, std::ops::Bound::Unbounded)?;
     while let Some(kv) = cursor.next_key(at)? {
