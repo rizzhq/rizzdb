@@ -40,7 +40,7 @@ fn table() -> TableDefInput {
             col("v", DataType::Int64),
             col("s", DataType::Text),
         ],
-        primary_key: ColumnId::ZERO,
+        primary_key: vec![ColumnId::ZERO],
     }
 }
 

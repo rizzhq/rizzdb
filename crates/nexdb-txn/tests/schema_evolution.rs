@@ -24,7 +24,7 @@ fn table() -> TableDefInput {
             col("v", DataType::Text, false),
             col("w", DataType::Int64, true),
         ],
-        primary_key: ColumnId::ZERO,
+        primary_key: vec![ColumnId::ZERO],
     }
 }
 

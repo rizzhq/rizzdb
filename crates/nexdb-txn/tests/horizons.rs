@@ -26,7 +26,7 @@ fn kv() -> TableDefInput {
                 nullable: false,
             },
         ],
-        primary_key: ColumnId::ZERO,
+        primary_key: vec![ColumnId::ZERO],
     }
 }
 

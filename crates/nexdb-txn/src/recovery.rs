@@ -207,7 +207,7 @@ impl RowLookup for EngineReplay<'_> {
         let at = t.table.sink.applied_through();
         Ok(t.table.reader.get(at, id)?.map(|old| OwnedPrev {
             len: u32::try_from(nexdb_log::codec::row_len(&old)).unwrap_or(u32::MAX),
-            key: t.def.key_of(&old).clone(),
+            key: t.def.key_value(&old).clone(),
         }))
     }
 

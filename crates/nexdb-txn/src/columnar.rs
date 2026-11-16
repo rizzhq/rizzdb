@@ -60,7 +60,7 @@ impl Chunks {
 
     fn push(&mut self, def: &TableDef, id: RowId, commit_ts: Timestamp, row: &Row) {
         debug_assert!(!self.slots.contains_key(&id), "{id:?} appended twice");
-        let key = def.key_of(row).clone();
+        let key = def.key_value(row).clone();
         debug_assert!(!self.keys.contains_key(&key), "key appended twice");
         for (column, value) in self.columns.iter_mut().zip(row.values()) {
             column.push(value);
@@ -161,7 +161,7 @@ impl AppendOnlyColumnar {
     /// the `RowId` or its primary key is present (the file is corrupt).
     pub(crate) fn load_row(&self, id: RowId, commit_ts: Timestamp, row: Row) -> bool {
         let mut c = self.locks.write(&self.chunks, LockClass::Authority);
-        if c.slots.contains_key(&id) || c.keys.contains_key(self.def.key_of(&row)) {
+        if c.slots.contains_key(&id) || c.keys.contains_key(self.def.key_value(&row)) {
             return false;
         }
         c.push(&self.def, id, commit_ts, &row);
@@ -497,7 +497,7 @@ mod tests {
                 col("s", DataType::Text, true),
                 col("f", DataType::Float64, true),
             ],
-            primary_key: ColumnId::ZERO,
+            primary_key: vec![ColumnId::ZERO],
             storage: Default::default(),
             evolution: Default::default(),
         }

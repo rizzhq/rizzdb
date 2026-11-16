@@ -872,12 +872,12 @@ impl<'e> Txn<'e> {
     /// The overlaid row with this primary key.
     fn get_by_pk_unguarded(&self, t: TableId, key: &Value) -> Result<Option<(RowId, Row)>> {
         let (pk, authority) = self.resolve(t, |def| {
-            if !def.columns[def.primary_key.index()].data_type.admits(key) {
+            if !def.columns[def.key_column().index()].data_type.admits(key) {
                 return Err(Error::TypeMismatch {
-                    column: def.primary_key,
+                    column: def.key_column(),
                 });
             }
-            Ok(def.primary_key)
+            Ok(def.key_column())
         })?;
         self.overlaid_by_key(&*authority.reader, t, pk, key)
     }
@@ -894,7 +894,7 @@ impl<'e> Txn<'e> {
     fn scan_range_unguarded(&self, t: TableId, range: &KeyRange) -> Result<Vec<(RowId, Row)>> {
         let (pk, authority) = self.resolve(t, |def| {
             range.validate(def)?;
-            Ok(def.primary_key.index())
+            Ok(def.key_column().index())
         })?;
         if range.is_empty() {
             return Ok(Vec::new());
@@ -946,7 +946,7 @@ impl<'e> Txn<'e> {
     fn insert_check(&self, t: TableId, row: &Row) -> Result<Arc<Table>> {
         let (pk, authority) = self.resolve(t, |def| {
             def.check_row(row)?;
-            Ok(def.primary_key)
+            Ok(def.key_column())
         })?;
         // slot: primary key
         let key = &row.values()[pk.index()];
@@ -989,7 +989,7 @@ impl<'e> Txn<'e> {
     fn update_check(&self, t: TableId, id: RowId, row: &Row) -> Result<Option<u32>> {
         // The row check runs under the catalog hold; its error comes after `RowNotFound`.
         let ((pk, checked), authority) =
-            self.resolve(t, |def| Ok((def.primary_key.index(), def.check_row(row))))?;
+            self.resolve(t, |def| Ok((def.key_column().index(), def.check_row(row))))?;
         unsupported(&*authority.sink, t, "update")?;
         let Some((current, prev_len)) = self.overlaid_with_prev(&*authority.reader, t, id)? else {
             return Err(Error::RowNotFound { table: t, row: id });
@@ -1022,7 +1022,7 @@ impl<'e> Txn<'e> {
     /// The checks of [`Txn::delete`]; returns the key of the visible row and the superseded
     /// committed version's length (`None`: the transaction's own insert).
     fn delete_check(&self, t: TableId, id: RowId) -> Result<(Value, Option<u32>)> {
-        let (pk, authority) = self.resolve(t, |def| Ok(def.primary_key.index()))?;
+        let (pk, authority) = self.resolve(t, |def| Ok(def.key_column().index()))?;
         unsupported(&*authority.sink, t, "delete")?;
         let Some((current, prev_len)) = self.overlaid_with_prev(&*authority.reader, t, id)? else {
             return Err(Error::RowNotFound { table: t, row: id });
@@ -1265,7 +1265,7 @@ impl<'e> Txn<'e> {
                             .catalog
                             .table_def(self.snapshot.catalog_version, *t)
                             .expect("validated table");
-                        def.key_of(row).clone()
+                        def.key_value(row).clone()
                     }
                     WriteOp::Delete(key, _) => key.clone(),
                 })
@@ -1513,7 +1513,7 @@ mod loom_tests {
             id: T,
             name: "t".to_owned(),
             columns: vec![col("k"), col("v")],
-            primary_key: ColumnId::ZERO,
+            primary_key: vec![ColumnId::ZERO],
             storage: Default::default(),
             evolution: Default::default(),
         };

@@ -41,7 +41,7 @@ fn table(name: &str) -> TableDefInput {
     TableDefInput {
         name: name.to_owned(),
         columns: vec![col("k"), col("v")],
-        primary_key: ColumnId::ZERO,
+        primary_key: vec![ColumnId::ZERO],
     }
 }
 

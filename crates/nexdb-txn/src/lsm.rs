@@ -2528,7 +2528,7 @@ impl crate::chunked::ChunkSource for LsmAuthority {
         let mut cursor =
             MergeCursor::new(&root.key_mems(), root.version.keys(), as_ref_bound(&from))?;
         let mut chunk = crate::chunked::KeysChunk::default();
-        let key_type = self.def.columns[self.def.primary_key.index()].data_type;
+        let key_type = self.def.columns[self.def.key_column().index()].data_type;
         // Phase 21 item 7: walk the keys first, then read their rows by one batched point read
         // of the row tree in the same root, and emit in key order.
         let mut owners: Vec<(Box<[u8]>, u64)> = Vec::new();
@@ -2632,7 +2632,7 @@ impl ApplySink for LsmAuthority {
                 MutationOp::Put(row) => {
                     w.rows.append(m.row_id, commit_ts, Some(row.values()));
                     if a.prev.is_none() {
-                        let key: std::sync::Arc<[u8]> = encode_pk(self.def.key_of(row)).into();
+                        let key: std::sync::Arc<[u8]> = encode_pk(self.def.key_value(row)).into();
                         w.keys.append(key, commit_ts, Some(seq));
                     }
                     let new = nexdb_log::codec::row_len(row) as u64;

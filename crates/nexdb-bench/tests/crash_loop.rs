@@ -248,7 +248,7 @@ fn async_commit_then_checkpoint_then_crash_opens() {
                     data_type: DataType::Int64,
                     nullable: false,
                 }],
-                primary_key: ColumnId::ZERO,
+                primary_key: vec![ColumnId::ZERO],
             })
             .unwrap();
         let mut last = None;

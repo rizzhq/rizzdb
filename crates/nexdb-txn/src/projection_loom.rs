@@ -34,7 +34,7 @@ pub(crate) fn fixture(
             data_type: DataType::Int64,
             nullable: false,
         }],
-        primary_key: ColumnId::ZERO,
+        primary_key: vec![ColumnId::ZERO],
         storage: Default::default(),
         evolution: Default::default(),
     };

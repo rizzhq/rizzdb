@@ -1203,7 +1203,7 @@ fn table(id: u32) -> TableDef {
             col("name", DataType::Text),
             col("score", DataType::Float64),
         ],
-        primary_key: ColumnId::ZERO,
+        primary_key: vec![ColumnId::ZERO],
         storage: Default::default(),
         evolution: Default::default(),
     }

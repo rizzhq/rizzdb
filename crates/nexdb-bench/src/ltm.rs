@@ -192,7 +192,7 @@ fn table() -> TableDefInput {
             col("ver", DataType::Int64),
             col("pad", DataType::Text),
         ],
-        primary_key: ColumnId::ZERO,
+        primary_key: vec![ColumnId::ZERO],
     }
 }
 

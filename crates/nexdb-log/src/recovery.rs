@@ -213,7 +213,7 @@ pub fn validate_commit_rows<L: RowLookup + ?Sized>(
             )));
         }
         match (&m.op, &existing) {
-            (MutationOp::Put(row), Some(old)) if def.key_of(row) != &old.key => {
+            (MutationOp::Put(row), Some(old)) if def.key_value(row) != &old.key => {
                 return Ok(Err(format!(
                     "{}: primary key changed (was {:?})",
                     mutation_at(def, m, None),
@@ -241,7 +241,7 @@ pub fn validate_commit_rows<L: RowLookup + ?Sized>(
         let MutationOp::Put(row) = &m.op else {
             continue;
         };
-        let key = def.key_of(row);
+        let key = def.key_value(row);
         let freed = removed.get(&m.table).is_some_and(|r| r.contains(key));
         let taken = !freed && lookup.key_taken(m.table, key)?;
         if taken || !seen.insert((m.table, key)) {

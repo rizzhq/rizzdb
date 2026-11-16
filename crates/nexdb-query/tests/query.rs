@@ -351,7 +351,7 @@ fn bool_text_and_compound_null_kernels() {
             c("name", DataType::Text, false),
             c("v", DataType::Float64, true),
         ],
-        primary_key: ColumnId::ZERO,
+        primary_key: vec![ColumnId::ZERO],
     })
     .unwrap();
     let all = vec![
@@ -720,7 +720,7 @@ fn typed_engine() -> (Engine, TableId) {
                 c("at", DataType::Timestamp, true),
                 c("big", DataType::decimal(18, 0).unwrap(), true),
             ],
-            primary_key: ColumnId::ZERO,
+            primary_key: vec![ColumnId::ZERO],
         })
         .unwrap();
     let (i, _) = e.create_index("lines_day", t, ColumnId::new(1)).unwrap();

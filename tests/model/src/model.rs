@@ -290,7 +290,7 @@ impl Model {
         for ((table, _), op) in &txn.writes {
             if let WriteOp::Insert(row) = op {
                 let def = self.table_def(txn.snapshot.catalog_version, *table)?;
-                inserted_keys.insert((*table, def.key_of(row).clone()));
+                inserted_keys.insert((*table, def.key_value(row).clone()));
             }
         }
         for (table, key) in inserted_keys {
@@ -341,7 +341,7 @@ impl Model {
     /// The fixed key of a committed row: the key of its first version, which is an insert.
     fn key_of_row<'a>(&'a self, def: &TableDef, table: TableId, id: RowId) -> &'a Value {
         let first = &self.tables[&table].rows[&id][0];
-        def.key_of(first.row.as_ref().unwrap())
+        def.key_value(first.row.as_ref().unwrap())
     }
 
     /// Checks the model's structural invariants. Panics on violation.
@@ -378,14 +378,14 @@ impl Model {
                 let key = self.key_of_row(def, *table, *id);
                 for v in chain {
                     if let Some(row) = &v.row {
-                        assert_eq!(def.key_of(row), key, "{id:?}: key changed");
+                        assert_eq!(def.key_value(row), key, "{id:?}: key changed");
                     }
                 }
             }
             let mut ts = Timestamp::ZERO;
             while ts <= self.visible_ts {
                 let live = self.committed_at(*table, ts);
-                let keys: BTreeSet<&Value> = live.values().map(|r| def.key_of(r)).collect();
+                let keys: BTreeSet<&Value> = live.values().map(|r| def.key_value(r)).collect();
                 assert_eq!(
                     keys.len(),
                     live.len(),
@@ -466,14 +466,14 @@ impl ModelTxn {
         Ok(self
             .scan(m, table)?
             .into_iter()
-            .find(|(_, row)| def.key_of(row) == key))
+            .find(|(_, row)| def.key_value(row) == key))
     }
 
     /// Inserts a row, allocating a new `RowId`. A failed insert has no effect.
     pub fn insert(&mut self, m: &mut Model, table: TableId, row: Row) -> Result<RowId> {
         let def = m.table_def(self.snapshot.catalog_version, table)?;
         def.check_row(&row)?;
-        if self.get_by_pk(m, table, def.key_of(&row))?.is_some() {
+        if self.get_by_pk(m, table, def.key_value(&row))?.is_some() {
             return Err(Error::DuplicateKey { table });
         }
         let state = m.tables.get_mut(&table).unwrap();
@@ -493,7 +493,7 @@ impl ModelTxn {
     pub fn insert_as(&mut self, m: &mut Model, table: TableId, id: RowId, row: Row) -> Result<()> {
         let def = m.table_def(self.snapshot.catalog_version, table)?;
         def.check_row(&row)?;
-        if self.get_by_pk(m, table, def.key_of(&row))?.is_some() {
+        if self.get_by_pk(m, table, def.key_value(&row))?.is_some() {
             return Err(Error::DuplicateKey { table });
         }
         let state = m.tables.get_mut(&table).unwrap();
@@ -513,7 +513,7 @@ impl ModelTxn {
             return Err(Error::RowNotFound { table, row: id });
         };
         def.check_row(&row)?;
-        if def.key_of(&row) != def.key_of(&current) {
+        if def.key_value(&row) != def.key_value(&current) {
             return Err(Error::PrimaryKeyChanged { table, row: id });
         }
         let op = match self.writes.get(&(table, id)) {
@@ -550,9 +550,9 @@ fn in_key_order(def: &TableDef, rows: Vec<(RowId, Row)>, range: &KeyRange) -> Ve
     }
     let mut rows: Vec<_> = rows
         .into_iter()
-        .filter(|(_, row)| range.contains(def.key_of(row)))
+        .filter(|(_, row)| range.contains(def.key_value(row)))
         .collect();
-    rows.sort_by(|a, b| def.key_of(&a.1).cmp(def.key_of(&b.1)));
+    rows.sort_by(|a, b| def.key_value(&a.1).cmp(def.key_value(&b.1)));
     rows
 }
 
@@ -576,7 +576,7 @@ mod tests {
                     nullable: true,
                 },
             ],
-            primary_key: ColumnId::ZERO,
+            primary_key: vec![ColumnId::ZERO],
         }
     }
 
@@ -611,7 +611,7 @@ mod tests {
         );
         let mut bad = kv();
         bad.name = "bad".to_owned();
-        bad.primary_key = ColumnId::new(1);
+        bad.primary_key = vec![ColumnId::new(1)];
         assert!(matches!(
             m.create_table(bad),
             Err(Error::InvalidSchema { .. })
@@ -974,7 +974,7 @@ mod tests {
     fn create_table_validates_before_name_check() {
         let (mut m, _) = setup();
         let mut bad = kv();
-        bad.primary_key = ColumnId::new(1);
+        bad.primary_key = vec![ColumnId::new(1)];
         assert!(matches!(
             m.create_table(bad),
             Err(Error::InvalidSchema { .. })

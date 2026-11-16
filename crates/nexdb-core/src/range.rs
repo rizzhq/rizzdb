@@ -4,7 +4,7 @@
 use std::ops::Bound;
 
 use crate::error::{Error, Result};
-use crate::key::Key;
+use crate::key::{Key, key_column_error};
 use crate::schema::TableDef;
 use crate::types::DataType;
 use crate::value::Value;
@@ -29,14 +29,13 @@ impl KeyRange {
 
     /// Checks that each bounded side has the primary key's type (`Null` never does).
     pub fn validate(&self, def: &TableDef) -> Result<()> {
-        let pk_type = def.columns[def.primary_key.index()].data_type;
+        let pk = def.key_column();
+        let pk_type = def.columns[pk.index()].data_type;
         for bound in [&self.lower, &self.upper] {
             if let Bound::Included(v) | Bound::Excluded(v) = bound
                 && !pk_type.admits(v)
             {
-                return Err(Error::TypeMismatch {
-                    column: def.primary_key,
-                });
+                return Err(Error::TypeMismatch { column: pk });
             }
         }
         Ok(())
@@ -161,6 +160,31 @@ impl EncodedKeyRange {
             },
         };
         Ok(Self { lower, upper })
+    }
+
+    /// The range of keys of `def` between bounds on value prefixes of its key
+    /// ([`Self::from_typed_values`] with `def`'s key types; errors name the key column).
+    ///
+    /// # Errors
+    ///
+    /// As [`Key::encode`] for each bound's prefix, and `ArityMismatch` for an empty prefix or
+    /// one longer than the key.
+    pub fn from_values(
+        def: &TableDef,
+        lower: Bound<&[Value]>,
+        upper: Bound<&[Value]>,
+    ) -> Result<Self> {
+        Self::from_typed_values(&def.key_types(), lower, upper)
+            .map_err(|e| key_column_error(def, e))
+    }
+
+    /// All keys of `def` starting with the values `prefix` ([`Self::prefix_typed`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::from_values`].
+    pub fn prefix(def: &TableDef, prefix: &[Value]) -> Result<Self> {
+        Self::prefix_typed(&def.key_types(), prefix).map_err(|e| key_column_error(def, e))
     }
 
     /// All keys over the key columns' `types` starting with the values `prefix` (length

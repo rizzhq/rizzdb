@@ -51,7 +51,7 @@ impl TableState {
     /// Loads a row read from a component file (recovery). Returns `false`, changing nothing,
     /// if the `RowId` or the primary key is already present.
     pub(crate) fn load_row(&mut self, id: RowId, ts: Timestamp, row: Row) -> bool {
-        let key = self.def.key_of(&row).clone();
+        let key = self.def.key_value(&row).clone();
         if self.rows.contains_key(&id) || self.pk.contains_key(&key) {
             return false;
         }
@@ -91,7 +91,7 @@ impl RowLookup for DurableState {
         let t = &self.tables[&table];
         Ok(t.rows.get(&id).map(|(_, old)| OwnedPrev {
             len: u32::try_from(row_len(old)).unwrap_or(u32::MAX),
-            key: t.def.key_of(old).clone(),
+            key: t.def.key_value(old).clone(),
         }))
     }
 
@@ -168,7 +168,7 @@ impl DurableState {
                 let chunk = source.next_chunk(id, after)?;
                 for (row_id, ts, row) in chunk.rows {
                     // `get`: the source is not validated (an invalid row has no key).
-                    if let Some(key) = row.values().get(table.def.primary_key.index()) {
+                    if let Some(key) = row.values().get(table.def.key_column().index()) {
                         table.pk.insert(key.clone(), row_id);
                     }
                     table.rows.insert(row_id, (ts, row));
@@ -261,7 +261,7 @@ impl DurableState {
         for m in c.mutations.iter().filter(|m| applies(m.table)) {
             let table = self.tables.get_mut(&m.table).expect("validated table");
             table.next_sequence = table.next_sequence.max(m.row_id.sequence + 1);
-            let key_of = |row: &Row| table.def.key_of(row).clone();
+            let key_of = |row: &Row| table.def.key_value(row).clone();
             match &m.op {
                 MutationOp::Put(row) => {
                     if let Some((_, old)) = table.rows.insert(m.row_id, (ts, row.clone())) {
@@ -337,6 +337,7 @@ impl DurableState {
                 return Err(format!("table id {} at position {i}", def.id));
             }
             def.validate().map_err(|e| e.to_string())?;
+            def.check_engine_key().map_err(|e| e.to_string())?;
             let created_at = Timestamp::new(r.u64()?);
             if created_at > visible_ts {
                 return Err(format!("table {} created after the checkpoint", def.id));
@@ -366,7 +367,7 @@ impl DurableState {
                     .map_err(|e| format!("{id:?}: {e}"))?;
                 if table
                     .pk
-                    .insert(table.def.key_of(&row).clone(), id)
+                    .insert(table.def.key_value(&row).clone(), id)
                     .is_some()
                 {
                     return Err(format!("{id:?}: duplicate primary key"));
@@ -456,7 +457,7 @@ mod tests {
                         nullable: true,
                     },
                 ],
-                primary_key: ColumnId::ZERO,
+                primary_key: vec![ColumnId::ZERO],
                 storage: Default::default(),
                 evolution: Default::default(),
             }),

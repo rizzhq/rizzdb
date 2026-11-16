@@ -45,7 +45,7 @@ impl Synthetic {
                     c("name", DataType::Text),
                     c("v", DataType::Int64),
                 ],
-                primary_key: ColumnId::ZERO,
+                primary_key: vec![ColumnId::ZERO],
                 storage: Default::default(),
                 evolution: Default::default(),
             },

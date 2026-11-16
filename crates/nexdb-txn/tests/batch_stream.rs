@@ -34,7 +34,7 @@ fn items(name: &str) -> TableDefInput {
                 nullable: true,
             },
         ],
-        primary_key: ColumnId::ZERO,
+        primary_key: vec![ColumnId::ZERO],
     }
 }
 

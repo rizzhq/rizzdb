@@ -54,7 +54,7 @@ fn items() -> TableDefInput {
     TableDefInput {
         name: "items".to_owned(),
         columns: vec![col("k"), col("cat")],
-        primary_key: ColumnId::ZERO,
+        primary_key: vec![ColumnId::ZERO],
     }
 }
 

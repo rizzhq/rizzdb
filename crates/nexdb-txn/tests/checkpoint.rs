@@ -83,7 +83,7 @@ fn table(name: &str) -> TableDefInput {
                 nullable: false,
             },
         ],
-        primary_key: ColumnId::ZERO,
+        primary_key: vec![ColumnId::ZERO],
     }
 }
 

@@ -6,9 +6,13 @@ use std::sync::Arc;
 
 use crate::error::{Error, Result};
 use crate::ids::{ColumnId, IndexId, ProjectionId, TableId, Timestamp};
+use crate::key::Key;
 use crate::value::Value;
 
 pub use crate::types::DataType;
+
+/// The most columns a primary key can have (ADR 0025 decision 3).
+pub const MAX_KEY_COLUMNS: usize = 16;
 
 /// A column definition.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -31,8 +35,10 @@ pub struct TableDef {
     /// Column slots in order; a [`ColumnId`] indexes this list. The list is append-only
     /// (ADR 0020): a later definition of the table never removes or reorders a slot.
     pub columns: Vec<ColumnDef>,
-    /// The single-column primary key: NOT NULL, of a key type ([`DataType::is_key_type`]).
-    pub primary_key: ColumnId,
+    /// The primary key: 1..=16 ([`MAX_KEY_COLUMNS`]) distinct live NOT NULL columns of key
+    /// types ([`DataType::is_key_type`], ADR 0025), in key order. No key column can be dropped
+    /// ([`TableDef::evolve`]).
+    pub primary_key: Vec<ColumnId>,
     /// How the table's authority stores its rows (Phase 13b, "Storage kind in the catalog"):
     /// chosen at creation and recorded in its `CreateTable` record, never changed.
     pub storage: TableStorage,
@@ -175,8 +181,8 @@ impl TableDef {
     /// # Errors
     ///
     /// `InvalidSchema` for an unknown or dropped slot, a duplicate or empty name, a default of
-    /// the wrong type or `Null` for a NOT NULL column, a drop of the primary key, or too many
-    /// slots.
+    /// the wrong type or `Null` for a NOT NULL column, a drop of a primary-key column, or too
+    /// many slots.
     pub fn evolve(&self, change: &SchemaChange, ts: Timestamp, version: u64) -> Result<TableDef> {
         let invalid = |message: String| Err(Error::InvalidSchema { message });
         let mut next = self.clone();
@@ -225,8 +231,8 @@ impl TableDef {
                 if !live(*column) {
                     return invalid(format!("no live column {column}"));
                 }
-                if *column == self.primary_key {
-                    return invalid("the primary key column cannot be dropped".into());
+                if self.is_key_column(*column) {
+                    return invalid("a primary key column cannot be dropped".into());
                 }
                 next.evolution.dropped.insert(*column, ts);
             }
@@ -265,16 +271,31 @@ impl TableDef {
                 return invalid("duplicate column name");
             }
         }
-        let Some(pk) = self.columns.get(self.primary_key.index()) else {
-            return invalid("primary key column out of range");
-        };
-        if pk.nullable {
-            return invalid("primary key column is nullable");
+        if self.primary_key.is_empty() {
+            return invalid("primary key has no columns");
         }
-        if !pk.data_type.is_key_type() {
-            return invalid(
-                "primary key column must be of a key type (Int64, Bool, Text, Decimal, Date, Timestamp)",
-            );
+        if self.primary_key.len() > MAX_KEY_COLUMNS {
+            return invalid("primary key has more than 16 columns");
+        }
+        let mut seen = BTreeSet::new();
+        for &c in &self.primary_key {
+            let Some(pk) = self.columns.get(c.index()) else {
+                return invalid("primary key column out of range");
+            };
+            if !seen.insert(c) {
+                return invalid("duplicate primary key column");
+            }
+            if self.is_dropped(c) {
+                return invalid("primary key column is dropped");
+            }
+            if pk.nullable {
+                return invalid("primary key column is nullable");
+            }
+            if !pk.data_type.is_key_type() {
+                return invalid(
+                    "primary key column must be of a key type (Int64, Bool, Text, Decimal, Date, Timestamp)",
+                );
+            }
         }
         Ok(())
     }
@@ -308,13 +329,76 @@ impl TableDef {
         Ok(())
     }
 
-    /// Returns the primary key value of a row that passed [`TableDef::check_row`].
+    /// Whether slot `c` is a primary-key column.
+    pub fn is_key_column(&self, c: ColumnId) -> bool {
+        self.primary_key.contains(&c)
+    }
+
+    /// The key columns' types, in key order (the `types` of [`Key::encode_typed`]).
     ///
     /// # Panics
     ///
-    /// Panics if the row is shorter than the primary key index.
-    pub fn key_of<'a>(&self, row: &'a Row) -> &'a Value {
-        &row.values()[self.primary_key.index()]
+    /// Panics if a key column is out of range (the definition passed [`TableDef::validate`]).
+    pub fn key_types(&self) -> Vec<DataType> {
+        self.primary_key
+            .iter()
+            .map(|c| self.columns[c.index()].data_type)
+            .collect()
+    }
+
+    /// The encoded primary key of a row that passed [`TableDef::check_row`] ([`Key::of_row`]).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the row is shorter than a key column's slot.
+    pub fn key_of(&self, row: &Row) -> Key {
+        Key::of_row(self, row)
+    }
+
+    /// Phase 22 gate (items 7a–7d): `Unsupported` for a composite primary key, which
+    /// [`TableDef::validate`] accepts but the engine's key paths do not handle before item 7d
+    /// (they use [`TableDef::key_column`]). Checked by `create_table` and by the replay and
+    /// checkpoint validation of decoded definitions; item 7d deletes it.
+    ///
+    /// # Errors
+    ///
+    /// `Unsupported` for a key of more than one column.
+    pub fn check_engine_key(&self) -> Result<()> {
+        if self.primary_key.len() > 1 {
+            return Err(Error::Unsupported {
+                message: format!(
+                    "table {:?}: composite primary keys are not supported yet (Phase 22 item 7d)",
+                    self.name
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// Phase 22 shim (items 7a–7d): the primary-key column of a table with a one-column key,
+    /// for callers not yet on [`Key`]. Item 7d deletes it.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the key has more than one column (the engine refuses such tables until item
+    /// 7d).
+    pub fn key_column(&self) -> ColumnId {
+        assert_eq!(
+            self.primary_key.len(),
+            1,
+            "a composite primary key on a path not yet on Key (Phase 22 item 7d)"
+        );
+        self.primary_key[0]
+    }
+
+    /// Phase 22 shim (items 7a–7d): the primary-key value of a row that passed
+    /// [`TableDef::check_row`], for callers not yet on [`Key`]. Item 7d deletes it.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the key has more than one column or the row is shorter than its slot.
+    pub fn key_value<'a>(&self, row: &'a Row) -> &'a Value {
+        &row.values()[self.key_column().index()]
     }
 }
 
@@ -325,8 +409,8 @@ pub struct TableDefInput {
     pub name: String,
     /// Columns in order.
     pub columns: Vec<ColumnDef>,
-    /// Primary key column.
-    pub primary_key: ColumnId,
+    /// Primary-key columns, in key order (1..=16).
+    pub primary_key: Vec<ColumnId>,
 }
 
 /// A column projection of a table (ADR 0007).
@@ -459,6 +543,7 @@ impl Row {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::range::EncodedKeyRange;
 
     fn col(name: &str, data_type: DataType, nullable: bool) -> ColumnDef {
         ColumnDef {
@@ -477,7 +562,7 @@ mod tests {
                 col("category", DataType::Text, false),
                 col("value", DataType::Float64, true),
             ],
-            primary_key: ColumnId::ZERO,
+            primary_key: vec![ColumnId::ZERO],
             storage: Default::default(),
             evolution: Default::default(),
         }
@@ -509,7 +594,7 @@ mod tests {
             };
             assert!(items().evolve(&add, Timestamp::new(2), 2).is_ok(), "{t:?}");
             d.columns[2].nullable = false;
-            d.primary_key = ColumnId::new(2);
+            d.primary_key = vec![ColumnId::new(2)];
             assert_eq!(d.validate(), Ok(()), "{t:?} key");
             let index = IndexDef {
                 id: IndexId::ZERO,
@@ -612,16 +697,16 @@ mod tests {
         assert_eq!(schema_error(&d), "duplicate column name");
 
         let mut d = items();
-        d.primary_key = ColumnId::new(3);
+        d.primary_key = vec![ColumnId::new(3)];
         assert_eq!(schema_error(&d), "primary key column out of range");
 
         let mut d = items();
-        d.primary_key = ColumnId::new(2);
+        d.primary_key = vec![ColumnId::new(2)];
         assert_eq!(schema_error(&d), "primary key column is nullable");
 
         let mut d = items();
         d.columns[2].nullable = false;
-        d.primary_key = ColumnId::new(2);
+        d.primary_key = vec![ColumnId::new(2)];
         assert_eq!(
             schema_error(&d),
             "primary key column must be of a key type (Int64, Bool, Text, Decimal, Date, Timestamp)"
@@ -629,7 +714,7 @@ mod tests {
 
         let mut d = items();
         d.columns[1].data_type = DataType::Json;
-        d.primary_key = ColumnId::new(1);
+        d.primary_key = vec![ColumnId::new(1)];
         assert_eq!(
             schema_error(&d),
             "primary key column must be of a key type (Int64, Bool, Text, Decimal, Date, Timestamp)"
@@ -647,7 +732,8 @@ mod tests {
         let d = items();
         let ok = Row::new(vec![Value::Int64(1), Value::text("a"), Value::Null]);
         assert_eq!(d.check_row(&ok), Ok(()));
-        assert_eq!(d.key_of(&ok), &Value::Int64(1));
+        assert_eq!(d.key_value(&ok), &Value::Int64(1));
+        assert_eq!(d.key_of(&ok), Key::encode(&d, &[Value::Int64(1)]).unwrap());
         assert_eq!(
             d.check_row(&Row::new(vec![Value::Int64(1)])),
             Err(Error::ArityMismatch {
@@ -671,6 +757,150 @@ mod tests {
                 column: ColumnId::new(2)
             })
         );
+    }
+
+    /// Phase 22 item 7a (ADR 0025 decision 3): composite keys of 1–16 distinct live NOT NULL
+    /// key-type columns, in key order; no key column can be dropped; `key_of`, `key_types`,
+    /// the `Key`/`EncodedKeyRange` wrappers (errors name the key column) and the shims.
+    #[test]
+    fn composite_primary_keys() {
+        let mut d = items();
+        d.columns[2].nullable = false;
+        d.columns[2].data_type = DataType::decimal(12, 2).unwrap();
+        d.primary_key = vec![ColumnId::new(1), ColumnId::new(2), ColumnId::ZERO];
+        assert_eq!(d.validate(), Ok(()));
+        assert!(d.is_key_column(ColumnId::new(2)) && d.is_key_column(ColumnId::ZERO));
+        assert_eq!(
+            d.key_types(),
+            [
+                DataType::Text,
+                DataType::decimal(12, 2).unwrap(),
+                DataType::Int64
+            ]
+        );
+        assert!(matches!(
+            d.check_engine_key(),
+            Err(Error::Unsupported { .. })
+        ));
+        assert_eq!(items().check_engine_key(), Ok(()));
+        let price = Value::decimal(250, 2).unwrap();
+        let row = Row::new(vec![Value::Int64(7), Value::text("a"), price.clone()]);
+        let values = [Value::text("a"), price.clone(), Value::Int64(7)];
+        let key = d.key_of(&row);
+        assert_eq!(key, Key::encode(&d, &values).unwrap());
+        assert_eq!(key, Key::encode_typed(&d.key_types(), &values).unwrap());
+        assert_eq!(key.decode(&d), Some(values.to_vec()));
+        assert_eq!(key.display(&d), "('a', decimal'2.50', 7)");
+        // Errors name the key column, not the component's position.
+        assert_eq!(
+            Key::encode(&d, &[Value::text("a"), Value::Null, Value::Int64(7)]),
+            Err(Error::NullViolation {
+                column: ColumnId::new(2)
+            })
+        );
+        assert_eq!(
+            Key::encode(&d, &[Value::text("a"), price.clone(), Value::text("x")]),
+            Err(Error::TypeMismatch {
+                column: ColumnId::ZERO
+            })
+        );
+        assert!(matches!(
+            Key::encode(&d, &values[..2]),
+            Err(Error::ArityMismatch {
+                expected: 3,
+                actual: 2
+            })
+        ));
+        let prefix = EncodedKeyRange::prefix(&d, &values[..1]).unwrap();
+        assert!(prefix.contains(&key));
+        assert!(
+            !prefix
+                .contains(&Key::encode(&d, &[Value::text("b"), price, Value::Int64(0)]).unwrap())
+        );
+        assert_eq!(
+            EncodedKeyRange::from_values(
+                &d,
+                std::ops::Bound::Included(&[Value::Int64(1)][..]),
+                std::ops::Bound::Unbounded
+            ),
+            Err(Error::TypeMismatch {
+                column: ColumnId::new(1)
+            })
+        );
+        // Evolve: no key column can be dropped; other columns can.
+        for c in [0, 1, 2] {
+            let drop = SchemaChange::DropColumn {
+                column: ColumnId::new(c),
+            };
+            assert!(
+                matches!(
+                    d.evolve(&drop, Timestamp::new(2), 2),
+                    Err(Error::InvalidSchema { message }) if message == "a primary key column cannot be dropped"
+                ),
+                "{c}"
+            );
+        }
+        let add = SchemaChange::AddColumn {
+            column: col("x", DataType::Int64, true),
+            default: Value::Null,
+        };
+        let d2 = d.evolve(&add, Timestamp::new(2), 2).unwrap();
+        let drop_x = SchemaChange::DropColumn {
+            column: ColumnId::new(3),
+        };
+        assert!(d2.evolve(&drop_x, Timestamp::new(3), 3).is_ok());
+        // Sixteen columns are the most.
+        let mut wide = items();
+        wide.columns = (0..17)
+            .map(|i| col(&format!("c{i}"), DataType::Int64, false))
+            .collect();
+        wide.primary_key = (0..16).map(ColumnId::new).collect();
+        assert_eq!(wide.validate(), Ok(()));
+        wide.primary_key.push(ColumnId::new(16));
+        assert_eq!(schema_error(&wide), "primary key has more than 16 columns");
+    }
+
+    #[test]
+    fn composite_key_validate_rules() {
+        let key = |cols: &[u16]| {
+            let mut d = items();
+            d.primary_key = cols.iter().copied().map(ColumnId::new).collect();
+            d
+        };
+        assert_eq!(schema_error(&key(&[])), "primary key has no columns");
+        assert_eq!(
+            schema_error(&key(&[0, 1, 0])),
+            "duplicate primary key column"
+        );
+        assert_eq!(
+            schema_error(&key(&[1, 3])),
+            "primary key column out of range"
+        );
+        assert_eq!(
+            schema_error(&key(&[0, 2])),
+            "primary key column is nullable"
+        );
+        let mut d = key(&[1, 0]);
+        assert_eq!(d.validate(), Ok(()));
+        d.evolution
+            .dropped
+            .insert(ColumnId::ZERO, Timestamp::new(1));
+        assert_eq!(schema_error(&d), "primary key column is dropped");
+        let mut d = key(&[0, 2]);
+        d.columns[2].nullable = false;
+        assert_eq!(
+            schema_error(&d),
+            "primary key column must be of a key type (Int64, Bool, Text, Decimal, Date, Timestamp)"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "composite primary key")]
+    fn key_value_shim_asserts_a_one_column_key() {
+        let mut d = items();
+        d.primary_key = vec![ColumnId::ZERO, ColumnId::new(1)];
+        let row = Row::new(vec![Value::Int64(1), Value::text("a"), Value::Null]);
+        let _ = d.key_value(&row);
     }
 
     /// Phase 16: `evolve` builds the next definition (add with default, rename, drop) and

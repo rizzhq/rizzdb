@@ -2230,7 +2230,7 @@ mod tests {
                     nullable: false,
                 },
             ],
-            primary_key: ColumnId::ZERO,
+            primary_key: vec![ColumnId::ZERO],
         })
         .unwrap();
         e.create_index("i", T, ColumnId::new(1)).unwrap();
@@ -3183,7 +3183,7 @@ pub(crate) mod loom_tests {
                     nullable: false,
                 },
             ],
-            primary_key: ColumnId::ZERO,
+            primary_key: vec![ColumnId::ZERO],
             storage: Default::default(),
             evolution: Default::default(),
         };
