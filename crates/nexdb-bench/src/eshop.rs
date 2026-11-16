@@ -1417,3 +1417,49 @@ pub fn duckdb_queries(from_day: i64) -> String {
          SELECT SUM((category + 2) * s) AS q3 FROM (SELECT category, SUM(amount) AS s FROM order_lines WHERE day >= {from_day} GROUP BY category);\n"
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nexdb_core::{CatalogVersion, RowId, Timestamp, TxnId};
+    use nexdb_log::codec::encode_record;
+    use nexdb_log::{CommitRecord, MutationOp, Record, RowMutation};
+
+    /// The encoded bytes of one mutation (a commit of it minus an empty commit).
+    fn mutation_len(op: MutationOp) -> usize {
+        let commit = |mutations| {
+            encode_record(&Record::Commit(CommitRecord {
+                commit_ts: Timestamp::new(9),
+                txn_id: TxnId::new(1),
+                catalog_version: CatalogVersion::new(1),
+                mutations,
+            }))
+            .len()
+        };
+        let m = RowMutation {
+            table: TableId::new(0),
+            row_id: RowId::new(7),
+            op,
+        };
+        commit(vec![m]) - commit(vec![])
+    }
+
+    /// Phase 22 exit 5 (deterministic size): the stock decrement of a product row is a patch
+    /// of one `Int64` slot, a mutation of at most 40 bytes (36: table 4, row id 8, tag 1,
+    /// `base_ts` 8, count 4, slot 2, value 9), against the `Put` of the same row.
+    #[test]
+    fn the_stock_decrement_patch_is_36_bytes() {
+        let mut rng = ChaCha8Rng::seed_from_u64(1);
+        let (row, stock) = product_row(5, 2, 3, &mut rng);
+        let stock_slot = ColumnId::new(8);
+        let patch = mutation_len(MutationOp::Patch {
+            base_ts: Timestamp::new(4),
+            slots: vec![(stock_slot, Value::Int64(stock - 1))],
+        });
+        let put = mutation_len(MutationOp::Put(row));
+        assert_eq!(patch, 36);
+        assert!(patch <= 40);
+        eprintln!("stock decrement: patch {patch} bytes, put {put} bytes");
+        assert!(put > 400, "the put of the product row is {put} bytes");
+    }
+}

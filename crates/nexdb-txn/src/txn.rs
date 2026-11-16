@@ -29,6 +29,10 @@ pub(crate) enum WriteOp {
     /// Carries the encoded key of the deleted row, read when the transaction saw it (ADR 0017,
     /// 0025), and the encoded length of the committed version it supersedes.
     Delete(Key, u32),
+    /// Phase 22 (ADR 0027): a partial-column update of a committed row. The after-image, the
+    /// changed slots (ascending, no key column), the superseded version's encoded length and
+    /// its commit timestamp (the record's `base_ts`).
+    Patch(Row, Vec<ColumnId>, u32, Timestamp),
 }
 
 impl WriteOp {
@@ -36,10 +40,22 @@ impl WriteOp {
     fn prev_len(&self) -> Option<u32> {
         match self {
             WriteOp::Insert(_) => None,
-            WriteOp::Update(_, len) | WriteOp::Delete(_, len) => Some(*len),
+            WriteOp::Update(_, len) | WriteOp::Delete(_, len) | WriteOp::Patch(_, _, len, _) => {
+                Some(*len)
+            }
         }
     }
+
+    /// Whether the write rewrites a committed row (conflicts by row, ADR 0005).
+    fn rewrites(&self) -> bool {
+        !matches!(self, WriteOp::Insert(_))
+    }
 }
+
+/// What [`Txn::overlaid_with_prev`] reads: the row as the transaction sees it, the encoded
+/// length of the committed version a write would supersede (`None` for an own insert), and that
+/// version's commit timestamp (`None` after an own insert or update).
+type Overlaid = (Row, Option<u32>, Option<Timestamp>);
 
 /// Whether `row` (an own write, a row of the snapshot's definition) holds `values` in `def`'s
 /// key columns: the key compared slot by slot, without encoding it (one value per key column,
@@ -184,7 +200,7 @@ pub(crate) fn overlay(
             break;
         }
         rows.remove(id);
-        if let WriteOp::Insert(row) | WriteOp::Update(row, _) = op
+        if let WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) = op
             && keep(row)
         {
             rows.insert(*id, row.clone());
@@ -421,7 +437,9 @@ impl<'e> Txn<'e> {
             let mut out = Vec::new();
             for id in ids {
                 match self.writes.get(&(t, id)) {
-                    Some(WriteOp::Insert(row) | WriteOp::Update(row, _)) => {
+                    Some(
+                        WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..),
+                    ) => {
                         out.push((id, row.clone()));
                     }
                     Some(WriteOp::Delete(..)) => {}
@@ -477,7 +495,9 @@ impl<'e> Txn<'e> {
             let mut j = 0;
             for id in ids {
                 match self.writes.get(&(t, id)) {
-                    Some(WriteOp::Insert(row) | WriteOp::Update(row, _)) => {
+                    Some(
+                        WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..),
+                    ) => {
                         out.row_ids.push(id);
                         for (col, c) in out.columns.iter_mut().zip(columns) {
                             col.push(row.slot(&def, *c));
@@ -802,7 +822,9 @@ impl<'e> Txn<'e> {
         conform: &Conformer,
     ) -> Result<Option<Row>> {
         match self.writes.get(&(t, id)) {
-            Some(WriteOp::Insert(row) | WriteOp::Update(row, _)) => Ok(Some(row.clone())),
+            Some(WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..)) => {
+                Ok(Some(row.clone()))
+            }
             Some(WriteOp::Delete(..)) => Ok(None),
             None => Ok(conform.opt(authority.get(self.snapshot.read_ts, id)?)),
         }
@@ -811,24 +833,31 @@ impl<'e> Txn<'e> {
     /// [`Txn::overlaid`] with the encoded length of the committed version a write to the row
     /// would supersede: the version read at `read_ts` (first-committer-wins makes it the one
     /// the commit supersedes), carried over from an earlier own update; `None` for an own
-    /// insert.
+    /// insert. Phase 22: and that version's commit timestamp (a patch's `base_ts`), read
+    /// through `multi_get` or carried over from an own patch (`None` after an own insert or
+    /// update, which keep the full image).
     fn overlaid_with_prev(
         &self,
         authority: &dyn TableReader,
         t: TableId,
         id: RowId,
-    ) -> Result<Option<(Row, Option<u32>)>> {
+    ) -> Result<Option<Overlaid>> {
         Ok(match self.writes.get(&(t, id)) {
-            Some(WriteOp::Insert(row)) => Some((row.clone(), None)),
-            Some(WriteOp::Update(row, len)) => Some((row.clone(), Some(*len))),
+            Some(WriteOp::Insert(row)) => Some((row.clone(), None, None)),
+            Some(WriteOp::Update(row, len)) => Some((row.clone(), Some(*len), None)),
+            Some(WriteOp::Patch(row, _, len, base)) => Some((row.clone(), Some(*len), Some(*base))),
             Some(WriteOp::Delete(..)) => None,
             // `prev.len` is the stored row's (review 1 finding 4), the row the snapshot's.
             None => {
                 let conform = self.conformer(t)?;
-                authority.get(self.snapshot.read_ts, id)?.map(|row| {
-                    let len = encoded_len(&row);
-                    (conform.row(row), Some(len))
-                })
+                authority
+                    .multi_get(self.snapshot.read_ts, &[id], crate::table::Projection::Rows)?
+                    .into_rows()
+                    .pop()
+                    .map(|(_, ts, row)| {
+                        let len = encoded_len(&row);
+                        (conform.row(row), Some(len), Some(ts))
+                    })
             }
         })
     }
@@ -861,7 +890,9 @@ impl<'e> Txn<'e> {
             .take_while(|((wt, _), _)| *wt == t)
             .find_map(|((_, id), op)| match op {
                 // Own rows compare their key slots (no encoding per write).
-                WriteOp::Insert(row) | WriteOp::Update(row, _) if holds_key(def, row, values) => {
+                WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..)
+                    if holds_key(def, row, values) =>
+                {
                     Some((*id, row.clone()))
                 }
                 _ => None,
@@ -973,7 +1004,7 @@ impl<'e> Txn<'e> {
             .take_while(|((wt, _), _)| *wt == t)
             .any(|(_, op)| {
                 // Own rows compare their key slots with the new row's (no encoding per write).
-                matches!(op, WriteOp::Insert(r) | WriteOp::Update(r, _)
+                matches!(op, WriteOp::Insert(r) | WriteOp::Update(r, _) | WriteOp::Patch(r, ..)
                     if def.primary_key.iter().all(|c| r.get(*c) == row.get(*c)))
             });
         if committed.is_some() || own {
@@ -997,13 +1028,114 @@ impl<'e> Txn<'e> {
         Ok(())
     }
 
+    /// Phase 22 (ADR 0027): replaces the slots in `changes` of a visible row and keeps the
+    /// others. The after-image is the row as this transaction sees it (its own write, else the
+    /// committed version at `read_ts`, conformed to the snapshot's definition) with `changes`
+    /// applied. It logs a `Patch` of the changed slots unless the row's write is already an
+    /// `Insert` or `Update` of this transaction (then the full image is kept, as `update`
+    /// does); patches of one row merge (the union of their slots, the first's `base_ts`).
+    /// A slot that keeps its value is still a change.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidSchema` for an empty `changes` or an unknown, dropped or repeated slot;
+    /// `Unsupported` for an insert-only table; `RowNotFound`; `PrimaryKeyChanged` if `changes`
+    /// names a key column; `TypeMismatch` / `NullViolation` per slot; the read's errors
+    /// (`SnapshotTooOld`, `Io`, `StorageCorrupted`); `ReadOnlyTransaction`.
+    pub fn update_columns(
+        &mut self,
+        t: TableId,
+        id: RowId,
+        changes: &[(ColumnId, Value)],
+    ) -> Result<()> {
+        self.writable()?;
+        self.enter()?;
+        let checked = self.update_columns_check(t, id, changes);
+        self.pin.check_live()?; // the read guard's leave, before anything is buffered
+        let (after, prev_len, base_ts) = checked?;
+        let mut changed: Vec<ColumnId> = changes.iter().map(|(c, _)| *c).collect();
+        changed.sort_unstable();
+        let op = match (self.writes.get(&(t, id)), prev_len, base_ts) {
+            (Some(WriteOp::Insert(_)) | None, None, _) => WriteOp::Insert(after),
+            (Some(WriteOp::Update(..)), Some(len), _) => WriteOp::Update(after, len),
+            (Some(WriteOp::Patch(_, earlier, ..)), Some(len), Some(base)) => {
+                changed.extend(earlier);
+                changed.sort_unstable();
+                changed.dedup();
+                WriteOp::Patch(after, changed, len, base)
+            }
+            (None, Some(len), Some(base)) => WriteOp::Patch(after, changed, len, base),
+            (op, _, _) => unreachable!("engine bug: update_columns over {op:?}"),
+        };
+        self.writes.insert((t, id), op);
+        Ok(())
+    }
+
+    /// The checks of [`Txn::update_columns`]: the slots (under the catalog hold), the table's
+    /// storage, the row's read; returns the after-image and what `overlaid_with_prev` reports.
+    fn update_columns_check(
+        &self,
+        t: TableId,
+        id: RowId,
+        changes: &[(ColumnId, Value)],
+    ) -> Result<Overlaid> {
+        let (checks, authority) = self.resolve(t, |def| {
+            if changes.is_empty() {
+                return Err(Error::InvalidSchema {
+                    message: "update_columns without changes".to_owned(),
+                });
+            }
+            let mut seen = BTreeSet::new();
+            for (c, _) in changes {
+                if c.index() >= def.columns.len() || def.is_dropped(*c) || !seen.insert(*c) {
+                    return Err(Error::InvalidSchema {
+                        message: format!(
+                            "update_columns of an unknown, dropped or repeated slot {c}"
+                        ),
+                    });
+                }
+            }
+            // The value checks come after `RowNotFound`, as `update`'s row check does.
+            let values = changes.iter().try_for_each(|(c, v)| {
+                if def.is_key_column(*c) {
+                    return Err(Error::PrimaryKeyChanged { table: t, row: id });
+                }
+                match v {
+                    Value::Null if !def.columns[c.index()].nullable => {
+                        Err(Error::NullViolation { column: *c })
+                    }
+                    Value::Null => Ok(()),
+                    v if !def.columns[c.index()].data_type.admits(v) => {
+                        Err(Error::TypeMismatch { column: *c })
+                    }
+                    _ => Ok(()),
+                }
+            });
+            Ok(values)
+        })?;
+        unsupported(&*authority.sink, t, "update")?;
+        let Some((current, prev_len, base_ts)) =
+            self.overlaid_with_prev(&*authority.reader, t, id)?
+        else {
+            return Err(Error::RowNotFound { table: t, row: id });
+        };
+        checks?;
+        let mut values = current.values().to_vec();
+        for (c, v) in changes {
+            // slot: the current row is conformed to the snapshot's definition, which has `c`
+            values[c.index()] = v.clone();
+        }
+        Ok((Row::new(values), prev_len, base_ts))
+    }
+
     /// The checks of [`Txn::update`]; returns the superseded committed version's length
     /// (`None` if the row is the transaction's own insert).
     fn update_check(&self, t: TableId, id: RowId, row: &Row) -> Result<Option<u32>> {
         // The row check runs under the catalog hold; its error comes after `RowNotFound`.
         let (checked, authority) = self.resolve(t, |def| Ok(def.check_row(row)))?;
         unsupported(&*authority.sink, t, "update")?;
-        let Some((current, prev_len)) = self.overlaid_with_prev(&*authority.reader, t, id)? else {
+        let Some((current, prev_len, _)) = self.overlaid_with_prev(&*authority.reader, t, id)?
+        else {
             return Err(Error::RowNotFound { table: t, row: id });
         };
         checked?;
@@ -1036,7 +1168,8 @@ impl<'e> Txn<'e> {
     fn delete_check(&self, t: TableId, id: RowId) -> Result<(Key, Option<u32>)> {
         let ((), authority) = self.resolve(t, |_| Ok(()))?;
         unsupported(&*authority.sink, t, "delete")?;
-        let Some((current, prev_len)) = self.overlaid_with_prev(&*authority.reader, t, id)? else {
+        let Some((current, prev_len, _)) = self.overlaid_with_prev(&*authority.reader, t, id)?
+        else {
             return Err(Error::RowNotFound { table: t, row: id });
         };
         Ok((self.def_of(t)?.key_of(&current), prev_len))
@@ -1052,7 +1185,7 @@ impl<'e> Txn<'e> {
         read_ts: Timestamp,
     ) -> Option<(TableId, ConflictTarget)> {
         for ((t, id), op) in &self.writes {
-            let rewrites = matches!(op, WriteOp::Update(..) | WriteOp::Delete(..));
+            let rewrites = op.rewrites();
             if rewrites && conflicts.row_changed_after(*t, *id, read_ts) {
                 return Some((*t, ConflictTarget::Row(*id)));
             }
@@ -1088,7 +1221,7 @@ impl<'e> Txn<'e> {
             reclaimed: None,
         };
         for ((t, id), op) in &self.writes {
-            if matches!(op, WriteOp::Update(..) | WriteOp::Delete(..)) {
+            if op.rewrites() {
                 // A read error cannot answer the reclaimed check (the commit itself does not
                 // depend on it).
                 if verdict.reclaimed.is_none()
@@ -1272,7 +1405,7 @@ impl<'e> Txn<'e> {
             self.writes
                 .iter()
                 .map(|((t, _), op)| match op {
-                    WriteOp::Insert(row) | WriteOp::Update(row, _) => {
+                    WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) => {
                         let def = store
                             .catalog
                             .table_def(self.snapshot.catalog_version, *t)
@@ -1291,6 +1424,14 @@ impl<'e> Txn<'e> {
                 row_id: *id,
                 op: match op {
                     WriteOp::Insert(row) | WriteOp::Update(row, _) => MutationOp::Put(row.clone()),
+                    // Phase 22 (ADR 0027): the changed slots' values of the after-image.
+                    WriteOp::Patch(row, changed, _, base_ts) => MutationOp::Patch {
+                        base_ts: *base_ts,
+                        slots: changed
+                            .iter()
+                            .map(|c| (*c, row.get(*c).cloned().unwrap_or(Value::Null)))
+                            .collect(),
+                    },
                     WriteOp::Delete(..) => MutationOp::Delete,
                 },
             })
@@ -1309,7 +1450,16 @@ impl<'e> Txn<'e> {
                 })
             })
             .collect();
-        let images = vec![None; mutations.len()];
+        // Phase 22: a patch's after-image goes to the publish step (`Applied::row`), built
+        // here, outside the commit section.
+        let images = self
+            .writes
+            .values()
+            .map(|op| match op {
+                WriteOp::Patch(row, ..) => Some(row.clone()),
+                _ => None,
+            })
+            .collect();
         Ok(Prepared {
             keys,
             mutations,

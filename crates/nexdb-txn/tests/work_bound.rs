@@ -152,7 +152,18 @@ fn under_commits(e: &Engine, ids: &[RowId]) {
                         break;
                     }
                     let mut tx = e.begin();
-                    tx.update(T, *id, row(k as i64, round)).unwrap();
+                    // Phase 22: every other write is a patch (one read of the row).
+                    if round % 2 == 0 {
+                        tx.update(T, *id, row(k as i64, round)).unwrap();
+                    } else {
+                        let slot = ColumnId::new(1);
+                        tx.update_columns(
+                            T,
+                            *id,
+                            &[(slot, row(k as i64, round).values()[1].clone())],
+                        )
+                        .unwrap();
+                    }
                     tx.commit().unwrap();
                 }
                 round += 1;
