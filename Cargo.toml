@@ -25,7 +25,9 @@ loom = "0.7"
 roaring = "0.10"
 
 [workspace.lints.rust]
-unsafe_code = "forbid"
+# ADR 0028: `deny`, so that `nexdb-bench`'s `peak` module alone can allow it
+# (`scripts/check-disallowed.sh` checks that no other file uses `unsafe`).
+unsafe_code = "deny"
 missing_docs = "warn"
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)"] }
 

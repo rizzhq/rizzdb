@@ -1323,8 +1323,15 @@ Clarifications made during implementation (added by implementation commits).
   polling sampler. No crate found wraps `System`, delegates `realloc` and `alloc_zeroed` and
   keeps a resettable peak (`cap` has no reset and misses `realloc` growth;
   `allocation-counter` counts per thread; `tracking-allocator` adds a header to every
-  allocation), and our own counting allocator would need `unsafe` (an ADR): the
-  load-sensitive `build-transient` sampler is open. The only figures measured under
+  allocation), and our own counting allocator would need `unsafe` (an ADR). ADR 0028 then
+  decided one: `nexdb_bench::peak::CountingAlloc`, `nexdb-memory`'s global allocator,
+  delegating every method to `System` unchanged and counting as `stats_alloc` did (so the
+  binary's other figures keep `System`'s behaviour and accounting), with a resettable peak;
+  `build-transient` reads the build's peak from it, deterministic and independent of load
+  (developer VM, `--rows 100000`, twice: items projection 109 / 109 KiB, index 25 / 33 KiB).
+  The flatness check keeps its one-chunk slack, now for the data (the index's 8 KiB step
+  above against a bound growth of 1 KiB). The workspace lint `unsafe_code` is `deny`, the
+  module alone allows it, and `check-disallowed.sh` fails on `unsafe` anywhere else. The only figures measured under
   `peak_alloc` are this note's developer-VM `build-transient` transients (items projection
   114 / 125 KiB, index 27 / 46 KiB at `--rows 100000`) and the DoD runs at `fb3ce71`; no
   gateway suite runs `nexdb-memory`. `content_fallbacks`: a record at the table's `replay_from` is exempt,
@@ -1402,6 +1409,7 @@ the work item becomes `Reviewed`.
 | 11 | review (M1) | `peak_alloc` replaces `realloc` and `alloc_zeroed` for the whole `nexdb-memory` binary | Reverted to `stats_alloc`; the figures measured under it named; note 53 |
 | 11 | review (M2) | Insert-only histories with `lines_ratio > 0` never run | `insert_only_lines_histories_write_only_inserts` (reference and LSM): no deletes, updates or patches drawn, equal to the model |
 | 11 | review (low) | `fb3ce71`'s message said `peak_alloc` forbids `unsafe`; the op-kind counters were summed over storages | Message corrected in the review commit; counters per storage (every kind on every storage ≥ 5); the sampler-slack comment is accurate again with the sampler restored |
+| 11 | review (M1, decision) | Write an ADR for a small counting allocator | ADR 0028; `peak.rs` with a unit test; `build-transient` on its peak; `unsafe` confined by `check-disallowed.sh`; note 53 |
 
 ## Retro
 

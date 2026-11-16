@@ -203,3 +203,22 @@ if [ -n "$dispatch_violations" ]; then
   exit 1
 fi
 echo "check-disallowed: type dispatch ok (fixture: $fixture_hits/$fixture_expected flagged)"
+
+# ADR 0028: the only `unsafe` code is the counting allocator of `nexdb-memory`
+# (`crates/nexdb-bench/src/peak.rs`); the workspace lint is `deny`, so this check keeps any
+# other file from allowing it.
+peak="$root/crates/nexdb-bench/src/peak.rs"
+if ! grep -q 'allow(unsafe_code)' "$peak"; then
+  echo "check-disallowed: $peak no longer allows unsafe code; update this check and ADR 0028" >&2
+  exit 1
+fi
+unsafe_violations=$(
+  grep -rnwE --include='*.rs' 'unsafe|unsafe_code' "$root/crates" "$root/tests" |
+    grep -v "^$peak:" || true
+)
+if [ -n "$unsafe_violations" ]; then
+  echo "check-disallowed: unsafe code outside crates/nexdb-bench/src/peak.rs (ADR 0028):" >&2
+  echo "$unsafe_violations" >&2
+  exit 1
+fi
+echo "check-disallowed: unsafe confined to peak.rs ok"

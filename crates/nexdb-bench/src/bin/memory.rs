@@ -10,8 +10,8 @@
 //! `nexdb-memory build-transient [--rows N]`: the Phase 14 item 1 self-test. Handover builds of
 //! the `items` projection `(id, category, value)`, the `items` index on `category` and a
 //! high-cardinality Text projection `tags (id, name)` (every name distinct) in an otherwise idle
-//! engine with no executor, at `N / 4` and `N` rows (default 200 000); a sampler thread polls
-//! the live heap during each build. Asserts that each build's transient heap (peak minus the
+//! engine with no executor, at `N / 4` and `N` rows (default 200 000); the counting allocator
+//! keeps the live heap's peak during each build (ADR 0028). Asserts that each build's transient heap (peak minus the
 //! heap once attached) stays within two measured scan chunks plus
 //! `Segment::builder_transient_bound` (open block, block vector, Text interning), and that the
 //! low-cardinality builds' transients do not grow with `N` beyond their bound's growth.
@@ -32,11 +32,11 @@
 // The harness drives its own threads (as the library does); the engine runs on its Executor.
 #![allow(clippy::disallowed_methods)]
 
-use std::alloc::System;
 use std::sync::Arc;
 use std::time::Duration;
 
 use nexdb_bench::data::{CATEGORIES, ITEMS, Zipf, items_table, load};
+use nexdb_bench::peak::CountingAlloc;
 use nexdb_bench::workload::{INDEX, PROJECTION, WorkloadConfig, engine_config, setup};
 use nexdb_column::Segment;
 use nexdb_core::{ColumnDef, ColumnId, DataType, ProjectionId, Row, TableDefInput, TableId, Value};
@@ -44,16 +44,14 @@ use nexdb_log::SimVfs;
 use nexdb_txn::{Engine, ThreadExecutor};
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
-use stats_alloc::{INSTRUMENTED_SYSTEM, StatsAlloc};
 
+/// ADR 0028: `System` unchanged, counting live bytes (allocated minus deallocated, reallocation
+/// growth and shrinkage included, as `stats_alloc` counted before) and a resettable peak.
 #[global_allocator]
-static GLOBAL: &StatsAlloc<System> = &INSTRUMENTED_SYSTEM;
+static GLOBAL: CountingAlloc = CountingAlloc::new();
 
 fn live() -> i128 {
-    let s = GLOBAL.stats();
-    // `bytes_allocated`/`bytes_deallocated` already include reallocation growth and shrinkage.
-    i128::try_from(s.bytes_allocated).expect("fits")
-        - i128::try_from(s.bytes_deallocated).expect("fits")
+    i128::try_from(GLOBAL.live()).expect("fits")
 }
 
 fn workload(rows: i64, seconds: u64) {
@@ -98,22 +96,12 @@ fn workload(rows: i64, seconds: u64) {
     });
 }
 
-/// Peak live heap while `f` runs, sampled by a polling thread, and `f`'s result.
+/// Peak live heap while `f` runs (the allocator's peak, reset before it: ADR 0028), and `f`'s
+/// result.
 fn peak_during<T>(f: impl FnOnce() -> T) -> (i128, T) {
-    let done = std::sync::atomic::AtomicBool::new(false);
-    std::thread::scope(|s| {
-        let sampler = s.spawn(|| {
-            let mut peak = live();
-            while !done.load(std::sync::atomic::Ordering::Relaxed) {
-                peak = peak.max(live());
-                std::hint::spin_loop();
-            }
-            peak.max(live())
-        });
-        let out = f();
-        done.store(true, std::sync::atomic::Ordering::Relaxed);
-        (sampler.join().expect("sampler"), out)
-    })
+    GLOBAL.reset_peak();
+    let out = f();
+    (i128::try_from(GLOBAL.peak()).expect("fits"), out)
 }
 
 /// The `tags(id Int64 PK, name Text NOT NULL)` table of `build-transient`: one distinct name
@@ -423,9 +411,10 @@ fn main() {
         let mut ok = small.iter().chain(&large).all(|t| t.transient <= t.bound);
         for (k, what) in ["items projection", "items index"].iter().enumerate() {
             let (a, b) = (small[k].transient, large[k].transient);
-            // The computed bound grows with the rows only by the builder's block vector. A
-            // sampler descheduled under CPU contention can miss up to one chunk's lifetime, so
-            // a transient may be under-measured by a chunk.
+            // The computed bound grows with the rows only by the builder's block vector. The
+            // peak is exact (ADR 0028), but it varies with where the chunks end relative to
+            // the builder's vector growth, by up to one chunk (an index build: 25 KiB at
+            // 25 000 rows, 33 KiB at 100 000), so the check allows one chunk.
             let slack = large[k].bound - small[k].bound + large[k].chunk;
             let flat = b <= a + slack;
             ok &= flat;
