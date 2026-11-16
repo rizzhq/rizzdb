@@ -787,6 +787,7 @@ fn batched_reads_touch_each_needed_block_once() {
     };
     let range = touched(&|e| {
         let r = nexdb_model::history::value_range(
+            &e.begin_read_only().table_def(t).unwrap(),
             std::ops::Bound::Included(Value::Int64(7_000)),
             std::ops::Bound::Excluded(Value::Int64(7_100)),
         );

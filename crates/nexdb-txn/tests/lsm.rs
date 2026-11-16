@@ -624,6 +624,7 @@ fn transactions_read_through_flushes_and_compactions() {
     );
     assert_eq!(tx.scan(t).unwrap().len(), 19);
     let range = nexdb_model::history::value_range(
+        &tx.table_def(t).unwrap(),
         std::ops::Bound::Included(Value::Int64(3)),
         std::ops::Bound::Excluded(Value::Int64(8)),
     );

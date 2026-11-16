@@ -315,6 +315,7 @@ fn new_types_through_every_storage() {
                     .is_none()
             );
             let range = nexdb_model::history::value_range(
+                &tx.table_def(t).unwrap(),
                 Bound::Excluded(day(9)),
                 Bound::Included(day(12)),
             );

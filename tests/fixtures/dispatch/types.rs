@@ -88,6 +88,16 @@ fn arms(t: DataType) -> bool {
     }
 }
 
+fn split_arms(t: DataType) -> bool {
+    match t {
+        #[cfg(test)]
+        DataType::Bool
+            => true,
+        DataType::Date => false, // VIOLATION: the arm after a test arm split over two lines
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 fn a_long_signature(
     t: DataType,

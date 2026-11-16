@@ -977,10 +977,24 @@ mod composite_pushdown {
     use nexdb_query::Scan;
     use proptest::prelude::*;
 
-    fn engine(storage: nexdb_txn::RowStorage) -> (Engine, TableId) {
-        let c = |name: &str| ColumnDef {
+    /// The leading key column's types (review of items 7b–7d, finding 2): an integer, a
+    /// terminated text component, a one-byte boolean.
+    const LEADING: [DataType; 3] = [DataType::Int64, DataType::Text, DataType::Bool];
+
+    /// The leading column's value number `i` of type `LEADING[kind]`: text values with NULs and
+    /// shared prefixes.
+    fn leading(kind: usize, i: i64) -> Value {
+        match kind {
+            0 => Value::Int64(i),
+            1 => Value::text(["", "a", "a\0", "a\0b", "ab", "b", "\0"][i.rem_euclid(7) as usize]),
+            _ => Value::Bool(i.rem_euclid(2) == 0),
+        }
+    }
+
+    fn engine(storage: nexdb_txn::RowStorage, kind: usize) -> (Engine, TableId) {
+        let c = |name: &str, data_type| ColumnDef {
             name: name.to_owned(),
-            data_type: DataType::Int64,
+            data_type,
             nullable: false,
         };
         let config = EngineConfig {
@@ -991,19 +1005,26 @@ mod composite_pushdown {
         let (t, _) = e
             .create_table(TableDefInput {
                 name: "t".to_owned(),
-                columns: vec![c("v"), c("a"), c("b")],
+                columns: vec![
+                    c("v", DataType::Int64),
+                    c("a", LEADING[kind]),
+                    c("b", DataType::Int64),
+                ],
                 primary_key: vec![ColumnId::new(1), ColumnId::new(2)],
             })
             .unwrap();
+        let mut keys = std::collections::BTreeSet::new();
         let mut tx = e.begin();
         for a in -3i64..4 {
             for b in [-2i64, 0, 1, i64::MAX] {
-                let row = vec![
-                    Value::Int64(a.wrapping_mul(b) % 7),
-                    Value::Int64(a),
-                    Value::Int64(b),
-                ];
-                tx.insert(t, Row::new(row)).unwrap();
+                if keys.insert((leading(kind, a), b)) {
+                    let row = vec![
+                        Value::Int64(a.wrapping_mul(b) % 7),
+                        leading(kind, a),
+                        Value::Int64(b),
+                    ];
+                    tx.insert(t, Row::new(row)).unwrap();
+                }
             }
         }
         tx.commit().unwrap();
@@ -1019,9 +1040,13 @@ mod composite_pushdown {
         )
     }
 
-    fn expr((column, op, v): (usize, usize, i64)) -> Expr {
+    fn expr(kind: usize, (column, op, v): (usize, usize, i64)) -> Expr {
         let c = col(["v", "a", "b"][column]);
-        let l = lit(v);
+        let l = lit(if column == 1 {
+            leading(kind, v)
+        } else {
+            Value::Int64(v)
+        });
         match op {
             0 => c.eq(l),
             1 => c.lt(l),
@@ -1037,12 +1062,12 @@ mod composite_pushdown {
 
         #[test]
         fn leading_column_pushdown_equals_the_residual_plan(
+            kind in 0usize..3,
             conjuncts in prop::collection::vec(conjunct(), 1..4),
         ) {
             let filter = conjuncts
                 .iter()
-                .copied()
-                .map(expr)
+                .map(|c| expr(kind, *c))
                 .reduce(Expr::and)
                 .unwrap();
             let q = Query::table("t").filter(filter);
@@ -1051,7 +1076,7 @@ mod composite_pushdown {
                 nexdb_txn::RowStorage::Lsm,
                 nexdb_txn::RowStorage::Column,
             ] {
-                let (e, t) = engine(storage);
+                let (e, t) = engine(storage, kind);
                 same_on_every_path(&e, t, &q);
                 let tx = e.begin();
                 let plan = explain(&tx, &q.clone().force_access_path(AccessPath::Row)).unwrap();

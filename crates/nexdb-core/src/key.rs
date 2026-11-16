@@ -65,29 +65,6 @@ impl Key {
         Ok(Key(Arc::from(out)))
     }
 
-    /// The key of `values`, already checked against the key columns' `types` (a row that
-    /// passed `TableDef::check_row`): no checks beyond `debug_assert`s.
-    ///
-    /// # Panics
-    ///
-    /// Panics for a value that cannot be a key component (`NULL`, `Float64`, `Json`); debug
-    /// builds also for a count or type that does not match `types`.
-    pub fn of_values<'a>(types: &[DataType], values: impl IntoIterator<Item = &'a Value>) -> Key {
-        let mut out = Vec::new();
-        let mut n = 0;
-        for v in values {
-            debug_assert!(
-                types.get(n).is_some_and(|t| t.admits(v)),
-                "key component {n} ({v:?}) is no value of {:?}",
-                types.get(n)
-            );
-            push_component(&mut out, v);
-            n += 1;
-        }
-        debug_assert_eq!(n, types.len(), "key arity");
-        Key(Arc::from(out))
-    }
-
     /// The key's values for the key columns' `types`; `None` if the bytes are not exactly the
     /// encoding of one value of each type (corruption reporting). Total: never panics.
     pub fn decode_typed(&self, types: &[DataType]) -> Option<Vec<Value>> {
@@ -363,14 +340,13 @@ pub(crate) mod tests {
         #![proptest_config(ProptestConfig { cases: 1024, ..nexdb_model::seed::proptest_config() })]
 
         /// Exit 1: byte order equals tuple order; prefix encodings are byte prefixes; the
-        /// encoding round-trips; `of_values` equals `encode_typed`.
+        /// encoding round-trips.
         #[test]
         fn key_order_prefix_and_round_trip((types, a, b) in typed_pair()) {
             let (ka, kb) = (enc(&types, &a), enc(&types, &b));
             prop_assert_eq!(ka.cmp(&kb), a.cmp(&b), "{:?} vs {:?}", a, b);
             prop_assert_eq!(ka == kb, a == b);
             prop_assert_eq!(ka.decode_typed(&types), Some(a.clone()));
-            prop_assert_eq!(&Key::of_values(&types, &a), &ka);
             for k in 1..types.len() {
                 let p = enc(&types[..k], &a[..k]);
                 prop_assert!(ka.as_bytes().starts_with(p.as_bytes()));
@@ -529,5 +505,21 @@ pub(crate) mod tests {
             "date'2024-10-04'"
         );
         assert_eq!(format!("{:?}", Key::from_bytes(&[0, 0xab])), "Key(00ab)");
+        // A write conflict names the encoded key in hex, a row by its id.
+        let conflict = |target| {
+            crate::Error::WriteConflict {
+                table: crate::TableId::ZERO,
+                target,
+            }
+            .to_string()
+        };
+        assert_eq!(
+            conflict(crate::ConflictTarget::Key(Key::from_bytes(&[0x80, 1]))),
+            "write conflict in table 0 on key 8001"
+        );
+        assert_eq!(
+            conflict(crate::ConflictTarget::Row(crate::RowId::new(5))),
+            "write conflict in table 0 on row RowId(5)"
+        );
     }
 }

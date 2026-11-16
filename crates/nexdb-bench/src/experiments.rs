@@ -2348,6 +2348,7 @@ pub fn lsm_reads(
             ops,
             Box::new(|tx, i, _| {
                 let range = nexdb_model::history::value_range(
+                    &tx.table_def(ITEMS).expect("def"),
                     std::ops::Bound::Included(Value::Int64(present[i])),
                     std::ops::Bound::Excluded(Value::Int64(present[i] + 100)),
                 );

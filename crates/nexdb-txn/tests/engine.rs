@@ -393,8 +393,9 @@ fn scan_range_edges_and_overlay() {
         .map(|k| tx.insert(t, row(*k, "c")).unwrap())
         .collect();
     tx.commit().unwrap();
+    let def = e.begin().table_def(t).unwrap();
     let r = |l: std::ops::Bound<i64>, u: std::ops::Bound<i64>| {
-        nexdb_model::history::value_range(l.map(Value::Int64), u.map(Value::Int64))
+        nexdb_model::history::value_range(&def, l.map(Value::Int64), u.map(Value::Int64))
     };
     let keys = |rows: Vec<(nexdb_core::RowId, Row)>| {
         rows.iter()
@@ -761,8 +762,7 @@ fn chunked_reads_respect_work_batch() {
     e.maintain();
     let ro = e.begin_read_only();
     assert_eq!(ro.scan(t).unwrap().len(), 50);
-    let all =
-        nexdb_model::history::value_range(std::ops::Bound::Unbounded, std::ops::Bound::Unbounded);
+    let all = nexdb_core::KeyRange::all();
     assert_eq!(ro.scan_range(t, &all).unwrap().len(), 50);
     assert!(ro.get_by_pk(t, &[Value::Int64(3)]).unwrap().is_some());
     let mut tx = e.begin();

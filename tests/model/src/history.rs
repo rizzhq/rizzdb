@@ -8,8 +8,8 @@ use std::ops::{Bound, Range};
 use std::sync::Arc;
 
 use nexdb_core::{
-    ColumnDef, ColumnId, DataType, Error, Json, KeyRange, Row, RowId, Snapshot, TableId, Timestamp,
-    Value, ValueRange,
+    ColumnDef, ColumnId, DataType, Error, Json, KeyRange, Row, RowId, Snapshot, TableDef, TableId,
+    Timestamp, Value, ValueRange,
 };
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -601,26 +601,25 @@ pub fn gen_range(rng: &mut ChaCha8Rng, key_space: i64) -> (Bound<i64>, Bound<i64
     (side(rng, a), side(rng, b))
 }
 
-/// The `KeyRange` of value bounds on a one-column key whose type is the bounds' literal type
-/// (`DataType::of_literal`; a decimal's precision does not change its encoding).
+/// The `KeyRange` of value bounds on the one-column key of `def` (tests and the bench).
 ///
 /// # Panics
 ///
-/// Panics for NULL bounds or bounds of two types.
-pub fn value_range(lower: Bound<Value>, upper: Bound<Value>) -> KeyRange {
-    let t = [&lower, &upper]
-        .into_iter()
-        .find_map(|b| match b {
-            Bound::Included(v) | Bound::Excluded(v) => DataType::of_literal(v),
-            Bound::Unbounded => None,
-        })
-        .unwrap_or(DataType::Int64);
-    KeyRange::from_typed_values(
-        &[t],
+/// Panics unless `def` has a one-column key (on a composite key a full-length bound would be
+/// a prefix bound: an included upper bound would also take every key extending it), or for
+/// bounds its key column does not admit.
+pub fn value_range(def: &TableDef, lower: Bound<Value>, upper: Bound<Value>) -> KeyRange {
+    assert_eq!(
+        def.primary_key.len(),
+        1,
+        "value_range needs a one-column key"
+    );
+    KeyRange::from_values(
+        def,
         lower.as_ref().map(std::slice::from_ref),
         upper.as_ref().map(std::slice::from_ref),
     )
-    .expect("bounds of one key type")
+    .expect("bounds of the key column's type")
 }
 
 /// The `KeyRange` of an `i64` key range (the `items` table's one-column `Int64` key).

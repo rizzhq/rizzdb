@@ -271,3 +271,132 @@ fn composite_keys_on_every_storage() {
         );
     }
 }
+
+/// Review of items 7b–7d (finding 1): composite keys through WAL replay, without a checkpoint
+/// before the reopen: a `(Text, Int64)` key inserted, carried through storage maintenance,
+/// deleted and inserted again (so replay validates the delete's freed key and the LSM key tree
+/// replays the delete and the new owner), then point reads, ranges with excluded and included
+/// text-prefix bounds (`"a"` against `"a\0"`), `DuplicateKey` and a NULL key component.
+#[test]
+fn composite_keys_through_wal_replay() {
+    let c = |name: &str, data_type| ColumnDef {
+        name: name.to_owned(),
+        data_type,
+        nullable: false,
+    };
+    let input = TableDefInput {
+        name: "kv".to_owned(),
+        columns: vec![
+            c("n", DataType::Int64),
+            c("s", DataType::Text),
+            c("v", DataType::Int64),
+        ],
+        primary_key: vec![ColumnId::new(1), ColumnId::ZERO],
+    };
+    let r =
+        |s: &str, n: i64, v: i64| Row::new(vec![Value::Int64(n), Value::text(s), Value::Int64(v)]);
+    let k = |s: &str, n: i64| [Value::text(s), Value::Int64(n)];
+    let all = [
+        ("a", 1),
+        ("a", 2),
+        ("a\0", 1),
+        ("a\0b", 0),
+        ("", 7),
+        ("b", -1),
+    ];
+    for storage in STORAGES {
+        let vfs = SimVfs::new(9);
+        let shared: Arc<dyn Vfs> = Arc::new(vfs.clone());
+        let e = Engine::create(shared.clone(), config(storage)).unwrap();
+        let (t, _) = e.create_table(input.clone()).unwrap();
+        let mut tx = e.begin();
+        for (s, n) in all {
+            tx.insert(t, r(s, n, 0)).unwrap();
+        }
+        tx.commit().unwrap();
+        e.maintain_storage();
+        // Delete one key and insert it again (a new row), then change another row's value.
+        let mut tx = e.begin();
+        let (old, _) = tx.get_by_pk(t, &k("a\0", 1)).unwrap().unwrap();
+        tx.delete(t, old).unwrap();
+        tx.commit().unwrap();
+        let mut tx = e.begin();
+        let again = tx.insert(t, r("a\0", 1, 5)).unwrap();
+        let (id, _) = tx.get_by_pk(t, &k("a", 2)).unwrap().unwrap();
+        tx.update(t, id, r("a", 2, 9)).unwrap();
+        tx.commit().unwrap();
+        drop(e);
+        let e = Engine::open(shared, config(storage)).unwrap();
+        let mut tx = e.begin();
+        let def = tx.table_def(t).unwrap();
+        assert_ne!(again, old);
+        assert_eq!(
+            tx.get_by_pk(t, &k("a\0", 1)).unwrap(),
+            Some((again, r("a\0", 1, 5))),
+            "{storage:?}"
+        );
+        assert_eq!(
+            tx.get_by_pk(t, &k("a", 2)).unwrap().unwrap().1,
+            r("a", 2, 9)
+        );
+        assert_eq!(tx.get_by_pk(t, &k("a\0", 2)).unwrap(), None);
+        let keys = |range: &KeyRange| -> Vec<(String, i64)> {
+            tx.scan_range(t, range)
+                .unwrap()
+                .iter()
+                .map(|(_, row)| {
+                    let Value::Text(s) = &row.values()[1] else {
+                        panic!()
+                    };
+                    let Value::Int64(n) = row.values()[0] else {
+                        panic!()
+                    };
+                    (s.to_string(), n)
+                })
+                .collect()
+        };
+        let owned = |v: &[(&str, i64)]| -> Vec<(String, i64)> {
+            v.iter().map(|(s, n)| ((*s).to_owned(), *n)).collect()
+        };
+        let a = [Value::text("a")];
+        let a0 = [Value::text("a\0")];
+        assert_eq!(
+            keys(&KeyRange::all()),
+            owned(&[
+                ("", 7),
+                ("a", 1),
+                ("a", 2),
+                ("a\0", 1),
+                ("a\0b", 0),
+                ("b", -1)
+            ]),
+            "{storage:?}"
+        );
+        assert_eq!(
+            keys(&range(&def, Excluded(&a), Included(&a0))),
+            owned(&[("a\0", 1)]),
+            "{storage:?}: after every key of (\"a\"), up to every key of (\"a\\0\")"
+        );
+        assert_eq!(
+            keys(&range(&def, Included(&a), Excluded(&a0))),
+            owned(&[("a", 1), ("a", 2)]),
+            "{storage:?}"
+        );
+        assert_eq!(
+            keys(&KeyRange::prefix(&def, &a0).unwrap()),
+            owned(&[("a\0", 1)])
+        );
+        assert_eq!(
+            tx.insert(t, r("a\0", 1, 0)),
+            Err(Error::DuplicateKey { table: t })
+        );
+        assert_eq!(
+            tx.get_by_pk(t, &[Value::text("a"), Value::Null]),
+            Err(Error::NullViolation {
+                column: ColumnId::ZERO
+            })
+        );
+        tx.insert(t, r("a\0", 2, 0)).unwrap();
+        tx.commit().unwrap();
+    }
+}
