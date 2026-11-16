@@ -739,7 +739,7 @@ item is meant to stay within about 500 changed lines, mechanical renames counted
 
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
-| 0 | Bench: suite `indexes` (reads + `eshop --rate 180`), `history rows fetched/op` line; runs `p23-pre-1..3` | Dry run of the suite; the line in a developer-VM run; pre runs in the bucket | Phase 22 closed | Pending | |
+| 0 | Bench: suite `indexes` (reads + `eshop --rate 180`), `history rows fetched/op` line; runs `p23-pre-1..3` | Dry run of the suite; the line in a developer-VM run; pre runs in the bucket | Phase 22 closed | Implemented (note 1; pre runs pending) | |
 | 1 | Format generation: `MANIFEST_V4_MAGIC`, `SEGMENT_FORMAT = 5`, `FORMAT_VERSION = 4`, refusal of v3 manifests and format 4 segments; fixtures | Format-gate tests; nothing deleted on refusal; full DoD | 0 | Pending | |
 | 2 | Index keys: `IndexColumn`, `Key::encode_index` / `encode_index_prefix` / `decode_index` with NULL and `Float64` components, `IndexKeyRange::from_values`; `DataType::is_ordered_index_type` | Exit 2 proptests; range tests | 1 | Pending | |
 | 3 | Schema and catalog: `IndexKind`, `IndexDef::validate`, catalog `ready`/`dropped`, version-filtered `indexes_of`/`projections_of`; codec for `CreateIndex` kinds, `DropIndex`, `DropProjection`, `IndexReady`; bitmap call sites through `bitmap_column()` (mechanical) | Schema and codec tests, goldens; full DoD | 1 | Pending | |
@@ -766,7 +766,18 @@ flag; 8: drops) lands its recovery rule and test in the same item (review round 
 
 ## Implementation notes
 
-None yet.
+1. **Item 0.** `OpStats::service` holds the service-time quantiles from the operation's
+   execution start (after a paced client's sleep). `OpStats::latency` keeps counting from the
+   scheduled start; the two are equal in a closed loop except for clock reads. The report
+   prints a second table, `service time (from execution start; …)`, after the latency table;
+   the history gate of exit 8 reads its `history` row and its count (≥ 2 000). `history`
+   returns the rows its read fetched (pre: every order of the customer, before the client's
+   truncation), reported as `history rows fetched/op: mean M, max X`. The suite `indexes`
+   (`scripts/bench/gce-startup.sh`) is `suite_reads` plus `eshop --rate ${NEXDB_RATE:-180}
+   --seconds ${NEXDB_PACED_SECONDS:-120}` into `eshop-paced-nvme.txt`. A developer-VM run
+   (5 000 products, 5 s at 100 ops/s) showed both lines: history rows fetched mean 51.0, max
+   282; history service p50 52 µs against 198 µs from the scheduled start (the paced client's
+   wake-up delay).
 
 ## Review log
 

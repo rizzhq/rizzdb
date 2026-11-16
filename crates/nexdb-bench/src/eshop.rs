@@ -789,7 +789,8 @@ fn facet_global(engine: &Engine, s: &Eshop) {
     std::hint::black_box(tx.facet_counts(s.facet[2]).expect("facet counts"));
 }
 
-/// A customer's last 20 orders.
+/// A customer's last 20 orders. Returns the rows the read fetched (Phase 23 item 0: the
+/// emulation fetches every order of the customer).
 fn history(engine: &Engine, s: &Eshop, rng: &mut impl Rng) -> usize {
     #[allow(clippy::cast_possible_wrap)]
     let customer = s.customer_zipf.sample(rng) as i64;
@@ -797,9 +798,11 @@ fn history(engine: &Engine, s: &Eshop, rng: &mut impl Rng) -> usize {
     let mut rows = tx
         .index_lookup(s.orders_by_customer, &Value::Int64(customer))
         .expect("history");
+    let fetched = rows.len();
     rows.sort_by_key(|(_, r)| std::cmp::Reverse(units(&r.values()[2])));
     rows.truncate(20);
-    rows.len()
+    std::hint::black_box(&rows);
+    fetched
 }
 
 /// Revenue per category over the days from `from_day` (Phase 18 spec, analytics Q3).
@@ -838,8 +841,12 @@ fn unit_rows(result: &nexdb_core::query::ResultSet) -> Vec<(i64, i64)> {
 pub struct OpStats {
     /// Completed operations (committed, read, or skipped).
     pub count: u64,
-    /// Latency p50 / p99 / p99.9 / max, retries included.
+    /// Latency p50 / p99 / p99.9 / max, retries included. Paced runs count from the
+    /// operation's scheduled start (queueing included).
     pub latency: [Duration; 4],
+    /// Phase 23 item 0: service time p50 / p99 / p99.9 / max, from the operation's execution
+    /// start (equal to `latency` in a closed loop).
+    pub service: [Duration; 4],
     /// Commits that needed at least one retry.
     pub retried: u64,
     /// Total conflict retries.
@@ -877,6 +884,9 @@ pub struct EshopReport {
     pub facet_dirty_inserts: [u64; 6],
     /// Index and projection memory at the end (`Engine::representation_bytes`).
     pub representation_bytes: String,
+    /// Phase 23 item 0: rows the history reads fetched over the measured window, mean and
+    /// max per operation.
+    pub history_rows_fetched: (f64, u64),
 }
 
 fn write_bytes() -> u64 {
@@ -892,12 +902,16 @@ fn write_bytes() -> u64 {
 #[derive(Default)]
 struct Samples {
     lat: HashMap<Op, Vec<Duration>>,
+    service: HashMap<Op, Vec<Duration>>,
     stats: HashMap<Op, OpStats>,
+    /// History rows fetched: sum, max.
+    history_rows: (u64, u64),
 }
 
 impl Samples {
-    fn record(&mut self, op: Op, d: Duration, outcome: &Outcome) {
+    fn record(&mut self, op: Op, d: Duration, service: Duration, outcome: &Outcome) {
         self.lat.entry(op).or_default().push(d);
+        self.service.entry(op).or_default().push(service);
         let st = self.stats.entry(op).or_default();
         st.count += 1;
         match outcome {
@@ -918,6 +932,11 @@ impl Samples {
         for (op, mut v) in other.lat {
             self.lat.entry(op).or_default().append(&mut v);
         }
+        for (op, mut v) in other.service {
+            self.service.entry(op).or_default().append(&mut v);
+        }
+        self.history_rows.0 += other.history_rows.0;
+        self.history_rows.1 = self.history_rows.1.max(other.history_rows.1);
         for (op, st) in other.stats {
             let mine = self.stats.entry(op).or_default();
             mine.count += st.count;
@@ -996,6 +1015,8 @@ pub fn run(engine: &Engine, s: &Eshop, opts: &EshopOpts) -> EshopReport {
                         pick(&mut rng)
                     };
                     done += 1;
+                    let started = Instant::now();
+                    let mut fetched = None;
                     let now = now_ms(start);
                     let outcome = match op {
                         Op::Checkout => {
@@ -1034,13 +1055,17 @@ pub fn run(engine: &Engine, s: &Eshop, opts: &EshopOpts) -> EshopReport {
                             Outcome::Done
                         }
                         Op::History => {
-                            history(engine, s, &mut rng);
+                            fetched = Some(history(engine, s, &mut rng) as u64);
                             Outcome::Done
                         }
                         Op::Analytics => unreachable!("analytics runs on its own thread"),
                     };
                     if measuring.load(Ordering::Relaxed) || opts.ops.is_some() {
-                        samples.record(op, t0.elapsed(), &outcome);
+                        samples.record(op, t0.elapsed(), started.elapsed(), &outcome);
+                        if let Some(n) = fetched {
+                            samples.history_rows.0 += n;
+                            samples.history_rows.1 = samples.history_rows.1.max(n);
+                        }
                     }
                 }
                 samples
@@ -1055,7 +1080,8 @@ pub fn run(engine: &Engine, s: &Eshop, opts: &EshopOpts) -> EshopReport {
                     let today = now_ms(start) / DAY_MS;
                     std::hint::black_box(revenue_since(engine, today - 6));
                     if measuring.load(Ordering::Relaxed) || opts.ops.is_some() {
-                        samples.record(Op::Analytics, t0.elapsed(), &Outcome::Done);
+                        let d = t0.elapsed();
+                        samples.record(Op::Analytics, d, d, &Outcome::Done);
                     }
                     if opts.ops.is_some() || stop.load(Ordering::Relaxed) {
                         break;
@@ -1112,13 +1138,21 @@ pub fn run(engine: &Engine, s: &Eshop, opts: &EshopOpts) -> EshopReport {
         let Some(mut st) = all.stats.remove(&op) else {
             continue;
         };
-        let lat = all.lat.remove(&op).unwrap_or_default();
-        st.latency = [
-            percentile(&lat, 50.0),
-            percentile(&lat, 99.0),
-            percentile(&lat, 99.9),
-            lat.iter().max().copied().unwrap_or_default(),
-        ];
+        let quantiles = |lat: &[Duration]| {
+            [
+                percentile(lat, 50.0),
+                percentile(lat, 99.0),
+                percentile(lat, 99.9),
+                lat.iter().max().copied().unwrap_or_default(),
+            ]
+        };
+        st.latency = quantiles(&all.lat.remove(&op).unwrap_or_default());
+        st.service = quantiles(&all.service.remove(&op).unwrap_or_default());
+        if op == Op::History && st.count > 0 {
+            #[allow(clippy::cast_precision_loss)]
+            let mean = all.history_rows.0 as f64 / st.count as f64;
+            report.history_rows_fetched = (mean, all.history_rows.1);
+        }
         total += st.count;
         report.ops.push((op, st));
     }
@@ -1217,6 +1251,32 @@ pub fn render(report: &EshopReport, load: Duration) -> String {
             st.retries,
             st.aborted,
             st.skipped
+        );
+    }
+    let _ = writeln!(
+        out,
+        "history rows fetched/op: mean {:.1}, max {}",
+        report.history_rows_fetched.0, report.history_rows_fetched.1
+    );
+    let _ = writeln!(
+        out,
+        "service time (from execution start; paced latency above counts from the scheduled start):"
+    );
+    let _ = writeln!(
+        out,
+        "{:<13} {:>9} {:>10} {:>10} {:>10} {:>10}",
+        "op", "count", "p50", "p99", "p99.9", "max"
+    );
+    for (op, st) in &report.ops {
+        let _ = writeln!(
+            out,
+            "{:<13} {:>9} {:>10.3?} {:>10.3?} {:>10.3?} {:>10.3?}",
+            op.name(),
+            st.count,
+            st.service[0],
+            st.service[1],
+            st.service[2],
+            st.service[3]
         );
     }
     let _ = writeln!(out, "emulations:");

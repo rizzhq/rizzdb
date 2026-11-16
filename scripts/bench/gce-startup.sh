@@ -71,6 +71,16 @@ suite_reads() {
     --lines "${NEXDB_LINES:-10000000}" --csv /mnt/nvme/lines.csv
 }
 
+# Phase 23 (exits 8, 10, 11): suite_reads plus the e-shop paced at a fixed rate (180 ops/s,
+# NEXDB_RATE to override), the same in the pre and the post runs, so latencies compare at
+# equal load (Phase 21 retro). The history gate reads the paced run's service-time p99 and
+# needs >= 2000 history samples; NEXDB_PACED_SECONDS lengthens the run if a run falls short.
+suite_indexes() {
+  suite_reads
+  run_cmd eshop-paced-nvme "$BIN/nexdb-experiment" eshop --dir /mnt/nvme/eshop-paced \
+    --rate "${NEXDB_RATE:-180}" --seconds "${NEXDB_PACED_SECONDS:-120}"
+}
+
 suite_analytics() {
   run_cmd eshop-analytics "$BIN/nexdb-experiment" eshop-analytics --dir /mnt/nvme/analytics \
     --lines "${NEXDB_LINES:-10000000}" --csv /mnt/nvme/lines.csv
