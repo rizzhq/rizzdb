@@ -20,7 +20,7 @@ use nexdb_core::{
     TableDef, TableId, Value, ValueRange,
 };
 use nexdb_log::{DurableConfig, SimVfs};
-use nexdb_model::history::{HistoryConfig, OpResult, execute, generate, result_matches};
+use nexdb_model::history::{HistoryConfig, Op, OpResult, execute, generate, result_matches};
 use nexdb_model::{Model, seed};
 use nexdb_query::{Reader, execute_traced};
 use nexdb_txn::{Engine, EngineConfig, TestHooks, Txn};
@@ -450,6 +450,69 @@ fn queries_match_the_reference_across_schema_changes() {
             st.errors > 10,
             "queries failing to bind after a rename or drop: {}",
             st.errors
+        );
+    }
+}
+
+/// Phase 22 item 10 (exit 7): histories with the `lines` table (composite key, `Decimal`,
+/// `Date`, nullable `Timestamp`), patches of both tables and queries on `lines` (filters on
+/// the leading key column and the new types, `GROUP BY day` with `SUM`/`AVG`/`MIN`/`MAX` of
+/// them): every query equals the reference evaluator on every path, on reference, LSM and
+/// column tables.
+#[test]
+fn lines_queries_match_the_reference_on_every_storage() {
+    let cfg = HistoryConfig {
+        gc_ratio: 0.05,
+        projection_ratio: 0.2,
+        index_ratio: 0.2,
+        query_ratio: 0.3,
+        lines_ratio: 0.4,
+        ..HistoryConfig::default()
+    };
+    let stats = Rc::new(RefCell::new(Stats::default()));
+    let (mut lines_queries, mut lines_answered) = (0, 0);
+    for storage in [
+        nexdb_txn::RowStorage::Reference,
+        nexdb_txn::RowStorage::Lsm,
+        nexdb_txn::RowStorage::Column,
+    ] {
+        seed::for_each_seed(200, |s| {
+            let ops = generate(s, &cfg);
+            lines_queries += ops
+                .iter()
+                .filter(|o| matches!(o, Op::Query { query, .. } if query.table == "lines"))
+                .count();
+            let expected = execute(&mut Model::new(), &ops);
+            let engine_config = EngineConfig {
+                row_storage: storage,
+                ..config()
+            };
+            let engine = Engine::create(Arc::new(SimVfs::new(s)), engine_config).unwrap();
+            let mut target = common::EngineTarget::new(&engine);
+            let st = stats.clone();
+            let e = &engine;
+            target.query_hook = Some(Box::new(move |txn, q| {
+                run_query(e, txn, q, &mut st.borrow_mut())
+            }));
+            let actual = execute(&mut target, &ops);
+            for (i, (a, b)) in actual.iter().zip(&expected).enumerate() {
+                if let Err(m) = result_matches(b, a) {
+                    panic!("{storage:?} seed {s} op {i}: {:?}: {m}", ops[i]);
+                }
+                if matches!(&ops[i], Op::Query { query, .. } if query.table == "lines")
+                    && matches!(b, OpResult::Expected(Ok(r)) if !r.result.is_empty())
+                {
+                    lines_answered += 1;
+                }
+            }
+        });
+    }
+    let st = stats.borrow();
+    eprintln!("{st:#?}; lines queries {lines_queries}, with rows {lines_answered}");
+    if seed::env_seed().is_none() {
+        assert!(
+            lines_queries > 500 && lines_answered > 250,
+            "lines queries: {lines_queries}, with rows {lines_answered}"
         );
     }
 }

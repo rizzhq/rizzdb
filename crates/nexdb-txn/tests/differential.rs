@@ -171,6 +171,66 @@ fn batched_reads_match_the_model_on_every_storage() {
     }
 }
 
+/// Phase 22 item 10 (exit 7): histories with the `lines` table (composite key `(order_id,
+/// line)`, `Decimal(12, 2)`, `Date`, nullable `Timestamp`): inserts, full updates, deletes,
+/// `update_columns` patches of `lines` and `items`, point reads by the composite key, one-order
+/// prefix ranges and ranges with one- or two-component bounds, equal the model (whose ranges
+/// are on value tuples, independent of the key encoding) on reference, LSM and column tables;
+/// a third of the histories also alter `items` (then without `items` patches).
+#[test]
+fn lines_histories_match_the_model_on_every_storage() {
+    use nexdb_model::history::Op;
+    let plain = HistoryConfig {
+        gc_ratio: 0.05,
+        range_ratio: 0.2,
+        lines_ratio: 0.4,
+        ..HistoryConfig::default()
+    };
+    let ddl = HistoryConfig {
+        ddl_ratio: 0.02,
+        ..plain.clone()
+    };
+    let (mut patches, mut ranges, mut prefixes, mut done, mut refused) = (0, 0, 0, 0, 0);
+    for (cfg, n) in [
+        (reference_config(), 300),
+        (config(), 300),
+        (column_config(), 300),
+    ] {
+        seed::for_each_seed(n, |s| {
+            let history = if s % 3 == 0 { &ddl } else { &plain };
+            let ops = generate(s, history);
+            let expected = execute(&mut Model::new(), &ops);
+            let engine = Engine::create(Arc::new(SimVfs::new(s)), cfg.clone()).unwrap();
+            let actual = execute(&mut common::EngineTarget::new(&engine), &ops);
+            for (i, (a, b)) in actual.iter().zip(&expected).enumerate() {
+                assert_eq!(a, b, "{:?} seed {s} op {i}: {:?}", cfg.row_storage, ops[i]);
+                match &ops[i] {
+                    Op::UpdateColumns { .. } => {
+                        patches += 1;
+                        done += usize::from(*b == OpResult::Done);
+                        refused += usize::from(matches!(b, OpResult::Failed(_)));
+                    }
+                    Op::LinesScanRange { .. } => {
+                        ranges += usize::from(matches!(b, OpResult::Rows(r) if r.len() > 1));
+                    }
+                    Op::ScanPrefix { .. } => prefixes += 1,
+                    _ => {}
+                }
+            }
+        });
+    }
+    eprintln!(
+        "patches {patches} ({done} applied, {refused} refused), ranges of several rows {ranges}, \
+         prefixes {prefixes}"
+    );
+    if seed::env_seed().is_none() {
+        assert!(
+            done > 1_000 && ranges > 1_000 && prefixes > 500,
+            "{done} {ranges} {prefixes}"
+        );
+    }
+}
+
 /// The same on the reference authority, which also leaves exactly one version per live row
 /// after a GC without pins (a physical effect the LSM leaves to its compactions).
 #[test]
