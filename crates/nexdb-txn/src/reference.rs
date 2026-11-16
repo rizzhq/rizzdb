@@ -179,6 +179,9 @@ impl Versions {
             m.row_id
         );
         match (&m.op, live) {
+            (MutationOp::Patch { .. }, _) => unreachable!(
+                "phase-22/8b1: replay refuses patches, and nothing writes them before item 8b2"
+            ),
             (MutationOp::Delete, live) => assert!(
                 live.is_some(),
                 "engine bug: table {} delete of {:?}, which is not live",
@@ -600,6 +603,9 @@ impl ApplySink for RefAuthority {
                     v.keys.entry(key).or_default().insert(m.row_id);
                     Some(row.clone())
                 }
+                MutationOp::Patch { .. } => unreachable!(
+                    "phase-22/8b1: replay refuses patches, and nothing writes them before item 8b2"
+                ),
                 MutationOp::Delete => None,
             };
             let new = size(row.as_ref());
@@ -912,6 +918,9 @@ mod tests {
             for m in &mutations {
                 let previous = match &m.op {
                     MutationOp::Put(row) => self.rows.insert(m.row_id, row.clone()),
+                    MutationOp::Patch { .. } => unreachable!(
+                        "phase-22/8b1: replay refuses patches, and nothing writes them before item 8b2"
+                    ),
                     MutationOp::Delete => self.rows.remove(&m.row_id),
                 };
                 if let Some(previous) = previous {

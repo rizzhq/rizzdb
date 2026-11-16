@@ -19,7 +19,7 @@ use nexdb_log::codec::FORMAT_1;
 use nexdb_log::files::{FILE_ID_LEASE, FileId, FileKind, SmallFileWriter, file_name};
 use nexdb_log::manifest::{AnyManifest, DerivedState, RepKey};
 use nexdb_log::recovery::{
-    self, FullStateTarget, OwnedPrev, ReplayTarget, lost_segment_name, report_name,
+    self, FullStateTarget, ReplayTarget, ResolvedRows, lost_segment_name, report_name,
 };
 use nexdb_log::testing::MirroredDurable;
 use nexdb_log::testing::{
@@ -1263,16 +1263,19 @@ impl ReplayTarget for Routing {
         &mut self,
         ts: Timestamp,
         record: &CommitRecord,
-    ) -> Result<Result<Vec<Option<OwnedPrev>>, String>, Error> {
+    ) -> Result<Result<ResolvedRows, String>, Error> {
         self.validated.push(ts.get());
         self.inner.validate(ts, record)
     }
 
-    fn apply(&mut self, record: &CommitRecord, prevs: &[Option<OwnedPrev>]) -> Result<(), Error> {
-        assert_eq!(prevs.len(), record.mutations.len());
-        self.applied
-            .push((record.commit_ts.get(), prevs.iter().all(Option::is_none)));
-        self.inner.apply(record, prevs)
+    fn apply(&mut self, record: &CommitRecord, rows: &ResolvedRows) -> Result<(), Error> {
+        assert_eq!(rows.prevs.len(), record.mutations.len());
+        assert_eq!(rows.images.len(), record.mutations.len());
+        self.applied.push((
+            record.commit_ts.get(),
+            rows.prevs.iter().all(Option::is_none),
+        ));
+        self.inner.apply(record, rows)
     }
 }
 

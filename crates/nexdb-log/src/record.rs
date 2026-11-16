@@ -1,7 +1,8 @@
 //! WAL record types (ADR 0002, 0012).
 
 use nexdb_core::{
-    CatalogVersion, IndexDef, ProjectionDef, Row, RowId, TableDef, TableId, Timestamp, TxnId,
+    CatalogVersion, ColumnId, IndexDef, ProjectionDef, Row, RowId, TableDef, TableId, Timestamp,
+    TxnId, Value,
 };
 
 /// One WAL record: a committed transaction or a DDL statement.
@@ -74,7 +75,7 @@ pub struct RowMutation {
     pub table: TableId,
     /// The row.
     pub row_id: RowId,
-    /// Full after-image or delete.
+    /// Full after-image, partial-column update or delete.
     pub op: MutationOp,
 }
 
@@ -85,6 +86,17 @@ pub enum MutationOp {
     Put(Row),
     /// Delete.
     Delete,
+    /// Phase 22 (ADR 0027): an update of some slots of a live row. The after-image is the
+    /// version committed at `base_ts` (the one the patch supersedes), conformed to the
+    /// definition at the record's catalog version, with `slots` replaced; replay checks that
+    /// the live version is that one.
+    Patch {
+        /// The commit timestamp of the superseded version (`0 < base_ts < commit_ts`).
+        base_ts: Timestamp,
+        /// The changed slots and their new values: non-empty, strictly ascending by column,
+        /// no key column.
+        slots: Vec<(ColumnId, Value)>,
+    },
 }
 
 /// A DDL statement.

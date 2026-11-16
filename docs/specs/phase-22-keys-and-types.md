@@ -1124,6 +1124,28 @@ Clarifications made during implementation (added by implementation commits).
   `nexdb_model::history::value_range` takes the table's definition and asserts a one-column
   key. `Key::of_values` (item 6, note 29) is deleted: nothing used it outside a test, and
   `Key::of_row` is the unchecked form the engine uses.
+- **Item 8a.** (43) `MutationOp::Patch { base_ts, slots }` (`record.rs`) and its codec (tag 2,
+  `get_patch`: zero slots, `base_ts` 0 or not below `commit_ts`, unsorted or repeated slots are
+  decode errors; golden `patch_golden_bytes`, the stock decrement's mutation is 36 bytes; the
+  codec proptests draw canonical patches). `validate_meta` checks a patch's slots against the
+  definition (`check_patch`: in range, live, not a key column, admitted, NULL only where
+  nullable). `validate_commit_rows` returns `ResolvedRows { prevs, images }` with the two patch
+  violations ("patch of a missing row", "patch of another version (base_ts B, live version at
+  T)", naming the live version's key) and resolves a valid patch's image with
+  `recovery::patch_image` (`conform(base)` with the slots replaced); `OwnedPrev` gains `ts` and
+  `row` (kept for patches only; the commit path's prevs carry `Timestamp::ZERO` and `None`).
+  `DurableState` applies patches from its live row. `EngineReplay::live` reads through
+  `multi_get`; `ReplayTarget::validate`/`apply` take `ResolvedRows` (`ResolvedRows::none` for
+  derived-only records) in every target. **Deviation:** until item 8b1 gives the engine's
+  storages and representations after-images, `EngineReplay` refuses a record holding a patch
+  (a row-level violation in `validate`; `Unsupported` from `apply` for a derived-only record,
+  which is not validated), and the engine's `MutationOp` matches have temporary
+  `unreachable!("phase-22/8b1: …")` arms, unreachable because of that refusal and because
+  nothing writes a patch before item 8b2 (test `engine_replay_refuses_patches_until_item_8b1`,
+  `recovery_v2.rs`, which also resolves the same patch in the log's state). Tests:
+  `patches_resolve_against_the_live_version` (`state.rs`: both violations, the slot rules,
+  the resolved image and prev, a chain of two patches, a row stored before an `ADD`). No WAL
+  bytes change for existing records, so the crash-loop pins cannot move.
 
 ## Review log
 

@@ -171,6 +171,9 @@ impl ShadowValidator {
         for m in &c.mutations {
             let image = match &m.op {
                 MutationOp::Put(row) => Some(row.clone()),
+                MutationOp::Patch { .. } => unreachable!(
+                    "phase-22/8b1: replay refuses patches, and nothing writes them before item 8b2"
+                ),
                 MutationOp::Delete => None,
             };
             h.chains

@@ -682,6 +682,9 @@ impl IndexWriter {
                     .insert(code);
                 self.latest.set(seq, Some(code));
             }
+            MutationOp::Patch { .. } => unreachable!(
+                "phase-22/8b1: replay refuses patches, and nothing writes them before item 8b2"
+            ),
             MutationOp::Delete => self.latest.set(seq, None),
         }
         self.root.rows = self.latest.rows();
@@ -931,6 +934,9 @@ impl IndexWriter {
                     self.codes
                         .try_intern(row.get_or(self.column, &self.shared.default))
                         .ok_or_else(|| self.code_limit("replay"))?,
+                ),
+                MutationOp::Patch { .. } => unreachable!(
+                    "phase-22/8b1: replay refuses patches, and nothing writes them before item 8b2"
                 ),
                 MutationOp::Delete => None,
             };

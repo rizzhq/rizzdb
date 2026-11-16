@@ -33,8 +33,8 @@ use nexdb_core::{Error, Key, Result, RowId, TableDef, TableId, Timestamp};
 use nexdb_log::files::corrupted;
 use nexdb_log::manifest::{DerivedState, RepKey};
 use nexdb_log::recovery::{
-    self, OwnedPrev, RecoveryPlan, ReplayTarget, RowLookup, extend_lease_before_replay,
-    validate_commit_rows,
+    self, OwnedPrev, RecoveryPlan, ReplayTarget, ResolvedRows, RowLookup,
+    extend_lease_before_replay, validate_commit_rows,
 };
 use nexdb_log::{Checkpointer, CommitRecord, Durable, Phase, Vfs};
 
@@ -205,9 +205,17 @@ impl RowLookup for EngineReplay<'_> {
     ) -> std::result::Result<Option<OwnedPrev>, Self::Error> {
         let t = self.table(table);
         let at = t.table.sink.applied_through();
-        Ok(t.table.reader.get(at, id)?.map(|old| OwnedPrev {
+        // Phase 22: through `multi_get`, whose rows carry their version's commit timestamp (a
+        // patch's `base_ts` is checked against it).
+        let fetched = t
+            .table
+            .reader
+            .multi_get(at, &[id], crate::table::Projection::Rows)?;
+        Ok(fetched.into_rows().pop().map(|(_, ts, old)| OwnedPrev {
             len: u32::try_from(nexdb_log::codec::row_len(&old)).unwrap_or(u32::MAX),
             key: t.def.key_of(&old),
+            ts,
+            row: Some(old),
         }))
     }
 
@@ -276,11 +284,38 @@ impl ReplayTarget for EngineReplay<'_> {
         &mut self,
         ts: Timestamp,
         record: &CommitRecord,
-    ) -> Result<std::result::Result<Vec<Option<OwnedPrev>>, String>> {
+    ) -> Result<std::result::Result<ResolvedRows, String>> {
+        // Phase 22 items 8a–8b1: the engine's storages and representations apply puts and
+        // deletes only until item 8b1 gives them after-images, and nothing writes a patch
+        // before item 8b2, so a patch is refused here as a row-level violation.
+        if let Some(m) = record
+            .mutations
+            .iter()
+            .find(|m| matches!(m.op, nexdb_log::MutationOp::Patch { .. }))
+        {
+            return Ok(Err(format!(
+                "table {}, {:?}: a patch, which this build does not replay yet (Phase 22 item 8b1)",
+                m.table, m.row_id
+            )));
+        }
         validate_commit_rows(record, self.applies(ts), &*self)
     }
 
-    fn apply(&mut self, record: &CommitRecord, prevs: &[Option<OwnedPrev>]) -> Result<()> {
+    fn apply(&mut self, record: &CommitRecord, rows: &ResolvedRows) -> Result<()> {
+        // A derived-only record is not validated: refuse its patches here (items 8a–8b1).
+        if record
+            .mutations
+            .iter()
+            .any(|m| matches!(m.op, nexdb_log::MutationOp::Patch { .. }))
+        {
+            return Err(Error::Unsupported {
+                message: format!(
+                    "a patch in the record at {}, which this build does not replay yet (Phase 22 item 8b1)",
+                    record.commit_ts
+                ),
+            });
+        }
+        let prevs = &rows.prevs;
         let ts = record.commit_ts;
         // Every mutation of a replayed record counts, also one only a derived component
         // applies (Phase 14 routing): a persisted representation replays it.
