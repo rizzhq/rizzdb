@@ -1,0 +1,19 @@
+lsm config: LsmConfig { memory_budget: 268435456, block_bytes: 4096, bloom_bits_per_key: 10, run_target_bytes: 8388608, level_base_bytes: 33554432, level_ratio: 10, l0_trigger: 4, l0_stop: 12, max_frozen: 2, max_memtable_age: 60s, checkpoint_wal_bytes: 67108864, stall_timeout: 60s, memtable_bytes: None, block_cache: true, max_block_entries: 1024, column_block_bytes: 16384 }
+eshop: load 44.2 s, 120.0 s measured, 376 ops/s, 144 commits/s, 4028 bytes written/commit
+facet dirty max (brand, category, color, size, material, price_band): [0, 0, 0, 0, 0, 549]
+wal bytes/commit: 200
+facet dirty inserts (brand, category, color, size, material, price_band): [0, 0, 0, 0, 0, 491]
+representations: RepresentationBytes { segments: 0, deltas: 0, indexes: 46743108 }
+op                count        p50        p99      p99.9        max  retried  retries  aborted  skipped
+checkout           4409    1.257ms   17.835ms   24.699ms   32.072ms       33      327       52      395
+cart              11125  979.700µs   16.601ms   23.410ms   33.237ms        0        0        0        0
+price_stock        2216  932.764µs   15.949ms   26.341ms   31.044ms        3       53       10        0
+facet             15741   15.544ms  277.723ms  333.028ms  369.941ms        0        0        0        0
+facet_global       2226   25.164µs  627.313µs    7.305ms   12.063ms        0        0        0        0
+history            9086  132.662µs  122.600ms  181.995ms  232.576ms        0        0        0        0
+analytics           357  330.483ms  441.795ms  507.898ms  507.898ms        0        0        0        0
+emulations:
+  facet: no filtered facet counts and no index intersection: one index lookup on the more selective filter, the other filter and all counts in the client over fetched rows
+  history: no range index on (customer, created): equality index lookup, then a client-side sort
+  analytics: no expressions in aggregates: SUM over a stored amount = qty * price column
+lock holds p99.9: [(Commit, 8.192ms), (Catalog, 1µs), (Authority, 2.048ms), (Projection, 0ns), (Index, 1µs), (Registry, 128µs), (Subscription, 755ns), (Lsm, 2µs), (Durability, 512µs)]
