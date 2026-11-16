@@ -601,12 +601,44 @@ pub fn gen_range(rng: &mut ChaCha8Rng, key_space: i64) -> (Bound<i64>, Bound<i64
     (side(rng, a), side(rng, b))
 }
 
-/// The `KeyRange` of an `i64` key range.
+/// The `KeyRange` of value bounds on a one-column key whose type is the bounds' literal type
+/// (`DataType::of_literal`; a decimal's precision does not change its encoding).
+///
+/// # Panics
+///
+/// Panics for NULL bounds or bounds of two types.
+pub fn value_range(lower: Bound<Value>, upper: Bound<Value>) -> KeyRange {
+    let t = [&lower, &upper]
+        .into_iter()
+        .find_map(|b| match b {
+            Bound::Included(v) | Bound::Excluded(v) => DataType::of_literal(v),
+            Bound::Unbounded => None,
+        })
+        .unwrap_or(DataType::Int64);
+    KeyRange::from_typed_values(
+        &[t],
+        lower.as_ref().map(std::slice::from_ref),
+        upper.as_ref().map(std::slice::from_ref),
+    )
+    .expect("bounds of one key type")
+}
+
+/// The `KeyRange` of an `i64` key range (the `items` table's one-column `Int64` key).
+///
+/// # Panics
+///
+/// Never: `Int64` bounds of one component are always a valid range.
 pub fn key_range(lower: Bound<i64>, upper: Bound<i64>) -> KeyRange {
-    KeyRange {
-        lower: lower.map(Value::Int64),
-        upper: upper.map(Value::Int64),
-    }
+    let (lower, upper) = (
+        lower.map(|v| [Value::Int64(v)]),
+        upper.map(|v| [Value::Int64(v)]),
+    );
+    KeyRange::from_typed_values(
+        &[DataType::Int64],
+        lower.as_ref().map(|v| &v[..]),
+        upper.as_ref().map(|v| &v[..]),
+    )
+    .expect("Int64 bounds")
 }
 
 struct OpenTxn {
@@ -763,7 +795,7 @@ pub trait HistoryTarget {
         &self,
         txn: &Self::Txn,
         table: TableId,
-        key: &Value,
+        key: &[Value],
     ) -> Result<Option<(RowId, Row)>, Error>;
     /// Reads the whole table.
     fn scan(&self, txn: &Self::Txn, table: TableId) -> Result<Vec<(RowId, Row)>, Error>;
@@ -888,7 +920,7 @@ impl HistoryTarget for Model {
         &self,
         txn: &ModelTxn,
         table: TableId,
-        key: &Value,
+        key: &[Value],
     ) -> Result<Option<(RowId, Row)>, Error> {
         txn.get_by_pk(self, table, key)
     }
@@ -1157,7 +1189,7 @@ pub fn execute_steps<T: HistoryTarget>(
                 let txn = open.get_mut(&id).unwrap();
                 // A read error (an LSM table's run read after a crash halt, Phase 13b) is the
                 // operation's result; the model never fails a read.
-                match target.get_by_pk(txn, table, &Value::Int64(*key)) {
+                match target.get_by_pk(txn, table, &[Value::Int64(*key)]) {
                     Err(e) => OpResult::Failed(e),
                     Ok(None) => OpResult::KeyNotVisible,
                     Ok(Some((row_id, _))) => {
@@ -1171,7 +1203,7 @@ pub fn execute_steps<T: HistoryTarget>(
             }
             Op::Delete { key, .. } => {
                 let txn = open.get_mut(&id).unwrap();
-                match target.get_by_pk(txn, table, &Value::Int64(*key)) {
+                match target.get_by_pk(txn, table, &[Value::Int64(*key)]) {
                     Err(e) => OpResult::Failed(e),
                     Ok(None) => OpResult::KeyNotVisible,
                     Ok(Some((row_id, _))) => match target.delete(txn, table, row_id) {
@@ -1181,7 +1213,7 @@ pub fn execute_steps<T: HistoryTarget>(
                 }
             }
             Op::GetByPk { key, .. } => target
-                .get_by_pk(&open[&id], table, &Value::Int64(*key))
+                .get_by_pk(&open[&id], table, &[Value::Int64(*key)])
                 .map_or_else(OpResult::Failed, OpResult::Row),
             Op::Scan { .. } => target
                 .scan(&open[&id], table)

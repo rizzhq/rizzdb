@@ -137,7 +137,7 @@ fn an_entry_less_table_is_checkpointed_and_reopened() {
     assert_eq!(keys_of(&e, t), (0..50).collect::<Vec<_>>());
     let tx = e.begin_read_only();
     assert_eq!(
-        tx.get_by_pk(t, &Value::Int64(7)).unwrap().map(|(_, r)| r),
+        tx.get_by_pk(t, &[Value::Int64(7)]).unwrap().map(|(_, r)| r),
         Some(row(7))
     );
     assert_eq!(e.lsm_status(t).unwrap().row_runs[0], 6);
@@ -617,16 +617,16 @@ fn transactions_read_through_flushes_and_compactions() {
     assert!(e.lsm_status(t).unwrap().compactions > 0);
     let tx = e.begin_read_only();
     assert_eq!(tx.get(t, ids[0]).unwrap(), None);
-    assert_eq!(tx.get_by_pk(t, &Value::Int64(0)).unwrap(), None);
+    assert_eq!(tx.get_by_pk(t, &[Value::Int64(0)]).unwrap(), None);
     assert_eq!(
-        tx.get_by_pk(t, &Value::Int64(5)).unwrap(),
+        tx.get_by_pk(t, &[Value::Int64(5)]).unwrap(),
         Some((ids[5], Row::new(vec![Value::Int64(5), Value::Null])))
     );
     assert_eq!(tx.scan(t).unwrap().len(), 19);
-    let range = nexdb_core::KeyRange {
-        lower: std::ops::Bound::Included(Value::Int64(3)),
-        upper: std::ops::Bound::Excluded(Value::Int64(8)),
-    };
+    let range = nexdb_model::history::value_range(
+        std::ops::Bound::Included(Value::Int64(3)),
+        std::ops::Bound::Excluded(Value::Int64(8)),
+    );
     assert_eq!(tx.scan_range(t, &range).unwrap().len(), 5);
     drop(tx);
     // A key re-inserted after its delete.
@@ -635,7 +635,7 @@ fn transactions_read_through_flushes_and_compactions() {
     tx.commit().unwrap();
     let tx = e.begin_read_only();
     assert_eq!(
-        tx.get_by_pk(t, &Value::Int64(0)).unwrap(),
+        tx.get_by_pk(t, &[Value::Int64(0)]).unwrap(),
         Some((again, row(0)))
     );
 }

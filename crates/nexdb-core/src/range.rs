@@ -9,85 +9,18 @@ use crate::schema::TableDef;
 use crate::types::DataType;
 use crate::value::Value;
 
-/// A range of primary-key values; either side may be unbounded.
+/// A range of encoded keys (ADR 0025 decision 4), built from bounds on value prefixes of a
+/// table's key ([`KeyRange::from_values`], [`KeyRange::prefix`]). A non-empty range's bounds
+/// are valid `BTreeMap::range` bounds.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeyRange {
-    /// Lower bound.
-    pub lower: Bound<Value>,
-    /// Upper bound.
-    pub upper: Bound<Value>,
-}
-
-impl KeyRange {
-    /// The range of all keys.
-    pub fn all() -> Self {
-        Self {
-            lower: Bound::Unbounded,
-            upper: Bound::Unbounded,
-        }
-    }
-
-    /// Checks that each bounded side has the primary key's type (`Null` never does).
-    pub fn validate(&self, def: &TableDef) -> Result<()> {
-        let pk = def.key_column();
-        let pk_type = def.columns[pk.index()].data_type;
-        for bound in [&self.lower, &self.upper] {
-            if let Bound::Included(v) | Bound::Excluded(v) = bound
-                && !pk_type.admits(v)
-            {
-                return Err(Error::TypeMismatch { column: pk });
-            }
-        }
-        Ok(())
-    }
-
-    /// Whether no key can be in the range: lower above upper, or equal bounds with an excluded
-    /// side. Checked before any `BTreeMap::range` call, which panics on such bounds.
-    pub fn is_empty(&self) -> bool {
-        match (&self.lower, &self.upper) {
-            (Bound::Unbounded, _) | (_, Bound::Unbounded) => false,
-            (Bound::Included(l), Bound::Included(u)) => l > u,
-            (Bound::Included(l) | Bound::Excluded(l), Bound::Included(u) | Bound::Excluded(u)) => {
-                l >= u
-            }
-        }
-    }
-
-    /// Whether `key` is in the range.
-    pub fn contains(&self, key: &Value) -> bool {
-        let above = match &self.lower {
-            Bound::Unbounded => true,
-            Bound::Included(l) => key >= l,
-            Bound::Excluded(l) => key > l,
-        };
-        let below = match &self.upper {
-            Bound::Unbounded => true,
-            Bound::Included(u) => key <= u,
-            Bound::Excluded(u) => key < u,
-        };
-        above && below
-    }
-
-    /// The bounds as a `BTreeMap::range` argument. Only valid for a non-empty range.
-    pub fn bounds(&self) -> (Bound<&Value>, Bound<&Value>) {
-        (self.lower.as_ref(), self.upper.as_ref())
-    }
-}
-
-/// A range of encoded keys (ADR 0025 decision 4). A non-empty range's bounds are valid
-/// `BTreeMap::range` bounds.
-///
-/// Phase 22 item 6: beside [`KeyRange`] under this temporary name, not yet used by the engine;
-/// item 7d deletes today's `KeyRange` and renames this type.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EncodedKeyRange {
     /// Lower bound.
     pub lower: Bound<Key>,
     /// Upper bound.
     pub upper: Bound<Key>,
 }
 
-impl EncodedKeyRange {
+impl KeyRange {
     /// The range of all keys.
     pub fn all() -> Self {
         Self {
@@ -235,38 +168,6 @@ mod tests {
     use super::*;
     use Bound::{Excluded, Included, Unbounded};
 
-    fn r(lower: Bound<i64>, upper: Bound<i64>) -> KeyRange {
-        KeyRange {
-            lower: lower.map(Value::Int64),
-            upper: upper.map(Value::Int64),
-        }
-    }
-
-    #[test]
-    fn emptiness_covers_all_equal_bound_cases() {
-        assert!(!r(Included(5), Included(5)).is_empty());
-        assert!(r(Included(5), Excluded(5)).is_empty());
-        assert!(r(Excluded(5), Included(5)).is_empty());
-        assert!(r(Excluded(5), Excluded(5)).is_empty());
-        assert!(r(Included(7), Included(3)).is_empty());
-        assert!(r(Included(7), Excluded(3)).is_empty());
-        assert!(!r(Unbounded, Excluded(i64::MIN)).is_empty());
-        assert!(!r(Excluded(3), Unbounded).is_empty());
-        assert!(!KeyRange::all().is_empty());
-    }
-
-    #[test]
-    fn contains_respects_bound_kinds() {
-        let range = r(Excluded(2), Included(4));
-        assert_eq!(
-            (1..=5)
-                .filter(|k| range.contains(&Value::Int64(*k)))
-                .collect::<Vec<_>>(),
-            vec![3, 4]
-        );
-        assert!(KeyRange::all().contains(&Value::Int64(i64::MIN)));
-    }
-
     mod encoded {
         use std::collections::BTreeSet;
 
@@ -344,7 +245,7 @@ mod tests {
             #[test]
             fn ranges_equal_the_prefix_filter((types, keys, [(lk, _, lp), (uk, _, up)]) in case()) {
                 let (lower, upper) = (bound(lk, &lp), bound(uk, &up));
-                let range = EncodedKeyRange::from_typed_values(&types, lower, upper).unwrap();
+                let range = KeyRange::from_typed_values(&types, lower, upper).unwrap();
                 let set: BTreeSet<Key> = keys
                     .iter()
                     .map(|t| Key::encode_typed(&types, t).unwrap())
@@ -364,7 +265,7 @@ mod tests {
                     prop_assert_eq!(&by_range, &expected);
                 }
                 // A prefix range holds exactly the keys extending the prefix.
-                let prefix = EncodedKeyRange::prefix_typed(&types, &lp).unwrap();
+                let prefix = KeyRange::prefix_typed(&types, &lp).unwrap();
                 for (t, k) in keys.iter().zip(keys.iter().map(|t| Key::encode_typed(&types, t).unwrap())) {
                     prop_assert_eq!(prefix.contains(&k), t.starts_with(&lp));
                 }
@@ -382,27 +283,27 @@ mod tests {
         fn all_ff_prefixes() {
             let two = [DataType::Int64, DataType::Int64];
             let max = [int(i64::MAX)];
-            let r = EncodedKeyRange::from_typed_values(&two, Excluded(&max), Unbounded).unwrap();
+            let r = KeyRange::from_typed_values(&two, Excluded(&max), Unbounded).unwrap();
             assert!(r.is_empty());
             let k = |a: i64, b: i64| Key::encode_typed(&two, &[int(a), int(b)]).unwrap();
             assert!(!r.contains(&k(i64::MAX, i64::MAX)));
-            let r = EncodedKeyRange::from_typed_values(&two, Unbounded, Included(&max)).unwrap();
+            let r = KeyRange::from_typed_values(&two, Unbounded, Included(&max)).unwrap();
             assert_eq!(r.upper, Unbounded);
             assert!(r.contains(&k(i64::MAX, i64::MAX)));
-            let r = EncodedKeyRange::prefix_typed(&two, &max).unwrap();
+            let r = KeyRange::prefix_typed(&two, &max).unwrap();
             assert_eq!(r.upper, Unbounded);
             assert!(r.contains(&k(i64::MAX, 0)) && !r.contains(&k(i64::MAX - 1, i64::MAX)));
             // The empty range with an upper bound still checks the upper bound's values.
             assert!(matches!(
-                EncodedKeyRange::from_typed_values(&two, Excluded(&max), Included(&[Value::Null])),
+                KeyRange::from_typed_values(&two, Excluded(&max), Included(&[Value::Null])),
                 Err(Error::NullViolation { .. })
             ));
             // Full length: ordinary bounds.
             let one = [DataType::Int64];
-            let r = EncodedKeyRange::from_typed_values(&one, Excluded(&max), Unbounded).unwrap();
+            let r = KeyRange::from_typed_values(&one, Excluded(&max), Unbounded).unwrap();
             assert!(!r.is_empty() && !r.contains(&k(0, 0)));
             assert_eq!(r.lower, Excluded(Key::encode_typed(&one, &max).unwrap()));
-            let r = EncodedKeyRange::from_typed_values(&one, Unbounded, Included(&max)).unwrap();
+            let r = KeyRange::from_typed_values(&one, Unbounded, Included(&max)).unwrap();
             assert_eq!(r.upper, Included(Key::encode_typed(&one, &max).unwrap()));
         }
 
@@ -410,7 +311,7 @@ mod tests {
         fn emptiness_and_errors() {
             let t = [DataType::Int64, DataType::Text];
             let r = |l: Bound<&[Value]>, u: Bound<&[Value]>| {
-                EncodedKeyRange::from_typed_values(&t, l, u).unwrap()
+                KeyRange::from_typed_values(&t, l, u).unwrap()
             };
             let five = [int(5)];
             assert!(!r(Included(&five), Included(&five)).is_empty());
@@ -418,20 +319,20 @@ mod tests {
             assert!(r(Excluded(&five), Included(&five)).is_empty());
             assert!(r(Excluded(&five), Excluded(&five)).is_empty());
             assert!(r(Included(&[int(7)]), Included(&five)).is_empty());
-            assert!(!EncodedKeyRange::all().is_empty());
-            assert!(EncodedKeyRange::all().contains(&Key::from_bytes(&[])));
+            assert!(!KeyRange::all().is_empty());
+            assert!(KeyRange::all().contains(&Key::from_bytes(&[])));
             for bad in [&[][..], &[int(1), Value::text("a"), int(2)][..]] {
                 assert!(matches!(
-                    EncodedKeyRange::from_typed_values(&t, Included(bad), Unbounded),
+                    KeyRange::from_typed_values(&t, Included(bad), Unbounded),
                     Err(Error::ArityMismatch { expected: 2, .. })
                 ));
                 assert!(matches!(
-                    EncodedKeyRange::prefix_typed(&t, bad),
+                    KeyRange::prefix_typed(&t, bad),
                     Err(Error::ArityMismatch { expected: 2, .. })
                 ));
             }
             assert!(matches!(
-                EncodedKeyRange::from_typed_values(&t, Unbounded, Excluded(&[Value::text("a")])),
+                KeyRange::from_typed_values(&t, Unbounded, Excluded(&[Value::text("a")])),
                 Err(Error::TypeMismatch { .. })
             ));
         }

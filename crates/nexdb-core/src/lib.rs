@@ -19,7 +19,7 @@ pub use ids::{
     Timestamp, TxnId,
 };
 pub use key::Key;
-pub use range::{EncodedKeyRange, KeyRange};
+pub use range::KeyRange;
 pub use schema::{
     ColumnDef, Evolution, IndexDef, MAX_KEY_COLUMNS, ProjectionDef, Row, SchemaChange, TableDef,
     TableDefInput, TableStorage,

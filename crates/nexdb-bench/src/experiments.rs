@@ -64,7 +64,7 @@ fn update_distinct(engine: &Engine, rows: i64, n: usize, rng: &mut ChaCha8Rng) {
         let mut tx = engine.begin();
         for key in chunk {
             let (rid, old) = tx
-                .get_by_pk(ITEMS, &Value::Int64(*key))
+                .get_by_pk(ITEMS, &[Value::Int64(*key)])
                 .expect("read")
                 .expect("loaded rows exist");
             let mut values = old.values().to_vec();
@@ -571,7 +571,8 @@ pub fn v2(
                 let mut n = 0;
                 for _ in 0..100 {
                     let key = rng.random_range(0..rows);
-                    if let Some((rid, old)) = tx.get_by_pk(ITEMS, &Value::Int64(key)).expect("read")
+                    if let Some((rid, old)) =
+                        tx.get_by_pk(ITEMS, &[Value::Int64(key)]).expect("read")
                     {
                         let mut values = old.values().to_vec();
                         values[2] = Value::Int64(rng.random_range(0..1_000_000));
@@ -1524,7 +1525,7 @@ pub fn latency_with(
             }
             for i in 0..800 {
                 let key = rng.random_range(0..rows);
-                if let Some((rid, old)) = tx.get_by_pk(ITEMS, &Value::Int64(key)).expect("read") {
+                if let Some((rid, old)) = tx.get_by_pk(ITEMS, &[Value::Int64(key)]).expect("read") {
                     if i < 100 {
                         tx.delete(ITEMS, rid).expect("delete");
                     } else {
@@ -1650,7 +1651,7 @@ pub fn latency_with(
                         bytes += logical_bytes(Some(&row));
                         tx.insert(ITEMS, row).expect("insert");
                     } else if let Some((rid, old)) =
-                        tx.get_by_pk(ITEMS, &Value::Int64(key)).expect("read")
+                        tx.get_by_pk(ITEMS, &[Value::Int64(key)]).expect("read")
                     {
                         if kind < 3 {
                             bytes += logical_bytes(None);
@@ -1733,7 +1734,7 @@ pub fn latency_with(
                         }
                         _ => {
                             let key = rng.random_range(0..next_id.load(Ordering::Relaxed));
-                            tx.get_by_pk(ITEMS, &Value::Int64(key)).expect("read");
+                            tx.get_by_pk(ITEMS, &[Value::Int64(key)]).expect("read");
                             record("point read", t.elapsed());
                         }
                     }
@@ -2214,7 +2215,7 @@ pub fn lsm_reads(
         let mut tx = engine.begin();
         for k in (start..(start + 10_000).min(rows)).step_by(10) {
             let (rid, _) = tx
-                .get_by_pk(ITEMS, &Value::Int64(k))
+                .get_by_pk(ITEMS, &[Value::Int64(k)])
                 .expect("read")
                 .expect("loaded");
             tx.delete(ITEMS, rid).expect("delete");
@@ -2294,7 +2295,7 @@ pub fn lsm_reads(
             ops,
             Box::new(|tx, i, _| {
                 usize::from(
-                    tx.get_by_pk(ITEMS, &Value::Int64(present[i]))
+                    tx.get_by_pk(ITEMS, &[Value::Int64(present[i])])
                         .expect("read")
                         .is_some(),
                 )
@@ -2305,7 +2306,7 @@ pub fn lsm_reads(
             ops,
             Box::new(|tx, i, _| {
                 usize::from(
-                    tx.get_by_pk(ITEMS, &Value::Int64(absent[i]))
+                    tx.get_by_pk(ITEMS, &[Value::Int64(absent[i])])
                         .expect("read")
                         .is_some(),
                 )
@@ -2346,10 +2347,10 @@ pub fn lsm_reads(
             "key range of 100",
             ops,
             Box::new(|tx, i, _| {
-                let range = nexdb_core::KeyRange {
-                    lower: std::ops::Bound::Included(Value::Int64(present[i])),
-                    upper: std::ops::Bound::Excluded(Value::Int64(present[i] + 100)),
-                };
+                let range = nexdb_model::history::value_range(
+                    std::ops::Bound::Included(Value::Int64(present[i])),
+                    std::ops::Bound::Excluded(Value::Int64(present[i] + 100)),
+                );
                 tx.scan_range(ITEMS, &range).expect("range").len()
             }),
         ),
@@ -2396,7 +2397,7 @@ pub fn lsm_reads(
         let rids = present
             .iter()
             .map(|k| {
-                tx.get_by_pk(ITEMS, &Value::Int64(*k))
+                tx.get_by_pk(ITEMS, &[Value::Int64(*k)])
                     .expect("read")
                     .expect("present")
                     .0

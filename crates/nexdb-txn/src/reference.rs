@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Bound;
 
 use nexdb_core::{
-    ColumnId, EncodedKeyRange, Key, Result, Row, RowId, TableDef, Timestamp, Value, ValueRange,
+    ColumnId, Key, KeyRange, Result, Row, RowId, TableDef, Timestamp, Value, ValueRange,
 };
 use nexdb_log::{MutationOp, RowMutation};
 
@@ -467,7 +467,7 @@ impl TableReader for RefAuthority {
     fn key_range<'a>(
         &'a self,
         ts: Timestamp,
-        range: &'a EncodedKeyRange,
+        range: &'a KeyRange,
         projection: Projection<'a>,
     ) -> Result<Box<dyn ChunkedRead + 'a>> {
         chunked::key_range(self, ts, range, projection)
@@ -505,7 +505,7 @@ impl ChunkSource for RefAuthority {
     fn key_chunk(
         &self,
         ts: Timestamp,
-        range: &EncodedKeyRange,
+        range: &KeyRange,
         after: Option<&Key>,
         max: usize,
         _slots: Option<&[usize]>,
@@ -953,7 +953,7 @@ mod tests {
     fn key_range_chunk(
         a: &RefAuthority,
         ts: Timestamp,
-        range: &EncodedKeyRange,
+        range: &KeyRange,
         after: Option<&Key>,
         max: usize,
     ) -> (Vec<(RowId, Row)>, Option<Key>) {
@@ -967,8 +967,8 @@ mod tests {
         (rows, chunk.resume)
     }
 
-    fn all_keys() -> EncodedKeyRange {
-        EncodedKeyRange::all()
+    fn all_keys() -> KeyRange {
+        KeyRange::all()
     }
 
     /// The number of versions, counted by walking every chain.
@@ -1000,7 +1000,7 @@ mod tests {
                 [Value::Int64(h.rng.random_range(0..6))],
                 [Value::Int64(h.rng.random_range(6..13))],
             );
-            let range = EncodedKeyRange::from_values(
+            let range = KeyRange::from_values(
                 &kv_def(),
                 Bound::Included(&lower),
                 Bound::Excluded(&upper),

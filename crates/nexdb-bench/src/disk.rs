@@ -156,7 +156,7 @@ fn disk_run(
                     let k = lo + rng.random_range(0..span.max(1));
                     let mut tx = engine.begin();
                     let (rid, old) = tx
-                        .get_by_pk(table, &Value::Int64(k))
+                        .get_by_pk(table, &[Value::Int64(k)])
                         .expect("read")
                         .expect("loaded");
                     let Value::Int64(v) = old.values()[1] else {

@@ -67,11 +67,15 @@ enum Input<'r> {
 fn scan<'r, R: Reader>(reader: &'r R, plan: &'r Plan) -> Result<Input<'r>> {
     let t = plan.table;
     Ok(Input::One(match &plan.scan {
-        Scan::RowPoint { key } => {
-            rows_to_batch(plan, reader.get_by_pk(t, key)?.into_iter().collect())
-        }
-        Scan::RowRange { range } if range.is_empty() => rows_to_batch(plan, Vec::new()),
-        Scan::RowRange { range } => rows_to_batch(plan, reader.scan_range(t, range)?),
+        Scan::RowPoint { key } => rows_to_batch(
+            plan,
+            reader
+                .get_by_pk(t, std::slice::from_ref(key))?
+                .into_iter()
+                .collect(),
+        ),
+        Scan::RowRange { range, .. } if range.is_empty() => rows_to_batch(plan, Vec::new()),
+        Scan::RowRange { range, .. } => rows_to_batch(plan, reader.scan_range(t, range)?),
         Scan::RowFull => return Ok(Input::Stream(reader.rows(t, &plan.needed)?)),
         Scan::Index { index, value } if plan.forced => {
             reader.index_scan(index.id, value, &plan.needed)?
@@ -519,7 +523,7 @@ pub fn execute_traced(reader: &impl Reader, query: &Query) -> Result<(ResultSet,
     match run_counted(reader, &plan) {
         Err(Error::NotCovered { .. }) if !plan.forced && path != AccessPath::Row => {
             // The fallback's own path: the row store, or a column table's table-columns scan.
-            let fallback = plan.on_rows();
+            let fallback = plan.on_rows()?;
             let (result, moves, batches) = run_counted(reader, &fallback)?;
             Ok((result, trace(fallback.scan.path(), true, moves, batches)))
         }

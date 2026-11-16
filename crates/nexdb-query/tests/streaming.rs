@@ -135,7 +135,7 @@ impl Reader for Synthetic {
     fn scan(&self, _t: TableId) -> Result<Vec<(RowId, Row)>> {
         unsupported()
     }
-    fn get_by_pk(&self, _t: TableId, _key: &Value) -> Result<Option<(RowId, Row)>> {
+    fn get_by_pk(&self, _t: TableId, _key: &[Value]) -> Result<Option<(RowId, Row)>> {
         unsupported()
     }
     fn scan_range(&self, _t: TableId, _range: &KeyRange) -> Result<Vec<(RowId, Row)>> {

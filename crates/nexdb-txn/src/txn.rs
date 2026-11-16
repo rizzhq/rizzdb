@@ -486,16 +486,18 @@ impl<'e> Txn<'e> {
         })
     }
 
-    /// The overlaid row with this primary key.
+    /// The overlaid row with this primary key: one value per key column, in key order (ADR
+    /// 0025).
     ///
     /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
     ///
     /// # Errors
     ///
-    /// `TypeMismatch` (naming the key column) for a key its type does not admit (NULL among
-    /// them), checked before any storage sees it, as [`nexdb_core::KeyRange::validate`] checks
-    /// range bounds; the catalog and read errors.
-    pub fn get_by_pk(&self, t: TableId, key: &Value) -> Result<Option<(RowId, Row)>> {
+    /// As [`nexdb_core::Key::encode`], checked before any storage sees the key:
+    /// `ArityMismatch` for a key of another length, `TypeMismatch` (naming the key column) for
+    /// a value its column's type does not admit, `NullViolation` for NULL; the catalog and read
+    /// errors.
+    pub fn get_by_pk(&self, t: TableId, key: &[Value]) -> Result<Option<(RowId, Row)>> {
         self.guarded(Some(t), || self.get_by_pk_unguarded(t, key))
     }
 
@@ -553,7 +555,9 @@ impl<'e> Txn<'e> {
         })
     }
 
-    /// The overlaid rows with key in `range`, in key order (Phase 3).
+    /// The overlaid rows with key in `range`, in key order (Phase 3; ADR 0025: `range` is a
+    /// range of encoded keys of this table, built with [`KeyRange::from_values`] or
+    /// [`KeyRange::prefix`], which check its bounds).
     ///
     /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
     pub fn scan_range(&self, t: TableId, range: &KeyRange) -> Result<Vec<(RowId, Row)>> {
@@ -816,20 +820,25 @@ impl<'e> Txn<'e> {
         })
     }
 
-    /// The overlaid row holding `key` in primary-key column `pk`: the committed row holding it
-    /// at `read_ts` unless the transaction rewrote it, or an own inserted or updated row holding
-    /// it. At most one row holds a key in the overlaid view; the lowest `RowId` wins, as in P0.
+    /// The snapshot's definition of `t`, a table already resolved in it.
+    fn def_of(&self, t: TableId) -> Result<&nexdb_core::TableDef> {
+        self.catalog
+            .catalog
+            .table_def(self.snapshot.catalog_version, t)
+    }
+
+    /// The overlaid row holding the encoded `key`: the committed row holding it at `read_ts`
+    /// unless the transaction rewrote it, or an own inserted or updated row holding it. At most one row holds a key in the overlaid view; the lowest `RowId` wins, as in P0.
     fn overlaid_by_key(
         &self,
         authority: &dyn TableReader,
         t: TableId,
-        pk: ColumnId,
-        key: &Value,
-        encoded: &Key,
+        key: &Key,
     ) -> Result<Option<(RowId, Row)>> {
         let conform = self.conformer(t)?;
+        let def = self.def_of(t)?;
         let committed = authority
-            .get_by_key(self.snapshot.read_ts, encoded)?
+            .get_by_key(self.snapshot.read_ts, key)?
             .filter(|(id, _)| !self.writes.contains_key(&(t, *id)))
             .map(|(id, row)| (id, conform.row(row)));
         let own = self
@@ -837,10 +846,7 @@ impl<'e> Txn<'e> {
             .range((t, RowId::new(0))..)
             .take_while(|((wt, _), _)| *wt == t)
             .find_map(|((_, id), op)| match op {
-                WriteOp::Insert(row) | WriteOp::Update(row, _)
-                    // slot: primary key
-                    if row.values()[pk.index()] == *key =>
-                {
+                WriteOp::Insert(row) | WriteOp::Update(row, _) if def.key_of(row) == *key => {
                     Some((*id, row.clone()))
                 }
                 _ => None,
@@ -871,19 +877,9 @@ impl<'e> Txn<'e> {
     }
 
     /// The overlaid row with this primary key.
-    fn get_by_pk_unguarded(&self, t: TableId, key: &Value) -> Result<Option<(RowId, Row)>> {
-        let ((pk, encoded), authority) = self.resolve(t, |def| {
-            if !def.columns[def.key_column().index()].data_type.admits(key) {
-                return Err(Error::TypeMismatch {
-                    column: def.key_column(),
-                });
-            }
-            Ok((
-                def.key_column(),
-                Key::encode(def, std::slice::from_ref(key))?,
-            ))
-        })?;
-        self.overlaid_by_key(&*authority.reader, t, pk, key, &encoded)
+    fn get_by_pk_unguarded(&self, t: TableId, key: &[Value]) -> Result<Option<(RowId, Row)>> {
+        let (key, authority) = self.resolve(t, |def| Key::encode(def, key))?;
+        self.overlaid_by_key(&*authority.reader, t, &key)
     }
 
     /// The overlaid view of a table, in `RowId` order.
@@ -896,23 +892,14 @@ impl<'e> Txn<'e> {
     /// The overlaid rows with key in `range`, in key order (Phase 3): catalog check, bound types,
     /// then an empty range returns no rows.
     fn scan_range_unguarded(&self, t: TableId, range: &KeyRange) -> Result<Vec<(RowId, Row)>> {
-        let ((pk, encoded), authority) = self.resolve(t, |def| {
-            range.validate(def)?;
-            // Phase 22 items 7b2–7d: the value range as a range of encoded keys.
-            let encoded = nexdb_core::EncodedKeyRange::from_values(
-                def,
-                range.lower.as_ref().map(std::slice::from_ref),
-                range.upper.as_ref().map(std::slice::from_ref),
-            )?;
-            Ok((def.key_column().index(), encoded))
-        })?;
+        let ((), authority) = self.resolve(t, |_| Ok(()))?;
         if range.is_empty() {
             return Ok(Vec::new());
         }
         // Phase 21: the table's key-range cursor, collected.
         let mut cursor = authority.reader.key_range(
             self.snapshot.read_ts,
-            &encoded,
+            range,
             crate::table::Projection::Rows,
         )?;
         let mut found = Vec::new();
@@ -930,13 +917,14 @@ impl<'e> Txn<'e> {
             }
         }
         let committed = self.conformer(t)?.rows(found);
-        let mut rows = overlay(committed, &self.writes, t, |row| {
-            // slot: primary key
-            range.contains(&row.values()[pk])
+        let def = self.def_of(t)?;
+        let rows = overlay(committed, &self.writes, t, |row| {
+            range.contains(&def.key_of(row))
         });
-        // slot: primary key
-        rows.sort_by(|a, b| a.1.values()[pk].cmp(&b.1.values()[pk]));
-        Ok(rows)
+        let mut keyed: Vec<(Key, (RowId, Row))> =
+            rows.into_iter().map(|r| (def.key_of(&r.1), r)).collect();
+        keyed.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(keyed.into_iter().map(|(_, r)| r).collect())
     }
 
     /// Inserts a row, allocating a new `RowId` once every check passed.
@@ -954,15 +942,14 @@ impl<'e> Txn<'e> {
     /// The checks of [`Txn::insert`]: catalog, row, then uniqueness at the snapshot through
     /// `key_owner` (ADR 0017) and the own writes.
     fn insert_check(&self, t: TableId, row: &Row) -> Result<Arc<Table>> {
-        let ((pk, encoded), authority) = self.resolve(t, |def| {
+        let (key, authority) = self.resolve(t, |def| {
             def.check_row(row)?;
-            Ok((def.key_column(), def.key_of(row)))
+            Ok(def.key_of(row))
         })?;
-        // slot: primary key
-        let key = &row.values()[pk.index()];
+        let def = self.def_of(t)?;
         let committed = authority
             .reader
-            .key_owner(self.snapshot.read_ts, &encoded)?
+            .key_owner(self.snapshot.read_ts, &key)?
             .filter(|id| !self.writes.contains_key(&(t, *id)))
             .filter(|_| !self.engine.config.test.break_uniqueness);
         let own = self
@@ -970,8 +957,7 @@ impl<'e> Txn<'e> {
             .range((t, RowId::new(0))..)
             .take_while(|((wt, _), _)| *wt == t)
             .any(|(_, op)| {
-                // slot: primary key
-                matches!(op, WriteOp::Insert(r) | WriteOp::Update(r, _) if r.values()[pk.index()] == *key)
+                matches!(op, WriteOp::Insert(r) | WriteOp::Update(r, _) if def.key_of(r) == key)
             });
         if committed.is_some() || own {
             return Err(Error::DuplicateKey { table: t });
@@ -998,15 +984,14 @@ impl<'e> Txn<'e> {
     /// (`None` if the row is the transaction's own insert).
     fn update_check(&self, t: TableId, id: RowId, row: &Row) -> Result<Option<u32>> {
         // The row check runs under the catalog hold; its error comes after `RowNotFound`.
-        let ((pk, checked), authority) =
-            self.resolve(t, |def| Ok((def.key_column().index(), def.check_row(row))))?;
+        let (checked, authority) = self.resolve(t, |def| Ok(def.check_row(row)))?;
         unsupported(&*authority.sink, t, "update")?;
         let Some((current, prev_len)) = self.overlaid_with_prev(&*authority.reader, t, id)? else {
             return Err(Error::RowNotFound { table: t, row: id });
         };
         checked?;
-        // slot: primary key
-        if row.values()[pk] != current.values()[pk] {
+        let def = self.def_of(t)?;
+        if def.key_of(row) != def.key_of(&current) {
             return Err(Error::PrimaryKeyChanged { table: t, row: id });
         }
         Ok(prev_len)
@@ -1037,11 +1022,7 @@ impl<'e> Txn<'e> {
         let Some((current, prev_len)) = self.overlaid_with_prev(&*authority.reader, t, id)? else {
             return Err(Error::RowNotFound { table: t, row: id });
         };
-        let def = self
-            .catalog
-            .catalog
-            .table_def(self.snapshot.catalog_version, t)?;
-        Ok((def.key_of(&current), prev_len))
+        Ok((self.def_of(t)?.key_of(&current), prev_len))
     }
 
     /// The first conflict of the write set against the recent-change table: row conflicts of

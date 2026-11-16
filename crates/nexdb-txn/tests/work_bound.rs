@@ -12,9 +12,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use nexdb_core::{
-    ColumnDef, ColumnId, DataType, KeyRange, Row, RowId, TableDefInput, TableId, Value,
-};
+use nexdb_core::{ColumnDef, ColumnId, DataType, Row, RowId, TableDefInput, TableId, Value};
 use nexdb_log::SimVfs;
 use nexdb_txn::testing::ShadowValidator;
 use nexdb_txn::{Engine, EngineConfig, LockClass, LockStatsSnapshot, Step, TestHooks};
@@ -53,12 +51,10 @@ fn read_everything(tx: &nexdb_txn::Txn<'_>) {
     let p = nexdb_core::ProjectionId::ZERO;
     let i = nexdb_core::IndexId::ZERO;
     assert!(!tx.scan(T).unwrap().is_empty());
-    let all = KeyRange {
-        lower: std::ops::Bound::Unbounded,
-        upper: std::ops::Bound::Unbounded,
-    };
+    let all =
+        nexdb_model::history::value_range(std::ops::Bound::Unbounded, std::ops::Bound::Unbounded);
     tx.scan_range(T, &all).unwrap();
-    tx.get_by_pk(T, &Value::Int64(5)).unwrap();
+    tx.get_by_pk(T, &[Value::Int64(5)]).unwrap();
     tx.scan_projection(p, None).unwrap();
     tx.scan_projected(p, None).unwrap();
     tx.index_lookup(i, &Value::Int64(1)).unwrap();
@@ -568,10 +564,10 @@ fn multi_get_and_cursors_are_bounded() {
         .get_many_columns(T, &ids, &[nexdb_core::ColumnId::ZERO])
         .unwrap();
     assert_eq!(batch.row_ids, ids);
-    let range = nexdb_core::KeyRange {
-        lower: std::ops::Bound::Included(nexdb_core::Value::Int64(100)),
-        upper: std::ops::Bound::Excluded(nexdb_core::Value::Int64(200)),
-    };
+    let range = nexdb_model::history::value_range(
+        std::ops::Bound::Included(nexdb_core::Value::Int64(100)),
+        std::ops::Bound::Excluded(nexdb_core::Value::Int64(200)),
+    );
     assert_eq!(tx.scan_range(T, &range).unwrap().len(), 100);
     assert_eq!(tx.scan(T).unwrap().len(), 5_000);
     let stats: BTreeMap<LockClass, LockStatsSnapshot> = e.lock_stats().into_iter().collect();
@@ -681,12 +677,10 @@ fn assert_lsm_bounded(e: &Engine, worked: bool) {
 fn read_everything_lsm(e: &Engine) {
     let tx = e.begin_read_only();
     assert_eq!(tx.scan(T).unwrap().len(), ROWS as usize);
-    let all = KeyRange {
-        lower: std::ops::Bound::Unbounded,
-        upper: std::ops::Bound::Unbounded,
-    };
+    let all =
+        nexdb_model::history::value_range(std::ops::Bound::Unbounded, std::ops::Bound::Unbounded);
     assert_eq!(tx.scan_range(T, &all).unwrap().len(), ROWS as usize);
-    assert!(tx.get_by_pk(T, &Value::Int64(5)).unwrap().is_some());
+    assert!(tx.get_by_pk(T, &[Value::Int64(5)]).unwrap().is_some());
     // Phase 15: a columnar scan (the column merge on column tables, chunks on others).
     let columns = tx
         .scan_table_columns(T, &[nexdb_core::ColumnId::ZERO], None)

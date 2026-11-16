@@ -49,7 +49,7 @@ fn row(k: i64, v: i64) -> Row {
 /// Upserts key `k` with value `v`; returns the commit timestamp.
 fn put(e: &EngineInner, k: i64, v: i64) -> Timestamp {
     let mut tx = e.begin();
-    match tx.get_by_pk(T, &Value::Int64(k)).unwrap() {
+    match tx.get_by_pk(T, &[Value::Int64(k)]).unwrap() {
         Some((id, _)) => tx.update(T, id, row(k, v)).unwrap(),
         None => {
             tx.insert(T, row(k, v)).unwrap();
@@ -583,7 +583,7 @@ fn swaps_install_under_saturation() {
                 while !done.load(Relaxed) {
                     let mut tx = inner.begin();
                     for k in keys.clone() {
-                        if let Some((id, _)) = tx.get_by_pk(T, &Value::Int64(k)).unwrap() {
+                        if let Some((id, _)) = tx.get_by_pk(T, &[Value::Int64(k)]).unwrap() {
                             tx.update(T, id, row(k, v)).unwrap();
                         }
                     }

@@ -49,7 +49,7 @@ fn put(e: &Engine, t: TableId, keys: std::ops::Range<i64>, v: &str) {
     let mut tx = e.begin();
     for k in keys {
         let row = Row::new(vec![Value::Int64(k), Value::text(v)]);
-        match tx.get_by_pk(t, &Value::Int64(k)).unwrap() {
+        match tx.get_by_pk(t, &[Value::Int64(k)]).unwrap() {
             Some((id, _)) => tx.update(t, id, row).unwrap(),
             None => drop(tx.insert(t, row).unwrap()),
         }
@@ -187,8 +187,9 @@ fn scan_table_columns_overlays_own_writes_on_every_storage() {
         };
         let mut tx = e.begin();
         let row = |k: i64, v: &str| Row::new(vec![Value::Int64(k), Value::text(v)]);
-        let id =
-            |tx: &nexdb_txn::Txn<'_>, k: i64| tx.get_by_pk(t, &Value::Int64(k)).unwrap().unwrap().0;
+        let id = |tx: &nexdb_txn::Txn<'_>, k: i64| {
+            tx.get_by_pk(t, &[Value::Int64(k)]).unwrap().unwrap().0
+        };
         let (into, out_of, gone) = (id(&tx, 2), id(&tx, 3), id(&tx, 5));
         tx.update(t, into, row(2, "z")).unwrap(); // into the range
         tx.update(t, out_of, row(3, "b")).unwrap(); // out of it
@@ -281,9 +282,15 @@ fn new_types_through_every_storage() {
             e.maintain_storage();
         }
         let mut tx = e.begin();
-        let (id, _) = tx.get_by_pk(t, &day(10)).unwrap().unwrap();
+        let (id, _) = tx
+            .get_by_pk(t, std::slice::from_ref(&day(10)))
+            .unwrap()
+            .unwrap();
         tx.update(t, id, want[10].clone()).unwrap();
-        let (id, _) = tx.get_by_pk(t, &day(11)).unwrap().unwrap();
+        let (id, _) = tx
+            .get_by_pk(t, std::slice::from_ref(&day(11)))
+            .unwrap()
+            .unwrap();
         tx.delete(t, id).unwrap();
         tx.commit().unwrap();
         e.maintain_storage();
@@ -295,12 +302,22 @@ fn new_types_through_every_storage() {
             let tx = e.begin_read_only();
             let rows: Vec<Row> = tx.scan(t).unwrap().into_iter().map(|(_, r)| r).collect();
             assert_eq!(rows, want, "{storage:?}");
-            assert_eq!(tx.get_by_pk(t, &day(10)).unwrap().unwrap().1, want[10]);
-            assert!(tx.get_by_pk(t, &day(11)).unwrap().is_none());
-            let range = nexdb_core::KeyRange {
-                lower: Bound::Excluded(day(9)),
-                upper: Bound::Included(day(12)),
-            };
+            assert_eq!(
+                tx.get_by_pk(t, std::slice::from_ref(&day(10)))
+                    .unwrap()
+                    .unwrap()
+                    .1,
+                want[10]
+            );
+            assert!(
+                tx.get_by_pk(t, std::slice::from_ref(&day(11)))
+                    .unwrap()
+                    .is_none()
+            );
+            let range = nexdb_model::history::value_range(
+                Bound::Excluded(day(9)),
+                Bound::Included(day(12)),
+            );
             let got: Vec<Row> = tx
                 .scan_range(t, &range)
                 .unwrap()

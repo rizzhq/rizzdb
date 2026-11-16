@@ -81,7 +81,7 @@ fn shared(vfs: &SimVfs) -> Arc<dyn Vfs> {
 fn put(e: &EngineInner, t: TableId, keys: std::ops::Range<i64>, v: i64) -> Timestamp {
     let mut tx = e.begin();
     for k in keys {
-        match tx.get_by_pk(t, &Value::Int64(k)).unwrap() {
+        match tx.get_by_pk(t, &[Value::Int64(k)]).unwrap() {
             Some((id, _)) => tx.update(t, id, row(k, v)).unwrap(),
             None => drop(tx.insert(t, row(k, v)).unwrap()),
         }

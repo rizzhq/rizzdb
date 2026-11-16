@@ -33,8 +33,8 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use nexdb_core::{
-    ColumnDef, ColumnId, DataType, IndexId, KeyRange, ProjectionId, Row, TableDefInput, TableId,
-    Value, ValueRange,
+    ColumnDef, ColumnId, DataType, IndexId, ProjectionId, Row, TableDefInput, TableId, Value,
+    ValueRange,
 };
 use nexdb_log::StdVfs;
 use nexdb_txn::{Engine, EngineConfig, LsmConfig, RowStorage, ThreadExecutor};
@@ -890,7 +890,7 @@ pub fn larger_than_memory(opts: &LtmOptions, live: &(dyn Fn() -> i128 + Sync)) -
                     let old = digest_ref.get(key).0;
                     let version = (old & VERSION) + 1;
                     let mut tx = engine_ref.begin();
-                    let current = tx.get_by_pk(T, &Value::Int64(i64::try_from(key).expect("k")));
+                    let current = tx.get_by_pk(T, &[Value::Int64(i64::try_from(key).expect("k"))]);
                     let current = current.expect("writer read");
                     let prev_deleted = if present(old) { 0 } else { PREV_DELETED };
                     let (state, op) = match current {
@@ -939,14 +939,16 @@ pub fn larger_than_memory(opts: &LtmOptions, live: &(dyn Fn() -> i128 + Sync)) -
                     let tx = engine_ref.begin_read_only();
                     match kind {
                         0..4 => {
-                            let got = tx.get_by_pk(T, &pk).expect("point read");
+                            let got = tx
+                                .get_by_pk(T, std::slice::from_ref(&pk))
+                                .expect("point read");
                             let d2 = digest_ref.get(key).0;
                             check_read(key, d1, d2, got.as_ref().map(|(_, r)| r))
                                 .expect("point read by key");
                             counters[4].fetch_add(1, Ordering::Relaxed);
                         }
                         4..6 => {
-                            let got = tx.get_by_pk(T, &pk).expect("read");
+                            let got = tx.get_by_pk(T, std::slice::from_ref(&pk)).expect("read");
                             let again = match &got {
                                 Some((rid, row)) => {
                                     let again = tx.get(T, *rid).expect("read by RowId");
@@ -961,10 +963,10 @@ pub fn larger_than_memory(opts: &LtmOptions, live: &(dyn Fn() -> i128 + Sync)) -
                         }
                         6..8 => {
                             let hi = Value::Int64(i64::try_from(key + 100).expect("k"));
-                            let range = KeyRange {
-                                lower: std::ops::Bound::Included(pk.clone()),
-                                upper: std::ops::Bound::Excluded(hi),
-                            };
+                            let range = nexdb_model::history::value_range(
+                                std::ops::Bound::Included(pk.clone()),
+                                std::ops::Bound::Excluded(hi),
+                            );
                             let rows = tx.scan_range(T, &range).expect("key range");
                             let d2s = digest_ref.states(key, 100);
                             // Every key of the range: present rows in key order with their
@@ -990,7 +992,9 @@ pub fn larger_than_memory(opts: &LtmOptions, live: &(dyn Fn() -> i128 + Sync)) -
                             counters[8].fetch_add(rows.len() as u64, Ordering::Relaxed);
                         }
                         _ => {
-                            if let Some((rid, _)) = tx.get_by_pk(T, &pk).expect("read") {
+                            if let Some((rid, _)) =
+                                tx.get_by_pk(T, std::slice::from_ref(&pk)).expect("read")
+                            {
                                 // The chunk's keys are known only after a read: a first read
                                 // names them, their digest states are read, then a second
                                 // snapshot reads the chunk again and is checked against them.
@@ -1170,7 +1174,7 @@ pub fn larger_than_memory(opts: &LtmOptions, live: &(dyn Fn() -> i128 + Sync)) -
             }
             let d = digest.get(key).0;
             let got = tx
-                .get_by_pk(T, &Value::Int64(i64::try_from(key).expect("k")))
+                .get_by_pk(T, &[Value::Int64(i64::try_from(key).expect("k"))])
                 .expect("verify read");
             let (_, check) = digest.get(key);
             // A key never used (an insert counter value of the other writer's parity) has an
@@ -1333,7 +1337,7 @@ pub fn oversized_reopen(
     let reopened_segment = engine.wal_segment_size();
     let tx = engine.begin_read_only();
     for k in [0, key / 2, key - 1] {
-        let got = tx.get_by_pk(T, &Value::Int64(i64::try_from(k).expect("k")));
+        let got = tx.get_by_pk(T, &[Value::Int64(i64::try_from(k).expect("k"))]);
         assert_eq!(got.expect("read").map(|(_, r)| r), Some(row_of(k, 1)));
     }
     drop(tx);

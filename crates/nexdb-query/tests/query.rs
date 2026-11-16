@@ -274,10 +274,10 @@ fn forced_paths_fail_instead_of_falling_back() {
 fn every_path_agrees_with_own_writes() {
     let e = engine();
     let mut tx = e.begin();
-    let (r1, _) = tx.get_by_pk(T, &Value::Int64(1)).unwrap().unwrap();
+    let (r1, _) = tx.get_by_pk(T, &[Value::Int64(1)]).unwrap().unwrap();
     tx.update(T, r1, row(1, "toys", Some(7.0))).unwrap();
     tx.insert(T, row(9, "books", Some(2.0))).unwrap();
-    let (r6, _) = tx.get_by_pk(T, &Value::Int64(6)).unwrap().unwrap();
+    let (r6, _) = tx.get_by_pk(T, &[Value::Int64(6)]).unwrap().unwrap();
     tx.delete(T, r6).unwrap();
     let queries = [
         Query::table("items")
@@ -478,7 +478,7 @@ fn typed_grouping_over_dictionary_extras() {
     let mut tx = e.begin();
     tx.insert(T, row(9, "aardvark", Some(2.0))).unwrap();
     tx.insert(T, row(10, "zebra", None)).unwrap();
-    let (r2, _) = tx.get_by_pk(T, &Value::Int64(2)).unwrap().unwrap();
+    let (r2, _) = tx.get_by_pk(T, &[Value::Int64(2)]).unwrap().unwrap();
     tx.update(T, r2, row(2, "aardvark", Some(3.0))).unwrap();
     let queries = [
         Query::table("items")
@@ -560,7 +560,7 @@ fn index_scans_drop_only_the_answered_conjunct() {
         "{}",
         plan_text(&e, &q)
     );
-    let rows = p.on_rows();
+    let rows = p.on_rows().unwrap();
     assert_eq!(
         rows.residual, rows.query.filter,
         "the row fallback runs the whole filter"
@@ -961,5 +961,110 @@ fn new_type_queries_rejected_at_build_and_decimal_overflow() {
             Err(Error::NumericOverflow),
             "{path:?}"
         );
+    }
+}
+
+/// Phase 22 item 7d (decision 12): on a composite key `(a, b)`, the planner pushes the
+/// conjuncts on the leading column `a` into a key range of one-component prefixes, and a point
+/// read only for a one-column key. Over random conjunctions of comparisons on `a`, `b` and `v`
+/// (literals inside and outside the stored keys), the plan's result equals the reference
+/// evaluator's on every storage and access path, and a filter with an `a` conjunct plans a
+/// key-range scan.
+mod composite_pushdown {
+    use super::*;
+    use nexdb_core::query::Expr;
+    use nexdb_core::{ColumnDef, DataType, TableDefInput};
+    use nexdb_query::Scan;
+    use proptest::prelude::*;
+
+    fn engine(storage: nexdb_txn::RowStorage) -> (Engine, TableId) {
+        let c = |name: &str| ColumnDef {
+            name: name.to_owned(),
+            data_type: DataType::Int64,
+            nullable: false,
+        };
+        let config = EngineConfig {
+            row_storage: storage,
+            ..EngineConfig::default()
+        };
+        let e = Engine::create(Arc::new(SimVfs::new(5)), config).unwrap();
+        let (t, _) = e
+            .create_table(TableDefInput {
+                name: "t".to_owned(),
+                columns: vec![c("v"), c("a"), c("b")],
+                primary_key: vec![ColumnId::new(1), ColumnId::new(2)],
+            })
+            .unwrap();
+        let mut tx = e.begin();
+        for a in -3i64..4 {
+            for b in [-2i64, 0, 1, i64::MAX] {
+                let row = vec![
+                    Value::Int64(a.wrapping_mul(b) % 7),
+                    Value::Int64(a),
+                    Value::Int64(b),
+                ];
+                tx.insert(t, Row::new(row)).unwrap();
+            }
+        }
+        tx.commit().unwrap();
+        e.maintain_storage();
+        (e, t)
+    }
+
+    fn conjunct() -> impl Strategy<Value = (usize, usize, i64)> {
+        (
+            0usize..3,
+            0usize..6,
+            prop_oneof![-5i64..6, Just(i64::MAX), Just(i64::MIN)],
+        )
+    }
+
+    fn expr((column, op, v): (usize, usize, i64)) -> Expr {
+        let c = col(["v", "a", "b"][column]);
+        let l = lit(v);
+        match op {
+            0 => c.eq(l),
+            1 => c.lt(l),
+            2 => c.le(l),
+            3 => c.gt(l),
+            4 => c.ge(l),
+            _ => c.ne(l),
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 64, ..nexdb_model::seed::proptest_config() })]
+
+        #[test]
+        fn leading_column_pushdown_equals_the_residual_plan(
+            conjuncts in prop::collection::vec(conjunct(), 1..4),
+        ) {
+            let filter = conjuncts
+                .iter()
+                .copied()
+                .map(expr)
+                .reduce(Expr::and)
+                .unwrap();
+            let q = Query::table("t").filter(filter);
+            for storage in [
+                nexdb_txn::RowStorage::Reference,
+                nexdb_txn::RowStorage::Lsm,
+                nexdb_txn::RowStorage::Column,
+            ] {
+                let (e, t) = engine(storage);
+                same_on_every_path(&e, t, &q);
+                let tx = e.begin();
+                let plan = explain(&tx, &q.clone().force_access_path(AccessPath::Row)).unwrap();
+                let on_a = conjuncts.iter().any(|(c, op, _)| *c == 1 && *op != 5);
+                prop_assert_eq!(
+                    matches!(plan.scan, Scan::RowRange { .. }),
+                    on_a,
+                    "{:?}: {:?}",
+                    storage,
+                    plan.scan
+                );
+                prop_assert!(!matches!(plan.scan, Scan::RowPoint { .. }), "no point read");
+            }
+        }
     }
 }

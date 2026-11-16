@@ -15,15 +15,21 @@ use crate::reader::Reader;
 /// How rows are read.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Scan {
-    /// Primary-key point lookup.
+    /// Primary-key point lookup (a one-column key; ADR 0025: point reads of a composite key
+    /// from equality on all its columns are a P3 planner concern).
     RowPoint {
-        /// The key.
+        /// The key column's value.
         key: Value,
     },
-    /// Primary-key range scan.
+    /// Primary-key range scan: the bounds on the leading key column, as a range of encoded
+    /// keys (one-component prefixes).
     RowRange {
-        /// Intersected bounds; may be empty.
+        /// The encoded range; may be empty.
         range: KeyRange,
+        /// The leading key column's intersected lower bound (for `explain`).
+        lower: Bound<Value>,
+        /// The leading key column's intersected upper bound (for `explain`).
+        upper: Bound<Value>,
     },
     /// Full row-store scan.
     RowFull,
@@ -139,11 +145,19 @@ fn tighter(a: Bound<Value>, b: Bound<Value>, lower: bool) -> Bound<Value> {
     }
 }
 
-/// The intersected range of the primary-key conjuncts, if there are any.
-fn pk_range(def: &TableDef, conjuncts: &[(ColumnId, CmpOp, Value)]) -> Option<KeyRange> {
-    let mut range = KeyRange::all();
+/// The row-range scan of the conjuncts on the leading key column, if there are any: their
+/// intersected value bounds and, from them, a range of encoded keys (each bound a
+/// one-component prefix, ADR 0025 decision 4; Phase 22 decision 12).
+///
+/// # Errors
+///
+/// As [`KeyRange::from_values`]; unreachable in practice (binding and [`usable_conjuncts`]
+/// keep only literals the column's type admits), so propagated, not unwrapped.
+fn pk_range(def: &TableDef, conjuncts: &[(ColumnId, CmpOp, Value)]) -> Result<Option<Scan>> {
+    let leading = def.primary_key[0];
+    let (mut lower_bound, mut upper_bound) = (Bound::Unbounded, Bound::Unbounded);
     let mut any = false;
-    for (_, op, v) in conjuncts.iter().filter(|(c, _, _)| *c == def.key_column()) {
+    for (_, op, v) in conjuncts.iter().filter(|(c, _, _)| *c == leading) {
         any = true;
         let (lower, upper) = match op {
             CmpOp::Eq => (Bound::Included(v.clone()), Bound::Included(v.clone())),
@@ -153,23 +167,39 @@ fn pk_range(def: &TableDef, conjuncts: &[(ColumnId, CmpOp, Value)]) -> Option<Ke
             CmpOp::Le => (Bound::Unbounded, Bound::Included(v.clone())),
             CmpOp::Ne => unreachable!("filtered"),
         };
-        range.lower = tighter(range.lower, lower, true);
-        range.upper = tighter(range.upper, upper, false);
+        lower_bound = tighter(lower_bound, lower, true);
+        upper_bound = tighter(upper_bound, upper, false);
     }
-    any.then_some(range)
+    if !any {
+        return Ok(None);
+    }
+    let range = KeyRange::from_values(
+        def,
+        lower_bound.as_ref().map(std::slice::from_ref),
+        upper_bound.as_ref().map(std::slice::from_ref),
+    )?;
+    Ok(Some(Scan::RowRange {
+        range,
+        lower: lower_bound,
+        upper: upper_bound,
+    }))
 }
 
-fn row_scan(def: &TableDef, conjuncts: &[(ColumnId, CmpOp, Value)]) -> Scan {
-    if let Some((_, _, key)) = conjuncts
-        .iter()
-        .find(|(c, op, _)| *c == def.key_column() && *op == CmpOp::Eq)
+/// The row-store scan: a point read for equality on a one-column key, else the leading key
+/// column's range, else the full scan.
+///
+/// # Errors
+///
+/// As [`pk_range`].
+fn row_scan(def: &TableDef, conjuncts: &[(ColumnId, CmpOp, Value)]) -> Result<Scan> {
+    if let [key_column] = def.primary_key[..]
+        && let Some((_, _, key)) = conjuncts
+            .iter()
+            .find(|(c, op, _)| *c == key_column && *op == CmpOp::Eq)
     {
-        return Scan::RowPoint { key: key.clone() };
+        return Ok(Scan::RowPoint { key: key.clone() });
     }
-    match pk_range(def, conjuncts) {
-        Some(range) => Scan::RowRange { range },
-        None => Scan::RowFull,
-    }
+    Ok(pk_range(def, conjuncts)?.unwrap_or(Scan::RowFull))
 }
 
 fn index_scan(indexes: &[IndexDef], conjuncts: &[(ColumnId, CmpOp, Value)]) -> Option<Scan> {
@@ -253,7 +283,7 @@ pub fn plan(reader: &impl Reader, query: &Query) -> Result<Plan> {
     let indexes = reader.indexes_of(table);
     let unavailable = |path| Error::AccessPathUnavailable { path };
     let scan = match query.force {
-        Some(AccessPath::Row) => row_scan(&def, &conjuncts),
+        Some(AccessPath::Row) => row_scan(&def, &conjuncts)?,
         Some(AccessPath::Index) => {
             index_scan(&indexes, &conjuncts).ok_or_else(|| unavailable(AccessPath::Index))?
         }
@@ -262,7 +292,7 @@ pub fn plan(reader: &impl Reader, query: &Query) -> Result<Plan> {
             .or_else(|| full_scan(&def, &conjuncts))
             .ok_or_else(|| unavailable(AccessPath::Column))?,
         Some(AccessPath::TableColumns) => table_columns_scan(&def, &conjuncts),
-        None => match row_scan(&def, &conjuncts) {
+        None => match row_scan(&def, &conjuncts)? {
             point @ Scan::RowPoint { .. } => point,
             // Phase 15 planner rules for column-primary tables: a key range stays a key-tree
             // seek; then the index, a covering projection, the table-columns scan.
@@ -324,20 +354,25 @@ fn needed_with(bound: &BoundQuery, residual: Option<&BoundExpr>) -> Vec<ColumnId
 
 impl Plan {
     /// The same plan on the row store (the automatic fallback).
-    pub fn on_rows(&self) -> Self {
+    ///
+    /// # Errors
+    ///
+    /// As the planner's key range (unreachable in practice: the plan's literals were admitted
+    /// by their columns when it was built).
+    pub fn on_rows(&self) -> Result<Self> {
         let conjuncts = usable_conjuncts(&self.def, self.query.filter.as_ref());
         // Phase 15: a column-primary table falls back to its table-columns scan unless the key
         // answers (a point or a range).
-        let scan = match row_scan(&self.def, &conjuncts) {
+        let scan = match row_scan(&self.def, &conjuncts)? {
             Scan::RowFull => full_scan(&self.def, &conjuncts).unwrap_or(Scan::RowFull),
             scan => scan,
         };
-        Self {
+        Ok(Self {
             scan,
             needed: self.query.needed_columns(),
             residual: self.query.filter.clone(),
             ..self.clone()
-        }
+        })
     }
 
     fn column_name(&self, c: ColumnId) -> &str {
@@ -414,10 +449,10 @@ impl fmt::Display for Plan {
         let table = &self.def.name;
         lines.push(match &self.scan {
             Scan::RowPoint { key } => format!("RowPointLookup {table} key={}", literal(key)),
-            Scan::RowRange { range } => format!(
+            Scan::RowRange { lower, upper, .. } => format!(
                 "RowRangeScan {table} range={}, {}",
-                Self::bound(&range.lower, true),
-                Self::bound(&range.upper, false)
+                Self::bound(lower, true),
+                Self::bound(upper, false)
             ),
             Scan::RowFull => format!("RowScan {table}"),
             Scan::Column {

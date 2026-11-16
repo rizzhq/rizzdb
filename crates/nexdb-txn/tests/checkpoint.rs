@@ -127,11 +127,11 @@ fn random_txn(engine: &Engine, rng: &mut ChaCha8Rng, tables: u32, next_key: &mut
                 tx.insert(t, row(*next_key, rng.random_range(0..100)))
                     .map(|_| ())
             }
-            4..=7 => match tx.get_by_pk(t, &Value::Int64(key)).unwrap() {
+            4..=7 => match tx.get_by_pk(t, &[Value::Int64(key)]).unwrap() {
                 Some((rid, _)) => tx.update(t, rid, row(key, rng.random_range(0..100))),
                 None => Ok(()),
             },
-            _ => match tx.get_by_pk(t, &Value::Int64(key)).unwrap() {
+            _ => match tx.get_by_pk(t, &[Value::Int64(key)]).unwrap() {
                 Some((rid, _)) => tx.delete(t, rid),
                 None => Ok(()),
             },
@@ -358,7 +358,7 @@ fn commits_between_checkpoint_chunks() {
         tx.insert(t, row(100 + i as i64, 0)).unwrap();
         if i % 3 == 2 {
             let gone = 19 - (i / 3) as i64;
-            let (rid, _) = tx.get_by_pk(t, &Value::Int64(gone)).unwrap().unwrap();
+            let (rid, _) = tx.get_by_pk(t, &[Value::Int64(gone)]).unwrap().unwrap();
             tx.delete(t, rid).unwrap();
         }
         tx.commit().unwrap();
@@ -652,7 +652,7 @@ fn commit_one(engine: &EngineInner, t: TableId, log: &Mutex<Log>, sim: &SimVfs) 
     let value = ts.get() as i64;
     let mut tx = engine.begin();
     // An LSM run read or write check after the halt fails with `Io`.
-    let rid = match tx.get_by_pk(t, &Value::Int64(key)) {
+    let rid = match tx.get_by_pk(t, &[Value::Int64(key)]) {
         Ok(found) => found.unwrap().0,
         Err(Error::Io { .. }) if sim.halted() => {
             log.stopped = true;
@@ -741,7 +741,7 @@ fn interleaving(
         model.insert(k, 0);
     }
     for k in 0..IDLE_KEYS {
-        let (rid, _) = tx.get_by_pk(other, &Value::Int64(k)).unwrap().unwrap();
+        let (rid, _) = tx.get_by_pk(other, &[Value::Int64(k)]).unwrap().unwrap();
         tx.update(other, rid, row(k, OTHER_VALUE)).unwrap();
     }
     tx.commit().unwrap();

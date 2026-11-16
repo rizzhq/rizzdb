@@ -8,9 +8,7 @@
 
 use std::sync::Arc;
 
-use nexdb_core::{
-    ColumnDef, ColumnId, DataType, Error, KeyRange, Row, RowId, TableDefInput, TableId, Value,
-};
+use nexdb_core::{ColumnDef, ColumnId, DataType, Error, Row, RowId, TableDefInput, TableId, Value};
 use nexdb_log::files::{file_name, parse_file_name};
 use nexdb_log::{SimVfs, Vfs};
 use nexdb_txn::testing::ReadFaults;
@@ -124,14 +122,16 @@ fn txn_reads_and_writes_surface_the_read_error() {
     let s = setup();
     let (e, f, o) = (&s.engine, s.faulty, s.other);
     s.faults.fail_reads(true);
-    let range = KeyRange {
-        lower: std::ops::Bound::Included(Value::Int64(0)),
-        upper: std::ops::Bound::Unbounded,
-    };
+    let range = nexdb_model::history::value_range(
+        std::ops::Bound::Included(Value::Int64(0)),
+        std::ops::Bound::Unbounded,
+    );
     for ro in [false, true] {
         let tx = if ro { e.begin_read_only() } else { e.begin() };
         assert!(is_injected(&tx.get(f, s.faulty_ids[0]).unwrap_err()));
-        assert!(is_injected(&tx.get_by_pk(f, &Value::Int64(1)).unwrap_err()));
+        assert!(is_injected(
+            &tx.get_by_pk(f, &[Value::Int64(1)]).unwrap_err()
+        ));
         assert!(is_injected(&tx.scan(f).unwrap_err()));
         assert!(is_injected(&tx.scan_range(f, &range).unwrap_err()));
         assert_eq!(tx.get(o, s.other_ids[0]).unwrap(), Some(row(0, 0)));
@@ -229,8 +229,8 @@ fn prepare_checks_liveness_around_the_admission() {
     s.faults.set_on_admit(None);
     assert_eq!(s.engine.visible_ts(), before, "nothing committed");
     let tx = s.engine.begin();
-    assert_eq!(tx.get_by_pk(f, &Value::Int64(20)).unwrap(), None);
-    assert_eq!(tx.get_by_pk(f, &Value::Int64(21)).unwrap(), None);
+    assert_eq!(tx.get_by_pk(f, &[Value::Int64(20)]).unwrap(), None);
+    assert_eq!(tx.get_by_pk(f, &[Value::Int64(21)]).unwrap(), None);
     assert_eq!(tx.get(o, s.other_ids[0]).unwrap(), Some(row(0, 0)));
     assert!(!s.engine.poisoned());
 }
@@ -396,7 +396,7 @@ fn a_failed_admission_writes_nothing_and_is_retryable() {
     assert_eq!(e.visible_ts(), before, "no timestamp assigned");
     assert!(!e.poisoned());
     let tx = e.begin();
-    assert_eq!(tx.get_by_pk(f, &Value::Int64(10)).unwrap(), None);
+    assert_eq!(tx.get_by_pk(f, &[Value::Int64(10)]).unwrap(), None);
     assert_eq!(tx.get(o, s.other_ids[1]).unwrap(), Some(row(1, 1)));
     drop(tx);
     // A transaction that does not write the faulted table is admitted.
@@ -415,14 +415,14 @@ fn a_failed_admission_writes_nothing_and_is_retryable() {
     let e = Engine::open(vfs.clone(), config(&faults, &clock)).unwrap();
     assert_eq!(e.visible_ts(), before.next());
     let tx = e.begin();
-    assert_eq!(tx.get_by_pk(f, &Value::Int64(10)).unwrap(), None);
+    assert_eq!(tx.get_by_pk(f, &[Value::Int64(10)]).unwrap(), None);
     drop(tx);
     // Retried after the fault cleared: committed.
     faults.fail_admit(false);
     assert_eq!(write(&e).unwrap(), Some(before.next().next()));
     assert_eq!(
         e.begin()
-            .get_by_pk(f, &Value::Int64(10))
+            .get_by_pk(f, &[Value::Int64(10)])
             .unwrap()
             .map(|r| r.1),
         Some(row(10, 10))
@@ -589,7 +589,7 @@ fn a_validation_read_error_fails_recovery() {
     let e = Engine::open(vfs, config(&faults, &clock)).unwrap();
     assert_eq!(
         e.begin()
-            .get_by_pk(faulty, &Value::Int64(2))
+            .get_by_pk(faulty, &[Value::Int64(2)])
             .unwrap()
             .map(|r| r.1),
         Some(row(2, 22))

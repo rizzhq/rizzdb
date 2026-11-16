@@ -207,7 +207,7 @@ fn updates_and_deletes_dirty_a_table_and_the_system_file_holds_the_history() {
     e.checkpoint().unwrap();
     let m0 = e.current_manifest();
     let mut tx = e.begin();
-    let (rid, _) = tx.get_by_pk(t, &Value::Int64(1)).unwrap().unwrap();
+    let (rid, _) = tx.get_by_pk(t, &[Value::Int64(1)]).unwrap().unwrap();
     tx.update(t, rid, row(1, 50)).unwrap();
     tx.commit().unwrap();
     e.checkpoint().unwrap();
@@ -218,7 +218,7 @@ fn updates_and_deletes_dirty_a_table_and_the_system_file_holds_the_history() {
         "an update dirties the table"
     );
     let mut tx = e.begin();
-    let (rid, _) = tx.get_by_pk(t, &Value::Int64(2)).unwrap().unwrap();
+    let (rid, _) = tx.get_by_pk(t, &[Value::Int64(2)]).unwrap().unwrap();
     tx.delete(t, rid).unwrap();
     tx.commit().unwrap();
     e.create_projection("p", t, vec![ColumnId::new(1)]).unwrap();

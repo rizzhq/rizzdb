@@ -343,7 +343,6 @@ impl DurableState {
                 return Err(format!("table id {} at position {i}", def.id));
             }
             def.validate().map_err(|e| e.to_string())?;
-            def.check_engine_key().map_err(|e| e.to_string())?;
             let created_at = Timestamp::new(r.u64()?);
             if created_at > visible_ts {
                 return Err(format!("table {} created after the checkpoint", def.id));
@@ -536,7 +535,7 @@ mod tests {
         assert!(err(create(3, 0, "u")).contains("catalog version"));
         assert!(err(create_at_version(3, 0, 2, "u")).contains("table id"));
         assert!(err(create(3, 1, "t")).contains("exists"));
-        // Phase 22 item 7a: a valid composite key is refused until item 7d (`validate_meta`).
+        // Phase 22: a composite key is a valid `CreateTable` (`validate_meta`).
         let mut composite = create(3, 1, "u");
         if let Record::Catalog(CatalogRecord {
             change: CatalogChange::CreateTable(def),
@@ -547,7 +546,7 @@ mod tests {
             def.primary_key = vec![ColumnId::ZERO, ColumnId::new(1)];
             assert_eq!(def.validate(), Ok(()));
         }
-        assert!(err(composite).contains("composite primary keys"));
+        assert_eq!(s.validate(&composite), Ok(()));
         // Delete and re-insert of a key in one record is fine.
         assert!(
             s.validate(&commit(3, 1, vec![delete(0), put(9, 1, 0)]))
@@ -610,13 +609,19 @@ mod tests {
         s.tables.get_mut(&TableId::ZERO).unwrap().created_at = Timestamp::new(5);
         assert!(decode_err(&s).contains("created after"));
 
-        // Phase 22 item 7a: a checkpointed composite key is refused until item 7d.
+        // Phase 22: a checkpointed table with a composite key decodes, and its key index holds
+        // the encoded composite keys.
         let mut s = base();
         let def = &mut s.tables.get_mut(&TableId::ZERO).unwrap().def;
         def.columns[1].nullable = false;
-        def.primary_key = vec![ColumnId::ZERO, ColumnId::new(1)];
+        def.primary_key = vec![ColumnId::new(1), ColumnId::ZERO];
         assert_eq!(def.validate(), Ok(()));
-        assert!(decode_err(&s).contains("composite primary keys"));
+        let mut w = Writer::new();
+        s.encode(&mut w);
+        let decoded = DurableState::decode(&mut Reader::new(&w.into_bytes())).unwrap();
+        let t = &decoded.tables[&TableId::ZERO];
+        let key = Key::encode(&t.def, &[Value::Int64(0), Value::Int64(2)]).unwrap();
+        assert_eq!(t.row_by_key(&key), Some(RowId::new(3)));
     }
 
     #[test]

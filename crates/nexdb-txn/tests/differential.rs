@@ -495,7 +495,7 @@ fn historical_reads(cfg: EngineConfig) {
                     .find(|(_, row)| row.values()[0] == Value::Int64(k))
                     .cloned();
                 assert_eq!(
-                    view.get_by_pk(ITEMS, &Value::Int64(k)).unwrap(),
+                    view.get_by_pk(ITEMS, &[Value::Int64(k)]).unwrap(),
                     want,
                     "get_by_pk {k} at {ts}"
                 );

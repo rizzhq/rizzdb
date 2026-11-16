@@ -86,18 +86,30 @@ fn get_by_pk_rejects_keys_of_another_type() {
         for key in [
             Value::date_days(1).unwrap(),
             Value::float(1.0),
-            Value::Null,
             Value::text("1"),
         ] {
             assert_eq!(
-                tx.get_by_pk(t, &key),
+                tx.get_by_pk(t, std::slice::from_ref(&key)),
                 Err(Error::TypeMismatch {
                     column: ColumnId::ZERO
                 }),
                 "{key:?}, lsm {lsm}"
             );
         }
-        assert!(tx.get_by_pk(t, &Value::Int64(1)).unwrap().is_some());
+        // Phase 22: NULL and a key of another arity (`Key::encode`'s errors).
+        assert_eq!(
+            tx.get_by_pk(t, &[Value::Null]),
+            Err(Error::NullViolation {
+                column: ColumnId::ZERO
+            })
+        );
+        for key in [&[][..], &[Value::Int64(1), Value::Int64(2)][..]] {
+            assert!(matches!(
+                tx.get_by_pk(t, key),
+                Err(Error::ArityMismatch { expected: 1, .. })
+            ));
+        }
+        assert!(tx.get_by_pk(t, &[Value::Int64(1)]).unwrap().is_some());
     }
 }
 
@@ -119,14 +131,6 @@ fn create_table_rules() {
         matches!(e.create_table(bad), Err(Error::InvalidSchema { .. })),
         "validation before name check"
     );
-    // Phase 22 item 7a: a composite key is a valid schema, refused by the engine until 7d.
-    let mut composite = kv("composite");
-    composite.columns[1].nullable = false;
-    composite.primary_key = vec![ColumnId::ZERO, ColumnId::new(1)];
-    assert!(matches!(
-        e.create_table(composite),
-        Err(Error::Unsupported { message }) if message.contains("composite primary keys")
-    ));
     assert_eq!(
         e.visible_ts(),
         Timestamp::new(1),
@@ -258,7 +262,7 @@ fn recovery_rebuilds_versions_catalog_and_counters() {
     let c = tx.insert(t, row(2, "c")).unwrap();
     assert!(c.sequence > b.sequence, "sequences continue after recovery");
     assert_eq!(
-        tx.get_by_pk(t, &Value::Int64(1)).unwrap(),
+        tx.get_by_pk(t, &[Value::Int64(1)]).unwrap(),
         Some((b, row(1, "b")))
     );
 }
@@ -313,7 +317,7 @@ fn gc_without_pins_keeps_one_version_per_live_row() {
     let b2 = tx.insert(t, row(2, "again")).unwrap();
     tx.commit().unwrap();
     assert_eq!(
-        e.begin().get_by_pk(t, &Value::Int64(2)).unwrap(),
+        e.begin().get_by_pk(t, &[Value::Int64(2)]).unwrap(),
         Some((b2, row(2, "again")))
     );
 }
@@ -389,9 +393,8 @@ fn scan_range_edges_and_overlay() {
         .map(|k| tx.insert(t, row(*k, "c")).unwrap())
         .collect();
     tx.commit().unwrap();
-    let r = |l: std::ops::Bound<i64>, u: std::ops::Bound<i64>| KeyRange {
-        lower: l.map(Value::Int64),
-        upper: u.map(Value::Int64),
+    let r = |l: std::ops::Bound<i64>, u: std::ops::Bound<i64>| {
+        nexdb_model::history::value_range(l.map(Value::Int64), u.map(Value::Int64))
     };
     let keys = |rows: Vec<(nexdb_core::RowId, Row)>| {
         rows.iter()
@@ -432,19 +435,23 @@ fn scan_range_edges_and_overlay() {
             .len(),
         4
     );
-    let null = KeyRange {
-        lower: Included(Value::Null),
-        upper: Unbounded,
-    };
+    // Phase 22: bounds are checked when the range is encoded (`KeyRange::from_values`).
+    let def = tx.table_def(t).unwrap();
     assert_eq!(
-        tx.scan_range(t, &null),
+        KeyRange::from_values(&def, Included(&[Value::Null]), Unbounded),
+        Err(Error::NullViolation {
+            column: ColumnId::ZERO
+        })
+    );
+    assert_eq!(
+        KeyRange::from_values(&def, Included(&[Value::text("x")]), Unbounded),
         Err(Error::TypeMismatch {
             column: ColumnId::ZERO
         })
     );
     let missing = TableId::new(7);
     assert_eq!(
-        tx.scan_range(missing, &null),
+        tx.scan_range(missing, &KeyRange::all()),
         Err(Error::UnknownTable { table: missing })
     );
 }
@@ -754,12 +761,10 @@ fn chunked_reads_respect_work_batch() {
     e.maintain();
     let ro = e.begin_read_only();
     assert_eq!(ro.scan(t).unwrap().len(), 50);
-    let all = nexdb_core::KeyRange {
-        lower: std::ops::Bound::Unbounded,
-        upper: std::ops::Bound::Unbounded,
-    };
+    let all =
+        nexdb_model::history::value_range(std::ops::Bound::Unbounded, std::ops::Bound::Unbounded);
     assert_eq!(ro.scan_range(t, &all).unwrap().len(), 50);
-    assert!(ro.get_by_pk(t, &Value::Int64(3)).unwrap().is_some());
+    assert!(ro.get_by_pk(t, &[Value::Int64(3)]).unwrap().is_some());
     let mut tx = e.begin();
     assert_eq!(
         tx.insert(t, row(3, "dup")),
@@ -864,7 +869,12 @@ fn async_commits_are_visible_and_sync_makes_them_durable() {
     let ts = tx.commit().unwrap().unwrap();
     assert_eq!((e.visible_ts(), e.assigned_ts()), (ts, ts));
     assert!(e.durable_ts() < ts, "an Async commit alone is not synced");
-    assert!(e.begin().get_by_pk(t, &Value::Int64(1)).unwrap().is_some());
+    assert!(
+        e.begin()
+            .get_by_pk(t, &[Value::Int64(1)])
+            .unwrap()
+            .is_some()
+    );
     // A crash now may lose it, never the table.
     let crashed = Engine::open(Arc::new(vfs.crash(3)), config()).unwrap();
     assert!(crashed.visible_ts() == created || crashed.visible_ts() == ts);

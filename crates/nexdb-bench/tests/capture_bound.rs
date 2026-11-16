@@ -66,7 +66,7 @@ fn put(e: &EngineInner, t: TableId, keys: std::ops::Range<i64>, v: i64) {
         let mut tx = e.begin();
         for &k in part {
             let row = Row::new(vec![Value::Int64(k), Value::Int64(v + k % 5)]);
-            match tx.get_by_pk(t, &Value::Int64(k)).unwrap() {
+            match tx.get_by_pk(t, &[Value::Int64(k)]).unwrap() {
                 Some((id, _)) => tx.update(t, id, row).unwrap(),
                 None => {
                     tx.insert(t, row).unwrap();

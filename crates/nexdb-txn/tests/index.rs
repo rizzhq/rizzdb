@@ -124,14 +124,14 @@ fn engine(capacity: usize) -> Engine {
 
 fn set_cat(e: &Engine, id: i64, cat: &str) -> Timestamp {
     let mut tx = e.begin();
-    let (rid, _) = tx.get_by_pk(T, &Value::Int64(id)).unwrap().unwrap();
+    let (rid, _) = tx.get_by_pk(T, &[Value::Int64(id)]).unwrap().unwrap();
     tx.update(T, rid, row(id, cat)).unwrap();
     tx.commit().unwrap().unwrap()
 }
 
 fn delete(e: &Engine, id: i64) -> Timestamp {
     let mut tx = e.begin();
-    let (rid, _) = tx.get_by_pk(T, &Value::Int64(id)).unwrap().unwrap();
+    let (rid, _) = tx.get_by_pk(T, &[Value::Int64(id)]).unwrap().unwrap();
     tx.delete(T, rid).unwrap();
     tx.commit().unwrap().unwrap()
 }
@@ -218,10 +218,10 @@ fn index_scan_fetches_from_a_projection_or_the_store() {
     check(&tx);
     assert!(stat(&e, |s| &s.projection_fetches) > 0);
     assert!(stat(&e, |s| &s.rechecked) > 0, "dirty rows were rechecked");
-    let (r2, _) = tx.get_by_pk(T, &Value::Int64(2)).unwrap().unwrap();
+    let (r2, _) = tx.get_by_pk(T, &[Value::Int64(2)]).unwrap().unwrap();
     tx.update(T, r2, row(2, "c")).unwrap();
     tx.insert(T, row(7, "a")).unwrap();
-    let (r6, _) = tx.get_by_pk(T, &Value::Int64(6)).unwrap().unwrap();
+    let (r6, _) = tx.get_by_pk(T, &[Value::Int64(6)]).unwrap().unwrap();
     tx.delete(T, r6).unwrap();
     check(&tx);
     drop(tx);
@@ -252,10 +252,10 @@ fn lookup_and_facets_with_recheck_and_overlay() {
     drop(tx);
 
     let mut tx = e.begin();
-    let (r2, _) = tx.get_by_pk(T, &Value::Int64(2)).unwrap().unwrap();
+    let (r2, _) = tx.get_by_pk(T, &[Value::Int64(2)]).unwrap().unwrap();
     tx.update(T, r2, row(2, "b")).unwrap(); // own update a → b
     tx.insert(T, row(5, "x")).unwrap(); // own insert, value no committed row has
-    let (r3, _) = tx.get_by_pk(T, &Value::Int64(3)).unwrap().unwrap();
+    let (r3, _) = tx.get_by_pk(T, &[Value::Int64(3)]).unwrap().unwrap();
     tx.delete(T, r3).unwrap(); // own delete
     assert_eq!(tx.facet_counts(I).unwrap(), tx.facets_by_scan(I).unwrap());
     assert_eq!(
@@ -412,7 +412,7 @@ fn change_in_first_prune_step(
         Some(Box::new(move |e, _| {
             if !f.swap(true, std::sync::atomic::Ordering::Relaxed) {
                 let mut tx = e.begin();
-                let (rid, _) = tx.get_by_pk(T, &Value::Int64(key)).unwrap().unwrap();
+                let (rid, _) = tx.get_by_pk(T, &[Value::Int64(key)]).unwrap().unwrap();
                 tx.update(T, rid, row(key, cat)).unwrap();
                 tx.commit().unwrap();
             }
@@ -571,10 +571,10 @@ fn indexes_on_date_and_decimal_columns() {
     tx.commit().unwrap();
     let mut tx = e.begin();
     for id in [3, 7] {
-        let (rid, _) = tx.get_by_pk(T, &Value::Int64(id)).unwrap().unwrap();
+        let (rid, _) = tx.get_by_pk(T, &[Value::Int64(id)]).unwrap().unwrap();
         tx.update(T, rid, row(id, 40_000, -99_999)).unwrap();
     }
-    let (rid, _) = tx.get_by_pk(T, &Value::Int64(4)).unwrap().unwrap();
+    let (rid, _) = tx.get_by_pk(T, &[Value::Int64(4)]).unwrap().unwrap();
     tx.delete(T, rid).unwrap();
     tx.commit().unwrap();
     let same = |e: &Engine| {

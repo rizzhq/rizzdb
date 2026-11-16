@@ -36,8 +36,7 @@ use std::ops::Bound;
 
 use nexdb_column::{DeltaRoot, DeltaWriter, Segment};
 use nexdb_core::{
-    ColumnId, EncodedKeyRange, Error, Key, Result, Row, RowId, TableDef, Timestamp, Value,
-    ValueRange,
+    ColumnId, Error, Key, KeyRange, Result, Row, RowId, TableDef, Timestamp, Value, ValueRange,
 };
 use nexdb_log::checkpoint::RetireQueue;
 use nexdb_log::files::{FileId, corrupted};
@@ -2368,7 +2367,7 @@ impl TableReader for LsmAuthority {
     fn key_range<'a>(
         &'a self,
         ts: Timestamp,
-        range: &'a EncodedKeyRange,
+        range: &'a KeyRange,
         projection: Projection<'a>,
     ) -> Result<Box<dyn ChunkedRead + 'a>> {
         crate::chunked::key_range(self, ts, range, projection)
@@ -2504,7 +2503,7 @@ impl crate::chunked::ChunkSource for LsmAuthority {
     fn key_chunk(
         &self,
         ts: Timestamp,
-        range: &EncodedKeyRange,
+        range: &KeyRange,
         after: Option<&Key>,
         max: usize,
         slots: Option<&[usize]>,

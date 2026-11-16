@@ -139,7 +139,7 @@ impl<'e> HistoryTarget for EngineTarget<'e> {
         &self,
         txn: &Txn<'e>,
         table: TableId,
-        key: &Value,
+        key: &[Value],
     ) -> Result<Option<(RowId, Row)>, Error> {
         txn.get_by_pk(table, key)
     }

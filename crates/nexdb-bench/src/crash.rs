@@ -385,7 +385,7 @@ fn interleaving_hook(
         let mut tx = engine.begin();
         // An LSM table's run read after a halt fails with `Io`: no interleaved commit then.
         // Any other error, or an `Io` before the halt (a lost or deleted run file), is a bug.
-        let (rid, old) = match tx.get_by_pk(ITEMS, &Value::Int64(key)) {
+        let (rid, old) = match tx.get_by_pk(ITEMS, &[Value::Int64(key)]) {
             Ok(Some(found)) => found,
             Ok(None) => return,
             Err(Error::Io { .. }) if vfs.halted() => return,
@@ -683,7 +683,7 @@ pub fn crash_loop_durability(
                     changes.push(change_of(&row));
                     tx.insert(ITEMS, row).map(|_| ())
                 } else {
-                    match tx.get_by_pk(ITEMS, &Value::Int64(key)) {
+                    match tx.get_by_pk(ITEMS, &[Value::Int64(key)]) {
                         // An LSM table's run read after the halt (the reference authority
                         // reads memory): the run ends like a failed commit.
                         // An `Io` before the halt (a lost run file) is a bug.
@@ -932,7 +932,7 @@ pub fn recovery_times(rows: i64, tail: usize, seed: u64) -> RecoveryTimes {
     for _ in 0..tail {
         let mut tx = engine.begin();
         let key = rng.random_range(0..rows);
-        if let Some((rid, old)) = tx.get_by_pk(ITEMS, &Value::Int64(key)).expect("read") {
+        if let Some((rid, old)) = tx.get_by_pk(ITEMS, &[Value::Int64(key)]).expect("read") {
             let mut values = old.values().to_vec();
             values[2] = Value::Int64(rng.random_range(0..1_000_000));
             tx.update(ITEMS, rid, nexdb_core::Row::new(values))
@@ -1086,7 +1086,7 @@ pub fn recovery_loaded_vs_rebuilt(
         let mut tx = engine.begin();
         for _ in 0..100.min(dirty_updates - done) {
             let key = rng.random_range(0..rows);
-            if let Some((rid, old)) = tx.get_by_pk(ITEMS, &Value::Int64(key)).expect("read") {
+            if let Some((rid, old)) = tx.get_by_pk(ITEMS, &[Value::Int64(key)]).expect("read") {
                 let mut values = old.values().to_vec();
                 values[1] = Value::Text(zipf.name(zipf.sample(&mut rng)).clone());
                 tx.update(ITEMS, rid, nexdb_core::Row::new(values))

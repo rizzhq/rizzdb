@@ -74,7 +74,7 @@ fn shared(vfs: &SimVfs) -> Arc<dyn Vfs> {
 fn put(e: &EngineInner, t: TableId, keys: std::ops::Range<i64>, v: i64) -> Timestamp {
     let mut tx = e.begin();
     for k in keys {
-        match tx.get_by_pk(t, &Value::Int64(k)).unwrap() {
+        match tx.get_by_pk(t, &[Value::Int64(k)]).unwrap() {
             Some((id, _)) => tx.update(t, id, row(k, v)).unwrap(),
             None => {
                 tx.insert(t, row(k, v)).unwrap();
@@ -88,7 +88,7 @@ fn put(e: &EngineInner, t: TableId, keys: std::ops::Range<i64>, v: i64) -> Times
 fn delete(e: &EngineInner, t: TableId, keys: std::ops::Range<i64>) -> Timestamp {
     let mut tx = e.begin();
     for k in keys {
-        if let Some((id, _)) = tx.get_by_pk(t, &Value::Int64(k)).unwrap() {
+        if let Some((id, _)) = tx.get_by_pk(t, &[Value::Int64(k)]).unwrap() {
             tx.delete(t, id).unwrap();
         }
     }
@@ -737,7 +737,7 @@ fn representations_load_across_reopens_like_a_rebuilt_engine() {
                     for _ in 0..rng.random_range(1..5) {
                         let k = rng.random_range(0..40);
                         let v = rng.random_range(0..6);
-                        match tx.get_by_pk(t, &Value::Int64(k)).unwrap() {
+                        match tx.get_by_pk(t, &[Value::Int64(k)]).unwrap() {
                             Some((id, _)) if rng.random_bool(0.3) => {
                                 tx.delete(t, id).unwrap();
                                 writes.insert(k, None);

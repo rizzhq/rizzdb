@@ -147,7 +147,7 @@ fn columnar_authority_recovers() {
         })
     );
     let mut tx = e.begin();
-    let (id, _) = tx.get_by_pk(t, &Value::Int64(3)).unwrap().unwrap();
+    let (id, _) = tx.get_by_pk(t, &[Value::Int64(3)]).unwrap().unwrap();
     assert!(matches!(tx.delete(t, id), Err(Error::Unsupported { .. })));
     let new = tx.insert(t, row(9, "x")).unwrap();
     assert!(new > before.last().unwrap().0, "sequences are never reused");
