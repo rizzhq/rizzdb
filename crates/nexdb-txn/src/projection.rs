@@ -280,6 +280,7 @@ impl ProjectionWriter {
             .map(|m| {
                 let values = match &m.op {
                     MutationOp::Put(row) => Some(project(&def.columns, row)),
+                    MutationOp::Patch { .. } => unreachable!("phase-22/8b1: replay refuses patches, and nothing writes them before item 8b2"),
                     MutationOp::Delete => None,
                 };
                 (m.row_id, values)

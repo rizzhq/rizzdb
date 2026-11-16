@@ -5,8 +5,8 @@
 use std::collections::BTreeMap;
 
 use nexdb_core::{
-    CatalogVersion, IndexDef, IndexId, ProjectionDef, ProjectionId, TableDef, TableId, Timestamp,
-    TxnId, Value,
+    CatalogVersion, ColumnId, IndexDef, IndexId, ProjectionDef, ProjectionId, TableDef, TableId,
+    Timestamp, TxnId, Value,
 };
 
 use crate::record::{CatalogChange, MutationOp, Record, RowMutation};
@@ -158,7 +158,7 @@ pub(crate) fn mutation_at(def: &TableDef, m: &RowMutation, key: Option<&Value>) 
                 _ => format!("({})", v.join(", ")),
             })
         }
-        MutationOp::Delete => None,
+        MutationOp::Delete | MutationOp::Patch { .. } => None,
     });
     match key {
         Some(key) => format!("table {} {:?}, {:?}, key {key}", def.id, def.name, m.row_id),
@@ -167,6 +167,34 @@ pub(crate) fn mutation_at(def: &TableDef, m: &RowMutation, key: Option<&Value>) 
             def.id, def.name, m.row_id
         ),
     }
+}
+
+/// Phase 22 (ADR 0027): a patch's slots against the definition at the record's catalog version:
+/// in range, live, not key columns, each value admitted by its column's type and NULL only in
+/// a nullable column.
+fn check_patch(def: &TableDef, slots: &[(ColumnId, Value)]) -> Result<(), String> {
+    for (c, v) in slots {
+        let Some(column) = def.columns.get(c.index()) else {
+            return Err(format!("patch of slot {c}, beyond the table's columns"));
+        };
+        if def.is_dropped(*c) {
+            return Err(format!("patch of the dropped slot {c}"));
+        }
+        if def.is_key_column(*c) {
+            return Err(format!("patch of the key column {c}"));
+        }
+        let fits = match v {
+            Value::Null => column.nullable,
+            v => column.data_type.admits(v),
+        };
+        if !fits {
+            return Err(format!(
+                "patch value {v:?} for column {c} of type {:?}",
+                column.data_type
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The meta rules shared by [`DurableMeta::validate`] and [`crate::DurableState::validate`].
@@ -202,9 +230,13 @@ pub(crate) fn validate_meta(view: &impl CatalogView, record: &Record) -> Result<
                 let (def, _) = view
                     .table(m.table)
                     .ok_or_else(|| format!("table {}, {:?}: unknown table", m.table, m.row_id))?;
-                if let MutationOp::Put(row) = &m.op {
-                    def.check_row(row)
-                        .map_err(|e| format!("{}: {e}", mutation_at(def, m, None)))?;
+                match &m.op {
+                    MutationOp::Put(row) => def
+                        .check_row(row)
+                        .map_err(|e| format!("{}: {e}", mutation_at(def, m, None)))?,
+                    MutationOp::Patch { slots, .. } => check_patch(def, slots)
+                        .map_err(|e| format!("{}: {e}", mutation_at(def, m, None)))?,
+                    MutationOp::Delete => {}
                 }
             }
             Ok(())

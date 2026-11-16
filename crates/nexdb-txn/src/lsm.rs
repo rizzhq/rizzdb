@@ -2635,6 +2635,9 @@ impl ApplySink for LsmAuthority {
                     let new = nexdb_log::codec::row_len(row) as u64;
                     self.live_bytes.fetch_add(new, Ordering::Relaxed);
                 }
+                MutationOp::Patch { .. } => unreachable!(
+                    "phase-22/8b1: replay refuses patches, and nothing writes them before item 8b2"
+                ),
                 MutationOp::Delete => {
                     w.rows.append(m.row_id, commit_ts, None);
                     debug_assert!(a.prev.is_some(), "a delete supersedes a live row");

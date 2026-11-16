@@ -1299,6 +1299,9 @@ impl<'e> Txn<'e> {
                 op.prev_len().map(|len| OwnedPrev {
                     len,
                     key: key.clone(),
+                    // Read by replay only (a patch's base check, Phase 22).
+                    ts: Timestamp::ZERO,
+                    row: None,
                 })
             })
             .collect();

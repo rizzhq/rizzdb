@@ -334,6 +334,9 @@ impl ApplySink for AppendOnlyColumnar {
                 .fetch_max(m.row_id.sequence + 1, Ordering::Relaxed);
             match &m.op {
                 MutationOp::Put(row) => c.push(&self.def, m.row_id, commit_ts, row),
+                MutationOp::Patch { .. } => unreachable!(
+                    "phase-22/8b1: replay refuses patches, and nothing writes them before item 8b2"
+                ),
                 MutationOp::Delete => {
                     unreachable!("engine bug: a delete reached the append-only authority")
                 }
@@ -582,6 +585,9 @@ mod tests {
             a.get(Timestamp::new(2), RowId::new(1)).unwrap(),
             match &late.op {
                 MutationOp::Put(r) => Some(r.clone()),
+                MutationOp::Patch { .. } => unreachable!(
+                    "phase-22/8b1: replay refuses patches, and nothing writes them before item 8b2"
+                ),
                 MutationOp::Delete => None,
             }
         );

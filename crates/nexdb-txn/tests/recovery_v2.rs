@@ -601,6 +601,31 @@ fn engine_replay_validates_against_the_authorities() {
     }
 }
 
+/// Phase 22 item 8a: the log's state resolves a patch of row 0 of table 0 (its version at 2)
+/// to an after-image, but the engine's replay refuses patches until item 8b1 (a row-level
+/// violation of `Fail`: `WalCorrupted`); nothing writes them before item 8b2.
+#[test]
+fn engine_replay_refuses_patches_until_item_8b1() {
+    let patch = |base_ts| RowMutation {
+        table: t(0),
+        row_id: rid(0),
+        op: MutationOp::Patch {
+            base_ts: Timestamp::new(base_ts),
+            slots: vec![(ColumnId::new(1), Value::Int64(5))],
+        },
+    };
+    let (base, row) = model(&history(), 18).tables[&t(0)].rows[&rid(0)].clone();
+    let records = with_record_19(vec![patch(base.get())]);
+    let mut m = model(&records, 18);
+    m.validate_and_apply(&records[18]).unwrap();
+    assert_eq!(
+        m.tables[&t(0)].rows[&rid(0)].1,
+        Row::new(vec![row.values()[0].clone(), Value::Int64(5)])
+    );
+    let reason = wal_corrupted(open(&bad_fixture(&records)));
+    assert!(reason.contains("does not replay yet"), "{reason}");
+}
+
 /// Review 13a-3 through the engine: a delete frees a key for an insert in the same record; two
 /// inserts of one new key fail naming the second; a skipped table's mutation in the same record.
 #[test]

@@ -387,6 +387,9 @@ fn replay_case(seed: u64, before: usize, after: usize) -> Coverage {
                         if unresolved.remove(&m.row_id.sequence) {
                             match m.op {
                                 nexdb_log::MutationOp::Put(_) => d_put += 1,
+                                nexdb_log::MutationOp::Patch { .. } => unreachable!(
+                                    "phase-22/8b1: replay refuses patches, and nothing writes them before item 8b2"
+                                ),
                                 nexdb_log::MutationOp::Delete => d_delete += 1,
                             }
                         }

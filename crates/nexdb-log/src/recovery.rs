@@ -19,7 +19,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use nexdb_core::{Error, Key, Result, RowId, TableDef, TableId, Timestamp, TxnId};
+use nexdb_core::{Error, Key, Result, Row, RowId, TableDef, TableId, Timestamp, TxnId, Value};
 
 use crate::checkpoint::{Checkpointer, holds_data, legacy_database, legacy_unsupported};
 use crate::codec::FORMAT_1;
@@ -138,6 +138,45 @@ pub struct OwnedPrev {
     pub len: u32,
     /// Its encoded primary key (ADR 0025).
     pub key: Key,
+    /// Phase 22: the version's commit timestamp (a patch's `base_ts` must equal it, ADR 0027
+    /// decision 2). Replay's row lookups fill it; the commit path's prevs carry
+    /// `Timestamp::ZERO` (nothing reads it there).
+    pub ts: Timestamp,
+    /// Phase 22: the version's row, kept by [`validate_commit_rows`] for a patch (its base)
+    /// and `None` otherwise.
+    pub row: Option<Row>,
+}
+
+/// What [`validate_commit_rows`] resolves for a valid record (Phase 22, "Patch after-images,
+/// replay"): per mutation, the superseded version and, for a patch, its after-image.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ResolvedRows {
+    /// Per mutation, the superseded version (`None` for an insert or a skipped table).
+    pub prevs: Vec<Option<OwnedPrev>>,
+    /// Per mutation, a patch's resolved after-image (`None` for a put, a delete, a skipped
+    /// table, and every mutation of a record applied only for derived components).
+    pub images: Vec<Option<Row>>,
+}
+
+impl ResolvedRows {
+    /// The resolution of a record of `n` mutations that no table applies (derived-only
+    /// replay): no prevs, no images.
+    pub fn none(n: usize) -> Self {
+        Self {
+            prevs: vec![None; n],
+            images: vec![None; n],
+        }
+    }
+}
+
+/// A patch's after-image: `base` conformed to `def` (the definition at the record's catalog
+/// version), with `slots` replaced.
+pub fn patch_image(def: &TableDef, base: &Row, slots: &[(nexdb_core::ColumnId, Value)]) -> Row {
+    let mut values = def.conform(base).into_owned().values().to_vec();
+    for (c, v) in slots {
+        values[c.index()] = v.clone();
+    }
+    Row::new(values)
 }
 
 /// The row reads of [`validate_commit_rows`]: a table's state at `ts − 1` (every table the
@@ -149,7 +188,8 @@ pub trait RowLookup {
     /// The definition of `table`, a table of the catalog at `ts − 1`.
     fn def(&self, table: TableId) -> &TableDef;
     /// The live version of row `id` of `table` at `ts − 1`, as the superseded version an update
-    /// or delete of it carries (`row_len` and primary key); `None` if the row is not live.
+    /// or delete of it carries (`row_len`, primary key, the version's commit timestamp and its
+    /// row); `None` if the row is not live.
     ///
     /// # Errors
     ///
@@ -183,8 +223,12 @@ pub trait RowLookup {
 /// [`DurableState::validate`], the [`FullStateTarget`] and the engine's replay target, so their
 /// verdicts are identical.
 ///
-/// Returns, per mutation, the superseded version (`None` for an insert or a skipped table), or
-/// the violated rule naming the mutation (table, `RowId`, key).
+/// Phase 22 (ADR 0027): a patch needs a live row (else "patch of a missing row") whose version
+/// is the one it names (else "patch of another version"); its after-image is resolved from that
+/// version ([`patch_image`]).
+///
+/// Returns the superseded versions and the patches' after-images ([`ResolvedRows`]), or the
+/// violated rule naming the mutation (table, `RowId`, key).
 ///
 /// # Errors
 ///
@@ -193,10 +237,11 @@ pub fn validate_commit_rows<L: RowLookup + ?Sized>(
     c: &CommitRecord,
     applies: impl Fn(TableId) -> bool,
     lookup: &L,
-) -> std::result::Result<std::result::Result<Vec<Option<OwnedPrev>>, String>, L::Error> {
+) -> std::result::Result<std::result::Result<ResolvedRows, String>, L::Error> {
     use crate::meta::mutation_at;
     use crate::record::MutationOp;
     let mut prevs = Vec::with_capacity(c.mutations.len());
+    let mut images = vec![None; c.mutations.len()];
     let mut removed: BTreeMap<TableId, BTreeSet<Key>> = BTreeMap::new();
     let mut added = Vec::new();
     for (i, m) in c.mutations.iter().enumerate() {
@@ -205,7 +250,7 @@ pub fn validate_commit_rows<L: RowLookup + ?Sized>(
             continue;
         }
         let def = lookup.def(m.table);
-        let existing = lookup.live(m.table, m.row_id)?;
+        let mut existing = lookup.live(m.table, m.row_id)?;
         if existing.is_some() && !lookup.supports_updates(m.table) {
             return Ok(Err(format!(
                 "{}: update or delete of a row of an insert-only table",
@@ -231,6 +276,31 @@ pub fn validate_commit_rows<L: RowLookup + ?Sized>(
                     mutation_at(def, m, None)
                 )));
             }
+            (MutationOp::Patch { .. }, None) => {
+                return Ok(Err(format!(
+                    "{}: patch of a missing row",
+                    mutation_at(def, m, None)
+                )));
+            }
+            (MutationOp::Patch { base_ts, slots }, Some(old)) => {
+                if *base_ts != old.ts {
+                    return Ok(Err(format!(
+                        "table {} {:?}, {:?}, key {}: patch of another version (base_ts {base_ts}, live version at {})",
+                        def.id,
+                        def.name,
+                        m.row_id,
+                        old.key.display(def),
+                        old.ts
+                    )));
+                }
+                let base = old.row.as_ref().expect("RowLookup::live returns the row");
+                images[i] = Some(patch_image(def, base, slots));
+            }
+        }
+        if let Some(old) = existing.as_mut()
+            && !matches!(m.op, MutationOp::Patch { .. })
+        {
+            old.row = None;
         }
         prevs.push(existing);
     }
@@ -251,7 +321,7 @@ pub fn validate_commit_rows<L: RowLookup + ?Sized>(
             )));
         }
     }
-    Ok(Ok(prevs))
+    Ok(Ok(ResolvedRows { prevs, images }))
 }
 
 /// The receiver of replayed records: the engine's authorities, or a [`FullStateTarget`].
@@ -297,13 +367,14 @@ pub trait ReplayTarget {
     /// # Errors
     ///
     /// Outer: a read failed (I/O, corruption); recovery fails with it, whatever the policy.
-    /// Inner: `Ok(prevs)` (one per mutation, `None` for skipped tables and inserts), or
+    /// Inner: `Ok(rows)` ([`ResolvedRows`]: per mutation the superseded version and a patch's
+    /// after-image), or
     /// `Err(rule)` naming the mutation (table, `RowId`, key) and the rule.
     fn validate(
         &mut self,
         ts: Timestamp,
         record: &CommitRecord,
-    ) -> Result<std::result::Result<Vec<Option<OwnedPrev>>, String>>;
+    ) -> Result<std::result::Result<ResolvedRows, String>>;
 
     /// Applies the mutations of `record` that belong to tables whose `replay_from < ts`
     /// (13b's LSM target may flush inline here, hence `Result`), and gives the record to the
@@ -313,7 +384,7 @@ pub trait ReplayTarget {
     /// # Errors
     ///
     /// The target's errors (recovery fails with them).
-    fn apply(&mut self, record: &CommitRecord, prevs: &[Option<OwnedPrev>]) -> Result<()>;
+    fn apply(&mut self, record: &CommitRecord, rows: &ResolvedRows) -> Result<()>;
 }
 
 /// A pending loss report found by [`plan`]: `lost-<first_lost>-<k>.report`.
@@ -820,11 +891,11 @@ fn replay_record(
                 .map(|m| target.replay_from(m.table).is_some_and(|r| r < ts))
                 .collect();
             if applied.contains(&true) {
-                let prevs = target
+                let rows = target
                     .validate(ts, c)
                     .map_err(RecordFailure::Fatal)?
                     .map_err(RecordFailure::Rule)?;
-                target.apply(c, &prevs).map_err(RecordFailure::Fatal)?;
+                target.apply(c, &rows).map_err(RecordFailure::Fatal)?;
             } else if c
                 .mutations
                 .iter()
@@ -833,8 +904,9 @@ fn replay_record(
                 // Phase 14 replay routing: only derived components need the record. Every
                 // table holds it already, so it was validated when they applied it (at commit
                 // or in an earlier recovery); nothing is validated and `prevs` are all `None`.
-                let prevs = vec![None; c.mutations.len()];
-                target.apply(c, &prevs).map_err(RecordFailure::Fatal)?;
+                target
+                    .apply(c, &ResolvedRows::none(c.mutations.len()))
+                    .map_err(RecordFailure::Fatal)?;
             }
             // `next_txn_id` for every replayed commit, `next_sequence` for every applied
             // mutation (a skipped one is covered by its component's `next_sequence`).
@@ -1243,11 +1315,11 @@ impl ReplayTarget for FullStateTarget {
         &mut self,
         ts: Timestamp,
         record: &CommitRecord,
-    ) -> Result<std::result::Result<Vec<Option<OwnedPrev>>, String>> {
+    ) -> Result<std::result::Result<ResolvedRows, String>> {
         Ok(self.state.validate_rows(record, self.applies(ts)))
     }
 
-    fn apply(&mut self, record: &CommitRecord, _prevs: &[Option<OwnedPrev>]) -> Result<()> {
+    fn apply(&mut self, record: &CommitRecord, _rows: &ResolvedRows) -> Result<()> {
         let ts = record.commit_ts;
         let replay_from = &self.replay_from;
         self.state

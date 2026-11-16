@@ -15,7 +15,7 @@ use crate::meta::{
     CatalogView, DurableMeta, TableMeta, validate_index, validate_meta, validate_projection,
 };
 use crate::record::{CatalogChange, CommitRecord, MutationOp, Record};
-use crate::recovery::{OwnedPrev, RowLookup, validate_commit_rows};
+use crate::recovery::{OwnedPrev, ResolvedRows, RowLookup, validate_commit_rows};
 
 /// One table's durable state.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -89,9 +89,11 @@ impl RowLookup for DurableState {
 
     fn live(&self, table: TableId, id: RowId) -> Result<Option<OwnedPrev>, Self::Error> {
         let t = &self.tables[&table];
-        Ok(t.rows.get(&id).map(|(_, old)| OwnedPrev {
+        Ok(t.rows.get(&id).map(|(ts, old)| OwnedPrev {
             len: u32::try_from(row_len(old)).unwrap_or(u32::MAX),
             key: t.def.key_of(old),
+            ts: *ts,
+            row: Some(old.clone()),
         }))
     }
 
@@ -217,7 +219,7 @@ impl DurableState {
         &self,
         c: &CommitRecord,
         applies: impl Fn(TableId) -> bool,
-    ) -> Result<Vec<Option<OwnedPrev>>, String> {
+    ) -> Result<ResolvedRows, String> {
         let Ok(verdict) = validate_commit_rows(c, applies, self);
         verdict
     }
@@ -281,6 +283,13 @@ impl DurableState {
                     let (_, old) = table.rows.remove(&m.row_id).expect("validated row");
                     let old_key = key_of(&old);
                     table.pk.remove(&old_key);
+                }
+                // Phase 22 (ADR 0027): the base is the live version (validated: its commit
+                // timestamp is `base_ts`), the key unchanged (patches name no key column).
+                MutationOp::Patch { slots, .. } => {
+                    let (_, base) = table.rows.get(&m.row_id).expect("validated row");
+                    let image = crate::recovery::patch_image(&table.def, base, slots);
+                    table.rows.insert(m.row_id, (ts, image));
                 }
             }
         }
@@ -721,6 +730,118 @@ mod tests {
         s.encode(&mut w);
         let decoded = DurableState::decode(&mut Reader::new(&w.into_bytes())).unwrap();
         assert_eq!(decoded.tables[&TableId::ZERO].next_sequence, 4);
+    }
+
+    fn patch(seq: u64, base_ts: u64, slots: Vec<(u16, Value)>) -> RowMutation {
+        RowMutation {
+            table: TableId::ZERO,
+            row_id: RowId::new(seq),
+            op: MutationOp::Patch {
+                base_ts: Timestamp::new(base_ts),
+                slots: slots
+                    .into_iter()
+                    .map(|(c, v)| (ColumnId::new(c), v))
+                    .collect(),
+            },
+        }
+    }
+
+    /// Phase 22 item 8a (ADR 0027): a patch of the live version resolves to its after-image
+    /// (`ResolvedRows`) and applies; a patch of a missing row, of another version or breaking a
+    /// slot rule is a violation naming the mutation; a patch of a row stored before an `ADD`
+    /// carries the added slot's default.
+    #[test]
+    fn patches_resolve_against_the_live_version() {
+        let s = base();
+        let err = |m: RowMutation| s.validate(&commit(3, 1, vec![m])).unwrap_err();
+        assert_eq!(
+            err(patch(9, 2, vec![(1, Value::Int64(5))])),
+            "table 0 \"t\", RowId(9), key unknown: patch of a missing row"
+        );
+        assert_eq!(
+            err(patch(0, 1, vec![(1, Value::Int64(5))])),
+            "table 0 \"t\", RowId(0), key 1: patch of another version (base_ts 1, live version at 2)"
+        );
+        assert!(
+            err(patch(0, 2, vec![(0, Value::Int64(5))])).ends_with("patch of the key column 0")
+        );
+        assert!(
+            err(patch(0, 2, vec![(2, Value::Int64(5))])).contains("beyond the table's columns")
+        );
+        assert!(err(patch(0, 2, vec![(1, Value::text("x"))])).contains("patch value"));
+        // Slot 1 is nullable: NULL is a value of it.
+        let c = commit(
+            3,
+            1,
+            vec![patch(0, 2, vec![(1, Value::Null)]), put(5, 9, 0)],
+        );
+        let rows = s
+            .validate_rows(
+                match &c {
+                    Record::Commit(c) => c,
+                    Record::Catalog(_) => unreachable!(),
+                },
+                |_| true,
+            )
+            .unwrap();
+        assert_eq!(
+            rows.images,
+            vec![Some(Row::new(vec![Value::Int64(1), Value::Null])), None]
+        );
+        let prev = rows.prevs[0].as_ref().unwrap();
+        assert_eq!((prev.ts, prev.row.is_some()), (Timestamp::new(2), true));
+        assert_eq!(rows.prevs[1], None);
+        let mut applied = s.clone();
+        applied.validate_and_apply(&c).unwrap();
+        let t = &applied.tables[&TableId::ZERO];
+        assert_eq!(
+            t.rows[&RowId::new(0)],
+            (
+                Timestamp::new(3),
+                Row::new(vec![Value::Int64(1), Value::Null])
+            )
+        );
+        // A later patch names the patched version.
+        let next = commit(4, 2, vec![patch(0, 3, vec![(1, Value::Int64(7))])]);
+        assert!(applied.validate(&next).is_ok());
+        // A row stored before an `ADD`: the image is conformed (the default fills the slot).
+        let mut evolved = base();
+        evolved
+            .validate_and_apply(&Record::Catalog(CatalogRecord {
+                commit_ts: Timestamp::new(3),
+                catalog_version: CatalogVersion::new(2),
+                change: CatalogChange::AlterTable {
+                    table: TableId::ZERO,
+                    change: nexdb_core::SchemaChange::AddColumn {
+                        column: ColumnDef {
+                            name: "w".to_owned(),
+                            data_type: DataType::Int64,
+                            nullable: false,
+                        },
+                        default: Value::Int64(42),
+                    },
+                },
+            }))
+            .unwrap();
+        let mut c = commit(4, 1, vec![patch(3, 2, vec![(1, Value::Int64(8))])]);
+        if let Record::Commit(c) = &mut c {
+            c.catalog_version = CatalogVersion::new(2);
+        }
+        let mut null = commit(4, 1, vec![patch(3, 2, vec![(2, Value::Null)])]);
+        if let Record::Commit(c) = &mut null {
+            c.catalog_version = CatalogVersion::new(2);
+        }
+        assert!(
+            evolved
+                .validate(&null)
+                .unwrap_err()
+                .contains("patch value Null")
+        );
+        evolved.validate_and_apply(&c).unwrap();
+        assert_eq!(
+            evolved.tables[&TableId::ZERO].rows[&RowId::new(3)].1,
+            Row::new(vec![Value::Int64(2), Value::Int64(8), Value::Int64(42)])
+        );
     }
 
     #[test]

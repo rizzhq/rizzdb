@@ -293,6 +293,8 @@ impl CatalogSnapshot {
                 Some(OwnedPrev {
                     len: u32::try_from(nexdb_log::codec::row_len(&row)).expect("row fits"),
                     key: def.key_of(&row),
+                    ts: Timestamp::ZERO,
+                    row: None,
                 })
             })
             .collect();

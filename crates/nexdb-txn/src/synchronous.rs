@@ -488,6 +488,9 @@ pub(crate) mod testing {
                 Value::Int64(v) => Some(v),
                 _ => Some(0),
             },
+            MutationOp::Patch { .. } => unreachable!(
+                "phase-22/8b1: replay refuses patches, and nothing writes them before item 8b2"
+            ),
             MutationOp::Delete => None,
         }
     }

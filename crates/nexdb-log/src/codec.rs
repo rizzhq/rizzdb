@@ -480,6 +480,29 @@ fn storage_tag(storage: TableStorage) -> u8 {
     }
 }
 
+/// Decodes a patch's body (after its tag 2, ADR 0027): `base_ts: u64`, `count: u32 ≥ 1`, then
+/// per slot `column: u16` and a value. Total: a zero count, a `base_ts` of 0 or not below the
+/// record's `commit_ts`, and unsorted or repeated slots are decode errors.
+fn get_patch(r: &mut Reader<'_>, commit_ts: Timestamp) -> DecodeResult<MutationOp> {
+    let base_ts = Timestamp::new(r.u64()?);
+    if base_ts == Timestamp::ZERO || base_ts >= commit_ts {
+        return Err(format!("patch base_ts {base_ts} not in 1..{commit_ts}"));
+    }
+    let n = r.count(3)?;
+    if n == 0 {
+        return Err("patch without slots".to_owned());
+    }
+    let mut slots: Vec<(ColumnId, Value)> = Vec::with_capacity(n);
+    for _ in 0..n {
+        let c = ColumnId::new(r.u16()?);
+        if slots.last().is_some_and(|(last, _)| *last >= c) {
+            return Err(format!("patch slots not strictly ascending at {c}"));
+        }
+        slots.push((c, get_value(r)?));
+    }
+    Ok(MutationOp::Patch { base_ts, slots })
+}
+
 /// Encodes a table definition (without its storage kind, which only a version 2 catalog
 /// record carries). Phase 22 (ADR 0025): the primary key is `key_count: u8` (1–16), then the
 /// key column ids (`u16` each).
@@ -612,6 +635,15 @@ pub(crate) fn encode_record_as(record: &Record, format: u8) -> Vec<u8> {
                         put_row(&mut w, row);
                     }
                     MutationOp::Delete => w.u8(1),
+                    MutationOp::Patch { base_ts, slots } => {
+                        w.u8(2);
+                        w.u64(base_ts.get());
+                        w.len(slots.len());
+                        for (c, v) in slots {
+                            w.u16(c.get());
+                            put_value(&mut w, v);
+                        }
+                    }
                 }
             }
         }
@@ -715,6 +747,7 @@ pub fn decode_record(data: &[u8], expected_format: u8) -> DecodeResult<Record> {
                 let op = match r.u8()? {
                     0 => MutationOp::Put(get_row(&mut r)?),
                     1 => MutationOp::Delete,
+                    2 => get_patch(&mut r, commit_ts)?,
                     t => return Err(format!("invalid mutation tag {t}")),
                 };
                 mutations.push(RowMutation { table, row_id, op });
@@ -864,22 +897,45 @@ pub(crate) mod strategies {
             })
     }
 
+    /// A mutation of a record at `commit_ts`: a put, a delete or (Phase 22) a canonical patch
+    /// (`0 < base_ts < commit_ts`, 1–3 strictly ascending slots), the latter only above 1.
+    pub fn mutation(commit_ts: u64) -> impl Strategy<Value = RowMutation> {
+        let patch = (
+            1..commit_ts.max(2),
+            prop::collection::btree_map(any::<u16>(), value(), 1..4),
+        )
+            .prop_map(|(base_ts, slots)| MutationOp::Patch {
+                base_ts: Timestamp::new(base_ts),
+                slots: slots
+                    .into_iter()
+                    .map(|(c, v)| (ColumnId::new(c), v))
+                    .collect(),
+            });
+        let op = if commit_ts > 1 {
+            prop_oneof![
+                row().prop_map(MutationOp::Put),
+                Just(MutationOp::Delete),
+                patch
+            ]
+            .boxed()
+        } else {
+            prop_oneof![row().prop_map(MutationOp::Put), Just(MutationOp::Delete)].boxed()
+        };
+        (any::<u32>(), any::<u64>(), op).prop_map(|(table, sequence, op)| RowMutation {
+            table: TableId::new(table),
+            row_id: RowId::new(sequence),
+            op,
+        })
+    }
+
     pub fn record() -> impl Strategy<Value = Record> {
-        let mutation = (any::<u32>(), any::<u64>(), prop::option::of(row())).prop_map(
-            |(table, sequence, row)| RowMutation {
-                table: TableId::new(table),
-                row_id: RowId::new(sequence),
-                op: row.map_or(MutationOp::Delete, MutationOp::Put),
-            },
-        );
         prop_oneof![
-            (
-                any::<u64>(),
-                any::<u64>(),
-                any::<u64>(),
-                prop::collection::vec(mutation, 0..4)
-            )
-                .prop_map(|(ts, txn, cv, mutations)| Record::Commit(CommitRecord {
+            (any::<u64>(), any::<u64>(), any::<u64>())
+                .prop_flat_map(|(ts, txn, cv)| (
+                    Just((ts, txn, cv)),
+                    prop::collection::vec(mutation(ts), 0..4)
+                ))
+                .prop_map(|((ts, txn, cv), mutations)| Record::Commit(CommitRecord {
                     commit_ts: Timestamp::new(ts),
                     txn_id: TxnId::new(txn),
                     catalog_version: CatalogVersion::new(cv),
@@ -1294,6 +1350,66 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    /// Phase 22 item 8a (ADR 0027; exit 5): a patch is mutation tag 2, `base_ts: u64`,
+    /// `count: u32`, then per slot `column: u16` and a value. The e-shop's stock decrement (one
+    /// `Int64` slot) is a 36-byte mutation. Non-canonical patches are decode errors.
+    #[test]
+    fn patch_golden_bytes() {
+        let stock = RowMutation {
+            table: TableId::new(4),
+            row_id: RowId::new(9),
+            op: MutationOp::Patch {
+                base_ts: Timestamp::new(5),
+                slots: vec![(ColumnId::new(6), Value::Int64(-1))],
+            },
+        };
+        let record = Record::Commit(CommitRecord {
+            commit_ts: Timestamp::new(7),
+            txn_id: TxnId::new(8),
+            catalog_version: CatalogVersion::new(1),
+            mutations: vec![stock],
+        });
+        let mut head = vec![3, 1, 1];
+        for n in [7u64, 8, 1] {
+            head.extend_from_slice(&n.to_le_bytes());
+        }
+        head.extend_from_slice(&1u32.to_le_bytes());
+        let mut mutation = Vec::new();
+        mutation.extend_from_slice(&4u32.to_le_bytes());
+        mutation.extend_from_slice(&9u64.to_le_bytes());
+        mutation.push(2);
+        mutation.extend_from_slice(&5u64.to_le_bytes());
+        mutation.extend_from_slice(&1u32.to_le_bytes());
+        mutation.extend_from_slice(&6u16.to_le_bytes());
+        mutation.push(2);
+        mutation.extend_from_slice(&(-1i64).to_le_bytes());
+        assert_eq!(mutation.len(), 36, "exit 5: the stock decrement's mutation");
+        let expected = [head.clone(), mutation].concat();
+        assert_eq!(encode_record(&record), expected);
+        assert_eq!(decode_record(&expected, FORMAT_VERSION), Ok(record));
+        // Non-canonical: no slots, base_ts 0 or not below commit_ts, unsorted or repeated slots.
+        let bad = |base_ts: u64, slots: &[(u16, i64)]| {
+            let mut b = head.clone();
+            b.extend_from_slice(&4u32.to_le_bytes());
+            b.extend_from_slice(&9u64.to_le_bytes());
+            b.push(2);
+            b.extend_from_slice(&base_ts.to_le_bytes());
+            b.extend_from_slice(&u32::try_from(slots.len()).unwrap().to_le_bytes());
+            for (c, v) in slots {
+                b.extend_from_slice(&c.to_le_bytes());
+                b.push(2);
+                b.extend_from_slice(&v.to_le_bytes());
+            }
+            decode_record(&b, FORMAT_VERSION).unwrap_err()
+        };
+        assert!(bad(5, &[]).contains("without slots"));
+        assert!(bad(0, &[(1, 1)]).contains("base_ts"));
+        assert!(bad(7, &[(1, 1)]).contains("base_ts"));
+        assert!(bad(9, &[(1, 1)]).contains("base_ts"));
+        assert!(bad(5, &[(2, 1), (1, 1)]).contains("strictly ascending"));
+        assert!(bad(5, &[(1, 1), (1, 2)]).contains("strictly ascending"));
     }
 
     /// Phase 16: `AlterTable` change tags 3 (add: table, column as in `put_table_def`,
