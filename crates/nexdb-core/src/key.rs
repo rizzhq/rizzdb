@@ -32,8 +32,33 @@ const SIGN: u64 = 1 << 63;
 /// An encoded key: the memcomparable encoding of one value per key column (ADR 0025).
 /// Byte order equals tuple order under `Value`'s order for keys of one table.
 /// One allocation per encoded key; clones share it (Phase 22 spec, decision 16).
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct Key(Arc<[u8]>);
+
+impl Ord for Key {
+    /// Byte order (ADR 0025). Keys of eight bytes or more compare their first eight as one
+    /// big-endian integer first (an `Int64` key in one comparison; Phase 22 measurement:
+    /// ordered maps of keys compare many times per lookup), then the rest.
+    #[inline]
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        let (a, b) = (&*self.0, &*other.0);
+        if let (Some(x), Some(y)) = (a.first_chunk::<8>(), b.first_chunk::<8>()) {
+            let o = u64::from_be_bytes(*x).cmp(&u64::from_be_bytes(*y));
+            if o.is_ne() {
+                return o;
+            }
+            return a[8..].cmp(&b[8..]);
+        }
+        a.cmp(b)
+    }
+}
+
+impl PartialOrd for Key {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
 
 impl Key {
     /// The key of `values`, one per entry of `types` (the key columns' types, in key order).
@@ -51,8 +76,15 @@ impl Key {
                 actual: values.len(),
             });
         }
-        let mut out = Vec::with_capacity(encoded_len_hint(values.iter()));
-        for (i, (t, v)) in types.iter().zip(values).enumerate() {
+        Key::encode_checked(types.iter().copied(), values)
+    }
+
+    /// [`Key::encode_typed`] over the key columns' types as an iterator (no vector of them),
+    /// encoded through a stack buffer into one allocation (Phase 22 measurement: a point read
+    /// allocated the type vector, the byte vector and the `Arc`).
+    fn encode_checked(types: impl Iterator<Item = DataType>, values: &[Value]) -> Result<Key> {
+        let mut out = KeyBuf::new();
+        for (i, (t, v)) in types.zip(values).enumerate() {
             let column = ColumnId::new(u16::try_from(i).unwrap_or(u16::MAX));
             if matches!(v, Value::Null) {
                 return Err(Error::NullViolation { column });
@@ -62,7 +94,7 @@ impl Key {
             }
             push_component(&mut out, v);
         }
-        Ok(Key(Arc::from(out)))
+        Ok(out.into_key())
     }
 
     /// The key's values for the key columns' `types`; `None` if the bytes are not exactly the
@@ -86,7 +118,17 @@ impl Key {
     /// the key column) for a value its column's type does not admit; `NullViolation` (naming
     /// it) for NULL.
     pub fn encode(def: &TableDef, values: &[Value]) -> Result<Key> {
-        Key::encode_typed(&def.key_types(), values).map_err(|e| key_column_error(def, e))
+        if values.len() != def.primary_key.len() {
+            return Err(Error::ArityMismatch {
+                expected: def.primary_key.len(),
+                actual: values.len(),
+            });
+        }
+        let types = def
+            .primary_key
+            .iter()
+            .map(|c| def.columns[c.index()].data_type);
+        Key::encode_checked(types, values).map_err(|e| key_column_error(def, e))
     }
 
     /// The key of a row that passed `TableDef::check_row` (no checks beyond `debug_assert`s).
@@ -97,9 +139,7 @@ impl Key {
     /// key value (`NULL`, `Float64`, `Json`).
     pub fn of_row(def: &TableDef, row: &Row) -> Key {
         let values = row.values();
-        let mut out = Vec::with_capacity(encoded_len_hint(
-            def.primary_key.iter().map(|c| &values[c.index()]),
-        ));
+        let mut out = KeyBuf::new();
         for c in &def.primary_key {
             let v = &values[c.index()];
             debug_assert!(
@@ -108,7 +148,7 @@ impl Key {
             );
             push_component(&mut out, v);
         }
-        Key(Arc::from(out))
+        out.into_key()
     }
 
     /// The key's values, one per key column of `def`; `None` if the bytes are not a key of
@@ -183,15 +223,50 @@ fn hex(bytes: &[u8]) -> String {
     s
 }
 
-/// A capacity estimate for the encoding of `values` (exact without embedded NULs).
-fn encoded_len_hint<'a>(values: impl Iterator<Item = &'a Value>) -> usize {
-    values
-        .map(|v| match v.physical() {
-            Physical::Text(s) => s.len() + 2,
-            Physical::Bool(_) => 1,
-            _ => 8,
-        })
-        .sum()
+/// Key bytes being encoded: on the stack up to [`KeyBuf::STACK`] bytes (every key of
+/// fixed-width components up to eight of them, and short texts), so that the key costs one
+/// allocation (its `Arc`); longer keys spill to a vector.
+struct KeyBuf {
+    stack: [u8; KeyBuf::STACK],
+    len: usize,
+    heap: Option<Vec<u8>>,
+}
+
+impl KeyBuf {
+    const STACK: usize = 64;
+
+    fn new() -> Self {
+        Self {
+            stack: [0; Self::STACK],
+            len: 0,
+            heap: None,
+        }
+    }
+
+    fn extend_from_slice(&mut self, bytes: &[u8]) {
+        if let Some(heap) = &mut self.heap {
+            heap.extend_from_slice(bytes);
+        } else if self.len + bytes.len() <= Self::STACK {
+            self.stack[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+            self.len += bytes.len();
+        } else {
+            let mut heap = Vec::with_capacity(2 * (self.len + bytes.len()));
+            heap.extend_from_slice(&self.stack[..self.len]);
+            heap.extend_from_slice(bytes);
+            self.heap = Some(heap);
+        }
+    }
+
+    fn push(&mut self, b: u8) {
+        self.extend_from_slice(&[b]);
+    }
+
+    fn into_key(self) -> Key {
+        match self.heap {
+            Some(heap) => Key(Arc::from(heap)),
+            None => Key(Arc::from(&self.stack[..self.len])),
+        }
+    }
 }
 
 /// Appends the encoding of one key component.
@@ -199,19 +274,21 @@ fn encoded_len_hint<'a>(values: impl Iterator<Item = &'a Value>) -> usize {
 /// # Panics
 ///
 /// Panics for a value that cannot be a key component (`NULL`, `Float64`, `Json`).
-fn push_component(out: &mut Vec<u8>, v: &Value) {
+fn push_component(out: &mut KeyBuf, v: &Value) {
     match v.physical() {
         Physical::I64(n) => {
             out.extend_from_slice(&(u64::from_ne_bytes(n.to_ne_bytes()) ^ SIGN).to_be_bytes());
         }
         Physical::Bool(b) => out.push(u8::from(b)),
         Physical::Text(s) => {
-            for &b in s.as_bytes() {
-                out.push(b);
-                if b == 0 {
-                    out.push(ESCAPE);
-                }
+            // Runs between NULs whole, each NUL followed by its escape.
+            let mut rest = s.as_bytes();
+            while let Some(at) = rest.iter().position(|&b| b == 0) {
+                out.extend_from_slice(&rest[..=at]);
+                out.push(ESCAPE);
+                rest = &rest[at + 1..];
             }
+            out.extend_from_slice(rest);
             out.extend_from_slice(&[0, TERMINATOR]);
         }
         Physical::Null | Physical::F64(_) | Physical::Json(_) => {
@@ -338,6 +415,17 @@ pub(crate) mod tests {
 
     proptest! {
         #![proptest_config(ProptestConfig { cases: 1024, ..nexdb_model::seed::proptest_config() })]
+
+        /// `Key`'s `Ord` (eight-byte head first) is the byte order of its bytes.
+        #[test]
+        fn key_order_is_byte_order(
+            a in proptest::collection::vec(prop_oneof![Just(0u8), Just(0xFF), any::<u8>()], 0..20),
+            b in proptest::collection::vec(prop_oneof![Just(0u8), Just(0xFF), any::<u8>()], 0..20),
+        ) {
+            let (ka, kb) = (Key::from_bytes(&a), Key::from_bytes(&b));
+            prop_assert_eq!(ka.cmp(&kb), a.cmp(&b));
+            prop_assert_eq!(ka.cmp(&ka), std::cmp::Ordering::Equal);
+        }
 
         /// Exit 1: byte order equals tuple order; prefix encodings are byte prefixes; the
         /// encoding round-trips.

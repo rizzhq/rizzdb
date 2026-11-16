@@ -1334,8 +1334,40 @@ Clarifications made during implementation (added by implementation commits).
   module alone allows it, and `check-disallowed.sh` fails on `unsafe` anywhere else. The only figures measured under
   `peak_alloc` are this note's developer-VM `build-transient` transients (items projection
   114 / 125 KiB, index 27 / 46 KiB at `--rows 100000`) and the DoD runs at `fb3ce71`; no
-  gateway suite runs `nexdb-memory`. `content_fallbacks`: a record at the table's `replay_from` is exempt,
-  one above it is not, and reasons whose record does not parse are fallbacks (tested).
+  gateway suite runs `nexdb-memory`. `content_fallbacks`: a record at the table's
+  `replay_from` is exempt, one above it is not, and reasons whose record does not parse are
+  fallbacks (tested).
+- **Item 12, regressions of `p22-post-1..3`.** (54) The post runs at `fb3ce71` missed exit 8
+  on `eshop-analytics` warm Q1–Q3 (1.16 / 1.24 / 1.28 ×), the `analytics` operation (1.14 ×)
+  and `lsm-reads` point by key (cold 1.06 ×, warm 1.15 ×). Local reproduction (developer VM,
+  release builds of `978a74b`, `eb8a043` and the fix, 2 M analytics lines, best of 7 per
+  query, medians of four runs, one pinned core; the VM's noise is about ±15 %, `perf` is not
+  available) found three causes, each fixed without a design change:
+  1. **Column decode through values.** A column-primary run's integer slot was decoded into
+     a `Value` per entry (`Value::try_from_physical`, then `Column::push` through
+     `Value::physical`), and the C9 range check of decimals, dates and timestamps built a
+     value per integer; these small `nexdb-core` functions were also not inlined across
+     crates. `RawColumnBlock::decode_column` now decodes a frame-of-reference slot straight
+     into the column's integers (the zone check, C11, from the integers), C9 checks the
+     frame's minimum and maximum (the types' ranges are intervals), and `Value::physical`,
+     `from_physical`, `try_from_physical`, `DataType::physical`, `admits` and
+     `Column::get`/`push`/`push_from` are `#[inline]`. Scanning `(category, amount)` of 2 M
+     lines: `978a74b` 418 ms, `eb8a043` 495 ms, fixed 310 ms (medians of 41). Analytics
+     queries, `978a74b` / `eb8a043` (the engine before item 11, same schema) / fixed (item
+     11's schema): Q1 232 / 241 / 175 ms, Q2 298 / 431 / 301 ms, Q3 365 / 473 / 303 ms.
+  2. **Three allocations per encoded key.** `Key::encode` built a vector of the key types,
+     a byte vector and the `Arc` copy; it now encodes through a 64-byte stack buffer into
+     one allocation, without the type vector (`Key::of_row` likewise).
+  3. **Key order by bytes.** `Key`'s `Ord` compared slices (a `memcmp` call per comparison
+     in the ordered maps of keys); it now compares the first eight bytes as one big-endian
+     integer first (proptest: equal to byte order), and `Txn::scan_range` sorts its rows by
+     the key columns' values (the order property) instead of encoding a key per row twice.
+     `lsm-reads --rows 300000`, best of runs, `978a74b` → fixed: point by key warm 3.17 →
+     3.21 µs (LSM), 1.71 → 1.57 µs (reference); key range of 100 warm 43.2 → 44.9 µs (LSM),
+     23.0 → 21.5 µs (reference; 26.8 µs before the fix).
+  Left: point by absent key on reference storage stays about 1.7 × (0.45 → 0.81 µs; ungated;
+  LSM 1.2 ×), and LSM `multi_get` of 100 `RowId`s about 1.2 × (ungated); the local noise does
+  not resolve a cause for either.
 
 ## Review log
 
