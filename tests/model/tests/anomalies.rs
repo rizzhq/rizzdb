@@ -54,7 +54,7 @@ fn seed(m: &mut Model, t: TableId, ks: &[i64]) -> Vec<RowId> {
 }
 
 fn value_of(tx: &ModelTxn, m: &Model, t: TableId, k: i64) -> Option<i64> {
-    tx.get_by_pk(m, t, &Value::Int64(k))
+    tx.get_by_pk(m, t, &[Value::Int64(k)])
         .unwrap()
         .map(|(_, r)| match r.values()[1] {
             Value::Int64(v) => v,
@@ -201,7 +201,7 @@ fn read_your_writes() {
     assert_eq!(tx.get(&m, t, a).unwrap(), Some(row(1, 3)));
     assert_eq!(tx.get(&m, t, b).unwrap(), Some(row(2, 4)));
     assert_eq!(
-        tx.get_by_pk(&m, t, &Value::Int64(2)).unwrap(),
+        tx.get_by_pk(&m, t, &[Value::Int64(2)]).unwrap(),
         Some((b, row(2, 4)))
     );
     assert_eq!(
@@ -209,13 +209,13 @@ fn read_your_writes() {
         vec![(a, row(1, 3)), (b, row(2, 4))]
     );
     assert_eq!(
-        tx.get_by_pk(&m, t, &Value::Int64(1)).unwrap(),
+        tx.get_by_pk(&m, t, &[Value::Int64(1)]).unwrap(),
         Some((a, row(1, 3)))
     );
     tx.delete(&m, t, a).unwrap();
     assert_eq!(tx.scan(&m, t).unwrap(), vec![(b, row(2, 4))]);
     assert_eq!(tx.get(&m, t, a).unwrap(), None);
-    assert_eq!(tx.get_by_pk(&m, t, &Value::Int64(1)).unwrap(), None);
+    assert_eq!(tx.get_by_pk(&m, t, &[Value::Int64(1)]).unwrap(), None);
 }
 
 #[test]
@@ -423,7 +423,7 @@ fn table_created_after_snapshot_is_invisible() {
         Err(Error::UnknownTable { table: later })
     );
     assert_eq!(
-        old.get_by_pk(&m, later, &Value::Int64(1)),
+        old.get_by_pk(&m, later, &[Value::Int64(1)]),
         Err(Error::UnknownTable { table: later })
     );
     assert_eq!(

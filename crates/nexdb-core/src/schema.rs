@@ -354,52 +354,6 @@ impl TableDef {
     pub fn key_of(&self, row: &Row) -> Key {
         Key::of_row(self, row)
     }
-
-    /// Phase 22 gate (items 7a–7d): `Unsupported` for a composite primary key, which
-    /// [`TableDef::validate`] accepts but the engine's key paths do not handle before item 7d
-    /// (they use [`TableDef::key_column`]). Checked by `create_table` and by the replay and
-    /// checkpoint validation of decoded definitions; item 7d deletes it.
-    ///
-    /// # Errors
-    ///
-    /// `Unsupported` for a key of more than one column.
-    pub fn check_engine_key(&self) -> Result<()> {
-        if self.primary_key.len() > 1 {
-            return Err(Error::Unsupported {
-                message: format!(
-                    "table {:?}: composite primary keys are not supported yet (Phase 22 item 7d)",
-                    self.name
-                ),
-            });
-        }
-        Ok(())
-    }
-
-    /// Phase 22 shim (items 7a–7d): the primary-key column of a table with a one-column key,
-    /// for callers not yet on [`Key`]. Item 7d deletes it.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the key has more than one column (the engine refuses such tables until item
-    /// 7d).
-    pub fn key_column(&self) -> ColumnId {
-        assert_eq!(
-            self.primary_key.len(),
-            1,
-            "a composite primary key on a path not yet on Key (Phase 22 item 7d)"
-        );
-        self.primary_key[0]
-    }
-
-    /// Phase 22 shim (items 7a–7d): the primary-key value of a row that passed
-    /// [`TableDef::check_row`], for callers not yet on [`Key`]. Item 7d deletes it.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the key has more than one column or the row is shorter than its slot.
-    pub fn key_value<'a>(&self, row: &'a Row) -> &'a Value {
-        &row.values()[self.key_column().index()]
-    }
 }
 
 /// A table definition without its identifier, which `create_table` assigns.
@@ -543,7 +497,7 @@ impl Row {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::range::EncodedKeyRange;
+    use crate::range::KeyRange;
 
     fn col(name: &str, data_type: DataType, nullable: bool) -> ColumnDef {
         ColumnDef {
@@ -732,7 +686,6 @@ mod tests {
         let d = items();
         let ok = Row::new(vec![Value::Int64(1), Value::text("a"), Value::Null]);
         assert_eq!(d.check_row(&ok), Ok(()));
-        assert_eq!(d.key_value(&ok), &Value::Int64(1));
         assert_eq!(d.key_of(&ok), Key::encode(&d, &[Value::Int64(1)]).unwrap());
         assert_eq!(
             d.check_row(&Row::new(vec![Value::Int64(1)])),
@@ -761,7 +714,7 @@ mod tests {
 
     /// Phase 22 item 7a (ADR 0025 decision 3): composite keys of 1–16 distinct live NOT NULL
     /// key-type columns, in key order; no key column can be dropped; `key_of`, `key_types`,
-    /// the `Key`/`EncodedKeyRange` wrappers (errors name the key column) and the shims.
+    /// the `Key`/`KeyRange` wrappers (errors name the key column).
     #[test]
     fn composite_primary_keys() {
         let mut d = items();
@@ -778,11 +731,6 @@ mod tests {
                 DataType::Int64
             ]
         );
-        assert!(matches!(
-            d.check_engine_key(),
-            Err(Error::Unsupported { .. })
-        ));
-        assert_eq!(items().check_engine_key(), Ok(()));
         let price = Value::decimal(250, 2).unwrap();
         let row = Row::new(vec![Value::Int64(7), Value::text("a"), price.clone()]);
         let values = [Value::text("a"), price.clone(), Value::Int64(7)];
@@ -811,14 +759,14 @@ mod tests {
                 actual: 2
             })
         ));
-        let prefix = EncodedKeyRange::prefix(&d, &values[..1]).unwrap();
+        let prefix = KeyRange::prefix(&d, &values[..1]).unwrap();
         assert!(prefix.contains(&key));
         assert!(
             !prefix
                 .contains(&Key::encode(&d, &[Value::text("b"), price, Value::Int64(0)]).unwrap())
         );
         assert_eq!(
-            EncodedKeyRange::from_values(
+            KeyRange::from_values(
                 &d,
                 std::ops::Bound::Included(&[Value::Int64(1)][..]),
                 std::ops::Bound::Unbounded
@@ -892,15 +840,6 @@ mod tests {
             schema_error(&d),
             "primary key column must be of a key type (Int64, Bool, Text, Decimal, Date, Timestamp)"
         );
-    }
-
-    #[test]
-    #[should_panic(expected = "composite primary key")]
-    fn key_value_shim_asserts_a_one_column_key() {
-        let mut d = items();
-        d.primary_key = vec![ColumnId::ZERO, ColumnId::new(1)];
-        let row = Row::new(vec![Value::Int64(1), Value::text("a"), Value::Null]);
-        let _ = d.key_value(&row);
     }
 
     /// Phase 16: `evolve` builds the next definition (add with default, rename, drop) and

@@ -680,7 +680,7 @@ fn a_corrupt_tree_fails_its_commits_fast() {
     assert_eq!(e.visible_ts(), visible, "nothing written");
     assert!(
         e.begin_read_only()
-            .get_by_pk(t, &Value::Int64(1_005))
+            .get_by_pk(t, &[Value::Int64(1_005)])
             .unwrap()
             .is_some(),
         "reads of other keys work"
@@ -1368,7 +1368,7 @@ fn scan_chunk_and_bloom_counters() {
     let tx = engine.begin_read_only();
     for k in 0..200 {
         // Even keys of the first batch exist, odd ones fall in its run's key range only.
-        let got = tx.get_by_pk(t, &Value::Int64(k)).unwrap();
+        let got = tx.get_by_pk(t, &[Value::Int64(k)]).unwrap();
         assert_eq!(got.is_some(), k % 2 == 0);
     }
     let after = engine.lsm_cache_stats();

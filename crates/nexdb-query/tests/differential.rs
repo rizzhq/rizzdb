@@ -78,7 +78,7 @@ impl Reader for Collected<'_, '_> {
     fn scan(&self, t: TableId) -> nexdb_core::Result<Vec<(RowId, Row)>> {
         Reader::scan(self.0, t)
     }
-    fn get_by_pk(&self, t: TableId, key: &Value) -> nexdb_core::Result<Option<(RowId, Row)>> {
+    fn get_by_pk(&self, t: TableId, key: &[Value]) -> nexdb_core::Result<Option<(RowId, Row)>> {
         Reader::get_by_pk(self.0, t, key)
     }
     fn scan_range(&self, t: TableId, range: &KeyRange) -> nexdb_core::Result<Vec<(RowId, Row)>> {

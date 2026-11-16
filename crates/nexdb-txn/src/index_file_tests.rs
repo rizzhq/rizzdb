@@ -132,7 +132,7 @@ impl History {
                     let id = tx.insert(T, row).unwrap();
                     self.next_sequence = self.next_sequence.max(id.sequence + 1);
                     self.keys += 1;
-                } else if let Some((rid, _)) = tx.get_by_pk(T, &Value::Int64(key)).unwrap() {
+                } else if let Some((rid, _)) = tx.get_by_pk(T, &[Value::Int64(key)]).unwrap() {
                     if self.rng.random_bool(0.2) {
                         tx.delete(T, rid).unwrap();
                     } else {

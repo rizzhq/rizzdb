@@ -586,7 +586,7 @@ fn is_conflict(e: &Error) -> bool {
 fn checkout(engine: &Engine, s: &Eshop, cart: i64, now_ms: i64) -> Outcome {
     for attempt in 0..=RETRIES {
         let mut tx = engine.begin();
-        let Some((cart_id, cart_row)) = tx.get_by_pk(s.carts, &Value::Int64(cart)).expect("cart")
+        let Some((cart_id, cart_row)) = tx.get_by_pk(s.carts, &[Value::Int64(cart)]).expect("cart")
         else {
             return Outcome::Skipped;
         };
@@ -594,7 +594,7 @@ fn checkout(engine: &Engine, s: &Eshop, cart: i64, now_ms: i64) -> Outcome {
         let mut sold = Vec::new();
         for (product, qty) in items {
             let (pid, row) = tx
-                .get_by_pk(s.products, &Value::Int64(product))
+                .get_by_pk(s.products, &[Value::Int64(product)])
                 .expect("product")
                 .expect("product exists");
             let stock = int(&row, p::STOCK);
@@ -643,7 +643,7 @@ fn checkout(engine: &Engine, s: &Eshop, cart: i64, now_ms: i64) -> Outcome {
 fn update_cart(engine: &Engine, s: &Eshop, cart: i64, now_ms: i64, rng: &mut impl Rng) -> Outcome {
     for attempt in 0..=RETRIES {
         let mut tx = engine.begin();
-        let Some((id, _)) = tx.get_by_pk(s.carts, &Value::Int64(cart)).expect("cart") else {
+        let Some((id, _)) = tx.get_by_pk(s.carts, &[Value::Int64(cart)]).expect("cart") else {
             return Outcome::Skipped;
         };
         let row = Row::new(vec![
@@ -672,7 +672,7 @@ fn price_stock(engine: &Engine, s: &Eshop, rng: &mut impl Rng) -> Outcome {
     for attempt in 0..=RETRIES {
         let mut tx = engine.begin();
         let (id, row) = tx
-            .get_by_pk(s.products, &Value::Int64(product))
+            .get_by_pk(s.products, &[Value::Int64(product)])
             .expect("product")
             .expect("product exists");
         let mut values = row.values().to_vec();

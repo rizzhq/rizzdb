@@ -56,7 +56,7 @@ fn row(k: i64, v: i64) -> Row {
 fn random_commit(e: &EngineInner, t: TableId, rng: &mut ChaCha8Rng) {
     let k = rng.random_range(0..200);
     let mut tx = e.begin();
-    match tx.get_by_pk(t, &Value::Int64(k)).unwrap() {
+    match tx.get_by_pk(t, &[Value::Int64(k)]).unwrap() {
         Some((id, _)) if rng.random_bool(0.2) => tx.delete(t, id).unwrap(),
         Some((id, _)) => tx.update(t, id, row(k, rng.random_range(0..50))).unwrap(),
         None => {

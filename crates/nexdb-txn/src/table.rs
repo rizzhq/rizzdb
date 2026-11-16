@@ -27,8 +27,8 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 use nexdb_core::{
-    Batch, ColumnId, EncodedKeyRange, Key, Result, Row, RowChunk, RowId, TableDef, TableId,
-    Timestamp, Value, ValueRange,
+    Batch, ColumnId, Key, KeyRange, Result, Row, RowChunk, RowId, TableDef, TableId, Timestamp,
+    Value, ValueRange,
 };
 
 use crate::authority::{
@@ -195,7 +195,7 @@ pub trait TableReader: Send + Sync {
     fn key_range<'a>(
         &'a self,
         ts: Timestamp,
-        range: &'a EncodedKeyRange,
+        range: &'a KeyRange,
         projection: Projection<'a>,
     ) -> Result<Box<dyn ChunkedRead + 'a>>;
 }

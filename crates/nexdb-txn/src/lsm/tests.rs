@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use nexdb_core::{ColumnDef, DataType, EncodedKeyRange, Key, TableId, TableStorage};
+use nexdb_core::{ColumnDef, DataType, Key, KeyRange, TableId, TableStorage};
 use nexdb_log::{RowMutation, SimVfs};
 use proptest::prelude::*;
 use rand::{Rng, SeedableRng};
@@ -445,7 +445,7 @@ fn assert_reads_equal(lsm: &dyn Storage, reference: &RefAuthority, t: Timestamp,
             lower.map(|v| [Value::Int64(v)]),
             upper.map(|v| [Value::Int64(v)]),
         );
-        EncodedKeyRange::from_values(
+        KeyRange::from_values(
             reference.def(),
             l.as_ref().map(|v| &v[..]),
             u.as_ref().map(|v| &v[..]),
@@ -453,7 +453,7 @@ fn assert_reads_equal(lsm: &dyn Storage, reference: &RefAuthority, t: Timestamp,
         .unwrap()
     };
     let ranges = [
-        EncodedKeyRange::all(),
+        KeyRange::all(),
         range(Bound::Included(3), Bound::Excluded(9)),
         range(Bound::Excluded(5), Bound::Unbounded),
         range(Bound::Unbounded, Bound::Included(4)),
@@ -775,7 +775,7 @@ fn get_by_key_reports_an_excluded_reader_and_corruption() {
     assert_eq!(file, "table t");
     assert!(reason.contains("has no row at 4"), "{reason}");
     assert!(matches!(
-        crate::chunked::collect_key_range(&f.lsm, ts(4), &EncodedKeyRange::all()),
+        crate::chunked::collect_key_range(&f.lsm, ts(4), &KeyRange::all()),
         Err(Error::StorageCorrupted { .. })
     ));
 }
@@ -823,8 +823,8 @@ fn text_keys_with_nuls_order_by_value_in_the_key_tree() {
     let mut sorted: Vec<&str> = keys.iter().copied().filter(|k| *k != "a\0").collect();
     sorted.sort_unstable();
     let ranges = [
-        EncodedKeyRange::all(),
-        EncodedKeyRange::from_values(
+        KeyRange::all(),
+        KeyRange::from_values(
             &def,
             Bound::Excluded(&[Value::text("a")]),
             Bound::Included(&[Value::text("a\0\0")]),

@@ -2348,7 +2348,7 @@ mod tests {
 
     fn put(e: &EngineInner, key: i64, cat: i64) -> Timestamp {
         let mut tx = e.begin();
-        match tx.get_by_pk(T, &Value::Int64(key)).unwrap() {
+        match tx.get_by_pk(T, &[Value::Int64(key)]).unwrap() {
             Some((rid, _)) => tx
                 .update(T, rid, Row::new(vec![Value::Int64(key), Value::Int64(cat)]))
                 .unwrap(),
@@ -2362,7 +2362,7 @@ mod tests {
 
     fn delete(e: &EngineInner, key: i64) {
         let mut tx = e.begin();
-        if let Some((rid, _)) = tx.get_by_pk(T, &Value::Int64(key)).unwrap() {
+        if let Some((rid, _)) = tx.get_by_pk(T, &[Value::Int64(key)]).unwrap() {
             tx.delete(T, rid).unwrap();
             tx.commit().unwrap();
         }
@@ -2713,7 +2713,7 @@ mod tests {
         assert_eq!(e.index_stats.disconnects.load(StdRelaxed), 1);
         assert_eq!(
             e.begin()
-                .get_by_pk(T, &Value::Int64(9))
+                .get_by_pk(T, &[Value::Int64(9)])
                 .unwrap()
                 .unwrap()
                 .1
@@ -2742,7 +2742,7 @@ mod tests {
         let update = |e: &Engine, keys: std::ops::Range<i64>, cat: i64| {
             let mut tx = e.begin();
             for k in keys {
-                let (rid, _) = tx.get_by_pk(T, &Value::Int64(k)).unwrap().unwrap();
+                let (rid, _) = tx.get_by_pk(T, &[Value::Int64(k)]).unwrap().unwrap();
                 tx.update(T, rid, Row::new(vec![Value::Int64(k), Value::Int64(cat)]))
                     .unwrap();
             }

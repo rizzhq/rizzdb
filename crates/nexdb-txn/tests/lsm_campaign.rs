@@ -84,7 +84,7 @@ fn insert(e: &EngineInner, t: TableId, keys: impl IntoIterator<Item = i64>, v: &
 fn change(e: &EngineInner, t: TableId, keys: impl IntoIterator<Item = i64>, v: Option<&str>) {
     let mut tx = e.begin();
     for k in keys {
-        let (id, _) = tx.get_by_pk(t, &Value::Int64(k)).unwrap().unwrap();
+        let (id, _) = tx.get_by_pk(t, &[Value::Int64(k)]).unwrap().unwrap();
         match v {
             Some(v) => tx.update(t, id, row(k, v)).unwrap(),
             None => tx.delete(t, id).unwrap(),
@@ -625,7 +625,7 @@ fn a_corrupt_run_block_fails_reads_compactions_and_builds() {
     vfs.sync_dir().unwrap();
     cfg.lsm.l0_trigger = 2;
     let e = Engine::open(shared(&vfs), cfg).unwrap();
-    let read = e.begin_read_only().get_by_pk(t, &Value::Int64(0));
+    let read = e.begin_read_only().get_by_pk(t, &[Value::Int64(0)]);
     assert!(
         matches!(read, Err(Error::StorageCorrupted { ref file, .. }) if file.contains(&name)),
         "{read:?}"
@@ -633,7 +633,7 @@ fn a_corrupt_run_block_fails_reads_compactions_and_builds() {
     assert!(!e.poisoned());
     let fresh = e
         .begin_read_only()
-        .get_by_pk(t, &Value::Int64(100))
+        .get_by_pk(t, &[Value::Int64(100)])
         .unwrap();
     assert!(fresh.is_some(), "a key in another run reads");
     assert!(matches!(
@@ -716,13 +716,16 @@ fn a_corrupt_value_under_a_valid_crc_fails_at_access() {
         matches!(r, Err(Error::StorageCorrupted { file, .. }) if file.contains(name))
     }
     for _ in 0..2 {
-        let read = e.begin_read_only().get_by_pk(t, &Value::Int64(0));
+        let read = e.begin_read_only().get_by_pk(t, &[Value::Int64(0)]);
         assert!(corrupt(&read, &name), "{read:?}");
     }
     let many = e.begin_read_only().get_many(t, &ids[..3]);
     assert!(corrupt(&many, &name), "{many:?}");
     assert!(!e.poisoned());
-    let other = e.begin_read_only().get_by_pk(t, &Value::Int64(1)).unwrap();
+    let other = e
+        .begin_read_only()
+        .get_by_pk(t, &[Value::Int64(1)])
+        .unwrap();
     assert_eq!(other.unwrap().1.values()[1], Value::text("QQQQ"));
     assert_eq!(
         e.begin_read_only().get_many(t, &ids[1..4]).unwrap().len(),
@@ -771,7 +774,7 @@ fn batched_reads_touch_each_needed_block_once() {
     let ids: Vec<nexdb_core::RowId> = {
         let tx = e.begin_read_only();
         (5_000..5_100)
-            .map(|k| tx.get_by_pk(t, &Value::Int64(k)).unwrap().unwrap().0)
+            .map(|k| tx.get_by_pk(t, &[Value::Int64(k)]).unwrap().unwrap().0)
             .collect()
     };
     drop(e);
@@ -783,10 +786,10 @@ fn batched_reads_touch_each_needed_block_once() {
         (after.hits + after.misses) - (before.hits + before.misses)
     };
     let range = touched(&|e| {
-        let r = nexdb_core::KeyRange {
-            lower: std::ops::Bound::Included(Value::Int64(7_000)),
-            upper: std::ops::Bound::Excluded(Value::Int64(7_100)),
-        };
+        let r = nexdb_model::history::value_range(
+            std::ops::Bound::Included(Value::Int64(7_000)),
+            std::ops::Bound::Excluded(Value::Int64(7_100)),
+        );
         assert_eq!(e.begin_read_only().scan_range(t, &r).unwrap().len(), 100);
     });
     assert!(range <= 10, "a key range of 100 touched {range} blocks");

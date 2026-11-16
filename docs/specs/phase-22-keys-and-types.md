@@ -1082,6 +1082,35 @@ Clarifications made during implementation (added by implementation commits).
   written by a development build between items 1 and 7c would hold old-style key-tree keys,
   which its new reads would miss or report as corrupt (as note 37 for the catalog). WAL bytes
   are unchanged (only run files of text-keyed LSM tables grow), and the crash-loop pins pass.
+- **Item 7d.** (41) The old `KeyRange` (value bounds, `validate`) is deleted and
+  `EncodedKeyRange` renamed `KeyRange`; its bounds are checked when it is built
+  (`from_values`/`prefix`: `TypeMismatch`, `NullViolation`, `ArityMismatch`), so
+  `Txn::scan_range` takes a range of the table's encoded keys as it is, filters the overlay with
+  `contains(&key_of(row))` and orders by the encoded key. `Txn::get_by_pk(t, &[Value])` and
+  `Reader::get_by_pk` encode with `Key::encode` (a NULL key is now `NullViolation`, was
+  `TypeMismatch`; `get_by_pk_rejects_keys_of_another_type` adds it and the arity errors).
+  Every key comparison in `Txn` (own-write uniqueness, the overlay of `get_by_pk`, "the key must
+  not change") compares encoded keys. Deleted with the shims: `TableDef::key_value`,
+  `key_column`, and the gate `check_engine_key` with its callers (`create_table`, `validate_meta`,
+  the checkpoint decoder, the model) and its tests, which now check that a composite
+  `CreateTable` validates and a checkpointed composite table decodes with its key index.
+  `mutation_at` names a key by its columns' values (one bare, several in parentheses).
+  Planner: `pk_range` tightens the conjuncts on the leading key column and returns
+  `Result<Option<Scan>>`; `Scan::RowRange { range, lower, upper }` keeps the value bounds for
+  `explain` (unchanged text); `row_scan` and `Plan::on_rows` return `Result`; the point read
+  needs a one-column key. The model keeps its own key order (`key_values`, the tuple of key
+  slots) and decides range membership on the encoded key; `nexdb_model::history::value_range`
+  builds a one-column range from value bounds for tests and the bench. Tests:
+  `crates/nexdb-txn/tests/keys.rs` (exit 2: a three-column key of `Int64`, `Text` and `Date` in
+  non-slot order on reference, LSM and column-primary tables: insert, get, delete, own-write and
+  committed `DuplicateKey`, `ArityMismatch`/`TypeMismatch`, `PrimaryKeyChanged`, full and prefix
+  ranges of every bound kind against a tuple filter, own writes in a prefix range, the key
+  conflict of two concurrent inserts, through maintenance, a checkpoint and a reopen) and the
+  pushdown property test `composite_pushdown` (`nexdb-query/tests/query.rs`, three storages).
+  Mechanical (counted apart): 122 `get_by_pk` call sites to slices (a script:
+  `&Value::…` → `&[Value::…]`, otherwise `std::slice::from_ref`), 13 `KeyRange { .. }` literals
+  to `value_range`, the renames. Not split from the item: the sweep is mechanical and the API
+  change does not compile without it.
 
 ## Review log
 

@@ -451,7 +451,7 @@ mod faulty {
         fn key_range<'a>(
             &'a self,
             ts: Timestamp,
-            range: &'a nexdb_core::EncodedKeyRange,
+            range: &'a nexdb_core::KeyRange,
             projection: Projection<'a>,
         ) -> Result<Box<dyn ChunkedRead + 'a>> {
             self.faults.check_read()?;

@@ -178,8 +178,6 @@ impl Model {
             evolution: Default::default(),
         };
         def.validate()?;
-        // Phase 22: the engine refuses composite keys until item 7d; the model follows it.
-        def.check_engine_key()?;
         if self.catalog.iter().any(|e| e.def.name == def.name) {
             return Err(Error::TableExists { name: def.name });
         }
@@ -255,7 +253,6 @@ impl Model {
         range: &KeyRange,
     ) -> Result<Vec<(RowId, Row)>> {
         let def = self.table_def(self.catalog_version_at(ts), table)?;
-        range.validate(def)?;
         Ok(in_key_order(def, self.scan_at(table, ts)?, range))
     }
 
@@ -292,20 +289,20 @@ impl Model {
         for ((table, _), op) in &txn.writes {
             if let WriteOp::Insert(row) = op {
                 let def = self.table_def(txn.snapshot.catalog_version, *table)?;
-                inserted_keys.insert((*table, def.key_value(row).clone()));
+                inserted_keys.insert((*table, key_values(def, row)));
             }
         }
         for (table, key) in inserted_keys {
             let def = self.table_def(txn.snapshot.catalog_version, table)?;
             let conflict = self.tables[&table].rows.iter().any(|(id, chain)| {
-                self.key_of_row(def, table, *id) == &key
+                self.key_of_row(def, table, *id) == key
                     && chain.iter().any(|v| v.commit_ts > read_ts)
             });
             if conflict {
                 // The model orders keys by value; the error carries the encoded key.
                 return Err(Error::WriteConflict {
                     table,
-                    target: ConflictTarget::Key(Key::encode(def, std::slice::from_ref(&key))?),
+                    target: ConflictTarget::Key(Key::encode(def, &key)?),
                 });
             }
         }
@@ -342,9 +339,9 @@ impl Model {
     }
 
     /// The fixed key of a committed row: the key of its first version, which is an insert.
-    fn key_of_row<'a>(&'a self, def: &TableDef, table: TableId, id: RowId) -> &'a Value {
+    fn key_of_row(&self, def: &TableDef, table: TableId, id: RowId) -> Vec<Value> {
         let first = &self.tables[&table].rows[&id][0];
-        def.key_value(first.row.as_ref().unwrap())
+        key_values(def, first.row.as_ref().unwrap())
     }
 
     /// Checks the model's structural invariants. Panics on violation.
@@ -381,14 +378,15 @@ impl Model {
                 let key = self.key_of_row(def, *table, *id);
                 for v in chain {
                     if let Some(row) = &v.row {
-                        assert_eq!(def.key_value(row), key, "{id:?}: key changed");
+                        assert_eq!(key_values(def, row), key, "{id:?}: key changed");
                     }
                 }
             }
             let mut ts = Timestamp::ZERO;
             while ts <= self.visible_ts {
                 let live = self.committed_at(*table, ts);
-                let keys: BTreeSet<&Value> = live.values().map(|r| def.key_value(r)).collect();
+                let keys: BTreeSet<Vec<Value>> =
+                    live.values().map(|r| key_values(def, r)).collect();
                 assert_eq!(
                     keys.len(),
                     live.len(),
@@ -445,7 +443,6 @@ impl ModelTxn {
         range: &KeyRange,
     ) -> Result<Vec<(RowId, Row)>> {
         let def = m.table_def(self.snapshot.catalog_version, table)?;
-        range.validate(def)?;
         Ok(in_key_order(def, self.scan(m, table)?, range))
     }
 
@@ -458,25 +455,30 @@ impl ModelTxn {
             .map(|(_, row)| row))
     }
 
-    /// The row with this primary key in the overlaid view.
+    /// The row with this primary key (one value per key column) in the overlaid view.
+    ///
+    /// # Errors
+    ///
+    /// As `Key::encode` for a key of the wrong arity or types (the engine's checks).
     pub fn get_by_pk(
         &self,
         m: &Model,
         table: TableId,
-        key: &Value,
+        key: &[Value],
     ) -> Result<Option<(RowId, Row)>> {
         let def = m.table_def(self.snapshot.catalog_version, table)?;
+        Key::encode(def, key)?;
         Ok(self
             .scan(m, table)?
             .into_iter()
-            .find(|(_, row)| def.key_value(row) == key))
+            .find(|(_, row)| key_values(def, row) == key))
     }
 
     /// Inserts a row, allocating a new `RowId`. A failed insert has no effect.
     pub fn insert(&mut self, m: &mut Model, table: TableId, row: Row) -> Result<RowId> {
         let def = m.table_def(self.snapshot.catalog_version, table)?;
         def.check_row(&row)?;
-        if self.get_by_pk(m, table, def.key_value(&row))?.is_some() {
+        if self.get_by_pk(m, table, &key_values(def, &row))?.is_some() {
             return Err(Error::DuplicateKey { table });
         }
         let state = m.tables.get_mut(&table).unwrap();
@@ -496,7 +498,7 @@ impl ModelTxn {
     pub fn insert_as(&mut self, m: &mut Model, table: TableId, id: RowId, row: Row) -> Result<()> {
         let def = m.table_def(self.snapshot.catalog_version, table)?;
         def.check_row(&row)?;
-        if self.get_by_pk(m, table, def.key_value(&row))?.is_some() {
+        if self.get_by_pk(m, table, &key_values(def, &row))?.is_some() {
             return Err(Error::DuplicateKey { table });
         }
         let state = m.tables.get_mut(&table).unwrap();
@@ -516,7 +518,7 @@ impl ModelTxn {
             return Err(Error::RowNotFound { table, row: id });
         };
         def.check_row(&row)?;
-        if def.key_value(&row) != def.key_value(&current) {
+        if key_values(def, &row) != key_values(def, &current) {
             return Err(Error::PrimaryKeyChanged { table, row: id });
         }
         let op = match self.writes.get(&(table, id)) {
@@ -546,16 +548,26 @@ impl ModelTxn {
     }
 }
 
-/// The rows with key in `range`, ordered by key.
+/// The model's key of a row: its key columns' values in key order. The model orders keys as
+/// these tuples (`Vec<Value>` order), not by their encoding.
+pub fn key_values(def: &TableDef, row: &Row) -> Vec<Value> {
+    def.primary_key
+        .iter()
+        .map(|c| row.values()[c.index()].clone())
+        .collect()
+}
+
+/// The rows with key in `range`, ordered by key. Membership is decided on the encoded key (the
+/// range is one of encoded keys); the order is the model's tuple order.
 fn in_key_order(def: &TableDef, rows: Vec<(RowId, Row)>, range: &KeyRange) -> Vec<(RowId, Row)> {
     if range.is_empty() {
         return Vec::new();
     }
     let mut rows: Vec<_> = rows
         .into_iter()
-        .filter(|(_, row)| range.contains(def.key_value(row)))
+        .filter(|(_, row)| range.contains(&def.key_of(row)))
         .collect();
-    rows.sort_by(|a, b| def.key_value(&a.1).cmp(def.key_value(&b.1)));
+    rows.sort_by_key(|(_, row)| key_values(def, row));
     rows
 }
 
@@ -723,7 +735,7 @@ mod tests {
         let id2 = tx.insert(&mut m, t, row(1, 2)).unwrap();
         assert_ne!(id, id2);
         assert_eq!(
-            tx.get_by_pk(&m, t, &Value::Int64(1)).unwrap(),
+            tx.get_by_pk(&m, t, &[Value::Int64(1)]).unwrap(),
             Some((id2, row(1, 2)))
         );
         assert!(m.commit(tx).unwrap().is_some());
@@ -862,8 +874,17 @@ mod tests {
         tx.update(&m, t, ids[2], row(3, 9)).unwrap();
         tx.delete(&m, t, ids[1]).unwrap();
         let four = tx.insert(&mut m, t, row(4, 0)).unwrap();
-        let range = |l, u| KeyRange { lower: l, upper: u };
-        let all = tx.scan_range(&m, t, &range(Unbounded, Unbounded)).unwrap();
+        let def = m.table_def(m.latest_catalog_version(), t).unwrap().clone();
+        let range = |l: std::ops::Bound<Value>, u: std::ops::Bound<Value>| {
+            KeyRange::from_values(
+                &def,
+                l.as_ref().map(std::slice::from_ref),
+                u.as_ref().map(std::slice::from_ref),
+            )
+        };
+        let all = tx
+            .scan_range(&m, t, &range(Unbounded, Unbounded).unwrap())
+            .unwrap();
         assert_eq!(
             all,
             vec![(ids[2], row(3, 9)), (four, row(4, 0)), (ids[0], row(5, 0))],
@@ -873,42 +894,33 @@ mod tests {
             .scan_range(
                 &m,
                 t,
-                &range(Excluded(Value::Int64(3)), Included(Value::Int64(5))),
+                &range(Excluded(Value::Int64(3)), Included(Value::Int64(5))).unwrap(),
             )
             .unwrap();
         assert_eq!(mid, vec![(four, row(4, 0)), (ids[0], row(5, 0))]);
-        let empty = range(Excluded(Value::Int64(4)), Excluded(Value::Int64(4)));
+        let empty = range(Excluded(Value::Int64(4)), Excluded(Value::Int64(4))).unwrap();
         assert_eq!(tx.scan_range(&m, t, &empty).unwrap(), vec![]);
-        let bad = range(Included(Value::text("x")), Unbounded);
+        // Phase 22: bound types are checked when the range is encoded.
         assert_eq!(
-            tx.scan_range(&m, t, &bad),
+            range(Included(Value::text("x")), Unbounded),
             Err(Error::TypeMismatch {
                 column: ColumnId::ZERO
             })
         );
-        let empty_text = range(Included(Value::text("a")), Excluded(Value::text("a")));
         assert_eq!(
-            tx.scan_range(&m, t, &empty_text),
-            Err(Error::TypeMismatch {
-                column: ColumnId::ZERO
-            }),
-            "types before emptiness"
-        );
-        let null = range(Unbounded, Included(Value::Null));
-        assert_eq!(
-            tx.scan_range(&m, t, &null),
-            Err(Error::TypeMismatch {
+            range(Unbounded, Included(Value::Null)),
+            Err(Error::NullViolation {
                 column: ColumnId::ZERO
             })
         );
         let missing = TableId::new(9);
         assert_eq!(
-            tx.scan_range(&m, missing, &bad),
+            tx.scan_range(&m, missing, &empty),
             Err(Error::UnknownTable { table: missing }),
             "catalog check first"
         );
         let committed = m
-            .scan_range_at(t, m.visible_ts(), &range(Unbounded, Unbounded))
+            .scan_range_at(t, m.visible_ts(), &range(Unbounded, Unbounded).unwrap())
             .unwrap();
         assert_eq!(
             committed.iter().map(|(id, _)| *id).collect::<Vec<_>>(),

@@ -78,14 +78,14 @@ fn insert(e: &Engine, rows: &[(i64, Option<f64>)]) -> Timestamp {
 
 fn update(e: &Engine, id: i64, v: Option<f64>) -> Timestamp {
     let mut tx = e.begin();
-    let (rid, _) = tx.get_by_pk(T, &Value::Int64(id)).unwrap().unwrap();
+    let (rid, _) = tx.get_by_pk(T, &[Value::Int64(id)]).unwrap().unwrap();
     tx.update(T, rid, row(id, "c", v)).unwrap();
     tx.commit().unwrap().unwrap()
 }
 
 fn delete(e: &Engine, id: i64) -> Timestamp {
     let mut tx = e.begin();
-    let (rid, _) = tx.get_by_pk(T, &Value::Int64(id)).unwrap().unwrap();
+    let (rid, _) = tx.get_by_pk(T, &[Value::Int64(id)]).unwrap().unwrap();
     tx.delete(T, rid).unwrap();
     tx.commit().unwrap().unwrap()
 }
@@ -139,7 +139,7 @@ fn build_and_scan_with_overlay() {
     );
 
     let mut tx = e.begin();
-    let (r1, _) = tx.get_by_pk(T, &Value::Int64(1)).unwrap().unwrap();
+    let (r1, _) = tx.get_by_pk(T, &[Value::Int64(1)]).unwrap().unwrap();
     tx.update(T, r1, row(1, "c", Some(9.0))).unwrap();
     tx.insert(T, row(5, "c", Some(5.0))).unwrap();
     assert_eq!(
@@ -454,7 +454,7 @@ fn partial_pumps_are_never_stale() {
                     let id = rng.random_range(0..8);
                     let v = Some(f64::from(rng.random_range(0..10)));
                     let mut tx = e.begin();
-                    match tx.get_by_pk(T, &Value::Int64(id)).unwrap() {
+                    match tx.get_by_pk(T, &[Value::Int64(id)]).unwrap() {
                         Some((rid, _)) if rng.random_bool(0.3) => tx.delete(T, rid).unwrap(),
                         Some((rid, _)) => tx.update(T, rid, row(id, "c", v)).unwrap(),
                         None => {
@@ -525,9 +525,9 @@ fn scan_projection_columns_subsets() {
     assert!(e.wait_for_coverage(p2, e.visible_ts(), WAIT));
     let mut tx = e.begin();
     tx.insert(T, row(5, "own", None)).unwrap();
-    let (r1, _) = tx.get_by_pk(T, &Value::Int64(1)).unwrap().unwrap();
+    let (r1, _) = tx.get_by_pk(T, &[Value::Int64(1)]).unwrap().unwrap();
     tx.update(T, r1, row(1, "new", Some(1.5))).unwrap();
-    let (r3, _) = tx.get_by_pk(T, &Value::Int64(3)).unwrap().unwrap();
+    let (r3, _) = tx.get_by_pk(T, &[Value::Int64(3)]).unwrap().unwrap();
     tx.delete(T, r3).unwrap();
     let wanted = [ColumnId::new(2), ColumnId::new(1)];
     let subset = tx.scan_projection_columns(p2, &wanted, None).unwrap();

@@ -22,8 +22,8 @@ pub trait Reader {
     fn indexes_of(&self, t: TableId) -> Vec<IndexDef>;
     /// All rows, in `RowId` order.
     fn scan(&self, t: TableId) -> Result<Vec<(RowId, Row)>>;
-    /// The row with this primary key.
-    fn get_by_pk(&self, t: TableId, key: &Value) -> Result<Option<(RowId, Row)>>;
+    /// The row with this primary key (one value per key column, ADR 0025).
+    fn get_by_pk(&self, t: TableId, key: &[Value]) -> Result<Option<(RowId, Row)>>;
     /// Rows with key in `range`, in key order.
     fn scan_range(&self, t: TableId, range: &KeyRange) -> Result<Vec<(RowId, Row)>>;
     /// A projection scan through the column path.
@@ -128,7 +128,7 @@ impl Reader for Txn<'_> {
     fn scan(&self, t: TableId) -> Result<Vec<(RowId, Row)>> {
         Txn::scan(self, t)
     }
-    fn get_by_pk(&self, t: TableId, key: &Value) -> Result<Option<(RowId, Row)>> {
+    fn get_by_pk(&self, t: TableId, key: &[Value]) -> Result<Option<(RowId, Row)>> {
         Txn::get_by_pk(self, t, key)
     }
     fn scan_range(&self, t: TableId, range: &KeyRange) -> Result<Vec<(RowId, Row)>> {

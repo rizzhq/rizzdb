@@ -303,7 +303,7 @@ fn rejected_ddl_changes_nothing() {
 /// on the added column build over the old rows.
 #[test]
 fn every_read_path_conforms_rows_to_the_snapshot() {
-    use nexdb_core::{KeyRange, ValueRange};
+    use nexdb_core::ValueRange;
     use std::ops::Bound;
     let e = Engine::create(Arc::new(SimVfs::new(6)), reference()).unwrap();
     let (t, _) = e.create_table(table()).unwrap();
@@ -362,7 +362,7 @@ fn every_read_path_conforms_rows_to_the_snapshot() {
         v
     };
     for tx in [&before, &after_add, &after_drop] {
-        let (id, row) = tx.get_by_pk(t, &Value::Int64(2)).unwrap().unwrap();
+        let (id, row) = tx.get_by_pk(t, &[Value::Int64(2)]).unwrap().unwrap();
         assert_eq!(row.values(), expect(tx, 2));
         assert_eq!(tx.get(t, id).unwrap().unwrap().values(), expect(tx, 2));
         let all = tx.scan(t).unwrap();
@@ -373,10 +373,8 @@ fn every_read_path_conforms_rows_to_the_snapshot() {
             };
             assert_eq!(r.values(), expect(tx, k));
         }
-        let range = KeyRange {
-            lower: Bound::Included(Value::Int64(1)),
-            upper: Bound::Unbounded,
-        };
+        let range =
+            nexdb_model::history::value_range(Bound::Included(Value::Int64(1)), Bound::Unbounded);
         assert_eq!(tx.scan_range(t, &range).unwrap().len(), 3);
         let chunk = tx.scan_chunk(t, None, 10).unwrap();
         for (_, _, r) in &chunk.rows {
@@ -488,7 +486,7 @@ fn an_lsm_table_reads_a_dropped_slot_as_null() {
         new.iter().all(|(_, v)| v[1] == Value::Null),
         "Null from the drop on"
     );
-    let (_, row) = after.get_by_pk(t, &Value::Int64(5)).unwrap().unwrap();
+    let (_, row) = after.get_by_pk(t, &[Value::Int64(5)]).unwrap().unwrap();
     assert_eq!(row.values()[2], Value::Null);
 }
 
@@ -533,7 +531,7 @@ fn evolve_like_the_reference(storage: RowStorage, crash: bool) {
                 values.push(Value::Int64(n));
             }
             let row = Row::new(values);
-            match tx.get_by_pk(t, &Value::Int64(k)).unwrap() {
+            match tx.get_by_pk(t, &[Value::Int64(k)]).unwrap() {
                 Some((id, _)) => tx.update(t, id, row).unwrap(),
                 None => drop(tx.insert(t, row).unwrap()),
             }
@@ -583,7 +581,7 @@ fn evolve_like_the_reference(storage: RowStorage, crash: bool) {
                 Value::Int64(k + 1),
                 Value::Int64(k),
             ]);
-            match tx.get_by_pk(t, &Value::Int64(k)).unwrap() {
+            match tx.get_by_pk(t, &[Value::Int64(k)]).unwrap() {
                 Some((id, _)) => tx.update(t, id, row).unwrap(),
                 None => drop(tx.insert(t, row).unwrap()),
             }
@@ -678,7 +676,7 @@ fn compaction_removes_dropped_data_past_the_horizon() {
             50,
             "{storage:?}: a held snapshot keeps the values"
         );
-        let (_, row) = held.get_by_pk(t, &Value::Int64(7)).unwrap().unwrap();
+        let (_, row) = held.get_by_pk(t, &[Value::Int64(7)]).unwrap().unwrap();
         assert_eq!(row.values()[2], Value::Int64(7));
         drop(held);
         e.gc();

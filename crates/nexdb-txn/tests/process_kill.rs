@@ -206,7 +206,7 @@ fn child(root: &Path, seed: u64, storage: RowStorage) -> ! {
         let key = Value::Int64(key_at(seed, ts));
         let row = Row::new(vec![key.clone(), Value::Int64(ts as i64)]);
         let mut tx = engine.begin();
-        match tx.get_by_pk(t, &key).unwrap() {
+        match tx.get_by_pk(t, std::slice::from_ref(&key)).unwrap() {
             Some((rid, _)) => tx.update(t, rid, row).unwrap(),
             None => drop(tx.insert(t, row).unwrap()),
         }

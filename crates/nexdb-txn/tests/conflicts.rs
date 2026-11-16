@@ -140,10 +140,12 @@ fn write_op<'e>(
     };
     let key = rng.random_range(0..KEYS);
     let k = Value::Int64(key);
-    let found = model.get_by_pk(m, table, &k).unwrap();
+    let found = model.get_by_pk(m, table, std::slice::from_ref(&k)).unwrap();
     assert_eq!(
         found.clone().map(|(id, r)| (ids.map(table, id), r)),
-        engine.get_by_pk(e, table, &k).unwrap(),
+        engine
+            .get_by_pk(e, table, std::slice::from_ref(&k))
+            .unwrap(),
         "get_by_pk"
     );
     match (rng.random_range(0..4), found.map(|(id, _)| id)) {

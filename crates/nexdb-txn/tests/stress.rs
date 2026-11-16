@@ -71,7 +71,7 @@ struct TxnRecord {
 /// Runs one data op on the engine with the Phase 0 executor's semantics.
 fn run_op(txn: &mut Txn<'_>, op: &Op) -> OpResult {
     let lookup = |txn: &Txn<'_>, key: i64| {
-        txn.get_by_pk(ITEMS, &Value::Int64(key))
+        txn.get_by_pk(ITEMS, &[Value::Int64(key)])
             .unwrap()
             .map(|(id, _)| id)
     };
@@ -95,7 +95,7 @@ fn run_op(txn: &mut Txn<'_>, op: &Op) -> OpResult {
             },
         },
         Op::GetByPk { key, .. } => {
-            OpResult::Row(txn.get_by_pk(ITEMS, &Value::Int64(*key)).unwrap())
+            OpResult::Row(txn.get_by_pk(ITEMS, &[Value::Int64(*key)]).unwrap())
         }
         Op::Scan { .. } => OpResult::Rows(txn.scan(ITEMS).unwrap()),
         _ => unreachable!("not a data op"),
@@ -173,7 +173,7 @@ fn worker(
 /// Replays one data op on the model, mirroring engine-assigned `RowId`s.
 fn replay_op(model: &mut Model, txn: &mut ModelTxn, op: &Op, recorded: &OpResult) -> OpResult {
     let lookup = |txn: &ModelTxn, model: &Model, key: i64| {
-        txn.get_by_pk(model, ITEMS, &Value::Int64(key))
+        txn.get_by_pk(model, ITEMS, &[Value::Int64(key)])
             .unwrap()
             .map(|(id, _)| id)
     };
@@ -203,7 +203,7 @@ fn replay_op(model: &mut Model, txn: &mut ModelTxn, op: &Op, recorded: &OpResult
             },
         },
         (Op::GetByPk { key, .. }, _) => {
-            OpResult::Row(txn.get_by_pk(model, ITEMS, &Value::Int64(*key)).unwrap())
+            OpResult::Row(txn.get_by_pk(model, ITEMS, &[Value::Int64(*key)]).unwrap())
         }
         (Op::Scan { .. }, _) => OpResult::Rows(txn.scan(model, ITEMS).unwrap()),
         _ => unreachable!(),
@@ -542,7 +542,7 @@ fn projection_scans_under_concurrency() {
                         let mut spec = spec(&mut rng);
                         spec.category = Arc::from(["a", "b", "c"][rng.random_range(0..3)]);
                         let row = spec.to_row(key);
-                        match txn.get_by_pk(ITEMS, &Value::Int64(key)).unwrap() {
+                        match txn.get_by_pk(ITEMS, &[Value::Int64(key)]).unwrap() {
                             Some((id, _)) if rng.random_bool(0.3) => txn.delete(ITEMS, id).unwrap(),
                             Some((id, _)) => txn.update(ITEMS, id, row).unwrap(),
                             None => {
@@ -690,7 +690,7 @@ fn index_queries_under_concurrency() {
                             payload: None,
                         }
                         .to_row(key);
-                        match txn.get_by_pk(ITEMS, &Value::Int64(key)).unwrap() {
+                        match txn.get_by_pk(ITEMS, &[Value::Int64(key)]).unwrap() {
                             Some((id, _)) if rng.random_bool(0.3) => txn.delete(ITEMS, id).unwrap(),
                             Some((id, _)) => txn.update(ITEMS, id, row).unwrap(),
                             None => {

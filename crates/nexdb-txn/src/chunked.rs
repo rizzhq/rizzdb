@@ -8,7 +8,7 @@
 //! any horizon at or below `ts`.
 
 use nexdb_core::{
-    Batch, Column, EncodedKeyRange, Error, Key, Result, Row, RowId, TableDef, Timestamp, ValueRange,
+    Batch, Column, Error, Key, KeyRange, Result, Row, RowId, TableDef, Timestamp, ValueRange,
 };
 
 use crate::table::{ChunkedRead, Fetched, Projection, ReadChunk, RowIdRange};
@@ -54,7 +54,7 @@ pub(crate) trait ChunkSource: Send + Sync {
     fn key_chunk(
         &self,
         ts: Timestamp,
-        range: &EncodedKeyRange,
+        range: &KeyRange,
         after: Option<&Key>,
         max: usize,
         slots: Option<&[usize]>,
@@ -249,7 +249,7 @@ impl<S: ChunkSource + ?Sized> ChunkedRead for ScanCursor<'_, S> {
 pub(crate) fn key_range<'a, S: ChunkSource + ?Sized>(
     src: &'a S,
     ts: Timestamp,
-    range: &'a EncodedKeyRange,
+    range: &'a KeyRange,
     projection: Projection<'a>,
 ) -> Result<Box<dyn ChunkedRead + 'a>> {
     let slots = projected_slots(projection)?;
@@ -267,7 +267,7 @@ pub(crate) fn key_range<'a, S: ChunkSource + ?Sized>(
 struct KeyCursor<'a, S: ?Sized> {
     src: &'a S,
     ts: Timestamp,
-    range: &'a EncodedKeyRange,
+    range: &'a KeyRange,
     projection: Projection<'a>,
     slots: Option<Vec<usize>>,
     after: Option<Key>,
@@ -335,7 +335,7 @@ pub(crate) fn multi_get<S: ChunkSource + ?Sized>(
 pub(crate) fn collect_key_range(
     reader: &dyn crate::table::TableReader,
     ts: Timestamp,
-    range: &EncodedKeyRange,
+    range: &KeyRange,
 ) -> Result<Vec<(RowId, Row)>> {
     let mut cursor = reader.key_range(ts, range, Projection::Rows)?;
     let mut rows = Vec::new();

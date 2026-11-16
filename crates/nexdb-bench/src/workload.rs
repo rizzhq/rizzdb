@@ -239,7 +239,7 @@ fn observe(
         0..=5 => {
             let key = rng.random_range(0..max_key.max(1));
             let row = reader
-                .get_by_pk(ITEMS, &Value::Int64(key))
+                .get_by_pk(ITEMS, &[Value::Int64(key)])
                 .expect("point read")
                 .map(|(_, row)| {
                     let (_, change) = change_of(&row);
@@ -355,7 +355,7 @@ pub fn run(engine: &Engine, rows: i64, cfg: &WorkloadConfig, initial: Vec<Commit
                             tx.insert(ITEMS, row).map(|_| ())
                         } else {
                             let key = rng.random_range(0..next_id.load(Ordering::Relaxed));
-                            match tx.get_by_pk(ITEMS, &Value::Int64(key)).expect("read") {
+                            match tx.get_by_pk(ITEMS, &[Value::Int64(key)]).expect("read") {
                                 None => Ok(()),
                                 Some((rid, _)) if roll < 30 => {
                                     changes.push((key, None));
