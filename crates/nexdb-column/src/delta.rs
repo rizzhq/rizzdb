@@ -455,11 +455,7 @@ mod tests {
                 DataType::Json => prop_oneof![Just("1"), Just("[true]")]
                     .prop_map(|j| Value::Json(Json::parse(j).unwrap()))
                     .boxed(),
-                nexdb_core::DataType::Decimal { .. }
-                | nexdb_core::DataType::Date
-                | nexdb_core::DataType::Timestamp => unreachable!(
-                    "phase-22/5: Decimal, Date and Timestamp columns are refused by the schema gate"
-                ),
+                t => crate::segment::tests::new_type_value(t),
             };
             prop_oneof![1 => Just(Value::Null), 4 => v].boxed()
         }

@@ -512,3 +512,110 @@ fn indexes_survive_recovery_as_definitions() {
     assert!(e.wait_for_index(I, e.visible_ts(), WAIT));
     assert_same(&e, e.visible_ts());
 }
+
+/// Phase 22 item 5a (ADR 0026 decision 6): bitmap indexes on a `Date` and a `Decimal` column.
+/// Lookups and facets equal the scan path after inserts, updates moving rows between values
+/// and a delete, and again after a checkpoint (persisted index files carry the data type,
+/// a decimal's precision and scale included) and a reopen; a nullable new-type column is
+/// refused as for any type.
+#[test]
+fn indexes_on_date_and_decimal_columns() {
+    let price = DataType::decimal(9, 2).unwrap();
+    let def = TableDefInput {
+        name: "t".to_owned(),
+        columns: vec![
+            ColumnDef {
+                name: "id".to_owned(),
+                data_type: DataType::Int64,
+                nullable: false,
+            },
+            ColumnDef {
+                name: "day".to_owned(),
+                data_type: DataType::Date,
+                nullable: false,
+            },
+            ColumnDef {
+                name: "price".to_owned(),
+                data_type: price,
+                nullable: false,
+            },
+            ColumnDef {
+                name: "at".to_owned(),
+                data_type: DataType::Timestamp,
+                nullable: true,
+            },
+        ],
+        primary_key: ColumnId::ZERO,
+    };
+    let day = |d: i32| Value::date_days(d).unwrap();
+    let cents = |c: i64| Value::decimal(c, 2).unwrap();
+    let row =
+        |id: i64, d: i32, c: i64| Row::new(vec![Value::Int64(id), day(d), cents(c), Value::Null]);
+    let vfs = SimVfs::new(9);
+    let e = Engine::create(Arc::new(vfs.clone()), EngineConfig::default()).unwrap();
+    e.create_table(def).unwrap();
+    match e.create_index("at", T, ColumnId::new(3)) {
+        Err(Error::InvalidSchema { message }) => assert!(message.contains("NOT NULL"), "{message}"),
+        other => panic!("{other:?}"),
+    }
+    let (by_day, _) = e.create_index("day", T, ColumnId::new(1)).unwrap();
+    let (by_price, _) = e.create_index("price", T, ColumnId::new(2)).unwrap();
+    let mut tx = e.begin();
+    for id in 0..40 {
+        tx.insert(
+            T,
+            row(id, i32::try_from(id % 4).unwrap() - 2, (id % 3) * 1_250),
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+    let mut tx = e.begin();
+    for id in [3, 7] {
+        let (rid, _) = tx.get_by_pk(T, &Value::Int64(id)).unwrap().unwrap();
+        tx.update(T, rid, row(id, 40_000, -99_999)).unwrap();
+    }
+    let (rid, _) = tx.get_by_pk(T, &Value::Int64(4)).unwrap().unwrap();
+    tx.delete(T, rid).unwrap();
+    tx.commit().unwrap();
+    let same = |e: &Engine| {
+        for i in [by_day, by_price] {
+            assert!(e.wait_for_index(i, e.visible_ts(), WAIT));
+        }
+        let view = e.begin_read_only();
+        for (i, values) in [
+            (
+                by_day,
+                vec![day(-2), day(-1), day(0), day(1), day(40_000), day(7)],
+            ),
+            (
+                by_price,
+                vec![
+                    cents(0),
+                    cents(1_250),
+                    cents(2_500),
+                    cents(-99_999),
+                    cents(1),
+                ],
+            ),
+        ] {
+            for v in &values {
+                assert_eq!(
+                    view.index_lookup(i, v).unwrap(),
+                    view.lookup_by_scan(i, v).unwrap(),
+                    "{v:?}"
+                );
+            }
+            assert_eq!(
+                view.facet_counts(i).unwrap(),
+                view.facets_by_scan(i).unwrap()
+            );
+        }
+        assert_eq!(view.index_lookup(by_day, &day(40_000)).unwrap().len(), 2);
+    };
+    same(&e);
+    e.checkpoint().unwrap();
+    same(&e);
+    drop(e);
+    let e = Engine::open(Arc::new(vfs), EngineConfig::default()).unwrap();
+    same(&e);
+}
