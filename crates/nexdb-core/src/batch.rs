@@ -8,6 +8,7 @@ use std::sync::Arc;
 use crate::error::{Error, Result};
 use crate::ids::{ColumnId, RowId};
 use crate::schema::DataType;
+use crate::types::{Physical, PhysicalType};
 use crate::value::{F64, Json, Value};
 
 /// Typed column values. NULL slots hold a type default; [`Column::validity`] says which.
@@ -98,48 +99,87 @@ impl Dict {
 /// One column of a batch. Equality is logical: same type, length, validity and values in
 /// valid slots (a [`ColumnVec::Dict`] column equals a [`ColumnVec::Text`] column with the same
 /// strings).
+///
+/// `data` is physical (ADR 0026 decision 4): [`ColumnVec::Int64`] holds the integers of every
+/// [`PhysicalType::I64`] type (`Int64`, decimal units, day numbers, microseconds); the logical
+/// type is [`Column::data_type`], private so that it stays consistent with `data`.
 #[derive(Clone, Debug)]
 pub struct Column {
-    /// Values.
+    /// Values (physical).
     pub data: ColumnVec,
     /// `validity[i]` is false for NULL.
     pub validity: Vec<bool>,
+    /// The logical type; its physical type is `data`'s.
+    data_type: DataType,
+}
+
+/// Whether `data` holds values of the physical type `p`.
+fn holds(data: &ColumnVec, p: PhysicalType) -> bool {
+    matches!(
+        (data, p),
+        (ColumnVec::Int64(_), PhysicalType::I64)
+            | (ColumnVec::Float64(_), PhysicalType::F64)
+            | (ColumnVec::Bool(_), PhysicalType::Bool)
+            | (ColumnVec::Text(_) | ColumnVec::Dict(_), PhysicalType::Text)
+            | (ColumnVec::Json(_), PhysicalType::Json)
+    )
 }
 
 impl Column {
-    /// An empty column of a type.
-    pub fn empty(data_type: DataType) -> Self {
-        let data = match data_type {
-            DataType::Int64 => ColumnVec::Int64(Vec::new()),
-            DataType::Float64 => ColumnVec::Float64(Vec::new()),
-            DataType::Bool => ColumnVec::Bool(Vec::new()),
-            DataType::Text => ColumnVec::Text(Vec::new()),
-            DataType::Json => ColumnVec::Json(Vec::new()),
-            DataType::Decimal { .. } | DataType::Date | DataType::Timestamp => unreachable!(
-                "phase-22/5: Decimal, Date and Timestamp columns are refused by the schema gate"
-            ),
+    /// A column of the P0 type of `data` ([`ColumnVec::Int64`] is `Int64`, [`ColumnVec::Dict`]
+    /// is `Text`). Only for tests and for columns that are P0 by construction (counts, row
+    /// ids, P0 aggregate results): it cannot know that integers are decimals, dates or
+    /// timestamps. Code building a column of a schema type uses [`Column::typed`].
+    pub fn new(data: ColumnVec, validity: Vec<bool>) -> Self {
+        let data_type = match &data {
+            ColumnVec::Int64(_) => DataType::Int64,
+            ColumnVec::Float64(_) => DataType::Float64,
+            ColumnVec::Bool(_) => DataType::Bool,
+            ColumnVec::Text(_) | ColumnVec::Dict(_) => DataType::Text,
+            ColumnVec::Json(_) => DataType::Json,
         };
         Self {
             data,
-            validity: Vec::new(),
+            validity,
+            data_type,
         }
+    }
+
+    /// A column of type `t` over physical `data`.
+    ///
+    /// # Panics
+    ///
+    /// Debug builds panic unless `data` holds `t`'s physical type.
+    pub fn typed(t: DataType, data: ColumnVec, validity: Vec<bool>) -> Self {
+        debug_assert!(
+            holds(&data, t.physical()),
+            "{t:?} is not stored as {data:?}"
+        );
+        Self {
+            data,
+            validity,
+            data_type: t,
+        }
+    }
+
+    /// An empty column of a type.
+    pub fn empty(data_type: DataType) -> Self {
+        Self::with_capacity(data_type, 0)
     }
 
     /// An empty column of a type with room for `n` values.
     pub fn with_capacity(data_type: DataType, n: usize) -> Self {
-        let data = match data_type {
-            DataType::Int64 => ColumnVec::Int64(Vec::with_capacity(n)),
-            DataType::Float64 => ColumnVec::Float64(Vec::with_capacity(n)),
-            DataType::Bool => ColumnVec::Bool(Vec::with_capacity(n)),
-            DataType::Text => ColumnVec::Text(Vec::with_capacity(n)),
-            DataType::Json => ColumnVec::Json(Vec::with_capacity(n)),
-            DataType::Decimal { .. } | DataType::Date | DataType::Timestamp => unreachable!(
-                "phase-22/5: Decimal, Date and Timestamp columns are refused by the schema gate"
-            ),
+        let data = match data_type.physical() {
+            PhysicalType::I64 => ColumnVec::Int64(Vec::with_capacity(n)),
+            PhysicalType::F64 => ColumnVec::Float64(Vec::with_capacity(n)),
+            PhysicalType::Bool => ColumnVec::Bool(Vec::with_capacity(n)),
+            PhysicalType::Text => ColumnVec::Text(Vec::with_capacity(n)),
+            PhysicalType::Json => ColumnVec::Json(Vec::with_capacity(n)),
         };
         Self {
             data,
             validity: Vec::with_capacity(n),
+            data_type,
         }
     }
 
@@ -157,38 +197,59 @@ impl Column {
     ///
     /// # Panics
     ///
-    /// Panics if the value has a different type.
+    /// Panics if the value has a different physical type; debug builds also panic for a
+    /// value the column's type does not admit (another scale or kind of the same physical
+    /// type).
     pub fn push(&mut self, value: &Value) {
-        self.validity.push(*value != Value::Null);
-        match (&mut self.data, value) {
-            (ColumnVec::Int64(v), Value::Int64(x)) => v.push(*x),
-            (ColumnVec::Int64(v), Value::Null) => v.push(0),
-            (ColumnVec::Float64(v), Value::Float64(x)) => v.push(*x),
-            (ColumnVec::Float64(v), Value::Null) => v.push(F64::new(0.0)),
-            (ColumnVec::Bool(v), Value::Bool(x)) => v.push(*x),
-            (ColumnVec::Bool(v), Value::Null) => v.push(false),
-            (ColumnVec::Text(v), Value::Text(x)) => v.push(x.clone()),
-            (ColumnVec::Text(v), Value::Null) => v.push(Arc::from("")),
-            (ColumnVec::Dict(d), Value::Text(x)) => {
+        debug_assert!(
+            *value == Value::Null || self.data_type.admits(value),
+            "{value:?} is not a {:?}",
+            self.data_type
+        );
+        let p = value.physical();
+        self.validity.push(p != Physical::Null);
+        match (&mut self.data, p) {
+            (ColumnVec::Int64(v), Physical::I64(x)) => v.push(x),
+            (ColumnVec::Int64(v), Physical::Null) => v.push(0),
+            (ColumnVec::Float64(v), Physical::F64(x)) => v.push(x),
+            (ColumnVec::Float64(v), Physical::Null) => v.push(F64::new(0.0)),
+            (ColumnVec::Bool(v), Physical::Bool(x)) => v.push(x),
+            (ColumnVec::Bool(v), Physical::Null) => v.push(false),
+            // Text and JSON share the value's `Arc` instead of copying `p`'s borrow.
+            (ColumnVec::Text(v), Physical::Text(_)) => {
+                let Value::Text(x) = value else {
+                    unreachable!("physical text is a text value")
+                };
+                v.push(x.clone());
+            }
+            (ColumnVec::Text(v), Physical::Null) => v.push(Arc::from("")),
+            (ColumnVec::Dict(d), Physical::Text(_)) => {
+                let Value::Text(x) = value else {
+                    unreachable!("physical text is a text value")
+                };
                 let code = d.code_of(x);
                 d.codes.push(code);
             }
-            (ColumnVec::Dict(d), Value::Null) => d.codes.push(0),
-            (ColumnVec::Json(v), Value::Json(x)) => v.push(x.clone()),
-            (ColumnVec::Json(v), Value::Null) => v.push(Json::parse("null").expect("valid JSON")),
-            (data, value) => panic!("{value:?} does not fit column {data:?}"),
+            (ColumnVec::Dict(d), Physical::Null) => d.codes.push(0),
+            (ColumnVec::Json(v), Physical::Json(x)) => v.push(x.clone()),
+            (ColumnVec::Json(v), Physical::Null) => {
+                v.push(Json::parse("null").expect("valid JSON"));
+            }
+            (data, _) => panic!("{value:?} does not fit column {data:?}"),
         }
     }
 
-    /// The value at `i`.
+    /// The value at `i`, built from its physical value by [`Value::from_physical`] (text and
+    /// JSON share the column's `Arc`).
     pub fn get(&self, i: usize) -> Value {
         if !self.validity[i] {
             return Value::Null;
         }
+        let t = self.data_type;
         match &self.data {
-            ColumnVec::Int64(v) => Value::Int64(v[i]),
-            ColumnVec::Float64(v) => Value::Float64(v[i]),
-            ColumnVec::Bool(v) => Value::Bool(v[i]),
+            ColumnVec::Int64(v) => Value::from_physical(t, Physical::I64(v[i])),
+            ColumnVec::Float64(v) => Value::from_physical(t, Physical::F64(v[i])),
+            ColumnVec::Bool(v) => Value::from_physical(t, Physical::Bool(v[i])),
             ColumnVec::Text(v) => Value::Text(v[i].clone()),
             ColumnVec::Json(v) => Value::Json(v[i].clone()),
             ColumnVec::Dict(d) => Value::Text(d.string(d.codes[i]).clone()),
@@ -202,6 +263,7 @@ impl Column {
     ///
     /// Panics if the types differ.
     pub fn push_from(&mut self, src: &Column, i: usize) {
+        debug_assert_eq!(self.data_type, src.data_type, "same type");
         let ok = src.validity[i];
         match (&mut self.data, &src.data) {
             (ColumnVec::Int64(v), ColumnVec::Int64(s)) => v.push(s[i]),
@@ -223,15 +285,9 @@ impl Column {
 }
 
 impl Column {
-    /// The column's logical type ([`ColumnVec::Dict`] is [`DataType::Text`]).
+    /// The column's logical type ([`ColumnVec::Dict`] holds [`DataType::Text`]).
     pub fn data_type(&self) -> DataType {
-        match &self.data {
-            ColumnVec::Int64(_) => DataType::Int64,
-            ColumnVec::Float64(_) => DataType::Float64,
-            ColumnVec::Bool(_) => DataType::Bool,
-            ColumnVec::Text(_) | ColumnVec::Dict(_) => DataType::Text,
-            ColumnVec::Json(_) => DataType::Json,
-        }
+        self.data_type
     }
 
     /// A new column with the values at `rows`, in that order (repeats allowed). Typed copy:
@@ -265,6 +321,7 @@ impl Column {
         Column {
             data,
             validity: pick(&self.validity, rows),
+            data_type: self.data_type,
         }
     }
 }
@@ -275,7 +332,7 @@ impl PartialEq for Column {
         fn valid_eq<T: PartialEq>(a: &[T], b: &[T], valid: &[bool]) -> bool {
             valid.iter().enumerate().all(|(i, ok)| !ok || a[i] == b[i])
         }
-        if self.validity != other.validity {
+        if self.data_type != other.data_type || self.validity != other.validity {
             return false;
         }
         let v = &self.validity;
@@ -466,10 +523,12 @@ impl ValueRange {
 #[cfg(test)]
 pub(crate) mod testing {
     use super::*;
+    use crate::types::{Date, TimestampMicros};
     use proptest::prelude::*;
 
-    /// Column kinds: the five types, then `Text` stored as `Dict` (kind 5).
-    pub const KINDS: usize = 6;
+    /// Column kinds: the five P0 types, `Text` stored as `Dict` (kind 5), then
+    /// `Decimal(12, 2)`, `Date` and `Timestamp` (kinds 6–8, ADR 0026).
+    pub const KINDS: usize = 9;
 
     /// The logical type of a kind.
     pub fn data_type(kind: usize) -> DataType {
@@ -480,6 +539,9 @@ pub(crate) mod testing {
             DataType::Text,
             DataType::Json,
             DataType::Text,
+            DataType::decimal(12, 2).expect("valid decimal type"),
+            DataType::Date,
+            DataType::Timestamp,
         ][kind]
     }
 
@@ -505,6 +567,25 @@ pub(crate) mod testing {
             ),
             2 => Value::Bool(k % 2 == 1),
             3 | 5 => Value::text(&format!("s{}", k % 10)),
+            // The type's limits at the extreme seeds, small repeating values otherwise.
+            6 => match k {
+                0 => Value::decimal(-999_999_999_999, 2),
+                255 => Value::decimal(999_999_999_999, 2),
+                _ => Value::decimal(i64::from(k % 16) * 125 - 1000, 2),
+            }
+            .expect("valid decimal"),
+            7 => match k {
+                0 => Ok(Value::Date(Date::MIN)),
+                255 => Ok(Value::Date(Date::MAX)),
+                _ => Value::date_days(i32::from(k % 16) - 8),
+            }
+            .expect("valid date"),
+            8 => match k {
+                0 => Ok(Value::Timestamp(TimestampMicros::MIN)),
+                255 => Ok(Value::Timestamp(TimestampMicros::MAX)),
+                _ => Value::timestamp_micros(i64::from(k % 16) * 1_000_001 - 8),
+            }
+            .expect("valid timestamp"),
             _ => Value::Json(Json::parse(&format!("[{}]", k % 5)).expect("valid JSON")),
         }
     }
@@ -522,10 +603,7 @@ pub(crate) mod testing {
     /// must ignore.
     pub fn column(kind: usize, seeds: &[Option<u8>], junk: u8) -> Column {
         let mut col = if kind == 5 {
-            Column {
-                data: ColumnVec::Dict(Dict::new(dict())),
-                validity: Vec::new(),
-            }
+            Column::new(ColumnVec::Dict(Dict::new(dict())), Vec::new())
         } else {
             Column::empty(data_type(kind))
         };
@@ -553,7 +631,7 @@ pub(crate) mod testing {
 
 #[cfg(test)]
 mod tests {
-    use super::testing::{KINDS, column, data_type, seeds};
+    use super::testing::{KINDS, column, data_type, dict, seeds};
     use super::*;
     use proptest::prelude::*;
 
@@ -616,6 +694,102 @@ mod tests {
         );
     }
 
+    /// Item 4 (ADR 0026 decision 4): every type pushes, reads back and gathers through its
+    /// physical value, NULL included; `empty` and `with_capacity` keep the logical type; the
+    /// stored integers of the `I64` types are their physical values.
+    #[test]
+    fn every_type_round_trips_through_its_physical_value() {
+        for kind in 0..KINDS {
+            let t = data_type(kind);
+            let values: Vec<Value> = [0, 1, 7, 200, 255]
+                .iter()
+                .map(|k| super::testing::value(kind, *k))
+                .chain([Value::Null])
+                .collect();
+            for mut col in [Column::empty(t), Column::with_capacity(t, 3)] {
+                assert_eq!(col.data_type(), t);
+                assert!(col.is_empty());
+                for v in &values {
+                    col.push(v);
+                }
+                assert_eq!(col.data_type(), t, "kind {kind}");
+                let back: Vec<Value> = (0..col.len()).map(|i| col.get(i)).collect();
+                assert_eq!(back, values, "kind {kind}");
+                if let ColumnVec::Int64(ints) = &col.data {
+                    for (i, v) in values
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, v)| **v != Value::Null)
+                    {
+                        assert_eq!(Physical::I64(ints[i]), v.physical(), "kind {kind}");
+                    }
+                }
+                let g = col.gather(&[5, 0, 3]);
+                assert_eq!(g.data_type(), t);
+                assert_eq!(g.get(0), Value::Null);
+                assert_eq!(g.get(1), values[0]);
+                let mut copy = Column::empty(t);
+                copy.push_from(&col, 2);
+                assert_eq!(copy.get(0), values[2]);
+            }
+        }
+    }
+
+    /// Item 4: equal integers of different logical types are different columns;
+    /// `Column::new` gives the P0 type of the data, `Column::typed` the given one.
+    #[test]
+    fn columns_of_one_physical_type_keep_their_logical_types() {
+        let date = Column::typed(DataType::Date, ColumnVec::Int64(vec![3]), vec![true]);
+        let int = Column::new(ColumnVec::Int64(vec![3]), vec![true]);
+        assert_eq!(int.data_type(), DataType::Int64);
+        assert_eq!(date.data_type(), DataType::Date);
+        assert_eq!(date.get(0), Value::date_days(3).unwrap());
+        assert_eq!(int.get(0), Value::Int64(3));
+        assert_ne!(date, int);
+        let d2 = DataType::decimal(12, 2).unwrap();
+        let d3 = DataType::decimal(12, 3).unwrap();
+        let a = Column::typed(d2, ColumnVec::Int64(vec![1250]), vec![true]);
+        let b = Column::typed(d3, ColumnVec::Int64(vec![1250]), vec![true]);
+        assert_eq!(a.get(0), Value::decimal(1250, 2).unwrap());
+        assert_ne!(a, b, "scales differ");
+        let mut pushed = Column::empty(d2);
+        pushed.push(&Value::decimal(1250, 2).unwrap());
+        assert_eq!(a, pushed, "same values at the same type");
+        for (data, t) in [
+            (ColumnVec::Float64(Vec::new()), DataType::Float64),
+            (ColumnVec::Bool(Vec::new()), DataType::Bool),
+            (ColumnVec::Text(Vec::new()), DataType::Text),
+            (ColumnVec::Dict(Dict::new(dict())), DataType::Text),
+            (ColumnVec::Json(Vec::new()), DataType::Json),
+        ] {
+            assert_eq!(Column::new(data, Vec::new()).data_type(), t);
+        }
+    }
+
+    /// Item 4: a value of another physical type does not fit (in debug builds the type
+    /// check reports it first; both messages name the value).
+    #[test]
+    #[should_panic(expected = "Text(\"x\")")]
+    fn push_refuses_another_physical_type() {
+        Column::empty(DataType::Date).push(&Value::text("x"));
+    }
+
+    /// Item 4: debug builds refuse a value of another type of the same physical type.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "is not a")]
+    fn push_refuses_another_scale_in_debug_builds() {
+        Column::empty(DataType::decimal(12, 2).unwrap()).push(&Value::decimal(5, 3).unwrap());
+    }
+
+    /// Item 4: debug builds refuse data of another physical type in `Column::typed`.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "is not stored as")]
+    fn typed_refuses_data_of_another_physical_type() {
+        let _ = Column::typed(DataType::Date, ColumnVec::Bool(Vec::new()), Vec::new());
+    }
+
     #[test]
     #[should_panic(expected = "at least one column")]
     fn result_batch_needs_a_column() {
@@ -643,10 +817,7 @@ mod tests {
     fn dictionary_columns_push_get_and_compare_logically() {
         let dict: Arc<[Arc<str>]> = vec![Arc::from("a"), Arc::from("c")].into();
         let values = ["c", "", "b", "a", "b", "z"];
-        let mut d = Column {
-            data: ColumnVec::Dict(Dict::new(dict.clone())),
-            validity: Vec::new(),
-        };
+        let mut d = Column::new(ColumnVec::Dict(Dict::new(dict.clone())), Vec::new());
         let mut t = Column::empty(DataType::Text);
         for v in values {
             let v = if v.is_empty() {
@@ -666,10 +837,7 @@ mod tests {
         assert_eq!(inner.extra().len(), 2, "b and z once each");
         assert_eq!(d, t, "logical equality across representations");
         // Copies: codes into the shared dictionary stay codes; extras go through values.
-        let mut copy = Column {
-            data: ColumnVec::Dict(Dict::new(dict)),
-            validity: Vec::new(),
-        };
+        let mut copy = Column::new(ColumnVec::Dict(Dict::new(dict)), Vec::new());
         for i in [5, 0, 1, 2] {
             copy.push_from(&d, i);
         }
@@ -681,10 +849,7 @@ mod tests {
         // NULL slots may hold anything.
         let mut a = Column::empty(DataType::Int64);
         a.push(&Value::Null);
-        let b = Column {
-            data: ColumnVec::Int64(vec![7]),
-            validity: vec![false],
-        };
+        let b = Column::new(ColumnVec::Int64(vec![7]), vec![false]);
         assert_eq!(a, b);
         assert_ne!(
             Column::empty(DataType::Int64),

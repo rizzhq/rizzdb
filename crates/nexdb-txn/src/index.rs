@@ -1816,10 +1816,11 @@ fn merge_batch(
         .iter()
         .zip(&committed.columns)
         .map(|(c, src)| match &src.data {
-            nexdb_core::ColumnVec::Dict(d) => nexdb_core::Column {
-                data: nexdb_core::ColumnVec::Dict(nexdb_core::Dict::new(d.dict.clone())),
-                validity: Vec::with_capacity(n),
-            },
+            nexdb_core::ColumnVec::Dict(d) => nexdb_core::Column::typed(
+                nexdb_core::DataType::Text,
+                nexdb_core::ColumnVec::Dict(nexdb_core::Dict::new(d.dict.clone())),
+                Vec::with_capacity(n),
+            ),
             _ => nexdb_core::Column::with_capacity(table.columns[c.index()].data_type, n),
         })
         .collect();

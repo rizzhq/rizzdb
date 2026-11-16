@@ -104,10 +104,11 @@ impl AppendOnlyColumnar {
             .columns
             .iter()
             .map(|c| match c.data_type {
-                nexdb_core::DataType::Text => Column {
-                    data: ColumnVec::Dict(Dict::new(std::sync::Arc::from(Vec::new()))),
-                    validity: Vec::new(),
-                },
+                nexdb_core::DataType::Text => Column::typed(
+                    nexdb_core::DataType::Text,
+                    ColumnVec::Dict(Dict::new(std::sync::Arc::from(Vec::new()))),
+                    Vec::new(),
+                ),
                 t => Column::empty(t),
             })
             .collect();

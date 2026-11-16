@@ -506,10 +506,11 @@ impl Segment {
     /// dictionary, so [`Segment::decode`] copies codes.
     pub fn empty_column(&self, c: usize, capacity: usize) -> Column {
         match &self.dicts[c] {
-            Some(dict) => Column {
-                data: ColumnVec::Dict(Dict::new(dict.clone())),
-                validity: Vec::with_capacity(capacity),
-            },
+            Some(dict) => Column::typed(
+                DataType::Text,
+                ColumnVec::Dict(Dict::new(dict.clone())),
+                Vec::with_capacity(capacity),
+            ),
             None => Column::with_capacity(self.types[c], capacity),
         }
     }

@@ -44,15 +44,12 @@ pub struct PruneProgress {
 /// An empty column of the same type, sharing a `Dict`'s dictionary.
 fn empty_like(col: &Column) -> Column {
     match &col.data {
-        ColumnVec::Dict(d) => Column {
-            data: ColumnVec::Dict(Dict::new(d.dict.clone())),
-            validity: Vec::new(),
-        },
-        ColumnVec::Int64(_) => Column::empty(DataType::Int64),
-        ColumnVec::Float64(_) => Column::empty(DataType::Float64),
-        ColumnVec::Bool(_) => Column::empty(DataType::Bool),
-        ColumnVec::Text(_) => Column::empty(DataType::Text),
-        ColumnVec::Json(_) => Column::empty(DataType::Json),
+        ColumnVec::Dict(d) => Column::typed(
+            DataType::Text,
+            ColumnVec::Dict(Dict::new(d.dict.clone())),
+            Vec::new(),
+        ),
+        _ => Column::empty(col.data_type()),
     }
 }
 
@@ -62,10 +59,11 @@ impl DeltaStore {
         let values = types
             .iter()
             .map(|t| match t {
-                DataType::Text => Column {
-                    data: ColumnVec::Dict(Dict::new(Vec::new().into())),
-                    validity: Vec::new(),
-                },
+                DataType::Text => Column::typed(
+                    DataType::Text,
+                    ColumnVec::Dict(Dict::new(Vec::new().into())),
+                    Vec::new(),
+                ),
                 t => Column::empty(*t),
             })
             .collect();
