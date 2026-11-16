@@ -115,22 +115,28 @@ echo "check-disallowed: probe uses ok (fixture: $fixture_hits/$fixture_expected 
 # (`crates/nexdb-bench` excepted: its workloads define schemas and literals as data) names a
 # `Decimal`, `Date` or `Timestamp` variant of `Value`, `DataType` or `TypeKind`: in
 # `Type::Variant` or `Self::Variant` form, through a glob import of those enums or a braced
-# import naming the variant. Comments are not code. Test code is exempt as in the slot check
-# (test files and an inline `#[cfg(test)]` / `#[cfg(all(test, …))]` module, to the end of the
-# file). The fixture proves that the check fires: it must report exactly its lines marked
-# `// VIOLATION:`.
+# import naming the variant; an import renaming one of the enums (`DataType as T`) is flagged
+# itself, since `T::Date` could not be told apart from another type's variant. Comments are not
+# code. Test code is exempt as in the probe check: test files, and an item whose attribute is
+# `#[cfg(test)]` or `#[cfg(all(test, …))]` (at any indentation) up to the brace that closes it
+# (brace depth, without parsing strings: a brace inside a string or char literal of a test item
+# would end or extend the exemption early or late; none does). The fixture proves that the
+# check fires: it must report exactly its lines marked `// VIOLATION:`.
 dispatch_uses() {
   awk -v exempt_fns="$1" '
     function braces(line,   o, c) {
       o = gsub(/\{/, "{", line); c = gsub(/\}/, "}", line); return o - c
     }
-    FNR == 1 { done = 0; cfg = 0; skip = 0; inbrace = 0 }
-    done { next }
+    FNR == 1 { cfg = 0; skip = 0; inbrace = 0 }
     skip { depth += braces($0); if (depth <= 0) skip = 0; next }
-    cfg && /^#\[/ { next }
-    cfg && /^(pub(\(crate\))? )?mod [a-z_0-9]+ \{/ { done = 1; next }
-    { cfg = 0 }
-    /^#\[cfg\((all\()?test/ { cfg = 1; next }
+    cfg && /^[ \t]*#\[/ { next }
+    cfg {
+      cfg = 0
+      if ($0 ~ /\{/) { depth = braces($0); if (depth > 0) skip = 1; next }
+      if ($0 !~ /;[ \t]*$/) { depth = 0; skip = 1 } # an item whose brace follows on a later line
+      next
+    }
+    /^[ \t]*#\[cfg\((all\()?test/ { cfg = 1; next }
     exempt_fns != "" && $0 ~ ("^[ \t]*(pub(\\(crate\\))? )?fn (" exempt_fns ")[^A-Za-z0-9_]") {
       depth = braces($0); if (depth > 0) skip = 1; next
     }
@@ -145,6 +151,7 @@ dispatch_uses() {
       }
       if (code ~ /(Value|DataType|TypeKind|Self)::(Decimal|Date|Timestamp)([^A-Za-z0-9_]|$)/ ||
           code ~ /(Value|DataType|TypeKind)::\*/ ||
+          code ~ /(^|[^A-Za-z0-9_])(Value|DataType|TypeKind)[ \t]+as[ \t]+[A-Za-z_]/ ||
           code ~ /(Value|DataType|TypeKind)::\{([^}]*[^A-Za-z0-9_}])?(Decimal|Date|Timestamp)([^A-Za-z0-9_]|$)/)
         print FILENAME ":" FNR ": " $0
       if (code ~ /(Value|DataType|TypeKind)::\{[^}]*$/) inbrace = 1

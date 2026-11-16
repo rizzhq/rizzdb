@@ -606,17 +606,18 @@ impl DataType {
     }
 
     /// The `AVG` result (`Float64`) from the exact `i128` sum and the count: one conversion of
-    /// the sum, divided by `count` and, for `Decimal(_, s)`, by `10^s`.
+    /// the sum, divided once by `count` or, for `Decimal(_, s)`, by `count × 10^s` (computed
+    /// exactly in `u128`, then converted).
     pub fn avg_finish(self, sum: i128, count: u64) -> f64 {
-        #[allow(clippy::cast_precision_loss)]
-        let avg = sum as f64 / count as f64;
-        match self {
+        let divisor = match self {
             DataType::Decimal { scale, .. } => {
-                #[allow(clippy::cast_precision_loss)]
-                let div = POW10[usize::from(scale)] as f64;
-                avg / div
+                u128::from(count) * u128::from(POW10[usize::from(scale)].unsigned_abs())
             }
-            _ => avg,
+            _ => u128::from(count),
+        };
+        #[allow(clippy::cast_precision_loss)]
+        {
+            sum as f64 / divisor as f64
         }
     }
 

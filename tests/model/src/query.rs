@@ -142,10 +142,11 @@ impl Acc {
                 let DataType::Decimal { scale, .. } = agg.input else {
                     unreachable!()
                 };
-                // The exact sum converted once, divided by the count, then by `10^scale`.
+                // The exact sum converted once, divided once by `count × 10^scale` (exact in
+                // `u128`, then converted).
+                let divisor = u128::from(self.non_null as u64) * 10u128.pow(u32::from(scale));
                 #[allow(clippy::cast_precision_loss)]
-                let avg =
-                    self.int_sum as f64 / self.non_null as f64 / 10i64.pow(u32::from(scale)) as f64;
+                let avg = self.int_sum as f64 / divisor as f64;
                 (Value::float(avg), 0.0)
             }
             AggFunc::Avg if agg.input == DataType::Int64 => {

@@ -834,8 +834,87 @@ fn new_type_queries_on_every_path() {
     assert_eq!(r.to_rows()[0][0], Value::decimal(sum, 2).unwrap());
     let n = (0..30).filter(|id| id % 7 != 3).count();
     #[allow(clippy::cast_precision_loss)]
-    let avg = sum as f64 / n as f64 / 100.0;
+    let avg = sum as f64 / (n * 100) as f64;
     assert_eq!(r.to_rows()[0][1], Value::float(avg));
+}
+
+/// Review of items 4–5b (finding 1): a decimal literal beyond its column's precision binds
+/// (precision does not matter to comparison) but is no key, key bound, index value or pushed-down
+/// range of the column, so its conjunct stays residual; every path, on every storage, equals the
+/// reference evaluator. Also a `Decimal` index scan through the planner (finding 2).
+#[test]
+fn decimal_literals_beyond_the_column_precision() {
+    use nexdb_core::{ColumnDef, DataType, TableDefInput};
+    let d42 = DataType::decimal(4, 2).unwrap();
+    let c = |name: &str| ColumnDef {
+        name: name.to_owned(),
+        data_type: d42,
+        nullable: false,
+    };
+    for storage in [
+        nexdb_txn::RowStorage::Reference,
+        nexdb_txn::RowStorage::Lsm,
+        nexdb_txn::RowStorage::Column,
+    ] {
+        let config = EngineConfig {
+            row_storage: storage,
+            ..EngineConfig::default()
+        };
+        let e = Engine::create(Arc::new(SimVfs::new(3)), config).unwrap();
+        let (t, _) = e
+            .create_table(TableDefInput {
+                name: "t".to_owned(),
+                columns: vec![c("k"), c("p")],
+                primary_key: vec![ColumnId::ZERO],
+            })
+            .unwrap();
+        let (i, _) = e.create_index("t_p", t, ColumnId::new(1)).unwrap();
+        let mut tx = e.begin();
+        for k in -20i64..20 {
+            let row = vec![
+                Value::decimal(k * 450, 2).unwrap(),
+                Value::decimal(k * 400, 2).unwrap(),
+            ];
+            tx.insert(t, Row::new(row)).unwrap();
+        }
+        tx.commit().unwrap();
+        assert!(e.wait_for_index(i, e.visible_ts(), WAIT));
+        e.maintain_storage();
+        let cents = |c: i64| lit(Value::decimal(c, 2).unwrap());
+        for name in ["k", "p"] {
+            for v in [100_000, -100_000] {
+                for filter in [
+                    col(name).eq(cents(v)),
+                    col(name).lt(cents(v)),
+                    col(name).gt(cents(v)),
+                    col(name).le(cents(v)).and(col("p").ge(cents(-4_000))),
+                ] {
+                    let r = same_on_every_path(&e, t, &Query::table("t").filter(filter.clone()));
+                    let n = r.to_rows().len();
+                    assert!(n == 0 || n >= 10, "{storage:?} {filter:?}: {n} rows");
+                }
+            }
+        }
+        // A literal within the precision uses the `Decimal` index.
+        let q = Query::table("t").filter(col("p").eq(cents(1_200)));
+        let r = same_on_every_path(&e, t, &q);
+        assert_eq!(r.to_rows().len(), 1, "{storage:?}");
+        let tx = e.begin();
+        let plan = explain(&tx, &q).unwrap();
+        assert!(
+            matches!(&plan.scan, nexdb_query::Scan::Index { value, .. } if *value == Value::decimal(1_200, 2).unwrap()),
+            "{storage:?}: {:?}",
+            plan.scan
+        );
+        // Out of precision: no index scan, the conjunct is residual.
+        let q = Query::table("t").filter(col("p").eq(cents(100_000)));
+        let plan = explain(&tx, &q).unwrap();
+        assert!(
+            !matches!(plan.scan, nexdb_query::Scan::Index { .. }),
+            "{storage:?}"
+        );
+        assert!(plan.residual.is_some());
+    }
 }
 
 /// Phase 22 item 5b: what a query of the new types cannot do is rejected when it is built:

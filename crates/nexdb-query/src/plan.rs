@@ -81,15 +81,23 @@ pub struct Plan {
     pub forced: bool,
 }
 
-/// A usable conjunct: `column op literal` with `op` not `<>` and a non-NULL literal, from the
-/// top-level `AND` only.
-fn usable_conjuncts(filter: Option<&BoundExpr>) -> Vec<(ColumnId, CmpOp, Value)> {
+/// A usable conjunct: `column op literal` with `op` not `<>` and a non-NULL literal that the
+/// column's type admits, from the top-level `AND` only. A literal the column's type does not
+/// admit (a decimal beyond the column's precision, which binding accepts: precision does not
+/// matter to comparison, ADR 0026) cannot be a key, a key bound, an index value or a pushed-down
+/// value range, so its conjunct stays residual (review of items 4–5b, finding 1).
+fn usable_conjuncts(def: &TableDef, filter: Option<&BoundExpr>) -> Vec<(ColumnId, CmpOp, Value)> {
     filter
         .map(BoundExpr::conjuncts)
         .unwrap_or_default()
         .into_iter()
         .filter_map(BoundExpr::as_column_cmp)
         .filter(|(_, op, _)| *op != CmpOp::Ne)
+        .filter(|(c, _, v)| {
+            def.columns
+                .get(c.index())
+                .is_some_and(|d| d.data_type.admits(v))
+        })
         .map(|(c, op, v)| (c, op, v.clone()))
         .collect()
 }
@@ -240,7 +248,7 @@ pub fn plan(reader: &impl Reader, query: &Query) -> Result<Plan> {
     let def = reader.table_def(table)?;
     let bound = query.bind(&def)?;
     let needed = bound.needed_columns();
-    let conjuncts = usable_conjuncts(bound.filter.as_ref());
+    let conjuncts = usable_conjuncts(&def, bound.filter.as_ref());
     let projections = reader.projections_of(table);
     let indexes = reader.indexes_of(table);
     let unavailable = |path| Error::AccessPathUnavailable { path };
@@ -317,7 +325,7 @@ fn needed_with(bound: &BoundQuery, residual: Option<&BoundExpr>) -> Vec<ColumnId
 impl Plan {
     /// The same plan on the row store (the automatic fallback).
     pub fn on_rows(&self) -> Self {
-        let conjuncts = usable_conjuncts(self.query.filter.as_ref());
+        let conjuncts = usable_conjuncts(&self.def, self.query.filter.as_ref());
         // Phase 15: a column-primary table falls back to its table-columns scan unless the key
         // answers (a point or a range).
         let scan = match row_scan(&self.def, &conjuncts) {
