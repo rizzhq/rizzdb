@@ -967,10 +967,18 @@ impl<'e> Txn<'e> {
         let rows = overlay(committed, &self.writes, t, |row| {
             range.contains(&def.key_of(row))
         });
-        let mut keyed: Vec<(Key, (RowId, Row))> =
-            rows.into_iter().map(|r| (def.key_of(&r.1), r)).collect();
-        keyed.sort_by(|a, b| a.0.cmp(&b.0));
-        Ok(keyed.into_iter().map(|(_, r)| r).collect())
+        // Key order is the order of the key columns' value tuples (ADR 0025's order
+        // property): sort by them, without encoding a key per row (Phase 22 measurement).
+        let mut rows = rows;
+        rows.sort_by(|a, b| {
+            def.primary_key
+                .iter()
+                // slot: key columns are never dropped, and the rows are conformed
+                .map(|c| a.1.values()[c.index()].cmp(&b.1.values()[c.index()]))
+                .find(|o| o.is_ne())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        Ok(rows)
     }
 
     /// Inserts a row, allocating a new `RowId` once every check passed.
