@@ -362,10 +362,7 @@ mod tests {
 
     fn dict_column(values: &[Option<&str>]) -> Column {
         let dict: Arc<[Arc<str>]> = vec![Arc::from("b"), Arc::from("d")].into();
-        let mut col = Column {
-            data: ColumnVec::Dict(Dict::new(dict)),
-            validity: Vec::new(),
-        };
+        let mut col = Column::new(ColumnVec::Dict(Dict::new(dict)), Vec::new());
         for v in values {
             col.push(&v.map_or(Value::Null, Value::text));
         }
@@ -445,10 +442,7 @@ mod tests {
                     Value::text(&format!("s{:02}", rng.random_range(0..80)))
                 }
             };
-            let mut d = Column {
-                data: ColumnVec::Dict(Dict::new(dict.clone())),
-                validity: Vec::new(),
-            };
+            let mut d = Column::new(ColumnVec::Dict(Dict::new(dict.clone())), Vec::new());
             let mut t = Column::empty(DataType::Text);
             let mut ints = Column::empty(DataType::Int64);
             for _ in 0..n {
@@ -469,10 +463,7 @@ mod tests {
         }
         // Exactly at and just past the dense threshold (code_count <= 2 * rows + 64).
         let one: Arc<[Arc<str>]> = (0..66).map(|i| Arc::from(format!("{i:03}"))).collect();
-        let mut d = Column {
-            data: ColumnVec::Dict(Dict::new(one)),
-            validity: Vec::new(),
-        };
+        let mut d = Column::new(ColumnVec::Dict(Dict::new(one)), Vec::new());
         for i in [0, 5, 0, 65] {
             d.push(&Value::text(&format!("{i:03}")));
         }
@@ -514,16 +505,13 @@ mod tests {
     /// for `Dict`.
     fn orderable_column(kind: usize, seeds: &[Option<u8>]) -> Column {
         let mut col = match kind {
-            4 => Column {
-                data: ColumnVec::Dict(Dict::new(
+            4 => Column::new(
+                ColumnVec::Dict(Dict::new(
                     ["b", "d", "f"].into_iter().map(Arc::from).collect(),
                 )),
-                validity: Vec::new(),
-            },
-            5 => Column {
-                data: ColumnVec::Dict(Dict::new(Vec::new().into())),
-                validity: Vec::new(),
-            },
+                Vec::new(),
+            ),
+            5 => Column::new(ColumnVec::Dict(Dict::new(Vec::new().into())), Vec::new()),
             _ => Column::empty(
                 [
                     DataType::Int64,

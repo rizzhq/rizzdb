@@ -582,10 +582,10 @@ mod tests {
         let engine = |last_id: i64| {
             let dict: std::sync::Arc<[std::sync::Arc<str>]> =
                 ["a", "b"].into_iter().map(std::sync::Arc::from).collect();
-            let mut cat = Column {
-                data: nexdb_core::ColumnVec::Dict(nexdb_core::Dict::new(dict)),
-                validity: Vec::new(),
-            };
+            let mut cat = Column::new(
+                nexdb_core::ColumnVec::Dict(nexdb_core::Dict::new(dict)),
+                Vec::new(),
+            );
             let (mut id, mut f) = (
                 Column::empty(DataType::Int64),
                 Column::empty(DataType::Float64),

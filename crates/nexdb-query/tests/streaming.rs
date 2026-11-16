@@ -74,9 +74,11 @@ impl Synthetic {
             .filter(|i| filter.is_none_or(|f| f.matches(&value(f.column.index(), *i))))
             .collect();
         let n = rows.len();
-        let ints = |f: &dyn Fn(usize) -> i64| Column {
-            data: ColumnVec::Int64(rows.iter().map(|i| f(*i)).collect()),
-            validity: vec![true; n],
+        let ints = |f: &dyn Fn(usize) -> i64| {
+            Column::new(
+                ColumnVec::Int64(rows.iter().map(|i| f(*i)).collect()),
+                vec![true; n],
+            )
         };
         Batch {
             row_ids: rows.iter().map(|i| RowId::new(*i as u64)).collect(),
@@ -84,10 +86,10 @@ impl Synthetic {
                 .iter()
                 .map(|c| match c.index() {
                     0 => ints(&|i| i64::try_from(i % 10).unwrap()),
-                    1 => Column {
-                        data: ColumnVec::Text(vec![self.sentinel.clone(); n]),
-                        validity: vec![true; n],
-                    },
+                    1 => Column::new(
+                        ColumnVec::Text(vec![self.sentinel.clone(); n]),
+                        vec![true; n],
+                    ),
                     _ => ints(&|i| i64::try_from(i).unwrap()),
                 })
                 .collect(),

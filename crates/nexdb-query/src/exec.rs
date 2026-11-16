@@ -185,18 +185,12 @@ fn project(
 
 /// A typed `Int64` output column; NULL where `validity` is false.
 fn int_column(values: Vec<i64>, validity: Vec<bool>) -> Column {
-    Column {
-        data: ColumnVec::Int64(values),
-        validity,
-    }
+    Column::new(ColumnVec::Int64(values), validity)
 }
 
 /// A typed `Float64` output column; NULL where `validity` is false.
 fn float_column(values: impl Iterator<Item = f64>, validity: Vec<bool>) -> Column {
-    Column {
-        data: ColumnVec::Float64(values.map(F64::new).collect()),
-        validity,
-    }
+    Column::new(ColumnVec::Float64(values.map(F64::new).collect()), validity)
 }
 
 /// The state of an aggregation folded batch by batch (Phase 21 spec, "Executor"): per group
@@ -582,10 +576,7 @@ mod tests {
                     col
                 }
                 1 => {
-                    let mut col = Column {
-                        data: ColumnVec::Dict(Dict::new(dict.clone())),
-                        validity: Vec::new(),
-                    };
+                    let mut col = Column::new(ColumnVec::Dict(Dict::new(dict.clone())), Vec::new());
                     cats.iter()
                         .for_each(|s| col.push(&s.map_or(Value::Null, Value::text)));
                     col
