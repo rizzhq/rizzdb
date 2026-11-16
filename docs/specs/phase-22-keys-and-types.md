@@ -1025,6 +1025,21 @@ Clarifications made during implementation (added by implementation commits).
   the once-converted sum by `count` (or `count × 10^s`, computed in `u128` and converted)
   once; for `Int64` the result is unchanged, and `new_type_queries_on_every_path` pins the
   decimal formula.
+- **Review of items 6–7a.** (35) The test-item exemption of the probe and dispatch checks is
+  one set of awk rules (`test_items` in `check-disallowed.sh`): an item under `#[cfg(test)]` /
+  `#[cfg(all(test, …))]` (the word `test`) with a brace is exempt to its closing brace; one
+  ending in `;` or `,` (a field, a match arm, a `use`), also inline after the attribute, is
+  exempt for that line only; one whose brace follows later (a multi-line signature) is exempt
+  up to its first brace and then by depth. The slot check keeps its own rule ("an inline test
+  module to the end of the file"), which only matters for `.values()[` reads in `nexdb-txn` and
+  `nexdb-query` and reports nothing on the tree. (36) Gate tests in `state.rs` for both
+  decoded-definition paths; the model applies `check_engine_key` too, so model and engine agree
+  until item 7d deletes the gate. (37) Payload format 3 (item 1) gained the key-count byte of
+  `CreateTable` in item 7a without a version bump. Only development builds between the two
+  commits wrote the older layout (no released or benchmarked database: the `p22-pre` runs use
+  pre-phase binaries and fresh directories); such a WAL decodes its `CreateTable` with a
+  shifted key and fails validation or decoding rather than misreading data. Accepted, not
+  bumped (decision D2: one format generation per phase).
 
 ## Review log
 
@@ -1068,6 +1083,10 @@ the work item becomes `Reviewed`.
 | 4–5b | review (2, low) | No assertion that a `Date` zone map excludes blocks; no `Decimal` index scan through the planner | `new_types_through_every_storage` asserts `column_values_skipped` grows on the column-primary `Date` filter; the new query test plans and runs an index scan on the `Decimal(4, 2)` column; note 32 |
 | 4–5b | review (3, low) | Dispatch check: an alias (`DataType as T; T::Date`) is not caught; a column-0 `#[cfg(test)] mod` exempts the rest of the file; braces in literals | Imports renaming `Value`/`DataType`/`TypeKind` are flagged; test items are exempt by brace depth up to their closing brace, as in the probe check; fixture lines for both (13 flagged); braces in literals noted only; note 33 |
 | 4–5b | review (4, low) | `avg_finish` (`types.rs:610`) rounds three times | One division by `count × 10^s` (exact in `u128`) of the sum converted once; the model mirrors it; note 34 |
+| 6–7a | review (1, low) | Dispatch check: after `#[cfg(test)]`, a line with neither `{` nor a trailing `;` (a field, a match arm, a multi-line signature) set the skip with depth 0 and swallowed the next line unchecked; `#[cfg(test` also matched `testing`; `type T = DataType;` not flagged | Shared `test_items` rules (probe and dispatch checks): a line ending in `;` or `,` is a one-line item (also inline after the attribute), a signature waits for its first `{`, the attribute must name the word `test`; `type … = Value/DataType/TypeKind;` flagged; fixture cases (field, arm, inline arm, signature, `testing`, alias; 17 flagged); note 35 |
+| 6–7a | review (2, low) | The gate paths in `validate_meta` and `DurableState::decode` are untested | `validation_rules` and `checkpoint_decode_rejects_inconsistent_state` (`state.rs`) expect "composite primary keys"; note 36 |
+| 6–7a | review (3, low) | The model's `create_table` (`model.rs:180`) does not apply the engine's gate | It calls `check_engine_key` until item 7d; note 36 |
+| 6–7a | review (informational) | Payload format 3 gained the key-count byte within the phase without a version bump | Noted (note 37) |
 
 ## Retro
 

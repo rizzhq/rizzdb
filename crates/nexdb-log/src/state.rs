@@ -533,6 +533,18 @@ mod tests {
         assert!(err(create(3, 0, "u")).contains("catalog version"));
         assert!(err(create_at_version(3, 0, 2, "u")).contains("table id"));
         assert!(err(create(3, 1, "t")).contains("exists"));
+        // Phase 22 item 7a: a valid composite key is refused until item 7d (`validate_meta`).
+        let mut composite = create(3, 1, "u");
+        if let Record::Catalog(CatalogRecord {
+            change: CatalogChange::CreateTable(def),
+            ..
+        }) = &mut composite
+        {
+            def.columns[1].nullable = false;
+            def.primary_key = vec![ColumnId::ZERO, ColumnId::new(1)];
+            assert_eq!(def.validate(), Ok(()));
+        }
+        assert!(err(composite).contains("composite primary keys"));
         // Delete and re-insert of a key in one record is fine.
         assert!(
             s.validate(&commit(3, 1, vec![delete(0), put(9, 1, 0)]))
@@ -594,6 +606,14 @@ mod tests {
         let mut s = base();
         s.tables.get_mut(&TableId::ZERO).unwrap().created_at = Timestamp::new(5);
         assert!(decode_err(&s).contains("created after"));
+
+        // Phase 22 item 7a: a checkpointed composite key is refused until item 7d.
+        let mut s = base();
+        let def = &mut s.tables.get_mut(&TableId::ZERO).unwrap().def;
+        def.columns[1].nullable = false;
+        def.primary_key = vec![ColumnId::ZERO, ColumnId::new(1)];
+        assert_eq!(def.validate(), Ok(()));
+        assert!(decode_err(&s).contains("composite primary keys"));
     }
 
     #[test]
