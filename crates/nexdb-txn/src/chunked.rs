@@ -8,7 +8,7 @@
 //! any horizon at or below `ts`.
 
 use nexdb_core::{
-    Batch, Column, Error, KeyRange, Result, Row, RowId, TableDef, Timestamp, Value, ValueRange,
+    Batch, Column, EncodedKeyRange, Error, Key, Result, Row, RowId, TableDef, Timestamp, ValueRange,
 };
 
 use crate::table::{ChunkedRead, Fetched, Projection, ReadChunk, RowIdRange};
@@ -29,8 +29,8 @@ pub(crate) struct RowsChunk {
 pub(crate) struct KeysChunk {
     /// The visible rows of the keys walked, in key order.
     pub rows: Vec<(RowId, Timestamp, Row)>,
-    /// The last key walked, if keys of the range may remain.
-    pub resume: Option<Value>,
+    /// The last key walked (its encoded bytes), if keys of the range may remain.
+    pub resume: Option<Key>,
 }
 
 /// The hold primitives a storage gives the generic cursors (crate-private).
@@ -54,8 +54,8 @@ pub(crate) trait ChunkSource: Send + Sync {
     fn key_chunk(
         &self,
         ts: Timestamp,
-        range: &KeyRange,
-        after: Option<&Value>,
+        range: &EncodedKeyRange,
+        after: Option<&Key>,
         max: usize,
         slots: Option<&[usize]>,
     ) -> Result<KeysChunk>;
@@ -249,7 +249,7 @@ impl<S: ChunkSource + ?Sized> ChunkedRead for ScanCursor<'_, S> {
 pub(crate) fn key_range<'a, S: ChunkSource + ?Sized>(
     src: &'a S,
     ts: Timestamp,
-    range: &'a KeyRange,
+    range: &'a EncodedKeyRange,
     projection: Projection<'a>,
 ) -> Result<Box<dyn ChunkedRead + 'a>> {
     let slots = projected_slots(projection)?;
@@ -267,10 +267,10 @@ pub(crate) fn key_range<'a, S: ChunkSource + ?Sized>(
 struct KeyCursor<'a, S: ?Sized> {
     src: &'a S,
     ts: Timestamp,
-    range: &'a KeyRange,
+    range: &'a EncodedKeyRange,
     projection: Projection<'a>,
     slots: Option<Vec<usize>>,
-    after: Option<Value>,
+    after: Option<Key>,
     done: bool,
 }
 
@@ -335,7 +335,7 @@ pub(crate) fn multi_get<S: ChunkSource + ?Sized>(
 pub(crate) fn collect_key_range(
     reader: &dyn crate::table::TableReader,
     ts: Timestamp,
-    range: &KeyRange,
+    range: &EncodedKeyRange,
 ) -> Result<Vec<(RowId, Row)>> {
     let mut cursor = reader.key_range(ts, range, Projection::Rows)?;
     let mut rows = Vec::new();

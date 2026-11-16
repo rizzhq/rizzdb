@@ -1052,6 +1052,19 @@ Clarifications made during implementation (added by implementation commits).
   key-tree delete (`encode_pk` of the decoded value). The "primary key changed (was …)"
   violation names the old key through `Key::display` (`was 0`, was `Int64(0)`). The model
   keeps ordering keys by value and reports `ConflictTarget::Key` encoded.
+- **Item 7b2.** (39) `TableReader::get_by_key`/`key_owner(&Key)`,
+  `key_range(&EncodedKeyRange)`, `TableProbe::key_changed_after(&Key)`, `KeysChunk::resume:
+  Option<Key>`, the key cursor and `ChunkSource::key_chunk(.., after: Option<&Key>)`; the
+  reference and columnar key maps are `BTreeMap<Key, …>`, so their key chunks resume after the
+  last key's bytes. `Txn` encodes once at its entry points: `get_by_pk` (after its `admits`
+  check, so a NULL key stays `TypeMismatch`), `insert`'s uniqueness probe (`key_of`), and
+  `scan_range`, which validates today's `KeyRange` and converts it with
+  `EncodedKeyRange::from_values` (one-component full-length bounds, so no successor appears).
+  The LSM table keeps its `encode_pk` key tree until item 7c behind two private bridges in
+  `lsm.rs`, `tree_key` (a `Key` to tree bytes through `key_value_of`) and `key_of_tree` (tree
+  bytes to a `Key`, for resumes), valid for one-column keys and full-length bounds only; its
+  missing-row corruption message names the key with `Key::display`. The shim
+  `key_value_of` is no longer used by `Txn` or replay.
 
 ## Review log
 

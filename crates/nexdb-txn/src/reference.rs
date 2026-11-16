@@ -5,7 +5,9 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Bound;
 
-use nexdb_core::{ColumnId, KeyRange, Result, Row, RowId, TableDef, Timestamp, Value, ValueRange};
+use nexdb_core::{
+    ColumnId, EncodedKeyRange, Key, Result, Row, RowId, TableDef, Timestamp, Value, ValueRange,
+};
 use nexdb_log::{MutationOp, RowMutation};
 
 use crate::authority::{
@@ -40,7 +42,7 @@ struct Versions {
     /// without moving the kept versions).
     rows: BTreeMap<RowId, VecDeque<Version>>,
     /// Every row that ever held a key and is not reclaimed yet.
-    keys: BTreeMap<Value, BTreeSet<RowId>>,
+    keys: BTreeMap<Key, BTreeSet<RowId>>,
     /// Number of versions in `rows` (O(1) `version_count`).
     version_count: usize,
     /// Updates and deletes in commit order (Phase 10 spec, "change list"): the rows that can
@@ -131,7 +133,7 @@ impl Versions {
         let key = chain
             .front()
             .and_then(|v| v.row.as_ref())
-            .map(|r| def.key_value(r).clone());
+            .map(|r| def.key_of(r));
         stats.versions_removed += n;
         // A `VecDeque`: removing the prefix does not move the kept tail (review of items
         // 6b–10, finding 5).
@@ -184,7 +186,7 @@ impl Versions {
                 m.row_id
             ),
             (MutationOp::Put(row), Some(old)) => assert!(
-                def.key_value(row) == def.key_value(old),
+                def.key_of(row) == def.key_of(old),
                 "engine bug: table {} update of {:?} changes its key",
                 def.id,
                 m.row_id
@@ -196,8 +198,8 @@ impl Versions {
                     def.id,
                     m.row_id
                 );
-                let key = def.key_value(row);
-                let owner = self.keys.get(key).into_iter().flatten().find(|id| {
+                let key = def.key_of(row);
+                let owner = self.keys.get(&key).into_iter().flatten().find(|id| {
                     self.rows
                         .get(id)
                         .and_then(VecDeque::back)
@@ -213,7 +215,7 @@ impl Versions {
         }
     }
 
-    fn owner(&self, ts: Timestamp, key: &Value) -> (Option<(RowId, &Row)>, usize) {
+    fn owner(&self, ts: Timestamp, key: &Key) -> (Option<(RowId, &Row)>, usize) {
         let Some(ids) = self.keys.get(key) else {
             return (None, 0);
         };
@@ -322,11 +324,11 @@ impl RefAuthority {
     pub(crate) fn load_row(&self, id: RowId, commit_ts: Timestamp, row: Row) -> bool {
         let mut guard = self.locks.write(&self.versions, LockClass::Authority);
         let v = &mut **guard;
-        let key = self.def.key_value(&row);
-        if v.rows.contains_key(&id) || v.owner(v.applied_through, key).0.is_some() {
+        let key = self.def.key_of(&row);
+        if v.rows.contains_key(&id) || v.owner(v.applied_through, &key).0.is_some() {
             return false;
         }
-        v.keys.entry(key.clone()).or_default().insert(id);
+        v.keys.entry(key).or_default().insert(id);
         v.version_count += 1;
         v.live_bytes += size(Some(&row));
         v.rows.insert(
@@ -404,7 +406,7 @@ impl RefAuthority {
         &self,
     ) -> (
         BTreeMap<RowId, VecDeque<Version>>,
-        BTreeMap<Value, BTreeSet<RowId>>,
+        BTreeMap<Key, BTreeSet<RowId>>,
     ) {
         let v = crate::sync::read(&self.versions);
         (v.rows.clone(), v.keys.clone())
@@ -425,7 +427,7 @@ impl TableReader for RefAuthority {
             .and_then(|chain| visible_in(chain, ts).cloned()))
     }
 
-    fn get_by_key(&self, ts: Timestamp, key: &Value) -> Result<Option<(RowId, Row)>> {
+    fn get_by_key(&self, ts: Timestamp, key: &Key) -> Result<Option<(RowId, Row)>> {
         assert_outside_commit_section();
         let mut v = self.locks.read(&self.versions, LockClass::Authority);
         let (owner, walked) = v.owner(ts, key);
@@ -434,7 +436,7 @@ impl TableReader for RefAuthority {
         Ok(owner)
     }
 
-    fn key_owner(&self, ts: Timestamp, key: &Value) -> Result<Option<RowId>> {
+    fn key_owner(&self, ts: Timestamp, key: &Key) -> Result<Option<RowId>> {
         assert_outside_commit_section();
         let mut v = self.locks.read(&self.versions, LockClass::Authority);
         let (owner, walked) = v.owner(ts, key);
@@ -465,7 +467,7 @@ impl TableReader for RefAuthority {
     fn key_range<'a>(
         &'a self,
         ts: Timestamp,
-        range: &'a KeyRange,
+        range: &'a EncodedKeyRange,
         projection: Projection<'a>,
     ) -> Result<Box<dyn ChunkedRead + 'a>> {
         chunked::key_range(self, ts, range, projection)
@@ -503,8 +505,8 @@ impl ChunkSource for RefAuthority {
     fn key_chunk(
         &self,
         ts: Timestamp,
-        range: &KeyRange,
-        after: Option<&Value>,
+        range: &EncodedKeyRange,
+        after: Option<&Key>,
         max: usize,
         _slots: Option<&[usize]>,
     ) -> Result<KeysChunk> {
@@ -517,7 +519,7 @@ impl ChunkSource for RefAuthority {
         };
         let mut chunk = KeysChunk::default();
         let (mut walked, mut last) = (0, None);
-        for (key, ids) in v.keys.range::<Value, _>((lower, range.upper.as_ref())) {
+        for (key, ids) in v.keys.range::<Key, _>((lower, range.upper.as_ref())) {
             if walked == max {
                 break;
             }
@@ -594,7 +596,7 @@ impl ApplySink for RefAuthority {
             }
             let row = match &m.op {
                 MutationOp::Put(row) => {
-                    let key = self.def.key_value(row).clone();
+                    let key = self.def.key_of(row);
                     v.keys.entry(key).or_default().insert(m.row_id);
                     Some(row.clone())
                 }
@@ -809,7 +811,7 @@ impl TableProbe for RefAuthority {
         )
     }
 
-    fn key_changed_after(&self, key: &Value, ts: Timestamp) -> Option<bool> {
+    fn key_changed_after(&self, key: &Key, ts: Timestamp) -> Option<bool> {
         let v = self.locks.read(&self.versions, LockClass::Authority);
         Some(
             v.keys
@@ -951,10 +953,10 @@ mod tests {
     fn key_range_chunk(
         a: &RefAuthority,
         ts: Timestamp,
-        range: &KeyRange,
-        after: Option<&Value>,
+        range: &EncodedKeyRange,
+        after: Option<&Key>,
         max: usize,
-    ) -> (Vec<(RowId, Row)>, Option<Value>) {
+    ) -> (Vec<(RowId, Row)>, Option<Key>) {
         let chunk = ChunkSource::key_chunk(a, ts, range, after, max, None)
             .expect("the reference table never fails a read");
         let rows = chunk
@@ -965,11 +967,8 @@ mod tests {
         (rows, chunk.resume)
     }
 
-    fn all_keys() -> KeyRange {
-        KeyRange {
-            lower: Bound::Unbounded,
-            upper: Bound::Unbounded,
-        }
+    fn all_keys() -> EncodedKeyRange {
+        EncodedKeyRange::all()
     }
 
     /// The number of versions, counted by walking every chain.
@@ -997,10 +996,16 @@ mod tests {
             let t = crate::table::coverage_of(&a).upper;
             let lower = h.rng.random_range(crate::table::coverage_of(&a).lower.get()..=t.get());
             a.prune(Timestamp::new(lower), 2);
-            let range = KeyRange {
-                lower: Bound::Included(Value::Int64(h.rng.random_range(0..6))),
-                upper: Bound::Excluded(Value::Int64(h.rng.random_range(6..13))),
-            };
+            let (lower, upper) = (
+                [Value::Int64(h.rng.random_range(0..6))],
+                [Value::Int64(h.rng.random_range(6..13))],
+            );
+            let range = EncodedKeyRange::from_values(
+                &kv_def(),
+                Bound::Included(&lower),
+                Bound::Excluded(&upper),
+            )
+            .unwrap();
             let expected = crate::table::read_all(&a, t, usize::MAX).unwrap();
             let expected_range = key_range_chunk(&a, t, &range, None, usize::MAX).0;
             prop_assert_eq!(expected_range.clone(), crate::chunked::collect_key_range(&a, t, &range).unwrap());
@@ -1130,7 +1135,7 @@ mod tests {
             for ts in c.lower.get()..=c.upper.get() {
                 let ts = Timestamp::new(ts);
                 for k in 0..12 {
-                    let key = Value::Int64(k);
+                    let key = Key::encode(&kv_def(), &[Value::Int64(k)]).unwrap();
                     prop_assert_eq!(
                         a.key_owner(ts, &key).unwrap(),
                         a.get_by_key(ts, &key).unwrap().map(|(id, _)| id)

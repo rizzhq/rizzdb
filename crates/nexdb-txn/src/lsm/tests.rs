@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use nexdb_core::{ColumnDef, DataType, Key, TableId, TableStorage};
+use nexdb_core::{ColumnDef, DataType, EncodedKeyRange, Key, TableId, TableStorage};
 use nexdb_log::{RowMutation, SimVfs};
 use proptest::prelude::*;
 use rand::{Rng, SeedableRng};
@@ -339,7 +339,7 @@ fn assert_reads_equal(lsm: &dyn Storage, reference: &RefAuthority, t: Timestamp,
         );
     }
     for k in -1..=KEYS {
-        let key = Value::Int64(k);
+        let key = Key::encode(reference.def(), &[Value::Int64(k)]).unwrap();
         assert_eq!(
             lsm.key_owner(t, &key).unwrap(),
             reference.key_owner(t, &key).unwrap(),
@@ -440,20 +440,23 @@ fn assert_reads_equal(lsm: &dyn Storage, reference: &RefAuthority, t: Timestamp,
             "scan of {range:?}, projected and filtered, at {t}"
         );
     }
+    let range = |lower: Bound<i64>, upper: Bound<i64>| {
+        let (l, u) = (
+            lower.map(|v| [Value::Int64(v)]),
+            upper.map(|v| [Value::Int64(v)]),
+        );
+        EncodedKeyRange::from_values(
+            reference.def(),
+            l.as_ref().map(|v| &v[..]),
+            u.as_ref().map(|v| &v[..]),
+        )
+        .unwrap()
+    };
     let ranges = [
-        KeyRange::all(),
-        KeyRange {
-            lower: Bound::Included(Value::Int64(3)),
-            upper: Bound::Excluded(Value::Int64(9)),
-        },
-        KeyRange {
-            lower: Bound::Excluded(Value::Int64(5)),
-            upper: Bound::Unbounded,
-        },
-        KeyRange {
-            lower: Bound::Unbounded,
-            upper: Bound::Included(Value::Int64(4)),
-        },
+        EncodedKeyRange::all(),
+        range(Bound::Included(3), Bound::Excluded(9)),
+        range(Bound::Excluded(5), Bound::Unbounded),
+        range(Bound::Unbounded, Bound::Included(4)),
     ];
     for r in &ranges {
         assert_eq!(
@@ -554,7 +557,7 @@ fn run_equivalence_on(
                 let mut touched = std::collections::BTreeSet::new();
                 for _ in 0..rng.random_range(1..=3) {
                     let k = rng.random_range(0..KEYS);
-                    let key = Value::Int64(k);
+                    let key = Key::encode(reference.def(), &[Value::Int64(k)]).unwrap();
                     let owner = reference.get_by_key(prev, &key).unwrap();
                     match owner {
                         Some((id, _)) if touched.contains(&id.sequence) => {}
@@ -575,7 +578,7 @@ fn run_equivalence_on(
                         }
                         None => {
                             if muts.iter().any(|m: &RowMutation| {
-                                matches!(&m.op, MutationOp::Put(r) if r.values()[0] == key)
+                                matches!(&m.op, MutationOp::Put(r) if r.values()[0] == Value::Int64(k))
                             }) {
                                 continue;
                             }
@@ -742,7 +745,7 @@ fn get_by_key_reports_an_excluded_reader_and_corruption() {
     while f.lsm.prune(ts(3), 8).more {}
     assert!(f.lsm.freeze());
     assert!(f.lsm.flush_oldest(&f.manifest).unwrap());
-    let key = Value::Int64(1);
+    let key = Key::encode(reference.def(), &[Value::Int64(1)]).unwrap();
     assert_eq!(f.lsm.key_owner(ts(1), &key).unwrap(), Some(row_id(s)));
     assert!(matches!(
         f.lsm.get_by_key(ts(1), &key),
@@ -772,7 +775,7 @@ fn get_by_key_reports_an_excluded_reader_and_corruption() {
     assert_eq!(file, "table t");
     assert!(reason.contains("has no row at 4"), "{reason}");
     assert!(matches!(
-        crate::chunked::collect_key_range(&f.lsm, ts(4), &KeyRange::all()),
+        crate::chunked::collect_key_range(&f.lsm, ts(4), &EncodedKeyRange::all()),
         Err(Error::StorageCorrupted { .. })
     ));
 }

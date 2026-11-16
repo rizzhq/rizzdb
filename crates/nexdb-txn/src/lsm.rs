@@ -36,7 +36,8 @@ use std::ops::Bound;
 
 use nexdb_column::{DeltaRoot, DeltaWriter, Segment};
 use nexdb_core::{
-    ColumnId, Error, KeyRange, Result, Row, RowId, TableDef, Timestamp, Value, ValueRange,
+    ColumnId, EncodedKeyRange, Error, Key, Result, Row, RowId, TableDef, Timestamp, Value,
+    ValueRange,
 };
 use nexdb_log::checkpoint::RetireQueue;
 use nexdb_log::files::{FileId, corrupted};
@@ -1030,10 +1031,23 @@ fn std_lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn bound_key(b: Bound<&Value>) -> Bound<Vec<u8>> {
+/// Phase 22 items 7b2–7c: the key tree's bytes of an encoded key of a one-column-key table
+/// (`encode_pk` of its value); item 7c stores `Key` bytes and deletes it.
+fn tree_key(def: &TableDef, key: &Key) -> Vec<u8> {
+    encode_pk(&def.key_value_of(key))
+}
+
+/// Phase 22 items 7b2–7c: the encoded key of key-tree bytes; `None` if they do not decode.
+fn key_of_tree(def: &TableDef, bytes: &[u8]) -> Option<Key> {
+    let t = def.columns[def.key_column().index()].data_type;
+    let v = nexdb_lsm::key::decode_pk(bytes, t)?;
+    Key::encode(def, std::slice::from_ref(&v)).ok()
+}
+
+fn bound_key(def: &TableDef, b: Bound<&Key>) -> Bound<Vec<u8>> {
     match b {
-        Bound::Included(v) => Bound::Included(encode_pk(v)),
-        Bound::Excluded(v) => Bound::Excluded(encode_pk(v)),
+        Bound::Included(k) => Bound::Included(tree_key(def, k)),
+        Bound::Excluded(k) => Bound::Excluded(tree_key(def, k)),
         Bound::Unbounded => Bound::Unbounded,
     }
 }
@@ -2256,7 +2270,7 @@ impl LsmAuthority {
     /// A key-tree entry without its row at `ts`: `SnapshotTooOld` if the reader is below the
     /// horizon loaded **after** the miss (its pin was excluded; review 13b-2.7), else
     /// corruption.
-    fn missing_row(&self, ts: Timestamp, key: &Value, seq: u64) -> Error {
+    fn missing_row(&self, ts: Timestamp, key: &Key, seq: u64) -> Error {
         let horizon = Timestamp::new(self.lower.load(Ordering::Acquire));
         if ts < horizon {
             return Error::SnapshotTooOld {
@@ -2267,7 +2281,10 @@ impl LsmAuthority {
         Error::StorageCorrupted {
             file: format!("table {}", self.def.name),
             offset: 0,
-            reason: format!("key {key:?} names row {seq}, which has no row at {ts}"),
+            reason: format!(
+                "key {} names row {seq}, which has no row at {ts}",
+                key.display(&self.def)
+            ),
         }
     }
 }
@@ -2283,11 +2300,11 @@ impl TableReader for LsmAuthority {
         Ok(Self::row_in(&root, id.sequence, ts)?.map(|(_, r)| r))
     }
 
-    fn get_by_key(&self, ts: Timestamp, key: &Value) -> Result<Option<(RowId, Row)>> {
+    fn get_by_key(&self, ts: Timestamp, key: &Key) -> Result<Option<(RowId, Row)>> {
         assert_outside_commit_section();
         // One root for both trees (review 13b-6).
         let root = self.load();
-        let Some(seq) = Self::owner_in(&root, &encode_pk(key), ts)? else {
+        let Some(seq) = Self::owner_in(&root, &tree_key(&self.def, key), ts)? else {
             return Ok(None);
         };
         match Self::row_in(&root, seq, ts)? {
@@ -2296,10 +2313,10 @@ impl TableReader for LsmAuthority {
         }
     }
 
-    fn key_owner(&self, ts: Timestamp, key: &Value) -> Result<Option<RowId>> {
+    fn key_owner(&self, ts: Timestamp, key: &Key) -> Result<Option<RowId>> {
         assert_outside_commit_section();
         let root = self.load();
-        Ok(Self::owner_in(&root, &encode_pk(key), ts)?.map(row_id))
+        Ok(Self::owner_in(&root, &tree_key(&self.def, key), ts)?.map(row_id))
     }
 
     /// Phase 21 item 7: one root for the call and one batched point read of the row tree
@@ -2370,7 +2387,7 @@ impl TableReader for LsmAuthority {
     fn key_range<'a>(
         &'a self,
         ts: Timestamp,
-        range: &'a KeyRange,
+        range: &'a EncodedKeyRange,
         projection: Projection<'a>,
     ) -> Result<Box<dyn ChunkedRead + 'a>> {
         crate::chunked::key_range(self, ts, range, projection)
@@ -2506,29 +2523,28 @@ impl crate::chunked::ChunkSource for LsmAuthority {
     fn key_chunk(
         &self,
         ts: Timestamp,
-        range: &KeyRange,
-        after: Option<&Value>,
+        range: &EncodedKeyRange,
+        after: Option<&Key>,
         max: usize,
         slots: Option<&[usize]>,
     ) -> Result<crate::chunked::KeysChunk> {
         assert_outside_commit_section();
         crate::chunked::check_chunk_max(max)?;
-        let upper = bound_key(range.upper.as_ref());
+        let upper = bound_key(&self.def, range.upper.as_ref());
         let below_upper = |k: &[u8]| match &upper {
             Bound::Included(u) => k <= &u[..],
             Bound::Excluded(u) => k < &u[..],
             Bound::Unbounded => true,
         };
         let from = match after {
-            Some(key) => Bound::Excluded(encode_pk(key)),
-            None => bound_key(range.lower.as_ref()),
+            Some(key) => Bound::Excluded(tree_key(&self.def, key)),
+            None => bound_key(&self.def, range.lower.as_ref()),
         };
         // One root for both trees (review 13b-6).
         let root = self.load();
         let mut cursor =
             MergeCursor::new(&root.key_mems(), root.version.keys(), as_ref_bound(&from))?;
         let mut chunk = crate::chunked::KeysChunk::default();
-        let key_type = self.def.columns[self.def.key_column().index()].data_type;
         // Phase 21 item 7: walk the keys first, then read their rows by one batched point read
         // of the row tree in the same root, and emit in key order.
         let mut owners: Vec<(Box<[u8]>, u64)> = Vec::new();
@@ -2559,8 +2575,8 @@ impl crate::chunked::ChunkSource for LsmAuthority {
             match rows.binary_search_by_key(&seq, |(id, _, _)| id.sequence) {
                 Ok(i) => chunk.rows.push(rows[i].clone()),
                 Err(_) => {
-                    let value = nexdb_lsm::key::decode_pk(&key, key_type).unwrap_or(Value::Null);
-                    return Err(self.missing_row(ts, &value, seq));
+                    let key = key_of_tree(&self.def, &key).unwrap_or_else(|| Key::from_bytes(&key));
+                    return Err(self.missing_row(ts, &key, seq));
                 }
             }
         }
@@ -2568,13 +2584,13 @@ impl crate::chunked::ChunkSource for LsmAuthority {
             return Ok(chunk);
         }
         chunk.resume = match last {
-            Some(k) => Some(nexdb_lsm::key::decode_pk(&k, key_type).ok_or_else(|| {
-                Error::StorageCorrupted {
+            Some(k) => Some(
+                key_of_tree(&self.def, &k).ok_or_else(|| Error::StorageCorrupted {
                     file: format!("table {}", self.def.id),
                     offset: 0,
                     reason: "an undecodable primary key in the key tree".to_owned(),
-                }
-            })?),
+                })?,
+            ),
             None => None,
         };
         Ok(chunk)
