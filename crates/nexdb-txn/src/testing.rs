@@ -381,7 +381,7 @@ impl crate::Table {
 }
 
 mod faulty {
-    use nexdb_core::{ColumnId, KeyRange, Result, Row, RowId, Timestamp, Value};
+    use nexdb_core::{ColumnId, Result, Row, RowId, Timestamp, Value};
 
     use super::FaultyTable;
     use crate::authority::{
@@ -415,11 +415,11 @@ mod faulty {
             self.faults.check_read()?;
             self.reader.get(ts, id)
         }
-        fn get_by_key(&self, ts: Timestamp, key: &Value) -> Result<Option<(RowId, Row)>> {
+        fn get_by_key(&self, ts: Timestamp, key: &nexdb_core::Key) -> Result<Option<(RowId, Row)>> {
             self.faults.check_read()?;
             self.reader.get_by_key(ts, key)
         }
-        fn key_owner(&self, ts: Timestamp, key: &Value) -> Result<Option<RowId>> {
+        fn key_owner(&self, ts: Timestamp, key: &nexdb_core::Key) -> Result<Option<RowId>> {
             self.faults.check_read()?;
             self.reader.key_owner(ts, key)
         }
@@ -451,7 +451,7 @@ mod faulty {
         fn key_range<'a>(
             &'a self,
             ts: Timestamp,
-            range: &'a KeyRange,
+            range: &'a nexdb_core::EncodedKeyRange,
             projection: Projection<'a>,
         ) -> Result<Box<dyn ChunkedRead + 'a>> {
             self.faults.check_read()?;

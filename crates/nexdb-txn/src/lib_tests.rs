@@ -88,7 +88,10 @@ fn an_authority_read_in_the_commit_section_panics() {
     let e = engine_with_table(EngineConfig::default());
     let authority = e.table(TableId::ZERO).unwrap().reader.clone();
     let _section = e.commit_section().unwrap();
-    let _ = authority.key_owner(e.visible_ts(), &Value::Int64(1));
+    let _ = authority.key_owner(
+        e.visible_ts(),
+        &nexdb_core::Key::encode_typed(&[nexdb_core::DataType::Int64], &[Value::Int64(1)]).unwrap(),
+    );
 }
 
 /// The flag is per thread and ends with the guard: reads after the section, and the debug
@@ -111,7 +114,11 @@ fn the_commit_section_flag_ends_with_its_guard() {
     assert!(!locks::in_commit_section());
     assert_eq!(
         authority
-            .key_owner(e.visible_ts(), &Value::Int64(1))
+            .key_owner(
+                e.visible_ts(),
+                &nexdb_core::Key::encode_typed(&[nexdb_core::DataType::Int64], &[Value::Int64(1)])
+                    .unwrap()
+            )
             .unwrap(),
         None
     );

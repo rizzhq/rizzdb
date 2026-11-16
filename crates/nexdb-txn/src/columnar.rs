@@ -13,8 +13,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 
 use nexdb_core::{
-    Column, ColumnId, ColumnVec, Dict, KeyRange, Result, Row, RowId, TableDef, Timestamp, Value,
-    ValueRange,
+    Column, ColumnId, ColumnVec, Dict, EncodedKeyRange, Key, Result, Row, RowId, TableDef,
+    Timestamp, Value, ValueRange,
 };
 use nexdb_log::MutationOp;
 
@@ -43,7 +43,7 @@ struct Chunks {
     /// gives `scan` its `RowId` order.
     slots: BTreeMap<RowId, usize>,
     /// Key → row (rows are never deleted, so a key has one row forever).
-    keys: BTreeMap<Value, RowId>,
+    keys: BTreeMap<Key, RowId>,
     /// Encoded bytes of every row (all live).
     live_bytes: u64,
 }
@@ -60,7 +60,7 @@ impl Chunks {
 
     fn push(&mut self, def: &TableDef, id: RowId, commit_ts: Timestamp, row: &Row) {
         debug_assert!(!self.slots.contains_key(&id), "{id:?} appended twice");
-        let key = def.key_value(row).clone();
+        let key = def.key_of(row);
         debug_assert!(!self.keys.contains_key(&key), "key appended twice");
         for (column, value) in self.columns.iter_mut().zip(row.values()) {
             column.push(value);
@@ -161,7 +161,7 @@ impl AppendOnlyColumnar {
     /// the `RowId` or its primary key is present (the file is corrupt).
     pub(crate) fn load_row(&self, id: RowId, commit_ts: Timestamp, row: Row) -> bool {
         let mut c = self.locks.write(&self.chunks, LockClass::Authority);
-        if c.slots.contains_key(&id) || c.keys.contains_key(self.def.key_value(&row)) {
+        if c.slots.contains_key(&id) || c.keys.contains_key(&self.def.key_of(&row)) {
             return false;
         }
         c.push(&self.def, id, commit_ts, &row);
@@ -181,7 +181,7 @@ impl TableReader for AppendOnlyColumnar {
         Ok(c.slots.get(&id).and_then(|&slot| c.visible(slot, ts)))
     }
 
-    fn get_by_key(&self, ts: Timestamp, key: &Value) -> Result<Option<(RowId, Row)>> {
+    fn get_by_key(&self, ts: Timestamp, key: &Key) -> Result<Option<(RowId, Row)>> {
         assert_outside_commit_section();
         let mut c = self.locks.read(&self.chunks, LockClass::Authority);
         c.work(1);
@@ -191,7 +191,7 @@ impl TableReader for AppendOnlyColumnar {
         Ok(c.visible(c.slots[&id], ts).map(|row| (id, row)))
     }
 
-    fn key_owner(&self, ts: Timestamp, key: &Value) -> Result<Option<RowId>> {
+    fn key_owner(&self, ts: Timestamp, key: &Key) -> Result<Option<RowId>> {
         assert_outside_commit_section();
         let mut c = self.locks.read(&self.chunks, LockClass::Authority);
         c.work(1);
@@ -223,7 +223,7 @@ impl TableReader for AppendOnlyColumnar {
     fn key_range<'a>(
         &'a self,
         ts: Timestamp,
-        range: &'a KeyRange,
+        range: &'a EncodedKeyRange,
         projection: Projection<'a>,
     ) -> Result<Box<dyn ChunkedRead + 'a>> {
         chunked::key_range(self, ts, range, projection)
@@ -259,8 +259,8 @@ impl ChunkSource for AppendOnlyColumnar {
     fn key_chunk(
         &self,
         ts: Timestamp,
-        range: &KeyRange,
-        after: Option<&Value>,
+        range: &EncodedKeyRange,
+        after: Option<&Key>,
         max: usize,
         _slots: Option<&[usize]>,
     ) -> Result<KeysChunk> {
@@ -273,7 +273,7 @@ impl ChunkSource for AppendOnlyColumnar {
         };
         let mut chunk = KeysChunk::default();
         let (mut walked, mut last) = (0, None);
-        for (key, id) in c.keys.range::<Value, _>((lower, range.upper.as_ref())) {
+        for (key, id) in c.keys.range::<Key, _>((lower, range.upper.as_ref())) {
             if walked == max {
                 break;
             }
@@ -540,24 +540,21 @@ mod tests {
             ids(crate::table::read_all(&a, Timestamp::new(4), WORK_BOUND).unwrap()),
             vec![0, 1, 2]
         );
-        let range = KeyRange {
-            lower: std::ops::Bound::Included(Value::Int64(2)),
-            upper: std::ops::Bound::Unbounded,
-        };
+        let range = EncodedKeyRange::from_values(
+            &def(),
+            std::ops::Bound::Included(&[Value::Int64(2)]),
+            std::ops::Bound::Unbounded,
+        )
+        .unwrap();
+        let k2 = Key::encode(&def(), &[Value::Int64(2)]).unwrap();
         assert_eq!(
             ids(crate::chunked::collect_key_range(&a, Timestamp::new(4), &range).unwrap()),
             vec![0, 2]
         );
+        assert_eq!(a.get_by_key(Timestamp::new(3), &k2).unwrap(), None);
+        assert_eq!(a.key_owner(Timestamp::new(3), &k2).unwrap(), None);
         assert_eq!(
-            a.get_by_key(Timestamp::new(3), &Value::Int64(2)).unwrap(),
-            None
-        );
-        assert_eq!(
-            a.key_owner(Timestamp::new(3), &Value::Int64(2)).unwrap(),
-            None
-        );
-        assert_eq!(
-            a.key_owner(Timestamp::new(4), &Value::Int64(2)).unwrap(),
+            a.key_owner(Timestamp::new(4), &k2).unwrap(),
             Some(RowId::new(0))
         );
         // One key per hold: the same rows (Phase 10, chunked key ranges).
@@ -579,10 +576,7 @@ mod tests {
                 .resume_after,
             Some(RowId::new(1))
         );
-        let (_, row) = a
-            .get_by_key(Timestamp::new(4), &Value::Int64(2))
-            .unwrap()
-            .unwrap();
+        let (_, row) = a.get_by_key(Timestamp::new(4), &k2).unwrap().unwrap();
         assert_eq!(row.values()[1], Value::Null);
         assert_eq!(
             a.get(Timestamp::new(2), RowId::new(1)).unwrap(),

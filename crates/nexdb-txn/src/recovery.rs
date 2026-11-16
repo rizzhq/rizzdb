@@ -214,10 +214,7 @@ impl RowLookup for EngineReplay<'_> {
     fn key_taken(&self, table: TableId, key: &Key) -> std::result::Result<bool, Self::Error> {
         let t = self.table(table);
         let at = t.table.sink.applied_through();
-        Ok(t.table
-            .reader
-            .key_owner(at, &t.def.key_value_of(key))?
-            .is_some())
+        Ok(t.table.reader.key_owner(at, key)?.is_some())
     }
 
     fn supports_updates(&self, table: TableId) -> bool {

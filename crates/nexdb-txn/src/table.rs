@@ -27,8 +27,8 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 use nexdb_core::{
-    Batch, ColumnId, KeyRange, Result, Row, RowChunk, RowId, TableDef, TableId, Timestamp, Value,
-    ValueRange,
+    Batch, ColumnId, EncodedKeyRange, Key, Result, Row, RowChunk, RowId, TableDef, TableId,
+    Timestamp, Value, ValueRange,
 };
 
 use crate::authority::{
@@ -140,14 +140,14 @@ pub trait TableReader: Send + Sync {
     ///
     /// As [`TableReader::get`]; an LSM table also returns `SnapshotTooOld` for a reader whose
     /// versions a compaction dropped (Phase 13b spec, "Read paths").
-    fn get_by_key(&self, ts: Timestamp, key: &Value) -> Result<Option<(RowId, Row)>>;
+    fn get_by_key(&self, ts: Timestamp, key: &Key) -> Result<Option<(RowId, Row)>>;
 
     /// The owner of `key` visible at `ts` (uniqueness), without the row.
     ///
     /// # Errors
     ///
     /// As [`TableReader::get`].
-    fn key_owner(&self, ts: Timestamp, key: &Value) -> Result<Option<RowId>>;
+    fn key_owner(&self, ts: Timestamp, key: &Key) -> Result<Option<RowId>>;
 
     /// The visible rows among `ids`, which must be strictly ascending (`debug_assert`); ids
     /// with no visible row are omitted. At most the table's work batch of ids per lock hold
@@ -195,7 +195,7 @@ pub trait TableReader: Send + Sync {
     fn key_range<'a>(
         &'a self,
         ts: Timestamp,
-        range: &'a KeyRange,
+        range: &'a EncodedKeyRange,
         projection: Projection<'a>,
     ) -> Result<Box<dyn ChunkedRead + 'a>>;
 }
@@ -449,7 +449,7 @@ pub trait TableProbe: Send + Sync {
 
     /// P0's `key_changed_after`: whether any row that held `key` has a version committed after
     /// `ts`; `None` if the table cannot answer it. As [`TableProbe::changed_after`].
-    fn key_changed_after(&self, key: &Value, ts: Timestamp) -> Option<bool> {
+    fn key_changed_after(&self, key: &Key, ts: Timestamp) -> Option<bool> {
         let _ = (key, ts);
         None
     }

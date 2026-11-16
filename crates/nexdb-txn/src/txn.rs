@@ -825,10 +825,11 @@ impl<'e> Txn<'e> {
         t: TableId,
         pk: ColumnId,
         key: &Value,
+        encoded: &Key,
     ) -> Result<Option<(RowId, Row)>> {
         let conform = self.conformer(t)?;
         let committed = authority
-            .get_by_key(self.snapshot.read_ts, key)?
+            .get_by_key(self.snapshot.read_ts, encoded)?
             .filter(|(id, _)| !self.writes.contains_key(&(t, *id)))
             .map(|(id, row)| (id, conform.row(row)));
         let own = self
@@ -871,15 +872,18 @@ impl<'e> Txn<'e> {
 
     /// The overlaid row with this primary key.
     fn get_by_pk_unguarded(&self, t: TableId, key: &Value) -> Result<Option<(RowId, Row)>> {
-        let (pk, authority) = self.resolve(t, |def| {
+        let ((pk, encoded), authority) = self.resolve(t, |def| {
             if !def.columns[def.key_column().index()].data_type.admits(key) {
                 return Err(Error::TypeMismatch {
                     column: def.key_column(),
                 });
             }
-            Ok(def.key_column())
+            Ok((
+                def.key_column(),
+                Key::encode(def, std::slice::from_ref(key))?,
+            ))
         })?;
-        self.overlaid_by_key(&*authority.reader, t, pk, key)
+        self.overlaid_by_key(&*authority.reader, t, pk, key, &encoded)
     }
 
     /// The overlaid view of a table, in `RowId` order.
@@ -892,9 +896,15 @@ impl<'e> Txn<'e> {
     /// The overlaid rows with key in `range`, in key order (Phase 3): catalog check, bound types,
     /// then an empty range returns no rows.
     fn scan_range_unguarded(&self, t: TableId, range: &KeyRange) -> Result<Vec<(RowId, Row)>> {
-        let (pk, authority) = self.resolve(t, |def| {
+        let ((pk, encoded), authority) = self.resolve(t, |def| {
             range.validate(def)?;
-            Ok(def.key_column().index())
+            // Phase 22 items 7b2–7d: the value range as a range of encoded keys.
+            let encoded = nexdb_core::EncodedKeyRange::from_values(
+                def,
+                range.lower.as_ref().map(std::slice::from_ref),
+                range.upper.as_ref().map(std::slice::from_ref),
+            )?;
+            Ok((def.key_column().index(), encoded))
         })?;
         if range.is_empty() {
             return Ok(Vec::new());
@@ -902,7 +912,7 @@ impl<'e> Txn<'e> {
         // Phase 21: the table's key-range cursor, collected.
         let mut cursor = authority.reader.key_range(
             self.snapshot.read_ts,
-            range,
+            &encoded,
             crate::table::Projection::Rows,
         )?;
         let mut found = Vec::new();
@@ -944,15 +954,15 @@ impl<'e> Txn<'e> {
     /// The checks of [`Txn::insert`]: catalog, row, then uniqueness at the snapshot through
     /// `key_owner` (ADR 0017) and the own writes.
     fn insert_check(&self, t: TableId, row: &Row) -> Result<Arc<Table>> {
-        let (pk, authority) = self.resolve(t, |def| {
+        let ((pk, encoded), authority) = self.resolve(t, |def| {
             def.check_row(row)?;
-            Ok(def.key_column())
+            Ok((def.key_column(), def.key_of(row)))
         })?;
         // slot: primary key
         let key = &row.values()[pk.index()];
         let committed = authority
             .reader
-            .key_owner(self.snapshot.read_ts, key)?
+            .key_owner(self.snapshot.read_ts, &encoded)?
             .filter(|id| !self.writes.contains_key(&(t, *id)))
             .filter(|_| !self.engine.config.test.break_uniqueness);
         let own = self
@@ -1110,15 +1120,8 @@ impl<'e> Txn<'e> {
             .map(|(((t, _), _), key)| (*t, key))
             .collect();
         for (t, key) in inserted {
-            // Phase 22 items 7b1–7b2: the probe still takes the key's value.
-            let def = self
-                .catalog
-                .catalog
-                .table_def(self.snapshot.catalog_version, t)
-                .expect("validated table");
-            let value = def.key_value_of(key);
             // probe: the debug cross-check against P0 (Phase 8 spec)
-            match authorities[&t].probe.key_changed_after(&value, read_ts) {
+            match authorities[&t].probe.key_changed_after(key, read_ts) {
                 None => {
                     verdict.p0 = None;
                     return verdict;
