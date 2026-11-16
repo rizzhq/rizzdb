@@ -42,6 +42,14 @@ fn eshop_runs_every_operation_and_loses_no_stock_update() {
         .1;
     assert!(checkout.count > checkout.skipped, "some checkout committed");
     assert_eq!(eshop::check_stock(&engine, &shop, first_order), 1_000);
+    // Phase 22 exit 5: checkout and price_stock need no emulation.
+    assert!(
+        eshop::EMULATIONS
+            .iter()
+            .all(|(op, _)| *op != "checkout" && *op != "price_stock"),
+        "{:?}",
+        eshop::EMULATIONS
+    );
 }
 
 #[test]
