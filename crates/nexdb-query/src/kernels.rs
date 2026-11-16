@@ -7,7 +7,7 @@ use nexdb_core::query::{BoundExpr, CmpOp};
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hash, Hasher};
 
-use nexdb_core::{Batch, Column, ColumnId, ColumnVec, Value};
+use nexdb_core::{Batch, Column, ColumnId, ColumnVec, Physical, Value};
 
 /// Three-valued truth: `None` is SQL NULL.
 pub(crate) type Tri = Option<bool>;
@@ -68,9 +68,14 @@ fn cmp_typed(col: &Column, op: CmpOp, lit: &Value) -> Option<Vec<Tri>> {
             .map(|(x, ok)| ok.then(|| op.holds(f(x))))
             .collect()
     }
+    // An `I64` column (`Int64`, `Decimal`, `Date`, `Timestamp`) compares its integers: the
+    // binder checked that the literal's type is comparable with the column's (ADR 0026: a
+    // decimal at the column's scale), so physical order is the logical order.
+    if let (ColumnVec::Int64(v), Physical::I64(x)) = (&col.data, lit.physical()) {
+        return Some(map(v, &col.validity, |a| a.cmp(&x), op));
+    }
     Some(match (&col.data, lit) {
         (_, Value::Null) => vec![None; col.len()],
-        (ColumnVec::Int64(v), Value::Int64(x)) => map(v, &col.validity, |a| a.cmp(x), op),
         (ColumnVec::Float64(v), Value::Float64(x)) => map(v, &col.validity, |a| a.cmp(x), op),
         (ColumnVec::Text(v), Value::Text(x)) => {
             map(v, &col.validity, |a| a.as_ref().cmp(x.as_ref()), op)

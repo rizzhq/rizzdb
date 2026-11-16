@@ -7,7 +7,8 @@ use std::collections::BTreeMap;
 
 use nexdb_core::query::{AccessPath, AggFunc, BoundQuery, Order, Query, ResultSet};
 use nexdb_core::{
-    Batch, Column, ColumnVec, DataType, Error, F64, Result, ResultBatch, Row, RowId, Value,
+    Batch, Column, ColumnVec, DataType, Error, F64, PhysicalType, Result, ResultBatch, Row, RowId,
+    Value,
 };
 
 use crate::kernels::{Layout, Sums, accumulate, cmp_slots, group, select};
@@ -329,21 +330,27 @@ impl<'q> Aggregator<'q> {
                         AggFunc::Count => {
                             int_column(sums.iter().map(|s| s.non_null).collect(), vec![true; n])
                         }
-                        AggFunc::Sum if agg.input == DataType::Int64 => {
-                            let mut values = Vec::with_capacity(n);
+                        // ADR 0026 decision 5: an `I64` input (`Int64`, `Decimal`) sums its
+                        // integers exactly in `i128`; the type finishes the result.
+                        AggFunc::Sum if agg.input.physical() == PhysicalType::I64 => {
+                            let mut col = Column::with_capacity(out_type, n);
                             for s in sums {
-                                values.push(if s.non_null == 0 {
-                                    0
+                                col.push(&if s.non_null == 0 {
+                                    Value::Null
                                 } else {
-                                    i64::try_from(s.int).map_err(|_| Error::NumericOverflow)?
+                                    agg.input.sum_finish(s.int)?
                                 });
                             }
-                            int_column(values, some)
+                            col
                         }
                         AggFunc::Sum => float_column(sums.iter().map(|s| s.float), some),
-                        #[allow(clippy::cast_precision_loss)] // ADR 0010: one rounding each
-                        AggFunc::Avg if agg.input == DataType::Int64 => float_column(
-                            sums.iter().map(|s| s.int as f64 / s.non_null.max(1) as f64),
+                        // ADR 0010: one rounding of the exact sum (and, for a decimal, the
+                        // scale's power of ten).
+                        AggFunc::Avg if agg.input.physical() == PhysicalType::I64 => float_column(
+                            sums.iter().map(|s| {
+                                agg.input
+                                    .avg_finish(s.int, s.non_null.max(1).unsigned_abs())
+                            }),
                             some,
                         ),
                         #[allow(clippy::cast_precision_loss)]

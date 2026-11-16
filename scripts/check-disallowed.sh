@@ -107,3 +107,79 @@ if [ -n "$probe_violations" ]; then
   exit 1
 fi
 echo "check-disallowed: probe uses ok (fixture: $fixture_hits/$fixture_expected flagged)"
+
+# Phase 22 (exit 4, ADR 0026 decision 3): one type-dispatch point. Outside
+# `nexdb-core/src/types.rs` and `nexdb-core/src/value.rs` (the definitions) and the codec's
+# value and data-type tag functions (`put_value`, `get_value`, `skip_value`, `value_len`,
+# `put_data_type`, `get_data_type` in `nexdb-log/src/codec.rs`), no code under `crates/*/src`
+# (`crates/nexdb-bench` excepted: its workloads define schemas and literals as data) names a
+# `Decimal`, `Date` or `Timestamp` variant of `Value`, `DataType` or `TypeKind`: in
+# `Type::Variant` or `Self::Variant` form, through a glob import of those enums or a braced
+# import naming the variant. Comments are not code. Test code is exempt as in the slot check
+# (test files and an inline `#[cfg(test)]` / `#[cfg(all(test, …))]` module, to the end of the
+# file). The fixture proves that the check fires: it must report exactly its lines marked
+# `// VIOLATION:`.
+dispatch_uses() {
+  awk -v exempt_fns="$1" '
+    function braces(line,   o, c) {
+      o = gsub(/\{/, "{", line); c = gsub(/\}/, "}", line); return o - c
+    }
+    FNR == 1 { done = 0; cfg = 0; skip = 0; inbrace = 0 }
+    done { next }
+    skip { depth += braces($0); if (depth <= 0) skip = 0; next }
+    cfg && /^#\[/ { next }
+    cfg && /^(pub(\(crate\))? )?mod [a-z_0-9]+ \{/ { done = 1; next }
+    { cfg = 0 }
+    /^#\[cfg\((all\()?test/ { cfg = 1; next }
+    exempt_fns != "" && $0 ~ ("^[ \t]*(pub(\\(crate\\))? )?fn (" exempt_fns ")[^A-Za-z0-9_]") {
+      depth = braces($0); if (depth > 0) skip = 1; next
+    }
+    {
+      code = $0
+      sub(/\/\/.*/, "", code)
+      if (inbrace) { # a braced import of the enums over several lines
+        if (code ~ /(^|[^A-Za-z0-9_])(Decimal|Date|Timestamp)([^A-Za-z0-9_]|$)/)
+          print FILENAME ":" FNR ": " $0
+        if (code ~ /\}/) inbrace = 0
+        next
+      }
+      if (code ~ /(Value|DataType|TypeKind|Self)::(Decimal|Date|Timestamp)([^A-Za-z0-9_]|$)/ ||
+          code ~ /(Value|DataType|TypeKind)::\*/ ||
+          code ~ /(Value|DataType|TypeKind)::\{([^}]*[^A-Za-z0-9_}])?(Decimal|Date|Timestamp)([^A-Za-z0-9_]|$)/)
+        print FILENAME ":" FNR ": " $0
+      if (code ~ /(Value|DataType|TypeKind)::\{[^}]*$/) inbrace = 1
+    }
+  ' "${@:2}"
+}
+codec_fns='put_value|get_value|skip_value|value_len|put_data_type|get_data_type'
+dispatch_fixture="$root/tests/fixtures/dispatch/types.rs"
+fixture_expected=$(grep -c '// VIOLATION:' "$dispatch_fixture")
+fixture_report=$(dispatch_uses "$codec_fns" "$dispatch_fixture")
+fixture_all=$(grep -c . <<<"$fixture_report")
+fixture_hits=$(grep -c '// VIOLATION:' <<<"$fixture_report")
+if [ "$fixture_expected" -eq 0 ] || [ "$fixture_hits" -ne "$fixture_expected" ] ||
+  [ "$fixture_all" -ne "$fixture_expected" ]; then
+  echo "check-disallowed: the dispatch check reported $fixture_all fixture lines ($fixture_hits marked), expected the $fixture_expected '// VIOLATION:' lines:" >&2
+  echo "$fixture_report" >&2
+  exit 1
+fi
+mapfile -d '' dispatch_files < <(
+  find "$root"/crates/*/src -name '*.rs' ! -name '*tests.rs' ! -name '*_loom.rs' \
+    ! -path "$root/crates/nexdb-bench/*" ! -path "$root/crates/nexdb-core/src/types.rs" \
+    ! -path "$root/crates/nexdb-core/src/value.rs" ! -path "$root/crates/nexdb-log/src/codec.rs" \
+    -print0
+)
+if [ "${#dispatch_files[@]}" -eq 0 ]; then
+  echo "check-disallowed: no source files found for the dispatch check" >&2
+  exit 1
+fi
+dispatch_violations=$(
+  dispatch_uses "" "${dispatch_files[@]}"
+  dispatch_uses "$codec_fns" "$root/crates/nexdb-log/src/codec.rs"
+)
+if [ -n "$dispatch_violations" ]; then
+  echo "check-disallowed: Decimal, Date or Timestamp variants named outside the dispatch point (ADR 0026):" >&2
+  echo "$dispatch_violations" >&2
+  exit 1
+fi
+echo "check-disallowed: type dispatch ok (fixture: $fixture_hits/$fixture_expected flagged)"
