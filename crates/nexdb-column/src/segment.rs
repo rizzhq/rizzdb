@@ -14,7 +14,8 @@ use std::ops::Bound;
 use std::sync::Arc;
 
 use nexdb_core::{
-    Column, ColumnVec, DataType, Dict, F64, Json, RowId, Timestamp, Value, ValueRange,
+    Column, ColumnVec, DataType, Dict, F64, Json, Physical, PhysicalType, RowId, Timestamp, Value,
+    ValueRange,
 };
 
 /// Default rows per block.
@@ -247,14 +248,11 @@ impl Segment {
         rows: usize,
         distinct: &[usize],
     ) -> usize {
-        let slot = |t: &DataType| match t {
-            DataType::Int64 | DataType::Float64 => 8,
-            DataType::Text => std::mem::size_of::<u32>(),
-            DataType::Bool => 1,
-            DataType::Json => std::mem::size_of::<Json>(),
-            DataType::Decimal { .. } | DataType::Date | DataType::Timestamp => unreachable!(
-                "phase-22/5: Decimal, Date and Timestamp columns are refused by the schema gate"
-            ),
+        let slot = |t: &DataType| match t.physical() {
+            PhysicalType::I64 | PhysicalType::F64 => 8,
+            PhysicalType::Text => std::mem::size_of::<u32>(),
+            PhysicalType::Bool => 1,
+            PhysicalType::Json => std::mem::size_of::<Json>(),
         };
         let open = block_rows * (24 + types.iter().map(|t| 2 * (slot(t) + 1)).sum::<usize>());
         let blocks = 2 * rows.div_ceil(block_rows) * std::mem::size_of::<Block>();
@@ -364,9 +362,10 @@ impl Segment {
             return Value::Null;
         }
         match &col.data {
-            BlockData::Int64(base, packed) => {
-                Value::Int64((i128::from(*base) + i128::from(packed.get(j))) as i64)
-            }
+            BlockData::Int64(base, packed) => Value::from_physical(
+                self.types[c],
+                Physical::I64((i128::from(*base) + i128::from(packed.get(j))) as i64),
+            ),
             BlockData::Text(codes) => {
                 let dict = self.dicts[c]
                     .as_ref()
@@ -593,7 +592,7 @@ impl Segment {
     /// column's type).
     pub fn prepare_filter<'a>(&self, c: usize, range: &'a ValueRange) -> BlockFilter<'a> {
         let kind = match (self.types[c], &self.dicts[c]) {
-            (DataType::Int64, _) => int_bounds(range)
+            (t, _) if t.physical() == PhysicalType::I64 => int_bounds(range)
                 .map_or(FilterKind::Values, |(lo, hi)| FilterKind::Int64 { lo, hi }),
             (DataType::Text, Some(dict)) => text_codes(dict, range),
             _ => FilterKind::Values,
@@ -651,15 +650,12 @@ struct PendingColumn {
 
 impl PendingColumn {
     fn new(t: DataType, rows: usize) -> Self {
-        let values = match t {
-            DataType::Int64 => Pending::Int64(Vec::with_capacity(rows)),
-            DataType::Text => Pending::Text(Vec::with_capacity(rows)),
-            DataType::Float64 => Pending::Float64(Vec::with_capacity(rows)),
-            DataType::Bool => Pending::Bool(Vec::with_capacity(rows)),
-            DataType::Json => Pending::Json(Vec::with_capacity(rows)),
-            DataType::Decimal { .. } | DataType::Date | DataType::Timestamp => unreachable!(
-                "phase-22/5: Decimal, Date and Timestamp columns are refused by the schema gate"
-            ),
+        let values = match t.physical() {
+            PhysicalType::I64 => Pending::Int64(Vec::with_capacity(rows)),
+            PhysicalType::Text => Pending::Text(Vec::with_capacity(rows)),
+            PhysicalType::F64 => Pending::Float64(Vec::with_capacity(rows)),
+            PhysicalType::Bool => Pending::Bool(Vec::with_capacity(rows)),
+            PhysicalType::Json => Pending::Json(Vec::with_capacity(rows)),
         };
         Self {
             values,
@@ -728,7 +724,10 @@ impl BlockEncoder {
         for (c, (col, v)) in self.pending.iter_mut().zip(values).enumerate() {
             let mut key: Option<Arc<str>> = None;
             match (&mut col.values, v) {
-                (Pending::Int64(p), Value::Int64(x)) => p.push(*x),
+                (Pending::Int64(p), v) if v != &Value::Null => match v.physical() {
+                    Physical::I64(x) => p.push(x),
+                    _ => unreachable!("{v:?} in an I64 column"),
+                },
                 (Pending::Text(p), Value::Text(s)) => {
                     let (code, k) = text(c, s);
                     p.push(code);
@@ -775,8 +774,8 @@ impl BlockEncoder {
             let validity = take(&mut col.validity);
             let data = match &mut col.values {
                 Pending::Int64(p) => {
-                    let base = match col.min {
-                        Some(Value::Int64(m)) => m,
+                    let base = match col.min.as_ref().map(Value::physical) {
+                        Some(Physical::I64(m)) => m,
                         _ => 0,
                     };
                     self.scratch.clear();
@@ -964,19 +963,23 @@ impl SegmentBuilder {
     }
 }
 
-/// Inclusive `i128` bounds of an `Int64` range (`None` if a bound has another type).
+/// Inclusive `i128` bounds of a range over an `I64` column, on the physical integers (`None`
+/// if a bound has another physical type; the range has the column's type, so physical order
+/// is its order).
 fn int_bounds(range: &ValueRange) -> Option<(i128, i128)> {
+    let int = |v: &Value| match v.physical() {
+        Physical::I64(x) => Some(i128::from(x)),
+        _ => None,
+    };
     let lo = match &range.lower {
         Bound::Unbounded => i128::MIN,
-        Bound::Included(Value::Int64(x)) => i128::from(*x),
-        Bound::Excluded(Value::Int64(x)) => i128::from(*x) + 1,
-        _ => return None,
+        Bound::Included(v) => int(v)?,
+        Bound::Excluded(v) => int(v)? + 1,
     };
     let hi = match &range.upper {
         Bound::Unbounded => i128::MAX,
-        Bound::Included(Value::Int64(x)) => i128::from(*x),
-        Bound::Excluded(Value::Int64(x)) => i128::from(*x) - 1,
-        _ => return None,
+        Bound::Included(v) => int(v)?,
+        Bound::Excluded(v) => int(v)? - 1,
     };
     Some((lo, hi))
 }
@@ -1026,6 +1029,34 @@ enum FilterKind {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    /// Values of `Decimal`, `Date` and `Timestamp` columns: the limits and small values (the
+    /// delta store and memtable tests use these types; Phase 22 item 5a).
+    pub(crate) fn new_type_value(t: DataType) -> BoxedStrategy<Value> {
+        match t {
+            DataType::Decimal { precision, scale } => {
+                let max = 10i64.pow(u32::from(precision)) - 1;
+                prop_oneof![-max..=max, Just(max), Just(-max), -3i64..3]
+                    .prop_map(move |u| Value::decimal(u, scale).unwrap())
+                    .boxed()
+            }
+            DataType::Date => prop_oneof![
+                Just(nexdb_core::Date::MIN.days()),
+                Just(nexdb_core::Date::MAX.days()),
+                -3i32..3
+            ]
+            .prop_map(|d| Value::date_days(d).unwrap())
+            .boxed(),
+            DataType::Timestamp => prop_oneof![
+                Just(nexdb_core::TimestampMicros::MIN.micros()),
+                Just(nexdb_core::TimestampMicros::MAX.micros()),
+                -3i64..3
+            ]
+            .prop_map(|us| Value::timestamp_micros(us).unwrap())
+            .boxed(),
+            t => unreachable!("{t:?} is a P0 type"),
+        }
+    }
+
     use super::*;
     use nexdb_core::{ColumnId, ValueRange};
     use proptest::prelude::*;
@@ -1052,11 +1083,7 @@ pub(crate) mod tests {
             DataType::Json => prop_oneof![Just("1"), Just("[true]"), Just("{\"a\":null}")]
                 .prop_map(|j| Value::Json(Json::parse(j).unwrap()))
                 .boxed(),
-            nexdb_core::DataType::Decimal { .. }
-            | nexdb_core::DataType::Date
-            | nexdb_core::DataType::Timestamp => unreachable!(
-                "phase-22/5: Decimal, Date and Timestamp columns are refused by the schema gate"
-            ),
+            t => new_type_value(t),
         };
         prop_oneof![1 => Just(Value::Null), 5 => v].boxed()
     }

@@ -13,7 +13,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use nexdb_core::{DataType, F64, Json, RowId, Timestamp, Value};
+use nexdb_core::{DataType, F64, Json, Physical, PhysicalType, RowId, Timestamp, Value};
 
 use crate::runs::{MergedRun, RunEntry, SortedRun};
 use crate::segment::Segment;
@@ -498,20 +498,17 @@ impl DeltaWriter {
         scratch.clear();
         if put {
             for c in 0..self.types.len() {
-                let raw = from.raw(c, i).map(|raw| match self.types[c] {
-                    DataType::Text => {
+                let raw = from.raw(c, i).map(|raw| match self.types[c].physical() {
+                    PhysicalType::Text => {
                         let s = from.text(c, raw);
                         self.text_code(c, &s)
                     }
-                    DataType::Json => {
+                    PhysicalType::Json => {
                         let j = from.json_value(raw);
                         self.value_bytes += j.as_str().len();
                         self.json.push(j) as u64
                     }
-                    DataType::Int64 | DataType::Float64 | DataType::Bool => raw,
-                    DataType::Decimal { .. } | DataType::Date | DataType::Timestamp => {
-                        unreachable!("phase-22/5: Decimal, Date and Timestamp columns are refused by the schema gate")
-                    }
+                    PhysicalType::I64 | PhysicalType::F64 | PhysicalType::Bool => raw,
                 });
                 scratch.push(raw);
             }
@@ -520,16 +517,24 @@ impl DeltaWriter {
         self.scratch = scratch;
     }
 
-    /// The raw value of `v` in column `c`.
+    /// The raw value of `v` in column `c` (the physical value: the integer of every `I64`
+    /// type, ADR 0026).
     fn encode(&mut self, c: usize, v: &Value) -> Option<u64> {
-        match (self.types[c], v) {
-            (_, Value::Null) => None,
+        let t = self.types[c];
+        debug_assert!(*v == Value::Null || t.admits(v), "{v:?} in a {t:?} column");
+        match (t.physical(), v.physical()) {
+            (_, Physical::Null) => None,
             // Two's complement: the reader casts back.
-            (DataType::Int64, Value::Int64(x)) => Some(*x as u64),
-            (DataType::Float64, Value::Float64(x)) => Some(x.get().to_bits()),
-            (DataType::Bool, Value::Bool(x)) => Some(u64::from(*x)),
-            (DataType::Text, Value::Text(s)) => Some(self.text_code(c, s)),
-            (DataType::Json, Value::Json(j)) => {
+            (PhysicalType::I64, Physical::I64(x)) => Some(x as u64),
+            (PhysicalType::F64, Physical::F64(x)) => Some(x.get().to_bits()),
+            (PhysicalType::Bool, Physical::Bool(x)) => Some(u64::from(x)),
+            (PhysicalType::Text, Physical::Text(_)) => {
+                let Value::Text(s) = v else {
+                    unreachable!("physical text is a text value")
+                };
+                Some(self.text_code(c, s))
+            }
+            (PhysicalType::Json, Physical::Json(j)) => {
                 self.value_bytes += j.as_str().len();
                 Some(self.json.push(j.clone()) as u64)
             }

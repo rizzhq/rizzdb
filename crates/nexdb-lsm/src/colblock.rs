@@ -17,16 +17,19 @@
 //! | Trailer | `crc: u32` over everything before it |
 //!
 //! FOR: `base: u64 | width: u8 | ⌈count × width / 8⌉` bytes of `value − base`, `base` the
-//! minimum and `width` minimal; zero values: base 0, width 0, no bytes. Int64 values are
-//! FOR-encoded as `v XOR 2^63` (order-preserving), so `base` is the biased minimum. Encodings:
-//! Int64 FOR (1), Float64 plain canonical (2), Bool bitmap (3), Text and Json dictionary (4: `k:
+//! minimum and `width` minimal; zero values: base 0, width 0, no bytes. The integers of `I64`
+//! types (`Int64`; `Decimal` units, `Date` days and `Timestamp` microseconds, ADR 0026) are
+//! FOR-encoded as `v XOR 2^63` (order-preserving), so `base` is the biased minimum; each must be
+//! a value of its column's type (C9). Encodings: `I64` FOR (1), Float64 plain canonical (2), Bool bitmap (3), Text and Json dictionary (4: `k:
 //! u32 | k × (len: u32, bytes)` sorted, unique, every entry used, then the codes FOR-packed with
 //! base 0) or plain (5: `(len: u32, bytes)` per non-NULL slot); dictionary iff `q > 0` and twice
 //! the distinct values are at most `q`.
 
 use std::sync::Arc;
 
-use nexdb_core::{Column, DataType, F64, Json, Row, Timestamp, TypeKind, Value, ValueRange};
+use nexdb_core::{
+    Column, DataType, F64, Json, Physical, PhysicalType, Row, Timestamp, Value, ValueRange,
+};
 
 /// The format constant bounding a block's entries (13b `MAX_BLOCK_ENTRIES`, rule C2).
 pub const MAX_ENTRIES: usize = crate::run::MAX_BLOCK_ENTRIES;
@@ -228,10 +231,6 @@ fn parse_for<'a>(bytes: &'a [u8], count: usize, what: &str) -> Result<(For<'a>, 
 // ---------------------------------------------------------------------------------------------
 // Values
 
-fn type_of(v: &Value) -> Option<TypeKind> {
-    v.kind()
-}
-
 /// Bytes a value of a Text or Json slot sorts and is stored by.
 fn text_bytes(v: &Value) -> &[u8] {
     match v {
@@ -243,15 +242,12 @@ fn text_bytes(v: &Value) -> &[u8] {
 
 /// Estimated encoded bytes of one value (the builder's size bound).
 fn value_estimate(v: &Value) -> usize {
-    match v {
-        Value::Null => 0,
-        Value::Bool(_) => 1,
-        Value::Int64(_) | Value::Float64(_) => 8,
-        Value::Text(s) => 4 + s.len(),
-        Value::Json(j) => 4 + j.as_str().len(),
-        Value::Decimal(_) | Value::Date(_) | Value::Timestamp(_) => unreachable!(
-            "phase-22/5: Decimal, Date and Timestamp columns are refused by the schema gate"
-        ),
+    match v.physical() {
+        Physical::Null => 0,
+        Physical::Bool(_) => 1,
+        Physical::I64(_) | Physical::F64(_) => 8,
+        Physical::Text(s) => 4 + s.len(),
+        Physical::Json(j) => 4 + j.as_str().len(),
     }
 }
 
@@ -261,7 +257,8 @@ fn value_estimate(v: &Value) -> usize {
 /// A zone bound.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ZoneValue {
-    /// Int64.
+    /// The integer of an `I64` type (`Int64`, decimal units, days, microseconds; ADR 0026:
+    /// physical order is logical order).
     Int(i64),
     /// Float64 (canonical, `F64` order).
     Float(F64),
@@ -301,17 +298,17 @@ impl Zone {
             };
         };
         let max = values.iter().max().expect("non-empty");
-        let (min, max, rounded) = match (min, max) {
-            (Value::Int64(a), Value::Int64(b)) => {
-                (ZoneValue::Int(*a), Some(ZoneValue::Int(*b)), false)
+        let (min, max, rounded) = match (min.physical(), max.physical()) {
+            (Physical::I64(a), Physical::I64(b)) => {
+                (ZoneValue::Int(a), Some(ZoneValue::Int(b)), false)
             }
-            (Value::Float64(a), Value::Float64(b)) => {
-                (ZoneValue::Float(*a), Some(ZoneValue::Float(*b)), false)
+            (Physical::F64(a), Physical::F64(b)) => {
+                (ZoneValue::Float(a), Some(ZoneValue::Float(b)), false)
             }
-            (Value::Bool(a), Value::Bool(b)) => {
-                (ZoneValue::Bool(*a), Some(ZoneValue::Bool(*b)), false)
+            (Physical::Bool(a), Physical::Bool(b)) => {
+                (ZoneValue::Bool(a), Some(ZoneValue::Bool(b)), false)
             }
-            (Value::Text(a), Value::Text(b)) => {
+            (Physical::Text(a), Physical::Text(b)) => {
                 let lo = a.as_bytes();
                 let lo = ZoneValue::Bytes(lo[..lo.len().min(ZONE_TEXT_LEN)].into());
                 let hi = b.as_bytes();
@@ -348,12 +345,14 @@ impl Zone {
         let Some(min) = &self.min else {
             return false; // only NULLs: NULL never matches
         };
+        // The range has the column's type (`ValueRange::validate`), so physical values
+        // compare as logical ones.
         let cmp = |z: &ZoneValue, v: &Value| -> Option<Ordering> {
-            match (z, v) {
-                (ZoneValue::Int(a), Value::Int64(b)) => Some(a.cmp(b)),
-                (ZoneValue::Float(a), Value::Float64(b)) => Some(a.cmp(b)),
-                (ZoneValue::Bool(a), Value::Bool(b)) => Some(a.cmp(b)),
-                (ZoneValue::Bytes(a), Value::Text(b)) => Some((**a).cmp(b.as_bytes())),
+            match (z, v.physical()) {
+                (ZoneValue::Int(a), Physical::I64(b)) => Some(a.cmp(&b)),
+                (ZoneValue::Float(a), Physical::F64(b)) => Some(a.cmp(&b)),
+                (ZoneValue::Bool(a), Physical::Bool(b)) => Some(a.cmp(&b)),
+                (ZoneValue::Bytes(a), Physical::Text(b)) => Some((**a).cmp(b.as_bytes())),
                 _ => None,
             }
         };
@@ -423,7 +422,7 @@ impl Zone {
         if flags & !(ZF_VALUES | ZF_ROUNDED | ZF_UNBOUNDED) != 0 {
             return Err(format!("C11: zone flags {flags:#x}"));
         }
-        let text = t == DataType::Text;
+        let text = t.physical() == PhysicalType::Text;
         if (!text && flags & (ZF_ROUNDED | ZF_UNBOUNDED) != 0)
             || flags & (ZF_ROUNDED | ZF_UNBOUNDED) == (ZF_ROUNDED | ZF_UNBOUNDED)
             || (flags & ZF_VALUES == 0 && flags != 0)
@@ -439,11 +438,15 @@ impl Zone {
             });
         }
         let value = |at: &mut usize| -> Result<ZoneValue, String> {
-            Ok(match t {
-                DataType::Int64 => {
-                    ZoneValue::Int(i64::from_le_bytes(take(at, 8)?.try_into().expect("8")))
+            Ok(match t.physical() {
+                PhysicalType::I64 => {
+                    let i = i64::from_le_bytes(take(at, 8)?.try_into().expect("8"));
+                    if Value::try_from_physical(t, Physical::I64(i)).is_none() {
+                        return Err(format!("C11: zone value {i} is not a {t:?}"));
+                    }
+                    ZoneValue::Int(i)
                 }
-                DataType::Float64 => {
+                PhysicalType::F64 => {
                     let bits = u64::from_le_bytes(take(at, 8)?.try_into().expect("8"));
                     let f = F64::new(f64::from_bits(bits));
                     if f.get().to_bits() != bits {
@@ -451,22 +454,19 @@ impl Zone {
                     }
                     ZoneValue::Float(f)
                 }
-                DataType::Bool => match take(at, 1)?[0] {
+                PhysicalType::Bool => match take(at, 1)?[0] {
                     0 => ZoneValue::Bool(false),
                     1 => ZoneValue::Bool(true),
                     b => return Err(format!("C11: zone bool {b}")),
                 },
-                DataType::Text => {
+                PhysicalType::Text => {
                     let len = usize::from(take(at, 1)?[0]);
                     if len > ZONE_TEXT_LEN {
                         return Err(format!("C11: zone text length {len}"));
                     }
                     ZoneValue::Bytes(take(at, len)?.into())
                 }
-                DataType::Json => unreachable!("Json is not zoned"),
-                DataType::Decimal { .. } | DataType::Date | DataType::Timestamp => unreachable!(
-                    "phase-22/5: Decimal, Date and Timestamp columns are refused by the schema gate"
-                ),
+                PhysicalType::Json => unreachable!("Json is not zoned"),
             })
         };
         let min = value(at)?;
@@ -493,7 +493,7 @@ fn round_up(prefix: &[u8]) -> Option<Vec<u8>> {
 
 /// Whether column type `t` has zone maps (every type but Json).
 pub fn zoned(t: DataType) -> bool {
-    t != DataType::Json
+    t.physical() != PhysicalType::Json
 }
 
 /// Encodes one block's zone entry: `s: u16` then a [`Zone`] per zoned slot of the block's
@@ -602,7 +602,8 @@ impl ColumnBlockBuilder {
 
     /// Appends an entry (in entry order: sequence ascending, then ts descending; the caller's
     /// order is checked by the run writer). A put's row must type-check against the specs:
-    /// its width, each value's type, no NULL in a NOT NULL column.
+    /// its width, each value admitted by its column's type (`DataType::admits`: a decimal's
+    /// scale and precision included), no NULL in a NOT NULL column.
     ///
     /// # Errors
     ///
@@ -620,12 +621,13 @@ impl ColumnBlockBuilder {
             }
             self.s = Some(values.len());
             for (i, (v, spec)) in values.iter().zip(self.specs.iter()).enumerate() {
-                match type_of(v) {
-                    None if !spec.nullable => {
+                match v {
+                    Value::Null if !spec.nullable => {
                         return Err(format!("NULL in NOT NULL column {i}"));
                     }
-                    Some(t) if t != spec.data_type.kind() => {
-                        return Err(format!("{t:?} value in {:?} column {i}", spec.data_type));
+                    Value::Null => {}
+                    v if !spec.data_type.admits(v) => {
+                        return Err(format!("{v:?} in {:?} column {i}", spec.data_type));
                     }
                     _ => {}
                 }
@@ -710,11 +712,11 @@ impl ColumnBlockBuilder {
 
 /// Encodes one slot: encoding byte, validity, data (canonical choice, C7).
 fn encode_slot(t: DataType, slot: &[Value], present: &[&Value], out: &mut Vec<u8>) {
-    match t {
-        DataType::Int64 => out.push(ENC_FOR),
-        DataType::Float64 => out.push(ENC_FLOAT),
-        DataType::Bool => out.push(ENC_BOOL),
-        DataType::Text | DataType::Json => {
+    match t.physical() {
+        PhysicalType::I64 => out.push(ENC_FOR),
+        PhysicalType::F64 => out.push(ENC_FLOAT),
+        PhysicalType::Bool => out.push(ENC_BOOL),
+        PhysicalType::Text | PhysicalType::Json => {
             let mut distinct: Vec<&[u8]> = present.iter().map(|v| text_bytes(v)).collect();
             distinct.sort_unstable();
             distinct.dedup();
@@ -742,33 +744,32 @@ fn encode_slot(t: DataType, slot: &[Value], present: &[&Value], out: &mut Vec<u8
             }
             return;
         }
-        DataType::Decimal { .. } | DataType::Date | DataType::Timestamp => unreachable!(
-            "phase-22/5: Decimal, Date and Timestamp columns are refused by the schema gate"
-        ),
     }
     put_bitmap(slot.iter().map(|v| *v != Value::Null), out);
-    match t {
-        DataType::Int64 => {
+    match t.physical() {
+        PhysicalType::I64 => {
             let vals: Vec<u64> = present
                 .iter()
-                .map(|v| match v {
-                    Value::Int64(i) => *i as u64 ^ (1 << 63), // order-preserving bias
+                .map(|v| match v.physical() {
+                    Physical::I64(i) => i as u64 ^ (1 << 63), // order-preserving bias
                     _ => unreachable!(),
                 })
                 .collect();
             put_for(&vals, out);
         }
-        DataType::Float64 => {
+        PhysicalType::F64 => {
             for v in present {
-                let Value::Float64(f) = v else { unreachable!() };
+                let Physical::F64(f) = v.physical() else {
+                    unreachable!()
+                };
                 out.extend_from_slice(&f.get().to_bits().to_le_bytes());
             }
         }
-        DataType::Bool => put_bitmap(present.iter().map(|v| matches!(v, Value::Bool(true))), out),
-        DataType::Text | DataType::Json => unreachable!("handled above"),
-        DataType::Decimal { .. } | DataType::Date | DataType::Timestamp => unreachable!(
-            "phase-22/5: Decimal, Date and Timestamp columns are refused by the schema gate"
+        PhysicalType::Bool => put_bitmap(
+            present.iter().map(|v| v.physical() == Physical::Bool(true)),
+            out,
         ),
+        PhysicalType::Text | PhysicalType::Json => unreachable!("handled above"),
     }
 }
 
@@ -958,14 +959,11 @@ impl RawColumnBlock {
         let Some((&enc, rest)) = bytes.split_first() else {
             return Err(what("C7: encoding byte missing".into()));
         };
-        let valid_ok = match spec.data_type {
-            DataType::Int64 => enc == ENC_FOR,
-            DataType::Float64 => enc == ENC_FLOAT,
-            DataType::Bool => enc == ENC_BOOL,
-            DataType::Text | DataType::Json => enc == ENC_DICT || enc == ENC_PLAIN,
-            DataType::Decimal { .. } | DataType::Date | DataType::Timestamp => unreachable!(
-                "phase-22/5: Decimal, Date and Timestamp columns are refused by the schema gate"
-            ),
+        let valid_ok = match spec.data_type.physical() {
+            PhysicalType::I64 => enc == ENC_FOR,
+            PhysicalType::F64 => enc == ENC_FLOAT,
+            PhysicalType::Bool => enc == ENC_BOOL,
+            PhysicalType::Text | PhysicalType::Json => enc == ENC_DICT || enc == ENC_PLAIN,
         };
         if !valid_ok {
             return Err(what(format!("C7: encoding {enc} for {:?}", spec.data_type)));
@@ -1011,9 +1009,15 @@ impl RawColumnBlock {
         let consumed = match enc {
             ENC_FOR => {
                 let (f, used) = parse_for(data, q, "Int64")?;
-                if collect {
+                // C9: every integer is a value of the column's type (any `i64` is an `Int64`;
+                // decimals, dates and timestamps are range-checked, so `value` is infallible).
+                let t = spec.data_type;
+                if collect || t != DataType::Int64 {
                     for i in 0..q {
-                        push(Value::Int64((f.get(i) ^ (1 << 63)) as i64));
+                        let p = Physical::I64((f.get(i) ^ (1 << 63)) as i64);
+                        let v = Value::try_from_physical(t, p)
+                            .ok_or_else(|| what(format!("C9: {p:?} is not a {t:?}")))?;
+                        push(v);
                     }
                 }
                 used
@@ -1150,7 +1154,7 @@ impl RawColumnBlock {
                 let base = u64::from_le_bytes(data[..8].try_into().expect("checked"));
                 let width = data[8];
                 let v = base.wrapping_add(unpack_one(&data[9..], width, r));
-                Value::Int64((v ^ (1 << 63)) as i64)
+                Value::from_physical(index.data_type, Physical::I64((v ^ (1 << 63)) as i64))
             }
             ENC_FLOAT => Value::Float64(F64::new(f64::from_bits(u64::from_le_bytes(
                 data[8 * r..8 * r + 8].try_into().expect("checked"),

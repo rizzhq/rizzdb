@@ -572,3 +572,52 @@ fn scan_projection_columns_subsets() {
         Err(Error::InvalidSchema { .. })
     ));
 }
+
+/// Phase 22 item 5a (ADR 0026 decision 6): projections reject `Decimal`, `Date` and
+/// `Timestamp` columns with `InvalidSchema`; a projection of the table's P0 columns is
+/// accepted.
+#[test]
+fn projections_reject_the_new_types() {
+    let e = Engine::create(Arc::new(SimVfs::new(7)), EngineConfig::default()).unwrap();
+    let mut def = table();
+    for (name, t) in [
+        ("price", DataType::decimal(12, 2).unwrap()),
+        ("day", DataType::Date),
+        ("at", DataType::Timestamp),
+    ] {
+        def.columns.push(ColumnDef {
+            name: name.to_owned(),
+            data_type: t,
+            nullable: true,
+        });
+    }
+    e.create_table(def).unwrap();
+    for c in 3..6 {
+        match e.create_projection("p", T, vec![ColumnId::ZERO, ColumnId::new(c)]) {
+            Err(Error::InvalidSchema { message }) => {
+                assert!(message.contains("projection"), "{message}");
+            }
+            other => panic!("column {c}: {other:?}"),
+        }
+    }
+    let (p, _) = e
+        .create_projection("p", T, vec![ColumnId::ZERO, ColumnId::new(2)])
+        .unwrap();
+    let mut tx = e.begin();
+    tx.insert(
+        T,
+        Row::new(vec![
+            Value::Int64(1),
+            Value::text("a"),
+            Value::float(0.5),
+            Value::decimal(1_250, 2).unwrap(),
+            Value::date_days(3).unwrap(),
+            Value::Null,
+        ]),
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    let rows = e.begin_read_only().scan_projected(p, None).unwrap().rows();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].1, vec![Value::Int64(1), Value::float(0.5)]);
+}

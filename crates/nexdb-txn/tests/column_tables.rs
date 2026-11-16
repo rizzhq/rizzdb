@@ -221,3 +221,113 @@ fn scan_table_columns_overlays_own_writes_on_every_storage() {
         tx.commit().unwrap();
     }
 }
+
+/// Phase 22 item 5a (ADR 0026): `Decimal`, `Date` and `Timestamp` columns and a `Date` primary
+/// key through every storage: rows inserted, updated and deleted, flushed to runs
+/// (column-format for the column-primary table) and checkpointed, then reread after a reopen;
+/// `get_by_pk` and a key range on the `Date` key; `scan_table_columns` with a `Date` filter
+/// (zone maps on the column runs) equals the filtered row scan.
+#[test]
+fn new_types_through_every_storage() {
+    use std::ops::Bound;
+    let def = TableDefInput {
+        name: "lines".to_owned(),
+        columns: vec![
+            ColumnDef {
+                name: "day".to_owned(),
+                data_type: DataType::Date,
+                nullable: false,
+            },
+            ColumnDef {
+                name: "price".to_owned(),
+                data_type: DataType::decimal(12, 2).unwrap(),
+                nullable: false,
+            },
+            ColumnDef {
+                name: "at".to_owned(),
+                data_type: DataType::Timestamp,
+                nullable: true,
+            },
+        ],
+        primary_key: ColumnId::ZERO,
+    };
+    let day = |k: i32| Value::date_days(k - 100).unwrap();
+    let row = |k: i32, cents: i64| {
+        Row::new(vec![
+            day(k),
+            Value::decimal(cents, 2).unwrap(),
+            if k % 5 == 0 {
+                Value::Null
+            } else {
+                Value::timestamp_micros(i64::from(k) * 86_400_000_000 + 1).unwrap()
+            },
+        ])
+    };
+    let mut want: Vec<Row> = (0..200)
+        .map(|k| row(k, i64::from(k) * 125 - 5_000))
+        .collect();
+    want[10] = row(10, 999_999_999_999);
+    want.remove(11);
+    for storage in [RowStorage::Reference, RowStorage::Lsm, RowStorage::Column] {
+        let vfs = SimVfs::new(5);
+        let e = Engine::create(shared(&vfs), config(storage)).unwrap();
+        let (t, _) = e.create_table(def.clone()).unwrap();
+        for chunk in 0..4 {
+            let mut tx = e.begin();
+            for k in chunk * 50..chunk * 50 + 50 {
+                tx.insert(t, row(k, i64::from(k) * 125 - 5_000)).unwrap();
+            }
+            tx.commit().unwrap();
+            e.maintain_storage();
+        }
+        let mut tx = e.begin();
+        let (id, _) = tx.get_by_pk(t, &day(10)).unwrap().unwrap();
+        tx.update(t, id, want[10].clone()).unwrap();
+        let (id, _) = tx.get_by_pk(t, &day(11)).unwrap().unwrap();
+        tx.delete(t, id).unwrap();
+        tx.commit().unwrap();
+        e.maintain_storage();
+        e.checkpoint().unwrap();
+        if storage == RowStorage::Column {
+            assert!(run_formats(&vfs).contains(&1), "a column-format row run");
+        }
+        let check = |e: &Engine| {
+            let tx = e.begin_read_only();
+            let rows: Vec<Row> = tx.scan(t).unwrap().into_iter().map(|(_, r)| r).collect();
+            assert_eq!(rows, want, "{storage:?}");
+            assert_eq!(tx.get_by_pk(t, &day(10)).unwrap().unwrap().1, want[10]);
+            assert!(tx.get_by_pk(t, &day(11)).unwrap().is_none());
+            let range = nexdb_core::KeyRange {
+                lower: Bound::Excluded(day(9)),
+                upper: Bound::Included(day(12)),
+            };
+            let got: Vec<Row> = tx
+                .scan_range(t, &range)
+                .unwrap()
+                .into_iter()
+                .map(|(_, r)| r)
+                .collect();
+            assert_eq!(got, want[10..12].to_vec(), "{storage:?}");
+            let filter = nexdb_core::ValueRange {
+                column: ColumnId::ZERO,
+                lower: Bound::Included(day(150)),
+                upper: Bound::Excluded(day(160)),
+            };
+            let columns = [ColumnId::new(2), ColumnId::new(1)];
+            let got = tx.scan_table_columns(t, &columns, Some(&filter)).unwrap();
+            assert_eq!(got.columns[1].data_type(), def.columns[1].data_type);
+            let expect: Vec<Vec<Value>> = want
+                .iter()
+                .filter(|r| filter.matches(&r.values()[0]))
+                .map(|r| vec![r.values()[2].clone(), r.values()[1].clone()])
+                .collect();
+            let got: Vec<Vec<Value>> = got.rows().into_iter().map(|(_, v)| v).collect();
+            assert_eq!(got, expect, "{storage:?}");
+            assert_eq!(got.len(), 10);
+        };
+        check(&e);
+        drop(e);
+        let e = Engine::open(shared(&vfs), config(storage)).unwrap();
+        check(&e);
+    }
+}

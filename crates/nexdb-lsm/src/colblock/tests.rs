@@ -3,7 +3,9 @@
 use std::ops::Bound;
 use std::sync::Arc;
 
-use nexdb_core::{ColumnId, DataType, F64, Json, Row, Timestamp, Value, ValueRange};
+use nexdb_core::{
+    ColumnId, DataType, Date, F64, Json, Row, Timestamp, TimestampMicros, Value, ValueRange,
+};
 use proptest::prelude::*;
 
 use super::*;
@@ -59,9 +61,40 @@ fn value_of(t: DataType, wide: bool) -> BoxedStrategy<Value> {
         ]
         .prop_map(|s| Value::Json(Json::parse(&s).expect("json")))
         .boxed(),
-        DataType::Decimal { .. } | DataType::Date | DataType::Timestamp => unreachable!(
-            "phase-22/5: Decimal, Date and Timestamp columns are refused by the schema gate"
-        ),
+        DataType::Decimal { precision, scale } => {
+            let max = 10i64.pow(u32::from(precision)) - 1;
+            if wide {
+                prop_oneof![-max..=max, Just(max), Just(-max)].boxed()
+            } else {
+                (-3i64..5).boxed()
+            }
+            .prop_map(move |u| Value::decimal(u, scale).expect("in precision"))
+            .boxed()
+        }
+        DataType::Date => if wide {
+            prop_oneof![
+                Date::MIN.days()..=Date::MAX.days(),
+                Just(Date::MIN.days()),
+                Just(Date::MAX.days())
+            ]
+            .boxed()
+        } else {
+            (-3i32..5).boxed()
+        }
+        .prop_map(|d| Value::date_days(d).expect("in range"))
+        .boxed(),
+        DataType::Timestamp => if wide {
+            prop_oneof![
+                TimestampMicros::MIN.micros()..=TimestampMicros::MAX.micros(),
+                Just(TimestampMicros::MIN.micros()),
+                Just(TimestampMicros::MAX.micros())
+            ]
+            .boxed()
+        } else {
+            (-3i64..5).boxed()
+        }
+        .prop_map(|us| Value::timestamp_micros(us).expect("in range"))
+        .boxed(),
     }
 }
 
@@ -72,6 +105,10 @@ fn data_type() -> impl Strategy<Value = DataType> {
         Just(DataType::Bool),
         Just(DataType::Text),
         Just(DataType::Json),
+        Just(DataType::decimal(12, 2).expect("valid")),
+        Just(DataType::decimal(18, 0).expect("valid")),
+        Just(DataType::Date),
+        Just(DataType::Timestamp),
     ]
 }
 
@@ -186,7 +223,10 @@ proptest! {
     /// Zone maps never exclude a matching value (no false negatives), for every zoned type.
     #[test]
     fn zones_have_no_false_negatives(
-        t in prop_oneof![Just(DataType::Int64), Just(DataType::Float64), Just(DataType::Bool), Just(DataType::Text)],
+        t in prop_oneof![
+            Just(DataType::Int64), Just(DataType::Float64), Just(DataType::Bool), Just(DataType::Text),
+            Just(DataType::decimal(12, 2).expect("valid")), Just(DataType::Date), Just(DataType::Timestamp),
+        ],
         wide in any::<bool>(),
         seed in any::<u64>(),
     ) {
@@ -290,6 +330,72 @@ fn the_builder_rejects_rows_that_do_not_fit() {
         b.push(1, Timestamp::new(1), Some(&Row::new(vec![Value::Int64(1)])))
             .is_ok()
     );
+    // Phase 22 (review of items 1–3, L2): the type check is `DataType::admits`, so a decimal
+    // of another scale or beyond the precision, and an integer in a date column, do not fit.
+    let d = DataType::decimal(4, 2).unwrap();
+    let mut b = ColumnBlockBuilder::new(vec![spec(d, false), spec(DataType::Date, true)].into());
+    let push = |b: &mut ColumnBlockBuilder, a: Value, c: Value| {
+        b.push(1, Timestamp::new(1), Some(&Row::new(vec![a, c])))
+    };
+    let date = Value::date_days(3).unwrap();
+    assert!(push(&mut b, Value::decimal(5, 3).unwrap(), date.clone()).is_err());
+    assert!(push(&mut b, Value::decimal(10_000, 2).unwrap(), date.clone()).is_err());
+    assert!(push(&mut b, Value::decimal(9_999, 2).unwrap(), Value::Int64(3)).is_err());
+    assert!(push(&mut b, Value::decimal(-9_999, 2).unwrap(), date).is_ok());
+}
+
+/// Phase 22 item 5a: the new types are stored as their physical integers (FOR) and decode
+/// back to themselves; an integer outside the column type's range is rejected (C9), so a
+/// checked slot's values are values of the type.
+#[test]
+fn new_types_round_trip_and_out_of_range_integers_are_rejected() {
+    let d = DataType::decimal(3, 1).unwrap();
+    let specs = vec![
+        spec(d, false),
+        spec(DataType::Date, true),
+        spec(DataType::Timestamp, false),
+    ];
+    let rows: Vec<(u64, u64, Option<Row>)> = (0..4)
+        .map(|i| {
+            (
+                i + 1,
+                7,
+                Some(Row::new(vec![
+                    Value::decimal(999 - 600 * (i as i64 % 2), 1).unwrap(),
+                    if i == 2 {
+                        Value::Null
+                    } else {
+                        Value::date_days(-(i as i32)).unwrap()
+                    },
+                    Value::Timestamp(TimestampMicros::MAX),
+                ])),
+            )
+        })
+        .collect();
+    let (bytes, zones) = build(&specs, &rows);
+    let checked = CheckedBlock::check(bytes.clone().into(), &specs, Some(&zones)).expect("valid");
+    for (i, (_, _, row)) in rows.iter().enumerate() {
+        assert_eq!(checked.row(i).as_ref(), row.as_ref());
+    }
+    let raw = RawColumnBlock::parse(bytes.clone().into()).unwrap();
+    let col = raw.decode_column(1, specs[1], Some(&zones[1])).unwrap();
+    assert_eq!(col.data_type(), DataType::Date);
+    assert_eq!(col.get(3), Value::date_days(-3).unwrap());
+    let r = ValueRange {
+        column: ColumnId::new(1),
+        lower: Bound::Included(Value::date_days(1).unwrap()),
+        upper: Bound::Unbounded,
+    };
+    assert!(!zones[1].may_match(&r), "dates 0..=-3 are below day 1");
+    // The same bytes read as a narrower decimal or as dates of a far range fail C9.
+    let narrow = vec![
+        spec(DataType::decimal(2, 1).unwrap(), false),
+        specs[1],
+        specs[2],
+    ];
+    rejected(&narrow, bytes.clone(), "C9");
+    let as_date = vec![specs[0], specs[1], spec(DataType::Date, false)];
+    rejected(&as_date, bytes, "C9");
 }
 
 // ---------------------------------------------------------------------------------------------

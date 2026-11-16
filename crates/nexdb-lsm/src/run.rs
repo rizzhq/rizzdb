@@ -27,7 +27,7 @@
 use std::cmp::Ordering;
 use std::sync::Arc;
 
-use nexdb_core::{Error, Result, Row, TableId, Timestamp, Value};
+use nexdb_core::{Error, Physical, Result, Row, TableId, Timestamp, Value};
 use nexdb_log::codec::{Reader, Writer, get_row, get_row_slots, put_row, skip_row};
 use nexdb_log::files::{
     FileId, FileKind, FileRef, HEADER_LEN, check_header, encode_header, file_name,
@@ -1016,13 +1016,13 @@ fn value_heap_bytes(value: &RunValue) -> usize {
                 + row
                     .values()
                     .iter()
-                    .map(|v| match v {
-                        Value::Text(s) => arc_str_bytes(s.len()),
-                        Value::Json(j) => arc_str_bytes(j.as_str().len()),
-                        Value::Null | Value::Bool(_) | Value::Int64(_) | Value::Float64(_) => 0,
-                        Value::Decimal(_) | Value::Date(_) | Value::Timestamp(_) => {
-                            unreachable!("phase-22/5: Decimal, Date and Timestamp columns are refused by the schema gate")
-                        }
+                    .map(|v| match v.physical() {
+                        Physical::Text(s) => arc_str_bytes(s.len()),
+                        Physical::Json(j) => arc_str_bytes(j.as_str().len()),
+                        Physical::Null
+                        | Physical::Bool(_)
+                        | Physical::I64(_)
+                        | Physical::F64(_) => 0,
                     })
                     .sum::<usize>()
         }

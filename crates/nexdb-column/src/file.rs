@@ -41,8 +41,8 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use nexdb_core::{
-    ColumnId, DataType, Error, F64, Json, ProjectionDef, ProjectionId, Result, RowId, TableDef,
-    TableId, Timestamp, Value,
+    ColumnId, DataType, Error, F64, Json, PhysicalType, ProjectionDef, ProjectionId, Result, RowId,
+    TableDef, TableId, Timestamp, Value,
 };
 use nexdb_log::codec::{Reader, Writer, get_value, p0_type_from_tag, p0_type_tag, put_value};
 use nexdb_log::files::{
@@ -948,15 +948,17 @@ impl Decoder<'_> {
         for (c, t) in self.types.iter().enumerate() {
             let col = |e: String| s9(format!("column {c}: {e}"));
             let validity = r.bytes(bit_bytes).map_err(col)?;
-            let data = match t {
-                DataType::Int64 => {
+            // Projection files hold P0 types only (`p0_type_from_tag`; ADR 0026 decision 6),
+            // so an `I64` column is an `Int64` one.
+            let data = match t.physical() {
+                PhysicalType::I64 => {
                     let b = r.i64().map_err(col)?;
                     RawData::Int64(b, get_packed(&mut r, rows).map_err(col)?)
                 }
-                DataType::Text => RawData::Text(get_packed(&mut r, rows).map_err(col)?),
-                DataType::Float64 => RawData::Float64(r.bytes(rows * 8).map_err(col)?),
-                DataType::Bool => RawData::Bool(r.bytes(bit_bytes).map_err(col)?),
-                DataType::Json => {
+                PhysicalType::Text => RawData::Text(get_packed(&mut r, rows).map_err(col)?),
+                PhysicalType::F64 => RawData::Float64(r.bytes(rows * 8).map_err(col)?),
+                PhysicalType::Bool => RawData::Bool(r.bytes(bit_bytes).map_err(col)?),
+                PhysicalType::Json => {
                     let mut slots = Vec::with_capacity(rows.min(r.remaining() / 4));
                     for _ in 0..rows {
                         let len = r.count(1).map_err(col)?;
@@ -964,9 +966,6 @@ impl Decoder<'_> {
                     }
                     RawData::Json(slots)
                 }
-                DataType::Decimal { .. } | DataType::Date | DataType::Timestamp => unreachable!(
-                    "phase-22/5: Decimal, Date and Timestamp columns are refused by the schema gate"
-                ),
             };
             raw.push((validity, data));
         }

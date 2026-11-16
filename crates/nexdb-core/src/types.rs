@@ -707,6 +707,32 @@ impl Value {
         }
     }
 
+    /// The value of type `t` whose physical value is `p`, or `None` if `p` is not of `t`'s
+    /// physical type or `t` does not admit the value (a decimal beyond its precision, a date or
+    /// timestamp out of range): the check of storage decoders, which read integers of any
+    /// `I64` type and must refuse those that are no value of the column's type.
+    pub fn try_from_physical(t: DataType, p: Physical<'_>) -> Option<Value> {
+        let v = match (t, p) {
+            (_, Physical::Null) => return Some(Value::Null),
+            (DataType::Decimal { scale, .. }, Physical::I64(units)) => {
+                Value::Decimal(Decimal::new(units, scale).ok()?)
+            }
+            (DataType::Date, Physical::I64(days)) => {
+                Value::Date(Date::from_days(i32::try_from(days).ok()?).ok()?)
+            }
+            (DataType::Timestamp, Physical::I64(us)) => {
+                Value::Timestamp(TimestampMicros::from_micros(us).ok()?)
+            }
+            (DataType::Int64, Physical::I64(_))
+            | (DataType::Float64, Physical::F64(_))
+            | (DataType::Bool, Physical::Bool(_))
+            | (DataType::Text, Physical::Text(_))
+            | (DataType::Json, Physical::Json(_)) => Value::from_physical(t, p),
+            _ => return None,
+        };
+        t.admits(&v).then_some(v)
+    }
+
     /// The value as a literal in a plan's text (`EXPLAIN`): `NULL`, `true`, `3`, the float's
     /// `Debug` form, `'text'`, `json'…'`, `decimal'12.50'`, `date'2024-10-04'`,
     /// `timestamp'2024-10-04T12:00:00'`.
@@ -1022,6 +1048,46 @@ mod tests {
         }
     }
 
+    /// Phase 22 item 5a: the limits of `try_from_physical`.
+    #[test]
+    fn try_from_physical_limits() {
+        let d = dec(3, 1);
+        let i = Physical::I64;
+        assert_eq!(
+            Value::try_from_physical(d, i(999)),
+            Value::decimal(999, 1).ok()
+        );
+        assert_eq!(Value::try_from_physical(d, i(-1000)), None);
+        let (lo, hi) = (i64::from(Date::MIN.days()), i64::from(Date::MAX.days()));
+        assert!(Value::try_from_physical(DataType::Date, i(lo)).is_some());
+        assert!(Value::try_from_physical(DataType::Date, i(hi)).is_some());
+        assert_eq!(Value::try_from_physical(DataType::Date, i(lo - 1)), None);
+        assert_eq!(Value::try_from_physical(DataType::Date, i(hi + 1)), None);
+        let (lo, hi) = (TimestampMicros::MIN.micros(), TimestampMicros::MAX.micros());
+        assert!(Value::try_from_physical(DataType::Timestamp, i(hi)).is_some());
+        assert_eq!(
+            Value::try_from_physical(DataType::Timestamp, i(hi + 1)),
+            None
+        );
+        assert_eq!(
+            Value::try_from_physical(DataType::Timestamp, i(lo - 1)),
+            None
+        );
+        assert_eq!(
+            Value::try_from_physical(DataType::Int64, i(i64::MIN)),
+            Some(Value::Int64(i64::MIN))
+        );
+        assert_eq!(Value::try_from_physical(DataType::Bool, i(1)), None);
+        assert_eq!(
+            Value::try_from_physical(DataType::Text, Physical::Text("a")),
+            Some(Value::text("a"))
+        );
+        assert_eq!(
+            Value::try_from_physical(DataType::Date, Physical::Null),
+            Some(Value::Null)
+        );
+    }
+
     proptest! {
         #![proptest_config(nexdb_model::seed::proptest_config())]
 
@@ -1029,7 +1095,21 @@ mod tests {
         fn physical_round_trip((t, v) in typed_value()) {
             prop_assert!(t.admits(&v));
             prop_assert_eq!(Value::from_physical(t, v.physical()), v.clone());
+            prop_assert_eq!(Value::try_from_physical(t, v.physical()), Some(v.clone()));
             prop_assert_eq!(t.parse_value(&text_of(&v)), Ok(v));
+        }
+
+        /// Phase 22 item 5a: `try_from_physical` admits exactly the integers that are values
+        /// of the type (the storage decoders' check).
+        #[test]
+        fn try_from_physical_checks_the_range((t, _) in typed_value(), n in any::<i64>()) {
+            let got = Value::try_from_physical(t, Physical::I64(n));
+            if t.physical() == PhysicalType::I64 {
+                prop_assert_eq!(got.as_ref().is_some_and(|v| t.admits(v)), got.is_some());
+                prop_assert!(got.is_none_or(|v| v.physical() == Physical::I64(n)));
+            } else {
+                prop_assert_eq!(got, None);
+            }
         }
 
         /// Within one type the internal order is the numeric (physical) order.

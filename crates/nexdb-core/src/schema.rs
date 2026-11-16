@@ -31,7 +31,7 @@ pub struct TableDef {
     /// Column slots in order; a [`ColumnId`] indexes this list. The list is append-only
     /// (ADR 0020): a later definition of the table never removes or reorders a slot.
     pub columns: Vec<ColumnDef>,
-    /// The single-column primary key: NOT NULL, of type `Int64`, `Text` or `Bool`.
+    /// The single-column primary key: NOT NULL, of a key type ([`DataType::is_key_type`]).
     pub primary_key: ColumnId,
     /// How the table's authority stores its rows (Phase 13b, "Storage kind in the catalog"):
     /// chosen at creation and recorded in its `CreateTable` record, never changed.
@@ -195,9 +195,6 @@ impl TableDef {
                 if !column.data_type.is_valid() {
                     return invalid(format!("invalid type {:?}", column.data_type));
                 }
-                if !p0_type(column.data_type) {
-                    return invalid(PHASE_22_GATE.into());
-                }
                 match default {
                     Value::Null if !column.nullable => {
                         return invalid("NOT NULL column added with a NULL default".into());
@@ -259,9 +256,6 @@ impl TableDef {
         if !self.columns.iter().all(|c| c.data_type.is_valid()) {
             return invalid("invalid column type (a decimal needs 1 ≤ p ≤ 18 and s ≤ p)");
         }
-        if !self.columns.iter().all(|c| p0_type(c.data_type)) {
-            return invalid(PHASE_22_GATE);
-        }
         let mut names = BTreeSet::new();
         for (_, column) in self.live_columns() {
             if column.name.is_empty() {
@@ -277,11 +271,10 @@ impl TableDef {
         if pk.nullable {
             return invalid("primary key column is nullable");
         }
-        if !matches!(
-            pk.data_type,
-            DataType::Int64 | DataType::Text | DataType::Bool
-        ) {
-            return invalid("primary key column must be Int64, Text or Bool");
+        if !pk.data_type.is_key_type() {
+            return invalid(
+                "primary key column must be of a key type (Int64, Bool, Text, Decimal, Date, Timestamp)",
+            );
         }
         Ok(())
     }
@@ -323,17 +316,6 @@ impl TableDef {
     pub fn key_of<'a>(&self, row: &'a Row) -> &'a Value {
         &row.values()[self.primary_key.index()]
     }
-}
-
-/// The temporary schema gate of Phase 22 items 3–5a: table columns of the new types
-/// (`Decimal`, `Date`, `Timestamp`) are refused until item 5b, so the storage and query arms
-/// that do not handle them yet stay unreachable (`unreachable!("phase-22/5: …")`).
-const PHASE_22_GATE: &str =
-    "Decimal, Date and Timestamp columns are not supported yet (Phase 22 item 5b)";
-
-/// Whether `t` is one of the five P0 types (the schema gate, [`PHASE_22_GATE`]).
-fn p0_type(t: DataType) -> bool {
-    t.is_projectable()
 }
 
 /// A table definition without its identifier, which `create_table` assigns.
@@ -385,6 +367,10 @@ impl ProjectionDef {
             if !seen.insert(*c) {
                 return invalid("duplicate projection column");
             }
+            // ADR 0026 decision 6: projections keep the five P0 types.
+            if !table.columns[c.index()].data_type.is_projectable() {
+                return invalid("projection column of a type projections do not support");
+            }
         }
         Ok(())
     }
@@ -399,7 +385,7 @@ pub struct IndexDef {
     pub name: String,
     /// Indexed table.
     pub table: TableId,
-    /// Indexed column: `NOT NULL`, of type `Int64`, `Text` or `Bool`.
+    /// Indexed column: `NOT NULL`, of an index type ([`DataType::is_index_type`]).
     pub column: ColumnId,
 }
 
@@ -423,11 +409,10 @@ impl IndexDef {
         if col.nullable {
             return invalid("indexed column must be NOT NULL");
         }
-        if !matches!(
-            col.data_type,
-            DataType::Int64 | DataType::Text | DataType::Bool
-        ) {
-            return invalid("indexed column must be Int64, Text or Bool");
+        if !col.data_type.is_index_type() {
+            return invalid(
+                "indexed column must be of an index type (Int64, Bool, Text, Decimal, Date, Timestamp)",
+            );
         }
         Ok(())
     }
@@ -505,10 +490,11 @@ mod tests {
         }
     }
 
-    /// Phase 22 item 3: the schema gate refuses columns of the new types (created or added)
-    /// until item 5b; `check_row` and `ADD` defaults check values with `DataType::admits`.
+    /// Phase 22 (items 3, 5a): columns of the new types are accepted (created or added), as
+    /// key and index columns too, and refused by projections; `DataType::is_valid` is
+    /// checked; `check_row` and `ADD` defaults check values with `DataType::admits`.
     #[test]
-    fn new_types_are_gated_until_item_5b() {
+    fn new_types_are_columns_keys_and_index_columns_but_not_projected() {
         for t in [
             DataType::decimal(12, 2).unwrap(),
             DataType::Date,
@@ -516,17 +502,54 @@ mod tests {
         ] {
             let mut d = items();
             d.columns[2].data_type = t;
-            assert!(schema_error(&d).contains("Phase 22 item 5b"), "{t:?}");
+            assert_eq!(d.validate(), Ok(()), "{t:?}");
             let add = SchemaChange::AddColumn {
                 column: col("n", t, true),
                 default: Value::Null,
             };
-            assert!(matches!(
-                items().evolve(&add, Timestamp::new(2), 2),
-                Err(Error::InvalidSchema { message }) if message.contains("Phase 22 item 5b")
-            ));
+            assert!(items().evolve(&add, Timestamp::new(2), 2).is_ok(), "{t:?}");
+            d.columns[2].nullable = false;
+            d.primary_key = ColumnId::new(2);
+            assert_eq!(d.validate(), Ok(()), "{t:?} key");
+            let index = IndexDef {
+                id: IndexId::ZERO,
+                name: "i".to_owned(),
+                table: d.id,
+                column: ColumnId::new(2),
+            };
+            assert_eq!(index.validate(&d), Ok(()), "{t:?} index");
+            let projection = ProjectionDef {
+                id: ProjectionId::ZERO,
+                name: "p".to_owned(),
+                table: d.id,
+                columns: vec![ColumnId::ZERO, ColumnId::new(2)],
+            };
+            assert!(
+                matches!(projection.validate(&d), Err(Error::InvalidSchema { .. })),
+                "{t:?} projection"
+            );
         }
-        // `DataType::is_valid` is checked before the gate (and stays when it goes).
+        let d = DataType::decimal(4, 2).unwrap();
+        let add = |default: Value| SchemaChange::AddColumn {
+            column: col("n", d, false),
+            default,
+        };
+        assert!(
+            items()
+                .evolve(
+                    &add(Value::decimal(9_999, 2).unwrap()),
+                    Timestamp::new(2),
+                    2
+                )
+                .is_ok()
+        );
+        for bad in [
+            Value::decimal(10_000, 2).unwrap(),
+            Value::decimal(5, 3).unwrap(),
+        ] {
+            assert!(items().evolve(&add(bad), Timestamp::new(2), 2).is_err());
+        }
+        // `DataType::is_valid` is checked.
         let bad = DataType::Decimal {
             precision: 3,
             scale: 4,
@@ -601,7 +624,7 @@ mod tests {
         d.primary_key = ColumnId::new(2);
         assert_eq!(
             schema_error(&d),
-            "primary key column must be Int64, Text or Bool"
+            "primary key column must be of a key type (Int64, Bool, Text, Decimal, Date, Timestamp)"
         );
 
         let mut d = items();
@@ -609,7 +632,7 @@ mod tests {
         d.primary_key = ColumnId::new(1);
         assert_eq!(
             schema_error(&d),
-            "primary key column must be Int64, Text or Bool"
+            "primary key column must be of a key type (Int64, Bool, Text, Decimal, Date, Timestamp)"
         );
 
         let mut d = items();

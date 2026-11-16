@@ -7,7 +7,7 @@
 
 use std::cmp::Ordering;
 
-use nexdb_core::{DataType, Timestamp, Value};
+use nexdb_core::{DataType, Physical, PhysicalType, Timestamp, Value};
 
 /// The row tree's key of `RowId.sequence`: 8 bytes big-endian.
 pub fn row_key(sequence: u64) -> [u8; 8] {
@@ -20,50 +20,47 @@ pub fn row_sequence(key: &[u8]) -> Option<u64> {
 }
 
 /// The order-preserving encoding of a primary-key value (one table has one PK type, so no
-/// type tag): `Int64` as 8 bytes big-endian of `(v as u64) ^ (1 << 63)`, `Bool` as one byte
-/// 0 or 1, `Text` as its UTF-8 bytes (byte order is code-point order, `Value`'s text order,
-/// ADR 0010). For two values of one PK type, byte comparison of the encodings equals `Value`
-/// comparison.
+/// type tag), one rule per physical type (ADR 0026): the integer of an `I64` type (`Int64`,
+/// decimal units, days, microseconds) as 8 bytes big-endian of `(v as u64) ^ (1 << 63)`,
+/// `Bool` as one byte 0 or 1, `Text` as its UTF-8 bytes (byte order is code-point order,
+/// `Value`'s text order, ADR 0010). For two values of one PK type, byte comparison of the
+/// encodings equals `Value` comparison (physical order is logical order; a decimal column has
+/// one scale).
 ///
 /// # Panics
 ///
 /// Panics on a value that cannot be a primary key (`NULL`, `Float64`, `Json`): the schema rule
-/// (ADR 0010) admits only non-null `Int64`, `Bool` and `Text` key columns, and rows are checked
-/// against it before they reach a tree.
+/// admits only non-null key columns of key types (`DataType::is_key_type`), and rows are
+/// checked against it before they reach a tree.
 pub fn encode_pk(value: &Value) -> Vec<u8> {
-    match value {
-        Value::Int64(v) => (u64::from_ne_bytes(v.to_ne_bytes()) ^ (1 << 63))
+    match value.physical() {
+        Physical::I64(v) => (u64::from_ne_bytes(v.to_ne_bytes()) ^ (1 << 63))
             .to_be_bytes()
             .to_vec(),
-        Value::Bool(b) => vec![u8::from(*b)],
-        Value::Text(s) => s.as_bytes().to_vec(),
-        Value::Null | Value::Float64(_) | Value::Json(_) => {
+        Physical::Bool(b) => vec![u8::from(b)],
+        Physical::Text(s) => s.as_bytes().to_vec(),
+        Physical::Null | Physical::F64(_) | Physical::Json(_) => {
             panic!("{value:?} cannot be a primary key (ADR 0010)")
         }
-        Value::Decimal(_) | Value::Date(_) | Value::Timestamp(_) => unreachable!(
-            "phase-22/5: Decimal, Date and Timestamp columns are refused by the schema gate"
-        ),
     }
 }
 
 /// Decodes [`encode_pk`] for a key column of type `t`; `None` if the bytes are not an encoding
-/// of that type.
+/// of a value of that type (an integer out of a decimal's precision or a date's range
+/// included).
 pub fn decode_pk(bytes: &[u8], t: DataType) -> Option<Value> {
-    match t {
-        DataType::Int64 => {
+    match t.physical() {
+        PhysicalType::I64 => {
             let raw = u64::from_be_bytes(bytes.try_into().ok()?) ^ (1 << 63);
-            Some(Value::Int64(i64::from_ne_bytes(raw.to_ne_bytes())))
+            Value::try_from_physical(t, Physical::I64(i64::from_ne_bytes(raw.to_ne_bytes())))
         }
-        DataType::Bool => match bytes {
+        PhysicalType::Bool => match bytes {
             [0] => Some(Value::Bool(false)),
             [1] => Some(Value::Bool(true)),
             _ => None,
         },
-        DataType::Text => Some(Value::text(std::str::from_utf8(bytes).ok()?)),
-        DataType::Float64 | DataType::Json => None,
-        DataType::Decimal { .. } | DataType::Date | DataType::Timestamp => unreachable!(
-            "phase-22/5: Decimal, Date and Timestamp columns are refused by the schema gate"
-        ),
+        PhysicalType::Text => Some(Value::text(std::str::from_utf8(bytes).ok()?)),
+        PhysicalType::F64 | PhysicalType::Json => None,
     }
 }
 
@@ -78,6 +75,7 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+    use nexdb_core::{Date, TimestampMicros};
 
     fn pk(t: DataType) -> BoxedStrategy<Value> {
         match t {
@@ -91,6 +89,27 @@ mod tests {
             .prop_map(Value::Int64)
             .boxed(),
             DataType::Bool => any::<bool>().prop_map(Value::Bool).boxed(),
+            DataType::Decimal { scale, .. } => {
+                prop_oneof![-999_999_999_999i64..=999_999_999_999, Just(0), Just(-1)]
+                    .prop_map(move |u| Value::decimal(u, scale).unwrap())
+                    .boxed()
+            }
+            DataType::Date => prop_oneof![
+                Just(Date::MIN.days()),
+                Just(Date::MAX.days()),
+                -1i32..=1,
+                Date::MIN.days()..=Date::MAX.days()
+            ]
+            .prop_map(|d| Value::date_days(d).unwrap())
+            .boxed(),
+            DataType::Timestamp => prop_oneof![
+                Just(TimestampMicros::MIN.micros()),
+                Just(TimestampMicros::MAX.micros()),
+                -1i64..=1,
+                TimestampMicros::MIN.micros()..=TimestampMicros::MAX.micros()
+            ]
+            .prop_map(|us| Value::timestamp_micros(us).unwrap())
+            .boxed(),
             _ => prop_oneof![".{0,6}", "[a\u{0}\u{7f}\u{80}\u{ffff}\u{10ffff}]{0,4}"]
                 .prop_map(|s| Value::text(&s))
                 .boxed(),
@@ -101,7 +120,10 @@ mod tests {
         prop_oneof![
             Just(DataType::Int64),
             Just(DataType::Bool),
-            Just(DataType::Text)
+            Just(DataType::Text),
+            Just(DataType::decimal(12, 2).unwrap()),
+            Just(DataType::Date),
+            Just(DataType::Timestamp),
         ]
         .prop_flat_map(|t| (Just(t), pk(t), pk(t)))
     }
@@ -140,6 +162,24 @@ mod tests {
         assert_eq!(decode_pk(&[2], DataType::Bool), None);
         assert_eq!(decode_pk(&[0xff], DataType::Text), None);
         assert_eq!(decode_pk(&[1; 7], DataType::Int64), None);
+        // The new types share the `I64` encoding; out-of-range integers do not decode.
+        let date = Value::date_days(-1).unwrap();
+        assert_eq!(encode_pk(&date), encode_pk(&Value::Int64(-1)));
+        assert_eq!(decode_pk(&encode_pk(&date), DataType::Date), Some(date));
+        let d = DataType::decimal(3, 1).unwrap();
+        assert_eq!(
+            decode_pk(&encode_pk(&Value::Int64(999)), d),
+            Value::decimal(999, 1).ok()
+        );
+        assert_eq!(decode_pk(&encode_pk(&Value::Int64(1000)), d), None);
+        assert_eq!(
+            decode_pk(&encode_pk(&Value::Int64(i64::MAX)), DataType::Date),
+            None
+        );
+        assert_eq!(
+            decode_pk(&encode_pk(&Value::Int64(i64::MAX)), DataType::Timestamp),
+            None
+        );
         let t = Timestamp::new;
         assert_eq!(entry_cmp((b"a", t(5)), (b"a", t(3))), Ordering::Less);
         assert_eq!(entry_cmp((b"a", t(1)), (b"b", t(9))), Ordering::Less);

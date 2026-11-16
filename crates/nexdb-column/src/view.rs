@@ -4,7 +4,9 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use nexdb_core::{Batch, Column, ColumnVec, DataType, Json, RowId, Timestamp, Value, ValueRange};
+use nexdb_core::{
+    Batch, Column, ColumnVec, Json, Physical, PhysicalType, RowId, Timestamp, Value, ValueRange,
+};
 
 use crate::log::{Arena, Chunk, RowSet, float_of};
 use crate::merge::{Overlay, ScanStats, Stored, merge_segment};
@@ -105,17 +107,15 @@ impl DeltaRoot {
         let Some(raw) = self.raw(c, i) else {
             return Value::Null;
         };
-        match self.segment.types()[c] {
+        let t = self.segment.types()[c];
+        match t.physical() {
             // Two's complement of the appended value.
             #[allow(clippy::cast_possible_wrap)]
-            DataType::Int64 => Value::Int64(raw as i64),
-            DataType::Float64 => Value::Float64(float_of(raw)),
-            DataType::Bool => Value::Bool(raw != 0),
-            DataType::Text => Value::Text(self.text(c, raw)),
-            DataType::Json => Value::Json(self.json_value(raw)),
-            DataType::Decimal { .. } | DataType::Date | DataType::Timestamp => unreachable!(
-                "phase-22/5: Decimal, Date and Timestamp columns are refused by the schema gate"
-            ),
+            PhysicalType::I64 => Value::from_physical(t, Physical::I64(raw as i64)),
+            PhysicalType::F64 => Value::Float64(float_of(raw)),
+            PhysicalType::Bool => Value::Bool(raw != 0),
+            PhysicalType::Text => Value::Text(self.text(c, raw)),
+            PhysicalType::Json => Value::Json(self.json_value(raw)),
         }
     }
 
@@ -668,7 +668,7 @@ pub(crate) mod tests {
     use std::collections::BTreeMap;
     use std::ops::Bound;
 
-    use nexdb_core::ColumnId;
+    use nexdb_core::{ColumnId, DataType};
     use proptest::prelude::*;
 
     use super::*;
@@ -706,11 +706,7 @@ pub(crate) mod tests {
             DataType::Json => prop_oneof![Just("1"), Just("[true]"), Just("{\"a\":2}")]
                 .prop_map(|j| Value::Json(Json::parse(j).unwrap()))
                 .boxed(),
-            nexdb_core::DataType::Decimal { .. }
-            | nexdb_core::DataType::Date
-            | nexdb_core::DataType::Timestamp => unreachable!(
-                "phase-22/5: Decimal, Date and Timestamp columns are refused by the schema gate"
-            ),
+            t => crate::segment::tests::new_type_value(t),
         };
         prop_oneof![1 => Just(Value::Null), 4 => v].boxed()
     }
