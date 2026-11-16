@@ -1,10 +1,11 @@
 //! The model state, transactions and their semantics.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
 
 use nexdb_core::{
-    CatalogVersion, ConflictTarget, Error, Key, KeyRange, Result, Row, RowId, Snapshot, TableDef,
-    TableDefInput, TableId, Timestamp, Value,
+    CatalogVersion, ColumnId, ConflictTarget, Error, Key, KeyRange, Result, Row, RowId, Snapshot,
+    TableDef, TableDefInput, TableId, Timestamp, Value,
 };
 
 #[derive(Clone, Debug)]
@@ -540,6 +541,104 @@ impl ModelTxn {
             self.writes.insert((table, id), WriteOp::Delete);
         }
         Ok(())
+    }
+
+    /// Phase 22: replaces `columns` of a visible row (`Txn::update_columns` on the model: the
+    /// row with those slots replaced). A failed patch has no effect.
+    ///
+    /// # Errors
+    ///
+    /// The engine's, in its order: `InvalidSchema` for no changes or an unknown, dropped or
+    /// repeated slot; `RowNotFound` for a row that is not visible; then per change
+    /// `PrimaryKeyChanged` for a key slot, `NullViolation` or `TypeMismatch` for its value.
+    pub fn update_columns(
+        &mut self,
+        m: &Model,
+        table: TableId,
+        id: RowId,
+        columns: &[(ColumnId, Value)],
+    ) -> Result<()> {
+        let def = m.table_def(self.snapshot.catalog_version, table)?;
+        if columns.is_empty() {
+            return Err(Error::InvalidSchema {
+                message: "update_columns without changes".to_owned(),
+            });
+        }
+        let mut seen = BTreeSet::new();
+        for (c, _) in columns {
+            if c.index() >= def.columns.len() || def.is_dropped(*c) || !seen.insert(*c) {
+                return Err(Error::InvalidSchema {
+                    message: format!("update_columns of an unknown, dropped or repeated slot {c}"),
+                });
+            }
+        }
+        let Some(current) = self.get(m, table, id)? else {
+            return Err(Error::RowNotFound { table, row: id });
+        };
+        for (c, v) in columns {
+            if def.is_key_column(*c) {
+                return Err(Error::PrimaryKeyChanged { table, row: id });
+            }
+            match v {
+                Value::Null if !def.columns[c.index()].nullable => {
+                    return Err(Error::NullViolation { column: *c });
+                }
+                Value::Null => {}
+                v if !def.columns[c.index()].data_type.admits(v) => {
+                    return Err(Error::TypeMismatch { column: *c });
+                }
+                _ => {}
+            }
+        }
+        let mut values = current.values().to_vec();
+        for (c, v) in columns {
+            values[c.index()] = v.clone();
+        }
+        self.update(m, table, id, Row::new(values))
+    }
+
+    /// Phase 22: the overlaid rows whose key lies between bounds on key prefixes, ordered by
+    /// key, decided on value tuples (`Vec<Value>` order of a key's first components),
+    /// independently of the key encoding: an included lower prefix `p` admits keys whose
+    /// first `|p|` values are at least `p`, an excluded one those above `p`; an included
+    /// upper prefix those at most `p`, an excluded one those below `p`.
+    ///
+    /// # Errors
+    ///
+    /// `UnknownTable` for a table outside the snapshot's catalog.
+    ///
+    /// # Panics
+    ///
+    /// Panics for a prefix that is empty or longer than the key (the histories draw neither).
+    pub fn scan_key_bounds(
+        &self,
+        m: &Model,
+        table: TableId,
+        lower: Bound<&[Value]>,
+        upper: Bound<&[Value]>,
+    ) -> Result<Vec<(RowId, Row)>> {
+        let def = m.table_def(self.snapshot.catalog_version, table)?;
+        let head = |k: &[Value], p: &[Value]| -> std::cmp::Ordering {
+            assert!(!p.is_empty() && p.len() <= k.len(), "a key prefix");
+            k[..p.len()].cmp(p)
+        };
+        let mut rows: Vec<(Vec<Value>, RowId, Row)> = self
+            .scan(m, table)?
+            .into_iter()
+            .map(|(id, row)| (key_values(def, &row), id, row))
+            .filter(|(k, _, _)| match lower {
+                Bound::Unbounded => true,
+                Bound::Included(p) => head(k, p).is_ge(),
+                Bound::Excluded(p) => head(k, p).is_gt(),
+            })
+            .filter(|(k, _, _)| match upper {
+                Bound::Unbounded => true,
+                Bound::Included(p) => head(k, p).is_le(),
+                Bound::Excluded(p) => head(k, p).is_lt(),
+            })
+            .collect();
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(rows.into_iter().map(|(_, id, row)| (id, row)).collect())
     }
 
     #[cfg(test)]

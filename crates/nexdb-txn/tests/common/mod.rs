@@ -132,6 +132,15 @@ impl<'e> HistoryTarget for EngineTarget<'e> {
     ) -> Result<(), Error> {
         txn.update(table, id, row)
     }
+    fn update_columns(
+        &mut self,
+        txn: &mut Txn<'e>,
+        table: TableId,
+        id: RowId,
+        columns: &[(ColumnId, Value)],
+    ) -> Result<(), Error> {
+        txn.update_columns(table, id, columns)
+    }
     fn delete(&mut self, txn: &mut Txn<'e>, table: TableId, id: RowId) -> Result<(), Error> {
         txn.delete(table, id)
     }

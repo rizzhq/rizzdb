@@ -813,7 +813,7 @@ the implementation notes.
 | 9 | Index writer patch rule in `apply_mutation` and `replay_exact` (a patch without an image is applied from the record, no longer an `Err`) | Exit 6 unit tests; index differential unchanged | 8b2, 0 | Implemented (note 46) | `5a4c748` |
 | 8c | Loaded representations across patches: a loaded index replays derived-only patches (item 9's rule), a loaded projection is dropped and rebuilt at the first derived-only patch with its reason in the report | Recovery tests of the test plan (loaded and derived-only cases) | 9 | Implemented (note 47) | `582acf9` |
 | 8d | Crash-loop driver with patches, composite keys and the new types | Crash-loop campaign (exit 7) | 8c, 7d, 5b | Implemented (note 49; campaign local, 1 200 runs) | `ed02910` |
-| 10 | Model: `lines` table with composite key and new types, `UpdateColumns`, `ScanPrefix`, two-component `ScanRange`, new-type queries; `EngineTarget` operations | Model differential on three storages and `NEXDB_LSM_TINY` (exit 7) | 5b, 7d, 8c | Pending | |
+| 10 | Model: `lines` table with composite key and new types, `UpdateColumns`, `ScanPrefix`, two-component `ScanRange`, new-type queries; `EngineTarget` operations | Model differential on three storages and `NEXDB_LSM_TINY` (exit 7) | 5b, 7d, 8c | Implemented (note 51) | |
 | 11 | E-shop: `order_lines` keyed `(order_id, line)` (no `id`), `update_columns` in checkout and price_stock, `Decimal`/`Timestamp`/`Date` columns through `DataType::decimal` etc., `EMULATIONS` updated, analytics CSV in cents and day numbers, checksum by units | Exit 5 (`EMULATIONS`); `check_stock` passes; analytics checksums equal a pre-phase run on the developer VM at a small size | 5b, 7d, 8b2, 9 | Pending | |
 | 12 | Measurement: runs `p22-post-1..3`; `docs/experiments/phase-22-results.md` | Exits 5, 6 and 8 met, or the miss recorded and taken back to design | 8d, 10, 11 | Pending | |
 
@@ -1260,6 +1260,29 @@ Clarifications made during implementation (added by implementation commits).
   `RowLookup` that returns a version without its row makes a patch "patch whose base row the
   lookup did not return" (`state.rs` test). The 8c tests assert where their patches lie:
   above both replay points, or in `(rep_from, table_from]`, the rebuild's record included.
+- **Item 10.** (51) The model's histories (`tests/model/src/history.rs`) gain
+  `HistoryConfig::lines_ratio`: that share of the data ops runs on a `lines` table
+  (`order_id Int64, line Int64` key, `sku Text` with NULs and shared prefixes, `qty`,
+  `price Decimal(12, 2)`, `day Date`, `at Timestamp NULL`; created only when the history uses
+  it) or patches `items`: `LineInsert`, `LineUpdate`, `LineDelete`, `LineGet` (point read by
+  the composite key), `UpdateColumns` (of either table; 6 % of `lines` patches are refused
+  ones: a key slot, a wrong type, NULL in a non-nullable slot, a slot beyond the table, a
+  repeated slot, none; `items` patches only in histories without schema changes),
+  `ScanPrefix` (one order) and `LinesScanRange` (one- or two-component bounds, included,
+  excluded or unbounded), and in read-only transactions with `query_ratio` queries on
+  `lines` (filters on `order_id`, `price`, `day`, `at`, `qty`; `GROUP BY day` with `COUNT`,
+  `SUM`/`MAX`/`AVG` of `price`, `MIN`/`MAX` of `at`). With a ratio of 0 no extra random number
+  is drawn, so earlier histories are unchanged. `HistoryTarget` gains `update_columns`
+  (required), `scan_prefix` and `scan_key_bounds` (defaults: `KeyRange::prefix` and
+  `KeyRange::from_values` through `scan_range`, the engine's encoded ranges); the model
+  overrides both with ranges on value tuples (`ModelTxn::scan_key_bounds`, independent of the
+  key encoding), has `ModelTxn::update_columns` with the engine's checks in its order, and
+  binds a query to its table by name. `EngineTarget::update_columns` calls
+  `Txn::update_columns`. Tests: `lines_histories_match_the_model_on_every_storage`
+  (`nexdb-txn` differential: 300 histories per storage, a third with `items` schema changes)
+  and `lines_queries_match_the_reference_on_every_storage` (`nexdb-query` differential, every
+  access path, 200 per storage), both also under `NEXDB_LSM_TINY`; the model's
+  `tuple_ranges_equal_encoded_ranges` checks the tuple ranges against the encoded ones.
 
 ## Review log
 

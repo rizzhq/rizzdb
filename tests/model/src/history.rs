@@ -61,6 +61,11 @@ pub struct HistoryConfig {
     /// Phase 21: probability that a generated `Scan` becomes an [`Op::GetMany`]. With 0 no
     /// extra random number is drawn.
     pub get_many_ratio: f64,
+    /// Phase 22 (item 10): probability that a data op is one on the `lines` table (composite
+    /// key `(order_id, line)`, the new types; inserts, updates, patches, deletes, point reads,
+    /// prefix and two-component ranges, queries with `query_ratio`) or a patch of `items`.
+    /// With 0 no extra random number is drawn and no `lines` table exists.
+    pub lines_ratio: f64,
 }
 
 impl Default for HistoryConfig {
@@ -80,6 +85,7 @@ impl Default for HistoryConfig {
             insert_only: false,
             ddl_ratio: 0.0,
             get_many_ratio: 0.0,
+            lines_ratio: 0.0,
         }
     }
 }
@@ -151,6 +157,54 @@ impl RowSpec {
     }
 }
 
+/// Phase 22: the non-key values of a `lines` row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LineSpec {
+    /// `sku` (a short text with NULs and shared prefixes).
+    pub sku: u8,
+    /// `qty`.
+    pub qty: i64,
+    /// `price` in cents (`Decimal(12, 2)` units).
+    pub cents: i64,
+    /// `day` (days since 1970-01-01).
+    pub day: i32,
+    /// `at` (microseconds), `None` = NULL.
+    pub at: Option<i64>,
+}
+
+/// The `lines` table's skus (embedded NULs, shared prefixes, the empty string).
+pub const SKUS: [&str; 5] = ["a", "a\0", "ab", "", "b\0b"];
+
+impl LineSpec {
+    /// The `lines` row of `(order, line)`.
+    ///
+    /// # Panics
+    ///
+    /// Panics for values out of their types' ranges (the generator draws valid ones).
+    pub fn to_row(&self, order: i64, line: i64) -> Row {
+        Row::new(vec![
+            Value::Int64(order),
+            Value::Int64(line),
+            Value::text(SKUS[usize::from(self.sku) % SKUS.len()]),
+            Value::Int64(self.qty),
+            Value::decimal(self.cents, 2).unwrap(),
+            Value::date_days(self.day).unwrap(),
+            self.at
+                .map_or(Value::Null, |us| Value::timestamp_micros(us).unwrap()),
+        ])
+    }
+}
+
+/// Phase 22: the row an [`Op::UpdateColumns`] patches.
+#[allow(missing_docs)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PatchTarget {
+    /// The `items` row with this `id`.
+    Items { key: i64 },
+    /// The `lines` row with this key.
+    Lines { order: i64, line: i64 },
+}
+
 /// One step of a history. `txn` numbers transactions in begin order; `key` is the `id`
 /// primary key.
 #[allow(missing_docs)]
@@ -204,6 +258,40 @@ pub enum Op {
     /// `step`-th of them; with `columns`, projected to `id` and `category`. Results in `RowId`
     /// order.
     GetMany { txn: u32, step: u8, columns: bool },
+    /// Phase 22: insert the `lines` row `(order, line)`.
+    LineInsert {
+        txn: u32,
+        order: i64,
+        line: i64,
+        spec: LineSpec,
+    },
+    /// Phase 22: update the `lines` row `(order, line)` (full image), if visible.
+    LineUpdate {
+        txn: u32,
+        order: i64,
+        line: i64,
+        spec: LineSpec,
+    },
+    /// Phase 22: delete the `lines` row `(order, line)`, if visible.
+    LineDelete { txn: u32, order: i64, line: i64 },
+    /// Phase 22: read the `lines` row `(order, line)` by its composite key.
+    LineGet { txn: u32, order: i64, line: i64 },
+    /// Phase 22: `update_columns` of a row (by key), if visible: `slots` of `items`
+    /// (`category`, `value`) or of `lines` (`sku`, `qty`, `price`, `day`, `at`).
+    UpdateColumns {
+        txn: u32,
+        target: PatchTarget,
+        slots: Vec<(u16, Value)>,
+    },
+    /// Phase 22: the `lines` rows of one order (a one-component prefix range), in key order.
+    ScanPrefix { txn: u32, order: i64 },
+    /// Phase 22: a `lines` key range with bounds on prefixes of one or two components, in key
+    /// order.
+    LinesScanRange {
+        txn: u32,
+        lower: Bound<Vec<i64>>,
+        upper: Bound<Vec<i64>>,
+    },
 }
 
 impl Op {
@@ -222,6 +310,13 @@ impl Op {
             | Op::Facets { txn }
             | Op::Query { txn, .. }
             | Op::GetMany { txn, .. }
+            | Op::LineInsert { txn, .. }
+            | Op::LineUpdate { txn, .. }
+            | Op::LineDelete { txn, .. }
+            | Op::LineGet { txn, .. }
+            | Op::UpdateColumns { txn, .. }
+            | Op::ScanPrefix { txn, .. }
+            | Op::LinesScanRange { txn, .. }
             | Op::Commit { txn }
             | Op::Abort { txn } => *txn,
             Op::Gc | Op::Pump { .. } | Op::Compact | Op::RebuildIndex | Op::AlterItems { .. } => {
@@ -299,6 +394,234 @@ pub fn items_table() -> TableDefInput {
             col("payload", DataType::Json, true),
         ],
         primary_key: vec![ColumnId::ZERO],
+    }
+}
+
+/// Phase 22: name of the `lines` table.
+pub const LINES: &str = "lines";
+
+/// Phase 22: `lines(order_id Int64, line Int64, sku Text, qty Int64, price Decimal(12, 2),
+/// day Date, at Timestamp NULL)` keyed `(order_id, line)`.
+///
+/// # Panics
+///
+/// Never (`Decimal(12, 2)` is a valid type).
+pub fn lines_table() -> TableDefInput {
+    let col = |name: &str, data_type, nullable| ColumnDef {
+        name: name.to_owned(),
+        data_type,
+        nullable,
+    };
+    TableDefInput {
+        name: LINES.to_owned(),
+        columns: vec![
+            col("order_id", DataType::Int64, false),
+            col("line", DataType::Int64, false),
+            col("sku", DataType::Text, false),
+            col("qty", DataType::Int64, false),
+            col("price", DataType::decimal(12, 2).unwrap(), false),
+            col("day", DataType::Date, false),
+            col("at", DataType::Timestamp, true),
+        ],
+        primary_key: vec![ColumnId::ZERO, ColumnId::new(1)],
+    }
+}
+
+/// Phase 22: a `lines` row's values.
+fn gen_line_spec(rng: &mut ChaCha8Rng) -> LineSpec {
+    LineSpec {
+        sku: rng.random_range(0..5),
+        qty: rng.random_range(-3..20),
+        cents: rng.random_range(-2_000..20_000),
+        day: rng.random_range(-3..12),
+        at: rng
+            .random_bool(0.8)
+            .then(|| rng.random_range(-5..100) * 1_000_000),
+    }
+}
+
+/// Phase 22: the slots of a `lines` patch (a non-empty subset of the non-key slots, in random
+/// order), with values of a fresh row; or, rarely, a patch the engine refuses.
+fn gen_line_patch(rng: &mut ChaCha8Rng) -> Vec<(u16, Value)> {
+    // A few refused patches: a key slot, a value of another type, NULL in a non-nullable
+    // slot, a slot beyond the table, a repeated slot, no slot.
+    if rng.random_bool(0.06) {
+        return match rng.random_range(0..6) {
+            0 => vec![(3, Value::Int64(1)), (1, Value::Int64(9))],
+            1 => vec![(4, Value::text("x"))],
+            2 => vec![(2, Value::Null)],
+            3 => vec![(7, Value::Int64(1))],
+            4 => vec![(3, Value::Int64(1)), (3, Value::Int64(2))],
+            _ => Vec::new(),
+        };
+    }
+    let row = gen_line_spec(rng).to_row(0, 0);
+    let mut slots: Vec<u16> = (2..7).filter(|_| rng.random_bool(0.4)).collect();
+    if slots.is_empty() {
+        slots.push(rng.random_range(2..7));
+    }
+    if rng.random_bool(0.5) {
+        slots.reverse();
+    }
+    slots
+        .into_iter()
+        .map(|c| (c, row.values()[usize::from(c)].clone()))
+        .collect()
+}
+
+/// Phase 22: the slots of an `items` patch (`category`, `value`, or both).
+fn gen_items_patch(rng: &mut ChaCha8Rng, small_values: bool) -> Vec<(u16, Value)> {
+    let spec = gen_row(rng, small_values);
+    let category = (1, Value::Text(spec.category.clone()));
+    let value = (2, spec.value.map_or(Value::Null, Value::float));
+    match rng.random_range(0..3) {
+        0 => vec![category],
+        1 => vec![value],
+        _ => vec![value, category],
+    }
+}
+
+/// Phase 22: bounds on `lines` key prefixes of one or two components (values in `-1..5`).
+fn gen_lines_bounds(rng: &mut ChaCha8Rng) -> (Bound<Vec<i64>>, Bound<Vec<i64>>) {
+    let side = |rng: &mut ChaCha8Rng| {
+        let n = rng.random_range(1..=2);
+        let p: Vec<i64> = (0..n).map(|_| rng.random_range(-1..5)).collect();
+        match rng.random_range(0..100) {
+            0..15 => Bound::Unbounded,
+            15..60 => Bound::Included(p),
+            _ => Bound::Excluded(p),
+        }
+    };
+    (side(rng), side(rng))
+}
+
+/// Phase 22: a query on `lines`: filters on the leading key column (pushed down), the new
+/// types and `qty`; plain or `GROUP BY day` with `SUM`/`AVG`/`MIN`/`MAX` of the new types.
+pub fn gen_lines_query(rng: &mut ChaCha8Rng) -> Query {
+    let mut q = Query::table(LINES);
+    let cmp = |rng: &mut ChaCha8Rng, a: Expr, b: Expr| match rng.random_range(0..6) {
+        0 => a.eq(b),
+        1 => a.ne(b),
+        2 => a.lt(b),
+        3 => a.le(b),
+        4 => a.gt(b),
+        _ => a.ge(b),
+    };
+    for _ in 0..rng.random_range(0..=2) {
+        let e = match rng.random_range(0..5) {
+            0 => {
+                let v = rng.random_range(-1..5_i64);
+                cmp(rng, col("order_id"), lit(v))
+            }
+            1 => {
+                let v = Value::decimal(rng.random_range(-2_000..20_000), 2).unwrap();
+                cmp(rng, col("price"), lit(v))
+            }
+            2 => {
+                let v = Value::date_days(rng.random_range(-3..12)).unwrap();
+                cmp(rng, col("day"), lit(v))
+            }
+            3 => {
+                let v = Value::timestamp_micros(rng.random_range(-5..100) * 1_000_000).unwrap();
+                cmp(rng, col("at"), lit(v))
+            }
+            _ => {
+                let v = rng.random_range(-3..20_i64);
+                cmp(rng, col("qty"), lit(v)).or(col("at").is_null())
+            }
+        };
+        q = q.filter(e);
+    }
+    if rng.random_bool(0.5) {
+        q = q
+            .group_by(["day"])
+            .agg(count_star())
+            .agg(sum("price"))
+            .agg(min("at"))
+            .agg(max("at"))
+            .agg(max("price"));
+        if rng.random_bool(0.3) {
+            q = q.agg(avg("price"));
+        }
+        if rng.random_bool(0.5) {
+            q = q.order_by("day", Order::Desc);
+        }
+    } else {
+        q = q.select(["order_id", "line", "price", "day", "at"]);
+        if rng.random_bool(0.5) {
+            q = q
+                .order_by("price", Order::Asc)
+                .order_by("order_id", Order::Asc)
+                .order_by("line", Order::Asc);
+        }
+    }
+    q
+}
+
+/// Phase 22: a `lines` op of a writing transaction, or an `items` patch.
+fn gen_lines_write(rng: &mut ChaCha8Rng, cfg: &HistoryConfig, txn: u32) -> Op {
+    let (order, line) = (rng.random_range(0..4), rng.random_range(0..4));
+    match rng.random_range(0..100) {
+        0..30 => Op::LineInsert {
+            txn,
+            order,
+            line,
+            spec: gen_line_spec(rng),
+        },
+        30..42 => Op::LineUpdate {
+            txn,
+            order,
+            line,
+            spec: gen_line_spec(rng),
+        },
+        42..52 => Op::LineDelete { txn, order, line },
+        52..72 => Op::UpdateColumns {
+            txn,
+            target: PatchTarget::Lines { order, line },
+            slots: gen_line_patch(rng),
+        },
+        // `items` patches only in histories without schema changes (a dropped slot's patch
+        // is refused; its rule is tested in `nexdb-txn` `patch.rs`).
+        72..85 if cfg.ddl_ratio == 0.0 => Op::UpdateColumns {
+            txn,
+            target: PatchTarget::Items {
+                key: rng.random_range(0..cfg.key_space),
+            },
+            slots: gen_items_patch(rng, cfg.query_ratio > 0.0),
+        },
+        72..85 => Op::UpdateColumns {
+            txn,
+            target: PatchTarget::Lines { order, line },
+            slots: gen_line_patch(rng),
+        },
+        _ => gen_lines_read(rng, cfg, txn),
+    }
+}
+
+/// Phase 22: a `lines` read.
+fn gen_lines_read(rng: &mut ChaCha8Rng, cfg: &HistoryConfig, txn: u32) -> Op {
+    match rng.random_range(0..100) {
+        0..30 => Op::LineGet {
+            txn,
+            order: rng.random_range(-1..5),
+            line: rng.random_range(-1..5),
+        },
+        30..50 => Op::ScanPrefix {
+            txn,
+            order: rng.random_range(-1..5),
+        },
+        50..75 => {
+            let (lower, upper) = gen_lines_bounds(rng);
+            Op::LinesScanRange { txn, lower, upper }
+        }
+        _ if cfg.query_ratio > 0.0 => Op::Query {
+            txn,
+            query: Box::new(gen_lines_query(rng)),
+        },
+        _ => Op::ScanPrefix {
+            txn,
+            order: rng.random_range(0..4),
+        },
     }
 }
 
@@ -726,6 +1049,15 @@ pub fn generate(seed: u64, cfg: &HistoryConfig) -> Vec<Op> {
         }
         t.remaining -= 1;
         let key = rng.random_range(0..cfg.key_space);
+        let read_only = t.read_only;
+        if cfg.lines_ratio > 0.0 && rng.random_bool(cfg.lines_ratio) {
+            ops.push(if read_only {
+                gen_lines_read(&mut rng, cfg, txn)
+            } else {
+                gen_lines_write(&mut rng, cfg, txn)
+            });
+            continue;
+        }
         let op = if t.read_only {
             if rng.random_range(0..100) < 70 {
                 Op::GetByPk { txn, key }
@@ -789,6 +1121,14 @@ pub trait HistoryTarget {
     ) -> Result<(), Error>;
     /// Deletes a row.
     fn delete(&mut self, txn: &mut Self::Txn, table: TableId, id: RowId) -> Result<(), Error>;
+    /// Phase 22: replaces `columns` of a visible row (`Txn::update_columns`).
+    fn update_columns(
+        &mut self,
+        txn: &mut Self::Txn,
+        table: TableId,
+        id: RowId,
+        columns: &[(ColumnId, Value)],
+    ) -> Result<(), Error>;
     /// Reads the row with a primary key.
     fn get_by_pk(
         &self,
@@ -805,6 +1145,43 @@ pub trait HistoryTarget {
         table: TableId,
         range: &KeyRange,
     ) -> Result<Vec<(RowId, Row)>, Error>;
+    /// Phase 22: the rows whose key starts with the values `prefix`, in key order. Default:
+    /// [`HistoryTarget::scan_range`] of `KeyRange::prefix` (the engine's encoded range).
+    ///
+    /// # Panics
+    ///
+    /// The default: the target has no table definitions.
+    fn scan_prefix(
+        &self,
+        txn: &Self::Txn,
+        table: TableId,
+        prefix: &[Value],
+    ) -> Result<Vec<(RowId, Row)>, Error> {
+        let def = self
+            .table_def(txn, table)
+            .expect("a target with definitions");
+        self.scan_range(txn, table, &KeyRange::prefix(&def, prefix)?)
+    }
+    /// Phase 22: the rows whose key lies between bounds on key prefixes (an included lower
+    /// prefix admits the keys starting with it, an excluded one only those above all of them;
+    /// likewise for the upper bound), in key order. Default: [`HistoryTarget::scan_range`] of
+    /// `KeyRange::from_values`.
+    ///
+    /// # Panics
+    ///
+    /// The default: the target has no table definitions.
+    fn scan_key_bounds(
+        &self,
+        txn: &Self::Txn,
+        table: TableId,
+        lower: Bound<&[Value]>,
+        upper: Bound<&[Value]>,
+    ) -> Result<Vec<(RowId, Row)>, Error> {
+        let def = self
+            .table_def(txn, table)
+            .expect("a target with definitions");
+        self.scan_range(txn, table, &KeyRange::from_values(&def, lower, upper)?)
+    }
     /// Phase 21: the visible rows among `ids` (ascending), in `RowId` order. Default: the
     /// target's scan, filtered (the model).
     fn get_many(
@@ -915,6 +1292,38 @@ impl HistoryTarget for Model {
     fn delete(&mut self, txn: &mut ModelTxn, table: TableId, id: RowId) -> Result<(), Error> {
         txn.delete(self, table, id)
     }
+    fn update_columns(
+        &mut self,
+        txn: &mut ModelTxn,
+        table: TableId,
+        id: RowId,
+        columns: &[(ColumnId, Value)],
+    ) -> Result<(), Error> {
+        txn.update_columns(self, table, id, columns)
+    }
+    // Phase 22: the model's ranges are on value tuples, independent of the key encoding.
+    fn scan_prefix(
+        &self,
+        txn: &ModelTxn,
+        table: TableId,
+        prefix: &[Value],
+    ) -> Result<Vec<(RowId, Row)>, Error> {
+        txn.scan_key_bounds(
+            self,
+            table,
+            Bound::Included(prefix),
+            Bound::Included(prefix),
+        )
+    }
+    fn scan_key_bounds(
+        &self,
+        txn: &ModelTxn,
+        table: TableId,
+        lower: Bound<&[Value]>,
+        upper: Bound<&[Value]>,
+    ) -> Result<Vec<(RowId, Row)>, Error> {
+        txn.scan_key_bounds(self, table, lower, upper)
+    }
     fn get_by_pk(
         &self,
         txn: &ModelTxn,
@@ -990,14 +1399,16 @@ impl HistoryTarget for Model {
     fn rebuild_index(&mut self) {}
     fn query(&mut self, txn: &ModelTxn, query: &Query) -> OpResult {
         // Phase 16: the snapshot's definition (a renamed or dropped column fails to bind, as in
-        // the engine).
+        // the engine). Phase 22: the query's table by name (`items` or `lines`).
+        let table = match txn.table(self, &query.table) {
+            Ok(t) => t,
+            Err(e) => return OpResult::Expected(Err(e)),
+        };
         let def = self
-            .table_def_at(TableId::ZERO, txn.snapshot().read_ts)
-            .expect("items exists");
+            .table_def_at(table, txn.snapshot().read_ts)
+            .expect("the table exists");
         match query.bind(&def) {
-            Ok(bound) => {
-                OpResult::Expected(evaluate(&bound, txn.scan(self, TableId::ZERO).unwrap()))
-            }
+            Ok(bound) => OpResult::Expected(evaluate(&bound, txn.scan(self, table).unwrap())),
             Err(e) => OpResult::Expected(Err(e)),
         }
     }
@@ -1114,6 +1525,22 @@ pub fn execute_steps<T: HistoryTarget>(
     mut after_op: impl FnMut(&T, usize),
 ) -> Vec<OpResult> {
     let (table, _) = target.create_table(items_table()).unwrap();
+    // Phase 22: the `lines` table exists only if the history uses it.
+    let lines = ops
+        .iter()
+        .any(|op| match op {
+            Op::LineInsert { .. }
+            | Op::LineUpdate { .. }
+            | Op::LineDelete { .. }
+            | Op::LineGet { .. }
+            | Op::ScanPrefix { .. }
+            | Op::LinesScanRange { .. } => true,
+            Op::UpdateColumns { target, .. } => matches!(target, PatchTarget::Lines { .. }),
+            Op::Query { query, .. } => query.table == LINES,
+            _ => false,
+        })
+        .then(|| target.create_table(lines_table()).unwrap().0);
+    let lines_key = |order: i64, line: i64| [Value::Int64(order), Value::Int64(line)];
     // Each representation exists only if the history uses it; `Pump` alone creates the
     // projection (Phase 4 histories), unless the history uses the index.
     let uses_query = ops.iter().any(|op| matches!(op, Op::Query { .. }));
@@ -1138,7 +1565,13 @@ pub fn execute_steps<T: HistoryTarget>(
     let writers: HashSet<u32> = ops
         .iter()
         .filter_map(|op| match op {
-            Op::Insert { txn, .. } | Op::Update { txn, .. } | Op::Delete { txn, .. } => Some(*txn),
+            Op::Insert { txn, .. }
+            | Op::Update { txn, .. }
+            | Op::Delete { txn, .. }
+            | Op::LineInsert { txn, .. }
+            | Op::LineUpdate { txn, .. }
+            | Op::LineDelete { txn, .. }
+            | Op::UpdateColumns { txn, .. } => Some(*txn),
             _ => None,
         })
         .collect();
@@ -1255,6 +1688,96 @@ pub fn execute_steps<T: HistoryTarget>(
                     target.get_many(&open[&id], table, &ids)
                 };
                 read.map_or_else(OpResult::Failed, OpResult::Rows)
+            }
+            Op::LineInsert {
+                order, line, spec, ..
+            } => {
+                let t = lines.expect("lines");
+                match target.insert(open.get_mut(&id).unwrap(), t, spec.to_row(*order, *line)) {
+                    Ok(row_id) => OpResult::Inserted(row_id),
+                    Err(e) => OpResult::Failed(e),
+                }
+            }
+            Op::LineUpdate {
+                order, line, spec, ..
+            } => {
+                let t = lines.expect("lines");
+                let txn = open.get_mut(&id).unwrap();
+                match target.get_by_pk(txn, t, &lines_key(*order, *line)) {
+                    Err(e) => OpResult::Failed(e),
+                    Ok(None) => OpResult::KeyNotVisible,
+                    Ok(Some((row_id, _))) => {
+                        match target.update(txn, t, row_id, spec.to_row(*order, *line)) {
+                            Ok(()) => OpResult::Done,
+                            Err(e) => OpResult::Failed(e),
+                        }
+                    }
+                }
+            }
+            Op::LineDelete { order, line, .. } => {
+                let t = lines.expect("lines");
+                let txn = open.get_mut(&id).unwrap();
+                match target.get_by_pk(txn, t, &lines_key(*order, *line)) {
+                    Err(e) => OpResult::Failed(e),
+                    Ok(None) => OpResult::KeyNotVisible,
+                    Ok(Some((row_id, _))) => match target.delete(txn, t, row_id) {
+                        Ok(()) => OpResult::Done,
+                        Err(e) => OpResult::Failed(e),
+                    },
+                }
+            }
+            Op::LineGet { order, line, .. } => target
+                .get_by_pk(&open[&id], lines.expect("lines"), &lines_key(*order, *line))
+                .map_or_else(OpResult::Failed, OpResult::Row),
+            Op::UpdateColumns {
+                target: patched,
+                slots,
+                ..
+            } => {
+                let (t, key) = match patched {
+                    PatchTarget::Items { key } => (table, vec![Value::Int64(*key)]),
+                    PatchTarget::Lines { order, line } => {
+                        (lines.expect("lines"), lines_key(*order, *line).to_vec())
+                    }
+                };
+                let columns: Vec<(ColumnId, Value)> = slots
+                    .iter()
+                    .map(|(c, v)| (ColumnId::new(*c), v.clone()))
+                    .collect();
+                let txn = open.get_mut(&id).unwrap();
+                match target.get_by_pk(txn, t, &key) {
+                    Err(e) => OpResult::Failed(e),
+                    Ok(None) => OpResult::KeyNotVisible,
+                    Ok(Some((row_id, _))) => {
+                        match target.update_columns(txn, t, row_id, &columns) {
+                            Ok(()) => OpResult::Done,
+                            Err(e) => OpResult::Failed(e),
+                        }
+                    }
+                }
+            }
+            Op::ScanPrefix { order, .. } => target
+                .scan_prefix(&open[&id], lines.expect("lines"), &[Value::Int64(*order)])
+                .map_or_else(OpResult::Failed, OpResult::Rows),
+            Op::LinesScanRange { lower, upper, .. } => {
+                let values = |b: &Bound<Vec<i64>>| match b {
+                    Bound::Included(p) => {
+                        Bound::Included(p.iter().map(|v| Value::Int64(*v)).collect::<Vec<_>>())
+                    }
+                    Bound::Excluded(p) => {
+                        Bound::Excluded(p.iter().map(|v| Value::Int64(*v)).collect())
+                    }
+                    Bound::Unbounded => Bound::Unbounded,
+                };
+                let (lower, upper) = (values(lower), values(upper));
+                target
+                    .scan_key_bounds(
+                        &open[&id],
+                        lines.expect("lines"),
+                        lower.as_ref().map(Vec::as_slice),
+                        upper.as_ref().map(Vec::as_slice),
+                    )
+                    .map_or_else(OpResult::Failed, OpResult::Rows)
             }
             Op::Commit { .. } => {
                 let txn = open.remove(&id).unwrap();
@@ -1429,6 +1952,60 @@ mod tests {
         }
     }
 
+    /// Phase 22 item 10: the model's tuple ranges (independent of the key encoding) equal the
+    /// encoded `KeyRange::from_values` ranges on `lines` keys, for the bounds the histories
+    /// draw, and a prefix is the one-order range; `update_columns` replaces only its slots.
+    #[test]
+    fn tuple_ranges_equal_encoded_ranges() {
+        let mut m = Model::new();
+        let (t, _) = m.create_table(lines_table()).unwrap();
+        let mut rng = ChaCha8Rng::seed_from_u64(22);
+        let mut tx = m.begin();
+        for order in -1..5 {
+            for line in -1..5 {
+                if rng.random_bool(0.6) {
+                    let row = gen_line_spec(&mut rng).to_row(order, line);
+                    tx.insert(&mut m, t, row).unwrap();
+                }
+            }
+        }
+        m.commit(tx).unwrap();
+        let tx = m.begin();
+        let def = m.table_def_at(t, tx.snapshot().read_ts).unwrap();
+        let ints = |p: &Vec<i64>| p.iter().map(|v| Value::Int64(*v)).collect::<Vec<_>>();
+        for _ in 0..2_000 {
+            let (lower, upper) = gen_lines_bounds(&mut rng);
+            let (lower, upper) = (lower.as_ref().map(ints), upper.as_ref().map(ints));
+            let (lower, upper) = (
+                lower.as_ref().map(Vec::as_slice),
+                upper.as_ref().map(Vec::as_slice),
+            );
+            let tuples = tx.scan_key_bounds(&m, t, lower, upper).unwrap();
+            let range = KeyRange::from_values(&def, lower, upper).unwrap();
+            assert_eq!(
+                tuples,
+                tx.scan_range(&m, t, &range).unwrap(),
+                "{lower:?} {upper:?}"
+            );
+        }
+        for order in -1..5 {
+            let p = [Value::Int64(order)];
+            let rows = HistoryTarget::scan_prefix(&m, &tx, t, &p).unwrap();
+            assert!(rows.iter().all(|(_, r)| r.values()[0] == p[0]));
+            let range = KeyRange::prefix(&def, &p).unwrap();
+            assert_eq!(rows, tx.scan_range(&m, t, &range).unwrap());
+        }
+        let mut tx = m.begin();
+        let (id, before) = tx.scan(&m, t).unwrap()[0].clone();
+        let slot = (ColumnId::new(3), Value::Int64(99));
+        tx.update_columns(&m, t, id, std::slice::from_ref(&slot))
+            .unwrap();
+        let after = tx.get(&m, t, id).unwrap().unwrap();
+        let mut want = before.values().to_vec();
+        want[3] = slot.1;
+        assert_eq!(after.values(), want.as_slice());
+    }
+
     /// Statistical check of the generator's distributions over many histories.
     #[test]
     fn generator_distributions() {
@@ -1456,7 +2033,14 @@ mod tests {
                     | Op::Query { .. }
                     | Op::RebuildIndex
                     | Op::Pump { .. }
-                    | Op::Compact => continue,
+                    | Op::Compact
+                    | Op::LineInsert { .. }
+                    | Op::LineUpdate { .. }
+                    | Op::LineDelete { .. }
+                    | Op::LineGet { .. }
+                    | Op::UpdateColumns { .. }
+                    | Op::ScanPrefix { .. }
+                    | Op::LinesScanRange { .. } => continue,
                     Op::Commit { txn } | Op::Abort { txn } => {
                         txns += 1.0;
                         aborts += indicator(matches!(op, Op::Abort { .. }));
