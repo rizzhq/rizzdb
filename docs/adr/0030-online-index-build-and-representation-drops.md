@@ -1,0 +1,105 @@
+# 0030. Online index build, and dropping indexes and projections
+
+- **Status:** Proposed (Phase 23 draft)
+- **Date:** 2026-11-16
+- **Phase / spec:** [phase-23-ordered-secondary-indexes](../specs/phase-23-ordered-secondary-indexes.md)
+- **Related:** ADR 0029 (ordered indexes as table trees), ADR 0012 (catalog DDL and the
+  manifest), ADR 0016 (synchronous maintenance, non-blocking reads), ADR 0019 (lock-hold
+  invariant), ADR 0020 (schema evolution: `ColumnInUse`), ADR 0022 (persisted
+  representations), ADR 0023 (the commit section and drained DDL); README invariants 1–3
+
+## Context
+
+`CREATE INDEX` on a table of millions of rows cannot run in the drained DDL section: the
+section blocks every commit (ADR 0023), and ADR 0019 bounds the work done under any lock
+hold. The build must be online. Commits continue while the index is filled, and an index
+larger than memory is written as runs without holding it in memory.
+
+A unique index adds a validation problem. Rows committed before the index existed were never
+checked, and rows committed during the build cannot be checked against an index that is not
+yet complete. Something has to prove, once, that the finished index has no duplicate, and
+from then on every commit must be checked.
+
+P1 has no drops. Phase 16 refused `DROP COLUMN` of a referenced column (`ColumnInUse`) because
+neither `DROP INDEX` nor `DROP PROJECTION` existed (P1 decision log row 22, flagged for the P1
+review). Phase 25 retires projections, so it needs a way to remove them.
+
+## Decision
+
+1. **States.** An ordered index is `Building` from its `CreateIndex` record at `T0`, then
+   `Ready` from its `IndexReady` record at `T1 > T0`, or it ends with a `DropIndex` (a failed
+   build or a user's drop). The catalog records `T0`, `T1` and the drop at their catalog
+   versions. A snapshot uses an index for reads only if its catalog version shows it `Ready`.
+   Otherwise index reads answer `NotCovered`, and the automatic planner falls back to the
+   table.
+2. **Write-only from `T0`.** From the `CreateIndex` commit on, in the DDL's drained section
+   (`ApplySink::index_added`), every commit of the table writes the index's entries (ADR 0029
+   decision 2), including during recovery's replay. No read uses the tree yet.
+3. **Backfill at entry timestamp `T0`.** A maintenance step of the table scans the table at a
+   snapshot `S ≥ T0` (normally the current one, or a new one when a build restarts after a
+   crash) and writes one entry per visible row, **all at timestamp `T0`**. Every change after
+   `T0` is already in the tree's newer sources (decision 2), and those carry timestamps above
+   `T0`. So the backfilled entries are older than every write-only entry of the same key, and
+   the merge resolves them correctly whatever `S` is. The scan produces sorted chunks within a
+   memory bound, spills them as temporary run files, and merges them into the runs of the
+   tree's **last level**. While the index is `Building`, compactions of its tree do not write
+   the last level. The runs are installed in one manifest edit that also sets the tree's
+   persisted state to `Backfilled`. Temporary files are not in the manifest: a crash leaves
+   them to the orphan scan.
+4. **Completion flag, flipped in the commit section.** After the install, the builder holds
+   the commit section for an O(1) step. It sets the table's `complete(i)` flag and notes
+   `F`, the last assigned commit timestamp. A transaction's uniqueness probe (ADR 0029
+   decision 4) records whether it ran with `complete(i)` set. At commit validation, a write
+   to a table with a unique index `i` whose probe ran before the flag (or never ran, because
+   the snapshot's catalog lacks `i`) while `complete(i)` is now set fails with `SchemaChanged`
+   (retryable). The recent-change table records `i`'s tuples from `T0` on.
+5. **Validation, once.** For a unique index, the builder waits until `visible_ts ≥ F`, then
+   scans the complete tree at `V = visible_ts` for two visible entries with one non-NULL
+   prefix. Every commit at or below `F` is in `V`'s view. Every commit after `F` was checked
+   against the complete index or refused. A duplicate fails the build: the builder commits
+   `DropIndex` and records the reason (`UniqueViolation`) for `Engine::wait_index_ready`.
+6. **Ready.** The builder commits `IndexReady { index }`, a DDL record in a drained section
+   with a catalog version, after the validation. Non-unique indexes skip decision 5. After a
+   crash, recovery reopens a `Building` index in its persisted state. `Backfilled` resumes at
+   decision 4, and anything else restarts the backfill at a new snapshot.
+7. **Drops.** `drop_index` (bitmap or ordered) and `drop_projection` are DDL records
+   (`DropIndex`, `DropProjection`) in a drained section. From the drop's catalog version on,
+   the representation is gone for every snapshot: reads at any snapshot answer `NotCovered`
+   (the planner falls back to the table, so results stay correct), the table stops writing
+   its tree, and its runs or files leave the next manifest install and are deleted when no
+   root references them (the existing retirement path). `ColumnInUse` counts only
+   representations that are not dropped. Index and projection ids are never reused.
+
+## Alternatives considered
+
+- **Build inside the drained section.** It is simple, but it stops every commit for the
+  build's duration and breaks ADR 0019's work bound.
+- **Backfill entries at their row versions' timestamps.** Exact for every snapshot, but a
+  row updated after `T0` without touching the indexed columns has no write-only entry and a
+  version newer than `T0`. Its backfilled entry would then sit below an older one, breaking
+  the merge's newest-source-first rule, and a restarted build would need the timestamps of
+  versions the horizon may have pruned. `T0` is enough because no snapshot below `T1` reads
+  the index.
+- **PostgreSQL's `CREATE INDEX CONCURRENTLY` passes** (wait for older transactions, then a
+  second validation pass over rows changed meanwhile). The completion flag makes one
+  validation pass sufficient. The cost is that writers whose probe predates it retry with
+  `SchemaChanged`.
+- **A final duplicate check of recent changes inside the drained section.** Bounded only by
+  the write rate during validation, so it can violate ADR 0019 under load.
+- **Dropped representations stay readable for older snapshots until the horizon passes.**
+  This is exact, but every representation would need a retirement horizon of its own. With
+  `NotCovered` and the planner's fallback, older readers get correct results through the
+  table, at the cost of a slower read for them.
+
+## Consequences
+
+- `CREATE INDEX` returns at `T0`. Callers wait for `Ready` (or the failure) with
+  `Engine::wait_index_ready`. Until then, queries run as if the index did not exist.
+- Writers of a table that gains a unique index see at most one `SchemaChanged` per in-flight
+  transaction at the flag flip. The bench and model retry it as they retry conflicts.
+- The manifest's LSM entry records each index tree's state, so a database written by this
+  phase is a new format generation (Phase 23 spec, "Data formats").
+- `DROP COLUMN` of a column that an index or projection referenced works after their drop.
+  Phase 25's retirement of projections uses `drop_projection`.
+- A build that cannot finish (for example, an `Io` error in its scan) leaves the index
+  `Building` and retries with the storage task's backoff. It never blocks commits.
