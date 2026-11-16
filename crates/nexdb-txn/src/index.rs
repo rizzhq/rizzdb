@@ -656,7 +656,13 @@ impl IndexWriter {
     /// the code.
     /// Returns the containers copied. Phase 22: the row is the mutation's after-image
     /// (`Applied::row`; a patch's resolved image).
+    ///
+    /// The patch rule (Phase 22 exit 6, decision 9): a patch whose slots do not contain the
+    /// indexed column changes nothing (not D, not the codes, not `dirty_inserts`).
     fn apply_mutation(&mut self, ts: Timestamp, a: &Applied<'_>) -> u64 {
+        if !self.affected_by(a.mutation) {
+            return 0;
+        }
         let seq = a.mutation.row_id.sequence;
         let before = self.row_expected(seq);
         let mut containers = 0;
@@ -915,6 +921,15 @@ impl IndexWriter {
         }
     }
 
+    /// Whether a mutation can change the index: a put or a delete, or a patch naming its
+    /// column (the patch rule, Phase 22 exit 6).
+    fn affected_by(&self, m: &nexdb_log::RowMutation) -> bool {
+        match &m.op {
+            MutationOp::Patch { slots, .. } => slots.iter().any(|(c, _)| c.index() == self.column),
+            MutationOp::Put(_) | MutationOp::Delete => true,
+        }
+    }
+
     /// The replay-exact apply of one record ([`LoadedIndexWriter::apply_replay`]; only a
     /// loaded, unsettled writer runs it).
     ///
@@ -922,30 +937,37 @@ impl IndexWriter {
     ///
     /// `Unsupported` ("engine limit") when a put would exceed the index's code limit
     /// (`ValueCodes::try_intern`, code review of item 6, L3); the record is then partly
-    /// applied, and the caller drops the writer (the index is rebuilt, P3). Phase 22 (until
-    /// item 9's patch rule): `Unsupported` ("patch in derived replay") for a patch without an
-    /// after-image `images[i]`, checked before anything is applied.
+    /// applied, and the caller drops the writer (the index is rebuilt, P3). Phase 22: the
+    /// patch rule of [`Self::apply_mutation`]; a patch naming the column takes its new value
+    /// from the record, so it needs no after-image (`images[i]` may be `None`: a record
+    /// replayed only for derived components).
     fn replay_exact(&mut self, c: &CommitRecord, images: &[Option<Row>]) -> Result<()> {
         let table = self.table;
         let mut first = true;
-        let mine = || {
-            c.mutations
-                .iter()
-                .zip(images)
-                .filter(|(m, _)| m.table == table)
-        };
-        if mine().any(|(m, image)| matches!(m.op, MutationOp::Patch { .. }) && image.is_none()) {
-            return Err(Error::Unsupported {
-                message: "patch in derived replay".to_owned(),
-            });
-        }
-        for (m, image) in mine() {
+        for (m, image) in c
+            .mutations
+            .iter()
+            .zip(images)
+            .filter(|(m, _)| m.table == table)
+        {
+            if !self.affected_by(m) {
+                continue;
+            }
             let seq = m.row_id.sequence;
             let before = self.row_expected(seq);
-            let new = match Applied::new(m, image.as_ref(), None).row {
-                Some(row) => Some(
+            let value = match &m.op {
+                MutationOp::Patch { slots, .. } => slots
+                    .iter()
+                    .find(|(col, _)| col.index() == self.column)
+                    .map(|(_, v)| v),
+                _ => Applied::new(m, image.as_ref(), None)
+                    .row
+                    .map(|row| row.get_or(self.column, &self.shared.default)),
+            };
+            let new = match value {
+                Some(value) => Some(
                     self.codes
-                        .try_intern(row.get_or(self.column, &self.shared.default))
+                        .try_intern(value)
                         .ok_or_else(|| self.code_limit("replay"))?,
                 ),
                 None => None,
