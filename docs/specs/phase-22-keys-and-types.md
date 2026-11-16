@@ -1192,6 +1192,21 @@ Clarifications made during implementation (added by implementation commits).
   others' dirty length and `dirty_inserts` unchanged and moves five rows in `c`'s; lookups
   correct; a full-row update still touches every index; fails without the rule) and
   `a_loaded_index_replays_patches_without_images` (`index_file_tests.rs`).
+- **Item 8c.** (47) No engine change was left after items 8b1 and 9; the item is the recovery
+  tests of the test plan, in `crates/nexdb-txn/tests/persisted_recovery.rs`:
+  `loaded_representations_replay_patches_the_table_replays` (all three storages: patches
+  naming and not naming the projected and indexed slot above both `replay_from`s; both
+  representations load, none is rebuilt, both equal the row store) and
+  `derived_only_patches_keep_the_index_and_rebuild_the_projection` (LSM rule A with the
+  representations below the table: the loaded index replays the derived-only patches, the
+  projection is rebuilt with the reason "replay error (record at T): unsupported: patch in
+  derived replay" — the error's display adds `unsupported: ` to the spec's text — and both
+  then equal the row store). The other recovery cases of the test plan are in place: bases in
+  a run and in the replayed memtable (`reopen_after_patches_on_every_storage`), under an
+  older shape (`patches_across_schema_changes` now reopens), a patch of a missing row and of
+  another version (`engine_replay_applies_patches`). Also here: the work-bound test
+  `update_columns_reads_once_per_call` (`work_bound.rs`: one hold of the table's lock walking
+  one item per call, none for a second call on the own write).
 
 ## Review log
 
