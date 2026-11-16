@@ -1,6 +1,6 @@
 # 0030. Online index build, and dropping indexes and projections
 
-- **Status:** Proposed (Phase 23 draft)
+- **Status:** Proposed (Phase 23 draft, revised after review round 1)
 - **Date:** 2026-11-16
 - **Phase / spec:** [phase-23-ordered-secondary-indexes](../specs/phase-23-ordered-secondary-indexes.md)
 - **Related:** ADR 0029 (ordered indexes as table trees), ADR 0012 (catalog DDL and the
@@ -43,16 +43,22 @@ review). Phase 25 retires projections, so it needs a way to remove them.
    the merge resolves them correctly whatever `S` is. The scan produces sorted chunks within a
    memory bound, spills them as temporary run files, and merges them into the runs of the
    tree's **last level**. While the index is `Building`, compactions of its tree do not write
-   the last level. The runs are installed in one manifest edit that also sets the tree's
+   the last level and **drop no tombstone** (review round 1, finding 2). With the last level
+   reserved and empty, `at_base` (`crates/nexdb-lsm/src/compact.rs:132`) would otherwise call
+   an upper run base and elide a tombstone at `c > S` of a tuple the scan saw at `S`, leaving
+   the backfilled entry visible after the install. Shadowed versions are still dropped; a
+   tombstone is never elided before the install. The runs are installed in one manifest edit that also sets the tree's
    persisted state to `Backfilled`. Temporary files are not in the manifest: a crash leaves
    them to the orphan scan.
 4. **Completion flag, flipped in the commit section.** After the install, the builder holds
-   the commit section for an O(1) step. It sets the table's `complete(i)` flag and notes
-   `F`, the last assigned commit timestamp. A transaction's uniqueness probe (ADR 0029
-   decision 4) records whether it ran with `complete(i)` set. At commit validation, a write
-   to a table with a unique index `i` whose probe ran before the flag (or never ran, because
-   the snapshot's catalog lacks `i`) while `complete(i)` is now set fails with `SchemaChanged`
-   (retryable). The recent-change table records `i`'s tuples from `T0` on.
+   the commit section for an O(1) step. It sets the table's `complete(i)` flag and notes `F`,
+   the last assigned commit timestamp. A transaction's uniqueness probe (ADR 0029 decision 4)
+   records whether it ran with `complete(i)` set. **Every** commit's validation (not only a
+   commit whose catalog version is stale) checks each write that takes a tuple of a unique
+   index `i`. If `complete(i)` is now set and the write's probe ran before it, the commit fails
+   with `SchemaChanged` (retryable). Writes that take no tuple of `i` are not affected. A
+   snapshot whose catalog lacks `i` cannot reach this check: ADR 0029's `index_version` rule
+   has already refused it. The recent-change table records `i`'s tuples from `T0` on.
 5. **Validation, once.** For a unique index, the builder waits until `visible_ts ≥ F`, then
    scans the complete tree at `V = visible_ts` for two visible entries with one non-NULL
    prefix. Every commit at or below `F` is in `V`'s view. Every commit after `F` was checked
@@ -63,12 +69,21 @@ review). Phase 25 retires projections, so it needs a way to remove them.
    crash, recovery reopens a `Building` index in its persisted state. `Backfilled` resumes at
    decision 4, and anything else restarts the backfill at a new snapshot.
 7. **Drops.** `drop_index` (bitmap or ordered) and `drop_projection` are DDL records
-   (`DropIndex`, `DropProjection`) in a drained section. From the drop's catalog version on,
-   the representation is gone for every snapshot: reads at any snapshot answer `NotCovered`
-   (the planner falls back to the table, so results stay correct), the table stops writing
-   its tree, and its runs or files leave the next manifest install and are deleted when no
-   root references them (the existing retirement path). `ColumnInUse` counts only
-   representations that are not dropped. Index and projection ids are never reused.
+   (`DropIndex`, `DropProjection`) in a drained section, and a drop of an ordered index bumps
+   its table's `index_version` (ADR 0029 decision 5). From the drop on, the representation is
+   gone for every snapshot, older ones included (review round 1, finding 5):
+   - a read checks the **latest** catalog, or the table's tree set, not only the snapshot's
+     list, and answers `NotCovered`. The planner falls back to the table, so results stay
+     correct;
+   - a read already open keeps its root (`ChunkedRead` holds it), so it finishes on the trees
+     it started with;
+   - a uniqueness probe of a dropped index is skipped (the write cannot commit anyway: the
+     drop's `index_version` refuses it).
+
+   The table stops writing the tree. Its runs or files leave the next manifest install and
+   are deleted when no root references them (the existing retirement path). `ColumnInUse`
+   counts only representations that are not dropped. Index and projection ids are never
+   reused.
 
 ## Alternatives considered
 
@@ -95,8 +110,10 @@ review). Phase 25 retires projections, so it needs a way to remove them.
 
 - `CREATE INDEX` returns at `T0`. Callers wait for `Ready` (or the failure) with
   `Engine::wait_index_ready`. Until then, queries run as if the index did not exist.
-- Writers of a table that gains a unique index see at most one `SchemaChanged` per in-flight
-  transaction at the flag flip. The bench and model retry it as they retry conflicts.
+- Writers of a table see at most one `SchemaChanged` per in-flight transaction at a create or
+  drop of an ordered index (`index_version`), and, for a unique index, writers that take one
+  of its tuples see one more at the flag flip. The bench and model retry it as they retry
+  conflicts.
 - The manifest's LSM entry records each index tree's state, so a database written by this
   phase is a new format generation (Phase 23 spec, "Data formats").
 - `DROP COLUMN` of a column that an index or projection referenced works after their drop.

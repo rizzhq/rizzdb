@@ -1,6 +1,6 @@
 # 0029. Ordered secondary indexes as trees of the table
 
-- **Status:** Proposed (Phase 23 draft)
+- **Status:** Proposed (Phase 23 draft, revised after review round 1)
 - **Date:** 2026-11-16
 - **Phase / spec:** [phase-23-ordered-secondary-indexes](../specs/phase-23-ordered-secondary-indexes.md)
 - **Related:** ADR 0025 (encoded keys; its reserved nullable and float components are
@@ -40,6 +40,11 @@ table, in the same apply as the key tree.
    and rows agree by construction, and **no recheck** against the row is needed (unlike ADR
    0008). The key tree stays as it is: it is the primary-key instance of the same mechanism,
    in the *unique point form* below.
+
+   Index trees are **authority, not representations**: they share the table's `replay_from`
+   and its manifest entry, have no `RepKey`, no coverage watermark and no
+   `content_fallbacks` rebuild. A corrupt index run is `StorageCorrupted` for the table, as a
+   corrupt row or key run is (the table's corrupt-tree fast fail applies).
 2. **Entry layout.** An index over columns `(c1, …, ck)` (1 to 16 distinct live columns)
    writes, for every row, the entry key `enc(c1, …, ck) ‖ seq`. `enc` is ADR 0025's encoding,
    extended by its reserved forms: a **nullable** column's component is prefixed `0x00` (NULL;
@@ -54,7 +59,8 @@ table, in the same apply as the key tree.
    the new, and a delete writes a tombstone.
 3. **Unique indexes use the same layout.** Uniqueness is a property checked on the **prefix**
    `enc(c1, …, ck)`. A tuple with a NULL component is never a duplicate (NULLs are distinct,
-   as in SQL and PostgreSQL's default). Each run of an index tree builds its Bloom filter over
+   as in SQL and PostgreSQL's default). A NaN is not NULL: `F64` has one canonical NaN, equal
+   to itself, so two rows with NaN in a unique `Float64` column are duplicates. Each run of an index tree builds its Bloom filter over
    the entry prefixes (the key without its last 8 bytes), so a uniqueness probe skips runs as a
    point read does. The probe seeks the merged tree to the prefix and returns the first owner
    visible at the snapshot whose entry starts with it.
@@ -62,18 +68,33 @@ table, in the same apply as the key tree.
    - At the write (`insert`, and `update`/`update_columns` when the new row's indexed tuple
      differs from the old), against the snapshot: a visible committed owner of the prefix,
      other than a row this transaction rewrote, or an own row holding the tuple, is
-     `UniqueViolation { table, index }`.
+     `UniqueViolation { table, index }`. Own rows are found through a per-index hash map of
+     the tuples the write set holds (maintained with the write set), not by walking it.
    - At commit validation, against concurrent commits: the recent-change table also records,
      per unique index, every tuple a commit took (the new row's) or freed (the old row's), and
      a write that takes a tuple conflicts (`WriteConflict` with
      `ConflictTarget::IndexKey { index, key }`) if any commit after `read_ts` changed it.
      Without unique indexes the table records nothing new.
-5. **Prepared index deltas.** `Txn::prepare` computes, per write and per ordered index of the
-   table at the transaction's catalog version, the old and new entry keys (`IndexDelta`; none
-   when the tuple is unchanged), from the after-image and from the version the write
-   supersedes (which `overlaid_with_prev` already reads). `Applied` carries them to every
-   storage. Replay computes them from the resolved images (ADR 0027 decision 2: the replay
-   reads the superseded version anyway). `apply` stays infallible and does no I/O.
+5. **Index deltas and the index version** (review round 1, findings 1 and 3).
+   - Each table has an **`index_version`**: the catalog version of the last `CreateIndex` or
+     `DropIndex` of one of its ordered indexes. A write of the table commits only if its
+     snapshot's `index_version` for the table equals the latest. Otherwise validation, in the
+     section, fails it with `SchemaChanged` (retryable), as the shape rule does. So every
+     committed write computed its entries for exactly the index set current at its commit
+     timestamp: no commit after `T0` lacks the new index's entries, and none writes entries of
+     a dropped index.
+   - The **old entry keys are recorded at write time.** When `update`, `update_columns` or
+     `delete` reads the version it supersedes (it does so already), it stores that version's
+     entry key per ordered index in the write set. This happens only for tables with ordered
+     indexes; for other tables the write set gains nothing. `prepare` builds the deltas
+     (`IndexDelta`; none when the tuple is unchanged) from those keys and the after-image,
+     without re-reading. `Applied` carries them to every storage.
+   - **Replay** computes the deltas from the resolved images (ADR 0027 decision 2: replay
+     reads the superseded version anyway), for the table's index set at the record's commit
+     timestamp. That is the set the live commit used (first point), so recovered trees equal
+     live ones.
+   - `apply` stays infallible and does no I/O. It skips a delta whose index the table no
+     longer holds. By the first point this cannot happen, but apply does not rely on it.
 6. **Every storage implements the trees** behind `TableReader` / `ApplySink` (ADR 0024):
    the LSM (row-primary and column-primary tables) as runs, and the reference authority as
    in-memory ordered maps (the test oracle). The insert-only columnar test authority refuses
@@ -116,7 +137,9 @@ table, in the same apply as the key tree.
 - The recent-change table grows by the unique indexes' tuples; pruning is unchanged
   (`prune_budget` counts one entry per recorded tuple).
 - NULL and `Float64` components exist in index keys only; primary keys keep ADR 0025's key
-  types.
+  types. A unique index whose columns include every primary-key column is refused
+  (`InvalidSchema`): it is unique by construction.
+- Creating or dropping an ordered index makes in-flight writers of that table retry once with
+  `SchemaChanged` (the `index_version` rule).
 - The query planner can push an equality prefix plus one range of an index into a key range.
-  The same rule could serve composite primary keys (ADR 0025 left it to P3); see the Phase
-  23 spec.
+  The same rule for composite primary keys stays out of Phase 23 (a Phase 24 follow-up).
