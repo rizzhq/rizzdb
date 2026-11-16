@@ -1010,6 +1010,21 @@ Clarifications made during implementation (added by implementation commits).
   the one-column golden gains the count byte). Each `CreateTable` record and checkpointed table
   grows by one byte; the async crash-loop pins (debug builds, as CI) still pass unchanged, so
   no re-search was needed.
+- **Review of items 4–5b.** (32) Binding still accepts a decimal literal of the column's scale
+  beyond its precision (comparison ignores precision, decision of item 5b), so the planner,
+  not the binder, decides: `usable_conjuncts(def, filter)` drops a conjunct whose literal
+  `def.columns[c].data_type.admits(v)` refuses, and the conjunct stays in the residual filter,
+  where the typed kernel compares integers of any size. Such a filter therefore never uses a
+  point read, key range, index or pushdown (forcing the index path is
+  `AccessPathUnavailable` when no other conjunct is usable). The zone-map assertion uses
+  `Engine::lsm_stats().column_values_skipped`. (33) The dispatch check now exempts test items
+  the way the probe check does (an item under `#[cfg(test)]` / `#[cfg(all(test, …))]` at any
+  indentation, to its closing brace) instead of "to the end of the file"; the tree still
+  reports nothing. A brace in a string or char literal of a test item would shift the end of
+  the exemption (no such item exists); left as a documented limit. (34) `avg_finish` divides
+  the once-converted sum by `count` (or `count × 10^s`, computed in `u128` and converted)
+  once; for `Int64` the result is unchanged, and `new_type_queries_on_every_path` pins the
+  decimal formula.
 
 ## Review log
 
@@ -1049,6 +1064,10 @@ the work item becomes `Reviewed`.
 | 1–3 | review (L3) | `p0_type_from_tag` is test-only | Used by the projection file's S5 check; the change table stands (note 18) |
 | 1–3 | review (L4) | `legacy_database` (`checkpoint.rs:81`) recognizes only format 1 | Formats 2 and 3 recognized; `segment_holds_data` counts CRC-valid frames of older payload formats; a manifest-less case in `databases_before_phase_22_are_refused`; note 19 |
 | 1–3 | review (question) | CI profile of the async crash loops vs the debug pin search | CI runs debug builds (three jobs); pins pass under each (note 20) |
+| 4–5b | review (1, medium-high) | A decimal literal beyond its column's precision binds (`DataType::comparable` ignores precision, `query.rs:455`; `of_literal` types it `Decimal(18, s)`), then `usable_conjuncts` (`plan.rs:84`) makes it a point key, key range, index value or pushdown range, each validated with `admits`: `TypeMismatch` on those paths, and results differing by storage (`k < 1000.00` on `Decimal(4, 2)`) | `usable_conjuncts` keeps only conjuncts whose literal the column's type admits; the rest stay residual (the `I64` compare kernel handles any integer); test `decimal_literals_beyond_the_column_precision` (`=`, `<`, `>`, `<=` with ±1000.00 on a key and an indexed column, every path, three storages); note 32 |
+| 4–5b | review (2, low) | No assertion that a `Date` zone map excludes blocks; no `Decimal` index scan through the planner | `new_types_through_every_storage` asserts `column_values_skipped` grows on the column-primary `Date` filter; the new query test plans and runs an index scan on the `Decimal(4, 2)` column; note 32 |
+| 4–5b | review (3, low) | Dispatch check: an alias (`DataType as T; T::Date`) is not caught; a column-0 `#[cfg(test)] mod` exempts the rest of the file; braces in literals | Imports renaming `Value`/`DataType`/`TypeKind` are flagged; test items are exempt by brace depth up to their closing brace, as in the probe check; fixture lines for both (13 flagged); braces in literals noted only; note 33 |
+| 4–5b | review (4, low) | `avg_finish` (`types.rs:610`) rounds three times | One division by `count × 10^s` (exact in `u128`) of the sum converted once; the model mirrors it; note 34 |
 
 ## Retro
 

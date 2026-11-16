@@ -11,6 +11,8 @@ use nexdb_core::DataType::{
     Timestamp, // VIOLATION: a braced import over several lines
 };
 use nexdb_core::{DataType, Decimal, TimestampMicros, Value}; // the types, not variants
+use nexdb_core::DataType as T; // VIOLATION: an alias hides the enum's variants (T::Date)
+use nexdb_core::{TypeKind as K, Value}; // VIOLATION: a braced alias
 
 fn storage(v: &Value, t: DataType) -> i64 {
     let a = matches!(v, Value::Decimal(_)); // VIOLATION: a Value variant
@@ -53,4 +55,21 @@ mod tests {
     fn test_code_is_exempt() -> Value {
         Value::Date(nexdb_core::Date::MIN)
     }
+}
+
+#[cfg(test)]
+fn a_test_helper() -> Value {
+    Value::Timestamp(nexdb_core::TimestampMicros::MIN)
+}
+
+#[cfg(all(test, loom))]
+mod loom_tests {
+    fn exempt_too() -> bool {
+        matches!(DataType::Date, DataType::Date)
+    }
+}
+
+// Code after a test module is checked again (the exemption ends at its closing brace).
+fn after_the_test_module(t: DataType) -> bool {
+    t == DataType::Timestamp // VIOLATION: code after a test module
 }

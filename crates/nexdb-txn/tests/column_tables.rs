@@ -314,7 +314,15 @@ fn new_types_through_every_storage() {
                 upper: Bound::Excluded(day(160)),
             };
             let columns = [ColumnId::new(2), ColumnId::new(1)];
+            let skipped = e.lsm_stats().column_values_skipped;
             let got = tx.scan_table_columns(t, &columns, Some(&filter)).unwrap();
+            if storage == RowStorage::Column {
+                // Review of items 4–5b (finding 2): the `Date` zone maps exclude blocks.
+                assert!(
+                    e.lsm_stats().column_values_skipped > skipped,
+                    "a Date zone map excluded a block"
+                );
+            }
             assert_eq!(got.columns[1].data_type(), def.columns[1].data_type);
             let expect: Vec<Vec<Value>> = want
                 .iter()
