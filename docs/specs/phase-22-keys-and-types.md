@@ -801,8 +801,8 @@ the implementation notes.
 | 4 | `Column { data_type }` with `Column::new` (P0 only, documented) and `Column::typed` (non-test literals replaced, mechanical); `push`/`get`/`empty` through `physical`/`from_physical` | Batch tests on every type; full DoD | 3 | Implemented | `da8b792` |
 | 5a | New types through storage: `colblock` physical encodings and zone maps, `run.rs`, key encoding of `I64` types, bitmap index types (`is_index_type`, index file data types); projections reject; the storage crates' temporary arms replaced | Column-primary new-type tests; index tests on a `Date` and a `Decimal` column; projection rejection test | 4 | Implemented (schema gate removed here, note 22) | `ed957af` |
 | 5b | New types through queries and the sweep: binding (`BoundExpr::data_type` with `of_literal`, `comparable` at `query.rs:446`, `kind` at `:352`/`:432`), kernels (`SUM`/`AVG` through `sum_finish`/`avg_finish`, `MIN`/`MAX`, `SUM(Date)` rejected); the remaining temporary arms replaced; the schema gate removed; the dispatch check in `check-disallowed.sh` with its fixture (every form, braced imports included) | Query tests of the test plan; dispatch check fires on the fixture and passes on the tree; exit 4 | 5a | Implemented | `f372cbe` |
-| 6 | `Key` in `nexdb-core/src/key.rs` over key-column types (`Key::encode_typed(&[DataType], &[Value])`, `of_values`, `decode_typed`, `succ`, display); a new range type over `Key` in `range.rs` under the temporary name `EncodedKeyRange` (`from_typed_values(&[DataType], ..)`, `prefix_typed`), beside today's `KeyRange`, whose callers are untouched; not yet wired | Key proptests (exit 1 order property); range tests including the all-`0xFF` cases | 3 | Pending | |
-| 7a | Composite `TableDef::primary_key: Vec<ColumnId>`, `TableDefInput`, `validate`, `evolve`, `is_key_column`, `key_types()`, `key_of -> Key`; the `TableDef` wrappers `Key::encode(def, ..)`, `Key::decode(def)`, `EncodedKeyRange::from_values(def, ..)` / `prefix(def, ..)`; `put_table_def`/`get_table_def`; a shim `TableDef::key_value(&Row) -> &Value` (asserts a one-column key) for callers not yet on `Key` | Schema tests; codec golden for a composite `CreateTable`; full DoD | 3, 6 | Pending | |
+| 6 | `Key` in `nexdb-core/src/key.rs` over key-column types (`Key::encode_typed(&[DataType], &[Value])`, `of_values`, `decode_typed`, `succ`, display); a new range type over `Key` in `range.rs` under the temporary name `EncodedKeyRange` (`from_typed_values(&[DataType], ..)`, `prefix_typed`), beside today's `KeyRange`, whose callers are untouched; not yet wired | Key proptests (exit 1 order property); range tests including the all-`0xFF` cases | 3 | Implemented | `36935ae` |
+| 7a | Composite `TableDef::primary_key: Vec<ColumnId>`, `TableDefInput`, `validate`, `evolve`, `is_key_column`, `key_types()`, `key_of -> Key`; the `TableDef` wrappers `Key::encode(def, ..)`, `Key::decode(def)`, `EncodedKeyRange::from_values(def, ..)` / `prefix(def, ..)`; `put_table_def`/`get_table_def`; a shim `TableDef::key_value(&Row) -> &Value` (asserts a one-column key) for callers not yet on `Key` | Schema tests; codec golden for a composite `CreateTable`; full DoD | 3, 6 | Implemented (composite keys gated in the engine until 7d, note 30) | `3fcb52b` |
 | 7b1 | `Key` in the write path: `WriteOp::Delete(Key, _)`, `Prepared.keys`, `ConflictTable` and its tests, `ConflictTarget::Key(Key)`, `Prev::key`, recovery `RowLookup::key_taken(&Key)` and `OwnedPrev::key` | Conflict-table unit tests on `Key`; engine tests unchanged | 7a | Pending | |
 | 7b2 | `Key` in the read path: `TableReader::get_by_key`/`key_owner(&Key)`, `key_range(&EncodedKeyRange)`, `KeysChunk::resume` and the key cursor on `Key` (`chunked.rs`), reference and columnar key maps and `key_chunk` resumes | Engine and read-cursor tests unchanged and green on reference storage | 7b1 | Pending | |
 | 7c | LSM key tree on `Key` bytes: apply, `key_owner`, `get_by_key`, `key_range` byte bounds and byte cursor resume; `encode_pk`/`decode_pk` deleted | Exit 1 (`rg`); LSM-vs-reference harness; key range test; `NEXDB_LSM_TINY` | 7b2 | Pending | |
@@ -975,6 +975,41 @@ Clarifications made during implementation (added by implementation commits).
   naming the variant; the codec's six tag functions are skipped by name (brace depth), and
   the fixture holds a `put_value` to prove it. Test code is exempt as in the slot check. On
   the tree it reports nothing; `rg 'phase-22/5' crates` finds nothing.
+- **Item 6.** (29) `Key::encode_typed` names a component's **position** in its errors
+  (`ColumnId::new(i)` for component `i`); the `TableDef` wrappers of item 7a map it to the key
+  column. Added beside the spec's API: `Key::of_values(types, values)` takes an iterator of
+  value references (the unchecked form, `debug_assert`s only); `Key::succ` returns `None` for
+  all-`0xFF` and empty bytes; `display_typed` writes one value bare and several in
+  parentheses, each as `Value::literal_text` (`('a', decimal'2.50', 7)`), and `key <hex>`
+  for bytes that do not decode; `Debug` is `Key(<hex>)`. `decode_typed` requires the whole
+  key to decode (no trailing bytes) and is canonical: a text `0x00` followed by anything but
+  `0x00` or `0xFF` is refused, so whatever decodes re-encodes to the same bytes (tested on
+  arbitrary bytes). `EncodedKeyRange::from_typed_values` with an all-`0xFF` excluded lower
+  prefix (the empty range) still checks the upper bound's values. The key strategies are
+  shared with the range tests (`key::tests`, `pub(crate)`).
+- **Item 7a.** (30) **Deviation: a temporary gate for composite keys.** `TableDef::validate`
+  accepts composite keys, but until item 7d the engine's key paths read one key value
+  (through the shims), so `TableDef::check_engine_key` returns `Unsupported` ("composite
+  primary keys are not supported yet (Phase 22 item 7d)") for a key of more than one column.
+  `create_table` checks it after `validate` (test in `create_table_rules`), and so do the
+  replay validation of a `CreateTable` record (`meta.rs`) and the checkpointed-state decoder
+  (`state.rs`), so a crafted or later-format file cannot reach a shim's assertion. Item 7d
+  deletes the gate. (31) Shims beside the spec's `key_value`: `TableDef::key_column()`
+  (the one key column, asserting a one-column key) replaces the `def.primary_key` reads as a
+  `ColumnId` in `txn.rs`, `lsm.rs`, `plan.rs`, `meta.rs`, `state.rs` and today's
+  `KeyRange::validate`; every caller of the old `key_of(&Row) -> &Value` (in `nexdb-log`
+  `state.rs`/`recovery.rs`, `nexdb-txn` `txn.rs`/`reference.rs`/`columnar.rs`/`lsm.rs`/
+  `catalog.rs`/`recovery.rs`/`testing.rs`, and `tests/model`) calls `key_value`, and
+  `key_of` returns the `Key` (`Key::of_row`, which encodes the key slots without building a
+  types list). Mechanical: `primary_key: vec![…]` in every `TableDef`/`TableDefInput` literal
+  (64 files, tests, bench and model). `evolve` refuses the drop of any key column ("a
+  primary key column cannot be dropped"); `validate` adds "primary key has no columns",
+  "… more than 16 columns", "duplicate primary key column" and "primary key column is
+  dropped". Codec: `key_count: u8`, then the ids; a count of 0 or above 16 is the decode
+  error "primary key of N columns (1 to 16)" (golden `composite_key_create_table_golden_bytes`;
+  the one-column golden gains the count byte). Each `CreateTable` record and checkpointed table
+  grows by one byte; the async crash-loop pins (debug builds, as CI) still pass unchanged, so
+  no re-search was needed.
 
 ## Review log
 
