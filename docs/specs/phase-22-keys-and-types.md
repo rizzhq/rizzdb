@@ -1065,6 +1065,23 @@ Clarifications made during implementation (added by implementation commits).
   bytes to a `Key`, for resumes), valid for one-column keys and full-length bounds only; its
   missing-row corruption message names the key with `Key::display`. The shim
   `key_value_of` is no longer used by `Txn` or replay.
+- **Item 7c.** (40) The LSM key tree stores `Key` bytes: `apply` appends `key_of(row)` for an
+  insert and `prev.key` for a delete, `key_owner`/`get_by_key` look up `key.as_bytes()`, and a
+  key range's bounds and the cursor's resume are the encoded keys' bytes as they are (no
+  successor or decoding: `KeyRange` bounds are already tree bounds). A resume key that does
+  not decode as a key of the table stays `StorageCorrupted` (checked once per chunk with
+  `Key::decode`). `encode_pk`/`decode_pk` and their tests are deleted (`nexdb-lsm/src/key.rs`
+  keeps `row_key`, `row_sequence`, `entry_cmp`; the order and range properties are `Key`'s
+  tests in `nexdb-core`), and so is the `key_value_of` shim. New test
+  `text_keys_with_nuls_order_by_value_in_the_key_tree` (`lsm/tests.rs`: text keys with NULs and
+  shared prefixes across a memtable and a run, a delete, chunked key ranges against the
+  reference table). **Format:** `Int64`, `Bool` and the `I64` types encode as before; a text
+  key gains its escapes and terminator. No format bump: runs are reachable only through a v3
+  manifest (decision 11), the generation item 1 introduced for the whole phase, and no
+  released database or committed fixture holds v3 runs. Only an LSM database with text keys
+  written by a development build between items 1 and 7c would hold old-style key-tree keys,
+  which its new reads would miss or report as corrupt (as note 37 for the catalog). WAL bytes
+  are unchanged (only run files of text-keyed LSM tables grow), and the crash-loop pins pass.
 
 ## Review log
 

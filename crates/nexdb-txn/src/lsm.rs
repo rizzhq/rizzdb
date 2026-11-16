@@ -44,7 +44,7 @@ use nexdb_log::files::{FileId, corrupted};
 use nexdb_log::manifest::{LsmEntry, LsmTree, LsmTreeKind, RunRef};
 use nexdb_log::{Checkpointer, MutationOp, Vfs};
 use nexdb_lsm::colblock::{BlockFormat, ColumnSpec};
-use nexdb_lsm::key::{encode_pk, row_key};
+use nexdb_lsm::key::row_key;
 use nexdb_lsm::{
     BlockCache, Compaction, CompactionConfig, FlushJob, FlushOutput, KeyLogRoot, KeyLogWriter,
     LEVELS, Levels, Mem, MergeCursor, Origin, Picker, RunHandle, RunOptions, RunValue, Tree,
@@ -1031,31 +1031,12 @@ fn std_lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Phase 22 items 7b2–7c: the key tree's bytes of an encoded key of a one-column-key table
-/// (`encode_pk` of its value); item 7c stores `Key` bytes and deletes it.
-fn tree_key(def: &TableDef, key: &Key) -> Vec<u8> {
-    encode_pk(&def.key_value_of(key))
-}
-
-/// Phase 22 items 7b2–7c: the encoded key of key-tree bytes; `None` if they do not decode.
-fn key_of_tree(def: &TableDef, bytes: &[u8]) -> Option<Key> {
-    let t = def.columns[def.key_column().index()].data_type;
-    let v = nexdb_lsm::key::decode_pk(bytes, t)?;
-    Key::encode(def, std::slice::from_ref(&v)).ok()
-}
-
-fn bound_key(def: &TableDef, b: Bound<&Key>) -> Bound<Vec<u8>> {
+/// A key-range bound as key-tree bytes: the key tree's keys are `Key` bytes (ADR 0025), so a
+/// range of encoded keys is a range of tree keys as it is.
+fn bound_key(b: Bound<&Key>) -> Bound<&[u8]> {
     match b {
-        Bound::Included(k) => Bound::Included(tree_key(def, k)),
-        Bound::Excluded(k) => Bound::Excluded(tree_key(def, k)),
-        Bound::Unbounded => Bound::Unbounded,
-    }
-}
-
-fn as_ref_bound(b: &Bound<Vec<u8>>) -> Bound<&[u8]> {
-    match b {
-        Bound::Included(k) => Bound::Included(k),
-        Bound::Excluded(k) => Bound::Excluded(k),
+        Bound::Included(k) => Bound::Included(k.as_bytes()),
+        Bound::Excluded(k) => Bound::Excluded(k.as_bytes()),
         Bound::Unbounded => Bound::Unbounded,
     }
 }
@@ -2304,7 +2285,7 @@ impl TableReader for LsmAuthority {
         assert_outside_commit_section();
         // One root for both trees (review 13b-6).
         let root = self.load();
-        let Some(seq) = Self::owner_in(&root, &tree_key(&self.def, key), ts)? else {
+        let Some(seq) = Self::owner_in(&root, key.as_bytes(), ts)? else {
             return Ok(None);
         };
         match Self::row_in(&root, seq, ts)? {
@@ -2316,7 +2297,7 @@ impl TableReader for LsmAuthority {
     fn key_owner(&self, ts: Timestamp, key: &Key) -> Result<Option<RowId>> {
         assert_outside_commit_section();
         let root = self.load();
-        Ok(Self::owner_in(&root, &tree_key(&self.def, key), ts)?.map(row_id))
+        Ok(Self::owner_in(&root, key.as_bytes(), ts)?.map(row_id))
     }
 
     /// Phase 21 item 7: one root for the call and one batched point read of the row tree
@@ -2530,20 +2511,19 @@ impl crate::chunked::ChunkSource for LsmAuthority {
     ) -> Result<crate::chunked::KeysChunk> {
         assert_outside_commit_section();
         crate::chunked::check_chunk_max(max)?;
-        let upper = bound_key(&self.def, range.upper.as_ref());
-        let below_upper = |k: &[u8]| match &upper {
-            Bound::Included(u) => k <= &u[..],
-            Bound::Excluded(u) => k < &u[..],
+        let upper = bound_key(range.upper.as_ref());
+        let below_upper = |k: &[u8]| match upper {
+            Bound::Included(u) => k <= u,
+            Bound::Excluded(u) => k < u,
             Bound::Unbounded => true,
         };
         let from = match after {
-            Some(key) => Bound::Excluded(tree_key(&self.def, key)),
-            None => bound_key(&self.def, range.lower.as_ref()),
+            Some(key) => Bound::Excluded(key.as_bytes()),
+            None => bound_key(range.lower.as_ref()),
         };
         // One root for both trees (review 13b-6).
         let root = self.load();
-        let mut cursor =
-            MergeCursor::new(&root.key_mems(), root.version.keys(), as_ref_bound(&from))?;
+        let mut cursor = MergeCursor::new(&root.key_mems(), root.version.keys(), from)?;
         let mut chunk = crate::chunked::KeysChunk::default();
         // Phase 21 item 7: walk the keys first, then read their rows by one batched point read
         // of the row tree in the same root, and emit in key order.
@@ -2575,8 +2555,7 @@ impl crate::chunked::ChunkSource for LsmAuthority {
             match rows.binary_search_by_key(&seq, |(id, _, _)| id.sequence) {
                 Ok(i) => chunk.rows.push(rows[i].clone()),
                 Err(_) => {
-                    let key = key_of_tree(&self.def, &key).unwrap_or_else(|| Key::from_bytes(&key));
-                    return Err(self.missing_row(ts, &key, seq));
+                    return Err(self.missing_row(ts, &Key::from_bytes(&key), seq));
                 }
             }
         }
@@ -2584,12 +2563,15 @@ impl crate::chunked::ChunkSource for LsmAuthority {
             return Ok(chunk);
         }
         chunk.resume = match last {
+            // A tree key that is no key of the table is corruption (checked once per chunk).
             Some(k) => Some(
-                key_of_tree(&self.def, &k).ok_or_else(|| Error::StorageCorrupted {
-                    file: format!("table {}", self.def.id),
-                    offset: 0,
-                    reason: "an undecodable primary key in the key tree".to_owned(),
-                })?,
+                Some(Key::from_bytes(&k))
+                    .filter(|key| key.decode(&self.def).is_some())
+                    .ok_or_else(|| Error::StorageCorrupted {
+                        file: format!("table {}", self.def.id),
+                        offset: 0,
+                        reason: "an undecodable primary key in the key tree".to_owned(),
+                    })?,
             ),
             None => None,
         };
@@ -2648,7 +2630,7 @@ impl ApplySink for LsmAuthority {
                 MutationOp::Put(row) => {
                     w.rows.append(m.row_id, commit_ts, Some(row.values()));
                     if a.prev.is_none() {
-                        let key: std::sync::Arc<[u8]> = encode_pk(self.def.key_value(row)).into();
+                        let key: std::sync::Arc<[u8]> = self.def.key_of(row).as_bytes().into();
                         w.keys.append(key, commit_ts, Some(seq));
                     }
                     let new = nexdb_log::codec::row_len(row) as u64;
@@ -2658,12 +2640,7 @@ impl ApplySink for LsmAuthority {
                     w.rows.append(m.row_id, commit_ts, None);
                     debug_assert!(a.prev.is_some(), "a delete supersedes a live row");
                     if let Some(p) = a.prev {
-                        w.keys.append(
-                            // Phase 22 item 7c puts the key tree on `Key` bytes.
-                            encode_pk(&self.def.key_value_of(p.key)).into(),
-                            commit_ts,
-                            None,
-                        );
+                        w.keys.append(p.key.as_bytes().into(), commit_ts, None);
                     }
                 }
             }

@@ -391,20 +391,6 @@ impl TableDef {
         self.primary_key[0]
     }
 
-    /// Phase 22 shim (items 7b1–7d): the value of a one-column key of this table, for readers
-    /// not yet on [`Key`]. Item 7d deletes it.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the key has more than one column or `key` is not a key of this table (keys
-    /// reaching it are encoded from checked rows or values).
-    pub fn key_value_of(&self, key: &Key) -> Value {
-        let column = self.key_column();
-        let mut values = key.decode(self).expect("a key of this table");
-        debug_assert_eq!(values.len(), 1, "one-column key {column}");
-        values.swap_remove(0)
-    }
-
     /// Phase 22 shim (items 7a–7d): the primary-key value of a row that passed
     /// [`TableDef::check_row`], for callers not yet on [`Key`]. Item 7d deletes it.
     ///
