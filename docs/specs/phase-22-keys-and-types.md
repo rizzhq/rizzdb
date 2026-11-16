@@ -1315,14 +1315,19 @@ Clarifications made during implementation (added by implementation commits).
   counts what ran (patches applied and refused, ranges with an excluded two-component bound
   and several rows on both tables, prefix ranges with rows on both, negative keys inserted)
   and asserts each kind at least 20 times; the earlier count assertion had not applied
-  (`refused` was printed, not asserted). `nexdb-memory` counts with `peak_alloc` (a new
-  dependency, in place of `stats_alloc`, which the allocation tests keep): live bytes and their peak are kept on every
-  allocation and the peak is reset before each build, so `build-transient` no longer depends
-  on a polling thread that missed peaks under load (`handover_builds_stream_within_two_chunks`
-  failed once in a loaded DoD run). A reallocation counts both blocks until the old one is
-  freed, so the measured transients are higher (developer VM, `--rows 100000`: items
-  projection 114 / 125 KiB, index 27 / 46 KiB, against bounds of 215–230 and 65–66 KiB) and
-  stay within bounds. `content_fallbacks`: a record at the table's `replay_from` is exempt,
+  (`refused` was printed, not asserted). `fb3ce71` made `nexdb-memory` count with
+  `peak_alloc` (peak kept on every allocation, reset before each build); the code review of
+  item 11 found that it also replaces `realloc` (always allocate, copy, free) and
+  `alloc_zeroed` for the whole binary, which would change the V4, larger-than-memory and
+  oversized-reopen figures against earlier phases, so it is reverted to `stats_alloc` and the
+  polling sampler. No crate found wraps `System`, delegates `realloc` and `alloc_zeroed` and
+  keeps a resettable peak (`cap` has no reset and misses `realloc` growth;
+  `allocation-counter` counts per thread; `tracking-allocator` adds a header to every
+  allocation), and our own counting allocator would need `unsafe` (an ADR): the
+  load-sensitive `build-transient` sampler is open. The only figures measured under
+  `peak_alloc` are this note's developer-VM `build-transient` transients (items projection
+  114 / 125 KiB, index 27 / 46 KiB at `--rows 100000`) and the DoD runs at `fb3ce71`; no
+  gateway suite runs `nexdb-memory`. `content_fallbacks`: a record at the table's `replay_from` is exempt,
   one above it is not, and reasons whose record does not parse are fallbacks (tested).
 
 ## Review log
@@ -1390,10 +1395,13 @@ the work item becomes `Reviewed`.
 | 8c–8d | review (L6) | `recovery.rs:303` rule untested | `a_patch_whose_lookup_returns_no_base_row_is_a_violation` (`state.rs`, a faulty `RowLookup`); note 50 |
 | 8c–8d | review (L7) | The 8c tests do not assert where their patches lie | `rep_from, table_from < T` and `rep_from < T ≤ table_from` (the rebuild's record parsed); note 50 |
 | 10 | review (M1) | The differential's keys were `(Int64, Int64)` in `0..3` only: no negative keys, no `Text` or `Date` key components stored end to end | Keys in `-2..4`; a `codes` table keyed `(Text, Date)` with NUL, `ÿ`, U+10FFFF and pre-epoch dates, prefix and range ops with excluded bounds; test-plan wording updated; note 53 |
-| 10 | review (M2) | `handover_builds_stream_within_two_chunks` is load-sensitive: `peak_during` samples with a spinning thread | The allocator keeps the peak (`peak_alloc`, reset before each build), no sampler; note 53 |
+| 10 | review (M2) | `handover_builds_stream_within_two_chunks` is load-sensitive: `peak_during` samples with a spinning thread | `peak_alloc` in `fb3ce71`, reverted by the review of item 11 (it replaces `realloc` and `alloc_zeroed`); open: no fitting crate, an own allocator needs an ADR; note 53 |
 | 10 | review (L3) | `gen_lines_write` ignores `insert_only` | Inserts and reads only in insert-only histories; note 53 |
 | 10 | review (L4) | No assertion that excluded two-component bounds and prefix scans are drawn | Per-kind counters, each asserted ≥ 20; note 53 |
 | 10 | review (L5) | `content_fallbacks`' parse fallback and the `table_from + 1` boundary untested | Tested in `derived_only_patches_keep_the_index_and_rebuild_the_projection`; note 53 |
+| 11 | review (M1) | `peak_alloc` replaces `realloc` and `alloc_zeroed` for the whole `nexdb-memory` binary | Reverted to `stats_alloc`; the figures measured under it named; note 53 |
+| 11 | review (M2) | Insert-only histories with `lines_ratio > 0` never run | `insert_only_lines_histories_write_only_inserts` (reference and LSM): no deletes, updates or patches drawn, equal to the model |
+| 11 | review (low) | `fb3ce71`'s message said `peak_alloc` forbids `unsafe`; the op-kind counters were summed over storages | Message corrected in the review commit; counters per storage (every kind on every storage ≥ 5); the sampler-slack comment is accurate again with the sampler restored |
 
 ## Retro
 
