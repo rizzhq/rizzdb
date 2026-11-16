@@ -224,8 +224,8 @@ fn patches_conflict_by_row() {
     }
 }
 
-/// A row stored before an `ADD` is patched with the added slot's default in its image; a
-/// transaction whose snapshot predates the `ADD` fails with `SchemaChanged`.
+/// A row stored before an `ADD` is patched with the added slot's default in its image (also
+/// in replay); a transaction whose snapshot predates the `ADD` fails with `SchemaChanged`.
 #[test]
 fn patches_across_schema_changes() {
     for storage in STORAGES {
@@ -258,6 +258,16 @@ fn patches_across_schema_changes() {
         tx.update_columns(t, ids[0], &[(d, int(43))]).unwrap();
         tx.commit().unwrap();
         want[4] = int(43);
+        assert_eq!(get(&e, t, ids[0]), Some(Row::new(want.clone())));
+        // Recovery replays the patches of a row stored under the older shape.
+        let all = e.begin_read_only().scan(t).unwrap();
+        drop(e);
+        let e = Engine::open(Arc::new(vfs.clone()), config(storage)).unwrap();
+        assert_eq!(
+            e.begin_read_only().scan(t).unwrap(),
+            all,
+            "{storage:?}: reopened"
+        );
         assert_eq!(get(&e, t, ids[0]), Some(Row::new(want)));
     }
 }

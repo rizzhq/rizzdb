@@ -949,3 +949,129 @@ fn a_file_read_error_rebuilds_with_its_own_reason() {
     assert!(e.wait_for_index(I, e.visible_ts(), WAIT));
     check(&e, t, Some(P), Some(I), &model, "after the read error");
 }
+
+/// Phase 22 item 8c: `t3(k, v, w)` with rows 0..20 (`v = k % 4`, `w = 0`), the projection
+/// `P (k, v)` and the index `I (v)` on it, and the two-column table `u`.
+fn patch_fixture(vfs: &SimVfs, cfg: EngineConfig) -> (Engine, TableId, TableId) {
+    let col = |name: &str| ColumnDef {
+        name: name.to_owned(),
+        data_type: DataType::Int64,
+        nullable: false,
+    };
+    let e = Engine::create(shared(vfs), cfg).unwrap();
+    let (t, _) = e
+        .create_table(TableDefInput {
+            name: "t3".to_owned(),
+            columns: vec![col("k"), col("v"), col("w")],
+            primary_key: vec![ColumnId::ZERO],
+        })
+        .unwrap();
+    let (u, _) = e.create_table(table("u")).unwrap();
+    let mut tx = e.begin();
+    for k in 0..20 {
+        let r = Row::new(vec![Value::Int64(k), Value::Int64(k % 4), Value::Int64(0)]);
+        tx.insert(t, r).unwrap();
+    }
+    tx.commit().unwrap();
+    put(&e, u, 0..3, 0);
+    e.create_projection("p", t, vec![ColumnId::ZERO, ColumnId::new(1)])
+        .unwrap();
+    e.create_index("i", t, ColumnId::new(1)).unwrap();
+    (e, t, u)
+}
+
+/// Patches slot `slot` of rows `keys` of `t` to `v` in one commit.
+fn patch(e: &EngineInner, t: TableId, keys: std::ops::Range<i64>, slot: u16, v: i64) {
+    let mut tx = e.begin();
+    for k in keys {
+        let (id, _) = tx.get_by_pk(t, &[Value::Int64(k)]).unwrap().unwrap();
+        tx.update_columns(t, id, &[(ColumnId::new(slot), Value::Int64(v))])
+            .unwrap();
+    }
+    tx.commit().unwrap();
+}
+
+/// Phase 22 item 8c (test plan, "loaded projection and index across patches the table also
+/// replays"): persisted representations, then patches naming and not naming the projected and
+/// indexed slot above both their and the table's `replay_from`: after recovery both are loaded
+/// (not rebuilt) and equal the row store, on all three storages.
+#[test]
+fn loaded_representations_replay_patches_the_table_replays() {
+    for storage in [RowStorage::Reference, RowStorage::Lsm, RowStorage::Column] {
+        let what = format!("{storage:?}");
+        let vfs = SimVfs::new(21);
+        let (e, t, _u) = patch_fixture(&vfs, config(storage));
+        attach(&e);
+        e.checkpoint().unwrap();
+        patch(&e, t, 0..5, 1, 7); // the indexed and projected slot
+        patch(&e, t, 3..9, 2, 9); // neither
+        patch(&e, t, 4..6, 1, 6);
+        let model = rows(&e, t);
+        drop(e);
+        let e = Engine::open(shared(&vfs), config(storage)).unwrap();
+        let r = e.recovery_report().clone();
+        assert_eq!(r.derived_loaded, [KP, KI], "{what}");
+        assert!(
+            r.derived_rebuilt.is_empty(),
+            "{what}: {:?}",
+            r.derived_rebuilt
+        );
+        check(&e, t, Some(P), Some(I), &model, &what);
+        let w: Vec<Value> = e
+            .begin_read_only()
+            .scan(t)
+            .unwrap()
+            .iter()
+            .map(|(_, r)| r.values()[2].clone())
+            .collect();
+        assert_eq!(
+            w.iter().filter(|v| **v == Value::Int64(9)).count(),
+            6,
+            "{what}"
+        );
+    }
+}
+
+/// Phase 22 item 8c (test plan, the derived-only cases): with the representations held below
+/// the table (LSM rule A), the records between are replayed only for them. A patch there gives
+/// them no after-image: the loaded index replays it by the patch rule (one naming its column,
+/// one not) and stays loaded; the loaded projection fails at the patch ("patch in derived
+/// replay"), is dropped through `loaded::apply`'s failure path and rebuilt, with the reason in
+/// the report; afterwards both equal the row store.
+#[test]
+fn derived_only_patches_keep_the_index_and_rebuild_the_projection() {
+    let vfs = SimVfs::new(22);
+    let (e, t, u) = patch_fixture(&vfs, config(RowStorage::Lsm));
+    attach(&e);
+    e.checkpoint_flushing().unwrap();
+    patch(&e, t, 0..2, 1, 5); // names the indexed column
+    patch(&e, t, 2..4, 2, 8); // does not
+    e.lsm_freeze(t).unwrap();
+    e.lsm_freeze(u).unwrap();
+    e.checkpoint().unwrap(); // the tables move above; the representations stay
+    let m = e.current_manifest();
+    let table_from = m.tables[&t].replay_from();
+    let rep_from = persisted(&e, KP).replay_from;
+    assert_eq!(persisted(&e, KI).replay_from, rep_from);
+    assert!(rep_from < table_from, "{rep_from} < {table_from}");
+    let model = rows(&e, t);
+    drop(e);
+    let e = Engine::open(shared(&vfs), config(RowStorage::Lsm)).unwrap();
+    let r = e.recovery_report().clone();
+    assert_eq!(
+        r.derived_loaded,
+        [KI],
+        "the index replays the derived-only patches"
+    );
+    assert_eq!(r.derived_rebuilt.len(), 1, "{:?}", r.derived_rebuilt);
+    let (key, reason) = &r.derived_rebuilt[0];
+    assert_eq!(*key, KP);
+    assert!(
+        reason.starts_with("replay error (record at ")
+            && reason.ends_with("patch in derived replay"),
+        "{reason}"
+    );
+    check(&e, t, None, Some(I), &model, "loaded index");
+    attach(&e); // the projection is rebuilt through the handover
+    check(&e, t, Some(P), Some(I), &model, "rebuilt projection");
+}
