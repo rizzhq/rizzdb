@@ -51,8 +51,7 @@ fn read_everything(tx: &nexdb_txn::Txn<'_>) {
     let p = nexdb_core::ProjectionId::ZERO;
     let i = nexdb_core::IndexId::ZERO;
     assert!(!tx.scan(T).unwrap().is_empty());
-    let all =
-        nexdb_model::history::value_range(std::ops::Bound::Unbounded, std::ops::Bound::Unbounded);
+    let all = nexdb_core::KeyRange::all();
     tx.scan_range(T, &all).unwrap();
     tx.get_by_pk(T, &[Value::Int64(5)]).unwrap();
     tx.scan_projection(p, None).unwrap();
@@ -565,6 +564,7 @@ fn multi_get_and_cursors_are_bounded() {
         .unwrap();
     assert_eq!(batch.row_ids, ids);
     let range = nexdb_model::history::value_range(
+        &tx.table_def(T).unwrap(),
         std::ops::Bound::Included(nexdb_core::Value::Int64(100)),
         std::ops::Bound::Excluded(nexdb_core::Value::Int64(200)),
     );
@@ -677,8 +677,7 @@ fn assert_lsm_bounded(e: &Engine, worked: bool) {
 fn read_everything_lsm(e: &Engine) {
     let tx = e.begin_read_only();
     assert_eq!(tx.scan(T).unwrap().len(), ROWS as usize);
-    let all =
-        nexdb_model::history::value_range(std::ops::Bound::Unbounded, std::ops::Bound::Unbounded);
+    let all = nexdb_core::KeyRange::all();
     assert_eq!(tx.scan_range(T, &all).unwrap().len(), ROWS as usize);
     assert!(tx.get_by_pk(T, &[Value::Int64(5)]).unwrap().is_some());
     // Phase 15: a columnar scan (the column merge on column tables, chunks on others).

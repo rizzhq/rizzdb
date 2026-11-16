@@ -56,25 +56,33 @@ echo "check-disallowed: slot reads ok"
 # attributes, is exempt: an item with a brace up to the brace that closes it (brace depth,
 # without parsing strings); an item on one line ending in `;` or `,` (a field, a match arm, a
 # `use`) just that line, also when it follows the attribute on the attribute's own line; an
-# item whose brace follows on a later line (a multi-line signature) from the attribute up to
-# its first brace, then by depth.
+# item over several lines without a brace (a split field or arm) up to its line ending in `;`,
+# or in `,` outside parentheses; an item whose brace follows on a later line (a multi-line
+# signature, whose parameters end in `,` inside its parentheses) up to its first brace, then
+# by depth.
 test_items='
     function braces(line,   o, c) {
       o = gsub(/\{/, "{", line); c = gsub(/\}/, "}", line); return o - c
+    }
+    function parens(line,   o, c) {
+      o = gsub(/\(/, "(", line); c = gsub(/\)/, ")", line); return o - c
     }
     function item(line,   code) {
       code = line
       sub(/\/\/.*/, "", code)
       if (code ~ /\{/) { depth = braces(code); if (depth > 0) skip = 1; return }
       if (code ~ /[;,][ \t]*$/) return
-      if (code ~ /[^ \t]/) wait = 1
+      if (code ~ /[^ \t]/) { wait = 1; pdepth = parens(code) }
       else cfg = 1
     }
     FNR == 1 { cfg = 0; skip = 0; wait = 0 }
     skip { depth += braces($0); if (depth <= 0) skip = 0; next }
     wait {
       if ($0 ~ /\{/) { wait = 0; depth = braces($0); if (depth > 0) skip = 1 }
-      else if ($0 ~ /;[ \t]*$/) wait = 0
+      else {
+        pdepth += parens($0)
+        if ($0 ~ /;[ \t]*$/ || (pdepth <= 0 && $0 ~ /,[ \t]*$/)) wait = 0
+      }
       next
     }
     cfg && /^[ \t]*#\[/ { next }

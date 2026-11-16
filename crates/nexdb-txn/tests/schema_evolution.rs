@@ -373,8 +373,11 @@ fn every_read_path_conforms_rows_to_the_snapshot() {
             };
             assert_eq!(r.values(), expect(tx, k));
         }
-        let range =
-            nexdb_model::history::value_range(Bound::Included(Value::Int64(1)), Bound::Unbounded);
+        let range = nexdb_model::history::value_range(
+            &tx.table_def(t).unwrap(),
+            Bound::Included(Value::Int64(1)),
+            Bound::Unbounded,
+        );
         assert_eq!(tx.scan_range(t, &range).unwrap().len(), 3);
         let chunk = tx.scan_chunk(t, None, 10).unwrap();
         for (_, _, r) in &chunk.rows {

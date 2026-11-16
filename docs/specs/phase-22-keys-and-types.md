@@ -1111,6 +1111,19 @@ Clarifications made during implementation (added by implementation commits).
   `&Value::…` → `&[Value::…]`, otherwise `std::slice::from_ref`), 13 `KeyRange { .. }` literals
   to `value_range`, the renames. Not split from the item: the sweep is mechanical and the API
   change does not compile without it.
+- **Review of items 7b–7d.** (42) WAL replay of composite keys is tested without a
+  checkpoint (`composite_keys_through_wal_replay` in `crates/nexdb-txn/tests/keys.rs`), and the
+  pushdown property test draws `Int64`, `Text` or `Bool` leading key columns. A write
+  conflict's message names the key as `key <hex>`: rendering its values needs the table's
+  definition, which `Error` does not carry, so callers that have it use `Key::display(def)`
+  (adding the definition or a rendered string to `ConflictTarget` would change every
+  `ConflictTarget::Key` match in the tests and the model for a message). Own writes are
+  compared by key slots (`holds_key` in `txn.rs`; `insert` compares the new row's key slots), so
+  `get_by_pk` and `insert` encode one key per call, not one per own write. The test-item
+  exemption's `wait` state ends on `,` outside parentheses as well as on `;`.
+  `nexdb_model::history::value_range` takes the table's definition and asserts a one-column
+  key. `Key::of_values` (item 6, note 29) is deleted: nothing used it outside a test, and
+  `Key::of_row` is the unchecked form the engine uses.
 
 ## Review log
 
@@ -1158,6 +1171,12 @@ the work item becomes `Reviewed`.
 | 6–7a | review (2, low) | The gate paths in `validate_meta` and `DurableState::decode` are untested | `validation_rules` and `checkpoint_decode_rejects_inconsistent_state` (`state.rs`) expect "composite primary keys"; note 36 |
 | 6–7a | review (3, low) | The model's `create_table` (`model.rs:180`) does not apply the engine's gate | It calls `check_engine_key` until item 7d; note 36 |
 | 6–7a | review (informational) | Payload format 3 gained the key-count byte within the phase without a version bump | Noted (note 37) |
+| 7b–7d | review (1, medium) | `keys.rs` checkpoints right before its reopen, so composite-key WAL replay (`recovery.rs:216`, `:244`) and LSM key-tree deletes on replay are untested | `composite_keys_through_wal_replay`: a `(Text, Int64)` key inserted, carried through maintenance, deleted and inserted again, reopened without a checkpoint on all three storages; point reads, ranges with excluded and included text-prefix bounds (`"a"`, `"a\0"`), a prefix range, `DuplicateKey`, `NullViolation`; note 42 |
+| 7b–7d | review (2, low) | `composite_pushdown` covers `Int64` leading columns only | The strategy draws the leading column's type: `Int64`, `Text` (NULs, shared prefixes) or `Bool`; note 42 |
+| 7b–7d | review (3, low) | Conflict errors print `Key(Key(8000…))` | `ConflictTarget` has a `Display` (`key <hex>`, `row RowId(n)`) used by the error message; decoded values need the table's definition, which the error does not carry (`Key::display(def)` for callers); note 42 |
+| 7b–7d | review (4, low) | `insert_check` / `overlaid_by_key` encode a key per own write | Own writes compare their key slots (`holds_key`, `Row::get`), no encoding; note 42 |
+| 7b–7d | review (5, low) | The test-item `wait` state ends only on `;` | It ends on `;`, or on `,` outside parentheses (a split field or arm; a signature's parameters stay inside its parentheses); fixture case; note 42 |
+| 7b–7d | review (6, low) | `value_range` does not check the key's arity; `Key::of_values` is public and test-only | `value_range(def, ..)` asserts a one-column key; `Key::of_values` deleted; note 42 |
 
 ## Retro
 

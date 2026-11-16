@@ -123,6 +123,7 @@ fn txn_reads_and_writes_surface_the_read_error() {
     let (e, f, o) = (&s.engine, s.faulty, s.other);
     s.faults.fail_reads(true);
     let range = nexdb_model::history::value_range(
+        &e.begin().table_def(f).unwrap(),
         std::ops::Bound::Included(Value::Int64(0)),
         std::ops::Bound::Unbounded,
     );

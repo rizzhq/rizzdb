@@ -41,6 +41,16 @@ impl WriteOp {
     }
 }
 
+/// Whether `row` (an own write, a row of the snapshot's definition) holds `values` in `def`'s
+/// key columns: the key compared slot by slot, without encoding it (one value per key column,
+/// which `Key::encode` of `values` has checked).
+fn holds_key(def: &nexdb_core::TableDef, row: &Row, values: &[Value]) -> bool {
+    def.primary_key
+        .iter()
+        .zip(values)
+        .all(|(c, v)| row.get(*c) == Some(v))
+}
+
 /// The encoded length of a committed row (`row_len`; rows are bounded by the record size).
 fn encoded_len(row: &Row) -> u32 {
     u32::try_from(nexdb_log::codec::row_len(row)).expect("a row fits a WAL record")
@@ -833,6 +843,7 @@ impl<'e> Txn<'e> {
         &self,
         authority: &dyn TableReader,
         t: TableId,
+        values: &[Value],
         key: &Key,
     ) -> Result<Option<(RowId, Row)>> {
         let conform = self.conformer(t)?;
@@ -846,7 +857,8 @@ impl<'e> Txn<'e> {
             .range((t, RowId::new(0))..)
             .take_while(|((wt, _), _)| *wt == t)
             .find_map(|((_, id), op)| match op {
-                WriteOp::Insert(row) | WriteOp::Update(row, _) if def.key_of(row) == *key => {
+                // Own rows compare their key slots (no encoding per write).
+                WriteOp::Insert(row) | WriteOp::Update(row, _) if holds_key(def, row, values) => {
                     Some((*id, row.clone()))
                 }
                 _ => None,
@@ -878,8 +890,8 @@ impl<'e> Txn<'e> {
 
     /// The overlaid row with this primary key.
     fn get_by_pk_unguarded(&self, t: TableId, key: &[Value]) -> Result<Option<(RowId, Row)>> {
-        let (key, authority) = self.resolve(t, |def| Key::encode(def, key))?;
-        self.overlaid_by_key(&*authority.reader, t, &key)
+        let (encoded, authority) = self.resolve(t, |def| Key::encode(def, key))?;
+        self.overlaid_by_key(&*authority.reader, t, key, &encoded)
     }
 
     /// The overlaid view of a table, in `RowId` order.
@@ -957,7 +969,9 @@ impl<'e> Txn<'e> {
             .range((t, RowId::new(0))..)
             .take_while(|((wt, _), _)| *wt == t)
             .any(|(_, op)| {
-                matches!(op, WriteOp::Insert(r) | WriteOp::Update(r, _) if def.key_of(r) == key)
+                // Own rows compare their key slots with the new row's (no encoding per write).
+                matches!(op, WriteOp::Insert(r) | WriteOp::Update(r, _)
+                    if def.primary_key.iter().all(|c| r.get(*c) == row.get(*c)))
             });
         if committed.is_some() || own {
             return Err(Error::DuplicateKey { table: t });

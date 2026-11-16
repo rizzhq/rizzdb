@@ -10,7 +10,7 @@ use crate::key::Key;
 #[non_exhaustive]
 pub enum Error {
     /// Commit-time conflict under first-committer-wins (ADR 0005).
-    #[error("write conflict in table {table} on {target:?}")]
+    #[error("write conflict in table {table} on {target}")]
     WriteConflict {
         /// Table of the conflict.
         table: TableId,
@@ -265,6 +265,9 @@ pub enum Error {
 }
 
 /// What a [`Error::WriteConflict`] conflicted on.
+///
+/// `Display`: `row RowId(5)`, or `key <hex>` for the encoded key (the error carries no table
+/// definition; [`Key::display`] with the table's definition renders the values).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConflictTarget {
     /// A row this transaction updated or deleted has a newer committed version.
@@ -272,6 +275,18 @@ pub enum ConflictTarget {
     /// A row holding a key this transaction inserted has a newer committed version (the
     /// encoded key; [`Key::display`] with the table's definition renders it, ADR 0025).
     Key(Key),
+}
+
+impl std::fmt::Display for ConflictTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ConflictTarget::Row(id) => write!(f, "row {id:?}"),
+            ConflictTarget::Key(key) => {
+                f.write_str("key ")?;
+                key.as_bytes().iter().try_for_each(|b| write!(f, "{b:02x}"))
+            }
+        }
+    }
 }
 
 /// Result alias using [`Error`].

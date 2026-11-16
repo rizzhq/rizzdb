@@ -964,6 +964,7 @@ pub fn larger_than_memory(opts: &LtmOptions, live: &(dyn Fn() -> i128 + Sync)) -
                         6..8 => {
                             let hi = Value::Int64(i64::try_from(key + 100).expect("k"));
                             let range = nexdb_model::history::value_range(
+                                &tx.table_def(T).expect("def"),
                                 std::ops::Bound::Included(pk.clone()),
                                 std::ops::Bound::Excluded(hi),
                             );
