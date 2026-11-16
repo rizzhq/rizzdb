@@ -28,7 +28,12 @@ use nexdb_model::seed;
 /// seeds 374–438 miss the `A + 1` path or a loaded recovery; 439 (the first of a
 /// `release-checked` search from 374, 2026-11-15) gives 7 recoveries at `A`, 1 at `A + 1`, 55
 /// checkpoints, 791 flushes, 168 compactions, 2 205 installed LSM components checked.
-const SEED_LSM: u64 = 439;
+/// Phase 22 item 8d (patches, the composite-key `lines` table of new types) moved them again:
+/// seeds 439–542 miss the `A + 1` path; 543 (the first of a `release-checked` search from 439,
+/// `nexdb-experiment crash --rows 5000 --iterations 8 --storage lsm`) gives 7 recoveries at
+/// `A`, 1 at `A + 1`, 55 checkpoints, 1 013 flushes, 244 compactions, 3 620 installed LSM
+/// components checked.
+const SEED_LSM: u64 = 543;
 
 #[test]
 fn crash_loop_recovers_every_time() {
@@ -48,7 +53,10 @@ fn crash_loop_recovers_every_time() {
     // Phase 21 item 4c (multi-table transactions and a cold table in the driver) moved them
     // again: seeds 23–26 miss a path; seed 27 gives 7 at `A`, 1 at `A + 1`, 13 checkpoints, 8
     // re-persists (observed 2026-11-15, release-checked search from 23).
-    let stats = crash_loop(5_000, 8, 27);
+    // Phase 22 item 8d (patches and the `lines` table in the driver) moved them again: seed 27
+    // misses `A + 1`; seed 28 gives 7 at `A`, 1 at `A + 1`, 15 checkpoints, 8 re-persists
+    // (release-checked search from 28).
+    let stats = crash_loop(5_000, 8, 28);
     eprintln!("{stats:#?}");
     assert_eq!(stats.iterations, 8);
     assert!(stats.commits >= 50, "{stats:?}");
@@ -85,6 +93,8 @@ fn crash_loop_recovers_every_time_with_lsm() {
     // found persisted entries loaded them (asserted inside the loop).
     assert!(stats.derived_files_checked >= 10, "{stats:?}");
     assert!(stats.recoveries_loading >= 1, "{stats:?}");
+    // Phase 22 item 8d: the composite-key `lines` table with patches survived every recovery.
+    assert!(stats.lines_checked > 0, "{stats:?}");
 }
 
 /// Phase 15 (code review of item 2a, finding 1): the crash loop with column-primary tables
@@ -113,31 +123,33 @@ struct Pinned {
     torn: bool,
 }
 
-/// Reference storage: seed 24 tears a group, loses an `Async` suffix, checkpoints (Phase 22
-/// item 2, 8-byte row ids, moved them: 24, 64, 80, 91, 110, 119, 123 of 0–150 qualify, debug
-/// search; seed 3 tore before, and Phase 21 item 4c had moved them from 25).
+/// Reference storage: seed 3 tears a group, loses an `Async` suffix, checkpoints (Phase 22
+/// item 8d, patches and the `lines` table, moved them: 3, 74, 103, 118 of 0–120 qualify,
+/// `release-checked` search with `nexdb-experiment crash --rows 300 --iterations 2
+/// --async-percent 50`; item 2 had moved them to 24, Phase 21 item 4c from 25).
 const PIN_REFERENCE: Pinned = Pinned {
-    seed: 24,
+    seed: 3,
     torn: true,
 };
-/// Reference storage, preallocated: seed 1 tears (inside the zeros' sectors), loses,
-/// checkpoints (Phase 22 item 2: 1, 14, 29, 33, 37, 52, 62 of 0–62, debug search; seed 18
-/// tore before, seed 0 before Phase 21 item 4c).
+/// Reference storage, preallocated: seed 6 tears (inside the zeros' sectors), loses,
+/// checkpoints (Phase 22 item 8d: 6, 24, 28, 36, 54 among the first of 0–120, release-checked
+/// search; item 2 had pinned 1, before it 18, and 0 before Phase 21 item 4c).
 const PIN_REFERENCE_PREALLOCATED: Pinned = Pinned {
-    seed: 1,
+    seed: 6,
     torn: true,
 };
-/// LSM storage: seed 9 tears a group, loses an `Async` suffix and checkpoints (Phase 22 item
-/// 2: 9, 33, 40 of 0–40 tear, debug search; freezes drain often, so unsynced groups are short,
-/// and before it no seed of 0–39 tore; seed 5 was pinned without a tear).
+/// LSM storage: seed 0 tears a group, loses an `Async` suffix and checkpoints (Phase 22 item
+/// 8d: the only one of 0–120, release-checked search; freezes drain often, so unsynced groups
+/// are short; item 2 had pinned 9, and seed 5 was pinned without a tear before it).
 const PIN_LSM: Pinned = Pinned {
-    seed: 9,
+    seed: 0,
     torn: true,
 };
-/// LSM storage, preallocated: seed 18 tears, loses, checkpoints (Phase 22 item 2: 18, 57, 62
-/// of 0–62, debug search; seed 33 tore before, seed 16 before Phase 21 item 4c).
+/// LSM storage, preallocated: seed 8 tears, loses, checkpoints (Phase 22 item 8d: 8, 26, 40
+/// of 0–120, release-checked search; item 2 had pinned 18, before it 33, and 16 before Phase
+/// 21 item 4c).
 const PIN_LSM_PREALLOCATED: Pinned = Pinned {
-    seed: 18,
+    seed: 8,
     torn: true,
 };
 

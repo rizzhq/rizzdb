@@ -20,6 +20,13 @@
 //! the side table holds exactly the side rows of the recovered prefix (keys and values), its
 //! index answers like them, the cold table holds its one row; the install and checkpoint
 //! content checks compare every table.
+//!
+//! Phase 22 (item 8d): half of the driver's `items` updates are patches
+//! (`Txn::update_columns` of the changed slots), and a fifth of its commits write the
+//! `lines` table, keyed `(order, line)` with `Decimal`, `Date` and `Timestamp` columns: two
+//! lines keyed by the commit's timestamp, or a patch of an earlier line. Every recovery checks
+//! `lines` by key order, point reads and a prefix range against the recovered prefix of those
+//! writes; a projection rebuilt at a patch in its derived-only replay (decision 10) is allowed.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -89,6 +96,10 @@ pub struct CrashStats {
     pub async_lost: usize,
     /// Phase 20: recoveries that found a torn group (valid frames after the tear).
     pub torn_groups: usize,
+    /// Phase 22: projections rebuilt at a patch in their derived-only replay (decision 10).
+    pub patch_rebuilds: usize,
+    /// Phase 22: `lines` rows checked after recoveries (composite keys, new types, patches).
+    pub lines_checked: usize,
 }
 
 /// Shadow states at the `written_at` of persisted files the validator's history no longer
@@ -356,6 +367,125 @@ fn check_side_tables(engine: &Engine, t: SideTables, side_keys: &BTreeSet<i64>) 
     assert_eq!(rows, vec![cold_row()], "cold table at {ts}");
 }
 
+/// Phase 22 item 8d: the order-lines table `lines(order Int64, line Int64, price Decimal(12,2),
+/// day Date, at Timestamp NULL)` keyed `(order, line)` (a composite key of new types' table),
+/// which about a fifth of the driver's commits write: two lines keyed by the commit's timestamp
+/// and, from another fifth, a patch of an earlier line's price and timestamp.
+fn lines_table() -> nexdb_core::TableDefInput {
+    let col = |name: &str, data_type, nullable| nexdb_core::ColumnDef {
+        name: name.to_owned(),
+        data_type,
+        nullable,
+    };
+    nexdb_core::TableDefInput {
+        name: "lines".to_owned(),
+        columns: vec![
+            col("order", nexdb_core::DataType::Int64, false),
+            col("line", nexdb_core::DataType::Int64, false),
+            col(
+                "price",
+                nexdb_core::DataType::decimal(12, 2).expect("decimal type"),
+                false,
+            ),
+            col("day", nexdb_core::DataType::Date, false),
+            col("at", nexdb_core::DataType::Timestamp, true),
+        ],
+        primary_key: vec![nexdb_core::ColumnId::ZERO, nexdb_core::ColumnId::new(1)],
+    }
+}
+
+/// The line `(order, line)` as its insert writes it.
+fn line_row(order: i64, line: i64) -> nexdb_core::Row {
+    nexdb_core::Row::new(vec![
+        Value::Int64(order),
+        Value::Int64(line),
+        Value::decimal(order * 100 + line, 2).expect("decimal"),
+        Value::date_days(i32::try_from(order % 1_000).expect("day")).expect("date"),
+        if line == 0 {
+            Value::Null
+        } else {
+            Value::timestamp_micros(order * 1_000_000).expect("timestamp")
+        },
+    ])
+}
+
+/// The slots a line patch at commit `ts` writes: price and timestamp.
+fn line_patch(ts: i64) -> [(nexdb_core::ColumnId, Value); 2] {
+    [
+        (
+            nexdb_core::ColumnId::new(2),
+            Value::decimal(-ts, 2).expect("decimal"),
+        ),
+        (
+            nexdb_core::ColumnId::new(4),
+            Value::timestamp_micros(ts).expect("timestamp"),
+        ),
+    ]
+}
+
+/// What a commit did to `lines`: inserted the lines of its own timestamp, or patched a line.
+#[derive(Clone, Copy, Debug)]
+enum LineWrite {
+    Insert,
+    Patch(i64, i64),
+}
+
+/// The expected `lines` rows after the commits of `writes` (by commit timestamp).
+fn expected_lines(writes: &BTreeMap<i64, LineWrite>) -> BTreeMap<(i64, i64), nexdb_core::Row> {
+    let mut rows = BTreeMap::new();
+    for (ts, w) in writes {
+        match w {
+            LineWrite::Insert => {
+                for line in 0..2 {
+                    rows.insert((*ts, line), line_row(*ts, line));
+                }
+            }
+            LineWrite::Patch(order, line) => {
+                let row: &mut nexdb_core::Row =
+                    rows.get_mut(&(*order, *line)).expect("patched line");
+                let mut values = row.values().to_vec();
+                for (c, v) in line_patch(*ts) {
+                    values[c.index()] = v;
+                }
+                *row = nexdb_core::Row::new(values);
+            }
+        }
+    }
+    rows
+}
+
+/// The `lines` table after a recovery: its rows in key order (the composite key's order is the
+/// tuple order), point reads by key, and a prefix range of one order.
+fn check_lines(
+    engine: &Engine,
+    t: nexdb_core::TableId,
+    writes: &BTreeMap<i64, LineWrite>,
+) -> usize {
+    let ts = engine.visible_ts();
+    let want = expected_lines(writes);
+    let tx = engine.begin();
+    let all = tx
+        .scan_range(t, &nexdb_core::KeyRange::all())
+        .expect("lines range");
+    let got: Vec<nexdb_core::Row> = all.into_iter().map(|(_, r)| r).collect();
+    assert_eq!(
+        got,
+        want.values().cloned().collect::<Vec<_>>(),
+        "lines at {ts}"
+    );
+    let def = tx.table_def(t).expect("lines def");
+    for ((order, line), row) in &want {
+        let key = [Value::Int64(*order), Value::Int64(*line)];
+        let (_, found) = tx.get_by_pk(t, &key).expect("line read").expect("line");
+        assert_eq!(&found, row, "line ({order}, {line}) at {ts}");
+    }
+    if let Some((order, _)) = want.keys().next_back() {
+        let prefix = nexdb_core::KeyRange::prefix(&def, &[Value::Int64(*order)]).expect("prefix");
+        assert_eq!(tx.scan_range(t, &prefix).expect("prefix range").len(), 2);
+    }
+    want.len()
+}
+
 /// What the checkpoint hook committed while a checkpoint read its chunks.
 #[derive(Default)]
 struct Interleaved {
@@ -571,6 +701,11 @@ pub fn crash_loop_durability(
         apply(&mut contents, &c.changes);
     }
     let side_tables = setup_side_tables(&engine);
+    let (lines, _) = engine.create_table(lines_table()).expect("lines table");
+    // Phase 22: separate streams decide patches of `items` and the `lines` writes, so the
+    // driver's other choices stay as they were.
+    let mut patch_rng = ChaCha8Rng::seed_from_u64(seed ^ 0x22_0bad_cafe);
+    let mut line_writes: BTreeMap<i64, LineWrite> = BTreeMap::new();
     // Phase 21: which driver commits also write the side table; a separate stream, so the
     // driver's own choices stay as they were.
     let mut side_rng = ChaCha8Rng::seed_from_u64(seed ^ 0x5151_dead_beef);
@@ -697,12 +832,26 @@ pub fn crash_loop_durability(
                         Ok(Some((rid, old))) => {
                             let mut values = old.values().to_vec();
                             values[2] = Value::Int64(rng.random_range(0..1_000_000));
-                            if rng.random_bool(0.3) {
+                            let named = rng.random_bool(0.3);
+                            if named {
                                 values[1] = Value::Text(zipf.name(zipf.sample(&mut rng)).clone());
                             }
                             let row = nexdb_core::Row::new(values);
                             changes.push(change_of(&row));
-                            tx.update(ITEMS, rid, row)
+                            // Phase 22: half of the updates are patches of the changed slots.
+                            if patch_rng.random_bool(0.5) {
+                                let mut slots = Vec::new();
+                                if named {
+                                    slots.push((
+                                        nexdb_core::ColumnId::new(1),
+                                        row.values()[1].clone(),
+                                    ));
+                                }
+                                slots.push((nexdb_core::ColumnId::new(2), row.values()[2].clone()));
+                                tx.update_columns(ITEMS, rid, &slots)
+                            } else {
+                                tx.update(ITEMS, rid, row)
+                            }
                         }
                     }
                 };
@@ -728,6 +877,35 @@ pub fn crash_loop_durability(
                     Err(e) => panic!("side insert: {e:?}"),
                 }
             }
+            // Phase 22: the lines of this commit, or a patch of an earlier line.
+            let order = i64::try_from(acknowledged.next().get()).expect("timestamp fits i64");
+            let line_write = match patch_rng.random_range(0..10) {
+                0 | 1 => Some(LineWrite::Insert),
+                2 | 3 => line_writes
+                    .iter()
+                    .filter(|(_, w)| matches!(w, LineWrite::Insert))
+                    .nth(patch_rng.random_range(0..8))
+                    .map(|(o, _)| LineWrite::Patch(*o, patch_rng.random_range(0..2))),
+                _ => None,
+            };
+            let written = match line_write {
+                Some(LineWrite::Insert) => {
+                    (0..2).try_for_each(|line| tx.insert(lines, line_row(order, line)).map(|_| ()))
+                }
+                Some(LineWrite::Patch(o, line)) => {
+                    match tx.get_by_pk(lines, &[Value::Int64(o), Value::Int64(line)]) {
+                        Ok(Some((rid, _))) => tx.update_columns(lines, rid, &line_patch(order)),
+                        Ok(None) => panic!("line ({o}, {line}) missing"),
+                        Err(e) => Err(e),
+                    }
+                }
+                None => Ok(()),
+            };
+            match written {
+                Ok(()) => {}
+                Err(Error::Io { .. }) if vfs.halted() => break 'run,
+                Err(e) => panic!("lines write: {e:?}"),
+            }
             let durability = if async_ratio > 0.0 && rng.random_bool(async_ratio) {
                 nexdb_txn::Durability::Async
             } else {
@@ -743,6 +921,7 @@ pub fn crash_loop_durability(
                     assert_eq!(ts, acknowledged.next(), "dense commits");
                     acknowledged = ts;
                     side_keys.extend(side_key);
+                    line_writes.extend(line_write.map(|w| (order, w)));
                     unsynced.0.push(Commit { ts, changes });
                     unsynced.fold(&mut contents, engine.durable_ts());
                     stats.commits += 1;
@@ -761,6 +940,7 @@ pub fn crash_loop_durability(
                 Err(Error::CommitOutcomeUnknown) => {
                     stats.unknown_outcomes += 1;
                     side_keys.extend(side_key);
+                    line_writes.extend(line_write.map(|w| (order, w)));
                     in_flight = Some(Commit {
                         ts: acknowledged.next(),
                         changes,
@@ -818,8 +998,27 @@ pub fn crash_loop_durability(
             .iter()
             .copied()
             .collect();
+        // Phase 22 (decision 10): a projection is rebuilt at a patch in its derived-only
+        // replay; every other persisted representation loads.
+        let patch_rebuilt: BTreeSet<_> = engine
+            .recovery_report()
+            .derived_rebuilt
+            .iter()
+            .filter(|(_, why)| why.ends_with(nexdb_txn::testing::PATCH_IN_DERIVED_REPLAY))
+            .map(|(key, _)| *key)
+            .collect();
+        assert!(
+            patch_rebuilt
+                .iter()
+                .all(|k| matches!(k, nexdb_log::manifest::RepKey::Projection(_))),
+            "only projections are rebuilt at a patch: {patch_rebuilt:?}"
+        );
+        stats.patch_rebuilds += patch_rebuilt.len();
         assert_eq!(
-            loaded,
+            loaded
+                .union(&patch_rebuilt)
+                .copied()
+                .collect::<BTreeSet<_>>(),
             persisted,
             "loaded representations: {:?}",
             engine.recovery_report().derived_rebuilt
@@ -895,6 +1094,8 @@ pub fn crash_loop_durability(
         let recovered_key = i64::try_from(recovered.get()).expect("timestamp fits i64");
         side_keys.retain(|k| *k <= recovered_key);
         check_side_tables(&engine, side_tables, &side_keys);
+        line_writes.retain(|ts, _| *ts <= recovered_key);
+        stats.lines_checked += check_lines(&engine, lines, &line_writes);
         stats.iterations += 1;
     }
     stats

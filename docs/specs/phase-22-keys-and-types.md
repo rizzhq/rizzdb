@@ -1219,6 +1219,28 @@ Clarifications made during implementation (added by implementation commits).
   stopping before the record); `patches_conflict_with_deletes` (`patch.rs`: a patch against a
   concurrent delete in both commit orders, and a patch from a snapshot older than a committed
   delete, each a `WriteConflict` on the row).
+- **Item 8d.** (49) The crash-loop driver (`crates/nexdb-bench/src/crash.rs`): half of its
+  `items` updates are `update_columns` patches of the changed slots (decided by a separate
+  random stream, so its other choices stay as they were), and a fifth of its commits write
+  the `lines` table (`(order Int64, line Int64)` key, `Decimal(12, 2)`, `Date`, nullable
+  `Timestamp`): two lines keyed by the commit's timestamp, or a patch of an earlier line's
+  price and timestamp. After each recovery the table equals the recovered prefix of those
+  writes (key order through `KeyRange::all`, point reads, a one-order prefix range;
+  `CrashStats::lines_checked`). The shadow validator and every install and checkpoint content
+  check see the patches and the new table. **A finding of the driver:** with patches in the
+  records a persisted projection is rebuilt whenever a recovery replays a patch in its
+  derived-only range (decision 10), which the reference loop hits often; that rebuild is
+  designed, so `testing::content_fallbacks` no longer counts a reason ending in
+  `PATCH_IN_DERIVED_REPLAY`, and the loop asserts that every persisted representation is
+  loaded or is a projection rebuilt for it (`CrashStats::patch_rebuilds`). The pins moved and
+  were searched again with `release-checked` `nexdb-experiment crash` (the pinned tests pass in
+  debug builds, as CI runs them): `crash_loop_recovers_every_time` 27 → 28, `SEED_LSM` 439 →
+  543, async pins reference 24 → 3, reference preallocated 1 → 6, LSM 9 → 0, LSM preallocated
+  18 → 8 (seed lists in `crash_loop.rs`). **Campaign (exit 7, local, `release-checked`):**
+  seeds 1000–1199 of `crash --rows 300 --iterations 2` per storage, `Sync` and 50 % `Async`:
+  1 200 runs, all pass; `Sync` runs recovered 23 / 4 / 6 times at `A + 1` (reference / LSM /
+  column-primary), the 50 % runs lost an `Async` suffix 129 / 95 / 99 times and recovered
+  torn groups 10 / 4 / 5 times.
 
 ## Review log
 
