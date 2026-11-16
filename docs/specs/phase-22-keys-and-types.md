@@ -798,9 +798,9 @@ the implementation notes.
 | 1 | Format generation first, so old databases are refused before any format changes: `MANIFEST_V3_MAGIC`, `SEGMENT_FORMAT = 4`, payload `FORMAT_VERSION = 3`, refusal of v2 manifests and format 3 segments with `Unsupported`; fixtures | Format-gate tests; nothing deleted on refusal; full DoD | 0 | Implemented | `0079a97` |
 | 2 | `RowId { sequence }`, `RowId::new(s)`, `PartitionId` deleted; 8-byte row id in the codec; partition rules removed from `meta.rs`, `state.rs`, `components.rs`, `segment.rs`, `file.rs`, `log.rs`; every crate and test adapted, `checkpoint/v2_tests.rs` included (mechanical) | Exit 3 (`rg`); golden bytes updated; full DoD | 1 | Implemented | `5b48b79` |
 | 3 | `types.rs` (`Decimal`, `Date`, `TimestampMicros`, `DataType` variants, `DataType::decimal`, `PhysicalType`, `Physical`, `TypeKind`, `admits`, `comparable`, `of_literal`, predicates, `sum_type`/`avg_type`/`sum_finish`/`avg_finish`, parse/display); `Value` variants, constructors, `kind`, `same_type`; `Error::InvalidValue`; `Value::data_type()` deleted and its eleven call sites switched; **codec**: value tags 6–8 in `put_value`/`get_value`/`skip_value`/`value_len`, `put_data_type`/`get_data_type` with every caller of the change table, `p0_type_tag` for projection files. **Temporary arms** for the new variants in every other exhaustive match (`colblock.rs`, `run.rs`, `nexdb-lsm/src/key.rs`, `nexdb-column` `segment.rs`/`view.rs`/`file.rs`/`delta.rs`/`log.rs`, `index.rs`, `batch.rs`, `plan.rs`): `unreachable!("phase-22/5: …")`, made unreachable by a gate: `TableDef::validate` and `evolve` refuse columns of the new types (`InvalidSchema`) until item 5b removes it. Size: ≈ 450 non-mechanical lines (types ≈ 250, codec ≈ 100, call sites ≈ 100) plus the temporary arms | Type unit and property tests; codec proptests and goldens with the new tags; the gate test; full DoD | 2 | Implemented | `932fcf7` |
-| 4 | `Column { data_type }` with `Column::new` (P0 only, documented) and `Column::typed` (non-test literals replaced, mechanical); `push`/`get`/`empty` through `physical`/`from_physical` | Batch tests on every type; full DoD | 3 | Pending | |
-| 5a | New types through storage: `colblock` physical encodings and zone maps, `run.rs`, key encoding of `I64` types, bitmap index types (`is_index_type`, index file data types); projections reject; the storage crates' temporary arms replaced | Column-primary new-type tests; index tests on a `Date` and a `Decimal` column; projection rejection test | 4 | Pending | |
-| 5b | New types through queries and the sweep: binding (`BoundExpr::data_type` with `of_literal`, `comparable` at `query.rs:446`, `kind` at `:352`/`:432`), kernels (`SUM`/`AVG` through `sum_finish`/`avg_finish`, `MIN`/`MAX`, `SUM(Date)` rejected); the remaining temporary arms replaced; the schema gate removed; the dispatch check in `check-disallowed.sh` with its fixture (every form, braced imports included) | Query tests of the test plan; dispatch check fires on the fixture and passes on the tree; exit 4 | 5a | Pending | |
+| 4 | `Column { data_type }` with `Column::new` (P0 only, documented) and `Column::typed` (non-test literals replaced, mechanical); `push`/`get`/`empty` through `physical`/`from_physical` | Batch tests on every type; full DoD | 3 | Implemented | `da8b792` |
+| 5a | New types through storage: `colblock` physical encodings and zone maps, `run.rs`, key encoding of `I64` types, bitmap index types (`is_index_type`, index file data types); projections reject; the storage crates' temporary arms replaced | Column-primary new-type tests; index tests on a `Date` and a `Decimal` column; projection rejection test | 4 | Implemented (schema gate removed here, note 22) | `ed957af` |
+| 5b | New types through queries and the sweep: binding (`BoundExpr::data_type` with `of_literal`, `comparable` at `query.rs:446`, `kind` at `:352`/`:432`), kernels (`SUM`/`AVG` through `sum_finish`/`avg_finish`, `MIN`/`MAX`, `SUM(Date)` rejected); the remaining temporary arms replaced; the schema gate removed; the dispatch check in `check-disallowed.sh` with its fixture (every form, braced imports included) | Query tests of the test plan; dispatch check fires on the fixture and passes on the tree; exit 4 | 5a | Implemented | `f372cbe` |
 | 6 | `Key` in `nexdb-core/src/key.rs` over key-column types (`Key::encode_typed(&[DataType], &[Value])`, `of_values`, `decode_typed`, `succ`, display); a new range type over `Key` in `range.rs` under the temporary name `EncodedKeyRange` (`from_typed_values(&[DataType], ..)`, `prefix_typed`), beside today's `KeyRange`, whose callers are untouched; not yet wired | Key proptests (exit 1 order property); range tests including the all-`0xFF` cases | 3 | Pending | |
 | 7a | Composite `TableDef::primary_key: Vec<ColumnId>`, `TableDefInput`, `validate`, `evolve`, `is_key_column`, `key_types()`, `key_of -> Key`; the `TableDef` wrappers `Key::encode(def, ..)`, `Key::decode(def)`, `EncodedKeyRange::from_values(def, ..)` / `prefix(def, ..)`; `put_table_def`/`get_table_def`; a shim `TableDef::key_value(&Row) -> &Value` (asserts a one-column key) for callers not yet on `Key` | Schema tests; codec golden for a composite `CreateTable`; full DoD | 3, 6 | Pending | |
 | 7b1 | `Key` in the write path: `WriteOp::Delete(Key, _)`, `Prepared.keys`, `ConflictTable` and its tests, `ConflictTarget::Key(Key)`, `Prev::key`, recovery `RowLookup::key_taken(&Key)` and `OwnedPrev::key` | Conflict-table unit tests on `Key`; engine tests unchanged | 7a | Pending | |
@@ -917,6 +917,64 @@ Clarifications made during implementation (added by implementation commits).
   debug builds (`cargo nextest run --workspace`, plain and with `NEXDB_LSM_TINY=1` and
   `NEXDB_STORAGE=column`), the profile the pins were searched in; the pinned tests pass under
   all three.
+- **Item 4.** (21) `Column::push` dispatches on `Value::physical`, but text and JSON push the
+  value's own `Arc` (a `Physical::Text` borrow would copy the string), and `get` builds
+  `Int64`/`Float64`/`Bool` slots with `Value::from_physical` and clones the column's `Arc`
+  for text and JSON for the same reason. Debug builds check `DataType::admits` in `push` (a
+  value of another scale or kind of the same physical type); release builds panic for another
+  physical type (a `Value` of another type of the same physical type is no longer caught
+  there). Column equality compares the logical type; `push_from` debug-asserts equal types.
+  The non-test struct literals were 7 (the spec's ≈ 78 counted test code): five `Dict`
+  columns now `Column::typed(DataType::Text, …)`, and `exec.rs`'s `int_column`/`float_column`
+  (counts and float results, P0 by construction) `Column::new`. The batch test kinds gain
+  `Decimal(12, 2)`, `Date` and `Timestamp`, so the gather and data-type properties cover
+  them.
+- **Item 5a.** (22) **Deviation: the schema gate is removed in item 5a, not 5b.** The item's
+  acceptance tests (indexes on `Date` and `Decimal` columns, the projection rejection, the
+  new types through the column-primary storage) need tables with such columns, and after item
+  5a no `phase-22/5` arm is left (all 19 of note 13 are storage or `batch.rs` arms). The
+  query layer between 5a and 5b handled the new types correctly or rejected them at bind:
+  comparisons and `MIN`/`MAX`/`GROUP BY`/`ORDER BY` go through `Value` order, and `SUM`/`AVG`
+  of a decimal and a comparison with a literal of another precision were `InvalidQuery` under
+  the P0 rules. The `DataType::is_valid` checks stay. (23) With the gate, the single-column
+  key rule of `TableDef::validate` now accepts `DataType::is_key_type` (ahead of item 7a's
+  composite rule, which keeps it), so `Date`, `Decimal` and `Timestamp` keys reach
+  `encode_pk`; `IndexDef::validate` uses `is_index_type`; `ProjectionDef::validate` refuses a
+  column that is not `is_projectable` (`InvalidSchema` "projection column of a type
+  projections do not support"). (24) Added to `types.rs`: `Value::try_from_physical(t, p) ->
+  Option<Value>`, the storage decoders' checked counterpart of `from_physical` (wrong
+  physical type, a decimal beyond its precision, a date or timestamp out of range: `None`).
+  The column block checks every integer of an `I64` slot whose type is not `Int64` with it
+  (C9 "… is not a …", also when the slot is checked without keeping its values, so `value()`
+  stays infallible), zone values of such slots (C11), and `decode_pk`. The builder's row
+  check is `DataType::admits` (note 17 resolved). (25) `nexdb-column` is not only the
+  projection crate: every LSM table's memtable is a `DeltaWriter` over an empty `Segment` of
+  the table's types (`lsm.rs` `SchemaSnapshot::segment`), so the segment builder, delta log
+  and view dispatch on the physical type and take the new types; projection files stay P0
+  (`p0_type_from_tag`). (26) Tests: `colblock/tests.rs` (the block properties over the new
+  types, the builder's `admits` check, C9 on reread with a narrower decimal or as dates),
+  `key.rs` (order property over the new key types, out-of-range keys), `types.rs`
+  (`try_from_physical`), `schema.rs`; engine tests `new_types_through_every_storage`
+  (`column_tables.rs`: a `Date` key, a decimal and a timestamp column on reference, LSM and
+  column-primary tables, through runs, a checkpoint and a reopen, a key range and a `Date`
+  column filter), `indexes_on_date_and_decimal_columns` (`index.rs`, across a checkpoint and
+  a reopen) and `projections_reject_the_new_types` (`projection.rs`). No format or WAL size
+  changed, so the crash-loop pins did not move.
+- **Item 5b.** (27) Binding: comparisons need `DataType::comparable`, the boolean checks
+  compare `TypeKind::Bool`, `ORDER BY` needs `is_orderable`, and `bind_agg` takes the result
+  types from `sum_type`/`avg_type` (`SUM`/`AVG` of `Date`, `Timestamp`, `Bool`, `Text`,
+  `Json` are `InvalidQuery`) and `MIN`/`MAX` from `is_orderable`. Kernels: `SUM` and `AVG` of
+  an `I64` input finish through `sum_finish`/`avg_finish` (identical results for `Int64`);
+  the typed `column op literal` kernel compares the integers of every `I64` column (it fell
+  back to `Value` comparison for the new types). The reference evaluator (`tests/model`) sums
+  decimals' units and averages them the ADR's way, independently of the kernels, so the query
+  tests compare every access path against it; item 10 extends the model further. (28) The
+  dispatch check (`scripts/check-disallowed.sh`, fixture `tests/fixtures/dispatch/types.rs`):
+  code only (a `//` comment is stripped before matching); a braced import over several lines
+  is followed to its closing brace (rustfmt splits long imports), and reported at the line
+  naming the variant; the codec's six tag functions are skipped by name (brace depth), and
+  the fixture holds a `put_value` to prove it. Test code is exempt as in the slot check. On
+  the tree it reports nothing; `rg 'phase-22/5' crates` finds nothing.
 
 ## Review log
 
