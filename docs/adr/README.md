@@ -38,6 +38,7 @@ never rewritten. To change a decision, write a new ADR and mark the old one as s
 | [0025](0025-encoded-keys-and-composite-primary-keys.md) | Encoded keys, composite primary keys and a `RowId` without a partition | Accepted (Phase 22) |
 | [0026](0026-decimal-date-timestamp-and-one-type-dispatch.md) | Decimal, date and timestamp types, and one type-dispatch point | Accepted (Phase 22) |
 | [0027](0027-partial-column-update-records.md) | Partial-column update records | Accepted (Phase 22) |
+| [0028](0028-counting-allocator-for-nexdb-memory.md) | A counting allocator for `nexdb-memory` | Accepted (Phase 22) |
 
 ## Reviews
 
