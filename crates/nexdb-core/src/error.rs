@@ -116,6 +116,13 @@ pub enum Error {
         /// Parser message.
         message: String,
     },
+    /// A value constructor or parser got an invalid value (a decimal above 18 digits, a date
+    /// that does not exist, text that is not a value of the type; ADR 0026).
+    #[error("invalid value: {message}")]
+    InvalidValue {
+        /// What is wrong.
+        message: String,
+    },
     /// A table definition is invalid.
     #[error("invalid schema: {message}")]
     InvalidSchema {

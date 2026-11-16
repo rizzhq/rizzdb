@@ -530,7 +530,7 @@ impl BoundExpr {
     pub fn data_type(&self) -> Option<DataType> {
         match self {
             Self::Column(_, t) => Some(*t),
-            Self::Literal(v) => v.data_type(),
+            Self::Literal(v) => DataType::of_literal(v),
             _ => Some(DataType::Bool),
         }
     }

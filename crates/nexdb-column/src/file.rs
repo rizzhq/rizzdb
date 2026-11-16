@@ -44,7 +44,7 @@ use nexdb_core::{
     ColumnId, DataType, Error, F64, Json, ProjectionDef, ProjectionId, Result, RowId, TableDef,
     TableId, Timestamp, Value,
 };
-use nexdb_log::codec::{Reader, Writer, data_type_tag, get_value, put_value};
+use nexdb_log::codec::{Reader, Writer, get_value, p0_type_tag, put_value};
 use nexdb_log::files::{
     FileId, FileKind, FileRef, HEADER_LEN, check_header, corrupted, encode_header, file_name,
 };
@@ -328,7 +328,7 @@ impl Meta {
         let columns = (0..column_count)
             .map(|_| Ok((r.u32()?, r.u8()?)))
             .collect::<std::result::Result<Vec<_>, String>>()?;
-        let text_tag = data_type_tag(DataType::Text);
+        let text_tag = p0_type_tag(DataType::Text);
         let mut dicts = Vec::new();
         for _ in columns.iter().filter(|(_, t)| *t == text_tag) {
             let n = r.count(4)?;
@@ -751,7 +751,7 @@ pub fn write_segment_file(
             assert_eq!(values.len(), types.len(), "one value per column");
             for (t, v) in types.iter().zip(&values) {
                 assert!(
-                    v.data_type().is_none_or(|vt| vt == *t),
+                    matches!(v, Value::Null) || t.admits(v),
                     "{v:?} does not fit a {t:?} column"
                 );
             }
@@ -812,7 +812,7 @@ pub fn write_segment_file(
     let columns: Vec<(u32, u8)> = header
         .columns
         .iter()
-        .map(|(c, t)| (u32::from(c.get()), data_type_tag(*t)))
+        .map(|(c, t)| (u32::from(c.get()), p0_type_tag(*t)))
         .collect();
     let mut sink = MetaSink {
         out: &mut out,
@@ -964,6 +964,9 @@ impl Decoder<'_> {
                     }
                     RawData::Json(slots)
                 }
+                DataType::Decimal { .. } | DataType::Date | DataType::Timestamp => unreachable!(
+                    "phase-22/5: Decimal, Date and Timestamp columns are refused by the schema gate"
+                ),
             };
             raw.push((validity, data));
         }
@@ -1262,9 +1265,7 @@ pub fn load_segment_file(
             .columns
             .iter()
             .zip(&expect.columns)
-            .all(|((id, tag), (eid, et))| {
-                *id == u32::from(eid.get()) && *tag == data_type_tag(*et)
-            });
+            .all(|((id, tag), (eid, et))| *id == u32::from(eid.get()) && *tag == p0_type_tag(*et));
     if !columns_match {
         return Err(fail(
             5,

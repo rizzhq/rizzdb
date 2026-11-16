@@ -1020,6 +1020,9 @@ fn value_heap_bytes(value: &RunValue) -> usize {
                         Value::Text(s) => arc_str_bytes(s.len()),
                         Value::Json(j) => arc_str_bytes(j.as_str().len()),
                         Value::Null | Value::Bool(_) | Value::Int64(_) | Value::Float64(_) => 0,
+                        Value::Decimal(_) | Value::Date(_) | Value::Timestamp(_) => {
+                            unreachable!("phase-22/5: Decimal, Date and Timestamp columns are refused by the schema gate")
+                        }
                     })
                     .sum::<usize>()
         }

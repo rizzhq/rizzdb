@@ -8,20 +8,7 @@ use crate::error::{Error, Result};
 use crate::ids::{ColumnId, IndexId, ProjectionId, TableId, Timestamp};
 use crate::value::Value;
 
-/// Column data types (ADR 0010).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum DataType {
-    /// 64-bit signed integer.
-    Int64,
-    /// 64-bit float, canonicalized.
-    Float64,
-    /// Boolean.
-    Bool,
-    /// UTF-8 text.
-    Text,
-    /// Normalized JSON.
-    Json,
-}
+pub use crate::types::DataType;
 
 /// A column definition.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -205,11 +192,15 @@ impl TableDef {
                 if !name_free(&column.name, None) {
                     return invalid(format!("column name {:?} empty or taken", column.name));
                 }
-                match default.data_type() {
-                    None if !column.nullable => {
+                if !p0_type(column.data_type) {
+                    return invalid(PHASE_22_GATE.into());
+                }
+                match default {
+                    Value::Null if !column.nullable => {
                         return invalid("NOT NULL column added with a NULL default".into());
                     }
-                    Some(t) if t != column.data_type => {
+                    Value::Null => {}
+                    v if !column.data_type.admits(v) => {
                         return invalid("default of another type".into());
                     }
                     _ => {}
@@ -262,6 +253,9 @@ impl TableDef {
         if self.columns.len() > usize::from(u16::MAX) {
             return invalid("too many columns");
         }
+        if !self.columns.iter().all(|c| p0_type(c.data_type)) {
+            return invalid(PHASE_22_GATE);
+        }
         let mut names = BTreeSet::new();
         for (_, column) in self.live_columns() {
             if column.name.is_empty() {
@@ -301,11 +295,12 @@ impl TableDef {
             if self.is_dropped(column_id) && !matches!(value, Value::Null) {
                 return Err(Error::TypeMismatch { column: column_id });
             }
-            match value.data_type() {
-                None if !self.accepts_null(column_id) => {
+            match value {
+                Value::Null if !self.accepts_null(column_id) => {
                     return Err(Error::NullViolation { column: column_id });
                 }
-                Some(t) if t != column.data_type => {
+                Value::Null => {}
+                v if !column.data_type.admits(v) => {
                     return Err(Error::TypeMismatch { column: column_id });
                 }
                 _ => {}
@@ -322,6 +317,17 @@ impl TableDef {
     pub fn key_of<'a>(&self, row: &'a Row) -> &'a Value {
         &row.values()[self.primary_key.index()]
     }
+}
+
+/// The temporary schema gate of Phase 22 items 3–5a: table columns of the new types
+/// (`Decimal`, `Date`, `Timestamp`) are refused until item 5b, so the storage and query arms
+/// that do not handle them yet stay unreachable (`unreachable!("phase-22/5: …")`).
+const PHASE_22_GATE: &str =
+    "Decimal, Date and Timestamp columns are not supported yet (Phase 22 item 5b)";
+
+/// Whether `t` is one of the five P0 types (the schema gate, [`PHASE_22_GATE`]).
+fn p0_type(t: DataType) -> bool {
+    t.is_projectable()
 }
 
 /// A table definition without its identifier, which `create_table` assigns.
@@ -491,6 +497,45 @@ mod tests {
             Err(Error::InvalidSchema { message }) => message,
             other => panic!("expected InvalidSchema, got {other:?}"),
         }
+    }
+
+    /// Phase 22 item 3: the schema gate refuses columns of the new types (created or added)
+    /// until item 5b; `check_row` and `ADD` defaults check values with `DataType::admits`.
+    #[test]
+    fn new_types_are_gated_until_item_5b() {
+        for t in [
+            DataType::decimal(12, 2).unwrap(),
+            DataType::Date,
+            DataType::Timestamp,
+        ] {
+            let mut d = items();
+            d.columns[2].data_type = t;
+            assert!(schema_error(&d).contains("Phase 22 item 5b"), "{t:?}");
+            let add = SchemaChange::AddColumn {
+                column: col("n", t, true),
+                default: Value::Null,
+            };
+            assert!(matches!(
+                items().evolve(&add, Timestamp::new(2), 2),
+                Err(Error::InvalidSchema { message }) if message.contains("Phase 22 item 5b")
+            ));
+        }
+        let wrong = SchemaChange::AddColumn {
+            column: col("n", DataType::Int64, false),
+            default: Value::decimal(1, 0).unwrap(),
+        };
+        assert!(items().evolve(&wrong, Timestamp::new(2), 2).is_err());
+        let row = Row::new(vec![
+            Value::date_days(1).unwrap(),
+            Value::text("c"),
+            Value::Null,
+        ]);
+        assert_eq!(
+            items().check_row(&row),
+            Err(Error::TypeMismatch {
+                column: ColumnId::ZERO
+            })
+        );
     }
 
     #[test]

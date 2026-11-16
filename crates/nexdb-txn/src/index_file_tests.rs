@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 
 use nexdb_core::{ColumnDef, Row, RowId, TableDefInput};
 use nexdb_log::SimVfs;
+use nexdb_log::codec::p0_type_tag;
 use nexdb_log::files::{HEADER_LEN, file_name};
 use proptest::prelude::*;
 use rand::{Rng, SeedableRng};
@@ -562,7 +563,7 @@ fn valid() -> Craft {
         table: 0,
         next_sequence: 3,
         column: 2,
-        type_tag: data_type_tag(DataType::Text),
+        type_tag: p0_type_tag(DataType::Text),
         schema_columns: SLOTS,
         lower: 4,
         rows: 3,
@@ -829,7 +830,7 @@ fn x3_identity() {
         ),
         (
             Craft {
-                type_tag: data_type_tag(DataType::Int64),
+                type_tag: p0_type_tag(DataType::Int64),
                 ..valid()
             },
             "X3: column or type",

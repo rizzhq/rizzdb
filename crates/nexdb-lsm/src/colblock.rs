@@ -26,7 +26,7 @@
 
 use std::sync::Arc;
 
-use nexdb_core::{Column, DataType, F64, Json, Row, Timestamp, Value, ValueRange};
+use nexdb_core::{Column, DataType, F64, Json, Row, Timestamp, TypeKind, Value, ValueRange};
 
 /// The format constant bounding a block's entries (13b `MAX_BLOCK_ENTRIES`, rule C2).
 pub const MAX_ENTRIES: usize = crate::run::MAX_BLOCK_ENTRIES;
@@ -228,8 +228,8 @@ fn parse_for<'a>(bytes: &'a [u8], count: usize, what: &str) -> Result<(For<'a>, 
 // ---------------------------------------------------------------------------------------------
 // Values
 
-fn type_of(v: &Value) -> Option<DataType> {
-    v.data_type()
+fn type_of(v: &Value) -> Option<TypeKind> {
+    v.kind()
 }
 
 /// Bytes a value of a Text or Json slot sorts and is stored by.
@@ -249,6 +249,9 @@ fn value_estimate(v: &Value) -> usize {
         Value::Int64(_) | Value::Float64(_) => 8,
         Value::Text(s) => 4 + s.len(),
         Value::Json(j) => 4 + j.as_str().len(),
+        Value::Decimal(_) | Value::Date(_) | Value::Timestamp(_) => unreachable!(
+            "phase-22/5: Decimal, Date and Timestamp columns are refused by the schema gate"
+        ),
     }
 }
 
@@ -461,6 +464,9 @@ impl Zone {
                     ZoneValue::Bytes(take(at, len)?.into())
                 }
                 DataType::Json => unreachable!("Json is not zoned"),
+                DataType::Decimal { .. } | DataType::Date | DataType::Timestamp => unreachable!(
+                    "phase-22/5: Decimal, Date and Timestamp columns are refused by the schema gate"
+                ),
             })
         };
         let min = value(at)?;
@@ -618,7 +624,7 @@ impl ColumnBlockBuilder {
                     None if !spec.nullable => {
                         return Err(format!("NULL in NOT NULL column {i}"));
                     }
-                    Some(t) if t != spec.data_type => {
+                    Some(t) if t != spec.data_type.kind() => {
                         return Err(format!("{t:?} value in {:?} column {i}", spec.data_type));
                     }
                     _ => {}
@@ -736,6 +742,9 @@ fn encode_slot(t: DataType, slot: &[Value], present: &[&Value], out: &mut Vec<u8
             }
             return;
         }
+        DataType::Decimal { .. } | DataType::Date | DataType::Timestamp => unreachable!(
+            "phase-22/5: Decimal, Date and Timestamp columns are refused by the schema gate"
+        ),
     }
     put_bitmap(slot.iter().map(|v| *v != Value::Null), out);
     match t {
@@ -757,6 +766,9 @@ fn encode_slot(t: DataType, slot: &[Value], present: &[&Value], out: &mut Vec<u8
         }
         DataType::Bool => put_bitmap(present.iter().map(|v| matches!(v, Value::Bool(true))), out),
         DataType::Text | DataType::Json => unreachable!("handled above"),
+        DataType::Decimal { .. } | DataType::Date | DataType::Timestamp => unreachable!(
+            "phase-22/5: Decimal, Date and Timestamp columns are refused by the schema gate"
+        ),
     }
 }
 
@@ -951,6 +963,9 @@ impl RawColumnBlock {
             DataType::Float64 => enc == ENC_FLOAT,
             DataType::Bool => enc == ENC_BOOL,
             DataType::Text | DataType::Json => enc == ENC_DICT || enc == ENC_PLAIN,
+            DataType::Decimal { .. } | DataType::Date | DataType::Timestamp => unreachable!(
+                "phase-22/5: Decimal, Date and Timestamp columns are refused by the schema gate"
+            ),
         };
         if !valid_ok {
             return Err(what(format!("C7: encoding {enc} for {:?}", spec.data_type)));

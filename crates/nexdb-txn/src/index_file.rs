@@ -23,7 +23,9 @@
 
 use nexdb_core::{ColumnId, DataType, Error, IndexDef, IndexId, Result, TableId, Timestamp, Value};
 use nexdb_log::Vfs;
-use nexdb_log::codec::{Reader, Writer, data_type_from_tag, data_type_tag, get_value, put_value};
+use nexdb_log::codec::{
+    DECIMAL_TYPE_TAG, Reader, Writer, get_data_type, get_value, put_data_type, put_value,
+};
 use nexdb_log::files::{
     FileId, FileKind, FileRef, SmallFileWriter, VerifiedSmallFile, corrupted, open_small_file,
 };
@@ -141,7 +143,7 @@ pub(crate) fn write_index_file_buffered(
     w.u32(header.table.get());
     w.u64(header.next_sequence);
     w.u32(u32::from(header.column.get()));
-    w.u8(data_type_tag(header.data_type));
+    put_data_type(&mut w, header.data_type);
     w.u32(header.schema_columns);
     w.u64(root.lower.get());
     w.u64(root.rows);
@@ -391,7 +393,12 @@ pub(crate) fn read_index_file(
     let table = TableId::new(body.u32(what)?);
     let next_sequence = body.u64(what)?;
     let column = body.u32(what)?;
-    let type_tag = body.u8(what)?;
+    // The data type (`put_data_type`): its tag, and precision and scale after a decimal's.
+    let mut type_bytes = vec![body.u8(what)?];
+    if type_bytes[0] == DECIMAL_TYPE_TAG {
+        type_bytes.push(body.u8(what)?);
+        type_bytes.push(body.u8(what)?);
+    }
     let schema_columns = body.u32(what)?;
     let lower = Timestamp::new(body.u64(what)?);
     let rows = body.u64(what)?;
@@ -409,7 +416,7 @@ pub(crate) fn read_index_file(
         .ok()
         .map(ColumnId::new)
         .filter(|c| *c == def.column);
-    let data_type = data_type_from_tag(type_tag)
+    let data_type = get_data_type(&mut Reader::new(&type_bytes))
         .ok()
         .filter(|t| *t == expect.data_type);
     let (Some(column), Some(data_type)) = (column, data_type) else {
@@ -460,7 +467,7 @@ pub(crate) fn read_index_file(
     for i in 0..value_count {
         let value = body.value(i)?;
         // X5: ascending, of the column's type or NULL.
-        if value.data_type().is_some_and(|t| t != data_type) {
+        if !matches!(value, Value::Null) && !data_type.admits(&value) {
             return Err(body.fail(format!(
                 "X5: value {i} {value:?} is not of type {data_type:?}"
             )));
