@@ -1210,6 +1210,51 @@ fn a_re_added_value_is_the_interned_one() {
     assert_eq!(w.image(3).bitmaps[&Value::text("a")], vec![0]);
 }
 
+/// Phase 22 item 9 (the patch rule in replay): a loaded writer replays patches without
+/// after-images (a record replayed only for derived components): a patch naming the indexed
+/// column moves the row's bit with the value from the record, one not naming it changes
+/// nothing.
+#[test]
+fn a_loaded_index_replays_patches_without_images() {
+    let e = test_engine();
+    three_rows(&e, "a");
+    let craft = Craft {
+        values: vec![
+            (Value::text("a"), bitmap(&[(0, &[0])])),
+            (Value::text("b"), bitmap(&[(0, &[1, 2])])),
+        ],
+        dirty: bitmap(&[]),
+        ..valid()
+    };
+    let (mut w, _) = load_craft(&e, &craft).unwrap();
+    let patch = |ts: u64, column: u16, value: Value| {
+        nexdb_log::Record::Commit(nexdb_log::CommitRecord {
+            commit_ts: Timestamp::new(ts),
+            txn_id: nexdb_core::TxnId::new(100 + ts),
+            catalog_version: nexdb_core::CatalogVersion::new(1),
+            mutations: vec![nexdb_log::RowMutation {
+                table: T,
+                row_id: RowId::new(0),
+                op: nexdb_log::MutationOp::Patch {
+                    base_ts: Timestamp::new(ts - 1),
+                    slots: vec![(ColumnId::new(column), value)],
+                },
+            }],
+        })
+    };
+    let before = w.image(3);
+    w.apply_replay(&patch(7, 1, Value::Int64(5))).unwrap();
+    assert_eq!(
+        w.image(3),
+        before,
+        "a patch of another column changes nothing"
+    );
+    w.apply_replay(&patch(8, 2, Value::text("b"))).unwrap();
+    let image = w.image(3);
+    assert!(!image.bitmaps.contains_key(&Value::text("a")), "{image:?}");
+    assert_eq!(image.bitmaps[&Value::text("b")], vec![0, 1, 2]);
+}
+
 /// L1 (code review of item 4): only the settle turns a loaded writer into an
 /// [`IndexWriter`] (a `LoadedIndexWriter` has no commit apply, prune install, publish or
 /// attach); the settled writer then applies commits like an attached one.

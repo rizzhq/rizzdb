@@ -1181,6 +1181,17 @@ Clarifications made during implementation (added by implementation commits).
   bases in runs, an index built while patches of its column commit); exit 5's size test
   `the_stock_decrement_patch_is_36_bytes` (`nexdb-bench` `eshop.rs`: 36 bytes against the
   product row's 515-byte `Put`); the work-bound workload alternates updates and patches.
+- **Item 9.** (46) The patch rule: `IndexWriter::affected_by(mutation)` is false for a patch
+  whose slots do not name the indexed column; `apply_mutation` (the commit path and the
+  handover catch-up) returns at once for it (no D entry, no `dirty_inserts`, no codes), and
+  `replay_exact` skips it. A patch naming the column takes the new value from the record's
+  slot, so `replay_exact` no longer needs an after-image and no longer fails a derived-only
+  patch: a loaded index replays it (item 8b1's "patch in derived replay" error stays for
+  projections only, as decision 10 says). Tests: `patches_skip_indexes_on_other_columns`
+  (`patch.rs`, all three storages: indexes on `k`, `a` and `c`; a patch of `c` leaves the
+  others' dirty length and `dirty_inserts` unchanged and moves five rows in `c`'s; lookups
+  correct; a full-row update still touches every index; fails without the rule) and
+  `a_loaded_index_replays_patches_without_images` (`index_file_tests.rs`).
 
 ## Review log
 

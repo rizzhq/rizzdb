@@ -388,3 +388,50 @@ fn an_index_built_during_patches() {
         }
     }
 }
+
+/// Phase 22 exit 6 (item 9, the patch rule): with indexes on `k`, `a` and `c`, a patch of `c`
+/// leaves the indexes on `k` and `a` untouched (dirty length and `dirty_inserts` unchanged)
+/// and their lookups correct; it moves the row's code in the index on `c`. A full-row update
+/// still touches every index (Phase 24 compares values).
+#[test]
+fn patches_skip_indexes_on_other_columns() {
+    for storage in STORAGES {
+        let vfs = SimVfs::new(9);
+        let (e, t, ids) = engine(&vfs, storage, 20);
+        let index = |name: &str, c| e.create_index(name, t, c).unwrap().0;
+        let (ia, ib, ic) = (index("ia", A), index("ik", ColumnId::ZERO), index("ic", C));
+        for i in [ia, ib, ic] {
+            assert!(e.wait_for_index(i, e.visible_ts(), Duration::from_secs(10)));
+        }
+        let counters = |i| (e.index_dirty_len(i), e.index_dirty_inserts(i));
+        let (a0, b0, c0) = (counters(ia), counters(ib), counters(ic));
+        let mut tx = e.begin();
+        for id in &ids[..5] {
+            tx.update_columns(t, *id, &[(C, int(7))]).unwrap();
+        }
+        tx.commit().unwrap();
+        assert_eq!(counters(ia), a0, "{storage:?}: the index on a is untouched");
+        assert_eq!(counters(ib), b0, "{storage:?}: the index on k is untouched");
+        let (_, c_inserts) = counters(ic);
+        assert_eq!(
+            c_inserts,
+            c0.1.map(|n| n + 5),
+            "{storage:?}: five rows entered c's D"
+        );
+        let tx = e.begin_read_only();
+        assert_eq!(tx.index_lookup(ic, &int(7)).unwrap().len(), 5);
+        assert_eq!(tx.index_lookup(ic, &int(0)).unwrap().len(), 15);
+        assert_eq!(tx.index_lookup(ia, &int(3)).unwrap().len(), 1);
+        assert_eq!(tx.index_lookup(ib, &int(4)).unwrap().len(), 1);
+        drop(tx);
+        // A full-row update touches every index.
+        let mut tx = e.begin();
+        tx.update(t, ids[9], row(9, 9, Some("x"), 0)).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(
+            e.index_dirty_inserts(ia),
+            a0.1.map(|n| n + 1),
+            "{storage:?}"
+        );
+    }
+}
