@@ -182,7 +182,9 @@ fn commit_publishes_atomically_and_conflicts() {
         y.commit(),
         Err(Error::WriteConflict {
             table: t,
-            target: ConflictTarget::Key(Value::Int64(7))
+            target: ConflictTarget::Key(
+                nexdb_core::Key::encode_typed(&[DataType::Int64], &[Value::Int64(7)]).unwrap()
+            )
         })
     );
 

@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use nexdb_core::{ColumnDef, DataType, TableId, TableStorage};
+use nexdb_core::{ColumnDef, DataType, Key, TableId, TableStorage};
 use nexdb_log::{RowMutation, SimVfs};
 use proptest::prelude::*;
 use rand::{Rng, SeedableRng};
@@ -195,12 +195,12 @@ fn commit(
         return; // a commit that does not touch the table applies nothing
     }
     let now = crate::table::coverage_of(reference).upper;
-    let prevs: Vec<Option<(u32, Value)>> = mutations
+    let prevs: Vec<Option<(u32, Key)>> = mutations
         .iter()
         .map(|m| {
             let old = reference.get(now, m.row_id).unwrap()?;
             let len = u32::try_from(nexdb_log::codec::row_len(&old)).unwrap();
-            Some((len, old.values()[0].clone()))
+            Some((len, reference.def().key_of(&old)))
         })
         .collect();
     let applied: Vec<Applied<'_>> = mutations
@@ -755,7 +755,7 @@ fn get_by_key_reports_an_excluded_reader_and_corruption() {
     // A crafted miss: a delete whose `prev` names another key leaves key 1 owned by a
     // tombstoned row.
     let m = delete(s);
-    let other = Value::Int64(99);
+    let other = Key::encode(reference.def(), &[Value::Int64(99)]).unwrap();
     f.lsm.apply(
         ts(4),
         &[Applied {

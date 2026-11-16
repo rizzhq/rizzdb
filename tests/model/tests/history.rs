@@ -9,7 +9,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use nexdb_core::{CatalogVersion, ConflictTarget, Error, Row, RowId, TableId, Timestamp, Value};
+use nexdb_core::{
+    CatalogVersion, ConflictTarget, DataType, Error, Key, Row, RowId, TableId, Timestamp, Value,
+};
 use nexdb_model::Model;
 use nexdb_model::history::{HistoryConfig, Op, OpResult, execute_with, generate};
 use nexdb_model::seed;
@@ -244,7 +246,9 @@ impl Shadow {
                     .is_some_and(|(row_id, _)| txn.own_inserts.contains(row_id))
         });
         if let Some(key) = key_conflict {
-            let target = ConflictTarget::Key(Value::Int64(key));
+            let target = ConflictTarget::Key(
+                Key::encode_typed(&[DataType::Int64], &[Value::Int64(key)]).unwrap(),
+            );
             assert_eq!(
                 result,
                 &OpResult::CommitFailed(Error::WriteConflict {

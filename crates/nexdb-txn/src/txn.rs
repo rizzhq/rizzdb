@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use nexdb_core::{
-    Batch, ColumnId, ConflictTarget, Error, IndexDef, IndexId, KeyRange, ProjectionDef,
+    Batch, ColumnId, ConflictTarget, Error, IndexDef, IndexId, Key, KeyRange, ProjectionDef,
     ProjectionId, Result, Row, RowId, Snapshot, TableId, Timestamp, TxnId, Value, ValueRange,
 };
 use nexdb_log::recovery::OwnedPrev;
@@ -26,9 +26,9 @@ pub(crate) enum WriteOp {
     /// The new row and the encoded length of the committed version it supersedes (the one
     /// the transaction read at `read_ts`; Phase 13a, `Applied::prev`).
     Update(Row, u32),
-    /// Carries the key of the deleted row, read when the transaction saw it (ADR 0017), and
-    /// the encoded length of the committed version it supersedes.
-    Delete(Value, u32),
+    /// Carries the encoded key of the deleted row, read when the transaction saw it (ADR 0017,
+    /// 0025), and the encoded length of the committed version it supersedes.
+    Delete(Key, u32),
 }
 
 impl WriteOp {
@@ -116,8 +116,8 @@ impl CrossCheck {
 
 /// What the commit pipeline's `prepare` phase computes outside the commit section.
 struct Prepared {
-    /// Each write's key, in write-set order.
-    keys: Vec<Value>,
+    /// Each write's encoded key, in write-set order.
+    keys: Vec<Key>,
     /// The record's mutations, in write-set order.
     mutations: Vec<RowMutation>,
     /// Per mutation, the superseded version (`None` for inserts): what the authorities'
@@ -1021,14 +1021,17 @@ impl<'e> Txn<'e> {
 
     /// The checks of [`Txn::delete`]; returns the key of the visible row and the superseded
     /// committed version's length (`None`: the transaction's own insert).
-    fn delete_check(&self, t: TableId, id: RowId) -> Result<(Value, Option<u32>)> {
-        let (pk, authority) = self.resolve(t, |def| Ok(def.key_column().index()))?;
+    fn delete_check(&self, t: TableId, id: RowId) -> Result<(Key, Option<u32>)> {
+        let ((), authority) = self.resolve(t, |_| Ok(()))?;
         unsupported(&*authority.sink, t, "delete")?;
         let Some((current, prev_len)) = self.overlaid_with_prev(&*authority.reader, t, id)? else {
             return Err(Error::RowNotFound { table: t, row: id });
         };
-        // slot: primary key
-        Ok((current.values()[pk].clone(), prev_len))
+        let def = self
+            .catalog
+            .catalog
+            .table_def(self.snapshot.catalog_version, t)?;
+        Ok((def.key_of(&current), prev_len))
     }
 
     /// The first conflict of the write set against the recent-change table: row conflicts of
@@ -1037,7 +1040,7 @@ impl<'e> Txn<'e> {
     fn find_conflict(
         &self,
         conflicts: &crate::conflict::ConflictTable,
-        keys: &[Value],
+        keys: &[Key],
         read_ts: Timestamp,
     ) -> Option<(TableId, ConflictTarget)> {
         for ((t, id), op) in &self.writes {
@@ -1046,7 +1049,7 @@ impl<'e> Txn<'e> {
                 return Some((*t, ConflictTarget::Row(*id)));
             }
         }
-        let inserted: BTreeSet<(TableId, &Value)> = self
+        let inserted: BTreeSet<(TableId, &Key)> = self
             .writes
             .iter()
             .zip(keys)
@@ -1063,7 +1066,7 @@ impl<'e> Txn<'e> {
     /// answered by authorities that keep them, and whether a row the transaction rewrites was
     /// reclaimed. Runs under the read guard (Phase 10): the caller judges the verdict only if
     /// the pin is still live afterwards. Tables whose authority cannot answer are skipped.
-    fn cross_check(&self, keys: &[Value]) -> CrossCheck {
+    fn cross_check(&self, keys: &[Key]) -> CrossCheck {
         // Authority reads are allowed here, and report no work (Phase 10 spec).
         let _cross_check = crate::locks::enter_cross_check();
         let read_ts = self.snapshot.read_ts;
@@ -1099,7 +1102,7 @@ impl<'e> Txn<'e> {
                 }
             }
         }
-        let inserted: BTreeSet<(TableId, &Value)> = self
+        let inserted: BTreeSet<(TableId, &Key)> = self
             .writes
             .iter()
             .zip(keys)
@@ -1107,8 +1110,15 @@ impl<'e> Txn<'e> {
             .map(|(((t, _), _), key)| (*t, key))
             .collect();
         for (t, key) in inserted {
+            // Phase 22 items 7b1–7b2: the probe still takes the key's value.
+            let def = self
+                .catalog
+                .catalog
+                .table_def(self.snapshot.catalog_version, t)
+                .expect("validated table");
+            let value = def.key_value_of(key);
             // probe: the debug cross-check against P0 (Phase 8 spec)
-            match authorities[&t].probe.key_changed_after(key, read_ts) {
+            match authorities[&t].probe.key_changed_after(&value, read_ts) {
                 None => {
                     verdict.p0 = None;
                     return verdict;
@@ -1255,7 +1265,7 @@ impl<'e> Txn<'e> {
             tables.push(table);
         }
         self.enter()?;
-        let keys: Vec<Value> = {
+        let keys: Vec<Key> = {
             let store = &*self.catalog;
             self.writes
                 .iter()
@@ -1265,7 +1275,7 @@ impl<'e> Txn<'e> {
                             .catalog
                             .table_def(self.snapshot.catalog_version, *t)
                             .expect("validated table");
-                        def.key_value(row).clone()
+                        def.key_of(row)
                     }
                     WriteOp::Delete(key, _) => key.clone(),
                 })
@@ -1310,7 +1320,7 @@ impl<'e> Txn<'e> {
         &self,
         section: &mut crate::CommitGuard<'_>,
         mutations: Vec<RowMutation>,
-        keys: &[Value],
+        keys: &[Key],
         trace: CommitTrace,
     ) -> Result<Record> {
         let engine = self.engine;
@@ -1397,7 +1407,7 @@ impl<'e> Txn<'e> {
         &self,
         section: &mut crate::CommitGuard<'_>,
         record: Record,
-        keys: Vec<Value>,
+        keys: Vec<Key>,
         prevs: Vec<Option<OwnedPrev>>,
         tables: Vec<Arc<Table>>,
     ) -> Result<()> {
@@ -1589,7 +1599,7 @@ mod loom_tests {
             let pin = SnapshotRegistry::pin_current(&r, &visible, PinKind::ReadWrite, &*clock);
             // A commit at 2 changed row 0 after the transaction's read_ts 1.
             let mut table = ConflictTable::default();
-            table.record(Timestamp::new(2), [(T, id(0), Value::Int64(0))]);
+            table.record(Timestamp::new(2), [(T, id(0), Key::from_bytes(&[0]))]);
             visible.store(2, Ordering::Release);
             let section = Arc::new(Mutex::new(table));
             let conflict_horizon = Arc::new(AtomicU64::new(1));

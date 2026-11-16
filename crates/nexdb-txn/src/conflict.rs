@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use nexdb_core::{RowId, TableId, Timestamp, Value};
+use nexdb_core::{Key, RowId, TableId, Timestamp};
 
 /// Items a commit prunes at least per call (ADR 0019); a commit that records more prunes up to
 /// as many as it records ([`prune_budget`]).
@@ -21,7 +21,7 @@ pub(crate) fn prune_budget(batch: usize, writes: usize) -> usize {
 #[derive(Debug)]
 enum Entry {
     Row(TableId, RowId),
-    Key(TableId, Value),
+    Key(TableId, Key),
 }
 
 /// Last commit timestamp per row and per key since the conflict horizon. Owned by the commit
@@ -30,8 +30,9 @@ enum Entry {
 pub(crate) struct ConflictTable {
     /// Last `commit_ts` per row.
     rows: HashMap<(TableId, RowId), Timestamp>,
-    /// Last `commit_ts` per primary key, per table (looked up by reference, no key clone).
-    keys: HashMap<TableId, HashMap<Value, Timestamp>>,
+    /// Last `commit_ts` per encoded primary key, per table (looked up by reference; a recorded
+    /// key shares the commit's allocation, ADR 0025).
+    keys: HashMap<TableId, HashMap<Key, Timestamp>>,
     /// Recorded entries in commit order, for pruning.
     by_ts: VecDeque<(Timestamp, Vec<Entry>)>,
 }
@@ -42,7 +43,7 @@ impl ConflictTable {
     pub fn record(
         &mut self,
         commit_ts: Timestamp,
-        writes: impl IntoIterator<Item = (TableId, RowId, Value)>,
+        writes: impl IntoIterator<Item = (TableId, RowId, Key)>,
     ) {
         debug_assert!(
             self.by_ts.back().is_none_or(|(ts, _)| *ts < commit_ts),
@@ -71,7 +72,7 @@ impl ConflictTable {
     }
 
     /// Whether any row holding `key` changed after `read_ts` (an insert of it conflicts).
-    pub fn key_changed_after(&self, table: TableId, key: &Value, read_ts: Timestamp) -> bool {
+    pub fn key_changed_after(&self, table: TableId, key: &Key, read_ts: Timestamp) -> bool {
         self.keys
             .get(&table)
             .and_then(|keys| keys.get(key))
@@ -136,8 +137,13 @@ impl ConflictTable {
 #[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
+    use nexdb_core::{DataType, Value};
 
     const T: TableId = TableId::ZERO;
+
+    fn key(n: i64) -> Key {
+        Key::encode_typed(&[DataType::Int64], &[Value::Int64(n)]).expect("an Int64 key")
+    }
 
     fn r(i: u64) -> RowId {
         RowId::new(i)
@@ -150,7 +156,7 @@ mod tests {
     #[test]
     fn rows_and_keys_conflict_only_after_read_ts() {
         let mut c = ConflictTable::default();
-        let k = Value::Int64(7);
+        let k = key(7);
         c.record(ts(3), [(T, r(0), k.clone())]);
         assert!(c.row_changed_after(T, r(0), ts(2)));
         assert!(!c.row_changed_after(T, r(0), ts(3)));
@@ -165,7 +171,7 @@ mod tests {
     fn prune_keeps_newer_writes() {
         let _section = crate::locks::enter_commit_section();
         let mut c = ConflictTable::default();
-        let k = Value::Int64(1);
+        let k = key(1);
         c.record(ts(2), [(T, r(0), k.clone())]);
         c.record(ts(4), [(T, r(0), k.clone())]);
         assert_eq!(c.prune(ts(3), PRUNE_BATCH), 2);
@@ -180,7 +186,7 @@ mod tests {
     fn prune_is_bounded() {
         let _section = crate::locks::enter_commit_section();
         let mut c = ConflictTable::default();
-        let keys: Vec<Value> = (0..5).map(Value::Int64).collect();
+        let keys: Vec<Key> = (0..5).map(key).collect();
         c.record(ts(2), (0..5).map(|i| (T, r(i), keys[i as usize].clone())));
         assert_eq!(c.prune(ts(2), 3), 3);
         assert_eq!(c.prune(ts(2), 3), 3);
@@ -203,7 +209,7 @@ mod tests {
                 ts(i + 1),
                 (0..per_commit).map(|j| {
                     let n = i * per_commit + j;
-                    (T, r(n), Value::Int64(n.cast_signed()))
+                    (T, r(n), key(n.cast_signed()))
                 }),
             );
             let (rows, keys) = c.len();

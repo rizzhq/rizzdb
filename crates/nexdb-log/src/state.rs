@@ -3,8 +3,8 @@
 use std::collections::BTreeMap;
 
 use nexdb_core::{
-    CatalogVersion, IndexDef, IndexId, ProjectionDef, ProjectionId, Row, RowId, TableDef, TableId,
-    Timestamp, TxnId, Value,
+    CatalogVersion, IndexDef, IndexId, Key, ProjectionDef, ProjectionId, Row, RowId, TableDef,
+    TableId, Timestamp, TxnId, Value,
 };
 
 use crate::codec::{
@@ -28,8 +28,8 @@ pub struct TableState {
     pub next_sequence: u64,
     /// Live rows: latest version and its commit timestamp.
     pub rows: BTreeMap<RowId, (Timestamp, Row)>,
-    /// Primary key index, derived from `rows` and never persisted.
-    pk: BTreeMap<Value, RowId>,
+    /// Primary key index (encoded keys, ADR 0025), derived from `rows` and never persisted.
+    pk: BTreeMap<Key, RowId>,
 }
 
 impl TableState {
@@ -44,14 +44,14 @@ impl TableState {
     }
 
     /// The row holding `key`, if any.
-    pub fn row_by_key(&self, key: &Value) -> Option<RowId> {
+    pub fn row_by_key(&self, key: &Key) -> Option<RowId> {
         self.pk.get(key).copied()
     }
 
     /// Loads a row read from a component file (recovery). Returns `false`, changing nothing,
     /// if the `RowId` or the primary key is already present.
     pub(crate) fn load_row(&mut self, id: RowId, ts: Timestamp, row: Row) -> bool {
-        let key = self.def.key_value(&row).clone();
+        let key = self.def.key_of(&row);
         if self.rows.contains_key(&id) || self.pk.contains_key(&key) {
             return false;
         }
@@ -91,11 +91,11 @@ impl RowLookup for DurableState {
         let t = &self.tables[&table];
         Ok(t.rows.get(&id).map(|(_, old)| OwnedPrev {
             len: u32::try_from(row_len(old)).unwrap_or(u32::MAX),
-            key: t.def.key_value(old).clone(),
+            key: t.def.key_of(old),
         }))
     }
 
-    fn key_taken(&self, table: TableId, key: &Value) -> Result<bool, Self::Error> {
+    fn key_taken(&self, table: TableId, key: &Key) -> Result<bool, Self::Error> {
         Ok(self.tables[&table].pk.contains_key(key))
     }
 }
@@ -167,9 +167,15 @@ impl DurableState {
             loop {
                 let chunk = source.next_chunk(id, after)?;
                 for (row_id, ts, row) in chunk.rows {
-                    // `get`: the source is not validated (an invalid row has no key).
-                    if let Some(key) = row.values().get(table.def.key_column().index()) {
-                        table.pk.insert(key.clone(), row_id);
+                    // Checked: the source is not validated (an invalid row has no key).
+                    let values: Option<Vec<Value>> = table
+                        .def
+                        .primary_key
+                        .iter()
+                        .map(|c| row.values().get(c.index()).cloned())
+                        .collect();
+                    if let Some(key) = values.and_then(|v| Key::encode(&table.def, &v).ok()) {
+                        table.pk.insert(key, row_id);
                     }
                     table.rows.insert(row_id, (ts, row));
                 }
@@ -261,7 +267,7 @@ impl DurableState {
         for m in c.mutations.iter().filter(|m| applies(m.table)) {
             let table = self.tables.get_mut(&m.table).expect("validated table");
             table.next_sequence = table.next_sequence.max(m.row_id.sequence + 1);
-            let key_of = |row: &Row| table.def.key_value(row).clone();
+            let key_of = |row: &Row| table.def.key_of(row);
             match &m.op {
                 MutationOp::Put(row) => {
                     if let Some((_, old)) = table.rows.insert(m.row_id, (ts, row.clone())) {
@@ -365,11 +371,7 @@ impl DurableState {
                     .def
                     .check_row(&row)
                     .map_err(|e| format!("{id:?}: {e}"))?;
-                if table
-                    .pk
-                    .insert(table.def.key_value(&row).clone(), id)
-                    .is_some()
-                {
+                if table.pk.insert(table.def.key_of(&row), id).is_some() {
                     return Err(format!("{id:?}: duplicate primary key"));
                 }
                 table.next_sequence = table.next_sequence.max(id.sequence + 1);
@@ -508,7 +510,8 @@ mod tests {
         assert_eq!(s.next_txn_id, TxnId::new(6));
         let t = &s.tables[&TableId::ZERO];
         assert_eq!(t.next_sequence, 4);
-        assert_eq!(t.row_by_key(&Value::Int64(2)), Some(RowId::new(3)));
+        let key = Key::encode(&t.def, &[Value::Int64(2)]).unwrap();
+        assert_eq!(t.row_by_key(&key), Some(RowId::new(3)));
         assert_eq!(t.created_at, Timestamp::new(1));
     }
 
@@ -725,7 +728,7 @@ mod tests {
         );
         assert_eq!(
             err(commit(3, 1, vec![put(0, 5, 0)])),
-            "table 0 \"t\", RowId(0), key Int64(5): primary key changed (was Int64(1))"
+            "table 0 \"t\", RowId(0), key Int64(5): primary key changed (was 1)"
         );
         assert_eq!(
             err(commit(3, 1, vec![delete(7)])),

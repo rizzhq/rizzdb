@@ -72,7 +72,10 @@ fn row_conflict(t: TableId, id: RowId) -> Error {
 fn key_conflict(t: TableId, k: i64) -> Error {
     Error::WriteConflict {
         table: t,
-        target: ConflictTarget::Key(Value::Int64(k)),
+        target: ConflictTarget::Key(
+            nexdb_core::Key::encode_typed(&[nexdb_core::DataType::Int64], &[Value::Int64(k)])
+                .unwrap(),
+        ),
     }
 }
 

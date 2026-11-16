@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use nexdb_core::{
-    CatalogVersion, ConflictTarget, Error, KeyRange, Result, Row, RowId, Snapshot, TableDef,
+    CatalogVersion, ConflictTarget, Error, Key, KeyRange, Result, Row, RowId, Snapshot, TableDef,
     TableDefInput, TableId, Timestamp, Value,
 };
 
@@ -302,9 +302,10 @@ impl Model {
                     && chain.iter().any(|v| v.commit_ts > read_ts)
             });
             if conflict {
+                // The model orders keys by value; the error carries the encoded key.
                 return Err(Error::WriteConflict {
                     table,
-                    target: ConflictTarget::Key(key),
+                    target: ConflictTarget::Key(Key::encode(def, std::slice::from_ref(&key))?),
                 });
             }
         }
@@ -759,7 +760,13 @@ mod tests {
             m.commit(b),
             Err(Error::WriteConflict {
                 table: t,
-                target: ConflictTarget::Key(Value::Int64(7))
+                target: ConflictTarget::Key(
+                    Key::encode(
+                        &m.table_def_at(t, m.visible_ts()).unwrap(),
+                        &[Value::Int64(7)]
+                    )
+                    .unwrap()
+                )
             })
         );
     }
