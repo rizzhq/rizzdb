@@ -1,0 +1,19 @@
+lsm config: LsmConfig { memory_budget: 268435456, block_bytes: 4096, bloom_bits_per_key: 10, run_target_bytes: 8388608, level_base_bytes: 33554432, level_ratio: 10, l0_trigger: 4, l0_stop: 12, max_frozen: 2, max_memtable_age: 60s, checkpoint_wal_bytes: 67108864, stall_timeout: 60s, memtable_bytes: None, block_cache: true, max_block_entries: 1024, column_block_bytes: 16384 }
+eshop: load 42.6 s, 120.0 s measured, 365 ops/s, 139 commits/s, 4391 bytes written/commit
+facet dirty max (brand, category, color, size, material, price_band): [4459, 4459, 4459, 4459, 4459, 4459]
+representations: RepresentationBytes { segments: 0, deltas: 0, indexes: 51878812 }
+op                count        p50        p99      p99.9        max  retried  retries  aborted  skipped
+checkout           4268    1.707ms   18.929ms   27.825ms   36.596ms       42      331       53      377
+cart              10765    1.149ms   17.183ms   24.961ms   36.888ms        0        5        1        0
+price_stock        2143    1.183ms   17.771ms   21.706ms   23.612ms        1       51       10        0
+facet             15234   15.544ms  272.147ms  325.277ms  368.076ms        0        0        0        0
+facet_global       2150   15.108ms   50.448ms   62.285ms   78.551ms        0        0        0        0
+history            8780  130.584µs  126.012ms  175.191ms  200.727ms        0        0        0        0
+analytics           419  279.570ms  387.625ms  401.104ms  401.104ms        0        0        0        0
+emulations:
+  checkout: composite key (order, line) as order * 8 + line; stock decrement rewrites the whole product row (no partial update)
+  price_stock: full-row update of the product
+  facet: no filtered facet counts and no index intersection: one index lookup on the more selective filter, the other filter and all counts in the client over fetched rows
+  history: no range index on (customer, created): equality index lookup, then a client-side sort
+  analytics: no expressions in aggregates: SUM over a stored amount = qty * price_cents column
+lock holds p99.9: [(Commit, 8.192ms), (Catalog, 1µs), (Authority, 2.048ms), (Projection, 0ns), (Index, 1µs), (Registry, 128µs), (Subscription, 712ns), (Lsm, 2µs), (Durability, 512µs)]

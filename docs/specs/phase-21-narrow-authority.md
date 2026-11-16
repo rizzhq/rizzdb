@@ -1,6 +1,8 @@
 # Phase 21 — Narrow `Authority`; streaming and batched reads
 
-- **Status:** Approved (2026-11-15, by agent judgment after one agent review round, 10
+- **Status:** Done (2026-11-16; results in
+  [phase-21-results.md](../experiments/phase-21-results.md), three gate misses recorded in
+  note 35 and decision log row 14). Approved (2026-11-15, by agent judgment after one agent review round, 10
   findings, all resolved in the Review log; [P2 decision log](../p2-decision-log.md) row 11)
 - **Plan section:** [`docs/p2-plan.md#phase-21--narrow-authority-streaming-and-batched-reads`](../p2-plan.md)
 - **ADRs:** [0024](../adr/0024-narrow-table-storage-traits.md) (new, Accepted; supersedes two
@@ -874,7 +876,7 @@ Status: `Pending` → `Implemented` → `Reviewed`. Commits carry `Work-Item: ph
 | 7 | LSM `multi_point_read`, `LsmAuthority::multi_get`, `key_range` through batched row reads, LSM `scan` projection | Batched-read equality and block-count tests; LSM-vs-reference harness | 6 | Implemented |  17d3fa9 |
 | 8a | `BatchStream` with carry-over buffer, `Txn::table_columns`, `Txn::rows`, `stream_batch_rows`, `colscan` `examined_through`, overlay; `scan_table_columns` collects | Stream tests (batch bound, overlay, read fault, excluded pin); differential stream ops | 5 | Implemented |  4695bed |
 | 8b | `Reader` stream methods, streaming executor (aggregator, LIMIT stop), `Trace::batches` | Exit 6 property and counting tests; existing query tests unchanged | 8a | Implemented |  60ebcd4 |
-| 9 | Measurement: suite `reads` (script-only commit first), runs `p21-pre-1..3`; `lsm-reads` new operations and counter; runs `p21-post-1..3`; `phase-21-results.md` | Exits 5 and 7 met, or the miss recorded and taken back to design | 7, 8b | Pending | |
+| 9 | Measurement: suite `reads` (script-only commit first), runs `p21-pre-1..3`; `lsm-reads` new operations and counter; runs `p21-post-1..3`; `phase-21-results.md` | Exits 5 and 7 met, or the miss recorded and taken back to design | 7, 8b | Implemented (three misses recorded, note 35) | 7b6471b, 4249619, 0cf791e, this close |
 
 Item 9 starts first with a script-only commit (`Work-Item: phase-21/9`) that adds the suite
 `reads` to `gce-startup.sh`; `p21-pre-1..3` run at that commit, before item 1a lands. Each
@@ -1262,6 +1264,17 @@ Clarifications made during implementation (added by implementation commits).
       cached the ratio is about 0.9–1.0, because each random id has its own block and the
       per-id work dominates.
 
+35. **Item 9, measurement and close.** The post runs are `p21-post-4..6` at `0cf791e` (after
+    note 34's cache fix); `p21-post-1/2` at `7b6471b` stay in `raw/` as a record. Results:
+    [phase-21-results.md](../experiments/phase-21-results.md). Exit 5 is met except two rows:
+    the key range of 100 reads 4.3 blocks (≤ 10, met) but its warm p50 is 0.82 × pre (gate
+    0.5 ×; the row build dominates once the blocks are cached, carried to Phase 25), and
+    `multi_get` of 100 random ids is 0.90 × 100 gets (gate 0.5 ×; the clustered case is 0.51 ×
+    and reported). Exit 7: ops/s 3.6 × pre, commit p50 1.04 ×, Q2/Q3 0.98 ×, checkout and
+    analytics p50 within 1.1 ×; cart (1.18 ×), price_stock (1.54 ×) and facet_global
+    (3.96 ×) p50 miss at 3.6 × the closed-loop load, not checked at equal load. All three
+    misses are kept as misses, not moved (decision log rows 6 and 14).
+
 ## Review log
 
 | Item | Source | Finding (file:line) | Resolution |
@@ -1299,4 +1312,17 @@ Clarifications made during implementation (added by implementation commits).
 
 ## Retro
 
-Filled in at phase close.
+- **What worked:** the narrow traits and the catalog snapshot landed without a redesign; the
+  touched-only apply and the lazy entries removed the costs the architecture review named. The
+  e-shop gained 3.6 × throughput, mostly from the facet query's projected batch read (73 →
+  16 ms p50), which the spec had only reported, not promised.
+- **What did not:** two exit 5 gates were founded on block counts and assumed blocks were the
+  cost: the warm key range and random-ids `multi_get` stay CPU-bound on per-row work. Gates
+  of a latency ratio need a cost model of the warm path, not only of the block reads.
+- **Process:** the first post runs found a cache-charge regression no local test saw (the
+  developer VM's cache is not the gateway's); measuring before closing was worth its runs. The
+  closed-loop no-regression gate assumed unchanged throughput; a gain of 3.6 × made its
+  per-operation rows incomparable. Later phases gate write latency at a fixed rate or compare
+  runs of equal throughput.
+- **Carried forward:** the row build of key ranges (Phase 25); an equal-load comparison of the
+  write p50s (end-of-P2 review).
