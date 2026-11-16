@@ -47,7 +47,7 @@ pub(crate) trait SyncBuild: Send + Sync {
 pub(crate) fn catch_up(
     writer: &mut dyn SyncWriter,
     applied: &mut Timestamp,
-    records: &[std::sync::Arc<Record>],
+    records: &[std::sync::Arc<crate::stream::Published>],
 ) {
     for record in records {
         let ts = record.commit_ts();
@@ -58,7 +58,7 @@ pub(crate) fn catch_up(
             writer.rep()
         );
         if writer.touches(record) {
-            writer.apply_private(record);
+            writer.apply_private(&record.record, &record.images);
         }
         *applied = ts;
     }
@@ -146,7 +146,7 @@ pub(crate) fn try_attach(
             .fetch_max(n, StdOrdering::Relaxed);
         let mutations: usize = records
             .iter()
-            .map(|r| match &**r {
+            .map(|r| match &r.record {
                 Record::Commit(c) => c.mutations.len(),
                 Record::Catalog(_) => 0,
             })
@@ -1114,10 +1114,14 @@ mod loom_tests {
             let record = record(ts);
             lock(&self.authority).push(ts);
             let section = &mut *section;
-            section
-                .sync
-                .apply(&record, &LockStats::default(), &SyncStats::default());
-            crate::publish_to(&mut section.subscriptions, &record);
+            let images = vec![None; 1];
+            section.sync.apply(
+                &record,
+                &images,
+                &LockStats::default(),
+                &SyncStats::default(),
+            );
+            crate::publish_to(&mut section.subscriptions, &record, &images);
             self.visible.store(ts, Ordering::Release);
         }
     }
@@ -1225,7 +1229,9 @@ mod loom_tests {
     fn live(last: u64) -> Arc<Root<Log>> {
         let mut w = LogWriter::new(rep(), T, shared(), Timestamp::ZERO);
         let mut applied = Timestamp::ZERO;
-        let records: Vec<_> = (1..=last).map(|t| std::sync::Arc::new(record(t))).collect();
+        let records: Vec<_> = (1..=last)
+            .map(|t| std::sync::Arc::new(crate::stream::Published::without_patches(record(t))))
+            .collect();
         catch_up(&mut w, &mut applied, &records);
         Arc::new(Root::Live(Log {
             base: w.base.clone(),
@@ -1251,7 +1257,13 @@ mod loom_tests {
         let mut w = LogWriter::new(rep(), T, shared(), Timestamp::new(2));
         w.base = std::sync::Arc::new([(1, 1), (2, 2)].into_iter().collect());
         let mut applied = Timestamp::new(2);
-        catch_up(&mut w, &mut applied, &[std::sync::Arc::new(record(3))]);
+        catch_up(
+            &mut w,
+            &mut applied,
+            &[std::sync::Arc::new(
+                crate::stream::Published::without_patches(record(3)),
+            )],
+        );
         Arc::new(Root::Live(Log {
             base: w.base.clone(),
             entries: std::sync::Arc::new(w.entries.clone()),

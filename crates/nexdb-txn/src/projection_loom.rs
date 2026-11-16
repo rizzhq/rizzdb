@@ -122,12 +122,13 @@ fn state(root: &Root<ProjectionRoot>) -> &ProjectionRoot {
 fn loom_delta_append_is_published_whole() {
     loom::model(|| {
         let (shared, mut writer) = fixture(2, 2);
-        writer.apply_private(&record(1, &[(0, 1)]));
+        writer.apply_private(&record(1, &[(0, 1)]), &[None]);
         attach(&mut writer, 1);
         let w = loom::thread::spawn(move || {
             let mut retired = Retired::default();
             writer.apply(
                 &record(2, &[(1, 2), (2, 2)]),
+                &[None, None],
                 &LockStats::default(),
                 &mut retired,
             );
@@ -158,7 +159,7 @@ fn loom_generation_swap_loses_no_append() {
     builder.preemption_bound = Some(3);
     builder.check(|| {
         let (shared, mut writer) = fixture(2, 2);
-        writer.apply_private(&record(1, &[(0, 1)]));
+        writer.apply_private(&record(1, &[(0, 1)]), &[None]);
         attach(&mut writer, 1);
         let section = Arc::new(Mutex::new(writer));
         let s = section.clone();
@@ -166,7 +167,12 @@ fn loom_generation_swap_loses_no_append() {
             for (ts, puts) in [(2, [(1, 2)]), (3, [(0, 3)])] {
                 let mut w = lock(&s);
                 let mut retired = Retired::default();
-                w.apply(&record(ts, &puts), &LockStats::default(), &mut retired);
+                w.apply(
+                    &record(ts, &puts),
+                    &[None],
+                    &LockStats::default(),
+                    &mut retired,
+                );
                 w.advance(Timestamp::new(ts));
             }
         });

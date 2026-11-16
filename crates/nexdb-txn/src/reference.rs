@@ -8,12 +8,16 @@ use std::ops::Bound;
 use nexdb_core::{
     ColumnId, Key, KeyRange, Result, Row, RowId, TableDef, Timestamp, Value, ValueRange,
 };
-use nexdb_log::{MutationOp, RowMutation};
+use nexdb_log::MutationOp;
+#[cfg(test)]
+use nexdb_log::RowMutation;
+
+#[cfg(test)]
+use crate::authority::Prev;
 
 use crate::authority::{
-    Applied, CheckpointTicket, ComponentEdit, ComponentFiles, FullStateDurability, Prev,
-    RetainedBatch, RetainedValues, TableComponent, assert_outside_commit_section, retained_cost,
-    write_full_state,
+    Applied, CheckpointTicket, ComponentEdit, ComponentFiles, FullStateDurability, RetainedBatch,
+    RetainedValues, TableComponent, assert_outside_commit_section, retained_cost, write_full_state,
 };
 use crate::catalog::{GcStats, PruneStep};
 use crate::chunked::{self, ChunkSource, KeysChunk, RowsChunk};
@@ -162,8 +166,9 @@ impl Versions {
     /// `RowId`s walked (the work items).
     /// The row-level record rules the durable layer no longer checks at runtime (ADR 0017
     /// amendment 8; debug builds): a delete or update finds a live row, an update keeps the
-    /// key, and an inserted key has no live owner.
-    fn check_record_rules(&self, def: &TableDef, m: &RowMutation, prev: Option<Prev<'_>>) {
+    /// key, and an inserted key has no live owner; a patch (Phase 22) finds a live row.
+    fn check_record_rules(&self, def: &TableDef, a: &Applied<'_>) {
+        let (m, prev) = (a.mutation, a.prev);
         let live = self
             .rows
             .get(&m.row_id)
@@ -178,23 +183,28 @@ impl Versions {
             def.id,
             m.row_id
         );
-        match (&m.op, live) {
-            (MutationOp::Patch { .. }, _) => unreachable!(
-                "phase-22/8b1: replay refuses patches, and nothing writes them before item 8b2"
-            ),
-            (MutationOp::Delete, live) => assert!(
+        if matches!(m.op, MutationOp::Patch { .. }) {
+            assert!(
+                live.is_some(),
+                "engine bug: table {} patch of {:?}, which is not live",
+                def.id,
+                m.row_id
+            );
+        }
+        match (a.row, live) {
+            (None, live) => assert!(
                 live.is_some(),
                 "engine bug: table {} delete of {:?}, which is not live",
                 def.id,
                 m.row_id
             ),
-            (MutationOp::Put(row), Some(old)) => assert!(
+            (Some(row), Some(old)) => assert!(
                 def.key_of(row) == def.key_of(old),
                 "engine bug: table {} update of {:?} changes its key",
                 def.id,
                 m.row_id
             ),
-            (MutationOp::Put(row), None) => {
+            (Some(row), None) => {
                 assert!(
                     !self.rows.contains_key(&m.row_id),
                     "engine bug: table {} insert of {:?}, which existed",
@@ -377,6 +387,7 @@ impl RefAuthority {
             .zip(&prevs)
             .map(|(m, p)| Applied {
                 mutation: m,
+                row: crate::authority::put_row(m),
                 prev: p.as_ref().map(|(len, key)| Prev { len: *len, key }),
             })
             .collect();
@@ -595,19 +606,16 @@ impl ApplySink for RefAuthority {
             self.next_sequence
                 .fetch_max(m.row_id.sequence + 1, Ordering::Relaxed);
             if cfg!(debug_assertions) && self.apply_checks {
-                v.check_record_rules(&self.def, m, applied.prev);
+                v.check_record_rules(&self.def, applied);
             }
-            let row = match &m.op {
-                MutationOp::Put(row) => {
-                    let key = self.def.key_of(row);
-                    v.keys.entry(key).or_default().insert(m.row_id);
-                    Some(row.clone())
-                }
-                MutationOp::Patch { .. } => unreachable!(
-                    "phase-22/8b1: replay refuses patches, and nothing writes them before item 8b2"
-                ),
-                MutationOp::Delete => None,
-            };
+            // Phase 22: the after-image (a put's row or a patch's image); a patch keeps its key.
+            let row = applied.row.map(|row| {
+                v.keys
+                    .entry(self.def.key_of(row))
+                    .or_default()
+                    .insert(m.row_id);
+                row.clone()
+            });
             let new = size(row.as_ref());
             let chain = v.rows.entry(m.row_id).or_default();
             // An update or delete supersedes the row's live version (a `RowId` is never
@@ -918,9 +926,7 @@ mod tests {
             for m in &mutations {
                 let previous = match &m.op {
                     MutationOp::Put(row) => self.rows.insert(m.row_id, row.clone()),
-                    MutationOp::Patch { .. } => unreachable!(
-                        "phase-22/8b1: replay refuses patches, and nothing writes them before item 8b2"
-                    ),
+                    MutationOp::Patch { .. } => unreachable!("test records hold no patches"),
                     MutationOp::Delete => self.rows.remove(&m.row_id),
                 };
                 if let Some(previous) = previous {
@@ -1217,6 +1223,7 @@ mod tests {
             Timestamp::new(3),
             &[Applied {
                 mutation: &second,
+                row: crate::authority::put_row(&second),
                 prev: Some(Prev { len, key: &key }),
             }],
         );
@@ -1226,6 +1233,7 @@ mod tests {
                 Timestamp::new(4),
                 &[Applied {
                     mutation: &third,
+                    row: crate::authority::put_row(&third),
                     prev: Some(Prev {
                         len: len + 1,
                         key: &key,

@@ -262,7 +262,19 @@ impl ProjectionWriter {
     /// injection point after half of them), then to the follower under its own
     /// `catch_unwind`: a follower panic drops only the follower (Phase 11 spec, step 4). The
     /// commit-path apply and recovery's replay into a loaded writer (Phase 14 step 3).
-    pub(crate) fn apply_commit(&mut self, c: &nexdb_log::CommitRecord) {
+    ///
+    /// Phase 22: a patch appends its after-image `images[i]` (projected).
+    ///
+    /// # Errors
+    ///
+    /// `Unsupported` ("patch in derived replay") for a patch without an image (a record replayed
+    /// only for derived components, Phase 22 decision 10), before anything is appended: the
+    /// loaded writer is dropped and the projection rebuilt.
+    pub(crate) fn apply_commit(
+        &mut self,
+        c: &nexdb_log::CommitRecord,
+        images: &[Option<nexdb_core::Row>],
+    ) -> nexdb_core::Result<()> {
         let ts = c.commit_ts;
         // Every version is newer than the generation's segment (a build at `Tb` catches up
         // from `Tb + 1`; a loaded writer replays only records above its `replay_from`).
@@ -273,19 +285,24 @@ impl ProjectionWriter {
             self.delta.segment().t0()
         );
         let def = &self.shared.def;
-        let versions: Vec<(RowId, Option<Vec<Value>>)> = c
-            .mutations
-            .iter()
-            .filter(|m| m.table == def.table)
-            .map(|m| {
-                let values = match &m.op {
-                    MutationOp::Put(row) => Some(project(&def.columns, row)),
-                    MutationOp::Patch { .. } => unreachable!("phase-22/8b1: replay refuses patches, and nothing writes them before item 8b2"),
-                    MutationOp::Delete => None,
-                };
-                (m.row_id, values)
-            })
-            .collect();
+        let mut versions: Vec<(RowId, Option<Vec<Value>>)> = Vec::new();
+        for (m, image) in c.mutations.iter().zip(images) {
+            if m.table != def.table {
+                continue;
+            }
+            let values = match (&m.op, image) {
+                (MutationOp::Put(row), _) | (MutationOp::Patch { .. }, Some(row)) => {
+                    Some(project(&def.columns, row))
+                }
+                (MutationOp::Patch { .. }, None) => {
+                    return Err(nexdb_core::Error::Unsupported {
+                        message: "patch in derived replay".to_owned(),
+                    });
+                }
+                (MutationOp::Delete, _) => None,
+            };
+            versions.push((m.row_id, values));
+        }
         let seals = self.delta.seal_stats().seals;
         for (i, (row, values)) in versions.iter().enumerate() {
             if i == versions.len() / 2 {
@@ -315,6 +332,7 @@ impl ProjectionWriter {
                 self.stats.followers_dropped.fetch_add(1, Relaxed);
             }
         }
+        Ok(())
     }
 
     fn root(&self) -> Arc<Root<ProjectionRoot>> {
@@ -376,9 +394,11 @@ impl SyncWriter for ProjectionWriter {
     /// Appends the record's versions of the projected table to the live generation (the
     /// injection point after half of them), then to the follower under its own
     /// `catch_unwind`: a follower panic drops only the follower (Phase 11 spec, step 4).
-    fn apply_private(&mut self, record: &Record) {
+    fn apply_private(&mut self, record: &Record, images: &[Option<nexdb_core::Row>]) {
         if let Record::Commit(c) = record {
-            self.apply_commit(c);
+            // The commit path and the handover catch-up have every patch's image.
+            self.apply_commit(c, images)
+                .expect("a published patch has its after-image");
         }
     }
 

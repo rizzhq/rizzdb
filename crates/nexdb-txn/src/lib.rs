@@ -82,7 +82,7 @@ pub use root::Lifecycle;
 /// callers of Phase 11 item 7).
 pub use root::Lifecycle as SyncLifecycle;
 pub use storage::LsmStats;
-pub use stream::Subscription;
+pub use stream::{Published, Subscription};
 pub use synchronous::{SyncStats, WaitHistogram};
 pub(crate) use table::Table;
 pub use table::{
@@ -139,18 +139,25 @@ impl CommitSection {
 
 impl CommitSection {
     /// Pushes a published record to every subscription; a full queue disconnects it.
-    pub fn publish(&mut self, record: &Record) {
-        publish_to(&mut self.subscriptions, record);
+    pub fn publish(&mut self, record: &Record, images: &[Option<nexdb_core::Row>]) {
+        publish_to(&mut self.subscriptions, record, images);
     }
 }
 
 /// Pushes `record` to every subscription, dropping the disconnected and cancelled ones (the
 /// commit section's publication; also driven by the handover loom model).
-pub(crate) fn publish_to(subscriptions: &mut Vec<std::sync::Arc<Subscription>>, record: &Record) {
+pub(crate) fn publish_to(
+    subscriptions: &mut Vec<std::sync::Arc<Subscription>>,
+    record: &Record,
+    images: &[Option<nexdb_core::Row>],
+) {
     if subscriptions.is_empty() {
         return;
     }
-    let record = std::sync::Arc::new(record.clone());
+    let record = std::sync::Arc::new(stream::Published {
+        record: record.clone(),
+        images: images.to_vec(),
+    });
     subscriptions.retain(|s| s.push(record.clone()));
 }
 
@@ -586,6 +593,7 @@ impl EngineInner {
         let pipeline::Pending {
             record,
             prevs,
+            images,
             tables,
             ..
         } = pending;
@@ -608,14 +616,16 @@ impl EngineInner {
                     "injected authority panic"
                 );
                 if let Record::Commit(c) = &record {
-                    catalog::apply_commit(&tables, c, &prevs);
+                    catalog::apply_commit(&tables, c, &prevs, &images);
                 }
             },
             || {
                 section.mark(anatomy::CommitPhase::Authority);
-                section.sync.apply(&record, &self.locks, &self.sync_stats);
+                section
+                    .sync
+                    .apply(&record, &images, &self.locks, &self.sync_stats);
                 section.mark(anatomy::CommitPhase::SyncApply);
-                section.publish(&record);
+                section.publish(&record, &images);
                 section.mark(anatomy::CommitPhase::Subscription);
             },
         );

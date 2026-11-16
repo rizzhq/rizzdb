@@ -285,36 +285,10 @@ impl ReplayTarget for EngineReplay<'_> {
         ts: Timestamp,
         record: &CommitRecord,
     ) -> Result<std::result::Result<ResolvedRows, String>> {
-        // Phase 22 items 8a–8b1: the engine's storages and representations apply puts and
-        // deletes only until item 8b1 gives them after-images, and nothing writes a patch
-        // before item 8b2, so a patch is refused here as a row-level violation.
-        if let Some(m) = record
-            .mutations
-            .iter()
-            .find(|m| matches!(m.op, nexdb_log::MutationOp::Patch { .. }))
-        {
-            return Ok(Err(format!(
-                "table {}, {:?}: a patch, which this build does not replay yet (Phase 22 item 8b1)",
-                m.table, m.row_id
-            )));
-        }
         validate_commit_rows(record, self.applies(ts), &*self)
     }
 
     fn apply(&mut self, record: &CommitRecord, rows: &ResolvedRows) -> Result<()> {
-        // A derived-only record is not validated: refuse its patches here (items 8a–8b1).
-        if record
-            .mutations
-            .iter()
-            .any(|m| matches!(m.op, nexdb_log::MutationOp::Patch { .. }))
-        {
-            return Err(Error::Unsupported {
-                message: format!(
-                    "a patch in the record at {}, which this build does not replay yet (Phase 22 item 8b1)",
-                    record.commit_ts
-                ),
-            });
-        }
         let prevs = &rows.prevs;
         let ts = record.commit_ts;
         // Every mutation of a replayed record counts, also one only a derived component
@@ -335,19 +309,27 @@ impl ReplayTarget for EngineReplay<'_> {
         let mut at = 0;
         for run in record.mutations.chunk_by(|a, b| a.table == b.table) {
             let run_prevs = &prevs[at..at + run.len()];
+            let run_images = &rows.images[at..at + run.len()];
             at += run.len();
             let table = run[0].table;
             if !self.applies(ts)(table) {
                 continue;
             }
             applied.clear();
-            applied.extend(run.iter().zip(run_prevs).map(|(m, p)| Applied {
-                mutation: m,
-                prev: p.as_ref().map(|p| Prev {
-                    len: p.len,
-                    key: &p.key,
-                }),
-            }));
+            // Phase 22: a patch applies its resolved after-image (`ResolvedRows::images`), as
+            // the publish step does.
+            applied.extend(
+                run.iter()
+                    .zip(run_prevs)
+                    .zip(run_images)
+                    .map(|((m, p), image)| {
+                        let prev = p.as_ref().map(|p| Prev {
+                            len: p.len,
+                            key: &p.key,
+                        });
+                        Applied::new(m, image.as_ref(), prev)
+                    }),
+            );
             let t = self.table(table);
             t.table.sink.apply(ts, &applied);
             // Phase 13b, "Replay": a memtable apply froze at `memtable_bytes` is spilled to runs
@@ -365,6 +347,7 @@ impl ReplayTarget for EngineReplay<'_> {
         loaded::apply(
             &mut self.loaded,
             record,
+            &rows.images,
             self.config.test.inject_rep_panic,
             &mut self.derived,
         );

@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use nexdb_core::{
-    CatalogVersion, Error, IndexDef, IndexId, ProjectionDef, ProjectionId, Result, TableDef,
+    CatalogVersion, Error, IndexDef, IndexId, ProjectionDef, ProjectionId, Result, Row, TableDef,
     TableId, Timestamp,
 };
 use nexdb_log::CommitRecord;
@@ -301,7 +301,7 @@ impl CatalogSnapshot {
         let mut ids: Vec<TableId> = record.mutations.iter().map(|m| m.table).collect();
         ids.dedup();
         let tables: Vec<Arc<Table>> = ids.iter().map(|t| self.tables[t].clone()).collect();
-        apply_commit(&tables, record, &prevs);
+        apply_commit(&tables, record, &prevs, &vec![None; prevs.len()]);
     }
 }
 
@@ -309,14 +309,21 @@ impl CatalogSnapshot {
 /// record's mutations, in write-set order (sorted by `(TableId, RowId)`), are applied run by
 /// run to `tables` (the tables the commit touches, in `TableId` order): exactly one
 /// `ApplySink::apply` per table, none for any other table. Each touched table's
-/// last-mutation timestamp is raised. `prevs[i]` is the version mutation `i` supersedes. A
+/// last-mutation timestamp is raised. `prevs[i]` is the version mutation `i` supersedes and
+/// `images[i]` its after-image if it is a patch (Phase 22: resolved in `prepare` or replay). A
 /// run whose table differs from the next handle is an engine bug (an unwind, which poisons).
 pub(crate) fn apply_commit(
     tables: &[Arc<Table>],
     record: &CommitRecord,
     prevs: &[Option<OwnedPrev>],
+    images: &[Option<Row>],
 ) {
     debug_assert_eq!(record.mutations.len(), prevs.len(), "one prev per mutation");
+    debug_assert_eq!(
+        record.mutations.len(),
+        images.len(),
+        "one image per mutation"
+    );
     debug_assert!(
         record
             .mutations
@@ -339,12 +346,13 @@ pub(crate) fn apply_commit(
         applied.extend(
             run.iter()
                 .zip(&prevs[at..at + run.len()])
-                .map(|(m, p)| Applied {
-                    mutation: m,
-                    prev: p.as_ref().map(|p| Prev {
+                .zip(&images[at..at + run.len()])
+                .map(|((m, p), image)| {
+                    let prev = p.as_ref().map(|p| Prev {
                         len: p.len,
                         key: &p.key,
-                    }),
+                    });
+                    Applied::new(m, image.as_ref(), prev)
                 }),
         );
         at += run.len();
@@ -812,7 +820,9 @@ mod loom_tests {
                     Timestamp::new(2),
                     || (),
                     || {
-                        sub1.push(std::sync::Arc::new(record));
+                        sub1.push(std::sync::Arc::new(
+                            crate::stream::Published::without_patches(record),
+                        ));
                     },
                 );
             });

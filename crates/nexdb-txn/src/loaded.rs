@@ -288,10 +288,14 @@ pub(crate) fn rep_id(key: RepKey) -> RepId {
 /// one table at different points each skip what their file holds), each under `catch_unwind`
 /// (Phase 11's apply discipline); a panic drops that writer (reason "replay panic"), and so
 /// does an index's code-limit error (reason "replay error", code review of item 6, L3). The
-/// `inject_rep_panic` hook fires for a writer at a replayed timestamp.
+/// `inject_rep_panic` hook fires for a writer at a replayed timestamp. Phase 22: `images` are the
+/// record's resolved patch after-images (all `None` for a record the tables do not replay); a
+/// writer that needs an image it does not get fails the record ("patch in derived replay")
+/// and is rebuilt.
 pub(crate) fn apply(
     loaded: &mut BTreeMap<RepKey, LoadedRep>,
     record: &CommitRecord,
+    images: &[Option<nexdb_core::Row>],
     inject: Option<(RepId, Timestamp)>,
     report: &mut DerivedReport,
 ) {
@@ -304,11 +308,8 @@ pub(crate) fn apply(
         let injected = inject == Some((rep_id(*key), ts));
         let applied = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             with_injection(injected, || match &mut l.writer {
-                Writer::Projection(w) => {
-                    w.apply_commit(record);
-                    Ok(())
-                }
-                Writer::Index(w) => w.apply_replay_commit(record),
+                Writer::Projection(w) => w.apply_commit(record, images),
+                Writer::Index(w) => w.apply_replay_commit(record, images),
             })
         }));
         match applied {

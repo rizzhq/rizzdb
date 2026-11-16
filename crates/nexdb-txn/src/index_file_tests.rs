@@ -387,9 +387,9 @@ fn replay_case(seed: u64, before: usize, after: usize) -> Coverage {
                         if unresolved.remove(&m.row_id.sequence) {
                             match m.op {
                                 nexdb_log::MutationOp::Put(_) => d_put += 1,
-                                nexdb_log::MutationOp::Patch { .. } => unreachable!(
-                                    "phase-22/8b1: replay refuses patches, and nothing writes them before item 8b2"
-                                ),
+                                nexdb_log::MutationOp::Patch { .. } => {
+                                    unreachable!("test records hold no patches")
+                                }
                                 nexdb_log::MutationOp::Delete => d_delete += 1,
                             }
                         }
@@ -1240,7 +1240,7 @@ fn a_settled_writer_applies_commits_like_a_built_one() {
             ])),
         }],
     });
-    w.apply_private(&commit);
+    w.apply_private(&commit, &[None]);
     w.check_rules(3);
     let image = w.image(3);
     assert_eq!(image.dirty, vec![0]);

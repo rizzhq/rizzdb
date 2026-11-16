@@ -4,17 +4,52 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+use nexdb_core::Row;
 use nexdb_log::Record;
 
 use crate::locks::{LockClass, LockStats, Timed};
 use crate::sync::{AtomicBool, AtomicU64, Mutex, MutexGuard, Ordering};
+
+/// A published commit as the commit stream carries it (Phase 22, "Patch after-images, live"):
+/// the record and, per mutation, a patch's after-image (`None` otherwise; empty for a catalog
+/// record), so a consumer applies a patch as the publish step does. Derefs to the record.
+#[derive(Debug)]
+pub struct Published {
+    /// The record.
+    pub record: Record,
+    /// Per mutation of a commit record, a patch's after-image.
+    pub images: Vec<Option<Row>>,
+}
+
+impl Published {
+    /// A record without patches (every image `None`; loom models).
+    #[cfg(all(test, loom))]
+    pub(crate) fn without_patches(record: Record) -> Self {
+        let n = match &record {
+            Record::Commit(c) => c.mutations.len(),
+            Record::Catalog(_) => 0,
+        };
+        Self {
+            record,
+            images: vec![None; n],
+        }
+    }
+}
+
+impl std::ops::Deref for Published {
+    type Target = Record;
+
+    fn deref(&self) -> &Record {
+        &self.record
+    }
+}
 
 /// One consumer's bounded queue. Pushed to inside the commit section; if it is full the
 /// subscription is disconnected and never receives anything again, and the committer never
 /// blocks.
 #[derive(Debug)]
 pub struct Subscription {
-    queue: Mutex<VecDeque<Arc<Record>>>,
+    queue: Mutex<VecDeque<Arc<Published>>>,
     capacity: usize,
     disconnected: AtomicBool,
     /// Mutations of the queued records (changed under the queue lock).
@@ -41,12 +76,12 @@ impl Subscription {
         }
     }
 
-    fn queue(&self) -> Timed<'_, MutexGuard<'_, VecDeque<Arc<Record>>>> {
+    fn queue(&self) -> Timed<'_, MutexGuard<'_, VecDeque<Arc<Published>>>> {
         self.locks.lock(&self.queue, LockClass::Subscription)
     }
 
     /// Pushes a record; returns `false` (and disconnects) if the queue is full.
-    pub(crate) fn push(&self, record: Arc<Record>) -> bool {
+    pub(crate) fn push(&self, record: Arc<Published>) -> bool {
         if self.disconnected() {
             return false; // cancelled by its consumer
         }
@@ -64,11 +99,11 @@ impl Subscription {
     }
 
     /// Takes up to `max` queued records, oldest first.
-    pub fn take(&self, max: usize) -> Vec<Arc<Record>> {
+    pub fn take(&self, max: usize) -> Vec<Arc<Published>> {
         let mut queue = self.queue();
         let n = max.min(queue.len());
         queue.work(n);
-        let taken: Vec<Arc<Record>> = queue.drain(..n).collect();
+        let taken: Vec<Arc<Published>> = queue.drain(..n).collect();
         let m: u64 = taken.iter().map(|r| mutations_of(r)).sum();
         self.mutations.fetch_sub(m, Ordering::Relaxed);
         taken

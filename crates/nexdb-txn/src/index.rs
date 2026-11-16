@@ -26,10 +26,12 @@ use nexdb_core::{
     Batch, ColumnId, Error, IndexDef, IndexId, ProjectionDef, Result, Row, RowId, SnapshotInterval,
     TableId, Timestamp, Value,
 };
-use nexdb_log::{CommitRecord, MutationOp, Record, RowMutation};
+#[cfg(test)]
+use nexdb_log::RowMutation;
+use nexdb_log::{CommitRecord, MutationOp, Record};
 
 use crate::EngineInner;
-use crate::authority::RetainedValues;
+use crate::authority::{Applied, RetainedValues};
 use crate::handover::SyncBuild;
 use crate::locks::{LockClass, LockStats};
 use crate::pbitmap::PBitmap;
@@ -652,9 +654,10 @@ impl IndexWriter {
     /// Applies one mutation of a commit at `ts` (Phase 11 spec, "Apply"): the row joins D with
     /// its old value's code, moves to `ts` in the dirty order, and a put sets its bit and adds
     /// the code.
-    /// Returns the containers copied.
-    fn apply_mutation(&mut self, ts: Timestamp, m: &RowMutation) -> u64 {
-        let seq = m.row_id.sequence;
+    /// Returns the containers copied. Phase 22: the row is the mutation's after-image
+    /// (`Applied::row`; a patch's resolved image).
+    fn apply_mutation(&mut self, ts: Timestamp, a: &Applied<'_>) -> u64 {
+        let seq = a.mutation.row_id.sequence;
         let before = self.row_expected(seq);
         let mut containers = 0;
         if !self.dirty_since.contains_key(&seq) {
@@ -671,8 +674,8 @@ impl IndexWriter {
             self.root.dirty_by_ts.remove(&(previous, seq));
         }
         self.root.dirty_by_ts.insert((ts, seq), ());
-        match &m.op {
-            MutationOp::Put(row) => {
+        match a.row {
+            Some(row) => {
                 let value = row.get_or(self.column, &self.shared.default);
                 let code = self.codes.intern(value);
                 containers += self.set_bit(code, seq);
@@ -682,10 +685,7 @@ impl IndexWriter {
                     .insert(code);
                 self.latest.set(seq, Some(code));
             }
-            MutationOp::Patch { .. } => unreachable!(
-                "phase-22/8b1: replay refuses patches, and nothing writes them before item 8b2"
-            ),
-            MutationOp::Delete => self.latest.set(seq, None),
+            None => self.latest.set(seq, None),
         }
         self.root.rows = self.latest.rows();
         self.touched(seq, before);
@@ -922,23 +922,33 @@ impl IndexWriter {
     ///
     /// `Unsupported` ("engine limit") when a put would exceed the index's code limit
     /// (`ValueCodes::try_intern`, code review of item 6, L3); the record is then partly
-    /// applied, and the caller drops the writer (the index is rebuilt, P3).
-    fn replay_exact(&mut self, c: &CommitRecord) -> Result<()> {
+    /// applied, and the caller drops the writer (the index is rebuilt, P3). Phase 22 (until
+    /// item 9's patch rule): `Unsupported` ("patch in derived replay") for a patch without an
+    /// after-image `images[i]`, checked before anything is applied.
+    fn replay_exact(&mut self, c: &CommitRecord, images: &[Option<Row>]) -> Result<()> {
         let table = self.table;
         let mut first = true;
-        for m in c.mutations.iter().filter(|m| m.table == table) {
+        let mine = || {
+            c.mutations
+                .iter()
+                .zip(images)
+                .filter(|(m, _)| m.table == table)
+        };
+        if mine().any(|(m, image)| matches!(m.op, MutationOp::Patch { .. }) && image.is_none()) {
+            return Err(Error::Unsupported {
+                message: "patch in derived replay".to_owned(),
+            });
+        }
+        for (m, image) in mine() {
             let seq = m.row_id.sequence;
             let before = self.row_expected(seq);
-            let new = match &m.op {
-                MutationOp::Put(row) => Some(
+            let new = match Applied::new(m, image.as_ref(), None).row {
+                Some(row) => Some(
                     self.codes
                         .try_intern(row.get_or(self.column, &self.shared.default))
                         .ok_or_else(|| self.code_limit("replay"))?,
                 ),
-                MutationOp::Patch { .. } => unreachable!(
-                    "phase-22/8b1: replay refuses patches, and nothing writes them before item 8b2"
-                ),
-                MutationOp::Delete => None,
+                None => None,
             };
             if let Some(codes) = self.dirty_values.get_mut(&seq) {
                 if let Some(code) = new {
@@ -1207,7 +1217,7 @@ impl LoadedIndexWriter {
     /// caught by recovery's `catch_unwind` (reason "replay panic").
     pub(crate) fn apply_replay(&mut self, record: &Record) -> Result<()> {
         match record {
-            Record::Commit(c) => self.writer.replay_exact(c),
+            Record::Commit(c) => self.writer.replay_exact(c, &vec![None; c.mutations.len()]),
             Record::Catalog(_) => Ok(()),
         }
     }
@@ -1218,8 +1228,12 @@ impl LoadedIndexWriter {
     /// # Errors
     ///
     /// As [`Self::apply_replay`].
-    pub(crate) fn apply_replay_commit(&mut self, record: &CommitRecord) -> Result<()> {
-        self.writer.replay_exact(record)
+    pub(crate) fn apply_replay_commit(
+        &mut self,
+        record: &CommitRecord,
+        images: &[Option<Row>],
+    ) -> Result<()> {
+        self.writer.replay_exact(record, images)
     }
 
     /// The end-of-replay step of a loaded index (Phase 14 recovery step 4, decision 9): the
@@ -1443,7 +1457,7 @@ impl SyncWriter for IndexWriter {
         }
     }
 
-    fn apply_private(&mut self, record: &Record) {
+    fn apply_private(&mut self, record: &Record, images: &[Option<Row>]) {
         let Record::Commit(c) = record else {
             return;
         };
@@ -1452,8 +1466,13 @@ impl SyncWriter for IndexWriter {
         let table = self.table;
         let nodes = self.node_copies();
         let mut containers = 0;
-        for m in c.mutations.iter().filter(|m| m.table == table) {
-            containers += self.apply_mutation(ts, m);
+        for (m, image) in c
+            .mutations
+            .iter()
+            .zip(images)
+            .filter(|(m, _)| m.table == table)
+        {
+            containers += self.apply_mutation(ts, &Applied::new(m, image.as_ref(), None));
             if first {
                 injection_point(); // after the first path copy (`inject_rep_panic`)
                 first = false;
@@ -3068,7 +3087,7 @@ mod tests {
                 row_id: RowId::new(1),
                 op: MutationOp::Put(Row::new(vec![Value::Int64(1), Value::Int64(7)])),
             };
-            w.apply_mutation(ts.next(), &m);
+            w.apply_mutation(ts.next(), &Applied::insert(&m));
         });
     }
 }
@@ -3119,7 +3138,8 @@ pub(crate) mod loom_tests {
             self.store.apply_test_commit(&record);
             let record = Record::Commit(record);
             let mut retired = Retired::default();
-            writer.apply(&record, &self.locks, &mut retired);
+            let images = vec![None; 1];
+            writer.apply(&record, &images, &self.locks, &mut retired);
             writer.advance(Timestamp::new(ts));
             self.visible.store(ts, Ordering::Release);
             drop(writer);

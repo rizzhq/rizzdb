@@ -164,16 +164,15 @@ impl ShadowValidator {
         h.since = ts;
     }
 
-    fn record_history(&mut self, record: &Record) {
-        let (Some(h), Record::Commit(c)) = (self.history.as_mut(), record) else {
+    fn record_history(&mut self, published: &crate::Published) {
+        let (Some(h), Record::Commit(c)) = (self.history.as_mut(), &published.record) else {
             return;
         };
-        for m in &c.mutations {
+        for (i, m) in c.mutations.iter().enumerate() {
+            // Phase 22: a patch's version is its published after-image.
             let image = match &m.op {
                 MutationOp::Put(row) => Some(row.clone()),
-                MutationOp::Patch { .. } => unreachable!(
-                    "phase-22/8b1: replay refuses patches, and nothing writes them before item 8b2"
-                ),
+                MutationOp::Patch { .. } => published.images[i].clone(),
                 MutationOp::Delete => None,
             };
             h.chains
