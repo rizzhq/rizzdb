@@ -192,6 +192,9 @@ impl TableDef {
                 if !name_free(&column.name, None) {
                     return invalid(format!("column name {:?} empty or taken", column.name));
                 }
+                if !column.data_type.is_valid() {
+                    return invalid(format!("invalid type {:?}", column.data_type));
+                }
                 if !p0_type(column.data_type) {
                     return invalid(PHASE_22_GATE.into());
                 }
@@ -252,6 +255,9 @@ impl TableDef {
         }
         if self.columns.len() > usize::from(u16::MAX) {
             return invalid("too many columns");
+        }
+        if !self.columns.iter().all(|c| c.data_type.is_valid()) {
+            return invalid("invalid column type (a decimal needs 1 ≤ p ≤ 18 and s ≤ p)");
         }
         if !self.columns.iter().all(|c| p0_type(c.data_type)) {
             return invalid(PHASE_22_GATE);
@@ -520,6 +526,22 @@ mod tests {
                 Err(Error::InvalidSchema { message }) if message.contains("Phase 22 item 5b")
             ));
         }
+        // `DataType::is_valid` is checked before the gate (and stays when it goes).
+        let bad = DataType::Decimal {
+            precision: 3,
+            scale: 4,
+        };
+        let mut d = items();
+        d.columns[2].data_type = bad;
+        assert!(schema_error(&d).contains("invalid column type"));
+        let add = SchemaChange::AddColumn {
+            column: col("n", bad, true),
+            default: Value::Null,
+        };
+        assert!(matches!(
+            items().evolve(&add, Timestamp::new(2), 2),
+            Err(Error::InvalidSchema { message }) if message.contains("invalid type")
+        ));
         let wrong = SchemaChange::AddColumn {
             column: col("n", DataType::Int64, false),
             default: Value::decimal(1, 0).unwrap(),

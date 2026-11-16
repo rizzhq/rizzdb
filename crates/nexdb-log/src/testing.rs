@@ -143,7 +143,7 @@ pub fn write_segment(
     Ok((name, header.salt))
 }
 
-/// Writes `records` as segments of at most `per_segment` records each (format 1 or 2), the
+/// Writes `records` as segments of at most `per_segment` records each (any format of `write_segment`), the
 /// last one cut by `cut` bytes. Returns the segment names.
 ///
 /// # Errors

@@ -363,17 +363,7 @@ impl Plan {
 }
 
 fn literal(v: &Value) -> String {
-    match v {
-        Value::Null => "NULL".to_owned(),
-        Value::Bool(b) => b.to_string(),
-        Value::Int64(i) => i.to_string(),
-        Value::Float64(f) => format!("{:?}", f.get()),
-        Value::Text(s) => format!("'{s}'"),
-        Value::Json(j) => format!("json'{}'", j.as_str()),
-        Value::Decimal(_) | Value::Date(_) | Value::Timestamp(_) => unreachable!(
-            "phase-22/5: Decimal, Date and Timestamp columns are refused by the schema gate"
-        ),
-    }
+    v.literal_text()
 }
 
 impl fmt::Display for Plan {

@@ -707,6 +707,23 @@ impl Value {
         }
     }
 
+    /// The value as a literal in a plan's text (`EXPLAIN`): `NULL`, `true`, `3`, the float's
+    /// `Debug` form, `'text'`, `json'…'`, `decimal'12.50'`, `date'2024-10-04'`,
+    /// `timestamp'2024-10-04T12:00:00'`.
+    pub fn literal_text(&self) -> String {
+        match self {
+            Value::Null => "NULL".to_owned(),
+            Value::Bool(b) => b.to_string(),
+            Value::Int64(i) => i.to_string(),
+            Value::Float64(f) => format!("{:?}", f.get()),
+            Value::Text(s) => format!("'{s}'"),
+            Value::Json(j) => format!("json'{}'", j.as_str()),
+            Value::Decimal(d) => format!("decimal'{d}'"),
+            Value::Date(d) => format!("date'{d}'"),
+            Value::Timestamp(t) => format!("timestamp'{t}'"),
+        }
+    }
+
     /// The decimal value `units × 10^-scale`.
     ///
     /// # Errors

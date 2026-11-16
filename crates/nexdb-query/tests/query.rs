@@ -106,6 +106,29 @@ fn plan_text(e: &Engine, q: &Query) -> String {
     explain(&e.begin(), q).unwrap().to_string()
 }
 
+/// Phase 22 review (M1): literals of the new types (no column, so the schema gate does not
+/// apply) bind, explain with their text forms and execute on every access path.
+#[test]
+fn explain_renders_new_type_literals() {
+    let e = engine();
+    for (v, text) in [
+        (Value::decimal(1_250, 2).unwrap(), "decimal'12.50'"),
+        (Value::date_days(20_000).unwrap(), "date'2024-10-04'"),
+        (
+            Value::timestamp_micros(1).unwrap(),
+            "timestamp'1970-01-01T00:00:00.000001'",
+        ),
+    ] {
+        let q = Query::table("items").filter(lit(v.clone()).eq(lit(v.clone())));
+        let plan = plan_text(&e, &q);
+        assert!(plan.contains(&format!("({text} = {text})")), "{plan}");
+        assert!(check_all_paths(&e.begin(), &q) > 0, "{q:?}");
+        let q = Query::table("items").filter(lit(v).is_null());
+        assert!(plan_text(&e, &q).contains(text));
+        assert!(check_all_paths(&e.begin(), &q) > 0, "{q:?}");
+    }
+}
+
 #[test]
 fn selection_rules_and_explain() {
     let e = engine();

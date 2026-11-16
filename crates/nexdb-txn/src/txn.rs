@@ -489,6 +489,12 @@ impl<'e> Txn<'e> {
     /// The overlaid row with this primary key.
     ///
     /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
+    ///
+    /// # Errors
+    ///
+    /// `TypeMismatch` (naming the key column) for a key its type does not admit (NULL among
+    /// them), checked before any storage sees it, as [`nexdb_core::KeyRange::validate`] checks
+    /// range bounds; the catalog and read errors.
     pub fn get_by_pk(&self, t: TableId, key: &Value) -> Result<Option<(RowId, Row)>> {
         self.guarded(Some(t), || self.get_by_pk_unguarded(t, key))
     }
@@ -865,7 +871,14 @@ impl<'e> Txn<'e> {
 
     /// The overlaid row with this primary key.
     fn get_by_pk_unguarded(&self, t: TableId, key: &Value) -> Result<Option<(RowId, Row)>> {
-        let (pk, authority) = self.resolve(t, |def| Ok(def.primary_key))?;
+        let (pk, authority) = self.resolve(t, |def| {
+            if !def.columns[def.primary_key.index()].data_type.admits(key) {
+                return Err(Error::TypeMismatch {
+                    column: def.primary_key,
+                });
+            }
+            Ok(def.primary_key)
+        })?;
         self.overlaid_by_key(&*authority.reader, t, pk, key)
     }
 
