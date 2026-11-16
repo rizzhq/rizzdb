@@ -1163,6 +1163,24 @@ Clarifications made during implementation (added by implementation commits).
   test records keep an `unreachable!`). Test: `engine_replay_applies_patches`
   (`recovery_v2.rs`, was `engine_replay_refuses_patches_until_item_8b1`): a replayed patch
   equals the log state's result, and its two violations have the state's verdict.
+- **Item 8b2.** (45) `Txn::update_columns` and `WriteOp::Patch(after, changed, len, base_ts)`
+  with the merge table as specified (a patch over an own `Insert` or `Update` keeps the full
+  image; patches merge their slots and keep the first `base_ts`; over an own delete
+  `RowNotFound`). Error order as `update`'s: the slot structure (`InvalidSchema`) under the
+  catalog hold, `Unsupported` for an insert-only table, the read (`RowNotFound`), then
+  `PrimaryKeyChanged`, `NullViolation`, `TypeMismatch` per slot. `overlaid_with_prev` reads
+  the committed version through `multi_get` (its commit timestamp is the patch's `base_ts`) or
+  carries an own patch's. `prepare` encodes a patch as the after-image's values of the
+  changed slots and moves the after-image into `images`; the conflict check treats a patch as
+  a rewrite (`WriteOp::rewrites`). Every own-write overlay (index, projection, batch stream,
+  key reads) reads a patch's after-image like an update's. Tests: `crates/nexdb-txn/tests/
+  patch.rs` (all three storages: the merge-table cells and the overlay, argument errors,
+  row-level conflicts with an update and a patch of another slot, a patch across an `ADD`
+  with the default in its image, `SchemaChanged`, the insert-only authority, a patch's WAL
+  bytes against a `Put`'s, a reopen after patches in the WAL only, after a checkpoint and with
+  bases in runs, an index built while patches of its column commit); exit 5's size test
+  `the_stock_decrement_patch_is_36_bytes` (`nexdb-bench` `eshop.rs`: 36 bytes against the
+  product row's 515-byte `Put`); the work-bound workload alternates updates and patches.
 
 ## Review log
 

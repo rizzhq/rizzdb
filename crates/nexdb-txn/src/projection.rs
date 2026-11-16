@@ -1026,7 +1026,7 @@ impl Txn<'_> {
                 continue;
             }
             out.remove(id);
-            if let WriteOp::Insert(row) | WriteOp::Update(row, _) = op {
+            if let WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) = op {
                 let values = project(&def.columns, row);
                 if filter.is_none_or(|(c, f)| f.matches(&values[c])) {
                     out.insert(*id, values);
@@ -1043,7 +1043,7 @@ impl Txn<'_> {
             .take_while(|((t, _), _)| *t == def.table)
             .map(|((_, id), op)| {
                 let values = match op {
-                    WriteOp::Insert(row) | WriteOp::Update(row, _) => {
+                    WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) => {
                         Some(project(&def.columns, row))
                     }
                     WriteOp::Delete(..) => None,

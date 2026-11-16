@@ -2018,7 +2018,7 @@ impl Txn<'_> {
             .range((table, RowId::new(0))..)
             .take_while(|((t, _), _)| *t == table)
             .filter_map(|((_, id), op)| match op {
-                WriteOp::Insert(row) | WriteOp::Update(row, _)
+                WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..)
                     // slot: own rows have the snapshot's slot count
                     if row.values()[column] == *value =>
                 {
@@ -2181,7 +2181,7 @@ impl Txn<'_> {
             *counts.entry(replaced.columns[0].get(j)).or_default() -= 1;
         }
         for (_, op) in own {
-            if let WriteOp::Insert(row) | WriteOp::Update(row, _) = op {
+            if let WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) = op {
                 // slot: own rows have the snapshot's slot count
                 let value = row.values()[def.column.index()].clone();
                 *counts.entry(value).or_default() += 1;

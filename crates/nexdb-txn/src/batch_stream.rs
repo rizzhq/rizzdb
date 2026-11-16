@@ -159,7 +159,8 @@ impl<'t> BatchStream<'t> {
                 return;
             }
             self.next_own += 1;
-            let (WriteOp::Insert(row) | WriteOp::Update(row, _)) = op else {
+            let (WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..)) = op
+            else {
                 continue;
             };
             if self
