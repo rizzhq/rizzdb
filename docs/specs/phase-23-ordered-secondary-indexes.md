@@ -1,11 +1,13 @@
 # Phase 23 — Ordered secondary indexes: unique, range and composite, online build, drops
 
-- **Status:** Draft (2026-11-16). Agent review round 1 on 2c3bf51: 10 findings (2 high, 5
-  medium, 3 low) and the five draft open questions decided, all resolved in the Review log
+- **Status:** Approved (2026-11-16, agent judgment under the P2 delegation, two review
+  rounds): round 1, 10 findings (2 high, 5 medium, 3 low) on 2c3bf51, and the five draft open
+  questions decided; round 2, 6 findings (0 high, 3 medium, 3 low) on bb09351, local fixes, so
+  no third round. All resolved in the Review log
 - **Plan section:** [`docs/p2-plan.md#phase-23--ordered-secondary-indexes`](../p2-plan.md)
-- **ADRs:** [0029](../adr/0029-ordered-secondary-indexes-as-table-trees.md) (new, Proposed:
+- **ADRs:** [0029](../adr/0029-ordered-secondary-indexes-as-table-trees.md) (new, Accepted:
   ordered indexes as trees of their table, entry layout, uniqueness),
-  [0030](../adr/0030-online-index-build-and-representation-drops.md) (new, Proposed: online
+  [0030](../adr/0030-online-index-build-and-representation-drops.md) (new, Accepted: online
   build with backfill and validation, `IndexReady`, `DROP INDEX` / `DROP PROJECTION`); relies
   on 0025 (encoded keys; its reserved nullable and float components), 0024 (table traits),
   0023 (drained DDL sections), 0022 (persisted representations), 0020 (`ColumnInUse`), 0019
@@ -107,10 +109,14 @@ The targets below are fixed in this draft, before the `p23-pre` runs (P2 decisio
    - **Paced at a fixed 180 ops/s** in both pre and post, so latencies compare at equal load
      (review round 1, finding 7: the closed loop's history p99 is queueing behind facet
      operations on saturated CPUs):
-     - **history p99 ≤ 0.5 × pre**. The service-time ratio is ≈ 0.1–0.17 (["Cost
-       model"](#cost-model-for-the-history-gate)). The paced latency counts from the
-       scheduled start, so a client's earlier facet operation can still delay a history read;
-       the gate leaves room for that;
+     - **history service-time p99 ≤ 0.5 × pre**: latency from the operation's execution
+       start, recorded by item 0 beside the scheduled-start latency in pre and post (review
+       round 2, finding 6). The service-time ratio is ≈ 0.1–0.17 (["Cost
+       model"](#cost-model-for-the-history-gate)). The scheduled-start p99, which a client's
+       earlier facet operation can delay, and the history sample count are reported. A run
+       counts for this gate only with ≥ 2 000 history samples (at 180 ops/s, 20 % history and
+       120 s measured, ≈ 4 300: ≈ 43 above the p99). A run with fewer is repeated with a
+       longer `--seconds`;
      - history p50 ≤ 1.5 × pre (a query's planning and batch build replace a direct call);
      - checkout, cart and price_stock p50 ≤ 1.1 × pre (an order insert now writes an
        ordered-index entry in the commit instead of feeding the bitmap index's task).
@@ -201,7 +207,7 @@ storage's absent-key point read and LSM `multi_get` notes of Phase 22 item 12 (u
 | `Applied { mutation, row, prev }` (`crates/nexdb-txn/src/authority.rs:22`) | `Applied::index: &[IndexDelta]` | Built in `prepare`; in replay, from `ResolvedRows` at the record's index set |
 | The shape rule (`txn.rs:1536`): `SchemaChanged` when a put's table changed shape after the snapshot, checked only when the catalog version moved | plus the `index_version` rule (ADR 0029 decision 5) in the same place, and the completion-flag rule on every commit (ADR 0030 decision 4) | `Catalog::index_version(version, table)`: the catalog version of the table's latest `CreateIndex` or `DropIndex` of an ordered index at or below `version`, from the index entries (no new `TableDef` entry); `IndexReady` and bitmap DDL do not count |
 | `TableReader` (`crates/nexdb-txn/src/table.rs:125`): `get_by_key`, `key_owner`, `key_range` | plus `index_probe(ts, index, prefix) -> Option<RowId>`, `index_range(ts, index, range, projection) -> ChunkedRead` | Entries in index order; rows through `multi_get` |
-| `ApplySink::schema_changed` (`table.rs:325`) | plus `index_added(&IndexDef, &TableDef, ts)`, `index_dropped(IndexId, ts)` | Called in the DDL's drained section, like `schema_changed` |
+| `ApplySink::schema_changed` (`table.rs:325`), `allocate_sequence` (`:294`) | plus `index_added(&IndexDef, &TableDef, ts)`, `index_dropped(IndexId, ts)`, `sequence_allocated() -> bool` (the test-only empty create's O(1) check) | Called in the DDL's drained section, like `schema_changed` |
 | `TableStorage` (`table.rs:521`): flush, compaction, freeze | plus `build_step(index, ..) -> BuildStep`, `complete(index) -> bool` | Driven by the table's storage task; reference tables by a build task |
 | LSM: `MemWriter { rows, keys }` (`lsm.rs:669`), `MemRoot { rows, keys }` (`:678`), `key_mems` (`:733`), `Uninstalled { rows, keys }` (`:743`), `Version::new(rows, keys)` (`:1177`, `:1869`), `apply` (`:2617`) | per-index `KeyLogWriter`/`KeyLogRoot` beside `keys`; `Uninstalled.indexes`; `Version` gains `indexes: Vec<(IndexId, Levels)>`; `apply` appends each `IndexDelta` | Item 6a makes the pair a tree list with no behavior change |
 | `nexdb_lsm::Tree { Rows, Keys }` (`crates/nexdb-lsm/src/run.rs:63`), run header 24 bytes (`:47`), `decode_value` (`:143`) | `Tree::Index(IndexId)` (tag 3); run header 32 bytes with the index id; index trees' Bloom filter over entry prefixes | See "Data formats" |
@@ -275,12 +281,16 @@ freed tuple prefixes (non-NULL tuples only) for the recent-change table. The wri
 per unique-index probe the completion flag it saw (`probed_complete: bool`), or no probe.
 
 For a table with ordered indexes, the transaction keeps beside the write set:
-- `old_entries: BTreeMap<(TableId, RowId), Vec<Key>>`: the superseded committed version's
-  entry key per ordered index, recorded by `update`, `update_columns` and `delete` from the
-  version they already read (`overlaid_with_prev`). An own insert's row has none;
+- `old_entries: BTreeMap<(TableId, RowId), Vec<Key>>`: the superseded **committed** version's
+  entry key per ordered index. It is recorded only at a row's **first touch**, in the `None`
+  branch of `overlaid_with_prev` (`txn.rs:851`, the read of the committed version), and never
+  overwritten: after the first write, `overlaid_with_prev` returns the own image
+  (`txn.rs:845–848`), which a later update, patch (merged at `txn.rs:1066`) or delete must not
+  record (review round 2, finding 1). An own insert's row has none;
 - `own_tuples: HashMap<(IndexId, Key), RowId>`: the unique-index prefixes of the rows the
-  write set holds, maintained by every write, for the own-row uniqueness check in O(1)
-  (review round 1, finding 10).
+  write set holds, maintained by every write (review round 1, finding 10). An update or patch
+  of an own row replaces its entry, and a delete removes it, including the delete of an own
+  insert, which drops the write (`txn.rs:1163`).
 
 #### Engine and transaction API
 
@@ -422,7 +432,12 @@ Each step does bounded work (ADR 0019):
    (`crates/nexdb-lsm/src/compact.rs:132`) is treated as false for a `Building` tree, and
    `droppable` counts no tombstones for it (review round 1, finding 2). Otherwise a tombstone
    at `c > S` of a tuple the scan saw at `S` could vanish into the reserved, empty last level,
-   leaving the backfilled entry visible.
+   leaving the backfilled entry visible. The compaction picker also **skips level
+   `LEVELS − 2`** of a `Building` tree (review round 2, finding 2): `score()`
+   (`crates/nexdb-lsm/src/compact.rs:114`) would keep choosing it once it is over target,
+   but its output level is reserved, so it would be a busy loop. The level grows past its
+   target by the write volume of the build, which `index_build_state` reports (bytes above the
+   last level), and the first compaction after the install catches up.
 5. **Flag:** an O(1) hold of the commit section sets `complete(i)` and notes `F`.
 6. **Validate** (unique only): wait for `visible_ts ≥ F`, then scan the tree at
    `V = visible_ts` for adjacent visible entries with one non-NULL prefix. On a duplicate, go
@@ -441,8 +456,11 @@ from any `S`).
   and manifest entry, have no `RepKey` and no coverage, and are never rebuilt by
   `content_fallbacks`. A corrupt index run is `StorageCorrupted` for the table, with the
   corrupt-tree fast fail.
-- Replay attaches an index at its `CreateIndex` record (`index_added`), so commits above `T0`
-  replay their entries. Below `T0` they write none.
+- **Attachment is driven by the catalog, not by meeting the record** (review round 2, finding
+  4). At open, before replay, the table attaches every ordered index of the recovered catalog
+  with `T0 ≤ replay_from`. Its tree is in the manifest entry: an install at or above `T0`
+  lists every tree of the table. An index with `T0 > replay_from` attaches when replay
+  reaches `T0`. Commits above `T0` replay their entries; below `T0` they write none.
 - After replay: a `Ready` index (`IndexReady` replayed) is done. A `Backfilled` index resumes
   at step 5. A `Building` index keeps its tree (the runs flushed during the build and the
   replayed write-only entries, all above `T0`) and restarts at step 1 at a new snapshot. Its
@@ -483,8 +501,10 @@ holds them.
    - descending: the last `n` entries, plus every earlier entry whose `ORDER BY` values equal
      the `n`-th from the end.
 
-   The fetched rows are then sorted and limited by the executor as usual (its stable sort
-   over `RowId` order gives its own tie order), so the result equals the residual plan's.
+   The fetched rows are re-sorted by `RowId` before `order_rows` (as `rows_to_batch` does for
+   every row scan, `exec.rs:43`; review round 2, finding 5). The executor's stable sort then
+   gives its own tie order and the limit applies as usual, so the result equals the residual
+   plan's.
 4. `explain`: `OrderedIndex {name} eq=(…) range=(…) keep=first|last(n)`. The `Trace` gains
    `rows_fetched` (rows the index read materialized), which the e-shop's report line reads.
 
@@ -508,7 +528,10 @@ holds them.
     `eshop --rate 180` (the paced run of exit 8; 180 ops/s is below both closed-loop rates of
     Phase 22, 368–390 ops/s, so the paced run is not saturated pre or post);
   - the `history rows fetched/op` line (mean and max), counted in the client: pre, the rows
-    `index_lookup` returned; post, the rows of the query's trace.
+    `index_lookup` returned; post, the rows of the query's trace;
+  - a second latency per operation in paced mode, the **service time** from the operation's
+    execution start (the existing figure counts from its scheduled start), with both p99s
+    and the sample count in the report.
 - **Item 13** adds the index read kinds to `lsm-reads` (exit 11). After the existing kinds
   finish, the run reopens the database, creates a unique `(category, id)` index, waits for it
   (the backfill time is reported, not gated) and measures the three kinds cold and warm, as
@@ -540,9 +563,10 @@ its row builds, so a cursor step over an entry costs ≤ 0.25 µs (estimated 0.1
   The service-time ratio is ≈ 0.1–0.17.
 - **Where it is gated:** in the closed loop the p99 is mostly queueing behind facet operations
   on saturated CPUs, which no index changes (review round 1, finding 7), so the closed-loop
-  ratio is only reported. In the paced run at 180 ops/s, below saturation, the p99 is closer to
-  the service time. It still includes a client's own earlier operations (latency counts from
-  the scheduled start), hence the gate at 0.5 × rather than the estimate. The deterministic
+  ratio is only reported. The paced run at 180 ops/s, below saturation, gates the service-time
+  p99 (from execution start), which excludes a client's own earlier operations. The gate
+  sits at 0.5 ×, not at the estimate, because CPU sharing with facet operations still
+  stretches it. The deterministic
   rows-fetched line (≤ 21) is the main gate. The p50 gate (1.5 ×) keeps light customers (a few
   orders: a seek against a bitmap probe, plus the query layer) from regressing.
 
@@ -603,6 +627,10 @@ draft, and the reviewer should fetch them (`./scripts/fetch-refs.sh`) and check 
     orders; a free-then-take in one transaction; `SchemaChanged` across the flag, and none
     for a write that takes no tuple of the index; NaN duplicates NaN; own-row checks through
     `own_tuples` (a 10 000-write transaction stays linear, by a work counter);
+  - first touch (review round 2, finding 1): update → update → delete,
+    patch → patch, and delete-after-update of one committed row each write exactly the
+    committed version's tombstone and the final entry; insert → delete of an own row leaves
+    `own_tuples` without it (a later insert of the tuple succeeds);
   - index version (exit 3): a transaction from before `T0` that writes after the scan's
     snapshot is refused with `SchemaChanged`, and the index equals a fresh build; the same
     across a drop; `IndexReady` does not refuse writers;
@@ -617,7 +645,9 @@ draft, and the reviewer should fetch them (`./scripts/fetch-refs.sh`) and check 
     drop; files retired; reopen after a drop.
 - **LSM** (`crates/nexdb-txn/src/lsm/tests.rs`, `nexdb-lsm`): index trees flush and compact
   with the table; prefix Bloom filters skip runs (counter); the last level is not written
-  during a build; a 32-byte header with a wrong `(tree, table, index)` is `StorageCorrupted`;
+  during a build; under `NEXDB_LSM_TINY`, a build held across several flushes and
+  compactions of the table never picks level `LEVELS − 2` of the building tree, the storage
+  task does not spin (a step counter), and `index_build_state` reports the upper bytes; a 32-byte header with a wrong `(tree, table, index)` is `StorageCorrupted`;
   `NEXDB_LSM_TINY`.
 - **Recovery** (`recovery_v2.rs`, `lsm_checkpoint_wal.rs`): an index created above
   `replay_from` (replay attaches it), below it (manifest has it), in each build state; drops
@@ -713,8 +743,8 @@ item is meant to stay within about 500 changed lines, mechanical renames counted
 | 1 | Format generation: `MANIFEST_V4_MAGIC`, `SEGMENT_FORMAT = 5`, `FORMAT_VERSION = 4`, refusal of v3 manifests and format 4 segments; fixtures | Format-gate tests; nothing deleted on refusal; full DoD | 0 | Pending | |
 | 2 | Index keys: `IndexColumn`, `Key::encode_index` / `encode_index_prefix` / `decode_index` with NULL and `Float64` components, `IndexKeyRange::from_values`; `DataType::is_ordered_index_type` | Exit 2 proptests; range tests | 1 | Pending | |
 | 3 | Schema and catalog: `IndexKind`, `IndexDef::validate`, catalog `ready`/`dropped`, version-filtered `indexes_of`/`projections_of`; codec for `CreateIndex` kinds, `DropIndex`, `DropProjection`, `IndexReady`; bitmap call sites through `bitmap_column()` (mechanical) | Schema and codec tests, goldens; full DoD | 1 | Pending | |
-| 4 | Write path on reference storage: `IndexDelta`, `Applied::index`, write-time `old_entries` and `own_tuples`, `Prepared` deltas and prefixes; `ConflictTable` by `KeySpace`; probes; index conflicts; the `index_version` and completion-flag rules; `UniqueViolation`, `ConflictTarget::IndexKey`; **replay deltas** from `ResolvedRows` at the record's index set. A `#[doc(hidden)]` `create_ordered_index_empty` (empty tables only: `CreateIndex` and `IndexReady` in one drained section, no build) so uniqueness is testable now; the public call does not exist yet | Conflict-table unit tests; uniqueness and index-version tests on reference storage; reopen after commits (replayed entries equal live ones) | 2, 3 | Pending | |
-| 5 | Traits and reference reads: `index_probe`, `index_range`, `index_added`, `index_dropped`, `build_step`, `complete` (reference: build of an empty table only); `Txn::index_range` / `index_entries` / `get_by_unique` with overlay and the availability rule; `Reader::index_range` | Read tests on reference storage; reopen with an index (replay attaches it) | 4 | Pending | |
+| 4 | Write path on reference storage: `IndexDelta`, `Applied::index`, first-touch `old_entries` and `own_tuples`, `Prepared` deltas and prefixes; `ConflictTable` by `KeySpace`; probes; index conflicts; the `index_version` and completion-flag rules; `UniqueViolation`, `ConflictTarget::IndexKey`; **replay deltas** from `ResolvedRows` at the record's index set; the traits' **`index_added`, `index_dropped` and `index_probe`**, with the **reference index maps** (review round 2, finding 3). A `#[doc(hidden)]` `create_ordered_index_empty`: in the drained section it refuses a table whose row sequence was ever allocated (`ApplySink::sequence_allocated`, one atomic load, no scan: ADR 0019), then commits `CreateIndex` and `IndexReady` together with no build | Conflict-table unit tests; uniqueness, first-touch and index-version tests on reference storage; reopen after commits (replayed entries equal live ones); the empty check refuses a table after an aborted insert | 2, 3 | Pending | |
+| 5 | Reference reads and the remaining traits: `index_range`, `build_step`, `complete` (reference: an empty table only); `Txn::index_range` / `index_entries` / `get_by_unique` with overlay and the availability rule; `Reader::index_range` | Read tests on reference storage; reopen with an index (attachment by `T0` against `replay_from`) | 4 | Pending | |
 | 6a | LSM refactor without behavior change: a table's trees as a list (rows, keys) in `MemWriter`, `MemRoot`, `Uninstalled`, `Version`, flush, compaction, install, storage view, `LsmEntry` | Every LSM test unchanged; exit 1's `rg` check; `lsm-reads` locally within noise | 1 | Pending | |
 | 6b | LSM index trees: `Tree::Index`, 32-byte run header, prefix Bloom filters, keylog per index, apply of deltas, `index_probe` and `index_range` over one root, manifest `indexes` (state `Backfilled` only, written by the empty create); loom DDL model with `index_added`. LSM tables take only `create_ordered_index_empty`; nothing can put an LSM index in `Building` yet | LSM-vs-reference harness with indexes; LSM tests of the test plan; recovery of a ready LSM index (above and below `replay_from`); `NEXDB_LSM_TINY` | 5, 6a | Pending | |
 | 7a | Build on every storage: the public `create_ordered_index` and `wait_index_ready` for **non-unique** indexes (unique refused with `Unsupported` until 7b); scan at a pin, sort buffer, spills, merge into the last level, install with `Backfilled`, the compaction rules (last level reserved, no tombstone elision), `IndexReady` after the install, retry on `Io`; the **recovery rules of `Building` and `Backfilled`** (restart, resume) | Build tests (held backfill, concurrent writes, tombstones across compaction, restart per state); exit 4's memory bound | 6b | Pending | |
@@ -753,6 +783,13 @@ None yet.
 | spec | agent review round 1 (L9) | The completion-flag check sat inside the `latest != snapshot` branch | Checked on every commit, only for writes that take a tuple of the index ("Write path" 3.5; ADR 0030 decision 4) |
 | spec | agent review round 1 (L10) | Own-write uniqueness was quadratic; the crash loop did not compare ready indexes with fresh builds; NaN semantics unstated; a unique list containing the primary key not refused; index trees' authority status and corruption handling unstated; `ColumnInUse` cite | `own_tuples` hash; crash-loop equality check after every recovery; NaN equals NaN (ADR 0029 decision 3); unique lists including every primary-key column refused; trees are authority, corrupt runs `StorageCorrupted` (decision 16, "Recovery"); cite fixed to `ddl.rs:342` |
 | spec | agent review round 1 (open questions 1–5) | The draft's five open questions | Decided: decisions 11–15 |
+| spec | agent review round 2 (1, medium) | `overlaid_with_prev` returns the own image once a row is in the write set (`txn.rs:845–848`), so update-after-update, patch-after-patch (merge at `txn.rs:1066`) and delete-after-update would record the own image as the old entry; `own_tuples` kept a deleted own insert (`txn.rs:1163`) | `old_entries` recorded only in the committed-version branch at first touch, never overwritten; `own_tuples` follows updates and deletes, including the delete of an own insert ("Write-path types"); first-touch tests |
+| spec | agent review round 2 (2, medium) | With the last level reserved, `score()` (`compact.rs:114`) keeps picking `LEVELS − 2` of a building tree: a busy loop, or unbounded growth | The picker skips that level while `Building`; `index_build_state` reports the upper bytes; `NEXDB_LSM_TINY` test of a build across several compactions (build step 4; ADR 0030 decision 3) |
+| spec | agent review round 2 (3, medium) | Item 4 needed `index_added`/`index_dropped` and the reference maps (item 5); the "empty table" check was undefined | Those move into item 4. Empty means the row sequence was never allocated, one atomic load in the drained section, no scan (ADR 0019) |
+| spec | agent review round 2 (4, low) | Attachment depended on meeting the `CreateIndex` record, which can lie below the table's `replay_from` | Attachment by the catalog's `T0` against `replay_from` ("Recovery") |
+| spec | agent review round 2 (5, low) | The planner text did not say fetched rows are re-sorted by `RowId` before `order_rows` | Stated ("Planner" 3; `exec.rs:43`) |
+| spec | agent review round 2 (6, low) | The paced scheduled-start p99 includes a client's earlier operations; sample size unchecked | Item 0 records the service time from execution start, pre and post; the gate is its p99 ≤ 0.5 ×; scheduled-start p99 and sample count reported; ≥ 2 000 samples per run (≈ 4 300 expected), else a longer run; cost unchanged |
+
 
 ## Retro
 

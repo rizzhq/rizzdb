@@ -1,6 +1,7 @@
 # 0029. Ordered secondary indexes as trees of the table
 
-- **Status:** Proposed (Phase 23 draft, revised after review round 1)
+- **Status:** Accepted (2026-11-16, with the Phase 23 spec after two agent review rounds;
+  agent judgment under the P2 delegation)
 - **Date:** 2026-11-16
 - **Phase / spec:** [phase-23-ordered-secondary-indexes](../specs/phase-23-ordered-secondary-indexes.md)
 - **Related:** ADR 0025 (encoded keys; its reserved nullable and float components are
@@ -85,7 +86,9 @@ table, in the same apply as the key tree.
      a dropped index.
    - The **old entry keys are recorded at write time.** When `update`, `update_columns` or
      `delete` reads the version it supersedes (it does so already), it stores that version's
-     entry key per ordered index in the write set. This happens only for tables with ordered
+     entry key per ordered index in the write set. This happens at the row's first touch
+     only: later writes of the row see the transaction's own image, which is never recorded
+     as the old entry. This happens only for tables with ordered
      indexes; for other tables the write set gains nothing. `prepare` builds the deltas
      (`IndexDelta`; none when the tuple is unchanged) from those keys and the after-image,
      without re-reading. `Applied` carries them to every storage.

@@ -1,6 +1,7 @@
 # 0030. Online index build, and dropping indexes and projections
 
-- **Status:** Proposed (Phase 23 draft, revised after review round 1)
+- **Status:** Accepted (2026-11-16, with the Phase 23 spec after two agent review rounds;
+  agent judgment under the P2 delegation)
 - **Date:** 2026-11-16
 - **Phase / spec:** [phase-23-ordered-secondary-indexes](../specs/phase-23-ordered-secondary-indexes.md)
 - **Related:** ADR 0029 (ordered indexes as table trees), ADR 0012 (catalog DDL and the
@@ -47,7 +48,9 @@ review). Phase 25 retires projections, so it needs a way to remove them.
    reserved and empty, `at_base` (`crates/nexdb-lsm/src/compact.rs:132`) would otherwise call
    an upper run base and elide a tombstone at `c > S` of a tuple the scan saw at `S`, leaving
    the backfilled entry visible after the install. Shadowed versions are still dropped; a
-   tombstone is never elided before the install. The runs are installed in one manifest edit that also sets the tree's
+   tombstone is never elided before the install. The compaction picker skips the level above
+   the reserved one, whose output level it is, so the building tree's upper level grows by the
+   build's write volume instead of looping. The runs are installed in one manifest edit that also sets the tree's
    persisted state to `Backfilled`. Temporary files are not in the manifest: a crash leaves
    them to the orphan scan.
 4. **Completion flag, flipped in the commit section.** After the install, the builder holds
