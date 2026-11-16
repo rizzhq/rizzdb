@@ -4,6 +4,7 @@ pub mod batch;
 pub mod chunk;
 pub mod error;
 pub mod ids;
+pub mod key;
 pub mod query;
 pub mod range;
 pub mod schema;
@@ -17,7 +18,8 @@ pub use ids::{
     CatalogVersion, ColumnId, IndexId, ProjectionId, RowId, Snapshot, SnapshotInterval, TableId,
     Timestamp, TxnId,
 };
-pub use range::KeyRange;
+pub use key::Key;
+pub use range::{EncodedKeyRange, KeyRange};
 pub use schema::{
     ColumnDef, Evolution, IndexDef, ProjectionDef, Row, SchemaChange, TableDef, TableDefInput,
     TableStorage,
