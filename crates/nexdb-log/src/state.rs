@@ -746,6 +746,57 @@ mod tests {
         }
     }
 
+    /// Code review of items 8c and 8d, L6: a lookup that finds the patched row's version but
+    /// does not return its row breaks the `RowLookup::live` contract; the patch is refused as
+    /// a rule ("patch whose base row the lookup did not return"), not a panic in recovery.
+    #[test]
+    fn a_patch_whose_lookup_returns_no_base_row_is_a_violation() {
+        struct Rowless(DurableState);
+        impl RowLookup for Rowless {
+            type Error = std::convert::Infallible;
+            fn def(&self, table: TableId) -> &TableDef {
+                self.0.def(table)
+            }
+            fn live(
+                &self,
+                table: TableId,
+                id: RowId,
+            ) -> std::result::Result<Option<OwnedPrev>, Self::Error> {
+                Ok(self
+                    .0
+                    .live(table, id)?
+                    .map(|prev| OwnedPrev { row: None, ..prev }))
+            }
+            fn key_taken(
+                &self,
+                table: TableId,
+                key: &Key,
+            ) -> std::result::Result<bool, Self::Error> {
+                self.0.key_taken(table, key)
+            }
+        }
+        let lookup = Rowless(base());
+        let c = commit(3, 1, vec![patch(0, 2, vec![(1, Value::Int64(5))])]);
+        let Record::Commit(c) = &c else {
+            unreachable!()
+        };
+        let verdict = crate::recovery::validate_commit_rows(c, |_| true, &lookup).unwrap();
+        assert_eq!(
+            verdict.unwrap_err(),
+            "table 0 \"t\", RowId(0), key unknown: patch whose base row the lookup did not return"
+        );
+        // The same lookup serves a put: only a patch needs the base row.
+        let c = commit(3, 1, vec![put(5, 9, 0)]);
+        let Record::Commit(c) = &c else {
+            unreachable!()
+        };
+        assert!(
+            crate::recovery::validate_commit_rows(c, |_| true, &lookup)
+                .unwrap()
+                .is_ok()
+        );
+    }
+
     /// Phase 22 item 8a (ADR 0027): a patch of the live version resolves to its after-image
     /// (`ResolvedRows`) and applies; a patch of a missing row, of another version or breaking a
     /// slot rule is a violation naming the mutation; a patch of a row stored before an `ADD`

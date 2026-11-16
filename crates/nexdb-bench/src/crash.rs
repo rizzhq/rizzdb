@@ -100,6 +100,12 @@ pub struct CrashStats {
     pub patch_rebuilds: usize,
     /// Phase 22: `lines` rows checked after recoveries (composite keys, new types, patches).
     pub lines_checked: usize,
+    /// Phase 22: acknowledged `items` patches (`Txn::update_columns`).
+    pub item_patches: usize,
+    /// Phase 22: acknowledged commits that inserted `lines` rows.
+    pub line_inserts: usize,
+    /// Phase 22: acknowledged `lines` patches.
+    pub line_patches: usize,
 }
 
 /// Shadow states at the `written_at` of persisted files the validator's history no longer
@@ -143,15 +149,32 @@ fn check_derived(
     stats.derived_files_checked += checked.len();
 }
 
-/// The representations the durable manifest of `vfs` persisted (kind 5 entries).
-fn persisted_entries(vfs: &SimVfs) -> BTreeSet<nexdb_log::manifest::RepKey> {
-    nexdb_txn::testing::persisted_derived(&(Arc::new(vfs.clone()) as Arc<dyn Vfs>))
-        .expect("durable manifest")
+/// The durable manifest of `vfs` a recovery starts from, and the representations it
+/// persisted (kind 5 entries).
+fn recovered_entries(
+    vfs: &SimVfs,
+) -> (
+    nexdb_txn::testing::RecoveredManifest,
+    BTreeSet<nexdb_log::manifest::RepKey>,
+) {
+    let recovered =
+        nexdb_txn::testing::recovered_manifest(&(Arc::new(vfs.clone()) as Arc<dyn Vfs>))
+            .expect("durable manifest");
+    let persisted = recovered
+        .manifest
+        .derived
+        .iter()
+        .filter(|(_, d)| matches!(d, nexdb_log::manifest::DerivedState::Persisted(_)))
+        .map(|(k, _)| *k)
+        .collect();
+    (recovered, persisted)
 }
 
-/// Exit criterion 5's forbidden fallbacks ([`nexdb_txn::testing::CONTENT_FALLBACKS`]).
-fn assert_no_content_fallback(engine: &Engine) {
-    let fallbacks = nexdb_txn::testing::content_fallbacks(engine.recovery_report());
+/// Exit criterion 5's forbidden fallbacks ([`nexdb_txn::testing::CONTENT_FALLBACKS`]); a
+/// projection's rebuild at a patch in its derived-only range of `recovered` is designed.
+fn assert_no_content_fallback(engine: &Engine, recovered: &nexdb_txn::testing::RecoveredManifest) {
+    let fallbacks =
+        nexdb_txn::testing::content_fallbacks(engine.recovery_report(), Some(recovered));
     assert!(fallbacks.is_empty(), "rebuilt after a crash: {fallbacks:?}");
 }
 
@@ -481,7 +504,15 @@ fn check_lines(
     }
     if let Some((order, _)) = want.keys().next_back() {
         let prefix = nexdb_core::KeyRange::prefix(&def, &[Value::Int64(*order)]).expect("prefix");
-        assert_eq!(tx.scan_range(t, &prefix).expect("prefix range").len(), 2);
+        let got: Vec<nexdb_core::Row> = tx
+            .scan_range(t, &prefix)
+            .expect("prefix range")
+            .into_iter()
+            .map(|(_, r)| r)
+            .collect();
+        let lines: Vec<nexdb_core::Row> =
+            (0..2).map(|line| want[&(*order, line)].clone()).collect();
+        assert_eq!(got, lines, "lines of order {order} at {ts}");
     }
     want.len()
 }
@@ -810,6 +841,7 @@ pub fn crash_loop_durability(
             }
             let mut tx = engine.begin();
             let mut changes = Vec::new();
+            let mut item_patches = 0;
             for _ in 0..rng.random_range(1..=10) {
                 let key = rng.random_range(0..next_id);
                 let result = if rng.random_bool(0.2) {
@@ -848,6 +880,7 @@ pub fn crash_loop_durability(
                                     ));
                                 }
                                 slots.push((nexdb_core::ColumnId::new(2), row.values()[2].clone()));
+                                item_patches += 1;
                                 tx.update_columns(ITEMS, rid, &slots)
                             } else {
                                 tx.update(ITEMS, rid, row)
@@ -881,11 +914,19 @@ pub fn crash_loop_durability(
             let order = i64::try_from(acknowledged.next().get()).expect("timestamp fits i64");
             let line_write = match patch_rng.random_range(0..10) {
                 0 | 1 => Some(LineWrite::Insert),
-                2 | 3 => line_writes
-                    .iter()
-                    .filter(|(_, w)| matches!(w, LineWrite::Insert))
-                    .nth(patch_rng.random_range(0..8))
-                    .map(|(o, _)| LineWrite::Patch(*o, patch_rng.random_range(0..2))),
+                // Any inserted order (code review of items 8c and 8d, L4: not only the first 8).
+                2 | 3 => {
+                    let inserted = line_writes
+                        .values()
+                        .filter(|w| matches!(w, LineWrite::Insert))
+                        .count();
+                    let pick = patch_rng.random_range(0..inserted.max(1));
+                    line_writes
+                        .iter()
+                        .filter(|(_, w)| matches!(w, LineWrite::Insert))
+                        .nth(pick)
+                        .map(|(o, _)| LineWrite::Patch(*o, patch_rng.random_range(0..2)))
+                }
                 _ => None,
             };
             let written = match line_write {
@@ -922,6 +963,12 @@ pub fn crash_loop_durability(
                     acknowledged = ts;
                     side_keys.extend(side_key);
                     line_writes.extend(line_write.map(|w| (order, w)));
+                    stats.item_patches += item_patches;
+                    match line_write {
+                        Some(LineWrite::Insert) => stats.line_inserts += 1,
+                        Some(LineWrite::Patch(..)) => stats.line_patches += 1,
+                        None => {}
+                    }
                     unsynced.0.push(Commit { ts, changes });
                     unsynced.fold(&mut contents, engine.durable_ts());
                     stats.commits += 1;
@@ -986,12 +1033,12 @@ pub fn crash_loop_durability(
         }
         drop(engine);
         vfs = vfs.crash(rng.random());
-        let persisted = persisted_entries(&vfs);
+        let (recovered, persisted) = recovered_entries(&vfs);
         engine = Engine::open(Arc::new(vfs.clone()), crash_config(storage, preallocate))
             .expect("recover");
         // Phase 14 exit criterion 5: the representations the chosen manifest persisted are
         // loaded and attached when `open` returns; no forbidden fallback.
-        assert_no_content_fallback(&engine);
+        assert_no_content_fallback(&engine, &recovered);
         let loaded: BTreeSet<_> = engine
             .recovery_report()
             .derived_loaded

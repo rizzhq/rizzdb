@@ -32,8 +32,12 @@ use nexdb_model::seed;
 /// seeds 439–542 miss the `A + 1` path; 543 (the first of a `release-checked` search from 439,
 /// `nexdb-experiment crash --rows 5000 --iterations 8 --storage lsm`) gives 7 recoveries at
 /// `A`, 1 at `A + 1`, 55 checkpoints, 1 013 flushes, 244 compactions, 3 620 installed LSM
-/// components checked.
-const SEED_LSM: u64 = 543;
+/// components checked. The code review of items 8c and 8d (L4: a line patch picks any inserted
+/// order, not one of the first 8) moved them again: seeds 543–563 miss the `A + 1` path; 564
+/// (the first of a `release-checked` search from 543) gives 7 recoveries at `A`, 1 at `A + 1`,
+/// 58 checkpoints, 1 114 flushes, 252 compactions, 4 112 installed LSM components checked and
+/// 8 projections rebuilt at a derived-only patch.
+const SEED_LSM: u64 = 564;
 
 #[test]
 fn crash_loop_recovers_every_time() {
@@ -55,8 +59,11 @@ fn crash_loop_recovers_every_time() {
     // re-persists (observed 2026-11-15, release-checked search from 23).
     // Phase 22 item 8d (patches and the `lines` table in the driver) moved them again: seed 27
     // misses `A + 1`; seed 28 gives 7 at `A`, 1 at `A + 1`, 15 checkpoints, 8 re-persists
+    // (release-checked search from 28). The code review of items 8c and 8d (a line patch picks
+    // any inserted order) moved them again: seed 28 misses `A + 1`; seed 29 gives 7 at `A`, 1 at
+    // `A + 1`, 12 checkpoints, 8 re-persists, 4 projections rebuilt at a derived-only patch
     // (release-checked search from 28).
-    let stats = crash_loop(5_000, 8, 28);
+    let stats = crash_loop(5_000, 8, 29);
     eprintln!("{stats:#?}");
     assert_eq!(stats.iterations, 8);
     assert!(stats.commits >= 50, "{stats:?}");
@@ -69,6 +76,23 @@ fn crash_loop_recovers_every_time() {
     assert!(
         stats.repersists >= 1,
         "a recovery re-persisted (content checked): {stats:?}"
+    );
+    assert_phase_22_paths(&stats);
+}
+
+/// Phase 22 (code review of items 8c and 8d, M2): the driver's new paths ran on the pinned
+/// seed: acknowledged `items` patches, `lines` inserts and patches, the `lines` checks, and a
+/// projection rebuilt at a patch in its derived-only replay (decision 10).
+fn assert_phase_22_paths(stats: &CrashStats) {
+    assert!(stats.item_patches > 0, "items patched: {stats:?}");
+    assert!(
+        stats.line_inserts > 0 && stats.line_patches > 0,
+        "lines inserted and patched: {stats:?}"
+    );
+    assert!(stats.lines_checked > 0, "{stats:?}");
+    assert!(
+        stats.patch_rebuilds >= 1,
+        "a projection was rebuilt at a derived-only patch: {stats:?}"
     );
 }
 
@@ -94,7 +118,7 @@ fn crash_loop_recovers_every_time_with_lsm() {
     assert!(stats.derived_files_checked >= 10, "{stats:?}");
     assert!(stats.recoveries_loading >= 1, "{stats:?}");
     // Phase 22 item 8d: the composite-key `lines` table with patches survived every recovery.
-    assert!(stats.lines_checked > 0, "{stats:?}");
+    assert_phase_22_paths(&stats);
 }
 
 /// Phase 15 (code review of item 2a, finding 1): the crash loop with column-primary tables
@@ -114,42 +138,45 @@ fn crash_loop_recovers_every_time_with_column_tables() {
 /// and the crash to keep an earlier differing sector's durable bytes and a later one's
 /// current bytes (`SimVfs::crash`, rule 4): about 3 % of reference seeds without
 /// preallocation (6 of seeds 0–199, debug, 2026-11-15), so 40 random seeds missed it about one
-/// run in four. Each pin was found by a debug-build search from 0 (2026-11-15); a change to the
-/// driver's operation counts can move it, and the coverage assertions then fail on every run
-/// (search again, as for `SEED_LSM`).
+/// run in four. Each pin was found by a `release-checked` search from 0 with `nexdb-experiment
+/// crash --rows 300 --iterations 2 --async-percent 50` (and `--storage`, `--preallocate`), the
+/// runs being deterministic in either build; a change to the driver's operation counts can
+/// move it, and the coverage assertions then fail on every run (search again, as for
+/// `SEED_LSM`). `PIN_LSM` is the most fragile: few LSM seeds tear a group at all (freezes
+/// drain the WAL often, so unsynced groups are short), and its search may need to run past
+/// 120.
 struct Pinned {
     seed: u64,
     /// The pinned seed recovers a torn group (asserted).
     torn: bool,
 }
 
-/// Reference storage: seed 3 tears a group, loses an `Async` suffix, checkpoints (Phase 22
-/// item 8d, patches and the `lines` table, moved them: 3, 74, 103, 118 of 0–120 qualify,
-/// `release-checked` search with `nexdb-experiment crash --rows 300 --iterations 2
-/// --async-percent 50`; item 2 had moved them to 24, Phase 21 item 4c from 25).
+/// Reference storage: seed 32 tears a group, loses an `Async` suffix, checkpoints (the code
+/// review of items 8c and 8d moved them: 32, 45, 58 of 0–60 qualify; Phase 22 item 8d, patches
+/// and the `lines` table, had pinned 3, item 2 24, Phase 21 item 4c 25).
 const PIN_REFERENCE: Pinned = Pinned {
-    seed: 3,
+    seed: 32,
     torn: true,
 };
-/// Reference storage, preallocated: seed 6 tears (inside the zeros' sectors), loses,
-/// checkpoints (Phase 22 item 8d: 6, 24, 28, 36, 54 among the first of 0–120, release-checked
-/// search; item 2 had pinned 1, before it 18, and 0 before Phase 21 item 4c).
+/// Reference storage, preallocated: seed 11 tears (inside the zeros' sectors), loses,
+/// checkpoints (code review of items 8c and 8d: 11, 19, 32, 36, 39 among the first of 0–60;
+/// item 8d had pinned 6, item 2 1, before it 18, and 0 before Phase 21 item 4c).
 const PIN_REFERENCE_PREALLOCATED: Pinned = Pinned {
-    seed: 6,
+    seed: 11,
     torn: true,
 };
-/// LSM storage: seed 0 tears a group, loses an `Async` suffix and checkpoints (Phase 22 item
-/// 8d: the only one of 0–120, release-checked search; freezes drain often, so unsynced groups
-/// are short; item 2 had pinned 9, and seed 5 was pinned without a tear before it).
+/// LSM storage: seed 31 tears a group, loses an `Async` suffix and checkpoints (code review of
+/// items 8c and 8d: 31 and 59 of 0–120; freezes drain often, so unsynced groups are short;
+/// item 8d had pinned 0, item 2 9, and seed 5 was pinned without a tear before it).
 const PIN_LSM: Pinned = Pinned {
-    seed: 0,
+    seed: 31,
     torn: true,
 };
-/// LSM storage, preallocated: seed 8 tears, loses, checkpoints (Phase 22 item 8d: 8, 26, 40
-/// of 0–120, release-checked search; item 2 had pinned 18, before it 33, and 16 before Phase
-/// 21 item 4c).
+/// LSM storage, preallocated: seed 21 tears, loses, checkpoints (code review of items 8c and
+/// 8d: 21, 26, 83, 96 of 0–120; item 8d had pinned 8, item 2 18, before it 33, and 16 before
+/// Phase 21 item 4c).
 const PIN_LSM_PREALLOCATED: Pinned = Pinned {
-    seed: 8,
+    seed: 21,
     torn: true,
 };
 

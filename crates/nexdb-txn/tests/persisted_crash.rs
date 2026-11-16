@@ -145,7 +145,7 @@ fn base(seed: u64, inject: Option<(RepId, Timestamp)>) -> (SimVfs, Engine, Table
 
 /// Exit criterion 5's forbidden fallbacks ([`nexdb_txn::testing::CONTENT_FALLBACKS`]).
 fn assert_no_content_fallback(e: &EngineInner, what: &str) {
-    let fallbacks = nexdb_txn::testing::content_fallbacks(e.recovery_report());
+    let fallbacks = nexdb_txn::testing::content_fallbacks(e.recovery_report(), None);
     assert!(fallbacks.is_empty(), "{what}: rebuilt: {fallbacks:?}");
 }
 

@@ -958,16 +958,89 @@ pub const CONTENT_FALLBACKS: [&str; 5] = [
 /// designed rebuild, not a content fallback.
 pub const PATCH_IN_DERIVED_REPLAY: &str = "patch in derived replay";
 
-/// The representations `report` lists as rebuilt for a [`CONTENT_FALLBACKS`] reason, except
-/// the designed [`PATCH_IN_DERIVED_REPLAY`] rebuilds.
+/// The durable manifest a recovery starts from, with the tables of the projections its
+/// checkpoint state defines: what [`content_fallbacks`] checks a designed
+/// [`PATCH_IN_DERIVED_REPLAY`] rebuild against. Read before `Engine::open`.
+#[derive(Clone, Debug)]
+pub struct RecoveredManifest {
+    /// The newest durable manifest.
+    pub manifest: ManifestV2,
+    /// The table of every projection the checkpoint state defines.
+    pub projection_tables: BTreeMap<nexdb_core::ProjectionId, TableId>,
+}
+
+/// The manifest a recovery of `vfs` starts from ([`RecoveredManifest`]).
+///
+/// # Errors
+///
+/// As [`nexdb_log::testing::manifest_state_without_lsm_rows`].
+pub fn recovered_manifest(vfs: &std::sync::Arc<dyn Vfs>) -> Result<RecoveredManifest> {
+    let (manifest, state) = nexdb_log::testing::manifest_state_without_lsm_rows(vfs)?;
+    let projection_tables = state
+        .projections
+        .iter()
+        .map(|(id, (def, _))| (*id, def.table))
+        .collect();
+    Ok(RecoveredManifest {
+        manifest,
+        projection_tables,
+    })
+}
+
+/// Whether `key` was rebuilt for `why` as decision 10 designs it: a projection, the reason a
+/// "replay error (record at T)" ending in [`PATCH_IN_DERIVED_REPLAY`], and `T` in the
+/// projection's derived-only range of `recovered` (above its own `replay_from`, at most its
+/// table's), where the table replays nothing and gives no after-image.
+fn designed_patch_rebuild(
+    key: nexdb_log::manifest::RepKey,
+    why: &str,
+    recovered: &RecoveredManifest,
+) -> bool {
+    let nexdb_log::manifest::RepKey::Projection(p) = key else {
+        return false;
+    };
+    if !why.ends_with(PATCH_IN_DERIVED_REPLAY) {
+        return false;
+    }
+    let Some(ts) = why
+        .strip_prefix("replay error (record at ")
+        .and_then(|rest| rest.split_once(')'))
+        .and_then(|(ts, _)| ts.parse::<u64>().ok())
+    else {
+        return false;
+    };
+    let Some(rep_from) = recovered
+        .manifest
+        .derived
+        .get(&key)
+        .and_then(nexdb_log::manifest::DerivedState::replay_from)
+    else {
+        return false;
+    };
+    let Some(table_from) = recovered
+        .projection_tables
+        .get(&p)
+        .and_then(|t| recovered.manifest.tables.get(t))
+        .map(TableComponent::replay_from)
+    else {
+        return false;
+    };
+    rep_from.get() < ts && ts <= table_from.get()
+}
+
+/// The representations `report` lists as rebuilt for a [`CONTENT_FALLBACKS`] reason. With
+/// `recovered` (the manifest the recovery started from, [`recovered_manifest`]), the designed
+/// [`PATCH_IN_DERIVED_REPLAY`] rebuilds of projections at a record in their derived-only range
+/// are left out (code review of items 8c and 8d, M1); without it, none is.
 pub fn content_fallbacks(
     report: &nexdb_log::RecoveryReport,
+    recovered: Option<&RecoveredManifest>,
 ) -> Vec<(nexdb_log::manifest::RepKey, String)> {
     report
         .derived_rebuilt
         .iter()
         .filter(|(_, why)| CONTENT_FALLBACKS.iter().any(|r| why.starts_with(r)))
-        .filter(|(_, why)| !why.ends_with(PATCH_IN_DERIVED_REPLAY))
+        .filter(|(key, why)| !recovered.is_some_and(|m| designed_patch_rebuild(*key, why, m)))
         .cloned()
         .collect()
 }

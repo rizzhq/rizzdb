@@ -1241,6 +1241,25 @@ Clarifications made during implementation (added by implementation commits).
   1 200 runs, all pass; `Sync` runs recovered 23 / 4 / 6 times at `A + 1` (reference / LSM /
   column-primary), the 50 % runs lost an `Async` suffix 129 / 95 / 99 times and recovered
   torn groups 10 / 4 / 5 times.
+- **Review of items 8c and 8d.** (50) `testing::content_fallbacks(report, recovered)` takes
+  the manifest a recovery started from (`testing::recovered_manifest`, read before `open`:
+  the manifest and the tables of the checkpoint state's projections). A rebuild for
+  `PATCH_IN_DERIVED_REPLAY` is left out only for a projection whose reason names a record
+  ("replay error (record at T)") in its derived-only range, above its own `replay_from` and at
+  most its table's; without a manifest (`process_kill.rs`, `recovery_v2.rs`,
+  `persisted_crash.rs`, whose workloads do not patch) every such rebuild is a fallback. The
+  crash loop counts acknowledged `items` patches and `lines` inserts and patches
+  (`CrashStats::item_patches`, `line_inserts`, `line_patches`), and its two pinned loops assert
+  them, `lines_checked` and `patch_rebuilds ≥ 1`. The `lines` check compares a prefix range's
+  rows, not its length, and a line patch picks any inserted order (not one of the first 8);
+  that moved the pins, searched again (`release-checked`): `crash_loop_recovers_every_time`
+  28 → 29, `SEED_LSM` 543 → 564, async pins reference 3 → 32, reference preallocated 6 → 11,
+  LSM 0 → 31, LSM preallocated 8 → 21; the `Pinned` doc now names the `release-checked`
+  search and `PIN_LSM`'s fragility. `update_columns_reads_once_per_call` runs on all three
+  storages (an LSM or column-primary read is one root load, the `Lsm` lock class). A faulty
+  `RowLookup` that returns a version without its row makes a patch "patch whose base row the
+  lookup did not return" (`state.rs` test). The 8c tests assert where their patches lie:
+  above both replay points, or in `(rep_from, table_from]`, the rebuild's record included.
 
 ## Review log
 
@@ -1299,6 +1318,13 @@ the work item becomes `Reviewed`.
 | 8–9 | review (3, low) | `recovery.rs:297`: `expect` on the patch's base row panics in recovery | A row-level rule instead ("patch whose base row the lookup did not return"); note 48 |
 | 8–9 | review (4, low) | `recovery.rs:254`: a patch of an insert-only table's row is reported as "update or delete" | "patch of a row of an insert-only table"; note 48 |
 | 8–9 | review (gaps a–d) | Reopen after patches across `ADD`/`DROP`; hand-built bad patches on LSM tables under both policies; patches against deletes; the one-read work-bound test | `patches_across_schema_changes` adds a `DROP` and a reopen; `lsm_replay_checks_patch_bases_under_both_policies` (`recovery_v2.rs`, LSM and column-primary); `patches_conflict_with_deletes` (`patch.rs`); `update_columns_reads_once_per_call` (item 8c); note 48 |
+| 8c–8d | review (M1) | `testing.rs:970`: the `PATCH_IN_DERIVED_REPLAY` exemption matches only the reason's text, for any representation and every caller | `content_fallbacks(report, recovered)`: exempt only a projection whose record lies above its `replay_from` and at most its table's in the recovered manifest; callers without one exempt nothing; tested both ways in `derived_only_patches_keep_the_index_and_rebuild_the_projection`; note 50 |
+| 8c–8d | review (M2) | The crash loop never asserts its new paths ran | `CrashStats::item_patches`, `line_inserts`, `line_patches`; both pinned loops assert them, `lines_checked` and `patch_rebuilds ≥ 1`; note 50 |
+| 8c–8d | review (L3) | `crash_loop.rs:150`: the `Pinned` doc says debug-build search | `release-checked` search named; `PIN_LSM`'s fragility noted; note 50 |
+| 8c–8d | review (L4) | `crash.rs:489` compares only the prefix range's count; `crash.rs:887` patches only the first 8 orders | Rows compared; any inserted order; pins searched again; note 50 |
+| 8c–8d | review (L5) | `work_bound.rs:775` covers reference storage only | All three storages; note 50 |
+| 8c–8d | review (L6) | `recovery.rs:303` rule untested | `a_patch_whose_lookup_returns_no_base_row_is_a_violation` (`state.rs`, a faulty `RowLookup`); note 50 |
+| 8c–8d | review (L7) | The 8c tests do not assert where their patches lie | `rep_from, table_from < T` and `rep_from < T ≤ table_from` (the rebuild's record parsed); note 50 |
 
 ## Retro
 

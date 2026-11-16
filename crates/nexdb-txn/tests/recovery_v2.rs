@@ -1334,7 +1334,7 @@ fn derived_builder(records: Vec<Record>) -> FixtureBuilder {
 /// The reasons criterion 5 never allows (a fallback that could hide a crash bug; "file read
 /// error" and "replay error" since the code review of item 6, L2 and L3).
 fn assert_no_content_fallback(e: &Engine, what: &str) {
-    let fallbacks = nexdb_txn::testing::content_fallbacks(e.recovery_report());
+    let fallbacks = nexdb_txn::testing::content_fallbacks(e.recovery_report(), None);
     assert!(fallbacks.is_empty(), "{what}: rebuilt: {fallbacks:?}");
 }
 
