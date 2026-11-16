@@ -6,7 +6,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use crate::error::{Error, Result};
-use crate::schema::DataType;
+use crate::types::{Date, Decimal, TimestampMicros, TypeKind};
 
 /// The canonical NaN produced by [`F64::new`].
 pub const CANONICAL_NAN_BITS: u64 = 0x7ff8_0000_0000_0000;
@@ -104,9 +104,12 @@ impl fmt::Debug for Json {
 ///
 /// `Eq`, `Ord` and `Hash` form a **total, internal** order used for keys, grouping and
 /// deterministic iteration: `Null` sorts first, values of different types order by variant
-/// (`Null < Bool < Int64 < Float64 < Text < Json`), and `Text`/`Json` compare by bytes. Queries
-/// never observe the cross-type order, because there are no implicit casts. SQL comparison
-/// semantics are [`Value::sql_eq`] and [`Value::sql_cmp`].
+/// (`Null < Bool < Int64 < Float64 < Text < Json < Decimal < Date < Timestamp`), and
+/// `Text`/`Json` compare by bytes. Within one type the order is numeric (decimals of one scale
+/// by their units, ADR 0026 decision 1). Queries never observe the cross-type order, because
+/// there are no implicit casts. SQL comparison semantics are [`Value::sql_eq`] and
+/// [`Value::sql_cmp`]. Everything else type-specific is in [`crate::types`] (ADR 0026
+/// decision 3).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Value {
     /// SQL NULL.
@@ -121,6 +124,12 @@ pub enum Value {
     Text(Arc<str>),
     /// Normalized JSON.
     Json(Json),
+    /// An exact decimal (ADR 0026).
+    Decimal(Decimal),
+    /// A date (ADR 0026).
+    Date(Date),
+    /// A timestamp in microseconds (ADR 0026).
+    Timestamp(TimestampMicros),
 }
 
 impl Value {
@@ -134,15 +143,28 @@ impl Value {
         Self::Text(Arc::from(s))
     }
 
-    /// Returns the value's type, or `None` for `Null`.
-    pub fn data_type(&self) -> Option<DataType> {
-        match self {
-            Self::Null => None,
-            Self::Bool(_) => Some(DataType::Bool),
-            Self::Int64(_) => Some(DataType::Int64),
-            Self::Float64(_) => Some(DataType::Float64),
-            Self::Text(_) => Some(DataType::Text),
-            Self::Json(_) => Some(DataType::Json),
+    /// The kind of a non-NULL value (`None` for NULL). A value has no full
+    /// [`crate::DataType`]: a decimal's precision belongs to its column (ADR 0026 decision 3).
+    pub fn kind(&self) -> Option<TypeKind> {
+        Some(match self {
+            Self::Null => return None,
+            Self::Bool(_) => TypeKind::Bool,
+            Self::Int64(_) => TypeKind::Int64,
+            Self::Float64(_) => TypeKind::Float64,
+            Self::Text(_) => TypeKind::Text,
+            Self::Json(_) => TypeKind::Json,
+            Self::Decimal(_) => TypeKind::Decimal,
+            Self::Date(_) => TypeKind::Date,
+            Self::Timestamp(_) => TypeKind::Timestamp,
+        })
+    }
+
+    /// Whether two non-NULL values have the same logical type: the same kind and, for
+    /// decimals, the same scale.
+    pub fn same_type(&self, other: &Value) -> bool {
+        match (self, other) {
+            (Self::Decimal(a), Self::Decimal(b)) => a.scale() == b.scale(),
+            _ => self.kind().is_some() && self.kind() == other.kind(),
         }
     }
 
@@ -162,13 +184,14 @@ impl Value {
     ///
     /// Panics if both sides are non-NULL and of different types.
     pub fn sql_cmp(&self, other: &Self) -> Option<Ordering> {
-        match (self.data_type(), other.data_type()) {
-            (None, _) | (_, None) => None,
-            (Some(a), Some(b)) => {
-                assert_eq!(a, b, "SQL comparison of different types");
-                Some(self.cmp(other))
-            }
+        if matches!(self, Self::Null) || matches!(other, Self::Null) {
+            return None;
         }
+        assert!(
+            self.same_type(other),
+            "SQL comparison of different types: {self:?}, {other:?}"
+        );
+        Some(self.cmp(other))
     }
 }
 

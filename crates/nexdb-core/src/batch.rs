@@ -115,6 +115,9 @@ impl Column {
             DataType::Bool => ColumnVec::Bool(Vec::new()),
             DataType::Text => ColumnVec::Text(Vec::new()),
             DataType::Json => ColumnVec::Json(Vec::new()),
+            DataType::Decimal { .. } | DataType::Date | DataType::Timestamp => unreachable!(
+                "phase-22/5: Decimal, Date and Timestamp columns are refused by the schema gate"
+            ),
         };
         Self {
             data,
@@ -130,6 +133,9 @@ impl Column {
             DataType::Bool => ColumnVec::Bool(Vec::with_capacity(n)),
             DataType::Text => ColumnVec::Text(Vec::with_capacity(n)),
             DataType::Json => ColumnVec::Json(Vec::with_capacity(n)),
+            DataType::Decimal { .. } | DataType::Date | DataType::Timestamp => unreachable!(
+                "phase-22/5: Decimal, Date and Timestamp columns are refused by the schema gate"
+            ),
         };
         Self {
             data,
@@ -411,7 +417,7 @@ impl ValueRange {
     pub fn validate(&self, data_type: DataType) -> Result<()> {
         for bound in [&self.lower, &self.upper] {
             if let Bound::Included(v) | Bound::Excluded(v) = bound
-                && v.data_type() != Some(data_type)
+                && !data_type.admits(v)
             {
                 return Err(Error::TypeMismatch {
                     column: self.column,

@@ -59,6 +59,9 @@ fn value_of(t: DataType, wide: bool) -> BoxedStrategy<Value> {
         ]
         .prop_map(|s| Value::Json(Json::parse(&s).expect("json")))
         .boxed(),
+        DataType::Decimal { .. } | DataType::Date | DataType::Timestamp => unreachable!(
+            "phase-22/5: Decimal, Date and Timestamp columns are refused by the schema gate"
+        ),
     }
 }
 

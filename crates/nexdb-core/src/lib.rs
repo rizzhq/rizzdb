@@ -7,6 +7,7 @@ pub mod ids;
 pub mod query;
 pub mod range;
 pub mod schema;
+pub mod types;
 pub mod value;
 
 pub use batch::{Batch, Column, ColumnVec, Dict, ResultBatch, ValueRange};
@@ -18,7 +19,8 @@ pub use ids::{
 };
 pub use range::KeyRange;
 pub use schema::{
-    ColumnDef, DataType, Evolution, IndexDef, ProjectionDef, Row, SchemaChange, TableDef,
-    TableDefInput, TableStorage,
+    ColumnDef, Evolution, IndexDef, ProjectionDef, Row, SchemaChange, TableDef, TableDefInput,
+    TableStorage,
 };
+pub use types::{DataType, Date, Decimal, Physical, PhysicalType, TimestampMicros, TypeKind};
 pub use value::{F64, Json, Value};

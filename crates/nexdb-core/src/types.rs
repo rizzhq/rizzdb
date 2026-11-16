@@ -1,0 +1,1052 @@
+//! Data types and everything type-specific (ADR 0026: the one type-dispatch point).
+//!
+//! `DataType`, its physical mapping, the checks of values against a type, the type predicates,
+//! the aggregate result types and finishers, and parsing and display of the three Phase 22
+//! types (`Decimal`, `Date`, `Timestamp`). Every other module dispatches on [`PhysicalType`]
+//! (or [`Physical`]) or calls these functions; outside this file and `value.rs` (the `Value`
+//! definition) no non-test code names a `Decimal`, `Date` or `Timestamp` variant (ADR 0026
+//! decision 3, `scripts/check-disallowed.sh`).
+
+use std::fmt;
+
+use crate::error::{Error, Result};
+use crate::value::{F64, Json, Value};
+
+/// The largest precision of a [`DataType::Decimal`] (an `i64` holds 18 decimal digits).
+pub const MAX_DECIMAL_PRECISION: u8 = 18;
+
+/// `10^p` for `p` in `0..=18`.
+const POW10: [i64; 19] = {
+    let mut t = [1i64; 19];
+    let mut i = 1;
+    while i < 19 {
+        t[i] = t[i - 1] * 10;
+        i += 1;
+    }
+    t
+};
+
+/// The largest magnitude of a decimal of `precision` digits: `10^precision − 1`.
+const fn max_units(precision: u8) -> i64 {
+    POW10[precision as usize] - 1
+}
+
+/// Column data types (ADR 0010; ADR 0026 adds `Decimal`, `Date` and `Timestamp`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DataType {
+    /// 64-bit signed integer.
+    Int64,
+    /// 64-bit float, canonicalized.
+    Float64,
+    /// Boolean.
+    Bool,
+    /// UTF-8 text.
+    Text,
+    /// Normalized JSON.
+    Json,
+    /// An exact decimal `units × 10^-scale` with at most `precision` digits
+    /// (`1 ≤ precision ≤ 18`, `scale ≤ precision`); built with [`DataType::decimal`].
+    Decimal {
+        /// Total number of decimal digits.
+        precision: u8,
+        /// Digits after the decimal point.
+        scale: u8,
+    },
+    /// A day of the proleptic Gregorian calendar, 0001-01-01 to 9999-12-31.
+    Date,
+    /// Microseconds since 1970-01-01T00:00:00 without a time zone, over [`DataType::Date`]'s
+    /// range.
+    Timestamp,
+}
+
+/// The physical type of a data type (ADR 0026 decision 2): what storage, kernels and the key
+/// encoding dispatch on. Physical order equals logical order for every data type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PhysicalType {
+    /// `i64`: `Int64`, `Decimal` (units), `Date` (days), `Timestamp` (microseconds).
+    I64,
+    /// Canonical `f64`.
+    F64,
+    /// Boolean.
+    Bool,
+    /// UTF-8 text.
+    Text,
+    /// Normalized JSON.
+    Json,
+}
+
+/// A data type without its parameters ([`Value::kind`], [`DataType::kind`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TypeKind {
+    /// [`DataType::Int64`].
+    Int64,
+    /// [`DataType::Float64`].
+    Float64,
+    /// [`DataType::Bool`].
+    Bool,
+    /// [`DataType::Text`].
+    Text,
+    /// [`DataType::Json`].
+    Json,
+    /// [`DataType::Decimal`] of any precision and scale.
+    Decimal,
+    /// [`DataType::Date`].
+    Date,
+    /// [`DataType::Timestamp`].
+    Timestamp,
+}
+
+/// A borrowed physical value ([`Value::physical`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Physical<'a> {
+    /// NULL.
+    Null,
+    /// The integer of an [`PhysicalType::I64`] type.
+    I64(i64),
+    /// A float.
+    F64(F64),
+    /// A boolean.
+    Bool(bool),
+    /// Text.
+    Text(&'a str),
+    /// JSON.
+    Json(&'a Json),
+}
+
+/// An exact decimal value: `units × 10^-scale`, at most 18 digits (ADR 0026 decision 1).
+///
+/// The field order makes the derived order compare the scale first, then the units: values of
+/// one scale (one column) order numerically.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Decimal {
+    scale: u8,
+    units: i64,
+}
+
+/// A date: days since 1970-01-01 (proleptic Gregorian), 0001-01-01 to 9999-12-31.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Date(i32);
+
+/// A timestamp: microseconds since 1970-01-01T00:00:00 (no time zone), over [`Date`]'s range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TimestampMicros(i64);
+
+fn invalid_value(message: impl Into<String>) -> Error {
+    Error::InvalidValue {
+        message: message.into(),
+    }
+}
+
+/// Days from 1970-01-01 to `y-m-d` (Howard Hinnant's `days_from_civil`; any month and day in
+/// range).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// The civil date of `z` days from 1970-01-01 (Hinnant's `civil_from_days`).
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    (
+        y,
+        u32::try_from(m).expect("month in 1..=12"),
+        u32::try_from(d).expect("day in 1..=31"),
+    )
+}
+
+fn is_leap(y: i64) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
+}
+
+fn days_in_month(y: i64, m: u32) -> u32 {
+    match m {
+        2 if is_leap(y) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+const MICROS_PER_DAY: i64 = 86_400_000_000;
+
+impl Decimal {
+    /// The decimal `units × 10^-scale`.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidValue` for a scale above 18 or more than 18 digits.
+    pub fn new(units: i64, scale: u8) -> Result<Decimal> {
+        if scale > MAX_DECIMAL_PRECISION {
+            return Err(invalid_value(format!("decimal scale {scale} above 18")));
+        }
+        if units.unsigned_abs() > max_units(MAX_DECIMAL_PRECISION).unsigned_abs() {
+            return Err(invalid_value(format!(
+                "decimal units {units} above 18 digits"
+            )));
+        }
+        Ok(Decimal { scale, units })
+    }
+
+    /// The integer `units` of `units × 10^-scale`.
+    pub fn units(self) -> i64 {
+        self.units
+    }
+
+    /// The scale.
+    pub fn scale(self) -> u8 {
+        self.scale
+    }
+
+    /// Parses `[-+][digits][.digits]` at `scale` (at least one digit, and digits after a
+    /// point): at most `scale` fraction digits (padded with zeros, never rounded) and at most 18
+    /// digits in all.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidValue` for any other text, too many fraction digits or too many digits.
+    pub fn parse(text: &str, scale: u8) -> Result<Decimal> {
+        let bad = || invalid_value(format!("{text:?} is not a decimal at scale {scale}"));
+        if scale > MAX_DECIMAL_PRECISION {
+            return Err(bad());
+        }
+        let (negative, rest) = match text.as_bytes().first() {
+            Some(b'-') => (true, &text[1..]),
+            Some(b'+') => (false, &text[1..]),
+            _ => (false, text),
+        };
+        let (int, frac) = rest.split_once('.').unwrap_or((rest, ""));
+        let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+        if int.is_empty() && frac.is_empty()
+            || !digits(int)
+            || !digits(frac)
+            || rest.contains('.') && frac.is_empty()
+            || frac.len() > usize::from(scale)
+        {
+            return Err(bad());
+        }
+        let mut units: i64 = 0;
+        let padded = frac
+            .bytes()
+            .chain(std::iter::repeat(b'0'))
+            .take(usize::from(scale));
+        for b in int.bytes().chain(padded) {
+            units = units
+                .checked_mul(10)
+                .and_then(|u| u.checked_add(i64::from(b - b'0')))
+                .filter(|u| *u <= max_units(MAX_DECIMAL_PRECISION))
+                .ok_or_else(bad)?;
+        }
+        Decimal::new(if negative { -units } else { units }, scale)
+    }
+
+    /// The sum of two decimals of one scale; `None` for different scales or more than 18 digits
+    /// (used only by `SUM`, ADR 0026 decision 5).
+    pub fn checked_add(self, o: Decimal) -> Option<Decimal> {
+        if self.scale != o.scale {
+            return None;
+        }
+        Decimal::new(self.units.checked_add(o.units)?, self.scale).ok()
+    }
+}
+
+impl fmt::Display for Decimal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let sign = if self.units < 0 { "-" } else { "" };
+        let abs = self.units.unsigned_abs();
+        if self.scale == 0 {
+            return write!(f, "{sign}{abs}");
+        }
+        let div = POW10[usize::from(self.scale)].unsigned_abs();
+        let width = usize::from(self.scale);
+        write!(f, "{sign}{}.{:0width$}", abs / div, abs % div)
+    }
+}
+
+impl Date {
+    /// The first valid date, 0001-01-01.
+    pub const MIN: Date = Date(-719_162);
+    /// The last valid date, 9999-12-31.
+    pub const MAX: Date = Date(2_932_896);
+
+    /// The date `days` after 1970-01-01.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidValue` outside 0001-01-01..=9999-12-31.
+    pub fn from_days(days: i32) -> Result<Date> {
+        if (Self::MIN.0..=Self::MAX.0).contains(&days) {
+            Ok(Date(days))
+        } else {
+            Err(invalid_value(format!("date {days} days out of range")))
+        }
+    }
+
+    /// The civil date `y-m-d`.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidValue` for a year outside 1..=9999 or a month or day that does not exist.
+    pub fn from_ymd(y: i32, m: u32, d: u32) -> Result<Date> {
+        let y64 = i64::from(y);
+        if !(1..=9999).contains(&y) || !(1..=12).contains(&m) || d == 0 || d > days_in_month(y64, m)
+        {
+            return Err(invalid_value(format!("{y:04}-{m:02}-{d:02} is not a date")));
+        }
+        let days = days_from_civil(y64, i64::from(m), i64::from(d));
+        Date::from_days(i32::try_from(days).expect("in range"))
+    }
+
+    /// Days since 1970-01-01.
+    pub fn days(self) -> i32 {
+        self.0
+    }
+
+    /// The civil year, month and day.
+    pub fn ymd(self) -> (i32, u32, u32) {
+        let (y, m, d) = civil_from_days(i64::from(self.0));
+        (i32::try_from(y).expect("year in 1..=9999"), m, d)
+    }
+
+    /// Parses `YYYY-MM-DD`.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidValue` for any other text or a date that does not exist.
+    pub fn parse(text: &str) -> Result<Date> {
+        let bad = || invalid_value(format!("{text:?} is not a date (YYYY-MM-DD)"));
+        let b = text.as_bytes();
+        if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+            return Err(bad());
+        }
+        let num = |s: &str| -> Result<u32> {
+            if s.bytes().all(|c| c.is_ascii_digit()) {
+                s.parse().map_err(|_| bad())
+            } else {
+                Err(bad())
+            }
+        };
+        let y = i32::try_from(num(&text[..4])?).map_err(|_| bad())?;
+        Date::from_ymd(y, num(&text[5..7])?, num(&text[8..10])?)
+    }
+}
+
+impl fmt::Display for Date {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (y, m, d) = self.ymd();
+        write!(f, "{y:04}-{m:02}-{d:02}")
+    }
+}
+
+impl TimestampMicros {
+    /// The first valid timestamp, 0001-01-01T00:00:00.
+    pub const MIN: TimestampMicros = TimestampMicros(-719_162 * MICROS_PER_DAY);
+    /// The last valid timestamp, 9999-12-31T23:59:59.999999.
+    pub const MAX: TimestampMicros = TimestampMicros(2_932_897 * MICROS_PER_DAY - 1);
+
+    /// The timestamp `micros` after 1970-01-01T00:00:00.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidValue` outside [`TimestampMicros::MIN`]..=[`TimestampMicros::MAX`].
+    pub fn from_micros(micros: i64) -> Result<TimestampMicros> {
+        if (Self::MIN.0..=Self::MAX.0).contains(&micros) {
+            Ok(TimestampMicros(micros))
+        } else {
+            Err(invalid_value(format!("timestamp {micros} µs out of range")))
+        }
+    }
+
+    /// Microseconds since 1970-01-01T00:00:00.
+    pub fn micros(self) -> i64 {
+        self.0
+    }
+
+    /// Parses `YYYY-MM-DDTHH:MM:SS` with an optional fraction of 1 to 6 digits.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidValue` for any other text or a time that does not exist.
+    pub fn parse(text: &str) -> Result<TimestampMicros> {
+        let bad = || {
+            invalid_value(format!(
+                "{text:?} is not a timestamp (YYYY-MM-DDTHH:MM:SS[.ffffff])"
+            ))
+        };
+        let (date, time) = text.split_once('T').ok_or_else(bad)?;
+        let date = Date::parse(date).map_err(|_| bad())?;
+        let (hms, frac) = time.split_once('.').unwrap_or((time, ""));
+        let b = hms.as_bytes();
+        if b.len() != 8 || b[2] != b':' || b[5] != b':' {
+            return Err(bad());
+        }
+        let num = |s: &str| -> Result<i64> {
+            if !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit()) {
+                s.parse().map_err(|_| bad())
+            } else {
+                Err(bad())
+            }
+        };
+        let (h, mi, s) = (num(&hms[..2])?, num(&hms[3..5])?, num(&hms[6..8])?);
+        if h > 23 || mi > 59 || s > 59 || time.contains('.') && !(1..=6).contains(&frac.len()) {
+            return Err(bad());
+        }
+        let us = if frac.is_empty() {
+            0
+        } else {
+            num(frac)? * POW10[6 - frac.len()]
+        };
+        let micros =
+            i64::from(date.days()) * MICROS_PER_DAY + ((h * 60 + mi) * 60 + s) * 1_000_000 + us;
+        TimestampMicros::from_micros(micros)
+    }
+}
+
+impl fmt::Display for TimestampMicros {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let days = self.0.div_euclid(MICROS_PER_DAY);
+        let of_day = self.0.rem_euclid(MICROS_PER_DAY);
+        let date = Date(i32::try_from(days).expect("in range"));
+        let (secs, us) = (of_day / 1_000_000, of_day % 1_000_000);
+        write!(
+            f,
+            "{date}T{:02}:{:02}:{:02}",
+            secs / 3600,
+            secs / 60 % 60,
+            secs % 60
+        )?;
+        if us != 0 {
+            write!(f, ".{us:06}")?;
+        }
+        Ok(())
+    }
+}
+
+impl DataType {
+    /// The physical type (ADR 0026 decision 2).
+    pub const fn physical(self) -> PhysicalType {
+        match self {
+            DataType::Int64 | DataType::Decimal { .. } | DataType::Date | DataType::Timestamp => {
+                PhysicalType::I64
+            }
+            DataType::Float64 => PhysicalType::F64,
+            DataType::Bool => PhysicalType::Bool,
+            DataType::Text => PhysicalType::Text,
+            DataType::Json => PhysicalType::Json,
+        }
+    }
+
+    /// The type without its parameters.
+    pub const fn kind(self) -> TypeKind {
+        match self {
+            DataType::Int64 => TypeKind::Int64,
+            DataType::Float64 => TypeKind::Float64,
+            DataType::Bool => TypeKind::Bool,
+            DataType::Text => TypeKind::Text,
+            DataType::Json => TypeKind::Json,
+            DataType::Decimal { .. } => TypeKind::Decimal,
+            DataType::Date => TypeKind::Date,
+            DataType::Timestamp => TypeKind::Timestamp,
+        }
+    }
+
+    /// The decimal type of `precision` digits, `scale` of them after the point.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidSchema` unless `1 ≤ precision ≤ 18` and `scale ≤ precision`.
+    pub fn decimal(precision: u8, scale: u8) -> Result<DataType> {
+        if !(1..=MAX_DECIMAL_PRECISION).contains(&precision) || scale > precision {
+            return Err(Error::InvalidSchema {
+                message: format!("Decimal({precision}, {scale}): needs 1 ≤ p ≤ 18 and s ≤ p"),
+            });
+        }
+        Ok(DataType::Decimal { precision, scale })
+    }
+
+    /// Whether the type's parameters are valid (a decoded or user-built `Decimal` has
+    /// `1 ≤ precision ≤ 18` and `scale ≤ precision`; the other types have none).
+    pub fn is_valid(self) -> bool {
+        match self {
+            DataType::Decimal { precision, scale } => DataType::decimal(precision, scale).is_ok(),
+            _ => true,
+        }
+    }
+
+    /// Whether a non-NULL `v` is a value of this type: same kind, for decimals the column's
+    /// scale and at most its precision in digits (dates and timestamps are range-checked at
+    /// construction). NULL: `false` (nullability is the column's rule).
+    pub fn admits(self, v: &Value) -> bool {
+        match (self, v) {
+            (DataType::Int64, Value::Int64(_))
+            | (DataType::Float64, Value::Float64(_))
+            | (DataType::Bool, Value::Bool(_))
+            | (DataType::Text, Value::Text(_))
+            | (DataType::Json, Value::Json(_))
+            | (DataType::Date, Value::Date(_))
+            | (DataType::Timestamp, Value::Timestamp(_)) => true,
+            (DataType::Decimal { precision, scale }, Value::Decimal(d)) => {
+                d.scale == scale && d.units.unsigned_abs() <= max_units(precision).unsigned_abs()
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the type can be a primary-key column (ADR 0025): `Int64`, `Bool`, `Text`,
+    /// `Decimal`, `Date`, `Timestamp`.
+    pub fn is_key_type(self) -> bool {
+        !matches!(self, DataType::Float64 | DataType::Json)
+    }
+
+    /// Whether the type can be a bitmap-index column: the key types.
+    pub fn is_index_type(self) -> bool {
+        self.is_key_type()
+    }
+
+    /// Whether a resident projection accepts the type: the five P0 types (ADR 0026 decision
+    /// 6).
+    pub fn is_projectable(self) -> bool {
+        matches!(
+            self,
+            DataType::Int64 | DataType::Float64 | DataType::Bool | DataType::Text | DataType::Json
+        )
+    }
+
+    /// Whether values of the type have an order queries may use (`<`, `ORDER BY`, `MIN`):
+    /// every type but `Json`.
+    pub fn is_orderable(self) -> bool {
+        self != DataType::Json
+    }
+
+    /// Whether values of `a` and `b` may be compared when a query is built: same kind and,
+    /// for decimals, the same scale (precision is irrelevant to comparison).
+    pub fn comparable(a: DataType, b: DataType) -> bool {
+        match (a, b) {
+            (DataType::Decimal { scale: x, .. }, DataType::Decimal { scale: y, .. }) => x == y,
+            _ => a.kind() == b.kind(),
+        }
+    }
+
+    /// The binding type of a literal (`None` for NULL): its kind's type, a decimal as
+    /// `Decimal(18, its scale)`. Only for binding, never for a column check.
+    pub fn of_literal(v: &Value) -> Option<DataType> {
+        Some(match v {
+            Value::Null => return None,
+            Value::Bool(_) => DataType::Bool,
+            Value::Int64(_) => DataType::Int64,
+            Value::Float64(_) => DataType::Float64,
+            Value::Text(_) => DataType::Text,
+            Value::Json(_) => DataType::Json,
+            Value::Decimal(d) => DataType::Decimal {
+                precision: MAX_DECIMAL_PRECISION,
+                scale: d.scale,
+            },
+            Value::Date(_) => DataType::Date,
+            Value::Timestamp(_) => DataType::Timestamp,
+        })
+    }
+
+    /// The result type of `SUM` over the type: `Int64` → `Int64`, `Float64` → `Float64`,
+    /// `Decimal(_, s)` → `Decimal(18, s)`; `None` where `SUM` is rejected.
+    pub fn sum_type(self) -> Option<DataType> {
+        match self {
+            DataType::Int64 | DataType::Float64 => Some(self),
+            DataType::Decimal { scale, .. } => Some(DataType::Decimal {
+                precision: MAX_DECIMAL_PRECISION,
+                scale,
+            }),
+            _ => None,
+        }
+    }
+
+    /// The result type of `AVG` over the type: `Float64` for `Int64`, `Float64` and
+    /// `Decimal`; `None` where `AVG` is rejected.
+    pub fn avg_type(self) -> Option<DataType> {
+        match self {
+            DataType::Int64 | DataType::Float64 | DataType::Decimal { .. } => {
+                Some(DataType::Float64)
+            }
+            _ => None,
+        }
+    }
+
+    /// The `SUM` result from the exact `i128` sum of the physical integers of a column of this
+    /// type (`Int64`: fits `i64`; `Decimal(_, s)`: at most 18 digits, as `Decimal(18, s)`).
+    ///
+    /// # Errors
+    ///
+    /// `NumericOverflow` beyond the result type; `InvalidQuery` for a type whose `SUM` is not
+    /// an integer sum.
+    pub fn sum_finish(self, sum: i128) -> Result<Value> {
+        match self {
+            DataType::Int64 => i64::try_from(sum)
+                .map(Value::Int64)
+                .map_err(|_| Error::NumericOverflow),
+            DataType::Decimal { scale, .. } => i64::try_from(sum)
+                .ok()
+                .and_then(|units| Decimal::new(units, scale).ok())
+                .map(Value::Decimal)
+                .ok_or(Error::NumericOverflow),
+            t => Err(Error::InvalidQuery {
+                message: format!("SUM({t:?}) has no integer sum"),
+            }),
+        }
+    }
+
+    /// The `AVG` result (`Float64`) from the exact `i128` sum and the count: one conversion of
+    /// the sum, divided by `count` and, for `Decimal(_, s)`, by `10^s`.
+    pub fn avg_finish(self, sum: i128, count: u64) -> f64 {
+        #[allow(clippy::cast_precision_loss)]
+        let avg = sum as f64 / count as f64;
+        match self {
+            DataType::Decimal { scale, .. } => {
+                #[allow(clippy::cast_precision_loss)]
+                let div = POW10[usize::from(scale)] as f64;
+                avg / div
+            }
+            _ => avg,
+        }
+    }
+
+    /// Parses `text` as a value of this type: `Int64` and `Float64` as Rust parses them,
+    /// `true`/`false`, text as is, JSON normalized, decimals as [`Decimal::parse`] at the
+    /// type's scale and within its precision (`"12.50"`), dates `YYYY-MM-DD`, timestamps
+    /// `YYYY-MM-DDTHH:MM:SS[.ffffff]`.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidValue` (`InvalidJson` for JSON) for text that is not a value of the type.
+    pub fn parse_value(self, text: &str) -> Result<Value> {
+        let bad = || invalid_value(format!("{text:?} is not a {self:?}"));
+        Ok(match self {
+            DataType::Int64 => Value::Int64(text.parse().map_err(|_| bad())?),
+            DataType::Float64 => Value::float(text.parse().map_err(|_| bad())?),
+            DataType::Bool => match text {
+                "true" => Value::Bool(true),
+                "false" => Value::Bool(false),
+                _ => return Err(bad()),
+            },
+            DataType::Text => Value::text(text),
+            DataType::Json => Value::Json(Json::parse(text)?),
+            DataType::Decimal { scale, .. } => {
+                let v = Value::Decimal(Decimal::parse(text, scale)?);
+                if !self.admits(&v) {
+                    return Err(bad());
+                }
+                v
+            }
+            DataType::Date => Value::Date(Date::parse(text)?),
+            DataType::Timestamp => Value::Timestamp(TimestampMicros::parse(text)?),
+        })
+    }
+}
+
+impl Value {
+    /// The borrowed physical value (ADR 0026 decision 2).
+    pub fn physical(&self) -> Physical<'_> {
+        match self {
+            Value::Null => Physical::Null,
+            Value::Bool(b) => Physical::Bool(*b),
+            Value::Int64(n) => Physical::I64(*n),
+            Value::Float64(x) => Physical::F64(*x),
+            Value::Text(s) => Physical::Text(s),
+            Value::Json(j) => Physical::Json(j),
+            Value::Decimal(d) => Physical::I64(d.units),
+            Value::Date(d) => Physical::I64(i64::from(d.0)),
+            Value::Timestamp(t) => Physical::I64(t.0),
+        }
+    }
+
+    /// The value of type `t` whose physical value is `p` (`Physical::Null` gives `Null`).
+    ///
+    /// # Panics
+    ///
+    /// Debug builds panic if `p` is not of `t`'s physical type or out of `t`'s range (the
+    /// caller read it from storage of that type); release builds clamp nothing and build the
+    /// value as is.
+    pub fn from_physical(t: DataType, p: Physical<'_>) -> Value {
+        match (t, p) {
+            (_, Physical::Null) => Value::Null,
+            (DataType::Int64, Physical::I64(n)) => Value::Int64(n),
+            (DataType::Decimal { scale, .. }, Physical::I64(units)) => {
+                debug_assert!(Decimal::new(units, scale).is_ok(), "decimal in range");
+                Value::Decimal(Decimal { scale, units })
+            }
+            (DataType::Date, Physical::I64(days)) => {
+                debug_assert!(
+                    i32::try_from(days).is_ok_and(|d| Date::from_days(d).is_ok()),
+                    "date in range"
+                );
+                #[allow(clippy::cast_possible_truncation)]
+                Value::Date(Date(days as i32))
+            }
+            (DataType::Timestamp, Physical::I64(us)) => {
+                debug_assert!(
+                    TimestampMicros::from_micros(us).is_ok(),
+                    "timestamp in range"
+                );
+                Value::Timestamp(TimestampMicros(us))
+            }
+            (DataType::Float64, Physical::F64(x)) => Value::Float64(x),
+            (DataType::Bool, Physical::Bool(b)) => Value::Bool(b),
+            (DataType::Text, Physical::Text(s)) => Value::text(s),
+            (DataType::Json, Physical::Json(j)) => Value::Json(j.clone()),
+            (t, p) => panic!("{p:?} is not a physical value of {t:?}"),
+        }
+    }
+
+    /// The decimal value `units × 10^-scale`.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidValue` above 18 digits or for a scale above 18.
+    pub fn decimal(units: i64, scale: u8) -> Result<Value> {
+        Decimal::new(units, scale).map(Value::Decimal)
+    }
+
+    /// The date value `y-m-d`.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidValue` for a date that does not exist or is out of range.
+    pub fn date_ymd(y: i32, m: u32, d: u32) -> Result<Value> {
+        Date::from_ymd(y, m, d).map(Value::Date)
+    }
+
+    /// The date value `days` after 1970-01-01.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidValue` out of range.
+    pub fn date_days(days: i32) -> Result<Value> {
+        Date::from_days(days).map(Value::Date)
+    }
+
+    /// The timestamp value `us` microseconds after 1970-01-01T00:00:00.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidValue` out of range.
+    pub fn timestamp_micros(us: i64) -> Result<Value> {
+        TimestampMicros::from_micros(us).map(Value::Timestamp)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn dec(p: u8, s: u8) -> DataType {
+        DataType::decimal(p, s).unwrap()
+    }
+
+    #[test]
+    fn decimal_type_bounds() {
+        assert!(DataType::decimal(0, 0).is_err());
+        assert!(DataType::decimal(19, 0).is_err());
+        assert!(DataType::decimal(4, 5).is_err());
+        assert_eq!(
+            dec(18, 18),
+            DataType::Decimal {
+                precision: 18,
+                scale: 18
+            }
+        );
+        assert!(
+            !DataType::Decimal {
+                precision: 3,
+                scale: 4
+            }
+            .is_valid()
+        );
+        assert!(DataType::Date.is_valid() && dec(1, 0).is_valid());
+    }
+
+    #[test]
+    fn admits_boundaries() {
+        let t = dec(4, 2);
+        assert!(t.admits(&Value::decimal(9_999, 2).unwrap()));
+        assert!(t.admits(&Value::decimal(-9_999, 2).unwrap()));
+        assert!(!t.admits(&Value::decimal(10_000, 2).unwrap()));
+        assert!(!t.admits(&Value::decimal(-10_000, 2).unwrap()));
+        assert!(!t.admits(&Value::decimal(1, 3).unwrap()), "scale mismatch");
+        assert!(!t.admits(&Value::Int64(1)));
+        assert!(!t.admits(&Value::Null));
+        let max = max_units(18);
+        assert!(dec(18, 0).admits(&Value::decimal(max, 0).unwrap()));
+        assert!(Value::decimal(max + 1, 0).is_err());
+        assert!(Value::decimal(-max - 1, 0).is_err());
+        assert!(Value::decimal(0, 19).is_err());
+        assert!(DataType::Date.admits(&Value::Date(Date::MIN)));
+        assert!(DataType::Date.admits(&Value::Date(Date::MAX)));
+        assert!(Value::date_days(Date::MIN.days() - 1).is_err());
+        assert!(Value::date_days(Date::MAX.days() + 1).is_err());
+        assert!(Value::timestamp_micros(TimestampMicros::MIN.micros() - 1).is_err());
+        assert!(Value::timestamp_micros(TimestampMicros::MAX.micros() + 1).is_err());
+        assert!(DataType::Timestamp.admits(&Value::Timestamp(TimestampMicros::MAX)));
+        assert!(!DataType::Timestamp.admits(&Value::Date(Date::MAX)));
+        assert!(!DataType::Int64.admits(&Value::Date(Date::MAX)));
+    }
+
+    #[test]
+    fn known_dates() {
+        for (y, m, d, days) in [
+            (1970, 1, 1, 0),
+            (1969, 12, 31, -1),
+            (2000, 2, 29, 11_016),
+            (2000, 3, 1, 11_017),
+            (1900, 3, 1, -25_508),
+            (2024, 10, 4, 20_000),
+            (1, 1, 1, -719_162),
+            (9999, 12, 31, 2_932_896),
+        ] {
+            let date = Date::from_ymd(y, m, d).unwrap();
+            assert_eq!(date.days(), days, "{y}-{m}-{d}");
+            assert_eq!(date.ymd(), (y, m, d));
+        }
+        assert!(
+            Date::from_ymd(1900, 2, 29).is_err(),
+            "1900 is not a leap year"
+        );
+        assert!(Date::from_ymd(2023, 2, 29).is_err());
+        assert!(Date::from_ymd(2024, 2, 29).is_ok());
+        assert!(Date::from_ymd(2024, 4, 31).is_err());
+        assert!(Date::from_ymd(0, 12, 31).is_err());
+        assert!(Date::from_ymd(10_000, 1, 1).is_err());
+        assert!(Date::from_ymd(2024, 13, 1).is_err());
+        assert!(Date::from_ymd(2024, 1, 0).is_err());
+    }
+
+    #[test]
+    fn display_and_parse() {
+        for (text, scale, units) in [
+            ("12.50", 2, 1_250),
+            ("-12.50", 2, -1_250),
+            ("0.05", 2, 5),
+            ("-0.05", 2, -5),
+            ("7", 0, 7),
+            ("0.000000000000000001", 18, 1),
+        ] {
+            let d = Decimal::parse(text, scale).unwrap();
+            assert_eq!((d.units(), d.scale()), (units, scale));
+            assert_eq!(d.to_string(), text);
+        }
+        assert_eq!(Decimal::parse("12.5", 2).unwrap().units(), 1_250);
+        assert_eq!(Decimal::parse("+3", 1).unwrap().units(), 30);
+        assert_eq!(Decimal::parse(".5", 1).unwrap().units(), 5);
+        for bad in ["", "-", ".", "1.", "1.234", "1e3", "--1", " 1", "1,5"] {
+            assert!(Decimal::parse(bad, 2).is_err(), "{bad:?}");
+        }
+        assert!(
+            Decimal::parse("1000000000000000000", 0).is_err(),
+            "19 digits"
+        );
+        assert_eq!(dec(4, 2).parse_value("12.50"), Value::decimal(1_250, 2));
+        assert!(
+            dec(3, 2).parse_value("12.50").is_err(),
+            "above the precision"
+        );
+        assert_eq!(
+            DataType::Date.parse_value("2024-10-04"),
+            Value::date_days(20_000)
+        );
+        let ts = DataType::Timestamp
+            .parse_value("2024-10-04T12:00:00.000001")
+            .unwrap();
+        assert_eq!(
+            ts,
+            Value::timestamp_micros(20_000 * MICROS_PER_DAY + 12 * 3_600_000_000 + 1).unwrap()
+        );
+        let Value::Timestamp(t) = ts else { panic!() };
+        assert_eq!(t.to_string(), "2024-10-04T12:00:00.000001");
+        assert_eq!(
+            TimestampMicros::parse("2024-10-04T12:00:00.5")
+                .unwrap()
+                .micros()
+                % 1_000_000,
+            500_000
+        );
+        assert_eq!(TimestampMicros::MIN.to_string(), "0001-01-01T00:00:00");
+        assert_eq!(
+            TimestampMicros::MAX.to_string(),
+            "9999-12-31T23:59:59.999999"
+        );
+        assert_eq!(Date::MIN.to_string(), "0001-01-01");
+        for bad in [
+            "2024-10-04",
+            "2024-10-04T24:00:00",
+            "2024-10-04T12:60:00",
+            "2024-10-04T12:00:00.",
+            "2024-10-04T12:00:00.1234567",
+            "2024-10-04 12:00:00",
+        ] {
+            assert!(TimestampMicros::parse(bad).is_err(), "{bad:?}");
+        }
+        for bad in ["2024-1-04", "2024/10/04", "+024-10-04", "2024-10-4x"] {
+            assert!(Date::parse(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(DataType::Int64.parse_value("-3"), Ok(Value::Int64(-3)));
+        assert_eq!(DataType::Bool.parse_value("true"), Ok(Value::Bool(true)));
+        assert!(DataType::Bool.parse_value("yes").is_err());
+        assert_eq!(DataType::Text.parse_value("x"), Ok(Value::text("x")));
+    }
+
+    #[test]
+    fn predicates_and_comparability() {
+        let all = [
+            DataType::Int64,
+            DataType::Float64,
+            DataType::Bool,
+            DataType::Text,
+            DataType::Json,
+            dec(12, 2),
+            DataType::Date,
+            DataType::Timestamp,
+        ];
+        let keys: Vec<_> = all.iter().filter(|t| t.is_key_type()).collect();
+        assert_eq!(keys.len(), 6);
+        assert!(all.iter().all(|t| t.is_key_type() == t.is_index_type()));
+        assert_eq!(all.iter().filter(|t| t.is_projectable()).count(), 5);
+        assert_eq!(all.iter().filter(|t| t.is_orderable()).count(), 7);
+        assert!(DataType::comparable(dec(12, 2), dec(14, 2)));
+        assert!(!DataType::comparable(dec(12, 2), dec(12, 3)));
+        assert!(DataType::comparable(
+            dec(12, 2),
+            DataType::of_literal(&Value::decimal(5, 2).unwrap()).unwrap()
+        ));
+        assert!(!DataType::comparable(DataType::Date, DataType::Timestamp));
+        assert!(!DataType::comparable(DataType::Int64, DataType::Date));
+        assert_eq!(DataType::of_literal(&Value::Null), None);
+        assert_eq!(
+            DataType::of_literal(&Value::Int64(1)),
+            Some(DataType::Int64)
+        );
+        for t in all {
+            assert_eq!(
+                t.physical() == PhysicalType::I64,
+                matches!(
+                    t.kind(),
+                    TypeKind::Int64 | TypeKind::Decimal | TypeKind::Date | TypeKind::Timestamp
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn aggregate_types_and_finishers() {
+        assert_eq!(dec(4, 2).sum_type(), Some(dec(18, 2)));
+        assert_eq!(dec(4, 2).avg_type(), Some(DataType::Float64));
+        assert_eq!(DataType::Date.sum_type(), None);
+        assert_eq!(DataType::Timestamp.avg_type(), None);
+        assert_eq!(DataType::Int64.sum_type(), Some(DataType::Int64));
+        assert_eq!(DataType::Text.avg_type(), None);
+        assert_eq!(
+            dec(4, 2).sum_finish(1_250),
+            Ok(Value::decimal(1_250, 2).unwrap())
+        );
+        assert_eq!(
+            dec(4, 2).sum_finish(i128::from(max_units(18)) + 1),
+            Err(Error::NumericOverflow)
+        );
+        assert_eq!(
+            DataType::Int64.sum_finish(i128::from(i64::MAX) + 1),
+            Err(Error::NumericOverflow)
+        );
+        assert_eq!(DataType::Int64.sum_finish(-3), Ok(Value::Int64(-3)));
+        assert!((dec(4, 2).avg_finish(1_000, 4) - 2.5).abs() < 1e-12);
+        assert!((DataType::Int64.avg_finish(7, 2) - 3.5).abs() < 1e-12);
+        let a = Decimal::new(5, 2).unwrap();
+        assert_eq!(a.checked_add(a), Decimal::new(10, 2).ok());
+        assert_eq!(a.checked_add(Decimal::new(5, 1).unwrap()), None);
+        let max = Decimal::new(max_units(18), 2).unwrap();
+        assert_eq!(max.checked_add(a), None);
+    }
+
+    fn typed_value() -> impl Strategy<Value = (DataType, Value)> {
+        prop_oneof![
+            (1u8..=18, 0u8..=18, any::<i64>()).prop_map(|(p, s, u)| {
+                let s = s.min(p);
+                let t = dec(p, s);
+                let units = u % POW10[usize::from(p)];
+                (t, Value::decimal(units, s).unwrap())
+            }),
+            (Date::MIN.days()..=Date::MAX.days())
+                .prop_map(|d| (DataType::Date, Value::date_days(d).unwrap())),
+            (TimestampMicros::MIN.micros()..=TimestampMicros::MAX.micros())
+                .prop_map(|t| (DataType::Timestamp, Value::timestamp_micros(t).unwrap())),
+            any::<i64>().prop_map(|n| (DataType::Int64, Value::Int64(n))),
+            any::<bool>().prop_map(|b| (DataType::Bool, Value::Bool(b))),
+            "[a-z]{0,4}".prop_map(|s| (DataType::Text, Value::text(&s))),
+        ]
+    }
+
+    fn text_of(v: &Value) -> String {
+        match v {
+            Value::Decimal(d) => d.to_string(),
+            Value::Date(d) => d.to_string(),
+            Value::Timestamp(t) => t.to_string(),
+            Value::Int64(n) => n.to_string(),
+            Value::Bool(b) => b.to_string(),
+            Value::Text(s) => s.to_string(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    proptest! {
+        #![proptest_config(nexdb_model::seed::proptest_config())]
+
+        #[test]
+        fn physical_round_trip((t, v) in typed_value()) {
+            prop_assert!(t.admits(&v));
+            prop_assert_eq!(Value::from_physical(t, v.physical()), v.clone());
+            prop_assert_eq!(t.parse_value(&text_of(&v)), Ok(v));
+        }
+
+        /// Within one type the internal order is the numeric (physical) order.
+        #[test]
+        fn order_is_numeric((t, a) in typed_value(), b in any::<i64>()) {
+            let b = match (t, &a) {
+                (DataType::Decimal { precision, scale }, _) => {
+                    Value::decimal(b % POW10[usize::from(precision)], scale).unwrap()
+                }
+                (DataType::Date, _) => Value::date_days(
+                    i32::try_from(b.rem_euclid(i64::from(Date::MAX.days() - Date::MIN.days())))
+                        .unwrap()
+                        + Date::MIN.days(),
+                )
+                .unwrap(),
+                (DataType::Timestamp, _) => Value::timestamp_micros(
+                    b.rem_euclid(TimestampMicros::MAX.micros()),
+                )
+                .unwrap(),
+                _ => return Ok(()),
+            };
+            let (Physical::I64(x), Physical::I64(y)) = (a.physical(), b.physical()) else {
+                panic!("I64 types");
+            };
+            prop_assert_eq!(a.cmp(&b), x.cmp(&y));
+            prop_assert!(a.same_type(&b));
+        }
+
+        #[test]
+        fn date_civil_round_trip(days in Date::MIN.days()..=Date::MAX.days()) {
+            let d = Date::from_days(days).unwrap();
+            let (y, m, dd) = d.ymd();
+            prop_assert_eq!(Date::from_ymd(y, m, dd), Ok(d));
+            prop_assert_eq!(Date::parse(&d.to_string()), Ok(d));
+        }
+    }
+}

@@ -509,6 +509,9 @@ impl DeltaWriter {
                         self.json.push(j) as u64
                     }
                     DataType::Int64 | DataType::Float64 | DataType::Bool => raw,
+                    DataType::Decimal { .. } | DataType::Date | DataType::Timestamp => {
+                        unreachable!("phase-22/5: Decimal, Date and Timestamp columns are refused by the schema gate")
+                    }
                 });
                 scratch.push(raw);
             }

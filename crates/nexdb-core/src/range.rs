@@ -29,7 +29,7 @@ impl KeyRange {
         let pk_type = def.columns[def.primary_key.index()].data_type;
         for bound in [&self.lower, &self.upper] {
             if let Bound::Included(v) | Bound::Excluded(v) = bound
-                && v.data_type() != Some(pk_type)
+                && !pk_type.admits(v)
             {
                 return Err(Error::TypeMismatch {
                     column: def.primary_key,

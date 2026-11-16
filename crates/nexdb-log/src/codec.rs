@@ -6,9 +6,9 @@
 use std::sync::Arc;
 
 use nexdb_core::{
-    CatalogVersion, ColumnDef, ColumnId, DataType, F64, IndexDef, IndexId, Json, ProjectionDef,
-    ProjectionId, Row, RowId, SchemaChange, TableDef, TableId, TableStorage, Timestamp, TxnId,
-    Value,
+    CatalogVersion, ColumnDef, ColumnId, DataType, Date, Decimal, F64, IndexDef, IndexId, Json,
+    ProjectionDef, ProjectionId, Row, RowId, SchemaChange, TableDef, TableId, TableStorage,
+    Timestamp, TimestampMicros, TxnId, Value,
 };
 
 use crate::record::{CatalogChange, CatalogRecord, CommitRecord, MutationOp, Record, RowMutation};
@@ -202,7 +202,25 @@ pub fn put_value(w: &mut Writer, v: &Value) {
             w.u8(5);
             w.str(j.as_str());
         }
+        Value::Decimal(d) => {
+            w.u8(6);
+            w.u8(d.scale());
+            w.i64(d.units());
+        }
+        Value::Date(d) => {
+            w.u8(7);
+            w.u32(u32::from_le_bytes(d.days().to_le_bytes()));
+        }
+        Value::Timestamp(t) => {
+            w.u8(8);
+            w.i64(t.micros());
+        }
     }
+}
+
+/// Reads a date's days (`i32`, little-endian).
+fn get_days(r: &mut Reader<'_>) -> DecodeResult<i32> {
+    Ok(i32::from_le_bytes(r.u32()?.to_le_bytes()))
 }
 
 /// Decodes a value.
@@ -228,6 +246,12 @@ pub fn get_value(r: &mut Reader<'_>) -> DecodeResult<Value> {
             }
             Value::Json(json)
         }
+        6 => {
+            let scale = r.u8()?;
+            Value::decimal(r.i64()?, scale).map_err(|e| e.to_string())?
+        }
+        7 => Value::date_days(get_days(r)?).map_err(|e| e.to_string())?,
+        8 => Value::timestamp_micros(r.i64()?).map_err(|e| e.to_string())?,
         t => return Err(format!("invalid value tag {t}")),
     })
 }
@@ -248,6 +272,9 @@ pub fn value_len(v: &Value) -> usize {
         Value::Int64(_) | Value::Float64(_) => 8,
         Value::Text(s) => 4 + s.len(),
         Value::Json(j) => 4 + j.as_str().len(),
+        Value::Decimal(_) => 9,
+        Value::Date(_) => 4,
+        Value::Timestamp(_) => 8,
     }
 }
 
@@ -304,6 +331,19 @@ pub fn skip_value(r: &mut Reader<'_>) -> DecodeResult<usize> {
             r.bytes(n)?;
             arc_str_heap(n)
         }
+        6 => {
+            let scale = r.u8()?;
+            Decimal::new(r.i64()?, scale).map_err(|e| e.to_string())?;
+            0
+        }
+        7 => {
+            Date::from_days(get_days(r)?).map_err(|e| e.to_string())?;
+            0
+        }
+        8 => {
+            TimestampMicros::from_micros(r.i64()?).map_err(|e| e.to_string())?;
+            0
+        }
         t => return Err(format!("invalid value tag {t}")),
     })
 }
@@ -359,31 +399,76 @@ pub fn get_row_id(r: &mut Reader<'_>) -> DecodeResult<RowId> {
     Ok(RowId::new(r.u64()?))
 }
 
-/// The codec tag of a data type (catalog records; the Phase 14 index and segment files).
-pub fn data_type_tag(t: DataType) -> u8 {
+/// The data-type tag of `Decimal`, after which [`put_data_type`] writes precision and scale.
+pub const DECIMAL_TYPE_TAG: u8 = 5;
+
+/// Encodes a data type (catalog records, the Phase 14 index files): a tag (0 `Int64`,
+/// 1 `Float64`, 2 `Bool`, 3 `Text`, 4 `Json`, 5 `Decimal` followed by `precision: u8` and
+/// `scale: u8`, 6 `Date`, 7 `Timestamp`; ADR 0026 decision 7).
+pub fn put_data_type(w: &mut Writer, t: DataType) {
     match t {
-        DataType::Int64 => 0,
-        DataType::Float64 => 1,
-        DataType::Bool => 2,
-        DataType::Text => 3,
-        DataType::Json => 4,
+        DataType::Int64 => w.u8(0),
+        DataType::Float64 => w.u8(1),
+        DataType::Bool => w.u8(2),
+        DataType::Text => w.u8(3),
+        DataType::Json => w.u8(4),
+        DataType::Decimal { precision, scale } => {
+            w.u8(DECIMAL_TYPE_TAG);
+            w.u8(precision);
+            w.u8(scale);
+        }
+        DataType::Date => w.u8(6),
+        DataType::Timestamp => w.u8(7),
     }
 }
 
-/// The data type of a codec tag ([`data_type_tag`]).
+/// Decodes a data type ([`put_data_type`]).
 ///
 /// # Errors
 ///
-/// An unknown tag.
-pub fn data_type_from_tag(tag: u8) -> DecodeResult<DataType> {
-    Ok(match tag {
+/// An unknown tag, or a decimal outside `1 ≤ precision ≤ 18`, `scale ≤ precision`.
+pub fn get_data_type(r: &mut Reader<'_>) -> DecodeResult<DataType> {
+    Ok(match r.u8()? {
         0 => DataType::Int64,
         1 => DataType::Float64,
         2 => DataType::Bool,
         3 => DataType::Text,
         4 => DataType::Json,
+        DECIMAL_TYPE_TAG => {
+            let precision = r.u8()?;
+            DataType::decimal(precision, r.u8()?).map_err(|e| e.to_string())?
+        }
+        6 => DataType::Date,
+        7 => DataType::Timestamp,
         t => return Err(format!("invalid data type tag {t}")),
     })
+}
+
+/// The one-byte tag of a P0 data type in projection segment files ([`put_data_type`]'s tags
+/// 0–4; projections hold only the five P0 types, ADR 0026 decision 6).
+///
+/// # Panics
+///
+/// Panics for any other type (a projection definition refuses them).
+pub fn p0_type_tag(t: DataType) -> u8 {
+    assert!(t.is_projectable(), "{t:?} is not a projection type");
+    let mut w = Writer::new();
+    put_data_type(&mut w, t);
+    w.into_bytes()[0]
+}
+
+/// The P0 data type of a one-byte projection-file tag ([`p0_type_tag`]).
+///
+/// # Errors
+///
+/// An unknown tag or the tag of a non-P0 type.
+pub fn p0_type_from_tag(tag: u8) -> DecodeResult<DataType> {
+    let t = get_data_type(&mut Reader::new(&[tag]))?;
+    if t.is_projectable() {
+        Ok(t)
+    } else {
+        Err(format!("data type tag {tag} is not a projection type"))
+    }
 }
 
 /// The catalog record's tag of a storage kind.
@@ -403,7 +488,7 @@ pub fn put_table_def(w: &mut Writer, def: &TableDef) {
     w.len(def.columns.len());
     for c in &def.columns {
         w.str(&c.name);
-        w.u8(data_type_tag(c.data_type));
+        put_data_type(w, c.data_type);
         w.u8(u8::from(c.nullable));
     }
     w.u16(def.primary_key.get());
@@ -417,7 +502,7 @@ pub fn get_table_def(r: &mut Reader<'_>) -> DecodeResult<TableDef> {
     let mut columns = Vec::with_capacity(n);
     for _ in 0..n {
         let name = r.str()?;
-        let data_type = data_type_from_tag(r.u8()?)?;
+        let data_type = get_data_type(r)?;
         columns.push(ColumnDef {
             name,
             data_type,
@@ -550,7 +635,7 @@ pub(crate) fn encode_record_as(record: &Record, format: u8) -> Vec<u8> {
                         w.u8(3);
                         w.u32(table.get());
                         w.str(&column.name);
-                        w.u8(data_type_tag(column.data_type));
+                        put_data_type(&mut w, column.data_type);
                         w.u8(u8::from(column.nullable));
                         put_value(&mut w, default);
                     }
@@ -648,7 +733,7 @@ pub fn decode_record(data: &[u8], expected_format: u8) -> DecodeResult<Record> {
                 3 => {
                     let table = TableId::new(r.u32()?);
                     let name = r.str()?;
-                    let data_type = data_type_from_tag(r.u8()?)?;
+                    let data_type = get_data_type(&mut r)?;
                     let nullable = r.bool()?;
                     let default = get_value(&mut r)?;
                     CatalogChange::AlterTable {
@@ -712,6 +797,28 @@ pub(crate) mod strategies {
             ".{0,6}".prop_map(|s| Value::text(&s)),
             prop_oneof![Just("{\"b\":[1,2],\"a\":null}"), Just("\"x\""), Just("3.5")]
                 .prop_map(|t| Value::Json(Json::parse(t).unwrap())),
+            (
+                -999_999_999_999_999_999i64..=999_999_999_999_999_999,
+                0u8..=18
+            )
+                .prop_map(|(u, s)| Value::decimal(u, s).unwrap()),
+            (Date::MIN.days()..=Date::MAX.days()).prop_map(|d| Value::date_days(d).unwrap()),
+            (TimestampMicros::MIN.micros()..=TimestampMicros::MAX.micros())
+                .prop_map(|t| Value::timestamp_micros(t).unwrap()),
+        ]
+    }
+
+    /// Every data type, decimals of every valid precision and scale.
+    pub fn data_type() -> impl Strategy<Value = DataType> {
+        prop_oneof![
+            Just(DataType::Int64),
+            Just(DataType::Float64),
+            Just(DataType::Bool),
+            Just(DataType::Text),
+            Just(DataType::Json),
+            (1u8..=18, 0u8..=18).prop_map(|(p, s)| DataType::decimal(p, s.min(p)).unwrap()),
+            Just(DataType::Date),
+            Just(DataType::Timestamp),
         ]
     }
 
@@ -721,15 +828,9 @@ pub(crate) mod strategies {
 
     pub fn table_def() -> impl Strategy<Value = TableDef> {
         let column =
-            ("[a-z]{0,4}", 0u8..5, any::<bool>()).prop_map(|(name, t, nullable)| ColumnDef {
+            ("[a-z]{0,4}", data_type(), any::<bool>()).prop_map(|(name, t, nullable)| ColumnDef {
                 name,
-                data_type: [
-                    DataType::Int64,
-                    DataType::Float64,
-                    DataType::Bool,
-                    DataType::Text,
-                    DataType::Json,
-                ][t as usize],
+                data_type: t,
                 nullable,
             });
         (
@@ -832,15 +933,9 @@ pub(crate) mod strategies {
 
     pub fn schema_change() -> impl Strategy<Value = SchemaChange> {
         let column =
-            ("[a-z]{0,4}", 0u8..5, any::<bool>()).prop_map(|(name, t, nullable)| ColumnDef {
+            ("[a-z]{0,4}", data_type(), any::<bool>()).prop_map(|(name, t, nullable)| ColumnDef {
                 name,
-                data_type: [
-                    DataType::Int64,
-                    DataType::Float64,
-                    DataType::Bool,
-                    DataType::Text,
-                    DataType::Json,
-                ][t as usize],
+                data_type: t,
                 nullable,
             });
         prop_oneof![
@@ -985,6 +1080,83 @@ mod tests {
                 .unwrap_err()
                 .contains("trailing")
         );
+    }
+
+    /// Phase 22 item 3 (ADR 0026 decision 7): value tags 6 (`Decimal`: scale, units), 7
+    /// (`Date`: days `i32`), 8 (`Timestamp`: micros `i64`), and the data-type encoding (tag,
+    /// then precision and scale for `Decimal`); out-of-range values and invalid decimal types
+    /// are decode errors.
+    #[test]
+    fn new_type_golden_bytes() {
+        let mut w = Writer::new();
+        put_value(&mut w, &Value::decimal(-1_250, 2).unwrap());
+        put_value(&mut w, &Value::date_days(-2).unwrap());
+        put_value(&mut w, &Value::timestamp_micros(7).unwrap());
+        let mut expected = vec![6, 2];
+        expected.extend_from_slice(&(-1_250i64).to_le_bytes());
+        expected.push(7);
+        expected.extend_from_slice(&(-2i32).to_le_bytes());
+        expected.push(8);
+        expected.extend_from_slice(&7i64.to_le_bytes());
+        assert_eq!(w.into_bytes(), expected);
+        let mut r = Reader::new(&expected);
+        for want in [10, 5, 9] {
+            let before = r.remaining();
+            let v = get_value(&mut r).unwrap();
+            assert_eq!(before - r.remaining(), want);
+            assert_eq!(value_len(&v), want);
+        }
+        let mut r = Reader::new(&expected);
+        for _ in 0..3 {
+            assert_eq!(skip_value(&mut r), Ok(0));
+        }
+
+        let mut w = Writer::new();
+        for t in [
+            DataType::Int64,
+            DataType::Json,
+            DataType::decimal(14, 2).unwrap(),
+            DataType::Date,
+            DataType::Timestamp,
+        ] {
+            put_data_type(&mut w, t);
+        }
+        let bytes = w.into_bytes();
+        assert_eq!(bytes, [0, 4, 5, 14, 2, 6, 7]);
+        let mut r = Reader::new(&bytes);
+        let decoded: Vec<_> = (0..5).map(|_| get_data_type(&mut r).unwrap()).collect();
+        assert_eq!(decoded[2], DataType::decimal(14, 2).unwrap());
+        assert_eq!(decoded[4], DataType::Timestamp);
+        assert_eq!(p0_type_tag(DataType::Json), 4);
+        assert_eq!(p0_type_from_tag(3), Ok(DataType::Text));
+        assert!(
+            p0_type_from_tag(6).is_err(),
+            "Date is not a projection type"
+        );
+
+        let reject = |bytes: &[u8]| {
+            let mut r = Reader::new(bytes);
+            assert!(get_value(&mut r).is_err(), "{bytes:?}");
+            let mut r = Reader::new(bytes);
+            assert!(skip_value(&mut r).is_err(), "{bytes:?}");
+        };
+        let mut above = vec![6, 0];
+        above.extend_from_slice(&1_000_000_000_000_000_000i64.to_le_bytes());
+        reject(&above);
+        let mut scale = vec![6, 19];
+        scale.extend_from_slice(&1i64.to_le_bytes());
+        reject(&scale);
+        let mut date = vec![7];
+        date.extend_from_slice(&(Date::MAX.days() + 1).to_le_bytes());
+        reject(&date);
+        let mut ts = vec![8];
+        ts.extend_from_slice(&(TimestampMicros::MIN.micros() - 1).to_le_bytes());
+        reject(&ts);
+        reject(&[9]);
+        for bad in [[5, 0, 0], [5, 19, 2], [5, 4, 5]] {
+            assert!(get_data_type(&mut Reader::new(&bad)).is_err(), "{bad:?}");
+        }
+        assert!(get_data_type(&mut Reader::new(&[8])).is_err());
     }
 
     #[test]

@@ -252,6 +252,9 @@ impl Segment {
             DataType::Text => std::mem::size_of::<u32>(),
             DataType::Bool => 1,
             DataType::Json => std::mem::size_of::<Json>(),
+            DataType::Decimal { .. } | DataType::Date | DataType::Timestamp => unreachable!(
+                "phase-22/5: Decimal, Date and Timestamp columns are refused by the schema gate"
+            ),
         };
         let open = block_rows * (24 + types.iter().map(|t| 2 * (slot(t) + 1)).sum::<usize>());
         let blocks = 2 * rows.div_ceil(block_rows) * std::mem::size_of::<Block>();
@@ -653,6 +656,9 @@ impl PendingColumn {
             DataType::Float64 => Pending::Float64(Vec::with_capacity(rows)),
             DataType::Bool => Pending::Bool(Vec::with_capacity(rows)),
             DataType::Json => Pending::Json(Vec::with_capacity(rows)),
+            DataType::Decimal { .. } | DataType::Date | DataType::Timestamp => unreachable!(
+                "phase-22/5: Decimal, Date and Timestamp columns are refused by the schema gate"
+            ),
         };
         Self {
             values,
@@ -856,7 +862,7 @@ impl SegmentBuilder {
         assert_eq!(values.len(), self.types.len(), "one value per column");
         for (t, v) in self.types.iter().zip(values) {
             assert!(
-                v.data_type().is_none_or(|vt| vt == *t),
+                matches!(v, Value::Null) || t.admits(v),
                 "{v:?} does not fit a {t:?} column"
             );
         }
@@ -1045,6 +1051,11 @@ pub(crate) mod tests {
             DataType::Json => prop_oneof![Just("1"), Just("[true]"), Just("{\"a\":null}")]
                 .prop_map(|j| Value::Json(Json::parse(j).unwrap()))
                 .boxed(),
+            nexdb_core::DataType::Decimal { .. }
+            | nexdb_core::DataType::Date
+            | nexdb_core::DataType::Timestamp => unreachable!(
+                "phase-22/5: Decimal, Date and Timestamp columns are refused by the schema gate"
+            ),
         };
         prop_oneof![1 => Just(Value::Null), 5 => v].boxed()
     }

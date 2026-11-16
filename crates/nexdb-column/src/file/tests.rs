@@ -814,7 +814,7 @@ fn one_column(bench: &mut Bench, t: DataType, dict: &[&str], rows: u32, column: 
         block_rows: 4,
         rows: u64::from(rows),
         schema_columns: 12,
-        columns: vec![(1, data_type_tag(t))],
+        columns: vec![(1, p0_type_tag(t))],
         dicts: if t == DataType::Text {
             vec![dict.iter().map(|s| Ok(Arc::from(*s))).collect()]
         } else {

@@ -113,6 +113,9 @@ impl DeltaRoot {
             DataType::Bool => Value::Bool(raw != 0),
             DataType::Text => Value::Text(self.text(c, raw)),
             DataType::Json => Value::Json(self.json_value(raw)),
+            DataType::Decimal { .. } | DataType::Date | DataType::Timestamp => unreachable!(
+                "phase-22/5: Decimal, Date and Timestamp columns are refused by the schema gate"
+            ),
         }
     }
 
@@ -703,6 +706,11 @@ pub(crate) mod tests {
             DataType::Json => prop_oneof![Just("1"), Just("[true]"), Just("{\"a\":2}")]
                 .prop_map(|j| Value::Json(Json::parse(j).unwrap()))
                 .boxed(),
+            nexdb_core::DataType::Decimal { .. }
+            | nexdb_core::DataType::Date
+            | nexdb_core::DataType::Timestamp => unreachable!(
+                "phase-22/5: Decimal, Date and Timestamp columns are refused by the schema gate"
+            ),
         };
         prop_oneof![1 => Just(Value::Null), 4 => v].boxed()
     }

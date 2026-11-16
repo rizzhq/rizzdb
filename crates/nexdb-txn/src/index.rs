@@ -1864,7 +1864,7 @@ impl Txn<'_> {
             let table = store
                 .catalog
                 .table_def(self.snapshot.catalog_version, def.table)?;
-            if value.data_type() != Some(table.columns[def.column.index()].data_type) {
+            if !table.columns[def.column.index()].data_type.admits(value) {
                 return Err(Error::TypeMismatch { column: def.column });
             }
         }

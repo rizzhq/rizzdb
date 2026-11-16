@@ -40,6 +40,9 @@ pub fn encode_pk(value: &Value) -> Vec<u8> {
         Value::Null | Value::Float64(_) | Value::Json(_) => {
             panic!("{value:?} cannot be a primary key (ADR 0010)")
         }
+        Value::Decimal(_) | Value::Date(_) | Value::Timestamp(_) => unreachable!(
+            "phase-22/5: Decimal, Date and Timestamp columns are refused by the schema gate"
+        ),
     }
 }
 
@@ -58,6 +61,9 @@ pub fn decode_pk(bytes: &[u8], t: DataType) -> Option<Value> {
         },
         DataType::Text => Some(Value::text(std::str::from_utf8(bytes).ok()?)),
         DataType::Float64 | DataType::Json => None,
+        DataType::Decimal { .. } | DataType::Date | DataType::Timestamp => unreachable!(
+            "phase-22/5: Decimal, Date and Timestamp columns are refused by the schema gate"
+        ),
     }
 }
 
