@@ -1,7 +1,7 @@
 //! Error type shared by all NexDB crates.
 
 use crate::ids::{ColumnId, IndexId, ProjectionId, RowId, SnapshotInterval, TableId, Timestamp};
-use crate::value::Value;
+use crate::key::Key;
 
 /// Errors returned by NexDB operations.
 ///
@@ -269,8 +269,9 @@ pub enum Error {
 pub enum ConflictTarget {
     /// A row this transaction updated or deleted has a newer committed version.
     Row(RowId),
-    /// A row holding a key this transaction inserted has a newer committed version.
-    Key(Value),
+    /// A row holding a key this transaction inserted has a newer committed version (the
+    /// encoded key; [`Key::display`] with the table's definition renders it, ADR 0025).
+    Key(Key),
 }
 
 /// Result alias using [`Error`].

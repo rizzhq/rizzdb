@@ -571,7 +571,7 @@ fn engine_replay_validates_against_the_authorities() {
         ),
         (
             put(0, 0, 77, 0),
-            "key Int64(77): primary key changed (was Int64(0))",
+            "key Int64(77): primary key changed (was 0)",
         ),
         (
             put(0, 50, 2, 0),

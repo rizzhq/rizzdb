@@ -19,7 +19,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use nexdb_core::{Error, Result, RowId, TableDef, TableId, Timestamp, TxnId, Value};
+use nexdb_core::{Error, Key, Result, RowId, TableDef, TableId, Timestamp, TxnId};
 
 use crate::checkpoint::{Checkpointer, holds_data, legacy_database, legacy_unsupported};
 use crate::codec::FORMAT_1;
@@ -136,8 +136,8 @@ pub enum InvalidRecordPolicy {
 pub struct OwnedPrev {
     /// The superseded version's encoded length (`row_len`).
     pub len: u32,
-    /// Its primary key.
-    pub key: Value,
+    /// Its encoded primary key (ADR 0025).
+    pub key: Key,
 }
 
 /// The row reads of [`validate_commit_rows`]: a table's state at `ts − 1` (every table the
@@ -164,7 +164,7 @@ pub trait RowLookup {
     /// # Errors
     ///
     /// The read's error.
-    fn key_taken(&self, table: TableId, key: &Value) -> std::result::Result<bool, Self::Error>;
+    fn key_taken(&self, table: TableId, key: &Key) -> std::result::Result<bool, Self::Error>;
     /// Whether `table`'s storage applies updates and deletes (the engine's append-only
     /// columnar test authority does not); an update or delete of such a table violates a
     /// row-level rule.
@@ -197,7 +197,7 @@ pub fn validate_commit_rows<L: RowLookup + ?Sized>(
     use crate::meta::mutation_at;
     use crate::record::MutationOp;
     let mut prevs = Vec::with_capacity(c.mutations.len());
-    let mut removed: BTreeMap<TableId, BTreeSet<Value>> = BTreeMap::new();
+    let mut removed: BTreeMap<TableId, BTreeSet<Key>> = BTreeMap::new();
     let mut added = Vec::new();
     for (i, m) in c.mutations.iter().enumerate() {
         if !applies(m.table) {
@@ -213,11 +213,11 @@ pub fn validate_commit_rows<L: RowLookup + ?Sized>(
             )));
         }
         match (&m.op, &existing) {
-            (MutationOp::Put(row), Some(old)) if def.key_value(row) != &old.key => {
+            (MutationOp::Put(row), Some(old)) if def.key_of(row) != old.key => {
                 return Ok(Err(format!(
-                    "{}: primary key changed (was {:?})",
+                    "{}: primary key changed (was {})",
                     mutation_at(def, m, None),
-                    old.key
+                    old.key.display(def)
                 )));
             }
             (MutationOp::Put(_), Some(_)) => {}
@@ -241,9 +241,9 @@ pub fn validate_commit_rows<L: RowLookup + ?Sized>(
         let MutationOp::Put(row) = &m.op else {
             continue;
         };
-        let key = def.key_value(row);
-        let freed = removed.get(&m.table).is_some_and(|r| r.contains(key));
-        let taken = !freed && lookup.key_taken(m.table, key)?;
+        let key = def.key_of(row);
+        let freed = removed.get(&m.table).is_some_and(|r| r.contains(&key));
+        let taken = !freed && lookup.key_taken(m.table, &key)?;
         if taken || !seen.insert((m.table, key)) {
             return Ok(Err(format!(
                 "{}: duplicate primary key",

@@ -2642,7 +2642,12 @@ impl ApplySink for LsmAuthority {
                     w.rows.append(m.row_id, commit_ts, None);
                     debug_assert!(a.prev.is_some(), "a delete supersedes a live row");
                     if let Some(p) = a.prev {
-                        w.keys.append(encode_pk(p.key).into(), commit_ts, None);
+                        w.keys.append(
+                            // Phase 22 item 7c puts the key tree on `Key` bytes.
+                            encode_pk(&self.def.key_value_of(p.key)).into(),
+                            commit_ts,
+                            None,
+                        );
                     }
                 }
             }

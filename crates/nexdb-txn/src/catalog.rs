@@ -292,7 +292,7 @@ impl CatalogSnapshot {
                     .expect("table in the catalog");
                 Some(OwnedPrev {
                     len: u32::try_from(nexdb_log::codec::row_len(&row)).expect("row fits"),
-                    key: def.key_value(&row).clone(),
+                    key: def.key_of(&row),
                 })
             })
             .collect();

@@ -1040,6 +1040,18 @@ Clarifications made during implementation (added by implementation commits).
   pre-phase binaries and fresh directories); such a WAL decodes its `CreateTable` with a
   shifted key and fails validation or decoding rather than misreading data. Accepted, not
   bumped (decision D2: one format generation per phase).
+- **Item 7b1.** (38) `ConflictTarget::Key`, the recent-change table, `WriteOp::Delete`,
+  `Prepared.keys`, `Prev::key`, `OwnedPrev::key` and `RowLookup::key_taken` hold `Key`s;
+  `prepare` encodes each write's key once (`TableDef::key_of`) and the recent-change table,
+  the prevs and the conflict check share it. Also on `Key` here, because they are the row
+  lookups of `validate_commit_rows`: `DurableState`'s key index (`TableState::row_by_key(&Key)`;
+  the unvalidated rows of a checkpoint source are indexed only if their key slots encode). A
+  third shim until item 7d, `TableDef::key_value_of(&Key) -> Value` (decodes a one-column
+  key), serves the readers still on `Value` until items 7b2–7c: the replay's `key_taken`
+  (`key_owner`), the debug cross-check's `TableProbe::key_changed_after`, and the LSM apply's
+  key-tree delete (`encode_pk` of the decoded value). The "primary key changed (was …)"
+  violation names the old key through `Key::display` (`was 0`, was `Int64(0)`). The model
+  keeps ordering keys by value and reports `ConflictTarget::Key` encoded.
 
 ## Review log
 

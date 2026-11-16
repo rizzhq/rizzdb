@@ -168,9 +168,9 @@ impl Versions {
             .and_then(VecDeque::back)
             .and_then(|v| v.row.as_ref());
         // The engine's bookkeeping of the superseded version (Phase 13a, `Applied::prev`).
-        let expected = live.map(|old| (size(Some(old)), def.key_value(old)));
+        let expected = live.map(|old| (size(Some(old)), def.key_of(old)));
         assert_eq!(
-            prev.map(|p| (u64::from(p.len), p.key)),
+            prev.map(|p| (u64::from(p.len), p.key.clone())),
             expected,
             "engine bug: table {} {:?}: Applied::prev differs from the chain",
             def.id,
@@ -348,17 +348,22 @@ impl RefAuthority {
 
 #[cfg(test)]
 impl RefAuthority {
+    /// **Tests:** the table's definition.
+    pub(crate) fn def(&self) -> &TableDef {
+        &self.def
+    }
+
     /// **Tests:** [`ApplySink::apply`] with each mutation's `prev` read from the chains (what
     /// `Txn::prepare` computes from the transaction's reads).
     pub(crate) fn apply_rows(&self, commit_ts: Timestamp, mutations: &[&RowMutation]) {
-        let prevs: Vec<Option<(u32, Value)>> = {
+        let prevs: Vec<Option<(u32, nexdb_core::Key)>> = {
             let v = crate::sync::read(&self.versions);
             mutations
                 .iter()
                 .map(|m| {
                     let old = v.rows.get(&m.row_id)?.back()?.row.as_ref()?;
                     let len = u32::try_from(size(Some(old))).expect("row length fits u32");
-                    Some((len, self.def.key_value(old).clone()))
+                    Some((len, self.def.key_of(old)))
                 })
                 .collect()
         };
@@ -1190,7 +1195,9 @@ mod tests {
             Value::Int64(1),
         ]))))
         .unwrap();
-        let key = Value::Int64(0);
+        let key = a
+            .def()
+            .key_of(&Row::new(vec![Value::Int64(0), Value::Int64(1)]));
         let second = put(2);
         a.apply(
             Timestamp::new(3),

@@ -6,7 +6,7 @@
 
 use std::collections::BTreeSet;
 
-use nexdb_core::{Result, RowId, TableDef, Timestamp, Value};
+use nexdb_core::{Key, Result, RowId, TableDef, Timestamp, Value};
 
 use crate::table::TableReader;
 use nexdb_log::components::{TableFileHeader, TableFileWriter};
@@ -43,8 +43,8 @@ impl<'a> Applied<'a> {
 pub struct Prev<'a> {
     /// Its encoded length (`row_len`).
     pub len: u32,
-    /// Its primary key.
-    pub key: &'a Value,
+    /// Its encoded primary key (ADR 0025).
+    pub key: &'a Key,
 }
 
 /// What a checkpoint captured for one table in the commit section (no I/O).

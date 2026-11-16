@@ -527,11 +527,7 @@ fn replaying_a_row_level_violation_names_the_record() {
         ),
         (
             mutate(3, 2, MutationOp::Put(row(9, "moved"))),
-            [
-                "RowId(2)",
-                "key Int64(9)",
-                "primary key changed (was Int64(2))",
-            ],
+            ["RowId(2)", "key Int64(9)", "primary key changed (was 2)"],
         ),
         (
             mutate(3, 7, MutationOp::Delete),

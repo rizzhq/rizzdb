@@ -29,7 +29,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use nexdb_core::{Error, Result, RowId, TableDef, TableId, Timestamp, Value};
+use nexdb_core::{Error, Key, Result, RowId, TableDef, TableId, Timestamp};
 use nexdb_log::files::corrupted;
 use nexdb_log::manifest::{DerivedState, RepKey};
 use nexdb_log::recovery::{
@@ -207,14 +207,17 @@ impl RowLookup for EngineReplay<'_> {
         let at = t.table.sink.applied_through();
         Ok(t.table.reader.get(at, id)?.map(|old| OwnedPrev {
             len: u32::try_from(nexdb_log::codec::row_len(&old)).unwrap_or(u32::MAX),
-            key: t.def.key_value(&old).clone(),
+            key: t.def.key_of(&old),
         }))
     }
 
-    fn key_taken(&self, table: TableId, key: &Value) -> std::result::Result<bool, Self::Error> {
+    fn key_taken(&self, table: TableId, key: &Key) -> std::result::Result<bool, Self::Error> {
         let t = self.table(table);
         let at = t.table.sink.applied_through();
-        Ok(t.table.reader.key_owner(at, key)?.is_some())
+        Ok(t.table
+            .reader
+            .key_owner(at, &t.def.key_value_of(key))?
+            .is_some())
     }
 
     fn supports_updates(&self, table: TableId) -> bool {
