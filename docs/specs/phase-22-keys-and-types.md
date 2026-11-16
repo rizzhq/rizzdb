@@ -795,9 +795,9 @@ the implementation notes.
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
 | 0 | Counters: `Engine::wal_appended_bytes`, index `dirty_inserts` and `Engine::index_dirty_inserts`; eshop report lines; runs `p22-pre-1..3` | Full DoD; the two report lines in a developer-VM run; pre runs in the bucket | Phase 21 closed | Implemented (code; pre runs pending) | `978a74b` |
-| 1 | Format generation first, so old databases are refused before any format changes: `MANIFEST_V3_MAGIC`, `SEGMENT_FORMAT = 4`, payload `FORMAT_VERSION = 3`, refusal of v2 manifests and format 3 segments with `Unsupported`; fixtures | Format-gate tests; nothing deleted on refusal; full DoD | 0 | Pending | |
-| 2 | `RowId { sequence }`, `RowId::new(s)`, `PartitionId` deleted; 8-byte row id in the codec; partition rules removed from `meta.rs`, `state.rs`, `components.rs`, `segment.rs`, `file.rs`, `log.rs`; every crate and test adapted, `checkpoint/v2_tests.rs` included (mechanical) | Exit 3 (`rg`); golden bytes updated; full DoD | 1 | Pending | |
-| 3 | `types.rs` (`Decimal`, `Date`, `TimestampMicros`, `DataType` variants, `DataType::decimal`, `PhysicalType`, `Physical`, `TypeKind`, `admits`, `comparable`, `of_literal`, predicates, `sum_type`/`avg_type`/`sum_finish`/`avg_finish`, parse/display); `Value` variants, constructors, `kind`, `same_type`; `Error::InvalidValue`; `Value::data_type()` deleted and its eleven call sites switched; **codec**: value tags 6–8 in `put_value`/`get_value`/`skip_value`/`value_len`, `put_data_type`/`get_data_type` with every caller of the change table, `p0_type_tag` for projection files. **Temporary arms** for the new variants in every other exhaustive match (`colblock.rs`, `run.rs`, `nexdb-lsm/src/key.rs`, `nexdb-column` `segment.rs`/`view.rs`/`file.rs`/`delta.rs`/`log.rs`, `index.rs`, `batch.rs`, `plan.rs`): `unreachable!("phase-22/5: …")`, made unreachable by a gate: `TableDef::validate` and `evolve` refuse columns of the new types (`InvalidSchema`) until item 5b removes it. Size: ≈ 450 non-mechanical lines (types ≈ 250, codec ≈ 100, call sites ≈ 100) plus the temporary arms | Type unit and property tests; codec proptests and goldens with the new tags; the gate test; full DoD | 2 | Pending | |
+| 1 | Format generation first, so old databases are refused before any format changes: `MANIFEST_V3_MAGIC`, `SEGMENT_FORMAT = 4`, payload `FORMAT_VERSION = 3`, refusal of v2 manifests and format 3 segments with `Unsupported`; fixtures | Format-gate tests; nothing deleted on refusal; full DoD | 0 | Implemented | `0079a97` |
+| 2 | `RowId { sequence }`, `RowId::new(s)`, `PartitionId` deleted; 8-byte row id in the codec; partition rules removed from `meta.rs`, `state.rs`, `components.rs`, `segment.rs`, `file.rs`, `log.rs`; every crate and test adapted, `checkpoint/v2_tests.rs` included (mechanical) | Exit 3 (`rg`); golden bytes updated; full DoD | 1 | Implemented | `5b48b79` |
+| 3 | `types.rs` (`Decimal`, `Date`, `TimestampMicros`, `DataType` variants, `DataType::decimal`, `PhysicalType`, `Physical`, `TypeKind`, `admits`, `comparable`, `of_literal`, predicates, `sum_type`/`avg_type`/`sum_finish`/`avg_finish`, parse/display); `Value` variants, constructors, `kind`, `same_type`; `Error::InvalidValue`; `Value::data_type()` deleted and its eleven call sites switched; **codec**: value tags 6–8 in `put_value`/`get_value`/`skip_value`/`value_len`, `put_data_type`/`get_data_type` with every caller of the change table, `p0_type_tag` for projection files. **Temporary arms** for the new variants in every other exhaustive match (`colblock.rs`, `run.rs`, `nexdb-lsm/src/key.rs`, `nexdb-column` `segment.rs`/`view.rs`/`file.rs`/`delta.rs`/`log.rs`, `index.rs`, `batch.rs`, `plan.rs`): `unreachable!("phase-22/5: …")`, made unreachable by a gate: `TableDef::validate` and `evolve` refuse columns of the new types (`InvalidSchema`) until item 5b removes it. Size: ≈ 450 non-mechanical lines (types ≈ 250, codec ≈ 100, call sites ≈ 100) plus the temporary arms | Type unit and property tests; codec proptests and goldens with the new tags; the gate test; full DoD | 2 | Implemented | `932fcf7` |
 | 4 | `Column { data_type }` with `Column::new` (P0 only, documented) and `Column::typed` (non-test literals replaced, mechanical); `push`/`get`/`empty` through `physical`/`from_physical` | Batch tests on every type; full DoD | 3 | Pending | |
 | 5a | New types through storage: `colblock` physical encodings and zone maps, `run.rs`, key encoding of `I64` types, bitmap index types (`is_index_type`, index file data types); projections reject; the storage crates' temporary arms replaced | Column-primary new-type tests; index tests on a `Date` and a `Decimal` column; projection rejection test | 4 | Pending | |
 | 5b | New types through queries and the sweep: binding (`BoundExpr::data_type` with `of_literal`, `comparable` at `query.rs:446`, `kind` at `:352`/`:432`), kernels (`SUM`/`AVG` through `sum_finish`/`avg_finish`, `MIN`/`MAX`, `SUM(Date)` rejected); the remaining temporary arms replaced; the schema gate removed; the dispatch check in `check-disallowed.sh` with its fixture (every form, braced imports included) | Query tests of the test plan; dispatch check fires on the fixture and passes on the tree; exit 4 | 5a | Pending | |
@@ -842,6 +842,58 @@ Clarifications made during implementation (added by implementation commits).
   `wal bytes/commit: 501` and `facet dirty inserts (…): [402, 402, 402, 402, 402, 402]`
   (pre estimate ≈ 544; the six facets are equal because every product write is a whole-row
   `Put`). The pre runs `p22-pre-1..3` are taken at `978a74b`.
+- **Item 1.** (1) Manifest format 3 keeps format 2's layout under the new magic: the type
+  stays `ManifestV2` (the layout's name) and `MANIFEST_V2_MAGIC` stays as the refused magic.
+  A CRC-valid format 2 manifest decodes as `Unsupported(MANIFEST_V2_UNSUPPORTED)` and is
+  refused like a v1 manifest (open: `Unsupported` naming it; create: `DatabaseExists`). (2)
+  The payload format before Phase 22 is `codec::PAYLOAD_FORMAT_2` (written only by fixtures,
+  refused by `decode_record`); segment format 3 is `wal::FORMAT_3`, recognized and refused
+  with `FORMAT_3_UNSUPPORTED` when it must be read, skipped unread when covered, and a format
+  3 segment after a format 4 one is `WalCorrupted`, as any older format is. (3) Local
+  adjustment: recovery's `replay_bytes` (`nexdb-log/src/recovery.rs`), which already refused a
+  format 1 segment before replay, now refuses format 2 and 3 segments there too (shared
+  helper `wal::old_format_unsupported`). Without it the pre-replay lease extension writes a
+  manifest before `WalReader` refuses the segment, and the directory listing changes (found
+  by the format-gate test, `databases_before_phase_22_are_refused` in
+  `crates/nexdb-txn/tests/recovery_v2.rs`).
+- **Item 2.** (4) The tests of the deleted "partition is not 0" rules are deleted with them
+  (`state.rs`: two cases; `components.rs`: one; `segment.rs`: `builder_refuses_another_partition`
+  and the probes of other partitions, replaced by a probe at `u64::MAX`; `view.rs`: a fetch
+  of another partition). `RowId`'s `Debug` is `RowId(5)` (was `RowId(0:5)`; expected messages
+  updated). (5) The decoders' count lower bounds and size constants follow the 8-byte row id
+  (mutation 13 bytes, checkpointed row 17, `MIN_ROW_LEN` 20, the table-file writer's buffer
+  estimate). (6) The encoded sizes moved the async crash-loop pins (debug-build searches,
+  `crates/nexdb-bench/tests/crash_loop.rs`): reference 3 → 24, reference preallocated 18 → 1,
+  LSM 5 → 9 (which now tears a group, so the pin asserts `torn: true`), LSM preallocated
+  33 → 18. `SEED_LSM` and the other crash-loop seeds still cover their paths.
+- **Item 3.** (7) `DataType` moved from `schema.rs` to `types.rs` and is re-exported from
+  `schema` and the crate root, so its paths are unchanged. (8) Added beside the spec's API, all
+  in `types.rs`: `Decimal::new`; `Date::{MIN, MAX, from_days, from_ymd, days, ymd, parse}`;
+  `TimestampMicros::{MIN, MAX, from_micros, micros, parse}`; `Value::date_days`;
+  `DataType::is_valid`; `MAX_DECIMAL_PRECISION`; in the codec `DECIMAL_TYPE_TAG`. (9) Text
+  forms: `Decimal::parse` never rounds (more fraction digits than the scale is an error),
+  accepts `.5` and a sign, rejects `1.`; a timestamp displays its fraction (6 digits) only
+  when it is not zero and parses 1 to 6 fraction digits. `sum_finish` of a type without an
+  integer sum is `InvalidQuery` (defensive; the binder never asks). `p0_type_tag` panics for
+  a non-P0 type (projections refuse them). (10) Call sites of the deleted `Value::data_type()`:
+  the literal's binding type at `query.rs:533` uses `DataType::of_literal` now (nothing else
+  could replace it); `comparable` and the `kind` checks at `query.rs:352`/`:432`/`:446` stay
+  for item 5b, which is a no-op for P0 types. `colblock.rs:232` compares `Value::kind()` with
+  the column's `kind()`. (11) The schema gate: `TableDef::validate` refuses a column of a
+  non-P0 type and `evolve` an `ADD` of one (`InvalidSchema` "… not supported yet (Phase 22
+  item 5b)"); `check_row` and `ADD` defaults check values with `DataType::admits`. (12) The
+  index file's data type is read field by field (the tag, and precision and scale after
+  `DECIMAL_TYPE_TAG`); `FIXED_LEN` counts the one-byte minimum. The index-file tests' crafted
+  one-byte tags use `p0_type_tag`. (13) Temporary arms (20, all
+  `unreachable!("phase-22/5: Decimal, Date and Timestamp columns are refused by the schema
+  gate")`): `nexdb-core` `batch.rs` (`Column::empty`, `with_capacity`); `nexdb-column`
+  `segment.rs` (3, one in a test), `view.rs` (2, one in a test), `file.rs`, `log.rs`,
+  `delta.rs` (a test); `nexdb-lsm` `colblock.rs` (5), `colblock/tests.rs`, `key.rs` (2),
+  `run.rs`; `nexdb-query` `plan.rs` (a literal's text). `index.rs` needed none (its value
+  matches have catch-all arms). Size: above the ≈ 450 estimate — `types.rs` is ≈ 750 lines
+  without its tests (about a third doc comments), the codec ≈ 110, call sites and the gate ≈
+  60, plus the arms. Not split: `types.rs` is one new file holding the spec's API, and a split
+  would land part of it unused.
 
 ## Review log
 
