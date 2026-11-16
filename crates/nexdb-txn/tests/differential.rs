@@ -190,7 +190,13 @@ fn lines_histories_match_the_model_on_every_storage() {
         ddl_ratio: 0.02,
         ..plain.clone()
     };
-    let (mut patches, mut ranges, mut prefixes, mut done, mut refused) = (0, 0, 0, 0, 0);
+    // What ran (code review of item 10, L4): patches applied and refused, ranges with an
+    // excluded two-component bound and several rows, prefix ranges with rows, on both tables.
+    let mut seen = std::collections::BTreeMap::<&str, usize>::new();
+    let two_excluded = |b: &[&std::ops::Bound<usize>]| {
+        b.iter()
+            .any(|b| matches!(b, std::ops::Bound::Excluded(n) if *n == 2))
+    };
     for (cfg, n) in [
         (reference_config(), 300),
         (config(), 300),
@@ -204,30 +210,48 @@ fn lines_histories_match_the_model_on_every_storage() {
             let actual = execute(&mut common::EngineTarget::new(&engine), &ops);
             for (i, (a, b)) in actual.iter().zip(&expected).enumerate() {
                 assert_eq!(a, b, "{:?} seed {s} op {i}: {:?}", cfg.row_storage, ops[i]);
-                match &ops[i] {
-                    Op::UpdateColumns { .. } => {
-                        patches += 1;
-                        done += usize::from(*b == OpResult::Done);
-                        refused += usize::from(matches!(b, OpResult::Failed(_)));
+                let rows = match b {
+                    OpResult::Rows(r) => r.len(),
+                    _ => 0,
+                };
+                let kind = match &ops[i] {
+                    Op::UpdateColumns { .. } if *b == OpResult::Done => "patch applied",
+                    Op::UpdateColumns { .. } if matches!(b, OpResult::Failed(_)) => "patch refused",
+                    Op::LinesScanRange { lower, upper, .. }
+                        if rows > 1
+                            && two_excluded(&[
+                                &lower.as_ref().map(Vec::len),
+                                &upper.as_ref().map(Vec::len),
+                            ]) =>
+                    {
+                        "lines range, excluded two-component bound"
                     }
-                    Op::LinesScanRange { .. } => {
-                        ranges += usize::from(matches!(b, OpResult::Rows(r) if r.len() > 1));
+                    Op::CodeScanRange { lower, upper, .. }
+                        if rows > 1
+                            && two_excluded(&[
+                                &lower.as_ref().map(|(_, d)| 1 + usize::from(d.is_some())),
+                                &upper.as_ref().map(|(_, d)| 1 + usize::from(d.is_some())),
+                            ]) =>
+                    {
+                        "codes range, excluded two-component bound"
                     }
-                    Op::ScanPrefix { .. } => prefixes += 1,
-                    _ => {}
-                }
+                    Op::ScanPrefix { .. } if rows > 0 => "lines prefix",
+                    Op::CodeScanPrefix { .. } if rows > 0 => "codes prefix",
+                    Op::LineInsert { order, .. }
+                        if *order < 0 && matches!(b, OpResult::Inserted(_)) =>
+                    {
+                        "negative order inserted"
+                    }
+                    _ => continue,
+                };
+                *seen.entry(kind).or_default() += 1;
             }
         });
     }
-    eprintln!(
-        "patches {patches} ({done} applied, {refused} refused), ranges of several rows {ranges}, \
-         prefixes {prefixes}"
-    );
+    eprintln!("{seen:#?}");
     if seed::env_seed().is_none() {
-        assert!(
-            done > 1_000 && ranges > 1_000 && prefixes > 500,
-            "{done} {ranges} {prefixes}"
-        );
+        assert_eq!(seen.len(), 7, "{seen:?}");
+        assert!(seen.values().all(|n| *n >= 20), "{seen:?}");
     }
 }
 

@@ -185,7 +185,12 @@ impl Shadow {
             | Op::LineGet { .. }
             | Op::UpdateColumns { .. }
             | Op::ScanPrefix { .. }
-            | Op::LinesScanRange { .. } => {
+            | Op::LinesScanRange { .. }
+            | Op::CodeInsert { .. }
+            | Op::CodeDelete { .. }
+            | Op::CodeGet { .. }
+            | Op::CodeScanPrefix { .. }
+            | Op::CodeScanRange { .. } => {
                 unreachable!("the Phase 0 shadow runs without these")
             }
             Op::Pump { .. } | Op::Compact | Op::RebuildIndex => unreachable!("handled above"),
