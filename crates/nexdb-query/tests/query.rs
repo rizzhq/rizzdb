@@ -698,3 +698,189 @@ fn queries_bind_the_evolved_schema() {
         assert_eq!(r.to_rows(), vec![vec![Value::float(10.0)]], "{path:?}");
     }
 }
+
+/// A `lines` table of the new types (Phase 22 item 5b): `id`, `day Date` (indexed), `price
+/// Decimal(12, 2)`, `wide Decimal(14, 2)`, `at Timestamp`, `big Decimal(18, 0)`.
+fn typed_engine() -> (Engine, TableId) {
+    use nexdb_core::{ColumnDef, DataType, TableDefInput};
+    let c = |name: &str, data_type, nullable| ColumnDef {
+        name: name.to_owned(),
+        data_type,
+        nullable,
+    };
+    let e = Engine::create(Arc::new(SimVfs::new(3)), EngineConfig::default()).unwrap();
+    let (t, _) = e
+        .create_table(TableDefInput {
+            name: "lines".to_owned(),
+            columns: vec![
+                c("id", DataType::Int64, false),
+                c("day", DataType::Date, false),
+                c("price", DataType::decimal(12, 2).unwrap(), true),
+                c("wide", DataType::decimal(14, 2).unwrap(), true),
+                c("at", DataType::Timestamp, true),
+                c("big", DataType::decimal(18, 0).unwrap(), true),
+            ],
+            primary_key: ColumnId::ZERO,
+        })
+        .unwrap();
+    let (i, _) = e.create_index("lines_day", t, ColumnId::new(1)).unwrap();
+    let mut tx = e.begin();
+    for id in 0..30i64 {
+        let null = id % 7 == 3;
+        let opt = |v: Value| if null { Value::Null } else { v };
+        tx.insert(
+            t,
+            Row::new(vec![
+                Value::Int64(id),
+                Value::date_days(i32::try_from(id % 4).unwrap() + 19_000).unwrap(),
+                opt(Value::decimal(id * 1_234 - 9_999, 2).unwrap()),
+                opt(Value::decimal(id * 700, 2).unwrap()),
+                opt(Value::timestamp_micros(id * 3_600_000_001 - 7).unwrap()),
+                Value::Null,
+            ]),
+        )
+        .unwrap();
+    }
+    tx.commit().unwrap();
+    assert!(e.wait_for_index(i, e.visible_ts(), WAIT));
+    (e, t)
+}
+
+/// `q` on every access path (and auto) equals the reference evaluator; returns the auto
+/// result.
+fn same_on_every_path(e: &Engine, t: TableId, q: &Query) -> nexdb_core::query::ResultSet {
+    let tx = e.begin();
+    let def = tx.table_def(t).unwrap();
+    let expected = evaluate(&q.bind(&def).unwrap(), tx.scan(t).unwrap()).unwrap();
+    for force in [
+        AccessPath::Row,
+        AccessPath::Column,
+        AccessPath::Index,
+        AccessPath::TableColumns,
+    ] {
+        match execute(&tx, &q.clone().force_access_path(force)) {
+            Err(Error::AccessPathUnavailable { .. }) => {}
+            Ok(actual) => matches(&expected, &actual).unwrap_or_else(|m| panic!("{force:?}: {m}")),
+            Err(other) => panic!("{force:?}: {other:?}"),
+        }
+    }
+    let auto = execute(&tx, q).unwrap();
+    matches(&expected, &auto).unwrap();
+    auto
+}
+
+/// Phase 22 item 5b (ADR 0026 decisions 1 and 5): filters, `GROUP BY`, `ORDER BY` and the
+/// aggregates on `Decimal`, `Date` and `Timestamp` columns, with their result types, on every
+/// access path against the reference evaluator.
+#[test]
+fn new_type_queries_on_every_path() {
+    use nexdb_core::DataType;
+    let (e, t) = typed_engine();
+    let day = |d: i32| lit(Value::date_days(19_000 + d).unwrap());
+    let cents = |c: i64| lit(Value::decimal(c, 2).unwrap());
+    let q = Query::table("lines")
+        .filter(col("price").ge(cents(1_250)).or(col("day").eq(day(1))))
+        .group_by(["day"])
+        .agg(sum("price"))
+        .agg(avg("price"))
+        .agg(min("at"))
+        .agg(max("price"))
+        .agg(count("at"))
+        .order_by("day", Order::Desc);
+    let r = same_on_every_path(&e, t, &q);
+    let types: Vec<DataType> = r.columns().iter().map(|(_, t)| *t).collect();
+    assert_eq!(
+        types,
+        [
+            DataType::Date,
+            DataType::decimal(18, 2).unwrap(),
+            DataType::Float64,
+            DataType::Timestamp,
+            DataType::decimal(12, 2).unwrap(),
+            DataType::Int64,
+        ]
+    );
+    let rows = r.to_rows();
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[0][0], Value::date_days(19_003).unwrap(), "descending");
+    // A decimal column compares with another precision at its scale, and with a literal of
+    // its scale; dates and timestamps with their literals.
+    for filter in [
+        col("wide").gt(col("price")),
+        col("price").lt(cents(0)).and(col("day").ne(day(2))),
+        col("at").le(lit(Value::timestamp_micros(36_000_000_000).unwrap())),
+        col("day").eq(day(3)),
+    ] {
+        same_on_every_path(&e, t, &Query::table("lines").filter(filter.clone()));
+        same_on_every_path(
+            &e,
+            t,
+            &Query::table("lines")
+                .filter(filter)
+                .select(["id", "price", "at"])
+                .order_by("price", Order::Asc),
+        );
+    }
+    // The exact decimal sum and one-rounding average.
+    let r = same_on_every_path(
+        &e,
+        t,
+        &Query::table("lines").agg(sum("price")).agg(avg("price")),
+    );
+    let sum: i64 = (0..30)
+        .filter(|id| id % 7 != 3)
+        .map(|id| id * 1_234 - 9_999)
+        .sum();
+    assert_eq!(r.to_rows()[0][0], Value::decimal(sum, 2).unwrap());
+    let n = (0..30).filter(|id| id % 7 != 3).count();
+    #[allow(clippy::cast_precision_loss)]
+    let avg = sum as f64 / n as f64 / 100.0;
+    assert_eq!(r.to_rows()[0][1], Value::float(avg));
+}
+
+/// Phase 22 item 5b: what a query of the new types cannot do is rejected when it is built:
+/// `SUM`/`AVG` of a date or timestamp, a decimal literal at another scale, a comparison across
+/// kinds; `SUM` of decimals beyond 18 digits is `NumericOverflow` on every path.
+#[test]
+fn new_type_queries_rejected_at_build_and_decimal_overflow() {
+    let (e, t) = typed_engine();
+    let tx = e.begin();
+    for q in [
+        Query::table("lines").agg(sum("day")),
+        Query::table("lines").agg(avg("at")),
+        Query::table("lines").filter(col("price").eq(lit(Value::decimal(1_250, 3).unwrap()))),
+        Query::table("lines").filter(col("day").eq(lit(19_000))),
+        Query::table("lines").filter(col("at").gt(col("day"))),
+    ] {
+        assert!(
+            matches!(execute(&tx, &q), Err(Error::InvalidQuery { .. })),
+            "{q:?}"
+        );
+    }
+    drop(tx);
+    let mut tx = e.begin();
+    let big = Value::decimal(999_999_999_999_999_999, 0).unwrap();
+    for id in [100, 101] {
+        let mut values = tx.scan(t).unwrap()[0].1.values().to_vec();
+        values[0] = Value::Int64(id);
+        values[5] = big.clone();
+        tx.insert(t, Row::new(values)).unwrap();
+    }
+    tx.commit().unwrap();
+    let one = Query::table("lines")
+        .filter(col("id").eq(lit(100)))
+        .agg(sum("big"));
+    let two = Query::table("lines").agg(sum("big"));
+    let tx = e.begin();
+    for path in [AccessPath::Row, AccessPath::TableColumns] {
+        match execute(&tx, &one.clone().force_access_path(path)) {
+            Err(Error::AccessPathUnavailable { .. }) => continue,
+            r => assert_eq!(r.unwrap().to_rows(), vec![vec![big.clone()]], "{path:?}"),
+        }
+        assert_eq!(
+            execute(&tx, &two.clone().force_access_path(path)),
+            Err(Error::NumericOverflow),
+            "{path:?}"
+        );
+    }
+}

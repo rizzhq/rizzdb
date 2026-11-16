@@ -85,6 +85,8 @@ impl Acc {
         self.non_null += 1;
         match v {
             Value::Int64(x) => self.int_sum += i128::from(*x),
+            // Phase 22 (ADR 0026 decision 5): decimals sum their units exactly.
+            Value::Decimal(d) => self.int_sum += i128::from(d.units()),
             Value::Float64(x) => {
                 self.float_sum += x.get();
                 if x.get().is_finite() {
@@ -127,7 +129,25 @@ impl Acc {
                 Value::Int64(i64::try_from(self.int_sum).map_err(|_| Error::NumericOverflow)?),
                 0.0,
             ),
+            AggFunc::Sum if matches!(agg.input, DataType::Decimal { .. }) => {
+                let DataType::Decimal { scale, .. } = agg.input else {
+                    unreachable!()
+                };
+                let units = i64::try_from(self.int_sum).map_err(|_| Error::NumericOverflow)?;
+                let sum = Value::decimal(units, scale).map_err(|_| Error::NumericOverflow)?;
+                (sum, 0.0)
+            }
             AggFunc::Sum => (Value::float(self.float_sum), tol(self.abs_sum)),
+            AggFunc::Avg if matches!(agg.input, DataType::Decimal { .. }) => {
+                let DataType::Decimal { scale, .. } = agg.input else {
+                    unreachable!()
+                };
+                // The exact sum converted once, divided by the count, then by `10^scale`.
+                #[allow(clippy::cast_precision_loss)]
+                let avg =
+                    self.int_sum as f64 / self.non_null as f64 / 10i64.pow(u32::from(scale)) as f64;
+                (Value::float(avg), 0.0)
+            }
             AggFunc::Avg if agg.input == DataType::Int64 => {
                 // Exact sum, one rounding: i128 → f64 then divide.
                 #[allow(clippy::cast_precision_loss)]

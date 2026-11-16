@@ -8,6 +8,7 @@ use crate::batch::{Column, ResultBatch};
 use crate::error::{Error, Result};
 use crate::ids::ColumnId;
 use crate::schema::{DataType, TableDef};
+use crate::types::TypeKind;
 use crate::value::Value;
 
 /// A comparison operator.
@@ -349,7 +350,7 @@ impl Query {
             None => None,
             Some(e) => {
                 let bound = bind_expr(e, &column)?;
-                if !matches!(bound.data_type(), None | Some(DataType::Bool)) {
+                if !is_boolean(&bound) {
                     return invalid("the filter is not boolean");
                 }
                 Some(bound)
@@ -401,7 +402,7 @@ impl Query {
                 .iter()
                 .position(|(n, _)| n == name)
                 .ok_or_else(|| Error::UnknownColumnName { name: name.clone() })?;
-            if output[position].1 == DataType::Json {
+            if !output[position].1.is_orderable() {
                 return invalid("ORDER BY on Json");
             }
             order_by.push((position, *order));
@@ -418,6 +419,12 @@ impl Query {
     }
 }
 
+/// Whether an expression is boolean or a NULL literal (a filter, an `AND`/`OR`/`NOT`
+/// operand).
+fn is_boolean(e: &BoundExpr) -> bool {
+    e.data_type().is_none_or(|t| t.kind() == TypeKind::Bool)
+}
+
 fn invalid<T>(message: &str) -> Result<T> {
     Err(Error::InvalidQuery {
         message: message.to_owned(),
@@ -429,7 +436,7 @@ fn bind_expr(
     column: &impl Fn(&str) -> Result<(ColumnId, DataType)>,
 ) -> Result<BoundExpr> {
     let boolean = |b: &BoundExpr, what: &str| {
-        if matches!(b.data_type(), None | Some(DataType::Bool)) {
+        if is_boolean(b) {
             Ok(())
         } else {
             invalid(&format!("{what} needs boolean operands"))
@@ -443,8 +450,9 @@ fn bind_expr(
         Expr::Literal(v) => BoundExpr::Literal(v.clone()),
         Expr::Cmp(op, a, b) => {
             let (a, b) = (bind_expr(a, column)?, bind_expr(b, column)?);
+            // ADR 0026 decision 5: same kind, and a decimal's scale (not its precision).
             match (a.data_type(), b.data_type()) {
-                (Some(x), Some(y)) if x != y => {
+                (Some(x), Some(y)) if !DataType::comparable(x, y) => {
                     return invalid(&format!("comparison of {x:?} with {y:?}"));
                 }
                 (Some(DataType::Json), _) | (_, Some(DataType::Json))
@@ -491,12 +499,15 @@ fn bind_agg(
         return Ok((bound, "count(*)".to_owned(), DataType::Int64));
     };
     let (id, input) = column(name)?;
-    let output = match (agg.func, input) {
-        (AggFunc::Count, _) => DataType::Int64,
-        (AggFunc::Sum, DataType::Int64 | DataType::Float64) => input,
-        (AggFunc::Avg, DataType::Int64 | DataType::Float64) => DataType::Float64,
-        (AggFunc::Min | AggFunc::Max, t) if t != DataType::Json => t,
-        (f, t) => return invalid(&format!("{}({t:?})", f.name())),
+    // ADR 0026 decision 5: the result types come from the input type.
+    let output = match agg.func {
+        AggFunc::Count => Some(DataType::Int64),
+        AggFunc::Sum => input.sum_type(),
+        AggFunc::Avg => input.avg_type(),
+        AggFunc::Min | AggFunc::Max => input.is_orderable().then_some(input),
+    };
+    let Some(output) = output else {
+        return invalid(&format!("{}({input:?})", agg.func.name()));
     };
     let bound = BoundAgg {
         func: agg.func,
