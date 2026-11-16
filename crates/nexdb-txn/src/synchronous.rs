@@ -14,7 +14,7 @@ use std::any::Any;
 use std::collections::BTreeMap;
 use std::sync::atomic::AtomicU64 as StdAtomicU64;
 
-use nexdb_core::Timestamp;
+use nexdb_core::{Row, Timestamp};
 use nexdb_log::Record;
 
 use crate::locks::LockStats;
@@ -32,14 +32,21 @@ pub(crate) trait SyncWriter: Send {
     /// Whether `record` touches this representation's table (catalog records: never).
     fn touches(&self, record: &Record) -> bool;
     /// Applies `record` to the writer's private state, publishing nothing (also the handover's
-    /// catch-up and attach tail); may unwind.
-    fn apply_private(&mut self, record: &Record);
+    /// catch-up and attach tail); may unwind. `images[i]` is mutation `i`'s after-image if it
+    /// is a patch (Phase 22; empty for a catalog record).
+    fn apply_private(&mut self, record: &Record, images: &[Option<Row>]);
     /// Publishes the private state as the new root; the previous root goes to `retired`.
     fn publish(&mut self, locks: &LockStats, retired: &mut Retired);
     /// Applies privately, then publishes the new root as its last action; may unwind (caught
     /// by the caller).
-    fn apply(&mut self, record: &Record, locks: &LockStats, retired: &mut Retired) {
-        self.apply_private(record);
+    fn apply(
+        &mut self,
+        record: &Record,
+        images: &[Option<Row>],
+        locks: &LockStats,
+        retired: &mut Retired,
+    ) {
+        self.apply_private(record, images);
         self.publish(locks, retired);
     }
     /// Raises `applied` (Release) after the writer applied the commit at `ts` (Phase 21 P1a:
@@ -334,7 +341,13 @@ impl SyncReps {
     /// each of their `applied` to the record's `commit_ts`. Writers of other tables are not
     /// called (Phase 21 P1a, ADR 0024 decision 5): their coverage upper bound is `visible_ts`.
     #[allow(clippy::disallowed_methods)] // measurement only (Phase 10 spec, "Clock seam")
-    pub fn apply(&mut self, record: &Record, locks: &LockStats, stats: &SyncStats) {
+    pub fn apply(
+        &mut self,
+        record: &Record,
+        images: &[Option<Row>],
+        locks: &LockStats,
+        stats: &SyncStats,
+    ) {
         let ts = record.commit_ts();
         let mut failed = Vec::new();
         let timed = locks.enabled();
@@ -347,7 +360,7 @@ impl SyncReps {
             let started = timed.then(std::time::Instant::now);
             let applied = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let _inject = InjectGuard::set(inject);
-                writer.apply(record, locks, retired);
+                writer.apply(record, images, locks, retired);
             }));
             if let Some(started) = started {
                 let relaxed = std::sync::atomic::Ordering::Relaxed;
@@ -431,7 +444,7 @@ impl Drop for PoisonOnUnwind<'_> {
 pub(crate) mod testing {
     use std::collections::BTreeMap;
 
-    use nexdb_core::{TableId, Timestamp, Value};
+    use nexdb_core::{Row, TableId, Timestamp, Value};
     use nexdb_log::{MutationOp, Record};
 
     use super::{Retired, SyncWriter, injection_point};
@@ -488,9 +501,7 @@ pub(crate) mod testing {
                 Value::Int64(v) => Some(v),
                 _ => Some(0),
             },
-            MutationOp::Patch { .. } => unreachable!(
-                "phase-22/8b1: replay refuses patches, and nothing writes them before item 8b2"
-            ),
+            MutationOp::Patch { .. } => unreachable!("test records hold no patches"),
             MutationOp::Delete => None,
         }
     }
@@ -571,7 +582,7 @@ pub(crate) mod testing {
             }
         }
 
-        fn apply_private(&mut self, record: &Record) {
+        fn apply_private(&mut self, record: &Record, _images: &[Option<Row>]) {
             let Record::Commit(c) = record else {
                 return;
             };
@@ -927,7 +938,7 @@ mod loom_tests {
         let rep = RepId::Projection(nexdb_core::ProjectionId::ZERO);
         let mut writer = LogWriter::new(rep, T, shared.clone(), Timestamp::ZERO);
         writer.panic_at = panic_at;
-        writer.apply_private(&record(1));
+        writer.apply_private(&record(1), &[None]);
         let mut sync = SyncReps::new(None);
         writer.attach(&LockStats::default(), &mut sync.retired, Timestamp::new(1));
         sync.insert(Box::new(writer));
@@ -937,7 +948,12 @@ mod loom_tests {
     /// The commit's publication steps after the authority apply: synchronous apply (root,
     /// then `applied`), then `visible_ts` (the order of `Txn::publish`).
     fn commit(sync: &mut SyncReps, visible: &AtomicU64, ts: u64) {
-        sync.apply(&record(ts), &LockStats::default(), &SyncStats::default());
+        sync.apply(
+            &record(ts),
+            &[None],
+            &LockStats::default(),
+            &SyncStats::default(),
+        );
         visible.store(ts, Ordering::Release);
     }
 

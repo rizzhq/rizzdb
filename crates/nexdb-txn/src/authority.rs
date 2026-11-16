@@ -6,22 +6,26 @@
 
 use std::collections::BTreeSet;
 
-use nexdb_core::{Key, Result, RowId, TableDef, Timestamp, Value};
+use nexdb_core::{ColumnId, Key, Result, Row, RowId, TableDef, Timestamp, Value};
 
 use crate::table::TableReader;
 use nexdb_log::components::{TableFileHeader, TableFileWriter};
 use nexdb_log::files::FileId;
 pub use nexdb_log::manifest::{ComponentEdit, FullStateEntry, TableComponent};
-use nexdb_log::{Checkpointer, RowMutation, Vfs};
+use nexdb_log::{Checkpointer, MutationOp, RowMutation, Vfs};
 
 use crate::locks::{WORK_BOUND, rank};
 
 /// One mutation as applied, with what the engine knows about the version it supersedes
-/// (Phase 13a spec, "Authority trait").
+/// (Phase 13a spec, "Authority trait") and, from Phase 22, its full after-image.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Applied<'a> {
     /// The mutation.
     pub mutation: &'a RowMutation,
+    /// The full after-image: a put's row, or a patch's resolved image (ADR 0027 decision 2:
+    /// built in `prepare`, or in replay from the version the patch supersedes); `None` for a
+    /// delete. Storages and representations read rows from here, never from a `Put`.
+    pub row: Option<&'a Row>,
     /// `None` for an insert; for an update or delete, the superseded version's encoded length
     /// (`row_len`) and its primary key. Exact: first-committer-wins guarantees the version the
     /// transaction read at `read_ts` is the one it supersedes (computed in `Txn::prepare`).
@@ -33,8 +37,35 @@ impl<'a> Applied<'a> {
     pub fn insert(mutation: &'a RowMutation) -> Self {
         Self {
             mutation,
+            row: put_row(mutation),
             prev: None,
         }
+    }
+
+    /// `mutation` with its after-image: a put's row, else `image` (a patch's resolved image;
+    /// `None` for a delete).
+    pub fn new(mutation: &'a RowMutation, image: Option<&'a Row>, prev: Option<Prev<'a>>) -> Self {
+        Self {
+            mutation,
+            row: put_row(mutation).or(image),
+            prev,
+        }
+    }
+
+    /// The slots a patch changed (ascending); `None` for a put or a delete ("all slots").
+    pub fn changed(&self) -> Option<impl Iterator<Item = ColumnId> + '_> {
+        match &self.mutation.op {
+            MutationOp::Patch { slots, .. } => Some(slots.iter().map(|(c, _)| *c)),
+            MutationOp::Put(_) | MutationOp::Delete => None,
+        }
+    }
+}
+
+/// A put's row (`None` for a delete or a patch).
+pub(crate) fn put_row(m: &RowMutation) -> Option<&Row> {
+    match &m.op {
+        MutationOp::Put(row) => Some(row),
+        MutationOp::Delete | MutationOp::Patch { .. } => None,
     }
 }
 

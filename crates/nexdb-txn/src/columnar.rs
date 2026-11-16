@@ -16,12 +16,14 @@ use nexdb_core::{
     Column, ColumnId, ColumnVec, Dict, Key, KeyRange, Result, Row, RowId, TableDef, Timestamp,
     Value, ValueRange,
 };
-use nexdb_log::MutationOp;
 
 use crate::authority::{
     Applied, CheckpointTicket, ComponentEdit, ComponentFiles, FullStateDurability, RetainedBatch,
     RetainedValues, TableComponent, assert_outside_commit_section, retained_cost, write_full_state,
 };
+#[cfg(all(test, not(loom)))]
+use nexdb_log::MutationOp;
+
 use crate::catalog::{GcStats, PruneStep};
 use crate::chunked::{self, ChunkSource, KeysChunk, RowsChunk};
 use crate::locks::{LockClass, LockStats, WORK_BOUND};
@@ -332,14 +334,11 @@ impl ApplySink for AppendOnlyColumnar {
             // Replay raises the counter above every replayed `RowId` (ADR 0018).
             self.next_sequence
                 .fetch_max(m.row_id.sequence + 1, Ordering::Relaxed);
-            match &m.op {
-                MutationOp::Put(row) => c.push(&self.def, m.row_id, commit_ts, row),
-                MutationOp::Patch { .. } => unreachable!(
-                    "phase-22/8b1: replay refuses patches, and nothing writes them before item 8b2"
-                ),
-                MutationOp::Delete => {
-                    unreachable!("engine bug: a delete reached the append-only authority")
-                }
+            // Inserts only: an update, patch or delete is refused before it is logged
+            // (`ApplySink::supports_updates`) and by replay's row rules.
+            match applied.row {
+                Some(row) if applied.prev.is_none() => c.push(&self.def, m.row_id, commit_ts, row),
+                _ => unreachable!("engine bug: a rewrite reached the append-only authority"),
             }
         }
     }
@@ -585,9 +584,7 @@ mod tests {
             a.get(Timestamp::new(2), RowId::new(1)).unwrap(),
             match &late.op {
                 MutationOp::Put(r) => Some(r.clone()),
-                MutationOp::Patch { .. } => unreachable!(
-                    "phase-22/8b1: replay refuses patches, and nothing writes them before item 8b2"
-                ),
+                MutationOp::Patch { .. } => unreachable!("test records hold no patches"),
                 MutationOp::Delete => None,
             }
         );

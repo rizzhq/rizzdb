@@ -38,10 +38,12 @@ use nexdb_column::{DeltaRoot, DeltaWriter, Segment};
 use nexdb_core::{
     ColumnId, Error, Key, KeyRange, Result, Row, RowId, TableDef, Timestamp, Value, ValueRange,
 };
+#[cfg(all(test, not(loom)))]
+use nexdb_log::MutationOp;
 use nexdb_log::checkpoint::RetireQueue;
 use nexdb_log::files::{FileId, corrupted};
 use nexdb_log::manifest::{LsmEntry, LsmTree, LsmTreeKind, RunRef};
-use nexdb_log::{Checkpointer, MutationOp, Vfs};
+use nexdb_log::{Checkpointer, Vfs};
 use nexdb_lsm::colblock::{BlockFormat, ColumnSpec};
 use nexdb_lsm::key::row_key;
 use nexdb_lsm::{
@@ -2625,8 +2627,10 @@ impl ApplySink for LsmAuthority {
             self.next_sequence.fetch_max(seq + 1, Ordering::Relaxed);
             self.committed_next.fetch_max(seq + 1, Ordering::Relaxed);
             let prev = a.prev.map_or(0, |p| u64::from(p.len));
-            match &m.op {
-                MutationOp::Put(row) => {
+            // Phase 22: the after-image (a put's row or a patch's resolved image); an update or
+            // a patch writes no key-tree entry (its key is unchanged).
+            match a.row {
+                Some(row) => {
                     w.rows.append(m.row_id, commit_ts, Some(row.values()));
                     if a.prev.is_none() {
                         let key: std::sync::Arc<[u8]> = self.def.key_of(row).as_bytes().into();
@@ -2635,10 +2639,7 @@ impl ApplySink for LsmAuthority {
                     let new = nexdb_log::codec::row_len(row) as u64;
                     self.live_bytes.fetch_add(new, Ordering::Relaxed);
                 }
-                MutationOp::Patch { .. } => unreachable!(
-                    "phase-22/8b1: replay refuses patches, and nothing writes them before item 8b2"
-                ),
-                MutationOp::Delete => {
+                None => {
                     w.rows.append(m.row_id, commit_ts, None);
                     debug_assert!(a.prev.is_some(), "a delete supersedes a live row");
                     if let Some(p) = a.prev {

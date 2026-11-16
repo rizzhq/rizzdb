@@ -48,6 +48,9 @@ pub(crate) struct Pending {
     pub record: Record,
     /// Per mutation, the superseded version (the authorities' `Applied::prev`).
     pub prevs: Vec<Option<OwnedPrev>>,
+    /// Phase 22: per mutation, a patch's after-image (`Applied::row`), built in `prepare`,
+    /// outside the section; `None` for a put or a delete (and every mutation of DDL).
+    pub images: Vec<Option<nexdb_core::Row>>,
     /// The tables the commit mutates, in `TableId` order (Phase 21, ADR 0024 decision 3;
     /// none for DDL): the publish step applies exactly these, without a catalog lookup.
     pub tables: Vec<std::sync::Arc<crate::Table>>,

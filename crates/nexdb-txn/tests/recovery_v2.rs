@@ -601,11 +601,11 @@ fn engine_replay_validates_against_the_authorities() {
     }
 }
 
-/// Phase 22 item 8a: the log's state resolves a patch of row 0 of table 0 (its version at 2)
-/// to an after-image, but the engine's replay refuses patches until item 8b1 (a row-level
-/// violation of `Fail`: `WalCorrupted`); nothing writes them before item 8b2.
+/// Phase 22 items 8a–8b1: a replayed patch of a live row resolves to the after-image the log's
+/// state computes, and the engine applies it (the table's storage and its index); a patch of a
+/// missing row or of another version is a row-level violation with the state's verdict.
 #[test]
-fn engine_replay_refuses_patches_until_item_8b1() {
+fn engine_replay_applies_patches() {
     let patch = |base_ts| RowMutation {
         table: t(0),
         row_id: rid(0),
@@ -622,8 +622,27 @@ fn engine_replay_refuses_patches_until_item_8b1() {
         m.tables[&t(0)].rows[&rid(0)].1,
         Row::new(vec![row.values()[0].clone(), Value::Int64(5)])
     );
-    let reason = wal_corrupted(open(&bad_fixture(&records)));
-    assert!(reason.contains("does not replay yet"), "{reason}");
+    let e = open(&bad_fixture(&records)).unwrap();
+    assert_eq!(state(&e), model(&records, 19));
+    drop(e);
+    for (bad, expected) in [
+        (patch(base.get() - 1), "patch of another version"),
+        (
+            RowMutation {
+                row_id: rid(99),
+                ..patch(base.get())
+            },
+            "patch of a missing row",
+        ),
+    ] {
+        let records = with_record_19(vec![bad]);
+        let reason = wal_corrupted(open(&bad_fixture(&records)));
+        let rule = model(&records, 18).validate(&records[18]).unwrap_err();
+        assert!(
+            reason.contains(expected) && reason.ends_with(&rule),
+            "{reason}"
+        );
+    }
 }
 
 /// Review 13a-3 through the engine: a delete frees a key for an insert in the same record; two

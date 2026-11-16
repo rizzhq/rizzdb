@@ -26,7 +26,7 @@ fn loom_excluded_reader_never_sees_a_rewritten_projection() {
     builder.check(|| {
         let (shared, mut writer) = fixture(2, 2);
         for t in 1..=3 {
-            writer.apply_private(&record(t, &[(0, i64::try_from(t).unwrap())]));
+            writer.apply_private(&record(t, &[(0, i64::try_from(t).unwrap())]), &[None]);
         }
         attach(&mut writer, 3);
         let section = Arc::new(Mutex::new(writer));

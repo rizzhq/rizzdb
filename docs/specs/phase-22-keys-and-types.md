@@ -1146,6 +1146,23 @@ Clarifications made during implementation (added by implementation commits).
   `patches_resolve_against_the_live_version` (`state.rs`: both violations, the slot rules,
   the resolved image and prev, a chain of two patches, a row stored before an `ADD`). No WAL
   bytes change for existing records, so the crash-loop pins cannot move.
+- **Item 8b1.** (44) `Applied { mutation, row, prev }` (`Applied::new` takes a patch's image;
+  `Applied::insert`; `changed()` returns a patch's slots, `None` otherwise). The reference,
+  columnar and LSM `apply` and the index writer's `apply_mutation(ts, &Applied)` read
+  `a.row`; the reference table's debug record rules take the `Applied`. `Pending` and `Prepared`
+  carry `images` (all `None` until item 8b2), `catalog::apply_commit` takes them, the commit
+  stream carries `Arc<Published>` (record and images, `Deref` to the record; also the shadow
+  validator's history), `SyncWriter::apply_private`/`apply` and `SyncReps::apply` take the
+  images, and the handover's catch-up passes them. Replay builds `Applied` from
+  `ResolvedRows::images` and gives the images to `loaded::apply`; `ProjectionWriter::apply_commit`
+  and `IndexWriter::replay_exact` take them and return `Unsupported` ("patch in derived
+  replay", checked before anything is applied) for a patch without one, so a loaded
+  representation is rebuilt with the reason "replay error (record at T): unsupported: patch
+  in derived replay" (the `Unsupported` prefix is the error's display; items 9 and 8c narrow
+  this). The 8a refusal and every `phase-22/8b1` arm are gone (the test-only matches over
+  test records keep an `unreachable!`). Test: `engine_replay_applies_patches`
+  (`recovery_v2.rs`, was `engine_replay_refuses_patches_until_item_8b1`): a replayed patch
+  equals the log state's result, and its two violations have the state's verdict.
 
 ## Review log
 

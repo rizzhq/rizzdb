@@ -133,6 +133,9 @@ struct Prepared {
     /// Per mutation, the superseded version (`None` for inserts): what the authorities'
     /// `apply` receives as `Applied::prev`.
     prevs: Vec<Option<OwnedPrev>>,
+    /// Phase 22: per mutation, a patch's after-image (`Applied::row`); `None` for puts and
+    /// deletes (item 8b2 builds patches).
+    images: Vec<Option<Row>>,
     /// The tables the write set touches, in `TableId` order, resolved once from the
     /// transaction's snapshot (Phase 21 spec, "Apply algorithm", step 1).
     tables: Vec<Arc<Table>>,
@@ -1205,6 +1208,7 @@ impl<'e> Txn<'e> {
             record,
             prepared.keys,
             prepared.prevs,
+            prepared.images,
             prepared.tables,
         ) {
             return (Err(e), Some(trace));
@@ -1305,10 +1309,12 @@ impl<'e> Txn<'e> {
                 })
             })
             .collect();
+        let images = vec![None; mutations.len()];
         Ok(Prepared {
             keys,
             mutations,
             prevs,
+            images,
             tables,
         })
     }
@@ -1410,6 +1416,7 @@ impl<'e> Txn<'e> {
         record: Record,
         keys: Vec<Key>,
         prevs: Vec<Option<OwnedPrev>>,
+        images: Vec<Option<Row>>,
         tables: Vec<Arc<Table>>,
     ) -> Result<()> {
         let engine = self.engine;
@@ -1468,6 +1475,7 @@ impl<'e> Txn<'e> {
         section.queue.push_back(Pending {
             record,
             prevs,
+            images,
             tables,
             durability: self.durability,
         });

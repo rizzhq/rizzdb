@@ -208,6 +208,7 @@ fn commit(
         .zip(&prevs)
         .map(|(m, p)| Applied {
             mutation: m,
+            row: crate::authority::put_row(m),
             prev: p.as_ref().map(|(len, key)| Prev { len: *len, key }),
         })
         .collect();
@@ -763,6 +764,7 @@ fn get_by_key_reports_an_excluded_reader_and_corruption() {
         ts(4),
         &[Applied {
             mutation: &m,
+            row: crate::authority::put_row(&m),
             prev: Some(Prev {
                 len: 3,
                 key: &other,
