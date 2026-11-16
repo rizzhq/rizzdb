@@ -22,7 +22,10 @@ pub use crate::manifest::{
 };
 use crate::probe::{Phase, PhaseProbe, mark};
 use crate::vfs::Vfs;
-use crate::wal::{is_format_1_segment, list_segments, segment_holds_data};
+use crate::wal::{
+    FORMAT_2, FORMAT_3, SegmentHeader, is_format_1_segment, list_segments, old_format_unsupported,
+    segment_holds_data,
+};
 
 /// P0 checkpoint file magic (last byte = format version). P0 checkpoints are no longer read
 /// (Phase 19, decision D2); the test fixtures write them for the refusal tests.
@@ -71,9 +74,10 @@ pub fn legacy_unsupported(name: &str, format: &str) -> Error {
 /// [`legacy_unsupported`] error naming it and its format, checked in this order: a CRC-valid
 /// format 1 manifest; a P0 checkpoint above timestamp 0; a WAL segment with a genuine format 1
 /// header that holds data (a format 2 header whose format byte was corrupted to 1 is not one:
-/// it stays `WalCorrupted`). Nothing is read beyond what recognizing them needs. `open` refuses
-/// such a directory with this error when no valid manifest exists, `create` as a directory
-/// holding data; no file is removed.
+/// it stays `WalCorrupted`); since Phase 22, a format 2 or 3 segment that holds data (with
+/// the WAL reader's error for it). Nothing is read beyond what recognizing them needs. `open`
+/// refuses such a directory with this error when no valid manifest exists, `create` as a
+/// directory holding data; no file is removed.
 ///
 /// # Errors
 ///
@@ -100,6 +104,13 @@ pub fn legacy_database(vfs: &dyn Vfs, names: &[String]) -> Result<Option<Error>>
         let data = vfs.open(&segment)?.read_all()?;
         if is_format_1_segment(&data) && segment_holds_data(&data) {
             return Ok(Some(legacy_unsupported(&segment, "WAL format 1")));
+        }
+        // Phase 22: a format 2 or 3 segment holding data is an older database's too.
+        if let Some(h) = SegmentHeader::parse(&data)
+            && matches!(h.format, FORMAT_2 | FORMAT_3)
+            && segment_holds_data(&data)
+        {
+            return Ok(old_format_unsupported(&segment, h.format));
         }
     }
     Ok(None)

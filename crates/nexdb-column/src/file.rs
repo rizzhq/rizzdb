@@ -44,7 +44,7 @@ use nexdb_core::{
     ColumnId, DataType, Error, F64, Json, ProjectionDef, ProjectionId, Result, RowId, TableDef,
     TableId, Timestamp, Value,
 };
-use nexdb_log::codec::{Reader, Writer, get_value, p0_type_tag, put_value};
+use nexdb_log::codec::{Reader, Writer, get_value, p0_type_from_tag, p0_type_tag, put_value};
 use nexdb_log::files::{
     FileId, FileKind, FileRef, HEADER_LEN, check_header, corrupted, encode_header, file_name,
 };
@@ -1265,7 +1265,9 @@ pub fn load_segment_file(
             .columns
             .iter()
             .zip(&expect.columns)
-            .all(|((id, tag), (eid, et))| *id == u32::from(eid.get()) && *tag == p0_type_tag(*et));
+            .all(|((id, tag), (eid, et))| {
+                *id == u32::from(eid.get()) && p0_type_from_tag(*tag).as_ref() == Ok(et)
+            });
     if !columns_match {
         return Err(fail(
             5,

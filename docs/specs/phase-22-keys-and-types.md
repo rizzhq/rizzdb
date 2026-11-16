@@ -889,11 +889,34 @@ Clarifications made during implementation (added by implementation commits).
   gate")`): `nexdb-core` `batch.rs` (`Column::empty`, `with_capacity`); `nexdb-column`
   `segment.rs` (3, one in a test), `view.rs` (2, one in a test), `file.rs`, `log.rs`,
   `delta.rs` (a test); `nexdb-lsm` `colblock.rs` (5), `colblock/tests.rs`, `key.rs` (2),
-  `run.rs`; `nexdb-query` `plan.rs` (a literal's text). `index.rs` needed none (its value
+  `run.rs`; and `nexdb-query` `plan.rs` (a literal's text), which the review of items 1–3
+  replaced permanently (M1, note 14), so 19 remain. `index.rs` needed none (its value
   matches have catch-all arms). Size: above the ≈ 450 estimate — `types.rs` is ≈ 750 lines
   without its tests (about a third doc comments), the codec ≈ 110, call sites and the gate ≈
   60, plus the arms. Not split: `types.rs` is one new file holding the spec's API, and a split
   would land part of it unused.
+- **Review of items 1–3.** (14) A plan's literals render through `Value::literal_text`
+  (`types.rs`): the P0 forms as before, `decimal'12.50'`, `date'2024-10-04'`,
+  `timestamp'…'`; literal-only filters of the new types (no column, so the schema gate does
+  not apply) bind, explain and execute. (15) `Txn::get_by_pk` returns `TypeMismatch` (naming
+  the key column) for a key its column's type does not admit, NULL included, before any
+  storage sees it (the LSM's `encode_pk` panicked on one, the new types and the older
+  `Float64`/NULL cases alike). The other key-taking paths are safe: `insert` checks the row
+  first, `update`/`delete` take a `RowId`, `multi_get` takes `RowId`s, recovery's
+  `key_owner` gets keys of validated rows, and `scan_range` already validates its bounds.
+  (16) `TableDef::validate` and `evolve` (`ADD`) check `DataType::is_valid` before the gate,
+  so the check stays when item 5b removes the gate. (17) For item 5a: the column block's
+  row check (`colblock.rs`, `ColumnBlockBuilder::push`) compares `TypeKind`, which ignores a
+  decimal's scale; item 5a replaces it with `DataType::admits`. (18) `p0_type_from_tag` is
+  used by the projection file's S5 check (`nexdb-column/src/file.rs`), which compares the
+  decoded type with the catalog's, as the change table says. (19) `legacy_database` also
+  recognizes a format 2 or 3 segment holding data, so a directory without a manifest gets the
+  older-database `Unsupported`; `segment_holds_data` counts a CRC-valid frame of an older
+  payload format as data (since item 1 a format 2 segment's frames no longer decoded, so
+  such a segment had stopped counting as data at all). (20) CI runs the crash-loop tests in
+  debug builds (`cargo nextest run --workspace`, plain and with `NEXDB_LSM_TINY=1` and
+  `NEXDB_STORAGE=column`), the profile the pins were searched in; the pinned tests pass under
+  all three.
 
 ## Review log
 
@@ -926,6 +949,13 @@ the work item becomes `Reviewed`.
 | spec | agent review round 2 (low 9) | The dispatch check misses braced imports | Pattern `(Value|DataType|TypeKind)::\{[^}]*\b(Decimal|Date|Timestamp)\b` and a fixture line added (exit 4, "Dispatch check", test plan) |
 | spec | agent review round 2 (low 10) | Format gate after the `RowId` change | Items 1 and 2 swapped: the gate (item 1) lands before the 8-byte `RowId` (item 2) |
 | spec | agent review round 2 (low 11) | Text: `replay_exact` is at index.rs:920; `RowLookup` has no `def_at`; `mutation_at` (meta.rs:147) takes the key only from a `Put` | Line fixed in both places; `lookup.def(table)`, valid because `validate_meta` requires the record's catalog version to be current (meta.rs:173); patch violations pass the key from `OwnedPrev::key` |
+| 1–3 | review (M1) | A Decimal/Date/Timestamp literal crashes `EXPLAIN`: `plan.rs:373` `literal()` hit a phase-22/5 `unreachable!`; `bind_expr` accepts literal-only comparisons and `IS NULL` | `Value::literal_text` in `types.rs`, `plan.rs` calls it; test `explain_renders_new_type_literals` (explain and every access path, each new type); note 14 |
+| 1–3 | review (M2) | `Txn::get_by_pk` with a wrong-type key panics on LSM tables (`encode_pk`, `key.rs:43`) | `TypeMismatch` unless the key column's type admits the key; test `get_by_pk_rejects_keys_of_another_type` (reference and LSM; Date, Float64, NULL, Text keys); other entry points checked (note 15) |
+| 1–3 | review (L1) | `validate`/`evolve` do not call `DataType::is_valid` | Added before the gate; tested; note 16 |
+| 1–3 | review (L2) | `colblock.rs:627` compares `TypeKind` (ignores decimal scale) | Left for item 5a, which uses `admits` (note 17) |
+| 1–3 | review (L3) | `p0_type_from_tag` is test-only | Used by the projection file's S5 check; the change table stands (note 18) |
+| 1–3 | review (L4) | `legacy_database` (`checkpoint.rs:81`) recognizes only format 1 | Formats 2 and 3 recognized; `segment_holds_data` counts CRC-valid frames of older payload formats; a manifest-less case in `databases_before_phase_22_are_refused`; note 19 |
+| 1–3 | review (question) | CI profile of the async crash loops vs the debug pin search | CI runs debug builds (three jobs); pins pass under each (note 20) |
 
 ## Retro
 

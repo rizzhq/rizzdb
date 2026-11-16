@@ -1106,7 +1106,17 @@ fn databases_before_phase_22_are_refused() {
         data[..HEADER_LEN].copy_from_slice(&old.encode());
     });
 
-    for (vfs, file) in [(&vfs, &manifest), (&segments, &first)] {
+    // Without a manifest, a genuine format 3 segment (payload format 2, written by the
+    // fixture writer) names the older database (review L4).
+    let manifestless = SimVfs::new(7);
+    write_wal(&manifestless, &history()[..4], 4, FORMAT_3, 0).unwrap();
+    let old_first = segment_name(Timestamp::new(1));
+
+    for (vfs, file) in [
+        (&vfs, &manifest),
+        (&segments, &first),
+        (&manifestless, &old_first),
+    ] {
         let files = snapshot(vfs);
         match open(vfs) {
             Err(Error::Unsupported { message }) => assert!(

@@ -70,6 +70,37 @@ fn engine(vfs: &SimVfs) -> (Engine, TableId) {
     (e, t)
 }
 
+/// Phase 22 review (M2): a key its column's type does not admit (another P0 type, a new
+/// type, NULL) is `TypeMismatch` on reference and LSM tables, never a panic in the key
+/// encoding.
+#[test]
+fn get_by_pk_rejects_keys_of_another_type() {
+    for cfg in [reference(), config()] {
+        let lsm = cfg.row_storage != nexdb_txn::RowStorage::Reference;
+        let e = Engine::create(Arc::new(SimVfs::new(1)), cfg).unwrap();
+        let (t, _) = e.create_table(kv("kv")).unwrap();
+        let mut tx = e.begin();
+        tx.insert(t, row(1, "a")).unwrap();
+        tx.commit().unwrap();
+        let tx = e.begin();
+        for key in [
+            Value::date_days(1).unwrap(),
+            Value::float(1.0),
+            Value::Null,
+            Value::text("1"),
+        ] {
+            assert_eq!(
+                tx.get_by_pk(t, &key),
+                Err(Error::TypeMismatch {
+                    column: ColumnId::ZERO
+                }),
+                "{key:?}, lsm {lsm}"
+            );
+        }
+        assert!(tx.get_by_pk(t, &Value::Int64(1)).unwrap().is_some());
+    }
+}
+
 #[test]
 fn create_table_rules() {
     let vfs = SimVfs::new(1);

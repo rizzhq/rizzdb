@@ -296,10 +296,18 @@ fn plausible_frame(data: &[u8], pos: usize, last_ts: Timestamp, header: &Segment
 }
 
 /// Whether any valid frame of a segment with `header` starts at or after `from`, considering
-/// only frames whose record could follow `last_ts`.
+/// only frames whose record could follow `last_ts`. In a segment of an older payload format
+/// (formats 2 and 3, whose payloads this binary no longer decodes) a CRC-valid frame counts:
+/// it holds an older database's acknowledged data.
 fn valid_frame_after(data: &[u8], from: usize, last_ts: Timestamp, header: &SegmentHeader) -> bool {
+    let current = header.record_format() == FORMAT_VERSION;
     (from..data.len()).any(|pos| {
-        plausible_frame(data, pos, last_ts, header) && frame_at(data, pos, header).is_some()
+        plausible_frame(data, pos, last_ts, header)
+            && if current {
+                frame_at(data, pos, header).is_some()
+            } else {
+                checked_frame(data, pos, header).is_some()
+            }
     })
 }
 
