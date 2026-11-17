@@ -1600,3 +1600,53 @@ fn a_zone_excluded_block_still_hides_older_versions() {
     );
     assert_column_scans_equal(&f.lsm, &reference, ts(2));
 }
+
+/// Review of 8, 7b, 9 (M1): a backfill install that comes after its index was dropped (the
+/// build raced the drop) installs nothing and does not re-attach the tree: `UnknownIndex`,
+/// the runs retired, no index tree in the version, the entry still listing the tree only
+/// until its next edit.
+#[test]
+fn a_backfill_install_after_the_drop_installs_nothing() {
+    let f = Fixture::new(roomy());
+    let index = nexdb_core::IndexDef {
+        id: nexdb_core::IndexId::new(0),
+        name: "i".to_owned(),
+        table: f.def.id,
+        kind: nexdb_core::IndexKind::Ordered {
+            columns: vec![nexdb_core::ColumnId::new(1)],
+            unique: false,
+        },
+    };
+    f.lsm.index_added(&index, &f.def, ts(0)).unwrap();
+    f.checkpoint(0); // the entry lists the tree (Building), `replay_from` 0 = `T0`
+    let mut files = Vec::new();
+    let mut entries = vec![Ok((
+        Box::<[u8]>::from(&[0x01, 0x80, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0][..]),
+        0u64,
+    ))]
+    .into_iter();
+    let runs = f
+        .lsm
+        .backfill_write(index.id, ts(0), &mut entries, true, &f.manifest, &mut files)
+        .unwrap();
+    assert_eq!(runs.len(), 1);
+    f.lsm.index_dropped(index.id, ts(2));
+    let err = f
+        .lsm
+        .install_backfill(index.id, ts(0), &runs, &f.manifest)
+        .unwrap_err();
+    assert!(matches!(err, Error::UnknownIndex { .. }), "{err:?}");
+    assert_eq!(f.lsm.status().index_trees, 0);
+    assert!(!f.lsm.index_complete(index.id));
+    f.lsm.set_index_complete(index.id);
+    assert!(
+        !f.lsm.index_complete(index.id),
+        "L2: no flag for a dropped index"
+    );
+    assert!(f.entry().unwrap().index_state(index.id).is_some());
+    f.checkpoint(0);
+    assert!(
+        f.entry().unwrap().index_state(index.id).is_none(),
+        "the next edit drops the tree"
+    );
+}

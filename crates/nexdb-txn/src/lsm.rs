@@ -1555,12 +1555,23 @@ impl LsmAuthority {
         }
         let (mut m, _rank) = lock_manifest(manifest);
         debug_assert!(ready(&m), "an install's preconditions stay true");
+        // Review of 8, 7b, 9 (M1): an index dropped since the build began installs nothing;
+        // the runs' handles drop here and retire them. (A drop after this check leaves the
+        // tree in the entry until the next edit, whose exact list removes it; the version
+        // below keeps only attached trees.)
+        if !std_lock(&self.index_states).contains_key(&index) {
+            drop(m);
+            drop(handles);
+            return Err(Error::UnknownIndex { index });
+        }
         let edit = ComponentEdit::InstallBackfill {
             index,
             runs: runs.to_vec(),
         };
         let entry = self.install_edit(&mut m, &edit)?;
-        std_lock(&self.index_states).insert(index, IndexTreeState::Backfilled);
+        if let Some(st) = std_lock(&self.index_states).get_mut(&index) {
+            *st = IndexTreeState::Backfilled;
+        }
         self.installed_locked(&entry, &handles, None);
         drop(m);
         Ok(true)
@@ -3072,7 +3083,11 @@ impl ApplySink for LsmAuthority {
 
     /// Item 7b: separate from the tree's `Backfilled` state, set in the commit section.
     fn set_index_complete(&self, index: nexdb_core::IndexId) {
-        std_lock(&self.complete).insert(index);
+        // Review of 8, 7b, 9 (L2): never for an index the table no longer holds.
+        let states = std_lock(&self.index_states);
+        if states.contains_key(&index) {
+            std_lock(&self.complete).insert(index);
+        }
     }
 
     fn index_complete(&self, index: nexdb_core::IndexId) -> bool {

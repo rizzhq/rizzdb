@@ -248,3 +248,42 @@ fn dropping_a_bitmap_index_and_a_projection() {
         }
     }
 }
+
+/// Review of 8, 7b, 9 (H1): a plain flush after a drop leaves the dropped index's tree out of
+/// the manifest entry and raises its `replay_from` above the index's creation. A reopen without
+/// a checkpoint replays the `DropIndex` and opens: (A) the index created below the last
+/// checkpoint (the open-time check), (B) above it (the replayed `CreateIndex`'s check).
+#[test]
+fn a_flush_after_a_drop_reopens() {
+    for storage in [RowStorage::Lsm, RowStorage::Column] {
+        for created_below_checkpoint in [true, false] {
+            let vfs = SimVfs::new(5);
+            let e = Engine::create(Arc::new(vfs.clone()), config(storage)).unwrap();
+            let (t, _) = e.create_table(table()).unwrap();
+            load(&e, t, 50);
+            if !created_below_checkpoint {
+                e.checkpoint_flushing().unwrap();
+            }
+            let (i, _) = e.create_ordered_index("t_a", t, vec![A], false).unwrap();
+            e.wait_index_ready(i, Duration::from_secs(30)).unwrap();
+            if created_below_checkpoint {
+                e.checkpoint_flushing().unwrap();
+            }
+            load_more(&e, t);
+            e.drop_index(i).unwrap();
+            let mut tx = e.begin();
+            tx.insert(t, row(2_000)).unwrap();
+            tx.commit().unwrap();
+            e.lsm_freeze(t).unwrap();
+            while e.lsm_flush(t).unwrap() {}
+            drop(e);
+            let e = Engine::open(Arc::new(vfs.clone()), config(storage)).unwrap();
+            assert_eq!(e.begin_read_only().scan(t).unwrap().len(), 61);
+            assert!(not_covered(e.begin_read_only().index_entries(
+                i,
+                &all(),
+                None
+            )));
+        }
+    }
+}

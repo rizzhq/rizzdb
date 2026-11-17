@@ -551,10 +551,6 @@ impl EngineInner {
             };
         // Before anything is written: a storage without ordered indexes refuses here.
         handle.sink.index_added(&def, &table_def, commit_ts)?;
-        if empty {
-            handle.sink.index_backfilled(def.id);
-            handle.sink.set_index_complete(def.id);
-        }
         let id = def.id;
         let create = Record::Catalog(CatalogRecord {
             commit_ts,
@@ -567,6 +563,13 @@ impl EngineInner {
             return Err(e);
         }
         section.push_history(&create);
+        // Review of 8, 7b, 9 (L1): the empty create's index is complete only once its
+        // `CreateIndex` is durable. Before, a flush could persist `(id, Backfilled)` for an
+        // undone create, and the next create, which gets the same id, would inherit it.
+        if empty {
+            handle.sink.index_backfilled(def.id);
+            handle.sink.set_index_complete(def.id);
+        }
         let _poison = synchronous::PoisonOnUnwind(&self.poisoned);
         let entry_def = def.clone();
         let previous = self.publish_ddl(

@@ -66,6 +66,10 @@ struct RecoveredTable {
     pending: Vec<(nexdb_core::IndexDef, TableDef, Timestamp)>,
     /// Phase 23: the index trees an LSM table's manifest entry lists (`None`: no LSM entry).
     entry_indexes: Option<Vec<nexdb_core::IndexId>>,
+    /// Phase 23 (review of 8, 7b, 9: H1): indexes created at or below `replay_from` whose tree
+    /// the entry lacks. Valid only if replay meets their `DropIndex` (a flush after the drop
+    /// leaves the tree out); any left at the end of replay is corruption.
+    missing_trees: Vec<(nexdb_core::IndexId, Timestamp)>,
 }
 
 impl RecoveredTable {
@@ -183,6 +187,7 @@ impl<'a> EngineReplay<'a> {
                     }
                     nexdb_log::manifest::TableComponent::FullState(_) => None,
                 },
+                missing_trees: Vec::new(),
             };
             for (def, created) in catalog.indexes.values() {
                 if def.table != id
@@ -197,20 +202,15 @@ impl<'a> EngineReplay<'a> {
             let replay_from = table.replay_from;
             // Phase 23 ("Recovery"): an LSM entry lists every index created at or below its
             // `replay_from` (an install at or above `T0` names every tree of the table).
-            if let nexdb_log::manifest::TableComponent::Lsm(e) = component
-                && let Some((def, _, created)) = table
+            // A tree left out because the index was dropped after the checkpoint is valid; the
+            // check waits for the end of replay (`missing_trees`).
+            if let nexdb_log::manifest::TableComponent::Lsm(e) = component {
+                table.missing_trees = table
                     .pending
                     .iter()
-                    .find(|(d, _, c)| *c <= replay_from && e.index_state(d.id).is_none())
-            {
-                return Err(corrupted(
-                    &manifest,
-                    format!(
-                        "table {id}: index {} created at {created}, at or below replay_from \
-                         {replay_from}, has no tree in the entry",
-                        def.id
-                    ),
-                ));
+                    .filter(|(d, _, c)| *c <= replay_from && e.index_state(d.id).is_none())
+                    .map(|(d, _, c)| (d.id, *c))
+                    .collect();
             }
             table.attach_pending(Some(replay_from.next()))?;
             // Phase 23 item 8: the tree of an index dropped at or below the checkpoint leaves
@@ -259,6 +259,21 @@ impl<'a> EngineReplay<'a> {
     ///
     /// A pending index's `index_added`.
     pub(crate) fn end_replay(&mut self, visible_ts: Timestamp) -> Result<()> {
+        // Phase 23 ("Recovery"): an LSM entry lists every index created at or below its
+        // `replay_from` (an install at or above `T0` names every tree of the table), unless
+        // the index was dropped since (replayed `DropIndex`).
+        for (id, t) in &self.tables {
+            if let Some((index, created)) = t.missing_trees.first() {
+                return Err(corrupted(
+                    &self.manifest,
+                    format!(
+                        "table {id}: index {index} created at {created}, at or below \
+                         replay_from {}, has no tree in the entry",
+                        t.replay_from
+                    ),
+                ));
+            }
+        }
         for t in self.tables.values_mut() {
             t.attach_pending(None)?;
         }
@@ -373,6 +388,7 @@ impl ReplayTarget for EngineReplay<'_> {
             indexes: Vec::new(),
             pending: Vec::new(),
             entry_indexes: None,
+            missing_trees: Vec::new(),
         };
         self.tables.insert(def.id, table);
         Ok(())
@@ -390,20 +406,14 @@ impl ReplayTarget for EngineReplay<'_> {
         // Review of 6b/7a (2): an install at or above `T0` named every tree of the table, so
         // an LSM entry with `replay_from ≥ T0` that lacks the index's tree is corrupt (an
         // empty tree would lose the flushed entries).
+        // Unless replay meets its `DropIndex` (the end of replay checks).
         if ts <= table.replay_from
             && table
                 .entry_indexes
                 .as_ref()
                 .is_some_and(|listed| !listed.contains(&def.id))
         {
-            return Err(corrupted(
-                &manifest,
-                format!(
-                    "table {}: index {} created at {ts}, at or below replay_from {}, has no \
-                     tree in the entry",
-                    def.table, def.id, table.replay_from
-                ),
-            ));
+            table.missing_trees.push((def.id, ts));
         }
         table.table.sink.index_added(def, &table.def, ts)?;
         table
@@ -416,6 +426,7 @@ impl ReplayTarget for EngineReplay<'_> {
     fn drop_index(&mut self, index: nexdb_core::IndexId, ts: Timestamp) {
         for table in self.tables.values_mut() {
             table.pending.retain(|(def, _, _)| def.id != index);
+            table.missing_trees.retain(|(i, _)| *i != index);
             if let Some(at) = table.indexes.iter().position(|(ix, _)| ix.id == index) {
                 table.indexes.remove(at);
                 table.table.sink.index_dropped(index, ts);

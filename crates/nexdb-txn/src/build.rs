@@ -480,6 +480,15 @@ impl EngineInner {
                 let Some(section) = self.committer_section() else {
                     return Err(Error::Poisoned);
                 };
+                // Review of 8, 7b, 9 (L2): a drop is a section too; one before this hold ends
+                // the build here.
+                if section
+                    .catalog
+                    .catalog
+                    .index_dropped(section.catalog.catalog.latest_catalog_version(), job.index)
+                {
+                    return Err(Error::UnknownIndex { index: job.index });
+                }
                 self.catalog_snapshot()
                     .table(job.table)
                     .sink
