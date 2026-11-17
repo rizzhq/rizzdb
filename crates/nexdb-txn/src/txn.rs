@@ -13,6 +13,7 @@ use nexdb_log::{CommitRecord, MutationOp, Record, RowMutation};
 
 use crate::EngineInner;
 use crate::catalog::CatalogSnapshot;
+use crate::ordered::{IndexWrite, OrderedIx};
 use crate::pipeline::{Durability, Pending};
 use crate::registry::{PinKind, SnapshotPin};
 use crate::table::{ApplySink, Projection, Table, TableReader};
@@ -96,6 +97,8 @@ pub struct Txn<'e> {
     /// The catalog snapshot loaded at begin, after the pin's `visible_ts` (Phase 21 spec,
     /// "Catalog snapshot"): every catalog read of the transaction uses it, without a lock.
     pub(crate) catalog: crate::sync::Arc<CatalogSnapshot>,
+    /// Phase 23: ordered-index bookkeeping of the write set (`crate::ordered`).
+    indexes: crate::ordered::TxnIndexes,
 }
 
 /// The watermarks a commit was sequenced against ([`Txn::commit_traced`]; test
@@ -155,6 +158,10 @@ struct Prepared {
     /// The tables the write set touches, in `TableId` order, resolved once from the
     /// transaction's snapshot (Phase 21 spec, "Apply algorithm", step 1).
     tables: Vec<Arc<Table>>,
+    /// Phase 23: per mutation, its ordered-index deltas (`Applied::index`).
+    deltas: Vec<Vec<crate::authority::IndexDelta>>,
+    /// Phase 23: the unique-index tuples the commit takes and frees.
+    tuples: crate::ordered::WriteIndexes,
 }
 
 /// Commit steps 2–3 (Phase 10 spec, "Two horizons and the commit section"; the order is the
@@ -241,6 +248,7 @@ impl<'e> Txn<'e> {
             writes: BTreeMap::new(),
             durability: Durability::default(),
             catalog,
+            indexes: crate::ordered::TxnIndexes::default(),
         }
     }
 
@@ -990,15 +998,16 @@ impl<'e> Txn<'e> {
         self.enter()?;
         let checked = self.insert_check(t, &row);
         self.pin.check_live()?; // the read guard's leave, before anything is buffered
-        let authority = checked?;
+        let (authority, indexed) = checked?;
         let id = RowId::new(authority.sink.allocate_sequence());
         self.writes.insert((t, id), WriteOp::Insert(row));
+        self.indexes.record(t, id, indexed);
         Ok(id)
     }
 
     /// The checks of [`Txn::insert`]: catalog, row, then uniqueness at the snapshot through
     /// `key_owner` (ADR 0017) and the own writes.
-    fn insert_check(&self, t: TableId, row: &Row) -> Result<Arc<Table>> {
+    fn insert_check(&self, t: TableId, row: &Row) -> Result<(Arc<Table>, IndexWrite)> {
         let (key, authority) = self.resolve(t, |def| {
             def.check_row(row)?;
             Ok(def.key_of(row))
@@ -1021,7 +1030,8 @@ impl<'e> Txn<'e> {
         if committed.is_some() || own {
             return Err(Error::DuplicateKey { table: t });
         }
-        Ok(authority)
+        let indexed = self.index_check(t, None, None, false, Some(row), &authority)?;
+        Ok((authority, indexed))
     }
 
     /// Replaces a visible row; the primary key must not change.
@@ -1030,12 +1040,13 @@ impl<'e> Txn<'e> {
         self.enter()?;
         let checked = self.update_check(t, id, &row);
         self.pin.check_live()?; // the read guard's leave, before anything is buffered
-        let prev_len = checked?;
+        let (prev_len, indexed) = checked?;
         let op = match prev_len {
             None => WriteOp::Insert(row),
             Some(len) => WriteOp::Update(row, len),
         };
         self.writes.insert((t, id), op);
+        self.indexes.record(t, id, indexed);
         Ok(())
     }
 
@@ -1063,7 +1074,7 @@ impl<'e> Txn<'e> {
         self.enter()?;
         let checked = self.update_columns_check(t, id, changes);
         self.pin.check_live()?; // the read guard's leave, before anything is buffered
-        let (after, prev_len, base_ts) = checked?;
+        let ((after, prev_len, base_ts), indexed) = checked?;
         let mut changed: Vec<ColumnId> = changes.iter().map(|(c, _)| *c).collect();
         changed.sort_unstable();
         let op = match (self.writes.get(&(t, id)), prev_len, base_ts) {
@@ -1079,6 +1090,7 @@ impl<'e> Txn<'e> {
             (op, _, _) => unreachable!("engine bug: update_columns over {op:?}"),
         };
         self.writes.insert((t, id), op);
+        self.indexes.record(t, id, indexed);
         Ok(())
     }
 
@@ -1089,7 +1101,7 @@ impl<'e> Txn<'e> {
         t: TableId,
         id: RowId,
         changes: &[(ColumnId, Value)],
-    ) -> Result<Overlaid> {
+    ) -> Result<(Overlaid, IndexWrite)> {
         let (checks, authority) = self.resolve(t, |def| {
             if changes.is_empty() {
                 return Err(Error::InvalidSchema {
@@ -1136,12 +1148,21 @@ impl<'e> Txn<'e> {
             // slot: the current row is conformed to the snapshot's definition, which has `c`
             values[c.index()] = v.clone();
         }
-        Ok((Row::new(values), prev_len, base_ts))
+        let after = Row::new(values);
+        let indexed = self.index_check(
+            t,
+            Some(id),
+            Some(&current),
+            prev_len.is_some(),
+            Some(&after),
+            &authority,
+        )?;
+        Ok(((after, prev_len, base_ts), indexed))
     }
 
     /// The checks of [`Txn::update`]; returns the superseded committed version's length
     /// (`None` if the row is the transaction's own insert).
-    fn update_check(&self, t: TableId, id: RowId, row: &Row) -> Result<Option<u32>> {
+    fn update_check(&self, t: TableId, id: RowId, row: &Row) -> Result<(Option<u32>, IndexWrite)> {
         // The row check runs under the catalog hold; its error comes after `RowNotFound`.
         let (checked, authority) = self.resolve(t, |def| Ok(def.check_row(row)))?;
         unsupported(&*authority.sink, t, "update")?;
@@ -1154,7 +1175,15 @@ impl<'e> Txn<'e> {
         if def.key_of(row) != def.key_of(&current) {
             return Err(Error::PrimaryKeyChanged { table: t, row: id });
         }
-        Ok(prev_len)
+        let indexed = self.index_check(
+            t,
+            Some(id),
+            Some(&current),
+            prev_len.is_some(),
+            Some(row),
+            &authority,
+        )?;
+        Ok((prev_len, indexed))
     }
 
     /// Deletes a visible row.
@@ -1164,11 +1193,13 @@ impl<'e> Txn<'e> {
         let checked = self.delete_check(t, id);
         self.pin.check_live()?; // the read guard's leave, before anything is buffered
         match checked? {
-            (_, None) => {
+            (_, None, _) => {
                 self.writes.remove(&(t, id));
+                self.indexes.forget(t, id);
             }
-            (key, Some(len)) => {
+            (key, Some(len), indexed) => {
                 self.writes.insert((t, id), WriteOp::Delete(key, len));
+                self.indexes.record(t, id, indexed);
             }
         }
         Ok(())
@@ -1176,14 +1207,95 @@ impl<'e> Txn<'e> {
 
     /// The checks of [`Txn::delete`]; returns the key of the visible row and the superseded
     /// committed version's length (`None`: the transaction's own insert).
-    fn delete_check(&self, t: TableId, id: RowId) -> Result<(Key, Option<u32>)> {
+    fn delete_check(&self, t: TableId, id: RowId) -> Result<(Key, Option<u32>, IndexWrite)> {
         let ((), authority) = self.resolve(t, |_| Ok(()))?;
         unsupported(&*authority.sink, t, "delete")?;
         let Some((current, prev_len, _)) = self.overlaid_with_prev(&*authority.reader, t, id)?
         else {
             return Err(Error::RowNotFound { table: t, row: id });
         };
-        Ok((self.def_of(t)?.key_of(&current), prev_len))
+        let indexed = self.index_check(
+            t,
+            Some(id),
+            Some(&current),
+            prev_len.is_some(),
+            None,
+            &authority,
+        )?;
+        Ok((self.def_of(t)?.key_of(&current), prev_len, indexed))
+    }
+
+    /// Phase 23: table `t`'s ordered indexes at the snapshot, as the write path encodes them
+    /// (empty for a table without any).
+    fn ordered_of(&self, t: TableId) -> Result<Vec<OrderedIx>> {
+        let def = self.def_of(t)?;
+        Ok(OrderedIx::of_table(
+            &self.catalog.catalog,
+            self.snapshot.catalog_version,
+            def,
+        ))
+    }
+
+    /// Phase 23 (ADR 0029 decisions 4–5): the index check of a write of row `id` (`None`: an
+    /// insert) whose overlaid version is `current` (`committed`: it is the committed version
+    /// the write supersedes) and whose after-image is `after` (`None`: a delete). Records the
+    /// committed version's entries at the row's first touch; for each unique index whose
+    /// non-NULL tuple `after` takes (a tuple `current` does not hold), probes the snapshot
+    /// (skipping rows this transaction rewrote; review round 1, finding 5: a dropped index is
+    /// not in the snapshot's list) and the own rows: `UniqueViolation` if either holds it.
+    fn index_check(
+        &self,
+        t: TableId,
+        id: Option<RowId>,
+        current: Option<&Row>,
+        committed: bool,
+        after: Option<&Row>,
+        authority: &Table,
+    ) -> Result<IndexWrite> {
+        let ixs = self.ordered_of(t)?;
+        if ixs.is_empty() {
+            return Ok(IndexWrite::default());
+        }
+        let def = self.def_of(t)?;
+        let mut w = IndexWrite::default();
+        if let (Some(id), Some(current)) = (id, current)
+            && committed
+            && !self.writes.contains_key(&(t, id))
+        {
+            w.old = Some(crate::ordered::old_entries(&ixs, def, current, id));
+        }
+        let Some(after) = after else {
+            return Ok(w);
+        };
+        for ix in ixs.iter().filter(|ix| ix.unique) {
+            let (prefix, null) = ix.prefix(def, after);
+            if null {
+                continue;
+            }
+            let held = current.is_some_and(|c| ix.prefix(def, c).0 == prefix);
+            if !held {
+                // The flag before the probe: a probe that may have missed backfilled entries
+                // never counts as complete (ADR 0030 decision 4).
+                let complete = authority.sink.index_complete(ix.id);
+                let committed_owner = authority
+                    .reader
+                    .index_probe(self.snapshot.read_ts, ix.id, &prefix)?
+                    .filter(|owner| Some(*owner) != id && !self.writes.contains_key(&(t, *owner)));
+                let own = self.indexes.own_holder(t, ix.id, &prefix, id);
+                if committed_owner.is_some() || own.is_some() {
+                    return Err(Error::UniqueViolation {
+                        table: t,
+                        index: ix.id,
+                    });
+                }
+                w.probes.push((ix.id, complete));
+            } else if let Some(flag) = id.and_then(|id| self.indexes.probe_flag(t, id, ix.id)) {
+                // An own row keeping its tuple keeps the probe that took it.
+                w.probes.push((ix.id, flag));
+            }
+            w.tuples.push((ix.id, prefix));
+        }
+        Ok(w)
     }
 
     /// The first conflict of the write set against the recent-change table: row conflicts of
@@ -1335,16 +1447,21 @@ impl<'e> Txn<'e> {
             assigned: Timestamp::new(engine.assigned_ts.load(Ordering::Acquire)),
             visible: Timestamp::new(engine.visible_ts.load(Ordering::Acquire)),
         };
-        let record =
-            match self.validate_and_assign(&mut section, prepared.mutations, &prepared.keys, trace)
-            {
-                Ok(record) => record,
-                Err(e) => {
-                    // A failed validation is validate time, not publication (L2).
-                    section.mark(crate::anatomy::CommitPhase::Validate);
-                    return (Err(e), Some(trace));
-                }
-            };
+        let record = match self.validate_and_assign(
+            &mut section,
+            prepared.mutations,
+            &prepared.keys,
+            &prepared.tuples.taken,
+            &prepared.tables,
+            trace,
+        ) {
+            Ok(record) => record,
+            Err(e) => {
+                // A failed validation is validate time, not publication (L2).
+                section.mark(crate::anatomy::CommitPhase::Validate);
+                return (Err(e), Some(trace));
+            }
+        };
         section.mark(crate::anatomy::CommitPhase::Validate);
         let commit_ts = record.commit_ts();
         if let Err(e) = self.sequence(
@@ -1354,6 +1471,8 @@ impl<'e> Txn<'e> {
             prepared.prevs,
             prepared.images,
             prepared.tables,
+            prepared.deltas,
+            prepared.tuples,
         ) {
             return (Err(e), Some(trace));
         }
@@ -1471,12 +1590,39 @@ impl<'e> Txn<'e> {
                 _ => None,
             })
             .collect();
+        // Phase 23 (ADR 0029 decision 5): each write's index deltas, from its recorded old
+        // entries and its after-image; no read.
+        let mut tuples = crate::ordered::WriteIndexes::default();
+        let mut ordered: BTreeMap<TableId, Vec<OrderedIx>> = BTreeMap::new();
+        let mut deltas = Vec::with_capacity(self.writes.len());
+        for ((t, id), op) in &self.writes {
+            if !ordered.contains_key(t) {
+                ordered.insert(*t, self.ordered_of(*t)?);
+            }
+            let ixs = &ordered[t];
+            if ixs.is_empty() {
+                deltas.push(Vec::new());
+                continue;
+            }
+            let after = match op {
+                WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) => {
+                    Some(row)
+                }
+                WriteOp::Delete(..) => None,
+            };
+            deltas.push(
+                self.indexes
+                    .deltas(ixs, self.def_of(*t)?, *id, after, &mut tuples),
+            );
+        }
         Ok(Prepared {
             keys,
             mutations,
             prevs,
             images,
             tables,
+            deltas,
+            tuples,
         })
     }
 
@@ -1489,6 +1635,8 @@ impl<'e> Txn<'e> {
         section: &mut crate::CommitGuard<'_>,
         mutations: Vec<RowMutation>,
         keys: &[Key],
+        taken: &[crate::ordered::Taken],
+        tables: &[Arc<Table>],
         trace: CommitTrace,
     ) -> Result<Record> {
         let engine = self.engine;
@@ -1528,6 +1676,37 @@ impl<'e> Txn<'e> {
         if let Some((table, target)) = conflict {
             return Err(Error::WriteConflict { table, target });
         }
+        // Phase 23 (ADR 0029 decision 4): a unique-index tuple this commit takes, changed by a
+        // commit after the snapshot, conflicts (in write-set order).
+        if let Some(t) = taken.iter().find(|t| {
+            section.conflicts.index_changed_after(
+                t.table,
+                t.index,
+                &t.prefix,
+                self.snapshot.read_ts,
+            )
+        }) {
+            return Err(Error::WriteConflict {
+                table: t.table,
+                target: ConflictTarget::IndexKey {
+                    index: t.index,
+                    key: t.prefix.clone(),
+                },
+            });
+        }
+        // Phase 23 (ADR 0030 decision 4; review round 1, finding 9): on every commit, a tuple
+        // taken by a probe that ran before its index completed is refused once it has.
+        for t in taken {
+            let table = tables
+                .iter()
+                .find(|h| h.id == t.table)
+                .expect("a written table has a handle");
+            if table.sink.index_complete(t.index)
+                && !self.indexes.probed_complete(t.table, t.row, t.index)
+            {
+                return Err(Error::SchemaChanged { table: t.table });
+            }
+        }
         let catalog_version = {
             // Review finding 1: the section's snapshot, never the transaction's own (the check
             // exists to see DDL committed after the transaction began).
@@ -1546,6 +1725,18 @@ impl<'e> Txn<'e> {
                     last = Some(t);
                     let def = store.catalog.table_def(latest, t)?;
                     if def.evolution.shape_version > self.snapshot.catalog_version.get() {
+                        return Err(Error::SchemaChanged { table: t });
+                    }
+                }
+                // Phase 23 (ADR 0029 decision 5): every write, deletes included, computed its
+                // entries for the snapshot's ordered indexes, which must be the latest set.
+                let written: BTreeSet<TableId> = self.writes.keys().map(|(t, _)| *t).collect();
+                for t in written {
+                    if store.catalog.index_version(latest, t)
+                        != store
+                            .catalog
+                            .index_version(self.snapshot.catalog_version, t)
+                    {
                         return Err(Error::SchemaChanged { table: t });
                     }
                 }
@@ -1571,6 +1762,7 @@ impl<'e> Txn<'e> {
     /// poisons and returns `CommitOutcomeUnknown`), record the keys in the recent-change table,
     /// publish the sync point, advance `durable_ts` past a rollover's sync and `assigned_ts` to
     /// `commit_ts`, and push the commit to the publish queue.
+    #[allow(clippy::too_many_arguments)] // the parts of `Prepared` the section consumes
     fn sequence(
         &self,
         section: &mut crate::CommitGuard<'_>,
@@ -1579,6 +1771,8 @@ impl<'e> Txn<'e> {
         prevs: Vec<Option<OwnedPrev>>,
         images: Vec<Option<Row>>,
         tables: Vec<Arc<Table>>,
+        deltas: Vec<Vec<crate::authority::IndexDelta>>,
+        tuples: crate::ordered::WriteIndexes,
     ) -> Result<()> {
         let engine = self.engine;
         // Review of items 3–4c, finding 5: one handle per table the record mutates, in
@@ -1617,6 +1811,11 @@ impl<'e> Txn<'e> {
                 .keys()
                 .zip(keys)
                 .map(|((t, id), key)| (*t, *id, key)),
+            tuples
+                .taken
+                .into_iter()
+                .map(|t| (t.table, t.index, t.prefix))
+                .chain(tuples.freed),
         );
         section.mark(crate::anatomy::CommitPhase::Record);
         // The point first: a waiter that sees `assigned_ts` or `lowest_pending_sync` cover
@@ -1637,6 +1836,7 @@ impl<'e> Txn<'e> {
             record,
             prevs,
             images,
+            deltas,
             tables,
             durability: self.durability,
         });
@@ -1769,7 +1969,7 @@ mod loom_tests {
             let pin = SnapshotRegistry::pin_current(&r, &visible, PinKind::ReadWrite, &*clock);
             // A commit at 2 changed row 0 after the transaction's read_ts 1.
             let mut table = ConflictTable::default();
-            table.record(Timestamp::new(2), [(T, id(0), Key::from_bytes(&[0]))]);
+            table.record(Timestamp::new(2), [(T, id(0), Key::from_bytes(&[0]))], []);
             visible.store(2, Ordering::Release);
             let section = Arc::new(Mutex::new(table));
             let conflict_horizon = Arc::new(AtomicU64::new(1));

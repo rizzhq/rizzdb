@@ -247,10 +247,9 @@ impl Checkpointer {
         }
         vfs.sync_dir()?;
         let derived = header
-            .projections
-            .keys()
-            .map(|&id| RepKey::Projection(id))
-            .chain(header.indexes.keys().map(|&id| RepKey::Index(id)))
+            .live_projections()
+            .map(|(&id, _)| RepKey::Projection(id))
+            .chain(header.bitmap_indexes().map(|(&id, _)| RepKey::Index(id)))
             .map(|key| (key, DerivedState::RebuildRequired))
             .collect();
         Ok(ManifestV2 {

@@ -23,6 +23,15 @@ pub enum Error {
         /// Table of the insert.
         table: TableId,
     },
+    /// Phase 23 (ADR 0029 decision 4): a write's non-NULL tuple of a unique ordered index is
+    /// held by another visible row in the transaction's overlaid view.
+    #[error("duplicate tuple of unique index {index} in table {table}")]
+    UniqueViolation {
+        /// Table of the write.
+        table: TableId,
+        /// The unique index.
+        index: crate::IndexId,
+    },
     /// The row is not visible to the transaction.
     #[error("row {row:?} not found in table {table}")]
     RowNotFound {
@@ -275,6 +284,14 @@ pub enum ConflictTarget {
     /// A row holding a key this transaction inserted has a newer committed version (the
     /// encoded key; [`Key::display`] with the table's definition renders it, ADR 0025).
     Key(Key),
+    /// Phase 23 (ADR 0029 decision 4): a row holding a tuple of a unique index that this
+    /// transaction takes has a newer committed version (the tuple's encoded prefix).
+    IndexKey {
+        /// The unique index.
+        index: crate::IndexId,
+        /// The tuple's encoding ([`Key::encode_index_prefix`]).
+        key: Key,
+    },
 }
 
 impl std::fmt::Display for ConflictTarget {
@@ -283,6 +300,10 @@ impl std::fmt::Display for ConflictTarget {
             ConflictTarget::Row(id) => write!(f, "row {id:?}"),
             ConflictTarget::Key(key) => {
                 f.write_str("key ")?;
+                key.as_bytes().iter().try_for_each(|b| write!(f, "{b:02x}"))
+            }
+            ConflictTarget::IndexKey { index, key } => {
+                write!(f, "index {index} tuple ")?;
                 key.as_bytes().iter().try_for_each(|b| write!(f, "{b:02x}"))
             }
         }

@@ -466,6 +466,9 @@ mod faulty {
     }
 
     impl ApplySink for FaultyTable {
+        fn sequence_allocated(&self) -> bool {
+            self.sink.sequence_allocated()
+        }
         fn allocate_sequence(&self) -> u64 {
             self.sink.allocate_sequence()
         }

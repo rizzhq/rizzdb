@@ -30,6 +30,23 @@ pub struct Applied<'a> {
     /// (`row_len`) and its primary key. Exact: first-committer-wins guarantees the version the
     /// transaction read at `read_ts` is the one it supersedes (computed in `Txn::prepare`).
     pub prev: Option<Prev<'a>>,
+    /// Phase 23 (ADR 0029 decision 5): the write's changes to its table's ordered indexes, in
+    /// index-id order; empty for a table without ordered indexes and for a write that keeps
+    /// every indexed tuple.
+    pub index: &'a [IndexDelta],
+}
+
+/// One write's change to one ordered index (ADR 0029 decision 5): the entry key the
+/// superseded version held (`None` for an insert) and the one the after-image holds (`None`
+/// for a delete). Never both equal: an unchanged tuple has no delta.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndexDelta {
+    /// The index.
+    pub index: nexdb_core::IndexId,
+    /// The superseded entry (a tombstone is written for it).
+    pub old: Option<Key>,
+    /// The new entry (a put is written for it).
+    pub new: Option<Key>,
 }
 
 impl<'a> Applied<'a> {
@@ -39,6 +56,7 @@ impl<'a> Applied<'a> {
             mutation,
             row: put_row(mutation),
             prev: None,
+            index: &[],
         }
     }
 
@@ -49,7 +67,14 @@ impl<'a> Applied<'a> {
             mutation,
             row: put_row(mutation).or(image),
             prev,
+            index: &[],
         }
+    }
+
+    /// The same, with the write's ordered-index deltas.
+    #[must_use]
+    pub fn with_index(self, index: &'a [IndexDelta]) -> Self {
+        Self { index, ..self }
     }
 
     /// The slots a patch changed (ascending); `None` for a put or a delete ("all slots").

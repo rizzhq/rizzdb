@@ -742,8 +742,8 @@ item is meant to stay within about 500 changed lines, mechanical renames counted
 | 0 | Bench: suite `indexes` (reads + `eshop --rate 180`), `history rows fetched/op` line; runs `p23-pre-1..3` | Dry run of the suite; the line in a developer-VM run; pre runs in the bucket | Phase 22 closed | Implemented (note 1; pre runs pending) | `d999aa9` |
 | 1 | Format generation: `MANIFEST_V4_MAGIC`, `SEGMENT_FORMAT = 5`, `FORMAT_VERSION = 4`, refusal of v3 manifests and format 4 segments; fixtures | Format-gate tests; nothing deleted on refusal; full DoD | 0 | Implemented (note 2) | `c0e7433` |
 | 2 | Index keys: `IndexColumn`, `Key::encode_index` / `encode_index_prefix` / `decode_index` with NULL and `Float64` components, `IndexKeyRange::from_values`; `DataType::is_ordered_index_type` | Exit 2 proptests; range tests | 1 | Implemented (note 3) | `852ae23` |
-| 3 | Schema and catalog: `IndexKind`, `IndexDef::validate`, catalog `ready`/`dropped`, version-filtered `indexes_of`/`projections_of`; codec for `CreateIndex` kinds, `DropIndex`, `DropProjection`, `IndexReady`; bitmap call sites through `bitmap_column()` (mechanical) | Schema and codec tests, goldens; full DoD | 1 | Implemented (note 4) | |
-| 4 | Write path on reference storage: `IndexDelta`, `Applied::index`, first-touch `old_entries` and `own_tuples`, `Prepared` deltas and prefixes; `ConflictTable` by `KeySpace`; probes; index conflicts; the `index_version` and completion-flag rules; `UniqueViolation`, `ConflictTarget::IndexKey`; **replay deltas** from `ResolvedRows` at the record's index set; the traits' **`index_added`, `index_dropped` and `index_probe`**, with the **reference index maps** (review round 2, finding 3). A `#[doc(hidden)]` `create_ordered_index_empty`: in the drained section it refuses a table whose row sequence was ever allocated (`ApplySink::sequence_allocated`, one atomic load, no scan: ADR 0019), then commits `CreateIndex` and `IndexReady` together with no build | Conflict-table unit tests; uniqueness, first-touch and index-version tests on reference storage; reopen after commits (replayed entries equal live ones); the empty check refuses a table after an aborted insert | 2, 3 | Pending | |
+| 3 | Schema and catalog: `IndexKind`, `IndexDef::validate`, catalog `ready`/`dropped`, version-filtered `indexes_of`/`projections_of`; codec for `CreateIndex` kinds, `DropIndex`, `DropProjection`, `IndexReady`; bitmap call sites through `bitmap_column()` (mechanical) | Schema and codec tests, goldens; full DoD | 1 | Implemented (note 4) | `13014e5` |
+| 4 | Write path on reference storage: `IndexDelta`, `Applied::index`, first-touch `old_entries` and `own_tuples`, `Prepared` deltas and prefixes; `ConflictTable` by `KeySpace`; probes; index conflicts; the `index_version` and completion-flag rules; `UniqueViolation`, `ConflictTarget::IndexKey`; **replay deltas** from `ResolvedRows` at the record's index set; the traits' **`index_added`, `index_dropped` and `index_probe`**, with the **reference index maps** (review round 2, finding 3). A `#[doc(hidden)]` `create_ordered_index_empty`: in the drained section it refuses a table whose row sequence was ever allocated (`ApplySink::sequence_allocated`, one atomic load, no scan: ADR 0019), then commits `CreateIndex` and `IndexReady` together with no build | Conflict-table unit tests; uniqueness, first-touch and index-version tests on reference storage; reopen after commits (replayed entries equal live ones); the empty check refuses a table after an aborted insert | 2, 3 | Implemented (note 5) | |
 | 5 | Reference reads and the remaining traits: `index_range`, `build_step`, `complete` (reference: an empty table only); `Txn::index_range` / `index_entries` / `get_by_unique` with overlay and the availability rule; `Reader::index_range` | Read tests on reference storage; reopen with an index (attachment by `T0` against `replay_from`) | 4 | Pending | |
 | 6a | LSM refactor without behavior change: a table's trees as a list (rows, keys) in `MemWriter`, `MemRoot`, `Uninstalled`, `Version`, flush, compaction, install, storage view, `LsmEntry` | Every LSM test unchanged; exit 1's `rg` check; `lsm-reads` locally within noise | 1 | Pending | |
 | 6b | LSM index trees: `Tree::Index`, 32-byte run header, prefix Bloom filters, keylog per index, apply of deltas, `index_probe` and `index_range` over one root, manifest `indexes` (state `Backfilled` only, written by the empty create); loom DDL model with `index_added`. LSM tables take only `create_ordered_index_empty`; nothing can put an LSM index in `Building` yet | LSM-vs-reference harness with indexes; LSM tests of the test plan; recovery of a ready LSM index (above and below `replay_from`); `NEXDB_LSM_TINY` | 5, 6a | Pending | |
@@ -827,6 +827,51 @@ flag; 8: drops) lands its recovery rule and test in the same item (review round 
    - The spec's change table names catalog fields `ready`/`dropped` on the entries; they are a
      separate lifecycle vector instead, because each record has its own catalog version and
      the version computations need them.
+5. **Item 4.** The write path lives in `crates/nexdb-txn/src/ordered.rs`:
+   - `OrderedIx` is an index as the write path encodes it.
+   - `TxnIndexes` holds the old entries (first touch only, never overwritten), the own tuples
+     (a hash of `(table, index, prefix) → row`, plus each row's tuples so that a rewrite or
+     delete removes them), and the probes.
+   - `deltas` builds a write's `IndexDelta`s and its taken and freed tuples in `prepare`.
+   - `replay_deltas` builds replay's from the superseded version and the after-image.
+
+   Each write's check function (`insert_check`, `update_check`, `update_columns_check`,
+   `delete_check`) ends with `Txn::index_check`, before the read guard's leave: it reads
+   nothing new (it reuses the version the check read) except one `index_probe` per unique
+   tuple the write takes. It reads the completion flag *before* the probe. A row that keeps
+   its tuple carries its earlier probe forward, so an own insert updated without changing its
+   tuple does not trip the flag rule.
+
+   Validation runs the index conflicts (`ConflictTable` keyed by `(TableId, KeySpace)`) after
+   the primary-key ones, then the completion-flag rule on every commit, and, inside the
+   "catalog version moved" branch, the `index_version` rule over every written table, deletes
+   included (`Catalog::index_version`). `Pending` and `catalog::apply_commit` carry the deltas
+   to `Applied::index`.
+
+   **Replay:** `EngineReplay` attaches the ordered indexes of the checkpoint's catalog at open,
+   with their creation timestamps, and the ones created after the checkpoint through new
+   `ReplayTarget::create_index` / `drop_index` hooks. A record writes the entries of the
+   indexes created before it.
+
+   **Reference storage** (`RefIndex` in `Versions`): `index_added` builds from every stored
+   version (an O(rows) hold of the table's lock, acceptable for the test oracle and for
+   item 4's empty tables). `apply` inserts new entries and never removes old ones (reads check
+   visibility and the row's current tuple). `index_probe` walks the prefix's entries.
+
+   `create_ordered_index_empty` (`#[doc(hidden)]`) checks `ApplySink::sequence_allocated` and
+   calls `index_added` before the WAL append, so an LSM table (default `Unsupported` until item
+   6b) or the columnar test authority refuses with nothing written. The bitmap reads
+   (`index_query`) refuse an ordered index with `Unsupported`. The checkpoint capture, the
+   engine's representation maps and the log's test fixtures list representations through
+   `live_projections()` / `bitmap_indexes()`, so an ordered index gets no derived entry.
+
+   **Tests** (`tests/ordered_indexes.rs`): uniqueness at the snapshot (insert, update, patch,
+   NULLs, a kept tuple), own rows (including a free-then-take and an own insert deleted), both
+   commit orders of concurrent takers, first touch (update → update → delete, patch → patch),
+   the `index_version` rule, the empty create's checks, a composite unique `(Int64, Float64)`
+   with NaN and ±0, and replay with the index below and above a checkpoint. A conflict-table
+   unit test covers the key space. The completion-flag rule has no incomplete state to test
+   until item 7b.
 
 ## Review log
 

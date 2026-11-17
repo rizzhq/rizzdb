@@ -170,6 +170,42 @@ impl Catalog {
             .find(|e| e.change == change)
     }
 
+    /// Phase 23: table `table`'s ordered indexes at `version` that are not dropped there, in id
+    /// order.
+    pub fn ordered_indexes_of(&self, version: CatalogVersion, table: TableId) -> Vec<&IndexDef> {
+        self.indexes
+            .iter()
+            .take_while(|e| e.version <= version)
+            .filter(|e| e.def.table == table && e.def.is_ordered())
+            .filter(|e| !self.index_dropped(version, e.def.id))
+            .map(|e| &e.def)
+            .collect()
+    }
+
+    /// Phase 23 (ADR 0029 decision 5): the catalog version of table `table`'s last
+    /// `CreateIndex` or `DropIndex` of an ordered index at or below `version` (`ZERO` if none).
+    /// A write whose snapshot's value is below the latest one is refused (`SchemaChanged`).
+    pub fn index_version(&self, version: CatalogVersion, table: TableId) -> CatalogVersion {
+        let ordered_of_table = |i: IndexId| {
+            self.indexes
+                .iter()
+                .any(|e| e.def.id == i && e.def.table == table && e.def.is_ordered())
+        };
+        let created = self
+            .indexes
+            .iter()
+            .take_while(|e| e.version <= version)
+            .filter(|e| e.def.table == table && e.def.is_ordered())
+            .map(|e| e.version);
+        let dropped = self
+            .lifecycle
+            .iter()
+            .take_while(|e| e.version <= version)
+            .filter(|e| matches!(e.change, Lifecycle::DropIndex(i) if ordered_of_table(i)))
+            .map(|e| e.version);
+        created.chain(dropped).max().unwrap_or(CatalogVersion::ZERO)
+    }
+
     /// Phase 23: whether index `index` is dropped at or below `version`.
     pub fn index_dropped(&self, version: CatalogVersion, index: IndexId) -> bool {
         self.happened(version, Lifecycle::DropIndex(index))
@@ -362,7 +398,13 @@ impl CatalogSnapshot {
         let mut ids: Vec<TableId> = record.mutations.iter().map(|m| m.table).collect();
         ids.dedup();
         let tables: Vec<Arc<Table>> = ids.iter().map(|t| self.tables[t].clone()).collect();
-        apply_commit(&tables, record, &prevs, &vec![None; prevs.len()]);
+        apply_commit(
+            &tables,
+            record,
+            &prevs,
+            &vec![None; prevs.len()],
+            &vec![Vec::new(); prevs.len()],
+        );
     }
 }
 
@@ -378,8 +420,14 @@ pub(crate) fn apply_commit(
     record: &CommitRecord,
     prevs: &[Option<OwnedPrev>],
     images: &[Option<Row>],
+    deltas: &[Vec<crate::authority::IndexDelta>],
 ) {
     debug_assert_eq!(record.mutations.len(), prevs.len(), "one prev per mutation");
+    debug_assert_eq!(
+        record.mutations.len(),
+        deltas.len(),
+        "one delta list per mutation"
+    );
     debug_assert_eq!(
         record.mutations.len(),
         images.len(),
@@ -408,12 +456,13 @@ pub(crate) fn apply_commit(
             run.iter()
                 .zip(&prevs[at..at + run.len()])
                 .zip(&images[at..at + run.len()])
-                .map(|((m, p), image)| {
+                .zip(&deltas[at..at + run.len()])
+                .map(|(((m, p), image), index)| {
                     let prev = p.as_ref().map(|p| Prev {
                         len: p.len,
                         key: &p.key,
                     });
-                    Applied::new(m, image.as_ref(), prev)
+                    Applied::new(m, image.as_ref(), prev).with_index(index)
                 }),
         );
         at += run.len();

@@ -370,6 +370,23 @@ pub trait ReplayTarget {
     /// The target's errors (recovery fails with them).
     fn alter_table(&mut self, def: &TableDef, ts: Timestamp) -> Result<()>;
 
+    /// Phase 23: a replayed `CreateIndex` of an ordered index at `ts` (above the checkpoint;
+    /// the target attaches indexes the checkpoint's catalog holds when it opens). Default:
+    /// nothing (targets without ordered indexes).
+    ///
+    /// # Errors
+    ///
+    /// The target's errors (recovery fails with them).
+    fn create_index(&mut self, def: &nexdb_core::IndexDef, ts: Timestamp) -> Result<()> {
+        let _ = (def, ts);
+        Ok(())
+    }
+
+    /// Phase 23: a replayed `DropIndex` at `ts` (above the checkpoint). Default: nothing.
+    fn drop_index(&mut self, index: nexdb_core::IndexId, ts: Timestamp) {
+        let _ = (index, ts);
+    }
+
     /// Row-level rules of the mutations of `record` whose table has `replay_from < ts`, against
     /// the table state at `ts − 1` **with the record's own context** (review 13a-3): a key freed
     /// by a delete in this record may be inserted by another of its mutations; two puts of one
@@ -887,6 +904,10 @@ fn replay_record(
                     let def = def.clone();
                     target.alter_table(&def, ts).map_err(RecordFailure::Fatal)?;
                 }
+                CatalogChange::CreateIndex(def) if def.is_ordered() => {
+                    target.create_index(def, ts).map_err(RecordFailure::Fatal)?;
+                }
+                CatalogChange::DropIndex { index } => target.drop_index(*index, ts),
                 _ => {}
             }
         }

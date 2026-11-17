@@ -27,8 +27,8 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 use nexdb_core::{
-    Batch, ColumnId, Key, KeyRange, Result, Row, RowChunk, RowId, TableDef, TableId, Timestamp,
-    Value, ValueRange,
+    Batch, ColumnId, Error, IndexDef, IndexId, Key, KeyRange, Result, Row, RowChunk, RowId,
+    TableDef, TableId, Timestamp, Value, ValueRange,
 };
 
 use crate::authority::{
@@ -148,6 +148,19 @@ pub trait TableReader: Send + Sync {
     ///
     /// As [`TableReader::get`].
     fn key_owner(&self, ts: Timestamp, key: &Key) -> Result<Option<RowId>>;
+
+    /// Phase 23 (ADR 0029 decision 3): a row visible at `ts` whose entry of ordered index
+    /// `index` starts with `prefix` (a full non-NULL tuple's encoding), if any: the uniqueness
+    /// probe. One seek. Default: `Unsupported` (a storage without ordered indexes).
+    ///
+    /// # Errors
+    ///
+    /// As [`TableReader::get`]; `Unsupported` without ordered indexes; `UnknownIndex` for an
+    /// index the table does not hold.
+    fn index_probe(&self, ts: Timestamp, index: IndexId, prefix: &Key) -> Result<Option<RowId>> {
+        let _ = (ts, prefix);
+        Err(Error::UnknownIndex { index })
+    }
 
     /// The visible rows among `ids`, which must be strictly ascending (`debug_assert`); ids
     /// with no visible row are omitted. At most the table's work batch of ids per lock hold
@@ -324,6 +337,39 @@ pub trait ApplySink: Send + Sync {
     /// count).
     fn schema_changed(&self, def: &TableDef, ts: Timestamp) {
         let _ = (def, ts);
+    }
+
+    /// Phase 23: whether a sequence was ever allocated (the test-only empty index create's
+    /// O(1) emptiness check; an aborted insert counts, ADR 0019: no scan).
+    fn sequence_allocated(&self) -> bool;
+
+    /// Phase 23 (ADR 0030 decision 2): ordered index `def` over this table (`table` is the
+    /// table's definition at `ts`) exists from `ts` on; every commit after `ts` writes its
+    /// entries (`Applied::index`). Called in the DDL's drained section and by replay. Default:
+    /// `Unsupported` (a storage without ordered indexes; the DDL fails before anything is
+    /// written).
+    ///
+    /// # Errors
+    ///
+    /// `Unsupported` for a storage without ordered indexes.
+    fn index_added(&self, def: &IndexDef, table: &TableDef, ts: Timestamp) -> Result<()> {
+        let _ = (table, ts);
+        Err(Error::Unsupported {
+            message: format!("ordered index {:?} on this table's storage", def.name),
+        })
+    }
+
+    /// Phase 23 (ADR 0030 decision 7): ordered index `index` no longer exists from `ts` on
+    /// (its entries stop; reads answer `NotCovered`). Default: nothing.
+    fn index_dropped(&self, index: IndexId, ts: Timestamp) {
+        let _ = (index, ts);
+    }
+
+    /// Phase 23 (ADR 0030 decision 4): whether ordered index `index` holds every row's entry
+    /// (its backfill is installed). Default: `true` (an index created complete).
+    fn index_complete(&self, index: IndexId) -> bool {
+        let _ = index;
+        true
     }
 }
 

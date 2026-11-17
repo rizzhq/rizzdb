@@ -53,6 +53,11 @@ struct RecoveredTable {
     def: TableDef,
     replay_from: Timestamp,
     table: Arc<Table>,
+    /// Phase 23: the table's ordered indexes with their creation timestamps, attached to its
+    /// storage (`ApplySink::index_added`). A replayed record writes the entries of those
+    /// created before it (review round 2, finding 4: attachment follows the catalog's `T0`,
+    /// not the replay meeting the record).
+    indexes: Vec<(crate::ordered::OrderedIx, Timestamp)>,
 }
 
 /// The engine's [`ReplayTarget`]: the authorities of every table, opened from their components.
@@ -138,10 +143,24 @@ impl<'a> EngineReplay<'a> {
                 vfs,
                 plan.names(),
             )?;
+            // Phase 23: the ordered indexes of the checkpoint's catalog (not dropped there).
+            let mut indexes = Vec::new();
+            for (def, created) in catalog.indexes.values() {
+                if def.table != id
+                    || !def.is_ordered()
+                    || catalog.lifecycle.index_dropped.contains_key(&def.id)
+                {
+                    continue;
+                }
+                let at = history_def(plan, id, *created).unwrap_or(&meta.def);
+                authority.sink.index_added(def, at, *created)?;
+                indexes.push((crate::ordered::OrderedIx::new(def, at), *created));
+            }
             let table = RecoveredTable {
                 def: meta.def.clone(),
                 replay_from: component.replay_from(),
                 table: authority,
+                indexes,
             };
             tables.insert(id, table);
         }
@@ -184,6 +203,12 @@ impl<'a> EngineReplay<'a> {
             .get(&id)
             .expect("the meta rules admit only tables of the catalog")
     }
+}
+
+/// Table `id`'s definition at `ts` in the plan's history (an ordered index encodes its columns
+/// as the table had them when it was created).
+fn history_def(plan: &RecoveryPlan, id: TableId, ts: Timestamp) -> Option<&TableDef> {
+    plan.history.table_at(id, ts).map(|(def, _)| def)
 }
 
 impl RowLookup for EngineReplay<'_> {
@@ -262,9 +287,36 @@ impl ReplayTarget for EngineReplay<'_> {
             def: def.clone(),
             replay_from: ts,
             table: authority,
+            indexes: Vec::new(),
         };
         self.tables.insert(def.id, table);
         Ok(())
+    }
+
+    /// Phase 23: an ordered index created in the replayed tail.
+    fn create_index(&mut self, def: &nexdb_core::IndexDef, ts: Timestamp) -> Result<()> {
+        let manifest = self.manifest.clone();
+        let table = self.tables.get_mut(&def.table).ok_or_else(|| {
+            corrupted(
+                &manifest,
+                format!("replayed CreateIndex for unknown table {}", def.table),
+            )
+        })?;
+        table.table.sink.index_added(def, &table.def, ts)?;
+        table
+            .indexes
+            .push((crate::ordered::OrderedIx::new(def, &table.def), ts));
+        Ok(())
+    }
+
+    /// Phase 23: an index dropped in the replayed tail.
+    fn drop_index(&mut self, index: nexdb_core::IndexId, ts: Timestamp) {
+        for table in self.tables.values_mut() {
+            if let Some(at) = table.indexes.iter().position(|(ix, _)| ix.id == index) {
+                table.indexes.remove(at);
+                table.table.sink.index_dropped(index, ts);
+            }
+        }
     }
 
     /// Phase 16: the table's definition from `ts` on (its authority's `schema_changed`).
@@ -306,10 +358,36 @@ impl ReplayTarget for EngineReplay<'_> {
             "mutations in write-set order"
         );
         let mut applied: Vec<Applied<'_>> = Vec::new();
+        // Phase 23 (ADR 0029 decision 5): each mutation's deltas over the indexes created
+        // before the record, from the superseded version and the after-image.
+        let deltas: Vec<Vec<crate::authority::IndexDelta>> = record
+            .mutations
+            .iter()
+            .zip(prevs)
+            .zip(&rows.images)
+            .map(|((m, prev), image)| {
+                let Some(t) = self.tables.get(&m.table) else {
+                    return Vec::new();
+                };
+                let live: Vec<crate::ordered::OrderedIx> = t
+                    .indexes
+                    .iter()
+                    .filter(|(_, created)| *created < ts)
+                    .map(|(ix, _)| ix.clone())
+                    .collect();
+                if live.is_empty() {
+                    return Vec::new();
+                }
+                let after = Applied::new(m, image.as_ref(), None).row;
+                let before = prev.as_ref().and_then(|p| p.row.as_ref());
+                crate::ordered::replay_deltas(&live, &t.def, m.row_id, before, after)
+            })
+            .collect();
         let mut at = 0;
         for run in record.mutations.chunk_by(|a, b| a.table == b.table) {
             let run_prevs = &prevs[at..at + run.len()];
             let run_images = &rows.images[at..at + run.len()];
+            let run_deltas = &deltas[at..at + run.len()];
             at += run.len();
             let table = run[0].table;
             if !self.applies(ts)(table) {
@@ -322,12 +400,13 @@ impl ReplayTarget for EngineReplay<'_> {
                 run.iter()
                     .zip(run_prevs)
                     .zip(run_images)
-                    .map(|((m, p), image)| {
+                    .zip(run_deltas)
+                    .map(|(((m, p), image), index)| {
                         let prev = p.as_ref().map(|p| Prev {
                             len: p.len,
                             key: &p.key,
                         });
-                        Applied::new(m, image.as_ref(), prev)
+                        Applied::new(m, image.as_ref(), prev).with_index(index)
                     }),
             );
             let t = self.table(table);

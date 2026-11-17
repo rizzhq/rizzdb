@@ -6,7 +6,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Bound;
 
 use nexdb_core::{
-    ColumnId, Key, KeyRange, Result, Row, RowId, TableDef, Timestamp, Value, ValueRange,
+    ColumnId, Error, IndexColumn, IndexDef, IndexId, Key, KeyRange, Result, Row, RowId, TableDef,
+    Timestamp, Value, ValueRange,
 };
 use nexdb_log::MutationOp;
 #[cfg(test)]
@@ -57,6 +58,32 @@ struct Versions {
     popped_cum: u64,
     /// Encoded bytes of the latest version of every live row.
     live_bytes: u64,
+    /// Phase 23 (ADR 0029 decision 6): the table's ordered indexes, the oracle form.
+    indexes: BTreeMap<IndexId, RefIndex>,
+}
+
+/// One ordered index of the reference table: every entry key any version ever held (never
+/// removed while the index lives: a read keeps an entry only if its row is visible and its
+/// tuple still encodes to the entry's prefix, so stale entries are harmless).
+#[derive(Debug)]
+struct RefIndex {
+    /// The table's definition when the index was added (slots and defaults of its columns).
+    def: TableDef,
+    columns: Vec<ColumnId>,
+    cols: Vec<IndexColumn>,
+    entries: BTreeSet<Key>,
+}
+
+impl RefIndex {
+    /// The tuple prefix row `row` holds.
+    fn prefix_of(&self, row: &Row) -> Key {
+        let tuple: Vec<Value> = self
+            .columns
+            .iter()
+            .map(|c| row.slot(&self.def, *c).clone())
+            .collect();
+        Key::encode_index_prefix(&self.cols, &tuple).expect("a checked row encodes")
+    }
 }
 
 /// One update or delete of `row` at `commit_ts`; `cum` = the encoded sizes of every version
@@ -302,6 +329,7 @@ impl RefAuthority {
                 changes: VecDeque::new(),
                 popped_cum: 0,
                 live_bytes: 0,
+                indexes: BTreeMap::new(),
             }),
             applies: std::sync::atomic::AtomicU64::new(0),
             schema_changes: std::sync::atomic::AtomicU64::new(0),
@@ -389,6 +417,7 @@ impl RefAuthority {
                 mutation: m,
                 row: crate::authority::put_row(m),
                 prev: p.as_ref().map(|(len, key)| Prev { len: *len, key }),
+                index: &[],
             })
             .collect();
         self.apply(commit_ts, &applied);
@@ -448,6 +477,38 @@ impl TableReader for RefAuthority {
         let owner = owner.map(|(id, row)| (id, row.clone()));
         v.work(walked);
         Ok(owner)
+    }
+
+    /// Phase 23: the entries starting with `prefix`, walked in order; the first whose row is
+    /// visible at `ts` and still holds the tuple.
+    fn index_probe(&self, ts: Timestamp, index: IndexId, prefix: &Key) -> Result<Option<RowId>> {
+        assert_outside_commit_section();
+        let mut v = self.locks.read(&self.versions, LockClass::Authority);
+        let idx = v.indexes.get(&index).ok_or(Error::UnknownIndex { index })?;
+        let mut walked = 0;
+        let mut found = None;
+        for entry in idx.entries.range(prefix.clone()..) {
+            let bytes = entry.as_bytes();
+            if !bytes.starts_with(prefix.as_bytes()) {
+                break;
+            }
+            walked += 1;
+            let suffix: [u8; 8] = bytes[bytes.len() - 8..]
+                .try_into()
+                .expect("an entry suffix");
+            let id = RowId::new(u64::from_be_bytes(suffix));
+            let holds = v
+                .rows
+                .get(&id)
+                .and_then(|chain| visible_in(chain, ts))
+                .is_some_and(|row| idx.prefix_of(row) == *prefix);
+            if holds {
+                found = Some(id);
+                break;
+            }
+        }
+        v.work(walked);
+        Ok(found)
     }
 
     fn key_owner(&self, ts: Timestamp, key: &Key) -> Result<Option<RowId>> {
@@ -573,6 +634,45 @@ impl ChunkSource for RefAuthority {
 }
 
 impl ApplySink for RefAuthority {
+    fn sequence_allocated(&self) -> bool {
+        self.next_sequence.load(Ordering::Relaxed) != 0
+    }
+
+    /// Phase 23: the oracle builds the index from every stored version at once (an entry per
+    /// version: stale ones are harmless, [`RefIndex`]).
+    fn index_added(&self, def: &IndexDef, table: &TableDef, ts: Timestamp) -> Result<()> {
+        let _ = ts;
+        let nexdb_core::IndexKind::Ordered { columns, .. } = &def.kind else {
+            return Err(Error::Unsupported {
+                message: format!("index {:?} is not an ordered index", def.name),
+            });
+        };
+        let mut idx = RefIndex {
+            def: table.clone(),
+            columns: columns.clone(),
+            cols: columns.iter().map(|c| IndexColumn::of(table, *c)).collect(),
+            entries: BTreeSet::new(),
+        };
+        let mut v = self.locks.write(&self.versions, LockClass::Authority);
+        for (id, chain) in &v.rows {
+            for row in chain.iter().filter_map(|version| version.row.as_ref()) {
+                let mut key = idx.prefix_of(row).as_bytes().to_vec();
+                key.extend_from_slice(&id.sequence.to_be_bytes());
+                idx.entries.insert(Key::from_bytes(&key));
+            }
+        }
+        v.indexes.insert(def.id, idx);
+        Ok(())
+    }
+
+    fn index_dropped(&self, index: IndexId, ts: Timestamp) {
+        let _ = ts;
+        self.locks
+            .write(&self.versions, LockClass::Authority)
+            .indexes
+            .remove(&index);
+    }
+
     fn allocate_sequence(&self) -> u64 {
         self.next_sequence.fetch_add(1, Ordering::Relaxed)
     }
@@ -621,6 +721,12 @@ impl ApplySink for RefAuthority {
                     .insert(m.row_id);
                 row.clone()
             });
+            // Phase 23: the new entries (a detached index's delta is skipped).
+            for delta in applied.index {
+                if let (Some(new), Some(idx)) = (&delta.new, v.indexes.get_mut(&delta.index)) {
+                    idx.entries.insert(new.clone());
+                }
+            }
             let new = size(row.as_ref());
             let chain = v.rows.entry(m.row_id).or_default();
             // An update or delete supersedes the row's live version (a `RowId` is never
@@ -1230,6 +1336,7 @@ mod tests {
                 mutation: &second,
                 row: crate::authority::put_row(&second),
                 prev: Some(Prev { len, key: &key }),
+                index: &[],
             }],
         );
         let third = put(3);
@@ -1243,6 +1350,7 @@ mod tests {
                         len: len + 1,
                         key: &key,
                     }),
+                    index: &[],
                 }],
             );
         }));

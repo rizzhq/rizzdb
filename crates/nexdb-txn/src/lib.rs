@@ -34,6 +34,7 @@ mod lsm;
 mod lsm_control;
 mod maintenance;
 mod open;
+mod ordered;
 mod pbitmap;
 mod persist;
 mod pipeline;
@@ -594,6 +595,7 @@ impl EngineInner {
             record,
             prevs,
             images,
+            deltas,
             tables,
             ..
         } = pending;
@@ -616,7 +618,7 @@ impl EngineInner {
                     "injected authority panic"
                 );
                 if let Record::Commit(c) = &record {
-                    catalog::apply_commit(&tables, c, &prevs, &images);
+                    catalog::apply_commit(&tables, c, &prevs, &images, &deltas);
                 }
             },
             || {

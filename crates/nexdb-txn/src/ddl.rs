@@ -443,4 +443,116 @@ impl EngineInner {
         self.spawn_task(RepId::Index(id));
         Ok((id, commit_ts))
     }
+
+    /// Phase 23 item 4 (test support until the online build of items 7a–7b): creates ordered
+    /// index `name` on `columns` of an **empty** table, ready at once. In one drained section it
+    /// checks the table's row sequence was never allocated (one atomic load, ADR 0019: no
+    /// scan), attaches the index to the table's storage (`ApplySink::index_added`, which
+    /// refuses a storage without ordered indexes before anything is written), then commits
+    /// `CreateIndex` at `T0` and `IndexReady` at `T0 + 1`. Returns the index and `T0`.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidSchema` (the index rules, a table that is not empty), `TableExists` for a taken
+    /// name, `UnknownTable`, `Unsupported` for a storage without ordered indexes, `Poisoned`,
+    /// `CommitOutcomeUnknown`.
+    #[doc(hidden)]
+    pub fn create_ordered_index_empty(
+        &self,
+        name: &str,
+        table: TableId,
+        columns: Vec<ColumnId>,
+        unique: bool,
+    ) -> Result<(IndexId, Timestamp)> {
+        let Some(mut section) = self.committer_section() else {
+            return Err(Error::Poisoned);
+        };
+        section.set_kind(anatomy::SectionKind::Ddl);
+        if self.poisoned.load(Ordering::Acquire) {
+            return Err(Error::Poisoned);
+        }
+        let commit_ts = section.durable.meta().visible_ts.next();
+        let (def, version, handle, table_def) =
+            {
+                let store = section.catalog.clone();
+                let latest = store.catalog.latest_catalog_version();
+                let table_def = store.catalog.table_def(latest, table)?.clone();
+                let id =
+                    IndexId::new(u32::try_from(store.catalog.indexes.len()).map_err(|_| {
+                        Error::InvalidSchema {
+                            message: "too many indexes".to_owned(),
+                        }
+                    })?);
+                let def = IndexDef {
+                    id,
+                    name: name.to_owned(),
+                    table,
+                    kind: nexdb_core::IndexKind::Ordered { columns, unique },
+                };
+                def.validate(&table_def)?;
+                if store.catalog.indexes.iter().any(|e| {
+                    e.def.name == def.name && !store.catalog.index_dropped(latest, e.def.id)
+                }) {
+                    return Err(Error::TableExists { name: def.name });
+                }
+                let handle = store.table(table).clone();
+                if handle.sink.sequence_allocated() {
+                    return Err(Error::InvalidSchema {
+                        message: format!(
+                            "create_ordered_index_empty on table {:?}, which is not empty",
+                            table_def.name
+                        ),
+                    });
+                }
+                (def, latest.next(), handle, table_def)
+            };
+        // Before anything is written: a storage without ordered indexes refuses here.
+        handle.sink.index_added(&def, &table_def, commit_ts)?;
+        let id = def.id;
+        let create = Record::Catalog(CatalogRecord {
+            commit_ts,
+            catalog_version: version,
+            change: CatalogChange::CreateIndex(def.clone()),
+        });
+        self.ddl_append(&mut section, &create, "create_ordered_index_empty")?;
+        section.push_history(&create);
+        let _poison = synchronous::PoisonOnUnwind(&self.poisoned);
+        let previous = self.publish_ddl(
+            &mut section,
+            commit_ts,
+            |next| {
+                next.catalog.add_index(IndexEntry {
+                    commit_ts,
+                    version,
+                    def,
+                });
+            },
+            |section| section.publish(&create, &[]),
+        );
+        drop(previous);
+        let ready_ts = commit_ts.next();
+        let ready_version = version.next();
+        let ready = Record::Catalog(CatalogRecord {
+            commit_ts: ready_ts,
+            catalog_version: ready_version,
+            change: CatalogChange::IndexReady { index: id },
+        });
+        self.ddl_append(&mut section, &ready, "index_ready")?;
+        section.push_history(&ready);
+        let previous = self.publish_ddl(
+            &mut section,
+            ready_ts,
+            |next| {
+                next.catalog.add_lifecycle(crate::catalog::LifecycleEntry {
+                    commit_ts: ready_ts,
+                    version: ready_version,
+                    change: crate::catalog::Lifecycle::IndexReady(id),
+                });
+            },
+            |section| section.publish(&ready, &[]),
+        );
+        drop(section);
+        drop(previous);
+        Ok((id, commit_ts))
+    }
 }
