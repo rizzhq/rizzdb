@@ -73,6 +73,16 @@ impl OrderedIx {
         (key, null)
     }
 
+    /// The index's columns as its entries encode them.
+    pub fn cols(&self) -> &[IndexColumn] {
+        &self.cols
+    }
+
+    /// The tuple and row of entry `key`; `None` unless it is one of this index's entries.
+    pub fn decode(&self, key: &Key) -> Option<(Vec<Value>, RowId)> {
+        key.decode_index(&self.cols)
+    }
+
     /// The entry of `row` for row id `id`.
     pub fn entry(&self, def: &TableDef, row: &Row, id: RowId) -> Key {
         Key::encode_index(&self.cols, &self.tuple(def, row), id).expect("a checked row encodes")
@@ -278,4 +288,208 @@ pub(crate) fn replay_deltas(
             })
         })
         .collect()
+}
+
+impl crate::Txn<'_> {
+    /// Phase 23 (ADR 0029): rows with their tuple of ordered index `i` in `range`, in index
+    /// order (tuple, then `RowId`), at most `limit`, at the snapshot with the write set
+    /// overlaid. `NotCovered` unless the index is ready at the snapshot and not dropped since
+    /// (ADR 0030 decision 7).
+    ///
+    /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
+    ///
+    /// # Errors
+    ///
+    /// `UnknownIndex`; `Unsupported` for a bitmap index; `NotCovered`; the storage's read
+    /// errors.
+    pub fn index_range(
+        &self,
+        i: IndexId,
+        range: &nexdb_core::KeyRange,
+        limit: Option<usize>,
+    ) -> nexdb_core::Result<Vec<(RowId, Row)>> {
+        let table = self.ordered_index_table(i)?;
+        self.guarded(Some(table), || {
+            let (_, read) = self.index_read(i, range, limit)?;
+            self.index_rows(table, read)
+        })
+    }
+
+    /// The entries of [`crate::Txn::index_range`] without rows: each entry's tuple and `RowId`.
+    ///
+    /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
+    ///
+    /// # Errors
+    ///
+    /// As [`crate::Txn::index_range`].
+    pub fn index_entries(
+        &self,
+        i: IndexId,
+        range: &nexdb_core::KeyRange,
+        limit: Option<usize>,
+    ) -> nexdb_core::Result<Vec<(Vec<Value>, RowId)>> {
+        let table = self.ordered_index_table(i)?;
+        self.guarded(Some(table), || {
+            let (ix, read) = self.index_read(i, range, limit)?;
+            Ok(read
+                .into_iter()
+                .map(|(key, id, _)| (ix.decode(&key).expect("an entry of this index").0, id))
+                .collect())
+        })
+    }
+
+    /// The row of unique index `i` holding the full, non-NULL tuple `tuple`, at the snapshot
+    /// with the write set overlaid.
+    ///
+    /// Runs under the read guard: `SnapshotTooOld` if the snapshot is (or becomes) excluded.
+    ///
+    /// # Errors
+    ///
+    /// As [`crate::Txn::index_range`]; `Unsupported` for an index that is not unique; the encoding's
+    /// errors for a tuple of the wrong arity or types, or with a NULL.
+    pub fn get_by_unique(
+        &self,
+        i: IndexId,
+        tuple: &[Value],
+    ) -> nexdb_core::Result<Option<(RowId, Row)>> {
+        let table = self.ordered_index_table(i)?;
+        let def = self
+            .catalog
+            .catalog
+            .index_def(self.snapshot.catalog_version, i)?;
+        if !def.is_unique() {
+            return Err(nexdb_core::Error::Unsupported {
+                message: format!("get_by_unique on index {:?}, which is not unique", def.name),
+            });
+        }
+        let ix = OrderedIx::new(def, self.def_of(table)?);
+        let range = nexdb_core::KeyRange::index(
+            ix.cols(),
+            tuple,
+            std::ops::Bound::Unbounded,
+            std::ops::Bound::Unbounded,
+        )?;
+        Ok(self.index_range(i, &range, Some(1))?.into_iter().next())
+    }
+
+    /// The table of ordered index `i` at the snapshot.
+    fn ordered_index_table(&self, i: IndexId) -> nexdb_core::Result<TableId> {
+        let def = self
+            .catalog
+            .catalog
+            .index_def(self.snapshot.catalog_version, i)?;
+        if !def.is_ordered() {
+            return Err(nexdb_core::Error::Unsupported {
+                message: format!(
+                    "index {:?} is a bitmap index, not an ordered index",
+                    def.name
+                ),
+            });
+        }
+        Ok(def.table)
+    }
+
+    /// The overlaid entries of `range`, at most `limit`, with the own rows' images: committed
+    /// entries of rows this transaction did not write, merged in entry order with the own
+    /// rows whose entry is in the range.
+    #[allow(clippy::type_complexity)]
+    fn index_read(
+        &self,
+        i: IndexId,
+        range: &nexdb_core::KeyRange,
+        limit: Option<usize>,
+    ) -> nexdb_core::Result<(OrderedIx, Vec<(Key, RowId, Option<Row>)>)> {
+        let version = self.snapshot.catalog_version;
+        let def = self.catalog.catalog.index_def(version, i)?;
+        let table = def.table;
+        // ADR 0030 decision 7 (review round 1, finding 5): ready at the snapshot and not
+        // dropped in the latest catalog (an older snapshot still lists a dropped index).
+        let latest = self.engine.catalog_snapshot();
+        let dropped = latest
+            .catalog
+            .index_dropped(latest.catalog.latest_catalog_version(), i);
+        if self.catalog.catalog.index_ready(version, i).is_none() || dropped {
+            return Err(nexdb_core::Error::NotCovered {
+                table,
+                requested: self.snapshot.read_ts,
+                coverage: None,
+            });
+        }
+        let table_def = self.def_of(table)?;
+        let ix = OrderedIx::new(def, table_def);
+        if range.is_empty() || limit == Some(0) {
+            return Ok((ix, Vec::new()));
+        }
+        let reader = self.reader_of(table);
+        let batch = self.engine.work_batch();
+        let mut committed: Vec<(Key, RowId, Option<Row>)> = Vec::new();
+        let mut after: Option<Key> = None;
+        loop {
+            let chunk =
+                reader.index_entries(self.snapshot.read_ts, i, range, after.as_ref(), batch)?;
+            committed.extend(
+                chunk
+                    .entries
+                    .into_iter()
+                    .filter(|(_, id)| !self.writes.contains_key(&(table, *id)))
+                    .map(|(key, id)| (key, id, None)),
+            );
+            // Own rows only add entries, so the first `limit` committed ones suffice.
+            if !chunk.more || limit.is_some_and(|n| committed.len() >= n) {
+                break;
+            }
+            after = chunk.last;
+        }
+        let own = self
+            .writes
+            .range((table, RowId::new(0))..)
+            .take_while(|((t, _), _)| *t == table)
+            .filter_map(|((_, id), op)| match op {
+                crate::txn::WriteOp::Insert(row)
+                | crate::txn::WriteOp::Update(row, _)
+                | crate::txn::WriteOp::Patch(row, ..) => {
+                    let key = ix.entry(table_def, row, *id);
+                    range.contains(&key).then(|| (key, *id, Some(row.clone())))
+                }
+                crate::txn::WriteOp::Delete(..) => None,
+            });
+        let mut all: Vec<(Key, RowId, Option<Row>)> = committed.into_iter().chain(own).collect();
+        all.sort_by(|a, b| a.0.cmp(&b.0));
+        if let Some(n) = limit {
+            all.truncate(n);
+        }
+        Ok((ix, all))
+    }
+
+    /// The rows of an overlaid read, in its order: own images as they are, committed rows by
+    /// one sorted `multi_get` (Phase 21), conformed to the snapshot's definition.
+    fn index_rows(
+        &self,
+        table: TableId,
+        read: Vec<(Key, RowId, Option<Row>)>,
+    ) -> nexdb_core::Result<Vec<(RowId, Row)>> {
+        let mut ids: Vec<RowId> = read
+            .iter()
+            .filter(|(_, _, own)| own.is_none())
+            .map(|(_, id, _)| *id)
+            .collect();
+        ids.sort_unstable();
+        let conform = self.conformer(table)?;
+        let fetched: HashMap<RowId, Row> = self
+            .reader_of(table)
+            .multi_get(self.snapshot.read_ts, &ids, crate::table::Projection::Rows)?
+            .into_rows()
+            .into_iter()
+            .map(|(id, _, row)| (id, conform.row(row)))
+            .collect();
+        read.into_iter()
+            .map(|(_, id, own)| match own {
+                Some(row) => Ok((id, row)),
+                None => match fetched.get(&id) {
+                    Some(row) => Ok((id, row.clone())),
+                    None => self.missing_index_row(id).map(|row| (id, row)),
+                },
+            })
+            .collect()
+    }
 }

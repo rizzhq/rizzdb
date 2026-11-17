@@ -162,6 +162,26 @@ pub trait TableReader: Send + Sync {
         Err(Error::UnknownIndex { index })
     }
 
+    /// Phase 23 (ADR 0029): one chunk of ordered index `index`'s entries in `range` visible at
+    /// `ts`, in entry order, after `after` (exclusive; `None`: from the range's start). At most
+    /// `max ≥ 1` entries are walked (the work bound; invisible ones count), so a chunk may hold
+    /// none while `IndexChunk::more` is set. Default: `UnknownIndex`.
+    ///
+    /// # Errors
+    ///
+    /// As [`TableReader::index_probe`].
+    fn index_entries(
+        &self,
+        ts: Timestamp,
+        index: IndexId,
+        range: &KeyRange,
+        after: Option<&Key>,
+        max: usize,
+    ) -> Result<IndexChunk> {
+        let _ = (ts, range, after, max);
+        Err(Error::UnknownIndex { index })
+    }
+
     /// The visible rows among `ids`, which must be strictly ascending (`debug_assert`); ids
     /// with no visible row are omitted. At most the table's work batch of ids per lock hold
     /// (implementations that lock chunk internally); the LSM table reads one root for the
@@ -298,6 +318,17 @@ pub(crate) fn read_all(
             return Ok(rows);
         }
     }
+}
+
+/// One chunk of [`TableReader::index_entries`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IndexChunk {
+    /// Visible entries and their rows, in entry order.
+    pub entries: Vec<(Key, RowId)>,
+    /// The last entry walked (the next chunk's `after`); `None` if none was.
+    pub last: Option<Key>,
+    /// Whether entries may follow (the walk stopped at `max`).
+    pub more: bool,
 }
 
 /// The write side of one table. `apply` runs only in the publish step (commit section) and in

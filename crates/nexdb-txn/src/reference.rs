@@ -511,6 +511,56 @@ impl TableReader for RefAuthority {
         Ok(found)
     }
 
+    /// Phase 23: the entries of the range after `after`, at most `max` walked; an entry is
+    /// kept if its row is visible at `ts` and still holds its tuple.
+    fn index_entries(
+        &self,
+        ts: Timestamp,
+        index: IndexId,
+        range: &KeyRange,
+        after: Option<&Key>,
+        max: usize,
+    ) -> Result<crate::table::IndexChunk> {
+        assert_outside_commit_section();
+        let mut chunk = crate::table::IndexChunk::default();
+        if range.is_empty() {
+            return Ok(chunk);
+        }
+        let mut v = self.locks.read(&self.versions, LockClass::Authority);
+        let idx = v.indexes.get(&index).ok_or(Error::UnknownIndex { index })?;
+        let lower = match after {
+            Some(a) => std::ops::Bound::Excluded(a),
+            None => range.lower.as_ref(),
+        };
+        let mut walked = 0;
+        for entry in idx.entries.range::<Key, _>((lower, range.upper.as_ref())) {
+            if walked == max.max(1) {
+                chunk.more = true;
+                break;
+            }
+            walked += 1;
+            chunk.last = Some(entry.clone());
+            if !range.contains(entry) {
+                continue;
+            }
+            let bytes = entry.as_bytes();
+            let suffix: [u8; 8] = bytes[bytes.len() - 8..]
+                .try_into()
+                .expect("an entry suffix");
+            let id = RowId::new(u64::from_be_bytes(suffix));
+            let holds = v
+                .rows
+                .get(&id)
+                .and_then(|chain| visible_in(chain, ts))
+                .is_some_and(|row| idx.prefix_of(row).as_bytes() == entry.index_prefix());
+            if holds {
+                chunk.entries.push((entry.clone(), id));
+            }
+        }
+        v.work(walked);
+        Ok(chunk)
+    }
+
     fn key_owner(&self, ts: Timestamp, key: &Key) -> Result<Option<RowId>> {
         assert_outside_commit_section();
         let mut v = self.locks.read(&self.versions, LockClass::Authority);
