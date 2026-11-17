@@ -813,7 +813,7 @@ fn history(engine: &Engine, s: &Eshop, rng: &mut impl Rng) -> usize {
 ///
 /// # Panics
 ///
-/// On engine errors.
+/// On engine errors, and if the query is not answered through the index without a fallback.
 pub fn history_of(engine: &Engine, customer: i64) -> (Vec<Vec<Value>>, usize) {
     let tx = engine.begin_read_only();
     let q = Query::table("orders")
@@ -821,6 +821,12 @@ pub fn history_of(engine: &Engine, customer: i64) -> (Vec<Vec<Value>>, usize) {
         .order_by("created", Order::Desc)
         .limit(20);
     let (result, trace) = nexdb_query::execute_traced(&tx, &q).expect("history");
+    // Review of items 12–13 (M1): `rows_fetched` counts only ordered-index reads, so a history
+    // answered any other way would pass the rows-fetched gate trivially: the bench fails.
+    assert!(
+        trace.path == nexdb_core::query::AccessPath::Index && !trace.fallback,
+        "history of customer {customer} not answered through orders_customer_created: {trace:?}"
+    );
     (result.to_rows(), trace.rows_fetched)
 }
 

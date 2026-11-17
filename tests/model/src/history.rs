@@ -1036,15 +1036,30 @@ fn gen_index_read(rng: &mut ChaCha8Rng, cfg: &HistoryConfig, txn: u32, slot: u8)
         return Op::GetByUnique { txn, slot, tuple };
     }
     let m = rng.random_range(0..=k);
-    let eq: Vec<Value> = (0..m).map(|p| gen_slot_value(rng, cfg, slot, p)).collect();
+    // Review of items 12–13: a NULL in `eq` or a bound now and then (`NullViolation`).
+    let null = |rng: &mut ChaCha8Rng| rng.random_bool(0.03);
+    let eq: Vec<Value> = (0..m)
+        .map(|p| {
+            if null(rng) {
+                Value::Null
+            } else {
+                gen_slot_value(rng, cfg, slot, p)
+            }
+        })
+        .collect();
     let bound = |rng: &mut ChaCha8Rng| {
         if m == k {
             return Bound::Unbounded;
         }
+        let v = if null(rng) {
+            Value::Null
+        } else {
+            gen_slot_value(rng, cfg, slot, m)
+        };
         match rng.random_range(0..3) {
             0 => Bound::Unbounded,
-            1 => Bound::Included(gen_slot_value(rng, cfg, slot, m)),
-            _ => Bound::Excluded(gen_slot_value(rng, cfg, slot, m)),
+            1 => Bound::Included(v),
+            _ => Bound::Excluded(v),
         }
     };
     let lower = bound(rng);

@@ -529,17 +529,25 @@ impl crate::Txn<'_> {
         let batch = self.engine.work_batch();
         let mut committed: Vec<(Key, RowId, Option<Row>)> = Vec::new();
         let mut after: Option<Key> = None;
+        // Item 13 (found by the `lsm-reads` index kinds): a limited read asks for the entries
+        // it still needs, not a whole work batch. The storage's `max` bounds the keys walked,
+        // not the visible entries (tombstones and invisible versions count), so after a chunk
+        // that came back short the ask doubles, up to the batch (review of items 12–13, M2:
+        // else each chunk of a churned prefix re-seeks every level for one key).
+        let mut ask = 0;
         loop {
+            let need = limit.map_or(batch, |n| n.saturating_sub(committed.len()).clamp(1, batch));
+            let max = need.max(ask).min(batch);
             // Review of items 1–5, L6: a drop between the check above and this read detaches
             // the index from the storage, which is the same `NotCovered`.
-            // Item 13 (found by the `lsm-reads` index kinds): a limited read asks for the
-            // entries it still needs, not a whole work batch.
-            let max = limit.map_or(batch, |n| n.saturating_sub(committed.len()).clamp(1, batch));
             let chunk =
                 match reader.index_entries(self.snapshot.read_ts, i, range, after.as_ref(), max) {
                     Err(nexdb_core::Error::UnknownIndex { .. }) => return Err(not_covered()),
                     r => r?,
                 };
+            if chunk.entries.len() < max {
+                ask = max.saturating_mul(2);
+            }
             committed.extend(
                 chunk
                     .entries

@@ -25,8 +25,9 @@
 //! after the load (in the build stage, with the representations if both are on), an index
 //! reader issues ordered-index range reads (`ver = v`, `k` in a range of 100) checked against
 //! the digest, the reopen finds the index ready (its tree is the table's authority: no build),
-//! and the verification walks the whole index in ranges of 65 536 keys per version: every
-//! entry's `(ver, k)` equals its key's digest state, and the entries count the present keys.
+//! and the verification walks the whole index in pages of 65 536 entries: every entry's
+//! `(ver, k)` equals its key's present digest state and its `RowId` the key's row's, and the
+//! entries count the present keys.
 //! The ceiling is `budget + 96 MiB` (the build's sort buffer is counted, decision 15).
 //!
 //! The heap is measured by the caller's counting allocator (`live`), so this runs in the
@@ -804,50 +805,56 @@ fn ordered_reader_range(
     rows.len() as u64
 }
 
-/// Phase 23, the verification of the ordered index (no writers): for every version up to the
-/// highest a present key has, the index entries of `ver = v` in ranges of 65 536 keys equal
-/// the digest's present keys at `v` (entries `(v, k)` in key order). Returns the entries.
-fn verify_ordered(engine: &Engine, digest: &Digest, o: IndexId, keys: u64) -> u64 {
-    let mut top = 0;
-    let mut lo = 0;
-    while lo < keys {
-        let n = VERIFY_RANGE.min(keys - lo);
-        for d in digest.states(lo, n) {
-            if present(d) {
-                top = top.max(d & VERSION);
-            }
-        }
-        lo += n;
-    }
+/// Phase 23, the verification of the ordered index (no writers): the whole index
+/// (`KeyRange::all`, every version, stale entries included) read in pages of 65 536 entries,
+/// each page starting after the last entry of the one before. Every entry `(ver, k)` must be
+/// its key's present digest state, and its `RowId` the key's row's (a point read by key); the
+/// entries are in index order and their count is returned (the caller compares it with the
+/// present keys; review of items 12–13).
+fn verify_ordered(engine: &Engine, digest: &Digest, o: IndexId) -> u64 {
+    let cols = ordered_columns();
     let mut entries = 0;
-    for v in 1..=top {
-        let mut lo = 0;
-        while lo < keys {
-            let hi = (lo + VERIFY_RANGE).min(keys);
-            let tx = engine.begin_read_only();
-            let got = tx
-                .index_entries(o, &ordered_range(v, lo, hi), None)
-                .expect("ordered-index entries");
-            drop(tx);
-            let mut at = got.iter();
-            for (k, d) in (lo..hi).zip(digest.states(lo, hi - lo)) {
-                if present(d) && d & VERSION == v {
-                    let (tuple, _) = at
-                        .next()
-                        .unwrap_or_else(|| panic!("ordered index: (ver {v}, key {k}) missing"));
-                    assert_eq!(
-                        (int(&tuple[0]), int(&tuple[1])),
-                        (v, k),
-                        "ordered index entry (digest {d:#x})"
-                    );
-                }
-            }
+    let mut lower = std::ops::Bound::Unbounded;
+    let mut last: Option<(u64, u64)> = None;
+    loop {
+        let range = nexdb_core::KeyRange {
+            lower: lower.clone(),
+            upper: std::ops::Bound::Unbounded,
+        };
+        let tx = engine.begin_read_only();
+        let page = tx
+            .index_entries(
+                o,
+                &range,
+                Some(usize::try_from(VERIFY_RANGE).expect("fits")),
+            )
+            .expect("ordered-index entries");
+        for (tuple, id) in &page {
+            let (v, k) = (int(&tuple[0]), int(&tuple[1]));
             assert!(
-                at.next().is_none(),
-                "ordered index: entries of ver {v} the digest does not hold in {lo}..{hi}"
+                last < Some((v, k)),
+                "ordered index: entry order at ({v}, {k})"
             );
-            entries += got.len() as u64;
-            lo = hi;
+            last = Some((v, k));
+            let d = digest.get(k).0;
+            assert!(
+                present(d) && d & VERSION == v,
+                "ordered index: entry (ver {v}, key {k}), digest {d:#x}"
+            );
+            let (rid, _) = tx
+                .get_by_pk(T, &[Value::Int64(i64::try_from(k).expect("k"))])
+                .expect("verify read")
+                .expect("present");
+            assert_eq!(*id, rid, "ordered index: the RowId of key {k}");
+        }
+        drop(tx);
+        entries += page.len() as u64;
+        match page.last() {
+            Some((tuple, id)) if page.len() as u64 == VERIFY_RANGE => {
+                let key = nexdb_core::Key::encode_index(&cols, tuple, *id).expect("an entry");
+                lower = std::ops::Bound::Excluded(key);
+            }
+            _ => break,
         }
     }
     entries
@@ -1414,7 +1421,7 @@ pub fn larger_than_memory(opts: &LtmOptions, live: &(dyn Fn() -> i128 + Sync)) -
         }
         if let Some((o, built)) = ordered {
             let started = Instant::now();
-            let entries = verify_ordered(&engine, &digest, o, keys);
+            let entries = verify_ordered(&engine, &digest, o);
             report.ordered.0 = built;
             report.ordered.2 = entries;
             report.ordered.3 = started.elapsed();

@@ -558,8 +558,10 @@ its row builds, so a cursor step over an entry costs ≤ 0.25 µs (estimated 0.1
   the heaviest customer holds about 1/46 of the orders (≈ 4 300), so its service time is
   ≈ 5 ms of row builds plus ≈ 0.3 ms of sorting. The p99 (≈ 124 ms at `p22-post-1`) is that
   service time stretched by the 4-vCPU contention of the facet operation.
-- **Post:** one seek, ≈ 4 300 entries of 24-byte keys (≈ 32 blocks) kept as `RowId`s only
-  (`keep = last(20)`: no tuple decode, no row), then a `multi_get` of 20 rows: ≈ 0.45–0.9 ms.
+- **Post:** one seek, ≈ 4 300 entries of 24-byte keys (≈ 32 blocks) kept as their key and
+  `RowId` (`keep = last(20)`: no tuple decoded but at the cut, no row; review of items 12–13:
+  each entry is an owned `Key`, not a bare `RowId`, an allocation per entry unless the key
+  is short enough to be inline, item 13b), then a `multi_get` of 20 rows: ≈ 0.45–0.9 ms.
   The service-time ratio is ≈ 0.1–0.17.
 - **Where it is gated:** in the closed loop the p99 is mostly queueing behind facet operations
   on saturated CPUs, which no index changes (review round 1, finding 7), so the closed-loop
@@ -1306,6 +1308,26 @@ flag; 8: drops) lands its recovery rule and test in the same item (review round 
       10.4 µs (1.0 ×; gate 4 ×); `multi_get of 100 RowIds` 219 µs, 100 rows of a category 104
       µs (0.48 ×; gate 1.5 ×); key range of 100 132 µs, 100 entries 58.8 µs (0.45 ×; gate
       0.5 ×). Backfill of 1 M rows: 1.9 s LSM, 0.73 s reference.
+
+19. **Review of items 12 and 13** (commit `phase-23/review-12-13`).
+    - **M1:** `eshop::history_of` asserts the history query ran on the ordered-index path
+      without a fallback (`Trace::rows_fetched` counts only ordered-index reads, so any other
+      plan would pass the rows-fetched gate trivially); the bench fails otherwise.
+    - **M2:** since the item 13 fix, a limited read's `max` bounded the keys the storage
+      walks, not the visible entries, so each short chunk re-seeked every level: a unique
+      point read over a churned tuple did one seek per dead key. After a short chunk the ask
+      now doubles, up to the work batch. Test `ordered_indexes.rs`
+      `a_point_read_over_a_churned_tuple_does_not_seek_per_dead_key` (300 dead owners over 6
+      runs: 1 057 blocks touched before, under 150 now).
+    - **Lows:** the `ltm` verification walks the whole index (`KeyRange::all` in pages of
+      65 536 entries, any version), checks each entry's digest state and its `RowId` against
+      the key's row, and compares the count with the present keys (rerun 2026-11-17, same
+      host and options as note 17: heap maxima 20.2 / 56.0 / 70.5 / 20.3 / 48.5 MiB, 0 of 412
+      samples above 160 MiB; the index reader 787 578 reads, 11 460 437 rows; 1 213 804
+      entries, every one matched to its row's `RowId`, = the present keys, in 6.5 s); the history
+      cost model corrected (the `Last` keep holds a `Key` per entry); recovery drops silently
+      only a dropped *ordered index of this table*; the model generates NULL in `eq` and in
+      bounds (3 % per value), so `NullViolation` is compared (about 400 reads per storage).
 
 ## Review log
 
