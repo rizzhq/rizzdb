@@ -233,7 +233,8 @@ pub(crate) fn row_keeps_bounded(
 ) -> Result<Keeps> {
     let ids: Vec<RowId> = batch.iter().map(|seq| RowId::new(*seq)).collect();
     let def = &shared.def;
-    let retained = authority.retained_values(horizon, def.column, &shared.default, &ids, max)?;
+    let retained =
+        authority.retained_values(horizon, def.bitmap_column(), &shared.default, &ids, max)?;
     Ok(Keeps {
         captured: retained.applied_through,
         pruned_at: retained.pruned_at,
@@ -587,7 +588,7 @@ impl IndexWriter {
         limit: u32,
         lower: Timestamp,
     ) -> Self {
-        let column = shared.def.column.index();
+        let column = shared.def.bitmap_column().index();
         Self {
             shared,
             stats,
@@ -1574,7 +1575,7 @@ impl SyncBuild for IndexBuild {
             self.limit,
             tb,
         );
-        let column = def.column.index();
+        let column = def.bitmap_column().index();
         // Phase 14 item 1: rows stream into the writer chunk by chunk (the transient heap is
         // one chunk; no collected row set).
         engine.debug_assert_readable(tb);
@@ -1914,8 +1915,13 @@ impl Txn<'_> {
             let table = store
                 .catalog
                 .table_def(self.snapshot.catalog_version, def.table)?;
-            if !table.columns[def.column.index()].data_type.admits(value) {
-                return Err(Error::TypeMismatch { column: def.column });
+            if !table.columns[def.bitmap_column().index()]
+                .data_type
+                .admits(value)
+            {
+                return Err(Error::TypeMismatch {
+                    column: def.bitmap_column(),
+                });
             }
         }
         Ok(def)
@@ -2012,7 +2018,7 @@ impl Txn<'_> {
             ids,
             Projection::Columns {
                 def: &table,
-                columns: &[def.column],
+                columns: &[def.bitmap_column()],
             },
         )?;
         let batch = fetched.into_batch().expect("a projected read");
@@ -2078,7 +2084,7 @@ impl Txn<'_> {
             .into_iter()
             .map(|(id, _, row)| (id, conform.row(row)))
             .collect();
-        let own = self.own_matches(def.table, def.column.index(), value);
+        let own = self.own_matches(def.table, def.bitmap_column().index(), value);
         Ok(merge_by_id(
             committed,
             own.into_iter().map(|(id, r)| (id, r.clone())),
@@ -2119,7 +2125,7 @@ impl Txn<'_> {
             },
         };
         debug_assert_eq!(committed.row_ids, ids);
-        let own = self.own_matches(def.table, def.column.index(), value);
+        let own = self.own_matches(def.table, def.bitmap_column().index(), value);
         Ok(merge_batch(committed, &own, &table, columns))
     }
 
@@ -2196,7 +2202,7 @@ impl Txn<'_> {
                 &own_ids,
                 Projection::Columns {
                     def: &table,
-                    columns: &[def.column],
+                    columns: &[def.bitmap_column()],
                 },
             )?
             .into_batch()
@@ -2207,7 +2213,7 @@ impl Txn<'_> {
         for (_, op) in own {
             if let WriteOp::Insert(row) | WriteOp::Update(row, _) | WriteOp::Patch(row, ..) = op {
                 // slot: own rows have the snapshot's slot count
-                let value = row.values()[def.column.index()].clone();
+                let value = row.values()[def.bitmap_column().index()].clone();
                 *counts.entry(value).or_default() += 1;
             }
         }
@@ -2230,7 +2236,7 @@ impl Txn<'_> {
         value: &Value,
     ) -> Result<Vec<(RowId, Row)>> {
         let def = self.index_query(i, Some(value))?;
-        let column = def.column.index();
+        let column = def.bitmap_column().index();
         let committed: Vec<(RowId, Row)> = self
             .scan_committed(&*self.reader_of(def.table), def.table)?
             .into_iter()
@@ -2246,7 +2252,7 @@ impl Txn<'_> {
         let def = self.index_query(i, None)?;
         let committed = self.scan_committed(&*self.reader_of(def.table), def.table)?;
         let rows = overlay(committed, &self.writes, def.table, |_| true);
-        Ok(facets(&rows, def.column.index()))
+        Ok(facets(&rows, def.bitmap_column().index()))
     }
 }
 
@@ -3261,7 +3267,9 @@ pub(crate) mod loom_tests {
             id: IndexId::ZERO,
             name: "i".to_owned(),
             table: T,
-            column: ColumnId::new(1),
+            kind: nexdb_core::IndexKind::Bitmap {
+                column: ColumnId::new(1),
+            },
         };
         let shared = Arc::new(IndexShared::new(def, Value::Null));
         let locks = LockStats::default();

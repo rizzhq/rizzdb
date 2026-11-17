@@ -1268,7 +1268,9 @@ fn fixture_derived_files_are_real_segments() {
                 id: IndexId::new(0),
                 name: "i0".to_owned(),
                 table: TableId::new(0),
-                column: ColumnId::new(0),
+                kind: nexdb_core::IndexKind::Bitmap {
+                    column: ColumnId::new(0),
+                },
             }),
         ),
         commit(

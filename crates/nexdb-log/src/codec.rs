@@ -6,9 +6,9 @@
 use std::sync::Arc;
 
 use nexdb_core::{
-    CatalogVersion, ColumnDef, ColumnId, DataType, Date, Decimal, F64, IndexDef, IndexId, Json,
-    MAX_KEY_COLUMNS, ProjectionDef, ProjectionId, Row, RowId, SchemaChange, TableDef, TableId,
-    TableStorage, Timestamp, TimestampMicros, TxnId, Value,
+    CatalogVersion, ColumnDef, ColumnId, DataType, Date, Decimal, F64, IndexDef, IndexId,
+    IndexKind, Json, MAX_KEY_COLUMNS, ProjectionDef, ProjectionId, Row, RowId, SchemaChange,
+    TableDef, TableId, TableStorage, Timestamp, TimestampMicros, TxnId, Value,
 };
 
 use crate::record::{CatalogChange, CatalogRecord, CommitRecord, MutationOp, Record, RowMutation};
@@ -594,7 +594,21 @@ pub fn put_index_def(w: &mut Writer, def: &IndexDef) {
     w.u32(def.id.get());
     w.str(&def.name);
     w.u32(def.table.get());
-    w.u16(def.column.get());
+    // Phase 23 (payload format 4): the kind tag, then the kind's columns.
+    match &def.kind {
+        IndexKind::Bitmap { column } => {
+            w.u8(1);
+            w.u16(column.get());
+        }
+        IndexKind::Ordered { columns, unique } => {
+            w.u8(2);
+            w.u8(u8::from(*unique));
+            w.u8(u8::try_from(columns.len()).expect("a validated index has at most 16 columns"));
+            for c in columns {
+                w.u16(c.get());
+            }
+        }
+    }
 }
 
 /// Decodes an index definition (structure only).
@@ -603,7 +617,20 @@ pub fn get_index_def(r: &mut Reader<'_>) -> DecodeResult<IndexDef> {
         id: IndexId::new(r.u32()?),
         name: r.str()?,
         table: TableId::new(r.u32()?),
-        column: ColumnId::new(r.u16()?),
+        kind: match r.u8()? {
+            1 => IndexKind::Bitmap {
+                column: ColumnId::new(r.u16()?),
+            },
+            2 => {
+                let unique = r.bool()?;
+                let n = r.u8()?;
+                let columns = (0..n)
+                    .map(|_| r.u16().map(ColumnId::new))
+                    .collect::<DecodeResult<Vec<_>>>()?;
+                IndexKind::Ordered { columns, unique }
+            }
+            t => return Err(format!("invalid index kind {t}")),
+        },
     })
 }
 
@@ -702,6 +729,18 @@ pub(crate) fn encode_record_as(record: &Record, format: u8) -> Vec<u8> {
                         w.u16(column.get());
                     }
                 },
+                CatalogChange::DropIndex { index } => {
+                    w.u8(6);
+                    w.u32(index.get());
+                }
+                CatalogChange::DropProjection { projection } => {
+                    w.u8(7);
+                    w.u32(projection.get());
+                }
+                CatalogChange::IndexReady { index } => {
+                    w.u8(8);
+                    w.u32(index.get());
+                }
             }
         }
     }
@@ -815,6 +854,17 @@ pub fn decode_record(data: &[u8], expected_format: u8) -> DecodeResult<Record> {
                     change: SchemaChange::DropColumn {
                         column: ColumnId::new(r.u16()?),
                     },
+                },
+                // Phase 23 (ADR 0030): drops and readiness (structure only; `validate_meta`
+                // checks them).
+                6 => CatalogChange::DropIndex {
+                    index: IndexId::new(r.u32()?),
+                },
+                7 => CatalogChange::DropProjection {
+                    projection: ProjectionId::new(r.u32()?),
+                },
+                8 => CatalogChange::IndexReady {
+                    index: IndexId::new(r.u32()?),
                 },
                 t => return Err(format!("invalid catalog change tag {t}")),
             };
@@ -981,9 +1031,9 @@ pub(crate) mod strategies {
                 any::<u32>(),
                 "[a-z]{0,4}",
                 any::<u32>(),
-                any::<u16>()
+                index_kind()
             )
-                .prop_map(|(ts, cv, id, name, table, column)| Record::Catalog(
+                .prop_map(|(ts, cv, id, name, table, kind)| Record::Catalog(
                     CatalogRecord {
                         commit_ts: Timestamp::new(ts),
                         catalog_version: CatalogVersion::new(cv),
@@ -991,10 +1041,28 @@ pub(crate) mod strategies {
                             id: IndexId::new(id),
                             name,
                             table: TableId::new(table),
-                            column: ColumnId::new(column),
+                            kind,
                         }),
                     }
                 )),
+            // Phase 23: readiness and drops.
+            (any::<u64>(), any::<u64>(), any::<u32>(), 0u8..3).prop_map(|(ts, cv, id, kind)| {
+                Record::Catalog(CatalogRecord {
+                    commit_ts: Timestamp::new(ts),
+                    catalog_version: CatalogVersion::new(cv),
+                    change: match kind {
+                        0 => CatalogChange::DropIndex {
+                            index: IndexId::new(id),
+                        },
+                        1 => CatalogChange::DropProjection {
+                            projection: ProjectionId::new(id),
+                        },
+                        _ => CatalogChange::IndexReady {
+                            index: IndexId::new(id),
+                        },
+                    },
+                })
+            }),
             // Phase 16: the three schema changes.
             (any::<u64>(), any::<u64>(), any::<u32>(), schema_change()).prop_map(
                 |(ts, cv, table, change)| Record::Catalog(CatalogRecord {
@@ -1005,6 +1073,22 @@ pub(crate) mod strategies {
                         change,
                     },
                 })
+            ),
+        ]
+    }
+
+    /// Phase 23: both index kinds (an ordered index with 0–16 columns: the codec checks
+    /// structure only).
+    pub fn index_kind() -> impl Strategy<Value = IndexKind> {
+        prop_oneof![
+            any::<u16>().prop_map(|c| IndexKind::Bitmap {
+                column: ColumnId::new(c)
+            }),
+            (prop::collection::vec(any::<u16>(), 0..=16), any::<bool>()).prop_map(
+                |(cols, unique)| IndexKind::Ordered {
+                    columns: cols.into_iter().map(ColumnId::new).collect(),
+                    unique,
+                }
             ),
         ]
     }
@@ -1471,13 +1555,94 @@ mod tests {
         expected.extend_from_slice(&[2, 0]);
         assert_eq!(encode_record(&drop), expected);
         assert_eq!(decode_record(&expected, FORMAT_VERSION), Ok(drop));
-        let mut unknown = head(6);
+        let mut unknown = head(9);
         unknown.extend_from_slice(&[2, 0]);
         assert!(
             decode_record(&unknown, FORMAT_VERSION)
                 .unwrap_err()
-                .contains("invalid catalog change tag 6")
+                .contains("invalid catalog change tag 9")
         );
+    }
+
+    /// Phase 23: golden bytes of the index kinds and of the three lifecycle changes (tags 6–8,
+    /// `u32` id), and refusal of an unknown index kind.
+    #[test]
+    fn phase_23_catalog_golden_bytes() {
+        let rec = |change: CatalogChange| {
+            Record::Catalog(CatalogRecord {
+                commit_ts: Timestamp::new(2),
+                catalog_version: CatalogVersion::new(3),
+                change,
+            })
+        };
+        let head = |tag: u8| {
+            let mut v = vec![4, 2, 1];
+            v.extend_from_slice(&2u64.to_le_bytes());
+            v.extend_from_slice(&3u64.to_le_bytes());
+            v.push(tag);
+            v
+        };
+        let index = |kind: IndexKind| IndexDef {
+            id: IndexId::new(1),
+            name: "i".to_owned(),
+            table: TableId::new(4),
+            kind,
+        };
+        let def_head = || {
+            let mut v = head(2);
+            v.extend_from_slice(&1u32.to_le_bytes());
+            v.extend_from_slice(&[1, 0, 0, 0, b'i']);
+            v.extend_from_slice(&4u32.to_le_bytes());
+            v
+        };
+        let bitmap = rec(CatalogChange::CreateIndex(index(IndexKind::Bitmap {
+            column: ColumnId::new(5),
+        })));
+        let mut expected = def_head();
+        expected.extend_from_slice(&[1, 5, 0]);
+        assert_eq!(encode_record(&bitmap), expected);
+        assert_eq!(decode_record(&expected, FORMAT_VERSION), Ok(bitmap));
+        let ordered = rec(CatalogChange::CreateIndex(index(IndexKind::Ordered {
+            columns: vec![ColumnId::new(2), ColumnId::new(0x0103)],
+            unique: true,
+        })));
+        let mut expected = def_head();
+        expected.extend_from_slice(&[2, 1, 2, 2, 0, 3, 1]);
+        assert_eq!(encode_record(&ordered), expected);
+        assert_eq!(decode_record(&expected, FORMAT_VERSION), Ok(ordered));
+        let mut bad_kind = def_head();
+        bad_kind.extend_from_slice(&[3, 0]);
+        assert!(
+            decode_record(&bad_kind, FORMAT_VERSION)
+                .unwrap_err()
+                .contains("invalid index kind 3")
+        );
+        for (tag, change) in [
+            (
+                6,
+                CatalogChange::DropIndex {
+                    index: IndexId::new(0x0102),
+                },
+            ),
+            (
+                7,
+                CatalogChange::DropProjection {
+                    projection: ProjectionId::new(0x0102),
+                },
+            ),
+            (
+                8,
+                CatalogChange::IndexReady {
+                    index: IndexId::new(0x0102),
+                },
+            ),
+        ] {
+            let record = rec(change);
+            let mut expected = head(tag);
+            expected.extend_from_slice(&0x0102u32.to_le_bytes());
+            assert_eq!(encode_record(&record), expected);
+            assert_eq!(decode_record(&expected, FORMAT_VERSION), Ok(record));
+        }
     }
 
     #[test]

@@ -43,9 +43,84 @@ pub struct DurableMeta {
     pub projections: BTreeMap<ProjectionId, (ProjectionDef, Timestamp)>,
     /// Index definitions with their creation timestamps.
     pub indexes: BTreeMap<IndexId, (IndexDef, Timestamp)>,
+    /// Phase 23: readiness and drops of the objects above.
+    pub lifecycle: CatalogLifecycle,
+}
+
+/// Phase 23 (ADR 0030): what happened to indexes and projections after their creation. Dropped
+/// objects stay in their maps, so ids stay dense and are never reused.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CatalogLifecycle {
+    /// Ordered indexes made readable, with the `IndexReady` commit timestamp.
+    pub index_ready: BTreeMap<IndexId, Timestamp>,
+    /// Indexes dropped, with the `DropIndex` commit timestamp.
+    pub index_dropped: BTreeMap<IndexId, Timestamp>,
+    /// Projections dropped, with the `DropProjection` commit timestamp.
+    pub projection_dropped: BTreeMap<ProjectionId, Timestamp>,
+}
+
+impl CatalogLifecycle {
+    /// Applies a validated lifecycle change at `ts`; false for any other change.
+    pub(crate) fn apply(&mut self, change: &CatalogChange, ts: Timestamp) -> bool {
+        match change {
+            CatalogChange::DropIndex { index } => {
+                self.index_dropped.insert(*index, ts);
+            }
+            CatalogChange::DropProjection { projection } => {
+                self.projection_dropped.insert(*projection, ts);
+            }
+            CatalogChange::IndexReady { index } => {
+                self.index_ready.insert(*index, ts);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// The changes at or before `ts` only.
+    pub(crate) fn at(&self, ts: Timestamp) -> Self {
+        let keep = |m: &BTreeMap<IndexId, Timestamp>| {
+            m.iter()
+                .filter(|(_, t)| **t <= ts)
+                .map(|(k, t)| (*k, *t))
+                .collect()
+        };
+        Self {
+            index_ready: keep(&self.index_ready),
+            index_dropped: keep(&self.index_dropped),
+            projection_dropped: self
+                .projection_dropped
+                .iter()
+                .filter(|(_, t)| **t <= ts)
+                .map(|(k, t)| (*k, *t))
+                .collect(),
+        }
+    }
+
+    /// Lifecycle changes recorded (each one a DDL statement).
+    pub(crate) fn len(&self) -> usize {
+        self.index_ready.len() + self.index_dropped.len() + self.projection_dropped.len()
+    }
 }
 
 impl DurableMeta {
+    /// Phase 23: the projections that are representations (not dropped), in id order.
+    pub fn live_projections(
+        &self,
+    ) -> impl Iterator<Item = (&ProjectionId, &(ProjectionDef, Timestamp))> + '_ {
+        self.projections
+            .iter()
+            .filter(|(id, _)| !self.lifecycle.projection_dropped.contains_key(id))
+    }
+
+    /// Phase 23: the indexes that are representations, in id order: bitmap indexes not
+    /// dropped (ordered indexes are trees of their table, ADR 0029 decision 1).
+    pub fn bitmap_indexes(&self) -> impl Iterator<Item = (&IndexId, &(IndexDef, Timestamp))> + '_ {
+        self.indexes.iter().filter(|(id, (def, _))| {
+            !def.is_ordered() && !self.lifecycle.index_dropped.contains_key(id)
+        })
+    }
+
     /// Checks a record against the meta rules. The error names the offending mutation and the
     /// violated rule.
     pub fn validate(&self, record: &Record) -> Result<(), String> {
@@ -91,6 +166,10 @@ impl DurableMeta {
                         let t = self.tables.get_mut(table).expect("validated table");
                         t.def = altered(&t.def, change, ts, c.catalog_version);
                     }
+                    change => {
+                        let applied = self.lifecycle.apply(change, ts);
+                        debug_assert!(applied, "a lifecycle change");
+                    }
                 }
             }
         }
@@ -115,6 +194,7 @@ pub(crate) trait CatalogView {
     fn has_table_named(&self, name: &str) -> bool;
     fn projections(&self) -> &BTreeMap<ProjectionId, (ProjectionDef, Timestamp)>;
     fn indexes(&self) -> &BTreeMap<IndexId, (IndexDef, Timestamp)>;
+    fn lifecycle(&self) -> &CatalogLifecycle;
 }
 
 impl CatalogView for DurableMeta {
@@ -138,6 +218,9 @@ impl CatalogView for DurableMeta {
     }
     fn indexes(&self) -> &BTreeMap<IndexId, (IndexDef, Timestamp)> {
         &self.indexes
+    }
+    fn lifecycle(&self) -> &CatalogLifecycle {
+        &self.lifecycle
     }
 }
 
@@ -266,9 +349,55 @@ pub(crate) fn validate_meta(view: &impl CatalogView, record: &Record) -> Result<
                 CatalogChange::AlterTable { table, change } => {
                     validate_alter(view, *table, change, ts, c.catalog_version).map(|_| ())
                 }
+                // Phase 23 (ADR 0030): drops and readiness of live objects.
+                change => validate_lifecycle(view, change),
             }
         }
     }
+}
+
+/// Phase 23 (ADR 0030): checks a `DropIndex`, `DropProjection` or `IndexReady` against the
+/// catalog: the object exists and is not dropped; `IndexReady` names an ordered index not
+/// ready yet.
+pub(crate) fn validate_lifecycle(
+    view: &impl CatalogView,
+    change: &CatalogChange,
+) -> Result<(), String> {
+    match change {
+        CatalogChange::DropIndex { index } => live_index(view, *index).map(|_| ()),
+        CatalogChange::DropProjection { projection } => {
+            if !view.projections().contains_key(projection) {
+                return Err(format!("drop of unknown projection {projection}"));
+            }
+            if view.lifecycle().projection_dropped.contains_key(projection) {
+                return Err(format!("projection {projection} is already dropped"));
+            }
+            Ok(())
+        }
+        CatalogChange::IndexReady { index } => {
+            let def = live_index(view, *index)?;
+            if !def.is_ordered() {
+                return Err(format!("index {index} is not an ordered index"));
+            }
+            if view.lifecycle().index_ready.contains_key(index) {
+                return Err(format!("index {index} is already ready"));
+            }
+            Ok(())
+        }
+        other => Err(format!("{other:?} is not a lifecycle change")),
+    }
+}
+
+/// A live (not dropped) index of the catalog.
+fn live_index(view: &impl CatalogView, index: IndexId) -> Result<&IndexDef, String> {
+    let (def, _) = view
+        .indexes()
+        .get(&index)
+        .ok_or_else(|| format!("unknown index {index}"))?;
+    if view.lifecycle().index_dropped.contains_key(&index) {
+        return Err(format!("index {index} is dropped"));
+    }
+    Ok(def)
 }
 
 /// Phase 16: checks an `AlterTable` against the current definition (`TableDef::evolve`) and the
@@ -284,14 +413,18 @@ pub(crate) fn validate_alter(
         .table(table)
         .ok_or_else(|| format!("alter of unknown table {table}"))?;
     if let nexdb_core::SchemaChange::DropColumn { column } = change {
-        let projected = view
-            .projections()
-            .values()
-            .any(|(p, _)| p.table == table && p.columns.contains(column));
-        let indexed = view
-            .indexes()
-            .values()
-            .any(|(i, _)| i.table == table && i.column == *column);
+        // Phase 23: dropped representations no longer reference the column.
+        let lifecycle = view.lifecycle();
+        let projected = view.projections().iter().any(|(id, (p, _))| {
+            p.table == table
+                && p.columns.contains(column)
+                && !lifecycle.projection_dropped.contains_key(id)
+        });
+        let indexed = view.indexes().iter().any(|(id, (i, _))| {
+            i.table == table
+                && i.columns().contains(column)
+                && !lifecycle.index_dropped.contains_key(id)
+        });
         if projected || indexed {
             return Err(format!(
                 "column {column} of table {table} is used by a projection or an index"
@@ -329,7 +462,10 @@ pub(crate) fn validate_projection(
     if def.id != ProjectionId::new(next_id) {
         return Err(format!("projection id {}, expected {next_id}", def.id));
     }
-    if view.projections().values().any(|(p, _)| p.name == def.name) {
+    // Phase 23: a dropped projection's name is free again.
+    if view.projections().iter().any(|(id, (p, _))| {
+        p.name == def.name && !view.lifecycle().projection_dropped.contains_key(id)
+    }) {
         return Err(format!("projection {:?} exists", def.name));
     }
     let (table, table_created) = view
@@ -351,7 +487,12 @@ pub(crate) fn validate_index(
     if def.id != IndexId::new(next_id) {
         return Err(format!("index id {}, expected {next_id}", def.id));
     }
-    if view.indexes().values().any(|(i, _)| i.name == def.name) {
+    // Phase 23: a dropped index's name is free again.
+    if view
+        .indexes()
+        .iter()
+        .any(|(id, (i, _))| i.name == def.name && !view.lifecycle().index_dropped.contains_key(id))
+    {
         return Err(format!("index {:?} exists", def.name));
     }
     let (table, table_created) = view

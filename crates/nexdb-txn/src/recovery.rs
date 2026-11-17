@@ -444,10 +444,9 @@ pub(crate) fn open(vfs: Arc<dyn Vfs>, mut config: EngineConfig) -> Result<Engine
         // representation (kind 4, created in the tail, dropped by P3) is `rebuild-required`.
         let by_key: BTreeMap<RepKey, &loaded::Ready> = ready.iter().map(|r| (r.key, r)).collect();
         let reps = header
-            .projections
-            .keys()
-            .map(|&p| RepKey::Projection(p))
-            .chain(header.indexes.keys().map(|&i| RepKey::Index(i)))
+            .live_projections()
+            .map(|(&p, _)| RepKey::Projection(p))
+            .chain(header.bitmap_indexes().map(|(&i, _)| RepKey::Index(i)))
             .map(|key| {
                 // The writer-side mark agrees with the table's last replayed mutation (code
                 // review of item 6, L4): the per-writer filter hands a writer exactly the

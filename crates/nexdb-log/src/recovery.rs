@@ -588,15 +588,15 @@ fn check_entries(m: &ManifestV2, history: &CatalogHistory) -> Result<()> {
             "entry for table {t}, which the catalog does not have"
         ));
     }
-    // Every representation of the catalog with its creation timestamp.
+    // Every representation of the catalog with its creation timestamp. Phase 23: dropped ones
+    // have none (the drop's next install removes it), and ordered indexes are authority, part
+    // of their table's entry (ADR 0029 decision 1).
     let reps: BTreeMap<RepKey, Timestamp> = catalog
-        .projections
-        .iter()
+        .live_projections()
         .map(|(&id, (_, created))| (RepKey::Projection(id), *created))
         .chain(
             catalog
-                .indexes
-                .iter()
+                .bitmap_indexes()
                 .map(|(&id, (_, created))| (RepKey::Index(id), *created)),
         )
         .collect();
@@ -1237,6 +1237,7 @@ impl FullStateTarget {
             next_txn_id: meta.next_txn_id,
             projections: meta.projections.clone(),
             indexes: meta.indexes.clone(),
+            lifecycle: meta.lifecycle.clone(),
             ..DurableState::default()
         };
         for (t, m) in &meta.tables {
@@ -1277,6 +1278,7 @@ impl FullStateTarget {
         state.next_txn_id = meta.next_txn_id;
         state.projections.clone_from(&meta.projections);
         state.indexes.clone_from(&meta.indexes);
+        state.lifecycle.clone_from(&meta.lifecycle);
         for (t, m) in &meta.tables {
             if let Some(table) = state.tables.get_mut(t) {
                 table.next_sequence = m.next_sequence;

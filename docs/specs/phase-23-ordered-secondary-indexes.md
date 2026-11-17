@@ -741,8 +741,8 @@ item is meant to stay within about 500 changed lines, mechanical renames counted
 | --- | --- | --- | --- | --- | --- |
 | 0 | Bench: suite `indexes` (reads + `eshop --rate 180`), `history rows fetched/op` line; runs `p23-pre-1..3` | Dry run of the suite; the line in a developer-VM run; pre runs in the bucket | Phase 22 closed | Implemented (note 1; pre runs pending) | `d999aa9` |
 | 1 | Format generation: `MANIFEST_V4_MAGIC`, `SEGMENT_FORMAT = 5`, `FORMAT_VERSION = 4`, refusal of v3 manifests and format 4 segments; fixtures | Format-gate tests; nothing deleted on refusal; full DoD | 0 | Implemented (note 2) | `c0e7433` |
-| 2 | Index keys: `IndexColumn`, `Key::encode_index` / `encode_index_prefix` / `decode_index` with NULL and `Float64` components, `IndexKeyRange::from_values`; `DataType::is_ordered_index_type` | Exit 2 proptests; range tests | 1 | Implemented (note 3) | |
-| 3 | Schema and catalog: `IndexKind`, `IndexDef::validate`, catalog `ready`/`dropped`, version-filtered `indexes_of`/`projections_of`; codec for `CreateIndex` kinds, `DropIndex`, `DropProjection`, `IndexReady`; bitmap call sites through `bitmap_column()` (mechanical) | Schema and codec tests, goldens; full DoD | 1 | Pending | |
+| 2 | Index keys: `IndexColumn`, `Key::encode_index` / `encode_index_prefix` / `decode_index` with NULL and `Float64` components, `IndexKeyRange::from_values`; `DataType::is_ordered_index_type` | Exit 2 proptests; range tests | 1 | Implemented (note 3) | `852ae23` |
+| 3 | Schema and catalog: `IndexKind`, `IndexDef::validate`, catalog `ready`/`dropped`, version-filtered `indexes_of`/`projections_of`; codec for `CreateIndex` kinds, `DropIndex`, `DropProjection`, `IndexReady`; bitmap call sites through `bitmap_column()` (mechanical) | Schema and codec tests, goldens; full DoD | 1 | Implemented (note 4) | |
 | 4 | Write path on reference storage: `IndexDelta`, `Applied::index`, first-touch `old_entries` and `own_tuples`, `Prepared` deltas and prefixes; `ConflictTable` by `KeySpace`; probes; index conflicts; the `index_version` and completion-flag rules; `UniqueViolation`, `ConflictTarget::IndexKey`; **replay deltas** from `ResolvedRows` at the record's index set; the traits' **`index_added`, `index_dropped` and `index_probe`**, with the **reference index maps** (review round 2, finding 3). A `#[doc(hidden)]` `create_ordered_index_empty`: in the drained section it refuses a table whose row sequence was ever allocated (`ApplySink::sequence_allocated`, one atomic load, no scan: ADR 0019), then commits `CreateIndex` and `IndexReady` together with no build | Conflict-table unit tests; uniqueness, first-touch and index-version tests on reference storage; reopen after commits (replayed entries equal live ones); the empty check refuses a table after an aborted insert | 2, 3 | Pending | |
 | 5 | Reference reads and the remaining traits: `index_range`, `build_step`, `complete` (reference: an empty table only); `Txn::index_range` / `index_entries` / `get_by_unique` with overlay and the availability rule; `Reader::index_range` | Read tests on reference storage; reopen with an index (attachment by `T0` against `replay_from`) | 4 | Pending | |
 | 6a | LSM refactor without behavior change: a table's trees as a list (rows, keys) in `MemWriter`, `MemRoot`, `Uninstalled`, `Version`, flush, compaction, install, storage view, `LsmEntry` | Every LSM test unchanged; exit 1's `rg` check; `lsm-reads` locally within noise | 1 | Pending | |
@@ -801,6 +801,32 @@ flag; 8: drops) lands its recovery rule and test in the same item (review round 
    `ArityMismatch`. Tests: the order, prefix, round-trip and canonical-decode proptests (1 024
    cases each), fixed bytes and errors, and a brute-force filter against the byte range with
    NULLs and floats present.
+4. **Item 3.** `IndexDef { id, name, table, kind: IndexKind }` with `IndexKind::Bitmap { column }`
+   and `IndexKind::Ordered { columns, unique }`, `IndexDef::bitmap(..)`, `columns()`,
+   `is_ordered()`, `is_unique()` and `bitmap_column()` (panics for an ordered index; the bitmap
+   code paths call it, mechanically replacing `.column` at 31 sites, and the planner's bitmap
+   rule skips ordered indexes). `MAX_INDEX_COLUMNS = MAX_KEY_COLUMNS`.
+   - **Durable catalog** (`nexdb-log`): the three changes are records with tags 6–8 and validated
+     by `meta::validate_lifecycle`: the object exists and is not dropped, and `IndexReady` needs
+     an ordered index not yet ready. Dropped objects stay in `indexes` / `projections`, so ids
+     stay dense, and their drops and readiness are in a new
+     `DurableMeta::lifecycle: CatalogLifecycle` (also on `DurableState`, the history's
+     `meta_at`, the full-state checkpoint encoding and its DDL count). A dropped object's name is
+     free again, and `DROP COLUMN` ignores dropped representations.
+     `DurableMeta::live_projections()` / `bitmap_indexes()` are the representations: recovery's
+     manifest check, `loaded::load`, `finish_report`, the engine's representation maps and its
+     maintenance list use them. So an ordered index never gets a derived entry or a `RepId`
+     (ADR 0029 decision 1), and a dropped one is never rebuilt.
+   - **Engine catalog** (`nexdb-txn/src/catalog.rs`): a `lifecycle: Vec<LifecycleEntry>` counted
+     in `catalog_version_at` / `latest_catalog_version`, with `index_dropped`,
+     `projection_dropped` and `index_ready` at a version. `Txn::indexes_of` / `projections_of`
+     leave out what is dropped at the snapshot. Availability against the latest catalog
+     (finding M5) is item 5's and item 8's. `open.rs` rebuilds the entries from the history.
+     Nothing writes the new records yet: items 4 (`IndexReady` by the empty create), 7b and 8
+     do.
+   - The spec's change table names catalog fields `ready`/`dropped` on the entries; they are a
+     separate lifecycle vector instead, because each record has its own catalog version and
+     the version computations need them.
 
 ## Review log
 

@@ -723,8 +723,8 @@ pub fn write_derived_file(
     };
     let (def, _) = &state.indexes[&index];
     let table = &state.tables[&def.table];
-    let column = def.column.index();
-    let default = table.def.default_of(def.column);
+    let column = def.bitmap_column().index();
+    let default = table.def.default_of(def.bitmap_column());
     let root = crate::index::exact_root(
         state.visible_ts,
         table
@@ -737,7 +737,7 @@ pub fn write_derived_file(
         index,
         table: def.table,
         next_sequence: table.next_sequence,
-        column: def.column,
+        column: def.bitmap_column(),
         data_type: table.def.columns[column].data_type,
         schema_columns: u32::try_from(table.def.columns.len()).expect("column slots fit in u32"),
     };
@@ -853,7 +853,7 @@ pub fn check_derived_files_with(
                 let table = &state.tables[&def.table].def;
                 let expect = crate::index_file::IndexFileExpect {
                     def: def.clone(),
-                    data_type: table.columns[def.column.index()].data_type,
+                    data_type: table.columns[def.bitmap_column().index()].data_type,
                     column_slots: u32::try_from(table.columns.len()).expect("fits"),
                     replay_from: entry.replay_from,
                     max_codes: u32::MAX - 1,
@@ -863,8 +863,8 @@ pub fn check_derived_files_with(
                         .map_err(|e| fail(e.to_string()))?;
                 let at = loaded.header.written_at;
                 let rows = rows_at(at).ok_or_else(|| fail(format!("no state at {at}")))?;
-                let column = def.column.index();
-                let default = table.default_of(def.column);
+                let column = def.bitmap_column().index();
+                let default = table.default_of(def.bitmap_column());
                 let live: BTreeMap<u64, &nexdb_core::Value> = rows
                     .get(&def.table)
                     .into_iter()
@@ -927,7 +927,7 @@ pub fn check_derived_files_with(
                 crate::index::LoadedIndexWriter::from_loaded(
                     crate::sync::Arc::new(crate::index::IndexShared::new(
                         def.clone(),
-                        table.default_of(def.column).clone(),
+                        table.default_of(def.bitmap_column()).clone(),
                     )),
                     std::sync::Arc::default(),
                     expect.max_codes,

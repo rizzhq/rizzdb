@@ -166,7 +166,7 @@ fn header(e: &Engine, i: IndexId, data_type: DataType, next_sequence: u64) -> In
         index: i,
         table: def.table,
         next_sequence,
-        column: def.column,
+        column: def.bitmap_column(),
         data_type,
         schema_columns: SLOTS,
     }
@@ -1484,7 +1484,9 @@ fn fixture_index_files_load_as_the_model() {
         id: IndexId::ZERO,
         name: "i".to_owned(),
         table: T,
-        column: ColumnId::new(1),
+        kind: nexdb_core::IndexKind::Bitmap {
+            column: ColumnId::new(1),
+        },
     };
     let catalog = |ts: u64, version: u64, change| {
         Record::Catalog(CatalogRecord {
@@ -1525,7 +1527,7 @@ fn fixture_index_files_load_as_the_model() {
     };
     let e = engine(&std::sync::Arc::new(SimVfs::new(1)), 4);
     let shared = e.index_state(IndexId::ZERO).unwrap();
-    assert_eq!(shared.def.column, index.column);
+    assert_eq!(shared.def.bitmap_column(), index.bitmap_column());
     let (w, header) = LoadedIndexWriter::from_file(
         shared,
         e.index_stats.clone(),
