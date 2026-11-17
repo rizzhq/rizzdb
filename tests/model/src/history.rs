@@ -66,6 +66,13 @@ pub struct HistoryConfig {
     /// prefix and two-component ranges, queries with `query_ratio`) or a patch of `items`.
     /// With 0 no extra random number is drawn and no `lines` table exists.
     pub lines_ratio: f64,
+    /// Phase 23 (item 10): probability that a generated `Scan` becomes an ordered-index read
+    /// ([`Op::IndexRead`], [`Op::GetByUnique`]) of a live slot ([`ordered_slot`]); a sixteenth
+    /// of it is the probability of an ordered-index DDL op at each step ([`Op::CreateOrdered`]
+    /// of a slot not live, else [`Op::DropOrdered`]; and once [`Op::DropItemsProjection`] with
+    /// projections). It also narrows most `items.value`s to `-8..8`. With 0 no extra random
+    /// number is drawn.
+    pub ordered_ratio: f64,
 }
 
 impl Default for HistoryConfig {
@@ -86,6 +93,7 @@ impl Default for HistoryConfig {
             ddl_ratio: 0.0,
             get_many_ratio: 0.0,
             lines_ratio: 0.0,
+            ordered_ratio: 0.0,
         }
     }
 }
@@ -359,6 +367,45 @@ pub enum Op {
         lower: CodeBound,
         upper: CodeBound,
     },
+    /// Phase 23: creates the ordered index of `slot` ([`ordered_slot`]) and waits until it is
+    /// ready (auto-commit DDL; a unique build over duplicates fails and drops it).
+    CreateOrdered { slot: u8 },
+    /// Phase 23: drops the ordered index of `slot` (its latest create).
+    DropOrdered { slot: u8 },
+    /// Phase 23: drops the `items` projection.
+    DropItemsProjection,
+    /// Phase 23: the entries (or rows) of `slot`'s index whose first `eq.len()` components
+    /// equal `eq` and whose next one lies in the bounds (`KeyRange::index`), in index order,
+    /// at most `limit`.
+    IndexRead {
+        txn: u32,
+        slot: u8,
+        eq: Vec<Value>,
+        lower: Bound<Value>,
+        upper: Bound<Value>,
+        limit: Option<usize>,
+        rows: bool,
+    },
+    /// Phase 23: the row of a unique slot's index holding the full tuple.
+    GetByUnique {
+        txn: u32,
+        slot: u8,
+        tuple: Vec<Value>,
+    },
+}
+
+/// Phase 23 (item 10): the ordered index of a history slot: its table, columns and
+/// uniqueness. 0: unique `items(value)` (a nullable `Float64`); 1: `items(category, value)`;
+/// 2: `lines(day, sku)` (`Date`, `Text`); 3: unique `codes(n)` (a nullable `Int64`). Slots 2
+/// and 3 exist only in histories with `lines` and `codes`.
+pub fn ordered_slot(slot: u8) -> (&'static str, Vec<ColumnId>, bool) {
+    match slot {
+        0 => (ITEMS, vec![ColumnId::new(2)], true),
+        1 => (ITEMS, vec![ColumnId::new(1), ColumnId::new(2)], false),
+        2 => (LINES, vec![ColumnId::new(5), ColumnId::new(2)], false),
+        3 => (CODES, vec![ColumnId::new(2)], true),
+        _ => panic!("no ordered-index slot {slot}"),
+    }
 }
 
 impl Op {
@@ -389,9 +436,18 @@ impl Op {
             | Op::CodeGet { txn, .. }
             | Op::CodeScanPrefix { txn, .. }
             | Op::CodeScanRange { txn, .. }
+            | Op::IndexRead { txn, .. }
+            | Op::GetByUnique { txn, .. }
             | Op::Commit { txn }
             | Op::Abort { txn } => *txn,
-            Op::Gc | Op::Pump { .. } | Op::Compact | Op::RebuildIndex | Op::AlterItems { .. } => {
+            Op::Gc
+            | Op::Pump { .. }
+            | Op::Compact
+            | Op::RebuildIndex
+            | Op::AlterItems { .. }
+            | Op::CreateOrdered { .. }
+            | Op::DropOrdered { .. }
+            | Op::DropItemsProjection => {
                 return None;
             }
         })
@@ -430,6 +486,8 @@ pub enum OpResult {
     Projected(Vec<(RowId, Vec<Value>)>),
     /// `Facets` result: count per category, in value order, no zeros.
     Facets(Vec<(Value, usize)>),
+    /// Phase 23: `IndexRead` entries: the tuple and the `RowId`, in index order.
+    Entries(Vec<(Vec<Value>, RowId)>),
     /// `Query` result of an engine.
     Query(Result<ResultSet, Error>),
     /// `Query` result of the reference evaluator, with tolerances.
@@ -612,8 +670,8 @@ fn gen_line_patch(rng: &mut ChaCha8Rng) -> Vec<(u16, Value)> {
 }
 
 /// Phase 22: the slots of an `items` patch (`category`, `value`, or both).
-fn gen_items_patch(rng: &mut ChaCha8Rng, small_values: bool) -> Vec<(u16, Value)> {
-    let spec = gen_row(rng, small_values);
+fn gen_items_patch(rng: &mut ChaCha8Rng, spread: i32) -> Vec<(u16, Value)> {
+    let spec = gen_row(rng, spread);
     let category = (1, Value::Text(spec.category.clone()));
     let value = (2, spec.value.map_or(Value::Null, Value::float));
     match rng.random_range(0..3) {
@@ -734,7 +792,7 @@ fn gen_lines_write(rng: &mut ChaCha8Rng, cfg: &HistoryConfig, txn: u32) -> Op {
             target: PatchTarget::Items {
                 key: rng.random_range(0..cfg.key_space),
             },
-            slots: gen_items_patch(rng, cfg.query_ratio > 0.0),
+            slots: gen_items_patch(rng, value_spread(cfg)),
         },
         72..85 => Op::UpdateColumns {
             txn,
@@ -766,7 +824,13 @@ fn gen_lines_read(rng: &mut ChaCha8Rng, cfg: &HistoryConfig, txn: u32) -> Op {
         }
         _ if cfg.query_ratio > 0.0 => Op::Query {
             txn,
-            query: Box::new(gen_lines_query(rng)),
+            query: Box::new(
+                if cfg.ordered_ratio > 0.0 && rng.random_bool(cfg.ordered_ratio) {
+                    gen_ordered_query(rng, false)
+                } else {
+                    gen_lines_query(rng)
+                },
+            ),
         },
         _ => Op::ScanPrefix {
             txn,
@@ -779,15 +843,29 @@ fn gen_lines_read(rng: &mut ChaCha8Rng, cfg: &HistoryConfig, txn: u32) -> Op {
 pub const CATEGORIES: [&str; 6] = ["books", "toys", "café", "日本", "ünïcödé", "α β"];
 const SPECIAL_FLOATS: [f64; 5] = [f64::NAN, -0.0, 0.0, f64::INFINITY, f64::NEG_INFINITY];
 
-/// A row; with `small_values` most values are small integers, so float sums over them are
-/// exact in any order (Phase 6 spec, "History changes"). No extra draw without it.
-fn gen_row(rng: &mut ChaCha8Rng, small_values: bool) -> RowSpec {
+/// The `spread` of generated `items.value`s ([`gen_row`]): 0 without queries and ordered
+/// indexes; with ordered indexes (Phase 23 item 10) a narrow one, so unique `items(value)`
+/// tuples collide (`UniqueViolation`, index-key conflicts, failed unique builds).
+fn value_spread(cfg: &HistoryConfig) -> i32 {
+    if cfg.ordered_ratio > 0.0 {
+        8
+    } else if cfg.query_ratio > 0.0 {
+        1000
+    } else {
+        0
+    }
+}
+
+/// A row; with a positive `spread` most values are small integers in `-spread..spread`, so
+/// float sums over them are exact in any order (Phase 6 spec, "History changes"). No extra
+/// draw with 0.
+fn gen_row(rng: &mut ChaCha8Rng, spread: i32) -> RowSpec {
     let category = Arc::from(CATEGORIES[rng.random_range(0..CATEGORIES.len())]);
     let value = match rng.random_range(0..10) {
         0 => None,
         1 => Some(SPECIAL_FLOATS[rng.random_range(0..SPECIAL_FLOATS.len())]),
-        _ if small_values && rng.random_bool(0.875) => {
-            Some(f64::from(rng.random_range(-1000..1000)))
+        _ if spread > 0 && rng.random_bool(0.875) => {
+            Some(f64::from(rng.random_range(-spread..spread)))
         }
         _ => Some(random_finite(rng)),
     };
@@ -844,6 +922,57 @@ pub const ITEMS_ID_CATEGORY: [nexdb_core::ColumnId; 2] =
     [nexdb_core::ColumnId::ZERO, nexdb_core::ColumnId::new(1)];
 
 /// A `Scan`, or one of the other read ops by their ratios (no draw when a ratio is 0).
+/// Phase 23: a non-NULL value of column `pos` of `slot`'s index, from the domain its table's
+/// rows draw.
+fn gen_slot_value(rng: &mut ChaCha8Rng, cfg: &HistoryConfig, slot: u8, pos: usize) -> Value {
+    match (slot, pos) {
+        (0, 0) | (1, 1) => loop {
+            if let Some(v) = gen_row(rng, value_spread(cfg)).value {
+                break Value::float(v);
+            }
+        },
+        (1, 0) => Value::text(CATEGORIES[rng.random_range(0..CATEGORIES.len())]),
+        (2, 0) => Value::date_days(rng.random_range(-3..12)).unwrap(),
+        (2, 1) => Value::text(SKUS[rng.random_range(0..SKUS.len())]),
+        (3, 0) => Value::Int64(rng.random_range(-5..5)),
+        _ => unreachable!("slot columns"),
+    }
+}
+
+/// Phase 23: an ordered-index read of `slot`: a unique slot's point read, or a range of an
+/// equality prefix and bounds on the next column, entries or rows, with or without a limit.
+fn gen_index_read(rng: &mut ChaCha8Rng, cfg: &HistoryConfig, txn: u32, slot: u8) -> Op {
+    let (_, columns, unique) = ordered_slot(slot);
+    let k = columns.len();
+    if unique && rng.random_bool(0.3) {
+        let tuple = (0..k).map(|p| gen_slot_value(rng, cfg, slot, p)).collect();
+        return Op::GetByUnique { txn, slot, tuple };
+    }
+    let m = rng.random_range(0..=k);
+    let eq: Vec<Value> = (0..m).map(|p| gen_slot_value(rng, cfg, slot, p)).collect();
+    let bound = |rng: &mut ChaCha8Rng| {
+        if m == k {
+            return Bound::Unbounded;
+        }
+        match rng.random_range(0..3) {
+            0 => Bound::Unbounded,
+            1 => Bound::Included(gen_slot_value(rng, cfg, slot, m)),
+            _ => Bound::Excluded(gen_slot_value(rng, cfg, slot, m)),
+        }
+    };
+    let lower = bound(rng);
+    let upper = bound(rng);
+    Op::IndexRead {
+        txn,
+        slot,
+        eq,
+        lower,
+        upper,
+        limit: rng.random_bool(0.4).then(|| rng.random_range(0..6)),
+        rows: rng.random_bool(0.5),
+    }
+}
+
 fn scan_op(rng: &mut ChaCha8Rng, cfg: &HistoryConfig, txn: u32) -> Op {
     if cfg.get_many_ratio > 0.0 && rng.random_bool(cfg.get_many_ratio) {
         return Op::GetMany {
@@ -855,7 +984,13 @@ fn scan_op(rng: &mut ChaCha8Rng, cfg: &HistoryConfig, txn: u32) -> Op {
     if cfg.query_ratio > 0.0 && rng.random_bool(cfg.query_ratio) {
         return Op::Query {
             txn,
-            query: Box::new(gen_query(rng)),
+            query: Box::new(
+                if cfg.ordered_ratio > 0.0 && rng.random_bool(cfg.ordered_ratio) {
+                    gen_ordered_query(rng, true)
+                } else {
+                    gen_query(rng)
+                },
+            ),
         };
     }
     if cfg.index_ratio > 0.0 && rng.random_bool(cfg.index_ratio) {
@@ -868,7 +1003,7 @@ fn scan_op(rng: &mut ChaCha8Rng, cfg: &HistoryConfig, txn: u32) -> Op {
     }
     if cfg.projection_ratio > 0.0 && rng.random_bool(cfg.projection_ratio) {
         let filter = rng.random_bool(0.5).then(|| {
-            let bound = |rng: &mut ChaCha8Rng| match gen_row(rng, cfg.query_ratio > 0.0).value {
+            let bound = |rng: &mut ChaCha8Rng| match gen_row(rng, value_spread(cfg)).value {
                 None => Bound::Unbounded,
                 Some(v) if rng.random_bool(0.5) => Bound::Included(v),
                 Some(v) => Bound::Excluded(v),
@@ -936,6 +1071,51 @@ fn gen_predicate(rng: &mut ChaCha8Rng, depth: u32) -> Expr {
         4 => !gen_predicate(rng, depth + 1),
         _ => gen_predicate(rng, depth + 1).or(gen_predicate(rng, depth + 1)),
     }
+}
+
+/// Phase 23 item 10: a query shaped for the ordered-index rule (`ordered_slot`): on `items`
+/// an equality on `category` and/or bounds on `value`, ordered by `value` (and maybe `id`),
+/// with a limit; on `lines` an equality on `day`, ordered by `sku`, with a limit. Ties at the
+/// cut are common (narrow values, `value_spread`).
+fn gen_ordered_query(rng: &mut ChaCha8Rng, items: bool) -> Query {
+    let dir = |rng: &mut ChaCha8Rng| {
+        if rng.random_bool(0.5) {
+            Order::Asc
+        } else {
+            Order::Desc
+        }
+    };
+    let limit = rng.random_range(0..6usize);
+    if !items {
+        let day = Value::date_days(rng.random_range(-3..12)).unwrap();
+        let d = dir(rng);
+        return Query::table(LINES)
+            .filter(col("day").eq(lit(day)))
+            .select(["order_id", "line", "sku", "day"])
+            .order_by("sku", d)
+            .limit(limit);
+    }
+    let mut q = Query::table(ITEMS).select(["id", "category", "value"]);
+    let category = rng.random_bool(0.6);
+    if category {
+        let c = CATEGORIES[rng.random_range(0..CATEGORIES.len())];
+        q = q.filter(col("category").eq(lit(c)));
+    }
+    if !category || rng.random_bool(0.3) {
+        let v = f64::from(rng.random_range(-8..8));
+        q = q.filter(match rng.random_range(0..4) {
+            0 => col("value").gt(lit(v)),
+            1 => col("value").ge(lit(v)),
+            2 => col("value").lt(lit(v)),
+            _ => col("value").le(lit(v)),
+        });
+    }
+    let d = dir(rng);
+    q = q.order_by("value", d);
+    if rng.random_bool(0.3) {
+        q = q.order_by("id", dir(rng));
+    }
+    q.limit(limit)
 }
 
 /// A generated query on `items` (Phase 6 spec, "History changes").
@@ -1128,7 +1308,28 @@ pub fn generate(seed: u64, cfg: &HistoryConfig) -> Vec<Op> {
     // Phase 16: the generator's view of `items`' columns beyond the creation's four: (name,
     // live) per added slot, whether `payload` is live, and a name counter.
     let mut schema = GenSchema::default();
+    // Phase 23: the generator's view of the ordered-index slots (a failed unique build is
+    // still "live" here: its reads and drop answer the same on every target).
+    let mut live = [false; 4];
+    let mut projection_dropped = false;
+    let slots = if cfg.lines_ratio > 0.0 { 4 } else { 2 };
     loop {
+        if cfg.ordered_ratio > 0.0 && rng.random_bool(cfg.ordered_ratio / 16.0) {
+            if cfg.projection_ratio > 0.0 && !projection_dropped && rng.random_bool(0.1) {
+                projection_dropped = true;
+                ops.push(Op::DropItemsProjection);
+                continue;
+            }
+            let slot = rng.random_range(0..slots);
+            let s = usize::from(slot);
+            live[s] = !live[s];
+            ops.push(if live[s] {
+                Op::CreateOrdered { slot }
+            } else {
+                Op::DropOrdered { slot }
+            });
+            continue;
+        }
         if cfg.gc_ratio > 0.0 && rng.random_bool(cfg.gc_ratio) {
             ops.push(Op::Gc);
             continue;
@@ -1200,6 +1401,13 @@ pub fn generate(seed: u64, cfg: &HistoryConfig) -> Vec<Op> {
         t.remaining -= 1;
         let key = rng.random_range(0..cfg.key_space);
         let read_only = t.read_only;
+        if cfg.ordered_ratio > 0.0 && live.iter().any(|l| *l) && rng.random_bool(cfg.ordered_ratio)
+        {
+            let candidates: Vec<u8> = (0..slots).filter(|s| live[usize::from(*s)]).collect();
+            let slot = candidates[rng.random_range(0..candidates.len())];
+            ops.push(gen_index_read(&mut rng, cfg, txn, slot));
+            continue;
+        }
         if cfg.lines_ratio > 0.0 && rng.random_bool(cfg.lines_ratio) {
             ops.push(if read_only {
                 gen_lines_read(&mut rng, cfg, txn)
@@ -1219,17 +1427,17 @@ pub fn generate(seed: u64, cfg: &HistoryConfig) -> Vec<Op> {
                 0..30 => Op::Insert {
                     txn,
                     key,
-                    row: gen_row(&mut rng, cfg.query_ratio > 0.0),
+                    row: gen_row(&mut rng, value_spread(cfg)),
                 },
                 30..70 if cfg.insert_only => Op::Insert {
                     txn,
                     key,
-                    row: gen_row(&mut rng, cfg.query_ratio > 0.0),
+                    row: gen_row(&mut rng, value_spread(cfg)),
                 },
                 30..55 => Op::Update {
                     txn,
                     key,
-                    row: gen_row(&mut rng, cfg.query_ratio > 0.0),
+                    row: gen_row(&mut rng, value_spread(cfg)),
                 },
                 55..70 => Op::Delete { txn, key },
                 70..90 => Op::GetByPk { txn, key },
@@ -1414,6 +1622,59 @@ pub trait HistoryTarget {
     fn abort(&mut self, txn: Self::Txn);
     /// Garbage-collects old versions; must not change any result.
     fn gc(&mut self);
+    /// Phase 23: creates `slot`'s ordered index (`columns` of `table`) and waits until it is
+    /// ready. Default: panics (histories without `ordered_ratio`).
+    fn create_ordered(
+        &mut self,
+        slot: u8,
+        table: TableId,
+        columns: Vec<ColumnId>,
+        unique: bool,
+    ) -> Result<(), Error> {
+        let _ = (slot, table, columns, unique);
+        panic!("this history target has no ordered indexes")
+    }
+    /// Phase 23: drops `slot`'s ordered index.
+    fn drop_ordered(&mut self, slot: u8) -> Result<(), Error> {
+        let _ = slot;
+        panic!("this history target has no ordered indexes")
+    }
+    /// Phase 23: drops the `items` projection.
+    fn drop_items_projection(&mut self) -> Result<(), Error> {
+        panic!("this history target has no drops")
+    }
+    /// Phase 23: the rows of `slot`'s index in `range`, in index order, at most `limit`.
+    fn index_range(
+        &self,
+        txn: &Self::Txn,
+        slot: u8,
+        range: &KeyRange,
+        limit: Option<usize>,
+    ) -> Result<Vec<(RowId, Row)>, Error> {
+        let _ = (txn, slot, range, limit);
+        panic!("this history target has no ordered indexes")
+    }
+    /// Phase 23: the entries (tuple, `RowId`) of `slot`'s index in `range`.
+    fn index_entries(
+        &self,
+        txn: &Self::Txn,
+        slot: u8,
+        range: &KeyRange,
+        limit: Option<usize>,
+    ) -> Result<Vec<(Vec<Value>, RowId)>, Error> {
+        let _ = (txn, slot, range, limit);
+        panic!("this history target has no ordered indexes")
+    }
+    /// Phase 23: the row of unique `slot`'s index holding `tuple`.
+    fn get_by_unique(
+        &self,
+        txn: &Self::Txn,
+        slot: u8,
+        tuple: &[Value],
+    ) -> Result<Option<(RowId, Row)>, Error> {
+        let _ = (txn, slot, tuple);
+        panic!("this history target has no ordered indexes")
+    }
 }
 
 impl HistoryTarget for Model {
@@ -1512,6 +1773,7 @@ impl HistoryTarget for Model {
     }
     fn create_items_projection(&mut self) {
         self.record_other_ddl();
+        self.projection_created = true;
     }
     fn scan_projection(
         &mut self,
@@ -1527,6 +1789,81 @@ impl HistoryTarget for Model {
     }
     fn create_items_index(&mut self) {
         self.record_other_ddl();
+        self.note_bitmap_index();
+    }
+    fn create_ordered(
+        &mut self,
+        slot: u8,
+        table: TableId,
+        columns: Vec<ColumnId>,
+        unique: bool,
+    ) -> Result<(), Error> {
+        let r = self.create_ordered_index(table, columns, unique);
+        let id = match &r {
+            Ok(id) | Err(Error::UniqueViolation { index: id, .. }) => *id,
+            Err(_) => return r.map(|_| ()),
+        };
+        self.ordered_slots.insert(slot, id);
+        r.map(|_| ())
+    }
+    fn drop_ordered(&mut self, slot: u8) -> Result<(), Error> {
+        let id = self.ordered_slots[&slot];
+        self.drop_ordered_index(id)
+    }
+    fn drop_items_projection(&mut self) -> Result<(), Error> {
+        if self.projection_dropped || !self.projection_created {
+            return Err(Error::UnknownProjection {
+                projection: nexdb_core::ProjectionId::ZERO,
+            });
+        }
+        self.projection_dropped = true;
+        self.record_other_ddl();
+        Ok(())
+    }
+    fn index_range(
+        &self,
+        txn: &ModelTxn,
+        slot: u8,
+        range: &KeyRange,
+        limit: Option<usize>,
+    ) -> Result<Vec<(RowId, Row)>, Error> {
+        Ok(txn
+            .index_read(self, self.ordered_slots[&slot], range, limit)?
+            .into_iter()
+            .map(|(_, id, row)| (id, row))
+            .collect())
+    }
+    fn index_entries(
+        &self,
+        txn: &ModelTxn,
+        slot: u8,
+        range: &KeyRange,
+        limit: Option<usize>,
+    ) -> Result<Vec<(Vec<Value>, RowId)>, Error> {
+        let index = self.ordered_slots[&slot];
+        let entries = txn.index_read(self, index, range, limit)?;
+        let cols = txn.index_columns(self, index).expect("a known index");
+        Ok(entries
+            .into_iter()
+            .map(|(k, id, _)| (k.decode_index(&cols).expect("an entry").0, id))
+            .collect())
+    }
+    fn get_by_unique(
+        &self,
+        txn: &ModelTxn,
+        slot: u8,
+        tuple: &[Value],
+    ) -> Result<Option<(RowId, Row)>, Error> {
+        let index = self.ordered_slots[&slot];
+        let cols = match txn.index_columns(self, index) {
+            Some(cols) => cols,
+            None => return Err(Error::UnknownIndex { index }),
+        };
+        let range = KeyRange::index(&cols, tuple, Bound::Unbounded, Bound::Unbounded)?;
+        Ok(self
+            .index_range(txn, slot, &range, Some(1))?
+            .into_iter()
+            .next())
     }
     fn index_lookup(
         &mut self,
@@ -1687,6 +2024,7 @@ pub fn execute_steps<T: HistoryTarget>(
             | Op::LinesScanRange { .. } => true,
             Op::UpdateColumns { target, .. } => matches!(target, PatchTarget::Lines { .. }),
             Op::Query { query, .. } => query.table == LINES,
+            Op::CreateOrdered { slot } => ordered_slot(*slot).0 == LINES,
             _ => false,
         })
         .then(|| target.create_table(lines_table()).unwrap().0);
@@ -1699,6 +2037,7 @@ pub fn execute_steps<T: HistoryTarget>(
             | Op::CodeScanPrefix { .. }
             | Op::CodeScanRange { .. } => true,
             Op::UpdateColumns { target, .. } => matches!(target, PatchTarget::Codes { .. }),
+            Op::CreateOrdered { slot } => ordered_slot(*slot).0 == CODES,
             _ => false,
         })
         .then(|| target.create_table(codes_table()).unwrap().0);
@@ -1741,8 +2080,28 @@ pub fn execute_steps<T: HistoryTarget>(
         .collect();
     let mut open: HashMap<u32, T::Txn> = HashMap::new();
     let mut results = Vec::with_capacity(ops.len());
+    // Phase 23: a slot's table.
+    let slot_table = |slot: u8| match ordered_slot(slot).0 {
+        ITEMS => table,
+        LINES => lines.expect("lines"),
+        _ => codes.expect("codes"),
+    };
     for op in ops {
         let Some(id) = op.txn() else {
+            let ddl = match op {
+                Op::CreateOrdered { slot } => {
+                    let (_, columns, unique) = ordered_slot(*slot);
+                    Some(target.create_ordered(*slot, slot_table(*slot), columns, unique))
+                }
+                Op::DropOrdered { slot } => Some(target.drop_ordered(*slot)),
+                Op::DropItemsProjection => Some(target.drop_items_projection()),
+                _ => None,
+            };
+            if let Some(r) = ddl {
+                results.push(r.map_or_else(OpResult::Failed, |()| OpResult::Altered));
+                after_op(target, results.len() - 1);
+                continue;
+            }
             if let Op::AlterItems { change } = op {
                 let r = match target.alter_table(table, change) {
                     Ok(_) => OpResult::Altered,
@@ -1987,6 +2346,36 @@ pub fn execute_steps<T: HistoryTarget>(
                     )
                     .map_or_else(OpResult::Failed, OpResult::Rows)
             }
+            Op::IndexRead {
+                slot,
+                eq,
+                lower,
+                upper,
+                limit,
+                rows,
+                ..
+            } => {
+                let txn = &open[&id];
+                let t = slot_table(*slot);
+                let def = target.table_def(txn, t).expect("a target with definitions");
+                let cols: Vec<nexdb_core::IndexColumn> = ordered_slot(*slot)
+                    .1
+                    .iter()
+                    .map(|c| nexdb_core::IndexColumn::of(&def, *c))
+                    .collect();
+                match KeyRange::index(&cols, eq, lower.as_ref(), upper.as_ref()) {
+                    Err(e) => OpResult::Failed(e),
+                    Ok(range) if *rows => target
+                        .index_range(txn, *slot, &range, *limit)
+                        .map_or_else(OpResult::Failed, OpResult::Rows),
+                    Ok(range) => target
+                        .index_entries(txn, *slot, &range, *limit)
+                        .map_or_else(OpResult::Failed, OpResult::Entries),
+                }
+            }
+            Op::GetByUnique { slot, tuple, .. } => target
+                .get_by_unique(&open[&id], *slot, tuple)
+                .map_or_else(OpResult::Failed, OpResult::Row),
             Op::Commit { .. } => {
                 let txn = open.remove(&id).unwrap();
                 match target.commit(txn) {
@@ -1998,7 +2387,14 @@ pub fn execute_steps<T: HistoryTarget>(
                 target.abort(open.remove(&id).unwrap());
                 OpResult::Aborted
             }
-            Op::Gc | Op::Pump { .. } | Op::Compact | Op::RebuildIndex | Op::AlterItems { .. } => {
+            Op::Gc
+            | Op::Pump { .. }
+            | Op::Compact
+            | Op::RebuildIndex
+            | Op::AlterItems { .. }
+            | Op::CreateOrdered { .. }
+            | Op::DropOrdered { .. }
+            | Op::DropItemsProjection => {
                 unreachable!("handled above")
             }
         };
@@ -2282,7 +2678,12 @@ mod tests {
                     | Op::CodeDelete { .. }
                     | Op::CodeGet { .. }
                     | Op::CodeScanPrefix { .. }
-                    | Op::CodeScanRange { .. } => continue,
+                    | Op::CodeScanRange { .. }
+                    | Op::CreateOrdered { .. }
+                    | Op::DropOrdered { .. }
+                    | Op::DropItemsProjection
+                    | Op::IndexRead { .. }
+                    | Op::GetByUnique { .. } => continue,
                     Op::Commit { txn } | Op::Abort { txn } => {
                         txns += 1.0;
                         aborts += indicator(matches!(op, Op::Abort { .. }));

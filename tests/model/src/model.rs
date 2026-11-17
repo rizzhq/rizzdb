@@ -4,9 +4,55 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 
 use nexdb_core::{
-    CatalogVersion, ColumnId, ConflictTarget, Error, Key, KeyRange, Result, Row, RowId, Snapshot,
-    TableDef, TableDefInput, TableId, Timestamp, Value,
+    CatalogVersion, ColumnId, ConflictTarget, Error, IndexColumn, IndexDef, IndexId, IndexKind,
+    Key, KeyRange, Result, Row, RowId, Snapshot, TableDef, TableDefInput, TableId, Timestamp,
+    Value,
 };
+
+/// Phase 23: an ordered index as the model knows it (ADR 0029, 0030). The model creates it
+/// complete (a history's create and its wait are one step): `CreateIndex` and then
+/// `IndexReady`, or `DropIndex` for a unique build over duplicates.
+#[derive(Clone, Debug)]
+struct ModelIndex {
+    id: IndexId,
+    table: TableId,
+    columns: Vec<ColumnId>,
+    unique: bool,
+    created: CatalogVersion,
+    ready: Option<CatalogVersion>,
+    dropped: Option<CatalogVersion>,
+}
+
+impl ModelIndex {
+    fn live_at(&self, version: CatalogVersion) -> bool {
+        self.created <= version && self.dropped.is_none_or(|d| d > version)
+    }
+
+    fn cols(&self, def: &TableDef) -> Vec<IndexColumn> {
+        self.columns
+            .iter()
+            .map(|c| IndexColumn::of(def, *c))
+            .collect()
+    }
+
+    fn tuple(&self, def: &TableDef, row: &Row) -> Vec<Value> {
+        self.columns
+            .iter()
+            .map(|c| row.slot(def, *c).clone())
+            .collect()
+    }
+
+    /// The tuple's prefix, `None` with a NULL component (never a duplicate).
+    fn prefix(&self, def: &TableDef, row: &Row) -> Option<Key> {
+        let tuple = self.tuple(def, row);
+        (!tuple.iter().any(|v| matches!(v, Value::Null)))
+            .then(|| Key::encode_index_prefix(&self.cols(def), &tuple).unwrap())
+    }
+
+    fn entry(&self, def: &TableDef, row: &Row, id: RowId) -> Key {
+        Key::encode_index(&self.cols(def), &self.tuple(def, row), id).unwrap()
+    }
+}
 
 #[derive(Clone, Debug)]
 struct CatalogEntry {
@@ -38,6 +84,17 @@ pub struct Model {
     /// Other DDL (projections): commit timestamp and the catalog version it produced.
     other_ddl: Vec<(Timestamp, CatalogVersion)>,
     tables: BTreeMap<TableId, TableState>,
+    /// Phase 23: ordered indexes, by id.
+    ordered: Vec<ModelIndex>,
+    /// Phase 23: the next index id (bitmap and ordered indexes share the id space).
+    next_index_id: u32,
+    /// Phase 23: the history's ordered-index slots (`history::ordered_slot`) and their
+    /// latest indexes.
+    pub(crate) ordered_slots: BTreeMap<u8, IndexId>,
+    /// Phase 23: whether the history dropped the `items` projection.
+    pub(crate) projection_dropped: bool,
+    /// Phase 23: whether the history created the `items` projection.
+    pub(crate) projection_created: bool,
 }
 
 /// Net effect of a transaction's writes to one row.
@@ -205,6 +262,130 @@ impl Model {
         }
     }
 
+    /// Phase 23: a bitmap index created outside the model (its id is taken).
+    pub fn note_bitmap_index(&mut self) {
+        self.next_index_id += 1;
+    }
+
+    /// Phase 23: creates ordered index `columns` (`unique`) of `table` and builds it at once:
+    /// `CreateIndex`, then `IndexReady`, or `DropIndex` and `UniqueViolation` for a unique
+    /// index over committed duplicates. Two commit timestamps and catalog versions either way.
+    ///
+    /// # Errors
+    ///
+    /// `UnknownTable`; the index rules (`IndexDef::validate`); `UniqueViolation`.
+    pub fn create_ordered_index(
+        &mut self,
+        table: TableId,
+        columns: Vec<ColumnId>,
+        unique: bool,
+    ) -> Result<IndexId> {
+        let def = self
+            .table_def(self.latest_catalog_version(), table)?
+            .clone();
+        let id = IndexId::new(self.next_index_id);
+        IndexDef {
+            id,
+            name: format!("ordered_{id}"),
+            table,
+            kind: IndexKind::Ordered {
+                columns: columns.clone(),
+                unique,
+            },
+        }
+        .validate(&def)?;
+        self.next_index_id += 1;
+        self.record_other_ddl();
+        let mut ix = ModelIndex {
+            id,
+            table,
+            columns,
+            unique,
+            created: self.latest_catalog_version(),
+            ready: None,
+            dropped: None,
+        };
+        let duplicate = unique && {
+            let mut seen = BTreeSet::new();
+            self.committed_at(table, self.visible_ts)
+                .values()
+                .filter_map(|row| ix.prefix(&def, row))
+                .any(|p| !seen.insert(p))
+        };
+        self.record_other_ddl();
+        let result = if duplicate {
+            ix.dropped = Some(self.latest_catalog_version());
+            Err(Error::UniqueViolation { table, index: id })
+        } else {
+            ix.ready = Some(self.latest_catalog_version());
+            Ok(id)
+        };
+        self.ordered.push(ix);
+        result
+    }
+
+    /// Phase 23: drops ordered index `id` (one commit timestamp and catalog version).
+    ///
+    /// # Errors
+    ///
+    /// `UnknownIndex` for an index the model does not hold or one dropped already.
+    pub fn drop_ordered_index(&mut self, id: IndexId) -> Result<()> {
+        let at = self
+            .ordered
+            .iter()
+            .position(|i| i.id == id && i.dropped.is_none())
+            .ok_or(Error::UnknownIndex { index: id })?;
+        self.record_other_ddl();
+        self.ordered[at].dropped = Some(self.latest_catalog_version());
+        Ok(())
+    }
+
+    /// Phase 23 (ADR 0029 decision 5): the catalog version of `table`'s latest ordered-index
+    /// create or drop at or below `version`.
+    fn index_version(&self, version: CatalogVersion, table: TableId) -> CatalogVersion {
+        self.ordered
+            .iter()
+            .filter(|i| i.table == table)
+            .flat_map(|i| [Some(i.created), i.dropped])
+            .flatten()
+            .filter(|v| *v <= version)
+            .max()
+            .unwrap_or(CatalogVersion::ZERO)
+    }
+
+    /// Phase 23: the unique ordered indexes of `table` at `version`, by id.
+    fn unique_at(&self, version: CatalogVersion, table: TableId) -> Vec<&ModelIndex> {
+        self.ordered
+            .iter()
+            .filter(|i| i.table == table && i.unique && i.live_at(version))
+            .collect()
+    }
+
+    /// Phase 23: whether a commit after `read_ts` took or freed `prefix` of index `ix`.
+    fn index_changed_after(&self, ix: &ModelIndex, prefix: &Key, read_ts: Timestamp) -> bool {
+        let Some(state) = self.tables.get(&ix.table) else {
+            return false;
+        };
+        state.rows.values().any(|chain| {
+            chain.iter().enumerate().any(|(n, v)| {
+                // A commit records the tuples of the indexes of its catalog (the
+                // `index_version` rule: the snapshot's set is the latest).
+                if v.commit_ts <= read_ts || !ix.live_at(self.catalog_version_at(v.commit_ts)) {
+                    return false;
+                }
+                let tuple_of = |row: &Option<Row>, ts: Timestamp| {
+                    let def = self.table_def(self.catalog_version_at(ts), ix.table).ok()?;
+                    ix.prefix(def, row.as_ref()?)
+                };
+                let new = tuple_of(&v.row, v.commit_ts);
+                let old = n
+                    .checked_sub(1)
+                    .and_then(|p| tuple_of(&chain[p].row, chain[p].commit_ts));
+                new != old && (new.as_ref() == Some(prefix) || old.as_ref() == Some(prefix))
+            })
+        })
+    }
+
     /// Committed state of a table at `ts`, checked against the catalog at `ts`.
     pub fn scan_at(&self, table: TableId, ts: Timestamp) -> Result<Vec<(RowId, Row)>> {
         self.table_def(self.catalog_version_at(ts), table)?;
@@ -308,6 +489,33 @@ impl Model {
             }
         }
 
+        // Phase 23 (ADR 0029 decision 4): a unique-index tuple a write takes (its image's,
+        // differing from the committed version's) conflicts if a commit after the snapshot
+        // took or freed it; in write-set order, the indexes by id.
+        for ((table, id), op) in &txn.writes {
+            let def = self.table_def(txn.snapshot.catalog_version, *table)?;
+            let image = match op {
+                WriteOp::Insert(row) | WriteOp::Update(row) => Some(row),
+                WriteOp::Delete => None,
+            };
+            let committed = self.committed_at(*table, read_ts).remove(id);
+            for ix in self.unique_at(txn.snapshot.catalog_version, *table) {
+                let new = image.and_then(|r| ix.prefix(def, r));
+                let old = committed.as_ref().and_then(|r| ix.prefix(def, r));
+                if let Some(p) = new.filter(|p| Some(p) != old.as_ref())
+                    && self.index_changed_after(ix, &p, read_ts)
+                {
+                    return Err(Error::WriteConflict {
+                        table: *table,
+                        target: ConflictTarget::IndexKey {
+                            index: ix.id,
+                            key: p,
+                        },
+                    });
+                }
+            }
+        }
+
         // Phase 16 (ADR 0020): a writer whose snapshot predates an ADD or DROP of a table it
         // put rows into fails (after the conflict checks, as the engine).
         let latest = self.latest_catalog_version();
@@ -318,6 +526,16 @@ impl Model {
             let def = self.table_def(latest, *table)?;
             if def.evolution.shape_version > txn.snapshot.catalog_version.get() {
                 return Err(Error::SchemaChanged { table: *table });
+            }
+        }
+        // Phase 23 (ADR 0029 decision 5): a writer of a table (deletes included) whose
+        // snapshot predates an ordered index's create or drop on it.
+        let written: BTreeSet<TableId> = txn.writes.keys().map(|(t, _)| *t).collect();
+        for table in written {
+            if self.index_version(latest, table)
+                != self.index_version(txn.snapshot.catalog_version, table)
+            {
+                return Err(Error::SchemaChanged { table });
             }
         }
 
@@ -482,6 +700,7 @@ impl ModelTxn {
         if self.get_by_pk(m, table, &key_values(def, &row))?.is_some() {
             return Err(Error::DuplicateKey { table });
         }
+        self.unique_check(m, table, None, &row)?;
         let state = m.tables.get_mut(&table).unwrap();
         let id = RowId::new(state.next_sequence);
         state.next_sequence += 1;
@@ -522,6 +741,7 @@ impl ModelTxn {
         if key_values(def, &row) != key_values(def, &current) {
             return Err(Error::PrimaryKeyChanged { table, row: id });
         }
+        self.unique_check(m, table, Some(id), &row)?;
         let op = match self.writes.get(&(table, id)) {
             Some(WriteOp::Insert(_)) => WriteOp::Insert(row),
             _ => WriteOp::Update(row),
@@ -639,6 +859,101 @@ impl ModelTxn {
             .collect();
         rows.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(rows.into_iter().map(|(_, id, row)| (id, row)).collect())
+    }
+
+    /// Phase 23 (ADR 0029 decision 4): the write of `row` (as row `id`, `None` for an insert)
+    /// takes, per unique index of the snapshot, its non-NULL tuple unless the row holds it in
+    /// this transaction's view; a visible committed row the transaction did not write, or one
+    /// of its own rows, holding the tuple is `UniqueViolation` (the first index by id).
+    fn unique_check(&self, m: &Model, table: TableId, id: Option<RowId>, row: &Row) -> Result<()> {
+        let def = m.table_def(self.snapshot.catalog_version, table)?;
+        let current = match id {
+            Some(id) => self.get(m, table, id)?,
+            None => None,
+        };
+        let committed = m.committed_at(table, self.snapshot.read_ts);
+        for ix in m.unique_at(self.snapshot.catalog_version, table) {
+            let Some(p) = ix.prefix(def, row) else {
+                continue;
+            };
+            if current.as_ref().and_then(|c| ix.prefix(def, c)).as_ref() == Some(&p) {
+                continue;
+            }
+            // The probe of an index dropped since the snapshot is skipped (ADR 0030
+            // decision 7: the drop's `index_version` refuses the commit).
+            let committed_owner = ix.dropped.is_none()
+                && committed.iter().any(|(owner, r)| {
+                    Some(*owner) != id
+                        && !self.writes.contains_key(&(table, *owner))
+                        && ix.prefix(def, r).as_ref() == Some(&p)
+                });
+            let own = self.writes.iter().any(|((t, owner), op)| {
+                *t == table
+                    && Some(*owner) != id
+                    && match op {
+                        WriteOp::Insert(r) | WriteOp::Update(r) => {
+                            ix.prefix(def, r).as_ref() == Some(&p)
+                        }
+                        WriteOp::Delete => false,
+                    }
+            });
+            if committed_owner || own {
+                return Err(Error::UniqueViolation {
+                    table,
+                    index: ix.id,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Phase 23: the entries of ordered index `index` in `range` at the snapshot with the
+    /// writes overlaid, in entry order, at most `limit`: each entry key with its row.
+    ///
+    /// # Errors
+    ///
+    /// `UnknownIndex` for an index outside the snapshot's catalog; `NotCovered` unless it is
+    /// ready at the snapshot and not dropped since (ADR 0030 decision 7).
+    pub fn index_read(
+        &self,
+        m: &Model,
+        index: IndexId,
+        range: &KeyRange,
+        limit: Option<usize>,
+    ) -> Result<Vec<(Key, RowId, Row)>> {
+        let version = self.snapshot.catalog_version;
+        let ix = m
+            .ordered
+            .iter()
+            .find(|i| i.id == index && i.created <= version)
+            .ok_or(Error::UnknownIndex { index })?;
+        if ix.ready.is_none_or(|r| r > version) || ix.dropped.is_some() {
+            return Err(Error::NotCovered {
+                table: ix.table,
+                requested: self.snapshot.read_ts,
+                coverage: None,
+            });
+        }
+        let def = m.table_def(version, ix.table)?;
+        let mut entries: Vec<(Key, RowId, Row)> = self
+            .scan(m, ix.table)?
+            .into_iter()
+            .map(|(id, row)| (ix.entry(def, &row, id), id, row))
+            .filter(|(k, _, _)| range.contains(k))
+            .collect();
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        if let Some(n) = limit {
+            entries.truncate(n);
+        }
+        Ok(entries)
+    }
+
+    /// Phase 23: the columns of ordered index `index` as its entries encode them at the
+    /// snapshot (`None`: unknown there).
+    pub fn index_columns(&self, m: &Model, index: IndexId) -> Option<Vec<IndexColumn>> {
+        let ix = m.ordered.iter().find(|i| i.id == index)?;
+        let def = m.table_def(self.snapshot.catalog_version, ix.table).ok()?;
+        Some(ix.cols(def))
     }
 
     #[cfg(test)]

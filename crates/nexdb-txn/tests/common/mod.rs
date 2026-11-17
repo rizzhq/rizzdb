@@ -39,6 +39,8 @@ pub struct EngineTarget<'e> {
     async_rng: u64,
     /// The highest acknowledged `Sync` commit (it must survive every crash).
     pub sync_acked: Option<Timestamp>,
+    /// Phase 23: the history's ordered-index slots and their latest indexes.
+    pub ordered_slots: std::collections::BTreeMap<u8, IndexId>,
     /// Acknowledged `Async` commits.
     pub async_commits: usize,
 }
@@ -75,6 +77,7 @@ impl<'e> EngineTarget<'e> {
             async_rng: 0x2545_f491_4f6c_dd1d,
             sync_acked: None,
             async_commits: 0,
+            ordered_slots: std::collections::BTreeMap::new(),
         }
     }
 
@@ -300,6 +303,58 @@ impl<'e> HistoryTarget for EngineTarget<'e> {
     }
     fn compact(&mut self) {
         self.engine.compact(ITEMS_PROJECTION);
+    }
+    fn create_ordered(
+        &mut self,
+        slot: u8,
+        table: TableId,
+        columns: Vec<ColumnId>,
+        unique: bool,
+    ) -> Result<(), Error> {
+        let (id, _) = self.engine.create_ordered_index(
+            &format!("ordered_s{slot}"),
+            table,
+            columns,
+            unique,
+        )?;
+        self.ordered_slots.insert(slot, id);
+        self.engine
+            .wait_index_ready(id, std::time::Duration::from_secs(60))
+            .map(|_| ())
+    }
+    fn drop_ordered(&mut self, slot: u8) -> Result<(), Error> {
+        self.engine
+            .drop_index(self.ordered_slots[&slot])
+            .map(|_| ())
+    }
+    fn drop_items_projection(&mut self) -> Result<(), Error> {
+        self.engine.drop_projection(ITEMS_PROJECTION).map(|_| ())
+    }
+    fn index_range(
+        &self,
+        txn: &Txn<'e>,
+        slot: u8,
+        range: &KeyRange,
+        limit: Option<usize>,
+    ) -> Result<Vec<(RowId, Row)>, Error> {
+        txn.index_range(self.ordered_slots[&slot], range, limit)
+    }
+    fn index_entries(
+        &self,
+        txn: &Txn<'e>,
+        slot: u8,
+        range: &KeyRange,
+        limit: Option<usize>,
+    ) -> Result<Vec<(Vec<Value>, RowId)>, Error> {
+        txn.index_entries(self.ordered_slots[&slot], range, limit)
+    }
+    fn get_by_unique(
+        &self,
+        txn: &Txn<'e>,
+        slot: u8,
+        tuple: &[Value],
+    ) -> Result<Option<(RowId, Row)>, Error> {
+        txn.get_by_unique(self.ordered_slots[&slot], tuple)
     }
     fn create_items_index(&mut self) {
         self.engine

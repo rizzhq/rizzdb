@@ -172,7 +172,11 @@ impl Shadow {
                 let txn = self.txns.remove(&id).unwrap();
                 self.check_commit(op, &txn, result, counts);
             }
-            Op::Gc | Op::AlterItems { .. } => unreachable!("handled above"),
+            Op::Gc
+            | Op::AlterItems { .. }
+            | Op::CreateOrdered { .. }
+            | Op::DropOrdered { .. }
+            | Op::DropItemsProjection => unreachable!("handled above"),
             Op::ScanRange { .. }
             | Op::GetMany { .. }
             | Op::ScanProjection { .. }
@@ -190,7 +194,9 @@ impl Shadow {
             | Op::CodeDelete { .. }
             | Op::CodeGet { .. }
             | Op::CodeScanPrefix { .. }
-            | Op::CodeScanRange { .. } => {
+            | Op::CodeScanRange { .. }
+            | Op::IndexRead { .. }
+            | Op::GetByUnique { .. } => {
                 unreachable!("the Phase 0 shadow runs without these")
             }
             Op::Pump { .. } | Op::Compact | Op::RebuildIndex => unreachable!("handled above"),
