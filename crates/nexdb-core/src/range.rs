@@ -1,10 +1,10 @@
 //! Primary-key ranges (Phase 3 spec, "Key ranges"; Phase 22: ranges of encoded keys, ADR 0025
-//! decision 4).
+//! decision 4) and ordered-index ranges (Phase 23, ADR 0029: [`KeyRange::index`]).
 
 use std::ops::Bound;
 
 use crate::error::{Error, Result};
-use crate::key::{Key, key_column_error};
+use crate::key::{IndexColumn, Key, key_column_error};
 use crate::schema::TableDef;
 use crate::types::DataType;
 use crate::value::Value;
@@ -130,6 +130,83 @@ impl KeyRange {
         Self::from_typed_values(types, Bound::Included(prefix), Bound::Included(prefix))
     }
 
+    /// The range of ordered-index entries over `cols` whose first `eq.len()` components equal
+    /// `eq` and whose next component is within `lower`..`upper` (Phase 23 spec, "Index keys";
+    /// [`IndexKeyRange`]). A range bound never matches NULL: an `Unbounded` lower side on a
+    /// nullable column starts above its NULLs. With `eq` covering every column the bounds must
+    /// be `Unbounded`, and the range is every entry of that tuple.
+    ///
+    /// # Errors
+    ///
+    /// `ArityMismatch` if `eq` is longer than `cols`, or covers every column with a bound;
+    /// `NullViolation` (naming the component's position) for NULL in `eq` or in a bound;
+    /// `TypeMismatch` as [`Key::encode_index`].
+    pub fn index(
+        cols: &[IndexColumn],
+        eq: &[Value],
+        lower: Bound<&Value>,
+        upper: Bound<&Value>,
+    ) -> Result<Self> {
+        let m = eq.len();
+        let bounded = !matches!(lower, Bound::Unbounded) || !matches!(upper, Bound::Unbounded);
+        if m > cols.len() || (m == cols.len() && bounded) {
+            return Err(Error::ArityMismatch {
+                expected: cols.len(),
+                actual: m + usize::from(bounded),
+            });
+        }
+        let null_at = |i: usize| Error::NullViolation {
+            column: crate::ids::ColumnId::new(u16::try_from(i).unwrap_or(u16::MAX)),
+        };
+        if let Some(i) = eq.iter().position(|v| matches!(v, Value::Null)) {
+            return Err(null_at(i));
+        }
+        let prefix = Key::encode_index_prefix(cols, eq)?;
+        let after_prefix = || prefix.succ().map_or(Bound::Unbounded, Bound::Excluded);
+        if m == cols.len() {
+            return Ok(Self {
+                lower: Bound::Included(prefix.clone()),
+                upper: after_prefix(),
+            });
+        }
+        // `prefix ‖ component(v)` for a bound value on column `m`.
+        let with = |v: &Value| -> Result<Key> {
+            if matches!(v, Value::Null) {
+                return Err(null_at(m));
+            }
+            let mut tuple = eq.to_vec();
+            tuple.push(v.clone());
+            Key::encode_index_prefix(&cols[..=m], &tuple)
+        };
+        let upper_bound = match upper {
+            Bound::Unbounded => after_prefix(),
+            Bound::Excluded(v) => Bound::Excluded(with(v)?),
+            Bound::Included(v) => with(v)?.succ().map_or(Bound::Unbounded, Bound::Excluded),
+        };
+        let lower_bound = match lower {
+            Bound::Unbounded if cols[m].nullable => {
+                // Above the NULLs: `prefix ‖ 0x01` (the present marker).
+                let mut bytes = prefix.as_bytes().to_vec();
+                bytes.push(0x01);
+                Bound::Included(Key::from_bytes(&bytes))
+            }
+            Bound::Unbounded if m == 0 => Bound::Unbounded,
+            Bound::Unbounded => Bound::Included(prefix.clone()),
+            Bound::Included(v) => Bound::Included(with(v)?),
+            Bound::Excluded(v) => {
+                let k = with(v)?;
+                match k.succ() {
+                    Some(s) => Bound::Included(s),
+                    None => return Ok(Self::empty(k)),
+                }
+            }
+        };
+        Ok(Self {
+            lower: lower_bound,
+            upper: upper_bound,
+        })
+    }
+
     /// Whether no key can be in the range: lower above upper, or equal bounds with an excluded
     /// side. Checked before any `BTreeMap::range` call, which panics on such bounds.
     pub fn is_empty(&self) -> bool {
@@ -162,6 +239,11 @@ impl KeyRange {
         (self.lower.as_ref(), self.upper.as_ref())
     }
 }
+
+/// A range of ordered-index entries (ADR 0029): a [`KeyRange`] of entry bytes, built by
+/// [`KeyRange::index`]. Entries carry a `RowId` suffix, so a range bound on a tuple prefix
+/// bounds every entry extending it.
+pub type IndexKeyRange = KeyRange;
 
 #[cfg(test)]
 mod tests {
@@ -335,6 +417,131 @@ mod tests {
                 KeyRange::from_typed_values(&t, Unbounded, Excluded(&[Value::text("a")])),
                 Err(Error::TypeMismatch { .. })
             ));
+        }
+    }
+
+    /// Phase 23: ordered-index ranges (`KeyRange::index`).
+    mod index {
+        use proptest::prelude::*;
+
+        use std::ops::RangeBounds;
+
+        use super::*;
+        use crate::ids::RowId;
+        use crate::key::tests::{index_column, index_value};
+
+        type Case = (
+            Vec<IndexColumn>,
+            Vec<(Vec<Value>, u64)>,
+            usize,
+            (u8, Value),
+            (u8, Value),
+        );
+
+        /// Index columns of arity 1–3, entries over them, an equality prefix length `m`, and two
+        /// bounds (kind 0 unbounded, 1 included, 2 excluded) on column `m`'s values.
+        fn case() -> impl Strategy<Value = Case> {
+            prop::collection::vec(index_column(), 1..=3).prop_flat_map(|cols| {
+                let tuple = cols.iter().map(|c| index_value(*c)).collect::<Vec<_>>();
+                let n = cols.len();
+                (
+                    Just(cols.clone()),
+                    prop::collection::vec((tuple, 0u64..4), 1..24),
+                    0..n,
+                )
+                    .prop_flat_map(move |(cols, entries, m)| {
+                        let not_null = |c: IndexColumn| {
+                            index_value(IndexColumn {
+                                nullable: false,
+                                ..c
+                            })
+                        };
+                        let bound = (0u8..3, not_null(cols[m]));
+                        (Just(cols), Just(entries), Just(m), bound.clone(), bound)
+                    })
+            })
+        }
+
+        fn bound(kind: u8, v: &Value) -> Bound<&Value> {
+            match kind {
+                0 => Bound::Unbounded,
+                1 => Bound::Included(v),
+                _ => Bound::Excluded(v),
+            }
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig { cases: 1024, ..nexdb_model::seed::proptest_config() })]
+
+            /// The byte range holds exactly the entries whose first `m` components equal the
+            /// first entry's and whose component `m` is non-NULL and within the bounds.
+            #[test]
+            fn index_range_equals_the_filter(
+                (cols, entries, m, (lk, lv), (uk, uv)) in case()
+            ) {
+                let eq: Vec<Value> = entries[0].0[..m].to_vec();
+                prop_assume!(eq.iter().all(|v| !matches!(v, Value::Null)));
+                let (lower, upper) = (bound(lk, &lv), bound(uk, &uv));
+                let range = KeyRange::index(&cols, &eq, lower, upper).unwrap();
+                for (tuple, seq) in &entries {
+                    let key = Key::encode_index(&cols, tuple, RowId::new(*seq)).unwrap();
+                    let v = &tuple[m];
+                    let expected = tuple[..m] == eq[..]
+                        && !matches!(v, Value::Null)
+                        && (lower, upper).contains(v);
+                    let got = !range.is_empty() && range.contains(&key);
+                    prop_assert_eq!(got, expected, "{:?} {} in {:?}", tuple, seq, range);
+                }
+            }
+
+            /// `eq` over every column is the tuple's entries, whatever their rows.
+            #[test]
+            fn full_equality_is_the_tuple(
+                (cols, entries, _m, _l, _u) in case()
+            ) {
+                let eq = entries[0].0.clone();
+                prop_assume!(eq.iter().all(|v| !matches!(v, Value::Null)));
+                let range =
+                    KeyRange::index(&cols, &eq, Bound::Unbounded, Bound::Unbounded).unwrap();
+                for (tuple, seq) in &entries {
+                    let key = Key::encode_index(&cols, tuple, RowId::new(*seq)).unwrap();
+                    prop_assert_eq!(range.contains(&key), *tuple == eq);
+                }
+            }
+        }
+
+        #[test]
+        fn index_range_errors() {
+            let c = IndexColumn {
+                data_type: DataType::Int64,
+                nullable: true,
+            };
+            let one = Value::Int64(1);
+            assert!(matches!(
+                KeyRange::index(
+                    &[c],
+                    std::slice::from_ref(&one),
+                    Bound::Included(&one),
+                    Bound::Unbounded
+                ),
+                Err(Error::ArityMismatch { .. })
+            ));
+            assert!(matches!(
+                KeyRange::index(&[c, c], &[Value::Null], Bound::Unbounded, Bound::Unbounded),
+                Err(Error::NullViolation { .. })
+            ));
+            assert!(matches!(
+                KeyRange::index(&[c], &[], Bound::Included(&Value::Null), Bound::Unbounded),
+                Err(Error::NullViolation { .. })
+            ));
+            // An excluded lower bound on the all-0xFF encoding is the empty range.
+            let n = IndexColumn {
+                data_type: DataType::Int64,
+                nullable: false,
+            };
+            let max = Value::Int64(i64::MAX);
+            let r = KeyRange::index(&[n], &[], Bound::Excluded(&max), Bound::Unbounded).unwrap();
+            assert!(r.is_empty());
         }
     }
 }
