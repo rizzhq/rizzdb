@@ -1,6 +1,7 @@
 # Phase 22 — Keys and types: encoded composite keys, decimal/date/timestamp, partial-column updates
 
-- **Status:** Approved (2026-11-15, two review rounds): round 1, 13 findings (4 high, 6
+- **Status:** Done (2026-11-17; four exit 8 rows missed and recorded, note 55,
+  [results](../experiments/phase-22-results.md)). Approved 2026-11-15 (two review rounds): round 1, 13 findings (4 high, 6
   medium, 3 low) on 620e4bd; round 2, 11 findings (1 high) on 3255341, "approve after these
   fixes"; all resolved in the Review log
 - **Plan section:** [`docs/p2-plan.md#phase-22--keys-and-types`](../p2-plan.md)
@@ -820,7 +821,7 @@ the implementation notes.
 | 8d | Crash-loop driver with patches, composite keys and the new types | Crash-loop campaign (exit 7) | 8c, 7d, 5b | Implemented (note 49; campaign local, 1 200 runs) | `ed02910` |
 | 10 | Model: `lines` table with composite key and new types, `UpdateColumns`, `ScanPrefix`, two-component `ScanRange`, new-type queries; `EngineTarget` operations | Model differential on three storages and `NEXDB_LSM_TINY` (exit 7) | 5b, 7d, 8c | Implemented (note 51) | `213074c` |
 | 11 | E-shop: `order_lines` keyed `(order_id, line)` (no `id`), `update_columns` in checkout and price_stock, `Decimal`/`Timestamp`/`Date` columns through `DataType::decimal` etc., `EMULATIONS` updated, analytics CSV in cents and day numbers, checksum by units | Exit 5 (`EMULATIONS`); `check_stock` passes; analytics checksums equal a pre-phase run on the developer VM at a small size | 5b, 7d, 8b2, 9 | Implemented (note 52) | `cd230b9` |
-| 12 | Measurement: runs `p22-post-1..3`; `docs/experiments/phase-22-results.md` | Exits 5, 6 and 8 met, or the miss recorded and taken back to design | 8d, 10, 11 | Pending | |
+| 12 | Measurement: runs `p22-post-1..3`; `docs/experiments/phase-22-results.md` | Exits 5, 6 and 8 met, or the miss recorded and taken back to design | 8d, 10, 11 | Implemented (notes 54–55; exits 5, 6 met; four exit 8 rows missed) | `0f3a190`, `b290c0a`, `6cf1b33` |
 
 The table is in dependency order (item 9 before 8c, because loaded indexes replay patches
 without images). Items 4–5b (types through storage and queries) and 6–7d (keys) are
@@ -1368,6 +1369,17 @@ Clarifications made during implementation (added by implementation commits).
   Left: point by absent key on reference storage stays about 1.7 × (0.45 → 0.81 µs; ungated;
   LSM 1.2 ×), and LSM `multi_get` of 100 `RowId`s about 1.2 × (ungated); the local noise does
   not resolve a cause for either.
+- **Item 12, close.** (55) `p22-post-5..7` at `b290c0a` meet exits 5 and 6 and most of exit 8
+  ([results](../experiments/phase-22-results.md)); four exit 8 rows miss: commit p50 1.106 ×,
+  history p50 1.18 ×, point by key cold 1.09 × and warm 1.22 ×. The image's kernel changed
+  from `6.1.0-54` (pre) to `6.1.0-56` (post), so a control run `p22-pre-4` re-ran `978a74b` on
+  the new image: commit p50 and history p50 move the same with the old code (post against
+  the control 1.00 × and 1.05 ×). Point by key stays 1.05 × cold and 1.14 × warm against the
+  control (point by RowId warm 1.12 ×), which the local runs of note 54 did not show: the warm
+  read builds and compares an encoded `Key` where it compared an `Int64`. The misses are kept
+  as misses (P2 decision log row 16); decision 16's inline short-key representation is the
+  recorded remedy and goes to Phase 23, whose item 6 changes the same lookup path and
+  re-measures point by key. `p22-post-4` was lost to a guest-kernel ext4 oops (outputs kept).
 
 ## Review log
 
@@ -1445,4 +1457,20 @@ the work item becomes `Reviewed`.
 
 ## Retro
 
-Filled in at phase close.
+- **Met:** encoded composite keys everywhere (exits 1–3), the three types through one dispatch
+  point (exit 4), patches (exit 5: 36-byte stock decrement, WAL bytes per commit 0.34 × pre),
+  clean facets on unrelated patches (exit 6: zero dirty inserts on five indexes), the
+  correctness campaign (exit 7). Writes got 12–21 % faster, `facet_global` 570 × faster,
+  analytics 8–18 % faster.
+- **Missed (exit 8, recorded, not moved):** commit p50 1.106 ×, history p50 1.18 ×, point by
+  key cold 1.09 × and warm 1.22 ×. A control run of the pre commit on the post runs' kernel
+  attributes the first two to the image change; point by key stays 1.05 × / 1.14 × against
+  it and is carried to Phase 23 with decision 16's inline-key remedy (note 55).
+- **What went well:** reviews per item batch caught a replay-ordering hole, a test-oracle
+  exemption that was too wide and a measurement-distorting allocator before they reached
+  results; the first post runs caught two real regressions (note 54) that local runs had not.
+- **What to change:** the gateway image is not pinned, so a kernel update landed between pre
+  and post. Later phases record the kernel per run and re-run a pre control when it changes;
+  pinning the image is proposed for Phase 27's runs. A VM that hangs (the ext4 oops of
+  `p22-post-4`) is caught only by the run-duration limit; the batch script should stop on a
+  run that makes no progress for an hour.
