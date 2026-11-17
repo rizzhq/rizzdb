@@ -187,6 +187,23 @@ impl<'a> EngineReplay<'a> {
                 table.pending.push((def.clone(), at.clone(), *created));
             }
             let replay_from = table.replay_from;
+            // Phase 23 ("Recovery"): an LSM entry lists every index created at or below its
+            // `replay_from` (an install at or above `T0` names every tree of the table).
+            if let nexdb_log::manifest::TableComponent::Lsm(e) = component
+                && let Some((def, _, created)) = table
+                    .pending
+                    .iter()
+                    .find(|(d, _, c)| *c <= replay_from && e.index_state(d.id).is_none())
+            {
+                return Err(corrupted(
+                    &manifest,
+                    format!(
+                        "table {id}: index {} created at {created}, at or below replay_from \
+                         {replay_from}, has no tree in the entry",
+                        def.id
+                    ),
+                ));
+            }
             table.attach_pending(Some(replay_from.next()))?;
             tables.insert(id, table);
         }

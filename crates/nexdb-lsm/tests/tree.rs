@@ -47,6 +47,7 @@ fn tree_index(tree: Tree) -> usize {
     match tree {
         Tree::Rows => 0,
         Tree::Keys => 1,
+        Tree::Index(_) => unreachable!("no index trees here"),
     }
 }
 
@@ -56,6 +57,7 @@ fn key_of(tree: Tree, k: u64) -> Vec<u8> {
     match tree {
         Tree::Rows => row_key(k).to_vec(),
         Tree::Keys => format!("key-{k:04}").into_bytes(),
+        Tree::Index(_) => unreachable!("no index trees here"),
     }
 }
 
@@ -382,6 +384,7 @@ impl Harness {
                 let mem = match tree {
                     Tree::Rows => Mem::Rows(&f.rows),
                     Tree::Keys => Mem::Keys(&f.keys),
+                    Tree::Index(_) => unreachable!("no index trees here"),
                 };
                 let mut all = Vec::new();
                 let mut c = mem.cursor(Bound::Unbounded);
@@ -542,6 +545,7 @@ impl Harness {
             match tree {
                 Tree::Rows => rows.iter().map(Mem::Rows).collect(),
                 Tree::Keys => keys.iter().map(Mem::Keys).collect(),
+                Tree::Index(_) => unreachable!("no index trees here"),
             }
         };
         let span = self.now - self.horizon;

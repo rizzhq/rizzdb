@@ -327,6 +327,39 @@ impl MergeCursor {
         Ok(Self::from_sources(sources))
     }
 
+    /// Phase 23 (ADR 0029 decision 3): a merge of `mems` and the runs of `levels` that may
+    /// hold an entry starting with `prefix`, from the first entry at or after `prefix`. A run
+    /// is skipped when its key range ends below `prefix` or starts above every key with it,
+    /// or its Bloom filter (over the entries' tuple prefixes) excludes `prefix`
+    /// ([`RunHandle::may_contain_prefix`]). Only the entries starting with `prefix` are
+    /// complete: the caller stops at the first entry that does not start with it.
+    ///
+    /// # Errors
+    ///
+    /// A block's `StorageCorrupted` or `Io`.
+    pub fn with_prefix(mems: &[Mem<'_>], levels: &Levels, prefix: &[u8]) -> Result<Self> {
+        let from = Bound::Included(prefix);
+        let hash = key_hash(prefix);
+        let mut sources: Vec<Source> = mems.iter().map(|m| Source::Mem(m.cursor(from))).collect();
+        for run in levels.level(0) {
+            if run.may_contain_prefix(prefix, hash) {
+                sources.push(Source::Run(run_cursor(run.clone(), from)?));
+            }
+        }
+        for l in 1..LEVELS {
+            let runs: Vec<Arc<RunHandle>> = levels
+                .level(l)
+                .iter()
+                .filter(|r| r.may_contain_prefix(prefix, hash))
+                .cloned()
+                .collect();
+            if !runs.is_empty() {
+                sources.push(Source::Level(LevelCursor::new(runs, from)?));
+            }
+        }
+        Ok(Self::from_sources(sources))
+    }
+
     /// A merge of single runs (newest first, e.g. level-0 inputs) followed by sorted levels
     /// (each a list of disjoint runs by key), from the first entry (compaction inputs).
     ///

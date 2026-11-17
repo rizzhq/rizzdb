@@ -5,7 +5,7 @@
 //!
 //! | Region | Layout |
 //! | --- | --- |
-//! | Header (24 bytes) | 13a envelope (`NXRUN\0\0\x01`, `file_id: u64`) \| `tree: u8` \| `format: u8` (Phase 15: 0 entries, 1 columns) \| 2 bytes 0 \| `table: u32` |
+//! | Header (32 bytes) | 13a envelope (`NXRUN\0\0\x01`, `file_id: u64`) \| `tree: u8` (1 rows, 2 primary keys, 3 ordered index) \| `format: u8` (Phase 15: 0 entries, 1 columns) \| 2 bytes 0 \| `table: u32` \| `index: u32` (Phase 23: 0 unless `tree = 3`) \| 4 bytes 0 |
 //! | Data blocks | consecutive; each `entries ‖ entry_count: u32 ‖ crc: u32` with `crc = crc32c(entries ‖ entry_count)` |
 //! | Index block | `count: u32` \| `count × u32` entry offsets \| per block `last_key: u32 len + bytes \| last_ts: u64 \| offset: u64 \| len: u32` |
 //! | Filter block | [`BloomFilter`] |
@@ -17,7 +17,10 @@
 //! | value` (no `value_len` and value for a tombstone); entries are sorted by key ascending,
 //! then `ts` descending, with at most one entry per `(key, ts)`. The row tree's keys are
 //! [`crate::key::row_key`]s and its values `put_row` encodings; the key tree's values are an
-//! owner `RowId.sequence` as `u64`.
+//! owner `RowId.sequence` as `u64`. An ordered index tree (Phase 23, ADR 0029) has entry keys
+//! `tuple ‖ seq` (`seq` big-endian), the owner `u64` as value (equal to the key's last 8
+//! bytes, checked at decode), and its Bloom filter over the keys without their last 8 bytes
+//! (the tuple prefixes).
 //!
 //! The index, filter and properties stay in a [`RunHandle`] (pinned run metadata; the index as
 //! its bytes on disk, searched in place through its offset array). Every check failure is
@@ -43,8 +46,9 @@ use crate::colblock::{
 };
 use crate::key::{entry_cmp, row_key, row_sequence};
 
-/// Length of the run header: the envelope plus `tree`, padding and `table`.
-pub const RUN_HEADER_LEN: usize = HEADER_LEN + 8;
+/// Length of the run header: the envelope plus `tree`, `format`, padding, `table`, `index`
+/// and padding (Phase 23: 32 bytes).
+pub const RUN_HEADER_LEN: usize = HEADER_LEN + 16;
 /// Length of the run footer.
 pub const FOOTER_LEN: usize = 64;
 /// Magic of the run footer.
@@ -59,13 +63,16 @@ pub const DEFAULT_BLOCK_BYTES: usize = 4_096;
 pub const DEFAULT_BLOOM_BITS_PER_KEY: u32 = 10;
 
 /// Which tree of a table a run belongs to. Ordered as a table lists its trees: the row tree
-/// first, then the key tree (Phase 23 item 6a: the table's trees are a list).
+/// first, then the key tree, then the ordered indexes by id (Phase 23: the table's trees are a
+/// list).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Tree {
     /// `RowId.sequence → row image` (tag 1).
     Rows,
     /// `primary key → RowId.sequence` (tag 2).
     Keys,
+    /// Phase 23 (ADR 0029): ordered index `id`, `tuple ‖ seq → RowId.sequence` (tag 3).
+    Index(nexdb_core::IndexId),
 }
 
 impl Tree {
@@ -74,15 +81,35 @@ impl Tree {
         match self {
             Tree::Rows => 1,
             Tree::Keys => 2,
+            Tree::Index(_) => 3,
         }
     }
 
-    /// The tree of a persisted tag.
-    pub const fn from_tag(tag: u8) -> Option<Self> {
-        match tag {
-            1 => Some(Tree::Rows),
-            2 => Some(Tree::Keys),
+    /// The persisted index id (0 unless an index tree).
+    pub const fn index_id(self) -> u32 {
+        match self {
+            Tree::Index(i) => i.get(),
+            Tree::Rows | Tree::Keys => 0,
+        }
+    }
+
+    /// The tree of a persisted tag and index id; `None` for an unknown tag or an index id
+    /// on a tree other than an index tree.
+    pub const fn from_tag(tag: u8, index: u32) -> Option<Self> {
+        match (tag, index) {
+            (1, 0) => Some(Tree::Rows),
+            (2, 0) => Some(Tree::Keys),
+            (3, i) => Some(Tree::Index(nexdb_core::IndexId::new(i))),
             _ => None,
+        }
+    }
+
+    /// The bytes the Bloom filter holds for `key`: the key itself, or for an index tree the
+    /// key without its 8-byte `RowId` suffix (the tuple prefix).
+    pub fn filter_key(self, key: &[u8]) -> &[u8] {
+        match self {
+            Tree::Index(_) => &key[..key.len().saturating_sub(8)],
+            Tree::Rows | Tree::Keys => key,
         }
     }
 
@@ -94,6 +121,7 @@ impl Tree {
         match self {
             Tree::Rows => nexdb_log::manifest::LsmTreeKind::Rows,
             Tree::Keys => nexdb_log::manifest::LsmTreeKind::Keys,
+            Tree::Index(i) => nexdb_log::manifest::LsmTreeKind::Index(i),
         }
     }
 
@@ -102,6 +130,7 @@ impl Tree {
         match kind {
             nexdb_log::manifest::LsmTreeKind::Rows => Tree::Rows,
             nexdb_log::manifest::LsmTreeKind::Keys => Tree::Keys,
+            nexdb_log::manifest::LsmTreeKind::Index(i) => Tree::Index(i),
         }
     }
 
@@ -182,6 +211,21 @@ fn decode_value(tree: Tree, key: &[u8], value: &[u8]) -> std::result::Result<Run
                 .try_into()
                 .map_err(|_| format!("owner value of {} bytes", value.len()))?;
             Ok(RunValue::Owner(u64::from_le_bytes(raw)))
+        }
+        Tree::Index(_) => {
+            let raw: [u8; 8] = value
+                .try_into()
+                .map_err(|_| format!("owner value of {} bytes", value.len()))?;
+            let owner = u64::from_le_bytes(raw);
+            // ADR 0029 decision 2: the value is the entry's own `RowId` suffix.
+            let suffix = key
+                .len()
+                .checked_sub(8)
+                .map(|at| u64::from_be_bytes(key[at..].try_into().expect("8 bytes")));
+            if suffix != Some(owner) {
+                return Err(format!("index entry owner {owner} differs from its key"));
+            }
+            Ok(RunValue::Owner(owner))
         }
     }
 }
@@ -448,9 +492,9 @@ impl RunWriter {
         let name = file_name(id, FileKind::Run);
         let origin = options.origin;
         let mut file = vfs.create(&name)?;
-        // The key tree is always entries-format (Phase 15 decision 4).
+        // The key and index trees are always entries-format (Phase 15 decision 4).
         let mut options = options;
-        if tree == Tree::Keys {
+        if tree.is_key_form() {
             options.format = BlockFormat::Entries;
         }
         // Phase 16: a column run's slots are the first `schema_columns` of the format (a
@@ -470,6 +514,8 @@ impl RunWriter {
         header.push(options.format.tag());
         header.extend_from_slice(&[0; 2]);
         header.extend_from_slice(&table.get().to_le_bytes());
+        header.extend_from_slice(&tree.index_id().to_le_bytes());
+        header.extend_from_slice(&[0; 4]);
         file.append(&header)?;
         Ok(Self {
             file,
@@ -567,9 +613,14 @@ impl RunWriter {
         self.check()?;
         match (self.tree, &put) {
             (Tree::Rows, _) => assert_eq!(key.len(), 8, "row keys are 8 bytes"),
-            (Tree::Keys, Some(Put::Bytes(v))) => assert_eq!(v.len(), 8, "owners are 8 bytes"),
-            (Tree::Keys, Some(Put::Row(_))) => panic!("a row in the key tree"),
-            (Tree::Keys, None) => {}
+            (Tree::Keys | Tree::Index(_), Some(Put::Bytes(v))) => {
+                assert_eq!(v.len(), 8, "owners are 8 bytes");
+            }
+            (Tree::Keys | Tree::Index(_), Some(Put::Row(_))) => panic!("a row in a key tree"),
+            (Tree::Keys | Tree::Index(_), None) => {}
+        }
+        if let Tree::Index(_) = self.tree {
+            assert!(key.len() >= 8, "index entries end with their RowId");
         }
         let value_len = match &put {
             None => None,
@@ -606,7 +657,9 @@ impl RunWriter {
             p.max_shadow_ts = p.max_shadow_ts.max(newer);
         } else {
             p.distinct_keys += 1;
-            self.hashes.push(key_hash(key));
+            // Phase 23: an index tree's filter holds the tuple prefixes (one hash per distinct
+            // key, so the filter keeps a bit per distinct key, the open check's rule).
+            self.hashes.push(key_hash(self.tree.filter_key(key)));
             if p.distinct_keys == 1 {
                 p.min_key = key.into();
             }
@@ -1126,7 +1179,7 @@ impl Block {
     }
 
     fn decode_mode(bytes: Vec<u8>, tree: Tree, eager: bool) -> std::result::Result<Self, String> {
-        let eager = eager || tree == Tree::Keys;
+        let eager = eager || tree.is_key_form();
         if bytes.len() < TRAILER_LEN {
             return Err("block truncated".to_owned());
         }
@@ -1192,6 +1245,9 @@ impl Block {
             }
             if tree == Tree::Rows && key.len() != 8 {
                 return Err(format!("row key of {} bytes", key.len()));
+            }
+            if matches!(tree, Tree::Index(_)) && key.len() < 8 {
+                return Err(format!("index entry of {} bytes", key.len()));
             }
             prev = Some((keys.len(), t));
             keys.extend_from_slice(key);
@@ -1594,7 +1650,7 @@ impl RunHandle {
                 format!("tree {} instead of {}", header[16], tree.tag()),
             ));
         }
-        let want = if tree == Tree::Keys { 0 } else { format.tag() };
+        let want = if tree.is_key_form() { 0 } else { format.tag() };
         if header[17] != want {
             return Err(corrupt(
                 0,
@@ -1616,6 +1672,16 @@ impl RunHandle {
                 0,
                 format!("table {found} instead of {}", table.get()),
             ));
+        }
+        let index = u32_at(&header, 24);
+        if index != tree.index_id() {
+            return Err(corrupt(
+                0,
+                format!("index {index} instead of {}", tree.index_id()),
+            ));
+        }
+        if header[28..32] != [0; 4] {
+            return Err(corrupt(0, "header padding".into()));
         }
         let f = footer;
         let layout_ok = f.index_offset >= RUN_HEADER_LEN as u64
@@ -1934,6 +2000,22 @@ impl RunHandle {
             return Err("first key differs from min_key");
         }
         Ok(())
+    }
+
+    /// Phase 23: whether an index tree's run may hold an entry starting with `prefix` (a
+    /// tuple prefix; `hash` is [`key_hash`]`(prefix)`): its key range reaches keys with the
+    /// prefix and its filter, over the entries' prefixes, passes it (counted as a filter
+    /// probe).
+    pub fn may_contain_prefix(&self, prefix: &[u8], hash: u64) -> bool {
+        let p = &self.props;
+        if *p.max_key < *prefix || (*p.min_key > *prefix && !p.min_key.starts_with(prefix)) {
+            return false;
+        }
+        let passed = self.filter.may_contain(hash);
+        if let Some(cache) = &self.cache {
+            cache.count_filter_probe(passed);
+        }
+        passed
     }
 
     /// Whether `key` may be in the run: inside `[min_key, max_key]` and passing the filter.
