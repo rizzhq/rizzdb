@@ -1053,6 +1053,9 @@ pub(crate) struct LsmAuthority {
     /// Phase 23 (ADR 0029 decision 1): the table's ordered indexes attached to its storage,
     /// with their build state (every install lists them; a leaf mutex held O(indexes)).
     index_states: std::sync::Mutex<std::collections::BTreeMap<nexdb_core::IndexId, IndexTreeState>>,
+    /// Phase 23 item 7b (ADR 0030 decision 4): the indexes whose completion flag is set
+    /// (in the commit section; a leaf mutex, O(log indexes) per unique probe and validation).
+    complete: std::sync::Mutex<std::collections::BTreeSet<nexdb_core::IndexId>>,
     any_corrupt: AtomicBool,
     /// The table's storage task panicked (agent code review of item 6): stalled committers
     /// help as if there were no executor.
@@ -1182,6 +1185,7 @@ impl LsmAuthority {
             flush_hook: std::sync::Mutex::new(None),
             corrupt: std::sync::Mutex::default(),
             index_states: std::sync::Mutex::new(index_states),
+            complete: std::sync::Mutex::default(),
             any_corrupt: AtomicBool::new(false),
             task_dead: AtomicBool::new(false),
         }
@@ -3059,10 +3063,20 @@ impl ApplySink for LsmAuthority {
         drop(old);
         std_lock(&self.corrupt).remove(&tree);
         std_lock(&self.compaction).remove(&tree);
+        std_lock(&self.complete).remove(&index);
+    }
+
+    fn index_is_backfilled(&self, index: nexdb_core::IndexId) -> bool {
+        std_lock(&self.index_states).get(&index) == Some(&IndexTreeState::Backfilled)
+    }
+
+    /// Item 7b: separate from the tree's `Backfilled` state, set in the commit section.
+    fn set_index_complete(&self, index: nexdb_core::IndexId) {
+        std_lock(&self.complete).insert(index);
     }
 
     fn index_complete(&self, index: nexdb_core::IndexId) -> bool {
-        std_lock(&self.index_states).get(&index) == Some(&IndexTreeState::Backfilled)
+        std_lock(&self.complete).contains(&index)
     }
 
     /// Phase 23 (ADR 0029 decision 1): the index's tree joins the table. A tree the version
@@ -3681,6 +3695,11 @@ impl crate::table::TableStorage for LsmAuthority {
     }
     fn level0_runs(&self, tree: Tree) -> usize {
         LsmAuthority::level0_runs(self, tree)
+    }
+    fn index_upper_bytes(&self, index: nexdb_core::IndexId) -> Option<u64> {
+        let root = self.load();
+        let levels = root.version.get(Tree::Index(index))?;
+        Some((0..LEVELS - 1).map(|l| levels.level_bytes(l)).sum())
     }
     fn corruption(&self) -> Option<Error> {
         LsmAuthority::corruption(self)

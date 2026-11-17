@@ -748,7 +748,7 @@ item is meant to stay within about 500 changed lines, mechanical renames counted
 | 6a | LSM refactor without behavior change: a table's trees as a list (rows, keys) in `MemWriter`, `MemRoot`, `Uninstalled`, `Version`, flush, compaction, install, storage view, `LsmEntry` | Every LSM test unchanged; exit 1's `rg` check; `lsm-reads` locally within noise | 1 | Implemented (note 8) | `phase-23/6a` |
 | 6b | LSM index trees: `Tree::Index`, 32-byte run header, prefix Bloom filters, keylog per index, apply of deltas, `index_probe` and `index_range` over one root, manifest `indexes` (state `Backfilled` only, written by the empty create); loom DDL model with `index_added`. LSM tables take only `create_ordered_index_empty`; nothing can put an LSM index in `Building` yet | LSM-vs-reference harness with indexes; LSM tests of the test plan; recovery of a ready LSM index (above and below `replay_from`); `NEXDB_LSM_TINY` | 5, 6a | Implemented (note 9) | `phase-23/6b` |
 | 7a | Build on every storage: the public `create_ordered_index` and `wait_index_ready` for **non-unique** indexes (unique refused with `Unsupported` until 7b); scan at a pin, sort buffer, spills, merge into the last level, install with `Backfilled`, the compaction rules (last level reserved, no tombstone elision), `IndexReady` after the install, retry on `Io`; the **recovery rules of `Building` and `Backfilled`** (restart, resume) | Build tests (held backfill, concurrent writes, tombstones across compaction, restart per state); exit 4's memory bound | 6b | Implemented (note 10) | `phase-23/7a` |
-| 7b | Unique builds: the completion flag in the section, the validation pass, failure as `drop_index`, `index_build_state`; unique allowed in `create_ordered_index`; recovery resumes a `Backfilled` unique index at the flag | Unique build tests (existing and concurrent duplicates); `SchemaChanged` across the flag; loom flag model | 7a | Pending | |
+| 7b | Unique builds: the completion flag in the section, the validation pass, failure as `drop_index`, `index_build_state`; unique allowed in `create_ordered_index`; recovery resumes a `Backfilled` unique index at the flag | Unique build tests (existing and concurrent duplicates); `SchemaChanged` across the flag; loom flag model | 7a | Implemented (note 12; after item 8) | `phase-23/7b` |
 | 8 | Drops: `drop_index` (bitmap and ordered), `drop_projection`, `index_version` bump, the availability rule against the latest catalog, skipped probes, `ColumnInUse` over live representations (`ddl.rs:342`), retirement of trees and files; **replay of drops** | Drop tests; recovery of drops; full DoD | 7a | Implemented (note 11; done before 7b, which needs `drop_index` for a failed build) | `phase-23/8` |
 | 9 | Planner: `Scan::OrderedIndex`, the choice rule, `keep` pushdown with the tie rule, `explain`, fallback on `NotCovered` | Query tests; pushdown property test (exit 6) | 5 | Pending | |
 | 10 | Model: index DDL and read ops, uniqueness errors, NULL and `Float64` columns; `EngineTarget` | Model differential on three storages and `NEXDB_LSM_TINY` (exit 9) | 7b, 8, 9 | Pending | |
@@ -1068,6 +1068,33 @@ flag; 8: drops) lands its recovery rule and test in the same item (review round 
       snapshot (the existing mechanism, unchanged).
     - Item 7a's compaction rule now has its direct test,
       `tree::a_building_tree_never_compacts_into_the_reserved_last_level`.
+12. **Item 7b** (after item 8). **The completion flag is separate from the tree's state**
+    (agreed): `ApplySink::set_index_complete` sets it in the commit section and
+    `index_complete` reads it (the probe and the validation rule); `index_is_backfilled` is
+    the tree's `Backfilled` state, which the builder reads. The LSM keeps the flags in a
+    leaf mutex beside the tree states; the reference oracle's flag is always set (its index is
+    complete when added). The empty create and recovery (every `Ready` index) set the flag;
+    a dropped index loses it.
+    - Builder: after the install (or at once when the tree is backfilled, also after a
+      restart) a unique index goes to **Flag**: one hold of the commit section
+      (`committer_section`) sets the flag and notes `F = assigned_ts`. **Validate** waits
+      (`Step::Idle`) until `visible_ts ≥ F`, pins `V`, and walks `index_entries` at `V` in
+      `work_batch` chunks across steps, comparing each visible entry's prefix with the
+      previous one's unless it has a NULL component. A duplicate records `UniqueViolation`
+      for `wait_index_ready` and commits `drop_index` (outside the job's lock), so the index
+      stays dropped after a reopen. Non-unique indexes go from the install to `IndexReady`.
+    - `index_build_state` gains `upper_bytes` (the tree above its reserved last level) and
+      the phases 3 flag and 4 validate (5 is ready).
+    - Loom: `build::loom_flag` (a probe loading the flag before or after the builder's
+      store; must-fail twin with the flag set outside the hold that notes `F`).
+    - Tests (`tests/index_build.rs`): unique builds without and with existing duplicates
+      (every storage; the failed index stays dropped after a reopen, writes unaffected, NULL
+      tuples never duplicates); a duplicate committed during the scan (LSM storages: the
+      oracle's probe refuses it at once); a writer probed before the flag retries with
+      `SchemaChanged` while one taking no tuple commits; a `Backfilled` unique index resumes
+      at the flag after a reopen. The test plan's `NEXDB_LSM_TINY` build across many
+      compactions with a step counter is not separate: the picker rule has its direct test
+      (item 8) and the CI job runs these tests with tiny settings.
 
 ## Review log
 
