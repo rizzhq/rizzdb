@@ -743,8 +743,8 @@ item is meant to stay within about 500 changed lines, mechanical renames counted
 | 1 | Format generation: `MANIFEST_V4_MAGIC`, `SEGMENT_FORMAT = 5`, `FORMAT_VERSION = 4`, refusal of v3 manifests and format 4 segments; fixtures | Format-gate tests; nothing deleted on refusal; full DoD | 0 | Implemented (note 2) | `c0e7433` |
 | 2 | Index keys: `IndexColumn`, `Key::encode_index` / `encode_index_prefix` / `decode_index` with NULL and `Float64` components, `IndexKeyRange::from_values`; `DataType::is_ordered_index_type` | Exit 2 proptests; range tests | 1 | Implemented (note 3) | `852ae23` |
 | 3 | Schema and catalog: `IndexKind`, `IndexDef::validate`, catalog `ready`/`dropped`, version-filtered `indexes_of`/`projections_of`; codec for `CreateIndex` kinds, `DropIndex`, `DropProjection`, `IndexReady`; bitmap call sites through `bitmap_column()` (mechanical) | Schema and codec tests, goldens; full DoD | 1 | Implemented (note 4) | `13014e5` |
-| 4 | Write path on reference storage: `IndexDelta`, `Applied::index`, first-touch `old_entries` and `own_tuples`, `Prepared` deltas and prefixes; `ConflictTable` by `KeySpace`; probes; index conflicts; the `index_version` and completion-flag rules; `UniqueViolation`, `ConflictTarget::IndexKey`; **replay deltas** from `ResolvedRows` at the record's index set; the traits' **`index_added`, `index_dropped` and `index_probe`**, with the **reference index maps** (review round 2, finding 3). A `#[doc(hidden)]` `create_ordered_index_empty`: in the drained section it refuses a table whose row sequence was ever allocated (`ApplySink::sequence_allocated`, one atomic load, no scan: ADR 0019), then commits `CreateIndex` and `IndexReady` together with no build | Conflict-table unit tests; uniqueness, first-touch and index-version tests on reference storage; reopen after commits (replayed entries equal live ones); the empty check refuses a table after an aborted insert | 2, 3 | Implemented (note 5) | |
-| 5 | Reference reads and the remaining traits: `index_range`, `build_step`, `complete` (reference: an empty table only); `Txn::index_range` / `index_entries` / `get_by_unique` with overlay and the availability rule; `Reader::index_range` | Read tests on reference storage; reopen with an index (attachment by `T0` against `replay_from`) | 4 | Pending | |
+| 4 | Write path on reference storage: `IndexDelta`, `Applied::index`, first-touch `old_entries` and `own_tuples`, `Prepared` deltas and prefixes; `ConflictTable` by `KeySpace`; probes; index conflicts; the `index_version` and completion-flag rules; `UniqueViolation`, `ConflictTarget::IndexKey`; **replay deltas** from `ResolvedRows` at the record's index set; the traits' **`index_added`, `index_dropped` and `index_probe`**, with the **reference index maps** (review round 2, finding 3). A `#[doc(hidden)]` `create_ordered_index_empty`: in the drained section it refuses a table whose row sequence was ever allocated (`ApplySink::sequence_allocated`, one atomic load, no scan: ADR 0019), then commits `CreateIndex` and `IndexReady` together with no build | Conflict-table unit tests; uniqueness, first-touch and index-version tests on reference storage; reopen after commits (replayed entries equal live ones); the empty check refuses a table after an aborted insert | 2, 3 | Implemented (note 5) | `7cdae20` |
+| 5 | Reference reads and the remaining traits: `index_range`, `build_step`, `complete` (reference: an empty table only); `Txn::index_range` / `index_entries` / `get_by_unique` with overlay and the availability rule; `Reader::index_range` | Read tests on reference storage; reopen with an index (attachment by `T0` against `replay_from`) | 4 | Implemented (note 6) | |
 | 6a | LSM refactor without behavior change: a table's trees as a list (rows, keys) in `MemWriter`, `MemRoot`, `Uninstalled`, `Version`, flush, compaction, install, storage view, `LsmEntry` | Every LSM test unchanged; exit 1's `rg` check; `lsm-reads` locally within noise | 1 | Pending | |
 | 6b | LSM index trees: `Tree::Index`, 32-byte run header, prefix Bloom filters, keylog per index, apply of deltas, `index_probe` and `index_range` over one root, manifest `indexes` (state `Backfilled` only, written by the empty create); loom DDL model with `index_added`. LSM tables take only `create_ordered_index_empty`; nothing can put an LSM index in `Building` yet | LSM-vs-reference harness with indexes; LSM tests of the test plan; recovery of a ready LSM index (above and below `replay_from`); `NEXDB_LSM_TINY` | 5, 6a | Pending | |
 | 7a | Build on every storage: the public `create_ordered_index` and `wait_index_ready` for **non-unique** indexes (unique refused with `Unsupported` until 7b); scan at a pin, sort buffer, spills, merge into the last level, install with `Backfilled`, the compaction rules (last level reserved, no tombstone elision), `IndexReady` after the install, retry on `Io`; the **recovery rules of `Building` and `Backfilled`** (restart, resume) | Build tests (held backfill, concurrent writes, tombstones across compaction, restart per state); exit 4's memory bound | 6b | Pending | |
@@ -872,6 +872,31 @@ flag; 8: drops) lands its recovery rule and test in the same item (review round 
    with NaN and ±0, and replay with the index below and above a checkpoint. A conflict-table
    unit test covers the key space. The completion-flag rule has no incomplete state to test
    until item 7b.
+6. **Item 5.** The read trait method is **`TableReader::index_entries(ts, index, range, after,
+   max) -> IndexChunk { entries, last, more }`**, a chunk of visible `(entry, RowId)` pairs
+   with at most `max` entries walked, instead of the spec's `index_range(.., projection) ->
+   ChunkedRead`. Rows are fetched by the `Txn` through the existing `multi_get`, so every
+   storage implements only the entry walk. Reference: the entry set's range after `after`,
+   keeping an entry if its row is visible and still holds its tuple. `build_step` and
+   `complete` are not added yet: the reference index is complete when it is added
+   (`ApplySink::index_complete` defaults to `true`), and the build arrives in item 7a.
+
+   `Txn::index_range` / `index_entries` / `get_by_unique` (`crate::ordered`, as an `impl Txn`)
+   check availability first: ready at the snapshot (`Catalog::index_ready`), and not dropped
+   in the **latest** catalog (`Engine::catalog_snapshot`), else `NotCovered`. They then read
+   committed chunks of `work_batch` entries, skip rows the transaction wrote, and stop once
+   `limit` committed entries are kept (own rows only add). Own rows whose entry is in the
+   range are merged in entry order and the result is cut at `limit`. Committed rows come from
+   one sorted `multi_get`, conformed, in entry order; a missing one goes through
+   `missing_index_row`. `get_by_unique` builds the full-tuple range (`KeyRange::index`, which
+   refuses NULL) with `limit = 1`, and refuses a non-unique index.
+
+   `Reader::index_range` (`nexdb-query`) has a default `Unsupported` and the `Txn`
+   implementation; `try_index_range` (`NotCovered` without waiting) is left to item 9, which
+   is its first user. Tests: a seeded randomized comparison with a filtered, sorted scan
+   (inserts, updates, deletes, NULLs, inside the transaction and after commits or aborts,
+   with limits, key-only entries), plus `get_by_unique` with own rows, the bitmap/ordered
+   refusals both ways, and a reopen.
 
 ## Review log
 

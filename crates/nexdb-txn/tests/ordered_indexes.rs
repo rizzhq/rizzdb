@@ -344,3 +344,171 @@ fn replayed_entries_equal_live_ones() {
         insert(&e, t, row(7, Some("c"), 0)).unwrap();
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Item 5: index reads (reference storage)
+// ---------------------------------------------------------------------------------------------
+
+/// The rows of a scan with `email` in `[lo, hi)` and non-NULL, sorted by `(email, RowId)`.
+fn filtered(tx: &nexdb_txn::Txn<'_>, t: TableId, lo: &str, hi: &str) -> Vec<(RowId, Row)> {
+    let mut rows: Vec<(RowId, Row)> = tx
+        .scan(t)
+        .unwrap()
+        .into_iter()
+        .filter(|(_, r)| match &r.values()[1] {
+            Value::Text(s) => s.as_ref() >= lo && s.as_ref() < hi,
+            _ => false,
+        })
+        .collect();
+    rows.sort_by(|a, b| (&a.1.values()[1], a.0).cmp(&(&b.1.values()[1], b.0)));
+    rows
+}
+
+fn email_range(e: &Engine, i: IndexId, lo: &str, hi: &str) -> nexdb_core::KeyRange {
+    let _ = (e, i);
+    let col = nexdb_core::IndexColumn {
+        data_type: DataType::Text,
+        nullable: true,
+    };
+    nexdb_core::KeyRange::index(
+        &[col],
+        &[],
+        std::ops::Bound::Included(&Value::text(lo)),
+        std::ops::Bound::Excluded(&Value::text(hi)),
+    )
+    .unwrap()
+}
+
+/// Exit 6 (reference): `index_range` equals a filtered, sorted scan after random writes, with
+/// and without a write set to overlay, with limits; `index_entries` is the same without rows.
+#[test]
+fn index_reads_equal_a_filtered_scan() {
+    use rand::{Rng, SeedableRng};
+    nexdb_model::seed::for_each_seed(4, |seed| {
+        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(seed);
+        let vfs = SimVfs::new(seed);
+        let e = Engine::create(Arc::new(vfs.clone()), config(RowStorage::Reference)).unwrap();
+        let (t, _) = e.create_table(people()).unwrap();
+        let (i, _) = e
+            .create_ordered_index_empty("email_any", t, vec![EMAIL], false)
+            .unwrap();
+        let mut ids: Vec<RowId> = Vec::new();
+        let email = |rng: &mut rand_chacha::ChaCha8Rng| -> Option<String> {
+            (rng.random_range(0..5) != 0).then(|| format!("m{:02}", rng.random_range(0..30)))
+        };
+        for round in 0..40 {
+            let mut tx = e.begin();
+            for _ in 0..rng.random_range(1..6) {
+                match rng.random_range(0..4) {
+                    0 | 1 => ids.push(
+                        tx.insert(
+                            t,
+                            row(round * 10 + ids.len() as i64, email(&mut rng).as_deref(), 0),
+                        )
+                        .unwrap(),
+                    ),
+                    2 if !ids.is_empty() => {
+                        let id = ids[rng.random_range(0..ids.len())];
+                        if let Some(old) = tx.get(t, id).unwrap() {
+                            let mut v = old.values().to_vec();
+                            v[1] = email(&mut rng).map_or(Value::Null, |s| Value::text(&s));
+                            tx.update(t, id, Row::new(v)).unwrap();
+                        }
+                    }
+                    3 if !ids.is_empty() => {
+                        let id = ids[rng.random_range(0..ids.len())];
+                        if tx.get(t, id).unwrap().is_some() {
+                            tx.delete(t, id).unwrap();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            // Check inside the transaction (overlay) every few rounds, then commit.
+            let (lo, hi) = (format!("m{:02}", rng.random_range(0..30)), "m2".to_owned());
+            let (lo, hi) = if lo < hi {
+                (lo, hi)
+            } else {
+                ("m".to_owned(), lo)
+            };
+            let range = email_range(&e, i, &lo, &hi);
+            let expect = filtered(&tx, t, &lo, &hi);
+            assert_eq!(
+                tx.index_range(i, &range, None).unwrap(),
+                expect,
+                "seed {seed}"
+            );
+            let n = rng.random_range(0..4);
+            assert_eq!(
+                tx.index_range(i, &range, Some(n)).unwrap(),
+                expect.iter().take(n).cloned().collect::<Vec<_>>()
+            );
+            let entries = tx.index_entries(i, &range, None).unwrap();
+            assert_eq!(
+                entries,
+                expect
+                    .iter()
+                    .map(|(id, r)| (vec![r.values()[1].clone()], *id))
+                    .collect::<Vec<_>>()
+            );
+            if rng.random_range(0..5) == 0 {
+                drop(tx);
+            } else {
+                tx.commit().unwrap();
+            }
+        }
+    });
+}
+
+/// `get_by_unique`, the refusals of a bitmap index and of a non-unique index, and a reopen
+/// with the index (replay attaches it).
+#[test]
+fn unique_gets_and_refusals() {
+    let vfs = SimVfs::new(10);
+    let (e, t, i) = engine(&vfs, false);
+    let a = insert(&e, t, row(1, Some("a"), 0)).unwrap();
+    let tx = e.begin_read_only();
+    let got = tx.get_by_unique(i, &[Value::text("a")]).unwrap().unwrap();
+    assert_eq!(got.0, a);
+    assert_eq!(tx.get_by_unique(i, &[Value::text("b")]).unwrap(), None);
+    assert!(tx.get_by_unique(i, &[Value::Null]).is_err());
+    // An own insert is found; a bitmap index refuses the ordered reads and vice versa.
+    let mut tx = e.begin();
+    let b = tx.insert(t, row(2, Some("b"), 4)).unwrap();
+    assert_eq!(
+        tx.get_by_unique(i, &[Value::text("b")]).unwrap().unwrap().0,
+        b
+    );
+    tx.commit().unwrap();
+    let (bitmap, _) = e.create_index("team", t, TEAM).unwrap();
+    let tx = e.begin_read_only();
+    let all = nexdb_core::KeyRange::all();
+    assert!(matches!(
+        tx.index_range(bitmap, &all, None),
+        Err(Error::Unsupported { .. })
+    ));
+    assert!(matches!(
+        tx.index_lookup(i, &Value::text("a")),
+        Err(Error::Unsupported { .. })
+    ));
+    drop(tx);
+    let vfs2 = SimVfs::new(11);
+    let e2 = Engine::create(Arc::new(vfs2.clone()), config(RowStorage::Reference)).unwrap();
+    let (t2, _) = e2.create_table(people()).unwrap();
+    let (any, _) = e2
+        .create_ordered_index_empty("team_any", t2, vec![TEAM], false)
+        .unwrap();
+    assert!(matches!(
+        e2.begin_read_only().get_by_unique(any, &[Value::Int64(1)]),
+        Err(Error::Unsupported { .. })
+    ));
+    // Reopen: the index is attached and answers.
+    drop(e);
+    let e = Engine::open(Arc::new(vfs.clone()), config(RowStorage::Reference)).unwrap();
+    let tx = e.begin_read_only();
+    assert_eq!(
+        tx.get_by_unique(i, &[Value::text("a")]).unwrap().unwrap().0,
+        a
+    );
+    assert_eq!(tx.index_range(i, &all, None).unwrap().len(), 2);
+}

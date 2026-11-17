@@ -874,7 +874,7 @@ impl<'e> Txn<'e> {
     }
 
     /// The snapshot's definition of `t`, a table already resolved in it.
-    fn def_of(&self, t: TableId) -> Result<&nexdb_core::TableDef> {
+    pub(crate) fn def_of(&self, t: TableId) -> Result<&nexdb_core::TableDef> {
         self.catalog
             .catalog
             .table_def(self.snapshot.catalog_version, t)

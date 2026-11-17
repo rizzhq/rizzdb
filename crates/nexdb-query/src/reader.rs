@@ -47,6 +47,19 @@ pub trait Reader {
     }
     /// An index lookup.
     fn index_lookup(&self, i: IndexId, value: &Value) -> Result<Vec<(RowId, Row)>>;
+    /// Phase 23 (ADR 0029): rows with their tuple of ordered index `i` in `range`, in index
+    /// order, at most `limit` (`Txn::index_range`). Default: `Unsupported`.
+    fn index_range(
+        &self,
+        i: IndexId,
+        range: &KeyRange,
+        limit: Option<usize>,
+    ) -> Result<Vec<(RowId, Row)>> {
+        let _ = (range, limit);
+        Err(nexdb_core::Error::Unsupported {
+            message: format!("this reader has no ordered index {i}"),
+        })
+    }
     /// An index lookup as a batch of some table columns, in this order (Phase 7c spec).
     fn index_scan(&self, i: IndexId, value: &Value, columns: &[ColumnId]) -> Result<Batch>;
     /// Phase 15: the table-columns scan (`Txn::scan_table_columns`).
@@ -155,6 +168,14 @@ impl Reader for Txn<'_> {
     }
     fn index_lookup(&self, i: IndexId, value: &Value) -> Result<Vec<(RowId, Row)>> {
         Txn::index_lookup(self, i, value)
+    }
+    fn index_range(
+        &self,
+        i: IndexId,
+        range: &KeyRange,
+        limit: Option<usize>,
+    ) -> Result<Vec<(RowId, Row)>> {
+        Txn::index_range(self, i, range, limit)
     }
     fn scan_table_columns(
         &self,
