@@ -18,8 +18,8 @@ pub use ids::{
     CatalogVersion, ColumnId, IndexId, ProjectionId, RowId, Snapshot, SnapshotInterval, TableId,
     Timestamp, TxnId,
 };
-pub use key::Key;
-pub use range::KeyRange;
+pub use key::{IndexColumn, Key};
+pub use range::{IndexKeyRange, KeyRange};
 pub use schema::{
     ColumnDef, Evolution, IndexDef, MAX_KEY_COLUMNS, ProjectionDef, Row, SchemaChange, TableDef,
     TableDefInput, TableStorage,

@@ -517,6 +517,12 @@ impl DataType {
         self.is_key_type()
     }
 
+    /// Whether the type can be a column of an ordered index (ADR 0029 decision 2): the key
+    /// types and `Float64`.
+    pub fn is_ordered_index_type(self) -> bool {
+        self.is_key_type() || self == DataType::Float64
+    }
+
     /// Whether a resident projection accepts the type: the five P0 types (ADR 0026 decision
     /// 6).
     pub fn is_projectable(self) -> bool {

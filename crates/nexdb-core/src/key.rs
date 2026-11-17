@@ -12,12 +12,19 @@
 //! Every component's encoding is prefix-free, so byte order of two keys over one list of types
 //! equals the lexicographic order of their value tuples under `Value`'s order, and the encoding
 //! of a tuple prefix is a byte prefix of the encoding of every tuple extending it.
+//!
+//! Ordered-index entries (ADR 0029 decision 2, ADR 0025's reserved forms) add two component
+//! forms, [`Key::encode_index`]: a nullable column's component is `0x00` (NULL, nothing
+//! follows) or `0x01` and the NOT NULL form, and a `Float64` is its IEEE bits big-endian with the
+//! sign bit flipped for a non-negative value and every bit flipped for a negative one (the
+//! order of `F64`, `f64::total_cmp`). An entry is the tuple's encoding followed by the row's
+//! `RowId.sequence`, 8 bytes big-endian.
 
 use std::fmt;
 use std::sync::Arc;
 
 use crate::error::{Error, Result};
-use crate::ids::ColumnId;
+use crate::ids::{ColumnId, RowId};
 use crate::schema::{Row, TableDef};
 use crate::types::{DataType, Physical, PhysicalType};
 use crate::value::Value;
@@ -28,6 +35,36 @@ const ESCAPE: u8 = 0xFF;
 const TERMINATOR: u8 = 0x00;
 /// The sign-bit flip of the `I64` encoding.
 const SIGN: u64 = 1 << 63;
+/// The component of a NULL in a nullable index column.
+const NULL_MARK: u8 = 0x00;
+/// The prefix of a present value in a nullable index column.
+const PRESENT: u8 = 0x01;
+/// Bytes of the `RowId.sequence` suffix of an index entry.
+const ROW_SUFFIX: usize = 8;
+
+/// One column of an ordered index as its entries encode it (ADR 0029 decision 2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct IndexColumn {
+    /// The column's type ([`DataType::is_ordered_index_type`]).
+    pub data_type: DataType,
+    /// Whether the column admits NULL (its components carry a NULL marker).
+    pub nullable: bool,
+}
+
+impl IndexColumn {
+    /// Column `c` of `def`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `c` is out of range.
+    pub fn of(def: &TableDef, c: ColumnId) -> Self {
+        let col = &def.columns[c.index()];
+        Self {
+            data_type: col.data_type,
+            nullable: col.nullable,
+        }
+    }
+}
 
 /// An encoded key: the memcomparable encoding of one value per key column (ADR 0025).
 /// Byte order equals tuple order under `Value`'s order for keys of one table.
@@ -155,6 +192,67 @@ impl Key {
     /// `def` (corruption reporting).
     pub fn decode(&self, def: &TableDef) -> Option<Vec<Value>> {
         self.decode_typed(&def.key_types())
+    }
+
+    /// The ordered-index entry of `tuple` (one value per entry of `cols`) for row `row`:
+    /// the tuple's encoding, then `row.sequence` big-endian (ADR 0029 decision 2).
+    ///
+    /// # Errors
+    ///
+    /// `ArityMismatch` unless `tuple.len() == cols.len()`; `NullViolation` for NULL in a NOT
+    /// NULL column and `TypeMismatch` for a value its column does not admit (or a column type
+    /// that is no ordered-index type), naming the component's position as the column.
+    pub fn encode_index(cols: &[IndexColumn], tuple: &[Value], row: RowId) -> Result<Key> {
+        if tuple.len() != cols.len() {
+            return Err(Error::ArityMismatch {
+                expected: cols.len(),
+                actual: tuple.len(),
+            });
+        }
+        let mut out = KeyBuf::new();
+        push_index_tuple(&mut out, cols, tuple)?;
+        out.extend_from_slice(&row.sequence.to_be_bytes());
+        Ok(out.into_key())
+    }
+
+    /// The encoding of a tuple prefix of an ordered index (`tuple.len() <= cols.len()`; the
+    /// empty prefix is the empty key): a probe's or a range bound's bytes. Every entry whose
+    /// tuple extends `tuple` starts with them.
+    ///
+    /// # Errors
+    ///
+    /// As [`Key::encode_index`], and `ArityMismatch` for a prefix longer than `cols`.
+    pub fn encode_index_prefix(cols: &[IndexColumn], tuple: &[Value]) -> Result<Key> {
+        if tuple.len() > cols.len() {
+            return Err(Error::ArityMismatch {
+                expected: cols.len(),
+                actual: tuple.len(),
+            });
+        }
+        let mut out = KeyBuf::new();
+        push_index_tuple(&mut out, cols, tuple)?;
+        Ok(out.into_key())
+    }
+
+    /// The tuple and the row of an ordered-index entry of `cols`; `None` unless the bytes are
+    /// exactly one entry (corruption reporting). Total: never panics.
+    pub fn decode_index(&self, cols: &[IndexColumn]) -> Option<(Vec<Value>, RowId)> {
+        let mut rest: &[u8] = &self.0;
+        let mut out = Vec::with_capacity(cols.len());
+        for c in cols {
+            let (v, tail) = decode_index_component(rest, *c)?;
+            out.push(v);
+            rest = tail;
+        }
+        let suffix: [u8; ROW_SUFFIX] = rest.try_into().ok()?;
+        Some((out, RowId::new(u64::from_be_bytes(suffix))))
+    }
+
+    /// The bytes of an ordered-index entry without its `RowId` suffix (the tuple's encoding;
+    /// the Bloom filter key and the uniqueness prefix, ADR 0029 decision 3). The whole key if it
+    /// is shorter than the suffix.
+    pub fn index_prefix(&self) -> &[u8] {
+        &self.0[..self.0.len().saturating_sub(ROW_SUFFIX)]
     }
 
     /// For messages: [`Key::display_typed`] with `def`'s key types.
@@ -295,6 +393,66 @@ fn push_component(out: &mut KeyBuf, v: &Value) {
             panic!("{v:?} cannot be a key component (ADR 0025)")
         }
     }
+}
+
+/// Appends the encoding of an ordered-index tuple (prefix) over `cols`, checking each value.
+fn push_index_tuple(out: &mut KeyBuf, cols: &[IndexColumn], tuple: &[Value]) -> Result<()> {
+    for (i, (c, v)) in cols.iter().zip(tuple).enumerate() {
+        let column = ColumnId::new(u16::try_from(i).unwrap_or(u16::MAX));
+        if matches!(v, Value::Null) {
+            if !c.nullable {
+                return Err(Error::NullViolation { column });
+            }
+            out.push(NULL_MARK);
+            continue;
+        }
+        if !c.data_type.is_ordered_index_type() || !c.data_type.admits(v) {
+            return Err(Error::TypeMismatch { column });
+        }
+        if c.nullable {
+            out.push(PRESENT);
+        }
+        match v.physical() {
+            Physical::F64(f) => out.extend_from_slice(&float_bits(f.get()).to_be_bytes()),
+            _ => push_component(out, v),
+        }
+    }
+    Ok(())
+}
+
+/// The order-preserving bits of a canonical float: the sign bit flipped for a non-negative
+/// value, every bit flipped for a negative one.
+fn float_bits(f: f64) -> u64 {
+    let bits = f.to_bits();
+    if bits & SIGN == 0 { bits ^ SIGN } else { !bits }
+}
+
+/// Decodes one component of ordered-index column `c` from the front of `bytes`.
+fn decode_index_component(bytes: &[u8], c: IndexColumn) -> Option<(Value, &[u8])> {
+    let bytes = if c.nullable {
+        match bytes.split_first()? {
+            (&NULL_MARK, rest) => return Some((Value::Null, rest)),
+            (&PRESENT, rest) => rest,
+            _ => return None,
+        }
+    } else {
+        bytes
+    };
+    if c.data_type.physical() == PhysicalType::F64 {
+        let (head, rest) = bytes.split_first_chunk::<8>()?;
+        let enc = u64::from_be_bytes(*head);
+        let bits = if enc & SIGN == 0 { !enc } else { enc ^ SIGN };
+        let f = crate::value::F64::new(f64::from_bits(bits));
+        // Canonical only (one NaN, no -0.0): a round trip must give the same bytes.
+        if f.get().to_bits() != bits {
+            return None;
+        }
+        return Some((Value::from_physical(c.data_type, Physical::F64(f)), rest));
+    }
+    if !c.data_type.is_key_type() {
+        return None;
+    }
+    decode_component(bytes, c.data_type)
 }
 
 /// Decodes one component of type `t` from the front of `bytes`: the value and the rest.
@@ -609,5 +767,177 @@ pub(crate) mod tests {
             conflict(crate::ConflictTarget::Row(crate::RowId::new(5))),
             "write conflict in table 0 on row RowId(5)"
         );
+    }
+
+    /// An ordered-index column: a key type or `Float64`, nullable or not.
+    pub(crate) fn index_column() -> impl Strategy<Value = IndexColumn> {
+        (
+            prop_oneof![key_type(), Just(DataType::Float64)],
+            any::<bool>(),
+        )
+            .prop_map(|(data_type, nullable)| IndexColumn {
+                data_type,
+                nullable,
+            })
+    }
+
+    /// A value of index column `c`: its type's values (floats with ±0, ±∞, NaN, subnormals and
+    /// near-equal values), and NULL for a nullable column.
+    pub(crate) fn index_value(c: IndexColumn) -> BoxedStrategy<Value> {
+        let v = if c.data_type == DataType::Float64 {
+            prop_oneof![
+                Just(0.0f64),
+                Just(-0.0),
+                Just(f64::INFINITY),
+                Just(f64::NEG_INFINITY),
+                Just(f64::NAN),
+                Just(f64::MIN_POSITIVE / 2.0),
+                Just(-f64::MIN_POSITIVE / 2.0),
+                Just(f64::MAX),
+                Just(f64::MIN),
+                (-3i32..=3).prop_map(f64::from),
+                any::<f64>(),
+            ]
+            .prop_map(Value::float)
+            .boxed()
+        } else {
+            key_value(c.data_type)
+        };
+        if c.nullable {
+            prop_oneof![1 => Just(Value::Null), 3 => v].boxed()
+        } else {
+            v
+        }
+    }
+
+    /// Index columns of arity 1–4 with two tuples and two row sequences.
+    fn index_pair() -> impl Strategy<Value = (Vec<IndexColumn>, Vec<Value>, Vec<Value>, u64, u64)> {
+        prop::collection::vec(index_column(), 1..=4).prop_flat_map(|cols| {
+            let tuple = cols.iter().map(|c| index_value(*c)).collect::<Vec<_>>();
+            let seq = prop_oneof![Just(0u64), Just(u64::MAX), 0u64..4, any::<u64>()];
+            (Just(cols), tuple.clone(), tuple, seq.clone(), seq)
+        })
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 1024, ..nexdb_model::seed::proptest_config() })]
+
+        /// Phase 23 exit 2: entry byte order equals the order of `(tuple, RowId)` under
+        /// `Value`'s order; a tuple prefix's encoding is a byte prefix of the entry; the entry
+        /// round-trips; the entry's prefix is the tuple's encoding.
+        #[test]
+        fn index_entry_order_prefix_and_round_trip((cols, a, b, sa, sb) in index_pair()) {
+            let ea = Key::encode_index(&cols, &a, RowId::new(sa)).unwrap();
+            let eb = Key::encode_index(&cols, &b, RowId::new(sb)).unwrap();
+            prop_assert_eq!(
+                ea.cmp(&eb),
+                (&a, sa).cmp(&(&b, sb)),
+                "{:?} {} vs {:?} {}", a, sa, b, sb
+            );
+            prop_assert_eq!(ea.decode_index(&cols), Some((a.clone(), RowId::new(sa))));
+            let whole = Key::encode_index_prefix(&cols, &a).unwrap();
+            prop_assert_eq!(ea.index_prefix(), whole.as_bytes());
+            for k in 0..=a.len() {
+                let p = Key::encode_index_prefix(&cols, &a[..k]).unwrap();
+                prop_assert!(ea.as_bytes().starts_with(p.as_bytes()), "prefix {}", k);
+            }
+        }
+
+        /// Decoding arbitrary bytes as an entry never panics, and whatever decodes re-encodes
+        /// to the same bytes (canonical: one NaN, no `-0.0`, markers 0 or 1).
+        #[test]
+        fn decoding_arbitrary_index_bytes(
+            cols in prop::collection::vec(index_column(), 1..=3),
+            bytes in prop::collection::vec(
+                prop_oneof![Just(0u8), Just(0xFF), Just(1), Just(0x80), Just(0x7F), any::<u8>()],
+                0..48,
+            ),
+        ) {
+            let key = Key::from_bytes(&bytes);
+            if let Some((tuple, row)) = key.decode_index(&cols) {
+                prop_assert_eq!(&Key::encode_index(&cols, &tuple, row).unwrap(), &key);
+            }
+            let _ = key.index_prefix();
+        }
+    }
+
+    /// Phase 23: the index encoding's errors and fixed bytes.
+    #[test]
+    fn index_encoding_errors_and_fixed_bytes() {
+        let int = IndexColumn {
+            data_type: DataType::Int64,
+            nullable: false,
+        };
+        let opt = IndexColumn {
+            data_type: DataType::Float64,
+            nullable: true,
+        };
+        let json = IndexColumn {
+            data_type: DataType::Json,
+            nullable: false,
+        };
+        let row = RowId::new(0x0102);
+        assert!(matches!(
+            Key::encode_index(&[int], &[], row),
+            Err(Error::ArityMismatch {
+                expected: 1,
+                actual: 0
+            })
+        ));
+        assert!(matches!(
+            Key::encode_index_prefix(&[int], &[Value::Int64(1), Value::Int64(2)]),
+            Err(Error::ArityMismatch {
+                expected: 1,
+                actual: 2
+            })
+        ));
+        assert_eq!(
+            Key::encode_index(&[int, opt], &[Value::Null, Value::Null], row).unwrap_err(),
+            Error::NullViolation {
+                column: ColumnId::ZERO
+            }
+        );
+        assert_eq!(
+            Key::encode_index(&[opt], &[Value::Int64(1)], row).unwrap_err(),
+            Error::TypeMismatch {
+                column: ColumnId::ZERO
+            }
+        );
+        assert!(matches!(
+            Key::encode_index(
+                &[json],
+                &[Value::Json(crate::Json::parse("1").unwrap())],
+                row
+            ),
+            Err(Error::TypeMismatch { .. })
+        ));
+        // NULL: one marker byte; a present float: 0x01 and the flipped bits; then the row.
+        let null = Key::encode_index(&[opt], &[Value::Null], row).unwrap();
+        assert_eq!(null.as_bytes(), [0, 0, 0, 0, 0, 0, 0, 1, 2]);
+        let one = Key::encode_index(&[opt], &[Value::float(1.0)], row).unwrap();
+        let mut expected = vec![1];
+        expected.extend_from_slice(&(1.0f64.to_bits() ^ SIGN).to_be_bytes());
+        expected.extend_from_slice(&0x0102u64.to_be_bytes());
+        assert_eq!(one.as_bytes(), expected);
+        let neg = Key::encode_index(&[opt], &[Value::float(-1.0)], row).unwrap();
+        assert!(null < neg && neg < one);
+        // -0.0 is stored as 0.0 (F64 is canonical); NaN sorts above +inf.
+        let zero = |f: f64| Key::encode_index(&[opt], &[Value::float(f)], row).unwrap();
+        assert_eq!(zero(-0.0), zero(0.0));
+        assert!(zero(f64::INFINITY) < zero(f64::NAN));
+        // A non-canonical NaN or -0.0 in stored bytes does not decode.
+        for bits in [(-0.0f64).to_bits(), 0x7ff8_0000_0000_0001] {
+            let mut bytes = vec![1];
+            bytes.extend_from_slice(&float_bits(f64::from_bits(bits)).to_be_bytes());
+            bytes.extend_from_slice(&[0; 8]);
+            assert_eq!(
+                Key::from_bytes(&bytes).decode_index(&[opt]),
+                None,
+                "{bits:x}"
+            );
+        }
+        // A marker other than 0 or 1, and a short row suffix, do not decode.
+        assert_eq!(Key::from_bytes(&[2; 9]).decode_index(&[opt]), None);
+        assert_eq!(Key::from_bytes(&[0; 8]).decode_index(&[opt]), None);
     }
 }

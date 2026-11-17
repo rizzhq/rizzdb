@@ -740,8 +740,8 @@ item is meant to stay within about 500 changed lines, mechanical renames counted
 | # | Item | Acceptance criteria | Depends on | Status | Commits |
 | --- | --- | --- | --- | --- | --- |
 | 0 | Bench: suite `indexes` (reads + `eshop --rate 180`), `history rows fetched/op` line; runs `p23-pre-1..3` | Dry run of the suite; the line in a developer-VM run; pre runs in the bucket | Phase 22 closed | Implemented (note 1; pre runs pending) | `d999aa9` |
-| 1 | Format generation: `MANIFEST_V4_MAGIC`, `SEGMENT_FORMAT = 5`, `FORMAT_VERSION = 4`, refusal of v3 manifests and format 4 segments; fixtures | Format-gate tests; nothing deleted on refusal; full DoD | 0 | Implemented (note 2) | |
-| 2 | Index keys: `IndexColumn`, `Key::encode_index` / `encode_index_prefix` / `decode_index` with NULL and `Float64` components, `IndexKeyRange::from_values`; `DataType::is_ordered_index_type` | Exit 2 proptests; range tests | 1 | Pending | |
+| 1 | Format generation: `MANIFEST_V4_MAGIC`, `SEGMENT_FORMAT = 5`, `FORMAT_VERSION = 4`, refusal of v3 manifests and format 4 segments; fixtures | Format-gate tests; nothing deleted on refusal; full DoD | 0 | Implemented (note 2) | `c0e7433` |
+| 2 | Index keys: `IndexColumn`, `Key::encode_index` / `encode_index_prefix` / `decode_index` with NULL and `Float64` components, `IndexKeyRange::from_values`; `DataType::is_ordered_index_type` | Exit 2 proptests; range tests | 1 | Implemented (note 3) | |
 | 3 | Schema and catalog: `IndexKind`, `IndexDef::validate`, catalog `ready`/`dropped`, version-filtered `indexes_of`/`projections_of`; codec for `CreateIndex` kinds, `DropIndex`, `DropProjection`, `IndexReady`; bitmap call sites through `bitmap_column()` (mechanical) | Schema and codec tests, goldens; full DoD | 1 | Pending | |
 | 4 | Write path on reference storage: `IndexDelta`, `Applied::index`, first-touch `old_entries` and `own_tuples`, `Prepared` deltas and prefixes; `ConflictTable` by `KeySpace`; probes; index conflicts; the `index_version` and completion-flag rules; `UniqueViolation`, `ConflictTarget::IndexKey`; **replay deltas** from `ResolvedRows` at the record's index set; the traits' **`index_added`, `index_dropped` and `index_probe`**, with the **reference index maps** (review round 2, finding 3). A `#[doc(hidden)]` `create_ordered_index_empty`: in the drained section it refuses a table whose row sequence was ever allocated (`ApplySink::sequence_allocated`, one atomic load, no scan: ADR 0019), then commits `CreateIndex` and `IndexReady` together with no build | Conflict-table unit tests; uniqueness, first-touch and index-version tests on reference storage; reopen after commits (replayed entries equal live ones); the empty check refuses a table after an aborted insert | 2, 3 | Pending | |
 | 5 | Reference reads and the remaining traits: `index_range`, `build_step`, `complete` (reference: an empty table only); `Txn::index_range` / `index_entries` / `get_by_unique` with overlay and the availability rule; `Reader::index_range` | Read tests on reference storage; reopen with an index (attachment by `T0` against `replay_from`) | 4 | Pending | |
@@ -788,6 +788,19 @@ flag; 8: drops) lands its recovery rule and test in the same item (review round 
    layouts are unchanged here: items 3 and 6b change the catalog records and the manifest's LSM
    entry inside this generation. `recovery_v2.rs`'s format-gate test runs for both the Phase 22
    and the Phase 23 generation (`refuses_older_generation`).
+3. **Item 2.** `IndexColumn { data_type, nullable }` (`IndexColumn::of(def, c)`) and
+   `Key::encode_index`, `encode_index_prefix`, `decode_index` and `index_prefix` (the entry
+   without its 8-byte `RowId` suffix) in `key.rs`. `DataType::is_ordered_index_type` is in
+   `types.rs`. The float form is `f64::total_cmp`'s order, which is `F64`'s; decoding refuses a
+   non-canonical float (`-0.0`, another NaN) and a marker other than `0x00`/`0x01`, so every
+   decoded entry re-encodes to its bytes. **`IndexKeyRange` is a type alias of `KeyRange`**
+   (entry bytes are keys) and its constructor is **`KeyRange::index(cols, eq, lower,
+   upper)`**, not `IndexKeyRange::from_values`: the bounds are single values on column
+   `eq.len()`, so `contains`, `is_empty` and `bounds` are shared with primary-key ranges. NULL
+   in `eq` or in a bound is `NullViolation`, and a bound with `eq` covering every column is
+   `ArityMismatch`. Tests: the order, prefix, round-trip and canonical-decode proptests (1 024
+   cases each), fixed bytes and errors, and a brute-force filter against the byte range with
+   NULLs and floats present.
 
 ## Review log
 
