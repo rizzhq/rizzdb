@@ -58,6 +58,29 @@ struct RecoveredTable {
     /// created before it (review round 2, finding 4: attachment follows the catalog's `T0`,
     /// not the replay meeting the record).
     indexes: Vec<(crate::ordered::OrderedIx, Timestamp)>,
+    /// Phase 23 ("Recovery", attachment by `T0` against `replay_from`): the checkpoint
+    /// catalog's ordered indexes created above `replay_from`, each with the table's definition
+    /// at its creation. Each is attached when replay passes its `T0` (before the first
+    /// replayed record of the table above it, else at the end of replay), so the storage
+    /// builds it from the table's state at `T0`.
+    pending: Vec<(nexdb_core::IndexDef, TableDef, Timestamp)>,
+}
+
+impl RecoveredTable {
+    /// Attaches the pending indexes created before `ts` (`None`: all of them).
+    fn attach_pending(&mut self, ts: Option<Timestamp>) -> Result<()> {
+        while let Some(at) = self
+            .pending
+            .iter()
+            .position(|(_, _, created)| ts.is_none_or(|ts| *created < ts))
+        {
+            let (def, table, created) = self.pending.remove(at);
+            self.table.sink.index_added(&def, &table, created)?;
+            self.indexes
+                .push((crate::ordered::OrderedIx::new(&def, &table), created));
+        }
+        Ok(())
+    }
 }
 
 /// The engine's [`ReplayTarget`]: the authorities of every table, opened from their components.
@@ -144,7 +167,15 @@ impl<'a> EngineReplay<'a> {
                 plan.names(),
             )?;
             // Phase 23: the ordered indexes of the checkpoint's catalog (not dropped there).
-            let mut indexes = Vec::new();
+            // Those created above the table's `replay_from` attach when replay passes their
+            // `T0` (`RecoveredTable::pending`).
+            let mut table = RecoveredTable {
+                def: meta.def.clone(),
+                replay_from: component.replay_from(),
+                table: authority,
+                indexes: Vec::new(),
+                pending: Vec::new(),
+            };
             for (def, created) in catalog.indexes.values() {
                 if def.table != id
                     || !def.is_ordered()
@@ -153,15 +184,10 @@ impl<'a> EngineReplay<'a> {
                     continue;
                 }
                 let at = history_def(plan, id, *created).unwrap_or(&meta.def);
-                authority.sink.index_added(def, at, *created)?;
-                indexes.push((crate::ordered::OrderedIx::new(def, at), *created));
+                table.pending.push((def.clone(), at.clone(), *created));
             }
-            let table = RecoveredTable {
-                def: meta.def.clone(),
-                replay_from: component.replay_from(),
-                table: authority,
-                indexes,
-            };
+            let replay_from = table.replay_from;
+            table.attach_pending(Some(replay_from.next()))?;
             tables.insert(id, table);
         }
         // Phase 14 recovery step 2: open the derived components (P3: a failed load makes that
@@ -186,12 +212,23 @@ impl<'a> EngineReplay<'a> {
     /// every version replay superseded is pruned at `visible_ts` (code review of item 5b: no
     /// pin exists before the engine starts, so nothing older is readable; without this the
     /// versions stayed until the first GC pass), in steps of `work_batch` until none is left.
-    pub(crate) fn end_replay(&self, visible_ts: Timestamp) {
+    ///
+    /// Phase 23: first attaches the indexes still pending (created above every replayed
+    /// record of their table).
+    ///
+    /// # Errors
+    ///
+    /// A pending index's `index_added`.
+    pub(crate) fn end_replay(&mut self, visible_ts: Timestamp) -> Result<()> {
+        for t in self.tables.values_mut() {
+            t.attach_pending(None)?;
+        }
         let batch = self.config.test.work_batch.max(1);
         for t in self.tables.values() {
             t.table.durable.end_replay(visible_ts);
             while t.table.gc.prune(visible_ts, batch).more {}
         }
+        Ok(())
     }
 
     fn applies(&self, ts: Timestamp) -> impl Fn(TableId) -> bool + '_ {
@@ -253,6 +290,13 @@ impl RowLookup for EngineReplay<'_> {
     fn supports_updates(&self, table: TableId) -> bool {
         self.table(table).table.sink.supports_updates()
     }
+
+    /// Phase 23 (review of items 1–5, H1): a table with attached ordered indexes keeps the
+    /// superseded row of every mutation, so `apply` builds the old entries of its deltas.
+    fn keep_row(&self, table: TableId) -> bool {
+        let t = self.table(table);
+        !t.indexes.is_empty() || !t.pending.is_empty()
+    }
 }
 
 impl ReplayTarget for EngineReplay<'_> {
@@ -288,6 +332,7 @@ impl ReplayTarget for EngineReplay<'_> {
             replay_from: ts,
             table: authority,
             indexes: Vec::new(),
+            pending: Vec::new(),
         };
         self.tables.insert(def.id, table);
         Ok(())
@@ -312,6 +357,7 @@ impl ReplayTarget for EngineReplay<'_> {
     /// Phase 23: an index dropped in the replayed tail.
     fn drop_index(&mut self, index: nexdb_core::IndexId, ts: Timestamp) {
         for table in self.tables.values_mut() {
+            table.pending.retain(|(def, _, _)| def.id != index);
             if let Some(at) = table.indexes.iter().position(|(ix, _)| ix.id == index) {
                 table.indexes.remove(at);
                 table.table.sink.index_dropped(index, ts);
@@ -347,6 +393,12 @@ impl ReplayTarget for EngineReplay<'_> {
         // applies (Phase 14 routing): a persisted representation replays it.
         for m in &record.mutations {
             self.last_mutation.insert(m.table, ts);
+        }
+        // Phase 23: the indexes created below `ts` attach before the record applies.
+        for run in record.mutations.chunk_by(|a, b| a.table == b.table) {
+            if let Some(t) = self.tables.get_mut(&run[0].table) {
+                t.attach_pending(Some(ts))?;
+            }
         }
         // Phase 21 (the publish step's apply, ADR 0024 decision 3): one `apply` per touched
         // table whose component replays the record, run by run in write-set order.
@@ -476,7 +528,7 @@ pub(crate) fn open(vfs: Arc<dyn Vfs>, mut config: EngineConfig) -> Result<Engine
         &mut target,
         config.durable.invalid_record,
     )?;
-    target.end_replay(replayed.visible_ts);
+    target.end_replay(replayed.visible_ts)?;
     // Phase 14 recovery step 4, after the authorities: the after-replay sequence checks, the
     // index settles, the projections' run merges.
     let mut derived = std::mem::take(&mut target.derived);

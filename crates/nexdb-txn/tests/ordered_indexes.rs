@@ -187,11 +187,51 @@ fn concurrent_takers_conflict() {
 /// First touch (review round 2, finding 1): update → update → delete, patch → patch and
 /// delete-after-update write the committed version's tombstone: afterwards the tuples the row
 /// held are free and only the final one is taken.
+///
+/// Review of items 1–5 (H1, M2): the same history, plus a delete of an own insert and updates
+/// that keep the tuple, then a reopen that replays all of it. The reference storage's debug
+/// check compares every applied delta, live and replayed, with the chain's versions, and the
+/// replayed index enforces the same tuples.
 #[test]
 fn old_entries_come_from_the_committed_version() {
     let vfs = SimVfs::new(4);
     let (e, t, i) = engine(&vfs, false);
-    let r = insert(&e, t, row(1, Some("v0"), 0)).unwrap();
+    first_touch_history(&e, t, i);
+    drop(e);
+    let e = Engine::open(Arc::new(vfs.clone()), config(RowStorage::Reference)).unwrap();
+    for tuple in ["v0", "v1", "v2", "p0", "p1", "p2", "kept"] {
+        assert!(
+            violation(i)(&insert(&e, t, row(900, Some(tuple), 0)).unwrap_err()),
+            "{tuple} is taken after replay"
+        );
+    }
+    for tuple in ["own", "u0"] {
+        insert(
+            &e,
+            t,
+            row(901 + i64::from(tuple.as_bytes()[0]), Some(tuple), 0),
+        )
+        .unwrap();
+    }
+}
+
+fn first_touch_history(e: &Engine, t: TableId, i: IndexId) {
+    // A delete of an own insert writes nothing; an update keeping the tuple has no delta.
+    let mut tx = e.begin();
+    let own = tx.insert(t, row(50, Some("own"), 0)).unwrap();
+    tx.delete(t, own).unwrap();
+    tx.commit().unwrap();
+    let kept = insert(e, t, row(51, Some("u0"), 0)).unwrap();
+    let mut tx = e.begin();
+    tx.update(t, kept, row(51, Some("u0"), 7)).unwrap();
+    tx.update_columns(t, kept, &[(TEAM, Value::Int64(8))])
+        .unwrap();
+    tx.commit().unwrap();
+    let mut tx = e.begin();
+    tx.update_columns(t, kept, &[(EMAIL, Value::text("kept"))])
+        .unwrap();
+    tx.commit().unwrap();
+    let r = insert(e, t, row(1, Some("v0"), 0)).unwrap();
     let mut tx = e.begin();
     tx.update(t, r, row(1, Some("v1"), 0)).unwrap();
     tx.update(t, r, row(1, Some("v2"), 0)).unwrap();
@@ -199,23 +239,23 @@ fn old_entries_come_from_the_committed_version() {
     tx.commit().unwrap();
     for tuple in ["v0", "v1", "v2"] {
         insert(
-            &e,
+            e,
             t,
             row(100 + i64::from(tuple.as_bytes()[1]), Some(tuple), 0),
         )
         .unwrap();
     }
-    let p = insert(&e, t, row(2, Some("p0"), 0)).unwrap();
+    let p = insert(e, t, row(2, Some("p0"), 0)).unwrap();
     let mut tx = e.begin();
     tx.update_columns(t, p, &[(EMAIL, Value::text("p1"))])
         .unwrap();
     tx.update_columns(t, p, &[(EMAIL, Value::text("p2"))])
         .unwrap();
     tx.commit().unwrap();
-    insert(&e, t, row(3, Some("p0"), 0)).unwrap();
-    insert(&e, t, row(4, Some("p1"), 0)).unwrap();
+    insert(e, t, row(3, Some("p0"), 0)).unwrap();
+    insert(e, t, row(4, Some("p1"), 0)).unwrap();
     assert!(violation(i)(
-        &insert(&e, t, row(5, Some("p2"), 0)).unwrap_err()
+        &insert(e, t, row(5, Some("p2"), 0)).unwrap_err()
     ));
 }
 

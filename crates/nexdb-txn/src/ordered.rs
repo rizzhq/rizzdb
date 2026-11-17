@@ -331,10 +331,18 @@ impl crate::Txn<'_> {
         let table = self.ordered_index_table(i)?;
         self.guarded(Some(table), || {
             let (ix, read) = self.index_read(i, range, limit)?;
-            Ok(read
-                .into_iter()
-                .map(|(key, id, _)| (ix.decode(&key).expect("an entry of this index").0, id))
-                .collect())
+            read.into_iter()
+                .map(|(key, id, _)| match ix.decode(&key) {
+                    Some((tuple, _)) => Ok((tuple, id)),
+                    // Review of items 1–5, L3: a stored entry that is not one of the index's
+                    // is corruption, not a panic.
+                    None => Err(nexdb_core::Error::StorageCorrupted {
+                        file: format!("table {table}"),
+                        offset: 0,
+                        reason: format!("index {i}: entry {key:?} is not one of its entries"),
+                    }),
+                })
+                .collect()
         })
     }
 
@@ -408,12 +416,13 @@ impl crate::Txn<'_> {
         let dropped = latest
             .catalog
             .index_dropped(latest.catalog.latest_catalog_version(), i);
+        let not_covered = || nexdb_core::Error::NotCovered {
+            table,
+            requested: self.snapshot.read_ts,
+            coverage: None,
+        };
         if self.catalog.catalog.index_ready(version, i).is_none() || dropped {
-            return Err(nexdb_core::Error::NotCovered {
-                table,
-                requested: self.snapshot.read_ts,
-                coverage: None,
-            });
+            return Err(not_covered());
         }
         let table_def = self.def_of(table)?;
         let ix = OrderedIx::new(def, table_def);
@@ -425,8 +434,18 @@ impl crate::Txn<'_> {
         let mut committed: Vec<(Key, RowId, Option<Row>)> = Vec::new();
         let mut after: Option<Key> = None;
         loop {
-            let chunk =
-                reader.index_entries(self.snapshot.read_ts, i, range, after.as_ref(), batch)?;
+            // Review of items 1–5, L6: a drop between the check above and this read detaches
+            // the index from the storage, which is the same `NotCovered`.
+            let chunk = match reader.index_entries(
+                self.snapshot.read_ts,
+                i,
+                range,
+                after.as_ref(),
+                batch,
+            ) {
+                Err(nexdb_core::Error::UnknownIndex { .. }) => return Err(not_covered()),
+                r => r?,
+            };
             committed.extend(
                 chunk
                     .entries

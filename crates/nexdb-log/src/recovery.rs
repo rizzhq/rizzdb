@@ -143,7 +143,8 @@ pub struct OwnedPrev {
     /// `Timestamp::ZERO` (nothing reads it there).
     pub ts: Timestamp,
     /// Phase 22: the version's row, kept by [`validate_commit_rows`] for a patch (its base)
-    /// and `None` otherwise.
+    /// and for every mutation of a table whose lookup says [`RowLookup::keep_row`] (Phase 23:
+    /// the old entries of its ordered indexes), `None` otherwise.
     pub row: Option<Row>,
 }
 
@@ -211,6 +212,14 @@ pub trait RowLookup {
     fn supports_updates(&self, table: TableId) -> bool {
         let _ = table;
         true
+    }
+    /// Phase 23 (review of items 1–5, H1): whether [`validate_commit_rows`] keeps the
+    /// superseded version's row ([`OwnedPrev::row`]) for a put or delete of `table`, not only
+    /// for a patch. The engine's replay target keeps it for a table with ordered indexes,
+    /// whose deltas need the old entries. The default keeps none.
+    fn keep_row(&self, table: TableId) -> bool {
+        let _ = table;
+        false
     }
 }
 
@@ -310,6 +319,7 @@ pub fn validate_commit_rows<L: RowLookup + ?Sized>(
         }
         if let Some(old) = existing.as_mut()
             && !matches!(m.op, MutationOp::Patch { .. })
+            && !lookup.keep_row(m.table)
         {
             old.row = None;
         }
