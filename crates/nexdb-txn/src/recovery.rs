@@ -231,9 +231,14 @@ impl<'a> EngineReplay<'a> {
                         continue;
                     }
                     // Review of items 10–11 (L-c): only a dropped index's tree leaves
-                    // silently; one of an index the catalog holds for another table, or as a
+                    // silently (review of items 12–13: a dropped ordered index of this
+                    // table); one of an index the catalog holds for another table, or as a
                     // bitmap index, is corruption.
-                    if catalog.lifecycle.index_dropped.contains_key(&index) {
+                    let ours = catalog
+                        .indexes
+                        .get(&index)
+                        .is_some_and(|(def, _)| def.table == id && def.is_ordered());
+                    if ours && catalog.lifecycle.index_dropped.contains_key(&index) {
                         table
                             .table
                             .sink

@@ -1193,6 +1193,9 @@ fn ordered_index_histories_match_the_model_on_every_storage() {
                         "read of a dropped index"
                     }
                     (Op::GetByUnique { .. }, OpResult::Row(Some(_))) => "unique hit",
+                    (Op::IndexRead { .. }, OpResult::Failed(Error::NullViolation { .. })) => {
+                        "NULL in an index read's bounds"
+                    }
                     (_, OpResult::Failed(Error::UniqueViolation { .. })) => "unique violation",
                     (
                         _,
@@ -1211,7 +1214,7 @@ fn ordered_index_histories_match_the_model_on_every_storage() {
     }
     eprintln!("{seen:#?}");
     if seed::env_seed().is_none() {
-        assert_eq!(seen.len(), 3 * 10, "every kind on every storage: {seen:?}");
+        assert_eq!(seen.len(), 3 * 11, "every kind on every storage: {seen:?}");
         assert!(seen.values().all(|n| *n >= 5), "{seen:?}");
     }
 }

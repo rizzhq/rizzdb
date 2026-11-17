@@ -794,3 +794,55 @@ fn a_limited_index_read_reads_only_what_it_returns() {
         "10 entries touched {limited} blocks, 1 000 touched {thousand}"
     );
 }
+
+/// Review of items 12–13 (M2): a unique point read over a churned tuple (300 earlier owners,
+/// each deleted, their entries tombstones across several runs) walks the dead keys in chunks
+/// that grow, not one seek per dead key.
+#[test]
+fn a_point_read_over_a_churned_tuple_does_not_seek_per_dead_key() {
+    let e = Engine::create(
+        Arc::new(SimVfs::new(14)),
+        EngineConfig {
+            row_storage: RowStorage::Lsm,
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
+    let (t, _) = e.create_table(people()).unwrap();
+    let (i, _) = e
+        .create_ordered_index_empty("p_email", t, vec![EMAIL], true)
+        .unwrap();
+    let row = |k: i64| {
+        Row::new(vec![
+            Value::Int64(k),
+            Value::text("churned@example.org"),
+            Value::Int64(1),
+            Value::Null,
+        ])
+    };
+    let mut last = None;
+    for n in 0..300 {
+        let mut tx = e.begin();
+        if let Some(id) = last {
+            tx.delete(t, id).unwrap();
+        }
+        last = Some(tx.insert(t, row(n)).unwrap());
+        tx.commit().unwrap();
+        if n % 50 == 49 {
+            e.lsm_freeze(t).unwrap();
+            while e.lsm_flush(t).unwrap() {}
+        }
+    }
+    let tx = e.begin_read_only();
+    let blocks = |e: &Engine| {
+        let c = e.lsm_cache_stats();
+        c.hits + c.misses
+    };
+    let before = blocks(&e);
+    let found = tx
+        .get_by_unique(i, &[Value::text("churned@example.org")])
+        .unwrap();
+    let touched = blocks(&e) - before;
+    assert_eq!(found.map(|(id, _)| id), last);
+    assert!(touched < 150, "{touched} blocks touched for one point read");
+}
