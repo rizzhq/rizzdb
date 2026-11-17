@@ -752,7 +752,7 @@ item is meant to stay within about 500 changed lines, mechanical renames counted
 | 8 | Drops: `drop_index` (bitmap and ordered), `drop_projection`, `index_version` bump, the availability rule against the latest catalog, skipped probes, `ColumnInUse` over live representations (`ddl.rs:342`), retirement of trees and files; **replay of drops** | Drop tests; recovery of drops; full DoD | 7a | Implemented (note 11; done before 7b, which needs `drop_index` for a failed build) | `phase-23/8` |
 | 9 | Planner: `Scan::OrderedIndex`, the choice rule, `keep` pushdown with the tie rule, `explain`, fallback on `NotCovered` | Query tests; pushdown property test (exit 6) | 5 | Implemented (note 13) | `phase-23/9` |
 | 10 | Model: index DDL and read ops, uniqueness errors, NULL and `Float64` columns; `EngineTarget` | Model differential on three storages and `NEXDB_LSM_TINY` (exit 9) | 7b, 8, 9 | Implemented (note 14) | `phase-23/10` |
-| 11 | Crash loop: indexes and index DDL in the workload, build crash points; recovery tests of the test plan | Crash-loop campaign (exit 9) | 7b, 8 | Pending | |
+| 11 | Crash loop: indexes and index DDL in the workload, build crash points; recovery tests of the test plan | Crash-loop campaign (exit 9) | 7b, 8 | Implemented (note 15) | `phase-23/11` |
 | 12 | `ltm` with an ordered index: backfill after the load, index reader, full index verification | Exit 7 on the developer VM | 7b | Pending | |
 | 13 | E-shop and bench: `orders_customer_created`, history as a query with `ORDER BY created DESC LIMIT 20`, `EMULATIONS`; `lsm-reads` index kinds | `check_stock` passes; history results equal the client-side sort on a small run; exit 8's deterministic line locally | 9, 7b | Pending | |
 | 14 | Measurement: runs `p23-post-1..3`; `docs/experiments/phase-23-results.md` | Exits 8, 10 and 11 met, or the miss recorded and taken back to design | 10, 11, 12, 13 | Pending | |
@@ -1149,6 +1149,60 @@ flag; 8: drops) lands its recovery rule and test in the same item (review round 
       `nexdb-query/tests/differential.rs` `ordered_index_queries_match_the_reference_on_every_storage`
       (200 histories per storage; every query on every path equals the reference evaluator,
       with ordered-index plans and pushed-down limits counted).
+15. **Item 11.** The crash loop (`crates/nexdb-bench/src/crash.rs`) and a build crash-point
+    sweep; one engine fix.
+    - **Workload:** the setup creates and waits for a non-unique `items(category, value)`
+      (nullable `value`) and a unique `lines(price)`; a separate stream (so the driver's
+      choices stay) creates or drops a run-time index named `run_time` with probability 0.01
+      per step: non-unique `items(value)`, unique `lines(order, price)` (it always holds), or
+      unique `side(v)`, which refuses the side inserts of a repeated `v` while it builds
+      (the driver goes on without them, `unique_refusals`) and fails its validation (dropped,
+      `unique_build_failures`). The builds advance in `maintain()`; LSM sort buffers are 4 KiB.
+      DDL commits, a build's `IndexReady` and a failed build's drop are commits that change no
+      row: the prefix bookkeeping takes them as empty commits (`catch_up`), and a halt in a
+      maintenance round ends the run with an empty in-flight commit.
+    - **Checks after every recovery:** every ready ordered index of the three tables equals a
+      fresh build of its recovered table (the multiset of `(tuple, RowId)` entries, NULLs
+      included, and no repeated non-NULL tuple in a unique index); the setup's two are ready.
+      The run-time index is found again by name (an unknown create outcome, a failed build).
+    - **Crash points in every build step** (`build_crash_points`, test `crashes_in_every_build_step`):
+      the random halts of the loop rarely land in a build's few operations, so a sweep halts
+      at every operation of one build (400 rows, scan chunks of 16 rows, 1 KiB sort buffer,
+      a commit changing indexed values between steps), unique (failing over two duplicates)
+      and not, on the three storages: each recovery resumes to a ready index equal to a fresh
+      build, or to the unique build's failure; after a re-persist no id-named file is left
+      outside the manifest except those the recovery reports it left (newer than the chosen
+      manifest, or orphans kept beside a newer manifest), so the crashed builds' spills and
+      uninstalled runs are deleted by the orphan scan (about 12 000 deletions). Halts per step
+      (seed 23): scan with spills 1 026, install with the merge 77, flag 1, validation 9,
+      `IndexReady` 1; the reference storage's index is complete when added (flag, validation
+      and `IndexReady` only).
+    - **Fix (recovery):** the open dropped an entry's index tree whose index the
+      checkpoint's catalog does not list, as if dropped at or below the checkpoint; an index
+      created after the checkpoint whose tree a flush installed is such a tree too, and the
+      re-persist then met a run without a handle (`engine bug: run … installed unopened`; in a
+      release build the flushed entries would have been lost). Now only an index the catalog
+      lists as dropped loses its tree; one it does not list keeps it for the replayed
+      `CreateIndex`, which the end of replay requires (`StorageCorrupted` otherwise). Test
+      `index_build.rs` `a_tree_flushed_after_a_create_past_the_checkpoint_survives_recovery`
+      (fails without the fix).
+    - The test plan's other recovery tests exist from items 6b–8 (`ordered_indexes.rs`
+      above `replay_from`, `index_build.rs` restart from each persisted state and the
+      `Backfilled` unique resume, `drops.rs` reopen after drops); the orphan-scan deletion of
+      backfill files is the sweep's check above.
+    - Pinned seeds moved (the workload's operation counts), searched again with
+      `release-checked` `nexdb-experiment crash`: `crash_loop_recovers_every_time` 29 → 31,
+      `SEED_LSM` 584 → 597, async pins reference 32 → 19, reference preallocated 11 → 5, LSM
+      72 → 81, LSM preallocated 21 → 26 (each the first qualifying seed of its search); the
+      two long pins also assert creates, drops and the per-recovery checks.
+    - **Campaign (exit 9, local, `release-checked`):** seeds 1000–1199 of `crash --rows 300
+      --iterations 2` per storage, `Sync` and 50 % `Async`: 1 200 runs, all pass. Per storage
+      (reference / LSM / column-primary, both modes): 2 451 / 1 133 / 1 171 run-time index
+      creates, 1 750 / 826 / 861 drops, 429 / 71 / 70 failed unique builds, 170 / 395 / 399
+      recoveries that resumed a build, 1 768 / 1 634 / 1 631 ready indexes compared with a fresh
+      build; `Sync` runs recovered 23 / 2 / 0 times at `A + 1`, the 50 % runs lost an `Async`
+      suffix 141 / 96 / 90 times and recovered torn groups 6 / 1 / 0 times (the build
+      crash-point sweep covers the build steps the random halts rarely reach).
 
 ## Review log
 

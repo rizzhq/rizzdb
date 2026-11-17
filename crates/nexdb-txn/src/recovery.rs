@@ -70,6 +70,9 @@ struct RecoveredTable {
     /// the entry lacks. Valid only if replay meets their `DropIndex` (a flush after the drop
     /// leaves the tree out); any left at the end of replay is corruption.
     missing_trees: Vec<(nexdb_core::IndexId, Timestamp)>,
+    /// Phase 23 (item 11): index trees the entry lists for indexes created after the
+    /// checkpoint (not in its catalog); replay must meet their `CreateIndex`.
+    uncreated_trees: Vec<nexdb_core::IndexId>,
 }
 
 impl RecoveredTable {
@@ -188,6 +191,7 @@ impl<'a> EngineReplay<'a> {
                     nexdb_log::manifest::TableComponent::FullState(_) => None,
                 },
                 missing_trees: Vec::new(),
+                uncreated_trees: Vec::new(),
             };
             for (def, created) in catalog.indexes.values() {
                 if def.table != id
@@ -215,15 +219,24 @@ impl<'a> EngineReplay<'a> {
             table.attach_pending(Some(replay_from.next()))?;
             // Phase 23 item 8: the tree of an index dropped at or below the checkpoint leaves
             // the table (the entry may still list it: the drop came after its last edit).
+            // Item 11 (found by the build crash points): an index the checkpoint's catalog
+            // does not list at all was created after the checkpoint, and an install at or
+            // above its `T0` named its tree: the tree stays (its flushed entries with it) for
+            // the replayed `CreateIndex`, which the end of replay requires.
             if let nexdb_log::manifest::TableComponent::Lsm(e) = component {
                 for (index, _) in e.index_states() {
                     let known = table.indexes.iter().any(|(ix, _)| ix.id == index)
                         || table.pending.iter().any(|(d, _, _)| d.id == index);
-                    if !known {
+                    if known {
+                        continue;
+                    }
+                    if catalog.indexes.contains_key(&index) {
                         table
                             .table
                             .sink
                             .index_dropped(index, plan.manifest.checkpoint_ts);
+                    } else {
+                        table.uncreated_trees.push(index);
                     }
                 }
             }
@@ -263,6 +276,15 @@ impl<'a> EngineReplay<'a> {
         // `replay_from` (an install at or above `T0` names every tree of the table), unless
         // the index was dropped since (replayed `DropIndex`).
         for (id, t) in &self.tables {
+            if let Some(index) = t.uncreated_trees.first() {
+                return Err(corrupted(
+                    &self.manifest,
+                    format!(
+                        "table {id}: the entry lists a tree of index {index}, which neither \
+                         the checkpoint's catalog nor the replayed log creates"
+                    ),
+                ));
+            }
             if let Some((index, created)) = t.missing_trees.first() {
                 return Err(corrupted(
                     &self.manifest,
@@ -389,6 +411,7 @@ impl ReplayTarget for EngineReplay<'_> {
             pending: Vec::new(),
             entry_indexes: None,
             missing_trees: Vec::new(),
+            uncreated_trees: Vec::new(),
         };
         self.tables.insert(def.id, table);
         Ok(())
@@ -415,6 +438,7 @@ impl ReplayTarget for EngineReplay<'_> {
         {
             table.missing_trees.push((def.id, ts));
         }
+        table.uncreated_trees.retain(|i| *i != def.id);
         table.table.sink.index_added(def, &table.def, ts)?;
         table
             .indexes

@@ -39,8 +39,12 @@ use nexdb_model::seed;
 /// 8 projections rebuilt at a derived-only patch. Phase 23 item 6b (32-byte run headers) moved
 /// them again: seeds 564–583 miss the `A + 1` path; 584 (the first of a `release-checked`
 /// search from 564) gives 7 recoveries at `A`, 1 at `A + 1`, 22 checkpoints, 448 flushes, 108
-/// compactions and 1 588 installed LSM components checked.
-const SEED_LSM: u64 = 584;
+/// compactions and 1 588 installed LSM components checked. Phase 23 item 11 (ordered indexes
+/// and index DDL in the driver) moved them again: seeds 584–596 miss a path; 597 (the first
+/// of a `release-checked` search from 584) gives 7 recoveries at `A`, 1 at `A + 1`, 23
+/// checkpoints, 782 flushes, 335 compactions, 2 708 installed LSM components checked, 6
+/// index creates and 6 drops.
+const SEED_LSM: u64 = 597;
 
 #[test]
 fn crash_loop_recovers_every_time() {
@@ -65,8 +69,11 @@ fn crash_loop_recovers_every_time() {
     // (release-checked search from 28). The code review of items 8c and 8d (a line patch picks
     // any inserted order) moved them again: seed 28 misses `A + 1`; seed 29 gives 7 at `A`, 1 at
     // `A + 1`, 12 checkpoints, 8 re-persists, 4 projections rebuilt at a derived-only patch
-    // (release-checked search from 28).
-    let stats = crash_loop(5_000, 8, 29);
+    // (release-checked search from 28). Phase 23 item 11 (ordered indexes and index DDL in the
+    // driver) moved them again: seeds 29–30 miss a path; seed 31 gives 7 at `A`, 1 at `A + 1`,
+    // 11 checkpoints, 8 re-persists, 17 index creates, 16 drops, 1 failed unique build
+    // (release-checked search from 29).
+    let stats = crash_loop(5_000, 8, 31);
     eprintln!("{stats:#?}");
     assert_eq!(stats.iterations, 8);
     assert!(stats.commits >= 50, "{stats:?}");
@@ -81,6 +88,7 @@ fn crash_loop_recovers_every_time() {
         "a recovery re-persisted (content checked): {stats:?}"
     );
     assert_phase_22_paths(&stats);
+    assert_phase_23_paths(&stats);
 }
 
 /// Phase 22 (code review of items 8c and 8d, M2): the driver's new paths ran on the pinned
@@ -96,6 +104,20 @@ fn assert_phase_22_paths(stats: &CrashStats) {
     assert!(
         stats.patch_rebuilds >= 1,
         "a projection was rebuilt at a derived-only patch: {stats:?}"
+    );
+}
+
+/// Phase 23 (item 11): the run-time index DDL ran (creates and drops during the run), and
+/// every recovery compared the ready ordered indexes with a fresh build (the setup's two at
+/// least).
+fn assert_phase_23_paths(stats: &CrashStats) {
+    assert!(
+        stats.index_creates > 0 && stats.index_drops > 0,
+        "index DDL during the run: {stats:?}"
+    );
+    assert!(
+        stats.ordered_checked >= 2 * stats.iterations,
+        "ordered indexes checked after every recovery: {stats:?}"
     );
 }
 
@@ -122,6 +144,7 @@ fn crash_loop_recovers_every_time_with_lsm() {
     assert!(stats.recoveries_loading >= 1, "{stats:?}");
     // Phase 22 item 8d: the composite-key `lines` table with patches survived every recovery.
     assert_phase_22_paths(&stats);
+    assert_phase_23_paths(&stats);
 }
 
 /// Phase 15 (code review of item 2a, finding 1): the crash loop with column-primary tables
@@ -154,32 +177,33 @@ struct Pinned {
     torn: bool,
 }
 
-/// Reference storage: seed 32 tears a group, loses an `Async` suffix, checkpoints (the code
-/// review of items 8c and 8d moved them: 32, 45, 58 of 0–60 qualify; Phase 22 item 8d, patches
-/// and the `lines` table, had pinned 3, item 2 24, Phase 21 item 4c 25).
+/// Reference storage: seed 19 tears a group, loses an `Async` suffix, checkpoints (Phase 23
+/// item 11, ordered indexes in the driver: the first of 0–19; the code review of items 8c and
+/// 8d had pinned 32, Phase 22 item 8d 3, item 2 24, Phase 21 item 4c 25).
 const PIN_REFERENCE: Pinned = Pinned {
-    seed: 32,
+    seed: 19,
     torn: true,
 };
-/// Reference storage, preallocated: seed 11 tears (inside the zeros' sectors), loses,
-/// checkpoints (code review of items 8c and 8d: 11, 19, 32, 36, 39 among the first of 0–60;
-/// item 8d had pinned 6, item 2 1, before it 18, and 0 before Phase 21 item 4c).
+/// Reference storage, preallocated: seed 5 tears (inside the zeros' sectors), loses,
+/// checkpoints (Phase 23 item 11: the first of 0–5; the code review of items 8c and 8d had
+/// pinned 11, item 8d 6, item 2 1, before it 18, and 0 before Phase 21 item 4c).
 const PIN_REFERENCE_PREALLOCATED: Pinned = Pinned {
-    seed: 11,
+    seed: 5,
     torn: true,
 };
-/// LSM storage: seed 72 tears a group, loses an `Async` suffix and checkpoints (Phase 23 item
-/// 6b, 32-byte run headers: 72, 99, 112, 138, 171 of 0–200; the code review of items 8c and 8d
-/// had pinned 31, item 8d 0, item 2 9, and seed 5 was pinned without a tear before it).
+/// LSM storage: seed 81 tears a group, loses an `Async` suffix and checkpoints (Phase 23 item
+/// 11, ordered indexes in the driver: the first of 0–81; item 6b had pinned 72, the code
+/// review of items 8c and 8d 31, item 8d 0, item 2 9, and seed 5 was pinned without a tear
+/// before it).
 const PIN_LSM: Pinned = Pinned {
-    seed: 72,
+    seed: 81,
     torn: true,
 };
-/// LSM storage, preallocated: seed 21 tears, loses, checkpoints (code review of items 8c and
-/// 8d: 21, 26, 83, 96 of 0–120; item 8d had pinned 8, item 2 18, before it 33, and 16 before
-/// Phase 21 item 4c).
+/// LSM storage, preallocated: seed 26 tears, loses, checkpoints (Phase 23 item 11: the first
+/// of 0–26; the code review of items 8c and 8d had pinned 21, item 8d 8, item 2 18, before it
+/// 33, and 16 before Phase 21 item 4c).
 const PIN_LSM_PREALLOCATED: Pinned = Pinned {
-    seed: 21,
+    seed: 26,
     torn: true,
 };
 
@@ -318,4 +342,48 @@ fn async_commit_then_checkpoint_then_crash_opens() {
             assert_eq!(recovered.begin().scan(t).unwrap().len(), 5);
         }
     }
+}
+
+/// Phase 23 item 11 (exit 9): a crash at every operation of an ordered-index build, unique
+/// (failing over duplicates) and not, on every storage: each recovery resumes the build to a
+/// ready index equal to a fresh build, or to the unique build's failure, and its orphan scan
+/// leaves no file outside the manifest. The halts land in every build step (observed
+/// 2026-11-17, debug, seed 23: scan 1 026, install 77, flag 1, validation 9, `IndexReady` 1;
+/// the reference storage's index is complete when added, so its builds have the flag,
+/// validation and `IndexReady` only, in memory but the commits).
+#[test]
+fn crashes_in_every_build_step() {
+    let mut halts = [0; 6];
+    let mut orphans_deleted = 0;
+    for storage in [
+        nexdb_txn::RowStorage::Reference,
+        nexdb_txn::RowStorage::Lsm,
+        nexdb_txn::RowStorage::Column,
+    ] {
+        for unique in [false, true] {
+            let stats = nexdb_bench::crash::build_crash_points(400, storage, unique, 1, 23);
+            eprintln!("{storage:?} unique {unique}: {stats:?}");
+            assert!(stats.crashes > 0, "{stats:?}");
+            if unique {
+                assert_eq!(stats.ready, 0, "{stats:?}");
+            } else {
+                assert_eq!(stats.failed, 0, "{stats:?}");
+            }
+            if storage.is_lsm() {
+                assert!(stats.resumed * 10 >= stats.crashes * 9, "{stats:?}");
+            }
+            for (h, n) in halts.iter_mut().zip(stats.halts) {
+                *h += n;
+            }
+            orphans_deleted += stats.orphans_deleted;
+        }
+    }
+    assert!(
+        halts[1..].iter().all(|n| *n > 0),
+        "halts per build step: {halts:?}"
+    );
+    assert!(
+        orphans_deleted > 0,
+        "recoveries deleted the crashed builds' spills"
+    );
 }
