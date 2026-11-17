@@ -578,3 +578,54 @@ fn a_backfilled_unique_index_resumes_at_the_flag() {
         assert!(violation(&tx.insert(t, row(9_000, None, 5)).unwrap_err()));
     }
 }
+
+/// Item 11 (found by the build crash points): an index created after the last checkpoint
+/// whose tree a flush then installed (the entry lists it, `replay_from` above `T0`, the
+/// checkpoint's catalog does not know the index) keeps its tree and flushed entries through
+/// recovery: the replayed `CreateIndex` finds it, and the resumed build equals a fresh build
+/// (before the fix the open dropped the tree as if dropped, and the re-persist met a run
+/// without a handle).
+#[test]
+fn a_tree_flushed_after_a_create_past_the_checkpoint_survives_recovery() {
+    for storage in [RowStorage::Lsm, RowStorage::Column] {
+        let vfs = SimVfs::new(8);
+        let e = Engine::create(Arc::new(vfs.clone()), config(storage)).unwrap();
+        let (t, _) = e.create_table(table()).unwrap();
+        let ids = load(&e, t, 300);
+        e.checkpoint_flushing().unwrap();
+        let (i, _) = e
+            .create_ordered_index("t_team", t, vec![TEAM], false)
+            .unwrap();
+        step_until(&e, i, |e| {
+            e.index_build_state(i)
+                .is_none_or(|s| s.phase >= 1 && s.pin_ts.is_some())
+        });
+        for (n, id) in ids.iter().take(40).enumerate() {
+            let mut tx = e.begin();
+            let team = i64::try_from(n).unwrap() % 3 + 100;
+            tx.update_columns(t, *id, &[(TEAM, Value::Int64(team))])
+                .unwrap();
+            tx.commit().unwrap();
+        }
+        while e.lsm_flush(t).unwrap() {}
+        let listed = nexdb_txn::testing::recovered_manifest(
+            &(Arc::new(vfs.crash(0)) as Arc<dyn nexdb_log::Vfs>),
+        )
+        .unwrap()
+        .manifest
+        .tables
+        .values()
+        .any(|c| match c {
+            nexdb_log::manifest::TableComponent::Lsm(entry) => entry.index_state(i).is_some(),
+            nexdb_log::manifest::TableComponent::FullState(_) => false,
+        });
+        assert!(
+            listed,
+            "{storage:?}: the durable entry lists the index's tree"
+        );
+        drop(e);
+        let e = Engine::open(Arc::new(vfs.crash(0)), config(storage)).unwrap();
+        e.wait_index_ready(i, WAIT).unwrap();
+        assert_fresh(&e, t, i);
+    }
+}

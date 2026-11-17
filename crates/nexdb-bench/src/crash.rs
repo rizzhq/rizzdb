@@ -27,6 +27,13 @@
 //! lines keyed by the commit's timestamp, or a patch of an earlier line. Every recovery checks
 //! `lines` by key order, point reads and a prefix range against the recovered prefix of those
 //! writes; a projection rebuilt at a patch in its derived-only replay (decision 10) is allowed.
+//!
+//! Phase 23 (item 11): the setup adds a non-unique ordered `items(category, value)` and a unique
+//! `lines(price)`, and a separate stream creates and drops a run-time ordered index (one of
+//! three, a unique build that fails among them) whose builds advance in `maintain()`. After
+//! every recovery each ready ordered index equals a fresh build of its recovered table.
+//! [`build_crash_points`] halts at every operation of one build (each build step), recovers and
+//! checks the resumed build and the orphan scan.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -106,6 +113,25 @@ pub struct CrashStats {
     pub line_inserts: usize,
     /// Phase 22: acknowledged `lines` patches.
     pub line_patches: usize,
+    /// Phase 23 (item 11): ordered-index creates and drops the driver committed during the
+    /// run (`DDL_NAME`), and unique builds that failed over duplicates.
+    pub index_creates: usize,
+    /// Phase 23: drops of the driver's run-time index.
+    pub index_drops: usize,
+    /// Phase 23: unique builds that ended in `UniqueViolation` (and dropped the index).
+    pub unique_build_failures: usize,
+    /// Phase 23: halts that hit a maintenance round while a build was in each step (0 start,
+    /// 1 scan with its chunk spills, 2 install with the merge, 3 flag, 4 validation, 5
+    /// `IndexReady`), counted once per building index.
+    pub build_halts: [usize; 6],
+    /// Phase 23: builds a recovery found unfinished (resumed by `start_index_builds`).
+    pub builds_resumed: usize,
+    /// Phase 23: side inserts refused by a building unique `side(v)` (`UniqueViolation`).
+    pub unique_refusals: usize,
+    /// Phase 23: ready ordered indexes checked against a fresh build after recoveries.
+    pub ordered_checked: usize,
+    /// Phase 23: entries of those indexes checked.
+    pub ordered_entries_checked: usize,
 }
 
 /// Shadow states at the `written_at` of persisted files the validator's history no longer
@@ -281,6 +307,8 @@ fn crash_config(storage: RowStorage, preallocate: bool) -> EngineConfig {
         // After the halt every help step fails (`Io`) and is waited out until the timeout:
         // keep it short (a `WriteStalled` ends the run like a failed commit).
         stall_timeout: Duration::from_secs(1),
+        // Phase 23: a small sort buffer, so builds over `items` spill chunks.
+        backfill_buffer_bytes: 4 << 10,
         // Not `default()`: the tuned seeds stay valid under `NEXDB_LSM_TINY=1`.
         ..LsmConfig::standard()
     };
@@ -517,6 +545,137 @@ fn check_lines(
     want.len()
 }
 
+/// Phase 23 (item 11): the name of the driver's run-time ordered index (created and dropped
+/// during the run on one of [`DDL_TARGETS`]).
+const DDL_NAME: &str = "run_time";
+
+/// Phase 23: the run-time index's choices: the table (0 `items`, 1 `side`, 2 `lines`), its
+/// columns and uniqueness. A unique `lines(order, price)` always holds (prices never
+/// repeat); a unique `side(v)` fails its build once two side rows share `v` (the key modulo
+/// 7): the failure path of a unique build in the loop.
+const DDL_TARGETS: [(u8, &[u16], bool); 3] =
+    [(0, &[2], false), (2, &[0, 2], true), (1, &[1], true)];
+
+/// Phase 23: the ordered indexes of the setup: a non-unique `items(category, value)` (with
+/// NULL values) and a unique `lines(price)` (prices of inserts and patches never repeat).
+fn setup_ordered_indexes(engine: &Engine, lines: nexdb_core::TableId) -> Vec<nexdb_core::IndexId> {
+    use nexdb_core::ColumnId;
+    let wait = Duration::from_secs(600);
+    let mut ids = Vec::new();
+    for (name, table, columns, unique) in [
+        (
+            "items_cv",
+            ITEMS,
+            vec![ColumnId::new(1), ColumnId::new(2)],
+            false,
+        ),
+        ("lines_price", lines, vec![ColumnId::new(2)], true),
+    ] {
+        let (i, _) = engine
+            .create_ordered_index(name, table, columns, unique)
+            .expect("ordered index");
+        engine
+            .wait_index_ready(i, wait)
+            .expect("ordered index built");
+        ids.push(i);
+    }
+    ids
+}
+
+/// Phase 23: the run-time index after a recovery (its create may have had an unknown
+/// outcome, its unique build may have failed): the live index named [`DDL_NAME`], if any.
+fn find_run_time_index(
+    engine: &Engine,
+    tables: &[nexdb_core::TableId],
+) -> Option<nexdb_core::IndexId> {
+    let tx = engine.begin_read_only();
+    tables
+        .iter()
+        .flat_map(|t| tx.indexes_of(*t))
+        .find(|d| d.name == DDL_NAME)
+        .map(|d| d.id)
+}
+
+/// Phase 23 (spec "Crash loop"): every ordered index of `tables` ready at the current
+/// snapshot equals a fresh build of its table: the multiset of `(tuple, RowId)` entries
+/// (NULL components included), and no repeated non-NULL tuple in a unique index. Returns the
+/// indexes and entries checked.
+fn check_ordered_indexes(engine: &Engine, tables: &[nexdb_core::TableId]) -> (usize, usize) {
+    let tx = engine.begin_read_only();
+    let (mut indexes, mut entries) = (0, 0);
+    for &t in tables {
+        let rows = tx.scan(t).expect("scan");
+        for def in tx.indexes_of(t) {
+            let nexdb_core::IndexKind::Ordered { columns, unique } = &def.kind else {
+                continue;
+            };
+            if !tx.index_readable(def.id) {
+                continue;
+            }
+            let mut want: Vec<(Vec<Value>, nexdb_core::RowId)> = rows
+                .iter()
+                .map(|(id, row)| {
+                    let tuple = columns
+                        .iter()
+                        .map(|c| row.values()[c.index()].clone())
+                        .collect();
+                    (tuple, *id)
+                })
+                .collect();
+            want.sort();
+            let mut got = tx
+                .index_entries(def.id, &nexdb_core::KeyRange::all(), None)
+                .unwrap_or_else(|e| panic!("entries of {}: {e:?}", def.name));
+            got.sort();
+            assert_eq!(got, want, "index {} equals a fresh build", def.name);
+            if *unique {
+                let tuples: Vec<_> = got
+                    .iter()
+                    .filter(|(t, _)| !t.iter().any(|v| matches!(v, Value::Null)))
+                    .map(|(t, _)| t)
+                    .collect();
+                assert!(
+                    tuples.windows(2).all(|w| w[0] != w[1]),
+                    "unique index {} holds a repeated tuple",
+                    def.name
+                );
+            }
+            indexes += 1;
+            entries += got.len();
+        }
+    }
+    (indexes, entries)
+}
+
+/// Phase 23: the commits that are not the driver's (index DDL, a build's `IndexReady`, the
+/// drop of a failed unique build) up to `visible_ts`, as commits that change no row, so the
+/// prefix bookkeeping stays dense.
+fn catch_up(
+    engine: &Engine,
+    acknowledged: &mut Timestamp,
+    unsynced: &mut Unsynced,
+    contents: &mut Contents,
+) {
+    let visible = engine.visible_ts();
+    while *acknowledged < visible {
+        *acknowledged = acknowledged.next();
+        unsynced.0.push(Commit {
+            ts: *acknowledged,
+            changes: Vec::new(),
+        });
+    }
+    unsynced.fold(contents, engine.durable_ts());
+}
+
+/// Phase 23: the steps of the builds in progress among `ids`
+/// (`EngineInner::index_build_state`).
+fn build_phases(engine: &Engine, ids: impl IntoIterator<Item = nexdb_core::IndexId>) -> Vec<u8> {
+    ids.into_iter()
+        .filter_map(|i| engine.index_build_state(i))
+        .map(|s| s.phase)
+        .collect()
+}
+
 /// What the checkpoint hook committed while a checkpoint read its chunks.
 #[derive(Default)]
 struct Interleaved {
@@ -733,6 +892,12 @@ pub fn crash_loop_durability(
     }
     let side_tables = setup_side_tables(&engine);
     let (lines, _) = engine.create_table(lines_table()).expect("lines table");
+    // Phase 23 (item 11): two ordered indexes from the setup, and a run-time one created and
+    // dropped by a separate stream (so the driver's other choices stay as they were).
+    let ordered = setup_ordered_indexes(&engine, lines);
+    let ddl_tables = [ITEMS, side_tables.side, lines];
+    let mut ddl_rng = ChaCha8Rng::seed_from_u64(seed ^ 0x23_1dc0_ffee);
+    let mut run_time: Option<nexdb_core::IndexId> = None;
     // Phase 22: separate streams decide patches of `items` and the `lines` writes, so the
     // driver's other choices stay as they were.
     let mut patch_rng = ChaCha8Rng::seed_from_u64(seed ^ 0x22_0bad_cafe);
@@ -759,7 +924,70 @@ pub fn crash_loop_durability(
         let mut unsynced = Unsynced::default();
         'run: loop {
             if rng.random_bool(0.05) {
+                // Phase 23: a halt inside this round hits the builds in their current steps.
+                let phases = build_phases(&engine, ordered.iter().copied().chain(run_time));
+                let halted = vfs.halted();
                 engine.maintain();
+                if !halted && vfs.halted() {
+                    for p in phases {
+                        stats.build_halts[usize::from(p)] += 1;
+                    }
+                }
+                // A build's `IndexReady`, or the drop of a failed unique build, committed.
+                catch_up(&engine, &mut acknowledged, &mut unsynced, &mut contents);
+                if vfs.halted() {
+                    // Such a commit may have been in flight: it changes no row.
+                    in_flight = Some(Commit {
+                        ts: acknowledged.next(),
+                        changes: Vec::new(),
+                    });
+                    break 'run;
+                }
+            }
+            if ddl_rng.random_bool(0.01) && !engine.poisoned() {
+                // A unique build that failed dropped its index.
+                let live = find_run_time_index(&engine, &ddl_tables);
+                if run_time.is_some() && live.is_none() {
+                    stats.unique_build_failures += 1;
+                }
+                run_time = live;
+                let ddl = match run_time {
+                    Some(i) => engine.drop_index(i).map(|_| {
+                        run_time = None;
+                        stats.index_drops += 1;
+                    }),
+                    None => {
+                        let (table, columns, unique) =
+                            DDL_TARGETS[ddl_rng.random_range(0..DDL_TARGETS.len())];
+                        engine
+                            .create_ordered_index(
+                                DDL_NAME,
+                                ddl_tables[usize::from(table)],
+                                columns
+                                    .iter()
+                                    .map(|c| nexdb_core::ColumnId::new(*c))
+                                    .collect(),
+                                unique,
+                            )
+                            .map(|(i, _)| {
+                                run_time = Some(i);
+                                stats.index_creates += 1;
+                            })
+                    }
+                };
+                match ddl {
+                    Ok(()) => catch_up(&engine, &mut acknowledged, &mut unsynced, &mut contents),
+                    Err(Error::CommitOutcomeUnknown) => {
+                        stats.unknown_outcomes += 1;
+                        in_flight = Some(Commit {
+                            ts: acknowledged.next(),
+                            changes: Vec::new(),
+                        });
+                        break 'run;
+                    }
+                    Err(Error::Io { .. } | Error::Poisoned) if vfs.halted() => break 'run,
+                    Err(e) => panic!("index DDL: {e:?}"),
+                }
             }
             if lsm && rng.random_bool(0.02) {
                 engine.maintain_storage();
@@ -901,12 +1129,18 @@ pub fn crash_loop_durability(
             }
             // Phase 21: a multi-table transaction (single driver: the commit's timestamp is
             // the next one).
-            let side_key = side_rng
+            let mut side_key = side_rng
                 .random_bool(0.3)
                 .then(|| i64::try_from(acknowledged.next().get()).expect("timestamp fits i64"));
             if let Some(k) = side_key {
                 match tx.insert(side_tables.side, side_row(k)) {
                     Ok(_) => {}
+                    // Phase 23: a run-time unique `side(v)` (building, before its validation
+                    // fails it) refuses a repeated `v`; the transaction goes on without it.
+                    Err(Error::UniqueViolation { .. }) => {
+                        side_key = None;
+                        stats.unique_refusals += 1;
+                    }
                     Err(Error::Io { .. }) if vfs.halted() => break 'run,
                     Err(e) => panic!("side insert: {e:?}"),
                 }
@@ -1144,6 +1378,21 @@ pub fn crash_loop_durability(
         check_side_tables(&engine, side_tables, &side_keys);
         line_writes.retain(|ts, _| *ts <= recovered_key);
         stats.lines_checked += check_lines(&engine, lines, &line_writes);
+        // Phase 23: the run-time index as recovered (an unknown create outcome, a failed
+        // unique build); every ready ordered index equals a fresh build of its table, and the
+        // setup's two are ready.
+        run_time = find_run_time_index(&engine, &ddl_tables);
+        stats.builds_resumed +=
+            build_phases(&engine, ordered.iter().copied().chain(run_time)).len();
+        let (n, entries) = check_ordered_indexes(&engine, &ddl_tables);
+        assert!(
+            ordered
+                .iter()
+                .all(|i| engine.begin_read_only().index_readable(*i)),
+            "the setup's ordered indexes are ready after recovery"
+        );
+        stats.ordered_checked += n;
+        stats.ordered_entries_checked += entries;
         stats.iterations += 1;
     }
     stats
@@ -1363,4 +1612,226 @@ pub fn recovery_loaded_vs_rebuilt(
         rebuilt,
         ratio,
     }
+}
+
+/// Outcomes of [`build_crash_points`].
+#[derive(Debug, Default)]
+pub struct BuildCrashStats {
+    /// Crash points run (halts inside a build).
+    pub crashes: usize,
+    /// Halts per build step at the step that ran into them (0 start, 1 scan with its chunk
+    /// spills, 2 install with the merge of the spills, 3 flag, 4 validation, 5 `IndexReady`).
+    pub halts: [usize; 6],
+    /// Recoveries that found the index still building (resumed by the recovery).
+    pub resumed: usize,
+    /// Recoveries after which the index was ready (and equal to a fresh build).
+    pub ready: usize,
+    /// Recoveries after which the unique build failed over the duplicates (and dropped).
+    pub failed: usize,
+    /// Commits interleaved with the build steps.
+    pub commits: usize,
+    /// Operations of one uninterrupted build (the sweep's range).
+    pub build_ops: u64,
+    /// Recoveries that re-persisted, after which no file outside the manifest was left (the
+    /// orphan scan deleted the crashed build's spills).
+    pub orphan_scans_checked: usize,
+    /// Files those recoveries' orphan scans deleted (spills and uninstalled runs).
+    pub orphans_deleted: usize,
+}
+
+/// Phase 23 (item 11, spec "Crash loop": crash points in every build step): from one
+/// fixture (`rows` loaded `items`, checkpointed), each run creates an ordered index (a
+/// non-unique `items(category, value)`, or with `unique` a unique `items(value)`, which fails
+/// over the fixture's duplicates), halts the file system after `k` more operations while it
+/// steps the build (with a commit changing an indexed row between steps), crashes, recovers
+/// and waits for the build: the index must be ready and equal a fresh build of the recovered
+/// table, or (unique) have failed with `UniqueViolation` and be dropped. `k` sweeps the
+/// operations of one uninterrupted build in steps of `stride`.
+///
+/// # Panics
+///
+/// On any recovery or content divergence.
+pub fn build_crash_points(
+    rows: i64,
+    storage: RowStorage,
+    unique: bool,
+    stride: u64,
+    seed: u64,
+) -> BuildCrashStats {
+    use nexdb_core::ColumnId;
+    let config = || {
+        let mut c = crash_config(storage, false);
+        // Several scan chunks and spills even for a small table.
+        c.test.work_batch = 16;
+        c.lsm.backfill_buffer_bytes = 1 << 10;
+        c
+    };
+    let fixture = SimVfs::new(seed);
+    {
+        let engine = Engine::create(Arc::new(fixture.clone()), config()).expect("create");
+        engine
+            .create_table(crate::data::items_table())
+            .expect("table");
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        let zipf = Zipf::default();
+        crate::data::load(&engine, &mut rng, &zipf, rows, 100).expect("load");
+        if unique {
+            // Two rows sharing a value, so the unique build fails in its validation.
+            let mut tx = engine.begin();
+            let (rid, old) = tx
+                .get_by_pk(ITEMS, &[Value::Int64(1)])
+                .expect("read")
+                .expect("row 1");
+            let mut values = old.values().to_vec();
+            values[2] = Value::Int64(-1);
+            tx.update(ITEMS, rid, nexdb_core::Row::new(values))
+                .expect("update");
+            let (rid, old) = tx
+                .get_by_pk(ITEMS, &[Value::Int64(2)])
+                .expect("read")
+                .expect("row 2");
+            let mut values = old.values().to_vec();
+            values[2] = Value::Int64(-1);
+            tx.update(ITEMS, rid, nexdb_core::Row::new(values))
+                .expect("update");
+            tx.commit().expect("commit");
+        }
+        engine.checkpoint_flushing().expect("checkpoint");
+    }
+    let fixture = fixture.crash(0);
+    let columns = if unique {
+        vec![ColumnId::new(2)]
+    } else {
+        vec![ColumnId::new(1), ColumnId::new(2)]
+    };
+    let wait = Duration::from_secs(120);
+    let mut stats = BuildCrashStats::default();
+    let mut k = 0;
+    loop {
+        k += stride;
+        let vfs = fixture.crash(0);
+        let engine = Engine::open(Arc::new(vfs.clone()), config()).expect("open fixture");
+        let mut rng = ChaCha8Rng::seed_from_u64(seed ^ k);
+        let start = vfs.ops();
+        // `k = 0` would halt the create: the sweep starts in the build.
+        let (i, _) = engine
+            .create_ordered_index("crash_build", ITEMS, columns.clone(), unique)
+            .expect("create");
+        vfs.halt_after(k);
+        let mut halted_in = None;
+        let mut last = None;
+        loop {
+            let phase = engine.index_build_state(i).map(|s| s.phase);
+            last = phase.or(last);
+            let step = engine.build_step(i);
+            if vfs.halted() {
+                halted_in = phase;
+                break;
+            }
+            if step == nexdb_txn::Step::Done || phase.is_none() {
+                break;
+            }
+            if storage.is_lsm() && rng.random_bool(0.2) {
+                engine.maintain_storage();
+            }
+            if rng.random_bool(0.5) {
+                let key = rng.random_range(3..rows);
+                let mut tx = engine.begin();
+                let Ok(Some((rid, old))) = tx.get_by_pk(ITEMS, &[Value::Int64(key)]) else {
+                    break;
+                };
+                let mut values = old.values().to_vec();
+                values[1] = Value::text(&format!("c{}", rng.random_range(0..5)));
+                values[2] = Value::Int64(1_000_000 + rng.random_range(0..1_000_000));
+                // A rare repeated value under a unique index is refused: skip the commit.
+                if tx.update(ITEMS, rid, nexdb_core::Row::new(values)).is_err() {
+                    continue;
+                }
+                match tx.commit() {
+                    Ok(_) => stats.commits += 1,
+                    Err(_) if vfs.halted() => break,
+                    Err(e) => panic!("commit: {e:?}"),
+                }
+            }
+            if vfs.halted() {
+                halted_in = engine.index_build_state(i).map(|s| s.phase);
+                break;
+            }
+        }
+        if vfs.halted() {
+            // A commit's read or write ran into the halt between two steps.
+            halted_in = halted_in.or(last);
+        }
+        let used = vfs.ops() - start;
+        let Some(phase) = halted_in else {
+            // The build ended within `k` operations: the sweep is complete.
+            stats.build_ops = used;
+            break;
+        };
+        stats.halts[usize::from(phase)] += 1;
+        stats.crashes += 1;
+        drop(engine);
+        let recovered = vfs.crash(rng.random());
+        let engine = Engine::open(Arc::new(recovered.clone()), config()).expect("recover");
+        if engine.recovery_report().checkpointed {
+            // The re-persist's orphan scan deleted the build's temporary (spill) and
+            // uninstalled runs: every id-named file on disk is the manifest's, or one the
+            // recovery reports it left (newer than the chosen manifest, or orphans kept
+            // because a newer manifest exists) for a later recovery.
+            let (m, _) = recovered_entries(&recovered);
+            let referenced: BTreeSet<String> = m
+                .manifest
+                .files()
+                .map(|(kind, f)| file_name(f.id, kind))
+                .collect();
+            let stray: Vec<String> = recovered
+                .list()
+                .expect("list")
+                .into_iter()
+                .filter(|n| {
+                    let report = engine.recovery_report();
+                    nexdb_log::files::parse_file_name(n).is_some()
+                        && !referenced.contains(n)
+                        && !report.newer_files.contains(n)
+                        && !report.orphans_kept.contains(n)
+                })
+                .collect();
+            assert!(
+                stray.is_empty(),
+                "files left after recovery at k = {k}: {stray:?}"
+            );
+            stats.orphan_scans_checked += 1;
+            stats.orphans_deleted += engine.recovery_report().orphans_deleted.len();
+        }
+        let tx = engine.begin_read_only();
+        let listed = tx.indexes_of(ITEMS).iter().any(|d| d.id == i);
+        drop(tx);
+        if !listed {
+            // The create itself was not durable (its `CreateIndex` lost with the halt).
+            continue;
+        }
+        if engine.index_build_state(i).is_some() {
+            stats.resumed += 1;
+        }
+        match engine.wait_index_ready(i, wait) {
+            Ok(_) => {
+                stats.ready += 1;
+                let (n, _) = check_ordered_indexes(&engine, &[ITEMS]);
+                assert_eq!(n, 1, "the recovered index is checked");
+            }
+            Err(Error::UniqueViolation { .. }) if unique => {
+                stats.failed += 1;
+                assert!(
+                    !engine
+                        .begin_read_only()
+                        .indexes_of(ITEMS)
+                        .iter()
+                        .any(|d| d.id == i),
+                    "a failed unique build is dropped"
+                );
+            }
+            Err(e) => panic!("build after recovery at k = {k}: {e:?}"),
+        }
+    }
+    stats
 }
