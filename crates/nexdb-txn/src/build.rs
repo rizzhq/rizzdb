@@ -251,6 +251,18 @@ impl EngineInner {
                 }
             }
             Err(Error::Poisoned) => Step::Done,
+            Err(e) if !retryable(&e) => {
+                // Review of 6b/7a (4): a permanent error ends the build; `wait_index_ready`
+                // returns it. The index stays `Building` until it is dropped.
+                let files = std::mem::take(&mut job.files);
+                if let Some(lsm) = self.storage_of(job.table) {
+                    lsm.retire_files(&files);
+                }
+                drop(job);
+                self.record_build_failure(i, e);
+                self.end_build(i);
+                Step::Done
+            }
             Err(_) => {
                 // Restart the whole build after the backoff (ADR 0030 consequences).
                 let files = std::mem::take(&mut job.files);
@@ -264,6 +276,15 @@ impl EngineInner {
                 Step::Idle
             }
         }
+    }
+
+    /// Records the failure of index `i`'s build for `wait_index_ready` and wakes its waiters.
+    pub(crate) fn record_build_failure(&self, i: IndexId, e: Error) {
+        self.build_failures
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(i, e);
+        self.lsm_env.progress.bump();
     }
 
     /// Advances `job` by one step.
@@ -368,6 +389,9 @@ impl EngineInner {
                         &self.manifest,
                         &mut job.files,
                     )?;
+                    drop(it);
+                    // The temporary runs are retired here once (the merge's handles have no
+                    // retire hook; review of 6b/7a, 5).
                     let temporary: Vec<FileId> = spills.iter().map(|r| r.file.id).collect();
                     job.files.retain(|f| !temporary.contains(f));
                     lsm.retire_files(&temporary);
@@ -380,7 +404,16 @@ impl EngineInner {
                 let lsm = storage.ok_or_else(|| Error::Unsupported {
                     message: "a backfill of a storage without index trees".to_owned(),
                 })?;
-                if lsm.install_backfill(job.index, job.t0, &runs, &self.manifest)? {
+                let installed = match lsm.install_backfill(job.index, job.t0, &runs, &self.manifest)
+                {
+                    Ok(installed) => installed,
+                    Err(e) => {
+                        // `install_backfill` retired the runs (review of 6b/7a, 5).
+                        job.files.clear();
+                        return Err(e);
+                    }
+                };
+                if installed {
                     // The runs are the manifest's now.
                     job.files.clear();
                     job.failures = 0;
@@ -490,9 +523,23 @@ impl EngineInner {
                     coverage: None,
                 });
             }
+            // Review of 6b/7a (3): sleep on the progress generation (bumped by builds, drops
+            // and `IndexReady`) instead of spinning.
+            let seen = self.lsm_env.progress.generation();
             if self.background.load(Ordering::Acquire) || self.build_step(i) == Step::Idle {
-                std::thread::yield_now();
+                self.lsm_env
+                    .progress
+                    .wait_unchanged(seen, std::time::Duration::from_millis(10));
             }
         }
     }
+}
+
+/// Whether a build step's error is transient (the build restarts after the backoff); any
+/// other error ends the build (review of 6b/7a, 4).
+fn retryable(e: &Error) -> bool {
+    matches!(
+        e,
+        Error::Io { .. } | Error::SnapshotTooOld { .. } | Error::WriteStalled { .. }
+    )
 }

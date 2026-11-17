@@ -496,6 +496,9 @@ impl Levels {
     }
 }
 
+/// The trees every version lists first, in order ([`Tree::PRIMARY`]: rows, then keys).
+pub const PRIMARY_TREES: usize = Tree::PRIMARY.len();
+
 /// The runs of a table's trees: what a reader's root names besides the memtables. Phase 23
 /// item 6a: a list of trees, the row tree first and the primary-key tree second (both always
 /// present), each tree at most once; flush, compaction and install iterate it.
@@ -532,7 +535,9 @@ impl Version {
     /// table, and no tree is listed twice.
     pub fn from_trees(trees: Vec<Levels>) -> Self {
         assert!(
-            trees.len() >= 2 && trees[0].tree() == Tree::Rows && trees[1].tree() == Tree::Keys,
+            trees.len() >= PRIMARY_TREES
+                && trees[0].tree() == Tree::Rows
+                && trees[1].tree() == Tree::Keys,
             "the row tree and the key tree first"
         );
         assert!(
@@ -553,6 +558,12 @@ impl Version {
     #[inline]
     pub fn trees(&self) -> &[Levels] {
         &self.trees
+    }
+
+    /// Phase 23: the ordered-index trees (every tree after the primary ones), by id.
+    #[inline]
+    pub fn index_trees(&self) -> &[Levels] {
+        &self.trees[PRIMARY_TREES..]
     }
 
     /// The tree `tree`, if the table has it.
@@ -586,7 +597,7 @@ impl Version {
             Some(t) => *t = levels,
             None => {
                 v.trees.push(levels);
-                v.trees[2..].sort_by_key(Levels::tree);
+                v.trees[PRIMARY_TREES..].sort_by_key(Levels::tree);
             }
         }
         v
@@ -604,7 +615,7 @@ impl Version {
             .collect();
         if !missing.is_empty() {
             self.trees.extend(missing);
-            self.trees[2..].sort_by_key(Levels::tree);
+            self.trees[PRIMARY_TREES..].sort_by_key(Levels::tree);
         }
         self
     }
@@ -616,7 +627,7 @@ impl Version {
         let mut i = 0;
         self.trees.retain(|t| {
             i += 1;
-            i <= 2 || keep(t.tree())
+            i <= PRIMARY_TREES || keep(t.tree())
         });
         self
     }

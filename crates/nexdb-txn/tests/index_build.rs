@@ -332,3 +332,87 @@ fn commits_proceed_during_a_held_backfill() {
         assert_fresh(&e, t, i);
     }
 }
+
+/// Review of 6b/7a (1): a create whose `CreateIndex` append fails (`TransactionTooLarge`)
+/// leaves no tree behind on LSM storage, so the next create (which gets the same id) builds
+/// the index instead of taking the orphan's `Backfilled` state.
+#[test]
+fn a_failed_create_leaves_no_tree() {
+    for storage in [RowStorage::Lsm, RowStorage::Column] {
+        let e = Engine::create(Arc::new(SimVfs::new(6)), config(storage)).unwrap();
+        let (t, _) = e.create_table(table()).unwrap();
+        let huge = "x".repeat(nexdb_log::wal::MAX_RECORD + 1);
+        assert!(matches!(
+            e.create_ordered_index_empty(&huge, t, vec![TEAM], false),
+            Err(Error::TransactionTooLarge { .. })
+        ));
+        assert_eq!(e.lsm_status(t).unwrap().index_trees, 0);
+        load(&e, t, 300);
+        e.checkpoint_flushing().unwrap();
+        let (i, _) = e
+            .create_ordered_index("t_team", t, vec![TEAM], false)
+            .unwrap();
+        e.wait_index_ready(i, WAIT).unwrap();
+        assert_fresh(&e, t, i);
+    }
+}
+
+/// Review of 6b/7a: `DROP COLUMN` of a column an index in `Building` uses is refused
+/// (`ColumnInUse`, in the drained section), so no drop lands between `T0` and the scan.
+#[test]
+fn a_building_index_keeps_its_columns() {
+    for storage in STORAGES {
+        let e = Engine::create(Arc::new(SimVfs::new(7)), config(storage)).unwrap();
+        let (t, _) = e.create_table(table()).unwrap();
+        load(&e, t, 100);
+        let (i, _) = e
+            .create_ordered_index("t_team", t, vec![TEAM], false)
+            .unwrap();
+        assert!(matches!(
+            e.drop_column(t, TEAM),
+            Err(Error::ColumnInUse { .. })
+        ));
+        e.wait_index_ready(i, WAIT).unwrap();
+        assert_fresh(&e, t, i);
+    }
+}
+
+/// Review of 6b/7a (2): a replayed `CreateIndex` at or below the LSM entry's `replay_from`
+/// (a flush installed after it, so the entry must list the tree) whose tree the entry lacks
+/// is refused at open (the manifest is corrupt), not an empty tree that loses the flushed entries.
+#[test]
+fn an_entry_missing_a_replayed_index_tree_is_corrupt() {
+    use nexdb_log::Vfs;
+    use nexdb_log::checkpoint::{manifest_name, newest_valid_manifest};
+    use nexdb_log::manifest::{AnyManifest, TableComponent};
+    let vfs = SimVfs::new(8);
+    let e = Engine::create(Arc::new(vfs.clone()), config(RowStorage::Lsm)).unwrap();
+    let (t, _) = e.create_table(table()).unwrap();
+    e.checkpoint().unwrap();
+    // `T0` above the checkpoint; a flush install raises the entry's `replay_from` past it.
+    e.create_ordered_index_empty("t_team", t, vec![TEAM], false)
+        .unwrap();
+    load(&e, t, 50);
+    e.lsm_freeze(t).unwrap();
+    while e.lsm_flush(t).unwrap() {}
+    drop(e);
+    // A manifest whose entry lost the index tree.
+    let names = vfs.list().unwrap();
+    let AnyManifest::V2(mut m) = newest_valid_manifest(&vfs, &names).unwrap().unwrap();
+    let Some(TableComponent::Lsm(entry)) = m.tables.get_mut(&t) else {
+        panic!("an LSM entry")
+    };
+    assert_eq!(entry.indexes.len(), 1, "the flush named the tree");
+    entry.indexes.clear();
+    m.n += 1;
+    let bytes = m.encode().unwrap();
+    let mut f = vfs.create(&manifest_name(m.n)).unwrap();
+    f.append(&bytes).unwrap();
+    f.sync().unwrap();
+    vfs.sync_dir().unwrap();
+    let err = Engine::open(Arc::new(vfs.clone()), config(RowStorage::Lsm)).unwrap_err();
+    assert!(
+        matches!(err, Error::CheckpointCorrupted { ref reason, .. } if reason.contains("has no tree")),
+        "{err:?}"
+    );
+}

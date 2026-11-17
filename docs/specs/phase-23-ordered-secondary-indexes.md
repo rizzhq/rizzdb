@@ -1100,6 +1100,13 @@ flag; 8: drops) lands its recovery rule and test in the same item (review round 
 | 6a | review (L1, low) | No check that replay kept the superseded rows of a table with indexes | Debug assertion in `EngineReplay::apply` (commit `phase-23/review-6a`) |
 | 6a | review (L2, low) | `check_index_deltas` compared vectors in order | Both sorted by index first (commit `phase-23/review-6a`) |
 | 6a | review (L3, low) | Two trees still fixed: `LsmStatus` fields, `LsmEntry::empty`/`trees`/`tree_mut`, the creating entry's `expect`, `trees()` read before the manifest lock | Item 6b (index trees) |
+| 6b, 7a | review of 364a978 and 28407f6 (1, must-fix) | A failed create's undo (`index_dropped`) was the default no-op on LSM: the orphan tree, key log and state stayed, and the next create (same id) took the orphan's `Backfilled` state and skipped the backfill | Item 8's real LSM `index_dropped` undoes it; regression test `a_failed_create_leaves_no_tree` (`TransactionTooLarge` from a 16 MiB name) (commit `phase-23/review-6b-7a`) |
+| 6b, 7a | review (2) | A replayed `CreateIndex` with `T0 ≤ replay_from` whose tree the LSM entry lacks got an empty tree | Refused at open (`RecoveredTable::entry_indexes`); test `an_entry_missing_a_replayed_index_tree_is_corrupt` with a rewritten manifest (commit `phase-23/review-6b-7a`) |
+| 6b, 7a | review (3) | `wait_index_ready` spun on `yield_now` | Sleeps on the storage progress generation, bumped by `IndexReady`, drops and build failures (commit `phase-23/review-6b-7a`) |
+| 6b, 7a | review (4) | Every build error was retried forever; `build_failures` was never filled | Only `Io`, `SnapshotTooOld` and `WriteStalled` retry; any other error ends the build and `wait_index_ready` returns it (no test: no permanent error can be injected without a fault hook; the index stays `Building` until dropped) (commit `phase-23/review-6b-7a`) |
+| 6b, 7a | review (5) | Backfill files retired twice (spill handles' retire hook plus `retire_files`; install errors plus the builder's) | The merge opens spills without the retire hook; `install_backfill` retires its runs on every error and the builder forgets them (commit `phase-23/review-6b-7a`) |
+| 6b, 7a | review (6, 7) | A misplaced doc comment; magic `2..` slices | Moved; `nexdb_lsm::version::PRIMARY_TREES` and `Version::index_trees` (commit `phase-23/review-6b-7a`) |
+| 6b, 7a | review (question) | Can `DROP COLUMN` of an indexed column land between `T0` and the scan? | No: `ColumnInUse` counts every index not dropped, `Building` ones included, in the drained section; test `a_building_index_keeps_its_columns` (commit `phase-23/review-6b-7a`) |
 
 ## Retro
 

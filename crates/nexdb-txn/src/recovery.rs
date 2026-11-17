@@ -64,6 +64,8 @@ struct RecoveredTable {
     /// replayed record of the table above it, else at the end of replay), so the storage
     /// builds it from the table's state at `T0`.
     pending: Vec<(nexdb_core::IndexDef, TableDef, Timestamp)>,
+    /// Phase 23: the index trees an LSM table's manifest entry lists (`None`: no LSM entry).
+    entry_indexes: Option<Vec<nexdb_core::IndexId>>,
 }
 
 impl RecoveredTable {
@@ -175,6 +177,12 @@ impl<'a> EngineReplay<'a> {
                 table: authority,
                 indexes: Vec::new(),
                 pending: Vec::new(),
+                entry_indexes: match component {
+                    nexdb_log::manifest::TableComponent::Lsm(e) => {
+                        Some(e.index_states().into_iter().map(|(i, _)| i).collect())
+                    }
+                    nexdb_log::manifest::TableComponent::FullState(_) => None,
+                },
             };
             for (def, created) in catalog.indexes.values() {
                 if def.table != id
@@ -364,6 +372,7 @@ impl ReplayTarget for EngineReplay<'_> {
             table: authority,
             indexes: Vec::new(),
             pending: Vec::new(),
+            entry_indexes: None,
         };
         self.tables.insert(def.id, table);
         Ok(())
@@ -378,6 +387,24 @@ impl ReplayTarget for EngineReplay<'_> {
                 format!("replayed CreateIndex for unknown table {}", def.table),
             )
         })?;
+        // Review of 6b/7a (2): an install at or above `T0` named every tree of the table, so
+        // an LSM entry with `replay_from ≥ T0` that lacks the index's tree is corrupt (an
+        // empty tree would lose the flushed entries).
+        if ts <= table.replay_from
+            && table
+                .entry_indexes
+                .as_ref()
+                .is_some_and(|listed| !listed.contains(&def.id))
+        {
+            return Err(corrupted(
+                &manifest,
+                format!(
+                    "table {}: index {} created at {ts}, at or below replay_from {}, has no \
+                     tree in the entry",
+                    def.table, def.id, table.replay_from
+                ),
+            ));
+        }
         table.table.sink.index_added(def, &table.def, ts)?;
         table
             .indexes
