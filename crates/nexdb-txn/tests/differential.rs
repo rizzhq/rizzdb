@@ -1129,3 +1129,89 @@ fn lsm_matches_reference(seeds: usize, block_cache: bool) {
         "storage work ran: {kinds:?}"
     );
 }
+
+/// Phase 23 item 10 (exit 9): histories with ordered-index DDL (`CreateOrdered` waiting for
+/// the build, `DropOrdered`, `DropItemsProjection`), index reads (entries and rows, equality
+/// prefixes, bounds and limits) and `GetByUnique` on the unique nullable `Float64`
+/// `items(value)`, the composite `items(category, value)`, `lines(day, sku)` (`Date`, `Text`)
+/// and the unique nullable `codes(n)`, interleaved with writes that hit `UniqueViolation`
+/// and index-key write conflicts, equal the model on reference, LSM and column tables; half
+/// of the histories also run projections, the bitmap index and `items` DDL.
+#[test]
+fn ordered_index_histories_match_the_model_on_every_storage() {
+    use nexdb_model::history::Op;
+    let plain = HistoryConfig {
+        gc_ratio: 0.05,
+        range_ratio: 0.2,
+        lines_ratio: 0.3,
+        ordered_ratio: 0.3,
+        ..HistoryConfig::default()
+    };
+    let mixed = HistoryConfig {
+        projection_ratio: 0.2,
+        index_ratio: 0.1,
+        ddl_ratio: 0.02,
+        ..plain.clone()
+    };
+    let mut seen = std::collections::BTreeMap::<(String, &str), usize>::new();
+    for (cfg, n) in [
+        (reference_config(), 300),
+        (projection_config(), 300),
+        (
+            EngineConfig {
+                row_storage: nexdb_txn::RowStorage::Column,
+                ..projection_config()
+            },
+            300,
+        ),
+    ] {
+        seed::for_each_seed(n, |s| {
+            let history = if s % 2 == 0 { &mixed } else { &plain };
+            let ops = generate(s, history);
+            let expected = execute(&mut Model::new(), &ops);
+            let engine = Engine::create(Arc::new(SimVfs::new(s)), cfg.clone()).unwrap();
+            let actual = execute(&mut common::EngineTarget::new(&engine), &ops);
+            for (i, (a, b)) in actual.iter().zip(&expected).enumerate() {
+                if a != b {
+                    for (j, o) in ops[..=i].iter().enumerate() {
+                        eprintln!("{j}: {o:?} -> {:?}", expected[j]);
+                    }
+                }
+                assert_eq!(a, b, "{:?} seed {s} op {i}: {:?}", cfg.row_storage, ops[i]);
+                let kind = match (&ops[i], b) {
+                    (Op::CreateOrdered { .. }, OpResult::Altered) => "create",
+                    (Op::CreateOrdered { .. }, OpResult::Failed(Error::UniqueViolation { .. })) => {
+                        "unique build failed"
+                    }
+                    (Op::DropOrdered { .. }, OpResult::Altered) => "drop",
+                    (Op::DropItemsProjection, OpResult::Altered) => "drop projection",
+                    (Op::IndexRead { rows: false, .. }, OpResult::Entries(e)) if e.len() > 1 => {
+                        "entries"
+                    }
+                    (Op::IndexRead { rows: true, .. }, OpResult::Rows(r)) if r.len() > 1 => "rows",
+                    (Op::IndexRead { .. }, OpResult::Failed(Error::NotCovered { .. })) => {
+                        "read of a dropped index"
+                    }
+                    (Op::GetByUnique { .. }, OpResult::Row(Some(_))) => "unique hit",
+                    (_, OpResult::Failed(Error::UniqueViolation { .. })) => "unique violation",
+                    (
+                        _,
+                        OpResult::CommitFailed(Error::WriteConflict {
+                            target: nexdb_core::ConflictTarget::IndexKey { .. },
+                            ..
+                        }),
+                    ) => "index key conflict",
+                    _ => continue,
+                };
+                *seen
+                    .entry((format!("{:?}", cfg.row_storage), kind))
+                    .or_default() += 1;
+            }
+        });
+    }
+    eprintln!("{seen:#?}");
+    if seed::env_seed().is_none() {
+        assert_eq!(seen.len(), 3 * 10, "every kind on every storage: {seen:?}");
+        assert!(seen.values().all(|n| *n >= 5), "{seen:?}");
+    }
+}

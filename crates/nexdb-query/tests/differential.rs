@@ -56,6 +56,10 @@ struct Stats {
     index_false_positives: usize,
     /// Phase 21: batches of the streamed row and table-columns scans.
     streamed_batches: usize,
+    /// Phase 23 item 10: automatic plans through an ordered index (`explain`), and those
+    /// with a pushed-down `ORDER BY … LIMIT`.
+    ordered_plans: usize,
+    ordered_pushed: usize,
 }
 
 /// A reader whose scans come as one collected batch: the `Reader` defaults of
@@ -216,6 +220,13 @@ fn run_query(engine: &Engine, txn: &Txn<'_>, query: &Query, stats: &mut Stats) -
         stats.pruned_scans += ps.pruned_scans.load(Relaxed) - before.2;
         stats.index_false_positives +=
             engine.index_stats().false_positives.load(Relaxed) - before.3;
+    }
+    if let Ok(plan) = nexdb_query::explain(txn, query) {
+        let text = plan.to_string();
+        if text.contains("OrderedIndex") {
+            stats.ordered_plans += 1;
+            stats.ordered_pushed += usize::from(!text.contains("keep=all"));
+        }
     }
     match execute_traced(txn, query) {
         Ok((result, trace)) => {
@@ -513,6 +524,63 @@ fn lines_queries_match_the_reference_on_every_storage() {
         assert!(
             lines_queries > 500 && lines_answered > 250,
             "lines queries: {lines_queries}, with rows {lines_answered}"
+        );
+    }
+}
+
+/// Phase 23 item 10 (exits 6 and 9): query histories with ordered-index DDL (unique nullable
+/// `Float64` `items(value)`, composite `items(category, value)`, `lines(day, sku)`, unique
+/// `codes(n)`) and drops of the projection: the planner's ordered-index plans (chosen only
+/// while the index is readable at the snapshot, with `ORDER BY … LIMIT` pushdown) equal the
+/// reference evaluator and the forced row path, on reference, LSM and column tables.
+#[test]
+fn ordered_index_queries_match_the_reference_on_every_storage() {
+    let cfg = HistoryConfig {
+        gc_ratio: 0.05,
+        projection_ratio: 0.2,
+        index_ratio: 0.2,
+        query_ratio: 0.3,
+        lines_ratio: 0.3,
+        ordered_ratio: 0.3,
+        ..HistoryConfig::default()
+    };
+    let stats = Rc::new(RefCell::new(Stats::default()));
+    for storage in [
+        nexdb_txn::RowStorage::Reference,
+        nexdb_txn::RowStorage::Lsm,
+        nexdb_txn::RowStorage::Column,
+    ] {
+        seed::for_each_seed(200, |s| {
+            let ops = generate(s, &cfg);
+            let expected = execute(&mut Model::new(), &ops);
+            let engine_config = EngineConfig {
+                row_storage: storage,
+                ..config()
+            };
+            let engine = Engine::create(Arc::new(SimVfs::new(s)), engine_config).unwrap();
+            let mut target = common::EngineTarget::new(&engine);
+            let st = stats.clone();
+            let e = &engine;
+            target.query_hook = Some(Box::new(move |txn, q| {
+                run_query(e, txn, q, &mut st.borrow_mut())
+            }));
+            let actual = execute(&mut target, &ops);
+            for (i, (a, b)) in actual.iter().zip(&expected).enumerate() {
+                if let Err(m) = result_matches(b, a) {
+                    panic!("{storage:?} seed {s} op {i}: {:?}: {m}", ops[i]);
+                }
+            }
+        });
+    }
+    let st = stats.borrow();
+    eprintln!("{st:#?}");
+    if seed::env_seed().is_none() {
+        assert!(st.queries > 1_000, "queries: {}", st.queries);
+        assert!(
+            st.ordered_plans > 200 && st.ordered_pushed > 20,
+            "ordered-index plans {}, pushed down {}",
+            st.ordered_plans,
+            st.ordered_pushed
         );
     }
 }

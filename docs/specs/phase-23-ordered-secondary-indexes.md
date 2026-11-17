@@ -751,7 +751,7 @@ item is meant to stay within about 500 changed lines, mechanical renames counted
 | 7b | Unique builds: the completion flag in the section, the validation pass, failure as `drop_index`, `index_build_state`; unique allowed in `create_ordered_index`; recovery resumes a `Backfilled` unique index at the flag | Unique build tests (existing and concurrent duplicates); `SchemaChanged` across the flag; loom flag model | 7a | Implemented (note 12; after item 8) | `phase-23/7b` |
 | 8 | Drops: `drop_index` (bitmap and ordered), `drop_projection`, `index_version` bump, the availability rule against the latest catalog, skipped probes, `ColumnInUse` over live representations (`ddl.rs:342`), retirement of trees and files; **replay of drops** | Drop tests; recovery of drops; full DoD | 7a | Implemented (note 11; done before 7b, which needs `drop_index` for a failed build) | `phase-23/8` |
 | 9 | Planner: `Scan::OrderedIndex`, the choice rule, `keep` pushdown with the tie rule, `explain`, fallback on `NotCovered` | Query tests; pushdown property test (exit 6) | 5 | Implemented (note 13) | `phase-23/9` |
-| 10 | Model: index DDL and read ops, uniqueness errors, NULL and `Float64` columns; `EngineTarget` | Model differential on three storages and `NEXDB_LSM_TINY` (exit 9) | 7b, 8, 9 | Pending | |
+| 10 | Model: index DDL and read ops, uniqueness errors, NULL and `Float64` columns; `EngineTarget` | Model differential on three storages and `NEXDB_LSM_TINY` (exit 9) | 7b, 8, 9 | Implemented (note 14) | `phase-23/10` |
 | 11 | Crash loop: indexes and index DDL in the workload, build crash points; recovery tests of the test plan | Crash-loop campaign (exit 9) | 7b, 8 | Pending | |
 | 12 | `ltm` with an ordered index: backfill after the load, index reader, full index verification | Exit 7 on the developer VM | 7b | Pending | |
 | 13 | E-shop and bench: `orders_customer_created`, history as a query with `ORDER BY created DESC LIMIT 20`, `EMULATIONS`; `lsm-reads` index kinds | `check_stock` passes; history results equal the client-side sort on a small run; exit 8's deterministic line locally | 9, 7b | Pending | |
@@ -1122,6 +1122,33 @@ flag; 8: drops) lands its recovery rule and test in the same item (review round 
       the later columns) equal to the forced row-store plan (a test with the tie extension
       disabled fails it); a dropped index is not chosen, and an earlier plan run after the
       drop answers `NotCovered`.
+14. **Item 10.** The model (`tests/model/src/model.rs`) keeps ordered indexes as
+    `ModelIndex { table, columns, unique, created, ready, dropped }` in catalog versions; the
+    reference storage stays the oracle of the engine's entries.
+    - **Ops** (`tests/model/src/history.rs`): `CreateOrdered { slot }` (create, then
+      `wait_index_ready`; a unique build over committed duplicates is `UniqueViolation`),
+      `DropOrdered { slot }`, `DropItemsProjection`, `IndexRead { eq, lower, upper, limit, rows }`
+      (the spec's `IndexRange` with `rows`, `IndexEntries` without) and `GetByUnique`, over four
+      slots: unique `items(value)` (nullable `Float64`), `items(category, value)`,
+      `lines(day, sku)` (`Date`, `Text`) and unique `codes(n)` (nullable `Int64`). The DDL is
+      auto-commit, so the spec's `WaitIndexReady` is part of `CreateOrdered`.
+    - **Rules the model states:** the write-time probe checks the snapshot's committed rows and
+      the own rows, and skips the committed probe of an index dropped since the snapshot
+      (decision 7; the `index_version` rule refuses the commit); at commit, index-key conflicts
+      after key conflicts, then the shape rule, then `index_version`; a commit records the
+      tuples of the indexes live in its catalog only (so a commit after a drop records none).
+    - `HistoryConfig::ordered_ratio` drives the reads (as a share of generated scans), a
+      sixteenth of it the DDL per step, and narrows `items.value` to `-8..8` (most values) so
+      unique tuples collide; with `query_ratio` a share of the queries is shaped for the
+      ordered-index rule (`gen_ordered_query`). With 0 the generator draws as before.
+    - Tests: `nexdb-txn/tests/differential.rs`
+      `ordered_index_histories_match_the_model_on_every_storage` (300 histories per storage,
+      half with projections, the bitmap index and `items` DDL; every result kind — creates,
+      failed unique builds, drops, entries, rows, reads of a dropped index, unique hits,
+      `UniqueViolation`, index-key conflicts — seen at least 5 times per storage) and
+      `nexdb-query/tests/differential.rs` `ordered_index_queries_match_the_reference_on_every_storage`
+      (200 histories per storage; every query on every path equals the reference evaluator,
+      with ordered-index plans and pushed-down limits counted).
 
 ## Review log
 
