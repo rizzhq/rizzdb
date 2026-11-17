@@ -195,12 +195,9 @@ impl EngineInner {
                 columns,
             };
             def.validate(table_def)?;
-            if store
-                .catalog
-                .projections
-                .iter()
-                .any(|e| e.def.name == def.name)
-            {
+            if store.catalog.projections.iter().any(|e| {
+                e.def.name == def.name && !store.catalog.projection_dropped(latest, e.def.id)
+            }) {
                 return Err(Error::TableExists { name: def.name });
             }
             (def, latest.next())
@@ -393,23 +390,28 @@ impl EngineInner {
         if self.poisoned.load(Ordering::Acquire) {
             return Err(Error::Poisoned);
         }
-        let (def, version, default) = {
-            let store = section.catalog.clone();
-            let latest = store.catalog.latest_catalog_version();
-            let table_def = store.catalog.table_def(latest, table)?;
-            let id = IndexId::new(u32::try_from(store.catalog.indexes.len()).map_err(|_| {
-                Error::InvalidSchema {
-                    message: "too many indexes".to_owned(),
+        let (def, version, default) =
+            {
+                let store = section.catalog.clone();
+                let latest = store.catalog.latest_catalog_version();
+                let table_def = store.catalog.table_def(latest, table)?;
+                let id =
+                    IndexId::new(u32::try_from(store.catalog.indexes.len()).map_err(|_| {
+                        Error::InvalidSchema {
+                            message: "too many indexes".to_owned(),
+                        }
+                    })?);
+                let def = IndexDef::bitmap(id, name, table, column);
+                def.validate(table_def)?;
+                // Phase 23: a dropped index's name is free again.
+                if store.catalog.indexes.iter().any(|e| {
+                    e.def.name == def.name && !store.catalog.index_dropped(latest, e.def.id)
+                }) {
+                    return Err(Error::TableExists { name: def.name });
                 }
-            })?);
-            let def = IndexDef::bitmap(id, name, table, column);
-            def.validate(table_def)?;
-            if store.catalog.indexes.iter().any(|e| e.def.name == def.name) {
-                return Err(Error::TableExists { name: def.name });
-            }
-            let default = table_def.default_of(column).clone();
-            (def, latest.next(), default)
-        };
+                let default = table_def.default_of(column).clone();
+                (def, latest.next(), default)
+            };
         let commit_ts = section.durable.meta().visible_ts.next();
         let record = Record::Catalog(CatalogRecord {
             commit_ts,
@@ -639,5 +641,133 @@ impl EngineInner {
         drop(section);
         drop(previous);
         Ok(ready_ts)
+    }
+
+    /// Phase 23 (ADR 0030 decision 7): drops index `i`, bitmap or ordered, in a drained
+    /// section: `DropIndex` at `ts`, after which every read of it answers `NotCovered` (older
+    /// snapshots included) and the automatic planner falls back. A bitmap index's writer leaves
+    /// the commit section and its task stops; an ordered index leaves its table's storage
+    /// (`ApplySink::index_dropped`; its tree leaves the next manifest edit) and its build, if
+    /// any, ends. A drop of an ordered index moves its table's `index_version`, so in-flight
+    /// writers of the table retry with `SchemaChanged`. Its files go through the retirement
+    /// path once no root holds them. Returns `ts`.
+    ///
+    /// # Errors
+    ///
+    /// `UnknownIndex` (also for one dropped already), `Poisoned`, `CommitOutcomeUnknown`.
+    pub fn drop_index(&self, i: IndexId) -> Result<Timestamp> {
+        self.drop_representation(RepId::Index(i))
+    }
+
+    /// Phase 23 (ADR 0030 decision 7): drops projection `p` (`DropProjection`), as
+    /// [`EngineInner::drop_index`] drops a bitmap index. Returns the drop's timestamp.
+    ///
+    /// # Errors
+    ///
+    /// `UnknownProjection` (also for one dropped already), `Poisoned`, `CommitOutcomeUnknown`.
+    pub fn drop_projection(&self, p: ProjectionId) -> Result<Timestamp> {
+        self.drop_representation(RepId::Projection(p))
+    }
+
+    fn drop_representation(&self, rep: RepId) -> Result<Timestamp> {
+        let Some(mut section) = self.committer_section() else {
+            return Err(Error::Poisoned);
+        };
+        section.set_kind(anatomy::SectionKind::Ddl);
+        if self.poisoned.load(Ordering::Acquire) {
+            return Err(Error::Poisoned);
+        }
+        let (version, change, ordered) = {
+            let store = &section.catalog;
+            let latest = store.catalog.latest_catalog_version();
+            match rep {
+                RepId::Index(i) => {
+                    let def = store.catalog.index_def(latest, i)?;
+                    if store.catalog.index_dropped(latest, i) {
+                        return Err(Error::UnknownIndex { index: i });
+                    }
+                    let ordered = def.is_ordered().then(|| store.table(def.table).clone());
+                    (
+                        latest.next(),
+                        CatalogChange::DropIndex { index: i },
+                        ordered,
+                    )
+                }
+                RepId::Projection(p) => {
+                    store.catalog.projection_def(latest, p)?;
+                    if store.catalog.projection_dropped(latest, p) {
+                        return Err(Error::UnknownProjection { projection: p });
+                    }
+                    (
+                        latest.next(),
+                        CatalogChange::DropProjection { projection: p },
+                        None,
+                    )
+                }
+            }
+        };
+        let commit_ts = section.durable.meta().visible_ts.next();
+        let record = Record::Catalog(CatalogRecord {
+            commit_ts,
+            catalog_version: version,
+            change,
+        });
+        self.ddl_append(&mut section, &record, "drop")?;
+        section.push_history(&record);
+        let _poison = synchronous::PoisonOnUnwind(&self.poisoned);
+        if let (Some(table), RepId::Index(i)) = (&ordered, rep) {
+            // Drained: no commit applies between the record and the detach.
+            table.sink.index_dropped(i, commit_ts);
+        }
+        let lifecycle = match rep {
+            RepId::Index(i) => crate::catalog::Lifecycle::DropIndex(i),
+            RepId::Projection(p) => crate::catalog::Lifecycle::DropProjection(p),
+        };
+        let locks = self.locks.clone();
+        let previous = self.publish_ddl(
+            &mut section,
+            commit_ts,
+            |next| {
+                next.catalog.add_lifecycle(crate::catalog::LifecycleEntry {
+                    commit_ts,
+                    version,
+                    change: lifecycle,
+                });
+            },
+            |section| {
+                // A representation's writer leaves the commit section with the drop; its root
+                // empties and its epoch moves, so a build in progress cannot attach.
+                section.sync.retire(rep);
+                match rep {
+                    RepId::Index(i) => {
+                        if let Some(s) = self.index_state(i) {
+                            section.sync.retired.push(s.rep.reset(&locks));
+                        }
+                    }
+                    RepId::Projection(p) => {
+                        if let Some(s) = self.projection_state(p) {
+                            section.sync.retired.push(s.rep.reset(&locks));
+                        }
+                    }
+                }
+                section.publish(&record, &[]);
+            },
+        );
+        drop(section);
+        drop(previous);
+        // Outside the section: the maps, the task and the build.
+        match rep {
+            RepId::Index(i) => {
+                write(&self.indexes).remove(&i);
+            }
+            RepId::Projection(p) => {
+                write(&self.projections).remove(&p);
+            }
+        }
+        self.remove_rep(rep);
+        if let RepId::Index(i) = rep {
+            self.end_dropped_build(i);
+        }
+        Ok(commit_ts)
     }
 }

@@ -1941,11 +1941,14 @@ impl Txn<'_> {
     /// `EngineConfig::reattach_wait` for the re-attach (Phase 11 spec, "Queries during a
     /// rebuild"), else `NotCovered` at once.
     fn index_capture(&self, def: &IndexDef, wait: bool) -> Result<LiveRoot<IndexRoot>> {
-        let shared = self
-            .engine
-            .index_state(def.id)
-            .ok_or(Error::UnknownIndex { index: def.id })?;
         let ts = self.snapshot.read_ts;
+        // Phase 23 (ADR 0030 decision 7): an index of the snapshot's catalog without state
+        // was dropped since: `NotCovered` at every snapshot.
+        let shared = self.engine.index_state(def.id).ok_or(Error::NotCovered {
+            table: def.table,
+            requested: ts,
+            coverage: None,
+        })?;
         let covered = if wait {
             shared.rep.covered_or_wait(
                 &self.engine.locks,

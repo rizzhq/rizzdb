@@ -609,6 +609,18 @@ impl Version {
         self
     }
 
+    /// This version with only the trees `keep` accepts (the row and key trees always stay;
+    /// Phase 23 item 8: a dropped index's tree leaves).
+    #[must_use]
+    pub fn retain_trees(mut self, keep: impl Fn(Tree) -> bool) -> Self {
+        let mut i = 0;
+        self.trees.retain(|t| {
+            i += 1;
+            i <= 2 || keep(t.tree())
+        });
+        self
+    }
+
     /// The row tree.
     #[inline]
     pub fn rows(&self) -> &Levels {
