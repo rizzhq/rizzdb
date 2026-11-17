@@ -199,6 +199,16 @@ impl EngineInner {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
     }
 
+    /// **Test only:** a hook run in an ordered create's drained section just before its
+    /// `CreateIndex` append (a flush racing the create).
+    #[doc(hidden)]
+    pub fn set_create_index_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self
+            .create_index_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
+    }
+
     /// **Test only:** the state of index `i`'s build (`None`: no build runs).
     #[doc(hidden)]
     pub fn index_build_state(&self, i: IndexId) -> Option<IndexBuildState> {

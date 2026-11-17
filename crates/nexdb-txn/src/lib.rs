@@ -455,6 +455,9 @@ pub struct EngineInner {
         std::sync::Mutex<std::collections::BTreeMap<nexdb_core::IndexId, nexdb_core::Error>>,
     /// Phase 23, **test only:** run before every backfill scan chunk.
     build_hook: std::sync::Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>>,
+    /// Phase 23, **test only:** run in an ordered create's drained section just before its
+    /// `CreateIndex` append (review of items 10–11, M-1).
+    create_index_hook: std::sync::Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>>,
     /// The WAL's appended-bytes counter (`Durable::appended_counter`).
     pub(crate) wal_appended: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// `wal_appended` at the last checkpoint capture (the checkpoint task's WAL-volume rule).

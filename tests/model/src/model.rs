@@ -42,15 +42,16 @@ impl ModelIndex {
             .collect()
     }
 
-    /// The tuple's prefix, `None` with a NULL component (never a duplicate).
-    fn prefix(&self, def: &TableDef, row: &Row) -> Option<Key> {
+    /// The row's unique tuple, `None` with a NULL component (never a duplicate). Compared as
+    /// values (review of items 10–11, M-2: one NaN, no −0.0, `Value::float` is canonical).
+    fn prefix(&self, def: &TableDef, row: &Row) -> Option<Vec<Value>> {
         let tuple = self.tuple(def, row);
-        (!tuple.iter().any(|v| matches!(v, Value::Null)))
-            .then(|| Key::encode_index_prefix(&self.cols(def), &tuple).unwrap())
+        (!tuple.iter().any(|v| matches!(v, Value::Null))).then_some(tuple)
     }
 
-    fn entry(&self, def: &TableDef, row: &Row, id: RowId) -> Key {
-        Key::encode_index(&self.cols(def), &self.tuple(def, row), id).unwrap()
+    /// The encoded tuple an index-key conflict names (`ConflictTarget::IndexKey::key`).
+    fn encoded(&self, def: &TableDef, tuple: &[Value]) -> Key {
+        Key::encode_index_prefix(&self.cols(def), tuple).unwrap()
     }
 }
 
@@ -362,7 +363,7 @@ impl Model {
     }
 
     /// Phase 23: whether a commit after `read_ts` took or freed `prefix` of index `ix`.
-    fn index_changed_after(&self, ix: &ModelIndex, prefix: &Key, read_ts: Timestamp) -> bool {
+    fn index_changed_after(&self, ix: &ModelIndex, prefix: &[Value], read_ts: Timestamp) -> bool {
         let Some(state) = self.tables.get(&ix.table) else {
             return false;
         };
@@ -381,7 +382,7 @@ impl Model {
                 let old = n
                     .checked_sub(1)
                     .and_then(|p| tuple_of(&chain[p].row, chain[p].commit_ts));
-                new != old && (new.as_ref() == Some(prefix) || old.as_ref() == Some(prefix))
+                new != old && (new.as_deref() == Some(prefix) || old.as_deref() == Some(prefix))
             })
         })
     }
@@ -509,7 +510,7 @@ impl Model {
                         table: *table,
                         target: ConflictTarget::IndexKey {
                             index: ix.id,
-                            key: p,
+                            key: ix.encoded(def, &p),
                         },
                     });
                 }
@@ -907,8 +908,10 @@ impl ModelTxn {
         Ok(())
     }
 
-    /// Phase 23: the entries of ordered index `index` in `range` at the snapshot with the
-    /// writes overlaid, in entry order, at most `limit`: each entry key with its row.
+    /// Phase 23: the entries of ordered index `index` within `bounds` at the snapshot with
+    /// the writes overlaid, in entry order (the tuple under the values' total order, NULL
+    /// first, then the `RowId`), at most `limit`: each entry's tuple, `RowId` and row. Computed
+    /// on values (review of items 10–11, M-2), never on the key encoding.
     ///
     /// # Errors
     ///
@@ -918,9 +921,9 @@ impl ModelTxn {
         &self,
         m: &Model,
         index: IndexId,
-        range: &KeyRange,
+        bounds: &crate::history::IndexBounds<'_>,
         limit: Option<usize>,
-    ) -> Result<Vec<(Key, RowId, Row)>> {
+    ) -> Result<Vec<(Vec<Value>, RowId, Row)>> {
         let version = self.snapshot.catalog_version;
         let ix = m
             .ordered
@@ -935,13 +938,13 @@ impl ModelTxn {
             });
         }
         let def = m.table_def(version, ix.table)?;
-        let mut entries: Vec<(Key, RowId, Row)> = self
+        let mut entries: Vec<(Vec<Value>, RowId, Row)> = self
             .scan(m, ix.table)?
             .into_iter()
-            .map(|(id, row)| (ix.entry(def, &row, id), id, row))
-            .filter(|(k, _, _)| range.contains(k))
+            .map(|(id, row)| (ix.tuple(def, &row), id, row))
+            .filter(|(tuple, _, _)| bounds.contains(tuple))
             .collect();
-        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        entries.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
         if let Some(n) = limit {
             entries.truncate(n);
         }

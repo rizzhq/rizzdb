@@ -7,7 +7,7 @@ use nexdb_core::{
     ColumnId, Error, IndexId, KeyRange, ProjectionId, Row, RowId, Snapshot, TableDefInput, TableId,
     Timestamp, Value, ValueRange,
 };
-use nexdb_model::history::{HistoryTarget, OpResult};
+use nexdb_model::history::{HistoryTarget, IndexBounds, OpResult};
 use nexdb_txn::testing::ShadowValidator;
 use nexdb_txn::{Durability, Engine, Txn};
 
@@ -40,7 +40,8 @@ pub struct EngineTarget<'e> {
     /// The highest acknowledged `Sync` commit (it must survive every crash).
     pub sync_acked: Option<Timestamp>,
     /// Phase 23: the history's ordered-index slots and their latest indexes.
-    pub ordered_slots: std::collections::BTreeMap<u8, IndexId>,
+    /// Phase 23: each history slot's latest ordered index, and its table.
+    pub ordered_slots: std::collections::BTreeMap<u8, (IndexId, TableId)>,
     /// Acknowledged `Async` commits.
     pub async_commits: usize,
 }
@@ -61,6 +62,17 @@ fn splitmix(state: &mut u64) -> f64 {
 pub type QueryHook<'e> = Box<dyn FnMut(&Txn<'e>, &Query) -> OpResult + 'e>;
 
 impl<'e> EngineTarget<'e> {
+    /// Phase 23: the encoded columns of `slot`'s index at the snapshot.
+    fn slot_columns(&self, txn: &Txn<'e>, slot: u8) -> Vec<nexdb_core::IndexColumn> {
+        let (_, table) = self.ordered_slots[&slot];
+        let def = txn.table_def(table).expect("the slot's table");
+        nexdb_model::history::ordered_slot(slot)
+            .1
+            .iter()
+            .map(|c| nexdb_core::IndexColumn::of(&def, *c))
+            .collect()
+    }
+
     pub fn new(engine: &'e Engine) -> Self {
         Self {
             engine,
@@ -317,14 +329,14 @@ impl<'e> HistoryTarget for EngineTarget<'e> {
             columns,
             unique,
         )?;
-        self.ordered_slots.insert(slot, id);
+        self.ordered_slots.insert(slot, (id, table));
         self.engine
             .wait_index_ready(id, std::time::Duration::from_secs(60))
             .map(|_| ())
     }
     fn drop_ordered(&mut self, slot: u8) -> Result<(), Error> {
         self.engine
-            .drop_index(self.ordered_slots[&slot])
+            .drop_index(self.ordered_slots[&slot].0)
             .map(|_| ())
     }
     fn drop_items_projection(&mut self) -> Result<(), Error> {
@@ -334,19 +346,21 @@ impl<'e> HistoryTarget for EngineTarget<'e> {
         &self,
         txn: &Txn<'e>,
         slot: u8,
-        range: &KeyRange,
+        bounds: &IndexBounds<'_>,
         limit: Option<usize>,
     ) -> Result<Vec<(RowId, Row)>, Error> {
-        txn.index_range(self.ordered_slots[&slot], range, limit)
+        let range = bounds.key_range(&self.slot_columns(txn, slot))?;
+        txn.index_range(self.ordered_slots[&slot].0, &range, limit)
     }
     fn index_entries(
         &self,
         txn: &Txn<'e>,
         slot: u8,
-        range: &KeyRange,
+        bounds: &IndexBounds<'_>,
         limit: Option<usize>,
     ) -> Result<Vec<(Vec<Value>, RowId)>, Error> {
-        txn.index_entries(self.ordered_slots[&slot], range, limit)
+        let range = bounds.key_range(&self.slot_columns(txn, slot))?;
+        txn.index_entries(self.ordered_slots[&slot].0, &range, limit)
     }
     fn get_by_unique(
         &self,
@@ -354,7 +368,7 @@ impl<'e> HistoryTarget for EngineTarget<'e> {
         slot: u8,
         tuple: &[Value],
     ) -> Result<Option<(RowId, Row)>, Error> {
-        txn.get_by_unique(self.ordered_slots[&slot], tuple)
+        txn.get_by_unique(self.ordered_slots[&slot].0, tuple)
     }
     fn create_items_index(&mut self) {
         self.engine

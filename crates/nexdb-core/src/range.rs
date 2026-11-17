@@ -207,6 +207,39 @@ impl KeyRange {
         })
     }
 
+    /// Every ordered-index entry over `cols` whose first `eq.len()` components equal `eq`,
+    /// whatever its later components hold, **NULLs of the next column included** (review of
+    /// items 10–11, L-d). It differs from [`Self::index`]`(cols, eq, Unbounded, Unbounded)`,
+    /// which starts above a nullable next column's NULLs (a range bound never matches NULL,
+    /// so only a range conjunct may exclude them); the two agree when `eq` covers every
+    /// column or the next column is not nullable. An empty `eq` is every entry.
+    ///
+    /// # Errors
+    ///
+    /// `ArityMismatch` if `eq` is longer than `cols`; `NullViolation` (naming the position)
+    /// for NULL in `eq`; `TypeMismatch` as [`Key::encode_index`].
+    pub fn index_prefix(cols: &[IndexColumn], eq: &[Value]) -> Result<Self> {
+        if eq.len() > cols.len() {
+            return Err(Error::ArityMismatch {
+                expected: cols.len(),
+                actual: eq.len(),
+            });
+        }
+        if let Some(i) = eq.iter().position(|v| matches!(v, Value::Null)) {
+            return Err(Error::NullViolation {
+                column: crate::ids::ColumnId::new(u16::try_from(i).unwrap_or(u16::MAX)),
+            });
+        }
+        if eq.is_empty() {
+            return Ok(Self::all());
+        }
+        let prefix = Key::encode_index_prefix(&cols[..eq.len()], eq)?;
+        Ok(Self {
+            upper: prefix.succ().map_or(Bound::Unbounded, Bound::Excluded),
+            lower: Bound::Included(prefix),
+        })
+    }
+
     /// Whether no key can be in the range: lower above upper, or equal bounds with an excluded
     /// side. Checked before any `BTreeMap::range` call, which panics on such bounds.
     pub fn is_empty(&self) -> bool {
@@ -542,6 +575,42 @@ mod tests {
             let max = Value::Int64(i64::MAX);
             let r = KeyRange::index(&[n], &[], Bound::Excluded(&max), Bound::Unbounded).unwrap();
             assert!(r.is_empty());
+        }
+
+        /// Review of items 10–11 (L-d): `index_prefix` holds the NULLs of a nullable next
+        /// column, `index(eq, Unbounded, Unbounded)` starts above them; both hold the present
+        /// values and nothing outside the prefix.
+        #[test]
+        fn index_prefix_keeps_the_next_columns_nulls() {
+            let c = |nullable| IndexColumn {
+                data_type: DataType::Int64,
+                nullable,
+            };
+            let cols = [c(false), c(true)];
+            let entry = |a: i64, b: Option<i64>| {
+                Key::encode_index_prefix(
+                    &cols,
+                    &[Value::Int64(a), b.map_or(Value::Null, Value::Int64)],
+                )
+                .unwrap()
+            };
+            let eq = [Value::Int64(5)];
+            let prefix = KeyRange::index_prefix(&cols, &eq).unwrap();
+            let ranged = KeyRange::index(&cols, &eq, Bound::Unbounded, Bound::Unbounded).unwrap();
+            assert!(prefix.contains(&entry(5, None)) && !ranged.contains(&entry(5, None)));
+            for r in [&prefix, &ranged] {
+                assert!(r.contains(&entry(5, Some(i64::MIN))) && r.contains(&entry(5, Some(3))));
+                assert!(!r.contains(&entry(4, Some(3))) && !r.contains(&entry(6, None)));
+            }
+            assert_eq!(KeyRange::index_prefix(&cols, &[]).unwrap(), KeyRange::all());
+            assert!(matches!(
+                KeyRange::index_prefix(&cols, &[Value::Null]),
+                Err(Error::NullViolation { .. })
+            ));
+            assert!(matches!(
+                KeyRange::index_prefix(&[c(false)], &[Value::Int64(1), Value::Int64(2)]),
+                Err(Error::ArityMismatch { .. })
+            ));
         }
     }
 }

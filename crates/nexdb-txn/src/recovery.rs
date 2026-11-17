@@ -230,11 +230,23 @@ impl<'a> EngineReplay<'a> {
                     if known {
                         continue;
                     }
-                    if catalog.indexes.contains_key(&index) {
+                    // Review of items 10–11 (L-c): only a dropped index's tree leaves
+                    // silently; one of an index the catalog holds for another table, or as a
+                    // bitmap index, is corruption.
+                    if catalog.lifecycle.index_dropped.contains_key(&index) {
                         table
                             .table
                             .sink
                             .index_dropped(index, plan.manifest.checkpoint_ts);
+                    } else if catalog.indexes.contains_key(&index) {
+                        return Err(corrupted(
+                            &manifest,
+                            format!(
+                                "table {id}: the entry lists a tree of index {index}, which \
+                                 the checkpoint's catalog does not hold as an ordered index of \
+                                 this table"
+                            ),
+                        ));
                     } else {
                         table.uncreated_trees.push(index);
                     }

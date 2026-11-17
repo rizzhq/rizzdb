@@ -3099,6 +3099,10 @@ impl ApplySink for LsmAuthority {
     /// one is added (`Building`) with a key log in the active memtable, published in one
     /// root. Later commits write its entries (`apply`); the next install or checkpoint lists
     /// it in the entry.
+    fn supports_ordered_indexes(&self) -> bool {
+        true
+    }
+
     fn index_added(
         &self,
         def: &nexdb_core::IndexDef,
