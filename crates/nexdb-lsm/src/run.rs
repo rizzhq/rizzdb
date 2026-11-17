@@ -58,8 +58,9 @@ pub const DEFAULT_BLOCK_BYTES: usize = 4_096;
 /// The default Bloom filter density.
 pub const DEFAULT_BLOOM_BITS_PER_KEY: u32 = 10;
 
-/// Which tree of a table a run belongs to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// Which tree of a table a run belongs to. Ordered as a table lists its trees: the row tree
+/// first, then the key tree (Phase 23 item 6a: the table's trees are a list).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Tree {
     /// `RowId.sequence → row image` (tag 1).
     Rows,
@@ -83,6 +84,31 @@ impl Tree {
             2 => Some(Tree::Keys),
             _ => None,
         }
+    }
+
+    /// The trees every table has, in list order: the row tree and the primary-key tree.
+    pub const PRIMARY: [Tree; 2] = [Tree::Rows, Tree::Keys];
+
+    /// The manifest's name of the tree (`LsmEntry::tree`).
+    pub const fn kind(self) -> nexdb_log::manifest::LsmTreeKind {
+        match self {
+            Tree::Rows => nexdb_log::manifest::LsmTreeKind::Rows,
+            Tree::Keys => nexdb_log::manifest::LsmTreeKind::Keys,
+        }
+    }
+
+    /// The tree a manifest tree names.
+    pub const fn of_kind(kind: nexdb_log::manifest::LsmTreeKind) -> Self {
+        match kind {
+            nexdb_log::manifest::LsmTreeKind::Rows => Tree::Rows,
+            nexdb_log::manifest::LsmTreeKind::Keys => Tree::Keys,
+        }
+    }
+
+    /// Whether the tree's memtable is a key log (`KeyLogWriter`): every tree but the row
+    /// tree, whose memtable is the delta log.
+    pub const fn is_key_form(self) -> bool {
+        !matches!(self, Tree::Rows)
     }
 }
 

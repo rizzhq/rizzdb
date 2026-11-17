@@ -1,5 +1,5 @@
 //! Levels and versions (Phase 13b spec, "The table's manifest entry", "Read paths", "Leveled
-//! compaction"): the open runs of a table's two trees, shaped as the manifest's levels.
+//! compaction"): the open runs of a table's trees, shaped as the manifest's levels.
 //!
 //! Level 0 lists runs **newest first**, with disjoint timestamp ranges (`min_ts` of a run above
 //! `max_ts` of the next one: flushes and spills cover consecutive freeze intervals, and a GC
@@ -496,76 +496,119 @@ impl Levels {
     }
 }
 
-/// The runs of both trees of a table: what a reader's root names besides the memtables.
+/// The runs of a table's trees: what a reader's root names besides the memtables. Phase 23
+/// item 6a: a list of trees, the row tree first and the primary-key tree second (both always
+/// present), each tree at most once; flush, compaction and install iterate it.
 #[derive(Clone, Debug)]
 pub struct Version {
-    rows: Levels,
-    keys: Levels,
+    trees: Vec<Levels>,
 }
 
 impl Version {
-    /// Both trees without runs.
+    /// The primary trees without runs.
     pub fn empty(table: TableId) -> Self {
-        Self {
-            rows: Levels::empty(Tree::Rows, table),
-            keys: Levels::empty(Tree::Keys, table),
-        }
+        Self::from_trees(
+            Tree::PRIMARY
+                .iter()
+                .map(|t| Levels::empty(*t, table))
+                .collect(),
+        )
     }
 
-    /// A version of two trees.
+    /// A version of the two primary trees.
     ///
     /// # Panics
     ///
     /// Panics if `rows` is not a row tree, `keys` not a key tree, or their tables differ.
     pub fn new(rows: Levels, keys: Levels) -> Self {
-        assert_eq!(rows.tree(), Tree::Rows, "the row tree");
-        assert_eq!(keys.tree(), Tree::Keys, "the key tree");
-        assert_eq!(rows.table(), keys.table(), "one table");
-        Self { rows, keys }
+        Self::from_trees(vec![rows, keys])
+    }
+
+    /// A version of `trees`, in list order.
+    ///
+    /// # Panics
+    ///
+    /// Panics unless the row tree is first and the key tree second, every tree is of one
+    /// table, and no tree is listed twice.
+    pub fn from_trees(trees: Vec<Levels>) -> Self {
+        assert!(
+            trees.len() >= 2 && trees[0].tree() == Tree::Rows && trees[1].tree() == Tree::Keys,
+            "the row tree and the key tree first"
+        );
+        assert!(
+            trees.iter().all(|t| t.table() == trees[0].table()),
+            "one table"
+        );
+        for (i, t) in trees.iter().enumerate() {
+            assert!(
+                trees[..i].iter().all(|u| u.tree() != t.tree()),
+                "tree {:?} listed twice",
+                t.tree()
+            );
+        }
+        Self { trees }
+    }
+
+    /// The table's trees, in list order.
+    #[inline]
+    pub fn trees(&self) -> &[Levels] {
+        &self.trees
+    }
+
+    /// The tree `tree`, if the table has it.
+    #[inline]
+    pub fn get(&self, tree: Tree) -> Option<&Levels> {
+        self.trees.iter().find(|t| t.tree() == tree)
     }
 
     /// The tree `tree`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the table has no such tree.
+    #[inline]
     pub fn tree(&self, tree: Tree) -> &Levels {
-        match tree {
-            Tree::Rows => &self.rows,
-            Tree::Keys => &self.keys,
-        }
+        self.get(tree)
+            .unwrap_or_else(|| panic!("engine bug: no {tree:?} tree"))
     }
 
-    /// This version with `levels` in place of its tree of the same kind.
+    /// This version with `levels` in place of its tree of the same kind (appended if the
+    /// table has none yet).
     ///
     /// # Panics
     ///
     /// Panics if `levels` is of another table.
     #[must_use]
     pub fn with_tree(&self, levels: Levels) -> Self {
-        assert_eq!(levels.table(), self.rows.table(), "one table");
+        assert_eq!(levels.table(), self.trees[0].table(), "one table");
         let mut v = self.clone();
-        match levels.tree() {
-            Tree::Rows => v.rows = levels,
-            Tree::Keys => v.keys = levels,
+        match v.trees.iter_mut().find(|t| t.tree() == levels.tree()) {
+            Some(t) => *t = levels,
+            None => v.trees.push(levels),
         }
         v
     }
 
     /// The row tree.
+    #[inline]
     pub fn rows(&self) -> &Levels {
-        &self.rows
+        &self.trees[0]
     }
 
     /// The key tree.
+    #[inline]
     pub fn keys(&self) -> &Levels {
-        &self.keys
+        &self.trees[1]
     }
 
-    /// The handle of run `id` in either tree.
+    /// The handle of run `id` in any tree.
     pub fn find(&self, id: FileId) -> Option<&Arc<RunHandle>> {
-        self.rows.find(id).or_else(|| self.keys.find(id))
+        self.trees.iter().find_map(|t| t.find(id))
     }
 
-    /// Pinned run metadata of both trees.
+    /// Pinned run metadata of every tree.
     pub fn metadata_bytes(&self) -> usize {
-        self.rows.metadata_bytes() + self.keys.metadata_bytes()
+        self.trees.iter().map(Levels::metadata_bytes).sum()
     }
 }
 

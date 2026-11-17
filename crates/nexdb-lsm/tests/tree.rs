@@ -375,7 +375,10 @@ impl Harness {
             let h = job.horizon().get();
             let out = job.finish();
             let f = self.frozen.pop_back().unwrap();
-            for (tree, run) in [(Tree::Rows, &out.rows), (Tree::Keys, &out.keys)] {
+            for (tree, run) in [
+                (Tree::Rows, out.run(Tree::Rows)),
+                (Tree::Keys, out.run(Tree::Keys)),
+            ] {
                 let mem = match tree {
                     Tree::Rows => Mem::Rows(&f.rows),
                     Tree::Keys => Mem::Keys(&f.keys),

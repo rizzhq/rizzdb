@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use nexdb_core::{ColumnDef, DataType, Key, KeyRange, TableId, TableStorage};
+use nexdb_log::manifest::LsmTreeKind;
 use nexdb_log::{RowMutation, SimVfs};
 use proptest::prelude::*;
 use rand::{Rng, SeedableRng};
@@ -1123,13 +1124,14 @@ fn the_dirty_rule_follows_entries_frozen_and_uninstalled_runs() {
     assert!(ticket.dirty, "uninstalled runs alone make the table dirty");
     let mut files = ComponentFiles::new(&g.manifest, &*g.vfs, None);
     let edit = g.lsm.write_checkpoint(&ticket, ts(1), &mut files).unwrap();
-    let ComponentEdit::AddL0Runs {
-        rows, keys, ts: at, ..
-    } = &edit
-    else {
+    let ComponentEdit::AddL0Runs { runs, ts: at, .. } = &edit else {
         panic!("{edit:?}")
     };
-    assert_eq!((rows.len(), keys.len(), *at), (1, 1, ts(1)));
+    let of = |k| runs.iter().filter(|(t, _)| *t == k).count();
+    assert_eq!(
+        (of(LsmTreeKind::Rows), of(LsmTreeKind::Keys), *at),
+        (1, 1, ts(1))
+    );
     g.install(&edit);
     assert_eq!(g.lsm.status().uninstalled, 0);
     assert_eq!(g.reopen().get(ts(1), row_id(s)).unwrap(), Some(row(1, 1)));
@@ -1437,10 +1439,11 @@ fn the_lost_run_scenario() {
     assert!(ticket.dirty, "uninstalled runs make the ticket dirty");
     let mut files = ComponentFiles::new(&f.manifest, &*f.vfs, None);
     let edit = f.lsm.write_checkpoint(&ticket, ts(3), &mut files).unwrap();
-    let ComponentEdit::AddL0Runs { rows, ts: at, .. } = &edit else {
+    let ComponentEdit::AddL0Runs { runs, ts: at, .. } = &edit else {
         panic!("{edit:?}")
     };
-    assert_eq!((rows.len(), *at), (1, ts(3)));
+    let rows = runs.iter().filter(|(t, _)| *t == LsmTreeKind::Rows).count();
+    assert_eq!((rows, *at), (1, ts(3)));
     f.install(&edit);
     let entry = f.entry().unwrap();
     assert_eq!(entry.replay_from, ts(3));
@@ -1519,7 +1522,8 @@ fn task_and_helper_steps_continue_one_flush_and_one_compaction() {
         f.lsm.compact_step(Tree::Rows, &f.manifest, true).unwrap(),
         CompactStep::Stepped
     );
-    let held = std_lock(&f.lsm.compaction[0]);
+    let slot = f.lsm.compaction_state(Tree::Rows);
+    let held = std_lock(&slot);
     assert_eq!(
         f.lsm.compact_step(Tree::Rows, &f.manifest, true).unwrap(),
         CompactStep::Nothing,

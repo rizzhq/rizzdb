@@ -73,16 +73,22 @@ struct TreeFlush {
 /// What a finished flush wrote.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FlushOutput {
-    /// The row-tree run (`None` if the memtable's row tree was empty).
-    pub rows: Option<RunRef>,
-    /// The key-tree run (`None` if the memtable's key tree was empty).
-    pub keys: Option<RunRef>,
+    /// One run per tree with entries, in the memtable's tree order (a tree whose memtable was
+    /// empty, or held only dropped entries, has none).
+    pub runs: Vec<(Tree, RunRef)>,
     /// Counters.
     pub stats: WriteStats,
 }
 
-/// The stepped flush of one frozen memtable (both trees, rows first) into at most two runs,
-/// one per tree. Every file it creates is listed by [`FlushJob::files`] (retired by the caller
+impl FlushOutput {
+    /// The run of `tree`, if the flush wrote one.
+    pub fn run(&self, tree: Tree) -> Option<&RunRef> {
+        self.runs.iter().find(|(t, _)| *t == tree).map(|(_, r)| r)
+    }
+}
+
+/// The stepped flush of one frozen memtable (every tree, rows first) into at most one run per
+/// tree. Every file it creates is listed by [`FlushJob::files`] (retired by the caller
 /// if the flush fails or is abandoned). After a step's error the job is failed: further steps
 /// return an error.
 pub struct FlushJob {
@@ -90,7 +96,7 @@ pub struct FlushJob {
     schema_columns: u32,
     options: RunOptions,
     horizon: Timestamp,
-    trees: [TreeFlush; 2],
+    trees: Vec<TreeFlush>,
     current: usize,
     files: Vec<FileId>,
     synced: bool,
@@ -123,6 +129,28 @@ impl FlushJob {
         version_horizon: Timestamp,
         options: RunOptions,
     ) -> Self {
+        Self::of_trees(
+            table,
+            schema_columns,
+            rows,
+            &[(Tree::Keys, keys)],
+            freeze_ts,
+            version_horizon,
+            options,
+        )
+    }
+
+    /// A flush of the memtable of the row tree `rows` and the key-form trees `logs` (in the
+    /// table's tree order), as [`FlushJob::new`].
+    pub fn of_trees(
+        table: TableId,
+        schema_columns: u32,
+        rows: &DeltaRoot,
+        logs: &[(Tree, &KeyLogRoot)],
+        freeze_ts: Timestamp,
+        version_horizon: Timestamp,
+        options: RunOptions,
+    ) -> Self {
         let tree = |tree: Tree, mem: Mem<'_>| TreeFlush {
             tree,
             cursor: mem.cursor(std::ops::Bound::Unbounded),
@@ -136,10 +164,9 @@ impl FlushJob {
             schema_columns,
             options,
             horizon: version_horizon.min(freeze_ts),
-            trees: [
-                tree(Tree::Rows, Mem::Rows(rows)),
-                tree(Tree::Keys, Mem::Keys(keys)),
-            ],
+            trees: std::iter::once(tree(Tree::Rows, Mem::Rows(rows)))
+                .chain(logs.iter().map(|(t, log)| tree(*t, Mem::Keys(log))))
+                .collect(),
             current: 0,
             files: Vec::new(),
             synced: false,
@@ -198,7 +225,7 @@ impl FlushJob {
         if self.synced {
             return Ok(work);
         }
-        while self.current < 2 {
+        while self.current < self.trees.len() {
             let h = self.horizon;
             let t = &mut self.trees[self.current];
             let Some(e) = t.cursor.entry() else {
@@ -271,10 +298,12 @@ impl FlushJob {
     /// Panics if the flush is not done.
     pub fn finish(self) -> FlushOutput {
         assert!(self.is_done(), "finish a done flush");
-        let [rows, keys] = self.trees;
         FlushOutput {
-            rows: rows.output,
-            keys: keys.output,
+            runs: self
+                .trees
+                .into_iter()
+                .filter_map(|t| Some((t.tree, t.output?)))
+                .collect(),
             stats: self.stats,
         }
     }

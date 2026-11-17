@@ -1147,8 +1147,7 @@ fn edits_apply_to_the_current_entry() {
     );
     assert!(
         ComponentEdit::AddL0Runs {
-            rows: vec![],
-            keys: vec![],
+            runs: vec![],
             ts: Timestamp::new(3),
             next_sequence: 1,
             live_bytes: 0,
@@ -1180,8 +1179,9 @@ fn edits_apply_to_the_current_entry() {
     // AddL0Runs on the created entry: runs listed oldest first end up newest first; a later
     // edit goes in front of the earlier one.
     let add = |rows: Vec<RunRef>, keys: Vec<RunRef>, ts| ComponentEdit::AddL0Runs {
-        rows,
-        keys,
+        runs: (rows.into_iter().map(|r| (LsmTreeKind::Rows, r)))
+            .chain(keys.into_iter().map(|r| (LsmTreeKind::Keys, r)))
+            .collect(),
         ts: Timestamp::new(ts),
         next_sequence: ts * 10,
         live_bytes: ts * 100,

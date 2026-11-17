@@ -219,6 +219,58 @@ pub struct LsmEntry {
     pub keys: LsmTree,
 }
 
+impl LsmEntry {
+    /// The table's trees in list order (Phase 23 item 6a): the row tree, then the key tree.
+    pub fn trees(&self) -> impl Iterator<Item = (LsmTreeKind, &LsmTree)> {
+        [
+            (LsmTreeKind::Rows, &self.rows),
+            (LsmTreeKind::Keys, &self.keys),
+        ]
+        .into_iter()
+    }
+
+    /// The tree `kind`, if the entry has it.
+    pub fn tree(&self, kind: LsmTreeKind) -> Option<&LsmTree> {
+        Some(match kind {
+            LsmTreeKind::Rows => &self.rows,
+            LsmTreeKind::Keys => &self.keys,
+        })
+    }
+
+    /// An entry without runs: every tree empty.
+    pub fn empty(
+        table: TableId,
+        replay_from: Timestamp,
+        next_sequence: u64,
+        live_bytes: u64,
+    ) -> Self {
+        let tree = || LsmTree {
+            levels: vec![Vec::new()],
+        };
+        Self {
+            table,
+            replay_from,
+            next_sequence,
+            live_bytes,
+            rows: tree(),
+            keys: tree(),
+        }
+    }
+
+    /// The tree `kind` for an edit, if the entry has it.
+    pub fn tree_mut(&mut self, kind: LsmTreeKind) -> Option<&mut LsmTree> {
+        Some(match kind {
+            LsmTreeKind::Rows => &mut self.rows,
+            LsmTreeKind::Keys => &mut self.keys,
+        })
+    }
+
+    /// Every run of every tree.
+    pub fn runs(&self) -> impl Iterator<Item = &RunRef> {
+        self.trees().flat_map(|(_, t)| t.runs())
+    }
+}
+
 /// A table's component.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TableComponent {
@@ -259,12 +311,7 @@ impl TableComponent {
             TableComponent::FullState(e) => {
                 Box::new(e.file.into_iter().map(|f| (FileKind::Table, f)))
             }
-            TableComponent::Lsm(e) => Box::new(
-                e.rows
-                    .runs()
-                    .chain(e.keys.runs())
-                    .map(|r| (FileKind::Run, r.file)),
-            ),
+            TableComponent::Lsm(e) => Box::new(e.runs().map(|r| (FileKind::Run, r.file))),
         }
     }
 }
@@ -668,10 +715,11 @@ fn check_component(c: &TableComponent) -> std::result::Result<(), String> {
             Ok(())
         }
         TableComponent::Lsm(e) => {
-            check_tree(&e.rows, e.replay_from)
-                .map_err(|r| format!("LSM table {} rows tree: {r}", e.table))?;
-            check_tree(&e.keys, e.replay_from)
-                .map_err(|r| format!("LSM table {} keys tree: {r}", e.table))
+            for (kind, tree) in e.trees() {
+                check_tree(tree, e.replay_from)
+                    .map_err(|r| format!("LSM table {} {} tree: {r}", e.table, kind.name()))?;
+            }
+            Ok(())
         }
     }
 }
@@ -1044,16 +1092,15 @@ pub enum ComponentEdit {
     /// `Replace(TableComponent::Lsm)`). Runs the entry already names (by `FileId`) are skipped
     /// (a flush install may have named them between the checkpoint's write and its install);
     /// the others are put at the **front** of their trees' level 0, and must lie in
-    /// `(replay_from, ts]` (`min_ts > replay_from`, `max_ts ≤ ts`). Within one edit, `rows` and
-    /// `keys` list runs **oldest first** (freeze order), so the newest ends up first in level
+    /// `(replay_from, ts]` (`min_ts > replay_from`, `max_ts ≤ ts`). Within one edit, each tree's
+    /// runs are listed **oldest first** (freeze order), so the newest ends up first in level
     /// 0. If `ts ≥ replay_from`: `replay_from = ts`, `next_sequence = max(.., next_sequence)`,
     /// `live_bytes` = the given value; below it (a newer flush install already moved them)
     /// the three are kept, which requires every run to be skipped.
     AddL0Runs {
-        /// New row-tree runs, oldest first.
-        rows: Vec<RunRef>,
-        /// New key-tree runs, oldest first.
-        keys: Vec<RunRef>,
+        /// New runs with their trees, oldest first per tree (Phase 23 item 6a: one list over
+        /// the table's trees).
+        runs: Vec<(LsmTreeKind, RunRef)>,
         /// The freeze point the runs cover.
         ts: Timestamp,
         /// The table's next row sequence at `ts`.
@@ -1079,13 +1126,23 @@ pub enum ComponentEdit {
     },
 }
 
-/// One of an LSM entry's two trees.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// One of an LSM entry's trees.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum LsmTreeKind {
     /// The row tree (`RowId → row`).
     Rows,
     /// The key tree (primary key → `RowId`).
     Keys,
+}
+
+impl LsmTreeKind {
+    /// The tree's name in messages.
+    pub const fn name(self) -> &'static str {
+        match self {
+            LsmTreeKind::Rows => "rows",
+            LsmTreeKind::Keys => "keys",
+        }
+    }
 }
 
 /// `tree` with a level edit applied (see [`ComponentEdit::ApplyLevelEdit`]).
@@ -1181,8 +1238,7 @@ impl ComponentEdit {
                 c
             }
             ComponentEdit::AddL0Runs {
-                rows,
-                keys,
+                runs,
                 ts,
                 next_sequence,
                 live_bytes,
@@ -1196,12 +1252,8 @@ impl ComponentEdit {
                         return Err(format!("AddL0Runs to full-state table {table}"));
                     }
                 };
-                let named: std::collections::HashSet<FileId> = e
-                    .rows
-                    .runs()
-                    .chain(e.keys.runs())
-                    .map(|r| r.file.id)
-                    .collect();
+                let named: std::collections::HashSet<FileId> =
+                    e.runs().map(|r| r.file.id).collect();
                 let old = e.replay_from;
                 // Below `replay_from` (a flush install moved the entry past `ts` between the
                 // checkpoint's write and its install), every run of the edit is already
@@ -1209,16 +1261,16 @@ impl ComponentEdit {
                 // (review of 13b item 5: a compaction after that flush removed it).
                 let covered =
                     |r: &&RunRef| named.contains(&r.file.id) || (*ts < old && r.max_ts <= old);
-                let rows: Vec<RunRef> = rows.iter().filter(|r| !covered(r)).cloned().collect();
-                let keys: Vec<RunRef> = keys.iter().filter(|r| !covered(r)).cloned().collect();
+                let runs: Vec<&(LsmTreeKind, RunRef)> =
+                    runs.iter().filter(|(_, r)| !covered(&r)).collect();
                 // The runs hold exactly the records in `(old replay_from, ts]` (review of item
                 // 1): anything else would be replayed twice or lost.
-                if *ts < old && !(rows.is_empty() && keys.is_empty()) {
+                if *ts < old && !runs.is_empty() {
                     return Err(format!(
                         "AddL0Runs of table {table} at {ts} below its replay_from {old}"
                     ));
                 }
-                for run in rows.iter().chain(&keys) {
+                for (_, run) in &runs {
                     if run.max_ts > *ts {
                         return Err(format!(
                             "AddL0Runs of table {table}: run {} max_ts {} above {ts}",
@@ -1232,11 +1284,15 @@ impl ComponentEdit {
                         ));
                     }
                 }
-                for (tree, added) in [(&mut e.rows, &rows), (&mut e.keys, &keys)] {
+                // Oldest first: each run goes in front of the newer ones before it.
+                for (kind, run) in &runs {
+                    let tree = e
+                        .tree_mut(*kind)
+                        .ok_or_else(|| format!("AddL0Runs of table {table}: no {kind:?} tree"))?;
                     if tree.levels.is_empty() {
                         tree.levels.push(Vec::new());
                     }
-                    tree.levels[0].splice(0..0, added.iter().rev().cloned());
+                    tree.levels[0].insert(0, run.clone());
                 }
                 if *ts >= old {
                     e.replay_from = *ts;
@@ -1258,10 +1314,9 @@ impl ComponentEdit {
                     }
                     None => return Err(format!("level edit of table {table} without an entry")),
                 };
-                let t = match tree {
-                    LsmTreeKind::Rows => &mut e.rows,
-                    LsmTreeKind::Keys => &mut e.keys,
-                };
+                let t = e
+                    .tree_mut(*tree)
+                    .ok_or_else(|| format!("level edit of table {table}: no {tree:?} tree"))?;
                 *t = apply_level_edit(t, removed, *level, added)
                     .map_err(|r| format!("table {table} {tree:?} tree: {r}"))?;
                 TableComponent::Lsm(e)
@@ -1282,7 +1337,8 @@ impl ComponentEdit {
 /// ≥ 1 do not overlap (checked by [`check_tree`]); no run is named twice.
 fn check_lsm_shape(e: &LsmEntry) -> std::result::Result<(), String> {
     let mut seen = std::collections::HashSet::new();
-    for (name, tree) in [("rows", &e.rows), ("keys", &e.keys)] {
+    for (kind, tree) in e.trees() {
+        let name = kind.name();
         if let Some(l0) = tree.levels.first() {
             for pair in l0.windows(2) {
                 if pair[0].min_ts <= pair[1].max_ts {
