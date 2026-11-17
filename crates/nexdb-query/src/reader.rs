@@ -60,6 +60,25 @@ pub trait Reader {
             message: format!("this reader has no ordered index {i}"),
         })
     }
+    /// Phase 23 item 9: the rows of ordered index `i` in `range` that `keep` selects, in index
+    /// order (`Txn::index_range_keep`). Default: `Unsupported`.
+    fn index_range_keep(
+        &self,
+        i: IndexId,
+        range: &KeyRange,
+        keep: &nexdb_txn::IndexKeep,
+    ) -> Result<Vec<(RowId, Row)>> {
+        let _ = (range, keep);
+        Err(nexdb_core::Error::Unsupported {
+            message: format!("this reader has no ordered index {i}"),
+        })
+    }
+    /// Phase 23 item 9: whether ordered index `i` is readable at the snapshot (the planner
+    /// chooses only such indexes). Default: `false`.
+    fn index_readable(&self, i: IndexId) -> bool {
+        let _ = i;
+        false
+    }
     /// An index lookup as a batch of some table columns, in this order (Phase 7c spec).
     fn index_scan(&self, i: IndexId, value: &Value, columns: &[ColumnId]) -> Result<Batch>;
     /// Phase 15: the table-columns scan (`Txn::scan_table_columns`).
@@ -176,6 +195,17 @@ impl Reader for Txn<'_> {
         limit: Option<usize>,
     ) -> Result<Vec<(RowId, Row)>> {
         Txn::index_range(self, i, range, limit)
+    }
+    fn index_range_keep(
+        &self,
+        i: IndexId,
+        range: &KeyRange,
+        keep: &nexdb_txn::IndexKeep,
+    ) -> Result<Vec<(RowId, Row)>> {
+        Txn::index_range_keep(self, i, range, keep)
+    }
+    fn index_readable(&self, i: IndexId) -> bool {
+        Txn::index_readable(self, i)
     }
     fn scan_table_columns(
         &self,

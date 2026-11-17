@@ -28,6 +28,9 @@ pub struct Trace {
     pub gathered_columns: u32,
     /// Scan batches consumed (Phase 21: a streamed scan's batches; 1 for a one-batch scan).
     pub batches: usize,
+    /// Phase 23: rows an ordered-index read materialized (the kept entries' rows; 0 for
+    /// other paths).
+    pub rows_fetched: usize,
 }
 
 /// How the output columns were built: `moved + gathered` is the number of output columns for
@@ -81,6 +84,16 @@ fn scan<'r, R: Reader>(reader: &'r R, plan: &'r Plan) -> Result<Input<'r>> {
             reader.index_scan(index.id, value, &plan.needed)?
         }
         Scan::Index { index, value } => reader.try_index_scan(index.id, value, &plan.needed)?,
+        // Phase 23: the rows of the kept entries, re-sorted by `RowId` (`rows_to_batch`) before
+        // the executor's own filter, order and limit (spec "Planner" 3).
+        Scan::OrderedIndex { range, .. } if range.is_empty() => rows_to_batch(plan, Vec::new()),
+        Scan::OrderedIndex {
+            index, range, keep, ..
+        } => {
+            let rows = reader.index_range_keep(index.id, range, keep)?;
+            FETCHED.with(|f| f.set(rows.len()));
+            rows_to_batch(plan, rows)
+        }
         Scan::Column {
             projection,
             pushdown,
@@ -480,8 +493,14 @@ fn run_stream(
     Ok((out, moves, batches.max(1)))
 }
 
+thread_local! {
+    /// Rows the last ordered-index scan of this thread fetched (`Trace::rows_fetched`).
+    static FETCHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Runs a plan to a result set, with how its output columns were built.
 fn run_counted(reader: &impl Reader, plan: &Plan) -> Result<(ResultSet, Moves, usize)> {
+    FETCHED.with(|f| f.set(0));
     let layout = Layout(&plan.needed);
     let q = &plan.query;
     let (out, moves, batches) = match scan(reader, plan)? {
@@ -519,6 +538,7 @@ pub fn execute_traced(reader: &impl Reader, query: &Query) -> Result<(ResultSet,
         moved_columns: m.moved,
         gathered_columns: m.gathered,
         batches,
+        rows_fetched: FETCHED.with(std::cell::Cell::get),
     };
     match run_counted(reader, &plan) {
         Err(Error::NotCovered { .. }) if !plan.forced && path != AccessPath::Row => {

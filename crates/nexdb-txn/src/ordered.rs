@@ -290,7 +290,103 @@ pub(crate) fn replay_deltas(
         .collect()
 }
 
+/// Phase 23 item 9 (the planner's `ORDER BY … LIMIT` pushdown, spec "Planner" 3): which
+/// entries of an index read are kept. `tie` is the range of the index's columns the
+/// `ORDER BY` names: the entries at the cut whose values there equal the `n`-th's are kept
+/// too (the executor orders ties by its own rule).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IndexKeep {
+    /// Every entry.
+    All,
+    /// The first `n` entries and the ties of the `n`-th.
+    First {
+        /// Entries kept before the ties.
+        n: usize,
+        /// The index columns the ties compare.
+        tie: std::ops::Range<usize>,
+    },
+    /// The last `n` entries and the ties of the `n`-th from the end.
+    Last {
+        /// Entries kept before the ties.
+        n: usize,
+        /// The index columns the ties compare.
+        tie: std::ops::Range<usize>,
+    },
+}
+
 impl crate::Txn<'_> {
+    /// Phase 23 item 9: whether ordered index `i` is readable at this snapshot (ready at it and
+    /// not dropped since; the planner's choice, which `NotCovered` would otherwise undo).
+    pub fn index_readable(&self, i: IndexId) -> bool {
+        let version = self.snapshot.catalog_version;
+        let latest = self.engine.catalog_snapshot();
+        self.catalog.catalog.index_ready(version, i).is_some()
+            && !latest
+                .catalog
+                .index_dropped(latest.catalog.latest_catalog_version(), i)
+    }
+
+    /// Phase 23 item 9: the rows of ordered index `i` in `range` that `keep` selects, in index
+    /// order, at the snapshot with the write set overlaid (as [`crate::Txn::index_range`]).
+    /// Only the kept entries' rows are read; their number is the read's rows fetched.
+    ///
+    /// # Errors
+    ///
+    /// As [`crate::Txn::index_range`].
+    pub fn index_range_keep(
+        &self,
+        i: IndexId,
+        range: &nexdb_core::KeyRange,
+        keep: &IndexKeep,
+    ) -> nexdb_core::Result<Vec<(RowId, Row)>> {
+        let table = self.ordered_index_table(i)?;
+        self.guarded(Some(table), || {
+            let ties = |ix: &OrderedIx, key: &Key, tie: &std::ops::Range<usize>| {
+                ix.decode(key)
+                    .map(|(tuple, _)| tuple[tie.clone()].to_vec())
+                    .unwrap_or_default()
+            };
+            let read = match keep {
+                IndexKeep::All => self.index_read(i, range, None)?.1,
+                IndexKeep::First { n: 0, .. } | IndexKeep::Last { n: 0, .. } => Vec::new(),
+                IndexKeep::Last { n, tie } => {
+                    let (ix, mut read) = self.index_read(i, range, None)?;
+                    if read.len() > *n {
+                        let cut = read.len() - n;
+                        let at = ties(&ix, &read[cut].0, tie);
+                        let mut from = cut;
+                        while from > 0 && ties(&ix, &read[from - 1].0, tie) == at {
+                            from -= 1;
+                        }
+                        read.drain(..from);
+                    }
+                    read
+                }
+                IndexKeep::First { n, tie } => {
+                    // Read `n + 1` entries, doubling while the entry after the cut ties.
+                    let mut limit = n.saturating_add(1);
+                    loop {
+                        let (ix, mut read) = self.index_read(i, range, Some(limit))?;
+                        if read.len() <= *n {
+                            break read;
+                        }
+                        let at = ties(&ix, &read[*n - 1].0, tie);
+                        let mut to = *n;
+                        while to < read.len() && ties(&ix, &read[to].0, tie) == at {
+                            to += 1;
+                        }
+                        if to < read.len() || read.len() < limit {
+                            read.truncate(to);
+                            break read;
+                        }
+                        limit = limit.saturating_mul(2);
+                    }
+                }
+            };
+            self.index_rows(table, read)
+        })
+    }
+
     /// Phase 23 (ADR 0029): rows with their tuple of ordered index `i` in `range`, in index
     /// order (tuple, then `RowId`), at most `limit`, at the snapshot with the write set
     /// overlaid. `NotCovered` unless the index is ready at the snapshot and not dropped since
