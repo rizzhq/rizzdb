@@ -394,6 +394,93 @@ pub enum Op {
     },
 }
 
+/// Phase 23: an ordered-index read's bounds as values (`Op::IndexRead`): the entries whose
+/// first `eq.len()` components equal `eq` and whose next component, never NULL unless `eq`
+/// covers every column, lies within `lower`..`upper` (`KeyRange::index`'s meaning; review of
+/// items 10–11, M-2: the model evaluates them on values, an engine target encodes them).
+#[derive(Clone, Copy, Debug)]
+pub struct IndexBounds<'a> {
+    /// The equality prefix.
+    pub eq: &'a [Value],
+    /// The lower bound on the next component.
+    pub lower: Bound<&'a Value>,
+    /// The upper bound on the next component.
+    pub upper: Bound<&'a Value>,
+}
+
+impl IndexBounds<'_> {
+    /// The errors `KeyRange::index` gives for these bounds over `k` columns, stated on values:
+    /// `ArityMismatch` for an `eq` longer than `k` or covering all `k` with a bound,
+    /// `NullViolation` (the component's position) for NULL in `eq`, then in a bound.
+    ///
+    /// # Errors
+    ///
+    /// As described.
+    pub fn check(&self, k: usize) -> Result<(), Error> {
+        let m = self.eq.len();
+        let bounded =
+            !matches!(self.lower, Bound::Unbounded) || !matches!(self.upper, Bound::Unbounded);
+        if m > k || (m == k && bounded) {
+            return Err(Error::ArityMismatch {
+                expected: k,
+                actual: m + usize::from(bounded),
+            });
+        }
+        let null_at = |i: usize| Error::NullViolation {
+            column: ColumnId::new(u16::try_from(i).expect("few columns")),
+        };
+        if let Some(i) = self.eq.iter().position(|v| matches!(v, Value::Null)) {
+            return Err(null_at(i));
+        }
+        let null = |b: Bound<&Value>| {
+            matches!(
+                b,
+                Bound::Included(Value::Null) | Bound::Excluded(Value::Null)
+            )
+        };
+        if null(self.lower) || null(self.upper) {
+            return Err(null_at(m));
+        }
+        Ok(())
+    }
+
+    /// Whether an entry with `tuple` is within the bounds (assumes [`Self::check`] passed):
+    /// the prefix equal, and the next component non-NULL and within the bounds under the
+    /// values' total order (one NaN, no −0.0: `Value::float` is canonical).
+    pub fn contains(&self, tuple: &[Value]) -> bool {
+        let m = self.eq.len();
+        if tuple[..m] != *self.eq {
+            return false;
+        }
+        let Some(next) = tuple.get(m) else {
+            return true;
+        };
+        if matches!(next, Value::Null) {
+            return false;
+        }
+        let above = match self.lower {
+            Bound::Unbounded => true,
+            Bound::Included(v) => next >= v,
+            Bound::Excluded(v) => next > v,
+        };
+        let below = match self.upper {
+            Bound::Unbounded => true,
+            Bound::Included(v) => next <= v,
+            Bound::Excluded(v) => next < v,
+        };
+        above && below
+    }
+
+    /// The engine's encoded range of these bounds over `cols` (`KeyRange::index`).
+    ///
+    /// # Errors
+    ///
+    /// As `KeyRange::index`.
+    pub fn key_range(&self, cols: &[nexdb_core::IndexColumn]) -> Result<KeyRange, Error> {
+        KeyRange::index(cols, self.eq, self.lower, self.upper)
+    }
+}
+
 /// Phase 23 (item 10): the ordered index of a history slot: its table, columns and
 /// uniqueness. 0: unique `items(value)` (a nullable `Float64`); 1: `items(category, value)`;
 /// 2: `lines(day, sku)` (`Date`, `Text`); 3: unique `codes(n)` (a nullable `Int64`). Slots 2
@@ -1102,12 +1189,19 @@ fn gen_ordered_query(rng: &mut ChaCha8Rng, items: bool) -> Query {
         q = q.filter(col("category").eq(lit(c)));
     }
     if !category || rng.random_bool(0.3) {
-        let v = f64::from(rng.random_range(-8..8));
-        q = q.filter(match rng.random_range(0..4) {
+        // Review of items 10–11 (L-b): NaN, −0.0 and ±∞ literals, and `Float64` equality
+        // conjuncts (the index's equality and order are not SQL's: the residual filter decides).
+        let v = if rng.random_bool(0.25) {
+            SPECIAL_FLOATS[rng.random_range(0..SPECIAL_FLOATS.len())]
+        } else {
+            f64::from(rng.random_range(-8..8))
+        };
+        q = q.filter(match rng.random_range(0..6) {
             0 => col("value").gt(lit(v)),
             1 => col("value").ge(lit(v)),
             2 => col("value").lt(lit(v)),
-            _ => col("value").le(lit(v)),
+            3 => col("value").le(lit(v)),
+            _ => col("value").eq(lit(v)),
         });
     }
     let d = dir(rng);
@@ -1643,26 +1737,26 @@ pub trait HistoryTarget {
     fn drop_items_projection(&mut self) -> Result<(), Error> {
         panic!("this history target has no drops")
     }
-    /// Phase 23: the rows of `slot`'s index in `range`, in index order, at most `limit`.
+    /// Phase 23: the rows of `slot`'s index within `bounds`, in index order, at most `limit`.
     fn index_range(
         &self,
         txn: &Self::Txn,
         slot: u8,
-        range: &KeyRange,
+        bounds: &IndexBounds<'_>,
         limit: Option<usize>,
     ) -> Result<Vec<(RowId, Row)>, Error> {
-        let _ = (txn, slot, range, limit);
+        let _ = (txn, slot, bounds, limit);
         panic!("this history target has no ordered indexes")
     }
-    /// Phase 23: the entries (tuple, `RowId`) of `slot`'s index in `range`.
+    /// Phase 23: the entries (tuple, `RowId`) of `slot`'s index within `bounds`.
     fn index_entries(
         &self,
         txn: &Self::Txn,
         slot: u8,
-        range: &KeyRange,
+        bounds: &IndexBounds<'_>,
         limit: Option<usize>,
     ) -> Result<Vec<(Vec<Value>, RowId)>, Error> {
-        let _ = (txn, slot, range, limit);
+        let _ = (txn, slot, bounds, limit);
         panic!("this history target has no ordered indexes")
     }
     /// Phase 23: the row of unique `slot`'s index holding `tuple`.
@@ -1824,11 +1918,12 @@ impl HistoryTarget for Model {
         &self,
         txn: &ModelTxn,
         slot: u8,
-        range: &KeyRange,
+        bounds: &IndexBounds<'_>,
         limit: Option<usize>,
     ) -> Result<Vec<(RowId, Row)>, Error> {
+        bounds.check(ordered_slot(slot).1.len())?;
         Ok(txn
-            .index_read(self, self.ordered_slots[&slot], range, limit)?
+            .index_read(self, self.ordered_slots[&slot], bounds, limit)?
             .into_iter()
             .map(|(_, id, row)| (id, row))
             .collect())
@@ -1837,15 +1932,14 @@ impl HistoryTarget for Model {
         &self,
         txn: &ModelTxn,
         slot: u8,
-        range: &KeyRange,
+        bounds: &IndexBounds<'_>,
         limit: Option<usize>,
     ) -> Result<Vec<(Vec<Value>, RowId)>, Error> {
-        let index = self.ordered_slots[&slot];
-        let entries = txn.index_read(self, index, range, limit)?;
-        let cols = txn.index_columns(self, index).expect("a known index");
-        Ok(entries
+        bounds.check(ordered_slot(slot).1.len())?;
+        Ok(txn
+            .index_read(self, self.ordered_slots[&slot], bounds, limit)?
             .into_iter()
-            .map(|(k, id, _)| (k.decode_index(&cols).expect("an entry").0, id))
+            .map(|(tuple, id, _)| (tuple, id))
             .collect())
     }
     fn get_by_unique(
@@ -1854,16 +1948,17 @@ impl HistoryTarget for Model {
         slot: u8,
         tuple: &[Value],
     ) -> Result<Option<(RowId, Row)>, Error> {
-        let index = self.ordered_slots[&slot];
-        let cols = match txn.index_columns(self, index) {
-            Some(cols) => cols,
-            None => return Err(Error::UnknownIndex { index }),
+        let bounds = IndexBounds {
+            eq: tuple,
+            lower: Bound::Unbounded,
+            upper: Bound::Unbounded,
         };
-        let range = KeyRange::index(&cols, tuple, Bound::Unbounded, Bound::Unbounded)?;
-        Ok(self
-            .index_range(txn, slot, &range, Some(1))?
+        bounds.check(ordered_slot(slot).1.len())?;
+        Ok(txn
+            .index_read(self, self.ordered_slots[&slot], &bounds, Some(1))?
             .into_iter()
-            .next())
+            .next()
+            .map(|(_, id, row)| (id, row)))
     }
     fn index_lookup(
         &mut self,
@@ -2356,21 +2451,19 @@ pub fn execute_steps<T: HistoryTarget>(
                 ..
             } => {
                 let txn = &open[&id];
-                let t = slot_table(*slot);
-                let def = target.table_def(txn, t).expect("a target with definitions");
-                let cols: Vec<nexdb_core::IndexColumn> = ordered_slot(*slot)
-                    .1
-                    .iter()
-                    .map(|c| nexdb_core::IndexColumn::of(&def, *c))
-                    .collect();
-                match KeyRange::index(&cols, eq, lower.as_ref(), upper.as_ref()) {
-                    Err(e) => OpResult::Failed(e),
-                    Ok(range) if *rows => target
-                        .index_range(txn, *slot, &range, *limit)
-                        .map_or_else(OpResult::Failed, OpResult::Rows),
-                    Ok(range) => target
-                        .index_entries(txn, *slot, &range, *limit)
-                        .map_or_else(OpResult::Failed, OpResult::Entries),
+                let bounds = IndexBounds {
+                    eq,
+                    lower: lower.as_ref(),
+                    upper: upper.as_ref(),
+                };
+                if *rows {
+                    target
+                        .index_range(txn, *slot, &bounds, *limit)
+                        .map_or_else(OpResult::Failed, OpResult::Rows)
+                } else {
+                    target
+                        .index_entries(txn, *slot, &bounds, *limit)
+                        .map_or_else(OpResult::Failed, OpResult::Entries)
                 }
             }
             Op::GetByUnique { slot, tuple, .. } => target

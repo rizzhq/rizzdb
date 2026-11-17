@@ -274,6 +274,7 @@ impl EngineInner {
             builds: std::sync::Mutex::default(),
             build_failures: std::sync::Mutex::default(),
             build_hook: std::sync::Mutex::new(None),
+            create_index_hook: std::sync::Mutex::new(None),
             wal_appended,
             checkpoint_wal_mark: std::sync::atomic::AtomicU64::new(0),
             capture_steps: std::sync::atomic::AtomicU64::new(0),

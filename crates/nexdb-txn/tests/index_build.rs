@@ -629,3 +629,103 @@ fn a_tree_flushed_after_a_create_past_the_checkpoint_survives_recovery() {
         assert_fresh(&e, t, i);
     }
 }
+
+/// Review of items 10–11 (M-1): a create whose `CreateIndex` append is refused
+/// (`TransactionTooLarge`) while a flush installs the table (from another thread, inside the
+/// create's drained section, by a test hook just before the append) leaves no tree in the
+/// installed entry (the index joins the storage only after its append), so a crash after it
+/// reopens cleanly with no index tree, and the next create builds.
+#[test]
+#[allow(clippy::disallowed_methods)] // the racing flush runs on a thread of its own
+fn an_undone_create_racing_a_flush_reopens_cleanly() {
+    for storage in [RowStorage::Lsm, RowStorage::Column] {
+        let vfs = SimVfs::new(9);
+        let e = Arc::new(Engine::create(Arc::new(vfs.clone()), config(storage)).unwrap());
+        let (t, _) = e.create_table(table()).unwrap();
+        load(&e, t, 50);
+        e.checkpoint_flushing().unwrap();
+        let mut tx = e.begin();
+        tx.insert(t, row(10_000, Some(1), 0)).unwrap();
+        tx.commit().unwrap();
+        // Frozen before the create, flushed inside its section.
+        e.lsm_freeze(t).unwrap();
+        let flusher = e.clone();
+        e.set_create_index_hook(Some(Arc::new(move || {
+            let f = flusher.clone();
+            std::thread::spawn(move || assert!(f.lsm_flush(t).unwrap(), "a flush installed"))
+                .join()
+                .unwrap();
+        })));
+        let huge = "x".repeat(nexdb_log::wal::MAX_RECORD + 1);
+        assert!(matches!(
+            e.create_ordered_index(&huge, t, vec![TEAM], false),
+            Err(Error::TransactionTooLarge { .. })
+        ));
+        e.set_create_index_hook(None);
+        assert_eq!(e.lsm_status(t).unwrap().index_trees, 0, "{storage:?}");
+        drop(e);
+        let e = Engine::open(Arc::new(vfs.crash(0)), config(storage)).unwrap();
+        assert_eq!(e.lsm_status(t).unwrap().index_trees, 0, "{storage:?}");
+        let (i, _) = e
+            .create_ordered_index("t_team", t, vec![TEAM], false)
+            .unwrap();
+        e.wait_index_ready(i, WAIT).unwrap();
+        assert_fresh(&e, t, i);
+    }
+}
+
+/// Review of items 10–11 (M-1, L-c): an entry listing a tree of an index that neither the
+/// checkpoint's catalog nor the replayed log creates, or of an index the catalog holds for
+/// another table, is corrupt (`CheckpointCorrupted`); only a dropped index's tree leaves
+/// silently.
+#[test]
+fn an_entry_listing_an_unknown_index_tree_is_corrupt() {
+    use nexdb_log::Vfs;
+    use nexdb_log::checkpoint::{manifest_name, newest_valid_manifest};
+    use nexdb_log::manifest::{AnyManifest, TableComponent};
+    for (fake, want) in [
+        (
+            99,
+            "neither the checkpoint's catalog nor the replayed log creates",
+        ),
+        (1, "does not hold as an ordered index of this table"),
+    ] {
+        let vfs = SimVfs::new(8);
+        let e = Engine::create(Arc::new(vfs.clone()), config(RowStorage::Lsm)).unwrap();
+        let (t, _) = e.create_table(table()).unwrap();
+        let (other, _) = e
+            .create_table(TableDefInput {
+                name: "other".to_owned(),
+                ..table()
+            })
+            .unwrap();
+        e.create_ordered_index_empty("t_team", t, vec![TEAM], false)
+            .unwrap();
+        // Index 1: the other table's, in the checkpoint's catalog.
+        e.create_ordered_index_empty("o_team", other, vec![TEAM], false)
+            .unwrap();
+        load(&e, t, 50);
+        e.checkpoint_flushing().unwrap();
+        drop(e);
+        let names = vfs.list().unwrap();
+        let AnyManifest::V2(mut m) = newest_valid_manifest(&vfs, &names).unwrap().unwrap();
+        let Some(TableComponent::Lsm(entry)) = m.tables.get_mut(&t) else {
+            panic!("an LSM entry")
+        };
+        let mut extra = entry.indexes[0].clone();
+        extra.index = IndexId::new(fake);
+        extra.tree = nexdb_log::manifest::LsmTree::default();
+        entry.indexes.push(extra);
+        m.n += 1;
+        let bytes = m.encode().unwrap();
+        let mut f = vfs.create(&manifest_name(m.n)).unwrap();
+        f.append(&bytes).unwrap();
+        f.sync().unwrap();
+        vfs.sync_dir().unwrap();
+        let err = Engine::open(Arc::new(vfs.clone()), config(RowStorage::Lsm)).unwrap_err();
+        assert!(
+            matches!(err, Error::CheckpointCorrupted { ref reason, .. } if reason.contains(want)),
+            "{err:?}"
+        );
+    }
+}

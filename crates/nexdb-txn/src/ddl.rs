@@ -550,19 +550,37 @@ impl EngineInner {
                 (def, latest.next(), handle, table_def)
             };
         // Before anything is written: a storage without ordered indexes refuses here.
-        handle.sink.index_added(&def, &table_def, commit_ts)?;
-        let id = def.id;
+        if !handle.sink.supports_ordered_indexes() {
+            return Err(Error::Unsupported {
+                message: format!("ordered index {:?} on this table's storage", def.name),
+            });
+        }
         let create = Record::Catalog(CatalogRecord {
             commit_ts,
             catalog_version: version,
             change: CatalogChange::CreateIndex(def.clone()),
         });
-        // Review of items 1–5, L4: a failed append leaves no index attached.
-        if let Err(e) = self.ddl_append(&mut section, &create, "create_ordered_index") {
-            handle.sink.index_dropped(id, commit_ts);
+        // Review of items 10–11 (M-1): the index joins the table's storage only after its
+        // `CreateIndex` is appended (the section is drained: no commit lands in between), so
+        // no flush can install a tree of a create whose append failed (a refused or unknown
+        // append leaves no trace of the id outside the log; ids stay dense, the meta rules).
+        let hook = self
+            .create_index_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+        self.ddl_append(&mut section, &create, "create_ordered_index")?;
+        section.push_history(&create);
+        let _poison = synchronous::PoisonOnUnwind(&self.poisoned);
+        if let Err(e) = handle.sink.index_added(&def, &table_def, commit_ts) {
+            // Unreachable for a storage that supports ordered indexes; the record is in the
+            // log, so the engine cannot go on without the index.
+            self.poisoned.store(true, Ordering::Release);
             return Err(e);
         }
-        section.push_history(&create);
         // Review of 8, 7b, 9 (L1): the empty create's index is complete only once its
         // `CreateIndex` is durable. Before, a flush could persist `(id, Backfilled)` for an
         // undone create, and the next create, which gets the same id, would inherit it.
@@ -570,7 +588,6 @@ impl EngineInner {
             handle.sink.index_backfilled(def.id);
             handle.sink.set_index_complete(def.id);
         }
-        let _poison = synchronous::PoisonOnUnwind(&self.poisoned);
         let entry_def = def.clone();
         let previous = self.publish_ddl(
             &mut section,

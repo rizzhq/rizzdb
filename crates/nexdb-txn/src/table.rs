@@ -374,6 +374,13 @@ pub trait ApplySink: Send + Sync {
     /// O(1) emptiness check; an aborted insert counts, ADR 0019: no scan).
     fn sequence_allocated(&self) -> bool;
 
+    /// Phase 23: whether this storage holds ordered indexes ([`ApplySink::index_added`]
+    /// succeeds for an ordered definition). The DDL checks it before its append (review of
+    /// items 10–11, M-1). Default: `false`.
+    fn supports_ordered_indexes(&self) -> bool {
+        false
+    }
+
     /// Phase 23 (ADR 0030 decision 2): ordered index `def` over this table (`table` is the
     /// table's definition at `ts`) exists from `ts` on; every commit after `ts` writes its
     /// entries (`Applied::index`). Called in the DDL's drained section and by replay. Default:

@@ -739,6 +739,10 @@ impl ApplySink for RefAuthority {
 
     /// Phase 23: the oracle builds the index from every stored version at once (an entry per
     /// version: stale ones are harmless, [`RefIndex`]).
+    fn supports_ordered_indexes(&self) -> bool {
+        true
+    }
+
     fn index_added(&self, def: &IndexDef, table: &TableDef, ts: Timestamp) -> Result<()> {
         let nexdb_core::IndexKind::Ordered { columns, .. } = &def.kind else {
             return Err(Error::Unsupported {

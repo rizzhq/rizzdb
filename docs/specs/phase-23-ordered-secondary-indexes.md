@@ -1132,11 +1132,24 @@ flag; 8: drops) lands its recovery rule and test in the same item (review round 
       slots: unique `items(value)` (nullable `Float64`), `items(category, value)`,
       `lines(day, sku)` (`Date`, `Text`) and unique `codes(n)` (nullable `Int64`). The DDL is
       auto-commit, so the spec's `WaitIndexReady` is part of `CreateOrdered`.
-    - **Rules the model states:** the write-time probe checks the snapshot's committed rows and
-      the own rows, and skips the committed probe of an index dropped since the snapshot
-      (decision 7; the `index_version` rule refuses the commit); at commit, index-key conflicts
-      after key conflicts, then the shape rule, then `index_version`; a commit records the
-      tuples of the indexes live in its catalog only (so a commit after a drop records none).
+    - **Rules the model states** (none new; review of items 10–11, L-a): the write-time probe
+      checks the snapshot's committed rows and the own rows, and skips the committed probe of
+      an index dropped since the snapshot (ADR 0030 decision 7, "a uniqueness probe of a
+      dropped index is skipped": the probe is the snapshot read; the own-row check of ADR 0029
+      decision 4 is not a probe and stays); at commit, the order of "Write path" step 3 (row,
+      primary-key, index-key conflicts, then the `index_version` rule beside the shape rule);
+      a commit records the tuples of the indexes of its catalog only ("Write path" steps 3.4
+      and 4: by the `index_version` rule the snapshot's set is the latest, so a commit after a
+      drop records none).
+    - **An independent oracle** (review of items 10–11, M-2): the model evaluates index reads
+      on values, never on the key encoding: `history::IndexBounds` holds `eq` and the bounds;
+      an entry matches when its first components equal `eq` and its next component is
+      non-NULL (unless `eq` covers every column) and within the bounds under `Value`'s total
+      order (NULL first; one NaN above +∞, no −0.0: `Value::float` is canonical); entries are
+      sorted by `(tuple, RowId)`. The bounds' errors (`ArityMismatch`, then `NullViolation`
+      of `eq`, then of a bound) are stated on values too. Uniqueness compares value tuples;
+      only an index-key conflict's reported key is encoded. The engine target encodes the
+      bounds with `KeyRange::index` from its own definition.
     - `HistoryConfig::ordered_ratio` drives the reads (as a share of generated scans), a
       sixteenth of it the DDL per step, and narrows `items.value` to `-8..8` (most values) so
       unique tuples collide; with `query_ratio` a share of the queries is shaped for the
@@ -1148,7 +1161,14 @@ flag; 8: drops) lands its recovery rule and test in the same item (review round 
       `UniqueViolation`, index-key conflicts — seen at least 5 times per storage) and
       `nexdb-query/tests/differential.rs` `ordered_index_queries_match_the_reference_on_every_storage`
       (200 histories per storage; every query on every path equals the reference evaluator,
-      with ordered-index plans and pushed-down limits counted).
+      with ordered-index plans and pushed-down limits counted). `gen_ordered_query` also
+      draws NaN, −0.0 and ±∞ literals and `Float64` equality conjuncts (L-b).
+    - **Not modelled** (L-b, stated gap): a read at a snapshot where the index exists but is
+      not ready (`NotCovered`), and duplicates committed during a unique validation. Both need
+      a create that returns before its build in the model, so the model's creation would stop
+      being atomic and the history would depend on the build's timing. Engine tests cover them:
+      `index_build.rs` (`a_build_with_writes_and_compactions_equals_a_fresh_build` reads
+      `NotCovered` before `IndexReady`; `a_duplicate_committed_during_the_build_fails_it`).
 15. **Item 11.** The crash loop (`crates/nexdb-bench/src/crash.rs`) and a build crash-point
     sweep; one engine fix.
     - **Workload:** the setup creates and waits for a non-unique `items(category, value)`
@@ -1204,6 +1224,27 @@ flag; 8: drops) lands its recovery rule and test in the same item (review round 
       suffix 141 / 96 / 90 times and recovered torn groups 6 / 1 / 0 times (the build
       crash-point sweep covers the build steps the random halts rarely reach).
 
+16. **Review of items 10 and 11** (commit `phase-23/review-fixes-10-11`).
+    - **M-1:** `create_ordered_index` attached the index to the table's storage before its
+      `CreateIndex` append, so a flush installing the table during the section could list a
+      tree of an id whose append then failed, and the next open refused it. The DDL now checks
+      `ApplySink::supports_ordered_indexes` before the append and calls `index_added` after
+      it (the section is drained: nothing commits in between; a failure there poisons, the
+      record being in the log). Index ids stay dense and are not persisted as a next-id: the
+      meta rules check them dense at replay, and an id appears outside the log only after
+      its record's append, so a refused or unknown append (the engine is poisoned) leaves no
+      trace a later create of the same id could meet. Tests (`index_build.rs`):
+      `an_undone_create_racing_a_flush_reopens_cleanly` (a test hook flushes from another
+      thread inside the section; it fails with the old order) and
+      `an_entry_listing_an_unknown_index_tree_is_corrupt`.
+    - **L-c:** an entry tree of an index the checkpoint's catalog holds but not as an ordered
+      index of this table is `CheckpointCorrupted`; only a dropped index's tree leaves
+      silently (same test).
+    - **L-d:** `KeyRange::index_prefix(cols, eq)` (NULLs of the next column included), used by
+      the planner for an equality prefix alone; documented against `index(eq, Unbounded,
+      Unbounded)`, which starts above them.
+    - M-2, L-a, L-b: note 14.
+
 ## Review log
 
 | Item | Source | Finding (file:line) | Resolution |
@@ -1248,6 +1289,12 @@ flag; 8: drops) lands its recovery rule and test in the same item (review round 
 | 8, 7b, 9 | review (L1, low) | An undone empty create could have `(id, Backfilled)` persisted by a concurrent flush, and the next create (same id) would inherit it | The empty create marks the index backfilled and complete only after its `CreateIndex` append succeeded, so no undone create was ever `Backfilled`; ids stay dense (the catalog's rule). No test: the window needs a flush inside the drained section (commit `phase-23/review-8-7b-9`) |
 | 8, 7b, 9 | review (L2, low) | `set_index_complete` could re-add a dropped index's flag | The LSM sets it only for an attached index; the builder re-checks the drop inside the flag's section hold; tested in the M1 unit test (commit `phase-23/review-8-7b-9`) |
 | 6b, 7a | review (4), follow-up | A fault hook for a permanent build error | Not added: no cheap hook point (the errors come from storage reads and installs); remains documented |
+| 10, 11 | review (M-1) | `index_added` before the `CreateIndex` append: a flush in the section could list a tree of an undone create, and the next open refused it (`ddl.rs:553`; `recovery.rs:239`, `:279`) | Capability check before the append, `index_added` after it; ids stay dense (meta rules), none escapes the log before its append; two tests (note 16) |
+| 10, 11 | review (M-2) | The model filtered index reads with the engine's `KeyRange::index` encoding (`history.rs:2366`, `model.rs:942`) | Reads and uniqueness evaluated on values (`IndexBounds`), errors stated on values (note 14) |
+| 10, 11 | review (L-a) | Commit error order and the dropped-probe rule added in the model commit without a source | Sourced in note 14: "Write path" step 3, ADR 0030 decision 7, ADR 0029 decision 4; no new rule |
+| 10, 11 | review (L-b) | Float64 literals in ordered queries; not-ready reads and duplicates during validation unmodelled | NaN, −0.0, ±∞ and equality conjuncts generated; the two gaps stated with the engine tests that cover them (note 14) |
+| 10, 11 | review (L-c) | An entry tree of a catalog-known id not of this table was dropped silently (`recovery.rs:228`) | Corrupt unless the catalog lists it dropped (note 16) |
+| 10, 11 | review (L-d) | The planner built the NULL-including prefix range by hand | `KeyRange::index_prefix`, documented against `index(eq, Unbounded, Unbounded)` (note 16) |
 
 ## Retro
 
