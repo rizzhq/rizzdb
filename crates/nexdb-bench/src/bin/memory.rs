@@ -2,7 +2,8 @@
 //! global allocator, minus the simulated file system's bytes, after each stage.
 //!
 //! `nexdb-memory larger-than-memory --dir D [--budget-mib 64] [--data-mib 256] [--seconds 300]
-//! [--commit-rate R] [--seed X]`: the Phase 13b 4× memory run ([`nexdb_bench::ltm`]).
+//! [--commit-rate R] [--seed X] [--representations] [--ordered] [--storage lsm|column]`: the
+//! Phase 13b 4× memory run ([`nexdb_bench::ltm`]; `--ordered`: Phase 23's ordered index).
 //!
 //! `nexdb-memory oversized-reopen --dir D [--written-budget-mib 1024] [--budget-mib 64]
 //! [--wal-mib 128]`: the replay heap peak of a reopen with segments above the budget's cap.
@@ -373,6 +374,7 @@ fn main() {
                 flag("--storage").map(String::as_str),
                 nexdb_txn::RowStorage::Lsm,
             ),
+            ordered: args.iter().any(|a| a == "--ordered"),
         };
         let report = nexdb_bench::ltm::larger_than_memory(&opts, &live);
         println!("larger-than-memory {opts:?}: {report:#?}");
