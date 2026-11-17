@@ -798,10 +798,6 @@ struct Uninstalled {
 }
 
 impl Uninstalled {
-    fn runs(&self) -> impl Iterator<Item = &RunRef> {
-        self.runs.iter().map(|(_, r)| r)
-    }
-
     /// The run of `tree`, if the flush wrote one.
     fn run(&self, tree: Tree) -> Option<&RunRef> {
         self.runs.iter().find(|(t, _)| *t == tree).map(|(_, r)| r)
@@ -1885,7 +1881,15 @@ impl LsmAuthority {
             };
             let h = Timestamp::new(self.lower.load(Ordering::Acquire));
             // Phase 16: the memtable's own schema (a later `ADD` does not reach its rows).
-            let logs: Vec<(Tree, &KeyLogRoot)> = f.mem.logs.iter().map(|(t, l)| (*t, l)).collect();
+            // Phase 23 item 8: a dropped index's log in a frozen memtable is not flushed.
+            let attached = self.index_trees();
+            let logs: Vec<(Tree, &KeyLogRoot)> = f
+                .mem
+                .logs
+                .iter()
+                .filter(|(t, _)| !matches!(t, Tree::Index(_)) || attached.contains(t))
+                .map(|(t, l)| (*t, l))
+                .collect();
             let job = FlushJob::of_trees(
                 self.def.id,
                 f.schema.slot_count(),
@@ -1983,10 +1987,24 @@ impl LsmAuthority {
         &self,
         manifest: &std::sync::Mutex<Checkpointer>,
         f: &Frozen,
-        out: FlushOutput,
+        mut out: FlushOutput,
         files: &[FileId],
     ) -> Result<()> {
         let id = self.def.id;
+        // Phase 23 item 8: the run of an index dropped during the flush is not installed.
+        // (A drop under the manifest mutex below is ordered after this by the edit's list.)
+        let attached = self.index_trees();
+        let (keep, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut out.runs)
+            .into_iter()
+            .partition(|(t, _)| !matches!(t, Tree::Index(_)) || attached.contains(t));
+        out.runs = keep;
+        self.retire(gone.iter().map(|(_, r)| r.file.id));
+        let files: Vec<FileId> = files
+            .iter()
+            .copied()
+            .filter(|f| gone.iter().all(|(_, r)| r.file.id != *f))
+            .collect();
+        let files = &files[..];
         let mut handles = Vec::new();
         for (tree, run) in &out.runs {
             match self.env.open_run(run, *tree, id, &self.schema().format) {
@@ -2019,16 +2037,22 @@ impl LsmAuthority {
         if d.component.is_some() && self.storage.load(Ordering::Acquire) && self.durable(&f.schema)
         {
             // Step 4: name the uninstalled runs (oldest first), then this flush's outputs.
+            let indexes = self.index_list();
+            let listed = |t: &Tree| match t {
+                Tree::Index(i) => indexes.iter().any(|(x, _)| x == i),
+                Tree::Rows | Tree::Keys => true,
+            };
             let runs = d
                 .uninstalled
                 .iter()
                 .flat_map(|u| u.runs.iter())
                 .chain(&out.runs)
+                .filter(|(t, _)| listed(t))
                 .map(|(t, r)| (t.kind(), r.clone()))
                 .collect();
             drop(d);
             let edit = ComponentEdit::AddL0Runs {
-                indexes: self.index_list(),
+                indexes,
                 runs,
                 ts: f.freeze_ts,
                 next_sequence: f.next_sequence,
@@ -2084,9 +2108,16 @@ impl LsmAuthority {
     /// storage progress generation (stalled committers re-check).
     fn swap_version(&self, version: Version, remove: Option<u64>, uninstalled: usize) {
         // Phase 23: an index tree added (`index_added`) after `version` was built is kept.
+        // Phase 23 item 8: and only attached index trees (a drop meanwhile removes one).
         let old = self.publisher.swap_version_with(
             &self.locks,
-            |cur| version.with_trees_of(cur),
+            |cur| {
+                let attached = std_lock(&self.index_states);
+                version.with_trees_of(cur).retain_trees(|t| match t {
+                    Tree::Index(i) => attached.contains_key(&i),
+                    Tree::Rows | Tree::Keys => true,
+                })
+            },
             remove,
             uninstalled,
         );
@@ -2111,7 +2142,15 @@ impl LsmAuthority {
         // Everything here runs under the manifest mutex, which every change of `uninstalled`
         // and `component` holds (flush step 0 included), so the list read now is the list
         // adopted after the swap's build; the test hook below sits in that window.
-        let still = |u: &Uninstalled| u.runs().any(|r| !named.contains(&r.file.id));
+        // Phase 23 item 8: a dropped index's run is never named; it does not keep a flush
+        // uninstalled.
+        let attached_now = self.index_trees();
+        let still = |u: &Uninstalled| {
+            u.runs.iter().any(|(t, r)| {
+                (!matches!(t, Tree::Index(_)) || attached_now.contains(t))
+                    && !named.contains(&r.file.id)
+            })
+        };
         let uninstalled: Vec<Uninstalled> = std_lock(&self.durability)
             .uninstalled
             .iter()
@@ -2149,8 +2188,14 @@ impl LsmAuthority {
         };
         // Phase 23: the entry's trees and the attached index trees it does not list yet (an
         // index added after the edit was made; its runs, if any, are uninstalled).
-        let mut kinds: Vec<Tree> = entry.trees().map(|(kind, _)| Tree::of_kind(kind)).collect();
-        for tree in self.index_trees() {
+        // An entry tree of an index dropped since stays out (item 8).
+        let attached = self.index_trees();
+        let mut kinds: Vec<Tree> = entry
+            .trees()
+            .map(|(kind, _)| Tree::of_kind(kind))
+            .filter(|t| !matches!(t, Tree::Index(_)) || attached.contains(t))
+            .collect();
+        for tree in attached {
             if !kinds.contains(&tree) {
                 kinds.push(tree);
             }
@@ -2977,6 +3022,30 @@ impl ApplySink for LsmAuthority {
         }
     }
 
+    /// Phase 23 item 8: the index's tree leaves the table: no key log in the active memtable
+    /// from now on (frozen ones keep theirs until flushed; their entries leave with the
+    /// tree), no tree in the next `Version`, and none in the next manifest edit, which lists
+    /// only attached indexes. Its runs retire once no root holds them.
+    fn index_dropped(&self, index: nexdb_core::IndexId, ts: Timestamp) {
+        let _ = ts;
+        let tree = Tree::Index(index);
+        let mut w = self.locks.lock(&self.writer, LockClass::Authority);
+        if std_lock(&self.index_states).remove(&index).is_none() {
+            return;
+        }
+        w.logs.retain(|(t, _)| *t != tree);
+        let mem = Self::mem_root(&w);
+        let added = mem.bytes;
+        let old = self
+            .publisher
+            .publish_mem_and_version(&self.locks, mem, |v| v.clone().retain_trees(|t| t != tree));
+        drop(w);
+        self.env.counters.memtable_delta(added, old.mem.bytes);
+        drop(old);
+        std_lock(&self.corrupt).remove(&tree);
+        std_lock(&self.compaction).remove(&tree);
+    }
+
     fn index_complete(&self, index: nexdb_core::IndexId) -> bool {
         std_lock(&self.index_states).get(&index) == Some(&IndexTreeState::Backfilled)
     }
@@ -3221,11 +3290,9 @@ impl DurableComponent for LsmAuthority {
         // created at or below `C` is listed by every entry with `replay_from ≥ C`).
         let unlisted = {
             let d = std_lock(&self.durability);
-            d.component.as_ref().is_some_and(|e| {
-                self.index_list()
-                    .iter()
-                    .any(|(i, st)| e.index_state(*i) != Some(*st))
-            })
+            d.component
+                .as_ref()
+                .is_some_and(|e| e.index_states() != self.index_list())
         };
         let dirty = needs_write || !root.frozen.is_empty() || root.uninstalled > 0 || unlisted;
         CheckpointTicket {
@@ -3293,10 +3360,7 @@ impl DurableComponent for LsmAuthority {
             named.iter().filter_map(|u| u.run(tree).cloned()).collect()
         };
         Ok(match &d.component {
-            Some(e)
-                if named.is_empty()
-                    && indexes.iter().all(|(i, st)| e.index_state(*i) == Some(*st)) =>
-            {
+            Some(e) if named.is_empty() && e.index_states() == indexes => {
                 ComponentEdit::RaiseReplayFrom {
                     ts: c,
                     next_sequence: ticket.next_sequence,
@@ -3304,9 +3368,14 @@ impl DurableComponent for LsmAuthority {
             }
             Some(_) => ComponentEdit::AddL0Runs {
                 indexes: indexes.clone(),
+                // Phase 23 item 8: not the runs of an index dropped since.
                 runs: named
                     .iter()
                     .flat_map(|u| u.runs.iter())
+                    .filter(|(t, _)| match t {
+                        Tree::Index(i) => indexes.iter().any(|(x, _)| x == i),
+                        Tree::Rows | Tree::Keys => true,
+                    })
                     .map(|(t, r)| (t.kind(), r.clone()))
                     .collect(),
                 ts: c,

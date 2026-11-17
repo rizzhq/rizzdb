@@ -749,7 +749,7 @@ item is meant to stay within about 500 changed lines, mechanical renames counted
 | 6b | LSM index trees: `Tree::Index`, 32-byte run header, prefix Bloom filters, keylog per index, apply of deltas, `index_probe` and `index_range` over one root, manifest `indexes` (state `Backfilled` only, written by the empty create); loom DDL model with `index_added`. LSM tables take only `create_ordered_index_empty`; nothing can put an LSM index in `Building` yet | LSM-vs-reference harness with indexes; LSM tests of the test plan; recovery of a ready LSM index (above and below `replay_from`); `NEXDB_LSM_TINY` | 5, 6a | Implemented (note 9) | `phase-23/6b` |
 | 7a | Build on every storage: the public `create_ordered_index` and `wait_index_ready` for **non-unique** indexes (unique refused with `Unsupported` until 7b); scan at a pin, sort buffer, spills, merge into the last level, install with `Backfilled`, the compaction rules (last level reserved, no tombstone elision), `IndexReady` after the install, retry on `Io`; the **recovery rules of `Building` and `Backfilled`** (restart, resume) | Build tests (held backfill, concurrent writes, tombstones across compaction, restart per state); exit 4's memory bound | 6b | Implemented (note 10) | `phase-23/7a` |
 | 7b | Unique builds: the completion flag in the section, the validation pass, failure as `drop_index`, `index_build_state`; unique allowed in `create_ordered_index`; recovery resumes a `Backfilled` unique index at the flag | Unique build tests (existing and concurrent duplicates); `SchemaChanged` across the flag; loom flag model | 7a | Pending | |
-| 8 | Drops: `drop_index` (bitmap and ordered), `drop_projection`, `index_version` bump, the availability rule against the latest catalog, skipped probes, `ColumnInUse` over live representations (`ddl.rs:342`), retirement of trees and files; **replay of drops** | Drop tests; recovery of drops; full DoD | 7a | Pending | |
+| 8 | Drops: `drop_index` (bitmap and ordered), `drop_projection`, `index_version` bump, the availability rule against the latest catalog, skipped probes, `ColumnInUse` over live representations (`ddl.rs:342`), retirement of trees and files; **replay of drops** | Drop tests; recovery of drops; full DoD | 7a | Implemented (note 11; done before 7b, which needs `drop_index` for a failed build) | `phase-23/8` |
 | 9 | Planner: `Scan::OrderedIndex`, the choice rule, `keep` pushdown with the tie rule, `explain`, fallback on `NotCovered` | Query tests; pushdown property test (exit 6) | 5 | Pending | |
 | 10 | Model: index DDL and read ops, uniqueness errors, NULL and `Float64` columns; `EngineTarget` | Model differential on three storages and `NEXDB_LSM_TINY` (exit 9) | 7b, 8, 9 | Pending | |
 | 11 | Crash loop: indexes and index DDL in the workload, build crash points; recovery tests of the test plan | Crash-loop campaign (exit 9) | 7b, 8 | Pending | |
@@ -1034,6 +1034,40 @@ flag; 8: drops) lands its recovery rule and test in the same item (review round 
       a real directory (the `SimVfs` would count file bytes as heap), block cache off, 4 MiB
       buffer, 150 000 rows in debug and 1 M in release: a peak of about 4.8 MiB above the
       level before the build at 200 000 rows, against the 12 MiB bound.
+11. **Item 8** (implemented before 7b by agreement: a failed unique build is a `drop_index`).
+    `drop_index` (bitmap or ordered) and `drop_projection` share one drained section
+    (`drop_representation`): the record, then for an ordered index
+    `ApplySink::index_dropped`, then the catalog's lifecycle entry with, at publication, the
+    representation's writer retired from the commit section and its root reset (epoch + 1, so a
+    handover in progress cannot attach). After the section the state map entry, the task and
+    the maintenance mutex (`remove_rep`) or the build (`end_dropped_build`, its attempt's
+    files retired) go.
+    - **Reads:** a bitmap index or projection that the snapshot's catalog lists but that has
+      no state answers `NotCovered` (was `UnknownIndex` / `UnknownProjection`); ordered
+      reads already check the latest catalog (item 5). The automatic planner's existing
+      `NotCovered` fallback (`exec.rs`) keeps its results. A uniqueness probe of an index the
+      storage no longer holds is skipped (the commit is refused by `index_version`).
+    - **LSM:** `index_dropped` removes the index's state, its key log in the active memtable
+      and its tree from the published version. Frozen memtables keep their logs, but a flush
+      writes and installs only attached trees, an uninstalled flush is not held back by a
+      dropped tree's run, and every version swap keeps only attached trees. **The
+      `AddL0Runs` index list is now exact** when the edit applies (`ts ≥ replay_from`): an
+      unlisted tree leaves the entry, so its runs leave the manifest and retire through the
+      existing path. An older edit leaves the list alone. A checkpoint is dirty while the
+      entry's index list differs from the attached one. At open, a tree in the entry of an
+      index dropped at or below the checkpoint is detached; replayed drops detach through the
+      replay hook.
+    - Names of dropped indexes and projections are free again (`create_index`,
+      `create_projection`).
+    - **Tests** (`tests/drops.rs`): an ordered index (unique and non-unique) dropped with an
+      older reader and writer, then the column, the name, the LSM tree count, its runs'
+      files gone after a checkpoint, and reopens with and without a checkpoint; a drop
+      during a build; a bitmap index and a projection dropped, with the drop below and above
+      a checkpoint. Not tested: a read open across the drop (the index reads read every chunk
+      in one call, so no read stays open across a DDL), and the planner fallback at an older
+      snapshot (the existing mechanism, unchanged).
+    - Item 7a's compaction rule now has its direct test,
+      `tree::a_building_tree_never_compacts_into_the_reserved_last_level`.
 
 ## Review log
 

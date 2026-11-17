@@ -100,6 +100,23 @@ impl EngineInner {
             .insert(rep, std::sync::Arc::default());
     }
 
+    /// Phase 23 (drops): stops `rep`'s task and removes its maintenance mutex.
+    pub(crate) fn remove_rep(&self, rep: RepId) {
+        let task = self
+            .tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_mut()
+            .and_then(|t| t.remove(&rep));
+        if let Some(mut task) = task {
+            task.stop();
+        }
+        self.maintenance
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&rep);
+    }
+
     /// Spawns the maintenance task of `rep` if there is an executor and the engine is not
     /// being dropped. A task step is `weak.upgrade().map_or(Done, |e| e.maintain_one(rep))`.
     pub(crate) fn spawn_task(&self, rep: RepId) {

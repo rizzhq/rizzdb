@@ -1590,3 +1590,52 @@ fn every_kind_occurs_in_random_histories() {
         "no trivial move from L ≥ 1: {total:?}"
     );
 }
+
+/// Phase 23 (ADR 0030 decision 3; review of item 7a): with `building`, a tree whose level 5
+/// (`LEVELS − 2`) is far over its target never compacts it into the reserved last level, by
+/// score or by push-down of its tombstones; no plan drops a tombstone; and a GC rewrite of its
+/// shadowed versions still runs. Without `building` the same tree compacts level 5 down.
+#[test]
+fn a_building_tree_never_compacts_into_the_reserved_last_level() {
+    let config = CompactionConfig {
+        l0_trigger: 100,
+        level_base_bytes: 1,
+        level_ratio: 1,
+        ..tiny_config()
+    };
+    let mut h = Harness::new(config);
+    let l5 = nexdb_lsm::LEVELS - 2;
+    put_run(
+        &mut h,
+        Tree::Keys,
+        l5,
+        &[(k(1), 3, None), (k(2), 2, owner(2))],
+    );
+    let levels = h.version.keys();
+    let horizon = Timestamp::new(10);
+    let normal = Picker::new()
+        .pick_with(levels, horizon, &config, false)
+        .unwrap();
+    assert_eq!(normal.level, l5, "not building: level 5 is over its target");
+    assert_eq!(normal.output_level, l5 + 1);
+    let building = Picker::new().pick_rules(levels, horizon, &config, false, true);
+    assert!(
+        building.is_none(),
+        "a building tree picks nothing into the last level: {building:?}"
+    );
+    // Shadowed versions in level 5 are still collected in place, and the plan keeps the
+    // tombstone.
+    put_run(
+        &mut h,
+        Tree::Keys,
+        l5,
+        &[(k(3), 5, None), (k(3), 4, owner(3))],
+    );
+    let levels = h.version.keys();
+    let gc = Picker::new()
+        .pick_rules(levels, horizon, &config, false, true)
+        .unwrap();
+    assert_eq!(gc.kind, CompactionKind::Gc);
+    assert_eq!(gc.output_level, l5);
+    assert!(gc.keep_tombstones && !gc.at_base(&k(3)));
+}

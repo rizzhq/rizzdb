@@ -142,6 +142,33 @@ impl EngineInner {
             .remove(&i);
     }
 
+    /// Phase 23 (drops): ends index `i`'s build, if any, and retires its attempt's files.
+    pub(crate) fn end_dropped_build(&self, i: IndexId) {
+        let Some(job) = self.build_job(i) else {
+            return;
+        };
+        let (table, files) = {
+            let mut job = job
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            job.phase = Phase::Start;
+            (job.table, std::mem::take(&mut job.files))
+        };
+        if let Some(lsm) = self.storage_of(table) {
+            lsm.retire_files(&files);
+        }
+        self.end_build(i);
+        let task = self
+            .storage_tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_mut()
+            .and_then(|t| t.remove(&crate::StorageTask::Build(i)));
+        if let Some(mut task) = task {
+            task.stop();
+        }
+    }
+
     /// **Test only:** a hook run before every scan chunk of a build (a held backfill).
     #[doc(hidden)]
     pub fn set_build_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
@@ -188,9 +215,16 @@ impl EngineInner {
         }
         let latest = self.catalog_snapshot();
         let version = latest.catalog.latest_catalog_version();
-        if latest.catalog.index_ready(version, i).is_some()
-            || latest.catalog.index_dropped(version, i)
-        {
+        if latest.catalog.index_ready(version, i).is_some() {
+            drop(job);
+            self.end_build(i);
+            return Step::Done;
+        }
+        if latest.catalog.index_dropped(version, i) {
+            let files = std::mem::take(&mut job.files);
+            if let Some(lsm) = self.storage_of(job.table) {
+                lsm.retire_files(&files);
+            }
             drop(job);
             self.end_build(i);
             return Step::Done;

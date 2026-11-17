@@ -205,6 +205,20 @@ impl<'a> EngineReplay<'a> {
                 ));
             }
             table.attach_pending(Some(replay_from.next()))?;
+            // Phase 23 item 8: the tree of an index dropped at or below the checkpoint leaves
+            // the table (the entry may still list it: the drop came after its last edit).
+            if let nexdb_log::manifest::TableComponent::Lsm(e) = component {
+                for (index, _) in e.index_states() {
+                    let known = table.indexes.iter().any(|(ix, _)| ix.id == index)
+                        || table.pending.iter().any(|(d, _, _)| d.id == index);
+                    if !known {
+                        table
+                            .table
+                            .sink
+                            .index_dropped(index, plan.manifest.checkpoint_ts);
+                    }
+                }
+            }
             tables.insert(id, table);
         }
         // Phase 14 recovery step 2: open the derived components (P3: a failed load makes that

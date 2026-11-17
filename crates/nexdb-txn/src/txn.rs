@@ -1277,9 +1277,17 @@ impl<'e> Txn<'e> {
                 // The flag before the probe: a probe that may have missed backfilled entries
                 // never counts as complete (ADR 0030 decision 4).
                 let complete = authority.sink.index_complete(ix.id);
-                let committed_owner = authority
-                    .reader
-                    .index_probe(self.snapshot.read_ts, ix.id, &prefix)?
+                // Phase 23 item 8 (ADR 0030 decision 7): the probe of an index dropped since
+                // the snapshot is skipped (the drop's `index_version` refuses the commit).
+                let probed =
+                    match authority
+                        .reader
+                        .index_probe(self.snapshot.read_ts, ix.id, &prefix)
+                    {
+                        Err(Error::UnknownIndex { .. }) => None,
+                        r => r?,
+                    };
+                let committed_owner = probed
                     .filter(|owner| Some(*owner) != id && !self.writes.contains_key(&(t, *owner)));
                 let own = self.indexes.own_holder(t, ix.id, &prefix, id);
                 if committed_owner.is_some() || own.is_some() {

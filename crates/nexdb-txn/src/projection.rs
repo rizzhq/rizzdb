@@ -1102,11 +1102,13 @@ impl Txn<'_> {
         wait: bool,
     ) -> Result<Batch> {
         let overlay = self.projected_overlay(def);
-        let shared = self
-            .engine
-            .projection_state(p)
-            .ok_or(Error::UnknownProjection { projection: p })?;
         let ts = self.snapshot.read_ts;
+        // Phase 23 (ADR 0030 decision 7): dropped since the snapshot's catalog: `NotCovered`.
+        let shared = self.engine.projection_state(p).ok_or(Error::NotCovered {
+            table: def.table,
+            requested: ts,
+            coverage: None,
+        })?;
         let engine = self.engine;
         let covered = if wait {
             shared.rep.covered_or_wait(

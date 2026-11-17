@@ -292,10 +292,12 @@ impl LsmEntry {
         self.indexes.iter().find(|i| i.index == id).map(|i| i.state)
     }
 
-    /// Merges `indexes` into the entry's index trees (by id): a listed tree the entry lacks is
-    /// added empty, and a listed `Backfilled` state is set (states only advance). Trees not listed stay (an edit made before
-    /// an index was added does not list it).
+    /// Sets the entry's index trees to `indexes` (by id): a listed tree the entry lacks is
+    /// added empty, an unlisted one is removed (Phase 23 item 8: a dropped index; its runs
+    /// leave the manifest), and a listed `Backfilled` state is set (states only advance).
     pub fn merge_indexes(&mut self, indexes: &[(IndexId, IndexTreeState)]) {
+        self.indexes
+            .retain(|i| indexes.iter().any(|(id, _)| *id == i.index));
         for (id, state) in indexes {
             match self.indexes.iter_mut().find(|i| i.index == *id) {
                 // States only advance (an edit made before an install may list `Building`).
@@ -1215,8 +1217,10 @@ pub enum ComponentEdit {
         /// New runs with their trees, oldest first per tree (Phase 23 item 6a: one list over
         /// the table's trees).
         runs: Vec<(LsmTreeKind, RunRef)>,
-        /// Phase 23: the table's index trees and their states when the edit was made, merged
-        /// into the entry ([`LsmEntry::merge_indexes`]) before the runs are added.
+        /// Phase 23: the table's index trees and their states when the edit was made. If `ts`
+        /// is at or above the entry's `replay_from` they become the entry's
+        /// ([`LsmEntry::merge_indexes`]) before the runs are added; an older edit (a newer
+        /// install already raised `replay_from`) leaves them.
         indexes: Vec<(IndexId, IndexTreeState)>,
         /// The freeze point the runs cover.
         ts: Timestamp,
@@ -1414,7 +1418,9 @@ impl ComponentEdit {
                         ));
                     }
                 }
-                e.merge_indexes(indexes);
+                if *ts >= old {
+                    e.merge_indexes(indexes);
+                }
                 // Oldest first: each run goes in front of the newer ones before it.
                 for (kind, run) in &runs {
                     let tree = e
