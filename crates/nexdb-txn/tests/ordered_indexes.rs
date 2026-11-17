@@ -349,6 +349,58 @@ fn composite_unique_with_floats() {
     ));
 }
 
+/// Review of item 6a, M1: a table, a checkpoint, an index, a checkpoint, then writes (or
+/// none), and a reopen. A full-state table's checkpoint raises its `replay_from` past `T0`, so
+/// here the index attaches at open; an LSM table whose small memtable keeps the WAL
+/// (`CheckpointTicket::keeps_wal`) keeps the older `replay_from`, and its index attaches when
+/// replay passes `T0` (`RecoveredTable::pending`): item 6b runs this test on LSM storage. The
+/// replayed entries enforce what the live ones did.
+#[test]
+fn an_index_above_replay_from_attaches_at_its_creation() {
+    for later_writes in [true, false] {
+        let vfs = SimVfs::new(10);
+        let e = Engine::create(Arc::new(vfs.clone()), config(RowStorage::Reference)).unwrap();
+        let (t, _) = e.create_table(people()).unwrap();
+        e.checkpoint().unwrap(); // the table's component: replay_from = this checkpoint
+        let (i, _) = e
+            .create_ordered_index_empty("people_email", t, vec![EMAIL], true)
+            .unwrap();
+        e.checkpoint().unwrap(); // the table is clean: its replay_from stays below T0
+        if later_writes {
+            let a = insert(&e, t, row(1, Some("a"), 0)).unwrap();
+            let b = insert(&e, t, row(2, Some("b"), 0)).unwrap();
+            insert(&e, t, row(3, Some("c"), 0)).unwrap();
+            let mut tx = e.begin();
+            tx.update(t, a, row(1, Some("a2"), 0)).unwrap();
+            tx.delete(t, b).unwrap();
+            tx.commit().unwrap();
+        }
+        drop(e);
+        let e = Engine::open(Arc::new(vfs.clone()), config(RowStorage::Reference)).unwrap();
+        if later_writes {
+            for taken in ["a2", "c"] {
+                assert!(violation(i)(
+                    &insert(&e, t, row(10, Some(taken), 0)).unwrap_err()
+                ));
+            }
+            insert(&e, t, row(11, Some("a"), 0)).unwrap();
+            insert(&e, t, row(12, Some("b"), 0)).unwrap();
+        } else {
+            insert(&e, t, row(11, Some("a"), 0)).unwrap();
+            assert!(violation(i)(
+                &insert(&e, t, row(12, Some("a"), 0)).unwrap_err()
+            ));
+        }
+        // And through a checkpoint of the rows and another reopen.
+        e.checkpoint().unwrap();
+        drop(e);
+        let e = Engine::open(Arc::new(vfs.clone()), config(RowStorage::Reference)).unwrap();
+        assert!(violation(i)(
+            &insert(&e, t, row(13, Some("a"), 0)).unwrap_err()
+        ));
+    }
+}
+
 /// Replay (ADR 0029 decision 5): after a reopen, the replayed entries enforce the same
 /// uniqueness as the live ones (an update's old tuple is free, its new one taken), with the
 /// index created both above and below the checkpoint.
