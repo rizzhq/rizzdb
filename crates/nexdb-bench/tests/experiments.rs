@@ -140,6 +140,16 @@ fn item_8_harnesses_complete_at_small_scale() {
             let by_key = &r.reads["point by key"];
             assert!((by_key.rows_per_op - 1.0).abs() < f64::EPSILON, "{r:?}");
             assert!(r.reads["RowId range of 100"].rows_per_op > 50.0, "{r:?}");
+            // Phase 23 item 13 (exit 11): the index read kinds return what they read.
+            let point = &r.reads["index point (category, id)"];
+            assert!((point.rows_per_op - 1.0).abs() < f64::EPSILON, "{r:?}");
+            let rows = r.reads["index 100 rows of a category"].rows_per_op;
+            let entries = r.reads["index 100 entries of a category"].rows_per_op;
+            assert!(
+                rows > 50.0 && (rows - entries).abs() < f64::EPSILON,
+                "{r:?}"
+            );
+            assert!(r.index_build > Duration::ZERO, "{r:?}");
             if storage == nexdb_txn::RowStorage::Lsm {
                 assert!(by_key.blocks_per_op >= 1.0, "{r:?}");
             }

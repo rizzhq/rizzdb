@@ -754,7 +754,7 @@ item is meant to stay within about 500 changed lines, mechanical renames counted
 | 10 | Model: index DDL and read ops, uniqueness errors, NULL and `Float64` columns; `EngineTarget` | Model differential on three storages and `NEXDB_LSM_TINY` (exit 9) | 7b, 8, 9 | Implemented (note 14) | `phase-23/10` |
 | 11 | Crash loop: indexes and index DDL in the workload, build crash points; recovery tests of the test plan | Crash-loop campaign (exit 9) | 7b, 8 | Implemented (note 15) | `phase-23/11` |
 | 12 | `ltm` with an ordered index: backfill after the load, index reader, full index verification | Exit 7 on the developer VM | 7b | Implemented (note 17; exit 7 met) | `phase-23/12` |
-| 13 | E-shop and bench: `orders_customer_created`, history as a query with `ORDER BY created DESC LIMIT 20`, `EMULATIONS`; `lsm-reads` index kinds | `check_stock` passes; history results equal the client-side sort on a small run; exit 8's deterministic line locally | 9, 7b | Pending | |
+| 13 | E-shop and bench: `orders_customer_created`, history as a query with `ORDER BY created DESC LIMIT 20`, `EMULATIONS`; `lsm-reads` index kinds | `check_stock` passes; history results equal the client-side sort on a small run; exit 8's deterministic line locally | 9, 7b | Implemented (note 18) | `phase-23/13` |
 | 14 | Measurement: runs `p23-post-1..3`; `docs/experiments/phase-23-results.md` | Exits 8, 10 and 11 met, or the miss recorded and taken back to design | 10, 11, 12, 13 | Pending | |
 
 Size estimates (non-mechanical lines): 4 about 450; 5 about 450; 6a about 400 (mostly moving
@@ -1270,6 +1270,42 @@ flag; 8: drops) lands its recovery rule and test in the same item (review round 
       verification 1 213 794 index entries = the 1 213 794 present keys (1.2 s), 1 319 450
       keys checked. Verdict "within bounds". The small-scale harness test runs it with the
       representations too (`tests/experiments.rs`).
+
+18. **Item 13.** E-shop and bench.
+    - **E-shop** (`eshop.rs`): `setup` builds `orders_customer_created (customer, created)`
+      by backfill after the load (waits for `IndexReady`) in place of the bitmap
+      `orders_customer`; `history` runs `history_of`, the query `customer = c ORDER BY created
+      DESC LIMIT 20` (`execute_traced`; rows fetched from `Trace::rows_fetched`), planned as
+      `OrderedIndex … keep=last(20)`. `EMULATIONS` has no `history` entry. The facet indexes'
+      attach wait uses the timestamp after the create (the create's `T0` lies below their
+      coverage once `IndexReady` committed).
+    - Tests (`tests/eshop.rs`): the smoke test (`check_stock` passes, every operation runs);
+      `history_equals_a_client_side_sort`: after a 200-operation run, every customer's history
+      equals a scan sorted by `created` descending (ties in `RowId` order) cut at 20, with at
+      most 20 plus the cut's ties fetched; an unknown customer returns nothing.
+    - **Exit 8's deterministic line, locally** (release, 200 000 products, 60 s): paced at 180
+      ops/s, `history rows fetched/op: mean 9.3, max 20` (2 198 history samples); closed loop,
+      mean 9.0, max 20 (5 303 samples, 441 ops/s). Both ≤ 21.
+    - **`lsm-reads` index kinds** (`experiments.rs`): after the existing kinds, the database is
+      reopened, `items_category_id (category, id)` is built by backfill (time reported:
+      `ReadsReport::index_build`), checkpointed and settled, and three kinds run cold and warm
+      on reopened engines like the others: `index point (category, id)` (the full tuple, one
+      entry and its row), `index 100 rows of a category`, `index 100 entries of a category`
+      (key-only). Their cache and Bloom counts stay out of the run's totals (exit 10 compares
+      those with pre runs). **Deviation:** the spec's unique `(category, id)` is refused (a
+      unique list with every primary-key column, ADR 0029), so the index is non-unique and
+      the point kind reads the full tuple through `index_range` (one seek and one entry, the
+      same work as `get_by_unique`).
+    - **Fix found by the kinds:** a limited index read asked the storage for a whole work
+      batch of entries per chunk (1 024), so 100 entries cost ~10 × their blocks (local warm
+      LSM: 252 µs, 1.9 × the key range of 100). `index_read` now asks for the entries it still
+      needs (`ordered.rs`); test `ordered_indexes.rs`
+      `a_limited_index_read_reads_only_what_it_returns` (fails without it).
+    - Local figures after the fix (`lsm-reads --rows 1000000 --ops 20000`, release, this
+      container; the gates are the post runs'): warm LSM point by key 10.1 µs, unique point
+      10.4 µs (1.0 ×; gate 4 ×); `multi_get of 100 RowIds` 219 µs, 100 rows of a category 104
+      µs (0.48 ×; gate 1.5 ×); key range of 100 132 µs, 100 entries 58.8 µs (0.45 ×; gate
+      0.5 ×). Backfill of 1 M rows: 1.9 s LSM, 0.73 s reference.
 
 ## Review log
 

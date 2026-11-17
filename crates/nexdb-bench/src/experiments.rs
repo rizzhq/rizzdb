@@ -2173,6 +2173,9 @@ pub struct ReadsReport {
     pub cache_hit_rate: f64,
     /// The row tree's and the key tree's runs per level (LSM).
     pub shape: ([usize; 7], [usize; 7]),
+    /// Phase 23 (exit 11): the backfill of the ordered index `(category, id)` the index read
+    /// kinds use, from create to `IndexReady` (reported, not gated).
+    pub index_build: Duration,
 }
 
 /// Point reads by key (present and absent) and by `RowId`, `RowId` ranges of 100 and 10 000
@@ -2390,20 +2393,21 @@ pub fn lsm_reads(
         clustered.len(),
         Box::new(|tx, i, _| tx.get_many(ITEMS, &clustered[i]).expect("read").len()),
     ));
-    // RowIds of the present keys, read before any timed pass.
-    let rids: Vec<nexdb_core::RowId> = {
+    // RowIds and categories of the present keys, read before any timed pass.
+    let (rids, categories): (Vec<nexdb_core::RowId>, Vec<Value>) = {
         let (cfg, executor) = config();
         let engine = Engine::open(vfs.clone(), cfg).expect("reopen");
         let tx = engine.begin_read_only();
         let rids = present
             .iter()
             .map(|k| {
-                tx.get_by_pk(ITEMS, &[Value::Int64(*k)])
+                let (rid, row) = tx
+                    .get_by_pk(ITEMS, &[Value::Int64(*k)])
                     .expect("read")
-                    .expect("present")
-                    .0
+                    .expect("present");
+                (rid, row.values()[1].clone())
             })
-            .collect();
+            .unzip();
         drop(tx);
         drop(engine);
         assert!(executor.panics().is_empty());
@@ -2429,6 +2433,104 @@ pub fn lsm_reads(
                 r.shape = (status.row_runs, status.key_runs);
             }
         }
+        drop(engine);
+        assert!(executor.panics().is_empty());
+    }
+    // Phase 23 (exit 11, "Measurement"): after the existing kinds, so they ran without it,
+    // the ordered index `(category, id)` is built by backfill and the index read kinds run on
+    // engines reopened like the others. The spec's "unique (category, id)" is refused (a
+    // unique list with every primary-key column is unique by construction, ADR 0029), so the
+    // index is non-unique and the "unique point" kind reads the full tuple: one entry.
+    let index = {
+        let (cfg, executor) = config();
+        let engine = Engine::open(vfs.clone(), cfg).expect("reopen");
+        let started = Instant::now();
+        let (i, _) = engine
+            .create_ordered_index(
+                "items_category_id",
+                ITEMS,
+                vec![nexdb_core::ColumnId::new(1), nexdb_core::ColumnId::ZERO],
+                false,
+            )
+            .expect("ordered index");
+        engine
+            .wait_index_ready(i, Duration::from_secs(1_800))
+            .expect("ordered index built");
+        let built = started.elapsed();
+        for r in &mut reports {
+            r.index_build = built;
+        }
+        engine.checkpoint_flushing().expect("checkpoint");
+        if storage.is_lsm() {
+            settle_storage(&engine);
+            engine.checkpoint_flushing().expect("checkpoint");
+        }
+        drop(engine);
+        assert!(executor.panics().is_empty());
+        i
+    };
+    let index_range = |tx: &nexdb_txn::Txn<'_>, eq: &[Value]| {
+        let def = tx.table_def(ITEMS).expect("def");
+        let cols = [
+            nexdb_core::IndexColumn::of(&def, nexdb_core::ColumnId::new(1)),
+            nexdb_core::IndexColumn::of(&def, nexdb_core::ColumnId::ZERO),
+        ];
+        nexdb_core::KeyRange::index(
+            &cols,
+            eq,
+            std::ops::Bound::Unbounded,
+            std::ops::Bound::Unbounded,
+        )
+        .expect("index range")
+    };
+    let index_kinds: Vec<(&'static str, usize, Op<'_>)> = vec![
+        (
+            "index point (category, id)",
+            ops,
+            Box::new(|tx, i, _| {
+                let range = index_range(tx, &[categories[i].clone(), Value::Int64(present[i])]);
+                tx.index_range(index, &range, None)
+                    .expect("index read")
+                    .len()
+            }),
+        ),
+        (
+            "index 100 rows of a category",
+            groups.len(),
+            Box::new(|tx, i, _| {
+                let range = index_range(tx, std::slice::from_ref(&categories[i]));
+                tx.index_range(index, &range, Some(100))
+                    .expect("index read")
+                    .len()
+            }),
+        ),
+        (
+            "index 100 entries of a category",
+            groups.len(),
+            Box::new(|tx, i, _| {
+                let range = index_range(tx, std::slice::from_ref(&categories[i]));
+                tx.index_entries(index, &range, Some(100))
+                    .expect("index read")
+                    .len()
+            }),
+        ),
+    ];
+    // Their cache and Bloom counts stay out of the run's totals (exit 10 compares those with
+    // pre runs, which had no index kinds).
+    let (mut index_cache, mut index_bloom) = ([[0u64; 2]; 2], [[0u64; 3]; 2]);
+    for (name, n, op) in &index_kinds {
+        let (cfg, executor) = config();
+        let engine = Engine::open(vfs.clone(), cfg).expect("reopen");
+        measure_kind(
+            &engine,
+            name,
+            *n,
+            op,
+            &rids,
+            &mut reports,
+            &mut index_cache,
+            &mut index_bloom,
+        );
         drop(engine);
         assert!(executor.panics().is_empty());
     }

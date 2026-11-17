@@ -732,3 +732,65 @@ on_storages!(
     index_reads_equal_a_filtered_scan,
     unique_gets_and_refusals,
 );
+
+/// Item 13 (found by the `lsm-reads` index kinds): a limited index read over a long prefix
+/// reads about the blocks its `limit` entries need, not a work batch of entries (it asked
+/// the storage for a whole batch per chunk, ~10 × the entries of a limit of 100).
+#[test]
+fn a_limited_index_read_reads_only_what_it_returns() {
+    let e = Engine::create(
+        Arc::new(SimVfs::new(13)),
+        EngineConfig {
+            row_storage: RowStorage::Lsm,
+            ..EngineConfig::default()
+        },
+    )
+    .unwrap();
+    let (t, _) = e.create_table(people()).unwrap();
+    for chunk in (0..20_000i64).collect::<Vec<_>>().chunks(1_000) {
+        let mut tx = e.begin();
+        for k in chunk {
+            tx.insert(
+                t,
+                Row::new(vec![
+                    Value::Int64(*k),
+                    Value::text(&format!("person-{k:08}@example.org")),
+                    Value::Int64(1),
+                    Value::Null,
+                ]),
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    let (i, _) = e
+        .create_ordered_index("p_team_email", t, vec![TEAM, EMAIL], false)
+        .unwrap();
+    e.wait_index_ready(i, std::time::Duration::from_secs(60))
+        .unwrap();
+    e.checkpoint_flushing().unwrap();
+    let tx = e.begin_read_only();
+    let def = tx.table_def(t).unwrap();
+    let cols = [
+        nexdb_core::IndexColumn::of(&def, TEAM),
+        nexdb_core::IndexColumn::of(&def, EMAIL),
+    ];
+    let range = nexdb_core::KeyRange::index_prefix(&cols, &[Value::Int64(1)]).unwrap();
+    let blocks = |e: &Engine| {
+        let c = e.lsm_cache_stats();
+        c.hits + c.misses
+    };
+    let before = blocks(&e);
+    assert_eq!(tx.index_entries(i, &range, Some(10)).unwrap().len(), 10);
+    let limited = blocks(&e) - before;
+    let before = blocks(&e);
+    assert_eq!(
+        tx.index_entries(i, &range, Some(1_000)).unwrap().len(),
+        1_000
+    );
+    let thousand = blocks(&e) - before;
+    assert!(
+        limited * 4 <= thousand,
+        "10 entries touched {limited} blocks, 1 000 touched {thousand}"
+    );
+}
