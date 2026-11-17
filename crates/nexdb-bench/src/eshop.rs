@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use nexdb_core::query::{Query, col, lit, sum};
+use nexdb_core::query::{Order, Query, col, lit, sum};
 use nexdb_core::{
     ColumnDef, ColumnId, DataType, Error, IndexId, Json, Row, TableDefInput, TableId, Value,
 };
@@ -21,16 +21,13 @@ use crate::experiments::percentile;
 /// spec, "Operations and mix"; exit criterion 7).
 ///
 /// Phase 22: checkout and price_stock need none (order lines keyed `(order_id, line)`, stock and
-/// price changes through `Txn::update_columns`).
+/// price changes through `Txn::update_columns`). Phase 23: history needs none (a query through
+/// the ordered index `orders_customer_created (customer, created)`).
 pub const EMULATIONS: &[(&str, &str)] = &[
     (
         "facet",
         "no filtered facet counts and no index intersection: one index lookup on the more \
          selective filter, the other filter and all counts in the client over fetched rows",
-    ),
-    (
-        "history",
-        "no range index on (customer, created): equality index lookup, then a client-side sort",
     ),
     (
         "analytics",
@@ -166,7 +163,7 @@ pub struct Eshop {
     pub lines: TableId,
     /// Facet indexes on `brand`, `category`, `color`, `size`, `material`, `price_band`.
     pub facet: [IndexId; 6],
-    /// `orders.customer`.
+    /// Phase 23: the ordered index `orders_customer_created (customer, created)`.
     pub orders_by_customer: IndexId,
     /// Products per brand and per category (fixed after load).
     pub brand_count: Vec<usize>,
@@ -564,11 +561,22 @@ pub fn setup(engine: &Engine, products: i64, seed: u64) -> Eshop {
             .expect("facet index")
             .0
     });
-    let (orders_by_customer, ts) = engine
-        .create_index("orders_customer", t_orders, ColumnId::new(1))
+    // Phase 23 (exit 8): the ordered index in place of the bitmap `orders_customer`, built by
+    // backfill after the load.
+    let (orders_by_customer, _) = engine
+        .create_ordered_index(
+            "orders_customer_created",
+            t_orders,
+            vec![ColumnId::new(1), ColumnId::new(2)],
+            false,
+        )
         .expect("orders index");
+    engine
+        .wait_index_ready(orders_by_customer, Duration::from_secs(600))
+        .expect("orders index built");
+    let ts = engine.visible_ts();
     // The workload starts on attached indexes (no re-attach wait in the first lookups).
-    for i in facet.iter().chain([&orders_by_customer]) {
+    for i in &facet {
         assert!(
             engine.wait_for_index(*i, ts, Duration::from_secs(600)),
             "index {i:?} attached"
@@ -790,19 +798,30 @@ fn facet_global(engine: &Engine, s: &Eshop) {
 }
 
 /// A customer's last 20 orders. Returns the rows the read fetched (Phase 23 item 0: the
-/// emulation fetches every order of the customer).
+/// emulation fetched every order of the customer).
 fn history(engine: &Engine, s: &Eshop, rng: &mut impl Rng) -> usize {
     #[allow(clippy::cast_possible_wrap)]
     let customer = s.customer_zipf.sample(rng) as i64;
-    let tx = engine.begin_read_only();
-    let mut rows = tx
-        .index_lookup(s.orders_by_customer, &Value::Int64(customer))
-        .expect("history");
-    let fetched = rows.len();
-    rows.sort_by_key(|(_, r)| std::cmp::Reverse(units(&r.values()[2])));
-    rows.truncate(20);
+    let (rows, fetched) = history_of(engine, customer);
     std::hint::black_box(&rows);
     fetched
+}
+
+/// Phase 23 (exit 8): the history query of `customer` (`customer = c ORDER BY created DESC
+/// LIMIT 20`), answered through `orders_customer_created` with the limit pushed down: its
+/// rows and the rows the read fetched (`Trace::rows_fetched`: 20 plus ties at the cut).
+///
+/// # Panics
+///
+/// On engine errors.
+pub fn history_of(engine: &Engine, customer: i64) -> (Vec<Vec<Value>>, usize) {
+    let tx = engine.begin_read_only();
+    let q = Query::table("orders")
+        .filter(col("customer").eq(lit(customer)))
+        .order_by("created", Order::Desc)
+        .limit(20);
+    let (result, trace) = nexdb_query::execute_traced(&tx, &q).expect("history");
+    (result.to_rows(), trace.rows_fetched)
 }
 
 /// Revenue per category over the days from `from_day` (Phase 18 spec, analytics Q3).

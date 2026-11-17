@@ -532,16 +532,14 @@ impl crate::Txn<'_> {
         loop {
             // Review of items 1–5, L6: a drop between the check above and this read detaches
             // the index from the storage, which is the same `NotCovered`.
-            let chunk = match reader.index_entries(
-                self.snapshot.read_ts,
-                i,
-                range,
-                after.as_ref(),
-                batch,
-            ) {
-                Err(nexdb_core::Error::UnknownIndex { .. }) => return Err(not_covered()),
-                r => r?,
-            };
+            // Item 13 (found by the `lsm-reads` index kinds): a limited read asks for the
+            // entries it still needs, not a whole work batch.
+            let max = limit.map_or(batch, |n| n.saturating_sub(committed.len()).clamp(1, batch));
+            let chunk =
+                match reader.index_entries(self.snapshot.read_ts, i, range, after.as_ref(), max) {
+                    Err(nexdb_core::Error::UnknownIndex { .. }) => return Err(not_covered()),
+                    r => r?,
+                };
             committed.extend(
                 chunk
                     .entries

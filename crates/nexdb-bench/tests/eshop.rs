@@ -52,6 +52,63 @@ fn eshop_runs_every_operation_and_loses_no_stock_update() {
     );
 }
 
+/// Phase 23 item 13 (exit 8): after a run (orders inserted by checkouts), the history query
+/// through `orders_customer_created` returns, for every customer, the customer's orders sorted
+/// by `created` descending (ties in `RowId` order) and cut at 20, as a client-side sort of a
+/// scan does, and it fetches at most 20 rows plus the ties at the cut.
+#[test]
+fn history_equals_a_client_side_sort() {
+    let engine = engine();
+    let shop = eshop::setup(&engine, 1_000, 11);
+    let opts = eshop::EshopOpts {
+        products: 1_000,
+        clients: 2,
+        ops: Some(200),
+        seed: 11,
+        ..eshop::EshopOpts::default()
+    };
+    eshop::run(&engine, &shop, &opts);
+    let tx = engine.begin_read_only();
+    let mut orders = tx.scan(shop.orders).expect("scan");
+    drop(tx);
+    // The scan is in `RowId` order; a stable sort keeps it among equal `created`.
+    orders.sort_by(|(_, a), (_, b)| b.values()[2].cmp(&a.values()[2]));
+    let mut per_customer = std::collections::BTreeMap::<i64, Vec<Vec<Value>>>::new();
+    for (_, row) in &orders {
+        let Value::Int64(c) = row.values()[1] else {
+            panic!("customer")
+        };
+        per_customer
+            .entry(c)
+            .or_default()
+            .push(row.values().to_vec());
+    }
+    let (mut checked, mut cut) = (0, 0);
+    for (customer, rows) in &per_customer {
+        let (got, fetched) = eshop::history_of(&engine, *customer);
+        let want: Vec<Vec<Value>> = rows.iter().take(20).cloned().collect();
+        assert_eq!(got, want, "history of customer {customer}");
+        let ties = rows
+            .iter()
+            .skip(20)
+            .take_while(|r| rows.len() > 20 && r[2] == rows[19][2])
+            .count();
+        assert!(
+            fetched <= 20 + ties,
+            "customer {customer}: {fetched} rows fetched"
+        );
+        checked += 1;
+        cut += usize::from(rows.len() > 20);
+    }
+    // No customer without orders is asked here; one with none returns nothing.
+    assert!(eshop::history_of(&engine, -1).0.is_empty());
+    assert!(
+        checked > 100 && cut > 0,
+        "{checked} customers, {cut} cut at 20"
+    );
+    assert!(eshop::EMULATIONS.iter().all(|(op, _)| *op != "history"));
+}
+
 #[test]
 fn analytics_queries_match_a_client_side_computation() {
     let dir = std::env::temp_dir().join(format!("nexdb-eshop-analytics-{}", std::process::id()));
