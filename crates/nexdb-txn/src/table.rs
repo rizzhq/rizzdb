@@ -582,6 +582,9 @@ pub trait LsmProbe: Send + Sync {
     /// The table's LSM counters.
     fn status(&self) -> LsmStatus;
 
+    /// The table's trees, the row tree first (Phase 23 item 6a).
+    fn trees(&self) -> Vec<Tree>;
+
     /// The run files the published root names.
     fn run_ids(&self) -> BTreeSet<FileId>;
 
@@ -601,6 +604,10 @@ pub(crate) trait TableStorage: Send + Sync {
     fn start_storage(&self);
     fn storage_started(&self) -> bool;
     fn storage_view(&self) -> StorageView;
+    /// The table's trees in list order, the row tree first (Phase 23 item 6a).
+    fn trees(&self) -> Vec<Tree>;
+    /// Level-0 runs of `tree` in the published root.
+    fn level0_runs(&self, tree: Tree) -> usize;
     fn corruption(&self) -> Option<nexdb_core::Error>;
     fn task_dead(&self) -> bool;
     fn mark_task_dead(&self);

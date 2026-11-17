@@ -481,9 +481,9 @@ impl EngineInner {
                 .fetch_add(1, RELAXED);
             return Ok(true);
         }
-        // (4) One step of a compaction (row tree, then key tree).
+        // (4) One step of a compaction, tree by tree in list order (the row tree first).
         let mut first_error = None;
-        for tree in [Tree::Rows, Tree::Keys] {
+        for tree in lsm.trees() {
             match lsm.compact_step(tree, &self.manifest, true) {
                 Ok(CompactStep::Nothing) => {}
                 Ok(_) => return Ok(true),
@@ -635,12 +635,10 @@ impl EngineInner {
         // (or with uninstalled runs) does not stall on them; a checkpoint names them (the
         // checkpoint task's, or without an executor a helper's at `l0_stop` uninstalled runs,
         // ADR 0014 amendment 12) (decided by agent judgment (delegated 2026-11-02)).
-        if view.compactable {
-            for (i, tree) in [Tree::Rows, Tree::Keys].into_iter().enumerate() {
-                if view.l0[i] >= config.l0_stop.max(1) {
-                    return Some(Stall::LevelZero(lsm.table(), tree));
-                }
-            }
+        if view.compactable
+            && let Some(tree) = view.l0_full
+        {
+            return Some(Stall::LevelZero(lsm.table(), tree));
         }
         // Phase 16 (review 3 finding 1): a table with an entry whose flushes stay uninstalled
         // (a definition not durable yet) stalls at `l0_stop` uninstalled runs; help clears it
@@ -816,10 +814,9 @@ impl EngineInner {
                 let Some(lsm) = self.storage_of(t) else {
                     return Ok(false);
                 };
-                let i = usize::from(tree == Tree::Keys);
                 let stop = lsm.config().l0_stop.max(1);
                 let mut any = false;
-                while lsm.storage_view().l0[i] >= stop {
+                while lsm.level0_runs(tree) >= stop {
                     match lsm.compact_step(tree, &self.manifest, false)? {
                         CompactStep::Nothing => break,
                         CompactStep::Stepped => any = true,

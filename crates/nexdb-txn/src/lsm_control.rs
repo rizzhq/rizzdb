@@ -63,10 +63,12 @@ impl EngineInner {
     #[doc(hidden)]
     pub fn lsm_compact(&self, table: TableId) -> Result<bool> {
         self.with_lsm_probe(table, |lsm| {
-            if lsm.compact(nexdb_lsm::Tree::Rows, &self.manifest)? {
-                return Ok(true);
+            for tree in lsm.trees() {
+                if lsm.compact(tree, &self.manifest)? {
+                    return Ok(true);
+                }
             }
-            lsm.compact(nexdb_lsm::Tree::Keys, &self.manifest)
+            Ok(false)
         })?
     }
 
@@ -93,9 +95,11 @@ impl EngineInner {
     #[doc(hidden)]
     pub fn lsm_drain_level0(&self, table: TableId) -> Result<bool> {
         self.with_lsm_probe(table, |lsm| {
-            let rows = lsm.compact_level0(nexdb_lsm::Tree::Rows, &self.manifest)?;
-            let keys = lsm.compact_level0(nexdb_lsm::Tree::Keys, &self.manifest)?;
-            Ok(rows || keys)
+            let mut any = false;
+            for tree in lsm.trees() {
+                any |= lsm.compact_level0(tree, &self.manifest)?;
+            }
+            Ok(any)
         })?
     }
 

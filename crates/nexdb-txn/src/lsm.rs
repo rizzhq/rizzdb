@@ -42,7 +42,7 @@ use nexdb_core::{
 use nexdb_log::MutationOp;
 use nexdb_log::checkpoint::RetireQueue;
 use nexdb_log::files::{FileId, corrupted};
-use nexdb_log::manifest::{LsmEntry, LsmTree, LsmTreeKind, RunRef};
+use nexdb_log::manifest::{LsmEntry, LsmTree, RunRef};
 use nexdb_log::{Checkpointer, Vfs};
 use nexdb_lsm::colblock::{BlockFormat, ColumnSpec};
 use nexdb_lsm::key::row_key;
@@ -664,21 +664,42 @@ impl RetainedLog {
     }
 }
 
-/// The active memtable's writers (commit section only).
+/// The active memtable's writers (commit section only): the row tree's delta log and one key
+/// log per key-form tree, the key tree first (Phase 23 item 6a: the table's trees are a list).
 struct MemWriter {
     rows: DeltaWriter,
-    keys: KeyLogWriter,
+    logs: Vec<(Tree, KeyLogWriter)>,
     first_ts: Option<Timestamp>,
     /// When the oldest entry was applied (the clock seam; the age rule).
     first_at: Option<MonoTime>,
 }
 
-/// A published memtable of both trees.
+impl MemWriter {
+    /// Whether no tree holds an entry.
+    fn is_empty(&self) -> bool {
+        self.rows.is_empty() && self.logs.iter().all(|(_, l)| l.is_empty())
+    }
+
+    /// The key tree's log (the first key log).
+    fn keys(&mut self) -> &mut KeyLogWriter {
+        &mut self.logs[0].1
+    }
+
+    /// The trees of the memtable, in list order.
+    fn trees(&self) -> Vec<Tree> {
+        std::iter::once(Tree::Rows)
+            .chain(self.logs.iter().map(|(t, _)| *t))
+            .collect()
+    }
+}
+
+/// A published memtable of every tree.
 #[derive(Clone)]
 pub(crate) struct MemRoot {
     rows: DeltaRoot,
-    keys: KeyLogRoot,
-    /// Heap bytes (`heap_bytes` of both).
+    /// One key log per key-form tree, in the writer's order (the key tree first).
+    logs: Vec<(Tree, KeyLogRoot)>,
+    /// Heap bytes (`heap_bytes` of every tree).
     bytes: usize,
     /// The oldest entry's timestamp.
     first_ts: Option<Timestamp>,
@@ -689,7 +710,25 @@ pub(crate) struct MemRoot {
 impl MemRoot {
     #[cfg(all(test, not(loom)))]
     fn is_empty(&self) -> bool {
-        self.rows.version_count() == 0 && self.keys.is_empty()
+        self.rows.version_count() == 0 && self.logs.iter().all(|(_, l)| l.is_empty())
+    }
+
+    /// The key log of `tree`, if this memtable has one.
+    fn log(&self, tree: Tree) -> Option<&KeyLogRoot> {
+        self.logs.iter().find(|(t, _)| *t == tree).map(|(_, l)| l)
+    }
+
+    /// The key tree's log.
+    fn keys(&self) -> &KeyLogRoot {
+        &self.logs[0].1
+    }
+
+    /// Whether `tree`'s part of the memtable holds an entry.
+    fn has_entries(&self, tree: Tree) -> bool {
+        match tree {
+            Tree::Rows => self.rows.version_count() > 0,
+            _ => self.log(tree).is_some_and(|l| !l.is_empty()),
+        }
     }
 }
 
@@ -731,8 +770,15 @@ impl Sources<MemRoot, Frozen, Version> {
     }
 
     fn key_mems(&self) -> Vec<Mem<'_>> {
-        std::iter::once(Mem::Keys(&self.mem.keys))
-            .chain(self.frozen.iter().map(|f| Mem::Keys(&f.mem.keys)))
+        self.log_mems(Tree::Keys)
+    }
+
+    /// The memtables of key-form tree `tree`, newest first (a memtable without the tree is
+    /// skipped).
+    fn log_mems(&self, tree: Tree) -> Vec<Mem<'_>> {
+        std::iter::once(&self.mem)
+            .chain(self.frozen.iter().map(|f| &f.mem))
+            .filter_map(|m| m.log(tree).map(Mem::Keys))
             .collect()
     }
 }
@@ -742,13 +788,18 @@ impl Sources<MemRoot, Frozen, Version> {
 #[derive(Clone, Debug)]
 struct Uninstalled {
     freeze_ts: Timestamp,
-    rows: Option<RunRef>,
-    keys: Option<RunRef>,
+    /// The flush's runs, one per tree that had entries.
+    runs: Vec<(Tree, RunRef)>,
 }
 
 impl Uninstalled {
     fn runs(&self) -> impl Iterator<Item = &RunRef> {
-        self.rows.iter().chain(&self.keys)
+        self.runs.iter().map(|(_, r)| r)
+    }
+
+    /// The run of `tree`, if the flush wrote one.
+    fn run(&self, tree: Tree) -> Option<&RunRef> {
+        self.runs.iter().find(|(t, _)| *t == tree).map(|(_, r)| r)
     }
 }
 
@@ -838,8 +889,8 @@ pub(crate) struct StorageView {
     pub memtable_bytes: usize,
     /// When the active memtable's oldest entry was applied.
     pub active_since: Option<MonoTime>,
-    /// Level-0 runs per tree (`[rows, keys]`).
-    pub l0: [usize; 2],
+    /// The first tree in list order whose level 0 holds at least `l0_stop` runs.
+    pub l0_full: Option<Tree>,
     /// Whether compactions can run (an entry and no uninstalled runs).
     pub compactable: bool,
     /// Flushes installed in memory only.
@@ -856,7 +907,7 @@ pub(crate) struct StorageView {
 /// A computed memtable run merge (outside every lock), installed in the commit section.
 pub(crate) struct MemMerge {
     rows: Option<nexdb_column::MergedRun>,
-    keys: Option<nexdb_lsm::keylog::MergedKeyRun>,
+    logs: Vec<(Tree, nexdb_lsm::keylog::MergedKeyRun)>,
 }
 
 /// Counters of an LSM authority (tests and measurements).
@@ -969,7 +1020,11 @@ pub(crate) struct LsmAuthority {
     retained: Mutex<RetainedLog>,
     durability: std::sync::Mutex<Durability>,
     flush: std::sync::Mutex<FlushState>,
-    compaction: [std::sync::Mutex<CompactionState>; 2],
+    /// Per tree, its compaction state (created at the tree's first compaction step; the
+    /// registry mutex is held O(trees) to find or add one).
+    compaction: std::sync::Mutex<
+        std::collections::BTreeMap<Tree, std::sync::Arc<std::sync::Mutex<CompactionState>>>,
+    >,
     next_token: AtomicU64,
     /// The WAL position ([`LsmEnv::wal_position`]) at which the installed entry's
     /// `replay_from` was set: the WAL this table holds back starts there (work item 9). Raised
@@ -987,7 +1042,7 @@ pub(crate) struct LsmAuthority {
     flush_hook: std::sync::Mutex<Option<InstallHook>>,
     /// Per tree, the `StorageCorrupted` error its compaction met (review 13b-11): the tree's
     /// compaction stops and commits to the table fail fast in `admit_write`.
-    corrupt: std::sync::Mutex<[Option<Error>; 2]>,
+    corrupt: std::sync::Mutex<std::collections::BTreeMap<Tree, Error>>,
     any_corrupt: AtomicBool,
     /// The table's storage task panicked (agent code review of item 6): stalled committers
     /// help as if there were no executor.
@@ -1003,25 +1058,12 @@ impl std::fmt::Debug for LsmAuthority {
     }
 }
 
-fn tree_index(tree: Tree) -> usize {
-    match tree {
-        Tree::Rows => 0,
-        Tree::Keys => 1,
-    }
-}
-
-fn tree_kind(tree: Tree) -> LsmTreeKind {
-    match tree {
-        Tree::Rows => LsmTreeKind::Rows,
-        Tree::Keys => LsmTreeKind::Keys,
-    }
-}
-
-fn entry_tree(entry: &LsmEntry, tree: Tree) -> &LsmTree {
-    match tree {
-        Tree::Rows => &entry.rows,
-        Tree::Keys => &entry.keys,
-    }
+/// The tree `tree` of `entry` (an empty tree if the entry has none).
+fn entry_tree(entry: &LsmEntry, tree: Tree) -> LsmTree {
+    entry
+        .tree(tree.kind())
+        .cloned()
+        .unwrap_or(LsmTree { levels: Vec::new() })
 }
 
 fn row_id(sequence: u64) -> RowId {
@@ -1070,16 +1112,19 @@ impl LsmAuthority {
             });
         let writer = MemWriter {
             rows: DeltaWriter::new(segment.clone(), 0, chunk_entries, chunk_entries),
-            keys: KeyLogWriter::new(chunk_entries, chunk_entries),
+            logs: version
+                .trees()
+                .iter()
+                .map(Levels::tree)
+                .filter(|t| t.is_key_form())
+                .map(|t| (t, KeyLogWriter::new(chunk_entries, chunk_entries)))
+                .collect(),
             first_ts: None,
             first_at: None,
         };
         let mem = MemRoot {
-            rows: writer.rows.root(),
-            keys: writer.keys.root(),
             bytes: 0,
-            first_ts: None,
-            first_at: None,
+            ..Self::mem_root(&writer)
         };
         let root = LsmRoot {
             mem,
@@ -1112,7 +1157,7 @@ impl LsmAuthority {
                 ..Durability::default()
             }),
             flush: std::sync::Mutex::new(FlushState::default()),
-            compaction: Default::default(),
+            compaction: std::sync::Mutex::default(),
             next_token: AtomicU64::new(1),
             replay_wal: AtomicU64::new(0),
             storage: AtomicBool::new(false),
@@ -1121,7 +1166,7 @@ impl LsmAuthority {
             spills_skipped: AtomicU64::new(0),
             install_hook: std::sync::Mutex::new(None),
             flush_hook: std::sync::Mutex::new(None),
-            corrupt: std::sync::Mutex::new([None, None]),
+            corrupt: std::sync::Mutex::default(),
             any_corrupt: AtomicBool::new(false),
             task_dead: AtomicBool::new(false),
         }
@@ -1169,12 +1214,18 @@ impl LsmAuthority {
     ) -> Result<Self> {
         let id = def.id;
         let format = block_format(&def);
-        let open = |tree| {
-            Levels::from_tree(tree, id, entry_tree(entry, tree), |r| {
+        let open = |kind| {
+            let tree = Tree::of_kind(kind);
+            Levels::from_tree(tree, id, &entry_tree(entry, tree), |r| {
                 env.open_run(r, tree, id, &format)
             })
         };
-        let version = Version::new(open(Tree::Rows)?, open(Tree::Keys)?);
+        let version = Version::from_trees(
+            entry
+                .trees()
+                .map(|(kind, _)| open(kind))
+                .collect::<Result<_>>()?,
+        );
         Ok(Self::build(
             def,
             created_at,
@@ -1268,7 +1319,8 @@ impl LsmAuthority {
             .with_nulled(nulled)
     }
 
-    fn fresh_writer(&self) -> MemWriter {
+    /// Empty writers of `trees` (the row tree and the key-form trees, in list order).
+    fn fresh_writer(&self, trees: &[Tree]) -> MemWriter {
         MemWriter {
             rows: DeltaWriter::new(
                 self.schema().segment.clone(),
@@ -1276,7 +1328,16 @@ impl LsmAuthority {
                 self.chunk_entries,
                 self.chunk_entries,
             ),
-            keys: KeyLogWriter::new(self.chunk_entries, self.chunk_entries),
+            logs: trees
+                .iter()
+                .filter(|t| t.is_key_form())
+                .map(|t| {
+                    (
+                        *t,
+                        KeyLogWriter::new(self.chunk_entries, self.chunk_entries),
+                    )
+                })
+                .collect(),
             first_ts: None,
             first_at: None,
         }
@@ -1284,15 +1345,38 @@ impl LsmAuthority {
 
     fn mem_root(w: &MemWriter) -> MemRoot {
         let rows = w.rows.root();
-        let keys = w.keys.root();
-        let bytes = rows.heap_bytes() + keys.heap_bytes();
+        let logs: Vec<(Tree, KeyLogRoot)> = w.logs.iter().map(|(t, l)| (*t, l.root())).collect();
+        let bytes = rows.heap_bytes() + logs.iter().map(|(_, l)| l.heap_bytes()).sum::<usize>();
         MemRoot {
             rows,
-            keys,
+            logs,
             bytes,
             first_ts: w.first_ts,
             first_at: w.first_at,
         }
+    }
+
+    /// The compaction state of `tree` (added at its first use).
+    fn compaction_state(&self, tree: Tree) -> std::sync::Arc<std::sync::Mutex<CompactionState>> {
+        std_lock(&self.compaction).entry(tree).or_default().clone()
+    }
+
+    /// The table's trees in list order (the published `Version`'s).
+    pub(crate) fn trees(&self) -> Vec<Tree> {
+        self.load()
+            .version
+            .trees()
+            .iter()
+            .map(Levels::tree)
+            .collect()
+    }
+
+    /// Level-0 runs of `tree` in the published root (0 for a tree the table lacks).
+    pub(crate) fn level0_runs(&self, tree: Tree) -> usize {
+        self.load()
+            .version
+            .get(tree)
+            .map_or(0, |l| l.level(0).len())
     }
 
     /// Publishes a root with `mem` as the active memtable and `frozen` pushed in front of the
@@ -1312,7 +1396,7 @@ impl LsmAuthority {
     /// writers replace it, and a root with the frozen memtable in front is published.
     fn freeze_locked(&self, w: &mut MemWriter, freeze_ts: Timestamp) {
         let mem = Self::mem_root(w);
-        *w = self.fresh_writer();
+        *w = self.fresh_writer(&w.trees());
         let frozen = std::sync::Arc::new(Frozen {
             mem,
             schema: self.schema(),
@@ -1330,7 +1414,7 @@ impl LsmAuthority {
     /// is non-empty. Returns whether it froze.
     pub(crate) fn freeze_at(&self, at: Timestamp) -> bool {
         let mut w = self.locks.lock(&self.writer, LockClass::Authority);
-        if w.rows.is_empty() && w.keys.is_empty() {
+        if w.is_empty() {
             return false;
         }
         debug_assert!(
@@ -1360,7 +1444,7 @@ impl LsmAuthority {
         }
         let corrupt = {
             let c = std_lock(&self.corrupt);
-            [c[0].is_some(), c[1].is_some()]
+            Tree::PRIMARY.map(|t| c.contains_key(&t))
         };
         LsmStatus {
             frozen: root.frozen.len(),
@@ -1376,7 +1460,9 @@ impl LsmAuthority {
             memtable_bytes: Self::memtables_of(&root),
             corrupt,
             metadata_bytes: root.version.metadata_bytes(),
-            run_bytes: [root.version.rows(), root.version.keys()]
+            run_bytes: root
+                .version
+                .trees()
                 .iter()
                 .flat_map(|levels| (0..LEVELS).map(|l| levels.level_bytes(l)))
                 .sum(),
@@ -1409,10 +1495,12 @@ impl LsmAuthority {
             active_bytes: root.mem.bytes,
             memtable_bytes: Self::memtables_of(&root),
             active_since: root.mem.first_at,
-            l0: [
-                root.version.rows().level(0).len(),
-                root.version.keys().level(0).len(),
-            ],
+            l0_full: root
+                .version
+                .trees()
+                .iter()
+                .find(|t| t.level(0).len() >= self.config.l0_stop.max(1))
+                .map(Levels::tree),
             compactable,
             uninstalled: root.uninstalled,
             has_entry: std_lock(&self.durability).component.is_some(),
@@ -1427,7 +1515,7 @@ impl LsmAuthority {
         if !self.any_corrupt.load(Ordering::Acquire) {
             return None;
         }
-        std_lock(&self.corrupt).iter().flatten().next().cloned()
+        std_lock(&self.corrupt).values().next().cloned()
     }
 
     /// Marks the table's storage task dead (it panicked): committers help from now on.
@@ -1449,9 +1537,9 @@ impl LsmAuthority {
     pub(crate) fn run_ids(&self) -> BTreeSet<FileId> {
         let root = self.load();
         root.version
-            .rows()
-            .runs()
-            .chain(root.version.keys().runs())
+            .trees()
+            .iter()
+            .flat_map(Levels::runs)
             .map(|(_, h)| h.id())
             .collect()
     }
@@ -1515,7 +1603,8 @@ impl LsmAuthority {
     /// When `tree`'s failed compaction may be retried (clock seam), or `None` after a success.
     pub(crate) fn compaction_retry_at(&self, tree: Tree) -> Option<MonoTime> {
         let _rank = crate::locks::ranked(rank::MAINTENANCE);
-        let state = std_lock(&self.compaction[tree_index(tree)]);
+        let slot = self.compaction_state(tree);
+        let state = std_lock(&slot);
         (state.failures > 0).then_some(state.retry_at)
     }
 
@@ -1601,11 +1690,12 @@ impl LsmAuthority {
             };
             let h = Timestamp::new(self.lower.load(Ordering::Acquire));
             // Phase 16: the memtable's own schema (a later `ADD` does not reach its rows).
-            let job = FlushJob::new(
+            let logs: Vec<(Tree, &KeyLogRoot)> = f.mem.logs.iter().map(|(t, l)| (*t, l)).collect();
+            let job = FlushJob::of_trees(
                 self.def.id,
                 f.schema.slot_count(),
                 &f.mem.rows,
-                &f.mem.keys,
+                &logs,
                 f.freeze_ts,
                 h,
                 self.tuning_options(origin, &f.schema.format),
@@ -1632,7 +1722,7 @@ impl LsmAuthority {
             hook();
         }
         let written = out.stats.bytes_written;
-        let row_bytes = out.rows.as_ref().map_or(0, |r| r.file.len);
+        let row_bytes = out.run(Tree::Rows).map_or(0, |r| r.file.len);
         match self.install_flush(manifest, &f, out, &files) {
             Ok(()) => {
                 state.failures = 0;
@@ -1661,8 +1751,13 @@ impl LsmAuthority {
         let root = self.load();
         let policy = self.env.run_merge_policy;
         let rows = root.mem.rows.merge_runs(policy);
-        let keys = root.mem.keys.merge_runs(policy);
-        (rows.is_some() || keys.is_some()).then_some(MemMerge { rows, keys })
+        let logs: Vec<(Tree, nexdb_lsm::keylog::MergedKeyRun)> = root
+            .mem
+            .logs
+            .iter()
+            .filter_map(|(t, l)| Some((*t, l.merge_runs(policy)?)))
+            .collect();
+        (rows.is_some() || !logs.is_empty()).then_some(MemMerge { rows, logs })
     }
 
     /// Installs `merged` into the active memtable's writers and publishes the root (the
@@ -1674,8 +1769,10 @@ impl LsmAuthority {
         if let Some(m) = merged.rows {
             installed |= w.rows.install_merged_run(m);
         }
-        if let Some(m) = merged.keys {
-            installed |= w.keys.install_merged_run(m);
+        for (tree, m) in merged.logs {
+            if let Some((_, log)) = w.logs.iter_mut().find(|(t, _)| *t == tree) {
+                installed |= log.install_merged_run(m);
+            }
         }
         if installed {
             let mem = Self::mem_root(&w);
@@ -1696,15 +1793,13 @@ impl LsmAuthority {
     ) -> Result<()> {
         let id = self.def.id;
         let mut handles = Vec::new();
-        for (run, tree) in [(&out.rows, Tree::Rows), (&out.keys, Tree::Keys)] {
-            if let Some(run) = run {
-                match self.env.open_run(run, tree, id, &self.schema().format) {
-                    Ok(h) => handles.push(h),
-                    Err(e) => {
-                        let opened: HashSet<FileId> = handles.iter().map(|h| h.id()).collect();
-                        self.retire(files.iter().copied().filter(|f| !opened.contains(f)));
-                        return Err(e);
-                    }
+        for (tree, run) in &out.runs {
+            match self.env.open_run(run, *tree, id, &self.schema().format) {
+                Ok(h) => handles.push(h),
+                Err(e) => {
+                    let opened: HashSet<FileId> = handles.iter().map(|h| h.id()).collect();
+                    self.retire(files.iter().copied().filter(|f| !opened.contains(f)));
+                    return Err(e);
                 }
             }
         }
@@ -1729,22 +1824,16 @@ impl LsmAuthority {
         if d.component.is_some() && self.storage.load(Ordering::Acquire) && self.durable(&f.schema)
         {
             // Step 4: name the uninstalled runs (oldest first), then this flush's outputs.
-            let rows = d
+            let runs = d
                 .uninstalled
                 .iter()
-                .filter_map(|u| u.rows.clone())
-                .chain(out.rows.clone())
-                .collect();
-            let keys = d
-                .uninstalled
-                .iter()
-                .filter_map(|u| u.keys.clone())
-                .chain(out.keys.clone())
+                .flat_map(|u| u.runs.iter())
+                .chain(&out.runs)
+                .map(|(t, r)| (t.kind(), r.clone()))
                 .collect();
             drop(d);
             let edit = ComponentEdit::AddL0Runs {
-                rows,
-                keys,
+                runs,
                 ts: f.freeze_ts,
                 next_sequence: f.next_sequence,
                 live_bytes: f.live_bytes,
@@ -1756,15 +1845,14 @@ impl LsmAuthority {
             // Step 0: in memory only; the runs join the `Version` in front of level 0.
             d.uninstalled.push(Uninstalled {
                 freeze_ts: f.freeze_ts,
-                rows: out.rows.clone(),
-                keys: out.keys.clone(),
+                runs: out.runs.clone(),
             });
             let uninstalled = d.uninstalled.len();
             drop(d);
             let cur = self.load();
             let mut trees = Vec::new();
-            for tree in [Tree::Rows, Tree::Keys] {
-                let levels = cur.version.tree(tree);
+            for levels in cur.version.trees() {
+                let tree = levels.tree();
                 let mut runs: Vec<Vec<Handle>> =
                     (0..LEVELS).map(|l| levels.level(l).to_vec()).collect();
                 runs[0].splice(0..0, handles.iter().filter(|h| h.tree() == tree).cloned());
@@ -1772,9 +1860,7 @@ impl LsmAuthority {
                     Levels::new(tree, id, runs).expect("engine bug: a flush breaks L0 order"),
                 );
             }
-            let keys = trees.pop().expect("two trees");
-            let rows = trees.pop().expect("two trees");
-            self.swap_version(Version::new(rows, keys), Some(f.token), uninstalled);
+            self.swap_version(Version::from_trees(trees), Some(f.token), uninstalled);
         }
         drop(m);
         Ok(())
@@ -1821,12 +1907,7 @@ impl LsmAuthority {
     /// front of level 0) outside `install`, remove the frozen memtable `remove` of a step-4
     /// flush, swap in O(1).
     fn installed_locked(&self, entry: &LsmEntry, fresh: &[Handle], remove: Option<u64>) {
-        let named: HashSet<FileId> = entry
-            .rows
-            .runs()
-            .chain(entry.keys.runs())
-            .map(|r| r.file.id)
-            .collect();
+        let named: HashSet<FileId> = entry.runs().map(|r| r.file.id).collect();
         // Everything here runs under the manifest mutex, which every change of `uninstalled`
         // and `component` holds (flush step 0 included), so the list read now is the list
         // adopted after the swap's build; the test hook below sits in that window.
@@ -1840,14 +1921,14 @@ impl LsmAuthority {
         let cur = self.load();
         let id = self.def.id;
         let build = |tree: Tree| {
-            let mut t = entry_tree(entry, tree).clone();
+            let mut t = entry_tree(entry, tree);
             if t.levels.is_empty() {
                 t.levels.push(Vec::new());
             }
-            let extra = uninstalled.iter().rev().filter_map(|u| match tree {
-                Tree::Rows => u.rows.clone(),
-                Tree::Keys => u.keys.clone(),
-            });
+            let extra = uninstalled
+                .iter()
+                .rev()
+                .filter_map(|u| u.run(tree).cloned());
             t.levels[0].splice(0..0, extra);
             Levels::from_tree(tree, id, &t, |r| {
                 if let Some(h) = cur.version.find(r.file.id) {
@@ -1866,7 +1947,12 @@ impl LsmAuthority {
             })
             .expect("engine bug: an installed LSM entry does not open")
         };
-        let version = Version::new(build(Tree::Rows), build(Tree::Keys));
+        let version = Version::from_trees(
+            entry
+                .trees()
+                .map(|(kind, _)| build(Tree::of_kind(kind)))
+                .collect(),
+        );
         drop(cur);
         let hook = std_lock(&self.install_hook).clone();
         if let Some(hook) = hook {
@@ -1949,7 +2035,8 @@ impl LsmAuthority {
                 }
                 {
                     let _rank = crate::locks::ranked(rank::MAINTENANCE);
-                    let mut state = std_lock(&self.compaction[tree_index(tree)]);
+                    let slot = self.compaction_state(tree);
+                    let mut state = std_lock(&slot);
                     // A job in progress (a storage task's) runs to its install first: never
                     // overwrite it; the level is planned again after it.
                     if state.job.is_none() {
@@ -1974,7 +2061,7 @@ impl LsmAuthority {
                 self.compact(tree, manifest)?;
                 // A corrupt tree compacts nothing: report it, and drop the planned job.
                 if let Some(e) = self.corruption() {
-                    if let Some(job) = std_lock(&self.compaction[tree_index(tree)]).job.take() {
+                    if let Some(job) = std_lock(&self.compaction_state(tree)).job.take() {
                         self.retire(job.files().iter().copied());
                     }
                     return Err(e);
@@ -2008,7 +2095,8 @@ impl LsmAuthority {
         for _ in 0..64 {
             {
                 let _rank = crate::locks::ranked(rank::MAINTENANCE);
-                let mut state = std_lock(&self.compaction[tree_index(tree)]);
+                let slot = self.compaction_state(tree);
+                let mut state = std_lock(&slot);
                 if state.job.is_none() {
                     let root = self.load();
                     let h = Timestamp::new(self.lower.load(Ordering::Acquire));
@@ -2035,11 +2123,9 @@ impl LsmAuthority {
     /// Rule B's traffic flag of `tree` (work item 9): this tree's part of the active or a
     /// frozen memtable holds an entry, so a flush into its level 0 is coming.
     fn tree_traffic(root: &LsmRoot, tree: Tree) -> bool {
-        let mems = std::iter::once(&root.mem).chain(root.frozen.iter().map(|f| &f.mem));
-        match tree {
-            Tree::Rows => mems.into_iter().any(|m| m.rows.version_count() > 0),
-            Tree::Keys => mems.into_iter().any(|m| !m.keys.is_empty()),
-        }
+        std::iter::once(&root.mem)
+            .chain(root.frozen.iter().map(|f| &f.mem))
+            .any(|m| m.has_entries(tree))
     }
 
     /// One step of `tree`'s compaction (storage step 4; review 13b-2.5): continue the
@@ -2060,17 +2146,17 @@ impl LsmAuthority {
         task: bool,
     ) -> Result<CompactStep> {
         let _rank = crate::locks::ranked(rank::MAINTENANCE);
-        let i = tree_index(tree);
+        let slot = self.compaction_state(tree);
         let mut state = if task {
-            match self.compaction[i].try_lock() {
+            match slot.try_lock() {
                 Ok(g) => g,
                 Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
                 Err(std::sync::TryLockError::WouldBlock) => return Ok(CompactStep::Nothing),
             }
         } else {
-            std_lock(&self.compaction[i])
+            std_lock(&slot)
         };
-        if std_lock(&self.corrupt)[i].is_some() {
+        if std_lock(&self.corrupt).contains_key(&tree) {
             return Ok(CompactStep::Nothing);
         }
         if task && state.failures > 0 && self.env.clock.now() < state.retry_at {
@@ -2101,7 +2187,7 @@ impl LsmAuthority {
                 let job = state.job.take().expect("in progress");
                 self.retire(job.files().iter().copied());
                 if matches!(e, Error::StorageCorrupted { .. }) {
-                    std_lock(&self.corrupt)[i] = Some(e.clone());
+                    std_lock(&self.corrupt).insert(tree, e.clone());
                     self.any_corrupt.store(true, Ordering::Release);
                     self.env
                         .counters
@@ -2169,11 +2255,11 @@ impl LsmAuthority {
             Some(TableComponent::Lsm(e)) => e.clone(),
             _ => return Ok(false),
         };
-        if !out.edit.is_current(entry_tree(&current, tree)) {
+        if !out.edit.is_current(&entry_tree(&current, tree)) {
             return Ok(false); // stale: the outputs' handles drop and retire them
         }
         let edit = ComponentEdit::ApplyLevelEdit {
-            tree: tree_kind(tree),
+            tree: tree.kind(),
             removed: out.edit.removed.clone(),
             level: out.edit.level,
             added: out.edit.added.clone(),
@@ -2643,7 +2729,7 @@ impl ApplySink for LsmAuthority {
                     w.rows.append(m.row_id, commit_ts, Some(row.values()));
                     if a.prev.is_none() {
                         let key: std::sync::Arc<[u8]> = self.def.key_of(row).as_bytes().into();
-                        w.keys.append(key, commit_ts, Some(seq));
+                        w.keys().append(key, commit_ts, Some(seq));
                     }
                     let new = nexdb_log::codec::row_len(row) as u64;
                     self.live_bytes.fetch_add(new, Ordering::Relaxed);
@@ -2652,7 +2738,7 @@ impl ApplySink for LsmAuthority {
                     w.rows.append(m.row_id, commit_ts, None);
                     debug_assert!(a.prev.is_some(), "a delete supersedes a live row");
                     if let Some(p) = a.prev {
-                        w.keys.append(p.key.as_bytes().into(), commit_ts, None);
+                        w.keys().append(p.key.as_bytes().into(), commit_ts, None);
                     }
                 }
             }
@@ -2693,7 +2779,7 @@ impl ApplySink for LsmAuthority {
         let w: &mut MemWriter = &mut guard;
         let old = self.schema();
         let new_types = old.segment.types() != next.segment.types();
-        if new_types && !(w.rows.is_empty() && w.keys.is_empty()) {
+        if new_types && !w.is_empty() {
             // At the DDL's own timestamp (P7): the table's last commit may lie below it.
             self.freeze_locked(w, ts);
         }
@@ -2702,7 +2788,7 @@ impl ApplySink for LsmAuthority {
         self.schema_changed_at.store(ts.get(), Ordering::Release);
         *std_lock(&self.schema) = next;
         if new_types {
-            *w = self.fresh_writer();
+            *w = self.fresh_writer(&w.trees());
             self.publish_mem(Self::mem_root(w), None);
         }
     }
@@ -2744,7 +2830,7 @@ impl DurableComponent for LsmAuthority {
                 self.applied.load(Ordering::Relaxed) <= ts.get(),
                 "the capture is at or above the last applied commit"
             );
-            let empty = w.rows.is_empty() && w.keys.is_empty();
+            let empty = w.is_empty();
             let lag = wal.saturating_sub(base);
             // Phase 16: never for a definition newer than the durable one (replay would feed
             // the kept WAL to a table opened with the older definition).
@@ -2807,6 +2893,7 @@ impl DurableComponent for LsmAuthority {
                 _ => break,
             }
         }
+        let trees = self.trees();
         let (_m, _mrank) = lock_manifest(manifest);
         let d = std_lock(&self.durability);
         let live = match d.capture {
@@ -2834,13 +2921,7 @@ impl DurableComponent for LsmAuthority {
             .take_while(|u| u.freeze_ts <= c)
             .collect();
         let oldest_first = |tree: Tree| -> Vec<RunRef> {
-            named
-                .iter()
-                .filter_map(|u| match tree {
-                    Tree::Rows => u.rows.clone(),
-                    Tree::Keys => u.keys.clone(),
-                })
-                .collect()
+            named.iter().filter_map(|u| u.run(tree).cloned()).collect()
         };
         Ok(match &d.component {
             Some(_) if named.is_empty() => ComponentEdit::RaiseReplayFrom {
@@ -2848,27 +2929,26 @@ impl DurableComponent for LsmAuthority {
                 next_sequence: ticket.next_sequence,
             },
             Some(_) => ComponentEdit::AddL0Runs {
-                rows: oldest_first(Tree::Rows),
-                keys: oldest_first(Tree::Keys),
+                runs: named
+                    .iter()
+                    .flat_map(|u| u.runs.iter())
+                    .map(|(t, r)| (t.kind(), r.clone()))
+                    .collect(),
                 ts: c,
                 next_sequence: ticket.next_sequence,
                 live_bytes: live,
             },
             None => {
                 // The creating entry (13a open item's resolution): level 0 newest first.
-                let newest_first = |tree| {
+                let mut entry = LsmEntry::empty(self.def.id, c, ticket.next_sequence, live);
+                for tree in trees {
                     let mut runs = oldest_first(tree);
                     runs.reverse();
-                    LsmTree { levels: vec![runs] }
-                };
-                ComponentEdit::Replace(TableComponent::Lsm(LsmEntry {
-                    table: self.def.id,
-                    replay_from: c,
-                    next_sequence: ticket.next_sequence,
-                    live_bytes: live,
-                    rows: newest_first(Tree::Rows),
-                    keys: newest_first(Tree::Keys),
-                }))
+                    *entry
+                        .tree_mut(tree.kind())
+                        .expect("an entry has the table's trees") = LsmTree { levels: vec![runs] };
+                }
+                ComponentEdit::Replace(TableComponent::Lsm(entry))
             }
         })
     }
@@ -3023,7 +3103,7 @@ impl TableProbe for LsmAuthority {
         let root = self.load();
         let mem: usize = std::iter::once(&root.mem)
             .chain(root.frozen.iter().map(|f| &f.mem))
-            .map(|m| m.keys.len())
+            .map(|m| m.keys().len())
             .sum();
         mem + usize::try_from(root.version.keys().entries()).unwrap_or(usize::MAX)
     }
@@ -3070,6 +3150,9 @@ impl crate::table::LsmProbe for LsmAuthority {
     fn status(&self) -> LsmStatus {
         LsmAuthority::status(self)
     }
+    fn trees(&self) -> Vec<Tree> {
+        LsmAuthority::trees(self)
+    }
     fn run_ids(&self) -> BTreeSet<FileId> {
         LsmAuthority::run_ids(self)
     }
@@ -3096,6 +3179,12 @@ impl crate::table::TableStorage for LsmAuthority {
     }
     fn storage_view(&self) -> StorageView {
         LsmAuthority::storage_view(self)
+    }
+    fn trees(&self) -> Vec<Tree> {
+        LsmAuthority::trees(self)
+    }
+    fn level0_runs(&self, tree: Tree) -> usize {
+        LsmAuthority::level0_runs(self, tree)
     }
     fn corruption(&self) -> Option<Error> {
         LsmAuthority::corruption(self)

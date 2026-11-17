@@ -745,7 +745,7 @@ item is meant to stay within about 500 changed lines, mechanical renames counted
 | 3 | Schema and catalog: `IndexKind`, `IndexDef::validate`, catalog `ready`/`dropped`, version-filtered `indexes_of`/`projections_of`; codec for `CreateIndex` kinds, `DropIndex`, `DropProjection`, `IndexReady`; bitmap call sites through `bitmap_column()` (mechanical) | Schema and codec tests, goldens; full DoD | 1 | Implemented (note 4) | `13014e5` |
 | 4 | Write path on reference storage: `IndexDelta`, `Applied::index`, first-touch `old_entries` and `own_tuples`, `Prepared` deltas and prefixes; `ConflictTable` by `KeySpace`; probes; index conflicts; the `index_version` and completion-flag rules; `UniqueViolation`, `ConflictTarget::IndexKey`; **replay deltas** from `ResolvedRows` at the record's index set; the traits' **`index_added`, `index_dropped` and `index_probe`**, with the **reference index maps** (review round 2, finding 3). A `#[doc(hidden)]` `create_ordered_index_empty`: in the drained section it refuses a table whose row sequence was ever allocated (`ApplySink::sequence_allocated`, one atomic load, no scan: ADR 0019), then commits `CreateIndex` and `IndexReady` together with no build | Conflict-table unit tests; uniqueness, first-touch and index-version tests on reference storage; reopen after commits (replayed entries equal live ones); the empty check refuses a table after an aborted insert | 2, 3 | Implemented (note 5) | `7cdae20` |
 | 5 | Reference reads and the remaining traits: `index_range`, `build_step`, `complete` (reference: an empty table only); `Txn::index_range` / `index_entries` / `get_by_unique` with overlay and the availability rule; `Reader::index_range` | Read tests on reference storage; reopen with an index (attachment by `T0` against `replay_from`) | 4 | Implemented (note 6; review fixes note 7) | `83b08c8`; review fixes `phase-23/review-1-5` |
-| 6a | LSM refactor without behavior change: a table's trees as a list (rows, keys) in `MemWriter`, `MemRoot`, `Uninstalled`, `Version`, flush, compaction, install, storage view, `LsmEntry` | Every LSM test unchanged; exit 1's `rg` check; `lsm-reads` locally within noise | 1 | Pending | |
+| 6a | LSM refactor without behavior change: a table's trees as a list (rows, keys) in `MemWriter`, `MemRoot`, `Uninstalled`, `Version`, flush, compaction, install, storage view, `LsmEntry` | Every LSM test unchanged; exit 1's `rg` check; `lsm-reads` locally within noise | 1 | Implemented (note 8) | `phase-23/6a` |
 | 6b | LSM index trees: `Tree::Index`, 32-byte run header, prefix Bloom filters, keylog per index, apply of deltas, `index_probe` and `index_range` over one root, manifest `indexes` (state `Backfilled` only, written by the empty create); loom DDL model with `index_added`. LSM tables take only `create_ordered_index_empty`; nothing can put an LSM index in `Building` yet | LSM-vs-reference harness with indexes; LSM tests of the test plan; recovery of a ready LSM index (above and below `replay_from`); `NEXDB_LSM_TINY` | 5, 6a | Pending | |
 | 7a | Build on every storage: the public `create_ordered_index` and `wait_index_ready` for **non-unique** indexes (unique refused with `Unsupported` until 7b); scan at a pin, sort buffer, spills, merge into the last level, install with `Backfilled`, the compaction rules (last level reserved, no tombstone elision), `IndexReady` after the install, retry on `Io`; the **recovery rules of `Building` and `Backfilled`** (restart, resume) | Build tests (held backfill, concurrent writes, tombstones across compaction, restart per state); exit 4's memory bound | 6b | Pending | |
 | 7b | Unique builds: the completion flag in the section, the validation pass, failure as `drop_index`, `index_build_state`; unique allowed in `create_ordered_index`; recovery resumes a `Backfilled` unique index at the flag | Unique build tests (existing and concurrent duplicates); `SchemaChanged` across the flag; loom flag model | 7a | Pending | |
@@ -910,6 +910,37 @@ flag; 8: drops) lands its recovery rule and test in the same item (review round 
    append of the empty create detaches the index again, an undecodable entry in
    `index_entries` is `StorageCorrupted`, and an index the storage no longer holds during a
    read is `NotCovered`.
+8. **Item 6a.** A table's trees are a list, the row tree first and the key tree second:
+   - `nexdb-lsm`: `Version { trees: Vec<Levels> }` (`from_trees`, `trees`, `get`, `tree`;
+     `with_tree` replaces or appends; `Version::new(rows, keys)` and `rows()`/`keys()` stay
+     for the two primary trees, all `#[inline]`). `Tree` is `Ord`, with `PRIMARY`,
+     `kind()`/`of_kind()` (the manifest's `LsmTreeKind`) and `is_key_form()`.
+     `FlushJob::of_trees` flushes the row log and a list of key logs (`FlushJob::new` stays for
+     the pair), and `FlushOutput::runs` lists one run per tree with entries.
+   - `nexdb-txn` LSM authority: `MemWriter`/`MemRoot` hold the row tree's delta log and
+     `logs: Vec<(Tree, KeyLog…)>`, the key tree first; `MemMerge`, `Uninstalled` and the flush
+     install list runs per tree; the `Version` builds of flush, install and open iterate the
+     trees. The compaction state and the corrupt flags are per-tree maps
+     (`compaction_state(tree)`, created at a tree's first compaction). The storage task,
+     `lsm_compact` and `lsm_drain_level0` iterate `TableStorage::trees()` / `LsmProbe::trees()`.
+     `StorageView::l0` (`[rows, keys]`) became `l0_full`, the first tree in list order whose
+     level 0 is at `l0_stop` (the stall rule as before), and help loops on
+     `TableStorage::level0_runs(tree)`. `LsmStatus` keeps its fields.
+   - `nexdb-log`: `LsmEntry` keeps its fields and encoding (the format changes in item 6b) and
+     gains `trees()`, `tree(kind)`, `tree_mut(kind)`, `runs()` and `empty(..)`; the
+     component rules iterate `trees()`. **`ComponentEdit::AddL0Runs` takes one list `runs:
+     Vec<(LsmTreeKind, RunRef)>`** (oldest first per tree) in place of `rows` and `keys`.
+   - Tests changed only mechanically: two `AddL0Runs` constructions and two destructurings,
+     one `FlushOutput` access, one compaction-mutex access.
+   - Exit 1's check: `rg -n 'Tree::Keys' crates/nexdb-txn/src` finds `key_mems` (the key
+     cursor's and `owner_in`'s memtables), the test verifier in `testing.rs` and the unit
+     tests; no flush, compaction or install code.
+   - `lsm-reads --rows 200000` locally, three interleaved runs of each binary, warm medians
+     before → after: point by key 4.19 → 3.06 µs, point by `RowId` 1.71 → 1.39 µs, key range
+     of 100 47.2 → 45.9 µs, `multi_get` of 100 `RowId`s 150 → 129 µs; every LSM kind within
+     0.67–1.15 ×, the run-to-run spread on this VM. The read counters (blocks, Bloom probes,
+     shapes) are identical. A first build without `#[inline]` on the `Version` accessors
+     measured 1.2–1.4 × on point by key and key range, hence the attribute.
 
 ## Review log
 
