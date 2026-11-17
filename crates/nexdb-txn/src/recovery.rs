@@ -431,6 +431,12 @@ impl ReplayTarget for EngineReplay<'_> {
                     return Vec::new();
                 }
                 let after = Applied::new(m, image.as_ref(), None).row;
+                // Review of item 6a, L1: `keep_row` kept every superseded row of this table.
+                debug_assert!(
+                    prev.as_ref().is_none_or(|p| p.row.is_some()),
+                    "engine bug: a superseded version of table {} without its row",
+                    m.table
+                );
                 let before = prev.as_ref().and_then(|p| p.row.as_ref());
                 crate::ordered::replay_deltas(&live, &t.def, m.row_id, before, after)
             })

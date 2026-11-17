@@ -223,12 +223,16 @@ impl Versions {
                 (old != new).then_some(IndexDelta { index, old, new })
             })
             .collect();
-        let got: Vec<IndexDelta> = a
+        let mut got: Vec<IndexDelta> = a
             .index
             .iter()
             .filter(|d| self.indexes.contains_key(&d.index))
             .cloned()
             .collect();
+        // Review of item 6a, L2: compared as sets (both are in index-id order today).
+        got.sort_by_key(|d| d.index);
+        let mut expected = expected;
+        expected.sort_by_key(|d| d.index);
         assert_eq!(
             got, expected,
             "engine bug: table {} {:?} at {commit_ts}: index deltas differ from the chain",

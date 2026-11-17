@@ -969,6 +969,10 @@ flag; 8: drops) lands its recovery rule and test in the same item (review round 
 | 1–5 | review of items 1–5 (L4, low) | `create_ordered_index_empty` attached the index before `ddl_append` (`ddl.rs:510`): a failed append left it attached | A failed append calls `index_dropped` (commit `phase-23/review-1-5`) |
 | 1–5 | review of items 1–5 (L5, low) | The completion-flag rule ran before the `index_version` rule (spec steps 3.4/3.5) | Reordered (commit `phase-23/review-1-5`) |
 | 1–5 | review of items 1–5 (L6, low) | `index_read` checked availability, then read: a racing drop could answer `UnknownIndex` | The storage's `UnknownIndex` maps to `NotCovered` (commit `phase-23/review-1-5`) |
+| 6a | review of 0812972 and 89801a3 (M1, medium) | The pending-attach path (`RecoveredTable::pending`) was untested and invisible to the M2 check (the reference `index_added` builds from every stored version) | Test `an_index_above_replay_from_attaches_at_its_creation` (later writes and none, reopen twice). A full-state table's checkpoint always raises `replay_from`, so on reference storage the index attaches at open; only an LSM table keeping its WAL takes the pending path: item 6b runs the test on LSM storage. The drop-after-checkpoint variant needs `drop_index` (item 8) (commit `phase-23/review-6a`) |
+| 6a | review (L1, low) | No check that replay kept the superseded rows of a table with indexes | Debug assertion in `EngineReplay::apply` (commit `phase-23/review-6a`) |
+| 6a | review (L2, low) | `check_index_deltas` compared vectors in order | Both sorted by index first (commit `phase-23/review-6a`) |
+| 6a | review (L3, low) | Two trees still fixed: `LsmStatus` fields, `LsmEntry::empty`/`trees`/`tree_mut`, the creating entry's `expect`, `trees()` read before the manifest lock | Item 6b (index trees) |
 
 ## Retro
 
