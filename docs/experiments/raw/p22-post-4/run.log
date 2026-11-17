@@ -1,0 +1,17 @@
+run=p22-post-4 commit=b290c0a5cedb8f22f4a941c421ed8fb9596ed7dc suite=reads start=2026-11-16T19:42:45+00:00
+dpkg-preconfigure: unable to re-open stdin: No such file or directory
+info: downloading installer
+info: profile set to minimal
+info: default host tuple is x86_64-unknown-linux-gnu
+info: skipping toolchain installation
+info: syncing channel updates for 1.99.1-x86_64-unknown-linux-gnu
+info: latest update on 2026-10-15 for version 1.99.1 (58cf8f9c3 2026-10-13)
+info: downloading 3 components
+info: default toolchain set to 1.99.1-x86_64-unknown-linux-gnu
+info: checking for self-update (current version: 1.29.3)
+info: syncing channel updates for 1.99.1-x86_64-unknown-linux-gnu
+info: latest update on 2026-10-15 for version 1.99.1 (58cf8f9c3 2026-10-13)
+info: downloading 2 components
+== lsm-reads: /opt/nexdb/target/release/nexdb-experiment lsm-reads --rows 1000000 --ops 20000 (2026-11-16T19:44:15+00:00)
+== latency-lsm: /opt/nexdb/target/release/nexdb-experiment latency --seconds 60 --storage lsm (2026-11-16T19:45:28+00:00)
+== eshop-nvme: /opt/nexdb/target/release/nexdb-experiment eshop --dir /mnt/nvme/eshop (2026-11-16T19:46:49+00:00)
